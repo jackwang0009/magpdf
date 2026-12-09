@@ -13,6 +13,8 @@ export default defineConfig([
     '**/coverage/**',
     'target/**',
     'third_party/**',
+    // 测试和手工运行的产物（见 .gitignore），里面有 WebView2 的用户数据目录
+    'tests/out/**',
     // 本地临时性能测量脚本（见 .gitignore）
     '.perf/**',
   ]),

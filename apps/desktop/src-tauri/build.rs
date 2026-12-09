@@ -1,6 +1,9 @@
 //! Tauri 的构建步骤：读 `tauri.conf.json` 和 `capabilities/`，生成权限表和 Windows 资源（图标、清单）。
 
 fn main() {
+    // 图标替换后重新生成 Windows 可执行文件的资源。
+    println!("cargo:rerun-if-changed=icons/icon.ico");
+
     // 把应用自己的命令登记进权限表。登记之后，这些命令和插件的命令一样要在 capabilities 里授权才能调用；
     // 不登记的话，任何本地页面都能调。
     let attributes =
