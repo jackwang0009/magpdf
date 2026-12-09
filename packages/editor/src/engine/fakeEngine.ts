@@ -33,6 +33,8 @@ import type {
   OcrPageKindsParams,
   OcrPageKindsResult,
   PageInfo,
+  RenderThumbnailParams,
+  RenderThumbnailResult,
   RpcError,
 } from '@magpdf/protocol';
 import {
@@ -92,6 +94,10 @@ export interface FakePage {
   /** `ocr.pageKinds` 报的扫描页类型；没有就是普通页面 */
   kind?: OcrPageKind;
 }
+
+/** 假引擎的缩略图：不管哪一页都是这张 1×1 的白色 PNG（Base64）。 */
+export const FAKE_THUMBNAIL =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
 
 /** 假引擎给“只能叠加内容”的页报的原因。 */
 export const FAKE_OVERLAY_REASON = '重新生成内容流后页面的画面变了';
@@ -257,6 +263,18 @@ export class FakeEngine {
         const pages = pageIds.map((pageId) => this.page(docId, pageId));
         for (const page of pages) this.check(docId, page);
         return null;
+      }
+      case METHOD.RENDER_THUMBNAIL: {
+        const { docId, pageId, width, height } = params as RenderThumbnailParams;
+        const page = this.page(docId, pageId);
+        const scale = Math.min(width / page.width, height / page.height);
+        const result: RenderThumbnailResult = {
+          pageId,
+          width: Math.max(1, Math.round(page.width * scale)),
+          height: Math.max(1, Math.round(page.height * scale)),
+          png: FAKE_THUMBNAIL,
+        };
+        return result;
       }
       case METHOD.OCR_PAGE_KINDS: {
         const { docId, pageIds } = params as OcrPageKindsParams;

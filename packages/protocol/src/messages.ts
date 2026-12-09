@@ -72,6 +72,8 @@ export type { PageChange } from './generated/PageChange';
 export type { PageInfo } from './generated/PageInfo';
 export type { PingParams } from './generated/PingParams';
 export type { RenderPriority } from './generated/RenderPriority';
+export type { RenderThumbnailParams } from './generated/RenderThumbnailParams';
+export type { RenderThumbnailResult } from './generated/RenderThumbnailResult';
 export type { RenderTilesParams } from './generated/RenderTilesParams';
 export type { RenderTilesResult } from './generated/RenderTilesResult';
 export type { Request } from './generated/Request';

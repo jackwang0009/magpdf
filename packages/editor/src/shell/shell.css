@@ -932,24 +932,39 @@
   white-space: nowrap;
 }
 
-/* 页面 */
-.mg-pages {
-  list-style: none;
-  margin: 0;
+/* 页面：虚拟列表，行高固定（PagesPanel 的 ROW_HEIGHT），行绝对定位在轨道上 */
+.mg-pages-panel > .mg-panel-body {
+  display: flex;
+  flex-direction: column;
   padding: 0;
+  overflow: hidden;
+}
+.mg-pages {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  outline: none;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--mg-text-muted) 72%, var(--mg-panel)) transparent;
+}
+.mg-pages:focus-visible {
+  box-shadow: inset 0 0 0 1px var(--mg-accent);
+}
+.mg-pages-track {
+  position: relative;
 }
 .mg-page-row {
-  width: 100%;
+  position: absolute;
+  left: 0;
+  right: 0;
+  box-sizing: border-box;
   display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: 8px;
-  height: 34px;
-  padding: 0 4px;
-  border: none;
-  background: transparent;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 4px;
   color: var(--mg-text);
-  font: inherit;
-  text-align: left;
   cursor: default;
 }
 .mg-page-row:hover {
@@ -958,21 +973,58 @@
 .mg-page-row.mg-on {
   background: var(--mg-tab-active);
 }
+.mg-page-thumb-box {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 96px;
+  height: 128px;
+}
 .mg-page-thumb {
-  width: 20px;
-  height: 26px;
+  display: block;
+  box-sizing: border-box;
+  overflow: hidden;
   background: var(--mg-handle-fill);
   border: 1px solid var(--mg-line);
-  flex: none;
+  box-shadow: 0 1px 3px var(--mg-page-outline);
+}
+.mg-page-row.mg-current .mg-page-thumb {
+  border-color: var(--mg-accent);
+  box-shadow: 0 0 0 1px var(--mg-accent);
+}
+.mg-page-thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.mg-page-caption {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--mg-font-size-small);
 }
 .mg-page-label {
-  flex: 1;
+  font-variant-numeric: tabular-nums;
 }
-/* 保真校验角标：这一页只能添加内容 */
+/* 扫描页、保真校验角标（这一页只能添加内容） */
 .mg-page-flag {
   display: inline-flex;
   align-items: center;
   color: var(--mg-accent);
+}
+.mg-page-flag.mg-busy {
+  animation: mg-page-busy 1.2s ease-in-out infinite;
+}
+@keyframes mg-page-busy {
+  50% {
+    opacity: 0.35;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mg-page-flag.mg-busy {
+    animation: none;
+  }
 }
 .mg-page-size {
   color: var(--mg-text-muted);

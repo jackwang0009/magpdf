@@ -896,6 +896,32 @@ async fn handle_request(
             });
             Ok(None)
         }
+        method::RENDER_THUMBNAIL => {
+            // 和 ocr.pageKinds 一样：PDFium 线程空闲时才画，另起任务等，不挡后面的请求
+            let p: messages::RenderThumbnailParams = decode(params)?;
+            let engine = engine.clone();
+            let out = out.clone();
+            tokio::spawn(async move {
+                let response = match engine
+                    .engine
+                    .thumbnail(p.doc_id, p.page_id, p.width, p.height)
+                    .await
+                {
+                    Ok(thumbnail) => frame::response_ok(
+                        id,
+                        &messages::RenderThumbnailResult {
+                            page_id: p.page_id,
+                            width: thumbnail.width,
+                            height: thumbnail.height,
+                            png: thumbnail.png,
+                        },
+                    ),
+                    Err(error) => frame::response_err(id, map_engine_error(error)),
+                };
+                let _ = out.send(Outgoing::Response(response));
+            });
+            Ok(None)
+        }
         method::OCR_APPLY_LAYER => {
             let p: messages::OcrApplyLayerParams = decode(params)?;
             let op = EditOp::OcrLayer {

@@ -1,70 +1,403 @@
 import { Icon } from '@magpdf/ui';
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
+import type { KeyboardEvent, MouseEvent } from 'react';
 import { ptToMm } from '../../geometry';
-import { t } from '../../i18n';
-import { activeDocument, useEditorStore } from '../../store/editorStore';
+import { format, t } from '../../i18n';
+import { activeDocument, editorStore, useEditorStore } from '../../store/editorStore';
+import type { DocumentState } from '../../store/editorStore';
+import type { PageSnapshot } from '../../document/types';
 import { overlayOnlyDetail } from '../DocumentBanner';
+import { useEditorHost } from '../editorHost';
+import type { EditorHost } from '../editorHost';
 import { useShellCommands } from '../shellContext';
+import { ContextMenu, ContextMenuItem } from './ContextMenu';
 import { PanelFrame, PanelMenuButton } from './PanelFrame';
+import { ThumbnailLoader } from './thumbnails';
+import type { ThumbnailKey } from './thumbnails';
 
-/** 页面面板：当前文档的页列表，点击滚动到该页；当前页高亮。 */
+/** 缩略图框（CSS 像素）和一行的高度。行高固定，虚拟列表按它算哪些行在眼前。 */
+const THUMB_WIDTH = 96;
+const THUMB_HEIGHT = 128;
+const ROW_HEIGHT = 168;
+/** 眼前之外上下各多画几行，滚动时不露白 */
+const OVERSCAN = 3;
+/** 量不出高度（测试环境）时画多少行 */
+const FALLBACK_ROWS = 20;
+
+const loaders = new WeakMap<EditorHost, ThumbnailLoader>();
+
+function loaderFor(host: EditorHost | null): ThumbnailLoader | null {
+  const fetch = host?.pageThumbnail?.bind(host);
+  if (!host || !fetch) return null;
+  let loader = loaders.get(host);
+  if (!loader) {
+    loader = new ThumbnailLoader(fetch);
+    loaders.set(host, loader);
+  }
+  return loader;
+}
+
+interface PageMenu {
+  readonly documentId: string;
+  readonly pages: readonly number[];
+  readonly x: number;
+  readonly y: number;
+}
+
+/** 选中的页：页面面板里选过就是选的那些（页数变少了的话去掉没有了的页），没选过就是当前页。 */
+export function selectedPages(doc: DocumentState): readonly number[] {
+  const count = doc.snapshot.pages.length;
+  const chosen = doc.pageSelection?.filter((page) => page < count) ?? [];
+  return chosen.length ? chosen : [doc.currentPage];
+}
+
+/**
+ * 页面面板（《交互设计》5.4）：每页一张缩略图，虚拟列表只画眼前的几行。点一页翻到那一页；
+ * Ctrl 点加选、减选，Shift 点选一段；上下键换页，Shift 加上下键选一段，Ctrl+A 全选。
+ * 缩略图上标扫描页和只能叠加内容的页（方案 8.6）。右键菜单：重新识别文字。
+ */
 export function PagesPanel() {
   const commands = useShellCommands();
+  const host = useEditorHost();
   const doc = useEditorStore(activeDocument);
-  const setCurrentPage = useEditorStore((s) => s.setCurrentPage);
+  const loader = loaderFor(host);
+  const baseId = useId();
+  const scrollerRef = useRef<HTMLDivElement>(null);
+  const anchor = useRef<number | null>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewport, setViewport] = useState(0);
+  const [menu, setMenu] = useState<PageMenu | null>(null);
+  const documentId = doc?.snapshot.id;
+  const pages = doc?.snapshot.pages ?? [];
+  const count = pages.length;
+  const currentPage = doc?.currentPage ?? 0;
+  const selection = useMemo(() => new Set(doc ? selectedPages(doc) : []), [doc]);
+  const scanPages = useMemo(() => new Set(doc?.ocrAuto?.scanPages ?? []), [doc?.ocrAuto]);
+  const canRecognize = Boolean(
+    host?.recognizePage && documentId && host.documentEditor(documentId),
+  );
+
+  useLayoutEffect(() => {
+    const scroller = scrollerRef.current;
+    if (!scroller) return undefined;
+    setViewport(scroller.clientHeight);
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const observer = new ResizeObserver(() => setViewport(scroller.clientHeight));
+    observer.observe(scroller);
+    return () => observer.disconnect();
+  }, [documentId]);
+
+  useEffect(() => {
+    setMenu(null);
+    anchor.current = null;
+  }, [documentId]);
+
+  // 当前页（画布滚动、上下键换的）滚出去了，把它滚进来
+  useEffect(() => {
+    const scroller = scrollerRef.current;
+    if (!scroller || viewport <= 0) return;
+    const top = currentPage * ROW_HEIGHT;
+    if (top < scroller.scrollTop) scroller.scrollTop = top;
+    else if (top + ROW_HEIGHT > scroller.scrollTop + viewport)
+      scroller.scrollTop = top + ROW_HEIGHT - viewport;
+  }, [currentPage, documentId, viewport]);
+
+  const goTo = (index: number) => {
+    if (!documentId) return;
+    editorStore.getState().setCurrentPage(documentId, index);
+    commands.controller()?.scrollToPage(index);
+  };
+
+  const select = (index: number, extend: boolean, toggle: boolean) => {
+    if (!doc || !documentId) return;
+    const store = editorStore.getState();
+    if (extend) {
+      const from = anchor.current ?? doc.currentPage;
+      const [low, high] = from < index ? [from, index] : [index, from];
+      const range = Array.from({ length: high - low + 1 }, (_, i) => low + i);
+      store.setPageSelection(documentId, toggle ? [...selection, ...range] : range);
+      return;
+    }
+    anchor.current = index;
+    if (toggle) {
+      const next = new Set(selection);
+      if (next.has(index) && next.size > 1) next.delete(index);
+      else next.add(index);
+      store.setPageSelection(documentId, [...next]);
+      return;
+    }
+    store.setPageSelection(documentId, [index]);
+    goTo(index);
+  };
+
+  const openMenu = (index: number, x: number, y: number) => {
+    if (!doc || !documentId) return;
+    const chosen = selection.has(index) ? [...selection].sort((a, b) => a - b) : [index];
+    if (!selection.has(index)) {
+      anchor.current = index;
+      editorStore.getState().setPageSelection(documentId, [index]);
+    }
+    setMenu({ documentId, pages: chosen, x, y });
+  };
+
+  const onRowClick = (event: MouseEvent, index: number) => {
+    scrollerRef.current?.focus({ preventScroll: true });
+    select(index, event.shiftKey, event.ctrlKey || event.metaKey);
+  };
+
+  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (!doc || !documentId || count === 0) return;
+    const move = (index: number) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const target = Math.max(0, Math.min(count - 1, index));
+      if (event.shiftKey) {
+        anchor.current ??= doc.currentPage;
+        select(target, true, false);
+        goTo(target);
+      } else {
+        select(target, false, false);
+      }
+    };
+    switch (event.key) {
+      case 'ArrowDown':
+        move(currentPage + 1);
+        break;
+      case 'ArrowUp':
+        move(currentPage - 1);
+        break;
+      case 'Home':
+        move(0);
+        break;
+      case 'End':
+        move(count - 1);
+        break;
+      case 'a':
+      case 'A':
+        if (event.ctrlKey || event.metaKey) {
+          event.preventDefault();
+          event.stopPropagation();
+          editorStore.getState().setPageSelection(
+            documentId,
+            pages.map((page) => page.index),
+          );
+        }
+        break;
+      case 'ContextMenu':
+      case 'F10':
+        if (event.key === 'ContextMenu' || event.shiftKey) {
+          event.preventDefault();
+          event.stopPropagation();
+          const row = scrollerRef.current?.querySelector<HTMLElement>(
+            `[data-page="${currentPage}"]`,
+          );
+          const rect = row?.getBoundingClientRect();
+          openMenu(currentPage, rect?.left ?? 0, rect?.bottom ?? 0);
+        }
+        break;
+      default:
+    }
+  };
+
+  const recognize = (chosen: readonly number[]) => {
+    setMenu(null);
+    if (!documentId || !host?.recognizePage) return;
+    const language = editorStore.getState().ocrLanguage;
+    for (const page of chosen) void host.recognizePage(documentId, page, language);
+  };
+
+  const visibleRows = viewport > 0 ? Math.ceil(viewport / ROW_HEIGHT) : FALLBACK_ROWS;
+  const firstRow = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
+  const lastRow = Math.min(count, Math.floor(scrollTop / ROW_HEIGHT) + visibleRows + OVERSCAN);
+  const rowId = (index: number) => `${baseId}-page-${index}`;
+  const shownMenu = menu && menu.documentId === documentId ? menu : null;
+
   return (
     <PanelFrame
+      className="mg-pages-panel"
       toolbar={
         <>
           <span className="mg-panel-count">
-            {doc ? `${doc.snapshot.pages.length}` : 0}
+            {count}
             {t.panels.pages}
           </span>
+          {selection.size > 1 ? (
+            <span className="mg-panel-count">
+              {format(t.pages.selected, { n: selection.size })}
+            </span>
+          ) : null}
           <PanelMenuButton />
         </>
       }
     >
       {doc ? (
-        <ol className="mg-pages">
-          {doc.snapshot.pages.map((page) => (
-            <li key={page.index}>
-              <button
-                type="button"
-                className={`mg-page-row${page.index === doc.currentPage ? ' mg-on' : ''}`}
-                aria-current={page.index === doc.currentPage}
-                onClick={() => {
-                  setCurrentPage(doc.snapshot.id, page.index);
-                  commands.controller()?.scrollToPage(page.index);
+        <div
+          ref={scrollerRef}
+          className="mg-pages"
+          role="listbox"
+          aria-label={t.panels.pages}
+          aria-multiselectable
+          aria-activedescendant={count > 0 ? rowId(currentPage) : undefined}
+          tabIndex={0}
+          onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
+          onKeyDown={onKeyDown}
+        >
+          <div className="mg-pages-track" style={{ height: count * ROW_HEIGHT }}>
+            {pages.slice(firstRow, lastRow).map((page) => (
+              <PageRow
+                key={page.index}
+                id={rowId(page.index)}
+                documentId={doc.snapshot.id}
+                page={page}
+                loader={loader}
+                current={page.index === currentPage}
+                selected={selection.has(page.index)}
+                scan={scanPages.has(page.index)}
+                recognizing={doc.ocr?.[page.index]?.status === 'running'}
+                onClick={(event) => onRowClick(event, page.index)}
+                onContextMenu={(event) => {
+                  event.preventDefault();
+                  scrollerRef.current?.focus({ preventScroll: true });
+                  openMenu(page.index, event.clientX, event.clientY);
                 }}
-              >
-                <span className="mg-page-thumb" aria-hidden />
-                <span className="mg-page-label">
-                  {t.pages.row.replace('{n}', String(page.index + 1))}
-                </span>
-                {page.overlayOnly ? (
-                  // 保真校验角标，悬停说明原因（方案 8.6）
-                  <span
-                    className="mg-page-flag"
-                    role="img"
-                    aria-label={t.overlayOnly.badge}
-                    title={[t.overlayOnly.badge, overlayOnlyDetail([page])]
-                      .filter(Boolean)
-                      .join('\n')}
-                  >
-                    <Icon name="lock" size={11} />
-                  </span>
-                ) : null}
-                <span className="mg-page-size">
-                  {t.pages.size
-                    .replace('{w}', ptToMm(page.width).toFixed(0))
-                    .replace('{h}', ptToMm(page.height).toFixed(0))}
-                </span>
-              </button>
-            </li>
-          ))}
-        </ol>
+              />
+            ))}
+          </div>
+        </div>
       ) : (
         <p className="mg-empty">{t.documents.none}</p>
       )}
+      {shownMenu ? (
+        <ContextMenu
+          x={shownMenu.x}
+          y={shownMenu.y}
+          label={format(t.pages.menu, { n: shownMenu.pages.length })}
+          opener={scrollerRef.current}
+          className="mg-page-context-menu"
+          onClose={() => setMenu(null)}
+        >
+          <ContextMenuItem
+            icon="scan"
+            label={
+              shownMenu.pages.length > 1
+                ? format(t.pages.recognizeSome, { n: shownMenu.pages.length })
+                : t.pages.recognize
+            }
+            disabled={!canRecognize}
+            onSelect={() => recognize(shownMenu.pages)}
+          />
+        </ContextMenu>
+      ) : null}
     </PanelFrame>
   );
+}
+
+function PageRow({
+  id,
+  documentId,
+  page,
+  loader,
+  current,
+  selected,
+  scan,
+  recognizing,
+  onClick,
+  onContextMenu,
+}: {
+  readonly id: string;
+  readonly documentId: string;
+  readonly page: PageSnapshot;
+  readonly loader: ThumbnailLoader | null;
+  readonly current: boolean;
+  readonly selected: boolean;
+  readonly scan: boolean;
+  readonly recognizing: boolean;
+  readonly onClick: (event: MouseEvent) => void;
+  readonly onContextMenu: (event: MouseEvent) => void;
+}) {
+  const label = format(t.pages.row, { n: page.index + 1 });
+  const fits = page.width > 0 && page.height > 0;
+  const scale = fits ? Math.min(THUMB_WIDTH / page.width, THUMB_HEIGHT / page.height) : 1;
+  const frame = fits
+    ? { width: Math.max(4, page.width * scale), height: Math.max(4, page.height * scale) }
+    : { width: THUMB_WIDTH, height: THUMB_HEIGHT };
+  const ratio = typeof window === 'undefined' ? 1 : window.devicePixelRatio || 1;
+  const key: ThumbnailKey = {
+    documentId,
+    page: page.index,
+    revision: page.revision ?? 0,
+    width: Math.round(frame.width * ratio),
+    height: Math.round(frame.height * ratio),
+  };
+  const { documentId: keyDoc, page: keyPage, revision, width, height } = key;
+  const url = useSyncExternalStore(loader?.subscribe ?? noSubscribe, () => loader?.get(key));
+  useEffect(() => {
+    if (!loader) return undefined;
+    return loader.want({ documentId: keyDoc, page: keyPage, revision, width, height });
+  }, [loader, keyDoc, keyPage, revision, width, height]);
+
+  const flags: string[] = [];
+  if (scan) flags.push(recognizing ? t.pages.scanRecognizing : t.pages.scan);
+  return (
+    <div
+      id={id}
+      role="option"
+      aria-selected={selected}
+      aria-current={current ? 'page' : undefined}
+      aria-label={[label, ...flags].join('，')}
+      data-page={page.index}
+      className={`mg-page-row${selected ? ' mg-on' : ''}${current ? ' mg-current' : ''}`}
+      style={{ top: page.index * ROW_HEIGHT, height: ROW_HEIGHT }}
+      onClick={onClick}
+      onContextMenu={onContextMenu}
+    >
+      <span className="mg-page-thumb-box">
+        <span className="mg-page-thumb" style={frame}>
+          {url ? <img src={url} alt="" draggable={false} /> : null}
+        </span>
+      </span>
+      <span className="mg-page-caption">
+        <span className="mg-page-label">{page.index + 1}</span>
+        {scan ? (
+          <span
+            className={`mg-page-flag${recognizing ? ' mg-busy' : ''}`}
+            role="img"
+            aria-label={flags[0]}
+            title={flags[0]}
+          >
+            <Icon name="scan" size={11} />
+          </span>
+        ) : null}
+        {page.overlayOnly ? (
+          // 保真校验角标，悬停说明原因（方案 8.6）
+          <span
+            className="mg-page-flag"
+            role="img"
+            aria-label={t.overlayOnly.badge}
+            title={[t.overlayOnly.badge, overlayOnlyDetail([page])].filter(Boolean).join('\n')}
+          >
+            <Icon name="lock" size={11} />
+          </span>
+        ) : null}
+        <span className="mg-page-size">
+          {format(t.pages.size, {
+            w: ptToMm(page.width).toFixed(0),
+            h: ptToMm(page.height).toFixed(0),
+          })}
+        </span>
+      </span>
+    </div>
+  );
+}
+
+function noSubscribe(): () => void {
+  return () => undefined;
 }

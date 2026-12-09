@@ -414,6 +414,12 @@ export const zhCN = {
   pages: {
     row: '第 {n} 页',
     size: '{w}×{h} mm',
+    selected: '已选 {n} 页',
+    menu: '{n} 页的操作',
+    scan: '扫描页',
+    scanRecognizing: '扫描页，正在识别文字',
+    recognize: '重新识别文字',
+    recognizeSome: '重新识别文字（{n} 页）',
   },
   /** 保真校验没有通过、只能叠加内容的页（方案 2.3）。提示条的说法照《交互设计》9.3。 */
   overlayOnly: {

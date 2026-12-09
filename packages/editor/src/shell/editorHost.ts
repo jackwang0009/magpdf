@@ -41,6 +41,17 @@ export interface EditorHost {
    * 这一页还没有识别完时什么也不做。返回的 Promise 在这一步做完（或失败）时完成，不会拒绝。
    */
   applyOcrLayer?(documentId: string, page: number): Promise<void>;
+  /**
+   * 页面面板的缩略图（《接口协议》6.3 `render.thumbnail`）：页面画进 `width` × `height` 像素的框里（保持比例），
+   * 返回 PNG 的 data URL。引擎空闲时才画，不耽误画布。不是宿主打开的文档、页不存在、出错时是 null，不会拒绝。
+   * 宿主没有这一项时页面面板只画页框。
+   */
+  pageThumbnail?(
+    documentId: string,
+    page: number,
+    width: number,
+    height: number,
+  ): Promise<string | null>;
   /** 用户要关掉整个程序（点了窗口的关闭按钮、Alt+F4）。外壳问过要不要保存再调 {@link exit}。返回取消订阅的函数。 */
   onExitRequest?(listener: () => void): () => void;
   /** 关掉程序（外壳已经问过要不要保存）。 */

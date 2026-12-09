@@ -239,6 +239,7 @@ names! {
         OCR_PAGE_KINDS = "ocr.pageKinds";
         RENDER_TILES = "render.tiles";
         RENDER_CANCEL = "render.cancel";
+        RENDER_THUMBNAIL = "render.thumbnail";
         /// 不在《接口协议》里：主进程请引擎核对槽位的代数（V06 原型加的，见 V06 报告）。
         TILE_FETCH = "tile.fetch";
         BENCH_ECHO = "bench.echo";
@@ -560,6 +561,32 @@ pub struct OcrPageKindEntry {
 #[ts(export)]
 pub struct OcrPageKindsResult {
     pub pages: Vec<OcrPageKindEntry>,
+}
+
+/// 页面面板的缩略图（《接口协议》6.3 `render.thumbnail`）。缩略图放进 `width` × `height` 的框里，保持页面的
+/// 比例。PDFium 线程空闲时才画，排在瓦片后面（方案 3.3）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RenderThumbnailParams {
+    pub doc_id: u32,
+    pub page_id: u32,
+    /// 框的宽度，像素，1–1024。
+    pub width: u32,
+    /// 框的高度，像素，1–1024。
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RenderThumbnailResult {
+    pub page_id: u32,
+    /// 缩略图的实际像素宽高。
+    pub width: u32,
+    pub height: u32,
+    /// PNG，Base64。
+    pub png: String,
 }
 
 /// 页面的保真校验状态（《接口协议》5.3、方案 2.3）。

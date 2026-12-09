@@ -38,6 +38,8 @@ import type {
   OcrPageParams,
   OcrPageResult,
   PageInfo,
+  RenderThumbnailParams,
+  RenderThumbnailResult,
   RpcError,
 } from '@magpdf/protocol';
 import type { TileProvider } from '../canvas/tileProvider';
@@ -469,6 +471,34 @@ export class EngineSession implements EditorHost {
       if (checked || !known || known.scanPages.length !== scanPages.length) {
         this.store.getState().setOcrScanPages(document.id, scanPages, checked);
       }
+    }
+  }
+
+  /** 页面面板的缩略图（见 {@link EditorHost.pageThumbnail}）。引擎重启、文档关了、出错都给 null。 */
+  async pageThumbnail(
+    documentId: string,
+    index: number,
+    width: number,
+    height: number,
+  ): Promise<string | null> {
+    const document = this.documents.get(documentId);
+    const page = document?.pages[index];
+    if (!document || !page || document.docId === null) return null;
+    const params: RenderThumbnailParams = {
+      docId: document.docId,
+      pageId: page.pageId,
+      width: Math.max(1, Math.min(1024, Math.round(width))),
+      height: Math.max(1, Math.min(1024, Math.round(height))),
+    };
+    try {
+      const result = await this.transport.request<RenderThumbnailResult>(
+        METHOD.RENDER_THUMBNAIL,
+        params,
+      );
+      return `data:image/png;base64,${result.png}`;
+    } catch (error) {
+      if (!isEngineRestarted(error)) console.error('render.thumbnail 失败', error);
+      return null;
     }
   }
 

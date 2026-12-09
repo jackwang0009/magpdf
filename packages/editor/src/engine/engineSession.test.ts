@@ -7,7 +7,12 @@ import type { HostNotice } from '../shell/editorHost';
 import { createEditorStore } from '../store/editorStore';
 import { EngineSession } from './engineSession';
 import type { EngineSessionOptions } from './engineSession';
-import { FAKE_OVERLAY_REASON, FAKE_REPLACEMENT_FONT, FakeEngine } from './fakeEngine';
+import {
+  FAKE_OVERLAY_REASON,
+  FAKE_REPLACEMENT_FONT,
+  FAKE_THUMBNAIL,
+  FakeEngine,
+} from './fakeEngine';
 import type { FakeObject, FakePage } from './fakeEngine';
 
 /** 第 1 页：300×440，不旋转。整页白底（点不中）、一行文字、一个方框。 */
@@ -956,6 +961,21 @@ describe('EngineSession：自动备份（方案 9.3）', () => {
     await flush();
     expect(snapshot()).toMatchObject({ dirty: true, name: '提单.pdf' });
     expect(notices).toEqual([{ kind: 'info', message: t.host.engineRestoredFromBackup }]);
+  });
+});
+
+describe('EngineSession：页面缩略图', () => {
+  it('向引擎要 PNG，给 data URL；页不存在、不是引擎打开的文档给 null', async () => {
+    const { engine, session } = await attached();
+    expect(await session.pageThumbnail('engine-1', 2, 96, 128.4)).toBe(
+      `data:image/png;base64,${FAKE_THUMBNAIL}`,
+    );
+    expect(engine.transport.sent(METHOD.RENDER_THUMBNAIL)).toEqual([
+      // 假引擎第 3 页的 pageId 是 22
+      { docId: 1, pageId: 22, width: 96, height: 128 },
+    ]);
+    expect(await session.pageThumbnail('engine-1', 99, 96, 128)).toBeNull();
+    expect(await session.pageThumbnail('nope', 0, 96, 128)).toBeNull();
   });
 });
 

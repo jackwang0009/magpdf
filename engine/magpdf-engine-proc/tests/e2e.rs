@@ -2225,6 +2225,72 @@ async fn an_ocr_text_layer_is_written_replaced_and_kept_across_save() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 页面面板的缩略图（`render.thumbnail`）：放进给的框里、保持页面比例，是 PNG；页面改了缩略图跟着变。
+#[tokio::test]
+async fn thumbnails_fit_the_box_and_follow_edits() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let opened = engine
+        .call(
+            method::DOC_OPEN,
+            json!({ "path": sample("freight-bl-composite.pdf") }),
+        )
+        .await;
+    let doc_id = opened["docId"].as_u64().unwrap();
+    let snapshot = engine
+        .call(method::DOC_SNAPSHOT, json!({ "docId": doc_id }))
+        .await;
+    let page = &snapshot["pages"][0];
+    let aspect = page["width"].as_f64().unwrap() / page["height"].as_f64().unwrap();
+    async fn thumbnail(engine: &mut Engine, doc_id: u64) -> Value {
+        engine
+            .call(
+                method::RENDER_THUMBNAIL,
+                json!({ "docId": doc_id, "pageId": 0, "width": 120, "height": 160 }),
+            )
+            .await
+    }
+    let before = thumbnail(&mut engine, doc_id).await;
+    let (width, height) = (
+        before["width"].as_u64().unwrap(),
+        before["height"].as_u64().unwrap(),
+    );
+    assert!(width <= 120 && height <= 160 && (width == 120 || height == 160));
+    assert!((width as f64 / height as f64 - aspect).abs() < 0.02);
+    let png = STANDARD.decode(before["png"].as_str().unwrap()).unwrap();
+    assert!(png.starts_with(b"\x89PNG"));
+    assert_eq!(before["pageId"], 0);
+
+    engine
+        .call(
+            method::COMP_PLACE,
+            json!({
+                "docId": doc_id, "baseVersion": 0, "pageId": 0,
+                "type": "code128", "params": { "content": "THUMB-1" }, "at": [100, 300],
+            }),
+        )
+        .await;
+    engine.event(event::DOC_CHANGED).await;
+    let after = thumbnail(&mut engine, doc_id).await;
+    assert_ne!(after["png"], before["png"], "页面改了，缩略图跟着变");
+
+    let too_big = engine
+        .call_err(
+            method::RENDER_THUMBNAIL,
+            json!({ "docId": doc_id, "pageId": 0, "width": 0, "height": 2000 }),
+        )
+        .await;
+    assert_eq!(too_big["code"], ErrorCode::InvalidArgument.code());
+    let missing = engine
+        .call_err(
+            method::RENDER_THUMBNAIL,
+            json!({ "docId": doc_id, "pageId": 99, "width": 100, "height": 100 }),
+        )
+        .await;
+    assert_eq!(missing["code"], ErrorCode::InvalidArgument.code());
+}
+
 #[tokio::test]
 async fn page_kinds_tell_scans_with_and_without_a_text_layer_from_regular_pages() {
     let mut engine = Engine::start(None).await;

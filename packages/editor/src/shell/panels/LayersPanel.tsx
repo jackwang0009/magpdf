@@ -1,11 +1,11 @@
 import { Icon, IconButton } from '@magpdf/ui';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { DragEvent, MouseEvent } from 'react';
-import { createPortal } from 'react-dom';
 import { format, t } from '../../i18n';
 import { activeDocument, editorStore, useEditorStore } from '../../store/editorStore';
 import type { PageObject } from '../../document/types';
 import { useEditorHost } from '../editorHost';
+import { ContextMenu, ContextMenuItem } from './ContextMenu';
 import { objectTypeIcons } from './objectTypeIcons';
 import { PanelFrame, PanelSearch } from './PanelFrame';
 
@@ -41,7 +41,6 @@ export function LayersPanel() {
   const [dragging, setDragging] = useState<readonly string[] | null>(null);
   const [drop, setDrop] = useState<DropTarget | null>(null);
   const [menu, setMenu] = useState<LayerMenu | null>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
   const documentId = doc?.snapshot.id;
   const page = doc?.snapshot.pages[doc.currentPage];
   const query = filter.trim().toLowerCase();
@@ -73,33 +72,6 @@ export function LayersPanel() {
   useEffect(() => {
     setMenu(null);
   }, [documentId, page?.index]);
-
-  useLayoutEffect(() => {
-    const popup = menuRef.current;
-    if (!shownMenu || !popup) return;
-    const { width, height } = popup.getBoundingClientRect();
-    popup.style.left = Math.max(0, Math.min(shownMenu.x, window.innerWidth - width)) + 'px';
-    popup.style.top = Math.max(0, Math.min(shownMenu.y, window.innerHeight - height)) + 'px';
-    const firstItem = popup.querySelector<HTMLButtonElement>('button:not(:disabled)') ?? popup;
-    firstItem.focus({ preventScroll: true });
-  }, [shownMenu]);
-
-  useEffect(() => {
-    if (!shownMenu) return;
-    const close = () => setMenu(null);
-    const onPointerDown = (event: PointerEvent) => {
-      if (event.target instanceof Node && menuRef.current?.contains(event.target)) return;
-      close();
-    };
-    window.addEventListener('pointerdown', onPointerDown, true);
-    window.addEventListener('resize', close);
-    window.addEventListener('scroll', close, true);
-    return () => {
-      window.removeEventListener('pointerdown', onPointerDown, true);
-      window.removeEventListener('resize', close);
-      window.removeEventListener('scroll', close, true);
-    };
-  }, [shownMenu]);
 
   const openLayerMenu = (event: MouseEvent<HTMLLIElement>, object: PageObject) => {
     if (!documentId) return;
@@ -302,42 +274,23 @@ export function LayersPanel() {
       ) : (
         <p className="mg-empty">{t.documents.none}</p>
       )}
-      {shownMenu && menuObject
-        ? createPortal(
-            <div
-              ref={menuRef}
-              className="mg-menu-popup mg-layer-context-menu"
-              role="menu"
-              aria-label={menuObject.name}
-              tabIndex={-1}
-              onKeyDown={(event) => {
-                event.stopPropagation();
-                if (event.key === 'Escape') {
-                  event.preventDefault();
-                  setMenu(null);
-                  shownMenu.opener?.focus({ preventScroll: true });
-                }
-                if (event.key === 'Tab') setMenu(null);
-              }}
-            >
-              <button
-                type="button"
-                role="menuitem"
-                className="mg-menu-item"
-                disabled={!canDelete}
-                onClick={() => {
-                  if (canDelete) deleteLayers([menuObject.id]);
-                }}
-              >
-                <span className="mg-menu-check">
-                  <Icon name="trash" size={12} />
-                </span>
-                <span className="mg-menu-label">{t.menuItems.delete}</span>
-              </button>
-            </div>,
-            document.body,
-          )
-        : null}
+      {shownMenu && menuObject ? (
+        <ContextMenu
+          x={shownMenu.x}
+          y={shownMenu.y}
+          label={menuObject.name}
+          opener={shownMenu.opener}
+          className="mg-layer-context-menu"
+          onClose={() => setMenu(null)}
+        >
+          <ContextMenuItem
+            icon="trash"
+            label={t.menuItems.delete}
+            disabled={!canDelete}
+            onSelect={() => deleteLayers([menuObject.id])}
+          />
+        </ContextMenu>
+      ) : null}
     </PanelFrame>
   );
 }

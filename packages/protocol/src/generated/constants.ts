@@ -35,6 +35,7 @@ export const METHOD = {
   OCR_PAGE_KINDS: 'ocr.pageKinds',
   RENDER_TILES: 'render.tiles',
   RENDER_CANCEL: 'render.cancel',
+  RENDER_THUMBNAIL: 'render.thumbnail',
   TILE_FETCH: 'tile.fetch',
   BENCH_ECHO: 'bench.echo',
   BENCH_ROUNDTRIP: 'bench.roundtrip',

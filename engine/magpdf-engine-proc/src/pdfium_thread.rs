@@ -25,7 +25,7 @@ use magpdf_engine::save::{SaveError, write_replacing};
 use magpdf_engine::scan_page::PageKind;
 use magpdf_ipc::messages::{CheckboxParams, ComponentParams, DocInfo, SaveMode, TemplatePreview};
 use pdfium_sys::{
-    Bitmap, Document, LayerFilter, Library, Matrix, PageSurface, PixelRect, RenderFlags,
+    Bitmap, Document, LayerFilter, Library, Matrix, Page, PageSurface, PixelRect, RenderFlags,
     render_rect, render_rect_filtered,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -253,6 +253,13 @@ pub enum Job {
         page_ids: Vec<u32>,
         reply: Reply<Vec<PageKind>>,
     },
+    Thumbnail {
+        doc_id: u32,
+        page_id: u32,
+        width: u32,
+        height: u32,
+        reply: Reply<Thumbnail>,
+    },
     /// 渲染一块瓦片，返回 512×512 BGRA 和渲染时的文档版本号。`layer` 有值时只画页面的那一层。
     RenderTile {
         doc_id: u32,
@@ -402,6 +409,7 @@ impl EngineHandle {
                     background: VecDeque::new(),
                     queued: HashSet::new(),
                     kinds: VecDeque::new(),
+                    thumbnails: VecDeque::new(),
                     snapshots,
                 };
                 // 专用线程里同步取任务；通信线程不依赖这条线程的响应速度来处理心跳。
@@ -411,7 +419,10 @@ impl EngineHandle {
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
                         Err(std::sync::mpsc::TryRecvError::Empty) => {
                             // 队列空了：做一项后台工作，做完马上回头看有没有新任务。
-                            if state.kinds_step() || state.background_step() {
+                            if state.thumbnail_step()
+                                || state.kinds_step()
+                                || state.background_step()
+                            {
                                 continue;
                             }
                             // 没事可做：等新任务，有自动备份要做的话最多等到那个时刻
@@ -730,6 +741,25 @@ impl EngineHandle {
         .await
     }
 
+    /// 页面面板的缩略图：放进 `width` × `height` 像素的框里。和 [`Self::page_kinds`] 一样等 PDFium 线程
+    /// 空闲时才画，不耽误瓦片；排在页面判断、后台保真校验前面。
+    pub async fn thumbnail(
+        &self,
+        doc_id: u32,
+        page_id: u32,
+        width: u32,
+        height: u32,
+    ) -> std::result::Result<Thumbnail, EngineError> {
+        self.ask(|reply| Job::Thumbnail {
+            doc_id,
+            page_id,
+            width,
+            height,
+            reply,
+        })
+        .await
+    }
+
     /// 马上校验这几页的保真度。结论不在返回值里，而是每页一条 [`Notice::Fidelity`]。
     pub async fn check_fidelity(
         &self,
@@ -760,6 +790,8 @@ struct PdfiumState {
     queued: HashSet<(u32, usize)>,
     /// 等着在空闲时判断的 `ocr.pageKinds`，按到达的先后。排在保真校验前面：界面等着它开始自动识别。
     kinds: VecDeque<PendingKinds>,
+    /// 排着的缩略图，空闲时一张一张画。
+    thumbnails: VecDeque<PendingThumbnail>,
     /// 自动备份；`None` 时不做。
     snapshots: Option<SnapshotConfig>,
 }
@@ -770,6 +802,23 @@ struct PendingKinds {
     page_ids: Vec<u32>,
     kinds: Vec<PageKind>,
     reply: Reply<Vec<PageKind>>,
+}
+
+struct PendingThumbnail {
+    doc_id: u32,
+    page_id: u32,
+    width: u32,
+    height: u32,
+    reply: Reply<Thumbnail>,
+}
+
+/// 一页的缩略图。
+#[derive(Debug, Clone)]
+pub struct Thumbnail {
+    pub width: u32,
+    pub height: u32,
+    /// PNG，Base64。
+    pub png: String,
 }
 
 impl PdfiumState {
@@ -813,6 +862,21 @@ impl PdfiumState {
                 reply,
             } => {
                 self.queue_page_kinds(doc_id, page_ids, reply);
+            }
+            Job::Thumbnail {
+                doc_id,
+                page_id,
+                width,
+                height,
+                reply,
+            } => {
+                self.queue_thumbnail(PendingThumbnail {
+                    doc_id,
+                    page_id,
+                    width,
+                    height,
+                    reply,
+                });
             }
             Job::RenderTile {
                 doc_id,
@@ -1432,6 +1496,39 @@ impl PdfiumState {
         });
     }
 
+    fn queue_thumbnail(&mut self, pending: PendingThumbnail) {
+        if !(1..=1024).contains(&pending.width) || !(1..=1024).contains(&pending.height) {
+            let _ = pending.reply.send(Err(EngineError::InvalidArgument(
+                "缩略图的宽高要在 1–1024 之间",
+            )));
+            return;
+        }
+        if let Err(error) = self.page_of(pending.doc_id, pending.page_id) {
+            let _ = pending.reply.send(Err(error));
+            return;
+        }
+        self.thumbnails.push_back(pending);
+    }
+
+    /// 画排在最前面的那张缩略图。没有排着的返回 false。
+    fn thumbnail_step(&mut self) -> bool {
+        let Some(pending) = self.thumbnails.pop_front() else {
+            return false;
+        };
+        let result = self
+            .page_of(pending.doc_id, pending.page_id)
+            .and_then(|(document, index)| {
+                let page = document
+                    .session
+                    .page(index)
+                    .map_err(|error| EngineError::Render(error.to_string()))?;
+                page_png(&page, pending.width, pending.height)
+                    .ok_or_else(|| EngineError::Render("缩略图没有画出来".to_owned()))
+            });
+        let _ = pending.reply.send(result);
+        true
+    }
+
     /// 判断排在最前面的那个请求的下一页。没有排着的请求返回 false。
     fn kinds_step(&mut self) -> bool {
         let Some(mut pending) = self.kinds.pop_front() else {
@@ -1564,6 +1661,11 @@ fn info(d: &OpenDoc) -> DocInfo {
 
 fn template_thumbnail(document: &Document<'_>) -> Option<String> {
     let page = document.page(0).ok()?;
+    page_png(&page, 192, 192).map(|thumbnail| thumbnail.png)
+}
+
+/// 把页面画进 `max_width` × `max_height` 像素的框里（保持比例），编成 PNG。
+fn page_png(page: &Page<'_>, max_width: u32, max_height: u32) -> Option<Thumbnail> {
     let width = page.width();
     let height = page.height();
     if ![width, height]
@@ -1572,9 +1674,10 @@ fn template_thumbnail(document: &Document<'_>) -> Option<String> {
     {
         return None;
     }
-    let scale = (192.0 / width).min(192.0 / height);
-    let width = (width * scale).round().clamp(1.0, 192.0) as u32;
-    let height = (height * scale).round().clamp(1.0, 192.0) as u32;
+    let (box_width, box_height) = (max_width as f32, max_height as f32);
+    let scale = (box_width / width).min(box_height / height);
+    let width = (width * scale).round().clamp(1.0, box_width) as u32;
+    let height = (height * scale).round().clamp(1.0, box_height) as u32;
     let bitmap = page
         .render_to_size(width, height, RenderFlags::NONE, PAPER)
         .ok()?;
@@ -1587,5 +1690,9 @@ fn template_thumbnail(document: &Document<'_>) -> Option<String> {
         writer.write_image_data(&bitmap.to_rgba()).ok()?;
         writer.finish().ok()?;
     }
-    Some(STANDARD.encode(bytes))
+    Some(Thumbnail {
+        width,
+        height,
+        png: STANDARD.encode(bytes),
+    })
 }

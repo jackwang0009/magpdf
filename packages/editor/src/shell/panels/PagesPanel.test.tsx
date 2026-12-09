@@ -1,0 +1,251 @@
+// @vitest-environment jsdom
+import { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import type { Root } from 'react-dom/client';
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import type { CanvasController } from '../../canvas/canvasController';
+import type { DocumentEditor } from '../../document/documentEditor';
+import { format, t } from '../../i18n';
+import { editorStore } from '../../store/editorStore';
+import { EditorHostContext } from '../editorHost';
+import type { EditorHost } from '../editorHost';
+import { ShellContext } from '../shellContext';
+import type { ShellCommands } from '../shellContext';
+import { PagesPanel } from './PagesPanel';
+
+declare global {
+  // React 要求测试环境显式声明支持 act()
+  var IS_REACT_ACT_ENVIRONMENT: boolean | undefined;
+}
+
+beforeAll(() => {
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+});
+
+const ID = 'pages-doc';
+let root: Root | null = null;
+let container: HTMLDivElement | null = null;
+let scrolledTo: number[] = [];
+
+beforeEach(() => {
+  scrolledTo = [];
+  editorStore.getState().openDocument({
+    id: ID,
+    name: '提单.pdf',
+    dirty: false,
+    version: 0,
+    pages: [0, 1, 2, 3].map((index) => ({
+      index,
+      width: index === 3 ? 800 : 600,
+      height: index === 3 ? 600 : 800,
+      objects: [],
+    })),
+  });
+});
+
+afterEach(() => {
+  act(() => root?.unmount());
+  container?.remove();
+  root = null;
+  container = null;
+  editorStore.getState().closeDocument(ID);
+});
+
+interface FakeHost extends EditorHost {
+  readonly thumbnails: { page: number; width: number; height: number }[];
+  readonly recognized: unknown[][];
+}
+
+function fakeHost(editable = true): FakeHost {
+  const thumbnails: FakeHost['thumbnails'] = [];
+  const recognized: unknown[][] = [];
+  return {
+    thumbnails,
+    recognized,
+    openDocument: () => Promise.resolve(),
+    tileProvider: () => undefined,
+    documentEditor: () => (editable ? ({} as DocumentEditor) : undefined),
+    onNotice: () => () => undefined,
+    pageThumbnail: (_documentId, page, width, height) => {
+      thumbnails.push({ page, width, height });
+      return Promise.resolve(`data:image/png;base64,page-${page}`);
+    },
+    recognizePage: (...args) => {
+      recognized.push(args);
+      return Promise.resolve();
+    },
+  };
+}
+
+const commands = {
+  controller: () =>
+    ({
+      scrollToPage: (index: number) => {
+        scrolledTo.push(index);
+      },
+    }) as unknown as CanvasController,
+} as ShellCommands;
+
+async function render(host: EditorHost | null): Promise<HTMLDivElement> {
+  container = document.createElement('div');
+  document.body.append(container);
+  root = createRoot(container);
+  await act(async () => {
+    root!.render(
+      <ShellContext.Provider value={commands}>
+        <EditorHostContext.Provider value={host}>
+          <PagesPanel />
+        </EditorHostContext.Provider>
+      </ShellContext.Provider>,
+    );
+    await Promise.resolve();
+  });
+  return container;
+}
+
+function rows(): HTMLElement[] {
+  return [...container!.querySelectorAll<HTMLElement>('[role="option"]')];
+}
+
+function click(element: Element, init: MouseEventInit = {}) {
+  act(() => {
+    element.dispatchEvent(new MouseEvent('click', { bubbles: true, ...init }));
+  });
+}
+
+function key(name: string, init: KeyboardEventInit = {}) {
+  const list = container!.querySelector('[role="listbox"]')!;
+  act(() => {
+    list.dispatchEvent(new KeyboardEvent('keydown', { key: name, bubbles: true, ...init }));
+  });
+}
+
+function doc() {
+  return editorStore.getState().documents[ID]!;
+}
+
+describe('PagesPanel', () => {
+  it('每页一张缩略图，按页面比例放进框里；当前页标出来', async () => {
+    const host = fakeHost();
+    await render(host);
+    expect(rows()).toHaveLength(4);
+    expect(rows()[0]!.getAttribute('aria-current')).toBe('page');
+    expect(host.thumbnails.map((t) => t.page).sort()).toEqual([0, 1, 2, 3]);
+    // 竖页 600×800 放进 96×128 正好填满；横页按宽度
+    expect(host.thumbnails.find((t) => t.page === 0)).toMatchObject({ width: 96, height: 128 });
+    expect(host.thumbnails.find((t) => t.page === 3)).toMatchObject({ width: 96, height: 72 });
+    const image = rows()[1]!.querySelector('img');
+    expect(image?.getAttribute('src')).toBe('data:image/png;base64,page-1');
+  });
+
+  it('页面改了（修订号变了）重新要缩略图', async () => {
+    const host = fakeHost();
+    await render(host);
+    const before = host.thumbnails.length;
+    await act(async () => {
+      const snapshot = doc().snapshot;
+      editorStore.getState().updateSnapshot(ID, {
+        ...snapshot,
+        pages: snapshot.pages.map((page) => (page.index === 2 ? { ...page, revision: 5 } : page)),
+      });
+      await Promise.resolve();
+    });
+    expect(host.thumbnails.slice(before).map((t) => t.page)).toEqual([2]);
+  });
+
+  it('点一页翻过去；Ctrl 点加选、减选；Shift 点选一段', async () => {
+    await render(fakeHost());
+    click(rows()[2]!);
+    expect(doc().currentPage).toBe(2);
+    expect(scrolledTo).toEqual([2]);
+    expect(doc().pageSelection).toEqual([2]);
+
+    click(rows()[0]!, { ctrlKey: true });
+    expect(doc().pageSelection).toEqual([0, 2]);
+    expect(scrolledTo).toEqual([2]);
+    click(rows()[2]!, { ctrlKey: true });
+    expect(doc().pageSelection).toEqual([0]);
+    // Shift 点从最后点的那一页选起
+    click(rows()[3]!, { shiftKey: true });
+    expect(doc().pageSelection).toEqual([2, 3]);
+
+    click(rows()[0]!);
+    click(rows()[3]!, { shiftKey: true });
+    expect(doc().pageSelection).toEqual([0, 1, 2, 3]);
+    expect(rows().filter((row) => row.getAttribute('aria-selected') === 'true')).toHaveLength(4);
+    expect(container!.textContent).toContain(format(t.pages.selected, { n: 4 }));
+  });
+
+  it('上下键换页，Shift 加上下键选一段，Ctrl+A 全选', async () => {
+    await render(fakeHost());
+    key('ArrowDown');
+    expect(doc().currentPage).toBe(1);
+    expect(doc().pageSelection).toEqual([1]);
+    key('ArrowDown', { shiftKey: true });
+    key('ArrowDown', { shiftKey: true });
+    expect(doc().currentPage).toBe(3);
+    expect(doc().pageSelection).toEqual([1, 2, 3]);
+    key('Home');
+    expect(doc().pageSelection).toEqual([0]);
+    key('a', { ctrlKey: true });
+    expect(doc().pageSelection).toEqual([0, 1, 2, 3]);
+  });
+
+  it('扫描页带标记，正在识别的那一页说明在识别', async () => {
+    await render(fakeHost());
+    act(() => {
+      editorStore.getState().setOcrScanPages(ID, [1, 2], true);
+      editorStore.getState().setOcrPage(ID, 2, { status: 'running', language: 'mixed' });
+    });
+    expect(rows()[0]!.querySelector('.mg-page-flag')).toBeNull();
+    expect(rows()[1]!.getAttribute('aria-label')).toBe(
+      `${format(t.pages.row, { n: 2 })}，${t.pages.scan}`,
+    );
+    expect(rows()[2]!.querySelector('.mg-page-flag.mg-busy')?.getAttribute('title')).toBe(
+      t.pages.scanRecognizing,
+    );
+  });
+
+  it('右键菜单：选中的几页重新识别文字；右键没选中的页只对那一页', async () => {
+    const host = fakeHost();
+    await render(host);
+    click(rows()[1]!);
+    click(rows()[3]!, { ctrlKey: true });
+    act(() => {
+      rows()[3]!.dispatchEvent(
+        new MouseEvent('contextmenu', { bubbles: true, clientX: 10, clientY: 10 }),
+      );
+    });
+    const item = document.querySelector<HTMLButtonElement>('.mg-page-context-menu button')!;
+    expect(item.textContent).toBe(format(t.pages.recognizeSome, { n: 2 }));
+    click(item);
+    expect(host.recognized).toEqual([
+      [ID, 1, 'mixed'],
+      [ID, 3, 'mixed'],
+    ]);
+    expect(document.querySelector('.mg-page-context-menu')).toBeNull();
+
+    act(() => {
+      rows()[0]!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true }));
+    });
+    expect(doc().pageSelection).toEqual([0]);
+    const single = document.querySelector<HTMLButtonElement>('.mg-page-context-menu button')!;
+    expect(single.textContent).toBe(t.pages.recognize);
+    key('Escape');
+  });
+
+  it('宿主不能识别（不是宿主打开的文档）时菜单项不能点；没有宿主时只画页框', async () => {
+    await render(fakeHost(false));
+    act(() => {
+      rows()[0]!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true }));
+    });
+    expect(
+      document.querySelector<HTMLButtonElement>('.mg-page-context-menu button')!.disabled,
+    ).toBe(true);
+    act(() => root?.unmount());
+    container?.remove();
+    await render(null);
+    expect(rows()).toHaveLength(4);
+    expect(container!.querySelector('img')).toBeNull();
+  });
+});

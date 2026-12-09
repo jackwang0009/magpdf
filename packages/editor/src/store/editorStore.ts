@@ -49,6 +49,8 @@ export interface DocumentState {
   readonly ocrHighlight?: OcrHighlight;
   /** 后台自动识别扫描页（方案 6.2 第 5 步）。开始问引擎哪些页是扫描页之前没有这一项 */
   readonly ocrAuto?: OcrAutoState;
+  /** 页面面板里选中的页（页序号，从小到大）。没有选过时没有这一项，当作只选了当前页 */
+  readonly pageSelection?: readonly number[];
 }
 
 export type ComponentView = 'grid' | 'list';
@@ -137,6 +139,8 @@ export interface EditorState {
   setOcrScanPages(id: string, scanPages: readonly number[], checked: boolean): void;
   /** 暂停、继续后台自动识别。 */
   setOcrAutoPaused(id: string, paused: boolean): void;
+  /** 页面面板里选中这几页（去掉重复和不存在的页，排好序）。 */
+  setPageSelection(id: string, pages: readonly number[]): void;
   setOcrLanguage(language: OcrLanguage): void;
   requestOcrFind(): void;
   setPlacing(placement: Placement | null): void;
@@ -481,6 +485,19 @@ export function createEditorStore(): EditorStore {
             ? doc
             : { ...doc, ocrAuto: { ...doc.ocrAuto, paused } },
         );
+      },
+
+      setPageSelection(id, pages) {
+        updateDocument(id, (doc) => {
+          const count = doc.snapshot.pages.length;
+          const next = [...new Set(pages)]
+            .filter((page) => Number.isInteger(page) && page >= 0 && page < count)
+            .sort((a, b) => a - b);
+          const same =
+            doc.pageSelection?.length === next.length &&
+            next.every((page, i) => doc.pageSelection?.[i] === page);
+          return same ? doc : { ...doc, pageSelection: next };
+        });
       },
 
       setOcrLanguage(language) {
