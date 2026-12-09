@@ -226,6 +226,7 @@ names! {
         EDIT_SET_STYLE = "edit.setStyle";
         EDIT_Z_ORDER = "edit.zOrder";
         EDIT_DELETE = "edit.delete";
+        PAGE_ROTATE = "page.rotate";
         HISTORY_UNDO = "history.undo";
         HISTORY_REDO = "history.redo";
         HISTORY_LIST = "history.list";
@@ -607,7 +608,7 @@ pub enum Fidelity {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct PageInfo {
-    /// 页面在会话内的编号。原型还没有页面命令，它等于页序号。
+    /// 页面在会话内的编号。原型只有不改页序的页面命令（`page.rotate`），它等于页序号。
     pub page_id: u32,
     pub index: u32,
     /// 显示宽度（pt），已经按页面旋转换好宽高。
@@ -1082,6 +1083,18 @@ pub struct EditDeleteParams {
     pub ids: Vec<u64>,
 }
 
+/// `page.rotate` 的参数（《接口协议》6.2）。只改页面的 `/Rotate`，内容不动；只能叠加内容的页也能转。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PageRotateParams {
+    pub doc_id: u32,
+    pub base_version: u32,
+    pub page_ids: Vec<u32>,
+    /// 90 的倍数，正的顺时针。转整圈什么也不做（不推送 `doc.changed`，版本号不变）。
+    pub angle: i32,
+}
+
 /// `history.undo`、`history.redo`、`history.list` 的参数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -1153,7 +1166,8 @@ pub struct DocChanged {
     pub doc_id: u32,
     pub version: u32,
     pub changes: Vec<PageChange>,
-    /// 页面的增删或顺序有没有变。原型还没有页面命令，恒为 false。
+    /// 页面本身有没有变（增删、顺序、旋转、尺寸），变了界面要重新取页面列表的显示宽高。原型只有
+    /// `page.rotate`（以及撤销、重做它）会让它为真。
     pub pages_changed: bool,
 }
 

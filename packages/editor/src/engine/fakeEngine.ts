@@ -33,6 +33,7 @@ import type {
   OcrPageKindsParams,
   OcrPageKindsResult,
   PageInfo,
+  PageRotateParams,
   RenderThumbnailParams,
   RenderThumbnailResult,
   RpcError,
@@ -78,10 +79,10 @@ export const FAKE_REPLACEMENT_FONT = 'SimHei';
 
 export interface FakePage {
   readonly pageId: number;
-  /** 显示尺寸 */
-  readonly width: number;
-  readonly height: number;
-  readonly rotate: number;
+  /** 显示尺寸（`page.rotate` 转 90° 时宽高对调） */
+  width: number;
+  height: number;
+  rotate: number;
   readonly cropBox: UserBox;
   objects: FakeObject[];
   /** 为真时这一页通不过保真校验：修改命令被拒绝，校验的结论是“只能叠加内容” */
@@ -119,6 +120,8 @@ interface Step {
   readonly label: string;
   readonly time?: number;
   readonly pages: readonly number[];
+  /** 页面本身变了（旋转）：`doc.changed` 带 `pagesChanged` */
+  readonly pagesChanged?: boolean;
   readonly forward: () => void;
   readonly backward: () => void;
 }
@@ -231,6 +234,8 @@ export class FakeEngine {
         return null;
       case METHOD.EDIT_TRANSFORM:
         return this.transform(params as EditTransformParams);
+      case METHOD.PAGE_ROTATE:
+        return this.rotatePages(params as PageRotateParams);
       case METHOD.EDIT_DELETE:
         return this.remove(params as EditDeleteParams);
       case METHOD.EDIT_SET_STYLE:
@@ -462,6 +467,36 @@ export class FakeEngine {
       backward: () => {
         for (const [index, objects] of before) document.pages[index]!.objects = [...objects];
       },
+    });
+  }
+
+  /** 旋转页面：显示宽高按转的圈数对调，`rotate` 跟着变；转整圈什么也不做（和真引擎一样）。 */
+  private rotatePages(params: PageRotateParams): EditResult {
+    const document = this.document(params.docId);
+    this.checkVersion(document, params.baseVersion);
+    if (params.angle % 90 !== 0 || params.pageIds.length === 0) {
+      throw invalid('angle 要是 90 的倍数，pageIds 不能是空的');
+    }
+    const indices = [...new Set(params.pageIds)].map((pageId) => {
+      const index = document.pages.findIndex((page) => page.pageId === pageId);
+      if (index < 0) throw invalid(`页面 ${pageId} 不存在`);
+      return index;
+    });
+    const turns = (((params.angle / 90) % 4) + 4) % 4;
+    if (turns === 0) return { version: document.version };
+    const turn = (by: number) => {
+      for (const index of indices) {
+        const page = document.pages[index]!;
+        page.rotate = (page.rotate + by * 90 + 360) % 360;
+        if (by % 2 !== 0) [page.width, page.height] = [page.height, page.width];
+      }
+    };
+    return this.commit(document, {
+      label: indices.length === 1 ? `旋转第 ${indices[0]! + 1} 页` : `旋转 ${indices.length} 页`,
+      pages: indices,
+      pagesChanged: true,
+      forward: () => turn(turns),
+      backward: () => turn(-turns),
     });
   }
 
@@ -756,7 +791,7 @@ export class FakeEngine {
     step.forward();
     document.undo.push({ ...step, time: Date.now() });
     document.redo.length = 0;
-    return this.changed(document, step.pages);
+    return this.changed(document, step.pages, step.pagesChanged);
   }
 
   private historyList(params: HistoryParams): HistoryList {
@@ -775,6 +810,7 @@ export class FakeEngine {
       throw invalid(`历史记录跳不到第 ${params.index} 步`);
     }
     const pages = new Set<number>();
+    let pagesChanged = false;
     let steps = 0;
     while (document.undo.length !== params.index) {
       const back = document.undo.length > params.index;
@@ -783,11 +819,12 @@ export class FakeEngine {
       else step.forward();
       (back ? document.redo : document.undo).push(step);
       step.pages.forEach((page) => pages.add(page));
+      pagesChanged ||= step.pagesChanged ?? false;
       steps++;
     }
     if (steps === 0) return { version: document.version };
     document.version += steps - 1;
-    return this.changed(document, [...pages]);
+    return this.changed(document, [...pages], pagesChanged);
   }
 
   private history(params: HistoryParams, direction: 'undo' | 'redo'): EditResult {
@@ -800,11 +837,15 @@ export class FakeEngine {
     if (direction === 'undo') step.backward();
     else step.forward();
     to.push(step);
-    return this.changed(document, step.pages);
+    return this.changed(document, step.pages, step.pagesChanged);
   }
 
   /** 版本号加 1，发 `doc.changed`，给出应答。 */
-  private changed(document: FakeDocument, pages: readonly number[]): EditResult {
+  private changed(
+    document: FakeDocument,
+    pages: readonly number[],
+    pagesChanged = false,
+  ): EditResult {
     document.version += 1;
     const event: DocChanged = {
       docId: document.docId,
@@ -815,7 +856,7 @@ export class FakeEngine {
         removed: [],
         modified: [],
       })),
-      pagesChanged: false,
+      pagesChanged,
     };
     if (this.eventFirst) this.transport.emit(EVENT.DOC_CHANGED, event);
     // 应答交到界面要过两个微任务，再晚一点发事件就是“应答先到”

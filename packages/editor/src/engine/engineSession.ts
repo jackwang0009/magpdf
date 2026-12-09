@@ -38,6 +38,7 @@ import type {
   OcrPageParams,
   OcrPageResult,
   PageInfo,
+  PageRotateParams,
   RenderThumbnailParams,
   RenderThumbnailResult,
   RpcError,
@@ -472,6 +473,31 @@ export class EngineSession implements EditorHost {
         this.store.getState().setOcrScanPages(document.id, scanPages, checked);
       }
     }
+  }
+
+  /**
+   * 旋转这几页（见 {@link EditorHost.rotatePages}）。和别的修改一样排进这份文档的队列；`doc.changed`
+   * 带着 `pagesChanged` 到了，这几页的尺寸、旋转和对象重新取（见 {@link onDocumentChanged}）。
+   */
+  rotatePages(documentId: string, pages: readonly number[], angle: number): Promise<void> {
+    const document = this.documents.get(documentId);
+    const indices = [...new Set(pages)].filter((index) => document?.pages[index]);
+    if (!document || indices.length === 0 || angle % 90 !== 0 || angle % 360 === 0) {
+      return Promise.resolve();
+    }
+    const pageIds = indices.map((index) => document.pages[index]!.pageId);
+    return new Promise((done) => {
+      this.enqueue(document, indices, async () => {
+        try {
+          await this.command(document, METHOD.PAGE_ROTATE, (docId, baseVersion) => {
+            const params: PageRotateParams = { docId, baseVersion, pageIds, angle };
+            return params;
+          });
+        } finally {
+          done();
+        }
+      });
+    });
   }
 
   /** 页面面板的缩略图（见 {@link EditorHost.pageThumbnail}）。引擎重启、文档关了、出错都给 null。 */
@@ -1305,6 +1331,14 @@ export class EngineSession implements EditorHost {
       const rect = area && display ? userBoxToPageRect(display, area) : null;
       repainted.set(index, { revision: ++this.revision, rect });
     }
+    if (change.pagesChanged) {
+      // 页面转了：显示矩阵作废，下面重新取对象时一起重新取；全部页的显示尺寸也重新取
+      for (const index of repainted.keys()) {
+        const page = document.pages[index];
+        if (page) page.display = null;
+      }
+      void this.refreshPageSizes(document);
+    }
     this.mutate(document, (snapshot) => ({
       ...snapshot,
       version: document.version,
@@ -1327,6 +1361,31 @@ export class EngineSession implements EditorHost {
     );
     this.store.getState().markOcrStale(document.id, stale);
     this.refreshHistory(document);
+  }
+
+  /** 页面本身变了（旋转）：重新取全部页的显示尺寸，变了的换上，画布按新的尺寸重新排页。 */
+  private async refreshPageSizes(document: EngineDocument): Promise<void> {
+    const docId = document.docId;
+    if (docId === null) return;
+    let sizes: DocSnapshot;
+    try {
+      const params: DocSnapshotParams = { docId };
+      sizes = await this.transport.request<DocSnapshot>(METHOD.DOC_SNAPSHOT, params);
+    } catch (error) {
+      if (!isEngineRestarted(error)) console.error('取页面尺寸失败', error);
+      return;
+    }
+    if (document.docId !== docId || this.documents.get(document.id) !== document) return;
+    const byIndex = new Map(sizes.pages.map((info) => [info.index, info]));
+    this.mutate(document, (snapshot) => ({
+      ...snapshot,
+      pages: snapshot.pages.map((page) => {
+        const info = byIndex.get(page.index);
+        return info && (info.width !== page.width || info.height !== page.height)
+          ? { ...page, width: info.width, height: info.height }
+          : page;
+      }),
+    }));
   }
 
   /**

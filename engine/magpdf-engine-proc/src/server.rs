@@ -815,6 +815,20 @@ async fn handle_request(
             };
             apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
         }
+        method::PAGE_ROTATE => {
+            let p: messages::PageRotateParams = decode(params)?;
+            if p.angle % 90 != 0 {
+                return Err(ErrorCode::InvalidArgument.error_with("angle 要是 90 的倍数"));
+            }
+            if p.page_ids.is_empty() {
+                return Err(ErrorCode::InvalidArgument.error_with("pageIds 不能是空的"));
+            }
+            let op = EditOp::RotatePages {
+                page_ids: p.page_ids,
+                quarter_turns: p.angle / 90,
+            };
+            apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
+        }
         method::EDIT_Z_ORDER => {
             let p: EditZOrderParams = decode(params)?;
             let op = match (p.op, p.index) {
@@ -1338,7 +1352,7 @@ fn announce_change(
                 area: page.area.map(|r| [r.left, r.bottom, r.right, r.top]),
             })
             .collect(),
-        pages_changed: false,
+        pages_changed: change.pages_changed,
     };
     engine.event_to(out, messages::event::DOC_CHANGED, &changed);
 }

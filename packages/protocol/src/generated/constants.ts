@@ -22,6 +22,7 @@ export const METHOD = {
   EDIT_SET_STYLE: 'edit.setStyle',
   EDIT_Z_ORDER: 'edit.zOrder',
   EDIT_DELETE: 'edit.delete',
+  PAGE_ROTATE: 'page.rotate',
   HISTORY_UNDO: 'history.undo',
   HISTORY_REDO: 'history.redo',
   HISTORY_LIST: 'history.list',

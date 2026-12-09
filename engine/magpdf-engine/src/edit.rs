@@ -82,6 +82,8 @@ pub struct Change {
     pub version: u64,
     /// 按页序号从小到大。
     pub pages: Vec<PageChange>,
+    /// 页面本身变了（旋转、尺寸），不只是页面上的对象：界面要重新取页面的尺寸和旋转。
+    pub pages_changed: bool,
 }
 
 /// 编辑错误。
@@ -242,6 +244,12 @@ enum Atom {
         before: Vec<ObjectId>,
         after: Vec<ObjectId>,
     },
+    /// 改一页的旋转（0–3 个 90°）。
+    Rotate {
+        page: usize,
+        before: i32,
+        after: i32,
+    },
 }
 
 /// 调整层级（《接口协议》6.5 `edit.zOrder`）。
@@ -342,10 +350,12 @@ fn now_ms() -> u64 {
 #[derive(Default)]
 struct MergedChange {
     pages: BTreeMap<usize, PageChange>,
+    pages_changed: bool,
 }
 
 impl MergedChange {
     fn add(&mut self, change: Change) {
+        self.pages_changed |= change.pages_changed;
         for page in change.pages {
             match self.pages.entry(page.page) {
                 std::collections::btree_map::Entry::Vacant(slot) => {
@@ -377,6 +387,7 @@ impl MergedChange {
         Change {
             version,
             pages: self.pages.into_values().collect(),
+            pages_changed: self.pages_changed,
         }
     }
 }
@@ -387,6 +398,8 @@ struct ChangeLog {
     pages: BTreeMap<usize, PageChange>,
     /// 各页画过对象的地方；有对象没有包围盒的页记 `None`（整页）。
     areas: BTreeMap<usize, Option<Rect>>,
+    /// 有页面转了（见 [`Change::pages_changed`]）
+    pages_changed: bool,
 }
 
 impl ChangeLog {
@@ -413,6 +426,7 @@ impl ChangeLog {
         Change {
             version,
             pages: self.pages.into_values().collect(),
+            pages_changed: self.pages_changed,
         }
     }
 }
@@ -843,6 +857,7 @@ impl<'lib> Session<'lib> {
             return Ok(Change {
                 version: self.version,
                 pages: Vec::new(),
+                pages_changed: false,
             });
         }
         let mut log = ChangeLog::default();
@@ -1079,6 +1094,46 @@ impl<'lib> Session<'lib> {
         self.apply(&mut atom, true, &mut log)?;
         self.record("更新识别文字层".to_owned(), vec![atom]);
         Ok((id, log.finish(self.version)))
+    }
+
+    /// 旋转这几页（《接口协议》6.2 `page.rotate`）：`quarter_turns` 个 90°，正的顺时针。只改页面的 `/Rotate`，
+    /// 内容不动，所以只能叠加内容的页也能转。转整圈（4 的倍数）什么也不做。页序号要在范围内（调用方查过）。
+    pub fn rotate_pages(&mut self, pages: &[usize], quarter_turns: i32) -> Result<Change> {
+        let mut unique: Vec<usize> = pages.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        if quarter_turns.rem_euclid(4) == 0 || unique.is_empty() {
+            return Ok(Change {
+                version: self.version,
+                pages: Vec::new(),
+                pages_changed: false,
+            });
+        }
+        let mut atoms = Vec::with_capacity(unique.len());
+        for &page in &unique {
+            let before = self.doc.page_geometry(page)?.rotation;
+            atoms.push(Atom::Rotate {
+                page,
+                before,
+                after: (before + quarter_turns).rem_euclid(4),
+            });
+        }
+        let mut log = ChangeLog::default();
+        for i in 0..atoms.len() {
+            if let Err(error) = self.apply(&mut atoms[i], true, &mut log) {
+                let mut scratch = ChangeLog::default();
+                for atom in atoms[..i].iter_mut().rev() {
+                    let _ = self.apply(atom, false, &mut scratch);
+                }
+                return Err(error);
+            }
+        }
+        let label = match unique.as_slice() {
+            [page] => format!("旋转第 {} 页", page + 1),
+            _ => format!("旋转 {} 页", unique.len()),
+        };
+        self.record(label, atoms);
+        Ok(log.finish(self.version))
     }
 
     /// 完整重写成一份新文件的字节（方案 9.1，见 [`crate::save`]）。不改文档，撤销记录照旧。
@@ -1525,6 +1580,19 @@ impl<'lib> Session<'lib> {
                 let (page, moved, target) = (*page, moved.clone(), target.clone());
                 self.arrange(page, &moved, &target, log)?;
             }
+            Atom::Rotate {
+                page,
+                before,
+                after,
+            } => {
+                let page = *page;
+                let rotation = if forward { *after } else { *before };
+                self.doc.release_pages(KEPT_PAGES);
+                self.doc.keep_page(page)?.set_rotation(rotation);
+                log.page(page);
+                log.painted(page, None);
+                log.pages_changed = true;
+            }
         }
         Ok(())
     }
@@ -1949,6 +2017,48 @@ mod tests {
     fn fill_of(session: &Session<'_>, z: usize) -> Rgba {
         let page = session.doc.page(0).unwrap();
         page.object(z).unwrap().fill_color().unwrap()
+    }
+
+    /// 旋转页面：宽高对调、`pages_changed`、对象原样；撤销、重做；转整圈什么也不做。
+    #[test]
+    fn pages_rotate_and_undo() {
+        with_session(|session| {
+            let id = session.objects(0).unwrap()[0].id;
+            let bounds = session.objects(0).unwrap()[0].bounds;
+            let size = |session: &Session<'_>| {
+                let page = session.doc.page(0).unwrap();
+                (page.width().round(), page.height().round(), page.rotation())
+            };
+            assert_eq!(size(session), (200.0, 100.0, 0));
+
+            let change = session.rotate_pages(&[0, 0], 1).unwrap();
+            assert!(change.pages_changed);
+            assert_eq!(change.version, 1);
+            assert_eq!(change.pages.len(), 1);
+            assert_eq!(change.pages[0].area, None, "整页重画");
+            assert_eq!(size(session), (100.0, 200.0, 1));
+            // 对象在 PDF 用户空间里没动
+            assert_eq!(session.objects(0).unwrap()[0].id, id);
+            assert_eq!(session.objects(0).unwrap()[0].bounds, bounds);
+            assert_eq!(
+                session.history().entries.last().unwrap().label,
+                "旋转第 1 页"
+            );
+
+            session.rotate_pages(&[0], -3).unwrap();
+            assert_eq!(size(session), (200.0, 100.0, 2));
+            assert!(session.undo().unwrap().pages_changed);
+            assert_eq!(size(session), (100.0, 200.0, 1));
+            session.undo().unwrap();
+            assert_eq!(size(session), (200.0, 100.0, 0));
+            session.redo().unwrap();
+            assert_eq!(size(session), (100.0, 200.0, 1));
+
+            let version = session.version();
+            let nothing = session.rotate_pages(&[0], 4).unwrap();
+            assert!(nothing.pages.is_empty() && !nothing.pages_changed);
+            assert_eq!(session.version(), version);
+        });
     }
 
     #[test]

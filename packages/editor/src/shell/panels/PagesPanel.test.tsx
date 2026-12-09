@@ -54,14 +54,17 @@ afterEach(() => {
 interface FakeHost extends EditorHost {
   readonly thumbnails: { page: number; width: number; height: number }[];
   readonly recognized: unknown[][];
+  readonly rotated: unknown[][];
 }
 
 function fakeHost(editable = true): FakeHost {
   const thumbnails: FakeHost['thumbnails'] = [];
   const recognized: unknown[][] = [];
+  const rotated: unknown[][] = [];
   return {
     thumbnails,
     recognized,
+    rotated,
     openDocument: () => Promise.resolve(),
     tileProvider: () => undefined,
     documentEditor: () => (editable ? ({} as DocumentEditor) : undefined),
@@ -74,7 +77,19 @@ function fakeHost(editable = true): FakeHost {
       recognized.push(args);
       return Promise.resolve();
     },
+    rotatePages: (...args) => {
+      rotated.push(args);
+      return Promise.resolve();
+    },
   };
+}
+
+/** 打开着的右键菜单里，文字是 `label` 的那一项。 */
+function menuItem(label: string): HTMLButtonElement {
+  const items = [...document.querySelectorAll<HTMLButtonElement>('.mg-page-context-menu button')];
+  const item = items.find((button) => button.textContent === label);
+  if (!item) throw new Error(`菜单里没有“${label}”：${items.map((b) => b.textContent).join('、')}`);
+  return item;
 }
 
 const commands = {
@@ -206,42 +221,57 @@ describe('PagesPanel', () => {
     );
   });
 
+  function openMenuOn(index: number) {
+    act(() => {
+      rows()[index]!.dispatchEvent(
+        new MouseEvent('contextmenu', { bubbles: true, clientX: 10, clientY: 10 }),
+      );
+    });
+  }
+
   it('右键菜单：选中的几页重新识别文字；右键没选中的页只对那一页', async () => {
     const host = fakeHost();
     await render(host);
     click(rows()[1]!);
     click(rows()[3]!, { ctrlKey: true });
-    act(() => {
-      rows()[3]!.dispatchEvent(
-        new MouseEvent('contextmenu', { bubbles: true, clientX: 10, clientY: 10 }),
-      );
-    });
-    const item = document.querySelector<HTMLButtonElement>('.mg-page-context-menu button')!;
-    expect(item.textContent).toBe(format(t.pages.recognizeSome, { n: 2 }));
-    click(item);
+    openMenuOn(3);
+    click(menuItem(format(t.pages.recognizeSome, { n: 2 })));
     expect(host.recognized).toEqual([
       [ID, 1, 'mixed'],
       [ID, 3, 'mixed'],
     ]);
     expect(document.querySelector('.mg-page-context-menu')).toBeNull();
 
-    act(() => {
-      rows()[0]!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true }));
-    });
+    openMenuOn(0);
     expect(doc().pageSelection).toEqual([0]);
-    const single = document.querySelector<HTMLButtonElement>('.mg-page-context-menu button')!;
-    expect(single.textContent).toBe(t.pages.recognize);
-    key('Escape');
+    click(menuItem(t.pages.recognize));
+    expect(host.recognized.at(-1)).toEqual([ID, 0, 'mixed']);
   });
 
-  it('宿主不能识别（不是宿主打开的文档）时菜单项不能点；没有宿主时只画页框', async () => {
+  it('右键菜单：选中的几页顺时针、逆时针转 90°，转 180°', async () => {
+    const host = fakeHost();
+    await render(host);
+    click(rows()[0]!);
+    click(rows()[2]!, { shiftKey: true });
+    openMenuOn(1);
+    click(menuItem(t.pages.rotateRight));
+    openMenuOn(1);
+    click(menuItem(t.pages.rotateLeft));
+    openMenuOn(3);
+    click(menuItem(t.pages.rotateHalf));
+    expect(host.rotated).toEqual([
+      [ID, [0, 1, 2], 90],
+      [ID, [0, 1, 2], -90],
+      [ID, [3], 180],
+    ]);
+  });
+
+  it('不是宿主打开的文档时菜单项不能点；没有宿主时只画页框', async () => {
     await render(fakeHost(false));
-    act(() => {
-      rows()[0]!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true }));
-    });
-    expect(
-      document.querySelector<HTMLButtonElement>('.mg-page-context-menu button')!.disabled,
-    ).toBe(true);
+    openMenuOn(0);
+    for (const label of [t.pages.rotateRight, t.pages.rotateLeft, t.pages.recognize]) {
+      expect(menuItem(label).disabled).toBe(true);
+    }
     act(() => root?.unmount());
     container?.remove();
     await render(null);

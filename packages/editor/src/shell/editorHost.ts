@@ -52,6 +52,12 @@ export interface EditorHost {
     width: number,
     height: number,
   ): Promise<string | null>;
+  /**
+   * 旋转这几页（《接口协议》6.2 `page.rotate`）：`angle` 是 90 的倍数，正的顺时针。只改页面的旋转，内容不动，
+   * 只能叠加内容的页也能转。是一步可以撤销的修改；失败按修改失败提示用户。返回的 Promise 在这一步做完
+   * （或失败）时完成，不会拒绝。
+   */
+  rotatePages?(documentId: string, pages: readonly number[], angle: number): Promise<void>;
   /** 用户要关掉整个程序（点了窗口的关闭按钮、Alt+F4）。外壳问过要不要保存再调 {@link exit}。返回取消订阅的函数。 */
   onExitRequest?(listener: () => void): () => void;
   /** 关掉程序（外壳已经问过要不要保存）。 */

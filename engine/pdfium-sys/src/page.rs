@@ -185,6 +185,13 @@ impl<'doc> Page<'doc> {
         unsafe { raw::FPDFPage_GetRotation(self.handle) }
     }
 
+    /// 改页面旋转（页面字典的 `/Rotate`）：0、1、2、3 分别表示 0°、90°、180°、270°，别的值按 4 取余。
+    /// 之后 [`Page::width`]、[`Page::height`] 是转过之后的尺寸；内容不动。
+    pub fn set_rotation(&self, rotation: i32) {
+        // SAFETY: handle 有效；PDFium 改页面字典的 /Rotate，并按它更新页面尺寸。
+        unsafe { raw::FPDFPage_SetRotation(self.handle, rotation.rem_euclid(4)) }
+    }
+
     /// 页面的可见区域（PDF 用户空间，未经旋转）：CropBox 与 MediaBox 的交集，角点已经按大小排好。
     /// 对象坐标换算到显示坐标要用它的原点和页面旋转，[`Page::width`]、[`Page::height`] 是换算之后的尺寸。
     pub fn bounding_box(&self) -> Option<Rect> {

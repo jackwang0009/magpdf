@@ -1,6 +1,7 @@
 /**
  * 页面面板（《交互设计》5.4）：打开三页的样本（各页旋转不同），切到「页面」面板：每页一张引擎画的缩略图，
  * 比例和页面的显示宽高一致、上面有内容（不是一片白）。点第 3 页翻过去，Ctrl 点第 1 页加选。
+ * 右键「顺时针旋转 90°」：选中的两页显示宽高对调，缩略图和画布跟着变；Ctrl+Z 转回来。
  *
  * 用 struct-page-rotate.pdf（三页，横的 300×200 pt，/Rotate 90、180、270：显示出来竖、横、竖）。
  *
@@ -18,6 +19,7 @@ import { join, resolve } from 'node:path';
 import {
   cleanUp,
   connect,
+  editSettled,
   launchApp,
   parkMouse,
   repo,
@@ -107,11 +109,55 @@ try {
   assert.equal(after.currentPage, 2, 'Ctrl 点不翻页');
   await page.locator('.mg-pages').screenshot({ path: join(shots, 'pages-panel.png') });
 
+  // 右键选中的页，顺时针转 90°：第 1、3 页宽高对调，第 2 页不动；缩略图重新画成新的比例
+  await rows.nth(0).click({ button: 'right' });
+  await page.locator('.mg-page-context-menu button', { hasText: '顺时针旋转 90°' }).click();
+  await editSettled(page, 1, '旋转两页');
+  const swapped = sizes.map(([width, height], index) =>
+    index === 1 ? [width, height] : [height, width],
+  );
+  await waitFor(
+    '页面尺寸换成转过之后的',
+    async () => JSON.stringify((await pagesState(page)).sizes) === JSON.stringify(swapped),
+    5_000,
+  );
+  const rotated = await waitFor(
+    '缩略图换成新的比例',
+    async () => {
+      const all = await thumbnails(page);
+      if (!all.every(Boolean)) return null;
+      const fits = all.every(
+        (t, i) => Math.abs(t.width / t.height - swapped[i][0] / swapped[i][1]) < 0.05,
+      );
+      return fits ? all : null;
+    },
+    10_000,
+  );
+  const layout = await page.evaluate(() => {
+    const layout = window.__magpdf.controller().pageLayout;
+    return [0, 1, 2].map((i) => {
+      const size = layout.pageSize(i);
+      return [size.width, size.height];
+    });
+  });
+  assert.deepEqual(layout, swapped, '画布按转过之后的尺寸排页');
+  await page.screenshot({ path: join(shots, 'pages-rotated.png') });
+
+  // 撤销：转回来
+  await page.keyboard.press('Control+z');
+  await editSettled(page, 2, '撤销旋转');
+  await waitFor(
+    '撤销之后尺寸复原',
+    async () => JSON.stringify((await pagesState(page)).sizes) === JSON.stringify(sizes),
+    5_000,
+  );
+
   console.log(
     JSON.stringify({
       thumbnails: shown.map(({ width, height }) => [width, height]),
       thumbnailsMs,
       selection: after.selection,
+      rotated: rotated.map(({ width, height }) => [width, height]),
     }),
   );
 } finally {

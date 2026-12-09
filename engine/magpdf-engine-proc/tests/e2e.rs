@@ -2225,6 +2225,85 @@ async fn an_ocr_text_layer_is_written_replaced_and_kept_across_save() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 旋转页面（`page.rotate`）：显示宽高对调，`doc.changed` 的 `pagesChanged` 为真；撤销转回来；角度不是 90 的倍数、
+/// 页不存在时拒绝；转整圈什么也不做。
+#[tokio::test]
+async fn pages_are_rotated_and_rotation_is_undone() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let opened = engine
+        .call(
+            method::DOC_OPEN,
+            json!({ "path": sample("struct-page-rotate.pdf") }),
+        )
+        .await;
+    let doc_id = opened["docId"].as_u64().unwrap();
+    async fn page(engine: &mut Engine, doc_id: u64, page_id: u32) -> Value {
+        engine
+            .call(
+                method::DOC_SNAPSHOT,
+                json!({ "docId": doc_id, "pageIds": [page_id] }),
+            )
+            .await["pages"][0]
+            .clone()
+    }
+    let before = page(&mut engine, doc_id, 1).await;
+    assert_eq!(before["rotate"], 180);
+
+    let (version, changed) = engine
+        .edit(
+            method::PAGE_ROTATE,
+            json!({ "docId": doc_id, "baseVersion": 0, "pageIds": [1], "angle": 90 }),
+        )
+        .await;
+    assert_eq!(version, 1);
+    assert_eq!(changed["pagesChanged"], true);
+    assert_eq!(changed["changes"][0]["pageId"], 1);
+    let after = page(&mut engine, doc_id, 1).await;
+    assert_eq!(after["rotate"], 270);
+    assert_eq!(
+        (&after["width"], &after["height"]),
+        (&before["height"], &before["width"])
+    );
+    let other = page(&mut engine, doc_id, 0).await;
+    assert_eq!(other["rotate"], 90, "别的页不动");
+
+    let (_, undone) = engine
+        .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(undone["pagesChanged"], true);
+    assert_eq!(page(&mut engine, doc_id, 1).await["rotate"], 180);
+
+    let full_turn = engine
+        .call(
+            method::PAGE_ROTATE,
+            json!({ "docId": doc_id, "baseVersion": 2, "pageIds": [0], "angle": -360 }),
+        )
+        .await;
+    assert_eq!(full_turn["version"], 2, "转整圈版本号不变");
+    for (params, what) in [
+        (
+            json!({ "docId": doc_id, "baseVersion": 2, "pageIds": [0], "angle": 45 }),
+            "角度",
+        ),
+        (
+            json!({ "docId": doc_id, "baseVersion": 2, "pageIds": [7], "angle": 90 }),
+            "页",
+        ),
+        (
+            json!({ "docId": doc_id, "baseVersion": 2, "pageIds": [], "angle": 90 }),
+            "空",
+        ),
+    ] {
+        let refused = engine.call_err(method::PAGE_ROTATE, params).await;
+        assert_eq!(
+            refused["code"],
+            ErrorCode::InvalidArgument.code(),
+            "{what}：{refused}"
+        );
+    }
+}
+
 /// 页面面板的缩略图（`render.thumbnail`）：放进给的框里、保持页面比例，是 PNG；页面改了缩略图跟着变。
 #[tokio::test]
 async fn thumbnails_fit_the_box_and_follow_edits() {

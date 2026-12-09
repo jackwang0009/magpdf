@@ -125,6 +125,11 @@ pub enum EditOp {
         ids: Vec<ObjectId>,
         op: ZOrder,
     },
+    /// 旋转这几页，`quarter_turns` 个 90°，正的顺时针。
+    RotatePages {
+        page_ids: Vec<u32>,
+        quarter_turns: i32,
+    },
 }
 
 /// 分层渲染里的一层（拖动预览，方案 3.2）。
@@ -1419,6 +1424,17 @@ impl PdfiumState {
             EditOp::Redo => session.redo()?,
             EditOp::Jump { applied } => session.jump(applied)?,
             EditOp::Reorder { ids, op } => session.reorder(&ids, op)?,
+            EditOp::RotatePages {
+                page_ids,
+                quarter_turns,
+            } => {
+                let count = session.page_count();
+                if let Some(&page_id) = page_ids.iter().find(|&&id| id as usize >= count) {
+                    return Err(EngineError::NoPage { doc_id, page_id });
+                }
+                let pages: Vec<usize> = page_ids.iter().map(|&id| id as usize).collect();
+                session.rotate_pages(&pages, quarter_turns)?
+            }
         })
     }
 

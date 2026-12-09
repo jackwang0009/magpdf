@@ -259,6 +259,30 @@ const glyphs = {
       strokeDasharray="2 1.5"
     />
   ),
+  rotateRight: (
+    <>
+      <path
+        d="M12.5 8a4.5 4.5 0 1 1-1.3-3.2"
+        stroke="currentColor"
+        strokeWidth="1.3"
+        fill="none"
+        strokeLinecap="round"
+      />
+      <path d="M12.6 2.4v3.1H9.5" stroke="currentColor" strokeWidth="1.3" fill="none" />
+    </>
+  ),
+  rotateLeft: (
+    <>
+      <path
+        d="M3.5 8a4.5 4.5 0 1 0 1.3-3.2"
+        stroke="currentColor"
+        strokeWidth="1.3"
+        fill="none"
+        strokeLinecap="round"
+      />
+      <path d="M3.4 2.4v3.1h3.1" stroke="currentColor" strokeWidth="1.3" fill="none" />
+    </>
+  ),
   trash: (
     <path
       d="M3.5 4.5h9M6.5 4.5V3h3v1.5M4.5 4.5l.7 9h5.6l.7-9"

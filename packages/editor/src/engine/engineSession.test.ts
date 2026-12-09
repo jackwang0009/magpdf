@@ -979,6 +979,55 @@ describe('EngineSession：页面缩略图', () => {
   });
 });
 
+describe('EngineSession：旋转页面', () => {
+  it('转 90°：页面宽高对调，对象按新的旋转重新换算；撤销转回来；转整圈不发命令', async () => {
+    const { engine, editor, session, snapshot, objects, object } = await attached();
+    const before = snapshot().pages[0]!.revision;
+    await session.rotatePages('engine-1', [0, 0], 90);
+    await flush();
+    expect(engine.transport.sent(METHOD.PAGE_ROTATE)).toEqual([
+      { docId: 1, baseVersion: 0, pageIds: [20], angle: 90 },
+    ]);
+    expect(snapshot().pages.map((p) => [p.width, p.height])).toEqual([
+      [440, 300],
+      [200, 300],
+      [300, 440],
+      [300, 440],
+    ]);
+    expect(snapshot().pages[0]!.revision).not.toBe(before);
+    expect(snapshot()).toMatchObject({ version: 1, dirty: true });
+    // 顺时针转 90°：用户空间的 (x, y) 显示在 (y, x)
+    expect(object('p0-2').bbox).toEqual({ x: 400, y: 20, width: 20, height: 100 });
+    expect(objects(0)).toHaveLength(3);
+
+    editor.undo();
+    await flush();
+    expect(snapshot().pages[0]).toMatchObject({ width: 300, height: 440 });
+    expect(object('p0-2').bbox).toEqual({ x: 20, y: 20, width: 100, height: 20 });
+
+    await session.rotatePages('engine-1', [1], 360);
+    await session.rotatePages('engine-1', [99], 90);
+    await session.rotatePages('nope', [0], 90);
+    expect(engine.transport.sent(METHOD.PAGE_ROTATE)).toHaveLength(1);
+  });
+
+  it('引擎拒绝时按修改失败提示', async () => {
+    const { engine, session, notices, snapshot } = await attached();
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const handle = engine.transport.handle;
+    engine.transport.handle = (method, params) => {
+      if (method === METHOD.PAGE_ROTATE) throw { code: -32602, message: '页面不存在' };
+      return handle(method, params);
+    };
+    await session.rotatePages('engine-1', [1], -90);
+    await flush();
+    expect(notices).toEqual([
+      { kind: 'error', message: format(t.host.editFailed, { reason: '页面不存在' }) },
+    ]);
+    expect(snapshot().pages[1]).toMatchObject({ width: 200, height: 300 });
+  });
+});
+
 describe('EngineSession：保存', () => {
   it('等在途的修改有了结果再存，存回原文件是增量保存；存完去掉“已修改”标记，状态栏写“已保存”', async () => {
     const { engine, editor, session, store, snapshot } = await attached();

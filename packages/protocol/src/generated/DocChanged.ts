@@ -6,6 +6,7 @@ import type { PageChange } from "./PageChange";
  */
 export type DocChanged = { docId: number, version: number, changes: Array<PageChange>, 
 /**
- * 页面的增删或顺序有没有变。原型还没有页面命令，恒为 false。
+ * 页面本身有没有变（增删、顺序、旋转、尺寸），变了界面要重新取页面列表的显示宽高。原型只有
+ * `page.rotate`（以及撤销、重做它）会让它为真。
  */
 pagesChanged: boolean, };
