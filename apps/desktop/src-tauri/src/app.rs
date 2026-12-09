@@ -40,6 +40,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::leftover::{self, Leftover, RecoverableDocument};
 use crate::shared_tiles::{self, FillError, SharedTile, SharedTiles};
+use crate::stamp_library::{self, StampLibrary};
 
 /// 界面收引擎事件用的 Tauri 事件名。Tauri 的事件名里不能有点号，所以协议里的事件名放在载荷的 `method` 里。
 const ENGINE_EVENT: &str = "engine-event";
@@ -647,6 +648,7 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
 
     let app = tauri::Builder::default()
         .manage(shell)
+        .manage(StampLibrary::new(&dirs.roaming))
         .register_asynchronous_uri_scheme_protocol(TILE_SCHEME, tile_protocol)
         .on_window_event(on_window_event)
         .invoke_handler(tauri::generate_handler![
@@ -658,6 +660,10 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
             open_documents,
             recoverable_documents,
             recover_documents,
+            stamp_library::stamp_library_list,
+            stamp_library::stamp_library_import,
+            stamp_library::stamp_library_read,
+            stamp_library::stamp_library_remove,
             tile_transport,
             attach_tile_buffers,
             fetch_tile_shared

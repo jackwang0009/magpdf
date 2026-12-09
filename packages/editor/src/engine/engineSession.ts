@@ -1,4 +1,4 @@
-import { ERROR_CODE, EVENT, MAX_IMAGE_FILE_BYTES, METHOD, OBJ_LIST_MAX } from '@magpdf/protocol';
+import { ERROR_CODE, EVENT, METHOD, OBJ_LIST_MAX } from '@magpdf/protocol';
 import type {
   Color,
   CompPlaceImageParams,
@@ -36,6 +36,7 @@ import type {
   RpcError,
 } from '@magpdf/protocol';
 import type { TileProvider } from '../canvas/tileProvider';
+import { imageFileData } from '../document/imageFile';
 import { componentTitle, isPlaceable } from '../document/components';
 import type { ComponentValues, PlaceableComponent } from '../document/components';
 import type {
@@ -62,6 +63,7 @@ import type {
   HostNotice,
   RecoverableDocument,
   RecoveryHost,
+  StampLibrary,
 } from '../shell/editorHost';
 import type { EditorStore } from '../store/editorStore';
 import { EngineTileProvider } from './engineTileProvider';
@@ -72,6 +74,7 @@ import type { EngineEvent, EngineTransport } from './transport';
 export interface EngineSessionOptions {
   readonly transport: EngineTransport;
   readonly store: EditorStore;
+  readonly stampLibrary?: StampLibrary;
   /**
    * 请主进程弹“打开”对话框并让引擎打开选中的文件；用户取消时返回 null。
    * 路径由主进程经手，界面不传路径（《接口协议》第 2 节：文件对话框由主进程处理）。
@@ -163,6 +166,7 @@ export class EngineSession implements EditorHost {
   private disposed = false;
 
   readonly recovery?: RecoveryHost;
+  readonly stampLibrary?: StampLibrary;
   readonly onExitRequest?: (listener: () => void) => () => void;
   readonly exit?: () => void;
 
@@ -170,6 +174,7 @@ export class EngineSession implements EditorHost {
     this.options = options;
     this.transport = options.transport;
     this.store = options.store;
+    if (options.stampLibrary) this.stampLibrary = options.stampLibrary;
     if (options.exitRequests && options.exitApp) {
       this.onExitRequest = options.exitRequests;
       this.exit = options.exitApp;
@@ -695,11 +700,6 @@ export class EngineSession implements EditorHost {
     const page = document.pages[index];
     if (!page) return;
     this.enqueue(document, [], async () => {
-      if (file.size > MAX_IMAGE_FILE_BYTES) {
-        throw new Error(
-          format(t.components.imageTooLarge, { n: MAX_IMAGE_FILE_BYTES / (1024 * 1024) }),
-        );
-      }
       const data = await imageFileData(file);
       const result = await this.command<CompPlaceResult>(
         document,
@@ -1155,22 +1155,6 @@ function toPageObject(page: number, summary: ObjectSummary, display: Matrix): Pa
     ...(summary.image ? { image: summary.image } : {}),
     ...(summary.added ? { added: true } : {}),
   };
-}
-
-function imageFileData(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    const failed = () => reject(new Error(t.components.imageReadFailed));
-    reader.onerror = failed;
-    reader.onabort = failed;
-    reader.onload = () => {
-      const data = reader.result;
-      const comma = typeof data === 'string' ? data.indexOf(',') : -1;
-      if (typeof data === 'string' && comma >= 0) resolve(data.slice(comma + 1));
-      else failed();
-    };
-    reader.readAsDataURL(file);
-  });
 }
 
 /** 协议里的 RGB 颜色（分量 0–1）换成 `#rrggbb`。 */

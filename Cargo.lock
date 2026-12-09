@@ -1996,10 +1996,13 @@ name = "magpdf-desktop"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.21.7",
+ "image",
  "magpdf-ipc",
  "rfd",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "thiserror 2.0.21",

@@ -178,6 +178,19 @@ export const zhCN = {
     /** 正在放置时状态栏的提示 */
     placing: '点页面放置{name}，Esc 取消',
   },
+  stampLibrary: {
+    title: '印章库',
+    import: '导入图片…',
+    place: '置入',
+    remove: '移除…',
+    confirmRemove: '移除',
+    removeQuestion: '从印章库移除「{name}」？',
+    cancel: '取消',
+    close: '关闭',
+    loading: '正在读取印章库…',
+    empty: '这里还没有{kind}，可以导入 PNG 或 JPEG。',
+    selectPdf: '打开 PDF 后可从库中置入。',
+  },
   /** 组件参数的检查（和引擎 `component.rs` 一致） */
   componentChecks: {
     empty: '内容不能是空的',

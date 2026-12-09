@@ -1,7 +1,9 @@
 import { MAX_IMAGE_FILE_BYTES } from '@magpdf/protocol';
 import { Icon, IconButton } from '@magpdf/ui';
-import { useRef } from 'react';
+import { useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { COMPONENT_DRAG_TYPE, isPlaceable } from '../../document/components';
+import { IMAGE_FILE_ACCEPT } from '../../document/imageFile';
 import type { ImageKind } from '../../document/types';
 import { format, t } from '../../i18n';
 import { editorStore, useEditorStore } from '../../store/editorStore';
@@ -10,6 +12,7 @@ import { useShellCommands } from '../shellContext';
 import { ComponentPreview } from './ComponentPreview';
 import type { ComponentId } from './ComponentPreview';
 import { PanelFrame, PanelMenuButton, PanelSearch } from './PanelFrame';
+import { StampLibraryDialog } from './StampLibraryDialog';
 
 type Category = keyof typeof t.components.categories;
 
@@ -80,6 +83,7 @@ export function ComponentsPanel() {
               </li>
             ))}
           </ul>
+          {id === 'stamp' ? <StampLibraryButton /> : null}
         </details>
       ))}
     </PanelFrame>
@@ -123,6 +127,26 @@ function isImageKind(id: ComponentId): id is ImageKind {
  * 图片、印章、签名：先挑一张 PNG 或 JPEG，再点页面放下。印章和签名按正片叠底盖上去。
  * 选好的图片只对当前这份文档有效。
  */
+function StampLibraryButton() {
+  const host = useEditorHost();
+  const library = host?.stampLibrary;
+  const [open, setOpen] = useState(false);
+  if (!library) return null;
+  return (
+    <>
+      <button type="button" className="mg-stamp-library-button" onClick={() => setOpen(true)}>
+        {t.stampLibrary.title}
+      </button>
+      {open
+        ? createPortal(
+            <StampLibraryDialog library={library} onClose={() => setOpen(false)} />,
+            document.body,
+          )
+        : null}
+    </>
+  );
+}
+
 function ImageButton({ kind }: { readonly kind: ImageKind }) {
   const host = useEditorHost();
   const documentId = useEditorStore((s) => s.activeDocumentId);
@@ -156,7 +180,7 @@ function ImageButton({ kind }: { readonly kind: ImageKind }) {
         ref={input}
         hidden
         type="file"
-        accept="image/png,image/jpeg,.png,.jpg,.jpeg"
+        accept={IMAGE_FILE_ACCEPT}
         aria-label={hint}
         onChange={(event) => {
           const file = event.currentTarget.files?.[0];

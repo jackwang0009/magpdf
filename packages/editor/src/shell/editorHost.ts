@@ -1,6 +1,7 @@
 import { createContext, useContext } from 'react';
 import type { TileProvider } from '../canvas/tileProvider';
 import type { DocumentEditor } from '../document/documentEditor';
+import type { ImageKind } from '../document/types';
 
 /**
  * 外壳向“宿主”要的东西：真实文档怎么打开、它们的瓦片找谁要、修改交给谁。
@@ -32,6 +33,31 @@ export interface EditorHost {
   onNotice(listener: (notice: HostNotice) => void): () => void;
   /** 崩溃恢复（方案 9.3、《交互设计》6.9）。宿主没有这一项时外壳不问。 */
   readonly recovery?: RecoveryHost;
+  /** 桌面主进程维护的本机印章、签名库。 */
+  readonly stampLibrary?: StampLibrary;
+}
+
+export type StampKind = Exclude<ImageKind, 'image'>;
+
+export interface StampEntry {
+  readonly id: string;
+  readonly name: string;
+  readonly kind: StampKind;
+  /** Base64 编码的 PNG 缩略图。 */
+  readonly thumbnail: string;
+}
+
+export interface StampSource {
+  readonly name: string;
+  readonly mime: string;
+  readonly data: string;
+}
+
+export interface StampLibrary {
+  list(): Promise<readonly StampEntry[]>;
+  import(kind: StampKind, name: string, data: string): Promise<StampEntry>;
+  read(kind: StampKind, id: string): Promise<StampSource>;
+  remove(kind: StampKind, id: string): Promise<void>;
 }
 
 /** 上次没有正常退出时开着的一份文档。 */

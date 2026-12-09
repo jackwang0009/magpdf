@@ -19,6 +19,12 @@ export function createEngineHost(): EngineSession | null {
   const session = new EngineSession({
     transport,
     store: editorStore,
+    stampLibrary: {
+      list: () => invoke('stamp_library_list'),
+      import: (kind, name, data) => invoke('stamp_library_import', { kind, name, data }),
+      read: (kind, id) => invoke('stamp_library_read', { kind, id }),
+      remove: (kind, id) => invoke('stamp_library_remove', { kind, id }),
+    },
     // 路径由主进程经手：对话框是它弹的，文件是它交给引擎打开的
     pickDocument: () => invoke<DocInfo | null>('open_document_dialog'),
     listDocuments: () => invoke<DocInfo[]>('open_documents'),
