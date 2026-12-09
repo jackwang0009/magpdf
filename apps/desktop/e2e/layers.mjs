@@ -225,6 +225,23 @@ try {
   assert.equal((await documentState(page)).version, 6, '拒绝了的命令不改文档');
   assert.deepEqual(await order(page), placedOrder);
 
+  // 7. 切到文字工具，从图层面板的右键菜单删条码，撤销后同一个对象回来。
+  const barcodeId = (await documentState(page)).selection[0];
+  assert.ok(barcodeId);
+  await page.keyboard.press('t');
+  await page.waitForFunction(() => window.__magpdf.store.getState().activeTool === 'text');
+  await layerRow('Code 128').locator('button.mg-layer').click({ button: 'right' });
+  const layerMenu = page.getByRole('menu', { name: /Code 128/ });
+  await layerMenu.getByRole('menuitem', { name: '删除', exact: true }).click();
+  await editSettled(page, 7, '右键删除条码');
+  assert.deepEqual(
+    await order(page),
+    placedOrder.filter((id) => id !== barcodeId),
+  );
+  await page.keyboard.press('Control+z');
+  await editSettled(page, 8, '撤销删除');
+  assert.deepEqual(await order(page), placedOrder);
+
   console.log(
     JSON.stringify({ object: square.id, objects: original.length, refused: message.trim() }),
   );

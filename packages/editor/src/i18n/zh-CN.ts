@@ -247,6 +247,8 @@ export const zhCN = {
   layers: {
     filterPlaceholder: '筛选图层',
     noMatch: '这一页没有对得上的对象',
+    objectCount: '{n} 个对象',
+    deleteSelection: '删除列表中选中的图层',
     /** 图层面板每一行前面的两个开关 */
     hide: '隐藏',
     show: '显示',

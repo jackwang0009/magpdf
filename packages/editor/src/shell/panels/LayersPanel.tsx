@@ -1,22 +1,13 @@
-import { Icon } from '@magpdf/ui';
-import type { IconName } from '@magpdf/ui';
-import { useState } from 'react';
-import type { DragEvent } from 'react';
-import { t } from '../../i18n';
+import { Icon, IconButton } from '@magpdf/ui';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { DragEvent, MouseEvent } from 'react';
+import { createPortal } from 'react-dom';
+import { format, t } from '../../i18n';
 import { activeDocument, editorStore, useEditorStore } from '../../store/editorStore';
 import type { PageObject } from '../../document/types';
 import { useEditorHost } from '../editorHost';
-import { PanelFrame, PanelMenuButton, PanelSearch } from './PanelFrame';
-
-const TYPE_ICON: Record<PageObject['type'], IconName> = {
-  text: 'text',
-  path: 'shape',
-  image: 'scan',
-  shading: 'palette',
-  form: 'group',
-  component: 'components',
-  other: 'more',
-};
+import { objectTypeIcons } from './objectTypeIcons';
+import { PanelFrame, PanelSearch } from './PanelFrame';
 
 /** 拖动图层时 dataTransfer 里的类型：只认自己拖出来的，别的东西拖进来不理。 */
 const LAYER_DRAG_TYPE = 'application/x-magpdf-layers';
@@ -25,6 +16,14 @@ const LAYER_DRAG_TYPE = 'application/x-magpdf-layers';
 interface DropTarget {
   readonly id: string;
   readonly above: boolean;
+}
+
+interface LayerMenu {
+  readonly documentId: string;
+  readonly objectId: string;
+  readonly x: number;
+  readonly y: number;
+  readonly opener: HTMLButtonElement | null;
 }
 
 /**
@@ -41,15 +40,90 @@ export function LayersPanel() {
   const [filter, setFilter] = useState('');
   const [dragging, setDragging] = useState<readonly string[] | null>(null);
   const [drop, setDrop] = useState<DropTarget | null>(null);
+  const [menu, setMenu] = useState<LayerMenu | null>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const documentId = doc?.snapshot.id;
   const page = doc?.snapshot.pages[doc.currentPage];
   const query = filter.trim().toLowerCase();
-  const matches = (object: PageObject) =>
-    !query ||
-    object.name.toLowerCase().includes(query) ||
-    t.objectTypes[object.type].includes(query);
+  const visibleObjects =
+    page?.objects
+      .filter(
+        (object) =>
+          !query ||
+          object.name.toLowerCase().includes(query) ||
+          t.objectTypes[object.type].includes(query),
+      )
+      .reverse() ?? [];
   const draggable = Boolean(page && !page.overlayOnly && !query);
+  const selection = new Set(doc?.selection ?? []);
   const hidden = new Set(doc?.hidden ?? []);
   const locked = new Set(doc?.locked ?? []);
+  const isLocked = (object: PageObject) => Boolean(object.locked) || locked.has(object.id);
+  const canDeleteObject = (object: PageObject) =>
+    !hidden.has(object.id) && !isLocked(object) && (!page?.overlayOnly || object.added);
+  const selectedRows = visibleObjects.filter((object) => selection.has(object.id));
+  const canDeleteSelection = selectedRows.length > 0 && selectedRows.every(canDeleteObject);
+  const menuObject =
+    menu && menu.documentId === documentId
+      ? page?.objects.find((object) => object.id === menu.objectId)
+      : undefined;
+  const shownMenu = menuObject ? menu : null;
+  const canDelete = menuObject && canDeleteObject(menuObject);
+
+  useEffect(() => {
+    setMenu(null);
+  }, [documentId, page?.index]);
+
+  useLayoutEffect(() => {
+    const popup = menuRef.current;
+    if (!shownMenu || !popup) return;
+    const { width, height } = popup.getBoundingClientRect();
+    popup.style.left = Math.max(0, Math.min(shownMenu.x, window.innerWidth - width)) + 'px';
+    popup.style.top = Math.max(0, Math.min(shownMenu.y, window.innerHeight - height)) + 'px';
+    const firstItem = popup.querySelector<HTMLButtonElement>('button:not(:disabled)') ?? popup;
+    firstItem.focus({ preventScroll: true });
+  }, [shownMenu]);
+
+  useEffect(() => {
+    if (!shownMenu) return;
+    const close = () => setMenu(null);
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.target instanceof Node && menuRef.current?.contains(event.target)) return;
+      close();
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('resize', close);
+    window.addEventListener('scroll', close, true);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('resize', close);
+      window.removeEventListener('scroll', close, true);
+    };
+  }, [shownMenu]);
+
+  const openLayerMenu = (event: MouseEvent<HTMLLIElement>, object: PageObject) => {
+    if (!documentId) return;
+    event.preventDefault();
+    const opener = event.currentTarget.querySelector<HTMLButtonElement>('button.mg-layer');
+    if (opener) setSelection(documentId, [object.id]);
+    const row = event.currentTarget.getBoundingClientRect();
+    const keyboard = event.clientX === 0 && event.clientY === 0;
+    setMenu({
+      documentId,
+      objectId: object.id,
+      x: keyboard ? row.left : event.clientX,
+      y: keyboard ? row.bottom : event.clientY,
+      opener,
+    });
+  };
+
+  const deleteLayers = (ids: readonly string[]) => {
+    setMenu(null);
+    if (!documentId) return;
+    const editor = host?.documentEditor(documentId);
+    if (editor) editor.deleteObjects(ids);
+    else editorStore.getState().deleteObjects(documentId, ids);
+  };
 
   const finishDrag = () => {
     setDragging(null);
@@ -109,6 +183,7 @@ export function LayersPanel() {
 
   return (
     <PanelFrame
+      className="mg-layers-panel"
       toolbar={
         <>
           <PanelSearch
@@ -116,96 +191,153 @@ export function LayersPanel() {
             value={filter}
             onChange={setFilter}
           />
-          <PanelMenuButton />
+          <IconButton
+            icon="trash"
+            label={t.layers.deleteSelection}
+            small
+            disabled={!canDeleteSelection}
+            onClick={() => {
+              if (canDeleteSelection) deleteLayers(selectedRows.map(({ id }) => id));
+            }}
+          />
         </>
       }
     >
       {doc && page ? (
         <>
           <div className="mg-layer-page">
-            {t.layers.pageRow.replace('{n}', String(page.index + 1))}
+            <span>{format(t.layers.pageRow, { n: page.index + 1 })}</span>
+            <span className="mg-layer-count">
+              {format(t.layers.objectCount, { n: visibleObjects.length })}
+            </span>
           </div>
           <ul className="mg-layers">
-            {[...page.objects]
-              .reverse()
-              .filter(matches)
-              .map((object) => {
-                const selected = doc.selection.includes(object.id);
-                const marker =
-                  drop?.id === object.id ? (drop.above ? 'mg-drop-above' : 'mg-drop-below') : '';
-                const isHidden = hidden.has(object.id);
-                const isLocked = Boolean(object.locked) || locked.has(object.id);
-                const toggles = (
-                  <>
-                    <button
-                      type="button"
-                      className={`mg-layer-toggle${isHidden ? ' mg-off' : ''}`}
-                      aria-pressed={!isHidden}
-                      aria-label={`${isHidden ? t.layers.show : t.layers.hide} ${object.name}`}
-                      title={`${isHidden ? t.layers.show : t.layers.hide}（${t.layers.sessionOnly}）`}
-                      onClick={() => setHidden(doc.snapshot.id, [object.id], !isHidden)}
-                    >
-                      <Icon name="eye" size={12} />
-                    </button>
-                    <button
-                      type="button"
-                      className={`mg-layer-toggle${isLocked ? '' : ' mg-off'}`}
-                      aria-pressed={isLocked}
-                      aria-label={`${isLocked ? t.layers.unlock : t.layers.lockLayer} ${object.name}`}
-                      title={`${isLocked ? t.layers.unlock : t.layers.lockLayer}（${t.layers.sessionOnly}）`}
-                      // 文件里本来就锁着的（模拟文档的数据）这里解不开
-                      disabled={Boolean(object.locked)}
-                      onClick={() => setLocked(doc.snapshot.id, [object.id], !isLocked)}
-                    >
-                      <Icon name="lock" size={12} />
-                    </button>
-                  </>
-                );
-                return (
-                  <li
-                    key={object.id}
-                    className={`mg-layer-row${marker ? ` ${marker}` : ''}`}
-                    {...rowDropProps(object)}
+            {visibleObjects.map((object) => {
+              const selected = selection.has(object.id);
+              const marker =
+                drop?.id === object.id ? (drop.above ? 'mg-drop-above' : 'mg-drop-below') : '';
+              const isHidden = hidden.has(object.id);
+              const objectLocked = isLocked(object);
+              const toggles = (
+                <>
+                  <button
+                    type="button"
+                    className={`mg-layer-toggle${isHidden ? ' mg-off' : ''}`}
+                    aria-pressed={!isHidden}
+                    aria-label={`${isHidden ? t.layers.show : t.layers.hide} ${object.name}`}
+                    title={`${isHidden ? t.layers.show : t.layers.hide}（${t.layers.sessionOnly}）`}
+                    onClick={() => setHidden(doc.snapshot.id, [object.id], !isHidden)}
                   >
-                    {toggles}
-                    {isLocked || isHidden ? (
-                      <span
-                        className={`mg-layer ${isHidden ? 'mg-layer-hidden' : 'mg-layer-locked'}`}
-                        title={isHidden ? t.layers.hidden : t.layers.locked}
-                      >
-                        <Icon name={TYPE_ICON[object.type]} size={13} className="mg-muted" />
-                        <span className="mg-layer-name">{object.name}</span>
+                    <Icon name={isHidden ? 'eyeOff' : 'eye'} size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className={`mg-layer-toggle${objectLocked ? ' mg-locked' : ' mg-off'}`}
+                    aria-pressed={objectLocked}
+                    aria-label={`${objectLocked ? t.layers.unlock : t.layers.lockLayer} ${object.name}`}
+                    title={`${objectLocked ? t.layers.unlock : t.layers.lockLayer}（${t.layers.sessionOnly}）`}
+                    // 文件里本来就锁着的（模拟文档的数据）这里解不开
+                    disabled={Boolean(object.locked)}
+                    onClick={() => setLocked(doc.snapshot.id, [object.id], !objectLocked)}
+                  >
+                    <Icon name={objectLocked ? 'lock' : 'unlock'} size={13} />
+                  </button>
+                </>
+              );
+              return (
+                <li
+                  key={object.id}
+                  className={`mg-layer-row${selected ? ' mg-on' : ''}${marker ? ` ${marker}` : ''}`}
+                  onContextMenu={(event) => openLayerMenu(event, object)}
+                  {...rowDropProps(object)}
+                >
+                  {toggles}
+                  {objectLocked || isHidden ? (
+                    <span
+                      className={`mg-layer ${isHidden ? 'mg-layer-hidden' : 'mg-layer-locked'}`}
+                      title={isHidden ? t.layers.hidden : t.layers.locked}
+                    >
+                      <Icon
+                        name={objectTypeIcons[object.type]}
+                        size={15}
+                        className="mg-layer-type"
+                      />
+                      <span className="mg-layer-name" title={object.name}>
+                        {object.name}
                       </span>
-                    ) : (
-                      <button
-                        type="button"
-                        className={`mg-layer${selected ? ' mg-on' : ''}`}
-                        aria-pressed={selected}
-                        {...rowDragProps(object, selected)}
-                        onClick={(event) => {
-                          const next = event.shiftKey
-                            ? selected
-                              ? doc.selection.filter((id) => id !== object.id)
-                              : [...doc.selection, object.id]
-                            : [object.id];
-                          setSelection(doc.snapshot.id, next);
-                        }}
-                      >
-                        <Icon name={TYPE_ICON[object.type]} size={13} className="mg-muted" />
-                        <span className="mg-layer-name">{object.name}</span>
-                      </button>
-                    )}
-                  </li>
-                );
-              })}
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      className={`mg-layer${selected ? ' mg-on' : ''}`}
+                      aria-pressed={selected}
+                      {...rowDragProps(object, selected)}
+                      onClick={(event) => {
+                        const next = event.shiftKey
+                          ? selected
+                            ? doc.selection.filter((id) => id !== object.id)
+                            : [...doc.selection, object.id]
+                          : [object.id];
+                        setSelection(doc.snapshot.id, next);
+                      }}
+                    >
+                      <Icon
+                        name={objectTypeIcons[object.type]}
+                        size={15}
+                        className="mg-layer-type"
+                      />
+                      <span className="mg-layer-name" title={object.name}>
+                        {object.name}
+                      </span>
+                    </button>
+                  )}
+                </li>
+              );
+            })}
           </ul>
-          {query && !page.objects.some(matches) ? (
+          {query && visibleObjects.length === 0 ? (
             <p className="mg-empty">{t.layers.noMatch}</p>
           ) : null}
         </>
       ) : (
         <p className="mg-empty">{t.documents.none}</p>
       )}
+      {shownMenu && menuObject
+        ? createPortal(
+            <div
+              ref={menuRef}
+              className="mg-menu-popup mg-layer-context-menu"
+              role="menu"
+              aria-label={menuObject.name}
+              tabIndex={-1}
+              onKeyDown={(event) => {
+                event.stopPropagation();
+                if (event.key === 'Escape') {
+                  event.preventDefault();
+                  setMenu(null);
+                  shownMenu.opener?.focus({ preventScroll: true });
+                }
+                if (event.key === 'Tab') setMenu(null);
+              }}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                className="mg-menu-item"
+                disabled={!canDelete}
+                onClick={() => {
+                  if (canDelete) deleteLayers([menuObject.id]);
+                }}
+              >
+                <span className="mg-menu-check">
+                  <Icon name="trash" size={12} />
+                </span>
+                <span className="mg-menu-label">{t.menuItems.delete}</span>
+              </button>
+            </div>,
+            document.body,
+          )
+        : null}
     </PanelFrame>
   );
 }

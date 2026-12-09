@@ -104,9 +104,10 @@ function drag(view: HTMLElement, from: string, to: string, above: boolean) {
 
 function recordingHost() {
   const calls: [readonly string[], ZOrderTarget][] = [];
+  const deletions: (readonly string[])[] = [];
   const editor: DocumentEditor = {
     transformObjects: () => undefined,
-    deleteObjects: () => undefined,
+    deleteObjects: (ids) => deletions.push(ids),
     placeComponent: () => undefined,
     updateComponent: () => undefined,
     readText: () => Promise.resolve(null),
@@ -124,7 +125,7 @@ function recordingHost() {
     documentEditor: () => editor,
     onNotice: () => () => undefined,
   };
-  return { host, calls };
+  return { host, calls, deletions };
 }
 
 describe('图层面板：筛选', () => {
@@ -220,4 +221,89 @@ describe('图层面板：拖动改层级', () => {
     });
     expect(view.querySelector('button[draggable="true"]')).toBeNull();
   });
+});
+
+describe('图层面板：右键删除', () => {
+  const deleteButton = () => document.body.querySelector<HTMLButtonElement>('[role="menuitem"]')!;
+
+  it('右键未选中的行时删这行，原来选中的对象不在命令里', () => {
+    const { host, deletions } = recordingHost();
+    act(() => editorStore.getState().setSelection('layers-doc', ['a']));
+    const view = render(host);
+    fire(row(view, '标题 b'), 'contextmenu');
+    expect(editorStore.getState().documents['layers-doc']!.selection).toEqual(['b']);
+    expect(deleteButton().textContent).toBe(t.menuItems.delete);
+    act(() => deleteButton().click());
+    expect(deletions).toEqual([['b']]);
+    expect(deleteButton()).toBeNull();
+  });
+
+  it('锁定、隐藏或只能叠加页的原有对象不能删，同页新置入的组件可以删', () => {
+    const { host, deletions } = recordingHost();
+    act(() => {
+      const state = editorStore.getState();
+      state.setLocked('layers-doc', ['a'], true);
+      state.setHidden('layers-doc', ['b'], true);
+      state.placeComponent('layers-doc', 0, 'code128', { x: 30, y: 40 });
+    });
+    const view = render(host);
+    for (const name of ['框 a', '标题 b']) {
+      fire(row(view, name), 'contextmenu');
+      expect(deleteButton().disabled).toBe(true);
+      act(() => deleteButton().click());
+    }
+    act(() => {
+      const state = editorStore.getState();
+      const snapshot = state.documents['layers-doc']!.snapshot;
+      state.updateSnapshot('layers-doc', {
+        ...snapshot,
+        pages: [{ ...snapshot.pages[0]!, overlayOnly: { reason: '测试' } }],
+      });
+    });
+    fire(row(view, '框 c'), 'contextmenu');
+    expect(deleteButton().disabled).toBe(true);
+    act(() => deleteButton().click());
+    expect(deletions).toEqual([]);
+
+    const added = editorStore
+      .getState()
+      .documents['layers-doc']!.snapshot.pages[0]!.objects.at(-1)!;
+    fire(row(view, added.name), 'contextmenu');
+    expect(deleteButton().disabled).toBe(false);
+    act(() => deleteButton().click());
+    expect(deletions).toEqual([[added.id]]);
+  });
+
+  it('按 Esc 收起菜单并把焦点还给图层行，点菜单外也会收起', () => {
+    const view = render();
+    const opener = row(view, '框 a').querySelector('button.mg-layer')!;
+    fire(opener, 'contextmenu');
+    act(() =>
+      deleteButton().dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })),
+    );
+    expect(deleteButton()).toBeNull();
+    expect(document.activeElement).toBe(opener);
+    fire(opener, 'contextmenu');
+    fire(document.body, 'pointerdown');
+    expect(deleteButton()).toBeNull();
+    expect(order()).toEqual(['a', 'b', 'c']);
+  });
+});
+
+it('工具栏只删除当前筛选列表里选中的图层', () => {
+  act(() => editorStore.getState().setSelection('layers-doc', ['a', 'b']));
+  const view = render();
+  const filter = view.querySelector<HTMLInputElement>('.mg-panel-search-input')!;
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+  const remove = view.querySelector<HTMLButtonElement>(
+    'button[aria-label="' + t.layers.deleteSelection + '"]',
+  )!;
+  act(() => {
+    setter.call(filter, '框');
+    filter.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  expect(remove.disabled).toBe(false);
+  act(() => remove.click());
+  expect(order()).toEqual(['b', 'c']);
+  expect(remove.disabled).toBe(true);
 });
