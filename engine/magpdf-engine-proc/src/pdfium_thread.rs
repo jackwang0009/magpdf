@@ -23,7 +23,7 @@ use magpdf_engine::image_component::{ImageAsset, ImageKind};
 use magpdf_engine::ocr_layer::OcrLayer;
 use magpdf_engine::save::{SaveError, write_replacing};
 use magpdf_engine::scan_page::PageKind;
-use magpdf_ipc::messages::{CheckboxParams, ComponentParams, DocInfo, TemplatePreview};
+use magpdf_ipc::messages::{CheckboxParams, ComponentParams, DocInfo, SaveMode, TemplatePreview};
 use pdfium_sys::{
     Bitmap, Document, LayerFilter, Library, Matrix, PageSurface, PixelRect, RenderFlags,
     render_rect, render_rect_filtered,
@@ -341,6 +341,7 @@ pub enum Job {
     Save {
         doc_id: u32,
         path: Option<String>,
+        mode: Option<SaveMode>,
         reply: Reply<SaveOutcome>,
     },
     Shutdown,
@@ -357,6 +358,8 @@ pub struct SaveOutcome {
     pub version: u64,
     pub bytes: u64,
     pub dropped: usize,
+    /// 增量保存时追加的对象个数；完整重写时是 `None`。
+    pub appended: Option<usize>,
 }
 
 /// PDFium 线程的句柄。
@@ -654,15 +657,17 @@ impl EngineHandle {
         .await
     }
 
-    /// 完整重写保存，`path` 为 `None` 时存回打开的文件。
+    /// 保存，`path` 为 `None` 时存回打开的文件。`mode` 的规矩见 `PdfiumState::save`。
     pub async fn save(
         &self,
         doc_id: u32,
         path: Option<String>,
+        mode: Option<SaveMode>,
     ) -> std::result::Result<SaveOutcome, EngineError> {
         self.ask(|reply| Job::Save {
             doc_id,
             path,
+            mode,
             reply,
         })
         .await
@@ -902,9 +907,10 @@ impl PdfiumState {
             Job::Save {
                 doc_id,
                 path,
+                mode,
                 reply,
             } => {
-                let _ = reply.send(self.save(doc_id, path));
+                let _ = reply.send(self.save(doc_id, path, mode));
             }
             Job::Style { doc_id, id, reply } => {
                 let _ = reply.send(self.find_mut(doc_id).and_then(|d| Ok(d.session.style(id)?)));
@@ -1147,10 +1153,13 @@ impl PdfiumState {
         })
     }
 
+    /// 存盘（方案 9.1、9.2）。`mode` 省略时：已签名的文档增量保存（完整重写会让签名失效），别的完整重写。
+    /// 要增量保存却写不了（加了密的、新建的文档……）时，没签名的退回完整重写，签了名的不存。
     fn save(
         &mut self,
         doc_id: u32,
         path: Option<String>,
+        mode: Option<SaveMode>,
     ) -> std::result::Result<SaveOutcome, EngineError> {
         let d = self.find_mut(doc_id)?;
         if d.draft
@@ -1161,8 +1170,26 @@ impl PdfiumState {
             return Err(EngineError::InvalidArgument("请为新建文档选择保存位置"));
         }
         let target = path.unwrap_or_else(|| d.path.clone());
-        let saved = d.session.save_full()?;
+        let signed = d.session.document().signature_count() > 0;
+        let incremental = mode.map_or(signed, |mode| mode == SaveMode::Incremental);
+        let saved = if incremental {
+            match d.session.save_incremental() {
+                Ok(saved) => saved,
+                Err(error @ (SaveError::NotIncremental(_) | SaveError::SelfCheck)) => {
+                    if signed {
+                        tracing::warn!("已签名的文档没能增量保存：{error}");
+                        return Err(SaveError::Signed.into());
+                    }
+                    tracing::info!("退回完整重写：{error}");
+                    d.session.save_full()?
+                }
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            d.session.save_full()?
+        };
         write_replacing(std::path::Path::new(&target), &saved.bytes).map_err(SaveError::Io)?;
+        d.session.mark_saved(&saved);
         let previous_path = std::mem::replace(&mut d.path, target);
         d.title = title_of(&d.path);
         d.draft = false;
@@ -1177,6 +1204,7 @@ impl PdfiumState {
             version: d.session.version(),
             bytes: saved.bytes.len() as u64,
             dropped: saved.dropped,
+            appended: saved.appended,
         })
     }
 

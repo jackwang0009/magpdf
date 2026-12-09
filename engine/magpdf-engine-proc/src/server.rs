@@ -610,15 +610,16 @@ async fn handle_request(
         }
         method::DOC_SAVE => {
             let p: DocSaveParams = decode(params)?;
-            if p.mode == Some(SaveMode::Incremental) {
-                return Err(ErrorCode::InvalidArgument
-                    .error_with("原型还不能增量保存，只能完整重写（mode: full）"));
-            }
             let saved = engine
                 .engine
-                .save(p.doc_id, p.path)
+                .save(p.doc_id, p.path, p.mode)
                 .await
                 .map_err(map_engine_error)?;
+            let mode = if saved.appended.is_some() {
+                SaveMode::Incremental
+            } else {
+                SaveMode::Full
+            };
             if saved.path != saved.previous_path {
                 let keep_old = engine.doc_paths.lock().is_ok_and(|mut paths| {
                     paths.insert(p.doc_id, saved.path.clone());
@@ -638,7 +639,7 @@ async fn handle_request(
                     doc_id: p.doc_id,
                     path: saved.path.clone(),
                     title: saved.title.clone(),
-                    mode: SaveMode::Full,
+                    mode,
                     version: wire_version(saved.version),
                 },
             );
@@ -647,6 +648,7 @@ async fn handle_request(
                 title: saved.title,
                 bytes: saved.bytes,
                 dropped: u32::try_from(saved.dropped).unwrap_or(u32::MAX),
+                mode,
             };
             Ok(Some(frame::response_ok(id, &result)))
         }
@@ -1425,7 +1427,10 @@ fn map_engine_error(e: EngineError) -> RpcError {
         EngineError::Edit(edit) => edit_error_code(edit),
         EngineError::Save(SaveError::Signed) => ErrorCode::SignedFullSave,
         EngineError::Save(SaveError::Io(_)) => ErrorCode::WriteFailed,
-        EngineError::Save(SaveError::Pdfium(_) | SaveError::SelfCheck) => ErrorCode::Internal,
+        // 写不了增量时 PDFium 线程已经退回完整重写或者换成 Signed，到不了这里
+        EngineError::Save(
+            SaveError::Pdfium(_) | SaveError::SelfCheck | SaveError::NotIncremental(_),
+        ) => ErrorCode::Internal,
     };
     code.error_with(e.to_string())
 }

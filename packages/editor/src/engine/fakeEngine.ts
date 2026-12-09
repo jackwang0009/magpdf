@@ -450,7 +450,10 @@ export class FakeEngine {
   /** 下一次保存报这个错（测试用）。 */
   saveError: RpcError | null = null;
 
-  /** 保存：记下存的是第几版，另存为时换路径；先推 `doc.saved` 再应答，和真引擎一样。 */
+  /**
+   * 保存：记下存的是第几版，另存为时换路径；先推 `doc.saved` 再应答，和真引擎一样。要增量就是增量，
+   * 不指定时按完整重写（假引擎没有签名的文档）。
+   */
   save(params: DocSaveParams): DocSaveResult {
     const document = this.document(params.docId);
     if (this.saveError) {
@@ -461,15 +464,16 @@ export class FakeEngine {
     const path = params.path ?? document.path;
     document.path = path;
     const title = path.split('\\').pop() ?? '';
+    const mode = params.mode ?? 'full';
     const saved: DocSaved = {
       docId: document.docId,
       path,
       title,
-      mode: 'full',
+      mode,
       version: document.version,
     };
     this.transport.emit(EVENT.DOC_SAVED, saved);
-    return { path, title, bytes: 1000, dropped: 0 };
+    return { path, title, bytes: 1000, dropped: 0, mode };
   }
 
   private setOpacity(

@@ -6,7 +6,7 @@ import type { SaveMode } from "./SaveMode";
  */
 export type DocSaveParams = { docId: number, 
 /**
- * 省略时按 `full`。
+ * 省略时：已签名的文档按 `incremental`（方案 9.2），别的按 `full`。
  */
 mode?: SaveMode | null, 
 /**

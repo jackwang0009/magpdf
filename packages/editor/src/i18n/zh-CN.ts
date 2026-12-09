@@ -503,7 +503,8 @@ export const zhCN = {
     editFailed: '修改没有成功：{reason}',
     saved: '已保存“{name}”',
     saveFailed: '无法保存“{name}”：{reason}',
-    signedNoSave: '本文档已签名。完整重写会让签名失效，增量保存还没有做，现在不能保存。',
+    signedNoSave:
+      '本文档已签名。为了不让签名失效，修改只能追加在文件末尾，这份文档做不到（例如加了密），所以没有保存。',
     engineRestored: '引擎出了问题，已经自动重新启动，文档也重新载入了。撤销记录已清空。',
     engineRestoredFromBackup:
       '引擎出了问题，已经自动重新启动。没保存的修改从自动备份里恢复了，最近 2 分钟内的修改可能没有恢复。撤销记录已清空。',

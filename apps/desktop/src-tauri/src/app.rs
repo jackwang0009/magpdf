@@ -284,8 +284,8 @@ async fn create_document(
     Ok(document)
 }
 
-/// 弹“另存为”对话框（系统对话框自己会问要不要覆盖已有的文件）；用户选好了就让引擎完整重写到那里，取消返回 `null`。
-/// 没写扩展名时补上 `.pdf`。
+/// 弹“另存为”对话框（系统对话框自己会问要不要覆盖已有的文件）；用户选好了就让引擎存到那里，取消返回 `null`。
+/// 没写扩展名时补上 `.pdf`。不指定保存方式：引擎对已签名的文档增量保存（签名还有效），别的完整重写（文件最小）。
 #[tauri::command]
 async fn save_document_as(
     window: WebviewWindow,
@@ -319,7 +319,7 @@ async fn save_document_as(
         .supervisor
         .request(
             method::DOC_SAVE,
-            json!({ "docId": doc_id, "mode": "full", "path": path.to_string_lossy() }),
+            json!({ "docId": doc_id, "path": path.to_string_lossy() }),
         )
         .await?;
     let saved: DocSaveResult = serde_json::from_value(value)

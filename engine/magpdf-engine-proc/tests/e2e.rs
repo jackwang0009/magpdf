@@ -1523,7 +1523,7 @@ async fn template_export_and_new_draft_use_independent_files() {
     std::fs::remove_dir(dir).unwrap();
 }
 
-/// 保存（《接口协议》6.1 `doc.save`，原型只有完整重写）：存回原文件、另存为、事件、恢复文件跟着换路径、出错。
+/// 保存（《接口协议》6.1 `doc.save`）：存回原文件、另存为、增量保存、事件、恢复文件跟着换路径、出错。
 #[tokio::test]
 async fn documents_are_saved_in_place_and_saved_as_a_new_file() {
     let dir = std::env::temp_dir().join(format!("magpdf-save-e2e-{}", std::process::id()));
@@ -1621,14 +1621,45 @@ async fn documents_are_saved_in_place_and_saved_as_a_new_file() {
         .collect();
     assert!(recovered.contains(&copy), "{recovered:?}");
 
-    // 增量保存还没有做；存不进去的地方报 E_WRITE_FAILED，原因可以直接显示
-    let incremental = engine
-        .call_err(
+    // 增量保存：另存为的那份字节一个不动，改过的追加在后面；没改再存一次，文件不变
+    let before_increment = std::fs::read(&copy).unwrap();
+    engine
+        .edit(
+            method::COMP_UPDATE,
+            json!({ "docId": doc_id, "baseVersion": 2, "compId": comp_id, "params": { "content": "BL-0003" } }),
+        )
+        .await;
+    let saved = engine
+        .call(
             method::DOC_SAVE,
             json!({ "docId": doc_id, "mode": "incremental" }),
         )
         .await;
-    assert_eq!(incremental["code"], ErrorCode::InvalidArgument.code());
+    assert_eq!(saved["mode"], "incremental");
+    let (_, event) = engine.event(event::DOC_SAVED).await;
+    assert_eq!(
+        (&event["mode"], &event["version"]),
+        (&json!("incremental"), &json!(3))
+    );
+    let incremented = std::fs::read(&copy).unwrap();
+    assert!(incremented.len() > before_increment.len());
+    assert!(incremented.starts_with(&before_increment), "原来的字节不动");
+    let reread = engine.call(method::DOC_OPEN, json!({ "path": copy })).await;
+    let in_increment = engine.objects(reread["docId"].as_u64().unwrap()).await;
+    assert_eq!(
+        in_increment.last().unwrap()["comp"]["params"]["content"],
+        "BL-0003"
+    );
+    engine
+        .call(
+            method::DOC_SAVE,
+            json!({ "docId": doc_id, "mode": "incremental" }),
+        )
+        .await;
+    engine.event(event::DOC_SAVED).await;
+    assert_eq!(std::fs::read(&copy).unwrap(), incremented, "没改不追加");
+
+    // 存不进去的地方报 E_WRITE_FAILED，原因可以直接显示
     let nowhere = dir
         .join("没有这个目录")
         .join("a.pdf")
@@ -1642,6 +1673,84 @@ async fn documents_are_saved_in_place_and_saved_as_a_new_file() {
         .await;
     assert_eq!(failed["code"], ErrorCode::WriteFailed.code(), "{failed}");
     assert_eq!(failed["message"], "保存的位置不存在");
+
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 一页、带一个签名域的 PDF（签名本身是假的，PDFium 只看有没有签名域）。
+fn signed_pdf() -> Vec<u8> {
+    let objects: [&[u8]; 5] = [
+        b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /SigFlags 3 >> >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Annots [4 0 R] >>",
+        b"<< /FT /Sig /T (Signature1) /Type /Annot /Subtype /Widget /Rect [0 0 0 0] /P 3 0 R /V 5 0 R >>",
+        b"<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /ByteRange [0 0 0 0] /Contents <00> >>",
+    ];
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, body) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+    for offset in offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+    );
+    pdf
+}
+
+/// 已签名的文档（方案 9.2）：不指定方式时增量保存，签名签的那一版不动；指定完整重写报 E_SIGNED_FULL_SAVE。
+#[tokio::test]
+async fn signed_documents_are_saved_incrementally() {
+    let dir = std::env::temp_dir().join(format!("magpdf-signed-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("合同.pdf");
+    let signed = signed_pdf();
+    std::fs::write(&file, &signed).unwrap();
+    let path = file.to_string_lossy().into_owned();
+
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let doc = engine.call(method::DOC_OPEN, json!({ "path": path })).await;
+    let doc_id = doc["docId"].as_u64().unwrap();
+    engine
+        .call(
+            method::COMP_PLACE,
+            json!({
+                "docId": doc_id, "baseVersion": 0, "pageId": 0,
+                "type": "code128", "params": { "content": "AFTER-SIGN" }, "at": [20, 60],
+            }),
+        )
+        .await;
+    engine.event(event::DOC_CHANGED).await;
+
+    let full = engine
+        .call_err(method::DOC_SAVE, json!({ "docId": doc_id, "mode": "full" }))
+        .await;
+    assert_eq!(full["code"], ErrorCode::SignedFullSave.code(), "{full}");
+    assert_eq!(std::fs::read(&file).unwrap(), signed, "没存就不动文件");
+
+    let saved = engine
+        .call(method::DOC_SAVE, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(saved["mode"], "incremental");
+    let (_, event) = engine.event(event::DOC_SAVED).await;
+    assert_eq!(event["mode"], "incremental");
+    let on_disk = std::fs::read(&file).unwrap();
+    assert!(on_disk.starts_with(&signed), "签名签的那一版不动");
+    let reopened = engine.call(method::DOC_OPEN, json!({ "path": path })).await;
+    let objects = engine.objects(reopened["docId"].as_u64().unwrap()).await;
+    assert_eq!(
+        objects.last().unwrap()["comp"]["params"]["content"],
+        "AFTER-SIGN"
+    );
 
     drop(engine);
     let _ = std::fs::remove_dir_all(&dir);

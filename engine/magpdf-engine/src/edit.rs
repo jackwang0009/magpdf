@@ -456,6 +456,10 @@ pub struct Session<'lib> {
     redo: Vec<Command>,
     limit: usize,
     version: u64,
+    /// 上次存盘写出去的字节：下次增量保存跟它比、追加在它后面。没存过时用打开时读进来的字节。
+    saved_bytes: Option<std::sync::Arc<Vec<u8>>>,
+    /// 几次增量保存之间要记住的对象号（[`crate::save::Numbering`]）。
+    numbering: crate::save::Numbering,
 }
 
 impl std::fmt::Debug for Session<'_> {
@@ -527,6 +531,8 @@ impl<'lib> Session<'lib> {
             redo: Vec::new(),
             limit: DEFAULT_LIMIT,
             version: 0,
+            saved_bytes: None,
+            numbering: crate::save::Numbering::default(),
         }
     }
 
@@ -1078,6 +1084,34 @@ impl<'lib> Session<'lib> {
     /// 完整重写成一份新文件的字节（方案 9.1，见 [`crate::save`]）。不改文档，撤销记录照旧。
     pub fn save_full(&self) -> std::result::Result<crate::save::Saved, crate::save::SaveError> {
         crate::save::full_save(self.lib, &self.doc, self.password.as_deref())
+    }
+
+    /// 增量保存（方案 9.1、9.2，见 [`crate::save::incremental_save`]）：上次存盘写出去的字节（没存过就是打开时
+    /// 读进来的）原样留着，追加改过的对象。不改文档；存好之后要调 [`Self::mark_saved`]。
+    /// 新建的空文档没有底子，写不了增量。
+    pub fn save_incremental(
+        &self,
+    ) -> std::result::Result<crate::save::Saved, crate::save::SaveError> {
+        let base = self
+            .saved_bytes
+            .clone()
+            .or_else(|| self.doc.shared_bytes())
+            .ok_or_else(|| {
+                crate::save::SaveError::NotIncremental("文档不是从文件打开的".to_owned())
+            })?;
+        crate::save::incremental_save(
+            self.lib,
+            &self.doc,
+            &base,
+            &self.numbering,
+            self.password.as_deref(),
+        )
+    }
+
+    /// 存盘写好了：记下写出去的字节和对象号，下次增量保存追加在它后面。
+    pub fn mark_saved(&mut self, saved: &crate::save::Saved) {
+        self.saved_bytes = Some(std::sync::Arc::clone(&saved.bytes));
+        self.numbering = saved.numbering.clone().unwrap_or_default();
     }
 
     /// 文字对象现在的文字和能不能改（属性面板显示用）。文本组件不算：它的文字是组件参数。

@@ -960,12 +960,12 @@ describe('EngineSession：自动备份（方案 9.3）', () => {
 });
 
 describe('EngineSession：保存', () => {
-  it('等在途的修改有了结果再存；存完去掉“已修改”标记，状态栏写“已保存”', async () => {
+  it('等在途的修改有了结果再存，存回原文件是增量保存；存完去掉“已修改”标记，状态栏写“已保存”', async () => {
     const { engine, editor, session, store, snapshot } = await attached();
     editor.transformObjects([{ page: 0, ids: ['p0-2'], matrix: translationMatrix(10, 0) }]);
     expect(await session.saveDocument('engine-1', false)).toBe(true);
     await flush();
-    expect(engine.transport.sent(METHOD.DOC_SAVE)).toEqual([{ docId: 1 }]);
+    expect(engine.transport.sent(METHOD.DOC_SAVE)).toEqual([{ docId: 1, mode: 'incremental' }]);
     // 存的时候那条修改已经做完了：存的是第 1 版
     expect(engine.version(1)).toBe(1);
     expect(snapshot()).toMatchObject({ dirty: false, version: 1, name: '提单.pdf' });
@@ -988,9 +988,7 @@ describe('EngineSession：保存', () => {
     const answer: { path: string | null } = { path: null };
     const saveDocumentAs = vi.fn((docId: number) =>
       Promise.resolve(
-        answer.path === null
-          ? null
-          : context.engine.save({ docId, mode: 'full', path: answer.path }),
+        answer.path === null ? null : context.engine.save({ docId, path: answer.path }),
       ),
     );
     const context = await attached({ saveDocumentAs });

@@ -389,14 +389,15 @@ pub struct TemplatePreview {
 /// `doc.open` 的返回值。
 pub type DocOpenResult = DocInfo;
 
-/// 保存方式（《接口协议》6.1、方案 9.1）。原型只做了完整重写。
+/// 保存方式（《接口协议》6.1、方案 9.1、9.2）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub enum SaveMode {
-    /// 增量保存。原型还没有做，请求会被拒绝。
+    /// 增量保存：原文件的字节不动，改过的对象追加在末尾。写不了增量时（加了密的、新建的文档）没签名的
+    /// 退回完整重写，签了名的报 `E_SIGNED_FULL_SAVE`。
     Incremental,
-    /// 完整重写，去掉没有引用的对象。
+    /// 完整重写，去掉没有引用的对象。已签名的文档报 `E_SIGNED_FULL_SAVE`。
     Full,
 }
 
@@ -406,7 +407,7 @@ pub enum SaveMode {
 #[ts(export)]
 pub struct DocSaveParams {
     pub doc_id: u32,
-    /// 省略时按 `full`。
+    /// 省略时：已签名的文档按 `incremental`（方案 9.2），别的按 `full`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<SaveMode>,
     /// 另存为的目标；省略时存回打开的文件。只有主进程能给（另存为的对话框由主进程弹），界面发来的
@@ -428,6 +429,8 @@ pub struct DocSaveResult {
     pub bytes: u64,
     /// 去掉的没有引用的对象个数。
     pub dropped: u32,
+    /// 实际是怎么存的（要增量保存、写不了增量时会退回完整重写）。
+    pub mode: SaveMode,
 }
 
 /// `doc.saved` 事件的参数（《接口协议》第 7 节）。另存为之后 `path`、`title` 是新的。

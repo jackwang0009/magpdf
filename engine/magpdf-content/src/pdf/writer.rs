@@ -79,6 +79,20 @@ impl<'a> IncrementalWriter<'a> {
         number
     }
 
+    /// 新增一个对象，用指定的对象号和代号：别的对象已经用这个号引用它（比如 PDFium 存盘时给新对象分的号）。
+    /// 原文件里这个号空着、或者那个对象没人用了都可以；原文件里有人用的对象要用 [`Self::replace`]。
+    pub fn insert(&mut self, number: u32, generation: u16, object: PdfObject) {
+        self.next_object = self.next_object.max(number.saturating_add(1));
+        self.packed.remove(&number);
+        self.objects.insert(number, (generation, object));
+    }
+
+    /// 自己要用的对象号（新的对象流、交叉引用流）从 `number` 起往上分，不比它小。调用方知道哪些号以后会被
+    /// 别人用掉时（PDFium 内存里已经有、只是这次没写出来的对象）用它避开。
+    pub fn allocate_from(&mut self, number: u32) {
+        self.next_object = self.next_object.max(number);
+    }
+
     /// 替换这个对象行不行；不行时给出原因。`is_stream` 是新内容是不是流。
     pub fn check_replace(&self, number: u32, is_stream: bool) -> Result<(), WriteError> {
         if self.doc.object_offset(number).is_some() {
@@ -118,12 +132,19 @@ impl<'a> IncrementalWriter<'a> {
     }
 
     /// 写出：原文件字节 + 追加的一节。什么都没登记时原样返回原文件。
-    pub fn finish(mut self) -> Result<Vec<u8>, WriteError> {
+    pub fn finish(self) -> Result<Vec<u8>, WriteError> {
+        self.finish_reporting().map(|(bytes, _)| bytes)
+    }
+
+    /// 同 [`Self::finish`]，另外返回自己分掉的对象号（新的对象流、交叉引用流）：文件里有了这些号的对象，
+    /// 别的地方不知道的话，以后可能把同一个号分给别的对象。
+    pub fn finish_reporting(mut self) -> Result<(Vec<u8>, Vec<u32>), WriteError> {
         let doc = self.doc;
         let mut out = doc.bytes().to_vec();
         if self.is_empty() {
-            return Ok(out);
+            return Ok((out, Vec::new()));
         }
+        let mut allocated = Vec::new();
         let base = doc.header_offset();
         out.push(b'\n');
 
@@ -158,6 +179,7 @@ impl<'a> IncrementalWriter<'a> {
         if !self.packed.is_empty() {
             let archive = self.next_object;
             self.next_object += 1;
+            allocated.push(archive);
             let mut header = Vec::new();
             let mut body = Vec::new();
             for (index, (number, object)) in self.packed.iter().enumerate() {
@@ -215,6 +237,7 @@ impl<'a> IncrementalWriter<'a> {
         let xref_offset = out.len() - base;
         if use_stream {
             let number = self.next_object;
+            allocated.push(number);
             entries.insert(
                 number,
                 XrefEntry::Normal {
@@ -230,7 +253,7 @@ impl<'a> IncrementalWriter<'a> {
             write_xref_table(&mut out, doc, size, prev, &entries)?;
         }
         out.extend_from_slice(format!("startxref\n{xref_offset}\n%%EOF\n").as_bytes());
-        Ok(out)
+        Ok((out, allocated))
     }
 }
 

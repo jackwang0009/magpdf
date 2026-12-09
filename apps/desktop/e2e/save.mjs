@@ -1,9 +1,10 @@
 /**
- * 保存（方案 9.1；原型只有完整重写）：改了文档按 Ctrl+S，文件存回去，“已修改”标记去掉，状态栏写“已保存”；
- * 存出来的文件里只有组件现在的参数，改之前的那一版不留（没有引用的对象在保存时去掉了）。
+ * 保存（方案 9.1）：改了文档按 Ctrl+S，增量保存存回去，“已修改”标记去掉，状态栏写“已保存”；原文件的字节一个
+ * 不动，改过的追加在后面。存之前改过的参数不写进去：只追加现在引用得到的对象。
  *
  * 在提单样本的一份副本上做：点 Code 128 放到页面上 → 属性面板把内容改成 SAVED-0042 → Ctrl+S
- * → 读磁盘上的文件，把所有压缩过的流解开：有 SAVED-0042，没有改之前的 SAMPLE-0001；不留临时文件。
+ * → 读磁盘上的文件：开头就是原文件；把所有压缩过的流解开，有 SAVED-0042，没有改之前的 SAMPLE-0001；
+ * 不留临时文件。
  * 另存为要点系统的对话框，这里不测（引擎那一侧的另存为见 engine/magpdf-engine-proc/tests/e2e.rs）。
  *
  * 先构建发布版（步骤见 smoke.mjs 开头），再运行：
@@ -37,6 +38,7 @@ const appBin = resolve(
 const work = mkdtempSync(join(tmpdir(), 'magpdf-save-e2e-'));
 const pdf = join(work, '提单.pdf');
 copyFileSync(join(repo, 'tests/corpus/synthetic/freight-bl-composite.pdf'), pdf);
+const original = readFileSync(pdf);
 const originalSize = statSync(pdf).size;
 
 /** 文件里所有流的内容（压缩过的解开，解不开的原样），拼成一个 latin1 字符串，找组件的参数用。 */
@@ -132,6 +134,7 @@ try {
 
   const saved = readFileSync(pdf);
   assert.notEqual(saved.length, originalSize, '文件存回去了');
+  assert.ok(saved.subarray(0, original.length).equals(original), '增量保存：原文件的字节不动');
   const streams = streamText(saved);
   assert.ok(streams.includes('SAVED-0042'), '存出来的文件里有组件现在的内容');
   assert.ok(!streams.includes('SAMPLE-0001'), '改之前的那一版不能留在文件里');
@@ -141,6 +144,7 @@ try {
     JSON.stringify({
       saved: true,
       bytes: { before: originalSize, after: saved.length },
+      incremental: true,
       oldVersionGone: true,
       message,
     }),

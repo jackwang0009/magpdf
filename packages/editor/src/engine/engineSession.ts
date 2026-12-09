@@ -285,7 +285,9 @@ export class EngineSession implements EditorHost {
   }
 
   /**
-   * 保存（方案 9.1；原型只有完整重写）。排在这份文档的修改命令后面，等它们都有了结果再存。另存为时主进程弹对话框。
+   * 保存（方案 9.1、9.2）。排在这份文档的修改命令后面，等它们都有了结果再存。存回原文件是增量保存：原来的字节
+   * 不动，改过的追加在后面，签了名的文档签名还有效；引擎写不了增量时（加了密的文档之类）自己退回完整重写。
+   * 另存为时主进程弹对话框，由引擎决定怎么存（签了名的增量，别的完整重写）。
    * 成功了状态栏写“已保存”，文档的路径、标题、“已修改”标记随 `doc.saved` 更新；失败弹提示。不会拒绝。
    */
   saveDocument(documentId: string, saveAs: boolean): Promise<boolean> {
@@ -304,7 +306,7 @@ export class EngineSession implements EditorHost {
             };
             throw restarting;
           }
-          const params: DocSaveParams = { docId };
+          const params: DocSaveParams = { docId, mode: 'incremental' };
           const result =
             saveAs || document.draft
               ? await saveDocumentAs!(docId)
