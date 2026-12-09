@@ -27,7 +27,7 @@ use pdfium_sys::{
 
 use crate::compare::{Thresholds, compare};
 use crate::component::{BuildError, ComponentKind, ComponentProblem, ComponentSpec};
-use crate::image_component::{ImageAsset, ImageInfo, ImageKind, opacity_component};
+use crate::image_component::{ImageAsset, ImageInfo, ImageKind, check_opacity};
 
 /// 对象在一次会话内的稳定编号（《接口协议》5.1）。只在会话内有效，不写进文件。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -192,6 +192,13 @@ enum Atom {
         after: Rgba,
         /// 为真时沿用对象原来的不透明度；第一次执行后 `after` 里就是最终的颜色。
         keep_alpha: bool,
+    },
+    /// 图片印章、签名的不透明度（0.3–1）。
+    Opacity {
+        id: ObjectId,
+        /// 改之前的值，第一次执行时记下。
+        before: Option<f32>,
+        after: f32,
     },
     Delete {
         id: ObjectId,
@@ -950,12 +957,12 @@ impl<'lib> Session<'lib> {
         })
     }
 
-    /// 调整图片印章或签名的图形状态，沿用对象、图像流和变换。
-    pub fn set_image_opacity(&mut self, id: ObjectId, opacity: f32) -> Result<Change> {
-        let alpha = opacity_component(opacity).map_err(EditError::Component)?;
+    /// 调整图片印章或签名的不透明度（0.3–1），对象、图像流和变换都不动。
+    pub fn set_image_opacity(&mut self, ids: &[ObjectId], opacity: f32) -> Result<Change> {
+        check_opacity(opacity).map_err(EditError::Component)?;
         self.doc.release_pages(KEPT_PAGES);
-        let (page, z) = self.locate(id)?;
-        let after = {
+        for &id in ids {
+            let (page, z) = self.locate(id)?;
             let page = self.doc.keep_page(page)?;
             let object = page.object(z).ok_or(EditError::NoObject(id))?;
             if ImageInfo::read(&object).is_none_or(|image| image.kind == ImageKind::Image) {
@@ -964,15 +971,11 @@ impl<'lib> Session<'lib> {
                     message: "请选择图片印章或签名".to_owned(),
                 }));
             }
-            let mut color = object.fill_color().ok_or(EditError::NoFill)?;
-            color.a = alpha;
-            color
-        };
-        self.execute("调整不透明度", &[id], |id| Atom::Fill {
+        }
+        self.execute("调整不透明度", ids, |id| Atom::Opacity {
             id,
             before: None,
-            after,
-            keep_alpha: false,
+            after: opacity,
         })
     }
 
@@ -1349,6 +1352,26 @@ impl<'lib> Session<'lib> {
                     })?
                 };
                 log.page(page).modified.push(*id);
+                log.painted(page, bounds);
+            }
+            Atom::Opacity { id, before, after } => {
+                let id = *id;
+                let (page, z) = self.locate(id)?;
+                let target = if forward {
+                    *after
+                } else {
+                    before.ok_or(EditError::NoFill)?
+                };
+                let (was, bounds) = self.with_page(page, |page_obj| {
+                    let object = page_obj.object(z).ok_or(EditError::NoObject(id))?;
+                    let was = ImageInfo::read(&object).and_then(|image| image.opacity);
+                    crate::image_component::set_opacity(page_obj.document(), &object, target)?;
+                    Ok((was, object.bounds()))
+                })?;
+                if forward && before.is_none() {
+                    *before = was;
+                }
+                log.page(page).modified.push(id);
                 log.painted(page, bounds);
             }
             Atom::Delete { id, slot, object } => {
@@ -2723,6 +2746,146 @@ mod tests {
         assert!(red > 180 && blue < 35);
         let saved = session.save_full().unwrap();
         assert!(saved.bytes.windows(jpeg.len()).any(|bytes| bytes == jpeg));
+    }
+
+    #[test]
+    fn seal_image_multiplies_and_keeps_opacity_across_undo_and_save() {
+        use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+        use pdfium_sys::{Bitmap, Document, RenderOptions};
+
+        use crate::image_component::{ImageAsset, ImageKind};
+
+        with_session(|session| {
+            let png = || {
+                let mut png = Vec::new();
+                PngEncoder::new(&mut png)
+                    .write_image(
+                        &[255, 0, 0, 255].repeat(50 * 50),
+                        50,
+                        50,
+                        ExtendedColorType::Rgba8,
+                    )
+                    .unwrap();
+                png
+            };
+            // 印章默认宽 40 mm，超过页面高度，等比缩到 100 pt 见方，盖住整页的左半边。
+            let asset = ImageAsset::decode("公章.png", png()).unwrap();
+            let (id, _) = session
+                .place_image(0, ImageKind::Seal, asset, (0.0, 0.0))
+                .unwrap();
+            let info = summary_of(session, id).unwrap().image.unwrap();
+            assert_eq!(info.kind, ImageKind::Seal);
+            assert_eq!(info.opacity, Some(0.95));
+            assert!((info.dpi - 36.0).abs() < 0.01);
+
+            let render = |doc: &Document<'_>| {
+                doc.page(0)
+                    .unwrap()
+                    .render(RenderOptions::default())
+                    .unwrap()
+            };
+            // 白底上是透出一点白色的红；深色矩形上红色被正片叠底压暗，按不透明度和底色混合。
+            let looks = |bitmap: &Bitmap, opacity: f32| {
+                let near = |pixel: [u8; 4], bgr: [f32; 3]| {
+                    (0..3).all(|i| (f32::from(pixel[i]) - bgr[i]).abs() <= 2.0)
+                };
+                let rest = 1.0 - opacity;
+                let dark = [
+                    f32::from(DARK.b) * rest,
+                    f32::from(DARK.g) * rest,
+                    f32::from(DARK.r),
+                ];
+                near(bitmap.pixel(70, 40), [255.0 * rest, 255.0 * rest, 255.0])
+                    && near(bitmap.pixel(30, 80), dark)
+                    && bitmap.pixel(150, 40) == [255; 4]
+            };
+            let placed = render(session.document());
+            assert!(looks(&placed, 0.95));
+
+            session.set_image_opacity(&[id], 0.5).unwrap();
+            assert!(looks(&render(session.document()), 0.5));
+            let info = summary_of(session, id).unwrap().image.unwrap();
+            assert_eq!(info.opacity, Some(0.5));
+            session.undo().unwrap();
+            assert_eq!(render(session.document()), placed);
+            let undone = summary_of(session, id).unwrap().image.unwrap();
+            assert_eq!(undone.opacity, Some(0.95));
+            session.redo().unwrap();
+            assert!(matches!(
+                session.set_image_opacity(&[id], 0.2),
+                Err(EditError::Component(problem)) if problem.key == "opacity"
+            ));
+
+            // 存盘再打开：画面一样，不透明度读得回来，还能接着改、能撤销。
+            let saved = session.save_full().unwrap();
+            let doc = Document::load_shared(session.lib, saved.bytes, None).unwrap();
+            let mut reopened = Session::from_document(session.lib, doc);
+            let seal = reopened
+                .objects(0)
+                .unwrap()
+                .into_iter()
+                .find(|object| object.image.is_some())
+                .unwrap();
+            assert_eq!(seal.image, Some(info));
+            assert!(looks(&render(reopened.document()), 0.5));
+            reopened.set_image_opacity(&[seal.id], 0.8).unwrap();
+            assert!(looks(&render(reopened.document()), 0.8));
+            let saved = reopened.save_full().unwrap();
+            let again = Document::load_shared(session.lib, saved.bytes, None).unwrap();
+            assert!(looks(&render(&again), 0.8));
+            reopened.undo().unwrap();
+            assert!(looks(&render(reopened.document()), 0.5));
+            let restored = summary_of(&mut reopened, seal.id).unwrap().image.unwrap();
+            assert_eq!(restored.opacity, Some(0.5));
+
+            // 普通图片没有不透明度这一项。
+            let asset = ImageAsset::decode("photo.png", png()).unwrap();
+            let (plain, _) = session
+                .place_image(0, ImageKind::Image, asset, (120.0, 10.0))
+                .unwrap();
+            let plain_info = summary_of(session, plain).unwrap().image.unwrap();
+            assert_eq!(
+                (plain_info.kind, plain_info.opacity),
+                (ImageKind::Image, None)
+            );
+            assert!(matches!(
+                session.set_image_opacity(&[plain], 0.5),
+                Err(EditError::Component(problem)) if problem.key == "opacity"
+            ));
+        });
+    }
+
+    #[test]
+    fn signature_image_defaults_to_30_mm_wide() {
+        use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+
+        use crate::component::PT_PER_MM;
+        use crate::image_component::{ImageAsset, ImageKind};
+
+        with_session(|session| {
+            let mut png = Vec::new();
+            PngEncoder::new(&mut png)
+                .write_image(
+                    &[0, 0, 0, 255].repeat(60 * 20),
+                    60,
+                    20,
+                    ExtendedColorType::Rgba8,
+                )
+                .unwrap();
+            let asset = ImageAsset::decode("sign.png", png).unwrap();
+            let (id, _) = session
+                .place_image(0, ImageKind::Signature, asset, (10.0, 10.0))
+                .unwrap();
+            let placed = summary_of(session, id).unwrap();
+            let bounds = placed.bounds.unwrap();
+            assert!((bounds.width() - 30.0 * PT_PER_MM).abs() < 0.01);
+            assert!((bounds.height() - 10.0 * PT_PER_MM).abs() < 0.01);
+            let info = placed.image.unwrap();
+            assert_eq!(
+                (info.kind, info.opacity),
+                (ImageKind::Signature, Some(0.95))
+            );
+        });
     }
 
     #[test]

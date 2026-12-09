@@ -77,6 +77,11 @@ pub enum EditOp {
         g: u8,
         b: u8,
     },
+    /// 图片印章、签名的不透明度（0.3–1）。
+    ImageOpacity {
+        ids: Vec<ObjectId>,
+        opacity: f32,
+    },
     Delete {
         ids: Vec<ObjectId>,
     },
@@ -89,6 +94,7 @@ pub enum EditOp {
     },
     PlaceImage {
         page_id: u32,
+        kind: ImageKind,
         image: ImageAsset,
         at: (f32, f32),
     },
@@ -1083,6 +1089,7 @@ impl PdfiumState {
         Ok(match op {
             EditOp::Transform { ids, matrix } => session.transform(&ids, matrix)?,
             EditOp::FillRgb { ids, r, g, b } => session.set_fill_rgb(&ids, r, g, b)?,
+            EditOp::ImageOpacity { ids, opacity } => session.set_image_opacity(&ids, opacity)?,
             EditOp::Delete { ids } => session.delete(&ids)?,
             EditOp::PlaceComponent {
                 page_id,
@@ -1105,10 +1112,16 @@ impl PdfiumState {
                 };
                 session.place_component(page_id as usize, &spec, at)?.1
             }
-            EditOp::PlaceImage { page_id, image, at } => {
-                session
-                    .place_image(page_id as usize, ImageKind::Image, image, at)?
-                    .1
+            EditOp::PlaceImage {
+                page_id,
+                kind,
+                image,
+                at,
+            } => {
+                if page_id as usize >= session.page_count() {
+                    return Err(EngineError::NoPage { doc_id, page_id });
+                }
+                session.place_image(page_id as usize, kind, image, at)?.1
             }
             EditOp::UpdateComponent { id, params } => {
                 let mut spec = session.component(id)?;

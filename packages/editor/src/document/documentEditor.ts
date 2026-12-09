@@ -1,6 +1,7 @@
 import type { Point } from '../geometry';
 import type { ComponentValues, PlaceableComponent } from './components';
 import type { Matrix } from './pageSpace';
+import type { ImageKind } from './types';
 import type { ZOrderTarget } from './zOrder';
 
 /** 对一页上的若干对象做同一个变换。 */
@@ -44,8 +45,10 @@ export interface DocumentEditor {
   deleteObjects(ids: readonly string[]): void;
   /** 置入组件，参数用默认值，左上角放在 `at`（页面坐标，pt）。放好之后选中它。 */
   placeComponent(page: number, kind: PlaceableComponent, at: Point): void;
-  /** 把用户选中的图片嵌到页面中，左上角放在 `at`。 */
-  placeImage?(page: number, file: File, at: Point): void;
+  /** 把用户选中的图片嵌到页面中，左上角放在 `at`。`kind` 不给时是普通图片。 */
+  placeImage?(page: number, file: File, at: Point, kind?: ImageKind): void;
+  /** 改图片印章、签名的不透明度（0.3–1）。 */
+  setImageOpacity?(id: string, opacity: number): void;
   /** 改组件参数，只给要改的项。按新参数重新生成，左上角不动。 */
   updateComponent(id: string, values: Partial<ComponentValues>): void;
   /** 读文字对象的文字。不是文字对象（或者是文本组件）时为 null。这一个要等引擎。 */

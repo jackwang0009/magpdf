@@ -644,7 +644,8 @@
   gap: 4px 6px;
   font-size: var(--mg-font-size-small);
 }
-.mg-props-form label {
+.mg-props-form label,
+.mg-props-form .mg-props-label {
   color: var(--mg-text-muted);
 }
 .mg-props-form .mg-input {
@@ -657,6 +658,10 @@
   resize: vertical;
 }
 .mg-props-form:has(.mg-component-content) {
+  grid-template-columns: max-content minmax(0, 1fr);
+}
+/* 图片信息：标签有四五个字，标签列按内容定宽 */
+.mg-props-form.mg-image-form {
   grid-template-columns: max-content minmax(0, 1fr);
 }
 .mg-props-form.mg-stamp-form {

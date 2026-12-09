@@ -54,7 +54,7 @@ import {
 } from '../document/pageSpace';
 import type { Matrix } from '../document/pageSpace';
 import type { ZOrderTarget } from '../document/zOrder';
-import type { DocumentSnapshot, ObjectType, PageObject } from '../document/types';
+import type { DocumentSnapshot, ImageKind, ObjectType, PageObject } from '../document/types';
 import type { Point, Rect } from '../geometry';
 import { format, t } from '../i18n';
 import type {
@@ -521,7 +521,10 @@ export class EngineSession implements EditorHost {
       deleteObjects: (ids) => on((document) => this.deleteObjects(document, ids)),
       placeComponent: (page, kind, at) =>
         on((document) => this.placeComponent(document, page, kind, at)),
-      placeImage: (page, file, at) => on((document) => this.placeImage(document, page, file, at)),
+      placeImage: (page, file, at, kind) =>
+        on((document) => this.placeImage(document, page, file, at, kind ?? 'image')),
+      setImageOpacity: (objectId, opacity) =>
+        on((document) => this.setImageOpacity(document, objectId, opacity)),
       updateComponent: (objectId, values) =>
         on((document) => this.updateComponent(document, objectId, values)),
       readText: async (objectId) => {
@@ -682,7 +685,13 @@ export class EngineSession implements EditorHost {
     });
   }
 
-  private placeImage(document: EngineDocument, index: number, file: File, at: Point): void {
+  private placeImage(
+    document: EngineDocument,
+    index: number,
+    file: File,
+    at: Point,
+    kind: ImageKind,
+  ): void {
     const page = document.pages[index];
     if (!page) return;
     this.enqueue(document, [], async () => {
@@ -703,6 +712,7 @@ export class EngineSession implements EditorHost {
             at: [at.x, at.y],
             name: file.name,
             data,
+            ...(kind === 'image' ? {} : { kind }),
           };
           return params;
         },
@@ -775,6 +785,19 @@ export class EngineSession implements EditorHost {
     this.enqueue(document, [], () =>
       this.command(document, METHOD.EDIT_SET_STYLE, (docId, baseVersion) => {
         const params: EditSetStyleParams = { docId, baseVersion, ids: targets, fill };
+        return params;
+      }),
+    );
+  }
+
+  /** 改图片印章、签名的不透明度。界面上不先改，`doc.changed` 到了重新取对象、重画。 */
+  private setImageOpacity(document: EngineDocument, id: string, opacity: number): void {
+    const targets = engineIds([id]);
+    const page = pageOfObject(id);
+    if (targets.length === 0 || page === null || this.touchesFrozen(document, page, [id])) return;
+    this.enqueue(document, [], () =>
+      this.command(document, METHOD.EDIT_SET_STYLE, (docId, baseVersion) => {
+        const params: EditSetStyleParams = { docId, baseVersion, ids: targets, opacity };
         return params;
       }),
     );

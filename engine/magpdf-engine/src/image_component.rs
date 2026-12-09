@@ -4,7 +4,7 @@ use std::io::Cursor;
 
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
-use pdfium_sys::{DetachedObject, Matrix, Page, PageGeometry, PageObject, Rgba};
+use pdfium_sys::{DetachedObject, Document, Matrix, Page, PageGeometry, PageObject, Rgba};
 
 use crate::component::{BuildError, ComponentProblem, PT_PER_MM};
 
@@ -12,6 +12,7 @@ const MARK: &str = "MagImage";
 const FALLBACK_DPI: f32 = 150.0;
 const MAX_PIXELS: u64 = 32_000_000;
 const MARK_OPACITY: f32 = 0.95;
+const OPACITY_RANGE: std::ops::RangeInclusive<f32> = 0.3..=1.0;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ImageKind {
@@ -184,20 +185,15 @@ impl ImageAsset {
             e,
             f,
         })?;
-        if kind != ImageKind::Image {
-            live.set_multiply_blend();
-            live.set_fill_color(Rgba {
-                r: 0,
-                g: 0,
-                b: 0,
-                a: opacity_component(MARK_OPACITY).map_err(BuildError::Parameter)?,
-            })?;
-        }
         live.add_string_mark(
             page.document(),
             MARK,
             &[("name", &self.name), ("kind", kind.name())],
         )?;
+        if kind != ImageKind::Image {
+            live.set_multiply_blend();
+            set_opacity(page.document(), &live, MARK_OPACITY)?;
+        }
         Ok(object)
     }
 }
@@ -234,21 +230,42 @@ impl ImageInfo {
             pixel_width,
             pixel_height,
             dpi,
-            opacity: (kind != ImageKind::Image)
-                .then(|| f32::from(object.fill_color().map_or(255, |color| color.a)) / 255.0),
+            opacity: (kind != ImageKind::Image).then(|| {
+                object
+                    .mark_string(MARK, "opacity")
+                    .and_then(|value| value.parse().ok())
+                    .filter(|value| OPACITY_RANGE.contains(value))
+                    .unwrap_or(MARK_OPACITY)
+            }),
         })
     }
 }
 
-pub(crate) fn opacity_component(opacity: f32) -> Result<u8, ComponentProblem> {
-    if (0.3..=1.0).contains(&opacity) {
-        Ok((opacity * 255.0).round() as u8)
+pub(crate) fn check_opacity(opacity: f32) -> Result<(), ComponentProblem> {
+    if OPACITY_RANGE.contains(&opacity) {
+        Ok(())
     } else {
         Err(ComponentProblem {
             key: "opacity",
             message: "印章或签名的不透明度应在 30%–100% 之间".to_owned(),
         })
     }
+}
+
+/// 设图片印章、签名的不透明度：画面上用填充的 alpha，同时记进 `/MagImage`。
+/// 文件重新打开之后 PDFium 不给图片对象的填充色，不透明度只能从标记里读回来。
+pub(crate) fn set_opacity(
+    doc: &Document<'_>,
+    object: &PageObject<'_>,
+    opacity: f32,
+) -> pdfium_sys::Result<()> {
+    object.set_fill_color(Rgba {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: (opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
+    })?;
+    object.set_mark_string(doc, MARK, "opacity", &opacity.to_string())
 }
 
 fn problem(message: &str) -> ComponentProblem {

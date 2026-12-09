@@ -2,10 +2,14 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
+import { MAX_IMAGE_FILE_BYTES } from '@magpdf/protocol';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { COMPONENT_DRAG_TYPE } from '../../document/components';
+import type { DocumentEditor } from '../../document/documentEditor';
 import { format, t } from '../../i18n';
 import { editorStore } from '../../store/editorStore';
+import { EditorHostContext } from '../editorHost';
+import type { EditorHost } from '../editorHost';
 import { ComponentsPanel } from './ComponentsPanel';
 
 declare global {
@@ -26,7 +30,10 @@ afterEach(() => {
   root = null;
   container = null;
   editorStore.getState().setPlacing(null);
+  editorStore.getState().setStatusMessage(null);
   editorStore.getState().setComponentView('grid');
+  if (editorStore.getState().documents['comp-doc'])
+    editorStore.getState().closeDocument('comp-doc');
 });
 
 function render(): HTMLDivElement {
@@ -35,6 +42,43 @@ function render(): HTMLDivElement {
   root = createRoot(container);
   act(() => root!.render(<ComponentsPanel />));
   return container;
+}
+
+/** 开着一份宿主打开的文档（能置入图片）时的组件面板。 */
+function renderWithDocument(): HTMLDivElement {
+  editorStore.getState().openDocument({
+    id: 'comp-doc',
+    name: '测试.pdf',
+    dirty: false,
+    version: 0,
+    pages: [{ index: 0, width: 600, height: 800, objects: [] }],
+  });
+  const host: EditorHost = {
+    openDocument: () => Promise.resolve(),
+    tileProvider: () => undefined,
+    documentEditor: () => ({ placeImage: () => undefined }) as unknown as DocumentEditor,
+    onNotice: () => () => undefined,
+  };
+  container = document.createElement('div');
+  document.body.append(container);
+  root = createRoot(container);
+  act(() =>
+    root!.render(
+      <EditorHostContext.Provider value={host}>
+        <ComponentsPanel />
+      </EditorHostContext.Provider>,
+    ),
+  );
+  return container;
+}
+
+/** 像用户在文件对话框里选了一个文件那样。 */
+function choose(button: HTMLButtonElement, file: File) {
+  const input = button.parentElement!.querySelector<HTMLInputElement>('input[type="file"]')!;
+  Object.defineProperty(input, 'files', { value: [file], configurable: true });
+  act(() => {
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  });
 }
 
 function items(view: HTMLElement, name: string): HTMLButtonElement[] {
@@ -100,6 +144,49 @@ describe('组件面板', () => {
     const [ean] = items(view, t.components.items.ean);
     expect(ean!.disabled).toBe(true);
     expect(ean!.title).toBe(format(t.components.notYet, { name: t.components.items.ean }));
+  });
+
+  it('没有打开 PDF 时图片、印章、签名不能选，提示里说明原因', () => {
+    const view = render();
+    for (const kind of ['image', 'seal', 'signature'] as const) {
+      const name = t.components.items[kind];
+      for (const button of items(view, name)) {
+        expect(button.disabled).toBe(true);
+        expect(button.title).toBe(format(t.components.imageNeedsPdf, { name }));
+      }
+    }
+  });
+
+  it('图片、印章、签名：选好文件后等着放到页面上，带着种类；再点一下取消', () => {
+    const view = renderWithDocument();
+    const file = new File(['png'], 'seal.png', { type: 'image/png' });
+    for (const kind of ['image', 'seal', 'signature'] as const) {
+      const name = t.components.items[kind];
+      const [button] = items(view, name);
+      expect(button!.disabled).toBe(false);
+      expect(button!.title).toBe(format(t.components.imageHint, { name }));
+      choose(button!, file);
+      expect(editorStore.getState().placing).toEqual({ documentId: 'comp-doc', file, kind });
+      // 同一个组件出现在几个分类里，都亮起来；别的图片类按钮不亮
+      for (const other of ['image', 'seal', 'signature'] as const) {
+        for (const same of items(view, t.components.items[other])) {
+          expect(same.getAttribute('aria-pressed')).toBe(String(other === kind));
+        }
+      }
+    }
+    act(() => items(view, t.components.items.signature)[0]!.click());
+    expect(editorStore.getState().placing).toBeNull();
+  });
+
+  it('图片超过大小上限：不进入放置状态，状态栏说明', () => {
+    const view = renderWithDocument();
+    const huge = new File(['x'], 'huge.png');
+    Object.defineProperty(huge, 'size', { value: MAX_IMAGE_FILE_BYTES + 1 });
+    choose(items(view, t.components.items.seal)[0]!, huge);
+    expect(editorStore.getState().placing).toBeNull();
+    expect(editorStore.getState().statusMessage?.text).toBe(
+      format(t.components.imageTooLarge, { n: MAX_IMAGE_FILE_BYTES / (1024 * 1024) }),
+    );
   });
 
   it('拖出去的时候带上组件种类', () => {

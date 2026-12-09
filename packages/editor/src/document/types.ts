@@ -7,6 +7,14 @@ import type {
   StampBorder,
 } from './components';
 
+/** 置入的图片是哪一种：普通图片、图片印章、签名。印章和签名按正片叠底盖在页面上，可以调不透明度。 */
+export type ImageKind = 'image' | 'seal' | 'signature';
+
+/** 协议里的 `ImageInfo.kind`（字符串）收窄成 {@link ImageKind}；不认识的按普通图片。 */
+export function imageKindOf(image: Pick<ImageInfo, 'kind'>): ImageKind {
+  return image.kind === 'seal' || image.kind === 'signature' ? image.kind : 'image';
+}
+
 /**
  * 界面持有的文档只读快照（方案 3.1）：对象列表、包围盒、少量属性。
  * 模拟文档和引擎打开的文档共用这一套形状：引擎的对象摘要（`@magpdf/protocol` 的 `ObjectSummary`，

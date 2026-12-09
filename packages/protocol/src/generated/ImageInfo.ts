@@ -3,4 +3,12 @@
 /**
  * 置入图片的信息。dpi 是置入后两个方向中较低的分辨率。
  */
-export type ImageInfo = { name: string, pixelWidth: number, pixelHeight: number, dpi: number, };
+export type ImageInfo = { 
+/**
+ * `image`、`seal` 或 `signature`。
+ */
+kind: string, name: string, pixelWidth: number, pixelHeight: number, dpi: number, 
+/**
+ * 印章、签名的不透明度（0.3–1）。普通图片没有这一项。
+ */
+opacity?: number, };

@@ -768,6 +768,185 @@ async fn edits_are_refused_or_applied_but_never_half_done(sample: &str) {
 
 /// 组件原型（《接口协议》6.3 的 `comp.place`、`comp.update`）：置入、列出参数、改参数、移动、撤销。
 /// 用提单样本：原版 PDFium 上这一页只能叠加内容，组件是新加的对象，照样能放、能改、能移动。
+/// 一张纯色 PNG 的 Base64（`comp.placeImage` 的 `data`）。
+fn png_base64(width: u32, height: u32, rgba: [u8; 4]) -> String {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png)
+        .write_image(
+            &rgba.repeat((width * height) as usize),
+            width,
+            height,
+            ExtendedColorType::Rgba8,
+        )
+        .unwrap();
+    STANDARD.encode(png)
+}
+
+#[tokio::test]
+async fn images_and_seals_are_placed_and_seal_opacity_is_changed_over_the_pipe() {
+    const PT_PER_MM: f64 = 72.0 / 25.4;
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let doc_id = engine.open("freight-bl-composite.pdf").await;
+    let before = engine.objects(doc_id).await;
+    let data = png_base64(60, 30, [200, 30, 10, 255]);
+    let find = |objects: &[Value], id: u64| {
+        objects
+            .iter()
+            .find(|object| object["id"] == id)
+            .cloned()
+            .expect("置入的对象在列表里")
+    };
+    let close = |value: &Value, expected: f64| {
+        value
+            .as_f64()
+            .is_some_and(|value| (value - expected).abs() < 0.01)
+    };
+
+    // 普通图片：没有 kind 时按 image；只留文件名；没有分辨率信息时按 150 dpi 定大小
+    let placed = engine
+        .call(
+            method::COMP_PLACE_IMAGE,
+            json!({
+                "docId": doc_id, "baseVersion": 0, "pageId": 0, "at": [40, 60],
+                "name": "C:\\scans\\photo.png", "data": data,
+            }),
+        )
+        .await;
+    let image_id = placed["compId"].as_u64().expect("compId");
+    assert_eq!(
+        (&placed["version"], &placed["checks"]),
+        (&json!(1), &json!([]))
+    );
+    let (_, changed) = engine.event(event::DOC_CHANGED).await;
+    assert_eq!(changed["changes"][0]["added"], json!([image_id]));
+    let image = find(&engine.objects(doc_id).await, image_id);
+    assert_eq!(
+        (&image["kind"], &image["added"]),
+        (&json!("image"), &json!(true))
+    );
+    let info = &image["image"];
+    assert_eq!(
+        (
+            &info["kind"],
+            &info["name"],
+            &info["pixelWidth"],
+            &info["pixelHeight"]
+        ),
+        (&json!("image"), &json!("photo.png"), &json!(60), &json!(30)),
+        "{image}"
+    );
+    assert!(
+        close(&info["dpi"], 150.0) && info.get("opacity").is_none(),
+        "{image}"
+    );
+    let [left, bottom, right, top] = bbox(&image);
+    assert!(
+        (left - 40.0).abs() < 0.01
+            && (right - left - 28.8).abs() < 0.01
+            && (top - bottom - 14.4).abs() < 0.01,
+        "{image}"
+    );
+
+    // 印章：默认宽 40 mm、高度按比例，不透明度 0.95
+    let placed = engine
+        .call(
+            method::COMP_PLACE_IMAGE,
+            json!({
+                "docId": doc_id, "baseVersion": 1, "pageId": 0, "at": [100, 100],
+                "name": "seal.png", "data": data, "kind": "seal",
+            }),
+        )
+        .await;
+    let seal_id = placed["compId"].as_u64().expect("compId");
+    engine.event(event::DOC_CHANGED).await;
+    let seal = find(&engine.objects(doc_id).await, seal_id);
+    assert_eq!(seal["image"]["kind"], "seal");
+    assert!(close(&seal["image"]["opacity"], 0.95), "{seal}");
+    let [left, bottom, right, top] = bbox(&seal);
+    assert!(
+        (right - left - 40.0 * PT_PER_MM).abs() < 0.01
+            && (top - bottom - 20.0 * PT_PER_MM).abs() < 0.01,
+        "{seal}"
+    );
+
+    // 改印章的不透明度
+    let (version, changed) = engine
+        .edit(
+            method::EDIT_SET_STYLE,
+            json!({ "docId": doc_id, "baseVersion": 2, "ids": [seal_id], "opacity": 0.6 }),
+        )
+        .await;
+    assert_eq!(version, 3);
+    assert_eq!(changed["changes"][0]["modified"], json!([seal_id]));
+    let faded = find(&engine.objects(doc_id).await, seal_id);
+    assert!(close(&faded["image"]["opacity"], 0.6), "{faded}");
+    assert_eq!(bbox(&faded), bbox(&seal));
+
+    // 普通图片没有不透明度；超出 0.3–1 的不收；一次只改一种样式；不认识的 kind 和坏数据不收
+    for (ids, opacity) in [(image_id, 0.6), (seal_id, 0.1)] {
+        let refused = engine
+            .call_err(
+                method::EDIT_SET_STYLE,
+                json!({ "docId": doc_id, "baseVersion": 3, "ids": [ids], "opacity": opacity }),
+            )
+            .await;
+        assert_eq!(refused["code"], ErrorCode::CompInvalid.code(), "{refused}");
+        assert_eq!(refused["data"]["checks"][0]["key"], "opacity", "{refused}");
+    }
+    let both = engine
+        .call_err(
+            method::EDIT_SET_STYLE,
+            json!({
+                "docId": doc_id, "baseVersion": 3, "ids": [seal_id], "opacity": 0.6,
+                "fill": { "space": "rgb", "components": [1, 0, 0] },
+            }),
+        )
+        .await;
+    assert_eq!(both["code"], ErrorCode::InvalidArgument.code(), "{both}");
+    let unknown = engine
+        .call_err(
+            method::COMP_PLACE_IMAGE,
+            json!({
+                "docId": doc_id, "baseVersion": 3, "pageId": 0, "at": [10, 10],
+                "name": "a.png", "data": data, "kind": "stamp",
+            }),
+        )
+        .await;
+    assert_eq!(
+        unknown["code"],
+        ErrorCode::InvalidArgument.code(),
+        "{unknown}"
+    );
+    let broken = engine
+        .call_err(
+            method::COMP_PLACE_IMAGE,
+            json!({
+                "docId": doc_id, "baseVersion": 3, "pageId": 0, "at": [10, 10],
+                "name": "a.png", "data": "这不是 Base64",
+            }),
+        )
+        .await;
+    assert_eq!(broken["code"], ErrorCode::CompInvalid.code(), "{broken}");
+    assert_eq!(broken["data"]["checks"][0]["key"], "image", "{broken}");
+
+    // 撤销三步：不透明度、印章、图片
+    engine
+        .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+        .await;
+    let restored = find(&engine.objects(doc_id).await, seal_id);
+    assert!(close(&restored["image"]["opacity"], 0.95), "{restored}");
+    for _ in 0..2 {
+        engine
+            .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+            .await;
+    }
+    assert_eq!(engine.objects(doc_id).await, before);
+}
+
 #[tokio::test]
 async fn components_are_placed_listed_updated_and_undone_over_the_pipe() {
     let mut engine = Engine::start(None).await;

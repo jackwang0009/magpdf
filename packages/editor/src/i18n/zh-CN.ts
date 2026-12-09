@@ -170,8 +170,9 @@ export const zhCN = {
     notYet: '{name}：P1 提供',
     /** 能用的组件的提示 */
     placeHint: '{name}：点一下再点页面放置，或者直接拖到页面上',
-    imageHint: '选择 PNG 或 JPEG 图片，再点页面放置',
-    imageNeedsPdf: '打开 PDF 后可置入图片',
+    /** 图片、印章、签名的提示 */
+    imageHint: '{name}：选择 PNG 或 JPEG 图片，再点页面放置',
+    imageNeedsPdf: '打开 PDF 后可置入{name}',
     imageTooLarge: '单张图片不能超过 {n} MiB',
     imageReadFailed: '无法读取所选图片',
     /** 正在放置时状态栏的提示 */
@@ -256,6 +257,8 @@ export const zhCN = {
     imagePixels: '原始像素',
     imageDpi: '置入分辨率',
     imageLowDpi: '低于 150 dpi，图片可能模糊',
+    imageOpacity: '不透明度',
+    imageOpacityRange: '不透明度要在 30%–100% 之间',
     noSelection: '未选中对象',
     multiSelection: '已选 {n} 个对象',
     transform: '变换',

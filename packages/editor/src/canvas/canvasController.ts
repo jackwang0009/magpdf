@@ -1117,7 +1117,7 @@ export class CanvasController {
       else this.store.getState().placeComponent(this.documentId, hit.index, placement, hit.local);
     } else {
       if (placement.documentId !== this.documentId || !this.editor?.placeImage) return false;
-      this.editor.placeImage(hit.index, placement.file, hit.local);
+      this.editor.placeImage(hit.index, placement.file, hit.local, placement.kind);
     }
     this.invalidate();
     return true;

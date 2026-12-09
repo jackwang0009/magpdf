@@ -292,29 +292,58 @@ impl PageObject<'_> {
     /// 第一层叫 `name` 的标记内容里，参数 `key` 的字符串值。没有这层标记或这个参数时为 `None`。
     pub fn mark_string(&self, name: &str, key: &str) -> Option<String> {
         let key = std::ffi::CString::new(key).ok()?;
+        let mark = self.named_mark(name)?;
+        utf16_out(|buffer, len, out| {
+            // SAFETY: mark 有效；key 以 NUL 结尾；buffer 为空或指向 len 字节的可写内存。
+            unsafe {
+                raw::FPDFPageObjMark_GetParamStringValue(mark, key.as_ptr(), buffer, len, out)
+            }
+        })
+    }
+
+    /// 改第一层叫 `name` 的标记内容里参数 `key` 的字符串值（`FPDFPageObjMark_SetStringParam`），
+    /// 原来没有这个参数就加上。没有这层标记时报错。
+    pub fn set_mark_string(
+        &self,
+        doc: &crate::Document<'_>,
+        name: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<()> {
+        let (key, value) = (std::ffi::CString::new(key)?, std::ffi::CString::new(value)?);
+        let mark = self.named_mark(name).ok_or(Error::PageObject)?;
+        // SAFETY: 文档、对象、标记的句柄都有效；key、value 以 NUL 结尾。
+        let ok = unsafe {
+            raw::FPDFPageObjMark_SetStringParam(
+                doc.raw_handle(),
+                self.raw_handle(),
+                mark,
+                key.as_ptr(),
+                value.as_ptr(),
+            )
+        };
+        if ok == 0 {
+            return Err(Error::PageObject);
+        }
+        Ok(())
+    }
+
+    /// 第一层叫 `name` 的标记内容。返回的标记归对象所有。
+    fn named_mark(&self, name: &str) -> Option<raw::FPDF_PAGEOBJECTMARK> {
         // SAFETY: handle 有效。
         let count = unsafe { raw::FPDFPageObj_CountMarks(self.raw_handle()) };
-        for index in 0..u32::try_from(count).unwrap_or(0) {
+        (0..u32::try_from(count).unwrap_or(0)).find_map(|index| {
             // SAFETY: index 在范围内；返回的标记归对象所有。
             let mark = unsafe { raw::FPDFPageObj_GetMark(self.raw_handle(), index) };
             if mark.is_null() {
-                continue;
+                return None;
             }
             let named = utf16_out(|buffer, len, out| {
                 // SAFETY: mark 有效；buffer 为空或指向 len 字节的可写内存。
                 unsafe { raw::FPDFPageObjMark_GetName(mark, buffer, len, out) }
             });
-            if named.as_deref() != Some(name) {
-                continue;
-            }
-            return utf16_out(|buffer, len, out| {
-                // SAFETY: mark 有效；key 以 NUL 结尾；buffer 为空或指向 len 字节的可写内存。
-                unsafe {
-                    raw::FPDFPageObjMark_GetParamStringValue(mark, key.as_ptr(), buffer, len, out)
-                }
-            });
-        }
-        None
+            (named.as_deref() == Some(name)).then_some(mark)
+        })
     }
 
     /// 直线到 `(x, y)`（`FPDFPath_LineTo`）。

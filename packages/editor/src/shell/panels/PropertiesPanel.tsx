@@ -1,3 +1,4 @@
+import type { ImageInfo } from '@magpdf/protocol';
 import { Field, Icon } from '@magpdf/ui';
 import { Fragment, useEffect, useState } from 'react';
 import type { KeyboardEvent, ReactNode } from 'react';
@@ -18,6 +19,7 @@ import type { ComponentProblem, ComponentValues } from '../../document/component
 import { DATE_FORMATS, DEFAULT_DATE_FORMAT } from '../../document/dates';
 import type { StyleInfo, TextInfo } from '../../document/documentEditor';
 import { rectToRectMatrix, rotationMatrix } from '../../document/pageSpace';
+import { imageKindOf } from '../../document/types';
 import type { PageObject } from '../../document/types';
 import { mmToPt, ptToMm } from '../../geometry';
 import type { Rect } from '../../geometry';
@@ -96,6 +98,10 @@ export function PropertiesPanel() {
     if (editor) editor.updateComponent(object.id, values);
     else editorStore.getState().updateComponent(documentId, object.id, values);
   };
+  const imageEditor = host?.documentEditor(documentId);
+  const setImageOpacity = imageEditor?.setImageOpacity
+    ? (opacity: number) => imageEditor.setImageOpacity?.(object.id, opacity)
+    : undefined;
   // 只能叠加内容的页上原有的对象不能动；组件的大小由参数（条高、字号）决定，拉伸会把条码、字形拉变形
   const frozenHere = Boolean(entry.page.overlayOnly && !object.added);
   const fixedSize = object.type === 'component';
@@ -147,17 +153,12 @@ export function PropertiesPanel() {
         />
       ) : null}
       {object.image ? (
-        <PropertySection title={t.components.items.image}>
-          <div className="mg-props-grid">
-            <span>{t.properties.imagePixels}</span>
-            <Field value={`${object.image.pixelWidth} × ${object.image.pixelHeight}`} unit="px" />
-            <span>{t.properties.imageDpi}</span>
-            <Field value={object.image.dpi.toFixed(1)} unit="dpi" />
-          </div>
-          {object.image.dpi < 149.95 ? (
-            <p className="mg-check-line mg-bad">{t.properties.imageLowDpi}</p>
-          ) : null}
-        </PropertySection>
+        <ImageFields
+          key={`${object.image.kind}:${object.image.opacity ?? ''}`}
+          image={object.image}
+          readOnly={frozenHere}
+          setOpacity={setImageOpacity}
+        />
       ) : null}
       <PropertySection title={t.properties.transform}>
         <div className="mg-transform-grid">
@@ -511,6 +512,78 @@ function ComponentFields({ component, readOnly, apply }: ComponentFieldsProps) {
         </p>
       ) : qr && !problem && values.size < mmToPt(0.3) ? (
         <p className="mg-props-hint">{t.properties.qrSizeHint}</p>
+      ) : null}
+    </PropertySection>
+  );
+}
+
+/**
+ * 置入的图片：原始像素和置入后的分辨率。印章和签名多一项不透明度（30%–100%），回车或离开输入框后生效。
+ */
+function ImageFields({
+  image,
+  readOnly,
+  setOpacity,
+}: {
+  readonly image: ImageInfo;
+  readonly readOnly: boolean;
+  readonly setOpacity: ((opacity: number) => void) | undefined;
+}) {
+  const percent = image.opacity == null ? null : Math.round(image.opacity * 100);
+  const [draft, setDraft] = useState(percent === null ? '' : String(percent));
+  const [bad, setBad] = useState(false);
+  const commit = () => {
+    if (percent === null || readOnly || !setOpacity) return;
+    const value = Number(draft);
+    const valid = draft.trim() !== '' && value >= 30 && value <= 100;
+    setBad(!valid);
+    if (valid && value !== percent) setOpacity(value / 100);
+  };
+  return (
+    <PropertySection title={t.components.items[imageKindOf(image)]}>
+      <div className="mg-props-form mg-image-form">
+        <span className="mg-props-label">{t.properties.imagePixels}</span>
+        <Field value={`${image.pixelWidth} × ${image.pixelHeight}`} unit="px" />
+        <span className="mg-props-label">{t.properties.imageDpi}</span>
+        <Field value={image.dpi.toFixed(1)} unit="dpi" />
+        {percent === null ? null : (
+          <>
+            <label htmlFor="mg-image-opacity">{t.properties.imageOpacity}</label>
+            <span className="mg-props-number">
+              <input
+                id="mg-image-opacity"
+                className={`mg-input${bad ? ' mg-bad' : ''}`}
+                type="number"
+                min={30}
+                max={100}
+                step={5}
+                value={draft}
+                disabled={readOnly || !setOpacity}
+                onChange={(event) => setDraft(event.target.value)}
+                onBlur={commit}
+                onKeyDown={(event) => {
+                  if (event.nativeEvent.isComposing) return;
+                  if (event.key === 'Enter') {
+                    event.preventDefault();
+                    commit();
+                  } else if (event.key === 'Escape') {
+                    setDraft(String(percent));
+                    setBad(false);
+                  }
+                }}
+              />
+              <span className="mg-field-unit">%</span>
+            </span>
+          </>
+        )}
+      </div>
+      {bad ? (
+        <p className="mg-check-line mg-bad" role="alert">
+          <Icon name="close" size={12} /> {t.properties.imageOpacityRange}
+        </p>
+      ) : null}
+      {image.dpi < 149.95 ? (
+        <p className="mg-check-line mg-bad">{t.properties.imageLowDpi}</p>
       ) : null}
     </PropertySection>
   );

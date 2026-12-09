@@ -2,10 +2,15 @@
 import type { Color } from "./Color";
 
 /**
- * `edit.setStyle` 的参数。原型只支持 `fill`；带了别的样式字段会被当作参数不合法拒绝，而不是悄悄忽略。
+ * `edit.setStyle` 的参数。原型只支持 `fill` 和 `opacity`，一次给一样；带了别的样式字段会被当作参数不合法
+ * 拒绝，而不是悄悄忽略。
  */
 export type EditSetStyleParams = { docId: number, baseVersion: number, ids: Array<number>, 
 /**
  * 填充色。只换颜色，对象的不透明度不动。
  */
-fill?: Color | null, };
+fill?: Color | null, 
+/**
+ * 不透明度（0.3–1）。原型只支持置入的图片印章和签名。
+ */
+opacity?: number | null, };

@@ -207,6 +207,97 @@ describe('属性面板：位置和大小', () => {
   });
 });
 
+describe('属性面板：图片、印章、签名', () => {
+  const sealObject = (image: PageObject['image']): PageObject => ({
+    id: 'p0-9',
+    type: 'image',
+    name: '公章.png',
+    bbox: { x: 30, y: 40, width: 100, height: 100 },
+    added: true,
+    ...(image ? { image } : {}),
+  });
+  const withOpacity = () => {
+    const opacities: [string, number][] = [];
+    const { host } = withEditor(null);
+    const editor = host.documentEditor('props-doc')!;
+    editor.setImageOpacity = (id, opacity) => opacities.push([id, opacity]);
+    return { host, opacities };
+  };
+
+  it('印章显示像素、分辨率和不透明度；改不透明度交给修改入口，超出 30–100 的不发', async () => {
+    const { host, opacities } = withOpacity();
+    addObject(
+      sealObject({
+        kind: 'seal',
+        name: '公章.png',
+        pixelWidth: 400,
+        pixelHeight: 400,
+        dpi: 288,
+        opacity: 0.95,
+      }),
+    );
+    const view = await renderWith(host);
+    const titles = [...view.querySelectorAll('.mg-property-section h3')].map((h) => h.textContent);
+    expect(titles).toContain(t.components.items.seal);
+    expect(view.textContent).toContain('400 × 400');
+    expect(view.textContent).not.toContain(t.properties.imageLowDpi);
+    const input = view.querySelector<HTMLInputElement>('#mg-image-opacity')!;
+    expect(input.value).toBe('95');
+
+    type(input, '60');
+    act(() => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
+    expect(opacities).toEqual([['p0-9', 0.6]]);
+
+    type(input, '20');
+    act(() => input.dispatchEvent(new FocusEvent('focusout', { bubbles: true })));
+    expect(opacities).toHaveLength(1);
+    expect(view.querySelector('[role="alert"]')?.textContent).toContain(
+      t.properties.imageOpacityRange,
+    );
+    // Esc 回到现在的值
+    act(() => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    expect(input.value).toBe('95');
+    expect(view.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it('普通图片没有不透明度；分辨率低于 150 dpi 时提示可能模糊', async () => {
+    const { host } = withOpacity();
+    addObject(
+      sealObject({ kind: 'image', name: 'photo.png', pixelWidth: 100, pixelHeight: 100, dpi: 72 }),
+    );
+    const view = await renderWith(host);
+    const titles = [...view.querySelectorAll('.mg-property-section h3')].map((h) => h.textContent);
+    expect(titles).toContain(t.components.items.image);
+    expect(view.querySelector('#mg-image-opacity')).toBeNull();
+    expect(view.textContent).toContain(t.properties.imageLowDpi);
+  });
+
+  it('只能叠加内容的页上原有的印章：不透明度只读', async () => {
+    const { host } = withOpacity();
+    const { added: _added, ...original } = sealObject({
+      kind: 'signature',
+      name: 'sign.png',
+      pixelWidth: 300,
+      pixelHeight: 100,
+      dpi: 300,
+      opacity: 0.8,
+    });
+    act(() => {
+      const state = editorStore.getState();
+      const snapshot = state.documents['props-doc']!.snapshot;
+      state.updateSnapshot('props-doc', {
+        ...snapshot,
+        pages: [{ ...snapshot.pages[0]!, overlayOnly: { reason: '测试' }, objects: [original] }],
+      });
+      state.setSelection('props-doc', [original.id]);
+    });
+    const view = await renderWith(host);
+    const input = view.querySelector<HTMLInputElement>('#mg-image-opacity')!;
+    expect(input.value).toBe('80');
+    expect(input.disabled).toBe(true);
+  });
+});
+
 describe('属性面板：组件参数', () => {
   it('勾选框可切换状态并编辑说明，局部更新保留其他样式', () => {
     act(() => editorStore.getState().placeComponent('props-doc', 0, 'checkbox', { x: 30, y: 40 }));

@@ -14,7 +14,7 @@ use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use magpdf_engine::component::{ComponentKind, ComponentProblem};
 use magpdf_engine::edit::{Change, EditError, HitMode, ObjectId, ObjectSummary, ZOrder};
-use magpdf_engine::image_component::ImageAsset;
+use magpdf_engine::image_component::{ImageAsset, ImageKind};
 use magpdf_engine::save::SaveError;
 use magpdf_ipc::frame::{self, Incoming};
 use magpdf_ipc::messages::{
@@ -730,15 +730,19 @@ async fn handle_request(
         }
         method::EDIT_SET_STYLE => {
             let p: EditSetStyleParams = decode(params)?;
-            let Some(fill) = p.fill else {
-                return Err(ErrorCode::InvalidArgument.error_with("没有给出要改的样式"));
-            };
-            let (r, g, b) = rgb_bytes(&fill)?;
-            let op = EditOp::FillRgb {
-                ids: object_ids(&p.ids),
-                r,
-                g,
-                b,
+            let ids = object_ids(&p.ids);
+            let op = match (p.fill, p.opacity) {
+                (Some(fill), None) => {
+                    let (r, g, b) = rgb_bytes(&fill)?;
+                    EditOp::FillRgb { ids, r, g, b }
+                }
+                (None, Some(opacity)) => EditOp::ImageOpacity { ids, opacity },
+                (None, None) => {
+                    return Err(ErrorCode::InvalidArgument.error_with("没有给出要改的样式"));
+                }
+                (Some(_), Some(_)) => {
+                    return Err(ErrorCode::InvalidArgument.error_with("一次只能改一种样式"));
+                }
             };
             apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
         }
@@ -785,12 +789,15 @@ async fn handle_request(
         }
         method::COMP_PLACE_IMAGE => {
             let p: messages::CompPlaceImageParams = decode(params)?;
+            let kind = ImageKind::parse(p.kind.as_deref().unwrap_or("image"))
+                .ok_or_else(|| ErrorCode::InvalidArgument.error_with("不认识的图片类型"))?;
             let image = tokio::task::spawn_blocking(move || decode_image(&p.name, &p.data))
                 .await
                 .map_err(|_| ErrorCode::Internal.error_with("图片读取失败"))?
                 .map_err(|problem| comp_invalid(&problem))?;
             let op = EditOp::PlaceImage {
                 page_id: p.page_id,
+                kind,
                 image,
                 at: (p.at[0], p.at[1]),
             };
@@ -1224,10 +1231,12 @@ fn wire_object(object: &ObjectSummary) -> messages::ObjectSummary {
         pickable: object.pickable,
         added: object.added,
         image: object.image.as_ref().map(|image| messages::ImageInfo {
+            kind: image.kind.name().to_owned(),
             name: image.name.clone(),
             pixel_width: image.pixel_width,
             pixel_height: image.pixel_height,
             dpi: image.dpi,
+            opacity: image.opacity,
         }),
         comp: object.component.as_ref().map(|spec| ComponentInfo {
             kind: spec.kind.name().to_owned(),

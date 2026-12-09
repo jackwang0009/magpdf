@@ -609,6 +609,8 @@ pub struct CompPlaceParams {
 
 /// `comp.placeImage` 的参数。at 为可见页面左上角坐标（y 向下、pt），data 为 PNG/JPEG 的 Base64。
 /// name 只传文件名，文档保存图片对象和文件名。
+/// `kind` 为 `image`（默认）、`seal` 或 `signature`：印章和签名按正片叠底盖在页面上，
+/// 默认宽 40 mm、30 mm，高度按比例，不透明度 0.95。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -619,6 +621,9 @@ pub struct CompPlaceImageParams {
     pub at: [f32; 2],
     pub name: String,
     pub data: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub kind: Option<String>,
 }
 
 /// 置入图片的信息。dpi 是置入后两个方向中较低的分辨率。
@@ -626,10 +631,16 @@ pub struct CompPlaceImageParams {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct ImageInfo {
+    /// `image`、`seal` 或 `signature`。
+    pub kind: String,
     pub name: String,
     pub pixel_width: u32,
     pub pixel_height: u32,
     pub dpi: f32,
+    /// 印章、签名的不透明度（0.3–1）。普通图片没有这一项。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub opacity: Option<f32>,
 }
 
 /// 参数检查的结果（《接口协议》5.3 `Check`）。
@@ -835,7 +846,8 @@ pub struct Color {
     pub components: Vec<f32>,
 }
 
-/// `edit.setStyle` 的参数。原型只支持 `fill`；带了别的样式字段会被当作参数不合法拒绝，而不是悄悄忽略。
+/// `edit.setStyle` 的参数。原型只支持 `fill` 和 `opacity`，一次给一样；带了别的样式字段会被当作参数不合法
+/// 拒绝，而不是悄悄忽略。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
@@ -846,6 +858,9 @@ pub struct EditSetStyleParams {
     /// 填充色。只换颜色，对象的不透明度不动。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill: Option<Color>,
+    /// 不透明度（0.3–1）。原型只支持置入的图片印章和签名。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<f32>,
 }
 
 /// 调整层级的方式（《接口协议》6.5 `edit.zOrder`）。

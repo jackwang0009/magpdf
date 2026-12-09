@@ -51,7 +51,7 @@ export function StatusBar() {
   }
   if (placing) {
     selectionText = format(t.components.placing, {
-      name: typeof placing === 'string' ? componentName(placing) : t.components.items.image,
+      name: typeof placing === 'string' ? componentName(placing) : t.components.items[placing.kind],
     });
   }
 

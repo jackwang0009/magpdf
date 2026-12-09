@@ -2,6 +2,7 @@ import { MAX_IMAGE_FILE_BYTES } from '@magpdf/protocol';
 import { Icon, IconButton } from '@magpdf/ui';
 import { useRef } from 'react';
 import { COMPONENT_DRAG_TYPE, isPlaceable } from '../../document/components';
+import type { ImageKind } from '../../document/types';
 import { format, t } from '../../i18n';
 import { editorStore, useEditorStore } from '../../store/editorStore';
 import { useEditorHost } from '../editorHost';
@@ -75,7 +76,7 @@ export function ComponentsPanel() {
           <ul className="mg-comp-items" data-view={view}>
             {items.map((item) => (
               <li key={item}>
-                {item === 'image' ? <ImageButton /> : <ComponentButton id={item} />}
+                {isImageKind(item) ? <ImageButton kind={item} /> : <ComponentButton id={item} />}
               </li>
             ))}
           </ul>
@@ -114,21 +115,33 @@ function ComponentButton({ id }: { readonly id: ComponentId }) {
   );
 }
 
-function ImageButton() {
+function isImageKind(id: ComponentId): id is ImageKind {
+  return id === 'image' || id === 'seal' || id === 'signature';
+}
+
+/**
+ * 图片、印章、签名：先挑一张 PNG 或 JPEG，再点页面放下。印章和签名按正片叠底盖上去。
+ * 选好的图片只对当前这份文档有效。
+ */
+function ImageButton({ kind }: { readonly kind: ImageKind }) {
   const host = useEditorHost();
   const documentId = useEditorStore((s) => s.activeDocumentId);
   const placing = useEditorStore((s) => s.placing);
   const input = useRef<HTMLInputElement>(null);
-  const name = t.components.items.image;
+  const name = t.components.items[kind];
+  const hint = format(t.components.imageHint, { name });
   const enabled = Boolean(documentId && host?.documentEditor(documentId)?.placeImage);
   const active =
-    placing !== null && typeof placing !== 'string' && placing.documentId === documentId;
+    placing !== null &&
+    typeof placing !== 'string' &&
+    placing.documentId === documentId &&
+    placing.kind === kind;
   return (
     <>
       <button
         type="button"
         className={`mg-comp-item${active ? ' mg-on' : ''}`}
-        title={enabled ? t.components.imageHint : t.components.imageNeedsPdf}
+        title={enabled ? hint : format(t.components.imageNeedsPdf, { name })}
         disabled={!enabled}
         aria-pressed={active}
         onClick={() => {
@@ -136,7 +149,7 @@ function ImageButton() {
           else input.current?.click();
         }}
       >
-        <ComponentPreview id="image" />
+        <ComponentPreview id={kind} />
         <span className="mg-comp-name">{name}</span>
       </button>
       <input
@@ -144,7 +157,7 @@ function ImageButton() {
         hidden
         type="file"
         accept="image/png,image/jpeg,.png,.jpg,.jpeg"
-        aria-label={t.components.imageHint}
+        aria-label={hint}
         onChange={(event) => {
           const file = event.currentTarget.files?.[0];
           event.currentTarget.value = '';
@@ -156,7 +169,7 @@ function ImageButton() {
             );
             return;
           }
-          state.setPlacing({ documentId, file });
+          state.setPlacing({ documentId, file, kind });
         }}
       />
     </>

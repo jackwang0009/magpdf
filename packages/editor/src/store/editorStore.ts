@@ -4,7 +4,7 @@ import { useStore } from 'zustand';
 import type { FrameStatsSummary } from '../canvas/frameStats';
 import { componentDefaults, mockComponentObject, resolveCheckbox } from '../document/components';
 import type { ComponentValues, PlaceableComponent } from '../document/components';
-import type { DocumentSnapshot, PageObject } from '../document/types';
+import type { DocumentSnapshot, ImageKind, PageObject } from '../document/types';
 import { arrangeZOrder } from '../document/zOrder';
 import type { ZOrderTarget } from '../document/zOrder';
 import { translateRect } from '../geometry';
@@ -46,7 +46,10 @@ export interface DocumentState {
 
 export type ComponentView = 'grid' | 'list';
 
-export type Placement = PlaceableComponent | { readonly documentId: string; readonly file: File };
+/** 等着在页面上点一下放下去的东西：生成型组件，或者某份文档里选好的一张图片（图片、印章、签名）。 */
+export type Placement =
+  | PlaceableComponent
+  | { readonly documentId: string; readonly file: File; readonly kind: ImageKind };
 
 function placementFor(placement: Placement | null, documentId: string | null): Placement | null {
   return typeof placement === 'string' || placement?.documentId === documentId ? placement : null;

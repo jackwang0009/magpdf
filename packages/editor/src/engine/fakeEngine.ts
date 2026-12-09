@@ -1,5 +1,6 @@
 import { ERROR_CODE, EVENT, METHOD } from '@magpdf/protocol';
 import type {
+  CompPlaceImageParams,
   CompPlaceParams,
   CompPlaceResult,
   CompUpdateParams,
@@ -22,6 +23,7 @@ import type {
   HistoryJumpParams,
   HistoryList,
   HistoryParams,
+  ImageInfo,
   ObjDetail,
   ObjGetParams,
   ObjListParams,
@@ -40,6 +42,7 @@ import {
 } from '../document/components';
 import type { ComponentValues } from '../document/components';
 import { arrangeZOrder } from '../document/zOrder';
+import { mmToPt } from '../geometry';
 import { FakeTransport } from './fakeTransport';
 
 /**
@@ -56,6 +59,8 @@ export interface FakeObject {
   readonly pickable?: boolean;
   /** 置入的组件。假引擎里组件都是这次会话新加的 */
   comp?: { readonly type: string; params: ComponentValues };
+  /** 置入的图片、图片印章、签名。和组件一样算这次会话新加的 */
+  image?: ImageInfo;
   /** 文字对象的文字（`obj.get` 的文字详情）。`reason` 有值时不能改 */
   text?: { content: string; font: string; readonly size: number; readonly reason?: string };
   /** 填充色、描边色（RGB，分量 0–1）；没有就是不填充、不描边 */
@@ -225,6 +230,8 @@ export class FakeEngine {
         return this.save(params as DocSaveParams);
       case METHOD.COMP_PLACE:
         return this.place(params as CompPlaceParams);
+      case METHOD.COMP_PLACE_IMAGE:
+        return this.placeImage(params as CompPlaceImageParams);
       case METHOD.COMP_UPDATE:
         return this.updateComponent(params as CompUpdateParams);
       case METHOD.OBJ_GET:
@@ -287,10 +294,11 @@ export class FakeEngine {
       z: params.offset + i,
       locked: false,
       pickable: object.pickable ?? true,
-      added: object.comp !== undefined,
+      added: isAdded(object),
       ...(object.comp
         ? { comp: { type: object.comp.type, params: { ...object.comp.params } } }
         : {}),
+      ...(object.image ? { image: { ...object.image } } : {}),
     }));
   }
 
@@ -315,7 +323,7 @@ export class FakeEngine {
     // 动手之前先校验碰到的页（还没校验过的现在做，结论照样推送）；有一页通不过，整条命令都不做。
     // 只动了新加的组件的页不用校验
     for (const [index, objects] of found) {
-      if (objects.every((object) => object.comp)) continue;
+      if (objects.every(isAdded)) continue;
       const page = document.pages[index]!;
       if (!page.checked) this.check(document.docId, page);
       if (page.overlayOnly) {
@@ -377,9 +385,13 @@ export class FakeEngine {
     });
   }
 
-  /** 和真引擎一样只认填充色。 */
+  /** 和真引擎一样只认填充色和图片印章、签名的不透明度，一次改一样。 */
   private setStyle(params: EditSetStyleParams): EditResult {
     const document = this.document(params.docId);
+    if (params.opacity != null) {
+      if (params.fill) throw invalid('一次只能改一种样式');
+      return this.setOpacity(document, params.baseVersion, params.ids, params.opacity);
+    }
     if (!params.fill) throw invalid('没有给出要改的样式');
     const fill = [...params.fill.components];
     const found = this.locate(document, params.baseVersion, params.ids);
@@ -443,6 +455,83 @@ export class FakeEngine {
     };
     this.transport.emit(EVENT.DOC_SAVED, saved);
     return { path, title, bytes: 1000, dropped: 0 };
+  }
+
+  private setOpacity(
+    document: FakeDocument,
+    baseVersion: number,
+    ids: readonly number[],
+    opacity: number,
+  ): EditResult {
+    const found = this.locate(document, baseVersion, ids);
+    const objects = [...found.values()].flat();
+    const problem =
+      opacity < 0.3 || opacity > 1
+        ? '印章或签名的不透明度应在 30%–100% 之间'
+        : objects.some((object) => object.image?.opacity == null)
+          ? '请选择图片印章或签名'
+          : null;
+    if (problem) {
+      const error: RpcError = {
+        code: ERROR_CODE.E_COMP_INVALID,
+        message: problem,
+        data: { checks: [{ severity: 'error', key: 'opacity', message: problem }] },
+      };
+      throw error;
+    }
+    const before = objects.map((object) => object.image!);
+    return this.commit(document, {
+      label: '调整不透明度',
+      pages: [...found.keys()],
+      forward: () => {
+        for (const object of objects) object.image = { ...object.image!, opacity };
+      },
+      backward: () =>
+        objects.forEach((object, i) => {
+          object.image = before[i]!;
+        }),
+    });
+  }
+
+  /**
+   * 置入图片：不解码，一律当成 200×100 像素。普通图片按 150 dpi 放（96×48 pt），印章宽 40 mm、签名宽 30 mm，
+   * 高是宽的一半。`at` 是显示坐标里的左上角（y 向下），和 `comp.place` 的用户空间坐标不一样。
+   */
+  private placeImage(params: CompPlaceImageParams): CompPlaceResult {
+    const document = this.document(params.docId);
+    this.checkVersion(document, params.baseVersion);
+    const page = this.page(params.docId, params.pageId);
+    const kind = params.kind ?? 'image';
+    if (kind !== 'image' && kind !== 'seal' && kind !== 'signature') {
+      throw invalid(`不认识的图片类型 ${kind}`);
+    }
+    const id = Math.max(0, ...document.pages.flatMap((p) => p.objects.map((o) => o.id))) + 1;
+    const width = kind === 'seal' ? mmToPt(40) : kind === 'signature' ? mmToPt(30) : 96;
+    const [x, y] = params.at;
+    const top = page.height - y;
+    const object: FakeObject = {
+      id,
+      kind: 'image',
+      bbox: [x, top - width / 2, x + width, top],
+      image: {
+        kind,
+        name: params.name.split(/[\\/]/).pop() ?? '',
+        pixelWidth: 200,
+        pixelHeight: 100,
+        dpi: (200 * 72) / width,
+        ...(kind === 'image' ? {} : { opacity: 0.95 }),
+      },
+    };
+    const index = document.pages.indexOf(page);
+    const result = this.commit(document, {
+      label: '置入图片',
+      pages: [index],
+      forward: () => page.objects.push(object),
+      backward: () => {
+        page.objects = page.objects.filter((o) => o !== object);
+      },
+    });
+    return { compId: id, version: result.version, checks: [] };
   }
 
   /** 置入组件：只能叠加内容的页也能放。条码按 100 pt 宽算，左上角在 `at`。 */
@@ -696,6 +785,11 @@ export class FakeEngine {
     else setTimeout(() => this.transport.emit(EVENT.DOC_CHANGED, event), 0);
     return { version: document.version };
   }
+}
+
+/** 这次会话新加的对象（组件、置入的图片）：只能叠加内容的页上也能改。 */
+function isAdded(object: FakeObject): boolean {
+  return object.comp !== undefined || object.image !== undefined;
 }
 
 function invalid(detail: string): RpcError {

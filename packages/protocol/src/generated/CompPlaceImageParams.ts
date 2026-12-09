@@ -3,5 +3,7 @@
 /**
  * `comp.placeImage` 的参数。at 为可见页面左上角坐标（y 向下、pt），data 为 PNG/JPEG 的 Base64。
  * name 只传文件名，文档保存图片对象和文件名。
+ * `kind` 为 `image`（默认）、`seal` 或 `signature`：印章和签名按正片叠底盖在页面上，
+ * 默认宽 40 mm、30 mm，高度按比例，不透明度 0.95。
  */
-export type CompPlaceImageParams = { docId: number, baseVersion: number, pageId: number, at: [number, number], name: string, data: string, };
+export type CompPlaceImageParams = { docId: number, baseVersion: number, pageId: number, at: [number, number], name: string, data: string, kind?: string, };
