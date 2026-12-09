@@ -26,8 +26,8 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use magpdf_ipc::host::{EngineLaunch, HostError, HostEvent, Supervisor};
 use magpdf_ipc::messages::{
-    DocInfo, DocSaveResult, DocSaved, EngineFailed, EngineRestored, ErrorCode, RpcError, event,
-    method,
+    DocCreateBlankParams, DocExportTemplateParams, DocInfo, DocSaveResult, DocSaved, EngineFailed,
+    EngineRestored, ErrorCode, RpcError, TemplatePreview, event, method,
 };
 use magpdf_ipc::shm::ShmError;
 use serde_json::{Value, json};
@@ -41,6 +41,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::leftover::{self, Leftover, RecoverableDocument};
 use crate::shared_tiles::{self, FillError, SharedTile, SharedTiles};
 use crate::stamp_library::{self, StampLibrary};
+use crate::template_library::{self, TemplateEntry, TemplateLibrary};
 
 /// 界面收引擎事件用的 Tauri 事件名。Tauri 的事件名里不能有点号，所以协议里的事件名放在载荷的 `method` 里。
 const ENGINE_EVENT: &str = "engine-event";
@@ -63,6 +64,7 @@ struct Shell {
     origins: Vec<String>,
     /// 恢复文件，正常退出时删掉。
     recovery: PathBuf,
+    templates: TemplateLibrary,
     /// 取瓦片走 WebView2 共享缓冲区（[`crate::shared_tiles`]）；没打开这条路时为空。
     shared_tiles: Option<Arc<SharedTiles>>,
     /// 上次没有正常退出时留下的恢复文件（[`crate::leftover`]）。用户答复之后清空。
@@ -81,6 +83,7 @@ impl Shell {
 
     /// 同上；`snapshot` 有值时读那份自动备份（上次没保存的修改），路径仍记作 `path`。
     async fn open_from(&self, path: &Path, snapshot: Option<&Path>) -> Result<DocInfo, RpcError> {
+        let draft = self.templates.is_draft_path(path);
         let path = path.to_string_lossy().into_owned();
         if let Some(open) = self
             .docs()
@@ -90,6 +93,9 @@ impl Shell {
             return Ok(open);
         }
         let mut params = json!({ "path": path });
+        if draft {
+            params["draft"] = json!(true);
+        }
         if let Some(snapshot) = snapshot {
             params["snapshot"] = json!(snapshot.to_string_lossy());
         }
@@ -110,8 +116,14 @@ impl Shell {
     }
 
     fn forget(&self, doc_id: u64) {
-        if let Ok(mut docs) = self.docs.lock() {
-            docs.retain(|doc| u64::from(doc.doc_id) != doc_id);
+        let closed = self.docs.lock().ok().and_then(|mut docs| {
+            let at = docs
+                .iter()
+                .position(|doc| u64::from(doc.doc_id) == doc_id)?;
+            Some(docs.remove(at))
+        });
+        if let Some(doc) = closed.filter(|doc| doc.draft == Some(true)) {
+            self.templates.discard_draft(Path::new(&doc.path));
         }
     }
 
@@ -123,11 +135,16 @@ impl Shell {
 
     /// 文档存好了：另存为之后路径和文件名是新的，界面重新加载时要按新的接回来。
     fn saved(&self, saved: &DocSaved) {
-        if let Ok(mut docs) = self.docs.lock()
-            && let Some(doc) = docs.iter_mut().find(|doc| doc.doc_id == saved.doc_id)
-        {
-            doc.path.clone_from(&saved.path);
+        let draft = self.docs.lock().ok().and_then(|mut docs| {
+            let doc = docs.iter_mut().find(|doc| doc.doc_id == saved.doc_id)?;
+            let previous = std::mem::replace(&mut doc.path, saved.path.clone());
             doc.title.clone_from(&saved.title);
+            doc.unsaved = false;
+            doc.version = saved.version;
+            doc.draft.take().filter(|draft| *draft).map(|_| previous)
+        });
+        if let Some(draft) = draft {
+            self.templates.discard_draft(Path::new(&draft));
         }
     }
 }
@@ -137,6 +154,8 @@ fn forwardable(name: &str) -> bool {
     !(name.starts_with("session.")
         || name.starts_with("bench.")
         || name == method::DOC_OPEN
+        || name == method::DOC_CREATE_BLANK
+        || name == method::DOC_EXPORT_TEMPLATE
         || name == method::TILE_FETCH)
 }
 
@@ -161,6 +180,14 @@ async fn engine_request(
     }
     let params = params.unwrap_or_else(|| json!({}));
     check_params(&method, &params)?;
+    if method == method::DOC_SAVE
+        && let Some(doc_id) = params.get("docId").and_then(Value::as_u64)
+        && shell.docs().iter().any(|doc| {
+            u64::from(doc.doc_id) == doc_id && shell.templates.protects(Path::new(&doc.path))
+        })
+    {
+        return Err(ErrorCode::InvalidArgument.error_with("请使用另存为选择 PDF 的保存位置"));
+    }
     // 只为了记账看一眼 doc.close 的 docId，别的字段不碰。
     let closing = (method == method::DOC_CLOSE)
         .then(|| params.get("docId").and_then(Value::as_u64))
@@ -190,6 +217,73 @@ async fn open_document_dialog(
     }
 }
 
+#[tauri::command]
+async fn template_list(shell: State<'_, Shell>) -> Result<Vec<TemplateEntry>, RpcError> {
+    let templates = shell.templates.clone();
+    tauri::async_runtime::spawn_blocking(move || templates.list())
+        .await
+        .map_err(|_| ErrorCode::Internal.error_with("读取模板库失败"))?
+}
+
+#[tauri::command]
+async fn store_template(
+    shell: State<'_, Shell>,
+    doc_id: u32,
+    name: String,
+    category: String,
+) -> Result<TemplateEntry, RpcError> {
+    let pending = shell.templates.prepare_template(&name, &category)?;
+    let target = pending.path();
+    let request = DocExportTemplateParams {
+        doc_id,
+        path: target.to_string_lossy().into_owned(),
+    };
+    let value = shell
+        .supervisor
+        .request(
+            method::DOC_EXPORT_TEMPLATE,
+            serde_json::to_value(request)
+                .map_err(|_| ErrorCode::Internal.error_with("无法保存模板"))?,
+        )
+        .await?;
+    let preview: TemplatePreview = serde_json::from_value(value)
+        .map_err(|_| ErrorCode::Internal.error_with("无法读取模板信息"))?;
+    pending.save(preview)
+}
+
+#[tauri::command]
+async fn create_document(
+    shell: State<'_, Shell>,
+    template_id: Option<String>,
+) -> Result<DocInfo, RpcError> {
+    let draft = shell.templates.prepare_draft()?;
+    if let Some(id) = template_id {
+        let source = shell.templates.template_path(&id)?;
+        let target = draft.path.clone();
+        tauri::async_runtime::spawn_blocking(move || std::fs::copy(source, target))
+            .await
+            .map_err(|_| ErrorCode::Internal.error_with("复制模板失败"))?
+            .map_err(template_library::library_io)?;
+    } else {
+        let request = DocCreateBlankParams {
+            path: draft.path.to_string_lossy().into_owned(),
+            width: 210.0 * 72.0 / 25.4,
+            height: 297.0 * 72.0 / 25.4,
+        };
+        shell
+            .supervisor
+            .request(
+                method::DOC_CREATE_BLANK,
+                serde_json::to_value(request)
+                    .map_err(|_| ErrorCode::Internal.error_with("无法新建文档"))?,
+            )
+            .await?;
+    }
+    let document = shell.open(&draft.path).await?;
+    draft.keep();
+    Ok(document)
+}
+
 /// 弹“另存为”对话框（系统对话框自己会问要不要覆盖已有的文件）；用户选好了就让引擎完整重写到那里，取消返回 `null`。
 /// 没写扩展名时补上 `.pdf`。
 #[tauri::command]
@@ -205,7 +299,9 @@ async fn save_document_as(
         .set_parent(&window);
     if let Some(current) = &current {
         dialog = dialog.set_file_name(&current.title);
-        if let Some(dir) = Path::new(&current.path).parent() {
+        if current.draft != Some(true)
+            && let Some(dir) = Path::new(&current.path).parent()
+        {
             dialog = dialog.set_directory(dir);
         }
     }
@@ -215,6 +311,9 @@ async fn save_document_as(
     let mut path = file.path().to_path_buf();
     if path.extension().is_none() {
         path.set_extension("pdf");
+    }
+    if shell.templates.protects(&path) {
+        return Err(ErrorCode::InvalidArgument.error_with("请在模板库和草稿目录之外保存"));
     }
     let value = shell
         .supervisor
@@ -283,11 +382,15 @@ fn open_documents(shell: State<'_, Shell>) -> Vec<DocInfo> {
 /// 上次没有正常退出时开着、现在还能重新打开的文档。没有就是空的；用户答复过之后也是空的。
 #[tauri::command]
 fn recoverable_documents(shell: State<'_, Shell>) -> Vec<RecoverableDocument> {
-    shell
+    let mut documents = shell
         .leftover
         .lock()
         .map(|leftover| leftover.documents.clone())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    for doc in &mut documents {
+        doc.unsaved |= shell.templates.is_draft_path(&doc.path);
+    }
+    documents
 }
 
 /// 用户答复了崩溃恢复：重新打开选中的文档（`ids` 来自 [`recoverable_documents`]），然后把上次留下的恢复文件
@@ -313,6 +416,9 @@ async fn recover_documents(
             }
             Err(error) => tracing::warn!("上次开着的文档没能重新打开：{error}"),
         }
+    }
+    for doc in leftover.documents.iter().filter(|d| !ids.contains(&d.id)) {
+        shell.templates.discard_draft(&doc.path);
     }
     for snapshot in leftover
         .snapshots
@@ -634,6 +740,7 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
         docs: Mutex::new(Vec::new()),
         origins: page_origins(&context),
         recovery,
+        templates: TemplateLibrary::new(&dirs.roaming, &dirs.local),
         shared_tiles: shared_tiles::enabled().then(|| Arc::new(SharedTiles::default())),
         leftover: Mutex::new(leftover),
         exit_confirmed: AtomicBool::new(false),
@@ -655,6 +762,9 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
             engine_request,
             open_document_dialog,
             save_document_as,
+            template_list,
+            store_template,
+            create_document,
             acknowledge_close_request,
             confirm_exit,
             open_documents,
@@ -680,6 +790,13 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
         if let RunEvent::Exit = run_event {
             let shell = app.state::<Shell>();
             tauri::async_runtime::block_on(shell.supervisor.shutdown());
+            for doc in shell
+                .docs()
+                .into_iter()
+                .filter(|doc| doc.draft == Some(true))
+            {
+                shell.templates.discard_draft(Path::new(&doc.path));
+            }
             // 正常退出：恢复文件和自动备份都不要了（关窗前已经问过要不要保存）
             for snapshot in leftover::documents_in(&shell.recovery)
                 .into_iter()
@@ -718,6 +835,8 @@ mod tests {
             "session.ping",
             "session.shutdown",
             "doc.open",
+            "doc.createBlank",
+            "doc.exportTemplate",
             "tile.fetch",
             "bench.echo",
             "bench.stall",

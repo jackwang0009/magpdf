@@ -1398,6 +1398,131 @@ async fn history_is_listed_and_jumped_over_the_pipe() {
     );
 }
 
+#[tokio::test]
+async fn template_export_and_new_draft_use_independent_files() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let dir = std::env::temp_dir().join(format!("magpdf-template-{}", engine.session));
+    std::fs::create_dir(&dir).unwrap();
+    let original = dir.join("原稿.pdf");
+    let template = dir.join("模板.pdf");
+    let draft = dir.join("未命名-1.pdf");
+    let saved = dir.join("副本.pdf");
+    let blank = dir.join("空白.pdf");
+    std::fs::copy(sample("color-devicergb.pdf"), &original).unwrap();
+    let original_bytes = std::fs::read(&original).unwrap();
+    let opened = engine
+        .call(method::DOC_OPEN, json!({ "path": original }))
+        .await;
+    let doc_id = opened["docId"].as_u64().unwrap();
+    engine
+        .edit(
+            method::COMP_PLACE,
+            json!({
+                "docId": doc_id, "baseVersion": 0, "pageId": 0,
+                "type": "text", "params": { "content": "Template source" }, "at": [20, 80],
+            }),
+        )
+        .await;
+    let preview = engine
+        .call(
+            method::DOC_EXPORT_TEMPLATE,
+            json!({ "docId": doc_id, "path": template }),
+        )
+        .await;
+    assert_eq!(preview["pageCount"], 1);
+    assert!(
+        preview["thumbnail"]
+            .as_str()
+            .unwrap()
+            .starts_with("iVBORw0KGgo")
+    );
+    assert_eq!(std::fs::read(&original).unwrap(), original_bytes);
+    let template_bytes = std::fs::read(&template).unwrap();
+
+    std::fs::copy(&template, &draft).unwrap();
+    let copied = engine
+        .call(method::DOC_OPEN, json!({ "path": draft, "draft": true }))
+        .await;
+    let draft_id = copied["docId"].as_u64().unwrap();
+    assert_eq!(copied["draft"], true);
+    assert_eq!(copied["unsaved"], true);
+    let records = engine.recovery_state();
+    assert!(
+        records["docs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|record| { record["path"] == json!(draft) && record["draft"] == true })
+    );
+    let objects = engine.objects(draft_id).await;
+    let component = objects.last().unwrap();
+    assert_eq!(component["comp"]["params"]["content"], "Template source");
+    let refusal = engine
+        .call_err(method::DOC_SAVE, json!({ "docId": draft_id }))
+        .await;
+    assert_eq!(refusal["code"], ErrorCode::InvalidArgument.code());
+
+    engine
+        .edit(
+            method::COMP_UPDATE,
+            json!({
+                "docId": draft_id, "baseVersion": 0, "compId": component["id"],
+                "params": { "content": "Edited copy" },
+            }),
+        )
+        .await;
+    engine
+        .call(
+            method::DOC_SAVE,
+            json!({ "docId": draft_id, "path": saved }),
+        )
+        .await;
+    let (_, event) = engine.event(event::DOC_SAVED).await;
+    assert_eq!(event["path"], json!(saved));
+    assert_eq!(std::fs::read(&template).unwrap(), template_bytes);
+    let again = engine
+        .call(method::DOC_OPEN, json!({ "path": saved }))
+        .await;
+    let edited = engine.objects(again["docId"].as_u64().unwrap()).await;
+    assert_eq!(
+        edited.last().unwrap()["comp"]["params"]["content"],
+        "Edited copy"
+    );
+    let records = engine.recovery_state();
+    assert!(
+        !records["docs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|record| record["path"] == json!(draft))
+    );
+
+    engine
+        .call(
+            method::DOC_CREATE_BLANK,
+            json!({ "path": blank, "width": 595.2756, "height": 841.8898 }),
+        )
+        .await;
+    let blank_doc = engine
+        .call(method::DOC_OPEN, json!({ "path": blank, "draft": true }))
+        .await;
+    assert_eq!(blank_doc["pageCount"], 1);
+    assert!(
+        engine
+            .objects(blank_doc["docId"].as_u64().unwrap())
+            .await
+            .is_empty()
+    );
+    assert!((blank_doc["pageWidth"].as_f64().unwrap() - 595.2756).abs() < 0.01);
+
+    drop(engine);
+    for file in [original, template, draft, saved, blank] {
+        std::fs::remove_file(file).unwrap();
+    }
+    std::fs::remove_dir(dir).unwrap();
+}
+
 /// 保存（《接口协议》6.1 `doc.save`，原型只有完整重写）：存回原文件、另存为、事件、恢复文件跟着换路径、出错。
 #[tokio::test]
 async fn documents_are_saved_in_place_and_saved_as_a_new_file() {

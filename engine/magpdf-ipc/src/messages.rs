@@ -208,6 +208,8 @@ names! {
         SESSION_PING = "session.ping";
         SESSION_SHUTDOWN = "session.shutdown";
         DOC_OPEN = "doc.open";
+        DOC_CREATE_BLANK = "doc.createBlank";
+        DOC_EXPORT_TEMPLATE = "doc.exportTemplate";
         DOC_CLOSE = "doc.close";
         DOC_SAVE = "doc.save";
         DOC_SNAPSHOT = "doc.snapshot";
@@ -325,6 +327,9 @@ pub struct DocOpenParams {
     /// 保存时存回 `path`。只有主进程用（恢复上次的文档时）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub draft: Option<bool>,
 }
 
 /// 文档信息（《接口协议》5.3 的子集）。
@@ -343,6 +348,35 @@ pub struct DocInfo {
     /// 有没保存的修改：从自动备份恢复的文档打开时就是这样（方案 9.3）；界面重新加载之后接回来的文档也看它。
     #[serde(default)]
     pub unsaved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub draft: Option<bool>,
+}
+
+/// 主进程在自己的草稿目录生成一页空白 PDF。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocCreateBlankParams {
+    pub path: String,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// 主进程把文档的当前状态写到模板库，不改变它的路径、保存状态和历史。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocExportTemplateParams {
+    pub doc_id: u32,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemplatePreview {
+    pub page_count: u32,
+    pub page_width: f32,
+    pub page_height: f32,
+    pub thumbnail: Option<String>,
 }
 
 /// `doc.open` 的返回值。

@@ -311,6 +311,7 @@ impl Host {
                 path: path.to_string_lossy().into_owned(),
                 password: None,
                 snapshot: None,
+                draft: None,
             },
         )
         .await

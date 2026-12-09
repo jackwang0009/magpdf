@@ -64,6 +64,8 @@ import type {
   RecoverableDocument,
   RecoveryHost,
   StampLibrary,
+  TemplateEntry,
+  TemplateHost,
 } from '../shell/editorHost';
 import type { EditorStore } from '../store/editorStore';
 import { EngineTileProvider } from './engineTileProvider';
@@ -75,6 +77,13 @@ export interface EngineSessionOptions {
   readonly transport: EngineTransport;
   readonly store: EditorStore;
   readonly stampLibrary?: StampLibrary;
+  readonly listTemplates?: TemplateHost['list'];
+  readonly createDocument?: (templateId: string | null) => Promise<DocInfo>;
+  readonly storeTemplate?: (
+    docId: number,
+    name: string,
+    category: string,
+  ) => Promise<TemplateEntry>;
   /**
    * 请主进程弹“打开”对话框并让引擎打开选中的文件；用户取消时返回 null。
    * 路径由主进程经手，界面不传路径（《接口协议》第 2 节：文件对话框由主进程处理）。
@@ -119,6 +128,8 @@ interface EngineDocument {
   /** 另存为之后换成新的 */
   path: string;
   title: string;
+  /** 新建草稿第一次保存要选位置。 */
+  draft: boolean;
   /** 引擎里的文档编号；引擎重启期间是 null */
   docId: number | null;
   /** 引擎里这份文档的版本号（界面知道的最新值），修改命令的 `baseVersion` 用它 */
@@ -167,6 +178,7 @@ export class EngineSession implements EditorHost {
 
   readonly recovery?: RecoveryHost;
   readonly stampLibrary?: StampLibrary;
+  readonly templates?: TemplateHost;
   readonly onExitRequest?: (listener: () => void) => () => void;
   readonly exit?: () => void;
 
@@ -175,6 +187,15 @@ export class EngineSession implements EditorHost {
     this.transport = options.transport;
     this.store = options.store;
     if (options.stampLibrary) this.stampLibrary = options.stampLibrary;
+    const { listTemplates, createDocument, storeTemplate } = options;
+    if (listTemplates && createDocument && storeTemplate) {
+      this.templates = {
+        list: listTemplates,
+        create: async (templateId) => this.adopt(await createDocument(templateId)),
+        store: (documentId, name, category) =>
+          this.storeAsTemplate(documentId, (docId) => storeTemplate(docId, name, category)),
+      };
+    }
     if (options.exitRequests && options.exitApp) {
       this.onExitRequest = options.exitRequests;
       this.exit = options.exitApp;
@@ -235,7 +256,7 @@ export class EngineSession implements EditorHost {
   saveDocument(documentId: string, saveAs: boolean): Promise<boolean> {
     const document = this.documents.get(documentId);
     const saveDocumentAs = this.options.saveDocumentAs;
-    if (!document || (saveAs && !saveDocumentAs)) return Promise.resolve(false);
+    if (!document || ((saveAs || document.draft) && !saveDocumentAs)) return Promise.resolve(false);
     return new Promise<boolean>((resolve) => {
       let saved = false;
       this.enqueue(document, [], async () => {
@@ -249,9 +270,10 @@ export class EngineSession implements EditorHost {
             throw restarting;
           }
           const params: DocSaveParams = { docId };
-          const result = saveAs
-            ? await saveDocumentAs!(docId)
-            : await this.transport.request<DocSaveResult>(METHOD.DOC_SAVE, params);
+          const result =
+            saveAs || document.draft
+              ? await saveDocumentAs!(docId)
+              : await this.transport.request<DocSaveResult>(METHOD.DOC_SAVE, params);
           // 另存为时用户取消了
           if (!result) return;
           saved = true;
@@ -267,6 +289,25 @@ export class EngineSession implements EditorHost {
         }
       });
     });
+  }
+
+  private storeAsTemplate(
+    id: string,
+    save: (docId: number) => Promise<TemplateEntry>,
+  ): Promise<TemplateEntry> {
+    const document = this.documents.get(id);
+    if (!document) return Promise.reject(new Error(t.templates.documentUnavailable));
+    const task = document.queue.then(() => {
+      if (document.docId === null || this.documents.get(id) !== document) {
+        throw new Error(t.templates.documentUnavailable);
+      }
+      return save(document.docId);
+    });
+    document.queue = task.then(
+      () => undefined,
+      () => undefined,
+    );
+    return task;
   }
 
   onNotice(listener: (notice: HostNotice) => void): () => void {
@@ -310,6 +351,7 @@ export class EngineSession implements EditorHost {
       id,
       path: info.path,
       title: info.title,
+      draft: info.draft === true,
       docId: info.docId,
       version: snapshot.version,
       pages: pagesOf(snapshot),
@@ -1033,6 +1075,7 @@ export class EngineSession implements EditorHost {
     if (!document) return;
     document.path = saved.path;
     document.title = saved.title;
+    document.draft = false;
     this.mutate(document, (snapshot) => ({
       ...snapshot,
       name: saved.title,
@@ -1065,6 +1108,7 @@ export class EngineSession implements EditorHost {
         if (this.disposed || !this.documents.has(document.id)) continue;
         // 对象编号是新引擎重新分配的（《接口协议》5.1）：页面的记录全部换新，对象重新取，选区随之清空
         document.docId = match.docId;
+        document.draft = match.draft === true;
         document.version = snapshot.version;
         document.pages = pagesOf(snapshot);
         fromBackup ||= match.unsaved;

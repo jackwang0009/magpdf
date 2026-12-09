@@ -35,6 +35,24 @@ export interface EditorHost {
   readonly recovery?: RecoveryHost;
   /** 桌面主进程维护的本机印章、签名库。 */
   readonly stampLibrary?: StampLibrary;
+  /** 本机模板库和真实 PDF 草稿。 */
+  readonly templates?: TemplateHost;
+}
+
+export interface TemplateEntry {
+  readonly id: string;
+  readonly name: string;
+  readonly category: string;
+  readonly pageCount: number;
+  readonly pageWidth: number;
+  readonly pageHeight: number;
+  readonly thumbnail: string | null;
+}
+
+export interface TemplateHost {
+  list(): Promise<readonly TemplateEntry[]>;
+  create(templateId: string | null): Promise<void>;
+  store(documentId: string, name: string, category: string): Promise<TemplateEntry>;
 }
 
 export type StampKind = Exclude<ImageKind, 'image'>;

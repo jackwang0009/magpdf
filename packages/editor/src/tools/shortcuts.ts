@@ -34,6 +34,7 @@ export type CommandId =
   | 'file.open'
   | 'file.save'
   | 'file.saveAs'
+  | 'file.saveTemplate'
   | 'file.print'
   | 'file.close'
   | 'file.exit'

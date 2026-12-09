@@ -34,6 +34,8 @@ pub struct DocRecovery {
     /// 没保存的修改的自动备份（完整的 PDF 文件，方案 9.3）。重新打开时读它，路径仍记作 `path`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub draft: bool,
 }
 
 /// 恢复文件的内容。
@@ -71,12 +73,13 @@ impl RecoveryFile {
         &self.state
     }
 
-    /// 记录（或更新）一个文档。只更新视图时（`doc.snapshot` 为空）原来记的自动备份留着。
+    /// 记录（或更新）一个文档。只更新视图时保留原来记的自动备份与草稿身份。
     pub fn upsert(&mut self, mut doc: DocRecovery) {
         if let Some(existing) = self.state.docs.iter_mut().find(|d| d.path == doc.path) {
             if doc.snapshot.is_none() {
                 doc.snapshot = existing.snapshot.take();
             }
+            doc.draft |= existing.draft;
             *existing = doc;
         } else {
             self.state.docs.push(doc);
@@ -115,6 +118,7 @@ impl RecoveryFile {
         }
         self.upsert(DocRecovery {
             path: to.to_owned(),
+            draft: false,
             ..old
         });
     }
@@ -149,6 +153,7 @@ mod tests {
             origin_x: 0,
             origin_y: 0,
             snapshot: None,
+            draft: false,
         });
         file.save().unwrap();
         assert_eq!(
@@ -162,6 +167,7 @@ mod tests {
             origin_x: 512,
             origin_y: 0,
             snapshot: None,
+            draft: false,
         });
         file.save().unwrap();
         let mut reloaded = RecoveryFile::load(&path);

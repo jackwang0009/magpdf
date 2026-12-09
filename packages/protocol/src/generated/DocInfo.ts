@@ -11,4 +11,4 @@ pageWidth: number, pageHeight: number,
 /**
  * 有没保存的修改：从自动备份恢复的文档打开时就是这样（方案 9.3）；界面重新加载之后接回来的文档也看它。
  */
-unsaved: boolean, };
+unsaved: boolean, draft?: boolean, };

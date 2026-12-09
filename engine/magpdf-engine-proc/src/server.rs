@@ -186,7 +186,7 @@ impl Engine {
                 .snapshot
                 .as_deref()
                 .filter(|file| std::path::Path::new(file).is_file());
-            match engine.open_blocking(&doc.path, snapshot) {
+            match engine.open_blocking(&doc.path, snapshot, doc.draft) {
                 Ok(info) => restored.push(info),
                 // 日志里不写文件路径（《工程规范》4）。
                 Err(e) => tracing::warn!("恢复文件里的第 {} 份文档打不开：{e}", index + 1),
@@ -496,9 +496,10 @@ async fn handle_request(
         }
         method::DOC_OPEN => {
             let p: DocOpenParams = decode(params)?;
+            let draft = p.draft.unwrap_or(false);
             let info = engine
                 .engine
-                .open(p.path.clone(), p.password, p.snapshot.clone())
+                .open(p.path, p.password, p.snapshot.clone(), draft)
                 .await
                 .map_err(map_engine_error)?;
             if let Ok(mut paths) = engine.doc_paths.lock() {
@@ -513,10 +514,29 @@ async fn handle_request(
                     origin_y: 0,
                     // 从上次留下的自动备份打开的：这次的备份写出来之前，再崩溃也还能从它恢复
                     snapshot: p.snapshot,
+                    draft,
                 });
                 let _ = recovery.save();
             }
             Ok(Some(frame::response_ok(id, &info)))
+        }
+        method::DOC_CREATE_BLANK => {
+            let p: messages::DocCreateBlankParams = decode(params)?;
+            engine
+                .engine
+                .create_blank(p.path, p.width, p.height)
+                .await
+                .map_err(map_engine_error)?;
+            Ok(Some(frame::response_ok(id, &())))
+        }
+        method::DOC_EXPORT_TEMPLATE => {
+            let p: messages::DocExportTemplateParams = decode(params)?;
+            let preview = engine
+                .engine
+                .export_template(p.doc_id, p.path)
+                .await
+                .map_err(map_engine_error)?;
+            Ok(Some(frame::response_ok(id, &preview)))
         }
         method::DOC_CLOSE => {
             let p: DocCloseParams = decode(params)?;
@@ -997,6 +1017,7 @@ fn record_view(engine: &Engine, p: &RenderTilesParams) {
         origin_y: first.y,
         // 只换视图：upsert 保留原来记的自动备份
         snapshot: None,
+        draft: false,
     };
     if let Ok(mut recovery) = engine.recovery.lock() {
         recovery.upsert(doc);
@@ -1283,6 +1304,9 @@ fn rgb_bytes(color: &Color) -> std::result::Result<(u8, u8, u8), RpcError> {
 }
 
 fn map_engine_error(e: EngineError) -> RpcError {
+    if let EngineError::InvalidArgument(message) = e {
+        return RpcError::new(ErrorCode::InvalidArgument, message);
+    }
     if let EngineError::Edit(EditError::Component(problem)) = &e {
         return comp_invalid(problem);
     }
@@ -1299,7 +1323,9 @@ fn map_engine_error(e: EngineError) -> RpcError {
         return error;
     }
     let code = match &e {
-        EngineError::NoDocument { .. } | EngineError::NoPage { .. } => ErrorCode::InvalidArgument,
+        EngineError::NoDocument { .. }
+        | EngineError::NoPage { .. }
+        | EngineError::InvalidArgument(_) => ErrorCode::InvalidArgument,
         EngineError::Open {
             error,
             with_password,

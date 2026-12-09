@@ -7,6 +7,7 @@
 //! 任务队列空下来的时候，线程给显示过的页面做保真校验（方案 2.3“提前进行”），一次一页，
 //! 做完一页就回头看有没有新任务。结论经 [`Notice`] 告诉通信线程。
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -19,7 +20,7 @@ use magpdf_engine::edit::{
 };
 use magpdf_engine::image_component::{ImageAsset, ImageKind};
 use magpdf_engine::save::{SaveError, write_replacing};
-use magpdf_ipc::messages::{CheckboxParams, ComponentParams, DocInfo};
+use magpdf_ipc::messages::{CheckboxParams, ComponentParams, DocInfo, TemplatePreview};
 use pdfium_sys::{
     Bitmap, Document, LayerFilter, Library, Matrix, PageSurface, PixelRect, RenderFlags,
     render_rect, render_rect_filtered,
@@ -43,6 +44,8 @@ fn patch_checkbox(
 /// PDFium 线程处理的错误。
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
+    #[error("{0}")]
+    InvalidArgument(&'static str),
     #[error("文档 {doc_id} 不存在")]
     NoDocument { doc_id: u32 },
     #[error("页面 {page_id} 不存在（文档 {doc_id}）")]
@@ -218,7 +221,19 @@ pub enum Job {
         path: String,
         password: Option<String>,
         snapshot: Option<String>,
+        draft: bool,
         reply: Reply<DocInfo>,
+    },
+    CreateBlank {
+        path: String,
+        width: f32,
+        height: f32,
+        reply: Reply<()>,
+    },
+    ExportTemplate {
+        doc_id: u32,
+        path: String,
+        reply: Reply<TemplatePreview>,
     },
     /// 渲染一块瓦片，返回 512×512 BGRA 和渲染时的文档版本号。`layer` 有值时只画页面的那一层。
     RenderTile {
@@ -454,11 +469,13 @@ impl EngineHandle {
         path: String,
         password: Option<String>,
         snapshot: Option<String>,
+        draft: bool,
     ) -> std::result::Result<DocInfo, EngineError> {
         self.ask(|reply| Job::Open {
             path,
             password,
             snapshot,
+            draft,
             reply,
         })
         .await
@@ -472,12 +489,14 @@ impl EngineHandle {
         &self,
         path: &str,
         snapshot: Option<&str>,
+        draft: bool,
     ) -> std::result::Result<DocInfo, EngineError> {
         let (reply, rx) = oneshot::channel();
         self.send(Job::Open {
             path: path.to_owned(),
             password: None,
             snapshot: snapshot.map(str::to_owned),
+            draft,
             reply,
         })?;
         let recv = if tokio::runtime::Handle::try_current().is_ok() {
@@ -630,6 +649,34 @@ impl EngineHandle {
         .await
     }
 
+    pub async fn create_blank(
+        &self,
+        path: String,
+        width: f32,
+        height: f32,
+    ) -> std::result::Result<(), EngineError> {
+        self.ask(|reply| Job::CreateBlank {
+            path,
+            width,
+            height,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn export_template(
+        &self,
+        doc_id: u32,
+        path: String,
+    ) -> std::result::Result<TemplatePreview, EngineError> {
+        self.ask(|reply| Job::ExportTemplate {
+            doc_id,
+            path,
+            reply,
+        })
+        .await
+    }
+
     /// 马上校验这几页的保真度。结论不在返回值里，而是每页一条 [`Notice::Fidelity`]。
     pub async fn check_fidelity(
         &self,
@@ -669,9 +716,26 @@ impl PdfiumState {
                 path,
                 password,
                 snapshot,
+                draft,
                 reply,
             } => {
-                let _ = reply.send(self.open(path, password.as_deref(), snapshot.as_deref()));
+                let _ =
+                    reply.send(self.open(path, password.as_deref(), snapshot.as_deref(), draft));
+            }
+            Job::CreateBlank {
+                path,
+                width,
+                height,
+                reply,
+            } => {
+                let _ = reply.send(self.create_blank(&path, width, height));
+            }
+            Job::ExportTemplate {
+                doc_id,
+                path,
+                reply,
+            } => {
+                let _ = reply.send(self.export_template(doc_id, &path));
             }
             Job::RenderTile {
                 doc_id,
@@ -942,6 +1006,7 @@ impl PdfiumState {
         path: String,
         password: Option<&str>,
         snapshot: Option<&str>,
+        draft: bool,
     ) -> std::result::Result<DocInfo, EngineError> {
         let source = snapshot.unwrap_or(&path);
         let doc = Document::load_file(self.lib, std::path::Path::new(source), password).map_err(
@@ -960,9 +1025,10 @@ impl PdfiumState {
             doc_id,
             path,
             title,
+            draft,
             // 从自动备份打开的：和磁盘上的文件不一样，算没保存；备份里就是现在这一版，不用马上再备份
-            saved_version: (!from_snapshot).then_some(session.version()),
-            dirty_since: from_snapshot.then(Instant::now),
+            saved_version: (!from_snapshot && !draft).then_some(session.version()),
+            dirty_since: (from_snapshot || draft).then(Instant::now),
             snapshot_version: from_snapshot.then_some(session.version()),
             last_snapshot: None,
             session,
@@ -972,17 +1038,62 @@ impl PdfiumState {
         Ok(info)
     }
 
+    fn create_blank(
+        &self,
+        path: &str,
+        width: f32,
+        height: f32,
+    ) -> std::result::Result<(), EngineError> {
+        if ![width, height]
+            .iter()
+            .all(|size| (1.0..=14_400.0).contains(size))
+        {
+            return Err(EngineError::InvalidArgument("页面尺寸不合法"));
+        }
+        let mut session = Session::create(self.lib)?;
+        session.add_blank_page(width, height)?;
+        let saved = session.save_full()?;
+        write_replacing(std::path::Path::new(path), &saved.bytes).map_err(SaveError::Io)?;
+        Ok(())
+    }
+
+    fn export_template(
+        &self,
+        doc_id: u32,
+        path: &str,
+    ) -> std::result::Result<TemplatePreview, EngineError> {
+        let document = self.find(doc_id)?;
+        let saved = document.session.save_full()?;
+        let info = info(document);
+        let thumbnail = template_thumbnail(document.session.document());
+        write_replacing(std::path::Path::new(path), &saved.bytes).map_err(SaveError::Io)?;
+        Ok(TemplatePreview {
+            page_count: info.page_count,
+            page_width: info.page_width,
+            page_height: info.page_height,
+            thumbnail,
+        })
+    }
+
     fn save(
         &mut self,
         doc_id: u32,
         path: Option<String>,
     ) -> std::result::Result<SaveOutcome, EngineError> {
         let d = self.find_mut(doc_id)?;
+        if d.draft
+            && path
+                .as_deref()
+                .is_none_or(|target| target.eq_ignore_ascii_case(&d.path))
+        {
+            return Err(EngineError::InvalidArgument("请为新建文档选择保存位置"));
+        }
         let target = path.unwrap_or_else(|| d.path.clone());
         let saved = d.session.save_full()?;
         write_replacing(std::path::Path::new(&target), &saved.bytes).map_err(SaveError::Io)?;
         let previous_path = std::mem::replace(&mut d.path, target);
         d.title = title_of(&d.path);
+        d.draft = false;
         // 存好了：没有没保存的修改，自动备份作废（文件由通信线程删）
         d.saved_version = Some(d.session.version());
         d.dirty_since = None;
@@ -1218,6 +1329,7 @@ struct OpenDoc {
     doc_id: u32,
     path: String,
     title: String,
+    draft: bool,
     session: Session<'static>,
     /// 和磁盘上的文件一样的那一版；从自动备份打开、还没保存过时为 `None`。
     saved_version: Option<u64>,
@@ -1259,5 +1371,34 @@ fn info(d: &OpenDoc) -> DocInfo {
         page_width,
         page_height,
         unsaved: d.unsaved(),
+        draft: d.draft.then_some(true),
     }
+}
+
+fn template_thumbnail(document: &Document<'_>) -> Option<String> {
+    let page = document.page(0).ok()?;
+    let width = page.width();
+    let height = page.height();
+    if ![width, height]
+        .iter()
+        .all(|size| size.is_finite() && *size > 0.0)
+    {
+        return None;
+    }
+    let scale = (192.0 / width).min(192.0 / height);
+    let width = (width * scale).round().clamp(1.0, 192.0) as u32;
+    let height = (height * scale).round().clamp(1.0, 192.0) as u32;
+    let bitmap = page
+        .render_to_size(width, height, RenderFlags::NONE, PAPER)
+        .ok()?;
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    {
+        let mut writer = encoder.write_header().ok()?;
+        writer.write_image_data(&bitmap.to_rgba()).ok()?;
+        writer.finish().ok()?;
+    }
+    Some(STANDARD.encode(bytes))
 }

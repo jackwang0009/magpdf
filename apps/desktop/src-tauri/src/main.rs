@@ -13,6 +13,7 @@ mod host;
 mod leftover;
 mod shared_tiles;
 mod stamp_library;
+mod template_library;
 
 use std::fs;
 use std::path::PathBuf;

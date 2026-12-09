@@ -19,6 +19,9 @@ export function createEngineHost(): EngineSession | null {
   const session = new EngineSession({
     transport,
     store: editorStore,
+    listTemplates: () => invoke('template_list'),
+    createDocument: (templateId) => invoke('create_document', { templateId }),
+    storeTemplate: (docId, name, category) => invoke('store_template', { docId, name, category }),
     stampLibrary: {
       list: () => invoke('stamp_library_list'),
       import: (kind, name, data) => invoke('stamp_library_import', { kind, name, data }),

@@ -67,16 +67,30 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
       id: 'file',
       label: t.menu.file,
       items: [
-        { id: 'new', label: t.menuItems.new, action: 'new' },
-        { id: 'newContract', label: t.mock.contractName, action: 'newContract' },
-        { id: 'newBlob', label: t.mock.billOfLadingName, action: 'newBlob' },
-        { id: 'newLarge', label: t.status.largeDocument, action: 'newLarge' },
+        ...(host?.templates
+          ? ([{ id: 'new', label: t.menuItems.new, command: 'file.new' }] satisfies MenuItem[])
+          : ([
+              { id: 'new', label: t.menuItems.new, action: 'new' },
+              { id: 'newContract', label: t.mock.contractName, action: 'newContract' },
+              { id: 'newBlob', label: t.mock.billOfLadingName, action: 'newBlob' },
+              { id: 'newLarge', label: t.status.largeDocument, action: 'newLarge' },
+            ] satisfies MenuItem[])),
         { id: 'sep1', label: '', separator: true },
         { id: 'open', label: t.menuItems.open, command: 'file.open' },
         { id: 'close', label: t.menuItems.close, action: 'closeDocument', command: 'file.close' },
         { id: 'sep2', label: '', separator: true },
         { id: 'save', label: t.menuItems.save, command: 'file.save', disabled: !canSave },
         { id: 'saveAs', label: t.menuItems.saveAs, command: 'file.saveAs', disabled: !canSave },
+        ...(host?.templates
+          ? ([
+              {
+                id: 'saveTemplate',
+                label: t.menuItems.saveTemplate,
+                command: 'file.saveTemplate',
+                disabled: !editable,
+              },
+            ] satisfies MenuItem[])
+          : []),
         { id: 'print', label: t.menuItems.print, disabled: true },
         { id: 'sep3', label: '', separator: true },
         { id: 'exit', label: t.menuItems.exit, command: 'file.exit', disabled: !host?.exit },

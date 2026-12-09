@@ -9,6 +9,8 @@ export const METHOD = {
   SESSION_PING: 'session.ping',
   SESSION_SHUTDOWN: 'session.shutdown',
   DOC_OPEN: 'doc.open',
+  DOC_CREATE_BLANK: 'doc.createBlank',
+  DOC_EXPORT_TEMPLATE: 'doc.exportTemplate',
   DOC_CLOSE: 'doc.close',
   DOC_SAVE: 'doc.save',
   DOC_SNAPSHOT: 'doc.snapshot',

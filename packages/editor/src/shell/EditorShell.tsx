@@ -32,6 +32,7 @@ import { OptionsBar } from './OptionsBar';
 import { ShellContext } from './shellContext';
 import type { ShellCommands } from './shellContext';
 import { StatusBar } from './StatusBar';
+import { NewPdfDialog, StoreTemplateDialog } from './TemplateDialogs';
 import { Toolbar, ToolbarSwatches } from './Toolbar';
 import { Workbench } from './Workbench';
 import { builtinCounts, documentPreset } from './presets';
@@ -95,6 +96,11 @@ export function EditorShell({
   }, [host]);
   /** 上次没有正常退出时开着的文档，等用户答复；没有时是 null */
   const [recoverable, setRecoverable] = useState<readonly RecoverableDocument[] | null>(null);
+  const [templateDialog, setTemplateDialog] = useState<
+    | { readonly mode: 'new' }
+    | { readonly mode: 'store'; readonly id: string; readonly name: string }
+    | null
+  >(null);
   useEffect(() => {
     const recovery = host?.recovery;
     if (!recovery) return undefined;
@@ -316,6 +322,24 @@ export function EditorShell({
             openDocument('billOfLading');
           }
           return true;
+        case 'file.new':
+          if (host?.templates) setTemplateDialog({ mode: 'new' });
+          else openDocument('blank');
+          return true;
+        case 'file.saveTemplate': {
+          const state = store.getState();
+          const id = state.activeDocumentId;
+          const document = id && state.documents[id];
+          if (id && document && host?.templates && host.documentEditor(id)) {
+            canvasRegistry.get(id)?.commitTextEdit();
+            setTemplateDialog({
+              mode: 'store',
+              id,
+              name: document.snapshot.name.replace(/\.pdf$/i, ''),
+            });
+          }
+          return true;
+        }
         case 'file.close':
           closeActiveDocument();
           return true;
@@ -522,6 +546,21 @@ export function EditorShell({
             />
           </div>
           <StatusBar />
+          {host?.templates && templateDialog?.mode === 'new' ? (
+            <NewPdfDialog templates={host.templates} onClose={() => setTemplateDialog(null)} />
+          ) : null}
+          {host?.templates && templateDialog?.mode === 'store' ? (
+            <StoreTemplateDialog
+              templates={host.templates}
+              documentId={templateDialog.id}
+              suggestedName={templateDialog.name}
+              onClose={() => setTemplateDialog(null)}
+              onStored={(entry) => {
+                store.getState().setStatusMessage(format(t.templates.saved, { name: entry.name }));
+                setTemplateDialog(null);
+              }}
+            />
+          ) : null}
           <BenchmarkDialog
             result={benchmark.result}
             running={benchmark.running}
