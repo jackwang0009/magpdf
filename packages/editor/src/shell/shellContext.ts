@@ -17,10 +17,8 @@ export interface ShellCommands {
   closeActiveDocument(): void;
   /** 关某一份文档（标签页上的关闭按钮）；有没保存的修改先问 */
   closeDocument(id: string): void;
-  /** 切换工作区（复位到内置布局） */
+  /** 切换工作区并应用对应的布局。 */
   applyWorkspace(id: 'basic' | 'freight'): void;
-  /** 复位当前工作区到内置布局并清掉保存的版本 */
-  resetWorkspace(): void;
   runBenchmark(): void;
   toggleFrameStats(): void;
   togglePanels(): void;

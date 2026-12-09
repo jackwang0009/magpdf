@@ -5,6 +5,7 @@ import { useEditorStore } from '../store/editorStore';
 import type { CommandId } from '../tools/shortcuts';
 import { defaultShortcutMap } from '../tools/shortcuts';
 import type { WorkspaceId } from '../workspace/workspaceTypes';
+import { WORKSPACE_IDS, workspaceLabel } from '../workspace/workspaces';
 import { useEditorHost } from './editorHost';
 import { useShellCommands } from './shellContext';
 
@@ -31,7 +32,7 @@ export interface MenuBarProps {
   readonly showFrameStats: boolean;
 }
 
-/** 菜单栏 28px：MagPDF 标志、8 个菜单、窗口按钮。P0 只有部分项接了命令，其余置灰。 */
+/** 应用菜单栏。窗口控制由 Windows 系统标题栏提供。 */
 export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps) {
   const commands = useShellCommands();
   const [open, setOpen] = useState<string | null>(null);
@@ -173,8 +174,7 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
       id: 'window',
       label: t.menu.window,
       items: [
-        { id: 'wsBasic', label: t.workspaces.basic, workspace: 'basic' },
-        { id: 'wsFreight', label: t.workspaces.freight, workspace: 'freight' },
+        ...WORKSPACE_IDS.map((id) => ({ id, label: workspaceLabel(id), workspace: id })),
         { id: 'sep1', label: '', separator: true },
         {
           id: 'resetWorkspace',
@@ -214,7 +214,7 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
     setOpen(null);
     if (item.disabled) return;
     if (item.workspace) {
-      commands.applyWorkspace(item.workspace);
+      if (item.workspace !== workspace) commands.applyWorkspace(item.workspace);
       return;
     }
     switch (item.action) {
@@ -261,8 +261,14 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
 
   return (
     <header className="mg-menubar" ref={barRef}>
-      <span className="mg-logo">{t.app.logo}</span>
-      <nav className="mg-menus" aria-label={t.app.name}>
+      <nav
+        className="mg-menus"
+        aria-label={t.app.name}
+        onKeyDown={(event) => {
+          // 菜单里的 Tab 用于移动焦点，避免触发编辑器的面板快捷键。
+          if (event.key === 'Tab') event.stopPropagation();
+        }}
+      >
         {menus.map((menu) => (
           <div key={menu.id} className="mg-menu-wrap">
             <button
@@ -286,7 +292,8 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
                     <button
                       key={item.id}
                       type="button"
-                      role="menuitem"
+                      role={item.workspace ? 'menuitemradio' : 'menuitem'}
+                      aria-checked={item.workspace ? checked(item) : undefined}
                       className="mg-menu-item"
                       disabled={item.disabled}
                       onClick={() => run(item)}
@@ -304,23 +311,6 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
           </div>
         ))}
       </nav>
-      <div className="mg-title">{t.app.name}</div>
-      <div className="mg-window-buttons">
-        <button type="button" title={t.window.minimize} aria-label={t.window.minimize}>
-          <Icon name="windowMinimize" size={12} />
-        </button>
-        <button type="button" title={t.window.maximize} aria-label={t.window.maximize}>
-          <Icon name="windowMaximize" size={12} />
-        </button>
-        <button
-          type="button"
-          className="mg-window-close"
-          title={t.window.close}
-          aria-label={t.window.close}
-        >
-          <Icon name="windowClose" size={12} />
-        </button>
-      </div>
     </header>
   );
 }

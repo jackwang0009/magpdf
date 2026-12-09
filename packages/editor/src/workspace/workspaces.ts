@@ -7,7 +7,9 @@ import {
   DOC_PANEL_PREFIX,
   ICON_STRIP_WIDTH,
   PANEL_IDS,
+  RIGHT_BOTTOM_GROUP_ID,
   RIGHT_DOCK_WIDTH,
+  RIGHT_TOP_GROUP_ID,
   SIDE_PANEL_MAX_WIDTH,
   SIDE_PANEL_MIN_WIDTH,
   STRIP_GROUP_ID,
@@ -45,6 +47,7 @@ export interface WorkspaceSize {
 
 export const WORKSPACE_IDS: readonly WorkspaceId[] = ['basic', 'freight'];
 export const DEFAULT_WORKSPACE: WorkspaceId = 'freight';
+const RIGHT_TOP_SHARE = 5 / 8;
 
 export function workspaceLabel(id: WorkspaceId): string {
   return t.workspaces[id];
@@ -121,7 +124,7 @@ export function stripPanelState(): SerializedDockview['panels'][string] {
 function freightWorkspace(size: WorkspaceSize): WorkspaceLayout {
   const widths: SideWidths = { components: COMPONENT_PANEL_WIDTH, rightDock: RIGHT_DOCK_WIDTH };
   const center = Math.max(200, size.width - widths.components - widths.rightDock);
-  const topHeight = Math.round(size.height * 0.46);
+  const topHeight = Math.round(size.height * RIGHT_TOP_SHARE);
   const rightTop: PanelId[] = ['properties', 'character', 'paragraph'];
   const rightBottom: PanelId[] = ['layers', 'pages', 'history', 'navigator'];
   const dockview: SerializedDockview = {
@@ -132,8 +135,10 @@ function freightWorkspace(size: WorkspaceSize): WorkspaceLayout {
           leaf(DOCUMENTS_GROUP_ID, [], center),
           branch(
             [
-              leaf('right-top', rightTop, topHeight, { constraints: SIDE_PANEL_CONSTRAINTS }),
-              leaf('right-bottom', rightBottom, size.height - topHeight, {
+              leaf(RIGHT_TOP_GROUP_ID, rightTop, topHeight, {
+                constraints: SIDE_PANEL_CONSTRAINTS,
+              }),
+              leaf(RIGHT_BOTTOM_GROUP_ID, rightBottom, size.height - topHeight, {
                 constraints: SIDE_PANEL_CONSTRAINTS,
               }),
             ],
@@ -150,7 +155,7 @@ function freightWorkspace(size: WorkspaceSize): WorkspaceLayout {
     activeGroup: DOCUMENTS_GROUP_ID,
   };
   return {
-    version: 2,
+    version: 3,
     id: 'freight',
     dockview,
     componentPanelMode: 'expanded',
@@ -182,7 +187,7 @@ function basicWorkspace(size: WorkspaceSize): WorkspaceLayout {
     activeGroup: DOCUMENTS_GROUP_ID,
   };
   return {
-    version: 2,
+    version: 3,
     id: 'basic',
     dockview,
     componentPanelMode: 'collapsed',
@@ -193,6 +198,55 @@ function basicWorkspace(size: WorkspaceSize): WorkspaceLayout {
 
 export function builtinWorkspace(id: WorkspaceId, size: WorkspaceSize): WorkspaceLayout {
   return id === 'basic' ? basicWorkspace(size) : freightWorkspace(size);
+}
+
+/** 默认右侧上下组在横向根网格下共用同一个竖向分支。 */
+function rightDockSplit(layout: SerializedDockview) {
+  const root = layout.grid.root as unknown as WorkspaceGridNode;
+  if (layout.grid.orientation === 'VERTICAL' || root.type !== 'branch' || !Array.isArray(root.data))
+    return undefined;
+
+  for (const branch of root.data) {
+    if (branch?.type !== 'branch' || !Array.isArray(branch.data) || branch.data.length !== 2)
+      continue;
+    const [top, bottom] = branch.data;
+    if (
+      top?.type !== 'leaf' ||
+      bottom?.type !== 'leaf' ||
+      (top.data as WorkspaceGroupState)?.id !== RIGHT_TOP_GROUP_ID ||
+      (bottom.data as WorkspaceGroupState)?.id !== RIGHT_BOTTOM_GROUP_ID
+    )
+      continue;
+    const topHeight = top.size ?? 0;
+    const bottomHeight = bottom.size ?? 0;
+    const height = topHeight + bottomHeight;
+    if (topHeight > 0 && bottomHeight > 0 && Number.isFinite(height)) {
+      return { children: root.data, branch, top, bottom, height, share: topHeight / height };
+    }
+  }
+  return undefined;
+}
+
+export function rightDockTopShare(layout: SerializedDockview): number | undefined {
+  return rightDockSplit(layout)?.share;
+}
+
+function upgradeRightDock(layout: SerializedDockview): SerializedDockview {
+  const split = rightDockSplit(layout);
+  if (!split || split.share > 0.5) return layout;
+  const topHeight = Math.round(split.height * RIGHT_TOP_SHARE);
+  const right = {
+    ...split.branch,
+    data: [
+      { ...split.top, size: topHeight },
+      { ...split.bottom, size: split.height - topHeight },
+    ],
+  };
+  const root = {
+    ...layout.grid.root,
+    data: split.children.map((node) => (node === split.branch ? right : node)),
+  };
+  return { ...layout, grid: { ...layout.grid, root: root as SerializedDockview['grid']['root'] } };
 }
 
 /** 从 dockview 当前布局中去掉文档面板（文档随会话走，不属于工作区） */
@@ -245,8 +299,8 @@ const STRUCTURAL_GROUP_IDS: readonly string[] = [
   COMPONENTS_GROUP_ID,
   DOCUMENTS_GROUP_ID,
   STRIP_GROUP_ID,
-  'right-top',
-  'right-bottom',
+  RIGHT_TOP_GROUP_ID,
+  RIGHT_BOTTOM_GROUP_ID,
   'right',
 ];
 
@@ -323,8 +377,8 @@ export function cleanDockviewLayout(layout: SerializedDockview): SerializedDockv
 /** 两侧组的 id：组件面板组和右侧停靠组（货代单证的右上/右下、基础的右侧组） */
 const SIDE_GROUP_IDS: readonly string[] = [
   COMPONENTS_GROUP_ID,
-  'right-top',
-  'right-bottom',
+  RIGHT_TOP_GROUP_ID,
+  RIGHT_BOTTOM_GROUP_ID,
   'right',
 ];
 
@@ -344,7 +398,7 @@ function subtreeHasSideLeaf(node: WorkspaceGridNode): boolean {
  *
  * 背景：右侧组之前没有宽度约束，拖分隔条能把它拉到 368px 甚至更宽，挤占画布；旧保存值里的
  * 宽度下次加载也会原样恢复。内置布局的约束只管新布局，保存值要靠这里在 fromJSON 之前夹一次，
- * 运行时再由 workbenchState.enforceSideWidths() 兜底。竖向尺寸（右上/右下两组的高度）不动；
+ * 加载时再应用记录的宽度。竖向尺寸（右上/右下两组的高度）不动；
  * 折叠成 32px 图标条的组（locked: 'no-drop-target'）也不动。输入不改动，返回新对象。
  */
 export function clampSideWidths(layout: SerializedDockview): SerializedDockview {
@@ -403,7 +457,12 @@ export function parseWorkspace(json: string): WorkspaceLayout | null {
   try {
     const value: unknown = JSON.parse(json);
     if (!isWorkspaceLayout(value)) return null;
-    return value;
+    if (value.version === 3) return value;
+    return {
+      ...value,
+      version: 3,
+      dockview: value.id === 'freight' ? upgradeRightDock(value.dockview) : value.dockview,
+    };
   } catch {
     return null;
   }
@@ -413,10 +472,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
-function isWorkspaceLayout(value: unknown): value is WorkspaceLayout {
+type StoredWorkspaceLayout = WorkspaceLayout | (Omit<WorkspaceLayout, 'version'> & { version: 2 });
+
+function isWorkspaceLayout(value: unknown): value is StoredWorkspaceLayout {
   if (!isRecord(value)) return false;
-  // 版本 2：工具栏已移到外壳顶部，不再是浮动面板；旧版 v1 保存值解析为无效，自动回落到内置布局
-  if (value.version !== 2) return false;
+  // 版本 3 更新右侧上下组比例。版本 2 只升级这处分隔；带浮动工具栏的版本 1 继续回落到内置布局。
+  if (value.version !== 2 && value.version !== 3) return false;
   if (!WORKSPACE_IDS.includes(value.id as WorkspaceId)) return false;
   if (!['expanded', 'collapsed', 'hidden'].includes(value.componentPanelMode as string))
     return false;

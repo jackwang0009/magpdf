@@ -19,11 +19,13 @@ import { PropertiesPanel } from './panels/PropertiesPanel';
 import {
   applyWorkspace,
   captureWorkspace,
-  COMPONENTS_GROUP,
   DOC_PANEL_PREFIX,
   MAGPDF_THEME,
+  resizeWorkspace,
+  sizeComponentsPanel,
 } from './workbenchState';
 import type { PanelId, WorkspaceLayout } from '../workspace/workspaceTypes';
+import { rightDockTopShare } from '../workspace/workspaces';
 
 export interface WorkbenchProps {
   readonly store: EditorStore;
@@ -93,6 +95,11 @@ export function Workbench({ store, workspace, onLayoutChange, onReady }: Workben
   }));
   const workspaceRef = useRef(workspace);
   workspaceRef.current = workspace;
+  // Dockview 可能先缩放面板，再通知工作台容器尺寸变化。这里记住缩放前的分隔比例。
+  const rightDock = useRef<{ height: number; topShare: number | undefined }>({
+    height: 0,
+    topShare: undefined,
+  });
   /** 正在重排布局。这期间文档面板被拿掉只是为了重建，不是用户关了文档。 */
   const rebuilding = useRef(false);
 
@@ -128,19 +135,12 @@ export function Workbench({ store, workspace, onLayoutChange, onReady }: Workben
       const container = containerRef.current;
       const width = container?.clientWidth ?? 1440;
       const height = container?.clientHeight ?? 900;
-      // 先记下上一轮用户拖出来的组件面板宽度，重新应用布局后按它还原
-      const group = api.getGroup(COMPONENTS_GROUP) as
-        { api?: { boundingBox?: { width: number } } } | undefined;
-      const previously = group?.api?.boundingBox?.width;
       // 重排时文档面板先全部拿掉，再按 store 里的文档重新建。拿掉面板会触发下面的 onDidRemovePanel，
       // 那是给“用户关了标签页”用的；不拦住的话，切换一次工作区，打开的文档就全被关掉了。
       rebuilding.current = true;
       try {
-        applyWorkspace(api, workspaceRef.current, width, height);
-        const componentsWidth = workspaceRef.current.sideWidths.components;
-        if (previously && Math.abs(previously - componentsWidth) > 1) {
-          api.getGroup(COMPONENTS_GROUP)?.api.setSize({ width: previously });
-        }
+        const topShare = applyWorkspace(api, workspaceRef.current, width, height);
+        rightDock.current = { height: api.height, topShare };
         for (const panel of [...api.panels]) {
           if (panel.id.startsWith(DOC_PANEL_PREFIX)) api.removePanel(panel);
         }
@@ -174,11 +174,19 @@ export function Workbench({ store, workspace, onLayoutChange, onReady }: Workben
     [layoutAll, onReady, store, panelSink],
   );
 
-  // store：文档增删/切换 → dockview
+  // 将组件面板状态和文档选区同步到停靠布局。
   useEffect(() => {
     if (!apiRef.current) return undefined;
     let scheduled = false;
     const unsubscribe = store.subscribe((state, prev) => {
+      const api = apiRef.current;
+      if (api && state.componentPanelMode !== prev.componentPanelMode) {
+        sizeComponentsPanel(
+          api,
+          state.componentPanelMode,
+          workspaceRef.current.sideWidths.components,
+        );
+      }
       if (
         state.documentOrder === prev.documentOrder &&
         state.activeDocumentId === prev.activeDocumentId
@@ -214,7 +222,15 @@ export function Workbench({ store, workspace, onLayoutChange, onReady }: Workben
       if (frame) return;
       frame = requestAnimationFrame(() => {
         frame = 0;
-        apiRef.current?.layout(container.clientWidth, container.clientHeight);
+        const api = apiRef.current;
+        if (!api) return;
+        resizeWorkspace(
+          api,
+          container.clientWidth,
+          container.clientHeight,
+          rightDock.current.topShare,
+        );
+        rightDock.current.height = api.height;
       });
     });
     observer.observe(container);
@@ -243,7 +259,13 @@ export function Workbench({ store, workspace, onLayoutChange, onReady }: Workben
     const api = apiRef.current;
     if (!api || !ready) return undefined;
     let timer: ReturnType<typeof setTimeout> | null = null;
-    const sub = api.onDidLayoutChange(() => {
+    const sub = api.onDidLayoutChange(({ reasons }) => {
+      if (
+        api.height === rightDock.current.height &&
+        (reasons.has('geometry') || reasons.has('structure'))
+      ) {
+        rightDock.current.topShare = rightDockTopShare(api.toJSON());
+      }
       if (timer) clearTimeout(timer);
       timer = setTimeout(save, 500);
     });

@@ -5,11 +5,8 @@
 export const zhCN = {
   app: {
     name: 'MagPDF',
-    logo: 'Mg',
   },
   window: {
-    minimize: '最小化',
-    maximize: '最大化',
     close: '关闭',
   },
   menu: {
@@ -64,7 +61,7 @@ export const zhCN = {
     benchmark: '运行性能基准（开发）',
     workspace: '工作区',
     saveWorkspace: '存储工作区…',
-    resetWorkspace: '复位工作区',
+    resetWorkspace: '重置工作区布局',
     componentsPanel: '组件',
     manual: '用户手册',
     about: '关于 MagPDF',
@@ -87,7 +84,7 @@ export const zhCN = {
     fillStroke: '填充/描边颜色',
   },
   options: {
-    toolPreset: '工具预设',
+    label: '工具选项',
     autoSelect: '自动选择：',
     autoSelectObject: '对象',
     autoSelectGroup: '编组',
@@ -110,7 +107,6 @@ export const zhCN = {
     zoomHint: '按住 Alt 缩小；拖出矩形放大到该区域',
     pendingToolHint: '（P0 外壳占位：该工具的编辑交互在后续里程碑实现）',
     search: '搜索',
-    workspace: '工作区',
   },
   panels: {
     components: '组件',
@@ -164,7 +160,7 @@ export const zhCN = {
       dm: 'Data Matrix',
       seal: '印章',
       signature: '签名',
-      textStamp: '文字章',
+      textstamp: '文字章',
       container: '箱号',
       bl: '提单号',
       awb: '运单号',

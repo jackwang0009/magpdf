@@ -26,6 +26,7 @@ afterEach(() => {
   root = null;
   container = null;
   editorStore.getState().setPlacing(null);
+  editorStore.getState().setComponentView('grid');
 });
 
 function render(): HTMLDivElement {
@@ -43,7 +44,28 @@ function items(view: HTMLElement, name: string): HTMLButtonElement[] {
 }
 
 describe('组件面板', () => {
-  it('文本和 Code 128 能点：点一下进入放置状态，再点一下取消；别的组件是灰的', () => {
+  it('分类显示实际组件数量，收起后切换列表视图仍保持收起', () => {
+    const view = render();
+    const groups = [...view.querySelectorAll<HTMLDetailsElement>('.mg-comp-group')];
+    const barcode = groups.find((group) =>
+      group.querySelector('summary')?.textContent?.startsWith(t.components.categories.barcode),
+    )!;
+    const marks = groups.at(-1)!;
+    expect(barcode.open).toBe(true);
+    expect(marks.open).toBe(false);
+    expect(barcode.querySelector('.mg-comp-count')?.textContent).toBe(
+      String(barcode.querySelectorAll('.mg-comp-item').length),
+    );
+    act(() => barcode.querySelector('summary')!.click());
+    expect(barcode.open).toBe(false);
+    act(() =>
+      view.querySelector<HTMLButtonElement>(`[aria-label="${t.panelActions.listView}"]`)!.click(),
+    );
+    expect(view.querySelector('.mg-comp-items')?.getAttribute('data-view')).toBe('list');
+    expect(barcode.open).toBe(false);
+  });
+
+  it('可用的组件能切换放置状态，未实现的码制仍禁用', () => {
     const view = render();
     const [code128] = items(view, t.components.items.code128);
     expect(code128!.disabled).toBe(false);

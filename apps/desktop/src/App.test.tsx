@@ -61,7 +61,7 @@ describe('App', () => {
     expect(topbar!.contains(toolbar)).toBe(true);
     expect(topbar!.querySelector('.mg-swatches')).not.toBeNull();
     expect(container.querySelector('.mg-workbench .mg-toolbar')).toBeNull();
-    expect(container.querySelector('.mg-menubar')?.textContent).toContain('MagPDF');
+    expect(container.querySelector('.mg-menubar nav')?.getAttribute('aria-label')).toBe('MagPDF');
     expect(container.querySelectorAll('.mg-menu')).toHaveLength(8);
     expect(container.querySelector('.mg-options')).not.toBeNull();
     expect(container.querySelector('.mg-status')).not.toBeNull();
@@ -107,7 +107,7 @@ describe('App', () => {
     });
   });
 
-  it('切换工作区只是重排面板，打开的文档还在', async () => {
+  it('从窗口菜单切换工作区和重置布局时，打开的文档还在', async () => {
     container = document.createElement('div');
     document.body.appendChild(container);
     const root = createRoot(container);
@@ -127,18 +127,40 @@ describe('App', () => {
     const opened = titles();
     expect(opened).toHaveLength(2);
 
-    // 选项栏右端的工作区按钮：在“基础”和“货代单证”之间切换，每次都把整个布局重排一遍
-    const toggle = [...container.querySelectorAll<HTMLButtonElement>('button.mg-dd')].find(
-      (button) => button.textContent?.includes('货代单证'),
-    );
-    expect(toggle).toBeTruthy();
-    for (let i = 0; i < 2; i++) {
-      await act(async () => {
-        toggle!.click();
-      });
+    const windowMenu = [...container.querySelectorAll<HTMLButtonElement>('.mg-menu')].find(
+      (button) => button.textContent === '窗口',
+    )!;
+    const menuItem = (label: string) =>
+      [...container.querySelectorAll<HTMLButtonElement>('.mg-menu-item')].find(
+        (button) => button.querySelector('.mg-menu-label')?.textContent === label,
+      )!;
+    for (const [id, mode, label] of [
+      ['basic', 'collapsed', '基础'],
+      ['freight', 'expanded', '货代单证'],
+    ] as const) {
+      await act(async () => windowMenu.click());
+      expect(menuItem(label).getAttribute('aria-checked')).toBe('false');
+      const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+      await act(async () => windowMenu.dispatchEvent(tab));
+      expect(tab.defaultPrevented).toBe(false);
+      await act(async () => menuItem(label).click());
       await settle();
       expect(titles()).toEqual(opened);
+      expect(editorStore.getState().workspace).toBe(id);
+      expect(editorStore.getState().componentPanelMode).toBe(mode);
     }
+
+    await act(async () => {
+      editorStore.getState().setComponentPanelMode('collapsed');
+      windowMenu.click();
+    });
+    expect(menuItem('货代单证').getAttribute('aria-checked')).toBe('true');
+    await act(async () => menuItem('重置工作区布局').click());
+    await settle();
+    expect(titles()).toEqual(opened);
+    expect(editorStore.getState().workspace).toBe('freight');
+    expect(editorStore.getState().componentPanelMode).toBe('expanded');
+
     await act(async () => {
       root.unmount();
     });

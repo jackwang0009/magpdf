@@ -75,6 +75,14 @@ const item = (view: HTMLElement, label: string) =>
     (button) => button.querySelector('.mg-menu-label')?.textContent === label,
   )!;
 
+it('应用菜单栏只包含菜单', () => {
+  const view = openEditMenu(null);
+  const bar = view.querySelector<HTMLElement>('.mg-menubar')!;
+  const menus = bar.querySelector('nav')!;
+  expect([...bar.children]).toEqual([menus]);
+  expect(menus.querySelectorAll('button.mg-menu')).toHaveLength(8);
+});
+
 describe('菜单栏：撤销、重做随历史记录变灰', () => {
   it('引擎的文档：有可撤销的才能撤销，有撤销了的才能重做', () => {
     const history = [t.history.opened, '移动 1 个对象', '删除 1 个对象'];

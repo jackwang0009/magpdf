@@ -8,14 +8,17 @@ import type {
 import type { ComponentPanelMode, PanelId, WorkspaceLayout } from '../workspace/workspaceTypes';
 import {
   COMPONENT_PANEL_WIDTH,
+  DOCUMENTS_GROUP_ID,
   ICON_STRIP_WIDTH,
+  RIGHT_BOTTOM_GROUP_ID,
   RIGHT_DOCK_WIDTH,
+  RIGHT_TOP_GROUP_ID,
   SIDE_PANEL_MAX_WIDTH,
   SIDE_PANEL_MIN_WIDTH,
   STARTER_PANELS,
   isPanelId,
 } from '../workspace/workspaceTypes';
-import { clampSideWidths, cleanDockviewLayout } from '../workspace/workspaces';
+import { clampSideWidths, cleanDockviewLayout, rightDockTopShare } from '../workspace/workspaces';
 
 /**
  * 工作区布局在 dockview 上的操作：应用内置布局、取回当前布局。
@@ -32,8 +35,6 @@ export const MAGPDF_THEME: DockviewTheme = {
 
 export const COMPONENTS_GROUP = 'components';
 export const COMPONENTS_PANEL = 'components';
-export const RIGHT_TOP_GROUP = 'right-top';
-export const RIGHT_BOTTOM_GROUP = 'right-bottom';
 export const RIGHT_GROUP = 'right';
 
 /** 旧版浮动工具栏的面板 id（布局版本 2 之前）：只用来在应用旧布局时丢弃残留面板，不再新建。 */
@@ -69,46 +70,92 @@ export function applyWorkspace(
   layout: WorkspaceLayout,
   width: number,
   height: number,
-): void {
+): number | undefined {
   // fromJSON 会跟着触发异步布局；显式按容器尺寸再排一次，避免在容器尺寸为 0 时套用保存的像素尺寸
   api.clear();
   // 先清掉保存值里残留的文档视图和空组再 fromJSON：dockview 会跳过面板表里没有的视图、把组留空，
   // 空组在 closeEmptyGroups={false} 时不自动消失，只显示“没有打开的文档”水印
-  api.fromJSON(clampSideWidths(cleanDockviewLayout(layout.dockview)));
+  const dockview = clampSideWidths(cleanDockviewLayout(layout.dockview));
+  api.fromJSON(dockview);
   api.layout(width, height, true);
   ensureStrip(api);
   // 旧布局里可能还残留浮动工具栏面板（布局版本 2 之前）：丢弃它，工具栏现在在外壳顶部
   const legacyToolbar = api.getPanel(LEGACY_TOOLBAR_PANEL);
   if (legacyToolbar) api.removePanel(legacyToolbar);
-  // 两侧宽度运行时再兜底一次（见 enforceSideWidths）
-  enforceSideWidths(api, layout.componentPanelMode);
+  applySideWidths(api, layout, width, height);
+  const topShare = rightDockTopShare(dockview);
+  sizeRightDock(api, topShare);
+  return topShare;
 }
 
-/**
- * 运行时再兜底一次两侧宽度限制：给已有的两侧组设 200–320px 约束，超出范围的实测宽度收进范围。
- *
- * 序列化层面的夹取在 fromJSON 之前由 clampSideWidths() 做；这里防的是加载后又被其它逻辑
- * （如 Workbench 恢复上次拖出的组件面板宽度）拉出范围的情况——setSize 会被刚设好的约束夹住。
- * 组件面板折叠成图标条时（mode 不是 expanded）不动它，32px 条要保持。
- */
-export function enforceSideWidths(api: DockviewApi, mode: ComponentPanelMode): void {
-  const ids = [RIGHT_TOP_GROUP, RIGHT_BOTTOM_GROUP, RIGHT_GROUP];
-  if (mode === 'expanded') ids.unshift(COMPONENTS_GROUP);
-  for (const id of ids) {
-    const group = api.getGroup(id);
-    if (!group) continue;
+function sizeRightDock(api: DockviewApi, topShare: number | undefined): void {
+  if (topShare === undefined) return;
+  const top = api.getGroup(RIGHT_TOP_GROUP_ID);
+  const bottom = api.getGroup(RIGHT_BOTTOM_GROUP_ID);
+  if (!top || !bottom || top.height <= 0 || bottom.height <= 0) return;
+  const height = Math.round((top.height + bottom.height) * topShare);
+  if (height !== top.height) top.api.setSize({ height });
+}
+
+/** 横向由文档区吸收尺寸变化，右侧上下组按当前比例缩放。 */
+export function resizeWorkspace(
+  api: DockviewApi,
+  width: number,
+  height: number,
+  topShare: number | undefined,
+): void {
+  api.layout(width, height);
+  sizeRightDock(api, topShare);
+}
+
+function clampExpandedWidth(width: number): number {
+  return Math.min(SIDE_PANEL_MAX_WIDTH, Math.max(SIDE_PANEL_MIN_WIDTH, width));
+}
+
+/** 组件面板展开时可拖动调整宽度，折叠时固定在图标条的宽度。 */
+export function sizeComponentsPanel(
+  api: DockviewApi,
+  mode: ComponentPanelMode,
+  preferredWidth: number,
+): void {
+  const group = api.getPanel(COMPONENTS_PANEL)?.group;
+  if (group?.id !== COMPONENTS_GROUP || mode === 'hidden') return;
+  const collapsed = mode === 'collapsed';
+  const width = collapsed
+    ? ICON_STRIP_WIDTH
+    : clampExpandedWidth(
+        preferredWidth <= ICON_STRIP_WIDTH ? COMPONENT_PANEL_WIDTH : preferredWidth,
+      );
+  group.header.hidden = collapsed;
+  group.api.setConstraints({
+    minimumWidth: collapsed ? ICON_STRIP_WIDTH : SIDE_PANEL_MIN_WIDTH,
+    maximumWidth: collapsed ? ICON_STRIP_WIDTH : SIDE_PANEL_MAX_WIDTH,
+  });
+  group.api.setSize({ width });
+}
+
+/** 补上图标条后重新应用工作区记录的宽度，文档区吸收剩余空间。 */
+function applySideWidths(
+  api: DockviewApi,
+  layout: WorkspaceLayout,
+  width: number,
+  height: number,
+): void {
+  const right = [RIGHT_GROUP, RIGHT_BOTTOM_GROUP_ID, RIGHT_TOP_GROUP_ID]
+    .map((id) => api.getGroup(id))
+    .filter((group) => group !== undefined);
+  const rightWidth = clampExpandedWidth(layout.sideWidths.rightDock);
+  // 右侧上下叠放的面板共用横向宽度，先对齐宽度，再恢复可拖动的范围。
+  for (const group of right) {
+    group.api.setConstraints({ minimumWidth: rightWidth, maximumWidth: rightWidth });
+  }
+  sizeComponentsPanel(api, layout.componentPanelMode, layout.sideWidths.components);
+  api.layout(width, height, true);
+  for (const group of right) {
     group.api.setConstraints({
       minimumWidth: SIDE_PANEL_MIN_WIDTH,
       maximumWidth: SIDE_PANEL_MAX_WIDTH,
     });
-    const box = (group as unknown as { api?: { boundingBox?: Box } }).api?.boundingBox;
-    if (!box) continue;
-    const width = Math.round(box.width);
-    if (width < SIDE_PANEL_MIN_WIDTH || width > SIDE_PANEL_MAX_WIDTH) {
-      group.api.setSize({
-        width: Math.min(SIDE_PANEL_MAX_WIDTH, Math.max(SIDE_PANEL_MIN_WIDTH, width)),
-      });
-    }
   }
 }
 
@@ -116,7 +163,7 @@ export function enforceSideWidths(api: DockviewApi, mode: ComponentPanelMode): v
 function clampRecordedWidth(width: number | undefined, fallback: number): number {
   if (width === undefined) return fallback;
   if (width <= ICON_STRIP_WIDTH) return width;
-  return Math.min(SIDE_PANEL_MAX_WIDTH, Math.max(SIDE_PANEL_MIN_WIDTH, width));
+  return clampExpandedWidth(width);
 }
 
 function ensureStrip(api: DockviewApi): void {
@@ -133,13 +180,19 @@ function ensureStrip(api: DockviewApi): void {
     }
   }
   if (api.getPanel(STRIP_PANEL)) return;
-  // 图标条停在工作区最右侧（方案 8.2 主区域的 32px 列）
-  const root = api.groups[0];
+  // 图标条从文档区分出空间，避免新增面板时重新平均分配已保存的侧栏宽度。
+  const documents = api.getGroup(DOCUMENTS_GROUP_ID);
+  const first = api.groups[0];
   api.addPanel({
     id: STRIP_PANEL,
     component: 'right-strip',
     title: '',
-    ...(root ? { position: { referenceGroup: root.id, direction: 'right' as Direction } } : {}),
+    initialWidth: ICON_STRIP_WIDTH,
+    ...(documents
+      ? { position: { referenceGroup: documents.id, direction: 'left' as Direction } }
+      : first
+        ? { position: { referenceGroup: first.id, direction: 'right' as Direction } }
+        : {}),
   });
   const panel = api.getPanel(STRIP_PANEL);
   if (!panel) return;
@@ -178,14 +231,14 @@ export function captureWorkspace(
   // 两侧宽度也收进 200–320px（约束写进叶子节点，下次加载直接生效）
   const dockview = clampSideWidths(cleanDockviewLayout(raw));
   return {
-    version: 2,
+    version: 3,
     id,
     dockview,
     componentPanelMode: mode,
     sideWidths: {
       components: clampRecordedWidth(widthOf(COMPONENTS_GROUP), COMPONENT_PANEL_WIDTH),
       rightDock: clampRecordedWidth(
-        widthOf(RIGHT_BOTTOM_GROUP) ?? widthOf(RIGHT_TOP_GROUP) ?? widthOf(RIGHT_GROUP),
+        widthOf(RIGHT_BOTTOM_GROUP_ID) ?? widthOf(RIGHT_TOP_GROUP_ID) ?? widthOf(RIGHT_GROUP),
         RIGHT_DOCK_WIDTH,
       ),
     },

@@ -76,43 +76,6 @@ export function Checkbox({ checked, label, onChange, disabled = false }: Checkbo
   );
 }
 
-export interface DropdownProps {
-  value: ReactNode;
-  /** 左侧图标，例如工作区菜单 */
-  icon?: IconName;
-  /** 占满所在行 */
-  grow?: boolean;
-  label?: string;
-  onClick?: MouseEventHandler<HTMLButtonElement>;
-  disabled?: boolean;
-}
-
-/** 下拉框外观；P0 只做按钮，点击由调用方决定弹出什么。 */
-export function Dropdown({
-  value,
-  icon,
-  grow = false,
-  label,
-  onClick,
-  disabled = false,
-}: DropdownProps) {
-  return (
-    <button
-      type="button"
-      className={`mg-dd${grow ? ' mg-grow' : ''}`}
-      onClick={onClick}
-      disabled={disabled}
-      title={label}
-      aria-label={label}
-      aria-haspopup="menu"
-    >
-      {icon ? <Icon name={icon} /> : null}
-      <span className="mg-dd-value">{value}</span>
-      <Icon name="caret" size={12} className="mg-muted" />
-    </button>
-  );
-}
-
 export interface FieldProps {
   value: ReactNode;
   unit?: string;

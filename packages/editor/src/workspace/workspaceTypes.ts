@@ -34,6 +34,8 @@ export const STARTER_PANELS: readonly PanelId[] = ['character', 'paragraph', 'sw
 
 export const DOCUMENTS_GROUP_ID = 'documents';
 export const COMPONENTS_GROUP_ID = 'components';
+export const RIGHT_TOP_GROUP_ID = 'right-top';
+export const RIGHT_BOTTOM_GROUP_ID = 'right-bottom';
 export const STRIP_GROUP_ID = 'strip';
 export const STRIP_PANEL_ID = 'strip';
 export const DOC_PANEL_PREFIX = 'doc:';
@@ -54,7 +56,7 @@ export interface SideWidths {
 
 /** 可序列化的工作区：dockview 布局（不含文档面板）+ 我们自己的几项状态 */
 export interface WorkspaceLayout {
-  readonly version: 2;
+  readonly version: 3;
   readonly id: WorkspaceId;
   readonly dockview: SerializedDockview;
   readonly componentPanelMode: ComponentPanelMode;

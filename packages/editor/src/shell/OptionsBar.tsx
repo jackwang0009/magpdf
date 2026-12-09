@@ -1,11 +1,9 @@
-import { Checkbox, Dropdown, Field, Icon, IconButton, VerticalSeparator } from '@magpdf/ui';
+import { Checkbox, Field, IconButton, VerticalSeparator } from '@magpdf/ui';
 import { ptToMm } from '../geometry';
 import { t } from '../i18n';
 import { activeDocument, useEditorStore } from '../store/editorStore';
 import type { DocumentState } from '../store/editorStore';
 import { toolLabel } from '../tools/tools';
-import type { WorkspaceId } from '../workspace/workspaceTypes';
-import { workspaceLabel, WORKSPACE_IDS } from '../workspace/workspaces';
 import { useShellCommands } from './shellContext';
 
 function mm(value: number): string {
@@ -16,7 +14,7 @@ function mm(value: number): string {
  * 选项栏：与工具栏同一行（36px，方案 8.2），内容随工具变化。
  * 选择工具显示对齐、X/Y/W/H（mm）；抓手/缩放显示缩放命令；其余工具给占位控件。
  */
-export function OptionsBar({ workspace }: { readonly workspace: WorkspaceId }) {
+export function OptionsBar() {
   const commands = useShellCommands();
   const tool = useEditorStore((s) => s.activeTool);
   const doc = useEditorStore(activeDocument);
@@ -25,13 +23,8 @@ export function OptionsBar({ workspace }: { readonly workspace: WorkspaceId }) {
   const setToolOptions = useEditorStore((s) => s.setToolOptions);
 
   return (
-    <div className="mg-options" role="toolbar" aria-label={t.options.toolPreset}>
-      <Dropdown
-        value={toolLabel(tool)}
-        icon="caret"
-        label={t.options.toolPreset}
-        onClick={() => undefined}
-      />
+    <div className="mg-options" role="toolbar" aria-label={t.options.label}>
+      <span className="mg-current-tool">{toolLabel(tool)}</span>
       <VerticalSeparator />
       {tool === 'select' || tool === 'direct-select' ? (
         <>
@@ -97,28 +90,10 @@ export function OptionsBar({ workspace }: { readonly workspace: WorkspaceId }) {
       ) : null}
       {tool !== 'select' && tool !== 'direct-select' && tool !== 'hand' && tool !== 'zoom' ? (
         <>
-          <Field value={toolLabel(tool)} />
           <span className="mg-hint">{t.options.pendingToolHint}</span>
           <TransformFields doc={doc} />
         </>
       ) : null}
-      <div className="mg-options-tail">
-        <Dropdown
-          value={
-            <>
-              <Icon name="workspace" size={14} />
-              {workspaceLabel(workspace)}
-            </>
-          }
-          label={t.options.workspace}
-          onClick={() => commands.applyWorkspace(workspace === 'freight' ? 'basic' : 'freight')}
-        />
-        <Dropdown
-          value={WORKSPACE_IDS.map(workspaceLabel).join(' / ')}
-          label={t.options.workspace}
-          onClick={() => commands.resetWorkspace()}
-        />
-      </div>
     </div>
   );
 }

@@ -1,87 +1,39 @@
 import { Icon, IconButton } from '@magpdf/ui';
-import type { IconName } from '@magpdf/ui';
 import { COMPONENT_DRAG_TYPE, isPlaceable } from '../../document/components';
-import type { PlaceableComponent } from '../../document/components';
 import { format, t } from '../../i18n';
 import { useEditorStore } from '../../store/editorStore';
 import { useShellCommands } from '../shellContext';
+import { ComponentPreview } from './ComponentPreview';
+import type { ComponentId } from './ComponentPreview';
 import { PanelFrame, PanelMenuButton, PanelSearch } from './PanelFrame';
 
 type Category = keyof typeof t.components.categories;
 
-interface ComponentItem {
-  readonly id: keyof typeof t.components.items;
-  readonly icon: IconName;
-}
-
-const CATEGORIES: readonly { id: Category; items: readonly ComponentItem[] }[] = [
-  {
-    id: 'recent',
-    items: [
-      { id: 'code128', icon: 'barcode' },
-      { id: 'text', icon: 'text' },
-      { id: 'date', icon: 'text' },
-      { id: 'seal', icon: 'shape' },
-    ],
-  },
-  {
-    id: 'basic',
-    items: [
-      { id: 'text', icon: 'text' },
-      { id: 'date', icon: 'text' },
-      { id: 'serial', icon: 'listView' },
-      { id: 'checkbox', icon: 'check' },
-      { id: 'image', icon: 'scan' },
-    ],
-  },
-  {
-    id: 'barcode',
-    items: [
-      { id: 'code128', icon: 'barcode' },
-      { id: 'qr', icon: 'gridView' },
-      { id: 'gs1', icon: 'barcode' },
-      { id: 'ean', icon: 'barcode' },
-      { id: 'itf', icon: 'barcode' },
-      { id: 'dm', icon: 'gridView' },
-    ],
-  },
-  {
-    id: 'stamp',
-    items: [
-      { id: 'seal', icon: 'shape' },
-      { id: 'signature', icon: 'font' },
-      { id: 'textStamp', icon: 'font' },
-    ],
-  },
-  {
-    id: 'freight',
-    items: [
-      { id: 'container', icon: 'barcode' },
-      { id: 'bl', icon: 'barcode' },
-      { id: 'awb', icon: 'barcode' },
-      { id: 'amount', icon: 'font' },
-    ],
-  },
-  {
-    id: 'marks',
-    items: [
-      { id: 'seal', icon: 'shape' },
-      { id: 'signature', icon: 'font' },
-    ],
-  },
+const CATEGORIES: readonly { id: Category; items: readonly ComponentId[] }[] = [
+  { id: 'recent', items: ['code128', 'text', 'date', 'seal'] },
+  { id: 'basic', items: ['text', 'date', 'serial', 'checkbox', 'image'] },
+  { id: 'barcode', items: ['code128', 'qr', 'gs1', 'ean', 'itf', 'dm'] },
+  { id: 'stamp', items: ['seal', 'signature', 'textstamp'] },
+  { id: 'freight', items: ['container', 'bl', 'awb', 'amount'] },
+  { id: 'marks', items: ['seal', 'signature'] },
 ];
 
 /**
- * 组件面板：搜索框、分类页签、组件网格。展开宽 240px（可拖到 200–400），
- * 折叠成 32px 图标条时只显示图标（见 ComponentStrip）。
+ * 组件面板：分类可展开成缩略图网格或列表。整个面板折叠时显示 32px 图标条。
  */
 export function ComponentsPanel() {
   const view = useEditorStore((s) => s.componentView);
   const setView = useEditorStore((s) => s.setComponentView);
   const mode = useEditorStore((s) => s.componentPanelMode);
   const setMode = useEditorStore((s) => s.setComponentPanelMode);
+  if (mode === 'collapsed') return <ComponentStrip />;
   return (
     <PanelFrame
+      className="mg-components-panel"
+      onKeyDown={(event) => {
+        // 焦点在组件面板内时，Tab 和空格交给面板控件。
+        if (event.key === 'Tab' || event.key === ' ') event.stopPropagation();
+      }}
       toolbar={
         <>
           <PanelSearch placeholder={t.components.searchPlaceholder} />
@@ -110,17 +62,21 @@ export function ComponentsPanel() {
       }
     >
       {mode !== 'expanded' ? <CollapsedHint /> : null}
-      {CATEGORIES.map((category) => (
-        <section key={category.id} className="mg-comp-group">
-          <h3 className="mg-comp-title">{t.components.categories[category.id]}</h3>
-          <ul className={`mg-comp-list mg-comp-${view}`}>
-            {category.items.map((item, index) => (
-              <li key={`${item.id}-${index}`}>
-                <ComponentButton item={item} />
+      {CATEGORIES.map(({ id, items }) => (
+        <details key={id} className="mg-comp-group" open={id !== 'marks'}>
+          <summary className="mg-comp-heading">
+            <Icon name="caret" size={10} />
+            {t.components.categories[id]}
+            <span className="mg-panel-count mg-comp-count">{items.length}</span>
+          </summary>
+          <ul className="mg-comp-items" data-view={view}>
+            {items.map((item) => (
+              <li key={item}>
+                <ComponentButton id={item} />
               </li>
             ))}
           </ul>
-        </section>
+        </details>
       ))}
     </PanelFrame>
   );
@@ -130,43 +86,29 @@ export function ComponentsPanel() {
  * 一个组件。能用的（文本、Code 128）点一下进入放置状态，再点页面放下去；也可以直接拖到页面上。
  * 别的组件 P1 才有，按钮是灰的。
  */
-function ComponentButton({ item }: { readonly item: ComponentItem }) {
+function ComponentButton({ id }: { readonly id: ComponentId }) {
   const placing = useEditorStore((s) => s.placing);
   const setPlacing = useEditorStore((s) => s.setPlacing);
-  const name = t.components.items[item.id];
-  const kind: PlaceableComponent | null = isPlaceable(item.id) ? item.id : null;
-  if (!kind) {
-    return (
-      <button
-        type="button"
-        className="mg-comp-item"
-        disabled
-        title={format(t.components.notYet, { name })}
-      >
-        <span className="mg-comp-preview">
-          <Icon name={item.icon} size={20} />
-        </span>
-        <span className="mg-comp-name">{name}</span>
-      </button>
-    );
-  }
-  const active = placing === kind;
+  const name = t.components.items[id];
+  const kind = isPlaceable(id) ? id : null;
+  const active = kind !== null && placing === kind;
   return (
     <button
       type="button"
       className={`mg-comp-item${active ? ' mg-on' : ''}`}
-      title={format(t.components.placeHint, { name })}
-      aria-pressed={active}
-      draggable
+      title={format(kind ? t.components.placeHint : t.components.notYet, { name })}
+      disabled={!kind}
+      aria-pressed={kind ? active : undefined}
+      draggable={kind !== null}
       onClick={() => setPlacing(active ? null : kind)}
       onDragStart={(event) => {
-        event.dataTransfer.setData(COMPONENT_DRAG_TYPE, kind);
-        event.dataTransfer.effectAllowed = 'copy';
+        if (kind) {
+          event.dataTransfer.setData(COMPONENT_DRAG_TYPE, kind);
+          event.dataTransfer.effectAllowed = 'copy';
+        }
       }}
     >
-      <span className="mg-comp-preview">
-        <Icon name={item.icon} size={20} />
-      </span>
+      <ComponentPreview id={id} />
       <span className="mg-comp-name">{name}</span>
     </button>
   );
@@ -188,7 +130,6 @@ function CollapsedHint() {
 export function ComponentStrip() {
   const commands = useShellCommands();
   const mode = useEditorStore((s) => s.componentPanelMode);
-  const setMode = useEditorStore((s) => s.setComponentPanelMode);
   return (
     <div className="mg-strip">
       <button
@@ -196,10 +137,7 @@ export function ComponentStrip() {
         className={`mg-strip-btn${mode === 'expanded' ? ' mg-on' : ''}`}
         title={t.panelActions.expandComponents}
         aria-label={t.panelActions.expandComponents}
-        onClick={() => {
-          commands.setComponentsPanel('expanded');
-          setMode('expanded');
-        }}
+        onClick={() => commands.setComponentsPanel('expanded')}
       >
         <Icon name="components" size={18} />
       </button>
@@ -210,10 +148,7 @@ export function ComponentStrip() {
           className="mg-strip-btn"
           title={t.components.categories[category]}
           aria-label={t.components.categories[category]}
-          onClick={() => {
-            commands.setComponentsPanel('expanded');
-            setMode('expanded');
-          }}
+          onClick={() => commands.setComponentsPanel('expanded')}
         >
           <Icon
             name={category === 'barcode' ? 'barcode' : category === 'stamp' ? 'shape' : 'listView'}

@@ -10,7 +10,6 @@ export { Icon, iconNames } from './icons';
 export type { IconName, IconProps } from './icons';
 export {
   Checkbox,
-  Dropdown,
   Field,
   IconButton,
   PanelTabs,
@@ -19,7 +18,6 @@ export {
 } from './controls';
 export type {
   CheckboxProps,
-  DropdownProps,
   FieldProps,
   IconButtonProps,
   PanelTabsProps,

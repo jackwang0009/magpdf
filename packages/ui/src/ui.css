@@ -36,7 +36,6 @@
 }
 
 .mg-ibtn:focus-visible,
-.mg-dd:focus-visible,
 .mg-sect:focus-visible,
 .mg-ptab:focus-visible {
   outline: 2px solid var(--mg-accent);
@@ -84,32 +83,6 @@
 .mg-ck input:focus-visible + .mg-box {
   outline: 2px solid var(--mg-accent);
   outline-offset: 1px;
-}
-
-.mg-dd {
-  display: inline-flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  height: 22px;
-  padding: 0 4px 0 8px;
-  background: var(--mg-input);
-  border: 1px solid var(--mg-line);
-  border-radius: 2px;
-  color: var(--mg-text);
-  font: inherit;
-  white-space: nowrap;
-  cursor: default;
-}
-
-.mg-dd:disabled {
-  opacity: 0.5;
-}
-
-.mg-dd-value {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
 }
 
 .mg-grow {

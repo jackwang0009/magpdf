@@ -35,6 +35,7 @@ import { StatusBar } from './StatusBar';
 import { Toolbar, ToolbarSwatches } from './Toolbar';
 import { Workbench } from './Workbench';
 import { builtinCounts, documentPreset } from './presets';
+import { captureWorkspace } from './workbenchState';
 
 export interface EditorShellProps {
   readonly store?: EditorStore;
@@ -76,15 +77,11 @@ export function EditorShell({
 }: EditorShellProps) {
   const persist = storage === undefined ? browserStorage() : storage;
   const rootRef = useRef<HTMLDivElement>(null);
-  const [workspaceId, setWorkspaceId] = useState<WorkspaceId>(
-    () => initialWorkspace ?? (persist ? loadCurrentWorkspaceId(persist) : 'freight'),
-  );
   const [layout, setLayout] = useState<WorkspaceLayout>(() => {
-    const saved = persist
-      ? loadWorkspace(persist, initialWorkspace ?? loadCurrentWorkspaceId(persist))
-      : null;
-    return saved ?? builtinWorkspace(initialWorkspace ?? 'freight', fallbackSize());
+    const id = initialWorkspace ?? (persist ? loadCurrentWorkspaceId(persist) : 'freight');
+    return (persist ? loadWorkspace(persist, id) : null) ?? builtinWorkspace(id, fallbackSize());
   });
+  const workspaceId = layout.id;
   const apiRef = useRef<DockviewApi | null>(null);
   const [benchmark, setBenchmark] = useState<{ result: BenchmarkResult | null; running: boolean }>({
     result: null,
@@ -199,15 +196,17 @@ export function EditorShell({
   const showRulers = useStoreValue(store, (s) => s.showRulers);
   const showFrameStats = useStoreValue(store, (s) => s.showFrameStats);
   const componentMode = useStoreValue(store, (s) => s.componentPanelMode);
-  const workspace = useStoreValue(store, (s) => s.workspace);
 
-  // 首次挂载：打开示例文档、按 store 的工作区初始化
+  // 首次挂载时同步工作区状态并打开示例文档。
   const initialized = useRef(false);
   useEffect(() => {
     if (initialized.current) return;
     initialized.current = true;
     rootRef.current?.style.setProperty('--mg-canvas-backdrop-fallback', cssVar('canvasBackdrop'));
-    store.getState().setWorkspace(workspaceId);
+    const state = store.getState();
+    state.setWorkspace(workspaceId);
+    state.setComponentPanelMode(layout.componentPanelMode);
+    state.setCollapsedPanels(layout.collapsedPanels);
     if (demoDocuments && store.getState().documentOrder.length === 0) {
       const contract = createMockDocument({
         id: 'contract',
@@ -330,10 +329,13 @@ export function EditorShell({
       return false;
     };
 
-    /** 换布局时同步图标条里的面板（每个工作区记住自己那组） */
+    /** 把工作区的面板状态同步给外壳。 */
     const applyLayout = (next: WorkspaceLayout) => {
       setLayout(next);
-      store.getState().setCollapsedPanels(next.collapsedPanels);
+      const state = store.getState();
+      state.setWorkspace(next.id);
+      state.setComponentPanelMode(next.componentPanelMode);
+      state.setCollapsedPanels(next.collapsedPanels);
     };
 
     const startBenchmark = async () => {
@@ -360,16 +362,18 @@ export function EditorShell({
     };
 
     const applyWorkspace = (id: WorkspaceId) => {
+      const api = apiRef.current;
+      if (persist && api) {
+        const { componentPanelMode, collapsedPanels } = store.getState();
+        // 切走前保存刚调整的布局，避免防抖计时结束时已经切到了另一个工作区。
+        saveWorkspace(
+          persist,
+          captureWorkspace(api, workspaceId, componentPanelMode, collapsedPanels),
+        );
+      }
       const saved = persist ? loadWorkspace(persist, id) : null;
-      setWorkspaceId(id);
-      store.getState().setWorkspace(id);
       if (persist) saveCurrentWorkspaceId(persist, id);
       applyLayout(saved ?? builtinWorkspace(id, sizeOf(rootRef.current)));
-    };
-
-    const resetWorkspace = () => {
-      if (persist) clearSavedWorkspace(persist, workspaceId);
-      applyLayout(builtinWorkspace(workspaceId, sizeOf(rootRef.current)));
     };
 
     const setComponentsPanel = (mode: 'expanded' | 'collapsed' | 'hidden') => {
@@ -400,7 +404,6 @@ export function EditorShell({
       closeActiveDocument,
       closeDocument: (id) => requestClose([id], false),
       applyWorkspace,
-      resetWorkspace,
       runBenchmark: () => void startBenchmark(),
       toggleFrameStats: () => store.getState().toggleFrameStats(),
       togglePanels: () => store.getState().togglePanelsHidden(),
@@ -487,13 +490,17 @@ export function EditorShell({
     <EditorHostContext.Provider value={host ?? null}>
       <ShellContext.Provider value={commands}>
         <div
-          className={`mg-shell mg-root${workspace === 'freight' ? ' mg-ws-freight' : ' mg-ws-basic'}`}
+          className={`mg-shell mg-root${workspaceId === 'freight' ? ' mg-ws-freight' : ' mg-ws-basic'}`}
           ref={rootRef}
         >
-          <MenuBar workspace={workspace} showRulers={showRulers} showFrameStats={showFrameStats} />
+          <MenuBar
+            workspace={workspaceId}
+            showRulers={showRulers}
+            showFrameStats={showFrameStats}
+          />
           <div className="mg-topbar">
             <Toolbar />
-            <OptionsBar workspace={workspace} />
+            <OptionsBar />
             <ToolbarSwatches />
           </div>
           <div className={`mg-body${componentMode === 'hidden' ? ' mg-hide-components' : ''}`}>

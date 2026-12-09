@@ -78,6 +78,15 @@ const glyphs = {
       <circle cx="8" cy="8" r="1.8" fill="currentColor" />
     </>
   ),
+  eyeOff: (
+    <path
+      d="M6.2 4.25A7 7 0 0 1 8 4c4.1 0 6.5 4 6.5 4a11 11 0 0 1-1.9 2.1M9.8 11.75A7 7 0 0 1 8 12c-4.1 0-6.5-4-6.5-4a11 11 0 0 1 1.9-2.1M2.5 2.5l11 11"
+      stroke="currentColor"
+      strokeWidth="1.2"
+      strokeLinecap="round"
+      fill="none"
+    />
+  ),
   lock: (
     <>
       <rect x="4" y="7.2" width="8" height="6" rx="1" fill="currentColor" />
@@ -85,6 +94,27 @@ const glyphs = {
         d="M5.7 7.2V5.6a2.3 2.3 0 0 1 4.6 0v1.6"
         stroke="currentColor"
         strokeWidth="1.2"
+        fill="none"
+      />
+    </>
+  ),
+  unlock: (
+    <>
+      <rect
+        x="4"
+        y="7.2"
+        width="8"
+        height="6"
+        rx="1"
+        stroke="currentColor"
+        strokeWidth="1.2"
+        fill="none"
+      />
+      <path
+        d="M5.7 7.2V5.6a2.3 2.3 0 0 1 4.6 0"
+        stroke="currentColor"
+        strokeWidth="1.2"
+        strokeLinecap="round"
         fill="none"
       />
     </>
@@ -144,11 +174,6 @@ const glyphs = {
       <path d="M4 3.5h3v8H4zM9 6.5h3v5H9z" fill="currentColor" opacity=".75" />
     </>
   ),
-  windowMinimize: <path d="M3 8h10" stroke="currentColor" strokeWidth="1" />,
-  windowMaximize: (
-    <rect x="3.5" y="3.5" width="9" height="9" stroke="currentColor" strokeWidth="1" fill="none" />
-  ),
-  windowClose: <path d="M3.5 3.5l9 9M12.5 3.5l-9 9" stroke="currentColor" strokeWidth="1" />,
   workspace: (
     <path d="M2.5 3.5h11v9h-11zM6.5 3.5v9" stroke="currentColor" strokeWidth="1.1" fill="none" />
   ),

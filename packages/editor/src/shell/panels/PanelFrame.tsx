@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import type { KeyboardEventHandler, ReactNode } from 'react';
 import { Icon, IconButton } from '@magpdf/ui';
 import type { IconName } from '@magpdf/ui';
 import { t } from '../../i18n';
@@ -11,11 +11,13 @@ export interface PanelFrameProps {
   readonly children: ReactNode;
   readonly toolbar?: ReactNode;
   readonly icon?: IconName;
+  readonly className?: string;
+  readonly onKeyDown?: KeyboardEventHandler<HTMLDivElement>;
 }
 
-export function PanelFrame({ children, toolbar, icon }: PanelFrameProps) {
+export function PanelFrame({ children, toolbar, icon, className, onKeyDown }: PanelFrameProps) {
   return (
-    <div className="mg-panel">
+    <div className={className ? 'mg-panel ' + className : 'mg-panel'} onKeyDown={onKeyDown}>
       {toolbar ? (
         <div className="mg-panel-toolbar">
           {icon ? <Icon name={icon} size={14} className="mg-muted" /> : null}

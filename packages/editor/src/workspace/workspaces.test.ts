@@ -53,12 +53,46 @@ describe('工作区', () => {
     }
   });
 
-  it('内置布局是版本 2，不含工具栏面板（工具栏已移到外壳顶部）', () => {
+  it('内置布局是版本 3，不含工具栏面板（工具栏已移到外壳顶部）', () => {
     for (const id of ['basic', 'freight'] as const) {
       const layout = builtinWorkspace(id, size);
-      expect(layout.version).toBe(2);
+      expect(layout.version).toBe(3);
       expect(Object.keys(layout.dockview.panels)).not.toContain('toolbar');
     }
+  });
+
+  it('货代布局右上属性组占 5/8 高度，右下组占其余高度', () => {
+    for (const height of [522, 811]) {
+      const layout = builtinWorkspace('freight', { ...size, height });
+      const leaves = leafById(layout.dockview.grid.root);
+      const top = Math.round((height * 5) / 8);
+      expect(leaves.get('right-top')?.size).toBe(top);
+      expect(leaves.get('right-bottom')?.size).toBe(height - top);
+    }
+  });
+
+  it('旧版下大上小的布局只更新右侧高度，已经上大下小的布局沿用原比例', () => {
+    const layout = builtinWorkspace('freight', { ...size, height: 811 });
+    const legacy = { ...layout, version: 2, sideWidths: { components: 270, rightDock: 310 } };
+    const leaves = leafById(legacy.dockview.grid.root);
+    const top = leaves.get('right-top')!;
+    const bottom = leaves.get('right-bottom')!;
+    top.size = 260;
+    bottom.size = 551;
+    bottom.data.activeView = 'pages';
+
+    const upgraded = parseWorkspace(JSON.stringify(legacy))!;
+    const upgradedLeaves = leafById(upgraded.dockview.grid.root);
+    expect(upgraded.version).toBe(3);
+    expect(upgraded.sideWidths).toEqual(legacy.sideWidths);
+    expect(upgradedLeaves.get('right-top')?.size).toBe(507);
+    expect(upgradedLeaves.get('right-bottom')?.size).toBe(304);
+    expect(upgradedLeaves.get('right-bottom')?.data.activeView).toBe('pages');
+    expect(parseWorkspace(serializeWorkspace(layout))).toEqual(layout);
+
+    top.size = 530;
+    bottom.size = 281;
+    expect(parseWorkspace(JSON.stringify(legacy))?.dockview).toEqual(legacy.dockview);
   });
 
   it('两个内置工作区的面板齐全；货代单证默认组件面板展开', () => {
@@ -221,7 +255,7 @@ describe('工作区', () => {
 
   it('损坏或旧版本的数据解析为 null，不抛错', () => {
     expect(parseWorkspace('not json')).toBeNull();
-    expect(parseWorkspace('{"version":3}')).toBeNull();
+    expect(parseWorkspace('{"version":4}')).toBeNull();
     // 布局版本 2 之前（含浮动工具栏的 v1）也不再接受，自动回落到内置布局
     expect(parseWorkspace('{"version":1}')).toBeNull();
     const layout = builtinWorkspace('basic', size);
