@@ -1,11 +1,15 @@
 /**
  * 识别文字（方案 6.2）：「文字 → 识别当前页文字」打开识别面板并识别第 1 页；面板列出识别出的行；
- * Ctrl+F 把光标放进查找框，命中的行记成查找高亮；「复制本页文字」把整页文字写进剪贴板。
+ * Ctrl+F 把光标放进查找框，命中的行记成查找高亮；「复制本页文字」把整页文字写进剪贴板；
+ * 「写入文字层」把识别结果写成看不见的文字层，Ctrl+S 存回文件，文件里有带 `/Role (OCRText)` 的文字层。
  * 要先有本机的 OCR 模型（`models/fetch-models.ps1`）。
  */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { copyFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { inflateSync } from 'node:zlib';
 import {
   cleanUp,
   connect,
@@ -20,7 +24,31 @@ import {
 const appBin = resolve(
   process.env.MAGPDF_DESKTOP_BIN ?? join(repo, 'target/release/magpdf-desktop.exe'),
 );
-const sample = join(repo, 'tests/corpus/synthetic/freight-bl-composite.pdf');
+// 要存回文件，先复制一份
+const work = mkdtempSync(join(tmpdir(), 'magpdf-ocr-e2e-'));
+const sample = join(work, '提单.pdf');
+copyFileSync(join(repo, 'tests/corpus/synthetic/freight-bl-composite.pdf'), sample);
+
+/** 文件里所有流的内容（压缩过的解开），拼成一个 latin1 字符串。 */
+function streamText(bytes) {
+  const text = bytes.toString('latin1');
+  const parts = [];
+  const pattern = /stream\r?\n/g;
+  let match;
+  while ((match = pattern.exec(text))) {
+    const start = match.index + match[0].length;
+    const end = text.indexOf('endstream', start);
+    if (end < 0) break;
+    const raw = bytes.subarray(start, end);
+    try {
+      parts.push(inflateSync(raw).toString('latin1'));
+    } catch {
+      parts.push(raw.toString('latin1'));
+    }
+    pattern.lastIndex = end + 'endstream'.length;
+  }
+  return parts.join('\n');
+}
 
 /** 活动文档第 `index` 页的识别状态。 */
 function ocrPage(page, index) {
@@ -114,6 +142,52 @@ try {
   );
   assert.equal(clipboard.replace(/\r\n/g, '\n').trimEnd(), texts.join('\n'));
 
+  // 写入文字层：一步修改，文档变成已修改；这一页多了一个看不见的文字层对象，识别结果不算过时
+  await panel.getByRole('button', { name: '写入文字层', exact: true }).click();
+  await waitFor(
+    '状态栏说写好了',
+    () =>
+      page.evaluate(
+        () =>
+          window.__magpdf.store.getState().statusMessage?.text ===
+          '第 1 页已写入文字层，保存后生效',
+      ),
+    10_000,
+  );
+  const layer = await waitFor(
+    '页面对象里有文字层',
+    () =>
+      page.evaluate(() => {
+        const state = window.__magpdf.store.getState();
+        const doc = state.documents[state.activeDocumentId];
+        return doc.snapshot.pages[0].objects.find((object) => object.ocrText) ?? null;
+      }),
+    10_000,
+  );
+  assert.equal(layer.name, '识别文字层');
+  assert.equal(layer.pickable, false, '文字层点不中');
+  assert.equal((await ocrPage(page, 0)).stale, false, '写文字层不让识别结果过时');
+  await panel.getByRole('button', { name: '更新文字层', exact: true }).waitFor();
+
+  // Ctrl+S 存回去：先让焦点离开面板（点一下标尺交汇处，那里没有对象）
+  const corner = await page.evaluate(() => {
+    const rect = window.__magpdf.controller().container.getBoundingClientRect();
+    return { x: rect.left + 6, y: rect.top + 6 };
+  });
+  await page.mouse.click(corner.x, corner.y);
+  await page.keyboard.press('Control+s');
+  await waitFor(
+    '状态栏写“已保存”',
+    () =>
+      page.evaluate(
+        () => window.__magpdf.store.getState().statusMessage?.text === '已保存“提单.pdf”',
+      ),
+    10_000,
+  );
+  const streams = streamText(readFileSync(sample));
+  assert.match(streams, /\/MagPDF\s*<<[^>]*\/Role\s*\(OCRText\)/, '页面内容里有文字层的标记');
+  assert.match(streams, /\b3 Tr\b/, '文字层是看不见的文字');
+
   requestWindowClose(app.pid);
   await waitFor('测试窗口退出', () => !isRunning(app.pid), 10_000);
   console.log('识别文字：通过');
@@ -121,4 +195,5 @@ try {
   await browser?.close().catch(() => undefined);
   if (isRunning(app.pid)) app.kill();
   await cleanUp(scratch);
+  rmSync(work, { recursive: true, force: true });
 }

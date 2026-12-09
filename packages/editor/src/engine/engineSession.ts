@@ -32,6 +32,7 @@ import type {
   ObjListParams,
   ObjectKind,
   ObjectSummary,
+  OcrApplyLayerParams,
   OcrPageParams,
   OcrPageResult,
   PageInfo,
@@ -122,6 +123,11 @@ interface EnginePage {
   pendingEdits: number;
   /** 有修改在途时到过一份对象列表，没有用（用了会把界面上先改的冲掉）；等修改都有了结果再取一次 */
   reloadAfterEdits: boolean;
+  /**
+   * 写 OCR 文字层那一步做完后的版本号。那一步的 `doc.changed` 不把这一页的识别结果标成可能过时：
+   * 只是叠了一层看不见的字，行框还对得上。应答和事件谁先到都不要紧。
+   */
+  ocrLayerVersion?: number;
 }
 
 /** 一份由引擎打开的文档在界面这边的记录。 */
@@ -341,6 +347,53 @@ export class EngineSession implements EditorHost {
         message: describeError(error),
       });
     }
+  }
+
+  /**
+   * 把这一页识别出的行写成 OCR 文字层（方案 6.2 第 4 步）。行框本来就是页面坐标，原样交给引擎。
+   * 和别的修改一样排进这份文档的队列，失败按修改失败提示。修改命令一条一条发，这一步做完的版本号
+   * 就是 `baseVersion + 1`，记在页上，`doc.changed` 到了按它认出这一步（见 {@link EnginePage.ocrLayerVersion}）。
+   */
+  applyOcrLayer(documentId: string, index: number): Promise<void> {
+    const document = this.documents.get(documentId);
+    const recognized = () => {
+      const state = this.store.getState().documents[documentId]?.ocr?.[index];
+      return state?.status === 'done' && state.lines.length > 0 ? state : null;
+    };
+    if (!document?.pages[index] || !recognized()) return Promise.resolve();
+    return new Promise((resolve) => {
+      this.enqueue(document, [], async () => {
+        try {
+          // 排队期间可能重新识别过：按发出去时的结果写
+          const state = recognized();
+          const page = document.pages[index];
+          if (!state || !page) return;
+          await this.command(document, METHOD.OCR_APPLY_LAYER, (docId, baseVersion) => {
+            page.ocrLayerVersion = baseVersion + 1;
+            const params: OcrApplyLayerParams = {
+              docId,
+              baseVersion,
+              pageId: page.pageId,
+              language: state.language,
+              lines: state.lines.map(({ text, quad: [a, b, c, d] }) => ({
+                text,
+                quad: [
+                  [a.x, a.y],
+                  [b.x, b.y],
+                  [c.x, c.y],
+                  [d.x, d.y],
+                ],
+              })),
+            };
+            return params;
+          });
+          if (this.documents.get(documentId) !== document) return;
+          this.store.getState().setStatusMessage(format(t.ocr.layerWritten, { n: index + 1 }));
+        } finally {
+          resolve();
+        }
+      });
+    });
   }
 
   private storeAsTemplate(
@@ -1115,7 +1168,10 @@ export class EngineSession implements EditorHost {
       const page = document.pages[index];
       if (page && (page.loaded || page.loading !== 0)) void this.loadPage(document, index);
     }
-    this.store.getState().markOcrStale(document.id, [...repainted.keys()]);
+    const stale = [...repainted.keys()].filter(
+      (index) => document.pages[index]?.ocrLayerVersion !== change.version,
+    );
+    this.store.getState().markOcrStale(document.id, stale);
     this.refreshHistory(document);
   }
 
@@ -1240,9 +1296,10 @@ function toPageObject(page: number, summary: ObjectSummary, display: Matrix): Pa
   return {
     id: objectId(page, summary.id),
     type,
-    name:
-      summary.image?.name ||
-      (kind ? componentTitle(kind, comp!.params) : `${t.objectTypes[type]} ${summary.id}`),
+    name: summary.ocrText
+      ? t.ocr.layerName
+      : summary.image?.name ||
+        (kind ? componentTitle(kind, comp!.params) : `${t.objectTypes[type]} ${summary.id}`),
     bbox: summary.bbox
       ? userBoxToPageRect(display, summary.bbox)
       : { x: 0, y: 0, width: 0, height: 0 },
@@ -1251,6 +1308,7 @@ function toPageObject(page: number, summary: ObjectSummary, display: Matrix): Pa
     ...(kind && comp ? { component: { kind, values: { ...comp.params } } } : {}),
     ...(summary.image ? { image: summary.image } : {}),
     ...(summary.added ? { added: true } : {}),
+    ...(summary.ocrText ? { ocrText: true } : {}),
   };
 }
 

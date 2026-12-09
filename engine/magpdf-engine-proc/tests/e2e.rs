@@ -1979,6 +1979,24 @@ async fn a_page_is_recognized_in_the_background_while_other_requests_go_on() {
         "字号 28 pt 的一行：{line}"
     );
 
+    // 识别结果原样交回去写成文字层
+    let layer_lines: Vec<Value> = lines
+        .iter()
+        .map(|line| json!({ "text": line["text"], "quad": line["quad"] }))
+        .collect();
+    let (version, _) = engine
+        .edit(
+            method::OCR_APPLY_LAYER,
+            json!({
+                "docId": doc_id, "baseVersion": 1, "pageId": 0, "language": "english",
+                "lines": layer_lines,
+            }),
+        )
+        .await;
+    assert_eq!(version, 2);
+    let objects = engine.objects(doc_id).await;
+    assert_eq!(objects.last().unwrap()["ocrText"], true, "{objects:?}");
+
     let missing = engine
         .call_err(
             method::OCR_PAGE,
@@ -1990,6 +2008,111 @@ async fn a_page_is_recognized_in_the_background_while_other_requests_go_on() {
         ErrorCode::InvalidArgument.code(),
         "{missing}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// OCR 文字层（方案 6.2 第 4 步）：`ocr.applyLayer` 是一步修改，写出来的对象标成 `ocrText`、点不中；
+/// 同一页再写一次是换掉；存盘再打开还认得出来。不用模型，行是直接给的。
+#[tokio::test]
+async fn an_ocr_text_layer_is_written_replaced_and_kept_across_save() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let dir = std::env::temp_dir().join(format!("magpdf-ocr-layer-{}", engine.session));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("扫描件.pdf");
+    engine
+        .call(
+            method::DOC_CREATE_BLANK,
+            json!({ "path": path, "width": 595.0, "height": 842.0 }),
+        )
+        .await;
+    let opened = engine.call(method::DOC_OPEN, json!({ "path": path })).await;
+    let doc_id = opened["docId"].as_u64().unwrap();
+    let line = |text: &str, top: f32| json!({ "text": text, "quad": [[60, top], [300, top], [300, top + 24.0], [60, top + 24.0]] });
+
+    let (version, changed) = engine
+        .edit(
+            method::OCR_APPLY_LAYER,
+            json!({
+                "docId": doc_id, "baseVersion": 0, "pageId": 0, "language": "english",
+                "lines": [line("BILL OF LADING", 100.0), line("SHIPPER", 140.0)],
+            }),
+        )
+        .await;
+    assert_eq!(version, 1);
+    assert_eq!(changed["changes"][0]["pageId"], 0, "{changed}");
+    let objects = engine.objects(doc_id).await;
+    assert_eq!(objects.len(), 1, "{objects:?}");
+    let layer = &objects[0];
+    assert_eq!(
+        (&layer["ocrText"], &layer["pickable"], &layer["kind"]),
+        (&json!(true), &json!(false), &json!("form")),
+        "{layer}"
+    );
+
+    let (version, _) = engine
+        .edit(
+            method::OCR_APPLY_LAYER,
+            json!({
+                "docId": doc_id, "baseVersion": 1, "pageId": 0, "language": "mixed",
+                "lines": [line("PACKING LIST", 100.0)],
+            }),
+        )
+        .await;
+    assert_eq!(version, 2);
+    let again = engine.objects(doc_id).await;
+    assert_eq!(again.len(), 1, "换掉，不是再加一层：{again:?}");
+    assert_eq!(again[0]["id"], layer["id"]);
+
+    let empty = engine
+        .call_err(
+            method::OCR_APPLY_LAYER,
+            json!({
+                "docId": doc_id, "baseVersion": 2, "pageId": 0, "language": "mixed",
+                "lines": [line("  ", 100.0)],
+            }),
+        )
+        .await;
+    assert_eq!(empty["code"], ErrorCode::InvalidArgument.code(), "{empty}");
+    let missing = engine
+        .call_err(
+            method::OCR_APPLY_LAYER,
+            json!({
+                "docId": doc_id, "baseVersion": 2, "pageId": 3, "language": "mixed",
+                "lines": [line("X", 100.0)],
+            }),
+        )
+        .await;
+    assert_eq!(
+        missing["code"],
+        ErrorCode::InvalidArgument.code(),
+        "{missing}"
+    );
+    let stale = engine
+        .call_err(
+            method::OCR_APPLY_LAYER,
+            json!({
+                "docId": doc_id, "baseVersion": 1, "pageId": 0, "language": "mixed",
+                "lines": [line("X", 100.0)],
+            }),
+        )
+        .await;
+    assert_eq!(stale["code"], ErrorCode::VersionConflict.code(), "{stale}");
+
+    let saved_as = dir.join("可搜索.pdf");
+    engine
+        .call(
+            method::DOC_SAVE,
+            json!({ "docId": doc_id, "path": saved_as }),
+        )
+        .await;
+    engine.event(event::DOC_SAVED).await;
+    let reopened = engine
+        .call(method::DOC_OPEN, json!({ "path": saved_as }))
+        .await;
+    let kept = engine.objects(reopened["docId"].as_u64().unwrap()).await;
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0]["ocrText"], true, "{kept:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

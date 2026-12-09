@@ -610,6 +610,11 @@ fn try_tier3(
     replace_with_face(doc, page, idx, &obj, &face, new_text)
 }
 
+/// 系统字体（和内置字体）里有没有一份能覆盖 `text`、又允许嵌入的（测试按机器上有没有中文字体决定试不试）。
+pub fn has_covering_font(lib: &FontLibrary, family: Family, text: &str) -> bool {
+    covering_match(lib, family, 400, false, text).is_some()
+}
+
 pub(crate) fn covering_match<'a>(
     lib: &'a FontLibrary,
     family: Family,

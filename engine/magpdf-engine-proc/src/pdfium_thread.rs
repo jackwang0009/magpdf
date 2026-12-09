@@ -20,6 +20,7 @@ use magpdf_engine::edit::{
     TextOutcome, ZOrder,
 };
 use magpdf_engine::image_component::{ImageAsset, ImageKind};
+use magpdf_engine::ocr_layer::OcrLayer;
 use magpdf_engine::save::{SaveError, write_replacing};
 use magpdf_ipc::messages::{CheckboxParams, ComponentParams, DocInfo, TemplatePreview};
 use pdfium_sys::{
@@ -101,6 +102,11 @@ pub enum EditOp {
         kind: ImageKind,
         image: ImageAsset,
         at: (f32, f32),
+    },
+    /// 写这一页的 OCR 文字层（已经有了就换掉）。
+    OcrLayer {
+        page_id: u32,
+        layer: OcrLayer,
     },
     /// 改组件参数。没给的参数沿用现在的值。
     UpdateComponent {
@@ -1259,6 +1265,12 @@ impl PdfiumState {
                     return Err(EngineError::NoPage { doc_id, page_id });
                 }
                 session.place_image(page_id as usize, kind, image, at)?.1
+            }
+            EditOp::OcrLayer { page_id, layer } => {
+                if page_id as usize >= session.page_count() {
+                    return Err(EngineError::NoPage { doc_id, page_id });
+                }
+                session.set_ocr_layer(page_id as usize, &layer)?.1
             }
             EditOp::UpdateComponent { id, params } => {
                 let mut spec = session.component(id)?;

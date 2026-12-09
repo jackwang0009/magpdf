@@ -1539,6 +1539,15 @@ button.mg-history-step:not(:disabled):hover {
 .mg-ocr-button:disabled {
   opacity: 0.5;
 }
+/* 写入文字层：按钮和说明在一起，和上面的复制按钮隔开一点 */
+.mg-ocr-layer {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--mg-line);
+}
 .mg-ocr-primary:not(:disabled) {
   border-color: var(--mg-accent);
   background: var(--mg-accent);

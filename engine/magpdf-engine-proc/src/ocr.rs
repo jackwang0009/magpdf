@@ -8,6 +8,17 @@ use magpdf_scan::ocr::models::{Manifest, ModelSelection, find_models_dir};
 use magpdf_scan::{ImageView, OcrEngine};
 use pdfium_sys::Bitmap;
 
+/// 写进 OCR 文字层 `/Engine` 的名字（《文件私有数据格式规范》4.4）。
+pub const ENGINE_NAME: &str = "PP-OCRv5_mobile";
+
+/// 识别语言写进 OCR 文字层 `/Lang` 的值：多语言模型记 `ch`，英文专用模型记 `en`。
+pub fn layer_language(language: OcrLanguage) -> &'static str {
+    match language {
+        OcrLanguage::Mixed => "ch",
+        OcrLanguage::English => "en",
+    }
+}
+
 /// 取位图时的页面显示尺寸和文档版本。
 pub struct OcrBitmap {
     pub pixels: Bitmap,

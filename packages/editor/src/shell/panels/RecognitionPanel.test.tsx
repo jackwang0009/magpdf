@@ -181,6 +181,77 @@ describe('识别面板', () => {
     );
   });
 
+  it('写入文字层：交给宿主，写完之前不能再点；这一页已有文字层时改成更新', async () => {
+    act(() =>
+      editorStore.getState().setOcrPage(ID, 0, {
+        status: 'done',
+        language: 'mixed',
+        lines: [line('INVOICE')],
+        elapsedMs: 10,
+        stale: false,
+      }),
+    );
+    const written: unknown[][] = [];
+    let finish: () => void = () => undefined;
+    const view = render({
+      ...host([]),
+      applyOcrLayer: (...args) => {
+        written.push(args);
+        return new Promise<void>((resolve) => (finish = resolve));
+      },
+    });
+    expect(view.querySelector('.mg-ocr-layer .mg-ocr-hint')?.textContent).toBe(t.ocr.layerHint);
+    act(() => button(view, t.ocr.writeLayer).click());
+    expect(written).toEqual([[ID, 0]]);
+    expect(button(view, t.ocr.writingLayer).disabled).toBe(true);
+    await act(async () => {
+      finish();
+      await Promise.resolve();
+    });
+
+    const snapshot = editorStore.getState().documents[ID]!.snapshot;
+    act(() =>
+      editorStore.getState().updateSnapshot(ID, {
+        ...snapshot,
+        pages: snapshot.pages.map((page) =>
+          page.index === 0
+            ? {
+                ...page,
+                objects: [
+                  {
+                    id: 'p0:1',
+                    type: 'form',
+                    name: t.ocr.layerName,
+                    bbox: { x: 10, y: 10, width: 80, height: 14 },
+                    pickable: false,
+                    ocrText: true,
+                  },
+                ],
+              }
+            : page,
+        ),
+      }),
+    );
+    expect(button(view, t.ocr.updateLayer).disabled).toBe(false);
+    expect(view.querySelector('.mg-ocr-layer .mg-ocr-hint')?.textContent).toBe(t.ocr.layerPresent);
+  });
+
+  it('宿主不能写文字层、或者还没有识别出文字时，没有写入按钮', () => {
+    act(() =>
+      editorStore.getState().setOcrPage(ID, 0, {
+        status: 'done',
+        language: 'mixed',
+        lines: [line('INVOICE')],
+        elapsedMs: 10,
+        stale: false,
+      }),
+    );
+    const view = render(host([]));
+    expect(view.querySelector('.mg-ocr-layer')).toBeNull();
+    act(() => editorStore.getState().setOcrPage(ID, 0, null));
+    expect(view.querySelector('.mg-ocr-layer')).toBeNull();
+  });
+
   it('有页在识别时按钮不能点', () => {
     act(() => editorStore.getState().setOcrPage(ID, 1, { status: 'running', language: 'mixed' }));
     const view = render(host([]));

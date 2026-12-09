@@ -1,5 +1,11 @@
 import { ERROR_CODE, EVENT, METHOD } from '@magpdf/protocol';
-import type { DocChanged, OcrPageParams, OcrPageResult } from '@magpdf/protocol';
+import type {
+  DocChanged,
+  EditResult,
+  OcrApplyLayerParams,
+  OcrPageParams,
+  OcrPageResult,
+} from '@magpdf/protocol';
 import { describe, expect, it } from 'vitest';
 import { createEditorStore } from '../store/editorStore';
 import { EngineSession } from './engineSession';
@@ -10,8 +16,11 @@ async function flush(): Promise<void> {
   for (let i = 0; i < 6; i++) await new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-/** 接进一份两页的文档；`ocr.page` 按 `answer` 应答。 */
-async function attached(answer: (params: OcrPageParams) => OcrPageResult) {
+/** 接进一份两页的文档；`ocr.page` 按 `answer` 应答，`ocr.applyLayer` 按 `layer` 应答。 */
+async function attached(
+  answer: (params: OcrPageParams) => OcrPageResult,
+  layer?: (params: OcrApplyLayerParams) => EditResult,
+) {
   const engine = new FakeEngine();
   const store = createEditorStore();
   const page = (pageId: number) => ({
@@ -25,7 +34,11 @@ async function attached(answer: (params: OcrPageParams) => OcrPageResult) {
   const info = engine.open('扫描件.pdf', [page(20), page(21)]);
   const handle = engine.transport.handle;
   engine.transport.handle = (method, params) =>
-    method === METHOD.OCR_PAGE ? answer(params as OcrPageParams) : handle(method, params);
+    method === METHOD.OCR_PAGE
+      ? answer(params as OcrPageParams)
+      : method === METHOD.OCR_APPLY_LAYER && layer
+        ? layer(params as OcrApplyLayerParams)
+        : handle(method, params);
   const session = new EngineSession({
     transport: engine.transport,
     store,
@@ -139,6 +152,84 @@ describe('EngineSession：识别文字', () => {
     changed(20, 3);
     await flush();
     expect(ocr()[0]).toMatchObject({ status: 'done', stale: true });
+  });
+
+  it.each([
+    ['事件先到', true],
+    ['应答先到', false],
+  ])(
+    '写文字层：带上识别出的行发 ocr.applyLayer；这一步不让识别结果过时，之后再改才算（%s）',
+    async (_, eventFirst) => {
+      const { engine, store, session, ocr } = await attached(
+        (params) => result(params),
+        (params) => {
+          const version = params.baseVersion + 1;
+          const event: DocChanged = {
+            docId: params.docId,
+            version,
+            changes: [{ pageId: params.pageId, added: [9], removed: [], modified: [] }],
+            pagesChanged: false,
+          };
+          if (eventFirst) engine.transport.emit(EVENT.DOC_CHANGED, event);
+          else setTimeout(() => engine.transport.emit(EVENT.DOC_CHANGED, event), 0);
+          return { version };
+        },
+      );
+      await session.recognizePage('engine-1', 1, 'english');
+      await session.applyOcrLayer('engine-1', 1);
+      await flush();
+      expect(engine.transport.sent(METHOD.OCR_APPLY_LAYER)).toEqual([
+        {
+          docId: 1,
+          baseVersion: 0,
+          pageId: 21,
+          language: 'english',
+          lines: [
+            {
+              text: 'B/L NO. MAG123',
+              quad: [
+                [10, 20],
+                [110, 20],
+                [110, 34],
+                [10, 34],
+              ],
+            },
+            {
+              text: '收货人',
+              quad: [
+                [10, 40],
+                [60, 40],
+                [60, 52],
+                [10, 52],
+              ],
+            },
+          ],
+        },
+      ]);
+      expect(ocr()[1]).toMatchObject({ status: 'done', stale: false });
+      expect(store.getState().statusMessage?.text).toBe('第 2 页已写入文字层，保存后生效');
+      expect(store.getState().documents['engine-1']!.snapshot.dirty).toBe(true);
+
+      engine.transport.emit(EVENT.DOC_CHANGED, {
+        docId: 1,
+        version: 2,
+        changes: [{ pageId: 21, added: [], removed: [], modified: [] }],
+        pagesChanged: false,
+      } satisfies DocChanged);
+      await flush();
+      expect(ocr()[1]).toMatchObject({ status: 'done', stale: true });
+    },
+  );
+
+  it('还没有识别出文字的页不写文字层', async () => {
+    const { engine, session } = await attached(
+      (params) => ({ ...result(params), lines: [] }),
+      () => ({ version: 1 }),
+    );
+    await session.applyOcrLayer('engine-1', 0);
+    await session.recognizePage('engine-1', 0, 'mixed');
+    await session.applyOcrLayer('engine-1', 0);
+    expect(engine.transport.sent(METHOD.OCR_APPLY_LAYER)).toEqual([]);
   });
 
   it('文档在识别期间关掉了：结果丢掉', async () => {

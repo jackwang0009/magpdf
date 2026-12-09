@@ -104,6 +104,8 @@ export interface PageObject {
    * 本次打开以后新加的对象（置入的组件）。只能叠加内容的页上，原有的对象不能改，新加的可以（方案 2.3）。
    */
   readonly added?: boolean;
+  /** MagPDF 写的 OCR 文字层（看不见的文字，方案 6.2 第 4 步）。 */
+  readonly ocrText?: boolean;
 }
 
 export interface PageSnapshot {

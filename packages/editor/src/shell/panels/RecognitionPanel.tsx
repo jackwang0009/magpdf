@@ -32,6 +32,8 @@ export function RecognitionPanel() {
   );
   const findInput = useRef<HTMLSpanElement>(null);
   const [query, setQuery] = useState(doc?.ocrHighlight?.query ?? '');
+  // 正在写文字层的页（`文档 id:页序号`），写完之前按钮不让再点
+  const [writing, setWriting] = useState<string | null>(null);
 
   // 换了文档：查找框换成那份文档的查找词
   const documentId = doc?.snapshot.id ?? null;
@@ -62,8 +64,11 @@ export function RecognitionPanel() {
   }
   const id = doc.snapshot.id;
   const canRecognize = Boolean(host?.recognizePage && host.documentEditor(id));
+  const canWriteLayer = Boolean(host?.applyOcrLayer && host.documentEditor(id));
   const page = doc.currentPage;
   const state = doc.ocr?.[page];
+  const hasLayer = doc.snapshot.pages[page]?.objects.some((object) => object.ocrText) ?? false;
+  const writingKey = `${id}:${page}`;
   const focus = doc.ocrHighlight?.focus ?? null;
   const focusAt = matches.findIndex((ref) => sameLineRef(ref, focus));
 
@@ -96,6 +101,12 @@ export function RecognitionPanel() {
   const recognize = () => {
     if (!host?.recognizePage) return;
     void host.recognizePage(id, page, language);
+  };
+
+  const writeLayer = () => {
+    if (!host?.applyOcrLayer) return;
+    setWriting(writingKey);
+    void host.applyOcrLayer(id, page).finally(() => setWriting(null));
   };
 
   const copy = (lines: readonly OcrLine[]) => {
@@ -245,6 +256,23 @@ export function RecognitionPanel() {
           <button type="button" className="mg-ocr-button" onClick={() => copy(lines)}>
             {t.ocr.copyPage}
           </button>
+          {canWriteLayer ? (
+            <div className="mg-ocr-layer">
+              <button
+                type="button"
+                className="mg-ocr-button"
+                disabled={writing !== null}
+                onClick={writeLayer}
+              >
+                {writing === writingKey
+                  ? t.ocr.writingLayer
+                  : hasLayer
+                    ? t.ocr.updateLayer
+                    : t.ocr.writeLayer}
+              </button>
+              <p className="mg-ocr-hint">{hasLayer ? t.ocr.layerPresent : t.ocr.layerHint}</p>
+            </div>
+          ) : null}
         </>
       ) : null}
       <p className="mg-ocr-hint">{t.ocr.hint}</p>

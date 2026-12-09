@@ -28,6 +28,7 @@ use pdfium_sys::{
 use crate::compare::{Thresholds, compare};
 use crate::component::{BuildError, ComponentKind, ComponentProblem, ComponentSpec};
 use crate::image_component::{ImageAsset, ImageInfo, ImageKind, check_opacity};
+use crate::ocr_layer::{self, LayerError, OcrLayer, is_ocr_layer};
 
 /// 对象在一次会话内的稳定编号（《接口协议》5.1）。只在会话内有效，不写进文件。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -58,6 +59,8 @@ pub struct ObjectSummary {
     pub image: Option<ImageInfo>,
     /// 本次会话里新加的：只能叠加内容的页上也能改它。
     pub added: bool,
+    /// MagPDF 写的 OCR 文字层（[`crate::ocr_layer`]）。看不见，点选、框选都跳过它。
+    pub ocr_text: bool,
 }
 
 /// 一页上的变化。
@@ -120,6 +123,9 @@ pub enum EditError {
         .page + 1
     )]
     ReorderAcrossStreams { page: usize },
+    /// OCR 文字层写不成，内容是给用户看的说明。
+    #[error("{0}")]
+    OcrLayer(String),
 }
 
 pub use magpdf_text::retext::ObjectText;
@@ -157,6 +163,15 @@ fn text_problem(error: &magpdf_text::EditError) -> String {
 }
 
 pub type Result<T> = std::result::Result<T, EditError>;
+
+impl From<LayerError> for EditError {
+    fn from(error: LayerError) -> Self {
+        match error {
+            LayerError::Pdfium(error) => Self::Pdfium(error),
+            LayerError::Invalid(message) => Self::OcrLayer(message),
+        }
+    }
+}
 
 impl From<BuildError> for EditError {
     fn from(error: BuildError) -> Self {
@@ -979,16 +994,19 @@ impl<'lib> Session<'lib> {
         })
     }
 
-    fn place_object(
+    fn place_object<E: Into<EditError>>(
         &mut self,
         page: usize,
         label: String,
-        build: impl FnOnce(&Page<'_>) -> std::result::Result<DetachedObject, BuildError>,
+        build: impl FnOnce(&Page<'_>) -> std::result::Result<DetachedObject, E>,
     ) -> Result<(ObjectId, Change)> {
         self.doc.release_pages(KEPT_PAGES);
         let (count, object) = {
             let page_obj = self.doc.keep_page(page)?;
-            (page_obj.object_count(), build(&page_obj)?)
+            (
+                page_obj.object_count(),
+                build(&page_obj).map_err(Into::into)?,
+            )
         };
         let _ = page_ids(&mut self.ids, &mut self.next_id, page, count);
         self.next_id += 1;
@@ -1002,6 +1020,49 @@ impl<'lib> Session<'lib> {
         self.apply(&mut atom, true, &mut log)?;
         self.created.insert(id);
         self.record(label, vec![atom]);
+        Ok((id, log.finish(self.version)))
+    }
+
+    /// 把识别结果写成这一页的 OCR 文字层（方案 6.2 第 4 步）。这一页已经有 MagPDF 写的文字层时换掉它
+    /// （规范 4.4：重新识别只替换 `/Role (OCRText)` 的层），没有就加在最上面。是一步可以撤销的修改。
+    /// 只能叠加内容的页上也能加；换掉打开时就有的文字层要改原有内容，那样的页不行。
+    /// 返回文字层的对象编号。
+    pub fn set_ocr_layer(&mut self, page: usize, layer: &OcrLayer) -> Result<(ObjectId, Change)> {
+        if !layer.has_text() {
+            return Err(EditError::OcrLayer("这一页没有识别出文字".to_owned()));
+        }
+        self.doc.release_pages(KEPT_PAGES);
+        let geometry = self.doc.page_geometry(page)?;
+        let existing = {
+            let page_obj = self.doc.keep_page(page)?;
+            let count = page_obj.object_count();
+            let ids = page_ids(&mut self.ids, &mut self.next_id, page, count);
+            (0..count)
+                .rev()
+                .find(|&z| page_obj.object(z).is_some_and(|o| is_ocr_layer(&o)))
+                .and_then(|z| ids.get(z).copied())
+        };
+        let Some(id) = existing else {
+            return self.place_object(page, "加入识别文字层".to_owned(), |page_obj| {
+                ocr_layer::build(page_obj, geometry, layer)
+            });
+        };
+        if !self.created.contains(&id)
+            && let Some(reason) = self.check_fidelity(page)?
+        {
+            return Err(EditError::PageNotEditable { page, reason });
+        }
+        let replacement = {
+            let page_obj = self.doc.keep_page(page)?;
+            ocr_layer::build(&page_obj, geometry, layer)?
+        };
+        let mut atom = Atom::Replace {
+            id,
+            spare: Some(replacement),
+        };
+        let mut log = ChangeLog::default();
+        self.apply(&mut atom, true, &mut log)?;
+        self.record("更新识别文字层".to_owned(), vec![atom]);
         Ok((id, log.finish(self.version)))
     }
 
@@ -1747,16 +1808,18 @@ fn summary(
     added: bool,
 ) -> ObjectSummary {
     let bounds = object.bounds();
+    let ocr_text = is_ocr_layer(object);
     ObjectSummary {
         id,
         page,
         z,
         kind: object.kind(),
         bounds,
-        pickable: !skipped_when_picking(object, bounds, page_box),
+        pickable: !ocr_text && !skipped_when_picking(object, bounds, page_box),
         component: ComponentSpec::read(object),
         image: ImageInfo::read(object),
         added,
+        ocr_text,
     }
 }
 
@@ -3799,5 +3862,206 @@ mod tests {
         }
         assert_eq!(outside, 0, "组件以外的地方画面不变");
         assert!(inside > 100, "组件画上去了：{inside} 个像素");
+    }
+
+    fn ocr_line(text: &str, quad: [(f32, f32); 4]) -> crate::ocr_layer::OcrLayerLine {
+        crate::ocr_layer::OcrLayerLine {
+            text: text.to_owned(),
+            quad,
+        }
+    }
+
+    fn ocr_layer(
+        lang: &str,
+        lines: Vec<crate::ocr_layer::OcrLayerLine>,
+    ) -> crate::ocr_layer::OcrLayer {
+        crate::ocr_layer::OcrLayer {
+            engine: "PP-OCRv5_mobile".to_owned(),
+            lang: lang.to_owned(),
+            lines,
+        }
+    }
+
+    fn page_text(page: &pdfium_sys::Page<'_>) -> String {
+        let chars = page.text().unwrap();
+        (0..chars.char_count())
+            .filter_map(|i| chars.unicode(i).and_then(char::from_u32))
+            .filter(|c| !c.is_whitespace())
+            .collect()
+    }
+
+    /// OCR 文字层（方案 6.2 第 4 步）：看不见、点不中，画面一点不变；存盘再打开，文字取得出来，
+    /// 每个字落在识别框里；带着规范 4.4 的标记。再写一次是换掉而不是再加一层，可以撤销。
+    #[test]
+    fn ocr_layer_is_invisible_text_that_survives_save_and_is_replaced_not_stacked() {
+        use crate::ocr_layer::{MARK, ROLE};
+        use magpdf_text::fontmatch::{Family, FontLibrary};
+
+        with_session(|session| {
+            let render = |session: &Session<'_>| {
+                let page = session.doc.keep_page(0).unwrap();
+                page.render(pdfium_sys::RenderOptions::default())
+                    .unwrap()
+                    .bgra()
+                    .to_vec()
+            };
+            let before = render(session);
+            // 机器上有中文字体时连中文一起试（GitHub 的 Windows 机器上没有）。
+            let chinese =
+                magpdf_text::edit::has_covering_font(FontLibrary::shared(), Family::Sans, "提单号");
+            let second = if chinese {
+                "提单号 BL-0042"
+            } else {
+                "SHIPPER"
+            };
+            let layer = ocr_layer(
+                "ch",
+                vec![
+                    ocr_line(
+                        "INVOICE 20261209",
+                        [(20.0, 10.0), (180.0, 10.0), (180.0, 30.0), (20.0, 30.0)],
+                    ),
+                    ocr_line(
+                        second,
+                        [(20.0, 50.0), (150.0, 50.0), (150.0, 70.0), (20.0, 70.0)],
+                    ),
+                    ocr_line("   ", [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]),
+                ],
+            );
+            let (id, change) = session.set_ocr_layer(0, &layer).unwrap();
+            assert_eq!(change.pages.len(), 1);
+            let objects = session.objects(0).unwrap();
+            assert_eq!(objects.len(), 2);
+            let summary = &objects[1];
+            assert_eq!(summary.id, id);
+            assert!(summary.ocr_text && !summary.pickable);
+            assert_eq!(summary.kind, pdfium_sys::ObjectKind::Form);
+            assert_eq!(render(session), before, "文字层看不见");
+            assert!(
+                session
+                    .hit_test(0, 100.0, 80.0, HitMode::Top)
+                    .unwrap()
+                    .is_empty(),
+                "点在文字层上什么也选不中"
+            );
+
+            let saved = session.save_full().unwrap();
+            let reopened =
+                pdfium_sys::Document::load_bytes(session.lib, saved.bytes.to_vec(), None).unwrap();
+            let page = reopened.page(0).unwrap();
+            let expected = format!("INVOICE20261209{}", second.replace(' ', ""));
+            assert_eq!(page_text(&page), expected);
+            // 识别框在用户空间是 x 20–180、y 70–90：基线抬高框高的 0.2，拉伸到和框一样宽，字形都在框里。
+            let chars = page.text().unwrap();
+            let (x, y) = chars.char_origin(0).unwrap();
+            assert!(
+                (x - 20.0).abs() < 0.1 && (y - 74.0).abs() < 0.1,
+                "起点 ({x}, {y})"
+            );
+            // 第 7 个是空格：16 个字符，最后一个是 15 号。
+            let last = chars.loose_char_box(15).unwrap();
+            assert!(
+                (last.right - 180.0).abs() < 0.5,
+                "拉伸到识别框的右边：{last:?}"
+            );
+            for i in (0..16).filter(|&i| i != 7) {
+                let glyph = chars.char_box(i).unwrap();
+                assert!(
+                    glyph.left >= 19.9
+                        && glyph.right <= 180.1
+                        && glyph.bottom >= 69.9
+                        && glyph.top <= 90.1,
+                    "第 {i} 个字在识别框里：{glyph:?}"
+                );
+            }
+            let object = page.object(1).unwrap();
+            assert_eq!(object.mark_string(MARK, "Role").as_deref(), Some(ROLE));
+            assert_eq!(object.mark_string(MARK, "Lang").as_deref(), Some("ch"));
+            assert_eq!(
+                object.mark_string(MARK, "Engine").as_deref(),
+                Some("PP-OCRv5_mobile")
+            );
+
+            let again = ocr_layer(
+                "en",
+                vec![ocr_line(
+                    "PACKING LIST",
+                    [(20.0, 10.0), (120.0, 10.0), (120.0, 30.0), (20.0, 30.0)],
+                )],
+            );
+            let (same, _) = session.set_ocr_layer(0, &again).unwrap();
+            assert_eq!(same, id, "换掉原来的文字层");
+            assert_eq!(session.objects(0).unwrap().len(), 2);
+            let labels: Vec<String> = session
+                .history()
+                .entries
+                .iter()
+                .map(|entry| entry.label.clone())
+                .collect();
+            assert_eq!(labels, ["加入识别文字层", "更新识别文字层"]);
+            assert_eq!(page_text(&session.doc.keep_page(0).unwrap()), "PACKINGLIST");
+            session.undo().unwrap();
+            assert_eq!(page_text(&session.doc.keep_page(0).unwrap()), expected);
+            session.undo().unwrap();
+            assert_eq!(page_text(&session.doc.keep_page(0).unwrap()), "");
+            assert_eq!(session.objects(0).unwrap().len(), 1);
+
+            assert!(matches!(
+                session.set_ocr_layer(
+                    0,
+                    &ocr_layer("ch", vec![ocr_line(" ", layer.lines[0].quad)])
+                ),
+                Err(EditError::OcrLayer(_))
+            ));
+        });
+    }
+
+    /// 转了 90° 的页：识别框是显示坐标，文字层要按页面的旋转换回用户空间，字沿着显示出来的方向排。
+    #[test]
+    fn ocr_layer_follows_page_rotation() {
+        let _guard = crate::pdfium_lock::lock();
+        let lib = Library::init().expect("PDFium");
+        let pdf = build_minimal_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Rotate 90 /Contents 4 0 R >>"
+                .to_vec(),
+            b"<< /Length 0 >>\nstream\n\nendstream".to_vec(),
+        ]);
+        let doc = pdfium_sys::Document::load_bytes(&lib, pdf, None).unwrap();
+        let mut session = Session::from_document(&lib, doc);
+        // 显示出来是 100 × 200：显示坐标 (x, y) 对应用户空间 (y, x)。
+        let layer = ocr_layer(
+            "en",
+            vec![ocr_line(
+                "ROTATED",
+                [(10.0, 20.0), (90.0, 20.0), (90.0, 40.0), (10.0, 40.0)],
+            )],
+        );
+        session.set_ocr_layer(0, &layer).unwrap();
+        let page = session.doc.keep_page(0).unwrap();
+        assert_eq!(page_text(&page), "ROTATED");
+        let chars = page.text().unwrap();
+        // 基线在识别框底边（用户空间 x = 40）往上 0.2 个框高，从显示坐标的左边（y = 10）排到右边（y = 90）。
+        let (x, y) = chars.char_origin(0).unwrap();
+        assert!(
+            (x - 36.0).abs() < 0.1 && (y - 10.0).abs() < 0.1,
+            "起点 ({x}, {y})"
+        );
+        let last = chars.loose_char_box(6).unwrap();
+        assert!(
+            (last.top - 90.0).abs() < 0.5,
+            "拉伸到识别框的右边：{last:?}"
+        );
+        for i in 0..7 {
+            let glyph = chars.char_box(i).unwrap();
+            assert!(
+                glyph.left >= 19.9
+                    && glyph.right <= 40.1
+                    && glyph.bottom >= 9.9
+                    && glyph.top <= 90.1,
+                "第 {i} 个字在识别框里：{glyph:?}"
+            );
+        }
     }
 }

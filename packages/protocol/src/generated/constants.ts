@@ -31,6 +31,7 @@ export const METHOD = {
   COMP_UPDATE: 'comp.update',
   FIDELITY_CHECK: 'fidelity.check',
   OCR_PAGE: 'ocr.page',
+  OCR_APPLY_LAYER: 'ocr.applyLayer',
   RENDER_TILES: 'render.tiles',
   RENDER_CANCEL: 'render.cancel',
   TILE_FETCH: 'tile.fetch',

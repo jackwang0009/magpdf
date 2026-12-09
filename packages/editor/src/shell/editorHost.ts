@@ -31,6 +31,12 @@ export interface EditorHost {
    * 返回的 Promise 不会拒绝。不是宿主打开的文档什么也不做。宿主没有这一项时识别面板只显示说明。
    */
   recognizePage?(documentId: string, page: number, language: OcrLanguage): Promise<void>;
+  /**
+   * 把这一页识别出的文字写成看不见的文字层（方案 6.2 第 4 步），保存之后用其他软件打开也能搜索、复制。
+   * 这一页已经有 MagPDF 写的文字层时换掉它。是一步可以撤销的修改；失败按修改失败提示用户。
+   * 这一页还没有识别完时什么也不做。返回的 Promise 在这一步做完（或失败）时完成，不会拒绝。
+   */
+  applyOcrLayer?(documentId: string, page: number): Promise<void>;
   /** 用户要关掉整个程序（点了窗口的关闭按钮、Alt+F4）。外壳问过要不要保存再调 {@link exit}。返回取消订阅的函数。 */
   onExitRequest?(listener: () => void): () => void;
   /** 关掉程序（外壳已经问过要不要保存）。 */

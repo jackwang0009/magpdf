@@ -38,4 +38,8 @@ added: boolean,
  * 对象是组件时的类型和参数。《接口协议》5.3 的 `comp` 是 `{type, summary, hashOk, checks}`，
  * 原型只给类型和参数（见第 12 节）。
  */
-comp?: ComponentInfo | null, image?: ImageInfo, };
+comp?: ComponentInfo | null, image?: ImageInfo, 
+/**
+ * MagPDF 写的 OCR 文字层（`/Role (OCRText)`）时为 true，否则省略。《接口协议》5.3 里还没有这个字段。
+ */
+ocrText?: boolean, };

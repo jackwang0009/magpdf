@@ -235,6 +235,7 @@ names! {
         COMP_UPDATE = "comp.update";
         FIDELITY_CHECK = "fidelity.check";
         OCR_PAGE = "ocr.page";
+        OCR_APPLY_LAYER = "ocr.applyLayer";
         RENDER_TILES = "render.tiles";
         RENDER_CANCEL = "render.cancel";
         /// 不在《接口协议》里：主进程请引擎核对槽位的代数（V06 原型加的，见 V06 报告）。
@@ -496,6 +497,29 @@ pub struct OcrPageResult {
     pub lines: Vec<OcrResultLine>,
 }
 
+/// 文字层里的一行：识别出的文字和它在页面上的四点框（同 [`OcrResultLine`]，以可见页面左上角为原点，
+/// pt，y 向下；左上、右上、右下、左下）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct OcrLayerLine {
+    pub text: String,
+    pub quad: [[f32; 2]; 4],
+}
+
+/// 把识别结果写成一页的 OCR 文字层（方案 6.2 第 4 步）。是一步可以撤销的修改，应答 [`EditResult`]。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct OcrApplyLayerParams {
+    pub doc_id: u32,
+    pub base_version: u32,
+    pub page_id: u32,
+    /// 识别用的语言，写进文字层的 `/Lang`。
+    pub language: OcrLanguage,
+    pub lines: Vec<OcrLayerLine>,
+}
+
 /// 页面的保真校验状态（《接口协议》5.3、方案 2.3）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -601,6 +625,10 @@ pub struct ObjectSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub image: Option<ImageInfo>,
+    /// MagPDF 写的 OCR 文字层（`/Role (OCRText)`）时为 true，否则省略。《接口协议》5.3 里还没有这个字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub ocr_text: Option<bool>,
 }
 
 // ---- 组件（《接口协议》6.3）----

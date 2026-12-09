@@ -16,6 +16,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use magpdf_engine::component::{ComponentKind, ComponentProblem};
 use magpdf_engine::edit::{Change, EditError, HitMode, ObjectId, ObjectSummary, ZOrder};
 use magpdf_engine::image_component::{ImageAsset, ImageKind};
+use magpdf_engine::ocr_layer::{OcrLayer, OcrLayerLine};
 use magpdf_engine::save::SaveError;
 use magpdf_ipc::frame::{self, Incoming};
 use magpdf_ipc::messages::{
@@ -862,6 +863,25 @@ async fn handle_request(
             let change = run_edit(engine, p.doc_id, Some(p.base_version), op, out).await?;
             place_response(id, &change)
         }
+        method::OCR_APPLY_LAYER => {
+            let p: messages::OcrApplyLayerParams = decode(params)?;
+            let op = EditOp::OcrLayer {
+                page_id: p.page_id,
+                layer: OcrLayer {
+                    engine: crate::ocr::ENGINE_NAME.to_owned(),
+                    lang: crate::ocr::layer_language(p.language).to_owned(),
+                    lines: p
+                        .lines
+                        .into_iter()
+                        .map(|line| OcrLayerLine {
+                            text: line.text,
+                            quad: line.quad.map(|[x, y]| (x, y)),
+                        })
+                        .collect(),
+                },
+            };
+            apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
+        }
         method::COMP_UPDATE => {
             let p: CompUpdateParams = decode(params)?;
             let op = EditOp::UpdateComponent {
@@ -1316,6 +1336,7 @@ fn wire_object(object: &ObjectSummary) -> messages::ObjectSummary {
                     }),
             },
         }),
+        ocr_text: object.ocr_text.then_some(true),
     }
 }
 
@@ -1394,6 +1415,7 @@ fn edit_error_code(error: &EditError) -> ErrorCode {
         | EditError::ReorderAcrossStreams { .. } => ErrorCode::InvalidArgument,
         EditError::Component(_) => ErrorCode::CompInvalid,
         EditError::Text(_) => ErrorCode::TextNotEditable,
+        EditError::OcrLayer(_) => ErrorCode::InvalidArgument,
         EditError::Pdfium(_) | EditError::NoFill => ErrorCode::Internal,
     }
 }
