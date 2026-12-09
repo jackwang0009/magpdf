@@ -82,6 +82,7 @@ const STRIP_ICON: Partial<Record<PanelId, IconName>> = {
   navigator: 'navigator',
   swatches: 'swatches',
   info: 'info',
+  recognition: 'scan',
 };
 
 export function CollapsedStrip({ onOpen }: { readonly onOpen?: (id: PanelId) => void }) {

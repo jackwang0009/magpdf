@@ -156,6 +156,18 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
       items: [
         { id: 'character', label: t.menuItems.character, disabled: true },
         { id: 'paragraph', label: t.menuItems.paragraph, disabled: true },
+        { id: 'sep1', label: '', separator: true },
+        {
+          id: 'recognizePage',
+          label: t.menuItems.recognizePage,
+          command: 'text.recognizePage',
+          disabled: !editable || !host?.recognizePage,
+        },
+        {
+          id: 'findRecognized',
+          label: t.menuItems.findRecognized,
+          command: 'text.findRecognized',
+        },
       ],
     },
     {

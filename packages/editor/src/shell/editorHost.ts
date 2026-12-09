@@ -1,6 +1,7 @@
 import { createContext, useContext } from 'react';
 import type { TileProvider } from '../canvas/tileProvider';
 import type { DocumentEditor } from '../document/documentEditor';
+import type { OcrLanguage } from '../document/ocr';
 import type { ImageKind } from '../document/types';
 
 /**
@@ -25,6 +26,11 @@ export interface EditorHost {
    * 不是宿主打开的文档）是 false。
    */
   saveDocument?(documentId: string, saveAs: boolean): Promise<boolean>;
+  /**
+   * 识别一页的文字（本机 OCR，方案 6.2）。结果写进 store 里这份文档的 `ocr`，失败也记在那里，
+   * 返回的 Promise 不会拒绝。不是宿主打开的文档什么也不做。宿主没有这一项时识别面板只显示说明。
+   */
+  recognizePage?(documentId: string, page: number, language: OcrLanguage): Promise<void>;
   /** 用户要关掉整个程序（点了窗口的关闭按钮、Alt+F4）。外壳问过要不要保存再调 {@link exit}。返回取消订阅的函数。 */
   onExitRequest?(listener: () => void): () => void;
   /** 关掉程序（外壳已经问过要不要保存）。 */

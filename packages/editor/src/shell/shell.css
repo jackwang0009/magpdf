@@ -1494,3 +1494,162 @@ button.mg-history-step:not(:disabled):hover {
 .mg-ws-freight .dv-sash-container {
   background: var(--mg-separator);
 }
+
+/* 识别面板（OCR）：识别当前页、查找、复制 */
+.mg-ocr-panel .mg-panel-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mg-ocr-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.mg-ocr-language {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
+}
+.mg-ocr-language select {
+  flex: 1;
+  min-width: 0;
+  color-scheme: dark;
+}
+.mg-ocr-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 24px;
+  padding: 0 10px;
+  border: 1px solid var(--mg-line);
+  border-radius: 3px;
+  background: var(--mg-cell-background);
+  color: var(--mg-text);
+  font: inherit;
+}
+.mg-ocr-button:hover:not(:disabled) {
+  background: var(--mg-control-active);
+}
+.mg-ocr-button:disabled {
+  opacity: 0.5;
+}
+.mg-ocr-primary:not(:disabled) {
+  border-color: var(--mg-accent);
+  background: var(--mg-accent);
+  color: var(--mg-handle-fill);
+}
+.mg-ocr-status,
+.mg-ocr-stale,
+.mg-ocr-hint {
+  margin: 0;
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
+}
+.mg-ocr-error {
+  color: var(--mg-danger);
+}
+.mg-ocr-stale {
+  color: var(--mg-search-highlight);
+}
+.mg-ocr-find {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.mg-ocr-find-input {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+}
+.mg-ocr-find-count {
+  min-width: 36px;
+  padding: 0 4px;
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
+  text-align: right;
+  white-space: nowrap;
+}
+.mg-ocr-previous svg {
+  transform: rotate(-90deg);
+}
+.mg-ocr-next svg {
+  transform: rotate(90deg);
+}
+.mg-ocr-lines {
+  flex: 1;
+  min-height: 60px;
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  list-style: none;
+  border: 1px solid var(--mg-line);
+  border-radius: 2px;
+  background: var(--mg-input);
+}
+.mg-ocr-line {
+  display: flex;
+  align-items: center;
+}
+.mg-ocr-line-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: var(--mg-row-height);
+  padding: 2px 6px;
+  border: none;
+  background: transparent;
+  color: var(--mg-text);
+  font: inherit;
+  text-align: left;
+}
+.mg-ocr-line-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mg-ocr-line:hover,
+.mg-ocr-line.mg-on {
+  background: var(--mg-control-active);
+}
+.mg-ocr-line.mg-hit .mg-ocr-line-label {
+  box-shadow: inset 0 -2px 0 var(--mg-search-highlight);
+}
+.mg-ocr-line.mg-on .mg-ocr-line-text {
+  box-shadow: inset 2px 0 0 var(--mg-search-highlight);
+}
+/* 置信度低的行：前面一个小点，提示核对 */
+.mg-ocr-low {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--mg-danger);
+}
+.mg-ocr-line-copy {
+  flex: none;
+  visibility: hidden;
+  height: 20px;
+  margin-right: 4px;
+  padding: 0 6px;
+  border: 1px solid var(--mg-line);
+  border-radius: 2px;
+  background: var(--mg-cell-background);
+  color: var(--mg-text-muted);
+  font: inherit;
+  font-size: var(--mg-font-size-small);
+}
+.mg-ocr-line:hover .mg-ocr-line-copy,
+.mg-ocr-line-copy:focus-visible {
+  visibility: visible;
+}
+.mg-ocr-line-copy:hover {
+  color: var(--mg-text);
+}

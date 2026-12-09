@@ -12,6 +12,7 @@ use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use crate::ocr::OcrBitmap;
 use anyhow::{Context, Result};
 use magpdf_engine::component::{CheckboxOptions, ComponentKind, ComponentSpec};
 use magpdf_engine::edit::{
@@ -234,6 +235,11 @@ pub enum Job {
         doc_id: u32,
         path: String,
         reply: Reply<TemplatePreview>,
+    },
+    OcrBitmap {
+        doc_id: u32,
+        page_id: u32,
+        reply: Reply<OcrBitmap>,
     },
     /// 渲染一块瓦片，返回 512×512 BGRA 和渲染时的文档版本号。`layer` 有值时只画页面的那一层。
     RenderTile {
@@ -677,6 +683,19 @@ impl EngineHandle {
         .await
     }
 
+    pub async fn ocr_bitmap(
+        &self,
+        doc_id: u32,
+        page_id: u32,
+    ) -> std::result::Result<OcrBitmap, EngineError> {
+        self.ask(|reply| Job::OcrBitmap {
+            doc_id,
+            page_id,
+            reply,
+        })
+        .await
+    }
+
     /// 马上校验这几页的保真度。结论不在返回值里，而是每页一条 [`Notice::Fidelity`]。
     pub async fn check_fidelity(
         &self,
@@ -736,6 +755,13 @@ impl PdfiumState {
                 reply,
             } => {
                 let _ = reply.send(self.export_template(doc_id, &path));
+            }
+            Job::OcrBitmap {
+                doc_id,
+                page_id,
+                reply,
+            } => {
+                let _ = reply.send(self.ocr_bitmap(doc_id, page_id));
             }
             Job::RenderTile {
                 doc_id,
@@ -1303,6 +1329,40 @@ impl PdfiumState {
         }
         .map_err(|e| EngineError::Render(e.to_string()))?;
         Ok((bitmap, version))
+    }
+
+    fn ocr_bitmap(
+        &mut self,
+        doc_id: u32,
+        page_id: u32,
+    ) -> std::result::Result<OcrBitmap, EngineError> {
+        const OCR_SCALE: f32 = 200.0 / 72.0;
+        const MAX_SIDE: f32 = 4096.0;
+        let (document, index) = self.page_of(doc_id, page_id)?;
+        let version = document.session.version();
+        let page = document
+            .session
+            .page(index)
+            .map_err(|error| EngineError::Render(error.to_string()))?;
+        let (width_pt, height_pt) = (page.width(), page.height());
+        if ![width_pt, height_pt]
+            .iter()
+            .all(|side| side.is_finite() && *side > 0.0)
+        {
+            return Err(EngineError::InvalidArgument("页面尺寸不合法"));
+        }
+        let scale = OCR_SCALE.min(MAX_SIDE / width_pt.max(height_pt));
+        let width = (width_pt * scale).round().max(1.0) as u32;
+        let height = (height_pt * scale).round().max(1.0) as u32;
+        let pixels = page
+            .render_to_size(width, height, RenderFlags::NONE, PAPER)
+            .map_err(|error| EngineError::Render(error.to_string()))?;
+        Ok(OcrBitmap {
+            pixels,
+            width_pt,
+            height_pt,
+            version,
+        })
     }
 
     fn page_surface(

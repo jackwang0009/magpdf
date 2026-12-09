@@ -1883,6 +1883,116 @@ async fn layered_tiles_split_a_page_into_a_base_and_an_object_layer() {
 }
 
 /// `doc.open` 的失败用《接口协议》第 8 节的错误码区分。
+/// 本机的 OCR 模型和 ONNX Runtime（`models/fetch-models.ps1` 下载的）；不全就是 `None`，识别的测试跳过。
+fn ocr_models() -> Option<PathBuf> {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models");
+    [
+        "manifest.json",
+        "onnxruntime/onnxruntime.dll",
+        "ocr/PP-OCRv5_mobile_det.onnx",
+        "ocr/en_PP-OCRv5_mobile_rec.onnx",
+        "ocr/ppocrv5_en_dict.txt",
+    ]
+    .iter()
+    .all(|file| dir.join(file).is_file())
+    .then_some(dir)
+}
+
+#[tokio::test]
+async fn a_page_is_recognized_in_the_background_while_other_requests_go_on() {
+    let Some(models) = ocr_models() else {
+        eprintln!("跳过：本机没有 OCR 模型（先运行 models/fetch-models.ps1）");
+        return;
+    };
+    let models = models.to_string_lossy().into_owned();
+    let mut engine = Engine::start_with(None, &[("MAGPDF_MODELS_DIR", &models)]).await;
+    engine.hello().await;
+    let dir = std::env::temp_dir().join(format!("magpdf-ocr-{}", engine.session));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("扫描件.pdf");
+    engine
+        .call(
+            method::DOC_CREATE_BLANK,
+            json!({ "path": path, "width": 595.0, "height": 842.0 }),
+        )
+        .await;
+    let opened = engine.call(method::DOC_OPEN, json!({ "path": path })).await;
+    let doc_id = opened["docId"].as_u64().unwrap();
+    engine
+        .edit(
+            method::COMP_PLACE,
+            json!({
+                "docId": doc_id, "baseVersion": 0, "pageId": 0, "type": "text",
+                "params": { "content": "INVOICE 20261209", "size": 28 }, "at": [60, 120],
+            }),
+        )
+        .await;
+
+    let request = json!({ "docId": doc_id, "pageId": 0, "language": "english" });
+    let ocr = engine.send(method::OCR_PAGE, request.clone()).await;
+    // 引擎一次只识别一页；识别在后台进行，后面的文档请求不用等它
+    let busy = engine.call_err(method::OCR_PAGE, request).await;
+    assert_eq!(busy["code"], ErrorCode::OcrBusy.code(), "{busy}");
+    let listed = engine
+        .send(method::OBJ_LIST, json!({ "docId": doc_id, "pageId": 0 }))
+        .await;
+    let (listed_at, objects) = engine.response(listed).await;
+    assert!(objects.is_ok());
+    let (ocr_at, result) = engine.response(ocr).await;
+    let result = result.unwrap_or_else(|error| panic!("ocr.page 失败：{error}"));
+    assert!(
+        listed_at <= ocr_at,
+        "识别期间 obj.list 也该有应答，不必等识别做完"
+    );
+
+    assert_eq!(
+        (
+            &result["docId"],
+            &result["pageId"],
+            &result["version"],
+            &result["language"]
+        ),
+        (&json!(doc_id), &json!(0), &json!(1), &json!("english")),
+        "{result}"
+    );
+    let lines = result["lines"].as_array().unwrap();
+    let line = lines
+        .iter()
+        .find(|line| line["text"].as_str().unwrap().contains("INVOICE"))
+        .unwrap_or_else(|| panic!("没有认出放上去的那行字：{result}"));
+    assert!(
+        line["text"].as_str().unwrap().contains("20261209"),
+        "{line}"
+    );
+    // 行框是页面坐标（pt，左上角为原点，y 向下）。`comp.place` 的 `at` 是 PDF 用户空间（y 向上）里
+    // 文字的左上角，换成页面坐标是 (60, 842 - 120)
+    let quad = line["quad"].as_array().unwrap();
+    let xs: Vec<f64> = quad.iter().map(|p| p[0].as_f64().unwrap()).collect();
+    let ys: Vec<f64> = quad.iter().map(|p| p[1].as_f64().unwrap()).collect();
+    let left = xs.iter().copied().fold(f64::MAX, f64::min);
+    let top = ys.iter().copied().fold(f64::MAX, f64::min);
+    let bottom = ys.iter().copied().fold(f64::MIN, f64::max);
+    assert!((50.0..70.0).contains(&left), "{line}");
+    assert!((712.0..732.0).contains(&top), "{line}");
+    assert!(
+        bottom - top > 14.0 && bottom - top < 42.0,
+        "字号 28 pt 的一行：{line}"
+    );
+
+    let missing = engine
+        .call_err(
+            method::OCR_PAGE,
+            json!({ "docId": doc_id, "pageId": 9, "language": "mixed" }),
+        )
+        .await;
+    assert_eq!(
+        missing["code"],
+        ErrorCode::InvalidArgument.code(),
+        "{missing}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn doc_open_failures_use_the_protocol_error_codes() {
     let mut engine = Engine::start(None).await;

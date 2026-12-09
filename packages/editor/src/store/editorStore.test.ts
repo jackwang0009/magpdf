@@ -102,3 +102,64 @@ describe('编辑器状态', () => {
     expect(store.getState().frameStats?.intervalP95).toBe(17);
   });
 });
+
+describe('编辑器状态：识别文字', () => {
+  const lines = [
+    {
+      text: 'B/L NO. 123',
+      quad: [
+        { x: 0, y: 0 },
+        { x: 10, y: 0 },
+        { x: 10, y: 5 },
+        { x: 0, y: 5 },
+      ] as const,
+      confidence: 0.9,
+      lowConfidence: false,
+    },
+  ];
+
+  it('按页记下识别状态；改过的页只把识别完的结果标成可能过时', () => {
+    const { store } = setup();
+    const state = store.getState();
+    state.setOcrPage('doc', 0, {
+      status: 'done',
+      language: 'mixed',
+      lines,
+      elapsedMs: 900,
+      stale: false,
+    });
+    state.setOcrPage('doc', 1, { status: 'running', language: 'english' });
+    store.getState().markOcrStale('doc', [0, 1, 2]);
+    const ocr = store.getState().documents['doc']!.ocr!;
+    expect(ocr[0]).toMatchObject({ status: 'done', stale: true });
+    expect(ocr[1]).toEqual({ status: 'running', language: 'english' });
+    expect(ocr[2]).toBeUndefined();
+    // 已经标过的不再换对象，订阅的人不会白白重画
+    const before = store.getState().documents['doc'];
+    store.getState().markOcrStale('doc', [0]);
+    expect(store.getState().documents['doc']).toBe(before);
+    store.getState().setOcrPage('doc', 0, null);
+    expect(store.getState().documents['doc']!.ocr![0]).toBeUndefined();
+  });
+
+  it('查找高亮：设上、换掉、清掉', () => {
+    const { store } = setup();
+    store.getState().setOcrHighlight('doc', { query: 'no', focus: { page: 0, line: 0 } });
+    expect(store.getState().documents['doc']!.ocrHighlight).toEqual({
+      query: 'no',
+      focus: { page: 0, line: 0 },
+    });
+    store.getState().setOcrHighlight('doc', null);
+    expect(store.getState().documents['doc']!.ocrHighlight).toBeUndefined();
+  });
+
+  it('识别语言和 Ctrl+F 的请求', () => {
+    const { store } = setup();
+    expect(store.getState().ocrLanguage).toBe('mixed');
+    store.getState().setOcrLanguage('english');
+    store.getState().requestOcrFind();
+    store.getState().requestOcrFind();
+    expect(store.getState().ocrLanguage).toBe('english');
+    expect(store.getState().ocrFindRequest).toBe(2);
+  });
+});

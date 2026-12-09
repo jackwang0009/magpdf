@@ -30,6 +30,8 @@ export type CommandId =
   | 'object.sendBackward'
   | 'object.bringToFront'
   | 'object.sendToBack'
+  | 'text.recognizePage'
+  | 'text.findRecognized'
   | 'file.new'
   | 'file.open'
   | 'file.save'
@@ -74,6 +76,8 @@ export const defaultShortcuts: readonly Shortcut[] = [
   { combo: 'Ctrl+[', command: 'object.sendBackward' },
   { combo: 'Ctrl+Shift+]', command: 'object.bringToFront' },
   { combo: 'Ctrl+Shift+[', command: 'object.sendToBack' },
+  // 识别面板的查找框（方案 6.2：搜索识别出的文字）
+  { combo: 'Ctrl+F', command: 'text.findRecognized' },
   { combo: 'Ctrl+N', command: 'file.new' },
   { combo: 'Ctrl+O', command: 'file.open' },
   { combo: 'Ctrl+S', command: 'file.save' },

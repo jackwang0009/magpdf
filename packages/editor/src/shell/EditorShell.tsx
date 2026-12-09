@@ -14,6 +14,7 @@ import { defaultShortcutMap, isTextInputTarget } from '../tools/shortcuts';
 import { toolForKey } from '../tools/tools';
 import type { ToolId } from '../tools/tools';
 import type { PanelId, WorkspaceId, WorkspaceLayout } from '../workspace/workspaceTypes';
+import { RIGHT_BOTTOM_GROUP_ID } from '../workspace/workspaceTypes';
 import {
   builtinWorkspace,
   loadCurrentWorkspaceId,
@@ -36,7 +37,7 @@ import { NewPdfDialog, StoreTemplateDialog } from './TemplateDialogs';
 import { Toolbar, ToolbarSwatches } from './Toolbar';
 import { Workbench } from './Workbench';
 import { builtinCounts, documentPreset } from './presets';
-import { captureWorkspace } from './workbenchState';
+import { RIGHT_GROUP, captureWorkspace } from './workbenchState';
 
 export interface EditorShellProps {
   readonly store?: EditorStore;
@@ -340,6 +341,23 @@ export function EditorShell({
           }
           return true;
         }
+        case 'text.recognizePage': {
+          showRecognitionPanel();
+          const state = store.getState();
+          const id = state.activeDocumentId;
+          const document = id ? state.documents[id] : undefined;
+          if (id && document && host?.recognizePage && host.documentEditor(id)) {
+            const running = Object.values(state.documents).some((d) =>
+              Object.values(d.ocr ?? {}).some((page) => page.status === 'running'),
+            );
+            if (!running) void host.recognizePage(id, document.currentPage, state.ocrLanguage);
+          }
+          return true;
+        }
+        case 'text.findRecognized':
+          showRecognitionPanel();
+          store.getState().requestOcrFind();
+          return true;
         case 'file.close':
           closeActiveDocument();
           return true;
@@ -410,6 +428,35 @@ export function EditorShell({
 
     const setComponentsPanel = (mode: 'expanded' | 'collapsed' | 'hidden') => {
       store.getState().setComponentPanelMode(mode);
+    };
+
+    /** 识别面板放在右侧停靠区（「货代单证」的右下组、「基础」的右侧组）里做一个标签；已经开着就切过去。 */
+    const showRecognitionPanel = () => {
+      const api = apiRef.current;
+      if (!api) return;
+      const existing = api.getPanel('recognition');
+      if (existing) {
+        existing.api.setActive();
+        return;
+      }
+      const group =
+        api.getGroup(RIGHT_BOTTOM_GROUP_ID) ??
+        api.getGroup(RIGHT_GROUP) ??
+        api.groups.find((g) => g.id.startsWith('right'));
+      if (!group) {
+        openPanel('recognition');
+        return;
+      }
+      api.addPanel({
+        id: 'recognition',
+        component: 'recognition',
+        title: panelTitle('recognition'),
+        position: { referenceGroup: group.id, direction: 'within' },
+      });
+      const collapsed = store.getState().collapsedPanels;
+      if (collapsed.includes('recognition')) {
+        store.getState().setCollapsedPanels(collapsed.filter((id) => id !== 'recognition'));
+      }
     };
 
     const openPanel = (id: PanelId) => {

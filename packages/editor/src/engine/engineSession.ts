@@ -32,6 +32,8 @@ import type {
   ObjListParams,
   ObjectKind,
   ObjectSummary,
+  OcrPageParams,
+  OcrPageResult,
   PageInfo,
   RpcError,
 } from '@magpdf/protocol';
@@ -54,6 +56,7 @@ import {
   userBoxToPageRect,
 } from '../document/pageSpace';
 import type { Matrix } from '../document/pageSpace';
+import type { OcrLanguage, OcrLine } from '../document/ocr';
 import type { ZOrderTarget } from '../document/zOrder';
 import type { DocumentSnapshot, ImageKind, ObjectType, PageObject } from '../document/types';
 import type { Point, Rect } from '../geometry';
@@ -289,6 +292,55 @@ export class EngineSession implements EditorHost {
         }
       });
     });
+  }
+
+  /**
+   * 识别一页的文字（方案 6.2）。先等这份文档在途的修改都有了结果，识别的就是改过之后的样子。引擎在 PDFium
+   * 线程上把这一页渲染好就交给后台线程推理，识别期间照样能翻页、修改。结果按页序号记进 store；识别期间
+   * 这一页又改了的话，结果标成“可能过时”。引擎一次只识别一页，另一页正在识别时这次记成失败。
+   */
+  async recognizePage(documentId: string, index: number, language: OcrLanguage): Promise<void> {
+    const document = this.documents.get(documentId);
+    if (!document || !document.pages[index]) return;
+    this.store.getState().setOcrPage(documentId, index, { status: 'running', language });
+    const started = performance.now();
+    const revision = () =>
+      this.store.getState().documents[documentId]?.snapshot.pages[index]?.revision;
+    try {
+      await document.queue;
+      const page = document.pages[index];
+      if (document.docId === null || !page) {
+        throw { code: ERROR_CODE.E_ENGINE_RESTARTED, message: t.ocr.engineRestarting };
+      }
+      const before = revision();
+      const params: OcrPageParams = { docId: document.docId, pageId: page.pageId, language };
+      const result = await this.transport.request<OcrPageResult>(METHOD.OCR_PAGE, params);
+      if (this.documents.get(documentId) !== document) return;
+      this.store.getState().setOcrPage(documentId, index, {
+        status: 'done',
+        language,
+        lines: result.lines.map((line): OcrLine => ({
+          text: line.text,
+          quad: [
+            { x: line.quad[0][0], y: line.quad[0][1] },
+            { x: line.quad[1][0], y: line.quad[1][1] },
+            { x: line.quad[2][0], y: line.quad[2][1] },
+            { x: line.quad[3][0], y: line.quad[3][1] },
+          ],
+          confidence: line.confidence,
+          lowConfidence: line.lowConfidence,
+        })),
+        elapsedMs: Math.round(performance.now() - started),
+        stale: revision() !== before,
+      });
+    } catch (error) {
+      if (this.documents.get(documentId) !== document) return;
+      this.store.getState().setOcrPage(documentId, index, {
+        status: 'failed',
+        language,
+        message: describeError(error),
+      });
+    }
   }
 
   private storeAsTemplate(
@@ -1063,6 +1115,7 @@ export class EngineSession implements EditorHost {
       const page = document.pages[index];
       if (page && (page.loaded || page.loading !== 0)) void this.loadPage(document, index);
     }
+    this.store.getState().markOcrStale(document.id, [...repainted.keys()]);
     this.refreshHistory(document);
   }
 

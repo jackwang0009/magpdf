@@ -31,6 +31,8 @@ function scene(overrides: Partial<OverlayScene>): OverlayScene {
     pxPerMm: 4,
     pointer: null,
     pages: [],
+    ocrMatches: [],
+    ocrFocus: null,
     hover: null,
     selected: [],
     selectionBox: null,
@@ -68,5 +70,28 @@ describe('叠加层：选框', () => {
     drawOverlay(ctx, scene({}));
     expect(count('fillRect')).toBe(0);
     expect(count('strokeRect')).toBe(0);
+  });
+});
+
+describe('叠加层：识别文字的查找高亮', () => {
+  const quad = (x: number) => [
+    { x, y: 10 },
+    { x: x + 50, y: 10 },
+    { x: x + 50, y: 30 },
+    { x, y: 30 },
+  ];
+
+  it('命中的行各填一次，当前那一处另外描边', () => {
+    const { ctx, count } = recordingContext();
+    drawOverlay(ctx, scene({ ocrMatches: [quad(10), quad(100)], ocrFocus: quad(100) }));
+    expect(count('fill')).toBe(2);
+    expect(count('stroke')).toBe(1);
+  });
+
+  it('没有在查找时不画', () => {
+    const { ctx, count } = recordingContext();
+    drawOverlay(ctx, scene({}));
+    expect(count('fill')).toBe(0);
+    expect(count('stroke')).toBe(0);
   });
 });

@@ -2,6 +2,8 @@ import { metrics, palette } from '@magpdf/ui';
 import { COMPONENT_DRAG_TYPE, isPlaceable } from '../document/components';
 import type { DocumentEditor, PageTransform } from '../document/documentEditor';
 import { linearHitTester } from '../document/hitTest';
+import { findOcrMatches, sameLineRef } from '../document/ocr';
+import type { OcrLineRef } from '../document/ocr';
 import { PageLayout } from '../document/pageLayout';
 import {
   documentTransformToPage,
@@ -16,7 +18,7 @@ import { MM_PER_INCH, PT_PER_INCH, intersectRect, translateRect, unionRects } fr
 import type { Point, Rect, Size } from '../geometry';
 import { format, t } from '../i18n';
 import { findObject } from '../store/editorStore';
-import type { EditorStore, Placement } from '../store/editorStore';
+import type { DocumentState, EditorStore, Placement } from '../store/editorStore';
 import type {
   InteractionOverlay,
   ObjectRef,
@@ -181,6 +183,12 @@ export class CanvasController {
   /** 最近结束的一次拖动预览 */
   private lastDrag: DragPreviewInfo | null = null;
   private textEdit: InlineTextEdit | null = null;
+  /** 识别文字的查找结果：识别结果和查找词都没变就不重新找（每一帧都要画高亮） */
+  private ocrMatchCache: {
+    readonly pages: DocumentState['ocr'];
+    readonly query: string;
+    readonly matches: readonly OcrLineRef[];
+  } | null = null;
   private disposed = false;
 
   constructor(options: CanvasControllerOptions) {
@@ -369,6 +377,29 @@ export class CanvasController {
   scrollToPage(index: number): void {
     if (index < 0 || index >= this.layout.pageCount) return;
     this.setView(scrollToPageTop(this.layout, index, this.view, this.viewport));
+  }
+
+  /** 让某一页上的一块（页面坐标，pt）露在视口里：已经整块看得见就不动，否则按现在的缩放把它挪到视口中央。 */
+  revealPageRect(index: number, rect: Rect): void {
+    if (index < 0 || index >= this.layout.pageCount) return;
+    const pageRect = this.layout.pageRect(index);
+    const target = translateRect(rect, pageRect.x, pageRect.y);
+    const viewport = this.viewport;
+    const visible = visibleDocRect(this.view, viewport);
+    if (
+      target.x >= visible.x &&
+      target.y >= visible.y &&
+      target.x + target.width <= visible.x + visible.width &&
+      target.y + target.height <= visible.y + visible.height
+    ) {
+      return;
+    }
+    const s = cssPxPerPt(this.view.zoom);
+    this.setView({
+      zoom: this.view.zoom,
+      x: target.x + target.width / 2 - viewport.width / (2 * s),
+      y: target.y + target.height / 2 - viewport.height / (2 * s),
+    });
   }
 
   /** 执行快捷键命令；返回是否处理 */
@@ -728,6 +759,7 @@ export class CanvasController {
       : { x: 0, y: 0 };
     const vp = this.viewport;
     const summary = state.showFrameStats ? state.frameStats : null;
+    const ocr = this.ocrHighlightQuads(view);
     const scene: OverlayScene = {
       viewport: this.containerSize,
       devicePixelRatio: this.dpr,
@@ -736,6 +768,8 @@ export class CanvasController {
       pxPerMm: (cssPxPerPt(view.zoom) * PT_PER_INCH) / MM_PER_INCH,
       pointer: this.hoverScreen,
       pages: pageRects.map((r) => docRectToScreen(view, r)),
+      ocrMatches: ocr.matches,
+      ocrFocus: ocr.focus,
       hover: hoverRect,
       selected: selectedRects,
       selectionBox,
@@ -763,6 +797,47 @@ export class CanvasController {
         : null,
     };
     drawOverlay(ctx, scene);
+  }
+
+  /** 识别面板里查找命中的行，换成屏幕坐标的四点框。 */
+  private ocrHighlightQuads(view: ViewState): {
+    matches: Point[][];
+    focus: Point[] | null;
+  } {
+    const doc = this.document;
+    const highlight = doc?.ocrHighlight;
+    if (!doc || !highlight) {
+      this.ocrMatchCache = null;
+      return { matches: [], focus: null };
+    }
+    let cache = this.ocrMatchCache;
+    if (!cache || cache.pages !== doc.ocr || cache.query !== highlight.query) {
+      cache = {
+        pages: doc.ocr,
+        query: highlight.query,
+        matches: findOcrMatches(doc.ocr, highlight.query),
+      };
+      this.ocrMatchCache = cache;
+    }
+    const toScreen = (ref: OcrLineRef): Point[] | null => {
+      const state = doc.ocr?.[ref.page];
+      const line = state?.status === 'done' ? state.lines[ref.line] : undefined;
+      if (!line || ref.page >= this.layout.pageCount) return null;
+      const pageRect = this.layout.pageRect(ref.page);
+      return line.quad.map((p) => docToScreen(view, { x: pageRect.x + p.x, y: pageRect.y + p.y }));
+    };
+    const matches: Point[][] = [];
+    for (const ref of cache.matches) {
+      const quad = toScreen(ref);
+      if (quad) matches.push(quad);
+    }
+    const focus = highlight.focus;
+    // 点了列表里的一行而没有查找词时，那一行也要标出来
+    if (focus && !cache.matches.some((ref) => sameLineRef(ref, focus))) {
+      const quad = toScreen(focus);
+      if (quad) matches.push(quad);
+    }
+    return { matches, focus: focus ? toScreen(focus) : null };
   }
 
   private hoverRect(view: ViewState, selection: readonly string[]): Rect | null {

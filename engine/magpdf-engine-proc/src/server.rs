@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::ocr::Recognizer;
 use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use magpdf_engine::component::{ComponentKind, ComponentProblem};
@@ -34,7 +35,7 @@ use magpdf_ipc::shm::{self, Layout, MappedRegion};
 use magpdf_ipc::{PROTOCOL_VERSION, pipe, pump};
 use pdfium_sys::Matrix;
 use tokio::net::windows::named_pipe::NamedPipeServer;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 
 use crate::pdfium_thread::{
     EditOp, EngineError, EngineHandle, Layer, Notice, PageFidelity, SnapshotConfig,
@@ -106,6 +107,8 @@ pub struct Engine {
     pub recovery: Mutex<RecoveryFile>,
     /// 已打开文档的路径（docId → 路径）。恢复文件按路径记账，通信线程查它就行，不用去等 PDFium 线程。
     pub doc_paths: Mutex<HashMap<u32, String>>,
+    recognizer: Mutex<Recognizer>,
+    ocr_slot: Arc<Semaphore>,
     /// 引擎启动时从恢复文件读回的文档，在 `session.hello` 的返回值里告诉主进程。
     pub restored: Mutex<Vec<DocInfo>>,
     /// 渲染期间的测量开关：为 true 时把"渲染 + 写入共享内存"的耗时记进 `bench_samples`。
@@ -208,6 +211,8 @@ impl Engine {
             slots: Mutex::new(SlotTable::new(config.slots)),
             recovery: Mutex::new(recovery),
             doc_paths: Mutex::new(doc_paths),
+            recognizer: Mutex::new(Recognizer::default()),
+            ocr_slot: Arc::new(Semaphore::new(1)),
             restored: Mutex::new(restored),
             measure: AtomicBool::new(false),
             bench_samples: Mutex::new(Vec::new()),
@@ -305,6 +310,7 @@ fn enqueue(msg: &Outgoing, pending: &mut VecDeque<Vec<u8>>) {
 /// 不等 PDFium 的请求（见 [`answered_inline`]）在读循环里直接应答：渲染请求立即应答 requestId，瓦片
 /// 完成时以 `render.tileReady` 事件发出。要等 PDFium 线程的请求（`doc.open` 等）按到达顺序交给一个
 /// 工作任务，响应经 `out_tx` 送回；读循环不等它们，所以 PDFium 忙的时候 `session.ping` 照样有应答。
+/// OCR 拿到 PDFium 位图后交给后台推理，后续文档请求可以继续。
 async fn serve_connection(engine: Arc<Engine>, conn: NamedPipeServer) {
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Outgoing>();
     let (slow_tx, mut slow_rx) = mpsc::unbounded_channel::<Request>();
@@ -467,8 +473,7 @@ async fn dispatch(
     }
 }
 
-/// 处理一条请求。返回 `Ok(None)` 表示该请求的应答推迟（渲染类请求的瓦片走事件，但仍立即应答
-/// `requestIds`，所以这里的 `None` 只留给 `session.shutdown`）。
+/// 处理一条请求。返回 `Ok(None)` 表示没有要在这一轮直接返回的应答。
 async fn handle_request(
     engine: &Arc<Engine>,
     id: RequestId,
@@ -477,6 +482,39 @@ async fn handle_request(
     out: &mpsc::UnboundedSender<Outgoing>,
 ) -> std::result::Result<Option<Response>, RpcError> {
     match method_name {
+        method::OCR_PAGE => {
+            let p: messages::OcrPageParams = decode(params)?;
+            let permit = engine
+                .ocr_slot
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| ErrorCode::OcrBusy.error())?;
+            let bitmap = engine
+                .engine
+                .ocr_bitmap(p.doc_id, p.page_id)
+                .await
+                .map_err(map_engine_error)?;
+            let engine = engine.clone();
+            let out = out.clone();
+            tokio::spawn(async move {
+                let result = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let mut recognizer = engine
+                        .recognizer
+                        .lock()
+                        .map_err(|_| ErrorCode::OcrFailed.error())?;
+                    recognizer.recognize(p, bitmap)
+                })
+                .await
+                .unwrap_or_else(|_| Err(ErrorCode::OcrFailed.error()));
+                let response = match result {
+                    Ok(result) => frame::response_ok(id, &result),
+                    Err(error) => frame::response_err(id, error),
+                };
+                let _ = out.send(Outgoing::Response(response));
+            });
+            Ok(None)
+        }
         method::SESSION_HELLO => {
             let p: HelloParams = decode(params)?;
             let mut result = hello_result(engine);

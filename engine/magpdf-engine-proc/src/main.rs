@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 mod bench;
+mod ocr;
 mod pdfium_thread;
 mod recovery;
 mod server;

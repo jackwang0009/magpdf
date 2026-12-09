@@ -30,6 +30,7 @@ export const METHOD = {
   COMP_PLACE_IMAGE: 'comp.placeImage',
   COMP_UPDATE: 'comp.update',
   FIDELITY_CHECK: 'fidelity.check',
+  OCR_PAGE: 'ocr.page',
   RENDER_TILES: 'render.tiles',
   RENDER_CANCEL: 'render.cancel',
   TILE_FETCH: 'tile.fetch',
@@ -70,6 +71,9 @@ export const ERROR_CODE = {
   E_TILE_GENERATION_STALE: 3006,
   E_TEXT_NOT_EDITABLE: 4001,
   E_COMP_INVALID: 5001,
+  E_OCR_UNAVAILABLE: 8001,
+  E_OCR_BUSY: 8002,
+  E_OCR_FAILED: 8003,
   E_INTERNAL: 9001,
 } as const;
 

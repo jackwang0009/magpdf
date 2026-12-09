@@ -2038,6 +2038,7 @@ dependencies = [
  "image",
  "magpdf-engine",
  "magpdf-ipc",
+ "magpdf-scan",
  "pdfium-sys",
  "png 0.17.16",
  "rmp-serde",

@@ -179,6 +179,10 @@ error_codes! {
     TileGenerationStale = 3006, "E_TILE_GENERATION_STALE", "瓦片已被新内容替换";
     TextNotEditable = 4001, "E_TEXT_NOT_EDITABLE", "文字不能改";
     CompInvalid = 5001, "E_COMP_INVALID", "组件参数不合法";
+    // 6xxx 是打印、7xxx 是任务（《接口协议》第 8 节），识别用 8xxx
+    OcrUnavailable = 8001, "E_OCR_UNAVAILABLE", "OCR 模型或运行时不可用";
+    OcrBusy = 8002, "E_OCR_BUSY", "已有页面在识别，请稍后再试";
+    OcrFailed = 8003, "E_OCR_FAILED", "页面文字识别失败";
     Internal = 9001, "E_INTERNAL", "内部错误";
 }
 
@@ -230,6 +234,7 @@ names! {
         COMP_PLACE_IMAGE = "comp.placeImage";
         COMP_UPDATE = "comp.update";
         FIDELITY_CHECK = "fidelity.check";
+        OCR_PAGE = "ocr.page";
         RENDER_TILES = "render.tiles";
         RENDER_CANCEL = "render.cancel";
         /// 不在《接口协议》里：主进程请引擎核对槽位的代数（V06 原型加的，见 V06 报告）。
@@ -447,6 +452,48 @@ pub struct DocSnapshotParams {
     /// 几百页的文档不能在打开时全做一遍。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_ids: Option<Vec<u32>>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum OcrLanguage {
+    #[default]
+    Mixed,
+    English,
+}
+
+/// 识别文档某一页的当前画面。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct OcrPageParams {
+    pub doc_id: u32,
+    pub page_id: u32,
+    pub language: OcrLanguage,
+}
+
+/// 一行识别结果。quad 是以可见页面左上角为原点的四点框（pt，y 向下）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct OcrResultLine {
+    pub text: String,
+    pub quad: [[f32; 2]; 4],
+    pub confidence: f32,
+    pub low_confidence: bool,
+}
+
+/// 识别时的文档版本，用于识别过程中页面变化后的校验。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct OcrPageResult {
+    pub doc_id: u32,
+    pub page_id: u32,
+    pub version: u32,
+    pub language: OcrLanguage,
+    pub lines: Vec<OcrResultLine>,
 }
 
 /// 页面的保真校验状态（《接口协议》5.3、方案 2.3）。

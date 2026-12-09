@@ -48,6 +48,8 @@ export const palette = {
   handleFill: '#ffffff',
   /** 页面周围的描边（画布上） */
   pageOutline: 'rgba(0, 0, 0, 0.4)',
+  /** 查找命中的文字（画布上的高亮、识别面板里的标记） */
+  searchHighlight: '#f2c94c',
 } as const;
 
 export type PaletteKey = keyof typeof palette;

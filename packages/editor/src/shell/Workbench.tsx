@@ -16,6 +16,7 @@ import { PagesPanel } from './panels/PagesPanel';
 import { CollapsedStrip, HistoryPanel, PlaceholderPanel } from './panels/PlaceholderPanels';
 import { useShellCommands } from './shellContext';
 import { PropertiesPanel } from './panels/PropertiesPanel';
+import { RecognitionPanel } from './panels/RecognitionPanel';
 import {
   applyWorkspace,
   captureWorkspace,
@@ -70,6 +71,7 @@ const COMPONENTS: Record<string, React.FunctionComponent<IDockviewPanelProps>> =
   navigator: () => <Placeholder name={t.panels.navigator} />,
   swatches: () => <Placeholder name={t.panels.swatches} />,
   info: () => <Placeholder name={t.panels.info} />,
+  recognition: RecognitionPanel,
   strip: ComponentStrip,
   'right-strip': RightStrip,
 };

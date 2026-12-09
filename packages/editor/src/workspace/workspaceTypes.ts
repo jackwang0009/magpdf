@@ -14,7 +14,8 @@ export type PanelId =
   | 'history'
   | 'navigator'
   | 'swatches'
-  | 'info';
+  | 'info'
+  | 'recognition';
 
 export const PANEL_IDS: readonly PanelId[] = [
   'components',
@@ -27,6 +28,7 @@ export const PANEL_IDS: readonly PanelId[] = [
   'navigator',
   'swatches',
   'info',
+  'recognition',
 ];
 
 /** 内置工作区里没放、需要时打开的面板（图标条里显示的默认集合） */

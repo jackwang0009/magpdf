@@ -1,10 +1,10 @@
 import { fontFamily, metrics, palette } from '@magpdf/ui';
-import type { Rect, Size } from '../geometry';
+import type { Point, Rect, Size } from '../geometry';
 import { handleCenters } from '../tools/handles';
 import { rulerTicks } from './rulers';
 
 /**
- * 叠加层（Canvas 2D）：选择框、控制点、框选矩形、拖动预览、标尺。
+ * 叠加层（Canvas 2D）：选择框、控制点、框选矩形、拖动预览、标尺、识别文字的查找高亮。
  * 全部按屏幕像素绘制，不随文档缩放改变线宽和控制点大小。
  * 这里只画，不算：场景由 CanvasController 组装。
  */
@@ -19,6 +19,10 @@ export interface OverlayScene {
   readonly pointer: { readonly x: number; readonly y: number } | null;
   /** 可见页面的屏幕矩形（画描边） */
   readonly pages: readonly Rect[];
+  /** 识别面板里查找命中的行：屏幕坐标的四点框 */
+  readonly ocrMatches: readonly (readonly Point[])[];
+  /** 其中当前的那一处（另外描边）；没有时为 null */
+  readonly ocrFocus: readonly Point[] | null;
   /** 悬停对象 */
   readonly hover: Rect | null;
   /** 选中对象各自的矩形（多选时画细线） */
@@ -62,6 +66,24 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, scene: OverlayScene):
       Math.round(page.width) + 1,
       Math.round(page.height) + 1,
     );
+  }
+
+  // 识别文字的查找高亮：命中的行半透明填充，当前那一处再描一圈
+  if (scene.ocrMatches.length > 0) {
+    ctx.fillStyle = palette.searchHighlight;
+    ctx.globalAlpha = 0.3;
+    for (const quad of scene.ocrMatches) {
+      tracePolygon(ctx, quad);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+  if (scene.ocrFocus) {
+    ctx.strokeStyle = palette.searchHighlight;
+    ctx.lineWidth = 2;
+    tracePolygon(ctx, scene.ocrFocus);
+    ctx.stroke();
+    ctx.lineWidth = 1;
   }
 
   // 悬停
@@ -261,6 +283,15 @@ function drawRulers(ctx: CanvasRenderingContext2D, scene: OverlayScene): void {
 }
 
 /** 角度：整数照写，否则留一位小数 */
+function tracePolygon(ctx: CanvasRenderingContext2D, points: readonly Point[]): void {
+  ctx.beginPath();
+  points.forEach((point, index) => {
+    if (index === 0) ctx.moveTo(point.x, point.y);
+    else ctx.lineTo(point.x, point.y);
+  });
+  ctx.closePath();
+}
+
 export function formatDegrees(degrees: number): string {
   const rounded = Math.round(degrees * 10) / 10;
   return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);

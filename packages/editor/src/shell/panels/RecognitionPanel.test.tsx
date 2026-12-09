@@ -1,0 +1,195 @@
+// @vitest-environment jsdom
+import { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import type { Root } from 'react-dom/client';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { DocumentEditor } from '../../document/documentEditor';
+import type { OcrLine } from '../../document/ocr';
+import { format, t } from '../../i18n';
+import { editorStore } from '../../store/editorStore';
+import { EditorHostContext } from '../editorHost';
+import type { EditorHost } from '../editorHost';
+import { RecognitionPanel } from './RecognitionPanel';
+
+declare global {
+  // React 要求测试环境显式声明支持 act()
+  var IS_REACT_ACT_ENVIRONMENT: boolean | undefined;
+}
+
+beforeAll(() => {
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+});
+
+const ID = 'ocr-doc';
+let root: Root | null = null;
+let container: HTMLDivElement | null = null;
+
+beforeEach(() => {
+  editorStore.getState().openDocument({
+    id: ID,
+    name: '扫描件.pdf',
+    dirty: false,
+    version: 0,
+    pages: [
+      { index: 0, width: 600, height: 800, objects: [] },
+      { index: 1, width: 600, height: 800, objects: [] },
+    ],
+  });
+});
+
+afterEach(() => {
+  act(() => root?.unmount());
+  container?.remove();
+  root = null;
+  container = null;
+  editorStore.getState().closeDocument(ID);
+});
+
+function render(host: EditorHost | null): HTMLDivElement {
+  container = document.createElement('div');
+  document.body.append(container);
+  root = createRoot(container);
+  act(() =>
+    root!.render(
+      <EditorHostContext.Provider value={host}>
+        <RecognitionPanel />
+      </EditorHostContext.Provider>,
+    ),
+  );
+  return container;
+}
+
+function host(recognized: unknown[][]): EditorHost {
+  return {
+    openDocument: () => Promise.resolve(),
+    tileProvider: () => undefined,
+    documentEditor: () => ({}) as DocumentEditor,
+    onNotice: () => () => undefined,
+    recognizePage: (...args) => {
+      recognized.push(args);
+      return Promise.resolve();
+    },
+  };
+}
+
+function line(text: string, lowConfidence = false): OcrLine {
+  return {
+    text,
+    quad: [
+      { x: 10, y: 10 },
+      { x: 90, y: 10 },
+      { x: 90, y: 24 },
+      { x: 10, y: 24 },
+    ],
+    confidence: lowConfidence ? 0.5 : 0.95,
+    lowConfidence,
+  };
+}
+
+function type(input: HTMLInputElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+  act(() => {
+    setter.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+const button = (view: HTMLElement, text: string) => {
+  const found = [...view.querySelectorAll('button')].find((b) => b.textContent === text);
+  if (!found) throw new Error(`没有按钮 ${text}`);
+  return found;
+};
+
+describe('识别面板', () => {
+  it('识别当前页：按选的语言交给宿主', () => {
+    const recognized: unknown[][] = [];
+    const view = render(host(recognized));
+    expect(view.querySelector('.mg-ocr-status')?.textContent).toBe(
+      format(t.ocr.notRecognized, { n: 1 }),
+    );
+    act(() => editorStore.getState().setOcrLanguage('english'));
+    act(() => button(view, t.ocr.recognize).click());
+    expect(recognized).toEqual([[ID, 0, 'english']]);
+    act(() => editorStore.getState().setOcrLanguage('mixed'));
+  });
+
+  it('列出识别出的行，查找命中的行在画布上高亮，Enter 换下一处；复制本页文字', async () => {
+    const writeText = vi.fn(() => Promise.resolve());
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    act(() =>
+      editorStore.getState().setOcrPage(ID, 0, {
+        status: 'done',
+        language: 'mixed',
+        lines: [line('SHIPPER: MAGPDF'), line('收货人', true), line('shipper copy')],
+        elapsedMs: 1234,
+        stale: false,
+      }),
+    );
+    const view = render(host([]));
+    expect(view.querySelector('.mg-ocr-status')?.textContent).toBe(
+      format(t.ocr.done, { n: 1, count: 3, seconds: '1.2' }),
+    );
+    const labels = [...view.querySelectorAll('.mg-ocr-line-label')].map((l) => l.textContent);
+    expect(labels).toEqual(['SHIPPER: MAGPDF', '收货人', 'shipper copy']);
+    expect(view.querySelectorAll('.mg-ocr-low')).toHaveLength(1);
+
+    const input = view.querySelector<HTMLInputElement>('.mg-ocr-find input')!;
+    type(input, 'shipper');
+    expect(view.querySelector('.mg-ocr-find-count')?.textContent).toBe('1/2');
+    expect(editorStore.getState().documents[ID]!.ocrHighlight).toEqual({
+      query: 'shipper',
+      focus: { page: 0, line: 0 },
+    });
+    act(() => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    expect(view.querySelector('.mg-ocr-find-count')?.textContent).toBe('2/2');
+    expect(editorStore.getState().documents[ID]!.ocrHighlight?.focus).toEqual({ page: 0, line: 2 });
+    expect(view.querySelectorAll('.mg-ocr-line.mg-hit')).toHaveLength(2);
+
+    act(() => button(view, t.ocr.copyPage).click());
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(writeText).toHaveBeenCalledWith('SHIPPER: MAGPDF\n收货人\nshipper copy');
+    expect(editorStore.getState().statusMessage?.text).toBe(format(t.ocr.copied, { count: 3 }));
+
+    // 查找框清空：高亮也清掉
+    type(input, '');
+    expect(editorStore.getState().documents[ID]!.ocrHighlight).toBeUndefined();
+  });
+
+  it('改过的页提示结果可能过时；识别失败显示原因', () => {
+    act(() =>
+      editorStore.getState().setOcrPage(ID, 0, {
+        status: 'done',
+        language: 'mixed',
+        lines: [line('A')],
+        elapsedMs: 10,
+        stale: true,
+      }),
+    );
+    const view = render(host([]));
+    expect(view.querySelector('.mg-ocr-stale')?.textContent).toBe(t.ocr.stale);
+    act(() =>
+      editorStore
+        .getState()
+        .setOcrPage(ID, 0, { status: 'failed', language: 'mixed', message: '模型不完整' }),
+    );
+    expect(view.querySelector('.mg-ocr-error')?.textContent).toBe(
+      format(t.ocr.failed, { n: 1, reason: '模型不完整' }),
+    );
+  });
+
+  it('有页在识别时按钮不能点', () => {
+    act(() => editorStore.getState().setOcrPage(ID, 1, { status: 'running', language: 'mixed' }));
+    const view = render(host([]));
+    expect(button(view, t.ocr.recognize).disabled).toBe(true);
+  });
+
+  it('模拟文档不能识别', () => {
+    const view = render(null);
+    expect(view.querySelector('.mg-empty')?.textContent).toBe(t.ocr.unavailable);
+    expect(button(view, t.ocr.recognize).disabled).toBe(true);
+  });
+});

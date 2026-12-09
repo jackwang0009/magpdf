@@ -4,6 +4,7 @@ import { useStore } from 'zustand';
 import type { FrameStatsSummary } from '../canvas/frameStats';
 import { componentDefaults, mockComponentObject, resolveCheckbox } from '../document/components';
 import type { ComponentValues, PlaceableComponent } from '../document/components';
+import type { OcrHighlight, OcrLanguage, OcrPageState } from '../document/ocr';
 import type { DocumentSnapshot, ImageKind, PageObject } from '../document/types';
 import { arrangeZOrder } from '../document/zOrder';
 import type { ZOrderTarget } from '../document/zOrder';
@@ -42,6 +43,10 @@ export interface DocumentState {
   readonly hidden?: readonly string[];
   /** 图层面板里锁定的对象：只在本次会话有效。画面照常，点选、框选、全选都跳过。 */
   readonly locked?: readonly string[];
+  /** 识别文字的结果，按页序号（方案 6.2）。只在本次会话有效，不写进文件。 */
+  readonly ocr?: Readonly<Record<number, OcrPageState>>;
+  /** 识别面板里的查找高亮；没有在查找时没有这一项 */
+  readonly ocrHighlight?: OcrHighlight;
 }
 
 export type ComponentView = 'grid' | 'list';
@@ -83,6 +88,10 @@ export interface EditorState {
   readonly placing: Placement | null;
   /** 状态栏上的一句结果（如“已保存”，《交互设计》第 9 节），过几秒自己消失；没有时为 null */
   readonly statusMessage: { readonly text: string; readonly at: number } | null;
+  /** 识别面板选的识别语言，所有文档共用 */
+  readonly ocrLanguage: OcrLanguage;
+  /** 每要一次“把光标放进识别面板的查找框”（Ctrl+F）加 1，面板看到它变了就聚焦查找框 */
+  readonly ocrFindRequest: number;
 
   openDocument(snapshot: DocumentSnapshot, options?: { activate?: boolean }): void;
   /**
@@ -116,6 +125,14 @@ export interface EditorState {
   setFill(id: string, objectIds: readonly string[], color: string): void;
   /** 换掉历史记录（引擎的撤销栈变了）：`entries` 从打开时的样子数起，`at` 是现在在哪一条之后。 */
   setHistory(id: string, entries: readonly string[], at: number): void;
+  /** 记下一页的识别状态；`state` 为 null 时去掉这一页的记录。 */
+  setOcrPage(id: string, page: number, state: OcrPageState | null): void;
+  /** 这几页改过了：已经识别出的结果标成“可能过时”。 */
+  markOcrStale(id: string, pages: readonly number[]): void;
+  /** 识别面板里的查找高亮；null 清掉。 */
+  setOcrHighlight(id: string, highlight: OcrHighlight | null): void;
+  setOcrLanguage(language: OcrLanguage): void;
+  requestOcrFind(): void;
   setPlacing(placement: Placement | null): void;
   setStatusMessage(text: string | null): void;
   setTool(tool: ToolId): void;
@@ -204,6 +221,8 @@ export function createEditorStore(): EditorStore {
       collapsedPanels: STARTER_PANELS,
       placing: null,
       statusMessage: null,
+      ocrLanguage: 'mixed',
+      ocrFindRequest: 0,
 
       openDocument(snapshot, options) {
         const state = get();
@@ -405,6 +424,50 @@ export function createEditorStore(): EditorStore {
             ? doc
             : { ...doc, history: [...entries], historyAt: at },
         );
+      },
+
+      setOcrPage(id, page, state) {
+        updateDocument(id, (doc) => {
+          const pages = { ...doc.ocr };
+          if (state) pages[page] = state;
+          else delete pages[page];
+          return { ...doc, ocr: pages };
+        });
+      },
+
+      markOcrStale(id, pages) {
+        updateDocument(id, (doc) => {
+          const changed = pages.filter((page) => {
+            const state = doc.ocr?.[page];
+            return state?.status === 'done' && !state.stale;
+          });
+          if (changed.length === 0) return doc;
+          const ocr = { ...doc.ocr };
+          for (const page of changed) {
+            const state = ocr[page];
+            if (state?.status === 'done') ocr[page] = { ...state, stale: true };
+          }
+          return { ...doc, ocr };
+        });
+      },
+
+      setOcrHighlight(id, highlight) {
+        updateDocument(id, (doc) => {
+          if (!highlight) {
+            if (!doc.ocrHighlight) return doc;
+            const { ocrHighlight: _removed, ...rest } = doc;
+            return rest;
+          }
+          return { ...doc, ocrHighlight: highlight };
+        });
+      },
+
+      setOcrLanguage(language) {
+        set({ ocrLanguage: language });
+      },
+
+      requestOcrFind() {
+        set({ ocrFindRequest: get().ocrFindRequest + 1 });
       },
 
       setText(id, objectId, text) {

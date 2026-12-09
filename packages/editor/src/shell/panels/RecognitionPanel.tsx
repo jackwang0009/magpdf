@@ -1,0 +1,277 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { Icon, IconButton } from '@magpdf/ui';
+import { canvasRegistry } from '../../canvas/canvasController';
+import { findOcrMatches, ocrText, quadBounds, sameLineRef } from '../../document/ocr';
+import type { OcrLanguage, OcrLine, OcrLineRef, OcrPageState } from '../../document/ocr';
+import { describeError } from '../../engine/transport';
+import { format, t } from '../../i18n';
+import { activeDocument, editorStore, useEditorStore } from '../../store/editorStore';
+import { useEditorHost } from '../editorHost';
+import { PanelFrame, PanelSearch } from './PanelFrame';
+
+const LANGUAGES: readonly OcrLanguage[] = ['mixed', 'english'];
+
+/** 已经处理过的 Ctrl+F：面板重新挂载（切换工作区）时不再抢焦点 */
+let handledFindRequest = 0;
+
+/**
+ * 识别面板（方案 6.2、8.5）：识别当前页的文字，在识别出的文字里查找，复制。
+ * 识别出的行列在下面，点一行在画布上标出它；查找命中的行在画布上高亮，Enter、Shift+Enter 换一处。
+ */
+export function RecognitionPanel() {
+  const host = useEditorHost();
+  const doc = useEditorStore(activeDocument);
+  const language = useEditorStore((s) => s.ocrLanguage);
+  const findRequest = useEditorStore((s) => s.ocrFindRequest);
+  // 引擎一次只识别一页：哪份文档有页在识别，按钮就先不让点
+  const busy = useEditorStore((s) =>
+    Object.values(s.documents).some((d) =>
+      Object.values(d.ocr ?? {}).some((page) => page.status === 'running'),
+    ),
+  );
+  const findInput = useRef<HTMLSpanElement>(null);
+  const [query, setQuery] = useState(doc?.ocrHighlight?.query ?? '');
+
+  // 换了文档：查找框换成那份文档的查找词
+  const documentId = doc?.snapshot.id ?? null;
+  useEffect(() => {
+    setQuery(
+      documentId ? (editorStore.getState().documents[documentId]?.ocrHighlight?.query ?? '') : '',
+    );
+  }, [documentId]);
+
+  // Ctrl+F：光标放进查找框
+  useEffect(() => {
+    if (findRequest <= handledFindRequest) return;
+    const input = findInput.current?.querySelector('input');
+    if (!input) return;
+    handledFindRequest = findRequest;
+    input.focus();
+    input.select();
+  }, [findRequest, documentId]);
+
+  const matches = useMemo(() => findOcrMatches(doc?.ocr, query), [doc?.ocr, query]);
+
+  if (!doc) {
+    return (
+      <PanelFrame>
+        <p className="mg-empty">{t.ocr.noDocument}</p>
+      </PanelFrame>
+    );
+  }
+  const id = doc.snapshot.id;
+  const canRecognize = Boolean(host?.recognizePage && host.documentEditor(id));
+  const page = doc.currentPage;
+  const state = doc.ocr?.[page];
+  const focus = doc.ocrHighlight?.focus ?? null;
+  const focusAt = matches.findIndex((ref) => sameLineRef(ref, focus));
+
+  const reveal = (ref: OcrLineRef | null, nextQuery: string) => {
+    const store = editorStore.getState();
+    if (!ref && nextQuery.length === 0) {
+      store.setOcrHighlight(id, null);
+      return;
+    }
+    store.setOcrHighlight(id, { query: nextQuery, focus: ref });
+    if (!ref) return;
+    const line = lineAt(store.documents[id]?.ocr?.[ref.page], ref.line);
+    if (line) canvasRegistry.get(id)?.revealPageRect(ref.page, quadBounds(line.quad));
+  };
+
+  const search = (value: string) => {
+    setQuery(value);
+    const found = findOcrMatches(doc.ocr, value);
+    // 从当前页起找第一处
+    reveal(found.find((ref) => ref.page >= page) ?? found[0] ?? null, value);
+  };
+
+  const step = (direction: 1 | -1) => {
+    if (matches.length === 0) return;
+    const from = focusAt < 0 ? (direction === 1 ? -1 : 0) : focusAt;
+    const next = (from + direction + matches.length) % matches.length;
+    reveal(matches[next]!, query);
+  };
+
+  const recognize = () => {
+    if (!host?.recognizePage) return;
+    void host.recognizePage(id, page, language);
+  };
+
+  const copy = (lines: readonly OcrLine[]) => {
+    const store = editorStore.getState();
+    const clipboard = typeof navigator === 'undefined' ? undefined : navigator.clipboard;
+    if (!clipboard) {
+      store.setStatusMessage(format(t.ocr.copyFailed, { reason: t.ocr.noClipboard }));
+      return;
+    }
+    clipboard
+      .writeText(ocrText(lines))
+      .then(() => store.setStatusMessage(format(t.ocr.copied, { count: lines.length })))
+      .catch((error: unknown) =>
+        store.setStatusMessage(format(t.ocr.copyFailed, { reason: describeError(error) })),
+      );
+  };
+
+  const lines = state?.status === 'done' ? state.lines : [];
+  const onListKey = (event: ReactKeyboardEvent<HTMLOListElement>) => {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'c' && focus) {
+      const line = lineAt(doc.ocr?.[focus.page], focus.line);
+      if (line) {
+        event.preventDefault();
+        copy([line]);
+      }
+    }
+  };
+
+  return (
+    <PanelFrame className="mg-ocr-panel">
+      <div className="mg-ocr-controls">
+        <label className="mg-ocr-language">
+          <span>{t.ocr.language}</span>
+          <select
+            className="mg-input"
+            value={language}
+            onChange={(event) =>
+              editorStore.getState().setOcrLanguage(event.target.value as OcrLanguage)
+            }
+          >
+            {LANGUAGES.map((value) => (
+              <option key={value} value={value}>
+                {t.ocr.languages[value]}
+              </option>
+            ))}
+          </select>
+        </label>
+        <button
+          type="button"
+          className="mg-ocr-button mg-ocr-primary"
+          disabled={!canRecognize || busy}
+          onClick={recognize}
+        >
+          <Icon name="scan" size={14} />
+          {state?.status === 'running' ? t.ocr.recognizing : t.ocr.recognize}
+        </button>
+      </div>
+      {canRecognize ? (
+        <p
+          className={`mg-ocr-status${state?.status === 'failed' ? ' mg-ocr-error' : ''}`}
+          role="status"
+        >
+          {statusText(page, state)}
+        </p>
+      ) : (
+        <p className="mg-empty">{t.ocr.unavailable}</p>
+      )}
+      {state?.status === 'done' && state.stale ? (
+        <p className="mg-ocr-stale">{t.ocr.stale}</p>
+      ) : null}
+      <div
+        className="mg-ocr-find"
+        onKeyDown={(event) => {
+          // 查找框里 Enter 换下一处，Shift+Enter 换上一处
+          if (event.key === 'Enter' && event.target instanceof HTMLInputElement) {
+            event.preventDefault();
+            step(event.shiftKey ? -1 : 1);
+          }
+        }}
+      >
+        <span ref={findInput} className="mg-ocr-find-input">
+          <PanelSearch placeholder={t.ocr.find} value={query} onChange={search} />
+        </span>
+        <span className="mg-ocr-find-count" aria-live="polite">
+          {query
+            ? matches.length > 0
+              ? format(t.ocr.findCount, {
+                  at: focusAt < 0 ? 0 : focusAt + 1,
+                  total: matches.length,
+                })
+              : t.ocr.noMatches
+            : null}
+        </span>
+        <IconButton
+          icon="caretRight"
+          small
+          className="mg-ocr-previous"
+          label={t.ocr.previous}
+          disabled={matches.length === 0}
+          onClick={() => step(-1)}
+        />
+        <IconButton
+          icon="caretRight"
+          small
+          className="mg-ocr-next"
+          label={t.ocr.next}
+          disabled={matches.length === 0}
+          onClick={() => step(1)}
+        />
+      </div>
+      {lines.length > 0 ? (
+        <>
+          <ol className="mg-ocr-lines" onKeyDown={onListKey}>
+            {lines.map((line, index) => {
+              const ref = { page, line: index };
+              const on = sameLineRef(ref, focus);
+              const hit = matches.some((match) => sameLineRef(match, ref));
+              return (
+                <li
+                  key={index}
+                  className={`mg-ocr-line${on ? ' mg-on' : ''}${hit ? ' mg-hit' : ''}`}
+                >
+                  <button
+                    type="button"
+                    className="mg-ocr-line-text"
+                    aria-current={on}
+                    title={line.lowConfidence ? t.ocr.lowConfidence : undefined}
+                    onClick={() => reveal(ref, query)}
+                  >
+                    {line.lowConfidence ? (
+                      <span className="mg-ocr-low" role="img" aria-label={t.ocr.lowConfidence} />
+                    ) : null}
+                    <span className="mg-ocr-line-label">{line.text}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="mg-ocr-line-copy"
+                    title={t.ocr.copyLineTitle}
+                    onClick={() => copy([line])}
+                  >
+                    {t.ocr.copyLine}
+                  </button>
+                </li>
+              );
+            })}
+          </ol>
+          <button type="button" className="mg-ocr-button" onClick={() => copy(lines)}>
+            {t.ocr.copyPage}
+          </button>
+        </>
+      ) : null}
+      <p className="mg-ocr-hint">{t.ocr.hint}</p>
+    </PanelFrame>
+  );
+}
+
+function lineAt(state: OcrPageState | undefined, index: number): OcrLine | undefined {
+  return state?.status === 'done' ? state.lines[index] : undefined;
+}
+
+function statusText(page: number, state: OcrPageState | undefined): string {
+  const n = page + 1;
+  switch (state?.status) {
+    case 'running':
+      return format(t.ocr.running, { n });
+    case 'done':
+      return state.lines.length === 0
+        ? format(t.ocr.doneEmpty, { n })
+        : format(t.ocr.done, {
+            n,
+            count: state.lines.length,
+            seconds: (state.elapsedMs / 1000).toFixed(1),
+          });
+    case 'failed':
+      return format(t.ocr.failed, { n, reason: state.message });
+    default:
+      return format(t.ocr.notRecognized, { n });
+  }
+}
