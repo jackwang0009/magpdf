@@ -17,6 +17,7 @@ use magpdf_engine::edit::{
     Change, EditError, History, HitMode, ObjectId, ObjectStyle, ObjectSummary, ObjectText, Session,
     TextOutcome, ZOrder,
 };
+use magpdf_engine::image_component::{ImageAsset, ImageKind};
 use magpdf_engine::save::{SaveError, write_replacing};
 use magpdf_ipc::messages::{CheckboxParams, ComponentParams, DocInfo};
 use pdfium_sys::{
@@ -63,7 +64,7 @@ pub enum EngineError {
 }
 
 /// 一条修改文档的操作。
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum EditOp {
     Transform {
         ids: Vec<ObjectId>,
@@ -84,6 +85,11 @@ pub enum EditOp {
         page_id: u32,
         kind: ComponentKind,
         params: ComponentParams,
+        at: (f32, f32),
+    },
+    PlaceImage {
+        page_id: u32,
+        image: ImageAsset,
         at: (f32, f32),
     },
     /// 改组件参数。没给的参数沿用现在的值。
@@ -1098,6 +1104,11 @@ impl PdfiumState {
                     checkbox: patch_checkbox(None, params.checkbox),
                 };
                 session.place_component(page_id as usize, &spec, at)?.1
+            }
+            EditOp::PlaceImage { page_id, image, at } => {
+                session
+                    .place_image(page_id as usize, ImageKind::Image, image, at)?
+                    .1
             }
             EditOp::UpdateComponent { id, params } => {
                 let mut spec = session.component(id)?;

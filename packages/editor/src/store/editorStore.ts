@@ -46,6 +46,12 @@ export interface DocumentState {
 
 export type ComponentView = 'grid' | 'list';
 
+export type Placement = PlaceableComponent | { readonly documentId: string; readonly file: File };
+
+function placementFor(placement: Placement | null, documentId: string | null): Placement | null {
+  return typeof placement === 'string' || placement?.documentId === documentId ? placement : null;
+}
+
 export interface PointerInfo {
   readonly page: number;
   /** 页内坐标（pt） */
@@ -71,7 +77,7 @@ export interface EditorState {
   /** 折叠到右侧图标条里的面板 */
   readonly collapsedPanels: readonly PanelId[];
   /** 在组件面板里点了、等着在页面上点一下放下去的组件；没有时为 null */
-  readonly placing: PlaceableComponent | null;
+  readonly placing: Placement | null;
   /** 状态栏上的一句结果（如“已保存”，《交互设计》第 9 节），过几秒自己消失；没有时为 null */
   readonly statusMessage: { readonly text: string; readonly at: number } | null;
 
@@ -107,7 +113,7 @@ export interface EditorState {
   setFill(id: string, objectIds: readonly string[], color: string): void;
   /** 换掉历史记录（引擎的撤销栈变了）：`entries` 从打开时的样子数起，`at` 是现在在哪一条之后。 */
   setHistory(id: string, entries: readonly string[], at: number): void;
-  setPlacing(kind: PlaceableComponent | null): void;
+  setPlacing(placement: Placement | null): void;
   setStatusMessage(text: string | null): void;
   setTool(tool: ToolId): void;
   setToolOptions(options: Partial<ToolOptions>): void;
@@ -208,13 +214,15 @@ export function createEditorStore(): EditorStore {
               currentPage: 0,
               history: [t.history.opened],
             };
+        const activeDocumentId =
+          (options?.activate ?? true) || !state.activeDocumentId
+            ? snapshot.id
+            : state.activeDocumentId;
         set({
           documents: { ...state.documents, [snapshot.id]: doc },
           documentOrder: existing ? state.documentOrder : [...state.documentOrder, snapshot.id],
-          activeDocumentId:
-            (options?.activate ?? true) || !state.activeDocumentId
-              ? snapshot.id
-              : state.activeDocumentId,
+          activeDocumentId,
+          placing: placementFor(state.placing, activeDocumentId),
         });
       },
 
@@ -238,11 +246,20 @@ export function createEditorStore(): EditorStore {
           const index = state.documentOrder.indexOf(id);
           active = order[Math.min(index, order.length - 1)] ?? null;
         }
-        set({ documents, documentOrder: order, activeDocumentId: active, pointer: null });
+        set({
+          documents,
+          documentOrder: order,
+          activeDocumentId: active,
+          placing: placementFor(state.placing, active),
+          pointer: null,
+        });
       },
 
       activateDocument(id) {
-        if (get().documents[id] && get().activeDocumentId !== id) set({ activeDocumentId: id });
+        const state = get();
+        if (state.documents[id] && state.activeDocumentId !== id) {
+          set({ activeDocumentId: id, placing: placementFor(state.placing, id) });
+        }
       },
 
       setView(id, view) {
@@ -395,8 +412,8 @@ export function createEditorStore(): EditorStore {
         );
       },
 
-      setPlacing(kind) {
-        if (get().placing !== kind) set({ placing: kind });
+      setPlacing(placing) {
+        if (get().placing !== placing) set({ placing });
       },
 
       setStatusMessage(text) {

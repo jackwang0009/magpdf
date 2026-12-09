@@ -146,6 +146,19 @@ export function PropertiesPanel() {
           documentId={documentId}
         />
       ) : null}
+      {object.image ? (
+        <PropertySection title={t.components.items.image}>
+          <div className="mg-props-grid">
+            <span>{t.properties.imagePixels}</span>
+            <Field value={`${object.image.pixelWidth} × ${object.image.pixelHeight}`} unit="px" />
+            <span>{t.properties.imageDpi}</span>
+            <Field value={object.image.dpi.toFixed(1)} unit="dpi" />
+          </div>
+          {object.image.dpi < 149.95 ? (
+            <p className="mg-check-line mg-bad">{t.properties.imageLowDpi}</p>
+          ) : null}
+        </PropertySection>
+      ) : null}
       <PropertySection title={t.properties.transform}>
         <div className="mg-transform-grid">
           {transformFields.map(([axis, label]) => {
@@ -159,7 +172,16 @@ export function PropertiesPanel() {
                   value={b[axis]}
                   positive={size}
                   disabled={frozenHere || (size && fixedSize)}
-                  onCommit={(value) => transformTo({ ...b, [axis]: value })}
+                  onCommit={(value) => {
+                    const next = { ...b, [axis]: value };
+                    if (object.image && axis === 'width' && b.width > 0) {
+                      next.height *= value / b.width;
+                    }
+                    if (object.image && axis === 'height' && b.height > 0) {
+                      next.width *= value / b.height;
+                    }
+                    transformTo(next);
+                  }}
                 />
               </label>
             );

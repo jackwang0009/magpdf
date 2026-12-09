@@ -1,7 +1,10 @@
+import { MAX_IMAGE_FILE_BYTES } from '@magpdf/protocol';
 import { Icon, IconButton } from '@magpdf/ui';
+import { useRef } from 'react';
 import { COMPONENT_DRAG_TYPE, isPlaceable } from '../../document/components';
 import { format, t } from '../../i18n';
-import { useEditorStore } from '../../store/editorStore';
+import { editorStore, useEditorStore } from '../../store/editorStore';
+import { useEditorHost } from '../editorHost';
 import { useShellCommands } from '../shellContext';
 import { ComponentPreview } from './ComponentPreview';
 import type { ComponentId } from './ComponentPreview';
@@ -72,7 +75,7 @@ export function ComponentsPanel() {
           <ul className="mg-comp-items" data-view={view}>
             {items.map((item) => (
               <li key={item}>
-                <ComponentButton id={item} />
+                {item === 'image' ? <ImageButton /> : <ComponentButton id={item} />}
               </li>
             ))}
           </ul>
@@ -82,10 +85,7 @@ export function ComponentsPanel() {
   );
 }
 
-/**
- * 一个组件。能用的（文本、Code 128）点一下进入放置状态，再点页面放下去；也可以直接拖到页面上。
- * 别的组件 P1 才有，按钮是灰的。
- */
+/** 生成型组件可点击选中后再置入，也可从面板拖到页面。 */
 function ComponentButton({ id }: { readonly id: ComponentId }) {
   const placing = useEditorStore((s) => s.placing);
   const setPlacing = useEditorStore((s) => s.setPlacing);
@@ -111,6 +111,55 @@ function ComponentButton({ id }: { readonly id: ComponentId }) {
       <ComponentPreview id={id} />
       <span className="mg-comp-name">{name}</span>
     </button>
+  );
+}
+
+function ImageButton() {
+  const host = useEditorHost();
+  const documentId = useEditorStore((s) => s.activeDocumentId);
+  const placing = useEditorStore((s) => s.placing);
+  const input = useRef<HTMLInputElement>(null);
+  const name = t.components.items.image;
+  const enabled = Boolean(documentId && host?.documentEditor(documentId)?.placeImage);
+  const active =
+    placing !== null && typeof placing !== 'string' && placing.documentId === documentId;
+  return (
+    <>
+      <button
+        type="button"
+        className={`mg-comp-item${active ? ' mg-on' : ''}`}
+        title={enabled ? t.components.imageHint : t.components.imageNeedsPdf}
+        disabled={!enabled}
+        aria-pressed={active}
+        onClick={() => {
+          if (active) editorStore.getState().setPlacing(null);
+          else input.current?.click();
+        }}
+      >
+        <ComponentPreview id="image" />
+        <span className="mg-comp-name">{name}</span>
+      </button>
+      <input
+        ref={input}
+        hidden
+        type="file"
+        accept="image/png,image/jpeg,.png,.jpg,.jpeg"
+        aria-label={t.components.imageHint}
+        onChange={(event) => {
+          const file = event.currentTarget.files?.[0];
+          event.currentTarget.value = '';
+          const state = editorStore.getState();
+          if (!file || !documentId || state.activeDocumentId !== documentId || !enabled) return;
+          if (file.size > MAX_IMAGE_FILE_BYTES) {
+            state.setStatusMessage(
+              format(t.components.imageTooLarge, { n: MAX_IMAGE_FILE_BYTES / (1024 * 1024) }),
+            );
+            return;
+          }
+          state.setPlacing({ documentId, file });
+        }}
+      />
+    </>
   );
 }
 

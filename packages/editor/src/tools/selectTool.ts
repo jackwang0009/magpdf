@@ -269,12 +269,16 @@ function onPointerMove(
         bbox: state.bbox,
         ids: state.ids,
         startRects: state.startRects,
-        keepRatio: event.shift,
+        keepRatio: keepAspectRatio(ctx, state.ids, event.shift),
       };
       return transition(next, { type: 'overlay', overlay: { preview: scalePreview(next) } });
     }
     case 'scaling': {
-      const next = { ...state, currentDoc: event.doc, keepRatio: event.shift };
+      const next = {
+        ...state,
+        currentDoc: event.doc,
+        keepRatio: keepAspectRatio(ctx, state.ids, event.shift),
+      };
       return transition<SelectState>(next, {
         type: 'overlay',
         overlay: { preview: scalePreview(next) },
@@ -437,6 +441,11 @@ function objectsInDocRect(ctx: ToolContext, rect: Rect): string[] {
       ids.push(object.id);
   }
   return ids;
+}
+
+function keepAspectRatio(ctx: ToolContext, ids: readonly string[], shift: boolean): boolean {
+  const placedImage = ids.length === 1 && Boolean(ctx.objectById(ids[0]!)?.object.image);
+  return placedImage !== shift;
 }
 
 function rectsFor(ctx: ToolContext, ids: readonly string[]): Map<string, Rect> {

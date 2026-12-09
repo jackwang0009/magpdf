@@ -1,6 +1,5 @@
 import { metrics, palette } from '@magpdf/ui';
 import { COMPONENT_DRAG_TYPE, isPlaceable } from '../document/components';
-import type { PlaceableComponent } from '../document/components';
 import type { DocumentEditor, PageTransform } from '../document/documentEditor';
 import { linearHitTester } from '../document/hitTest';
 import { PageLayout } from '../document/pageLayout';
@@ -17,7 +16,7 @@ import { MM_PER_INCH, PT_PER_INCH, intersectRect, translateRect, unionRects } fr
 import type { Point, Rect, Size } from '../geometry';
 import { format, t } from '../i18n';
 import { findObject } from '../store/editorStore';
-import type { EditorStore } from '../store/editorStore';
+import type { EditorStore, Placement } from '../store/editorStore';
 import type {
   InteractionOverlay,
   ObjectRef,
@@ -1110,11 +1109,16 @@ export class CanvasController {
   };
 
   /** 把组件的左上角放在屏幕上这一点。点在页面外面时什么也不做，返回 false。 */
-  private placeComponent(kind: PlaceableComponent, screen: Point): boolean {
+  private placeComponent(placement: Placement, screen: Point): boolean {
     const hit = this.layout.pageAtPoint(screenToDoc(this.view, screen));
     if (!hit) return false;
-    if (this.editor) this.editor.placeComponent(hit.index, kind, hit.local);
-    else this.store.getState().placeComponent(this.documentId, hit.index, kind, hit.local);
+    if (typeof placement === 'string') {
+      if (this.editor) this.editor.placeComponent(hit.index, placement, hit.local);
+      else this.store.getState().placeComponent(this.documentId, hit.index, placement, hit.local);
+    } else {
+      if (placement.documentId !== this.documentId || !this.editor?.placeImage) return false;
+      this.editor.placeImage(hit.index, placement.file, hit.local);
+    }
     this.invalidate();
     return true;
   }

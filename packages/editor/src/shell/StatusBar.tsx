@@ -49,7 +49,11 @@ export function StatusBar() {
   } else if (objects.length > 1) {
     selectionText = format(t.status.selectionMany, { n: objects.length });
   }
-  if (placing) selectionText = format(t.components.placing, { name: componentName(placing) });
+  if (placing) {
+    selectionText = format(t.components.placing, {
+      name: typeof placing === 'string' ? componentName(placing) : t.components.items.image,
+    });
+  }
 
   return (
     <footer className="mg-status">

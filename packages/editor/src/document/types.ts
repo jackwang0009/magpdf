@@ -1,3 +1,4 @@
+import type { ImageInfo } from '@magpdf/protocol';
 import type { Rect } from '../geometry';
 import type {
   CheckboxOptions,
@@ -90,6 +91,7 @@ export interface PageObject {
   readonly appearance?: MockAppearance;
   /** 置入组件的种类和参数，属性面板据此显示、修改参数。 */
   readonly component?: { readonly kind: PlaceableComponent; readonly values: ComponentValues };
+  readonly image?: ImageInfo;
   /**
    * 本次打开以后新加的对象（置入的组件）。只能叠加内容的页上，原有的对象不能改，新加的可以（方案 2.3）。
    */

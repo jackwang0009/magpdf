@@ -25,6 +25,7 @@ export const METHOD = {
   HISTORY_LIST: 'history.list',
   HISTORY_JUMP: 'history.jump',
   COMP_PLACE: 'comp.place',
+  COMP_PLACE_IMAGE: 'comp.placeImage',
   COMP_UPDATE: 'comp.update',
   FIDELITY_CHECK: 'fidelity.check',
   RENDER_TILES: 'render.tiles',
@@ -72,3 +73,4 @@ export const ERROR_CODE = {
 
 /** `obj.list` 一次最多返回的条数；对象更多的页面用 `offset` 分几次取（《接口协议》5.3）。 */
 export const OBJ_LIST_MAX = 2000 as const;
+export const MAX_IMAGE_FILE_BYTES = 25165824 as const;

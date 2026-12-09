@@ -16,6 +16,8 @@ pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// 单帧上限 64 MB（《接口协议》3.2）。位图等大数据走共享内存。
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+/// 图片按 Base64 传输，为协议帧及其余字段留出空间。
+pub const MAX_IMAGE_FILE_BYTES: usize = 24 * 1024 * 1024;
 
 /// 任意 JSON 值（`serde_json::Value`）。生成 TypeScript 时写成 `unknown`，参数的具体类型由调用方按方法收窄。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -223,6 +225,7 @@ names! {
         HISTORY_LIST = "history.list";
         HISTORY_JUMP = "history.jump";
         COMP_PLACE = "comp.place";
+        COMP_PLACE_IMAGE = "comp.placeImage";
         COMP_UPDATE = "comp.update";
         FIDELITY_CHECK = "fidelity.check";
         RENDER_TILES = "render.tiles";
@@ -513,6 +516,10 @@ pub struct ObjectSummary {
     /// 原型只给类型和参数（见第 12 节）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comp: Option<ComponentInfo>,
+    // 由组件面板置入的图片信息。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub image: Option<ImageInfo>,
 }
 
 // ---- 组件（《接口协议》6.3）----
@@ -598,6 +605,31 @@ pub struct CompPlaceParams {
     pub params: ComponentParams,
     /// `[x, y]`，PDF 用户空间。
     pub at: [f32; 2],
+}
+
+/// `comp.placeImage` 的参数。at 为可见页面左上角坐标（y 向下、pt），data 为 PNG/JPEG 的 Base64。
+/// name 只传文件名，文档保存图片对象和文件名。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CompPlaceImageParams {
+    pub doc_id: u32,
+    pub base_version: u32,
+    pub page_id: u32,
+    pub at: [f32; 2],
+    pub name: String,
+    pub data: String,
+}
+
+/// 置入图片的信息。dpi 是置入后两个方向中较低的分辨率。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ImageInfo {
+    pub name: String,
+    pub pixel_width: u32,
+    pub pixel_height: u32,
+    pub dpi: f32,
 }
 
 /// 参数检查的结果（《接口协议》5.3 `Check`）。
@@ -1255,6 +1287,11 @@ mod tests {
             "/** `obj.list` 一次最多返回的条数；对象更多的页面用 `offset` 分几次取（《接口协议》5.3）。 */\n",
         );
         writeln!(out, "export const OBJ_LIST_MAX = {OBJ_LIST_MAX} as const;").unwrap();
+        writeln!(
+            out,
+            "export const MAX_IMAGE_FILE_BYTES = {MAX_IMAGE_FILE_BYTES} as const;"
+        )
+        .unwrap();
         out
     }
 

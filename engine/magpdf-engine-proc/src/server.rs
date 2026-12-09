@@ -11,8 +11,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use magpdf_engine::component::{ComponentKind, ComponentProblem};
 use magpdf_engine::edit::{Change, EditError, HitMode, ObjectId, ObjectSummary, ZOrder};
+use magpdf_engine::image_component::ImageAsset;
 use magpdf_engine::save::SaveError;
 use magpdf_ipc::frame::{self, Incoming};
 use magpdf_ipc::messages::{
@@ -779,19 +781,21 @@ async fn handle_request(
                 at: (p.at[0], p.at[1]),
             };
             let change = run_edit(engine, p.doc_id, Some(p.base_version), op, out).await?;
-            let comp_id = change
-                .pages
-                .iter()
-                .flat_map(|page| page.added.first())
-                .next()
-                .map(|id| id.0)
-                .ok_or_else(|| ErrorCode::Internal.error_with("置入之后找不到新对象"))?;
-            let result = CompPlaceResult {
-                comp_id,
-                version: wire_version(change.version),
-                checks: Vec::new(),
+            place_response(id, &change)
+        }
+        method::COMP_PLACE_IMAGE => {
+            let p: messages::CompPlaceImageParams = decode(params)?;
+            let image = tokio::task::spawn_blocking(move || decode_image(&p.name, &p.data))
+                .await
+                .map_err(|_| ErrorCode::Internal.error_with("图片读取失败"))?
+                .map_err(|problem| comp_invalid(&problem))?;
+            let op = EditOp::PlaceImage {
+                page_id: p.page_id,
+                image,
+                at: (p.at[0], p.at[1]),
             };
-            Ok(Some(frame::response_ok(id, &result)))
+            let change = run_edit(engine, p.doc_id, Some(p.base_version), op, out).await?;
+            place_response(id, &change)
         }
         method::COMP_UPDATE => {
             let p: CompUpdateParams = decode(params)?;
@@ -1097,6 +1101,42 @@ fn decode<T: serde::de::DeserializeOwned>(
         .map_err(|e| ErrorCode::InvalidArgument.error_with(format!("参数不合法：{e}")))
 }
 
+fn decode_image(name: &str, data: &str) -> std::result::Result<ImageAsset, ComponentProblem> {
+    const MAX_BYTES: usize = messages::MAX_IMAGE_FILE_BYTES;
+    let problem = |message: &str| ComponentProblem {
+        key: "image",
+        message: message.to_owned(),
+    };
+    let too_large = || problem("单张图片不能超过 24 MiB");
+    if data.len() > MAX_BYTES.div_ceil(3) * 4 {
+        return Err(too_large());
+    }
+    let bytes = STANDARD
+        .decode(data)
+        .map_err(|_| problem("图片数据不完整"))?;
+    if bytes.len() > MAX_BYTES {
+        return Err(too_large());
+    }
+    ImageAsset::decode(name, bytes)
+}
+
+fn place_response(
+    id: RequestId,
+    change: &Change,
+) -> std::result::Result<Option<Response>, RpcError> {
+    let comp_id = change
+        .pages
+        .iter()
+        .find_map(|page| page.added.first())
+        .ok_or_else(|| ErrorCode::Internal.error_with("置入之后找不到新对象"))?;
+    let result = CompPlaceResult {
+        comp_id: comp_id.0,
+        version: wire_version(change.version),
+        checks: Vec::new(),
+    };
+    Ok(Some(frame::response_ok(id, &result)))
+}
+
 /// 执行一条修改命令（或撤销、重做）：成功后先推送 `doc.changed`，再应答新的版本号。
 async fn apply_edit(
     engine: &Arc<Engine>,
@@ -1183,6 +1223,12 @@ fn wire_object(object: &ObjectSummary) -> messages::ObjectSummary {
         locked: false,
         pickable: object.pickable,
         added: object.added,
+        image: object.image.as_ref().map(|image| messages::ImageInfo {
+            name: image.name.clone(),
+            pixel_width: image.pixel_width,
+            pixel_height: image.pixel_height,
+            dpi: image.dpi,
+        }),
         comp: object.component.as_ref().map(|spec| ComponentInfo {
             kind: spec.kind.name().to_owned(),
             params: ComponentValues {

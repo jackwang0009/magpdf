@@ -16,6 +16,7 @@ magpdf-engine.workspace = true
 magpdf-ipc.workspace = true
 pdfium-sys.workspace = true
 anyhow.workspace = true
+base64 = "0.21"
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

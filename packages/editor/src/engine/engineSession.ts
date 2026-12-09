@@ -1,6 +1,7 @@
-import { ERROR_CODE, EVENT, METHOD, OBJ_LIST_MAX } from '@magpdf/protocol';
+import { ERROR_CODE, EVENT, MAX_IMAGE_FILE_BYTES, METHOD, OBJ_LIST_MAX } from '@magpdf/protocol';
 import type {
   Color,
+  CompPlaceImageParams,
   CompPlaceParams,
   CompPlaceResult,
   CompUpdateParams,
@@ -520,6 +521,7 @@ export class EngineSession implements EditorHost {
       deleteObjects: (ids) => on((document) => this.deleteObjects(document, ids)),
       placeComponent: (page, kind, at) =>
         on((document) => this.placeComponent(document, page, kind, at)),
+      placeImage: (page, file, at) => on((document) => this.placeImage(document, page, file, at)),
       updateComponent: (objectId, values) =>
         on((document) => this.updateComponent(document, objectId, values)),
       readText: async (objectId) => {
@@ -676,13 +678,47 @@ export class EngineSession implements EditorHost {
           return params;
         },
       );
-      const id = objectId(index, result.compId);
-      const listed = this.store
-        .getState()
-        .documents[document.id]?.snapshot.pages[index]?.objects.some((object) => object.id === id);
-      if (listed) this.store.getState().setSelection(document.id, [id]);
-      else document.selectWhenListed = id;
+      this.selectPlacedObject(document, index, result.compId);
     });
+  }
+
+  private placeImage(document: EngineDocument, index: number, file: File, at: Point): void {
+    const page = document.pages[index];
+    if (!page) return;
+    this.enqueue(document, [], async () => {
+      if (file.size > MAX_IMAGE_FILE_BYTES) {
+        throw new Error(
+          format(t.components.imageTooLarge, { n: MAX_IMAGE_FILE_BYTES / (1024 * 1024) }),
+        );
+      }
+      const data = await imageFileData(file);
+      const result = await this.command<CompPlaceResult>(
+        document,
+        METHOD.COMP_PLACE_IMAGE,
+        (docId, baseVersion) => {
+          const params: CompPlaceImageParams = {
+            docId,
+            baseVersion,
+            pageId: page.pageId,
+            at: [at.x, at.y],
+            name: file.name,
+            data,
+          };
+          return params;
+        },
+      );
+      this.selectPlacedObject(document, index, result.compId);
+    });
+  }
+
+  private selectPlacedObject(document: EngineDocument, index: number, engineId: number): void {
+    const id = objectId(index, engineId);
+    const state = this.store.getState();
+    const listed = state.documents[document.id]?.snapshot.pages[index]?.objects.some(
+      (object) => object.id === id,
+    );
+    if (listed) state.setSelection(document.id, [id]);
+    else document.selectWhenListed = id;
   }
 
   private updateComponent(
@@ -1084,15 +1120,34 @@ function toPageObject(page: number, summary: ObjectSummary, display: Matrix): Pa
   return {
     id: objectId(page, summary.id),
     type,
-    name: kind ? componentTitle(kind, comp!.params) : `${t.objectTypes[type]} ${summary.id}`,
+    name:
+      summary.image?.name ||
+      (kind ? componentTitle(kind, comp!.params) : `${t.objectTypes[type]} ${summary.id}`),
     bbox: summary.bbox
       ? userBoxToPageRect(display, summary.bbox)
       : { x: 0, y: 0, width: 0, height: 0 },
     ...(summary.locked ? { locked: true } : {}),
     ...(pickable ? {} : { pickable: false }),
     ...(kind && comp ? { component: { kind, values: { ...comp.params } } } : {}),
+    ...(summary.image ? { image: summary.image } : {}),
     ...(summary.added ? { added: true } : {}),
   };
+}
+
+function imageFileData(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    const failed = () => reject(new Error(t.components.imageReadFailed));
+    reader.onerror = failed;
+    reader.onabort = failed;
+    reader.onload = () => {
+      const data = reader.result;
+      const comma = typeof data === 'string' ? data.indexOf(',') : -1;
+      if (typeof data === 'string' && comma >= 0) resolve(data.slice(comma + 1));
+      else failed();
+    };
+    reader.readAsDataURL(file);
+  });
 }
 
 /** 协议里的 RGB 颜色（分量 0–1）换成 `#rrggbb`。 */

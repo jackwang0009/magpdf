@@ -27,6 +27,7 @@ use pdfium_sys::{
 
 use crate::compare::{Thresholds, compare};
 use crate::component::{BuildError, ComponentKind, ComponentProblem, ComponentSpec};
+use crate::image_component::{ImageAsset, ImageInfo, ImageKind, opacity_component};
 
 /// 对象在一次会话内的稳定编号（《接口协议》5.1）。只在会话内有效，不写进文件。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -53,6 +54,8 @@ pub struct ObjectSummary {
     pub pickable: bool,
     /// 对象是组件时的参数。
     pub component: Option<ComponentSpec>,
+    /// 图片组件保留的显示名、像素与当前置入分辨率。
+    pub image: Option<ImageInfo>,
     /// 本次会话里新加的：只能叠加内容的页上也能改它。
     pub added: bool,
 }
@@ -927,10 +930,62 @@ impl<'lib> Session<'lib> {
         at: (f32, f32),
     ) -> Result<(ObjectId, Change)> {
         spec.validate().map_err(EditError::Component)?;
+        let label = format!("置入{}", spec.kind.display_name());
+        self.place_object(page, label.trim_end().to_owned(), |page| {
+            spec.build(page, at.0, at.1)
+        })
+    }
+
+    /// 置入图片，左上角放在页面显示坐标 `at`，单位 pt。
+    pub fn place_image(
+        &mut self,
+        page: usize,
+        kind: ImageKind,
+        image: ImageAsset,
+        at: (f32, f32),
+    ) -> Result<(ObjectId, Change)> {
+        let geometry = self.doc.page_geometry(page)?;
+        self.place_object(page, kind.placement_label().to_owned(), |page| {
+            image.build(kind, page, geometry, at)
+        })
+    }
+
+    /// 调整图片印章或签名的图形状态，沿用对象、图像流和变换。
+    pub fn set_image_opacity(&mut self, id: ObjectId, opacity: f32) -> Result<Change> {
+        let alpha = opacity_component(opacity).map_err(EditError::Component)?;
+        self.doc.release_pages(KEPT_PAGES);
+        let (page, z) = self.locate(id)?;
+        let after = {
+            let page = self.doc.keep_page(page)?;
+            let object = page.object(z).ok_or(EditError::NoObject(id))?;
+            if ImageInfo::read(&object).is_none_or(|image| image.kind == ImageKind::Image) {
+                return Err(EditError::Component(ComponentProblem {
+                    key: "opacity",
+                    message: "请选择图片印章或签名".to_owned(),
+                }));
+            }
+            let mut color = object.fill_color().ok_or(EditError::NoFill)?;
+            color.a = alpha;
+            color
+        };
+        self.execute("调整不透明度", &[id], |id| Atom::Fill {
+            id,
+            before: None,
+            after,
+            keep_alpha: false,
+        })
+    }
+
+    fn place_object(
+        &mut self,
+        page: usize,
+        label: String,
+        build: impl FnOnce(&Page<'_>) -> std::result::Result<DetachedObject, BuildError>,
+    ) -> Result<(ObjectId, Change)> {
         self.doc.release_pages(KEPT_PAGES);
         let (count, object) = {
             let page_obj = self.doc.keep_page(page)?;
-            (page_obj.object_count(), spec.build(&page_obj, at.0, at.1)?)
+            (page_obj.object_count(), build(&page_obj)?)
         };
         let _ = page_ids(&mut self.ids, &mut self.next_id, page, count);
         self.next_id += 1;
@@ -943,8 +998,7 @@ impl<'lib> Session<'lib> {
         let mut log = ChangeLog::default();
         self.apply(&mut atom, true, &mut log)?;
         self.created.insert(id);
-        let label = format!("置入{}", spec.kind.display_name());
-        self.record(label.trim_end().to_owned(), vec![atom]);
+        self.record(label, vec![atom]);
         Ok((id, log.finish(self.version)))
     }
 
@@ -1678,6 +1732,7 @@ fn summary(
         bounds,
         pickable: !skipped_when_picking(object, bounds, page_box),
         component: ComponentSpec::read(object),
+        image: ImageInfo::read(object),
         added,
     }
 }
@@ -2579,6 +2634,95 @@ mod tests {
 
     fn summary_of(session: &mut Session<'_>, id: ObjectId) -> Option<super::ObjectSummary> {
         session.objects(0).unwrap().into_iter().find(|o| o.id == id)
+    }
+
+    #[test]
+    fn transparent_png_keeps_pixels_and_image_info_across_save() {
+        use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+        use pdfium_sys::{Document, RenderOptions};
+
+        use crate::image_component::{ImageAsset, ImageKind};
+
+        with_session(|session| {
+            let mut png = Vec::new();
+            let pixels = image::RgbaImage::from_fn(100, 60, |x, _| {
+                image::Rgba([255, 0, 0, if x < 50 { 255 } else { 0 }])
+            });
+            PngEncoder::new(&mut png)
+                .write_image(&pixels, 100, 60, ExtendedColorType::Rgba8)
+                .unwrap();
+            let asset = ImageAsset::decode("测试图片.png", png).unwrap();
+            let (id, _) = session
+                .place_image(0, ImageKind::Image, asset, (5.0, 64.0))
+                .unwrap();
+            let added = summary_of(session, id).unwrap();
+            assert!(added.added);
+            let info = added.image.unwrap();
+            assert_eq!((info.pixel_width, info.pixel_height), (100, 60));
+            assert!((info.dpi - 150.0).abs() < 0.01);
+            session.undo().unwrap();
+            assert!(summary_of(session, id).is_none());
+            session.redo().unwrap();
+
+            let render = |doc: &Document<'_>| {
+                doc.page(0)
+                    .unwrap()
+                    .render(RenderOptions::default())
+                    .unwrap()
+            };
+            let before = render(session.document());
+            assert_eq!(before.pixel(18, 80), [0, 0, 255, 255]);
+            assert_eq!(before.pixel(40, 80), [DARK.b, DARK.g, DARK.r, 255]);
+            let saved = session.save_full().unwrap();
+            let doc = Document::load_shared(session.lib, saved.bytes, None).unwrap();
+            let mut reopened = Session::from_document(session.lib, doc);
+            let reopened_info = reopened
+                .objects(0)
+                .unwrap()
+                .into_iter()
+                .find_map(|object| object.image)
+                .unwrap();
+            assert_eq!(reopened_info, info);
+            assert_eq!(render(reopened.document()), before);
+        });
+    }
+
+    #[test]
+    fn jpeg_is_placed_in_display_coordinates_and_embedded_without_reencoding() {
+        use image::{ExtendedColorType, codecs::jpeg::JpegEncoder};
+        use pdfium_sys::{Document, RenderOptions};
+
+        use crate::image_component::{ImageAsset, ImageKind};
+
+        let _guard = crate::pdfium_lock::lock();
+        let lib = Library::init().unwrap();
+        let pdf = build_minimal_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [10 20 210 120] /Rotate 90 >>".to_vec(),
+        ]);
+        let doc = Document::load_bytes(&lib, pdf, None).unwrap();
+        let mut session = Session::from_document(&lib, doc);
+        let mut jpeg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg, 85)
+            .encode(
+                &[200, 30, 10].repeat(120 * 60),
+                120,
+                60,
+                ExtendedColorType::Rgb8,
+            )
+            .unwrap();
+        let asset = ImageAsset::decode("sample.jpg", jpeg.clone()).unwrap();
+        session
+            .place_image(0, ImageKind::Image, asset, (8.0, 18.0))
+            .unwrap();
+        let page = session.document().page(0).unwrap();
+        let rendered = page.render(RenderOptions::default()).unwrap();
+        assert_eq!(rendered.pixel(4, 30), [255; 4]);
+        let [blue, _, red, _] = rendered.pixel(25, 35);
+        assert!(red > 180 && blue < 35);
+        let saved = session.save_full().unwrap();
+        assert!(saved.bytes.windows(jpeg.len()).any(|bytes| bytes == jpeg));
     }
 
     #[test]

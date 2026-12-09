@@ -6,6 +6,7 @@ mod checkbox;
 pub mod component;
 mod date_component;
 pub mod edit;
+pub mod image_component;
 pub mod roundtrip;
 pub mod save;
 mod text_stamp;

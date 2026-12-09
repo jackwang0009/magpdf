@@ -21,6 +21,7 @@ pub mod edit;
 mod error;
 mod font;
 mod geom;
+mod image;
 mod library;
 mod object;
 mod page;

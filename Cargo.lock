@@ -2015,6 +2015,7 @@ name = "magpdf-engine"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "image",
  "magpdf-components",
  "magpdf-content",
  "magpdf-text",
@@ -2030,6 +2031,7 @@ name = "magpdf-engine-proc"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.21.7",
  "magpdf-engine",
  "magpdf-ipc",
  "pdfium-sys",
