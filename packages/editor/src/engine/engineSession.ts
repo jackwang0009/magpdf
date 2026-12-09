@@ -218,6 +218,10 @@ export class EngineSession implements EditorHost {
     return this.documents.get(documentId)?.editor;
   }
 
+  waitForEdits(documentId: string): Promise<void> {
+    return this.documents.get(documentId)?.queue ?? Promise.resolve();
+  }
+
   /**
    * 保存（方案 9.1；原型只有完整重写）。排在这份文档的修改命令后面，等它们都有了结果再存。另存为时主进程弹对话框。
    * 成功了状态栏写“已保存”，文档的路径、标题、“已修改”标记随 `doc.saved` 更新；失败弹提示。不会拒绝。

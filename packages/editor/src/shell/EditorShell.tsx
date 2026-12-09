@@ -132,6 +132,7 @@ export function EditorShell({
   const closingRef = useRef(closing);
   closingRef.current = closing;
   const [closingBusy, setClosingBusy] = useState(false);
+  const checkingClose = useRef(false);
 
   const closePanel = useCallback(
     (id: string) => {
@@ -156,16 +157,23 @@ export function EditorShell({
 
   /** 关掉这几份文档（`exit` 为真时是关掉整个程序）；有没保存的修改就先问。 */
   const requestClose = useCallback(
-    (ids: readonly string[], exit: boolean) => {
-      // 已经在问了（比如用户又点了一次窗口的关闭按钮），不叠第二个对话框
-      if (closingRef.current) return;
-      const unsaved = ids.filter(
-        (id) =>
-          Boolean(host?.saveDocument && host.documentEditor(id)) &&
-          store.getState().documents[id]?.snapshot.dirty,
-      );
-      if (unsaved.length === 0) finishClose(ids, exit);
-      else setClosing({ ids, unsaved, exit });
+    async (ids: readonly string[], exit: boolean) => {
+      if (checkingClose.current || closingRef.current) return;
+      checkingClose.current = true;
+      try {
+        for (const id of ids) canvasRegistry.get(id)?.commitTextEdit();
+        // 点关闭按钮会让原位输入框失焦，改字命令可能刚排入队列，未保存标记还没更新。
+        if (host?.waitForEdits) await Promise.all(ids.map((id) => host.waitForEdits?.(id)));
+        const unsaved = ids.filter(
+          (id) =>
+            Boolean(host?.saveDocument && host.documentEditor(id)) &&
+            store.getState().documents[id]?.snapshot.dirty,
+        );
+        if (unsaved.length === 0) finishClose(ids, exit);
+        else setClosing({ ids, unsaved, exit });
+      } finally {
+        checkingClose.current = false;
+      }
     },
     [host, store, finishClose],
   );
@@ -189,7 +197,7 @@ export function EditorShell({
   // 用户点了窗口的关闭按钮：问过要不要保存再让宿主关
   useEffect(() => {
     if (!host?.onExitRequest) return undefined;
-    return host.onExitRequest(() => requestClose(store.getState().documentOrder, true));
+    return host.onExitRequest(() => void requestClose(store.getState().documentOrder, true));
   }, [host, store, requestClose]);
 
   const doc = useStoreDoc(store);
@@ -312,7 +320,7 @@ export function EditorShell({
           closeActiveDocument();
           return true;
         case 'file.exit':
-          if (host?.exit) requestClose(store.getState().documentOrder, true);
+          if (host?.exit) void requestClose(store.getState().documentOrder, true);
           return true;
         case 'file.save':
         case 'file.saveAs': {
@@ -358,7 +366,7 @@ export function EditorShell({
 
     const closeActiveDocument = () => {
       const id = store.getState().activeDocumentId;
-      if (id) requestClose([id], false);
+      if (id) void requestClose([id], false);
     };
 
     const applyWorkspace = (id: WorkspaceId) => {
@@ -402,7 +410,7 @@ export function EditorShell({
       run,
       openDocument,
       closeActiveDocument,
-      closeDocument: (id) => requestClose([id], false),
+      closeDocument: (id) => void requestClose([id], false),
       applyWorkspace,
       runBenchmark: () => void startBenchmark(),
       toggleFrameStats: () => store.getState().toggleFrameStats(),

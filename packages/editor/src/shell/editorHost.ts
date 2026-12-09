@@ -16,6 +16,8 @@ export interface EditorHost {
   tileProvider(documentId: string): TileProvider | undefined;
   /** 某份文档的修改入口。不是宿主打开的文档返回 undefined，修改直接落在 store 的快照上。 */
   documentEditor(documentId: string): DocumentEditor | undefined;
+  /** 等待这份文档已提交的修改完成，关闭前用它核对未保存状态。 */
+  waitForEdits?(documentId: string): Promise<void>;
   /**
    * 保存（`saveAs` 为真时另存为，由主进程弹对话框）。等文档上在途的修改都有了结果再存。结果由宿主自己告诉
    * 用户（成功写状态栏，失败弹提示），返回的 Promise 不会拒绝：存好了是 true，没存（出错、另存为时取消、

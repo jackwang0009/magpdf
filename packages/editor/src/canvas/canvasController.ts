@@ -81,6 +81,12 @@ export interface CanvasControllerOptions {
   readonly cacheBytes?: number;
 }
 
+interface InlineTextEdit {
+  readonly target: ObjectRef;
+  readonly version: number;
+  field?: { readonly input: HTMLInputElement; readonly fontSize: number };
+}
+
 const DEFAULT_CACHE_BYTES = 96 * 1024 * 1024;
 const WHEEL_ZOOM_SENSITIVITY = 1 / 400;
 const STATS_PUSH_INTERVAL = 500;
@@ -175,6 +181,7 @@ export class CanvasController {
   private dragGaveUp: readonly string[] | null = null;
   /** 最近结束的一次拖动预览 */
   private lastDrag: DragPreviewInfo | null = null;
+  private textEdit: InlineTextEdit | null = null;
   private disposed = false;
 
   constructor(options: CanvasControllerOptions) {
@@ -249,6 +256,7 @@ export class CanvasController {
     canvasRegistry.delete(this.documentId);
     if (this.frameHandle !== null) cancelAnimationFrame(this.frameHandle);
     this.detachEvents();
+    this.closeTextEdit();
     this.resizeObserver?.disconnect();
     this.unsubscribe();
     this.dragLayers?.dispose();
@@ -438,6 +446,12 @@ export class CanvasController {
     this.invalidate();
   }
 
+  /** 关文档或点到框外时，按失焦规则提交已经输入的文字。 */
+  commitTextEdit(): void {
+    this.textEdit?.field?.input.blur();
+    this.closeTextEdit();
+  }
+
   invalidate(): void {
     if (this.disposed || this.frameHandle !== null) return;
     this.frameHandle = requestAnimationFrame(this.frame);
@@ -497,6 +511,7 @@ export class CanvasController {
     } else {
       this.setView(this.view);
     }
+    this.positionTextEdit();
     this.invalidate();
   }
 
@@ -519,6 +534,19 @@ export class CanvasController {
   ): void {
     const doc = state.documents[this.documentId];
     const prevDoc = previous.documents[this.documentId];
+    const edit = this.textEdit;
+    if (
+      edit &&
+      (!doc ||
+        state.activeDocumentId !== this.documentId ||
+        state.activeTool !== 'select' ||
+        doc.snapshot.version !== edit.version ||
+        doc.selection.length !== 1 ||
+        doc.selection[0] !== edit.target.object.id ||
+        (doc.snapshot.pages[edit.target.page]?.overlayOnly && !edit.target.object.added))
+    ) {
+      this.closeTextEdit();
+    }
     if (!doc) return;
     if (doc.snapshot !== this.snapshot) {
       this.onSnapshotChange(doc.snapshot);
@@ -550,6 +578,7 @@ export class CanvasController {
       this.updateCursor();
     }
     if (doc !== prevDoc || state.showRulers !== previous.showRulers) {
+      this.positionTextEdit();
       this.invalidate();
     }
   }
@@ -931,10 +960,136 @@ export class CanvasController {
     event.preventDefault();
   };
 
-  private readonly onDoubleClick = (): void => {
+  private readonly onDoubleClick = (event: MouseEvent): void => {
     // 抓手工具双击：适合页面（Photoshop 习惯）
-    if (this.tools.effective === 'hand') this.fitPage();
+    if (this.tools.effective === 'hand') {
+      this.fitPage();
+      return;
+    }
+    if (
+      this.tools.effective !== 'select' ||
+      event.button !== 0 ||
+      event.shiftKey ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      this.store.getState().placing
+    ) {
+      return;
+    }
+    const screen = this.screenPoint(event);
+    if (screen.x < 0 || screen.y < 0) return;
+    const id = this.hitAt(screen);
+    const target = id ? this.objectById(id) : undefined;
+    if (target?.object.type === 'text') void this.openTextEdit(target);
   };
+
+  /** 文字详情回来前，点到别处也要取消这次编辑，避免迟到的输入框抢走焦点。 */
+  private readonly onTextEditOutside = (event: PointerEvent): void => {
+    if (this.textEdit?.field?.input !== event.target) this.commitTextEdit();
+  };
+
+  private async openTextEdit(target: ObjectRef): Promise<void> {
+    const doc = this.document;
+    if (!doc) return;
+    this.closeTextEdit();
+    const state = this.store.getState();
+    if (doc.snapshot.pages[target.page]?.overlayOnly && !target.object.added) {
+      state.setStatusMessage(t.canvas.textOverlayOnly);
+      return;
+    }
+
+    const object = target.object;
+    state.setSelection(this.documentId, [object.id]);
+    const edit: InlineTextEdit = { target, version: doc.snapshot.version };
+    this.textEdit = edit;
+    document.addEventListener('pointerdown', this.onTextEditOutside, true);
+
+    const mock = object.appearance;
+    const info = this.editor
+      ? await this.editor.readText(object.id).catch(() => null)
+      : mock?.kind === 'text'
+        ? { content: mock.text, font: '', size: mock.fontSize, editable: true }
+        : null;
+    if (this.textEdit !== edit) return;
+    if (!info?.editable || /[\r\n]/.test(info.content)) {
+      this.closeTextEdit();
+      state.setStatusMessage(
+        info?.editable ? t.canvas.textSingleLine : info?.reason || t.properties.textUnreadable,
+      );
+      return;
+    }
+
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'mg-canvas-text-edit';
+    input.setAttribute('aria-label', t.canvas.editText);
+    input.spellcheck = false;
+    input.value = info.content;
+    if (info.font) input.style.fontFamily = JSON.stringify(info.font) + ', sans-serif';
+    edit.field = { input, fontSize: info.size };
+
+    const submit = (leaving: boolean) => {
+      if (this.textEdit !== edit) return;
+      const value = input.value;
+      const error = !value
+        ? t.properties.textEmpty
+        : /\p{Cc}/u.test(value)
+          ? t.canvas.textSingleLine
+          : null;
+      if (error && value !== info.content) {
+        state.setStatusMessage(error);
+        input.setAttribute('aria-invalid', 'true');
+        if (!leaving) return;
+      }
+      this.closeTextEdit();
+      if (error || value === info.content) return;
+      if (this.editor) this.editor.setText(object.id, value);
+      else state.setText(this.documentId, object.id, value);
+    };
+
+    let composing = false;
+    input.addEventListener('compositionstart', () => (composing = true));
+    input.addEventListener('compositionend', () => (composing = false));
+    input.addEventListener('input', () => input.removeAttribute('aria-invalid'));
+    input.addEventListener('keydown', (event) => {
+      if (composing || event.isComposing) return;
+      if (event.key === 'Escape' || event.key === 'Enter') {
+        event.preventDefault();
+        if (event.key === 'Escape') this.closeTextEdit();
+        else submit(false);
+      }
+    });
+    input.addEventListener('blur', () => submit(true));
+    this.container.append(input);
+    this.positionTextEdit();
+    input.focus({ preventScroll: true });
+    input.select();
+  }
+
+  private positionTextEdit(): void {
+    const edit = this.textEdit;
+    if (!edit?.field) return;
+    const { input, fontSize } = edit.field;
+    const rect = docRectToScreen(this.view, edit.target.docRect);
+    const font = Math.max(11, fontSize * cssPxPerPt(this.view.zoom));
+    const height = Math.max(rect.height, font * 1.2) + 4;
+    const left = rect.x + this.rulerOffset - 4;
+    const width = Math.min(Math.max(64, rect.width + 8), this.containerSize.width - left);
+    input.style.left = left + 'px';
+    input.style.top = rect.y + this.rulerOffset + (rect.height - height) / 2 + 'px';
+    input.style.width = Math.max(0, width) + 'px';
+    input.style.height = height + 'px';
+    input.style.fontSize = font + 'px';
+  }
+
+  private closeTextEdit(): void {
+    const edit = this.textEdit;
+    if (!edit) return;
+    this.textEdit = null;
+    document.removeEventListener('pointerdown', this.onTextEditOutside, true);
+    edit.field?.input.remove();
+  }
 
   /** 从组件面板拖过来的才接，别的（文件、文字）不接。 */
   private readonly onDragOver = (event: DragEvent): void => {

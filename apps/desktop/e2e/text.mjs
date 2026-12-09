@@ -1,11 +1,11 @@
 /**
- * 改原有文字（方案 5.2 三级回退的原型）：点选页面上的一段文字，属性面板读出文字、字体、字号；改了回车，
- * 引擎生成新的文字对象换掉旧的，编号不变，画面跟着变。
+ * 覆盖画布上双击原位改字和属性面板改字。引擎按方案 5.2 生成新的文字对象，保留原对象的编号。
  *
  * 用 color-devicergb.pdf：文字是不嵌入的 Helvetica。走一遍：
- *   点文字 → 属性面板显示原文和 Helvetica → 改成英文：原字体写得出，不提示换字体，画面变了
- *   → 改成中文：原字体写不出，换成系统字体，状态栏提示“字体已替换为 …” → 撤销两步，回到原文
+ *   双击文字 → 原位编辑后按 Esc 放弃 → 属性面板改成英文，原字体写得出
+ *   → 双击原位改成中文，换成系统字体，状态栏提示“字体已替换为 …” → 撤销两步，回到原文
  *   → 历史记录面板里两步“改字”划掉了，点最上面那条一次重做两步，又是中文。
+ *   → 保存后再原位改字，直接点标签页关闭，等到保存提示后仍可取消关闭。
  *
  * 先构建发布版（步骤见 smoke.mjs 开头），再运行：
  *   node apps/desktop/e2e/text.mjs
@@ -16,7 +16,8 @@
  * 结果打印成一行 JSON，截图存到 tests/out/e2e/。测试窗口不抢焦点，不动真实的鼠标键盘。
  */
 import assert from 'node:assert/strict';
-import { mkdirSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
   cleanUp,
@@ -34,13 +35,15 @@ import {
 const appBin = resolve(
   process.env.MAGPDF_DESKTOP_BIN ?? join(repo, 'target/release/magpdf-desktop.exe'),
 );
-const pdf = join(repo, 'tests/corpus/synthetic/color-devicergb.pdf');
+const scratch = mkdtempSync(join(tmpdir(), 'magpdf-text-e2e-'));
+const pdf = join(scratch, 'color-devicergb.pdf');
+copyFileSync(join(repo, 'tests/corpus/synthetic/color-devicergb.pdf'), pdf);
 const shots = join(repo, 'tests/out/e2e');
 mkdirSync(shots, { recursive: true });
 
 /** 第 1 页上第一段点得中的文字：编号、包围盒（页面坐标，pt）、中心在窗口里的位置、截图用的区域。 */
-function firstText(page) {
-  return page.evaluate(() => {
+function firstText(page, objectId = null) {
+  return page.evaluate((objectId) => {
     const state = window.__magpdf.store.getState();
     const doc = state.documents[state.activeDocumentId];
     const controller = window.__magpdf.controller();
@@ -53,6 +56,7 @@ function firstText(page) {
       x >= box.x && x <= box.x + box.width && y >= box.y && y <= box.y + box.height;
     for (let i = 0; i < objects.length; i++) {
       const { id, type, bbox, pickable } = objects[i];
+      if (objectId && id !== objectId) continue;
       if (type !== 'text' || pickable === false || bbox.width * scale < 5) continue;
       const [cx, cy] = [bbox.x + bbox.width / 2, bbox.y + bbox.height / 2];
       if (objects.slice(i + 1).some((above) => contains(above.bbox, cx, cy))) continue;
@@ -75,7 +79,7 @@ function firstText(page) {
       };
     }
     return null;
-  });
+  }, objectId);
 }
 
 const statusMessage = (page) =>
@@ -87,7 +91,7 @@ async function panelShows(page, content, what) {
   await waitFor(what, async () => (await input.inputValue().catch(() => null)) === content, 5_000);
 }
 
-const { app, port, scratch } = await launchApp(appBin, [pdf]);
+const { app, port } = await launchApp(appBin, [pdf], { scratch });
 let browser;
 try {
   let page;
@@ -112,6 +116,14 @@ try {
   const original = await input.inputValue();
   const panel = page.locator('.mg-panel', { has: input });
   assert.match(await panel.textContent(), /Helvetica/);
+  const inline = page.locator('.mg-canvas-text-edit');
+  await page.mouse.dblclick(target.center.x, target.center.y);
+  await inline.waitFor({ timeout: 5_000 });
+  assert.equal(await inline.inputValue(), original);
+  await inline.fill('Cancelled');
+  await inline.press('Escape');
+  assert.equal(await inline.count(), 0);
+  assert.equal((await documentState(page)).version, before.version);
   await parkMouse(page);
   const shotBefore = await page.screenshot({ clip: target.clip });
 
@@ -128,9 +140,15 @@ try {
   assert.ok(!shotEnglish.equals(shotBefore), '画面上的文字变了');
   await page.screenshot({ path: join(shots, 'text-english.png') });
 
-  // 3. 改成中文：换成系统字体，状态栏提示
-  await page.locator('#mg-text-content').fill('提单号 0042');
-  await page.locator('#mg-text-content').press('Enter');
+  // 3. 在画布上原位改成中文：换成系统字体，状态栏提示
+  const edited = await firstText(page, target.id);
+  assert.ok(edited, '改成英文的文字应该还可以点中');
+  await page.mouse.dblclick(edited.center.x, edited.center.y);
+  await inline.waitFor({ timeout: 5_000 });
+  assert.equal(await inline.inputValue(), 'MagPDF 123');
+  await inline.fill('提单号 0042');
+  await page.screenshot({ path: join(shots, 'text-inline.png') });
+  await inline.press('Control+Enter');
   await editSettled(page, 2, '改成中文');
   await panelShows(page, '提单号 0042', '面板读到中文');
   const notice = await waitFor('状态栏提示换了字体', () => statusMessage(page), 3_000);
@@ -181,6 +199,35 @@ try {
   await parkMouse(page);
   await page.screenshot({ path: join(shots, 'text-history.png') });
 
+  // 6. 保存后从干净状态开始，点关闭时提交原位文字，关闭流程等命令完成再判断是否需要提示。
+  await page.mouse.click(corner.x, corner.y);
+  await page.keyboard.press('Control+s');
+  await waitFor(
+    '保存后文档是干净的',
+    () =>
+      page.evaluate(() => {
+        const state = window.__magpdf.store.getState();
+        return !state.documents[state.activeDocumentId].snapshot.dirty;
+      }),
+    5_000,
+  );
+  const savedText = await firstText(page, target.id);
+  assert.ok(savedText, '保存后应该还可以选中原来的文字');
+  await page.mouse.dblclick(savedText.center.x, savedText.center.y);
+  await inline.waitFor({ timeout: 5_000 });
+  await inline.fill('提单号 0044');
+  await page.locator('.mg-doc-tab-close').evaluate((button) => {
+    button.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+    button.click();
+  });
+  const saveQuestion = page.getByRole('alertdialog', {
+    name: '要保存对“color-devicergb.pdf”的修改吗？',
+  });
+  await saveQuestion.waitFor({ timeout: 5_000 });
+  await saveQuestion.getByRole('button', { name: '取消' }).click();
+  await editSettled(page, 7, '关标签时提交改字');
+  await panelShows(page, '提单号 0044', '取消关闭后仍显示刚改的字');
+
   console.log(
     JSON.stringify({
       object: target.id,
@@ -189,6 +236,7 @@ try {
       chineseNotice: notice,
       undone: true,
       historyJump: listed.length,
+      askedBeforeClose: true,
     }),
   );
 } finally {

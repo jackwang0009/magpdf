@@ -388,6 +388,9 @@ export const zhCN = {
   canvas: {
     webglUnavailable: 'WebGL2 不可用，无法显示画布',
     label: '画布',
+    editText: '编辑页面文字',
+    textOverlayOnly: '这一页只能添加内容，无法修改原有文字',
+    textSingleLine: '原位编辑仅支持单行文字',
   },
   host: {
     noticeTitle: '提示',

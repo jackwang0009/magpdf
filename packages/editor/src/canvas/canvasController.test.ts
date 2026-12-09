@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 // 控制器要往容器里放 canvas，需要 DOM；编辑器包的其他测试都是纯逻辑，跑在 node 环境里。
+import { metrics } from '@magpdf/ui';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { COMPONENT_DEFAULTS, COMPONENT_DRAG_TYPE } from '../document/components';
-import type { DocumentEditor, PageTransform } from '../document/documentEditor';
+import type { DocumentEditor, PageTransform, TextInfo } from '../document/documentEditor';
 import { createMockDocument } from '../document/mockDocument';
 import { transformRect } from '../document/pageSpace';
 import type { Rect } from '../geometry';
@@ -277,6 +278,135 @@ describe('工具产生的修改交给谁', () => {
     } finally {
       controller.dispose();
     }
+  });
+
+  describe('双击原位改字', () => {
+    const info: TextInfo = { content: 'BL NO. 0042', font: 'Helvetica', size: 12, editable: true };
+
+    function mountText(readText: DocumentEditor['readText'] = async () => info) {
+      vi.spyOn(GlTileRenderer, 'create').mockReturnValue(stubRenderer());
+      vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(
+        new DOMRect(0, 0, 800, 600),
+      );
+      const { editor, calls } = recordingEditor();
+      const read = vi.fn(readText);
+      const { controller, container, store } = mount({ editor: { ...editor, readText: read } });
+      const overlay = container.querySelector('.mg-canvas-overlay')!;
+      const page = store.getState().documents.doc!.snapshot.pages[0]!;
+      const object = page.objects.find(({ appearance }) => appearance?.kind === 'text')!;
+      const doubleClick = () => {
+        const view = controller.view;
+        const scale = cssPxPerPt(view.zoom);
+        const rect = controller.pageLayout.pageRect(0);
+        const box = object.bbox;
+        overlay.dispatchEvent(
+          new MouseEvent('dblclick', {
+            bubbles: true,
+            clientX: metrics.rulerSize + (rect.x + box.x + box.width / 2 - view.x) * scale,
+            clientY: metrics.rulerSize + (rect.y + box.y + box.height / 2 - view.y) * scale,
+          }),
+        );
+      };
+      const field = () => container.querySelector<HTMLInputElement>('.mg-canvas-text-edit');
+      const open = async () => {
+        doubleClick();
+        await vi.waitFor(() => expect(field()).not.toBeNull());
+        return field()!;
+      };
+      return { controller, store, object, read, calls, doubleClick, field, open };
+    }
+
+    function press(input: HTMLInputElement, key: string, options: KeyboardEventInit = {}) {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, ...options }));
+    }
+
+    it('在文字位置聚焦，缩放时跟随，输入法选词期间不提交也不退出', async () => {
+      const { controller, store, object, read, calls, field, open } = mountText();
+      try {
+        const input = await open();
+        expect(read).toHaveBeenCalledExactlyOnceWith(object.id);
+        expect(document.activeElement).toBe(input);
+        expect(input.value).toBe(info.content);
+        const left = parseFloat(input.style.left);
+        const page = controller.pageLayout.pageRect(0);
+        const zoom = controller.view.zoom;
+        expect(left + 4).toBeCloseTo(
+          metrics.rulerSize + (page.x + object.bbox.x - controller.view.x) * cssPxPerPt(zoom),
+        );
+        controller.zoomAtPoint({ x: 0, y: 0 }, zoom * 2);
+        expect(parseFloat(input.style.left)).not.toBe(left);
+
+        input.dispatchEvent(new CompositionEvent('compositionstart'));
+        input.value = '提单号 0043';
+        press(input, 'Enter');
+        press(input, 'Escape');
+        expect(calls).toEqual([]);
+        expect(field()).toBe(input);
+        input.dispatchEvent(new CompositionEvent('compositionend'));
+        press(input, 'Enter', { isComposing: true });
+        expect(calls).toEqual([]);
+
+        press(input, 'Enter', { ctrlKey: true });
+        input.dispatchEvent(new FocusEvent('blur'));
+        expect(field()).toBeNull();
+        expect(calls).toEqual([['setText', object.id, '提单号 0043']]);
+        expect(store.getState().documents.doc!.snapshot.version).toBe(0);
+      } finally {
+        controller.dispose();
+      }
+    });
+
+    it('空字提示并保留输入框，Esc 放弃，点到框外时提交', async () => {
+      const { controller, store, object, calls, field, open } = mountText();
+      try {
+        let input = await open();
+        input.value = '';
+        press(input, 'Enter');
+        expect(input.getAttribute('aria-invalid')).toBe('true');
+        expect(store.getState().statusMessage?.text).toBe(t.properties.textEmpty);
+        input.value = '放弃这次修改';
+        press(input, 'Escape');
+        expect(field()).toBeNull();
+        expect(calls).toEqual([]);
+
+        input = await open();
+        input.value = '点到框外';
+        document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+        expect(field()).toBeNull();
+        expect(calls).toEqual([['setText', object.id, '点到框外']]);
+      } finally {
+        controller.dispose();
+      }
+    });
+
+    it('先点到别处时丢弃迟到的文字详情，保真受限的对象也不读', async () => {
+      let completeRead!: (value: TextInfo) => void;
+      const pending = new Promise<TextInfo>((resolve) => {
+        completeRead = resolve;
+      });
+      const { controller, store, read, doubleClick, field } = mountText(() => pending);
+      try {
+        doubleClick();
+        expect(read).toHaveBeenCalledTimes(1);
+        document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+        completeRead(info);
+        await pending;
+        await Promise.resolve();
+        expect(field()).toBeNull();
+
+        const snapshot = store.getState().documents.doc!.snapshot;
+        store.getState().updateSnapshot('doc', {
+          ...snapshot,
+          pages: [{ ...snapshot.pages[0]!, overlayOnly: { reason: '测试' } }],
+        });
+        doubleClick();
+        expect(field()).toBeNull();
+        expect(read).toHaveBeenCalledTimes(1);
+        expect(store.getState().statusMessage?.text).toBe(t.canvas.textOverlayOnly);
+      } finally {
+        controller.dispose();
+      }
+    });
   });
 });
 
