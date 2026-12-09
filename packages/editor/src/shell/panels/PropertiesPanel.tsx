@@ -1,19 +1,51 @@
-import { Field, Icon, SectionHeader } from '@magpdf/ui';
+import { Field, Icon } from '@magpdf/ui';
 import { useEffect, useState } from 'react';
-import type { KeyboardEvent } from 'react';
-import { checkComponent, componentName, sizeLabel } from '../../document/components';
+import type { KeyboardEvent, ReactNode } from 'react';
+import {
+  checkComponent,
+  DEFAULT_STAMP_BORDER,
+  DEFAULT_STAMP_COLOR,
+  QR_EC_LEVELS,
+  sizeLabel,
+  STAMP_BORDERS,
+  TEXT_STAMP_PRESETS,
+} from '../../document/components';
 import type { ComponentProblem, ComponentValues } from '../../document/components';
+import { DATE_FORMATS, DEFAULT_DATE_FORMAT } from '../../document/dates';
 import type { StyleInfo, TextInfo } from '../../document/documentEditor';
 import { rectToRectMatrix, rotationMatrix } from '../../document/pageSpace';
 import type { PageObject } from '../../document/types';
-import { ptToMm } from '../../geometry';
+import { mmToPt, ptToMm } from '../../geometry';
 import type { Rect } from '../../geometry';
-import { t } from '../../i18n';
+import { format, t } from '../../i18n';
 import { activeDocument, editorStore, useEditorStore } from '../../store/editorStore';
 import { overlayOnlyDetail } from '../DocumentBanner';
 import { useEditorHost } from '../editorHost';
 import { MmField } from '../MmField';
+import { objectTypeIcons } from './objectTypeIcons';
 import { PanelFrame } from './PanelFrame';
+
+const transformFields = [
+  ['x', t.options.x],
+  ['y', t.options.y],
+  ['width', t.options.w],
+  ['height', t.options.h],
+] as const;
+
+function PropertySection({
+  title,
+  children,
+}: {
+  readonly title: string;
+  readonly children: ReactNode;
+}) {
+  return (
+    <section className="mg-property-section">
+      <h3>{title}</h3>
+      {children}
+    </section>
+  );
+}
 
 /** 属性面板：单个对象显示变换与组件参数；多选显示数量；空选显示提示。 */
 export function PropertiesPanel() {
@@ -25,7 +57,7 @@ export function PropertiesPanel() {
   );
   if (objects.length === 0) {
     return (
-      <PanelFrame>
+      <PanelFrame className="mg-properties-panel">
         <p className="mg-empty">{t.properties.noSelection}</p>
       </PanelFrame>
     );
@@ -42,7 +74,7 @@ export function PropertiesPanel() {
     ) : null;
   if (objects.length > 1) {
     return (
-      <PanelFrame>
+      <PanelFrame className="mg-properties-panel">
         {readOnly}
         <p className="mg-empty">
           {t.properties.multiSelection.replace('{n}', String(objects.length))}
@@ -76,88 +108,30 @@ export function PropertiesPanel() {
     }
   };
   return (
-    <PanelFrame>
-      {readOnly}
+    <PanelFrame key={`${documentId}:${object.id}`} className="mg-properties-panel">
       <div className="mg-props-head">
-        <span className="mg-props-name">{object.name}</span>
-        {object.type === 'component' && (object.componentKind || object.component) ? (
-          <span className="mg-badge">
-            <Icon name="components" size={11} />
-            {t.properties.componentBadge}
-          </span>
-        ) : null}
+        <span className="mg-props-object-icon">
+          <Icon name={objectTypeIcons[object.type]} size={16} />
+        </span>
+        <div className="mg-props-identity">
+          <h2 className="mg-props-name" title={object.name}>
+            {object.name}
+          </h2>
+          <p className="mg-props-meta">
+            {t.objectTypes[object.type]} · {format(t.layers.pageRow, { n: entry.page.index + 1 })}
+          </p>
+        </div>
       </div>
-      <SectionHeader title={t.properties.transform} />
-      <div className="mg-props-grid">
-        <label>{t.options.x}</label>
-        <MmField
-          key={`x${b.x}`}
-          label={t.options.x}
-          value={b.x}
-          disabled={frozenHere}
-          onCommit={(x) => transformTo({ ...b, x })}
-        />
-        <label>{t.options.y}</label>
-        <MmField
-          key={`y${b.y}`}
-          label={t.options.y}
-          value={b.y}
-          disabled={frozenHere}
-          onCommit={(y) => transformTo({ ...b, y })}
-        />
-        <label>{t.options.w}</label>
-        <MmField
-          key={`w${b.width}`}
-          label={t.options.w}
-          value={b.width}
-          positive
-          disabled={frozenHere || fixedSize}
-          onCommit={(width) => transformTo({ ...b, width })}
-        />
-        <label>{t.options.h}</label>
-        <MmField
-          key={`h${b.height}`}
-          label={t.options.h}
-          value={b.height}
-          positive
-          disabled={frozenHere || fixedSize}
-          onCommit={(height) => transformTo({ ...b, height })}
-        />
-        <label>{t.properties.rotation}</label>
-        <RotateField
-          disabled={frozenHere || !host?.documentEditor(documentId)}
-          onCommit={(degrees) =>
-            host?.documentEditor(documentId)?.transformObjects([
-              {
-                page: entry.page.index,
-                ids: [object.id],
-                matrix: rotationMatrix({ x: b.x + b.width / 2, y: b.y + b.height / 2 }, degrees),
-              },
-            ])
-          }
-        />
-      </div>
-      {fixedSize && !frozenHere ? (
-        <p className="mg-props-hint">{t.properties.componentSizeHint}</p>
-      ) : null}
+      {readOnly}
       {object.component ? (
         <ComponentFields
           // 参数变了（引擎重新生成之后、撤销之后）输入框跟着换成新的值
-          key={`${object.id}|${object.component.values.content}|${object.component.values.size}`}
+          key={JSON.stringify(object.component.values)}
           component={object.component}
           readOnly={frozenHere}
           apply={applyComponent}
         />
       ) : null}
-      {object.component || object.type === 'component' ? null : (
-        <ColorFields
-          // 文档版本变了（改了颜色、撤销了）重新读一遍
-          key={`color|${object.id}|${doc.snapshot.version}`}
-          object={object}
-          readOnly={frozenHere}
-          documentId={documentId}
-        />
-      )}
       {object.type === 'text' ? (
         <TextFields
           // 文档版本变了（改了字、撤销了）重新读一遍
@@ -167,9 +141,58 @@ export function PropertiesPanel() {
           documentId={documentId}
         />
       ) : null}
+      <PropertySection title={t.properties.transform}>
+        <div className="mg-transform-grid">
+          {transformFields.map(([axis, label]) => {
+            const size = axis === 'width' || axis === 'height';
+            return (
+              <label key={axis} className="mg-transform-field">
+                <span aria-hidden>{label}</span>
+                <MmField
+                  key={b[axis]}
+                  label={label}
+                  value={b[axis]}
+                  positive={size}
+                  disabled={frozenHere || (size && fixedSize)}
+                  onCommit={(value) => transformTo({ ...b, [axis]: value })}
+                />
+              </label>
+            );
+          })}
+          <label className="mg-transform-field mg-transform-angle">
+            <span aria-hidden>{t.properties.rotation}</span>
+            <RotateField
+              disabled={frozenHere || !host?.documentEditor(documentId)}
+              onCommit={(degrees) =>
+                host?.documentEditor(documentId)?.transformObjects([
+                  {
+                    page: entry.page.index,
+                    ids: [object.id],
+                    matrix: rotationMatrix(
+                      { x: b.x + b.width / 2, y: b.y + b.height / 2 },
+                      degrees,
+                    ),
+                  },
+                ])
+              }
+            />
+          </label>
+        </div>
+        {fixedSize && !frozenHere ? (
+          <p className="mg-props-hint">{t.properties.componentSizeHint}</p>
+        ) : null}
+      </PropertySection>
+      {object.component || object.type === 'component' ? null : (
+        <ColorFields
+          // 文档版本变了（改了颜色、撤销了）重新读一遍
+          key={`color|${object.id}|${doc.snapshot.version}`}
+          object={object}
+          readOnly={frozenHere}
+          documentId={documentId}
+        />
+      )}
       {object.appearance?.kind === 'barcode' && !object.component ? (
-        <>
-          <SectionHeader title={t.properties.componentParams} />
+        <PropertySection title={t.properties.componentParams}>
           <div className="mg-props-grid">
             <label>{t.properties.codeType}</label>
             <Field value="Code 128" />
@@ -188,35 +211,24 @@ export function PropertiesPanel() {
           <p className="mg-check-line">
             <Icon name="check" size={12} /> {t.properties.sizeChecksPassed}
           </p>
-        </>
+        </PropertySection>
       ) : null}
-      {object.appearance?.kind === 'stamp' ? (
-        <>
-          <SectionHeader title={t.properties.componentParams} />
+      {object.appearance?.kind === 'stamp' && !object.component ? (
+        <PropertySection title={t.properties.componentParams}>
           <div className="mg-props-grid">
             <label>{t.properties.content}</label>
             <Field value={object.appearance.text} />
             <label>{t.properties.rotation}</label>
             <Field value={`${object.appearance.angle}°`} />
           </div>
-        </>
+        </PropertySection>
       ) : null}
-      <SectionHeader title={t.properties.name} />
-      <div className="mg-props-grid">
-        <label>{t.properties.type}</label>
-        <span className="mg-props-note">{t.objectTypes[object.type]}</span>
-        <label>{t.properties.page}</label>
-        <span className="mg-props-note">
-          {entry.page.index + 1} / {doc.snapshot.pages.length}
-        </span>
-      </div>
     </PanelFrame>
   );
 }
 
 /**
- * 置入的组件的参数：内容和尺寸（字号或条高）。回车或离开输入框时检查，通过了才交给引擎重新生成；
- * 不通过就在下面说明哪里不对，不发命令。
+ * 先检查置入组件的参数，再交给引擎重新生成。错误显示在同一节。
  */
 function ComponentFields({
   component,
@@ -228,69 +240,254 @@ function ComponentFields({
   readonly apply: (values: Partial<ComponentValues>) => void;
 }) {
   const { kind, values } = component;
+  const qr = kind === 'qr';
+  const date = kind === 'date';
+  const stamp = kind === 'textstamp';
+  const multiline = qr || stamp;
+  const initialSize = qr ? String(Number(ptToMm(values.size).toFixed(4))) : String(values.size);
+  const initialColor = values.color ?? DEFAULT_STAMP_COLOR;
+  const initialBorder = values.border ?? DEFAULT_STAMP_BORDER;
+  const initialDateFormat = values.dateFormat ?? DEFAULT_DATE_FORMAT;
   const [content, setContent] = useState(values.content);
-  const [size, setSize] = useState(String(values.size));
+  const [size, setSize] = useState(initialSize);
+  const [ecLevel, setEcLevel] = useState(values.ecLevel ?? 'M');
+  const [color, setColor] = useState(initialColor);
+  const [border, setBorder] = useState(initialBorder);
+  const [dateFormat, setDateFormat] = useState(initialDateFormat);
   const [problem, setProblem] = useState<ComponentProblem | null>(null);
-  const commit = () => {
-    const next = { content, size: Number(size) };
+  const commit = (
+    override: { content?: string; ecLevel?: string; border?: string; dateFormat?: string } = {},
+  ) => {
+    if (readOnly) return;
+    const numericSize = Number(size);
+    let nextSize = numericSize;
+    if (qr) {
+      nextSize = numericSize === Number(initialSize) ? values.size : mmToPt(numericSize);
+    }
+    const nextLevel = override.ecLevel ?? ecLevel;
+    const nextColor = normalizeHex(color) ?? color;
+    const nextBorder = override.border ?? border;
+    const nextDateFormat = override.dateFormat ?? dateFormat;
+    const next = {
+      content: override.content ?? content,
+      size: nextSize,
+      ...(qr ? { ecLevel: nextLevel } : {}),
+      ...(stamp ? { color: nextColor, border: nextBorder } : {}),
+      ...(date ? { dateFormat: nextDateFormat } : {}),
+    };
     const found = checkComponent(kind, next);
     setProblem(found);
     if (found) return;
-    const changed: { content?: string; size?: number } = {};
+    const changed: {
+      content?: string;
+      size?: number;
+      ecLevel?: string;
+      color?: string;
+      border?: string;
+      dateFormat?: string;
+    } = {};
     if (next.content !== values.content) changed.content = next.content;
     if (next.size !== values.size) changed.size = next.size;
+    if (qr && nextLevel !== (values.ecLevel ?? 'M')) changed.ecLevel = nextLevel;
+    if (date && nextDateFormat !== initialDateFormat) changed.dateFormat = nextDateFormat;
+    if (stamp) {
+      setColor(nextColor);
+      if (nextColor !== initialColor) changed.color = nextColor;
+      if (nextBorder !== initialBorder) changed.border = nextBorder;
+    }
     if (Object.keys(changed).length > 0) apply(changed);
   };
-  const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (event.key === 'Enter') commit();
+  const onKeyDown = (event: KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+    if (event.nativeEvent.isComposing) return;
+    if (
+      event.key === 'Enter' &&
+      (event.currentTarget.tagName !== 'TEXTAREA' || event.ctrlKey || event.metaKey)
+    ) {
+      event.preventDefault();
+      commit();
+    }
     if (event.key === 'Escape') {
       setContent(values.content);
-      setSize(String(values.size));
+      setSize(initialSize);
+      setEcLevel(values.ecLevel ?? 'M');
+      setColor(initialColor);
+      setBorder(initialBorder);
+      setDateFormat(initialDateFormat);
       setProblem(null);
     }
   };
   const bad = (key: ComponentProblem['key']) => (problem?.key === key ? ' mg-bad' : '');
   return (
-    <>
-      <SectionHeader title={t.properties.componentParams} />
-      <div className="mg-props-form">
-        <label>{t.properties.type}</label>
-        <span className="mg-props-note">{componentName(kind)}</span>
-        <label htmlFor="mg-comp-content">{t.properties.content}</label>
-        <input
-          id="mg-comp-content"
-          className={`mg-input${kind === 'code128' ? ' mg-mono' : ''}${bad('content')}`}
-          value={content}
-          disabled={readOnly}
-          spellCheck={false}
-          onChange={(event) => setContent(event.target.value)}
-          onBlur={commit}
-          onKeyDown={onKeyDown}
-        />
+    <PropertySection title={t.properties.componentParams}>
+      <div className={`mg-props-form${stamp ? ' mg-stamp-form' : ''}`}>
+        {stamp ? (
+          <>
+            <label htmlFor="mg-stamp-preset">{t.textStamp.preset}</label>
+            <select
+              id="mg-stamp-preset"
+              className="mg-input"
+              value={TEXT_STAMP_PRESETS.find((preset) => preset.content === content)?.id ?? ''}
+              disabled={readOnly}
+              onChange={(event) => {
+                const preset = TEXT_STAMP_PRESETS.find((entry) => entry.id === event.target.value);
+                if (!preset) return;
+                setContent(preset.content);
+                commit({ content: preset.content });
+              }}
+            >
+              <option value="" disabled>
+                {t.textStamp.custom}
+              </option>
+              {TEXT_STAMP_PRESETS.map(({ id }) => (
+                <option key={id} value={id}>
+                  {t.textStamp.presets[id]}
+                </option>
+              ))}
+            </select>
+          </>
+        ) : null}
+        <label htmlFor="mg-comp-content">
+          {date ? t.components.items.date : t.properties.content}
+        </label>
+        {multiline ? (
+          <textarea
+            id="mg-comp-content"
+            className={`mg-input mg-component-content${bad('content')}`}
+            value={content}
+            disabled={readOnly}
+            spellCheck={false}
+            onChange={(event) => setContent(event.target.value)}
+            onBlur={() => commit()}
+            onKeyDown={onKeyDown}
+          />
+        ) : (
+          <input
+            id="mg-comp-content"
+            className={`mg-input${kind === 'code128' ? ' mg-mono' : ''}${bad('content')}`}
+            type={date ? 'date' : 'text'}
+            min={date ? '0001-01-01' : undefined}
+            max={date ? '9999-12-31' : undefined}
+            value={content}
+            disabled={readOnly}
+            spellCheck={false}
+            onChange={(event) => setContent(event.target.value)}
+            onBlur={() => commit()}
+            onKeyDown={onKeyDown}
+          />
+        )}
+        {date ? (
+          <>
+            <label htmlFor="mg-comp-date-format">{t.properties.dateFormat}</label>
+            <select
+              id="mg-comp-date-format"
+              className={`mg-input${bad('dateFormat')}`}
+              value={dateFormat}
+              disabled={readOnly}
+              onChange={(event) => {
+                const selected = event.target.value;
+                setDateFormat(selected);
+                commit({ dateFormat: selected });
+              }}
+            >
+              {DATE_FORMATS.map((entry) => (
+                <option key={entry}>{entry}</option>
+              ))}
+            </select>
+          </>
+        ) : null}
         <label htmlFor="mg-comp-size">{sizeLabel(kind)}</label>
-        <input
-          id="mg-comp-size"
-          className={`mg-input${bad('size')}`}
-          type="number"
-          step="any"
-          value={size}
-          disabled={readOnly}
-          onChange={(event) => setSize(event.target.value)}
-          onBlur={commit}
-          onKeyDown={onKeyDown}
-        />
+        <span className="mg-props-number">
+          <input
+            id="mg-comp-size"
+            className={`mg-input${bad('size')}`}
+            type="number"
+            step="any"
+            value={size}
+            disabled={readOnly}
+            onChange={(event) => setSize(event.target.value)}
+            onBlur={() => commit()}
+            onKeyDown={onKeyDown}
+          />
+          <span className="mg-field-unit">{qr ? 'mm' : 'pt'}</span>
+        </span>
+        {qr ? (
+          <>
+            <label htmlFor="mg-comp-ec-level">{t.properties.ecLevel}</label>
+            <select
+              id="mg-comp-ec-level"
+              className={`mg-input${bad('ecLevel')}`}
+              value={ecLevel}
+              disabled={readOnly}
+              onChange={(event) => {
+                const level = event.target.value;
+                setEcLevel(level);
+                commit({ ecLevel: level });
+              }}
+            >
+              {QR_EC_LEVELS.map((level) => (
+                <option key={level}>{level}</option>
+              ))}
+            </select>
+          </>
+        ) : null}
+        {stamp ? (
+          <>
+            <label htmlFor="mg-stamp-color">{t.properties.colors}</label>
+            <span className="mg-color-field">
+              <span
+                className="mg-color-swatch"
+                style={{ background: normalizeHex(color) ?? initialColor }}
+                aria-hidden
+              />
+              <input
+                id="mg-stamp-color"
+                className={`mg-input mg-mono${bad('color')}`}
+                value={color}
+                disabled={readOnly}
+                spellCheck={false}
+                onChange={(event) => setColor(event.target.value)}
+                onBlur={() => commit()}
+                onKeyDown={onKeyDown}
+              />
+            </span>
+            <label htmlFor="mg-stamp-border">{t.textStamp.border}</label>
+            <select
+              id="mg-stamp-border"
+              className={`mg-input${bad('border')}`}
+              value={border}
+              disabled={readOnly}
+              onChange={(event) => {
+                const style = event.target.value;
+                setBorder(style);
+                commit({ border: style });
+              }}
+            >
+              {STAMP_BORDERS.map((style) => (
+                <option key={style} value={style}>
+                  {t.textStamp.borders[style]}
+                </option>
+              ))}
+            </select>
+          </>
+        ) : null}
       </div>
       {problem ? (
         <p className="mg-check-line mg-bad" role="alert">
           <Icon name="close" size={12} /> {problem.message}
         </p>
       ) : (
-        <p className="mg-props-hint">{t.properties.applyHint}</p>
+        <p className="mg-props-hint">
+          {multiline ? t.properties.multilineApplyHint : t.properties.applyHint}
+        </p>
       )}
-      <p className="mg-props-hint">
-        {kind === 'text' ? t.properties.textNote : t.properties.barcodeNote}
-      </p>
-    </>
+      {kind === 'text' || kind === 'code128' ? (
+        <p className="mg-props-hint">
+          {kind === 'text' ? t.properties.textNote : t.properties.barcodeNote}
+        </p>
+      ) : qr && !problem && values.size < mmToPt(0.3) ? (
+        <p className="mg-props-hint">{t.properties.qrSizeHint}</p>
+      ) : null}
+    </PropertySection>
   );
 }
 
@@ -342,12 +539,11 @@ function TextFields({
   if (info === null) return null;
   if (info === 'loading' || info === 'failed') {
     return (
-      <>
-        <SectionHeader title={t.properties.text} />
+      <PropertySection title={t.properties.text}>
         <p className="mg-props-hint">
           {info === 'loading' ? t.properties.textLoading : t.properties.textUnreadable}
         </p>
-      </>
+      </PropertySection>
     );
   }
   const locked = readOnly || !info.editable;
@@ -370,8 +566,7 @@ function TextFields({
     }
   };
   return (
-    <>
-      <SectionHeader title={t.properties.text} />
+    <PropertySection title={t.properties.text}>
       <div className="mg-props-form">
         <label htmlFor="mg-text-content">{t.properties.content}</label>
         <input
@@ -401,7 +596,7 @@ function TextFields({
           <p className="mg-props-hint">{t.properties.textEditNote}</p>
         </>
       )}
-    </>
+    </PropertySection>
   );
 }
 
@@ -515,15 +710,14 @@ function ColorFields({
     }
   };
   return (
-    <>
-      <SectionHeader title={t.properties.colors} />
+    <PropertySection title={t.properties.colors}>
       <div className="mg-props-form">
         {style.fill ? (
           <>
             <label htmlFor="mg-fill">{t.properties.fill}</label>
             <span className="mg-color-field">
               <span
-                className="mg-swatch"
+                className="mg-color-swatch"
                 style={{ background: normalizeHex(fill) ?? style.fill }}
                 aria-hidden
               />
@@ -543,8 +737,8 @@ function ColorFields({
         {style.stroke ? (
           <>
             <label>{t.properties.stroke}</label>
-            <span className="mg-color-field">
-              <span className="mg-swatch" style={{ background: style.stroke }} aria-hidden />
+            <span className="mg-color-field mg-color-readonly">
+              <span className="mg-color-swatch" style={{ background: style.stroke }} aria-hidden />
               <span className="mg-props-note mg-mono">{style.stroke}</span>
             </span>
           </>
@@ -557,13 +751,13 @@ function ColorFields({
       ) : style.fill && !readOnly ? (
         <p className="mg-props-hint">{t.properties.colorNote}</p>
       ) : null}
-    </>
+    </PropertySection>
   );
 }
 
 function Empty() {
   return (
-    <PanelFrame>
+    <PanelFrame className="mg-properties-panel">
       <p className="mg-empty">{t.documents.none}</p>
     </PanelFrame>
   );

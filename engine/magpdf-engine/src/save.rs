@@ -119,6 +119,10 @@ mod tests {
             kind: ComponentKind::Code128,
             content: content.to_owned(),
             size: 30.0,
+            ec_level: None,
+            color: None,
+            border: None,
+            date_format: None,
         }
     }
 

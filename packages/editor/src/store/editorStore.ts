@@ -2,7 +2,7 @@ import { createStore } from 'zustand/vanilla';
 import type { StoreApi } from 'zustand/vanilla';
 import { useStore } from 'zustand';
 import type { FrameStatsSummary } from '../canvas/frameStats';
-import { COMPONENT_DEFAULTS, mockComponentObject } from '../document/components';
+import { componentDefaults, mockComponentObject } from '../document/components';
 import type { ComponentValues, PlaceableComponent } from '../document/components';
 import type { DocumentSnapshot, PageObject } from '../document/types';
 import { arrangeZOrder } from '../document/zOrder';
@@ -297,7 +297,7 @@ export function createEditorStore(): EditorStore {
           const target = doc.snapshot.pages[page];
           if (!target) return doc;
           const objectId = `p${page}-c${++placedCount}`;
-          const object = mockComponentObject(objectId, kind, COMPONENT_DEFAULTS[kind], at);
+          const object = mockComponentObject(objectId, kind, componentDefaults(kind), at);
           const pages = doc.snapshot.pages.map((p) =>
             p === target ? { ...p, objects: [...p.objects, object] } : p,
           );

@@ -1,4 +1,4 @@
-//! 组件（方案第 11 节）的 P0 原型：“文本”和“Code 128 条码”两种。
+//! 桌面组件原型（方案第 11 节）：文本、日期、Code 128、QR 码和文字章。
 //!
 //! 组件在文件里是普通的页面对象，参数存在它的标记内容里（`/MagComponent << /type … /content … /size … >> BDC`），
 //! 存盘再打开还认得出来；改参数时按参数重新生成一个对象换掉旧的（方案 11.4）。
@@ -6,22 +6,26 @@
 //! 原型的参数对不上那套结构，故意用另一个名字，原型存出来的文件不会被当成正式的组件。
 //!
 //! 原型的限制：
-//! - 一个组件就是一个对象：文本是一个文字对象，条码是一个路径对象（每根条一个矩形子路径），条码下面不带可读的字。
+//! - 一个组件对应一个对象。文本和日期是文字对象，Code 128 是路径，QR 码和文字章是矢量 Form。
 //! - 文本只有一行。全是英文字母、数字和常见符号时用标准字体 Helvetica，不嵌入；有别的字（中文）时挑一份
 //!   覆盖这段文字的系统字体（先找黑体），只嵌用到的字（[`magpdf_text::compose`]），找不到就报参数不合法。
 //! - Code 128 是自己编的（全是数字且位数为偶数时用 C 码集，否则用 B 码集），没有用方案定的 Zint；
 //!   和 ZXing 的识别对过（`tests/prototypes/components/`）。
-//! - 改参数时只保留放置的位置（[`ComponentSpec::build`] 的锚点），用户做过的缩放、旋转不保留。
+//! - 改参数时保留放置的位置（[`ComponentSpec::build`] 的锚点）。日期和文字章同时保留旋转和缩放。
 
+use magpdf_components::qr;
 use magpdf_text::compose::{ComposeError, new_text_object};
 use magpdf_text::fontmatch::Family;
 use pdfium_sys::{DetachedObject, LoadedFont, Matrix, Page, PageObject, Rgba};
+
+use crate::{date_component, text_stamp};
 
 /// 标记内容的名字。
 pub const MARK: &str = "MagComponent";
 
 /// 文本组件最多几个字。
 const TEXT_MAX_CHARS: usize = 100;
+const PT_PER_MM: f32 = 72.0 / 25.4;
 
 /// 生成组件失败。
 #[derive(Debug, thiserror::Error)]
@@ -31,13 +35,18 @@ pub enum BuildError {
     /// 找不到能显示这些字的字体（或者嵌不进去），说明可以直接给用户看。
     #[error("{0}")]
     Font(String),
+    #[error("{}", .0.message)]
+    Parameter(ComponentProblem),
 }
 
 /// 组件的种类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComponentKind {
     Text,
+    Date,
     Code128,
+    Qr,
+    TextStamp,
 }
 
 impl ComponentKind {
@@ -45,7 +54,10 @@ impl ComponentKind {
     pub fn name(self) -> &'static str {
         match self {
             Self::Text => "text",
+            Self::Date => "date",
             Self::Code128 => "code128",
+            Self::Qr => "qr",
+            Self::TextStamp => "textstamp",
         }
     }
 
@@ -53,38 +65,51 @@ impl ComponentKind {
     pub fn display_name(self) -> &'static str {
         match self {
             Self::Text => "文本",
+            Self::Date => "日期",
             Self::Code128 => " Code 128 ",
+            Self::Qr => " QR 码",
+            Self::TextStamp => "文字章",
         }
     }
 
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "text" => Some(Self::Text),
+            "date" => Some(Self::Date),
             "code128" => Some(Self::Code128),
+            "qr" => Some(Self::Qr),
+            "textstamp" => Some(Self::TextStamp),
             _ => None,
         }
     }
 
-    /// 没给尺寸时用的：文本的字号、条码的条高（pt）。
+    /// 文本字号、Code 128 条高、QR 模块尺寸的默认值（pt）。
     pub fn default_size(self) -> f32 {
         match self {
-            Self::Text => 12.0,
+            Self::Text | Self::Date => 12.0,
             Self::Code128 => 36.0,
+            Self::Qr => 0.5 * PT_PER_MM,
+            Self::TextStamp => 16.0,
         }
     }
 
     /// 没给内容时用的。
-    pub fn default_content(self) -> &'static str {
-        match self {
+    pub fn default_content(self) -> String {
+        let sample = match self {
             Self::Text => "Text",
+            Self::Date => return date_component::today(),
             Self::Code128 => "SAMPLE-0001",
-        }
+            Self::Qr => "SAMPLE-QR-0001",
+            Self::TextStamp => "TELEX RELEASED",
+        };
+        sample.to_owned()
     }
 
     fn size_range(self) -> (f32, f32) {
         match self {
-            Self::Text => (4.0, 200.0),
+            Self::Text | Self::Date | Self::TextStamp => (4.0, 200.0),
             Self::Code128 => (10.0, 300.0),
+            Self::Qr => (0.1 * PT_PER_MM, 10.0 * PT_PER_MM),
         }
     }
 }
@@ -94,8 +119,12 @@ impl ComponentKind {
 pub struct ComponentSpec {
     pub kind: ComponentKind,
     pub content: String,
-    /// 文本的字号，或条码的条高，单位 pt。
+    /// 字号、条高或 QR 模块尺寸，单位 pt。
     pub size: f32,
+    pub ec_level: Option<String>,
+    pub color: Option<String>,
+    pub border: Option<String>,
+    pub date_format: Option<String>,
 }
 
 /// 条码一个模块的宽度（pt），约 0.35 mm。
@@ -115,8 +144,34 @@ impl ComponentSpec {
             key: "content",
             message: message.to_owned(),
         };
-        if self.content.is_empty() {
+        if self.content.is_empty() && self.kind != ComponentKind::Date {
             return Err(content("内容不能是空的"));
+        }
+        if self.kind != ComponentKind::Qr && self.ec_level.is_some() {
+            return Err(ComponentProblem {
+                key: "ecLevel",
+                message: "纠错等级用于 QR 码".to_owned(),
+            });
+        }
+        if self.kind != ComponentKind::Date && self.date_format.is_some() {
+            return Err(ComponentProblem {
+                key: "dateFormat",
+                message: "日期格式用于日期组件".to_owned(),
+            });
+        }
+        if self.kind != ComponentKind::TextStamp {
+            if self.color.is_some() {
+                return Err(ComponentProblem {
+                    key: "color",
+                    message: "此组件不支持这个颜色参数".to_owned(),
+                });
+            }
+            if self.border.is_some() {
+                return Err(ComponentProblem {
+                    key: "border",
+                    message: "边框参数用于文字章".to_owned(),
+                });
+            }
         }
         match self.kind {
             ComponentKind::Text => {
@@ -129,6 +184,9 @@ impl ComponentSpec {
                     return Err(content("文本最多 100 个字"));
                 }
             }
+            ComponentKind::Date => {
+                self.formatted_date()?;
+            }
             ComponentKind::Code128 => {
                 if !self.content.chars().all(|c| (' '..='~').contains(&c)) {
                     return Err(content(
@@ -139,19 +197,94 @@ impl ComponentSpec {
                     return Err(content("条码内容最多 48 个字符"));
                 }
             }
+            ComponentKind::Qr => {
+                if self.content.contains('\0') {
+                    return Err(content("QR 码内容不能包含空字符（NUL）"));
+                }
+                if self.content.len() > qr::MAX_INPUT_BYTES {
+                    return Err(content("内容超出 QR 码的容量"));
+                }
+                self.qr_correction()?;
+            }
+            ComponentKind::TextStamp => {
+                if self.content.trim().is_empty() {
+                    return Err(content("文字章内容不能是空的"));
+                }
+                if self
+                    .content
+                    .chars()
+                    .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+                {
+                    return Err(content("文字章内容含有无法显示的控制字符"));
+                }
+                if self.content.chars().count() > TEXT_MAX_CHARS {
+                    return Err(content("文字章最多 100 个字"));
+                }
+                self.stamp_style()?;
+            }
         }
         let (min, max) = self.kind.size_range();
         if !(self.size.is_finite() && (min..=max).contains(&self.size)) {
-            let what = match self.kind {
-                ComponentKind::Text => "字号",
-                ComponentKind::Code128 => "条高",
+            let message = match self.kind {
+                ComponentKind::Text | ComponentKind::Date | ComponentKind::TextStamp => {
+                    format!("字号要在 {min}–{max} pt 之间")
+                }
+                ComponentKind::Code128 => format!("条高要在 {min}–{max} pt 之间"),
+                ComponentKind::Qr => "模块尺寸要在 0.1–10 mm 之间".to_owned(),
             };
             return Err(ComponentProblem {
                 key: "size",
-                message: format!("{what}要在 {min}–{max} pt 之间"),
+                message,
             });
         }
         Ok(())
+    }
+
+    pub fn qr_level(&self) -> Option<&str> {
+        (self.kind == ComponentKind::Qr).then(|| self.ec_level.as_deref().unwrap_or("M"))
+    }
+
+    pub fn resolved_date_format(&self) -> Option<&str> {
+        (self.kind == ComponentKind::Date).then(|| {
+            self.date_format
+                .as_deref()
+                .unwrap_or(date_component::DEFAULT_FORMAT)
+        })
+    }
+
+    fn formatted_date(&self) -> Result<String, ComponentProblem> {
+        date_component::render(
+            &self.content,
+            self.date_format
+                .as_deref()
+                .unwrap_or(date_component::DEFAULT_FORMAT),
+        )
+    }
+
+    pub fn stamp_color(&self) -> Option<&str> {
+        (self.kind == ComponentKind::TextStamp)
+            .then(|| self.color.as_deref().unwrap_or(text_stamp::DEFAULT_COLOR))
+    }
+
+    pub fn stamp_border(&self) -> Option<&str> {
+        (self.kind == ComponentKind::TextStamp)
+            .then(|| self.border.as_deref().unwrap_or(text_stamp::DEFAULT_BORDER))
+    }
+
+    fn stamp_style(&self) -> Result<text_stamp::Style, ComponentProblem> {
+        text_stamp::Style::parse(
+            self.color.as_deref().unwrap_or(text_stamp::DEFAULT_COLOR),
+            self.border.as_deref().unwrap_or(text_stamp::DEFAULT_BORDER),
+        )
+    }
+
+    fn qr_correction(&self) -> Result<qr::ErrorCorrection, ComponentProblem> {
+        qr::correction_level(self.ec_level.as_deref().unwrap_or("M")).ok_or_else(|| {
+            ComponentProblem {
+                key: "ecLevel",
+                message: "QR 码纠错等级应为 L、M、Q 或 H".to_owned(),
+            }
+        })
     }
 
     /// 生成对象，锚点放在 `(left, top)`（PDF 用户空间），带上记参数的标记内容。还没插进页面。
@@ -162,43 +295,12 @@ impl ComponentSpec {
         left: f32,
         top: f32,
     ) -> Result<DetachedObject, BuildError> {
+        let mut form_height = None;
         let object = match self.kind {
-            ComponentKind::Text if !self.content.is_ascii() => {
-                let made = new_text_object(
-                    page.document(),
-                    page,
-                    &self.content,
-                    self.size,
-                    Matrix::translation(left, top - self.size),
-                    Family::Hei,
-                )
-                .map_err(|error| match error {
-                    ComposeError::NoFont { .. } => BuildError::Font(error.to_string()),
-                    ComposeError::Failed(reason) => {
-                        BuildError::Font(format!("这段文字的字体嵌不进去：{reason}"))
-                    }
-                })?;
-                DetachedObject::adopt(made.object)
-            }
-            ComponentKind::Text => {
-                let font = LoadedFont::load_standard(page.document(), "Helvetica")?;
-                // Helvetica 的大写字母高约 0.72 em：基线放在左上角往下一个字号的地方。
-                let object = PageObject::new_text(
-                    page,
-                    &font,
-                    self.size,
-                    Matrix::translation(left, top - self.size),
-                )?;
-                let object = DetachedObject::adopt(object);
-                let live = object.as_object();
-                live.set_text(&self.content)?;
-                live.set_fill_color(Rgba {
-                    r: 0,
-                    g: 0,
-                    b: 0,
-                    a: 255,
-                })?;
-                object
+            ComponentKind::Text => build_text(page, &self.content, self.size, left, top)?,
+            ComponentKind::Date => {
+                let date = self.formatted_date().map_err(BuildError::Parameter)?;
+                build_text(page, &date, self.size, left, top)?
             }
             ComponentKind::Code128 => {
                 let modules =
@@ -234,18 +336,88 @@ impl ComponentSpec {
                 })?;
                 object
             }
+            ComponentKind::Qr => self.build_qr(page, left, top)?,
+            ComponentKind::TextStamp => {
+                let style = self.stamp_style().map_err(BuildError::Parameter)?;
+                let (form, height) =
+                    text_stamp::build(page, &self.content, self.size, style, left, top)?;
+                form_height = Some(height.to_string());
+                form
+            }
         };
         let size = format!("{}", self.size);
-        object.as_object().add_string_mark(
-            page.document(),
-            MARK,
-            &[
-                ("type", self.kind.name()),
-                ("content", &self.content),
-                ("size", &size),
-            ],
-        )?;
+        let mut params = vec![
+            ("type", self.kind.name()),
+            ("content", self.content.as_str()),
+            ("size", size.as_str()),
+        ];
+        if let Some(level) = self.qr_level() {
+            params.push(("ecLevel", level));
+        }
+        if let Some(format) = self.resolved_date_format() {
+            params.push(("dateFormat", format));
+        }
+        if let (Some(color), Some(border), Some(height)) = (
+            self.stamp_color(),
+            self.stamp_border(),
+            form_height.as_deref(),
+        ) {
+            params.extend([("color", color), ("border", border), ("formHeight", height)]);
+        }
+        object
+            .as_object()
+            .add_string_mark(page.document(), MARK, &params)?;
         Ok(object)
+    }
+
+    fn build_qr(&self, page: &Page<'_>, left: f32, top: f32) -> Result<DetachedObject, BuildError> {
+        let level = self.qr_correction().map_err(BuildError::Parameter)?;
+        let code = qr::encode(&self.content, level).map_err(|_| {
+            BuildError::Parameter(ComponentProblem {
+                key: "content",
+                message: "当前纠错等级下，QR 码装不下这些内容".to_owned(),
+            })
+        })?;
+        let side = code.size() + 2 * qr::QUIET_ZONE;
+        // Form 局部坐标以模块为单位。白底让四周的静区不受页面底图影响。
+        let form = page
+            .document()
+            .create_form(side as f32, side as f32, |symbol| {
+                let white = new_qr_path()?;
+                rect_subpath(&white.as_object(), 0.0, 0.0, side as f32, side as f32)?;
+                attach_qr_path(symbol, white, 255)?;
+
+                let ink = new_qr_path()?;
+                let path = ink.as_object();
+                for row in 0..code.size() {
+                    let top = (side - qr::QUIET_ZONE - row) as f32;
+                    let mut col = 0;
+                    while col < code.size() {
+                        if !code.get_module(col, row) {
+                            col += 1;
+                            continue;
+                        }
+                        let start = col;
+                        while col < code.size() && code.get_module(col, row) {
+                            col += 1;
+                        }
+                        rect_subpath(
+                            &path,
+                            (start + qr::QUIET_ZONE) as f32,
+                            top - 1.0,
+                            (col + qr::QUIET_ZONE) as f32,
+                            top,
+                        )?;
+                    }
+                }
+                attach_qr_path(symbol, ink, 0)
+            })?;
+        form.as_object().set_matrix(Matrix {
+            e: left,
+            f: top - side as f32 * self.size,
+            ..Matrix::scale(self.size, self.size)
+        })?;
+        Ok(form)
     }
 
     /// 从对象的标记内容读回参数；不是组件时为 `None`。
@@ -260,8 +432,94 @@ impl ComponentSpec {
             kind,
             content,
             size,
+            ec_level: object.mark_string(MARK, "ecLevel"),
+            color: object.mark_string(MARK, "color"),
+            border: object.mark_string(MARK, "border"),
+            date_format: object.mark_string(MARK, "dateFormat"),
         })
     }
+}
+
+fn build_text(
+    page: &Page<'_>,
+    content: &str,
+    size: f32,
+    left: f32,
+    top: f32,
+) -> Result<DetachedObject, BuildError> {
+    // 基线放在锚点往下一个字号的位置，以便改字号时保留锚点。
+    let matrix = Matrix::translation(left, top - size);
+    if !content.is_ascii() {
+        let made = new_text_object(page.document(), page, content, size, matrix, Family::Hei)
+            .map_err(|error| match error {
+                ComposeError::NoFont { .. } => BuildError::Font(error.to_string()),
+                ComposeError::Failed(reason) => {
+                    BuildError::Font(format!("这段文字的字体嵌不进去：{reason}"))
+                }
+            })?;
+        return Ok(DetachedObject::adopt(made.object));
+    }
+    let font = LoadedFont::load_standard(page.document(), "Helvetica")?;
+    let object = DetachedObject::adopt(PageObject::new_text(page, &font, size, matrix)?);
+    let live = object.as_object();
+    live.set_text(content)?;
+    live.set_fill_color(Rgba {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: 255,
+    })?;
+    Ok(object)
+}
+
+pub(crate) fn preserve_top_anchor(
+    original: &PageObject<'_>,
+    replacement: &PageObject<'_>,
+    old_height: f32,
+    new_height: f32,
+) -> pdfium_sys::Result<()> {
+    if let Some(matrix) = original.matrix() {
+        // 锚点在局部坐标 (0, height)。沿用线性变换，只补偿高度带来的平移。
+        let change = old_height - new_height;
+        replacement.set_matrix(Matrix {
+            e: matrix.e + matrix.c * change,
+            f: matrix.f + matrix.d * change,
+            ..matrix
+        })?;
+    }
+    Ok(())
+}
+
+fn new_qr_path() -> pdfium_sys::Result<DetachedObject> {
+    PageObject::new_path(0.0, 0.0)
+        .map(DetachedObject::adopt)
+        .ok_or(pdfium_sys::Error::PageObject)
+}
+
+pub(crate) fn rect_subpath(
+    path: &PageObject<'_>,
+    left: f32,
+    bottom: f32,
+    right: f32,
+    top: f32,
+) -> pdfium_sys::Result<()> {
+    path.move_to(left, bottom)?;
+    path.line_to(right, bottom)?;
+    path.line_to(right, top)?;
+    path.line_to(left, top)?;
+    path.close_path()
+}
+
+fn attach_qr_path(page: &Page<'_>, mut object: DetachedObject, gray: u8) -> pdfium_sys::Result<()> {
+    let path = object.as_object();
+    path.set_path_fill(true, false)?;
+    path.set_fill_color(Rgba {
+        r: gray,
+        g: gray,
+        b: gray,
+        a: 255,
+    })?;
+    page.attach(&mut object, page.object_count())
 }
 
 /// Code 128 的 107 个符号（值 0–105 和终止符 106），每个是条、空交替的模块宽度（从条开始）。
@@ -363,6 +621,10 @@ mod tests {
             kind,
             content: content.to_owned(),
             size,
+            ec_level: None,
+            color: None,
+            border: None,
+            date_format: None,
         };
         assert!(spec(ComponentKind::Text, "Hello", 12.0).validate().is_ok());
         assert!(spec(ComponentKind::Text, "", 12.0).validate().is_err());

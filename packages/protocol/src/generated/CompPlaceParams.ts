@@ -2,7 +2,7 @@
 import type { ComponentParams } from "./ComponentParams";
 
 /**
- * `comp.place` 的参数。原型只认 `text` 和 `code128` 两种；`at` 只能是点，是组件左上角的位置
+ * `comp.place` 的参数。`at` 只能是点，是组件左上角的位置
  *（《接口协议》6.3 里还可以是矩形）。
  */
 export type CompPlaceParams = { docId: number, baseVersion: number, pageId: number, type: string, params: ComponentParams, 

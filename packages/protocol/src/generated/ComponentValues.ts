@@ -5,6 +5,6 @@
  */
 export type ComponentValues = { content: string, 
 /**
- * 文本的字号，或条码的条高（pt）。
+ * 字号、条高或 QR 模块尺寸（pt）。
  */
-size: number, };
+size: number, ecLevel?: string | null, color?: string | null, border?: string | null, dateFormat?: string | null, };

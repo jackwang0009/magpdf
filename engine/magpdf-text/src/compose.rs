@@ -36,10 +36,23 @@ pub fn new_text_object(
     matrix: Matrix,
     family: Family,
 ) -> Result<NewText, ComposeError> {
+    new_text_object_with_weight(doc, page, text, size, matrix, family, 400)
+}
+
+/// 新建文字，并按指定字重匹配可以嵌入的字体。
+pub fn new_text_object_with_weight(
+    doc: &Document<'_>,
+    page: &Page<'_>,
+    text: &str,
+    size: f32,
+    matrix: Matrix,
+    family: Family,
+    weight: i32,
+) -> Result<NewText, ComposeError> {
     let lib = FontLibrary::shared();
-    let Some(candidate) = covering_match(lib, family, 400, false, text) else {
+    let Some(candidate) = covering_match(lib, family, weight, false, text) else {
         let missing = lib
-            .best_match(family, 400, false)
+            .best_match(family, weight, false)
             .and_then(|c| lib.face(c).ok())
             .map(|face| coverage(&face, text).missing)
             .unwrap_or_else(|| text.chars().collect());

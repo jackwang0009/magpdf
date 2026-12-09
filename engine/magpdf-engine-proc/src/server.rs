@@ -768,16 +768,14 @@ async fn handle_request(
         method::COMP_PLACE => {
             let p: CompPlaceParams = decode(params)?;
             let Some(kind) = ComponentKind::parse(&p.kind) else {
-                return Err(ErrorCode::InvalidArgument.error_with(format!(
-                    "原型只能置入文本和 Code 128 条码，不认得 {}",
-                    p.kind
-                )));
+                return Err(
+                    ErrorCode::InvalidArgument.error_with(format!("不认识组件类型 {}", p.kind))
+                );
             };
             let op = EditOp::PlaceComponent {
                 page_id: p.page_id,
                 kind,
-                content: p.params.content,
-                size: p.params.size,
+                params: p.params,
                 at: (p.at[0], p.at[1]),
             };
             let change = run_edit(engine, p.doc_id, Some(p.base_version), op, out).await?;
@@ -799,8 +797,7 @@ async fn handle_request(
             let p: CompUpdateParams = decode(params)?;
             let op = EditOp::UpdateComponent {
                 id: ObjectId(p.comp_id),
-                content: p.params.content,
-                size: p.params.size,
+                params: p.params,
             };
             apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
         }
@@ -1191,6 +1188,10 @@ fn wire_object(object: &ObjectSummary) -> messages::ObjectSummary {
             params: ComponentValues {
                 content: spec.content.clone(),
                 size: spec.size,
+                ec_level: spec.qr_level().map(str::to_owned),
+                color: spec.stamp_color().map(str::to_owned),
+                border: spec.stamp_border().map(str::to_owned),
+                date_format: spec.resolved_date_format().map(str::to_owned),
             },
         }),
     }

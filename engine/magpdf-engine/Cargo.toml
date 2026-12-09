@@ -8,8 +8,10 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+chrono.workspace = true
 pdfium-sys.workspace = true
 magpdf-content.workspace = true
+magpdf-components.workspace = true
 magpdf-text.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

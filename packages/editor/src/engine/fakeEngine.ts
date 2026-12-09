@@ -30,6 +30,14 @@ import type {
   PageInfo,
   RpcError,
 } from '@magpdf/protocol';
+import {
+  checkComponent as validateComponent,
+  COMPONENT_DEFAULTS,
+  componentDefaults,
+  isPlaceable,
+  mockComponentObject,
+} from '../document/components';
+import type { ComponentValues } from '../document/components';
 import { arrangeZOrder } from '../document/zOrder';
 import { FakeTransport } from './fakeTransport';
 
@@ -46,7 +54,7 @@ export interface FakeObject {
   bbox: UserBox | null;
   readonly pickable?: boolean;
   /** 置入的组件。假引擎里组件都是这次会话新加的 */
-  comp?: { readonly type: string; params: { content: string; size: number } };
+  comp?: { readonly type: string; params: ComponentValues };
   /** 文字对象的文字（`obj.get` 的文字详情）。`reason` 有值时不能改 */
   text?: { content: string; font: string; readonly size: number; readonly reason?: string };
   /** 填充色、描边色（RGB，分量 0–1）；没有就是不填充、不描边 */
@@ -441,20 +449,46 @@ export class FakeEngine {
     const document = this.document(params.docId);
     this.checkVersion(document, params.baseVersion);
     const page = this.page(params.docId, params.pageId);
+    if (!isPlaceable(params.type)) throw invalid(`不认识组件类型 ${params.type}`);
+    const defaults =
+      params.type === 'text' ? COMPONENT_DEFAULTS.code128 : componentDefaults(params.type);
+    const ecLevel = params.params.ecLevel ?? defaults.ecLevel;
+    const color = params.params.color ?? defaults.color;
+    const border = params.params.border ?? defaults.border;
+    const dateFormat = params.params.dateFormat ?? defaults.dateFormat;
     const comp = {
       type: params.type,
       params: {
-        content: params.params.content ?? 'SAMPLE-0001',
-        size: params.params.size ?? 36,
+        content: params.params.content ?? defaults.content,
+        size: params.params.size ?? defaults.size,
+        ...(ecLevel != null ? { ecLevel } : {}),
+        ...(color != null ? { color } : {}),
+        ...(border != null ? { border } : {}),
+        ...(dateFormat != null ? { dateFormat } : {}),
       },
     };
     checkComponent(comp.type, comp.params);
     const id = Math.max(0, ...document.pages.flatMap((p) => p.objects.map((o) => o.id))) + 1;
     const [x, y] = params.at;
+    const qrSide = 29 * comp.params.size;
+    let kind: ObjectKind = 'path';
+    let bbox: UserBox = [x, y - comp.params.size, x + 100, y];
+    if (comp.type === 'qr') {
+      kind = 'form';
+      bbox = [x, y - qrSide, x + qrSide, y];
+    }
+    if (comp.type === 'textstamp' || comp.type === 'date') {
+      kind = comp.type === 'date' ? 'text' : 'form';
+      const { width, height } = mockComponentObject(String(id), comp.type, comp.params, {
+        x,
+        y,
+      }).bbox;
+      bbox = [x, y - height, x + width, y];
+    }
     const object: FakeObject = {
       id,
-      kind: 'path',
-      bbox: [x, y - comp.params.size, x + 100, y],
+      kind,
+      bbox,
       comp,
     };
     const index = document.pages.indexOf(page);
@@ -480,8 +514,13 @@ export class FakeEngine {
     const after = {
       type: before.type,
       params: {
+        ...before.params,
         content: params.params.content ?? before.params.content,
         size: params.params.size ?? before.params.size,
+        ...(params.params.ecLevel != null ? { ecLevel: params.params.ecLevel } : {}),
+        ...(params.params.color != null ? { color: params.params.color } : {}),
+        ...(params.params.border != null ? { border: params.params.border } : {}),
+        ...(params.params.dateFormat != null ? { dateFormat: params.params.dateFormat } : {}),
       },
     };
     checkComponent(after.type, after.params);
@@ -650,13 +689,14 @@ function invalid(detail: string): RpcError {
 }
 
 /** 和真引擎一样：条码只认 ASCII（文本什么字都行）；不合法时报 `E_COMP_INVALID`，`data.checks` 标出参数。 */
-function checkComponent(type: string, params: { content: string; size: number }): void {
-  if (type !== 'code128' || /^[\x20-\x7e]+$/.test(params.content)) return;
-  const message = 'Code 128 只能编码英文字母、数字和常见符号（ASCII 32–126）';
+function checkComponent(type: string, params: ComponentValues): void {
+  if (!isPlaceable(type)) throw invalid(`不认识组件类型 ${type}`);
+  const problem = validateComponent(type, params);
+  if (!problem) return;
   const error: RpcError = {
     code: ERROR_CODE.E_COMP_INVALID,
-    message,
-    data: { checks: [{ severity: 'error', key: 'content', message }] },
+    message: problem.message,
+    data: { checks: [{ severity: 'error', ...problem }] },
   };
   throw error;
 }

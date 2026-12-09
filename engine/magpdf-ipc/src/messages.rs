@@ -523,8 +523,16 @@ pub struct ObjectSummary {
 #[ts(export)]
 pub struct ComponentValues {
     pub content: String,
-    /// 文本的字号，或条码的条高（pt）。
+    /// 字号、条高或 QR 模块尺寸（pt）。
     pub size: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ec_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date_format: Option<String>,
 }
 
 /// [`ObjectSummary::comp`]。
@@ -532,7 +540,7 @@ pub struct ComponentValues {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct ComponentInfo {
-    /// `text` 或 `code128`。
+    /// `text`、`date`、`code128`、`qr` 或 `textstamp`。
     #[serde(rename = "type")]
     pub kind: String,
     pub params: ComponentValues,
@@ -547,9 +555,17 @@ pub struct ComponentParams {
     pub content: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ec_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date_format: Option<String>,
 }
 
-/// `comp.place` 的参数。原型只认 `text` 和 `code128` 两种；`at` 只能是点，是组件左上角的位置
+/// `comp.place` 的参数。`at` 只能是点，是组件左上角的位置
 ///（《接口协议》6.3 里还可以是矩形）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

@@ -182,6 +182,12 @@ impl PageObject<'_> {
         }
     }
 
+    /// 将对象与下面的内容按正片叠底混合。
+    pub fn set_multiply_blend(&self) {
+        // SAFETY: 页面对象有效，混合模式是静态的 NUL 结尾 PDF 名称。
+        unsafe { raw::FPDFPageObj_SetBlendMode(self.handle, c"Multiply".as_ptr()) };
+    }
+
     /// 在现有矩阵上叠加一个变换。
     ///
     /// 使用 `FPDFPageObj_Transform`（六个 double）：对路径对象会变换路径点本身，

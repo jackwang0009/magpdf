@@ -8,7 +8,8 @@ use std::sync::Arc;
 use crate::error::{Error, LoadError, Result};
 use crate::geom::{Matrix, Rect};
 use crate::library::Library;
-use crate::page::Page;
+use crate::object::PageObject;
+use crate::page::{DetachedObject, Page};
 use crate::raw;
 
 /// 页面的几何信息（尺寸、旋转、边界框），不需要把页面对象留在内存里。
@@ -159,12 +160,73 @@ impl<'lib> Document<'lib> {
 
     /// 新建一份空文档（还没有页面）。
     pub fn create(_lib: &'lib Library) -> Result<Self> {
+        Self::create_empty()
+    }
+
+    fn create_empty() -> Result<Self> {
         // SAFETY: 库已初始化；返回的文档句柄归 Document 所有。
         let handle = unsafe { raw::FPDF_CreateNewDocument() };
         if handle.is_null() {
             return Err(Error::Load(LoadError::last()));
         }
         Ok(Self::wrap(handle, Arc::new(Vec::new())))
+    }
+
+    /// 把绘制在临时空白页上的内容合成一个本文件的 Form 对象，尚未插入页面。
+    pub fn create_form(
+        &self,
+        width: f32,
+        height: f32,
+        draw: impl FnOnce(&Page<'_>) -> Result<()>,
+    ) -> Result<DetachedObject> {
+        let source = Self::create_empty()?;
+        let page = source.add_blank_page(0, width, height)?;
+        draw(&page)?;
+        page.generate_content()?;
+        self.import_form(&source)
+    }
+
+    /// 先在临时页上测量和绘制，随后用计算出的宽、高生成 Form 对象。
+    pub fn create_measured_form<E: From<Error>>(
+        &self,
+        draw: impl FnOnce(&Page<'_>) -> std::result::Result<(f32, f32), E>,
+    ) -> std::result::Result<(DetachedObject, (f32, f32)), E> {
+        let source = Self::create_empty()?;
+        let page = source.add_blank_page(0, 1.0, 1.0)?;
+        let (width, height) = draw(&page)?;
+        if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
+            return Err(Error::InvalidSize {
+                width: 0,
+                height: 0,
+            }
+            .into());
+        }
+        // SAFETY: 临时页句柄有效，两个框都用同一组已经校验的正尺寸。
+        unsafe {
+            raw::FPDFPage_SetMediaBox(page.raw_handle(), 0.0, 0.0, width, height);
+            raw::FPDFPage_SetCropBox(page.raw_handle(), 0.0, 0.0, width, height);
+        }
+        page.generate_content()?;
+        Ok((self.import_form(&source)?, (width, height)))
+    }
+
+    fn import_form(&self, source: &Self) -> Result<DetachedObject> {
+        // SAFETY: 源文档第 0 页已生成内容，两个文档句柄在调用期间有效。
+        let template = unsafe { raw::FPDF_NewXObjectFromPage(self.handle, source.handle, 0) };
+        if template.is_null() {
+            return Err(Error::PageObject);
+        }
+        // SAFETY: 模板由本函数持有，关闭模板不影响返回的独立表单对象。
+        let form = unsafe {
+            let form = raw::FPDF_NewFormObjectFromXObject(template);
+            raw::FPDF_CloseXObject(template);
+            form
+        };
+        if form.is_null() {
+            return Err(Error::PageObject);
+        }
+        // SAFETY: form 是尚未插入任何页面的新对象，所有权交给 DetachedObject。
+        Ok(DetachedObject::adopt(unsafe { PageObject::from_raw(form) }))
     }
 
     /// 插入一张空白页，尺寸单位是点。`index` 可以等于当前页数，表示追加。

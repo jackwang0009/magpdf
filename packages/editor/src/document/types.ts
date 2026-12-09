@@ -1,5 +1,5 @@
 import type { Rect } from '../geometry';
-import type { ComponentValues, PlaceableComponent } from './components';
+import type { ComponentValues, PlaceableComponent, StampBorder } from './components';
 
 /**
  * 界面持有的文档只读快照（方案 3.1）：对象列表、包围盒、少量属性。
@@ -58,6 +58,8 @@ export type MockAppearance =
       readonly color: string;
       /** 角度，度 */
       readonly angle: number;
+      readonly border?: StampBorder;
+      readonly fontSize?: number;
     };
 
 export interface PageObject {

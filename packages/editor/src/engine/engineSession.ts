@@ -35,7 +35,7 @@ import type {
   RpcError,
 } from '@magpdf/protocol';
 import type { TileProvider } from '../canvas/tileProvider';
-import { componentName, isPlaceable } from '../document/components';
+import { componentTitle, isPlaceable } from '../document/components';
 import type { ComponentValues, PlaceableComponent } from '../document/components';
 import type {
   DocumentEditor,
@@ -1080,9 +1080,7 @@ function toPageObject(page: number, summary: ObjectSummary, display: Matrix): Pa
   return {
     id: objectId(page, summary.id),
     type,
-    name: kind
-      ? `${componentName(kind)} · ${comp!.params.content}`
-      : `${t.objectTypes[type]} ${summary.id}`,
+    name: kind ? componentTitle(kind, comp!.params) : `${t.objectTypes[type]} ${summary.id}`,
     bbox: summary.bbox
       ? userBoxToPageRect(display, summary.bbox)
       : { x: 0, y: 0, width: 0, height: 0 },

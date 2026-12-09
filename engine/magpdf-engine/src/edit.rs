@@ -26,7 +26,7 @@ use pdfium_sys::{
 };
 
 use crate::compare::{Thresholds, compare};
-use crate::component::{BuildError, ComponentProblem, ComponentSpec};
+use crate::component::{BuildError, ComponentKind, ComponentProblem, ComponentSpec};
 
 /// 对象在一次会话内的稳定编号（《接口协议》5.1）。只在会话内有效，不写进文件。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -159,6 +159,7 @@ impl From<BuildError> for EditError {
     fn from(error: BuildError) -> Self {
         match error {
             BuildError::Pdfium(error) => Self::Pdfium(error),
+            BuildError::Parameter(problem) => Self::Component(problem),
             BuildError::Font(message) => Self::Component(ComponentProblem {
                 key: "content",
                 message,
@@ -1059,13 +1060,32 @@ impl<'lib> Session<'lib> {
             let bounds = object.bounds().ok_or(EditError::NoObject(id))?;
             // 包围盒的左上角不一定是放置时的锚点（文字的顶边在字形上）。按现在的参数在原点生成一份，
             // 量出包围盒相对锚点偏了多少，减回去就是锚点；不然每改一次文字都会往下漂。
-            let probe = current.build(&page_obj, 0.0, 0.0)?;
-            let offset = probe.as_object().bounds().ok_or(EditError::NoObject(id))?;
-            spec.build(
-                &page_obj,
-                bounds.left - offset.left,
-                bounds.top - offset.top,
-            )?
+            let (left, top) = match current.kind {
+                ComponentKind::Qr | ComponentKind::TextStamp | ComponentKind::Date => {
+                    (bounds.left, bounds.top)
+                }
+                _ => {
+                    let probe = current.build(&page_obj, 0.0, 0.0)?;
+                    let offset = probe.as_object().bounds().ok_or(EditError::NoObject(id))?;
+                    (bounds.left - offset.left, bounds.top - offset.top)
+                }
+            };
+            let replacement = spec.build(&page_obj, left, top)?;
+            if current.kind == spec.kind {
+                match current.kind {
+                    ComponentKind::Date => crate::component::preserve_top_anchor(
+                        &object,
+                        &replacement.as_object(),
+                        current.size,
+                        spec.size,
+                    )?,
+                    ComponentKind::TextStamp => {
+                        crate::text_stamp::preserve_transform(&object, &replacement.as_object())?;
+                    }
+                    _ => {}
+                }
+            }
+            replacement
         };
         let mut atom = Atom::Replace {
             id,
@@ -2532,6 +2552,10 @@ mod tests {
             kind: ComponentKind::Text,
             content: content.to_owned(),
             size,
+            ec_level: None,
+            color: None,
+            border: None,
+            date_format: None,
         }
     }
 
@@ -2540,11 +2564,180 @@ mod tests {
             kind: ComponentKind::Code128,
             content: content.to_owned(),
             size: height,
+            ec_level: None,
+            color: None,
+            border: None,
+            date_format: None,
         }
     }
 
     fn summary_of(session: &mut Session<'_>, id: ObjectId) -> Option<super::ObjectSummary> {
         session.objects(0).unwrap().into_iter().find(|o| o.id == id)
+    }
+
+    #[test]
+    fn date_component_preserves_calendar_day_and_pose_when_reformatted() {
+        with_session(|session| {
+            let initial = ComponentSpec {
+                kind: ComponentKind::Date,
+                date_format: Some("YYYY-MM-DD".to_owned()),
+                ..text_spec("2026-05-06", 12.0)
+            };
+            let (id, _) = session.place_component(0, &initial, (20.0, 70.0)).unwrap();
+            let turn = Matrix {
+                a: 0.8,
+                b: 0.6,
+                c: -0.6,
+                d: 0.8,
+                e: 20.0,
+                f: -5.0,
+            };
+            session.transform(&[id], turn).unwrap();
+            let anchor = turn.apply(20.0, 70.0);
+            let updated = ComponentSpec {
+                date_format: Some("MMM. DD, YYYY".to_owned()),
+                size: 18.0,
+                ..initial.clone()
+            };
+            session.update_component(id, &updated).unwrap();
+            session.undo().unwrap();
+            assert_eq!(session.component(id).unwrap(), initial);
+            session.redo().unwrap();
+
+            let saved = session.save_full().unwrap();
+            let reopened =
+                pdfium_sys::Document::load_bytes(session.lib, saved.bytes.to_vec(), None).unwrap();
+            let page = reopened.page(0).unwrap();
+            let object = page.object(1).unwrap();
+            assert_eq!(ComponentSpec::read(&object), Some(updated));
+            let matrix = object.matrix().unwrap();
+            let actual_anchor = matrix.apply(0.0, 18.0);
+            assert!((actual_anchor.0 - anchor.0).abs() < 0.02);
+            assert!((actual_anchor.1 - anchor.1).abs() < 0.02);
+            assert!((matrix.b - turn.b).abs() < 0.001 && (matrix.c - turn.c).abs() < 0.001);
+            let chars = page.text().unwrap();
+            let extracted: String = (0..chars.char_count())
+                .filter_map(|index| chars.unicode(index).and_then(char::from_u32))
+                .collect();
+            assert!(extracted.contains("MAY 06, 2026"), "读取到 {extracted:?}");
+        });
+    }
+
+    #[test]
+    fn text_stamp_keeps_its_anchor_and_rotation_when_edited() {
+        with_session(|session| {
+            let initial = ComponentSpec {
+                kind: ComponentKind::TextStamp,
+                content: "COPY".to_owned(),
+                size: 16.0,
+                ec_level: None,
+                color: Some("#c62828".to_owned()),
+                border: Some("double".to_owned()),
+                date_format: None,
+            };
+            let (id, _) = session.place_component(0, &initial, (34.0, 70.0)).unwrap();
+            let pose = |session: &Session<'_>| {
+                let page = session.doc.keep_page(0).unwrap();
+                let form = page.object(1).unwrap();
+                let height: f32 = form
+                    .mark_string(crate::component::MARK, "formHeight")
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let matrix = form.matrix().unwrap();
+                (matrix.apply(0.0, height), matrix)
+            };
+            let ((left, top), _) = pose(session);
+            assert!((left - 34.0).abs() < 0.02 && (top - 70.0).abs() < 0.02);
+            let rotation = Matrix {
+                a: 0.8,
+                b: 0.6,
+                c: -0.6,
+                d: 0.8,
+                e: 33.0,
+                f: -15.0,
+            };
+            session.transform(&[id], rotation).unwrap();
+            let (anchor, rotated) = pose(session);
+            let edited = ComponentSpec {
+                content: "ORIGINAL\nNOV. 06, 2026".to_owned(),
+                size: 13.0,
+                color: Some("#2244aa".to_owned()),
+                border: Some("rounded".to_owned()),
+                ..initial.clone()
+            };
+            assert_eq!(
+                session.update_component(id, &edited).unwrap().pages[0].modified,
+                vec![id]
+            );
+            session.undo().unwrap();
+            assert_eq!(session.component(id).unwrap(), initial);
+            session.redo().unwrap();
+            let saved = session.save_full().unwrap();
+            let reopened =
+                pdfium_sys::Document::load_bytes(session.lib, saved.bytes.to_vec(), None).unwrap();
+            let page = reopened.page(0).unwrap();
+            let form = page.object(1).unwrap();
+            assert_eq!(form.kind(), pdfium_sys::ObjectKind::Form);
+            let height: f32 = form
+                .mark_string(crate::component::MARK, "formHeight")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let matrix = form.matrix().unwrap();
+            let actual = matrix.apply(0.0, height);
+            assert!((actual.0 - anchor.0).abs() < 0.02 && (actual.1 - anchor.1).abs() < 0.02);
+            assert!((matrix.b - rotated.b).abs() < 0.001);
+            assert!((matrix.c - rotated.c).abs() < 0.001);
+            assert_eq!(ComponentSpec::read(&form), Some(edited));
+        });
+    }
+
+    #[test]
+    fn qr_component_uses_vector_white_background_and_round_trips() {
+        with_session(|session| {
+            let initial = ComponentSpec {
+                kind: ComponentKind::Qr,
+                content: "BL-0042".to_owned(),
+                size: ComponentKind::Qr.default_size(),
+                ec_level: Some("M".to_owned()),
+                color: None,
+                border: None,
+                date_format: None,
+            };
+            let (id, _) = session.place_component(0, &initial, (15.0, 50.0)).unwrap();
+            let placed = summary_of(session, id).unwrap();
+            assert!(placed.added);
+            assert_eq!(placed.kind, pdfium_sys::ObjectKind::Form);
+            let bounds = placed.bounds.unwrap();
+            assert!((bounds.width() - 29.0 * initial.size).abs() < 0.01);
+
+            let updated = ComponentSpec {
+                content: "提单号：0042\n第二行".to_owned(),
+                size: 2.0,
+                ec_level: Some("Q".to_owned()),
+                ..initial.clone()
+            };
+            let change = session.update_component(id, &updated).unwrap();
+            assert_eq!(change.pages[0].modified, vec![id]);
+            let updated_bounds = summary_of(session, id).unwrap().bounds.unwrap();
+            assert!((updated_bounds.left - bounds.left).abs() < 0.01);
+            assert!((updated_bounds.top - bounds.top).abs() < 0.01);
+
+            session.undo().unwrap();
+            assert_eq!(session.component(id).unwrap(), initial);
+            session.redo().unwrap();
+            let saved = session.save_full().unwrap();
+            let opened =
+                pdfium_sys::Document::load_bytes(session.lib, saved.bytes.to_vec(), None).unwrap();
+            let page = opened.page(0).unwrap();
+            let form = page.object(1).unwrap();
+            assert_eq!(form.kind(), pdfium_sys::ObjectKind::Form);
+            assert_eq!(ComponentSpec::read(&form), Some(updated));
+            let bitmap = page.render(pdfium_sys::RenderOptions::default()).unwrap();
+            // 原有矩形在这点是深色，QR 的左侧静区把它盖成白色。
+            assert_eq!(bitmap.pixel(17, 78), [255, 255, 255, 255]);
+        });
     }
 
     /// 置入、改参数、撤销、重做：编号不变，改参数时左上角留在原处，参数从对象的标记内容读回来。

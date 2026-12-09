@@ -1,14 +1,27 @@
 import { describe, expect, it } from 'vitest';
 import { t } from '../i18n';
+import { mmToPt } from '../geometry';
 import { hasFrozenObject } from '../tools/machine';
 import type { ObjectRef } from '../tools/machine';
 import { COMPONENT_DEFAULTS, checkComponent, mockComponentObject } from './components';
+import { DATE_FORMATS, formatDate, localDateValue } from './dates';
 import type { PageObject, PageSnapshot } from './types';
 
 describe('组件参数的检查（和引擎 component.rs 一致）', () => {
   it('默认参数能生成', () => {
     expect(checkComponent('text', COMPONENT_DEFAULTS.text)).toBeNull();
     expect(checkComponent('code128', COMPONENT_DEFAULTS.code128)).toBeNull();
+    expect(checkComponent('qr', COMPONENT_DEFAULTS.qr)).toBeNull();
+  });
+
+  it('QR 码接受中文和换行，并校验模块尺寸、纠错等级和空字符', () => {
+    const qr = { content: '提单号：0042\n第二行', size: mmToPt(0.5), ecLevel: 'Q' };
+    expect(checkComponent('qr', qr)).toBeNull();
+    expect(checkComponent('qr', { ...qr, size: mmToPt(0.1) })).toBeNull();
+    expect(checkComponent('qr', { ...qr, size: mmToPt(10) })).toBeNull();
+    expect(checkComponent('qr', { ...qr, size: mmToPt(0.05) })?.key).toBe('size');
+    expect(checkComponent('qr', { ...qr, ecLevel: 'X' })?.key).toBe('ecLevel');
+    expect(checkComponent('qr', { ...qr, content: 'A\0B' })?.message).toBe(t.componentChecks.qrNul);
   });
 
   it('内容：不能空；文本可以写中文、只有一行、最多 100 个字；条码只认 ASCII 32–126、最多 48 个字符', () => {
@@ -30,6 +43,32 @@ describe('组件参数的检查（和引擎 component.rs 一致）', () => {
     );
     expect(checkComponent('code128', { content: '9'.repeat(48), size: 36 })).toBeNull();
     expect(checkComponent('code128', { content: '9'.repeat(49), size: 36 })?.key).toBe('content');
+  });
+
+  it('日期按本地日历取值，校验闰日并转换六种显示格式', () => {
+    expect(localDateValue(new Date(2024, 1, 29, 23, 59))).toBe('2024-02-29');
+    const date = { content: '2024-02-29', size: 12 };
+    expect(checkComponent('date', date)).toBeNull();
+    expect(checkComponent('date', { ...date, content: '2025-02-29' })?.key).toBe('content');
+    expect(checkComponent('date', { ...date, dateFormat: 'invalid' })?.key).toBe('dateFormat');
+    expect(DATE_FORMATS.map((entry) => formatDate(date.content, entry))).toEqual([
+      '2024-02-29',
+      'FEB. 29, 2024',
+      '29 FEB 2024',
+      '29/02/2024',
+      '02/29/2024',
+      '2024年2月29日',
+    ]);
+    expect(formatDate('2026-05-06', 'MMM. DD, YYYY')).toBe('MAY 06, 2026');
+  });
+
+  it('校验文字章的多行内容、颜色和边框', () => {
+    const stamp = { ...COMPONENT_DEFAULTS.textstamp, content: '装船\n2026-12-07' };
+    expect(checkComponent('textstamp', stamp)).toBeNull();
+    expect(checkComponent('textstamp', { ...stamp, content: ' \n\t ' })?.key).toBe('content');
+    expect(checkComponent('textstamp', { ...stamp, content: '装船\u0000' })?.key).toBe('content');
+    expect(checkComponent('textstamp', { ...stamp, color: '#xxx' })?.key).toBe('color');
+    expect(checkComponent('textstamp', { ...stamp, border: 'circle' })?.key).toBe('border');
   });
 
   it('尺寸：文本字号 4–200 pt，条高 10–300 pt', () => {

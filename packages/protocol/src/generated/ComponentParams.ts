@@ -3,4 +3,4 @@
 /**
  * 置入、修改组件时给的参数。省略的项：置入时用默认值，修改时沿用现在的值。
  */
-export type ComponentParams = { content?: string | null, size?: number | null, };
+export type ComponentParams = { content?: string | null, size?: number | null, ecLevel?: string | null, color?: string | null, border?: string | null, dateFormat?: string | null, };

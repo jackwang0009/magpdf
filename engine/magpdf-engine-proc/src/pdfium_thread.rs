@@ -18,7 +18,7 @@ use magpdf_engine::edit::{
     TextOutcome, ZOrder,
 };
 use magpdf_engine::save::{SaveError, write_replacing};
-use magpdf_ipc::messages::DocInfo;
+use magpdf_ipc::messages::{ComponentParams, DocInfo};
 use pdfium_sys::{
     Bitmap, Document, LayerFilter, Library, Matrix, PageSurface, PixelRect, RenderFlags,
     render_rect, render_rect_filtered,
@@ -69,15 +69,13 @@ pub enum EditOp {
     PlaceComponent {
         page_id: u32,
         kind: ComponentKind,
-        content: Option<String>,
-        size: Option<f32>,
+        params: ComponentParams,
         at: (f32, f32),
     },
     /// 改组件参数。没给的参数沿用现在的值。
     UpdateComponent {
         id: ObjectId,
-        content: Option<String>,
-        size: Option<f32>,
+        params: ComponentParams,
     },
     Undo,
     Redo,
@@ -1069,8 +1067,7 @@ impl PdfiumState {
             EditOp::PlaceComponent {
                 page_id,
                 kind,
-                content,
-                size,
+                params,
                 at,
             } => {
                 if page_id as usize >= session.page_count() {
@@ -1078,19 +1075,23 @@ impl PdfiumState {
                 }
                 let spec = ComponentSpec {
                     kind,
-                    content: content.unwrap_or_else(|| kind.default_content().to_owned()),
-                    size: size.unwrap_or_else(|| kind.default_size()),
+                    content: params.content.unwrap_or_else(|| kind.default_content()),
+                    size: params.size.unwrap_or_else(|| kind.default_size()),
+                    ec_level: params.ec_level,
+                    color: params.color,
+                    border: params.border,
+                    date_format: params.date_format,
                 };
                 session.place_component(page_id as usize, &spec, at)?.1
             }
-            EditOp::UpdateComponent { id, content, size } => {
+            EditOp::UpdateComponent { id, params } => {
                 let mut spec = session.component(id)?;
-                if let Some(content) = content {
-                    spec.content = content;
-                }
-                if let Some(size) = size {
-                    spec.size = size;
-                }
+                spec.content = params.content.unwrap_or(spec.content);
+                spec.size = params.size.unwrap_or(spec.size);
+                spec.ec_level = params.ec_level.or(spec.ec_level);
+                spec.color = params.color.or(spec.color);
+                spec.border = params.border.or(spec.border);
+                spec.date_format = params.date_format.or(spec.date_format);
                 session.update_component(id, &spec)?
             }
             EditOp::Undo => session.undo()?,

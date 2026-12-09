@@ -3,9 +3,11 @@
 #![forbid(unsafe_code)]
 
 pub mod component;
+mod date_component;
 pub mod edit;
 pub mod roundtrip;
 pub mod save;
+mod text_stamp;
 
 /// 同一进程只能有一个 PDFium `Library`。所有用到它的测试都先拿这把锁。
 #[cfg(test)]

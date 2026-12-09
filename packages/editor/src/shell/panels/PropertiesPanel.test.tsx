@@ -56,8 +56,8 @@ function render(): HTMLDivElement {
 }
 
 /** 像用户那样改输入框：React 认的是原生 setter 加 input 事件。 */
-function type(input: HTMLInputElement, value: string) {
-  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+function type(input: HTMLInputElement | HTMLTextAreaElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value')!.set!;
   act(() => {
     setter.call(input, value);
     input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -208,7 +208,92 @@ describe('属性面板：位置和大小', () => {
 });
 
 describe('属性面板：组件参数', () => {
-  it('选中置入的条码：显示内容和条高；不合法的不改，标出原因；合法的回车生效', () => {
+  it('日期可指定闰日并换显示格式，图层名称随显示格式更新', () => {
+    act(() => editorStore.getState().placeComponent('props-doc', 0, 'date', { x: 30, y: 40 }));
+    const view = render();
+    const date = view.querySelector<HTMLInputElement>('input[type="date"]')!;
+    const format = view.querySelector<HTMLSelectElement>('#mg-comp-date-format')!;
+    expect(format.value).toBe('YYYY-MM-DD');
+    expect(date.value).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+
+    type(date, '2024-02-29');
+    act(() => {
+      format.value = 'MMM. DD, YYYY';
+      format.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(placed().component?.values).toMatchObject({
+      content: '2024-02-29',
+      dateFormat: 'MMM. DD, YYYY',
+    });
+    expect(placed().name).toBe('日期 · FEB. 29, 2024');
+  });
+
+  it('QR 码可调整纠错等级与毫米尺寸，多行内容用 Ctrl+Enter 提交', () => {
+    act(() => editorStore.getState().placeComponent('props-doc', 0, 'qr', { x: 30, y: 40 }));
+    const view = render();
+    const size = view.querySelector<HTMLInputElement>('#mg-comp-size')!;
+    const level = view.querySelector<HTMLSelectElement>('#mg-comp-ec-level')!;
+    expect(size.value).toBe('0.5');
+    expect(level.value).toBe('M');
+
+    type(size, '0.75');
+    act(() => {
+      level.value = 'H';
+      level.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(placed().component?.values).toEqual({
+      content: 'SAMPLE-QR-0001',
+      size: mmToPt(0.75),
+      ecLevel: 'H',
+    });
+
+    const content = view.querySelector<HTMLTextAreaElement>('textarea#mg-comp-content')!;
+    type(content, '箱号 ABC\n第二行');
+    act(() => content.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
+    expect(placed().component?.values.content).toBe('SAMPLE-QR-0001');
+    act(() =>
+      content.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true }),
+      ),
+    );
+    expect(placed().component?.values.content).toBe('箱号 ABC\n第二行');
+  });
+
+  it('文字章可选预设，保留边框和颜色并编辑多行内容', () => {
+    act(() => editorStore.getState().placeComponent('props-doc', 0, 'textstamp', { x: 30, y: 40 }));
+    const view = render();
+    const preset = view.querySelector<HTMLSelectElement>('#mg-stamp-preset')!;
+    expect(preset.value).toBe('telexReleased');
+    act(() => {
+      preset.value = 'original';
+      preset.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(placed().component?.values.content).toBe('ORIGINAL');
+
+    const color = view.querySelector<HTMLInputElement>('#mg-stamp-color')!;
+    type(color, '2244AA');
+    const border = view.querySelector<HTMLSelectElement>('#mg-stamp-border')!;
+    act(() => {
+      border.value = 'rounded';
+      border.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const content = view.querySelector<HTMLTextAreaElement>('textarea#mg-comp-content')!;
+    type(content, 'SHIPPED ON BOARD\n2026-12-07');
+    act(() =>
+      content.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true }),
+      ),
+    );
+    expect(placed().component?.values).toEqual({
+      content: 'SHIPPED ON BOARD\n2026-12-07',
+      size: 16,
+      color: '#2244aa',
+      border: 'rounded',
+    });
+    expect(view.querySelector<HTMLSelectElement>('#mg-stamp-preset')!.value).toBe('');
+  });
+
+  it('选中条码时优先显示内容和条高，校验通过后可回车提交', () => {
     act(() => editorStore.getState().placeComponent('props-doc', 0, 'code128', { x: 30, y: 40 }));
     const view = render();
     const content = view.querySelector<HTMLInputElement>('#mg-comp-content')!;
@@ -216,6 +301,7 @@ describe('属性面板：组件参数', () => {
     expect(content.value).toBe('SAMPLE-0001');
     expect(size.value).toBe('36');
     expect(view.textContent).toContain(t.properties.barHeight);
+    expect(Array.from(view.querySelectorAll('input')).slice(0, 2)).toEqual([content, size]);
 
     type(content, '提单号');
     act(() => content.dispatchEvent(new FocusEvent('focusout', { bubbles: true })));

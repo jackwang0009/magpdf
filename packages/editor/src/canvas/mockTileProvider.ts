@@ -186,17 +186,29 @@ function drawObject(
       ctx.globalCompositeOperation = 'multiply';
       const w = b.width * 0.96;
       const h = b.height * 0.8;
+      const border = a.border ?? 'double';
       ctx.strokeStyle = a.color;
       ctx.lineWidth = 1.7;
-      ctx.strokeRect(-w / 2, -h / 2, w, h);
-      ctx.lineWidth = 0.8;
-      ctx.strokeRect(-w / 2 + 2.6, -h / 2 + 2.6, w - 5.2, h - 5.2);
+      if (border === 'rounded') {
+        ctx.beginPath();
+        ctx.roundRect(-w / 2, -h / 2, w, h, 4);
+        ctx.stroke();
+      } else if (border !== 'none') {
+        ctx.strokeRect(-w / 2, -h / 2, w, h);
+        if (border === 'double') {
+          ctx.lineWidth = 0.8;
+          ctx.strokeRect(-w / 2 + 2.6, -h / 2 + 2.6, w - 5.2, h - 5.2);
+        }
+      }
+      const fontSize = a.fontSize ?? h * 0.5;
       ctx.fillStyle = a.color;
-      ctx.font = `900 ${h * 0.5}px "Arial Black", ${PAGE_FONT}`;
+      ctx.font = `900 ${fontSize}px "Arial Black", ${PAGE_FONT}`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.letterSpacing = `${h * 0.06}px`;
-      ctx.fillText(a.text, 0, h * 0.02);
+      ctx.letterSpacing = `${a.fontSize === undefined ? h * 0.06 : 0}px`;
+      const lines = a.text.replace(/\r\n?/g, '\n').split('\n');
+      const firstLineY = h * 0.02 - ((lines.length - 1) * fontSize * 1.25) / 2;
+      lines.forEach((line, index) => ctx.fillText(line, 0, firstLineY + index * fontSize * 1.25));
       ctx.restore();
       break;
     }

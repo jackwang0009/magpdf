@@ -82,8 +82,20 @@ describe('组件面板', () => {
     expect(editorStore.getState().placing).toBeNull();
 
     const [qr] = items(view, t.components.items.qr);
-    expect(qr!.disabled).toBe(true);
-    expect(qr!.title).toBe(format(t.components.notYet, { name: t.components.items.qr }));
+    expect(qr!.disabled).toBe(false);
+    act(() => qr!.click());
+    expect(editorStore.getState().placing).toBe('qr');
+    const [stamp] = items(view, t.components.items.textstamp);
+    expect(stamp!.disabled).toBe(false);
+    act(() => stamp!.click());
+    expect(editorStore.getState().placing).toBe('textstamp');
+    const [date] = items(view, t.components.items.date);
+    expect(date!.disabled).toBe(false);
+    act(() => date!.click());
+    expect(editorStore.getState().placing).toBe('date');
+    const [ean] = items(view, t.components.items.ean);
+    expect(ean!.disabled).toBe(true);
+    expect(ean!.title).toBe(format(t.components.notYet, { name: t.components.items.ean }));
   });
 
   it('拖出去的时候带上组件种类', () => {
