@@ -36,6 +36,7 @@ import {
   componentDefaults,
   isPlaceable,
   mockComponentObject,
+  resolveCheckbox,
 } from '../document/components';
 import type { ComponentValues } from '../document/components';
 import { arrangeZOrder } from '../document/zOrder';
@@ -456,6 +457,10 @@ export class FakeEngine {
     const color = params.params.color ?? defaults.color;
     const border = params.params.border ?? defaults.border;
     const dateFormat = params.params.dateFormat ?? defaults.dateFormat;
+    const checkbox =
+      params.params.checkbox == null
+        ? defaults.checkbox
+        : resolveCheckbox(params.params.checkbox, resolveCheckbox(defaults.checkbox));
     const comp = {
       type: params.type,
       params: {
@@ -465,6 +470,7 @@ export class FakeEngine {
         ...(color != null ? { color } : {}),
         ...(border != null ? { border } : {}),
         ...(dateFormat != null ? { dateFormat } : {}),
+        ...(checkbox != null ? { checkbox } : {}),
       },
     };
     checkComponent(comp.type, comp.params);
@@ -477,7 +483,7 @@ export class FakeEngine {
       kind = 'form';
       bbox = [x, y - qrSide, x + qrSide, y];
     }
-    if (comp.type === 'textstamp' || comp.type === 'date') {
+    if (comp.type === 'textstamp' || comp.type === 'date' || comp.type === 'checkbox') {
       kind = comp.type === 'date' ? 'text' : 'form';
       const { width, height } = mockComponentObject(String(id), comp.type, comp.params, {
         x,
@@ -521,6 +527,14 @@ export class FakeEngine {
         ...(params.params.color != null ? { color: params.params.color } : {}),
         ...(params.params.border != null ? { border: params.params.border } : {}),
         ...(params.params.dateFormat != null ? { dateFormat: params.params.dateFormat } : {}),
+        ...(params.params.checkbox != null
+          ? {
+              checkbox: resolveCheckbox(
+                params.params.checkbox,
+                resolveCheckbox(before.params.checkbox),
+              ),
+            }
+          : {}),
       },
     };
     checkComponent(after.type, after.params);

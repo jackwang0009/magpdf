@@ -1,11 +1,15 @@
 import { Field, Icon } from '@magpdf/ui';
-import { useEffect, useState } from 'react';
+import { Fragment, useEffect, useState } from 'react';
 import type { KeyboardEvent, ReactNode } from 'react';
 import {
+  CHECKBOX_LABEL_SIDES,
+  CHECKBOX_STATES,
   checkComponent,
+  DEFAULT_CHECKBOX_COLOR,
   DEFAULT_STAMP_BORDER,
   DEFAULT_STAMP_COLOR,
   QR_EC_LEVELS,
+  resolveCheckbox,
   sizeLabel,
   STAMP_BORDERS,
   TEXT_STAMP_PRESETS,
@@ -84,6 +88,7 @@ export function PropertiesPanel() {
   }
   const entry = objects[0]!;
   const object = entry.o;
+  const Parameters = object.component?.kind === 'checkbox' ? CheckboxFields : ComponentFields;
   const b = object.bbox;
   const documentId = doc.snapshot.id;
   const applyComponent = (values: Partial<ComponentValues>) => {
@@ -124,7 +129,7 @@ export function PropertiesPanel() {
       </div>
       {readOnly}
       {object.component ? (
-        <ComponentFields
+        <Parameters
           // 参数变了（引擎重新生成之后、撤销之后）输入框跟着换成新的值
           key={JSON.stringify(object.component.values)}
           component={object.component}
@@ -227,18 +232,16 @@ export function PropertiesPanel() {
   );
 }
 
-/**
- * 先检查置入组件的参数，再交给引擎重新生成。错误显示在同一节。
- */
-function ComponentFields({
-  component,
-  readOnly,
-  apply,
-}: {
+type ComponentFieldsProps = {
   readonly component: NonNullable<PageObject['component']>;
   readonly readOnly: boolean;
   readonly apply: (values: Partial<ComponentValues>) => void;
-}) {
+};
+
+/**
+ * 先检查置入组件的参数，再交给引擎重新生成。错误显示在同一节。
+ */
+function ComponentFields({ component, readOnly, apply }: ComponentFieldsProps) {
   const { kind, values } = component;
   const qr = kind === 'qr';
   const date = kind === 'date';
@@ -487,6 +490,179 @@ function ComponentFields({
       ) : qr && !problem && values.size < mmToPt(0.3) ? (
         <p className="mg-props-hint">{t.properties.qrSizeHint}</p>
       ) : null}
+    </PropertySection>
+  );
+}
+
+function CheckboxFields({ component: { values }, readOnly, apply }: ComponentFieldsProps) {
+  const options = resolveCheckbox(values.checkbox);
+  const mm = (points: number) => String(Number(ptToMm(points).toFixed(4)));
+  const initial = {
+    content: values.content,
+    size: mm(values.size),
+    lineWidth: mm(options.lineWidth),
+    fontSize: String(options.fontSize),
+    state: options.state,
+    labelSide: options.labelSide,
+    color: values.color ?? DEFAULT_CHECKBOX_COLOR,
+  };
+  const [draft, setDraft] = useState(initial);
+  const [problem, setProblem] = useState<ComponentProblem | null>(null);
+  const commit = (next = draft) => {
+    if (readOnly) return;
+    const points = (text: string, before: string, original: number) =>
+      Number(text) === Number(before) ? original : mmToPt(Number(text));
+    const size = points(next.size, initial.size, values.size);
+    const color = normalizeHex(next.color) ?? next.color;
+    const checkbox = {
+      state: next.state,
+      labelSide: next.labelSide,
+      lineWidth: points(next.lineWidth, initial.lineWidth, options.lineWidth),
+      fontSize: Number(next.fontSize),
+    };
+    const found = checkComponent('checkbox', { content: next.content, size, color, checkbox });
+    setProblem(found);
+    if (found) return;
+    setDraft({ ...next, color });
+    const changedOptions = {
+      ...(checkbox.state !== options.state ? { state: checkbox.state } : {}),
+      ...(checkbox.labelSide !== options.labelSide ? { labelSide: checkbox.labelSide } : {}),
+      ...(checkbox.lineWidth !== options.lineWidth ? { lineWidth: checkbox.lineWidth } : {}),
+      ...(checkbox.fontSize !== options.fontSize ? { fontSize: checkbox.fontSize } : {}),
+    };
+    const changed: Partial<ComponentValues> = {
+      ...(next.content !== values.content ? { content: next.content } : {}),
+      ...(size !== values.size ? { size } : {}),
+      ...(color !== initial.color ? { color } : {}),
+      ...(Object.keys(changedOptions).length > 0 ? { checkbox: changedOptions } : {}),
+    };
+    if (Object.keys(changed).length > 0) apply(changed);
+  };
+  const update = (field: keyof typeof initial, value: string, immediate = false) => {
+    const next = { ...draft, [field]: value };
+    setDraft(next);
+    if (immediate) commit(next);
+  };
+  const showLabel = Boolean(draft.content.trim());
+  const dimensions = [
+    { field: 'size', key: 'size', id: 'mg-checkbox-size', label: t.checkbox.boxSize, unit: 'mm' },
+    {
+      field: 'lineWidth',
+      key: 'checkbox.lineWidth',
+      id: 'mg-checkbox-line-width',
+      label: t.checkbox.lineWidth,
+      unit: 'mm',
+    },
+    {
+      field: 'fontSize',
+      key: 'checkbox.fontSize',
+      id: 'mg-checkbox-font-size',
+      label: t.properties.fontSize,
+      unit: 'pt',
+    },
+  ] as const;
+  const bad = (key: ComponentProblem['key']) => (problem?.key === key ? ' mg-bad' : '');
+  return (
+    <PropertySection title={t.properties.componentParams}>
+      <div
+        className="mg-props-form"
+        onBlur={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget)) commit();
+        }}
+        onKeyDown={(event) => {
+          if (event.nativeEvent.isComposing) return;
+          if (event.key === 'Enter' && event.target instanceof HTMLInputElement) {
+            event.preventDefault();
+            commit();
+          } else if (event.key === 'Escape') {
+            setDraft(initial);
+            setProblem(null);
+          }
+        }}
+      >
+        <label htmlFor="mg-checkbox-state">{t.checkbox.state}</label>
+        <select
+          id="mg-checkbox-state"
+          className={`mg-input${bad('checkbox.state')}`}
+          value={draft.state}
+          disabled={readOnly}
+          onChange={(event) => update('state', event.target.value, true)}
+        >
+          {CHECKBOX_STATES.map((state) => (
+            <option key={state} value={state}>
+              {t.checkbox.states[state]}
+            </option>
+          ))}
+        </select>
+        <label htmlFor="mg-checkbox-content">{t.checkbox.label}</label>
+        <input
+          id="mg-checkbox-content"
+          className={`mg-input${bad('content')}`}
+          value={draft.content}
+          disabled={readOnly}
+          onChange={(event) => update('content', event.target.value)}
+        />
+        {showLabel ? (
+          <>
+            <label htmlFor="mg-checkbox-label-side">{t.checkbox.labelSide}</label>
+            <select
+              id="mg-checkbox-label-side"
+              className={`mg-input${bad('checkbox.labelSide')}`}
+              value={draft.labelSide}
+              disabled={readOnly}
+              onChange={(event) => update('labelSide', event.target.value, true)}
+            >
+              {CHECKBOX_LABEL_SIDES.map((side) => (
+                <option key={side} value={side}>
+                  {t.checkbox.sides[side]}
+                </option>
+              ))}
+            </select>
+          </>
+        ) : null}
+        {dimensions
+          .filter(({ field }) => field !== 'fontSize' || showLabel)
+          .map(({ field, key, id, label, unit }) => (
+            <Fragment key={id}>
+              <label htmlFor={id}>{label}</label>
+              <span className="mg-props-number">
+                <input
+                  id={id}
+                  className={`mg-input${bad(key)}`}
+                  type="number"
+                  step="any"
+                  value={draft[field]}
+                  disabled={readOnly}
+                  onChange={(event) => update(field, event.target.value)}
+                />
+                <span className="mg-field-unit">{unit}</span>
+              </span>
+            </Fragment>
+          ))}
+        <label htmlFor="mg-checkbox-color">{t.properties.colors}</label>
+        <span className="mg-color-field">
+          <span
+            className="mg-color-swatch"
+            style={{ background: normalizeHex(draft.color) ?? initial.color }}
+            aria-hidden
+          />
+          <input
+            id="mg-checkbox-color"
+            className={`mg-input mg-mono${bad('color')}`}
+            value={draft.color}
+            disabled={readOnly}
+            spellCheck={false}
+            onChange={(event) => update('color', event.target.value)}
+          />
+        </span>
+      </div>
+      {problem ? (
+        <p className="mg-check-line mg-bad" role="alert">
+          <Icon name="close" size={12} /> {problem.message}
+        </p>
+      ) : (
+        <p className="mg-props-hint">{t.checkbox.applyHint}</p>
+      )}
     </PropertySection>
   );
 }

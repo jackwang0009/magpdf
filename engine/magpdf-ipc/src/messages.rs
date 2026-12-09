@@ -517,13 +517,28 @@ pub struct ObjectSummary {
 
 // ---- 组件（《接口协议》6.3）----
 
+/// 勾选框的附加参数。置入或修改时可逐项省略，长度、字号均用 pt。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct CheckboxParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_side: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_width: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<f32>,
+}
+
 /// 组件现在的参数。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct ComponentValues {
     pub content: String,
-    /// 字号、条高或 QR 模块尺寸（pt）。
+    /// 字号、框边长、条高或 QR 模块尺寸（pt）。
     pub size: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ec_level: Option<String>,
@@ -533,6 +548,8 @@ pub struct ComponentValues {
     pub border: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkbox: Option<CheckboxParams>,
 }
 
 /// [`ObjectSummary::comp`]。
@@ -540,7 +557,7 @@ pub struct ComponentValues {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct ComponentInfo {
-    /// `text`、`date`、`code128`、`qr` 或 `textstamp`。
+    /// `text`、`date`、`checkbox`、`code128`、`qr` 或 `textstamp`。
     #[serde(rename = "type")]
     pub kind: String,
     pub params: ComponentValues,
@@ -563,6 +580,8 @@ pub struct ComponentParams {
     pub border: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkbox: Option<CheckboxParams>,
 }
 
 /// `comp.place` 的参数。`at` 只能是点，是组件左上角的位置

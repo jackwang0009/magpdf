@@ -2,7 +2,7 @@ import { createStore } from 'zustand/vanilla';
 import type { StoreApi } from 'zustand/vanilla';
 import { useStore } from 'zustand';
 import type { FrameStatsSummary } from '../canvas/frameStats';
-import { componentDefaults, mockComponentObject } from '../document/components';
+import { componentDefaults, mockComponentObject, resolveCheckbox } from '../document/components';
 import type { ComponentValues, PlaceableComponent } from '../document/components';
 import type { DocumentSnapshot, PageObject } from '../document/types';
 import { arrangeZOrder } from '../document/zOrder';
@@ -314,6 +314,12 @@ export function createEditorStore(): EditorStore {
         editObjects(id, [objectId], t.history.updateComponent, (object) => {
           if (!object.component) return object;
           const next = { ...object.component.values, ...values };
+          if (object.component.kind === 'checkbox') {
+            next.checkbox = resolveCheckbox(
+              values.checkbox,
+              resolveCheckbox(object.component.values.checkbox),
+            );
+          }
           return mockComponentObject(object.id, object.component.kind, next, object.bbox);
         });
       },

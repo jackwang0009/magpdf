@@ -2,7 +2,7 @@ use magpdf_text::compose::{ComposeError, new_text_object_with_weight};
 use magpdf_text::fontmatch::Family;
 use pdfium_sys::{DetachedObject, LoadedFont, Matrix, Page, PageObject, Rgba};
 
-use crate::component::{BuildError, ComponentProblem, MARK, preserve_top_anchor, rect_subpath};
+use crate::component::{BuildError, ComponentProblem, hex_color, rect_subpath};
 
 pub const DEFAULT_COLOR: &str = "#c62828";
 pub const DEFAULT_BORDER: &str = "double";
@@ -23,14 +23,7 @@ pub(crate) struct Style {
 
 impl Style {
     pub(crate) fn parse(color: &str, border: &str) -> Result<Self, ComponentProblem> {
-        let rgb = color
-            .strip_prefix('#')
-            .filter(|hex| hex.len() == 6 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
-            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-            .ok_or_else(|| ComponentProblem {
-                key: "color",
-                message: "请输入 #RRGGBB 格式的颜色".to_owned(),
-            })?;
+        let ink = hex_color(color, 230)?;
         let border = match border {
             "none" => Border::None,
             "single" => Border::Single,
@@ -43,15 +36,7 @@ impl Style {
                 });
             }
         };
-        Ok(Self {
-            ink: Rgba {
-                r: (rgb >> 16) as u8,
-                g: (rgb >> 8) as u8,
-                b: rgb as u8,
-                a: 230,
-            },
-            border,
-        })
+        Ok(Self { ink, border })
     }
 }
 
@@ -184,20 +169,4 @@ fn rounded_subpath(
     path.line_to(left, bottom + radius)?;
     path.bezier_to(left, bottom + c, left + c, bottom, left + radius, bottom)?;
     path.close_path()
-}
-
-pub(crate) fn preserve_transform(
-    original: &PageObject<'_>,
-    replacement: &PageObject<'_>,
-) -> pdfium_sys::Result<()> {
-    let height = |object: &PageObject<'_>| {
-        object
-            .mark_string(MARK, "formHeight")
-            .and_then(|height| height.parse::<f32>().ok())
-            .filter(|height| height.is_finite() && *height > 0.0)
-    };
-    if let (Some(old_height), Some(new_height)) = (height(original), height(replacement)) {
-        preserve_top_anchor(original, replacement, old_height, new_height)?;
-    }
-    Ok(())
 }

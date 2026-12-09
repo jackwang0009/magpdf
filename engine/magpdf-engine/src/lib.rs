@@ -2,6 +2,7 @@
 //! 分层渲染、保存与恢复。
 #![forbid(unsafe_code)]
 
+mod checkbox;
 pub mod component;
 mod date_component;
 pub mod edit;

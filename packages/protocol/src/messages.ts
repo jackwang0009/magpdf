@@ -7,6 +7,7 @@
 export type { BenchEngineParams } from './generated/BenchEngineParams';
 export type { BenchEngineResult } from './generated/BenchEngineResult';
 export type { Check } from './generated/Check';
+export type { CheckboxParams } from './generated/CheckboxParams';
 export type { CheckSeverity } from './generated/CheckSeverity';
 export type { Color } from './generated/Color';
 export type { ColorSpace } from './generated/ColorSpace';

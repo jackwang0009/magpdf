@@ -71,6 +71,24 @@ describe('组件参数的检查（和引擎 component.rs 一致）', () => {
     expect(checkComponent('textstamp', { ...stamp, border: 'circle' })?.key).toBe('border');
   });
 
+  it('勾选框接受空说明和边长端点，校验嵌套的状态、位置和线宽', () => {
+    const box = COMPONENT_DEFAULTS.checkbox;
+    expect(checkComponent('checkbox', box)).toBeNull();
+    expect(checkComponent('checkbox', { ...box, size: mmToPt(2) })).toBeNull();
+    expect(checkComponent('checkbox', { ...box, size: mmToPt(10) })).toBeNull();
+    expect(checkComponent('checkbox', { ...box, size: mmToPt(1.9) })?.key).toBe('size');
+    expect(checkComponent('checkbox', { ...box, content: '两\n行' })?.key).toBe('content');
+    expect(checkComponent('checkbox', { ...box, checkbox: { state: 'disabled' } })?.key).toBe(
+      'checkbox.state',
+    );
+    expect(checkComponent('checkbox', { ...box, checkbox: { labelSide: 'top' } })?.key).toBe(
+      'checkbox.labelSide',
+    );
+    expect(checkComponent('checkbox', { ...box, checkbox: { lineWidth: box.size / 3 } })?.key).toBe(
+      'checkbox.lineWidth',
+    );
+  });
+
   it('尺寸：文本字号 4–200 pt，条高 10–300 pt', () => {
     expect(checkComponent('text', { content: 'a', size: 3 })).toEqual({
       key: 'size',

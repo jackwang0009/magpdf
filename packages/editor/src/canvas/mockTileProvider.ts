@@ -1,4 +1,5 @@
 import { code128Bars } from '../document/code128';
+import { CHECKBOX_LABEL_GAP } from '../document/components';
 import type { DocumentSnapshot, PageObject, PageSnapshot } from '../document/types';
 import { inflateRect, rectsIntersect } from '../geometry';
 import { AbortError } from './tileProvider';
@@ -176,6 +177,51 @@ function drawObject(
         ctx.fillText(a.content, b.x + b.width / 2, b.y + a.barHeight + 1.5);
         ctx.letterSpacing = '0px';
       }
+      break;
+    }
+    case 'checkbox': {
+      ctx.save();
+      const labelOnLeft = a.label && a.labelSide === 'left';
+      const left = labelOnLeft ? b.x + b.width - a.boxSize : b.x;
+      const top = b.y + (b.height - a.boxSize) / 2;
+      const halfLine = a.lineWidth / 2;
+      ctx.strokeStyle = a.color;
+      ctx.lineWidth = a.lineWidth;
+      ctx.strokeRect(
+        left + halfLine,
+        top + halfLine,
+        a.boxSize - a.lineWidth,
+        a.boxSize - a.lineWidth,
+      );
+
+      const inner = a.boxSize - 2 * a.lineWidth;
+      const x = (fraction: number) => left + a.lineWidth + inner * fraction;
+      const y = (fraction: number) => top + a.lineWidth + inner * (1 - fraction);
+      ctx.lineWidth = Math.min(a.lineWidth, inner * 0.18);
+      ctx.beginPath();
+      if (a.state === 'check') {
+        ctx.moveTo(x(0.18), y(0.51));
+        ctx.lineTo(x(0.42), y(0.27));
+        ctx.lineTo(x(0.83), y(0.76));
+      } else if (a.state === 'cross') {
+        ctx.moveTo(x(0.24), y(0.24));
+        ctx.lineTo(x(0.76), y(0.76));
+        ctx.moveTo(x(0.24), y(0.76));
+        ctx.lineTo(x(0.76), y(0.24));
+      }
+      ctx.stroke();
+      if (a.label) {
+        ctx.fillStyle = a.color;
+        ctx.font = `${a.fontSize}px ${PAGE_FONT}`;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(
+          a.label,
+          labelOnLeft ? b.x : left + a.boxSize + CHECKBOX_LABEL_GAP,
+          b.y + b.height / 2,
+        );
+      }
+      ctx.restore();
       break;
     }
     case 'stamp': {

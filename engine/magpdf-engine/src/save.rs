@@ -123,6 +123,7 @@ mod tests {
             color: None,
             border: None,
             date_format: None,
+            checkbox: None,
         }
     }
 

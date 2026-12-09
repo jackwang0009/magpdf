@@ -1,3 +1,4 @@
+import type { CheckboxParams } from '@magpdf/protocol';
 import { mmToPt } from '../geometry';
 import type { Point } from '../geometry';
 import { format, t } from '../i18n';
@@ -14,11 +15,12 @@ import type { PageObject } from './types';
 /**
  * 能置入的组件（方案第 11 节）。尺寸是字号、条高或模块尺寸，统一用 pt。
  */
-export type PlaceableComponent = 'text' | 'date' | 'code128' | 'qr' | 'textstamp';
+export type PlaceableComponent = 'text' | 'date' | 'checkbox' | 'code128' | 'qr' | 'textstamp';
 
 export const PLACEABLE_COMPONENTS: readonly PlaceableComponent[] = [
   'text',
   'date',
+  'checkbox',
   'code128',
   'qr',
   'textstamp',
@@ -39,6 +41,36 @@ export const TEXT_STAMP_PRESETS = [
 ] as const;
 export const DEFAULT_STAMP_COLOR = '#c62828';
 export const DEFAULT_STAMP_BORDER: StampBorder = 'double';
+export const CHECKBOX_STATES = ['empty', 'check', 'cross'] as const;
+export const CHECKBOX_LABEL_SIDES = ['left', 'right'] as const;
+export const DEFAULT_CHECKBOX_COLOR = '#000000';
+export const CHECKBOX_LABEL_GAP = mmToPt(1.5);
+
+export interface CheckboxOptions {
+  readonly state: string;
+  readonly labelSide: string;
+  readonly lineWidth: number;
+  readonly fontSize: number;
+}
+
+const CHECKBOX_DEFAULT_OPTIONS: CheckboxOptions = {
+  state: 'empty',
+  labelSide: 'right',
+  lineWidth: mmToPt(0.25),
+  fontSize: 8,
+};
+
+export function resolveCheckbox(
+  patch?: CheckboxParams | null,
+  current = CHECKBOX_DEFAULT_OPTIONS,
+): CheckboxOptions {
+  return {
+    state: patch?.state ?? current.state,
+    labelSide: patch?.labelSide ?? current.labelSide,
+    lineWidth: patch?.lineWidth ?? current.lineWidth,
+    fontSize: patch?.fontSize ?? current.fontSize,
+  };
+}
 
 export function isPlaceable(id: string): id is PlaceableComponent {
   return (PLACEABLE_COMPONENTS as readonly string[]).includes(id);
@@ -46,12 +78,13 @@ export function isPlaceable(id: string): id is PlaceableComponent {
 
 export interface ComponentValues {
   readonly content: string;
-  /** 字号、条高或 QR 模块尺寸（pt）。 */
+  /** 字号、框边长、条高或 QR 模块尺寸（pt）。 */
   readonly size: number;
   readonly ecLevel?: string | null;
   readonly color?: string | null;
   readonly border?: string | null;
   readonly dateFormat?: string | null;
+  readonly checkbox?: CheckboxParams | null;
 }
 
 /** 新置入时的参数，和引擎的默认值相同。 */
@@ -59,6 +92,12 @@ export const COMPONENT_DEFAULTS: Readonly<
   Record<Exclude<PlaceableComponent, 'date'>, ComponentValues>
 > = {
   text: { content: 'Text', size: 12 },
+  checkbox: {
+    content: '',
+    size: mmToPt(3.5),
+    color: DEFAULT_CHECKBOX_COLOR,
+    checkbox: CHECKBOX_DEFAULT_OPTIONS,
+  },
   code128: { content: 'SAMPLE-0001', size: 36 },
   qr: { content: 'SAMPLE-QR-0001', size: mmToPt(0.5), ecLevel: 'M' },
   textstamp: {
@@ -79,6 +118,7 @@ export function componentDefaults(kind: PlaceableComponent): ComponentValues {
 const SIZE_RANGE: Readonly<Record<PlaceableComponent, readonly [number, number]>> = {
   text: [4, 200],
   date: [4, 200],
+  checkbox: [Math.fround(mmToPt(2)), Math.fround(mmToPt(10))],
   code128: [10, 300],
   qr: [Math.fround(mmToPt(0.1)), Math.fround(mmToPt(10))],
   textstamp: [4, 200],
@@ -92,7 +132,7 @@ const QR_MAX_INPUT_BYTES = 7089;
 export const COMPONENT_DRAG_TYPE = 'application/x-magpdf-component';
 
 export interface ComponentProblem {
-  readonly key: keyof ComponentValues;
+  readonly key: keyof ComponentValues | `checkbox.${keyof CheckboxOptions}`;
   readonly message: string;
 }
 
@@ -102,7 +142,7 @@ export function checkComponent(
   values: ComponentValues,
 ): ComponentProblem | null {
   const strings = t.componentChecks;
-  if (values.content.length === 0 && kind !== 'date') {
+  if (values.content.length === 0 && kind !== 'date' && kind !== 'checkbox') {
     return { key: 'content', message: strings.empty };
   }
   if (kind === 'qr') {
@@ -122,6 +162,9 @@ export function checkComponent(
   if (kind !== 'date' && values.dateFormat != null) {
     return { key: 'dateFormat', message: strings.dateOnlyFormat };
   }
+  if (kind !== 'checkbox' && values.checkbox != null) {
+    return { key: 'checkbox', message: strings.checkboxOnly };
+  }
   if (kind === 'text') {
     // 中文可以写：引擎会嵌一份系统字体的子集；只有一行，不能有控制字符
     if (/\p{Cc}/u.test(values.content)) {
@@ -134,6 +177,12 @@ export function checkComponent(
     if (!isDateValue(values.content)) return { key: 'content', message: strings.dateValue };
     if (values.dateFormat != null && !DATE_FORMATS.some((entry) => entry === values.dateFormat)) {
       return { key: 'dateFormat', message: strings.dateFormat };
+    }
+  } else if (kind === 'checkbox') {
+    if (/\p{Cc}/u.test(values.content))
+      return { key: 'content', message: strings.checkboxLabelLine };
+    if ([...values.content].length > TEXT_MAX_LENGTH) {
+      return { key: 'content', message: strings.checkboxLabelLength };
     }
   } else if (kind === 'code128') {
     if (!/^[\x20-\x7e]*$/.test(values.content)) {
@@ -152,23 +201,47 @@ export function checkComponent(
       return { key: 'content', message: strings.stampTooLong };
     }
     if (values.color != null && !/^#[0-9a-f]{6}$/i.test(values.color)) {
-      return { key: 'color', message: strings.stampColor };
+      return { key: 'color', message: strings.hexColor };
     }
     if (values.border != null && !STAMP_BORDERS.some((border) => border === values.border)) {
       return { key: 'border', message: strings.stampBorder };
     }
   }
   const [min, max] = SIZE_RANGE[kind];
-  // 传输到引擎后用 f32 存储模块尺寸，毫米的端点按相同精度比较。
-  const size = kind === 'qr' ? Math.fround(values.size) : values.size;
+  // 和引擎一样，按 f32 精度比较以毫米输入的主尺寸。
+  const size = kind === 'qr' || kind === 'checkbox' ? Math.fround(values.size) : values.size;
   if (!Number.isFinite(size) || size < min || size > max) {
     return {
       key: 'size',
       message:
         kind === 'qr'
           ? strings.qrModuleRange
-          : format(strings.sizeRange, { what: sizeLabel(kind), min, max }),
+          : kind === 'checkbox'
+            ? strings.checkboxSize
+            : format(strings.sizeRange, { what: sizeLabel(kind), min, max }),
     };
+  }
+  if (kind === 'checkbox') {
+    const options = resolveCheckbox(values.checkbox);
+    if (!CHECKBOX_STATES.some((state) => state === options.state)) {
+      return { key: 'checkbox.state', message: strings.checkboxState };
+    }
+    if (!CHECKBOX_LABEL_SIDES.some((side) => side === options.labelSide)) {
+      return { key: 'checkbox.labelSide', message: strings.checkboxLabelSide };
+    }
+    const line = Math.fround(options.lineWidth);
+    if (!Number.isFinite(line) || line <= 0 || line > size / 4) {
+      return { key: 'checkbox.lineWidth', message: strings.checkboxLineWidth };
+    }
+    if (!Number.isFinite(options.fontSize) || options.fontSize < 4 || options.fontSize > 200) {
+      return {
+        key: 'checkbox.fontSize',
+        message: format(strings.sizeRange, { what: t.properties.fontSize, min: 4, max: 200 }),
+      };
+    }
+    if (values.color != null && !/^#[0-9a-f]{6}$/i.test(values.color)) {
+      return { key: 'color', message: strings.hexColor };
+    }
   }
   return null;
 }
@@ -179,7 +252,9 @@ export function componentName(kind: PlaceableComponent): string {
 }
 
 export function componentTitle(kind: PlaceableComponent, values: ComponentValues): string {
-  return `${componentName(kind)} · ${displayContent(kind, values)}`;
+  const content = displayContent(kind, values);
+  if (kind === 'checkbox' && !content.trim()) return componentName(kind);
+  return `${componentName(kind)} · ${content}`;
 }
 
 function displayContent(kind: PlaceableComponent, values: ComponentValues): string {
@@ -228,6 +303,31 @@ export function mockComponentObject(
       appearance: { kind: 'image', color: '#eeeeee', label: componentName(kind) },
     };
   }
+  if (kind === 'checkbox') {
+    const options = resolveCheckbox(values.checkbox);
+    const label = values.content.trim() ? values.content : '';
+    const labelWidth =
+      [...label].reduce(
+        (width, character) => width + (/^[\x20-\x7e]$/.test(character) ? 0.55 : 1),
+        0,
+      ) * options.fontSize;
+    return {
+      ...base,
+      bbox: {
+        x: at.x,
+        y: at.y,
+        width: values.size + (label ? CHECKBOX_LABEL_GAP + labelWidth : 0),
+        height: label ? Math.max(values.size, options.fontSize) : values.size,
+      },
+      appearance: {
+        kind: 'checkbox',
+        ...options,
+        boxSize: values.size,
+        label,
+        color: values.color ?? DEFAULT_CHECKBOX_COLOR,
+      },
+    };
+  }
   if (kind === 'textstamp') {
     const lines = values.content.replace(/\r\n?/g, '\n').split('\n');
     const padding = mmToPt(2);
@@ -268,6 +368,7 @@ export function sizeLabel(kind: PlaceableComponent): string {
   const labels = {
     text: t.properties.fontSize,
     date: t.properties.fontSize,
+    checkbox: t.checkbox.boxSize,
     code128: t.properties.barHeight,
     qr: t.properties.moduleSize,
     textstamp: t.properties.fontSize,

@@ -10,7 +10,7 @@ use std::ffi::c_int;
 
 use crate::error::{Error, Result};
 use crate::font::Font;
-use crate::geom::Matrix;
+use crate::geom::{Matrix, Rgba};
 use crate::object::{ObjectKind, PageObject, TextRenderMode};
 use crate::page::Page;
 use crate::raw;
@@ -349,6 +349,22 @@ impl PageObject<'_> {
         } else {
             Ok(())
         }
+    }
+
+    /// 路径只描边。线宽为 PDF 用户空间的点数。
+    pub fn set_path_stroke(&self, width: f32, color: Rgba) -> Result<()> {
+        if self.kind() != ObjectKind::Path || !width.is_finite() || width <= 0.0 {
+            return Err(Error::PageObject);
+        }
+        // SAFETY: handle 有效且是路径对象，线宽是已校验的正值。
+        let ok = unsafe {
+            raw::FPDFPath_SetDrawMode(self.raw_handle(), raw::FPDF_FILLMODE_NONE as c_int, 1) != 0
+                && raw::FPDFPageObj_SetStrokeWidth(self.raw_handle(), width) != 0
+        };
+        if !ok {
+            return Err(Error::PageObject);
+        }
+        self.set_stroke_color(color)
     }
 
     /// 闭合当前子路径（`FPDFPath_Close`）。

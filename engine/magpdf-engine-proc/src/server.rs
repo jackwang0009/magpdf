@@ -1189,9 +1189,17 @@ fn wire_object(object: &ObjectSummary) -> messages::ObjectSummary {
                 content: spec.content.clone(),
                 size: spec.size,
                 ec_level: spec.qr_level().map(str::to_owned),
-                color: spec.stamp_color().map(str::to_owned),
+                color: spec.resolved_color().map(str::to_owned),
                 border: spec.stamp_border().map(str::to_owned),
                 date_format: spec.resolved_date_format().map(str::to_owned),
+                checkbox: spec
+                    .resolved_checkbox()
+                    .map(|options| messages::CheckboxParams {
+                        state: Some(options.state),
+                        label_side: Some(options.label_side),
+                        line_width: Some(options.line_width),
+                        font_size: Some(options.font_size),
+                    }),
             },
         }),
     }

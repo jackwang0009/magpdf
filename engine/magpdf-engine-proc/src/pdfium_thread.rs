@@ -12,18 +12,32 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use magpdf_engine::component::{ComponentKind, ComponentSpec};
+use magpdf_engine::component::{CheckboxOptions, ComponentKind, ComponentSpec};
 use magpdf_engine::edit::{
     Change, EditError, History, HitMode, ObjectId, ObjectStyle, ObjectSummary, ObjectText, Session,
     TextOutcome, ZOrder,
 };
 use magpdf_engine::save::{SaveError, write_replacing};
-use magpdf_ipc::messages::{ComponentParams, DocInfo};
+use magpdf_ipc::messages::{CheckboxParams, ComponentParams, DocInfo};
 use pdfium_sys::{
     Bitmap, Document, LayerFilter, Library, Matrix, PageSurface, PixelRect, RenderFlags,
     render_rect, render_rect_filtered,
 };
 use tokio::sync::{mpsc, oneshot};
+
+fn patch_checkbox(
+    current: Option<CheckboxOptions>,
+    change: Option<CheckboxParams>,
+) -> Option<CheckboxOptions> {
+    let Some(change) = change else { return current };
+    let current = current.unwrap_or_default();
+    Some(CheckboxOptions {
+        state: change.state.unwrap_or(current.state),
+        label_side: change.label_side.unwrap_or(current.label_side),
+        line_width: change.line_width.unwrap_or(current.line_width),
+        font_size: change.font_size.unwrap_or(current.font_size),
+    })
+}
 
 /// PDFium 线程处理的错误。
 #[derive(Debug, thiserror::Error)]
@@ -1081,6 +1095,7 @@ impl PdfiumState {
                     color: params.color,
                     border: params.border,
                     date_format: params.date_format,
+                    checkbox: patch_checkbox(None, params.checkbox),
                 };
                 session.place_component(page_id as usize, &spec, at)?.1
             }
@@ -1092,6 +1107,7 @@ impl PdfiumState {
                 spec.color = params.color.or(spec.color);
                 spec.border = params.border.or(spec.border);
                 spec.date_format = params.date_format.or(spec.date_format);
+                spec.checkbox = patch_checkbox(spec.checkbox, params.checkbox);
                 session.update_component(id, &spec)?
             }
             EditOp::Undo => session.undo()?,

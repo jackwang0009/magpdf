@@ -208,6 +208,38 @@ describe('属性面板：位置和大小', () => {
 });
 
 describe('属性面板：组件参数', () => {
+  it('勾选框可切换状态并编辑说明，局部更新保留其他样式', () => {
+    act(() => editorStore.getState().placeComponent('props-doc', 0, 'checkbox', { x: 30, y: 40 }));
+    const view = render();
+    const state = view.querySelector<HTMLSelectElement>('#mg-checkbox-state')!;
+    const label = view.querySelector<HTMLInputElement>('#mg-checkbox-content')!;
+    expect(state.value).toBe('empty');
+    expect(label.value).toBe('');
+    type(label, '运费预付');
+    const side = view.querySelector<HTMLSelectElement>('#mg-checkbox-label-side')!;
+    act(() => {
+      side.value = 'left';
+      side.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const stateAfterLabel = view.querySelector<HTMLSelectElement>('#mg-checkbox-state')!;
+    act(() => {
+      stateAfterLabel.value = 'check';
+      stateAfterLabel.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(placed().component?.values).toMatchObject({
+      content: '运费预付',
+      checkbox: { state: 'check', labelSide: 'left', fontSize: 8 },
+    });
+
+    const weight = view.querySelector<HTMLInputElement>('#mg-checkbox-line-width')!;
+    type(weight, '2');
+    act(() => weight.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
+    expect(view.querySelector('[role="alert"]')?.textContent).toContain(
+      t.componentChecks.checkboxLineWidth,
+    );
+    expect(placed().component?.values.checkbox?.lineWidth).toBeCloseTo(mmToPt(0.25));
+  });
+
   it('日期可指定闰日并换显示格式，图层名称随显示格式更新', () => {
     act(() => editorStore.getState().placeComponent('props-doc', 0, 'date', { x: 30, y: 40 }));
     const view = render();

@@ -93,6 +93,10 @@ describe('组件面板', () => {
     expect(date!.disabled).toBe(false);
     act(() => date!.click());
     expect(editorStore.getState().placing).toBe('date');
+    const [checkbox] = items(view, t.components.items.checkbox);
+    expect(checkbox!.disabled).toBe(false);
+    act(() => checkbox!.click());
+    expect(editorStore.getState().placing).toBe('checkbox');
     const [ean] = items(view, t.components.items.ean);
     expect(ean!.disabled).toBe(true);
     expect(ean!.title).toBe(format(t.components.notYet, { name: t.components.items.ean }));

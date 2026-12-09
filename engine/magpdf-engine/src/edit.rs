@@ -1061,9 +1061,10 @@ impl<'lib> Session<'lib> {
             // 包围盒的左上角不一定是放置时的锚点（文字的顶边在字形上）。按现在的参数在原点生成一份，
             // 量出包围盒相对锚点偏了多少，减回去就是锚点；不然每改一次文字都会往下漂。
             let (left, top) = match current.kind {
-                ComponentKind::Qr | ComponentKind::TextStamp | ComponentKind::Date => {
-                    (bounds.left, bounds.top)
-                }
+                ComponentKind::Qr
+                | ComponentKind::TextStamp
+                | ComponentKind::Date
+                | ComponentKind::Checkbox => (bounds.left, bounds.top),
                 _ => {
                     let probe = current.build(&page_obj, 0.0, 0.0)?;
                     let offset = probe.as_object().bounds().ok_or(EditError::NoObject(id))?;
@@ -1079,8 +1080,11 @@ impl<'lib> Session<'lib> {
                         current.size,
                         spec.size,
                     )?,
-                    ComponentKind::TextStamp => {
-                        crate::text_stamp::preserve_transform(&object, &replacement.as_object())?;
+                    ComponentKind::TextStamp | ComponentKind::Checkbox => {
+                        crate::component::preserve_form_top_anchor(
+                            &object,
+                            &replacement.as_object(),
+                        )?;
                     }
                     _ => {}
                 }
@@ -2556,6 +2560,7 @@ mod tests {
             color: None,
             border: None,
             date_format: None,
+            checkbox: None,
         }
     }
 
@@ -2568,11 +2573,98 @@ mod tests {
             color: None,
             border: None,
             date_format: None,
+            checkbox: None,
         }
     }
 
     fn summary_of(session: &mut Session<'_>, id: ObjectId) -> Option<super::ObjectSummary> {
         session.objects(0).unwrap().into_iter().find(|o| o.id == id)
+    }
+
+    #[test]
+    fn checkbox_states_and_label_survive_save_and_reopen() {
+        use crate::component::{CheckboxOptions, MARK, PT_PER_MM};
+
+        with_session(|session| {
+            let initial = ComponentSpec {
+                kind: ComponentKind::Checkbox,
+                color: Some("#000000".to_owned()),
+                checkbox: Some(CheckboxOptions::default()),
+                ..text_spec("", ComponentKind::Checkbox.default_size())
+            };
+            let (id, _) = session.place_component(0, &initial, (20.0, 65.0)).unwrap();
+            assert_eq!(session.component(id).unwrap(), initial);
+            let count = |session: &Session<'_>| {
+                session
+                    .doc
+                    .keep_page(0)
+                    .unwrap()
+                    .object(1)
+                    .unwrap()
+                    .form_object_count()
+            };
+            assert_eq!(count(session), 1);
+
+            let checked = ComponentSpec {
+                checkbox: Some(CheckboxOptions {
+                    state: "check".to_owned(),
+                    ..CheckboxOptions::default()
+                }),
+                ..initial.clone()
+            };
+            session.update_component(id, &checked).unwrap();
+            assert_eq!(count(session), 2);
+            let turn = Matrix {
+                a: 0.96,
+                b: 0.28,
+                c: -0.28,
+                d: 0.96,
+                e: 10.0,
+                f: -10.0,
+            };
+            session.transform(&[id], turn).unwrap();
+
+            let crossed = ComponentSpec {
+                content: "PREPAID".to_owned(),
+                size: 4.75 * PT_PER_MM,
+                color: Some("#2244aa".to_owned()),
+                checkbox: Some(CheckboxOptions {
+                    state: "cross".to_owned(),
+                    label_side: "left".to_owned(),
+                    line_width: 0.4 * PT_PER_MM,
+                    font_size: 20.0,
+                }),
+                ..initial
+            };
+            session.update_component(id, &crossed).unwrap();
+            session.undo().unwrap();
+            assert_eq!(session.component(id).unwrap(), checked);
+            session.redo().unwrap();
+
+            let saved = session.save_full().unwrap();
+            let reopened =
+                pdfium_sys::Document::load_bytes(session.lib, saved.bytes.to_vec(), None).unwrap();
+            let page = reopened.page(0).unwrap();
+            let object = page.object(1).unwrap();
+            assert_eq!(object.form_object_count(), 3);
+            assert_eq!(ComponentSpec::read(&object), Some(crossed));
+            let matrix = object.matrix().unwrap();
+            let height: f32 = object
+                .mark_string(MARK, "formHeight")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let anchor = turn.apply(20.0, 65.0);
+            let actual = matrix.apply(0.0, height);
+            assert!((actual.0 - anchor.0).abs() < 0.02 && (actual.1 - anchor.1).abs() < 0.02);
+            assert!((matrix.b - turn.b).abs() < 0.001 && (matrix.c - turn.c).abs() < 0.001);
+
+            let chars = page.text().unwrap();
+            let extracted: String = (0..chars.char_count())
+                .filter_map(|index| chars.unicode(index).and_then(char::from_u32))
+                .collect();
+            assert!(extracted.contains("PREPAID"), "读取到 {extracted:?}");
+        });
     }
 
     #[test]
@@ -2634,6 +2726,7 @@ mod tests {
                 color: Some("#c62828".to_owned()),
                 border: Some("double".to_owned()),
                 date_format: None,
+                checkbox: None,
             };
             let (id, _) = session.place_component(0, &initial, (34.0, 70.0)).unwrap();
             let pose = |session: &Session<'_>| {
@@ -2704,6 +2797,7 @@ mod tests {
                 color: None,
                 border: None,
                 date_format: None,
+                checkbox: None,
             };
             let (id, _) = session.place_component(0, &initial, (15.0, 50.0)).unwrap();
             let placed = summary_of(session, id).unwrap();
