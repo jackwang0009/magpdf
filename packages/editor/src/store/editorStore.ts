@@ -4,7 +4,7 @@ import { useStore } from 'zustand';
 import type { FrameStatsSummary } from '../canvas/frameStats';
 import { componentDefaults, mockComponentObject, resolveCheckbox } from '../document/components';
 import type { ComponentValues, PlaceableComponent } from '../document/components';
-import type { OcrHighlight, OcrLanguage, OcrPageState } from '../document/ocr';
+import type { OcrAutoState, OcrHighlight, OcrLanguage, OcrPageState } from '../document/ocr';
 import type { DocumentSnapshot, ImageKind, PageObject } from '../document/types';
 import { arrangeZOrder } from '../document/zOrder';
 import type { ZOrderTarget } from '../document/zOrder';
@@ -47,6 +47,8 @@ export interface DocumentState {
   readonly ocr?: Readonly<Record<number, OcrPageState>>;
   /** 识别面板里的查找高亮；没有在查找时没有这一项 */
   readonly ocrHighlight?: OcrHighlight;
+  /** 后台自动识别扫描页（方案 6.2 第 5 步）。开始问引擎哪些页是扫描页之前没有这一项 */
+  readonly ocrAuto?: OcrAutoState;
 }
 
 export type ComponentView = 'grid' | 'list';
@@ -131,6 +133,10 @@ export interface EditorState {
   markOcrStale(id: string, pages: readonly number[]): void;
   /** 识别面板里的查找高亮；null 清掉。 */
   setOcrHighlight(id: string, highlight: OcrHighlight | null): void;
+  /** 引擎认出的扫描页（要自动识别的）；`checked` 为真表示全部页都问过了。暂停与否不变。 */
+  setOcrScanPages(id: string, scanPages: readonly number[], checked: boolean): void;
+  /** 暂停、继续后台自动识别。 */
+  setOcrAutoPaused(id: string, paused: boolean): void;
   setOcrLanguage(language: OcrLanguage): void;
   requestOcrFind(): void;
   setPlacing(placement: Placement | null): void;
@@ -460,6 +466,21 @@ export function createEditorStore(): EditorStore {
           }
           return { ...doc, ocrHighlight: highlight };
         });
+      },
+
+      setOcrScanPages(id, scanPages, checked) {
+        updateDocument(id, (doc) => ({
+          ...doc,
+          ocrAuto: { scanPages: [...scanPages], checked, paused: doc.ocrAuto?.paused ?? false },
+        }));
+      },
+
+      setOcrAutoPaused(id, paused) {
+        updateDocument(id, (doc) =>
+          !doc.ocrAuto || doc.ocrAuto.paused === paused
+            ? doc
+            : { ...doc, ocrAuto: { ...doc.ocrAuto, paused } },
+        );
       },
 
       setOcrLanguage(language) {

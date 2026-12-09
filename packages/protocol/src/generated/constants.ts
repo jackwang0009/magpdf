@@ -32,6 +32,7 @@ export const METHOD = {
   FIDELITY_CHECK: 'fidelity.check',
   OCR_PAGE: 'ocr.page',
   OCR_APPLY_LAYER: 'ocr.applyLayer',
+  OCR_PAGE_KINDS: 'ocr.pageKinds',
   RENDER_TILES: 'render.tiles',
   RENDER_CANCEL: 'render.cancel',
   TILE_FETCH: 'tile.fetch',

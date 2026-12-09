@@ -22,6 +22,7 @@ use magpdf_engine::edit::{
 use magpdf_engine::image_component::{ImageAsset, ImageKind};
 use magpdf_engine::ocr_layer::OcrLayer;
 use magpdf_engine::save::{SaveError, write_replacing};
+use magpdf_engine::scan_page::PageKind;
 use magpdf_ipc::messages::{CheckboxParams, ComponentParams, DocInfo, TemplatePreview};
 use pdfium_sys::{
     Bitmap, Document, LayerFilter, Library, Matrix, PageSurface, PixelRect, RenderFlags,
@@ -247,6 +248,11 @@ pub enum Job {
         page_id: u32,
         reply: Reply<OcrBitmap>,
     },
+    PageKinds {
+        doc_id: u32,
+        page_ids: Vec<u32>,
+        reply: Reply<Vec<PageKind>>,
+    },
     /// 渲染一块瓦片，返回 512×512 BGRA 和渲染时的文档版本号。`layer` 有值时只画页面的那一层。
     RenderTile {
         doc_id: u32,
@@ -392,6 +398,7 @@ impl EngineHandle {
                     notices,
                     background: VecDeque::new(),
                     queued: HashSet::new(),
+                    kinds: VecDeque::new(),
                     snapshots,
                 };
                 // 专用线程里同步取任务；通信线程不依赖这条线程的响应速度来处理心跳。
@@ -401,7 +408,7 @@ impl EngineHandle {
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
                         Err(std::sync::mpsc::TryRecvError::Empty) => {
                             // 队列空了：做一项后台工作，做完马上回头看有没有新任务。
-                            if state.background_step() {
+                            if state.kinds_step() || state.background_step() {
                                 continue;
                             }
                             // 没事可做：等新任务，有自动备份要做的话最多等到那个时刻
@@ -702,6 +709,22 @@ impl EngineHandle {
         .await
     }
 
+    /// 这几页是不是扫描页（方案 6.1），按 `page_ids` 的顺序。有一页不存在就整个报错。
+    /// 这是后台工作：PDFium 线程空闲时才做，一次判断一页，中间来了新任务（渲染、取对象）先做新任务，
+    /// 打开大文档时不会拖慢首屏。
+    pub async fn page_kinds(
+        &self,
+        doc_id: u32,
+        page_ids: Vec<u32>,
+    ) -> std::result::Result<Vec<PageKind>, EngineError> {
+        self.ask(|reply| Job::PageKinds {
+            doc_id,
+            page_ids,
+            reply,
+        })
+        .await
+    }
+
     /// 马上校验这几页的保真度。结论不在返回值里，而是每页一条 [`Notice::Fidelity`]。
     pub async fn check_fidelity(
         &self,
@@ -730,8 +753,18 @@ struct PdfiumState {
     background: VecDeque<(u32, usize)>,
     /// 进过 `background` 的页。每页只排一次：校验出错（没有结论）的页不会每渲染一块瓦片就再排一次。
     queued: HashSet<(u32, usize)>,
+    /// 等着在空闲时判断的 `ocr.pageKinds`，按到达的先后。排在保真校验前面：界面等着它开始自动识别。
+    kinds: VecDeque<PendingKinds>,
     /// 自动备份；`None` 时不做。
     snapshots: Option<SnapshotConfig>,
+}
+
+/// 排着队的 `ocr.pageKinds`：`kinds` 是已经判断完的前几页。
+struct PendingKinds {
+    doc_id: u32,
+    page_ids: Vec<u32>,
+    kinds: Vec<PageKind>,
+    reply: Reply<Vec<PageKind>>,
 }
 
 impl PdfiumState {
@@ -768,6 +801,13 @@ impl PdfiumState {
                 reply,
             } => {
                 let _ = reply.send(self.ocr_bitmap(doc_id, page_id));
+            }
+            Job::PageKinds {
+                doc_id,
+                page_ids,
+                reply,
+            } => {
+                self.queue_page_kinds(doc_id, page_ids, reply);
             }
             Job::RenderTile {
                 doc_id,
@@ -1341,6 +1381,53 @@ impl PdfiumState {
         }
         .map_err(|e| EngineError::Render(e.to_string()))?;
         Ok((bitmap, version))
+    }
+
+    /// 先确认页都在（不在的马上报错），再排进 `kinds`，空闲时一页一页判断（[`Self::kinds_step`]）。
+    fn queue_page_kinds(&mut self, doc_id: u32, page_ids: Vec<u32>, reply: Reply<Vec<PageKind>>) {
+        if let Some(error) = page_ids
+            .iter()
+            .find_map(|&page_id| self.page_of(doc_id, page_id).err())
+        {
+            let _ = reply.send(Err(error));
+            return;
+        }
+        if page_ids.is_empty() {
+            let _ = reply.send(Ok(Vec::new()));
+            return;
+        }
+        self.kinds.push_back(PendingKinds {
+            doc_id,
+            kinds: Vec::with_capacity(page_ids.len()),
+            page_ids,
+            reply,
+        });
+    }
+
+    /// 判断排在最前面的那个请求的下一页。没有排着的请求返回 false。
+    fn kinds_step(&mut self) -> bool {
+        let Some(mut pending) = self.kinds.pop_front() else {
+            return false;
+        };
+        let page_id = pending.page_ids[pending.kinds.len()];
+        // 排队期间文档关了、页没了，照样报错
+        let kind = self
+            .page_of(pending.doc_id, page_id)
+            .and_then(|(document, index)| Ok(document.session.page_kinds(&[index])?[0]));
+        match kind {
+            Err(error) => {
+                let _ = pending.reply.send(Err(error));
+            }
+            Ok(kind) => {
+                pending.kinds.push(kind);
+                if pending.kinds.len() == pending.page_ids.len() {
+                    let _ = pending.reply.send(Ok(pending.kinds));
+                } else {
+                    self.kinds.push_front(pending);
+                }
+            }
+        }
+        true
     }
 
     fn ocr_bitmap(

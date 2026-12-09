@@ -2,8 +2,14 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { Icon, IconButton } from '@magpdf/ui';
 import { canvasRegistry } from '../../canvas/canvasController';
-import { findOcrMatches, ocrText, quadBounds, sameLineRef } from '../../document/ocr';
-import type { OcrLanguage, OcrLine, OcrLineRef, OcrPageState } from '../../document/ocr';
+import { autoOcrDone, findOcrMatches, ocrText, quadBounds, sameLineRef } from '../../document/ocr';
+import type {
+  OcrAutoState,
+  OcrLanguage,
+  OcrLine,
+  OcrLineRef,
+  OcrPageState,
+} from '../../document/ocr';
 import { describeError } from '../../engine/transport';
 import { format, t } from '../../i18n';
 import { activeDocument, editorStore, useEditorStore } from '../../store/editorStore';
@@ -18,18 +24,13 @@ let handledFindRequest = 0;
 /**
  * 识别面板（方案 6.2、8.5）：识别当前页的文字，在识别出的文字里查找，复制。
  * 识别出的行列在下面，点一行在画布上标出它；查找命中的行在画布上高亮，Enter、Shift+Enter 换一处。
+ * 文档里有扫描页时显示后台自动识别的进度，可以暂停、继续。
  */
 export function RecognitionPanel() {
   const host = useEditorHost();
   const doc = useEditorStore(activeDocument);
   const language = useEditorStore((s) => s.ocrLanguage);
   const findRequest = useEditorStore((s) => s.ocrFindRequest);
-  // 引擎一次只识别一页：哪份文档有页在识别，按钮就先不让点
-  const busy = useEditorStore((s) =>
-    Object.values(s.documents).some((d) =>
-      Object.values(d.ocr ?? {}).some((page) => page.status === 'running'),
-    ),
-  );
   const findInput = useRef<HTMLSpanElement>(null);
   const [query, setQuery] = useState(doc?.ocrHighlight?.query ?? '');
   // 正在写文字层的页（`文档 id:页序号`），写完之前按钮不让再点
@@ -157,7 +158,7 @@ export function RecognitionPanel() {
         <button
           type="button"
           className="mg-ocr-button mg-ocr-primary"
-          disabled={!canRecognize || busy}
+          disabled={!canRecognize || state?.status === 'running'}
           onClick={recognize}
         >
           <Icon name="scan" size={14} />
@@ -176,6 +177,9 @@ export function RecognitionPanel() {
       )}
       {state?.status === 'done' && state.stale ? (
         <p className="mg-ocr-stale">{t.ocr.stale}</p>
+      ) : null}
+      {canRecognize && doc.ocrAuto && doc.ocrAuto.scanPages.length > 0 ? (
+        <AutoProgress id={id} auto={doc.ocrAuto} pages={doc.ocr} />
       ) : null}
       <div
         className="mg-ocr-find"
@@ -277,6 +281,39 @@ export function RecognitionPanel() {
       ) : null}
       <p className="mg-ocr-hint">{t.ocr.hint}</p>
     </PanelFrame>
+  );
+}
+
+/** 后台自动识别的进度；还有页没识别时可以暂停、继续。 */
+function AutoProgress({
+  id,
+  auto,
+  pages,
+}: {
+  id: string;
+  auto: OcrAutoState;
+  pages: Readonly<Record<number, OcrPageState>> | undefined;
+}) {
+  const total = auto.scanPages.length;
+  const done = autoOcrDone(auto, pages);
+  const finished = auto.checked && done >= total;
+  return (
+    <div className="mg-ocr-auto">
+      <span className="mg-ocr-auto-text" aria-live="polite">
+        {finished
+          ? format(t.ocr.autoDone, { total })
+          : format(auto.paused ? t.ocr.autoPaused : t.ocr.autoRunning, { done, total })}
+      </span>
+      {finished ? null : (
+        <button
+          type="button"
+          className="mg-ocr-button"
+          onClick={() => editorStore.getState().setOcrAutoPaused(id, !auto.paused)}
+        >
+          {auto.paused ? t.ocr.resumeAuto : t.ocr.pauseAuto}
+        </button>
+      )}
+    </div>
   );
 }
 

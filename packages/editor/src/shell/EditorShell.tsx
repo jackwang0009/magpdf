@@ -346,11 +346,9 @@ export function EditorShell({
           const state = store.getState();
           const id = state.activeDocumentId;
           const document = id ? state.documents[id] : undefined;
+          // 别的页正在识别时排队；这一页已经在识别就什么也不做（宿主自己会查）
           if (id && document && host?.recognizePage && host.documentEditor(id)) {
-            const running = Object.values(state.documents).some((d) =>
-              Object.values(d.ocr ?? {}).some((page) => page.status === 'running'),
-            );
-            if (!running) void host.recognizePage(id, document.currentPage, state.ocrLanguage);
+            void host.recognizePage(id, document.currentPage, state.ocrLanguage);
           }
           return true;
         }

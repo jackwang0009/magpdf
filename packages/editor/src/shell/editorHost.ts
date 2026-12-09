@@ -28,7 +28,11 @@ export interface EditorHost {
   saveDocument?(documentId: string, saveAs: boolean): Promise<boolean>;
   /**
    * 识别一页的文字（本机 OCR，方案 6.2）。结果写进 store 里这份文档的 `ocr`，失败也记在那里，
-   * 返回的 Promise 不会拒绝。不是宿主打开的文档什么也不做。宿主没有这一项时识别面板只显示说明。
+   * 返回的 Promise 在识别完时完成，不会拒绝。别的页正在识别时排队；这一页已经在识别、不是宿主打开的文档
+   * 时什么也不做。宿主没有这一项时识别面板只显示说明。
+   *
+   * 有这一项的宿主打开文档后还会在后台自动识别扫描页（方案 6.2 第 5 步），进度看 store 里的 `ocrAuto`，
+   * 改它的 `paused` 暂停、继续。
    */
   recognizePage?(documentId: string, page: number, language: OcrLanguage): Promise<void>;
   /**

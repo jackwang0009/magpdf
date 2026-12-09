@@ -232,6 +232,13 @@ export const zhCN = {
     layerPresent: '这一页已经有识别文字层，更新会用现在的识别结果换掉它。',
     layerWritten: '第 {n} 页已写入文字层，保存后生效',
     layerName: '识别文字层',
+    autoRunning: '正在后台识别扫描页：{done}/{total} 页',
+    autoPaused: '后台识别已暂停：{done}/{total} 页',
+    autoDone: '{total} 页扫描页都识别过了',
+    pauseAuto: '暂停',
+    resumeAuto: '继续',
+    statusRunning: '识别扫描页 {done}/{total}',
+    statusPaused: '识别已暂停 {done}/{total}',
     engineRestarting: '引擎正在重启，请稍后再试',
   },
   stampLibrary: {

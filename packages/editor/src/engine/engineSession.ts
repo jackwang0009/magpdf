@@ -33,6 +33,8 @@ import type {
   ObjectKind,
   ObjectSummary,
   OcrApplyLayerParams,
+  OcrPageKindsParams,
+  OcrPageKindsResult,
   OcrPageParams,
   OcrPageResult,
   PageInfo,
@@ -57,6 +59,7 @@ import {
   userBoxToPageRect,
 } from '../document/pageSpace';
 import type { Matrix } from '../document/pageSpace';
+import { nextAutoOcrPage } from '../document/ocr';
 import type { OcrLanguage, OcrLine } from '../document/ocr';
 import type { ZOrderTarget } from '../document/zOrder';
 import type { DocumentSnapshot, ImageKind, ObjectType, PageObject } from '../document/types';
@@ -111,6 +114,20 @@ export interface EngineSessionOptions {
 }
 
 /** 一页在界面这边的记录。 */
+/**
+ * `ocr.pageKinds` 一次问几页：每问完一批就开始识别认出的扫描页，不用等整份文档问完。引擎在 PDFium 线程空闲时
+ * 才判断，一次一页，不拖慢翻页、渲染。
+ */
+const PAGE_KIND_BATCH = 16;
+
+/** 排着队等识别的一页。手动要求的有 `done`，识别完了叫它。 */
+interface OcrJob {
+  readonly document: EngineDocument;
+  readonly index: number;
+  readonly language: OcrLanguage;
+  readonly done?: () => void;
+}
+
 interface EnginePage {
   readonly pageId: number;
   /** PDF 用户空间到页面坐标的矩阵。要等这一页的旋转和可见区域取到之后才有。 */
@@ -184,6 +201,10 @@ export class EngineSession implements EditorHost {
   private revision = 0;
   private loadSequence = 0;
   private disposed = false;
+  /** 引擎一次只识别一页（再来一页报 `E_OCR_BUSY`）：界面这边排队，一页识别完再发下一页 */
+  private ocrBusy = false;
+  /** 用户要求识别的页，排在后台自动识别的前面 */
+  private readonly ocrRequests: OcrJob[] = [];
 
   readonly recovery?: RecoveryHost;
   readonly stampLibrary?: StampLibrary;
@@ -227,9 +248,14 @@ export class EngineSession implements EditorHost {
         if (!now) {
           // 标签页关掉之后，把引擎里的文档也关掉
           this.release(document);
-        } else if (now.currentPage !== previous.documents[document.id]?.currentPage) {
-          // 翻到了别的页：把那一页和前后各一页的对象取过来
-          this.ensureAround(document, now.currentPage);
+        } else {
+          const before = previous.documents[document.id];
+          if (now.currentPage !== before?.currentPage) {
+            // 翻到了别的页：把那一页和前后各一页的对象取过来
+            this.ensureAround(document, now.currentPage);
+          }
+          // 继续自动识别了，或者又认出了扫描页
+          if (now.ocrAuto !== before?.ocrAuto) this.pumpOcr();
         }
       }
     });
@@ -301,13 +327,75 @@ export class EngineSession implements EditorHost {
   }
 
   /**
-   * 识别一页的文字（方案 6.2）。先等这份文档在途的修改都有了结果，识别的就是改过之后的样子。引擎在 PDFium
-   * 线程上把这一页渲染好就交给后台线程推理，识别期间照样能翻页、修改。结果按页序号记进 store；识别期间
-   * 这一页又改了的话，结果标成“可能过时”。引擎一次只识别一页，另一页正在识别时这次记成失败。
+   * 识别一页的文字（方案 6.2）。引擎一次只识别一页，所以排进识别的队列：排在后台自动识别的前面，正在识别的
+   * 那一页识别完就轮到它。这一页已经在识别（或者排着队）时什么也不做。识别的过程见 {@link runOcr}。
    */
-  async recognizePage(documentId: string, index: number, language: OcrLanguage): Promise<void> {
+  recognizePage(documentId: string, index: number, language: OcrLanguage): Promise<void> {
     const document = this.documents.get(documentId);
-    if (!document || !document.pages[index]) return;
+    if (!document || !document.pages[index]) return Promise.resolve();
+    if (this.store.getState().documents[documentId]?.ocr?.[index]?.status === 'running') {
+      return Promise.resolve();
+    }
+    this.store.getState().setOcrPage(documentId, index, { status: 'running', language });
+    return new Promise((done) => {
+      this.ocrRequests.push({ document, index, language, done });
+      this.pumpOcr();
+    });
+  }
+
+  /**
+   * 引擎空着就开始识别下一页：先做用户要求的，再按 {@link nextAutoJob} 做后台自动识别。识别面板改 store 里的
+   * `ocrAuto` 暂停、继续；继续时 store 的订阅叫它。暂停时正在识别的那一页照样识别完。
+   */
+  private pumpOcr(): void {
+    if (this.ocrBusy || this.disposed) return;
+    const job = this.ocrRequests.shift() ?? this.nextAutoJob();
+    if (!job) return;
+    this.ocrBusy = true;
+    void this.runOcr(job.document, job.index, job.language)
+      .then((code) => {
+        // 模型或运行时不可用：一页一页试下去都是同样的结果，先把这份文档的自动识别停下
+        if (code === ERROR_CODE.E_OCR_UNAVAILABLE && !job.done) {
+          this.store.getState().setOcrAutoPaused(job.document.id, true);
+        }
+      })
+      .finally(() => {
+        this.ocrBusy = false;
+        job.done?.();
+        this.pumpOcr();
+      });
+  }
+
+  /**
+   * 后台自动识别的下一页：活动文档优先；一份文档里当前页优先，然后往后，最后回头识别前面的页
+   * （{@link nextAutoOcrPage}）。暂停了的、引擎重启期间的文档跳过。
+   */
+  private nextAutoJob(): OcrJob | null {
+    const state = this.store.getState();
+    const documents = [...this.documents.values()].sort(
+      (a, b) => Number(b.id === state.activeDocumentId) - Number(a.id === state.activeDocumentId),
+    );
+    for (const document of documents) {
+      const doc = state.documents[document.id];
+      if (document.docId === null || !doc?.ocrAuto || doc.ocrAuto.paused) continue;
+      const index = nextAutoOcrPage(doc.ocrAuto, doc.ocr, doc.currentPage);
+      if (index !== null) return { document, index, language: state.ocrLanguage };
+    }
+    return null;
+  }
+
+  /**
+   * 识别一页。先等这份文档在途的修改都有了结果，识别的就是改过之后的样子。引擎在 PDFium 线程上把这一页
+   * 渲染好就交给后台线程推理，识别期间照样能翻页、修改。结果按页序号记进 store；识别期间这一页又改了的话，
+   * 结果标成“可能过时”。失败了记下原因，返回错误码。
+   */
+  private async runOcr(
+    document: EngineDocument,
+    index: number,
+    language: OcrLanguage,
+  ): Promise<number | null> {
+    const documentId = document.id;
+    if (this.documents.get(documentId) !== document) return null;
     this.store.getState().setOcrPage(documentId, index, { status: 'running', language });
     const started = performance.now();
     const revision = () =>
@@ -321,7 +409,7 @@ export class EngineSession implements EditorHost {
       const before = revision();
       const params: OcrPageParams = { docId: document.docId, pageId: page.pageId, language };
       const result = await this.transport.request<OcrPageResult>(METHOD.OCR_PAGE, params);
-      if (this.documents.get(documentId) !== document) return;
+      if (this.documents.get(documentId) !== document) return null;
       this.store.getState().setOcrPage(documentId, index, {
         status: 'done',
         language,
@@ -339,13 +427,46 @@ export class EngineSession implements EditorHost {
         elapsedMs: Math.round(performance.now() - started),
         stale: revision() !== before,
       });
+      return null;
     } catch (error) {
-      if (this.documents.get(documentId) !== document) return;
+      if (this.documents.get(documentId) !== document) return null;
       this.store.getState().setOcrPage(documentId, index, {
         status: 'failed',
         language,
         message: describeError(error),
       });
+      return isRpcError(error) ? error.code : null;
+    }
+  }
+
+  /**
+   * 问引擎哪些页是扫描页（方案 6.1），一批一批问；每问完一批就把认出的扫描页记进 store，后台自动识别随之开始，
+   * 不用等整份文档问完。引擎重启打断了的话，重启之后从头再问（{@link onRestored}）。
+   */
+  private async checkPageKinds(document: EngineDocument): Promise<void> {
+    const scanPages: number[] = [];
+    for (let start = 0; start < document.pages.length; start += PAGE_KIND_BATCH) {
+      const docId = document.docId;
+      if (docId === null || this.documents.get(document.id) !== document) return;
+      const pages = document.pages.slice(start, start + PAGE_KIND_BATCH);
+      const params: OcrPageKindsParams = { docId, pageIds: pages.map((page) => page.pageId) };
+      let result: OcrPageKindsResult;
+      try {
+        result = await this.transport.request<OcrPageKindsResult>(METHOD.OCR_PAGE_KINDS, params);
+      } catch (error) {
+        if (!isEngineRestarted(error)) console.error('ocr.pageKinds 失败', error);
+        return;
+      }
+      if (docId !== document.docId || this.documents.get(document.id) !== document) return;
+      result.pages.forEach((entry, offset) => {
+        if (entry.kind === 'scan') scanPages.push(start + offset);
+      });
+      const checked = start + PAGE_KIND_BATCH >= document.pages.length;
+      const known = this.store.getState().documents[document.id]?.ocrAuto;
+      // 普通页面多的文档，一批里没有扫描页就不必每批都改 store
+      if (checked || !known || known.scanPages.length !== scanPages.length) {
+        this.store.getState().setOcrScanPages(document.id, scanPages, checked);
+      }
     }
   }
 
@@ -480,6 +601,7 @@ export class EngineSession implements EditorHost {
     this.ensureAround(document, 0);
     // 界面重新加载时，引擎里的文档可能已经改过几步
     if (snapshot.version > 0) this.refreshHistory(document);
+    void this.checkPageKinds(document);
   }
 
   private snapshotOf(docId: number): Promise<DocSnapshot> {
@@ -1234,6 +1356,10 @@ export class EngineSession implements EditorHost {
         this.store.getState().clearHiddenAndLocked(document.id);
         const currentPage = this.store.getState().documents[document.id]?.currentPage ?? 0;
         this.ensureAround(document, currentPage);
+        // 重启打断了问扫描页的话从头再问；页序号没变，问完的不用再问
+        if (!this.store.getState().documents[document.id]?.ocrAuto?.checked) {
+          void this.checkPageKinds(document);
+        }
       } catch (error) {
         console.error('引擎重启后重新载入文档失败', error);
         lost.push(document.title);
@@ -1241,6 +1367,7 @@ export class EngineSession implements EditorHost {
       }
     }
     if (this.disposed) return;
+    this.pumpOcr();
     this.notify('info', fromBackup ? t.host.engineRestoredFromBackup : t.host.engineRestored);
     for (const name of lost) {
       this.notify('error', format(t.host.documentNotRestored, { name }));

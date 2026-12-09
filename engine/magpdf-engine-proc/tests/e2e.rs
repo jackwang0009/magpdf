@@ -2117,6 +2117,78 @@ async fn an_ocr_text_layer_is_written_replaced_and_kept_across_save() {
 }
 
 #[tokio::test]
+async fn page_kinds_tell_scans_with_and_without_a_text_layer_from_regular_pages() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let dir = std::env::temp_dir().join(format!("magpdf-page-kinds-{}", engine.session));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("扫描件.pdf");
+    engine
+        .call(
+            method::DOC_CREATE_BLANK,
+            json!({ "path": path, "width": 200.0, "height": 300.0 }),
+        )
+        .await;
+    let opened = engine.call(method::DOC_OPEN, json!({ "path": path })).await;
+    let doc_id = opened["docId"].as_u64().unwrap();
+    async fn kinds(engine: &mut Engine, doc_id: u64) -> Value {
+        engine
+            .call(
+                method::OCR_PAGE_KINDS,
+                json!({ "docId": doc_id, "pageIds": [0] }),
+            )
+            .await["pages"]
+            .clone()
+    }
+    assert_eq!(
+        kinds(&mut engine, doc_id).await,
+        json!([{ "pageId": 0, "kind": "regular" }])
+    );
+
+    // 没有分辨率信息的图片按 150 dpi：420×630 像素是 201.6×302.4 pt，盖满整页
+    engine
+        .edit(
+            method::COMP_PLACE_IMAGE,
+            json!({
+                "docId": doc_id, "baseVersion": 0, "pageId": 0, "at": [0, 0],
+                "name": "scan.png", "data": png_base64(420, 630, [230, 230, 225, 255]),
+            }),
+        )
+        .await;
+    assert_eq!(
+        kinds(&mut engine, doc_id).await,
+        json!([{ "pageId": 0, "kind": "scan" }])
+    );
+
+    engine
+        .edit(
+            method::OCR_APPLY_LAYER,
+            json!({
+                "docId": doc_id, "baseVersion": 1, "pageId": 0, "language": "english",
+                "lines": [{ "text": "INVOICE", "quad": [[20, 20], [120, 20], [120, 40], [20, 40]] }],
+            }),
+        )
+        .await;
+    assert_eq!(
+        kinds(&mut engine, doc_id).await,
+        json!([{ "pageId": 0, "kind": "scanWithText" }])
+    );
+
+    let missing = engine
+        .call_err(
+            method::OCR_PAGE_KINDS,
+            json!({ "docId": doc_id, "pageIds": [0, 1] }),
+        )
+        .await;
+    assert_eq!(
+        missing["code"],
+        ErrorCode::InvalidArgument.code(),
+        "{missing}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn doc_open_failures_use_the_protocol_error_codes() {
     let mut engine = Engine::start(None).await;
     engine.hello().await;

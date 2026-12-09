@@ -18,6 +18,7 @@ use magpdf_engine::edit::{Change, EditError, HitMode, ObjectId, ObjectSummary, Z
 use magpdf_engine::image_component::{ImageAsset, ImageKind};
 use magpdf_engine::ocr_layer::{OcrLayer, OcrLayerLine};
 use magpdf_engine::save::SaveError;
+use magpdf_engine::scan_page::PageKind;
 use magpdf_ipc::frame::{self, Incoming};
 use magpdf_ipc::messages::{
     self, BenchEngineParams, Check, CheckSeverity, Color, ColorSpace, CompPlaceParams,
@@ -862,6 +863,36 @@ async fn handle_request(
             };
             let change = run_edit(engine, p.doc_id, Some(p.base_version), op, out).await?;
             place_response(id, &change)
+        }
+        method::OCR_PAGE_KINDS => {
+            // PDFium 线程空闲时才判断（见 `PdfiumEngine::page_kinds`）：在这里等的话，后面的请求（渲染瓦片）
+            // 也发不到 PDFium 线程，就成了先判断完再渲染。所以另起一个任务等结果，请求接着往下处理。
+            let p: messages::OcrPageKindsParams = decode(params)?;
+            let engine = engine.clone();
+            let out = out.clone();
+            tokio::spawn(async move {
+                let response = match engine.engine.page_kinds(p.doc_id, p.page_ids.clone()).await {
+                    Ok(kinds) => {
+                        let pages = p
+                            .page_ids
+                            .into_iter()
+                            .zip(kinds)
+                            .map(|(page_id, kind)| messages::OcrPageKindEntry {
+                                page_id,
+                                kind: match kind {
+                                    PageKind::Regular => messages::OcrPageKind::Regular,
+                                    PageKind::Scan => messages::OcrPageKind::Scan,
+                                    PageKind::ScanWithText => messages::OcrPageKind::ScanWithText,
+                                },
+                            })
+                            .collect();
+                        frame::response_ok(id, &messages::OcrPageKindsResult { pages })
+                    }
+                    Err(error) => frame::response_err(id, map_engine_error(error)),
+                };
+                let _ = out.send(Outgoing::Response(response));
+            });
+            Ok(None)
         }
         method::OCR_APPLY_LAYER => {
             let p: messages::OcrApplyLayerParams = decode(params)?;

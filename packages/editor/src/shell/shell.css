@@ -200,6 +200,9 @@
 .mg-status-message {
   color: var(--mg-success);
 }
+.mg-status-ocr {
+  color: var(--mg-text-muted);
+}
 
 /* ---- 工具栏（顶部横排，在 .mg-topbar 行内） ---- */
 .mg-toolbar {
@@ -1552,6 +1555,16 @@ button.mg-history-step:not(:disabled):hover {
   border-color: var(--mg-accent);
   background: var(--mg-accent);
   color: var(--mg-handle-fill);
+}
+.mg-ocr-auto {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.mg-ocr-auto-text {
+  flex: 1;
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
 }
 .mg-ocr-status,
 .mg-ocr-stale,

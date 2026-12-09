@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
 import { componentName } from '../document/components';
+import { autoOcrDone } from '../document/ocr';
 import { format, t } from '../i18n';
 import { activeDocument, useEditorStore } from '../store/editorStore';
 import { ptToMm } from '../geometry';
@@ -49,6 +50,17 @@ export function StatusBar() {
   } else if (objects.length > 1) {
     selectionText = format(t.status.selectionMany, { n: objects.length });
   }
+  // 后台自动识别扫描页还没做完时，状态栏上留一个进度（识别面板可能没开着）
+  const auto = doc?.ocrAuto;
+  const autoDone = auto ? autoOcrDone(auto, doc.ocr) : 0;
+  const autoText =
+    auto && auto.scanPages.length > 0 && (!auto.checked || autoDone < auto.scanPages.length)
+      ? format(auto.paused ? t.ocr.statusPaused : t.ocr.statusRunning, {
+          done: autoDone,
+          total: auto.scanPages.length,
+        })
+      : '';
+
   if (placing) {
     selectionText = format(t.components.placing, {
       name: typeof placing === 'string' ? componentName(placing) : t.components.items[placing.kind],
@@ -77,6 +89,7 @@ export function StatusBar() {
           {statusMessage.text}
         </span>
       ) : null}
+      {autoText ? <span className="mg-status-ocr">{autoText}</span> : null}
       {selectionText ? <span>{selectionText}</span> : null}
       {pointer ? (
         <span className="mg-status-pointer">

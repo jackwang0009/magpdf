@@ -29,6 +29,9 @@ import type {
   ObjListParams,
   ObjectKind,
   ObjectSummary,
+  OcrPageKind,
+  OcrPageKindsParams,
+  OcrPageKindsResult,
   PageInfo,
   RpcError,
 } from '@magpdf/protocol';
@@ -86,6 +89,8 @@ export interface FakePage {
    * （测试里调 `finishBackgroundCheck`），或者修改命令、`fidelity.check` 顺带做。
    */
   checked?: boolean;
+  /** `ocr.pageKinds` 报的扫描页类型；没有就是普通页面 */
+  kind?: OcrPageKind;
 }
 
 /** 假引擎给“只能叠加内容”的页报的原因。 */
@@ -252,6 +257,16 @@ export class FakeEngine {
         const pages = pageIds.map((pageId) => this.page(docId, pageId));
         for (const page of pages) this.check(docId, page);
         return null;
+      }
+      case METHOD.OCR_PAGE_KINDS: {
+        const { docId, pageIds } = params as OcrPageKindsParams;
+        const result: OcrPageKindsResult = {
+          pages: pageIds.map((pageId) => ({
+            pageId,
+            kind: this.page(docId, pageId).kind ?? 'regular',
+          })),
+        };
+        return result;
       }
       default:
         throw { code: ERROR_CODE.E_PROTOCOL, message: `假引擎没有实现 ${method}` };

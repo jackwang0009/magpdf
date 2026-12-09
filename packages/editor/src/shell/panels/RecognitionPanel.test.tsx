@@ -252,10 +252,42 @@ describe('识别面板', () => {
     expect(view.querySelector('.mg-ocr-layer')).toBeNull();
   });
 
-  it('有页在识别时按钮不能点', () => {
+  it('这一页在识别时按钮不能点；别的页在识别时可以点（宿主排队）', () => {
     act(() => editorStore.getState().setOcrPage(ID, 1, { status: 'running', language: 'mixed' }));
     const view = render(host([]));
-    expect(button(view, t.ocr.recognize).disabled).toBe(true);
+    expect(button(view, t.ocr.recognize).disabled).toBe(false);
+    act(() => editorStore.getState().setOcrPage(ID, 0, { status: 'running', language: 'mixed' }));
+    expect(button(view, t.ocr.recognizing).disabled).toBe(true);
+  });
+
+  it('后台自动识别：显示进度，可以暂停、继续；都识别过了只说一句', () => {
+    const done = (lines: OcrLine[]) =>
+      ({ status: 'done', language: 'mixed', lines, elapsedMs: 10, stale: false }) as const;
+    act(() => {
+      const store = editorStore.getState();
+      store.setOcrScanPages(ID, [0, 1], true);
+      store.setOcrPage(ID, 0, done([line('A')]));
+      store.setOcrPage(ID, 1, { status: 'running', language: 'mixed' });
+    });
+    const view = render(host([]));
+    const text = () => view.querySelector('.mg-ocr-auto-text')?.textContent;
+    expect(text()).toBe(format(t.ocr.autoRunning, { done: 1, total: 2 }));
+
+    act(() => button(view, t.ocr.pauseAuto).click());
+    expect(editorStore.getState().documents[ID]!.ocrAuto?.paused).toBe(true);
+    expect(text()).toBe(format(t.ocr.autoPaused, { done: 1, total: 2 }));
+    act(() => button(view, t.ocr.resumeAuto).click());
+    expect(editorStore.getState().documents[ID]!.ocrAuto?.paused).toBe(false);
+
+    act(() => editorStore.getState().setOcrPage(ID, 1, done([])));
+    expect(text()).toBe(format(t.ocr.autoDone, { total: 2 }));
+    expect(view.querySelector('.mg-ocr-auto button')).toBeNull();
+  });
+
+  it('没有扫描页的文档不显示自动识别', () => {
+    act(() => editorStore.getState().setOcrScanPages(ID, [], true));
+    const view = render(host([]));
+    expect(view.querySelector('.mg-ocr-auto')).toBeNull();
   });
 
   it('模拟文档不能识别', () => {

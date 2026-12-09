@@ -3,6 +3,8 @@ import type {
   DocChanged,
   EditResult,
   OcrApplyLayerParams,
+  OcrPageKind,
+  OcrPageKindsParams,
   OcrPageParams,
   OcrPageResult,
 } from '@magpdf/protocol';
@@ -16,22 +18,30 @@ async function flush(): Promise<void> {
   for (let i = 0; i < 6; i++) await new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-/** 接进一份两页的文档；`ocr.page` 按 `answer` 应答，`ocr.applyLayer` 按 `layer` 应答。 */
+/**
+ * 接进一份文档，页的 pageId 从 20 起，`kinds` 是每页在 `ocr.pageKinds` 里的类型（默认两页普通页面）。
+ * `ocr.page` 按 `answer` 应答，`ocr.applyLayer` 按 `layer` 应答。
+ */
 async function attached(
-  answer: (params: OcrPageParams) => OcrPageResult,
+  answer: (params: OcrPageParams) => OcrPageResult | Promise<OcrPageResult>,
   layer?: (params: OcrApplyLayerParams) => EditResult,
+  kinds: readonly OcrPageKind[] = ['regular', 'regular'],
 ) {
   const engine = new FakeEngine();
   const store = createEditorStore();
-  const page = (pageId: number) => ({
+  const page = (pageId: number, kind: OcrPageKind) => ({
     pageId,
     width: 300,
     height: 400,
     rotate: 0,
     cropBox: [0, 0, 300, 400] as [number, number, number, number],
     objects: [],
+    kind,
   });
-  const info = engine.open('扫描件.pdf', [page(20), page(21)]);
+  const info = engine.open(
+    '扫描件.pdf',
+    kinds.map((kind, index) => page(20 + index, kind)),
+  );
   const handle = engine.transport.handle;
   engine.transport.handle = (method, params) =>
     method === METHOD.OCR_PAGE
@@ -49,6 +59,19 @@ async function attached(
   await flush();
   const ocr = () => store.getState().documents['engine-1']!.ocr ?? {};
   return { engine, store, session, ocr };
+}
+
+/** `ocr.page` 先不应答，测试调 `release` 才按顺序一条一条应答。 */
+function heldAnswers() {
+  const waiting: (() => void)[] = [];
+  return {
+    answer: (params: OcrPageParams) =>
+      new Promise<OcrPageResult>((resolve) => waiting.push(() => resolve(result(params)))),
+    async release() {
+      waiting.shift()?.();
+      await flush();
+    },
+  };
 }
 
 function result(params: OcrPageParams, version = 0): OcrPageResult {
@@ -230,6 +253,110 @@ describe('EngineSession：识别文字', () => {
     await session.recognizePage('engine-1', 0, 'mixed');
     await session.applyOcrLayer('engine-1', 0);
     expect(engine.transport.sent(METHOD.OCR_APPLY_LAYER)).toEqual([]);
+  });
+
+  it('打开后问清哪些页是扫描页，后台一页一页识别：当前页优先，然后往后，最后回头', async () => {
+    const held = heldAnswers();
+    const { engine, store, ocr } = await attached(held.answer, undefined, [
+      'scan',
+      'scan',
+      'scan',
+      'scanWithText',
+      'scan',
+    ]);
+    expect(store.getState().documents['engine-1']!.ocrAuto).toEqual({
+      scanPages: [0, 1, 2, 4],
+      checked: true,
+      paused: false,
+    });
+    const asked = () => engine.transport.sent<OcrPageParams>(METHOD.OCR_PAGE);
+    expect(asked()).toEqual([{ docId: 1, pageId: 20, language: 'mixed' }]);
+    expect(ocr()[0]).toEqual({ status: 'running', language: 'mixed' });
+
+    // 识别第 1 页期间翻到第 3 页：下一页识别第 3 页，再往后跳过有文字层的第 4 页，最后回头识别第 2 页
+    store.getState().setCurrentPage('engine-1', 2);
+    for (let i = 0; i < 4; i++) await held.release();
+    expect(asked().map((params) => params.pageId)).toEqual([20, 22, 24, 21]);
+    expect(Object.keys(ocr())).toEqual(['0', '1', '2', '4']);
+    expect(Object.values(ocr()).every((state) => state.status === 'done')).toBe(true);
+  });
+
+  it('暂停：正在识别的这一页识别完就停；继续接着识别下一页', async () => {
+    const held = heldAnswers();
+    const { engine, store, ocr } = await attached(held.answer, undefined, ['scan', 'scan']);
+    store.getState().setOcrAutoPaused('engine-1', true);
+    await held.release();
+    expect(ocr()[0]).toMatchObject({ status: 'done' });
+    expect(engine.transport.sent(METHOD.OCR_PAGE)).toHaveLength(1);
+
+    store.getState().setOcrAutoPaused('engine-1', false);
+    await flush();
+    expect(engine.transport.sent<OcrPageParams>(METHOD.OCR_PAGE)[1]?.pageId).toBe(21);
+    await held.release();
+    expect(ocr()[1]).toMatchObject({ status: 'done' });
+  });
+
+  it('手动识别排在后台识别前面，引擎不会撞上“正在识别”；这一页已经在识别时什么也不做', async () => {
+    const held = heldAnswers();
+    const { engine, session, ocr } = await attached(held.answer, undefined, [
+      'scan',
+      'regular',
+      'scan',
+    ]);
+    let finished = false;
+    const manual = session.recognizePage('engine-1', 1, 'english').then(() => {
+      finished = true;
+    });
+    expect(ocr()[1]).toEqual({ status: 'running', language: 'english' });
+    await session.recognizePage('engine-1', 0, 'english');
+    await flush();
+    expect(engine.transport.sent(METHOD.OCR_PAGE)).toHaveLength(1);
+
+    await held.release();
+    expect(engine.transport.sent(METHOD.OCR_PAGE)).toEqual([
+      { docId: 1, pageId: 20, language: 'mixed' },
+      { docId: 1, pageId: 21, language: 'english' },
+    ]);
+    expect(finished).toBe(false);
+    await held.release();
+    await manual;
+    expect(ocr()[1]).toMatchObject({ status: 'done', language: 'english' });
+    expect(engine.transport.sent<OcrPageParams>(METHOD.OCR_PAGE)[2]?.pageId).toBe(22);
+    await held.release();
+  });
+
+  it('OCR 不可用：这一页记下原因，这份文档的自动识别暂停，不再一页页地试', async () => {
+    const { engine, store, ocr } = await attached(
+      () => {
+        throw { code: ERROR_CODE.E_OCR_UNAVAILABLE, message: 'OCR 模型或运行时不可用' };
+      },
+      undefined,
+      ['scan', 'scan'],
+    );
+    expect(ocr()[0]).toEqual({
+      status: 'failed',
+      language: 'mixed',
+      message: 'OCR 模型或运行时不可用',
+    });
+    expect(store.getState().documents['engine-1']!.ocrAuto?.paused).toBe(true);
+    expect(engine.transport.sent(METHOD.OCR_PAGE)).toHaveLength(1);
+  });
+
+  it('扫描页分批问；普通页面不自动识别', async () => {
+    const kinds: OcrPageKind[] = Array.from({ length: 18 }, () => 'regular');
+    kinds[17] = 'scan';
+    const { engine, store, ocr } = await attached((params) => result(params), undefined, kinds);
+    const batches = engine.transport.sent<OcrPageKindsParams>(METHOD.OCR_PAGE_KINDS);
+    expect(batches.map((params) => params.pageIds.length)).toEqual([16, 2]);
+    expect(store.getState().documents['engine-1']!.ocrAuto).toEqual({
+      scanPages: [17],
+      checked: true,
+      paused: false,
+    });
+    expect(engine.transport.sent<OcrPageParams>(METHOD.OCR_PAGE).map((p) => p.pageId)).toEqual([
+      37,
+    ]);
+    expect(Object.keys(ocr())).toEqual(['17']);
   });
 
   it('文档在识别期间关掉了：结果丢掉', async () => {

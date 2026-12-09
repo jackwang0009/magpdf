@@ -236,6 +236,7 @@ names! {
         FIDELITY_CHECK = "fidelity.check";
         OCR_PAGE = "ocr.page";
         OCR_APPLY_LAYER = "ocr.applyLayer";
+        OCR_PAGE_KINDS = "ocr.pageKinds";
         RENDER_TILES = "render.tiles";
         RENDER_CANCEL = "render.cancel";
         /// 不在《接口协议》里：主进程请引擎核对槽位的代数（V06 原型加的，见 V06 报告）。
@@ -518,6 +519,44 @@ pub struct OcrApplyLayerParams {
     /// 识别用的语言，写进文字层的 `/Lang`。
     pub language: OcrLanguage,
     pub lines: Vec<OcrLayerLine>,
+}
+
+/// 问这几页是不是扫描页（方案 6.1）。界面拿它决定后台自动识别哪些页，一次问一批，免得长时间占着 PDFium 线程。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct OcrPageKindsParams {
+    pub doc_id: u32,
+    pub page_ids: Vec<u32>,
+}
+
+/// 一页是不是扫描页。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum OcrPageKind {
+    /// 普通页面：有看得见的文字，或者图像没有盖住大半页
+    Regular,
+    /// 扫描页，没有文字层
+    Scan,
+    /// 扫描页，已经有看不见的文字层（别的软件 OCR 过，或者 MagPDF 写过 OCR 文字层）
+    ScanWithText,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct OcrPageKindEntry {
+    pub page_id: u32,
+    pub kind: OcrPageKind,
+}
+
+/// 按请求里的顺序。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct OcrPageKindsResult {
+    pub pages: Vec<OcrPageKindEntry>,
 }
 
 /// 页面的保真校验状态（《接口协议》5.3、方案 2.3）。

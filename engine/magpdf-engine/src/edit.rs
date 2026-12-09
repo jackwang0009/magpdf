@@ -1023,6 +1023,15 @@ impl<'lib> Session<'lib> {
         Ok((id, log.finish(self.version)))
     }
 
+    /// 这几页是不是扫描页（方案 6.1，见 [`crate::scan_page`]）。有修改的页按修改后的样子判断。
+    /// 只读：没有一直开着的页读完就关掉，不挤掉编辑用的页。
+    pub fn page_kinds(&self, pages: &[usize]) -> Result<Vec<crate::scan_page::PageKind>> {
+        pages
+            .iter()
+            .map(|&page| Ok(crate::scan_page::classify(&self.doc.page(page)?)))
+            .collect()
+    }
+
     /// 把识别结果写成这一页的 OCR 文字层（方案 6.2 第 4 步）。这一页已经有 MagPDF 写的文字层时换掉它
     /// （规范 4.4：重新识别只替换 `/Role (OCRText)` 的层），没有就加在最上面。是一步可以撤销的修改。
     /// 只能叠加内容的页上也能加；换掉打开时就有的文字层要改原有内容，那样的页不行。

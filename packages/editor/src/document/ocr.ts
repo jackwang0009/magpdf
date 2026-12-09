@@ -1,8 +1,8 @@
 import type { Point, Rect } from '../geometry';
 
 /**
- * 识别文字（OCR，方案 6.1、6.2）在界面这边的记录。识别结果只在本次会话里有效：不写进文件，
- * 关掉文档就没了（写入文字层、缓存在后续里程碑）。
+ * 识别文字（OCR，方案 6.1、6.2）在界面这边的记录。识别结果只在本次会话里有效，关掉文档就没了；
+ * 用户写入文字层并保存之后才进文件（缓存在后续里程碑）。
  */
 
 /** 识别语言：中英文混排用多语言模型，纯英文单证用英文专用模型（方案 6.5、V09 的建议）。 */
@@ -30,6 +30,41 @@ export type OcrPageState =
       readonly stale: boolean;
     }
   | { readonly status: 'failed'; readonly language: OcrLanguage; readonly message: string };
+
+/**
+ * 后台自动识别（方案 6.2 第 5 步）：文档打开后，引擎认出的扫描页（没有文字层的）一页一页识别，
+ * 先识别当前页。`checked` 为假时还在问引擎哪些页是扫描页，`scanPages` 会变多。
+ */
+export interface OcrAutoState {
+  /** 要自动识别的页序号，从小到大 */
+  readonly scanPages: readonly number[];
+  readonly checked: boolean;
+  readonly paused: boolean;
+}
+
+/** 扫描页里已经有结果（识别完或识别失败）的有几页。 */
+export function autoOcrDone(
+  auto: OcrAutoState,
+  pages: Readonly<Record<number, OcrPageState>> | undefined,
+): number {
+  return auto.scanPages.filter((page) => {
+    const status = pages?.[page]?.status;
+    return status === 'done' || status === 'failed';
+  }).length;
+}
+
+/**
+ * 下一页自动识别哪一页：还没有识别过的扫描页里，当前页优先，然后是它后面的页，最后回头识别前面的页。
+ * 识别过的（包括失败的、正在识别的）不再自动识别；都识别过了返回 null。
+ */
+export function nextAutoOcrPage(
+  auto: OcrAutoState,
+  pages: Readonly<Record<number, OcrPageState>> | undefined,
+  currentPage: number,
+): number | null {
+  const waiting = auto.scanPages.filter((page) => !pages?.[page]);
+  return waiting.find((page) => page >= currentPage) ?? waiting[0] ?? null;
+}
 
 /** 某一页的某一行。 */
 export interface OcrLineRef {
