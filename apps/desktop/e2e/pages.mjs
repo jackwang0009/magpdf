@@ -5,7 +5,8 @@
  * 右键「删除页面」删掉第 2 页：面板剩两页，画布跟着排；Ctrl+S 增量保存，文件末尾追加的页树只有两页；
  * Ctrl+Z 放回来。把第 2 页的缩略图拖到第 1 页上半边：第 2 页挪到最前；Alt+↓ 挪回去；Ctrl+Z 又回到拖过之后。
  * 右键「在后面插入空白页」：多一页一样大的白页，选中、翻过去；Ctrl+Z 拿掉。「从文件插入页面…」「提取页面…」能点
- *（系统的对话框不点）；界面直接发带文件的 `page.insert`、`page.extract` 被主进程拒绝。
+ *（系统的对话框不点）；界面直接发带文件的 `page.insert`、`page.extract` 被主进程拒绝。菜单栏「页面」>「顺时针旋转
+ * 90°」转选中的页，Ctrl+Z 转回来。
  * 样本先复制到临时目录，不改动样本本身。
  *
  * 用 struct-page-rotate.pdf（三页，横的 300×200 pt，/Rotate 90、180、270：显示出来竖、横、竖）。
@@ -341,6 +342,30 @@ try {
       ),
   );
   assert.equal(extractRefused, 1001, '界面不能直接提取（路径只能由主进程给）');
+
+  // 菜单栏「页面」>「顺时针旋转 90°」：对页面面板里选中的页（第 1 页）；Ctrl+Z 转回来
+  await page.locator('.mg-pages').evaluate((list) => {
+    list.scrollTop = 0;
+  });
+  await sleep(100);
+  await rows.nth(0).click();
+  const beforeMenu = (await pagesState(page)).sizes;
+  await page.locator('.mg-menubar .mg-menu', { hasText: '页面' }).click();
+  await page
+    .locator('.mg-menubar .mg-menu-item', {
+      has: page.locator('.mg-menu-label', { hasText: '顺时针旋转 90°' }),
+    })
+    .click();
+  await editSettled(page, 10, '菜单栏旋转');
+  await waitFor(
+    '菜单栏旋转了第 1 页',
+    async () =>
+      JSON.stringify((await pagesState(page)).sizes) ===
+      JSON.stringify([[beforeMenu[0][1], beforeMenu[0][0]], beforeMenu[1], beforeMenu[2]]),
+    5_000,
+  );
+  await page.keyboard.press('Control+z');
+  await editSettled(page, 11, '撤销菜单栏旋转');
 
   console.log(
     JSON.stringify({

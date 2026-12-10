@@ -158,3 +158,62 @@ describe('菜单栏：调整层级', () => {
     expect(item(view, t.menuItems.sendToBack).disabled).toBe(true);
   });
 });
+
+describe('菜单栏：页面', () => {
+  function openPageMenu(host: EditorHost | null, run: string[]): HTMLDivElement {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    const commands = {
+      run: (command: string) => {
+        run.push(command);
+        return true;
+      },
+    } as unknown as ShellCommands;
+    act(() =>
+      root!.render(
+        <ShellContext.Provider value={commands}>
+          <EditorHostContext.Provider value={host}>
+            <MenuBar workspace="freight" showRulers showFrameStats={false} />
+          </EditorHostContext.Provider>
+        </ShellContext.Provider>,
+      ),
+    );
+    const menu = [...container.querySelectorAll<HTMLButtonElement>('.mg-menu')].find(
+      (button) => button.textContent === t.menu.page,
+    )!;
+    act(() => menu.click());
+    return container;
+  }
+
+  const labels = [
+    t.menuItems.insertBlankPage,
+    t.menuItems.insertPagesFromFile,
+    t.menuItems.deletePages,
+    t.menuItems.rotatePageRight,
+    t.menuItems.rotatePageLeft,
+    t.menuItems.rotatePageHalf,
+    t.menuItems.extractPages,
+  ];
+
+  it('宿主做得了的页面命令才能点，点了交给外壳执行', () => {
+    const run: string[] = [];
+    const host: EditorHost = {
+      ...engineHost,
+      insertBlankPage: () => Promise.resolve(true),
+      insertPagesFromFile: () => Promise.resolve(true),
+      deletePages: () => Promise.resolve(),
+      rotatePages: () => Promise.resolve(),
+      extractPages: () => Promise.resolve(true),
+    };
+    const view = openPageMenu(host, run);
+    for (const label of labels) expect(item(view, label).disabled).toBe(false);
+    act(() => item(view, t.menuItems.rotatePageLeft).click());
+    expect(run).toEqual(['page.rotateLeft']);
+  });
+
+  it('模拟文档、宿主做不了的都是灰的', () => {
+    const view = openPageMenu(engineHost, []);
+    for (const label of labels) expect(item(view, label).disabled).toBe(true);
+  });
+});

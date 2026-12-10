@@ -7,6 +7,7 @@ import { defaultShortcutMap } from '../tools/shortcuts';
 import type { WorkspaceId } from '../workspace/workspaceTypes';
 import { WORKSPACE_IDS, workspaceLabel } from '../workspace/workspaces';
 import { useEditorHost } from './editorHost';
+import { pageAbilities } from './pageActions';
 import { useShellCommands } from './shellContext';
 
 interface MenuItem {
@@ -52,6 +53,7 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
   const canUndo = editable && historyAt > 0;
   const canRedo = editable && historyAt < historyLength - 1;
   const canSave = editable && Boolean(host?.saveDocument);
+  const pages = pageAbilities(host, activeDocumentId);
   // 调整层级：有选中的对象，并且都不在只能叠加内容的页上（新加的组件也不行，见 reorderSelection）
   const canReorder = useEditorStore((s) => {
     const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
@@ -174,9 +176,51 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
       id: 'page',
       label: t.menu.page,
       items: [
-        { id: 'insertPage', label: t.menuItems.insertPage, disabled: true },
-        { id: 'deletePage', label: t.menuItems.deletePage, disabled: true },
-        { id: 'rotatePage', label: t.menuItems.rotatePage, disabled: true },
+        // 对页面面板里选中的页（没选过就是当前页）
+        {
+          id: 'insertBlankPage',
+          label: t.menuItems.insertBlankPage,
+          command: 'page.insertBlank',
+          disabled: !pages.insertBlank,
+        },
+        {
+          id: 'insertPagesFromFile',
+          label: t.menuItems.insertPagesFromFile,
+          command: 'page.insertFile',
+          disabled: !pages.insertFile,
+        },
+        {
+          id: 'deletePages',
+          label: t.menuItems.deletePages,
+          command: 'page.delete',
+          disabled: !pages.delete,
+        },
+        { id: 'pageSep1', label: '', separator: true },
+        {
+          id: 'rotatePageRight',
+          label: t.menuItems.rotatePageRight,
+          command: 'page.rotateRight',
+          disabled: !pages.rotate,
+        },
+        {
+          id: 'rotatePageLeft',
+          label: t.menuItems.rotatePageLeft,
+          command: 'page.rotateLeft',
+          disabled: !pages.rotate,
+        },
+        {
+          id: 'rotatePageHalf',
+          label: t.menuItems.rotatePageHalf,
+          command: 'page.rotateHalf',
+          disabled: !pages.rotate,
+        },
+        { id: 'pageSep2', label: '', separator: true },
+        {
+          id: 'extractPages',
+          label: t.menuItems.extractPages,
+          command: 'page.extract',
+          disabled: !pages.extract,
+        },
       ],
     },
     {

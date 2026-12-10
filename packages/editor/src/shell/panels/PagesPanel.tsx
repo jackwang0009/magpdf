@@ -12,11 +12,22 @@ import type { DragEvent, HTMLAttributes, KeyboardEvent, MouseEvent } from 'react
 import { ptToMm } from '../../geometry';
 import { format, t } from '../../i18n';
 import { activeDocument, editorStore, useEditorStore } from '../../store/editorStore';
-import type { DocumentState } from '../../store/editorStore';
 import type { PageSnapshot } from '../../document/types';
 import { overlayOnlyDetail } from '../DocumentBanner';
 import { useEditorHost } from '../editorHost';
 import type { EditorHost } from '../editorHost';
+import {
+  deletePages,
+  extractPages,
+  insertBlankPage,
+  insertPagesFromFile,
+  movePages,
+  pageAbilities,
+  recognizePages,
+  rotatePages,
+  selectedPages,
+} from '../pageActions';
+import type { PageTarget } from '../pageActions';
 import { useShellCommands } from '../shellContext';
 import { ContextMenu, ContextMenuItem } from './ContextMenu';
 import { PanelFrame, PanelMenuButton } from './PanelFrame';
@@ -52,13 +63,6 @@ interface PageMenu {
   readonly y: number;
 }
 
-/** 选中的页：页面面板里选过就是选的那些（页数变少了的话去掉没有了的页），没选过就是当前页。 */
-export function selectedPages(doc: DocumentState): readonly number[] {
-  const count = doc.snapshot.pages.length;
-  const chosen = doc.pageSelection?.filter((page) => page < count) ?? [];
-  return chosen.length ? chosen : [doc.currentPage];
-}
-
 /**
  * 页面面板（《交互设计》5.4）：每页一张缩略图，虚拟列表只画眼前的几行。点一页翻到那一页；
  * Ctrl 点加选、减选，Shift 点选一段；上下键换页，Shift 加上下键选一段，Ctrl+A 全选。
@@ -84,15 +88,10 @@ export function PagesPanel() {
   const currentPage = doc?.currentPage ?? 0;
   const selection = useMemo(() => new Set(doc ? selectedPages(doc) : []), [doc]);
   const scanPages = useMemo(() => new Set(doc?.ocrAuto?.scanPages ?? []), [doc?.ocrAuto]);
-  const editable = Boolean(documentId && host?.documentEditor(documentId));
-  const canRecognize = editable && Boolean(host?.recognizePage);
-  const canRotate = editable && Boolean(host?.rotatePages);
-  const canDelete = editable && Boolean(host?.deletePages);
-  const canMove = editable && Boolean(host?.movePages);
-  const canInsert = editable && Boolean(host?.insertBlankPage);
-  const canInsertFile = editable && Boolean(host?.insertPagesFromFile);
-  // 提取不是修改，只能叠加内容的页也能提取
-  const canExtract = editable && Boolean(host?.extractPages);
+  const can = pageAbilities(host, documentId);
+  const pageTarget: PageTarget | null = documentId
+    ? { host, documentId, scrollToPage: (index) => commands.controller()?.scrollToPage(index) }
+    : null;
   /** 拖着的几页（页序号，从小到大）；没在拖时为 null */
   const [dragging, setDragging] = useState<readonly number[] | null>(null);
   /** 放下去的缝：0 是第一页上面，`count` 是最后一页下面 */
@@ -189,7 +188,7 @@ export function PagesPanel() {
           event.preventDefault();
           event.stopPropagation();
           const chosen = [...selection].sort((a, b) => a - b);
-          if (!canMove || chosen.length === 0) break;
+          if (!can.move || chosen.length === 0) break;
           const to = Math.max(0, Math.min(count - chosen.length, chosen[0]! + step));
           if (!isInPlace(chosen, to)) reorder(chosen, to);
           break;
@@ -219,10 +218,7 @@ export function PagesPanel() {
           // 不交给全局快捷键：那是删除选中的对象
           event.preventDefault();
           event.stopPropagation();
-          const chosen = [...selection].sort((a, b) => a - b);
-          if (!canDelete) break;
-          if (chosen.length < count) remove(chosen);
-          else editorStore.getState().setStatusMessage(t.pages.cannotDeleteAll);
+          if (can.delete) remove([...selection].sort((a, b) => a - b));
         }
         break;
       case 'ContextMenu':
@@ -241,48 +237,30 @@ export function PagesPanel() {
     }
   };
 
+  /** 做完一条页面命令：选中的页变了的话，Shift 点选从新选中的第一页算起。 */
+  const settle = (done: Promise<boolean>) => {
+    setMenu(null);
+    void done.then((changed) => {
+      if (!changed || !documentId) return;
+      anchor.current = editorStore.getState().documents[documentId]?.pageSelection?.[0] ?? null;
+    });
+  };
+
   const rotate = (chosen: readonly number[], angle: number) => {
     setMenu(null);
-    if (!documentId || !host?.rotatePages) return;
-    void host.rotatePages(documentId, chosen, angle);
+    if (pageTarget) rotatePages(pageTarget, chosen, angle);
   };
 
-  /** 在第 `at` 页插入一页和 `like` 一样大的空白页；插完选中它、翻过去。 */
   const insertBlank = (at: number, like: number) => {
-    const size = pages[like];
-    if (!documentId || !host?.insertBlankPage || !size) return;
-    void host.insertBlankPage(documentId, at, size.width, size.height).then((inserted) => {
-      if (!inserted || !editorStore.getState().documents[documentId]) return;
-      anchor.current = at;
-      editorStore.getState().setPageSelection(documentId, [at]);
-      if (editorStore.getState().activeDocumentId === documentId) goTo(at);
-    });
+    if (pageTarget) settle(insertBlankPage(pageTarget, at, like));
   };
 
-  /** 主进程弹对话框选一份 PDF，插在第 `at` 页；插完选中插进来的第一页、翻过去。 */
   const insertFile = (at: number) => {
-    if (!documentId || !host?.insertPagesFromFile) return;
-    void host.insertPagesFromFile(documentId, at).then((inserted) => {
-      if (!inserted || !editorStore.getState().documents[documentId]) return;
-      anchor.current = at;
-      editorStore.getState().setPageSelection(documentId, [at]);
-      if (editorStore.getState().activeDocumentId === documentId) goTo(at);
-    });
+    if (pageTarget) settle(insertPagesFromFile(pageTarget, at));
   };
 
-  /** 把这几页挪到第 `to` 页；挪完选中它们，翻到第一页。 */
   const reorder = (chosen: readonly number[], to: number) => {
-    if (!documentId || !host?.movePages) return;
-    void host.movePages(documentId, chosen, to).then((moved) => {
-      // 挪不成（引擎拒绝）时页面列表没变，选中的页也不动
-      if (!moved || !editorStore.getState().documents[documentId]) return;
-      anchor.current = to;
-      editorStore.getState().setPageSelection(
-        documentId,
-        chosen.map((_, i) => to + i),
-      );
-      if (editorStore.getState().activeDocumentId === documentId) goTo(to);
-    });
+    if (pageTarget) settle(movePages(pageTarget, chosen, to));
   };
 
   const finishDrag = () => {
@@ -292,7 +270,7 @@ export function PagesPanel() {
 
   /** 拖放的那几个事件。拖的是选中的页：带上全部选中的；拖的是没选中的：只拖它，并选中它。 */
   const rowDragProps = (index: number, selected: boolean): HTMLAttributes<HTMLDivElement> => {
-    if (!canMove || !documentId) return {};
+    if (!can.move || !documentId) return {};
     const gapAt = (event: DragEvent<HTMLDivElement>) => {
       const rect = event.currentTarget.getBoundingClientRect();
       return event.clientY < rect.top + rect.height / 2 ? index : index + 1;
@@ -329,29 +307,13 @@ export function PagesPanel() {
     };
   };
 
-  /** 删掉这几页；删完选中并翻到顶上第一页位置的那一页（删的是最后几页时是新的最后一页）。 */
   const remove = (chosen: readonly number[]) => {
-    setMenu(null);
-    if (!documentId || !host?.deletePages || chosen.length === 0) return;
-    const first = Math.min(...chosen);
-    void host.deletePages(documentId, chosen).then(() => {
-      const left = editorStore.getState().documents[documentId]?.snapshot.pages.length ?? 0;
-      if (left === count) return;
-      const target = Math.min(first, left - 1);
-      anchor.current = target;
-      editorStore.getState().setPageSelection(documentId, [target]);
-      editorStore.getState().setCurrentPage(documentId, target);
-      if (editorStore.getState().activeDocumentId === documentId) {
-        commands.controller()?.scrollToPage(target);
-      }
-    });
+    if (pageTarget) settle(deletePages(pageTarget, chosen));
   };
 
   const recognize = (chosen: readonly number[]) => {
     setMenu(null);
-    if (!documentId || !host?.recognizePage) return;
-    const language = editorStore.getState().ocrLanguage;
-    for (const page of chosen) void host.recognizePage(documentId, page, language);
+    if (pageTarget) recognizePages(pageTarget, chosen);
   };
 
   const visibleRows = viewport > 0 ? Math.ceil(viewport / ROW_HEIGHT) : FALLBACK_ROWS;
@@ -435,29 +397,29 @@ export function PagesPanel() {
           <ContextMenuItem
             icon="rotateRight"
             label={t.pages.rotateRight}
-            disabled={!canRotate}
+            disabled={!can.rotate}
             onSelect={() => rotate(shownMenu.pages, 90)}
           />
           <ContextMenuItem
             icon="rotateLeft"
             label={t.pages.rotateLeft}
-            disabled={!canRotate}
+            disabled={!can.rotate}
             onSelect={() => rotate(shownMenu.pages, -90)}
           />
           <ContextMenuItem
             label={t.pages.rotateHalf}
-            disabled={!canRotate}
+            disabled={!can.rotate}
             onSelect={() => rotate(shownMenu.pages, 180)}
           />
           <div className="mg-menu-sep" role="separator" />
           <ContextMenuItem
             label={t.pages.insertBefore}
-            disabled={!canInsert}
+            disabled={!can.insertBlank}
             onSelect={() => insertBlank(shownMenu.pages[0]!, shownMenu.pages[0]!)}
           />
           <ContextMenuItem
             label={t.pages.insertAfter}
-            disabled={!canInsert}
+            disabled={!can.insertBlank}
             onSelect={() => {
               const last = shownMenu.pages.at(-1)!;
               insertBlank(last + 1, last);
@@ -465,7 +427,7 @@ export function PagesPanel() {
           />
           <ContextMenuItem
             label={t.pages.insertFile}
-            disabled={!canInsertFile}
+            disabled={!can.insertFile}
             onSelect={() => insertFile(shownMenu.pages.at(-1)! + 1)}
           />
           <ContextMenuItem
@@ -475,7 +437,7 @@ export function PagesPanel() {
                 ? format(t.pages.deletePages, { n: shownMenu.pages.length })
                 : t.pages.deletePage
             }
-            disabled={!canDelete || shownMenu.pages.length >= count}
+            disabled={!can.delete || shownMenu.pages.length >= count}
             onSelect={() => remove(shownMenu.pages)}
           />
           <div className="mg-menu-sep" role="separator" />
@@ -485,8 +447,11 @@ export function PagesPanel() {
                 ? format(t.pages.extractPages, { n: shownMenu.pages.length })
                 : t.pages.extractPage
             }
-            disabled={!canExtract}
-            onSelect={() => void host?.extractPages?.(shownMenu.documentId, shownMenu.pages)}
+            disabled={!can.extract}
+            onSelect={() => {
+              setMenu(null);
+              if (pageTarget) void extractPages(pageTarget, shownMenu.pages);
+            }}
           />
           <ContextMenuItem
             icon="scan"
@@ -495,7 +460,7 @@ export function PagesPanel() {
                 ? format(t.pages.recognizeSome, { n: shownMenu.pages.length })
                 : t.pages.recognize
             }
-            disabled={!canRecognize}
+            disabled={!can.recognize}
             onSelect={() => recognize(shownMenu.pages)}
           />
         </ContextMenu>

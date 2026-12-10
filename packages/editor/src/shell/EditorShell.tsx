@@ -29,6 +29,15 @@ import { BenchmarkDialog, NoticeDialog, RecoveryDialog, UnsavedDialog } from './
 import { EditorHostContext } from './editorHost';
 import type { EditorHost, HostNotice, RecoverableDocument } from './editorHost';
 import { MenuBar } from './MenuBar';
+import {
+  deletePages,
+  extractPages,
+  insertBlankPage,
+  insertPagesFromFile,
+  rotatePages,
+  selectedPages,
+} from './pageActions';
+import type { PageTarget } from './pageActions';
 import { OptionsBar } from './OptionsBar';
 import { ShellContext } from './shellContext';
 import type { ShellCommands } from './shellContext';
@@ -349,6 +358,39 @@ export function EditorShell({
           // 别的页正在识别时排队；这一页已经在识别就什么也不做（宿主自己会查）
           if (id && document && host?.recognizePage && host.documentEditor(id)) {
             void host.recognizePage(id, document.currentPage, state.ocrLanguage);
+          }
+          return true;
+        }
+        case 'page.insertBlank':
+        case 'page.insertFile':
+        case 'page.delete':
+        case 'page.rotateRight':
+        case 'page.rotateLeft':
+        case 'page.rotateHalf':
+        case 'page.extract': {
+          // 对页面面板里选中的页（没选过就是当前页）；插入的页放在选中的最后一页后面
+          const state = store.getState();
+          const id = state.activeDocumentId;
+          const document = id ? state.documents[id] : undefined;
+          if (!id || !document || !host?.documentEditor(id)) return true;
+          const chosen = [...selectedPages(document)].sort((a, b) => a - b);
+          const last = chosen.at(-1) ?? document.currentPage;
+          const target: PageTarget = {
+            host,
+            documentId: id,
+            scrollToPage: (index) => canvasRegistry.get(id)?.scrollToPage(index),
+          };
+          if (command === 'page.insertBlank') void insertBlankPage(target, last + 1, last);
+          else if (command === 'page.insertFile') void insertPagesFromFile(target, last + 1);
+          else if (command === 'page.delete') void deletePages(target, chosen);
+          else if (command === 'page.extract') void extractPages(target, chosen);
+          else {
+            const angle = {
+              'page.rotateRight': 90,
+              'page.rotateLeft': -90,
+              'page.rotateHalf': 180,
+            };
+            rotatePages(target, chosen, angle[command]);
           }
           return true;
         }
