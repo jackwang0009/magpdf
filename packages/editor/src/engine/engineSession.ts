@@ -37,6 +37,7 @@ import type {
   OcrPageKindsResult,
   OcrPageParams,
   OcrPageResult,
+  PageDeleteParams,
   PageInfo,
   PageRotateParams,
   RenderThumbnailParams,
@@ -65,7 +66,13 @@ import type { Matrix } from '../document/pageSpace';
 import { nextAutoOcrPage } from '../document/ocr';
 import type { OcrLanguage, OcrLine } from '../document/ocr';
 import type { ZOrderTarget } from '../document/zOrder';
-import type { DocumentSnapshot, ImageKind, ObjectType, PageObject } from '../document/types';
+import type {
+  DocumentSnapshot,
+  ImageKind,
+  ObjectType,
+  PageObject,
+  PageSnapshot,
+} from '../document/types';
 import type { Point, Rect } from '../geometry';
 import { format, t } from '../i18n';
 import type {
@@ -126,7 +133,8 @@ const PAGE_KIND_BATCH = 16;
 /** 排着队等识别的一页。手动要求的有 `done`，识别完了叫它。 */
 interface OcrJob {
   readonly document: EngineDocument;
-  readonly index: number;
+  /** 识别哪一页：记页面本身，不记页序号，排队期间删了页也对得上 */
+  readonly page: EnginePage;
   readonly language: OcrLanguage;
   readonly done?: () => void;
 }
@@ -165,6 +173,10 @@ interface EngineDocument {
   version: number;
   /** 按页序号 */
   pages: EnginePage[];
+  /** 页面列表是按哪一版文档排的（`doc.changed` 带来的页面列表，或者打开时的快照） */
+  pagesVersion: number;
+  /** 等页面列表排到某一版的（删页之后的应答可能比 `doc.changed` 先到） */
+  pageWaiters: { readonly version: number; readonly resolve: () => void }[];
   /** 修改命令排着队一条一条发：后一条要带上前一条之后的版本号 */
   queue: Promise<void>;
   /** 刚置入的组件：它出现在对象列表里的时候选中它 */
@@ -342,8 +354,9 @@ export class EngineSession implements EditorHost {
       return Promise.resolve();
     }
     this.store.getState().setOcrPage(documentId, index, { status: 'running', language });
+    const page = document.pages[index];
     return new Promise((done) => {
-      this.ocrRequests.push({ document, index, language, done });
+      this.ocrRequests.push({ document, page, language, done });
       this.pumpOcr();
     });
   }
@@ -357,7 +370,7 @@ export class EngineSession implements EditorHost {
     const job = this.ocrRequests.shift() ?? this.nextAutoJob();
     if (!job) return;
     this.ocrBusy = true;
-    void this.runOcr(job.document, job.index, job.language)
+    void this.runOcr(job.document, job.page, job.language)
       .then((code) => {
         // 模型或运行时不可用：一页一页试下去都是同样的结果，先把这份文档的自动识别停下
         if (code === ERROR_CODE.E_OCR_UNAVAILABLE && !job.done) {
@@ -384,37 +397,40 @@ export class EngineSession implements EditorHost {
       const doc = state.documents[document.id];
       if (document.docId === null || !doc?.ocrAuto || doc.ocrAuto.paused) continue;
       const index = nextAutoOcrPage(doc.ocrAuto, doc.ocr, doc.currentPage);
-      if (index !== null) return { document, index, language: state.ocrLanguage };
+      const page = index === null ? undefined : document.pages[index];
+      if (page) return { document, page, language: state.ocrLanguage };
     }
     return null;
   }
 
   /**
    * 识别一页。先等这份文档在途的修改都有了结果，识别的就是改过之后的样子。引擎在 PDFium 线程上把这一页
-   * 渲染好就交给后台线程推理，识别期间照样能翻页、修改。结果按页序号记进 store；识别期间这一页又改了的话，
-   * 结果标成“可能过时”。失败了记下原因，返回错误码。
+   * 渲染好就交给后台线程推理，识别期间照样能翻页、修改。结果按页序号记进 store（记的时候这一页在第几页
+   * 就记在第几页，删掉了就不记）；识别期间这一页又改了的话，结果标成“可能过时”。失败了记下原因，返回错误码。
    */
   private async runOcr(
     document: EngineDocument,
-    index: number,
+    page: EnginePage | undefined,
     language: OcrLanguage,
   ): Promise<number | null> {
     const documentId = document.id;
-    if (this.documents.get(documentId) !== document) return null;
-    this.store.getState().setOcrPage(documentId, index, { status: 'running', language });
+    const indexOf = () => (page ? document.pages.indexOf(page) : -1);
+    if (this.documents.get(documentId) !== document || indexOf() < 0) return null;
+    this.store.getState().setOcrPage(documentId, indexOf(), { status: 'running', language });
     const started = performance.now();
+    // 记的是页面的修订号；页挪了位置修订号也会变，那样的结果也标成可能过时（宁可多标）
     const revision = () =>
-      this.store.getState().documents[documentId]?.snapshot.pages[index]?.revision;
+      this.store.getState().documents[documentId]?.snapshot.pages[indexOf()]?.revision;
     try {
       await document.queue;
-      const page = document.pages[index];
-      if (document.docId === null || !page) {
+      if (document.docId === null || !page || indexOf() < 0) {
         throw { code: ERROR_CODE.E_ENGINE_RESTARTED, message: t.ocr.engineRestarting };
       }
       const before = revision();
       const params: OcrPageParams = { docId: document.docId, pageId: page.pageId, language };
       const result = await this.transport.request<OcrPageResult>(METHOD.OCR_PAGE, params);
-      if (this.documents.get(documentId) !== document) return null;
+      const index = indexOf();
+      if (this.documents.get(documentId) !== document || index < 0) return null;
       this.store.getState().setOcrPage(documentId, index, {
         status: 'done',
         language,
@@ -434,7 +450,8 @@ export class EngineSession implements EditorHost {
       });
       return null;
     } catch (error) {
-      if (this.documents.get(documentId) !== document) return null;
+      const index = indexOf();
+      if (this.documents.get(documentId) !== document || index < 0) return null;
       this.store.getState().setOcrPage(documentId, index, {
         status: 'failed',
         language,
@@ -449,11 +466,13 @@ export class EngineSession implements EditorHost {
    * 不用等整份文档问完。引擎重启打断了的话，重启之后从头再问（{@link onRestored}）。
    */
   private async checkPageKinds(document: EngineDocument): Promise<void> {
-    const scanPages: number[] = [];
-    for (let start = 0; start < document.pages.length; start += PAGE_KIND_BATCH) {
+    // 记扫描页本身，存进 store 时再换成页序号：问的过程中可能删了页
+    const scans: EnginePage[] = [];
+    const all = [...document.pages];
+    for (let start = 0; start < all.length; start += PAGE_KIND_BATCH) {
       const docId = document.docId;
       if (docId === null || this.documents.get(document.id) !== document) return;
-      const pages = document.pages.slice(start, start + PAGE_KIND_BATCH);
+      const pages = all.slice(start, start + PAGE_KIND_BATCH);
       const params: OcrPageKindsParams = { docId, pageIds: pages.map((page) => page.pageId) };
       let result: OcrPageKindsResult;
       try {
@@ -464,9 +483,13 @@ export class EngineSession implements EditorHost {
       }
       if (docId !== document.docId || this.documents.get(document.id) !== document) return;
       result.pages.forEach((entry, offset) => {
-        if (entry.kind === 'scan') scanPages.push(start + offset);
+        if (entry.kind === 'scan') scans.push(pages[offset]!);
       });
-      const checked = start + PAGE_KIND_BATCH >= document.pages.length;
+      const scanPages = scans
+        .map((page) => document.pages.indexOf(page))
+        .filter((index) => index >= 0)
+        .sort((a, b) => a - b);
+      const checked = start + PAGE_KIND_BATCH >= all.length;
       const known = this.store.getState().documents[document.id]?.ocrAuto;
       // 普通页面多的文档，一批里没有扫描页就不必每批都改 store
       if (checked || !known || known.scanPages.length !== scanPages.length) {
@@ -489,15 +512,59 @@ export class EngineSession implements EditorHost {
     return new Promise((done) => {
       this.enqueue(document, indices, async () => {
         try {
-          await this.command(document, METHOD.PAGE_ROTATE, (docId, baseVersion) => {
+          const result = await this.command(document, METHOD.PAGE_ROTATE, (docId, baseVersion) => {
             const params: PageRotateParams = { docId, baseVersion, pageIds, angle };
             return params;
           });
+          await this.pagesAt(document, result.version);
         } finally {
           done();
         }
       });
     });
+  }
+
+  /**
+   * 删掉这几页（见 {@link EditorHost.deletePages}）。界面上不先删：等 `doc.changed` 带着删过之后的页面列表到了再
+   * 照着排（{@link applyPages}），返回的 Promise 那时才完成。不能删掉全部页面。
+   */
+  deletePages(documentId: string, pages: readonly number[]): Promise<void> {
+    const document = this.documents.get(documentId);
+    const indices = [...new Set(pages)].filter((index) => document?.pages[index]);
+    if (!document || indices.length === 0 || indices.length >= document.pages.length) {
+      return Promise.resolve();
+    }
+    const pageIds = indices.map((index) => document.pages[index]!.pageId);
+    return new Promise((done) => {
+      this.enqueue(document, indices, async () => {
+        try {
+          const result = await this.command(document, METHOD.PAGE_DELETE, (docId, baseVersion) => {
+            const params: PageDeleteParams = { docId, baseVersion, pageIds };
+            return params;
+          });
+          await this.pagesAt(document, result.version);
+        } finally {
+          done();
+        }
+      });
+    });
+  }
+
+  /** 等页面列表排到第 `version` 版（或者更新）。引擎重启、文档关了也算等到了。 */
+  private pagesAt(document: EngineDocument, version: number): Promise<void> {
+    if (document.pagesVersion >= version || this.documents.get(document.id) !== document) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => document.pageWaiters.push({ version, resolve }));
+  }
+
+  /** 页面列表排到了的，不用再等了；`all` 时全部放行（引擎重启、文档关了）。 */
+  private releasePageWaiters(document: EngineDocument, all = false): void {
+    const ready = document.pageWaiters.filter(
+      (waiter) => all || waiter.version <= document.pagesVersion,
+    );
+    document.pageWaiters = document.pageWaiters.filter((waiter) => !ready.includes(waiter));
+    for (const waiter of ready) waiter.resolve();
   }
 
   /** 页面面板的缩略图（见 {@link EditorHost.pageThumbnail}）。引擎重启、文档关了、出错都给 null。 */
@@ -535,18 +602,20 @@ export class EngineSession implements EditorHost {
    */
   applyOcrLayer(documentId: string, index: number): Promise<void> {
     const document = this.documents.get(documentId);
+    const page = document?.pages[index];
+    // 记页面本身：排队期间删过页的话，按它现在的页序号找识别结果
     const recognized = () => {
-      const state = this.store.getState().documents[documentId]?.ocr?.[index];
+      const at = page && document ? document.pages.indexOf(page) : -1;
+      const state = this.store.getState().documents[documentId]?.ocr?.[at];
       return state?.status === 'done' && state.lines.length > 0 ? state : null;
     };
-    if (!document?.pages[index] || !recognized()) return Promise.resolve();
+    if (!document || !page || !recognized()) return Promise.resolve();
     return new Promise((resolve) => {
       this.enqueue(document, [], async () => {
         try {
           // 排队期间可能重新识别过：按发出去时的结果写
           const state = recognized();
-          const page = document.pages[index];
-          if (!state || !page) return;
+          if (!state) return;
           await this.command(document, METHOD.OCR_APPLY_LAYER, (docId, baseVersion) => {
             page.ocrLayerVersion = baseVersion + 1;
             const params: OcrApplyLayerParams = {
@@ -639,6 +708,8 @@ export class EngineSession implements EditorHost {
       docId: info.docId,
       version: snapshot.version,
       pages: pagesOf(snapshot),
+      pagesVersion: snapshot.version,
+      pageWaiters: [],
       queue: Promise.resolve(),
       selectWhenListed: null,
       history: 'idle',
@@ -706,6 +777,7 @@ export class EngineSession implements EditorHost {
   /** 界面这边不再用这份文档了：释放瓦片来源，让引擎关掉它。 */
   private release(document: EngineDocument): void {
     this.documents.delete(document.id);
+    this.releasePageWaiters(document, true);
     document.provider.dispose();
     if (document.docId === null) return;
     const params: DocCloseParams = { docId: document.docId, discard: true };
@@ -786,9 +858,9 @@ export class EngineSession implements EditorHost {
     if (!page || docId === null) return;
     const turn = ++this.loadSequence;
     page.loading = turn;
-    /** 这一次还作数吗：没有更新的一次加载，引擎也没有换 */
+    /** 这一次还作数吗：没有更新的一次加载，引擎也没有换，这一页也没有删掉 */
     const current = () =>
-      page.loading === turn && document.docId === docId && document.pages[index] === page;
+      page.loading === turn && document.docId === docId && document.pages.includes(page);
     try {
       let display = page.display;
       if (!display) {
@@ -802,7 +874,8 @@ export class EngineSession implements EditorHost {
         display = displayMatrix({ cropBox: info.cropBox, rotate: info.rotate });
         page.display = display;
         if (info.fidelity !== 'pending') {
-          this.setOverlayOnly(document, index, overlayOnlyOf(info).overlayOnly?.reason ?? null);
+          const at = document.pages.indexOf(page);
+          this.setOverlayOnly(document, at, overlayOnlyOf(info).overlayOnly?.reason ?? null);
         }
       }
       const summaries = await this.listObjects(docId, page.pageId);
@@ -815,8 +888,10 @@ export class EngineSession implements EditorHost {
       }
       page.loaded = true;
       const matrix = display;
-      const objects = summaries.map((summary) => toPageObject(index, summary, matrix));
-      this.patchObjects(document, new Map([[index, () => objects]]));
+      // 取的过程中删过页的话，这一页可能换了位置：按现在的页序号起对象 id
+      const at = document.pages.indexOf(page);
+      const objects = summaries.map((summary) => toPageObject(at, summary, matrix));
+      this.patchObjects(document, new Map([[at, () => objects]]));
       const wanted = document.selectWhenListed;
       if (wanted && objects.some((object) => object.id === wanted)) {
         document.selectWhenListed = null;
@@ -1013,7 +1088,7 @@ export class EngineSession implements EditorHost {
           return params;
         },
       );
-      this.selectPlacedObject(document, index, result.compId);
+      this.selectPlacedObject(document, document.pages.indexOf(page), result.compId);
     });
   }
 
@@ -1044,11 +1119,13 @@ export class EngineSession implements EditorHost {
           return params;
         },
       );
-      this.selectPlacedObject(document, index, result.compId);
+      this.selectPlacedObject(document, document.pages.indexOf(page), result.compId);
     });
   }
 
   private selectPlacedObject(document: EngineDocument, index: number, engineId: number): void {
+    // 放的那一页在等的时候删掉了
+    if (index < 0) return;
     const id = objectId(index, engineId);
     const state = this.store.getState();
     const listed = state.documents[document.id]?.snapshot.pages[index]?.objects.some(
@@ -1323,6 +1400,8 @@ export class EngineSession implements EditorHost {
     const document = this.find(change.docId);
     if (!document) return;
     document.version = Math.max(document.version, change.version);
+    if (change.pages) this.applyPages(document, change.pages, change.version);
+    else if (change.pagesChanged) void this.refetchPages(document, change.version);
     const repainted = new Map<number, { revision: number; rect: Rect | null }>();
     for (const { pageId, area } of change.changes) {
       const index = document.pages.findIndex((page) => page.pageId === pageId);
@@ -1332,12 +1411,11 @@ export class EngineSession implements EditorHost {
       repainted.set(index, { revision: ++this.revision, rect });
     }
     if (change.pagesChanged) {
-      // 页面转了：显示矩阵作废，下面重新取对象时一起重新取；全部页的显示尺寸也重新取
+      // 页面转了：显示矩阵作废，下面重新取对象时一起重新取（显示尺寸 applyPages 已经换好）
       for (const index of repainted.keys()) {
         const page = document.pages[index];
         if (page) page.display = null;
       }
-      void this.refreshPageSizes(document);
     }
     this.mutate(document, (snapshot) => ({
       ...snapshot,
@@ -1363,29 +1441,85 @@ export class EngineSession implements EditorHost {
     this.refreshHistory(document);
   }
 
-  /** 页面本身变了（旋转）：重新取全部页的显示尺寸，变了的换上，画布按新的尺寸重新排页。 */
-  private async refreshPageSizes(document: EngineDocument): Promise<void> {
+  /** `doc.changed` 说页面变了却没带页面列表（引擎取不出来）：自己问一遍。 */
+  private async refetchPages(document: EngineDocument, version: number): Promise<void> {
     const docId = document.docId;
     if (docId === null) return;
-    let sizes: DocSnapshot;
     try {
       const params: DocSnapshotParams = { docId };
-      sizes = await this.transport.request<DocSnapshot>(METHOD.DOC_SNAPSHOT, params);
+      const snapshot = await this.transport.request<DocSnapshot>(METHOD.DOC_SNAPSHOT, params);
+      if (document.docId !== docId || this.documents.get(document.id) !== document) return;
+      this.applyPages(document, snapshot.pages, Math.max(version, snapshot.version));
     } catch (error) {
-      if (!isEngineRestarted(error)) console.error('取页面尺寸失败', error);
-      return;
+      if (!isEngineRestarted(error)) console.error('取页面列表失败', error);
     }
-    if (document.docId !== docId || this.documents.get(document.id) !== document) return;
-    const byIndex = new Map(sizes.pages.map((info) => [info.index, info]));
-    this.mutate(document, (snapshot) => ({
-      ...snapshot,
-      pages: snapshot.pages.map((page) => {
-        const info = byIndex.get(page.index);
-        return info && (info.width !== page.width || info.height !== page.height)
-          ? { ...page, width: info.width, height: info.height }
-          : page;
-      }),
-    }));
+  }
+
+  /**
+   * 页面本身变了（`doc.changed` 带着新的页面列表）：按页面编号把界面的页对上新的先后，删掉的页去掉，显示尺寸和
+   * 保真校验状态换成新的。挪了位置的页换一个修订号（画布按位置缓存瓦片），上面对象的 id 跟着页序号换
+   * （{@link objectId}）；按页序号记的别的状态由 store 换过来（`remapPages`）。之后等这一版页面列表的放行。
+   */
+  private applyPages(document: EngineDocument, infos: readonly PageInfo[], version: number): void {
+    if (version < document.pagesVersion) return;
+    const ordered = [...infos].sort((a, b) => a.index - b.index);
+    const records = new Map(document.pages.map((page, index) => [page.pageId, { page, index }]));
+    /** 原来的页序号 → 现在的 */
+    const moves = new Map<number, number>();
+    ordered.forEach((info, index) => {
+      const known = records.get(info.pageId);
+      if (known) moves.set(known.index, index);
+    });
+    const renamed = (id: string): string | null => {
+      const from = pageOfObject(id);
+      if (from === null) return id;
+      const to = moves.get(from);
+      if (to === undefined) return null;
+      return to === from ? id : objectId(to, engineIds([id])[0]!);
+    };
+    const previous = this.store.getState().documents[document.id]?.snapshot.pages ?? [];
+    const pages = ordered.map((info, index): PageSnapshot => {
+      const from = records.get(info.pageId)?.index;
+      const old = from === undefined ? undefined : previous[from];
+      // 引擎还没校验的话保留界面知道的结论
+      const fidelity =
+        info.fidelity === 'pending'
+          ? old?.overlayOnly
+            ? { overlayOnly: old.overlayOnly }
+            : {}
+          : overlayOnlyOf(info);
+      if (!old) {
+        return {
+          index,
+          width: info.width,
+          height: info.height,
+          objects: [],
+          revision: ++this.revision,
+          ...fidelity,
+        };
+      }
+      const { overlayOnly: _overlayOnly, ...rest } = old;
+      const sized = { ...rest, width: info.width, height: info.height, ...fidelity };
+      if (from === index) return sized;
+      const { damage: _damage, ...moved } = sized;
+      return {
+        ...moved,
+        index,
+        revision: ++this.revision,
+        objects: old.objects.map((object) => ({ ...object, id: renamed(object.id) ?? object.id })),
+      };
+    });
+    document.pages = ordered.map(
+      (info) => records.get(info.pageId)?.page ?? emptyPage(info.pageId),
+    );
+    if (document.selectWhenListed) document.selectWhenListed = renamed(document.selectWhenListed);
+    this.store
+      .getState()
+      .remapPages(document.id, pages, (index) => moves.get(index) ?? null, renamed);
+    document.pagesVersion = version;
+    this.releasePageWaiters(document);
+    const currentPage = this.store.getState().documents[document.id]?.currentPage ?? 0;
+    this.ensureAround(document, currentPage);
   }
 
   /**
@@ -1433,6 +1567,8 @@ export class EngineSession implements EditorHost {
         document.draft = match.draft === true;
         document.version = snapshot.version;
         document.pages = pagesOf(snapshot);
+        document.pagesVersion = snapshot.version;
+        this.releasePageWaiters(document, true);
         fromBackup ||= match.unsaved;
         this.store
           .getState()
@@ -1473,14 +1609,19 @@ export class EngineSession implements EditorHost {
 function pagesOf(snapshot: DocSnapshot): EnginePage[] {
   return [...snapshot.pages]
     .sort((a, b) => a.index - b.index)
-    .map((page) => ({
-      pageId: page.pageId,
-      display: null,
-      loaded: false,
-      loading: 0,
-      pendingEdits: 0,
-      reloadAfterEdits: false,
-    }));
+    .map((page) => emptyPage(page.pageId));
+}
+
+/** 还没取过任何东西的一页。 */
+function emptyPage(pageId: number): EnginePage {
+  return {
+    pageId,
+    display: null,
+    loaded: false,
+    loading: 0,
+    pendingEdits: 0,
+    reloadAfterEdits: false,
+  };
 }
 
 /**

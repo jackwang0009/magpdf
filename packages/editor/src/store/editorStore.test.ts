@@ -163,3 +163,55 @@ describe('编辑器状态：识别文字', () => {
     expect(store.getState().ocrFindRequest).toBe(2);
   });
 });
+
+describe('编辑器状态：页面的先后变了', () => {
+  it('按页序号记的状态跟着换，删掉的页上的去掉；当前页删掉了停在原来的位置', () => {
+    const { store } = setup();
+    const state = () => store.getState().documents.doc!;
+    const pages = state().snapshot.pages;
+    const [a, b, c] = [
+      pages[0]!.objects[0]!.id,
+      pages[2]!.objects[0]!.id,
+      pages[1]!.objects[0]!.id,
+    ];
+    // 隐藏的对象选不中：先隐藏，再选别的
+    store.getState().setHidden('doc', [b], true);
+    store.getState().setSelection('doc', [a, c]);
+    store.getState().setOcrPage('doc', 2, { status: 'failed', language: 'mixed', message: 'x' });
+    store.getState().setOcrScanPages('doc', [0, 2], true);
+    store.getState().setOcrHighlight('doc', { query: 'no', focus: { page: 2, line: 1 } });
+    store.getState().setPageSelection('doc', [0, 2]);
+    store.getState().setCurrentPage('doc', 2);
+
+    // 删掉第 1 页：第 2、3 页往前挪一位
+    const moves = new Map([
+      [1, 0],
+      [2, 1],
+    ]);
+    store.getState().remapPages(
+      'doc',
+      [pages[1]!, pages[2]!].map((page, index) => ({ ...page, index })),
+      (index) => moves.get(index) ?? null,
+      (id) => (id === a ? null : `${id}*`),
+    );
+    expect(state().snapshot.pages.map((page) => page.index)).toEqual([0, 1]);
+    expect(state().selection).toEqual([`${c}*`]);
+    expect(state().hidden).toEqual([`${b}*`]);
+    expect(Object.keys(state().ocr ?? {})).toEqual(['1']);
+    expect(state().ocrAuto?.scanPages).toEqual([1]);
+    expect(state().ocrHighlight?.focus).toEqual({ page: 1, line: 1 });
+    expect(state().pageSelection).toEqual([1]);
+    expect(state().currentPage).toBe(1);
+
+    // 当前页（新的第 2 页）删掉了：停在第 2 个位置，超出时停在最后一页
+    store.getState().remapPages(
+      'doc',
+      [{ ...state().snapshot.pages[0]!, index: 0 }],
+      (index) => (index === 0 ? 0 : null),
+      (id) => id,
+    );
+    expect(state().currentPage).toBe(0);
+    expect(state().ocrHighlight?.focus).toBeNull();
+    expect(state().ocrAuto?.scanPages).toEqual([]);
+  });
+});

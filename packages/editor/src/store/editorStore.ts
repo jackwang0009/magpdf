@@ -5,7 +5,7 @@ import type { FrameStatsSummary } from '../canvas/frameStats';
 import { componentDefaults, mockComponentObject, resolveCheckbox } from '../document/components';
 import type { ComponentValues, PlaceableComponent } from '../document/components';
 import type { OcrAutoState, OcrHighlight, OcrLanguage, OcrPageState } from '../document/ocr';
-import type { DocumentSnapshot, ImageKind, PageObject } from '../document/types';
+import type { DocumentSnapshot, ImageKind, PageObject, PageSnapshot } from '../document/types';
 import { arrangeZOrder } from '../document/zOrder';
 import type { ZOrderTarget } from '../document/zOrder';
 import { translateRect } from '../geometry';
@@ -141,6 +141,18 @@ export interface EditorState {
   setOcrAutoPaused(id: string, paused: boolean): void;
   /** 页面面板里选中这几页（去掉重复和不存在的页，排好序）。 */
   setPageSelection(id: string, pages: readonly number[]): void;
+  /**
+   * 页面的先后变了（删页）：换上新的页面列表 `pages`，按页序号记的状态跟着换过来。`page` 给出原来的第几页
+   * 现在是第几页（删掉的为 null），`object` 给出对象 id 换成什么（删掉的页上的为 null）：选中、隐藏、锁定的
+   * 对象，识别结果，自动识别的扫描页，查找高亮，选中的页，当前页。当前页删掉了的话停在原来的位置（超出时
+   * 停在最后一页）。
+   */
+  remapPages(
+    id: string,
+    pages: readonly PageSnapshot[],
+    page: (index: number) => number | null,
+    object: (objectId: string) => string | null,
+  ): void;
   setOcrLanguage(language: OcrLanguage): void;
   requestOcrFind(): void;
   setPlacing(placement: Placement | null): void;
@@ -497,6 +509,47 @@ export function createEditorStore(): EditorStore {
             doc.pageSelection?.length === next.length &&
             next.every((page, i) => doc.pageSelection?.[i] === page);
           return same ? doc : { ...doc, pageSelection: next };
+        });
+      },
+
+      remapPages(id, pages, page, object) {
+        updateDocument(id, (doc) => {
+          const ids = (list: readonly string[]) =>
+            list.flatMap((objectId) => object(objectId) ?? []);
+          const indices = (list: readonly number[]) =>
+            [...new Set(list.flatMap((index) => page(index) ?? []))].sort((a, b) => a - b);
+          const ocr =
+            doc.ocr &&
+            Object.fromEntries(
+              Object.entries(doc.ocr).flatMap(([index, state]) => {
+                const to = page(Number(index));
+                return to === null ? [] : [[to, state] as const];
+              }),
+            );
+          const focus = doc.ocrHighlight?.focus;
+          const focusPage = focus ? page(focus.page) : null;
+          const last = Math.max(0, pages.length - 1);
+          return {
+            ...doc,
+            snapshot: { ...doc.snapshot, pages },
+            selection: ids(doc.selection),
+            ...(doc.hidden ? { hidden: ids(doc.hidden) } : {}),
+            ...(doc.locked ? { locked: ids(doc.locked) } : {}),
+            ...(ocr ? { ocr } : {}),
+            ...(doc.ocrHighlight
+              ? {
+                  ocrHighlight: {
+                    ...doc.ocrHighlight,
+                    focus: focus && focusPage !== null ? { ...focus, page: focusPage } : null,
+                  },
+                }
+              : {}),
+            ...(doc.ocrAuto
+              ? { ocrAuto: { ...doc.ocrAuto, scanPages: indices(doc.ocrAuto.scanPages) } }
+              : {}),
+            ...(doc.pageSelection ? { pageSelection: indices(doc.pageSelection) } : {}),
+            currentPage: page(doc.currentPage) ?? Math.min(doc.currentPage, last),
+          };
         });
       },
 

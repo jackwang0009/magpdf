@@ -58,6 +58,11 @@ export interface EditorHost {
    * （或失败）时完成，不会拒绝。
    */
   rotatePages?(documentId: string, pages: readonly number[], angle: number): Promise<void>;
+  /**
+   * 删掉这几页（《接口协议》6.2 `page.delete`）。是一步可以撤销的修改，撤销时页面放回原处。不能删掉全部页面
+   * （全选时什么也不做）。返回的 Promise 在页面列表换成删过之后的样子（或者失败）时完成，不会拒绝。
+   */
+  deletePages?(documentId: string, pages: readonly number[]): Promise<void>;
   /** 用户要关掉整个程序（点了窗口的关闭按钮、Alt+F4）。外壳问过要不要保存再调 {@link exit}。返回取消订阅的函数。 */
   onExitRequest?(listener: () => void): () => void;
   /** 关掉程序（外壳已经问过要不要保存）。 */

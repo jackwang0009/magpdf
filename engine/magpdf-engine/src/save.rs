@@ -22,6 +22,9 @@
 //!    那个也通不过就不存；
 //! 5. 写到同一个目录下的临时文件，写完、刷到磁盘之后再换掉原文件（[`write_replacing`]），保存中途出错
 //!    原文件不受影响。
+//!
+//! 删过页（页面的先后改过，见 [`crate::edit::Session::pages`]）时，两种保存都先把 PDFium 存出的那一份按页序
+//! 重写页树（[`apply_page_order`]），再照上面的做。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
@@ -30,6 +33,7 @@ use std::sync::Arc;
 
 use magpdf_content::PdfDocument;
 use magpdf_content::pdf::object::{PdfDict, PdfObject};
+use magpdf_content::pdf::pages::walk_pages;
 use magpdf_content::pdf::writer::IncrementalWriter;
 use magpdf_content::rewrite::{reachable_objects, save_reachable};
 use pdfium_sys::{Document, Library, SaveFlags};
@@ -74,24 +78,28 @@ pub enum SaveError {
     /// 这份文档写不了增量保存，说明是给开发看的。
     #[error("不能增量保存：{0}")]
     NotIncremental(String),
+    /// 改过的页序写不进这份文件（[`apply_page_order`]），说明是给开发看的。
+    #[error("页面的先后写不进文件：{0}")]
+    PageTree(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
 
-/// 把文档完整重写成一份新文件的字节（见本模块开头）。
+/// 把文档完整重写成一份新文件的字节（见本模块开头）。`order` 是改过的页序（PDFium 的页序号，按显示的先后），
+/// 没改过时是 `None`。
 pub fn full_save(
     lib: &Library,
     doc: &Document<'_>,
+    order: Option<&[usize]>,
     password: Option<&str>,
 ) -> Result<Saved, SaveError> {
     if doc.signature_count() > 0 {
         return Err(SaveError::Signed);
     }
-    let pages = doc.page_count();
-    let written = Arc::new(doc.save_to_vec(SaveFlags::NO_INCREMENTAL)?);
+    let written = written_in_order(doc, order)?;
     let opens = |bytes: &Arc<Vec<u8>>| {
         Document::load_shared(lib, Arc::clone(bytes), password)
-            .is_ok_and(|d| d.page_count() == pages)
+            .is_ok_and(|reopened| pages_match(doc, order, &reopened))
     };
     if let Ok(parsed) = PdfDocument::load_shared(Arc::clone(&written)) {
         let compacted = save_reachable(&parsed);
@@ -120,19 +128,19 @@ pub fn full_save(
 
 /// 增量保存（见本模块开头）：`base` 是磁盘上那份文件现在的字节（打开时读进来的，或者上次存盘写出去的），
 /// `numbering` 是上次增量保存留下的（没有就用默认值）。返回 `base` 加上追加的一节；什么都没改时原样返回
-/// `base`。写出来的字节要能用 PDFium 打开、页数对得上。
+/// `base`。写出来的字节要能用 PDFium 打开、页数对得上。`order` 同 [`full_save`]。
 pub fn incremental_save(
     lib: &Library,
     doc: &Document<'_>,
     base: &Arc<Vec<u8>>,
     numbering: &Numbering,
+    order: Option<&[usize]>,
     password: Option<&str>,
 ) -> Result<Saved, SaveError> {
-    let pages = doc.page_count();
-    let written = Arc::new(doc.save_to_vec(SaveFlags::NO_INCREMENTAL)?);
+    let written = written_in_order(doc, order)?;
     let (bytes, appended, numbering) = append_changes(base, &written, numbering)?;
     let opens = Document::load_shared(lib, Arc::clone(&bytes), password)
-        .is_ok_and(|reopened| reopened.page_count() == pages);
+        .is_ok_and(|reopened| pages_match(doc, order, &reopened));
     if !opens {
         return Err(SaveError::SelfCheck);
     }
@@ -143,6 +151,128 @@ pub fn incremental_save(
         appended: Some(appended),
         numbering: Some(numbering),
     })
+}
+
+/// PDFium 完整存一份；改过页序时按页序重写页树。
+fn written_in_order(
+    doc: &Document<'_>,
+    order: Option<&[usize]>,
+) -> Result<Arc<Vec<u8>>, SaveError> {
+    let written = Arc::new(doc.save_to_vec(SaveFlags::NO_INCREMENTAL)?);
+    match order {
+        Some(order) => apply_page_order(&written, order),
+        None => Ok(written),
+    }
+}
+
+/// 存出来的文件重新打开之后，页数对得上；改过页序的话，每一页的尺寸也和按页序排的那一页一样。
+fn pages_match(doc: &Document<'_>, order: Option<&[usize]>, reopened: &Document<'_>) -> bool {
+    match order {
+        None => reopened.page_count() == doc.page_count(),
+        Some(order) => {
+            reopened.page_count() == order.len()
+                && order.iter().enumerate().all(|(i, &page)| {
+                    match (reopened.page_size(i), doc.page_size(page)) {
+                        (Ok(a), Ok(b)) => (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01,
+                        _ => false,
+                    }
+                })
+        }
+    }
+}
+
+/// 页面从上层节点继承的属性（ISO 32000-1 表 30）。页树换成一层之后上层节点不一样了，要先写进页面自己的字典。
+const INHERITED: [&[u8]; 4] = [b"Resources", b"MediaBox", b"CropBox", b"Rotate"];
+
+/// 按页序重写页树（方案 4.2，见 [`crate::edit::Session::pages`]）。`written` 是 PDFium 完整存出的一份，页树里是
+/// PDFium 的全部页（删掉的也在）；`order` 是要留下的页（PDFium 的页序号），按显示的先后。
+///
+/// 页树的根换成只有一层：`/Kids` 依次是 `order` 里的页，每页的 `/Parent` 指向根。页面从上层节点继承的属性先写进
+/// 页面自己的字典（引用照旧是引用，不展开），换了上层节点也不变样。改过的对象作为一节增量更新追加在 `written`
+/// 后面，之后照常完整重写或增量保存：中间节点和删掉的页没有引用了，完整重写时去掉，增量保存时留在原来的位置。
+///
+/// 删掉的页在别处还有引用（书签、链接的目标、表单域的控件）时原样留着，原型不清理。页面没有对象号（页字典直接
+/// 写在 `/Kids` 里）、同一个页对象在页树里出现几次的文件写不了。
+pub fn apply_page_order(
+    written: &Arc<Vec<u8>>,
+    order: &[usize],
+) -> Result<Arc<Vec<u8>>, SaveError> {
+    let broken = |reason: &str| SaveError::PageTree(reason.to_owned());
+    let doc = PdfDocument::load_shared(Arc::clone(written))
+        .map_err(|_| broken("PDFium 存出的文件读不了"))?;
+    let root_number = match doc
+        .root()
+        .and_then(|catalog| catalog.get(b"Pages").cloned())
+    {
+        Some(PdfObject::Ref(number, _)) => number,
+        _ => return Err(broken("页树的根不是间接对象")),
+    };
+    let root_ref = PdfObject::Ref(root_number, doc.generation(root_number));
+    let mut root = doc
+        .object(root_number)
+        .and_then(|object| object.as_dict().cloned())
+        .ok_or_else(|| broken("页树的根读不了"))?;
+    let pages = walk_pages(&doc);
+    let mut writer = IncrementalWriter::new(&doc);
+    let mut kids = Vec::with_capacity(order.len());
+    let mut seen = BTreeSet::new();
+    for &index in order {
+        let Some(Some(page)) = pages.get(index) else {
+            return Err(broken("要留下的页在页树里找不到"));
+        };
+        if page.number == 0 || page.number == root_number || !seen.insert(page.number) {
+            return Err(broken("页面没有对象号，或者同一个页对象在页树里出现了几次"));
+        }
+        let mut dict = page.dict.clone();
+        for key in INHERITED {
+            if dict.get(key).is_none()
+                && let Some(value) = inherited(&doc, &page.dict, key)
+            {
+                dict.set(key, value);
+            }
+        }
+        dict.set(b"Parent", root_ref.clone());
+        writer
+            .replace(page.number, PdfObject::Dict(dict))
+            .map_err(|e| broken(&e.to_string()))?;
+        kids.push(PdfObject::Ref(page.number, doc.generation(page.number)));
+    }
+    root.set(b"Kids", PdfObject::Array(kids));
+    root.set(
+        b"Count",
+        PdfObject::Int(i64::try_from(order.len()).unwrap_or(i64::MAX)),
+    );
+    root.remove(b"Parent");
+    writer
+        .replace(root_number, PdfObject::Dict(root))
+        .map_err(|e| broken(&e.to_string()))?;
+    let bytes = writer.finish().map_err(|e| broken(&e.to_string()))?;
+    Ok(Arc::new(bytes))
+}
+
+/// 页面从上层节点继承来的属性，取原样的值（引用不解开）：沿 `/Parent` 链找第一个有这个键的节点，
+/// 和 PDFium 的 `GetPageAttr` 一样（值是 null 也算）。页面自己有这个键时不用它。
+fn inherited(doc: &PdfDocument, page: &PdfDict, key: &[u8]) -> Option<PdfObject> {
+    let mut visited = BTreeSet::new();
+    let mut current = doc.resolve(page.get(b"Parent"))?.as_dict()?.clone();
+    if let Some((number, _)) = page.get(b"Parent").and_then(PdfObject::as_ref) {
+        visited.insert(number);
+    }
+    for _ in 0..4096 {
+        if let Some(value) = current.get(key)
+            && doc.resolve(Some(value)).is_some()
+        {
+            return Some(value.clone());
+        }
+        let parent = current.get(b"Parent")?;
+        if let Some((number, _)) = parent.as_ref()
+            && !visited.insert(number)
+        {
+            return None;
+        }
+        current = doc.resolve(Some(parent))?.as_dict()?.clone();
+    }
+    None
 }
 
 /// 把 `written`（PDFium 完整存出的一份）里从 trailer 引用得到的对象和 `base` 里对应的对象（按 `numbering`
@@ -558,6 +688,113 @@ mod tests {
             let diff = crate::compare::compare(&before, &after, &Default::default());
             assert_eq!(diff.diff_pixels, 0, "{name}：画面和内存里的一样");
         }
+    }
+
+    /// 删过页再存：页树按页序重写成一层，从中间节点继承的尺寸、旋转、资源写进页面自己的字典，画面不变；
+    /// 增量保存只追加页树的根和留下的页，原来的字节不动；撤销删除再存，页又回来了。交叉引用是表的、对象在
+    /// 对象流里的、页树有中间节点的都试一遍。
+    #[test]
+    fn deleted_pages_are_left_out_when_saving() {
+        let _guard = crate::pdfium_lock::lock();
+        let lib = Library::init().expect("PDFium");
+        for name in [
+            "struct-page-tree-inherited.pdf",
+            "struct-page-rotate.pdf",
+            "struct-xref-stream-objstm.pdf",
+            "freight-bl-composite.pdf",
+        ] {
+            let base = std::fs::read(corpus(name)).unwrap();
+            let doc = Document::load_bytes(&lib, base.clone(), None).unwrap();
+            let mut session = Session::from_document(&lib, doc);
+            let count = session.page_count();
+            if count < 2 {
+                session.add_blank_page(200.0, 100.0).unwrap();
+            }
+            let kept: Vec<usize> = session.pages()[1..].to_vec();
+            let options = pdfium_sys::RenderOptions::default();
+            let expected: Vec<_> = kept
+                .iter()
+                .map(|&page| session.page(page).unwrap().render(options).unwrap())
+                .collect();
+            session.delete_pages(&[session.pages()[0]]).unwrap();
+            assert!(session.pages_reordered());
+
+            let check = |bytes: &Arc<Vec<u8>>, what: &str| {
+                let reopened = Document::load_shared(&lib, Arc::clone(bytes), None).unwrap();
+                let mut again = Session::from_document(&lib, reopened);
+                assert_eq!(again.page_count(), kept.len(), "{name} {what}：页数");
+                for (i, want) in expected.iter().enumerate() {
+                    let got = again.page(i).unwrap().render(options).unwrap();
+                    let diff = crate::compare::compare(want, &got, &Default::default());
+                    assert_eq!(diff.diff_pixels, 0, "{name} {what}：第 {} 页的画面", i + 1);
+                }
+                let parsed = PdfDocument::load_shared(Arc::clone(bytes)).unwrap();
+                assert!(!parsed.rebuilt, "{name} {what}：交叉引用接得上");
+            };
+            let full = session.save_full().unwrap();
+            check(&full.bytes, "完整重写");
+            // 中间节点、删掉的页都没有引用了，完整重写时去掉
+            let full_parsed = PdfDocument::load_shared(Arc::clone(&full.bytes)).unwrap();
+            let nodes = walk_pages(&full_parsed);
+            assert!(
+                nodes
+                    .iter()
+                    .flatten()
+                    .all(|page| page.path.len() == 1 && page.path[0].kid < kept.len()),
+                "{name}：页树只有一层"
+            );
+
+            if count >= 2 {
+                let incremental = session.save_incremental().unwrap();
+                assert!(
+                    incremental.bytes.starts_with(&base),
+                    "{name}：原来的字节不动"
+                );
+                assert!(
+                    incremental.appended.unwrap() <= kept.len() + 1,
+                    "{name}：只追加页树的根和留下的页，追加了 {:?}",
+                    incremental.appended
+                );
+                check(&incremental.bytes, "增量保存");
+                session.mark_saved(&incremental);
+                session.undo().unwrap();
+                assert!(!session.pages_reordered());
+                let restored = session.save_incremental().unwrap();
+                let reopened = Document::load_shared(&lib, restored.bytes, None).unwrap();
+                assert_eq!(
+                    reopened.page_count(),
+                    count,
+                    "{name}：撤销删除再存，页又回来了"
+                );
+            }
+        }
+    }
+
+    /// 从中间节点继承的属性写进页面字典时，引用照旧是引用；页面自己有的不动。
+    #[test]
+    fn inherited_attributes_move_into_the_pages() {
+        let _guard = crate::pdfium_lock::lock();
+        let lib = Library::init().expect("PDFium");
+        let doc =
+            Document::load_file(&lib, &corpus("struct-page-tree-inherited.pdf"), None).unwrap();
+        let mut session = Session::from_document(&lib, doc);
+        session.delete_pages(&[0]).unwrap();
+        let saved = session.save_full().unwrap();
+        let parsed = PdfDocument::load_shared(saved.bytes).unwrap();
+        let pages = walk_pages(&parsed);
+        let [Some(page)] = pages.as_slice() else {
+            panic!("剩一页：{pages:?}");
+        };
+        assert_eq!(page.dict.get(b"Rotate"), Some(&PdfObject::Int(90)));
+        assert!(page.dict.get(b"MediaBox").is_some());
+        let resources = parsed.resolve(page.dict.get(b"Resources")).unwrap();
+        let fonts = parsed
+            .resolve(resources.as_dict().unwrap().get(b"Font"))
+            .unwrap();
+        assert!(matches!(
+            fonts.as_dict().unwrap().get(b"F1"),
+            Some(PdfObject::Ref(..))
+        ));
     }
 
     #[test]

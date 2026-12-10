@@ -70,6 +70,7 @@ export type { OcrPageResult } from './generated/OcrPageResult';
 export type { OcrResultLine } from './generated/OcrResultLine';
 export type { PageChange } from './generated/PageChange';
 export type { PageInfo } from './generated/PageInfo';
+export type { PageDeleteParams } from './generated/PageDeleteParams';
 export type { PageRotateParams } from './generated/PageRotateParams';
 export type { PingParams } from './generated/PingParams';
 export type { RenderPriority } from './generated/RenderPriority';

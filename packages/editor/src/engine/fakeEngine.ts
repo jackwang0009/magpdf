@@ -32,6 +32,7 @@ import type {
   OcrPageKind,
   OcrPageKindsParams,
   OcrPageKindsResult,
+  PageDeleteParams,
   PageInfo,
   PageRotateParams,
   RenderThumbnailParams,
@@ -236,6 +237,8 @@ export class FakeEngine {
         return this.transform(params as EditTransformParams);
       case METHOD.PAGE_ROTATE:
         return this.rotatePages(params as PageRotateParams);
+      case METHOD.PAGE_DELETE:
+        return this.deletePages(params as PageDeleteParams);
       case METHOD.EDIT_DELETE:
         return this.remove(params as EditDeleteParams);
       case METHOD.EDIT_SET_STYLE:
@@ -497,6 +500,30 @@ export class FakeEngine {
       pagesChanged: true,
       forward: () => turn(turns),
       backward: () => turn(-turns),
+    });
+  }
+
+  /** 删页：从页面列表里拿掉，撤销时放回原处；不能删掉全部页面（和真引擎一样）。 */
+  private deletePages(params: PageDeleteParams): EditResult {
+    const document = this.document(params.docId);
+    this.checkVersion(document, params.baseVersion);
+    const gone = new Set(params.pageIds);
+    if (
+      gone.size === 0 ||
+      params.pageIds.some((id) => !document.pages.some((p) => p.pageId === id))
+    ) {
+      throw invalid('pageIds 里有不存在的页');
+    }
+    const before = [...document.pages];
+    const after = before.filter((page) => !gone.has(page.pageId));
+    if (after.length === 0) throw invalid('不能删掉全部页面');
+    const set = (pages: FakePage[]) => document.pages.splice(0, document.pages.length, ...pages);
+    return this.commit(document, {
+      label: gone.size === 1 ? '删除 1 页' : `删除 ${gone.size} 页`,
+      pages: [],
+      pagesChanged: true,
+      forward: () => set(after),
+      backward: () => set(before),
     });
   }
 
@@ -850,13 +877,12 @@ export class FakeEngine {
     const event: DocChanged = {
       docId: document.docId,
       version: document.version,
-      changes: pages.map((index) => ({
-        pageId: document.pages[index]!.pageId,
-        added: [],
-        removed: [],
-        modified: [],
-      })),
+      changes: pages.flatMap((index) => {
+        const page = document.pages[index];
+        return page ? [{ pageId: page.pageId, added: [], removed: [], modified: [] }] : [];
+      }),
       pagesChanged,
+      ...(pagesChanged ? { pages: this.snapshot({ docId: document.docId }).pages } : {}),
     };
     if (this.eventFirst) this.transport.emit(EVENT.DOC_CHANGED, event);
     // 应答交到界面要过两个微任务，再晚一点发事件就是“应答先到”

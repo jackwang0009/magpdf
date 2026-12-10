@@ -2,6 +2,8 @@
  * 页面面板（《交互设计》5.4）：打开三页的样本（各页旋转不同），切到「页面」面板：每页一张引擎画的缩略图，
  * 比例和页面的显示宽高一致、上面有内容（不是一片白）。点第 3 页翻过去，Ctrl 点第 1 页加选。
  * 右键「顺时针旋转 90°」：选中的两页显示宽高对调，缩略图和画布跟着变；Ctrl+Z 转回来。
+ * 右键「删除页面」删掉第 2 页：面板剩两页，画布跟着排；Ctrl+S 增量保存，文件末尾追加的页树只有两页；
+ * Ctrl+Z 放回来。样本先复制到临时目录，不改动样本本身。
  *
  * 用 struct-page-rotate.pdf（三页，横的 300×200 pt，/Rotate 90、180、270：显示出来竖、横、竖）。
  *
@@ -14,7 +16,8 @@
  * 结果打印成一行 JSON，截图存到 tests/out/e2e/。测试窗口不抢焦点，不动真实的鼠标键盘。
  */
 import assert from 'node:assert/strict';
-import { mkdirSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
   cleanUp,
@@ -31,7 +34,10 @@ import {
 const appBin = resolve(
   process.env.MAGPDF_DESKTOP_BIN ?? join(repo, 'target/release/magpdf-desktop.exe'),
 );
-const pdf = join(repo, 'tests/corpus/synthetic/struct-page-rotate.pdf');
+const work = mkdtempSync(join(tmpdir(), 'magpdf-pages-e2e-'));
+const pdf = join(work, 'rotate.pdf');
+copyFileSync(join(repo, 'tests/corpus/synthetic/struct-page-rotate.pdf'), pdf);
+const original = readFileSync(pdf);
 const shots = join(repo, 'tests/out/e2e');
 mkdirSync(shots, { recursive: true });
 
@@ -152,12 +158,61 @@ try {
     5_000,
   );
 
+  // 右键第 2 页删掉它：剩第 1、3 页，选中、翻到原来第 2 页的位置（现在是原来的第 3 页）
+  await rows.nth(1).click();
+  await rows.nth(1).click({ button: 'right' });
+  await page.locator('.mg-page-context-menu button', { hasText: '删除页面' }).click();
+  await editSettled(page, 3, '删除第 2 页');
+  const left = await waitFor(
+    '页面面板剩两页',
+    async () => {
+      const state = await pagesState(page);
+      return state.sizes.length === 2 && (await rows.count()) === 2 ? state : null;
+    },
+    5_000,
+  );
+  assert.deepEqual(left.sizes, [sizes[0], sizes[2]], '删掉的是第 2 页');
+  assert.deepEqual(left.selection, [1], '选中原来第 2 页位置上的页');
+  const canvasPages = await page.evaluate(() => window.__magpdf.controller().pageLayout.pageCount);
+  assert.equal(canvasPages, 2, '画布按两页排');
+  await waitFor(
+    '两页的缩略图都画出来了',
+    async () => {
+      const all = await thumbnails(page);
+      return all.length === 2 && all.every(Boolean) ? all : null;
+    },
+    10_000,
+  );
+  await page.screenshot({ path: join(shots, 'pages-deleted.png') });
+
+  // Ctrl+S：增量保存，原来的字节不动，追加的页树只剩两页
+  await page.keyboard.press('Control+s');
+  await waitFor(
+    '保存完',
+    () =>
+      page.evaluate(() => {
+        const state = window.__magpdf.store.getState();
+        return !state.documents[state.activeDocumentId].snapshot.dirty;
+      }),
+    10_000,
+  );
+  const saved = readFileSync(pdf);
+  assert.ok(saved.subarray(0, original.length).equals(original), '增量保存：原来的字节不动');
+  const appended = saved.subarray(original.length).toString('latin1');
+  assert.match(appended, /\/Count 2\b/, '追加的页树只有两页');
+
+  // 撤销删除：三页又回来了
+  await page.keyboard.press('Control+z');
+  await editSettled(page, 4, '撤销删除');
+  await waitFor('撤销之后三页', async () => (await pagesState(page)).sizes.length === 3, 5_000);
+
   console.log(
     JSON.stringify({
       thumbnails: shown.map(({ width, height }) => [width, height]),
       thumbnailsMs,
       selection: after.selection,
       rotated: rotated.map(({ width, height }) => [width, height]),
+      savedBytes: [original.length, saved.length],
     }),
   );
 } finally {
@@ -165,4 +220,5 @@ try {
   app.kill();
   await sleep(200);
   await cleanUp(scratch);
+  rmSync(work, { recursive: true, force: true });
 }

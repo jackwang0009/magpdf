@@ -128,6 +128,9 @@ pub enum EditError {
     /// OCR 文字层写不成，内容是给用户看的说明。
     #[error("{0}")]
     OcrLayer(String),
+    /// 页面命令做不了，内容是给用户看的说明。
+    #[error("{0}")]
+    Pages(String),
 }
 
 pub use magpdf_text::retext::ObjectText;
@@ -249,6 +252,11 @@ enum Atom {
         page: usize,
         before: i32,
         after: i32,
+    },
+    /// 改页面的先后（删除、重排页面）：整份页序换成另一份（见 `Session::order`）。
+    Order {
+        before: Vec<usize>,
+        after: Vec<usize>,
     },
 }
 
@@ -446,6 +454,12 @@ pub struct Session<'lib> {
     doc: Document<'lib>,
     /// 打开加密文档时用的口令；保真校验用同一口令重新打开只读副本。
     password: Option<String>,
+    /// 页面的先后（方案 4.2）：显示出来的第 i 页是 PDFium 的第 `order[i]` 页。页面命令只改它，不动 PDFium 的
+    /// 页树：删掉的页还在 PDFium 的文档里，撤销时放回页序；保存时按它重写页树（[`crate::save`]）。所以 PDFium
+    /// 的页序号在会话里不变，它就是《接口协议》的 `pageId`。本类型别的地方说的“页序号”都是 PDFium 的页序号。
+    order: Vec<usize>,
+    /// 打开时文件里有几页（新建的空文档是 0）。
+    file_pages: usize,
     /// 已经列过对象的页：页序号 → 按层级排列的对象编号。
     ids: BTreeMap<usize, Vec<ObjectId>>,
     next_id: u64,
@@ -455,8 +469,7 @@ pub struct Session<'lib> {
     /// 保真校验用的副本，第一次校验时建：文件原来的样子，在它上面试着重写页面，不碰正在用的这份。
     /// `Err` 表示建不出来。
     ///
-    /// 它和下面的 `fidelity` 都按页序号对应到正在用的文档。原型还没有页面命令（插入、删除、重排）；
-    /// 加页面命令的时候，这两处要改成按不随重排变化的页面编号来对。
+    /// 它和下面的 `fidelity` 都按 PDFium 的页序号对应到正在用的文档；页面命令不改 PDFium 的页序（见 `order`）。
     scratch: Option<std::result::Result<Scratch<'lib>, ()>>,
     /// 隐藏图层打不开时的结论。有它就不再做对象和像素比对：比了也看不到那些图层。
     hidden_layers: Option<&'static str>,
@@ -529,9 +542,12 @@ impl<'lib> Session<'lib> {
 
     /// 接管一份已经打开的文档。
     pub fn from_document(lib: &'lib Library, doc: Document<'lib>) -> Self {
+        let file_pages = doc.page_count();
         Self {
             lib,
             doc,
+            order: (0..file_pages).collect(),
+            file_pages,
             password: None,
             ids: BTreeMap::new(),
             next_id: 0,
@@ -585,13 +601,32 @@ impl<'lib> Session<'lib> {
         !self.redo.is_empty()
     }
 
+    /// 显示出来有几页（删掉的页不算）。
     pub fn page_count(&self) -> usize {
-        self.doc.page_count()
+        self.order.len()
     }
 
+    /// 显示出来的各页依次是 PDFium 的第几页（页面编号，见 `order`）。
+    pub fn pages(&self) -> &[usize] {
+        &self.order
+    }
+
+    /// 这一页（PDFium 的页序号）现在在不在文档里：删掉的页不在。
+    pub fn has_page(&self, page: usize) -> bool {
+        self.order.contains(&page)
+    }
+
+    /// 页面的先后改过没有（删过、挪过页）：没改过时保存不用重写页树。
+    pub fn pages_reordered(&self) -> bool {
+        self.order.len() != self.doc.page_count()
+            || self.order.iter().enumerate().any(|(i, &page)| i != page)
+    }
+
+    /// 在最后加一页空白页（建测试文档、新建文档用，不进撤销记录）。
     pub fn add_blank_page(&mut self, width: f32, height: f32) -> Result<()> {
         let index = self.doc.page_count();
         let _page = self.doc.add_blank_page(index, width, height)?;
+        self.order.push(index);
         Ok(())
     }
 
@@ -679,7 +714,7 @@ impl<'lib> Session<'lib> {
         // 页号越界直接返回错误，不记为保真结论。
         let _ = self.doc.page_size(page)?;
 
-        let page_count = self.doc.page_count();
+        let page_count = self.file_pages;
         let shared_bytes = self.doc.shared_bytes();
         let guard_bytes = shared_bytes.clone();
         let guard = self
@@ -1136,9 +1171,53 @@ impl<'lib> Session<'lib> {
         Ok(log.finish(self.version))
     }
 
+    /// 删掉这几页（《接口协议》6.2 `page.delete`）：页面从页序里拿掉，还留在 PDFium 的文档里，撤销时放回原处
+    ///（见 `order`）。不能删掉全部页面。页要都在文档里（调用方查过）；`doc.changed` 不列哪几页变了，
+    /// 只说页面变了（`pages_changed`）。
+    pub fn delete_pages(&mut self, pages: &[usize]) -> Result<Change> {
+        let gone: BTreeSet<usize> = pages.iter().copied().collect();
+        let after: Vec<usize> = self
+            .order
+            .iter()
+            .copied()
+            .filter(|page| !gone.contains(page))
+            .collect();
+        if after.is_empty() {
+            return Err(EditError::Pages("不能删掉全部页面".to_owned()));
+        }
+        let label = match gone.iter().next() {
+            Some(page) if gone.len() == 1 => {
+                let at = self.order.iter().position(|p| p == page).unwrap_or(0);
+                format!("删除第 {} 页", at + 1)
+            }
+            _ => format!("删除 {} 页", gone.len()),
+        };
+        self.reorder_pages(label, after)
+    }
+
+    /// 页序换成 `after`，记一步撤销。和现在一样时什么也不做。
+    fn reorder_pages(&mut self, label: String, after: Vec<usize>) -> Result<Change> {
+        if after == self.order {
+            return Ok(Change {
+                version: self.version,
+                pages: Vec::new(),
+                pages_changed: false,
+            });
+        }
+        let mut atom = Atom::Order {
+            before: self.order.clone(),
+            after,
+        };
+        let mut log = ChangeLog::default();
+        self.apply(&mut atom, true, &mut log)?;
+        self.record(label, vec![atom]);
+        Ok(log.finish(self.version))
+    }
+
     /// 完整重写成一份新文件的字节（方案 9.1，见 [`crate::save`]）。不改文档，撤销记录照旧。
     pub fn save_full(&self) -> std::result::Result<crate::save::Saved, crate::save::SaveError> {
-        crate::save::full_save(self.lib, &self.doc, self.password.as_deref())
+        let order = self.pages_reordered().then_some(self.order.as_slice());
+        crate::save::full_save(self.lib, &self.doc, order, self.password.as_deref())
     }
 
     /// 增量保存（方案 9.1、9.2，见 [`crate::save::incremental_save`]）：上次存盘写出去的字节（没存过就是打开时
@@ -1154,11 +1233,13 @@ impl<'lib> Session<'lib> {
             .ok_or_else(|| {
                 crate::save::SaveError::NotIncremental("文档不是从文件打开的".to_owned())
             })?;
+        let order = self.pages_reordered().then_some(self.order.as_slice());
         crate::save::incremental_save(
             self.lib,
             &self.doc,
             &base,
             &self.numbering,
+            order,
             self.password.as_deref(),
         )
     }
@@ -1593,6 +1674,14 @@ impl<'lib> Session<'lib> {
                 log.painted(page, None);
                 log.pages_changed = true;
             }
+            Atom::Order { before, after } => {
+                self.order = if forward {
+                    after.clone()
+                } else {
+                    before.clone()
+                };
+                log.pages_changed = true;
+            }
         }
         Ok(())
     }
@@ -1655,9 +1744,12 @@ impl<'lib> Session<'lib> {
             .collect()
     }
 
+    /// 对象在哪一页（PDFium 的页序号）、第几层。删掉的页上的对象当作不存在：撤销记录里碰到它们的步骤，
+    /// 总是在那一页放回来之后才会重做或撤销。
     fn locate(&self, id: ObjectId) -> Result<(usize, usize)> {
         self.ids
             .iter()
+            .filter(|(page, _)| self.order.contains(page))
             .find_map(|(page, ids)| ids.iter().position(|x| *x == id).map(|z| (*page, z)))
             .ok_or(EditError::NoObject(id))
     }
@@ -2058,6 +2150,54 @@ mod tests {
             let nothing = session.rotate_pages(&[0], 4).unwrap();
             assert!(nothing.pages.is_empty() && !nothing.pages_changed);
             assert_eq!(session.version(), version);
+        });
+    }
+
+    /// 删页：页序里拿掉，PDFium 的页还在；删掉的页上的对象改不了；撤销放回原处；不能删掉全部页面。
+    #[test]
+    fn pages_are_deleted_and_restored() {
+        with_session(|session| {
+            session.add_blank_page(100.0, 50.0).unwrap();
+            session.add_blank_page(120.0, 60.0).unwrap();
+            let id = session.objects(0).unwrap()[0].id;
+            assert_eq!(session.pages(), &[0, 1, 2]);
+            assert!(!session.pages_reordered());
+
+            let change = session.delete_pages(&[0, 2]).unwrap();
+            assert!(change.pages_changed);
+            assert!(change.pages.is_empty(), "页面上的内容没变");
+            assert_eq!(change.version, 1);
+            assert_eq!(session.pages(), &[1]);
+            assert_eq!(session.page_count(), 1);
+            assert!(!session.has_page(0) && session.has_page(1));
+            assert!(session.pages_reordered());
+            assert_eq!(session.document().page_count(), 3, "PDFium 的页还在");
+            assert_eq!(session.history().entries.last().unwrap().label, "删除 2 页");
+            assert!(matches!(
+                session.transform(&[id], Matrix::translation(5.0, 0.0)),
+                Err(EditError::NoObject(_))
+            ));
+            assert!(matches!(
+                session.delete_pages(&[1]),
+                Err(EditError::Pages(_))
+            ));
+            assert_eq!(session.version(), 1, "删不成不算一步");
+
+            assert!(session.undo().unwrap().pages_changed);
+            assert_eq!(session.pages(), &[0, 1, 2]);
+            session
+                .transform(&[id], Matrix::translation(5.0, 0.0))
+                .unwrap();
+            session.delete_pages(&[1]).unwrap();
+            assert_eq!(
+                session.history().entries.last().unwrap().label,
+                "删除第 2 页"
+            );
+            session.undo().unwrap();
+            session.undo().unwrap();
+            session.redo().unwrap();
+            session.redo().unwrap();
+            assert_eq!(session.pages(), &[0, 2]);
         });
     }
 

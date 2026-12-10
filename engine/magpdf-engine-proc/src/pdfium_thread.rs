@@ -130,6 +130,28 @@ pub enum EditOp {
         page_ids: Vec<u32>,
         quarter_turns: i32,
     },
+    /// 删掉这几页。
+    DeletePages {
+        page_ids: Vec<u32>,
+    },
+}
+
+/// 这几页都在文档里的话，换成 PDFium 的页序号；有一页不在就报那一页。
+fn live_pages(
+    session: &Session<'_>,
+    doc_id: u32,
+    page_ids: &[u32],
+) -> std::result::Result<Vec<usize>, EngineError> {
+    page_ids
+        .iter()
+        .map(|&page_id| {
+            if session.has_page(page_id as usize) {
+                Ok(page_id as usize)
+            } else {
+                Err(EngineError::NoPage { doc_id, page_id })
+            }
+        })
+        .collect()
 }
 
 /// 分层渲染里的一层（拖动预览，方案 3.2）。
@@ -207,6 +229,9 @@ impl SnapshotConfig {
 /// `doc.snapshot` 里一页的信息。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PageShape {
+    /// 页面编号：PDFium 的页序号，删页、重排之后不变（见 `Session::pages`）。
+    pub page_id: usize,
+    /// 现在显示在第几页。
     pub index: usize,
     /// 显示尺寸（pt），已经按页面旋转换好宽高。
     pub width: f32,
@@ -226,6 +251,15 @@ pub struct PageDetail {
 }
 
 type Reply<T> = oneshot::Sender<std::result::Result<T, EngineError>>;
+
+/// 修改命令的结果。
+#[derive(Debug)]
+pub struct Edited {
+    pub change: Change,
+    /// 页面本身变了（`change.pages_changed`）时，变了之后的全部页面，和不带 `pageIds` 的 `doc.snapshot` 一样。
+    /// 和修改在 PDFium 线程上一起取，中间不会插进别的命令。取不出来时是 `None`。
+    pub pages: Option<Vec<PageShape>>,
+}
 
 /// 对 PDFium 线程的请求。
 pub enum Job {
@@ -316,7 +350,7 @@ pub enum Job {
         doc_id: u32,
         base_version: Option<u64>,
         op: EditOp,
-        reply: Reply<Change>,
+        reply: Reply<Edited>,
     },
     /// 马上校验这几页（不等空闲）。每一页的结论都发一条 [`Notice::Fidelity`]，已经校验过的页也发。
     CheckFidelity {
@@ -626,7 +660,7 @@ impl EngineHandle {
         doc_id: u32,
         base_version: Option<u64>,
         op: EditOp,
-    ) -> std::result::Result<Change, EngineError> {
+    ) -> std::result::Result<Edited, EngineError> {
         self.ask(|reply| Job::Edit {
             doc_id,
             base_version,
@@ -953,7 +987,14 @@ impl PdfiumState {
                 op,
                 reply,
             } => {
-                let outcome = self.edit(doc_id, base_version, op);
+                // 修改已经做了，页面列表取不出来也不算命令失败：不带列表，界面自己再问
+                let outcome = self.edit(doc_id, base_version, op).map(|change| {
+                    let pages = change
+                        .pages_changed
+                        .then(|| self.snapshot(doc_id, None).ok().map(|(_, pages)| pages))
+                        .flatten();
+                    Edited { change, pages }
+                });
                 // 修改命令会先校验它碰到的页；刚得出的结论（不管命令成没成）也要让界面知道。
                 self.report_new_verdicts(doc_id);
                 // 从这一刻起有没保存的修改：过一个备份间隔就写自动备份
@@ -1212,7 +1253,7 @@ impl PdfiumState {
         let document = self.find(doc_id)?;
         let saved = document.session.save_full()?;
         let info = info(document);
-        let thumbnail = template_thumbnail(document.session.document());
+        let thumbnail = template_thumbnail(&document.session);
         write_replacing(std::path::Path::new(path), &saved.bytes).map_err(SaveError::Io)?;
         Ok(TemplatePreview {
             page_count: info.page_count,
@@ -1299,16 +1340,20 @@ impl PdfiumState {
         let d = self.find(doc_id)?;
         let doc = d.session.document();
         let failed = |e: pdfium_sys::Error| EngineError::Render(e.to_string());
-        let fidelity = |index: usize| PageFidelity::of(d.session.known_fidelity(index));
+        let fidelity = |page: usize| PageFidelity::of(d.session.known_fidelity(page));
+        let order = d.session.pages();
         let pages = match page_ids {
-            None => (0..doc.page_count())
-                .map(|index| {
-                    let (width, height) = doc.page_size(index).map_err(failed)?;
+            None => order
+                .iter()
+                .enumerate()
+                .map(|(index, &page)| {
+                    let (width, height) = doc.page_size(page).map_err(failed)?;
                     Ok(PageShape {
+                        page_id: page,
                         index,
                         width,
                         height,
-                        fidelity: fidelity(index),
+                        fidelity: fidelity(page),
                         detail: None,
                     })
                 })
@@ -1316,16 +1361,17 @@ impl PdfiumState {
             Some(ids) => ids
                 .iter()
                 .map(|&page_id| {
-                    let index = page_id as usize;
-                    if index >= doc.page_count() {
+                    let page = page_id as usize;
+                    let Some(index) = order.iter().position(|&p| p == page) else {
                         return Err(EngineError::NoPage { doc_id, page_id });
-                    }
-                    let geometry = doc.page_geometry(index).map_err(failed)?;
+                    };
+                    let geometry = doc.page_geometry(page).map_err(failed)?;
                     Ok(PageShape {
+                        page_id: page,
                         index,
                         width: geometry.width,
                         height: geometry.height,
-                        fidelity: fidelity(index),
+                        fidelity: fidelity(page),
                         detail: Some(PageDetail {
                             rotation: geometry.rotation,
                             visible: geometry.bounds,
@@ -1337,15 +1383,14 @@ impl PdfiumState {
         Ok((d.session.version(), pages))
     }
 
-    /// 找到文档并确认页码在范围内。原型里 `pageId` 就是页序号。
+    /// 找到文档并确认这一页在文档里（删掉的页不在）。`pageId` 是 PDFium 的页序号（见 `Session::pages`）。
     fn page_of(
         &mut self,
         doc_id: u32,
         page_id: u32,
     ) -> std::result::Result<(&mut OpenDoc, usize), EngineError> {
         let d = self.find_mut(doc_id)?;
-        let count = u32::try_from(d.session.page_count()).unwrap_or(0);
-        if page_id >= count {
+        if !d.session.has_page(page_id as usize) {
             return Err(EngineError::NoPage { doc_id, page_id });
         }
         Ok((d, page_id as usize))
@@ -1377,7 +1422,7 @@ impl PdfiumState {
                 params,
                 at,
             } => {
-                if page_id as usize >= session.page_count() {
+                if !session.has_page(page_id as usize) {
                     return Err(EngineError::NoPage { doc_id, page_id });
                 }
                 let spec = ComponentSpec {
@@ -1398,13 +1443,13 @@ impl PdfiumState {
                 image,
                 at,
             } => {
-                if page_id as usize >= session.page_count() {
+                if !session.has_page(page_id as usize) {
                     return Err(EngineError::NoPage { doc_id, page_id });
                 }
                 session.place_image(page_id as usize, kind, image, at)?.1
             }
             EditOp::OcrLayer { page_id, layer } => {
-                if page_id as usize >= session.page_count() {
+                if !session.has_page(page_id as usize) {
                     return Err(EngineError::NoPage { doc_id, page_id });
                 }
                 session.set_ocr_layer(page_id as usize, &layer)?.1
@@ -1428,12 +1473,12 @@ impl PdfiumState {
                 page_ids,
                 quarter_turns,
             } => {
-                let count = session.page_count();
-                if let Some(&page_id) = page_ids.iter().find(|&&id| id as usize >= count) {
-                    return Err(EngineError::NoPage { doc_id, page_id });
-                }
-                let pages: Vec<usize> = page_ids.iter().map(|&id| id as usize).collect();
+                let pages = live_pages(session, doc_id, &page_ids)?;
                 session.rotate_pages(&pages, quarter_turns)?
+            }
+            EditOp::DeletePages { page_ids } => {
+                let pages = live_pages(session, doc_id, &page_ids)?;
+                session.delete_pages(&pages)?
             }
         })
     }
@@ -1613,7 +1658,7 @@ impl PdfiumState {
     ) -> std::result::Result<(u32, u32), EngineError> {
         let d = self.find(doc_id)?;
         let doc = d.session.document();
-        if page_id >= u32::try_from(doc.page_count()).unwrap_or(0) {
+        if !d.session.has_page(page_id as usize) {
             return Err(EngineError::NoPage { doc_id, page_id });
         }
         let page = doc
@@ -1658,7 +1703,7 @@ fn title_of(path: &str) -> String {
 fn info(d: &OpenDoc) -> DocInfo {
     let doc = d.session.document();
     let (mut page_width, mut page_height) = (0.0, 0.0);
-    if let Ok(page) = doc.page(0) {
+    if let Some(Ok(page)) = d.session.pages().first().map(|&first| doc.page(first)) {
         page_width = page.width();
         page_height = page.height();
     }
@@ -1667,7 +1712,7 @@ fn info(d: &OpenDoc) -> DocInfo {
         path: d.path.clone(),
         title: d.title.clone(),
         version: u32::try_from(d.session.version()).unwrap_or(u32::MAX),
-        page_count: u32::try_from(doc.page_count()).unwrap_or(0),
+        page_count: u32::try_from(d.session.page_count()).unwrap_or(0),
         page_width,
         page_height,
         unsaved: d.unsaved(),
@@ -1675,8 +1720,10 @@ fn info(d: &OpenDoc) -> DocInfo {
     }
 }
 
-fn template_thumbnail(document: &Document<'_>) -> Option<String> {
-    let page = document.page(0).ok()?;
+/// 模板的缩略图：第一页（删过页的话是现在的第一页）。
+fn template_thumbnail(session: &Session<'_>) -> Option<String> {
+    let first = *session.pages().first()?;
+    let page = session.document().page(first).ok()?;
     page_png(&page, 192, 192).map(|thumbnail| thumbnail.png)
 }
 

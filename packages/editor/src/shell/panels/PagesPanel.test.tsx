@@ -55,16 +55,19 @@ interface FakeHost extends EditorHost {
   readonly thumbnails: { page: number; width: number; height: number }[];
   readonly recognized: unknown[][];
   readonly rotated: unknown[][];
+  readonly deleted: unknown[][];
 }
 
 function fakeHost(editable = true): FakeHost {
   const thumbnails: FakeHost['thumbnails'] = [];
   const recognized: unknown[][] = [];
   const rotated: unknown[][] = [];
+  const deleted: unknown[][] = [];
   return {
     thumbnails,
     recognized,
     rotated,
+    deleted,
     openDocument: () => Promise.resolve(),
     tileProvider: () => undefined,
     documentEditor: () => (editable ? ({} as DocumentEditor) : undefined),
@@ -79,6 +82,22 @@ function fakeHost(editable = true): FakeHost {
     },
     rotatePages: (...args) => {
       rotated.push(args);
+      return Promise.resolve();
+    },
+    // 像引擎会话一样：页面列表换成删过之后的，再完成
+    deletePages: (documentId, pages) => {
+      deleted.push([documentId, pages]);
+      const state = editorStore.getState();
+      const left = state.documents[documentId]!.snapshot.pages.filter(
+        (page) => !pages.includes(page.index),
+      );
+      const moves = new Map(left.map((page, index) => [page.index, index]));
+      state.remapPages(
+        documentId,
+        left.map((page, index) => ({ ...page, index })),
+        (index) => moves.get(index) ?? null,
+        (id) => id,
+      );
       return Promise.resolve();
     },
   };
@@ -266,10 +285,56 @@ describe('PagesPanel', () => {
     ]);
   });
 
+  it('右键「删除页面」删掉选中的页，之后选中并翻到顶上那个位置的页；全选时不能删', async () => {
+    const host = fakeHost();
+    await render(host);
+    click(rows()[1]!);
+    click(rows()[2]!, { shiftKey: true });
+    openMenuOn(2);
+    await act(async () => {
+      menuItem(format(t.pages.deletePages, { n: 2 })).dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+      await Promise.resolve();
+    });
+    expect(host.deleted).toEqual([[ID, [1, 2]]]);
+    expect(rows()).toHaveLength(2);
+    expect(doc().pageSelection).toEqual([1]);
+    expect(doc().currentPage).toBe(1);
+    expect(scrolledTo.at(-1)).toBe(1);
+
+    key('a', { ctrlKey: true });
+    openMenuOn(0);
+    expect(menuItem(format(t.pages.deletePages, { n: 2 })).disabled).toBe(true);
+    key('Escape');
+  });
+
+  it('Delete 键删掉选中的页；全选时只在状态栏说一声', async () => {
+    const host = fakeHost();
+    await render(host);
+    click(rows()[3]!);
+    await act(async () => {
+      key('Delete');
+      await Promise.resolve();
+    });
+    expect(host.deleted).toEqual([[ID, [3]]]);
+    // 删的是最后一页：停在新的最后一页
+    expect(doc().pageSelection).toEqual([2]);
+    key('a', { ctrlKey: true });
+    key('Delete');
+    expect(host.deleted).toHaveLength(1);
+    expect(editorStore.getState().statusMessage?.text).toBe(t.pages.cannotDeleteAll);
+  });
+
   it('不是宿主打开的文档时菜单项不能点；没有宿主时只画页框', async () => {
     await render(fakeHost(false));
     openMenuOn(0);
-    for (const label of [t.pages.rotateRight, t.pages.rotateLeft, t.pages.recognize]) {
+    for (const label of [
+      t.pages.rotateRight,
+      t.pages.rotateLeft,
+      t.pages.deletePage,
+      t.pages.recognize,
+    ]) {
       expect(menuItem(label).disabled).toBe(true);
     }
     act(() => root?.unmount());

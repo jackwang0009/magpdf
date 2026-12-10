@@ -1,5 +1,5 @@
 import { ERROR_CODE, EVENT, METHOD, OBJ_LIST_MAX } from '@magpdf/protocol';
-import type { DocInfo, EditTransformParams } from '@magpdf/protocol';
+import type { DocChanged, DocInfo, EditTransformParams } from '@magpdf/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { rectToRectMatrix, translationMatrix } from '../document/pageSpace';
 import { format, t } from '../i18n';
@@ -1025,6 +1025,86 @@ describe('EngineSession：旋转页面', () => {
       { kind: 'error', message: format(t.host.editFailed, { reason: '页面不存在' }) },
     ]);
     expect(snapshot().pages[1]).toMatchObject({ width: 200, height: 300 });
+  });
+});
+
+describe('EngineSession：删除页面', () => {
+  for (const eventFirst of [true, false]) {
+    it(`删掉第 1 页：页面列表照引擎的排，对象 id、选中、识别结果跟着换页序号；撤销放回来（${
+      eventFirst ? '事件先到' : '应答先到'
+    }）`, async () => {
+      const { engine, editor, session, store, snapshot, objects } = await attached();
+      engine.eventFirst = eventFirst;
+      store.getState().setSelection('engine-1', ['p1-4']);
+      store
+        .getState()
+        .setOcrPage('engine-1', 2, { status: 'failed', language: 'mixed', message: 'x' });
+      const revision = snapshot().pages[1]!.revision;
+
+      let done = false;
+      const deleting = session.deletePages('engine-1', [0]).then(() => {
+        done = true;
+      });
+      expect(done).toBe(false);
+      await deleting;
+      // Promise 完成时页面列表已经换好了
+      expect(snapshot().pages.map((p) => [p.index, p.width, p.height])).toEqual([
+        [0, 200, 300],
+        [1, 300, 440],
+        [2, 300, 440],
+      ]);
+      expect(engine.transport.sent(METHOD.PAGE_DELETE)).toEqual([
+        { docId: 1, baseVersion: 0, pageIds: [20] },
+      ]);
+      expect(objects(0).map((o) => o.id)).toEqual(['p0-4']);
+      expect(snapshot().pages[0]!.revision).not.toBe(revision);
+      const state = store.getState().documents['engine-1']!;
+      expect(state.selection).toEqual(['p0-4']);
+      expect(Object.keys(state.ocr ?? {})).toEqual(['1']);
+      expect(snapshot()).toMatchObject({ version: 1, dirty: true });
+
+      // 挪了位置的页照样能改：命令里用的是引擎的对象编号
+      editor.transformObjects([{ page: 0, ids: ['p0-4'], matrix: translationMatrix(5, 0) }]);
+      await flush();
+      expect(engine.version(1)).toBe(2);
+
+      editor.undo();
+      editor.undo();
+      await flush();
+      expect(snapshot().pages).toHaveLength(4);
+      expect(store.getState().documents['engine-1']!.selection).toEqual(['p1-4']);
+      await flush();
+      expect(objects(0).length).toBeGreaterThan(0);
+    });
+  }
+
+  it('doc.changed 没带页面列表时自己问一遍', async () => {
+    const { engine, session, snapshot } = await attached();
+    const whole = () =>
+      engine.transport.sent(METHOD.DOC_SNAPSHOT).filter((p) => !('pageIds' in (p as object)))
+        .length;
+    const before = whole();
+    const emit = engine.transport.emit.bind(engine.transport);
+    engine.transport.emit = (method, params) =>
+      emit(
+        method,
+        method === EVENT.DOC_CHANGED ? { ...(params as DocChanged), pages: undefined } : params,
+      );
+    await session.deletePages('engine-1', [1]);
+    expect(snapshot().pages.map((p) => [p.width, p.height])).toEqual([
+      [300, 440],
+      [300, 440],
+      [300, 440],
+    ]);
+    expect(whole()).toBe(before + 1);
+  });
+
+  it('不能删掉全部页面：一条命令也不发', async () => {
+    const { engine, session } = await attached();
+    await session.deletePages('engine-1', [0, 1, 2, 3]);
+    await session.deletePages('engine-1', [99]);
+    await session.deletePages('nope', [0]);
+    expect(engine.transport.sent(METHOD.PAGE_DELETE)).toEqual([]);
   });
 });
 

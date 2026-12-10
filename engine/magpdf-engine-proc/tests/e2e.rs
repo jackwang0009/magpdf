@@ -2259,6 +2259,9 @@ async fn pages_are_rotated_and_rotation_is_undone() {
     assert_eq!(version, 1);
     assert_eq!(changed["pagesChanged"], true);
     assert_eq!(changed["changes"][0]["pageId"], 1);
+    // 事件带着变了之后的页面列表，界面不用再问
+    assert_eq!(changed["pages"][1]["width"], before["height"]);
+    assert_eq!(changed["pages"].as_array().unwrap().len(), 3);
     let after = page(&mut engine, doc_id, 1).await;
     assert_eq!(after["rotate"], 270);
     assert_eq!(
@@ -2302,6 +2305,129 @@ async fn pages_are_rotated_and_rotation_is_undone() {
             "{what}：{refused}"
         );
     }
+}
+
+/// 删除页面（`page.delete`）：`doc.changed` 带着删过之后的页面列表，留下的页编号不变；删掉的页问不到、
+/// 上面的对象改不了；撤销放回原处；不能删掉全部页面。存盘之后重新打开只有留下的页。
+#[tokio::test]
+async fn pages_are_deleted_and_deletion_is_undone() {
+    let dir = std::env::temp_dir().join(format!("magpdf-pages-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("rotate.pdf");
+    std::fs::copy(sample("struct-page-rotate.pdf"), &file).unwrap();
+    let path = file.to_string_lossy().into_owned();
+
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let opened = engine.call(method::DOC_OPEN, json!({ "path": path })).await;
+    let doc_id = opened["docId"].as_u64().unwrap();
+    let on_middle = engine
+        .call(
+            method::OBJ_LIST,
+            json!({ "docId": doc_id, "pageId": 1, "offset": 0, "limit": 100 }),
+        )
+        .await[0]["id"]
+        .clone();
+
+    let (version, changed) = engine
+        .edit(
+            method::PAGE_DELETE,
+            json!({ "docId": doc_id, "baseVersion": 0, "pageIds": [1] }),
+        )
+        .await;
+    assert_eq!(version, 1);
+    assert_eq!(changed["pagesChanged"], true);
+    assert_eq!(changed["changes"], json!([]));
+    let ids = |pages: &Value| -> Vec<(u64, u64)> {
+        pages
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p["pageId"].as_u64().unwrap(), p["index"].as_u64().unwrap()))
+            .collect()
+    };
+    assert_eq!(ids(&changed["pages"]), vec![(0, 0), (2, 1)]);
+    let snapshot = engine
+        .call(method::DOC_SNAPSHOT, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(ids(&snapshot["pages"]), vec![(0, 0), (2, 1)]);
+    let detail = engine
+        .call(
+            method::DOC_SNAPSHOT,
+            json!({ "docId": doc_id, "pageIds": [2] }),
+        )
+        .await;
+    assert_eq!(detail["pages"][0]["index"], 1);
+    assert_eq!(detail["pages"][0]["rotate"], 270);
+    for (method, params) in [
+        (
+            method::OBJ_LIST,
+            json!({ "docId": doc_id, "pageId": 1, "offset": 0, "limit": 10 }),
+        ),
+        (
+            method::DOC_SNAPSHOT,
+            json!({ "docId": doc_id, "pageIds": [1] }),
+        ),
+        (
+            method::EDIT_TRANSFORM,
+            json!({ "docId": doc_id, "baseVersion": 1, "ids": [on_middle], "matrix": [1, 0, 0, 1, 5, 0] }),
+        ),
+        (
+            method::PAGE_DELETE,
+            json!({ "docId": doc_id, "baseVersion": 1, "pageIds": [0, 2] }),
+        ),
+    ] {
+        let refused = engine.call_err(method, params).await;
+        assert!(refused["code"].as_i64().unwrap() > 0, "{method}：{refused}");
+    }
+    let all = engine
+        .call_err(
+            method::PAGE_DELETE,
+            json!({ "docId": doc_id, "baseVersion": 1, "pageIds": [0, 2] }),
+        )
+        .await;
+    assert_eq!(all["code"], ErrorCode::InvalidArgument.code());
+    assert_eq!(all["message"], "不能删掉全部页面");
+
+    let (_, undone) = engine
+        .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(ids(&undone["pages"]), vec![(0, 0), (1, 1), (2, 2)]);
+    engine
+        .edit(method::HISTORY_REDO, json!({ "docId": doc_id }))
+        .await;
+
+    engine
+        .call(
+            method::DOC_SAVE,
+            json!({ "docId": doc_id, "mode": "incremental" }),
+        )
+        .await;
+    engine.event(event::DOC_SAVED).await;
+    engine
+        .call(method::DOC_CLOSE, json!({ "docId": doc_id }))
+        .await;
+    let reopened = engine.call(method::DOC_OPEN, json!({ "path": path })).await;
+    assert_eq!(reopened["pageCount"], 2);
+    let doc_id = reopened["docId"].as_u64().unwrap();
+    let pages = engine
+        .call(
+            method::DOC_SNAPSHOT,
+            json!({ "docId": doc_id, "pageIds": [0, 1] }),
+        )
+        .await;
+    let rotations: Vec<_> = pages["pages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["rotate"].clone())
+        .collect();
+    assert_eq!(rotations, vec![json!(90), json!(270)], "删掉的是中间那页");
+    engine
+        .call(method::DOC_CLOSE, json!({ "docId": doc_id }))
+        .await;
+    std::fs::remove_file(&file).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
 }
 
 /// 页面面板的缩略图（`render.thumbnail`）：放进给的框里、保持页面比例，是 PNG；页面改了缩略图跟着变。

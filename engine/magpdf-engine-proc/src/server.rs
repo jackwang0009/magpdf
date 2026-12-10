@@ -40,7 +40,8 @@ use tokio::net::windows::named_pipe::NamedPipeServer;
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::pdfium_thread::{
-    EditOp, EngineError, EngineHandle, Layer, Notice, PageFidelity, SnapshotConfig,
+    EditOp, Edited, EngineError, EngineHandle, Layer, Notice, PageFidelity, PageShape,
+    SnapshotConfig,
 };
 use crate::recovery::{DocRecovery, RecoveryFile};
 use crate::slots::{SlotTable, TileKey};
@@ -659,29 +660,7 @@ async fn handle_request(
                 .snapshot(p.doc_id, p.page_ids)
                 .await
                 .map_err(map_engine_error)?;
-            let pages = shapes
-                .iter()
-                .map(|shape| {
-                    let index = u32::try_from(shape.index).unwrap_or(u32::MAX);
-                    let (fidelity, fidelity_reason) = wire_fidelity(shape.fidelity);
-                    PageInfo {
-                        page_id: index,
-                        index,
-                        width: shape.width,
-                        height: shape.height,
-                        fidelity,
-                        fidelity_reason,
-                        // PDFium 给的是 90° 的倍数（0–3），协议里写度数。
-                        rotate: shape
-                            .detail
-                            .map(|d| u16::try_from(d.rotation.rem_euclid(4)).unwrap_or(0) * 90),
-                        crop_box: shape
-                            .detail
-                            .and_then(|d| d.visible)
-                            .map(|b| [b.left, b.bottom, b.right, b.top]),
-                    }
-                })
-                .collect();
+            let pages = shapes.iter().map(wire_page).collect();
             let snapshot = DocSnapshot {
                 version: wire_version(version),
                 pages,
@@ -812,6 +791,16 @@ async fn handle_request(
             let p: EditDeleteParams = decode(params)?;
             let op = EditOp::Delete {
                 ids: object_ids(&p.ids),
+            };
+            apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
+        }
+        method::PAGE_DELETE => {
+            let p: messages::PageDeleteParams = decode(params)?;
+            if p.page_ids.is_empty() {
+                return Err(ErrorCode::InvalidArgument.error_with("pageIds 不能是空的"));
+            }
+            let op = EditOp::DeletePages {
+                page_ids: p.page_ids,
             };
             apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
         }
@@ -1318,23 +1307,34 @@ async fn run_edit(
     op: EditOp,
     out: &mpsc::UnboundedSender<Outgoing>,
 ) -> std::result::Result<Change, RpcError> {
-    let change = engine
+    let Edited { change, pages } = engine
         .engine
         .edit(doc_id, base_version.map(u64::from), op)
         .await
         .map_err(map_engine_error)?;
     // 什么都没变（历史记录原地不动、层级本来就是那样）：不推送，界面收到它会把文档标成已修改
-    if !change.pages.is_empty() {
-        announce_change(engine, doc_id, &change, out);
+    if !change.pages.is_empty() || change.pages_changed {
+        announce(engine, doc_id, &change, pages.as_deref(), out);
     }
     Ok(change)
 }
 
-/// 推送 `doc.changed`。
+/// 推送 `doc.changed`（页面本身没有变的修改）。
 fn announce_change(
     engine: &Arc<Engine>,
     doc_id: u32,
     change: &Change,
+    out: &mpsc::UnboundedSender<Outgoing>,
+) {
+    announce(engine, doc_id, change, None, out);
+}
+
+/// 推送 `doc.changed`。页面本身变了时 `pages` 是变了之后的全部页面。
+fn announce(
+    engine: &Arc<Engine>,
+    doc_id: u32,
+    change: &Change,
+    pages: Option<&[PageShape]>,
     out: &mpsc::UnboundedSender<Outgoing>,
 ) {
     let version = wire_version(change.version);
@@ -1353,8 +1353,30 @@ fn announce_change(
             })
             .collect(),
         pages_changed: change.pages_changed,
+        pages: pages.map(|pages| pages.iter().map(wire_page).collect()),
     };
     engine.event_to(out, messages::event::DOC_CHANGED, &changed);
+}
+
+/// `doc.snapshot`、`doc.changed` 里的一页。
+fn wire_page(shape: &PageShape) -> PageInfo {
+    let (fidelity, fidelity_reason) = wire_fidelity(shape.fidelity);
+    PageInfo {
+        page_id: u32::try_from(shape.page_id).unwrap_or(u32::MAX),
+        index: u32::try_from(shape.index).unwrap_or(u32::MAX),
+        width: shape.width,
+        height: shape.height,
+        fidelity,
+        fidelity_reason,
+        // PDFium 给的是 90° 的倍数（0–3），协议里写度数。
+        rotate: shape
+            .detail
+            .map(|d| u16::try_from(d.rotation.rem_euclid(4)).unwrap_or(0) * 90),
+        crop_box: shape
+            .detail
+            .and_then(|d| d.visible)
+            .map(|b| [b.left, b.bottom, b.right, b.top]),
+    }
 }
 
 /// 文档版本号在协议里是 32 位。
@@ -1443,8 +1465,9 @@ fn map_engine_error(e: EngineError) -> RpcError {
         return comp_invalid(problem);
     }
     // 原因是写给用户看的（界面直接显示 message）：放在 message 里，不放 data.detail
-    if let EngineError::Edit(edit @ (EditError::Text(_) | EditError::ReorderAcrossStreams { .. })) =
-        &e
+    if let EngineError::Edit(
+        edit @ (EditError::Text(_) | EditError::ReorderAcrossStreams { .. } | EditError::Pages(_)),
+    ) = &e
     {
         return RpcError::new(edit_error_code(edit), edit.to_string());
     }
@@ -1469,7 +1492,10 @@ fn map_engine_error(e: EngineError) -> RpcError {
         EngineError::Save(SaveError::Io(_)) => ErrorCode::WriteFailed,
         // 写不了增量时 PDFium 线程已经退回完整重写或者换成 Signed，到不了这里
         EngineError::Save(
-            SaveError::Pdfium(_) | SaveError::SelfCheck | SaveError::NotIncremental(_),
+            SaveError::Pdfium(_)
+            | SaveError::SelfCheck
+            | SaveError::NotIncremental(_)
+            | SaveError::PageTree(_),
         ) => ErrorCode::Internal,
     };
     code.error_with(e.to_string())
@@ -1491,7 +1517,7 @@ fn edit_error_code(error: &EditError) -> ErrorCode {
         | EditError::ReorderAcrossStreams { .. } => ErrorCode::InvalidArgument,
         EditError::Component(_) => ErrorCode::CompInvalid,
         EditError::Text(_) => ErrorCode::TextNotEditable,
-        EditError::OcrLayer(_) => ErrorCode::InvalidArgument,
+        EditError::OcrLayer(_) | EditError::Pages(_) => ErrorCode::InvalidArgument,
         EditError::Pdfium(_) | EditError::NoFill => ErrorCode::Internal,
     }
 }

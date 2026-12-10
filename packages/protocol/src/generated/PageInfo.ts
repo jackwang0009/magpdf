@@ -6,7 +6,7 @@ import type { Fidelity } from "./Fidelity";
  */
 export type PageInfo = { 
 /**
- * 页面在会话内的编号。原型只有不改页序的页面命令（`page.rotate`），它等于页序号。
+ * 页面在会话内的编号，页面删除、重排之后不变（打开时等于页序号）。
  */
 pageId: number, index: number, 
 /**
