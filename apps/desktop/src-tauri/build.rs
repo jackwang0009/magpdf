@@ -11,6 +11,7 @@ fn main() {
             "engine_request",
             "open_document_dialog",
             "save_document_as",
+            "insert_pages_dialog",
             "template_list",
             "store_template",
             "create_document",

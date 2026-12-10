@@ -540,6 +540,7 @@ export class FakeEngine {
   private insertPage(params: PageInsertParams): EditResult {
     const document = this.document(params.docId);
     this.checkVersion(document, params.baseVersion);
+    if (!('blank' in params.source)) throw invalid('模拟引擎不读文件');
     const { width, height } = params.source.blank;
     if (params.at > document.pages.length || width < 3 || height < 3) {
       throw invalid('插不到那里，或者页面尺寸不对');

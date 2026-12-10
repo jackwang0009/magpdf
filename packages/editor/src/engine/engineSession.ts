@@ -119,6 +119,15 @@ export interface EngineSessionOptions {
    * 不给就没有另存为。
    */
   readonly saveDocumentAs?: (docId: number) => Promise<DocSaveResult | null>;
+  /**
+   * 从文件插入页面：主进程弹对话框，让引擎把选中的文件的全部页插在第 `at` 页（`page.insert`）；用户取消时返回
+   * null。路径由主进程经手，界面不传路径。不给就没有从文件插入。
+   */
+  readonly insertPagesFromFile?: (
+    docId: number,
+    baseVersion: number,
+    at: number,
+  ) => Promise<EditResult | null>;
   /** 订阅“用户要关掉程序”（主进程拦下了关窗）。返回取消订阅的函数。不给就没有关窗前的询问。 */
   readonly exitRequests?: (listener: () => void) => () => void;
   /** 问过之后让主进程真的关掉程序。 */
@@ -228,6 +237,8 @@ export class EngineSession implements EditorHost {
   readonly templates?: TemplateHost;
   readonly onExitRequest?: (listener: () => void) => () => void;
   readonly exit?: () => void;
+  /** 从文件插入页面（见 {@link EditorHost.insertPagesFromFile}）。主进程弹不了对话框时没有。 */
+  readonly insertPagesFromFile?: (documentId: string, at: number) => Promise<boolean>;
 
   constructor(options: EngineSessionOptions) {
     this.options = options;
@@ -242,6 +253,11 @@ export class EngineSession implements EditorHost {
         store: (documentId, name, category) =>
           this.storeAsTemplate(documentId, (docId) => storeTemplate(docId, name, category)),
       };
+    }
+    const { insertPagesFromFile } = options;
+    if (insertPagesFromFile) {
+      this.insertPagesFromFile = (documentId, at) =>
+        this.insertFromFile(documentId, at, insertPagesFromFile);
     }
     if (options.exitRequests && options.exitApp) {
       this.onExitRequest = options.exitRequests;
@@ -605,6 +621,42 @@ export class EngineSession implements EditorHost {
             };
             return params;
           });
+          await this.pagesAt(document, result.version);
+          inserted =
+            this.documents.get(document.id) === document && document.pagesVersion >= result.version;
+        } finally {
+          done(inserted);
+        }
+      });
+    });
+  }
+
+  /**
+   * 从文件插入页面：排在这份文档的修改命令后面（对话框开着时别的修改等着），主进程弹对话框、让引擎插入，等新的
+   * 页面列表到了才完成。用户取消、失败时得到 false；失败照常提示。
+   */
+  private insertFromFile(
+    documentId: string,
+    at: number,
+    pick: NonNullable<EngineSessionOptions['insertPagesFromFile']>,
+  ): Promise<boolean> {
+    const document = this.documents.get(documentId);
+    if (!document || at < 0 || at > document.pages.length) return Promise.resolve(false);
+    return new Promise((done) => {
+      let inserted = false;
+      this.enqueue(document, [], async () => {
+        try {
+          const docId = document.docId;
+          if (docId === null) {
+            const restarting: RpcError = {
+              code: ERROR_CODE.E_ENGINE_RESTARTED,
+              message: '处理过程中引擎重启',
+            };
+            throw restarting;
+          }
+          const result = await pick(docId, document.version, at);
+          if (!result) return;
+          document.version = Math.max(document.version, result.version);
           await this.pagesAt(document, result.version);
           inserted =
             this.documents.get(document.id) === document && document.pagesVersion >= result.version;

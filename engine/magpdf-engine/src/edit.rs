@@ -13,6 +13,7 @@
 //! 原有的流不动，所以只能叠加内容的页上也能放组件、移动组件。
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use magpdf_content::PdfDocument;
 use magpdf_content::map::map_page;
@@ -117,6 +118,9 @@ pub enum EditError {
     /// 这段文字改不了，内容是给用户看的说明。
     #[error("{0}")]
     Text(String),
+    /// 要插入页面的那份文件打不开（不存在、要密码、坏了）。
+    #[error("要插入的文件打不开：{0}")]
+    Source(pdfium_sys::Error),
     #[error("历史记录只有 {total} 步，跳不到第 {applied} 步")]
     NoHistoryStep { applied: usize, total: usize },
     /// 要挪的对象和要越过的对象在页面的不同内容流里，PDFium 写不出新的先后（见 `Session::order_written`）。
@@ -458,21 +462,16 @@ pub struct Session<'lib> {
     /// 页树：删掉的页还在 PDFium 的文档里，撤销时放回页序；保存时按它重写页树（[`crate::save`]）。所以 PDFium
     /// 的页序号在会话里不变，它就是《接口协议》的 `pageId`。本类型别的地方说的“页序号”都是 PDFium 的页序号。
     order: Vec<usize>,
-    /// 打开时文件里有几页（新建的空文档是 0）。
-    file_pages: usize,
     /// 已经列过对象的页：页序号 → 按层级排列的对象编号。
     ids: BTreeMap<usize, Vec<ObjectId>>,
     next_id: u64,
-    /// 保真校验用的流级检查器，第一次校验时按原始文件字节建：专门拦 PDFium 自己比不出来的两类情况
-    ///（内容流没能完整解码；内容流或页对象与别处共用，生成器就地改写会连带改坏别处）。
-    stream_guard: Option<Option<StreamGuard>>,
-    /// 保真校验用的副本，第一次校验时建：文件原来的样子，在它上面试着重写页面，不碰正在用的这份。
-    /// `Err` 表示建不出来。
-    ///
-    /// 它和下面的 `fidelity` 都按 PDFium 的页序号对应到正在用的文档；页面命令不改 PDFium 的页序（见 `order`）。
-    scratch: Option<std::result::Result<Scratch<'lib>, ()>>,
-    /// 隐藏图层打不开时的结论。有它就不再做对象和像素比对：比了也看不到那些图层。
-    hidden_layers: Option<&'static str>,
+    /// 保真校验和打开的文件原来的样子比（见 [`Original`]）。按 PDFium 的页序号对应到正在用的文档，只管文件里
+    /// 本来就有的页（打开时的那几页）；页面命令不改 PDFium 的页序（见 `order`）。
+    original: Original<'lib>,
+    /// 从别的文件插入页面时，每次一份：和那份文件原来的样子比。
+    imports: Vec<Original<'lib>>,
+    /// 从别的文件插入的页：PDFium 的页序号 → (`imports` 里的第几份, 在那份文件里是第几页)。
+    imported: BTreeMap<usize, (usize, usize)>,
     /// 校验过的页：`None` 表示可以修改，`Some` 是不能修改的原因。
     fidelity: BTreeMap<usize, Option<&'static str>>,
     /// 刚校验出来、还没有被 [`Session::take_new_verdicts`] 取走的结论，按得出的先后。
@@ -484,7 +483,7 @@ pub struct Session<'lib> {
     limit: usize,
     version: u64,
     /// 上次存盘写出去的字节：下次增量保存跟它比、追加在它后面。没存过时用打开时读进来的字节。
-    saved_bytes: Option<std::sync::Arc<Vec<u8>>>,
+    saved_bytes: Option<Arc<Vec<u8>>>,
     /// 几次增量保存之间要记住的对象号（[`crate::save::Numbering`]）。
     numbering: crate::save::Numbering,
 }
@@ -547,13 +546,12 @@ impl<'lib> Session<'lib> {
             lib,
             doc,
             order: (0..file_pages).collect(),
-            file_pages,
             password: None,
             ids: BTreeMap::new(),
             next_id: 0,
-            stream_guard: None,
-            scratch: None,
-            hidden_layers: None,
+            original: Original::new(None, file_pages),
+            imports: Vec::new(),
+            imported: BTreeMap::new(),
             fidelity: BTreeMap::new(),
             new_verdicts: Vec::new(),
             created: BTreeSet::new(),
@@ -713,81 +711,16 @@ impl<'lib> Session<'lib> {
         }
         // 页号越界直接返回错误，不记为保真结论。
         let _ = self.doc.page_size(page)?;
-
-        let page_count = self.file_pages;
-        let shared_bytes = self.doc.shared_bytes();
-        let guard_bytes = shared_bytes.clone();
-        let guard = self
-            .stream_guard
-            .get_or_insert_with(|| StreamGuard::from_doc(guard_bytes, page_count));
-        if let Some(reason) = guard.as_ref().and_then(|g| g.check_page(page)) {
-            self.fidelity.insert(page, Some(reason));
-            self.new_verdicts.push((page, Some(reason)));
-            return Ok(Some(reason));
-        }
-
-        if self.scratch.is_none() {
-            self.scratch = Some(self.open_scratch(shared_bytes.as_ref()));
-        }
-        if let Some(reason) = self.hidden_layers {
-            self.fidelity.insert(page, Some(reason));
-            self.new_verdicts.push((page, Some(reason)));
-            return Ok(Some(reason));
-        }
-        let verdict = match &self.scratch {
-            Some(Ok(scratch)) => match roundtrip_verdict(&scratch.default, page)? {
-                Some(reason) => Some(reason),
-                None => match &scratch.revealed {
-                    Some(revealed) => roundtrip_verdict(revealed, page)?,
-                    None => None,
-                },
+        let verdict = match self.imported.get(&page) {
+            Some(&(source, at)) => self.imports[source].verdict(self.lib, at, None, None)?,
+            None => {
+                self.original
+                    .verdict(self.lib, page, self.password.as_deref(), Some(&self.doc))?
             }
-            .or_else(|| {
-                // 上面已经在 `default` 上重写过这一页，这里接着比它写出来的操作符。
-                let guard = self.stream_guard.as_ref().and_then(Option::as_ref);
-                ops_verdict(self.lib, guard, &scratch.default, page)
-            }),
-            _ => Some("校验用的文档副本建不出来"),
         };
         self.fidelity.insert(page, verdict);
         self.new_verdicts.push((page, verdict));
         Ok(verdict)
-    }
-
-    /// 建校验用的副本。有隐藏图层时另建一份打开了图层的；打不开就记结论，不再比对。
-    fn open_scratch(
-        &mut self,
-        shared_bytes: Option<&std::sync::Arc<Vec<u8>>>,
-    ) -> std::result::Result<Scratch<'lib>, ()> {
-        const LAYERS_UNOPENED: &str = "默认隐藏的可选内容图层打不开，没法比较重写前后的画面";
-        let pw = self.password.as_deref();
-        let revealed = match shared_bytes.map(|bytes| reveal_view_layers(bytes)) {
-            Some(Ok(Some(bytes))) => match Document::load_bytes(self.lib, bytes, pw) {
-                Ok(doc) => Some(doc),
-                Err(_) => {
-                    self.hidden_layers = Some(LAYERS_UNOPENED);
-                    return Err(());
-                }
-            },
-            Some(Err(_)) => {
-                self.hidden_layers = Some(LAYERS_UNOPENED);
-                return Err(());
-            }
-            Some(Ok(None)) | None => None,
-        };
-        // 从文件打开的文档：把文件的数据再解析一遍。要校验的页还没有被改过（改之前必须先过校验），
-        // 所以文件原来的样子就是它现在的样子；两份文档共用同一块数据，不复制，文件再大也只花解析的
-        // 时间。新建的文档没有文件数据，只能把当前的样子存一份出来再读回去。
-        let default = self
-            .doc
-            .reopen(self.lib, pw)
-            .unwrap_or_else(|| {
-                self.doc
-                    .save_to_vec(SaveFlags::NO_INCREMENTAL)
-                    .and_then(|bytes| Document::load_bytes(self.lib, bytes, pw))
-            })
-            .map_err(|_| ())?;
-        Ok(Scratch { default, revealed })
     }
 
     /// 这一页已经有的校验结论，不做校验。外层的 `None` 表示还没有校验过。
@@ -1198,6 +1131,52 @@ impl<'lib> Session<'lib> {
         self.reorder_pages("插入空白页".to_owned(), after)
     }
 
+    /// 从别的 PDF 插入页面（《接口协议》6.2 `page.insert` 的 `file`）：`bytes` 是那份文件，`pages` 是要它的哪几页
+    ///（它的页序号，按给的先后；`None` 是全部），插在第 `at` 页。页面复制到 PDFium 文档的最后，再排进页序（见
+    /// `order`）；撤销时从页序里拿掉。插进来的页做保真校验时和那份文件原来的样子比，所以它的字节留到会话结束。
+    /// 要密码才能打开的文件插不了。
+    pub fn insert_document_pages(
+        &mut self,
+        at: usize,
+        bytes: Arc<Vec<u8>>,
+        pages: Option<&[usize]>,
+    ) -> Result<Change> {
+        if at > self.order.len() {
+            return Err(EditError::Pages(format!(
+                "插不到第 {} 页：只有 {} 页",
+                at + 1,
+                self.order.len()
+            )));
+        }
+        let source =
+            Document::load_shared(self.lib, Arc::clone(&bytes), None).map_err(EditError::Source)?;
+        let count = source.page_count();
+        let chosen: Vec<usize> = match pages {
+            Some(pages) => pages.to_vec(),
+            None => (0..count).collect(),
+        };
+        if chosen.is_empty() {
+            return Err(EditError::Pages("要插入的文件里没有页面".to_owned()));
+        }
+        if let Some(&missing) = chosen.iter().find(|&&page| page >= count) {
+            return Err(EditError::Pages(format!(
+                "要插入的文件只有 {count} 页，没有第 {} 页",
+                missing + 1
+            )));
+        }
+        let from = self.imports.len();
+        self.imports.push(Original::new(Some(bytes), count));
+        let first = self.doc.page_count();
+        for (i, &page) in chosen.iter().enumerate() {
+            // 中途失败的话，已经复制进来的页没排进页序，和删掉的页一样留在 PDFium 的文档里
+            self.doc.import_page(&source, page)?;
+            self.imported.insert(first + i, (from, page));
+        }
+        let mut after = self.order.clone();
+        after.splice(at..at, first..first + chosen.len());
+        self.reorder_pages(format!("插入 {} 页", chosen.len()), after)
+    }
+
     /// 删掉这几页（《接口协议》6.2 `page.delete`）：页面从页序里拿掉，还留在 PDFium 的文档里，撤销时放回原处
     ///（见 `order`）。不能删掉全部页面。页要都在文档里（调用方查过）；`doc.changed` 不列哪几页变了，
     /// 只说页面变了（`pages_changed`）。
@@ -1308,7 +1287,7 @@ impl<'lib> Session<'lib> {
 
     /// 存盘写好了：记下写出去的字节和对象号，下次增量保存追加在它后面。
     pub fn mark_saved(&mut self, saved: &crate::save::Saved) {
-        self.saved_bytes = Some(std::sync::Arc::clone(&saved.bytes));
+        self.saved_bytes = Some(Arc::clone(&saved.bytes));
         self.numbering = saved.numbering.clone().unwrap_or_default();
     }
 
@@ -1853,6 +1832,119 @@ struct Scratch<'lib> {
     revealed: Option<Document<'lib>>,
 }
 
+/// 保真校验比对用的“原来的样子”（方案 2.3，见 [`Session::check_fidelity`]）：一份文件，和第一次校验时在它上面
+/// 建的检查器、副本。打开的文件一份；从别的文件插入页面时那份文件也一份，插进来的页和它比。
+struct Original<'lib> {
+    /// 文件的字节。打开的文件不在这里记，用正在用的文档的（新建的文档没有）。
+    bytes: Option<Arc<Vec<u8>>>,
+    /// 文件里有几页。
+    pages: usize,
+    /// 流级检查器，第一次校验时按文件字节建：专门拦 PDFium 自己比不出来的两类情况（内容流没能完整解码；
+    /// 内容流或页对象与别处共用，生成器就地改写会连带改坏别处）。
+    stream_guard: Option<Option<StreamGuard>>,
+    /// 副本，第一次校验时建：文件原来的样子，在它上面试着重写页面，不碰正在用的这份。`Err` 表示建不出来。
+    scratch: Option<std::result::Result<Scratch<'lib>, ()>>,
+    /// 隐藏图层打不开时的结论。有它就不再做对象和像素比对：比了也看不到那些图层。
+    hidden_layers: Option<&'static str>,
+}
+
+impl<'lib> Original<'lib> {
+    fn new(bytes: Option<Arc<Vec<u8>>>, pages: usize) -> Self {
+        Self {
+            bytes,
+            pages,
+            stream_guard: None,
+            scratch: None,
+            hidden_layers: None,
+        }
+    }
+
+    /// 文件里第 `page` 页能不能修改原有对象（做法见 [`Session::check_fidelity`]）。`live` 是打开的那份文档：
+    /// 文件字节用它的，新建的文档没有字节时把它现在的样子存一份出来比。
+    fn verdict(
+        &mut self,
+        lib: &'lib Library,
+        page: usize,
+        password: Option<&str>,
+        live: Option<&Document<'lib>>,
+    ) -> Result<Option<&'static str>> {
+        let bytes = self
+            .bytes
+            .clone()
+            .or_else(|| live.and_then(Document::shared_bytes));
+        let pages = self.pages;
+        let guard_bytes = bytes.clone();
+        let guard = self
+            .stream_guard
+            .get_or_insert_with(|| StreamGuard::from_doc(guard_bytes, pages));
+        if let Some(reason) = guard.as_ref().and_then(|g| g.check_page(page)) {
+            return Ok(Some(reason));
+        }
+        if self.scratch.is_none() {
+            self.scratch = Some(self.open_scratch(lib, bytes.as_ref(), password, live));
+        }
+        if let Some(reason) = self.hidden_layers {
+            return Ok(Some(reason));
+        }
+        Ok(match &self.scratch {
+            Some(Ok(scratch)) => match roundtrip_verdict(&scratch.default, page)? {
+                Some(reason) => Some(reason),
+                None => match &scratch.revealed {
+                    Some(revealed) => roundtrip_verdict(revealed, page)?,
+                    None => None,
+                },
+            }
+            .or_else(|| {
+                // 上面已经在 `default` 上重写过这一页，这里接着比它写出来的操作符。
+                let guard = self.stream_guard.as_ref().and_then(Option::as_ref);
+                ops_verdict(lib, guard, &scratch.default, page)
+            }),
+            _ => Some("校验用的文档副本建不出来"),
+        })
+    }
+
+    /// 建校验用的副本。有隐藏图层时另建一份打开了图层的；打不开就记结论，不再比对。
+    fn open_scratch(
+        &mut self,
+        lib: &'lib Library,
+        shared_bytes: Option<&Arc<Vec<u8>>>,
+        password: Option<&str>,
+        live: Option<&Document<'lib>>,
+    ) -> std::result::Result<Scratch<'lib>, ()> {
+        const LAYERS_UNOPENED: &str = "默认隐藏的可选内容图层打不开，没法比较重写前后的画面";
+        let revealed = match shared_bytes.map(|bytes| reveal_view_layers(bytes)) {
+            Some(Ok(Some(bytes))) => match Document::load_bytes(lib, bytes, password) {
+                Ok(doc) => Some(doc),
+                Err(_) => {
+                    self.hidden_layers = Some(LAYERS_UNOPENED);
+                    return Err(());
+                }
+            },
+            Some(Err(_)) => {
+                self.hidden_layers = Some(LAYERS_UNOPENED);
+                return Err(());
+            }
+            Some(Ok(None)) | None => None,
+        };
+        let default = match live {
+            // 打开的文件：把文件的数据再解析一遍。要校验的页还没有被改过（改之前必须先过校验），所以文件原来的
+            // 样子就是它现在的样子；两份文档共用同一块数据，不复制，文件再大也只花解析的时间。新建的文档没有
+            // 文件数据，只能把当前的样子存一份出来再读回去。
+            Some(live) => live.reopen(lib, password).unwrap_or_else(|| {
+                live.save_to_vec(SaveFlags::NO_INCREMENTAL)
+                    .and_then(|bytes| Document::load_bytes(lib, bytes, password))
+            }),
+            // 插入页面的那份文件：它的字节留着
+            None => match shared_bytes {
+                Some(bytes) => Document::load_shared(lib, Arc::clone(bytes), password),
+                None => return Err(()),
+            },
+        }
+        .map_err(|_| ())?;
+        Ok(Scratch { default, revealed })
+    }
+}
+
 /// 流级保真检查：读原始 PDF 的页树与流字典，拦下“内容流解不开”与“内容流 / 页对象被多处共用”。
 struct StreamGuard {
     pdf: PdfDocument,
@@ -1862,7 +1954,7 @@ struct StreamGuard {
 }
 
 impl StreamGuard {
-    fn from_doc(bytes: Option<std::sync::Arc<Vec<u8>>>, expected_pages: usize) -> Option<Self> {
+    fn from_doc(bytes: Option<Arc<Vec<u8>>>, expected_pages: usize) -> Option<Self> {
         let pdf = PdfDocument::load_shared(bytes?).ok()?;
         if pdf.encrypt.is_some() {
             return None;
@@ -2122,6 +2214,8 @@ fn skipped_when_picking(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use pdfium_sys::{Library, Matrix, PageObject, Rect, Rgba};
 
     use super::{EditError, HitMode, ObjectId, ObjectStyle, Session, ZOrder};
@@ -2294,6 +2388,65 @@ mod tests {
             assert_eq!(session.document().page_count(), 4, "PDFium 的页还在");
             session.redo().unwrap();
             assert_eq!(session.pages(), &[0, 2, 1]);
+        });
+    }
+
+    /// 从别的文件插入页面：复制进来排在第 `at` 页；保真校验和那份文件原来的样子比（流级检查用它的字节）；
+    /// 页号不对、文件打不开拒绝；撤销拿掉。
+    #[test]
+    fn pages_from_another_file_are_checked_against_it() {
+        let editable = single_page_pdf(
+            b"1 0 0 rg 10 10 40 20 re f 0 0 1 RG 2 w 60 10 40 20 re S",
+            "<< >>",
+            &[],
+        );
+        let payload = b"unrecognized compressed payload";
+        let undecodable = build_minimal_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R >>".to_vec(),
+            format!(
+                "<< /Filter /BrotliDecode /Length {} >>\nstream\n{}\nendstream",
+                payload.len(),
+                std::str::from_utf8(payload).unwrap()
+            )
+            .into_bytes(),
+        ]);
+        with_session(|session| {
+            // 一开始有一页
+            session
+                .insert_document_pages(0, Arc::new(editable), None)
+                .unwrap();
+            assert_eq!(session.pages(), &[1, 0]);
+            assert_eq!(session.history().entries.last().unwrap().label, "插入 1 页");
+            assert_eq!(session.check_fidelity(1).unwrap(), None);
+            let objects = session.objects(1).unwrap();
+            assert_eq!(objects.len(), 2);
+            session
+                .transform(&[objects[0].id], Matrix::translation(3.0, 0.0))
+                .unwrap();
+
+            session
+                .insert_document_pages(2, Arc::new(undecodable.clone()), Some(&[0, 0]))
+                .unwrap();
+            assert_eq!(session.pages(), &[1, 0, 2, 3]);
+            assert_eq!(session.history().entries.last().unwrap().label, "插入 2 页");
+            assert_eq!(
+                session.check_fidelity(3).unwrap(),
+                Some("这一页的内容流没能完整解码")
+            );
+            assert!(matches!(
+                session.insert_document_pages(0, Arc::new(undecodable), Some(&[1])),
+                Err(EditError::Pages(_))
+            ));
+            assert!(matches!(
+                session.insert_document_pages(0, Arc::new(b"not a pdf".to_vec()), None),
+                Err(EditError::Source(_))
+            ));
+            for _ in 0..3 {
+                session.undo().unwrap();
+            }
+            assert_eq!(session.pages(), &[0]);
         });
     }
 

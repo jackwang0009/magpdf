@@ -426,6 +426,7 @@ export const zhCN = {
     cannotDeleteAll: '不能删除全部页面',
     insertBefore: '在前面插入空白页',
     insertAfter: '在后面插入空白页',
+    insertFile: '从文件插入页面…',
     recognize: '重新识别文字',
     recognizeSome: '重新识别文字（{n} 页）',
   },

@@ -1105,6 +1105,14 @@ pub struct PageInsertParams {
 pub enum PageSource {
     /// 一页空白页，宽高是 pt（边长 3–14400）：`{"blank": {"width": 595, "height": 842}}`。
     Blank { width: f32, height: f32 },
+    /// 别的 PDF 里的页：`{"file": {"path": "D:\\a.pdf", "pages": [0, 2]}}`。`pages` 是那份文件的页序号（0 起），
+    /// 按给的先后插入，省略时是全部。路径只有主进程能给（和 `doc.open` 一样）；要密码才能打开的文件插不了。
+    File {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pages: Option<Vec<u32>>,
+    },
 }
 
 /// `page.delete` 的参数（《接口协议》6.2）。删掉的页由撤销记录留着，撤销时放回原处；不能删掉全部页面。

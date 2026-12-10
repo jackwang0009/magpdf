@@ -2524,6 +2524,71 @@ async fn blank_pages_are_inserted() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 点名校验一页，等这一页的结论：(`status`, `reason`)。
+async fn fidelity_verdict(engine: &mut Engine, doc: u64, page: u64) -> (Value, Value) {
+    engine
+        .call(
+            method::FIDELITY_CHECK,
+            json!({ "docId": doc, "pageIds": [page] }),
+        )
+        .await;
+    loop {
+        let (_, result) = engine.event(event::FIDELITY_RESULT).await;
+        if result["docId"] == doc && result["pageId"] == page {
+            return (result["status"].clone(), result["reason"].clone());
+        }
+    }
+}
+
+/// 从别的文件插入页面（`page.insert` 的 `file`）：插进来的页按那份文件校验；文件不存在报 2001；撤销拿掉。
+#[tokio::test]
+async fn pages_are_inserted_from_another_file() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let opened = engine
+        .call(
+            method::DOC_OPEN,
+            json!({ "path": sample("struct-page-rotate.pdf") }),
+        )
+        .await;
+    let doc_id = opened["docId"].as_u64().unwrap();
+    let source = json!({ "file": { "path": sample("freight-bl-composite.pdf"), "pages": [0] } });
+    let (_, changed) = engine
+        .edit(
+            method::PAGE_INSERT,
+            json!({ "docId": doc_id, "baseVersion": 0, "at": 3, "source": source }),
+        )
+        .await;
+    let pages = changed["pages"].as_array().unwrap();
+    assert_eq!(pages.len(), 4);
+    assert_eq!(pages[3]["pageId"], 3);
+    let objects = engine
+        .call(method::OBJ_LIST, json!({ "docId": doc_id, "pageId": 3 }))
+        .await;
+    assert!(
+        !objects.as_array().unwrap().is_empty(),
+        "插进来的页上有对象"
+    );
+    // 保真校验和那份文件原来的样子比：结论和直接打开它的第 1 页一样
+    let imported = fidelity_verdict(&mut engine, doc_id, 3).await;
+    let direct = engine.open("freight-bl-composite.pdf").await;
+    assert_eq!(imported, fidelity_verdict(&mut engine, direct, 0).await);
+
+    let missing = engine
+        .call_err(
+            method::PAGE_INSERT,
+            json!({ "docId": doc_id, "baseVersion": 1, "at": 0,
+                    "source": { "file": { "path": sample("no-such-file.pdf") } } }),
+        )
+        .await;
+    assert_eq!(missing["code"], ErrorCode::FileNotFound.code());
+    assert_eq!(missing["message"], "要插入的文件不存在");
+    let (_, undone) = engine
+        .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(undone["pages"].as_array().unwrap().len(), 3);
+}
+
 /// 挪页（`page.move`）：`doc.changed` 带着新的先后，页面编号不变；位置没变不推送；挪不到页数之外；撤销回原来的先后。
 #[tokio::test]
 async fn pages_are_moved_and_moved_back() {

@@ -1,5 +1,11 @@
 import { ERROR_CODE, EVENT, METHOD, OBJ_LIST_MAX } from '@magpdf/protocol';
-import type { DocChanged, DocInfo, EditTransformParams } from '@magpdf/protocol';
+import type {
+  DocChanged,
+  DocInfo,
+  EditResult,
+  EditTransformParams,
+  PageInsertParams,
+} from '@magpdf/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { rectToRectMatrix, translationMatrix } from '../document/pageSpace';
 import { format, t } from '../i18n';
@@ -1110,6 +1116,32 @@ describe('EngineSession：删除页面', () => {
     editor.undo();
     await flush();
     expect(snapshot().pages.map((p) => p.width)).toEqual([300, 200, 300, 300]);
+  });
+
+  it('从文件插入：主进程弹对话框、让引擎插入，新页在页面列表里出现了才完成；取消什么也不做', async () => {
+    const picks: number[][] = [];
+    let cancel = false;
+    const { engine, session, snapshot } = await attached({
+      // 像主进程一样：用户选了文件就发 page.insert（模拟引擎不读文件，用空白页代替）
+      insertPagesFromFile: async (docId, baseVersion, at) => {
+        picks.push([docId, baseVersion, at]);
+        if (cancel) return null;
+        const params: PageInsertParams = {
+          docId,
+          baseVersion,
+          at,
+          source: { blank: { width: 100, height: 100 } },
+        };
+        return engine.transport.request<EditResult>(METHOD.PAGE_INSERT, params);
+      },
+    });
+    expect(await session.insertPagesFromFile!('engine-1', 4)).toBe(true);
+    expect(picks).toEqual([[1, 0, 4]]);
+    expect(snapshot().pages.map((p) => p.width)).toEqual([300, 200, 300, 300, 100]);
+    cancel = true;
+    expect(await session.insertPagesFromFile!('engine-1', 0)).toBe(false);
+    expect(picks.at(-1)).toEqual([1, 1, 0]);
+    expect(snapshot().pages).toHaveLength(5);
   });
 
   it('doc.changed 没带页面列表时自己问一遍', async () => {

@@ -6,6 +6,8 @@
 //! - 命令 `open_document_dialog`：主进程弹“打开”对话框，用户选了文件就交给引擎打开。界面拿不到任意路径。
 //! - 命令 `save_document_as`：主进程弹“另存为”对话框，让引擎存到用户选的地方。界面经 `engine_request` 发的
 //!   `doc.save` 只能存回打开的文件，带了路径就拒绝。
+//! - 命令 `insert_pages_dialog`：主进程弹“插入页面”对话框，让引擎把用户选的文件里的页插进来。界面经
+//!   `engine_request` 发的 `page.insert` 只能插空白页，带了文件就拒绝。
 //! - 命令 `acknowledge_close_request`、`confirm_exit`：用户要关窗时主进程先不关，发 Tauri 事件
 //!   [`CLOSE_REQUESTED_EVENT`] 让界面问要不要保存，界面同意了才关（[`on_window_event`]）。
 //! - 命令 `open_documents`：主进程知道的、已经开着的文档（启动时命令行给的，或者界面重新加载之前打开的）。
@@ -159,11 +161,20 @@ fn forwardable(name: &str) -> bool {
         || name == method::TILE_FETCH)
 }
 
-/// 界面发来的参数里不能带路径：`doc.save` 只能存回打开的文件，另存为走 [`save_document_as`]（对话框由主进程弹）。
+/// 界面发来的参数里不能带路径：`doc.save` 只能存回打开的文件，另存为走 [`save_document_as`]；`page.insert` 只能
+/// 插空白页，从文件插入走 [`insert_pages_dialog`]（对话框都由主进程弹）。
 fn check_params(name: &str, params: &Value) -> Result<(), RpcError> {
     if name == method::DOC_SAVE && params.get("path").is_some() {
         return Err(ErrorCode::InvalidArgument
             .error_with("界面不能指定保存的路径，另存为要走主进程的对话框"));
+    }
+    if name == method::PAGE_INSERT
+        && params
+            .get("source")
+            .is_some_and(|source| source.get("blank").is_none())
+    {
+        return Err(ErrorCode::InvalidArgument
+            .error_with("界面只能插入空白页，从文件插入要走主进程的对话框"));
     }
     Ok(())
 }
@@ -325,6 +336,45 @@ async fn save_document_as(
     let saved: DocSaveResult = serde_json::from_value(value)
         .map_err(|e| ErrorCode::Internal.error_with(format!("doc.save 的返回值看不懂：{e}")))?;
     Ok(Some(saved))
+}
+
+/// 弹“插入页面”对话框，用户选了 PDF 就让引擎把它的全部页插在文档的第 `at` 页，返回 `page.insert` 的应答
+///（`{version}`）；取消返回 `null`。对话框从这份文档所在的目录开始。
+#[tauri::command]
+async fn insert_pages_dialog(
+    window: WebviewWindow,
+    shell: State<'_, Shell>,
+    doc_id: u32,
+    base_version: u32,
+    at: u32,
+) -> Result<Option<Value>, RpcError> {
+    let mut dialog = rfd::AsyncFileDialog::new()
+        .set_title("插入页面")
+        .add_filter("PDF 文档", &["pdf"])
+        .set_parent(&window);
+    if let Some(dir) = shell
+        .docs()
+        .into_iter()
+        .find(|doc| doc.doc_id == doc_id && doc.draft != Some(true))
+        .and_then(|doc| Path::new(&doc.path).parent().map(Path::to_path_buf))
+    {
+        dialog = dialog.set_directory(dir);
+    }
+    let Some(file) = dialog.pick_file().await else {
+        return Ok(None);
+    };
+    let params = json!({
+        "docId": doc_id,
+        "baseVersion": base_version,
+        "at": at,
+        "source": { "file": { "path": file.path().to_string_lossy() } },
+    });
+    Ok(Some(
+        shell
+            .supervisor
+            .request(method::PAGE_INSERT, params)
+            .await?,
+    ))
 }
 
 /// 用户要关窗（点了关闭按钮、Alt+F4、文件 > 退出）：先不关，交给界面问要不要保存没保存的修改
@@ -762,6 +812,7 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
             engine_request,
             open_document_dialog,
             save_document_as,
+            insert_pages_dialog,
             template_list,
             store_template,
             create_document,
@@ -854,6 +905,17 @@ mod tests {
             .expect_err("界面不能指定路径");
         assert_eq!(error.code, ErrorCode::InvalidArgument.code());
         assert!(check_params("edit.delete", &json!({ "path": "x" })).is_ok());
+    }
+
+    #[test]
+    fn the_webview_may_insert_blank_pages_but_not_files() {
+        let blank = json!({ "docId": 1, "baseVersion": 0, "at": 0,
+                            "source": { "blank": { "width": 100, "height": 100 } } });
+        assert!(check_params("page.insert", &blank).is_ok());
+        let file = json!({ "docId": 1, "baseVersion": 0, "at": 0,
+                           "source": { "file": { "path": "C:\\x.pdf" } } });
+        let error = check_params("page.insert", &file).expect_err("界面不能指定文件");
+        assert_eq!(error.code, ErrorCode::InvalidArgument.code());
     }
 
     #[test]

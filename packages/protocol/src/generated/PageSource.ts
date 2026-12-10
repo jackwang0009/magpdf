@@ -3,4 +3,4 @@
 /**
  * 插入的页从哪里来。
  */
-export type PageSource = { "blank": { width: number, height: number, } };
+export type PageSource = { "blank": { width: number, height: number, } } | { "file": { path: string, pages?: Array<number>, } };

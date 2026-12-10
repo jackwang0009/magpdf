@@ -58,6 +58,7 @@ interface FakeHost extends EditorHost {
   readonly deleted: unknown[][];
   readonly moved: unknown[][];
   readonly inserted: unknown[][];
+  readonly insertedFiles: unknown[][];
 }
 
 function fakeHost(editable = true): FakeHost {
@@ -67,6 +68,7 @@ function fakeHost(editable = true): FakeHost {
   const deleted: unknown[][] = [];
   const moved: unknown[][] = [];
   const inserted: unknown[][] = [];
+  const insertedFiles: unknown[][] = [];
   return {
     thumbnails,
     recognized,
@@ -74,6 +76,7 @@ function fakeHost(editable = true): FakeHost {
     deleted,
     moved,
     inserted,
+    insertedFiles,
     openDocument: () => Promise.resolve(),
     tileProvider: () => undefined,
     documentEditor: () => (editable ? ({} as DocumentEditor) : undefined),
@@ -133,6 +136,24 @@ function fakeHost(editable = true): FakeHost {
         documentId,
         after.map((page, index) => ({ ...page, index })),
         (index) => (index < at ? index : index + 1),
+        (id) => id,
+      );
+      return Promise.resolve(true);
+    },
+    // 用户在对话框里选了一份两页的文件
+    insertPagesFromFile: (documentId, at) => {
+      insertedFiles.push([documentId, at]);
+      const state = editorStore.getState();
+      const after = [...state.documents[documentId]!.snapshot.pages];
+      after.splice(
+        at,
+        0,
+        ...[0, 1].map(() => ({ index: at, width: 500, height: 500, objects: [] })),
+      );
+      state.remapPages(
+        documentId,
+        after.map((page, index) => ({ ...page, index })),
+        (index) => (index < at ? index : index + 2),
         (id) => id,
       );
       return Promise.resolve(true);
@@ -412,6 +433,20 @@ describe('PagesPanel', () => {
     expect(doc().pageSelection).toEqual([2]);
   });
 
+  it('右键「从文件插入页面…」插在右键的页后面，插完选中插进来的第一页', async () => {
+    const host = fakeHost();
+    await render(host);
+    openMenuOn(1);
+    await act(async () => {
+      menuItem(t.pages.insertFile).dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(host.insertedFiles).toEqual([[ID, 2]]);
+    expect(rows()).toHaveLength(6);
+    expect(doc().pageSelection).toEqual([2]);
+    expect(doc().currentPage).toBe(2);
+  });
+
   it('拖动缩略图挪页：放在一页的上半边是它上面，下半边是它下面；放回原处什么也不做', async () => {
     // 每页高度不一样，好认出是哪一页
     const snapshot = doc().snapshot;
@@ -477,6 +512,7 @@ describe('PagesPanel', () => {
       t.pages.rotateLeft,
       t.pages.insertBefore,
       t.pages.insertAfter,
+      t.pages.insertFile,
       t.pages.deletePage,
       t.pages.recognize,
     ]) {

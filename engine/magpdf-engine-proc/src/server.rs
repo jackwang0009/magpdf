@@ -806,11 +806,15 @@ async fn handle_request(
         }
         method::PAGE_INSERT => {
             let p: messages::PageInsertParams = decode(params)?;
+            let at = p.at as usize;
             let op = match p.source {
-                messages::PageSource::Blank { width, height } => EditOp::InsertBlankPage {
-                    at: p.at as usize,
-                    width,
-                    height,
+                messages::PageSource::Blank { width, height } => {
+                    EditOp::InsertBlankPage { at, width, height }
+                }
+                messages::PageSource::File { path, pages } => EditOp::InsertFilePages {
+                    at,
+                    path: PathBuf::from(path),
+                    pages: pages.map(|pages| pages.into_iter().map(|p| p as usize).collect()),
                 },
             };
             apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
@@ -1486,6 +1490,20 @@ fn map_engine_error(e: EngineError) -> RpcError {
     if let EngineError::Edit(EditError::Component(problem)) = &e {
         return comp_invalid(problem);
     }
+    if let EngineError::Edit(EditError::Source(source)) = &e {
+        // 和 doc.open 用一样的错误码；给用户看的说法放在 message 里，原始的错误放在 detail 里
+        let code = open_error_code(source, false);
+        let message = match code {
+            ErrorCode::FileNotFound => "要插入的文件不存在",
+            ErrorCode::PasswordRequired => "要插入的文件要密码才能打开，插不了",
+            ErrorCode::FileDamaged => "要插入的文件坏了，打不开",
+            ErrorCode::Unsupported => "要插入的文件用了不认识的加密方式",
+            _ => "要插入的文件打不开",
+        };
+        let mut error = RpcError::new(code, message);
+        error.data = code.error_with(source.to_string()).data;
+        return error;
+    }
     // 原因是写给用户看的（界面直接显示 message）：放在 message 里，不放 data.detail
     if let EngineError::Edit(
         edit @ (EditError::Text(_) | EditError::ReorderAcrossStreams { .. } | EditError::Pages(_)),
@@ -1540,6 +1558,7 @@ fn edit_error_code(error: &EditError) -> ErrorCode {
         EditError::Component(_) => ErrorCode::CompInvalid,
         EditError::Text(_) => ErrorCode::TextNotEditable,
         EditError::OcrLayer(_) | EditError::Pages(_) => ErrorCode::InvalidArgument,
+        EditError::Source(source) => open_error_code(source, false),
         EditError::Pdfium(_) | EditError::NoFill => ErrorCode::Internal,
     }
 }

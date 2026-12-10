@@ -62,7 +62,8 @@ export function selectedPages(doc: DocumentState): readonly number[] {
 /**
  * 页面面板（《交互设计》5.4）：每页一张缩略图，虚拟列表只画眼前的几行。点一页翻到那一页；
  * Ctrl 点加选、减选，Shift 点选一段；上下键换页，Shift 加上下键选一段，Ctrl+A 全选。
- * 拖动缩略图调整页面的先后（Alt 加上下键把选中的页往上、往下挪一页）。右键可以在前面、后面插入空白页。
+ * 拖动缩略图调整页面的先后（Alt 加上下键把选中的页往上、往下挪一页）。右键可以在前面、后面插入空白页，或者从别的
+ * 文件插入页面（插在后面）。
  * 缩略图上标扫描页和只能叠加内容的页（方案 8.6）。右键菜单：旋转（顺、逆时针 90°，180°）、删除页面（Delete 键也行，
  * 不能删掉全部页面）、重新识别文字。
  */
@@ -89,6 +90,7 @@ export function PagesPanel() {
   const canDelete = editable && Boolean(host?.deletePages);
   const canMove = editable && Boolean(host?.movePages);
   const canInsert = editable && Boolean(host?.insertBlankPage);
+  const canInsertFile = editable && Boolean(host?.insertPagesFromFile);
   /** 拖着的几页（页序号，从小到大）；没在拖时为 null */
   const [dragging, setDragging] = useState<readonly number[] | null>(null);
   /** 放下去的缝：0 是第一页上面，`count` 是最后一页下面 */
@@ -248,6 +250,17 @@ export function PagesPanel() {
     const size = pages[like];
     if (!documentId || !host?.insertBlankPage || !size) return;
     void host.insertBlankPage(documentId, at, size.width, size.height).then((inserted) => {
+      if (!inserted || !editorStore.getState().documents[documentId]) return;
+      anchor.current = at;
+      editorStore.getState().setPageSelection(documentId, [at]);
+      if (editorStore.getState().activeDocumentId === documentId) goTo(at);
+    });
+  };
+
+  /** 主进程弹对话框选一份 PDF，插在第 `at` 页；插完选中插进来的第一页、翻过去。 */
+  const insertFile = (at: number) => {
+    if (!documentId || !host?.insertPagesFromFile) return;
+    void host.insertPagesFromFile(documentId, at).then((inserted) => {
       if (!inserted || !editorStore.getState().documents[documentId]) return;
       anchor.current = at;
       editorStore.getState().setPageSelection(documentId, [at]);
@@ -447,6 +460,11 @@ export function PagesPanel() {
               const last = shownMenu.pages.at(-1)!;
               insertBlank(last + 1, last);
             }}
+          />
+          <ContextMenuItem
+            label={t.pages.insertFile}
+            disabled={!canInsertFile}
+            onSelect={() => insertFile(shownMenu.pages.at(-1)! + 1)}
           />
           <ContextMenuItem
             icon="trash"

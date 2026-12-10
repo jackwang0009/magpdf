@@ -74,6 +74,11 @@ export interface EditorHost {
    * 修改。返回的 Promise 在页面列表里有了这一页时得到 true；失败时得到 false，不会拒绝。
    */
   insertBlankPage?(documentId: string, at: number, width: number, height: number): Promise<boolean>;
+  /**
+   * 从文件插入页面：主进程弹对话框选一份 PDF，它的全部页插在第 `at` 页（`page.insert`）。是一步可以撤销的修改。
+   * 返回的 Promise 在页面列表里有了这些页时得到 true；用户取消、失败时得到 false，不会拒绝。
+   */
+  insertPagesFromFile?(documentId: string, at: number): Promise<boolean>;
   /** 用户要关掉整个程序（点了窗口的关闭按钮、Alt+F4）。外壳问过要不要保存再调 {@link exit}。返回取消订阅的函数。 */
   onExitRequest?(listener: () => void): () => void;
   /** 关掉程序（外壳已经问过要不要保存）。 */

@@ -10,6 +10,7 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::ocr::OcrBitmap;
@@ -139,6 +140,12 @@ pub enum EditOp {
         at: usize,
         width: f32,
         height: f32,
+    },
+    /// 把别的 PDF 里的页插在第 `at` 页（见 `Session::insert_document_pages`）。`pages` 省略时是全部。
+    InsertFilePages {
+        at: usize,
+        path: PathBuf,
+        pages: Option<Vec<usize>>,
     },
     /// 把这几页挪到第 `to` 位（见 `Session::move_pages`）。
     MovePages {
@@ -1493,6 +1500,11 @@ impl PdfiumState {
             }
             EditOp::InsertBlankPage { at, width, height } => {
                 session.insert_blank_page(at, width, height)?
+            }
+            EditOp::InsertFilePages { at, path, pages } => {
+                let bytes = std::fs::read(&path)
+                    .map_err(|e| EditError::Source(pdfium_sys::Error::Io(e)))?;
+                session.insert_document_pages(at, Arc::new(bytes), pages.as_deref())?
             }
             EditOp::MovePages { page_ids, to } => {
                 let pages = live_pages(session, doc_id, &page_ids)?;

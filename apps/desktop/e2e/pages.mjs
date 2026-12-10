@@ -4,7 +4,8 @@
  * 右键「顺时针旋转 90°」：选中的两页显示宽高对调，缩略图和画布跟着变；Ctrl+Z 转回来。
  * 右键「删除页面」删掉第 2 页：面板剩两页，画布跟着排；Ctrl+S 增量保存，文件末尾追加的页树只有两页；
  * Ctrl+Z 放回来。把第 2 页的缩略图拖到第 1 页上半边：第 2 页挪到最前；Alt+↓ 挪回去；Ctrl+Z 又回到拖过之后。
- * 右键「在后面插入空白页」：多一页一样大的白页，选中、翻过去；Ctrl+Z 拿掉。
+ * 右键「在后面插入空白页」：多一页一样大的白页，选中、翻过去；Ctrl+Z 拿掉。「从文件插入页面…」能点（系统的对话框
+ * 不点）；界面直接发带文件的 `page.insert` 被主进程拒绝。
  * 样本先复制到临时目录，不改动样本本身。
  *
  * 用 struct-page-rotate.pdf（三页，横的 300×200 pt，/Rotate 90、180、270：显示出来竖、横、竖）。
@@ -278,6 +279,11 @@ try {
   });
   await sleep(100);
   await rows.nth(0).click({ button: 'right' });
+  // 桌面版能从文件插入（对话框是系统的，这里不点）
+  assert.ok(
+    await page.locator('.mg-page-context-menu button', { hasText: '从文件插入页面' }).isEnabled(),
+    '「从文件插入页面…」能点',
+  );
   await page.locator('.mg-page-context-menu button', { hasText: '在后面插入空白页' }).click();
   await editSettled(page, 8, '插入空白页');
   const withBlank = await waitFor(
@@ -308,6 +314,22 @@ try {
   await page.keyboard.press('Control+z');
   await editSettled(page, 9, '撤销插入');
   await waitFor('撤销之后三页', async () => (await pagesState(page)).sizes.length === 3, 5_000);
+
+  // 界面直接发带文件的 page.insert：主进程拒绝（路径只能由它给）
+  const refused = await page.evaluate(() =>
+    window.__magpdfTransport
+      .request('page.insert', {
+        docId: 1,
+        baseVersion: 0,
+        at: 0,
+        source: { file: { path: 'C:\\Windows\\win.ini' } },
+      })
+      .then(
+        () => null,
+        (error) => error?.code ?? String(error),
+      ),
+  );
+  assert.equal(refused, 3005, '界面不能指定要插入的文件');
 
   console.log(
     JSON.stringify({
