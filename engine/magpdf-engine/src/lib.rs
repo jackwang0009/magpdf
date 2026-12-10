@@ -5,6 +5,7 @@
 mod checkbox;
 pub mod component;
 mod date_component;
+mod deleted_refs;
 pub mod edit;
 pub mod image_component;
 pub mod ocr_layer;

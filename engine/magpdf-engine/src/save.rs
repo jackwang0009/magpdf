@@ -24,7 +24,7 @@
 //!    原文件不受影响。
 //!
 //! 删过页（页面的先后改过，见 [`crate::edit::Session::pages`]）时，两种保存都先把 PDFium 存出的那一份按页序
-//! 重写页树（[`apply_page_order`]），再照上面的做。
+//! 重写页树（[`apply_page_order`]），去掉删掉的页留下的引用（[`crate::deleted_refs`]），再照上面的做。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
@@ -37,6 +37,8 @@ use magpdf_content::pdf::pages::walk_pages;
 use magpdf_content::pdf::writer::IncrementalWriter;
 use magpdf_content::rewrite::{reachable_objects, save_reachable};
 use pdfium_sys::{Document, Library, SaveFlags};
+
+use crate::deleted_refs::{Overrides, prune};
 
 /// 存出来的文件。
 #[derive(Debug)]
@@ -191,8 +193,9 @@ const INHERITED: [&[u8]; 4] = [b"Resources", b"MediaBox", b"CropBox", b"Rotate"]
 /// 页面自己的字典（引用照旧是引用，不展开），换了上层节点也不变样。改过的对象作为一节增量更新追加在 `written`
 /// 后面，之后照常完整重写或增量保存：中间节点和删掉的页没有引用了，完整重写时去掉，增量保存时留在原来的位置。
 ///
-/// 删掉的页在别处还有引用（书签、链接的目标、表单域的控件）时原样留着，原型不清理。页面没有对象号（页字典直接
-/// 写在 `/Kids` 里）、同一个页对象在页树里出现几次的文件写不了。
+/// 删掉的页在别处留下的引用（书签、命名目标、链接、表单域的控件、打开时的动作）一并去掉
+/// （[`crate::deleted_refs`]）。页面没有对象号（页字典直接写在 `/Kids` 里）、同一个页对象在页树里出现几次的文件
+/// 写不了。
 pub fn apply_page_order(
     written: &Arc<Vec<u8>>,
     order: &[usize],
@@ -213,7 +216,7 @@ pub fn apply_page_order(
         .and_then(|object| object.as_dict().cloned())
         .ok_or_else(|| broken("页树的根读不了"))?;
     let pages = walk_pages(&doc);
-    let mut writer = IncrementalWriter::new(&doc);
+    let mut edits = Overrides::new(&doc);
     let mut kids = Vec::with_capacity(order.len());
     let mut seen = BTreeSet::new();
     for &index in order {
@@ -232,9 +235,7 @@ pub fn apply_page_order(
             }
         }
         dict.set(b"Parent", root_ref.clone());
-        writer
-            .replace(page.number, PdfObject::Dict(dict))
-            .map_err(|e| broken(&e.to_string()))?;
+        edits.set(page.number, PdfObject::Dict(dict));
         kids.push(PdfObject::Ref(page.number, doc.generation(page.number)));
     }
     root.set(b"Kids", PdfObject::Array(kids));
@@ -243,9 +244,23 @@ pub fn apply_page_order(
         PdfObject::Int(i64::try_from(order.len()).unwrap_or(i64::MAX)),
     );
     root.remove(b"Parent");
-    writer
-        .replace(root_number, PdfObject::Dict(root))
-        .map_err(|e| broken(&e.to_string()))?;
+    edits.set(root_number, PdfObject::Dict(root));
+    let gone: BTreeSet<u32> = pages
+        .iter()
+        .flatten()
+        .map(|page| page.number)
+        .filter(|number| *number != 0 && !seen.contains(number))
+        .collect();
+    if let Some((catalog, _)) = doc.trailer_dict().get(b"Root").and_then(PdfObject::as_ref) {
+        let kept: Vec<u32> = seen.iter().copied().collect();
+        prune(&mut edits, catalog, &kept, &gone);
+    }
+    let mut writer = IncrementalWriter::new(&doc);
+    for (number, object) in edits.into_changed() {
+        writer
+            .replace(number, object)
+            .map_err(|e| broken(&e.to_string()))?;
+    }
     let bytes = writer.finish().map_err(|e| broken(&e.to_string()))?;
     Ok(Arc::new(bytes))
 }
@@ -768,6 +783,198 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// 用对象的字典体（依次是 1、2、3… 号对象，1 号是根对象）拼出一份 PDF。
+    fn pdf_from(objects: &[&[u8]]) -> Vec<u8> {
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+        );
+        for offset in offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    /// 删掉的页留下的引用（方案 4.2）：删掉第 2 页再存，指向它的书签（下面还有书签的留着、去掉目标）、命名目标、
+    /// 链接、表单控件（控件都在那一页上的域也去掉）、打开时的动作都去掉，别的不动；完整重写时那一页也不在文件里了。
+    #[test]
+    fn references_to_deleted_pages_are_pruned_when_saving() {
+        let _guard = crate::pdfium_lock::lock();
+        let lib = Library::init().expect("PDFium");
+        let objects: [&[u8]; 19] = [
+            b"<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R /Dests 18 0 R /Names << /Dests 19 0 R >> \
+              /AcroForm << /Fields [14 0 R 15 0 R 16 0 R] /CO [15 0 R 14 0 R] >> /OpenAction [4 0 R /Fit] >>",
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Annots [12 0 R 13 0 R 14 0 R] >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 222 111] /Annots [15 0 R 17 0 R] >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] >>",
+            b"<< /Type /Outlines /First 7 0 R /Last 10 0 R /Count 5 >>",
+            b"<< /Title (A) /Parent 6 0 R /Next 8 0 R /Dest [3 0 R /Fit] >>",
+            b"<< /Title (B) /Parent 6 0 R /Prev 7 0 R /Next 9 0 R /Dest [4 0 R /Fit] \
+              /First 11 0 R /Last 11 0 R /Count 1 >>",
+            b"<< /Title (Named) /Parent 6 0 R /Prev 8 0 R /Next 10 0 R /Dest /bdest >>",
+            b"<< /Title (GoTo) /Parent 6 0 R /Prev 9 0 R /A << /S /GoTo /D [4 0 R /XYZ 0 0 0] >> >>",
+            b"<< /Title (C) /Parent 8 0 R /Dest [5 0 R /Fit] >>",
+            b"<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /Dest [4 0 R /Fit] >>",
+            b"<< /Type /Annot /Subtype /Link /Rect [10 0 20 10] /A << /S /GoTo /D (cdest) >> >>",
+            b"<< /FT /Tx /T (a) /Type /Annot /Subtype /Widget /Rect [20 0 60 10] /P 3 0 R >>",
+            b"<< /FT /Tx /T (b) /Type /Annot /Subtype /Widget /Rect [20 0 60 10] /P 4 0 R >>",
+            b"<< /FT /Tx /T (g) /Kids [17 0 R] >>",
+            b"<< /Parent 16 0 R /Type /Annot /Subtype /Widget /Rect [0 20 40 30] /P 4 0 R >>",
+            b"<< /adest [3 0 R /Fit] /bdest [4 0 R /Fit] >>",
+            b"<< /Names [(cdest) [5 0 R /Fit] (zdest) [4 0 R /Fit]] /Limits [(cdest) (zdest)] >>",
+        ];
+        let base = pdf_from(&objects);
+        let doc = Document::load_bytes(&lib, base.clone(), None).unwrap();
+        let mut session = Session::from_document(&lib, doc);
+        session.delete_pages(&[1]).unwrap();
+
+        let check = |bytes: &Arc<Vec<u8>>, what: &str| {
+            let reopened = Document::load_shared(&lib, Arc::clone(bytes), None).unwrap();
+            assert_eq!(reopened.page_count(), 2, "{what}");
+            let doc = PdfDocument::load_shared(Arc::clone(bytes)).unwrap();
+            let get = |value: Option<&PdfObject>| doc.resolve(value);
+            let dict = |value: Option<&PdfObject>| get(value).and_then(|v| v.as_dict().cloned());
+            let root = doc.root().unwrap();
+            assert!(root.get(b"OpenAction").is_none(), "{what}：打开时的动作");
+
+            // 书签：A、B 留着（B 下面还有 C，去掉了 B 自己的目标），Named、GoTo 去掉
+            let outlines = dict(root.get(b"Outlines")).unwrap();
+            let title = |item: &PdfDict| {
+                item.get(b"Title")
+                    .and_then(PdfObject::as_str)
+                    .unwrap()
+                    .to_vec()
+            };
+            let a = dict(outlines.get(b"First")).unwrap();
+            let b = dict(a.get(b"Next")).unwrap();
+            assert_eq!(
+                (title(&a), title(&b)),
+                (b"A".to_vec(), b"B".to_vec()),
+                "{what}"
+            );
+            assert!(
+                b.get(b"Next").is_none() && b.get(b"Dest").is_none(),
+                "{what}：{b:?}"
+            );
+            assert_eq!(get(outlines.get(b"Last")), get(a.get(b"Next")), "{what}");
+            assert_eq!(get(b.get(b"Prev")), get(outlines.get(b"First")), "{what}");
+            assert_eq!(
+                title(&dict(b.get(b"First")).unwrap()),
+                b"C".to_vec(),
+                "{what}"
+            );
+            assert_eq!(b.get(b"Count"), Some(&PdfObject::Int(1)), "{what}");
+            assert_eq!(
+                outlines.get(b"Count"),
+                Some(&PdfObject::Int(3)),
+                "{what}：A、B、C"
+            );
+
+            // 命名目标
+            let dests = dict(root.get(b"Dests")).unwrap();
+            assert!(
+                dests.get(b"adest").is_some() && dests.get(b"bdest").is_none(),
+                "{what}"
+            );
+            let tree = dict(dict(root.get(b"Names")).unwrap().get(b"Dests")).unwrap();
+            let names = get(tree.get(b"Names")).unwrap();
+            assert_eq!(names.as_array().unwrap().len(), 2, "{what}：只剩 cdest");
+            assert_eq!(
+                tree.get(b"Limits"),
+                Some(&PdfObject::Array(vec![
+                    PdfObject::Str(b"cdest".to_vec()),
+                    PdfObject::Str(b"cdest".to_vec())
+                ])),
+                "{what}"
+            );
+
+            // 第 1 页：指向删掉的页的链接去掉，指向第 3 页的（经命名目标）和表单控件留着
+            let pages = walk_pages(&doc);
+            let first = &pages[0].as_ref().unwrap().dict;
+            let annots = get(first.get(b"Annots")).unwrap();
+            let subtypes: Vec<Vec<u8>> = annots
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| {
+                    dict(Some(a))
+                        .unwrap()
+                        .get(b"Subtype")
+                        .unwrap()
+                        .as_name()
+                        .unwrap()
+                        .to_vec()
+                })
+                .collect();
+            assert_eq!(subtypes, [b"Link".to_vec(), b"Widget".to_vec()], "{what}");
+
+            // 表单：只剩第 1 页上的 a；计算顺序跟着改
+            let form = dict(root.get(b"AcroForm")).unwrap();
+            let fields = get(form.get(b"Fields")).unwrap();
+            let fields = fields.as_array().unwrap();
+            assert_eq!(fields.len(), 1, "{what}：{fields:?}");
+            assert_eq!(
+                dict(fields.first()).unwrap().get(b"T"),
+                Some(&PdfObject::Str(b"a".to_vec())),
+                "{what}"
+            );
+            assert_eq!(
+                get(form.get(b"CO")),
+                Some(PdfObject::Array(fields.to_vec())),
+                "{what}"
+            );
+            doc
+        };
+
+        let full = session.save_full().unwrap();
+        let parsed = check(&full.bytes, "完整重写");
+        // 没有引用了，删掉的那一页（222×111）不在文件里
+        let leftover = parsed.live_entries().into_iter().any(|(number, _, _)| {
+            parsed
+                .object(number)
+                .and_then(|o| o.as_dict().cloned())
+                .and_then(|d| d.get(b"MediaBox").cloned())
+                .is_some_and(|m| {
+                    m.as_array()
+                        .and_then(|a| a.get(2))
+                        .and_then(PdfObject::as_f64)
+                        == Some(222.0)
+                })
+        });
+        assert!(!leftover, "完整重写不留删掉的页");
+
+        let incremental = session.save_incremental().unwrap();
+        assert!(incremental.bytes.starts_with(&base));
+        check(&incremental.bytes, "增量保存");
+
+        // 撤销删除再存：书签、表单都回来了
+        session.mark_saved(&incremental);
+        session.undo().unwrap();
+        let restored = session.save_incremental().unwrap();
+        let doc = PdfDocument::load_shared(Arc::clone(&restored.bytes)).unwrap();
+        let root = doc.root().unwrap();
+        assert!(root.get(b"OpenAction").is_some());
+        let form = doc.resolve(root.get(b"AcroForm")).unwrap();
+        let fields = doc.resolve(form.as_dict().unwrap().get(b"Fields")).unwrap();
+        assert_eq!(fields.as_array().unwrap().len(), 3, "撤销之后表单域都在");
     }
 
     /// 挪过页再存：页面按新的先后，画面不变；增量保存也一样。
