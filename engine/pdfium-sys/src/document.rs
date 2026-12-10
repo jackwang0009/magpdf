@@ -229,6 +229,31 @@ impl<'lib> Document<'lib> {
         Ok(DetachedObject::adopt(unsafe { PageObject::from_raw(form) }))
     }
 
+    /// 把 `source` 的第 `index` 页做成这份文档里的一个 Form XObject（`FPDF_NewXObjectFromPage`）：内容流和资源
+    /// 复制过来，只存一份，[`PageXObject::new_form`] 可以引用它很多次。它的 `/Matrix` 是 PDFium 的页面矩阵，
+    /// 不加变换放在 `width` × `height`（转过、裁过之后的显示尺寸）的新页上，和原来的页显示得一样；页面上
+    /// 的注释不带过来。`source` 上改过的页要先生成内容流。
+    pub fn xobject_from_page(
+        &self,
+        source: &Document<'_>,
+        index: usize,
+    ) -> Result<PageXObject<'_>> {
+        let count = source.page_count();
+        let page = c_int::try_from(index)
+            .ok()
+            .filter(|_| index < count)
+            .ok_or(Error::PageIndex { index, count })?;
+        // SAFETY: 两份文档的句柄都有效，页号已检查。
+        let handle = unsafe { raw::FPDF_NewXObjectFromPage(self.handle, source.handle, page) };
+        if handle.is_null() {
+            return Err(Error::PageObject);
+        }
+        Ok(PageXObject {
+            handle,
+            _doc: PhantomData,
+        })
+    }
+
     /// 插入一张空白页，尺寸单位是点。`index` 可以等于当前页数，表示追加。
     /// 一直开着的页面跟着往后挪，仍然对得上各自的页序号。
     pub fn add_blank_page(&self, index: usize, width: f32, height: f32) -> Result<Page<'_>> {
@@ -485,6 +510,33 @@ impl<'lib> Document<'lib> {
         let bytes = self.save_to_vec(flags)?;
         std::fs::write(path, bytes)?;
         Ok(())
+    }
+}
+
+/// 一页做成的 Form XObject（[`Document::xobject_from_page`]），归那份文档所有，要在文档关闭之前丢掉。
+#[derive(Debug)]
+pub struct PageXObject<'doc> {
+    handle: raw::FPDF_XOBJECT,
+    _doc: PhantomData<&'doc Document<'doc>>,
+}
+
+impl PageXObject<'_> {
+    /// 引用它的一个新 Form 对象，还没插进页面。
+    pub fn new_form(&self) -> Result<DetachedObject> {
+        // SAFETY: handle 有效；返回的表单对象是独立的新对象。
+        let form = unsafe { raw::FPDF_NewFormObjectFromXObject(self.handle) };
+        if form.is_null() {
+            return Err(Error::PageObject);
+        }
+        // SAFETY: form 是尚未插入任何页面的新对象，所有权交给 DetachedObject。
+        Ok(DetachedObject::adopt(unsafe { PageObject::from_raw(form) }))
+    }
+}
+
+impl Drop for PageXObject<'_> {
+    fn drop(&mut self) {
+        // SAFETY: handle 有效且只关闭一次；已经放进页面的表单对象不受影响。
+        unsafe { raw::FPDF_CloseXObject(self.handle) };
     }
 }
 

@@ -15,6 +15,7 @@ import {
 import type { ParamAdvice, ParamProblem, ParamValue } from './componentParams';
 import { formatDate } from './dates';
 import { displayAwbNo, isoSizeType, parseAwbNo, parseBl, parseContainerNo } from './freight';
+import { fillTemplate } from './template';
 import type { PageObject } from './types';
 
 /**
@@ -30,7 +31,8 @@ export type PlaceableComponent =
   | 'container'
   | 'blno'
   | 'awb'
-  | 'amountwords';
+  | 'amountwords'
+  | 'serial';
 
 export const PLACEABLE_COMPONENTS: readonly PlaceableComponent[] = [
   'text',
@@ -43,6 +45,7 @@ export const PLACEABLE_COMPONENTS: readonly PlaceableComponent[] = [
   'blno',
   'awb',
   'amountwords',
+  'serial',
 ];
 
 /** 货代编号组件：一到三行文字，下面可以带条码（引擎生成矢量 Form）。 */
@@ -144,6 +147,7 @@ export const COMPONENT_DEFAULTS: Readonly<
   blno: definedDefaults('blno'),
   awb: definedDefaults('awb'),
   amountwords: definedDefaults('amountwords'),
+  serial: definedDefaults('serial'),
 };
 
 export function componentDefaults(kind: PlaceableComponent): ComponentValues {
@@ -177,6 +181,16 @@ function extraValue(kind: PlaceableComponent, values: ComponentValues, key: stri
   if (given !== undefined) return given;
   const param = componentDef(kind)?.params.find((entry) => entry.key === `extra.${key}`);
   return (param && paramDefault(param)) ?? '';
+}
+
+/**
+ * 序号编辑时显示的文字，和引擎一样：占位符换成预览序号（按补零位数写）和总数（《组件参数定义》4.5）。
+ */
+export function serialText(values: ComponentValues): string {
+  const number = (key: string) =>
+    Math.max(0, Math.trunc(Number(extraValue('serial', values, key))));
+  const n = String(number('preview')).padStart(number('pad'), '0');
+  return fillTemplate(values.content, n, String(number('total'))) ?? values.content;
 }
 
 /** 货代编号组件上写的几行文字，和引擎生成的一样（编号规整成大写、去掉多余的空格）。 */
@@ -231,6 +245,7 @@ function displayContent(kind: PlaceableComponent, values: ComponentValues): stri
     return found ? displayAwbNo(found, 'dashSpace') : values.content;
   }
   if (kind === 'blno') return parseBl(values.content) ?? values.content;
+  if (kind === 'serial') return serialText(values);
   return values.content;
 }
 

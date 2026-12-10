@@ -3526,3 +3526,158 @@ async fn the_engine_exits_when_the_host_goes_away() {
     };
     assert!(status.success(), "{status}");
 }
+
+/// 按序号批量生成（《接口协议》6.12）：`batch.check` 给出预览和问题；`batch.prepare` 再查一遍，通过了把文档
+/// 现在的样子（没保存的修改也在内）写出来；任务进程（`--job`）从标准输入读任务，按行报进度，结果是新文件。
+#[tokio::test]
+async fn serial_batch_is_checked_prepared_and_generated_by_a_job_process() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let dir = std::env::temp_dir().join(format!("magpdf-batch-{}", engine.session));
+    std::fs::create_dir(&dir).unwrap();
+    let blank = dir.join("标签.pdf");
+    engine
+        .call(
+            method::DOC_CREATE_BLANK,
+            json!({ "path": blank, "width": 283.0, "height": 425.0 }),
+        )
+        .await;
+    let opened = engine
+        .call(method::DOC_OPEN, json!({ "path": blank }))
+        .await;
+    let doc_id = opened["docId"].as_u64().unwrap();
+    for (version, (kind, params, at)) in [
+        (
+            "serial",
+            json!({ "content": "C/NO. {n}/{N}", "extra": { "pad": 3, "total": 12 } }),
+            [20, 400],
+        ),
+        ("code128", json!({ "content": "BOX{n}" }), [20, 300]),
+        ("text", json!({ "content": "FIXED" }), [20, 200]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        engine
+            .edit(
+                method::COMP_PLACE,
+                json!({
+                    "docId": doc_id, "baseVersion": version, "pageId": 0, "type": kind,
+                    "params": params, "at": at,
+                }),
+            )
+            .await;
+    }
+
+    // 没给总数时按序号组件的参数
+    let checked = engine
+        .call(method::BATCH_CHECK, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(
+        (&checked["total"], &checked["start"], &checked["step"]),
+        (&json!(12), &json!(1), &json!(1))
+    );
+    assert_eq!(checked["columns"], json!(["序号", "Code 128"]));
+    assert_eq!(
+        checked["preview"][3],
+        json!({ "n": 12, "values": ["C/NO. 012/12", "BOX012"] })
+    );
+    assert_eq!(checked["problemCount"], 0);
+
+    let source = dir.join("source.pdf");
+    let error = engine
+        .call_err(
+            method::BATCH_PREPARE,
+            json!({ "docId": doc_id, "path": source, "total": 0, "start": 1, "step": 1 }),
+        )
+        .await;
+    assert_eq!(error["code"], ErrorCode::InvalidArgument.code());
+    assert!(!source.exists());
+    let prepared = engine
+        .call(
+            method::BATCH_PREPARE,
+            json!({ "docId": doc_id, "path": source, "total": 4, "start": 7, "step": 2 }),
+        )
+        .await;
+    assert_eq!(prepared["pages"], 1);
+
+    let output = dir.join("结果.pdf");
+    let mut job = Command::new(env!("CARGO_BIN_EXE_magpdf-engine"))
+        .arg("--job")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let spec = json!({
+        "kind": "batchSerial", "source": source, "output": output,
+        "total": 4, "start": 7, "step": 2,
+    });
+    writeln!(job.stdin.take().unwrap(), "{spec}").unwrap();
+    let lines: Vec<Value> = BufReader::new(job.stdout.take().unwrap())
+        .lines()
+        .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+        .collect();
+    assert!(job.wait().unwrap().success());
+    assert_eq!(lines.len(), 5, "{lines:?}");
+    assert_eq!(lines[0], json!({ "progress": { "done": 1, "total": 4 } }));
+    assert_eq!(lines[4], json!({ "done": { "pages": 4 } }));
+
+    let result = engine
+        .call(method::DOC_OPEN, json!({ "path": output }))
+        .await;
+    assert_eq!(result["pageCount"], 4);
+    let result_id = result["docId"].as_u64().unwrap();
+    let mut serials = Vec::new();
+    for page in 0..4u64 {
+        let listed = engine
+            .call(
+                method::OBJ_LIST,
+                json!({ "docId": result_id, "pageId": page }),
+            )
+            .await;
+        let comps: Vec<&Value> = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|object| object["comp"].is_object())
+            .collect();
+        assert_eq!(comps.len(), 2, "{listed}");
+        serials.push(comps[0]["comp"]["params"]["extra"]["preview"].clone());
+        assert_eq!(
+            comps[1]["comp"]["params"]["content"],
+            format!("BOX{:03}", 7 + 2 * page)
+        );
+    }
+    assert_eq!(serials, [json!(7.0), json!(9.0), json!(11.0), json!(13.0)]);
+
+    // 模板读不到：失败，说明写在最后一行
+    let mut job = Command::new(env!("CARGO_BIN_EXE_magpdf-engine"))
+        .arg("--job")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let missing = json!({
+        "kind": "batchSerial", "source": dir.join("没有.pdf"), "output": dir.join("x.pdf"),
+        "total": 1, "start": 1, "step": 1,
+    });
+    writeln!(job.stdin.take().unwrap(), "{missing}").unwrap();
+    let mut last = String::new();
+    BufReader::new(job.stdout.take().unwrap())
+        .read_line(&mut last)
+        .unwrap();
+    assert!(!job.wait().unwrap().success());
+    let last: Value = serde_json::from_str(&last).unwrap();
+    assert!(
+        last["failed"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("读不到模板"),
+        "{last}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

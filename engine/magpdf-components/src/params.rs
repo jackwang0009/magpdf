@@ -15,6 +15,7 @@ use serde::Serialize;
 
 use crate::amount_words::{self, FigureError};
 use crate::freight::{self, AwbNo, ContainerNo};
+use crate::template::{self, TemplateError};
 
 /// 参数类型（《组件参数定义》2.2，原型用到的几种）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -95,6 +96,8 @@ pub enum NumberFormat {
     BlNo,
     /// 大写数量与金额的数值：按 `extra.mode` 是数量（正整数）还是金额（最多两位小数，日元没有小数）。
     AmountWords,
+    /// 序号的格式：要有 `{n}`。
+    SerialFormat,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -175,6 +178,9 @@ pub struct ParamDef {
     /// `min` 本身不行，要大于它。
     #[serde(skip_serializing_if = "is_false")]
     pub exclusive_min: bool,
+    /// 数值要是整数。
+    #[serde(skip_serializing_if = "is_false")]
+    pub integer: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_of: Option<Fraction>,
     /// 最多几个字（按 Unicode 字符数）。
@@ -187,6 +193,9 @@ pub struct ParamDef {
     pub controls: Option<Controls>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub charset: Option<Charset>,
+    /// 可以写占位符 `{n}`、`{N}`（[`crate::template`]，《组件参数定义》2.3），界面上输入框旁边有插入按钮。
+    #[serde(skip_serializing_if = "is_false")]
+    pub template: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub format: Option<NumberFormat>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
@@ -261,11 +270,13 @@ const BASE: ParamDef = ParamDef {
     min: None,
     max: None,
     exclusive_min: false,
+    integer: false,
     max_of: None,
     max_chars: None,
     max_bytes: None,
     controls: None,
     charset: None,
+    template: false,
     format: None,
     options: &[],
     presets: &[],
@@ -372,6 +383,7 @@ pub const TEXT: ComponentDef = ComponentDef {
             default: Some(DefaultValue::Text("Text")),
             required: true,
             max_chars: Some(100),
+            template: true,
             ..BASE
         },
         ParamDef {
@@ -516,6 +528,7 @@ pub const CODE128: ComponentDef = ComponentDef {
             required: true,
             max_chars: Some(48),
             charset: Some(Charset::Ascii),
+            template: true,
             ..BASE
         },
         ParamDef {
@@ -545,6 +558,7 @@ pub const QR: ComponentDef = ComponentDef {
             required: true,
             max_bytes: Some(crate::qr::MAX_INPUT_BYTES as u32),
             controls: Some(Controls::AnyButNul),
+            template: true,
             ..BASE
         },
         ParamDef {
@@ -1180,6 +1194,104 @@ pub const AMOUNT_WORDS: ComponentDef = ComponentDef {
     ],
 };
 
+const SERIAL_PRESETS: &[Choice] = &[
+    Choice {
+        value: "C/NO. {n}/{N}",
+        label: "C/NO. {n}/{N}",
+    },
+    Choice {
+        value: "{n} OF {N}",
+        label: "{n} OF {N}",
+    },
+    Choice {
+        value: "{n}/{N}",
+        label: "{n}/{N}",
+    },
+    Choice {
+        value: "NO. {n}",
+        label: "NO. {n}",
+    },
+];
+
+/// 序号的整数参数。
+const SERIAL_INT: ParamDef = ParamDef {
+    kind: ParamType::Number,
+    integer: true,
+    ..BASE
+};
+
+/// 序号（《组件参数定义》4.5）。批量生成时第 k 张（k 从 0 起）的序号是 `start` + k × `step`。
+pub const SERIAL: ComponentDef = ComponentDef {
+    kind: "serial",
+    name: "序号",
+    note: Some("批量生成时第 k 张（从 0 数）的序号是起始值 + k × 步长；编辑时按预览序号显示"),
+    params: &[
+        ParamDef {
+            key: "content",
+            label: "格式",
+            default: Some(DefaultValue::Text("C/NO. {n}/{N}")),
+            required: true,
+            max_chars: Some(60),
+            template: true,
+            format: Some(NumberFormat::SerialFormat),
+            presets: SERIAL_PRESETS,
+            help: Some("{n} 是序号，{N} 是总数；花括号本身写成 {{、}}"),
+            ..BASE
+        },
+        ParamDef {
+            key: "extra.start",
+            label: "起始值",
+            default: Some(DefaultValue::Number(1.0)),
+            min: Some(0.0),
+            max: Some(99_999_999.0),
+            ..SERIAL_INT
+        },
+        ParamDef {
+            key: "extra.step",
+            label: "步长",
+            default: Some(DefaultValue::Number(1.0)),
+            min: Some(1.0),
+            max: Some(9_999.0),
+            ..SERIAL_INT
+        },
+        ParamDef {
+            key: "extra.pad",
+            label: "补零位数",
+            default: Some(DefaultValue::Number(0.0)),
+            min: Some(0.0),
+            max: Some(8.0),
+            help: Some("3 表示 001；只补序号，总数不补"),
+            ..SERIAL_INT
+        },
+        ParamDef {
+            key: "extra.total",
+            label: "总数",
+            default: Some(DefaultValue::Number(1.0)),
+            min: Some(1.0),
+            max: Some(MAX_BATCH as f64),
+            help: Some("批量生成时换成批量对话框里填的总数"),
+            ..SERIAL_INT
+        },
+        ParamDef {
+            key: "extra.preview",
+            label: "预览序号",
+            default: Some(DefaultValue::Number(1.0)),
+            min: Some(0.0),
+            max: Some(99_999_999.0),
+            help: Some("只影响编辑时的显示"),
+            ..SERIAL_INT
+        },
+        ParamDef {
+            default: Some(DefaultValue::Number(12.0)),
+            ..FONT_SIZE
+        },
+        BLACK,
+    ],
+};
+
+/// 按序号批量生成一次最多几张。
+pub const MAX_BATCH: u32 = 10_000;
+
 /// 原型能置入的组件。
 pub const COMPONENTS: &[ComponentDef] = &[
     TEXT,
@@ -1192,6 +1304,7 @@ pub const COMPONENTS: &[ComponentDef] = &[
     BL_NO,
     AWB_NO,
     AMOUNT_WORDS,
+    SERIAL,
 ];
 
 /// `comp.place`、`comp.update` 的参数里可能出现的键。勾选框的附加参数整个放在 `checkbox` 里，
@@ -1245,6 +1358,10 @@ pub struct Messages {
     pub too_large: &'static str,
     pub no_cents: &'static str,
     pub singular_unit: &'static str,
+    pub integer: &'static str,
+    pub placeholder: &'static str,
+    pub brace: &'static str,
+    pub need_n: &'static str,
 }
 
 pub const MESSAGES: Messages = Messages {
@@ -1279,11 +1396,15 @@ pub const MESSAGES: Messages = Messages {
     too_large: "整数部分最多 12 位（999,999,999,999）",
     no_cents: "日元没有小数位，请写整数",
     singular_unit: "数量是 1，自定义单位请写成单数",
+    integer: "{label}要是整数",
+    placeholder: "{label}里的 {text} 不是占位符：只能用 {n}、{N}，花括号本身写成 {{、}}",
+    brace: "{label}里有落单的花括号，花括号本身写成 {{、}}",
+    need_n: "{label}里要有 {n}",
 };
 
 impl Messages {
     /// 生成 TypeScript 用：`(键, 模板)`，键是小驼峰。
-    pub fn entries(&self) -> [(&'static str, &'static str); 31] {
+    pub fn entries(&self) -> [(&'static str, &'static str); 35] {
         [
             ("required", self.required),
             ("singleLine", self.single_line),
@@ -1316,6 +1437,10 @@ impl Messages {
             ("tooLarge", self.too_large),
             ("noCents", self.no_cents),
             ("singularUnit", self.singular_unit),
+            ("integer", self.integer),
+            ("placeholder", self.placeholder),
+            ("brace", self.brace),
+            ("needN", self.need_n),
         ]
     }
 }
@@ -1484,6 +1609,15 @@ pub fn check<'a>(
                         problem(MESSAGES.choice, &[("options", &options.join("、"))])
                     }
                 })?;
+                if param.template {
+                    match template::check(text) {
+                        Ok(()) => {}
+                        Err(TemplateError::Unknown(bad)) => {
+                            return problem(MESSAGES.placeholder, &[("text", &bad)]);
+                        }
+                        Err(TemplateError::Stray) => return problem(MESSAGES.brace, &[]),
+                    }
+                }
                 if let Some(format) = param.format
                     && !text.trim().is_empty()
                 {
@@ -1509,6 +1643,7 @@ pub fn check<'a>(
                                 None => (true, ""),
                             }
                         }
+                        NumberFormat::SerialFormat => (template::uses(text).0, MESSAGES.need_n),
                     };
                     if !valid {
                         return problem(template, &[]);
@@ -1527,6 +1662,9 @@ pub fn check<'a>(
                 let value = number as f32;
                 if !value.is_finite() {
                     return problem(MESSAGES.number, &[]);
+                }
+                if param.integer && number.fract() != 0.0 {
+                    return problem(MESSAGES.integer, &[]);
                 }
                 let below = param.min.is_some_and(|min| {
                     if param.exclusive_min {
@@ -1715,7 +1853,7 @@ pub fn advice<'a>(def: &ComponentDef, get: impl Fn(&str) -> Option<Value<'a>>) -
                     });
                 }
             }
-            NumberFormat::SealNo => {}
+            NumberFormat::SealNo | NumberFormat::SerialFormat => {}
         }
     }
     found
@@ -2019,7 +2157,7 @@ mod tests {
 
     const TS_TYPES: &str = r"export type ParamType = 'string' | 'text' | 'number' | 'length' | 'enum' | 'bool' | 'color' | 'date';
 
-export type NumberFormat = 'containerNo' | 'sealNo' | 'awbNo' | 'blNo' | 'amountWords';
+export type NumberFormat = 'containerNo' | 'sealNo' | 'awbNo' | 'blNo' | 'amountWords' | 'serialFormat';
 
 export type AdviceLevel = 'warning' | 'note';
 
@@ -2048,11 +2186,15 @@ export interface ParamDef {
   readonly min?: number;
   readonly max?: number;
   readonly exclusiveMin?: boolean;
+  /** 数值要是整数。 */
+  readonly integer?: boolean;
   readonly maxOf?: { readonly key: string; readonly factor: number };
   readonly maxChars?: number;
   readonly maxBytes?: number;
   readonly controls?: 'none' | 'lines' | 'anyButNul';
   readonly charset?: 'ascii';
+  /** 可以写占位符 `{n}`、`{N}`（《组件参数定义》2.3）。 */
+  readonly template?: boolean;
   readonly format?: NumberFormat;
   readonly options?: readonly Choice[];
   readonly presets?: readonly Choice[];

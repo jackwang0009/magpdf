@@ -1,5 +1,5 @@
-//! 桌面组件原型（方案第 11 节）：文本、日期、勾选框、Code 128、QR 码、文字章，以及货代的箱号、提单号、
-//! 空运单号（[`crate::freight_component`]）和大写数量与金额（[`crate::amount_component`]）。
+//! 桌面组件原型（方案第 11 节）：文本、日期、勾选框、Code 128、QR 码、文字章、序号（[`crate::serial_component`]），
+//! 以及货代的箱号、提单号、空运单号（[`crate::freight_component`]）和大写数量与金额（[`crate::amount_component`]）。
 //!
 //! 组件在文件里是普通的页面对象，参数存在它的标记内容里（`/MagComponent << /type … /content … /size … >> BDC`），
 //! 存盘再打开还认得出来；改参数时按参数重新生成一个对象换掉旧的（方案 11.4）。
@@ -7,24 +7,31 @@
 //! 原型的参数对不上那套结构，故意用另一个名字，原型存出来的文件不会被当成正式的组件。
 //!
 //! 原型的限制：
-//! - 一个组件对应一个对象。文本和日期是文字对象，Code 128 是路径，QR 码、勾选框、文字章、货代编号和大写数量与金额
-//!   是矢量 Form。
+//! - 一个组件对应一个对象。文本和日期是文字对象，Code 128 是路径，QR 码、勾选框、文字章、序号、货代编号和
+//!   大写数量与金额是矢量 Form。
+//! - 文本、Code 128、QR 码的内容和序号的格式可以写占位符 `{n}`、`{N}`（《组件参数定义》2.3）：标记内容里存的是
+//!   写的样子，画出来的是换过的；编辑时按这一页的序号组件换（[`crate::serial_component::page_vars`]），批量生成时
+//!   按每一张的序号换（[`crate::batch`]）。
 //! - 后加的组件特有的参数在 `extra` 里（[`ComponentSpec::extra`]），标记内容里每一项存成 `extra.键`。
 //! - 文本只有一行。全是英文字母、数字和常见符号时用标准字体 Helvetica，不嵌入；有别的字（中文）时挑一份
 //!   覆盖这段文字的系统字体（先找黑体），只嵌用到的字（[`magpdf_text::compose`]），找不到就报参数不合法。
 //! - Code 128 是自己编的（全是数字且位数为偶数时用 C 码集，否则用 B 码集），没有用方案定的 Zint；
 //!   和 ZXing 的识别对过（`tests/prototypes/components/`）。
-//! - 改参数时保留放置的位置（[`ComponentSpec::build`] 的锚点）。日期、勾选框和文字章同时保留旋转和缩放。
+//! - 改参数时保留放置的位置（[`Placement`]）。日期和画成 Form 的组件同时保留旋转和缩放。
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 pub use magpdf_components::params::OwnedValue;
+use magpdf_components::template::{self, Vars};
 use magpdf_components::{params, qr};
 use magpdf_text::compose::{ComposeError, new_text_object};
 use magpdf_text::fontmatch::Family;
 use pdfium_sys::{DetachedObject, LoadedFont, Matrix, Page, PageObject, Rgba};
 
-use crate::{amount_component, checkbox, date_component, freight_component, text_stamp};
+use crate::{
+    amount_component, checkbox, date_component, freight_component, serial_component, text_stamp,
+};
 pub use checkbox::CheckboxOptions;
 
 /// 标记内容的名字。
@@ -57,6 +64,7 @@ pub enum ComponentKind {
     BlNo,
     Awb,
     AmountWords,
+    Serial,
 }
 
 impl ComponentKind {
@@ -73,6 +81,7 @@ impl ComponentKind {
             Self::BlNo => "blno",
             Self::Awb => "awb",
             Self::AmountWords => "amountwords",
+            Self::Serial => "serial",
         }
     }
 
@@ -89,6 +98,7 @@ impl ComponentKind {
             Self::BlNo => "提单号",
             Self::Awb => "运单号",
             Self::AmountWords => "大写数量与金额",
+            Self::Serial => "序号",
         }
     }
 
@@ -104,6 +114,7 @@ impl ComponentKind {
             "blno" => Some(Self::BlNo),
             "awb" => Some(Self::Awb),
             "amountwords" => Some(Self::AmountWords),
+            "serial" => Some(Self::Serial),
             _ => None,
         }
     }
@@ -121,7 +132,22 @@ impl ComponentKind {
             Self::BlNo => &params::BL_NO,
             Self::Awb => &params::AWB_NO,
             Self::AmountWords => &params::AMOUNT_WORDS,
+            Self::Serial => &params::SERIAL,
         }
+    }
+
+    /// 画成一个矢量 Form、标记内容里记着 Form 高度的组件：改参数时保留左上角、旋转和缩放。
+    pub(crate) fn is_form(self) -> bool {
+        matches!(
+            self,
+            Self::Checkbox
+                | Self::TextStamp
+                | Self::Container
+                | Self::BlNo
+                | Self::Awb
+                | Self::AmountWords
+                | Self::Serial
+        )
     }
 
     /// 组件主尺寸的默认值（pt）。参数定义的测试保证每种组件的尺寸都有默认值。
@@ -156,6 +182,8 @@ pub struct ComponentSpec {
 
 /// 条码一个模块的宽度（pt），约 0.35 mm。
 const MODULE: f32 = 1.0;
+
+const QR_TOO_LONG: &str = "当前纠错等级下，QR 码装不下这些内容";
 
 /// 参数哪里不对：`key` 是参数名（`content`、`size`），`message` 可以直接显示给用户。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,7 +236,69 @@ impl ComponentSpec {
             | ComponentKind::Container
             | ComponentKind::BlNo
             | ComponentKind::Awb
-            | ComponentKind::AmountWords => {}
+            | ComponentKind::AmountWords
+            | ComponentKind::Serial => {}
+        }
+        Ok(())
+    }
+
+    /// 内容里有没有 `{n}`、`{N}`：有的话，批量生成时每一张不一样，序号组件变了时跟着变。序号组件本身不算。
+    pub fn uses_placeholders(&self) -> bool {
+        self.kind != ComponentKind::Serial
+            && self.content_is_template()
+            && template::has_placeholders(&self.content)
+    }
+
+    fn content_is_template(&self) -> bool {
+        self.kind
+            .def()
+            .param("content")
+            .is_some_and(|param| param.template)
+    }
+
+    /// 画出来的内容：可以写占位符的，占位符换成 `vars`（`None` 时按页面上的序号组件），`{{`、`}}` 换成单个花括号；
+    /// 别的原样。参数已经通过检查。
+    fn drawn_content(
+        &self,
+        page: &Page<'_>,
+        vars: Option<&Vars>,
+    ) -> Result<Cow<'_, str>, BuildError> {
+        if !self.content_is_template() || self.kind == ComponentKind::Serial {
+            return Ok(Cow::Borrowed(&self.content));
+        }
+        let page_vars;
+        let vars = match vars {
+            Some(vars) => vars,
+            None if template::has_placeholders(&self.content) => {
+                page_vars = serial_component::page_vars(page);
+                &page_vars
+            }
+            None => {
+                page_vars = Vars::default();
+                &page_vars
+            }
+        };
+        template::fill(&self.content, vars)
+            .map(Cow::Owned)
+            .map_err(|_| {
+                BuildError::Parameter(ComponentProblem {
+                    key: "content",
+                    message: "内容里的占位符写错了".to_owned(),
+                })
+            })
+    }
+
+    /// 能不能画出来：参数通过检查（[`Self::validate`]），QR 码在这个纠错等级下装得下。用不着页面，批量生成前
+    /// 逐张检查用；内容里的占位符要先换好。字体找不找得到要生成时才知道。
+    pub fn check_drawable(&self) -> Result<(), ComponentProblem> {
+        self.validate()?;
+        if self.kind == ComponentKind::Qr {
+            let level = self.qr_correction()?;
+            let content = template::fill(&self.content, &Vars::default()).unwrap_or_default();
+            qr::encode(&content, level).map_err(|_| ComponentProblem {
+                key: "content",
+                message: QR_TOO_LONG.to_owned(),
+            })?;
         }
         Ok(())
     }
@@ -330,15 +420,28 @@ impl ComponentSpec {
 
     /// 生成对象，锚点放在 `(left, top)`（PDF 用户空间），带上记参数的标记内容。还没插进页面。
     /// 锚点：条码是包围盒的左上角；文字是基线往上一个字号处，大致是大写字母的左上角。
+    /// 内容里的 `{n}`、`{N}` 按页面上的序号组件换。
     pub fn build(
         &self,
         page: &Page<'_>,
         left: f32,
         top: f32,
     ) -> Result<DetachedObject, BuildError> {
+        self.build_with(page, left, top, None)
+    }
+
+    /// 同 [`Self::build`]，内容里的 `{n}`、`{N}` 换成 `vars`；`None` 时按页面上的序号组件。
+    pub fn build_with(
+        &self,
+        page: &Page<'_>,
+        left: f32,
+        top: f32,
+        vars: Option<&Vars>,
+    ) -> Result<DetachedObject, BuildError> {
+        let content = self.drawn_content(page, vars)?;
         let mut form_height = None;
         let object = match self.kind {
-            ComponentKind::Text => build_text(page, &self.content, self.size, left, top)?,
+            ComponentKind::Text => build_text(page, &content, self.size, left, top)?,
             ComponentKind::Date => {
                 let date = self.formatted_date().map_err(BuildError::Parameter)?;
                 build_text(page, &date, self.size, left, top)?
@@ -352,7 +455,7 @@ impl ComponentSpec {
             }
             ComponentKind::Code128 => {
                 let modules =
-                    code128_modules(&self.content).map_err(|_| pdfium_sys::Error::PageObject)?;
+                    code128_modules(&content).map_err(|_| pdfium_sys::Error::PageObject)?;
                 let bottom = top - self.size;
                 let object =
                     PageObject::new_path(left, bottom).ok_or(pdfium_sys::Error::PageObject)?;
@@ -384,7 +487,7 @@ impl ComponentSpec {
                 })?;
                 object
             }
-            ComponentKind::Qr => self.build_qr(page, left, top)?,
+            ComponentKind::Qr => self.build_qr(page, &content, left, top)?,
             ComponentKind::TextStamp => {
                 let style = self.stamp_style().map_err(BuildError::Parameter)?;
                 let (form, height) =
@@ -399,6 +502,11 @@ impl ComponentSpec {
             }
             ComponentKind::AmountWords => {
                 let (form, height) = amount_component::build(page, self, left, top)?;
+                form_height = Some(height.to_string());
+                form
+            }
+            ComponentKind::Serial => {
+                let (form, height) = serial_component::build(page, self, left, top)?;
                 form_height = Some(height.to_string());
                 form
             }
@@ -451,12 +559,18 @@ impl ComponentSpec {
         Ok(object)
     }
 
-    fn build_qr(&self, page: &Page<'_>, left: f32, top: f32) -> Result<DetachedObject, BuildError> {
+    fn build_qr(
+        &self,
+        page: &Page<'_>,
+        content: &str,
+        left: f32,
+        top: f32,
+    ) -> Result<DetachedObject, BuildError> {
         let level = self.qr_correction().map_err(BuildError::Parameter)?;
-        let code = qr::encode(&self.content, level).map_err(|_| {
+        let code = qr::encode(content, level).map_err(|_| {
             BuildError::Parameter(ComponentProblem {
                 key: "content",
-                message: "当前纠错等级下，QR 码装不下这些内容".to_owned(),
+                message: QR_TOO_LONG.to_owned(),
             })
         })?;
         let side = code.size() + 2 * qr::QUIET_ZONE;
@@ -564,38 +678,90 @@ pub(crate) fn build_text(
     Ok(object)
 }
 
-pub(crate) fn preserve_top_anchor(
-    original: &PageObject<'_>,
-    replacement: &PageObject<'_>,
-    old_height: f32,
-    new_height: f32,
-) -> pdfium_sys::Result<()> {
-    if let Some(matrix) = original.matrix() {
-        // 锚点在局部坐标 (0, height)。沿用线性变换，只补偿高度带来的平移。
-        let change = old_height - new_height;
-        replacement.set_matrix(Matrix {
-            e: matrix.e + matrix.c * change,
-            f: matrix.f + matrix.d * change,
-            ..matrix
-        })?;
-    }
-    Ok(())
+/// 组件放在哪里：改参数、批量生成时按它重新生成，锚点不动（方案 11.4）。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Placement {
+    kind: ComponentKind,
+    /// 锚点（[`ComponentSpec::build`]），PDF 用户空间。
+    left: f32,
+    top: f32,
+    /// 原来的对象的变换矩阵：日期和画成 Form 的组件沿用它的线性部分，旋转和缩放跟着保留。
+    matrix: Option<Matrix>,
+    /// 原来的字号（日期按它保留左上角）。
+    size: f32,
+    /// 原来的 Form 的高（标记内容里的 `formHeight`）。
+    form_height: Option<f32>,
 }
 
-pub(crate) fn preserve_form_top_anchor(
-    original: &PageObject<'_>,
-    replacement: &PageObject<'_>,
-) -> pdfium_sys::Result<()> {
-    let height = |object: &PageObject<'_>| {
-        object
-            .mark_string(MARK, "formHeight")
-            .and_then(|height| height.parse::<f32>().ok())
-            .filter(|height| height.is_finite() && *height > 0.0)
-    };
-    if let (Some(old_height), Some(new_height)) = (height(original), height(replacement)) {
-        preserve_top_anchor(original, replacement, old_height, new_height)?;
+impl Placement {
+    /// 页面上这个组件对象现在的放置；`current` 是它现在的参数。
+    pub(crate) fn of(
+        page: &Page<'_>,
+        object: &PageObject<'_>,
+        current: &ComponentSpec,
+    ) -> Result<Self, BuildError> {
+        let bounds = object.bounds().ok_or(pdfium_sys::Error::PageObject)?;
+        let kind = current.kind;
+        // 包围盒的左上角不一定是放置时的锚点（文字的顶边在字形上）。按现在的参数在原点生成一份，
+        // 量出包围盒相对锚点偏了多少，减回去就是锚点；不然每改一次文字都会往下漂。
+        let (left, top) =
+            if kind.is_form() || matches!(kind, ComponentKind::Qr | ComponentKind::Date) {
+                (bounds.left, bounds.top)
+            } else {
+                let probe = current.build(page, 0.0, 0.0)?;
+                let offset = probe
+                    .as_object()
+                    .bounds()
+                    .ok_or(pdfium_sys::Error::PageObject)?;
+                (bounds.left - offset.left, bounds.top - offset.top)
+            };
+        Ok(Self {
+            kind,
+            left,
+            top,
+            matrix: object.matrix(),
+            size: current.size,
+            form_height: form_height(object),
+        })
     }
-    Ok(())
+
+    /// 按 `spec` 在这里重新生成；`vars` 同 [`ComponentSpec::build_with`]。
+    pub(crate) fn rebuild(
+        &self,
+        page: &Page<'_>,
+        spec: &ComponentSpec,
+        vars: Option<&Vars>,
+    ) -> Result<DetachedObject, BuildError> {
+        let replacement = spec.build_with(page, self.left, self.top, vars)?;
+        if spec.kind == self.kind
+            && let Some(matrix) = self.matrix
+        {
+            let heights = match self.kind {
+                ComponentKind::Date => Some((self.size, spec.size)),
+                kind if kind.is_form() => {
+                    self.form_height.zip(form_height(&replacement.as_object()))
+                }
+                _ => None,
+            };
+            if let Some((old_height, new_height)) = heights {
+                // 锚点在局部坐标 (0, height)。沿用线性变换，只补偿高度带来的平移。
+                let change = old_height - new_height;
+                replacement.as_object().set_matrix(Matrix {
+                    e: matrix.e + matrix.c * change,
+                    f: matrix.f + matrix.d * change,
+                    ..matrix
+                })?;
+            }
+        }
+        Ok(replacement)
+    }
+}
+
+fn form_height(object: &PageObject<'_>) -> Option<f32> {
+    object
+        .mark_string(MARK, "formHeight")
+        .and_then(|height| height.parse::<f32>().ok())
+        .filter(|height| height.is_finite() && *height > 0.0)
 }
 
 pub(crate) fn hex_color(color: &str, alpha: u8) -> Result<Rgba, ComponentProblem> {

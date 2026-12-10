@@ -3,7 +3,7 @@
 
 export type ParamType = 'string' | 'text' | 'number' | 'length' | 'enum' | 'bool' | 'color' | 'date';
 
-export type NumberFormat = 'containerNo' | 'sealNo' | 'awbNo' | 'blNo' | 'amountWords';
+export type NumberFormat = 'containerNo' | 'sealNo' | 'awbNo' | 'blNo' | 'amountWords' | 'serialFormat';
 
 export type AdviceLevel = 'warning' | 'note';
 
@@ -32,11 +32,15 @@ export interface ParamDef {
   readonly min?: number;
   readonly max?: number;
   readonly exclusiveMin?: boolean;
+  /** 数值要是整数。 */
+  readonly integer?: boolean;
   readonly maxOf?: { readonly key: string; readonly factor: number };
   readonly maxChars?: number;
   readonly maxBytes?: number;
   readonly controls?: 'none' | 'lines' | 'anyButNul';
   readonly charset?: 'ascii';
+  /** 可以写占位符 `{n}`、`{N}`（《组件参数定义》2.3）。 */
+  readonly template?: boolean;
   readonly format?: NumberFormat;
   readonly options?: readonly Choice[];
   readonly presets?: readonly Choice[];
@@ -65,7 +69,8 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
         "type": "string",
         "default": "Text",
         "required": true,
-        "maxChars": 100
+        "maxChars": 100,
+        "template": true
       },
       {
         "key": "size",
@@ -239,7 +244,8 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
         "default": "SAMPLE-0001",
         "required": true,
         "maxChars": 48,
-        "charset": "ascii"
+        "charset": "ascii",
+        "template": true
       },
       {
         "key": "size",
@@ -263,7 +269,8 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
         "default": "SAMPLE-QR-0001",
         "required": true,
         "maxBytes": 7089,
-        "controls": "anyButNul"
+        "controls": "anyButNul",
+        "template": true
       },
       {
         "key": "size",
@@ -1028,6 +1035,105 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
         "default": "#000000"
       }
     ]
+  },
+  {
+    "kind": "serial",
+    "name": "序号",
+    "note": "批量生成时第 k 张（从 0 数）的序号是起始值 + k × 步长；编辑时按预览序号显示",
+    "params": [
+      {
+        "key": "content",
+        "label": "格式",
+        "type": "string",
+        "default": "C/NO. {n}/{N}",
+        "required": true,
+        "maxChars": 60,
+        "template": true,
+        "format": "serialFormat",
+        "presets": [
+          {
+            "value": "C/NO. {n}/{N}",
+            "label": "C/NO. {n}/{N}"
+          },
+          {
+            "value": "{n} OF {N}",
+            "label": "{n} OF {N}"
+          },
+          {
+            "value": "{n}/{N}",
+            "label": "{n}/{N}"
+          },
+          {
+            "value": "NO. {n}",
+            "label": "NO. {n}"
+          }
+        ],
+        "help": "{n} 是序号，{N} 是总数；花括号本身写成 {{、}}"
+      },
+      {
+        "key": "extra.start",
+        "label": "起始值",
+        "type": "number",
+        "default": 1.0,
+        "min": 0.0,
+        "max": 99999999.0,
+        "integer": true
+      },
+      {
+        "key": "extra.step",
+        "label": "步长",
+        "type": "number",
+        "default": 1.0,
+        "min": 1.0,
+        "max": 9999.0,
+        "integer": true
+      },
+      {
+        "key": "extra.pad",
+        "label": "补零位数",
+        "type": "number",
+        "default": 0.0,
+        "min": 0.0,
+        "max": 8.0,
+        "integer": true,
+        "help": "3 表示 001；只补序号，总数不补"
+      },
+      {
+        "key": "extra.total",
+        "label": "总数",
+        "type": "number",
+        "default": 1.0,
+        "min": 1.0,
+        "max": 10000.0,
+        "integer": true,
+        "help": "批量生成时换成批量对话框里填的总数"
+      },
+      {
+        "key": "extra.preview",
+        "label": "预览序号",
+        "type": "number",
+        "default": 1.0,
+        "min": 0.0,
+        "max": 99999999.0,
+        "integer": true,
+        "help": "只影响编辑时的显示"
+      },
+      {
+        "key": "size",
+        "label": "字号",
+        "type": "number",
+        "default": 12.0,
+        "unit": "pt",
+        "min": 4.0,
+        "max": 200.0
+      },
+      {
+        "key": "color",
+        "label": "颜色",
+        "type": "color",
+        "default": "#000000"
+      }
+    ]
   }
 ];
 
@@ -1308,6 +1414,7 @@ export const PARAM_MESSAGES = {
   "atMost": "{label}不能大于 {max}{unit}",
   "awbNo": "{label}要是 3 位航司代码加 8 位序号，如 999-1234 5675",
   "blNo": "{label}要是 4–20 位字母或数字",
+  "brace": "{label}里有落单的花括号，花括号本身写成 {{、}}",
   "carrier": "承运人：{name}",
   "checkDigit": "校验位应为 {digit}，正确的{label}是 {number}",
   "choice": "{label}只能是 {options}",
@@ -1316,12 +1423,15 @@ export const PARAM_MESSAGES = {
   "controlChars": "{label}含有无法显示的控制字符",
   "date": "请选择有效的{label}",
   "greater": "{label}要大于 {min}{unit}",
+  "integer": "{label}要是整数",
   "maxBytes": "{label}太长了，最多 {n} 个字节",
   "maxChars": "{label}最多 {n} 个字",
   "maxOf": "{label}不能超过{other}的 {percent}%",
+  "needN": "{label}里要有 {n}",
   "noCents": "日元没有小数位，请写整数",
   "nul": "{label}不能包含空字符（NUL）",
   "number": "{label}要是数字",
+  "placeholder": "{label}里的 {text} 不是占位符：只能用 {n}、{N}，花括号本身写成 {{、}}",
   "quantity": "数量要是正整数，如 20 或 1,200",
   "range": "{label}要在 {min}–{max}{unit} 之间",
   "remainderTen": "这个序号的校验余数是 10，校验位按 0 算；ISO 6346 建议不用这样的序号",

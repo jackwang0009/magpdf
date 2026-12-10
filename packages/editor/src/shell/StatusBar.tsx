@@ -5,6 +5,7 @@ import { format, t } from '../i18n';
 import { activeDocument, useEditorStore } from '../store/editorStore';
 import { ptToMm } from '../geometry';
 import { formatMs } from '../canvas/frameStats';
+import { useEditorHost } from './editorHost';
 import { useShellCommands } from './shellContext';
 
 /** 状态栏上的结果提示留多久（ms）。 */
@@ -20,6 +21,8 @@ export function StatusBar() {
   const running = useEditorStore((s) => s.benchmarkRunning);
   const placing = useEditorStore((s) => s.placing);
   const statusMessage = useEditorStore((s) => s.statusMessage);
+  const batchJob = useEditorStore((s) => s.batchJob);
+  const host = useEditorHost();
   const setStatusMessage = useEditorStore((s) => s.setStatusMessage);
   // 结果提示（“已保存”）留几秒就消失
   useEffect(() => {
@@ -90,6 +93,20 @@ export function StatusBar() {
         </span>
       ) : null}
       {autoText ? <span className="mg-status-ocr">{autoText}</span> : null}
+      {batchJob ? (
+        <span className="mg-status-batch" role="status">
+          {format(t.batch.running, { done: batchJob.done, total: batchJob.total })}
+          {host?.batch ? (
+            <button
+              type="button"
+              className="mg-status-btn"
+              onClick={() => host.batch?.cancel(batchJob.jobId)}
+            >
+              {t.batch.stop}
+            </button>
+          ) : null}
+        </span>
+      ) : null}
       {selectionText ? <span>{selectionText}</span> : null}
       {pointer ? (
         <span className="mg-status-pointer">

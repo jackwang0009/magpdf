@@ -1,7 +1,7 @@
 import type { ComponentDef, ParamDef } from '@magpdf/protocol';
 import { Icon } from '@magpdf/ui';
 import { Fragment, useState } from 'react';
-import type { KeyboardEvent } from 'react';
+import type { KeyboardEvent, ReactNode } from 'react';
 import {
   componentDef,
   formatParamNumber,
@@ -142,6 +142,35 @@ export function ComponentParamsForm({ component, readOnly, apply }: ComponentPar
       ? ' mg-bad'
       : '';
 
+  /** 在光标处插入 `{n}`（可以写占位符的参数，《组件参数定义》2.2 的 template）。 */
+  const insertSerial = (param: ParamDef) => {
+    const field = document.getElementById(fieldId(param.key));
+    const text = draft[param.key] ?? '';
+    const editable = field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement;
+    const from = editable ? (field.selectionStart ?? text.length) : text.length;
+    const to = editable ? (field.selectionEnd ?? from) : from;
+    update(param.key, `${text.slice(0, from)}{n}${text.slice(to)}`, true);
+  };
+  const withInsert = (param: ParamDef, field: ReactNode) =>
+    param.template ? (
+      <span className="mg-template-field">
+        {field}
+        <button
+          type="button"
+          className="mg-template-insert"
+          title={t.properties.insertSerial}
+          disabled={readOnly}
+          // 不抢输入框的焦点，光标位置还在
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={() => insertSerial(param)}
+        >
+          {t.properties.serialPlaceholder}
+        </button>
+      </span>
+    ) : (
+      field
+    );
+
   const control = (param: ParamDef) => {
     const id = fieldId(param.key);
     const text = draft[param.key] ?? '';
@@ -274,7 +303,7 @@ export function ComponentParamsForm({ component, readOnly, apply }: ComponentPar
             <label htmlFor={fieldId(param.key)} title={param.help}>
               {param.label}
             </label>
-            {control(param)}
+            {withInsert(param, control(param))}
           </Fragment>
         ))}
       </div>

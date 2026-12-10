@@ -13,6 +13,7 @@ import type { Point, Rect } from '../geometry';
 import { format, t } from '../i18n';
 import { DEFAULT_SETTINGS } from '../settings';
 import type { AppSettings } from '../settings';
+import type { BatchJob } from '../shell/editorHost';
 import { NUDGE_STEP_PT } from '../tools/selectTool';
 import type { ToolOptions } from '../tools/machine';
 import type { ToolId } from '../tools/tools';
@@ -94,6 +95,8 @@ export interface EditorState {
   readonly placing: Placement | null;
   /** 状态栏上的一句结果（如“已保存”，《交互设计》第 9 节），过几秒自己消失；没有时为 null */
   readonly statusMessage: { readonly text: string; readonly at: number } | null;
+  /** 正在进行的批量生成；没有时为 null */
+  readonly batchJob: BatchJob | null;
   /** 识别面板选的识别语言，所有文档共用 */
   readonly ocrLanguage: OcrLanguage;
   /** 偏好设置（《交互设计》6.8）。微移步长同时进 `toolOptions.nudgeStep` */
@@ -162,6 +165,7 @@ export interface EditorState {
   requestOcrFind(): void;
   setPlacing(placement: Placement | null): void;
   setStatusMessage(text: string | null): void;
+  setBatchJob(job: BatchJob | null): void;
   setTool(tool: ToolId): void;
   setToolOptions(options: Partial<ToolOptions>): void;
   setPointer(pointer: PointerInfo | null): void;
@@ -248,6 +252,7 @@ export function createEditorStore(): EditorStore {
       collapsedPanels: STARTER_PANELS,
       placing: null,
       statusMessage: null,
+      batchJob: null,
       ocrLanguage: 'mixed',
       settings: DEFAULT_SETTINGS,
       ocrFindRequest: 0,
@@ -593,6 +598,10 @@ export function createEditorStore(): EditorStore {
 
       setStatusMessage(text) {
         set({ statusMessage: text === null ? null : { text, at: Date.now() } });
+      },
+
+      setBatchJob(batchJob) {
+        set({ batchJob });
       },
 
       setTool(tool) {

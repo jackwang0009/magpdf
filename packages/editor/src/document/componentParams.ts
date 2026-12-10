@@ -27,6 +27,7 @@ import {
   parseBl,
   parseContainerNo,
 } from './freight';
+import { checkTemplate, usesSerial } from './template';
 
 export type ParamValue = string | number | boolean;
 
@@ -175,6 +176,13 @@ export function checkParams(
         const required = param.required === true && paramVisible(def, param, get);
         const found = checkText(param, text, required);
         if (found) return problem(found.template, found.args);
+        if (param.template) {
+          const mistake = checkTemplate(text);
+          if (mistake?.kind === 'unknown') {
+            return problem(PARAM_MESSAGES.placeholder, { text: mistake.text });
+          }
+          if (mistake) return problem(PARAM_MESSAGES.brace);
+        }
         if (param.format && text.trim() !== '') {
           const template =
             param.format === 'amountWords'
@@ -183,9 +191,13 @@ export function checkParams(
                   textSetting(def, 'extra.mode', get),
                   textSetting(def, 'extra.currency', get),
                 )
-              : formatValid(param.format, text)
-                ? null
-                : PARAM_MESSAGES[param.format];
+              : param.format === 'serialFormat'
+                ? usesSerial(text)
+                  ? null
+                  : PARAM_MESSAGES.needN
+                : formatValid(param.format, text)
+                  ? null
+                  : PARAM_MESSAGES[param.format];
           if (template) return problem(template);
         }
         break;
@@ -199,6 +211,7 @@ export function checkParams(
         const unit = param.unit ? ` ${param.unit}` : '';
         const v = Math.fround(number);
         if (!Number.isFinite(v)) return problem(PARAM_MESSAGES.number);
+        if (param.integer && !Number.isInteger(number)) return problem(PARAM_MESSAGES.integer);
         const below =
           param.min !== undefined &&
           (param.exclusiveMin ? v <= Math.fround(param.min) : v < Math.fround(param.min));
@@ -259,7 +272,10 @@ function amountFigureProblem(text: string, mode: string, currency: string): stri
   return null;
 }
 
-function formatValid(kind: Exclude<NumberFormat, 'amountWords'>, text: string): boolean {
+function formatValid(
+  kind: Exclude<NumberFormat, 'amountWords' | 'serialFormat'>,
+  text: string,
+): boolean {
   switch (kind) {
     case 'containerNo':
       return parseContainerNo(text) !== null;
@@ -351,6 +367,7 @@ export function paramAdvice(
         break;
       }
       case 'sealNo':
+      case 'serialFormat':
         break;
     }
   }

@@ -11,6 +11,8 @@
 //!   `engine_request` 发的 `page.insert` 只能插空白页，带了文件就拒绝。
 //! - 命令 `extract_pages_dialog`：主进程弹“提取页面”对话框，让引擎把选中的页存成用户选的新文件。`page.extract`
 //!   总带着路径，界面不能直接调。
+//! - 命令 `batch_serial`、`cancel_job`：按序号批量生成在任务进程里跑（[`crate::batch_job`]），结果作为新的草稿文档
+//!   打开。`batch.prepare` 要写文件，界面不能直接调；检查和预览用的 `batch.check` 照常转发。
 //! - 命令 `acknowledge_close_request`、`confirm_exit`：用户要关窗时主进程先不关，发 Tauri 事件
 //!   [`CLOSE_REQUESTED_EVENT`] 让界面问要不要保存，界面同意了才关（[`on_window_event`]）。
 //! - 命令 `settings_get`、`settings_set`：偏好设置（`%APPDATA%\MagPDF\settings.json`，[`crate::settings`]）。
@@ -24,7 +26,8 @@
 //!
 //! 主进程到界面只有一个 Tauri 事件 [`ENGINE_EVENT`]，载荷是 `{ method, params }`：引擎推送的事件原样转发
 //! （打开了共享缓冲区时 `render.tileReady` 多带一个 `sharedBuffer`，见 [`push_tile`]）；
-//! 引擎重启时主进程自己发 `engine.restarting`、`engine.restored`、`engine.failed`。
+//! 引擎重启时主进程自己发 `engine.restarting`、`engine.restored`、`engine.failed`；任务进程的进度和结果也走它
+//!（`job.progress`、`job.done`、`job.failed`）。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -46,6 +49,7 @@ use tauri::{
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 
+use crate::batch_job::{self, Jobs};
 use crate::leftover::{self, Leftover, RecoverableDocument};
 use crate::settings::{Settings, SettingsError, SettingsFile, SettingsPatch};
 use crate::shared_tiles::{self, FillError, SharedTile, SharedTiles};
@@ -53,7 +57,7 @@ use crate::stamp_library::{self, StampLibrary};
 use crate::template_library::{self, TemplateEntry, TemplateLibrary};
 
 /// 界面收引擎事件用的 Tauri 事件名。Tauri 的事件名里不能有点号，所以协议里的事件名放在载荷的 `method` 里。
-const ENGINE_EVENT: &str = "engine-event";
+pub(crate) const ENGINE_EVENT: &str = "engine-event";
 
 /// 用户要关窗时发给界面的 Tauri 事件（[`on_window_event`]）。
 const CLOSE_REQUESTED_EVENT: &str = "close-requested";
@@ -65,15 +69,15 @@ const CLOSE_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3)
 const TILE_SCHEME: &str = "magpdf";
 
 /// 主进程这一侧的状态，交给 Tauri 托管。
-struct Shell {
-    supervisor: Supervisor,
+pub(crate) struct Shell {
+    pub(crate) supervisor: Supervisor,
     /// 引擎里开着的文档。界面重新加载之后靠它把文档找回来；引擎重启之后换成新引擎恢复出来的那些。
     docs: Mutex<Vec<DocInfo>>,
     /// 允许读瓦片的页面来源（`scheme://host[:port]`）。
     origins: Vec<String>,
     /// 恢复文件，正常退出时删掉。
     recovery: PathBuf,
-    templates: TemplateLibrary,
+    pub(crate) templates: TemplateLibrary,
     /// 取瓦片走 WebView2 共享缓冲区（[`crate::shared_tiles`]）；没打开这条路时为空。
     shared_tiles: Option<Arc<SharedTiles>>,
     /// 上次没有正常退出时留下的恢复文件（[`crate::leftover`]）。用户答复之后清空。
@@ -85,11 +89,13 @@ struct Shell {
     /// 另存为时用户选好的地方（docId → 路径），存的时候取走（[`choose_save_path`]）。
     chosen_paths: Mutex<HashMap<u32, PathBuf>>,
     settings: SettingsFile,
+    /// 正在跑的任务进程（批量生成）。
+    pub(crate) jobs: Jobs,
 }
 
 impl Shell {
     /// 让引擎打开一份文档。同一个文件已经开着就直接返回它，不开第二份。
-    async fn open(&self, path: &Path) -> Result<DocInfo, RpcError> {
+    pub(crate) async fn open(&self, path: &Path) -> Result<DocInfo, RpcError> {
         self.open_from(path, None).await
     }
 
@@ -169,6 +175,7 @@ fn forwardable(name: &str) -> bool {
         || name == method::DOC_CREATE_BLANK
         || name == method::DOC_EXPORT_TEMPLATE
         || name == method::PAGE_EXTRACT
+        || name == method::BATCH_PREPARE
         || name == method::TILE_FETCH)
 }
 
@@ -271,6 +278,26 @@ async fn store_template(
     let preview: TemplatePreview = serde_json::from_value(value)
         .map_err(|_| ErrorCode::Internal.error_with("无法读取模板信息"))?;
     pending.save(preview)
+}
+
+/// 按序号批量生成：检查不通过时报错；通过了起任务进程，返回任务编号，进度和结果走 `job.*` 事件。
+#[tauri::command]
+async fn batch_serial(
+    app: AppHandle,
+    doc_id: u32,
+    total: u32,
+    start: u64,
+    step: u64,
+) -> Result<u32, RpcError> {
+    let engine =
+        engine_bin().map_err(|error| ErrorCode::Internal.error_with(format!("{error:#}")))?;
+    batch_job::start_serial_batch(app, engine, doc_id, total, start, step).await
+}
+
+/// 取消任务：结束任务进程，随后发 `job.failed`（`cancelled` 为真）。
+#[tauri::command]
+fn cancel_job(shell: State<'_, Shell>, job_id: u32) {
+    shell.jobs.cancel(job_id);
 }
 
 #[tauri::command]
@@ -911,6 +938,7 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
         exit_confirmed: AtomicBool::new(false),
         close_acknowledged: AtomicBool::new(false),
         chosen_paths: Mutex::new(HashMap::new()),
+        jobs: Jobs::default(),
     };
     for path in &open_paths {
         // 日志里不记文件名和路径（《工程规范》）。
@@ -936,6 +964,8 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
             template_list,
             store_template,
             create_document,
+            batch_serial,
+            cancel_job,
             acknowledge_close_request,
             confirm_exit,
             open_documents,
@@ -960,6 +990,7 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
     app.run(|app, run_event| {
         if let RunEvent::Exit = run_event {
             let shell = app.state::<Shell>();
+            shell.jobs.cancel_all();
             tauri::async_runtime::block_on(shell.supervisor.shutdown());
             for doc in shell
                 .docs()
@@ -996,6 +1027,7 @@ mod tests {
             "edit.transform",
             "history.undo",
             "fidelity.check",
+            "batch.check",
             "render.tiles",
             "render.cancel",
         ] {
@@ -1008,6 +1040,7 @@ mod tests {
             "doc.open",
             "doc.createBlank",
             "doc.exportTemplate",
+            "batch.prepare",
             "tile.fetch",
             "bench.echo",
             "bench.stall",

@@ -241,6 +241,10 @@ names! {
         COMP_PLACE_IMAGE = "comp.placeImage";
         COMP_UPDATE = "comp.update";
         FIDELITY_CHECK = "fidelity.check";
+        /// 按序号批量生成前的检查和预览（《接口协议》6.12）。只读。
+        BATCH_CHECK = "batch.check";
+        /// 主进程用：再检查一遍，通过了就把文档现在的样子写成任务进程读的模板（《接口协议》6.12）。
+        BATCH_PREPARE = "batch.prepare";
         OCR_PAGE = "ocr.page";
         OCR_APPLY_LAYER = "ocr.applyLayer";
         OCR_PAGE_KINDS = "ocr.pageKinds";
@@ -278,6 +282,12 @@ names! {
         /// 主进程发：引擎连续几次都没能重新拉起来，参数见 [`EngineFailed`]。
         /// 《接口协议》里还没有这个事件。
         ENGINE_FAILED = "engine.failed";
+        /// 主进程发：任务进程做完了几张，参数见 [`JobProgress`]。
+        JOB_PROGRESS = "job.progress";
+        /// 主进程发：任务做完了，结果已经打开，参数见 [`JobDone`]。
+        JOB_DONE = "job.done";
+        /// 主进程发：任务失败或者取消了，参数见 [`JobFailed`]。
+        JOB_FAILED = "job.failed";
     }
 }
 
@@ -812,7 +822,7 @@ pub struct ComponentValues {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct ComponentInfo {
-    /// `text`、`date`、`checkbox`、`code128`、`qr`、`textstamp`、`container`、`blno`、`awb` 或 `amountwords`。
+    /// `text`、`date`、`checkbox`、`code128`、`qr`、`textstamp`、`container`、`blno`、`awb`、`amountwords` 或 `serial`。
     #[serde(rename = "type")]
     pub kind: String,
     pub params: ComponentValues,
@@ -1497,6 +1507,136 @@ pub struct EngineRestored {
 #[ts(export)]
 pub struct EngineFailed {
     pub message: String,
+}
+
+// ---- 批量生成（《接口协议》6.12）----
+
+/// `batch.check` 的参数：总数、起始值、步长都没给时按模板里第一个序号组件的参数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BatchCheckParams {
+    pub doc_id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub total: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub start: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub step: Option<u64>,
+}
+
+/// 预览的一行：这一张的序号，和每个随序号变的组件写出来的文字（顺序同 `columns`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BatchPreviewRow {
+    pub n: u64,
+    pub values: Vec<String>,
+}
+
+/// 有一张的一个组件检查不通过。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BatchProblem {
+    pub n: u64,
+    /// 模板的第几页（0 起，按显示的先后）。
+    pub page: u32,
+    /// 组件叫什么，模板不止一页时带着页号。
+    pub component: String,
+    /// 哪个参数。
+    pub key: String,
+    pub message: String,
+}
+
+/// `batch.check` 的返回值。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BatchCheckResult {
+    /// 用的总数、起始值、步长。
+    pub total: u32,
+    pub start: u64,
+    pub step: u64,
+    /// 模板有几页；每一张是这么多页。
+    pub pages: u32,
+    /// 随序号变的组件（序号组件、内容里写了 `{n}` 或 `{N}` 的组件）；空的说明每一张都一样。
+    pub columns: Vec<String>,
+    /// 前 3 张和最后一张。
+    pub preview: Vec<BatchPreviewRow>,
+    /// 检查不通过的，按序号，最多 100 条；`problemCount` 是总条数。
+    pub problems: Vec<BatchProblem>,
+    pub problem_count: u32,
+}
+
+/// `batch.prepare` 的参数（只有主进程能调）：`path` 是任务进程要读的模板写到哪里。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchPrepareParams {
+    pub doc_id: u32,
+    pub path: String,
+    pub total: u32,
+    pub start: u64,
+    pub step: u64,
+}
+
+/// 主进程交给任务进程（引擎程序带 `--job` 启动）的活，从标准输入读一行 JSON（方案 3.3）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum JobSpec {
+    /// 按序号批量生成：读 `source`（`batch.prepare` 写的），结果写到 `output`。
+    #[serde(rename_all = "camelCase")]
+    BatchSerial {
+        source: String,
+        output: String,
+        total: u32,
+        start: u64,
+        step: u64,
+    },
+}
+
+/// 任务进程往标准输出写的一行 JSON。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum JobLine {
+    /// 做完了几张。
+    Progress { done: u32, total: u32 },
+    /// 做完了，结果已经写好；`pages` 是结果的页数。
+    Done { pages: u32 },
+    /// 做不成，说明可以直接给用户看。
+    Failed { message: String },
+}
+
+/// `job.progress` 事件的参数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct JobProgress {
+    pub job_id: u32,
+    pub done: u32,
+    pub total: u32,
+}
+
+/// `job.done` 事件的参数：批量生成的结果已经作为新文档（草稿）打开。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct JobDone {
+    pub job_id: u32,
+    pub document: DocInfo,
+}
+
+/// `job.failed` 事件的参数。`cancelled` 为真时是用户取消的，不用再提示。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct JobFailed {
+    pub job_id: u32,
+    pub message: String,
+    pub cancelled: bool,
 }
 
 // ---- 基准 ----

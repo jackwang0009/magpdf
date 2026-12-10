@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod amount_component;
+pub mod batch;
 mod checkbox;
 pub mod component;
 mod date_component;
@@ -14,6 +15,7 @@ pub mod ocr_layer;
 pub mod roundtrip;
 pub mod save;
 pub mod scan_page;
+mod serial_component;
 mod text_block;
 mod text_stamp;
 

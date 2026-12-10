@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use crate::ocr::OcrBitmap;
 use anyhow::{Context, Result};
+use magpdf_engine::batch::{self, BatchError, BatchReport, SerialBatch};
 use magpdf_engine::component::{CheckboxOptions, ComponentKind, ComponentSpec, OwnedValue};
 use magpdf_engine::edit::{
     Change, EditError, History, HitMode, ObjectId, ObjectStyle, ObjectSummary, ObjectText, Session,
@@ -86,6 +87,8 @@ pub enum EngineError {
     Edit(#[from] EditError),
     #[error(transparent)]
     Save(#[from] SaveError),
+    #[error(transparent)]
+    Batch(#[from] BatchError),
 }
 
 /// 一条修改文档的操作。
@@ -434,6 +437,19 @@ pub enum Job {
         path: Option<String>,
         mode: Option<SaveMode>,
         reply: Reply<SaveOutcome>,
+    },
+    /// 按序号批量生成前的检查（`batch.check`）。
+    BatchCheck {
+        doc_id: u32,
+        batch: Option<SerialBatch>,
+        reply: Reply<BatchReport>,
+    },
+    /// 再检查一遍，通过了就把文档现在的样子写到 `path`（`batch.prepare`），回模板的页数。
+    BatchPrepare {
+        doc_id: u32,
+        path: String,
+        batch: SerialBatch,
+        reply: Reply<u32>,
     },
     /// 把这几页另存成新文件，回写出的字节数。
     ExtractPages {
@@ -809,6 +825,36 @@ impl EngineHandle {
         .await
     }
 
+    /// 按序号批量生成前的检查（见 [`batch::check`]）。
+    pub async fn batch_check(
+        &self,
+        doc_id: u32,
+        batch: Option<SerialBatch>,
+    ) -> std::result::Result<BatchReport, EngineError> {
+        self.ask(|reply| Job::BatchCheck {
+            doc_id,
+            batch,
+            reply,
+        })
+        .await
+    }
+
+    /// 再检查一遍，有一张不通过就报错；通过了把文档现在的样子（连同没保存的修改）写到 `path`，给任务进程读。
+    pub async fn batch_prepare(
+        &self,
+        doc_id: u32,
+        path: String,
+        batch: SerialBatch,
+    ) -> std::result::Result<u32, EngineError> {
+        self.ask(|reply| Job::BatchPrepare {
+            doc_id,
+            path,
+            batch,
+            reply,
+        })
+        .await
+    }
+
     pub async fn create_blank(
         &self,
         path: String,
@@ -1117,6 +1163,27 @@ impl PdfiumState {
                 reply,
             } => {
                 let _ = reply.send(self.extract_pages(doc_id, &page_ids, &path));
+            }
+            Job::BatchCheck {
+                doc_id,
+                batch,
+                reply,
+            } => {
+                let _ = reply.send(self.find(doc_id).and_then(|d| {
+                    Ok(batch::check(
+                        d.session.document(),
+                        d.session.pages(),
+                        batch,
+                    )?)
+                }));
+            }
+            Job::BatchPrepare {
+                doc_id,
+                path,
+                batch,
+                reply,
+            } => {
+                let _ = reply.send(self.batch_prepare(doc_id, &path, batch));
             }
             Job::Style { doc_id, id, reply } => {
                 let _ = reply.send(self.find_mut(doc_id).and_then(|d| Ok(d.session.style(id)?)));
@@ -1858,6 +1925,28 @@ impl PdfiumState {
         let bytes = d.session.extract_pages(&pages)?;
         write_replacing(target, &bytes).map_err(SaveError::Io)?;
         Ok(bytes.len() as u64)
+    }
+}
+
+impl PdfiumState {
+    fn batch_prepare(
+        &self,
+        doc_id: u32,
+        path: &str,
+        batch: SerialBatch,
+    ) -> std::result::Result<u32, EngineError> {
+        let d = self.find(doc_id)?;
+        let report = batch::check(d.session.document(), d.session.pages(), Some(batch))?;
+        if let Some(problem) = report.problems.first() {
+            return Err(BatchError::Invalid(format!(
+                "序号 {} 的{}：{}",
+                problem.n, problem.component, problem.message
+            ))
+            .into());
+        }
+        let bytes = d.session.extract_pages(d.session.pages())?;
+        write_replacing(std::path::Path::new(path), &bytes).map_err(SaveError::Io)?;
+        Ok(u32::try_from(report.pages).unwrap_or(u32::MAX))
     }
 }
 

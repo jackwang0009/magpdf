@@ -795,7 +795,8 @@ export class FakeEngine {
       comp.type === 'date' ||
       comp.type === 'checkbox' ||
       FREIGHT_COMPONENTS.includes(comp.type) ||
-      comp.type === 'amountwords'
+      comp.type === 'amountwords' ||
+      comp.type === 'serial'
     ) {
       kind = comp.type === 'date' ? 'text' : 'form';
       const { width, height } = mockComponentObject(String(id), comp.type, comp.params, {

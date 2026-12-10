@@ -1,5 +1,6 @@
 import { ERROR_CODE, EVENT, METHOD, OBJ_LIST_MAX } from '@magpdf/protocol';
 import type {
+  BatchCheckResult,
   Color,
   CompPlaceImageParams,
   CompPlaceParams,
@@ -27,6 +28,9 @@ import type {
   HistoryJumpParams,
   HistoryList,
   HistoryParams,
+  JobDone,
+  JobFailed,
+  JobProgress,
   ObjDetail,
   ObjGetParams,
   ObjListParams,
@@ -83,6 +87,8 @@ import type {
 import type { Point, Rect } from '../geometry';
 import { format, t } from '../i18n';
 import type {
+  BatchHost,
+  BatchParams,
   EditorHost,
   HostNotice,
   RecoverableDocument,
@@ -147,6 +153,18 @@ export interface EngineSessionOptions {
     docId: number,
     pageIds: readonly number[],
   ) => Promise<PageExtractResult | null>;
+  /**
+   * 按序号批量生成：主进程让引擎再检查一遍、写出模板，起任务进程，返回任务编号；进度和结果走 `job.*` 事件
+   * （方案 3.3、11.7）。检查不通过时拒绝。不给就没有批量生成。
+   */
+  readonly startBatch?: (
+    docId: number,
+    total: number,
+    start: number,
+    step: number,
+  ) => Promise<number>;
+  /** 取消任务：主进程结束任务进程，随后来 `job.failed`。 */
+  readonly cancelJob?: (jobId: number) => Promise<void>;
   /** 订阅“用户要关掉程序”（主进程拦下了关窗）。返回取消订阅的函数。不给就没有关窗前的询问。 */
   readonly exitRequests?: (listener: () => void) => () => void;
   /** 问过之后让主进程真的关掉程序。 */
@@ -263,6 +281,10 @@ export class EngineSession implements EditorHost {
   readonly insertPagesFromFile?: (documentId: string, at: number) => Promise<boolean>;
   /** 提取页面（见 {@link EditorHost.extractPages}）。主进程弹不了对话框时没有。 */
   readonly extractPages?: (documentId: string, pages: readonly number[]) => Promise<boolean>;
+  /** 按序号批量生成（见 {@link EditorHost.batch}）。主进程起不了任务进程时没有。 */
+  readonly batch?: BatchHost;
+  /** 做完了的任务：`job.done`、`job.failed` 可能比 `startBatch` 的返回先到，那样就不再记进度。 */
+  private readonly finishedJobs = new Set<number>();
 
   constructor(options: EngineSessionOptions) {
     this.options = options;
@@ -286,6 +308,14 @@ export class EngineSession implements EditorHost {
     if (insertPagesFromFile) {
       this.insertPagesFromFile = (documentId, at) =>
         this.insertFromFile(documentId, at, insertPagesFromFile);
+    }
+    const { startBatch, cancelJob } = options;
+    if (startBatch && cancelJob) {
+      this.batch = {
+        check: (documentId, params) => this.checkBatch(documentId, params),
+        start: (documentId, params) => this.startBatch(documentId, params, startBatch),
+        cancel: (jobId) => void cancelJob(jobId).catch(() => undefined),
+      };
     }
     if (options.exitRequests && options.exitApp) {
       this.onExitRequest = options.exitRequests;
@@ -852,6 +882,54 @@ export class EngineSession implements EditorHost {
    * 提取页面：排在这份文档的修改命令后面（存的是改完的样子），主进程弹对话框、让引擎存成新文件。成功了状态栏
    * 说一声，失败弹提示；用户取消、失败时得到 false。
    */
+  /** 排在这份文档已经提交的修改后面问引擎，模板是改完的样子。 */
+  private afterEdits<T>(documentId: string, ask: (docId: number) => Promise<T>): Promise<T> {
+    const document = this.documents.get(documentId);
+    if (!document) return Promise.reject(new Error(t.batch.unavailable));
+    return new Promise<T>((resolve, reject) => {
+      document.queue = document.queue.then(async () => {
+        try {
+          if (document.docId === null) throw new Error(t.batch.unavailable);
+          resolve(await ask(document.docId));
+        } catch (error) {
+          reject(error);
+        }
+      });
+    });
+  }
+
+  private checkBatch(documentId: string, params?: BatchParams): Promise<BatchCheckResult> {
+    return this.afterEdits(documentId, (docId) =>
+      this.transport.request<BatchCheckResult>(METHOD.BATCH_CHECK, { docId, ...params }),
+    );
+  }
+
+  private async startBatch(
+    documentId: string,
+    params: BatchParams,
+    start: NonNullable<EngineSessionOptions['startBatch']>,
+  ): Promise<void> {
+    const jobId = await this.afterEdits(documentId, (docId) =>
+      start(docId, params.total, params.start, params.step),
+    );
+    if (!this.finishedJobs.has(jobId)) {
+      this.store.getState().setBatchJob({ jobId, done: 0, total: params.total });
+    }
+  }
+
+  private onJobProgress(progress: JobProgress): void {
+    const job = this.store.getState().batchJob;
+    if (job?.jobId !== progress.jobId) return;
+    this.store.getState().setBatchJob({ ...job, done: progress.done, total: progress.total });
+  }
+
+  /** 任务结束了：进度拿掉；做完了打开结果，失败了告诉用户。 */
+  private onJobEnded(jobId: number): void {
+    this.finishedJobs.add(jobId);
+    const state = this.store.getState();
+    if (state.batchJob?.jobId === jobId) state.setBatchJob(null);
+  }
+
   private extract(
     documentId: string,
     pages: readonly number[],
@@ -1716,6 +1794,29 @@ export class EngineSession implements EditorHost {
           format(t.host.engineFailed, { reason: (event.params as EngineFailed).message }),
         );
         break;
+      case EVENT.JOB_PROGRESS:
+        this.onJobProgress(event.params as JobProgress);
+        break;
+      case EVENT.JOB_DONE: {
+        const done = event.params as JobDone;
+        this.onJobEnded(done.jobId);
+        this.adopt(done.document).then(
+          () =>
+            this.store
+              .getState()
+              .setStatusMessage(format(t.batch.done, { n: done.document.pageCount })),
+          (error: unknown) =>
+            this.notify('error', format(t.host.openFailed, { reason: describeError(error) })),
+        );
+        break;
+      }
+      case EVENT.JOB_FAILED: {
+        const failed = event.params as JobFailed;
+        this.onJobEnded(failed.jobId);
+        if (failed.cancelled) this.store.getState().setStatusMessage(t.batch.cancelled);
+        else this.notify('error', format(t.batch.failed, { reason: failed.message }));
+        break;
+      }
       default:
         break;
     }

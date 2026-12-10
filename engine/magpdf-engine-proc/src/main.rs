@@ -4,7 +4,9 @@
 //! ```text
 //! magpdf-engine --pipe <管道名> --session <会话 ID>
 //!              [--recovery <恢复文件路径>] [--slots <槽位数>]
+//! magpdf-engine --job
 //! ```
+//! 带 `--job` 时是任务进程（[`job`]）：从标准输入读一个任务，做完就退出。
 //!
 //! 结构：
 //! - 主线程跑 tokio 运行时，负责管道通信：读帧、JSON 解码、派发、编码、写帧；
@@ -13,6 +15,7 @@
 #![forbid(unsafe_code)]
 
 mod bench;
+mod job;
 mod ocr;
 mod ocr_cache;
 mod pdfium_thread;
@@ -35,6 +38,9 @@ fn main() -> Result<()> {
         .with_target(false)
         .init();
 
+    if std::env::args().nth(1).as_deref() == Some("--job") {
+        std::process::exit(job::run()?);
+    }
     let config = EngineConfig::from_args(std::env::args().skip(1))?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

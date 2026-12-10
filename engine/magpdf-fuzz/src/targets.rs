@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use magpdf_components::amount_words;
 use magpdf_components::params::{self, Value as ParamValue};
 use magpdf_components::qr;
+use magpdf_components::template::{self, Vars};
 use magpdf_content::content::Content;
 use magpdf_content::map::resources::{ExtGState, FontLookup, XObjectKind};
 use magpdf_content::map::{Detail, ObjKind, PageMap, Resources, map_content, map_page};
@@ -381,13 +382,28 @@ pub fn component_params(data: &[u8]) {
                         "{content:?} 写不出来"
                     );
                 }
+                // 通过检查的模板一定填得出来（批量生成时的序号最大 99,999,999 + 9999 × 9999，补零到 8 位）
+                for param in def.params.iter().filter(|param| param.template) {
+                    if let Some(ParamValue::Str(text)) = lookup(&values, param.key) {
+                        for vars in [Vars::default(), Vars::new(199_970_000, 8, 10_000)] {
+                            assert!(template::fill(text, &vars).is_ok(), "{text:?} 填不出来");
+                        }
+                    }
+                }
             }
         }
     }
-    if let Some(Json::String(content)) = values.get("content")
-        && let Some(level) = qr::correction_level("M")
-    {
-        let _ = qr::encode(content, level);
+    if let Some(Json::String(content)) = values.get("content") {
+        if let Some(level) = qr::correction_level("M") {
+            let _ = qr::encode(content, level);
+        }
+        // 批量生成写进结果的内容是填好再转义的：转义之后再填一次要原样回来
+        let escaped = template::escape(content);
+        assert_eq!(
+            template::fill(&escaped, &Vars::default()).as_deref(),
+            Ok(content.as_str())
+        );
+        let _ = template::uses(content);
     }
 }
 

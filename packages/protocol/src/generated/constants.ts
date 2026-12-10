@@ -37,6 +37,8 @@ export const METHOD = {
   COMP_PLACE_IMAGE: 'comp.placeImage',
   COMP_UPDATE: 'comp.update',
   FIDELITY_CHECK: 'fidelity.check',
+  BATCH_CHECK: 'batch.check',
+  BATCH_PREPARE: 'batch.prepare',
   OCR_PAGE: 'ocr.page',
   OCR_APPLY_LAYER: 'ocr.applyLayer',
   OCR_PAGE_KINDS: 'ocr.pageKinds',
@@ -62,6 +64,9 @@ export const EVENT = {
   ENGINE_RESTARTING: 'engine.restarting',
   ENGINE_RESTORED: 'engine.restored',
   ENGINE_FAILED: 'engine.failed',
+  JOB_PROGRESS: 'job.progress',
+  JOB_DONE: 'job.done',
+  JOB_FAILED: 'job.failed',
 } as const;
 
 /** 错误码（《接口协议》第 8 节）。 */

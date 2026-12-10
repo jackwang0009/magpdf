@@ -14,6 +14,7 @@ use crate::ocr::Recognizer;
 use crate::ocr_cache::OcrCache;
 use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use magpdf_engine::batch::{BatchError, BatchReport, SerialBatch};
 use magpdf_engine::component::{ComponentKind, ComponentProblem};
 use magpdf_engine::edit::{Change, EditError, HitMode, ObjectId, ObjectSummary, ZOrder};
 use magpdf_engine::image_component::{ImageAsset, ImageKind};
@@ -895,6 +896,38 @@ async fn handle_request(
             };
             Ok(Some(frame::response_ok(id, &result)))
         }
+        method::BATCH_CHECK => {
+            let p: messages::BatchCheckParams = decode(params)?;
+            let batch =
+                (p.total.is_some() || p.start.is_some() || p.step.is_some()).then(|| SerialBatch {
+                    total: p.total.unwrap_or(1),
+                    start: p.start.unwrap_or(1),
+                    step: p.step.unwrap_or(1),
+                });
+            let report = engine
+                .engine
+                .batch_check(p.doc_id, batch)
+                .await
+                .map_err(map_engine_error)?;
+            Ok(Some(frame::response_ok(id, &batch_result(report))))
+        }
+        method::BATCH_PREPARE => {
+            let p: messages::BatchPrepareParams = decode(params)?;
+            let batch = SerialBatch {
+                total: p.total,
+                start: p.start,
+                step: p.step,
+            };
+            let pages = engine
+                .engine
+                .batch_prepare(p.doc_id, p.path, batch)
+                .await
+                .map_err(map_engine_error)?;
+            Ok(Some(frame::response_ok(
+                id,
+                &serde_json::json!({ "pages": pages }),
+            )))
+        }
         method::PAGE_MOVE => {
             let p: messages::PageMoveParams = decode(params)?;
             if p.page_ids.is_empty() {
@@ -1617,9 +1650,45 @@ fn rgb_bytes(color: &Color) -> std::result::Result<(u8, u8, u8), RpcError> {
     Ok((byte(r), byte(g), byte(b)))
 }
 
+/// 批量生成前检查的结果，换成协议的样子。
+fn batch_result(report: BatchReport) -> messages::BatchCheckResult {
+    let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    messages::BatchCheckResult {
+        total: report.batch.total,
+        start: report.batch.start,
+        step: report.batch.step,
+        pages: count(report.pages),
+        columns: report.columns,
+        preview: report
+            .preview
+            .into_iter()
+            .map(|row| messages::BatchPreviewRow {
+                n: row.n,
+                values: row.values,
+            })
+            .collect(),
+        problems: report
+            .problems
+            .into_iter()
+            .map(|problem| messages::BatchProblem {
+                n: problem.n,
+                page: count(problem.page),
+                component: problem.component,
+                key: problem.key.to_owned(),
+                message: problem.message,
+            })
+            .collect(),
+        problem_count: count(report.problem_count),
+    }
+}
+
 fn map_engine_error(e: EngineError) -> RpcError {
     if let EngineError::InvalidArgument(message) = e {
         return RpcError::new(ErrorCode::InvalidArgument, message);
+    }
+    // 总数不对、有一张检查不通过：说法是写给用户看的
+    if let EngineError::Batch(batch @ (BatchError::Invalid(_) | BatchError::Build(_))) = &e {
+        return RpcError::new(ErrorCode::InvalidArgument, batch.to_string());
     }
     if let EngineError::Edit(EditError::Component(problem)) = &e {
         return comp_invalid(problem);
@@ -1660,6 +1729,11 @@ fn map_engine_error(e: EngineError) -> RpcError {
             with_password,
         } => open_error_code(error, *with_password),
         EngineError::Render(_) => ErrorCode::Internal,
+        EngineError::Batch(BatchError::Cancelled) => ErrorCode::Cancelled,
+        EngineError::Batch(BatchError::Invalid(_) | BatchError::Build(_)) => {
+            ErrorCode::InvalidArgument
+        }
+        EngineError::Batch(BatchError::Pdfium(_)) => ErrorCode::Internal,
         EngineError::VersionConflict { .. } => ErrorCode::VersionConflict,
         EngineError::Edit(edit) => edit_error_code(edit),
         EngineError::Save(SaveError::Signed) => ErrorCode::SignedFullSave,

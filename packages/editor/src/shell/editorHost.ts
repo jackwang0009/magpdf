@@ -1,4 +1,5 @@
 import { createContext, useContext } from 'react';
+import type { BatchCheckResult } from '@magpdf/protocol';
 import type { TileProvider } from '../canvas/tileProvider';
 import type { DocumentEditor } from '../document/documentEditor';
 import type { OcrLanguage } from '../document/ocr';
@@ -107,6 +108,37 @@ export interface EditorHost {
   readonly settings?: SettingsHost;
   /** 本机模板库和真实 PDF 草稿。 */
   readonly templates?: TemplateHost;
+  /** 按序号批量生成（方案 11.7）。宿主没有这一项时菜单里没有“批量生成…”。 */
+  readonly batch?: BatchHost;
+}
+
+/** 总数、起始值、步长（《组件参数定义》4.5）。 */
+export interface BatchParams {
+  readonly total: number;
+  readonly start: number;
+  readonly step: number;
+}
+
+/** 正在进行的批量生成（状态栏上显示进度）。 */
+export interface BatchJob {
+  readonly jobId: number;
+  readonly done: number;
+  readonly total: number;
+}
+
+export interface BatchHost {
+  /**
+   * 生成前检查和预览（`batch.check`）：每一张都按参数定义查一遍，给出前 3 张和最后一张的样子。`params` 不给时
+   * 按模板里的序号组件。不是宿主打开的文档、总数不对时拒绝。
+   */
+  check(documentId: string, params?: BatchParams): Promise<BatchCheckResult>;
+  /**
+   * 开始生成：在任务进程里做，编辑照常。检查不通过时拒绝，原因可以直接显示；开始了就完成，进度在 store 的
+   * `batchJob`，做完了新文档自动打开，失败时提示用户。
+   */
+  start(documentId: string, params: BatchParams): Promise<void>;
+  /** 取消正在进行的批量生成。 */
+  cancel(jobId: number): void;
 }
 
 export interface TemplateEntry {

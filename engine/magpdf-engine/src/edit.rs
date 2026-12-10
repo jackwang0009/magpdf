@@ -27,9 +27,11 @@ use pdfium_sys::{
 };
 
 use crate::compare::{Thresholds, compare};
-use crate::component::{BuildError, ComponentKind, ComponentProblem, ComponentSpec};
+use crate::component::{BuildError, ComponentProblem, ComponentSpec, Placement};
 use crate::image_component::{ImageAsset, ImageInfo, ImageKind, check_opacity};
 use crate::ocr_layer::{self, LayerError, OcrLayer, is_ocr_layer};
+use crate::serial_component;
+use magpdf_components::template::Vars;
 
 /// 对象在一次会话内的稳定编号（《接口协议》5.1）。只在会话内有效，不写进文件。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -948,8 +950,22 @@ impl<'lib> Session<'lib> {
         at: (f32, f32),
     ) -> Result<(ObjectId, Change)> {
         spec.validate().map_err(EditError::Component)?;
+        // 一页最多一个序号组件（《组件参数定义》2.3）；放上去之后，这一页引用了 {n}、{N} 的组件跟着变
+        let follow = match spec.serial_vars() {
+            Some(vars) => {
+                self.doc.release_pages(KEPT_PAGES);
+                if serial_component::find_serial(&self.doc.keep_page(page)?).is_some() {
+                    return Err(EditError::Component(ComponentProblem {
+                        key: "type",
+                        message: "这一页已经有序号组件了，一页只能放一个".to_owned(),
+                    }));
+                }
+                self.follow_serial(page, None, &vars)?
+            }
+            None => Vec::new(),
+        };
         let label = format!("置入{}", spec.kind.display_name());
-        self.place_object(page, label.trim_end().to_owned(), |page| {
+        self.place_object(page, label.trim_end().to_owned(), follow, |page| {
             spec.build(page, at.0, at.1)
         })
     }
@@ -963,9 +979,12 @@ impl<'lib> Session<'lib> {
         at: (f32, f32),
     ) -> Result<(ObjectId, Change)> {
         let geometry = self.doc.page_geometry(page)?;
-        self.place_object(page, kind.placement_label().to_owned(), |page| {
-            image.build(kind, page, geometry, at)
-        })
+        self.place_object(
+            page,
+            kind.placement_label().to_owned(),
+            Vec::new(),
+            |page| image.build(kind, page, geometry, at),
+        )
     }
 
     /// 调整图片印章或签名的不透明度（0.3–1），对象、图像流和变换都不动。
@@ -990,10 +1009,12 @@ impl<'lib> Session<'lib> {
         })
     }
 
+    /// 新对象插在页面最上面，和 `follow`（同时要做的别的几步）记成一步撤销。
     fn place_object<E: Into<EditError>>(
         &mut self,
         page: usize,
         label: String,
+        follow: Vec<Atom>,
         build: impl FnOnce(&Page<'_>) -> std::result::Result<DetachedObject, E>,
     ) -> Result<(ObjectId, Change)> {
         self.doc.release_pages(KEPT_PAGES);
@@ -1007,16 +1028,77 @@ impl<'lib> Session<'lib> {
         let _ = page_ids(&mut self.ids, &mut self.next_id, page, count);
         self.next_id += 1;
         let id = ObjectId(self.next_id);
-        let mut atom = Atom::Insert {
+        let mut atoms = vec![Atom::Insert {
             id,
             slot: (page, count),
             object: Some(object),
-        };
+        }];
+        atoms.extend(follow);
         let mut log = ChangeLog::default();
-        self.apply(&mut atom, true, &mut log)?;
+        self.apply_all(&mut atoms, &mut log)?;
         self.created.insert(id);
-        self.record(label, vec![atom]);
+        self.record(label, atoms);
         Ok((id, log.finish(self.version)))
+    }
+
+    /// 依次做这几步；有一步失败就把做了的撤回去。
+    fn apply_all(&mut self, atoms: &mut [Atom], log: &mut ChangeLog) -> Result<()> {
+        for i in 0..atoms.len() {
+            if let Err(err) = self.apply(&mut atoms[i], true, log) {
+                let mut scratch = ChangeLog::default();
+                for atom in atoms[..i].iter_mut().rev() {
+                    let _ = self.apply(atom, false, &mut scratch);
+                }
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    /// 序号组件变了（置入、改参数）：这一页上引用了 `{n}`、`{N}` 的组件按新的 `vars` 重新生成（《组件参数定义》
+    /// 2.3），返回换掉它们的几步，和序号组件的那一步记在一起。`skip` 是序号组件自己的层级序号。
+    /// 只能叠加内容的页上，打开时就有的组件不动（改不了），显示的还是原来的序号。
+    fn follow_serial(
+        &mut self,
+        page: usize,
+        skip: Option<usize>,
+        vars: &Vars,
+    ) -> Result<Vec<Atom>> {
+        let candidates: Vec<(usize, ObjectId)> = {
+            let page_obj = self.doc.keep_page(page)?;
+            let count = page_obj.object_count();
+            let ids = page_ids(&mut self.ids, &mut self.next_id, page, count).to_vec();
+            page_obj
+                .objects()
+                .enumerate()
+                .filter(|(z, object)| {
+                    Some(*z) != skip
+                        && ComponentSpec::read(object).is_some_and(|spec| spec.uses_placeholders())
+                })
+                .filter_map(|(z, _)| Some((z, *ids.get(z)?)))
+                .collect()
+        };
+        let editable = candidates.iter().all(|(_, id)| self.created.contains(id))
+            || self.check_fidelity(page)?.is_none();
+        let page_obj = self.doc.keep_page(page)?;
+        let mut atoms = Vec::new();
+        for (z, id) in candidates {
+            if !editable && !self.created.contains(&id) {
+                continue;
+            }
+            let object = page_obj.object(z).ok_or(EditError::NoObject(id))?;
+            let current = ComponentSpec::read(&object).ok_or(EditError::NotComponent(id))?;
+            let replacement = Placement::of(&page_obj, &object, &current)?.rebuild(
+                &page_obj,
+                &current,
+                Some(vars),
+            )?;
+            atoms.push(Atom::Replace {
+                id,
+                spare: Some(replacement),
+            });
+        }
+        Ok(atoms)
     }
 
     /// 这几页是不是扫描页（方案 6.1，见 [`crate::scan_page`]）。有修改的页按修改后的样子判断。
@@ -1565,56 +1647,18 @@ impl<'lib> Session<'lib> {
             let page_obj = self.doc.keep_page(page)?;
             let object = page_obj.object(z).ok_or(EditError::NoObject(id))?;
             let current = ComponentSpec::read(&object).ok_or(EditError::NotComponent(id))?;
-            let bounds = object.bounds().ok_or(EditError::NoObject(id))?;
-            // 包围盒的左上角不一定是放置时的锚点（文字的顶边在字形上）。按现在的参数在原点生成一份，
-            // 量出包围盒相对锚点偏了多少，减回去就是锚点；不然每改一次文字都会往下漂。
-            let (left, top) = match current.kind {
-                ComponentKind::Qr
-                | ComponentKind::TextStamp
-                | ComponentKind::Date
-                | ComponentKind::Checkbox
-                | ComponentKind::Container
-                | ComponentKind::BlNo
-                | ComponentKind::Awb
-                | ComponentKind::AmountWords => (bounds.left, bounds.top),
-                _ => {
-                    let probe = current.build(&page_obj, 0.0, 0.0)?;
-                    let offset = probe.as_object().bounds().ok_or(EditError::NoObject(id))?;
-                    (bounds.left - offset.left, bounds.top - offset.top)
-                }
-            };
-            let replacement = spec.build(&page_obj, left, top)?;
-            if current.kind == spec.kind {
-                match current.kind {
-                    ComponentKind::Date => crate::component::preserve_top_anchor(
-                        &object,
-                        &replacement.as_object(),
-                        current.size,
-                        spec.size,
-                    )?,
-                    ComponentKind::TextStamp
-                    | ComponentKind::Checkbox
-                    | ComponentKind::Container
-                    | ComponentKind::BlNo
-                    | ComponentKind::Awb
-                    | ComponentKind::AmountWords => {
-                        crate::component::preserve_form_top_anchor(
-                            &object,
-                            &replacement.as_object(),
-                        )?;
-                    }
-                    _ => {}
-                }
-            }
-            replacement
+            Placement::of(&page_obj, &object, &current)?.rebuild(&page_obj, spec, None)?
         };
-        let mut atom = Atom::Replace {
+        let mut atoms = vec![Atom::Replace {
             id,
             spare: Some(replacement),
-        };
+        }];
+        if let Some(vars) = spec.serial_vars() {
+            atoms.extend(self.follow_serial(page, Some(z), &vars)?);
+        }
         let mut log = ChangeLog::default();
-        self.apply(&mut atom, true, &mut log)?;
-        self.record(format!("改{}参数", spec.kind.display_name()), vec![atom]);
+        self.apply_all(&mut atoms, &mut log)?;
+        self.record(format!("改{}参数", spec.kind.display_name()), atoms);
         Ok(log.finish(self.version))
     }
 
@@ -4032,6 +4076,112 @@ mod tests {
 
     /// 大写数量与金额：默认是英文数量；改成人民币大写、再改成带行宽的英文金额，左上角不动，长的分几行；
     /// 存盘再打开参数都在。
+    /// 序号组件按预览序号显示；同一页上内容里写了 {n}、{N} 的组件跟着它显示（《组件参数定义》2.3），
+    /// 序号组件放上去、改参数时一起换，记成同一步撤销。一页只能放一个序号组件。
+    #[test]
+    fn serial_components_drive_placeholders_on_their_page() {
+        use crate::component::OwnedValue;
+        let number = |value: f64| OwnedValue::Number(value);
+        let page_text = |session: &Session<'_>| {
+            let page = session.doc.keep_page(0).unwrap();
+            let chars = page.text().unwrap();
+            let all: String = (0..chars.char_count())
+                .filter_map(|index| chars.unicode(index).and_then(char::from_u32))
+                .collect();
+            all.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        with_session(|session| {
+            let (text_id, _) = session
+                .place_component(0, &text_spec("CTN {n} OF {N} {{x}}", 10.0), (20.0, 90.0))
+                .unwrap();
+            assert!(
+                page_text(session).contains("CTN 1 OF 1 {x}"),
+                "{}",
+                page_text(session)
+            );
+
+            let serial = ComponentSpec {
+                kind: ComponentKind::Serial,
+                content: "C/NO. {n}/{N}".to_owned(),
+                extra: [
+                    ("pad".to_owned(), number(3.0)),
+                    ("preview".to_owned(), number(7.0)),
+                    ("total".to_owned(), number(120.0)),
+                ]
+                .into(),
+                ..text_spec("", 12.0)
+            };
+            let (serial_id, _) = session.place_component(0, &serial, (20.0, 60.0)).unwrap();
+            let shown = page_text(session);
+            assert!(shown.contains("C/NO. 007/120"), "{shown}");
+            assert!(shown.contains("CTN 007 OF 120 {x}"), "{shown}");
+            let text_before = summary_of(session, text_id).unwrap().bounds.unwrap();
+
+            let next = ComponentSpec {
+                extra: [
+                    ("pad".to_owned(), number(0.0)),
+                    ("preview".to_owned(), number(8.0)),
+                    ("total".to_owned(), number(120.0)),
+                ]
+                .into(),
+                ..serial.clone()
+            };
+            session.update_component(serial_id, &next).unwrap();
+            let shown = page_text(session);
+            assert!(shown.contains("C/NO. 8/120"), "{shown}");
+            assert!(shown.contains("CTN 8 OF 120"), "{shown}");
+            let text_after = summary_of(session, text_id).unwrap().bounds.unwrap();
+            assert!((text_after.left - text_before.left).abs() < 0.5);
+            assert!((text_after.top - text_before.top).abs() < 0.5);
+            let history = session.history();
+            assert_eq!(history.entries[history.applied - 1].label, "改序号参数");
+
+            session.undo().unwrap();
+            assert!(
+                page_text(session).contains("CTN 007 OF 120"),
+                "{}",
+                page_text(session)
+            );
+            session.undo().unwrap();
+            assert!(
+                page_text(session).contains("CTN 1 OF 1"),
+                "{}",
+                page_text(session)
+            );
+            session.redo().unwrap();
+            assert!(
+                page_text(session).contains("CTN 007 OF 120"),
+                "{}",
+                page_text(session)
+            );
+
+            match session.place_component(0, &serial, (100.0, 60.0)) {
+                Err(EditError::Component(problem)) => {
+                    assert_eq!(problem.key, "type");
+                    assert!(
+                        problem.message.contains("一页只能放一个"),
+                        "{}",
+                        problem.message
+                    );
+                }
+                other => panic!("{other:?}"),
+            }
+
+            // 存盘再打开：标记内容里存的是写的样子，画出来的是换过的
+            let saved = session.save_full().unwrap();
+            let reopened =
+                pdfium_sys::Document::load_bytes(session.lib, saved.bytes.to_vec(), None).unwrap();
+            let page = reopened.page(0).unwrap();
+            let specs: Vec<ComponentSpec> = page
+                .objects()
+                .filter_map(|object| ComponentSpec::read(&object))
+                .collect();
+            assert_eq!(specs[0].content, "CTN {n} OF {N} {{x}}");
+            assert_eq!(specs[1].kind, ComponentKind::Serial);
+            assert_eq!(specs[1].resolved_extras(), serial.resolved_extras());
+        });
+    }
+
     #[test]
     fn amount_words_are_written_wrapped_and_survive_save() {
         use crate::component::{OwnedValue, PT_PER_MM};

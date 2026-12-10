@@ -1,0 +1,634 @@
+//! 按序号批量生成（方案 11.7，《组件参数定义》第 6 节）：模板的每一页按序号重复 N 遍，生成一份新文档。
+//!
+//! - 随序号变的组件：序号组件，和内容里写了 `{n}`、`{N}` 的组件（[`ComponentSpec::uses_placeholders`]）。
+//!   第 k 张（k 从 0 起）的序号是 起始值 + k × 步长；`{n}` 按这一页序号组件的补零位数写，页面上没有序号组件时
+//!   不补零。
+//! - 生成前逐张检查（[`check`]）：每一张的每个随序号变的组件都按参数定义检查一遍（[`ComponentSpec::check_drawable`]），
+//!   列出序号、第几页哪个组件、哪个参数、原因；顺带给出前几张和最后一张的预览。
+//! - 生成（[`generate`]）在任务进程里跑（方案 3.3），读的是编辑进程写出来的当前文档（连同没保存的修改），不占
+//!   编辑进程的 PDFium 线程。模板页上随序号变的组件拿掉之后，剩下的固定内容（边框、固定文字、Logo）做成一个
+//!   Form XObject，每张都引用它，只存一份；随序号变的组件每张按原来的位置重新生成（[`Placement`]），还是组件：
+//!   序号组件记着这一张的序号，别的组件的内容换成这一张的文字（花括号写两遍，不再是占位符）。
+//! - 结果是一份新文档，模板不动。
+
+use magpdf_components::params::{self, MAX_BATCH};
+use magpdf_components::template::{self, Vars};
+use pdfium_sys::{Document, Library, Matrix, Page, Rect, SaveFlags};
+
+use crate::component::{BuildError, ComponentKind, ComponentSpec, OwnedValue, Placement};
+
+/// 总数、起始值和步长。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SerialBatch {
+    pub total: u32,
+    pub start: u64,
+    pub step: u64,
+}
+
+impl SerialBatch {
+    /// 第 `k` 张（从 0 起）的序号。
+    pub fn number(&self, k: u32) -> u64 {
+        self.start + u64::from(k) * self.step
+    }
+
+    /// 范围和序号组件的参数一样（《组件参数定义》4.5）。
+    fn validate(&self) -> Result<(), BatchError> {
+        let limit = |key: &str| {
+            params::SERIAL
+                .param(key)
+                .and_then(|param| param.min.zip(param.max))
+                .unwrap_or((0.0, f64::MAX))
+        };
+        let within = |value: f64, key: &str| {
+            let (min, max) = limit(key);
+            (min..=max).contains(&value)
+        };
+        if !within(f64::from(self.total), "extra.total") {
+            return Err(BatchError::Invalid(format!("总数要在 1–{MAX_BATCH} 之间")));
+        }
+        if !within(self.start as f64, "extra.start") {
+            return Err(BatchError::Invalid("起始值要在 0–99999999 之间".to_owned()));
+        }
+        if !within(self.step as f64, "extra.step") {
+            return Err(BatchError::Invalid("步长要在 1–9999 之间".to_owned()));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum BatchError {
+    /// 总数、起始值、步长不对，或者有一张检查不通过；说明可以直接给用户看。
+    #[error("{0}")]
+    Invalid(String),
+    #[error(transparent)]
+    Pdfium(#[from] pdfium_sys::Error),
+    /// 有一张生成不出来（比如找不到字体），说明可以直接给用户看。
+    #[error("{0}")]
+    Build(String),
+    #[error("已取消")]
+    Cancelled,
+}
+
+/// 检查结果里最多列几条问题；总条数另给。
+pub const MAX_LISTED: usize = 100;
+
+/// 生成前检查的结果。
+#[derive(Debug, Clone, PartialEq)]
+pub struct BatchReport {
+    /// 用的总数、起始值、步长：没给时按模板里第一个序号组件的参数，没有序号组件时都是 1。
+    pub batch: SerialBatch,
+    /// 模板有几页；每一张是这么多页。
+    pub pages: usize,
+    /// 随序号变的组件叫什么（预览的列），按页、按层级。
+    pub columns: Vec<String>,
+    /// 前 3 张和最后一张。
+    pub preview: Vec<PreviewRow>,
+    /// 检查不通过的，按序号，最多 [`MAX_LISTED`] 条。
+    pub problems: Vec<BatchProblem>,
+    pub problem_count: usize,
+}
+
+/// 预览的一行：这一张的序号，和每个随序号变的组件写出来的文字。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewRow {
+    pub n: u64,
+    pub values: Vec<String>,
+}
+
+/// 有一张的一个组件检查不通过。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchProblem {
+    pub n: u64,
+    /// 模板的第几页（0 起，按显示的先后）。
+    pub page: usize,
+    pub component: String,
+    pub key: &'static str,
+    pub message: String,
+}
+
+/// 模板里一个随序号变的组件。
+struct Variable {
+    /// 模板的第几页（0 起，按显示的先后）。
+    page: usize,
+    /// 在那一页上的层级序号。
+    z: usize,
+    spec: ComponentSpec,
+}
+
+/// 一页模板。
+struct TemplatePage {
+    /// 这一页的 `{n}` 补几位零（这一页序号组件的参数）。
+    pad: u32,
+    variables: Vec<Variable>,
+}
+
+fn read_page(page: &Page<'_>, index: usize) -> TemplatePage {
+    let mut pad = 0;
+    let mut variables = Vec::new();
+    for (z, object) in page.objects().enumerate() {
+        let Some(spec) = ComponentSpec::read(&object) else {
+            continue;
+        };
+        if spec.kind == ComponentKind::Serial {
+            pad = spec.extra_number("pad").unwrap_or(0.0).max(0.0) as u32;
+        } else if !spec.uses_placeholders() {
+            continue;
+        }
+        variables.push(Variable {
+            page: index,
+            z,
+            spec,
+        });
+    }
+    TemplatePage { pad, variables }
+}
+
+/// 第 n 张上这个组件的参数和写出来的文字。序号组件记下这一张的序号和总数；别的组件的内容换成这一张的文字。
+fn label_spec(
+    spec: &ComponentSpec,
+    n: u64,
+    batch: &SerialBatch,
+    pad: u32,
+) -> (ComponentSpec, String) {
+    let mut label = spec.clone();
+    if spec.kind == ComponentKind::Serial {
+        for (key, value) in [
+            ("start", batch.start),
+            ("step", batch.step),
+            ("total", u64::from(batch.total)),
+            ("preview", n),
+        ] {
+            label
+                .extra
+                .insert(key.to_owned(), OwnedValue::Number(value as f64));
+        }
+        let vars = label.serial_vars().unwrap_or_default();
+        let text = template::fill(&label.content, &vars).unwrap_or_default();
+        return (label, text);
+    }
+    let vars = Vars::new(n, pad, u64::from(batch.total));
+    let text = template::fill(&spec.content, &vars).unwrap_or_default();
+    label.content = template::escape(&text);
+    (label, text)
+}
+
+fn column_name(variable: &Variable, pages: usize) -> String {
+    let name = variable.spec.kind.def().name;
+    if pages > 1 {
+        format!("第 {} 页 {name}", variable.page + 1)
+    } else {
+        name.to_owned()
+    }
+}
+
+/// 生成前逐张检查（见本模块开头）。`pages` 是模板的页（PDFium 的页序号，按显示的先后）；`batch` 没给时按模板里
+/// 第一个序号组件的参数。只读。
+pub fn check(
+    doc: &Document<'_>,
+    pages: &[usize],
+    batch: Option<SerialBatch>,
+) -> Result<BatchReport, BatchError> {
+    let template: Vec<TemplatePage> = pages
+        .iter()
+        .enumerate()
+        .map(|(index, &page)| Ok(read_page(&doc.page(page)?, index)))
+        .collect::<Result<_, BatchError>>()?;
+    let batch = batch.unwrap_or_else(|| {
+        template
+            .iter()
+            .flat_map(|page| &page.variables)
+            .find(|variable| variable.spec.kind == ComponentKind::Serial)
+            .map_or(
+                SerialBatch {
+                    total: 1,
+                    start: 1,
+                    step: 1,
+                },
+                |serial| {
+                    let number =
+                        |key: &str| serial.spec.extra_number(key).unwrap_or(1.0).max(0.0) as u64;
+                    SerialBatch {
+                        total: number("total").clamp(1, u64::from(MAX_BATCH)) as u32,
+                        start: number("start"),
+                        step: number("step").max(1),
+                    }
+                },
+            )
+    });
+    batch.validate()?;
+    let columns = template
+        .iter()
+        .flat_map(|page| &page.variables)
+        .map(|variable| column_name(variable, pages.len()))
+        .collect();
+    let mut shown: Vec<u32> = vec![0, 1, 2, batch.total - 1];
+    shown.retain(|k| *k < batch.total);
+    shown.dedup();
+    let mut preview = Vec::new();
+    let mut problems = Vec::new();
+    let mut problem_count = 0;
+    for k in 0..batch.total {
+        let n = batch.number(k);
+        let mut values = Vec::new();
+        for page in &template {
+            for variable in &page.variables {
+                let (label, text) = label_spec(&variable.spec, n, &batch, page.pad);
+                if let Err(problem) = label.check_drawable() {
+                    problem_count += 1;
+                    if problems.len() < MAX_LISTED {
+                        problems.push(BatchProblem {
+                            n,
+                            page: variable.page,
+                            component: column_name(variable, pages.len()),
+                            key: problem.key,
+                            message: problem.message,
+                        });
+                    }
+                }
+                values.push(text);
+            }
+        }
+        if shown.contains(&k) {
+            preview.push(PreviewRow { n, values });
+        }
+    }
+    Ok(BatchReport {
+        batch,
+        pages: pages.len(),
+        columns,
+        preview,
+        problems,
+        problem_count,
+    })
+}
+
+/// PDFium 的页面矩阵：PDF 用户空间到“左下角是原点”的显示坐标，`/Rotate` 和可见区域的原点都算在里面
+///（`CPDF_Page::UpdateDimensions`）。页面做成的 Form XObject 用它做 `/Matrix`，所以重新生成的组件也要按它变换。
+fn page_matrix(bounds: Rect, rotation: i32) -> Matrix {
+    let Rect {
+        left,
+        bottom,
+        right,
+        top,
+    } = bounds;
+    let (a, b, c, d, e, f) = match rotation.rem_euclid(4) {
+        0 => (1.0, 0.0, 0.0, 1.0, -left, -bottom),
+        1 => (0.0, -1.0, 1.0, 0.0, -bottom, right),
+        2 => (-1.0, 0.0, 0.0, -1.0, right, top),
+        _ => (0.0, 1.0, -1.0, 0.0, top, -left),
+    };
+    Matrix { a, b, c, d, e, f }
+}
+
+/// 生成的新文档。
+#[derive(Debug)]
+pub struct Generated {
+    pub bytes: Vec<u8>,
+    /// 几页：总数 × 模板的页数。
+    pub pages: usize,
+}
+
+/// 按序号批量生成（见本模块开头）。`source` 是模板（编辑进程写出来的当前文档）。
+/// 每生成一张调一次 `progress(做完几张, 总数)`，它返回 `false` 时停下，返回 [`BatchError::Cancelled`]。
+/// 每一张生成前不再检查，调用方先用 [`check`] 查过。
+pub fn generate(
+    lib: &Library,
+    source: Vec<u8>,
+    batch: SerialBatch,
+    mut progress: impl FnMut(u32, u32) -> bool,
+) -> Result<Generated, BatchError> {
+    batch.validate()?;
+    let src = Document::load_shared(lib, std::sync::Arc::new(source), None)?;
+    let out = Document::create(lib)?;
+    struct Prepared<'a> {
+        fixed: pdfium_sys::PageXObject<'a>,
+        width: f32,
+        height: f32,
+        matrix: Matrix,
+        pad: u32,
+        variables: Vec<(ComponentSpec, Placement)>,
+    }
+    let mut prepared = Vec::new();
+    for index in 0..src.page_count() {
+        let page = src.page(index)?;
+        let template = read_page(&page, index);
+        let mut variables = Vec::new();
+        for variable in &template.variables {
+            let object = page
+                .object(variable.z)
+                .ok_or(pdfium_sys::Error::PageObject)?;
+            let placement = Placement::of(&page, &object, &variable.spec).map_err(build_error)?;
+            variables.push((variable.spec.clone(), placement));
+        }
+        // 随序号变的组件拿掉，剩下的是各张共用的固定内容
+        for variable in template.variables.iter().rev() {
+            drop(page.detach_at(variable.z)?);
+        }
+        page.generate_content()?;
+        let bounds = page.bounding_box().unwrap_or_else(|| page.media_box());
+        prepared.push(Prepared {
+            fixed: out.xobject_from_page(&src, index)?,
+            width: page.width(),
+            height: page.height(),
+            matrix: page_matrix(bounds, page.rotation()),
+            pad: template.pad,
+            variables,
+        });
+    }
+    for k in 0..batch.total {
+        let n = batch.number(k);
+        for template in &prepared {
+            let page = out.add_blank_page(out.page_count(), template.width, template.height)?;
+            let mut fixed = template.fixed.new_form()?;
+            page.attach(&mut fixed, 0)?;
+            for (spec, placement) in &template.variables {
+                let (label, _) = label_spec(spec, n, &batch, template.pad);
+                let mut object = placement
+                    .rebuild(&page, &label, Some(&Vars::default()))
+                    .map_err(|error| {
+                        BatchError::Build(format!("序号 {n}：{}", build_error(error)))
+                    })?;
+                if template.matrix != Matrix::IDENTITY {
+                    object.as_object().transform(template.matrix)?;
+                }
+                page.attach(&mut object, page.object_count())?;
+            }
+            page.generate_content()?;
+        }
+        if !progress(k + 1, batch.total) {
+            return Err(BatchError::Cancelled);
+        }
+    }
+    Ok(Generated {
+        bytes: out.save_to_vec(SaveFlags::NO_INCREMENTAL)?,
+        pages: out.page_count(),
+    })
+}
+
+fn build_error(error: BuildError) -> BatchError {
+    match error {
+        BuildError::Pdfium(error) => BatchError::Pdfium(error),
+        other => BatchError::Build(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pdfium_sys::{Document, Library, Page, Rect};
+
+    use super::*;
+    use crate::component::{ComponentKind, ComponentSpec, OwnedValue};
+    use crate::edit::Session;
+
+    fn spec(kind: ComponentKind, content: &str, size: f32) -> ComponentSpec {
+        ComponentSpec {
+            kind,
+            content: content.to_owned(),
+            size,
+            ec_level: None,
+            color: None,
+            border: None,
+            date_format: None,
+            checkbox: None,
+            extra: Default::default(),
+        }
+    }
+
+    fn serial(pad: f64) -> ComponentSpec {
+        ComponentSpec {
+            extra: [("pad".to_owned(), OwnedValue::Number(pad))].into(),
+            ..spec(ComponentKind::Serial, "C/NO. {n}/{N}", 12.0)
+        }
+    }
+
+    fn page_text(page: &Page<'_>) -> String {
+        let chars = page.text().unwrap();
+        let all: String = (0..chars.char_count())
+            .filter_map(|index| chars.unicode(index).and_then(char::from_u32))
+            .collect();
+        all.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    fn with_template(f: impl FnOnce(&Library, &mut Session<'_>)) {
+        let _guard = crate::pdfium_lock::lock();
+        let lib = Library::init().expect("PDFium");
+        let mut session = Session::create(&lib).expect("空文档");
+        session.add_blank_page(283.0, 200.0).expect("空白页");
+        f(&lib, &mut session);
+    }
+
+    fn batch(total: u32, start: u64, step: u64) -> SerialBatch {
+        SerialBatch { total, start, step }
+    }
+
+    #[test]
+    fn check_previews_the_first_and_last_labels_and_lists_problems() {
+        with_template(|_, session| {
+            session
+                .place_component(0, &serial(0.0), (20.0, 180.0))
+                .unwrap();
+            // 模板本身按 48 个字的上限查（{n} 算 3 个字）；换成序号之后到 1000 就超过 Code 128 的 48 个字
+            let long = format!("{}{{n}}", "A".repeat(45));
+            session
+                .place_component(0, &spec(ComponentKind::Code128, &long, 36.0), (20.0, 120.0))
+                .unwrap();
+            session
+                .place_component(0, &spec(ComponentKind::Text, "FIXED", 10.0), (20.0, 60.0))
+                .unwrap();
+            let doc = session.document();
+            let pages = session.pages().to_vec();
+
+            // 没给时按序号组件的参数（默认总数 1）
+            let defaults = check(doc, &pages, None).unwrap();
+            assert_eq!(defaults.batch, batch(1, 1, 1));
+            assert_eq!(defaults.columns, ["序号", "Code 128"]);
+            assert_eq!(defaults.preview.len(), 1);
+
+            let report = check(doc, &pages, Some(batch(1005, 1, 1))).unwrap();
+            assert_eq!(report.pages, 1);
+            let shown: Vec<u64> = report.preview.iter().map(|row| row.n).collect();
+            assert_eq!(shown, [1, 2, 3, 1005]);
+            assert_eq!(report.preview[1].values[0], "C/NO. 2/1005");
+            assert_eq!(
+                report.preview[3].values[1],
+                format!("{}1005", "A".repeat(45))
+            );
+            assert_eq!(report.problem_count, 6);
+            assert_eq!(report.problems[0].n, 1000);
+            assert_eq!(report.problems[0].component, "Code 128");
+            assert_eq!(report.problems[0].key, "content");
+            assert_eq!(report.problems[0].message, "内容最多 48 个字");
+
+            let stepped = check(doc, &pages, Some(batch(3, 0, 5))).unwrap();
+            let shown: Vec<u64> = stepped.preview.iter().map(|row| row.n).collect();
+            assert_eq!(shown, [0, 5, 10]);
+            assert_eq!(stepped.problem_count, 0);
+
+            for bad in [batch(0, 1, 1), batch(MAX_BATCH + 1, 1, 1), batch(5, 1, 0)] {
+                assert!(matches!(
+                    check(doc, &pages, Some(bad)),
+                    Err(BatchError::Invalid(_))
+                ));
+            }
+        });
+    }
+
+    /// 每一张一页，序号逐张递增，随序号变的组件还是组件；各张共用的固定内容只存一份。
+    #[test]
+    fn generate_writes_one_page_per_label_and_stores_fixed_content_once() {
+        use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+
+        use crate::image_component::{ImageAsset, ImageKind};
+
+        with_template(|lib, session| {
+            session
+                .place_component(0, &serial(3.0), (20.0, 180.0))
+                .unwrap();
+            session
+                .place_component(
+                    0,
+                    &spec(ComponentKind::Text, "BOX-{n}", 10.0),
+                    (20.0, 140.0),
+                )
+                .unwrap();
+            session
+                .place_component(
+                    0,
+                    &spec(ComponentKind::Text, "FIXED HEADER", 10.0),
+                    (20.0, 100.0),
+                )
+                .unwrap();
+            // 一张压不小的图（噪点），要是每张存一份，文件会大很多
+            let mut seed = 12345u32;
+            let pixels = image::RgbImage::from_fn(160, 160, |_, _| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                let [a, b, c, _] = seed.to_le_bytes();
+                image::Rgb([a, b, c])
+            });
+            let mut png = Vec::new();
+            PngEncoder::new(&mut png)
+                .write_image(&pixels, 160, 160, ExtendedColorType::Rgb8)
+                .unwrap();
+            let asset = ImageAsset::decode("noise.png", png).unwrap();
+            session
+                .place_image(0, ImageKind::Image, asset, (150.0, 20.0))
+                .unwrap();
+            let source = session.extract_pages(session.pages()).unwrap();
+
+            let mut seen = Vec::new();
+            let bytes = generate(lib, source.clone(), batch(5, 1, 1), |done, total| {
+                seen.push((done, total));
+                true
+            })
+            .unwrap();
+            assert_eq!(seen, (1..=5).map(|done| (done, 5)).collect::<Vec<_>>());
+            assert_eq!(bytes.pages, 5);
+            let bytes = bytes.bytes;
+            let out = Document::load_bytes(lib, bytes.clone(), None).unwrap();
+            assert_eq!(out.page_count(), 5);
+            for k in 0..5 {
+                let page = out.page(k).unwrap();
+                let text = page_text(&page);
+                let n = format!("{:03}", k + 1);
+                assert!(text.contains(&format!("C/NO. {n}/5")), "第 {k} 张：{text}");
+                assert!(text.contains(&format!("BOX-{n}")), "第 {k} 张：{text}");
+                assert!(text.contains("FIXED HEADER"), "第 {k} 张：{text}");
+                let specs: Vec<ComponentSpec> = page
+                    .objects()
+                    .filter_map(|object| ComponentSpec::read(&object))
+                    .collect();
+                assert_eq!(specs.len(), 2, "固定的文本在共用的内容里");
+                assert_eq!(specs[0].kind, ComponentKind::Serial);
+                assert_eq!(specs[0].extra_number("preview"), Some((k + 1) as f32));
+                assert_eq!(specs[0].extra_number("total"), Some(5.0));
+                assert_eq!(specs[1].content, format!("BOX-{n}"));
+            }
+
+            let more = generate(lib, source.clone(), batch(50, 1, 1), |_, _| true)
+                .unwrap()
+                .bytes;
+            let per_label = (more.len() - bytes.len()) / 45;
+            assert!(
+                per_label < 20_000,
+                "每多一张多 {per_label} 字节（5 张 {}，50 张 {}）",
+                bytes.len(),
+                more.len()
+            );
+
+            let mut calls = 0;
+            let cancelled = generate(lib, source, batch(5, 1, 1), |_, _| {
+                calls += 1;
+                calls < 2
+            });
+            assert!(matches!(cancelled, Err(BatchError::Cancelled)));
+        });
+    }
+
+    /// 转过、裁过的模板页：每张的页面和原来的页显示得一样，重新生成的组件也在原来的位置。
+    #[test]
+    fn generate_keeps_positions_on_rotated_and_cropped_pages() {
+        with_template(|lib, session| {
+            session
+                .place_component(0, &serial(0.0), (40.0, 150.0))
+                .unwrap();
+            session
+                .place_component(0, &spec(ComponentKind::Text, "FIXED", 10.0), (120.0, 80.0))
+                .unwrap();
+            session
+                .crop_pages(
+                    &[0],
+                    Some(Rect {
+                        left: 10.0,
+                        bottom: 20.0,
+                        right: 270.0,
+                        top: 190.0,
+                    }),
+                )
+                .unwrap();
+            session.rotate_pages(&[0], 1).unwrap();
+            let source = session.extract_pages(session.pages()).unwrap();
+            let bytes = generate(lib, source.clone(), batch(1, 1, 1), |_, _| true)
+                .unwrap()
+                .bytes;
+
+            let template = Document::load_bytes(lib, source, None).unwrap();
+            let out = Document::load_bytes(lib, bytes, None).unwrap();
+            // 每个字在显示坐标里的位置（左上角为原点）
+            let boxes = |doc: &Document<'_>| {
+                let geometry = doc.page_geometry(0).unwrap();
+                let matrix = geometry.display_matrix().unwrap();
+                let page = doc.page(0).unwrap();
+                let chars = page.text().unwrap();
+                let found: Vec<(char, f32, f32)> = (0..chars.char_count())
+                    .filter_map(|index| {
+                        let c = char::from_u32(chars.unicode(index)?)?;
+                        let (x, y) = chars.char_origin(index)?;
+                        let (x, y) = (x as f32, y as f32);
+                        let shown = (
+                            matrix.a * x + matrix.c * y + matrix.e,
+                            matrix.b * x + matrix.d * y + matrix.f,
+                        );
+                        (!c.is_whitespace()).then_some((c, shown.0, shown.1))
+                    })
+                    .collect();
+                ((geometry.width, geometry.height), found)
+            };
+            let (size, before) = boxes(&template);
+            let (out_size, after) = boxes(&out);
+            assert!((size.0 - out_size.0).abs() < 0.01 && (size.1 - out_size.1).abs() < 0.01);
+            assert_eq!(before.len(), after.len(), "{before:?}\n{after:?}");
+            let mut matched = before.clone();
+            matched.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+            let mut got = after.clone();
+            got.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+            for (a, b) in matched.iter().zip(&got) {
+                assert_eq!(a.0, b.0);
+                assert!(
+                    (a.1 - b.1).abs() < 0.5 && (a.2 - b.2).abs() < 0.5,
+                    "{a:?} → {b:?}"
+                );
+            }
+        });
+    }
+}

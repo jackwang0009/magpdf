@@ -1,5 +1,6 @@
 import { ERROR_CODE, EVENT, METHOD, OBJ_LIST_MAX } from '@magpdf/protocol';
 import type {
+  BatchCheckResult,
   DocChanged,
   DocInfo,
   EditResult,
@@ -1454,5 +1455,105 @@ describe('EngineSession：引擎推送的变化', () => {
     expect(notices).toHaveLength(1);
     expect(notices[0]).toMatchObject({ kind: 'error' });
     expect(notices[0]!.message).toContain('启动引擎进程失败');
+  });
+});
+
+describe('EngineSession：批量生成', () => {
+  const report: BatchCheckResult = {
+    total: 5,
+    start: 1,
+    step: 1,
+    pages: 1,
+    columns: ['序号', 'Code 128'],
+    preview: [
+      { n: 1, values: ['C/NO. 1/5', 'BOX1'] },
+      { n: 5, values: ['C/NO. 5/5', 'BOX5'] },
+    ],
+    problems: [],
+    problemCount: 0,
+  };
+
+  it('检查排在修改后面问引擎；开始后状态栏记进度，做完了打开新文档，取消和失败分别告诉用户', async () => {
+    const started: number[][] = [];
+    const cancelled: number[] = [];
+    let nextJob = 7;
+    const { engine, store, session, notices } = await attached({
+      startBatch: (docId, total, start, step) => {
+        started.push([docId, total, start, step]);
+        return Promise.resolve(nextJob++);
+      },
+      cancelJob: (jobId) => {
+        cancelled.push(jobId);
+        return Promise.resolve();
+      },
+    });
+    const handle = engine.transport.handle;
+    engine.transport.handle = (method, params) =>
+      method === METHOD.BATCH_CHECK ? report : handle(method, params);
+    const batch = session.batch!;
+
+    expect(await batch.check('engine-1')).toEqual(report);
+    await batch.check('engine-1', { total: 5, start: 1, step: 1 });
+    expect(engine.transport.sent(METHOD.BATCH_CHECK)).toEqual([
+      { docId: 1 },
+      { docId: 1, total: 5, start: 1, step: 1 },
+    ]);
+    await expect(batch.check('engine-9')).rejects.toThrow(t.batch.unavailable);
+
+    await batch.start('engine-1', { total: 5, start: 1, step: 1 });
+    expect(started).toEqual([[1, 5, 1, 1]]);
+    expect(store.getState().batchJob).toEqual({ jobId: 7, done: 0, total: 5 });
+    engine.transport.emit(EVENT.JOB_PROGRESS, { jobId: 7, done: 3, total: 5 });
+    // 别的任务的进度不管
+    engine.transport.emit(EVENT.JOB_PROGRESS, { jobId: 99, done: 1, total: 2 });
+    expect(store.getState().batchJob).toEqual({ jobId: 7, done: 3, total: 5 });
+
+    const result = engine.open('未命名-1.pdf', [plainPage(40), plainPage(41)], true);
+    engine.transport.emit(EVENT.JOB_DONE, { jobId: 7, document: result });
+    await flush();
+    expect(store.getState().batchJob).toBeNull();
+    expect(store.getState().documentOrder).toEqual(['engine-1', 'engine-2']);
+    expect(store.getState().activeDocumentId).toBe('engine-2');
+    expect(store.getState().statusMessage?.text).toBe(format(t.batch.done, { n: 2 }));
+
+    await batch.start('engine-1', { total: 5, start: 1, step: 1 });
+    batch.cancel(8);
+    expect(cancelled).toEqual([8]);
+    engine.transport.emit(EVENT.JOB_FAILED, { jobId: 8, message: '已取消', cancelled: true });
+    expect(store.getState().batchJob).toBeNull();
+    expect(store.getState().statusMessage?.text).toBe(t.batch.cancelled);
+    const before = notices.length;
+
+    await batch.start('engine-1', { total: 5, start: 1, step: 1 });
+    engine.transport.emit(EVENT.JOB_FAILED, { jobId: 9, message: '磁盘满了', cancelled: false });
+    expect(store.getState().batchJob).toBeNull();
+    expect(notices.slice(before)).toEqual([
+      { kind: 'error', message: format(t.batch.failed, { reason: '磁盘满了' }) },
+    ]);
+  });
+
+  it('任务结束得比开始的返回还早时不再显示进度；主进程拒绝时原因交给对话框', async () => {
+    let refuse = false;
+    const { engine, store, session } = await attached({
+      startBatch: () => {
+        if (refuse)
+          return Promise.reject({ code: 1001, message: '序号 3 的文本：内容最多 48 个字' });
+        engine.transport.emit(EVENT.JOB_FAILED, { jobId: 3, message: '坏了', cancelled: false });
+        return Promise.resolve(3);
+      },
+      cancelJob: () => Promise.resolve(),
+    });
+    await session.batch!.start('engine-1', { total: 2, start: 1, step: 1 });
+    expect(store.getState().batchJob).toBeNull();
+    refuse = true;
+    await expect(
+      session.batch!.start('engine-1', { total: 2, start: 1, step: 1 }),
+    ).rejects.toMatchObject({ message: '序号 3 的文本：内容最多 48 个字' });
+    expect(store.getState().batchJob).toBeNull();
+  });
+
+  it('宿主不能起任务进程时没有批量生成', async () => {
+    const { session } = await attached();
+    expect(session.batch).toBeUndefined();
   });
 });

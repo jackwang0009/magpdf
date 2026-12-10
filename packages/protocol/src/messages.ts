@@ -4,6 +4,10 @@
  * 新增类型后在这里补一行；漏了的话 `cargo test -p magpdf-ipc` 会报错
  * （`protocol_package_reexports_every_generated_type`）。
  */
+export type { BatchCheckParams } from './generated/BatchCheckParams';
+export type { BatchCheckResult } from './generated/BatchCheckResult';
+export type { BatchPreviewRow } from './generated/BatchPreviewRow';
+export type { BatchProblem } from './generated/BatchProblem';
 export type { BenchEngineParams } from './generated/BenchEngineParams';
 export type { BenchEngineResult } from './generated/BenchEngineResult';
 export type { Check } from './generated/Check';
@@ -49,6 +53,9 @@ export type { HistoryList } from './generated/HistoryList';
 export type { HistoryParams } from './generated/HistoryParams';
 export type { HitMode } from './generated/HitMode';
 export type { ImageInfo } from './generated/ImageInfo';
+export type { JobDone } from './generated/JobDone';
+export type { JobFailed } from './generated/JobFailed';
+export type { JobProgress } from './generated/JobProgress';
 export type { JsonRpcTag } from './generated/JsonRpcTag';
 export type { JsonValue } from './generated/JsonValue';
 export type { LayerMode } from './generated/LayerMode';

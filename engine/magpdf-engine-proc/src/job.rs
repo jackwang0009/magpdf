@@ -1,0 +1,74 @@
+//! 任务进程（方案 3.3、《接口协议》6.12）：引擎程序带 `--job` 启动时不接管道，从标准输入读一行 [`JobSpec`]，
+//! 做完就退出。批量生成这类长任务在这里跑，不占编辑进程的 PDFium 线程；读的是编辑进程写出来的当前文档
+//!（`batch.prepare`），所以没保存的修改也在结果里。
+//!
+//! 进度和结果按行写到标准输出（[`JobLine`]），主进程转成 `job.progress`、`job.done`、`job.failed` 事件。取消时
+//! 主进程直接结束这个进程；结果先写在同目录的临时文件里，做完才换成 `output`，半截的不会留在那里。
+
+use std::io::{BufRead, Write};
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use magpdf_engine::batch::{self, BatchError, SerialBatch};
+use magpdf_ipc::messages::{JobLine, JobSpec};
+use pdfium_sys::Library;
+
+/// 读一行任务，做完。返回进程的退出码：做成了是 0。
+pub fn run() -> Result<i32> {
+    let mut line = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .context("读不到任务")?;
+    let spec: JobSpec = serde_json::from_str(&line).context("任务看不懂")?;
+    let outcome = match spec {
+        JobSpec::BatchSerial {
+            source,
+            output,
+            total,
+            start,
+            step,
+        } => batch_serial(&source, &output, SerialBatch { total, start, step }),
+    };
+    Ok(match outcome {
+        Ok(pages) => {
+            emit(&JobLine::Done { pages });
+            0
+        }
+        Err(message) => {
+            emit(&JobLine::Failed { message });
+            1
+        }
+    })
+}
+
+fn emit(line: &JobLine) {
+    let mut out = std::io::stdout().lock();
+    // 主进程不读了（已经取消）时写不出去，也就不用管
+    if let Ok(text) = serde_json::to_string(line) {
+        let _ = writeln!(out, "{text}");
+        let _ = out.flush();
+    }
+}
+
+fn batch_serial(source: &str, output: &str, batch: SerialBatch) -> Result<u32, String> {
+    let bytes = std::fs::read(source).map_err(|error| format!("读不到模板：{error}"))?;
+    let lib = Library::init().map_err(|error| format!("PDFium 没能启动：{error}"))?;
+    let generated = batch::generate(&lib, bytes, batch, |done, total| {
+        emit(&JobLine::Progress { done, total });
+        true
+    })
+    .map_err(|error| match error {
+        BatchError::Pdfium(error) => format!("生成失败：{error}"),
+        other => other.to_string(),
+    })?;
+    let target = Path::new(output);
+    let partial = target.with_extension("pdf.partial");
+    std::fs::write(&partial, &generated.bytes)
+        .and_then(|()| std::fs::rename(&partial, target))
+        .map_err(|error| {
+            let _ = std::fs::remove_file(&partial);
+            format!("结果写不进去：{error}")
+        })?;
+    Ok(u32::try_from(generated.pages).unwrap_or(u32::MAX))
+}

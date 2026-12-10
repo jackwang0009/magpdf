@@ -19,6 +19,8 @@ fn main() {
             "template_list",
             "store_template",
             "create_document",
+            "batch_serial",
+            "cancel_job",
             "acknowledge_close_request",
             "confirm_exit",
             "open_documents",

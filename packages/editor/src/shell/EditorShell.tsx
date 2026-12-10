@@ -43,6 +43,7 @@ import { OptionsBar } from './OptionsBar';
 import { ShellContext } from './shellContext';
 import type { ShellCommands } from './shellContext';
 import { StatusBar } from './StatusBar';
+import { BatchDialog } from './BatchDialog';
 import { NewPdfDialog, StoreTemplateDialog } from './TemplateDialogs';
 import { Toolbar, ToolbarSwatches } from './Toolbar';
 import { Workbench } from './Workbench';
@@ -120,6 +121,8 @@ export function EditorShell({
   }, [host]);
   /** 上次没有正常退出时开着的文档，等用户答复；没有时是 null */
   const [recoverable, setRecoverable] = useState<readonly RecoverableDocument[] | null>(null);
+  /** 正在批量生成对话框里的文档；没开时是 null */
+  const [batchDocument, setBatchDocument] = useState<string | null>(null);
   const [templateDialog, setTemplateDialog] = useState<
     | { readonly mode: 'new' }
     | { readonly mode: 'store'; readonly id: string; readonly name: string }
@@ -361,6 +364,14 @@ export function EditorShell({
               id,
               name: document.snapshot.name.replace(/\.pdf$/i, ''),
             });
+          }
+          return true;
+        }
+        case 'file.batch': {
+          const id = store.getState().activeDocumentId;
+          if (id && host?.batch && host.documentEditor(id)) {
+            canvasRegistry.get(id)?.commitTextEdit();
+            setBatchDocument(id);
           }
           return true;
         }
@@ -674,6 +685,13 @@ export function EditorShell({
                 store.getState().setStatusMessage(format(t.templates.saved, { name: entry.name }));
                 setTemplateDialog(null);
               }}
+            />
+          ) : null}
+          {host?.batch && batchDocument ? (
+            <BatchDialog
+              batch={host.batch}
+              documentId={batchDocument}
+              onClose={() => setBatchDocument(null)}
             />
           ) : null}
           {settingsHost && preferencesOpen ? (

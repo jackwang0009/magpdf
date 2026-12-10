@@ -15,6 +15,7 @@ import {
   componentTitle,
   freightLines,
   mockComponentObject,
+  serialText,
 } from './components';
 import type { ComponentValues, PlaceableComponent } from './components';
 import sharedCases from '../../../../tests/components/param-checks.json';
@@ -222,6 +223,43 @@ describe('大写数量与金额', () => {
     expect(componentTitle('amountwords', COMPONENT_DEFAULTS.amountwords)).toBe(
       '大写数量与金额 · 20',
     );
+  });
+});
+
+describe('序号', () => {
+  it('默认 C/NO. {n}/{N}，按预览序号、补零位数和总数显示；只补序号，总数不补', () => {
+    const values = COMPONENT_DEFAULTS.serial;
+    expect(values.content).toBe('C/NO. {n}/{N}');
+    expect(values.extra).toMatchObject({ start: 1, step: 1, pad: 0, total: 1, preview: 1 });
+    expect(checkComponent('serial', values)).toBeNull();
+    expect(serialText(values)).toBe('C/NO. 1/1');
+    const padded = { ...values, extra: { ...values.extra, pad: 3, preview: 7, total: 120 } };
+    expect(serialText(padded)).toBe('C/NO. 007/120');
+    expect(componentTitle('serial', padded)).toBe('序号 · C/NO. 007/120');
+    expect(mockComponentObject('s', 'serial', padded, { x: 0, y: 0 }).appearance).toMatchObject({
+      kind: 'text',
+      text: 'C/NO. 007/120',
+    });
+  });
+
+  it('格式里要有 {n}；补零位数、步长要是整数；内容里可以写占位符的组件也查占位符', () => {
+    const values = COMPONENT_DEFAULTS.serial;
+    expect(checkComponent('serial', { ...values, content: 'TOTAL {N}' })).toMatchObject({
+      key: 'content',
+    });
+    expect(
+      checkComponent('serial', { ...values, extra: { ...values.extra, pad: 1.5 } }),
+    ).toMatchObject({ key: 'extra.pad', message: '补零位数要是整数' });
+    expect(
+      checkComponent('code128', { ...COMPONENT_DEFAULTS.code128, content: 'BOX{n}' }),
+    ).toBeNull();
+    expect(
+      checkComponent('text', { ...COMPONENT_DEFAULTS.text, content: 'PO {PO号}' }),
+    ).toMatchObject({ key: 'content' });
+    // 文字章的内容不是模板，花括号照写
+    expect(
+      checkComponent('textstamp', { ...COMPONENT_DEFAULTS.textstamp, content: '{n}' }),
+    ).toBeNull();
   });
 });
 

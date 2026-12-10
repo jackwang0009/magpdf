@@ -93,6 +93,16 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
               },
             ] satisfies MenuItem[])
           : []),
+        ...(host?.batch
+          ? ([
+              {
+                id: 'batch',
+                label: t.menuItems.batch,
+                command: 'file.batch',
+                disabled: !editable,
+              },
+            ] satisfies MenuItem[])
+          : []),
         { id: 'print', label: t.menuItems.print, disabled: true },
         { id: 'sep3', label: '', separator: true },
         { id: 'exit', label: t.menuItems.exit, command: 'file.exit', disabled: !host?.exit },

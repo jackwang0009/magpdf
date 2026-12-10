@@ -999,6 +999,202 @@
         "key": "extra.maxWidth",
         "message": "行宽要在 0–500 mm 之间"
       }
+    },
+    {
+      "name": "序号默认格式",
+      "kind": "serial",
+      "values": {
+        "content": "C/NO. {n}/{N}",
+        "size": 12
+      },
+      "problem": null
+    },
+    {
+      "name": "序号格式里没有 {n}",
+      "kind": "serial",
+      "values": {
+        "content": "C/NO. {N}",
+        "size": 12
+      },
+      "problem": {
+        "key": "content",
+        "message": "格式里要有 {n}"
+      }
+    },
+    {
+      "name": "序号格式里写了不认识的占位符",
+      "kind": "serial",
+      "values": {
+        "content": "{PO号}-{n}",
+        "size": 12
+      },
+      "problem": {
+        "key": "content",
+        "message": "格式里的 {PO号} 不是占位符：只能用 {n}、{N}，花括号本身写成 {{、}}"
+      }
+    },
+    {
+      "name": "序号格式里有落单的花括号",
+      "kind": "serial",
+      "values": {
+        "content": "NO. {n",
+        "size": 12
+      },
+      "problem": {
+        "key": "content",
+        "message": "格式里有落单的花括号，花括号本身写成 {{、}}"
+      }
+    },
+    {
+      "name": "花括号写两遍是字面的花括号，不算 {n}",
+      "kind": "serial",
+      "values": {
+        "content": "{{n}}",
+        "size": 12
+      },
+      "problem": {
+        "key": "content",
+        "message": "格式里要有 {n}"
+      }
+    },
+    {
+      "name": "补零位数要是整数",
+      "kind": "serial",
+      "values": {
+        "content": "{n}",
+        "size": 12,
+        "extra": {
+          "pad": 2.5
+        }
+      },
+      "problem": {
+        "key": "extra.pad",
+        "message": "补零位数要是整数"
+      }
+    },
+    {
+      "name": "补零最多 8 位",
+      "kind": "serial",
+      "values": {
+        "content": "{n}",
+        "size": 12,
+        "extra": {
+          "pad": 9
+        }
+      },
+      "problem": {
+        "key": "extra.pad",
+        "message": "补零位数要在 0–8 之间"
+      }
+    },
+    {
+      "name": "步长至少是 1",
+      "kind": "serial",
+      "values": {
+        "content": "{n}",
+        "size": 12,
+        "extra": {
+          "step": 0
+        }
+      },
+      "problem": {
+        "key": "extra.step",
+        "message": "步长要在 1–9999 之间"
+      }
+    },
+    {
+      "name": "总数最多 10000",
+      "kind": "serial",
+      "values": {
+        "content": "{n}",
+        "size": 12,
+        "extra": {
+          "total": 10001
+        }
+      },
+      "problem": {
+        "key": "extra.total",
+        "message": "总数要在 1–10000 之间"
+      }
+    },
+    {
+      "name": "起始值可以是 0",
+      "kind": "serial",
+      "values": {
+        "content": "{n} OF {N}",
+        "size": 12,
+        "extra": {
+          "start": 0,
+          "step": 5,
+          "pad": 3,
+          "total": 120,
+          "preview": 0
+        }
+      },
+      "problem": null
+    },
+    {
+      "name": "Code 128 的内容可以引用序号",
+      "kind": "code128",
+      "values": {
+        "content": "BOX{n}",
+        "size": 36
+      },
+      "problem": null
+    },
+    {
+      "name": "Code 128 的内容里写错占位符",
+      "kind": "code128",
+      "values": {
+        "content": "BOX{m}",
+        "size": 36
+      },
+      "problem": {
+        "key": "content",
+        "message": "内容里的 {m} 不是占位符：只能用 {n}、{N}，花括号本身写成 {{、}}"
+      }
+    },
+    {
+      "name": "QR 码里的 JSON 花括号要写两遍",
+      "kind": "qr",
+      "values": {
+        "content": "{\"box\": 1}",
+        "size": 1.4173
+      },
+      "problem": {
+        "key": "content",
+        "message": "内容里的 {\"box\": 1} 不是占位符：只能用 {n}、{N}，花括号本身写成 {{、}}"
+      }
+    },
+    {
+      "name": "QR 码里写两遍的花括号可以",
+      "kind": "qr",
+      "values": {
+        "content": "{{\"box\": {n}}}",
+        "size": 1.4173
+      },
+      "problem": null
+    },
+    {
+      "name": "文本里单独一个右花括号",
+      "kind": "text",
+      "values": {
+        "content": "a}",
+        "size": 12
+      },
+      "problem": {
+        "key": "content",
+        "message": "内容里有落单的花括号，花括号本身写成 {{、}}"
+      }
+    },
+    {
+      "name": "文字章不认占位符，花括号照写",
+      "kind": "textstamp",
+      "values": {
+        "content": "{n}",
+        "size": 16
+      },
+      "problem": null
     }
   ]
 }
