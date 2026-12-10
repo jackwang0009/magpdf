@@ -747,7 +747,7 @@ fn parse_startxref(data: &[u8]) -> usize {
         return 0;
     }
     // 词的最后一个字节最远在 `len - 9`；被看到的位置都大于 `len - 9 - 4096`。
-    let last_start = len - 2 * WORD.len() + 1;
+    let last_start = len + 1 - 2 * WORD.len();
     let first_start = (len - WORD.len() + 1).saturating_sub(LIMIT);
     let regular = |ch: u8| !is_whitespace(ch) && !is_delimiter(ch);
     let mut start = last_start + 1;
@@ -1348,6 +1348,12 @@ pub(crate) mod tests {
         assert_eq!(parse_startxref(b"0123456789 startxref 5"), 0);
         // 左边紧挨着普通字符：不是独立的词。
         assert_eq!(parse_startxref(b"junkstartxref\n12\n%%EOF\n--------"), 0);
+        // 最短的能放下的长度（17 = 2 × 9 - 1）：只看开头一个位置（以前这里先减后加，会溢出）。
+        assert_eq!(
+            parse_startxref(b"%PDF-1.4\n%\xe2\xe3\xcf\xff\xff\xd3\xff"),
+            0
+        );
+        assert_eq!(parse_startxref(b"startxref 1 34567"), 1);
     }
 
     #[test]

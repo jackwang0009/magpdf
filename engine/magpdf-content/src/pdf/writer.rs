@@ -16,6 +16,7 @@
 
 use std::collections::BTreeMap;
 
+use super::lexer::MAX_DEPTH;
 use super::object::{PdfDict, PdfObject, PdfStreamRef, encode_name};
 use super::reader::{EntryLocation, PdfDocument};
 
@@ -374,7 +375,24 @@ fn write_xref_stream(
 }
 
 /// 把对象写成 PDF 语法。字符串一律写成十六进制（这一层只写结构，不写内容流字节）。
+///
+/// 写出的是最外层的对象（间接对象、对象流里的对象、trailer），PDFium 读回来还是同一个对象，
+/// 嵌套到读取层上限的也一样（见 `write_at`）。
 pub fn write_object(out: &mut Vec<u8>, obj: &PdfObject) {
+    write_at(out, obj, 0);
+}
+
+/// `depth` 是读回来时这个对象在第几层（最外层是 0，同 `Lexer::read_body`）。
+///
+/// 读取层最多读 [`MAX_DEPTH`] 层（PDFium 的 `kParserMaxRecursionDepth`）。最深一层的数组和字典
+/// 里面什么也读不进，读出来的对象在这一层总是空的，所以只写空的：
+/// - 数组只写 `[`。PDFium 在这一层读完 `[` 就停，不吃掉后面的 `]`；写成 `[]` 的话那个 `]`
+///   会把外层的数组提前结束，后面的元素就归到更外一层去了。
+/// - 字典写 `<<>>`。这一层的字典会一直读到 `>>`，读回来是空字典。
+///
+/// 要是在内存里拼出了更深的内容，写出去也会丢掉：PDFium 本来就读不到。
+fn write_at(out: &mut Vec<u8>, obj: &PdfObject, depth: usize) {
+    let deepest = depth + 1 >= MAX_DEPTH;
     match obj {
         PdfObject::Null => out.extend_from_slice(b"null"),
         PdfObject::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
@@ -391,22 +409,24 @@ pub fn write_object(out: &mut Vec<u8>, obj: &PdfObject) {
             out.push(b'/');
             out.extend_from_slice(&encode_name(n));
         }
+        PdfObject::Array(_) if deepest => out.push(b'['),
         PdfObject::Array(items) => {
             out.push(b'[');
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
                     out.push(b' ');
                 }
-                write_object(out, item);
+                write_at(out, item, depth + 1);
             }
             out.push(b']');
         }
-        PdfObject::Dict(d) => write_dict(out, d),
+        PdfObject::Dict(_) if deepest => out.extend_from_slice(b"<<>>"),
+        PdfObject::Dict(d) => write_dict(out, d, depth),
         PdfObject::Ref(n, g) => out.extend_from_slice(format!("{n} {g} R").as_bytes()),
         PdfObject::Stream(s) => {
             let mut dict = s.dict.clone();
             dict.set(b"Length", PdfObject::Int(s.data.len() as i64));
-            write_dict(out, &dict);
+            write_dict(out, &dict, depth);
             out.extend_from_slice(b"\nstream\n");
             out.extend_from_slice(&s.data);
             out.extend_from_slice(b"\nendstream");
@@ -414,14 +434,14 @@ pub fn write_object(out: &mut Vec<u8>, obj: &PdfObject) {
     }
 }
 
-fn write_dict(out: &mut Vec<u8>, d: &PdfDict) {
+fn write_dict(out: &mut Vec<u8>, d: &PdfDict, depth: usize) {
     out.extend_from_slice(b"<<");
     for (k, v) in d.iter() {
         out.push(b'\n');
         out.push(b'/');
         out.extend_from_slice(&encode_name(k));
         out.push(b' ');
-        write_object(out, v);
+        write_at(out, v, depth + 1);
     }
     out.extend_from_slice(b"\n>>");
 }
@@ -561,6 +581,41 @@ mod tests {
         assert!(!again.rebuilt);
         assert_eq!(again.generation(4), 3);
         assert_eq!(stream_data(&again, 4), b"0 g");
+    }
+
+    /// 嵌套到读取层上限的对象，最深一层写成 PDFium 读回来一样的样子（模糊测试找到的）。
+    #[test]
+    fn objects_nested_to_the_reader_limit_read_back_the_same() {
+        use super::super::lexer::Lexer;
+        let inputs = [
+            format!("{}1{}", "[".repeat(64), "]".repeat(64)),
+            format!("<<\n/T{}3\n>>", "[".repeat(64)),
+            format!("{}1{}", "<< /A ".repeat(64), " >>".repeat(64)),
+            format!("{}1{}", "[ << /K ".repeat(32), " >> ]".repeat(32)),
+            format!("[{} 2 [{}] 3]", "[".repeat(70), "]".repeat(70)),
+        ];
+        for input in &inputs {
+            let object = Lexer::new(input.as_bytes()).read_object().unwrap();
+            let mut first = Vec::new();
+            write_object(&mut first, &object);
+            let again = Lexer::new(&first).read_object().unwrap();
+            assert_eq!(
+                again,
+                object,
+                "{input} 写成 {}",
+                String::from_utf8_lossy(&first)
+            );
+            let mut second = Vec::new();
+            write_object(&mut second, &again);
+            assert_eq!(first, second);
+        }
+        // 最深一层的数组只写 `[`
+        let mut out = Vec::new();
+        let object = Lexer::new(inputs[0].as_bytes()).read_object().unwrap();
+        write_object(&mut out, &object);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.matches('[').count(), 64);
+        assert_eq!(text.matches(']').count(), 63);
     }
 
     #[test]

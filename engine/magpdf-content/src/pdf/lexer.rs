@@ -17,8 +17,9 @@ use crate::content::parser::{
     Number, is_delimiter, is_numeric, is_whitespace, name_decode, read_string_at,
 };
 
-/// 嵌套层数上限（`kParserMaxRecursionDepth`）。
-const MAX_DEPTH: usize = 64;
+/// 嵌套层数上限（`kParserMaxRecursionDepth`）。PDFium 进 `GetObjectBodyInternal` 先把层数加一再比，
+/// 最外层已经是第 1 层，一共 64 层；[`Lexer::read_body`] 的 `depth` 从 0 数起，能读的是 `0..MAX_DEPTH`。
+pub(crate) const MAX_DEPTH: usize = 64;
 
 /// 把 `/Length` 的值变成整数的办法（可能要解引用）；`None` 表示没有可用的长度。
 pub type LengthOf<'f> = &'f dyn Fn(&PdfObject) -> Option<i64>;
@@ -288,7 +289,7 @@ impl<'a> Lexer<'a> {
     /// `GetObjectBodyInternal`。`strict` 只影响最外层：字典里有读不出来的值、数组不是被 `]` 结束
     /// 时整个对象作废。
     pub(crate) fn read_body(&mut self, strict: bool, depth: usize) -> Option<PdfObject> {
-        if depth > MAX_DEPTH {
+        if depth >= MAX_DEPTH {
             return None;
         }
         let saved = self.pos;
@@ -573,6 +574,31 @@ mod tests {
         }
         let deep = vec![b'['; 5000];
         assert!(Lexer::new(&deep).read_object().is_ok());
+    }
+
+    /// 一层层往第一个元素里走，返回走过几层数组和最里面那个数组的元素。
+    fn innermost(object: &PdfObject) -> (usize, Vec<PdfObject>) {
+        let (mut levels, mut items, mut at) = (0, Vec::new(), object);
+        while let PdfObject::Array(inner) = at {
+            levels += 1;
+            items = inner.clone();
+            match inner.first() {
+                Some(first) => at = first,
+                None => break,
+            }
+        }
+        (levels, items)
+    }
+
+    #[test]
+    fn nesting_stops_at_sixty_four_levels_like_pdfium() {
+        let read = |levels: usize| {
+            let text = format!("{}1{}", "[".repeat(levels), "]".repeat(levels));
+            innermost(&Lexer::new(text.as_bytes()).read_object().unwrap())
+        };
+        assert_eq!(read(63), (63, vec![PdfObject::Int(1)]));
+        // 第 64 层的数组读不进东西，`1` 归了第 63 层
+        assert_eq!(read(64), (64, Vec::new()));
     }
 
     #[test]

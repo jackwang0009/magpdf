@@ -92,3 +92,9 @@ todo = "warn"
 debug = 1
 codegen-units = 1
 lto = "thin"
+
+# 模糊测试的长跑（《测试计划》2.1）：发布版的优化，再打开溢出检查和调试断言，和 cargo-fuzz 一样。
+[profile.fuzz]
+inherits = "release"
+debug-assertions = true
+overflow-checks = true

@@ -2,6 +2,9 @@ node_modules/
 dist/
 coverage/
 target/
+# libFuzzer 的语料和找到的输入，跑着的时候文件随时增删（fuzz/.gitignore 里也忽略了）
+fuzz/corpus/
+fuzz/artifacts/
 third_party/
 docs/
 pnpm-lock.yaml

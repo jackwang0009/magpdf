@@ -1,9 +1,9 @@
 //! 稳定版工具链上长时间跑模糊测试（没有覆盖率引导；有 nightly 时用 `fuzz/` 的 libFuzzer）：
 //!
 //! ```text
-//! cargo run -p magpdf-fuzz --release -- all --seconds 600
-//! cargo run -p magpdf-fuzz --release -- content_rewrite --seconds 60 --seed 7
-//! cargo run -p magpdf-fuzz --release -- --write-seeds fuzz/corpus
+//! cargo run -p magpdf-fuzz --profile fuzz -- all --seconds 600
+//! cargo run -p magpdf-fuzz --profile fuzz -- content_rewrite --seconds 60 --seed 7
+//! cargo run -p magpdf-fuzz --profile fuzz -- --write-seeds fuzz/corpus
 //! ```
 //!
 //! `--write-seeds 目录` 只把每个目标的种子（含回归输入）写进 `目录/<目标>/`，给 libFuzzer 当起始语料。

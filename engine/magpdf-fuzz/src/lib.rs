@@ -6,7 +6,7 @@
 //!
 //! 每个目标是一个 `fn(&[u8])`（[`targets`]），三种跑法共用：
 //! - `cargo test -p magpdf-fuzz`：每个种子跑一遍，再按固定种子变异 1000 次，每次提交都跑；
-//! - `cargo run -p magpdf-fuzz --release -- <目标|all> --seconds N`：稳定版工具链上长时间跑（没有覆盖率引导）；
+//! - `cargo run -p magpdf-fuzz --profile fuzz -- <目标|all> --seconds N`：稳定版工具链上长时间跑（没有覆盖率引导）；
 //! - `fuzz/`：cargo-fuzz 的工程，`cargo +nightly fuzz run <目标>` 用 libFuzzer 跑（有覆盖率引导）。
 //!
 //! 找到的输入存在 `tests/out/fuzz/<目标>/`。修好之后把它放进 `tests/fuzz/<目标>/`，以后每次都跑。

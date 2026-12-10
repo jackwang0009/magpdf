@@ -1,8 +1,12 @@
-# libFuzzer 跑 `engine/magpdf-fuzz` 的目标（《测试计划》2.1）。要 nightly 和 cargo-fuzz：
+# libFuzzer 跑 `engine/magpdf-fuzz` 的目标（《测试计划》2.1）。要 nightly 和 cargo-fuzz，在仓库根目录：
 #
+#   rustup toolchain install nightly --profile minimal
 #   cargo install cargo-fuzz
-#   cargo run -p magpdf-fuzz --release -- --write-seeds fuzz/corpus
-#   cargo +nightly fuzz run pdf_document fuzz/corpus/pdf_document -- -max_len=65536
+#   cargo run -p magpdf-fuzz --profile fuzz -- --write-seeds fuzz/corpus
+#   cargo +nightly fuzz run pdf_document fuzz/corpus/pdf_document -- -max_len=65536 -timeout=10
+#
+# 默认开 AddressSanitizer。Windows 上它的运行库 clang_rt.asan_dynamic-x86_64.dll 在 MSVC 的
+# bin\Hostx64\x64 里，要把这个目录加进 PATH，不然一启动就是 STATUS_DLL_NOT_FOUND；不要 ASan 时加 `-s none`。
 #
 # 自成一个工作区（不进根目录的工作区），这样平时的 `cargo build`、`cargo test` 不用编译 libFuzzer。
 [package]
