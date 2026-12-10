@@ -241,6 +241,10 @@ export const zhCN = {
     layerHint: '把识别出的文字作为看不见的文字层写进这一页，保存后生效，可以撤销。',
     layerPresent: '这一页已经有识别文字层，更新会用现在的识别结果换掉它。',
     layerWritten: '第 {n} 页已写入文字层，保存后生效',
+    writeOnSave: '保存时写入文字层',
+    writeOnSaveHint:
+      '保存时把扫描页识别出的文字作为看不见的文字层写进文件，用其他软件打开也能搜索、复制。',
+    layerFailedOnSave: '保存时没能写入识别文字层：{reason}。文档照样保存了。',
     layerName: '识别文字层',
     autoRunning: '正在后台识别扫描页：{done}/{total} 页',
     autoPaused: '后台识别已暂停：{done}/{total} 页',
@@ -532,6 +536,7 @@ export const zhCN = {
     openFailed: '这个文件打不开：{reason}',
     editFailed: '修改没有成功：{reason}',
     saved: '已保存“{name}”',
+    savedWithLayers: '已保存“{name}”，{n} 页扫描页写入了识别文字层',
     saveFailed: '无法保存“{name}”：{reason}',
     extracted: '已把 {n} 页提取到“{name}”',
     extractFailed: '提取页面失败：{reason}',

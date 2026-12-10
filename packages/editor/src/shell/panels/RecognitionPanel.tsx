@@ -30,6 +30,7 @@ export function RecognitionPanel() {
   const host = useEditorHost();
   const doc = useEditorStore(activeDocument);
   const language = useEditorStore((s) => s.ocrLanguage);
+  const writeOnSave = useEditorStore((s) => s.ocrWriteOnSave);
   const findRequest = useEditorStore((s) => s.ocrFindRequest);
   const findInput = useRef<HTMLSpanElement>(null);
   const [query, setQuery] = useState(doc?.ocrHighlight?.query ?? '');
@@ -280,6 +281,16 @@ export function RecognitionPanel() {
         </>
       ) : null}
       <p className="mg-ocr-hint">{t.ocr.hint}</p>
+      {canWriteLayer ? (
+        <label className="mg-ocr-write-on-save" title={t.ocr.writeOnSaveHint}>
+          <input
+            type="checkbox"
+            checked={writeOnSave}
+            onChange={(event) => editorStore.getState().setOcrWriteOnSave(event.target.checked)}
+          />
+          <span>{t.ocr.writeOnSave}</span>
+        </label>
+      ) : null}
       {host?.clearOcrCache ? (
         <button type="button" className="mg-ocr-button" onClick={() => void host.clearOcrCache?.()}>
           {t.ocr.clearCache}

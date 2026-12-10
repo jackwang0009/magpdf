@@ -33,7 +33,12 @@ export function createEngineHost(): EngineSession | null {
     listDocuments: () => invoke<DocInfo[]>('open_documents'),
     recoverableDocuments: () => invoke<RecoverableDocument[]>('recoverable_documents'),
     recoverDocuments: (ids) => invoke<DocInfo[]>('recover_documents', { ids }),
-    saveDocumentAs: (docId) => invoke<DocSaveResult | null>('save_document_as', { docId }),
+    // 主进程弹对话框、记下选的地方；界面写完保存时要写的文字层，再让主进程存到那里
+    saveDocumentAs: async (docId, prepare) => {
+      if (!(await invoke<boolean>('choose_save_path', { docId }))) return null;
+      await prepare();
+      return invoke<DocSaveResult>('save_to_chosen_path', { docId });
+    },
     insertPagesFromFile: (docId, baseVersion, at) =>
       invoke<EditResult | null>('insert_pages_dialog', { docId, baseVersion, at }),
     extractPages: (docId, pageIds) =>

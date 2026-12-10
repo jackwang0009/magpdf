@@ -1635,6 +1635,12 @@ button.mg-history-step:not(:disabled):hover {
 .mg-ocr-error {
   color: var(--mg-danger);
 }
+.mg-ocr-write-on-save {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--mg-font-size-small);
+}
 .mg-ocr-stale {
   color: var(--mg-search-highlight);
 }

@@ -47,6 +47,7 @@ import { NewPdfDialog, StoreTemplateDialog } from './TemplateDialogs';
 import { Toolbar, ToolbarSwatches } from './Toolbar';
 import { Workbench } from './Workbench';
 import { builtinCounts, documentPreset } from './presets';
+import { persistSettings } from './settings';
 import { RIGHT_GROUP, captureWorkspace } from './workbenchState';
 
 export interface EditorShellProps {
@@ -99,6 +100,7 @@ export function EditorShell({
     result: null,
     running: false,
   });
+  useEffect(() => (persist ? persistSettings(store, persist) : undefined), [store, persist]);
   /** 等着给用户看的提示，一次显示一条 */
   const [notices, setNotices] = useState<readonly HostNotice[]>([]);
   useEffect(() => {

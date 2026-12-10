@@ -1274,7 +1274,7 @@ describe('EngineSession：保存', () => {
     const context = await attached({ saveDocumentAs });
     const { session, snapshot, store, notices } = context;
     expect(await session.saveDocument('engine-1', true)).toBe(false);
-    expect(saveDocumentAs).toHaveBeenCalledWith(1);
+    expect(saveDocumentAs).toHaveBeenCalledWith(1, expect.any(Function));
     expect(snapshot().name).toBe('提单.pdf');
     expect(store.getState().statusMessage).toBeNull();
 

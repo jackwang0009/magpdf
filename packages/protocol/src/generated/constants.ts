@@ -40,6 +40,7 @@ export const METHOD = {
   OCR_APPLY_LAYER: 'ocr.applyLayer',
   OCR_PAGE_KINDS: 'ocr.pageKinds',
   OCR_CLEAR_CACHE: 'ocr.clearCache',
+  OCR_APPLY_LAYERS: 'ocr.applyLayers',
   RENDER_TILES: 'render.tiles',
   RENDER_CANCEL: 'render.cancel',
   RENDER_THUMBNAIL: 'render.thumbnail',

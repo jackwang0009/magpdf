@@ -10,7 +10,8 @@ fn main() {
         tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(&[
             "engine_request",
             "open_document_dialog",
-            "save_document_as",
+            "choose_save_path",
+            "save_to_chosen_path",
             "insert_pages_dialog",
             "extract_pages_dialog",
             "template_list",

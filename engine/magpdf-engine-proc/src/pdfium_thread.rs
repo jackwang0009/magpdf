@@ -110,6 +110,10 @@ pub enum EditOp {
         page_id: u32,
         layer: OcrLayer,
     },
+    /// 几页的 OCR 文字层一起写，一步修改。
+    OcrLayers {
+        layers: Vec<(u32, OcrLayer)>,
+    },
     /// 改组件参数。没给的参数沿用现在的值。
     UpdateComponent {
         id: ObjectId,
@@ -1507,6 +1511,19 @@ impl PdfiumState {
                     return Err(EngineError::NoPage { doc_id, page_id });
                 }
                 session.set_ocr_layer(page_id as usize, &layer)?.1
+            }
+            EditOp::OcrLayers { layers } => {
+                if let Some(&(page_id, _)) = layers
+                    .iter()
+                    .find(|(page_id, _)| !session.has_page(*page_id as usize))
+                {
+                    return Err(EngineError::NoPage { doc_id, page_id });
+                }
+                let layers: Vec<(usize, &OcrLayer)> = layers
+                    .iter()
+                    .map(|(page_id, layer)| (*page_id as usize, layer))
+                    .collect();
+                session.set_ocr_layers(&layers)?
             }
             EditOp::UpdateComponent { id, params } => {
                 let mut spec = session.component(id)?;

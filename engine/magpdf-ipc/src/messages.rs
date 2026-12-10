@@ -244,6 +244,7 @@ names! {
         OCR_APPLY_LAYER = "ocr.applyLayer";
         OCR_PAGE_KINDS = "ocr.pageKinds";
         OCR_CLEAR_CACHE = "ocr.clearCache";
+        OCR_APPLY_LAYERS = "ocr.applyLayers";
         RENDER_TILES = "render.tiles";
         RENDER_CANCEL = "render.cancel";
         RENDER_THUMBNAIL = "render.thumbnail";
@@ -539,6 +540,27 @@ pub struct OcrApplyLayerParams {
     pub base_version: u32,
     pub page_id: u32,
     /// 识别用的语言，写进文字层的 `/Lang`。
+    pub language: OcrLanguage,
+    pub lines: Vec<OcrLayerLine>,
+}
+
+/// 几页的 OCR 文字层一起写（保存时自动写入文字层，方案 6.2 第 5 步）：合起来是一步可以撤销的修改，
+/// 应答 [`EditResult`]。有一页写不了就都不写。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct OcrApplyLayersParams {
+    pub doc_id: u32,
+    pub base_version: u32,
+    pub pages: Vec<OcrPageLayer>,
+}
+
+/// [`OcrApplyLayersParams`] 里的一页。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct OcrPageLayer {
+    pub page_id: u32,
     pub language: OcrLanguage,
     pub lines: Vec<OcrLayerLine>,
 }

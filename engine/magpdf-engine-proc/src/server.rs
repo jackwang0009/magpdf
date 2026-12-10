@@ -1027,18 +1027,21 @@ async fn handle_request(
             let p: messages::OcrApplyLayerParams = decode(params)?;
             let op = EditOp::OcrLayer {
                 page_id: p.page_id,
-                layer: OcrLayer {
-                    engine: crate::ocr::ENGINE_NAME.to_owned(),
-                    lang: crate::ocr::layer_language(p.language).to_owned(),
-                    lines: p
-                        .lines
-                        .into_iter()
-                        .map(|line| OcrLayerLine {
-                            text: line.text,
-                            quad: line.quad.map(|[x, y]| (x, y)),
-                        })
-                        .collect(),
-                },
+                layer: ocr_layer(p.language, p.lines),
+            };
+            apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
+        }
+        method::OCR_APPLY_LAYERS => {
+            let p: messages::OcrApplyLayersParams = decode(params)?;
+            if p.pages.is_empty() {
+                return Err(ErrorCode::InvalidArgument.error_with("pages 不能是空的"));
+            }
+            let op = EditOp::OcrLayers {
+                layers: p
+                    .pages
+                    .into_iter()
+                    .map(|page| (page.page_id, ocr_layer(page.language, page.lines)))
+                    .collect(),
             };
             apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
         }
@@ -1152,6 +1155,21 @@ async fn handle_request(
             Ok(Some(frame::response_ok(id, &result)))
         }
         other => Err(ErrorCode::Protocol.error_with(format!("未知方法 {other}"))),
+    }
+}
+
+/// 识别结果换成要写进页面的文字层。
+fn ocr_layer(language: messages::OcrLanguage, lines: Vec<messages::OcrLayerLine>) -> OcrLayer {
+    OcrLayer {
+        engine: crate::ocr::ENGINE_NAME.to_owned(),
+        lang: crate::ocr::layer_language(language).to_owned(),
+        lines: lines
+            .into_iter()
+            .map(|line| OcrLayerLine {
+                text: line.text,
+                quad: line.quad.map(|[x, y]| (x, y)),
+            })
+            .collect(),
     }
 }
 

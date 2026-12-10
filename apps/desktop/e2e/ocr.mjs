@@ -1,9 +1,10 @@
 /**
- * 识别文字（方案 6.2）：「文字 → 识别当前页文字」打开识别面板并识别第 1 页；面板列出识别出的行；
+ * 识别文字（方案 6.2）：「文字 → 识别当前页文字」打开识别面板并识别第 1 页；再识别一次取自识别缓存，
+ * 「清空识别缓存」删掉它；面板列出识别出的行；
  * Ctrl+F 把光标放进查找框，命中的行记成查找高亮；「复制本页文字」把整页文字写进剪贴板；
  * 「写入文字层」把识别结果写成看不见的文字层，Ctrl+S 存回文件，文件里有带 `/Role (OCRText)` 的文字层。
  * 后台自动识别（方案 6.2 第 5 步）：把第 1 页放大截图，做成一份两页的“扫描件”再打开，不用点，两页都识别出来，
- * 文档也不算已修改。
+ * 文档也不算已修改；Ctrl+S 时两页的文字层自动写进文件。
  * 要先有本机的 OCR 模型（`models/fetch-models.ps1`）。
  */
 import assert from 'node:assert/strict';
@@ -364,6 +365,33 @@ try {
     `自动识别两页扫描件：${recognized.pages.map((p) => p.lines.length).join('、')} 行，` +
       `打开到识别完 ${Date.now() - started} ms`,
   );
+
+  // 保存时自动写入文字层：Ctrl+S 存回去，两页扫描页一起写成一步，存进文件；识别结果不算过时
+  const corner = await page.evaluate(() => {
+    const rect = window.__magpdf.controller().container.getBoundingClientRect();
+    return { x: rect.left + 6, y: rect.top + 6 };
+  });
+  await page.mouse.click(corner.x, corner.y);
+  await page.keyboard.press('Control+s');
+  const savedMessage = await waitFor(
+    '状态栏说保存了',
+    () =>
+      page.evaluate(() => {
+        const text = window.__magpdf.store.getState().statusMessage?.text ?? '';
+        return text.startsWith('已保存') ? text : null;
+      }),
+    15_000,
+  );
+  assert.equal(savedMessage, '已保存“扫描件.pdf”，2 页扫描页写入了识别文字层');
+  const layers = streamText(readFileSync(scan)).match(/\/Role\s*\(OCRText\)/g) ?? [];
+  assert.equal(layers.length, 2, '两页都写进了文字层');
+  const after = await page.evaluate(() => {
+    const state = window.__magpdf.store.getState();
+    const doc = state.documents[state.activeDocumentId];
+    return { dirty: doc.snapshot.dirty, stale: [0, 1].map((index) => doc.ocr[index].stale) };
+  });
+  assert.deepEqual(after, { dirty: false, stale: [false, false] });
+  console.log('保存时写入文字层：通过');
 
   requestWindowClose(second.app.pid);
   await waitFor('测试窗口退出', () => !isRunning(second.app.pid), 10_000);

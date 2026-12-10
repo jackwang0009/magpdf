@@ -4,7 +4,8 @@
 //! - 命令 `engine_request`：文档类请求原样转给引擎，不解析业务字段。`session.*`、`bench.*`、`tile.fetch`
 //!   是主进程自己用的，`doc.open` 带着路径，都不让界面直接调。
 //! - 命令 `open_document_dialog`：主进程弹“打开”对话框，用户选了文件就交给引擎打开。界面拿不到任意路径。
-//! - 命令 `save_document_as`：主进程弹“另存为”对话框，让引擎存到用户选的地方。界面经 `engine_request` 发的
+//! - 命令 `choose_save_path`、`save_to_chosen_path`：主进程弹“另存为”对话框，记下用户选的地方；界面做完存盘前
+//!   要做的（保存时写入识别文字层）再让引擎存到那里。路径一直在主进程手里。界面经 `engine_request` 发的
 //!   `doc.save` 只能存回打开的文件，带了路径就拒绝。
 //! - 命令 `insert_pages_dialog`：主进程弹“插入页面”对话框，让引擎把用户选的文件里的页插进来。界面经
 //!   `engine_request` 发的 `page.insert` 只能插空白页，带了文件就拒绝。
@@ -23,6 +24,7 @@
 //! （打开了共享缓冲区时 `render.tileReady` 多带一个 `sharedBuffer`，见 [`push_tile`]）；
 //! 引擎重启时主进程自己发 `engine.restarting`、`engine.restored`、`engine.failed`。
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -77,6 +79,8 @@ struct Shell {
     exit_confirmed: AtomicBool,
     /// 界面收到了这一次的关窗请求。
     close_acknowledged: AtomicBool,
+    /// 另存为时用户选好的地方（docId → 路径），存的时候取走（[`choose_save_path`]）。
+    chosen_paths: Mutex<HashMap<u32, PathBuf>>,
 }
 
 impl Shell {
@@ -164,7 +168,7 @@ fn forwardable(name: &str) -> bool {
         || name == method::TILE_FETCH)
 }
 
-/// 界面发来的参数里不能带路径：`doc.save` 只能存回打开的文件，另存为走 [`save_document_as`]；`page.insert` 只能
+/// 界面发来的参数里不能带路径：`doc.save` 只能存回打开的文件，另存为走 [`choose_save_path`]；`page.insert` 只能
 /// 插空白页，从文件插入走 [`insert_pages_dialog`]（对话框都由主进程弹）。
 fn check_params(name: &str, params: &Value) -> Result<(), RpcError> {
     if name == method::DOC_SAVE && params.get("path").is_some() {
@@ -298,14 +302,15 @@ async fn create_document(
     Ok(document)
 }
 
-/// 弹“另存为”对话框（系统对话框自己会问要不要覆盖已有的文件）；用户选好了就让引擎存到那里，取消返回 `null`。
-/// 没写扩展名时补上 `.pdf`。不指定保存方式：引擎对已签名的文档增量保存（签名还有效），别的完整重写（文件最小）。
+/// 弹“另存为”对话框（系统对话框自己会问要不要覆盖已有的文件）；用户选好了记下那个地方，返回 `true`，
+/// 界面准备好了（保存时要写的识别文字层写好了）再调 [`save_to_chosen_path`] 存；取消返回 `false`。
+/// 没写扩展名时补上 `.pdf`。路径不交给界面。
 #[tauri::command]
-async fn save_document_as(
+async fn choose_save_path(
     window: WebviewWindow,
     shell: State<'_, Shell>,
     doc_id: u32,
-) -> Result<Option<DocSaveResult>, RpcError> {
+) -> Result<bool, RpcError> {
     let current = shell.docs().into_iter().find(|doc| doc.doc_id == doc_id);
     let mut dialog = rfd::AsyncFileDialog::new()
         .set_title("另存为")
@@ -320,7 +325,7 @@ async fn save_document_as(
         }
     }
     let Some(file) = dialog.save_file().await else {
-        return Ok(None);
+        return Ok(false);
     };
     let mut path = file.path().to_path_buf();
     if path.extension().is_none() {
@@ -329,6 +334,27 @@ async fn save_document_as(
     if shell.templates.protects(&path) {
         return Err(ErrorCode::InvalidArgument.error_with("请在模板库和草稿目录之外保存"));
     }
+    shell
+        .chosen_paths
+        .lock()
+        .map_err(|_| ErrorCode::Internal.error())?
+        .insert(doc_id, path);
+    Ok(true)
+}
+
+/// 让引擎把文档存到 [`choose_save_path`] 选好的地方（选过一次只能存一次）。不指定保存方式：引擎对已签名的文档
+/// 增量保存（签名还有效），别的完整重写（文件最小）。
+#[tauri::command]
+async fn save_to_chosen_path(
+    shell: State<'_, Shell>,
+    doc_id: u32,
+) -> Result<DocSaveResult, RpcError> {
+    let path = shell
+        .chosen_paths
+        .lock()
+        .map_err(|_| ErrorCode::Internal.error())?
+        .remove(&doc_id)
+        .ok_or_else(|| ErrorCode::InvalidArgument.error_with("还没有选好另存为的地方"))?;
     let value = shell
         .supervisor
         .request(
@@ -336,9 +362,8 @@ async fn save_document_as(
             json!({ "docId": doc_id, "path": path.to_string_lossy() }),
         )
         .await?;
-    let saved: DocSaveResult = serde_json::from_value(value)
-        .map_err(|e| ErrorCode::Internal.error_with(format!("doc.save 的返回值看不懂：{e}")))?;
-    Ok(Some(saved))
+    serde_json::from_value(value)
+        .map_err(|e| ErrorCode::Internal.error_with(format!("doc.save 的返回值看不懂：{e}")))
 }
 
 /// 弹“插入页面”对话框，用户选了 PDF 就让引擎把它的全部页插在文档的第 `at` 页，返回 `page.insert` 的应答
@@ -851,6 +876,7 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
         leftover: Mutex::new(leftover),
         exit_confirmed: AtomicBool::new(false),
         close_acknowledged: AtomicBool::new(false),
+        chosen_paths: Mutex::new(HashMap::new()),
     };
     for path in &open_paths {
         // 日志里不记文件名和路径（《工程规范》）。
@@ -867,7 +893,8 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
         .invoke_handler(tauri::generate_handler![
             engine_request,
             open_document_dialog,
-            save_document_as,
+            choose_save_path,
+            save_to_chosen_path,
             insert_pages_dialog,
             extract_pages_dialog,
             template_list,

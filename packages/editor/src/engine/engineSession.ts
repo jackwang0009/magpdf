@@ -33,10 +33,12 @@ import type {
   ObjectKind,
   ObjectSummary,
   OcrApplyLayerParams,
+  OcrApplyLayersParams,
+  OcrClearCacheResult,
+  OcrLayerLine,
   OcrPageKindsParams,
   OcrPageKindsResult,
   OcrPageParams,
-  OcrClearCacheResult,
   OcrPageResult,
   PageDeleteParams,
   PageExtractResult,
@@ -69,7 +71,7 @@ import {
 } from '../document/pageSpace';
 import type { Matrix } from '../document/pageSpace';
 import { nextAutoOcrPage } from '../document/ocr';
-import type { OcrLanguage, OcrLine } from '../document/ocr';
+import type { OcrLanguage, OcrLine, OcrPageState } from '../document/ocr';
 import type { ZOrderTarget } from '../document/zOrder';
 import type {
   DocumentSnapshot,
@@ -118,10 +120,13 @@ export interface EngineSessionOptions {
   /** 重新打开选中的那几份，返回打开了的；之后主进程不再报可恢复的文档。 */
   readonly recoverDocuments?: (ids: readonly string[]) => Promise<readonly DocInfo[]>;
   /**
-   * 另存为：主进程弹对话框，让引擎存到用户选的地方；用户取消时返回 null。路径由主进程经手，界面不传路径。
-   * 不给就没有另存为。
+   * 另存为：主进程弹对话框，用户选好了地方先调 `prepare`（保存时要写的识别文字层在这里写），再让引擎存到那里；
+   * 用户取消时不调 `prepare`，返回 null。路径由主进程经手，界面不传路径。不给就没有另存为。
    */
-  readonly saveDocumentAs?: (docId: number) => Promise<DocSaveResult | null>;
+  readonly saveDocumentAs?: (
+    docId: number,
+    prepare: () => Promise<void>,
+  ) => Promise<DocSaveResult | null>;
   /**
    * 从文件插入页面：主进程弹对话框，让引擎把选中的文件的全部页插在第 `at` 页（`page.insert`）；用户取消时返回
    * null。路径由主进程经手，界面不传路径。不给就没有从文件插入。
@@ -178,6 +183,8 @@ interface EnginePage {
    * 只是叠了一层看不见的字，行框还对得上。应答和事件谁先到都不要紧。
    */
   ocrLayerVersion?: number;
+  /** 这一页的文字层是按哪一次识别的结果写的（这次打开期间写的才有）。保存时自动写入文字层看它免得重写 */
+  ocrLayerFrom?: OcrPageState;
 }
 
 /** 一份由引擎打开的文档在界面这边的记录。 */
@@ -355,15 +362,29 @@ export class EngineSession implements EditorHost {
             };
             throw restarting;
           }
-          const params: DocSaveParams = { docId, mode: 'incremental' };
-          const result =
-            saveAs || document.draft
-              ? await saveDocumentAs!(docId)
-              : await this.transport.request<DocSaveResult>(METHOD.DOC_SAVE, params);
+          // 保存时自动写入文字层（方案 6.2 第 5 步）：另存为时等用户选好了地方再写，取消了就不写
+          let layers = 0;
+          const prepare = async () => {
+            layers = await this.writeOcrLayersOnSave(document);
+          };
+          let result: DocSaveResult | null;
+          if (saveAs || document.draft) {
+            result = await saveDocumentAs!(docId, prepare);
+          } else {
+            await prepare();
+            const params: DocSaveParams = { docId, mode: 'incremental' };
+            result = await this.transport.request<DocSaveResult>(METHOD.DOC_SAVE, params);
+          }
           // 另存为时用户取消了
           if (!result) return;
           saved = true;
-          this.store.getState().setStatusMessage(format(t.host.saved, { name: result.title }));
+          this.store
+            .getState()
+            .setStatusMessage(
+              layers > 0
+                ? format(t.host.savedWithLayers, { name: result.title, n: layers })
+                : format(t.host.saved, { name: result.title }),
+            );
         } catch (error) {
           const reason =
             isRpcError(error) && error.code === ERROR_CODE.E_SIGNED_FULL_SAVE
@@ -375,6 +396,53 @@ export class EngineSession implements EditorHost {
         }
       });
     });
+  }
+
+  /**
+   * 保存时自动写入文字层（方案 6.2 第 5 步，设置 `ocrWriteOnSave`）：后台认出的扫描页里，识别完了、识别出了字、
+   * 识别之后没改过的，还没有按这次的结果写过文字层的，一起写成一步修改（`ocr.applyLayers`，可以撤销）。
+   * 手动识别的普通页面和本来就有文字层的页不写（要写的话点「写入文字层」）。在保存的那个排队任务里调，
+   * 前面的修改都已经有了结果。返回写了几页；写不成提示原因，照样保存。
+   */
+  private async writeOcrLayersOnSave(document: EngineDocument): Promise<number> {
+    const state = this.store.getState();
+    const doc = state.documents[document.id];
+    if (!state.ocrWriteOnSave || !doc) return 0;
+    const pending = (doc.ocrAuto?.scanPages ?? []).flatMap((index) => {
+      const page = document.pages[index];
+      const result = doc.ocr?.[index];
+      if (!page || result?.status !== 'done' || result.lines.length === 0 || result.stale)
+        return [];
+      return page.ocrLayerFrom === result ? [] : [{ page, result }];
+    });
+    if (pending.length === 0) return 0;
+    const previous = pending.map(({ page }) => page.ocrLayerVersion);
+    try {
+      await this.command(document, METHOD.OCR_APPLY_LAYERS, (docId, baseVersion) => {
+        for (const { page } of pending) page.ocrLayerVersion = baseVersion + 1;
+        const params: OcrApplyLayersParams = {
+          docId,
+          baseVersion,
+          pages: pending.map(({ page, result }) => ({
+            pageId: page.pageId,
+            language: result.language,
+            lines: layerLines(result.lines),
+          })),
+        };
+        return params;
+      });
+    } catch (error) {
+      pending.forEach(({ page }, i) => {
+        const version = previous[i];
+        if (version === undefined) delete page.ocrLayerVersion;
+        else page.ocrLayerVersion = version;
+      });
+      if (isEngineRestarted(error)) throw error;
+      this.notify('error', format(t.ocr.layerFailedOnSave, { reason: describeError(error) }));
+      return 0;
+    }
+    for (const { page, result } of pending) page.ocrLayerFrom = result;
+    return pending.length;
   }
 
   /**
@@ -885,18 +953,11 @@ export class EngineSession implements EditorHost {
               baseVersion,
               pageId: page.pageId,
               language: state.language,
-              lines: state.lines.map(({ text, quad: [a, b, c, d] }) => ({
-                text,
-                quad: [
-                  [a.x, a.y],
-                  [b.x, b.y],
-                  [c.x, c.y],
-                  [d.x, d.y],
-                ],
-              })),
+              lines: layerLines(state.lines),
             };
             return params;
           });
+          page.ocrLayerFrom = state;
           if (this.documents.get(documentId) !== document) return;
           this.store.getState().setStatusMessage(format(t.ocr.layerWritten, { n: index + 1 }));
         } finally {
@@ -1952,6 +2013,19 @@ function hexToColor(hex: string): Color | null {
     space: 'rgb',
     components: match.slice(1, 4).map((part) => parseInt(part, 16) / 255),
   };
+}
+
+/** 识别出的行换成写文字层用的样子（四点框原样，页面坐标）。 */
+function layerLines(lines: readonly OcrLine[]): OcrLayerLine[] {
+  return lines.map(({ text, quad: [a, b, c, d] }) => ({
+    text,
+    quad: [
+      [a.x, a.y],
+      [b.x, b.y],
+      [c.x, c.y],
+      [d.x, d.y],
+    ],
+  }));
 }
 
 /** Windows 的路径不分大小写，斜杠方向也可能不同。 */

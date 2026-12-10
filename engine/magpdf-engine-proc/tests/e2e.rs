@@ -2312,6 +2312,37 @@ async fn an_ocr_text_layer_is_written_replaced_and_kept_across_save() {
         .await;
     assert_eq!(stale["code"], ErrorCode::VersionConflict.code(), "{stale}");
 
+    // 几页一起写（保存时自动写入用）：一步修改，已有的文字层换掉
+    let (version, _) = engine
+        .edit(
+            method::OCR_APPLY_LAYERS,
+            json!({
+                "docId": doc_id, "baseVersion": 2,
+                "pages": [{ "pageId": 0, "language": "english", "lines": [line("BILL OF LADING", 100.0)] }],
+            }),
+        )
+        .await;
+    assert_eq!(version, 3);
+    let batch = engine.objects(doc_id).await;
+    assert_eq!(batch.len(), 1, "{batch:?}");
+    assert_eq!(batch[0]["id"], layer["id"]);
+    for pages in [
+        json!([]),
+        json!([{ "pageId": 3, "language": "mixed", "lines": [line("X", 100.0)] }]),
+    ] {
+        let refused = engine
+            .call_err(
+                method::OCR_APPLY_LAYERS,
+                json!({ "docId": doc_id, "baseVersion": 3, "pages": pages }),
+            )
+            .await;
+        assert_eq!(
+            refused["code"],
+            ErrorCode::InvalidArgument.code(),
+            "{refused}"
+        );
+    }
+
     let saved_as = dir.join("可搜索.pdf");
     engine
         .call(

@@ -1,8 +1,10 @@
 import { ERROR_CODE, EVENT, METHOD } from '@magpdf/protocol';
 import type {
   DocChanged,
+  DocSaveResult,
   EditResult,
   OcrApplyLayerParams,
+  OcrApplyLayersParams,
   OcrPageKind,
   OcrPageKindsParams,
   OcrPageParams,
@@ -12,6 +14,7 @@ import { describe, expect, it } from 'vitest';
 import { format, t } from '../i18n';
 import { createEditorStore } from '../store/editorStore';
 import { EngineSession } from './engineSession';
+import type { EngineSessionOptions } from './engineSession';
 import { FakeEngine } from './fakeEngine';
 
 /** 等在途的请求、应答和事件都走完。 */
@@ -27,6 +30,7 @@ async function attached(
   answer: (params: OcrPageParams) => OcrPageResult | Promise<OcrPageResult>,
   layer?: (params: OcrApplyLayerParams) => EditResult,
   kinds: readonly OcrPageKind[] = ['regular', 'regular'],
+  options: Partial<EngineSessionOptions> = {},
 ) {
   const engine = new FakeEngine();
   const store = createEditorStore();
@@ -55,6 +59,7 @@ async function attached(
     store,
     pickDocument: () => Promise.resolve(null),
     listDocuments: () => Promise.resolve([info]),
+    ...options,
   });
   await session.attach();
   await flush();
@@ -405,5 +410,136 @@ describe('EngineSession：识别文字', () => {
     release();
     await pending;
     expect(store.getState().documents['engine-1']).toBeUndefined();
+  });
+});
+
+describe('EngineSession：保存时写入文字层', () => {
+  /**
+   * 四页：前三页是扫描页（后台识别完），第 4 页是普通页面。`ocr.applyLayer`、`ocr.applyLayers` 版本号加 1，
+   * 推 `doc.changed`；`ocr.applyLayers` 给了 `layers` 就按它应答。`order` 记下写文字层和保存的先后。
+   */
+  async function scanned(
+    options: Partial<EngineSessionOptions> = {},
+    layers?: (params: OcrApplyLayersParams) => EditResult,
+  ) {
+    const order: string[] = [];
+    // 假引擎在 attached 里才建出来，应答要用它推事件
+    const late: { engine?: FakeEngine } = {};
+    const changed = (docId: number, version: number, pageIds: readonly number[]) => {
+      const event: DocChanged = {
+        docId,
+        version,
+        changes: pageIds.map((pageId) => ({ pageId, added: [9], removed: [], modified: [] })),
+        pagesChanged: false,
+      };
+      late.engine!.transport.emit(EVENT.DOC_CHANGED, event);
+      return { version };
+    };
+    const context = await attached(
+      (params) => result(params),
+      (params) => changed(params.docId, params.baseVersion + 1, [params.pageId]),
+      ['scan', 'scan', 'scan', 'regular'],
+      options,
+    );
+    const engine = context.engine;
+    late.engine = engine;
+    const handle = engine.transport.handle;
+    engine.transport.handle = (method, params) => {
+      if (method === METHOD.DOC_SAVE) order.push(method);
+      if (method !== METHOD.OCR_APPLY_LAYERS) return handle(method, params);
+      order.push(method);
+      const p = params as OcrApplyLayersParams;
+      if (layers) return layers(p);
+      return changed(
+        p.docId,
+        p.baseVersion + 1,
+        p.pages.map((page) => page.pageId),
+      );
+    };
+    for (let i = 0; i < 4; i++) await flush();
+    expect([0, 1, 2].map((index) => context.ocr()[index]?.status)).toEqual([
+      'done',
+      'done',
+      'done',
+    ]);
+    const written = () =>
+      engine.transport
+        .sent<OcrApplyLayersParams>(METHOD.OCR_APPLY_LAYERS)
+        .map((params) => params.pages.map((page) => page.pageId));
+    return { ...context, order, written };
+  }
+
+  it('识别过的扫描页一起写成一步，再保存；写过的、可能过时的、普通页面不写；重新识别过的再写', async () => {
+    const { engine, store, session, ocr, order, written } = await scanned();
+    await session.applyOcrLayer('engine-1', 2);
+    await session.recognizePage('engine-1', 3, 'mixed');
+    store.getState().markOcrStale('engine-1', [1]);
+
+    expect(await session.saveDocument('engine-1', false)).toBe(true);
+    expect(written()).toEqual([[20]]);
+    expect(engine.transport.sent<OcrApplyLayersParams>(METHOD.OCR_APPLY_LAYERS)[0]).toMatchObject({
+      docId: 1,
+      baseVersion: 1,
+      pages: [
+        { pageId: 20, language: 'mixed', lines: [{ text: 'B/L NO. MAG123' }, { text: '收货人' }] },
+      ],
+    });
+    expect(order).toEqual([METHOD.OCR_APPLY_LAYERS, METHOD.DOC_SAVE]);
+    expect(store.getState().statusMessage?.text).toBe(
+      format(t.host.savedWithLayers, { name: '扫描件.pdf', n: 1 }),
+    );
+    await flush();
+    expect(ocr()[0]).toMatchObject({ status: 'done', stale: false });
+
+    await session.saveDocument('engine-1', false);
+    expect(written()).toEqual([[20]]);
+    expect(store.getState().statusMessage?.text).toBe(format(t.host.saved, { name: '扫描件.pdf' }));
+
+    await session.recognizePage('engine-1', 0, 'english');
+    await session.recognizePage('engine-1', 1, 'mixed');
+    await session.saveDocument('engine-1', false);
+    expect(written()).toEqual([[20], [20, 21]]);
+  });
+
+  it('关掉“保存时写入文字层”就不写', async () => {
+    const { store, session, written } = await scanned();
+    store.getState().setOcrWriteOnSave(false);
+    expect(await session.saveDocument('engine-1', false)).toBe(true);
+    expect(written()).toEqual([]);
+    expect(store.getState().statusMessage?.text).toBe(format(t.host.saved, { name: '扫描件.pdf' }));
+  });
+
+  it('另存为：用户选好了地方才写，取消了不写', async () => {
+    const answer: { result: DocSaveResult | null } = { result: null };
+    const { store, session, written } = await scanned({
+      saveDocumentAs: async (_docId, prepare) => {
+        if (!answer.result) return null;
+        await prepare();
+        return answer.result;
+      },
+    });
+    expect(await session.saveDocument('engine-1', true)).toBe(false);
+    expect(written()).toEqual([]);
+
+    answer.result = { path: 'D:\\新.pdf', title: '新.pdf', bytes: 1, dropped: 0, mode: 'full' };
+    expect(await session.saveDocument('engine-1', true)).toBe(true);
+    expect(written()).toEqual([[20, 21, 22]]);
+    expect(store.getState().statusMessage?.text).toBe(
+      format(t.host.savedWithLayers, { name: '新.pdf', n: 3 }),
+    );
+  });
+
+  it('写文字层失败：提示原因，照样保存', async () => {
+    const { session, order, store } = await scanned({}, () => {
+      throw { code: 2004, message: '页面不能修改' };
+    });
+    const notices: unknown[] = [];
+    session.onNotice((notice) => notices.push(notice));
+    expect(await session.saveDocument('engine-1', false)).toBe(true);
+    expect(order).toEqual([METHOD.OCR_APPLY_LAYERS, METHOD.DOC_SAVE]);
+    expect(notices).toEqual([
+      { kind: 'error', message: format(t.ocr.layerFailedOnSave, { reason: '页面不能修改' }) },
+    ]);
+    expect(store.getState().statusMessage?.text).toBe(format(t.host.saved, { name: '扫描件.pdf' }));
   });
 });

@@ -1033,42 +1033,115 @@ impl<'lib> Session<'lib> {
     /// 只能叠加内容的页上也能加；换掉打开时就有的文字层要改原有内容，那样的页不行。
     /// 返回文字层的对象编号。
     pub fn set_ocr_layer(&mut self, page: usize, layer: &OcrLayer) -> Result<(ObjectId, Change)> {
-        if !layer.has_text() {
-            return Err(EditError::OcrLayer("这一页没有识别出文字".to_owned()));
+        self.doc.release_pages(KEPT_PAGES);
+        let (mut atom, id, added) = self.ocr_layer_atom(page, layer)?;
+        let mut log = ChangeLog::default();
+        self.apply(&mut atom, true, &mut log)?;
+        if added {
+            self.created.insert(id);
+        }
+        let label = if added {
+            "加入识别文字层"
+        } else {
+            "更新识别文字层"
+        };
+        self.record(label.to_owned(), vec![atom]);
+        Ok((id, log.finish(self.version)))
+    }
+
+    /// 几页的 OCR 文字层一起写（保存时自动写入文字层，方案 6.2 第 5 步）：每一页和 [`Self::set_ocr_layer`]
+    /// 一样加上或者换掉，合起来是一步可以撤销的修改。有一页写不了就都不写。页不能重复。
+    pub fn set_ocr_layers(&mut self, layers: &[(usize, &OcrLayer)]) -> Result<Change> {
+        if layers.is_empty() {
+            return Err(EditError::OcrLayer("没有要写文字层的页".to_owned()));
+        }
+        for (i, (page, _)) in layers.iter().enumerate() {
+            if layers[..i].iter().any(|(other, _)| other == page) {
+                return Err(EditError::OcrLayer(format!("第 {} 页写了两次", page + 1)));
+            }
         }
         self.doc.release_pages(KEPT_PAGES);
+        let mut atoms = Vec::with_capacity(layers.len());
+        let mut added = Vec::new();
+        for (page, layer) in layers {
+            let (atom, id, new) = self.ocr_layer_atom(*page, layer)?;
+            atoms.push(atom);
+            if new {
+                added.push(id);
+            }
+        }
+        let mut log = ChangeLog::default();
+        for i in 0..atoms.len() {
+            if let Err(err) = self.apply(&mut atoms[i], true, &mut log) {
+                let mut scratch = ChangeLog::default();
+                for atom in atoms[..i].iter_mut().rev() {
+                    let _ = self.apply(atom, false, &mut scratch);
+                }
+                return Err(err);
+            }
+        }
+        self.created.extend(added);
+        let label = match layers {
+            [(page, _)] => format!("写入第 {} 页识别文字层", page + 1),
+            _ => format!("写入 {} 页识别文字层", layers.len()),
+        };
+        self.record(label, atoms);
+        Ok(log.finish(self.version))
+    }
+
+    /// 写一页文字层的那一步（还没有做）：这一页已经有 MagPDF 写的文字层时换掉它，没有就加在最上面。
+    /// 返回这一步、文字层的对象编号、是不是新加的。
+    fn ocr_layer_atom(&mut self, page: usize, layer: &OcrLayer) -> Result<(Atom, ObjectId, bool)> {
+        if !layer.has_text() {
+            return Err(EditError::OcrLayer(format!(
+                "第 {} 页没有识别出文字",
+                page + 1
+            )));
+        }
         let geometry = self.doc.page_geometry(page)?;
-        let existing = {
+        let (count, existing) = {
             let page_obj = self.doc.keep_page(page)?;
             let count = page_obj.object_count();
             let ids = page_ids(&mut self.ids, &mut self.next_id, page, count);
-            (0..count)
+            let existing = (0..count)
                 .rev()
                 .find(|&z| page_obj.object(z).is_some_and(|o| is_ocr_layer(&o)))
-                .and_then(|z| ids.get(z).copied())
+                .and_then(|z| ids.get(z).copied());
+            (count, existing)
         };
-        let Some(id) = existing else {
-            return self.place_object(page, "加入识别文字层".to_owned(), |page_obj| {
-                ocr_layer::build(page_obj, geometry, layer)
-            });
-        };
-        if !self.created.contains(&id)
+        if let Some(id) = existing
+            && !self.created.contains(&id)
             && let Some(reason) = self.check_fidelity(page)?
         {
             return Err(EditError::PageNotEditable { page, reason });
         }
-        let replacement = {
+        let object = {
             let page_obj = self.doc.keep_page(page)?;
             ocr_layer::build(&page_obj, geometry, layer)?
         };
-        let mut atom = Atom::Replace {
-            id,
-            spare: Some(replacement),
-        };
-        let mut log = ChangeLog::default();
-        self.apply(&mut atom, true, &mut log)?;
-        self.record("更新识别文字层".to_owned(), vec![atom]);
-        Ok((id, log.finish(self.version)))
+        Ok(match existing {
+            Some(id) => (
+                Atom::Replace {
+                    id,
+                    spare: Some(object),
+                },
+                id,
+                false,
+            ),
+            None => {
+                self.next_id += 1;
+                let id = ObjectId(self.next_id);
+                (
+                    Atom::Insert {
+                        id,
+                        slot: (page, count),
+                        object: Some(object),
+                    },
+                    id,
+                    true,
+                )
+            }
+        })
     }
 
     /// 旋转这几页（《接口协议》6.2 `page.rotate`）：`quarter_turns` 个 90°，正的顺时针。只改页面的 `/Rotate`，
@@ -4805,6 +4878,70 @@ mod tests {
     }
 
     /// 转了 90° 的页：识别框是显示坐标，文字层要按页面的旋转换回用户空间，字沿着显示出来的方向排。
+    /// 几页的文字层一起写：一步修改，一次撤销都去掉；已经有文字层的页换掉；有一页写不了就都不写。
+    #[test]
+    fn ocr_layers_of_several_pages_are_one_step() {
+        let _guard = crate::pdfium_lock::lock();
+        let lib = Library::init().expect("PDFium");
+        let pdf = build_minimal_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R 5 0 R 6 0 R] /Count 3 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R >>".to_vec(),
+            b"<< /Length 0 >>\nstream\n\nendstream".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R >>".to_vec(),
+        ]);
+        let doc = pdfium_sys::Document::load_bytes(&lib, pdf, None).unwrap();
+        let mut session = Session::from_document(&lib, doc);
+        let box_at = |y: f32| [(10.0, y), (150.0, y), (150.0, y + 20.0), (10.0, y + 20.0)];
+        let layer = |text: &str| ocr_layer("en", vec![ocr_line(text, box_at(10.0))]);
+        let text_of =
+            |session: &Session<'_>, page: usize| page_text(&session.doc.keep_page(page).unwrap());
+        session.set_ocr_layer(0, &layer("FIRST")).unwrap();
+
+        let (zero, two) = (layer("ZERO"), layer("TWO"));
+        let change = session.set_ocr_layers(&[(0, &zero), (2, &two)]).unwrap();
+        assert_eq!(change.pages.len(), 2);
+        assert_eq!(text_of(&session, 0), "ZERO", "换掉原来的文字层");
+        assert_eq!(text_of(&session, 1), "");
+        assert_eq!(text_of(&session, 2), "TWO");
+        assert_eq!(session.objects(0).unwrap().len(), 1, "不叠第二层");
+        let labels: Vec<String> = session
+            .history()
+            .entries
+            .iter()
+            .map(|entry| entry.label.clone())
+            .collect();
+        assert_eq!(labels, ["加入识别文字层", "写入 2 页识别文字层"]);
+        session.undo().unwrap();
+        assert_eq!(text_of(&session, 0), "FIRST");
+        assert_eq!(text_of(&session, 2), "");
+        assert!(session.objects(2).unwrap().is_empty());
+        session.redo().unwrap();
+        assert_eq!(text_of(&session, 2), "TWO");
+        session.undo().unwrap();
+
+        // 有一页没有字：都不写，版本号不动
+        let version = session.version;
+        let blank = ocr_layer("en", vec![ocr_line(" ", box_at(40.0))]);
+        assert!(matches!(
+            session.set_ocr_layers(&[(1, &layer("ONE")), (2, &blank)]),
+            Err(EditError::OcrLayer(_))
+        ));
+        assert!(matches!(
+            session.set_ocr_layers(&[(1, &zero), (1, &two)]),
+            Err(EditError::OcrLayer(_))
+        ));
+        assert_eq!(session.version, version);
+        assert_eq!(text_of(&session, 1), "");
+        let one = layer("ONE");
+        session.set_ocr_layers(&[(1, &one)]).unwrap();
+        assert_eq!(
+            session.history().entries.last().unwrap().label,
+            "写入第 2 页识别文字层"
+        );
+    }
+
     #[test]
     fn ocr_layer_follows_page_rotation() {
         let _guard = crate::pdfium_lock::lock();
