@@ -2430,6 +2430,100 @@ async fn pages_are_deleted_and_deletion_is_undone() {
     std::fs::remove_dir(&dir).unwrap();
 }
 
+/// 插入空白页（`page.insert`）：新页排在第 `at` 页、编号是新的，能改；尺寸、位置不对报 3005；撤销拿掉、重做放回；
+/// 存盘之后重新打开是四页、第 2 页是空白的。
+#[tokio::test]
+async fn blank_pages_are_inserted() {
+    let dir = std::env::temp_dir().join(format!("magpdf-insert-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("rotate.pdf");
+    std::fs::copy(sample("struct-page-rotate.pdf"), &file).unwrap();
+    let path = file.to_string_lossy().into_owned();
+
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let opened = engine.call(method::DOC_OPEN, json!({ "path": path })).await;
+    let doc_id = opened["docId"].as_u64().unwrap();
+    let blank = json!({ "blank": { "width": 400, "height": 300 } });
+    let ids = |pages: &Value| -> Vec<u64> {
+        pages
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["pageId"].as_u64().unwrap())
+            .collect()
+    };
+    let (_, changed) = engine
+        .edit(
+            method::PAGE_INSERT,
+            json!({ "docId": doc_id, "baseVersion": 0, "at": 1, "source": blank }),
+        )
+        .await;
+    assert_eq!(changed["pagesChanged"], true);
+    assert_eq!(ids(&changed["pages"]), vec![0, 3, 1, 2]);
+    let inserted = &changed["pages"][1];
+    assert_eq!(inserted["width"], 400.0);
+    assert_eq!(inserted["height"], 300.0);
+    assert_eq!(inserted["fidelity"], "ok", "自己建的页不用校验");
+    for params in [
+        json!({ "docId": doc_id, "baseVersion": 1, "at": 5, "source": blank }),
+        json!({ "docId": doc_id, "baseVersion": 1, "at": 0,
+                "source": { "blank": { "width": 1, "height": 300 } } }),
+    ] {
+        let refused = engine.call_err(method::PAGE_INSERT, params).await;
+        assert_eq!(refused["code"], ErrorCode::InvalidArgument.code());
+    }
+    let (_, undone) = engine
+        .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(ids(&undone["pages"]), vec![0, 1, 2]);
+    let (_, redone) = engine
+        .edit(method::HISTORY_REDO, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(ids(&redone["pages"]), vec![0, 3, 1, 2]);
+
+    engine
+        .call(
+            method::DOC_SAVE,
+            json!({ "docId": doc_id, "mode": "incremental" }),
+        )
+        .await;
+    engine.event(event::DOC_SAVED).await;
+    engine
+        .call(method::DOC_CLOSE, json!({ "docId": doc_id }))
+        .await;
+    let reopened = engine.call(method::DOC_OPEN, json!({ "path": path })).await;
+    assert_eq!(reopened["pageCount"], 4);
+    let doc_id = reopened["docId"].as_u64().unwrap();
+    let pages = engine
+        .call(
+            method::DOC_SNAPSHOT,
+            json!({ "docId": doc_id, "pageIds": [0, 1, 2, 3] }),
+        )
+        .await;
+    let shapes: Vec<_> = pages["pages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["width"].clone(), p["rotate"].clone()))
+        .collect();
+    assert_eq!(
+        shapes[1],
+        (json!(400.0), json!(0)),
+        "第 2 页是插进去的空白页"
+    );
+    assert_eq!(shapes[2].1, json!(180), "原来的第 2 页往后挪了");
+    let objects = engine
+        .call(method::OBJ_LIST, json!({ "docId": doc_id, "pageId": 1 }))
+        .await;
+    assert_eq!(
+        objects.as_array().map(Vec::len),
+        Some(0),
+        "空白页上没有对象"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 挪页（`page.move`）：`doc.changed` 带着新的先后，页面编号不变；位置没变不推送；挪不到页数之外；撤销回原来的先后。
 #[tokio::test]
 async fn pages_are_moved_and_moved_back() {

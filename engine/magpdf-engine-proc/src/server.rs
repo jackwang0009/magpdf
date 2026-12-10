@@ -804,6 +804,17 @@ async fn handle_request(
             };
             apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
         }
+        method::PAGE_INSERT => {
+            let p: messages::PageInsertParams = decode(params)?;
+            let op = match p.source {
+                messages::PageSource::Blank { width, height } => EditOp::InsertBlankPage {
+                    at: p.at as usize,
+                    width,
+                    height,
+                },
+            };
+            apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
+        }
         method::PAGE_MOVE => {
             let p: messages::PageMoveParams = decode(params)?;
             if p.page_ids.is_empty() {

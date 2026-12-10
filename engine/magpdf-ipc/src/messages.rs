@@ -228,6 +228,7 @@ names! {
         EDIT_DELETE = "edit.delete";
         PAGE_ROTATE = "page.rotate";
         PAGE_DELETE = "page.delete";
+        PAGE_INSERT = "page.insert";
         PAGE_MOVE = "page.move";
         HISTORY_UNDO = "history.undo";
         HISTORY_REDO = "history.redo";
@@ -1085,6 +1086,27 @@ pub struct EditDeleteParams {
     pub ids: Vec<u64>,
 }
 
+/// `page.insert` 的参数（《接口协议》6.2）：在第 `at` 页（页序号，0 起，最大是页数）插入，原来的第 `at` 页和后面的
+/// 往后挪。应答是 `{version}`，`doc.changed` 带着插过之后的页面列表。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PageInsertParams {
+    pub doc_id: u32,
+    pub base_version: u32,
+    pub at: u32,
+    pub source: PageSource,
+}
+
+/// 插入的页从哪里来。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum PageSource {
+    /// 一页空白页，宽高是 pt（边长 3–14400）：`{"blank": {"width": 595, "height": 842}}`。
+    Blank { width: f32, height: f32 },
+}
+
 /// `page.delete` 的参数（《接口协议》6.2）。删掉的页由撤销记录留着，撤销时放回原处；不能删掉全部页面。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -1190,7 +1212,8 @@ pub struct DocChanged {
     pub doc_id: u32,
     pub version: u32,
     pub changes: Vec<PageChange>,
-    /// 页面本身有没有变：增删、先后（`page.delete`、`page.move`）、旋转（`page.rotate`），以及撤销、重做它们。
+    /// 页面本身有没有变：增删、先后（`page.insert`、`page.delete`、`page.move`）、旋转（`page.rotate`），以及撤销、
+    /// 重做它们。
     pub pages_changed: bool,
     /// `pagesChanged` 为真时带上变了之后的页面列表，和不带 `pageIds` 的 `doc.snapshot` 给的一样，按页序。
     /// 界面照它重排页面，不用再问一遍。引擎取不出来时没有这一项，界面自己用 `doc.snapshot` 问。

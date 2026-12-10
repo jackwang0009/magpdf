@@ -24,6 +24,7 @@ export const METHOD = {
   EDIT_DELETE: 'edit.delete',
   PAGE_ROTATE: 'page.rotate',
   PAGE_DELETE: 'page.delete',
+  PAGE_INSERT: 'page.insert',
   PAGE_MOVE: 'page.move',
   HISTORY_UNDO: 'history.undo',
   HISTORY_REDO: 'history.redo',

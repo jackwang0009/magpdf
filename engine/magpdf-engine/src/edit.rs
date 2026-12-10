@@ -1171,6 +1171,33 @@ impl<'lib> Session<'lib> {
         Ok(log.finish(self.version))
     }
 
+    /// 在第 `at` 页插入一页空白页（《接口协议》6.2 `page.insert`），`width`、`height` 是页面的宽高（pt）。新页加在
+    /// PDFium 文档的最后，再排进页序（见 `order`）；撤销时从页序里拿掉，页面留在 PDFium 的文档里，重做时放回来。
+    /// 新页是自己建的，上面的对象都能改：不用做保真校验。
+    pub fn insert_blank_page(&mut self, at: usize, width: f32, height: f32) -> Result<Change> {
+        if at > self.order.len() {
+            return Err(EditError::Pages(format!(
+                "插不到第 {} 页：只有 {} 页",
+                at + 1,
+                self.order.len()
+            )));
+        }
+        // ISO 32000-1 附录 C：页面的边长在 3 到 14400 个单位之间
+        let fits = |side: f32| (3.0..=14_400.0).contains(&side);
+        if !fits(width) || !fits(height) {
+            return Err(EditError::Pages(format!(
+                "页面尺寸 {width}×{height} pt 不行：边长要在 3 到 14400 pt 之间"
+            )));
+        }
+        let page = self.doc.page_count();
+        // 页面句柄当场放掉：要用的时候再按页序号取
+        drop(self.doc.add_blank_page(page, width, height)?);
+        self.fidelity.insert(page, None);
+        let mut after = self.order.clone();
+        after.insert(at, page);
+        self.reorder_pages("插入空白页".to_owned(), after)
+    }
+
     /// 删掉这几页（《接口协议》6.2 `page.delete`）：页面从页序里拿掉，还留在 PDFium 的文档里，撤销时放回原处
     ///（见 `order`）。不能删掉全部页面。页要都在文档里（调用方查过）；`doc.changed` 不列哪几页变了，
     /// 只说页面变了（`pages_changed`）。
@@ -2233,6 +2260,40 @@ mod tests {
             session.redo().unwrap();
             session.redo().unwrap();
             assert_eq!(session.pages(), &[0, 2]);
+        });
+    }
+
+    /// 插入空白页：加在 PDFium 文档的最后、排在第 `at` 页；能改，不用校验；撤销拿掉、重做放回；位置、尺寸不对拒绝。
+    #[test]
+    fn blank_pages_are_inserted_and_taken_out() {
+        with_session(|session| {
+            // 一开始有一页
+            session.add_blank_page(100.0, 50.0).unwrap();
+            let change = session.insert_blank_page(1, 300.0, 200.0).unwrap();
+            assert!(change.pages_changed && change.pages.is_empty());
+            assert_eq!(session.pages(), &[0, 2, 1]);
+            assert_eq!(session.document().page_size(2).unwrap(), (300.0, 200.0));
+            assert_eq!(session.known_fidelity(2), Some(None));
+            assert_eq!(session.check_fidelity(2).unwrap(), None);
+            assert_eq!(
+                session.history().entries.last().unwrap().label,
+                "插入空白页"
+            );
+            session.insert_blank_page(3, 300.0, 200.0).unwrap();
+            assert_eq!(session.pages(), &[0, 2, 1, 3]);
+            for (at, width) in [(5, 300.0), (0, 2.0), (0, 20_000.0)] {
+                assert!(matches!(
+                    session.insert_blank_page(at, width, 200.0),
+                    Err(EditError::Pages(_))
+                ));
+            }
+            session.undo().unwrap();
+            session.undo().unwrap();
+            assert_eq!(session.pages(), &[0, 1]);
+            assert!(!session.has_page(2));
+            assert_eq!(session.document().page_count(), 4, "PDFium 的页还在");
+            session.redo().unwrap();
+            assert_eq!(session.pages(), &[0, 2, 1]);
         });
     }
 

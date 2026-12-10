@@ -134,6 +134,12 @@ pub enum EditOp {
     DeletePages {
         page_ids: Vec<u32>,
     },
+    /// 在第 `at` 页插入一页空白页（见 `Session::insert_blank_page`）。
+    InsertBlankPage {
+        at: usize,
+        width: f32,
+        height: f32,
+    },
     /// 把这几页挪到第 `to` 位（见 `Session::move_pages`）。
     MovePages {
         page_ids: Vec<u32>,
@@ -1484,6 +1490,9 @@ impl PdfiumState {
             EditOp::DeletePages { page_ids } => {
                 let pages = live_pages(session, doc_id, &page_ids)?;
                 session.delete_pages(&pages)?
+            }
+            EditOp::InsertBlankPage { at, width, height } => {
+                session.insert_blank_page(at, width, height)?
             }
             EditOp::MovePages { page_ids, to } => {
                 let pages = live_pages(session, doc_id, &page_ids)?;

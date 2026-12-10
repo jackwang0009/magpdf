@@ -4,6 +4,7 @@
  * 右键「顺时针旋转 90°」：选中的两页显示宽高对调，缩略图和画布跟着变；Ctrl+Z 转回来。
  * 右键「删除页面」删掉第 2 页：面板剩两页，画布跟着排；Ctrl+S 增量保存，文件末尾追加的页树只有两页；
  * Ctrl+Z 放回来。把第 2 页的缩略图拖到第 1 页上半边：第 2 页挪到最前；Alt+↓ 挪回去；Ctrl+Z 又回到拖过之后。
+ * 右键「在后面插入空白页」：多一页一样大的白页，选中、翻过去；Ctrl+Z 拿掉。
  * 样本先复制到临时目录，不改动样本本身。
  *
  * 用 struct-page-rotate.pdf（三页，横的 300×200 pt，/Rotate 90、180、270：显示出来竖、横、竖）。
@@ -269,6 +270,44 @@ try {
       JSON.stringify([sizes[1], sizes[0], sizes[2]]),
     5_000,
   );
+
+  // 右键第 1 页「在后面插入空白页」：插一页和它一样大的空白页，选中、翻过去；Ctrl+Z 拿掉。先把列表滚到顶：
+  // 右键时 Playwright 才滚的话，滚动事件到得比菜单晚，菜单一滚就关
+  await page.locator('.mg-pages').evaluate((list) => {
+    list.scrollTop = 0;
+  });
+  await sleep(100);
+  await rows.nth(0).click({ button: 'right' });
+  await page.locator('.mg-page-context-menu button', { hasText: '在后面插入空白页' }).click();
+  await editSettled(page, 8, '插入空白页');
+  const withBlank = await waitFor(
+    '面板里多了一页',
+    async () => {
+      const state = await pagesState(page);
+      return state.sizes.length === 4 && (await rows.count()) === 4 ? state : null;
+    },
+    5_000,
+  );
+  assert.deepEqual(
+    withBlank.sizes,
+    [sizes[1], sizes[1], sizes[0], sizes[2]],
+    '插在第 1 页后面，和第 1 页一样大',
+  );
+  assert.deepEqual(withBlank.selection, [1], '选中新插的页');
+  assert.equal(withBlank.currentPage, 1, '翻到新插的页');
+  const blankThumb = await waitFor(
+    '新页的缩略图是白的',
+    async () => {
+      const all = await thumbnails(page);
+      return all.length >= 2 && all[1] ? all[1] : null;
+    },
+    10_000,
+  );
+  assert.equal(blankThumb.dark, 0, '空白页上什么也没有');
+  await page.screenshot({ path: join(shots, 'pages-inserted.png') });
+  await page.keyboard.press('Control+z');
+  await editSettled(page, 9, '撤销插入');
+  await waitFor('撤销之后三页', async () => (await pagesState(page)).sizes.length === 3, 5_000);
 
   console.log(
     JSON.stringify({

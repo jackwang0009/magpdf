@@ -34,6 +34,7 @@ import type {
   OcrPageKindsResult,
   PageDeleteParams,
   PageInfo,
+  PageInsertParams,
   PageMoveParams,
   PageRotateParams,
   RenderThumbnailParams,
@@ -112,6 +113,8 @@ interface FakeDocument {
   unsaved?: boolean;
   version: number;
   readonly pages: FakePage[];
+  /** 用过的最大页面编号：插入的页接着往下排 */
+  lastPageId: number;
   /** 撤销栈：每一步记下受影响的页，以及怎么撤、怎么重做 */
   readonly undo: Step[];
   readonly redo: Step[];
@@ -149,6 +152,7 @@ export class FakeEngine {
       unsaved,
       version: 0,
       pages: pages.map((page) => ({ ...page, objects: page.objects.map((o) => ({ ...o })) })),
+      lastPageId: Math.max(-1, ...pages.map((page) => page.pageId)),
       undo: [],
       redo: [],
     });
@@ -242,6 +246,8 @@ export class FakeEngine {
         return this.deletePages(params as PageDeleteParams);
       case METHOD.PAGE_MOVE:
         return this.movePages(params as PageMoveParams);
+      case METHOD.PAGE_INSERT:
+        return this.insertPage(params as PageInsertParams);
       case METHOD.EDIT_DELETE:
         return this.remove(params as EditDeleteParams);
       case METHOD.EDIT_SET_STYLE:
@@ -527,6 +533,31 @@ export class FakeEngine {
       pagesChanged: true,
       forward: () => set(after),
       backward: () => set(before),
+    });
+  }
+
+  /** 插入空白页：页面编号接着最大的往下排（和真引擎一样不重用删掉的页的编号）。 */
+  private insertPage(params: PageInsertParams): EditResult {
+    const document = this.document(params.docId);
+    this.checkVersion(document, params.baseVersion);
+    const { width, height } = params.source.blank;
+    if (params.at > document.pages.length || width < 3 || height < 3) {
+      throw invalid('插不到那里，或者页面尺寸不对');
+    }
+    const page: FakePage = {
+      pageId: ++document.lastPageId,
+      width,
+      height,
+      rotate: 0,
+      cropBox: [0, 0, width, height],
+      objects: [],
+    };
+    return this.commit(document, {
+      label: '插入空白页',
+      pages: [],
+      pagesChanged: true,
+      forward: () => document.pages.splice(params.at, 0, page),
+      backward: () => document.pages.splice(document.pages.indexOf(page), 1),
     });
   }
 

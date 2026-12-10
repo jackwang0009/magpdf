@@ -7,7 +7,8 @@ import type { PageInfo } from "./PageInfo";
  */
 export type DocChanged = { docId: number, version: number, changes: Array<PageChange>, 
 /**
- * 页面本身有没有变：增删、先后（`page.delete`、`page.move`）、旋转（`page.rotate`），以及撤销、重做它们。
+ * 页面本身有没有变：增删、先后（`page.insert`、`page.delete`、`page.move`）、旋转（`page.rotate`），以及撤销、
+ * 重做它们。
  */
 pagesChanged: boolean, 
 /**

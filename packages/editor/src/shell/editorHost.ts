@@ -69,6 +69,11 @@ export interface EditorHost {
    * 时得到 true；失败、位置没变时得到 false，不会拒绝。
    */
   movePages?(documentId: string, pages: readonly number[], to: number): Promise<boolean>;
+  /**
+   * 在第 `at` 页（0 起，最大是页数）插入一页空白页，宽高是 pt（《接口协议》6.2 `page.insert`）。是一步可以撤销的
+   * 修改。返回的 Promise 在页面列表里有了这一页时得到 true；失败时得到 false，不会拒绝。
+   */
+  insertBlankPage?(documentId: string, at: number, width: number, height: number): Promise<boolean>;
   /** 用户要关掉整个程序（点了窗口的关闭按钮、Alt+F4）。外壳问过要不要保存再调 {@link exit}。返回取消订阅的函数。 */
   onExitRequest?(listener: () => void): () => void;
   /** 关掉程序（外壳已经问过要不要保存）。 */

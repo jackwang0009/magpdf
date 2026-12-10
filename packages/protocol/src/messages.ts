@@ -72,6 +72,8 @@ export type { PageChange } from './generated/PageChange';
 export type { PageInfo } from './generated/PageInfo';
 export type { PageDeleteParams } from './generated/PageDeleteParams';
 export type { PageMoveParams } from './generated/PageMoveParams';
+export type { PageInsertParams } from './generated/PageInsertParams';
+export type { PageSource } from './generated/PageSource';
 export type { PageRotateParams } from './generated/PageRotateParams';
 export type { PingParams } from './generated/PingParams';
 export type { RenderPriority } from './generated/RenderPriority';

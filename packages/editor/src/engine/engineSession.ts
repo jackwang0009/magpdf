@@ -39,6 +39,7 @@ import type {
   OcrPageResult,
   PageDeleteParams,
   PageInfo,
+  PageInsertParams,
   PageMoveParams,
   PageRotateParams,
   RenderThumbnailParams,
@@ -582,6 +583,33 @@ export class EngineSession implements EditorHost {
             this.documents.get(document.id) === document && document.pagesVersion >= result.version;
         } finally {
           done(moved);
+        }
+      });
+    });
+  }
+
+  /** 插入一页空白页（见 {@link EditorHost.insertBlankPage}）。和删页一样等新的页面列表到了才完成。 */
+  insertBlankPage(documentId: string, at: number, width: number, height: number): Promise<boolean> {
+    const document = this.documents.get(documentId);
+    if (!document || at < 0 || at > document.pages.length) return Promise.resolve(false);
+    return new Promise((done) => {
+      let inserted = false;
+      this.enqueue(document, [], async () => {
+        try {
+          const result = await this.command(document, METHOD.PAGE_INSERT, (docId, baseVersion) => {
+            const params: PageInsertParams = {
+              docId,
+              baseVersion,
+              at,
+              source: { blank: { width, height } },
+            };
+            return params;
+          });
+          await this.pagesAt(document, result.version);
+          inserted =
+            this.documents.get(document.id) === document && document.pagesVersion >= result.version;
+        } finally {
+          done(inserted);
         }
       });
     });

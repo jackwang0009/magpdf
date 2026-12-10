@@ -1093,6 +1093,25 @@ describe('EngineSession：删除页面', () => {
     expect(engine.transport.sent(METHOD.PAGE_MOVE)).toHaveLength(2);
   });
 
+  it('插入空白页：发 page.insert，新页在页面列表里出现了才完成；撤销拿掉', async () => {
+    const { engine, session, snapshot, editor } = await attached();
+    expect(await session.insertBlankPage('engine-1', 1, 400, 300)).toBe(true);
+    expect(engine.transport.sent(METHOD.PAGE_INSERT)).toEqual([
+      { docId: 1, baseVersion: 0, at: 1, source: { blank: { width: 400, height: 300 } } },
+    ]);
+    expect(snapshot().pages.map((p) => [p.index, p.width, p.height, p.objects.length])).toEqual([
+      [0, 300, 440, expect.any(Number)],
+      [1, 400, 300, 0],
+      [2, 200, 300, expect.any(Number)],
+      [3, 300, 440, expect.any(Number)],
+      [4, 300, 440, expect.any(Number)],
+    ]);
+    expect(await session.insertBlankPage('engine-1', 9, 400, 300)).toBe(false);
+    editor.undo();
+    await flush();
+    expect(snapshot().pages.map((p) => p.width)).toEqual([300, 200, 300, 300]);
+  });
+
   it('doc.changed 没带页面列表时自己问一遍', async () => {
     const { engine, session, snapshot } = await attached();
     const whole = () =>

@@ -424,6 +424,8 @@ export const zhCN = {
     deletePage: '删除页面',
     deletePages: '删除页面（{n} 页）',
     cannotDeleteAll: '不能删除全部页面',
+    insertBefore: '在前面插入空白页',
+    insertAfter: '在后面插入空白页',
     recognize: '重新识别文字',
     recognizeSome: '重新识别文字（{n} 页）',
   },

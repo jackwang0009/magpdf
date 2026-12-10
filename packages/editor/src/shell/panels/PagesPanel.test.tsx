@@ -57,6 +57,7 @@ interface FakeHost extends EditorHost {
   readonly rotated: unknown[][];
   readonly deleted: unknown[][];
   readonly moved: unknown[][];
+  readonly inserted: unknown[][];
 }
 
 function fakeHost(editable = true): FakeHost {
@@ -65,12 +66,14 @@ function fakeHost(editable = true): FakeHost {
   const rotated: unknown[][] = [];
   const deleted: unknown[][] = [];
   const moved: unknown[][] = [];
+  const inserted: unknown[][] = [];
   return {
     thumbnails,
     recognized,
     rotated,
     deleted,
     moved,
+    inserted,
     openDocument: () => Promise.resolve(),
     tileProvider: () => undefined,
     documentEditor: () => (editable ? ({} as DocumentEditor) : undefined),
@@ -115,6 +118,21 @@ function fakeHost(editable = true): FakeHost {
         documentId,
         after.map((page, index) => ({ ...page, index })),
         (index) => moves.get(index) ?? null,
+        (id) => id,
+      );
+      return Promise.resolve(true);
+    },
+    // 像引擎会话一样：页面列表里有了新页，再完成
+    insertBlankPage: (documentId, at, width, height) => {
+      inserted.push([documentId, at, width, height]);
+      const state = editorStore.getState();
+      const before = state.documents[documentId]!.snapshot.pages;
+      const after = [...before];
+      after.splice(at, 0, { index: at, width, height, objects: [] });
+      state.remapPages(
+        documentId,
+        after.map((page, index) => ({ ...page, index })),
+        (index) => (index < at ? index : index + 1),
         (id) => id,
       );
       return Promise.resolve(true);
@@ -368,6 +386,32 @@ describe('PagesPanel', () => {
     expect(editorStore.getState().statusMessage?.text).toBe(t.pages.cannotDeleteAll);
   });
 
+  it('右键在前面、后面插入空白页：和右键的那页一样大，插完选中新页并翻过去', async () => {
+    const host = fakeHost();
+    await render(host);
+    openMenuOn(3);
+    await act(async () => {
+      menuItem(t.pages.insertBefore).dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(host.inserted).toEqual([[ID, 3, 800, 600]]);
+    expect(rows()).toHaveLength(5);
+    expect(doc().pageSelection).toEqual([3]);
+    expect(doc().currentPage).toBe(3);
+    expect(scrolledTo.at(-1)).toBe(3);
+
+    click(rows()[0]!);
+    click(rows()[1]!, { shiftKey: true });
+    openMenuOn(1);
+    await act(async () => {
+      menuItem(t.pages.insertAfter).dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+    // 选了几页时插在最后一页后面
+    expect(host.inserted.at(-1)).toEqual([ID, 2, 600, 800]);
+    expect(doc().pageSelection).toEqual([2]);
+  });
+
   it('拖动缩略图挪页：放在一页的上半边是它上面，下半边是它下面；放回原处什么也不做', async () => {
     // 每页高度不一样，好认出是哪一页
     const snapshot = doc().snapshot;
@@ -431,6 +475,8 @@ describe('PagesPanel', () => {
     for (const label of [
       t.pages.rotateRight,
       t.pages.rotateLeft,
+      t.pages.insertBefore,
+      t.pages.insertAfter,
       t.pages.deletePage,
       t.pages.recognize,
     ]) {
