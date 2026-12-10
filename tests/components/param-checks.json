@@ -780,6 +780,225 @@
       },
       "problem": null,
       "advice": []
+    },
+    {
+      "name": "大写数量能生成",
+      "kind": "amountwords",
+      "values": {
+        "content": "20",
+        "size": 10
+      },
+      "problem": null,
+      "advice": []
+    },
+    {
+      "name": "数量可以带千位分隔符",
+      "kind": "amountwords",
+      "values": {
+        "content": "1,200",
+        "size": 10
+      },
+      "problem": null
+    },
+    {
+      "name": "数量不能有小数",
+      "kind": "amountwords",
+      "values": {
+        "content": "20.5",
+        "size": 10
+      },
+      "problem": {
+        "key": "content",
+        "message": "数量要是正整数，如 20 或 1,200"
+      }
+    },
+    {
+      "name": "数量不能是 0",
+      "kind": "amountwords",
+      "values": {
+        "content": "0",
+        "size": 10
+      },
+      "problem": {
+        "key": "content",
+        "message": "数量要是正整数，如 20 或 1,200"
+      }
+    },
+    {
+      "name": "数量写成英文不行",
+      "kind": "amountwords",
+      "values": {
+        "content": "TWENTY",
+        "size": 10
+      },
+      "problem": {
+        "key": "content",
+        "message": "数量要是正整数，如 20 或 1,200"
+      }
+    },
+    {
+      "name": "英文金额最多两位小数",
+      "kind": "amountwords",
+      "values": {
+        "content": "1,234.567",
+        "size": 10,
+        "extra": {
+          "mode": "amountEn"
+        }
+      },
+      "problem": {
+        "key": "content",
+        "message": "金额要写成数字，最多两位小数，如 1,234.56"
+      }
+    },
+    {
+      "name": "英文金额两位小数能生成",
+      "kind": "amountwords",
+      "values": {
+        "content": "1,234.56",
+        "size": 10,
+        "extra": {
+          "mode": "amountEn"
+        }
+      },
+      "problem": null,
+      "advice": []
+    },
+    {
+      "name": "人民币大写可以是 0",
+      "kind": "amountwords",
+      "values": {
+        "content": "0",
+        "size": 10,
+        "extra": {
+          "mode": "amountCny"
+        }
+      },
+      "problem": null
+    },
+    {
+      "name": "整数部分最多 12 位",
+      "kind": "amountwords",
+      "values": {
+        "content": "1,000,000,000,000",
+        "size": 10,
+        "extra": {
+          "mode": "amountCny"
+        }
+      },
+      "problem": {
+        "key": "content",
+        "message": "整数部分最多 12 位（999,999,999,999）"
+      }
+    },
+    {
+      "name": "日元没有小数位",
+      "kind": "amountwords",
+      "values": {
+        "content": "100.5",
+        "size": 10,
+        "extra": {
+          "mode": "amountEn",
+          "currency": "JPY"
+        }
+      },
+      "problem": {
+        "key": "content",
+        "message": "日元没有小数位，请写整数"
+      }
+    },
+    {
+      "name": "日元写 .00 可以",
+      "kind": "amountwords",
+      "values": {
+        "content": "100.00",
+        "size": 10,
+        "extra": {
+          "mode": "amountEn",
+          "currency": "JPY"
+        }
+      },
+      "problem": null
+    },
+    {
+      "name": "选了自定义单位就要填",
+      "kind": "amountwords",
+      "values": {
+        "content": "20",
+        "size": 10,
+        "extra": {
+          "unit": "custom",
+          "customUnit": ""
+        }
+      },
+      "problem": {
+        "key": "extra.customUnit",
+        "message": "自定义单位不能是空的"
+      }
+    },
+    {
+      "name": "金额用不到自定义单位，空着可以",
+      "kind": "amountwords",
+      "values": {
+        "content": "20",
+        "size": 10,
+        "extra": {
+          "mode": "amountEn",
+          "unit": "custom",
+          "customUnit": ""
+        }
+      },
+      "problem": null
+    },
+    {
+      "name": "数量是 1：提示自定义单位写单数",
+      "kind": "amountwords",
+      "values": {
+        "content": "1",
+        "size": 10,
+        "extra": {
+          "unit": "custom",
+          "customUnit": "SKIDS"
+        }
+      },
+      "problem": null,
+      "advice": [
+        {
+          "key": "extra.customUnit",
+          "level": "note",
+          "message": "数量是 1，自定义单位请写成单数"
+        }
+      ]
+    },
+    {
+      "name": "单位不在列表里",
+      "kind": "amountwords",
+      "values": {
+        "content": "20",
+        "size": 10,
+        "extra": {
+          "unit": "BOXES"
+        }
+      },
+      "problem": {
+        "key": "extra.unit",
+        "message": "单位只能是 CARTONS、PACKAGES、PALLETS、CASES、BAGS、ROLLS、PIECES、DRUMS、CRATES、自定义"
+      }
+    },
+    {
+      "name": "行宽太大",
+      "kind": "amountwords",
+      "values": {
+        "content": "20",
+        "size": 10,
+        "extra": {
+          "maxWidth": 2000
+        }
+      },
+      "problem": {
+        "key": "extra.maxWidth",
+        "message": "行宽要在 0–500 mm 之间"
+      }
     }
   ]
 }

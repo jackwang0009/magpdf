@@ -6,6 +6,6 @@ import type { ComponentValues } from "./ComponentValues";
  */
 export type ComponentInfo = { 
 /**
- * `text`、`date`、`checkbox`、`code128`、`qr`、`textstamp`、`container`、`blno` 或 `awb`。
+ * `text`、`date`、`checkbox`、`code128`、`qr`、`textstamp`、`container`、`blno`、`awb` 或 `amountwords`。
  */
 type: string, params: ComponentValues, };

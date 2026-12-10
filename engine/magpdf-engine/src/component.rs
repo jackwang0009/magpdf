@@ -1,5 +1,5 @@
 //! 桌面组件原型（方案第 11 节）：文本、日期、勾选框、Code 128、QR 码、文字章，以及货代的箱号、提单号、
-//! 空运单号（[`crate::freight_component`]）。
+//! 空运单号（[`crate::freight_component`]）和大写数量与金额（[`crate::amount_component`]）。
 //!
 //! 组件在文件里是普通的页面对象，参数存在它的标记内容里（`/MagComponent << /type … /content … /size … >> BDC`），
 //! 存盘再打开还认得出来；改参数时按参数重新生成一个对象换掉旧的（方案 11.4）。
@@ -7,7 +7,8 @@
 //! 原型的参数对不上那套结构，故意用另一个名字，原型存出来的文件不会被当成正式的组件。
 //!
 //! 原型的限制：
-//! - 一个组件对应一个对象。文本和日期是文字对象，Code 128 是路径，QR 码、勾选框、文字章和货代编号是矢量 Form。
+//! - 一个组件对应一个对象。文本和日期是文字对象，Code 128 是路径，QR 码、勾选框、文字章、货代编号和大写数量与金额
+//!   是矢量 Form。
 //! - 后加的组件特有的参数在 `extra` 里（[`ComponentSpec::extra`]），标记内容里每一项存成 `extra.键`。
 //! - 文本只有一行。全是英文字母、数字和常见符号时用标准字体 Helvetica，不嵌入；有别的字（中文）时挑一份
 //!   覆盖这段文字的系统字体（先找黑体），只嵌用到的字（[`magpdf_text::compose`]），找不到就报参数不合法。
@@ -23,7 +24,7 @@ use magpdf_text::compose::{ComposeError, new_text_object};
 use magpdf_text::fontmatch::Family;
 use pdfium_sys::{DetachedObject, LoadedFont, Matrix, Page, PageObject, Rgba};
 
-use crate::{checkbox, date_component, freight_component, text_stamp};
+use crate::{amount_component, checkbox, date_component, freight_component, text_stamp};
 pub use checkbox::CheckboxOptions;
 
 /// 标记内容的名字。
@@ -55,6 +56,7 @@ pub enum ComponentKind {
     Container,
     BlNo,
     Awb,
+    AmountWords,
 }
 
 impl ComponentKind {
@@ -70,6 +72,7 @@ impl ComponentKind {
             Self::Container => "container",
             Self::BlNo => "blno",
             Self::Awb => "awb",
+            Self::AmountWords => "amountwords",
         }
     }
 
@@ -85,6 +88,7 @@ impl ComponentKind {
             Self::Container => "箱号",
             Self::BlNo => "提单号",
             Self::Awb => "运单号",
+            Self::AmountWords => "大写数量与金额",
         }
     }
 
@@ -99,6 +103,7 @@ impl ComponentKind {
             "container" => Some(Self::Container),
             "blno" => Some(Self::BlNo),
             "awb" => Some(Self::Awb),
+            "amountwords" => Some(Self::AmountWords),
             _ => None,
         }
     }
@@ -115,6 +120,7 @@ impl ComponentKind {
             Self::Container => &params::CONTAINER,
             Self::BlNo => &params::BL_NO,
             Self::Awb => &params::AWB_NO,
+            Self::AmountWords => &params::AMOUNT_WORDS,
         }
     }
 
@@ -201,13 +207,14 @@ impl ComponentSpec {
             | ComponentKind::Code128
             | ComponentKind::Container
             | ComponentKind::BlNo
-            | ComponentKind::Awb => {}
+            | ComponentKind::Awb
+            | ComponentKind::AmountWords => {}
         }
         Ok(())
     }
 
     /// 参数现在的值；没给的（`None`）按定义里的默认值。
-    fn param_value(&self, key: &str) -> Option<params::Value<'_>> {
+    pub(crate) fn param_value(&self, key: &str) -> Option<params::Value<'_>> {
         use params::Value;
         let checkbox = || self.checkbox.as_ref();
         Some(match key {
@@ -387,6 +394,11 @@ impl ComponentSpec {
             }
             ComponentKind::Container | ComponentKind::BlNo | ComponentKind::Awb => {
                 let (form, height) = freight_component::build(page, self, left, top)?;
+                form_height = Some(height.to_string());
+                form
+            }
+            ComponentKind::AmountWords => {
+                let (form, height) = amount_component::build(page, self, left, top)?;
                 form_height = Some(height.to_string());
                 form
             }

@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { mmToPt } from '../geometry';
 import { hasFrozenObject } from '../tools/machine';
 import type { ObjectRef } from '../tools/machine';
+import { parseFigure } from './amountWords';
 import { formatParamNumber } from './componentParams';
 import type { ParamAdvice } from './componentParams';
 import {
@@ -194,6 +195,33 @@ describe('货代编号组件', () => {
       text: 'CNTR NO.: CSQU3054383  TYPE: 40HQ',
     });
     expect(withBars.bbox.height - plain.bbox.height).toBeCloseTo(3 + mmToPt(10), 6);
+  });
+});
+
+describe('大写数量与金额', () => {
+  it('数值不经过浮点数读：千位分隔符、最多两位小数、整数部分最多 12 位，和引擎一样', () => {
+    expect(parseFigure('1,234.56')).toEqual({ integer: 1234, cents: 56, point: true });
+    expect(parseFigure(' 0.5 ')).toEqual({ integer: 0, cents: 50, point: true });
+    expect(parseFigure('007')).toEqual({ integer: 7, cents: 0, point: false });
+    expect(parseFigure('999,999,999,999.99')).toMatchObject({ integer: 999_999_999_999 });
+    expect(parseFigure('1000000000000')).toBe('tooLarge');
+    for (const bad of ['', '.5', '1.234', '1e3', '-5', '12.', '１２', '1.2.3']) {
+      expect(parseFigure(bad), bad).toBe('notNumber');
+    }
+  });
+
+  it('默认是英文数量 20 CARTONS，能生成', () => {
+    expect(COMPONENT_DEFAULTS.amountwords.content).toBe('20');
+    expect(COMPONENT_DEFAULTS.amountwords.extra).toMatchObject({
+      mode: 'qtyEn',
+      unit: 'CARTONS',
+      opening: 'auto',
+      maxWidth: 0,
+    });
+    expect(checkComponent('amountwords', COMPONENT_DEFAULTS.amountwords)).toBeNull();
+    expect(componentTitle('amountwords', COMPONENT_DEFAULTS.amountwords)).toBe(
+      '大写数量与金额 · 20',
+    );
   });
 });
 

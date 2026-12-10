@@ -13,6 +13,7 @@
 
 use serde::Serialize;
 
+use crate::amount_words::{self, FigureError};
 use crate::freight::{self, AwbNo, ContainerNo};
 
 /// 参数类型（《组件参数定义》2.2，原型用到的几种）。
@@ -92,6 +93,8 @@ pub enum NumberFormat {
     AwbNo,
     /// 提单号。
     BlNo,
+    /// 大写数量与金额的数值：按 `extra.mode` 是数量（正整数）还是金额（最多两位小数，日元没有小数）。
+    AmountWords,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -117,7 +120,7 @@ pub struct Fraction {
 }
 
 /// 显示条件，看 `key` 这个参数现在的值（没给时是默认值），几条都满足才显示：
-/// `not_empty` 去掉首尾空白后不是空的；`equals` 等于这个值；`not` 不等于这个值。
+/// `not_empty` 去掉首尾空白后不是空的；`equals` 等于这个值；`not` 不等于这个值；`also` 另一个条件也满足。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Condition {
@@ -128,6 +131,8 @@ pub struct Condition {
     pub equals: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub not: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub also: Option<&'static Condition>,
 }
 
 const ALWAYS: Condition = Condition {
@@ -135,6 +140,7 @@ const ALWAYS: Condition = Condition {
     not_empty: false,
     equals: None,
     not: None,
+    also: None,
 };
 
 /// 能生成，但可能有问题（《组件参数定义》2.4 的 warning）：数值小于 `value`（pt）时给出 `message`。
@@ -231,6 +237,14 @@ impl ComponentDef {
     pub fn text_default(&self, key: &str) -> Option<&'static str> {
         match self.param(key)?.default? {
             DefaultValue::Text(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// 这个布尔参数的默认值。
+    pub fn bool_default(&self, key: &str) -> Option<bool> {
+        match self.param(key)?.default? {
+            DefaultValue::Bool(value) => Some(value),
             _ => None,
         }
     }
@@ -938,9 +952,246 @@ pub const AWB_NO: ComponentDef = ComponentDef {
     ],
 };
 
+const QTY_ONLY: Condition = Condition {
+    key: "extra.mode",
+    equals: Some("qtyEn"),
+    ..ALWAYS
+};
+
+const AMOUNT_EN_ONLY: Condition = Condition {
+    key: "extra.mode",
+    equals: Some("amountEn"),
+    ..ALWAYS
+};
+
+const CNY_ONLY: Condition = Condition {
+    key: "extra.mode",
+    equals: Some("amountCny"),
+    ..ALWAYS
+};
+
+const ENGLISH_ONLY: Condition = Condition {
+    key: "extra.mode",
+    not: Some("amountCny"),
+    ..ALWAYS
+};
+
+const fn choice(value: &'static str) -> Choice {
+    Choice {
+        value,
+        label: value,
+    }
+}
+
+/// 大写数量与金额（《组件参数定义》4.15，转换规则见《货代业务规则》第 4 节）。
+pub const AMOUNT_WORDS: ComponentDef = ComponentDef {
+    kind: "amountwords",
+    name: "大写数量与金额",
+    note: None,
+    params: &[
+        ParamDef {
+            key: "extra.mode",
+            label: "类型",
+            kind: ParamType::Enum,
+            default: Some(DefaultValue::Text("qtyEn")),
+            options: &[
+                Choice {
+                    value: "qtyEn",
+                    label: "英文数量",
+                },
+                Choice {
+                    value: "amountEn",
+                    label: "英文金额",
+                },
+                Choice {
+                    value: "amountCny",
+                    label: "人民币大写",
+                },
+            ],
+            help: Some(
+                "SAY TOTAL TWENTY (20) CARTONS ONLY. / SAY U.S. DOLLARS … ONLY. / 人民币壹万贰仟元整",
+            ),
+            ..BASE
+        },
+        ParamDef {
+            key: "content",
+            label: "数值",
+            default: Some(DefaultValue::Text("20")),
+            required: true,
+            max_chars: Some(30),
+            format: Some(NumberFormat::AmountWords),
+            help: Some("可以带千位分隔符，如 1,234.56；数量写正整数"),
+            ..BASE
+        },
+        ParamDef {
+            key: "extra.unit",
+            label: "单位",
+            kind: ParamType::Enum,
+            default: Some(DefaultValue::Text("CARTONS")),
+            options: &[
+                choice("CARTONS"),
+                choice("PACKAGES"),
+                choice("PALLETS"),
+                choice("CASES"),
+                choice("BAGS"),
+                choice("ROLLS"),
+                choice("PIECES"),
+                choice("DRUMS"),
+                choice("CRATES"),
+                Choice {
+                    value: "custom",
+                    label: "自定义",
+                },
+            ],
+            visible_when: Some(QTY_ONLY),
+            help: Some("数量是 1 时自动用单数"),
+            ..BASE
+        },
+        ParamDef {
+            key: "extra.customUnit",
+            label: "自定义单位",
+            default: Some(DefaultValue::Text("")),
+            required: true,
+            max_chars: Some(30),
+            visible_when: Some(Condition {
+                key: "extra.unit",
+                equals: Some("custom"),
+                also: Some(&QTY_ONLY),
+                ..ALWAYS
+            }),
+            help: Some("写复数形式，如 SKIDS"),
+            ..BASE
+        },
+        ParamDef {
+            key: "extra.currency",
+            label: "币种",
+            kind: ParamType::Enum,
+            default: Some(DefaultValue::Text("USD")),
+            options: &[
+                choice("USD"),
+                choice("EUR"),
+                choice("GBP"),
+                choice("JPY"),
+                choice("HKD"),
+                choice("CNY"),
+            ],
+            visible_when: Some(AMOUNT_EN_ONLY),
+            ..BASE
+        },
+        ParamDef {
+            key: "extra.opening",
+            label: "开头",
+            kind: ParamType::Enum,
+            default: Some(DefaultValue::Text("auto")),
+            options: &[
+                Choice {
+                    value: "auto",
+                    label: "自动",
+                },
+                Choice {
+                    value: "say",
+                    label: "SAY",
+                },
+                Choice {
+                    value: "sayTotal",
+                    label: "SAY TOTAL",
+                },
+            ],
+            visible_when: Some(ENGLISH_ONLY),
+            help: Some("自动：数量写 SAY TOTAL，金额写 SAY"),
+            ..BASE
+        },
+        ParamDef {
+            key: "extra.showFigure",
+            label: "括号里写数字",
+            kind: ParamType::Bool,
+            default: Some(DefaultValue::Bool(true)),
+            visible_when: Some(QTY_ONLY),
+            help: Some("如 TWENTY (20) CARTONS"),
+            ..BASE
+        },
+        ParamDef {
+            key: "extra.centsStyle",
+            label: "分的写法",
+            kind: ParamType::Enum,
+            default: Some(DefaultValue::Text("words")),
+            options: &[
+                Choice {
+                    value: "words",
+                    label: "AND CENTS FIFTY-SIX",
+                },
+                Choice {
+                    value: "fraction",
+                    label: "AND 56/100",
+                },
+            ],
+            visible_when: Some(AMOUNT_EN_ONLY),
+            ..BASE
+        },
+        ParamDef {
+            key: "extra.hyphen",
+            label: "二十以上加连字符",
+            kind: ParamType::Bool,
+            default: Some(DefaultValue::Bool(true)),
+            visible_when: Some(ENGLISH_ONLY),
+            help: Some("THIRTY-FOUR 或 THIRTY FOUR"),
+            ..BASE
+        },
+        ParamDef {
+            key: "extra.britishAnd",
+            label: "英式写法（加 AND）",
+            kind: ParamType::Bool,
+            default: Some(DefaultValue::Bool(false)),
+            visible_when: Some(ENGLISH_ONLY),
+            help: Some("ONE HUNDRED AND FIVE"),
+            ..BASE
+        },
+        ParamDef {
+            key: "extra.cnyPrefix",
+            label: "前面加“人民币”",
+            kind: ParamType::Bool,
+            default: Some(DefaultValue::Bool(true)),
+            visible_when: Some(CNY_ONLY),
+            ..BASE
+        },
+        ParamDef {
+            key: "extra.cnyEnding",
+            label: "结尾用字",
+            kind: ParamType::Enum,
+            default: Some(DefaultValue::Text("整")),
+            options: &[choice("整"), choice("正")],
+            visible_when: Some(CNY_ONLY),
+            help: Some("到“元”为止时写在最后"),
+            ..BASE
+        },
+        ParamDef {
+            key: "extra.maxWidth",
+            label: "行宽",
+            kind: ParamType::Length,
+            default: Some(DefaultValue::Number(0.0)),
+            unit: Some(Unit::Mm),
+            min: Some(0.0),
+            max: Some(500.0 * MM),
+            help: Some("超过这个宽度时换行，英文在词之间，中文在字之间；0 表示不换行"),
+            ..BASE
+        },
+        NUMBER_SIZE,
+        BLACK,
+    ],
+};
+
 /// 原型能置入的组件。
 pub const COMPONENTS: &[ComponentDef] = &[
-    TEXT, DATE, CHECKBOX, CODE128, QR, TEXT_STAMP, CONTAINER, BL_NO, AWB_NO,
+    TEXT,
+    DATE,
+    CHECKBOX,
+    CODE128,
+    QR,
+    TEXT_STAMP,
+    CONTAINER,
+    BL_NO,
+    AWB_NO,
+    AMOUNT_WORDS,
 ];
 
 /// `comp.place`、`comp.update` 的参数里可能出现的键。勾选框的附加参数整个放在 `checkbox` 里，
@@ -989,6 +1240,11 @@ pub struct Messages {
     pub airline: &'static str,
     pub unknown_airline: &'static str,
     pub carrier: &'static str,
+    pub quantity: &'static str,
+    pub amount: &'static str,
+    pub too_large: &'static str,
+    pub no_cents: &'static str,
+    pub singular_unit: &'static str,
 }
 
 pub const MESSAGES: Messages = Messages {
@@ -1018,11 +1274,16 @@ pub const MESSAGES: Messages = Messages {
     airline: "航司：{name}",
     unknown_airline: "航司代码 {code} 不在内置列表里，请核对",
     carrier: "承运人：{name}",
+    quantity: "数量要是正整数，如 20 或 1,200",
+    amount: "金额要写成数字，最多两位小数，如 1,234.56",
+    too_large: "整数部分最多 12 位（999,999,999,999）",
+    no_cents: "日元没有小数位，请写整数",
+    singular_unit: "数量是 1，自定义单位请写成单数",
 };
 
 impl Messages {
     /// 生成 TypeScript 用：`(键, 模板)`，键是小驼峰。
-    pub fn entries(&self) -> [(&'static str, &'static str); 26] {
+    pub fn entries(&self) -> [(&'static str, &'static str); 31] {
         [
             ("required", self.required),
             ("singleLine", self.single_line),
@@ -1050,6 +1311,11 @@ impl Messages {
             ("airline", self.airline),
             ("unknownAirline", self.unknown_airline),
             ("carrier", self.carrier),
+            ("quantity", self.quantity),
+            ("amount", self.amount),
+            ("tooLarge", self.too_large),
+            ("noCents", self.no_cents),
+            ("singularUnit", self.singular_unit),
         ]
     }
 }
@@ -1207,7 +1473,9 @@ pub fn check<'a>(
                         _ => "",
                     },
                 };
-                check_text(param, text).or_else(|template| match template {
+                // 必填只管显示出来的参数（比如选了“自定义”才显示的自定义单位）
+                let required = param.required && visible(def, param, &get);
+                check_text(param, text, required).or_else(|template| match template {
                     Template::Plain(template) => problem(template, &[]),
                     Template::Count(template, n) => problem(template, &[("n", &n.to_string())]),
                     Template::Options => {
@@ -1226,6 +1494,21 @@ pub fn check<'a>(
                         NumberFormat::SealNo => (freight::is_seal(text), MESSAGES.seal_no),
                         NumberFormat::AwbNo => (AwbNo::parse(text).is_some(), MESSAGES.awb_no),
                         NumberFormat::BlNo => (freight::parse_bl(text).is_some(), MESSAGES.bl_no),
+                        NumberFormat::AmountWords => {
+                            let setting = |key| match get(key) {
+                                Some(Value::Str(text)) => text,
+                                Some(_) => "",
+                                None => def.text_default(key).unwrap_or(""),
+                            };
+                            match amount_figure_problem(
+                                text,
+                                setting("extra.mode"),
+                                setting("extra.currency"),
+                            ) {
+                                Some(template) => (false, template),
+                                None => (true, ""),
+                            }
+                        }
                     };
                     if !valid {
                         return problem(template, &[]);
@@ -1292,15 +1575,42 @@ pub fn check<'a>(
     Ok(())
 }
 
+/// 大写数量与金额的数值哪里不对：数量要是正整数，金额最多两位小数，日元没有小数。
+fn amount_figure_problem(text: &str, mode: &str, currency: &str) -> Option<&'static str> {
+    let figure = match amount_words::parse_figure(text) {
+        Ok(figure) => figure,
+        Err(FigureError::TooLarge) => return Some(MESSAGES.too_large),
+        Err(FigureError::NotNumber) if mode == "qtyEn" => return Some(MESSAGES.quantity),
+        Err(FigureError::NotNumber) => return Some(MESSAGES.amount),
+    };
+    match mode {
+        "qtyEn" if figure.point || figure.integer == 0 => Some(MESSAGES.quantity),
+        "amountEn"
+            if figure.cents > 0
+                && amount_words::currency(currency).is_some_and(|found| !found.cents) =>
+        {
+            Some(MESSAGES.no_cents)
+        }
+        _ => None,
+    }
+}
+
 /// 参数现在显不显示（[`ParamDef::visible_when`]）；`get` 同 [`check`]。
 pub fn visible<'a>(
     def: &ComponentDef,
     param: &ParamDef,
     get: impl Fn(&str) -> Option<Value<'a>>,
 ) -> bool {
-    let Some(condition) = param.visible_when else {
-        return true;
-    };
+    param
+        .visible_when
+        .is_none_or(|condition| holds(def, &condition, &get))
+}
+
+fn holds<'a>(
+    def: &ComponentDef,
+    condition: &Condition,
+    get: &impl Fn(&str) -> Option<Value<'a>>,
+) -> bool {
     let text = match get(condition.key) {
         Some(Value::Str(text)) => text,
         Some(_) => "",
@@ -1309,6 +1619,7 @@ pub fn visible<'a>(
     (!condition.not_empty || !text.trim().is_empty())
         && condition.equals.is_none_or(|value| text == value)
         && condition.not.is_none_or(|value| text != value)
+        && condition.also.is_none_or(|also| holds(def, also, get))
 }
 
 /// 能生成、但值得看一眼的地方，按参数的顺序：校验位不对、承运人或航司是谁、数值低于建议值。
@@ -1385,6 +1696,25 @@ pub fn advice<'a>(def: &ComponentDef, get: impl Fn(&str) -> Option<Value<'a>>) -
                     add(AdviceLevel::Note, MESSAGES.carrier, &[("name", name)]);
                 }
             }
+            NumberFormat::AmountWords => {
+                let setting = |key: &str| match get(key) {
+                    Some(Value::Str(text)) => text,
+                    Some(_) => "",
+                    None => def.text_default(key).unwrap_or(""),
+                };
+                let custom = def.param("extra.customUnit");
+                if let Some(custom) = custom
+                    && setting("extra.mode") == "qtyEn"
+                    && setting("extra.unit") == "custom"
+                    && amount_words::parse_figure(text).is_ok_and(|figure| figure.integer == 1)
+                {
+                    found.push(Advice {
+                        key: custom.key,
+                        level: AdviceLevel::Note,
+                        message: MESSAGES.singular_unit.to_owned(),
+                    });
+                }
+            }
             NumberFormat::SealNo => {}
         }
     }
@@ -1397,7 +1727,7 @@ enum Template {
     Options,
 }
 
-fn check_text(param: &ParamDef, text: &str) -> Result<(), Template> {
+fn check_text(param: &ParamDef, text: &str, required: bool) -> Result<(), Template> {
     match param.kind {
         ParamType::Enum => {
             return if param.options.iter().any(|choice| choice.value == text) {
@@ -1423,7 +1753,7 @@ fn check_text(param: &ParamDef, text: &str) -> Result<(), Template> {
         }
         _ => {}
     }
-    if param.required && text.trim().is_empty() {
+    if required && text.trim().is_empty() {
         return Err(Template::Plain(MESSAGES.required));
     }
     let controls = param.controls.unwrap_or(if param.kind == ParamType::Text {
@@ -1587,9 +1917,10 @@ mod tests {
                     def.kind,
                     param.key
                 );
-                if let Some(condition) = param.visible_when {
-                    let other = def.param(condition.key).unwrap();
-                    for value in [condition.equals, condition.not].into_iter().flatten() {
+                let mut condition = param.visible_when.as_ref();
+                while let Some(current) = condition {
+                    let other = def.param(current.key).unwrap();
+                    for value in [current.equals, current.not].into_iter().flatten() {
                         assert!(
                             other.options.iter().any(|choice| choice.value == value),
                             "{}.{} 的显示条件",
@@ -1597,6 +1928,7 @@ mod tests {
                             param.key
                         );
                     }
+                    condition = current.also;
                 }
                 if param.format.is_some() {
                     assert_eq!(param.kind, ParamType::String, "{}.{}", def.kind, param.key);
@@ -1658,6 +1990,16 @@ mod tests {
             .unwrap()
         )
         .unwrap();
+        writeln!(
+            out,
+            "/** 大写数量与金额的对照表（《货代业务规则》第 4 节）：币种（`cents` 为 false 的没有小数位）、包装单位的单复数。 */\nexport const AMOUNT_TABLES = {} as const;\n",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "currencies": amount_words::CURRENCIES,
+                "packageUnits": amount_words::PACKAGE_UNITS,
+            }))
+            .unwrap()
+        )
+        .unwrap();
         out.push_str("/** 检查不通过时的说明，和引擎报的一样。 */\n");
         let messages: serde_json::Map<String, Json> = MESSAGES
             .entries()
@@ -1677,13 +2019,22 @@ mod tests {
 
     const TS_TYPES: &str = r"export type ParamType = 'string' | 'text' | 'number' | 'length' | 'enum' | 'bool' | 'color' | 'date';
 
-export type NumberFormat = 'containerNo' | 'sealNo' | 'awbNo' | 'blNo';
+export type NumberFormat = 'containerNo' | 'sealNo' | 'awbNo' | 'blNo' | 'amountWords';
 
 export type AdviceLevel = 'warning' | 'note';
 
 export interface Choice {
   readonly value: string;
   readonly label: string;
+}
+
+/** 显示条件：几条都满足才显示，`also` 是另一个也要满足的条件。 */
+export interface VisibleWhen {
+  readonly key: string;
+  readonly notEmpty?: boolean;
+  readonly equals?: string;
+  readonly not?: string;
+  readonly also?: VisibleWhen;
 }
 
 export interface ParamDef {
@@ -1705,12 +2056,7 @@ export interface ParamDef {
   readonly format?: NumberFormat;
   readonly options?: readonly Choice[];
   readonly presets?: readonly Choice[];
-  readonly visibleWhen?: {
-    readonly key: string;
-    readonly notEmpty?: boolean;
-    readonly equals?: string;
-    readonly not?: string;
-  };
+  readonly visibleWhen?: VisibleWhen;
   readonly help?: string;
   readonly warning?: { readonly below: number; readonly message: string };
 }

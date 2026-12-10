@@ -1165,6 +1165,37 @@ async fn freight_component_extras_travel_over_the_pipe() {
         (&extra["label"], &extra["display"]),
         (&json!("MAWB NO."), &json!("dashSpace"))
     );
+
+    // 大写数量与金额：只给类型，其余按默认值；金额写成数量的格式报错
+    let words = engine
+        .call(
+            method::COMP_PLACE,
+            json!({
+                "docId": doc_id, "baseVersion": 3, "pageId": 0, "type": "amountwords",
+                "params": { "content": "16,409.02", "extra": { "mode": "amountCny" } }, "at": [100, 500],
+            }),
+        )
+        .await;
+    assert_eq!(words["version"], 4);
+    engine.event(event::DOC_CHANGED).await;
+    let objects = engine.objects(doc_id).await;
+    let words_id = words["compId"].as_u64().unwrap();
+    let extra = &by_id(&objects, words_id)["comp"]["params"]["extra"];
+    assert_eq!(
+        (&extra["mode"], &extra["cnyEnding"], &extra["maxWidth"]),
+        (&json!("amountCny"), &json!("整"), &json!(0.0)),
+        "{extra}"
+    );
+    let invalid = engine
+        .call_err(
+            method::COMP_UPDATE,
+            json!({
+                "docId": doc_id, "baseVersion": 4, "compId": words_id,
+                "params": { "extra": { "mode": "qtyEn" } },
+            }),
+        )
+        .await;
+    assert_eq!(invalid["data"]["checks"][0]["key"], "content", "{invalid}");
 }
 
 /// 改原有文字（《接口协议》6.4 `obj.get` 的文字详情，原型的 `edit.setText`）：读出文字、改、换字体、出错、撤销。

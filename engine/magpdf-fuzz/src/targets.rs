@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use magpdf_components::amount_words;
 use magpdf_components::params::{self, Value as ParamValue};
 use magpdf_components::qr;
 use magpdf_content::content::Content;
@@ -364,10 +365,21 @@ pub fn component_params(data: &[u8]) {
                     problem.key
                 );
             }
-            // 通过检查的参数，提示也要算得出来，报的键是这种组件的参数
+            // 通过检查的参数，提示也要算得出来，报的键是这种组件的参数；大写数量与金额一定写得出来
             Ok(()) => {
                 for advice in params::advice(def, |key| lookup(&values, key)) {
                     assert!(def.param(advice.key).is_some() && !advice.message.is_empty());
+                }
+                if def.kind == params::AMOUNT_WORDS.kind {
+                    let content = match lookup(&values, "content") {
+                        Some(ParamValue::Str(text)) => text,
+                        _ => def.text_default("content").unwrap_or_default(),
+                    };
+                    let words = amount_words::compose(content, |key| lookup(&values, key));
+                    assert!(
+                        words.is_some_and(|words| !words.is_empty()),
+                        "{content:?} 写不出来"
+                    );
                 }
             }
         }

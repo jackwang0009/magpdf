@@ -21,7 +21,16 @@ import type { PageObject } from './types';
  * 能置入的组件（方案第 11 节）。尺寸是字号、条高或模块尺寸，统一用 pt。
  */
 export type PlaceableComponent =
-  'text' | 'date' | 'checkbox' | 'code128' | 'qr' | 'textstamp' | 'container' | 'blno' | 'awb';
+  | 'text'
+  | 'date'
+  | 'checkbox'
+  | 'code128'
+  | 'qr'
+  | 'textstamp'
+  | 'container'
+  | 'blno'
+  | 'awb'
+  | 'amountwords';
 
 export const PLACEABLE_COMPONENTS: readonly PlaceableComponent[] = [
   'text',
@@ -33,6 +42,7 @@ export const PLACEABLE_COMPONENTS: readonly PlaceableComponent[] = [
   'container',
   'blno',
   'awb',
+  'amountwords',
 ];
 
 /** 货代编号组件：一到三行文字，下面可以带条码（引擎生成矢量 Form）。 */
@@ -133,6 +143,7 @@ export const COMPONENT_DEFAULTS: Readonly<
   container: definedDefaults('container'),
   blno: definedDefaults('blno'),
   awb: definedDefaults('awb'),
+  amountwords: definedDefaults('amountwords'),
 };
 
 export function componentDefaults(kind: PlaceableComponent): ComponentValues {
@@ -333,6 +344,25 @@ export function mockComponentObject(
         fontSize: values.size,
         color: values.color ?? '#000000',
         lineHeight: values.size * 1.2,
+      },
+    };
+  }
+  if (kind === 'amountwords') {
+    // 模拟文档不做转换（转换在引擎里），写出组件名和数值占个位置
+    const text = `${componentName(kind)}：${values.content}`;
+    return {
+      ...base,
+      bbox: {
+        x: at.x,
+        y: at.y,
+        width: Math.max(values.size, [...text].length * values.size * 0.8),
+        height: values.size * 1.2,
+      },
+      appearance: {
+        kind: 'text',
+        text,
+        fontSize: values.size,
+        color: values.color ?? '#000000',
       },
     };
   }

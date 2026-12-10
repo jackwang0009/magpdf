@@ -377,6 +377,45 @@ describe('属性面板：组件参数', () => {
     expect(placed().component?.values.extra?.sealNo).toBe('');
   });
 
+  it('大写数量与金额：按类型显示参数；选了自定义单位才显示、才要填', () => {
+    act(() =>
+      editorStore.getState().placeComponent('props-doc', 0, 'amountwords', { x: 30, y: 40 }),
+    );
+    const view = render();
+    const choose = (id: string, value: string) => {
+      const select = view.querySelector<HTMLSelectElement>(id)!;
+      act(() => {
+        select.value = value;
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+    };
+    const shown = (id: string) => view.querySelector(id) !== null;
+    expect(shown('#mg-comp-extra-unit')).toBe(true);
+    expect(shown('#mg-comp-extra-currency')).toBe(false);
+    expect(shown('#mg-comp-extra-custom-unit')).toBe(false);
+
+    choose('#mg-comp-extra-unit', 'custom');
+    // 自定义单位空着：不发给引擎，指出要填
+    expect(shown('#mg-comp-extra-custom-unit')).toBe(true);
+    expect(view.textContent).toContain('自定义单位不能是空的');
+    expect(placed().component?.values.extra?.unit).toBe('CARTONS');
+    const custom = view.querySelector<HTMLInputElement>('#mg-comp-extra-custom-unit')!;
+    type(custom, 'SKIDS');
+    act(() => custom.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
+    expect(placed().component?.values.extra).toMatchObject({ unit: 'custom', customUnit: 'SKIDS' });
+
+    choose('#mg-comp-extra-mode', 'amountCny');
+    expect(placed().component?.values.extra?.mode).toBe('amountCny');
+    expect(shown('#mg-comp-extra-unit')).toBe(false);
+    expect(shown('#mg-comp-extra-custom-unit')).toBe(false);
+    expect(shown('#mg-comp-extra-cny-prefix')).toBe(true);
+
+    const content = view.querySelector<HTMLInputElement>('#mg-comp-content')!;
+    type(content, '1.234');
+    act(() => content.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
+    expect(view.textContent).toContain('金额要写成数字，最多两位小数，如 1,234.56');
+  });
+
   it('勾选框可切换状态并编辑说明，局部更新保留其他样式', () => {
     act(() => editorStore.getState().placeComponent('props-doc', 0, 'checkbox', { x: 30, y: 40 }));
     const view = render();

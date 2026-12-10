@@ -794,7 +794,8 @@ export class FakeEngine {
       comp.type === 'textstamp' ||
       comp.type === 'date' ||
       comp.type === 'checkbox' ||
-      FREIGHT_COMPONENTS.includes(comp.type)
+      FREIGHT_COMPONENTS.includes(comp.type) ||
+      comp.type === 'amountwords'
     ) {
       kind = comp.type === 'date' ? 'text' : 'form';
       const { width, height } = mockComponentObject(String(id), comp.type, comp.params, {

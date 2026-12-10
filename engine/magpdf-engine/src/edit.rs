@@ -1575,7 +1575,8 @@ impl<'lib> Session<'lib> {
                 | ComponentKind::Checkbox
                 | ComponentKind::Container
                 | ComponentKind::BlNo
-                | ComponentKind::Awb => (bounds.left, bounds.top),
+                | ComponentKind::Awb
+                | ComponentKind::AmountWords => (bounds.left, bounds.top),
                 _ => {
                     let probe = current.build(&page_obj, 0.0, 0.0)?;
                     let offset = probe.as_object().bounds().ok_or(EditError::NoObject(id))?;
@@ -1595,7 +1596,8 @@ impl<'lib> Session<'lib> {
                     | ComponentKind::Checkbox
                     | ComponentKind::Container
                     | ComponentKind::BlNo
-                    | ComponentKind::Awb => {
+                    | ComponentKind::Awb
+                    | ComponentKind::AmountWords => {
                         crate::component::preserve_form_top_anchor(
                             &object,
                             &replacement.as_object(),
@@ -4025,6 +4027,110 @@ mod tests {
             let found = page_text(&page);
             assert!(found.contains("MAWB NO. 999-1234 5670"), "读取到 {found:?}");
             assert!(found.contains("HB/L NO. MAEU123456789"), "读取到 {found:?}");
+        });
+    }
+
+    /// 大写数量与金额：默认是英文数量；改成人民币大写、再改成带行宽的英文金额，左上角不动，长的分几行；
+    /// 存盘再打开参数都在。
+    #[test]
+    fn amount_words_are_written_wrapped_and_survive_save() {
+        use crate::component::{OwnedValue, PT_PER_MM};
+        let text = |value: &str| OwnedValue::Str(value.to_owned());
+        let page_text = |page: &pdfium_sys::Page<'_>| {
+            let chars = page.text().unwrap();
+            let all: String = (0..chars.char_count())
+                .filter_map(|index| chars.unicode(index).and_then(char::from_u32))
+                .collect();
+            all.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        let lines = |session: &Session<'_>| {
+            session
+                .doc
+                .keep_page(0)
+                .unwrap()
+                .object(1)
+                .unwrap()
+                .form_object_count()
+        };
+        with_session(|session| {
+            let quantity = ComponentSpec {
+                kind: ComponentKind::AmountWords,
+                ..text_spec("1,200", 10.0)
+            };
+            let (id, _) = session.place_component(0, &quantity, (20.0, 80.0)).unwrap();
+            {
+                let page = session.doc.keep_page(0).unwrap();
+                let found = page_text(&page);
+                assert!(
+                    found.contains("SAY TOTAL ONE THOUSAND TWO HUNDRED (1,200) CARTONS ONLY."),
+                    "读取到 {found:?}"
+                );
+            }
+            let before = summary_of(session, id).unwrap().bounds.unwrap();
+
+            let renminbi = ComponentSpec {
+                content: "16,409.02".to_owned(),
+                extra: [("mode".to_owned(), text("amountCny"))].into(),
+                ..quantity.clone()
+            };
+            session.update_component(id, &renminbi).unwrap();
+            {
+                let page = session.doc.keep_page(0).unwrap();
+                let found = page_text(&page);
+                assert!(
+                    found.contains("人民币壹万陆仟肆佰零玖元零贰分"),
+                    "读取到 {found:?}"
+                );
+            }
+
+            let english = ComponentSpec {
+                content: "1,234,567.89".to_owned(),
+                extra: [
+                    ("mode".to_owned(), text("amountEn")),
+                    (
+                        "maxWidth".to_owned(),
+                        OwnedValue::Number(f64::from(60.0 * PT_PER_MM)),
+                    ),
+                ]
+                .into(),
+                ..quantity.clone()
+            };
+            session.update_component(id, &english).unwrap();
+            let after = summary_of(session, id).unwrap().bounds.unwrap();
+            assert!(
+                (after.left - before.left).abs() < 0.5,
+                "{before:?} → {after:?}"
+            );
+            assert!(
+                (after.top - before.top).abs() < 0.5,
+                "{before:?} → {after:?}"
+            );
+            assert!(after.width() <= 60.0 * PT_PER_MM + 0.5, "{after:?}");
+            assert!(lines(session) >= 3, "分成了 {} 行", lines(session));
+
+            // 金额写成数量的格式（有小数）：拒绝
+            let bad = ComponentSpec {
+                content: "20.5".to_owned(),
+                ..quantity.clone()
+            };
+            match session.update_component(id, &bad) {
+                Err(EditError::Component(problem)) => assert_eq!(problem.key, "content"),
+                other => panic!("{other:?}"),
+            }
+
+            let expected = session.component(id).unwrap();
+            assert_eq!(expected.resolved_extras(), english.resolved_extras());
+            let saved = session.save_full().unwrap();
+            let reopened =
+                pdfium_sys::Document::load_bytes(session.lib, saved.bytes.to_vec(), None).unwrap();
+            let page = reopened.page(0).unwrap();
+            let object = page.object(1).unwrap();
+            assert_eq!(ComponentSpec::read(&object), Some(expected));
+            let found = page_text(&page);
+            assert!(
+                found.contains("SAY U.S. DOLLARS ONE MILLION TWO HUNDRED THIRTY-FOUR THOUSAND"),
+                "读取到 {found:?}"
+            );
         });
     }
 

@@ -8,7 +8,8 @@
  *   → 属性面板改内容：引擎重新生成，左上角不动；写中文：提示原因，不发命令
  *   → 方向键微移条码 → 把“文本”拖到页面上，内容改成中文（嵌系统字体的子集）→ 点了组件又按 Esc：不放了
  *   → 放一个箱号，改成校验位不对的：照样生成，输入框标红、给出正确的箱号
- *   → 撤销七步，对象回到原样。
+ *   → 放一个大写数量与金额：引擎写出 SAY TOTAL TWENTY (20) CARTONS ONLY.
+ *   → 撤销八步，对象回到原样。
  *
  * 先构建发布版（步骤见 smoke.mjs 开头），再运行：
  *   node apps/desktop/e2e/components.mjs
@@ -251,16 +252,43 @@ try {
   await parkMouse(page);
   await page.screenshot({ path: join(shots, 'components-container.png') });
 
-  // 7. 撤销七步：改箱号、置入箱号、文本改成中文、拖进文本、微移、改内容、置入条码
+  // 7. 大写数量与金额：默认写英文数量
+  const wordsAt = await onPage(page, 60, 360);
+  await page
+    .locator('.mg-comp-item:not([disabled])', { hasText: '大写数量与金额' })
+    .first()
+    .click();
+  assert.equal(await placing(page), 'amountwords');
+  await page.mouse.click(wordsAt.x, wordsAt.y);
+  await editSettled(page, 8, '置入大写数量与金额');
+  const words = await waitFor(
+    '新放的大写数量与金额被选中',
+    async () => {
+      const found = await selectedComponent(page);
+      return found?.component.kind === 'amountwords' ? found : null;
+    },
+    5_000,
+  );
+  assert.equal(words.component.values.content, '20');
+  assert.equal(words.component.values.extra.mode, 'qtyEn');
+  // “SAY TOTAL TWENTY (20) CARTONS ONLY.” 用 10 pt 的 Helvetica 约 190 pt 宽
+  assert.ok(
+    words.bbox.width > 150 && words.bbox.width < 230,
+    `大写数量写出来了：${JSON.stringify(words.bbox)}`,
+  );
+  await parkMouse(page);
+  await page.screenshot({ path: join(shots, 'components-amount-words.png') });
+
+  // 8. 撤销八步：置入大写数量与金额、改箱号、置入箱号、文本改成中文、拖进文本、微移、改内容、置入条码
   //（点画布让输入框交出焦点再按 Ctrl+Z）
   const corner = await page.evaluate(() => {
     const rect = window.__magpdf.controller().container.getBoundingClientRect();
     return { x: rect.left + 6, y: rect.top + 6 };
   });
   await page.mouse.click(corner.x, corner.y);
-  for (let version = 8; version <= 14; version++) {
+  for (let version = 9; version <= 16; version++) {
     await page.keyboard.press('Control+z');
-    await editSettled(page, version, `第 ${version - 7} 次撤销`);
+    await editSettled(page, version, `第 ${version - 8} 次撤销`);
   }
   const after = await documentState(page);
   assert.equal(after.objects, before.objects, '撤销之后对象数回到原样');
@@ -281,6 +309,7 @@ try {
         width: +container.bbox.width.toFixed(1),
         height: +container.bbox.height.toFixed(1),
       },
+      amountWordsPt: +words.bbox.width.toFixed(1),
       undone: true,
     }),
   );

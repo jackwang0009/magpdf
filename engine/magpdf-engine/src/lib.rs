@@ -2,6 +2,7 @@
 //! 分层渲染、保存与恢复。
 #![forbid(unsafe_code)]
 
+mod amount_component;
 mod checkbox;
 pub mod component;
 mod date_component;
@@ -13,6 +14,7 @@ pub mod ocr_layer;
 pub mod roundtrip;
 pub mod save;
 pub mod scan_page;
+mod text_block;
 mod text_stamp;
 
 /// 同一进程只能有一个 PDFium `Library`。所有用到它的测试都先拿这把锁。

@@ -4,9 +4,16 @@
  * 一条一条对应，说明文字也是同一套（`PARAM_MESSAGES`），两边都拿 `tests/components/param-checks.json` 核对。
  */
 import { COMPONENT_DEFS, PARAM_MESSAGES } from '@magpdf/protocol';
-import type { AdviceLevel, ComponentDef, NumberFormat, ParamDef } from '@magpdf/protocol';
+import type {
+  AdviceLevel,
+  ComponentDef,
+  NumberFormat,
+  ParamDef,
+  VisibleWhen,
+} from '@magpdf/protocol';
 import { mmToPt, ptToMm } from '../geometry';
 import { format } from '../i18n';
+import { currencyHasCents, parseFigure } from './amountWords';
 import { isDateValue, localDateValue } from './dates';
 import {
   airline,
@@ -90,22 +97,34 @@ export function paramVisible(
   param: ParamDef,
   get: (key: string) => ParamValue | undefined,
 ): boolean {
-  const condition = param.visibleWhen;
-  if (!condition) return true;
-  const other = def.params.find((entry) => entry.key === condition.key);
-  const value = get(condition.key);
-  const fallback = other ? paramDefault(other) : undefined;
-  const text =
-    typeof value === 'string'
-      ? value
-      : value === undefined && typeof fallback === 'string'
-        ? fallback
-        : '';
+  return !param.visibleWhen || holds(def, param.visibleWhen, get);
+}
+
+function holds(
+  def: ComponentDef,
+  condition: VisibleWhen,
+  get: (key: string) => ParamValue | undefined,
+): boolean {
+  const text = textSetting(def, condition.key, get);
   return (
     (!condition.notEmpty || text.trim() !== '') &&
     (condition.equals === undefined || text === condition.equals) &&
-    (condition.not === undefined || text !== condition.not)
+    (condition.not === undefined || text !== condition.not) &&
+    (condition.also === undefined || holds(def, condition.also, get))
   );
+}
+
+/** 文字参数现在的值：给了的，没给时是默认值；不是文字时是空的。 */
+function textSetting(
+  def: ComponentDef,
+  key: string,
+  get: (key: string) => ParamValue | undefined,
+): string {
+  const value = get(key);
+  if (typeof value === 'string') return value;
+  if (value !== undefined) return '';
+  const fallback = def.params.find((entry) => entry.key === key)?.default;
+  return typeof fallback === 'string' ? fallback : '';
 }
 
 function fill(template: string, param: ParamDef, args: Record<string, string> = {}): string {
@@ -152,10 +171,22 @@ export function checkParams(
         else if (value !== undefined) return problem(PARAM_MESSAGES.required);
         else if (param.defaultToday) continue;
         else text = typeof param.default === 'string' ? param.default : '';
-        const found = checkText(param, text);
+        // 必填只管显示出来的参数（比如选了“自定义”才显示的自定义单位）
+        const required = param.required === true && paramVisible(def, param, get);
+        const found = checkText(param, text, required);
         if (found) return problem(found.template, found.args);
-        if (param.format && text.trim() !== '' && !formatValid(param.format, text)) {
-          return problem(PARAM_MESSAGES[param.format]);
+        if (param.format && text.trim() !== '') {
+          const template =
+            param.format === 'amountWords'
+              ? amountFigureProblem(
+                  text,
+                  textSetting(def, 'extra.mode', get),
+                  textSetting(def, 'extra.currency', get),
+                )
+              : formatValid(param.format, text)
+                ? null
+                : PARAM_MESSAGES[param.format];
+          if (template) return problem(template);
         }
         break;
       }
@@ -215,7 +246,20 @@ export function checkParams(
   return null;
 }
 
-function formatValid(kind: NumberFormat, text: string): boolean {
+/** 大写数量与金额的数值哪里不对：数量要是正整数，金额最多两位小数，日元没有小数。 */
+function amountFigureProblem(text: string, mode: string, currency: string): string | null {
+  const figure = parseFigure(text);
+  if (figure === 'tooLarge') return PARAM_MESSAGES.tooLarge;
+  if (figure === 'notNumber')
+    return mode === 'qtyEn' ? PARAM_MESSAGES.quantity : PARAM_MESSAGES.amount;
+  if (mode === 'qtyEn' && (figure.point || figure.integer === 0)) return PARAM_MESSAGES.quantity;
+  if (mode === 'amountEn' && figure.cents > 0 && !currencyHasCents(currency)) {
+    return PARAM_MESSAGES.noCents;
+  }
+  return null;
+}
+
+function formatValid(kind: Exclude<NumberFormat, 'amountWords'>, text: string): boolean {
   switch (kind) {
     case 'containerNo':
       return parseContainerNo(text) !== null;
@@ -290,6 +334,22 @@ export function paramAdvice(
         if (name) add('note', PARAM_MESSAGES.carrier, { name });
         break;
       }
+      case 'amountWords': {
+        const figure = parseFigure(text);
+        if (
+          textSetting(def, 'extra.mode', get) === 'qtyEn' &&
+          textSetting(def, 'extra.unit', get) === 'custom' &&
+          typeof figure === 'object' &&
+          figure.integer === 1
+        ) {
+          found.push({
+            key: 'extra.customUnit',
+            level: 'note',
+            message: PARAM_MESSAGES.singularUnit,
+          });
+        }
+        break;
+      }
       case 'sealNo':
         break;
     }
@@ -300,6 +360,7 @@ export function paramAdvice(
 function checkText(
   param: ParamDef,
   text: string,
+  required: boolean,
 ): { template: string; args?: Record<string, string> } | null {
   if (param.type === 'enum') {
     if ((param.options ?? []).some((choice) => choice.value === text)) return null;
@@ -312,7 +373,7 @@ function checkText(
   if (param.type === 'date') {
     return isDateValue(text) ? null : { template: PARAM_MESSAGES.date };
   }
-  if (param.required && text.trim() === '') return { template: PARAM_MESSAGES.required };
+  if (required && text.trim() === '') return { template: PARAM_MESSAGES.required };
   const controls = param.controls ?? (param.type === 'text' ? 'lines' : 'none');
   if (controls === 'none' && /\p{Cc}/u.test(text)) return { template: PARAM_MESSAGES.singleLine };
   if (controls === 'lines' && /\p{Cc}/u.test(text.replace(/[\n\r\t]/g, ''))) {

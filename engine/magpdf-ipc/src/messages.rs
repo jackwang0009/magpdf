@@ -812,7 +812,7 @@ pub struct ComponentValues {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct ComponentInfo {
-    /// `text`、`date`、`checkbox`、`code128`、`qr`、`textstamp`、`container`、`blno` 或 `awb`。
+    /// `text`、`date`、`checkbox`、`code128`、`qr`、`textstamp`、`container`、`blno`、`awb` 或 `amountwords`。
     #[serde(rename = "type")]
     pub kind: String,
     pub params: ComponentValues,

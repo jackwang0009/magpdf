@@ -172,7 +172,7 @@ export const zhCN = {
       container: '箱号',
       blno: '提单号',
       awb: '运单号',
-      amount: '大写金额',
+      amountwords: '大写数量与金额',
     },
     /** 还不能用的组件的提示 */
     notYet: '{name}：P1 提供',

@@ -203,7 +203,7 @@ const previews = {
       AWB
     </text>
   ),
-  amount: (
+  amountwords: (
     <text x="20" y="19.5" fontFamily="SimSun, serif" fontSize="13">
       壹佰
     </text>

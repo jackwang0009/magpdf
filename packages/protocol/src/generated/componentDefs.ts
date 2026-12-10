@@ -3,13 +3,22 @@
 
 export type ParamType = 'string' | 'text' | 'number' | 'length' | 'enum' | 'bool' | 'color' | 'date';
 
-export type NumberFormat = 'containerNo' | 'sealNo' | 'awbNo' | 'blNo';
+export type NumberFormat = 'containerNo' | 'sealNo' | 'awbNo' | 'blNo' | 'amountWords';
 
 export type AdviceLevel = 'warning' | 'note';
 
 export interface Choice {
   readonly value: string;
   readonly label: string;
+}
+
+/** 显示条件：几条都满足才显示，`also` 是另一个也要满足的条件。 */
+export interface VisibleWhen {
+  readonly key: string;
+  readonly notEmpty?: boolean;
+  readonly equals?: string;
+  readonly not?: string;
+  readonly also?: VisibleWhen;
 }
 
 export interface ParamDef {
@@ -31,12 +40,7 @@ export interface ParamDef {
   readonly format?: NumberFormat;
   readonly options?: readonly Choice[];
   readonly presets?: readonly Choice[];
-  readonly visibleWhen?: {
-    readonly key: string;
-    readonly notEmpty?: boolean;
-    readonly equals?: string;
-    readonly not?: string;
-  };
+  readonly visibleWhen?: VisibleWhen;
   readonly help?: string;
   readonly warning?: { readonly below: number; readonly message: string };
 }
@@ -747,6 +751,283 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
         }
       }
     ]
+  },
+  {
+    "kind": "amountwords",
+    "name": "大写数量与金额",
+    "params": [
+      {
+        "key": "extra.mode",
+        "label": "类型",
+        "type": "enum",
+        "default": "qtyEn",
+        "options": [
+          {
+            "value": "qtyEn",
+            "label": "英文数量"
+          },
+          {
+            "value": "amountEn",
+            "label": "英文金额"
+          },
+          {
+            "value": "amountCny",
+            "label": "人民币大写"
+          }
+        ],
+        "help": "SAY TOTAL TWENTY (20) CARTONS ONLY. / SAY U.S. DOLLARS … ONLY. / 人民币壹万贰仟元整"
+      },
+      {
+        "key": "content",
+        "label": "数值",
+        "type": "string",
+        "default": "20",
+        "required": true,
+        "maxChars": 30,
+        "format": "amountWords",
+        "help": "可以带千位分隔符，如 1,234.56；数量写正整数"
+      },
+      {
+        "key": "extra.unit",
+        "label": "单位",
+        "type": "enum",
+        "default": "CARTONS",
+        "options": [
+          {
+            "value": "CARTONS",
+            "label": "CARTONS"
+          },
+          {
+            "value": "PACKAGES",
+            "label": "PACKAGES"
+          },
+          {
+            "value": "PALLETS",
+            "label": "PALLETS"
+          },
+          {
+            "value": "CASES",
+            "label": "CASES"
+          },
+          {
+            "value": "BAGS",
+            "label": "BAGS"
+          },
+          {
+            "value": "ROLLS",
+            "label": "ROLLS"
+          },
+          {
+            "value": "PIECES",
+            "label": "PIECES"
+          },
+          {
+            "value": "DRUMS",
+            "label": "DRUMS"
+          },
+          {
+            "value": "CRATES",
+            "label": "CRATES"
+          },
+          {
+            "value": "custom",
+            "label": "自定义"
+          }
+        ],
+        "visibleWhen": {
+          "key": "extra.mode",
+          "equals": "qtyEn"
+        },
+        "help": "数量是 1 时自动用单数"
+      },
+      {
+        "key": "extra.customUnit",
+        "label": "自定义单位",
+        "type": "string",
+        "default": "",
+        "required": true,
+        "maxChars": 30,
+        "visibleWhen": {
+          "key": "extra.unit",
+          "equals": "custom",
+          "also": {
+            "key": "extra.mode",
+            "equals": "qtyEn"
+          }
+        },
+        "help": "写复数形式，如 SKIDS"
+      },
+      {
+        "key": "extra.currency",
+        "label": "币种",
+        "type": "enum",
+        "default": "USD",
+        "options": [
+          {
+            "value": "USD",
+            "label": "USD"
+          },
+          {
+            "value": "EUR",
+            "label": "EUR"
+          },
+          {
+            "value": "GBP",
+            "label": "GBP"
+          },
+          {
+            "value": "JPY",
+            "label": "JPY"
+          },
+          {
+            "value": "HKD",
+            "label": "HKD"
+          },
+          {
+            "value": "CNY",
+            "label": "CNY"
+          }
+        ],
+        "visibleWhen": {
+          "key": "extra.mode",
+          "equals": "amountEn"
+        }
+      },
+      {
+        "key": "extra.opening",
+        "label": "开头",
+        "type": "enum",
+        "default": "auto",
+        "options": [
+          {
+            "value": "auto",
+            "label": "自动"
+          },
+          {
+            "value": "say",
+            "label": "SAY"
+          },
+          {
+            "value": "sayTotal",
+            "label": "SAY TOTAL"
+          }
+        ],
+        "visibleWhen": {
+          "key": "extra.mode",
+          "not": "amountCny"
+        },
+        "help": "自动：数量写 SAY TOTAL，金额写 SAY"
+      },
+      {
+        "key": "extra.showFigure",
+        "label": "括号里写数字",
+        "type": "bool",
+        "default": true,
+        "visibleWhen": {
+          "key": "extra.mode",
+          "equals": "qtyEn"
+        },
+        "help": "如 TWENTY (20) CARTONS"
+      },
+      {
+        "key": "extra.centsStyle",
+        "label": "分的写法",
+        "type": "enum",
+        "default": "words",
+        "options": [
+          {
+            "value": "words",
+            "label": "AND CENTS FIFTY-SIX"
+          },
+          {
+            "value": "fraction",
+            "label": "AND 56/100"
+          }
+        ],
+        "visibleWhen": {
+          "key": "extra.mode",
+          "equals": "amountEn"
+        }
+      },
+      {
+        "key": "extra.hyphen",
+        "label": "二十以上加连字符",
+        "type": "bool",
+        "default": true,
+        "visibleWhen": {
+          "key": "extra.mode",
+          "not": "amountCny"
+        },
+        "help": "THIRTY-FOUR 或 THIRTY FOUR"
+      },
+      {
+        "key": "extra.britishAnd",
+        "label": "英式写法（加 AND）",
+        "type": "bool",
+        "default": false,
+        "visibleWhen": {
+          "key": "extra.mode",
+          "not": "amountCny"
+        },
+        "help": "ONE HUNDRED AND FIVE"
+      },
+      {
+        "key": "extra.cnyPrefix",
+        "label": "前面加“人民币”",
+        "type": "bool",
+        "default": true,
+        "visibleWhen": {
+          "key": "extra.mode",
+          "equals": "amountCny"
+        }
+      },
+      {
+        "key": "extra.cnyEnding",
+        "label": "结尾用字",
+        "type": "enum",
+        "default": "整",
+        "options": [
+          {
+            "value": "整",
+            "label": "整"
+          },
+          {
+            "value": "正",
+            "label": "正"
+          }
+        ],
+        "visibleWhen": {
+          "key": "extra.mode",
+          "equals": "amountCny"
+        },
+        "help": "到“元”为止时写在最后"
+      },
+      {
+        "key": "extra.maxWidth",
+        "label": "行宽",
+        "type": "length",
+        "default": 0.0,
+        "unit": "mm",
+        "min": 0.0,
+        "max": 1417.3228346456694,
+        "help": "超过这个宽度时换行，英文在词之间，中文在字之间；0 表示不换行"
+      },
+      {
+        "key": "size",
+        "label": "字号",
+        "type": "number",
+        "default": 10.0,
+        "unit": "pt",
+        "min": 4.0,
+        "max": 200.0
+      },
+      {
+        "key": "color",
+        "label": "颜色",
+        "type": "color",
+        "default": "#000000"
+      }
+    ]
   }
 ];
 
@@ -944,9 +1225,84 @@ export const FREIGHT_TABLES = {
   ]
 } as const;
 
+/** 大写数量与金额的对照表（《货代业务规则》第 4 节）：币种（`cents` 为 false 的没有小数位）、包装单位的单复数。 */
+export const AMOUNT_TABLES = {
+  "currencies": [
+    {
+      "cents": true,
+      "code": "USD",
+      "name": "U.S. DOLLARS"
+    },
+    {
+      "cents": true,
+      "code": "EUR",
+      "name": "EUROS"
+    },
+    {
+      "cents": true,
+      "code": "GBP",
+      "name": "POUNDS STERLING"
+    },
+    {
+      "cents": false,
+      "code": "JPY",
+      "name": "JAPANESE YEN"
+    },
+    {
+      "cents": true,
+      "code": "HKD",
+      "name": "HONG KONG DOLLARS"
+    },
+    {
+      "cents": true,
+      "code": "CNY",
+      "name": "CHINESE YUAN"
+    }
+  ],
+  "packageUnits": [
+    {
+      "plural": "CARTONS",
+      "singular": "CARTON"
+    },
+    {
+      "plural": "PACKAGES",
+      "singular": "PACKAGE"
+    },
+    {
+      "plural": "PALLETS",
+      "singular": "PALLET"
+    },
+    {
+      "plural": "CASES",
+      "singular": "CASE"
+    },
+    {
+      "plural": "BAGS",
+      "singular": "BAG"
+    },
+    {
+      "plural": "ROLLS",
+      "singular": "ROLL"
+    },
+    {
+      "plural": "PIECES",
+      "singular": "PIECE"
+    },
+    {
+      "plural": "DRUMS",
+      "singular": "DRUM"
+    },
+    {
+      "plural": "CRATES",
+      "singular": "CRATE"
+    }
+  ]
+} as const;
+
 /** 检查不通过时的说明，和引擎报的一样。 */
 export const PARAM_MESSAGES = {
   "airline": "航司：{name}",
+  "amount": "金额要写成数字，最多两位小数，如 1,234.56",
   "ascii": "{label}只能是英文字母、数字和常见符号（ASCII 32–126）",
   "atLeast": "{label}不能小于 {min}{unit}",
   "atMost": "{label}不能大于 {max}{unit}",
@@ -963,13 +1319,17 @@ export const PARAM_MESSAGES = {
   "maxBytes": "{label}太长了，最多 {n} 个字节",
   "maxChars": "{label}最多 {n} 个字",
   "maxOf": "{label}不能超过{other}的 {percent}%",
+  "noCents": "日元没有小数位，请写整数",
   "nul": "{label}不能包含空字符（NUL）",
   "number": "{label}要是数字",
+  "quantity": "数量要是正整数，如 20 或 1,200",
   "range": "{label}要在 {min}–{max}{unit} 之间",
   "remainderTen": "这个序号的校验余数是 10，校验位按 0 算；ISO 6346 建议不用这样的序号",
   "required": "{label}不能是空的",
   "sealNo": "{label}要是 4–20 位字母或数字",
   "singleLine": "{label}只能有一行，不能有换行、制表符这类控制字符",
+  "singularUnit": "数量是 1，自定义单位请写成单数",
+  "tooLarge": "整数部分最多 12 位（999,999,999,999）",
   "unknown": "{component}没有“{key}”这个参数",
   "unknownAirline": "航司代码 {code} 不在内置列表里，请核对"
 } as const;
