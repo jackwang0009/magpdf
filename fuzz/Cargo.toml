@@ -1,0 +1,74 @@
+# libFuzzer 跑 `engine/magpdf-fuzz` 的目标（《测试计划》2.1）。要 nightly 和 cargo-fuzz：
+#
+#   cargo install cargo-fuzz
+#   cargo run -p magpdf-fuzz --release -- --write-seeds fuzz/corpus
+#   cargo +nightly fuzz run pdf_document fuzz/corpus/pdf_document -- -max_len=65536
+#
+# 自成一个工作区（不进根目录的工作区），这样平时的 `cargo build`、`cargo test` 不用编译 libFuzzer。
+[package]
+name = "magpdf-fuzz-libfuzzer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+magpdf-fuzz = { path = "../engine/magpdf-fuzz" }
+
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "pdf_document"
+path = "fuzz_targets/pdf_document.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "content_rewrite"
+path = "fuzz_targets/content_rewrite.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pdf_object"
+path = "fuzz_targets/pdf_object.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pdf_save"
+path = "fuzz_targets/pdf_save.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "filters"
+path = "fuzz_targets/filters.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "component_params"
+path = "fuzz_targets/component_params.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ipc_message"
+path = "fuzz_targets/ipc_message.rs"
+test = false
+doc = false
+bench = false

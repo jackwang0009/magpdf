@@ -2054,6 +2054,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "magpdf-fuzz"
+version = "0.1.0"
+dependencies = [
+ "magpdf-components",
+ "magpdf-content",
+ "magpdf-ipc",
+ "serde_json",
+]
+
+[[package]]
 name = "magpdf-ipc"
 version = "0.1.0"
 dependencies = [

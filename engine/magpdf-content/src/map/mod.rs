@@ -250,7 +250,24 @@ pub struct MappedObject {
     pub stroke_space: String,
     /// 对象出现时生效的图形状态参数和文字状态（[`ops::compare_pages`] 用）。
     pub params: ops::OpParams,
+    /// 这个对象的字节紧挨在一处“往后多读、又退回来”的地方后面。改它的时候要小心别让前面那次往后读
+    /// 读到别的东西（只有不规范的写法才会这样）。
+    pub follows_lookahead: Option<Lookahead>,
     pub detail: Detail,
+}
+
+/// 往后多读、又退回来的地方（见 [`MappedObject::follows_lookahead`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lookahead {
+    /// `m` 之后的快速路径读到这里停下：它只认数字和路径构造操作符。往前插的东西以数字或别的操作符
+    /// 开头，照样让它停在这里；只有把这段字节整个去掉，它才会接着读到后面——后面的 `l` 之类在快速
+    /// 路径里不查操作数个数，结果就不一样了。
+    PathFastPath,
+    /// 对象的字节从一个作罢的 `BI` 读过的范围里开始：`BI` 的字典往后读，遇到不是 `ID` 的操作符才
+    /// 当没有这个 `BI`，退回去由主循环接着读（字典里当成值的词，主循环可能当成操作符）。往这一段里插
+    /// 的东西要是以数字、字符串开头，字典就到此为止，后面全当成图像数据；整段去掉则会让它读到后面的
+    /// 内容。所以这个对象怎么改都不行。
+    InlineImage,
 }
 
 impl MappedObject {

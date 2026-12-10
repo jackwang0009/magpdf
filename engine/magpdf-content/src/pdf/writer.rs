@@ -427,7 +427,8 @@ fn write_dict(out: &mut Vec<u8>, d: &PdfDict) {
 }
 
 /// 数字的写法：PDFium 把内容流和对象里的实数都读成单精度，所以按单精度写出“读回来还是同一个值”的
-/// 最短十进制小数（不用指数记法，PDF 不认）；整数不带小数点；非有限值写 0。
+/// 最短十进制小数（不用指数记法，PDF 不认）；整数不带小数点，但超出 32 位有符号整数的要带 `.0`——
+/// PDFium 把不带小数点的数当整数读，溢出时整个记 0；非有限值写 0。
 pub fn format_real(v: f64) -> String {
     let single = v as f32;
     if !single.is_finite() {
@@ -436,7 +437,13 @@ pub fn format_real(v: f64) -> String {
     if single == 0.0 {
         return "0".to_owned();
     }
-    format!("{single}")
+    let text = format!("{single}");
+    let fits_int = (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&f64::from(single));
+    if fits_int || text.contains('.') {
+        text
+    } else {
+        text + ".0"
+    }
 }
 
 #[cfg(test)]
@@ -481,6 +488,15 @@ mod tests {
         assert_eq!(format_real(f64::NAN), "0");
         assert_eq!(format_real(1e-7), "0.0000001");
         assert_eq!(format_real(123456.789), "123456.79");
+        // 模糊测试找到的（`tests/fuzz/pdf_object/`）：超出 32 位整数的值不带小数点会被 PDFium 读成 0。
+        assert_eq!(format_real(4294967295.5), "4294967300.0");
+        assert_eq!(format_real(-3e9), "-3000000000.0");
+        assert_eq!(format_real(2147483520.0), "2147483500");
+        for v in [4294967295.5, -3e9, 1e20, -2147483904.0] {
+            let text = format_real(v);
+            let back = crate::content::parser::Number::parse(text.as_bytes()).to_f32();
+            assert_eq!(back, v as f32, "{text}");
+        }
     }
 
     #[test]

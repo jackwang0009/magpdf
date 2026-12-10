@@ -1,0 +1,17 @@
+[package]
+name = "magpdf-fuzz"
+description = "模糊测试目标（方案 13.2 第 6 项）：PDF 读取、内容流重写、对象写出、保存、过滤器、组件参数、协议消息"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+magpdf-content.workspace = true
+magpdf-components.workspace = true
+magpdf-ipc.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

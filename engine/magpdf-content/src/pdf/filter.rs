@@ -760,9 +760,10 @@ fn lzw_decode(data: &[u8], early_change: bool) -> Result<Vec<u8>, FilterError> {
         if code == EOD {
             break;
         }
+        // 码表里还没有的码只能是正要加的那一项（KwKwK）；再往后的码是坏数据，不然 `prev` 会指到表外面。
         let entry = if (code as usize) < table.len() {
             table[code as usize].clone()
-        } else if let Some(p) = prev {
+        } else if let Some(p) = prev.filter(|_| code as usize == table.len()) {
             let mut e = table[p as usize].clone();
             e.push(table[p as usize][0]);
             e
@@ -842,6 +843,28 @@ mod tests {
             }
         }
         assert_eq!(lzw_decode(&bytes, true).unwrap(), b"ABA");
+    }
+
+    /// 模糊测试找到的（`tests/fuzz/filters/`）：码比码表下一项还大时报错，不能越界。
+    #[test]
+    fn lzw_code_past_the_next_entry_is_an_error() {
+        // 65、然后 300（码表这时只有 258 项，下一项是 258）。
+        let codes: [u16; 2] = [65, 300];
+        let mut bits: Vec<bool> = Vec::new();
+        for c in codes {
+            for b in (0..9).rev() {
+                bits.push((c >> b) & 1 == 1);
+            }
+        }
+        let mut bytes = vec![0u8; bits.len().div_ceil(8)];
+        for (i, b) in bits.iter().enumerate() {
+            if *b {
+                bytes[i / 8] |= 0x80 >> (i % 8);
+            }
+        }
+        assert!(matches!(lzw_decode(&bytes, true), Err(FilterError::Lzw)));
+        let lzw = PdfObject::Name(b"LZWDecode".to_vec());
+        assert!(apply_filter_chain(b" E ET", Some(&lzw), None).is_err());
     }
 
     #[test]

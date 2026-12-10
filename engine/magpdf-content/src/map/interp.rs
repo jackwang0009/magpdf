@@ -31,8 +31,8 @@ use std::sync::Arc;
 use super::ops::{ClipPath, ClipText, OpParams};
 use super::resources::{FontLookup, GsParam, Resources, XObjectKind};
 use super::{
-    CLIP_SLACK, Detail, FillHistory, FillRule, ImageDetail, MappedObject, Matrix, ObjKind,
-    PathDetail, Rect, ShadingGroup, ShowKind, TextDetail, Unmatched,
+    CLIP_SLACK, Detail, FillHistory, FillRule, ImageDetail, Lookahead, MappedObject, Matrix,
+    ObjKind, PathDetail, Rect, ShadingGroup, ShowKind, TextDetail, Unmatched,
 };
 use crate::content::inline::{InlineOutcome, dict_int, handle_begin_image};
 use crate::content::parser::{Element, Number, Obj, StreamParser, dict_get, name_decode};
@@ -99,6 +99,8 @@ struct PathState {
     simple: bool,
     /// 点列非空之后见到的 `W`/`W*` 个数。
     clips_in_span: usize,
+    /// `span_start` 处的字节紧挨在一次退回后面（见 [`MappedObject::follows_lookahead`]）。
+    after_backoff: Option<Lookahead>,
 }
 
 /// PDFium 的剪切路径列表里和 `CheckClip` 有关的那一点信息（见 [`MappedObject::droppable_clip`]）。
@@ -209,6 +211,14 @@ struct Interp<'r> {
     run_start: Option<usize>,
     /// 上一个操作符之后的操作数个数（不受 16 项上限影响）。
     run_count: usize,
+    /// 主循环刚从 `m` 之后的快速路径退回来，之后还没有执行过操作符。
+    backed_off: Option<Lookahead>,
+    /// 这一串操作数开始时的 `backed_off`。
+    run_after_backoff: Option<Lookahead>,
+    /// 正在执行的操作符的字节（有操作数时从第一个操作数起）紧挨在快速路径的退回后面。
+    op_after_backoff: Option<Lookahead>,
+    /// 最近一个作罢的 `BI` 读到了哪里（见 [`Lookahead::InlineImage`]）。
+    inline_scan_end: usize,
     state: State,
     stack: Vec<Frame>,
     path: PathState,
@@ -231,6 +241,10 @@ pub(super) fn interpret(data: &[u8], resources: &dyn Resources) -> Outcome {
         params: VecDeque::with_capacity(PARAM_BUF),
         run_start: None,
         run_count: 0,
+        backed_off: None,
+        run_after_backoff: None,
+        op_after_backoff: None,
+        inline_scan_end: 0,
         state: State::default(),
         stack: Vec::new(),
         path: PathState::default(),
@@ -293,6 +307,12 @@ impl Interp<'_> {
                 Element::Keyword => {
                     let op = parser.word().to_vec();
                     self.operators += 1;
+                    self.op_after_backoff = if self.run_start.is_some() {
+                        self.run_after_backoff
+                    } else {
+                        self.backed_off
+                    };
+                    self.backed_off = None;
                     if let Err(blocked) = self.on_operator(&op, range, &mut parser) {
                         return Some(blocked);
                     }
@@ -321,6 +341,7 @@ impl Interp<'_> {
     fn push_param(&mut self, value: ParamValue, range: Range<usize>) {
         if self.run_start.is_none() {
             self.run_start = Some(range.start);
+            self.run_after_backoff = self.backed_off;
         }
         self.run_count += 1;
         if self.params.len() == PARAM_BUF {
@@ -684,6 +705,9 @@ impl Interp<'_> {
                 let resources = self.resources;
                 let outcome = handle_begin_image(parser, &|name| resources.colorspace(name))
                     .map_err(|e| Unmatched::InlineImageFilter(e.filter))?;
+                if let InlineOutcome::Aborted { until } = outcome {
+                    self.inline_scan_end = until;
+                }
                 if let InlineOutcome::Done { object: true, dict } = outcome {
                     let detail = Detail::Image(ImageDetail {
                         inline: true,
@@ -711,6 +735,7 @@ impl Interp<'_> {
     fn note_path_start(&mut self, operands: usize) {
         if self.path.span_start.is_none() && !self.path.points.is_empty() {
             self.path.span_start = Some(operands);
+            self.path.after_backoff = self.op_after_backoff;
             // 起点之前就挂着 `W` 的话，那个 `W` 不在这一段字节里。
             self.path.simple = self.path.clip.is_none();
             self.path.clips_in_span = 0;
@@ -861,6 +886,7 @@ impl Interp<'_> {
             };
             if !processed {
                 parser.set_pos(last_pos);
+                self.backed_off = Some(Lookahead::PathFastPath);
                 return;
             }
             self.operators += 1;
@@ -888,6 +914,7 @@ impl Interp<'_> {
         let mut points = std::mem::take(&mut self.path.points);
         let clip = self.path.clip.take();
         let span_start = self.path.span_start.take();
+        let after_backoff = std::mem::take(&mut self.path.after_backoff);
         let simple = self.path.simple && self.path.clips_in_span <= 1;
         self.path.simple = false;
         self.path.clips_in_span = 0;
@@ -935,8 +962,12 @@ impl Interp<'_> {
                 stroke,
                 fill,
             });
+            let follows_lookahead = match span_start {
+                Some(_) => after_backoff,
+                None => self.op_after_backoff,
+            };
             let span = span_start.unwrap_or(operands)..op.end;
-            self.push_object_with(ObjKind::Path, span, op, operands, detail);
+            self.push_object_with(ObjKind::Path, span, op, operands, follows_lookahead, detail);
         }
         if clip.is_some() {
             // 对象（如果有）用的是加这条剪切之前的状态；剪切路径是点列乘上此刻的矩阵。
@@ -1205,7 +1236,8 @@ impl Interp<'_> {
         detail: Detail,
     ) -> usize {
         let operands = span.start;
-        self.push_object_with(kind, span, op, operands, detail)
+        let follows_lookahead = self.op_after_backoff;
+        self.push_object_with(kind, span, op, operands, follows_lookahead, detail)
     }
 
     fn push_object_with(
@@ -1214,8 +1246,14 @@ impl Interp<'_> {
         span: Range<usize>,
         op: Range<usize>,
         op_operands: usize,
+        follows_lookahead: Option<Lookahead>,
         detail: Detail,
     ) -> usize {
+        let follows_lookahead = if span.start < self.inline_scan_end {
+            Some(Lookahead::InlineImage)
+        } else {
+            follows_lookahead
+        };
         // 这个对象所在的每一层 `q`：层里不再只有一个渐变。
         for frame in &mut self.stack {
             if let Some(shading) = frame.sole_shading.take()
@@ -1246,6 +1284,7 @@ impl Interp<'_> {
             fill_space: self.state.fill_space.clone(),
             stroke_space: self.state.stroke_space.clone(),
             params: self.state.params.clone(),
+            follows_lookahead,
             detail,
         });
         index

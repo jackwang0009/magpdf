@@ -10,6 +10,7 @@ members = [
   "engine/magpdf-cli",
   "engine/magpdf-ipc",
   "engine/magpdf-engine-proc",
+  "engine/magpdf-fuzz",
   "apps/desktop/src-tauri",
 ]
 

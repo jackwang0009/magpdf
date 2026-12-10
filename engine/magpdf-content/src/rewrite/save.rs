@@ -562,16 +562,25 @@ fn write_full(doc: &PdfDocument, keep: impl Fn(u32) -> bool) -> (Vec<u8>, usize,
     let mut out = b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n".to_vec();
     let mut offsets: BTreeMap<u32, (usize, u16)> = BTreeMap::new();
     let mut skipped = 0;
+    // trailer 直接指着的对象。
+    let named: BTreeSet<u32> = [&b"Root"[..], b"Info", b"Encrypt"]
+        .into_iter()
+        .filter_map(|key| doc.trailer_dict().get(key)?.as_ref())
+        .map(|(number, _)| number)
+        .collect();
     for (number, generation, location) in doc.live_entries() {
         let Some(object) = doc.object(number) else {
             continue;
         };
-        // 对象流和交叉引用流是容器：里面的对象各自照抄，容器本身不带。
+        // 对象流和交叉引用流是容器：里面的对象各自照抄，容器本身不带。trailer 直接指着的除外：坏文件
+        // 把 `/Root` 写成了容器，PDFium 照样打得开（根对象取流的字典，一页都没有），不带的话新文件
+        // 没有根对象，打不开。
         if let PdfObject::Stream(stream) = &object
             && matches!(
                 stream.dict.get(b"Type").and_then(PdfObject::as_name),
                 Some(b"ObjStm" | b"XRef")
             )
+            && !named.contains(&number)
         {
             continue;
         }
@@ -629,6 +638,23 @@ mod tests {
         PageUpdate {
             index,
             segments: segments.iter().map(|s| s.map(<[u8]>::to_vec)).collect(),
+        }
+    }
+
+    /// 模糊测试找到的（`tests/fuzz/pdf_save/`）：`/Root` 指着交叉引用流或对象流的坏文件，完整重写之后
+    /// 根对象要还在，照样打得开。
+    #[test]
+    fn full_rewrite_keeps_a_container_the_trailer_points_at() {
+        for container in [
+            "<< /Type /XRef /W [1 1 1] /Size 2 /Length 0 >>\nstream\n\nendstream",
+            "<< /Type /ObjStm /N 0 /First 0 /Length 0 >>\nstream\n\nendstream",
+        ] {
+            let doc = PdfDocument::load(build(&[(1, container)], "")).unwrap();
+            assert!(doc.root().is_some());
+            let full = PdfDocument::load(save_full_rewrite(&doc)).unwrap();
+            assert!(full.root().is_some(), "{container}");
+            let compacted = PdfDocument::load(save_reachable(&doc).bytes).unwrap();
+            assert!(compacted.root().is_some(), "{container}");
         }
     }
 

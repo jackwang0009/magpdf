@@ -24,7 +24,10 @@ pub struct InlineUnsupported {
 #[derive(Debug, Clone, PartialEq)]
 pub enum InlineOutcome {
     /// 字典里遇到了不是 `ID` 的关键字：PDFium 把位置退回 `BI` 之后，当作什么都没发生。
-    Aborted,
+    Aborted {
+        /// 读到哪里才作罢：那个关键字的末尾。
+        until: usize,
+    },
     /// 读完了：位置在 `EI` 之后（没找到 `EI` 时在数据末尾）。
     Done {
         /// 是否产生了图像对象（数据读得出来，而且找到了 `EI`）。
@@ -180,8 +183,9 @@ pub fn handle_begin_image(
     loop {
         let element = parser.next_element();
         if element == Element::Keyword && parser.word() != b"ID" {
+            let until = parser.pos();
             parser.set_pos(save);
-            return Ok(InlineOutcome::Aborted);
+            return Ok(InlineOutcome::Aborted { until });
         }
         if element != Element::Name {
             // `ID`、数字、字符串、数据末尾都到这里：字典结束，后面当作图像数据。
@@ -619,7 +623,7 @@ mod tests {
         assert_eq!(p.word(), b"BI");
         match handle_begin_image(&mut p, &no_resources).expect("不该遇到定不了界的过滤器")
         {
-            InlineOutcome::Aborted => (None, p.pos()),
+            InlineOutcome::Aborted { .. } => (None, p.pos()),
             InlineOutcome::Done { object, .. } => (Some(object), p.pos()),
         }
     }

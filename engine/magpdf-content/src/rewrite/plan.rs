@@ -26,7 +26,9 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use crate::map::{CLIP_SLACK, Detail, MappedObject, ObjKind, PageMap, Rect, ShowKind, TextDetail};
+use crate::map::{
+    CLIP_SLACK, Detail, Lookahead, MappedObject, ObjKind, PageMap, Rect, ShowKind, TextDetail,
+};
 use crate::pdf::writer::format_real;
 
 /// 一次修改。
@@ -145,6 +147,13 @@ pub fn plan_page(map: &PageMap, edits: &EditSet) -> Result<PageRewrite, RewriteE
         let Some(obj) = map.objects.get(*index) else {
             return Err(RewriteError::NoSuchObject(*index, map.objects.len()));
         };
+        if obj.follows_lookahead == Some(Lookahead::InlineImage) {
+            return Err(unsupported(
+                *index,
+                obj,
+                "在作罢的 `BI` 读过的范围里，在这里插东西或者去掉都会让 `BI` 读到别的内容",
+            ));
+        }
         match edit {
             EditTarget::Move { dx, dy, bounds } => {
                 check_dropped_clip(*index, obj, *dx, *dy, bounds.as_ref())?;
@@ -191,17 +200,31 @@ fn plan_recolor(
     Ok(())
 }
 
+/// 把对象的字节整段去掉。前面紧挨着一次往后多读又退回来的地方时不行：去掉之后那次往后读会接着
+/// 读到后面的内容（[`MappedObject::follows_lookahead`]）。
+fn remove_span(p: &mut Planner<'_>, index: usize, obj: &MappedObject) -> Result<(), RewriteError> {
+    if obj.follows_lookahead.is_some() {
+        return Err(unsupported(
+            index,
+            obj,
+            "前面的操作符往后多读过又退回来，整段去掉会让它接着读到后面的内容",
+        ));
+    }
+    p.replace(&obj.span, " ");
+    Ok(())
+}
+
 fn plan_delete(p: &mut Planner<'_>, index: usize, obj: &MappedObject) -> Result<(), RewriteError> {
     match &obj.detail {
         Detail::Path(path) => {
             if path.simple && path.clip.is_none() {
-                p.replace(&obj.span, " ");
+                remove_span(p, index, obj)?;
             } else {
                 // 留下路径构造（和挂着的 `W`），只是不画。
                 p.replace(&obj.op, " n ");
             }
         }
-        Detail::Image(_) | Detail::Shading(_) | Detail::Form => p.replace(&obj.span, " "),
+        Detail::Image(_) | Detail::Shading(_) | Detail::Form => remove_span(p, index, obj)?,
         Detail::Text(text) => {
             if !text.type3 && text.render_mode >= 4 {
                 return Err(unsupported(
@@ -214,7 +237,7 @@ fn plan_delete(p: &mut Planner<'_>, index: usize, obj: &MappedObject) -> Result<
                 hide_in_place(p, index, obj, text)?;
             } else {
                 match text.show {
-                    ShowKind::Show | ShowKind::ShowArray => p.replace(&obj.span, " "),
+                    ShowKind::Show | ShowKind::ShowArray => remove_span(p, index, obj)?,
                     ShowKind::NextLineShow => p.replace(&obj.span, " T* "),
                     ShowKind::NextLineShowSpaced => {
                         let [aw, ac, _] = text.operands.as_slice() else {
@@ -730,6 +753,37 @@ mod tests {
             kinds_after(b"0 0 10 10 re W f /Im0 Do", 0, EditTarget::Delete),
             [ObjKind::Image]
         );
+    }
+
+    /// 模糊测试找到的（`tests/fuzz/content_rewrite/`）：对象前面紧挨着一次往后多读又退回来的地方时，
+    /// 整段去掉会让那次往后读接着读到后面的内容，多出对象来。
+    #[test]
+    fn delete_refuses_to_join_a_lookahead() {
+        // `m` 之后的快速路径在 `280 [` 停下；`95 l` 回到主循环，操作数只有 1 个，被忽略，路径只有一个点。
+        // 去掉 TJ 之后快速路径一直读到 `95 l`，不查操作数个数，路径变成两个点，多出一个对象。
+        let fast_path = b"BT /F1 9 Tf 20 95 m 280 [(a) -5 (b)] TJ 95 l S ET";
+        assert_eq!(single(fast_path).objects.len(), 1);
+        assert!(refused(fast_path, 0, EditTarget::Delete).contains("往后多读"));
+        // 第一个 `BI` 的字典读到第二个 `BI` 作罢；去掉第二个图像之后，第一个 `BI` 的字典连上了后面的。
+        let inline = b"BI /W 4 BI /W 1 /H 1 /BPC 8 /CS /G ID x EI /H 1 /CS /G /BPC 8 ID y EI";
+        assert_eq!(single(inline).objects.len(), 1);
+        assert!(refused(inline, 0, EditTarget::Delete).contains("作罢的 `BI`"));
+        // `BI` 的字典把 `2$` 当成值读了过去，主循环却把它当成操作符：图像的字节仍在 `BI` 读过的范围里。
+        let scanned = b"BI /W 2$ /H /Im0 Do ID x EI";
+        assert_eq!(single(scanned).objects.len(), 1);
+        assert!(refused(scanned, 0, EditTarget::Delete).contains("作罢的 `BI`"));
+        // `BI` 遇到数字、字符串就把后面当成图像数据，往前插 `r g b rg` 之类也不行：怎么改都拒绝。
+        assert!(refused(inline, 0, MOVE).contains("作罢的 `BI`"));
+        // 快速路径只认数字和路径操作符，往前插的东西挡得住它：移动照样写得出来，对象不多不少。
+        let image = b"20 95 m 280 /Im0 Do 95 l S";
+        assert!(refused(image, 0, EditTarget::Delete).contains("往后多读"));
+        assert_eq!(kinds_after(image, 0, MOVE), [ObjKind::Image]);
+        // 规整的内容不受影响：路径画完、图像之间都隔着操作符。
+        assert_eq!(
+            rewrite(b"0 0 m 10 10 l S /Im0 Do", 1, EditTarget::Delete),
+            "0 0 m 10 10 l S"
+        );
+        assert_eq!(rewrite(b"0 0 m 10 10 l S", 0, EditTarget::Delete), "");
     }
 
     #[test]
