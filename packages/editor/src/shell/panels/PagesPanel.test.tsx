@@ -59,6 +59,7 @@ interface FakeHost extends EditorHost {
   readonly moved: unknown[][];
   readonly inserted: unknown[][];
   readonly insertedFiles: unknown[][];
+  readonly extracted: unknown[][];
 }
 
 function fakeHost(editable = true): FakeHost {
@@ -69,6 +70,7 @@ function fakeHost(editable = true): FakeHost {
   const moved: unknown[][] = [];
   const inserted: unknown[][] = [];
   const insertedFiles: unknown[][] = [];
+  const extracted: unknown[][] = [];
   return {
     thumbnails,
     recognized,
@@ -77,6 +79,7 @@ function fakeHost(editable = true): FakeHost {
     moved,
     inserted,
     insertedFiles,
+    extracted,
     openDocument: () => Promise.resolve(),
     tileProvider: () => undefined,
     documentEditor: () => (editable ? ({} as DocumentEditor) : undefined),
@@ -138,6 +141,10 @@ function fakeHost(editable = true): FakeHost {
         (index) => (index < at ? index : index + 1),
         (id) => id,
       );
+      return Promise.resolve(true);
+    },
+    extractPages: (...args) => {
+      extracted.push(args);
       return Promise.resolve(true);
     },
     // 用户在对话框里选了一份两页的文件
@@ -447,6 +454,22 @@ describe('PagesPanel', () => {
     expect(doc().currentPage).toBe(2);
   });
 
+  it('右键「提取页面…」把选中的几页交给宿主，页面和选中都不变', async () => {
+    const host = fakeHost();
+    await render(host);
+    click(rows()[3]!);
+    click(rows()[1]!, { ctrlKey: true });
+    openMenuOn(3);
+    act(() => {
+      menuItem(format(t.pages.extractPages, { n: 2 })).dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+    });
+    expect(host.extracted).toEqual([[ID, [1, 3]]]);
+    expect(rows()).toHaveLength(4);
+    expect(doc().pageSelection).toEqual([1, 3]);
+  });
+
   it('拖动缩略图挪页：放在一页的上半边是它上面，下半边是它下面；放回原处什么也不做', async () => {
     // 每页高度不一样，好认出是哪一页
     const snapshot = doc().snapshot;
@@ -514,6 +537,7 @@ describe('PagesPanel', () => {
       t.pages.insertAfter,
       t.pages.insertFile,
       t.pages.deletePage,
+      t.pages.extractPage,
       t.pages.recognize,
     ]) {
       expect(menuItem(label).disabled).toBe(true);

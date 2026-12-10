@@ -819,6 +819,26 @@ async fn handle_request(
             };
             apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
         }
+        method::PAGE_EXTRACT => {
+            let p: messages::PageExtractParams = decode(params)?;
+            if p.page_ids.is_empty() {
+                return Err(ErrorCode::InvalidArgument.error_with("pageIds 不能是空的"));
+            }
+            let bytes = engine
+                .engine
+                .extract_pages(p.doc_id, p.page_ids, p.path.clone())
+                .await
+                .map_err(map_engine_error)?;
+            let title = std::path::Path::new(&p.path)
+                .file_name()
+                .map_or_else(|| p.path.clone(), |n| n.to_string_lossy().into_owned());
+            let result = messages::PageExtractResult {
+                path: p.path,
+                title,
+                bytes,
+            };
+            Ok(Some(frame::response_ok(id, &result)))
+        }
         method::PAGE_MOVE => {
             let p: messages::PageMoveParams = decode(params)?;
             if p.page_ids.is_empty() {

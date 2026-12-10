@@ -1177,6 +1177,17 @@ impl<'lib> Session<'lib> {
         self.reorder_pages(format!("插入 {} 页", chosen.len()), after)
     }
 
+    /// 把这几页（PDFium 的页序号，按给的先后）另存成一份新的 PDF（《接口协议》6.2 `page.extract`），返回它的字节。
+    /// 不是修改：文档、撤销记录都不变。页面是现在的样子（改过的内容流随改随生成），连同继承来的属性一起复制。
+    /// 页要都在文档里（调用方查过）。
+    pub fn extract_pages(&self, pages: &[usize]) -> Result<Vec<u8>> {
+        let out = Document::create(self.lib)?;
+        for &page in pages {
+            out.import_page(&self.doc, page)?;
+        }
+        Ok(out.save_to_vec(SaveFlags::NO_INCREMENTAL)?)
+    }
+
     /// 删掉这几页（《接口协议》6.2 `page.delete`）：页面从页序里拿掉，还留在 PDFium 的文档里，撤销时放回原处
     ///（见 `order`）。不能删掉全部页面。页要都在文档里（调用方查过）；`doc.changed` 不列哪几页变了，
     /// 只说页面变了（`pages_changed`）。
@@ -2447,6 +2458,34 @@ mod tests {
                 session.undo().unwrap();
             }
             assert_eq!(session.pages(), &[0]);
+        });
+    }
+
+    /// 提取页面：按给的先后存成新文件，页面是改过之后的样子；文档和撤销记录不变。
+    #[test]
+    fn pages_are_extracted_as_they_are_now() {
+        with_session(|session| {
+            // 一开始有一页，上面一个方块
+            session.add_blank_page(300.0, 150.0).unwrap();
+            let rect = session.objects(0).unwrap()[0].clone();
+            session
+                .transform(&[rect.id], Matrix::translation(5.0, 0.0))
+                .unwrap();
+            let version = session.version();
+            let bytes = session.extract_pages(&[1, 0]).unwrap();
+            assert_eq!(session.version(), version);
+            assert_eq!(session.history().entries.len(), 1);
+
+            let lib = session.lib;
+            let doc = pdfium_sys::Document::load_bytes(lib, bytes, None).unwrap();
+            let mut extracted = Session::from_document(lib, doc);
+            assert_eq!(extracted.page_count(), 2);
+            assert_eq!(extracted.document().page_size(0).unwrap(), (300.0, 150.0));
+            let moved = extracted.objects(1).unwrap()[0].clone();
+            assert!(
+                (moved.bounds.unwrap().left - (rect.bounds.unwrap().left + 5.0)).abs() < 0.01,
+                "方块挪过之后的位置"
+            );
         });
     }
 

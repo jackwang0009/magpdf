@@ -26,6 +26,7 @@ export const METHOD = {
   PAGE_DELETE: 'page.delete',
   PAGE_INSERT: 'page.insert',
   PAGE_MOVE: 'page.move',
+  PAGE_EXTRACT: 'page.extract',
   HISTORY_UNDO: 'history.undo',
   HISTORY_REDO: 'history.redo',
   HISTORY_LIST: 'history.list',

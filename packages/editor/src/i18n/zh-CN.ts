@@ -427,6 +427,8 @@ export const zhCN = {
     insertBefore: '在前面插入空白页',
     insertAfter: '在后面插入空白页',
     insertFile: '从文件插入页面…',
+    extractPage: '提取页面…',
+    extractPages: '提取页面（{n} 页）…',
     recognize: '重新识别文字',
     recognizeSome: '重新识别文字（{n} 页）',
   },
@@ -518,6 +520,8 @@ export const zhCN = {
     editFailed: '修改没有成功：{reason}',
     saved: '已保存“{name}”',
     saveFailed: '无法保存“{name}”：{reason}',
+    extracted: '已把 {n} 页提取到“{name}”',
+    extractFailed: '提取页面失败：{reason}',
     signedNoSave:
       '本文档已签名。为了不让签名失效，修改只能追加在文件末尾，这份文档做不到（例如加了密），所以没有保存。',
     engineRestored: '引擎出了问题，已经自动重新启动，文档也重新载入了。撤销记录已清空。',

@@ -10,6 +10,7 @@
     "allow-open-document-dialog",
     "allow-save-document-as",
     "allow-insert-pages-dialog",
+    "allow-extract-pages-dialog",
     "allow-template-list",
     "allow-store-template",
     "allow-create-document",

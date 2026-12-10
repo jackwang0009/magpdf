@@ -38,6 +38,7 @@ import type {
   OcrPageParams,
   OcrPageResult,
   PageDeleteParams,
+  PageExtractResult,
   PageInfo,
   PageInsertParams,
   PageMoveParams,
@@ -128,6 +129,14 @@ export interface EngineSessionOptions {
     baseVersion: number,
     at: number,
   ) => Promise<EditResult | null>;
+  /**
+   * 提取页面：主进程弹对话框，让引擎把这几页（`pageId`，按给的先后）存成用户选的新文件（`page.extract`）；用户
+   * 取消时返回 null。路径由主进程经手。不给就没有提取。
+   */
+  readonly extractPages?: (
+    docId: number,
+    pageIds: readonly number[],
+  ) => Promise<PageExtractResult | null>;
   /** 订阅“用户要关掉程序”（主进程拦下了关窗）。返回取消订阅的函数。不给就没有关窗前的询问。 */
   readonly exitRequests?: (listener: () => void) => () => void;
   /** 问过之后让主进程真的关掉程序。 */
@@ -239,6 +248,8 @@ export class EngineSession implements EditorHost {
   readonly exit?: () => void;
   /** 从文件插入页面（见 {@link EditorHost.insertPagesFromFile}）。主进程弹不了对话框时没有。 */
   readonly insertPagesFromFile?: (documentId: string, at: number) => Promise<boolean>;
+  /** 提取页面（见 {@link EditorHost.extractPages}）。主进程弹不了对话框时没有。 */
+  readonly extractPages?: (documentId: string, pages: readonly number[]) => Promise<boolean>;
 
   constructor(options: EngineSessionOptions) {
     this.options = options;
@@ -254,7 +265,10 @@ export class EngineSession implements EditorHost {
           this.storeAsTemplate(documentId, (docId) => storeTemplate(docId, name, category)),
       };
     }
-    const { insertPagesFromFile } = options;
+    const { insertPagesFromFile, extractPages } = options;
+    if (extractPages) {
+      this.extractPages = (documentId, pages) => this.extract(documentId, pages, extractPages);
+    }
     if (insertPagesFromFile) {
       this.insertPagesFromFile = (documentId, at) =>
         this.insertFromFile(documentId, at, insertPagesFromFile);
@@ -662,6 +676,43 @@ export class EngineSession implements EditorHost {
             this.documents.get(document.id) === document && document.pagesVersion >= result.version;
         } finally {
           done(inserted);
+        }
+      });
+    });
+  }
+
+  /**
+   * 提取页面：排在这份文档的修改命令后面（存的是改完的样子），主进程弹对话框、让引擎存成新文件。成功了状态栏
+   * 说一声，失败弹提示；用户取消、失败时得到 false。
+   */
+  private extract(
+    documentId: string,
+    pages: readonly number[],
+    save: NonNullable<EngineSessionOptions['extractPages']>,
+  ): Promise<boolean> {
+    const document = this.documents.get(documentId);
+    const chosen = pages.flatMap((index) => document?.pages[index] ?? []);
+    if (!document || chosen.length === 0) return Promise.resolve(false);
+    return new Promise((done) => {
+      let extracted = false;
+      this.enqueue(document, [], async () => {
+        try {
+          const docId = document.docId;
+          if (docId === null) return;
+          const result = await save(
+            docId,
+            chosen.map((page) => page.pageId),
+          );
+          if (!result) return;
+          extracted = true;
+          this.store
+            .getState()
+            .setStatusMessage(format(t.host.extracted, { n: chosen.length, name: result.title }));
+        } catch (error) {
+          if (isEngineRestarted(error)) return;
+          this.notify('error', format(t.host.extractFailed, { reason: describeError(error) }));
+        } finally {
+          done(extracted);
         }
       });
     });

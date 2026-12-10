@@ -2589,6 +2589,80 @@ async fn pages_are_inserted_from_another_file() {
     assert_eq!(undone["pages"].as_array().unwrap().len(), 3);
 }
 
+/// 提取页面（`page.extract`）：按给的先后存成新文件，版本号不变；不能存到正开着的文档上；页不存在报 3005。
+#[tokio::test]
+async fn pages_are_extracted_to_a_new_file() {
+    let dir = std::env::temp_dir().join(format!("magpdf-extract-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("rotate.pdf");
+    std::fs::copy(sample("struct-page-rotate.pdf"), &source).unwrap();
+    let source = source.to_string_lossy().into_owned();
+    let target = dir.join("extracted.pdf").to_string_lossy().into_owned();
+
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let opened = engine
+        .call(method::DOC_OPEN, json!({ "path": source }))
+        .await;
+    let doc_id = opened["docId"].as_u64().unwrap();
+    let result = engine
+        .call(
+            method::PAGE_EXTRACT,
+            json!({ "docId": doc_id, "pageIds": [2, 0], "path": target }),
+        )
+        .await;
+    assert_eq!(result["title"], "extracted.pdf");
+    assert_eq!(
+        result["bytes"].as_u64(),
+        Some(std::fs::metadata(&target).unwrap().len())
+    );
+    for (params, what) in [
+        (
+            json!({ "docId": doc_id, "pageIds": [0], "path": source }),
+            "正开着的文档",
+        ),
+        (
+            json!({ "docId": doc_id, "pageIds": [7], "path": target }),
+            "没有的页",
+        ),
+        (
+            json!({ "docId": doc_id, "pageIds": [], "path": target }),
+            "空的",
+        ),
+    ] {
+        let refused = engine.call_err(method::PAGE_EXTRACT, params).await;
+        assert_eq!(refused["code"], ErrorCode::InvalidArgument.code(), "{what}");
+    }
+
+    let extracted = engine
+        .call(method::DOC_OPEN, json!({ "path": target }))
+        .await;
+    assert_eq!(extracted["pageCount"], 2);
+    let extracted_id = extracted["docId"].as_u64().unwrap();
+    let pages = engine
+        .call(
+            method::DOC_SNAPSHOT,
+            json!({ "docId": extracted_id, "pageIds": [0, 1] }),
+        )
+        .await;
+    let rotations: Vec<_> = pages["pages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["rotate"].clone())
+        .collect();
+    assert_eq!(
+        rotations,
+        vec![json!(270), json!(90)],
+        "按给的先后：原来的第 3 页、第 1 页"
+    );
+    let snapshot = engine
+        .call(method::DOC_SNAPSHOT, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(snapshot["version"], 0, "提取不是修改");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 挪页（`page.move`）：`doc.changed` 带着新的先后，页面编号不变；位置没变不推送；挪不到页数之外；撤销回原来的先后。
 #[tokio::test]
 async fn pages_are_moved_and_moved_back() {

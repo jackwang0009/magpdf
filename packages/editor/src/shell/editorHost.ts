@@ -79,6 +79,11 @@ export interface EditorHost {
    * 返回的 Promise 在页面列表里有了这些页时得到 true；用户取消、失败时得到 false，不会拒绝。
    */
   insertPagesFromFile?(documentId: string, at: number): Promise<boolean>;
+  /**
+   * 提取页面：主进程弹对话框，把这几页（按给的先后）存成一份新的 PDF（`page.extract`）。不是修改。成功了状态栏
+   * 说一声；返回的 Promise 得到有没有存成，不会拒绝。
+   */
+  extractPages?(documentId: string, pages: readonly number[]): Promise<boolean>;
   /** 用户要关掉整个程序（点了窗口的关闭按钮、Alt+F4）。外壳问过要不要保存再调 {@link exit}。返回取消订阅的函数。 */
   onExitRequest?(listener: () => void): () => void;
   /** 关掉程序（外壳已经问过要不要保存）。 */

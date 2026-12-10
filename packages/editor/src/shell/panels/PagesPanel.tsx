@@ -63,7 +63,7 @@ export function selectedPages(doc: DocumentState): readonly number[] {
  * 页面面板（《交互设计》5.4）：每页一张缩略图，虚拟列表只画眼前的几行。点一页翻到那一页；
  * Ctrl 点加选、减选，Shift 点选一段；上下键换页，Shift 加上下键选一段，Ctrl+A 全选。
  * 拖动缩略图调整页面的先后（Alt 加上下键把选中的页往上、往下挪一页）。右键可以在前面、后面插入空白页，或者从别的
- * 文件插入页面（插在后面）。
+ * 文件插入页面（插在后面）；选中的页可以提取成新文件。
  * 缩略图上标扫描页和只能叠加内容的页（方案 8.6）。右键菜单：旋转（顺、逆时针 90°，180°）、删除页面（Delete 键也行，
  * 不能删掉全部页面）、重新识别文字。
  */
@@ -91,6 +91,8 @@ export function PagesPanel() {
   const canMove = editable && Boolean(host?.movePages);
   const canInsert = editable && Boolean(host?.insertBlankPage);
   const canInsertFile = editable && Boolean(host?.insertPagesFromFile);
+  // 提取不是修改，只能叠加内容的页也能提取
+  const canExtract = editable && Boolean(host?.extractPages);
   /** 拖着的几页（页序号，从小到大）；没在拖时为 null */
   const [dragging, setDragging] = useState<readonly number[] | null>(null);
   /** 放下去的缝：0 是第一页上面，`count` 是最后一页下面 */
@@ -477,6 +479,15 @@ export function PagesPanel() {
             onSelect={() => remove(shownMenu.pages)}
           />
           <div className="mg-menu-sep" role="separator" />
+          <ContextMenuItem
+            label={
+              shownMenu.pages.length > 1
+                ? format(t.pages.extractPages, { n: shownMenu.pages.length })
+                : t.pages.extractPage
+            }
+            disabled={!canExtract}
+            onSelect={() => void host?.extractPages?.(shownMenu.documentId, shownMenu.pages)}
+          />
           <ContextMenuItem
             icon="scan"
             label={

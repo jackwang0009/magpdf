@@ -230,6 +230,7 @@ names! {
         PAGE_DELETE = "page.delete";
         PAGE_INSERT = "page.insert";
         PAGE_MOVE = "page.move";
+        PAGE_EXTRACT = "page.extract";
         HISTORY_UNDO = "history.undo";
         HISTORY_REDO = "history.redo";
         HISTORY_LIST = "history.list";
@@ -1123,6 +1124,30 @@ pub struct PageDeleteParams {
     pub doc_id: u32,
     pub base_version: u32,
     pub page_ids: Vec<u32>,
+}
+
+/// `page.extract` 的参数（《接口协议》6.2）：把这几页按给的先后另存成新文件 `path`（写同目录临时文件再替换）。
+/// 不是修改，版本号不变。路径只有主进程能给（和另存为一样）；不能存到正开着的文档上。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PageExtractParams {
+    pub doc_id: u32,
+    pub page_ids: Vec<u32>,
+    pub path: String,
+}
+
+/// `page.extract` 的返回值。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PageExtractResult {
+    /// 存到了哪里。
+    pub path: String,
+    /// 文件名，给用户看。
+    pub title: String,
+    /// 写出的字节数。
+    pub bytes: u64,
 }
 
 /// `page.move` 的参数（《接口协议》6.2）。挪过去之后这几页按原来的先后挨着，第一页在第 `to` 页

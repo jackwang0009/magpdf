@@ -1144,6 +1144,26 @@ describe('EngineSession：删除页面', () => {
     expect(snapshot().pages).toHaveLength(5);
   });
 
+  it('提取：等前面的修改做完，把页面编号按给的先后交给主进程；存好了状态栏说一声，失败弹提示', async () => {
+    const saved: unknown[][] = [];
+    let fail = false;
+    const { session, store, notices } = await attached({
+      extractPages: async (docId, pageIds) => {
+        saved.push([docId, pageIds]);
+        if (fail) throw { code: ERROR_CODE.E_WRITE_FAILED, message: '磁盘满了' };
+        return { path: 'C:\\out\\提单-提取.pdf', title: '提单-提取.pdf', bytes: 100 };
+      },
+    });
+    expect(await session.extractPages!('engine-1', [3, 1])).toBe(true);
+    expect(saved).toEqual([[1, [23, 21]]]);
+    expect(store.getState().statusMessage?.text).toBe(
+      format(t.host.extracted, { n: 2, name: '提单-提取.pdf' }),
+    );
+    fail = true;
+    expect(await session.extractPages!('engine-1', [0])).toBe(false);
+    expect(notices.at(-1)?.message).toBe(format(t.host.extractFailed, { reason: '磁盘满了' }));
+  });
+
   it('doc.changed 没带页面列表时自己问一遍', async () => {
     const { engine, session, snapshot } = await attached();
     const whole = () =>

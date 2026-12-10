@@ -8,6 +8,8 @@
 //!   `doc.save` 只能存回打开的文件，带了路径就拒绝。
 //! - 命令 `insert_pages_dialog`：主进程弹“插入页面”对话框，让引擎把用户选的文件里的页插进来。界面经
 //!   `engine_request` 发的 `page.insert` 只能插空白页，带了文件就拒绝。
+//! - 命令 `extract_pages_dialog`：主进程弹“提取页面”对话框，让引擎把选中的页存成用户选的新文件。`page.extract`
+//!   总带着路径，界面不能直接调。
 //! - 命令 `acknowledge_close_request`、`confirm_exit`：用户要关窗时主进程先不关，发 Tauri 事件
 //!   [`CLOSE_REQUESTED_EVENT`] 让界面问要不要保存，界面同意了才关（[`on_window_event`]）。
 //! - 命令 `open_documents`：主进程知道的、已经开着的文档（启动时命令行给的，或者界面重新加载之前打开的）。
@@ -29,7 +31,7 @@ use anyhow::{Context, Result};
 use magpdf_ipc::host::{EngineLaunch, HostError, HostEvent, Supervisor};
 use magpdf_ipc::messages::{
     DocCreateBlankParams, DocExportTemplateParams, DocInfo, DocSaveResult, DocSaved, EngineFailed,
-    EngineRestored, ErrorCode, RpcError, TemplatePreview, event, method,
+    EngineRestored, ErrorCode, PageExtractResult, RpcError, TemplatePreview, event, method,
 };
 use magpdf_ipc::shm::ShmError;
 use serde_json::{Value, json};
@@ -158,6 +160,7 @@ fn forwardable(name: &str) -> bool {
         || name == method::DOC_OPEN
         || name == method::DOC_CREATE_BLANK
         || name == method::DOC_EXPORT_TEMPLATE
+        || name == method::PAGE_EXTRACT
         || name == method::TILE_FETCH)
 }
 
@@ -375,6 +378,59 @@ async fn insert_pages_dialog(
             .request(method::PAGE_INSERT, params)
             .await?,
     ))
+}
+
+/// 弹“提取页面”对话框（系统对话框自己会问要不要覆盖），用户选好了就让引擎把这几页（`pageId`，按给的先后）存到
+/// 那里；取消返回 `null`。默认文件名是“原名-提取.pdf”，没写扩展名时补上 `.pdf`。不能存进模板库，也不能存到正开着
+/// 的文档上。
+#[tauri::command]
+async fn extract_pages_dialog(
+    window: WebviewWindow,
+    shell: State<'_, Shell>,
+    doc_id: u32,
+    page_ids: Vec<u32>,
+) -> Result<Option<PageExtractResult>, RpcError> {
+    let docs = shell.docs();
+    let current = docs.iter().find(|doc| doc.doc_id == doc_id);
+    let mut dialog = rfd::AsyncFileDialog::new()
+        .set_title("提取页面")
+        .add_filter("PDF 文档", &["pdf"])
+        .set_parent(&window);
+    if let Some(current) = current {
+        let stem = Path::new(&current.title).file_stem().map_or_else(
+            || current.title.clone(),
+            |s| s.to_string_lossy().into_owned(),
+        );
+        dialog = dialog.set_file_name(format!("{stem}-提取.pdf"));
+        if current.draft != Some(true)
+            && let Some(dir) = Path::new(&current.path).parent()
+        {
+            dialog = dialog.set_directory(dir);
+        }
+    }
+    let Some(file) = dialog.save_file().await else {
+        return Ok(None);
+    };
+    let mut path = file.path().to_path_buf();
+    if path.extension().is_none() {
+        path.set_extension("pdf");
+    }
+    if shell.templates.protects(&path) {
+        return Err(ErrorCode::InvalidArgument.error_with("请在模板库和草稿目录之外保存"));
+    }
+    if docs.iter().any(|doc| Path::new(&doc.path) == path) {
+        return Err(ErrorCode::InvalidArgument.error_with("这份文件正开着，请换一个文件名"));
+    }
+    let value = shell
+        .supervisor
+        .request(
+            method::PAGE_EXTRACT,
+            json!({ "docId": doc_id, "pageIds": page_ids, "path": path.to_string_lossy() }),
+        )
+        .await?;
+    let extracted: PageExtractResult = serde_json::from_value(value)
+        .map_err(|e| ErrorCode::Internal.error_with(format!("page.extract 的返回值看不懂：{e}")))?;
+    Ok(Some(extracted))
 }
 
 /// 用户要关窗（点了关闭按钮、Alt+F4、文件 > 退出）：先不关，交给界面问要不要保存没保存的修改
@@ -813,6 +869,7 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
             open_document_dialog,
             save_document_as,
             insert_pages_dialog,
+            extract_pages_dialog,
             template_list,
             store_template,
             create_document,
@@ -916,6 +973,10 @@ mod tests {
                            "source": { "file": { "path": "C:\\x.pdf" } } });
         let error = check_params("page.insert", &file).expect_err("界面不能指定文件");
         assert_eq!(error.code, ErrorCode::InvalidArgument.code());
+        assert!(
+            !forwardable("page.extract"),
+            "提取总带着路径，走主进程的对话框"
+        );
     }
 
     #[test]

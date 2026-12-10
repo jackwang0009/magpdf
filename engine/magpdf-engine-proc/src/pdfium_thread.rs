@@ -408,6 +408,13 @@ pub enum Job {
         mode: Option<SaveMode>,
         reply: Reply<SaveOutcome>,
     },
+    /// 把这几页另存成新文件，回写出的字节数。
+    ExtractPages {
+        doc_id: u32,
+        page_ids: Vec<u32>,
+        path: String,
+        reply: Reply<u64>,
+    },
     Shutdown,
 }
 
@@ -741,6 +748,22 @@ impl EngineHandle {
         .await
     }
 
+    /// 把这几页（按给的先后）另存成新文件 `path`（见 `Session::extract_pages`），返回写出的字节数。
+    pub async fn extract_pages(
+        &self,
+        doc_id: u32,
+        page_ids: Vec<u32>,
+        path: String,
+    ) -> std::result::Result<u64, EngineError> {
+        self.ask(|reply| Job::ExtractPages {
+            doc_id,
+            page_ids,
+            path,
+            reply,
+        })
+        .await
+    }
+
     pub async fn create_blank(
         &self,
         path: String,
@@ -1039,6 +1062,14 @@ impl PdfiumState {
                 reply,
             } => {
                 let _ = reply.send(self.save(doc_id, path, mode));
+            }
+            Job::ExtractPages {
+                doc_id,
+                page_ids,
+                path,
+                reply,
+            } => {
+                let _ = reply.send(self.extract_pages(doc_id, &page_ids, &path));
             }
             Job::Style { doc_id, id, reply } => {
                 let _ = reply.send(self.find_mut(doc_id).and_then(|d| Ok(d.session.style(id)?)));
@@ -1720,6 +1751,30 @@ impl OpenDoc {
     /// 有没有没保存的修改（撤销回保存时的那一版也算没有）。
     fn unsaved(&self) -> bool {
         self.saved_version != Some(self.session.version())
+    }
+}
+
+impl PdfiumState {
+    /// 提取页面：存到别的文件，不能是正开着的文档（会把它的文件换掉，引擎这边却不知道）。
+    fn extract_pages(
+        &mut self,
+        doc_id: u32,
+        page_ids: &[u32],
+        path: &str,
+    ) -> std::result::Result<u64, EngineError> {
+        let target = std::path::Path::new(path);
+        if self
+            .docs
+            .iter()
+            .any(|d| std::path::Path::new(&d.path) == target)
+        {
+            return Err(EngineError::InvalidArgument("不能存到正开着的文档上"));
+        }
+        let d = self.find_mut(doc_id)?;
+        let pages = live_pages(&d.session, doc_id, page_ids)?;
+        let bytes = d.session.extract_pages(&pages)?;
+        write_replacing(target, &bytes).map_err(SaveError::Io)?;
+        Ok(bytes.len() as u64)
     }
 }
 
