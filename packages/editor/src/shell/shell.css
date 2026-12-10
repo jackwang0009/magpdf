@@ -1635,11 +1635,71 @@ button.mg-history-step:not(:disabled):hover {
 .mg-ocr-error {
   color: var(--mg-danger);
 }
-.mg-ocr-write-on-save {
+.mg-preferences-dialog {
+  width: 560px;
+}
+.mg-preferences-body {
+  display: flex;
+  min-height: 220px;
+}
+.mg-preferences-tabs {
+  display: flex;
+  flex-direction: column;
+  width: 110px;
+  padding: 6px 0;
+  border-right: 1px solid var(--mg-separator);
+}
+.mg-preferences-tabs button {
+  height: var(--mg-row-height);
+  padding: 0 12px;
+  border: none;
+  background: transparent;
+  color: var(--mg-text);
+  font: inherit;
+  text-align: left;
+}
+.mg-preferences-tabs button[aria-selected='true'] {
+  background: var(--mg-cell-background);
+  color: var(--mg-accent);
+}
+.mg-preferences-page {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+}
+.mg-preferences-row,
+.mg-preferences-check {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
+}
+.mg-preferences-row > span:first-child {
+  width: 110px;
+}
+.mg-preferences-row input,
+.mg-preferences-row select {
+  box-sizing: border-box;
+  width: 110px;
+  height: var(--mg-row-height);
+  padding: 0 6px;
+  border: 1px solid var(--mg-line);
+  border-radius: 3px;
+  background: var(--mg-cell-background);
+  color: var(--mg-text);
+  font: inherit;
+}
+.mg-preferences-unit,
+.mg-preferences-hint {
+  color: var(--mg-text-muted);
   font-size: var(--mg-font-size-small);
+}
+.mg-preferences-hint {
+  margin: 0;
+}
+.mg-preferences-problem {
+  color: var(--mg-danger);
 }
 .mg-ocr-stale {
   color: var(--mg-search-highlight);

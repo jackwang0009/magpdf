@@ -161,6 +161,11 @@ async fn a_killed_engine_is_replaced_and_documents_come_back() {
         )
         .await
         .unwrap();
+    // 设置要跟到新引擎上
+    supervisor
+        .configure(json!({ "historyLimit": 1 }))
+        .await
+        .unwrap();
     let old_pid = supervisor.engine_pid().unwrap();
 
     let killed = Command::new("taskkill")
@@ -195,6 +200,27 @@ async fn a_killed_engine_is_replaced_and_documents_come_back() {
         .await
         .unwrap();
     assert_eq!(snapshot["pages"].as_array().unwrap().len(), 1);
+
+    // 重启前设的撤销步数上限在新引擎里照样有效：放两个文本组件，只记得最后一步
+    let mut version = snapshot["version"].as_u64().unwrap();
+    for content in ["A", "B"] {
+        let placed = supervisor
+            .request(
+                method::COMP_PLACE,
+                json!({
+                    "docId": restored[0].doc_id, "baseVersion": version, "pageId": 0, "type": "text",
+                    "params": { "content": content, "size": 12 }, "at": [40, 40],
+                }),
+            )
+            .await
+            .unwrap();
+        version = placed["version"].as_u64().unwrap();
+    }
+    let history = supervisor
+        .request(method::HISTORY_LIST, json!({ "docId": restored[0].doc_id }))
+        .await
+        .unwrap();
+    assert_eq!(history["entries"].as_array().unwrap().len(), 1, "{history}");
 
     supervisor.shutdown().await;
     let _ = std::fs::remove_file(recovery);

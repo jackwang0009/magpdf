@@ -11,6 +11,7 @@ mod app;
 mod console;
 mod host;
 mod leftover;
+mod settings;
 mod shared_tiles;
 mod stamp_library;
 mod template_library;

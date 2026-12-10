@@ -84,3 +84,5 @@ export type { EngineSessionOptions } from './engine/engineSession';
 export { EditorShell } from './shell/EditorShell';
 export type { EditorShellProps } from './shell/EditorShell';
 export type { EditorHost, HostNotice, RecoverableDocument, RecoveryHost } from './shell/editorHost';
+export { DEFAULT_SETTINGS } from './settings';
+export type { AppSettings, SettingsHost } from './settings';

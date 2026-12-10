@@ -17,6 +17,7 @@ export type CommandId =
   | 'edit.redo'
   | 'edit.selectAll'
   | 'edit.deselect'
+  | 'edit.preferences'
   | 'edit.delete'
   | 'edit.nudgeLeft'
   | 'edit.nudgeRight'
@@ -92,6 +93,7 @@ export const defaultShortcuts: readonly Shortcut[] = [
   { combo: 'Ctrl+Shift+S', command: 'file.saveAs' },
   { combo: 'Ctrl+P', command: 'file.print' },
   { combo: 'Ctrl+W', command: 'file.close' },
+  { combo: 'Ctrl+K', command: 'edit.preferences' },
   { combo: 'Tab', command: 'window.togglePanels' },
 ];
 

@@ -211,6 +211,7 @@ names! {
         SESSION_HELLO = "session.hello";
         SESSION_PING = "session.ping";
         SESSION_SHUTDOWN = "session.shutdown";
+        SESSION_CONFIGURE = "session.configure";
         DOC_OPEN = "doc.open";
         DOC_CREATE_BLANK = "doc.createBlank";
         DOC_EXPORT_TEMPLATE = "doc.exportTemplate";
@@ -298,6 +299,20 @@ pub struct HelloParams {
     /// 恢复文件路径；为空表示本次会话不做崩溃恢复。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_file: Option<String>,
+}
+
+/// `session.configure`：主进程把偏好设置里和引擎有关的几项告诉引擎（《文件私有数据格式规范》9.6 的
+/// `editor.historyLimit`、`editor.recoveryIntervalSec`）。没给的不变；引擎重启后主进程再发一次。应答 `true`。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ConfigureParams {
+    /// 每份文档最多记几步撤销（1–1000）。已经超出的最早几步丢掉。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_limit: Option<u32>,
+    /// 有没保存的修改时，每隔多少秒写一份自动备份（10–86400）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_interval_sec: Option<u32>,
 }
 
 /// `session.hello` 的返回值。`protocol` 是引擎认识的协议版本，主进程据此判断兼容性。

@@ -10,6 +10,8 @@
     "allow-open-document-dialog",
     "allow-choose-save-path",
     "allow-save-to-chosen-path",
+    "allow-settings-get",
+    "allow-settings-set",
     "allow-insert-pages-dialog",
     "allow-extract-pages-dialog",
     "allow-template-list",

@@ -3,6 +3,7 @@ import type { TileProvider } from '../canvas/tileProvider';
 import type { DocumentEditor } from '../document/documentEditor';
 import type { OcrLanguage } from '../document/ocr';
 import type { ImageKind } from '../document/types';
+import type { SettingsHost } from '../settings';
 
 /**
  * 外壳向“宿主”要的东西：真实文档怎么打开、它们的瓦片找谁要、修改交给谁。
@@ -102,6 +103,8 @@ export interface EditorHost {
   readonly recovery?: RecoveryHost;
   /** 桌面主进程维护的本机印章、签名库。 */
   readonly stampLibrary?: StampLibrary;
+  /** 偏好设置存在哪里（桌面应用里是主进程的 settings.json）。不给的话外壳退回本地存储 */
+  readonly settings?: SettingsHost;
   /** 本机模板库和真实 PDF 草稿。 */
   readonly templates?: TemplateHost;
 }

@@ -232,8 +232,8 @@ impl Engine {
 }
 
 /// 自动备份（方案 9.3）写在恢复文件旁边，文件名以恢复文件的名字开头（`session-<PID>-…pdf`），
-/// 主进程退出、用户答复了恢复对话框时按恢复文件里记的路径删掉。间隔默认 2 分钟，
-/// 环境变量 `MAGPDF_RECOVERY_INTERVAL_MS` 可以改（测试用）。
+/// 主进程退出、用户答复了恢复对话框时按恢复文件里记的路径删掉。间隔默认 2 分钟，`session.configure` 按偏好
+/// 设置改；环境变量 `MAGPDF_RECOVERY_INTERVAL_MS` 可以改（测试用，设了之后 `session.configure` 不再改间隔）。
 fn snapshot_config(recovery_path: &Path) -> SnapshotConfig {
     const DEFAULT_INTERVAL: Duration = Duration::from_secs(120);
     let interval = std::env::var("MAGPDF_RECOVERY_INTERVAL_MS")
@@ -559,6 +559,29 @@ async fn handle_request(
                 result.capabilities.clear();
             }
             Ok(Some(frame::response_ok(id, &result)))
+        }
+        method::SESSION_CONFIGURE => {
+            let p: messages::ConfigureParams = decode(params)?;
+            if p.history_limit.is_some_and(|n| !(1..=1000).contains(&n)) {
+                return Err(ErrorCode::InvalidArgument.error_with("historyLimit 要在 1–1000 之间"));
+            }
+            if p.recovery_interval_sec
+                .is_some_and(|s| !(10..=86_400).contains(&s))
+            {
+                return Err(
+                    ErrorCode::InvalidArgument.error_with("recoveryIntervalSec 要在 10–86400 之间")
+                );
+            }
+            // 测试用环境变量 MAGPDF_RECOVERY_INTERVAL_MS 改过间隔时以它为准（见 snapshot_config）
+            let interval = p
+                .recovery_interval_sec
+                .filter(|_| std::env::var_os("MAGPDF_RECOVERY_INTERVAL_MS").is_none())
+                .map(|s| Duration::from_secs(u64::from(s)));
+            engine
+                .engine
+                .configure(p.history_limit.map(|n| n as usize), interval)
+                .map_err(map_engine_error)?;
+            Ok(Some(frame::response_ok(id, &true)))
         }
         method::SESSION_PING => {
             let p: PingParams = decode(params)?;

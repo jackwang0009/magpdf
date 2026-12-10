@@ -424,6 +424,11 @@ pub enum Job {
         path: String,
         reply: Reply<u64>,
     },
+    /// 改设置（`session.configure`）：撤销步数上限（开着的文档和以后打开的）、自动备份的间隔。没给的不变。
+    Configure {
+        history_limit: Option<usize>,
+        snapshot_interval: Option<Duration>,
+    },
     Shutdown,
 }
 
@@ -484,6 +489,7 @@ impl EngineHandle {
                     kinds: VecDeque::new(),
                     thumbnails: VecDeque::new(),
                     snapshots,
+                    history_limit: None,
                 };
                 // 专用线程里同步取任务；通信线程不依赖这条线程的响应速度来处理心跳。
                 loop {
@@ -529,6 +535,18 @@ impl EngineHandle {
             .context("启动 PDFium 线程失败")?;
         ready_rx.recv().context("PDFium 线程没有启动")??;
         Ok((Self { tx }, notices_rx))
+    }
+
+    /// 改设置（见 [`Job::Configure`]）。线程按顺序处理，之后的命令都按新设置来。
+    pub fn configure(
+        &self,
+        history_limit: Option<usize>,
+        snapshot_interval: Option<Duration>,
+    ) -> std::result::Result<(), EngineError> {
+        self.send(Job::Configure {
+            history_limit,
+            snapshot_interval,
+        })
     }
 
     fn send(&self, job: Job) -> std::result::Result<(), EngineError> {
@@ -883,6 +901,8 @@ struct PdfiumState {
     thumbnails: VecDeque<PendingThumbnail>,
     /// 自动备份；`None` 时不做。
     snapshots: Option<SnapshotConfig>,
+    /// 撤销步数上限（`session.configure`）；`None` 时用编辑会话的默认值。
+    history_limit: Option<usize>,
 }
 
 /// 排着队的 `ocr.pageKinds`：`kinds` 是已经判断完的前几页。
@@ -1119,6 +1139,20 @@ impl PdfiumState {
                 }
                 let _ = reply.send(outcome);
             }
+            Job::Configure {
+                history_limit,
+                snapshot_interval,
+            } => {
+                if let Some(limit) = history_limit {
+                    self.history_limit = Some(limit);
+                    for doc in &mut self.docs {
+                        doc.session.set_history_limit(limit);
+                    }
+                }
+                if let (Some(interval), Some(config)) = (snapshot_interval, &mut self.snapshots) {
+                    config.interval = interval;
+                }
+            }
             Job::Shutdown => {}
         }
     }
@@ -1265,6 +1299,9 @@ impl PdfiumState {
         self.next_doc_id += 1;
         let title = title_of(&path);
         let mut session = Session::from_document(self.lib, doc);
+        if let Some(limit) = self.history_limit {
+            session.set_history_limit(limit);
+        }
         session.remember_password(password);
         let from_snapshot = snapshot.is_some();
         let entry = OpenDoc {

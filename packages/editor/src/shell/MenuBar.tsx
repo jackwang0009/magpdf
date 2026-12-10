@@ -113,7 +113,7 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
         { id: 'selectAll', label: t.menuItems.selectAll, command: 'edit.selectAll' },
         { id: 'deselect', label: t.menuItems.deselect, command: 'edit.deselect' },
         { id: 'sep3', label: '', separator: true },
-        { id: 'preferences', label: t.menuItems.preferences, disabled: true },
+        { id: 'preferences', label: t.menuItems.preferences, command: 'edit.preferences' },
       ],
     },
     {

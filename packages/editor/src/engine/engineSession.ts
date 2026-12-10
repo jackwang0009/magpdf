@@ -91,6 +91,7 @@ import type {
   TemplateEntry,
   TemplateHost,
 } from '../shell/editorHost';
+import type { SettingsHost } from '../settings';
 import type { EditorStore } from '../store/editorStore';
 import { EngineTileProvider } from './engineTileProvider';
 import { engineIds, objectId, pageOfObject } from './objectIds';
@@ -101,6 +102,8 @@ export interface EngineSessionOptions {
   readonly transport: EngineTransport;
   readonly store: EditorStore;
   readonly stampLibrary?: StampLibrary;
+  /** 偏好设置（主进程的 settings.json），原样交给外壳 */
+  readonly settings?: SettingsHost;
   readonly listTemplates?: TemplateHost['list'];
   readonly createDocument?: (templateId: string | null) => Promise<DocInfo>;
   readonly storeTemplate?: (
@@ -252,6 +255,7 @@ export class EngineSession implements EditorHost {
 
   readonly recovery?: RecoveryHost;
   readonly stampLibrary?: StampLibrary;
+  readonly settings?: SettingsHost;
   readonly templates?: TemplateHost;
   readonly onExitRequest?: (listener: () => void) => () => void;
   readonly exit?: () => void;
@@ -265,6 +269,7 @@ export class EngineSession implements EditorHost {
     this.transport = options.transport;
     this.store = options.store;
     if (options.stampLibrary) this.stampLibrary = options.stampLibrary;
+    if (options.settings) this.settings = options.settings;
     const { listTemplates, createDocument, storeTemplate } = options;
     if (listTemplates && createDocument && storeTemplate) {
       this.templates = {
@@ -399,7 +404,7 @@ export class EngineSession implements EditorHost {
   }
 
   /**
-   * 保存时自动写入文字层（方案 6.2 第 5 步，设置 `ocrWriteOnSave`）：后台认出的扫描页里，识别完了、识别出了字、
+   * 保存时自动写入文字层（方案 6.2 第 5 步，偏好设置 `ocrWriteOnSave`）：后台认出的扫描页里，识别完了、识别出了字、
    * 识别之后没改过的，还没有按这次的结果写过文字层的，一起写成一步修改（`ocr.applyLayers`，可以撤销）。
    * 手动识别的普通页面和本来就有文字层的页不写（要写的话点「写入文字层」）。在保存的那个排队任务里调，
    * 前面的修改都已经有了结果。返回写了几页；写不成提示原因，照样保存。
@@ -407,7 +412,7 @@ export class EngineSession implements EditorHost {
   private async writeOcrLayersOnSave(document: EngineDocument): Promise<number> {
     const state = this.store.getState();
     const doc = state.documents[document.id];
-    if (!state.ocrWriteOnSave || !doc) return 0;
+    if (!state.settings.ocrWriteOnSave || !doc) return 0;
     const pending = (doc.ocrAuto?.scanPages ?? []).flatMap((index) => {
       const page = document.pages[index];
       const result = doc.ocr?.[index];

@@ -186,6 +186,32 @@ export const zhCN = {
     /** 正在放置时状态栏的提示 */
     placing: '点页面放置{name}，Esc 取消',
   },
+  /** 偏好设置（《交互设计》6.8） */
+  preferences: {
+    title: '偏好设置',
+    tabs: { edit: '编辑', ocr: '识别' },
+    historyLimit: '历史记录步数',
+    steps: '步',
+    recoveryInterval: '恢复文件间隔',
+    seconds: '{n} 秒',
+    minutes: '{n} 分钟',
+    nudge: '方向键微移',
+    editHint:
+      '恢复文件：有没保存的修改时，每隔这么久备份一次，程序意外退出后可以找回。按住 Shift 微移 10 倍。',
+    autoStart: '打开扫描件时自动识别',
+    writeOnSave: '保存时写入文字层',
+    writeOnSaveHint:
+      '保存时把扫描页识别出的文字作为看不见的文字层写进文件，用其他软件打开也能搜索、复制。',
+    cacheHint: '识别结果只存在本机，最多 1 GB，90 天没用过的自动删除。',
+    ok: '确定',
+    cancel: '取消',
+    invalid: {
+      historyLimit: '历史记录步数要是 {min} 到 {max} 之间的整数',
+      recoveryIntervalSec: '恢复文件间隔要在 {min} 到 {max} 秒之间',
+      nudgeMm: '微移步长要在 {min} 到 {max} mm 之间',
+    },
+    saveFailed: '设置没能保存：{reason}',
+  },
   templates: {
     newTitle: '新建 PDF',
     blank: '空白 A4',
@@ -241,9 +267,6 @@ export const zhCN = {
     layerHint: '把识别出的文字作为看不见的文字层写进这一页，保存后生效，可以撤销。',
     layerPresent: '这一页已经有识别文字层，更新会用现在的识别结果换掉它。',
     layerWritten: '第 {n} 页已写入文字层，保存后生效',
-    writeOnSave: '保存时写入文字层',
-    writeOnSaveHint:
-      '保存时把扫描页识别出的文字作为看不见的文字层写进文件，用其他软件打开也能搜索、复制。',
     layerFailedOnSave: '保存时没能写入识别文字层：{reason}。文档照样保存了。',
     layerName: '识别文字层',
     autoRunning: '正在后台识别扫描页：{done}/{total} 页',

@@ -189,21 +189,6 @@ describe('识别面板', () => {
     expect(() => button(without, t.ocr.clearCache)).toThrow();
   });
 
-  it('“保存时写入文字层”的勾选框改的是所有文档共用的设置；宿主不能写文字层时没有', () => {
-    const view = render({ ...host([]), applyOcrLayer: () => Promise.resolve() });
-    const box = view.querySelector<HTMLInputElement>('.mg-ocr-write-on-save input')!;
-    expect(view.querySelector('.mg-ocr-write-on-save')?.textContent).toBe(t.ocr.writeOnSave);
-    expect(box.checked).toBe(true);
-    act(() => box.click());
-    expect(editorStore.getState().ocrWriteOnSave).toBe(false);
-    expect(box.checked).toBe(false);
-    act(() => box.click());
-    expect(editorStore.getState().ocrWriteOnSave).toBe(true);
-    act(() => root?.unmount());
-    container?.remove();
-    expect(render(host([])).querySelector('.mg-ocr-write-on-save')).toBeNull();
-  });
-
   it('改过的页提示结果可能过时；识别失败显示原因', () => {
     act(() =>
       editorStore.getState().setOcrPage(ID, 0, {

@@ -1318,6 +1318,79 @@ async fn objects_are_reordered_over_the_pipe() {
     assert_eq!(ids(&engine.objects(doc_id).await), before);
 }
 
+/// 改设置（`session.configure`）：撤销步数上限马上作用到开着的文档，以后打开的也按它；超出范围的拒绝。
+#[tokio::test]
+async fn the_history_limit_is_configured_over_the_pipe() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let doc_id = engine.open("color-devicergb.pdf").await;
+    let target = engine
+        .objects(doc_id)
+        .await
+        .iter()
+        .find(|o| o["kind"] == "path" && o["pickable"] == true)
+        .and_then(|o| o["id"].as_u64())
+        .expect("样本里有方块");
+    for version in 0..3 {
+        engine
+            .edit(
+                method::EDIT_TRANSFORM,
+                json!({ "docId": doc_id, "baseVersion": version, "ids": [target], "matrix": [1, 0, 0, 1, 5, 0] }),
+            )
+            .await;
+    }
+    let steps = |list: Value| list["entries"].as_array().unwrap().len();
+    let list = engine
+        .call(method::HISTORY_LIST, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(steps(list), 3);
+
+    let ok = engine
+        .call(
+            method::SESSION_CONFIGURE,
+            json!({ "historyLimit": 2, "recoveryIntervalSec": 60 }),
+        )
+        .await;
+    assert_eq!(ok, true);
+    let list = engine
+        .call(method::HISTORY_LIST, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(steps(list), 2, "最早的一步丢掉了");
+
+    let other = engine.open("color-devicergb.pdf").await;
+    let square = engine
+        .objects(other)
+        .await
+        .iter()
+        .find(|o| o["kind"] == "path" && o["pickable"] == true)
+        .and_then(|o| o["id"].as_u64())
+        .expect("样本里有方块");
+    for version in 0..3 {
+        engine
+            .edit(
+                method::EDIT_TRANSFORM,
+                json!({ "docId": other, "baseVersion": version, "ids": [square], "matrix": [1, 0, 0, 1, 5, 0] }),
+            )
+            .await;
+    }
+    let list = engine
+        .call(method::HISTORY_LIST, json!({ "docId": other }))
+        .await;
+    assert_eq!(steps(list), 2, "以后打开的也按新上限");
+
+    for params in [
+        json!({ "historyLimit": 0 }),
+        json!({ "recoveryIntervalSec": 5 }),
+    ] {
+        let refused = engine.call_err(method::SESSION_CONFIGURE, params).await;
+        assert_eq!(
+            refused["code"],
+            ErrorCode::InvalidArgument.code(),
+            "{refused}"
+        );
+    }
+}
+
 /// 历史记录（《接口协议》6.8 `history.list`、`history.jump`）：列出每一步，一次跳几步，越界报错。
 #[tokio::test]
 async fn history_is_listed_and_jumped_over_the_pipe() {

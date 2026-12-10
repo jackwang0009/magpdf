@@ -12,6 +12,8 @@ fn main() {
             "open_document_dialog",
             "choose_save_path",
             "save_to_chosen_path",
+            "settings_get",
+            "settings_set",
             "insert_pages_dialog",
             "extract_pages_dialog",
             "template_list",

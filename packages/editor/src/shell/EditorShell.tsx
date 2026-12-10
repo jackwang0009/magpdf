@@ -47,7 +47,8 @@ import { NewPdfDialog, StoreTemplateDialog } from './TemplateDialogs';
 import { Toolbar, ToolbarSwatches } from './Toolbar';
 import { Workbench } from './Workbench';
 import { builtinCounts, documentPreset } from './presets';
-import { persistSettings } from './settings';
+import { PreferencesDialog } from './PreferencesDialog';
+import { loadSettings, localSettingsHost } from './settings';
 import { RIGHT_GROUP, captureWorkspace } from './workbenchState';
 
 export interface EditorShellProps {
@@ -100,7 +101,17 @@ export function EditorShell({
     result: null,
     running: false,
   });
-  useEffect(() => (persist ? persistSettings(store, persist) : undefined), [store, persist]);
+  // 偏好设置：桌面应用里找主进程（settings.json），没有宿主时存在本地存储
+  const settingsHost = useMemo(
+    () => host?.settings ?? (persist ? localSettingsHost(persist) : null),
+    [host, persist],
+  );
+  useEffect(
+    () => (settingsHost ? loadSettings(store, settingsHost, persist) : undefined),
+    [store, settingsHost, persist],
+  );
+  const [preferencesOpen, setPreferencesOpen] = useState(false);
+  const settings = useStoreValue(store, (s) => s.settings);
   /** 等着给用户看的提示，一次显示一条 */
   const [notices, setNotices] = useState<readonly HostNotice[]>([]);
   useEffect(() => {
@@ -406,6 +417,9 @@ export function EditorShell({
         case 'file.close':
           closeActiveDocument();
           return true;
+        case 'edit.preferences':
+          if (settingsHost) setPreferencesOpen(true);
+          return true;
         case 'file.exit':
           if (host?.exit) void requestClose(store.getState().documentOrder, true);
           return true;
@@ -536,7 +550,16 @@ export function EditorShell({
       openPanel,
       toggleRulers: () => store.getState().toggleRulers(),
     };
-  }, [store, activeController, persist, workspaceId, benchmark.running, host, requestClose]);
+  }, [
+    store,
+    activeController,
+    persist,
+    workspaceId,
+    benchmark.running,
+    host,
+    requestClose,
+    settingsHost,
+  ]);
 
   // 全局键盘：工具快捷键、视图命令、Space 临时抓手
   useEffect(() => {
@@ -651,6 +674,15 @@ export function EditorShell({
                 store.getState().setStatusMessage(format(t.templates.saved, { name: entry.name }));
                 setTemplateDialog(null);
               }}
+            />
+          ) : null}
+          {settingsHost && preferencesOpen ? (
+            <PreferencesDialog
+              settings={settings}
+              host={settingsHost}
+              onSaved={(next) => store.getState().setSettings(next)}
+              onClose={() => setPreferencesOpen(false)}
+              {...(host?.clearOcrCache ? { clearOcrCache: () => host.clearOcrCache!() } : {})}
             />
           ) : null}
           <BenchmarkDialog

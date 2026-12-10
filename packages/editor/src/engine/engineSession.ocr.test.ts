@@ -12,6 +12,7 @@ import type {
 } from '@magpdf/protocol';
 import { describe, expect, it } from 'vitest';
 import { format, t } from '../i18n';
+import { DEFAULT_SETTINGS } from '../settings';
 import { createEditorStore } from '../store/editorStore';
 import { EngineSession } from './engineSession';
 import type { EngineSessionOptions } from './engineSession';
@@ -323,6 +324,37 @@ describe('EngineSession：识别文字', () => {
     expect(Object.values(ocr()).every((state) => state.status === 'done')).toBe(true);
   });
 
+  it('偏好设置关了“打开扫描件时自动识别”：认出扫描页，但后台识别一开始就是暂停的', async () => {
+    const engine = new FakeEngine();
+    const store = createEditorStore();
+    store.getState().setSettings({ ...DEFAULT_SETTINGS, ocrAutoStart: false });
+    const info = engine.open('扫描件.pdf', [
+      {
+        pageId: 20,
+        width: 300,
+        height: 400,
+        rotate: 0,
+        cropBox: [0, 0, 300, 400],
+        objects: [],
+        kind: 'scan',
+      },
+    ]);
+    const session = new EngineSession({
+      transport: engine.transport,
+      store,
+      pickDocument: () => Promise.resolve(null),
+      listDocuments: () => Promise.resolve([info]),
+    });
+    await session.attach();
+    for (let i = 0; i < 3; i++) await flush();
+    expect(store.getState().documents['engine-1']!.ocrAuto).toEqual({
+      scanPages: [0],
+      checked: true,
+      paused: true,
+    });
+    expect(engine.transport.sent(METHOD.OCR_PAGE)).toEqual([]);
+  });
+
   it('暂停：正在识别的这一页识别完就停；继续接着识别下一页', async () => {
     const held = heldAnswers();
     const { engine, store, ocr } = await attached(held.answer, undefined, ['scan', 'scan']);
@@ -503,7 +535,7 @@ describe('EngineSession：保存时写入文字层', () => {
 
   it('关掉“保存时写入文字层”就不写', async () => {
     const { store, session, written } = await scanned();
-    store.getState().setOcrWriteOnSave(false);
+    store.getState().setSettings({ ...DEFAULT_SETTINGS, ocrWriteOnSave: false });
     expect(await session.saveDocument('engine-1', false)).toBe(true);
     expect(written()).toEqual([]);
     expect(store.getState().statusMessage?.text).toBe(format(t.host.saved, { name: '扫描件.pdf' }));

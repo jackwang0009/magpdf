@@ -13,6 +13,8 @@
 //!   总带着路径，界面不能直接调。
 //! - 命令 `acknowledge_close_request`、`confirm_exit`：用户要关窗时主进程先不关，发 Tauri 事件
 //!   [`CLOSE_REQUESTED_EVENT`] 让界面问要不要保存，界面同意了才关（[`on_window_event`]）。
+//! - 命令 `settings_get`、`settings_set`：偏好设置（`%APPDATA%\MagPDF\settings.json`，[`crate::settings`]）。
+//!   改了撤销步数、恢复文件间隔时主进程用 `session.configure` 告诉引擎；启动时也发一次。
 //! - 命令 `open_documents`：主进程知道的、已经开着的文档（启动时命令行给的，或者界面重新加载之前打开的）。
 //! - 命令 `recoverable_documents`、`recover_documents`：上次没有正常退出时开着的文档，界面问过用户之后重新打开
 //!   （[`crate::leftover`]）。
@@ -45,6 +47,7 @@ use tauri::{
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::leftover::{self, Leftover, RecoverableDocument};
+use crate::settings::{Settings, SettingsError, SettingsFile, SettingsPatch};
 use crate::shared_tiles::{self, FillError, SharedTile, SharedTiles};
 use crate::stamp_library::{self, StampLibrary};
 use crate::template_library::{self, TemplateEntry, TemplateLibrary};
@@ -81,6 +84,7 @@ struct Shell {
     close_acknowledged: AtomicBool,
     /// 另存为时用户选好的地方（docId → 路径），存的时候取走（[`choose_save_path`]）。
     chosen_paths: Mutex<HashMap<u32, PathBuf>>,
+    settings: SettingsFile,
 }
 
 impl Shell {
@@ -364,6 +368,28 @@ async fn save_to_chosen_path(
         .await?;
     serde_json::from_value(value)
         .map_err(|e| ErrorCode::Internal.error_with(format!("doc.save 的返回值看不懂：{e}")))
+}
+
+/// 现在的偏好设置。
+#[tauri::command]
+fn settings_get(shell: State<'_, Shell>) -> Settings {
+    shell.settings.get()
+}
+
+/// 改几项偏好设置，写进 settings.json，返回改完的设置。撤销步数、恢复文件间隔变了时告诉引擎。
+#[tauri::command]
+async fn settings_set(shell: State<'_, Shell>, patch: SettingsPatch) -> Result<Settings, RpcError> {
+    let settings = shell.settings.set(&patch).map_err(|error| match error {
+        SettingsError::Invalid(message) => ErrorCode::InvalidArgument.error_with(message),
+        SettingsError::Io(_) => ErrorCode::WriteFailed.error_with(error.to_string()),
+    })?;
+    if patch.touches_engine() {
+        shell
+            .supervisor
+            .configure(shell.settings.engine_config())
+            .await?;
+    }
+    Ok(settings)
 }
 
 /// 弹“插入页面”对话框，用户选了 PDF 就让引擎把它的全部页插在文档的第 `at` 页，返回 `page.insert` 的应答
@@ -866,8 +892,16 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
             return Err(error).context("引擎没有启动");
         }
     };
+    // 偏好设置里和引擎有关的几项：监督者记下来，引擎重启后也按它
+    let settings = SettingsFile::load(&dirs.roaming);
+    if let Err(error) =
+        tauri::async_runtime::block_on(supervisor.configure(settings.engine_config()))
+    {
+        tracing::warn!("引擎没有接受偏好设置：{error}");
+    }
     let shell = Shell {
         supervisor,
+        settings,
         docs: Mutex::new(Vec::new()),
         origins: page_origins(&context),
         recovery,
@@ -895,6 +929,8 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
             open_document_dialog,
             choose_save_path,
             save_to_chosen_path,
+            settings_get,
+            settings_set,
             insert_pages_dialog,
             extract_pages_dialog,
             template_list,

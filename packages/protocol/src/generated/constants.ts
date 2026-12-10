@@ -8,6 +8,7 @@ export const METHOD = {
   SESSION_HELLO: 'session.hello',
   SESSION_PING: 'session.ping',
   SESSION_SHUTDOWN: 'session.shutdown',
+  SESSION_CONFIGURE: 'session.configure',
   DOC_OPEN: 'doc.open',
   DOC_CREATE_BLANK: 'doc.createBlank',
   DOC_EXPORT_TEMPLATE: 'doc.exportTemplate',

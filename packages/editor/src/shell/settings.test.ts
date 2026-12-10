@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest';
+import { mmToPt } from '../geometry';
+import { DEFAULT_SETTINGS, sanitizeSettings } from '../settings';
+import type { AppSettings, SettingsHost } from '../settings';
 import { createEditorStore } from '../store/editorStore';
-import { WRITE_ON_SAVE_KEY, persistSettings } from './settings';
+import {
+  LEGACY_WRITE_ON_SAVE_KEY,
+  SETTINGS_KEY,
+  loadSettings,
+  localSettingsHost,
+} from './settings';
 
 function memory(initial: Record<string, string> = {}) {
   const items = new Map(Object.entries(initial));
@@ -12,24 +20,55 @@ function memory(initial: Record<string, string> = {}) {
   };
 }
 
-describe('设置存在本地', () => {
-  it('读回上次的“保存时写入文字层”，改了就存；取消之后不再存', () => {
-    const store = createEditorStore();
-    const storage = memory({ [WRITE_ON_SAVE_KEY]: 'false' });
-    const stop = persistSettings(store, storage);
-    expect(store.getState().ocrWriteOnSave).toBe(false);
-    store.getState().setOcrWriteOnSave(true);
-    expect(storage.items.get(WRITE_ON_SAVE_KEY)).toBe('true');
-    stop();
-    store.getState().setOcrWriteOnSave(false);
-    expect(storage.items.get(WRITE_ON_SAVE_KEY)).toBe('true');
+async function flush(): Promise<void> {
+  for (let i = 0; i < 4; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+describe('偏好设置', () => {
+  it('本地存储：没存过是默认值；改几项存成 JSON；不合法的拒绝', async () => {
+    const storage = memory();
+    const host = localSettingsHost(storage);
+    expect(await host.get()).toEqual(DEFAULT_SETTINGS);
+    const next = await host.set({ historyLimit: 20, ocrAutoStart: false });
+    expect(next).toEqual({ ...DEFAULT_SETTINGS, historyLimit: 20, ocrAutoStart: false });
+    expect(JSON.parse(storage.items.get(SETTINGS_KEY)!)).toEqual(next);
+    expect(await localSettingsHost(storage).get()).toEqual(next);
+    await expect(host.set({ historyLimit: 0 })).rejects.toThrow();
+    await expect(host.set({ historyLimit: 2.5 })).rejects.toThrow();
+    await expect(host.set({ nudgeMm: Number.NaN })).rejects.toThrow();
+    expect(await host.get()).toEqual(next);
   });
 
-  it('没存过或者存的看不懂：用默认的（开）', () => {
-    for (const initial of [{}, { [WRITE_ON_SAVE_KEY]: '是' }]) {
-      const store = createEditorStore();
-      persistSettings(store, memory(initial))();
-      expect(store.getState().ocrWriteOnSave).toBe(true);
-    }
+  it('看不懂的值按默认值', () => {
+    expect(sanitizeSettings('x')).toEqual(DEFAULT_SETTINGS);
+    expect(
+      sanitizeSettings({ historyLimit: 9999, nudgeMm: 0.5, ocrWriteOnSave: 'no', extra: 1 }),
+    ).toEqual({ ...DEFAULT_SETTINGS, nudgeMm: 0.5 });
+  });
+
+  it('启动时读进 store，微移步长换成 pt 进工具选项；旧的“保存时写入文字层”搬进设置后删掉', async () => {
+    const store = createEditorStore();
+    const saved: AppSettings = { ...DEFAULT_SETTINGS, nudgeMm: 0.5 };
+    const patches: Partial<AppSettings>[] = [];
+    const host: SettingsHost = {
+      get: () => Promise.resolve(saved),
+      set: (patch) => {
+        patches.push(patch);
+        return Promise.resolve({ ...saved, ...patch });
+      },
+    };
+    const storage = memory({ [LEGACY_WRITE_ON_SAVE_KEY]: 'false' });
+    loadSettings(store, host, storage);
+    await flush();
+    expect(patches).toEqual([{ ocrWriteOnSave: false }]);
+    expect(store.getState().settings).toEqual({ ...saved, ocrWriteOnSave: false });
+    expect(store.getState().toolOptions.nudgeStep).toBeCloseTo(mmToPt(0.5), 9);
+    expect(storage.items.has(LEGACY_WRITE_ON_SAVE_KEY)).toBe(false);
+
+    // 卸载之后到的结果不写进 store
+    const other = createEditorStore();
+    loadSettings(other, host, null)();
+    await flush();
+    expect(other.getState().settings).toEqual(DEFAULT_SETTINGS);
   });
 });

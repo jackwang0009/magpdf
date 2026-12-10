@@ -122,6 +122,8 @@ struct Shared {
     next_id: AtomicU64,
     shutting_down: AtomicBool,
     shutdown: Notify,
+    /// 最近一次 `session.configure` 的参数（几次的合在一起）。引擎重启后在 `session.hello` 之后再发一次。
+    config: Mutex<serde_json::Map<String, Value>>,
 }
 
 impl Shared {
@@ -254,6 +256,7 @@ impl Supervisor {
             next_id: AtomicU64::new(1),
             shutting_down: AtomicBool::new(false),
             shutdown: Notify::new(),
+            config: Mutex::new(serde_json::Map::new()),
         });
         let (events, events_rx) = mpsc::unbounded_channel();
         let (running, restored) = start_engine(&launch, &shared, &events).await?;
@@ -264,6 +267,25 @@ impl Supervisor {
     /// 发一条请求，等它的响应。引擎正在重启、或者在处理过程中没了，返回 `E_ENGINE_RESTARTED`。
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         self.shared.request(method, params).await
+    }
+
+    /// 改引擎的设置（`session.configure`，参数是 [`crate::messages::ConfigureParams`]）。记下来，引擎重启后
+    /// 再发一次；引擎正在重启时只记下，返回 `Ok`。
+    pub async fn configure(&self, params: Value) -> Result<(), RpcError> {
+        let Value::Object(params) = params else {
+            return Err(ErrorCode::InvalidArgument.error_with("session.configure 的参数要是对象"));
+        };
+        if let Ok(mut config) = self.shared.config.lock() {
+            config.extend(params.clone());
+        }
+        match self
+            .shared
+            .request(method::SESSION_CONFIGURE, Value::Object(params))
+            .await
+        {
+            Err(e) if e.code == ErrorCode::EngineRestarted.code() => Ok(()),
+            other => other.map(|_| ()),
+        }
     }
 
     /// 从共享内存读出一块瓦片的 BGRA 像素。代数对不上（槽位已被复用，或者引擎已经换了一个）时
@@ -466,7 +488,18 @@ async fn start_engine(
         Err(_) => Err(HostError::Hello(ErrorCode::EngineRestarted.error())),
     };
     let hello = match result {
-        Ok(hello) if hello.protocol == PROTOCOL_VERSION => hello,
+        Ok(hello) if hello.protocol == PROTOCOL_VERSION => {
+            // 用户改过的设置：重启出来的引擎（和它按恢复文件重新打开的文档）也按它
+            let config = shared.config.lock().map(|c| c.clone()).unwrap_or_default();
+            if !config.is_empty()
+                && let Err(e) = shared
+                    .request(method::SESSION_CONFIGURE, Value::Object(config))
+                    .await
+            {
+                tracing::warn!("新引擎没有接受设置：{e}");
+            }
+            hello
+        }
         Ok(hello) => {
             clear_live(shared);
             return Err(HostError::Protocol {

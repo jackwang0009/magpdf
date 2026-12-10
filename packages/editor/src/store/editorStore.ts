@@ -8,9 +8,11 @@ import type { OcrAutoState, OcrHighlight, OcrLanguage, OcrPageState } from '../d
 import type { DocumentSnapshot, ImageKind, PageObject, PageSnapshot } from '../document/types';
 import { arrangeZOrder } from '../document/zOrder';
 import type { ZOrderTarget } from '../document/zOrder';
-import { translateRect } from '../geometry';
+import { mmToPt, translateRect } from '../geometry';
 import type { Point, Rect } from '../geometry';
 import { format, t } from '../i18n';
+import { DEFAULT_SETTINGS } from '../settings';
+import type { AppSettings } from '../settings';
 import { NUDGE_STEP_PT } from '../tools/selectTool';
 import type { ToolOptions } from '../tools/machine';
 import type { ToolId } from '../tools/tools';
@@ -94,8 +96,8 @@ export interface EditorState {
   readonly statusMessage: { readonly text: string; readonly at: number } | null;
   /** 识别面板选的识别语言，所有文档共用 */
   readonly ocrLanguage: OcrLanguage;
-  /** 保存时自动写入文字层（方案 6.2 第 5 步；《文件私有数据格式规范》9.6 的 `ocr.writeOnSave`），默认开 */
-  readonly ocrWriteOnSave: boolean;
+  /** 偏好设置（《交互设计》6.8）。微移步长同时进 `toolOptions.nudgeStep` */
+  readonly settings: AppSettings;
   /** 每要一次“把光标放进识别面板的查找框”（Ctrl+F）加 1，面板看到它变了就聚焦查找框 */
   readonly ocrFindRequest: number;
 
@@ -156,7 +158,7 @@ export interface EditorState {
     object: (objectId: string) => string | null,
   ): void;
   setOcrLanguage(language: OcrLanguage): void;
-  setOcrWriteOnSave(on: boolean): void;
+  setSettings(settings: AppSettings): void;
   requestOcrFind(): void;
   setPlacing(placement: Placement | null): void;
   setStatusMessage(text: string | null): void;
@@ -247,7 +249,7 @@ export function createEditorStore(): EditorStore {
       placing: null,
       statusMessage: null,
       ocrLanguage: 'mixed',
-      ocrWriteOnSave: true,
+      settings: DEFAULT_SETTINGS,
       ocrFindRequest: 0,
 
       openDocument(snapshot, options) {
@@ -491,7 +493,12 @@ export function createEditorStore(): EditorStore {
       setOcrScanPages(id, scanPages, checked) {
         updateDocument(id, (doc) => ({
           ...doc,
-          ocrAuto: { scanPages: [...scanPages], checked, paused: doc.ocrAuto?.paused ?? false },
+          // 偏好设置里关了“打开扫描件时自动识别”：一开始就是暂停的，用户可以在识别面板里点「继续」
+          ocrAuto: {
+            scanPages: [...scanPages],
+            checked,
+            paused: doc.ocrAuto?.paused ?? !get().settings.ocrAutoStart,
+          },
         }));
       },
 
@@ -557,8 +564,11 @@ export function createEditorStore(): EditorStore {
         });
       },
 
-      setOcrWriteOnSave(on) {
-        set({ ocrWriteOnSave: on });
+      setSettings(settings) {
+        set({
+          settings,
+          toolOptions: { ...get().toolOptions, nudgeStep: mmToPt(settings.nudgeMm) },
+        });
       },
       setOcrLanguage(language) {
         set({ ocrLanguage: language });

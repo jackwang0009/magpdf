@@ -1,7 +1,7 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { EngineSession, editorStore } from '@magpdf/editor';
-import type { RecoverableDocument } from '@magpdf/editor';
+import type { AppSettings, RecoverableDocument } from '@magpdf/editor';
 import type { DocInfo, DocSaveResult, EditResult, PageExtractResult } from '@magpdf/protocol';
 import { TauriTransport } from './tauriTransport';
 
@@ -22,6 +22,11 @@ export function createEngineHost(): EngineSession | null {
     listTemplates: () => invoke('template_list'),
     createDocument: (templateId) => invoke('create_document', { templateId }),
     storeTemplate: (docId, name, category) => invoke('store_template', { docId, name, category }),
+    // 偏好设置在主进程的 settings.json 里；改了撤销步数、恢复文件间隔时主进程告诉引擎
+    settings: {
+      get: () => invoke<AppSettings>('settings_get'),
+      set: (patch) => invoke<AppSettings>('settings_set', { patch }),
+    },
     stampLibrary: {
       list: () => invoke('stamp_library_list'),
       import: (kind, name, data) => invoke('stamp_library_import', { kind, name, data }),
