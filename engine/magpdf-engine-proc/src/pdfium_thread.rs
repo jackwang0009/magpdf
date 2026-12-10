@@ -134,6 +134,11 @@ pub enum EditOp {
     DeletePages {
         page_ids: Vec<u32>,
     },
+    /// 把这几页挪到第 `to` 位（见 `Session::move_pages`）。
+    MovePages {
+        page_ids: Vec<u32>,
+        to: usize,
+    },
 }
 
 /// 这几页都在文档里的话，换成 PDFium 的页序号；有一页不在就报那一页。
@@ -1479,6 +1484,10 @@ impl PdfiumState {
             EditOp::DeletePages { page_ids } => {
                 let pages = live_pages(session, doc_id, &page_ids)?;
                 session.delete_pages(&pages)?
+            }
+            EditOp::MovePages { page_ids, to } => {
+                let pages = live_pages(session, doc_id, &page_ids)?;
+                session.move_pages(&pages, to)?
             }
         })
     }

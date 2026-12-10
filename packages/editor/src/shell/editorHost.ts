@@ -63,6 +63,12 @@ export interface EditorHost {
    * （全选时什么也不做）。返回的 Promise 在页面列表换成删过之后的样子（或者失败）时完成，不会拒绝。
    */
   deletePages?(documentId: string, pages: readonly number[]): Promise<void>;
+  /**
+   * 把这几页挪到第 `to` 页（《接口协议》6.2 `page.move`）：挪过去之后这几页按原来的先后挨着，第一页在第 `to`
+   * 页（0 起，最大是页数减去挪的页数）。是一步可以撤销的修改。返回的 Promise 在页面列表换成挪过之后的样子
+   * 时得到 true；失败、位置没变时得到 false，不会拒绝。
+   */
+  movePages?(documentId: string, pages: readonly number[], to: number): Promise<boolean>;
   /** 用户要关掉整个程序（点了窗口的关闭按钮、Alt+F4）。外壳问过要不要保存再调 {@link exit}。返回取消订阅的函数。 */
   onExitRequest?(listener: () => void): () => void;
   /** 关掉程序（外壳已经问过要不要保存）。 */

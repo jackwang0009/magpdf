@@ -2430,6 +2430,54 @@ async fn pages_are_deleted_and_deletion_is_undone() {
     std::fs::remove_dir(&dir).unwrap();
 }
 
+/// 挪页（`page.move`）：`doc.changed` 带着新的先后，页面编号不变；位置没变不推送；挪不到页数之外；撤销回原来的先后。
+#[tokio::test]
+async fn pages_are_moved_and_moved_back() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let opened = engine
+        .call(
+            method::DOC_OPEN,
+            json!({ "path": sample("struct-page-rotate.pdf") }),
+        )
+        .await;
+    let doc_id = opened["docId"].as_u64().unwrap();
+    let order = |pages: &Value| -> Vec<u64> {
+        pages
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["pageId"].as_u64().unwrap())
+            .collect()
+    };
+    let (_, changed) = engine
+        .edit(
+            method::PAGE_MOVE,
+            json!({ "docId": doc_id, "baseVersion": 0, "pageIds": [2], "to": 0 }),
+        )
+        .await;
+    assert_eq!(changed["pagesChanged"], true);
+    assert_eq!(order(&changed["pages"]), vec![2, 0, 1]);
+    let same = engine
+        .call(
+            method::PAGE_MOVE,
+            json!({ "docId": doc_id, "baseVersion": 1, "pageIds": [2], "to": 0 }),
+        )
+        .await;
+    assert_eq!(same["version"], 1, "位置没变版本号不变");
+    let refused = engine
+        .call_err(
+            method::PAGE_MOVE,
+            json!({ "docId": doc_id, "baseVersion": 1, "pageIds": [0], "to": 3 }),
+        )
+        .await;
+    assert_eq!(refused["code"], ErrorCode::InvalidArgument.code());
+    let (_, undone) = engine
+        .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(order(&undone["pages"]), vec![0, 1, 2]);
+}
+
 /// 页面面板的缩略图（`render.thumbnail`）：放进给的框里、保持页面比例，是 PNG；页面改了缩略图跟着变。
 #[tokio::test]
 async fn thumbnails_fit_the_box_and_follow_edits() {

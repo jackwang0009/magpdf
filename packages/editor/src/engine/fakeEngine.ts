@@ -34,6 +34,7 @@ import type {
   OcrPageKindsResult,
   PageDeleteParams,
   PageInfo,
+  PageMoveParams,
   PageRotateParams,
   RenderThumbnailParams,
   RenderThumbnailResult,
@@ -239,6 +240,8 @@ export class FakeEngine {
         return this.rotatePages(params as PageRotateParams);
       case METHOD.PAGE_DELETE:
         return this.deletePages(params as PageDeleteParams);
+      case METHOD.PAGE_MOVE:
+        return this.movePages(params as PageMoveParams);
       case METHOD.EDIT_DELETE:
         return this.remove(params as EditDeleteParams);
       case METHOD.EDIT_SET_STYLE:
@@ -520,6 +523,29 @@ export class FakeEngine {
     const set = (pages: FakePage[]) => document.pages.splice(0, document.pages.length, ...pages);
     return this.commit(document, {
       label: gone.size === 1 ? '删除 1 页' : `删除 ${gone.size} 页`,
+      pages: [],
+      pagesChanged: true,
+      forward: () => set(after),
+      backward: () => set(before),
+    });
+  }
+
+  /** 挪页：挪过去之后挨着、按原来的先后，第一页在第 `to` 页；位置没变什么也不做（和真引擎一样）。 */
+  private movePages(params: PageMoveParams): EditResult {
+    const document = this.document(params.docId);
+    this.checkVersion(document, params.baseVersion);
+    const moving = new Set(params.pageIds);
+    const before = [...document.pages];
+    const moved = before.filter((page) => moving.has(page.pageId));
+    const after = before.filter((page) => !moving.has(page.pageId));
+    if (moved.length !== moving.size || params.to > after.length) {
+      throw invalid('pageIds 里有不存在的页，或者挪不到那么远');
+    }
+    after.splice(params.to, 0, ...moved);
+    if (after.every((page, i) => page === before[i])) return { version: document.version };
+    const set = (pages: FakePage[]) => document.pages.splice(0, document.pages.length, ...pages);
+    return this.commit(document, {
+      label: `移动 ${moved.length} 页`,
       pages: [],
       pagesChanged: true,
       forward: () => set(after),

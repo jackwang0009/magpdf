@@ -770,6 +770,35 @@ mod tests {
         }
     }
 
+    /// 挪过页再存：页面按新的先后，画面不变；增量保存也一样。
+    #[test]
+    fn moved_pages_are_saved_in_their_new_order() {
+        let _guard = crate::pdfium_lock::lock();
+        let lib = Library::init().expect("PDFium");
+        let base = std::fs::read(corpus("struct-page-rotate.pdf")).unwrap();
+        let doc = Document::load_bytes(&lib, base.clone(), None).unwrap();
+        let mut session = Session::from_document(&lib, doc);
+        session.move_pages(&[2], 0).unwrap();
+        let options = pdfium_sys::RenderOptions::default();
+        let expected: Vec<_> = [2, 0, 1]
+            .iter()
+            .map(|&page| session.page(page).unwrap().render(options).unwrap())
+            .collect();
+        for (saved, what) in [
+            (session.save_full().unwrap(), "完整重写"),
+            (session.save_incremental().unwrap(), "增量保存"),
+        ] {
+            let reopened = Document::load_shared(&lib, Arc::clone(&saved.bytes), None).unwrap();
+            let mut again = Session::from_document(&lib, reopened);
+            assert_eq!(again.page_count(), 3);
+            for (i, want) in expected.iter().enumerate() {
+                let got = again.page(i).unwrap().render(options).unwrap();
+                let diff = crate::compare::compare(want, &got, &Default::default());
+                assert_eq!(diff.diff_pixels, 0, "{what}：第 {} 页", i + 1);
+            }
+        }
+    }
+
     /// 从中间节点继承的属性写进页面字典时，引用照旧是引用；页面自己有的不动。
     #[test]
     fn inherited_attributes_move_into_the_pages() {

@@ -56,6 +56,7 @@ interface FakeHost extends EditorHost {
   readonly recognized: unknown[][];
   readonly rotated: unknown[][];
   readonly deleted: unknown[][];
+  readonly moved: unknown[][];
 }
 
 function fakeHost(editable = true): FakeHost {
@@ -63,11 +64,13 @@ function fakeHost(editable = true): FakeHost {
   const recognized: unknown[][] = [];
   const rotated: unknown[][] = [];
   const deleted: unknown[][] = [];
+  const moved: unknown[][] = [];
   return {
     thumbnails,
     recognized,
     rotated,
     deleted,
+    moved,
     openDocument: () => Promise.resolve(),
     tileProvider: () => undefined,
     documentEditor: () => (editable ? ({} as DocumentEditor) : undefined),
@@ -99,6 +102,22 @@ function fakeHost(editable = true): FakeHost {
         (id) => id,
       );
       return Promise.resolve();
+    },
+    // 像引擎会话一样：页面列表换成挪过之后的，再完成
+    movePages: (documentId, pages, to) => {
+      moved.push([documentId, pages, to]);
+      const state = editorStore.getState();
+      const before = state.documents[documentId]!.snapshot.pages;
+      const after = before.filter((page) => !pages.includes(page.index));
+      after.splice(to, 0, ...before.filter((page) => pages.includes(page.index)));
+      const moves = new Map(after.map((page, index) => [page.index, index]));
+      state.remapPages(
+        documentId,
+        after.map((page, index) => ({ ...page, index })),
+        (index) => moves.get(index) ?? null,
+        (id) => id,
+      );
+      return Promise.resolve(true);
     },
   };
 }
@@ -151,6 +170,29 @@ function key(name: string, init: KeyboardEventInit = {}) {
   const list = container!.querySelector('[role="listbox"]')!;
   act(() => {
     list.dispatchEvent(new KeyboardEvent('keydown', { key: name, bubbles: true, ...init }));
+  });
+}
+
+function dragEvent(target: Element, type: string, clientY = 0) {
+  const event = new Event(type, { bubbles: true, cancelable: true });
+  Object.defineProperty(event, 'clientY', { value: clientY });
+  act(() => {
+    target.dispatchEvent(event);
+  });
+}
+
+/** 把第 `from` 行拖到第 `to` 行的上半边（下半边）放下。 */
+async function drag(from: number, to: number, half: 'above' | 'below') {
+  const source = rows()[from]!;
+  const target = rows()[to]!;
+  target.getBoundingClientRect = () => ({ top: 100, height: 40 }) as DOMRect;
+  const y = half === 'above' ? 104 : 136;
+  dragEvent(source, 'dragstart');
+  dragEvent(target, 'dragover', y);
+  dragEvent(target, 'drop', y);
+  await act(async () => {
+    dragEvent(source, 'dragend');
+    await Promise.resolve();
   });
 }
 
@@ -324,6 +366,63 @@ describe('PagesPanel', () => {
     key('Delete');
     expect(host.deleted).toHaveLength(1);
     expect(editorStore.getState().statusMessage?.text).toBe(t.pages.cannotDeleteAll);
+  });
+
+  it('拖动缩略图挪页：放在一页的上半边是它上面，下半边是它下面；放回原处什么也不做', async () => {
+    // 每页高度不一样，好认出是哪一页
+    const snapshot = doc().snapshot;
+    editorStore.getState().updateSnapshot(ID, {
+      ...snapshot,
+      pages: snapshot.pages.map((page) => ({ ...page, height: 700 + page.index })),
+    });
+    const host = fakeHost();
+    await render(host);
+    const sizes = () => doc().snapshot.pages.map((page) => page.height);
+    const original = sizes();
+    click(rows()[0]!);
+    click(rows()[1]!, { shiftKey: true });
+    // 拖选中的第 1 页：带上第 1、2 页，放到第 4 页下半边（最后）
+    await drag(0, 3, 'below');
+    expect(host.moved).toEqual([[ID, [0, 1], 2]]);
+    expect(sizes()).toEqual([original[2], original[3], original[0], original[1]]);
+    expect(doc().pageSelection).toEqual([2, 3]);
+    expect(doc().currentPage).toBe(2);
+    // 拖没选中的第 1 页：只拖它，放到第 2 页上半边，等于没动
+    await drag(0, 1, 'above');
+    expect(doc().pageSelection).toEqual([0]);
+    expect(host.moved).toHaveLength(1);
+    // 放到第 3 页上半边：挪到第 2 页
+    await drag(0, 2, 'above');
+    expect(host.moved.at(-1)).toEqual([ID, [0], 1]);
+    expect(doc().pageSelection).toEqual([1]);
+  });
+
+  it('拖到一页上面时画一条线，拖完去掉', async () => {
+    await render(fakeHost());
+    const target = rows()[2]!;
+    target.getBoundingClientRect = () => ({ top: 100, height: 40 }) as DOMRect;
+    dragEvent(rows()[0]!, 'dragstart');
+    dragEvent(target, 'dragover', 104);
+    expect(target.classList.contains('mg-drop-above')).toBe(true);
+    dragEvent(target, 'dragover', 136);
+    expect(rows()[3]!.classList.contains('mg-drop-above')).toBe(true);
+    dragEvent(rows()[0]!, 'dragend');
+    expect(container!.querySelector('.mg-drop-above, .mg-drop-below')).toBeNull();
+  });
+
+  it('Alt 加上下键把选中的页往上、往下挪一页；到头了不动', async () => {
+    const host = fakeHost();
+    await render(host);
+    click(rows()[1]!);
+    await act(async () => {
+      key('ArrowDown', { altKey: true });
+      await Promise.resolve();
+    });
+    expect(host.moved).toEqual([[ID, [1], 2]]);
+    expect(doc().pageSelection).toEqual([2]);
+    click(rows()[0]!);
+    key('ArrowUp', { altKey: true });
+    expect(host.moved).toHaveLength(1);
   });
 
   it('不是宿主打开的文档时菜单项不能点；没有宿主时只画页框', async () => {

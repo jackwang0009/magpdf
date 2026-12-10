@@ -1078,6 +1078,21 @@ describe('EngineSession：删除页面', () => {
     });
   }
 
+  it('挪页：发 page.move，等新的页面列表到了才完成；位置没变得到 false', async () => {
+    const { engine, session, snapshot } = await attached();
+    const widths = () => snapshot().pages.map((p) => p.width);
+    expect(widths()).toEqual([300, 200, 300, 300]);
+    expect(await session.movePages('engine-1', [1], 3)).toBe(true);
+    expect(engine.transport.sent(METHOD.PAGE_MOVE)).toEqual([
+      { docId: 1, baseVersion: 0, pageIds: [21], to: 3 },
+    ]);
+    expect(widths()).toEqual([300, 300, 300, 200]);
+    expect(snapshot().pages.map((p) => p.index)).toEqual([0, 1, 2, 3]);
+    expect(await session.movePages('engine-1', [3], 3)).toBe(false);
+    expect(await session.movePages('engine-1', [0], 4)).toBe(false);
+    expect(engine.transport.sent(METHOD.PAGE_MOVE)).toHaveLength(2);
+  });
+
   it('doc.changed 没带页面列表时自己问一遍', async () => {
     const { engine, session, snapshot } = await attached();
     const whole = () =>

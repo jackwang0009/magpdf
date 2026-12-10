@@ -1195,6 +1195,41 @@ impl<'lib> Session<'lib> {
         self.reorder_pages(label, after)
     }
 
+    /// 把这几页挪到第 `to` 位（《接口协议》6.2 `page.move`）：挪过去之后这几页按原来的先后挨着，第一页在第
+    /// `to` 位（0 起，最大是页数减去挪的页数），和 PDFium 的 `FPDF_MovePages` 一样。先后没变时什么也不做。
+    /// 页要都在文档里（调用方查过）。
+    pub fn move_pages(&mut self, pages: &[usize], to: usize) -> Result<Change> {
+        let moving: BTreeSet<usize> = pages.iter().copied().collect();
+        let moved: Vec<usize> = self
+            .order
+            .iter()
+            .copied()
+            .filter(|page| moving.contains(page))
+            .collect();
+        let mut after: Vec<usize> = self
+            .order
+            .iter()
+            .copied()
+            .filter(|page| !moving.contains(page))
+            .collect();
+        if to > after.len() {
+            return Err(EditError::Pages(format!(
+                "挪不到第 {} 页：只有 {} 页",
+                to + 1,
+                self.order.len()
+            )));
+        }
+        let label = match moved.as_slice() {
+            [page] => {
+                let at = self.order.iter().position(|p| p == page).unwrap_or(0);
+                format!("移动第 {} 页", at + 1)
+            }
+            _ => format!("移动 {} 页", moved.len()),
+        };
+        after.splice(to..to, moved);
+        self.reorder_pages(label, after)
+    }
+
     /// 页序换成 `after`，记一步撤销。和现在一样时什么也不做。
     fn reorder_pages(&mut self, label: String, after: Vec<usize>) -> Result<Change> {
         if after == self.order {
@@ -2198,6 +2233,38 @@ mod tests {
             session.redo().unwrap();
             session.redo().unwrap();
             assert_eq!(session.pages(), &[0, 2]);
+        });
+    }
+
+    /// 挪页：挪过去之后挨着、按原来的先后；位置没变什么也不做；挪不到页数之外；撤销回原来的先后。
+    #[test]
+    fn pages_are_moved_and_moved_back() {
+        with_session(|session| {
+            for _ in 0..3 {
+                session.add_blank_page(100.0, 50.0).unwrap();
+            }
+            session.move_pages(&[3, 1], 0).unwrap();
+            assert_eq!(session.pages(), &[1, 3, 0, 2]);
+            assert_eq!(session.history().entries.last().unwrap().label, "移动 2 页");
+            let change = session.move_pages(&[0], 3).unwrap();
+            assert!(change.pages_changed && change.pages.is_empty());
+            assert_eq!(session.pages(), &[1, 3, 2, 0]);
+            assert_eq!(
+                session.history().entries.last().unwrap().label,
+                "移动第 3 页"
+            );
+            let version = session.version();
+            let nothing = session.move_pages(&[1, 3], 0).unwrap();
+            assert!(!nothing.pages_changed);
+            assert_eq!(session.version(), version);
+            assert!(matches!(
+                session.move_pages(&[1], 4),
+                Err(EditError::Pages(_))
+            ));
+            session.undo().unwrap();
+            session.undo().unwrap();
+            assert_eq!(session.pages(), &[0, 1, 2, 3]);
+            assert!(!session.pages_reordered());
         });
     }
 

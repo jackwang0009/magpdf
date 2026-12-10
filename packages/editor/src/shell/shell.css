@@ -973,6 +973,13 @@
 .mg-page-row.mg-on {
   background: var(--mg-tab-active);
 }
+/* 页面面板里拖页：放在这一行的上面（下面） */
+.mg-page-row.mg-drop-above {
+  box-shadow: inset 0 2px 0 var(--mg-accent);
+}
+.mg-page-row.mg-drop-below {
+  box-shadow: inset 0 -2px 0 var(--mg-accent);
+}
 .mg-page-thumb-box {
   flex: none;
   display: flex;

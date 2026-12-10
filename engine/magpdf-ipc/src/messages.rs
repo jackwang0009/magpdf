@@ -228,6 +228,7 @@ names! {
         EDIT_DELETE = "edit.delete";
         PAGE_ROTATE = "page.rotate";
         PAGE_DELETE = "page.delete";
+        PAGE_MOVE = "page.move";
         HISTORY_UNDO = "history.undo";
         HISTORY_REDO = "history.redo";
         HISTORY_LIST = "history.list";
@@ -1094,6 +1095,18 @@ pub struct PageDeleteParams {
     pub page_ids: Vec<u32>,
 }
 
+/// `page.move` 的参数（《接口协议》6.2）。挪过去之后这几页按原来的先后挨着，第一页在第 `to` 页
+///（页序号，0 起，最大是页数减去挪的页数）。先后没变时什么也不做（不推送 `doc.changed`，版本号不变）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PageMoveParams {
+    pub doc_id: u32,
+    pub base_version: u32,
+    pub page_ids: Vec<u32>,
+    pub to: u32,
+}
+
 /// `page.rotate` 的参数（《接口协议》6.2）。只改页面的 `/Rotate`，内容不动；只能叠加内容的页也能转。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -1177,7 +1190,7 @@ pub struct DocChanged {
     pub doc_id: u32,
     pub version: u32,
     pub changes: Vec<PageChange>,
-    /// 页面本身有没有变：增删、先后（`page.delete`）、旋转（`page.rotate`），以及撤销、重做它们。
+    /// 页面本身有没有变：增删、先后（`page.delete`、`page.move`）、旋转（`page.rotate`），以及撤销、重做它们。
     pub pages_changed: bool,
     /// `pagesChanged` 为真时带上变了之后的页面列表，和不带 `pageIds` 的 `doc.snapshot` 给的一样，按页序。
     /// 界面照它重排页面，不用再问一遍。引擎取不出来时没有这一项，界面自己用 `doc.snapshot` 问。

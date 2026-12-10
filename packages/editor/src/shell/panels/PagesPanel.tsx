@@ -8,7 +8,7 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react';
-import type { KeyboardEvent, MouseEvent } from 'react';
+import type { DragEvent, HTMLAttributes, KeyboardEvent, MouseEvent } from 'react';
 import { ptToMm } from '../../geometry';
 import { format, t } from '../../i18n';
 import { activeDocument, editorStore, useEditorStore } from '../../store/editorStore';
@@ -62,6 +62,7 @@ export function selectedPages(doc: DocumentState): readonly number[] {
 /**
  * 页面面板（《交互设计》5.4）：每页一张缩略图，虚拟列表只画眼前的几行。点一页翻到那一页；
  * Ctrl 点加选、减选，Shift 点选一段；上下键换页，Shift 加上下键选一段，Ctrl+A 全选。
+ * 拖动缩略图调整页面的先后（Alt 加上下键把选中的页往上、往下挪一页）。
  * 缩略图上标扫描页和只能叠加内容的页（方案 8.6）。右键菜单：旋转（顺、逆时针 90°，180°）、删除页面（Delete 键也行，
  * 不能删掉全部页面）、重新识别文字。
  */
@@ -86,6 +87,11 @@ export function PagesPanel() {
   const canRecognize = editable && Boolean(host?.recognizePage);
   const canRotate = editable && Boolean(host?.rotatePages);
   const canDelete = editable && Boolean(host?.deletePages);
+  const canMove = editable && Boolean(host?.movePages);
+  /** 拖着的几页（页序号，从小到大）；没在拖时为 null */
+  const [dragging, setDragging] = useState<readonly number[] | null>(null);
+  /** 放下去的缝：0 是第一页上面，`count` 是最后一页下面 */
+  const [drop, setDrop] = useState<number | null>(null);
 
   useLayoutEffect(() => {
     const scroller = scrollerRef.current;
@@ -171,11 +177,21 @@ export function PagesPanel() {
     };
     switch (event.key) {
       case 'ArrowDown':
-        move(currentPage + 1);
+      case 'ArrowUp': {
+        const step = event.key === 'ArrowDown' ? 1 : -1;
+        if (event.altKey) {
+          // Alt + 上下键：选中的页往上、往下挪一页
+          event.preventDefault();
+          event.stopPropagation();
+          const chosen = [...selection].sort((a, b) => a - b);
+          if (!canMove || chosen.length === 0) break;
+          const to = Math.max(0, Math.min(count - chosen.length, chosen[0]! + step));
+          if (!isInPlace(chosen, to)) reorder(chosen, to);
+          break;
+        }
+        move(currentPage + step);
         break;
-      case 'ArrowUp':
-        move(currentPage - 1);
-        break;
+      }
       case 'Home':
         move(0);
         break;
@@ -224,6 +240,65 @@ export function PagesPanel() {
     setMenu(null);
     if (!documentId || !host?.rotatePages) return;
     void host.rotatePages(documentId, chosen, angle);
+  };
+
+  /** 把这几页挪到第 `to` 页；挪完选中它们，翻到第一页。 */
+  const reorder = (chosen: readonly number[], to: number) => {
+    if (!documentId || !host?.movePages) return;
+    void host.movePages(documentId, chosen, to).then((moved) => {
+      // 挪不成（引擎拒绝）时页面列表没变，选中的页也不动
+      if (!moved || !editorStore.getState().documents[documentId]) return;
+      anchor.current = to;
+      editorStore.getState().setPageSelection(
+        documentId,
+        chosen.map((_, i) => to + i),
+      );
+      if (editorStore.getState().activeDocumentId === documentId) goTo(to);
+    });
+  };
+
+  const finishDrag = () => {
+    setDragging(null);
+    setDrop(null);
+  };
+
+  /** 拖放的那几个事件。拖的是选中的页：带上全部选中的；拖的是没选中的：只拖它，并选中它。 */
+  const rowDragProps = (index: number, selected: boolean): HTMLAttributes<HTMLDivElement> => {
+    if (!canMove || !documentId) return {};
+    const gapAt = (event: DragEvent<HTMLDivElement>) => {
+      const rect = event.currentTarget.getBoundingClientRect();
+      return event.clientY < rect.top + rect.height / 2 ? index : index + 1;
+    };
+    return {
+      draggable: true,
+      onDragStart: (event) => {
+        const chosen = selected ? [...selection].sort((a, b) => a - b) : [index];
+        if (!selected) {
+          anchor.current = index;
+          editorStore.getState().setPageSelection(documentId, [index]);
+        }
+        event.dataTransfer?.setData(PAGE_DRAG_TYPE, chosen.join(' '));
+        if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move';
+        setDragging(chosen);
+      },
+      onDragEnd: finishDrag,
+      onDragOver: (event) => {
+        if (!dragging) return;
+        event.preventDefault();
+        if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+        const gap = gapAt(event);
+        if (gap !== drop) setDrop(gap);
+      },
+      onDrop: (event) => {
+        if (!dragging) return;
+        event.preventDefault();
+        const chosen = dragging;
+        const gap = gapAt(event);
+        finishDrag();
+        const to = gap - chosen.filter((page) => page < gap).length;
+        if (!isInPlace(chosen, to)) reorder(chosen, to);
+      },
+    };
   };
 
   /** 删掉这几页；删完选中并翻到顶上第一页位置的那一页（删的是最后几页时是新的最后一页）。 */
@@ -299,6 +374,14 @@ export function PagesPanel() {
                 selected={selection.has(page.index)}
                 scan={scanPages.has(page.index)}
                 recognizing={doc.ocr?.[page.index]?.status === 'running'}
+                drop={
+                  drop === page.index
+                    ? 'above'
+                    : drop === count && page.index === count - 1
+                      ? 'below'
+                      : null
+                }
+                dragProps={rowDragProps(page.index, selection.has(page.index))}
                 onClick={(event) => onRowClick(event, page.index)}
                 onContextMenu={(event) => {
                   event.preventDefault();
@@ -375,6 +458,8 @@ function PageRow({
   selected,
   scan,
   recognizing,
+  drop,
+  dragProps,
   onClick,
   onContextMenu,
 }: {
@@ -386,6 +471,9 @@ function PageRow({
   readonly selected: boolean;
   readonly scan: boolean;
   readonly recognizing: boolean;
+  /** 拖页时放在这一行的上面（下面）：画一条线 */
+  readonly drop: 'above' | 'below' | null;
+  readonly dragProps: HTMLAttributes<HTMLDivElement>;
   readonly onClick: (event: MouseEvent) => void;
   readonly onContextMenu: (event: MouseEvent) => void;
 }) {
@@ -420,8 +508,11 @@ function PageRow({
       aria-current={current ? 'page' : undefined}
       aria-label={[label, ...flags].join('，')}
       data-page={page.index}
-      className={`mg-page-row${selected ? ' mg-on' : ''}${current ? ' mg-current' : ''}`}
+      className={`mg-page-row${selected ? ' mg-on' : ''}${current ? ' mg-current' : ''}${
+        drop ? ` mg-drop-${drop}` : ''
+      }`}
       style={{ top: page.index * ROW_HEIGHT, height: ROW_HEIGHT }}
+      {...dragProps}
       onClick={onClick}
       onContextMenu={onContextMenu}
     >
@@ -462,6 +553,14 @@ function PageRow({
       </span>
     </div>
   );
+}
+
+/** 页面面板里拖页时 `dataTransfer` 里的类型。 */
+const PAGE_DRAG_TYPE = 'application/x-magpdf-pages';
+
+/** 这几页挪到第 `to` 页跟没挪一样：本来就挨着、从第 `to` 页开始。 */
+function isInPlace(chosen: readonly number[], to: number): boolean {
+  return chosen.every((page, i) => page === to + i);
 }
 
 function noSubscribe(): () => void {

@@ -804,6 +804,17 @@ async fn handle_request(
             };
             apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
         }
+        method::PAGE_MOVE => {
+            let p: messages::PageMoveParams = decode(params)?;
+            if p.page_ids.is_empty() {
+                return Err(ErrorCode::InvalidArgument.error_with("pageIds 不能是空的"));
+            }
+            let op = EditOp::MovePages {
+                page_ids: p.page_ids,
+                to: p.to as usize,
+            };
+            apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
+        }
         method::PAGE_ROTATE => {
             let p: messages::PageRotateParams = decode(params)?;
             if p.angle % 90 != 0 {

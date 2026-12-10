@@ -39,6 +39,7 @@ import type {
   OcrPageResult,
   PageDeleteParams,
   PageInfo,
+  PageMoveParams,
   PageRotateParams,
   RenderThumbnailParams,
   RenderThumbnailResult,
@@ -545,6 +546,42 @@ export class EngineSession implements EditorHost {
           await this.pagesAt(document, result.version);
         } finally {
           done();
+        }
+      });
+    });
+  }
+
+  /** 把这几页挪到第 `to` 页（见 {@link EditorHost.movePages}）。和删页一样等新的页面列表到了才完成。 */
+  movePages(documentId: string, pages: readonly number[], to: number): Promise<boolean> {
+    const document = this.documents.get(documentId);
+    const indices = [...new Set(pages)].filter((index) => document?.pages[index]);
+    if (
+      !document ||
+      indices.length === 0 ||
+      to < 0 ||
+      to > document.pages.length - indices.length
+    ) {
+      return Promise.resolve(false);
+    }
+    const pageIds = indices.map((index) => document.pages[index]!.pageId);
+    return new Promise((done) => {
+      let moved = false;
+      this.enqueue(document, indices, async () => {
+        try {
+          let base = -1;
+          const result = await this.command(document, METHOD.PAGE_MOVE, (docId, baseVersion) => {
+            base = baseVersion;
+            const params: PageMoveParams = { docId, baseVersion, pageIds, to };
+            return params;
+          });
+          // 位置没变时引擎什么也不做，版本号不变
+          if (result.version === base) return;
+          await this.pagesAt(document, result.version);
+          // 引擎重启、文档关了也会放行，那时没挪成
+          moved =
+            this.documents.get(document.id) === document && document.pagesVersion >= result.version;
+        } finally {
+          done(moved);
         }
       });
     });

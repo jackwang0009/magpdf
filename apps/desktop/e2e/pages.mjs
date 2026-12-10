@@ -3,7 +3,8 @@
  * 比例和页面的显示宽高一致、上面有内容（不是一片白）。点第 3 页翻过去，Ctrl 点第 1 页加选。
  * 右键「顺时针旋转 90°」：选中的两页显示宽高对调，缩略图和画布跟着变；Ctrl+Z 转回来。
  * 右键「删除页面」删掉第 2 页：面板剩两页，画布跟着排；Ctrl+S 增量保存，文件末尾追加的页树只有两页；
- * Ctrl+Z 放回来。样本先复制到临时目录，不改动样本本身。
+ * Ctrl+Z 放回来。把第 2 页的缩略图拖到第 1 页上半边：第 2 页挪到最前；Alt+↓ 挪回去；Ctrl+Z 又回到拖过之后。
+ * 样本先复制到临时目录，不改动样本本身。
  *
  * 用 struct-page-rotate.pdf（三页，横的 300×200 pt，/Rotate 90、180、270：显示出来竖、横、竖）。
  *
@@ -205,6 +206,69 @@ try {
   await page.keyboard.press('Control+z');
   await editSettled(page, 4, '撤销删除');
   await waitFor('撤销之后三页', async () => (await pagesState(page)).sizes.length === 3, 5_000);
+
+  // 拖第 2 页的缩略图放到第 1 页的上半边：第 2 页挪到最前，选中它。面板只露出一页半，两行都要在看得到的
+  // 地方：Playwright 的 dragTo 在按下鼠标之后才把目标滚进来，Chromium 按滚过之后按下的位置找拖的那一行
+  await page.locator('.mg-pages').evaluate((list) => {
+    list.scrollTop = 0;
+  });
+  const first = await rows.nth(0).boundingBox();
+  const second = await rows.nth(1).boundingBox();
+  const x = first.x + first.width / 2;
+  await page.mouse.move(x, second.y + 20);
+  await page.mouse.down();
+  await page.mouse.move(x, first.y + 40, { steps: 8 });
+  await page.mouse.move(x, first.y + 20, { steps: 2 });
+  await page.mouse.up();
+  await editSettled(page, 5, '移动第 2 页');
+  const moved = await waitFor(
+    '第 2 页挪到了最前',
+    async () => {
+      const state = await pagesState(page);
+      return JSON.stringify(state.sizes) === JSON.stringify([sizes[1], sizes[0], sizes[2]])
+        ? state
+        : null;
+    },
+    5_000,
+  );
+  assert.deepEqual(moved.selection, [0], '挪过去的页选中');
+  await waitFor(
+    '挪过之后缩略图跟着排',
+    async () => {
+      const all = await thumbnails(page);
+      return all.length === 3 &&
+        all.every(Boolean) &&
+        all.map(({ width, height }) => width > height).join() === 'true,false,false'
+        ? all
+        : null;
+    },
+    10_000,
+  );
+  await page.screenshot({ path: join(shots, 'pages-moved.png') });
+
+  // Alt+↓：选中的页往下挪一页，回到原来的先后
+  await page.keyboard.press('Alt+ArrowDown');
+  await editSettled(page, 6, 'Alt+↓ 挪页');
+  const back = await waitFor(
+    'Alt+↓ 之后回到原来的先后',
+    async () => {
+      const state = await pagesState(page);
+      return JSON.stringify(state.sizes) === JSON.stringify(sizes) ? state : null;
+    },
+    5_000,
+  );
+  assert.deepEqual(back.selection, [1], 'Alt+↓ 之后选中第 2 页');
+
+  // 撤销一次：回到拖过之后的先后
+  await page.keyboard.press('Control+z');
+  await editSettled(page, 7, '撤销 Alt+↓');
+  await waitFor(
+    '撤销之后第 2 页又在最前',
+    async () =>
+      JSON.stringify((await pagesState(page)).sizes) ===
+      JSON.stringify([sizes[1], sizes[0], sizes[2]]),
+    5_000,
+  );
 
   console.log(
     JSON.stringify({
