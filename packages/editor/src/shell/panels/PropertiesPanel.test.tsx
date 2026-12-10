@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { COMPONENT_DEFS } from '@magpdf/protocol';
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
@@ -9,6 +10,7 @@ import type {
   StyleInfo,
   TextInfo,
 } from '../../document/documentEditor';
+import { PLACEABLE_COMPONENTS } from '../../document/components';
 import type { PageObject } from '../../document/types';
 import { mmToPt } from '../../geometry';
 import { format, t } from '../../i18n';
@@ -299,20 +301,58 @@ describe('属性面板：图片、印章、签名', () => {
 });
 
 describe('属性面板：组件参数', () => {
+  it.each(PLACEABLE_COMPONENTS)(
+    '参数区按参数定义生成（%s）：每个显示的参数一个输入框，标签和单位来自定义',
+    (kind) => {
+      act(() => editorStore.getState().placeComponent('props-doc', 0, kind, { x: 30, y: 40 }));
+      const view = render();
+      const def = COMPONENT_DEFS.find((entry) => entry.kind === kind)!;
+      const form = view.querySelector('.mg-params-form')!;
+      const labels = [...form.querySelectorAll('label')].map((label) => label.textContent);
+      for (const param of def.params) {
+        const id = `mg-comp-${param.key.replace(/\./g, '-').replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
+        const field = form.querySelector(`#${id}`);
+        // 勾选框没有说明时，说明的位置和字号不显示
+        const hidden = param.visibleWhen !== undefined && kind === 'checkbox';
+        expect(field === null, `${kind}.${param.key}`).toBe(hidden);
+        if (hidden) continue;
+        expect(labels).toContain(param.label);
+        if (param.unit) {
+          expect(field!.closest('.mg-props-number')?.textContent).toContain(param.unit);
+        }
+      }
+      if (def.note) expect(view.textContent).toContain(def.note);
+    },
+  );
+
+  it('QR 码模块小于 0.3 mm 时提示可能不易识读（参数定义里的 warning）', () => {
+    act(() => editorStore.getState().placeComponent('props-doc', 0, 'qr', { x: 30, y: 40 }));
+    const view = render();
+    const warning = COMPONENT_DEFS.find((def) => def.kind === 'qr')!.params.find(
+      (param) => param.key === 'size',
+    )!.warning!.message;
+    expect(view.textContent).not.toContain(warning);
+    const size = view.querySelector<HTMLInputElement>('#mg-comp-size')!;
+    type(size, '0.2');
+    act(() => size.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
+    expect(placed().component?.values.size).toBeCloseTo(mmToPt(0.2), 9);
+    expect(view.textContent).toContain(warning);
+  });
+
   it('勾选框可切换状态并编辑说明，局部更新保留其他样式', () => {
     act(() => editorStore.getState().placeComponent('props-doc', 0, 'checkbox', { x: 30, y: 40 }));
     const view = render();
-    const state = view.querySelector<HTMLSelectElement>('#mg-checkbox-state')!;
-    const label = view.querySelector<HTMLInputElement>('#mg-checkbox-content')!;
+    const state = view.querySelector<HTMLSelectElement>('#mg-comp-checkbox-state')!;
+    const label = view.querySelector<HTMLInputElement>('#mg-comp-content')!;
     expect(state.value).toBe('empty');
     expect(label.value).toBe('');
     type(label, '运费预付');
-    const side = view.querySelector<HTMLSelectElement>('#mg-checkbox-label-side')!;
+    const side = view.querySelector<HTMLSelectElement>('#mg-comp-checkbox-label-side')!;
     act(() => {
       side.value = 'left';
       side.dispatchEvent(new Event('change', { bubbles: true }));
     });
-    const stateAfterLabel = view.querySelector<HTMLSelectElement>('#mg-checkbox-state')!;
+    const stateAfterLabel = view.querySelector<HTMLSelectElement>('#mg-comp-checkbox-state')!;
     act(() => {
       stateAfterLabel.value = 'check';
       stateAfterLabel.dispatchEvent(new Event('change', { bubbles: true }));
@@ -322,12 +362,10 @@ describe('属性面板：组件参数', () => {
       checkbox: { state: 'check', labelSide: 'left', fontSize: 8 },
     });
 
-    const weight = view.querySelector<HTMLInputElement>('#mg-checkbox-line-width')!;
+    const weight = view.querySelector<HTMLInputElement>('#mg-comp-checkbox-line-width')!;
     type(weight, '2');
     act(() => weight.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
-    expect(view.querySelector('[role="alert"]')?.textContent).toContain(
-      t.componentChecks.checkboxLineWidth,
-    );
+    expect(view.querySelector('[role="alert"]')?.textContent).toContain('线宽不能超过边长的 25%');
     expect(placed().component?.values.checkbox?.lineWidth).toBeCloseTo(mmToPt(0.25));
   });
 
@@ -385,17 +423,18 @@ describe('属性面板：组件参数', () => {
   it('文字章可选预设，保留边框和颜色并编辑多行内容', () => {
     act(() => editorStore.getState().placeComponent('props-doc', 0, 'textstamp', { x: 30, y: 40 }));
     const view = render();
-    const preset = view.querySelector<HTMLSelectElement>('#mg-stamp-preset')!;
-    expect(preset.value).toBe('telexReleased');
+    const preset = view.querySelector<HTMLSelectElement>('#mg-comp-content-preset')!;
+    expect(preset.value).toBe('TELEX RELEASED');
+    expect([...preset.options].map((option) => option.textContent)).toContain('正本');
     act(() => {
-      preset.value = 'original';
+      preset.value = 'ORIGINAL';
       preset.dispatchEvent(new Event('change', { bubbles: true }));
     });
     expect(placed().component?.values.content).toBe('ORIGINAL');
 
-    const color = view.querySelector<HTMLInputElement>('#mg-stamp-color')!;
+    const color = view.querySelector<HTMLInputElement>('#mg-comp-color')!;
     type(color, '2244AA');
-    const border = view.querySelector<HTMLSelectElement>('#mg-stamp-border')!;
+    const border = view.querySelector<HTMLSelectElement>('#mg-comp-border')!;
     act(() => {
       border.value = 'rounded';
       border.dispatchEvent(new Event('change', { bubbles: true }));
@@ -413,7 +452,7 @@ describe('属性面板：组件参数', () => {
       color: '#2244aa',
       border: 'rounded',
     });
-    expect(view.querySelector<HTMLSelectElement>('#mg-stamp-preset')!.value).toBe('');
+    expect(view.querySelector<HTMLSelectElement>('#mg-comp-content-preset')!.value).toBe('');
   });
 
   it('选中条码时优先显示内容和条高，校验通过后可回车提交', () => {
@@ -429,7 +468,7 @@ describe('属性面板：组件参数', () => {
     type(content, '提单号');
     act(() => content.dispatchEvent(new FocusEvent('focusout', { bubbles: true })));
     expect(view.querySelector('[role="alert"]')?.textContent).toContain(
-      t.componentChecks.code128AsciiOnly,
+      '内容只能是英文字母、数字和常见符号（ASCII 32–126）',
     );
     expect(content.className).toContain('mg-bad');
     expect(placed().component?.values.content).toBe('SAMPLE-0001');

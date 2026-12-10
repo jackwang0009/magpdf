@@ -673,18 +673,13 @@
   padding-block: 4px;
   resize: vertical;
 }
-.mg-props-form:has(.mg-component-content) {
+/* 按参数定义生成的组件参数区：标签有两三个字（“纠错等级”“模块尺寸”），标签列按内容定宽 */
+.mg-props-form.mg-params-form {
   grid-template-columns: max-content minmax(0, 1fr);
 }
 /* 图片信息：标签有四五个字，标签列按内容定宽 */
 .mg-props-form.mg-image-form {
   grid-template-columns: max-content minmax(0, 1fr);
-}
-.mg-props-form.mg-stamp-form {
-  grid-template-columns: max-content minmax(0, 2fr) max-content minmax(0, 3fr);
-}
-.mg-stamp-form :is(#mg-stamp-preset, #mg-stamp-border, .mg-component-content) {
-  grid-column: span 3;
 }
 .mg-props-form select.mg-input,
 .mg-props-form input.mg-input[type='date'] {

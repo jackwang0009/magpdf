@@ -1685,7 +1685,11 @@ mod tests {
         for entry in entries.flatten() {
             let path = entry.path();
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-            if path.extension().is_none_or(|ext| ext != "ts") || stem == "constants" {
+            // constants.ts 和 componentDefs.ts（magpdf-components 生成）是值，由 index.ts 另外导出
+            if path.extension().is_none_or(|ext| ext != "ts")
+                || stem == "constants"
+                || stem == "componentDefs"
+            {
                 continue;
             }
             assert!(

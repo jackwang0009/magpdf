@@ -13,7 +13,7 @@
 //!   和 ZXing 的识别对过（`tests/prototypes/components/`）。
 //! - 改参数时保留放置的位置（[`ComponentSpec::build`] 的锚点）。日期、勾选框和文字章同时保留旋转和缩放。
 
-use magpdf_components::qr;
+use magpdf_components::{params, qr};
 use magpdf_text::compose::{ComposeError, new_text_object};
 use magpdf_text::fontmatch::Family;
 use pdfium_sys::{DetachedObject, LoadedFont, Matrix, Page, PageObject, Rgba};
@@ -24,8 +24,6 @@ pub use checkbox::CheckboxOptions;
 /// 标记内容的名字。
 pub const MARK: &str = "MagComponent";
 
-/// 文本组件最多几个字。
-const TEXT_MAX_CHARS: usize = 100;
 pub(crate) const PT_PER_MM: f32 = 72.0 / 25.4;
 
 /// 生成组件失败。
@@ -88,36 +86,28 @@ impl ComponentKind {
         }
     }
 
-    /// 组件主尺寸的默认值（pt）。
-    pub fn default_size(self) -> f32 {
+    /// 参数定义（《组件参数定义》，界面按它生成参数区）。
+    pub fn def(self) -> &'static params::ComponentDef {
         match self {
-            Self::Text | Self::Date => 12.0,
-            Self::Checkbox => 3.5 * PT_PER_MM,
-            Self::Code128 => 36.0,
-            Self::Qr => 0.5 * PT_PER_MM,
-            Self::TextStamp => 16.0,
+            Self::Text => &params::TEXT,
+            Self::Date => &params::DATE,
+            Self::Checkbox => &params::CHECKBOX,
+            Self::Code128 => &params::CODE128,
+            Self::Qr => &params::QR,
+            Self::TextStamp => &params::TEXT_STAMP,
         }
+    }
+
+    /// 组件主尺寸的默认值（pt）。参数定义的测试保证每种组件的尺寸都有默认值。
+    pub fn default_size(self) -> f32 {
+        self.def().number_default("size").unwrap_or_default() as f32
     }
 
     /// 没给内容时用的。
     pub fn default_content(self) -> String {
-        let sample = match self {
-            Self::Text => "Text",
-            Self::Date => return date_component::today(),
-            Self::Checkbox => "",
-            Self::Code128 => "SAMPLE-0001",
-            Self::Qr => "SAMPLE-QR-0001",
-            Self::TextStamp => "TELEX RELEASED",
-        };
-        sample.to_owned()
-    }
-
-    fn size_range(self) -> (f32, f32) {
-        match self {
-            Self::Text | Self::Date | Self::TextStamp => (4.0, 200.0),
-            Self::Checkbox => (2.0 * PT_PER_MM, 10.0 * PT_PER_MM),
-            Self::Code128 => (10.0, 300.0),
-            Self::Qr => (0.1 * PT_PER_MM, 10.0 * PT_PER_MM),
+        match self.def().text_default("content") {
+            Some(sample) => sample.to_owned(),
+            None => date_component::today(),
         }
     }
 }
@@ -147,158 +137,86 @@ pub struct ComponentProblem {
 }
 
 impl ComponentSpec {
-    /// 参数能不能生成。
+    /// 参数能不能生成：先按参数定义（[`params::check`]，界面用同一套）检查，再查定义里写不下的。
     pub fn validate(&self) -> Result<(), ComponentProblem> {
-        let content = |message: &str| ComponentProblem {
-            key: "content",
-            message: message.to_owned(),
-        };
-        if self.content.is_empty()
-            && !matches!(self.kind, ComponentKind::Date | ComponentKind::Checkbox)
-        {
-            return Err(content("内容不能是空的"));
-        }
-        if self.kind != ComponentKind::Qr && self.ec_level.is_some() {
-            return Err(ComponentProblem {
-                key: "ecLevel",
-                message: "纠错等级用于 QR 码".to_owned(),
-            });
-        }
-        if self.kind != ComponentKind::Date && self.date_format.is_some() {
-            return Err(ComponentProblem {
-                key: "dateFormat",
-                message: "日期格式用于日期组件".to_owned(),
-            });
-        }
-        if self.kind != ComponentKind::Checkbox && self.checkbox.is_some() {
-            return Err(ComponentProblem {
-                key: "checkbox",
-                message: "这些参数用于勾选框".to_owned(),
-            });
-        }
-        if !matches!(
-            self.kind,
-            ComponentKind::TextStamp | ComponentKind::Checkbox
-        ) && self.color.is_some()
-        {
-            return Err(ComponentProblem {
-                key: "color",
-                message: "此组件不支持这个颜色参数".to_owned(),
-            });
-        }
-        if self.kind != ComponentKind::TextStamp && self.border.is_some() {
-            return Err(ComponentProblem {
-                key: "border",
-                message: "边框参数用于文字章".to_owned(),
-            });
-        }
-        match self.kind {
-            ComponentKind::Text => {
-                if self.content.chars().any(char::is_control) {
-                    return Err(content(
-                        "原型的文本组件只有一行，不能有换行、制表符这类控制字符",
-                    ));
-                }
-                if self.content.chars().count() > TEXT_MAX_CHARS {
-                    return Err(content("文本最多 100 个字"));
-                }
+        let def = self.kind.def();
+        let given: Vec<&'static str> = [
+            ("ecLevel", self.ec_level.is_some()),
+            ("color", self.color.is_some()),
+            ("border", self.border.is_some()),
+            ("dateFormat", self.date_format.is_some()),
+            ("checkbox", self.checkbox.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(key, given)| given.then_some(key))
+        .collect();
+        params::check(def, &given, |key| self.param_value(key)).map_err(|problem| {
+            ComponentProblem {
+                key: problem.key,
+                message: problem.message,
             }
+        })?;
+        match self.kind {
             ComponentKind::Date => {
                 self.formatted_date()?;
             }
-            ComponentKind::Checkbox => {
-                if self.content.chars().any(char::is_control) {
-                    return Err(content("勾选框说明须为单行文字"));
-                }
-                if self.content.chars().count() > TEXT_MAX_CHARS {
-                    return Err(content("勾选框说明最多 100 个字"));
-                }
-            }
-            ComponentKind::Code128 => {
-                if !self.content.chars().all(|c| (' '..='~').contains(&c)) {
-                    return Err(content(
-                        "Code 128 只能编码英文字母、数字和常见符号（ASCII 32–126）",
-                    ));
-                }
-                if self.content.chars().count() > 48 {
-                    return Err(content("条码内容最多 48 个字符"));
-                }
-            }
             ComponentKind::Qr => {
-                if self.content.contains('\0') {
-                    return Err(content("QR 码内容不能包含空字符（NUL）"));
-                }
-                if self.content.len() > qr::MAX_INPUT_BYTES {
-                    return Err(content("内容超出 QR 码的容量"));
-                }
                 self.qr_correction()?;
             }
             ComponentKind::TextStamp => {
-                if self.content.trim().is_empty() {
-                    return Err(content("文字章内容不能是空的"));
-                }
-                if self
-                    .content
-                    .chars()
-                    .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
-                {
-                    return Err(content("文字章内容含有无法显示的控制字符"));
-                }
-                if self.content.chars().count() > TEXT_MAX_CHARS {
-                    return Err(content("文字章最多 100 个字"));
-                }
                 self.stamp_style()?;
             }
-        }
-        let (min, max) = self.kind.size_range();
-        if !(self.size.is_finite() && (min..=max).contains(&self.size)) {
-            let message = match self.kind {
-                ComponentKind::Text | ComponentKind::Date | ComponentKind::TextStamp => {
-                    format!("字号要在 {min}–{max} pt 之间")
-                }
-                ComponentKind::Code128 => format!("条高要在 {min}–{max} pt 之间"),
-                ComponentKind::Qr => "模块尺寸要在 0.1–10 mm 之间".to_owned(),
-                ComponentKind::Checkbox => "框边长要在 2–10 mm 之间".to_owned(),
-            };
-            return Err(ComponentProblem {
-                key: "size",
-                message,
-            });
-        }
-        if self.kind == ComponentKind::Checkbox {
-            self.checkbox_style()?;
+            ComponentKind::Checkbox => {
+                self.checkbox_style()?;
+            }
+            ComponentKind::Text | ComponentKind::Code128 => {}
         }
         Ok(())
+    }
+
+    /// 参数现在的值；没给的（`None`）按定义里的默认值。
+    fn param_value(&self, key: &str) -> Option<params::Value<'_>> {
+        use params::Value;
+        let checkbox = || self.checkbox.as_ref();
+        Some(match key {
+            "content" => Value::Str(&self.content),
+            "size" => Value::Number(f64::from(self.size)),
+            "ecLevel" => Value::Str(self.ec_level.as_deref()?),
+            "color" => Value::Str(self.color.as_deref()?),
+            "border" => Value::Str(self.border.as_deref()?),
+            "dateFormat" => Value::Str(self.date_format.as_deref()?),
+            "checkbox.state" => Value::Str(&checkbox()?.state),
+            "checkbox.labelSide" => Value::Str(&checkbox()?.label_side),
+            "checkbox.lineWidth" => Value::Number(f64::from(checkbox()?.line_width)),
+            "checkbox.fontSize" => Value::Number(f64::from(checkbox()?.font_size)),
+            _ => return None,
+        })
     }
 
     pub fn qr_level(&self) -> Option<&str> {
         (self.kind == ComponentKind::Qr).then(|| self.ec_level.as_deref().unwrap_or("M"))
     }
 
+    /// 文字参数现在的值：没给时按参数定义里的默认值；这种组件没有这个参数时是 `None`。
+    fn text_or_default<'a>(&'a self, given: Option<&'a str>, key: &str) -> Option<&'a str> {
+        let default = self.kind.def().text_default(key)?;
+        Some(given.unwrap_or(default))
+    }
+
     pub fn resolved_date_format(&self) -> Option<&str> {
-        (self.kind == ComponentKind::Date).then(|| {
-            self.date_format
-                .as_deref()
-                .unwrap_or(date_component::DEFAULT_FORMAT)
-        })
+        self.text_or_default(self.date_format.as_deref(), "dateFormat")
     }
 
     fn formatted_date(&self) -> Result<String, ComponentProblem> {
         date_component::render(
             &self.content,
-            self.date_format
-                .as_deref()
+            self.resolved_date_format()
                 .unwrap_or(date_component::DEFAULT_FORMAT),
         )
     }
 
     pub fn resolved_color(&self) -> Option<&str> {
-        let default = match self.kind {
-            ComponentKind::TextStamp => text_stamp::DEFAULT_COLOR,
-            ComponentKind::Checkbox => checkbox::DEFAULT_COLOR,
-            _ => return None,
-        };
-        Some(self.color.as_deref().unwrap_or(default))
+        self.text_or_default(self.color.as_deref(), "color")
     }
 
     pub fn resolved_checkbox(&self) -> Option<CheckboxOptions> {
@@ -309,19 +227,18 @@ impl ComponentSpec {
         checkbox::Style::parse(
             &self.checkbox.clone().unwrap_or_default(),
             self.size,
-            self.color.as_deref().unwrap_or(checkbox::DEFAULT_COLOR),
+            self.resolved_color().unwrap_or_default(),
         )
     }
 
     pub fn stamp_border(&self) -> Option<&str> {
-        (self.kind == ComponentKind::TextStamp)
-            .then(|| self.border.as_deref().unwrap_or(text_stamp::DEFAULT_BORDER))
+        self.text_or_default(self.border.as_deref(), "border")
     }
 
     fn stamp_style(&self) -> Result<text_stamp::Style, ComponentProblem> {
         text_stamp::Style::parse(
-            self.color.as_deref().unwrap_or(text_stamp::DEFAULT_COLOR),
-            self.border.as_deref().unwrap_or(text_stamp::DEFAULT_BORDER),
+            self.resolved_color().unwrap_or_default(),
+            self.stamp_border().unwrap_or_default(),
         )
     }
 

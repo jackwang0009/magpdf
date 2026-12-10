@@ -1,10 +1,10 @@
 use pdfium_sys::{DetachedObject, Matrix, Page, PageObject, Rgba};
 
 use crate::component::{
-    BuildError, ComponentProblem, MARK, PT_PER_MM, build_text, hex_color, rect_subpath,
+    BuildError, ComponentKind, ComponentProblem, MARK, PT_PER_MM, build_text, hex_color,
+    rect_subpath,
 };
 
-pub(crate) const DEFAULT_COLOR: &str = "#000000";
 const LABEL_GAP: f32 = 1.5 * PT_PER_MM;
 
 /// 勾选框的附加参数，长度、字号均用 pt。
@@ -16,13 +16,18 @@ pub struct CheckboxOptions {
     pub font_size: f32,
 }
 
+/// 默认值见参数定义（`magpdf_components::params`）。
 impl Default for CheckboxOptions {
     fn default() -> Self {
+        let def = ComponentKind::Checkbox.def();
+        // 参数定义的测试保证这几项都有默认值
+        let text = |key| def.text_default(key).unwrap_or_default().to_owned();
+        let number = |key| def.number_default(key).unwrap_or_default() as f32;
         Self {
-            state: "empty".to_owned(),
-            label_side: "right".to_owned(),
-            line_width: 0.25 * PT_PER_MM,
-            font_size: 8.0,
+            state: text("checkbox.state"),
+            label_side: text("checkbox.labelSide"),
+            line_width: number("checkbox.lineWidth"),
+            font_size: number("checkbox.fontSize"),
         }
     }
 }

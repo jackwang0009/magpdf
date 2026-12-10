@@ -4,8 +4,6 @@ use pdfium_sys::{DetachedObject, LoadedFont, Matrix, Page, PageObject, Rgba};
 
 use crate::component::{BuildError, ComponentProblem, hex_color, rect_subpath};
 
-pub const DEFAULT_COLOR: &str = "#c62828";
-pub const DEFAULT_BORDER: &str = "double";
 const PADDING: f32 = 2.0 * 72.0 / 25.4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

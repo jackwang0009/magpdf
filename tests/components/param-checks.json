@@ -1,0 +1,509 @@
+{
+  "description": "组件参数检查的例子：引擎（engine/magpdf-components/src/params.rs）和界面（packages/editor/src/document/componentParams.ts）都拿它核对，同样的参数报同样的错。数值按 pt。",
+  "cases": [
+    {
+      "name": "能生成",
+      "kind": "text",
+      "values": {
+        "content": "Hello",
+        "size": 12
+      },
+      "problem": null
+    },
+    {
+      "name": "中文可以写",
+      "kind": "text",
+      "values": {
+        "content": "收货人：上海",
+        "size": 12
+      },
+      "problem": null
+    },
+    {
+      "name": "必填",
+      "kind": "text",
+      "values": {
+        "content": "",
+        "size": 12
+      },
+      "problem": {
+        "key": "content",
+        "message": "内容不能是空的"
+      }
+    },
+    {
+      "name": "只有空格也算空",
+      "kind": "text",
+      "values": {
+        "content": "   ",
+        "size": 12
+      },
+      "problem": {
+        "key": "content",
+        "message": "内容不能是空的"
+      }
+    },
+    {
+      "name": "单行",
+      "kind": "text",
+      "values": {
+        "content": "a\nb",
+        "size": 12
+      },
+      "problem": {
+        "key": "content",
+        "message": "内容只能有一行，不能有换行、制表符这类控制字符"
+      }
+    },
+    {
+      "name": "字数按字符算",
+      "kind": "text",
+      "values": {
+        "content": "字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字",
+        "size": 12
+      },
+      "problem": {
+        "key": "content",
+        "message": "内容最多 100 个字"
+      }
+    },
+    {
+      "name": "正好 100 个字",
+      "kind": "text",
+      "values": {
+        "content": "字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字",
+        "size": 12
+      },
+      "problem": null
+    },
+    {
+      "name": "太小",
+      "kind": "text",
+      "values": {
+        "content": "Hi",
+        "size": 3.9
+      },
+      "problem": {
+        "key": "size",
+        "message": "字号要在 4–200 pt 之间"
+      }
+    },
+    {
+      "name": "太大",
+      "kind": "text",
+      "values": {
+        "content": "Hi",
+        "size": 200.5
+      },
+      "problem": {
+        "key": "size",
+        "message": "字号要在 4–200 pt 之间"
+      }
+    },
+    {
+      "name": "别的组件的参数",
+      "kind": "text",
+      "values": {
+        "content": "Hi",
+        "size": 12,
+        "ecLevel": "M"
+      },
+      "problem": {
+        "key": "ecLevel",
+        "message": "文本没有“ecLevel”这个参数"
+      }
+    },
+    {
+      "name": "勾选框的参数",
+      "kind": "text",
+      "values": {
+        "content": "Hi",
+        "size": 12,
+        "checkbox": {
+          "state": "check"
+        }
+      },
+      "problem": {
+        "key": "checkbox",
+        "message": "文本没有“checkbox”这个参数"
+      }
+    },
+    {
+      "name": "能生成",
+      "kind": "date",
+      "values": {
+        "content": "2026-11-06",
+        "size": 12,
+        "dateFormat": "DD MMM YYYY"
+      },
+      "problem": null
+    },
+    {
+      "name": "闰年",
+      "kind": "date",
+      "values": {
+        "content": "2024-02-29",
+        "size": 12
+      },
+      "problem": null
+    },
+    {
+      "name": "没有这一天",
+      "kind": "date",
+      "values": {
+        "content": "2026-02-30",
+        "size": 12
+      },
+      "problem": {
+        "key": "content",
+        "message": "请选择有效的日期"
+      }
+    },
+    {
+      "name": "没有 0 年",
+      "kind": "date",
+      "values": {
+        "content": "0000-01-01",
+        "size": 12
+      },
+      "problem": {
+        "key": "content",
+        "message": "请选择有效的日期"
+      }
+    },
+    {
+      "name": "格式不在列表里",
+      "kind": "date",
+      "values": {
+        "content": "2026-11-06",
+        "size": 12,
+        "dateFormat": "YYYY"
+      },
+      "problem": {
+        "key": "dateFormat",
+        "message": "格式只能是 YYYY-MM-DD、MMM. DD, YYYY、DD MMM YYYY、DD/MM/YYYY、MM/DD/YYYY、YYYY年M月D日"
+      }
+    },
+    {
+      "name": "能生成",
+      "kind": "checkbox",
+      "values": {
+        "content": "",
+        "size": 9.921259842519685,
+        "checkbox": {
+          "state": "check"
+        }
+      },
+      "problem": null
+    },
+    {
+      "name": "带说明",
+      "kind": "checkbox",
+      "values": {
+        "content": "同意",
+        "size": 9.921259842519685,
+        "color": "#1565C0",
+        "checkbox": {
+          "labelSide": "left",
+          "fontSize": 10
+        }
+      },
+      "problem": null
+    },
+    {
+      "name": "状态",
+      "kind": "checkbox",
+      "values": {
+        "content": "",
+        "size": 9.921259842519685,
+        "checkbox": {
+          "state": "tick"
+        }
+      },
+      "problem": {
+        "key": "checkbox.state",
+        "message": "状态只能是 空框、打勾、打叉"
+      }
+    },
+    {
+      "name": "线宽是 0",
+      "kind": "checkbox",
+      "values": {
+        "content": "",
+        "size": 9.921259842519685,
+        "checkbox": {
+          "lineWidth": 0
+        }
+      },
+      "problem": {
+        "key": "checkbox.lineWidth",
+        "message": "线宽要大于 0 mm"
+      }
+    },
+    {
+      "name": "线宽超过边长的四分之一",
+      "kind": "checkbox",
+      "values": {
+        "content": "",
+        "size": 9.921259842519685,
+        "checkbox": {
+          "lineWidth": 3
+        }
+      },
+      "problem": {
+        "key": "checkbox.lineWidth",
+        "message": "线宽不能超过边长的 25%"
+      }
+    },
+    {
+      "name": "边长按 mm 说",
+      "kind": "checkbox",
+      "values": {
+        "content": "",
+        "size": 5
+      },
+      "problem": {
+        "key": "size",
+        "message": "边长要在 2–10 mm 之间"
+      }
+    },
+    {
+      "name": "说明的字号",
+      "kind": "checkbox",
+      "values": {
+        "content": "",
+        "size": 9.921259842519685,
+        "checkbox": {
+          "fontSize": 300
+        }
+      },
+      "problem": {
+        "key": "checkbox.fontSize",
+        "message": "字号要在 4–200 pt 之间"
+      }
+    },
+    {
+      "name": "颜色",
+      "kind": "checkbox",
+      "values": {
+        "content": "",
+        "size": 9.921259842519685,
+        "color": "red"
+      },
+      "problem": {
+        "key": "color",
+        "message": "颜色要写成 #RRGGBB 的形式"
+      }
+    },
+    {
+      "name": "说明是单行",
+      "kind": "checkbox",
+      "values": {
+        "content": "是\n否",
+        "size": 9.921259842519685
+      },
+      "problem": {
+        "key": "content",
+        "message": "说明只能有一行，不能有换行、制表符这类控制字符"
+      }
+    },
+    {
+      "name": "没有说明时也检查位置",
+      "kind": "checkbox",
+      "values": {
+        "content": "",
+        "size": 9.921259842519685,
+        "checkbox": {
+          "labelSide": "top"
+        }
+      },
+      "problem": {
+        "key": "checkbox.labelSide",
+        "message": "位置只能是 方框左侧、方框右侧"
+      }
+    },
+    {
+      "name": "能生成",
+      "kind": "code128",
+      "values": {
+        "content": "BL-42",
+        "size": 36
+      },
+      "problem": null
+    },
+    {
+      "name": "只能是 ASCII",
+      "kind": "code128",
+      "values": {
+        "content": "提单",
+        "size": 36
+      },
+      "problem": {
+        "key": "content",
+        "message": "内容只能是英文字母、数字和常见符号（ASCII 32–126）"
+      }
+    },
+    {
+      "name": "太长",
+      "kind": "code128",
+      "values": {
+        "content": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "size": 36
+      },
+      "problem": {
+        "key": "content",
+        "message": "内容最多 48 个字"
+      }
+    },
+    {
+      "name": "制表符",
+      "kind": "code128",
+      "values": {
+        "content": "A\tB",
+        "size": 36
+      },
+      "problem": {
+        "key": "content",
+        "message": "内容只能有一行，不能有换行、制表符这类控制字符"
+      }
+    },
+    {
+      "name": "条高",
+      "kind": "code128",
+      "values": {
+        "content": "BL-42",
+        "size": 5
+      },
+      "problem": {
+        "key": "size",
+        "message": "条高要在 10–300 pt 之间"
+      }
+    },
+    {
+      "name": "GS 分隔符可以有",
+      "kind": "qr",
+      "values": {
+        "content": "]Q3\u001d0101234",
+        "size": 1.4173228346456694,
+        "ecLevel": "H"
+      },
+      "problem": null
+    },
+    {
+      "name": "可以多行",
+      "kind": "qr",
+      "values": {
+        "content": "第一行\n第二行",
+        "size": 1.4173228346456694
+      },
+      "problem": null
+    },
+    {
+      "name": "空字符",
+      "kind": "qr",
+      "values": {
+        "content": "A\u0000B",
+        "size": 1.4173228346456694
+      },
+      "problem": {
+        "key": "content",
+        "message": "内容不能包含空字符（NUL）"
+      }
+    },
+    {
+      "name": "模块尺寸按 mm 说",
+      "kind": "qr",
+      "values": {
+        "content": "QR",
+        "size": 0.2
+      },
+      "problem": {
+        "key": "size",
+        "message": "模块尺寸要在 0.1–10 mm 之间"
+      }
+    },
+    {
+      "name": "正好 0.1 mm（按 f32 比较）",
+      "kind": "qr",
+      "values": {
+        "content": "QR",
+        "size": 0.2834645669291339
+      },
+      "problem": null
+    },
+    {
+      "name": "纠错等级",
+      "kind": "qr",
+      "values": {
+        "content": "QR",
+        "size": 1.4173228346456694,
+        "ecLevel": "X"
+      },
+      "problem": {
+        "key": "ecLevel",
+        "message": "纠错等级只能是 L、M、Q、H"
+      }
+    },
+    {
+      "name": "能生成",
+      "kind": "textstamp",
+      "values": {
+        "content": "TELEX\nRELEASED",
+        "size": 16,
+        "color": "#2e7d32",
+        "border": "rounded"
+      },
+      "problem": null
+    },
+    {
+      "name": "只有空白",
+      "kind": "textstamp",
+      "values": {
+        "content": "  \n ",
+        "size": 16
+      },
+      "problem": {
+        "key": "content",
+        "message": "内容不能是空的"
+      }
+    },
+    {
+      "name": "控制字符",
+      "kind": "textstamp",
+      "values": {
+        "content": "PAID\u0007",
+        "size": 16
+      },
+      "problem": {
+        "key": "content",
+        "message": "内容含有无法显示的控制字符"
+      }
+    },
+    {
+      "name": "边框",
+      "kind": "textstamp",
+      "values": {
+        "content": "PAID",
+        "size": 16,
+        "border": "dotted"
+      },
+      "problem": {
+        "key": "border",
+        "message": "边框只能是 无边框、单线、双线、圆角"
+      }
+    },
+    {
+      "name": "别的组件的参数",
+      "kind": "textstamp",
+      "values": {
+        "content": "PAID",
+        "size": 16,
+        "dateFormat": "DD/MM/YYYY"
+      },
+      "problem": {
+        "key": "dateFormat",
+        "message": "文字章没有“dateFormat”这个参数"
+      }
+    }
+  ]
+}

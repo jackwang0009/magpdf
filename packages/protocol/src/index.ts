@@ -2,7 +2,7 @@
  * 界面与引擎之间的协议类型。
  *
  * 消息、事件和错误码在 Rust 侧定义（`engine/magpdf-ipc`），运行 `cargo test -p magpdf-ipc` 时生成到
- * `src/generated/`（方案 3.1：`packages/protocol`，带协议版本号）。这里再导出生成的内容，
+ * `src/generated/`；组件参数定义在 `engine/magpdf-components`，`cargo test -p magpdf-components` 时生成到同一个目录（方案 3.1：`packages/protocol`，带协议版本号）。这里再导出生成的内容，
  * 手写部分只保留生成器给不出的基础类型和判断函数。
  */
 import { PROTOCOL_VERSION } from './generated/constants';
@@ -16,6 +16,9 @@ export {
   PROTOCOL_VERSION,
 } from './generated/constants';
 export type * from './messages';
+// 组件参数定义（《组件参数定义》），由 `cargo test -p magpdf-components` 生成
+export { COMPONENT_DEFS, PARAM_MESSAGES } from './generated/componentDefs';
+export type { Choice, ComponentDef, ParamDef, ParamType } from './generated/componentDefs';
 
 /** 文档版本号：每条命令携带，引擎按版本顺序推送变更事件（方案 3.1 快照同步）。 */
 export type DocumentVersion = number & { readonly __brand: 'DocumentVersion' };

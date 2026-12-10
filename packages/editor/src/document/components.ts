@@ -1,15 +1,11 @@
 import type { CheckboxParams } from '@magpdf/protocol';
 import { mmToPt } from '../geometry';
 import type { Point } from '../geometry';
-import { format, t } from '../i18n';
+import { t } from '../i18n';
 import { code128Bars } from './code128';
-import {
-  DATE_FORMATS,
-  DEFAULT_DATE_FORMAT,
-  formatDate,
-  isDateValue,
-  localDateValue,
-} from './dates';
+import { checkParams, componentDef, givenKeys, paramDefault, readParam } from './componentParams';
+import type { ParamProblem } from './componentParams';
+import { formatDate } from './dates';
 import type { PageObject } from './types';
 
 /**
@@ -25,25 +21,8 @@ export const PLACEABLE_COMPONENTS: readonly PlaceableComponent[] = [
   'qr',
   'textstamp',
 ];
-export const QR_EC_LEVELS = ['L', 'M', 'Q', 'H'] as const;
 export const STAMP_BORDERS = ['none', 'single', 'double', 'rounded'] as const;
 export type StampBorder = (typeof STAMP_BORDERS)[number];
-export const TEXT_STAMP_PRESETS = [
-  { id: 'telexReleased', content: 'TELEX RELEASED' },
-  { id: 'surrendered', content: 'SURRENDERED' },
-  { id: 'original', content: 'ORIGINAL' },
-  { id: 'copy', content: 'COPY' },
-  { id: 'nonNegotiable', content: 'NON-NEGOTIABLE' },
-  { id: 'freightPrepaid', content: 'FREIGHT PREPAID' },
-  { id: 'freightCollect', content: 'FREIGHT COLLECT' },
-  { id: 'shippedOnBoard', content: 'SHIPPED ON BOARD' },
-  { id: 'slcs', content: "SHIPPER'S LOAD, COUNT AND SEAL" },
-] as const;
-export const DEFAULT_STAMP_COLOR = '#c62828';
-export const DEFAULT_STAMP_BORDER: StampBorder = 'double';
-export const CHECKBOX_STATES = ['empty', 'check', 'cross'] as const;
-export const CHECKBOX_LABEL_SIDES = ['left', 'right'] as const;
-export const DEFAULT_CHECKBOX_COLOR = '#000000';
 export const CHECKBOX_LABEL_GAP = mmToPt(1.5);
 
 export interface CheckboxOptions {
@@ -53,11 +32,27 @@ export interface CheckboxOptions {
   readonly fontSize: number;
 }
 
+/** 参数定义里的默认值（文字）。 */
+function textDefault(kind: PlaceableComponent, key: string): string {
+  const value = componentDef(kind)?.params.find((param) => param.key === key)?.default;
+  return typeof value === 'string' ? value : '';
+}
+
+/** 参数定义里的默认值（数值，pt）。 */
+function numberDefault(kind: PlaceableComponent, key: string): number {
+  const value = componentDef(kind)?.params.find((param) => param.key === key)?.default;
+  return typeof value === 'number' ? value : 0;
+}
+
+export const DEFAULT_STAMP_COLOR = textDefault('textstamp', 'color');
+export const DEFAULT_STAMP_BORDER = textDefault('textstamp', 'border') as StampBorder;
+export const DEFAULT_CHECKBOX_COLOR = textDefault('checkbox', 'color');
+
 const CHECKBOX_DEFAULT_OPTIONS: CheckboxOptions = {
-  state: 'empty',
-  labelSide: 'right',
-  lineWidth: mmToPt(0.25),
-  fontSize: 8,
+  state: textDefault('checkbox', 'checkbox.state'),
+  labelSide: textDefault('checkbox', 'checkbox.labelSide'),
+  lineWidth: numberDefault('checkbox', 'checkbox.lineWidth'),
+  fontSize: numberDefault('checkbox', 'checkbox.fontSize'),
 };
 
 export function resolveCheckbox(
@@ -87,163 +82,51 @@ export interface ComponentValues {
   readonly checkbox?: CheckboxParams | null;
 }
 
-/** 新置入时的参数，和引擎的默认值相同。 */
+/**
+ * 新置入时的参数：参数定义（`COMPONENT_DEFS`）里的默认值，和引擎一样。只放主尺寸、内容和这种组件特有的
+ * 几项，勾选框的附加参数放在 `checkbox` 里。
+ */
+function definedDefaults(kind: PlaceableComponent): ComponentValues {
+  const def = componentDef(kind);
+  const values: Record<string, unknown> = { content: '', size: 0 };
+  const checkbox: Record<string, unknown> = {};
+  for (const param of def?.params ?? []) {
+    const value = paramDefault(param);
+    if (param.key.startsWith('checkbox.')) checkbox[param.key.slice('checkbox.'.length)] = value;
+    else values[param.key] = value;
+  }
+  if (Object.keys(checkbox).length > 0) values.checkbox = checkbox;
+  return values as unknown as ComponentValues;
+}
+
+/** 新置入时的参数，和引擎的默认值相同。日期默认当天，见 `componentDefaults`。 */
 export const COMPONENT_DEFAULTS: Readonly<
   Record<Exclude<PlaceableComponent, 'date'>, ComponentValues>
 > = {
-  text: { content: 'Text', size: 12 },
-  checkbox: {
-    content: '',
-    size: mmToPt(3.5),
-    color: DEFAULT_CHECKBOX_COLOR,
-    checkbox: CHECKBOX_DEFAULT_OPTIONS,
-  },
-  code128: { content: 'SAMPLE-0001', size: 36 },
-  qr: { content: 'SAMPLE-QR-0001', size: mmToPt(0.5), ecLevel: 'M' },
-  textstamp: {
-    content: TEXT_STAMP_PRESETS[0].content,
-    size: 16,
-    color: DEFAULT_STAMP_COLOR,
-    border: DEFAULT_STAMP_BORDER,
-  },
+  text: definedDefaults('text'),
+  checkbox: definedDefaults('checkbox'),
+  code128: definedDefaults('code128'),
+  qr: definedDefaults('qr'),
+  textstamp: definedDefaults('textstamp'),
 };
 
 export function componentDefaults(kind: PlaceableComponent): ComponentValues {
-  if (kind === 'date') {
-    return { content: localDateValue(), size: 12, dateFormat: DEFAULT_DATE_FORMAT };
-  }
-  return COMPONENT_DEFAULTS[kind];
+  return kind === 'date' ? definedDefaults(kind) : COMPONENT_DEFAULTS[kind];
 }
-
-const SIZE_RANGE: Readonly<Record<PlaceableComponent, readonly [number, number]>> = {
-  text: [4, 200],
-  date: [4, 200],
-  checkbox: [Math.fround(mmToPt(2)), Math.fround(mmToPt(10))],
-  code128: [10, 300],
-  qr: [Math.fround(mmToPt(0.1)), Math.fround(mmToPt(10))],
-  textstamp: [4, 200],
-};
-
-const CODE128_MAX_LENGTH = 48;
-const TEXT_MAX_LENGTH = 100;
-const QR_MAX_INPUT_BYTES = 7089;
 
 /** 从组件面板拖到画布上时，`dataTransfer` 里放组件种类用的类型。 */
 export const COMPONENT_DRAG_TYPE = 'application/x-magpdf-component';
 
-export interface ComponentProblem {
-  readonly key: keyof ComponentValues | `checkbox.${keyof CheckboxOptions}`;
-  readonly message: string;
-}
+export type ComponentProblem = ParamProblem;
 
-/** 参数能不能生成；不能时给出出错的参数和可以直接显示的说明。 */
+/** 参数能不能生成；不能时给出出错的参数和可以直接显示的说明（按参数定义，和引擎一样）。 */
 export function checkComponent(
   kind: PlaceableComponent,
   values: ComponentValues,
 ): ComponentProblem | null {
-  const strings = t.componentChecks;
-  if (values.content.length === 0 && kind !== 'date' && kind !== 'checkbox') {
-    return { key: 'content', message: strings.empty };
-  }
-  if (kind === 'qr') {
-    if (values.content.includes('\0')) return { key: 'content', message: strings.qrNul };
-    if (
-      values.content.length > QR_MAX_INPUT_BYTES ||
-      new TextEncoder().encode(values.content).length > QR_MAX_INPUT_BYTES
-    ) {
-      return { key: 'content', message: strings.qrTooLong };
-    }
-    if (values.ecLevel != null && !QR_EC_LEVELS.some((level) => level === values.ecLevel)) {
-      return { key: 'ecLevel', message: strings.qrEcLevel };
-    }
-  } else if (values.ecLevel != null) {
-    return { key: 'ecLevel', message: strings.qrOnlyEcLevel };
-  }
-  if (kind !== 'date' && values.dateFormat != null) {
-    return { key: 'dateFormat', message: strings.dateOnlyFormat };
-  }
-  if (kind !== 'checkbox' && values.checkbox != null) {
-    return { key: 'checkbox', message: strings.checkboxOnly };
-  }
-  if (kind === 'text') {
-    // 中文可以写：引擎会嵌一份系统字体的子集；只有一行，不能有控制字符
-    if (/\p{Cc}/u.test(values.content)) {
-      return { key: 'content', message: strings.textControl };
-    }
-    if ([...values.content].length > TEXT_MAX_LENGTH) {
-      return { key: 'content', message: format(strings.textTooLong, { n: TEXT_MAX_LENGTH }) };
-    }
-  } else if (kind === 'date') {
-    if (!isDateValue(values.content)) return { key: 'content', message: strings.dateValue };
-    if (values.dateFormat != null && !DATE_FORMATS.some((entry) => entry === values.dateFormat)) {
-      return { key: 'dateFormat', message: strings.dateFormat };
-    }
-  } else if (kind === 'checkbox') {
-    if (/\p{Cc}/u.test(values.content))
-      return { key: 'content', message: strings.checkboxLabelLine };
-    if ([...values.content].length > TEXT_MAX_LENGTH) {
-      return { key: 'content', message: strings.checkboxLabelLength };
-    }
-  } else if (kind === 'code128') {
-    if (!/^[\x20-\x7e]*$/.test(values.content)) {
-      return { key: 'content', message: strings.code128AsciiOnly };
-    }
-    if (values.content.length > CODE128_MAX_LENGTH) {
-      return { key: 'content', message: format(strings.tooLong, { n: CODE128_MAX_LENGTH }) };
-    }
-  } else if (kind === 'textstamp') {
-    const visible = values.content.trim();
-    if (!visible) return { key: 'content', message: strings.stampEmpty };
-    if (/\p{Cc}/u.test(values.content.replace(/[\r\n\t]/g, ''))) {
-      return { key: 'content', message: strings.stampControl };
-    }
-    if ([...values.content].length > TEXT_MAX_LENGTH) {
-      return { key: 'content', message: strings.stampTooLong };
-    }
-    if (values.color != null && !/^#[0-9a-f]{6}$/i.test(values.color)) {
-      return { key: 'color', message: strings.hexColor };
-    }
-    if (values.border != null && !STAMP_BORDERS.some((border) => border === values.border)) {
-      return { key: 'border', message: strings.stampBorder };
-    }
-  }
-  const [min, max] = SIZE_RANGE[kind];
-  // 和引擎一样，按 f32 精度比较以毫米输入的主尺寸。
-  const size = kind === 'qr' || kind === 'checkbox' ? Math.fround(values.size) : values.size;
-  if (!Number.isFinite(size) || size < min || size > max) {
-    return {
-      key: 'size',
-      message:
-        kind === 'qr'
-          ? strings.qrModuleRange
-          : kind === 'checkbox'
-            ? strings.checkboxSize
-            : format(strings.sizeRange, { what: sizeLabel(kind), min, max }),
-    };
-  }
-  if (kind === 'checkbox') {
-    const options = resolveCheckbox(values.checkbox);
-    if (!CHECKBOX_STATES.some((state) => state === options.state)) {
-      return { key: 'checkbox.state', message: strings.checkboxState };
-    }
-    if (!CHECKBOX_LABEL_SIDES.some((side) => side === options.labelSide)) {
-      return { key: 'checkbox.labelSide', message: strings.checkboxLabelSide };
-    }
-    const line = Math.fround(options.lineWidth);
-    if (!Number.isFinite(line) || line <= 0 || line > size / 4) {
-      return { key: 'checkbox.lineWidth', message: strings.checkboxLineWidth };
-    }
-    if (!Number.isFinite(options.fontSize) || options.fontSize < 4 || options.fontSize > 200) {
-      return {
-        key: 'checkbox.fontSize',
-        message: format(strings.sizeRange, { what: t.properties.fontSize, min: 4, max: 200 }),
-      };
-    }
-    if (values.color != null && !/^#[0-9a-f]{6}$/i.test(values.color)) {
-      return { key: 'color', message: strings.hexColor };
-    }
-  }
-  return null;
+  const def = componentDef(kind);
+  if (!def) return null;
+  return checkParams(def, givenKeys(values), (key) => readParam(values, key));
 }
 
 /** 组件在图层面板、属性面板里的名字。 */
@@ -361,17 +244,4 @@ export function mockComponentObject(
     },
     appearance: { kind: 'text', text, fontSize: values.size, color: '#000000' },
   };
-}
-
-/** 尺寸字段的界面名称。 */
-export function sizeLabel(kind: PlaceableComponent): string {
-  const labels = {
-    text: t.properties.fontSize,
-    date: t.properties.fontSize,
-    checkbox: t.checkbox.boxSize,
-    code128: t.properties.barHeight,
-    qr: t.properties.moduleSize,
-    textstamp: t.properties.fontSize,
-  };
-  return labels[kind];
 }
