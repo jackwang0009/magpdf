@@ -38,6 +38,7 @@ export type CommandId =
   | 'page.rotateRight'
   | 'page.rotateLeft'
   | 'page.rotateHalf'
+  | 'page.resetCrop'
   | 'page.extract'
   | 'file.new'
   | 'file.open'

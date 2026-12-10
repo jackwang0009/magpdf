@@ -37,6 +37,7 @@ import type {
   PageInsertParams,
   PageMoveParams,
   PageRotateParams,
+  PageSetCropBoxParams,
   RenderThumbnailParams,
   RenderThumbnailResult,
   RpcError,
@@ -86,7 +87,10 @@ export interface FakePage {
   width: number;
   height: number;
   rotate: number;
-  readonly cropBox: UserBox;
+  /** 可见区域（`page.setCropBox` 改它，显示尺寸跟着变） */
+  cropBox: UserBox;
+  /** 整个页面；没有就是第一次裁剪之前的 `cropBox` */
+  mediaBox?: UserBox;
   objects: FakeObject[];
   /** 为真时这一页通不过保真校验：修改命令被拒绝，校验的结论是“只能叠加内容” */
   overlayOnly?: boolean;
@@ -242,6 +246,8 @@ export class FakeEngine {
         return this.transform(params as EditTransformParams);
       case METHOD.PAGE_ROTATE:
         return this.rotatePages(params as PageRotateParams);
+      case METHOD.PAGE_SET_CROP_BOX:
+        return this.cropPages(params as PageSetCropBoxParams);
       case METHOD.PAGE_DELETE:
         return this.deletePages(params as PageDeleteParams);
       case METHOD.PAGE_MOVE:
@@ -509,6 +515,55 @@ export class FakeEngine {
       pagesChanged: true,
       forward: () => turn(turns),
       backward: () => turn(-turns),
+    });
+  }
+
+  /**
+   * 裁剪：可见区域换成 `rect` 和整个页面的交集（null 是整个页面），显示尺寸跟着变；和现在一样的页跳过，太小的
+   * 报错（和真引擎一样）。
+   */
+  private cropPages(params: PageSetCropBoxParams): EditResult {
+    const document = this.document(params.docId);
+    this.checkVersion(document, params.baseVersion);
+    if (params.pageIds.length === 0) throw invalid('pageIds 不能是空的');
+    const changes: { page: FakePage; before: UserBox; after: UserBox }[] = [];
+    for (const pageId of new Set(params.pageIds)) {
+      const page = document.pages.find((p) => p.pageId === pageId);
+      if (!page) throw invalid(`页面 ${pageId} 不存在`);
+      const media = page.mediaBox ?? page.cropBox;
+      const r = params.rect;
+      const after: UserBox = r
+        ? [
+            Math.max(Math.min(r[0], r[2]), media[0]),
+            Math.max(Math.min(r[1], r[3]), media[1]),
+            Math.min(Math.max(r[0], r[2]), media[2]),
+            Math.min(Math.max(r[1], r[3]), media[3]),
+          ]
+        : [...media];
+      if (after[2] - after[0] < 3 || after[3] - after[1] < 3) throw invalid('裁剪后太小了');
+      if (after.every((v, i) => Math.abs(v - page.cropBox[i]!) < 0.01)) continue;
+      page.mediaBox = media;
+      changes.push({ page, before: page.cropBox, after });
+    }
+    if (changes.length === 0) return { version: document.version };
+    const set = (pick: 'before' | 'after') => {
+      for (const change of changes) {
+        const { page } = change;
+        page.cropBox = change[pick];
+        const [l, b, r, t] = page.cropBox;
+        const turned = page.rotate % 180 !== 0;
+        page.width = turned ? t - b : r - l;
+        page.height = turned ? r - l : t - b;
+      }
+    };
+    const verb = params.rect ? '裁剪' : '取消裁剪';
+    const first = document.pages.indexOf(changes[0]!.page);
+    return this.commit(document, {
+      label: changes.length === 1 ? `${verb}第 ${first + 1} 页` : `${verb} ${changes.length} 页`,
+      pages: changes.map((change) => document.pages.indexOf(change.page)),
+      pagesChanged: true,
+      forward: () => set('after'),
+      backward: () => set('before'),
     });
   }
 

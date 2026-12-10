@@ -75,6 +75,8 @@ export interface InteractionOverlay {
   readonly rotation?: number;
   /** 缩放工具的框选矩形 */
   readonly zoomRect?: Rect;
+  /** 裁剪工具：在哪一页上画、画出来的框（都是文档坐标）。页面上框外的部分压暗 */
+  readonly crop?: { readonly page: Rect; readonly rect: Rect };
 }
 
 export type ToolEffect =
@@ -105,6 +107,12 @@ export type ToolEffect =
       readonly degrees: number;
     }
   | { readonly type: 'deleteObjects'; readonly ids: readonly string[] }
+  | {
+      readonly type: 'cropPage';
+      readonly page: number;
+      /** 留下的部分，这一页现在的页面坐标（pt，左上角为原点） */
+      readonly rect: Rect;
+    }
   | { readonly type: 'setView'; readonly view: ViewState }
   | { readonly type: 'setTool'; readonly tool: ToolId }
   | { readonly type: 'overlay'; readonly overlay: InteractionOverlay | null }

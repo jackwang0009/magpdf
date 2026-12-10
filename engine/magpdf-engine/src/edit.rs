@@ -257,6 +257,13 @@ enum Atom {
         before: i32,
         after: i32,
     },
+    /// 改一页的可见区域：写进页面字典的 `/CropBox`（PDF 用户空间，未经旋转）。`before` 是改之前的可见区域
+    /// （CropBox 与 MediaBox 的交集）：原来没有 CropBox 的页撤销后写的是整个 MediaBox，看上去一样。
+    Crop {
+        page: usize,
+        before: Rect,
+        after: Rect,
+    },
     /// 改页面的先后（删除、重排页面）：整份页序换成另一份（见 `Session::order`）。
     Order {
         before: Vec<usize>,
@@ -1104,6 +1111,85 @@ impl<'lib> Session<'lib> {
         Ok(log.finish(self.version))
     }
 
+    /// 裁剪这几页（《接口协议》6.2 `page.setCropBox`）：可见区域改成 `rect`（PDF 用户空间，未经旋转）和 MediaBox
+    /// 的交集；`rect` 为 `None` 时取消裁剪，可见区域回到整个 MediaBox。只改页面字典的 `/CropBox`，内容不动，所以
+    /// 只能叠加内容的页也能裁。和现在一样的页跳过，都一样时什么也不做；交集不到 3pt 宽或高的报错（ISO 32000-1
+    /// 附录 C：页面的边长至少 3 个单位）。页序号要在范围内（调用方查过）。
+    pub fn crop_pages(&mut self, pages: &[usize], rect: Option<Rect>) -> Result<Change> {
+        let mut unique: Vec<usize> = pages.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        let wanted = rect.map(|r| Rect {
+            left: r.left.min(r.right),
+            bottom: r.bottom.min(r.top),
+            right: r.left.max(r.right),
+            top: r.bottom.max(r.top),
+        });
+        let mut atoms = Vec::with_capacity(unique.len());
+        for &page in &unique {
+            self.doc.release_pages(KEPT_PAGES);
+            let handle = self.doc.keep_page(page)?;
+            let media = handle.media_box();
+            let before = handle.bounding_box().unwrap_or(media);
+            let after = match wanted {
+                None => media,
+                Some(r) => Rect {
+                    left: r.left.max(media.left),
+                    bottom: r.bottom.max(media.bottom),
+                    right: r.right.min(media.right),
+                    top: r.top.min(media.top),
+                },
+            };
+            if after.width() < 3.0 || after.height() < 3.0 {
+                return Err(EditError::Pages(format!(
+                    "第 {} 页裁剪后太小了：至少要 3pt 宽、3pt 高",
+                    page + 1
+                )));
+            }
+            let same = |a: f32, b: f32| (a - b).abs() < 0.01;
+            if same(before.left, after.left)
+                && same(before.bottom, after.bottom)
+                && same(before.right, after.right)
+                && same(before.top, after.top)
+            {
+                continue;
+            }
+            atoms.push(Atom::Crop {
+                page,
+                before,
+                after,
+            });
+        }
+        if atoms.is_empty() {
+            return Ok(Change {
+                version: self.version,
+                pages: Vec::new(),
+                pages_changed: false,
+            });
+        }
+        let mut log = ChangeLog::default();
+        for i in 0..atoms.len() {
+            if let Err(error) = self.apply(&mut atoms[i], true, &mut log) {
+                let mut scratch = ChangeLog::default();
+                for atom in atoms[..i].iter_mut().rev() {
+                    let _ = self.apply(atom, false, &mut scratch);
+                }
+                return Err(error);
+            }
+        }
+        let verb = if rect.is_some() {
+            "裁剪"
+        } else {
+            "取消裁剪"
+        };
+        let label = match atoms.as_slice() {
+            [Atom::Crop { page, .. }] => format!("{verb}第 {} 页", page + 1),
+            _ => format!("{verb} {} 页", atoms.len()),
+        };
+        self.record(label, atoms);
+        Ok(log.finish(self.version))
+    }
+
     /// 在第 `at` 页插入一页空白页（《接口协议》6.2 `page.insert`），`width`、`height` 是页面的宽高（pt）。新页加在
     /// PDFium 文档的最后，再排进页序（见 `order`）；撤销时从页序里拿掉，页面留在 PDFium 的文档里，重做时放回来。
     /// 新页是自己建的，上面的对象都能改：不用做保真校验。
@@ -1726,6 +1812,19 @@ impl<'lib> Session<'lib> {
                 log.painted(page, None);
                 log.pages_changed = true;
             }
+            Atom::Crop {
+                page,
+                before,
+                after,
+            } => {
+                let page = *page;
+                let rect = if forward { *after } else { *before };
+                self.doc.release_pages(KEPT_PAGES);
+                self.doc.keep_page(page)?.set_crop_box(rect);
+                log.page(page);
+                log.painted(page, None);
+                log.pages_changed = true;
+            }
             Atom::Order { before, after } => {
                 self.order = if forward {
                     after.clone()
@@ -2317,6 +2416,82 @@ mod tests {
             let nothing = session.rotate_pages(&[0], 4).unwrap();
             assert!(nothing.pages.is_empty() && !nothing.pages_changed);
             assert_eq!(session.version(), version);
+        });
+    }
+
+    /// 裁剪页面：显示尺寸跟着可见区域变、`pages_changed`、对象在用户空间里没动；超出 MediaBox 的部分去掉；
+    /// 撤销、重做；取消裁剪回到整个 MediaBox；和现在一样什么也不做；太小的报错。
+    #[test]
+    fn pages_are_cropped_and_restored() {
+        with_session(|session| {
+            let bounds = session.objects(0).unwrap()[0].bounds;
+            let shown = |session: &Session<'_>| {
+                let page = session.doc.page(0).unwrap();
+                let b = page.bounding_box().unwrap();
+                (
+                    page.width().round(),
+                    page.height().round(),
+                    [b.left, b.bottom, b.right, b.top].map(f32::round),
+                )
+            };
+            assert_eq!(shown(session), (200.0, 100.0, [0.0, 0.0, 200.0, 100.0]));
+            let rect = |left, bottom, right, top| Rect {
+                left,
+                bottom,
+                right,
+                top,
+            };
+
+            // 角点写反了也行；右边超出 MediaBox 的部分去掉
+            let change = session
+                .crop_pages(&[0, 0], Some(rect(250.0, 80.0, 5.0, 20.0)))
+                .unwrap();
+            assert!(change.pages_changed);
+            assert_eq!(change.version, 1);
+            assert_eq!(change.pages.len(), 1);
+            assert_eq!(change.pages[0].area, None, "整页重画");
+            assert_eq!(shown(session), (195.0, 60.0, [5.0, 20.0, 200.0, 80.0]));
+            assert_eq!(session.objects(0).unwrap()[0].bounds, bounds);
+            assert_eq!(
+                session.history().entries.last().unwrap().label,
+                "裁剪第 1 页"
+            );
+
+            // 转过的页：显示尺寸是转过之后的
+            session.rotate_pages(&[0], 1).unwrap();
+            assert_eq!(shown(session).0, 60.0);
+            session.undo().unwrap();
+
+            session.undo().unwrap();
+            assert_eq!(shown(session), (200.0, 100.0, [0.0, 0.0, 200.0, 100.0]));
+            session.redo().unwrap();
+            assert_eq!(shown(session).2, [5.0, 20.0, 200.0, 80.0]);
+
+            let version = session.version();
+            let nothing = session
+                .crop_pages(&[0], Some(rect(5.0, 20.0, 200.0, 80.0)))
+                .unwrap();
+            assert!(nothing.pages.is_empty() && !nothing.pages_changed);
+            assert_eq!(session.version(), version);
+
+            assert!(matches!(
+                session.crop_pages(&[0], Some(rect(10.0, 10.0, 12.0, 90.0))),
+                Err(EditError::Pages(_))
+            ));
+            assert!(matches!(
+                session.crop_pages(&[0], Some(rect(300.0, 0.0, 400.0, 100.0))),
+                Err(EditError::Pages(_))
+            ));
+            assert_eq!(session.version(), version);
+
+            session.crop_pages(&[0], None).unwrap();
+            assert_eq!(shown(session), (200.0, 100.0, [0.0, 0.0, 200.0, 100.0]));
+            assert_eq!(
+                session.history().entries.last().unwrap().label,
+                "取消裁剪第 1 页"
+            );
+            let nothing = session.crop_pages(&[0], None).unwrap();
+            assert!(!nothing.pages_changed);
         });
     }
 

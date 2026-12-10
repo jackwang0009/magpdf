@@ -26,6 +26,8 @@ export function pageAbilities(host: EditorHost | null, documentId: string | null
   const editable = Boolean(documentId && host?.documentEditor(documentId));
   return {
     rotate: editable && Boolean(host?.rotatePages),
+    // 裁剪和旋转一样只改页面字典，只能叠加内容的页也行
+    resetCrop: editable && Boolean(host?.resetCropBox),
     delete: editable && Boolean(host?.deletePages),
     move: editable && Boolean(host?.movePages),
     insertBlank: editable && Boolean(host?.insertBlankPage),
@@ -48,6 +50,11 @@ function show(target: PageTarget, pages: readonly number[], current: number): vo
 /** 转这几页（`angle` 是 90 的倍数，正的顺时针）。 */
 export function rotatePages(target: PageTarget, chosen: readonly number[], angle: number): void {
   void target.host?.rotatePages?.(target.documentId, chosen, angle);
+}
+
+/** 取消这几页的裁剪：可见区域回到整个 MediaBox。 */
+export function resetCropBox(target: PageTarget, chosen: readonly number[]): Promise<boolean> {
+  return target.host?.resetCropBox?.(target.documentId, chosen) ?? Promise.resolve(false);
 }
 
 /** 在第 `at` 页插入一页和第 `like` 页一样大的空白页；插完选中它、翻过去。 */

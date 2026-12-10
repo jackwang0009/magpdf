@@ -192,6 +192,40 @@ impl<'doc> Page<'doc> {
         unsafe { raw::FPDFPage_SetRotation(self.handle, rotation.rem_euclid(4)) }
     }
 
+    /// 页面的 MediaBox（PDF 用户空间，未经旋转），角点已经按大小排好。没有或者是空的时候和 PDFium 一样按
+    /// 612×792。
+    pub fn media_box(&self) -> Rect {
+        let (mut left, mut bottom, mut right, mut top) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        // SAFETY: handle 有效，四个指针都指向可写的 f32。
+        let ok = unsafe {
+            raw::FPDFPage_GetMediaBox(self.handle, &mut left, &mut bottom, &mut right, &mut top)
+        };
+        let rect = Rect {
+            left: left.min(right),
+            bottom: bottom.min(top),
+            right: left.max(right),
+            top: bottom.max(top),
+        };
+        if ok == 0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return Rect {
+                left: 0.0,
+                bottom: 0.0,
+                right: 612.0,
+                top: 792.0,
+            };
+        }
+        rect
+    }
+
+    /// 改页面的 CropBox（页面字典的 `/CropBox`）。之后 [`Page::bounding_box`] 是它和 MediaBox 的交集，
+    /// [`Page::width`]、[`Page::height`] 跟着变；内容不动。
+    pub fn set_crop_box(&self, rect: Rect) {
+        // SAFETY: handle 有效；PDFium 改页面字典的 /CropBox，并按它更新页面尺寸。
+        unsafe {
+            raw::FPDFPage_SetCropBox(self.handle, rect.left, rect.bottom, rect.right, rect.top)
+        }
+    }
+
     /// 页面的可见区域（PDF 用户空间，未经旋转）：CropBox 与 MediaBox 的交集，角点已经按大小排好。
     /// 对象坐标换算到显示坐标要用它的原点和页面旋转，[`Page::width`]、[`Page::height`] 是换算之后的尺寸。
     pub fn bounding_box(&self) -> Option<Rect> {

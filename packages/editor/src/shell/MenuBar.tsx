@@ -214,6 +214,12 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
           command: 'page.rotateHalf',
           disabled: !pages.rotate,
         },
+        {
+          id: 'resetCrop',
+          label: t.menuItems.resetCrop,
+          command: 'page.resetCrop',
+          disabled: !pages.resetCrop,
+        },
         { id: 'pageSep2', label: '', separator: true },
         {
           id: 'extractPages',

@@ -39,6 +39,7 @@ function scene(overrides: Partial<OverlayScene>): OverlayScene {
     handles: true,
     marquee: null,
     zoomRect: null,
+    crop: null,
     preview: [],
     rotation: null,
     scrollbars: { vertical: null, horizontal: null },
@@ -93,5 +94,23 @@ describe('叠加层：识别文字的查找高亮', () => {
     drawOverlay(ctx, scene({}));
     expect(count('fill')).toBe(0);
     expect(count('stroke')).toBe(0);
+  });
+});
+
+describe('叠加层：裁剪框', () => {
+  it('页面上框外的部分压暗（一次奇偶填充），框描一圈边', () => {
+    const { ctx, count } = recordingContext();
+    drawOverlay(
+      ctx,
+      scene({
+        crop: {
+          page: { x: 50, y: 40, width: 400, height: 500 },
+          rect: { x: 100, y: 100, width: 200, height: 80 },
+        },
+      }),
+    );
+    expect(count('fill')).toBe(1);
+    expect(count('rect')).toBeGreaterThanOrEqual(2);
+    expect(count('strokeRect')).toBe(1);
   });
 });

@@ -60,6 +60,7 @@ interface FakeHost extends EditorHost {
   readonly inserted: unknown[][];
   readonly insertedFiles: unknown[][];
   readonly extracted: unknown[][];
+  readonly uncropped: unknown[][];
 }
 
 function fakeHost(editable = true): FakeHost {
@@ -71,7 +72,9 @@ function fakeHost(editable = true): FakeHost {
   const inserted: unknown[][] = [];
   const insertedFiles: unknown[][] = [];
   const extracted: unknown[][] = [];
+  const uncropped: unknown[][] = [];
   return {
+    uncropped,
     thumbnails,
     recognized,
     rotated,
@@ -95,6 +98,10 @@ function fakeHost(editable = true): FakeHost {
     rotatePages: (...args) => {
       rotated.push(args);
       return Promise.resolve();
+    },
+    resetCropBox: (...args) => {
+      uncropped.push(args);
+      return Promise.resolve(true);
     },
     // 像引擎会话一样：页面列表换成删过之后的，再完成
     deletePages: (documentId, pages) => {
@@ -373,6 +380,22 @@ describe('PagesPanel', () => {
     ]);
   });
 
+  it('右键「取消裁剪」：选中的几页', async () => {
+    const host = fakeHost();
+    await render(host);
+    click(rows()[0]!);
+    click(rows()[2]!, { ctrlKey: true });
+    openMenuOn(2);
+    click(menuItem(format(t.pages.resetCropSome, { n: 2 })));
+    openMenuOn(3);
+    click(menuItem(t.pages.resetCrop));
+    expect(host.uncropped).toEqual([
+      [ID, [0, 2]],
+      [ID, [3]],
+    ]);
+    expect(document.querySelector('.mg-page-context-menu')).toBeNull();
+  });
+
   it('右键「删除页面」删掉选中的页，之后选中并翻到顶上那个位置的页；全选时不能删', async () => {
     const host = fakeHost();
     await render(host);
@@ -533,6 +556,7 @@ describe('PagesPanel', () => {
     for (const label of [
       t.pages.rotateRight,
       t.pages.rotateLeft,
+      t.pages.resetCrop,
       t.pages.insertBefore,
       t.pages.insertAfter,
       t.pages.insertFile,

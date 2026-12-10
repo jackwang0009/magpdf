@@ -1,4 +1,4 @@
-import type { Point } from '../geometry';
+import type { Point, Rect } from '../geometry';
 import type { ComponentValues, PlaceableComponent } from './components';
 import type { Matrix } from './pageSpace';
 import type { ImageKind } from './types';
@@ -49,6 +49,11 @@ export interface DocumentEditor {
   placeImage?(page: number, file: File, at: Point, kind?: ImageKind): void;
   /** 改图片印章、签名的不透明度（0.3–1）。 */
   setImageOpacity?(id: string, opacity: number): void;
+  /**
+   * 裁剪一页：只留 `rect`（这一页现在的页面坐标，pt）里的部分。改的是页面的可见区域，内容不动；页面不先改，
+   * 新的尺寸随页面列表回来。
+   */
+  cropPage?(page: number, rect: Rect): void;
   /** 改组件参数，只给要改的项。按新参数重新生成，左上角不动。 */
   updateComponent(id: string, values: Partial<ComponentValues>): void;
   /** 读文字对象的文字。不是文字对象（或者是文本组件）时为 null。这一个要等引擎。 */

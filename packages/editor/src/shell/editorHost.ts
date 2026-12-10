@@ -84,6 +84,12 @@ export interface EditorHost {
    * 说一声；返回的 Promise 得到有没有存成，不会拒绝。
    */
   extractPages?(documentId: string, pages: readonly number[]): Promise<boolean>;
+  /**
+   * 取消裁剪：这几页的可见区域回到整个 MediaBox（`page.setCropBox`，`rect` 为 null），可以撤销。新的页面尺寸到了
+   * 才完成；返回的 Promise 得到有没有变（都没裁过时为 false），不会拒绝。裁剪本身走画布上的裁剪工具
+   * （{@link DocumentEditor.cropPage}）。
+   */
+  resetCropBox?(documentId: string, pages: readonly number[]): Promise<boolean>;
   /** 用户要关掉整个程序（点了窗口的关闭按钮、Alt+F4）。外壳问过要不要保存再调 {@link exit}。返回取消订阅的函数。 */
   onExitRequest?(listener: () => void): () => void;
   /** 关掉程序（外壳已经问过要不要保存）。 */

@@ -193,6 +193,7 @@ describe('菜单栏：页面', () => {
     t.menuItems.rotatePageRight,
     t.menuItems.rotatePageLeft,
     t.menuItems.rotatePageHalf,
+    t.menuItems.resetCrop,
     t.menuItems.extractPages,
   ];
 
@@ -204,6 +205,7 @@ describe('菜单栏：页面', () => {
       insertPagesFromFile: () => Promise.resolve(true),
       deletePages: () => Promise.resolve(),
       rotatePages: () => Promise.resolve(),
+      resetCropBox: () => Promise.resolve(true),
       extractPages: () => Promise.resolve(true),
     };
     const view = openPageMenu(host, run);

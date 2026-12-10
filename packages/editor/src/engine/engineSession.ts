@@ -43,6 +43,7 @@ import type {
   PageInsertParams,
   PageMoveParams,
   PageRotateParams,
+  PageSetCropBoxParams,
   RenderThumbnailParams,
   RenderThumbnailResult,
   RpcError,
@@ -618,6 +619,79 @@ export class EngineSession implements EditorHost {
     });
   }
 
+  /** 取消裁剪（见 {@link EditorHost.resetCropBox}）。和删页一样等新的页面列表到了才完成。 */
+  resetCropBox(documentId: string, pages: readonly number[]): Promise<boolean> {
+    const document = this.documents.get(documentId);
+    const indices = [...new Set(pages)].filter((index) => document?.pages[index]);
+    if (!document || indices.length === 0) return Promise.resolve(false);
+    const chosen = indices.map((index) => document.pages[index]!);
+    return new Promise((done) => {
+      let changed = false;
+      this.enqueue(document, indices, async () => {
+        try {
+          changed = await this.setCropBox(document, chosen, null);
+        } finally {
+          done(changed);
+        }
+      });
+    });
+  }
+
+  /**
+   * 裁剪一页（画布上的裁剪工具，见 {@link DocumentEditor.cropPage}）：`rect` 是用户画框时这一页的页面坐标，按那时
+   * 的显示矩阵换成 PDF 用户空间发给引擎。页面不先改，`doc.changed` 带着新的显示尺寸到了再照着排。
+   */
+  private cropPage(document: EngineDocument, index: number, rect: Rect): void {
+    const page = document.pages[index];
+    if (!page) return;
+    const shown = page.display;
+    this.enqueue(document, [index], async () => {
+      const display = shown ?? (await this.displayOf(document, page));
+      const back = display && invertMatrix(display);
+      if (!back) return;
+      const p = applyMatrix(back, rect.x, rect.y);
+      const q = applyMatrix(back, rect.x + rect.width, rect.y + rect.height);
+      const box: [number, number, number, number] = [
+        Math.min(p.x, q.x),
+        Math.min(p.y, q.y),
+        Math.max(p.x, q.x),
+        Math.max(p.y, q.y),
+      ];
+      await this.setCropBox(document, [page], box);
+    });
+  }
+
+  /** 这一页现在的显示矩阵：取过就用取过的，没取过（或者页面刚变过）问引擎。文档关了、引擎重启了时为 null。 */
+  private async displayOf(document: EngineDocument, page: EnginePage): Promise<Matrix | null> {
+    const docId = document.docId;
+    if (docId === null) return null;
+    const params: DocSnapshotParams = { docId, pageIds: [page.pageId] };
+    const info = (await this.transport.request<DocSnapshot>(METHOD.DOC_SNAPSHOT, params)).pages[0];
+    if (!info?.cropBox || info.rotate === undefined || info.rotate === null) return null;
+    return displayMatrix({ cropBox: info.cropBox, rotate: info.rotate });
+  }
+
+  /**
+   * 发 `page.setCropBox`，等新的页面列表到了。返回可见区域变了没有：和现在一样时引擎什么也不做，版本号不变；
+   * 引擎重启、文档关了也算没变。
+   */
+  private async setCropBox(
+    document: EngineDocument,
+    pages: readonly EnginePage[],
+    rect: [number, number, number, number] | null,
+  ): Promise<boolean> {
+    const pageIds = pages.map((page) => page.pageId);
+    let base = -1;
+    const result = await this.command(document, METHOD.PAGE_SET_CROP_BOX, (docId, baseVersion) => {
+      base = baseVersion;
+      const params: PageSetCropBoxParams = { docId, baseVersion, pageIds, rect };
+      return params;
+    });
+    if (result.version === base) return false;
+    await this.pagesAt(document, result.version);
+    return this.documents.get(document.id) === document && document.pagesVersion >= result.version;
+  }
+
   /** 插入一页空白页（见 {@link EditorHost.insertBlankPage}）。和删页一样等新的页面列表到了才完成。 */
   insertBlankPage(documentId: string, at: number, width: number, height: number): Promise<boolean> {
     const document = this.documents.get(documentId);
@@ -1098,6 +1172,7 @@ export class EngineSession implements EditorHost {
         on((document) => this.placeComponent(document, page, kind, at)),
       placeImage: (page, file, at, kind) =>
         on((document) => this.placeImage(document, page, file, at, kind ?? 'image')),
+      cropPage: (page, rect) => on((document) => this.cropPage(document, page, rect)),
       setImageOpacity: (objectId, opacity) =>
         on((document) => this.setImageOpacity(document, objectId, opacity)),
       updateComponent: (objectId, values) =>

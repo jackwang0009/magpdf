@@ -1,4 +1,5 @@
 import type { Point } from '../geometry';
+import { cropTool } from './cropTool';
 import { handTool } from './handTool';
 import { transition } from './machine';
 import type { ToolContext, ToolEffect, ToolEvent, ToolMachine } from './machine';
@@ -44,13 +45,13 @@ export class ToolManager {
       selectTool as ToolMachine<unknown>,
       handTool as ToolMachine<unknown>,
       zoomTool as ToolMachine<unknown>,
+      cropTool as ToolMachine<unknown>,
       placeholderTool('direct-select', 'default'),
       placeholderTool('text', 'text'),
       placeholderTool('pen', 'crosshair'),
       placeholderTool('shape', 'crosshair'),
       placeholderTool('heal', 'crosshair'),
       placeholderTool('eyedropper', 'crosshair'),
-      placeholderTool('crop', 'crosshair'),
     ];
     for (const machine of machines)
       this.slots.set(machine.id, { machine, state: machine.initial() });

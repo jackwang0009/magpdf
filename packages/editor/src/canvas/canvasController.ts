@@ -784,6 +784,12 @@ export class CanvasController {
         ),
       marquee: this.overlay?.marquee ?? null,
       zoomRect: this.overlay?.zoomRect ?? null,
+      crop: this.overlay?.crop
+        ? {
+            page: docRectToScreen(view, this.overlay.crop.page),
+            rect: docRectToScreen(view, this.overlay.crop.rect),
+          }
+        : null,
       preview,
       rotation: this.overlay?.rotation ?? null,
       scrollbars: this.scrollbars(view, vp),
@@ -1605,6 +1611,11 @@ export class CanvasController {
         case 'deleteObjects':
           if (this.editor) this.editor.deleteObjects(effect.ids);
           else state.deleteObjects(this.documentId, effect.ids);
+          break;
+        case 'cropPage':
+          // 模拟文档没有可见区域可改
+          if (this.editor?.cropPage) this.editor.cropPage(effect.page, effect.rect);
+          else state.setStatusMessage(t.status.cropUnavailable);
           break;
         case 'setView':
           this.setView(effect.view);

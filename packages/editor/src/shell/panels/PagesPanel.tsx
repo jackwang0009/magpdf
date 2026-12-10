@@ -24,6 +24,7 @@ import {
   movePages,
   pageAbilities,
   recognizePages,
+  resetCropBox,
   rotatePages,
   selectedPages,
 } from '../pageActions';
@@ -68,7 +69,7 @@ interface PageMenu {
  * Ctrl 点加选、减选，Shift 点选一段；上下键换页，Shift 加上下键选一段，Ctrl+A 全选。
  * 拖动缩略图调整页面的先后（Alt 加上下键把选中的页往上、往下挪一页）。右键可以在前面、后面插入空白页，或者从别的
  * 文件插入页面（插在后面）；选中的页可以提取成新文件。
- * 缩略图上标扫描页和只能叠加内容的页（方案 8.6）。右键菜单：旋转（顺、逆时针 90°，180°）、删除页面（Delete 键也行，
+ * 缩略图上标扫描页和只能叠加内容的页（方案 8.6）。右键菜单：旋转（顺、逆时针 90°，180°）、取消裁剪、删除页面（Delete 键也行，
  * 不能删掉全部页面）、重新识别文字。
  */
 export function PagesPanel() {
@@ -410,6 +411,18 @@ export function PagesPanel() {
             label={t.pages.rotateHalf}
             disabled={!can.rotate}
             onSelect={() => rotate(shownMenu.pages, 180)}
+          />
+          <ContextMenuItem
+            label={
+              shownMenu.pages.length > 1
+                ? format(t.pages.resetCropSome, { n: shownMenu.pages.length })
+                : t.pages.resetCrop
+            }
+            disabled={!can.resetCrop}
+            onSelect={() => {
+              setMenu(null);
+              if (pageTarget) void resetCropBox(pageTarget, shownMenu.pages);
+            }}
           />
           <div className="mg-menu-sep" role="separator" />
           <ContextMenuItem

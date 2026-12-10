@@ -131,6 +131,11 @@ pub enum EditOp {
         page_ids: Vec<u32>,
         quarter_turns: i32,
     },
+    /// 裁剪这几页（`rect` 为 `None` 时取消裁剪，见 `Session::crop_pages`）。
+    CropPages {
+        page_ids: Vec<u32>,
+        rect: Option<pdfium_sys::Rect>,
+    },
     /// 删掉这几页。
     DeletePages {
         page_ids: Vec<u32>,
@@ -1524,6 +1529,10 @@ impl PdfiumState {
             } => {
                 let pages = live_pages(session, doc_id, &page_ids)?;
                 session.rotate_pages(&pages, quarter_turns)?
+            }
+            EditOp::CropPages { page_ids, rect } => {
+                let pages = live_pages(session, doc_id, &page_ids)?;
+                session.crop_pages(&pages, rect)?
             }
             EditOp::DeletePages { page_ids } => {
                 let pages = live_pages(session, doc_id, &page_ids)?;

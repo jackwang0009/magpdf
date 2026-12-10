@@ -864,6 +864,25 @@ async fn handle_request(
             };
             apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
         }
+        method::PAGE_SET_CROP_BOX => {
+            let p: messages::PageSetCropBoxParams = decode(params)?;
+            if p.page_ids.is_empty() {
+                return Err(ErrorCode::InvalidArgument.error_with("pageIds 不能是空的"));
+            }
+            if p.rect.is_some_and(|r| r.iter().any(|v| !v.is_finite())) {
+                return Err(ErrorCode::InvalidArgument.error_with("rect 要是有限的数"));
+            }
+            let op = EditOp::CropPages {
+                page_ids: p.page_ids,
+                rect: p.rect.map(|[left, bottom, right, top]| pdfium_sys::Rect {
+                    left,
+                    bottom,
+                    right,
+                    top,
+                }),
+            };
+            apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
+        }
         method::EDIT_Z_ORDER => {
             let p: EditZOrderParams = decode(params)?;
             let op = match (p.op, p.index) {

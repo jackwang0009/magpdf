@@ -227,6 +227,7 @@ names! {
         EDIT_Z_ORDER = "edit.zOrder";
         EDIT_DELETE = "edit.delete";
         PAGE_ROTATE = "page.rotate";
+        PAGE_SET_CROP_BOX = "page.setCropBox";
         PAGE_DELETE = "page.delete";
         PAGE_INSERT = "page.insert";
         PAGE_MOVE = "page.move";
@@ -1172,6 +1173,20 @@ pub struct PageRotateParams {
     pub page_ids: Vec<u32>,
     /// 90 的倍数，正的顺时针。转整圈什么也不做（不推送 `doc.changed`，版本号不变）。
     pub angle: i32,
+}
+
+/// `page.setCropBox` 的参数（《接口协议》6.2）。只改页面字典的 `/CropBox`，内容不动；只能叠加内容的页也能裁。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PageSetCropBoxParams {
+    pub doc_id: u32,
+    pub base_version: u32,
+    pub page_ids: Vec<u32>,
+    /// 新的可见区域 `[left, bottom, right, top]`（PDF 用户空间，未经旋转），和 MediaBox 取交集；角点写反了也行。
+    /// `null` 是取消裁剪：可见区域回到整个 MediaBox。和现在一样的页跳过，都一样时什么也不做（不推送
+    /// `doc.changed`，版本号不变）。
+    pub rect: Option<[f32; 4]>,
 }
 
 /// `history.undo`、`history.redo`、`history.list` 的参数。

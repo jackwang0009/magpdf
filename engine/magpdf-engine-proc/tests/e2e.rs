@@ -2307,6 +2307,150 @@ async fn pages_are_rotated_and_rotation_is_undone() {
     }
 }
 
+/// 裁剪页面（`page.setCropBox`）：可见区域和显示宽高跟着变，`pagesChanged` 为真，对象在用户空间里没动；存盘之后
+/// 重新打开还是裁过的；撤销回去；`rect` 为 null 取消裁剪；和现在一样什么也不做；太小、页不存在、pageIds 空的拒绝。
+#[tokio::test]
+async fn pages_are_cropped_and_crop_is_undone() {
+    let dir = std::env::temp_dir().join(format!("magpdf-crop-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let opened = engine
+        .call(
+            method::DOC_OPEN,
+            json!({ "path": sample("struct-page-rotate.pdf") }),
+        )
+        .await;
+    let doc_id = opened["docId"].as_u64().unwrap();
+    async fn page(engine: &mut Engine, doc_id: u64, page_id: u32) -> Value {
+        engine
+            .call(
+                method::DOC_SNAPSHOT,
+                json!({ "docId": doc_id, "pageIds": [page_id] }),
+            )
+            .await["pages"][0]
+            .clone()
+    }
+    let numbers = |value: &Value| -> Vec<f64> {
+        value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| (v.as_f64().unwrap() * 100.0).round() / 100.0)
+            .collect()
+    };
+    let before = page(&mut engine, doc_id, 1).await;
+    assert_eq!(before["rotate"], 180);
+    let list = json!({ "docId": doc_id, "pageId": 1 });
+    let objects = engine.call(method::OBJ_LIST, list.clone()).await;
+    let [l, b, r, t] = numbers(&before["cropBox"])[..] else {
+        panic!("{before}")
+    };
+    let inner = [l + 10.0, b + 20.0, r - 30.0, t - 40.0];
+
+    let (version, changed) = engine
+        .edit(
+            method::PAGE_SET_CROP_BOX,
+            json!({ "docId": doc_id, "baseVersion": 0, "pageIds": [1], "rect": inner }),
+        )
+        .await;
+    assert_eq!(version, 1);
+    assert_eq!(changed["pagesChanged"], true);
+    assert_eq!(changed["changes"][0]["pageId"], 1);
+    let after = page(&mut engine, doc_id, 1).await;
+    assert_eq!(numbers(&after["cropBox"]), inner.to_vec());
+    let width = |info: &Value| info["width"].as_f64().unwrap().round();
+    let height = |info: &Value| info["height"].as_f64().unwrap().round();
+    assert_eq!(width(&after), width(&before) - 40.0);
+    assert_eq!(height(&after), height(&before) - 60.0);
+    assert_eq!(
+        changed["pages"][1]["width"], after["width"],
+        "事件带着新的显示宽高"
+    );
+    assert_eq!(
+        engine.call(method::OBJ_LIST, list).await,
+        objects,
+        "对象在用户空间里没动"
+    );
+
+    let saved = dir.join("裁剪.pdf");
+    engine
+        .call(method::DOC_SAVE, json!({ "docId": doc_id, "path": saved }))
+        .await;
+    engine.event(event::DOC_SAVED).await;
+    let reopened = engine
+        .call(method::DOC_OPEN, json!({ "path": saved }))
+        .await["docId"]
+        .as_u64()
+        .unwrap();
+    let kept = page(&mut engine, reopened, 1).await;
+    assert_eq!(
+        numbers(&kept["cropBox"]),
+        inner.to_vec(),
+        "存盘之后还是裁过的"
+    );
+    assert_eq!(kept["rotate"], 180);
+
+    let (_, undone) = engine
+        .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(undone["pagesChanged"], true);
+    assert_eq!(
+        numbers(&page(&mut engine, doc_id, 1).await["cropBox"]),
+        vec![l, b, r, t]
+    );
+
+    let same = engine
+        .call(
+            method::PAGE_SET_CROP_BOX,
+            json!({ "docId": doc_id, "baseVersion": 2, "pageIds": [1], "rect": [l, b, r, t] }),
+        )
+        .await;
+    assert_eq!(same["version"], 2, "和现在一样版本号不变");
+
+    engine
+        .edit(
+            method::PAGE_SET_CROP_BOX,
+            json!({ "docId": doc_id, "baseVersion": 2, "pageIds": [1], "rect": inner }),
+        )
+        .await;
+    let (version, _) = engine
+        .edit(
+            method::PAGE_SET_CROP_BOX,
+            json!({ "docId": doc_id, "baseVersion": 3, "pageIds": [1], "rect": null }),
+        )
+        .await;
+    assert_eq!(version, 4);
+    assert_eq!(
+        numbers(&page(&mut engine, doc_id, 1).await["cropBox"]),
+        vec![l, b, r, t],
+        "取消裁剪回到整个 MediaBox"
+    );
+
+    for (params, what) in [
+        (
+            json!({ "docId": doc_id, "baseVersion": 4, "pageIds": [1], "rect": [l, b, l + 1.0, t] }),
+            "太窄",
+        ),
+        (
+            json!({ "docId": doc_id, "baseVersion": 4, "pageIds": [7], "rect": inner }),
+            "页",
+        ),
+        (
+            json!({ "docId": doc_id, "baseVersion": 4, "pageIds": [], "rect": inner }),
+            "空",
+        ),
+    ] {
+        let refused = engine.call_err(method::PAGE_SET_CROP_BOX, params).await;
+        assert_eq!(
+            refused["code"],
+            ErrorCode::InvalidArgument.code(),
+            "{what}：{refused}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 删除页面（`page.delete`）：`doc.changed` 带着删过之后的页面列表，留下的页编号不变；删掉的页问不到、
 /// 上面的对象改不了；撤销放回原处；不能删掉全部页面。存盘之后重新打开只有留下的页。
 #[tokio::test]

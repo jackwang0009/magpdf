@@ -77,6 +77,7 @@ export type { PageMoveParams } from './generated/PageMoveParams';
 export type { PageInsertParams } from './generated/PageInsertParams';
 export type { PageSource } from './generated/PageSource';
 export type { PageRotateParams } from './generated/PageRotateParams';
+export type { PageSetCropBoxParams } from './generated/PageSetCropBoxParams';
 export type { PingParams } from './generated/PingParams';
 export type { RenderPriority } from './generated/RenderPriority';
 export type { RenderThumbnailParams } from './generated/RenderThumbnailParams';

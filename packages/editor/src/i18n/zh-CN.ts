@@ -56,6 +56,7 @@ export const zhCN = {
     rotatePageRight: '顺时针旋转 90°',
     rotatePageLeft: '逆时针旋转 90°',
     rotatePageHalf: '旋转 180°',
+    resetCrop: '取消裁剪',
     extractPages: '提取页面…',
     zoomIn: '放大',
     zoomOut: '缩小',
@@ -435,6 +436,8 @@ export const zhCN = {
     extractPages: '提取页面（{n} 页）…',
     recognize: '重新识别文字',
     recognizeSome: '重新识别文字（{n} 页）',
+    resetCrop: '取消裁剪',
+    resetCropSome: '取消裁剪（{n} 页）',
   },
   /** 保真校验没有通过、只能叠加内容的页（方案 2.3）。提示条的说法照《交互设计》9.3。 */
   overlayOnly: {
@@ -495,6 +498,7 @@ export const zhCN = {
     frameStatsOff: '帧时间统计：关',
     frameStatsCollecting: '帧时间统计：采集中…',
     benchmarkRunning: '性能基准运行中…',
+    cropUnavailable: '这份文档不能裁剪页面',
   },
   paperNames: {
     a4: 'A4',

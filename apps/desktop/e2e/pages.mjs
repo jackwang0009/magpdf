@@ -6,7 +6,8 @@
  * Ctrl+Z 放回来。把第 2 页的缩略图拖到第 1 页上半边：第 2 页挪到最前；Alt+↓ 挪回去；Ctrl+Z 又回到拖过之后。
  * 右键「在后面插入空白页」：多一页一样大的白页，选中、翻过去；Ctrl+Z 拿掉。「从文件插入页面…」「提取页面…」能点
  *（系统的对话框不点）；界面直接发带文件的 `page.insert`、`page.extract` 被主进程拒绝。菜单栏「页面」>「顺时针旋转
- * 90°」转选中的页，Ctrl+Z 转回来。
+ * 90°」转选中的页，Ctrl+Z 转回来。裁剪工具在第 1 页最大的对象外面拖一个框：这一页裁成框的大小，对象的页面坐标跟着
+ * 挪；「页面」>「取消裁剪」恢复，Ctrl+Z 又裁回来。
  * 样本先复制到临时目录，不改动样本本身。
  *
  * 用 struct-page-rotate.pdf（三页，横的 300×200 pt，/Rotate 90、180、270：显示出来竖、横、竖）。
@@ -367,6 +368,99 @@ try {
   await page.keyboard.press('Control+z');
   await editSettled(page, 11, '撤销菜单栏旋转');
 
+  // 裁剪工具：在第 1 页上拖一个框，这一页只留框里的部分；菜单栏「页面」>「取消裁剪」恢复，Ctrl+Z 又裁回来
+  await page.getByRole('button', { name: '裁剪（C）' }).click();
+  assert.equal(await page.evaluate(() => window.__magpdf.store.getState().activeTool), 'crop');
+  // 框画在第 1 页最大的那个对象外面一圈（页面坐标），换成屏幕坐标去拖
+  const plan = await page.evaluate(() => {
+    const controller = window.__magpdf.controller();
+    const state = window.__magpdf.store.getState();
+    const first = state.documents[state.activeDocumentId].snapshot.pages[0];
+    const area = (o) => o.bbox.width * o.bbox.height;
+    const target = [...first.objects].sort((a, b) => area(b) - area(a))[0];
+    const margin = 10;
+    const box = {
+      x: Math.max(0, target.bbox.x - margin),
+      y: Math.max(0, target.bbox.y - margin),
+      right: Math.min(first.width, target.bbox.x + target.bbox.width + margin),
+      bottom: Math.min(first.height, target.bbox.y + target.bbox.height + margin),
+    };
+    const view = controller.view;
+    const scale = (view.zoom * 96) / 72;
+    const origin = controller.pageLayout.pageRect(0);
+    const canvas = controller.container.querySelector('.mg-canvas-gl').getBoundingClientRect();
+    const screen = (x, y) => ({
+      x: canvas.left + (origin.x + x - view.x) * scale,
+      y: canvas.top + (origin.y + y - view.y) * scale,
+    });
+    return {
+      id: target.id,
+      bbox: target.bbox,
+      box,
+      from: screen(box.x, box.y),
+      to: screen(box.right, box.bottom),
+      scale,
+    };
+  });
+  const { from, to, scale } = plan;
+  const uncropped = (await pagesState(page)).sizes;
+  await page.mouse.move(from.x, from.y);
+  await page.mouse.down();
+  await page.mouse.move((from.x + to.x) / 2, (from.y + to.y) / 2, { steps: 4 });
+  await page.mouse.move(to.x, to.y, { steps: 4 });
+  await page.mouse.up();
+  await editSettled(page, 12, '裁剪');
+  const cropWanted = [(to.x - from.x) / scale, (to.y - from.y) / scale];
+  const cropped = await waitFor(
+    '第 1 页裁成了框的大小',
+    async () => {
+      const { sizes } = await pagesState(page);
+      const [w, h] = sizes[0];
+      return Math.abs(w - cropWanted[0]) < 2 && Math.abs(h - cropWanted[1]) < 2 ? sizes : null;
+    },
+    5_000,
+  );
+  // 对象在 PDF 里没动：页面坐标从框的左上角量起，挪了 (box.x, box.y)
+  const shifted = await waitFor(
+    '对象按新的可见区域重新换算',
+    () =>
+      page.evaluate(({ id, bbox, box }) => {
+        const state = window.__magpdf.store.getState();
+        const object = state.documents[state.activeDocumentId].snapshot.pages[0].objects.find(
+          (o) => o.id === id,
+        );
+        if (!object) return null;
+        const dx = object.bbox.x - (bbox.x - box.x);
+        const dy = object.bbox.y - (bbox.y - box.y);
+        return Math.abs(dx) < 1.5 && Math.abs(dy) < 1.5 ? object.bbox : null;
+      }, plan),
+    5_000,
+  );
+  assert.deepEqual(cropped.slice(1), uncropped.slice(1), '别的页不动');
+  await tilesSettled(page, 1);
+  await parkMouse(page);
+  await page.screenshot({ path: join(shots, 'pages-crop.png') });
+
+  await page.locator('.mg-menubar .mg-menu', { hasText: '页面' }).click();
+  await page
+    .locator('.mg-menubar .mg-menu-item', {
+      has: page.locator('.mg-menu-label', { hasText: '取消裁剪' }),
+    })
+    .click();
+  await editSettled(page, 13, '取消裁剪');
+  await waitFor(
+    '取消裁剪后回到原来的大小',
+    async () => JSON.stringify((await pagesState(page)).sizes) === JSON.stringify(uncropped),
+    5_000,
+  );
+  await page.keyboard.press('Control+z');
+  await editSettled(page, 14, '撤销取消裁剪');
+  await waitFor(
+    '撤销后又是裁过的',
+    async () => JSON.stringify((await pagesState(page)).sizes) === JSON.stringify(cropped),
+    5_000,
+  );
+
   console.log(
     JSON.stringify({
       thumbnails: shown.map(({ width, height }) => [width, height]),
@@ -374,6 +468,8 @@ try {
       selection: after.selection,
       rotated: rotated.map(({ width, height }) => [width, height]),
       savedBytes: [original.length, saved.length],
+      cropped: cropped[0].map((v) => Math.round(v)),
+      croppedObject: [shifted.x, shifted.y].map((v) => Math.round(v)),
     }),
   );
 } finally {

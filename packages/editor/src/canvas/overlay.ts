@@ -33,6 +33,8 @@ export interface OverlayScene {
   readonly handles: boolean;
   readonly marquee: Rect | null;
   readonly zoomRect: Rect | null;
+  /** 裁剪工具画的框和它所在的页（屏幕坐标） */
+  readonly crop: { readonly page: Rect; readonly rect: Rect } | null;
   /** 拖动/缩放预览 */
   readonly preview: readonly Rect[];
   readonly rotation: number | null;
@@ -165,6 +167,20 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, scene: OverlayScene):
     ctx.setLineDash([3, 2]);
     strokeCrisp(ctx, scene.zoomRect);
     ctx.setLineDash([]);
+  }
+
+  // 裁剪框：页面上框外的部分压暗
+  if (scene.crop) {
+    const { page, rect } = scene.crop;
+    ctx.fillStyle = '#000';
+    ctx.globalAlpha = 0.45;
+    ctx.beginPath();
+    ctx.rect(page.x, page.y, page.width, page.height);
+    ctx.rect(rect.x, rect.y, rect.width, rect.height);
+    ctx.fill('evenodd');
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = palette.accent;
+    strokeCrisp(ctx, rect);
   }
 
   // 滚动条

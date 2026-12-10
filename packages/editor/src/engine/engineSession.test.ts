@@ -985,6 +985,51 @@ describe('EngineSession：页面缩略图', () => {
   });
 });
 
+describe('EngineSession：裁剪页面', () => {
+  it('画布上画的框按这一页的显示矩阵换成用户空间；页面尺寸、对象跟着变；撤销回来', async () => {
+    const { engine, editor, session, snapshot, object } = await attached();
+    editor.cropPage!(0, { x: 10, y: 20, width: 200, height: 300 });
+    await session.waitForEdits('engine-1');
+    await flush();
+    expect(engine.transport.sent(METHOD.PAGE_SET_CROP_BOX)).toEqual([
+      { docId: 1, baseVersion: 0, pageIds: [20], rect: [10, 120, 210, 420] },
+    ]);
+    expect(snapshot().pages[0]).toMatchObject({ width: 200, height: 300 });
+    expect(snapshot()).toMatchObject({ version: 1, dirty: true });
+    // 用户空间 [20, 400, 120, 420] 的字：现在从可见区域的左上角 (10, 420) 量起
+    expect(object('p0-2').bbox).toEqual({ x: 10, y: 0, width: 100, height: 20 });
+
+    editor.undo();
+    await flush();
+    expect(snapshot().pages[0]).toMatchObject({ width: 300, height: 440 });
+    expect(object('p0-2').bbox).toEqual({ x: 20, y: 20, width: 100, height: 20 });
+  });
+
+  it('转过 90° 的页：页面坐标里的框按旋转换回去', async () => {
+    const { engine, editor, session, snapshot } = await attached();
+    editor.cropPage!(1, { x: 30, y: 40, width: 100, height: 50 });
+    await session.waitForEdits('engine-1');
+    await flush();
+    // 转 90° 时页面坐标的 (x, y) 是用户空间的 (y, x)
+    expect(engine.transport.sent(METHOD.PAGE_SET_CROP_BOX)).toEqual([
+      { docId: 1, baseVersion: 0, pageIds: [21], rect: [40, 30, 90, 130] },
+    ]);
+    expect(snapshot().pages[1]).toMatchObject({ width: 100, height: 50 });
+  });
+
+  it('取消裁剪：可见区域回到整页；都没裁过时什么也不变', async () => {
+    const { editor, session, snapshot } = await attached();
+    editor.cropPage!(0, { x: 10, y: 20, width: 200, height: 300 });
+    await session.waitForEdits('engine-1');
+    expect(await session.resetCropBox('engine-1', [0, 2])).toBe(true);
+    expect(snapshot().pages[0]).toMatchObject({ width: 300, height: 440 });
+    expect(snapshot().version).toBe(2);
+    expect(await session.resetCropBox('engine-1', [0])).toBe(false);
+    expect(await session.resetCropBox('engine-1', [99])).toBe(false);
+    expect(snapshot().version).toBe(2);
+  });
+});
+
 describe('EngineSession：旋转页面', () => {
   it('转 90°：页面宽高对调，对象按新的旋转重新换算；撤销转回来；转整圈不发命令', async () => {
     const { engine, editor, session, snapshot, objects, object } = await attached();
