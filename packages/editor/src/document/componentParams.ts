@@ -4,10 +4,22 @@
  * 一条一条对应，说明文字也是同一套（`PARAM_MESSAGES`），两边都拿 `tests/components/param-checks.json` 核对。
  */
 import { COMPONENT_DEFS, PARAM_MESSAGES } from '@magpdf/protocol';
-import type { CheckboxParams, ComponentDef, ParamDef } from '@magpdf/protocol';
+import type { AdviceLevel, ComponentDef, NumberFormat, ParamDef } from '@magpdf/protocol';
 import { mmToPt, ptToMm } from '../geometry';
 import { format } from '../i18n';
 import { isDateValue, localDateValue } from './dates';
+import {
+  airline,
+  awbValid,
+  blCarrier,
+  containerValid,
+  correctedAwbNo,
+  correctedContainerNo,
+  isSeal,
+  parseAwbNo,
+  parseBl,
+  parseContainerNo,
+} from './freight';
 
 export type ParamValue = string | number | boolean;
 
@@ -17,8 +29,28 @@ export interface ParamProblem {
   readonly message: string;
 }
 
+/**
+ * 能生成、但值得看一眼的地方（和引擎的 `params::advice` 一致）：`warning` 是输入框要标红的（校验位不对），
+ * `note` 是一行说明（航司是谁、数值低于建议值）。
+ */
+export interface ParamAdvice {
+  readonly key: string;
+  readonly level: AdviceLevel;
+  readonly message: string;
+}
+
 /** `comp.place`、`comp.update` 的参数里，`content`、`size` 以外可能出现的键。 */
-export const OPTIONAL_WIRE_KEYS = ['ecLevel', 'color', 'border', 'dateFormat', 'checkbox'] as const;
+export const OPTIONAL_WIRE_KEYS = [
+  'ecLevel',
+  'color',
+  'border',
+  'dateFormat',
+  'checkbox',
+  'extra',
+] as const;
+
+/** 嵌在一个对象里的参数：勾选框的 `checkbox.*`，后加的组件特有的 `extra.*`。 */
+const NESTED_KEYS = ['checkbox', 'extra'] as const;
 
 const UNIT_POINTS = { pt: 1, mm: 72 / 25.4 } as const;
 
@@ -61,8 +93,19 @@ export function paramVisible(
   const condition = param.visibleWhen;
   if (!condition) return true;
   const other = def.params.find((entry) => entry.key === condition.key);
-  const value = get(condition.key) ?? (other ? paramDefault(other) : undefined);
-  return !condition.notEmpty || String(value ?? '').trim() !== '';
+  const value = get(condition.key);
+  const fallback = other ? paramDefault(other) : undefined;
+  const text =
+    typeof value === 'string'
+      ? value
+      : value === undefined && typeof fallback === 'string'
+        ? fallback
+        : '';
+  return (
+    (!condition.notEmpty || text.trim() !== '') &&
+    (condition.equals === undefined || text === condition.equals) &&
+    (condition.not === undefined || text !== condition.not)
+  );
 }
 
 function fill(template: string, param: ParamDef, args: Record<string, string> = {}): string {
@@ -81,7 +124,10 @@ export function checkParams(
   for (const key of given) {
     const known = def.params.some((param) => param.key === key || param.key.startsWith(`${key}.`));
     if (!known) {
-      return { key, message: format(PARAM_MESSAGES.unknown, { component: def.name, key }) };
+      // 报在协议上的那个键上（`extra.display` 报在 `extra` 上），说明里写全
+      const top = key.split('.')[0]!;
+      const wire = (OPTIONAL_WIRE_KEYS as readonly string[]).includes(top) ? top : 'extra';
+      return { key: wire, message: format(PARAM_MESSAGES.unknown, { component: def.name, key }) };
     }
   }
   const numberOf = (param: ParamDef): number | undefined => {
@@ -108,6 +154,9 @@ export function checkParams(
         else text = typeof param.default === 'string' ? param.default : '';
         const found = checkText(param, text);
         if (found) return problem(found.template, found.args);
+        if (param.format && text.trim() !== '' && !formatValid(param.format, text)) {
+          return problem(PARAM_MESSAGES[param.format]);
+        }
         break;
       }
       case 'number':
@@ -166,6 +215,88 @@ export function checkParams(
   return null;
 }
 
+function formatValid(kind: NumberFormat, text: string): boolean {
+  switch (kind) {
+    case 'containerNo':
+      return parseContainerNo(text) !== null;
+    case 'sealNo':
+      return isSeal(text);
+    case 'awbNo':
+      return parseAwbNo(text) !== null;
+    case 'blNo':
+      return parseBl(text) !== null;
+  }
+}
+
+/**
+ * 能生成、但值得看一眼的地方，按参数的顺序，和引擎的 `params::advice` 一致：校验位不对、承运人或航司是谁、
+ * 数值低于建议值。不显示的参数不提示。参数要先通过 `checkParams`；`get` 同 `checkParams`。
+ */
+export function paramAdvice(
+  def: ComponentDef,
+  get: (key: string) => ParamValue | undefined,
+): ParamAdvice[] {
+  const found: ParamAdvice[] = [];
+  for (const param of def.params) {
+    if (!paramVisible(def, param, get)) continue;
+    const add = (level: AdviceLevel, template: string, args?: Record<string, string>) =>
+      found.push({ key: param.key, level, message: fill(template, param, args) });
+    const value = get(param.key);
+    if (param.warning) {
+      const number =
+        typeof value === 'number'
+          ? value
+          : value === undefined && typeof param.default === 'number'
+            ? param.default
+            : undefined;
+      if (number !== undefined && Math.fround(number) < Math.fround(param.warning.below)) {
+        add('note', param.warning.message);
+      }
+    }
+    if (!param.format) continue;
+    const text =
+      typeof value === 'string' ? value : typeof param.default === 'string' ? param.default : '';
+    switch (param.format) {
+      case 'containerNo': {
+        const number = parseContainerNo(text);
+        if (!number) break;
+        if (!containerValid(number)) {
+          add('warning', PARAM_MESSAGES.checkDigit, {
+            digit: String(number.expected),
+            number: correctedContainerNo(number),
+          });
+        } else if (number.remainderTen) {
+          add('note', PARAM_MESSAGES.remainderTen);
+        }
+        break;
+      }
+      case 'awbNo': {
+        const number = parseAwbNo(text);
+        if (!number) break;
+        if (!awbValid(number)) {
+          add('warning', PARAM_MESSAGES.checkDigit, {
+            digit: String(number.expected),
+            number: correctedAwbNo(number, 'dashSpace'),
+          });
+        }
+        const name = airline(number.prefix);
+        if (name) add('note', PARAM_MESSAGES.airline, { name });
+        else add('note', PARAM_MESSAGES.unknownAirline, { code: number.prefix });
+        break;
+      }
+      case 'blNo': {
+        const number = parseBl(text);
+        const name = number && blCarrier(number);
+        if (name) add('note', PARAM_MESSAGES.carrier, { name });
+        break;
+      }
+      case 'sealNo':
+        break;
+    }
+  }
+  return found;
+}
+
 function checkText(
   param: ParamDef,
   text: string,
@@ -200,24 +331,35 @@ function checkText(
   return null;
 }
 
-/** 组件参数（`ComponentValues` 的形状）里某个键现在的值；勾选框的附加参数是 `checkbox.*`。 */
+/** 参数键拆成嵌套对象的名字和里面的键：`checkbox.state` → [`checkbox`, `state`]，`content` → [null, `content`]。 */
+export function splitParamKey(key: string): readonly [string | null, string] {
+  const dot = key.indexOf('.');
+  const outer = dot < 0 ? '' : key.slice(0, dot);
+  return (NESTED_KEYS as readonly string[]).includes(outer)
+    ? [outer, key.slice(dot + 1)]
+    : [null, key];
+}
+
+/** 组件参数（`ComponentValues` 的形状）里某个键现在的值；`checkbox.*`、`extra.*` 在嵌套的对象里。 */
 export function readParam(values: object, key: string): ParamValue | undefined {
-  const all = values as {
-    readonly [key: string]: unknown;
-    readonly checkbox?: CheckboxParams | null;
-  };
-  const inner = key.startsWith('checkbox.');
-  const holder = (inner ? all.checkbox : all) as Record<string, unknown> | null | undefined;
-  const value = holder?.[inner ? key.slice('checkbox.'.length) : key];
+  const all = values as { readonly [key: string]: unknown };
+  const [outer, inner] = splitParamKey(key);
+  const holder = (outer ? all[outer] : all) as Record<string, unknown> | null | undefined;
+  const value = holder?.[inner];
   return typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean'
     ? value
     : undefined;
 }
 
-/** 给了哪些可选键（值不是 `null`、`undefined`）。 */
+/** 给了哪些可选键（值不是 `null`、`undefined`）；`extra` 里的每一项写成 `extra.键`，和引擎一样。 */
 export function givenKeys(values: object): string[] {
   const all = values as { readonly [key: string]: unknown };
-  return OPTIONAL_WIRE_KEYS.filter((key) => all[key] != null);
+  const keys: string[] = OPTIONAL_WIRE_KEYS.filter((key) => key !== 'extra' && all[key] != null);
+  const extra = all.extra as Record<string, unknown> | null | undefined;
+  for (const [key, value] of Object.entries(extra ?? {})) {
+    if (value != null) keys.push(`extra.${key}`);
+  }
+  return keys;
 }
 
 /** `#rrggbb` 或 `rrggbb`（大小写都行）规整成 `#rrggbb`；写得不对时为 null。 */

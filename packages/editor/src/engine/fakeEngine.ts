@@ -46,6 +46,7 @@ import {
   checkComponent as validateComponent,
   COMPONENT_DEFAULTS,
   componentDefaults,
+  FREIGHT_COMPONENTS,
   isPlaceable,
   mockComponentObject,
   resolveCheckbox,
@@ -762,6 +763,10 @@ export class FakeEngine {
       params.params.checkbox == null
         ? defaults.checkbox
         : resolveCheckbox(params.params.checkbox, resolveCheckbox(defaults.checkbox));
+    const extra =
+      defaults.extra == null && params.params.extra == null
+        ? null
+        : { ...defaults.extra, ...params.params.extra };
     const comp = {
       type: params.type,
       params: {
@@ -772,6 +777,7 @@ export class FakeEngine {
         ...(border != null ? { border } : {}),
         ...(dateFormat != null ? { dateFormat } : {}),
         ...(checkbox != null ? { checkbox } : {}),
+        ...(extra != null ? { extra } : {}),
       },
     };
     checkComponent(comp.type, comp.params);
@@ -784,7 +790,12 @@ export class FakeEngine {
       kind = 'form';
       bbox = [x, y - qrSide, x + qrSide, y];
     }
-    if (comp.type === 'textstamp' || comp.type === 'date' || comp.type === 'checkbox') {
+    if (
+      comp.type === 'textstamp' ||
+      comp.type === 'date' ||
+      comp.type === 'checkbox' ||
+      FREIGHT_COMPONENTS.includes(comp.type)
+    ) {
       kind = comp.type === 'date' ? 'text' : 'form';
       const { width, height } = mockComponentObject(String(id), comp.type, comp.params, {
         x,
@@ -835,6 +846,9 @@ export class FakeEngine {
                 resolveCheckbox(before.params.checkbox),
               ),
             }
+          : {}),
+        ...(params.params.extra != null
+          ? { extra: { ...before.params.extra, ...params.params.extra } }
           : {}),
       },
     };

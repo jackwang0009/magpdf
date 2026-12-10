@@ -1572,7 +1572,10 @@ impl<'lib> Session<'lib> {
                 ComponentKind::Qr
                 | ComponentKind::TextStamp
                 | ComponentKind::Date
-                | ComponentKind::Checkbox => (bounds.left, bounds.top),
+                | ComponentKind::Checkbox
+                | ComponentKind::Container
+                | ComponentKind::BlNo
+                | ComponentKind::Awb => (bounds.left, bounds.top),
                 _ => {
                     let probe = current.build(&page_obj, 0.0, 0.0)?;
                     let offset = probe.as_object().bounds().ok_or(EditError::NoObject(id))?;
@@ -1588,7 +1591,11 @@ impl<'lib> Session<'lib> {
                         current.size,
                         spec.size,
                     )?,
-                    ComponentKind::TextStamp | ComponentKind::Checkbox => {
+                    ComponentKind::TextStamp
+                    | ComponentKind::Checkbox
+                    | ComponentKind::Container
+                    | ComponentKind::BlNo
+                    | ComponentKind::Awb => {
                         crate::component::preserve_form_top_anchor(
                             &object,
                             &replacement.as_object(),
@@ -3563,6 +3570,7 @@ mod tests {
             border: None,
             date_format: None,
             checkbox: None,
+            extra: Default::default(),
         }
     }
 
@@ -3576,6 +3584,7 @@ mod tests {
             border: None,
             date_format: None,
             checkbox: None,
+            extra: Default::default(),
         }
     }
 
@@ -3898,6 +3907,127 @@ mod tests {
         });
     }
 
+    /// 箱号、提单号、空运单号：置入、改参数（左上角不动）、存盘再打开参数都在；校验位不对也能生成。
+    #[test]
+    fn freight_components_place_update_and_survive_save() {
+        use crate::component::OwnedValue;
+        let text = |value: &str| OwnedValue::Str(value.to_owned());
+        // PDFium 取文字时把连续的空格合成一个，这里也合成一个再比
+        let page_text = |page: &pdfium_sys::Page<'_>| {
+            let chars = page.text().unwrap();
+            let all: String = (0..chars.char_count())
+                .filter_map(|index| chars.unicode(index).and_then(char::from_u32))
+                .collect();
+            all.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        with_session(|session| {
+            let container = ComponentSpec {
+                kind: ComponentKind::Container,
+                extra: [("sealNo".to_owned(), text("ml1234567"))].into(),
+                ..text_spec("csqu 305438 3", 10.0)
+            };
+            let (box_id, _) = session
+                .place_component(0, &container, (20.0, 80.0))
+                .unwrap();
+            let placed = session.component(box_id).unwrap();
+            assert_eq!(placed.resolved_extras(), container.resolved_extras());
+            assert_eq!(placed.extra.get("layout"), Some(&text("labeled")));
+            let before = summary_of(session, box_id).unwrap().bounds.unwrap();
+            {
+                let page = session.doc.keep_page(0).unwrap();
+                let found = page_text(&page);
+                assert!(
+                    found.contains("CNTR NO.: CSQU3054383 SEAL NO.: ML1234567 TYPE: 40HQ"),
+                    "读取到 {found:?}"
+                );
+            }
+
+            let stacked = ComponentSpec {
+                extra: [
+                    ("sealNo".to_owned(), text("ML1234567")),
+                    ("layout".to_owned(), text("stacked")),
+                    ("barcode".to_owned(), text("code128")),
+                ]
+                .into(),
+                ..placed.clone()
+            };
+            session.update_component(box_id, &stacked).unwrap();
+            let after = summary_of(session, box_id).unwrap().bounds.unwrap();
+            assert!(
+                (after.left - before.left).abs() < 0.5,
+                "{before:?} → {after:?}"
+            );
+            assert!(
+                (after.top - before.top).abs() < 0.5,
+                "{before:?} → {after:?}"
+            );
+            assert!(after.height() > before.height() * 3.0);
+            // 三行文字和一条码
+            let count = session
+                .doc
+                .keep_page(0)
+                .unwrap()
+                .object(1)
+                .unwrap()
+                .form_object_count();
+            assert_eq!(count, 4);
+
+            // 校验位不对照样生成，界面上提示
+            let awb = ComponentSpec {
+                kind: ComponentKind::Awb,
+                extra: [("barcode".to_owned(), text("code128"))].into(),
+                ..text_spec("99912345670", 10.0)
+            };
+            let (awb_id, _) = session.place_component(0, &awb, (20.0, 40.0)).unwrap();
+            let bl = ComponentSpec {
+                kind: ComponentKind::BlNo,
+                extra: [
+                    ("barcode".to_owned(), text("qr")),
+                    ("label".to_owned(), text("HB/L NO.")),
+                ]
+                .into(),
+                ..text_spec("MAEU123456789", 10.0)
+            };
+            let (bl_id, _) = session.place_component(0, &bl, (150.0, 80.0)).unwrap();
+
+            // 这种组件没有的参数、格式不对的编号：拒绝
+            let unknown = ComponentSpec {
+                extra: [("display".to_owned(), text("dash"))].into(),
+                ..container.clone()
+            };
+            match session.place_component(0, &unknown, (0.0, 0.0)) {
+                Err(EditError::Component(problem)) => assert_eq!(problem.key, "extra"),
+                other => panic!("{other:?}"),
+            }
+            let bad = ComponentSpec {
+                content: "CSQX3054383".to_owned(),
+                ..container.clone()
+            };
+            match session.place_component(0, &bad, (0.0, 0.0)) {
+                Err(EditError::Component(problem)) => assert_eq!(problem.key, "content"),
+                other => panic!("{other:?}"),
+            }
+
+            let expected = [
+                session.component(box_id).unwrap(),
+                session.component(awb_id).unwrap(),
+                session.component(bl_id).unwrap(),
+            ];
+            assert_eq!(expected[0].resolved_extras(), stacked.resolved_extras());
+            let saved = session.save_full().unwrap();
+            let reopened =
+                pdfium_sys::Document::load_bytes(session.lib, saved.bytes.to_vec(), None).unwrap();
+            let page = reopened.page(0).unwrap();
+            let read: Vec<ComponentSpec> = (0..page.object_count())
+                .filter_map(|z| ComponentSpec::read(&page.object(z).unwrap()))
+                .collect();
+            assert_eq!(read, expected);
+            let found = page_text(&page);
+            assert!(found.contains("MAWB NO. 999-1234 5670"), "读取到 {found:?}");
+            assert!(found.contains("HB/L NO. MAEU123456789"), "读取到 {found:?}");
+        });
+    }
+
     #[test]
     fn date_component_preserves_calendar_day_and_pose_when_reformatted() {
         with_session(|session| {
@@ -3958,6 +4088,7 @@ mod tests {
                 border: Some("double".to_owned()),
                 date_format: None,
                 checkbox: None,
+                extra: Default::default(),
             };
             let (id, _) = session.place_component(0, &initial, (34.0, 70.0)).unwrap();
             let pose = |session: &Session<'_>| {
@@ -4029,6 +4160,7 @@ mod tests {
                 border: None,
                 date_format: None,
                 checkbox: None,
+                extra: Default::default(),
             };
             let (id, _) = session.place_component(0, &initial, (15.0, 50.0)).unwrap();
             let placed = summary_of(session, id).unwrap();

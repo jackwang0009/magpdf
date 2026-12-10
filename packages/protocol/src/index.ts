@@ -17,8 +17,15 @@ export {
 } from './generated/constants';
 export type * from './messages';
 // 组件参数定义（《组件参数定义》），由 `cargo test -p magpdf-components` 生成
-export { COMPONENT_DEFS, PARAM_MESSAGES } from './generated/componentDefs';
-export type { Choice, ComponentDef, ParamDef, ParamType } from './generated/componentDefs';
+export { COMPONENT_DEFS, FREIGHT_TABLES, PARAM_MESSAGES } from './generated/componentDefs';
+export type {
+  AdviceLevel,
+  Choice,
+  ComponentDef,
+  NumberFormat,
+  ParamDef,
+  ParamType,
+} from './generated/componentDefs';
 
 /** 文档版本号：每条命令携带，引擎按版本顺序推送变更事件（方案 3.1 快照同步）。 */
 export type DocumentVersion = number & { readonly __brand: 'DocumentVersion' };

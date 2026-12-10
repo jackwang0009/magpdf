@@ -170,7 +170,7 @@ export const zhCN = {
       signature: '签名',
       textstamp: '文字章',
       container: '箱号',
-      bl: '提单号',
+      blno: '提单号',
       awb: '运单号',
       amount: '大写金额',
     },

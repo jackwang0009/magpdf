@@ -1568,10 +1568,31 @@ fn wire_object(object: &ObjectSummary) -> messages::ObjectSummary {
                         line_width: Some(options.line_width),
                         font_size: Some(options.font_size),
                     }),
+                extra: wire_extra(spec),
             },
         }),
         ocr_text: object.ocr_text.then_some(true),
     }
+}
+
+/// 组件全部特有参数现在的值；没有特有参数的组件省略。
+fn wire_extra(
+    spec: &magpdf_engine::component::ComponentSpec,
+) -> Option<std::collections::BTreeMap<String, messages::ComponentParamValue>> {
+    use magpdf_engine::component::OwnedValue;
+    let all = spec.resolved_extras();
+    (!all.is_empty()).then(|| {
+        all.into_iter()
+            .map(|(key, value)| {
+                let value = match value {
+                    OwnedValue::Str(text) => messages::ComponentParamValue::Text(text),
+                    OwnedValue::Number(number) => messages::ComponentParamValue::Number(number),
+                    OwnedValue::Bool(flag) => messages::ComponentParamValue::Bool(flag),
+                };
+                (key, value)
+            })
+            .collect()
+    })
 }
 
 /// 8 位 RGB 换成协议里的颜色（分量 0–1）。不透明度不在里面。

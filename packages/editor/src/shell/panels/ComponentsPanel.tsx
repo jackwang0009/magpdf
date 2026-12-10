@@ -21,7 +21,7 @@ const CATEGORIES: readonly { id: Category; items: readonly ComponentId[] }[] = [
   { id: 'basic', items: ['text', 'date', 'serial', 'checkbox', 'image'] },
   { id: 'barcode', items: ['code128', 'qr', 'gs1', 'ean', 'itf', 'dm'] },
   { id: 'stamp', items: ['seal', 'signature', 'textstamp'] },
-  { id: 'freight', items: ['container', 'bl', 'awb', 'amount'] },
+  { id: 'freight', items: ['container', 'blno', 'awb', 'amount'] },
   { id: 'marks', items: ['seal', 'signature'] },
 ];
 

@@ -10,6 +10,7 @@ import type {
   StyleInfo,
   TextInfo,
 } from '../../document/documentEditor';
+import { paramVisible, readParam } from '../../document/componentParams';
 import { PLACEABLE_COMPONENTS } from '../../document/components';
 import type { PageObject } from '../../document/types';
 import { mmToPt } from '../../geometry';
@@ -312,8 +313,9 @@ describe('属性面板：组件参数', () => {
       for (const param of def.params) {
         const id = `mg-comp-${param.key.replace(/\./g, '-').replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
         const field = form.querySelector(`#${id}`);
-        // 勾选框没有说明时，说明的位置和字号不显示
-        const hidden = param.visibleWhen !== undefined && kind === 'checkbox';
+        // 显示条件不满足的不显示：勾选框没有说明时的说明位置和字号，货代编号不要条码时的条高
+        const values = placed().component!.values;
+        const hidden = !paramVisible(def, param, (key) => readParam(values, key));
         expect(field === null, `${kind}.${param.key}`).toBe(hidden);
         if (hidden) continue;
         expect(labels).toContain(param.label);
@@ -337,6 +339,42 @@ describe('属性面板：组件参数', () => {
     act(() => size.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
     expect(placed().component?.values.size).toBeCloseTo(mmToPt(0.2), 9);
     expect(view.textContent).toContain(warning);
+  });
+
+  it('箱号校验位不对：输入框标红、给出正确的箱号，照样生成；选了条码才显示条高', () => {
+    act(() => editorStore.getState().placeComponent('props-doc', 0, 'container', { x: 30, y: 40 }));
+    const view = render();
+    expect(view.querySelector('#mg-comp-extra-bar-height')).toBeNull();
+    const content = view.querySelector<HTMLInputElement>('#mg-comp-content')!;
+    type(content, 'CSQU3054384');
+    act(() => content.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
+    expect(placed().component?.values.content).toBe('CSQU3054384');
+    expect(view.querySelector('#mg-comp-content')!.className).toContain('mg-bad');
+    expect(view.textContent).toContain('校验位应为 3，正确的箱号是 CSQU3054383');
+
+    const barcode = view.querySelector<HTMLSelectElement>('#mg-comp-extra-barcode')!;
+    act(() => {
+      barcode.value = 'code128';
+      barcode.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    // 只把改了的那一项交给引擎，其余的特有参数不动
+    expect(placed().component?.values.extra).toMatchObject({
+      barcode: 'code128',
+      sizeType: '40HQ',
+      layout: 'labeled',
+    });
+    const height = view.querySelector<HTMLInputElement>('#mg-comp-extra-bar-height')!;
+    expect(height.value).toBe('10');
+    type(height, '5.5');
+    act(() => height.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
+    expect(placed().component?.values.extra?.barHeight).toBeCloseTo(mmToPt(5.5), 9);
+    expect(view.textContent).toContain('条高低于 6.35 mm 时，扫描枪可能读不出');
+
+    const seal = view.querySelector<HTMLInputElement>('#mg-comp-extra-seal-no')!;
+    type(seal, 'AB1');
+    act(() => seal.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
+    expect(view.textContent).toContain('封号要是 4–20 位字母或数字');
+    expect(placed().component?.values.extra?.sealNo).toBe('');
   });
 
   it('勾选框可切换状态并编辑说明，局部更新保留其他样式', () => {

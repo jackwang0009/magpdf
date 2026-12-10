@@ -1069,6 +1069,104 @@ async fn components_are_placed_listed_updated_and_undone_over_the_pipe() {
     assert_eq!(restored, before);
 }
 
+/// 货代编号组件的特有参数在 `extra` 里：置入时给几项，列出时每一项都给出现在的值；改的时候只给要改的，
+/// 其余不动；这种组件没有的键、格式不对的编号报 `E_COMP_INVALID`。
+#[tokio::test]
+async fn freight_component_extras_travel_over_the_pipe() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let doc_id = engine.open("freight-bl-composite.pdf").await;
+    let placed = engine
+        .call(
+            method::COMP_PLACE,
+            json!({
+                "docId": doc_id, "baseVersion": 0, "pageId": 0, "type": "container",
+                "params": { "content": "csqu 305438 3", "extra": { "sealNo": "ML1234567" } },
+                "at": [100, 700],
+            }),
+        )
+        .await;
+    let comp_id = placed["compId"].as_u64().unwrap();
+    engine.event(event::DOC_CHANGED).await;
+    let objects = engine.objects(doc_id).await;
+    let component = by_id(&objects, comp_id);
+    assert_eq!(component["kind"], "form");
+    let params = &component["comp"]["params"];
+    assert_eq!(component["comp"]["type"], "container");
+    assert_eq!(params["content"], "csqu 305438 3");
+    assert_eq!(params["color"], "#000000");
+    let extra = &params["extra"];
+    assert_eq!(
+        (
+            &extra["sealNo"],
+            &extra["sizeType"],
+            &extra["showIsoCode"],
+            &extra["layout"],
+            &extra["barcode"]
+        ),
+        (
+            &json!("ML1234567"),
+            &json!("40HQ"),
+            &json!(false),
+            &json!("labeled"),
+            &json!("none")
+        ),
+        "{params}"
+    );
+    assert!((extra["barHeight"].as_f64().unwrap() - 10.0 * 72.0 / 25.4).abs() < 1e-3);
+
+    engine
+        .edit(
+            method::COMP_UPDATE,
+            json!({
+                "docId": doc_id, "baseVersion": 1, "compId": comp_id,
+                "params": { "extra": { "layout": "stacked", "barcode": "code128" } },
+            }),
+        )
+        .await;
+    let updated = engine.objects(doc_id).await;
+    let extra = &by_id(&updated, comp_id)["comp"]["params"]["extra"];
+    assert_eq!(
+        (&extra["sealNo"], &extra["layout"], &extra["barcode"]),
+        (&json!("ML1234567"), &json!("stacked"), &json!("code128")),
+        "{extra}"
+    );
+
+    for (params, key) in [
+        (json!({ "extra": { "display": "dash" } }), "extra"),
+        (json!({ "extra": { "sealNo": "AB1" } }), "extra.sealNo"),
+        (json!({ "content": "CSQX3054383" }), "content"),
+    ] {
+        let invalid = engine
+            .call_err(
+                method::COMP_UPDATE,
+                json!({ "docId": doc_id, "baseVersion": 2, "compId": comp_id, "params": params }),
+            )
+            .await;
+        assert_eq!(invalid["code"], ErrorCode::CompInvalid.code(), "{invalid}");
+        assert_eq!(invalid["data"]["checks"][0]["key"], key, "{invalid}");
+    }
+
+    // 校验位不对照样生成
+    let awb = engine
+        .call(
+            method::COMP_PLACE,
+            json!({
+                "docId": doc_id, "baseVersion": 2, "pageId": 0, "type": "awb",
+                "params": { "content": "999-1234 5670" }, "at": [100, 600],
+            }),
+        )
+        .await;
+    assert_eq!(awb["version"], 3);
+    engine.event(event::DOC_CHANGED).await;
+    let objects = engine.objects(doc_id).await;
+    let extra = &by_id(&objects, awb["compId"].as_u64().unwrap())["comp"]["params"]["extra"];
+    assert_eq!(
+        (&extra["label"], &extra["display"]),
+        (&json!("MAWB NO."), &json!("dashSpace"))
+    );
+}
+
 /// 改原有文字（《接口协议》6.4 `obj.get` 的文字详情，原型的 `edit.setText`）：读出文字、改、换字体、出错、撤销。
 #[tokio::test]
 async fn existing_text_is_read_changed_and_undone_over_the_pipe() {

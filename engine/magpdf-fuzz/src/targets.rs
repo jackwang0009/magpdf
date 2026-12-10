@@ -345,19 +345,31 @@ pub fn component_params(data: &[u8]) {
         }
         return;
     };
-    let given: Vec<&'static str> = params::WIRE_KEYS
+    let mut given: Vec<String> = params::WIRE_KEYS
         .iter()
-        .copied()
-        .filter(|key| values.get(key).is_some())
+        .filter(|key| **key != "extra" && values.get(key).is_some())
+        .map(|key| (*key).to_owned())
         .collect();
+    if let Some(Json::Object(extra)) = values.get("extra") {
+        given.extend(extra.keys().map(|key| format!("extra.{key}")));
+    }
+    let given: Vec<&str> = given.iter().map(String::as_str).collect();
     for def in params::COMPONENTS {
-        if let Err(problem) = params::check(def, &given, |key| lookup(&values, key)) {
-            assert!(!problem.message.is_empty());
-            assert!(
-                def.param(problem.key).is_some() || params::WIRE_KEYS.contains(&problem.key),
-                "报了不存在的键 {}",
-                problem.key
-            );
+        match params::check(def, &given, |key| lookup(&values, key)) {
+            Err(problem) => {
+                assert!(!problem.message.is_empty());
+                assert!(
+                    def.param(problem.key).is_some() || params::WIRE_KEYS.contains(&problem.key),
+                    "报了不存在的键 {}",
+                    problem.key
+                );
+            }
+            // 通过检查的参数，提示也要算得出来，报的键是这种组件的参数
+            Ok(()) => {
+                for advice in params::advice(def, |key| lookup(&values, key)) {
+                    assert!(def.param(advice.key).is_some() && !advice.message.is_empty());
+                }
+            }
         }
     }
     if let Some(Json::String(content)) = values.get("content")

@@ -517,6 +517,7 @@ mod tests {
             border: None,
             date_format: None,
             checkbox: None,
+            extra: Default::default(),
         }
     }
 

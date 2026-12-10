@@ -387,6 +387,7 @@ export function createEditorStore(): EditorStore {
               resolveCheckbox(object.component.values.checkbox),
             );
           }
+          if (values.extra) next.extra = { ...object.component.values.extra, ...values.extra };
           return mockComponentObject(object.id, object.component.kind, next, object.bbox);
         });
       },

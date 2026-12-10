@@ -772,6 +772,17 @@ pub struct CheckboxParams {
     pub font_size: Option<f32>,
 }
 
+/// 组件特有参数（`extra` 里）的一个值。是什么类型、能取哪些值按组件参数定义
+///（`engine/magpdf-components/src/params.rs` 里 `extra.` 开头的键）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(untagged)]
+#[ts(export)]
+pub enum ComponentParamValue {
+    Bool(bool),
+    Number(f64),
+    Text(String),
+}
+
 /// 组件现在的参数。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -790,6 +801,10 @@ pub struct ComponentValues {
     pub date_format: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkbox: Option<CheckboxParams>,
+    /// 这种组件特有的参数（箱号的封号、箱型……），每一项都给出现在的值。没有这种参数的组件省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub extra: Option<std::collections::BTreeMap<String, ComponentParamValue>>,
 }
 
 /// [`ObjectSummary::comp`]。
@@ -797,7 +812,7 @@ pub struct ComponentValues {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct ComponentInfo {
-    /// `text`、`date`、`checkbox`、`code128`、`qr` 或 `textstamp`。
+    /// `text`、`date`、`checkbox`、`code128`、`qr`、`textstamp`、`container`、`blno` 或 `awb`。
     #[serde(rename = "type")]
     pub kind: String,
     pub params: ComponentValues,
@@ -822,6 +837,10 @@ pub struct ComponentParams {
     pub date_format: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkbox: Option<CheckboxParams>,
+    /// 这种组件特有的参数，可以只给要改的几项。这种组件没有的键报 `INVALID_ARGUMENT`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub extra: Option<std::collections::BTreeMap<String, ComponentParamValue>>,
 }
 
 /// `comp.place` 的参数。`at` 只能是点，是组件左上角的位置

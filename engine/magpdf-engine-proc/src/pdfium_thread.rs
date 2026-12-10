@@ -8,14 +8,14 @@
 //! 做完一页就回头看有没有新任务。结论经 [`Notice`] 告诉通信线程。
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::ocr::OcrBitmap;
 use anyhow::{Context, Result};
-use magpdf_engine::component::{CheckboxOptions, ComponentKind, ComponentSpec};
+use magpdf_engine::component::{CheckboxOptions, ComponentKind, ComponentSpec, OwnedValue};
 use magpdf_engine::edit::{
     Change, EditError, History, HitMode, ObjectId, ObjectStyle, ObjectSummary, ObjectText, Session,
     TextOutcome, ZOrder,
@@ -24,7 +24,9 @@ use magpdf_engine::image_component::{ImageAsset, ImageKind};
 use magpdf_engine::ocr_layer::OcrLayer;
 use magpdf_engine::save::{SaveError, write_replacing};
 use magpdf_engine::scan_page::PageKind;
-use magpdf_ipc::messages::{CheckboxParams, ComponentParams, DocInfo, SaveMode, TemplatePreview};
+use magpdf_ipc::messages::{
+    CheckboxParams, ComponentParamValue, ComponentParams, DocInfo, SaveMode, TemplatePreview,
+};
 use pdfium_sys::{
     Bitmap, Document, LayerFilter, Library, Matrix, Page, PageSurface, PixelRect, RenderFlags,
     render_rect, render_rect_filtered,
@@ -43,6 +45,22 @@ fn patch_checkbox(
         line_width: change.line_width.unwrap_or(current.line_width),
         font_size: change.font_size.unwrap_or(current.font_size),
     })
+}
+
+/// 组件特有参数（`extra`）的修改合进现在的值：给了的几项换掉，其余不动。
+fn patch_extra(
+    mut current: BTreeMap<String, OwnedValue>,
+    change: Option<BTreeMap<String, ComponentParamValue>>,
+) -> BTreeMap<String, OwnedValue> {
+    for (key, value) in change.into_iter().flatten() {
+        let value = match value {
+            ComponentParamValue::Bool(flag) => OwnedValue::Bool(flag),
+            ComponentParamValue::Number(number) => OwnedValue::Number(number),
+            ComponentParamValue::Text(text) => OwnedValue::Str(text),
+        };
+        current.insert(key, value);
+    }
+    current
 }
 
 /// PDFium 线程处理的错误。
@@ -1529,6 +1547,7 @@ impl PdfiumState {
                     border: params.border,
                     date_format: params.date_format,
                     checkbox: patch_checkbox(None, params.checkbox),
+                    extra: patch_extra(BTreeMap::new(), params.extra),
                 };
                 session.place_component(page_id as usize, &spec, at)?.1
             }
@@ -1571,6 +1590,7 @@ impl PdfiumState {
                 spec.border = params.border.or(spec.border);
                 spec.date_format = params.date_format.or(spec.date_format);
                 spec.checkbox = patch_checkbox(spec.checkbox, params.checkbox);
+                spec.extra = patch_extra(spec.extra, params.extra);
                 session.update_component(id, &spec)?
             }
             EditOp::Undo => session.undo()?,

@@ -504,6 +504,282 @@
         "key": "dateFormat",
         "message": "文字章没有“dateFormat”这个参数"
       }
+    },
+    {
+      "name": "箱号能生成",
+      "kind": "container",
+      "values": {
+        "content": "CSQU3054383",
+        "size": 10
+      },
+      "problem": null,
+      "advice": []
+    },
+    {
+      "name": "箱号小写、带空格和连字符也认",
+      "kind": "container",
+      "values": {
+        "content": "csqu 305438-3",
+        "size": 10
+      },
+      "problem": null,
+      "advice": []
+    },
+    {
+      "name": "箱号校验位不对：提示正确的，不阻止生成",
+      "kind": "container",
+      "values": {
+        "content": "CSQU3054384",
+        "size": 10
+      },
+      "problem": null,
+      "advice": [
+        {
+          "key": "content",
+          "level": "warning",
+          "message": "校验位应为 3，正确的箱号是 CSQU3054383"
+        }
+      ]
+    },
+    {
+      "name": "箱号校验余数是 10",
+      "kind": "container",
+      "values": {
+        "content": "CSQU0000070",
+        "size": 10
+      },
+      "problem": null,
+      "advice": [
+        {
+          "key": "content",
+          "level": "note",
+          "message": "这个序号的校验余数是 10，校验位按 0 算；ISO 6346 建议不用这样的序号"
+        }
+      ]
+    },
+    {
+      "name": "箱号的类别识别码只能是 U、J、Z",
+      "kind": "container",
+      "values": {
+        "content": "CSQX3054383",
+        "size": 10
+      },
+      "problem": {
+        "key": "content",
+        "message": "箱号要是 3 位箱主代码、1 位类别识别码（U、J 或 Z）加 7 位数字，如 CSQU3054383"
+      }
+    },
+    {
+      "name": "封号太短",
+      "kind": "container",
+      "values": {
+        "content": "CSQU3054383",
+        "size": 10,
+        "extra": {
+          "sealNo": "AB1"
+        }
+      },
+      "problem": {
+        "key": "extra.sealNo",
+        "message": "封号要是 4–20 位字母或数字"
+      }
+    },
+    {
+      "name": "封号可以不填",
+      "kind": "container",
+      "values": {
+        "content": "CSQU3054383",
+        "size": 10,
+        "extra": {
+          "sealNo": ""
+        }
+      },
+      "problem": null
+    },
+    {
+      "name": "箱型不在列表里",
+      "kind": "container",
+      "values": {
+        "content": "CSQU3054383",
+        "size": 10,
+        "extra": {
+          "sizeType": "53HC"
+        }
+      },
+      "problem": {
+        "key": "extra.sizeType",
+        "message": "箱型只能是 20GP、40GP、40HQ、45HQ、20RF、40RH、20OT、40OT、20FR、40FR、20TK、其他（不写箱型）"
+      }
+    },
+    {
+      "name": "箱号没有的附加参数",
+      "kind": "container",
+      "values": {
+        "content": "CSQU3054383",
+        "size": 10,
+        "extra": {
+          "display": "dash"
+        }
+      },
+      "problem": {
+        "key": "extra",
+        "message": "箱号没有“extra.display”这个参数"
+      }
+    },
+    {
+      "name": "条高偏低：提示",
+      "kind": "container",
+      "values": {
+        "content": "CSQU3054383",
+        "size": 10,
+        "extra": {
+          "barcode": "code128",
+          "barHeight": 15
+        }
+      },
+      "problem": null,
+      "advice": [
+        {
+          "key": "extra.barHeight",
+          "level": "note",
+          "message": "条高低于 6.35 mm 时，扫描枪可能读不出"
+        }
+      ]
+    },
+    {
+      "name": "不要条码时条高不提示",
+      "kind": "container",
+      "values": {
+        "content": "CSQU3054383",
+        "size": 10,
+        "extra": {
+          "barcode": "none",
+          "barHeight": 15
+        }
+      },
+      "problem": null,
+      "advice": []
+    },
+    {
+      "name": "条高太低",
+      "kind": "container",
+      "values": {
+        "content": "CSQU3054383",
+        "size": 10,
+        "extra": {
+          "barcode": "code128",
+          "barHeight": 5
+        }
+      },
+      "problem": {
+        "key": "extra.barHeight",
+        "message": "条高要在 5–100 mm 之间"
+      }
+    },
+    {
+      "name": "空运单号能生成，显示航司",
+      "kind": "awb",
+      "values": {
+        "content": "999-1234 5675",
+        "size": 10
+      },
+      "problem": null,
+      "advice": [
+        {
+          "key": "content",
+          "level": "note",
+          "message": "航司：中国国际航空"
+        }
+      ]
+    },
+    {
+      "name": "空运单号校验位不对、航司不认识",
+      "kind": "awb",
+      "values": {
+        "content": "12312345670",
+        "size": 10
+      },
+      "problem": null,
+      "advice": [
+        {
+          "key": "content",
+          "level": "warning",
+          "message": "校验位应为 5，正确的空运单号是 123-1234 5675"
+        },
+        {
+          "key": "content",
+          "level": "note",
+          "message": "航司代码 123 不在内置列表里，请核对"
+        }
+      ]
+    },
+    {
+      "name": "空运单号位数不对",
+      "kind": "awb",
+      "values": {
+        "content": "999-123456",
+        "size": 10
+      },
+      "problem": {
+        "key": "content",
+        "message": "空运单号要是 3 位航司代码加 8 位序号，如 999-1234 5675"
+      }
+    },
+    {
+      "name": "前缀文字太长",
+      "kind": "awb",
+      "values": {
+        "content": "999-1234 5675",
+        "size": 10,
+        "extra": {
+          "label": "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM"
+        }
+      },
+      "problem": {
+        "key": "extra.label",
+        "message": "前缀文字最多 30 个字"
+      }
+    },
+    {
+      "name": "提单号显示承运人",
+      "kind": "blno",
+      "values": {
+        "content": "MAEU123456789",
+        "size": 10
+      },
+      "problem": null,
+      "advice": [
+        {
+          "key": "content",
+          "level": "note",
+          "message": "承运人：Maersk"
+        }
+      ]
+    },
+    {
+      "name": "提单号只能是字母和数字",
+      "kind": "blno",
+      "values": {
+        "content": "BL-001",
+        "size": 10
+      },
+      "problem": {
+        "key": "content",
+        "message": "提单号要是 4–20 位字母或数字"
+      }
+    },
+    {
+      "name": "提单号可以选 QR 码",
+      "kind": "blno",
+      "values": {
+        "content": "HBL20261210",
+        "size": 10,
+        "extra": {
+          "barcode": "qr"
+        }
+      },
+      "problem": null,
+      "advice": []
     }
   ]
 }

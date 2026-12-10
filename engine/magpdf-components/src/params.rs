@@ -8,9 +8,12 @@
 //!   `tests/components/param-checks.json` 里的例子核对。
 //!
 //! 原型的参数还是 `comp.place` 的扁平结构（`content`、`size`、`ecLevel`……，勾选框的附加参数是 `checkbox.*`），
-//! 不是《组件参数定义》第 4 节的正式键名。数值一律按 pt 存，`unit` 只决定界面上用什么单位显示。
+//! 不是《组件参数定义》第 4 节的正式键名。后加的组件把自己特有的参数放在 `extra.*` 里（协议上是一个按键存值的
+//! 对象），不再每种组件加一套结构。数值一律按 pt 存，`unit` 只决定界面上用什么单位显示。
 
 use serde::Serialize;
+
+use crate::freight::{self, AwbNo, ContainerNo};
 
 /// 参数类型（《组件参数定义》2.2，原型用到的几种）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -76,6 +79,21 @@ pub enum Charset {
     Ascii,
 }
 
+/// 编号的格式（《货代业务规则》第 1 节）。格式不对是错误；格式对、校验位不对是提示（[`advice`]），
+/// 不阻止生成（《货代业务规则》1.5）。空的不检查格式，要不要必填看 `required`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NumberFormat {
+    /// 集装箱箱号，ISO 6346。
+    ContainerNo,
+    /// 封号。
+    SealNo,
+    /// 空运单号，模 7 校验。
+    AwbNo,
+    /// 提单号。
+    BlNo,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum DefaultValue {
@@ -98,13 +116,26 @@ pub struct Fraction {
     pub factor: f64,
 }
 
-/// 显示条件：`key` 这个参数去掉首尾空白后不是空的。
+/// 显示条件，看 `key` 这个参数现在的值（没给时是默认值），几条都满足才显示：
+/// `not_empty` 去掉首尾空白后不是空的；`equals` 等于这个值；`not` 不等于这个值。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Condition {
     pub key: &'static str,
+    #[serde(skip_serializing_if = "is_false")]
     pub not_empty: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub equals: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not: Option<&'static str>,
 }
+
+const ALWAYS: Condition = Condition {
+    key: "",
+    not_empty: false,
+    equals: None,
+    not: None,
+};
 
 /// 能生成，但可能有问题（《组件参数定义》2.4 的 warning）：数值小于 `value`（pt）时给出 `message`。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -150,6 +181,8 @@ pub struct ParamDef {
     pub controls: Option<Controls>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub charset: Option<Charset>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<NumberFormat>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     pub options: &'static [Choice],
     /// 内容的常用写法，界面上在输入框前给一个“预设”下拉框。
@@ -219,6 +252,7 @@ const BASE: ParamDef = ParamDef {
     max_bytes: None,
     controls: None,
     charset: None,
+    format: None,
     options: &[],
     presets: &[],
     visible_when: None,
@@ -309,6 +343,7 @@ const STAMP_PRESETS: &[Choice] = &[
 const HAS_LABEL: Option<Condition> = Some(Condition {
     key: "content",
     not_empty: true,
+    ..ALWAYS
 });
 
 /// 文本。
@@ -596,10 +631,320 @@ pub const TEXT_STAMP: ComponentDef = ComponentDef {
     ],
 };
 
-/// 原型能置入的组件，按组件面板里的顺序。
-pub const COMPONENTS: &[ComponentDef] = &[TEXT, DATE, CHECKBOX, CODE128, QR, TEXT_STAMP];
+/// 货代编号组件的字号。
+const NUMBER_SIZE: ParamDef = ParamDef {
+    default: Some(DefaultValue::Number(10.0)),
+    ..FONT_SIZE
+};
 
-/// `comp.place`、`comp.update` 的参数里可能出现的键。勾选框的附加参数整个放在 `checkbox` 里。
+const BLACK: ParamDef = ParamDef {
+    key: "color",
+    label: "颜色",
+    kind: ParamType::Color,
+    default: Some(DefaultValue::Text("#000000")),
+    ..BASE
+};
+
+const NO_BARCODE: Choice = Choice {
+    value: "none",
+    label: "不加条码",
+};
+
+const CODE128_CHOICE: Choice = Choice {
+    value: "code128",
+    label: "Code 128",
+};
+
+/// 编号下面的 Code 128 的条高，选了 Code 128 时才显示。模块宽度和 Code 128 组件一样是 1 pt。
+const BAR_HEIGHT: ParamDef = ParamDef {
+    key: "extra.barHeight",
+    label: "条高",
+    kind: ParamType::Length,
+    default: Some(DefaultValue::Number(10.0 * MM)),
+    unit: Some(Unit::Mm),
+    min: Some(5.0 * MM),
+    max: Some(100.0 * MM),
+    visible_when: Some(Condition {
+        key: "extra.barcode",
+        equals: Some("code128"),
+        ..ALWAYS
+    }),
+    warning: Some(Warning {
+        below: 6.35 * MM,
+        message: "条高低于 6.35 mm 时，扫描枪可能读不出",
+    }),
+    ..BASE
+};
+
+/// 箱号前面、单号前面可以加的文字。
+const NUMBER_LABEL: ParamDef = ParamDef {
+    key: "extra.label",
+    label: "前缀文字",
+    max_chars: Some(30),
+    help: Some("写在编号前面，可以清空"),
+    ..BASE
+};
+
+const SIZE_TYPE_CHOICES: &[Choice] = &[
+    Choice {
+        value: "20GP",
+        label: "20GP",
+    },
+    Choice {
+        value: "40GP",
+        label: "40GP",
+    },
+    Choice {
+        value: "40HQ",
+        label: "40HQ",
+    },
+    Choice {
+        value: "45HQ",
+        label: "45HQ",
+    },
+    Choice {
+        value: "20RF",
+        label: "20RF",
+    },
+    Choice {
+        value: "40RH",
+        label: "40RH",
+    },
+    Choice {
+        value: "20OT",
+        label: "20OT",
+    },
+    Choice {
+        value: "40OT",
+        label: "40OT",
+    },
+    Choice {
+        value: "20FR",
+        label: "20FR",
+    },
+    Choice {
+        value: "40FR",
+        label: "40FR",
+    },
+    Choice {
+        value: "20TK",
+        label: "20TK",
+    },
+    Choice {
+        value: "other",
+        label: "其他（不写箱型）",
+    },
+];
+
+/// 箱号/封号（《组件参数定义》4.12）。
+pub const CONTAINER: ComponentDef = ComponentDef {
+    kind: "container",
+    name: "箱号",
+    note: Some("箱号按 ISO 6346 检查校验位，不对时提示，不阻止生成"),
+    params: &[
+        ParamDef {
+            key: "content",
+            label: "箱号",
+            default: Some(DefaultValue::Text("CSQU3054383")),
+            required: true,
+            max_chars: Some(20),
+            format: Some(NumberFormat::ContainerNo),
+            ..BASE
+        },
+        ParamDef {
+            key: "extra.sealNo",
+            label: "封号",
+            default: Some(DefaultValue::Text("")),
+            max_chars: Some(20),
+            format: Some(NumberFormat::SealNo),
+            help: Some("可以不填"),
+            ..BASE
+        },
+        ParamDef {
+            key: "extra.sizeType",
+            label: "箱型",
+            kind: ParamType::Enum,
+            default: Some(DefaultValue::Text("40HQ")),
+            options: SIZE_TYPE_CHOICES,
+            ..BASE
+        },
+        ParamDef {
+            key: "extra.showIsoCode",
+            label: "写箱型代码",
+            kind: ParamType::Bool,
+            default: Some(DefaultValue::Bool(false)),
+            visible_when: Some(Condition {
+                key: "extra.sizeType",
+                not: Some("other"),
+                ..ALWAYS
+            }),
+            help: Some("写 ISO 6346 的尺寸类型代码，比如 40HQ 写成 45G1"),
+            ..BASE
+        },
+        ParamDef {
+            key: "extra.layout",
+            label: "版式",
+            kind: ParamType::Enum,
+            default: Some(DefaultValue::Text("labeled")),
+            options: &[
+                Choice {
+                    value: "labeled",
+                    label: "带标签（CNTR NO.: …）",
+                },
+                Choice {
+                    value: "inline",
+                    label: "一行（箱号/封号/箱型）",
+                },
+                Choice {
+                    value: "stacked",
+                    label: "分行",
+                },
+            ],
+            ..BASE
+        },
+        NUMBER_SIZE,
+        BLACK,
+        ParamDef {
+            key: "extra.barcode",
+            label: "条码",
+            kind: ParamType::Enum,
+            default: Some(DefaultValue::Text("none")),
+            options: &[NO_BARCODE, CODE128_CHOICE],
+            help: Some("条码里是 11 位箱号"),
+            ..BASE
+        },
+        BAR_HEIGHT,
+    ],
+};
+
+/// 提单号（《组件参数定义》4.13）。
+pub const BL_NO: ComponentDef = ComponentDef {
+    kind: "blno",
+    name: "提单号",
+    note: Some("提单号没有通用的校验位，只检查格式；开头是常见承运人的 SCAC 代码时显示承运人"),
+    params: &[
+        ParamDef {
+            key: "content",
+            label: "提单号",
+            default: Some(DefaultValue::Text("MAEU123456789")),
+            required: true,
+            max_chars: Some(30),
+            format: Some(NumberFormat::BlNo),
+            ..BASE
+        },
+        ParamDef {
+            default: Some(DefaultValue::Text("B/L NO.")),
+            presets: &[
+                Choice {
+                    value: "B/L NO.",
+                    label: "B/L NO.",
+                },
+                Choice {
+                    value: "MB/L NO.",
+                    label: "MB/L NO.",
+                },
+                Choice {
+                    value: "HB/L NO.",
+                    label: "HB/L NO.",
+                },
+            ],
+            ..NUMBER_LABEL
+        },
+        NUMBER_SIZE,
+        BLACK,
+        ParamDef {
+            key: "extra.barcode",
+            label: "条码",
+            kind: ParamType::Enum,
+            default: Some(DefaultValue::Text("none")),
+            options: &[
+                NO_BARCODE,
+                CODE128_CHOICE,
+                Choice {
+                    value: "qr",
+                    label: "QR 码",
+                },
+            ],
+            help: Some("QR 码的模块是 0.5 mm，纠错等级 M"),
+            ..BASE
+        },
+        BAR_HEIGHT,
+    ],
+};
+
+/// 空运单号（《组件参数定义》4.14）。
+pub const AWB_NO: ComponentDef = ComponentDef {
+    kind: "awb",
+    name: "运单号",
+    note: Some("序号的第 8 位是校验位（前 7 位除以 7 的余数），不对时提示，不阻止生成"),
+    params: &[
+        ParamDef {
+            key: "content",
+            label: "空运单号",
+            default: Some(DefaultValue::Text("999-1234 5675")),
+            required: true,
+            max_chars: Some(20),
+            format: Some(NumberFormat::AwbNo),
+            help: Some("3 位航司代码加 8 位序号，空格和连字符可有可无"),
+            ..BASE
+        },
+        ParamDef {
+            key: "extra.display",
+            label: "写法",
+            kind: ParamType::Enum,
+            default: Some(DefaultValue::Text("dashSpace")),
+            options: &[
+                Choice {
+                    value: "dashSpace",
+                    label: "999-1234 5675",
+                },
+                Choice {
+                    value: "dash",
+                    label: "999-12345675",
+                },
+                Choice {
+                    value: "plain",
+                    label: "99912345675",
+                },
+            ],
+            ..BASE
+        },
+        ParamDef {
+            default: Some(DefaultValue::Text("MAWB NO.")),
+            presets: &[
+                Choice {
+                    value: "MAWB NO.",
+                    label: "主单（MAWB NO.）",
+                },
+                Choice {
+                    value: "HAWB NO.",
+                    label: "分单（HAWB NO.）",
+                },
+            ],
+            ..NUMBER_LABEL
+        },
+        NUMBER_SIZE,
+        BLACK,
+        ParamDef {
+            key: "extra.barcode",
+            label: "条码",
+            kind: ParamType::Enum,
+            default: Some(DefaultValue::Text("none")),
+            options: &[NO_BARCODE, CODE128_CHOICE],
+            help: Some("条码里是 11 位数字，不含连字符"),
+            ..BASE
+        },
+        BAR_HEIGHT,
+    ],
+};
+
+/// 原型能置入的组件。
+pub const COMPONENTS: &[ComponentDef] = &[
+    TEXT, DATE, CHECKBOX, CODE128, QR, TEXT_STAMP, CONTAINER, BL_NO, AWB_NO,
+];
+
+/// `comp.place`、`comp.update` 的参数里可能出现的键。勾选框的附加参数整个放在 `checkbox` 里，
+/// 后加的组件特有的参数整个放在 `extra` 里。
 pub const WIRE_KEYS: &[&str] = &[
     "content",
     "size",
@@ -608,6 +953,7 @@ pub const WIRE_KEYS: &[&str] = &[
     "border",
     "dateFormat",
     "checkbox",
+    "extra",
 ];
 
 pub fn component(kind: &str) -> Option<&'static ComponentDef> {
@@ -634,6 +980,15 @@ pub struct Messages {
     pub color: &'static str,
     pub date: &'static str,
     pub unknown: &'static str,
+    pub container_no: &'static str,
+    pub seal_no: &'static str,
+    pub awb_no: &'static str,
+    pub bl_no: &'static str,
+    pub check_digit: &'static str,
+    pub remainder_ten: &'static str,
+    pub airline: &'static str,
+    pub unknown_airline: &'static str,
+    pub carrier: &'static str,
 }
 
 pub const MESSAGES: Messages = Messages {
@@ -654,11 +1009,20 @@ pub const MESSAGES: Messages = Messages {
     color: "{label}要写成 #RRGGBB 的形式",
     date: "请选择有效的{label}",
     unknown: "{component}没有“{key}”这个参数",
+    container_no: "{label}要是 3 位箱主代码、1 位类别识别码（U、J 或 Z）加 7 位数字，如 CSQU3054383",
+    seal_no: "{label}要是 4–20 位字母或数字",
+    awb_no: "{label}要是 3 位航司代码加 8 位序号，如 999-1234 5675",
+    bl_no: "{label}要是 4–20 位字母或数字",
+    check_digit: "校验位应为 {digit}，正确的{label}是 {number}",
+    remainder_ten: "这个序号的校验余数是 10，校验位按 0 算；ISO 6346 建议不用这样的序号",
+    airline: "航司：{name}",
+    unknown_airline: "航司代码 {code} 不在内置列表里，请核对",
+    carrier: "承运人：{name}",
 };
 
 impl Messages {
     /// 生成 TypeScript 用：`(键, 模板)`，键是小驼峰。
-    pub fn entries(&self) -> [(&'static str, &'static str); 17] {
+    pub fn entries(&self) -> [(&'static str, &'static str); 26] {
         [
             ("required", self.required),
             ("singleLine", self.single_line),
@@ -677,6 +1041,15 @@ impl Messages {
             ("color", self.color),
             ("date", self.date),
             ("unknown", self.unknown),
+            ("containerNo", self.container_no),
+            ("sealNo", self.seal_no),
+            ("awbNo", self.awb_no),
+            ("blNo", self.bl_no),
+            ("checkDigit", self.check_digit),
+            ("remainderTen", self.remainder_ten),
+            ("airline", self.airline),
+            ("unknownAirline", self.unknown_airline),
+            ("carrier", self.carrier),
         ]
     }
 }
@@ -689,10 +1062,73 @@ pub enum Value<'a> {
     Bool(bool),
 }
 
+/// 参数的值，自己存着（`extra.*` 的参数这样存）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum OwnedValue {
+    Str(String),
+    Number(f64),
+    Bool(bool),
+}
+
+impl OwnedValue {
+    pub fn as_value(&self) -> Value<'_> {
+        match self {
+            Self::Str(text) => Value::Str(text),
+            Self::Number(number) => Value::Number(*number),
+            Self::Bool(flag) => Value::Bool(*flag),
+        }
+    }
+
+    /// 写进标记内容用的文字。
+    pub fn to_mark(&self) -> String {
+        match self {
+            Self::Str(text) => text.clone(),
+            Self::Number(number) => number.to_string(),
+            Self::Bool(flag) => flag.to_string(),
+        }
+    }
+
+    /// 从标记内容里的文字读回来，类型按参数定义；读不出时是 `None`。
+    pub fn from_mark(param: &ParamDef, text: &str) -> Option<Self> {
+        Some(match param.kind {
+            ParamType::Number | ParamType::Length => Self::Number(text.parse().ok()?),
+            ParamType::Bool => Self::Bool(text.parse().ok()?),
+            _ => Self::Str(text.to_owned()),
+        })
+    }
+
+    /// 参数定义里的默认值。
+    pub fn default_of(param: &ParamDef) -> Option<Self> {
+        Some(match param.default? {
+            DefaultValue::Text(text) => Self::Str(text.to_owned()),
+            DefaultValue::Number(number) => Self::Number(number),
+            DefaultValue::Bool(flag) => Self::Bool(flag),
+        })
+    }
+}
+
 /// 哪个参数不对，`message` 可以直接显示给用户。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problem {
     pub key: &'static str,
+    pub message: String,
+}
+
+/// 提示的分量。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AdviceLevel {
+    /// 输入框标红，比如校验位不对（《货代业务规则》1.5）。
+    Warning,
+    /// 只写一行说明，比如承运人的名字、QR 码模块偏小。
+    Note,
+}
+
+/// 能生成，但值得看一眼（《组件参数定义》2.4 的 warning）。不阻止生成和保存。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Advice {
+    pub key: &'static str,
+    pub level: AdviceLevel,
     pub message: String,
 }
 
@@ -711,12 +1147,13 @@ pub fn format_number(value: f64) -> String {
     format!("{}", rounded + 0.0)
 }
 
-/// 检查一种组件的参数。`given` 是调用方给了的键（[`WIRE_KEYS`] 里的），这种组件没有的报错；
+/// 检查一种组件的参数。`given` 是调用方给了的键：[`WIRE_KEYS`] 里的，`extra` 里的每一项写成
+/// `extra.键`；这种组件没有的报错，报在协议上那个键（`extra`）上。
 /// `get(key)` 给出参数现在的值，`None` 表示按默认值。默认值本身都是合法的。
 /// 数值按 f32 精度比较（引擎按 f32 存）。
 pub fn check<'a>(
     def: &ComponentDef,
-    given: &[&'static str],
+    given: &[&str],
     get: impl Fn(&str) -> Option<Value<'a>>,
 ) -> Result<(), Problem> {
     for &key in given {
@@ -728,8 +1165,14 @@ pub fn check<'a>(
                     .is_some_and(|rest| rest.starts_with('.'))
         });
         if !known {
+            let top = key.split('.').next().unwrap_or(key);
             return Err(Problem {
-                key,
+                // 调用方给的键都在 WIRE_KEYS 里（协议反序列化时不认识的键已经拒绝了）
+                key: WIRE_KEYS
+                    .iter()
+                    .copied()
+                    .find(|wire| *wire == top)
+                    .unwrap_or("extra"),
                 message: fill(MESSAGES.unknown, &[("component", def.name), ("key", key)]),
             });
         }
@@ -773,6 +1216,21 @@ pub fn check<'a>(
                         problem(MESSAGES.choice, &[("options", &options.join("、"))])
                     }
                 })?;
+                if let Some(format) = param.format
+                    && !text.trim().is_empty()
+                {
+                    let (valid, template) = match format {
+                        NumberFormat::ContainerNo => {
+                            (ContainerNo::parse(text).is_some(), MESSAGES.container_no)
+                        }
+                        NumberFormat::SealNo => (freight::is_seal(text), MESSAGES.seal_no),
+                        NumberFormat::AwbNo => (AwbNo::parse(text).is_some(), MESSAGES.awb_no),
+                        NumberFormat::BlNo => (freight::parse_bl(text).is_some(), MESSAGES.bl_no),
+                    };
+                    if !valid {
+                        return problem(template, &[]);
+                    }
+                }
             }
             ParamType::Number | ParamType::Length => {
                 let Some(number) = number_of(param) else {
@@ -832,6 +1290,105 @@ pub fn check<'a>(
         }
     }
     Ok(())
+}
+
+/// 参数现在显不显示（[`ParamDef::visible_when`]）；`get` 同 [`check`]。
+pub fn visible<'a>(
+    def: &ComponentDef,
+    param: &ParamDef,
+    get: impl Fn(&str) -> Option<Value<'a>>,
+) -> bool {
+    let Some(condition) = param.visible_when else {
+        return true;
+    };
+    let text = match get(condition.key) {
+        Some(Value::Str(text)) => text,
+        Some(_) => "",
+        None => def.text_default(condition.key).unwrap_or(""),
+    };
+    (!condition.not_empty || !text.trim().is_empty())
+        && condition.equals.is_none_or(|value| text == value)
+        && condition.not.is_none_or(|value| text != value)
+}
+
+/// 能生成、但值得看一眼的地方，按参数的顺序：校验位不对、承运人或航司是谁、数值低于建议值。
+/// 不显示的参数不提示。参数要先通过 [`check`]；`get` 同 [`check`]。
+pub fn advice<'a>(def: &ComponentDef, get: impl Fn(&str) -> Option<Value<'a>>) -> Vec<Advice> {
+    let mut found = Vec::new();
+    for param in def.params.iter().filter(|param| visible(def, param, &get)) {
+        let mut add = |level, template: &str, args: &[(&str, &str)]| {
+            let mut all = vec![("label", param.label)];
+            all.extend_from_slice(args);
+            found.push(Advice {
+                key: param.key,
+                level,
+                message: fill(template, &all),
+            });
+        };
+        let value = get(param.key);
+        if let Some(warning) = param.warning {
+            let number = match value {
+                Some(Value::Number(number)) => Some(number),
+                None => def.number_default(param.key),
+                Some(_) => None,
+            };
+            if number.is_some_and(|number| (number as f32) < warning.below as f32) {
+                add(AdviceLevel::Note, warning.message, &[]);
+            }
+        }
+        let Some(format) = param.format else { continue };
+        let text = match value {
+            Some(Value::Str(text)) => text,
+            _ => def.text_default(param.key).unwrap_or(""),
+        };
+        match format {
+            NumberFormat::ContainerNo => {
+                let Some(number) = ContainerNo::parse(text) else {
+                    continue;
+                };
+                if !number.is_valid() {
+                    let digit = number.expected.to_string();
+                    let corrected = number.corrected();
+                    add(
+                        AdviceLevel::Warning,
+                        MESSAGES.check_digit,
+                        &[("digit", &digit), ("number", &corrected)],
+                    );
+                } else if number.remainder_ten {
+                    add(AdviceLevel::Note, MESSAGES.remainder_ten, &[]);
+                }
+            }
+            NumberFormat::AwbNo => {
+                let Some(number) = AwbNo::parse(text) else {
+                    continue;
+                };
+                if !number.is_valid() {
+                    let digit = number.expected.to_string();
+                    let corrected = number.corrected("dashSpace");
+                    add(
+                        AdviceLevel::Warning,
+                        MESSAGES.check_digit,
+                        &[("digit", &digit), ("number", &corrected)],
+                    );
+                }
+                match freight::airline(&number.prefix) {
+                    Some(name) => add(AdviceLevel::Note, MESSAGES.airline, &[("name", name)]),
+                    None => add(
+                        AdviceLevel::Note,
+                        MESSAGES.unknown_airline,
+                        &[("code", &number.prefix)],
+                    ),
+                }
+            }
+            NumberFormat::BlNo => {
+                if let Some(name) = freight::parse_bl(text).and_then(|n| freight::bl_carrier(&n)) {
+                    add(AdviceLevel::Note, MESSAGES.carrier, &[("name", name)]);
+                }
+            }
+            NumberFormat::SealNo => {}
+        }
+    }
+    found
 }
 
 enum Template {
@@ -953,21 +1510,31 @@ mod tests {
         })
     }
 
-    fn given(values: &Json) -> Vec<&'static str> {
-        values
-            .as_object()
-            .into_iter()
-            .flat_map(|map| map.keys())
-            .map(|key| {
-                *WIRE_KEYS
-                    .iter()
-                    .find(|wire| *wire == key)
-                    .unwrap_or_else(|| panic!("例子里的 {key} 不是协议里的键"))
-            })
-            .collect()
+    /// 给了哪些键：协议上的键，`extra` 里的每一项写成 `extra.键`。
+    fn given(values: &Json) -> Vec<String> {
+        let mut keys = Vec::new();
+        for (key, value) in values.as_object().into_iter().flatten() {
+            assert!(
+                WIRE_KEYS.contains(&key.as_str()),
+                "例子里的 {key} 不是协议里的键"
+            );
+            if key == "extra" {
+                keys.extend(
+                    value
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .map(|(inner, _)| format!("extra.{inner}")),
+                );
+            } else {
+                keys.push(key.clone());
+            }
+        }
+        keys
     }
 
-    /// 界面和引擎共用的例子：同样的参数，两边的检查结果（出错的键和说明）一样。
+    /// 界面和引擎共用的例子：同样的参数，两边的检查结果（出错的键和说明）一样；
+    /// 写了 `advice` 的例子，两边给的提示（键、分量、说明）也一样。
     #[test]
     fn shared_cases_give_the_expected_problem() {
         let cases: Json =
@@ -979,7 +1546,9 @@ mod tests {
             let kind = case["kind"].as_str().unwrap();
             let def = component(kind).unwrap();
             let values = &case["values"];
-            let found = check(def, &given(values), |key| lookup(values, key))
+            let keys = given(values);
+            let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+            let found = check(def, &keys, |key| lookup(values, key))
                 .err()
                 .map(|problem| (problem.key.to_owned(), problem.message));
             let expected = case["problem"].as_object().map(|problem| {
@@ -989,6 +1558,19 @@ mod tests {
                 )
             });
             assert_eq!(found, expected, "{case}");
+            if let Some(expected) = case.get("advice") {
+                let advice: Vec<Json> = advice(def, |key| lookup(values, key))
+                    .into_iter()
+                    .map(|advice| {
+                        serde_json::json!({
+                            "key": advice.key,
+                            "level": advice.level,
+                            "message": advice.message,
+                        })
+                    })
+                    .collect();
+                assert_eq!(&Json::from(advice), expected, "{case}");
+            }
         }
     }
 
@@ -1006,7 +1588,18 @@ mod tests {
                     param.key
                 );
                 if let Some(condition) = param.visible_when {
-                    assert!(def.param(condition.key).is_some());
+                    let other = def.param(condition.key).unwrap();
+                    for value in [condition.equals, condition.not].into_iter().flatten() {
+                        assert!(
+                            other.options.iter().any(|choice| choice.value == value),
+                            "{}.{} 的显示条件",
+                            def.kind,
+                            param.key
+                        );
+                    }
+                }
+                if param.format.is_some() {
+                    assert_eq!(param.kind, ParamType::String, "{}.{}", def.kind, param.key);
                 }
                 if let Some(fraction) = param.max_of {
                     assert!(def.number_default(fraction.key).is_some());
@@ -1054,6 +1647,17 @@ mod tests {
             serde_json::to_string_pretty(COMPONENTS).unwrap()
         )
         .unwrap();
+        writeln!(
+            out,
+            "/** 货代编号的对照表（《货代业务规则》第 1 节）：箱型代码、航司、承运人。 */\nexport const FREIGHT_TABLES = {} as const;\n",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "sizeTypes": freight::SIZE_TYPES,
+                "airlines": freight::AIRLINES,
+                "carriers": freight::CARRIERS,
+            }))
+            .unwrap()
+        )
+        .unwrap();
         out.push_str("/** 检查不通过时的说明，和引擎报的一样。 */\n");
         let messages: serde_json::Map<String, Json> = MESSAGES
             .entries()
@@ -1072,6 +1676,10 @@ mod tests {
     }
 
     const TS_TYPES: &str = r"export type ParamType = 'string' | 'text' | 'number' | 'length' | 'enum' | 'bool' | 'color' | 'date';
+
+export type NumberFormat = 'containerNo' | 'sealNo' | 'awbNo' | 'blNo';
+
+export type AdviceLevel = 'warning' | 'note';
 
 export interface Choice {
   readonly value: string;
@@ -1094,9 +1702,15 @@ export interface ParamDef {
   readonly maxBytes?: number;
   readonly controls?: 'none' | 'lines' | 'anyButNul';
   readonly charset?: 'ascii';
+  readonly format?: NumberFormat;
   readonly options?: readonly Choice[];
   readonly presets?: readonly Choice[];
-  readonly visibleWhen?: { readonly key: string; readonly notEmpty: boolean };
+  readonly visibleWhen?: {
+    readonly key: string;
+    readonly notEmpty?: boolean;
+    readonly equals?: string;
+    readonly not?: string;
+  };
   readonly help?: string;
   readonly warning?: { readonly below: number; readonly message: string };
 }

@@ -7,7 +7,8 @@
  *   点 Code 128 → 点页面：条码出现在点的位置、被选中，画面上那一块变黑
  *   → 属性面板改内容：引擎重新生成，左上角不动；写中文：提示原因，不发命令
  *   → 方向键微移条码 → 把“文本”拖到页面上，内容改成中文（嵌系统字体的子集）→ 点了组件又按 Esc：不放了
- *   → 撤销五步，对象回到原样。
+ *   → 放一个箱号，改成校验位不对的：照样生成，输入框标红、给出正确的箱号
+ *   → 撤销七步，对象回到原样。
  *
  * 先构建发布版（步骤见 smoke.mjs 开头），再运行：
  *   node apps/desktop/e2e/components.mjs
@@ -220,15 +221,46 @@ try {
   await page.keyboard.press('Escape');
   assert.equal(await placing(page), null);
 
-  // 6. 撤销五步：文本改成中文、拖进文本、微移、改内容、置入条码（点画布让输入框交出焦点再按 Ctrl+Z）
+  // 6. 箱号：点一下再点页面放下；改成校验位不对的照样生成，输入框标红，下面给出正确的箱号
+  const containerAt = await onPage(page, 60, 300);
+  await page.locator('.mg-comp-item:not([disabled])', { hasText: '箱号' }).first().click();
+  assert.equal(await placing(page), 'container');
+  await page.mouse.click(containerAt.x, containerAt.y);
+  await editSettled(page, 6, '置入箱号');
+  const container = await waitFor(
+    '新放的箱号被选中',
+    async () => {
+      const found = await selectedComponent(page);
+      return found?.component.kind === 'container' ? found : null;
+    },
+    5_000,
+  );
+  assert.equal(container.component.values.content, 'CSQU3054383');
+  assert.equal(container.component.values.extra.sizeType, '40HQ');
+  assert.ok(
+    Math.abs(container.bbox.x - 60) < 0.5 && Math.abs(container.bbox.y - 300) < 0.5,
+    `箱号的左上角应当在点下的位置：${JSON.stringify(container.bbox)}`,
+  );
+  await page.locator('#mg-comp-content').fill('CSQU3054384');
+  await page.locator('#mg-comp-content').press('Enter');
+  await editSettled(page, 7, '箱号改成校验位不对的');
+  await page
+    .locator('.mg-check-line.mg-bad', { hasText: '校验位应为 3，正确的箱号是 CSQU3054383' })
+    .waitFor({ timeout: 5_000 });
+  assert.equal(await page.locator('#mg-comp-content.mg-bad').count(), 1, '箱号输入框标红');
+  await parkMouse(page);
+  await page.screenshot({ path: join(shots, 'components-container.png') });
+
+  // 7. 撤销七步：改箱号、置入箱号、文本改成中文、拖进文本、微移、改内容、置入条码
+  //（点画布让输入框交出焦点再按 Ctrl+Z）
   const corner = await page.evaluate(() => {
     const rect = window.__magpdf.controller().container.getBoundingClientRect();
     return { x: rect.left + 6, y: rect.top + 6 };
   });
   await page.mouse.click(corner.x, corner.y);
-  for (let version = 6; version <= 10; version++) {
+  for (let version = 8; version <= 14; version++) {
     await page.keyboard.press('Control+z');
-    await editSettled(page, version, `第 ${version - 5} 次撤销`);
+    await editSettled(page, version, `第 ${version - 7} 次撤销`);
   }
   const after = await documentState(page);
   assert.equal(after.objects, before.objects, '撤销之后对象数回到原样');
@@ -245,6 +277,10 @@ try {
         updated: +updated.bbox.width.toFixed(1),
       },
       dropped: text.component.kind,
+      containerPt: {
+        width: +container.bbox.width.toFixed(1),
+        height: +container.bbox.height.toFixed(1),
+      },
       undone: true,
     }),
   );

@@ -10,10 +10,11 @@ import {
   paramDefault,
   paramVisible,
   readParam,
+  splitParamKey,
   toDisplayUnit,
 } from '../../document/componentParams';
 import type { ParamValue } from '../../document/componentParams';
-import { checkComponent } from '../../document/components';
+import { checkComponent, componentAdvice } from '../../document/components';
 import type { ComponentProblem, ComponentValues } from '../../document/components';
 import type { PageObject } from '../../document/types';
 import { t } from '../../i18n';
@@ -67,6 +68,7 @@ function parse(param: ParamDef, text: string, before: string, value: ParamValue 
  * 组件参数区：按参数定义（`COMPONENT_DEFS`，《组件参数定义》第 2 节）生成，新增组件不用另写界面。
  * 回车（多行文字是 Ctrl+Enter）或焦点离开参数区时，先按定义检查，再把改了的几项交给引擎重新生成；
  * 下拉框、勾选框、预设选了就生效。Esc 放弃没生效的修改。
+ * 生成之后再按定义给提示（校验位不对的输入框标红并给出正确值，航司是谁、条高偏低写在下面），不拦生成。
  */
 export function ComponentParamsForm({ component, readOnly, apply }: ComponentParamsFormProps) {
   const { kind, values } = component;
@@ -78,28 +80,34 @@ export function ComponentParamsForm({ component, readOnly, apply }: ComponentPar
 
   const commit = (next: Draft = draft) => {
     if (readOnly) return;
+    // 嵌套的参数（`checkbox.*`、`extra.*`）放回各自的对象里；patch 里只放改了的几项
     const merged: Record<string, unknown> = { ...values };
-    const checkbox: Record<string, unknown> = { ...values.checkbox };
     const patch: Record<string, unknown> = {};
-    const checkboxPatch: Record<string, unknown> = {};
+    const copied = new Set<unknown>();
+    /** `holder` 里放这个参数的对象：顶层的是它自己，嵌套的第一次用到时复制一份放进去。 */
+    const slot = (holder: Record<string, unknown>, outer: string | null) => {
+      if (!outer) return holder;
+      if (!copied.has(holder[outer])) {
+        holder[outer] = { ...(holder[outer] as object | null | undefined) };
+        copied.add(holder[outer]);
+      }
+      return holder[outer] as Record<string, unknown>;
+    };
     let normalized = next;
     for (const param of def.params) {
       const before = current(values, param);
       const value = parse(param, next[param.key] ?? '', initial[param.key] ?? '', before);
-      const inner = param.key.startsWith('checkbox.');
-      const name = inner ? param.key.slice('checkbox.'.length) : param.key;
-      (inner ? checkbox : merged)[name] = value;
-      if (value !== before) (inner ? checkboxPatch : patch)[name] = value;
+      const [outer, name] = splitParamKey(param.key);
+      slot(merged, outer)[name] = value;
+      if (value !== before) slot(patch, outer)[name] = value;
       if (param.type === 'color' && value !== next[param.key]) {
         normalized = { ...normalized, [param.key]: String(value) };
       }
     }
-    if (def.params.some((param) => param.key.startsWith('checkbox.'))) merged.checkbox = checkbox;
     const found = checkComponent(kind, merged as unknown as ComponentValues);
     setProblem(found);
     if (found) return;
     setDraft(normalized);
-    if (Object.keys(checkboxPatch).length > 0) patch.checkbox = checkboxPatch;
     if (Object.keys(patch).length > 0) apply(patch as Partial<ComponentValues>);
   };
   const update = (key: string, text: string, immediate = false) => {
@@ -126,15 +134,13 @@ export function ComponentParamsForm({ component, readOnly, apply }: ComponentPar
     paramVisible(def, param, (key) => draft[key] ?? undefined),
   );
   const multiline = visible.some((param) => param.type === 'text');
-  const bad = (key: string) => (problem?.key === key ? ' mg-bad' : '');
-  const warnings = problem
-    ? []
-    : visible.flatMap((param) => {
-        const value = current(values, param);
-        return param.warning && typeof value === 'number' && value < param.warning.below
-          ? [param.warning.message]
-          : [];
-      });
+  // 提示按已经生效的参数算（引擎生成的就是这些），改动还没生效、有错时不显示
+  const advice = problem ? [] : componentAdvice(kind, values);
+  const bad = (key: string) =>
+    problem?.key === key ||
+    (!problem && advice.some((entry) => entry.key === key && entry.level === 'warning'))
+      ? ' mg-bad'
+      : '';
 
   const control = (param: ParamDef) => {
     const id = fieldId(param.key);
@@ -281,12 +287,18 @@ export function ComponentParamsForm({ component, readOnly, apply }: ComponentPar
           {multiline ? t.properties.paramsMultilineApplyHint : t.properties.paramsApplyHint}
         </p>
       )}
+      {advice.map((entry) =>
+        entry.level === 'warning' ? (
+          <p key={entry.message} className="mg-check-line mg-bad">
+            <Icon name="info" size={12} /> {entry.message}
+          </p>
+        ) : (
+          <p key={entry.message} className="mg-props-hint">
+            {entry.message}
+          </p>
+        ),
+      )}
       {def.note ? <p className="mg-props-hint">{def.note}</p> : null}
-      {warnings.map((message) => (
-        <p key={message} className="mg-props-hint">
-          {message}
-        </p>
-      ))}
     </PropertySection>
   );
 }

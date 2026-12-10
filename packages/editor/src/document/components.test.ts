@@ -4,11 +4,15 @@ import { mmToPt } from '../geometry';
 import { hasFrozenObject } from '../tools/machine';
 import type { ObjectRef } from '../tools/machine';
 import { formatParamNumber } from './componentParams';
+import type { ParamAdvice } from './componentParams';
 import {
   COMPONENT_DEFAULTS,
   PLACEABLE_COMPONENTS,
   checkComponent,
+  componentAdvice,
   componentDefaults,
+  componentTitle,
+  freightLines,
   mockComponentObject,
 } from './components';
 import type { ComponentValues, PlaceableComponent } from './components';
@@ -21,6 +25,8 @@ interface SharedCase {
   readonly kind: PlaceableComponent;
   readonly values: ComponentValues;
   readonly problem: { readonly key: string; readonly message: string } | null;
+  /** 通过检查时的提示；没写的不核对。 */
+  readonly advice?: readonly ParamAdvice[];
 }
 
 const shared = sharedCases as unknown as { readonly cases: readonly SharedCase[] };
@@ -44,6 +50,7 @@ describe('组件参数的检查（按参数定义，和引擎的 params::check �
     '和引擎共用的例子（tests/components/param-checks.json）：%s',
     (_name, entry) => {
       expect(checkComponent(entry.kind, entry.values)).toEqual(entry.problem);
+      if (entry.advice) expect(componentAdvice(entry.kind, entry.values)).toEqual(entry.advice);
     },
   );
 
@@ -118,6 +125,75 @@ describe('各组件的参数', () => {
     );
     expect(checkComponent('code128', { content: 'a', size: Number.NaN })?.key).toBe('size');
     expect(checkComponent('code128', { content: 'a', size: 300 })).toBeNull();
+  });
+});
+
+describe('货代编号组件', () => {
+  it('箱号按版式排：带标签、一行、分行，写箱型代码或不写箱型', () => {
+    const container = (extra: NonNullable<ComponentValues['extra']>) =>
+      freightLines('container', { content: 'csqu 305438-3', size: 10, extra });
+    expect(container({})).toEqual(['CNTR NO.: CSQU3054383  TYPE: 40HQ']);
+    expect(container({ sealNo: 'ml1234567' })).toEqual([
+      'CNTR NO.: CSQU3054383  SEAL NO.: ML1234567  TYPE: 40HQ',
+    ]);
+    expect(container({ sealNo: 'ML1234567', layout: 'inline', showIsoCode: true })).toEqual([
+      'CSQU3054383/ML1234567/45G1',
+    ]);
+    expect(container({ layout: 'inline', sizeType: 'other' })).toEqual(['CSQU3054383']);
+    expect(container({ layout: 'stacked', sealNo: 'ML1234567' })).toEqual([
+      'CSQU3054383',
+      'ML1234567',
+      '40HQ',
+    ]);
+  });
+
+  it('运单号按显示格式写，提单号规整成大写；前缀文字可以清空', () => {
+    expect(freightLines('awb', COMPONENT_DEFAULTS.awb)).toEqual(['MAWB NO. 999-1234 5675']);
+    expect(
+      freightLines('awb', { content: '99912345675', size: 10, extra: { display: 'dash' } }),
+    ).toEqual(['MAWB NO. 999-12345675']);
+    expect(
+      freightLines('awb', {
+        content: '999-1234 5675',
+        size: 10,
+        extra: { display: 'plain', label: ' ' },
+      }),
+    ).toEqual(['99912345675']);
+    expect(
+      freightLines('blno', { content: 'maeu 123456789', size: 10, extra: { label: 'HB/L NO.' } }),
+    ).toEqual(['HB/L NO. MAEU123456789']);
+    expect(componentTitle('container', { content: 'csqu3054383', size: 10 })).toBe(
+      '箱号 · CSQU3054383',
+    );
+  });
+
+  it('默认参数：箱号 40HQ、带标签，运单号 MAWB NO.，不带条码', () => {
+    expect(COMPONENT_DEFAULTS.container.extra).toMatchObject({
+      sealNo: '',
+      sizeType: '40HQ',
+      showIsoCode: false,
+      layout: 'labeled',
+      barcode: 'none',
+    });
+    expect(COMPONENT_DEFAULTS.container.extra?.barHeight).toBeCloseTo(mmToPt(10), 12);
+    expect(COMPONENT_DEFAULTS.awb.extra).toMatchObject({ label: 'MAWB NO.', display: 'dashSpace' });
+    expect(componentAdvice('container', COMPONENT_DEFAULTS.container)).toEqual([]);
+  });
+
+  it('模拟文档里画文字，条码的位置留出来', () => {
+    const at = { x: 10, y: 20 };
+    const plain = mockComponentObject('1', 'container', COMPONENT_DEFAULTS.container, at);
+    const withBars = mockComponentObject(
+      '2',
+      'container',
+      { ...COMPONENT_DEFAULTS.container, extra: { barcode: 'code128' } },
+      at,
+    );
+    expect(plain.appearance).toMatchObject({
+      kind: 'text',
+      text: 'CNTR NO.: CSQU3054383  TYPE: 40HQ',
+    });
+    expect(withBars.bbox.height - plain.bbox.height).toBeCloseTo(3 + mmToPt(10), 6);
   });
 });
 

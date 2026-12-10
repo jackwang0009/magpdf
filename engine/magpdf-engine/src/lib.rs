@@ -7,6 +7,7 @@ pub mod component;
 mod date_component;
 mod deleted_refs;
 pub mod edit;
+mod freight_component;
 pub mod image_component;
 pub mod ocr_layer;
 pub mod roundtrip;

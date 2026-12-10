@@ -3,15 +3,25 @@ import { mmToPt } from '../geometry';
 import type { Point } from '../geometry';
 import { t } from '../i18n';
 import { code128Bars } from './code128';
-import { checkParams, componentDef, givenKeys, paramDefault, readParam } from './componentParams';
-import type { ParamProblem } from './componentParams';
+import {
+  checkParams,
+  componentDef,
+  givenKeys,
+  paramAdvice,
+  paramDefault,
+  readParam,
+  splitParamKey,
+} from './componentParams';
+import type { ParamAdvice, ParamProblem, ParamValue } from './componentParams';
 import { formatDate } from './dates';
+import { displayAwbNo, isoSizeType, parseAwbNo, parseBl, parseContainerNo } from './freight';
 import type { PageObject } from './types';
 
 /**
  * 能置入的组件（方案第 11 节）。尺寸是字号、条高或模块尺寸，统一用 pt。
  */
-export type PlaceableComponent = 'text' | 'date' | 'checkbox' | 'code128' | 'qr' | 'textstamp';
+export type PlaceableComponent =
+  'text' | 'date' | 'checkbox' | 'code128' | 'qr' | 'textstamp' | 'container' | 'blno' | 'awb';
 
 export const PLACEABLE_COMPONENTS: readonly PlaceableComponent[] = [
   'text',
@@ -20,7 +30,13 @@ export const PLACEABLE_COMPONENTS: readonly PlaceableComponent[] = [
   'code128',
   'qr',
   'textstamp',
+  'container',
+  'blno',
+  'awb',
 ];
+
+/** 货代编号组件：一到三行文字，下面可以带条码（引擎生成矢量 Form）。 */
+export const FREIGHT_COMPONENTS: readonly PlaceableComponent[] = ['container', 'blno', 'awb'];
 export const STAMP_BORDERS = ['none', 'single', 'double', 'rounded'] as const;
 export type StampBorder = (typeof STAMP_BORDERS)[number];
 export const CHECKBOX_LABEL_GAP = mmToPt(1.5);
@@ -80,22 +96,28 @@ export interface ComponentValues {
   readonly border?: string | null;
   readonly dateFormat?: string | null;
   readonly checkbox?: CheckboxParams | null;
+  /** 这种组件特有的参数（箱号的封号、箱型……），键不带 `extra.`。 */
+  readonly extra?: Readonly<Record<string, ParamValue>>;
 }
 
 /**
  * 新置入时的参数：参数定义（`COMPONENT_DEFS`）里的默认值，和引擎一样。只放主尺寸、内容和这种组件特有的
- * 几项，勾选框的附加参数放在 `checkbox` 里。
+ * 几项，勾选框的附加参数放在 `checkbox` 里，后加的组件特有的放在 `extra` 里。
  */
 function definedDefaults(kind: PlaceableComponent): ComponentValues {
   const def = componentDef(kind);
   const values: Record<string, unknown> = { content: '', size: 0 };
-  const checkbox: Record<string, unknown> = {};
   for (const param of def?.params ?? []) {
     const value = paramDefault(param);
-    if (param.key.startsWith('checkbox.')) checkbox[param.key.slice('checkbox.'.length)] = value;
-    else values[param.key] = value;
+    const [outer, inner] = splitParamKey(param.key);
+    if (outer) {
+      const nested = (values[outer] ?? {}) as Record<string, unknown>;
+      nested[inner] = value;
+      values[outer] = nested;
+    } else {
+      values[inner] = value;
+    }
   }
-  if (Object.keys(checkbox).length > 0) values.checkbox = checkbox;
   return values as unknown as ComponentValues;
 }
 
@@ -108,6 +130,9 @@ export const COMPONENT_DEFAULTS: Readonly<
   code128: definedDefaults('code128'),
   qr: definedDefaults('qr'),
   textstamp: definedDefaults('textstamp'),
+  container: definedDefaults('container'),
+  blno: definedDefaults('blno'),
+  awb: definedDefaults('awb'),
 };
 
 export function componentDefaults(kind: PlaceableComponent): ComponentValues {
@@ -129,6 +154,53 @@ export function checkComponent(
   return checkParams(def, givenKeys(values), (key) => readParam(values, key));
 }
 
+/** 能生成、但值得看一眼的地方（校验位不对、航司是谁……），和引擎一样。参数要先通过 `checkComponent`。 */
+export function componentAdvice(kind: PlaceableComponent, values: ComponentValues): ParamAdvice[] {
+  const def = componentDef(kind);
+  return def ? paramAdvice(def, (key) => readParam(values, key)) : [];
+}
+
+/** 特有参数现在的值：给了的，没给时按参数定义里的默认值。 */
+function extraValue(kind: PlaceableComponent, values: ComponentValues, key: string): ParamValue {
+  const given = values.extra?.[key];
+  if (given !== undefined) return given;
+  const param = componentDef(kind)?.params.find((entry) => entry.key === `extra.${key}`);
+  return (param && paramDefault(param)) ?? '';
+}
+
+/** 货代编号组件上写的几行文字，和引擎生成的一样（编号规整成大写、去掉多余的空格）。 */
+export function freightLines(kind: PlaceableComponent, values: ComponentValues): string[] {
+  const text = (key: string) => String(extraValue(kind, values, key));
+  const withLabel = (number: string) => {
+    const label = text('label').trim();
+    return label ? `${label} ${number}` : number;
+  };
+  if (kind === 'awb') {
+    const found = parseAwbNo(values.content);
+    return [withLabel(found ? displayAwbNo(found, text('display')) : values.content.trim())];
+  }
+  if (kind === 'blno') {
+    return [withLabel(parseBl(values.content) ?? values.content.trim().toUpperCase())];
+  }
+  const number = parseContainerNo(values.content)?.number ?? values.content.trim().toUpperCase();
+  const seal = text('sealNo').trim().toUpperCase();
+  const chosen = text('sizeType');
+  const sizeType =
+    extraValue(kind, values, 'showIsoCode') === true
+      ? isoSizeType(chosen)
+      : chosen === 'other'
+        ? null
+        : chosen;
+  const parts = [number, seal, sizeType ?? ''].filter((part) => part !== '');
+  const layout = text('layout');
+  if (layout === 'inline') return [parts.join('/')];
+  if (layout === 'stacked') return parts;
+  let line = `CNTR NO.: ${number}`;
+  if (seal) line += `  SEAL NO.: ${seal}`;
+  if (sizeType) line += `  TYPE: ${sizeType}`;
+  return [line];
+}
+
 /** 组件在图层面板、属性面板里的名字。 */
 export function componentName(kind: PlaceableComponent): string {
   return t.components.items[kind];
@@ -141,9 +213,14 @@ export function componentTitle(kind: PlaceableComponent, values: ComponentValues
 }
 
 function displayContent(kind: PlaceableComponent, values: ComponentValues): string {
-  return kind === 'date'
-    ? formatDate(values.content, values.dateFormat ?? undefined)
-    : values.content;
+  if (kind === 'date') return formatDate(values.content, values.dateFormat ?? undefined);
+  if (kind === 'container') return parseContainerNo(values.content)?.number ?? values.content;
+  if (kind === 'awb') {
+    const found = parseAwbNo(values.content);
+    return found ? displayAwbNo(found, 'dashSpace') : values.content;
+  }
+  if (kind === 'blno') return parseBl(values.content) ?? values.content;
+  return values.content;
 }
 
 /**
@@ -230,6 +307,32 @@ export function mockComponentObject(
         angle: 0,
         border: STAMP_BORDERS.find((border) => border === values.border) ?? DEFAULT_STAMP_BORDER,
         fontSize: values.size,
+      },
+    };
+  }
+  if (FREIGHT_COMPONENTS.includes(kind)) {
+    // 模拟文档只画文字；条码的位置留出来，不画条
+    const lines = freightLines(kind, values);
+    const barcode = String(extraValue(kind, values, 'barcode'));
+    const barHeight = Number(extraValue(kind, values, 'barHeight'));
+    const longest = Math.max(...lines.map((line) => line.length));
+    const textHeight = lines.length * values.size * 1.2;
+    const barBlock =
+      barcode === 'code128' ? values.size * 0.3 + barHeight : barcode === 'qr' ? mmToPt(15) : 0;
+    return {
+      ...base,
+      bbox: {
+        x: at.x,
+        y: at.y,
+        width: Math.max(values.size, longest * values.size * 0.6),
+        height: textHeight + barBlock,
+      },
+      appearance: {
+        kind: 'text',
+        text: lines.join('\n'),
+        fontSize: values.size,
+        color: values.color ?? '#000000',
+        lineHeight: values.size * 1.2,
       },
     };
   }

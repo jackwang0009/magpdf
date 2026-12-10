@@ -1,4 +1,5 @@
-//! 桌面组件原型（方案第 11 节）：文本、日期、勾选框、Code 128、QR 码和文字章。
+//! 桌面组件原型（方案第 11 节）：文本、日期、勾选框、Code 128、QR 码、文字章，以及货代的箱号、提单号、
+//! 空运单号（[`crate::freight_component`]）。
 //!
 //! 组件在文件里是普通的页面对象，参数存在它的标记内容里（`/MagComponent << /type … /content … /size … >> BDC`），
 //! 存盘再打开还认得出来；改参数时按参数重新生成一个对象换掉旧的（方案 11.4）。
@@ -6,19 +7,23 @@
 //! 原型的参数对不上那套结构，故意用另一个名字，原型存出来的文件不会被当成正式的组件。
 //!
 //! 原型的限制：
-//! - 一个组件对应一个对象。文本和日期是文字对象，Code 128 是路径，QR 码、勾选框和文字章是矢量 Form。
+//! - 一个组件对应一个对象。文本和日期是文字对象，Code 128 是路径，QR 码、勾选框、文字章和货代编号是矢量 Form。
+//! - 后加的组件特有的参数在 `extra` 里（[`ComponentSpec::extra`]），标记内容里每一项存成 `extra.键`。
 //! - 文本只有一行。全是英文字母、数字和常见符号时用标准字体 Helvetica，不嵌入；有别的字（中文）时挑一份
 //!   覆盖这段文字的系统字体（先找黑体），只嵌用到的字（[`magpdf_text::compose`]），找不到就报参数不合法。
 //! - Code 128 是自己编的（全是数字且位数为偶数时用 C 码集，否则用 B 码集），没有用方案定的 Zint；
 //!   和 ZXing 的识别对过（`tests/prototypes/components/`）。
 //! - 改参数时保留放置的位置（[`ComponentSpec::build`] 的锚点）。日期、勾选框和文字章同时保留旋转和缩放。
 
+use std::collections::BTreeMap;
+
+pub use magpdf_components::params::OwnedValue;
 use magpdf_components::{params, qr};
 use magpdf_text::compose::{ComposeError, new_text_object};
 use magpdf_text::fontmatch::Family;
 use pdfium_sys::{DetachedObject, LoadedFont, Matrix, Page, PageObject, Rgba};
 
-use crate::{checkbox, date_component, text_stamp};
+use crate::{checkbox, date_component, freight_component, text_stamp};
 pub use checkbox::CheckboxOptions;
 
 /// 标记内容的名字。
@@ -47,6 +52,9 @@ pub enum ComponentKind {
     Code128,
     Qr,
     TextStamp,
+    Container,
+    BlNo,
+    Awb,
 }
 
 impl ComponentKind {
@@ -59,6 +67,9 @@ impl ComponentKind {
             Self::Code128 => "code128",
             Self::Qr => "qr",
             Self::TextStamp => "textstamp",
+            Self::Container => "container",
+            Self::BlNo => "blno",
+            Self::Awb => "awb",
         }
     }
 
@@ -71,6 +82,9 @@ impl ComponentKind {
             Self::Code128 => " Code 128 ",
             Self::Qr => " QR 码",
             Self::TextStamp => "文字章",
+            Self::Container => "箱号",
+            Self::BlNo => "提单号",
+            Self::Awb => "运单号",
         }
     }
 
@@ -82,6 +96,9 @@ impl ComponentKind {
             "code128" => Some(Self::Code128),
             "qr" => Some(Self::Qr),
             "textstamp" => Some(Self::TextStamp),
+            "container" => Some(Self::Container),
+            "blno" => Some(Self::BlNo),
+            "awb" => Some(Self::Awb),
             _ => None,
         }
     }
@@ -95,6 +112,9 @@ impl ComponentKind {
             Self::Code128 => &params::CODE128,
             Self::Qr => &params::QR,
             Self::TextStamp => &params::TEXT_STAMP,
+            Self::Container => &params::CONTAINER,
+            Self::BlNo => &params::BL_NO,
+            Self::Awb => &params::AWB_NO,
         }
     }
 
@@ -124,6 +144,8 @@ pub struct ComponentSpec {
     pub border: Option<String>,
     pub date_format: Option<String>,
     pub checkbox: Option<CheckboxOptions>,
+    /// 这种组件特有的参数（参数定义里 `extra.` 开头的），键不带 `extra.`。只放给了的，没给的按默认值。
+    pub extra: BTreeMap<String, OwnedValue>,
 }
 
 /// 条码一个模块的宽度（pt），约 0.35 mm。
@@ -140,7 +162,12 @@ impl ComponentSpec {
     /// 参数能不能生成：先按参数定义（[`params::check`]，界面用同一套）检查，再查定义里写不下的。
     pub fn validate(&self) -> Result<(), ComponentProblem> {
         let def = self.kind.def();
-        let given: Vec<&'static str> = [
+        let extra: Vec<String> = self
+            .extra
+            .keys()
+            .map(|key| format!("extra.{key}"))
+            .collect();
+        let given: Vec<&str> = [
             ("ecLevel", self.ec_level.is_some()),
             ("color", self.color.is_some()),
             ("border", self.border.is_some()),
@@ -149,6 +176,7 @@ impl ComponentSpec {
         ]
         .into_iter()
         .filter_map(|(key, given)| given.then_some(key))
+        .chain(extra.iter().map(String::as_str))
         .collect();
         params::check(def, &given, |key| self.param_value(key)).map_err(|problem| {
             ComponentProblem {
@@ -169,7 +197,11 @@ impl ComponentSpec {
             ComponentKind::Checkbox => {
                 self.checkbox_style()?;
             }
-            ComponentKind::Text | ComponentKind::Code128 => {}
+            ComponentKind::Text
+            | ComponentKind::Code128
+            | ComponentKind::Container
+            | ComponentKind::BlNo
+            | ComponentKind::Awb => {}
         }
         Ok(())
     }
@@ -189,8 +221,46 @@ impl ComponentSpec {
             "checkbox.labelSide" => Value::Str(&checkbox()?.label_side),
             "checkbox.lineWidth" => Value::Number(f64::from(checkbox()?.line_width)),
             "checkbox.fontSize" => Value::Number(f64::from(checkbox()?.font_size)),
-            _ => return None,
+            _ => self.extra.get(key.strip_prefix("extra.")?)?.as_value(),
         })
+    }
+
+    /// 特有参数现在的值（键不带 `extra.`）：给了的，没给时按参数定义里的默认值；这种组件没有这个参数时是 `None`。
+    pub fn resolved_extra(&self, key: &str) -> Option<OwnedValue> {
+        let param = self.kind.def().param(&format!("extra.{key}"))?;
+        self.extra
+            .get(key)
+            .cloned()
+            .or_else(|| OwnedValue::default_of(param))
+    }
+
+    /// 这种组件的全部特有参数和现在的值；没有特有参数的组件是空的。
+    pub fn resolved_extras(&self) -> BTreeMap<String, OwnedValue> {
+        self.kind
+            .def()
+            .params
+            .iter()
+            .filter_map(|param| param.key.strip_prefix("extra."))
+            .filter_map(|key| Some((key.to_owned(), self.resolved_extra(key)?)))
+            .collect()
+    }
+
+    pub(crate) fn extra_text(&self, key: &str) -> Option<String> {
+        match self.resolved_extra(key)? {
+            OwnedValue::Str(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn extra_bool(&self, key: &str) -> bool {
+        matches!(self.resolved_extra(key), Some(OwnedValue::Bool(true)))
+    }
+
+    pub(crate) fn extra_number(&self, key: &str) -> Option<f32> {
+        match self.resolved_extra(key)? {
+            OwnedValue::Number(number) => Some(number as f32),
+            _ => None,
+        }
     }
 
     pub fn qr_level(&self) -> Option<&str> {
@@ -315,6 +385,11 @@ impl ComponentSpec {
                 form_height = Some(height.to_string());
                 form
             }
+            ComponentKind::Container | ComponentKind::BlNo | ComponentKind::Awb => {
+                let (form, height) = freight_component::build(page, self, left, top)?;
+                form_height = Some(height.to_string());
+                form
+            }
         };
         let size = format!("{}", self.size);
         let mut params = vec![
@@ -348,6 +423,16 @@ impl ComponentSpec {
         if let Some(fields) = checkbox.as_ref() {
             params.extend(fields.iter().map(|(key, value)| (*key, value.as_str())));
         }
+        let extras: Vec<(String, String)> = self
+            .resolved_extras()
+            .into_iter()
+            .map(|(key, value)| (format!("extra.{key}"), value.to_mark()))
+            .collect();
+        params.extend(
+            extras
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str())),
+        );
         object
             .as_object()
             .add_string_mark(page.document(), MARK, &params)?;
@@ -421,6 +506,16 @@ impl ComponentSpec {
             border: object.mark_string(MARK, "border"),
             date_format: object.mark_string(MARK, "dateFormat"),
             checkbox: (kind == ComponentKind::Checkbox).then(|| checkbox::read_options(object)),
+            extra: kind
+                .def()
+                .params
+                .iter()
+                .filter_map(|param| {
+                    let key = param.key.strip_prefix("extra.")?;
+                    let text = object.mark_string(MARK, param.key)?;
+                    Some((key.to_owned(), OwnedValue::from_mark(param, &text)?))
+                })
+                .collect(),
         })
     }
 }
@@ -644,6 +739,7 @@ mod tests {
             border: None,
             date_format: None,
             checkbox: None,
+            extra: BTreeMap::new(),
         };
         assert!(spec(ComponentKind::Text, "Hello", 12.0).validate().is_ok());
         assert!(spec(ComponentKind::Text, "", 12.0).validate().is_err());

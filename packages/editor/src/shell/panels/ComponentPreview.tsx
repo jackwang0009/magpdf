@@ -193,7 +193,7 @@ const previews = {
       />
     </g>
   ),
-  bl: (
+  blno: (
     <text x="20" y="19" fontSize="12" fontWeight="700">
       B/L
     </text>
