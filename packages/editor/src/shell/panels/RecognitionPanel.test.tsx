@@ -159,6 +159,36 @@ describe('识别面板', () => {
     expect(editorStore.getState().documents[ID]!.ocrHighlight).toBeUndefined();
   });
 
+  it('取自识别缓存的结果状态里说一声；宿主能清空识别缓存时有按钮', () => {
+    act(() =>
+      editorStore.getState().setOcrPage(ID, 0, {
+        status: 'done',
+        language: 'mixed',
+        lines: [line('A'), line('B')],
+        elapsedMs: 30,
+        cached: true,
+        stale: false,
+      }),
+    );
+    let cleared = 0;
+    const view = render({
+      ...host([]),
+      clearOcrCache: () => {
+        cleared++;
+        return Promise.resolve();
+      },
+    });
+    expect(view.querySelector('.mg-ocr-status')?.textContent).toBe(
+      format(t.ocr.doneCached, { n: 1, count: 2 }),
+    );
+    act(() => button(view, t.ocr.clearCache).click());
+    expect(cleared).toBe(1);
+    act(() => root?.unmount());
+    container?.remove();
+    const without = render(host([]));
+    expect(() => button(without, t.ocr.clearCache)).toThrow();
+  });
+
   it('改过的页提示结果可能过时；识别失败显示原因', () => {
     act(() =>
       editorStore.getState().setOcrPage(ID, 0, {

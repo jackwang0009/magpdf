@@ -280,6 +280,11 @@ export function RecognitionPanel() {
         </>
       ) : null}
       <p className="mg-ocr-hint">{t.ocr.hint}</p>
+      {host?.clearOcrCache ? (
+        <button type="button" className="mg-ocr-button" onClick={() => void host.clearOcrCache?.()}>
+          {t.ocr.clearCache}
+        </button>
+      ) : null}
     </PanelFrame>
   );
 }
@@ -329,11 +334,13 @@ function statusText(page: number, state: OcrPageState | undefined): string {
     case 'done':
       return state.lines.length === 0
         ? format(t.ocr.doneEmpty, { n })
-        : format(t.ocr.done, {
-            n,
-            count: state.lines.length,
-            seconds: (state.elapsedMs / 1000).toFixed(1),
-          });
+        : state.cached
+          ? format(t.ocr.doneCached, { n, count: state.lines.length })
+          : format(t.ocr.done, {
+              n,
+              count: state.lines.length,
+              seconds: (state.elapsedMs / 1000).toFixed(1),
+            });
     case 'failed':
       return format(t.ocr.failed, { n, reason: state.message });
     default:

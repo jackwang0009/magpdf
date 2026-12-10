@@ -184,6 +184,40 @@ try {
     await panel.locator('.mg-ocr-status').textContent(),
     new RegExp(`第 1 页识别出 ${texts.length} 行`),
   );
+  assert.equal(result.cached, false, '头一次识别不会取自缓存');
+
+  // 再识别一次：这一页的样子没变，结果取自识别缓存，行一样；清空识别缓存，状态栏说删了一条
+  await panel.getByRole('button', { name: '识别当前页', exact: true }).click();
+  const again = await waitFor(
+    '第 1 页再识别一次，取自识别缓存',
+    async () => {
+      const state = await ocrPage(page, 0);
+      return state?.status === 'done' && state.cached ? state : null;
+    },
+    30_000,
+    50,
+  );
+  assert.deepEqual(
+    again.lines.map((line) => line.text),
+    texts,
+  );
+  assert.equal(
+    await panel.locator('.mg-ocr-status').textContent(),
+    `第 1 页识别出 ${texts.length} 行（取自识别缓存）`,
+  );
+  console.log(`再识别第 1 页：取自识别缓存，界面记的用时 ${again.elapsedMs} ms`);
+  await panel.getByRole('button', { name: '清空识别缓存', exact: true }).click();
+  const cleared = await waitFor(
+    '状态栏说清空了识别缓存',
+    () =>
+      page.evaluate(() => {
+        const text = window.__magpdf.store.getState().statusMessage?.text ?? '';
+        return text.startsWith('已清空识别缓存') ? text : null;
+      }),
+    5_000,
+  );
+  assert.match(cleared, /^已清空识别缓存：1 条识别结果，\d+ KB$/);
+  await page.evaluate(() => window.__magpdf.store.getState().setStatusMessage(null));
 
   // Ctrl+F：光标进查找框，输入的词命中标题那一行
   await page.keyboard.press('Control+F');
@@ -304,7 +338,9 @@ try {
     '两页都自动识别完',
     () =>
       page.evaluate(() => {
-        const state = window.__magpdf.store.getState();
+        // 页面的脚本可能还没跑起来
+        const state = window.__magpdf?.store.getState();
+        if (!state) return null;
         const doc = state.documents[state.activeDocumentId];
         const pages = [0, 1].map((index) => doc?.ocr?.[index]);
         const finished = pages.every((p) => p && p.status !== 'running');

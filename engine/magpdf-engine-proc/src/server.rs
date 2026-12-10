@@ -5,12 +5,13 @@
 //! 以 `render.tileReady` 事件送达。
 
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::ocr::Recognizer;
+use crate::ocr_cache::OcrCache;
 use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use magpdf_engine::component::{ComponentKind, ComponentProblem};
@@ -112,6 +113,8 @@ pub struct Engine {
     pub doc_paths: Mutex<HashMap<u32, String>>,
     recognizer: Mutex<Recognizer>,
     ocr_slot: Arc<Semaphore>,
+    /// 识别结果缓存，`session.hello` 给了缓存目录之后才有（`<cacheDir>/ocr-cache`）。
+    ocr_cache: Mutex<Option<OcrCache>>,
     /// 引擎启动时从恢复文件读回的文档，在 `session.hello` 的返回值里告诉主进程。
     pub restored: Mutex<Vec<DocInfo>>,
     /// 渲染期间的测量开关：为 true 时把"渲染 + 写入共享内存"的耗时记进 `bench_samples`。
@@ -191,7 +194,7 @@ impl Engine {
             let snapshot = doc
                 .snapshot
                 .as_deref()
-                .filter(|file| std::path::Path::new(file).is_file());
+                .filter(|file| Path::new(file).is_file());
             match engine.open_blocking(&doc.path, snapshot, doc.draft) {
                 Ok(info) => restored.push(info),
                 // 日志里不写文件路径（《工程规范》4）。
@@ -216,6 +219,7 @@ impl Engine {
             doc_paths: Mutex::new(doc_paths),
             recognizer: Mutex::new(Recognizer::default()),
             ocr_slot: Arc::new(Semaphore::new(1)),
+            ocr_cache: Mutex::new(None),
             restored: Mutex::new(restored),
             measure: AtomicBool::new(false),
             bench_samples: Mutex::new(Vec::new()),
@@ -230,7 +234,7 @@ impl Engine {
 /// 自动备份（方案 9.3）写在恢复文件旁边，文件名以恢复文件的名字开头（`session-<PID>-…pdf`），
 /// 主进程退出、用户答复了恢复对话框时按恢复文件里记的路径删掉。间隔默认 2 分钟，
 /// 环境变量 `MAGPDF_RECOVERY_INTERVAL_MS` 可以改（测试用）。
-fn snapshot_config(recovery_path: &std::path::Path) -> SnapshotConfig {
+fn snapshot_config(recovery_path: &Path) -> SnapshotConfig {
     const DEFAULT_INTERVAL: Duration = Duration::from_secs(120);
     let interval = std::env::var("MAGPDF_RECOVERY_INTERVAL_MS")
         .ok()
@@ -239,7 +243,7 @@ fn snapshot_config(recovery_path: &std::path::Path) -> SnapshotConfig {
     SnapshotConfig {
         dir: recovery_path
             .parent()
-            .map_or_else(|| PathBuf::from("."), std::path::Path::to_path_buf),
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf),
         prefix: recovery_path
             .file_stem()
             .map_or_else(|| "magpdf".to_owned(), |s| s.to_string_lossy().into_owned()),
@@ -248,7 +252,7 @@ fn snapshot_config(recovery_path: &std::path::Path) -> SnapshotConfig {
 }
 
 /// 自动备份写好了：记进恢复文件，删掉这份文档上一份备份。
-fn record_snapshot(engine: &Engine, doc_id: u32, file: &std::path::Path) {
+fn record_snapshot(engine: &Engine, doc_id: u32, file: &Path) {
     let Some(path) = engine
         .doc_paths
         .lock()
@@ -499,6 +503,7 @@ async fn handle_request(
                 .map_err(map_engine_error)?;
             let engine = engine.clone();
             let out = out.clone();
+            let cache = engine.ocr_cache.lock().ok().and_then(|cache| cache.clone());
             tokio::spawn(async move {
                 let result = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
@@ -506,7 +511,7 @@ async fn handle_request(
                         .recognizer
                         .lock()
                         .map_err(|_| ErrorCode::OcrFailed.error())?;
-                    recognizer.recognize(p, bitmap)
+                    recognizer.recognize(p, bitmap, cache.as_ref())
                 })
                 .await
                 .unwrap_or_else(|_| Err(ErrorCode::OcrFailed.error()));
@@ -518,8 +523,36 @@ async fn handle_request(
             });
             Ok(None)
         }
+        method::OCR_CLEAR_CACHE => {
+            let cache = engine.ocr_cache.lock().ok().and_then(|cache| cache.clone());
+            let (files, bytes) = match cache {
+                Some(cache) => tokio::task::spawn_blocking(move || cache.clear())
+                    .await
+                    .unwrap_or_else(|error| Err(std::io::Error::other(error)))
+                    .map_err(|error| {
+                        ErrorCode::WriteFailed.error_with(format!("识别缓存清不掉：{error}"))
+                    })?,
+                None => (0, 0),
+            };
+            let result = messages::OcrClearCacheResult { files, bytes };
+            Ok(Some(frame::response_ok(id, &result)))
+        }
         method::SESSION_HELLO => {
             let p: HelloParams = decode(params)?;
+            if !p.cache_dir.is_empty() {
+                let cache = OcrCache::new(Path::new(&p.cache_dir).join("ocr-cache"));
+                if let Ok(mut slot) = engine.ocr_cache.lock() {
+                    *slot = Some(cache.clone());
+                }
+                // 启动时清理一次：90 天没用过的、超出上限的
+                tokio::task::spawn_blocking(move || {
+                    let _ = cache.trim(
+                        crate::ocr_cache::LIMIT,
+                        crate::ocr_cache::MAX_AGE,
+                        std::time::SystemTime::now(),
+                    );
+                });
+            }
             let mut result = hello_result(engine);
             if p.protocol != PROTOCOL_VERSION {
                 // 协议不一致时也返回引擎的版本，主进程据此提示"安装文件不完整"。
@@ -829,7 +862,7 @@ async fn handle_request(
                 .extract_pages(p.doc_id, p.page_ids, p.path.clone())
                 .await
                 .map_err(map_engine_error)?;
-            let title = std::path::Path::new(&p.path)
+            let title = Path::new(&p.path)
                 .file_name()
                 .map_or_else(|| p.path.clone(), |n| n.to_string_lossy().into_owned());
             let result = messages::PageExtractResult {

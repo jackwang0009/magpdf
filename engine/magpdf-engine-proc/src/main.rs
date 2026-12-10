@@ -14,6 +14,7 @@
 
 mod bench;
 mod ocr;
+mod ocr_cache;
 mod pdfium_thread;
 mod recovery;
 mod server;

@@ -8,6 +8,8 @@ use magpdf_scan::ocr::models::{Manifest, ModelSelection, find_models_dir};
 use magpdf_scan::{ImageView, OcrEngine};
 use pdfium_sys::Bitmap;
 
+use crate::ocr_cache::{self, Entry, OcrCache};
+
 /// 写进 OCR 文字层 `/Engine` 的名字（《文件私有数据格式规范》4.4）。
 pub const ENGINE_NAME: &str = "PP-OCRv5_mobile";
 
@@ -32,13 +34,88 @@ pub struct Recognizer {
     model: Option<(OcrLanguage, OcrEngine)>,
 }
 
+/// 模型的身份：这种语言用到的检测、识别、方向分类模型的 id 和 SHA-256（清单里写的）。识别缓存按它区分。
+pub fn identity(language: OcrLanguage) -> Result<String, RpcError> {
+    let dir = find_models_dir().ok_or_else(|| unavailable("未找到本机 OCR 模型目录"))?;
+    let manifest = Manifest::load_dir(&dir).map_err(model_error)?;
+    let (det, rec, cls) = manifest.select(&selection(language)).map_err(model_error)?;
+    let mut out = format!("{}@{};{}@{}", det.id, det.sha256, rec.id, rec.sha256);
+    if let Some(cls) = cls {
+        out.push_str(&format!(";{}@{}", cls.id, cls.sha256));
+    }
+    Ok(out)
+}
+
+fn selection(language: OcrLanguage) -> ModelSelection {
+    ModelSelection {
+        lang: match language {
+            OcrLanguage::Mixed => Lang::Zh,
+            OcrLanguage::English => Lang::En,
+        },
+        ..Default::default()
+    }
+}
+
 impl Recognizer {
+    /// 识别一页。给了缓存时先查缓存（见 [`crate::ocr_cache`]），查到了不加载模型、不推理；识别出来的结果存进
+    /// 缓存（存不成只记日志）。
     pub fn recognize(
         &mut self,
         params: OcrPageParams,
         frame: OcrBitmap,
+        cache: Option<&OcrCache>,
     ) -> Result<OcrPageResult, RpcError> {
-        let model = self.model(params.language)?;
+        let pixels = &frame.pixels;
+        let keyed = cache.and_then(|cache| {
+            let models = identity(params.language).ok()?;
+            let key = ocr_cache::key(
+                &models,
+                params.language,
+                pixels.width(),
+                pixels.height(),
+                pixels.stride(),
+                pixels.bgra(),
+            );
+            Some((cache, models, key))
+        });
+        let result = |lines, cached| OcrPageResult {
+            doc_id: params.doc_id,
+            page_id: params.page_id,
+            version: u32::try_from(frame.version).unwrap_or(u32::MAX),
+            language: params.language,
+            lines,
+            cached,
+        };
+        if let Some((cache, models, key)) = &keyed
+            && let Some(entry) = cache.get(key, models, params.language)
+        {
+            return Ok(result(
+                entry.lines_for(frame.width_pt, frame.height_pt),
+                true,
+            ));
+        }
+        let lines = self.run(params.language, &frame)?;
+        if let Some((cache, models, key)) = &keyed {
+            let entry = Entry::new(
+                models,
+                params.language,
+                frame.width_pt,
+                frame.height_pt,
+                lines.clone(),
+            );
+            if let Err(error) = cache.put(key, &entry) {
+                tracing::warn!("识别结果没能写进缓存：{error}");
+            }
+        }
+        Ok(result(lines, false))
+    }
+
+    fn run(
+        &mut self,
+        language: OcrLanguage,
+        frame: &OcrBitmap,
+    ) -> Result<Vec<OcrResultLine>, RpcError> {
+        let model = self.model(language)?;
         let pixels = &frame.pixels;
         let input = ImageView::bgra(
             pixels.width(),
@@ -50,7 +127,7 @@ impl Recognizer {
         let result = model.recognize(&input).map_err(recognition_error)?;
         let sx = frame.width_pt / result.width as f32;
         let sy = frame.height_pt / result.height as f32;
-        let lines = result
+        Ok(result
             .lines
             .into_iter()
             .map(|line| OcrResultLine {
@@ -64,14 +141,7 @@ impl Recognizer {
                 confidence: line.confidence,
                 low_confidence: line.low_confidence,
             })
-            .collect();
-        Ok(OcrPageResult {
-            doc_id: params.doc_id,
-            page_id: params.page_id,
-            version: u32::try_from(frame.version).unwrap_or(u32::MAX),
-            language: params.language,
-            lines,
-        })
+            .collect())
     }
 
     fn model(&mut self, language: OcrLanguage) -> Result<&mut OcrEngine, RpcError> {
@@ -82,13 +152,7 @@ impl Recognizer {
         {
             let dir = find_models_dir().ok_or_else(|| unavailable("未找到本机 OCR 模型目录"))?;
             let manifest = Manifest::load_dir(&dir).map_err(model_error)?;
-            let selection = ModelSelection {
-                lang: match language {
-                    OcrLanguage::Mixed => Lang::Zh,
-                    OcrLanguage::English => Lang::En,
-                },
-                ..Default::default()
-            };
+            let selection = selection(language);
             if !manifest
                 .missing_files(&selection)
                 .map_err(model_error)?

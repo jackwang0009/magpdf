@@ -66,6 +66,7 @@ export type { OcrPageKindEntry } from './generated/OcrPageKindEntry';
 export type { OcrPageKindsParams } from './generated/OcrPageKindsParams';
 export type { OcrPageKindsResult } from './generated/OcrPageKindsResult';
 export type { OcrPageParams } from './generated/OcrPageParams';
+export type { OcrClearCacheResult } from './generated/OcrClearCacheResult';
 export type { OcrPageResult } from './generated/OcrPageResult';
 export type { OcrResultLine } from './generated/OcrResultLine';
 export type { PageChange } from './generated/PageChange';

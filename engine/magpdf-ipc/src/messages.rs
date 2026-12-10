@@ -243,6 +243,7 @@ names! {
         OCR_PAGE = "ocr.page";
         OCR_APPLY_LAYER = "ocr.applyLayer";
         OCR_PAGE_KINDS = "ocr.pageKinds";
+        OCR_CLEAR_CACHE = "ocr.clearCache";
         RENDER_TILES = "render.tiles";
         RENDER_CANCEL = "render.cancel";
         RENDER_THUMBNAIL = "render.thumbnail";
@@ -506,6 +507,17 @@ pub struct OcrPageResult {
     pub version: u32,
     pub language: OcrLanguage,
     pub lines: Vec<OcrResultLine>,
+    /// 结果取自识别缓存（这一页的图像以前用同样的模型识别过），没有重新识别。
+    pub cached: bool,
+}
+
+/// `ocr.clearCache` 的结果：删掉了几个缓存文件、多少字节。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct OcrClearCacheResult {
+    pub files: u32,
+    pub bytes: u64,
 }
 
 /// 文字层里的一行：识别出的文字和它在页面上的四点框（同 [`OcrResultLine`]，以可见页面左上角为原点，

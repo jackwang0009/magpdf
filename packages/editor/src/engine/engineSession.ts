@@ -36,6 +36,7 @@ import type {
   OcrPageKindsParams,
   OcrPageKindsResult,
   OcrPageParams,
+  OcrClearCacheResult,
   OcrPageResult,
   PageDeleteParams,
   PageExtractResult,
@@ -479,6 +480,7 @@ export class EngineSession implements EditorHost {
           lowConfidence: line.lowConfidence,
         })),
         elapsedMs: Math.round(performance.now() - started),
+        cached: result.cached,
         stale: revision() !== before,
       });
       return null;
@@ -491,6 +493,24 @@ export class EngineSession implements EditorHost {
         message: describeError(error),
       });
       return isRpcError(error) ? error.code : null;
+    }
+  }
+
+  /** 清空识别缓存（见 {@link EditorHost.clearOcrCache}）。 */
+  async clearOcrCache(): Promise<void> {
+    try {
+      const result = await this.transport.request<OcrClearCacheResult>(METHOD.OCR_CLEAR_CACHE, {});
+      const kb = result.bytes / 1024;
+      const size = kb < 1024 ? `${Math.max(1, Math.round(kb))} KB` : `${(kb / 1024).toFixed(1)} MB`;
+      this.store
+        .getState()
+        .setStatusMessage(
+          result.files === 0
+            ? t.ocr.cacheEmpty
+            : format(t.ocr.cacheCleared, { n: result.files, size }),
+        );
+    } catch (error) {
+      this.notify('error', format(t.ocr.cacheClearFailed, { reason: describeError(error) }));
     }
   }
 

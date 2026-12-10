@@ -84,6 +84,8 @@ export interface EditorHost {
    * 说一声；返回的 Promise 得到有没有存成，不会拒绝。
    */
   extractPages?(documentId: string, pages: readonly number[]): Promise<boolean>;
+  /** 清空本机的识别缓存（`ocr.clearCache`）。清完在状态栏说删了多少，失败弹提示；不会拒绝。 */
+  clearOcrCache?(): Promise<void>;
   /**
    * 取消裁剪：这几页的可见区域回到整个 MediaBox（`page.setCropBox`，`rect` 为 null），可以撤销。新的页面尺寸到了
    * 才完成；返回的 Promise 得到有没有变（都没裁过时为 false），不会拒绝。裁剪本身走画布上的裁剪工具

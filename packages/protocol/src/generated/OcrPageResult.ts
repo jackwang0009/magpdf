@@ -5,4 +5,8 @@ import type { OcrResultLine } from "./OcrResultLine";
 /**
  * 识别时的文档版本，用于识别过程中页面变化后的校验。
  */
-export type OcrPageResult = { docId: number, pageId: number, version: number, language: OcrLanguage, lines: Array<OcrResultLine>, };
+export type OcrPageResult = { docId: number, pageId: number, version: number, language: OcrLanguage, lines: Array<OcrResultLine>, 
+/**
+ * 结果取自识别缓存（这一页的图像以前用同样的模型识别过），没有重新识别。
+ */
+cached: boolean, };

@@ -9,6 +9,7 @@ import type {
   OcrPageResult,
 } from '@magpdf/protocol';
 import { describe, expect, it } from 'vitest';
+import { format, t } from '../i18n';
 import { createEditorStore } from '../store/editorStore';
 import { EngineSession } from './engineSession';
 import { FakeEngine } from './fakeEngine';
@@ -104,6 +105,7 @@ function result(params: OcrPageParams, version = 0): OcrPageResult {
         lowConfidence: true,
       },
     ],
+    cached: false,
   };
 }
 
@@ -132,6 +134,41 @@ describe('EngineSession：识别文字', () => {
       },
       expect.objectContaining({ text: '收货人', lowConfidence: true }),
     ]);
+  });
+
+  it('结果取自识别缓存时记下来，状态写“取自识别缓存”', async () => {
+    const { session, ocr } = await attached((params) => ({ ...result(params), cached: true }));
+    await session.recognizePage('engine-1', 0, 'mixed');
+    expect(ocr()[0]).toMatchObject({ status: 'done', cached: true });
+  });
+
+  it('清空识别缓存：状态栏说删了多少；是空的也说一声；失败弹提示', async () => {
+    const { engine, session, store } = await attached((params) => result(params));
+    const handle = engine.transport.handle;
+    const answers: unknown[] = [
+      { files: 3, bytes: 3 * 1024 * 1024 },
+      { files: 0, bytes: 0 },
+      { code: 2007, message: '拒绝访问' },
+    ];
+    engine.transport.handle = (method, params) => {
+      if (method !== METHOD.OCR_CLEAR_CACHE) return handle(method, params);
+      const answer = answers.shift() as { code?: number };
+      if (answer.code) throw answer;
+      return answer;
+    };
+    const notices: unknown[] = [];
+    session.onNotice((notice) => notices.push(notice));
+    await session.clearOcrCache();
+    expect(store.getState().statusMessage?.text).toBe(
+      format(t.ocr.cacheCleared, { n: 3, size: '3.0 MB' }),
+    );
+    await session.clearOcrCache();
+    expect(store.getState().statusMessage?.text).toBe(t.ocr.cacheEmpty);
+    await session.clearOcrCache();
+    expect(notices).toEqual([
+      { kind: 'error', message: format(t.ocr.cacheClearFailed, { reason: '拒绝访问' }) },
+    ]);
+    expect(engine.transport.sent(METHOD.OCR_CLEAR_CACHE)).toEqual([{}, {}, {}]);
   });
 
   it('识别失败：原因记在这一页上，不抛出', async () => {

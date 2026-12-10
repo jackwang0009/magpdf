@@ -24,6 +24,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 # I1 的对照测量（MIT）：在 bench 里与 JSON 同口径测量，不进入实际通信路径
 rmp-serde.workspace = true

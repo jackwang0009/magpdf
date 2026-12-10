@@ -185,8 +185,14 @@ impl Engine {
         }
     }
 
+    /// 每个引擎一个缓存目录（识别缓存在它下面），测试之间互不影响。
+    fn cache_dir(&self) -> PathBuf {
+        std::env::temp_dir().join(format!("magpdf-e2e-cache-{}", self.session))
+    }
+
     async fn hello(&mut self) -> Value {
         let dir = std::env::temp_dir().to_string_lossy().into_owned();
+        let cache = self.cache_dir().to_string_lossy().into_owned();
         self.call(
             method::SESSION_HELLO,
             json!({
@@ -194,7 +200,7 @@ impl Engine {
                 "appVersion": env!("CARGO_PKG_VERSION"),
                 "locale": "zh-CN",
                 "userDataDir": dir,
-                "cacheDir": dir,
+                "cacheDir": cache,
                 "sessionId": self.session,
                 "recoveryFile": self.recovery.to_string_lossy(),
             }),
@@ -2118,6 +2124,104 @@ async fn a_page_is_recognized_in_the_background_while_other_requests_go_on() {
         "{missing}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 识别缓存（方案 6.2 第 5 步）：同一页再识别一次直接用缓存，结果一样；关掉重新打开、另存为之后也命中；页面改了
+/// 不命中；清空之后重新识别。
+#[tokio::test]
+async fn recognized_pages_come_from_the_cache_next_time() {
+    let Some(models) = ocr_models() else {
+        eprintln!("跳过：本机没有 OCR 模型（先运行 models/fetch-models.ps1）");
+        return;
+    };
+    let models = models.to_string_lossy().into_owned();
+    let mut engine = Engine::start_with(None, &[("MAGPDF_MODELS_DIR", &models)]).await;
+    engine.hello().await;
+    let dir = std::env::temp_dir().join(format!("magpdf-ocr-cache-e2e-{}", engine.session));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("扫描件.pdf");
+    engine
+        .call(
+            method::DOC_CREATE_BLANK,
+            json!({ "path": path, "width": 595.0, "height": 842.0 }),
+        )
+        .await;
+    let opened = engine.call(method::DOC_OPEN, json!({ "path": path })).await;
+    let doc_id = opened["docId"].as_u64().unwrap();
+    engine
+        .edit(
+            method::COMP_PLACE,
+            json!({
+                "docId": doc_id, "baseVersion": 0, "pageId": 0, "type": "text",
+                "params": { "content": "INVOICE 20261209", "size": 28 }, "at": [60, 120],
+            }),
+        )
+        .await;
+    let request = json!({ "docId": doc_id, "pageId": 0, "language": "english" });
+    let first = engine.call(method::OCR_PAGE, request.clone()).await;
+    assert_eq!(first["cached"], false, "{first}");
+    assert!(!first["lines"].as_array().unwrap().is_empty(), "{first}");
+    let started = Instant::now();
+    let again = engine.call(method::OCR_PAGE, request.clone()).await;
+    assert_eq!(again["cached"], true, "{again}");
+    assert_eq!(again["lines"], first["lines"]);
+    assert_eq!(again["version"], 1);
+    eprintln!("命中缓存用时 {:?}", started.elapsed());
+    let files: Vec<_> = std::fs::read_dir(engine.cache_dir().join("ocr-cache"))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+
+    // 换个语言不算
+    let mixed = engine
+        .call(
+            method::OCR_PAGE,
+            json!({ "docId": doc_id, "pageId": 0, "language": "mixed" }),
+        )
+        .await;
+    assert_eq!(mixed["cached"], false);
+
+    // 存盘、复制成另一个文件再打开：页面图像一样，照样命中
+    engine
+        .call(method::DOC_SAVE, json!({ "docId": doc_id }))
+        .await;
+    engine.event(event::DOC_SAVED).await;
+    let copy = dir.join("复制.pdf");
+    std::fs::copy(&path, &copy).unwrap();
+    let reopened = engine.call(method::DOC_OPEN, json!({ "path": copy })).await["docId"]
+        .as_u64()
+        .unwrap();
+    let from_copy = engine
+        .call(
+            method::OCR_PAGE,
+            json!({ "docId": reopened, "pageId": 0, "language": "english" }),
+        )
+        .await;
+    assert_eq!(from_copy["cached"], true, "{from_copy}");
+
+    // 页面改了（转 90°）：图像不一样，不命中
+    engine
+        .edit(
+            method::PAGE_ROTATE,
+            json!({ "docId": reopened, "baseVersion": 0, "pageIds": [0], "angle": 90 }),
+        )
+        .await;
+    let rotated = engine
+        .call(
+            method::OCR_PAGE,
+            json!({ "docId": reopened, "pageId": 0, "language": "english" }),
+        )
+        .await;
+    assert_eq!(rotated["cached"], false);
+
+    let cleared = engine.call(method::OCR_CLEAR_CACHE, json!({})).await;
+    assert_eq!(cleared["files"], 3, "{cleared}");
+    assert!(cleared["bytes"].as_u64().unwrap() > 0);
+    let after = engine.call(method::OCR_PAGE, request).await;
+    assert_eq!(after["cached"], false, "清空之后重新识别");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(engine.cache_dir());
 }
 
 /// OCR 文字层（方案 6.2 第 4 步）：`ocr.applyLayer` 是一步修改，写出来的对象标成 `ocrText`、点不中；

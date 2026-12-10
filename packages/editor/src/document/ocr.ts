@@ -26,6 +26,8 @@ export type OcrPageState =
       readonly lines: readonly OcrLine[];
       /** 从发出请求到拿到结果的毫秒数 */
       readonly elapsedMs: number;
+      /** 结果取自识别缓存（这一页的样子以前识别过），没有重新识别 */
+      readonly cached?: boolean;
       /** 识别之后这一页又改过：行框可能对不上了 */
       readonly stale: boolean;
     }
