@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 
 use magpdf_components::amount_words;
+use magpdf_components::barcode::{self, Drawing, Settings, Symbology};
 use magpdf_components::params::{self, Value as ParamValue};
 use magpdf_components::qr;
 use magpdf_components::template::{self, Vars};
@@ -334,8 +335,30 @@ fn lookup<'a>(values: &'a Json, key: &str) -> Option<ParamValue<'a>> {
     })
 }
 
-/// 组件参数：任意 JSON 当成每种组件的参数检查，内容拿去编 QR 码，都不能 panic；
-/// 检查通过时报的键一定是这种组件的参数。
+/// Zint 编出来的条码：大小是有限的正数，条都在符号里面。编不出来时有说明。
+fn check_drawing(result: Result<Drawing, barcode::BarcodeError>) {
+    match result {
+        Ok(drawing) => {
+            assert!(drawing.width.is_finite() && drawing.width > 0.0);
+            assert!(drawing.height.is_finite() && drawing.height > 0.0);
+            for bar in &drawing.bars {
+                assert!(bar.width > 0.0 && bar.height > 0.0, "{bar:?}");
+                assert!(
+                    bar.x >= -0.01 && bar.x + bar.width <= drawing.width + 0.01,
+                    "{bar:?}"
+                );
+                assert!(
+                    bar.y >= -0.01 && bar.y + bar.height <= drawing.height + 0.01,
+                    "{bar:?}"
+                );
+            }
+        }
+        Err(error) => assert!(!error.0.is_empty()),
+    }
+}
+
+/// 组件参数：任意 JSON 当成每种组件的参数检查，内容拿去编 QR 码和 Zint 的几种条码，都不能 panic；
+/// 检查通过时报的键一定是这种组件的参数，条码编得出来或者有说明。
 pub fn component_params(data: &[u8]) {
     let Ok(values) = serde_json::from_slice::<Json>(data) else {
         if let Ok(text) = std::str::from_utf8(data) {
@@ -344,6 +367,15 @@ pub fn component_params(data: &[u8]) {
                     let _ = qr::encode(text, level);
                 }
             }
+            for symbology in Symbology::ALL {
+                check_drawing(barcode::draw(symbology, &Settings::new(text, 1.0, 10.0)));
+            }
+            let gs1 = Settings {
+                gs1: true,
+                square: false,
+                ..Settings::new(text, 1.0, 0.0)
+            };
+            check_drawing(barcode::draw(Symbology::DataMatrix, &gs1));
         }
         return;
     };
@@ -381,6 +413,16 @@ pub fn component_params(data: &[u8]) {
                         words.is_some_and(|words| !words.is_empty()),
                         "{content:?} 写不出来"
                     );
+                }
+                if let Some(symbology) = Symbology::from_kind(def.kind) {
+                    let content = match lookup(&values, "content") {
+                        Some(ParamValue::Str(text)) => text,
+                        _ => def.text_default("content").unwrap_or_default(),
+                    };
+                    let filled = template::fill(content, &Vars::default()).unwrap_or_default();
+                    check_drawing(barcode::draw_component(symbology, &filled, |key| {
+                        lookup(&values, key)
+                    }));
                 }
                 // 通过检查的模板一定填得出来（批量生成时的序号最大 99,999,999 + 9999 × 9999，补零到 8 位）
                 for param in def.params.iter().filter(|param| param.template) {

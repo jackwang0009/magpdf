@@ -1979,6 +1979,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
+ "zint-sys",
 ]
 
 [[package]]
@@ -5161,6 +5162,14 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
+]
+
+[[package]]
+name = "zint-sys"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

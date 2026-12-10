@@ -1,5 +1,7 @@
 //! 桌面组件原型（方案第 11 节）：文本、日期、勾选框、Code 128、QR 码、文字章、序号（[`crate::serial_component`]），
-//! 以及货代的箱号、提单号、空运单号（[`crate::freight_component`]）和大写数量与金额（[`crate::amount_component`]）。
+//! 货代的箱号、提单号、空运单号（[`crate::freight_component`]）、大写数量与金额（[`crate::amount_component`]），
+//! 以及交给 Zint 编码的 GS1-128、Code 39、EAN-13、UPC-A、ITF-14、Data Matrix、PDF417
+//! （[`crate::barcode_component`]）。
 //!
 //! 组件在文件里是普通的页面对象，参数存在它的标记内容里（`/MagComponent << /type … /content … /size … >> BDC`），
 //! 存盘再打开还认得出来；改参数时按参数重新生成一个对象换掉旧的（方案 11.4）。
@@ -7,21 +9,22 @@
 //! 原型的参数对不上那套结构，故意用另一个名字，原型存出来的文件不会被当成正式的组件。
 //!
 //! 原型的限制：
-//! - 一个组件对应一个对象。文本和日期是文字对象，Code 128 是路径，QR 码、勾选框、文字章、序号、货代编号和
-//!   大写数量与金额是矢量 Form。
-//! - 文本、Code 128、QR 码的内容和序号的格式可以写占位符 `{n}`、`{N}`（《组件参数定义》2.3）：标记内容里存的是
+//! - 一个组件对应一个对象。文本和日期是文字对象，Code 128 是路径，QR 码、勾选框、文字章、序号、货代编号、
+//!   大写数量与金额和 Zint 编码的条码是矢量 Form。
+//! - 文本、Code 128、QR 码、GS1-128、Code 39、Data Matrix、PDF417 的内容和序号的格式可以写占位符 `{n}`、`{N}`（《组件参数定义》2.3）：标记内容里存的是
 //!   写的样子，画出来的是换过的；编辑时按这一页的序号组件换（[`crate::serial_component::page_vars`]），批量生成时
 //!   按每一张的序号换（[`crate::batch`]）。
 //! - 后加的组件特有的参数在 `extra` 里（[`ComponentSpec::extra`]），标记内容里每一项存成 `extra.键`。
 //! - 文本只有一行。全是英文字母、数字和常见符号时用标准字体 Helvetica，不嵌入；有别的字（中文）时挑一份
 //!   覆盖这段文字的系统字体（先找黑体），只嵌用到的字（[`magpdf_text::compose`]），找不到就报参数不合法。
-//! - Code 128 是自己编的（全是数字且位数为偶数时用 C 码集，否则用 B 码集），没有用方案定的 Zint；
+//! - Code 128 是自己编的（全是数字且位数为偶数时用 C 码集，否则用 B 码集），QR 码用 qrcodegen，没有改用 Zint；
 //!   和 ZXing 的识别对过（`tests/prototypes/components/`）。
 //! - 改参数时保留放置的位置（[`Placement`]）。日期和画成 Form 的组件同时保留旋转和缩放。
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+use magpdf_components::barcode::Symbology;
 pub use magpdf_components::params::OwnedValue;
 use magpdf_components::template::{self, Vars};
 use magpdf_components::{params, qr};
@@ -30,7 +33,8 @@ use magpdf_text::fontmatch::Family;
 use pdfium_sys::{DetachedObject, LoadedFont, Matrix, Page, PageObject, Rgba};
 
 use crate::{
-    amount_component, checkbox, date_component, freight_component, serial_component, text_stamp,
+    amount_component, barcode_component, checkbox, date_component, freight_component,
+    serial_component, text_stamp,
 };
 pub use checkbox::CheckboxOptions;
 
@@ -65,9 +69,30 @@ pub enum ComponentKind {
     Awb,
     AmountWords,
     Serial,
+    Gs1128,
+    Code39,
+    Ean13,
+    UpcA,
+    Itf14,
+    DataMatrix,
+    Pdf417,
 }
 
 impl ComponentKind {
+    /// 交给 Zint 编码的条码是哪一种；别的组件是 `None`。
+    pub fn symbology(self) -> Option<Symbology> {
+        match self {
+            Self::Gs1128 => Some(Symbology::Gs1128),
+            Self::Code39 => Some(Symbology::Code39),
+            Self::Ean13 => Some(Symbology::Ean13),
+            Self::UpcA => Some(Symbology::UpcA),
+            Self::Itf14 => Some(Symbology::Itf14),
+            Self::DataMatrix => Some(Symbology::DataMatrix),
+            Self::Pdf417 => Some(Symbology::Pdf417),
+            _ => None,
+        }
+    }
+
     /// 协议和标记内容里的名字。
     pub fn name(self) -> &'static str {
         match self {
@@ -82,6 +107,13 @@ impl ComponentKind {
             Self::Awb => "awb",
             Self::AmountWords => "amountwords",
             Self::Serial => "serial",
+            Self::Gs1128 => "gs1128",
+            Self::Code39 => "code39",
+            Self::Ean13 => "ean13",
+            Self::UpcA => "upca",
+            Self::Itf14 => "itf14",
+            Self::DataMatrix => "datamatrix",
+            Self::Pdf417 => "pdf417",
         }
     }
 
@@ -99,6 +131,13 @@ impl ComponentKind {
             Self::Awb => "运单号",
             Self::AmountWords => "大写数量与金额",
             Self::Serial => "序号",
+            Self::Gs1128 => " GS1-128 ",
+            Self::Code39 => " Code 39 ",
+            Self::Ean13 => " EAN-13 ",
+            Self::UpcA => " UPC-A ",
+            Self::Itf14 => " ITF-14 ",
+            Self::DataMatrix => " Data Matrix ",
+            Self::Pdf417 => " PDF417 ",
         }
     }
 
@@ -115,6 +154,13 @@ impl ComponentKind {
             "awb" => Some(Self::Awb),
             "amountwords" => Some(Self::AmountWords),
             "serial" => Some(Self::Serial),
+            "gs1128" => Some(Self::Gs1128),
+            "code39" => Some(Self::Code39),
+            "ean13" => Some(Self::Ean13),
+            "upca" => Some(Self::UpcA),
+            "itf14" => Some(Self::Itf14),
+            "datamatrix" => Some(Self::DataMatrix),
+            "pdf417" => Some(Self::Pdf417),
             _ => None,
         }
     }
@@ -133,6 +179,13 @@ impl ComponentKind {
             Self::Awb => &params::AWB_NO,
             Self::AmountWords => &params::AMOUNT_WORDS,
             Self::Serial => &params::SERIAL,
+            Self::Gs1128 => &params::GS1_128,
+            Self::Code39 => &params::CODE39,
+            Self::Ean13 => &params::EAN13,
+            Self::UpcA => &params::UPC_A,
+            Self::Itf14 => &params::ITF14,
+            Self::DataMatrix => &params::DATA_MATRIX,
+            Self::Pdf417 => &params::PDF417,
         }
     }
 
@@ -147,7 +200,7 @@ impl ComponentKind {
                 | Self::Awb
                 | Self::AmountWords
                 | Self::Serial
-        )
+        ) || self.symbology().is_some()
     }
 
     /// 组件主尺寸的默认值（pt）。参数定义的测试保证每种组件的尺寸都有默认值。
@@ -169,7 +222,7 @@ impl ComponentKind {
 pub struct ComponentSpec {
     pub kind: ComponentKind,
     pub content: String,
-    /// 字号、框边长、条高或 QR 模块尺寸，单位 pt。
+    /// 字号、框边长、条高或二维码的模块尺寸，单位 pt。
     pub size: f32,
     pub ec_level: Option<String>,
     pub color: Option<String>,
@@ -237,7 +290,14 @@ impl ComponentSpec {
             | ComponentKind::BlNo
             | ComponentKind::Awb
             | ComponentKind::AmountWords
-            | ComponentKind::Serial => {}
+            | ComponentKind::Serial
+            | ComponentKind::Gs1128
+            | ComponentKind::Code39
+            | ComponentKind::Ean13
+            | ComponentKind::UpcA
+            | ComponentKind::Itf14
+            | ComponentKind::DataMatrix
+            | ComponentKind::Pdf417 => {}
         }
         Ok(())
     }
@@ -299,6 +359,10 @@ impl ComponentSpec {
                 key: "content",
                 message: QR_TOO_LONG.to_owned(),
             })?;
+        }
+        if let Some(symbology) = self.kind.symbology() {
+            let content = template::fill(&self.content, &Vars::default()).unwrap_or_default();
+            barcode_component::draw(self, symbology, &content)?;
         }
         Ok(())
     }
@@ -507,6 +571,19 @@ impl ComponentSpec {
             }
             ComponentKind::Serial => {
                 let (form, height) = serial_component::build(page, self, left, top)?;
+                form_height = Some(height.to_string());
+                form
+            }
+            ComponentKind::Gs1128
+            | ComponentKind::Code39
+            | ComponentKind::Ean13
+            | ComponentKind::UpcA
+            | ComponentKind::Itf14
+            | ComponentKind::DataMatrix
+            | ComponentKind::Pdf417 => {
+                let symbology = self.kind.symbology().ok_or(pdfium_sys::Error::PageObject)?;
+                let (form, height) =
+                    barcode_component::build(page, self, symbology, &content, left, top)?;
                 form_height = Some(height.to_string());
                 form
             }

@@ -141,9 +141,21 @@ describe('组件面板', () => {
     expect(checkbox!.disabled).toBe(false);
     act(() => checkbox!.click());
     expect(editorStore.getState().placing).toBe('checkbox');
-    const [ean] = items(view, t.components.items.ean);
-    expect(ean!.disabled).toBe(true);
-    expect(ean!.title).toBe(format(t.components.notYet, { name: t.components.items.ean }));
+    // 交给 Zint 的条码都能放
+    for (const kind of [
+      'gs1128',
+      'code39',
+      'ean13',
+      'upca',
+      'itf14',
+      'datamatrix',
+      'pdf417',
+    ] as const) {
+      const [button] = items(view, t.components.items[kind]);
+      expect(button!.disabled).toBe(false);
+      act(() => button!.click());
+      expect(editorStore.getState().placing).toBe(kind);
+    }
   });
 
   it('没有打开 PDF 时图片、印章、签名不能选，提示里说明原因', () => {

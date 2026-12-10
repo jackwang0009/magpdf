@@ -152,11 +152,14 @@ pub fn filter_data() -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// 组件参数目标的种子：`tests/components/param-checks.json` 里的每组参数，加几段 QR 码内容。
+/// 组件参数目标的种子：`tests/components/param-checks.json` 里的每组参数，加几段 QR 码和条码的内容。
 pub fn component_values() -> Vec<Vec<u8>> {
     let mut seeds = vec![
         b"SAMPLE-QR-0001".to_vec(),
         "提单号\n第二行".as_bytes().to_vec(),
+        b"(00)123456789012345675".to_vec(),
+        b"(01)09501101530003(17)261231(10)AB-12".to_vec(),
+        b"5901234123457".to_vec(),
     ];
     let path = repo_root().join("tests/components/param-checks.json");
     if let Ok(text) = std::fs::read(path)

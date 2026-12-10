@@ -163,10 +163,13 @@ export const zhCN = {
       image: '图片',
       code128: 'Code 128',
       qr: 'QR 码',
-      gs1: 'GS1-128',
-      ean: 'EAN-13',
-      itf: 'ITF-14',
-      dm: 'Data Matrix',
+      gs1128: 'GS1-128',
+      code39: 'Code 39',
+      ean13: 'EAN-13',
+      upca: 'UPC-A',
+      itf14: 'ITF-14',
+      datamatrix: 'Data Matrix',
+      pdf417: 'PDF417',
       seal: '印章',
       signature: '签名',
       textstamp: '文字章',
@@ -175,7 +178,7 @@ export const zhCN = {
       awb: '运单号',
       amountwords: '大写数量与金额',
     },
-    /** 还不能用的组件的提示 */
+    /** 还不能用的组件的提示（现在没有，留给后加的） */
     notYet: '{name}：P1 提供',
     /** 能用的组件的提示 */
     placeHint: '{name}：点一下再点页面放置，或者直接拖到页面上',

@@ -15,3 +15,4 @@
 | content_rewrite | `delete-hides-continued-text`、`move-adds-hidden-text` | 不是缺陷：删掉、移动后面还有文字接着写的显示时，重写会留下一个不可见的显示。检查改成只比看得见的对象。 |
 | content_rewrite | `delete-after-path-fast-path`、`delete-after-aborted-inline-image`、`delete-inside-aborted-inline-image-dict` | 对象前面紧挨着一处往后多读又退回来的地方（`m` 之后的快速路径停下、`BI` 的字典读到别的操作符作罢）时，删除把它的字节整段去掉，那次往后读就接着读到后面的内容，多出对象来。现在这种删除拒绝，交给 PDFium 的生成器；字节落在作罢的 `BI` 读过的范围里的对象（`BI` 的字典把 `-1"` 这样的词当成值读过去，主循环却当成操作符，所以这个范围里可能有好几个操作符），移动、改色也拒绝（往前插的数字会让 `BI` 把后面当成图像数据）。 |
 | pdf_save | `root-is-xref-stream`、`root-is-object-stream` | `/Root` 指着交叉引用流或对象流的坏文件，完整重写、只留用得到的对象时容器被丢掉，新文件没有根对象，打不开。现在 trailer 直接指着的容器照样写出去。 |
+| component_params | `empty-input` | libFuzzer 在 AddressSanitizer 下找到的（0 个字节）。空的内容交给 Zint 时长度是 0，Zint 把长度 0 当成“NUL 结尾的字符串”去量长度，越界读。引擎平时不会给空内容（内容必填），但 `zint_sys::encode` 对什么输入都要安全：现在空的输入换成一个 NUL，Zint 报“没有输入”，说明是“内容不能是空的”。 |

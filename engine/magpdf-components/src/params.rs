@@ -14,8 +14,9 @@
 use serde::Serialize;
 
 use crate::amount_words::{self, FigureError};
+use crate::barcode::{self, GtinProblem};
 use crate::freight::{self, AwbNo, ContainerNo};
-use crate::template::{self, TemplateError};
+use crate::template::{self, TemplateError, Vars};
 
 /// 参数类型（《组件参数定义》2.2，原型用到的几种）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -98,6 +99,18 @@ pub enum NumberFormat {
     AmountWords,
     /// 序号的格式：要有 `{n}`。
     SerialFormat,
+    /// GS1 数据：括号里的应用标识符加数据，如 `(00)123456789012345675`（[`barcode::is_gs1`]）。
+    Gs1,
+    /// Code 39 能编的字符。
+    Code39,
+    /// 12 位或 13 位数字，13 位时校验位要对。
+    Ean13,
+    /// 11 位或 12 位数字，12 位时校验位要对。
+    UpcA,
+    /// 13 位或 14 位数字，14 位时校验位要对。
+    Itf14,
+    /// Data Matrix 的内容：`extra.gs1` 打开时按 GS1 数据写。
+    DataMatrix,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -210,6 +223,10 @@ pub struct ParamDef {
     pub help: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<Warning>,
+    /// 条码的模块尺寸：按 `extra.printerDpi` 取整到打印机的整数个点（[`barcode::printer_module`]），
+    /// 取整后和填的不一样时提示实际是多少。
+    #[serde(skip_serializing_if = "is_false")]
+    pub printer_dots: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -283,6 +300,7 @@ const BASE: ParamDef = ParamDef {
     visible_when: None,
     help: None,
     warning: None,
+    printer_dots: false,
 };
 
 const MM: f64 = 72.0 / 25.4;
@@ -1292,6 +1310,425 @@ pub const SERIAL: ComponentDef = ComponentDef {
 /// 按序号批量生成一次最多几张。
 pub const MAX_BATCH: u32 = 10_000;
 
+/// 条码的打印机分辨率：模块尺寸按它取整。
+const PRINTER_DPI: ParamDef = ParamDef {
+    key: "extra.printerDpi",
+    label: "打印机分辨率",
+    kind: ParamType::Enum,
+    default: Some(DefaultValue::Text("203")),
+    options: &[
+        Choice {
+            value: "203",
+            label: "203 dpi",
+        },
+        Choice {
+            value: "300",
+            label: "300 dpi",
+        },
+        Choice {
+            value: "600",
+            label: "600 dpi",
+        },
+        Choice {
+            value: "none",
+            label: "不取整",
+        },
+    ],
+    help: Some("模块尺寸取整到打印机的整数个点，打出来每根条一样宽；不知道时选 203 dpi"),
+    ..BASE
+};
+
+/// 一维码下面的可读文字。
+const SHOW_TEXT: ParamDef = ParamDef {
+    key: "extra.showText",
+    label: "显示可读文字",
+    kind: ParamType::Bool,
+    default: Some(DefaultValue::Bool(true)),
+    ..BASE
+};
+
+/// 一维码的条高（主尺寸）。
+const BARCODE_HEIGHT: ParamDef = ParamDef {
+    key: "size",
+    label: "条高",
+    kind: ParamType::Length,
+    unit: Some(Unit::Mm),
+    min: Some(3.0 * MM),
+    max: Some(200.0 * MM),
+    ..BASE
+};
+
+/// 一维码的模块宽度。
+const MODULE_WIDTH: ParamDef = ParamDef {
+    key: "extra.moduleWidth",
+    label: "模块宽度",
+    kind: ParamType::Length,
+    unit: Some(Unit::Mm),
+    min: Some(0.1 * MM),
+    max: Some(2.0 * MM),
+    printer_dots: true,
+    ..BASE
+};
+
+/// 二维码的模块尺寸（主尺寸）。
+const MODULE_SIZE: ParamDef = ParamDef {
+    key: "size",
+    label: "模块尺寸",
+    kind: ParamType::Length,
+    unit: Some(Unit::Mm),
+    min: Some(0.1 * MM),
+    max: Some(10.0 * MM),
+    printer_dots: true,
+    ..BASE
+};
+
+const SMALL_MODULE: &str = "模块小于 0.3 mm 时，打印后可能不易识读";
+
+/// GS1-128（《组件参数定义》4.6）。
+pub const GS1_128: ComponentDef = ComponentDef {
+    kind: "gs1128",
+    name: "GS1-128",
+    note: Some("应用标识符写在圆括号里；SSCC、GTIN 的校验位要写对"),
+    params: &[
+        ParamDef {
+            key: "content",
+            label: "内容",
+            default: Some(DefaultValue::Text("(00)123456789012345675")),
+            required: true,
+            max_chars: Some(100),
+            template: true,
+            format: Some(NumberFormat::Gs1),
+            help: Some("一段或几段“(应用标识符)数据”，如 (00)123456789012345675"),
+            ..BASE
+        },
+        ParamDef {
+            default: Some(DefaultValue::Number(32.0 * MM)),
+            warning: Some(Warning {
+                below: 32.0 * MM,
+                message: "物流标签上的 GS1-128 条高建议不低于 32 mm",
+            }),
+            ..BARCODE_HEIGHT
+        },
+        ParamDef {
+            default: Some(DefaultValue::Number(0.5 * MM)),
+            warning: Some(Warning {
+                below: 0.495 * MM,
+                message: "物流标签上的 GS1-128 模块宽度建议不小于 0.495 mm",
+            }),
+            ..MODULE_WIDTH
+        },
+        PRINTER_DPI,
+        SHOW_TEXT,
+    ],
+};
+
+/// Code 39（《组件参数定义》4.6）。
+pub const CODE39: ComponentDef = ComponentDef {
+    kind: "code39",
+    name: "Code 39",
+    note: None,
+    params: &[
+        ParamDef {
+            key: "content",
+            label: "内容",
+            default: Some(DefaultValue::Text("MAG-0001")),
+            required: true,
+            max_chars: Some(60),
+            template: true,
+            format: Some(NumberFormat::Code39),
+            help: Some("$ / + % 后面接字母时，开了 Full ASCII 的扫描器会读成别的字符"),
+            ..BASE
+        },
+        ParamDef {
+            default: Some(DefaultValue::Number(12.0 * MM)),
+            warning: Some(Warning {
+                below: 6.35 * MM,
+                message: "条高低于 6.35 mm 时可能不易识读",
+            }),
+            ..BARCODE_HEIGHT
+        },
+        ParamDef {
+            default: Some(DefaultValue::Number(0.375 * MM)),
+            warning: Some(Warning {
+                below: 0.25 * MM,
+                message: "模块宽度小于 0.25 mm 时，打印后可能不易识读",
+            }),
+            ..MODULE_WIDTH
+        },
+        ParamDef {
+            key: "extra.checkDigit",
+            label: "加校验位",
+            kind: ParamType::Bool,
+            default: Some(DefaultValue::Bool(false)),
+            help: Some("模 43 校验位，由扫描器核对"),
+            ..BASE
+        },
+        PRINTER_DPI,
+        SHOW_TEXT,
+    ],
+};
+
+/// EAN-13、UPC-A 的条高和模块宽度（GS1 通用规范，80% 尺寸以上）。
+const RETAIL_HEIGHT: ParamDef = ParamDef {
+    default: Some(DefaultValue::Number(22.85 * MM)),
+    warning: Some(Warning {
+        below: 18.3 * MM,
+        message: "条高低于 18.3 mm，可能不符合 GS1 的规定",
+    }),
+    ..BARCODE_HEIGHT
+};
+
+const RETAIL_MODULE: ParamDef = ParamDef {
+    default: Some(DefaultValue::Number(0.33 * MM)),
+    warning: Some(Warning {
+        below: 0.264 * MM,
+        message: "模块宽度小于 0.264 mm（标准尺寸的 80%），可能不符合 GS1 的规定",
+    }),
+    ..MODULE_WIDTH
+};
+
+/// EAN-13（《组件参数定义》4.6）。
+pub const EAN13: ComponentDef = ComponentDef {
+    kind: "ean13",
+    name: "EAN-13",
+    note: None,
+    params: &[
+        ParamDef {
+            key: "content",
+            label: "内容",
+            default: Some(DefaultValue::Text("6901234567892")),
+            required: true,
+            max_chars: Some(13),
+            format: Some(NumberFormat::Ean13),
+            help: Some("12 位或 13 位数字；少写最后一位校验位时自动补上"),
+            ..BASE
+        },
+        RETAIL_HEIGHT,
+        RETAIL_MODULE,
+        PRINTER_DPI,
+        SHOW_TEXT,
+    ],
+};
+
+/// UPC-A（《组件参数定义》4.6）。
+pub const UPC_A: ComponentDef = ComponentDef {
+    kind: "upca",
+    name: "UPC-A",
+    note: None,
+    params: &[
+        ParamDef {
+            key: "content",
+            label: "内容",
+            default: Some(DefaultValue::Text("036000291452")),
+            required: true,
+            max_chars: Some(12),
+            format: Some(NumberFormat::UpcA),
+            help: Some("11 位或 12 位数字；少写最后一位校验位时自动补上"),
+            ..BASE
+        },
+        RETAIL_HEIGHT,
+        RETAIL_MODULE,
+        PRINTER_DPI,
+        SHOW_TEXT,
+    ],
+};
+
+/// ITF-14（《组件参数定义》4.6）。
+pub const ITF14: ComponentDef = ComponentDef {
+    kind: "itf14",
+    name: "ITF-14",
+    note: None,
+    params: &[
+        ParamDef {
+            key: "content",
+            label: "内容",
+            default: Some(DefaultValue::Text("15400141288763")),
+            required: true,
+            max_chars: Some(14),
+            format: Some(NumberFormat::Itf14),
+            help: Some("13 位或 14 位数字；少写最后一位校验位时自动补上"),
+            ..BASE
+        },
+        ParamDef {
+            default: Some(DefaultValue::Number(32.0 * MM)),
+            warning: Some(Warning {
+                below: 32.0 * MM,
+                message: "ITF-14 条高建议不低于 32 mm",
+            }),
+            ..BARCODE_HEIGHT
+        },
+        ParamDef {
+            default: Some(DefaultValue::Number(0.5 * MM)),
+            warning: Some(Warning {
+                below: 0.495 * MM,
+                message: "ITF-14 模块宽度建议不小于 0.495 mm",
+            }),
+            ..MODULE_WIDTH
+        },
+        ParamDef {
+            key: "extra.bearer",
+            label: "保护框",
+            kind: ParamType::Enum,
+            default: Some(DefaultValue::Text("frame")),
+            options: &[
+                Choice {
+                    value: "frame",
+                    label: "四周",
+                },
+                Choice {
+                    value: "topBottom",
+                    label: "上下",
+                },
+                Choice {
+                    value: "none",
+                    label: "不要",
+                },
+            ],
+            help: Some("保护框防止斜着扫时只读到一部分"),
+            ..BASE
+        },
+        PRINTER_DPI,
+        SHOW_TEXT,
+    ],
+};
+
+/// Data Matrix（《组件参数定义》4.7）。
+pub const DATA_MATRIX: ComponentDef = ComponentDef {
+    kind: "datamatrix",
+    name: "Data Matrix",
+    note: None,
+    params: &[
+        ParamDef {
+            key: "content",
+            label: "内容",
+            kind: ParamType::Text,
+            default: Some(DefaultValue::Text("MAG-DM-0001")),
+            required: true,
+            max_bytes: Some(1555),
+            controls: Some(Controls::AnyButNul),
+            template: true,
+            format: Some(NumberFormat::DataMatrix),
+            ..BASE
+        },
+        ParamDef {
+            default: Some(DefaultValue::Number(0.5 * MM)),
+            warning: Some(Warning {
+                below: 0.3 * MM,
+                message: SMALL_MODULE,
+            }),
+            ..MODULE_SIZE
+        },
+        ParamDef {
+            key: "extra.shape",
+            label: "形状",
+            kind: ParamType::Enum,
+            default: Some(DefaultValue::Text("square")),
+            options: &[
+                Choice {
+                    value: "square",
+                    label: "正方形",
+                },
+                Choice {
+                    value: "any",
+                    label: "可以是长方形",
+                },
+            ],
+            help: Some("可以是长方形时，内容少的会用更扁的长方形"),
+            ..BASE
+        },
+        ParamDef {
+            key: "extra.gs1",
+            label: "GS1 模式",
+            kind: ParamType::Bool,
+            default: Some(DefaultValue::Bool(false)),
+            help: Some("内容按 GS1 应用标识符编码，写成 (01)…(17)… 的样子"),
+            ..BASE
+        },
+        PRINTER_DPI,
+    ],
+};
+
+/// PDF417（《组件参数定义》4.7）。
+pub const PDF417: ComponentDef = ComponentDef {
+    kind: "pdf417",
+    name: "PDF417",
+    note: None,
+    params: &[
+        ParamDef {
+            key: "content",
+            label: "内容",
+            kind: ParamType::Text,
+            default: Some(DefaultValue::Text("MAG-PDF417-0001")),
+            required: true,
+            max_bytes: Some(1850),
+            controls: Some(Controls::AnyButNul),
+            template: true,
+            ..BASE
+        },
+        ParamDef {
+            label: "模块宽度",
+            default: Some(DefaultValue::Number(0.33 * MM)),
+            max: Some(5.0 * MM),
+            warning: Some(Warning {
+                below: 0.25 * MM,
+                message: "模块宽度小于 0.25 mm 时，打印后可能不易识读",
+            }),
+            ..MODULE_SIZE
+        },
+        ParamDef {
+            key: "extra.pdf417Ec",
+            label: "纠错级别",
+            kind: ParamType::Enum,
+            default: Some(DefaultValue::Text("auto")),
+            options: &[
+                Choice {
+                    value: "auto",
+                    label: "自动",
+                },
+                Choice {
+                    value: "0",
+                    label: "0",
+                },
+                Choice {
+                    value: "1",
+                    label: "1",
+                },
+                Choice {
+                    value: "2",
+                    label: "2",
+                },
+                Choice {
+                    value: "3",
+                    label: "3",
+                },
+                Choice {
+                    value: "4",
+                    label: "4",
+                },
+                Choice {
+                    value: "5",
+                    label: "5",
+                },
+                Choice {
+                    value: "6",
+                    label: "6",
+                },
+                Choice {
+                    value: "7",
+                    label: "7",
+                },
+                Choice {
+                    value: "8",
+                    label: "8",
+                },
+            ],
+            help: Some("级别越高越耐污损，条码也越大；自动时按内容多少选"),
+            ..BASE
+        },
+        PRINTER_DPI,
+    ],
+};
+
 /// 原型能置入的组件。
 pub const COMPONENTS: &[ComponentDef] = &[
     TEXT,
@@ -1305,6 +1742,13 @@ pub const COMPONENTS: &[ComponentDef] = &[
     AWB_NO,
     AMOUNT_WORDS,
     SERIAL,
+    GS1_128,
+    CODE39,
+    EAN13,
+    UPC_A,
+    ITF14,
+    DATA_MATRIX,
+    PDF417,
 ];
 
 /// `comp.place`、`comp.update` 的参数里可能出现的键。勾选框的附加参数整个放在 `checkbox` 里，
@@ -1362,6 +1806,12 @@ pub struct Messages {
     pub placeholder: &'static str,
     pub brace: &'static str,
     pub need_n: &'static str,
+    pub gs1: &'static str,
+    pub code39: &'static str,
+    pub ean13: &'static str,
+    pub upc_a: &'static str,
+    pub itf14: &'static str,
+    pub printer_dots: &'static str,
 }
 
 pub const MESSAGES: Messages = Messages {
@@ -1400,11 +1850,17 @@ pub const MESSAGES: Messages = Messages {
     placeholder: "{label}里的 {text} 不是占位符：只能用 {n}、{N}，花括号本身写成 {{、}}",
     brace: "{label}里有落单的花括号，花括号本身写成 {{、}}",
     need_n: "{label}里要有 {n}",
+    gs1: "{label}要写成括号里的应用标识符加数据，如 (00)123456789012345675",
+    code39: "{label}只能写数字、大写字母和 - . 空格 $ / + %",
+    ean13: "{label}要是 12 位或 13 位数字",
+    upc_a: "{label}要是 11 位或 12 位数字",
+    itf14: "{label}要是 13 位或 14 位数字",
+    printer_dots: "按 {dpi} dpi 的打印机取整，{label}实际是 {value}（{dots} 个点）",
 };
 
 impl Messages {
     /// 生成 TypeScript 用：`(键, 模板)`，键是小驼峰。
-    pub fn entries(&self) -> [(&'static str, &'static str); 35] {
+    pub fn entries(&self) -> [(&'static str, &'static str); 41] {
         [
             ("required", self.required),
             ("singleLine", self.single_line),
@@ -1441,6 +1897,12 @@ impl Messages {
             ("placeholder", self.placeholder),
             ("brace", self.brace),
             ("needN", self.need_n),
+            ("gs1", self.gs1),
+            ("code39", self.code39),
+            ("ean13", self.ean13),
+            ("upcA", self.upc_a),
+            ("itf14", self.itf14),
+            ("printerDots", self.printer_dots),
         ]
     }
 }
@@ -1621,6 +2083,14 @@ pub fn check<'a>(
                 if let Some(format) = param.format
                     && !text.trim().is_empty()
                 {
+                    // 可以写占位符的，条码的格式按 n = 1、N = 1 填好再查（批量生成时每张另外查）
+                    let filled = if param.template {
+                        template::fill(text, &Vars::default()).ok()
+                    } else {
+                        None
+                    };
+                    let subject = filled.as_deref().unwrap_or(text);
+                    let mut args: Vec<(&str, String)> = Vec::new();
                     let (valid, template) = match format {
                         NumberFormat::ContainerNo => {
                             (ContainerNo::parse(text).is_some(), MESSAGES.container_no)
@@ -1644,9 +2114,41 @@ pub fn check<'a>(
                             }
                         }
                         NumberFormat::SerialFormat => (template::uses(text).0, MESSAGES.need_n),
+                        NumberFormat::Gs1 => (barcode::is_gs1(subject), MESSAGES.gs1),
+                        NumberFormat::Code39 => (barcode::is_code39(subject), MESSAGES.code39),
+                        NumberFormat::Ean13 | NumberFormat::UpcA | NumberFormat::Itf14 => {
+                            let (length, template) = match format {
+                                NumberFormat::Ean13 => (13, MESSAGES.ean13),
+                                NumberFormat::UpcA => (12, MESSAGES.upc_a),
+                                _ => (14, MESSAGES.itf14),
+                            };
+                            match barcode::check_gtin(subject, length) {
+                                Ok(()) => (true, ""),
+                                Err(GtinProblem::Format) => (false, template),
+                                Err(GtinProblem::CheckDigit {
+                                    expected,
+                                    corrected,
+                                }) => {
+                                    args.push(("digit", expected.to_string()));
+                                    args.push(("number", corrected));
+                                    (false, MESSAGES.check_digit)
+                                }
+                            }
+                        }
+                        NumberFormat::DataMatrix => {
+                            let gs1 = match get("extra.gs1") {
+                                Some(Value::Bool(on)) => on,
+                                _ => def.bool_default("extra.gs1").unwrap_or_default(),
+                            };
+                            (!gs1 || barcode::is_gs1(subject), MESSAGES.gs1)
+                        }
                     };
                     if !valid {
-                        return problem(template, &[]);
+                        let args: Vec<(&str, &str)> = args
+                            .iter()
+                            .map(|(key, value)| (*key, value.as_str()))
+                            .collect();
+                        return problem(template, &args);
                     }
                 }
             }
@@ -1785,6 +2287,39 @@ pub fn advice<'a>(def: &ComponentDef, get: impl Fn(&str) -> Option<Value<'a>>) -
                 add(AdviceLevel::Note, warning.message, &[]);
             }
         }
+        if param.printer_dots {
+            let number = match value {
+                Some(Value::Number(number)) => Some(number),
+                None => def.number_default(param.key),
+                Some(_) => None,
+            };
+            let dpi = match get("extra.printerDpi") {
+                Some(Value::Str(text)) => barcode::parse_dpi(text),
+                Some(_) => None,
+                None => def
+                    .text_default("extra.printerDpi")
+                    .and_then(barcode::parse_dpi),
+            };
+            if let (Some(number), Some(dpi)) = (number, dpi) {
+                let unit = param.unit.unwrap_or(Unit::Pt);
+                let snapped = barcode::printer_module(number, Some(dpi));
+                let shown = format_number(snapped / unit.points());
+                // 显示出来一样就不提示
+                if shown != format_number(number / unit.points()) {
+                    let value = format!("{shown} {}", unit.name());
+                    let dots = format_number((snapped * f64::from(dpi) / 72.0).round());
+                    add(
+                        AdviceLevel::Note,
+                        MESSAGES.printer_dots,
+                        &[
+                            ("dpi", &dpi.to_string()),
+                            ("value", &value),
+                            ("dots", &dots),
+                        ],
+                    );
+                }
+            }
+        }
         let Some(format) = param.format else { continue };
         let text = match value {
             Some(Value::Str(text)) => text,
@@ -1853,7 +2388,14 @@ pub fn advice<'a>(def: &ComponentDef, get: impl Fn(&str) -> Option<Value<'a>>) -
                     });
                 }
             }
-            NumberFormat::SealNo | NumberFormat::SerialFormat => {}
+            NumberFormat::SealNo
+            | NumberFormat::SerialFormat
+            | NumberFormat::Gs1
+            | NumberFormat::Code39
+            | NumberFormat::Ean13
+            | NumberFormat::UpcA
+            | NumberFormat::Itf14
+            | NumberFormat::DataMatrix => {}
         }
     }
     found
@@ -2069,7 +2611,12 @@ mod tests {
                     condition = current.also;
                 }
                 if param.format.is_some() {
-                    assert_eq!(param.kind, ParamType::String, "{}.{}", def.kind, param.key);
+                    assert!(
+                        matches!(param.kind, ParamType::String | ParamType::Text),
+                        "{}.{}",
+                        def.kind,
+                        param.key
+                    );
                 }
                 if let Some(fraction) = param.max_of {
                     assert!(def.number_default(fraction.key).is_some());
@@ -2157,7 +2704,19 @@ mod tests {
 
     const TS_TYPES: &str = r"export type ParamType = 'string' | 'text' | 'number' | 'length' | 'enum' | 'bool' | 'color' | 'date';
 
-export type NumberFormat = 'containerNo' | 'sealNo' | 'awbNo' | 'blNo' | 'amountWords' | 'serialFormat';
+export type NumberFormat =
+  | 'containerNo'
+  | 'sealNo'
+  | 'awbNo'
+  | 'blNo'
+  | 'amountWords'
+  | 'serialFormat'
+  | 'gs1'
+  | 'code39'
+  | 'ean13'
+  | 'upcA'
+  | 'itf14'
+  | 'dataMatrix';
 
 export type AdviceLevel = 'warning' | 'note';
 
@@ -2201,6 +2760,8 @@ export interface ParamDef {
   readonly visibleWhen?: VisibleWhen;
   readonly help?: string;
   readonly warning?: { readonly below: number; readonly message: string };
+  /** 条码的模块尺寸：按 `extra.printerDpi` 取整到打印机的整数个点。 */
+  readonly printerDots?: boolean;
 }
 
 export interface ComponentDef {

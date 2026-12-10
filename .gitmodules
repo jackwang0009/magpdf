@@ -3,3 +3,7 @@
 	url = https://github.com/jackwang0009/magpdf-pdfium.git
 	branch = mag/main
 	shallow = true
+[submodule "third_party/zint"]
+	path = third_party/zint
+	url = https://github.com/zint/zint.git
+	shallow = true

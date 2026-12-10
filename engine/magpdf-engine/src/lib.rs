@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod amount_component;
+mod barcode_component;
 pub mod batch;
 mod checkbox;
 pub mod component;

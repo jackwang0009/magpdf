@@ -1195,6 +1195,240 @@
         "size": 16
       },
       "problem": null
+    },
+    {
+      "name": "EAN-13 默认能生成，模块宽度按 203 dpi 取整",
+      "kind": "ean13",
+      "values": {
+        "content": "6901234567892",
+        "size": 64.7716535433071
+      },
+      "problem": null,
+      "advice": [
+        {
+          "key": "extra.moduleWidth",
+          "level": "note",
+          "message": "按 203 dpi 的打印机取整，模块宽度实际是 0.3754 mm（3 个点）"
+        }
+      ]
+    },
+    {
+      "name": "EAN-13 不取整时不提示",
+      "kind": "ean13",
+      "values": {
+        "content": "690123456789",
+        "size": 64.7716535433071,
+        "extra": {
+          "printerDpi": "none"
+        }
+      },
+      "problem": null,
+      "advice": []
+    },
+    {
+      "name": "EAN-13 校验位不对",
+      "kind": "ean13",
+      "values": {
+        "content": "6901234567890",
+        "size": 64.7716535433071
+      },
+      "problem": {
+        "key": "content",
+        "message": "校验位应为 2，正确的内容是 6901234567892"
+      }
+    },
+    {
+      "name": "EAN-13 只能是数字",
+      "kind": "ean13",
+      "values": {
+        "content": "69012345678A",
+        "size": 64.7716535433071
+      },
+      "problem": {
+        "key": "content",
+        "message": "内容要是 12 位或 13 位数字"
+      }
+    },
+    {
+      "name": "EAN-13 位数不对",
+      "kind": "ean13",
+      "values": {
+        "content": "69012345678",
+        "size": 64.7716535433071
+      },
+      "problem": {
+        "key": "content",
+        "message": "内容要是 12 位或 13 位数字"
+      }
+    },
+    {
+      "name": "UPC-A 少写校验位能生成",
+      "kind": "upca",
+      "values": {
+        "content": "03600029145",
+        "size": 64.7716535433071
+      },
+      "problem": null
+    },
+    {
+      "name": "UPC-A 校验位不对",
+      "kind": "upca",
+      "values": {
+        "content": "036000291450",
+        "size": 64.7716535433071
+      },
+      "problem": {
+        "key": "content",
+        "message": "校验位应为 2，正确的内容是 036000291452"
+      }
+    },
+    {
+      "name": "ITF-14 校验位不对",
+      "kind": "itf14",
+      "values": {
+        "content": "15400141288760",
+        "size": 90.70866141732284
+      },
+      "problem": {
+        "key": "content",
+        "message": "校验位应为 3，正确的内容是 15400141288763"
+      }
+    },
+    {
+      "name": "ITF-14 位数不对",
+      "kind": "itf14",
+      "values": {
+        "content": "154001412887",
+        "size": 90.70866141732284
+      },
+      "problem": {
+        "key": "content",
+        "message": "内容要是 13 位或 14 位数字"
+      }
+    },
+    {
+      "name": "GS1-128 要以应用标识符开头",
+      "kind": "gs1128",
+      "values": {
+        "content": "00123456789012345675",
+        "size": 90.70866141732284
+      },
+      "problem": {
+        "key": "content",
+        "message": "内容要写成括号里的应用标识符加数据，如 (00)123456789012345675"
+      }
+    },
+    {
+      "name": "GS1-128 可以写几段，校验位由 Zint 查",
+      "kind": "gs1128",
+      "values": {
+        "content": "(01)09501101530003(17)261231(10)AB-12",
+        "size": 90.70866141732284
+      },
+      "problem": null
+    },
+    {
+      "name": "GS1-128 的占位符按 n = 1 查",
+      "kind": "gs1128",
+      "values": {
+        "content": "(00)12345678901234567{n}",
+        "size": 90.70866141732284
+      },
+      "problem": null
+    },
+    {
+      "name": "Code 39 不能写小写",
+      "kind": "code39",
+      "values": {
+        "content": "mag",
+        "size": 34.01574803149607
+      },
+      "problem": {
+        "key": "content",
+        "message": "内容只能写数字、大写字母和 - . 空格 $ / + %"
+      }
+    },
+    {
+      "name": "Code 39 的占位符按 n = 1 查",
+      "kind": "code39",
+      "values": {
+        "content": "BOX {n}",
+        "size": 34.01574803149607
+      },
+      "problem": null
+    },
+    {
+      "name": "Code 39 模块太细：提示建议值和取整后的宽度",
+      "kind": "code39",
+      "values": {
+        "content": "MAG-0001",
+        "size": 34.01574803149607,
+        "extra": {
+          "moduleWidth": 0.5669291338582678
+        }
+      },
+      "problem": null,
+      "advice": [
+        {
+          "key": "extra.moduleWidth",
+          "level": "note",
+          "message": "模块宽度小于 0.25 mm 时，打印后可能不易识读"
+        },
+        {
+          "key": "extra.moduleWidth",
+          "level": "note",
+          "message": "按 203 dpi 的打印机取整，模块宽度实际是 0.2502 mm（2 个点）"
+        }
+      ]
+    },
+    {
+      "name": "Data Matrix 可以写多行和中文",
+      "kind": "datamatrix",
+      "values": {
+        "content": "提单 MAEU123456789\n第二行",
+        "size": 1.4173228346456694,
+        "extra": {
+          "printerDpi": "300"
+        }
+      },
+      "problem": null,
+      "advice": [
+        {
+          "key": "size",
+          "level": "note",
+          "message": "按 300 dpi 的打印机取整，模块尺寸实际是 0.508 mm（6 个点）"
+        }
+      ]
+    },
+    {
+      "name": "Data Matrix 的 GS1 模式要写应用标识符",
+      "kind": "datamatrix",
+      "values": {
+        "content": "ABC",
+        "size": 1.4173228346456694,
+        "extra": {
+          "gs1": true
+        }
+      },
+      "problem": {
+        "key": "content",
+        "message": "内容要写成括号里的应用标识符加数据，如 (00)123456789012345675"
+      }
+    },
+    {
+      "name": "PDF417 纠错级别要从列表里选",
+      "kind": "pdf417",
+      "values": {
+        "content": "MAG",
+        "size": 0.9354330708661419,
+        "extra": {
+          "pdf417Ec": "9"
+        }
+      },
+      "problem": {
+        "key": "extra.pdf417Ec",
+        "message": "纠错级别只能是 自动、0、1、2、3、4、5、6、7、8"
+      }
     }
   ]
 }

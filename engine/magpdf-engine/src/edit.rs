@@ -4074,8 +4074,6 @@ mod tests {
         });
     }
 
-    /// 大写数量与金额：默认是英文数量；改成人民币大写、再改成带行宽的英文金额，左上角不动，长的分几行；
-    /// 存盘再打开参数都在。
     /// 序号组件按预览序号显示；同一页上内容里写了 {n}、{N} 的组件跟着它显示（《组件参数定义》2.3），
     /// 序号组件放上去、改参数时一起换，记成同一步撤销。一页只能放一个序号组件。
     #[test]
@@ -4182,6 +4180,8 @@ mod tests {
         });
     }
 
+    /// 大写数量与金额：默认是英文数量；改成人民币大写、再改成带行宽的英文金额，左上角不动，长的分几行；
+    /// 存盘再打开参数都在。
     #[test]
     fn amount_words_are_written_wrapped_and_survive_save() {
         use crate::component::{OwnedValue, PT_PER_MM};
@@ -4281,6 +4281,128 @@ mod tests {
                 found.contains("SAY U.S. DOLLARS ONE MILLION TWO HUNDRED THIRTY-FOUR THOUSAND"),
                 "读取到 {found:?}"
             );
+        });
+    }
+
+    /// 交给 Zint 的七种条码都能按默认参数放上去，存盘再打开参数都在。模块宽度按打印机分辨率取整；
+    /// 改参数时左上角不动；校验位不对、GS1 数据不对时拒绝，说明是中文。
+    #[test]
+    fn zint_barcodes_place_update_and_survive_save() {
+        use crate::component::{OwnedValue, PT_PER_MM};
+        // 可读文字分成几段，中间的空格不算
+        let page_text = |page: &pdfium_sys::Page<'_>| {
+            let chars = page.text().unwrap();
+            (0..chars.char_count())
+                .filter_map(|index| chars.unicode(index).and_then(char::from_u32))
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+        };
+        let kinds = [
+            ComponentKind::Gs1128,
+            ComponentKind::Code39,
+            ComponentKind::Ean13,
+            ComponentKind::UpcA,
+            ComponentKind::Itf14,
+            ComponentKind::DataMatrix,
+            ComponentKind::Pdf417,
+        ];
+        with_session(|session| {
+            let mut ids = Vec::new();
+            for (index, kind) in kinds.into_iter().enumerate() {
+                let spec = ComponentSpec {
+                    kind,
+                    ..text_spec(&kind.default_content(), kind.default_size())
+                };
+                let at = (
+                    10.0 + (index % 2) as f32 * 300.0,
+                    100.0 + (index / 2) as f32 * 160.0,
+                );
+                let (id, _) = session.place_component(0, &spec, at).unwrap();
+                ids.push(id);
+            }
+            // EAN-13 的 0.33 mm 在 203 dpi 上取整成 3 个点；95 个模块加 18 个模块的静区
+            let ean = summary_of(session, ids[2]).unwrap().bounds.unwrap();
+            let module = 3.0 * 72.0 / 203.0;
+            assert!((ean.width() - 113.0 * module).abs() < 0.5, "{ean:?}");
+            {
+                let page = session.doc.keep_page(0).unwrap();
+                let found = page_text(&page);
+                for digits in ["(00)123456789012345675", "MAG-0001", "036000291452"] {
+                    assert!(found.contains(digits), "读取到 {found:?}");
+                }
+            }
+
+            // 不显示可读文字、改成不取整：左上角不动，矮了也窄了
+            let plain = ComponentSpec {
+                extra: [
+                    ("showText".to_owned(), OwnedValue::Bool(false)),
+                    ("printerDpi".to_owned(), OwnedValue::Str("none".to_owned())),
+                ]
+                .into(),
+                ..session.component(ids[2]).unwrap()
+            };
+            session.update_component(ids[2], &plain).unwrap();
+            let after = summary_of(session, ids[2]).unwrap().bounds.unwrap();
+            assert!((after.left - ean.left).abs() < 0.5, "{ean:?} → {after:?}");
+            assert!((after.top - ean.top).abs() < 0.5, "{ean:?} → {after:?}");
+            assert!(after.height() < ean.height() && after.width() < ean.width());
+            assert!((after.width() - 113.0 * 0.33 * PT_PER_MM).abs() < 0.5);
+
+            // Code 39 可以写占位符，按这一页的序号（没有序号组件时是 1）
+            let boxed = ComponentSpec {
+                content: "BOX {n}".to_owned(),
+                ..session.component(ids[1]).unwrap()
+            };
+            session.update_component(ids[1], &boxed).unwrap();
+            assert!(page_text(&session.doc.keep_page(0).unwrap()).contains("BOX1"));
+
+            let spec = |kind: ComponentKind, content: &str| ComponentSpec {
+                kind,
+                ..text_spec(content, kind.default_size())
+            };
+            let rejected = |session: &mut Session<'_>, spec: ComponentSpec| match session
+                .place_component(0, &spec, (0.0, 0.0))
+            {
+                Err(EditError::Component(problem)) => {
+                    assert_eq!(problem.key, "content");
+                    problem.message
+                }
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(
+                rejected(session, spec(ComponentKind::Ean13, "6901234567890")),
+                "校验位应为 2，正确的内容是 6901234567892"
+            );
+            assert_eq!(
+                rejected(
+                    session,
+                    spec(ComponentKind::Gs1128, "(00)123456789012345670")
+                ),
+                "应用标识符 (00) 的校验位应为 5"
+            );
+            assert_eq!(
+                rejected(session, spec(ComponentKind::Code39, "mag")),
+                "内容只能写数字、大写字母和 - . 空格 $ / + %"
+            );
+            // 纠错级别 8 时 PDF417 只装得下四百多个码字
+            let strong = ComponentSpec {
+                extra: [("pdf417Ec".to_owned(), OwnedValue::Str("8".to_owned()))].into(),
+                ..spec(ComponentKind::Pdf417, &"A".repeat(1000))
+            };
+            assert_eq!(rejected(session, strong), "内容太长，PDF417 装不下");
+
+            let expected: Vec<ComponentSpec> = ids
+                .iter()
+                .map(|id| session.component(*id).unwrap())
+                .collect();
+            let saved = session.save_full().unwrap();
+            let reopened =
+                pdfium_sys::Document::load_bytes(session.lib, saved.bytes.to_vec(), None).unwrap();
+            let page = reopened.page(0).unwrap();
+            let read: Vec<ComponentSpec> = (0..page.object_count())
+                .filter_map(|z| ComponentSpec::read(&page.object(z).unwrap()))
+                .collect();
+            assert_eq!(read, expected);
         });
     }
 
@@ -4596,6 +4718,197 @@ mod tests {
             expected.push('\n');
         }
         std::fs::write(dir.join("expected.txt"), expected).unwrap();
+    }
+
+    /// 把交给 Zint 的几种条码画成 PPM 交给 ZXing 识别（`tests/prototypes/components/check_barcodes.py`）。
+    /// 平时不跑：`MAGPDF_COMPONENT_DUMP=<目录> cargo test -p magpdf-engine -- --ignored dump_zint`。
+    /// `samples.jsonl` 一行一个样本：文件名、ZXing 的码制名、应该识别出的内容。
+    #[test]
+    #[ignore = "给 ZXing 识别用，要指定输出目录"]
+    fn dump_zint_samples_for_zxing() {
+        use crate::component::OwnedValue;
+        let Some(dir) = std::env::var_os("MAGPDF_COMPONENT_DUMP") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = |value: &str| OwnedValue::Str(value.to_owned());
+        let on = OwnedValue::Bool(true);
+        let gs1 = "(01)09501101530003(17)261231(10)AB-12";
+        #[rustfmt::skip]
+        // 种类、内容、特有参数、ZXing 的码制名、应该识别出的内容
+        type Sample<'a> = (ComponentKind, &'a str, Vec<(&'a str, OwnedValue)>, &'a str, &'a str);
+        let samples: Vec<Sample<'_>> = vec![
+            (
+                ComponentKind::Gs1128,
+                "(00)123456789012345675",
+                vec![],
+                "Code128",
+                "(00)123456789012345675",
+            ),
+            (ComponentKind::Gs1128, gs1, vec![], "Code128", gs1),
+            (
+                ComponentKind::Code39,
+                "MAG-0001",
+                vec![],
+                "Code39",
+                "MAG-0001",
+            ),
+            // ZXing 总按 Full ASCII 读，$ / + % 当成换码字符，样本里不放
+            (
+                ComponentKind::Code39,
+                "MAG-1. 23",
+                vec![],
+                "Code39",
+                "MAG-1. 23",
+            ),
+            (
+                ComponentKind::Code39,
+                "CODE 39",
+                vec![],
+                "Code39",
+                "CODE 39",
+            ),
+            (
+                ComponentKind::Code39,
+                "MAG-0001",
+                vec![("checkDigit", on.clone())],
+                "Code39",
+                "MAG-0001%",
+            ),
+            (
+                ComponentKind::Ean13,
+                "690123456789",
+                vec![],
+                "EAN13",
+                "6901234567892",
+            ),
+            (
+                ComponentKind::Ean13,
+                "5901234123457",
+                vec![("showText", OwnedValue::Bool(false))],
+                "EAN13",
+                "5901234123457",
+            ),
+            // ZXing 把 UPC-A 读成前面补 0 的 13 位
+            (
+                ComponentKind::UpcA,
+                "03600029145",
+                vec![],
+                "UPCA",
+                "0036000291452",
+            ),
+            (
+                ComponentKind::Itf14,
+                "1540014128876",
+                vec![],
+                "ITF",
+                "15400141288763",
+            ),
+            (
+                ComponentKind::Itf14,
+                "15400141288763",
+                vec![("bearer", text("topBottom"))],
+                "ITF",
+                "15400141288763",
+            ),
+            (
+                ComponentKind::Itf14,
+                "15400141288763",
+                vec![("bearer", text("none"))],
+                "ITF",
+                "15400141288763",
+            ),
+            (
+                ComponentKind::DataMatrix,
+                "MAG-DM-0001",
+                vec![],
+                "DataMatrix",
+                "MAG-DM-0001",
+            ),
+            (
+                ComponentKind::DataMatrix,
+                "提单 MAEU123456789",
+                vec![],
+                "DataMatrix",
+                "提单 MAEU123456789",
+            ),
+            (
+                ComponentKind::DataMatrix,
+                "AB12",
+                vec![("shape", text("any"))],
+                "DataMatrix",
+                "AB12",
+            ),
+            (
+                ComponentKind::DataMatrix,
+                gs1,
+                vec![("gs1", on.clone())],
+                "DataMatrix",
+                gs1,
+            ),
+            (
+                ComponentKind::Pdf417,
+                "MAG-PDF417-0001",
+                vec![],
+                "PDF417",
+                "MAG-PDF417-0001",
+            ),
+            (
+                ComponentKind::Pdf417,
+                "提单号 MAEU123456789\n第二行",
+                vec![("pdf417Ec", text("5"))],
+                "PDF417",
+                "提单号 MAEU123456789\n第二行",
+            ),
+        ];
+        let _guard = crate::pdfium_lock::lock();
+        let lib = Library::init().expect("PDFium");
+        let mut lines = String::new();
+        for (index, (kind, content, extra, format, expected)) in samples.into_iter().enumerate() {
+            let spec = ComponentSpec {
+                kind,
+                extra: extra
+                    .into_iter()
+                    .map(|(key, value)| (key.to_owned(), value))
+                    .collect(),
+                ..text_spec(content, kind.default_size())
+            };
+            // 先在大页上量出条码多大，再放到四周留 20 pt 的页上
+            let mut measure = Session::create(&lib).unwrap();
+            measure.add_blank_page(2000.0, 2000.0).unwrap();
+            let (id, _) = measure.place_component(0, &spec, (0.0, 2000.0)).unwrap();
+            let bounds = summary_of(&mut measure, id).unwrap().bounds.unwrap();
+            let mut session = Session::create(&lib).unwrap();
+            let (width, height) = (bounds.width() + 40.0, bounds.height() + 40.0);
+            session.add_blank_page(width, height).unwrap();
+            session
+                .place_component(0, &spec, (20.0, height - 20.0))
+                .unwrap();
+            let bitmap = session
+                .page(0)
+                .unwrap()
+                .render(pdfium_sys::RenderOptions {
+                    scale: 3.0,
+                    ..Default::default()
+                })
+                .unwrap();
+            let mut ppm = format!("P6\n{} {}\n255\n", bitmap.width(), bitmap.height()).into_bytes();
+            for y in 0..bitmap.height() {
+                for x in 0..bitmap.width() {
+                    let [b, g, r, _] = bitmap.pixel(x, y);
+                    ppm.extend_from_slice(&[r, g, b]);
+                }
+            }
+            let file = format!("{}-{index}.ppm", kind.name());
+            std::fs::write(dir.join(&file), ppm).unwrap();
+            lines.push_str(
+                &serde_json::json!({ "file": file, "format": format, "text": expected })
+                    .to_string(),
+            );
+            lines.push('\n');
+        }
+        std::fs::write(dir.join("samples.jsonl"), lines).unwrap();
     }
 
     /// 文字的包围盒顶边在字形上，不在放置时的锚点上：改参数要按锚点重新生成，改几次都不能往下漂。

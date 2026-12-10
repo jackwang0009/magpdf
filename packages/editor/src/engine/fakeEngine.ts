@@ -52,6 +52,7 @@ import {
   resolveCheckbox,
 } from '../document/components';
 import type { ComponentValues } from '../document/components';
+import { isZintBarcode } from '../document/barcodes';
 import { arrangeZOrder } from '../document/zOrder';
 import { mmToPt } from '../geometry';
 import { FakeTransport } from './fakeTransport';
@@ -796,7 +797,8 @@ export class FakeEngine {
       comp.type === 'checkbox' ||
       FREIGHT_COMPONENTS.includes(comp.type) ||
       comp.type === 'amountwords' ||
-      comp.type === 'serial'
+      comp.type === 'serial' ||
+      isZintBarcode(comp.type)
     ) {
       kind = comp.type === 'date' ? 'text' : 'form';
       const { width, height } = mockComponentObject(String(id), comp.type, comp.params, {

@@ -1,0 +1,19 @@
+[package]
+name = "zint-sys"
+description = "Zint 条码库（third_party/zint，BSD-3）的 Rust 绑定：编成静态库，只用矢量输出，外加一层最小的安全封装"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+links = "zint"
+build = "build.rs"
+
+[dependencies]
+thiserror.workspace = true
+
+[build-dependencies]
+cc.workspace = true
+
+[lints]
+workspace = true

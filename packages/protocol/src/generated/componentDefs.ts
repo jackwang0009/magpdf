@@ -3,7 +3,19 @@
 
 export type ParamType = 'string' | 'text' | 'number' | 'length' | 'enum' | 'bool' | 'color' | 'date';
 
-export type NumberFormat = 'containerNo' | 'sealNo' | 'awbNo' | 'blNo' | 'amountWords' | 'serialFormat';
+export type NumberFormat =
+  | 'containerNo'
+  | 'sealNo'
+  | 'awbNo'
+  | 'blNo'
+  | 'amountWords'
+  | 'serialFormat'
+  | 'gs1'
+  | 'code39'
+  | 'ean13'
+  | 'upcA'
+  | 'itf14'
+  | 'dataMatrix';
 
 export type AdviceLevel = 'warning' | 'note';
 
@@ -47,6 +59,8 @@ export interface ParamDef {
   readonly visibleWhen?: VisibleWhen;
   readonly help?: string;
   readonly warning?: { readonly below: number; readonly message: string };
+  /** 条码的模块尺寸：按 `extra.printerDpi` 取整到打印机的整数个点。 */
+  readonly printerDots?: boolean;
 }
 
 export interface ComponentDef {
@@ -1134,6 +1148,591 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
         "default": "#000000"
       }
     ]
+  },
+  {
+    "kind": "gs1128",
+    "name": "GS1-128",
+    "note": "应用标识符写在圆括号里；SSCC、GTIN 的校验位要写对",
+    "params": [
+      {
+        "key": "content",
+        "label": "内容",
+        "type": "string",
+        "default": "(00)123456789012345675",
+        "required": true,
+        "maxChars": 100,
+        "template": true,
+        "format": "gs1",
+        "help": "一段或几段“(应用标识符)数据”，如 (00)123456789012345675"
+      },
+      {
+        "key": "size",
+        "label": "条高",
+        "type": "length",
+        "default": 90.70866141732284,
+        "unit": "mm",
+        "min": 8.503937007874017,
+        "max": 566.9291338582677,
+        "warning": {
+          "below": 90.70866141732284,
+          "message": "物流标签上的 GS1-128 条高建议不低于 32 mm"
+        }
+      },
+      {
+        "key": "extra.moduleWidth",
+        "label": "模块宽度",
+        "type": "length",
+        "default": 1.4173228346456694,
+        "unit": "mm",
+        "min": 0.2834645669291339,
+        "max": 5.669291338582678,
+        "warning": {
+          "below": 1.4031496062992128,
+          "message": "物流标签上的 GS1-128 模块宽度建议不小于 0.495 mm"
+        },
+        "printerDots": true
+      },
+      {
+        "key": "extra.printerDpi",
+        "label": "打印机分辨率",
+        "type": "enum",
+        "default": "203",
+        "options": [
+          {
+            "value": "203",
+            "label": "203 dpi"
+          },
+          {
+            "value": "300",
+            "label": "300 dpi"
+          },
+          {
+            "value": "600",
+            "label": "600 dpi"
+          },
+          {
+            "value": "none",
+            "label": "不取整"
+          }
+        ],
+        "help": "模块尺寸取整到打印机的整数个点，打出来每根条一样宽；不知道时选 203 dpi"
+      },
+      {
+        "key": "extra.showText",
+        "label": "显示可读文字",
+        "type": "bool",
+        "default": true
+      }
+    ]
+  },
+  {
+    "kind": "code39",
+    "name": "Code 39",
+    "params": [
+      {
+        "key": "content",
+        "label": "内容",
+        "type": "string",
+        "default": "MAG-0001",
+        "required": true,
+        "maxChars": 60,
+        "template": true,
+        "format": "code39",
+        "help": "$ / + % 后面接字母时，开了 Full ASCII 的扫描器会读成别的字符"
+      },
+      {
+        "key": "size",
+        "label": "条高",
+        "type": "length",
+        "default": 34.01574803149607,
+        "unit": "mm",
+        "min": 8.503937007874017,
+        "max": 566.9291338582677,
+        "warning": {
+          "below": 18.0,
+          "message": "条高低于 6.35 mm 时可能不易识读"
+        }
+      },
+      {
+        "key": "extra.moduleWidth",
+        "label": "模块宽度",
+        "type": "length",
+        "default": 1.062992125984252,
+        "unit": "mm",
+        "min": 0.2834645669291339,
+        "max": 5.669291338582678,
+        "warning": {
+          "below": 0.7086614173228347,
+          "message": "模块宽度小于 0.25 mm 时，打印后可能不易识读"
+        },
+        "printerDots": true
+      },
+      {
+        "key": "extra.checkDigit",
+        "label": "加校验位",
+        "type": "bool",
+        "default": false,
+        "help": "模 43 校验位，由扫描器核对"
+      },
+      {
+        "key": "extra.printerDpi",
+        "label": "打印机分辨率",
+        "type": "enum",
+        "default": "203",
+        "options": [
+          {
+            "value": "203",
+            "label": "203 dpi"
+          },
+          {
+            "value": "300",
+            "label": "300 dpi"
+          },
+          {
+            "value": "600",
+            "label": "600 dpi"
+          },
+          {
+            "value": "none",
+            "label": "不取整"
+          }
+        ],
+        "help": "模块尺寸取整到打印机的整数个点，打出来每根条一样宽；不知道时选 203 dpi"
+      },
+      {
+        "key": "extra.showText",
+        "label": "显示可读文字",
+        "type": "bool",
+        "default": true
+      }
+    ]
+  },
+  {
+    "kind": "ean13",
+    "name": "EAN-13",
+    "params": [
+      {
+        "key": "content",
+        "label": "内容",
+        "type": "string",
+        "default": "6901234567892",
+        "required": true,
+        "maxChars": 13,
+        "format": "ean13",
+        "help": "12 位或 13 位数字；少写最后一位校验位时自动补上"
+      },
+      {
+        "key": "size",
+        "label": "条高",
+        "type": "length",
+        "default": 64.7716535433071,
+        "unit": "mm",
+        "min": 8.503937007874017,
+        "max": 566.9291338582677,
+        "warning": {
+          "below": 51.8740157480315,
+          "message": "条高低于 18.3 mm，可能不符合 GS1 的规定"
+        }
+      },
+      {
+        "key": "extra.moduleWidth",
+        "label": "模块宽度",
+        "type": "length",
+        "default": 0.9354330708661419,
+        "unit": "mm",
+        "min": 0.2834645669291339,
+        "max": 5.669291338582678,
+        "warning": {
+          "below": 0.7483464566929136,
+          "message": "模块宽度小于 0.264 mm（标准尺寸的 80%），可能不符合 GS1 的规定"
+        },
+        "printerDots": true
+      },
+      {
+        "key": "extra.printerDpi",
+        "label": "打印机分辨率",
+        "type": "enum",
+        "default": "203",
+        "options": [
+          {
+            "value": "203",
+            "label": "203 dpi"
+          },
+          {
+            "value": "300",
+            "label": "300 dpi"
+          },
+          {
+            "value": "600",
+            "label": "600 dpi"
+          },
+          {
+            "value": "none",
+            "label": "不取整"
+          }
+        ],
+        "help": "模块尺寸取整到打印机的整数个点，打出来每根条一样宽；不知道时选 203 dpi"
+      },
+      {
+        "key": "extra.showText",
+        "label": "显示可读文字",
+        "type": "bool",
+        "default": true
+      }
+    ]
+  },
+  {
+    "kind": "upca",
+    "name": "UPC-A",
+    "params": [
+      {
+        "key": "content",
+        "label": "内容",
+        "type": "string",
+        "default": "036000291452",
+        "required": true,
+        "maxChars": 12,
+        "format": "upcA",
+        "help": "11 位或 12 位数字；少写最后一位校验位时自动补上"
+      },
+      {
+        "key": "size",
+        "label": "条高",
+        "type": "length",
+        "default": 64.7716535433071,
+        "unit": "mm",
+        "min": 8.503937007874017,
+        "max": 566.9291338582677,
+        "warning": {
+          "below": 51.8740157480315,
+          "message": "条高低于 18.3 mm，可能不符合 GS1 的规定"
+        }
+      },
+      {
+        "key": "extra.moduleWidth",
+        "label": "模块宽度",
+        "type": "length",
+        "default": 0.9354330708661419,
+        "unit": "mm",
+        "min": 0.2834645669291339,
+        "max": 5.669291338582678,
+        "warning": {
+          "below": 0.7483464566929136,
+          "message": "模块宽度小于 0.264 mm（标准尺寸的 80%），可能不符合 GS1 的规定"
+        },
+        "printerDots": true
+      },
+      {
+        "key": "extra.printerDpi",
+        "label": "打印机分辨率",
+        "type": "enum",
+        "default": "203",
+        "options": [
+          {
+            "value": "203",
+            "label": "203 dpi"
+          },
+          {
+            "value": "300",
+            "label": "300 dpi"
+          },
+          {
+            "value": "600",
+            "label": "600 dpi"
+          },
+          {
+            "value": "none",
+            "label": "不取整"
+          }
+        ],
+        "help": "模块尺寸取整到打印机的整数个点，打出来每根条一样宽；不知道时选 203 dpi"
+      },
+      {
+        "key": "extra.showText",
+        "label": "显示可读文字",
+        "type": "bool",
+        "default": true
+      }
+    ]
+  },
+  {
+    "kind": "itf14",
+    "name": "ITF-14",
+    "params": [
+      {
+        "key": "content",
+        "label": "内容",
+        "type": "string",
+        "default": "15400141288763",
+        "required": true,
+        "maxChars": 14,
+        "format": "itf14",
+        "help": "13 位或 14 位数字；少写最后一位校验位时自动补上"
+      },
+      {
+        "key": "size",
+        "label": "条高",
+        "type": "length",
+        "default": 90.70866141732284,
+        "unit": "mm",
+        "min": 8.503937007874017,
+        "max": 566.9291338582677,
+        "warning": {
+          "below": 90.70866141732284,
+          "message": "ITF-14 条高建议不低于 32 mm"
+        }
+      },
+      {
+        "key": "extra.moduleWidth",
+        "label": "模块宽度",
+        "type": "length",
+        "default": 1.4173228346456694,
+        "unit": "mm",
+        "min": 0.2834645669291339,
+        "max": 5.669291338582678,
+        "warning": {
+          "below": 1.4031496062992128,
+          "message": "ITF-14 模块宽度建议不小于 0.495 mm"
+        },
+        "printerDots": true
+      },
+      {
+        "key": "extra.bearer",
+        "label": "保护框",
+        "type": "enum",
+        "default": "frame",
+        "options": [
+          {
+            "value": "frame",
+            "label": "四周"
+          },
+          {
+            "value": "topBottom",
+            "label": "上下"
+          },
+          {
+            "value": "none",
+            "label": "不要"
+          }
+        ],
+        "help": "保护框防止斜着扫时只读到一部分"
+      },
+      {
+        "key": "extra.printerDpi",
+        "label": "打印机分辨率",
+        "type": "enum",
+        "default": "203",
+        "options": [
+          {
+            "value": "203",
+            "label": "203 dpi"
+          },
+          {
+            "value": "300",
+            "label": "300 dpi"
+          },
+          {
+            "value": "600",
+            "label": "600 dpi"
+          },
+          {
+            "value": "none",
+            "label": "不取整"
+          }
+        ],
+        "help": "模块尺寸取整到打印机的整数个点，打出来每根条一样宽；不知道时选 203 dpi"
+      },
+      {
+        "key": "extra.showText",
+        "label": "显示可读文字",
+        "type": "bool",
+        "default": true
+      }
+    ]
+  },
+  {
+    "kind": "datamatrix",
+    "name": "Data Matrix",
+    "params": [
+      {
+        "key": "content",
+        "label": "内容",
+        "type": "text",
+        "default": "MAG-DM-0001",
+        "required": true,
+        "maxBytes": 1555,
+        "controls": "anyButNul",
+        "template": true,
+        "format": "dataMatrix"
+      },
+      {
+        "key": "size",
+        "label": "模块尺寸",
+        "type": "length",
+        "default": 1.4173228346456694,
+        "unit": "mm",
+        "min": 0.2834645669291339,
+        "max": 28.34645669291339,
+        "warning": {
+          "below": 0.8503937007874016,
+          "message": "模块小于 0.3 mm 时，打印后可能不易识读"
+        },
+        "printerDots": true
+      },
+      {
+        "key": "extra.shape",
+        "label": "形状",
+        "type": "enum",
+        "default": "square",
+        "options": [
+          {
+            "value": "square",
+            "label": "正方形"
+          },
+          {
+            "value": "any",
+            "label": "可以是长方形"
+          }
+        ],
+        "help": "可以是长方形时，内容少的会用更扁的长方形"
+      },
+      {
+        "key": "extra.gs1",
+        "label": "GS1 模式",
+        "type": "bool",
+        "default": false,
+        "help": "内容按 GS1 应用标识符编码，写成 (01)…(17)… 的样子"
+      },
+      {
+        "key": "extra.printerDpi",
+        "label": "打印机分辨率",
+        "type": "enum",
+        "default": "203",
+        "options": [
+          {
+            "value": "203",
+            "label": "203 dpi"
+          },
+          {
+            "value": "300",
+            "label": "300 dpi"
+          },
+          {
+            "value": "600",
+            "label": "600 dpi"
+          },
+          {
+            "value": "none",
+            "label": "不取整"
+          }
+        ],
+        "help": "模块尺寸取整到打印机的整数个点，打出来每根条一样宽；不知道时选 203 dpi"
+      }
+    ]
+  },
+  {
+    "kind": "pdf417",
+    "name": "PDF417",
+    "params": [
+      {
+        "key": "content",
+        "label": "内容",
+        "type": "text",
+        "default": "MAG-PDF417-0001",
+        "required": true,
+        "maxBytes": 1850,
+        "controls": "anyButNul",
+        "template": true
+      },
+      {
+        "key": "size",
+        "label": "模块宽度",
+        "type": "length",
+        "default": 0.9354330708661419,
+        "unit": "mm",
+        "min": 0.2834645669291339,
+        "max": 14.173228346456694,
+        "warning": {
+          "below": 0.7086614173228347,
+          "message": "模块宽度小于 0.25 mm 时，打印后可能不易识读"
+        },
+        "printerDots": true
+      },
+      {
+        "key": "extra.pdf417Ec",
+        "label": "纠错级别",
+        "type": "enum",
+        "default": "auto",
+        "options": [
+          {
+            "value": "auto",
+            "label": "自动"
+          },
+          {
+            "value": "0",
+            "label": "0"
+          },
+          {
+            "value": "1",
+            "label": "1"
+          },
+          {
+            "value": "2",
+            "label": "2"
+          },
+          {
+            "value": "3",
+            "label": "3"
+          },
+          {
+            "value": "4",
+            "label": "4"
+          },
+          {
+            "value": "5",
+            "label": "5"
+          },
+          {
+            "value": "6",
+            "label": "6"
+          },
+          {
+            "value": "7",
+            "label": "7"
+          },
+          {
+            "value": "8",
+            "label": "8"
+          }
+        ],
+        "help": "级别越高越耐污损，条码也越大；自动时按内容多少选"
+      },
+      {
+        "key": "extra.printerDpi",
+        "label": "打印机分辨率",
+        "type": "enum",
+        "default": "203",
+        "options": [
+          {
+            "value": "203",
+            "label": "203 dpi"
+          },
+          {
+            "value": "300",
+            "label": "300 dpi"
+          },
+          {
+            "value": "600",
+            "label": "600 dpi"
+          },
+          {
+            "value": "none",
+            "label": "不取整"
+          }
+        ],
+        "help": "模块尺寸取整到打印机的整数个点，打出来每根条一样宽；不知道时选 203 dpi"
+      }
+    ]
   }
 ];
 
@@ -1418,12 +2017,16 @@ export const PARAM_MESSAGES = {
   "carrier": "承运人：{name}",
   "checkDigit": "校验位应为 {digit}，正确的{label}是 {number}",
   "choice": "{label}只能是 {options}",
+  "code39": "{label}只能写数字、大写字母和 - . 空格 $ / + %",
   "color": "{label}要写成 #RRGGBB 的形式",
   "containerNo": "{label}要是 3 位箱主代码、1 位类别识别码（U、J 或 Z）加 7 位数字，如 CSQU3054383",
   "controlChars": "{label}含有无法显示的控制字符",
   "date": "请选择有效的{label}",
+  "ean13": "{label}要是 12 位或 13 位数字",
   "greater": "{label}要大于 {min}{unit}",
+  "gs1": "{label}要写成括号里的应用标识符加数据，如 (00)123456789012345675",
   "integer": "{label}要是整数",
+  "itf14": "{label}要是 13 位或 14 位数字",
   "maxBytes": "{label}太长了，最多 {n} 个字节",
   "maxChars": "{label}最多 {n} 个字",
   "maxOf": "{label}不能超过{other}的 {percent}%",
@@ -1432,6 +2035,7 @@ export const PARAM_MESSAGES = {
   "nul": "{label}不能包含空字符（NUL）",
   "number": "{label}要是数字",
   "placeholder": "{label}里的 {text} 不是占位符：只能用 {n}、{N}，花括号本身写成 {{、}}",
+  "printerDots": "按 {dpi} dpi 的打印机取整，{label}实际是 {value}（{dots} 个点）",
   "quantity": "数量要是正整数，如 20 或 1,200",
   "range": "{label}要在 {min}–{max}{unit} 之间",
   "remainderTen": "这个序号的校验余数是 10，校验位按 0 算；ISO 6346 建议不用这样的序号",
@@ -1441,5 +2045,6 @@ export const PARAM_MESSAGES = {
   "singularUnit": "数量是 1，自定义单位请写成单数",
   "tooLarge": "整数部分最多 12 位（999,999,999,999）",
   "unknown": "{component}没有“{key}”这个参数",
-  "unknownAirline": "航司代码 {code} 不在内置列表里，请核对"
+  "unknownAirline": "航司代码 {code} 不在内置列表里，请核对",
+  "upcA": "{label}要是 11 位或 12 位数字"
 } as const;

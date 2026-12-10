@@ -19,7 +19,10 @@ type Category = keyof typeof t.components.categories;
 const CATEGORIES: readonly { id: Category; items: readonly ComponentId[] }[] = [
   { id: 'recent', items: ['code128', 'text', 'date', 'seal'] },
   { id: 'basic', items: ['text', 'date', 'serial', 'checkbox', 'image'] },
-  { id: 'barcode', items: ['code128', 'qr', 'gs1', 'ean', 'itf', 'dm'] },
+  {
+    id: 'barcode',
+    items: ['code128', 'qr', 'gs1128', 'code39', 'ean13', 'upca', 'itf14', 'datamatrix', 'pdf417'],
+  },
   { id: 'stamp', items: ['seal', 'signature', 'textstamp'] },
   { id: 'freight', items: ['container', 'blno', 'awb', 'amountwords'] },
   { id: 'marks', items: ['seal', 'signature'] },

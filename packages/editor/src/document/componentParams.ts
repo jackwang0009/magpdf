@@ -14,6 +14,7 @@ import type {
 import { mmToPt, ptToMm } from '../geometry';
 import { format } from '../i18n';
 import { currencyHasCents, parseFigure } from './amountWords';
+import { checkGtin, isCode39, isGs1, parseDpi, printerModule } from './barcodes';
 import { isDateValue, localDateValue } from './dates';
 import {
   airline,
@@ -27,7 +28,7 @@ import {
   parseBl,
   parseContainerNo,
 } from './freight';
-import { checkTemplate, usesSerial } from './template';
+import { checkTemplate, fillTemplate, usesSerial } from './template';
 
 export type ParamValue = string | number | boolean;
 
@@ -184,7 +185,9 @@ export function checkParams(
           if (mistake) return problem(PARAM_MESSAGES.brace);
         }
         if (param.format && text.trim() !== '') {
-          const template =
+          // 可以写占位符的，条码的格式按 n = 1、N = 1 填好再查（批量生成时每张另外查）
+          const subject = (param.template && fillTemplate(text, '1', '1')) || text;
+          const found =
             param.format === 'amountWords'
               ? amountFigureProblem(
                   text,
@@ -195,10 +198,9 @@ export function checkParams(
                 ? usesSerial(text)
                   ? null
                   : PARAM_MESSAGES.needN
-                : formatValid(param.format, text)
-                  ? null
-                  : PARAM_MESSAGES[param.format];
-          if (template) return problem(template);
+                : formatProblem(param.format, subject, def, get);
+          if (typeof found === 'string') return problem(found);
+          if (found) return problem(found.template, found.args);
         }
         break;
       }
@@ -272,19 +274,48 @@ function amountFigureProblem(text: string, mode: string, currency: string): stri
   return null;
 }
 
-function formatValid(
+const GTIN_LENGTHS = { ean13: 13, upcA: 12, itf14: 14 } as const;
+
+/** 编号、条码内容的格式哪里不对，对时是 null。 */
+function formatProblem(
   kind: Exclude<NumberFormat, 'amountWords' | 'serialFormat'>,
   text: string,
-): boolean {
+  def: ComponentDef,
+  get: (key: string) => ParamValue | undefined,
+): string | { template: string; args: Record<string, string> } | null {
   switch (kind) {
     case 'containerNo':
-      return parseContainerNo(text) !== null;
+      return parseContainerNo(text) ? null : PARAM_MESSAGES.containerNo;
     case 'sealNo':
-      return isSeal(text);
+      return isSeal(text) ? null : PARAM_MESSAGES.sealNo;
     case 'awbNo':
-      return parseAwbNo(text) !== null;
+      return parseAwbNo(text) ? null : PARAM_MESSAGES.awbNo;
     case 'blNo':
-      return parseBl(text) !== null;
+      return parseBl(text) ? null : PARAM_MESSAGES.blNo;
+    case 'gs1':
+      return isGs1(text) ? null : PARAM_MESSAGES.gs1;
+    case 'code39':
+      return isCode39(text) ? null : PARAM_MESSAGES.code39;
+    case 'ean13':
+    case 'upcA':
+    case 'itf14': {
+      const found = checkGtin(text, GTIN_LENGTHS[kind]);
+      if (found?.kind === 'checkDigit') {
+        return {
+          template: PARAM_MESSAGES.checkDigit,
+          args: { digit: String(found.expected), number: found.corrected },
+        };
+      }
+      return found ? PARAM_MESSAGES[kind] : null;
+    }
+    case 'dataMatrix': {
+      const value = get('extra.gs1');
+      const gs1 =
+        typeof value === 'boolean'
+          ? value
+          : def.params.find((param) => param.key === 'extra.gs1')?.default === true;
+      return !gs1 || isGs1(text) ? null : PARAM_MESSAGES.gs1;
+    }
   }
 }
 
@@ -311,6 +342,28 @@ export function paramAdvice(
             : undefined;
       if (number !== undefined && Math.fround(number) < Math.fround(param.warning.below)) {
         add('note', param.warning.message);
+      }
+    }
+    if (param.printerDots) {
+      const number =
+        typeof value === 'number'
+          ? value
+          : value === undefined && typeof param.default === 'number'
+            ? param.default
+            : undefined;
+      const dpi = parseDpi(textSetting(def, 'extra.printerDpi', get));
+      if (number !== undefined && dpi !== null) {
+        const points = unitPoints(param);
+        const snapped = printerModule(number, dpi);
+        const shown = formatParamNumber(snapped / points);
+        // 显示出来一样就不提示
+        if (shown !== formatParamNumber(number / points)) {
+          add('note', PARAM_MESSAGES.printerDots, {
+            dpi: String(dpi),
+            value: `${shown} ${param.unit ?? 'pt'}`,
+            dots: formatParamNumber(Math.round((snapped * dpi) / 72)),
+          });
+        }
       }
     }
     if (!param.format) continue;
@@ -368,6 +421,12 @@ export function paramAdvice(
       }
       case 'sealNo':
       case 'serialFormat':
+      case 'gs1':
+      case 'code39':
+      case 'ean13':
+      case 'upcA':
+      case 'itf14':
+      case 'dataMatrix':
         break;
     }
   }

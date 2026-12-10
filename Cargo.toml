@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
   "engine/pdfium-sys",
+  "engine/zint-sys",
   "engine/magpdf-engine",
   "engine/magpdf-text",
   "engine/magpdf-components",
@@ -24,6 +25,7 @@ repository = "https://github.com/jackwang0009/mgpdf"
 [workspace.dependencies]
 # 工作区内部
 pdfium-sys = { path = "engine/pdfium-sys" }
+zint-sys = { path = "engine/zint-sys" }
 magpdf-engine = { path = "engine/magpdf-engine" }
 magpdf-text = { path = "engine/magpdf-text" }
 magpdf-components = { path = "engine/magpdf-components" }
@@ -47,6 +49,8 @@ flate2 = "1"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "tracing", "api-31"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 sha2 = "0.10"
+# 编译 Zint 条码库（third_party/zint，C 代码）
+cc = "1"
 # 桌面原型的组件：QR 码编码（含 UTF-8 ECI）、日期组件取系统当天并校验、格式化日期
 qrcodegen = "=1.8.0"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

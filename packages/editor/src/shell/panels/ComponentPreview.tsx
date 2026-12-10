@@ -107,7 +107,7 @@ const previews = {
     </BarcodeCard>
   ),
   qr: <MatrixCode rows={QR_MODULES} size={1.7} />,
-  gs1: (
+  gs1128: (
     <BarcodeCard>
       <path d="M8.5 5h.7v12.5h-.7z M9.9 5h1.2v12.5h-1.2z M12.7 5h1.8v12.5h-1.8z M15.2 5h1.2v12.5h-1.2z M17.5 5h1.2v12.5h-1.2z M20.3 5h.7v12.5h-.7z M22.1 5h1.2v12.5h-1.2z M24.4 5h1.2v12.5h-1.2z M26.3 5h.7v12.5h-.7z M28.1 5h1.8v12.5h-1.8z" />
       <text x="20" y="23.2" fontSize="5" fontWeight="700">
@@ -115,7 +115,15 @@ const previews = {
       </text>
     </BarcodeCard>
   ),
-  ean: (
+  code39: (
+    <BarcodeCard>
+      <path d="M8 5h.8v12.5h-.8z M10.4 5h2.4v12.5h-2.4z M14.4 5h.8v12.5h-.8z M17.6 5h.8v12.5h-.8z M20 5h2.4v12.5h-2.4z M24 5h.8v12.5h-.8z M26.4 5h2.4v12.5h-2.4z M30.4 5h.8v12.5h-.8z" />
+      <text x="20" y="23.2" fontSize="5" fontWeight="700">
+        *39*
+      </text>
+    </BarcodeCard>
+  ),
+  ean13: (
     <BarcodeCard>
       <path d="M10.4 5h.7v14.5h-.7z M11.8 5h.7v14.5h-.7z M13.2 5h1.2v14.5h-1.2z M15.5 5h1.2v14.5h-1.2z M17.4 5h.7v14.5h-.7z M18.8 5h1.2v14.5h-1.2z M20.7 5h1.2v14.5h-1.2z M23.5 5h1.8v14.5h-1.8z M26.4 5h1.8v14.5h-1.8z" />
       <path
@@ -125,7 +133,17 @@ const previews = {
       />
     </BarcodeCard>
   ),
-  itf: (
+  upca: (
+    <BarcodeCard>
+      <path d="M11.8 5h1.2v14.5h-1.2z M13.9 5h.7v14.5h-.7z M15.5 5h1.8v14.5h-1.8z M17.9 5h.7v14.5h-.7z M21.4 5h1.2v14.5h-1.2z M23.3 5h.7v14.5h-.7z M24.8 5h1.8v14.5h-1.8z M27.2 5h.7v14.5h-.7z" />
+      <path
+        d="M7.6 5v17.5M9.2 5v17.5M10.6 5v17.5M19.2 5v17.5M20.8 5v17.5M29.4 5v17.5M30.8 5v17.5M32.4 5v17.5"
+        stroke="var(--mg-input)"
+        strokeWidth=".8"
+      />
+    </BarcodeCard>
+  ),
+  itf14: (
     <BarcodeCard>
       <rect
         x="8"
@@ -139,7 +157,13 @@ const previews = {
       <path d="M10 7.6h1.8v12.8h-1.8z M12.9 7.6h1.2v12.8h-1.2z M15.2 7.6h1.8v12.8h-1.8z M18.1 7.6h1.8v12.8h-1.8z M21 7.6h.7v12.8h-.7z M23.3 7.6h1.8v12.8h-1.8z M25.8 7.6h1.2v12.8h-1.2z M28.6 7.6h1.2v12.8h-1.2z" />
     </BarcodeCard>
   ),
-  dm: <MatrixCode rows={DATA_MATRIX_MODULES} size={1.8} />,
+  datamatrix: <MatrixCode rows={DATA_MATRIX_MODULES} size={1.8} />,
+  pdf417: (
+    <BarcodeCard>
+      <path d="M7.5 6h2v16h-2z M10.5 6h.7v16h-.7z M29.5 6h.7v16h-.7z M31.2 6h1.3v16h-1.3z" />
+      <path d="M12.5 6h3v3h-3z M17 6h5v3h-5z M23.5 6h4.5v3h-4.5z M12.5 10.5h6v3h-6z M20 10.5h2v3h-2z M23.5 10.5h4.5v3h-4.5z M12.5 15h2.5v3h-2.5z M16.5 15h6.5v3h-6.5z M24.5 15h3.5v3h-3.5z M12.5 19.5h4v2.5h-4z M18 19.5h3v2.5h-3z M22.5 19.5h5.5v2.5h-5.5z" />
+    </BarcodeCard>
+  ),
   seal: (
     <g color="var(--mg-danger)">
       <circle cx="20" cy="14" r="11" stroke="currentColor" strokeWidth="1.6" fill="none" />

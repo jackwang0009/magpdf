@@ -2,6 +2,8 @@ import type { CheckboxParams } from '@magpdf/protocol';
 import { mmToPt } from '../geometry';
 import type { Point } from '../geometry';
 import { t } from '../i18n';
+import { isZintBarcode, parseDpi, printerModule } from './barcodes';
+import type { ZintBarcode } from './barcodes';
 import { code128Bars } from './code128';
 import {
   checkParams,
@@ -32,7 +34,8 @@ export type PlaceableComponent =
   | 'blno'
   | 'awb'
   | 'amountwords'
-  | 'serial';
+  | 'serial'
+  | ZintBarcode;
 
 export const PLACEABLE_COMPONENTS: readonly PlaceableComponent[] = [
   'text',
@@ -46,6 +49,13 @@ export const PLACEABLE_COMPONENTS: readonly PlaceableComponent[] = [
   'awb',
   'amountwords',
   'serial',
+  'gs1128',
+  'code39',
+  'ean13',
+  'upca',
+  'itf14',
+  'datamatrix',
+  'pdf417',
 ];
 
 /** 货代编号组件：一到三行文字，下面可以带条码（引擎生成矢量 Form）。 */
@@ -148,6 +158,13 @@ export const COMPONENT_DEFAULTS: Readonly<
   awb: definedDefaults('awb'),
   amountwords: definedDefaults('amountwords'),
   serial: definedDefaults('serial'),
+  gs1128: definedDefaults('gs1128'),
+  code39: definedDefaults('code39'),
+  ean13: definedDefaults('ean13'),
+  upca: definedDefaults('upca'),
+  itf14: definedDefaults('itf14'),
+  datamatrix: definedDefaults('datamatrix'),
+  pdf417: definedDefaults('pdf417'),
 };
 
 export function componentDefaults(kind: PlaceableComponent): ComponentValues {
@@ -191,6 +208,38 @@ export function serialText(values: ComponentValues): string {
     Math.max(0, Math.trunc(Number(extraValue('serial', values, key))));
   const n = String(number('preview')).padStart(number('pad'), '0');
   return fillTemplate(values.content, n, String(number('total'))) ?? values.content;
+}
+
+/**
+ * 交给 Zint 的条码在模拟文档里占多大（pt）：按码制粗算模块数，模块尺寸和引擎一样按打印机分辨率取整。
+ * 只是占位，真实大小以引擎生成的为准。
+ */
+function zintMockSize(
+  kind: ZintBarcode,
+  values: ComponentValues,
+): { width: number; height: number } {
+  const dpi = parseDpi(String(extraValue(kind, values, 'printerDpi')));
+  const bytes = new TextEncoder().encode(values.content).length;
+  if (kind === 'datamatrix' || kind === 'pdf417') {
+    const module = printerModule(values.size, dpi);
+    if (kind === 'datamatrix') {
+      const side = Math.max(10, Math.ceil(Math.sqrt(bytes) * 2.2)) + 2;
+      return { width: side * module, height: side * module };
+    }
+    return { width: 120 * module, height: (Math.max(3, Math.ceil(bytes / 8)) * 3 + 4) * module };
+  }
+  const module = printerModule(Number(extraValue(kind, values, 'moduleWidth')), dpi);
+  const characters = values.content.length;
+  const modules =
+    kind === 'ean13' || kind === 'upca'
+      ? 113
+      : kind === 'itf14'
+        ? 165
+        : kind === 'code39'
+          ? (characters + 2 + (extraValue(kind, values, 'checkDigit') === true ? 1 : 0)) * 16 + 19
+          : 11 * (Math.ceil(characters / 2) + 4) + 22;
+  const text = extraValue(kind, values, 'showText') === true ? 10 * module : 0;
+  return { width: modules * module, height: values.size + text };
 }
 
 /** 货代编号组件上写的几行文字，和引擎生成的一样（编号规整成大写、去掉多余的空格）。 */
@@ -278,6 +327,15 @@ export function mockComponentObject(
         barHeight: values.size,
         showText: false,
       },
+    };
+  }
+  if (isZintBarcode(kind)) {
+    // 浏览器的模拟文档只画占位，桌面版由引擎（Zint）生成
+    const { width, height } = zintMockSize(kind, values);
+    return {
+      ...base,
+      bbox: { x: at.x, y: at.y, width, height },
+      appearance: { kind: 'image', color: '#eeeeee', label: componentName(kind) },
     };
   }
   if (kind === 'qr') {

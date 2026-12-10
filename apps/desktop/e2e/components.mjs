@@ -9,7 +9,8 @@
  *   → 方向键微移条码 → 把“文本”拖到页面上，内容改成中文（嵌系统字体的子集）→ 点了组件又按 Esc：不放了
  *   → 放一个箱号，改成校验位不对的：照样生成，输入框标红、给出正确的箱号
  *   → 放一个大写数量与金额：引擎写出 SAY TOTAL TWENTY (20) CARTONS ONLY.
- *   → 撤销八步，对象回到原样。
+ *   → 放一个 EAN-13（Zint 生成）：模块宽度按 203 dpi 取整，校验位写错了提示正确的编号，不发命令
+ *   → 撤销九步，对象回到原样。
  *
  * 先构建发布版（步骤见 smoke.mjs 开头），再运行：
  *   node apps/desktop/e2e/components.mjs
@@ -279,16 +280,62 @@ try {
   await parkMouse(page);
   await page.screenshot({ path: join(shots, 'components-amount-words.png') });
 
-  // 8. 撤销八步：置入大写数量与金额、改箱号、置入箱号、文本改成中文、拖进文本、微移、改内容、置入条码
-  //（点画布让输入框交出焦点再按 Ctrl+Z）
+  // 8. EAN-13：Zint 生成，0.33 mm 的模块按 203 dpi 取整成 3 个点，连静区 113 个模块；
+  // 校验位写错了提示正确的编号，不发命令
+  // 页面是 106×155 mm 的标签，条码约 42×26 mm，放在右上的收发货人一栏里
+  const eanAt = await onPage(page, 175, 150);
+  const eanArea = { x: eanAt.x, y: eanAt.y, width: 110 * eanAt.scale, height: 60 * eanAt.scale };
+  const eanDarkBefore = await darkShare(page, eanArea);
+  await page.locator('.mg-comp-item:not([disabled])', { hasText: 'EAN-13' }).first().click();
+  assert.equal(await placing(page), 'ean13');
+  await page.mouse.click(eanAt.x, eanAt.y);
+  await editSettled(page, 9, '置入 EAN-13');
+  const ean = await waitFor(
+    '新放的 EAN-13 被选中',
+    async () => {
+      const found = await selectedComponent(page);
+      return found?.component.kind === 'ean13' ? found : null;
+    },
+    5_000,
+  );
+  assert.equal(ean.component.values.content, '6901234567892');
+  assert.ok(
+    Math.abs(ean.bbox.width - (113 * 3 * 72) / 203) < 1,
+    `EAN-13 连静区 113 个模块，每个 3 个点：${JSON.stringify(ean.bbox)}`,
+  );
+  await page
+    .locator('.mg-props-hint', {
+      hasText: '按 203 dpi 的打印机取整，模块宽度实际是 0.3754 mm（3 个点）',
+    })
+    .waitFor({ timeout: 5_000 });
+  await parkMouse(page);
+  await tilesSettled(page, 1);
+  const eanDarkAfter = await darkShare(page, eanArea);
+  assert.ok(
+    eanDarkAfter - eanDarkBefore > 0.15,
+    `EAN-13 画出来了：深色像素 ${eanDarkBefore} → ${eanDarkAfter}`,
+  );
+  await page.screenshot({ path: join(shots, 'components-ean13.png') });
+  const eanContent = page.locator('#mg-comp-content');
+  await eanContent.fill('6901234567890');
+  await eanContent.press('Enter');
+  const eanAlert = page.locator('.mg-panel [role="alert"]');
+  await eanAlert.waitFor({ timeout: 2_000 });
+  assert.match(await eanAlert.textContent(), /校验位应为 2，正确的内容是 6901234567892/);
+  await sleep(300);
+  assert.equal((await documentState(page)).version, 9, '校验位不对的 EAN-13 不发给引擎');
+  await eanContent.press('Escape');
+
+  // 9. 撤销九步：置入 EAN-13、置入大写数量与金额、改箱号、置入箱号、文本改成中文、拖进文本、微移、改内容、
+  // 置入条码（点画布让输入框交出焦点再按 Ctrl+Z）
   const corner = await page.evaluate(() => {
     const rect = window.__magpdf.controller().container.getBoundingClientRect();
     return { x: rect.left + 6, y: rect.top + 6 };
   });
   await page.mouse.click(corner.x, corner.y);
-  for (let version = 9; version <= 16; version++) {
+  for (let version = 10; version <= 18; version++) {
     await page.keyboard.press('Control+z');
-    await editSettled(page, version, `第 ${version - 8} 次撤销`);
+    await editSettled(page, version, `第 ${version - 9} 次撤销`);
   }
   const after = await documentState(page);
   assert.equal(after.objects, before.objects, '撤销之后对象数回到原样');
