@@ -48,9 +48,10 @@ export function createEngineHost(): EngineSession | null {
       invoke<EditResult | null>('insert_pages_dialog', { docId, baseVersion, at }),
     extractPages: (docId, pageIds) =>
       invoke<PageExtractResult | null>('extract_pages_dialog', { docId, pageIds }),
-    // 批量生成在任务进程里跑，进度和结果走 job.* 事件（主进程转发）
+    // 批量生成、按网格拆分在任务进程里跑，进度和结果走 job.* 事件（主进程转发）
     startBatch: (docId, total, start, step) =>
       invoke<number>('batch_serial', { docId, total, start, step }),
+    startSplit: (params) => invoke<number>('split_grid', { params }),
     cancelJob: (jobId) => invoke('cancel_job', { jobId }),
     // 用户点了窗口的关闭按钮：主进程先不关，等外壳问过要不要保存。先回一声“收到了”，不然主进程过几秒就直接关
     exitRequests: (listener) => {

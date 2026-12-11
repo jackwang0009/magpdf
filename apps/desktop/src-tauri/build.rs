@@ -20,6 +20,7 @@ fn main() {
             "store_template",
             "create_document",
             "batch_serial",
+            "split_grid",
             "cancel_job",
             "acknowledge_close_request",
             "confirm_exit",

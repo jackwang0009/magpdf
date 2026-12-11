@@ -39,6 +39,7 @@ export const METHOD = {
   FIDELITY_CHECK: 'fidelity.check',
   BATCH_CHECK: 'batch.check',
   BATCH_PREPARE: 'batch.prepare',
+  SPLIT_DETECT: 'split.detect',
   OCR_PAGE: 'ocr.page',
   OCR_APPLY_LAYER: 'ocr.applyLayer',
   OCR_PAGE_KINDS: 'ocr.pageKinds',

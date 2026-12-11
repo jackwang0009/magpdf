@@ -25,6 +25,7 @@ use magpdf_engine::image_component::{ImageAsset, ImageKind};
 use magpdf_engine::ocr_layer::OcrLayer;
 use magpdf_engine::save::{SaveError, write_replacing};
 use magpdf_engine::scan_page::PageKind;
+use magpdf_engine::split::{self, Detected};
 use magpdf_ipc::messages::{
     CheckboxParams, ComponentParamValue, ComponentParams, DocInfo, SaveMode, TemplatePreview,
 };
@@ -451,6 +452,12 @@ pub enum Job {
         batch: SerialBatch,
         reply: Reply<u32>,
     },
+    /// 按页面上的空白带推断拆分的网格（`split.detect`）。
+    SplitDetect {
+        doc_id: u32,
+        page_id: u32,
+        reply: Reply<Option<Detected>>,
+    },
     /// 把这几页另存成新文件，回写出的字节数。
     ExtractPages {
         doc_id: u32,
@@ -855,6 +862,20 @@ impl EngineHandle {
         .await
     }
 
+    /// 按这一页上的空白带推断拆分的网格（见 [`split::detect`]），没认出来是 `None`。
+    pub async fn split_detect(
+        &self,
+        doc_id: u32,
+        page_id: u32,
+    ) -> std::result::Result<Option<Detected>, EngineError> {
+        self.ask(|reply| Job::SplitDetect {
+            doc_id,
+            page_id,
+            reply,
+        })
+        .await
+    }
+
     pub async fn create_blank(
         &self,
         path: String,
@@ -1184,6 +1205,19 @@ impl PdfiumState {
                 reply,
             } => {
                 let _ = reply.send(self.batch_prepare(doc_id, &path, batch));
+            }
+            Job::SplitDetect {
+                doc_id,
+                page_id,
+                reply,
+            } => {
+                let _ = reply.send(self.page_of(doc_id, page_id).and_then(|(d, index)| {
+                    let page = d
+                        .session
+                        .page(index)
+                        .map_err(|error| EngineError::Render(error.to_string()))?;
+                    split::detect(&page).map_err(|error| EngineError::Render(error.to_string()))
+                }));
             }
             Job::Style { doc_id, id, reply } => {
                 let _ = reply.send(self.find_mut(doc_id).and_then(|d| Ok(d.session.style(id)?)));

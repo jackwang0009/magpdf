@@ -1,5 +1,5 @@
 import { createContext, useContext } from 'react';
-import type { BatchCheckResult } from '@magpdf/protocol';
+import type { BatchCheckResult, JobKind, SplitGuess, SplitMargins } from '@magpdf/protocol';
 import type { TileProvider } from '../canvas/tileProvider';
 import type { DocumentEditor } from '../document/documentEditor';
 import type { OcrLanguage } from '../document/ocr';
@@ -110,6 +110,10 @@ export interface EditorHost {
   readonly templates?: TemplateHost;
   /** 按序号批量生成（方案 11.7）。宿主没有这一项时菜单里没有“批量生成…”。 */
   readonly batch?: BatchHost;
+  /** 按网格拆分页面（方案 11.7）。宿主没有这一项时页面菜单里没有“按网格拆分…”。 */
+  readonly split?: SplitHost;
+  /** 取消正在进行的任务（批量生成、拆分，store 的 `runningJob`）。随后任务按取消结束。 */
+  cancelJob?(jobId: number): void;
 }
 
 /** 总数、起始值、步长（《组件参数定义》4.5）。 */
@@ -119,9 +123,10 @@ export interface BatchParams {
   readonly step: number;
 }
 
-/** 正在进行的批量生成（状态栏上显示进度）。 */
-export interface BatchJob {
+/** 正在进行的任务：批量生成或者拆分（状态栏上显示进度）。 */
+export interface RunningJob {
   readonly jobId: number;
+  readonly kind: JobKind;
   readonly done: number;
   readonly total: number;
 }
@@ -134,11 +139,27 @@ export interface BatchHost {
   check(documentId: string, params?: BatchParams): Promise<BatchCheckResult>;
   /**
    * 开始生成：在任务进程里做，编辑照常。检查不通过时拒绝，原因可以直接显示；开始了就完成，进度在 store 的
-   * `batchJob`，做完了新文档自动打开，失败时提示用户。
+   * `runningJob`，取消用 {@link EditorHost.cancelJob}，做完了新文档自动打开，失败时提示用户。
    */
   start(documentId: string, params: BatchParams): Promise<void>;
-  /** 取消正在进行的批量生成。 */
-  cancel(jobId: number): void;
+}
+
+/** 怎么拆（《货代业务规则》2.5）：列数、行数，页边距和输出的标签宽高都是 pt；`labelSize` 为 null 时每页和格子一样大。 */
+export interface SplitGrid {
+  readonly cols: number;
+  readonly rows: number;
+  readonly margins: SplitMargins;
+  readonly labelSize: readonly [number, number] | null;
+}
+
+export interface SplitHost {
+  /** 按第 `page` 页（从 0 数）上的空白带推断网格（`split.detect`），没认出来时是 null。 */
+  detect(documentId: string, page: number): Promise<SplitGuess | null>;
+  /**
+   * 把这几页按网格拆成一份新文档：在任务进程里做，编辑照常。拆的是改完的样子；开始不了时拒绝，原因可以直接
+   * 显示。进度在 store 的 `runningJob`，取消用 {@link EditorHost.cancelJob}，做完了新文档自动打开。
+   */
+  start(documentId: string, pages: readonly number[], grid: SplitGrid): Promise<void>;
 }
 
 export interface TemplateEntry {

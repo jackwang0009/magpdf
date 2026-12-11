@@ -229,6 +229,31 @@ impl<'lib> Document<'lib> {
         Ok(DetachedObject::adopt(unsafe { PageObject::from_raw(form) }))
     }
 
+    /// 拼页（`FPDF_ImportNPagesToOne`）：得到一份新文档，每页 `width` × `height`（pt），按页序放 `cols` × `rows` 张
+    /// 原来的页，从左到右、从上到下。每张原页做成一个 Form XObject（`/BBox` 是原页的可见区域，伸到页外的内容
+    /// 看不见），等比缩放到放得下它那一格、居中；几张共用的资源在新文档里只复制一份。注释不带过去；改过的页要先
+    /// 生成内容流。注意 PDFium 在 1 × 1 时不拼，原样复制页面（不缩放、不做成 Form）。
+    pub fn n_up(
+        &self,
+        width: f32,
+        height: f32,
+        cols: usize,
+        rows: usize,
+    ) -> Result<Document<'lib>> {
+        if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0)
+            || cols == 0
+            || rows == 0
+        {
+            return Err(Error::ImportPages);
+        }
+        // SAFETY: 文档句柄有效，尺寸是有限的正数、行列不为 0；返回的新文档句柄归新的 Document 所有。
+        let handle = unsafe { raw::FPDF_ImportNPagesToOne(self.handle, width, height, cols, rows) };
+        if handle.is_null() {
+            return Err(Error::ImportPages);
+        }
+        Ok(Self::wrap(handle, Arc::new(Vec::new())))
+    }
+
     /// 把 `source` 的第 `index` 页做成这份文档里的一个 Form XObject（`FPDF_NewXObjectFromPage`）：内容流和资源
     /// 复制过来，只存一份，[`PageXObject::new_form`] 可以引用它很多次。它的 `/Matrix` 是 PDFium 的页面矩阵，
     /// 不加变换放在 `width` × `height`（转过、裁过之后的显示尺寸）的新页上，和原来的页显示得一样；页面上
@@ -492,14 +517,31 @@ impl<'lib> Document<'lib> {
     /// 把 `source` 的第 `index` 页复制一份，追加到这份文档末尾（`FPDF_ImportPagesByIndex`）。页面字典、
     /// 内容流、资源连同继承来的属性一起复制，`source` 上重新生成过的内容流复制的是生成之后的样子。
     pub fn import_page(&self, source: &Document<'_>, index: usize) -> Result<()> {
+        self.import_pages(source, &[index])
+    }
+
+    /// 把 `source` 的这几页按给的先后复制过来，追加到这份文档末尾（见 [`Document::import_page`]）。一次导入：
+    /// 几页共用的对象（字体、图像、Form XObject）只复制一份。
+    pub fn import_pages(&self, source: &Document<'_>, indices: &[usize]) -> Result<()> {
         let count = source.page_count();
-        let page = c_int::try_from(index)
-            .ok()
-            .filter(|_| index < count)
-            .ok_or(Error::PageIndex { index, count })?;
+        let pages = indices
+            .iter()
+            .map(|&index| {
+                c_int::try_from(index)
+                    .ok()
+                    .filter(|_| index < count)
+                    .ok_or(Error::PageIndex { index, count })
+            })
+            .collect::<Result<Vec<c_int>>>()?;
+        if pages.is_empty() {
+            return Ok(());
+        }
+        let length = std::ffi::c_ulong::try_from(pages.len()).map_err(|_| Error::ImportPages)?;
         let at = c_int::try_from(self.page_count()).map_err(|_| Error::ImportPages)?;
-        // SAFETY: 两份文档的句柄都有效；页号数组在调用期间有效，长度是 1。
-        let ok = unsafe { raw::FPDF_ImportPagesByIndex(self.handle, source.handle, &page, 1, at) };
+        // SAFETY: 两份文档的句柄都有效；页号数组在调用期间有效，长度是 `length`，页号都已检查。
+        let ok = unsafe {
+            raw::FPDF_ImportPagesByIndex(self.handle, source.handle, pages.as_ptr(), length, at)
+        };
         if ok == 0 {
             return Err(Error::ImportPages);
         }

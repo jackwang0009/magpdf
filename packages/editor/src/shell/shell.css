@@ -1849,6 +1849,106 @@ button.mg-history-step:not(:disabled):hover {
 .mg-batch-problems ul {
   padding-left: 18px;
 }
+/* 按网格拆分（《交互设计》6.6） */
+.mg-split-dialog {
+  width: 640px;
+}
+.mg-split-body {
+  display: grid;
+  grid-template-columns: 240px 1fr;
+  gap: 12px;
+  padding: 10px;
+}
+.mg-split-preview {
+  display: grid;
+  justify-items: center;
+  align-content: start;
+  gap: 4px;
+  margin: 0;
+}
+.mg-split-page {
+  position: relative;
+  background: #fff;
+  box-shadow: 0 0 2px var(--mg-line);
+}
+.mg-split-page > img,
+.mg-split-page > svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.mg-split-margin {
+  fill: none;
+  stroke: var(--mg-text-muted);
+  stroke-dasharray: 4 3;
+  stroke-width: 1;
+}
+.mg-split-cell {
+  fill: none;
+  stroke: var(--mg-accent);
+  stroke-width: 1.5;
+}
+.mg-split-settings {
+  display: grid;
+  align-content: start;
+  gap: 8px;
+  min-width: 0;
+}
+.mg-split-settings fieldset {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 6px 8px 8px;
+  border: 1px solid var(--mg-line);
+  border-radius: 3px;
+}
+.mg-split-settings legend {
+  padding: 0 4px;
+  color: var(--mg-text-muted);
+}
+.mg-split-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.mg-split-presets button {
+  min-width: 48px;
+  height: var(--mg-row-height);
+}
+.mg-split-presets button[aria-pressed='true'] {
+  border-color: var(--mg-accent);
+}
+.mg-split-presets .mg-split-detect {
+  margin-left: auto;
+}
+.mg-split-pair {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 6px 10px;
+}
+.mg-split-pair label {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: center;
+  gap: 6px;
+}
+.mg-split-settings input,
+.mg-split-settings select {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: var(--mg-row-height);
+  padding: 0 6px;
+  border: 1px solid var(--mg-line);
+  border-radius: 3px;
+  background: var(--mg-cell-background);
+  color: var(--mg-text);
+  font: inherit;
+}
+.mg-split-settings .mg-dialog-meta {
+  margin: 0;
+}
 .mg-status-batch {
   display: flex;
   align-items: center;

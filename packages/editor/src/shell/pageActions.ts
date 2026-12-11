@@ -34,6 +34,8 @@ export function pageAbilities(host: EditorHost | null, documentId: string | null
     insertFile: editable && Boolean(host?.insertPagesFromFile),
     // 提取不是修改，只能叠加内容的页也能提取
     extract: editable && Boolean(host?.extractPages),
+    // 拆分也不改这份文档，结果是一份新文档
+    split: editable && Boolean(host?.split),
     recognize: editable && Boolean(host?.recognizePage),
   };
 }

@@ -1,12 +1,12 @@
-//! 任务进程（方案 3.3、《接口协议》6.12）：按序号批量生成这类长任务交给引擎程序带 `--job` 起的另一个进程，
-//! 不占编辑进程的 PDFium 线程，编辑照常。
+//! 任务进程（方案 3.3、《接口协议》6.12）：按序号批量生成、按网格拆分这类长任务交给引擎程序带 `--job` 起的
+//! 另一个进程，不占编辑进程的 PDFium 线程，编辑照常。
 //!
-//! 一次批量生成：
+//! 一次任务：
 //! 1. 在草稿目录里占一个位置（结果是一份新的草稿文档，和新建的一样，没存过）；
-//! 2. 请引擎 `batch.prepare`：再逐张检查一遍，通过了就把文档现在的样子（连同没保存的修改）写到同一个目录的
-//!    `source.pdf`；
+//! 2. 请引擎把文档现在的样子（连同没保存的修改）写到同一个目录的 `source.pdf`：批量生成用 `batch.prepare`
+//!    （再逐张检查一遍，通过了才写），拆分用 `page.extract`（只写要拆的那几页）；
 //! 3. 起任务进程，从标准输入交给它一行任务；它按行报进度（[`JobLine`]），这里转成 `job.progress` 事件；
-//! 4. 做完了打开结果，发 `job.done`；失败或取消发 `job.failed`。模板快照随后删掉。
+//! 4. 做完了打开结果，发 `job.done`；失败或取消发 `job.failed`。快照随后删掉。
 //!
 //! 取消时直接结束任务进程（[`Jobs::cancel`]），没写完的结果在临时文件里，一并删掉。
 
@@ -18,8 +18,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use magpdf_ipc::messages::{
-    BatchPrepareParams, ErrorCode, JobDone, JobFailed, JobLine, JobProgress, JobSpec, RpcError,
-    event, method,
+    BatchPrepareParams, ErrorCode, JobDone, JobFailed, JobKind, JobLine, JobProgress, JobSpec,
+    RpcError, SplitGridParams, event, method,
 };
 use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager};
@@ -130,7 +130,58 @@ pub(crate) async fn start_serial_batch(
         start,
         step,
     };
-    let mut child = match spawn_job(&engine, &spec) {
+    launch(app, &engine, &spec, draft, source, JobKind::BatchSerial)
+}
+
+/// 开始按网格拆分（见本模块开头），返回任务编号；进度和结果走事件。参数不对时任务进程报 `job.failed`。
+pub(crate) async fn start_split_grid(
+    app: AppHandle,
+    engine: PathBuf,
+    params: SplitGridParams,
+) -> Result<u32, RpcError> {
+    if params.page_ids.is_empty() {
+        return Err(ErrorCode::InvalidArgument.error_with("pageIds 不能是空的"));
+    }
+    let shell = app.state::<Shell>();
+    let draft = shell.templates.prepare_draft()?;
+    let source = draft.path.with_file_name("source.pdf");
+    let extracted = shell
+        .supervisor
+        .request(
+            method::PAGE_EXTRACT,
+            json!({
+                "docId": params.doc_id,
+                "pageIds": params.page_ids,
+                "path": source.to_string_lossy(),
+            }),
+        )
+        .await;
+    if let Err(error) = extracted {
+        let _ = std::fs::remove_file(&source);
+        return Err(error);
+    }
+    let spec = JobSpec::SplitGrid {
+        source: source.to_string_lossy().into_owned(),
+        output: draft.path.to_string_lossy().into_owned(),
+        cols: params.cols,
+        rows: params.rows,
+        margins: params.margins,
+        label_size: params.label_size,
+    };
+    launch(app, &engine, &spec, draft, source, JobKind::SplitGrid)
+}
+
+/// 起任务进程，记下它，开始跟着它的输出。
+fn launch(
+    app: AppHandle,
+    engine: &Path,
+    spec: &JobSpec,
+    draft: DraftFile,
+    source: PathBuf,
+    kind: JobKind,
+) -> Result<u32, RpcError> {
+    let shell = app.state::<Shell>();
+    let mut child = match spawn_job(engine, spec) {
         Ok(child) => child,
         Err(error) => {
             let _ = std::fs::remove_file(&source);
@@ -150,7 +201,15 @@ pub(crate) async fn start_serial_batch(
     if let Ok(mut jobs) = shell.jobs.running.lock() {
         jobs.insert(job_id, running.clone());
     }
-    tauri::async_runtime::spawn(follow(app.clone(), job_id, running, stdout, draft, source));
+    tauri::async_runtime::spawn(follow(
+        app.clone(),
+        job_id,
+        running,
+        stdout,
+        draft,
+        source,
+        kind,
+    ));
     Ok(job_id)
 }
 
@@ -168,6 +227,7 @@ async fn follow(
     stdout: ChildStdout,
     draft: DraftFile,
     source: PathBuf,
+    kind: JobKind,
 ) {
     let reader = app.clone();
     let child = Arc::clone(&running.child);
@@ -181,6 +241,7 @@ async fn follow(
                     event::JOB_PROGRESS,
                     json!(JobProgress {
                         job_id,
+                        kind,
                         done,
                         total,
                     }),
@@ -210,6 +271,7 @@ async fn follow(
             event::JOB_FAILED,
             json!(JobFailed {
                 job_id,
+                kind,
                 message,
                 cancelled,
             }),
@@ -223,11 +285,25 @@ async fn follow(
         (Some(JobLine::Done { .. }), true) => match shell.open(&draft.path).await {
             Ok(document) => {
                 draft.keep();
-                emit(&app, event::JOB_DONE, json!(JobDone { job_id, document }));
+                emit(
+                    &app,
+                    event::JOB_DONE,
+                    json!(JobDone {
+                        job_id,
+                        kind,
+                        document
+                    }),
+                );
             }
             Err(error) => failed(format!("结果打不开：{}", error.message), false),
         },
         (Some(JobLine::Failed { message }), _) => failed(message, false),
-        _ => failed("批量生成意外中止".to_owned(), false),
+        _ => {
+            let what = match kind {
+                JobKind::BatchSerial => "批量生成",
+                JobKind::SplitGrid => "拆分",
+            };
+            failed(format!("{what}意外中止"), false);
+        }
     }
 }

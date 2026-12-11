@@ -6,6 +6,7 @@ import type {
   EditResult,
   EditTransformParams,
   PageInsertParams,
+  SplitGridParams,
 } from '@magpdf/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { rectToRectMatrix, translationMatrix } from '../document/pageSpace';
@@ -1502,31 +1503,56 @@ describe('EngineSession：批量生成', () => {
 
     await batch.start('engine-1', { total: 5, start: 1, step: 1 });
     expect(started).toEqual([[1, 5, 1, 1]]);
-    expect(store.getState().batchJob).toEqual({ jobId: 7, done: 0, total: 5 });
-    engine.transport.emit(EVENT.JOB_PROGRESS, { jobId: 7, done: 3, total: 5 });
+    expect(store.getState().runningJob).toEqual({
+      jobId: 7,
+      kind: 'batchSerial',
+      done: 0,
+      total: 5,
+    });
+    engine.transport.emit(EVENT.JOB_PROGRESS, { jobId: 7, kind: 'batchSerial', done: 3, total: 5 });
     // 别的任务的进度不管
-    engine.transport.emit(EVENT.JOB_PROGRESS, { jobId: 99, done: 1, total: 2 });
-    expect(store.getState().batchJob).toEqual({ jobId: 7, done: 3, total: 5 });
+    engine.transport.emit(EVENT.JOB_PROGRESS, {
+      jobId: 99,
+      kind: 'batchSerial',
+      done: 1,
+      total: 2,
+    });
+    expect(store.getState().runningJob).toEqual({
+      jobId: 7,
+      kind: 'batchSerial',
+      done: 3,
+      total: 5,
+    });
 
     const result = engine.open('未命名-1.pdf', [plainPage(40), plainPage(41)], true);
-    engine.transport.emit(EVENT.JOB_DONE, { jobId: 7, document: result });
+    engine.transport.emit(EVENT.JOB_DONE, { jobId: 7, kind: 'batchSerial', document: result });
     await flush();
-    expect(store.getState().batchJob).toBeNull();
+    expect(store.getState().runningJob).toBeNull();
     expect(store.getState().documentOrder).toEqual(['engine-1', 'engine-2']);
     expect(store.getState().activeDocumentId).toBe('engine-2');
     expect(store.getState().statusMessage?.text).toBe(format(t.batch.done, { n: 2 }));
 
     await batch.start('engine-1', { total: 5, start: 1, step: 1 });
-    batch.cancel(8);
+    session.cancelJob!(8);
     expect(cancelled).toEqual([8]);
-    engine.transport.emit(EVENT.JOB_FAILED, { jobId: 8, message: '已取消', cancelled: true });
-    expect(store.getState().batchJob).toBeNull();
+    engine.transport.emit(EVENT.JOB_FAILED, {
+      jobId: 8,
+      kind: 'batchSerial',
+      message: '已取消',
+      cancelled: true,
+    });
+    expect(store.getState().runningJob).toBeNull();
     expect(store.getState().statusMessage?.text).toBe(t.batch.cancelled);
     const before = notices.length;
 
     await batch.start('engine-1', { total: 5, start: 1, step: 1 });
-    engine.transport.emit(EVENT.JOB_FAILED, { jobId: 9, message: '磁盘满了', cancelled: false });
-    expect(store.getState().batchJob).toBeNull();
+    engine.transport.emit(EVENT.JOB_FAILED, {
+      jobId: 9,
+      kind: 'batchSerial',
+      message: '磁盘满了',
+      cancelled: false,
+    });
+    expect(store.getState().runningJob).toBeNull();
     expect(notices.slice(before)).toEqual([
       { kind: 'error', message: format(t.batch.failed, { reason: '磁盘满了' }) },
     ]);
@@ -1538,22 +1564,127 @@ describe('EngineSession：批量生成', () => {
       startBatch: () => {
         if (refuse)
           return Promise.reject({ code: 1001, message: '序号 3 的文本：内容最多 48 个字' });
-        engine.transport.emit(EVENT.JOB_FAILED, { jobId: 3, message: '坏了', cancelled: false });
+        engine.transport.emit(EVENT.JOB_FAILED, {
+          jobId: 3,
+          kind: 'batchSerial',
+          message: '坏了',
+          cancelled: false,
+        });
         return Promise.resolve(3);
       },
       cancelJob: () => Promise.resolve(),
     });
     await session.batch!.start('engine-1', { total: 2, start: 1, step: 1 });
-    expect(store.getState().batchJob).toBeNull();
+    expect(store.getState().runningJob).toBeNull();
     refuse = true;
     await expect(
       session.batch!.start('engine-1', { total: 2, start: 1, step: 1 }),
     ).rejects.toMatchObject({ message: '序号 3 的文本：内容最多 48 个字' });
-    expect(store.getState().batchJob).toBeNull();
+    expect(store.getState().runningJob).toBeNull();
   });
 
   it('宿主不能起任务进程时没有批量生成', async () => {
     const { session } = await attached();
     expect(session.batch).toBeUndefined();
+    expect(session.split).toBeUndefined();
+    expect(session.cancelJob).toBeUndefined();
+  });
+});
+
+describe('EngineSession：按网格拆分', () => {
+  const grid = {
+    cols: 2,
+    rows: 3,
+    margins: { top: 5, right: 6, bottom: 7, left: 8 },
+    labelSize: [283.5, 425.2] as const,
+  };
+
+  it('检测按 pageId 问引擎；拆分把页序号换成 pageId 交给主进程，状态栏记进度，结果按拆分说', async () => {
+    const started: SplitGridParams[] = [];
+    const { engine, store, session, notices } = await attached({
+      startSplit: (params) => {
+        started.push(params);
+        return Promise.resolve(11 + started.length);
+      },
+      cancelJob: () => Promise.resolve(),
+    });
+    const guess = { cols: 2, rows: 3, margins: { top: 1, right: 2, bottom: 3, left: 4 } };
+    const handle = engine.transport.handle;
+    engine.transport.handle = (method, params) =>
+      method === METHOD.SPLIT_DETECT
+        ? { grid: (params as { pageId: number }).pageId === 22 ? guess : null }
+        : handle(method, params);
+    const split = session.split!;
+
+    expect(await split.detect('engine-1', 2)).toEqual(guess);
+    expect(await split.detect('engine-1', 0)).toBeNull();
+    expect(engine.transport.sent(METHOD.SPLIT_DETECT)).toEqual([
+      { docId: 1, pageId: 22 },
+      { docId: 1, pageId: 20 },
+    ]);
+    await expect(split.detect('engine-1', 9)).rejects.toThrow(t.split.unavailable);
+
+    await split.start('engine-1', [1, 3], grid);
+    expect(started).toEqual([
+      {
+        docId: 1,
+        pageIds: [21, 23],
+        cols: 2,
+        rows: 3,
+        margins: grid.margins,
+        labelSize: [283.5, 425.2],
+      },
+    ]);
+    expect(store.getState().runningJob).toEqual({
+      jobId: 12,
+      kind: 'splitGrid',
+      done: 0,
+      total: 12,
+    });
+    engine.transport.emit(EVENT.JOB_PROGRESS, { jobId: 12, kind: 'splitGrid', done: 5, total: 12 });
+    expect(store.getState().runningJob).toMatchObject({ kind: 'splitGrid', done: 5 });
+
+    const pages = Array.from({ length: 12 }, (_, index) => plainPage(50 + index));
+    const result = engine.open('未命名-2.pdf', pages, true);
+    engine.transport.emit(EVENT.JOB_DONE, { jobId: 12, kind: 'splitGrid', document: result });
+    await flush();
+    expect(store.getState().runningJob).toBeNull();
+    expect(store.getState().statusMessage?.text).toBe(format(t.split.done, { n: 12 }));
+
+    await split.start('engine-1', [0], { ...grid, labelSize: null });
+    expect(started.at(-1)?.labelSize).toBeNull();
+    const before = notices.length;
+    engine.transport.emit(EVENT.JOB_FAILED, {
+      jobId: 13,
+      kind: 'splitGrid',
+      message: '拆分意外中止',
+      cancelled: false,
+    });
+    expect(notices.slice(before)).toEqual([
+      { kind: 'error', message: format(t.split.failed, { reason: '拆分意外中止' }) },
+    ]);
+    await split.start('engine-1', [0], grid);
+    engine.transport.emit(EVENT.JOB_FAILED, {
+      jobId: 14,
+      kind: 'splitGrid',
+      message: '已取消',
+      cancelled: true,
+    });
+    expect(store.getState().statusMessage?.text).toBe(t.split.cancelled);
+  });
+
+  it('只有拆分时也能取消任务；没有要拆的页时拒绝', async () => {
+    const cancelled: number[] = [];
+    const { session } = await attached({
+      startSplit: () => Promise.resolve(1),
+      cancelJob: (jobId) => {
+        cancelled.push(jobId);
+        return Promise.resolve();
+      },
+    });
+    expect(session.batch).toBeUndefined();
+    session.cancelJob!(1);
+    expect(cancelled).toEqual([1]);
+    await expect(session.split!.start('engine-1', [], grid)).rejects.toThrow(t.split.unavailable);
   });
 });

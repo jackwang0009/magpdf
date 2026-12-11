@@ -72,7 +72,6 @@ function setup({ limit = Infinity, refuse }: { limit?: number; refuse?: string }
       starts.push(params);
       return refuse ? Promise.reject(new Error(refuse)) : Promise.resolve();
     },
-    cancel: () => undefined,
   };
   container = document.createElement('div');
   document.body.append(container);

@@ -928,6 +928,27 @@ async fn handle_request(
                 &serde_json::json!({ "pages": pages }),
             )))
         }
+        method::SPLIT_DETECT => {
+            let p: messages::SplitDetectParams = decode(params)?;
+            let found = engine
+                .engine
+                .split_detect(p.doc_id, p.page_id)
+                .await
+                .map_err(map_engine_error)?;
+            let result = messages::SplitDetectResult {
+                grid: found.map(|grid| messages::SplitGuess {
+                    cols: grid.cols,
+                    rows: grid.rows,
+                    margins: messages::SplitMargins {
+                        top: grid.margins.top,
+                        right: grid.margins.right,
+                        bottom: grid.margins.bottom,
+                        left: grid.margins.left,
+                    },
+                }),
+            };
+            Ok(Some(frame::response_ok(id, &result)))
+        }
         method::PAGE_MOVE => {
             let p: messages::PageMoveParams = decode(params)?;
             if p.page_ids.is_empty() {

@@ -466,6 +466,21 @@ export function PagesPanel() {
               if (pageTarget) void extractPages(pageTarget, shownMenu.pages);
             }}
           />
+          {host?.split ? (
+            <ContextMenuItem
+              label={
+                shownMenu.pages.length > 1
+                  ? format(t.pages.splitSome, { n: shownMenu.pages.length })
+                  : t.pages.split
+              }
+              disabled={!can.split}
+              onSelect={() => {
+                // 右键时选中的就是这几页，命令按选中的页打开对话框
+                setMenu(null);
+                commands.run('page.split');
+              }}
+            />
+          ) : null}
           <ContextMenuItem
             icon="scan"
             label={

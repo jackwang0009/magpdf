@@ -241,14 +241,14 @@ try {
   const progress = page.locator('.mg-status-batch');
   await waitFor(
     '状态栏上有进度',
-    () => page.evaluate(() => (window.__magpdf.store.getState().batchJob?.done ?? 0) > 0),
+    () => page.evaluate(() => (window.__magpdf.store.getState().runningJob?.done ?? 0) > 0),
     30_000,
   );
   const shown = await progress.textContent();
   await progress.locator('button').click();
   await waitFor(
     '取消之后进度没了',
-    () => page.evaluate(() => window.__magpdf.store.getState().batchJob === null),
+    () => page.evaluate(() => window.__magpdf.store.getState().runningJob === null),
     10_000,
   );
   assert.equal(

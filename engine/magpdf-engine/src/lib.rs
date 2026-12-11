@@ -17,6 +17,7 @@ pub mod roundtrip;
 pub mod save;
 pub mod scan_page;
 mod serial_component;
+pub mod split;
 mod text_block;
 mod text_component;
 mod text_stamp;

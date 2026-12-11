@@ -30,6 +30,7 @@ import type {
   HistoryParams,
   JobDone,
   JobFailed,
+  JobKind,
   JobProgress,
   ObjDetail,
   ObjGetParams,
@@ -54,6 +55,10 @@ import type {
   RenderThumbnailParams,
   RenderThumbnailResult,
   RpcError,
+  SplitDetectParams,
+  SplitDetectResult,
+  SplitGridParams,
+  SplitGuess,
 } from '@magpdf/protocol';
 import type { TileProvider } from '../canvas/tileProvider';
 import { imageFileData } from '../document/imageFile';
@@ -93,6 +98,8 @@ import type {
   HostNotice,
   RecoverableDocument,
   RecoveryHost,
+  SplitGrid,
+  SplitHost,
   StampLibrary,
   TemplateEntry,
   TemplateHost,
@@ -163,6 +170,11 @@ export interface EngineSessionOptions {
     start: number,
     step: number,
   ) => Promise<number>;
+  /**
+   * 按网格拆分：主进程让引擎把这几页写成快照，起任务进程，返回任务编号；进度和结果走 `job.*` 事件（方案 11.7）。
+   * 不给就没有拆分。
+   */
+  readonly startSplit?: (params: SplitGridParams) => Promise<number>;
   /** 取消任务：主进程结束任务进程，随后来 `job.failed`。 */
   readonly cancelJob?: (jobId: number) => Promise<void>;
   /** 订阅“用户要关掉程序”（主进程拦下了关窗）。返回取消订阅的函数。不给就没有关窗前的询问。 */
@@ -283,7 +295,11 @@ export class EngineSession implements EditorHost {
   readonly extractPages?: (documentId: string, pages: readonly number[]) => Promise<boolean>;
   /** 按序号批量生成（见 {@link EditorHost.batch}）。主进程起不了任务进程时没有。 */
   readonly batch?: BatchHost;
-  /** 做完了的任务：`job.done`、`job.failed` 可能比 `startBatch` 的返回先到，那样就不再记进度。 */
+  /** 按网格拆分（见 {@link EditorHost.split}）。主进程起不了任务进程时没有。 */
+  readonly split?: SplitHost;
+  /** 取消任务（见 {@link EditorHost.cancelJob}）。 */
+  readonly cancelJob?: (jobId: number) => void;
+  /** 做完了的任务：`job.done`、`job.failed` 可能比开始任务的返回先到，那样就不再记进度。 */
   private readonly finishedJobs = new Set<number>();
 
   constructor(options: EngineSessionOptions) {
@@ -309,12 +325,20 @@ export class EngineSession implements EditorHost {
       this.insertPagesFromFile = (documentId, at) =>
         this.insertFromFile(documentId, at, insertPagesFromFile);
     }
-    const { startBatch, cancelJob } = options;
+    const { startBatch, startSplit, cancelJob } = options;
+    if (cancelJob && (startBatch || startSplit)) {
+      this.cancelJob = (jobId) => void cancelJob(jobId).catch(() => undefined);
+    }
     if (startBatch && cancelJob) {
       this.batch = {
         check: (documentId, params) => this.checkBatch(documentId, params),
         start: (documentId, params) => this.startBatch(documentId, params, startBatch),
-        cancel: (jobId) => void cancelJob(jobId).catch(() => undefined),
+      };
+    }
+    if (startSplit && cancelJob) {
+      this.split = {
+        detect: (documentId, page) => this.detectGrid(documentId, page),
+        start: (documentId, pages, grid) => this.startSplit(documentId, pages, grid, startSplit),
       };
     }
     if (options.exitRequests && options.exitApp) {
@@ -912,22 +936,68 @@ export class EngineSession implements EditorHost {
     const jobId = await this.afterEdits(documentId, (docId) =>
       start(docId, params.total, params.start, params.step),
     );
+    this.track(jobId, 'batchSerial', params.total);
+  }
+
+  /**
+   * 这几页（从 0 数）的 pageId，按用户选的时候的页序取（和提取页面一样）：排在后面的修改挪了页也还是这几页。
+   * 有一页没有时是 null。
+   */
+  private pageIdsOf(documentId: string, pages: readonly number[]): number[] | null {
+    const document = this.documents.get(documentId);
+    const ids = pages.map((page) => document?.pages[page]?.pageId);
+    return ids.length > 0 && ids.every((id) => id !== undefined) ? (ids as number[]) : null;
+  }
+
+  private detectGrid(documentId: string, page: number): Promise<SplitGuess | null> {
+    const [pageId] = this.pageIdsOf(documentId, [page]) ?? [];
+    if (pageId === undefined) return Promise.reject(new Error(t.split.unavailable));
+    return this.afterEdits(documentId, async (docId) => {
+      const params: SplitDetectParams = { docId, pageId };
+      const result = await this.transport.request<SplitDetectResult>(METHOD.SPLIT_DETECT, params);
+      return result.grid;
+    });
+  }
+
+  private async startSplit(
+    documentId: string,
+    pages: readonly number[],
+    grid: SplitGrid,
+    start: NonNullable<EngineSessionOptions['startSplit']>,
+  ): Promise<void> {
+    const pageIds = this.pageIdsOf(documentId, pages);
+    if (!pageIds) throw new Error(t.split.unavailable);
+    const jobId = await this.afterEdits(documentId, (docId) =>
+      start({
+        docId,
+        pageIds,
+        cols: grid.cols,
+        rows: grid.rows,
+        margins: grid.margins,
+        labelSize: grid.labelSize ? [grid.labelSize[0], grid.labelSize[1]] : null,
+      }),
+    );
+    this.track(jobId, 'splitGrid', pageIds.length * grid.cols * grid.rows);
+  }
+
+  /** 任务开始了：状态栏显示进度（任务已经结束了的话不显示）。 */
+  private track(jobId: number, kind: JobKind, total: number): void {
     if (!this.finishedJobs.has(jobId)) {
-      this.store.getState().setBatchJob({ jobId, done: 0, total: params.total });
+      this.store.getState().setRunningJob({ jobId, kind, done: 0, total });
     }
   }
 
   private onJobProgress(progress: JobProgress): void {
-    const job = this.store.getState().batchJob;
+    const job = this.store.getState().runningJob;
     if (job?.jobId !== progress.jobId) return;
-    this.store.getState().setBatchJob({ ...job, done: progress.done, total: progress.total });
+    this.store.getState().setRunningJob({ ...job, done: progress.done, total: progress.total });
   }
 
   /** 任务结束了：进度拿掉；做完了打开结果，失败了告诉用户。 */
   private onJobEnded(jobId: number): void {
     this.finishedJobs.add(jobId);
     const state = this.store.getState();
-    if (state.batchJob?.jobId === jobId) state.setBatchJob(null);
+    if (state.runningJob?.jobId === jobId) state.setRunningJob(null);
   }
 
   private extract(
@@ -1800,11 +1870,12 @@ export class EngineSession implements EditorHost {
       case EVENT.JOB_DONE: {
         const done = event.params as JobDone;
         this.onJobEnded(done.jobId);
+        const words = done.kind === 'splitGrid' ? t.split : t.batch;
         this.adopt(done.document).then(
           () =>
             this.store
               .getState()
-              .setStatusMessage(format(t.batch.done, { n: done.document.pageCount })),
+              .setStatusMessage(format(words.done, { n: done.document.pageCount })),
           (error: unknown) =>
             this.notify('error', format(t.host.openFailed, { reason: describeError(error) })),
         );
@@ -1813,8 +1884,9 @@ export class EngineSession implements EditorHost {
       case EVENT.JOB_FAILED: {
         const failed = event.params as JobFailed;
         this.onJobEnded(failed.jobId);
-        if (failed.cancelled) this.store.getState().setStatusMessage(t.batch.cancelled);
-        else this.notify('error', format(t.batch.failed, { reason: failed.message }));
+        const words = failed.kind === 'splitGrid' ? t.split : t.batch;
+        if (failed.cancelled) this.store.getState().setStatusMessage(words.cancelled);
+        else this.notify('error', format(words.failed, { reason: failed.message }));
         break;
       }
       default:

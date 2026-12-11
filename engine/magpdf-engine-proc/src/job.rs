@@ -1,6 +1,6 @@
 //! 任务进程（方案 3.3、《接口协议》6.12）：引擎程序带 `--job` 启动时不接管道，从标准输入读一行 [`JobSpec`]，
-//! 做完就退出。批量生成这类长任务在这里跑，不占编辑进程的 PDFium 线程；读的是编辑进程写出来的当前文档
-//!（`batch.prepare`），所以没保存的修改也在结果里。
+//! 做完就退出。批量生成、按网格拆分这类长任务在这里跑，不占编辑进程的 PDFium 线程；读的是编辑进程写出来的
+//! 当前文档（`batch.prepare`、`page.extract`），所以没保存的修改也在结果里。
 //!
 //! 进度和结果按行写到标准输出（[`JobLine`]），主进程转成 `job.progress`、`job.done`、`job.failed` 事件。取消时
 //! 主进程直接结束这个进程；结果先写在同目录的临时文件里，做完才换成 `output`，半截的不会留在那里。
@@ -10,6 +10,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use magpdf_engine::batch::{self, BatchError, SerialBatch};
+use magpdf_engine::split::{self, Grid, Margins, SplitError};
 use magpdf_ipc::messages::{JobLine, JobSpec};
 use pdfium_sys::Library;
 
@@ -29,6 +30,28 @@ pub fn run() -> Result<i32> {
             start,
             step,
         } => batch_serial(&source, &output, SerialBatch { total, start, step }),
+        JobSpec::SplitGrid {
+            source,
+            output,
+            cols,
+            rows,
+            margins,
+            label_size,
+        } => split_grid(
+            &source,
+            &output,
+            Grid {
+                cols,
+                rows,
+                margins: Margins {
+                    top: margins.top,
+                    right: margins.right,
+                    bottom: margins.bottom,
+                    left: margins.left,
+                },
+                label: label_size.map(|[width, height]| (width, height)),
+            },
+        ),
     };
     Ok(match outcome {
         Ok(pages) => {
@@ -62,13 +85,36 @@ fn batch_serial(source: &str, output: &str, batch: SerialBatch) -> Result<u32, S
         BatchError::Pdfium(error) => format!("生成失败：{error}"),
         other => other.to_string(),
     })?;
+    write_result(output, &generated.bytes)?;
+    Ok(u32::try_from(generated.pages).unwrap_or(u32::MAX))
+}
+
+fn split_grid(source: &str, output: &str, grid: Grid) -> Result<u32, String> {
+    let bytes = std::fs::read(source).map_err(|error| format!("读不到要拆的页：{error}"))?;
+    let lib = Library::init().map_err(|error| format!("PDFium 没能启动：{error}"))?;
+    let result = split::split(&lib, bytes, grid, |done, total| {
+        emit(&JobLine::Progress {
+            done: u32::try_from(done).unwrap_or(u32::MAX),
+            total: u32::try_from(total).unwrap_or(u32::MAX),
+        });
+        true
+    })
+    .map_err(|error| match error {
+        SplitError::Pdfium(error) => format!("拆分失败：{error}"),
+        other => other.to_string(),
+    })?;
+    write_result(output, &result.bytes)?;
+    Ok(u32::try_from(result.pages).unwrap_or(u32::MAX))
+}
+
+/// 先写同目录的临时文件，写完再换成 `output`：取消时半截的不会留在那里。
+fn write_result(output: &str, bytes: &[u8]) -> Result<(), String> {
     let target = Path::new(output);
     let partial = target.with_extension("pdf.partial");
-    std::fs::write(&partial, &generated.bytes)
+    std::fs::write(&partial, bytes)
         .and_then(|()| std::fs::rename(&partial, target))
         .map_err(|error| {
             let _ = std::fs::remove_file(&partial);
             format!("结果写不进去：{error}")
-        })?;
-    Ok(u32::try_from(generated.pages).unwrap_or(u32::MAX))
+        })
 }

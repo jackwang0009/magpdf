@@ -44,6 +44,8 @@ import { ShellContext } from './shellContext';
 import type { ShellCommands } from './shellContext';
 import { StatusBar } from './StatusBar';
 import { BatchDialog } from './BatchDialog';
+import { SplitDialog } from './SplitDialog';
+import type { PageSize } from './splitGrid';
 import { NewPdfDialog, StoreTemplateDialog } from './TemplateDialogs';
 import { Toolbar, ToolbarSwatches } from './Toolbar';
 import { Workbench } from './Workbench';
@@ -123,6 +125,13 @@ export function EditorShell({
   const [recoverable, setRecoverable] = useState<readonly RecoverableDocument[] | null>(null);
   /** 正在批量生成对话框里的文档；没开时是 null */
   const [batchDocument, setBatchDocument] = useState<string | null>(null);
+  /** 按网格拆分对话框：哪份文档的哪几页（打开时的页面尺寸、取第一页缩略图）；没开时是 null */
+  const [splitTarget, setSplitTarget] = useState<{
+    readonly id: string;
+    readonly pages: readonly number[];
+    readonly sizes: readonly PageSize[];
+    readonly thumbnail?: (width: number, height: number) => Promise<string | null>;
+  } | null>(null);
   const [templateDialog, setTemplateDialog] = useState<
     | { readonly mode: 'new' }
     | { readonly mode: 'store'; readonly id: string; readonly name: string }
@@ -373,6 +382,31 @@ export function EditorShell({
             canvasRegistry.get(id)?.commitTextEdit();
             setBatchDocument(id);
           }
+          return true;
+        }
+        case 'page.split': {
+          // 对页面面板里选中的页（没选过就是当前页）
+          const state = store.getState();
+          const id = state.activeDocumentId;
+          const document = id ? state.documents[id] : undefined;
+          if (!id || !document || !host?.split || !host.documentEditor(id)) return true;
+          canvasRegistry.get(id)?.commitTextEdit();
+          const pages = [...selectedPages(document)].sort((a, b) => a - b);
+          const sizes = pages.flatMap((index) => {
+            const page = document.snapshot.pages[index];
+            return page ? [{ width: page.width, height: page.height }] : [];
+          });
+          const fetch = host.pageThumbnail?.bind(host);
+          setSplitTarget({
+            id,
+            pages,
+            sizes,
+            ...(fetch && pages[0] !== undefined
+              ? {
+                  thumbnail: (width: number, height: number) => fetch(id, pages[0]!, width, height),
+                }
+              : {}),
+          });
           return true;
         }
         case 'text.recognizePage': {
@@ -692,6 +726,16 @@ export function EditorShell({
               batch={host.batch}
               documentId={batchDocument}
               onClose={() => setBatchDocument(null)}
+            />
+          ) : null}
+          {host?.split && splitTarget ? (
+            <SplitDialog
+              split={host.split}
+              documentId={splitTarget.id}
+              pages={splitTarget.pages}
+              sizes={splitTarget.sizes}
+              {...(splitTarget.thumbnail ? { thumbnail: splitTarget.thumbnail } : {})}
+              onClose={() => setSplitTarget(null)}
             />
           ) : null}
           {settingsHost && preferencesOpen ? (

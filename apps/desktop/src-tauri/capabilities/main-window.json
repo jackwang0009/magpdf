@@ -18,6 +18,7 @@
     "allow-store-template",
     "allow-create-document",
     "allow-batch-serial",
+    "allow-split-grid",
     "allow-cancel-job",
     "allow-acknowledge-close-request",
     "allow-confirm-exit",

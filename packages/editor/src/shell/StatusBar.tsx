@@ -21,7 +21,7 @@ export function StatusBar() {
   const running = useEditorStore((s) => s.benchmarkRunning);
   const placing = useEditorStore((s) => s.placing);
   const statusMessage = useEditorStore((s) => s.statusMessage);
-  const batchJob = useEditorStore((s) => s.batchJob);
+  const runningJob = useEditorStore((s) => s.runningJob);
   const host = useEditorHost();
   const setStatusMessage = useEditorStore((s) => s.setStatusMessage);
   // 结果提示（“已保存”）留几秒就消失
@@ -93,14 +93,17 @@ export function StatusBar() {
         </span>
       ) : null}
       {autoText ? <span className="mg-status-ocr">{autoText}</span> : null}
-      {batchJob ? (
+      {runningJob ? (
         <span className="mg-status-batch" role="status">
-          {format(t.batch.running, { done: batchJob.done, total: batchJob.total })}
-          {host?.batch ? (
+          {format(runningJob.kind === 'splitGrid' ? t.split.running : t.batch.running, {
+            done: runningJob.done,
+            total: runningJob.total,
+          })}
+          {host?.cancelJob ? (
             <button
               type="button"
               className="mg-status-btn"
-              onClick={() => host.batch?.cancel(batchJob.jobId)}
+              onClick={() => host.cancelJob?.(runningJob.jobId)}
             >
               {t.batch.stop}
             </button>

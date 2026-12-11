@@ -237,6 +237,16 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
           command: 'page.extract',
           disabled: !pages.extract,
         },
+        ...(host?.split
+          ? ([
+              {
+                id: 'splitPages',
+                label: t.menuItems.splitPages,
+                command: 'page.split',
+                disabled: !pages.split,
+              },
+            ] satisfies MenuItem[])
+          : []),
       ],
     },
     {

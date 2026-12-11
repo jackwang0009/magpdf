@@ -245,6 +245,8 @@ names! {
         BATCH_CHECK = "batch.check";
         /// 主进程用：再检查一遍，通过了就把文档现在的样子写成任务进程读的模板（《接口协议》6.12）。
         BATCH_PREPARE = "batch.prepare";
+        /// 按页面上的空白带推断拆分的网格（《接口协议》6.12）。只读。
+        SPLIT_DETECT = "split.detect";
         OCR_PAGE = "ocr.page";
         OCR_APPLY_LAYER = "ocr.applyLayer";
         OCR_PAGE_KINDS = "ocr.pageKinds";
@@ -1583,8 +1585,60 @@ pub struct BatchPrepareParams {
     pub step: u64,
 }
 
+/// 页边距（pt），按页面显示的方向（按网格拆分，《货代业务规则》2.5）。
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SplitMargins {
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+    pub left: f32,
+}
+
+/// `split.detect` 的参数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SplitDetectParams {
+    pub doc_id: u32,
+    pub page_id: u32,
+}
+
+/// 按页面上的空白带推断出来的网格。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SplitGuess {
+    pub cols: u32,
+    pub rows: u32,
+    pub margins: SplitMargins,
+}
+
+/// `split.detect` 的返回值：`grid` 为 null 时没找到贯穿的空白带，界面退回手动设置。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SplitDetectResult {
+    pub grid: Option<SplitGuess>,
+}
+
+/// 按网格拆分（《接口协议》6.12 的 `split.grid`）：界面调主进程的命令 `split_grid`，主进程用 `page.extract` 把这几页
+/// 写成快照，交给任务进程拆。`labelSize` 是输出的标签宽、高（pt），null 时每页和格子一样大。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SplitGridParams {
+    pub doc_id: u32,
+    pub page_ids: Vec<u32>,
+    pub cols: u32,
+    pub rows: u32,
+    pub margins: SplitMargins,
+    pub label_size: Option<[f32; 2]>,
+}
+
 /// 主进程交给任务进程（引擎程序带 `--job` 启动）的活，从标准输入读一行 JSON（方案 3.3）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum JobSpec {
     /// 按序号批量生成：读 `source`（`batch.prepare` 写的），结果写到 `output`。
@@ -1595,6 +1649,16 @@ pub enum JobSpec {
         total: u32,
         start: u64,
         step: u64,
+    },
+    /// 按网格拆分：读 `source`（`page.extract` 写的那几页），结果写到 `output`。
+    #[serde(rename_all = "camelCase")]
+    SplitGrid {
+        source: String,
+        output: String,
+        cols: u32,
+        rows: u32,
+        margins: SplitMargins,
+        label_size: Option<[f32; 2]>,
     },
 }
 
@@ -1610,22 +1674,33 @@ pub enum JobLine {
     Failed { message: String },
 }
 
+/// 任务是哪一种。`job.*` 事件里都带着：任务可能在开始的命令返回之前就做完，界面照它说“批量生成”还是“拆分”。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum JobKind {
+    BatchSerial,
+    SplitGrid,
+}
+
 /// `job.progress` 事件的参数。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct JobProgress {
     pub job_id: u32,
+    pub kind: JobKind,
     pub done: u32,
     pub total: u32,
 }
 
-/// `job.done` 事件的参数：批量生成的结果已经作为新文档（草稿）打开。
+/// `job.done` 事件的参数：任务的结果已经作为新文档（草稿）打开。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct JobDone {
     pub job_id: u32,
+    pub kind: JobKind,
     pub document: DocInfo,
 }
 
@@ -1635,6 +1710,7 @@ pub struct JobDone {
 #[ts(export)]
 pub struct JobFailed {
     pub job_id: u32,
+    pub kind: JobKind,
     pub message: String,
     pub cancelled: bool,
 }
