@@ -12,6 +12,7 @@ mod batch_job;
 mod console;
 mod host;
 mod leftover;
+mod printing;
 mod settings;
 mod shared_tiles;
 mod stamp_library;
@@ -33,6 +34,8 @@ const USAGE: &str = "\
   MAGPDF_DATA_DIR       数据目录（默认 %LOCALAPPDATA%\\MagPDF 和 %APPDATA%\\MagPDF）
   MAGPDF_LOG            日志级别（默认 info）
   MAGPDF_WEBVIEW_DEBUG_PORT   打开 WebView2 的远程调试端口，界面端到端测试用
+  MAGPDF_PRINT_OUTPUT   打印到文件的打印机（Microsoft Print to PDF）不弹“另存为”，直接把输出写到这个文件，
+                        界面端到端测试用
   PDFIUM_PREBUILT_DIR、MAGPDF_BENCH_PDF   只有 --bench 用";
 
 /// 命令行的意思。

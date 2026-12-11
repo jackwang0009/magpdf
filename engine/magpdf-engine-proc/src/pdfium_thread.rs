@@ -27,8 +27,11 @@ use magpdf_engine::save::{SaveError, write_replacing};
 use magpdf_engine::scan_page::PageKind;
 use magpdf_engine::split::{self, Detected};
 use magpdf_ipc::messages::{
-    CheckboxParams, ComponentParamValue, ComponentParams, DocInfo, SaveMode, TemplatePreview,
+    CheckboxParams, ComponentParamValue, ComponentParams, DocInfo, PrintLayoutPreviewParams,
+    PrintPreview, SaveMode, TemplatePreview,
 };
+use magpdf_print::layout::{Layout, LayoutError, LayoutInput, layout};
+use magpdf_print::render::{PreviewPlan, RenderStyle, content_outside_printable, render_preview};
 use pdfium_sys::{
     Bitmap, Document, LayerFilter, Library, Matrix, Page, PageSurface, PixelRect, RenderFlags,
     render_rect, render_rect_filtered,
@@ -458,6 +461,11 @@ pub enum Job {
         page_id: u32,
         reply: Reply<Option<Detected>>,
     },
+    /// 打印预览（`print.preview`）：把这一页按排版画在白纸上，回 PNG 和排版的结果。不是修改。
+    PrintPreview {
+        params: PrintLayoutPreviewParams,
+        reply: Reply<PrintPreview>,
+    },
     /// 把这几页另存成新文件，回写出的字节数。
     ExtractPages {
         doc_id: u32,
@@ -876,6 +884,14 @@ impl EngineHandle {
         .await
     }
 
+    /// 打印预览：把这一页按打印设置画在一张白纸上（见 [`PdfiumState::print_preview`]）。
+    pub async fn print_preview(
+        &self,
+        params: PrintLayoutPreviewParams,
+    ) -> std::result::Result<PrintPreview, EngineError> {
+        self.ask(|reply| Job::PrintPreview { params, reply }).await
+    }
+
     pub async fn create_blank(
         &self,
         path: String,
@@ -1218,6 +1234,9 @@ impl PdfiumState {
                         .map_err(|error| EngineError::Render(error.to_string()))?;
                     split::detect(&page).map_err(|error| EngineError::Render(error.to_string()))
                 }));
+            }
+            Job::PrintPreview { params, reply } => {
+                let _ = reply.send(self.print_preview(&params));
             }
             Job::Style { doc_id, id, reply } => {
                 let _ = reply.send(self.find_mut(doc_id).and_then(|d| Ok(d.session.style(id)?)));
@@ -1938,6 +1957,79 @@ impl OpenDoc {
     }
 }
 
+/// 纸张一边最长多少 pt（约 7 米）：Windows 的自定义纸张也到不了这么大，再大一定是传错了。
+const MAX_PAPER_PT: f32 = 20_000.0;
+
+/// 打印排版的错误换成请求参数不合法（说法给用户看）。
+fn layout_error(error: LayoutError) -> EngineError {
+    EngineError::InvalidArgument(match error {
+        LayoutError::Page => "页面尺寸不合法",
+        LayoutError::Paper => "纸张尺寸不合法",
+        LayoutError::Printable => "可打印区域不合法",
+        LayoutError::Scale => "自定义缩放比例不合法",
+        LayoutError::Offset => "打印偏移不合法",
+    })
+}
+
+impl PdfiumState {
+    /// 打印预览（《接口协议》12.3 `print.preview`）：这一页按打印设置排在白纸上，宽 `width` 像素（最多
+    /// 2000）、高按纸张的比例；页面伸出纸张的部分不画，灰度、批注、标签模式的不平滑都和真正打印一样。
+    /// 排版用 `magpdf-print` 里和任务进程同一个函数，所以这里看到的位置就是打出来的位置。
+    /// `clipped` 看渲染出来的像素：有内容落在可打印区域外面才算。不是修改，文档、撤销记录都不变。
+    fn print_preview(
+        &mut self,
+        params: &PrintLayoutPreviewParams,
+    ) -> std::result::Result<PrintPreview, EngineError> {
+        if params.width == 0 {
+            return Err(EngineError::InvalidArgument("预览的宽度不能是 0"));
+        }
+        if params.paper.iter().any(|side| *side > MAX_PAPER_PT) {
+            return Err(EngineError::InvalidArgument("纸张尺寸不合法"));
+        }
+        let (document, index) = self.page_of(params.doc_id, params.page_id)?;
+        let page = document
+            .session
+            .page(index)
+            .map_err(|error| EngineError::Render(error.to_string()))?;
+        let placed: Layout = layout(&LayoutInput {
+            page: [page.width(), page.height()],
+            paper: params.paper,
+            printable: params.printable,
+            scale: params.scale,
+            offset_mm: params.offset_mm,
+        })
+        .map_err(layout_error)?;
+        let style = RenderStyle::new(params.color, params.annotations, params.label);
+        let render_error = |error: magpdf_print::PrintError| EngineError::Render(error.to_string());
+        let bitmap = render_preview(
+            &page,
+            &PreviewPlan {
+                paper_pt: params.paper,
+                layout: placed,
+                dpi: params.dpi,
+                style,
+                width: params.width,
+            },
+        )
+        .map_err(render_error)?;
+        let clipped = content_outside_printable(&page, &placed, params.printable, style)
+            .map_err(render_error)?;
+        let png =
+            encode_png(&bitmap).ok_or_else(|| EngineError::Render("预览图编码失败".to_owned()))?;
+        Ok(PrintPreview {
+            png,
+            paper: params.paper,
+            printable: params.printable,
+            placement: placed.placement,
+            rotated: placed.rotated,
+            scale: placed.scale,
+            clipped,
+            size_mismatch: placed.size_mismatch,
+            fit_scale: placed.fit_scale,
+        })
+    }
+}
+
 impl PdfiumState {
     /// 提取页面：存到别的文件，不能是正开着的文档（会把它的文件换掉，引擎这边却不知道）。
     fn extract_pages(
@@ -2035,8 +2127,17 @@ fn page_png(page: &Page<'_>, max_width: u32, max_height: u32) -> Option<Thumbnai
     let bitmap = page
         .render_to_size(width, height, RenderFlags::NONE, PAPER)
         .ok()?;
+    Some(Thumbnail {
+        width,
+        height,
+        png: encode_png(&bitmap)?,
+    })
+}
+
+/// 位图编成 PNG（RGBA、8 位），再转 Base64。
+fn encode_png(bitmap: &Bitmap) -> Option<String> {
     let mut bytes = Vec::new();
-    let mut encoder = png::Encoder::new(&mut bytes, width, height);
+    let mut encoder = png::Encoder::new(&mut bytes, bitmap.width(), bitmap.height());
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
     {
@@ -2044,9 +2145,5 @@ fn page_png(page: &Page<'_>, max_width: u32, max_height: u32) -> Option<Thumbnai
         writer.write_image_data(&bitmap.to_rgba()).ok()?;
         writer.finish().ok()?;
     }
-    Some(Thumbnail {
-        width,
-        height,
-        png: STANDARD.encode(bytes),
-    })
+    Some(STANDARD.encode(bytes))
 }

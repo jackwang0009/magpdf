@@ -25,6 +25,7 @@ mod image;
 mod library;
 mod object;
 mod page;
+mod placed;
 mod text;
 mod tile;
 
@@ -37,5 +38,8 @@ pub use geom::{Matrix, Rect, Rgba};
 pub use library::Library;
 pub use object::{ObjectKind, PageObject, TextRenderMode};
 pub use page::{DetachedObject, Page, RenderFlags, RenderOptions};
+#[cfg(windows)]
+pub use placed::DeviceContext;
+pub use placed::{Placement, Rotation, render_placed};
 pub use text::{CharInfo, TextPage};
 pub use tile::{LayerFilter, PageSurface, PixelRect, TILE_SIZE, render_rect, render_rect_filtered};

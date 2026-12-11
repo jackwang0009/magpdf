@@ -56,6 +56,13 @@ describe('快捷键映射', () => {
     );
   });
 
+  it('《交互设计》第 8 节的打印：Ctrl+P', () => {
+    expect(defaultShortcutMap.resolve(key('p', { ctrlKey: true }))).toBe('file.print');
+    expect(defaultShortcutMap.comboFor('file.print')).toBe('Ctrl+P');
+    // 单按 P 不是打印
+    expect(defaultShortcutMap.resolve(key('p'))).not.toBe('file.print');
+  });
+
   it('v1.0 的 7 个工具键都能映射到工具命令', () => {
     for (const tool of v1Tools) {
       expect(defaultShortcutMap.resolve(key(tool.key.toLowerCase()))).toBe(`tool.${tool.id}`);

@@ -6,6 +6,14 @@ import type {
   EditResult,
   EditTransformParams,
   PageInsertParams,
+  PrintPreview,
+  PrintPreviewParams,
+  PrintSettings,
+  PrintStartParams,
+  PrinterCapabilities,
+  PrinterCapabilitiesParams,
+  PrinterInfo,
+  PrinterPropertiesParams,
   SplitGridParams,
 } from '@magpdf/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -1525,7 +1533,12 @@ describe('EngineSession：批量生成', () => {
     });
 
     const result = engine.open('未命名-1.pdf', [plainPage(40), plainPage(41)], true);
-    engine.transport.emit(EVENT.JOB_DONE, { jobId: 7, kind: 'batchSerial', document: result });
+    engine.transport.emit(EVENT.JOB_DONE, {
+      jobId: 7,
+      kind: 'batchSerial',
+      document: result,
+      pages: 2,
+    });
     await flush();
     expect(store.getState().runningJob).toBeNull();
     expect(store.getState().documentOrder).toEqual(['engine-1', 'engine-2']);
@@ -1587,6 +1600,7 @@ describe('EngineSession：批量生成', () => {
     const { session } = await attached();
     expect(session.batch).toBeUndefined();
     expect(session.split).toBeUndefined();
+    expect(session.print).toBeUndefined();
     expect(session.cancelJob).toBeUndefined();
   });
 });
@@ -1646,7 +1660,12 @@ describe('EngineSession：按网格拆分', () => {
 
     const pages = Array.from({ length: 12 }, (_, index) => plainPage(50 + index));
     const result = engine.open('未命名-2.pdf', pages, true);
-    engine.transport.emit(EVENT.JOB_DONE, { jobId: 12, kind: 'splitGrid', document: result });
+    engine.transport.emit(EVENT.JOB_DONE, {
+      jobId: 12,
+      kind: 'splitGrid',
+      document: result,
+      pages: 12,
+    });
     await flush();
     expect(store.getState().runningJob).toBeNull();
     expect(store.getState().statusMessage?.text).toBe(format(t.split.done, { n: 12 }));
@@ -1686,5 +1705,267 @@ describe('EngineSession：按网格拆分', () => {
     session.cancelJob!(1);
     expect(cancelled).toEqual([1]);
     await expect(session.split!.start('engine-1', [], grid)).rejects.toThrow(t.split.unavailable);
+  });
+});
+
+describe('EngineSession：打印', () => {
+  const printer: PrinterInfo = {
+    name: 'Office',
+    driver: 'Generic',
+    isDefault: true,
+    status: 'ready',
+    toFile: false,
+  };
+  const capabilities: PrinterCapabilities = {
+    papers: [{ id: 9, name: 'A4', width: 595.3, height: 841.9 }],
+    paperId: 9,
+    dpi: [600, 600],
+    duplex: true,
+    color: true,
+    collate: true,
+    maxCopies: 999,
+    label: false,
+    devmode: 'T2ZmaWNl',
+    remembered: { offsetMm: null, paper: null },
+  };
+  const settings: PrintSettings = {
+    printer: 'Office',
+    devmode: 'T2ZmaWNl',
+    paperId: 9,
+    copies: 2,
+    collate: true,
+    scale: { mode: 'shrink' },
+    duplex: 'none',
+    color: 'color',
+    annotations: 'docAndAnnots',
+    offsetMm: [0, 0],
+    asImage: false,
+    label: false,
+  };
+  const preview: PrintPreview = {
+    png: 'AAAA',
+    paper: [595.3, 841.9],
+    printable: [8, 8, 587, 834],
+    placement: [8, 8, 587, 834],
+    rotated: false,
+    scale: 1,
+    clipped: false,
+    sizeMismatch: false,
+    fitScale: 1,
+  };
+
+  /** 五个命令都接上，记下收到的参数。 */
+  function printOptions(jobId: number | null = 31) {
+    const calls = {
+      capabilities: [] as PrinterCapabilitiesParams[],
+      properties: [] as PrinterPropertiesParams[],
+      preview: [] as PrintPreviewParams[],
+      start: [] as PrintStartParams[],
+      cancelled: [] as number[],
+    };
+    const options: Partial<EngineSessionOptions> = {
+      listPrinters: () => Promise.resolve([printer]),
+      printerCapabilities: (params) => {
+        calls.capabilities.push(params);
+        return Promise.resolve(capabilities);
+      },
+      printerProperties: (params) => {
+        calls.properties.push(params);
+        return Promise.resolve('bmV3');
+      },
+      printPreview: (params) => {
+        calls.preview.push(params);
+        return Promise.resolve(preview);
+      },
+      startPrint: (params) => {
+        calls.start.push(params);
+        return Promise.resolve(jobId);
+      },
+      cancelJob: (id) => {
+        calls.cancelled.push(id);
+        return Promise.resolve();
+      },
+    };
+    return { calls, options };
+  }
+
+  it('打印机列表、能力、属性原样转发；没有驱动设置时发 null', async () => {
+    const { calls, options } = printOptions();
+    const { session } = await attached(options);
+    const print = session.print!;
+    expect(await print.printers()).toEqual([printer]);
+    expect(await print.capabilities('Office')).toEqual(capabilities);
+    await print.capabilities('Office', 'T2ZmaWNl');
+    expect(await print.properties('Office', null)).toBe('bmV3');
+    await print.properties('Office', 'T2ZmaWNl');
+    expect(calls.capabilities).toEqual([
+      { printer: 'Office', devmode: null },
+      { printer: 'Office', devmode: 'T2ZmaWNl' },
+    ]);
+    expect(calls.properties).toEqual([
+      { printer: 'Office', devmode: null },
+      { printer: 'Office', devmode: 'T2ZmaWNl' },
+    ]);
+  });
+
+  it('预览把页序号换成 pageId，带着文档、设置和图的宽度；文档不在了、页不存在时拒绝', async () => {
+    const { calls, options } = printOptions();
+    const { session } = await attached(options);
+    expect(await session.print!.preview('engine-1', 2, settings, 340)).toEqual(preview);
+    expect(calls.preview).toEqual([{ docId: 1, pageId: 22, settings, width: 340 }]);
+    await expect(session.print!.preview('engine-9', 0, settings, 340)).rejects.toThrow(
+      t.print.unavailable,
+    );
+    await expect(session.print!.preview('engine-1', 9, settings, 340)).rejects.toThrow(
+      t.print.unavailable,
+    );
+    expect(calls.preview).toHaveLength(1);
+  });
+
+  it('开始打印：页序号换成 pageId（顺序和重复照给的），状态栏先按页数记进度，引擎报了份数之后换成它报的', async () => {
+    const { calls, options } = printOptions(31);
+    const { engine, store, session } = await attached(options);
+    expect(await session.print!.start('engine-1', [3, 0, 0], settings)).toBe(true);
+    expect(calls.start).toEqual([{ docId: 1, pageIds: [23, 20, 20], settings }]);
+    expect(store.getState().runningJob).toEqual({ jobId: 31, kind: 'print', done: 0, total: 3 });
+    engine.transport.emit(EVENT.JOB_PROGRESS, { jobId: 31, kind: 'print', done: 2, total: 6 });
+    expect(store.getState().runningJob).toEqual({ jobId: 31, kind: 'print', done: 2, total: 6 });
+    // 别的任务的进度不管
+    engine.transport.emit(EVENT.JOB_PROGRESS, { jobId: 99, kind: 'print', done: 1, total: 2 });
+    expect(store.getState().runningJob).toMatchObject({ jobId: 31, done: 2 });
+  });
+
+  it('打印到文件的打印机用户取消了选文件：主进程回 null，不记进度，对话框得到 false', async () => {
+    const { options } = printOptions(null);
+    const { store, session } = await attached(options);
+    expect(await session.print!.start('engine-1', [0], settings)).toBe(false);
+    expect(store.getState().runningJob).toBeNull();
+  });
+
+  it('开始打印时文档不在了、没有要打的页：拒绝，不问主进程', async () => {
+    const { calls, options } = printOptions();
+    const { session } = await attached(options);
+    await expect(session.print!.start('engine-9', [0], settings)).rejects.toThrow(
+      t.print.unavailable,
+    );
+    await expect(session.print!.start('engine-1', [7], settings)).rejects.toThrow(
+      t.print.unavailable,
+    );
+    expect(calls.start).toEqual([]);
+  });
+
+  it('主进程拒绝时原因交给对话框，不记进度', async () => {
+    const { options } = printOptions();
+    const { store, session } = await attached({
+      ...options,
+      startPrint: () => Promise.reject({ code: 1001, message: '这台打印机脱机' }),
+    });
+    await expect(session.print!.start('engine-1', [0], settings)).rejects.toMatchObject({
+      message: '这台打印机脱机',
+    });
+    expect(store.getState().runningJob).toBeNull();
+  });
+
+  it('预览和开始打印排在这份文档已经提交的修改后面，打印的是改完的样子', async () => {
+    const order: string[] = [];
+    const { options } = printOptions();
+    const { engine, session, editor } = await attached({
+      ...options,
+      printPreview: () => {
+        order.push('预览');
+        return Promise.resolve(preview);
+      },
+      startPrint: () => {
+        order.push('打印');
+        return Promise.resolve(5);
+      },
+    });
+    const release = engine.transport.hold(METHOD.EDIT_TRANSFORM);
+    editor.transformObjects([{ page: 0, ids: ['p0-2'], matrix: translationMatrix(10, 0) }]);
+    await flush();
+    const previewing = session.print!.preview('engine-1', 0, settings, 340);
+    const starting = session.print!.start('engine-1', [0], settings);
+    await flush();
+    // 修改的应答还没回来，预览和打印都在等
+    expect(order).toEqual([]);
+    release();
+    await Promise.all([previewing, starting]);
+    expect(order).toEqual(['预览', '打印']);
+  });
+
+  it('做完了：状态栏写已发送到打印机，共几页；没有新文档，不去打开文档', async () => {
+    const { options } = printOptions(31);
+    const { engine, store, session } = await attached(options);
+    await session.print!.start('engine-1', [0, 1], settings);
+    engine.transport.emit(EVENT.JOB_DONE, { jobId: 31, kind: 'print', document: null, pages: 2 });
+    await flush();
+    expect(store.getState().runningJob).toBeNull();
+    expect(store.getState().statusMessage?.text).toBe(format(t.print.done, { n: 2 }));
+    expect(store.getState().documentOrder).toEqual(['engine-1']);
+  });
+
+  it('取消：任务照 cancel_job 取消，状态栏写已取消打印，不弹错误', async () => {
+    const { calls, options } = printOptions(31);
+    const { engine, store, session, notices } = await attached(options);
+    await session.print!.start('engine-1', [0], settings);
+    session.cancelJob!(31);
+    expect(calls.cancelled).toEqual([31]);
+    const before = notices.length;
+    engine.transport.emit(EVENT.JOB_FAILED, {
+      jobId: 31,
+      kind: 'print',
+      message: '已取消',
+      cancelled: true,
+    });
+    expect(store.getState().runningJob).toBeNull();
+    expect(store.getState().statusMessage?.text).toBe(t.print.cancelled);
+    expect(notices.slice(before)).toEqual([]);
+  });
+
+  it('失败的提示写“打印没有完成”和原因', async () => {
+    const { options } = printOptions(41);
+    const { engine, store, session, notices } = await attached(options);
+    await session.print!.start('engine-1', [0], settings);
+    engine.transport.emit(EVENT.JOB_FAILED, {
+      jobId: 41,
+      kind: 'print',
+      message: '打印机脱机',
+      cancelled: false,
+    });
+    expect(store.getState().runningJob).toBeNull();
+    expect(notices.at(-1)).toEqual({
+      kind: 'error',
+      message: format(t.print.failed, { reason: '打印机脱机' }),
+    });
+  });
+
+  it('任务结束得比开始的返回还早时不再显示进度', async () => {
+    const { options } = printOptions();
+    const { engine, store, session } = await attached({
+      ...options,
+      startPrint: () => {
+        engine.transport.emit(EVENT.JOB_DONE, {
+          jobId: 6,
+          kind: 'print',
+          document: null,
+          pages: 1,
+        });
+        return Promise.resolve(6);
+      },
+    });
+    await session.print!.start('engine-1', [0], settings);
+    expect(store.getState().runningJob).toBeNull();
+    expect(store.getState().statusMessage?.text).toBe(format(t.print.done, { n: 1 }));
+  });
+
+  it('五个命令没给全就没有打印；只有打印时也能取消任务', async () => {
+    const { options } = printOptions();
+    const { printPreview: _omitted, ...fourOnly } = options;
+    const four = await attached(fourOnly);
+    expect(four.session.print).toBeUndefined();
+    expect(four.session.cancelJob).toBeDefined();
+    const none = await attached({ cancelJob: () => Promise.resolve() });
+    expect(none.session.print).toBeUndefined();
+    expect(none.session.cancelJob).toBeUndefined();
   });
 });

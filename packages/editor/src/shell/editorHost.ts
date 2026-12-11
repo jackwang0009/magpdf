@@ -1,5 +1,14 @@
 import { createContext, useContext } from 'react';
-import type { BatchCheckResult, JobKind, SplitGuess, SplitMargins } from '@magpdf/protocol';
+import type {
+  BatchCheckResult,
+  JobKind,
+  PrintPreview,
+  PrintSettings,
+  PrinterCapabilities,
+  PrinterInfo,
+  SplitGuess,
+  SplitMargins,
+} from '@magpdf/protocol';
 import type { TileProvider } from '../canvas/tileProvider';
 import type { DocumentEditor } from '../document/documentEditor';
 import type { OcrLanguage } from '../document/ocr';
@@ -112,7 +121,9 @@ export interface EditorHost {
   readonly batch?: BatchHost;
   /** 按网格拆分页面（方案 11.7）。宿主没有这一项时页面菜单里没有“按网格拆分…”。 */
   readonly split?: SplitHost;
-  /** 取消正在进行的任务（批量生成、拆分，store 的 `runningJob`）。随后任务按取消结束。 */
+  /** 打印（方案 9.4）。宿主没有这一项时文件菜单里的“打印…”不能用。 */
+  readonly print?: PrintHost;
+  /** 取消正在进行的任务（批量生成、拆分、打印，store 的 `runningJob`）。随后任务按取消结束。 */
   cancelJob?(jobId: number): void;
 }
 
@@ -123,7 +134,7 @@ export interface BatchParams {
   readonly step: number;
 }
 
-/** 正在进行的任务：批量生成或者拆分（状态栏上显示进度）。 */
+/** 正在进行的任务：批量生成、拆分或者打印（状态栏上显示进度）。 */
 export interface RunningJob {
   readonly jobId: number;
   readonly kind: JobKind;
@@ -160,6 +171,39 @@ export interface SplitHost {
    * 显示。进度在 store 的 `runningJob`，取消用 {@link EditorHost.cancelJob}，做完了新文档自动打开。
    */
   start(documentId: string, pages: readonly number[], grid: SplitGrid): Promise<void>;
+}
+
+/**
+ * 打印（《交互设计》6.3、方案 9.4）：打印机的事（列表、纸张、驱动设置）由主进程问 Windows，预览由引擎按设置把页面
+ * 排在纸上画出来，打印在任务进程里做。页都是页序号（从 0 数）：宿主在这一刻就换成 pageId，排在这份文档已经提交的
+ * 修改后面问引擎，打印的是改完的样子。出错时以可以直接显示的原因拒绝。
+ */
+export interface PrintHost {
+  /** 系统里装的打印机，默认打印机在最前；一台都没有时是空的。 */
+  printers(): Promise<readonly PrinterInfo[]>;
+  /**
+   * 这台打印机的纸张、分辨率、能不能双面等。`devmode` 是驱动设置（上一次 {@link properties} 返回的），
+   * 不给时按驱动的默认值。
+   */
+  capabilities(printer: string, devmode?: string | null): Promise<PrinterCapabilities>;
+  /** 弹驱动自己的设置对话框；返回改过的驱动设置，用户取消时是 null。 */
+  properties(printer: string, devmode?: string | null): Promise<string | null>;
+  /**
+   * 第 `page` 页按 `settings` 排在纸上的样子：整张纸的 PNG，加上页面落在纸上的位置、哪里打不出来。`width` 是
+   * 预览图的像素宽度。
+   */
+  preview(
+    documentId: string,
+    page: number,
+    settings: PrintSettings,
+    width: number,
+  ): Promise<PrintPreview>;
+  /**
+   * 开始打印这几页（按打印的先后，可以重复、倒序）：在任务进程里做，编辑照常。进度在 store 的 `runningJob`，
+   * 取消用 {@link EditorHost.cancelJob}，做完、失败、取消由宿主在状态栏说。开始了得到 true；打印到文件的打印机
+   * 用户在“存到哪里”那一步取消了，得到 false。开始不了时拒绝。
+   */
+  start(documentId: string, pages: readonly number[], settings: PrintSettings): Promise<boolean>;
 }
 
 export interface TemplateEntry {

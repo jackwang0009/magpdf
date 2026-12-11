@@ -10,6 +10,7 @@ members = [
   "engine/magpdf-content",
   "engine/magpdf-cli",
   "engine/magpdf-ipc",
+  "engine/magpdf-print",
   "engine/magpdf-engine-proc",
   "engine/magpdf-fuzz",
   "apps/desktop/src-tauri",
@@ -32,6 +33,7 @@ magpdf-components = { path = "engine/magpdf-components" }
 magpdf-scan = { path = "engine/magpdf-scan" }
 magpdf-content = { path = "engine/magpdf-content" }
 magpdf-ipc = { path = "engine/magpdf-ipc" }
+magpdf-print = { path = "engine/magpdf-print" }
 
 # 通用（《工程规范》4：库用 thiserror，应用层用 anyhow，日志用 tracing）
 anyhow = "1"
@@ -68,6 +70,11 @@ windows = { version = "0.62", features = [
   "Win32_Security_Cryptography",
   "Win32_System_SystemInformation",
   "Win32_System_Console",
+  # 打印（方案 9.4）：打印机枚举和驱动设置、设备上下文和位图输出、打印任务
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_Printing",
+  "Win32_Storage_Xps",
+  "Win32_UI_WindowsAndMessaging",
 ] }
 
 # 桌面外壳（方案 3.4）：Tauri 2，界面跑在系统自带的 WebView2 里。文件对话框由主进程用 rfd 弹（方案 3.1），

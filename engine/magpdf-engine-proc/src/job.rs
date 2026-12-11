@@ -4,6 +4,7 @@
 //!
 //! 进度和结果按行写到标准输出（[`JobLine`]），主进程转成 `job.progress`、`job.done`、`job.failed` 事件。取消时
 //! 主进程直接结束这个进程；结果先写在同目录的临时文件里，做完才换成 `output`，半截的不会留在那里。
+//! 打印没有结果文件：页面直接送进打印队列，没有 `EndDoc` 就结束的任务系统会丢掉（见 [`print`]）。
 
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -11,7 +12,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use magpdf_engine::batch::{self, BatchError, SerialBatch};
 use magpdf_engine::split::{self, Grid, Margins, SplitError};
-use magpdf_ipc::messages::{JobLine, JobSpec};
+use magpdf_ipc::messages::{JobLine, JobSpec, PrintSettings};
 use pdfium_sys::Library;
 
 /// 读一行任务，做完。返回进程的退出码：做成了是 0。
@@ -52,6 +53,11 @@ pub fn run() -> Result<i32> {
                 label: label_size.map(|[width, height]| (width, height)),
             },
         ),
+        JobSpec::Print {
+            source,
+            settings,
+            output,
+        } => print(&source, &settings, output.as_deref()),
     };
     Ok(match outcome {
         Ok(pages) => {
@@ -105,6 +111,74 @@ fn split_grid(source: &str, output: &str, grid: Grid) -> Result<u32, String> {
     })?;
     write_result(output, &result.bytes)?;
     Ok(u32::try_from(result.pages).unwrap_or(u32::MAX))
+}
+
+/// 打印：`source` 是主进程用 `page.extract` 写的要打的那几页（已经是打印的先后，重复的页取了几份就打几次），
+/// 一页一页送进打印机，每送完一页写一行进度；`output` 只有打印到文件的打印机（Microsoft Print to PDF 之类）才用，
+/// 别的打印机给了也不理（给了会把输出改到文件里，纸就打不出来了）。返回的是一遍送了几页（份数不算）。
+///
+/// 取消是主进程直接结束这个进程：打印任务没有 `EndDoc` 就中断的话，系统的后台处理程序会丢掉它，不会留下
+/// 打了一半还继续出纸的任务。测试里拿 Print to PDF 验证了：被结束之后不会写出任何内容，但任务进程没了之后过
+/// 0.04–0.13 秒，后台处理程序会把输出文件建成一个空文件留在那里（原来有同名文件的话就是把它清空；任务还在做的
+/// 时候文件不存在，或者还是原来的内容），由主进程在取消、失败之后盯着、删掉这个空文件。
+/// 出错时设备上下文析构会 `AbortDoc`，情况一样。
+#[cfg(windows)]
+fn print(source: &str, settings: &PrintSettings, output: Option<&str>) -> Result<u32, String> {
+    use magpdf_ipc::messages::PrinterStatus;
+    use magpdf_print::PrintError;
+    use magpdf_print::check::check_settings;
+    use magpdf_print::render::{PrintRun, RenderStyle, print_document};
+    use magpdf_print::win::{prepare, printer_info};
+    use pdfium_sys::Document;
+
+    /// 打印队列里显示的任务名：不带文件名，免得文档的名字出现在系统的队列和日志里。
+    const JOB_TITLE: &str = "MagPDF 文档";
+
+    check_settings(settings).map_err(|error| error.to_string())?;
+    let info = printer_info(&settings.printer).map_err(|error| error.to_string())?;
+    let target = if info.to_file {
+        let path = output.ok_or("这台打印机是打印到文件的，没有指定要存到哪里")?;
+        Some(Path::new(path))
+    } else {
+        None
+    };
+    let bytes = std::fs::read(source).map_err(|error| format!("读不到要打印的页：{error}"))?;
+    let lib = Library::init().map_err(|error| format!("PDFium 没能启动：{error}"))?;
+    let doc = Document::load_bytes(&lib, bytes, None)
+        .map_err(|error| format!("要打印的页打不开：{error}"))?;
+    let page_count = doc.page_count();
+    let prepared = prepare(&settings.printer, settings).map_err(|error| error.to_string())?;
+    let run = PrintRun {
+        printer: &settings.printer,
+        devmode: &prepared.devmode,
+        title: JOB_TITLE,
+        output: target,
+        scale: settings.scale,
+        offset_mm: settings.offset_mm,
+        style: RenderStyle::new(settings.color, settings.annotations, settings.label),
+        as_image: settings.as_image,
+        copies: prepared.software_copies,
+        collate: settings.collate,
+    };
+    print_document(&doc, page_count, &run, |done, total| {
+        emit(&JobLine::Progress { done, total });
+    })
+    .map_err(|error| {
+        // 脱机的打印机开不了任务时，系统只给一个看不懂的错误码，换成用户能照着办的说法
+        let offline = matches!(error, PrintError::Os { .. })
+            && printer_info(&settings.printer)
+                .is_ok_and(|now| now.status == PrinterStatus::Offline);
+        if offline {
+            PrintError::Offline(settings.printer.clone()).to_string()
+        } else {
+            error.to_string()
+        }
+    })
+}
+
+#[cfg(not(windows))]
+fn print(_source: &str, _settings: &PrintSettings, _output: Option<&str>) -> Result<u32, String> {
+    Err("打印只能在 Windows 上做".to_owned())
 }
 
 /// 先写同目录的临时文件，写完再换成 `output`：取消时半截的不会留在那里。

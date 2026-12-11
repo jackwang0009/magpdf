@@ -2001,6 +2001,7 @@ dependencies = [
  "base64 0.21.7",
  "image",
  "magpdf-ipc",
+ "magpdf-print",
  "rfd",
  "serde",
  "serde_json",
@@ -2040,6 +2041,7 @@ dependencies = [
  "image",
  "magpdf-engine",
  "magpdf-ipc",
+ "magpdf-print",
  "magpdf-scan",
  "pdfium-sys",
  "png 0.17.16",
@@ -2075,6 +2077,17 @@ dependencies = [
  "tokio",
  "tracing",
  "ts-rs",
+ "windows",
+]
+
+[[package]]
+name = "magpdf-print"
+version = "0.1.0"
+dependencies = [
+ "base64 0.21.7",
+ "magpdf-ipc",
+ "pdfium-sys",
+ "thiserror 2.0.21",
  "windows",
 ]
 

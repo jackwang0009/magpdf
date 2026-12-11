@@ -103,7 +103,13 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
               },
             ] satisfies MenuItem[])
           : []),
-        { id: 'print', label: t.menuItems.print, disabled: true },
+        // 打印走宿主给的打印通道：没有（浏览器里、测试里）时和以前一样灰着；有了也要是引擎打开的文档
+        {
+          id: 'print',
+          label: t.menuItems.print,
+          command: 'file.print',
+          disabled: !editable || !host?.print,
+        },
         { id: 'sep3', label: '', separator: true },
         { id: 'exit', label: t.menuItems.exit, command: 'file.exit', disabled: !host?.exit },
       ],

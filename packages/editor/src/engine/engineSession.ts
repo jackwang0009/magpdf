@@ -52,6 +52,14 @@ import type {
   PageMoveParams,
   PageRotateParams,
   PageSetCropBoxParams,
+  PrintPreview,
+  PrintPreviewParams,
+  PrintSettings,
+  PrintStartParams,
+  PrinterCapabilities,
+  PrinterCapabilitiesParams,
+  PrinterInfo,
+  PrinterPropertiesParams,
   RenderThumbnailParams,
   RenderThumbnailResult,
   RpcError,
@@ -96,6 +104,7 @@ import type {
   BatchParams,
   EditorHost,
   HostNotice,
+  PrintHost,
   RecoverableDocument,
   RecoveryHost,
   SplitGrid,
@@ -107,6 +116,7 @@ import type {
 import type { SettingsHost } from '../settings';
 import type { EditorStore } from '../store/editorStore';
 import { EngineTileProvider } from './engineTileProvider';
+import { jobWords } from './jobWords';
 import { engineIds, objectId, pageOfObject } from './objectIds';
 import { describeError, isEngineRestarted, isRpcError } from './transport';
 import type { EngineEvent, EngineTransport } from './transport';
@@ -175,6 +185,20 @@ export interface EngineSessionOptions {
    * 不给就没有拆分。
    */
   readonly startSplit?: (params: SplitGridParams) => Promise<number>;
+  /**
+   * 打印（方案 9.4）的五个主进程命令，五个都给了才有打印。`listPrinters`（`printers_list`）：系统里的打印机，默认的
+   * 在最前；`printerCapabilities`（`printer_capabilities`）、`printerProperties`（`printer_properties`，弹驱动的
+   * 设置对话框）问 Windows；`printPreview`（`print_preview`）把一页按设置排在纸上画出来；`startPrint`
+   * （`print_start`）让引擎写快照、起任务进程，返回任务编号，打印到文件的打印机用户取消了存到哪里时是 null。
+   * 进度和结果走 `job.*` 事件。出错时以可以直接显示的原因拒绝。
+   */
+  readonly listPrinters?: () => Promise<readonly PrinterInfo[]>;
+  readonly printerCapabilities?: (
+    params: PrinterCapabilitiesParams,
+  ) => Promise<PrinterCapabilities>;
+  readonly printerProperties?: (params: PrinterPropertiesParams) => Promise<string | null>;
+  readonly printPreview?: (params: PrintPreviewParams) => Promise<PrintPreview>;
+  readonly startPrint?: (params: PrintStartParams) => Promise<number | null>;
   /** 取消任务：主进程结束任务进程，随后来 `job.failed`。 */
   readonly cancelJob?: (jobId: number) => Promise<void>;
   /** 订阅“用户要关掉程序”（主进程拦下了关窗）。返回取消订阅的函数。不给就没有关窗前的询问。 */
@@ -297,6 +321,8 @@ export class EngineSession implements EditorHost {
   readonly batch?: BatchHost;
   /** 按网格拆分（见 {@link EditorHost.split}）。主进程起不了任务进程时没有。 */
   readonly split?: SplitHost;
+  /** 打印（见 {@link EditorHost.print}）。五个打印命令没有给全时没有。 */
+  readonly print?: PrintHost;
   /** 取消任务（见 {@link EditorHost.cancelJob}）。 */
   readonly cancelJob?: (jobId: number) => void;
   /** 做完了的任务：`job.done`、`job.failed` 可能比开始任务的返回先到，那样就不再记进度。 */
@@ -325,8 +351,8 @@ export class EngineSession implements EditorHost {
       this.insertPagesFromFile = (documentId, at) =>
         this.insertFromFile(documentId, at, insertPagesFromFile);
     }
-    const { startBatch, startSplit, cancelJob } = options;
-    if (cancelJob && (startBatch || startSplit)) {
+    const { startBatch, startSplit, startPrint, cancelJob } = options;
+    if (cancelJob && (startBatch || startSplit || startPrint)) {
       this.cancelJob = (jobId) => void cancelJob(jobId).catch(() => undefined);
     }
     if (startBatch && cancelJob) {
@@ -339,6 +365,19 @@ export class EngineSession implements EditorHost {
       this.split = {
         detect: (documentId, page) => this.detectGrid(documentId, page),
         start: (documentId, pages, grid) => this.startSplit(documentId, pages, grid, startSplit),
+      };
+    }
+    const { listPrinters, printerCapabilities, printerProperties, printPreview } = options;
+    if (listPrinters && printerCapabilities && printerProperties && printPreview && startPrint) {
+      this.print = {
+        printers: listPrinters,
+        capabilities: (printer, devmode) =>
+          printerCapabilities({ printer, devmode: devmode ?? null }),
+        properties: (printer, devmode) => printerProperties({ printer, devmode: devmode ?? null }),
+        preview: (documentId, page, settings, width) =>
+          this.previewPrint(documentId, page, settings, width, printPreview),
+        start: (documentId, pages, settings) =>
+          this.startPrint(documentId, pages, settings, startPrint),
       };
     }
     if (options.exitRequests && options.exitApp) {
@@ -906,14 +945,21 @@ export class EngineSession implements EditorHost {
    * 提取页面：排在这份文档的修改命令后面（存的是改完的样子），主进程弹对话框、让引擎存成新文件。成功了状态栏
    * 说一声，失败弹提示；用户取消、失败时得到 false。
    */
-  /** 排在这份文档已经提交的修改后面问引擎，模板是改完的样子。 */
-  private afterEdits<T>(documentId: string, ask: (docId: number) => Promise<T>): Promise<T> {
+  /**
+   * 排在这份文档已经提交的修改后面问引擎，问的是改完的样子（批量生成的模板、拆分和打印的页面）。文档不在了、
+   * 引擎正在重启时以 `unavailable` 拒绝。
+   */
+  private afterEdits<T>(
+    documentId: string,
+    ask: (docId: number) => Promise<T>,
+    unavailable: string = t.batch.unavailable,
+  ): Promise<T> {
     const document = this.documents.get(documentId);
-    if (!document) return Promise.reject(new Error(t.batch.unavailable));
+    if (!document) return Promise.reject(new Error(unavailable));
     return new Promise<T>((resolve, reject) => {
       document.queue = document.queue.then(async () => {
         try {
-          if (document.docId === null) throw new Error(t.batch.unavailable);
+          if (document.docId === null) throw new Error(unavailable);
           resolve(await ask(document.docId));
         } catch (error) {
           reject(error);
@@ -978,6 +1024,49 @@ export class EngineSession implements EditorHost {
       }),
     );
     this.track(jobId, 'splitGrid', pageIds.length * grid.cols * grid.rows);
+  }
+
+  /**
+   * 第 `page` 页（从 0 数）按 `settings` 排在纸上的预览。页序号马上换成 pageId，问的时候排在这份文档已经提交的
+   * 修改后面。预览不是修改，不动版本号。
+   */
+  private previewPrint(
+    documentId: string,
+    page: number,
+    settings: PrintSettings,
+    width: number,
+    preview: NonNullable<EngineSessionOptions['printPreview']>,
+  ): Promise<PrintPreview> {
+    const [pageId] = this.pageIdsOf(documentId, [page]) ?? [];
+    if (pageId === undefined) return Promise.reject(new Error(t.print.unavailable));
+    return this.afterEdits(
+      documentId,
+      (docId) => preview({ docId, pageId, settings, width }),
+      t.print.unavailable,
+    );
+  }
+
+  /**
+   * 打印这几页（页序号从 0 数，按打印的先后，可以重复）：页序号马上换成 pageId，排在已经提交的修改后面让主进程
+   * 写快照、起任务进程（打印的是改完的样子，打印期间编辑照常）。开始了状态栏显示进度（总数先按页数记，引擎
+   * 报了份数之后换成它报的）；打印到文件的打印机用户取消了存到哪里时得到 false。
+   */
+  private async startPrint(
+    documentId: string,
+    pages: readonly number[],
+    settings: PrintSettings,
+    start: NonNullable<EngineSessionOptions['startPrint']>,
+  ): Promise<boolean> {
+    const pageIds = this.pageIdsOf(documentId, pages);
+    if (!pageIds) throw new Error(t.print.unavailable);
+    const jobId = await this.afterEdits(
+      documentId,
+      (docId) => start({ docId, pageIds, settings }),
+      t.print.unavailable,
+    );
+    if (jobId === null) return false;
+    this.track(jobId, 'print', pageIds.length);
+    return true;
   }
 
   /** 任务开始了：状态栏显示进度（任务已经结束了的话不显示）。 */
@@ -1870,12 +1959,17 @@ export class EngineSession implements EditorHost {
       case EVENT.JOB_DONE: {
         const done = event.params as JobDone;
         this.onJobEnded(done.jobId);
-        const words = done.kind === 'splitGrid' ? t.split : t.batch;
+        // 页数：有新文档的（批量生成、拆分）以打开的文档为准，打印是送进打印队列的页数
+        const message = format(jobWords(done.kind).done, {
+          n: done.document?.pageCount ?? done.pages,
+        });
+        if (!done.document) {
+          // 打印没有新文档：状态栏说一声就够了
+          this.store.getState().setStatusMessage(message);
+          break;
+        }
         this.adopt(done.document).then(
-          () =>
-            this.store
-              .getState()
-              .setStatusMessage(format(words.done, { n: done.document.pageCount })),
+          () => this.store.getState().setStatusMessage(message),
           (error: unknown) =>
             this.notify('error', format(t.host.openFailed, { reason: describeError(error) })),
         );
@@ -1884,7 +1978,7 @@ export class EngineSession implements EditorHost {
       case EVENT.JOB_FAILED: {
         const failed = event.params as JobFailed;
         this.onJobEnded(failed.jobId);
-        const words = failed.kind === 'splitGrid' ? t.split : t.batch;
+        const words = jobWords(failed.kind);
         if (failed.cancelled) this.store.getState().setStatusMessage(words.cancelled);
         else this.notify('error', format(words.failed, { reason: failed.message }));
         break;

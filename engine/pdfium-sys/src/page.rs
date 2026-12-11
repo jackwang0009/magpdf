@@ -64,6 +64,8 @@ impl RenderFlags {
     pub const NO_SMOOTH_TEXT: Self = Self(raw::FPDF_RENDER_NO_SMOOTHTEXT);
     pub const NO_SMOOTH_IMAGE: Self = Self(raw::FPDF_RENDER_NO_SMOOTHIMAGE);
     pub const NO_SMOOTH_PATH: Self = Self(raw::FPDF_RENDER_NO_SMOOTHPATH);
+    /// 灰度输出：颜色在画之前换成灰度，位图和设备上下文都认。
+    pub const GRAYSCALE: Self = Self(raw::FPDF_GRAYSCALE);
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)

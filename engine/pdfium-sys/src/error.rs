@@ -15,6 +15,8 @@ pub enum Error {
     Bitmap { width: u32, height: u32 },
     #[error("渲染尺寸无效：{width}x{height}")]
     InvalidSize { width: u32, height: u32 },
+    #[error("把页面画到设备上下文失败")]
+    RenderToDevice,
     #[error("重新生成页面内容流失败")]
     GenerateContent,
     #[error("保存文档失败")]

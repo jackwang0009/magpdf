@@ -1,0 +1,149 @@
+import { useId } from 'react';
+import type { PrintPreview } from '@magpdf/protocol';
+import { format, t } from '../i18n';
+import { clippedPath, sheetSize } from './previewGeometry';
+
+/** 预览框（CSS 像素）：整张纸按比例放进这个框。 */
+export const PREVIEW_BOX_WIDTH = 340;
+export const PREVIEW_BOX_HEIGHT = 400;
+/** 还没有预览时的纸张（A4 的比例）。 */
+const PLACEHOLDER = { width: 240, height: 340 };
+/** 红色斜线的间距和线宽（CSS 像素）。 */
+const HATCH_GAP_PX = 6;
+const HATCH_STROKE_PX = 1.2;
+
+/**
+ * 打印预览：整张纸的位图，上面叠一层 SVG——可打印区域的虚线框，和页面落在可打印区域外面（打不出来）的部分用
+ * 红色斜线标出来。下面是在要打印的页之间翻页的“第 i / n 页”。
+ */
+export function PrintPreviewPane({
+  preview,
+  loading,
+  problem,
+  waiting,
+  page,
+  index,
+  count,
+  onTurn,
+}: {
+  /** 最近一次画好的预览；设置变了、新的还在路上时还是它（压暗显示） */
+  readonly preview: PrintPreview | null;
+  readonly loading: boolean;
+  /** 预览没有画成：原因 */
+  readonly problem: string | null;
+  /** 设置还没填对，没有预览可看 */
+  readonly waiting: boolean;
+  /** 预览的是文档的第几页（从 0 数）；没有时是 null */
+  readonly page: number | null;
+  /** 在要打印的页里翻到第几个（从 0 数）、一共几个 */
+  readonly index: number;
+  readonly count: number;
+  readonly onTurn: (delta: -1 | 1) => void;
+}) {
+  const patternId = `hatch-${useId().replace(/[^\w-]/g, '')}`;
+  const image = problem || waiting ? null : preview;
+  const sheet = image ? sheetSize(image.paper, PREVIEW_BOX_WIDTH, PREVIEW_BOX_HEIGHT) : PLACEHOLDER;
+  const message = problem
+    ? format(t.print.previewFailed, { reason: problem })
+    : waiting
+      ? t.print.previewWaiting
+      : loading
+        ? t.print.previewLoading
+        : null;
+  const path = image ? clippedPath(image) : null;
+  // 斜线的间距按屏幕上的像素算，换成纸张的单位（pt）
+  const unit = image ? image.paper[0] / sheet.width : 1;
+  return (
+    <div className="mg-print-preview">
+      <figure className="mg-print-figure" aria-label={t.print.preview} aria-busy={loading}>
+        <div
+          className={`mg-print-sheet${image ? '' : ' mg-print-blank'}${loading ? ' mg-print-stale' : ''}`}
+          style={{ width: sheet.width, aspectRatio: `${sheet.width} / ${sheet.height}` }}
+        >
+          {image ? (
+            <>
+              <img
+                src={`data:image/png;base64,${image.png}`}
+                alt={page === null ? '' : format(t.print.previewAlt, { n: page + 1 })}
+                draggable={false}
+              />
+              <svg
+                viewBox={`0 0 ${image.paper[0]} ${image.paper[1]}`}
+                preserveAspectRatio="none"
+                aria-hidden
+              >
+                <defs>
+                  <pattern
+                    id={patternId}
+                    patternUnits="userSpaceOnUse"
+                    width={HATCH_GAP_PX * unit}
+                    height={HATCH_GAP_PX * unit}
+                    patternTransform="rotate(45)"
+                  >
+                    <line
+                      className="mg-print-hatch"
+                      x1={0}
+                      y1={0}
+                      x2={0}
+                      y2={HATCH_GAP_PX * unit}
+                      strokeWidth={HATCH_STROKE_PX * unit}
+                    />
+                  </pattern>
+                </defs>
+                <rect
+                  className="mg-print-printable"
+                  x={image.printable[0]}
+                  y={image.printable[1]}
+                  width={Math.max(0, image.printable[2] - image.printable[0])}
+                  height={Math.max(0, image.printable[3] - image.printable[1])}
+                  vectorEffect="non-scaling-stroke"
+                />
+                {path ? (
+                  <path
+                    className="mg-print-clipped"
+                    d={path}
+                    fillRule="evenodd"
+                    fill={`url(#${patternId})`}
+                  />
+                ) : null}
+              </svg>
+            </>
+          ) : null}
+          {message ? (
+            <p className="mg-print-sheet-message" role="status">
+              {message}
+            </p>
+          ) : null}
+        </div>
+      </figure>
+      {count > 0 ? (
+        <div className="mg-print-pager">
+          <button
+            type="button"
+            aria-label={t.print.previous}
+            title={t.print.previous}
+            disabled={index <= 0}
+            onClick={() => onTurn(-1)}
+          >
+            ‹
+          </button>
+          <span>{format(t.print.pager, { i: index + 1, n: count })}</span>
+          <button
+            type="button"
+            aria-label={t.print.next}
+            title={t.print.next}
+            disabled={index >= count - 1}
+            onClick={() => onTurn(1)}
+          >
+            ›
+          </button>
+        </div>
+      ) : null}
+      {image?.clipped ? (
+        <p className="mg-print-clipped-note">
+          {path ? t.print.clippedNote : t.print.clippedOutsideNote}
+        </p>
+      ) : null}
+    </div>
+  );
+}

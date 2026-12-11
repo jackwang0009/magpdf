@@ -3,6 +3,7 @@ import type { DocInfo } from "./DocInfo";
 import type { JobKind } from "./JobKind";
 
 /**
- * `job.done` 事件的参数：任务的结果已经作为新文档（草稿）打开。
+ * `job.done` 事件的参数。批量生成、拆分的结果已经作为新文档（草稿）打开，`document` 是它；打印没有新文档，
+ * `document` 为 null。`pages` 是结果的页数（打印是送进打印队列的页数，几份只算一遍）。
  */
-export type JobDone = { jobId: number, kind: JobKind, document: DocInfo, };
+export type JobDone = { jobId: number, kind: JobKind, document: DocInfo | null, pages: number, };

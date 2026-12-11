@@ -7,7 +7,7 @@ import type { DocumentEditor } from '../document/documentEditor';
 import { t } from '../i18n';
 import { editorStore } from '../store/editorStore';
 import { EditorHostContext } from './editorHost';
-import type { EditorHost } from './editorHost';
+import type { EditorHost, PrintHost } from './editorHost';
 import { MenuBar } from './MenuBar';
 import { ShellContext } from './shellContext';
 import type { ShellCommands } from './shellContext';
@@ -217,5 +217,72 @@ describe('菜单栏：页面', () => {
   it('模拟文档、宿主做不了的都是灰的', () => {
     const view = openPageMenu(engineHost, []);
     for (const label of labels) expect(item(view, label).disabled).toBe(true);
+  });
+});
+
+describe('菜单栏：打印', () => {
+  function openFileMenu(host: EditorHost | null, run: string[]): HTMLDivElement {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    const commands = {
+      run: (command: string) => {
+        run.push(command);
+        return true;
+      },
+    } as unknown as ShellCommands;
+    act(() =>
+      root!.render(
+        <ShellContext.Provider value={commands}>
+          <EditorHostContext.Provider value={host}>
+            <MenuBar workspace="freight" showRulers showFrameStats={false} />
+          </EditorHostContext.Provider>
+        </ShellContext.Provider>,
+      ),
+    );
+    const menu = [...container.querySelectorAll<HTMLButtonElement>('.mg-menu')].find(
+      (button) => button.textContent === t.menu.file,
+    )!;
+    act(() => menu.click());
+    return container;
+  }
+
+  const print: PrintHost = {
+    printers: () => Promise.resolve([]),
+    capabilities: () => Promise.reject(new Error('用不到')),
+    properties: () => Promise.resolve(null),
+    preview: () => Promise.reject(new Error('用不到')),
+    start: () => Promise.resolve(true),
+  };
+
+  it('宿主能打印、文档是引擎打开的：能点，写着 Ctrl+P，点了交给外壳执行', () => {
+    const run: string[] = [];
+    const view = openFileMenu({ ...engineHost, print }, run);
+    const printItem = item(view, t.menuItems.print);
+    expect(printItem.disabled).toBe(false);
+    expect(printItem.querySelector('.mg-menu-key')?.textContent).toBe('Ctrl+P');
+    act(() => printItem.click());
+    expect(run).toEqual(['file.print']);
+  });
+
+  it('宿主不能打印（没有打印通道）：灰着，点了没反应', () => {
+    const run: string[] = [];
+    const view = openFileMenu(engineHost, run);
+    expect(item(view, t.menuItems.print).disabled).toBe(true);
+    act(() => item(view, t.menuItems.print).click());
+    expect(run).toEqual([]);
+  });
+
+  it('文档是模拟的（宿主不认得）：灰着', () => {
+    const run: string[] = [];
+    const view = openFileMenu({ ...engineHost, print, documentEditor: () => undefined }, run);
+    expect(item(view, t.menuItems.print).disabled).toBe(true);
+    act(() => item(view, t.menuItems.print).click());
+    expect(run).toEqual([]);
+  });
+
+  it('没有宿主（浏览器里直接看界面）：灰着', () => {
+    const view = openFileMenu(null, []);
+    expect(item(view, t.menuItems.print).disabled).toBe(true);
   });
 });

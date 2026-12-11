@@ -1,0 +1,336 @@
+// @vitest-environment jsdom
+import { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import type { Root } from 'react-dom/client';
+import type { PrinterCapabilities, PrinterInfo } from '@magpdf/protocol';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import type { DocumentEditor } from '../document/documentEditor';
+import { format, t } from '../i18n';
+import { createEditorStore } from '../store/editorStore';
+import type { EditorStore } from '../store/editorStore';
+import { EditorShell } from './EditorShell';
+import type { EditorHost, PrintHost } from './editorHost';
+
+declare global {
+  // React 要求测试环境显式声明支持 act()
+  var IS_REACT_ACT_ENVIRONMENT: boolean | undefined;
+}
+
+/**
+ * jsdom 没有 ResizeObserver、WebGL 和模态对话框；这里给最小桩，让外壳挂载路径（含画布控制器）走到
+ * “WebGL2 不可用”的分支而不出错（和 `apps/desktop/src/App.test.tsx` 一样）。
+ */
+beforeAll(() => {
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  class StubResizeObserver {
+    observe(): void {}
+    unobserve(): void {}
+    disconnect(): void {}
+  }
+  globalThis.ResizeObserver ??= StubResizeObserver as unknown as typeof ResizeObserver;
+  const original = HTMLCanvasElement.prototype.getContext;
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (
+    this: HTMLCanvasElement,
+    contextId: string,
+    ...rest: unknown[]
+  ) {
+    if (contextId === 'webgl2') return null;
+    return (original as (...args: unknown[]) => unknown).call(this, contextId, ...rest);
+  } as unknown as HTMLCanvasElement['getContext']);
+  HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
+    this.open = true;
+  };
+  HTMLDialogElement.prototype.close ??= function (this: HTMLDialogElement) {
+    this.open = false;
+  };
+});
+
+let root: Root | null = null;
+let container: HTMLDivElement | null = null;
+
+afterEach(() => {
+  act(() => root?.unmount());
+  container?.remove();
+  root = null;
+  container = null;
+});
+
+const OFFICE: PrinterInfo = {
+  name: 'Office',
+  driver: 'Generic',
+  isDefault: true,
+  status: 'ready',
+  toFile: false,
+};
+const LABELER: PrinterInfo = {
+  name: 'Label',
+  driver: 'ZDesigner',
+  isDefault: false,
+  status: 'ready',
+  toFile: false,
+};
+const CAPS: PrinterCapabilities = {
+  papers: [{ id: 9, name: 'A4', width: 595.3, height: 841.9 }],
+  paperId: 9,
+  dpi: [600, 600],
+  duplex: true,
+  color: true,
+  collate: true,
+  maxCopies: 999,
+  label: false,
+  devmode: 'T2ZmaWNl',
+  remembered: { offsetMm: null, paper: null },
+};
+
+function fakePrint() {
+  const asked = { printers: 0, starts: [] as { pages: readonly number[]; printer: string }[] };
+  const print: PrintHost = {
+    printers: () => {
+      asked.printers++;
+      return Promise.resolve([OFFICE, LABELER]);
+    },
+    capabilities: () => Promise.resolve(CAPS),
+    properties: () => Promise.resolve(null),
+    preview: () =>
+      Promise.resolve({
+        png: 'AAAA',
+        paper: [595.3, 841.9],
+        printable: [8, 8, 587, 834],
+        placement: [8, 8, 587, 834],
+        rotated: false,
+        scale: 1,
+        clipped: false,
+        sizeMismatch: false,
+        fitScale: 1,
+      }),
+    start: (_documentId, pages, settings) => {
+      asked.starts.push({ pages, printer: settings.printer });
+      return Promise.resolve(true);
+    },
+  };
+  return { print, asked };
+}
+
+function snapshot(id: string, pages = 4) {
+  return {
+    id,
+    name: `${id}.pdf`,
+    dirty: false,
+    version: 0,
+    pages: Array.from({ length: pages }, (_, index) => ({
+      index,
+      width: 600,
+      height: 800,
+      objects: [],
+    })),
+  };
+}
+
+/** 挂上外壳：`engine` 是宿主认得（引擎打开）的文档 id。 */
+async function mount(options: { host: EditorHost | undefined; store: EditorStore }) {
+  container = document.createElement('div');
+  document.body.append(container);
+  root = createRoot(container);
+  await act(async () => {
+    root!.render(
+      <EditorShell
+        store={options.store}
+        storage={null}
+        demoDocuments={false}
+        {...(options.host ? { host: options.host } : {})}
+      />,
+    );
+  });
+  return container;
+}
+
+function hostWith(print: PrintHost | undefined, engineIds: readonly string[]): EditorHost {
+  return {
+    openDocument: () => Promise.resolve(),
+    tileProvider: () => undefined,
+    documentEditor: (id) => (engineIds.includes(id) ? ({} as DocumentEditor) : undefined),
+    onNotice: () => () => undefined,
+    ...(print ? { print } : {}),
+  };
+}
+
+/** 在窗口上按一次 Ctrl+P，返回这次按键有没有被外壳处理掉（拦下了浏览器自己的打印）。 */
+async function pressPrint(): Promise<boolean> {
+  const event = new KeyboardEvent('keydown', {
+    key: 'p',
+    ctrlKey: true,
+    bubbles: true,
+    cancelable: true,
+  });
+  await act(async () => {
+    window.dispatchEvent(event);
+    for (let i = 0; i < 3; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  return event.defaultPrevented;
+}
+
+const dialogs = () => document.querySelectorAll('.mg-print-dialog');
+
+async function settle() {
+  await act(async () => {
+    for (let i = 0; i < 4; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+describe('外壳：打印', () => {
+  it('Ctrl+P 打开打印对话框：当前文档、当前页、页数都带进去；再按一次不会再开一个', async () => {
+    const store = createEditorStore();
+    store.getState().openDocument(snapshot('engine-1'));
+    store.getState().setCurrentPage('engine-1', 2);
+    const { print, asked } = fakePrint();
+    await mount({ host: hostWith(print, ['engine-1']), store });
+
+    expect(await pressPrint()).toBe(true);
+    await settle();
+    expect(dialogs()).toHaveLength(1);
+    expect(asked.printers).toBe(1);
+    // 范围里写着页数和当前页
+    const dialogText = dialogs()[0]!.textContent ?? '';
+    expect(dialogText).toContain(t.print.title);
+    expect(dialogText).toContain(format(t.print.rangeAll, { n: 4 }));
+    expect(dialogText).toContain(format(t.print.rangeCurrent, { n: 3 }));
+
+    expect(await pressPrint()).toBe(true);
+    await settle();
+    expect(dialogs()).toHaveLength(1);
+    expect(asked.printers).toBe(1);
+  });
+
+  it('焦点在输入框里按 Ctrl+P：一样打开打印对话框，不落到浏览器自己的打印上', async () => {
+    const store = createEditorStore();
+    store.getState().openDocument(snapshot('engine-1'));
+    const { print } = fakePrint();
+    await mount({ host: hostWith(print, ['engine-1']), store });
+    const input = document.createElement('input');
+    document.body.append(input);
+    input.focus();
+    try {
+      const event = new KeyboardEvent('keydown', {
+        key: 'p',
+        ctrlKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      await act(async () => {
+        input.dispatchEvent(event);
+        for (let i = 0; i < 3; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(event.defaultPrevented).toBe(true);
+      await settle();
+      expect(dialogs()).toHaveLength(1);
+
+      // 输入框里别的快捷键还是留给输入框（Ctrl+A 全选文字，不是全选对象）
+      const selectAll = new KeyboardEvent('keydown', {
+        key: 'a',
+        ctrlKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      input.dispatchEvent(selectAll);
+      expect(selectAll.defaultPrevented).toBe(false);
+    } finally {
+      input.remove();
+    }
+  });
+
+  it('页面面板里选了不止一页：对话框里默认打印选中的页', async () => {
+    const store = createEditorStore();
+    store.getState().openDocument(snapshot('engine-1'));
+    store.getState().setPageSelection('engine-1', [3, 1]);
+    const { print, asked } = fakePrint();
+    await mount({ host: hostWith(print, ['engine-1']), store });
+    await pressPrint();
+    await settle();
+    const button = [
+      ...document.querySelectorAll<HTMLButtonElement>('.mg-print-dialog button'),
+    ].find((b) => b.textContent === t.print.start)!;
+    act(() => button.click());
+    await settle();
+    expect(asked.starts).toEqual([{ pages: [1, 3], printer: 'Office' }]);
+    expect(dialogs()).toHaveLength(0);
+  });
+
+  it('打印之后再开，先选上次用的打印机', async () => {
+    const store = createEditorStore();
+    store.getState().openDocument(snapshot('engine-1'));
+    const { print, asked } = fakePrint();
+    await mount({ host: hostWith(print, ['engine-1']), store });
+    await pressPrint();
+    await settle();
+    const select = document.querySelector<HTMLSelectElement>('.mg-print-dialog select')!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!;
+    act(() => {
+      setter.call(select, 'Label');
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await settle();
+    const start = [...document.querySelectorAll<HTMLButtonElement>('.mg-print-dialog button')].find(
+      (b) => b.textContent === t.print.start,
+    )!;
+    act(() => start.click());
+    await settle();
+    expect(asked.starts.map((call) => call.printer)).toEqual(['Label']);
+    expect(dialogs()).toHaveLength(0);
+
+    await pressPrint();
+    await settle();
+    expect(document.querySelector<HTMLSelectElement>('.mg-print-dialog select')?.value).toBe(
+      'Label',
+    );
+  });
+
+  it('取消：对话框关掉，不打印', async () => {
+    const store = createEditorStore();
+    store.getState().openDocument(snapshot('engine-1'));
+    const { print, asked } = fakePrint();
+    await mount({ host: hostWith(print, ['engine-1']), store });
+    await pressPrint();
+    await settle();
+    const cancel = [
+      ...document.querySelectorAll<HTMLButtonElement>('.mg-print-dialog button'),
+    ].find((b) => b.textContent === t.print.cancel)!;
+    act(() => cancel.click());
+    await settle();
+    expect(dialogs()).toHaveLength(0);
+    expect(asked.starts).toEqual([]);
+  });
+
+  it('宿主不能打印（没有打印通道）：不开对话框；按键照样拦下，不落到浏览器自己的打印上', async () => {
+    const store = createEditorStore();
+    store.getState().openDocument(snapshot('engine-1'));
+    await mount({ host: hostWith(undefined, ['engine-1']), store });
+    expect(await pressPrint()).toBe(true);
+    expect(dialogs()).toHaveLength(0);
+  });
+
+  it('文档是模拟的（宿主不认得）：不开对话框', async () => {
+    const store = createEditorStore();
+    store.getState().openDocument(snapshot('mock-1'));
+    const { print, asked } = fakePrint();
+    await mount({ host: hostWith(print, ['engine-1']), store });
+    expect(await pressPrint()).toBe(true);
+    expect(dialogs()).toHaveLength(0);
+    expect(asked.printers).toBe(0);
+  });
+
+  it('没有打开的文档：不开对话框', async () => {
+    const { print, asked } = fakePrint();
+    await mount({ host: hostWith(print, ['engine-1']), store: createEditorStore() });
+    expect(await pressPrint()).toBe(true);
+    expect(dialogs()).toHaveLength(0);
+    expect(asked.printers).toBe(0);
+  });
+
+  it('没有宿主（浏览器里直接看界面）：不开对话框', async () => {
+    const store = createEditorStore();
+    store.getState().openDocument(snapshot('mock-1'));
+    await mount({ host: undefined, store });
+    expect(await pressPrint()).toBe(true);
+    expect(dialogs()).toHaveLength(0);
+  });
+});

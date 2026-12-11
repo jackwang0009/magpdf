@@ -3144,6 +3144,70 @@ async fn pages_are_extracted_to_a_new_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 打印用 `page.extract` 取要打的页：页号可以重复、可以倒着给（范围写成 `1-3, 2`、`5-3`），按给的先后一页一页取，
+/// 重复的页取两份。
+#[tokio::test]
+async fn duplicate_and_reversed_page_ids_are_extracted_in_the_given_order() {
+    let dir = std::env::temp_dir().join(format!("magpdf-extract-dup-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("rotate.pdf");
+    std::fs::copy(sample("struct-page-rotate.pdf"), &source).unwrap();
+    let source = source.to_string_lossy().into_owned();
+    let target = dir.join("extracted.pdf").to_string_lossy().into_owned();
+
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let opened = engine
+        .call(method::DOC_OPEN, json!({ "path": source }))
+        .await;
+    let doc_id = opened["docId"].as_u64().unwrap();
+    // 三页的 /Rotate 依次是 90、180、270；倒着、重复的页号
+    let result = engine
+        .call(
+            method::PAGE_EXTRACT,
+            json!({ "docId": doc_id, "pageIds": [2, 1, 1, 0, 2, 2], "path": target }),
+        )
+        .await;
+    assert_eq!(
+        result["bytes"].as_u64(),
+        Some(std::fs::metadata(&target).unwrap().len())
+    );
+    let extracted = engine
+        .call(method::DOC_OPEN, json!({ "path": target }))
+        .await;
+    assert_eq!(extracted["pageCount"], 6, "重复的页取几次就有几页");
+    let extracted_id = extracted["docId"].as_u64().unwrap();
+    let pages = engine
+        .call(
+            method::DOC_SNAPSHOT,
+            json!({ "docId": extracted_id, "pageIds": [0, 1, 2, 3, 4, 5] }),
+        )
+        .await;
+    let rotations: Vec<_> = pages["pages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["rotate"].clone())
+        .collect();
+    assert_eq!(
+        rotations,
+        vec![
+            json!(270),
+            json!(180),
+            json!(180),
+            json!(90),
+            json!(270),
+            json!(270)
+        ],
+        "按给的先后，重复的页各取一份"
+    );
+    let snapshot = engine
+        .call(method::DOC_SNAPSHOT, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(snapshot["version"], 0, "提取不是修改");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 挪页（`page.move`）：`doc.changed` 带着新的先后，页面编号不变；位置没变不推送；挪不到页数之外；撤销回原来的先后。
 #[tokio::test]
 async fn pages_are_moved_and_moved_back() {
@@ -3679,5 +3743,758 @@ async fn serial_batch_is_checked_prepared_and_generated_by_a_job_process() {
             .starts_with("读不到模板"),
         "{last}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 内容已知的单页 PDF（可以带一个有外观流的批注），写到 `dir` 下，返回路径。打印预览的测试靠它知道每个像素该是什么色。
+fn write_plain_pdf(
+    dir: &std::path::Path,
+    name: &str,
+    media_box: &str,
+    content: &str,
+    annotation: Option<&str>,
+) -> String {
+    write_pages_pdf(dir, name, &[(media_box, content)], annotation)
+}
+
+/// 内容已知的多页 PDF：每页给 `(MediaBox, 内容流)`；`annotation` 是第一页上一个批注的外观流（批注盖在页面坐标
+/// [300 700 400 750]，带“打印”标志）。
+fn write_pages_pdf(
+    dir: &std::path::Path,
+    name: &str,
+    pages: &[(&str, &str)],
+    annotation: Option<&str>,
+) -> String {
+    let count = pages.len();
+    let first_extra = 3 + 2 * count;
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        format!(
+            "<< /Type /Pages /Kids [{}] /Count {count} >>",
+            (0..count)
+                .map(|i| format!("{} 0 R", 3 + 2 * i))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
+    ];
+    for (i, (media_box, content)) in pages.iter().enumerate() {
+        let annots = if i == 0 && annotation.is_some() {
+            format!(" /Annots [{first_extra} 0 R]")
+        } else {
+            String::new()
+        };
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox {media_box} /Contents {} 0 R /Resources << >>{annots} >>",
+            4 + 2 * i
+        ));
+        objects.push(format!(
+            "<< /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        ));
+    }
+    if let Some(form) = annotation {
+        objects.push(format!(
+            "<< /Type /Annot /Subtype /Stamp /Rect [300 700 400 750] /F 4 /AP << /N {} 0 R >> >>",
+            first_extra + 1
+        ));
+        objects.push(format!(
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 100 50] /Length {} >>\nstream\n{form}\nendstream",
+            form.len()
+        ));
+    }
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, body) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", index + 1).as_bytes());
+    }
+    let xref = out.len();
+    out.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
+    for offset in offsets {
+        out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    let path = dir.join(name);
+    std::fs::write(&path, out).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+/// A4 纸、有 5 mm 不可打印边、实际大小、彩色的预览参数；要改的项自己改。
+fn preview_params(doc_id: u64) -> Value {
+    json!({
+        "docId": doc_id, "pageId": 0,
+        "paper": [595.28, 841.89],
+        "printable": [14.17, 14.17, 581.11, 827.72],
+        "dpi": [600, 600],
+        "scale": { "mode": "actual" },
+        "color": "color",
+        "annotations": "docAndAnnots",
+        "offsetMm": [0, 0],
+        "label": false,
+        "width": 595,
+    })
+}
+
+/// 打开一个文件，返回 docId。
+async fn open_path(engine: &mut Engine, path: &str) -> u64 {
+    let opened = engine.call(method::DOC_OPEN, json!({ "path": path })).await;
+    opened["docId"].as_u64().unwrap()
+}
+
+/// 解开预览的 PNG。
+fn preview_image(result: &Value) -> image::RgbaImage {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let png = STANDARD.decode(result["png"].as_str().unwrap()).unwrap();
+    image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+        .unwrap()
+        .to_rgba8()
+}
+
+/// 预览图上纸张坐标 `(x, y)`（pt）处的颜色，图宽对应 `paper_width`。
+fn preview_rgb(image: &image::RgbaImage, paper_width: f64, x: f64, y: f64) -> [u8; 3] {
+    let scale = f64::from(image.width()) / paper_width;
+    let pixel = image.get_pixel((x * scale) as u32, (y * scale) as u32).0;
+    [pixel[0], pixel[1], pixel[2]]
+}
+
+#[track_caller]
+fn assert_rgb_near(actual: [u8; 3], expected: [u8; 3], what: &str) {
+    assert!(
+        actual
+            .iter()
+            .zip(expected)
+            .all(|(a, e)| a.abs_diff(e) <= 12),
+        "{what}：应该是 {expected:?}，实际是 {actual:?}"
+    );
+}
+
+fn assert_close(value: &Value, expected: f64, what: &str) {
+    let value = value.as_f64().unwrap();
+    assert!(
+        (value - expected).abs() < 0.01,
+        "{what}：应该是 {expected}，实际是 {value}"
+    );
+}
+
+/// 打印预览（`print.preview`）：页面按排版落在纸上，排版的结果原样带回；转 90°、适合纸张、偏移、灰度都对；
+/// 不动文档。
+#[tokio::test]
+async fn print_preview_draws_the_page_where_the_layout_puts_it() {
+    const WHITE: [u8; 3] = [255, 255, 255];
+    const RED: [u8; 3] = [255, 0, 0];
+    const BLUE: [u8; 3] = [0, 0, 255];
+    let dir = std::env::temp_dir().join(format!("magpdf-preview-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // 竖的 A4：红块在显示坐标 (100..200, 92..142)
+    let portrait = write_plain_pdf(
+        &dir,
+        "portrait.pdf",
+        "[0 0 595.28 841.89]",
+        "1 0 0 rg 100 700 100 50 re f",
+        None,
+    );
+    // 横的 A4：蓝块在显示坐标 (100..200, 145..195)；逆时针转 90° 之后在纸上 (145..195, 642..742)
+    let landscape = write_plain_pdf(
+        &dir,
+        "landscape.pdf",
+        "[0 0 841.89 595.28]",
+        "0 0 1 rg 100 400 100 50 re f",
+        None,
+    );
+    // A5：整页涂绿，适合纸张时放大到可打印区域里
+    let a5 = write_plain_pdf(
+        &dir,
+        "a5.pdf",
+        "[0 0 419.53 595.28]",
+        "0 1 0 rg 0 0 419.53 595.28 re f",
+        None,
+    );
+
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let portrait_id = open_path(&mut engine, &portrait).await;
+    let landscape_id = open_path(&mut engine, &landscape).await;
+    let a5_id = open_path(&mut engine, &a5).await;
+
+    // 实际大小：红块原样在纸上，页面的矩形整个盖着纸，页边是白的所以没有内容被裁掉
+    let result = engine
+        .call(method::PRINT_PREVIEW, preview_params(portrait_id))
+        .await;
+    let image = preview_image(&result);
+    // 高按纸张的比例：595 × 841.89 / 595.28 = 841.5，取整是 841
+    assert_eq!((image.width(), image.height()), (595, 841));
+    assert_rgb_near(preview_rgb(&image, 595.28, 150.0, 117.0), RED, "红块");
+    assert_rgb_near(preview_rgb(&image, 595.28, 50.0, 117.0), WHITE, "红块左边");
+    assert_rgb_near(preview_rgb(&image, 595.28, 150.0, 300.0), WHITE, "红块下边");
+    // f32 经过 JSON 变成 f64，尾巴上有误差，比的时候留一点余地
+    for (field, expected) in [
+        ("paper", vec![595.28, 841.89]),
+        ("printable", vec![14.17, 14.17, 581.11, 827.72]),
+        ("placement", vec![0.0, 0.0, 595.28, 841.89]),
+    ] {
+        let values = result[field].as_array().unwrap();
+        assert_eq!(values.len(), expected.len(), "{field}");
+        for (value, expected) in values.iter().zip(expected) {
+            assert_close(value, expected, field);
+        }
+    }
+    assert_eq!(result["rotated"], false);
+    assert_close(&result["scale"], 1.0, "scale");
+    assert_eq!(result["clipped"], false, "{result}");
+    assert_eq!(result["sizeMismatch"], false);
+    // fit_scale = min(566.94 / 595.28, 813.55 / 841.89)
+    assert_close(&result["fitScale"], 566.94 / 595.28, "fitScale");
+
+    // 横的页打到竖的纸上：逆时针转 90°
+    let result = engine
+        .call(method::PRINT_PREVIEW, preview_params(landscape_id))
+        .await;
+    assert_eq!(result["rotated"], true);
+    let image = preview_image(&result);
+    assert_rgb_near(
+        preview_rgb(&image, 595.28, 170.0, 692.0),
+        BLUE,
+        "转过的蓝块",
+    );
+    assert_rgb_near(
+        preview_rgb(&image, 595.28, 425.0, 150.0),
+        WHITE,
+        "顺时针转的话蓝块会在这里",
+    );
+    assert_eq!(result["sizeMismatch"], false, "转过之后和纸张一样大");
+
+    // 适合纸张：A5 放大到正好放进可打印区域，居中在可打印区域里
+    let mut params = preview_params(a5_id);
+    params["scale"] = json!({ "mode": "fit" });
+    let result = engine.call(method::PRINT_PREVIEW, params).await;
+    let scale = 566.94 / 419.53;
+    assert_close(&result["scale"], scale, "适合纸张的倍数");
+    let placement = &result["placement"];
+    assert_close(&placement[0], 14.17, "适合纸张：左");
+    assert_close(&placement[2], 581.11, "适合纸张：右");
+    let center_y = (14.17 + 827.72) / 2.0;
+    assert_close(
+        &placement[1],
+        center_y - 595.28 * scale / 2.0,
+        "适合纸张：上",
+    );
+    assert_eq!(result["clipped"], false);
+    assert_eq!(result["sizeMismatch"], true, "A5 和 A4 不一样大");
+    let image = preview_image(&result);
+    assert_rgb_near(
+        preview_rgb(&image, 595.28, 300.0, 420.0),
+        [0, 255, 0],
+        "绿页",
+    );
+    assert_rgb_near(
+        preview_rgb(&image, 595.28, 8.0, 420.0),
+        WHITE,
+        "可打印区域外的纸",
+    );
+
+    // 偏移 10 mm：整页右移 28.35 pt
+    let mut params = preview_params(portrait_id);
+    params["offsetMm"] = json!([10, 0]);
+    let result = engine.call(method::PRINT_PREVIEW, params).await;
+    assert_close(
+        &result["placement"][0],
+        10.0 * 72.0 / 25.4,
+        "偏移之后的左边",
+    );
+    let image = preview_image(&result);
+    assert_rgb_near(
+        preview_rgb(&image, 595.28, 178.0, 117.0),
+        RED,
+        "挪过去的红块",
+    );
+    assert_rgb_near(
+        preview_rgb(&image, 595.28, 110.0, 117.0),
+        WHITE,
+        "红块原来的位置",
+    );
+
+    // 灰度：三个通道相等，红色是中灰
+    let mut params = preview_params(portrait_id);
+    params["color"] = json!("gray");
+    let result = engine.call(method::PRINT_PREVIEW, params).await;
+    let image = preview_image(&result);
+    let [r, g, b] = preview_rgb(&image, 595.28, 150.0, 117.0);
+    assert!(r == g && g == b && r < 150, "灰度：{r} {g} {b}");
+
+    // 预览不是修改：版本号不变，也没有 doc.changed
+    let snapshot = engine
+        .call(method::DOC_SNAPSHOT, json!({ "docId": portrait_id }))
+        .await;
+    assert_eq!(snapshot["version"], 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `clipped` 看内容：页边是空白时不算，内容贴着页边伸进不可打印的边里、或者放大后伸出纸张才算。
+#[tokio::test]
+async fn print_preview_reports_clipped_only_when_content_is_cut_off() {
+    let dir = std::env::temp_dir().join(format!("magpdf-clipped-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let margins = write_plain_pdf(
+        &dir,
+        "margins.pdf",
+        "[0 0 595.28 841.89]",
+        "1 0 0 rg 100 700 100 50 re f",
+        None,
+    );
+    let edge = write_plain_pdf(
+        &dir,
+        "edge.pdf",
+        "[0 0 595.28 841.89]",
+        "0 0 0 rg 0 0 595.28 30 re f",
+        None,
+    );
+    let corner = write_plain_pdf(
+        &dir,
+        "corner.pdf",
+        "[0 0 595.28 841.89]",
+        "0 0 0 rg 10 10 50 50 re f",
+        None,
+    );
+    // 内容在页面中央：放大之后页面比纸大，内容还在纸上
+    let center = write_plain_pdf(
+        &dir,
+        "center.pdf",
+        "[0 0 595.28 841.89]",
+        "1 0 0 rg 250 400 100 50 re f",
+        None,
+    );
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let mut ids = Vec::new();
+    for path in [margins, edge, corner, center] {
+        ids.push(open_path(&mut engine, &path).await);
+    }
+
+    let result = engine
+        .call(method::PRINT_PREVIEW, preview_params(ids[0]))
+        .await;
+    assert_eq!(
+        result["clipped"], false,
+        "A4 打到有不可打印边的 A4 纸上，页边是空白"
+    );
+    let result = engine
+        .call(method::PRINT_PREVIEW, preview_params(ids[1]))
+        .await;
+    assert_eq!(result["clipped"], true, "内容贴着页边，伸进不可打印的边里");
+    // 放大到 150% 之后页面比纸大，左下角的内容在纸张之外（预览图上没有画，也要算）
+    let mut params = preview_params(ids[2]);
+    params["scale"] = json!({ "mode": "custom", "percent": 150 });
+    let result = engine.call(method::PRINT_PREVIEW, params).await;
+    assert_eq!(result["clipped"], true);
+    let mut params = preview_params(ids[3]);
+    params["scale"] = json!({ "mode": "custom", "percent": 150 });
+    let result = engine.call(method::PRINT_PREVIEW, params).await;
+    assert_eq!(result["clipped"], false, "页面伸出了纸张，伸出去的是空白");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 批注按设置画：“文档和批注”画出来，“仅文档”不画；标签模式不做边缘平滑，别的模式平滑。
+#[tokio::test]
+async fn print_preview_follows_the_annotation_and_label_settings() {
+    let dir = std::env::temp_dir().join(format!("magpdf-preview-style-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let annotated = write_plain_pdf(
+        &dir,
+        "annotated.pdf",
+        "[0 0 595.28 841.89]",
+        "1 0 0 rg 100 700 100 50 re f",
+        Some("0 1 0 rg 0 0 100 50 re f"),
+    );
+    // 600 × 800 的纸、72 dpi：标签模式的点阵正好是 600 × 800，宽 600 的预览不用缩放；
+    // 斜边要平滑才有中间色（矩形的边 PDFium 总是贴着像素，看不出来）
+    let edges = write_plain_pdf(
+        &dir,
+        "edges.pdf",
+        "[0 0 600 800]",
+        "1 0 0 rg 100.4 400.4 m 200.6 400.4 l 150.5 500.4 l f",
+        None,
+    );
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let annotated_id = open_path(&mut engine, &annotated).await;
+    let edges_id = open_path(&mut engine, &edges).await;
+
+    // 批注在页面坐标 (300..400, 700..750)，显示坐标 (300..400, 91.9..141.9)
+    let with = engine
+        .call(method::PRINT_PREVIEW, preview_params(annotated_id))
+        .await;
+    let image = preview_image(&with);
+    assert_rgb_near(
+        preview_rgb(&image, 595.28, 350.0, 117.0),
+        [0, 255, 0],
+        "批注",
+    );
+    let mut params = preview_params(annotated_id);
+    params["annotations"] = json!("docOnly");
+    let without = engine.call(method::PRINT_PREVIEW, params).await;
+    let image = preview_image(&without);
+    assert_rgb_near(
+        preview_rgb(&image, 595.28, 350.0, 117.0),
+        [255, 255, 255],
+        "仅文档不画批注",
+    );
+    assert_rgb_near(
+        preview_rgb(&image, 595.28, 150.0, 117.0),
+        [255, 0, 0],
+        "文档的内容照常画",
+    );
+
+    // 红三角形中间一行像素里有几种颜色：标签模式只有白和红，平滑的话斜边上有中间色
+    let colors_in_row = |image: &image::RgbaImage| {
+        let y = 800 - 450;
+        let mut seen: Vec<[u8; 3]> = Vec::new();
+        for x in 90..215 {
+            let pixel = image.get_pixel(x, y).0;
+            let rgb = [pixel[0], pixel[1], pixel[2]];
+            if !seen.contains(&rgb) {
+                seen.push(rgb);
+            }
+        }
+        seen
+    };
+    let mut params = preview_params(edges_id);
+    params["paper"] = json!([600, 800]);
+    params["printable"] = json!([0, 0, 600, 800]);
+    params["dpi"] = json!([72, 72]);
+    params["width"] = json!(600);
+    let smooth = engine.call(method::PRINT_PREVIEW, params.clone()).await;
+    let smooth = preview_image(&smooth);
+    assert_eq!((smooth.width(), smooth.height()), (600, 800));
+    params["label"] = json!(true);
+    let sharp = engine.call(method::PRINT_PREVIEW, params).await;
+    let sharp = preview_image(&sharp);
+    assert_eq!(
+        colors_in_row(&sharp),
+        vec![[255, 255, 255], [255, 0, 0]],
+        "标签模式不做边缘平滑：只有白和红"
+    );
+    assert!(
+        colors_in_row(&smooth).len() > 2,
+        "不是标签模式时边缘是平滑的"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 预览的参数不对、页不存在：报已有的 3005，不动文档；宽度最多 2000。
+#[tokio::test]
+async fn print_preview_refuses_bad_arguments_and_caps_the_width() {
+    let dir = std::env::temp_dir().join(format!("magpdf-preview-bad-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = write_plain_pdf(
+        &dir,
+        "plain.pdf",
+        "[0 0 595.28 841.89]",
+        "1 0 0 rg 100 700 100 50 re f",
+        None,
+    );
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let doc_id = open_path(&mut engine, &path).await;
+
+    let mut cases: Vec<(&str, Value)> = Vec::new();
+    for (what, field, value) in [
+        ("没有的页", "pageId", json!(99)),
+        ("没有的文档", "docId", json!(4242)),
+        ("宽度是 0", "width", json!(0)),
+        ("纸张宽度是 0", "paper", json!([0, 841.89])),
+        ("纸张大得离谱", "paper", json!([595.28, 90000])),
+        ("可打印区域是空的", "printable", json!([100, 100, 100, 200])),
+        (
+            "自定义比例是 0",
+            "scale",
+            json!({ "mode": "custom", "percent": 0 }),
+        ),
+    ] {
+        let mut params = preview_params(doc_id);
+        params[field] = value;
+        cases.push((what, params));
+    }
+    for (what, params) in cases {
+        let refused = engine.call_err(method::PRINT_PREVIEW, params).await;
+        assert_eq!(refused["code"], ErrorCode::InvalidArgument.code(), "{what}");
+    }
+
+    let mut params = preview_params(doc_id);
+    params["width"] = json!(5000);
+    let result = engine.call(method::PRINT_PREVIEW, params).await;
+    let image = preview_image(&result);
+    assert_eq!(image.width(), 2000, "宽度最多 2000");
+    assert_eq!(
+        image.height(),
+        (2000.0_f64 * 841.89 / 595.28).round() as u32
+    );
+    let snapshot = engine
+        .call(method::DOC_SNAPSHOT, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(snapshot["version"], 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 真打印的测试用的打印机：到文件的 Microsoft Print to PDF，Windows 10 以后默认都装着。
+const PRINT_TO_PDF: &str = "Microsoft Print to PDF";
+
+/// 这台机器上有没有 Microsoft Print to PDF；没有的话真打印的测试跳过。
+fn print_to_pdf_installed() -> bool {
+    let installed = magpdf_print::win::list_printers()
+        .is_ok_and(|printers| printers.iter().any(|p| p.name == PRINT_TO_PDF));
+    if !installed {
+        eprintln!("这台机器没有 {PRINT_TO_PDF}，跳过真打印的测试");
+    }
+    installed
+}
+
+/// 打印设置：A4 纸（纸张编号 9）、实际大小、彩色、一份。
+fn print_settings(printer: &str) -> Value {
+    json!({
+        "printer": printer, "devmode": null, "paperId": 9,
+        "copies": 1, "collate": false,
+        "scale": { "mode": "actual" }, "duplex": "none", "color": "color",
+        "annotations": "docAndAnnots", "offsetMm": [0, 0],
+        "asImage": false, "label": false,
+    })
+}
+
+/// 起一个任务进程，把一行任务交给它（和主进程一样：写进标准输入就关掉）。
+fn start_job(spec: &Value) -> Child {
+    use std::io::Write;
+    let mut job = Command::new(env!("CARGO_BIN_EXE_magpdf-engine"))
+        .arg("--job")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    writeln!(job.stdin.take().unwrap(), "{spec}").unwrap();
+    job
+}
+
+/// 等任务进程做完，返回它写的每一行和退出码是不是 0。
+fn finish_job(mut job: Child) -> (Vec<Value>, bool) {
+    use std::io::{BufRead, BufReader};
+    let lines = BufReader::new(job.stdout.take().unwrap())
+        .lines()
+        .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+        .collect();
+    (lines, job.wait().unwrap().success())
+}
+
+/// 等打印出来的 PDF 写完：Print to PDF 在任务结束之后才转换、写文件，要等一会儿。页数对了才算写完。
+async fn wait_for_printed_pdf(engine: &mut Engine, path: &std::path::Path, pages: u64) -> u64 {
+    let started = Instant::now();
+    loop {
+        let id = engine.send(method::DOC_OPEN, json!({ "path": path })).await;
+        if let Ok(info) = engine.response(id).await.1
+            && info["pageCount"] == pages
+        {
+            return info["docId"].as_u64().unwrap();
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "等不到打印出来的 PDF（{pages} 页）"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+/// 任务进程打印：一页一行进度，`total` 是要送的总页数（自己重复份数的话是页数乘份数），最后 `done.pages` 是一遍
+/// 的页数；打出来的页数、纸张都对。
+#[tokio::test]
+async fn print_job_sends_every_page_and_reports_progress() {
+    if !print_to_pdf_installed() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("magpdf-printjob-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = write_pages_pdf(
+        &dir,
+        "source.pdf",
+        &[
+            ("[0 0 595.28 841.89]", "1 0 0 rg 100 700 100 50 re f"),
+            ("[0 0 841.89 595.28]", "0 0 1 rg 100 400 100 50 re f"),
+        ],
+        None,
+    );
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+
+    // 一份：两页，横的那页转 90° 放进竖的 A4
+    let single = dir.join("single.pdf");
+    let spec = json!({
+        "kind": "print", "source": source,
+        "settings": print_settings(PRINT_TO_PDF), "output": single,
+    });
+    let (lines, success) = finish_job(start_job(&spec));
+    assert!(success, "{lines:?}");
+    assert_eq!(
+        lines,
+        vec![
+            json!({ "progress": { "done": 1, "total": 2 } }),
+            json!({ "progress": { "done": 2, "total": 2 } }),
+            json!({ "done": { "pages": 2 } }),
+        ]
+    );
+    let doc_id = wait_for_printed_pdf(&mut engine, &single, 2).await;
+    let pages = engine
+        .call(
+            method::DOC_SNAPSHOT,
+            json!({ "docId": doc_id, "pageIds": [0, 1] }),
+        )
+        .await;
+    for page in pages["pages"].as_array().unwrap() {
+        // Print to PDF 写出来的 A4 是 595.32 × 841.92（按 1/100 mm 取整），差不到 0.1 pt
+        let (width, height) = (
+            page["width"].as_f64().unwrap(),
+            page["height"].as_f64().unwrap(),
+        );
+        assert!((width - 595.28).abs() < 0.1, "A4 的宽 {width}");
+        assert!((height - 841.89).abs() < 0.1, "A4 的高 {height}");
+    }
+
+    // 两份：Print to PDF 的驱动一次只收一份，自己重复，进度的总数是 4，完成的页数还是一遍的 2
+    let mut settings = print_settings(PRINT_TO_PDF);
+    settings["copies"] = json!(2);
+    settings["collate"] = json!(true);
+    let double = dir.join("double.pdf");
+    let spec = json!({
+        "kind": "print", "source": source, "settings": settings, "output": double,
+    });
+    let (lines, success) = finish_job(start_job(&spec));
+    assert!(success, "{lines:?}");
+    assert_eq!(lines.len(), 5, "{lines:?}");
+    assert_eq!(lines[3], json!({ "progress": { "done": 4, "total": 4 } }));
+    assert_eq!(lines[4], json!({ "done": { "pages": 2 } }));
+    wait_for_printed_pdf(&mut engine, &double, 4).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 任务进程做不成时，最后一行是 `failed`，说明是中文、能直接给用户看，退出码不是 0。
+#[tokio::test]
+async fn print_job_failures_are_explained_in_chinese() {
+    let dir = std::env::temp_dir().join(format!("magpdf-printjob-bad-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = write_plain_pdf(
+        &dir,
+        "source.pdf",
+        "[0 0 595.28 841.89]",
+        "1 0 0 rg 100 700 100 50 re f",
+        None,
+    );
+    let output = dir.join("never.pdf");
+    let installed = print_to_pdf_installed();
+    // 一个用例：改一处打印设置（或者别的），期望的报错里该有哪句话
+    let case = |what: &'static str, change: &dyn Fn(&mut Value), expected: &'static str| {
+        let mut spec = json!({
+            "kind": "print", "source": source,
+            "settings": print_settings(PRINT_TO_PDF), "output": output,
+        });
+        change(&mut spec);
+        (what, spec, expected)
+    };
+    let mut cases = vec![
+        case(
+            "没有这台打印机",
+            &|spec| spec["settings"]["printer"] = json!("没有这台打印机"),
+            "找不到打印机",
+        ),
+        case(
+            "份数是 0",
+            &|spec| spec["settings"]["copies"] = json!(0),
+            "份数要在 1 到 999 之间",
+        ),
+        case(
+            "缩放比例不对",
+            &|spec| spec["settings"]["scale"] = json!({ "mode": "custom", "percent": 5000 }),
+            "缩放比例",
+        ),
+        case(
+            "要打的页读不到",
+            &|spec| spec["source"] = json!(dir.join("没有.pdf")),
+            "读不到要打印的页",
+        ),
+    ];
+    if installed {
+        cases.push(case(
+            "驱动设置是乱填的",
+            &|spec| spec["settings"]["devmode"] = json!("AAAA"),
+            "驱动设置的长度不对",
+        ));
+        cases.push(case(
+            "打印到文件却没有指定文件",
+            &|spec| spec["output"] = Value::Null,
+            "没有指定要存到哪里",
+        ));
+        cases.push(case(
+            "输出文件夹不存在",
+            &|spec| spec["output"] = json!(dir.join("没有这个文件夹").join("x.pdf")),
+            "找不到要写入的文件夹",
+        ));
+    }
+    for (what, spec, expected) in cases {
+        let (lines, success) = finish_job(start_job(&spec));
+        assert!(!success, "{what}");
+        let last = lines.last().unwrap_or_else(|| panic!("{what}：没有输出"));
+        let message = last["failed"]["message"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{what}：最后一行不是 failed：{last}"));
+        assert!(message.contains(expected), "{what}：{message}");
+    }
+    assert!(!output.exists(), "失败的任务不留文件");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 取消是主进程直接结束任务进程：打到一半被结束，系统的后台处理程序丢掉没有 `EndDoc` 的任务，不会打出半截的
+/// 内容，也不会过一会儿又冒出内容。任务还在做的时候输出文件不存在；任务进程被结束之后过一会儿（实测 0.04–0.13
+/// 秒）后台处理程序才把它建成一个空文件，之后一直是空的；主进程在取消、失败之后盯着它、把空文件删掉
+/// （`magpdf_print::output::remove_empty_output`，桌面程序在取消、失败之后调它；这里直接调，验证它对得上真实的
+/// 后台处理程序）。
+#[tokio::test]
+async fn print_job_killed_midway_prints_nothing_and_leaves_only_an_empty_file() {
+    use std::io::{BufRead, BufReader};
+    if !print_to_pdf_installed() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("magpdf-printjob-kill-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // 60 页，作为图像打印（600 dpi 的位图，一页要好一会儿），够在中间结束它
+    let pages: Vec<(&str, &str)> = (0..60)
+        .map(|_| ("[0 0 595.28 841.89]", "1 0 0 rg 100 700 100 50 re f"))
+        .collect();
+    let source = write_pages_pdf(&dir, "source.pdf", &pages, None);
+    let output = dir.join("killed.pdf");
+    let mut settings = print_settings(PRINT_TO_PDF);
+    settings["asImage"] = json!(true);
+    let spec = json!({
+        "kind": "print", "source": source, "settings": settings, "output": output,
+    });
+    let mut job = start_job(&spec);
+    let mut lines = BufReader::new(job.stdout.take().unwrap()).lines();
+    // 等到送完两页，再结束
+    for expected in 1..=2 {
+        let line: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(line["progress"]["done"], expected, "{line}");
+    }
+    job.kill().unwrap();
+    job.wait().unwrap();
+    // 主进程的清理：结束之后马上开始盯（这时后台处理程序还没把输出文件建出来），盯到它建出空文件、把它删掉
+    magpdf_print::output::remove_empty_output(&output);
+    assert!(!output.exists(), "被结束的打印任务留下的空文件要被删掉");
+    // 删掉之后后台处理程序也不会再冒出文件，更不会写出内容
+    for _ in 0..6 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!output.exists(), "被结束的打印任务不该再冒出文件");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

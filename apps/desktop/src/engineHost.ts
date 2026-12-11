@@ -2,7 +2,15 @@ import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { EngineSession, editorStore } from '@magpdf/editor';
 import type { AppSettings, RecoverableDocument } from '@magpdf/editor';
-import type { DocInfo, DocSaveResult, EditResult, PageExtractResult } from '@magpdf/protocol';
+import type {
+  DocInfo,
+  DocSaveResult,
+  EditResult,
+  PageExtractResult,
+  PrintPreview,
+  PrinterCapabilities,
+  PrinterInfo,
+} from '@magpdf/protocol';
 import { TauriTransport } from './tauriTransport';
 
 /**
@@ -48,10 +56,18 @@ export function createEngineHost(): EngineSession | null {
       invoke<EditResult | null>('insert_pages_dialog', { docId, baseVersion, at }),
     extractPages: (docId, pageIds) =>
       invoke<PageExtractResult | null>('extract_pages_dialog', { docId, pageIds }),
-    // 批量生成、按网格拆分在任务进程里跑，进度和结果走 job.* 事件（主进程转发）
+    // 批量生成、按网格拆分、打印在任务进程里跑，进度和结果走 job.* 事件（主进程转发）
     startBatch: (docId, total, start, step) =>
       invoke<number>('batch_serial', { docId, total, start, step }),
     startSplit: (params) => invoke<number>('split_grid', { params }),
+    // 打印：打印机列表、能力、驱动的“属性”对话框、预览都由主进程问引擎；开始打印是任务进程里的任务，
+    // 返回 null 是打印到文件时用户取消了选存到哪里。取消用上面的 cancel_job
+    listPrinters: () => invoke<PrinterInfo[]>('printers_list'),
+    printerCapabilities: (params) =>
+      invoke<PrinterCapabilities>('printer_capabilities', { params }),
+    printerProperties: (params) => invoke<string | null>('printer_properties', { params }),
+    printPreview: (params) => invoke<PrintPreview>('print_preview', { params }),
+    startPrint: (params) => invoke<number | null>('print_start', { params }),
     cancelJob: (jobId) => invoke('cancel_job', { jobId }),
     // 用户点了窗口的关闭按钮：主进程先不关，等外壳问过要不要保存。先回一声“收到了”，不然主进程过几秒就直接关
     exitRequests: (listener) => {

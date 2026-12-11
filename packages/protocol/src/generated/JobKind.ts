@@ -3,4 +3,4 @@
 /**
  * 任务是哪一种。`job.*` 事件里都带着：任务可能在开始的命令返回之前就做完，界面照它说“批量生成”还是“拆分”。
  */
-export type JobKind = "batchSerial" | "splitGrid";
+export type JobKind = "batchSerial" | "splitGrid" | "print";

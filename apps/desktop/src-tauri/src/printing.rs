@@ -1,0 +1,741 @@
+//! 打印（方案 9.4，《交互设计》6.3）：主进程这边的五个命令。
+//!
+//! - `printers_list`：系统里的打印机，默认的排最前；
+//! - `printer_capabilities`：纸张、分辨率、双面、彩色、逐份、最多几份，加上驱动校验过的驱动设置（`devmode`）和这台
+//!   打印机上次用的偏移、纸张（settings.json 的 `printers`）；
+//! - `printer_properties`：弹驱动自己的“属性”对话框，返回改过的驱动设置，取消返回 null；
+//! - `print_preview`：向打印机问好纸张和可打印区域，请引擎 `print.preview` 画一页（预览在引擎进程里，不占界面）；
+//! - `print_start`：检查参数，（打印到文件的打印机）问存到哪里，请引擎用 `page.extract` 把要打的页写成快照，起任务
+//!   进程（[`crate::batch_job`]）。打印本身在任务进程里做，进度、取消和别的任务一样。
+//!
+//! 打印机的事（枚举、驱动设置、能力、对话框）都是同步的 Win32 调用，有的会阻塞（属性对话框、慢的网络打印机），
+//! 一律放在阻塞线程里，不占 Tauri 的异步运行时。界面交回来的驱动设置（Base64）不可信，`magpdf-print` 让驱动校验
+//! 过才用。日志里不记文档的内容、路径和文件名。
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use magpdf_ipc::messages::{
+    ErrorCode, JobKind, JobSpec, PrintLayoutPreviewParams, PrintPreview, PrintPreviewParams,
+    PrintStartParams, PrinterCapabilities, PrinterCapabilitiesParams, PrinterInfo,
+    PrinterPropertiesParams, RpcError, method,
+};
+use magpdf_print::PrintError;
+use magpdf_print::check::check_settings;
+use serde_json::json;
+use tauri::{AppHandle, Manager, WebviewWindow};
+
+use crate::app::Shell;
+use crate::batch_job::{self, JobResult};
+
+/// 测试用：设了这个环境变量，打印到文件的打印机（Microsoft Print to PDF）不弹“另存为”，直接把输出写到它指的
+/// 那个文件。界面端到端测试靠它绕开系统对话框；平时不用设。
+pub(crate) const OUTPUT_ENV: &str = "MAGPDF_PRINT_OUTPUT";
+
+/// 一次最多打印多少页（含重复的）：界面按范围换算出来的页号不会比这多，再多一定是传错了。
+const MAX_PAGES: usize = 100_000;
+
+/// 快照目录至少放多久才算是上次没清走的（启动时清理）。
+const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn invalid(message: impl Into<String>) -> RpcError {
+    RpcError::new(ErrorCode::InvalidArgument, message)
+}
+
+/// 打印机接口的错误换成给界面的错误：打印机不在、脱机用 6001，驱动设置不对是参数不合法，别的是打印失败（6002）。
+/// 说明文字本来就是写给用户看的，原样放进 `message`。
+fn rpc(error: PrintError) -> RpcError {
+    let code = match &error {
+        PrintError::PrinterNotFound(_) | PrintError::Offline(_) => ErrorCode::PrinterNotFound,
+        PrintError::DevMode(_) => ErrorCode::InvalidArgument,
+        PrintError::Os { .. } | PrintError::Other(_) => ErrorCode::PrintFailed,
+    };
+    RpcError::new(code, error.to_string())
+}
+
+/// 打印设置里数值不合法：参数不合法，说明原样给用户。
+fn invalid_settings(error: PrintError) -> RpcError {
+    invalid(error.to_string())
+}
+
+/// 在阻塞线程上做打印机的事，出的错换成 [`RpcError`]。
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, PrintError> + Send + 'static,
+) -> Result<T, RpcError> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|_| ErrorCode::Internal.error_with("打印机操作意外中止"))?
+        .map_err(rpc)
+}
+
+/// 命令 `printers_list`：系统里的打印机，默认的排最前。
+pub(crate) async fn printers_list() -> Result<Vec<PrinterInfo>, RpcError> {
+    blocking(os::list_printers).await
+}
+
+/// 命令 `printer_capabilities`：见模块说明。`devmode` 给了就按它查（驱动校验过，返回的是校验过的），没给按驱动
+/// 的默认值；返回的 `paperId` 是这份驱动设置现在的纸张，不在 `papers` 里是 null。
+pub(crate) async fn printer_capabilities(
+    shell: &Shell,
+    params: PrinterCapabilitiesParams,
+) -> Result<PrinterCapabilities, RpcError> {
+    let remembered = shell.settings.printer_memory(&params.printer);
+    let mut capabilities =
+        blocking(move || os::capabilities(&params.printer, params.devmode.as_deref())).await?;
+    capabilities.remembered = remembered;
+    Ok(capabilities)
+}
+
+/// 命令 `printer_properties`：弹驱动的“属性”对话框，父窗口是主窗口。对话框一直阻塞到用户关掉它，放在阻塞线程
+/// 上；用户点“取消”返回 `None`。
+pub(crate) async fn printer_properties(
+    window: &WebviewWindow,
+    params: PrinterPropertiesParams,
+) -> Result<Option<String>, RpcError> {
+    // HWND 是指针，不能带进别的线程，转成数字再还原（`magpdf-print` 里还原）
+    let parent = window.hwnd().ok().map(|hwnd| hwnd.0 as isize);
+    blocking(move || os::properties(parent, &params.printer, params.devmode.as_deref())).await
+}
+
+/// 命令 `print_preview`：向打印机问好这份设置下纸张和可打印区域的大小，请引擎画这一页。结果原样带回。
+pub(crate) async fn print_preview(
+    shell: &Shell,
+    params: PrintPreviewParams,
+) -> Result<PrintPreview, RpcError> {
+    check_settings(&params.settings).map_err(invalid_settings)?;
+    let settings = params.settings.clone();
+    let geometry = blocking(move || os::geometry(&settings)).await?;
+    let settings = params.settings;
+    let request = PrintLayoutPreviewParams {
+        doc_id: params.doc_id,
+        page_id: params.page_id,
+        paper: geometry.paper_pt(),
+        printable: geometry.printable_pt(),
+        dpi: geometry.dpi,
+        scale: settings.scale,
+        color: settings.color,
+        annotations: settings.annotations,
+        offset_mm: settings.offset_mm,
+        label: settings.label,
+        width: params.width,
+    };
+    let value = shell
+        .supervisor
+        .request(
+            method::PRINT_PREVIEW,
+            serde_json::to_value(request)
+                .map_err(|_| ErrorCode::Internal.error_with("打印预览的参数编不出来"))?,
+        )
+        .await?;
+    serde_json::from_value(value)
+        .map_err(|e| ErrorCode::Internal.error_with(format!("print.preview 的返回值看不懂：{e}")))
+}
+
+/// 开始前检查参数：页号不空、不太多，设置里的数值在范围里。
+fn check_start(params: &PrintStartParams) -> Result<(), RpcError> {
+    if params.page_ids.is_empty() {
+        return Err(invalid("没有要打印的页面"));
+    }
+    if params.page_ids.len() > MAX_PAGES {
+        return Err(invalid(format!("一次最多打印 {MAX_PAGES} 页")));
+    }
+    check_settings(&params.settings).map_err(invalid_settings)
+}
+
+/// 命令 `print_start`：返回任务编号；打印到文件的打印机用户取消了存到哪里时返回 `None`。步骤：
+/// 1. 检查参数，问打印机（在不在、驱动设置对不对）：有问题现在就报错，不用等任务进程；
+/// 2. 打印到文件的打印机：问存到哪里（[`choose_output`]）；
+/// 3. 请引擎把要打的页（按给的先后，重复的页取几次就有几页）写成快照，放在应用数据目录下的临时目录里，不占草稿的编号；
+/// 4. 起任务进程（[`JobKind::Print`]），做完发 `job.done`（`document` 是 null，`pages` 是送出去的页数）；
+/// 5. 把这台打印机的偏移和纸张记进 settings.json。
+pub(crate) async fn print_start(
+    app: AppHandle,
+    window: WebviewWindow,
+    engine: PathBuf,
+    params: PrintStartParams,
+) -> Result<Option<u32>, RpcError> {
+    check_start(&params)?;
+    let shell = app.state::<Shell>();
+    let settings = params.settings.clone();
+    let checked = {
+        let settings = settings.clone();
+        blocking(move || os::check_start(&settings)).await?
+    };
+    let output = if checked.info.to_file {
+        match choose_output(&window, &shell, params.doc_id, &checked.info).await? {
+            Some(path) => Some(path),
+            None => return Ok(None),
+        }
+    } else {
+        None
+    };
+
+    let scratch = shell
+        .print_spool
+        .reserve()
+        .map_err(|_| ErrorCode::WriteFailed.error_with("建不了放打印快照的临时目录"))?;
+    let source = scratch.source();
+    // 没有任何一页不在：报错原样给界面；临时目录随 `scratch` 一起删
+    shell
+        .supervisor
+        .request(
+            method::PAGE_EXTRACT,
+            json!({
+                "docId": params.doc_id,
+                "pageIds": params.page_ids,
+                "path": source.to_string_lossy(),
+            }),
+        )
+        .await?;
+    let spec = JobSpec::Print {
+        source: source.to_string_lossy().into_owned(),
+        settings: settings.clone(),
+        output: output
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned()),
+    };
+    let result = JobResult::Pages {
+        scratch: scratch.release(),
+        output,
+    };
+    let job_id = batch_job::launch(app.clone(), &engine, &spec, result, source, JobKind::Print)?;
+
+    if let Err(error) = shell.settings.remember_printer(
+        &checked.info.name,
+        settings.offset_mm,
+        checked.paper_name.as_deref(),
+    ) {
+        // 记不下来不影响这次打印
+        tracing::warn!("没能记下这台打印机的设置：{error}");
+    }
+    Ok(Some(job_id))
+}
+
+/// 打印到文件的打印机：问输出存到哪里。设了 [`OUTPUT_ENV`] 就直接用它（测试用）；否则弹“另存为”（系统对话框自己会问
+/// 要不要覆盖），用户取消返回 `None`。Microsoft Print to PDF 这类写 PDF 的默认存成 `.pdf`，别的存成 `.prn`，用户
+/// 没写扩展名时补上。不能存进模板库和草稿目录，也不能存到正开着的文档上（打印会把它清空）。
+async fn choose_output(
+    window: &WebviewWindow,
+    shell: &Shell,
+    doc_id: u32,
+    printer: &PrinterInfo,
+) -> Result<Option<PathBuf>, RpcError> {
+    let docs = shell.docs();
+    let extension = output_extension(printer);
+    let path = if let Some(path) = output_override(std::env::var_os(OUTPUT_ENV)) {
+        path
+    } else {
+        let mut dialog = rfd::AsyncFileDialog::new()
+            .set_title("打印到文件")
+            .set_parent(window);
+        dialog = if extension == "pdf" {
+            dialog.add_filter("PDF 文档", &["pdf"])
+        } else {
+            dialog.add_filter("打印文件", &[extension])
+        };
+        if let Some(current) = docs.iter().find(|doc| doc.doc_id == doc_id) {
+            let stem = Path::new(&current.title).file_stem().map_or_else(
+                || current.title.clone(),
+                |s| s.to_string_lossy().into_owned(),
+            );
+            dialog = dialog.set_file_name(format!("{stem}.{extension}"));
+            if current.draft != Some(true)
+                && let Some(dir) = Path::new(&current.path).parent()
+            {
+                dialog = dialog.set_directory(dir);
+            }
+        }
+        let Some(file) = dialog.save_file().await else {
+            return Ok(None);
+        };
+        let mut path = file.path().to_path_buf();
+        if path.extension().is_none() {
+            path.set_extension(extension);
+        }
+        path
+    };
+    if shell.templates.protects(&path) {
+        return Err(invalid("请在模板库和草稿目录之外保存"));
+    }
+    let wanted = path.to_string_lossy().to_lowercase();
+    if docs.iter().any(|doc| doc.path.to_lowercase() == wanted) {
+        return Err(invalid("这份文件正开着，请换一个文件名"));
+    }
+    Ok(Some(path))
+}
+
+/// 打印到文件的打印机写的是什么：名字或驱动里有 PDF 的是 PDF，别的是打印机语言的 `.prn`。
+fn output_extension(printer: &PrinterInfo) -> &'static str {
+    let is_pdf = |text: &str| text.to_lowercase().contains("pdf");
+    if is_pdf(&printer.name) || is_pdf(&printer.driver) {
+        "pdf"
+    } else {
+        "prn"
+    }
+}
+
+/// [`OUTPUT_ENV`] 的值：空的当没设。
+fn output_override(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    value.filter(|value| !value.is_empty()).map(PathBuf::from)
+}
+
+/// 放要打的页的快照的地方：应用数据目录下的 `print\<编号>\source.pdf`，一个任务一个目录。
+#[derive(Debug, Clone)]
+pub(crate) struct PrintSpool {
+    root: PathBuf,
+}
+
+static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(1);
+
+impl PrintSpool {
+    pub(crate) fn new(local: &Path) -> Self {
+        Self {
+            root: local.join("print"),
+        }
+    }
+
+    /// 清掉上次没清走的快照（程序被结束、断电时留下的）。只清放了一天以上的：同时开着的另一个 MagPDF 正在打的
+    /// 不动。启动时调一次。
+    pub(crate) fn sweep(&self) {
+        self.sweep_older_than(STALE_AFTER);
+    }
+
+    fn sweep_older_than(&self, age: Duration) {
+        let Ok(entries) = fs::read_dir(&self.root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let stale = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+                .is_some_and(|elapsed| elapsed >= age);
+            let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+            if stale && is_dir {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+
+    /// 给一个任务开一个新目录。目录里的快照由调用方写；`Scratch` 丢掉时连目录一起删（任务起来之后交给
+    /// [`Scratch::release`]，由 [`crate::batch_job`] 在任务结束时删）。
+    pub(crate) fn reserve(&self) -> io::Result<Scratch> {
+        fs::create_dir_all(&self.root)?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        loop {
+            let number = NEXT_SCRATCH.fetch_add(1, Ordering::Relaxed);
+            let dir = self
+                .root
+                .join(format!("{now:x}-{:x}-{number:x}", std::process::id()));
+            match fs::create_dir(&dir) {
+                Ok(()) => return Ok(Scratch { dir: Some(dir) }),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+/// 一个打印任务的临时目录。
+#[derive(Debug)]
+pub(crate) struct Scratch {
+    dir: Option<PathBuf>,
+}
+
+impl Scratch {
+    /// 快照文件的路径。
+    pub(crate) fn source(&self) -> PathBuf {
+        self.dir
+            .as_deref()
+            .map_or_else(|| PathBuf::from("source.pdf"), |dir| dir.join("source.pdf"))
+    }
+
+    /// 不再由这里删：返回目录，交给任务结束时的清理。
+    pub(crate) fn release(mut self) -> PathBuf {
+        self.dir.take().unwrap_or_default()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if let Some(dir) = self.dir.take() {
+            let _ = fs::remove_file(dir.join("source.pdf"));
+            let _ = fs::remove_dir(&dir);
+        }
+    }
+}
+
+/// 打印机的 Windows 接口（`magpdf-print`）的几个组合。
+mod os {
+    use magpdf_ipc::messages::{PrintSettings, PrinterCapabilities, PrinterInfo, PrinterMemory};
+    use magpdf_print::PrintError;
+    use magpdf_print::geometry::DeviceGeometry;
+    use magpdf_print::label::looks_like_label_printer;
+    use magpdf_print::win::{self, DevMode};
+
+    pub(super) fn list_printers() -> Result<Vec<PrinterInfo>, PrintError> {
+        win::list_printers()
+    }
+
+    /// 按（界面交回来的、不可信的）驱动设置，没有就按驱动默认值，校验好。
+    fn devmode_of(printer: &str, text: Option<&str>) -> Result<DevMode, PrintError> {
+        match text {
+            Some(text) if !text.is_empty() => DevMode::from_untrusted(printer, text),
+            _ => DevMode::default_for(printer),
+        }
+    }
+
+    pub(super) fn capabilities(
+        printer: &str,
+        devmode: Option<&str>,
+    ) -> Result<PrinterCapabilities, PrintError> {
+        let info = win::printer_info(printer)?;
+        let devmode = devmode_of(&info.name, devmode)?;
+        let caps = win::capabilities(&info.name, Some(&devmode))?;
+        let geometry = win::device_geometry(&info.name, &devmode)?;
+        let paper_id = devmode
+            .paper_id()
+            .filter(|id| caps.papers.iter().any(|paper| paper.id == *id));
+        Ok(PrinterCapabilities {
+            papers: caps.papers,
+            paper_id,
+            dpi: geometry.dpi,
+            duplex: caps.duplex,
+            color: caps.color,
+            collate: caps.collate,
+            max_copies: caps.max_copies,
+            label: looks_like_label_printer(&info.driver, geometry.dpi),
+            devmode: devmode.to_base64(),
+            remembered: PrinterMemory::default(),
+        })
+    }
+
+    pub(super) fn properties(
+        parent: Option<isize>,
+        printer: &str,
+        devmode: Option<&str>,
+    ) -> Result<Option<String>, PrintError> {
+        let info = win::printer_info(printer)?;
+        let current = match devmode {
+            Some(text) if !text.is_empty() => Some(DevMode::from_untrusted(&info.name, text)?),
+            _ => None,
+        };
+        let edited = win::show_properties(parent, &info.name, current.as_ref())?;
+        Ok(edited.map(|devmode| devmode.to_base64()))
+    }
+
+    /// 这份设置下纸张和可打印区域的大小（预览用）。
+    pub(super) fn geometry(settings: &PrintSettings) -> Result<DeviceGeometry, PrintError> {
+        let devmode = win::devmode_for_settings(&settings.printer, settings)?;
+        win::device_geometry(&settings.printer, &devmode)
+    }
+
+    /// 开始打印前问打印机的结果。
+    pub(super) struct Checked {
+        pub(super) info: PrinterInfo,
+        /// 这份设置选的纸张的名字（记进 settings.json）；驱动的自定义尺寸不在纸张列表里时没有。
+        pub(super) paper_name: Option<String>,
+    }
+
+    /// 打印机在不在，驱动设置、纸张、双面这些对不对：不对的现在就报错。
+    pub(super) fn check_start(settings: &PrintSettings) -> Result<Checked, PrintError> {
+        let info = win::printer_info(&settings.printer)?;
+        let devmode = win::devmode_for_settings(&info.name, settings)?;
+        let caps = win::capabilities(&info.name, Some(&devmode))?;
+        let paper_name = devmode.paper_id().and_then(|id| {
+            caps.papers
+                .iter()
+                .find(|paper| paper.id == id)
+                .map(|paper| paper.name.clone())
+        });
+        Ok(Checked { info, paper_name })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::ffi::OsString;
+
+    use magpdf_ipc::messages::{
+        PrintAnnotations, PrintColor, PrintDuplex, PrintScale, PrintSettings, PrinterStatus,
+    };
+
+    use super::*;
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("magpdf-printing-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn settings(printer: &str) -> PrintSettings {
+        PrintSettings {
+            printer: printer.to_owned(),
+            devmode: None,
+            paper_id: None,
+            copies: 1,
+            collate: false,
+            scale: PrintScale::Actual,
+            duplex: PrintDuplex::None,
+            color: PrintColor::Color,
+            annotations: PrintAnnotations::DocAndAnnots,
+            offset_mm: [0.0, 0.0],
+            as_image: false,
+            label: false,
+        }
+    }
+
+    fn start(printer: &str, pages: Vec<u32>) -> PrintStartParams {
+        PrintStartParams {
+            doc_id: 1,
+            page_ids: pages,
+            settings: settings(printer),
+        }
+    }
+
+    fn message_of(error: &RpcError) -> (i32, &str) {
+        (error.code, error.message.as_str())
+    }
+
+    #[test]
+    fn print_start_checks_pages_copies_scale_and_offset() {
+        assert!(
+            check_start(&start("P", vec![0, 0, 2, 1])).is_ok(),
+            "重复、倒着的页号可以"
+        );
+
+        let error = check_start(&start("P", vec![])).unwrap_err();
+        assert_eq!(message_of(&error), (3005, "没有要打印的页面"));
+
+        let error = check_start(&start("P", vec![0; MAX_PAGES + 1])).unwrap_err();
+        assert_eq!(error.code, 3005);
+
+        let mut params = start("P", vec![0]);
+        for copies in [0, 1000] {
+            params.settings.copies = copies;
+            let error = check_start(&params).unwrap_err();
+            assert_eq!(message_of(&error), (3005, "份数要在 1 到 999 之间"));
+        }
+        params.settings.copies = 999;
+        assert!(check_start(&params).is_ok());
+
+        params.settings.scale = PrintScale::Custom { percent: 1001.0 };
+        assert_eq!(check_start(&params).unwrap_err().code, 3005);
+        params.settings.scale = PrintScale::Custom { percent: 0.0 };
+        assert_eq!(check_start(&params).unwrap_err().code, 3005);
+        params.settings.scale = PrintScale::Custom { percent: 1000.0 };
+        assert!(check_start(&params).is_ok());
+
+        params.settings.offset_mm = [100.5, 0.0];
+        let error = check_start(&params).unwrap_err();
+        assert_eq!(error.code, 3005);
+        assert!(error.message.contains("偏移"), "{}", error.message);
+        params.settings.offset_mm = [-100.0, 100.0];
+        assert!(check_start(&params).is_ok());
+
+        params.settings.printer = String::new();
+        assert_eq!(check_start(&params).unwrap_err().code, 3005);
+    }
+
+    #[test]
+    fn printer_errors_map_to_the_documented_codes() {
+        let not_found = rpc(PrintError::PrinterNotFound("标签机".to_owned()));
+        assert_eq!(not_found.code, ErrorCode::PrinterNotFound.code());
+        assert!(not_found.message.contains("标签机"));
+        let offline = rpc(PrintError::Offline("标签机".to_owned()));
+        assert_eq!(offline.code, 6001);
+        let devmode = rpc(PrintError::DevMode(
+            "驱动设置的长度不对，请重新选择打印机".to_owned(),
+        ));
+        assert_eq!(devmode.code, ErrorCode::InvalidArgument.code());
+        let failed = rpc(PrintError::Os {
+            what: "开始打印任务",
+            code: 1722,
+        });
+        assert_eq!(failed.code, ErrorCode::PrintFailed.code());
+        assert!(failed.message.contains("1722"));
+        assert_eq!(rpc(PrintError::Other("x".to_owned())).code, 6002);
+    }
+
+    #[test]
+    fn output_extension_follows_what_the_printer_writes() {
+        let printer = |name: &str, driver: &str| PrinterInfo {
+            name: name.to_owned(),
+            driver: driver.to_owned(),
+            is_default: false,
+            status: PrinterStatus::Ready,
+            to_file: true,
+        };
+        assert_eq!(
+            output_extension(&printer("Microsoft Print to PDF", "Microsoft Print To PDF")),
+            "pdf"
+        );
+        assert_eq!(
+            output_extension(&printer("虚拟打印机", "Some PDF Writer")),
+            "pdf"
+        );
+        assert_eq!(
+            output_extension(&printer("Generic / Text Only", "Generic / Text Only")),
+            "prn"
+        );
+    }
+
+    #[test]
+    fn output_override_ignores_unset_and_empty_values() {
+        assert_eq!(output_override(None), None);
+        assert_eq!(output_override(Some(OsString::new())), None);
+        assert_eq!(
+            output_override(Some(OsString::from(r"C:\temp\out.pdf"))),
+            Some(PathBuf::from(r"C:\temp\out.pdf"))
+        );
+    }
+
+    #[test]
+    fn spool_gives_every_job_its_own_directory_and_cleans_up() {
+        let root = scratch_dir("spool");
+        let spool = PrintSpool::new(&root);
+        let first = spool.reserve().unwrap();
+        let second = spool.reserve().unwrap();
+        assert_ne!(first.source(), second.source());
+        assert!(first.source().parent().unwrap().is_dir());
+        assert!(first.source().starts_with(root.join("print")));
+        // 丢掉就连目录和快照一起删
+        let dropped = first.source();
+        fs::write(&dropped, b"%PDF").unwrap();
+        drop(first);
+        assert!(!dropped.exists());
+        assert!(!dropped.parent().unwrap().exists());
+        // 交出去（release）之后不再由它删
+        let dir = second.release();
+        assert!(dir.is_dir());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sweep_only_removes_directories_older_than_the_limit() {
+        let root = scratch_dir("sweep");
+        let spool = PrintSpool::new(&root);
+        let kept = spool.reserve().unwrap().release();
+        fs::write(kept.join("source.pdf"), b"%PDF").unwrap();
+        // 刚建的：按一天的标准不算旧
+        spool.sweep();
+        assert!(kept.is_dir(), "新的不能清");
+        // 按“零秒”的标准全都算旧，连里面的快照一起清
+        spool.sweep_older_than(Duration::ZERO);
+        assert!(!kept.exists());
+        // 目录不存在时什么也不做
+        PrintSpool::new(&root.join("没有这个目录")).sweep();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 这台机器上有没有 Microsoft Print to PDF；没有的话真问打印机的测试跳过。
+    fn print_to_pdf() -> Option<PrinterInfo> {
+        let found = os::list_printers()
+            .ok()?
+            .into_iter()
+            .find(|printer| printer.name == "Microsoft Print to PDF");
+        if found.is_none() {
+            eprintln!("这台机器没有 Microsoft Print to PDF，跳过");
+        }
+        found
+    }
+
+    #[test]
+    fn printers_are_listed_with_the_default_first() {
+        let Ok(printers) = os::list_printers() else {
+            panic!("列不出打印机");
+        };
+        if let Some(position) = printers.iter().position(|printer| printer.is_default) {
+            assert_eq!(position, 0, "默认打印机排最前");
+        }
+        let mut names: Vec<_> = printers.iter().map(|p| p.name.to_lowercase()).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), printers.len(), "没有重复的");
+        if let Some(pdf) = print_to_pdf() {
+            assert!(pdf.to_file, "Print to PDF 是打印到文件的");
+        }
+    }
+
+    #[test]
+    fn capabilities_return_a_normalized_devmode_and_the_current_paper() {
+        let Some(pdf) = print_to_pdf() else { return };
+        let plain = os::capabilities(&pdf.name, None).unwrap();
+        assert!(plain.papers.len() > 5);
+        assert!(plain.dpi[0] >= 300);
+        assert!(plain.max_copies >= 1);
+        assert!(!plain.devmode.is_empty());
+        assert!(!plain.label, "Print to PDF 不是标签机");
+        // 现在的纸张在列表里：编号对得上
+        let paper_id = plain.paper_id.expect("驱动默认的纸张在列表里");
+        assert!(plain.papers.iter().any(|paper| paper.id == paper_id));
+        // 交回校验过的驱动设置，得到同样的东西；乱填的字节被拒绝
+        let again = os::capabilities(&pdf.name, Some(&plain.devmode)).unwrap();
+        assert_eq!(again.devmode, plain.devmode);
+        assert_eq!(again.paper_id, plain.paper_id);
+        let bad = os::capabilities(&pdf.name, Some("AAAA")).unwrap_err();
+        assert!(matches!(bad, PrintError::DevMode(_)), "{bad:?}");
+        let unknown = os::capabilities("没有这台打印机", None).unwrap_err();
+        assert!(
+            matches!(unknown, PrintError::PrinterNotFound(_)),
+            "{unknown:?}"
+        );
+    }
+
+    #[test]
+    fn geometry_and_start_check_follow_the_chosen_paper() {
+        let Some(pdf) = print_to_pdf() else { return };
+        let plain = os::capabilities(&pdf.name, None).unwrap();
+        let a4 = plain
+            .papers
+            .iter()
+            .find(|paper| paper.id == 9)
+            .expect("Print to PDF 有 A4");
+        let letter = plain
+            .papers
+            .iter()
+            .find(|paper| paper.id == 1)
+            .expect("Print to PDF 有 Letter");
+
+        let mut chosen = settings(&pdf.name);
+        chosen.devmode = Some(plain.devmode.clone());
+        chosen.paper_id = Some(a4.id);
+        let geometry = os::geometry(&chosen).unwrap();
+        let [width, height] = geometry.paper_pt();
+        assert!((width - a4.width).abs() < 1.0 && (height - a4.height).abs() < 1.0);
+        let printable = geometry.printable_pt();
+        assert!(printable[2] <= width + 0.5 && printable[3] <= height + 0.5);
+        let checked = os::check_start(&chosen).unwrap();
+        assert_eq!(checked.paper_name.as_deref(), Some(a4.name.as_str()));
+        assert!(checked.info.to_file);
+
+        chosen.paper_id = Some(letter.id);
+        let geometry = os::geometry(&chosen).unwrap();
+        assert!((geometry.paper_pt()[0] - letter.width).abs() < 1.0);
+        let checked = os::check_start(&chosen).unwrap();
+        assert_eq!(checked.paper_name.as_deref(), Some(letter.name.as_str()));
+
+        // 没给纸张编号：用驱动设置里的纸张，不报错
+        chosen.paper_id = None;
+        assert!(os::geometry(&chosen).is_ok());
+        // 不认识的纸张编号、不存在的打印机：报错
+        chosen.paper_id = Some(32_000);
+        assert!(os::check_start(&chosen).is_err());
+        let missing = settings("没有这台打印机");
+        assert!(matches!(
+            os::check_start(&missing),
+            Err(PrintError::PrinterNotFound(_))
+        ));
+    }
+}

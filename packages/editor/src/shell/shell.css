@@ -1949,6 +1949,297 @@ button.mg-history-step:not(:disabled):hover {
 .mg-split-settings .mg-dialog-meta {
   margin: 0;
 }
+/* 打印（《交互设计》6.3）：左边设置，右边预览 */
+.mg-print-dialog {
+  width: 780px;
+  max-width: 94vw;
+}
+.mg-print-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 360px;
+  gap: 14px;
+  max-height: calc(85vh - 110px);
+  padding: 10px;
+  overflow-y: auto;
+}
+.mg-print-settings {
+  display: grid;
+  align-content: start;
+  gap: 8px;
+  min-width: 0;
+}
+.mg-print-row {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  align-items: start;
+  gap: 8px;
+}
+.mg-print-row > label,
+.mg-print-caption {
+  padding-top: 4px;
+  color: var(--mg-text-muted);
+}
+.mg-print-control {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.mg-print-settings input[type='text'],
+.mg-print-settings input[type='number'],
+.mg-print-settings select {
+  box-sizing: border-box;
+  min-width: 0;
+  height: var(--mg-row-height);
+  padding: 0 6px;
+  border: 1px solid var(--mg-line);
+  border-radius: 3px;
+  background: var(--mg-cell-background);
+  color: var(--mg-text);
+  font: inherit;
+}
+.mg-print-settings input:disabled,
+.mg-print-settings select:disabled {
+  color: var(--mg-text-muted);
+}
+.mg-print-settings input[type='checkbox'],
+.mg-print-settings input[type='radio'] {
+  margin: 0;
+  accent-color: var(--mg-accent);
+}
+.mg-print-settings select {
+  flex: 1;
+}
+.mg-print-settings .mg-print-number {
+  flex: none;
+  width: 72px;
+}
+.mg-print-printer > button {
+  flex: none;
+  height: var(--mg-row-height);
+}
+.mg-print-notes {
+  display: grid;
+  gap: 2px;
+  margin-left: 72px;
+}
+.mg-print-notes:empty {
+  display: none;
+}
+.mg-print-note {
+  display: flex;
+  gap: 8px;
+  margin: 0;
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
+}
+.mg-print-error {
+  color: var(--mg-danger);
+}
+.mg-print-status-ready {
+  color: var(--mg-success);
+}
+.mg-print-status-offline,
+.mg-print-status-paused {
+  color: var(--mg-search-highlight);
+}
+.mg-print-status-error {
+  color: var(--mg-danger);
+}
+.mg-print-info,
+.mg-print-check,
+.mg-print-choice > label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.mg-print-info {
+  padding: 4px 8px;
+  border: 1px solid var(--mg-line);
+  border-radius: 3px;
+  background: var(--mg-cell-background);
+}
+.mg-print-choices {
+  display: grid;
+  gap: 4px;
+  width: 100%;
+}
+.mg-print-choice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--mg-row-height);
+}
+.mg-print-choice > label {
+  flex: none;
+}
+.mg-print-choice > input[type='text'] {
+  flex: 1;
+}
+.mg-print-count {
+  margin: 4px 0 0;
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
+}
+.mg-print-unit {
+  color: var(--mg-text-muted);
+}
+.mg-print-advanced {
+  padding-top: 6px;
+  border-top: 1px solid var(--mg-line);
+}
+.mg-print-advanced-toggle {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 0;
+  border: none;
+  background: transparent;
+  color: var(--mg-text);
+  font: inherit;
+  text-align: left;
+  cursor: default;
+}
+.mg-print-advanced-body {
+  display: grid;
+  gap: 6px;
+  padding: 6px 0 0 16px;
+}
+.mg-print-hint {
+  margin: 0;
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
+}
+.mg-print-offset {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.mg-print-offset label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.mg-print-offset input {
+  width: 72px;
+}
+.mg-print-right {
+  display: grid;
+  align-content: start;
+  gap: 8px;
+  min-width: 0;
+}
+.mg-print-warning {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--mg-search-highlight);
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--mg-search-highlight) 16%, transparent);
+  font-size: var(--mg-font-size-small);
+}
+.mg-print-warning p {
+  flex: 1;
+  margin: 0;
+}
+.mg-print-warning button {
+  flex: none;
+  height: var(--mg-row-height);
+}
+.mg-print-preview {
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+}
+.mg-print-figure {
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  width: 100%;
+  height: 412px;
+  margin: 0;
+  padding: 6px;
+  background: var(--mg-tab-active);
+}
+.mg-print-sheet {
+  position: relative;
+  max-width: 100%;
+  background: #fff;
+  box-shadow: 0 0 2px var(--mg-line);
+}
+.mg-print-sheet > img,
+.mg-print-sheet > svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.mg-print-blank {
+  background: var(--mg-cell-background);
+}
+.mg-print-stale > img {
+  opacity: 0.55;
+}
+.mg-print-sheet-message {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  box-sizing: border-box;
+  max-width: 92%;
+  margin: 0;
+  padding: 4px 8px;
+  border: 1px solid var(--mg-line);
+  border-radius: 3px;
+  background: var(--mg-panel);
+  color: var(--mg-text);
+  font-size: var(--mg-font-size-small);
+  text-align: center;
+  transform: translate(-50%, -50%);
+}
+.mg-print-printable {
+  fill: none;
+  stroke: var(--mg-ruler-tick);
+  stroke-dasharray: 4 3;
+  stroke-width: 1;
+}
+.mg-print-hatch {
+  stroke: var(--mg-danger);
+}
+.mg-print-clipped {
+  stroke: none;
+}
+.mg-print-pager {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.mg-print-pager button {
+  width: 28px;
+  height: var(--mg-row-height);
+  padding: 0;
+}
+.mg-print-clipped-note {
+  margin: 0;
+  color: var(--mg-danger);
+  font-size: var(--mg-font-size-small);
+  text-align: center;
+}
+.mg-print-actions {
+  align-items: center;
+}
+.mg-print-background {
+  margin-right: auto;
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
+}
+@media (max-width: 760px) {
+  .mg-print-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
 .mg-status-batch {
   display: flex;
   align-items: center;

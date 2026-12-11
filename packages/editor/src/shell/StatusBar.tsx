@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import { componentName } from '../document/components';
 import { autoOcrDone } from '../document/ocr';
+import { jobWords } from '../engine/jobWords';
 import { format, t } from '../i18n';
 import { activeDocument, useEditorStore } from '../store/editorStore';
 import { ptToMm } from '../geometry';
@@ -95,7 +96,7 @@ export function StatusBar() {
       {autoText ? <span className="mg-status-ocr">{autoText}</span> : null}
       {runningJob ? (
         <span className="mg-status-batch" role="status">
-          {format(runningJob.kind === 'splitGrid' ? t.split.running : t.batch.running, {
+          {format(jobWords(runningJob.kind).running, {
             done: runningJob.done,
             total: runningJob.total,
           })}

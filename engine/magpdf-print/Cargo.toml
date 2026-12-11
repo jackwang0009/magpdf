@@ -1,0 +1,26 @@
+[package]
+name = "magpdf-print"
+description = "打印（方案 9.4、11.7）：页面按打印设置落在纸上的排版（纯计算，预览和打印共用），Windows 打印机的列举、驱动设置、纸张和能力、打印设备上下文"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[features]
+# 把页面用 PDFium 直接画到打印设备上（`PrintDc::render_page`）。默认不开：排版和打印机接口不依赖 PDFium，
+# 主进程只用这两样，不用链接 PDFium；引擎和任务进程开它。
+pdfium = ["dep:pdfium-sys"]
+
+[dependencies]
+# 打印设置、打印机信息这些类型在协议里定义，排版和打印机接口直接用，不再抄一份
+magpdf-ipc.workspace = true
+base64 = "0.21"
+thiserror.workspace = true
+pdfium-sys = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+
+[lints]
+workspace = true

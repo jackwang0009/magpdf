@@ -179,7 +179,10 @@ error_codes! {
     TileGenerationStale = 3006, "E_TILE_GENERATION_STALE", "瓦片已被新内容替换";
     TextNotEditable = 4001, "E_TEXT_NOT_EDITABLE", "文字不能改";
     CompInvalid = 5001, "E_COMP_INVALID", "组件参数不合法";
-    // 6xxx 是打印、7xxx 是任务（《接口协议》第 8 节），识别用 8xxx
+    // 6xxx 是打印（《接口协议》第 8 节）：主进程的打印命令用，任务进程里的失败走 `job.failed`
+    PrinterNotFound = 6001, "E_PRINTER_NOT_FOUND", "打印机不存在或离线";
+    PrintFailed = 6002, "E_PRINT_FAILED", "打印失败";
+    // 7xxx 是任务（《接口协议》第 8 节），识别用 8xxx
     OcrUnavailable = 8001, "E_OCR_UNAVAILABLE", "OCR 模型或运行时不可用";
     OcrBusy = 8002, "E_OCR_BUSY", "已有页面在识别，请稍后再试";
     OcrFailed = 8003, "E_OCR_FAILED", "页面文字识别失败";
@@ -247,6 +250,8 @@ names! {
         BATCH_PREPARE = "batch.prepare";
         /// 按页面上的空白带推断拆分的网格（《接口协议》6.12）。只读。
         SPLIT_DETECT = "split.detect";
+        /// 主进程用：把一页按打印设置排在纸上渲染出来（《接口协议》6.12），参数见 [`PrintLayoutPreviewParams`]。
+        PRINT_PREVIEW = "print.preview";
         OCR_PAGE = "ocr.page";
         OCR_APPLY_LAYER = "ocr.applyLayer";
         OCR_PAGE_KINDS = "ocr.pageKinds";
@@ -1660,6 +1665,14 @@ pub enum JobSpec {
         margins: SplitMargins,
         label_size: Option<[f32; 2]>,
     },
+    /// 打印：读 `source`（`page.extract` 写的要打的那几页，按打印的先后），逐页送进打印队列。`output` 是打印到
+    /// 文件的打印机要写的文件（主进程问好的），别的打印机没有。
+    #[serde(rename_all = "camelCase")]
+    Print {
+        source: String,
+        settings: PrintSettings,
+        output: Option<String>,
+    },
 }
 
 /// 任务进程往标准输出写的一行 JSON。
@@ -1681,6 +1694,7 @@ pub enum JobLine {
 pub enum JobKind {
     BatchSerial,
     SplitGrid,
+    Print,
 }
 
 /// `job.progress` 事件的参数。
@@ -1694,14 +1708,16 @@ pub struct JobProgress {
     pub total: u32,
 }
 
-/// `job.done` 事件的参数：任务的结果已经作为新文档（草稿）打开。
+/// `job.done` 事件的参数。批量生成、拆分的结果已经作为新文档（草稿）打开，`document` 是它；打印没有新文档，
+/// `document` 为 null。`pages` 是结果的页数（打印是送进打印队列的页数，几份只算一遍）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct JobDone {
     pub job_id: u32,
     pub kind: JobKind,
-    pub document: DocInfo,
+    pub document: Option<DocInfo>,
+    pub pages: u32,
 }
 
 /// `job.failed` 事件的参数。`cancelled` 为真时是用户取消的，不用再提示。
@@ -1713,6 +1729,239 @@ pub struct JobFailed {
     pub kind: JobKind,
     pub message: String,
     pub cancelled: bool,
+}
+
+// ---- 打印（方案 9.4、11.7，《交互设计》6.3） ----
+//
+// 打印机是 Windows 的事，由主进程问（命令 `printers_list`、`printer_capabilities`、`printer_properties`）；预览要
+// 渲染页面，主进程查好纸张和可打印区域后转给引擎（`print.preview`）；打印在任务进程里做（主进程命令
+// `print_start`，[`JobSpec::Print`]）。长度的单位除了写明 mm 的都是 pt。
+
+/// 打印机现在的状态（对话框里显示“就绪”“脱机”）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum PrinterStatus {
+    Ready,
+    Offline,
+    Paused,
+    Error,
+}
+
+/// 系统里装的一台打印机（主进程命令 `printers_list` 返回 `PrinterInfo[]`，默认打印机排在最前）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PrinterInfo {
+    /// Windows 的打印机名，也是 settings.json 里 `printers` 的键。
+    pub name: String,
+    pub driver: String,
+    pub is_default: bool,
+    pub status: PrinterStatus,
+    /// 打印到文件的打印机（Microsoft Print to PDF、端口是 `FILE:` 的）：开始打印时主进程先问存到哪里。
+    pub to_file: bool,
+}
+
+/// 打印机支持的一种纸张。宽高是纵向放时的尺寸。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PrinterPaper {
+    /// 驱动给的纸张编号（`DMPAPER_*`，或者驱动自己定义的）。
+    pub id: i32,
+    pub name: String,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// 这台打印机上次用的设置（settings.json 的 `printers[名字]`，《文件私有数据格式规范》9.6）。
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PrinterMemory {
+    /// 打印偏移 X、Y（mm，向右、向下为正）。
+    pub offset_mm: Option<[f32; 2]>,
+    /// 上次的纸张（名字）。
+    pub paper: Option<String>,
+}
+
+/// 主进程命令 `printer_capabilities` 的参数：`devmode` 是驱动设置（没有时按驱动的默认值）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PrinterCapabilitiesParams {
+    pub printer: String,
+    pub devmode: Option<String>,
+}
+
+/// 主进程命令 `printer_capabilities` 的返回值。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PrinterCapabilities {
+    pub papers: Vec<PrinterPaper>,
+    /// 驱动设置里现在选的纸张；不在 `papers` 里（驱动的自定义尺寸）时是 null。
+    pub paper_id: Option<i32>,
+    /// 横向、纵向每英寸的点数。
+    pub dpi: [u32; 2],
+    pub duplex: bool,
+    pub color: bool,
+    pub collate: bool,
+    pub max_copies: u32,
+    /// 看上去是热敏标签打印机（分辨率 203 dpi，或者驱动名是常见的标签打印机）：对话框默认按标签模式打印。
+    pub label: bool,
+    /// 驱动设置（`DEVMODE`，Base64）：原样带在 [`PrintSettings::devmode`] 里交回来。
+    pub devmode: String,
+    /// 这台打印机上次用的设置。
+    pub remembered: PrinterMemory,
+}
+
+/// 缩放（方案 9.4）：实际大小、适合纸张（放大或缩小到正好放进可打印区域）、缩小过大的页面（放得下就不动）、
+/// 自定义比例。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", tag = "mode")]
+#[ts(export)]
+pub enum PrintScale {
+    Actual,
+    Fit,
+    Shrink,
+    /// `percent`：1–1000。
+    Custom {
+        percent: f32,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum PrintDuplex {
+    None,
+    /// 长边翻转。
+    Long,
+    /// 短边翻转。
+    Short,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum PrintColor {
+    Color,
+    Gray,
+}
+
+/// 打印批注不打印（方案 9.4 的“仅表单域内容”原型没有做）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum PrintAnnotations {
+    DocAndAnnots,
+    DocOnly,
+}
+
+/// 打印设置（打印对话框里选的）。预览和打印用同一份，两边排出来的版一样。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PrintSettings {
+    pub printer: String,
+    /// 驱动设置（[`PrinterCapabilities::devmode`]，或者“属性”对话框改过的）；null 时按驱动的默认值。
+    pub devmode: Option<String>,
+    /// 纸张编号（[`PrinterPaper::id`]）；null 时按驱动设置里的纸张。
+    pub paper_id: Option<i32>,
+    /// 份数，1–999。
+    pub copies: u32,
+    /// 逐份打印。
+    pub collate: bool,
+    pub scale: PrintScale,
+    pub duplex: PrintDuplex,
+    pub color: PrintColor,
+    pub annotations: PrintAnnotations,
+    /// 打印偏移 X、Y（mm，向右、向下为正），只在打印时生效。
+    pub offset_mm: [f32; 2],
+    /// 作为图像打印：每页先渲染成位图再交给打印机（个别驱动矢量输出不对时用）。
+    pub as_image: bool,
+    /// 标签模式（方案 11.7）：按打印机的分辨率渲染成位图，不做边缘平滑，条和打印点对齐。
+    pub label: bool,
+}
+
+/// 主进程命令 `printer_properties` 的参数：弹驱动自己的设置对话框。返回改过的驱动设置（Base64），用户取消时
+/// 是 null。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PrinterPropertiesParams {
+    pub printer: String,
+    pub devmode: Option<String>,
+}
+
+/// 主进程命令 `print_preview` 的参数：`width` 是预览图（整张纸）的像素宽度。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PrintPreviewParams {
+    pub doc_id: u32,
+    pub page_id: u32,
+    pub settings: PrintSettings,
+    pub width: u32,
+}
+
+/// 引擎方法 `print.preview` 的参数（只有主进程能调）：主进程已经向打印机问好了纸张和可打印区域。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PrintLayoutPreviewParams {
+    pub doc_id: u32,
+    pub page_id: u32,
+    /// 纸张的宽、高（已经按驱动设置的方向）。
+    pub paper: [f32; 2],
+    /// 可打印区域：左、上、右、下（纸张左上角为原点，y 向下）。
+    pub printable: [f32; 4],
+    /// 打印机横向、纵向每英寸的点数（标签模式按它渲染）。
+    pub dpi: [u32; 2],
+    pub scale: PrintScale,
+    pub color: PrintColor,
+    pub annotations: PrintAnnotations,
+    pub offset_mm: [f32; 2],
+    pub label: bool,
+    pub width: u32,
+}
+
+/// `print_preview`（和 `print.preview`）的返回值。矩形都是左、上、右、下，纸张左上角为原点，y 向下。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PrintPreview {
+    /// 整张纸的预览图：PNG，Base64。页面按设置排在纸上，纸张别处是白的。
+    pub png: String,
+    /// 纸张的宽、高（已经按方向）。
+    pub paper: [f32; 2],
+    /// 可打印区域。
+    pub printable: [f32; 4],
+    /// 页面落在纸上的位置（可以超出纸张）。
+    pub placement: [f32; 4],
+    /// 页面为了顺着纸张的方向转了 90°。
+    pub rotated: bool,
+    /// 实际的缩放倍数（1 是实际大小）。
+    pub scale: f32,
+    /// 页面上有内容落在可打印区域外面，打不出来。看渲染出来的像素：页面的矩形伸出可打印区域、伸出去的只是
+    /// 空白页边时不算（物理打印机的可打印区域总比纸小，按矩形算的话 A4 打到 A4 纸上总是“被裁掉”）。
+    pub clipped: bool,
+    /// 页面的尺寸和纸张不一样（差 1 mm 以上）。
+    pub size_mismatch: bool,
+    /// 整页都打出来最大能用的缩放倍数（提示“需要缩小到 98%”用）。
+    pub fit_scale: f32,
+}
+
+/// 主进程命令 `print_start` 的参数：`pageIds` 是要打的页，按打印的先后（范围由界面换算好）。返回任务编号；
+/// 打印到文件的打印机用户取消了存到哪里时返回 null。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PrintStartParams {
+    pub doc_id: u32,
+    pub page_ids: Vec<u32>,
+    pub settings: PrintSettings,
 }
 
 // ---- 基准 ----

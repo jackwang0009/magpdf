@@ -14,6 +14,8 @@ path = "src/main.rs"
 [dependencies]
 magpdf-engine.workspace = true
 magpdf-ipc.workspace = true
+# 打印：预览（`print.preview`）和任务进程里的打印都在这里画，要 PDFium 的那一部分用 `pdfium` 特性打开
+magpdf-print = { workspace = true, features = ["pdfium"] }
 magpdf-scan.workspace = true
 pdfium-sys.workspace = true
 anyhow.workspace = true

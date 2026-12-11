@@ -14,6 +14,9 @@
 //! - 命令 `batch_serial`、`split_grid`、`cancel_job`：按序号批量生成、按网格拆分在任务进程里跑
 //!   （[`crate::batch_job`]），结果作为新的草稿文档打开。`batch.prepare`、`page.extract` 要写文件，界面不能直接调；
 //!   检查和预览用的 `batch.check`、`split.detect` 照常转发。
+//! - 命令 `printers_list`、`printer_capabilities`、`printer_properties`、`print_preview`、`print_start`：打印
+//!   （[`crate::printing`]）。打印机、驱动设置和“属性”对话框都是主进程问的，预览请引擎画，打印在任务进程里做
+//!   （进度、取消和别的任务一样）。`print.preview` 要的纸张和可打印区域是主进程问好的，界面不能直接调。
 //! - 命令 `acknowledge_close_request`、`confirm_exit`：用户要关窗时主进程先不关，发 Tauri 事件
 //!   [`CLOSE_REQUESTED_EVENT`] 让界面问要不要保存，界面同意了才关（[`on_window_event`]）。
 //! - 命令 `settings_get`、`settings_set`：偏好设置（`%APPDATA%\MagPDF\settings.json`，[`crate::settings`]）。
@@ -39,8 +42,9 @@ use anyhow::{Context, Result};
 use magpdf_ipc::host::{EngineLaunch, HostError, HostEvent, Supervisor};
 use magpdf_ipc::messages::{
     DocCreateBlankParams, DocExportTemplateParams, DocInfo, DocSaveResult, DocSaved, EngineFailed,
-    EngineRestored, ErrorCode, PageExtractResult, RpcError, SplitGridParams, TemplatePreview,
-    event, method,
+    EngineRestored, ErrorCode, PageExtractResult, PrintPreview, PrintPreviewParams,
+    PrintStartParams, PrinterCapabilities, PrinterCapabilitiesParams, PrinterInfo,
+    PrinterPropertiesParams, RpcError, SplitGridParams, TemplatePreview, event, method,
 };
 use magpdf_ipc::shm::ShmError;
 use serde_json::{Value, json};
@@ -53,6 +57,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::batch_job::{self, Jobs};
 use crate::leftover::{self, Leftover, RecoverableDocument};
+use crate::printing::{self, PrintSpool};
 use crate::settings::{Settings, SettingsError, SettingsFile, SettingsPatch};
 use crate::shared_tiles::{self, FillError, SharedTile, SharedTiles};
 use crate::stamp_library::{self, StampLibrary};
@@ -90,9 +95,11 @@ pub(crate) struct Shell {
     close_acknowledged: AtomicBool,
     /// 另存为时用户选好的地方（docId → 路径），存的时候取走（[`choose_save_path`]）。
     chosen_paths: Mutex<HashMap<u32, PathBuf>>,
-    settings: SettingsFile,
-    /// 正在跑的任务进程（批量生成）。
+    pub(crate) settings: SettingsFile,
+    /// 正在跑的任务进程（批量生成、拆分、打印）。
     pub(crate) jobs: Jobs,
+    /// 打印时放要打的页的快照的临时目录（[`crate::printing`]）。
+    pub(crate) print_spool: PrintSpool,
 }
 
 impl Shell {
@@ -128,7 +135,7 @@ impl Shell {
         Ok(info)
     }
 
-    fn docs(&self) -> Vec<DocInfo> {
+    pub(crate) fn docs(&self) -> Vec<DocInfo> {
         self.docs
             .lock()
             .map(|docs| docs.clone())
@@ -178,6 +185,7 @@ fn forwardable(name: &str) -> bool {
         || name == method::DOC_EXPORT_TEMPLATE
         || name == method::PAGE_EXTRACT
         || name == method::BATCH_PREPARE
+        || name == method::PRINT_PREVIEW
         || name == method::TILE_FETCH)
 }
 
@@ -308,6 +316,52 @@ async fn split_grid(app: AppHandle, params: SplitGridParams) -> Result<u32, RpcE
 #[tauri::command]
 fn cancel_job(shell: State<'_, Shell>, job_id: u32) {
     shell.jobs.cancel(job_id);
+}
+
+/// 系统里的打印机，默认的排最前。
+#[tauri::command]
+async fn printers_list() -> Result<Vec<PrinterInfo>, RpcError> {
+    printing::printers_list().await
+}
+
+/// 一台打印机的纸张、分辨率、双面、彩色、逐份、最多几份，加上驱动校验过的驱动设置和上次用的偏移、纸张。
+#[tauri::command]
+async fn printer_capabilities(
+    shell: State<'_, Shell>,
+    params: PrinterCapabilitiesParams,
+) -> Result<PrinterCapabilities, RpcError> {
+    printing::printer_capabilities(&shell, params).await
+}
+
+/// 弹驱动自己的“属性”对话框（父窗口是主窗口），返回改过的驱动设置；取消返回 `null`。
+#[tauri::command]
+async fn printer_properties(
+    window: WebviewWindow,
+    params: PrinterPropertiesParams,
+) -> Result<Option<String>, RpcError> {
+    printing::printer_properties(&window, params).await
+}
+
+/// 打印预览：按这份设置把这一页画在纸上，`print.preview` 在引擎里做。
+#[tauri::command]
+async fn print_preview(
+    shell: State<'_, Shell>,
+    params: PrintPreviewParams,
+) -> Result<PrintPreview, RpcError> {
+    printing::print_preview(&shell, params).await
+}
+
+/// 开始打印：检查参数、（打印到文件的打印机）问存到哪里、写快照、起任务进程，返回任务编号，进度和结果走 `job.*`
+/// 事件。打印到文件时用户取消了选文件，返回 `null`。
+#[tauri::command]
+async fn print_start(
+    app: AppHandle,
+    window: WebviewWindow,
+    params: PrintStartParams,
+) -> Result<Option<u32>, RpcError> {
+    let engine =
+        engine_bin().map_err(|error| ErrorCode::Internal.error_with(format!("{error:#}")))?;
+    printing::print_start(app, window, engine, params).await
 }
 
 #[tauri::command]
@@ -936,6 +990,8 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
     {
         tracing::warn!("引擎没有接受偏好设置：{error}");
     }
+    let print_spool = PrintSpool::new(&dirs.local);
+    print_spool.sweep();
     let shell = Shell {
         supervisor,
         settings,
@@ -949,6 +1005,7 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
         close_acknowledged: AtomicBool::new(false),
         chosen_paths: Mutex::new(HashMap::new()),
         jobs: Jobs::default(),
+        print_spool,
     };
     for path in &open_paths {
         // 日志里不记文件名和路径（《工程规范》）。
@@ -976,6 +1033,11 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
             create_document,
             batch_serial,
             split_grid,
+            printers_list,
+            printer_capabilities,
+            printer_properties,
+            print_preview,
+            print_start,
             cancel_job,
             acknowledge_close_request,
             confirm_exit,
@@ -1052,6 +1114,7 @@ mod tests {
             "doc.createBlank",
             "doc.exportTemplate",
             "batch.prepare",
+            "print.preview",
             "tile.fetch",
             "bench.echo",
             "bench.stall",

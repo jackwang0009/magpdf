@@ -44,6 +44,7 @@ import { ShellContext } from './shellContext';
 import type { ShellCommands } from './shellContext';
 import { StatusBar } from './StatusBar';
 import { BatchDialog } from './BatchDialog';
+import { PrintDialog } from './PrintDialog';
 import { SplitDialog } from './SplitDialog';
 import type { PageSize } from './splitGrid';
 import { NewPdfDialog, StoreTemplateDialog } from './TemplateDialogs';
@@ -132,6 +133,18 @@ export function EditorShell({
     readonly sizes: readonly PageSize[];
     readonly thumbnail?: (width: number, height: number) => Promise<string | null>;
   } | null>(null);
+  /**
+   * 打印对话框：哪份文档（打开时的页数、当前页、页面面板里选中的页、每页的尺寸）；没开时是 null。
+   * 上次用的打印机记在 `lastPrinter` 里，这次运行期间下次打开先选它。
+   */
+  const [printTarget, setPrintTarget] = useState<{
+    readonly id: string;
+    readonly pageCount: number;
+    readonly currentPage: number;
+    readonly selected: readonly number[];
+    readonly sizes: readonly PageSize[];
+  } | null>(null);
+  const lastPrinter = useRef<string | null>(null);
   const [templateDialog, setTemplateDialog] = useState<
     | { readonly mode: 'new' }
     | { readonly mode: 'store'; readonly id: string; readonly name: string }
@@ -384,6 +397,31 @@ export function EditorShell({
           }
           return true;
         }
+        case 'file.print': {
+          // 没有打印通道、不是引擎打开的文档就什么也不做；按键照样算处理过，免得落到 WebView2 自己的“打印网页”上
+          const state = store.getState();
+          const id = state.activeDocumentId;
+          const document = id ? state.documents[id] : undefined;
+          if (!id || !document || !host?.print || !host.documentEditor(id)) return true;
+          canvasRegistry.get(id)?.commitTextEdit();
+          const pages = document.snapshot.pages;
+          // 只取页面面板里明确选过的页（不是“没选过就是当前页”）：对话框里“选中的页”要选了不止一页才可选
+          const selected = (document.pageSelection ?? [])
+            .filter((page) => page < pages.length)
+            .sort((a, b) => a - b);
+          // 已经开着就不再开一个
+          setPrintTarget(
+            (open) =>
+              open ?? {
+                id,
+                pageCount: pages.length,
+                currentPage: Math.min(document.currentPage, Math.max(0, pages.length - 1)),
+                selected,
+                sizes: pages.map((page) => ({ width: page.width, height: page.height })),
+              },
+          );
+          return true;
+        }
         case 'page.split': {
           // 对页面面板里选中的页（没选过就是当前页）
           const state = store.getState();
@@ -609,7 +647,15 @@ export function EditorShell({
   // 全局键盘：工具快捷键、视图命令、Space 临时抓手
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (isTextInputTarget(event.target)) return;
+      if (isTextInputTarget(event.target)) {
+        // 输入框里别的快捷键都留给输入框，只有 Ctrl+P 要管：不拦的话 WebView 会弹出自带的“打印网页”。
+        // 和在画布上按一样打开打印对话框（正在编辑的文字先提交）
+        if (defaultShortcutMap.resolve(event) === 'file.print') {
+          commands.run('file.print');
+          event.preventDefault();
+        }
+        return;
+      }
       if (event.key === ' ' && !event.repeat) {
         const controller = activeController();
         if (controller?.handleKeyDown(event)) event.preventDefault();
@@ -736,6 +782,21 @@ export function EditorShell({
               sizes={splitTarget.sizes}
               {...(splitTarget.thumbnail ? { thumbnail: splitTarget.thumbnail } : {})}
               onClose={() => setSplitTarget(null)}
+            />
+          ) : null}
+          {host?.print && printTarget ? (
+            <PrintDialog
+              print={host.print}
+              documentId={printTarget.id}
+              pageCount={printTarget.pageCount}
+              currentPage={printTarget.currentPage}
+              selectedPages={printTarget.selected}
+              pageSizes={printTarget.sizes}
+              initialPrinter={lastPrinter.current}
+              onPrinterUsed={(printer) => {
+                lastPrinter.current = printer;
+              }}
+              onClose={() => setPrintTarget(null)}
             />
           ) : null}
           {settingsHost && preferencesOpen ? (

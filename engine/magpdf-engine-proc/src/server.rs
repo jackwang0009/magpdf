@@ -949,6 +949,16 @@ async fn handle_request(
             };
             Ok(Some(frame::response_ok(id, &result)))
         }
+        method::PRINT_PREVIEW => {
+            // 纸张和可打印区域是主进程向打印机问好的（界面不能直接调）；页不存在、尺寸不合法报 3005
+            let p: messages::PrintLayoutPreviewParams = decode(params)?;
+            let result = engine
+                .engine
+                .print_preview(p)
+                .await
+                .map_err(map_engine_error)?;
+            Ok(Some(frame::response_ok(id, &result)))
+        }
         method::PAGE_MOVE => {
             let p: messages::PageMoveParams = decode(params)?;
             if p.page_ids.is_empty() {

@@ -67,6 +67,11 @@ impl Bitmap {
         &self.data
     }
 
+    /// 原始 BGRA 缓冲区（含行尾填充）的可写视图：渲染之后就地转灰度之类的处理用。
+    pub fn bgra_mut(&mut self) -> &mut [u8] {
+        &mut self.data
+    }
+
     /// 第 `y` 行的像素数据，长度为 `width * 4`。
     pub fn row(&self, y: u32) -> &[u8] {
         let start = y as usize * self.stride;

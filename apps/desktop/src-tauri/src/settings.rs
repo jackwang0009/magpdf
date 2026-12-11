@@ -9,6 +9,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use magpdf_ipc::messages::PrinterMemory;
+use magpdf_print::check::MAX_OFFSET_MM;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -68,6 +70,11 @@ pub(crate) enum SettingsError {
     #[error("设置没能保存：{0}")]
     Io(#[from] io::Error),
 }
+
+/// `printers`：以打印机名为键，记每台打印机的打印偏移和上次的纸张（《文件私有数据格式规范》9.6）。
+const PRINTERS: &str = "printers";
+/// 纸张名最长多少个字符：再长的不是驱动给的纸张名，读到了当没有。
+const MAX_PAPER_NAME_CHARS: usize = 200;
 
 const HISTORY: (&str, &str) = ("editor", "historyLimit");
 const RECOVERY: (&str, &str) = ("editor", "recoveryIntervalSec");
@@ -149,6 +156,77 @@ impl SettingsFile {
         Ok(read(&raw))
     }
 
+    /// 这台打印机上次用的偏移和纸张（`printers[名字]`）。键没有、值不合法（偏移不是两个有限的数、超出 ±100 mm，
+    /// 纸张名不是非空的文字）的都当没有。打印机名不分大小写，和 Windows 一样。
+    pub fn printer_memory(&self, printer: &str) -> PrinterMemory {
+        let Ok(raw) = self.raw.lock() else {
+            return PrinterMemory::default();
+        };
+        let Some(entry) = printer_entry(&raw, printer).and_then(|(_, entry)| entry.as_object())
+        else {
+            return PrinterMemory::default();
+        };
+        PrinterMemory {
+            offset_mm: entry.get("offsetMm").and_then(read_offset),
+            paper: entry
+                .get("paper")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|paper| !paper.is_empty() && paper.chars().count() <= MAX_PAPER_NAME_CHARS)
+                .map(str::to_owned),
+        }
+    }
+
+    /// 记下用这台打印机打印时的偏移和纸张。`paper` 是 `None` 时不动原来记的纸张。别的打印机的记录、这台打印机记录里
+    /// 不认识的键原样保留；写文件失败时设置不变；和原来一样时不写文件。偏移存到 0.01 mm，免得文件里出现
+    /// 0.10000000149 这样的数。
+    pub fn remember_printer(
+        &self,
+        printer: &str,
+        offset_mm: [f32; 2],
+        paper: Option<&str>,
+    ) -> Result<(), SettingsError> {
+        let mut raw = self
+            .raw
+            .lock()
+            .map_err(|_| SettingsError::Invalid("设置正被别的操作占用".to_owned()))?;
+        let mut next = raw.clone();
+        let printers = next
+            .entry(PRINTERS.to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !printers.is_object() {
+            *printers = Value::Object(Map::new());
+        }
+        if let Value::Object(printers) = printers {
+            // 已经有同名（不分大小写）的记录就改它，不另起一条
+            let key = printers
+                .keys()
+                .find(|key| key.to_lowercase() == printer.to_lowercase())
+                .cloned()
+                .unwrap_or_else(|| printer.to_owned());
+            let entry = printers
+                .entry(key)
+                .or_insert_with(|| Value::Object(Map::new()));
+            if !entry.is_object() {
+                *entry = Value::Object(Map::new());
+            }
+            if let Value::Object(entry) = entry {
+                let [x, y] = offset_mm.map(round_to_hundredth);
+                entry.insert("offsetMm".to_owned(), json!([x, y]));
+                if let Some(paper) = paper {
+                    entry.insert("paper".to_owned(), json!(paper));
+                }
+            }
+        }
+        next.entry("fmt".to_owned()).or_insert(json!(FMT));
+        if next == *raw {
+            return Ok(());
+        }
+        write_atomically(&self.path, &next)?;
+        *raw = next;
+        Ok(())
+    }
+
     /// 引擎要知道的几项，`session.configure` 的参数。
     pub fn engine_config(&self) -> Value {
         let settings = self.get();
@@ -157,6 +235,42 @@ impl SettingsFile {
             "recoveryIntervalSec": settings.recovery_interval_sec,
         })
     }
+}
+
+/// `printers` 里这台打印机的记录：（键，值）。
+fn printer_entry<'a>(
+    raw: &'a Map<String, Value>,
+    printer: &str,
+) -> Option<(&'a String, &'a Value)> {
+    let printers = raw.get(PRINTERS)?.as_object()?;
+    let wanted = printer.to_lowercase();
+    printers
+        .iter()
+        .find(|(key, _)| key.as_str() == printer)
+        .or_else(|| {
+            printers
+                .iter()
+                .find(|(key, _)| key.to_lowercase() == wanted)
+        })
+}
+
+/// `offsetMm`：两个有限的数，各在 ±100 mm 之内。
+fn read_offset(value: &Value) -> Option<[f32; 2]> {
+    let [x, y] = value.as_array()?.as_slice() else {
+        return None;
+    };
+    let read = |value: &Value| {
+        value
+            .as_f64()
+            .filter(|v| v.is_finite() && v.abs() <= f64::from(MAX_OFFSET_MM))
+            .map(|v| v as f32)
+    };
+    Some([read(x)?, read(y)?])
+}
+
+/// 四舍五入到 0.01，不留 -0.0。
+fn round_to_hundredth(value: f32) -> f64 {
+    (f64::from(value) * 100.0).round() / 100.0 + 0.0
 }
 
 fn validate(patch: &SettingsPatch) -> Result<(), SettingsError> {
@@ -308,6 +422,114 @@ mod tests {
             })
             .unwrap();
         assert!(!settings.ocr_auto_start);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn printer_memory_reads_valid_values_and_ignores_bad_ones() {
+        let dir = scratch("printer-read");
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"printers":{
+                "EPSON LQ-630KII ESC/P2":{"offsetMm":[1.5,-0.8],"paper":"空运单 8.5×11in"},
+                "Zebra":{"offsetMm":[500,0],"paper":"  "},
+                "Broken":{"offsetMm":[1],"paper":3},
+                "Text":"not an object"}}"#,
+        )
+        .unwrap();
+        let file = SettingsFile::load(&dir);
+        let epson = file.printer_memory("EPSON LQ-630KII ESC/P2");
+        assert_eq!(epson.offset_mm, Some([1.5, -0.8]));
+        assert_eq!(epson.paper.as_deref(), Some("空运单 8.5×11in"));
+        // 打印机名不分大小写
+        assert_eq!(
+            file.printer_memory("epson lq-630kii esc/p2").offset_mm,
+            Some([1.5, -0.8])
+        );
+        for bad in ["Zebra", "Broken", "Text", "没有这台"] {
+            assert_eq!(file.printer_memory(bad), PrinterMemory::default(), "{bad}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remembering_a_printer_keeps_other_printers_and_unknown_keys() {
+        let dir = scratch("printer-write");
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"fmt":1,"ui":{"theme":"dark-2"},"printers":{
+                "A":{"offsetMm":[1,2],"paper":"A4","future":"keep"},
+                "B":{"offsetMm":[3,4]}}}"#,
+        )
+        .unwrap();
+        let file = SettingsFile::load(&dir);
+        file.remember_printer("a", [0.1, -0.25], Some("Letter"))
+            .unwrap();
+        let saved: Value =
+            serde_json::from_slice(&fs::read(dir.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(saved["ui"]["theme"], "dark-2");
+        assert_eq!(
+            saved["printers"]["B"]["offsetMm"],
+            json!([3, 4]),
+            "别的打印机的记录不动"
+        );
+        assert_eq!(
+            saved["printers"]["A"]["future"], "keep",
+            "这台记录里不认识的键不动"
+        );
+        assert_eq!(saved["printers"]["A"]["offsetMm"], json!([0.1, -0.25]));
+        assert_eq!(saved["printers"]["A"]["paper"], "Letter");
+        assert!(
+            saved["printers"].get("a").is_none(),
+            "同名（不分大小写）的改原来那条"
+        );
+        // 不给纸张：原来的纸张留着
+        file.remember_printer("A", [2.0, 3.0], None).unwrap();
+        let memory = file.printer_memory("A");
+        assert_eq!(memory.offset_mm, Some([2.0, 3.0]));
+        assert_eq!(memory.paper.as_deref(), Some("Letter"));
+        // 重新读文件，记的还在
+        assert_eq!(SettingsFile::load(&dir).printer_memory("A"), memory);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remembering_a_new_printer_creates_the_file_and_rounds_the_offset() {
+        let dir = scratch("printer-new");
+        let file = SettingsFile::load(&dir);
+        assert!(!dir.join("settings.json").exists());
+        file.remember_printer("新打印机", [0.1, -0.001], Some("A4"))
+            .unwrap();
+        let saved: Value =
+            serde_json::from_slice(&fs::read(dir.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(saved["fmt"], 1);
+        assert_eq!(saved["printers"]["新打印机"]["offsetMm"], json!([0.1, 0.0]));
+        let text = fs::read_to_string(dir.join("settings.json")).unwrap();
+        assert!(!text.contains("0.10000"), "不留 f32 的尾巴：{text}");
+        assert!(!text.contains("-0.0"), "{text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remembering_the_same_values_does_not_rewrite_the_file() {
+        let dir = scratch("printer-same");
+        let file = SettingsFile::load(&dir);
+        file.remember_printer("P", [1.0, 2.0], Some("A4")).unwrap();
+        assert!(dir.join("settings.json").exists());
+        fs::remove_file(dir.join("settings.json")).unwrap();
+        // 和记着的一样：不写，文件不会再出现
+        file.remember_printer("P", [1.0, 2.0], Some("A4")).unwrap();
+        assert!(!dir.join("settings.json").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_printers_value_that_is_not_an_object_is_replaced() {
+        let dir = scratch("printer-wrong-type");
+        fs::write(dir.join("settings.json"), r#"{"printers":["x"]}"#).unwrap();
+        let file = SettingsFile::load(&dir);
+        file.remember_printer("P", [0.0, 0.0], None).unwrap();
+        assert_eq!(file.printer_memory("P").offset_mm, Some([0.0, 0.0]));
         let _ = fs::remove_dir_all(&dir);
     }
 
