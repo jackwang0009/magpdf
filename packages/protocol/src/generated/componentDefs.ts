@@ -75,15 +75,15 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
   {
     "kind": "text",
     "name": "文本",
-    "note": "英文用标准字体 Helvetica（不嵌入）；有中文时嵌入系统字体，只嵌用到的字",
+    "note": "按 Enter 换行。全是英文的行用标准字体 Helvetica（不嵌入）；有中文的行共用一份系统字体，只嵌用到的字",
     "params": [
       {
         "key": "content",
         "label": "内容",
-        "type": "string",
+        "type": "text",
         "default": "Text",
         "required": true,
-        "maxChars": 100,
+        "maxChars": 500,
         "template": true
       },
       {
@@ -94,6 +94,36 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
         "unit": "pt",
         "min": 4.0,
         "max": 200.0
+      },
+      {
+        "key": "extra.align",
+        "label": "对齐",
+        "type": "enum",
+        "default": "left",
+        "options": [
+          {
+            "value": "left",
+            "label": "靠左"
+          },
+          {
+            "value": "center",
+            "label": "居中"
+          },
+          {
+            "value": "right",
+            "label": "靠右"
+          }
+        ],
+        "help": "多行时各行按最长的一行对齐"
+      },
+      {
+        "key": "extra.lineHeight",
+        "label": "行距",
+        "type": "number",
+        "default": 1.2,
+        "min": 0.8,
+        "max": 3.0,
+        "help": "上下两行基线的距离是字号的几倍，多行时才起作用"
       }
     ]
   },

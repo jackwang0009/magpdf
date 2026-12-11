@@ -3620,6 +3620,15 @@ mod tests {
         }
     }
 
+    /// 从页面上读回来的文本组件：特有参数（对齐、行距）带着默认值。
+    fn text_component(content: &str, size: f32) -> ComponentSpec {
+        let spec = text_spec(content, size);
+        ComponentSpec {
+            extra: spec.resolved_extras(),
+            ..spec
+        }
+    }
+
     fn barcode_spec(content: &str, height: f32) -> ComponentSpec {
         ComponentSpec {
             kind: ComponentKind::Code128,
@@ -4623,7 +4632,7 @@ mod tests {
                 .update_component(id, &text_spec("Hello", 10.0))
                 .unwrap();
             let text = summary_of(session, id).unwrap();
-            assert_eq!(text.kind, pdfium_sys::ObjectKind::Text);
+            assert_eq!(text.kind, pdfium_sys::ObjectKind::Form);
             assert!((text.bounds.unwrap().left - 50.0).abs() < 1.5);
             assert_eq!(
                 applied_labels(session),
@@ -4654,7 +4663,7 @@ mod tests {
                 Err(EditError::NotComponent(_))
             ));
             assert!(matches!(
-                session.place_component(0, &text_spec("两\n行", 10.0), (10.0, 90.0)),
+                session.place_component(0, &text_spec(" \n ", 10.0), (10.0, 90.0)),
                 Err(EditError::Component(_))
             ));
             let history = session.history();
@@ -4941,6 +4950,261 @@ mod tests {
         });
     }
 
+    /// 页面上的字（去掉空白）和各自的框，按内容流的先后。
+    fn glyph_boxes(session: &Session<'_>) -> Vec<(char, Rect)> {
+        let page = session.doc.keep_page(0).unwrap();
+        let chars = page.text().unwrap();
+        (0..chars.char_count())
+            .filter_map(|i| Some((char::from_u32(chars.unicode(i)?)?, chars.char_box(i)?)))
+            .filter(|(c, _)| !c.is_whitespace())
+            .collect()
+    }
+
+    /// 几段字（按去掉空白后的字数切）各自的左右边。
+    fn line_edges(boxes: &[(char, Rect)], lengths: &[usize]) -> Vec<(f32, f32)> {
+        let mut start = 0;
+        lengths
+            .iter()
+            .map(|&length| {
+                let line = &boxes[start..start + length];
+                start += length;
+                (
+                    line.iter().map(|(_, r)| r.left).fold(f32::MAX, f32::min),
+                    line.iter().map(|(_, r)| r.right).fold(f32::MIN, f32::max),
+                )
+            })
+            .collect()
+    }
+
+    /// 多行文本（P2 的手动换行）：一个 Form，每行一个文字对象；开头的空格算缩进；靠右、居中按最长的一行；
+    /// 行距改了框跟着变高，左上角不动；转过之后改参数照样保留旋转；可以撤销；存盘再打开参数还在。
+    #[test]
+    fn multiline_text_aligns_lines_and_keeps_its_corner() {
+        use crate::component::OwnedValue;
+
+        with_session(|session| {
+            let indented = "SHIPPER:\n  MAGPDF CO., LTD.\nSHANGHAI";
+            // 去掉空白后三行各有几个字
+            let lengths = [8, 14, 8];
+            let (id, _) = session
+                .place_component(0, &text_spec(indented, 10.0), (20.0, 90.0))
+                .unwrap();
+            let placed = summary_of(session, id).unwrap();
+            assert_eq!(placed.kind, pdfium_sys::ObjectKind::Form);
+            assert_eq!(placed.component, Some(text_component(indented, 10.0)));
+            let start = placed.bounds.unwrap();
+            assert!(
+                (start.top - 90.0).abs() < 0.1 && (start.left - 20.0).abs() < 1.0,
+                "左上角在放下的地方：{start:?}"
+            );
+            assert_eq!(
+                page_text(&session.doc.keep_page(0).unwrap()),
+                "SHIPPER:MAGPDFCO.,LTD.SHANGHAI"
+            );
+            let boxes = glyph_boxes(session);
+            let edges = line_edges(&boxes, &lengths);
+            // 两个空格（Helvetica 的空格 0.278 em）的缩进
+            let indent = edges[1].0 - edges[0].0;
+            assert!((4.5..7.0).contains(&indent), "缩进 {indent}");
+            // 第一行和第三行的 S 差两个行距（默认 1.2 倍字号）
+            assert!(
+                ((boxes[0].1.bottom - boxes[22].1.bottom) - 24.0).abs() < 0.01,
+                "{boxes:?}"
+            );
+
+            // 靠右、行距 2 倍：每行的右边对齐；框变高 2 × 8 pt，左上角不动
+            let right = ComponentSpec {
+                extra: [
+                    ("align".to_owned(), OwnedValue::Str("right".to_owned())),
+                    ("lineHeight".to_owned(), OwnedValue::Number(2.0)),
+                ]
+                .into(),
+                ..text_spec(indented, 10.0)
+            };
+            session.update_component(id, &right).unwrap();
+            let now = summary_of_bounds(session, id);
+            assert!((now.top - start.top).abs() < 0.05, "{start:?} → {now:?}");
+            assert!(
+                ((now.height() - start.height()) - 16.0).abs() < 0.05,
+                "{start:?} → {now:?}"
+            );
+            let boxes = glyph_boxes(session);
+            let edges = line_edges(&boxes, &lengths);
+            for (left, line_right) in &edges {
+                assert!(
+                    (line_right - edges[1].1).abs() < 0.5 && *left >= edges[1].0,
+                    "{edges:?}"
+                );
+            }
+            assert!(((boxes[0].1.bottom - boxes[22].1.bottom) - 40.0).abs() < 0.01);
+
+            // 居中（不缩进时）：每行的中线对齐
+            let centered = ComponentSpec {
+                content: "SHIPPER:\nMAGPDF CO., LTD.\nSHANGHAI".to_owned(),
+                extra: [("align".to_owned(), OwnedValue::Str("center".to_owned()))].into(),
+                ..text_spec("", 10.0)
+            };
+            session.update_component(id, &centered).unwrap();
+            let edges = line_edges(&glyph_boxes(session), &lengths);
+            let middle = |(left, right): (f32, f32)| (left + right) / 2.0;
+            for line in &edges {
+                assert!((middle(*line) - middle(edges[1])).abs() < 0.6, "{edges:?}");
+            }
+
+            // 转过之后改内容：旋转和框的左上角都保留
+            let pose = |session: &Session<'_>| {
+                let page = session.doc.keep_page(0).unwrap();
+                let form = page.object(1).unwrap();
+                let height: f32 = form
+                    .mark_string(crate::component::MARK, "formHeight")
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let matrix = form.matrix().unwrap();
+                (matrix.apply(0.0, height), matrix)
+            };
+            session
+                .transform(
+                    &[id],
+                    Matrix {
+                        a: 0.8,
+                        b: 0.6,
+                        c: -0.6,
+                        d: 0.8,
+                        e: 60.0,
+                        f: -10.0,
+                    },
+                )
+                .unwrap();
+            let (anchor, rotated) = pose(session);
+            let shorter = ComponentSpec {
+                content: "SHIPPER:\nMAGPDF".to_owned(),
+                ..centered.clone()
+            };
+            session.update_component(id, &shorter).unwrap();
+            let (moved, matrix) = pose(session);
+            assert!((moved.0 - anchor.0).abs() < 0.02 && (moved.1 - anchor.1).abs() < 0.02);
+            assert!((matrix.b - rotated.b).abs() < 0.001 && (matrix.c - rotated.c).abs() < 0.001);
+            session.undo().unwrap();
+            assert_eq!(session.component(id).unwrap().content, centered.content);
+            session.redo().unwrap();
+
+            let saved = session.save_full().unwrap();
+            let reopened =
+                pdfium_sys::Document::load_bytes(session.lib, saved.bytes.to_vec(), None).unwrap();
+            let page = reopened.page(0).unwrap();
+            let form = page.object(1).unwrap();
+            assert_eq!(form.form_object_count(), 2, "一行一个文字对象");
+            assert_eq!(
+                ComponentSpec::read(&form),
+                Some(ComponentSpec {
+                    extra: shorter.resolved_extras(),
+                    ..shorter
+                })
+            );
+        });
+    }
+
+    /// P2 以前的文本组件是一个文字对象（标记里没有 formHeight）：改参数时换成 Form，字形留在原来的位置；
+    /// 以后再改就按 Form 保留左上角。颜色照 PDFium 存出来的样子写成 RGB（灰度会被保真校验拦下）。
+    #[test]
+    fn legacy_single_line_text_component_becomes_a_form_in_place() {
+        let _guard = crate::pdfium_lock::lock();
+        let lib = Library::init().expect("PDFium");
+        let pdf = single_page_pdf(
+            b"/MagComponent << /type (text) /content (Hello) /size (12) >> BDC \
+              BT 0 0 0 rg /F1 12 Tf 1 0 0 1 20 78 Tm (Hello) Tj ET EMC",
+            "<< /Font << /F1 5 0 R >> >>",
+            &[b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"],
+        );
+        let doc = pdfium_sys::Document::load_bytes(&lib, pdf, None).unwrap();
+        let mut session = Session::from_document(&lib, doc);
+        let legacy = session
+            .objects(0)
+            .unwrap()
+            .into_iter()
+            .find(|o| o.component.is_some())
+            .expect("旧的文本组件");
+        assert_eq!(legacy.kind, pdfium_sys::ObjectKind::Text);
+        assert_eq!(legacy.component, Some(text_spec("Hello", 12.0)));
+        let before = legacy.bounds.unwrap();
+
+        session
+            .update_component(legacy.id, &text_spec("Hello", 12.0))
+            .unwrap();
+        let after = summary_of(&mut session, legacy.id).unwrap();
+        assert_eq!(after.kind, pdfium_sys::ObjectKind::Form);
+        let now = after.bounds.unwrap();
+        assert!(
+            (now.left - before.left).abs() < 0.01
+                && (now.top - before.top).abs() < 0.01
+                && (now.bottom - before.bottom).abs() < 0.01,
+            "{before:?} → {now:?}"
+        );
+
+        session
+            .update_component(legacy.id, &text_spec("Hello\nWorld", 12.0))
+            .unwrap();
+        // 各行的起点对齐，W 的字形比 H 靠左一点：比第一行的 H
+        let two = summary_of_bounds(&mut session, legacy.id);
+        let h = glyph_boxes(&session)[0].1;
+        assert!(
+            (h.left - before.left).abs() < 0.01 && (two.top - before.top).abs() < 0.01,
+            "{before:?} → {h:?} {two:?}"
+        );
+        assert!(two.bottom < before.bottom - 12.0);
+    }
+
+    /// 多行文本里有中文的行共用一份子集字体，全是英文的行用 Helvetica。没有覆盖中文的字体时跳过。
+    #[test]
+    fn chinese_multiline_text_shares_one_subset() {
+        use magpdf_text::compose::new_text_object;
+        use magpdf_text::fontmatch::Family;
+
+        with_session(|session| {
+            let probe = {
+                let page = session.doc.page(0).unwrap();
+                new_text_object(
+                    &session.doc,
+                    &page,
+                    "收货人上海",
+                    12.0,
+                    Matrix::IDENTITY,
+                    Family::Hei,
+                )
+                .map(|made| page.destroy_object(made.object))
+            };
+            if probe.is_err() {
+                eprintln!("跳过：这台机器上没有覆盖中文的字体");
+                return;
+            }
+            let content = "收货人：\n\nSHANGHAI 上海\nSHANGHAI, CHINA";
+            let (id, _) = session
+                .place_component(0, &text_spec(content, 12.0), (20.0, 90.0))
+                .unwrap();
+            assert_eq!(
+                page_text(&session.doc.keep_page(0).unwrap()),
+                "收货人：SHANGHAI上海SHANGHAI,CHINA"
+            );
+            let page = session.doc.keep_page(0).unwrap();
+            let form = page.object(1).unwrap();
+            let fonts: Vec<String> = form
+                .form_objects()
+                .map(|line| line.font().unwrap().base_name())
+                .collect();
+            assert_eq!(fonts.len(), 3, "空行不画字");
+            assert_eq!(fonts[0], fonts[1], "{fonts:?}");
+            assert_eq!(fonts[2], "Helvetica", "{fonts:?}");
+            drop(page);
+            // 空着的第二行照样占一行：两行字差两个行距
+            let boxes = glyph_boxes(session);
+            let first = boxes[0].1;
+            let last = boxes.iter().find(|(c, _)| *c == 'S').unwrap().1;
+            assert!(first.bottom - last.bottom > 2.0 * 14.4 - 3.0, "{boxes:?}");
+            assert!(summary_of(session, id).is_some());
+        });
+    }
+
     /// 中文的文本组件：嵌一份只含这些字的系统字体子集；参数从标记内容读回来还是原来的字；改几次不漂；
     /// 存盘再打开，参数和提取出来的文字都对。没有覆盖中文的字体时跳过（GitHub 的 Windows 机器上就缺）。
     #[test]
@@ -4970,7 +5234,10 @@ mod tests {
                 .place_component(0, &text_spec("提单号：BL-0042", 12.0), (20.0, 90.0))
                 .unwrap();
             let placed = summary_of(session, id).unwrap();
-            assert_eq!(placed.component, Some(text_spec("提单号：BL-0042", 12.0)));
+            assert_eq!(
+                placed.component,
+                Some(text_component("提单号：BL-0042", 12.0))
+            );
             let start = placed.bounds.unwrap();
             for content in ["收货人", "提单号：BL-0042"] {
                 session
@@ -5000,7 +5267,7 @@ mod tests {
                 .into_iter()
                 .filter_map(|o| o.component)
                 .collect();
-            assert_eq!(components, vec![text_spec("提单号：BL-0042", 12.0)]);
+            assert_eq!(components, vec![text_component("提单号：BL-0042", 12.0)]);
             // 改了两次内容，三份子集只留最后一份
             assert!(saved.dropped >= 2, "去掉了 {} 个对象", saved.dropped);
         });
@@ -5325,7 +5592,7 @@ mod tests {
                 .collect();
             assert_eq!(
                 components,
-                vec![text_spec(TRICKY, 14.0), barcode_spec("0042", 25.0)]
+                vec![text_component(TRICKY, 14.0), barcode_spec("0042", 25.0)]
             );
         });
     }

@@ -9,14 +9,16 @@
 //! 原型的参数对不上那套结构，故意用另一个名字，原型存出来的文件不会被当成正式的组件。
 //!
 //! 原型的限制：
-//! - 一个组件对应一个对象。文本和日期是文字对象，Code 128 是路径，QR 码、勾选框、文字章、序号、货代编号、
+//! - 一个组件对应一个对象。日期是文字对象，Code 128 是路径，文本、QR 码、勾选框、文字章、序号、货代编号、
 //!   大写数量与金额和 Zint 编码的条码是矢量 Form。
 //! - 文本、Code 128、QR 码、GS1-128、Code 39、Data Matrix、PDF417 的内容和序号的格式可以写占位符 `{n}`、`{N}`（《组件参数定义》2.3）：标记内容里存的是
 //!   写的样子，画出来的是换过的；编辑时按这一页的序号组件换（[`crate::serial_component::page_vars`]），批量生成时
 //!   按每一张的序号换（[`crate::batch`]）。
 //! - 后加的组件特有的参数在 `extra` 里（[`ComponentSpec::extra`]），标记内容里每一项存成 `extra.键`。
-//! - 文本只有一行。全是英文字母、数字和常见符号时用标准字体 Helvetica，不嵌入；有别的字（中文）时挑一份
-//!   覆盖这段文字的系统字体（先找黑体），只嵌用到的字（[`magpdf_text::compose`]），找不到就报参数不合法。
+//! - 文本可以用换行符手动换行，每行一个文字对象，按 `extra.align` 对齐（[`crate::text_component`]）。
+//!   全是英文字母、数字和常见符号的行用标准字体 Helvetica，不嵌入；有别的字（中文）的行挑一份覆盖这些行的
+//!   系统字体（先找黑体），共用一份只含用到的字的子集（[`magpdf_text::compose`]），找不到就报参数不合法。
+//!   P2 以前的文本是一个文字对象，改参数时换成 Form，字形留在原来的位置。
 //! - Code 128 是自己编的（全是数字且位数为偶数时用 C 码集，否则用 B 码集），QR 码用 qrcodegen，没有改用 Zint；
 //!   和 ZXing 的识别对过（`tests/prototypes/components/`）。
 //! - 改参数时保留放置的位置（[`Placement`]）。日期和画成 Form 的组件同时保留旋转和缩放。
@@ -34,7 +36,7 @@ use pdfium_sys::{DetachedObject, LoadedFont, Matrix, Page, PageObject, Rgba};
 
 use crate::{
     amount_component, barcode_component, checkbox, date_component, freight_component,
-    serial_component, text_stamp,
+    serial_component, text_component, text_stamp,
 };
 pub use checkbox::CheckboxOptions;
 
@@ -193,7 +195,8 @@ impl ComponentKind {
     pub(crate) fn is_form(self) -> bool {
         matches!(
             self,
-            Self::Checkbox
+            Self::Text
+                | Self::Checkbox
                 | Self::TextStamp
                 | Self::Container
                 | Self::BlNo
@@ -505,7 +508,11 @@ impl ComponentSpec {
         let content = self.drawn_content(page, vars)?;
         let mut form_height = None;
         let object = match self.kind {
-            ComponentKind::Text => build_text(page, &content, self.size, left, top)?,
+            ComponentKind::Text => {
+                let (form, height) = text_component::build(page, self, &content, left, top)?;
+                form_height = Some(height.to_string());
+                form
+            }
             ComponentKind::Date => {
                 let date = self.formatted_date().map_err(BuildError::Parameter)?;
                 build_text(page, &date, self.size, left, top)?
@@ -779,26 +786,30 @@ impl Placement {
     ) -> Result<Self, BuildError> {
         let bounds = object.bounds().ok_or(pdfium_sys::Error::PageObject)?;
         let kind = current.kind;
+        let form_height = form_height(object);
+        // P2 以前的文本是文字对象，没有记 Form 的高：按下面的办法找锚点，换成的 Form 字形不挪地方
+        let legacy_text = kind == ComponentKind::Text && form_height.is_none();
         // 包围盒的左上角不一定是放置时的锚点（文字的顶边在字形上）。按现在的参数在原点生成一份，
         // 量出包围盒相对锚点偏了多少，减回去就是锚点；不然每改一次文字都会往下漂。
-        let (left, top) =
-            if kind.is_form() || matches!(kind, ComponentKind::Qr | ComponentKind::Date) {
-                (bounds.left, bounds.top)
-            } else {
-                let probe = current.build(page, 0.0, 0.0)?;
-                let offset = probe
-                    .as_object()
-                    .bounds()
-                    .ok_or(pdfium_sys::Error::PageObject)?;
-                (bounds.left - offset.left, bounds.top - offset.top)
-            };
+        let (left, top) = if !legacy_text
+            && (kind.is_form() || matches!(kind, ComponentKind::Qr | ComponentKind::Date))
+        {
+            (bounds.left, bounds.top)
+        } else {
+            let probe = current.build(page, 0.0, 0.0)?;
+            let offset = probe
+                .as_object()
+                .bounds()
+                .ok_or(pdfium_sys::Error::PageObject)?;
+            (bounds.left - offset.left, bounds.top - offset.top)
+        };
         Ok(Self {
             kind,
             left,
             top,
             matrix: object.matrix(),
             size: current.size,
-            form_height: form_height(object),
+            form_height,
         })
     }
 
@@ -1003,16 +1014,22 @@ mod tests {
                 .validate()
                 .is_ok()
         );
-        let problem = spec(ComponentKind::Text, "两\n行", 12.0)
+        // P2 起文本可以手动换行，最多 500 个字（换行符也算）
+        assert!(spec(ComponentKind::Text, "两\n行", 12.0).validate().is_ok());
+        assert!(
+            spec(ComponentKind::Text, &"字".repeat(500), 12.0)
+                .validate()
+                .is_ok()
+        );
+        let problem = spec(ComponentKind::Text, &"字".repeat(501), 12.0)
             .validate()
             .unwrap_err();
         assert_eq!(problem.key, "content");
-        assert!(problem.message.contains("一行"));
-        assert!(
-            spec(ComponentKind::Text, &"字".repeat(101), 12.0)
-                .validate()
-                .is_err()
-        );
+        assert!(problem.message.contains("500"));
+        let problem = spec(ComponentKind::Date, "2026-05-06\n", 12.0)
+            .validate()
+            .unwrap_err();
+        assert_eq!(problem.key, "content");
         assert!(
             spec(ComponentKind::Code128, "提单", 36.0)
                 .validate()

@@ -439,6 +439,31 @@ export function mockComponentObject(
       },
     };
   }
+  if (kind === 'text') {
+    // 手动换行：和引擎一样统一换行符、制表符换成 4 个空格、去掉行尾空白；宽按字数估
+    const lines = textLines(displayContent(kind, values));
+    const lineHeight = Number(extraValue(kind, values, 'lineHeight')) * values.size;
+    const chosen = String(extraValue(kind, values, 'align'));
+    const align = chosen === 'center' || chosen === 'right' ? chosen : 'left';
+    const longest = Math.max(...lines.map((line) => [...line].length));
+    return {
+      ...base,
+      bbox: {
+        x: at.x,
+        y: at.y,
+        width: Math.max(values.size, longest * values.size * 0.55),
+        height: lines.length * lineHeight,
+      },
+      appearance: {
+        kind: 'text',
+        text: lines.join('\n'),
+        fontSize: values.size,
+        color: '#000000',
+        align,
+        lineHeight,
+      },
+    };
+  }
   const text = displayContent(kind, values);
   return {
     ...base,
@@ -450,4 +475,13 @@ export function mockComponentObject(
     },
     appearance: { kind: 'text', text, fontSize: values.size, color: '#000000' },
   };
+}
+
+/** 文本组件的内容拆成行（引擎 `text_component::split_lines` 的同一套规则）。 */
+export function textLines(content: string): string[] {
+  return content
+    .replace(/\r\n?/g, '\n')
+    .replace(/\t/g, '    ')
+    .split('\n')
+    .map((line) => line.trimEnd());
 }

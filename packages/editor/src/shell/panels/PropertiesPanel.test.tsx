@@ -532,6 +532,55 @@ describe('属性面板：组件参数', () => {
     expect(view.querySelector<HTMLSelectElement>('#mg-comp-content-preset')!.value).toBe('');
   });
 
+  it('文本可以手动换行：Enter 换行，Ctrl+Enter 生效；可以选对齐、改行距', () => {
+    act(() => editorStore.getState().placeComponent('props-doc', 0, 'text', { x: 30, y: 40 }));
+    const view = render();
+    const content = view.querySelector<HTMLTextAreaElement>('textarea#mg-comp-content')!;
+    type(content, 'SHIPPER:\nMAGPDF CO., LTD.');
+    act(() => content.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
+    expect(placed().component?.values.content).toBe('Text');
+    act(() =>
+      content.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true }),
+      ),
+    );
+    expect(placed().component?.values.content).toBe('SHIPPER:\nMAGPDF CO., LTD.');
+
+    const align = view.querySelector<HTMLSelectElement>('#mg-comp-extra-align')!;
+    expect([...align.options].map((option) => option.textContent)).toEqual([
+      '靠左',
+      '居中',
+      '靠右',
+    ]);
+    act(() => {
+      align.value = 'center';
+      align.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const lineHeight = view.querySelector<HTMLInputElement>('#mg-comp-extra-line-height')!;
+    type(lineHeight, '0.5');
+    act(() =>
+      lineHeight.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })),
+    );
+    expect(view.querySelector('[role="alert"]')?.textContent).toContain('行距要在 0.8–3 之间');
+    type(lineHeight, '1.5');
+    act(() =>
+      lineHeight.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })),
+    );
+    expect(placed().component?.values).toEqual({
+      content: 'SHIPPER:\nMAGPDF CO., LTD.',
+      size: 12,
+      extra: { align: 'center', lineHeight: 1.5 },
+    });
+    // 模拟文档按两行排：行距 1.5 × 12 pt
+    expect(placed().appearance).toMatchObject({
+      kind: 'text',
+      text: 'SHIPPER:\nMAGPDF CO., LTD.',
+      align: 'center',
+      lineHeight: 18,
+    });
+    expect(placed().bbox.height).toBeCloseTo(36, 6);
+  });
+
   it('选中条码时优先显示内容和条高，校验通过后可回车提交', () => {
     act(() => editorStore.getState().placeComponent('props-doc', 0, 'code128', { x: 30, y: 40 }));
     const view = render();

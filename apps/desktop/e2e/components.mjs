@@ -198,22 +198,33 @@ try {
     },
     5_000,
   );
-  assert.deepEqual(text.component.values, { content: 'Text', size: 12 });
+  assert.deepEqual(text.component.values, {
+    content: 'Text',
+    size: 12,
+    extra: { align: 'left', lineHeight: 1.2 },
+  });
   assert.ok(Math.abs(text.bbox.x - 60) < 2, `文本放在松手的地方：${JSON.stringify(text.bbox)}`);
 
-  // 文本写中文：引擎嵌一份系统字体的子集重新生成
-  await page.locator('#mg-comp-content').fill('收货人：上海');
-  await page.locator('#mg-comp-content').press('Enter');
-  await editSettled(page, 5, '文本改成中文');
+  // 文本写两行中文：Enter 换行，Ctrl+Enter 生效；引擎嵌一份系统字体的子集，两行共用
+  const twoLines = '收货人：上海\nSHANGHAI, CHINA';
+  await page.locator('#mg-comp-content').fill(twoLines);
+  await page.locator('#mg-comp-content').press('Control+Enter');
+  await editSettled(page, 5, '文本改成两行中文');
   const chinese = await waitFor(
-    '文本组件换成了中文',
+    '文本组件换成了两行中文',
     async () => {
       const found = await selectedComponent(page);
-      return found?.component.values.content === '收货人：上海' ? found : null;
+      return found?.component.values.content === twoLines ? found : null;
     },
     5_000,
   );
   assert.ok(chinese.bbox.width > 50, `中文画出来了：${JSON.stringify(chinese.bbox)}`);
+  // 两行：一个行距（1.2 × 12 pt）加第一行在基线以上、第二行在基线以下的字高
+  assert.ok(
+    chinese.bbox.height > 14.4 + 6 && chinese.bbox.height < 14.4 + 24,
+    `排成了两行：${JSON.stringify(chinese.bbox)}`,
+  );
+  assert.ok(Math.abs(chinese.bbox.x - text.bbox.x) < 2, '左边不动');
   await parkMouse(page);
   await page.screenshot({ path: join(shots, 'components-chinese.png') });
 
@@ -326,7 +337,7 @@ try {
   assert.equal((await documentState(page)).version, 9, '校验位不对的 EAN-13 不发给引擎');
   await eanContent.press('Escape');
 
-  // 9. 撤销九步：置入 EAN-13、置入大写数量与金额、改箱号、置入箱号、文本改成中文、拖进文本、微移、改内容、
+  // 9. 撤销九步：置入 EAN-13、置入大写数量与金额、改箱号、置入箱号、文本改成两行中文、拖进文本、微移、改内容、
   // 置入条码（点画布让输入框交出焦点再按 Ctrl+Z）
   const corner = await page.evaluate(() => {
     const rect = window.__magpdf.controller().container.getBoundingClientRect();

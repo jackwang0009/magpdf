@@ -16,6 +16,7 @@ import {
   freightLines,
   mockComponentObject,
   serialText,
+  textLines,
 } from './components';
 import type { ComponentValues, PlaceableComponent } from './components';
 import sharedCases from '../../../../tests/components/param-checks.json';
@@ -127,6 +128,36 @@ describe('各组件的参数', () => {
     );
     expect(checkComponent('code128', { content: 'a', size: Number.NaN })?.key).toBe('size');
     expect(checkComponent('code128', { content: 'a', size: 300 })).toBeNull();
+  });
+});
+
+describe('多行文本', () => {
+  it('和引擎一样拆行：统一换行符，制表符换成 4 个空格，去掉行尾空白，空行留着', () => {
+    expect(textLines('SHIPPER:\r\n  MAGPDF CO.  \rTEL\t1\n\n')).toEqual([
+      'SHIPPER:',
+      '  MAGPDF CO.',
+      'TEL    1',
+      '',
+      '',
+    ]);
+  });
+
+  it('模拟文档按行排，宽按最长的一行，高是行数乘行距', () => {
+    const values: ComponentValues = {
+      ...COMPONENT_DEFAULTS.text,
+      content: 'A\nBBBB\n',
+      size: 10,
+      extra: { align: 'right', lineHeight: 2 },
+    };
+    const object = mockComponentObject('t', 'text', values, { x: 5, y: 6 });
+    expect(object.appearance).toMatchObject({
+      kind: 'text',
+      text: 'A\nBBBB\n',
+      align: 'right',
+      lineHeight: 20,
+    });
+    expect(object.bbox).toEqual({ x: 5, y: 6, width: 4 * 10 * 0.55, height: 60 });
+    expect(checkComponent('text', values)).toBeNull();
   });
 });
 

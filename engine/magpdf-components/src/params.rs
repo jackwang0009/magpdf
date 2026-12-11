@@ -389,24 +389,59 @@ const HAS_LABEL: Option<Condition> = Some(Condition {
     ..ALWAYS
 });
 
-/// 文本。
+/// 文本：可以手动换行（P2），每行按 `extra.align` 对齐，行距是字号的 `extra.lineHeight` 倍。
 pub const TEXT: ComponentDef = ComponentDef {
     kind: "text",
     name: "文本",
-    note: Some("英文用标准字体 Helvetica（不嵌入）；有中文时嵌入系统字体，只嵌用到的字"),
+    note: Some(
+        "按 Enter 换行。全是英文的行用标准字体 Helvetica（不嵌入）；有中文的行共用一份系统字体，只嵌用到的字",
+    ),
     params: &[
         ParamDef {
             key: "content",
             label: "内容",
+            kind: ParamType::Text,
             default: Some(DefaultValue::Text("Text")),
             required: true,
-            max_chars: Some(100),
+            max_chars: Some(500),
             template: true,
             ..BASE
         },
         ParamDef {
             default: Some(DefaultValue::Number(12.0)),
             ..FONT_SIZE
+        },
+        ParamDef {
+            key: "extra.align",
+            label: "对齐",
+            kind: ParamType::Enum,
+            default: Some(DefaultValue::Text("left")),
+            options: &[
+                Choice {
+                    value: "left",
+                    label: "靠左",
+                },
+                Choice {
+                    value: "center",
+                    label: "居中",
+                },
+                Choice {
+                    value: "right",
+                    label: "靠右",
+                },
+            ],
+            help: Some("多行时各行按最长的一行对齐"),
+            ..BASE
+        },
+        ParamDef {
+            key: "extra.lineHeight",
+            label: "行距",
+            kind: ParamType::Number,
+            default: Some(DefaultValue::Number(1.2)),
+            min: Some(0.8),
+            max: Some(3.0),
+            help: Some("上下两行基线的距离是字号的几倍，多行时才起作用"),
+            ..BASE
         },
     ],
 };
