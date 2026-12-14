@@ -7,8 +7,9 @@
 //!   列出序号、第几页哪个组件、哪个参数、原因；顺带给出前几张和最后一张的预览。
 //! - 生成（[`generate`]）在任务进程里跑（方案 3.3），读的是编辑进程写出来的当前文档（连同没保存的修改），不占
 //!   编辑进程的 PDFium 线程。模板页上随序号变的组件拿掉之后，剩下的固定内容（边框、固定文字、Logo）做成一个
-//!   Form XObject，每张都引用它，只存一份；随序号变的组件每张按原来的位置重新生成（[`Placement`]），还是组件：
-//!   序号组件记着这一张的序号，别的组件的内容换成这一张的文字（花括号写两遍，不再是占位符）。
+//!   Form XObject，每张都引用它，每一批只存一份（一批最多 [`PAGES_PER_CHUNK`] 页，原因见那个常量）；随序号
+//!   变的组件每张按原来的位置重新生成（[`Placement`]），还是组件：序号组件记着这一张的序号，别的组件的内容换成
+//!   这一张的文字（花括号写两遍，不再是占位符）。
 //! - 结果是一份新文档，模板不动。
 
 use magpdf_components::params::{self, MAX_BATCH};
@@ -289,6 +290,12 @@ pub struct Generated {
     pub pages: usize,
 }
 
+/// 一批最多做多少页。PDFium 生成一页的内容流（`FPDFPage_GenerateContent`）要花的时间和这份文档里已有的页数成正比
+/// （实测每多一页多 3–8 微秒，新页插在文档前面还是后面都一样），所有页都在一份文档里做的话，1000 张两页的标签光
+/// 生成内容流就要二十多秒；分成小批、每批在一份小文档里做完再整批导入结果文档，生成内容流的时间降到零头
+/// （1000 张两页的箱唛 27 秒降到 4 秒）。代价是固定内容每一批各存一份，而不是整份文件只存一份（文件大 3%–8%）。
+const PAGES_PER_CHUNK: usize = 250;
+
 /// 按序号批量生成（见本模块开头）。`source` 是模板（编辑进程写出来的当前文档）。
 /// 每生成一张调一次 `progress(做完几张, 总数)`，它返回 `false` 时停下，返回 [`BatchError::Cancelled`]。
 /// 每一张生成前不再检查，调用方先用 [`check`] 查过。
@@ -301,8 +308,7 @@ pub fn generate(
     batch.validate()?;
     let src = Document::load_shared(lib, std::sync::Arc::new(source), None)?;
     let out = Document::create(lib)?;
-    struct Prepared<'a> {
-        fixed: pdfium_sys::PageXObject<'a>,
+    struct Prepared {
         width: f32,
         height: f32,
         matrix: Matrix,
@@ -328,7 +334,6 @@ pub fn generate(
         page.generate_content()?;
         let bounds = page.bounding_box().unwrap_or_else(|| page.media_box());
         prepared.push(Prepared {
-            fixed: out.xobject_from_page(&src, index)?,
             width: page.width(),
             height: page.height(),
             matrix: page_matrix(bounds, page.rotation()),
@@ -336,29 +341,47 @@ pub fn generate(
             variables,
         });
     }
-    for k in 0..batch.total {
-        let n = batch.number(k);
-        for template in &prepared {
-            let page = out.add_blank_page(out.page_count(), template.width, template.height)?;
-            let mut fixed = template.fixed.new_form()?;
-            page.attach(&mut fixed, 0)?;
-            for (spec, placement) in &template.variables {
-                let (label, _) = label_spec(spec, n, &batch, template.pad);
-                let mut object = placement
-                    .rebuild(&page, &label, Some(&Vars::default()))
-                    .map_err(|error| {
-                        BatchError::Build(format!("序号 {n}：{}", build_error(error)))
-                    })?;
-                if template.matrix != Matrix::IDENTITY {
-                    object.as_object().transform(template.matrix)?;
+    // 每一批的页数不超过 PAGES_PER_CHUNK，但至少装得下一张的全部页
+    let labels_per_chunk = u32::try_from(PAGES_PER_CHUNK / prepared.len().max(1))
+        .unwrap_or(u32::MAX)
+        .max(1);
+    let mut first = 0;
+    while first < batch.total {
+        let last = first.saturating_add(labels_per_chunk).min(batch.total);
+        let chunk = Document::create(lib)?;
+        // 这一批的固定内容：每个模板页一个 Form XObject，这一批的每一张都引用它
+        let fixed = (0..prepared.len())
+            .map(|index| chunk.xobject_from_page(&src, index))
+            .collect::<Result<Vec<_>, _>>()?;
+        for k in first..last {
+            let n = batch.number(k);
+            for (template, fixed) in prepared.iter().zip(&fixed) {
+                let page =
+                    chunk.add_blank_page(chunk.page_count(), template.width, template.height)?;
+                let mut form = fixed.new_form()?;
+                page.attach(&mut form, 0)?;
+                for (spec, placement) in &template.variables {
+                    let (label, _) = label_spec(spec, n, &batch, template.pad);
+                    let mut object = placement
+                        .rebuild(&page, &label, Some(&Vars::default()))
+                        .map_err(|error| {
+                            BatchError::Build(format!("序号 {n}：{}", build_error(error)))
+                        })?;
+                    if template.matrix != Matrix::IDENTITY {
+                        object.as_object().transform(template.matrix)?;
+                    }
+                    page.attach(&mut object, page.object_count())?;
                 }
-                page.attach(&mut object, page.object_count())?;
+                page.generate_content()?;
             }
-            page.generate_content()?;
+            if !progress(k + 1, batch.total) {
+                return Err(BatchError::Cancelled);
+            }
         }
-        if !progress(k + 1, batch.total) {
-            return Err(BatchError::Cancelled);
-        }
+        // 整批一次导入：这一批共用的字体、固定内容只复制一份
+        let pages: Vec<usize> = (0..chunk.page_count()).collect();
+        out.import_pages(&chunk, &pages)?;
+        first = last;
     }
     Ok(Generated {
         bytes: out.save_to_vec(SaveFlags::NO_INCREMENTAL)?,
@@ -562,6 +585,77 @@ mod tests {
                 calls < 2
             });
             assert!(matches!(cancelled, Err(BatchError::Cancelled)));
+        });
+    }
+
+    /// 标签多到要分成几批做（每批最多 [`PAGES_PER_CHUNK`] 页）：页数、先后、序号都对，批与批交界的地方不错位，
+    /// 一张两页的模板也不会把两页拆到两批里；固定内容是每一批存一份，不是每张一份。
+    #[test]
+    fn generate_in_several_chunks_keeps_every_label_and_page_in_order() {
+        with_template(|lib, session| {
+            session
+                .place_component(0, &serial(0.0), (20.0, 180.0))
+                .unwrap();
+            session
+                .place_component(
+                    0,
+                    &spec(ComponentKind::Text, "FIXED HEADER", 10.0),
+                    (20.0, 100.0),
+                )
+                .unwrap();
+            session.add_blank_page(283.0, 200.0).unwrap();
+            session
+                .place_component(
+                    1,
+                    &spec(ComponentKind::Text, "SIDE {n}", 10.0),
+                    (20.0, 180.0),
+                )
+                .unwrap();
+            session
+                .place_component(
+                    1,
+                    &spec(ComponentKind::Text, "FIXED SIDE", 10.0),
+                    (20.0, 100.0),
+                )
+                .unwrap();
+            let source = session.extract_pages(session.pages()).unwrap();
+
+            let per_chunk = PAGES_PER_CHUNK / 2;
+            let total = u32::try_from(2 * per_chunk + 7).unwrap();
+            let mut last_done = 0;
+            let generated = generate(lib, source, batch(total, 1, 1), |done, of| {
+                assert_eq!(of, total);
+                assert_eq!(done, last_done + 1, "进度逐张加一");
+                last_done = done;
+                true
+            })
+            .unwrap();
+            assert_eq!(last_done, total);
+            assert_eq!(generated.pages, 2 * total as usize);
+            let out = Document::load_bytes(lib, generated.bytes, None).unwrap();
+            assert_eq!(out.page_count(), 2 * total as usize);
+            let edges = [
+                0,
+                1,
+                per_chunk - 1,
+                per_chunk,
+                per_chunk + 1,
+                2 * per_chunk - 1,
+                2 * per_chunk,
+                total as usize - 1,
+            ];
+            for k in edges {
+                let n = k + 1;
+                let main = page_text(&out.page(2 * k).unwrap());
+                assert!(
+                    main.contains(&format!("C/NO. {n}/{total}")),
+                    "第 {n} 张：{main}"
+                );
+                assert!(main.contains("FIXED HEADER"), "第 {n} 张：{main}");
+                let side = page_text(&out.page(2 * k + 1).unwrap());
+                assert!(side.contains(&format!("SIDE {n}")), "第 {n} 张背面：{side}");
+                assert!(side.contains("FIXED SIDE"), "第 {n} 张背面：{side}");
+            }
         });
     }
 
