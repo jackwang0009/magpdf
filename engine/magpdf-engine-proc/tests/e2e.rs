@@ -5865,3 +5865,646 @@ async fn builtin_templates_generate_a_thousand_labels_in_time() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---- 字体：`font.system`、`edit.setTextFont`、文本组件的字体参数 ----
+
+/// `font.system` 回来的字体表。
+async fn system_fonts(engine: &mut Engine) -> Vec<Value> {
+    let result = engine.call(method::FONT_SYSTEM, json!({})).await;
+    result["fonts"].as_array().expect("fonts 是数组").clone()
+}
+
+/// 字体表里按族名找一项。
+fn font_named<'a>(fonts: &'a [Value], family: &str) -> Option<&'a Value> {
+    fonts.iter().find(|f| f["family"] == family)
+}
+
+/// 一个文字对象的文字详情（`obj.get` 的 `text`）。
+async fn text_detail(engine: &mut Engine, doc_id: u64, id: u64) -> Value {
+    let details = engine
+        .call(
+            method::OBJ_GET,
+            json!({ "docId": doc_id, "ids": [id], "detail": "text" }),
+        )
+        .await;
+    details[0]["text"].clone()
+}
+
+/// `edit.setTextFont` 的参数：`change` 里的 `font`、`size` 并进去。
+fn set_font_params(doc_id: u64, version: u64, id: u64, change: Value) -> Value {
+    let mut params = json!({ "docId": doc_id, "baseVersion": version, "id": id });
+    for (key, value) in change.as_object().expect("change 是对象") {
+        params[key] = value.clone();
+    }
+    params
+}
+
+/// 系统字体列表（《接口协议》6.10 `font.system`）：每个族一项、有汉字的在前各自按名字排、没有竖排和符号字体；
+/// 第一次要扫字体，之后用缓存；扫字体的时候别的请求不用等。
+#[tokio::test]
+async fn system_fonts_are_listed_once_per_family_over_the_pipe() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+
+    // 第一次要扫一遍系统字体：和 doc.open 一起发出去，两个都要回来（扫字体不占着 PDFium 线程）
+    let started = Instant::now();
+    let listing = engine.send(method::FONT_SYSTEM, json!({})).await;
+    let doc_id = engine.open("color-devicergb.pdf").await;
+    assert!(!engine.objects(doc_id).await.is_empty());
+    let (arrived, outcome) = engine.response(listing).await;
+    let first_time = arrived.duration_since(started);
+    let first = outcome.expect("font.system 应该成功");
+    let started = Instant::now();
+    let second = engine.call(method::FONT_SYSTEM, json!({})).await;
+    let second_time = started.elapsed();
+    let fonts = first["fonts"].as_array().expect("fonts 是数组");
+    println!(
+        "font.system：第一次（和 doc.open 同时发）{first_time:.2?}，{} 个族；第二次 {second_time:.2?}",
+        fonts.len()
+    );
+    assert_eq!(second, first, "字体列表只扫一次，两次回的一样");
+    assert!(
+        first_time < Duration::from_secs(5),
+        "第一次用了 {first_time:?}"
+    );
+    assert!(
+        second_time < Duration::from_secs(1),
+        "第二次用了 {second_time:?}"
+    );
+    assert!(!fonts.is_empty(), "系统里总有几款字体");
+
+    // 每一项的字段、族名、别名
+    let mut seen = std::collections::BTreeSet::new();
+    for font in fonts {
+        let mut keys: Vec<&str> = font
+            .as_object()
+            .expect("每项是对象")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["aliases", "bold", "cjk", "embeddable", "family", "italic"],
+            "{font}"
+        );
+        let family = font["family"].as_str().expect("family 是字符串");
+        assert!(!family.is_empty() && !family.starts_with('@'), "{font}");
+        assert!(seen.insert(family.to_lowercase()), "族重复了：{font}");
+        for alias in font["aliases"].as_array().expect("aliases 是数组") {
+            let alias = alias.as_str().expect("别名是字符串");
+            assert!(
+                !alias.eq_ignore_ascii_case(family),
+                "别名里不含族名本身：{font}"
+            );
+        }
+        for flag in ["bold", "cjk", "embeddable", "italic"] {
+            assert!(font[flag].is_boolean(), "{flag}：{font}");
+        }
+    }
+
+    // 有汉字的在前，各自按名字（小写、再按原样的码点序）排
+    let cjk: Vec<bool> = fonts
+        .iter()
+        .map(|f| f["cjk"].as_bool().expect("cjk"))
+        .collect();
+    let split = cjk.iter().position(|c| !c).unwrap_or(cjk.len());
+    assert!(cjk[split..].iter().all(|c| !c), "有汉字的族都排在前面");
+    for part in [&fonts[..split], &fonts[split..]] {
+        let names: Vec<String> = part
+            .iter()
+            .map(|f| f["family"].as_str().expect("family").to_owned())
+            .collect();
+        let mut sorted = names.clone();
+        sorted.sort_by(|a, b| {
+            a.to_lowercase()
+                .cmp(&b.to_lowercase())
+                .then_with(|| a.cmp(b))
+        });
+        assert_eq!(names, sorted, "各自按名字排");
+    }
+
+    // 这台机器上有的话，几个常见的族要合对：中文名做族名、英文名放别名，粗体斜体合进同一项
+    if let Some(song) = font_named(fonts, "宋体") {
+        assert_eq!(song["cjk"], true, "{song}");
+        assert!(
+            song["aliases"]
+                .as_array()
+                .expect("aliases")
+                .iter()
+                .any(|a| a == "SimSun"),
+            "{song}"
+        );
+    } else {
+        println!("这台机器上没有宋体，跳过宋体的检查");
+    }
+    if let Some(arial) = font_named(fonts, "Arial") {
+        assert_eq!(
+            (
+                &arial["cjk"],
+                &arial["bold"],
+                &arial["italic"],
+                &arial["embeddable"]
+            ),
+            (&json!(false), &json!(true), &json!(true), &json!(true)),
+            "{arial}"
+        );
+    } else {
+        println!("这台机器上没有 Arial，跳过 Arial 的检查");
+    }
+    if let Some(yahei) = font_named(fonts, "微软雅黑") {
+        assert_eq!(
+            (&yahei["cjk"], &yahei["bold"]),
+            (&json!(true), &json!(true))
+        );
+    }
+}
+
+/// 改普通文字对象的字体、字号（《接口协议》6.5 `edit.setTextFont`）：只改字号、换字体和字号一起改，返回值和再 `obj.get`
+/// 一次读到的一样；字体里缺字、没有要的粗体斜体、字号越界各报各的；撤销一步回到原样。
+#[tokio::test]
+async fn text_font_and_size_are_changed_over_the_pipe() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let doc_id = engine.open("color-devicergb.pdf").await;
+    let fonts = system_fonts(&mut engine).await;
+    let text_id = engine
+        .objects(doc_id)
+        .await
+        .iter()
+        .find(|o| o["kind"] == "text")
+        .and_then(|o| o["id"].as_u64())
+        .expect("样本里有文字");
+    let before = text_detail(&mut engine, doc_id, text_id).await;
+    assert_eq!(before["font"], "Helvetica");
+    assert_eq!(before["editable"], true);
+
+    // 文本组件的字体在组件参数里，不走这条
+    let placed = engine
+        .call(
+            method::COMP_PLACE,
+            json!({
+                "docId": doc_id, "baseVersion": 0, "pageId": 0,
+                "type": "text", "params": { "content": "Label" }, "at": [10, 50],
+            }),
+        )
+        .await;
+    let comp_id = placed["compId"].as_u64().unwrap();
+    engine.event(event::DOC_CHANGED).await;
+    let mut version = 1;
+    let mut steps = 0;
+
+    // 只改字号：字体不变，返回值是页面上看到的字号
+    let result = engine
+        .call(
+            method::EDIT_SET_TEXT_FONT,
+            set_font_params(doc_id, version, text_id, json!({ "size": 24 })),
+        )
+        .await;
+    version += 1;
+    steps += 1;
+    assert_eq!(
+        result,
+        json!({ "version": version, "font": "Helvetica", "size": 24.0 })
+    );
+    let (_, changed) = engine.event(event::DOC_CHANGED).await;
+    assert_eq!(changed["version"], version, "{changed}");
+    assert_eq!(changed["changes"][0]["modified"], json!([text_id]));
+    let after = text_detail(&mut engine, doc_id, text_id).await;
+    assert_eq!(after["font"], "Helvetica");
+    assert_eq!(after["size"], 24.0);
+    assert_eq!(after["content"], before["content"]);
+
+    // 换字体和字号一起改：一步，返回值和 obj.get 读到的一样
+    let arial = font_named(&fonts, "Arial").filter(|f| f["bold"] == true);
+    if arial.is_some() {
+        let result = engine
+            .call(
+                method::EDIT_SET_TEXT_FONT,
+                set_font_params(
+                    doc_id,
+                    version,
+                    text_id,
+                    json!({ "font": { "family": "Arial", "bold": true }, "size": 14 }),
+                ),
+            )
+            .await;
+        version += 1;
+        steps += 1;
+        assert_eq!(result["version"], version, "{result}");
+        assert_eq!(result["size"], 14.0, "{result}");
+        let font = result["font"].as_str().expect("font");
+        assert!(font.contains("Arial") && font.contains("Bold"), "{result}");
+        engine.event(event::DOC_CHANGED).await;
+        let after = text_detail(&mut engine, doc_id, text_id).await;
+        assert_eq!(
+            (&after["font"], &after["size"], &after["content"]),
+            (&result["font"], &result["size"], &before["content"])
+        );
+    } else {
+        println!("这台机器上没有带粗体的 Arial，跳过换字体");
+    }
+
+    // 说不过去的请求：各报各的，文档一点没动
+    let unusable = ErrorCode::FontUnusable.code();
+    let invalid = ErrorCode::InvalidArgument.code();
+    let missing = engine
+        .call_err(
+            method::EDIT_SET_TEXT_FONT,
+            set_font_params(
+                doc_id,
+                version,
+                text_id,
+                json!({ "font": { "family": "不存在的字体" } }),
+            ),
+        )
+        .await;
+    assert_eq!(missing["code"], unusable, "{missing}");
+    assert_eq!(missing["message"], "系统里没有“不存在的字体”这款字体");
+    if let Some(plain) = fonts
+        .iter()
+        .find(|f| f["italic"] == false && f["embeddable"] == true)
+    {
+        let family = plain["family"].as_str().expect("family");
+        let no_italic = engine
+            .call_err(
+                method::EDIT_SET_TEXT_FONT,
+                set_font_params(
+                    doc_id,
+                    version,
+                    text_id,
+                    json!({ "font": { "family": family, "italic": true } }),
+                ),
+            )
+            .await;
+        assert_eq!(no_italic["code"], unusable, "{no_italic}");
+        assert_eq!(no_italic["message"], format!("{family} 没有斜体"));
+    }
+    if let Some(locked) = fonts.iter().find(|f| f["embeddable"] == false) {
+        let family = locked["family"].as_str().expect("family");
+        let refused = engine
+            .call_err(
+                method::EDIT_SET_TEXT_FONT,
+                set_font_params(
+                    doc_id,
+                    version,
+                    text_id,
+                    json!({ "font": { "family": family } }),
+                ),
+            )
+            .await;
+        assert_eq!(
+            refused["code"],
+            ErrorCode::FontNotEmbeddable.code(),
+            "{refused}"
+        );
+    } else {
+        println!("这台机器上的字体都允许嵌入，跳过不许嵌入的检查");
+    }
+    for bad in [
+        json!({}),
+        json!({ "size": 3.9 }),
+        json!({ "size": 200.5 }),
+        json!({ "size": -1 }),
+        json!({ "bogus": 1 }),
+    ] {
+        let error = engine
+            .call_err(
+                method::EDIT_SET_TEXT_FONT,
+                set_font_params(doc_id, version, text_id, bad.clone()),
+            )
+            .await;
+        assert_eq!(error["code"], invalid, "{bad}：{error}");
+    }
+    let on_component = engine
+        .call_err(
+            method::EDIT_SET_TEXT_FONT,
+            set_font_params(doc_id, version, comp_id, json!({ "size": 14 })),
+        )
+        .await;
+    assert_eq!(on_component["code"], invalid, "{on_component}");
+    let nothing = engine
+        .call_err(
+            method::EDIT_SET_TEXT_FONT,
+            set_font_params(doc_id, version, 999_999, json!({ "size": 14 })),
+        )
+        .await;
+    assert_eq!(
+        nothing["code"],
+        ErrorCode::ObjectNotFound.code(),
+        "{nothing}"
+    );
+    let stale = engine
+        .call_err(
+            method::EDIT_SET_TEXT_FONT,
+            set_font_params(doc_id, version - 1, text_id, json!({ "size": 14 })),
+        )
+        .await;
+    assert_eq!(stale["code"], ErrorCode::VersionConflict.code(), "{stale}");
+    // 范围两端都行
+    for size in [4, 200] {
+        let result = engine
+            .call(
+                method::EDIT_SET_TEXT_FONT,
+                set_font_params(doc_id, version, text_id, json!({ "size": size })),
+            )
+            .await;
+        version += 1;
+        steps += 1;
+        assert_eq!(result["size"], f64::from(size), "{result}");
+        engine.event(event::DOC_CHANGED).await;
+    }
+
+    // 汉字：Arial 里没有，报缺哪几个字，不换成别的字体；换成有汉字的字体就行
+    let chinese = ["宋体", "微软雅黑", "黑体"]
+        .iter()
+        .find_map(|name| font_named(&fonts, name))
+        .cloned();
+    if let Some(chinese) = chinese {
+        let (changed_version, _) = engine
+            .edit(
+                method::EDIT_SET_TEXT,
+                json!({ "docId": doc_id, "baseVersion": version, "id": text_id, "text": "上海仓库" }),
+            )
+            .await;
+        version = changed_version;
+        steps += 1;
+        assert_eq!(
+            text_detail(&mut engine, doc_id, text_id).await["content"],
+            "上海仓库"
+        );
+        if arial.is_some() {
+            let refused = engine
+                .call_err(
+                    method::EDIT_SET_TEXT_FONT,
+                    set_font_params(
+                        doc_id,
+                        version,
+                        text_id,
+                        json!({ "font": { "family": "Arial" } }),
+                    ),
+                )
+                .await;
+            assert_eq!(refused["code"], unusable, "{refused}");
+            let message = refused["message"].as_str().expect("message");
+            assert!(message.contains("Arial"), "{message}");
+            for c in "上海仓库".chars() {
+                assert!(message.contains(c), "{c} 不在 {message}");
+            }
+        }
+        let family = chinese["family"].as_str().expect("family");
+        let result = engine
+            .call(
+                method::EDIT_SET_TEXT_FONT,
+                set_font_params(
+                    doc_id,
+                    version,
+                    text_id,
+                    json!({ "font": { "family": family }, "size": 18 }),
+                ),
+            )
+            .await;
+        steps += 1;
+        assert_eq!(result["size"], 18.0, "{result}");
+        engine.event(event::DOC_CHANGED).await;
+        let after = text_detail(&mut engine, doc_id, text_id).await;
+        assert_eq!(
+            (&after["font"], &after["size"], &after["content"]),
+            (&result["font"], &result["size"], &json!("上海仓库"))
+        );
+    } else {
+        println!("这台机器上没有常见的中文字体，跳过汉字的检查");
+    }
+
+    // 撤销：每一步一次，回到最初的字体、字号、文字
+    for _ in 0..steps {
+        engine
+            .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+            .await;
+    }
+    assert_eq!(text_detail(&mut engine, doc_id, text_id).await, before);
+}
+
+/// 文本组件的字体、粗体、斜体、颜色参数（《组件参数定义》4.1）：读得回来；选的字体里缺字时 `comp.substituted`
+/// 说换了哪些字、换成哪款（族名和 `font.system` 的一致）；参数不合法报 E_COMP_INVALID 并指到哪个参数；撤销带着走。
+#[tokio::test]
+async fn text_components_take_font_params_and_report_substitutions_over_the_pipe() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let doc_id = engine.open("color-devicergb.pdf").await;
+    let fonts = system_fonts(&mut engine).await;
+    if !font_named(&fonts, "Arial").is_some_and(|f| f["bold"] == true) {
+        println!("这台机器上没有带粗体的 Arial，跳过");
+        return;
+    }
+    let chinese = fonts
+        .iter()
+        .any(|f| f["cjk"] == true && f["embeddable"] == true);
+    let content = if chinese { "ACME 上海" } else { "ACME" };
+
+    let placed = engine
+        .call(
+            method::COMP_PLACE,
+            json!({
+                "docId": doc_id, "baseVersion": 0, "pageId": 0, "type": "text",
+                "params": {
+                    "content": content, "size": 14, "color": "#C62828",
+                    "extra": { "font": "Arial", "bold": true },
+                },
+                "at": [10, 50],
+            }),
+        )
+        .await;
+    assert_eq!(placed["checks"], json!([]), "{placed}");
+    let comp_id = placed["compId"].as_u64().unwrap();
+    engine.event(event::DOC_CHANGED).await;
+
+    let substituted_of =
+        |objects: &[Value]| by_id(objects, comp_id)["comp"].get("substituted").cloned();
+    let objects = engine.objects(doc_id).await;
+    let comp = &by_id(&objects, comp_id)["comp"];
+    assert_eq!(comp["params"]["color"], "#C62828");
+    assert_eq!(comp["params"]["extra"]["font"], "Arial");
+    assert_eq!(comp["params"]["extra"]["bold"], true);
+    assert_eq!(comp["params"]["extra"]["italic"], false);
+    let substituted = substituted_of(&objects);
+    if chinese {
+        let substituted = substituted.clone().expect("Arial 里没有汉字，换了字体");
+        assert_eq!(substituted["chars"], "上海", "{substituted}");
+        let family = substituted["font"].as_str().expect("换上去的字体名");
+        assert!(
+            font_named(&fonts, family).is_some_and(|f| f["cjk"] == true),
+            "换上去的字体应该是字体表里有汉字的一个族：{substituted}"
+        );
+    } else {
+        assert_eq!(substituted, None);
+    }
+
+    // 改回自动字体：不再有换字体的说明，其他参数不动
+    let (version, _) = engine
+        .edit(
+            method::COMP_UPDATE,
+            json!({ "docId": doc_id, "baseVersion": 1, "compId": comp_id, "params": { "extra": { "font": "" } } }),
+        )
+        .await;
+    assert_eq!(version, 2);
+    let objects = engine.objects(doc_id).await;
+    let comp = &by_id(&objects, comp_id)["comp"];
+    assert_eq!(comp["params"]["extra"]["font"], "");
+    assert_eq!(comp["params"]["extra"]["bold"], true);
+    assert_eq!(comp["params"]["color"], "#C62828");
+    assert_eq!(substituted_of(&objects), None);
+
+    // 不合法的参数：E_COMP_INVALID，指到哪个参数，说法写给用户看；文档没动
+    let invalid_code = ErrorCode::CompInvalid.code();
+    let missing = engine
+        .call_err(
+            method::COMP_UPDATE,
+            json!({ "docId": doc_id, "baseVersion": 2, "compId": comp_id, "params": { "extra": { "font": "不存在的字体" } } }),
+        )
+        .await;
+    assert_eq!(missing["code"], invalid_code, "{missing}");
+    let check = &missing["data"]["checks"][0];
+    assert_eq!(
+        (&check["key"], &check["severity"], &check["message"]),
+        (
+            &json!("extra.font"),
+            &json!("error"),
+            &json!("系统里没有“不存在的字体”这款字体")
+        ),
+        "{missing}"
+    );
+    if let Some(plain) = fonts
+        .iter()
+        .find(|f| f["italic"] == false && f["embeddable"] == true)
+    {
+        let family = plain["family"].as_str().expect("family");
+        let no_italic = engine
+            .call_err(
+                method::COMP_UPDATE,
+                json!({
+                    "docId": doc_id, "baseVersion": 2, "compId": comp_id,
+                    "params": { "extra": { "font": family, "bold": false, "italic": true } },
+                }),
+            )
+            .await;
+        assert_eq!(no_italic["code"], invalid_code, "{no_italic}");
+        let check = &no_italic["data"]["checks"][0];
+        assert_eq!(check["key"], "extra.italic", "{no_italic}");
+        assert_eq!(check["message"], format!("{family} 没有斜体"));
+    }
+    let too_long = engine
+        .call_err(
+            method::COMP_UPDATE,
+            json!({
+                "docId": doc_id, "baseVersion": 2, "compId": comp_id,
+                "params": { "extra": { "font": "a".repeat(101) } },
+            }),
+        )
+        .await;
+    assert_eq!(too_long["data"]["checks"][0]["key"], "extra.font");
+    let bad_color = engine
+        .call_err(
+            method::COMP_UPDATE,
+            json!({ "docId": doc_id, "baseVersion": 2, "compId": comp_id, "params": { "color": "red" } }),
+        )
+        .await;
+    assert_eq!(bad_color["data"]["checks"][0]["key"], "color");
+    // 置入时同样：字体不对，对象没有放上去
+    let before = engine.objects(doc_id).await.len();
+    let refused = engine
+        .call_err(
+            method::COMP_PLACE,
+            json!({
+                "docId": doc_id, "baseVersion": 2, "pageId": 0, "type": "text",
+                "params": { "content": "Hi", "extra": { "font": "不存在的字体" } }, "at": [10, 100],
+            }),
+        )
+        .await;
+    assert_eq!(refused["code"], invalid_code, "{refused}");
+    assert_eq!(engine.objects(doc_id).await.len(), before);
+
+    // 撤销：Arial 和换字体的说明一起回来
+    engine
+        .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+        .await;
+    let objects = engine.objects(doc_id).await;
+    assert_eq!(
+        by_id(&objects, comp_id)["comp"]["params"]["extra"]["font"],
+        "Arial"
+    );
+    assert_eq!(substituted_of(&objects), substituted);
+}
+
+/// 批量生成：模板里的文本组件选了字体，每一张都按选的字体重做（内容里的 `{n}` 换成序号），参数原样留在每一张上。
+#[tokio::test]
+async fn a_batch_keeps_the_font_of_text_components_over_the_pipe() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let fonts = system_fonts(&mut engine).await;
+    if font_named(&fonts, "Arial").is_none() {
+        println!("这台机器上没有 Arial，跳过");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("magpdf-batch-font-{}", engine.session));
+    std::fs::create_dir(&dir).unwrap();
+    let blank = dir.join("标签.pdf");
+    engine
+        .call(
+            method::DOC_CREATE_BLANK,
+            json!({ "path": blank, "width": 283.0, "height": 200.0 }),
+        )
+        .await;
+    let opened = engine
+        .call(method::DOC_OPEN, json!({ "path": blank }))
+        .await;
+    let doc_id = opened["docId"].as_u64().unwrap();
+    engine
+        .edit(
+            method::COMP_PLACE,
+            json!({
+                "docId": doc_id, "baseVersion": 0, "pageId": 0, "type": "text",
+                "params": {
+                    "content": "BOX {n}", "size": 16, "color": "#1565C0",
+                    "extra": { "font": "Arial", "bold": true },
+                },
+                "at": [20, 150],
+            }),
+        )
+        .await;
+    let checked = engine
+        .call(method::BATCH_CHECK, json!({ "docId": doc_id, "total": 6 }))
+        .await;
+    assert_eq!(checked["problemCount"], 0, "{checked}");
+    let source = dir.join("source.pdf");
+    engine
+        .call(
+            method::BATCH_PREPARE,
+            json!({ "docId": doc_id, "path": source, "total": 6, "start": 1, "step": 1 }),
+        )
+        .await;
+    let output = dir.join("结果.pdf");
+    let (lines, success) = finish_job(start_job(&json!({
+        "kind": "batchSerial", "source": source, "output": output,
+        "total": 6, "start": 1, "step": 1,
+    })));
+    assert!(success, "{lines:?}");
+    assert_eq!(lines.last().unwrap(), &json!({ "done": { "pages": 6 } }));
+
+    let result = engine
+        .call(method::DOC_OPEN, json!({ "path": output }))
+        .await;
+    assert_eq!(result["pageCount"], 6);
+    let result_id = result["docId"].as_u64().unwrap();
+    for page in 0..6u64 {
+        let objects = objects_of_page(&mut engine, result_id, page).await;
+        let comps = components_of(&objects);
+        assert_eq!(comps.len(), 1, "第 {page} 页：{objects:?}");
+        let params = &comps[0]["comp"]["params"];
+        assert_eq!(params["content"], format!("BOX {}", page + 1));
+        assert_eq!(params["extra"]["font"], "Arial");
+        assert_eq!(params["extra"]["bold"], true);
+        assert_eq!(params["color"], "#1565C0");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -5,6 +5,7 @@ import { transition } from './machine';
 import type { ToolContext, ToolEffect, ToolEvent, ToolMachine } from './machine';
 import { selectTool } from './selectTool';
 import type { CommandId } from './shortcuts';
+import { textTool } from './textTool';
 import type { ToolId } from './tools';
 import { zoomTool } from './zoomTool';
 
@@ -46,8 +47,8 @@ export class ToolManager {
       handTool as ToolMachine<unknown>,
       zoomTool as ToolMachine<unknown>,
       cropTool as ToolMachine<unknown>,
+      textTool as ToolMachine<unknown>,
       placeholderTool('direct-select', 'default'),
-      placeholderTool('text', 'text'),
       placeholderTool('pen', 'crosshair'),
       placeholderTool('shape', 'crosshair'),
       placeholderTool('heal', 'crosshair'),

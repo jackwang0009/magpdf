@@ -1,0 +1,276 @@
+// @vitest-environment jsdom
+import { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import type { Root } from 'react-dom/client';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { TEXT_SIZE_MAX, TEXT_SIZE_MIN } from '../document/components';
+import { format, t } from '../i18n';
+import { editorStore } from '../store/editorStore';
+import { OptionsBar } from './OptionsBar';
+import { ShellContext } from './shellContext';
+import type { ShellCommands } from './shellContext';
+
+declare global {
+  // React 要求测试环境显式声明支持 act()
+  var IS_REACT_ACT_ENVIRONMENT: boolean | undefined;
+}
+
+beforeAll(() => {
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+});
+
+let root: Root | null = null;
+let container: HTMLDivElement | null = null;
+
+afterEach(() => {
+  act(() => root?.unmount());
+  container?.remove();
+  root = null;
+  container = null;
+  act(() => {
+    editorStore.getState().setTool('select');
+    editorStore.getState().setTextSize(12);
+    editorStore.getState().setTextStyle({ font: '', bold: false, italic: false });
+  });
+});
+
+/** 选项栏；`focusTextEdit` 是“把焦点还给编辑框”的调用记录。 */
+function render() {
+  const focusTextEdit = vi.fn();
+  const commands = {
+    controller: () => ({ focusTextEdit }),
+    run: () => true,
+  } as unknown as ShellCommands;
+  container = document.createElement('div');
+  document.body.append(container);
+  root = createRoot(container);
+  act(() =>
+    root!.render(
+      <ShellContext.Provider value={commands}>
+        <OptionsBar />
+      </ShellContext.Provider>,
+    ),
+  );
+  return { focusTextEdit };
+}
+
+const sizeBox = () =>
+  container!.querySelector<HTMLInputElement>(`input[aria-label="${t.options.textSize}"]`);
+
+/** 像用户那样改输入框：React 认的是原生 setter 加 input 事件。 */
+function type(input: HTMLInputElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+  act(() => {
+    setter.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+function press(input: HTMLInputElement, key: string, init: KeyboardEventInit = {}) {
+  const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init });
+  act(() => input.dispatchEvent(event));
+  return event;
+}
+
+const selectTool = (tool: 'select' | 'text' | 'crop') =>
+  act(() => editorStore.getState().setTool(tool));
+
+describe('选项栏：文字工具', () => {
+  it('文字工具：字号框默认 12，旁边是操作提示；别的工具没有字号框', () => {
+    render();
+    expect(sizeBox()).toBeNull();
+    selectTool('text');
+    expect(sizeBox()!.value).toBe('12');
+    expect(container!.textContent).toContain(t.options.textToolHint);
+    expect(container!.textContent).not.toContain(t.options.pendingToolHint);
+    expect(container!.textContent).toContain('pt');
+
+    selectTool('select');
+    expect(sizeBox()).toBeNull();
+    // 还没做的工具（裁剪）照旧是占位提示
+    selectTool('crop');
+    expect(sizeBox()).toBeNull();
+    expect(container!.textContent).toContain(t.options.pendingToolHint);
+  });
+
+  it('写一个范围里的数：立刻存进 store，新建文字用它；换了工具再回来还记着', () => {
+    render();
+    selectTool('text');
+    type(sizeBox()!, '24');
+    expect(editorStore.getState().textSize).toBe(24);
+    expect(sizeBox()!.getAttribute('aria-invalid')).toBeNull();
+    type(sizeBox()!, '10.5');
+    expect(editorStore.getState().textSize).toBe(10.5);
+
+    selectTool('select');
+    selectTool('text');
+    expect(sizeBox()!.value).toBe('10.5');
+  });
+
+  it('范围是 4–200 pt，两头都收；超出范围、不是数、空的不存，框标红，离开时恢复原值', () => {
+    render();
+    selectTool('text');
+    for (const ok of [TEXT_SIZE_MIN, TEXT_SIZE_MAX]) {
+      type(sizeBox()!, String(ok));
+      expect(editorStore.getState().textSize).toBe(ok);
+    }
+    type(sizeBox()!, '12');
+    for (const bad of ['3.9', '200.5', '0', '-8', 'abc', '', '  ', '1e9']) {
+      type(sizeBox()!, bad);
+      expect(editorStore.getState().textSize).toBe(12);
+      expect(sizeBox()!.getAttribute('aria-invalid')).toBe('true');
+      expect(sizeBox()!.title).toBe(format(t.options.textSizeRange, { min: 4, max: 200 }));
+      expect(sizeBox()!.className).toContain('mg-bad');
+    }
+    // 框里还留着写错的字，离开时恢复成存着的字号
+    act(() => sizeBox()!.dispatchEvent(new FocusEvent('focusout', { bubbles: true })));
+    expect(sizeBox()!.value).toBe('12');
+    expect(sizeBox()!.getAttribute('aria-invalid')).toBeNull();
+  });
+
+  it('上下方向键加减 1，到 4 和 200 为止', () => {
+    render();
+    selectTool('text');
+    expect(press(sizeBox()!, 'ArrowUp').defaultPrevented).toBe(true);
+    expect(editorStore.getState().textSize).toBe(13);
+    press(sizeBox()!, 'ArrowDown');
+    press(sizeBox()!, 'ArrowDown');
+    expect(editorStore.getState().textSize).toBe(11);
+    expect(sizeBox()!.value).toBe('11');
+    type(sizeBox()!, String(TEXT_SIZE_MIN));
+    press(sizeBox()!, 'ArrowDown');
+    expect(editorStore.getState().textSize).toBe(TEXT_SIZE_MIN);
+    type(sizeBox()!, String(TEXT_SIZE_MAX));
+    press(sizeBox()!, 'ArrowUp');
+    expect(editorStore.getState().textSize).toBe(TEXT_SIZE_MAX);
+    // 框里写着不对的字时按方向键：从存着的字号起算
+    type(sizeBox()!, 'abc');
+    press(sizeBox()!, 'ArrowDown');
+    expect(editorStore.getState().textSize).toBe(TEXT_SIZE_MAX - 1);
+    expect(sizeBox()!.getAttribute('aria-invalid')).toBeNull();
+  });
+
+  it('回车、Esc：收起正在写的，焦点还给编辑框；写错了的回车恢复原值', () => {
+    const { focusTextEdit } = render();
+    selectTool('text');
+    type(sizeBox()!, '18');
+    press(sizeBox()!, 'Enter');
+    expect(focusTextEdit).toHaveBeenCalledTimes(1);
+    expect(sizeBox()!.value).toBe('18');
+
+    type(sizeBox()!, '999');
+    press(sizeBox()!, 'Escape');
+    expect(focusTextEdit).toHaveBeenCalledTimes(2);
+    expect(sizeBox()!.value).toBe('18');
+    expect(editorStore.getState().textSize).toBe(18);
+  });
+
+  it('输入法选字时的回车不算', () => {
+    const { focusTextEdit } = render();
+    selectTool('text');
+    type(sizeBox()!, '18');
+    press(sizeBox()!, 'Enter', { isComposing: true });
+    expect(focusTextEdit).not.toHaveBeenCalled();
+  });
+
+  it('点这个框不算点到编辑框外面：整块带着 data-keeps-text-edit', () => {
+    render();
+    selectTool('text');
+    expect(sizeBox()!.closest('[data-keeps-text-edit]')).not.toBeNull();
+  });
+
+  it('点“字号”“pt”这几个字时拦下按下去的默认动作（编辑框不失焦）；点输入框本身照常', () => {
+    render();
+    selectTool('text');
+    const press = (target: Element) => {
+      const event = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+      act(() => {
+        target.dispatchEvent(event);
+      });
+      return event.defaultPrevented;
+    };
+    const caption = container!.querySelector('.mg-text-size > span')!;
+    expect(caption.textContent).toBe(t.options.textSize);
+    expect(press(caption)).toBe(true);
+    expect(press(container!.querySelector('.mg-text-size .mg-field-unit')!)).toBe(true);
+    expect(press(sizeBox()!)).toBe(false);
+  });
+
+  it('store 里的字号被别处改了（不在输入时）：框跟着变', () => {
+    render();
+    selectTool('text');
+    act(() => editorStore.getState().setTextSize(30));
+    expect(sizeBox()!.value).toBe('30');
+  });
+});
+
+describe('选项栏：文字工具的字体', () => {
+  const fontBox = () =>
+    container!.querySelector<HTMLButtonElement>(`button[aria-label="${t.fontPicker.label}"]`);
+  const optionNamed = (name: string) =>
+    [...document.body.querySelectorAll<HTMLElement>('[role="option"]')].find(
+      (entry) => entry.textContent === name,
+    )!;
+  const pick = (name: string) => {
+    act(() => fontBox()!.click());
+    act(() => optionNamed(name).click());
+  };
+
+  it('字体框在字号框前面，是窄的；别的工具没有', () => {
+    render();
+    expect(fontBox()).toBeNull();
+    selectTool('text');
+    expect(fontBox()).not.toBeNull();
+    expect(fontBox()!.textContent).toContain(t.fontPicker.auto);
+    expect(container!.querySelector('.mg-font-picker')!.classList.contains('mg-compact')).toBe(
+      true,
+    );
+    const order = fontBox()!.compareDocumentPosition(sizeBox()!);
+    expect(order & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    selectTool('select');
+    expect(fontBox()).toBeNull();
+  });
+
+  it('选一款字体：新建文字用它，选好之后焦点还给编辑框；换了工具再回来还记着', () => {
+    const { focusTextEdit } = render();
+    selectTool('text');
+    pick('黑体');
+    expect(editorStore.getState().textFont).toBe('黑体');
+    expect(fontBox()!.textContent).toContain('黑体');
+    expect(focusTextEdit).toHaveBeenCalledTimes(1);
+
+    selectTool('select');
+    selectTool('text');
+    expect(fontBox()!.textContent).toContain('黑体');
+    pick(t.fontPicker.auto);
+    expect(editorStore.getState().textFont).toBe('');
+  });
+
+  it('别处（字符面板）改了字体，这里跟着变', () => {
+    render();
+    selectTool('text');
+    act(() => editorStore.getState().setTextStyle({ font: 'Arial' }));
+    expect(fontBox()!.textContent).toContain('Arial');
+  });
+
+  it('换到没有粗体、斜体的字体：开着的粗体、斜体一起关掉', () => {
+    render();
+    selectTool('text');
+    act(() => editorStore.getState().setTextStyle({ font: 'Arial', bold: true, italic: true }));
+    pick('宋体');
+    expect(editorStore.getState().textFont).toBe('宋体');
+    expect(editorStore.getState().textBold).toBe(false);
+    expect(editorStore.getState().textItalic).toBe(false);
+  });
+
+  it('点字体框不算点到编辑框外面：带 data-keeps-text-edit，按下鼠标不夺走编辑框的焦点', () => {
+    render();
+    selectTool('text');
+    expect(fontBox()!.closest('[data-keeps-text-edit]')).not.toBeNull();
+    const event = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+    act(() => {
+      fontBox()!.dispatchEvent(event);
+    });
+    expect(event.defaultPrevented).toBe(true);
+  });
+});

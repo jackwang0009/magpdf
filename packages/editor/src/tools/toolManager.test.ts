@@ -92,6 +92,20 @@ describe('工具管理器', () => {
     manager.forgetSelectionOverride();
   });
 
+  it('文字工具：光标是 I 形；点一下空白处，抬起时才发新建文字；按到一半换工具就作废', () => {
+    const manager = new ToolManager();
+    manager.setActiveTool('text', ctx);
+    expect(manager.cursor(ctx, null)).toBe('text');
+    expect(manager.dispatch(pointer('pointerdown', 100), ctx)).toEqual([]);
+    expect(manager.dispatch(pointer('pointerup', 100), ctx)).toEqual([
+      { type: 'newText', page: 0, at: { x: 76, y: 76 } },
+    ]);
+
+    manager.dispatch(pointer('pointerdown', 100), ctx);
+    manager.setActiveTool('hand', ctx);
+    expect(manager.stateOf('text')).toEqual({ kind: 'idle' });
+  });
+
   it('光标由生效工具提供', () => {
     const manager = new ToolManager();
     expect(manager.cursor(ctx, null)).toBe('default');

@@ -622,17 +622,57 @@ pub(crate) fn covering_match<'a>(
     italic: bool,
     text: &str,
 ) -> Option<&'a crate::fontmatch::Candidate> {
-    // 西文字体写中文：先找对应的中文字体（衬线 → 宋体，其余 → 黑体），不然排在前面的西文字体都写不出，
-    // 落到不管字重的兜底里（Helvetica 改中文曾经换成 NotoSansSC-Thin）
-    let cjk = text.chars().any(is_cjk);
-    let family = match family {
-        Family::Serif if cjk => Family::Song,
-        Family::Sans | Family::Mono | Family::Unknown if cjk => Family::Hei,
-        other => other,
-    };
+    let family = family_for_text(family, text);
     lib.ranked(family, weight, italic)
         .into_iter()
         .find(|c| face_covers(lib, c, text))
+}
+
+/// 西文字体写中文：先找对应的中文字体（衬线 → 宋体，其余 → 黑体），不然排在前面的西文字体都写不出，
+/// 落到不管字重的兜底里（Helvetica 改中文曾经换成 NotoSansSC-Thin）。
+fn family_for_text(family: Family, text: &str) -> Family {
+    let cjk = text.chars().any(is_cjk);
+    match family {
+        Family::Serif if cjk => Family::Song,
+        Family::Sans | Family::Mono | Family::Unknown if cjk => Family::Hei,
+        other => other,
+    }
+}
+
+/// 同 [`covering_match`]，要粗体、斜体时先挑有这种样式的字体文件（按字体文件自己的粗体、斜体标记，不是按名字
+/// 猜的字重）：粗斜体 → 粗体 → 斜体 → 常规，覆盖这些字的字体里一个有样式的都没有就用常规体，不报错。
+/// 不要粗体、斜体时和 [`covering_match`] 字重 400 的结果一样。
+pub(crate) fn covering_match_styled<'a>(
+    lib: &'a FontLibrary,
+    family: Family,
+    bold: bool,
+    italic: bool,
+    text: &str,
+) -> Option<&'a crate::fontmatch::Candidate> {
+    let cjk = text.chars().any(is_cjk);
+    let ranked = lib.ranked(
+        family_for_text(family, text),
+        if bold { 700 } else { 400 },
+        italic,
+    );
+    let mut wanted = Vec::new();
+    for style in [(bold, italic), (bold, false), (false, italic)] {
+        if style != (false, false) && !wanted.contains(&style) {
+            wanted.push(style);
+        }
+    }
+    for (want_bold, want_italic) in wanted {
+        let styled = ranked
+            .iter()
+            .copied()
+            .filter(|c| c.bold_face == want_bold && c.italic_face == want_italic)
+            .filter(|c| !cjk || c.has_hanzi)
+            .find(|c| face_covers(lib, c, text));
+        if styled.is_some() {
+            return styled;
+        }
+    }
+    ranked.into_iter().find(|c| face_covers(lib, c, text))
 }
 
 /// 中日韩的字（统一汉字、扩展 A、兼容汉字、假名、谚文、全角标点）。
@@ -682,6 +722,18 @@ pub(crate) fn build_with_face(
     face: &FontFace,
     new_text: &str,
 ) -> std::result::Result<PageObject<'static>, SkipOrErr> {
+    build_with_face_sized(doc, page, old, face, new_text, None)
+}
+
+/// 同 [`build_with_face`]，`size` 有值时新对象用这个 Tf 字号，不照抄旧对象的。
+pub(crate) fn build_with_face_sized(
+    doc: &Document<'_>,
+    page: &Page<'_>,
+    old: &PageObject<'_>,
+    face: &FontFace,
+    new_text: &str,
+    size: Option<f32>,
+) -> std::result::Result<PageObject<'static>, SkipOrErr> {
     let (subset, charcodes) = subset_text(face, new_text)?;
     let loaded = load_subset_font(doc, &subset)
         .map_err(|reason| SkipOrErr::Skip(TierSkipped::LoadFont { reason }))?;
@@ -690,7 +742,7 @@ pub(crate) fn build_with_face(
             reason: "读不到文字矩阵".into(),
         })
     })?;
-    let size = old.font_size().unwrap_or(12.0);
+    let size = size.unwrap_or_else(|| old.font_size().unwrap_or(12.0));
     let new_obj = PageObject::new_text(page, &loaded, size, matrix).map_err(EditError::from)?;
     // 复合字体走 Identity-H，字符码必须是子集后的 GID；不要用 SetText（反查 cmap 常得到空 ToUnicode）。
     if !new_obj.set_charcodes(&charcodes) {
@@ -1011,6 +1063,69 @@ mod tests {
             [(0x41, 36), (0x42, 37)],
         );
         assert_eq!(tier1_charcodes(&map, "AB").unwrap(), vec![0x41, 0x42]);
+    }
+
+    /// 不要粗体、斜体时，按样式挑字体和原来的按字重挑字体是同一个结果：没给字体参数的文本组件靠这一点保证生成的东西
+    /// 和以前一样。
+    #[test]
+    fn styled_match_without_styles_is_the_plain_match() {
+        let lib = FontLibrary::shared();
+        let samples = ["提单号", "上海仓库", "ACME", "A 中 B", "，。！"];
+        for family in [
+            Family::Hei,
+            Family::Sans,
+            Family::Serif,
+            Family::Song,
+            Family::Mono,
+        ] {
+            for text in samples {
+                let plain = covering_match(lib, family, 400, false, text);
+                let styled = covering_match_styled(lib, family, false, false, text);
+                assert_eq!(
+                    plain.map(|c| (&c.path, c.index)),
+                    styled.map(|c| (&c.path, c.index)),
+                    "{family:?} {text}"
+                );
+            }
+        }
+    }
+
+    /// 要粗体、斜体时挑有这种样式的字体文件（按字体自己的标记），没有的话用常规的，不报错。
+    #[test]
+    fn styled_match_prefers_a_styled_file_and_falls_back_to_regular() {
+        let lib = FontLibrary::shared();
+        let Some(bold) = covering_match_styled(lib, Family::Hei, true, false, "提单号") else {
+            return; // 这台机器上没有覆盖中文的字体
+        };
+        let any_bold_hanzi = lib.candidates.iter().any(|c| {
+            c.embeddable()
+                && c.bold_face
+                && !c.italic_face
+                && c.has_hanzi
+                && face_covers(lib, c, "提单号")
+        });
+        assert_eq!(bold.bold_face, any_bold_hanzi, "{}", bold.name);
+        // 斜体的中文字体几乎没有：没有就用常规的
+        let italic =
+            covering_match_styled(lib, Family::Hei, false, true, "提单号").expect("退到常规体");
+        assert!(italic.has_hanzi);
+        let any_italic_hanzi = lib.candidates.iter().any(|c| {
+            c.embeddable()
+                && c.italic_face
+                && !c.bold_face
+                && c.has_hanzi
+                && face_covers(lib, c, "提单号")
+        });
+        assert_eq!(italic.italic_face, any_italic_hanzi, "{}", italic.name);
+        // 西文：Arial 有粗斜体
+        if let Some(arial) = lib.find_family("Arial")
+            && arial.has_bold()
+            && arial.has_italic()
+        {
+            let both =
+                covering_match_styled(lib, Family::Sans, true, true, "ACME").expect("粗斜体");
+            assert!(both.bold_face && both.italic_face, "{}", both.name);
+        }
     }
 
     #[test]

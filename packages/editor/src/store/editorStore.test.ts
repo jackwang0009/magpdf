@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
+import { componentDefaults } from '../document/components';
 import { createMockDocument } from '../document/mockDocument';
-import { createEditorStore } from './editorStore';
+import { TEXT_FONT_MAX_CHARS, TEXT_STYLE_DEFAULT } from '../document/textStyle';
+import { t } from '../i18n';
+import { createEditorStore, newTextStyle } from './editorStore';
 
 function setup() {
   const store = createEditorStore();
@@ -227,5 +230,148 @@ describe('编辑器状态：页面的先后变了', () => {
     expect(state().currentPage).toBe(0);
     expect(state().ocrHighlight?.focus).toBeNull();
     expect(state().ocrAuto?.scanPages).toEqual([]);
+  });
+});
+
+describe('编辑器状态：文字工具', () => {
+  it('新建文字的字号默认 12 pt，这次运行里记着；超出 4–200 或不是数的不收', () => {
+    const store = createEditorStore();
+    expect(store.getState().textSize).toBe(12);
+    store.getState().setTextSize(18);
+    expect(store.getState().textSize).toBe(18);
+    store.getState().setTextSize(10.5);
+    expect(store.getState().textSize).toBe(10.5);
+    for (const ok of [4, 200]) {
+      store.getState().setTextSize(ok);
+      expect(store.getState().textSize).toBe(ok);
+    }
+    store.getState().setTextSize(24);
+    for (const bad of [3.99, 200.01, 0, -12, Number.NaN, Infinity, -Infinity]) {
+      store.getState().setTextSize(bad);
+      expect(store.getState().textSize).toBe(24);
+    }
+  });
+
+  it('字号没变时不通知订阅者', () => {
+    const store = createEditorStore();
+    let notified = 0;
+    store.subscribe(() => notified++);
+    store.getState().setTextSize(12);
+    expect(notified).toBe(0);
+    store.getState().setTextSize(13);
+    expect(notified).toBe(1);
+  });
+
+  it('新建文字的字体、粗斜体、颜色、对齐、行距：默认值照文本组件的参数定义，改了这次运行里记着', () => {
+    const store = createEditorStore();
+    expect(newTextStyle(store.getState())).toEqual(TEXT_STYLE_DEFAULT);
+    store.getState().setTextStyle({ font: '微软雅黑', bold: true });
+    store.getState().setTextStyle({ italic: true, color: '#C00000' });
+    store.getState().setTextStyle({ align: 'right', lineHeight: 1.5 });
+    store.getState().setTextSize(20);
+    expect(newTextStyle(store.getState())).toEqual({
+      font: '微软雅黑',
+      bold: true,
+      italic: true,
+      size: 20,
+      color: '#c00000',
+      align: 'right',
+      lineHeight: 1.5,
+    });
+    // 只改一项，别的不动；字体改回“自动”
+    store.getState().setTextStyle({ font: '' });
+    expect(store.getState().textFont).toBe('');
+    expect(store.getState().textBold).toBe(true);
+  });
+
+  it('新建文字的样式不合法的不收：颜色不是 #RRGGBB、行距超出 0.8–3、字体名太长', () => {
+    const store = createEditorStore();
+    store.getState().setTextStyle({ color: '#ff0000', lineHeight: 2, font: 'Arial' });
+    for (const bad of [
+      { color: '红色' },
+      { color: '#ff00' },
+      { lineHeight: 0.79 },
+      { lineHeight: 3.01 },
+      { lineHeight: Number.NaN },
+      { font: 'A'.repeat(TEXT_FONT_MAX_CHARS + 1) },
+    ]) {
+      store.getState().setTextStyle(bad);
+      expect(store.getState().textColor).toBe('#ff0000');
+      expect(store.getState().textLineHeight).toBe(2);
+      expect(store.getState().textFont).toBe('Arial');
+    }
+    store.getState().setTextStyle({ lineHeight: 0.8 });
+    expect(store.getState().textLineHeight).toBe(0.8);
+    store.getState().setTextStyle({ lineHeight: 3 });
+    expect(store.getState().textLineHeight).toBe(3);
+  });
+
+  it('样式没变时不通知订阅者', () => {
+    const store = createEditorStore();
+    store.getState().setTextStyle({ font: 'Arial', bold: true });
+    let notified = 0;
+    store.subscribe(() => notified++);
+    store.getState().setTextStyle({ font: 'Arial', bold: true });
+    store.getState().setTextStyle({});
+    store.getState().setTextStyle({ color: 'bad' });
+    expect(notified).toBe(0);
+    store.getState().setTextStyle({ bold: false });
+    expect(notified).toBe(1);
+  });
+
+  it('模拟文档改原有文字的字体、字号：只改给了的项，历史记一条；不是文字的对象不动', () => {
+    const { store } = setup();
+    const text = store
+      .getState()
+      .documents.doc!.snapshot.pages[0]!.objects.find((o) => o.appearance?.kind === 'text')!;
+    const other = store
+      .getState()
+      .documents.doc!.snapshot.pages[0]!.objects.find((o) => o.appearance?.kind !== 'text')!;
+    const look = () =>
+      store.getState().documents.doc!.snapshot.pages[0]!.objects.find((o) => o.id === text.id)!
+        .appearance;
+
+    store.getState().setTextObjectFont('doc', text.id, { size: 18 });
+    expect(look()).toMatchObject({ kind: 'text', fontSize: 18 });
+    expect(look()).not.toHaveProperty('font');
+    expect(store.getState().documents.doc!.history.at(-1)).toBe(t.history.setTextFont);
+
+    store
+      .getState()
+      .setTextObjectFont('doc', text.id, { font: { family: 'Arial', bold: true, italic: false } });
+    expect(look()).toMatchObject({
+      fontSize: 18,
+      font: 'Arial',
+      bold: true,
+      italic: false,
+    });
+
+    const before = store.getState().documents.doc!.snapshot.pages[0]!.objects;
+    store.getState().setTextObjectFont('doc', other.id, { size: 30 });
+    expect(
+      store.getState().documents.doc!.snapshot.pages[0]!.objects.find((o) => o.id === other.id),
+    ).toEqual(before.find((o) => o.id === other.id));
+  });
+
+  it('模拟文档置入组件：给了的参数换掉默认值，其余用默认值；放好后选中它，历史记一条', () => {
+    const { store } = setup();
+    store
+      .getState()
+      .placeComponent('doc', 0, 'text', { x: 30, y: 40 }, { content: '一行\n两行', size: 20 });
+    const state = store.getState().documents.doc!;
+    const object = state.snapshot.pages[0]!.objects.at(-1)!;
+    expect(object.component).toMatchObject({
+      kind: 'text',
+      values: { content: '一行\n两行', size: 20 },
+    });
+    expect(object.bbox.x).toBe(30);
+    expect(object.bbox.y).toBe(40);
+    expect(state.selection).toEqual([object.id]);
+    expect(state.history.at(-1)).toBe(t.history.placeComponent);
+
+    // 不给参数：仍是默认参数
+    store.getState().placeComponent('doc', 0, 'text', { x: 30, y: 100 });
+    const plain = store.getState().documents.doc!.snapshot.pages[0]!.objects.at(-1)!;
+    expect(plain.component?.values).toMatchObject(componentDefaults('text'));
   });
 });

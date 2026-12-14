@@ -1,3 +1,4 @@
+import type { FontChoice, SystemFont } from '@magpdf/protocol';
 import type { Point, Rect } from '../geometry';
 import type { ComponentValues, PlaceableComponent } from './components';
 import type { Matrix } from './pageSpace';
@@ -31,6 +32,29 @@ export interface StyleInfo {
   readonly stroke: string | null;
 }
 
+/** 改普通文字对象的字体、字号：至少给一样，两样都给时算一步。 */
+export interface TextFontChange {
+  readonly font?: FontChoice;
+  /** 字号（pt） */
+  readonly size?: number;
+}
+
+/** 改完之后引擎给的字体名和字号，和再读一次文字详情读到的一样。 */
+export interface TextFontResult {
+  readonly font: string;
+  readonly size: number;
+}
+
+/**
+ * 调用的人想自己说明结果时给的回调（字符面板把原因写进状态栏、让控件退回原来的值）。给了它：做成了调 `done`，
+ * 做不成调 `failed`（`message` 是引擎写给用户看的原因，可以直接显示），宿主不再弹框；没给的话做不成时由
+ * 宿主弹框告诉用户。两个回调二选一、只调一次。
+ */
+export interface EditFeedback<R = void> {
+  readonly done?: (result: R) => void;
+  readonly failed: (message: string) => void;
+}
+
 /**
  * 一份文档的修改入口。
  *
@@ -43,8 +67,17 @@ export interface DocumentEditor {
   /** 变换对象。几页上都有选中的对象时每页一条，各页的矩阵都是那一页的页面坐标里的。 */
   transformObjects(changes: readonly PageTransform[]): void;
   deleteObjects(ids: readonly string[]): void;
-  /** 置入组件，参数用默认值，左上角放在 `at`（页面坐标，pt）。放好之后选中它。 */
-  placeComponent(page: number, kind: PlaceableComponent, at: Point): void;
+  /**
+   * 置入组件，左上角放在 `at`（页面坐标，pt）。放好之后选中它。参数用默认值；`values` 里给了的项（文字工具新建
+   * 文字时给内容、字号和不是默认值的样式）换掉默认值。给了 `feedback` 时引擎拒绝（比如选的字体不能用）由它说明。
+   */
+  placeComponent(
+    page: number,
+    kind: PlaceableComponent,
+    at: Point,
+    values?: Partial<ComponentValues>,
+    feedback?: EditFeedback,
+  ): void;
   /** 把用户选中的图片嵌到页面中，左上角放在 `at`。`kind` 不给时是普通图片。 */
   placeImage?(page: number, file: File, at: Point, kind?: ImageKind): void;
   /** 改图片印章、签名的不透明度（0.3–1）。 */
@@ -54,8 +87,11 @@ export interface DocumentEditor {
    * 新的尺寸随页面列表回来。
    */
   cropPage?(page: number, rect: Rect): void;
-  /** 改组件参数，只给要改的项。按新参数重新生成，左上角不动。 */
-  updateComponent(id: string, values: Partial<ComponentValues>): void;
+  /**
+   * 改组件参数，只给要改的项。按新参数重新生成，左上角不动。给了 `feedback` 时引擎拒绝由它说明
+   * （字符面板、段落面板改文本组件的样式时用）。
+   */
+  updateComponent(id: string, values: Partial<ComponentValues>, feedback?: EditFeedback): void;
   /** 读文字对象的文字。不是文字对象（或者是文本组件）时为 null。这一个要等引擎。 */
   readText(id: string): Promise<TextInfo | null>;
   /** 把文字对象的文字换掉（方案 5.2 三级回退）。换了字体时由宿主在状态栏上说一声。 */
@@ -64,6 +100,17 @@ export interface DocumentEditor {
   readStyle(id: string): Promise<StyleInfo>;
   /** 改填充色（`#rrggbb`），不透明度不动。 */
   setFill(ids: readonly string[], color: string): void;
+  /**
+   * 系统里装的字体（`font.system`，字体下拉用）：有汉字的排在前面，引擎排好的顺序不要再动。每个引擎会话只问
+   * 一次，之后用缓存；问不到时拒绝，下一次再问。
+   */
+  listFonts?(): Promise<readonly SystemFont[]>;
+  /**
+   * 改普通文字对象的字体、字号（`edit.setTextFont`，文字内容、位置、颜色不变）。文本组件的字体在组件参数里，
+   * 用 {@link updateComponent}。不能改的（文字不能编辑、字体不许嵌入、字体里缺字）由 `feedback.failed` 说明原因；
+   * 没给 `feedback` 时由宿主弹框。做成了 `feedback.done` 得到引擎给的字体名和字号。
+   */
+  setTextFont?(id: string, change: TextFontChange, feedback?: EditFeedback<TextFontResult>): void;
   /**
    * 调整层级。页面不先改：引擎可能拒绝（对象分在几段内容流里时跨段挪不了），由宿主告诉用户原因；
    * 新的顺序随对象列表回来。

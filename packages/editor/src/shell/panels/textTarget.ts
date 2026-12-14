@@ -1,0 +1,65 @@
+import { useMemo } from 'react';
+import type { PageObject, PageSnapshot } from '../../document/types';
+import { activeDocument, useEditorStore } from '../../store/editorStore';
+import type { DocumentState } from '../../store/editorStore';
+import type { ToolId } from '../../tools/tools';
+
+/** 选中的对象所在的文档、页，和能不能改。 */
+interface Located {
+  readonly documentId: string;
+  /** 文档现在的版本：改了之后快照换新版本，面板按它丢掉“改了还没回来”的显示 */
+  readonly version: number;
+  readonly page: PageSnapshot;
+  readonly object: PageObject;
+  /** 这一页只能叠加内容，而对象是原有的：不能改 */
+  readonly frozen: boolean;
+}
+
+/** 字符面板、段落面板现在对着什么：选中的一个文本组件、选中的一个原有文字，或者新建文字的样式。 */
+export type TextTarget =
+  | { readonly kind: 'none' }
+  /** 选了不止一个对象 */
+  | { readonly kind: 'multiple' }
+  | (Located & {
+      readonly kind: 'component';
+      readonly component: NonNullable<PageObject['component']>;
+    })
+  | (Located & { readonly kind: 'text' })
+  /** 文字工具开着、没有选中对象 */
+  | { readonly kind: 'newText' };
+
+/**
+ * 面板对着什么：选中恰好一个文本组件、或者一个原有文字时对着它；选了别的东西（多个对象、图片、条码……）没有可改的；
+ * 文字工具开着而且什么也没选时对着“新建文字的样式”；其余没有。
+ */
+export function resolveTextTarget(doc: DocumentState | undefined, tool: ToolId): TextTarget {
+  if (!doc) return { kind: 'none' };
+  const selected = doc.snapshot.pages.flatMap((page) =>
+    page.objects
+      .filter((object) => doc.selection.includes(object.id))
+      .map((object) => ({ page, object })),
+  );
+  if (selected.length > 1) return { kind: 'multiple' };
+  const entry = selected[0];
+  if (!entry) return tool === 'text' ? { kind: 'newText' } : { kind: 'none' };
+  const { page, object } = entry;
+  const located: Located = {
+    documentId: doc.snapshot.id,
+    version: doc.snapshot.version,
+    page,
+    object,
+    frozen: Boolean(page.overlayOnly && !object.added),
+  };
+  if (object.type === 'component' && object.component?.kind === 'text') {
+    return { ...located, kind: 'component', component: object.component };
+  }
+  if (object.type === 'text') return { ...located, kind: 'text' };
+  return { kind: 'none' };
+}
+
+/** 面板现在对着什么，随选区、文档、工具变。 */
+export function useTextTarget(): TextTarget {
+  const doc = useEditorStore(activeDocument);
+  const tool = useEditorStore((state) => state.activeTool);
+  return useMemo(() => resolveTextTarget(doc, tool), [doc, tool]);
+}

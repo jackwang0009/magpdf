@@ -143,6 +143,16 @@
   font-size: var(--mg-font-size-small);
   margin-left: 8px;
 }
+/* 文字工具的字号框 */
+.mg-text-size {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.mg-text-size-input {
+  width: 56px;
+  text-align: right;
+}
 
 /* ---- 主体 ---- */
 .mg-body {
@@ -765,6 +775,179 @@
   border: 1px solid var(--mg-text-muted);
   border-radius: 3px;
 }
+/* ---- 字体下拉（字符面板、选项栏、属性面板） ---- */
+.mg-font-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+/* 选项栏里的：窄，不跟着拉长 */
+.mg-font-picker.mg-compact {
+  flex: none;
+  width: 132px;
+}
+.mg-font-picker.mg-compact .mg-font-trigger {
+  height: 22px;
+  border-radius: 2px;
+}
+.mg-font-trigger {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  height: var(--mg-row-height);
+  padding: 0 6px;
+  border-radius: 4px;
+  text-align: left;
+  cursor: default;
+}
+.mg-font-trigger[aria-expanded='true'] {
+  border-color: var(--mg-accent);
+}
+.mg-font-trigger:disabled {
+  opacity: 0.6;
+}
+.mg-font-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 当前的字体不在系统字体里（PDF 里原有的字体名）：淡一点，提醒它不是列表里的 */
+.mg-font-unknown .mg-font-name {
+  color: var(--mg-text-muted);
+}
+.mg-font-failed {
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
+}
+.mg-font-popup {
+  position: fixed;
+  z-index: 1500;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  box-sizing: border-box;
+  padding: 4px;
+  background: var(--mg-panel);
+  border: 1px solid var(--mg-line);
+  box-shadow: 0 6px 18px var(--mg-page-outline);
+}
+.mg-font-search {
+  box-sizing: border-box;
+  width: 100%;
+  height: var(--mg-row-height);
+  border-radius: 4px;
+}
+.mg-font-hint {
+  margin: 0;
+  padding: 2px 4px;
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
+}
+.mg-font-list {
+  position: relative;
+  overflow: hidden auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--mg-line) transparent;
+}
+.mg-font-track {
+  position: relative;
+}
+.mg-font-option {
+  position: absolute;
+  left: 0;
+  right: 0;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  padding: 0 8px;
+  overflow: hidden;
+  color: var(--mg-text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mg-font-option.mg-active {
+  background: var(--mg-control-active);
+}
+.mg-font-option.mg-selected {
+  color: var(--mg-accent);
+  font-weight: 600;
+}
+/* 许可不允许嵌入的字体：置灰，不能选 */
+.mg-font-option.mg-disabled {
+  color: var(--mg-text-muted);
+  opacity: 0.55;
+}
+
+/* ---- 字符面板、段落面板 ---- */
+.mg-panel-caption {
+  margin: 0 0 6px;
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
+}
+.mg-character-form,
+.mg-paragraph-form {
+  align-items: start;
+}
+/* 标签和第一行控件对齐（控件高一行，标签文字垂直居中在这一行里） */
+.mg-character-form > .mg-props-label,
+.mg-paragraph-form > .mg-props-label {
+  line-height: var(--mg-row-height);
+}
+.mg-style-field {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.mg-style-buttons {
+  display: flex;
+  gap: 4px;
+}
+.mg-style-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--mg-row-height);
+  height: var(--mg-row-height);
+  padding: 0;
+  border: 1px solid var(--mg-line);
+  border-radius: 4px;
+  background: var(--mg-input);
+  color: var(--mg-text);
+  font: inherit;
+  cursor: default;
+}
+.mg-style-button:hover:not(:disabled) {
+  background: var(--mg-control-active);
+}
+.mg-style-button[aria-pressed='true'] {
+  border-color: var(--mg-accent);
+  background: var(--mg-control-active);
+}
+.mg-style-button:disabled {
+  opacity: 0.4;
+}
+.mg-style-button:focus-visible {
+  outline: 2px solid var(--mg-accent);
+  outline-offset: -2px;
+}
+.mg-style-bold {
+  font-weight: 700;
+}
+.mg-style-italic {
+  font-style: italic;
+}
+.mg-style-note {
+  margin: 0;
+}
+.mg-font-substituted {
+  margin: 0;
+}
+
 /* 带单位的数值框：输入框占满，单位跟在后面 */
 .mg-mm-field {
   display: flex;
@@ -1199,6 +1382,31 @@ button.mg-history-step:not(:disabled):hover {
 }
 .mg-canvas-text-edit[aria-invalid='true'] {
   border-color: var(--mg-danger);
+}
+/* 多行编辑框（文字工具新建文字、改“文本”组件）：不换行、不出滚动条，大小由控制器按内容算 */
+.mg-canvas-text-box {
+  margin: 0;
+  resize: none;
+  overflow: hidden;
+  white-space: pre;
+  scrollbar-width: none;
+}
+/* 文字是深色的（默认的黑色）：编辑框换成白底，和打出来的纸一样，深色的字在界面的深色输入框底上看不清 */
+.mg-canvas-text-paper {
+  background: var(--mg-handle-fill);
+}
+/* 量字宽和基线用的看不见的一份（和编辑框同字体），不占地方、不接收鼠标 */
+.mg-canvas-text-probe {
+  position: absolute;
+  left: -9999px;
+  top: 0;
+  display: inline-block;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  visibility: hidden;
+  pointer-events: none;
+  white-space: pre;
 }
 
 /* ---- 对话框（性能基准、提示框共用） ---- */

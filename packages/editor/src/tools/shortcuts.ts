@@ -31,6 +31,8 @@ export type CommandId =
   | 'object.sendBackward'
   | 'object.bringToFront'
   | 'object.sendToBack'
+  | 'text.character'
+  | 'text.paragraph'
   | 'text.recognizePage'
   | 'text.findRecognized'
   | 'page.insertBlank'

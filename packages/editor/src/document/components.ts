@@ -445,6 +445,7 @@ export function mockComponentObject(
     const lineHeight = Number(extraValue(kind, values, 'lineHeight')) * values.size;
     const chosen = String(extraValue(kind, values, 'align'));
     const align = chosen === 'center' || chosen === 'right' ? chosen : 'left';
+    const font = String(extraValue(kind, values, 'font'));
     const longest = Math.max(...lines.map((line) => [...line].length));
     return {
       ...base,
@@ -458,9 +459,12 @@ export function mockComponentObject(
         kind: 'text',
         text: lines.join('\n'),
         fontSize: values.size,
-        color: '#000000',
+        color: values.color ?? '#000000',
         align,
         lineHeight,
+        ...(font ? { font } : {}),
+        ...(extraValue(kind, values, 'bold') === true ? { bold: true } : {}),
+        ...(extraValue(kind, values, 'italic') === true ? { italic: true } : {}),
       },
     };
   }
@@ -484,4 +488,27 @@ export function textLines(content: string): string[] {
     .replace(/\t/g, '    ')
     .split('\n')
     .map((line) => line.trimEnd());
+}
+
+/** 文本组件的字号参数：文字工具新建文字的字号范围和默认值都取它，和属性面板、引擎一致。 */
+const textSizeParam = componentDef('text')?.params.find((param) => param.key === 'size');
+export const TEXT_SIZE_MIN = textSizeParam?.min ?? 4;
+export const TEXT_SIZE_MAX = textSizeParam?.max ?? 200;
+export const TEXT_SIZE_DEFAULT =
+  typeof textSizeParam?.default === 'number' ? textSizeParam.default : 12;
+
+/**
+ * 文本组件的版式：对齐，和行距（字号的倍数）。参数里给了的用给了的，没给的用参数定义里的默认值。
+ * 原位编辑框照它排版，和引擎生成的一样。
+ */
+export function textLayout(values: ComponentValues): {
+  readonly align: 'left' | 'center' | 'right';
+  readonly lineHeight: number;
+} {
+  const chosen = String(extraValue('text', values, 'align'));
+  const lineHeight = Number(extraValue('text', values, 'lineHeight'));
+  return {
+    align: chosen === 'center' || chosen === 'right' ? chosen : 'left',
+    lineHeight: Number.isFinite(lineHeight) && lineHeight > 0 ? lineHeight : 1.2,
+  };
 }

@@ -178,6 +178,9 @@ error_codes! {
     /// 《接口协议》第 8 节里还没有这个码，是 V06 原型加的。
     TileGenerationStale = 3006, "E_TILE_GENERATION_STALE", "瓦片已被新内容替换";
     TextNotEditable = 4001, "E_TEXT_NOT_EDITABLE", "文字不能改";
+    FontNotEmbeddable = 4002, "E_FONT_NOT_EMBEDDABLE", "字体的许可不允许嵌入";
+    /// 《接口协议》第 8 节里还没有这个码：选的字体里没有要写的字，或者系统里没有这款字体。
+    FontUnusable = 4003, "E_FONT_UNUSABLE", "这款字体写不了这些字";
     CompInvalid = 5001, "E_COMP_INVALID", "组件参数不合法";
     // 6xxx 是打印（《接口协议》第 8 节）：主进程的打印命令用，任务进程里的失败走 `job.failed`
     PrinterNotFound = 6001, "E_PRINTER_NOT_FOUND", "打印机不存在或离线";
@@ -232,7 +235,10 @@ names! {
         EDIT_TRANSFORM = "edit.transform";
         /// 不在《接口协议》里：原型用一条命令代替 `text.beginEdit`、`text.preview`、`text.commit`。
         EDIT_SET_TEXT = "edit.setText";
+        /// 不在《接口协议》里：改一个文字对象的字体、字号（方案 4.1，字符面板用）。
+        EDIT_SET_TEXT_FONT = "edit.setTextFont";
         EDIT_SET_STYLE = "edit.setStyle";
+        FONT_SYSTEM = "font.system";
         EDIT_Z_ORDER = "edit.zOrder";
         EDIT_DELETE = "edit.delete";
         PAGE_ROTATE = "page.rotate";
@@ -879,6 +885,21 @@ pub struct ComponentInfo {
     #[serde(rename = "type")]
     pub kind: String,
     pub params: ComponentValues,
+    /// 文本组件选的字体里缺字、这些字换了别的字体时有这一项（方案 5.2“不静默替换”）。没换时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub substituted: Option<FontSubstitution>,
+}
+
+/// 组件里有字换了字体：选的字体里没有 `chars` 这些字，它们用 `font` 画的。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct FontSubstitution {
+    /// 换上去的字体的族名（[`SystemFont::family`] 那样给用户看的名字）；用了不止一款时是第一款。
+    pub font: String,
+    /// 被换的字，不重复，按出现的先后，最多 20 个。
+    pub chars: String,
 }
 
 /// 置入、修改组件时给的参数。省略的项：置入时用默认值，修改时沿用现在的值。
@@ -1127,6 +1148,80 @@ pub struct EditSetTextResult {
     pub font_replaced: bool,
     /// 新文字用的字体
     pub font: String,
+}
+
+/// 选定的一款字体：族名加粗细、斜体。族名是 [`SystemFont::family`] 或它的别名，不分大小写。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct FontChoice {
+    pub family: String,
+    /// 要粗体。这个族没有粗体的字体文件时报 `E_FONT_UNUSABLE`，不做假粗体。
+    #[serde(default)]
+    pub bold: bool,
+    /// 要斜体。这个族没有斜体的字体文件时报 `E_FONT_UNUSABLE`，不做假斜体。
+    #[serde(default)]
+    pub italic: bool,
+}
+
+/// `edit.setTextFont` 的参数：改一个文字对象的字体、字号，文字内容、位置（基线起点）、颜色不变，编号不变。
+/// `font`、`size` 至少给一样，两样都给时算一步。只能改 `obj.get` 说可以改字的文字对象，
+/// 不能改的报 `E_TEXT_NOT_EDITABLE`；文本组件的字体在组件参数里，用 `comp.update`。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct EditSetTextFontParams {
+    pub doc_id: u32,
+    pub base_version: u32,
+    pub id: u64,
+    /// 换成这款字体，重新嵌入一份只含用到的字的子集。字体不许嵌入报 `E_FONT_NOT_EMBEDDABLE`；
+    /// 系统里没有这款字体、没有要的粗细，或者字体里缺这段文字里的字，报 `E_FONT_UNUSABLE`
+    ///（`message` 里写清楚是哪一种、缺哪几个字），不悄悄换成别的字体。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font: Option<FontChoice>,
+    /// 新的字号（pt），和 [`TextDetail::size`] 是同一个量：页面上实际看到的大小，4–200。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<f32>,
+}
+
+/// `edit.setTextFont` 的返回值：改完之后的字体名和字号，和再 `obj.get` 一次读到的一样。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct EditSetTextFontResult {
+    pub version: u32,
+    pub font: String,
+    pub size: f32,
+}
+
+// ---- 字体（《接口协议》6.10）----
+
+/// 系统里的一个字体族（`font.system`）。同一个族的常规、粗体、斜体合成一项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SystemFont {
+    /// 给用户看的族名：字体里有中文族名的用中文名（“微软雅黑”），没有的用英文名（“Arial”）。
+    pub family: String,
+    /// 这个族别的叫法（英文族名等，不含 `family` 本身），搜索和按名字找字体时用。
+    pub aliases: Vec<String>,
+    /// 许可允许嵌入（OS/2 fsType，方案 5.4）。不允许的不能用于新文字，界面上置灰。
+    pub embeddable: bool,
+    /// 有常用汉字。界面把这些排在前面。
+    pub cjk: bool,
+    /// 有粗体的字体文件。
+    pub bold: bool,
+    /// 有斜体的字体文件。
+    pub italic: bool,
+}
+
+/// `font.system` 的返回值：按族名排好序（有汉字的在前，各自按名字排），没有重复的族。
+/// 不带参数。字体列表在引擎进程里只扫一次。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct FontSystemResult {
+    pub fonts: Vec<SystemFont>,
 }
 
 /// `edit.transform` 的参数。

@@ -78,6 +78,90 @@
       }
     },
     {
+      "name": "文本选字体、粗体、斜体和颜色",
+      "kind": "text",
+      "values": {
+        "content": "Hello 你好",
+        "size": 12,
+        "color": "#C62828",
+        "extra": {
+          "font": "Arial",
+          "bold": true,
+          "italic": true
+        }
+      },
+      "problem": null
+    },
+    {
+      "name": "字体不选就是自动",
+      "kind": "text",
+      "values": {
+        "content": "Hello",
+        "size": 12,
+        "extra": {
+          "font": "",
+          "bold": false,
+          "italic": false
+        }
+      },
+      "problem": null
+    },
+    {
+      "name": "字体名最多 100 个字",
+      "kind": "text",
+      "values": {
+        "content": "Hello",
+        "size": 12,
+        "extra": {
+          "font": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      },
+      "problem": {
+        "key": "extra.font",
+        "message": "字体最多 100 个字"
+      }
+    },
+    {
+      "name": "字体名正好 100 个字",
+      "kind": "text",
+      "values": {
+        "content": "Hello",
+        "size": 12,
+        "extra": {
+          "font": "字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字"
+        }
+      },
+      "problem": null
+    },
+    {
+      "name": "字体名只能有一行",
+      "kind": "text",
+      "values": {
+        "content": "Hello",
+        "size": 12,
+        "extra": {
+          "font": "Arial\nBlack"
+        }
+      },
+      "problem": {
+        "key": "extra.font",
+        "message": "字体只能有一行，不能有换行、制表符这类控制字符"
+      }
+    },
+    {
+      "name": "文本的颜色要写成 #RRGGBB",
+      "kind": "text",
+      "values": {
+        "content": "Hello",
+        "size": 12,
+        "color": "red"
+      },
+      "problem": {
+        "key": "color",
+        "message": "颜色要写成 #RRGGBB 的形式"
+      }
+    },
+    {
       "name": "多行文本里不能有别的控制字符",
       "kind": "text",
       "values": {

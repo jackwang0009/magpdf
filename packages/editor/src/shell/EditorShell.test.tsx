@@ -6,10 +6,13 @@ import type { CheckedBarcode, PrinterCapabilities, PrinterInfo } from '@magpdf/p
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { canvasRegistry } from '../canvas/canvasController';
 import type { CanvasController } from '../canvas/canvasController';
+import type { TileProvider } from '../canvas/tileProvider';
+import { COMPONENT_DEFAULTS, mockComponentObject } from '../document/components';
 import type { DocumentEditor } from '../document/documentEditor';
 import { format, t } from '../i18n';
-import { createEditorStore } from '../store/editorStore';
+import { createEditorStore, editorStore } from '../store/editorStore';
 import type { EditorStore } from '../store/editorStore';
+import { cssPxPerPt } from '../view/viewState';
 import { summarizeChecks } from './barcodeCheck';
 import { EditorShell } from './EditorShell';
 import type {
@@ -592,5 +595,446 @@ describe('外壳：新建对话框', () => {
     expect(created).toMatchObject([{ kind: 'blank', pages: 1 }]);
     expect(newDialog()).toBeNull();
     expect(store.getState().statusMessage).toBeNull();
+  });
+});
+
+describe('外壳：编辑文字时的按键', () => {
+  const textObject = () =>
+    mockComponentObject(
+      'c1',
+      'text',
+      { ...COMPONENT_DEFAULTS.text, content: '提单号\n第二行' },
+      { x: 100, y: 200 },
+    );
+  const barcodeObject = () =>
+    mockComponentObject('b1', 'code128', COMPONENT_DEFAULTS.code128, { x: 100, y: 400 });
+
+  // 工作台里的画布接的是全局的 store，所以这一组也用它；每个用例做完把开着的文档关掉、工具放回选择工具
+  afterEach(() => {
+    act(() => {
+      for (const id of [...editorStore.getState().documentOrder]) {
+        editorStore.getState().closeDocument(id);
+      }
+      editorStore.getState().setTool('select');
+    });
+  });
+
+  /**
+   * 挂上外壳，换到文字工具。jsdom 里元素都没有尺寸，所以让所有元素量出来都是 800×600，画布才有地方放页面。
+   * `tap` 在页面坐标 (x, y) 处点一下，`box` 是现在开着的多行编辑框。
+   */
+  async function mountTextTool(documentId: string, host: EditorHost | undefined) {
+    const store = editorStore;
+    store.getState().openDocument({
+      id: documentId,
+      name: `${documentId}.pdf`,
+      dirty: false,
+      version: 0,
+      pages: [{ index: 0, width: 600, height: 800, objects: [textObject(), barcodeObject()] }],
+    });
+    const sized = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockReturnValue(new DOMRect(0, 0, 800, 600));
+    Object.assign(HTMLElement.prototype, {
+      setPointerCapture: () => undefined,
+      releasePointerCapture: () => undefined,
+      hasPointerCapture: () => false,
+    });
+    // 瓦片一直“在画”、不真的画：jsdom 里没有 OffscreenCanvas，模拟来源会往控制台报错
+    const tiles: TileProvider = { renderTile: () => new Promise(() => undefined) };
+    await mount({
+      host: { ...(host ?? hostWith(undefined, [])), tileProvider: () => tiles },
+      store,
+    });
+    await settle();
+    act(() => store.getState().setTool('text'));
+    const controller = canvasRegistry.get(documentId)!;
+    const overlay = document.querySelector<HTMLElement>('.mg-canvas-overlay')!;
+    const tap = (x: number, y: number) => {
+      const scale = cssPxPerPt(controller.view.zoom);
+      const page = controller.pageLayout.pageRect(0);
+      const point = {
+        clientX: (page.x + x - controller.view.x) * scale + 20,
+        clientY: (page.y + y - controller.view.y) * scale + 20,
+      };
+      act(() => {
+        for (const type of ['pointerdown', 'pointerup']) {
+          overlay.dispatchEvent(
+            new MouseEvent(type, { ...point, bubbles: true, cancelable: true }),
+          );
+        }
+      });
+    };
+    const box = () => document.querySelector<HTMLTextAreaElement>('textarea.mg-canvas-text-edit');
+    return { store, tap, box, restore: () => sized.mockRestore() };
+  }
+
+  const pagesOf = (store: EditorStore, id: string) =>
+    JSON.stringify(store.getState().documents[id]!.snapshot.pages);
+
+  it('多行编辑框里按的键都留给编辑框：工具快捷键、删除、方向键、全选、撤销都不动页面', async () => {
+    const { store, tap, box, restore } = await mountTextTool('doc', undefined);
+    try {
+      tap(110, 210);
+      const edit = box()!;
+      expect(edit).not.toBeNull();
+      expect(store.getState().documents.doc!.selection).toEqual(['c1']);
+      const before = pagesOf(store, 'doc');
+
+      const keys: KeyboardEventInit[] = [
+        { key: 'v' },
+        { key: 't' },
+        { key: 'h' },
+        { key: 'z' },
+        { key: ' ' },
+        { key: 'Delete' },
+        { key: 'Backspace' },
+        { key: 'ArrowLeft' },
+        { key: 'ArrowUp', shiftKey: true },
+        { key: 'a', ctrlKey: true },
+        { key: 'z', ctrlKey: true },
+        { key: 'y', ctrlKey: true },
+        { key: 'z', ctrlKey: true, shiftKey: true },
+        { key: 'd', ctrlKey: true },
+        { key: '0', ctrlKey: true },
+      ];
+      for (const init of keys) {
+        const event = new KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true });
+        act(() => {
+          edit.dispatchEvent(event);
+        });
+        // 没被拦下（浏览器照常在框里打字、移光标），也没触发任何命令
+        expect(event.defaultPrevented, JSON.stringify(init)).toBe(false);
+        expect(store.getState().activeTool, JSON.stringify(init)).toBe('text');
+        expect(store.getState().documents.doc!.selection, JSON.stringify(init)).toEqual(['c1']);
+      }
+      expect(pagesOf(store, 'doc')).toBe(before);
+      expect(box()).toBe(edit);
+
+      // Esc 只放弃这次编辑：选中的东西不取消
+      act(() => {
+        edit.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      });
+      expect(box()).toBeNull();
+      expect(store.getState().documents.doc!.selection).toEqual(['c1']);
+      expect(store.getState().activeTool).toBe('text');
+
+      // 对照：编辑框关了，同样的键在页面上就生效了
+      act(() => {
+        document.body.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'v', bubbles: true, cancelable: true }),
+        );
+      });
+      expect(store.getState().activeTool).toBe('select');
+    } finally {
+      restore();
+    }
+  });
+
+  it('新建文字的编辑框里按键也一样不外传；字还没写时按 Delete 不会删掉选着的东西', async () => {
+    const { store, tap, box, restore } = await mountTextTool('doc', undefined);
+    try {
+      act(() => store.getState().setSelection('doc', ['b1']));
+      tap(300, 600);
+      const edit = box()!;
+      expect(edit.getAttribute('aria-label')).toBe(t.canvas.newText);
+      const before = pagesOf(store, 'doc');
+      for (const init of [{ key: 'Delete' }, { key: 'a', ctrlKey: true }, { key: 'v' }]) {
+        const event = new KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true });
+        act(() => {
+          edit.dispatchEvent(event);
+        });
+        expect(event.defaultPrevented).toBe(false);
+      }
+      expect(pagesOf(store, 'doc')).toBe(before);
+      expect(store.getState().activeTool).toBe('text');
+      expect(store.getState().documents.doc!.selection).toEqual(['b1']);
+    } finally {
+      restore();
+    }
+  });
+
+  it('编辑框里写着字时按 Ctrl+P：先把字交掉，再开打印对话框', async () => {
+    const placed: { page: number; kind: string; values: unknown }[] = [];
+    const editor = {
+      placeComponent: (page: number, kind: string, _at: unknown, values: unknown) =>
+        placed.push({ page, kind, values }),
+    } as unknown as DocumentEditor;
+    const { print } = fakePrint();
+    const host: EditorHost = {
+      ...hostWith(print, ['engine-1']),
+      documentEditor: (id) => (id === 'engine-1' ? editor : undefined),
+    };
+    const { tap, box, restore } = await mountTextTool('engine-1', host);
+    try {
+      tap(300, 600);
+      const edit = box()!;
+      edit.value = '打印之前写的\n第二行';
+      edit.dispatchEvent(new Event('input', { bubbles: true }));
+
+      const event = new KeyboardEvent('keydown', {
+        key: 'p',
+        ctrlKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      await act(async () => {
+        edit.dispatchEvent(event);
+        for (let i = 0; i < 3; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(event.defaultPrevented).toBe(true);
+      expect(placed).toEqual([
+        { page: 0, kind: 'text', values: { content: '打印之前写的\n第二行', size: 12 } },
+      ]);
+      expect(box()).toBeNull();
+      await settle();
+      expect(dialogs()).toHaveLength(1);
+    } finally {
+      restore();
+    }
+  });
+
+  it('编辑框里写着字时按 Ctrl+S：先把字交掉，再保存', async () => {
+    const calls: string[] = [];
+    const editor = {
+      placeComponent: (_page: number, _kind: string, _at: unknown, values: { content: string }) =>
+        calls.push(`place:${values.content}`),
+    } as unknown as DocumentEditor;
+    const host: EditorHost = {
+      ...hostWith(undefined, ['engine-1']),
+      documentEditor: (id) => (id === 'engine-1' ? editor : undefined),
+      saveDocument: (id, saveAs) => {
+        calls.push(`save:${id}:${String(saveAs)}`);
+        return Promise.resolve(true);
+      },
+    };
+    const { tap, box, restore } = await mountTextTool('engine-1', host);
+    try {
+      tap(300, 600);
+      const edit = box()!;
+      edit.value = '保存之前写的';
+      edit.dispatchEvent(new Event('input', { bubbles: true }));
+
+      const event = new KeyboardEvent('keydown', {
+        key: 's',
+        ctrlKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      await act(async () => {
+        edit.dispatchEvent(event);
+        for (let i = 0; i < 3; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(event.defaultPrevented).toBe(true);
+      expect(calls).toEqual(['place:保存之前写的', 'save:engine-1:false']);
+      expect(box()).toBeNull();
+    } finally {
+      restore();
+    }
+  });
+
+  it('面板的输入框里按 Ctrl+S：输入框先失焦再保存；对话框里的输入框不管', async () => {
+    const calls: string[] = [];
+    const store = createEditorStore();
+    store.getState().openDocument(snapshot('engine-1'));
+    const host: EditorHost = {
+      ...hostWith(undefined, ['engine-1']),
+      saveDocument: (id) => {
+        calls.push(`save:${id}`);
+        return Promise.resolve(true);
+      },
+    };
+    await mount({ host, store });
+    const input = document.createElement('input');
+    input.addEventListener('blur', () => calls.push('blur'));
+    const dialog = document.createElement('div');
+    dialog.setAttribute('role', 'dialog');
+    const inDialog = document.createElement('input');
+    dialog.append(inDialog);
+    document.body.append(input, dialog);
+    const press = async (target: HTMLElement) => {
+      target.focus();
+      const event = new KeyboardEvent('keydown', {
+        key: 's',
+        ctrlKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      await act(async () => {
+        target.dispatchEvent(event);
+        for (let i = 0; i < 3; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      return event.defaultPrevented;
+    };
+    try {
+      expect(await press(input)).toBe(true);
+      expect(calls).toEqual(['blur', 'save:engine-1']);
+      calls.length = 0;
+      expect(await press(inDialog)).toBe(false);
+      expect(calls).toEqual([]);
+    } finally {
+      input.remove();
+      dialog.remove();
+    }
+  });
+
+  describe('字符面板、段落面板', () => {
+    /** 点菜单“文字”里的一项。 */
+    function chooseTextMenu(label: string) {
+      const menu = [...document.querySelectorAll<HTMLButtonElement>('.mg-menu')].find(
+        (button) => button.textContent === t.menu.text,
+      )!;
+      act(() => menu.click());
+      const entry = [...document.querySelectorAll<HTMLButtonElement>('.mg-menu-item')].find(
+        (button) => button.querySelector('.mg-menu-label')?.textContent === label,
+      )!;
+      act(() => entry.click());
+    }
+
+    const panel = (name: 'character' | 'paragraph') =>
+      document.querySelectorAll<HTMLElement>(`.mg-${name}-panel`);
+
+    it('菜单“文字 > 字符…、段落…”：折叠着的面板打开，里面是新建文字的样式；再点不会多开一个', async () => {
+      const { store, restore } = await mountTextTool('doc', undefined);
+      try {
+        expect(store.getState().collapsedPanels).toEqual(
+          expect.arrayContaining(['character', 'paragraph']),
+        );
+        expect(panel('character')).toHaveLength(0);
+
+        chooseTextMenu(t.menuItems.character);
+        await settle();
+        expect(store.getState().collapsedPanels).not.toContain('character');
+        expect(panel('character')).toHaveLength(1);
+        expect(panel('character')[0]!.textContent).toContain(t.character.caption.newText);
+
+        chooseTextMenu(t.menuItems.paragraph);
+        await settle();
+        expect(store.getState().collapsedPanels).not.toContain('paragraph');
+        expect(panel('paragraph')).toHaveLength(1);
+        expect(panel('paragraph')[0]!.textContent).toContain(t.paragraph.caption.newText);
+
+        // 已经开着（默认工作区里它们是右上角属性面板旁边的标签页）：只是切过去，不再多开
+        chooseTextMenu(t.menuItems.character);
+        await settle();
+        expect(panel('character')).toHaveLength(1);
+        expect(panel('character')[0]!.textContent).toContain(t.character.caption.newText);
+      } finally {
+        restore();
+      }
+    });
+
+    /** 先按下（画布控制器在按下那一刻判断点在了框外面还是面板上），再点击。 */
+    function clickControl(control: HTMLElement) {
+      act(() => {
+        control.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true }));
+        control.click();
+      });
+    }
+
+    function finishWithCtrlEnter(edit: HTMLTextAreaElement) {
+      act(() => {
+        edit.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true }),
+        );
+      });
+    }
+
+    it('新建文字的编辑框开着：点字符面板里的控件，框不交；框里的字跟着变，交出去的组件带着样式', async () => {
+      const { store, tap, box, restore } = await mountTextTool('doc', undefined);
+      try {
+        chooseTextMenu(t.menuItems.character);
+        await settle();
+        tap(300, 600);
+        const edit = box()!;
+        edit.value = '提单号';
+        edit.dispatchEvent(new Event('input', { bubbles: true }));
+
+        const bold = document.querySelector<HTMLButtonElement>(
+          `.mg-character-panel button[aria-label="${t.character.bold}"]`,
+        )!;
+        clickControl(bold);
+        expect(box()).toBe(edit);
+        expect(store.getState().textBold).toBe(true);
+        expect(edit.style.fontWeight).toBe('bold');
+        expect(edit.value).toBe('提单号');
+
+        finishWithCtrlEnter(edit);
+        expect(box()).toBeNull();
+        const created = store.getState().documents.doc!.snapshot.pages[0]!.objects.at(-1)!;
+        expect(created.component).toMatchObject({
+          kind: 'text',
+          values: { content: '提单号', extra: { bold: true } },
+        });
+      } finally {
+        restore();
+      }
+    });
+
+    it('新建文字的编辑框开着：点段落面板里的控件，框不交；框里的字跟着变，交出去的组件带着样式', async () => {
+      const { store, tap, box, restore } = await mountTextTool('doc', undefined);
+      try {
+        chooseTextMenu(t.menuItems.paragraph);
+        await settle();
+        tap(300, 600);
+        const edit = box()!;
+        edit.value = '提单号\n第二行';
+        edit.dispatchEvent(new Event('input', { bubbles: true }));
+
+        const center = document.querySelector<HTMLButtonElement>(
+          `.mg-paragraph-panel button[aria-label="${t.paragraph.alignCenter}"]`,
+        )!;
+        clickControl(center);
+        expect(box()).toBe(edit);
+        expect(store.getState().textAlign).toBe('center');
+        expect(edit.style.textAlign).toBe('center');
+        expect(edit.value).toBe('提单号\n第二行');
+
+        finishWithCtrlEnter(edit);
+        expect(box()).toBeNull();
+        const created = store.getState().documents.doc!.snapshot.pages[0]!.objects.at(-1)!;
+        expect(created.component).toMatchObject({
+          kind: 'text',
+          values: { content: '提单号\n第二行', extra: { align: 'center' } },
+        });
+      } finally {
+        restore();
+      }
+    });
+
+    it('改“文本”组件的字时点字符面板里的控件（没有 data-keeps-text-edit）：先把写的字交掉，再改样式', async () => {
+      const { store, tap, box, restore } = await mountTextTool('doc', undefined);
+      try {
+        chooseTextMenu(t.menuItems.character);
+        await settle();
+        tap(110, 210);
+        const edit = box()!;
+        expect(edit.getAttribute('aria-label')).toBe(t.canvas.editComponentText);
+        edit.value = '改过的内容';
+        edit.dispatchEvent(new Event('input', { bubbles: true }));
+
+        // 现在选中的是组件，面板对着它
+        const bold = document.querySelector<HTMLButtonElement>(
+          `.mg-character-panel button[aria-label="${t.character.bold}"]`,
+        )!;
+        expect(document.querySelector('.mg-character-panel')!.textContent).toContain(
+          t.character.caption.component,
+        );
+        clickControl(bold);
+        expect(box()).toBeNull();
+        const object = store
+          .getState()
+          .documents.doc!.snapshot.pages[0]!.objects.find((o) => o.id === 'c1')!;
+        expect(object.component?.values.content).toBe('改过的内容');
+        expect(object.component?.values.extra).toMatchObject({ bold: true });
+        // 两步：先改内容、再改样式
+        expect(store.getState().documents.doc!.history.slice(-2)).toEqual([
+          t.history.updateComponent,
+          t.history.updateComponent,
+        ]);
+      } finally {
+        restore();
+      }
+    });
   });
 });

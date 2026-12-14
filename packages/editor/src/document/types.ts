@@ -1,4 +1,4 @@
-import type { ImageInfo } from '@magpdf/protocol';
+import type { FontSubstitution, ImageInfo } from '@magpdf/protocol';
 import type { Rect } from '../geometry';
 import type {
   CheckboxOptions,
@@ -42,7 +42,10 @@ export type MockAppearance =
       readonly text: string;
       readonly fontSize: number;
       readonly color: string;
+      /** 字体的族名（字符面板改过之后有）；没有就是页面用的默认字体 */
+      readonly font?: string;
       readonly bold?: boolean;
+      readonly italic?: boolean;
       readonly align?: 'left' | 'center' | 'right';
       readonly lineHeight?: number;
     }
@@ -97,8 +100,15 @@ export interface PageObject {
   readonly pickable?: boolean;
   /** 模拟文档的外观。引擎打开的文档由引擎渲染的位图显示，没有这一项。 */
   readonly appearance?: MockAppearance;
-  /** 置入组件的种类和参数，属性面板据此显示、修改参数。 */
-  readonly component?: { readonly kind: PlaceableComponent; readonly values: ComponentValues };
+  /**
+   * 置入组件的种类和参数，属性面板据此显示、修改参数。`substituted` 是文本组件选的字体里缺字、这些字换了别的字体
+   * 画时引擎给的说明（字符面板在字体下面提示）。
+   */
+  readonly component?: {
+    readonly kind: PlaceableComponent;
+    readonly values: ComponentValues;
+    readonly substituted?: FontSubstitution;
+  };
   readonly image?: ImageInfo;
   /**
    * 本次打开以后新加的对象（置入的组件）。只能叠加内容的页上，原有的对象不能改，新加的可以（方案 2.3）。

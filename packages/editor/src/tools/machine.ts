@@ -113,6 +113,15 @@ export type ToolEffect =
       /** 留下的部分，这一页现在的页面坐标（pt，左上角为原点） */
       readonly rect: Rect;
     }
+  /** 文字工具：就地修改这段已有的文字（文字对象，或“文本”组件） */
+  | { readonly type: 'editText'; readonly id: string }
+  | {
+      /** 文字工具：在这一页上这个点新建文字，点就是第一行的竖直中线和左边缘所在的位置 */
+      readonly type: 'newText';
+      readonly page: number;
+      /** 页面坐标，pt，左上角为原点，y 向下 */
+      readonly at: Point;
+    }
   | { readonly type: 'setView'; readonly view: ViewState }
   | { readonly type: 'setTool'; readonly tool: ToolId }
   | { readonly type: 'overlay'; readonly overlay: InteractionOverlay | null }

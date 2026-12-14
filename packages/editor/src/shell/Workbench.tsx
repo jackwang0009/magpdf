@@ -10,9 +10,11 @@ import { TileCanvas } from '../canvas/TileCanvas';
 import { DocumentBanner } from './DocumentBanner';
 import { DocumentTab, DocumentsWatermark } from './DocumentTab';
 import { useEditorHost } from './editorHost';
+import { CharacterPanel } from './panels/CharacterPanel';
 import { ComponentsPanel, ComponentStrip } from './panels/ComponentsPanel';
 import { LayersPanel } from './panels/LayersPanel';
 import { PagesPanel } from './panels/PagesPanel';
+import { ParagraphPanel } from './panels/ParagraphPanel';
 import { CollapsedStrip, HistoryPanel, PlaceholderPanel } from './panels/PlaceholderPanels';
 import { useShellCommands } from './shellContext';
 import { PropertiesPanel } from './panels/PropertiesPanel';
@@ -57,19 +59,22 @@ function CanvasPanel(props: IDockviewPanelProps<{ documentId: string }>) {
   );
 }
 
-const Placeholder = ({ name }: { readonly name: string }) => <PlaceholderPanel name={name} />;
+const Placeholder = ({ name, phase }: { readonly name: string; readonly phase?: string }) => (
+  <PlaceholderPanel name={name} {...(phase ? { phase } : {})} />
+);
 
 const COMPONENTS: Record<string, React.FunctionComponent<IDockviewPanelProps>> = {
   canvas: CanvasPanel as React.FunctionComponent<IDockviewPanelProps>,
   components: ComponentsPanel,
   properties: PropertiesPanel,
-  character: () => <Placeholder name={t.panels.character} />,
-  paragraph: () => <Placeholder name={t.panels.paragraph} />,
+  character: CharacterPanel,
+  paragraph: ParagraphPanel,
   layers: LayersPanel,
   pages: PagesPanel,
   history: HistoryPanel,
   navigator: () => <Placeholder name={t.panels.navigator} />,
-  swatches: () => <Placeholder name={t.panels.swatches} />,
+  // 方案 14.2：颜色 / 色板在 P3
+  swatches: () => <Placeholder name={t.panels.swatches} phase="P3" />,
   info: () => <Placeholder name={t.panels.info} />,
   recognition: RecognitionPanel,
   strip: ComponentStrip,

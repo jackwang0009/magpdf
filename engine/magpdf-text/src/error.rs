@@ -33,6 +33,9 @@ pub enum EditError {
     Shape(String),
     #[error("三级回退都不适用：{0}")]
     NoTier(String),
+    /// 选的字体里没有这几个字（按出现的先后，不重复）。
+    #[error("字体里没有这些字：{}", .0.iter().collect::<String>())]
+    MissingGlyphs(Vec<char>),
     #[error("保存失败")]
     Save,
     #[error("读文件 {path} 失败：{source}")]
@@ -56,6 +59,7 @@ impl EditError {
             Self::Subset(_) => "subset",
             Self::Shape(_) => "shape",
             Self::NoTier(_) => "no_tier",
+            Self::MissingGlyphs(_) => "missing_glyphs",
             Self::Save => "save",
             Self::Io { .. } => "io",
         }

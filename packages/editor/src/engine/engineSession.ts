@@ -17,6 +17,8 @@ import type {
   EditDeleteParams,
   EditResult,
   EditSetStyleParams,
+  EditSetTextFontParams,
+  EditSetTextFontResult,
   EditSetTextParams,
   EditSetTextResult,
   EditTransformParams,
@@ -25,6 +27,7 @@ import type {
   EngineRestored,
   FidelityCheckParams,
   FidelityResult,
+  FontSystemResult,
   HistoryJumpParams,
   HistoryList,
   HistoryParams,
@@ -69,15 +72,20 @@ import type {
   SplitDetectResult,
   SplitGridParams,
   SplitGuess,
+  SystemFont,
 } from '@magpdf/protocol';
 import type { TileProvider } from '../canvas/tileProvider';
+import { matchPdfFont, stripSubsetPrefix } from '../document/fontMatch';
 import { imageFileData } from '../document/imageFile';
 import { componentTitle, isPlaceable } from '../document/components';
 import type { ComponentValues, PlaceableComponent } from '../document/components';
 import type {
   DocumentEditor,
+  EditFeedback,
   PageTransform,
   StyleInfo,
+  TextFontChange,
+  TextFontResult,
   TextInfo,
 } from '../document/documentEditor';
 import {
@@ -337,6 +345,8 @@ export class EngineSession implements EditorHost {
   private ocrBusy = false;
   /** 用户要求识别的页，排在后台自动识别的前面 */
   private readonly ocrRequests: OcrJob[] = [];
+  /** 系统字体列表（`font.system`）：整个会话只问一次；问失败了就清掉，下一次再问 */
+  private fontList: Promise<readonly SystemFont[]> | null = null;
 
   readonly recovery?: RecoveryHost;
   readonly stampLibrary?: StampLibrary;
@@ -1643,15 +1653,15 @@ export class EngineSession implements EditorHost {
     return {
       transformObjects: (changes) => on((document) => this.transformObjects(document, changes)),
       deleteObjects: (ids) => on((document) => this.deleteObjects(document, ids)),
-      placeComponent: (page, kind, at) =>
-        on((document) => this.placeComponent(document, page, kind, at)),
+      placeComponent: (page, kind, at, values, feedback) =>
+        on((document) => this.placeComponent(document, page, kind, at, values, feedback)),
       placeImage: (page, file, at, kind) =>
         on((document) => this.placeImage(document, page, file, at, kind ?? 'image')),
       cropPage: (page, rect) => on((document) => this.cropPage(document, page, rect)),
       setImageOpacity: (objectId, opacity) =>
         on((document) => this.setImageOpacity(document, objectId, opacity)),
-      updateComponent: (objectId, values) =>
-        on((document) => this.updateComponent(document, objectId, values)),
+      updateComponent: (objectId, values, feedback) =>
+        on((document) => this.updateComponent(document, objectId, values, feedback)),
       readText: async (objectId) => {
         const document = this.documents.get(id);
         return document ? this.readText(document, objectId) : null;
@@ -1662,6 +1672,9 @@ export class EngineSession implements EditorHost {
         return document ? this.readStyle(document, objectId) : { fill: null, stroke: null };
       },
       setFill: (objectIds, color) => on((document) => this.setFill(document, objectIds, color)),
+      listFonts: () => this.systemFonts(),
+      setTextFont: (objectId, change, feedback) =>
+        on((document) => this.setTextFont(document, objectId, change, feedback)),
       reorder: (objectIds, op) => on((document) => this.reorder(document, objectIds, op)),
       undo: () => on((document) => this.stepHistory(document, METHOD.HISTORY_UNDO)),
       redo: () => on((document) => this.stepHistory(document, METHOD.HISTORY_REDO)),
@@ -1785,29 +1798,40 @@ export class EngineSession implements EditorHost {
     index: number,
     kind: PlaceableComponent,
     at: Point,
+    values?: Partial<ComponentValues>,
+    feedback?: EditFeedback,
   ): void {
     const page = document.pages[index];
     const back = page?.display && invertMatrix(page.display);
-    if (!page || !back) return;
+    if (!page || !back) {
+      feedback?.failed(t.host.pageNotReady);
+      return;
+    }
     const user = applyMatrix(back, at.x, at.y);
-    this.enqueue(document, [], async () => {
-      const result = await this.command<CompPlaceResult>(
-        document,
-        METHOD.COMP_PLACE,
-        (docId, baseVersion) => {
-          const params: CompPlaceParams = {
-            docId,
-            baseVersion,
-            pageId: page.pageId,
-            type: kind,
-            params: {},
-            at: [user.x, user.y],
-          };
-          return params;
-        },
-      );
-      this.selectPlacedObject(document, document.pages.indexOf(page), result.compId);
-    });
+    this.enqueue(
+      document,
+      [],
+      async () => {
+        const result = await this.command<CompPlaceResult>(
+          document,
+          METHOD.COMP_PLACE,
+          (docId, baseVersion) => {
+            const params: CompPlaceParams = {
+              docId,
+              baseVersion,
+              pageId: page.pageId,
+              type: kind,
+              params: { ...values },
+              at: [user.x, user.y],
+            };
+            return params;
+          },
+        );
+        this.selectPlacedObject(document, document.pages.indexOf(page), result.compId);
+        feedback?.done?.();
+      },
+      feedback,
+    );
   }
 
   private placeImage(
@@ -1857,14 +1881,80 @@ export class EngineSession implements EditorHost {
     document: EngineDocument,
     id: string,
     values: Partial<ComponentValues>,
+    feedback?: EditFeedback,
   ): void {
     const [compId] = engineIds([id]);
-    if (compId === undefined) return;
-    this.enqueue(document, [], () =>
-      this.command(document, METHOD.COMP_UPDATE, (docId, baseVersion) => {
-        const params: CompUpdateParams = { docId, baseVersion, compId, params: { ...values } };
-        return params;
-      }),
+    if (compId === undefined) {
+      feedback?.failed(t.host.cannotEdit);
+      return;
+    }
+    this.enqueue(
+      document,
+      [],
+      async () => {
+        await this.command(document, METHOD.COMP_UPDATE, (docId, baseVersion) => {
+          const params: CompUpdateParams = { docId, baseVersion, compId, params: { ...values } };
+          return params;
+        });
+        feedback?.done?.();
+      },
+      feedback,
+    );
+  }
+
+  /**
+   * 系统字体列表：整个会话问一次（引擎进程里字体也只扫一次），之后用缓存。问失败了不缓存，下一次再问。
+   * 引擎重启不用重问：系统里的字体没有变。
+   */
+  private systemFonts(): Promise<readonly SystemFont[]> {
+    if (this.fontList) return this.fontList;
+    const request = this.transport
+      .request<FontSystemResult>(METHOD.FONT_SYSTEM, {})
+      .then((result) => result.fonts);
+    this.fontList = request;
+    request.catch(() => {
+      if (this.fontList === request) this.fontList = null;
+    });
+    return request;
+  }
+
+  /**
+   * 改普通文字对象的字体、字号。界面上不先改：新字体的字形、宽度要引擎生成之后才知道，`doc.changed` 到了
+   * 重画、重新取对象。只能叠加内容的页上原有的文字不发。
+   */
+  private setTextFont(
+    document: EngineDocument,
+    id: string,
+    change: TextFontChange,
+    feedback?: EditFeedback<TextFontResult>,
+  ): void {
+    const [target] = engineIds([id]);
+    const page = pageOfObject(id);
+    if (target === undefined || page === null || this.touchesFrozen(document, page, [id])) {
+      feedback?.failed(t.host.cannotEdit);
+      return;
+    }
+    this.enqueue(
+      document,
+      [],
+      async () => {
+        const result = await this.command<EditSetTextFontResult>(
+          document,
+          METHOD.EDIT_SET_TEXT_FONT,
+          (docId, baseVersion) => {
+            const params: EditSetTextFontParams = {
+              docId,
+              baseVersion,
+              id: target,
+              ...(change.font ? { font: { ...change.font } } : {}),
+              ...(change.size !== undefined ? { size: change.size } : {}),
+            };
+            return params;
+          },
+        );
+        feedback?.done?.({ font: result.font, size: result.size });
+      },
+      feedback,
     );
   }
 
@@ -1963,9 +2053,11 @@ export class EngineSession implements EditorHost {
         },
       );
       if (result.fontReplaced) {
-        this.store
-          .getState()
-          .setStatusMessage(format(t.properties.fontReplaced, { font: result.font }));
+        // 写系统里的字体名（和字符面板显示的一样，如“黑体”）；对不上、或者字体列表问不到，就写 PDF 里的名字
+        const fonts = await this.systemFonts().catch((): readonly SystemFont[] => []);
+        const font =
+          matchPdfFont(result.font, fonts)?.font.family ?? stripSubsetPrefix(result.font);
+        this.store.getState().setStatusMessage(format(t.properties.fontReplaced, { font }));
       }
     });
   }
@@ -1987,12 +2079,14 @@ export class EngineSession implements EditorHost {
 
   /**
    * 把一条修改排进这份文档的队列。`touched` 是界面上已经先改了的页：
-   * 命令有结果之前，这几页晚到的对象列表先不用。
+   * 命令有结果之前，这几页晚到的对象列表先不用。`feedback` 是调用的人自己说明失败原因的回调：
+   * 给了的话失败时交给它，不弹框。
    */
   private enqueue(
     document: EngineDocument,
     touched: readonly number[],
     task: () => Promise<unknown>,
+    feedback?: Pick<EditFeedback, 'failed'>,
   ): void {
     const pages = touched.flatMap((index) => document.pages[index] ?? []);
     for (const page of pages) page.pendingEdits++;
@@ -2002,7 +2096,7 @@ export class EngineSession implements EditorHost {
       } catch (error) {
         // 界面上先改的要撤回来：等会儿按引擎的对象列表重新取
         for (const page of pages) page.reloadAfterEdits = true;
-        this.reportEditFailure(document, pages, error);
+        this.reportEditFailure(document, pages, error, feedback);
       } finally {
         for (const page of pages) {
           page.pendingEdits--;
@@ -2050,9 +2144,13 @@ export class EngineSession implements EditorHost {
     document: EngineDocument,
     touched: readonly EnginePage[],
     error: unknown,
+    feedback?: Pick<EditFeedback, 'failed'>,
   ): void {
-    // 引擎重启另有提示，文档恢复后整份重新载入
-    if (isEngineRestarted(error)) return;
+    // 引擎重启另有提示，文档恢复后整份重新载入；调用的人要知道这一步没做成，好让控件退回原来的值
+    if (isEngineRestarted(error)) {
+      feedback?.failed(describeError(error));
+      return;
+    }
     if (isRpcError(error) && error.code === ERROR_CODE.E_PAGE_OVERLAY_ONLY) {
       // 用户赶在后台的保真校验做完之前动了手。不弹框：对象回到原处，这一页的提示条随校验结论出现。
       // 引擎拒绝时通常已经把结论推送过来了；万一界面还不知道，点名问一次。
@@ -2061,6 +2159,12 @@ export class EngineSession implements EditorHost {
         return index >= 0 && !this.isOverlayOnly(document, index);
       });
       if (unknown.length > 0) this.askFidelity(document, unknown);
+      feedback?.failed(describeError(error));
+      return;
+    }
+    // 调用的人自己说原因（状态栏、编辑框的提示）：不再弹框
+    if (feedback) {
+      feedback.failed(describeError(error));
       return;
     }
     console.error('修改命令失败', error);
@@ -2418,7 +2522,15 @@ function toPageObject(page: number, summary: ObjectSummary, display: Matrix): Pa
       : { x: 0, y: 0, width: 0, height: 0 },
     ...(summary.locked ? { locked: true } : {}),
     ...(pickable ? {} : { pickable: false }),
-    ...(kind && comp ? { component: { kind, values: { ...comp.params } } } : {}),
+    ...(kind && comp
+      ? {
+          component: {
+            kind,
+            values: { ...comp.params },
+            ...(comp.substituted ? { substituted: { ...comp.substituted } } : {}),
+          },
+        }
+      : {}),
     ...(summary.image ? { image: summary.image } : {}),
     ...(summary.added ? { added: true } : {}),
     ...(summary.ocrText ? { ocrText: true } : {}),

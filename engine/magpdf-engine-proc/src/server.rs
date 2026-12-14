@@ -835,6 +835,48 @@ async fn handle_request(
             };
             Ok(Some(frame::response_ok(id, &result)))
         }
+        method::EDIT_SET_TEXT_FONT => {
+            let p: messages::EditSetTextFontParams = decode(params)?;
+            let font = p.font.map(|choice| magpdf_engine::edit::FontRequest {
+                family: choice.family,
+                bold: choice.bold,
+                italic: choice.italic,
+            });
+            let (change, outcome) = engine
+                .engine
+                .set_text_font(
+                    p.doc_id,
+                    u64::from(p.base_version),
+                    ObjectId(p.id),
+                    font,
+                    p.size,
+                )
+                .await
+                .map_err(map_engine_error)?;
+            announce_change(engine, p.doc_id, &change, out);
+            let result = messages::EditSetTextFontResult {
+                version: wire_version(change.version),
+                font: outcome.font,
+                size: outcome.size,
+            };
+            Ok(Some(frame::response_ok(id, &result)))
+        }
+        method::FONT_SYSTEM => {
+            // 第一次要扫描字体目录：既不占 PDFium 线程，也不让本连接排在后面的请求等着，所以放到阻塞线程里做，
+            // 做完经 out 送回应答（同 OCR）。之后的调用直接读已经扫好的列表。
+            let out = out.clone();
+            tokio::spawn(async move {
+                let response = match tokio::task::spawn_blocking(system_fonts).await {
+                    Ok(result) => frame::response_ok(id, &result),
+                    Err(_) => frame::response_err(
+                        id,
+                        ErrorCode::Internal.error_with("系统字体列表读不出来"),
+                    ),
+                };
+                let _ = out.send(Outgoing::Response(response));
+            });
+            Ok(None)
+        }
         method::EDIT_TRANSFORM => {
             let p: EditTransformParams = decode(params)?;
             let [a, b, c, d, e, f] = p.matrix;
@@ -1645,6 +1687,12 @@ fn wire_object(object: &ObjectSummary) -> messages::ObjectSummary {
             opacity: image.opacity,
         }),
         comp: object.component.as_ref().map(|spec| ComponentInfo {
+            substituted: object.substituted.as_ref().map(|substituted| {
+                messages::FontSubstitution {
+                    font: substituted.font.clone(),
+                    chars: substituted.chars.clone(),
+                }
+            }),
             kind: spec.kind.name().to_owned(),
             params: ComponentValues {
                 content: spec.content.clone(),
@@ -1665,6 +1713,23 @@ fn wire_object(object: &ObjectSummary) -> messages::ObjectSummary {
             },
         }),
         ocr_text: object.ocr_text.then_some(true),
+    }
+}
+
+/// `font.system` 的返回值：引擎里按族合好的系统字体表（见 [`magpdf_engine::fonts`]）。
+fn system_fonts() -> messages::FontSystemResult {
+    messages::FontSystemResult {
+        fonts: magpdf_engine::fonts::system_families()
+            .iter()
+            .map(|family| messages::SystemFont {
+                family: family.family.clone(),
+                aliases: family.aliases.clone(),
+                embeddable: family.embeddable,
+                cjk: family.cjk,
+                bold: family.has_bold(),
+                italic: family.has_italic(),
+            })
+            .collect(),
     }
 }
 
@@ -1778,7 +1843,12 @@ fn map_engine_error(e: EngineError) -> RpcError {
     }
     // 原因是写给用户看的（界面直接显示 message）：放在 message 里，不放 data.detail
     if let EngineError::Edit(
-        edit @ (EditError::Text(_) | EditError::ReorderAcrossStreams { .. } | EditError::Pages(_)),
+        edit @ (EditError::Text(_)
+        | EditError::Argument(_)
+        | EditError::FontUnusable(_)
+        | EditError::FontNotEmbeddable(_)
+        | EditError::ReorderAcrossStreams { .. }
+        | EditError::Pages(_)),
     ) = &e
     {
         return RpcError::new(edit_error_code(edit), edit.to_string());
@@ -1834,6 +1904,9 @@ fn edit_error_code(error: &EditError) -> ErrorCode {
         | EditError::ReorderAcrossStreams { .. } => ErrorCode::InvalidArgument,
         EditError::Component(_) => ErrorCode::CompInvalid,
         EditError::Text(_) => ErrorCode::TextNotEditable,
+        EditError::Argument(_) => ErrorCode::InvalidArgument,
+        EditError::FontUnusable(_) => ErrorCode::FontUnusable,
+        EditError::FontNotEmbeddable(_) => ErrorCode::FontNotEmbeddable,
         EditError::OcrLayer(_) | EditError::Pages(_) => ErrorCode::InvalidArgument,
         EditError::Source(source) => open_error_code(source, false),
         EditError::Pdfium(_) | EditError::NoFill => ErrorCode::Internal,
@@ -1941,5 +2014,34 @@ mod tests {
             matches!(data.get("detail"), Some(JsonValue::String(text)) if text.contains("carton-mark")),
             "{data:?}"
         );
+    }
+
+    /// 改字体的错误各有各的码，原因（写给用户看的）放在 `message` 里：这台机器上不一定装着许可禁止嵌入的字体，
+    /// 所以 4002 的映射在这里直接测。
+    #[test]
+    fn font_errors_map_to_their_own_codes_with_the_reason_as_message() {
+        for (error, code) in [
+            (
+                EditError::FontNotEmbeddable("“某某体”这款字体的许可不允许嵌入，换一款".to_owned()),
+                ErrorCode::FontNotEmbeddable,
+            ),
+            (
+                EditError::FontUnusable("宋体 没有斜体".to_owned()),
+                ErrorCode::FontUnusable,
+            ),
+            (
+                EditError::Argument("字号要在 4 到 200 之间".to_owned()),
+                ErrorCode::InvalidArgument,
+            ),
+        ] {
+            let message = error.to_string();
+            let mapped = map_engine_error(EngineError::Edit(error));
+            assert_eq!(mapped.code, code.code(), "{message}");
+            assert_eq!(mapped.message, message);
+            assert!(
+                mapped.data.is_none(),
+                "原因在 message 里，不放 data：{mapped:?}"
+            );
+        }
     }
 }

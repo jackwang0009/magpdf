@@ -251,6 +251,100 @@ impl FontFace {
     }
 }
 
+/// 扫描字体目录时从一个字体面里读出来的事实。和 [`FontFace`] 不同，读完就丢，不留着字体数据：
+/// 一个目录几百 MB，只要名字、样式和有没有常用字。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FaceFacts {
+    /// 字体内部的 PostScript 名（`name` 表 ID 6）；没有时用文件名。
+    pub postscript_name: String,
+    /// 家族名（`name` 表 ID 1）：英文的，没有英文的用第一条；没有 `name` 表是空串。
+    pub family_name: String,
+    /// 家族名的简体中文写法（语言 0x0804）。
+    pub family_zh: Option<String>,
+    /// 家族名别的语言的写法，去了重，不含上面两个。
+    pub family_others: Vec<String>,
+    /// OS/2 fsType；没有 OS/2 表时为 `None`。
+    pub fs_type: Option<u16>,
+    /// 这个字体文件是粗体、斜体（OS/2 fsSelection 和 head macStyle）；两张表都没有时是 `None`。
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+    /// cmap 里有常用汉字：的、一、中，和国（或者繁体的國）。
+    pub has_hanzi: bool,
+    /// cmap 里有拉丁字母 A、Z、a、z，而且不是符号编码（Symbol、Wingdings 这类字体的 cmap 把 A 到 z
+    /// 映到私用区，读起来像有字母，其实画出来是图案）。
+    pub has_latin: bool,
+}
+
+/// 读第 `index` 个面的事实。打不开的（和 [`FontFace::from_bytes`] 一样的条件）返回 `None`。
+pub fn read_face_facts(data: &[u8], index: u32, origin: &str) -> Option<FaceFacts> {
+    use skrifa::raw::tables::head::MacStyle;
+    use skrifa::raw::tables::os2::SelectionFlags;
+    use skrifa::string::StringId;
+
+    let font = FontRef::from_index(data, index).ok()?;
+    font.maxp().ok()?;
+    let fs_type = font.os2().ok().map(|os2| os2.fs_type());
+    let text_of = |s: skrifa::string::LocalizedString<'_>| s.chars().collect::<String>();
+    let postscript_name = font
+        .localized_strings(StringId::POSTSCRIPT_NAME)
+        .english_or_first()
+        .map(text_of)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| origin.to_owned());
+    let family_name = font
+        .localized_strings(StringId::FAMILY_NAME)
+        .english_or_first()
+        .map(text_of)
+        .unwrap_or_default();
+    let family_zh = font
+        .localized_strings(StringId::FAMILY_NAME)
+        .find(|s| s.language() == Some("zh-Hans"))
+        .map(text_of)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let mut family_others: Vec<String> = Vec::new();
+    for name in font
+        .localized_strings(StringId::FAMILY_NAME)
+        .map(text_of)
+        .map(|s| s.trim().to_owned())
+    {
+        let known = name.is_empty()
+            || name == family_name
+            || family_zh.as_deref() == Some(name.as_str())
+            || family_others.contains(&name);
+        if !known {
+            family_others.push(name);
+        }
+    }
+    let selection = font.os2().ok().map(|os2| os2.fs_selection());
+    let mac_style = font.head().ok().map(|head| head.mac_style());
+    let styled = selection.is_some() || mac_style.is_some();
+    let bold = styled.then(|| {
+        selection.is_some_and(|flags| flags.contains(SelectionFlags::BOLD))
+            || mac_style.is_some_and(|flags| flags.contains(MacStyle::BOLD))
+    });
+    let italic = styled.then(|| {
+        selection
+            .is_some_and(|flags| flags.intersects(SelectionFlags::ITALIC | SelectionFlags::OBLIQUE))
+            || mac_style.is_some_and(|flags| flags.contains(MacStyle::ITALIC))
+    });
+    let charmap = font.charmap();
+    let has = |c: char| charmap.map(c).is_some_and(|gid| gid.to_u32() != 0);
+    let has_hanzi = ['的', '一', '中'].into_iter().all(has) && (has('国') || has('國'));
+    let has_latin = !charmap.is_symbol() && ['A', 'Z', 'a', 'z'].into_iter().all(has);
+    Some(FaceFacts {
+        postscript_name,
+        family_name,
+        family_zh,
+        family_others,
+        fs_type,
+        bold,
+        italic,
+        has_hanzi,
+        has_latin,
+    })
+}
+
 /// 同一 GID 对应多个码点时，选提取 / ToUnicode 应使用的那个。
 ///
 /// 优先 ASCII（空格保持 U+0020，避免被 NBSP 覆盖后 SetText 反查失败写成 NUL），

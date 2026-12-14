@@ -27,7 +27,7 @@ use pdfium_sys::{
 };
 
 use crate::compare::{Thresholds, compare};
-use crate::component::{BuildError, ComponentProblem, ComponentSpec, Placement};
+use crate::component::{BuildError, ComponentProblem, ComponentSpec, Placement, Substitution};
 use crate::image_component::{ImageAsset, ImageInfo, ImageKind, check_opacity};
 use crate::ocr_layer::{self, LayerError, OcrLayer, is_ocr_layer};
 use crate::serial_component;
@@ -58,6 +58,8 @@ pub struct ObjectSummary {
     pub pickable: bool,
     /// 对象是组件时的参数。
     pub component: Option<ComponentSpec>,
+    /// 文本组件选的字体里缺字、换了别的字体的字（生成时记在组件的标记内容里，存盘再打开还在）。
+    pub substituted: Option<Substitution>,
     /// 图片组件保留的显示名、像素与当前置入分辨率。
     pub image: Option<ImageInfo>,
     /// 本次会话里新加的：只能叠加内容的页上也能改它。
@@ -120,6 +122,16 @@ pub enum EditError {
     /// 这段文字改不了，内容是给用户看的说明。
     #[error("{0}")]
     Text(String),
+    /// 参数不合法（改字体、字号时什么都没给、字号超出范围），内容是给用户看的说明。
+    #[error("{0}")]
+    Argument(String),
+    /// 选的字体写不了这段文字：系统里没有这款字体、没有要的粗体斜体，或者字体里缺这段文字里的字。
+    /// 内容是给用户看的说明，写清楚是哪一种。
+    #[error("{0}")]
+    FontUnusable(String),
+    /// 选的字体的许可不允许嵌入，内容是给用户看的说明。
+    #[error("{0}")]
+    FontNotEmbeddable(String),
     /// 要插入页面的那份文件打不开（不存在、要密码、坏了）。
     #[error("要插入的文件打不开：{0}")]
     Source(pdfium_sys::Error),
@@ -161,6 +173,29 @@ pub struct TextOutcome {
     pub font: String,
 }
 
+/// 改字体时要换成的字体：族名（`font.system` 里的名字，大小写不分，别名也行）和要不要粗体、斜体。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FontRequest {
+    pub family: String,
+    pub bold: bool,
+    pub italic: bool,
+}
+
+/// 改字体、字号之后文字对象的样子，和再读一次 [`Session::text_info`] 一样。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextFontOutcome {
+    /// 字体名（去掉子集前缀）
+    pub font: String,
+    /// 页面上看到的字号（pt）
+    pub size: f32,
+}
+
+/// 改字号允许的范围（pt），和文本组件的字号参数一样。
+const TEXT_SIZE_RANGE: std::ops::RangeInclusive<f32> = 4.0..=200.0;
+
+/// 换字体时缺字的说明里最多列几个字。
+const LISTED_MISSING: usize = 10;
+
 /// 改字失败时给用户看的说法。
 fn text_problem(error: &magpdf_text::EditError) -> String {
     match error {
@@ -171,6 +206,52 @@ fn text_problem(error: &magpdf_text::EditError) -> String {
         magpdf_text::EditError::NoTier(detail) => format!("找不到能显示这些字的字体（{detail}）"),
         other => format!("改不了：{other}"),
     }
+}
+
+/// 按名字选字体选不了的原因换成接口的错误：许可不让嵌入是 [`EditError::FontNotEmbeddable`]，别的（系统里没有这款字体、
+/// 没有要的粗体斜体）是 [`EditError::FontUnusable`]。说法是 `FontProblem` 自己的，写给用户看。
+fn font_error(problem: magpdf_text::fontmatch::FontProblem) -> EditError {
+    use magpdf_text::fontmatch::FontProblem;
+
+    match problem {
+        FontProblem::NotEmbeddable { .. } => EditError::FontNotEmbeddable(problem.to_string()),
+        FontProblem::NotFound { .. } | FontProblem::NoStyle { .. } => {
+            EditError::FontUnusable(problem.to_string())
+        }
+    }
+}
+
+/// 按名字挑一款字体：找得到、有要的粗体斜体、许可允许嵌入才行。返回字体文件和给用户看的族名。
+fn chosen_face(request: &FontRequest) -> Result<(Arc<magpdf_text::FontFace>, String)> {
+    use magpdf_text::fontmatch::FontLibrary;
+
+    let lib = FontLibrary::shared();
+    let resolved = lib
+        .resolve(&request.family, request.bold, request.italic)
+        .map_err(font_error)?;
+    let family = resolved.family.family.clone();
+    let face = lib.face(resolved.candidate).map_err(|error| {
+        EditError::FontUnusable(format!("“{family}”的字体文件读不出来：{error}"))
+    })?;
+    Ok((face, family))
+}
+
+/// 换字体失败时给用户看的说法：字体里缺字要说清楚缺哪几个（最多列 [`LISTED_MISSING`] 个），别的原因同改字。
+fn restyle_problem(family: &str, error: &magpdf_text::EditError) -> EditError {
+    let magpdf_text::EditError::MissingGlyphs(missing) = error else {
+        return EditError::Text(text_problem(error));
+    };
+    let listed: Vec<String> = missing
+        .iter()
+        .take(LISTED_MISSING)
+        .map(char::to_string)
+        .collect();
+    let listed = listed.join("、");
+    EditError::FontUnusable(if missing.len() > LISTED_MISSING {
+        format!("“{family}”里没有这些字：{listed} 等 {} 个字", missing.len())
+    } else {
+        format!("“{family}”里没有这些字：{listed}")
+    })
 }
 
 pub type Result<T> = std::result::Result<T, EditError>;
@@ -1627,6 +1708,87 @@ impl<'lib> Session<'lib> {
         Ok((log.finish(self.version), outcome))
     }
 
+    /// 改文字对象的字体、字号：文字、基线起点、颜色、渲染模式不变，生成新的文字对象换掉旧的，编号不变，撤销换回
+    /// 旧对象。`font`、`size` 至少给一样，两样都给时算一步。原有的对象要过保真校验（同 [`Self::set_text`]）。
+    ///
+    /// 字号是页面上看到的大小（[`magpdf_text::retext::visible_size`]，也是 [`Self::text_info`] 读到的）：新对象的
+    /// `Tf` 字号是它除以文字矩阵的竖向缩放，矩阵（起点、宽高比）原样带过去，所以只改字号时起点不动、字不会变形。
+    /// 只改字号用原来的字体，换字体只按名字找：找不到、没有要的粗体斜体、缺这段文字里的字都报错，不悄悄换成别的字体。
+    pub fn set_text_font(
+        &mut self,
+        id: ObjectId,
+        font: Option<&FontRequest>,
+        size: Option<f32>,
+    ) -> Result<(Change, TextFontOutcome)> {
+        if font.is_none() && size.is_none() {
+            return Err(EditError::Argument("字体和字号至少要给一样".to_owned()));
+        }
+        if let Some(size) = size
+            && !TEXT_SIZE_RANGE.contains(&size)
+        {
+            return Err(EditError::Argument(format!(
+                "字号要在 {}–{} pt 之间",
+                TEXT_SIZE_RANGE.start(),
+                TEXT_SIZE_RANGE.end()
+            )));
+        }
+        self.doc.release_pages(KEPT_PAGES);
+        let (page, z) = self.locate(id)?;
+        if !self.created.contains(&id)
+            && let Some(reason) = self.check_fidelity(page)?
+        {
+            return Err(EditError::PageNotEditable { page, reason });
+        }
+        let (replacement, planned) = {
+            let page_obj = self.doc.keep_page(page)?;
+            let object = page_obj.object(z).ok_or(EditError::NoObject(id))?;
+            if !object.is_text() || ComponentSpec::read(&object).is_some() {
+                return Err(EditError::NotText(id));
+            }
+            let made = match (font, size) {
+                (Some(request), size) => {
+                    let (face, family) = chosen_face(request)?;
+                    magpdf_text::retext::restyle_object(&self.doc, &page_obj, &object, &face, size)
+                        .map_err(|error| restyle_problem(&family, &error))?
+                }
+                (None, Some(size)) => {
+                    magpdf_text::retext::resize_object(&self.doc, &page_obj, &object, size)
+                        .map_err(|error| EditError::Text(text_problem(&error)))?
+                }
+                (None, None) => {
+                    return Err(EditError::Argument("字体和字号至少要给一样".to_owned()));
+                }
+            };
+            let planned = TextFontOutcome {
+                font: made.font,
+                size: magpdf_text::retext::visible_size(&made.object),
+            };
+            (DetachedObject::adopt(made.object), planned)
+        };
+        let mut atom = Atom::Replace {
+            id,
+            spare: Some(replacement),
+        };
+        let mut log = ChangeLog::default();
+        self.apply(&mut atom, true, &mut log)?;
+        self.record(
+            if font.is_some() {
+                "改字体"
+            } else {
+                "改字号"
+            }
+            .to_owned(),
+            vec![atom],
+        );
+        let change = log.finish(self.version);
+        // 返回值按再读一次对象得到的写：界面拿它直接更新显示，和下次 obj.get 读到的不能有出入
+        let outcome = self.text_info(id).map_or(planned, |now| TextFontOutcome {
+            font: now.font,
+            size: now.size,
+        });
+        Ok((change, outcome))
+    }
+
     /// 对象现在的颜色。路径看它画的时候填不填充、描不描边；文字按渲染模式；别的对象没有颜色可改。
     pub fn style(&mut self, id: ObjectId) -> Result<ObjectStyle> {
         use pdfium_sys::{ObjectKind, TextRenderMode};
@@ -2430,6 +2592,8 @@ fn summary(
 ) -> ObjectSummary {
     let bounds = object.bounds();
     let ocr_text = is_ocr_layer(object);
+    let component = ComponentSpec::read(object);
+    let substituted = component.as_ref().and_then(|_| Substitution::read(object));
     ObjectSummary {
         id,
         page,
@@ -2437,7 +2601,8 @@ fn summary(
         kind: object.kind(),
         bounds,
         pickable: !ocr_text && !skipped_when_picking(object, bounds, page_box),
-        component: ComponentSpec::read(object),
+        component,
+        substituted,
         image: ImageInfo::read(object),
         added,
         ocr_text,
@@ -2482,7 +2647,7 @@ mod tests {
 
     use pdfium_sys::{Library, Matrix, PageObject, Rect, Rgba};
 
-    use super::{EditError, HitMode, ObjectId, ObjectStyle, Session, ZOrder};
+    use super::{EditError, HitMode, ObjectId, ObjectStyle, Session, ZOrder, font_error};
     use crate::component::{ComponentKind, ComponentSpec};
 
     const DARK: Rgba = Rgba {
@@ -2532,6 +2697,37 @@ mod tests {
     }
 
     /// 旋转页面：宽高对调、`pages_changed`、对象原样；撤销、重做；转整圈什么也不做。
+    /// 选字体选不了：不许嵌入和别的原因分成两个错误（接口的 4002 和 4003），说法是写给用户看的。
+    /// 这台机器上不一定装着许可禁止嵌入的字体，所以直接拿伪造的原因测这段判断。
+    #[test]
+    fn font_problems_become_the_two_font_errors() {
+        use magpdf_text::fontmatch::FontProblem;
+
+        match font_error(FontProblem::NotEmbeddable {
+            family: "某某体".to_owned(),
+        }) {
+            EditError::FontNotEmbeddable(text) => {
+                assert_eq!(text, "“某某体”这款字体的许可不允许嵌入，换一款");
+            }
+            other => panic!("{other:?}"),
+        }
+        match font_error(FontProblem::NotFound {
+            family: "某某体".to_owned(),
+        }) {
+            EditError::FontUnusable(text) => assert_eq!(text, "系统里没有“某某体”这款字体"),
+            other => panic!("{other:?}"),
+        }
+        match font_error(FontProblem::NoStyle {
+            family: "宋体".to_owned(),
+            style: "斜体",
+            bold: false,
+            italic: true,
+        }) {
+            EditError::FontUnusable(text) => assert_eq!(text, "宋体 没有斜体"),
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
     fn pages_rotate_and_undo() {
         with_session(|session| {

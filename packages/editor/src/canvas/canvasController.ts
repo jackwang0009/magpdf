@@ -1,5 +1,11 @@
 import { metrics, palette } from '@magpdf/ui';
-import { COMPONENT_DRAG_TYPE, isPlaceable } from '../document/components';
+import {
+  COMPONENT_DRAG_TYPE,
+  checkComponent,
+  componentDefaults,
+  isPlaceable,
+} from '../document/components';
+import type { ComponentValues } from '../document/components';
 import type { DocumentEditor, PageTransform } from '../document/documentEditor';
 import { linearHitTester } from '../document/hitTest';
 import { findOcrMatches, sameLineRef } from '../document/ocr';
@@ -12,13 +18,15 @@ import {
   translationMatrix,
 } from '../document/pageSpace';
 import type { Matrix } from '../document/pageSpace';
+import { newTextValues, sameTextStyle, textStyleOf } from '../document/textStyle';
+import type { TextStyle } from '../document/textStyle';
 import type { DocumentSnapshot, PageSnapshot } from '../document/types';
 import type { ZOrderOp } from '../document/zOrder';
 import { MM_PER_INCH, PT_PER_INCH, intersectRect, translateRect, unionRects } from '../geometry';
 import type { Point, Rect, Size } from '../geometry';
 import { format, t } from '../i18n';
-import { findObject } from '../store/editorStore';
-import type { DocumentState, EditorStore, Placement } from '../store/editorStore';
+import { findObject, newTextStyle } from '../store/editorStore';
+import type { DocumentState, EditorState, EditorStore, Placement } from '../store/editorStore';
 import type {
   InteractionOverlay,
   ObjectRef,
@@ -56,6 +64,7 @@ import { drawOverlay } from './overlay';
 import type { OverlayScene } from './overlay';
 import { computeRenderPlan } from './renderPlan';
 import type { RenderPlan, TileRequestSpec } from './renderPlan';
+import { TextBoxField, TEXT_BOX_BORDER, TEXT_BOX_INSET, engineAscentEm } from './textBoxEdit';
 import { TileCache } from './tileCache';
 import type { TileEntry } from './tileCache';
 import type { TileLayer, TileProvider } from './tileProvider';
@@ -82,11 +91,40 @@ export interface CanvasControllerOptions {
   readonly cacheBytes?: number;
 }
 
-interface InlineTextEdit {
+/** 单行：改普通文字对象，盖一个输入框（`<input>`）。 */
+interface LineTextEdit {
+  readonly kind: 'line';
   readonly target: ObjectRef;
   readonly version: number;
   field?: { readonly input: HTMLInputElement; readonly fontSize: number };
 }
+
+/**
+ * 多行：新建文字（文字工具点在空白处），或改“文本”组件的文字，盖一个文本框（`<textarea>`）。
+ * 框里第一行的位置由 `anchor` 定：新建文字时是点下去的地方（第一行的竖直中线、左边缘），改组件时是原来
+ * 那行字的基线（框盖在原来的字上）。`anchor` 是页内坐标（pt），跟着页面走，缩放、滚动时框跟着动。
+ */
+interface BoxTextEdit {
+  readonly kind: 'new' | 'component';
+  readonly version: number;
+  /** 改组件时是那个组件；新建文字时没有 */
+  readonly target: ObjectRef | null;
+  readonly page: number;
+  readonly anchor: Point;
+  readonly anchorAt: 'middle' | 'baseline';
+  /**
+   * 框里的字用什么样式（字体、粗体斜体、字号、颜色、对齐、行距）。新建文字时跟着选项栏、字符面板、段落面板
+   * 里新建文字的样式变；改组件时是组件现在的参数。
+   */
+  style: TextStyle;
+  /** 打开时的内容：没改就不发命令 */
+  readonly original: string;
+  /** 改组件时它现在的参数，检查新内容时用 */
+  readonly values: ComponentValues | null;
+  readonly field: TextBoxField;
+}
+
+type InlineTextEdit = LineTextEdit | BoxTextEdit;
 
 const DEFAULT_CACHE_BYTES = 96 * 1024 * 1024;
 const WHEEL_ZOOM_SENSITIVITY = 1 / 400;
@@ -476,10 +514,26 @@ export class CanvasController {
     this.invalidate();
   }
 
-  /** 关文档或点到框外时，按失焦规则提交已经输入的文字。 */
+  /**
+   * 不得不离开编辑框时（关文档、换文档、换工具、保存模板、批量、打印、拆分），按失焦规则提交已经输入的文字。
+   * 写得不对的（空的、没通过参数检查的）丢掉，在状态栏说一声。
+   */
   commitTextEdit(): void {
-    this.textEdit?.field?.input.blur();
-    this.closeTextEdit();
+    const edit = this.textEdit;
+    if (!edit) return;
+    if (edit.kind === 'line') {
+      edit.field?.input.blur();
+      this.closeTextEdit();
+    } else {
+      this.submitBox(edit, true);
+    }
+  }
+
+  /** 编辑框开着的话把焦点还给它（在选项栏的字号框里改完字号之后）。 */
+  focusTextEdit(): void {
+    const edit = this.textEdit;
+    if (edit?.kind === 'line') edit.field?.input.focus({ preventScroll: true });
+    else edit?.field.focus(false);
   }
 
   invalidate(): void {
@@ -559,23 +613,37 @@ export class CanvasController {
   }
 
   private onStoreChange(
-    state: ReturnType<EditorStore['getState']>,
+    changed: ReturnType<EditorStore['getState']>,
     previous: ReturnType<EditorStore['getState']>,
   ): void {
+    let state = changed;
+    if (this.textEdit) {
+      // 离开了编辑框所在的地方：从文字工具换到别的工具，或者切到了别的文档。写着的字交掉，不丢。
+      // （点工具栏、标签页上的按钮时，点下去那一刻就交过了；这里管别的路径。）
+      // 交掉可能改了 store，后面按最新的状态往下走。
+      const leftTool = previous.activeTool === 'text' && state.activeTool !== 'text';
+      const leftDocument =
+        state.activeDocumentId !== this.documentId &&
+        state.documents[this.documentId] !== undefined;
+      if (leftTool || leftDocument) {
+        this.commitTextEdit();
+        state = this.store.getState();
+      }
+    }
     const doc = state.documents[this.documentId];
     const prevDoc = previous.documents[this.documentId];
     const edit = this.textEdit;
-    if (
-      edit &&
-      (!doc ||
-        state.activeDocumentId !== this.documentId ||
-        state.activeTool !== 'select' ||
-        doc.snapshot.version !== edit.version ||
-        doc.selection.length !== 1 ||
-        doc.selection[0] !== edit.target.object.id ||
-        (doc.snapshot.pages[edit.target.page]?.overlayOnly && !edit.target.object.added))
-    ) {
-      this.closeTextEdit();
+    if (edit && this.textEditStale(edit, state, doc)) this.closeTextEdit();
+    if (this.textEdit?.kind === 'new') {
+      // 选项栏、字符面板、段落面板里改了新建文字的样式：编辑框里的字跟着变
+      const style = newTextStyle(state);
+      if (!sameTextStyle(this.textEdit.style, style)) {
+        this.textEdit.style = style;
+        // 上一次交给引擎被拒绝的标红：换了样式，原因可能已经不在了，下一次提交再看
+        this.textEdit.field.element.removeAttribute('aria-invalid');
+        this.textEdit.field.element.removeAttribute('title');
+        this.positionTextEdit();
+      }
     }
     if (!doc) return;
     if (doc.snapshot !== this.snapshot) {
@@ -611,6 +679,31 @@ export class CanvasController {
       this.positionTextEdit();
       this.invalidate();
     }
+  }
+
+  /**
+   * 编辑框跟着的东西没了或者变了（文档没了、不是当前文档、换了工具、文档被改了、选区变了），框直接关掉，
+   * 不提交。新建的文字不跟哪个对象：文档在后台被改（比如识别）不该把写了一半的字丢了，那一页没了才算。
+   */
+  private textEditStale(
+    edit: InlineTextEdit,
+    state: EditorState,
+    doc: DocumentState | undefined,
+  ): boolean {
+    if (!doc || state.activeDocumentId !== this.documentId) return true;
+    if (edit.kind === 'new') {
+      return state.activeTool !== 'text' || edit.page >= doc.snapshot.pages.length;
+    }
+    // 改已有的文字：选择工具、文字工具都行
+    if (state.activeTool !== 'select' && state.activeTool !== 'text') return true;
+    const target = edit.target;
+    return (
+      !target ||
+      doc.snapshot.version !== edit.version ||
+      doc.selection.length !== 1 ||
+      doc.selection[0] !== target.object.id ||
+      (doc.snapshot.pages[target.page]?.overlayOnly !== undefined && !target.object.added)
+    );
   }
 
   private onSnapshotChange(snapshot: DocumentSnapshot): void {
@@ -1061,12 +1154,46 @@ export class CanvasController {
     if (screen.x < 0 || screen.y < 0) return;
     const id = this.hitAt(screen);
     const target = id ? this.objectById(id) : undefined;
-    if (target?.object.type === 'text') void this.openTextEdit(target);
+    if (target) this.beginTextEdit(target);
   };
 
-  /** 文字详情回来前，点到别处也要取消这次编辑，避免迟到的输入框抢走焦点。 */
+  /** 就地修改一段已有的文字：普通文字开单行的输入框，“文本”组件开多行的文本框，别的什么也不做。 */
+  private beginTextEdit(target: ObjectRef): void {
+    if (target.object.type === 'text') void this.openTextEdit(target);
+    else if (target.object.type === 'component' && target.object.component?.kind === 'text') {
+      this.openComponentEdit(target);
+    }
+  }
+
+  /** 正在编辑的那个输入框（单行是 `<input>`，多行是 `<textarea>`）；单行的文字详情还没回来时是 undefined。 */
+  private editElement(edit: InlineTextEdit): HTMLElement | undefined {
+    return edit.kind === 'line' ? edit.field?.input : edit.field.element;
+  }
+
+  /**
+   * 编辑框开着时点到它外面：把写的字交掉。文字详情回来前点到别处，也要取消这次编辑，避免迟到的输入框抢走焦点。
+   * 点在选项栏的字号框上不算外面（改字号时编辑框要留着）。
+   */
   private readonly onTextEditOutside = (event: PointerEvent): void => {
-    if (this.textEdit?.field?.input !== event.target) this.commitTextEdit();
+    const edit = this.textEdit;
+    if (!edit || event.target === this.editElement(edit)) return;
+    if (event.target instanceof Element && event.target.closest('[data-keeps-text-edit]')) return;
+    if (edit.kind === 'line') this.commitTextEdit();
+    else this.submitBox(edit, false);
+    const onCanvas = event.target === this.overlayCanvas;
+    const stillOpen = this.textEdit;
+    if (stillOpen) {
+      // 多行框里的内容没通过检查，框标了红留着：这一下不交给工具，不然选区一变框就被关掉、字就没了
+      if (onCanvas) {
+        event.stopPropagation();
+        event.preventDefault();
+      }
+      this.focusTextEdit();
+    } else if (onCanvas && this.tools.effective === 'text') {
+      // 文字工具：点到外面只是把写的字交掉，这一下不再新建下一段
+      event.stopPropagation();
+      event.preventDefault();
+    }
   };
 
   private async openTextEdit(target: ObjectRef): Promise<void> {
@@ -1075,13 +1202,13 @@ export class CanvasController {
     this.closeTextEdit();
     const state = this.store.getState();
     if (doc.snapshot.pages[target.page]?.overlayOnly && !target.object.added) {
-      state.setStatusMessage(t.canvas.textOverlayOnly);
+      state.setStatusMessage(t.canvas.textOverlayOnly, 'warning');
       return;
     }
 
     const object = target.object;
     state.setSelection(this.documentId, [object.id]);
-    const edit: InlineTextEdit = { target, version: doc.snapshot.version };
+    const edit: LineTextEdit = { kind: 'line', target, version: doc.snapshot.version };
     this.textEdit = edit;
     document.addEventListener('pointerdown', this.onTextEditOutside, true);
 
@@ -1096,6 +1223,7 @@ export class CanvasController {
       this.closeTextEdit();
       state.setStatusMessage(
         info?.editable ? t.canvas.textSingleLine : info?.reason || t.properties.textUnreadable,
+        'warning',
       );
       return;
     }
@@ -1118,7 +1246,7 @@ export class CanvasController {
           ? t.canvas.textSingleLine
           : null;
       if (error && value !== info.content) {
-        state.setStatusMessage(error);
+        state.setStatusMessage(error, 'warning');
         input.setAttribute('aria-invalid', 'true');
         if (!leaving) return;
       }
@@ -1149,7 +1277,12 @@ export class CanvasController {
 
   private positionTextEdit(): void {
     const edit = this.textEdit;
-    if (!edit?.field) return;
+    if (!edit) return;
+    if (edit.kind !== 'line') {
+      this.layoutBox(edit);
+      return;
+    }
+    if (!edit.field) return;
     const { input, fontSize } = edit.field;
     const rect = docRectToScreen(this.view, edit.target.docRect);
     const font = Math.max(11, fontSize * cssPxPerPt(this.view.zoom));
@@ -1168,7 +1301,261 @@ export class CanvasController {
     if (!edit) return;
     this.textEdit = null;
     document.removeEventListener('pointerdown', this.onTextEditOutside, true);
-    edit.field?.input.remove();
+    if (edit.kind === 'line') edit.field?.input.remove();
+    else edit.field.destroy();
+  }
+
+  // ---------- 多行编辑框：文字工具新建文字、改“文本”组件 ----------
+
+  /**
+   * 文字工具点在空白处：在这一页的 `at`（页面坐标，pt）开一个空的多行编辑框，第一行的竖直中线和左边缘就在这个点上。
+   * 样式是新建文字现在用的样式（选项栏、字符面板、段落面板里定的）；写完提交时才在引擎里建一个“文本”组件。
+   */
+  private openNewText(page: number, at: Point): void {
+    const doc = this.document;
+    if (!doc || page >= this.layout.pageCount) return;
+    this.closeTextEdit();
+    this.startBoxEdit({
+      kind: 'new',
+      version: doc.snapshot.version,
+      target: null,
+      page,
+      anchor: at,
+      anchorAt: 'middle',
+      style: newTextStyle(this.store.getState()),
+      original: '',
+      values: null,
+      field: new TextBoxField(this.container, t.canvas.newText, ''),
+    });
+  }
+
+  /**
+   * 引擎没收新建的文字（比如选的字体系统里没有）：状态栏说原因，把编辑框原样再打开、标红，字不丢，
+   * 用户可以换个字体或者改了字再交。这时用户已经去做别的了（开了别的编辑框、换了工具或文档、那一页没了）就只在
+   * 状态栏说。
+   */
+  private reopenNewText(failed: BoxTextEdit, content: string, message: string): void {
+    const state = this.store.getState();
+    state.setStatusMessage(message, 'warning');
+    const doc = this.document;
+    if (
+      this.disposed ||
+      this.textEdit ||
+      !doc ||
+      state.activeDocumentId !== this.documentId ||
+      state.activeTool !== 'text' ||
+      failed.page >= this.layout.pageCount
+    ) {
+      return;
+    }
+    const field = new TextBoxField(this.container, t.canvas.newText, content);
+    this.startBoxEdit({
+      ...failed,
+      version: doc.snapshot.version,
+      // 这一段时间里新建文字的样式可能又改过：框跟着现在的
+      style: newTextStyle(state),
+      field,
+    });
+    field.element.setAttribute('aria-invalid', 'true');
+    field.element.title = message;
+  }
+
+  /**
+   * 就地修改“文本”组件：多行编辑框盖在原来的字上，内容、字号、行距、对齐都按组件现在的参数
+   * （引擎已经把缩放折进了字号）。只能叠加内容的页上，原有的组件不能改，新加的可以。
+   */
+  private openComponentEdit(target: ObjectRef): void {
+    const doc = this.document;
+    const component = target.object.component;
+    if (!doc || component?.kind !== 'text') return;
+    this.closeTextEdit();
+    const state = this.store.getState();
+    if (doc.snapshot.pages[target.page]?.overlayOnly && !target.object.added) {
+      state.setStatusMessage(t.canvas.textOverlayOnly, 'warning');
+      return;
+    }
+    state.setSelection(this.documentId, [target.object.id]);
+    const { values } = component;
+    const style = textStyleOf(values);
+    const original = values.content.replace(/\r\n?/g, '\n');
+    const bbox = target.object.bbox;
+    this.startBoxEdit({
+      kind: 'component',
+      version: doc.snapshot.version,
+      target,
+      page: target.page,
+      // 框盖在原来的字上：第一行的基线在组件框顶往下“框顶到基线”那么远
+      anchor: { x: bbox.x, y: bbox.y + engineAscentEm(original) * style.size },
+      anchorAt: 'baseline',
+      style,
+      original,
+      values,
+      field: new TextBoxField(this.container, t.canvas.editComponentText, original),
+    });
+  }
+
+  /** 登记一个多行编辑框：接上键盘和失焦的处理，量好大小、放到位置，聚焦。 */
+  private startBoxEdit(edit: BoxTextEdit): void {
+    this.textEdit = edit;
+    document.addEventListener('pointerdown', this.onTextEditOutside, true);
+    const input = edit.field.element;
+    let composing = false;
+    input.addEventListener('compositionstart', () => (composing = true));
+    input.addEventListener('compositionend', () => (composing = false));
+    input.addEventListener('input', () => {
+      input.removeAttribute('aria-invalid');
+      input.removeAttribute('title');
+      this.layoutBox(edit);
+    });
+    input.addEventListener('keydown', (event) => {
+      // 输入法选字时的回车、Esc 是输入法的：不提交，也不放弃
+      if (composing || event.isComposing) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        this.closeTextEdit();
+      } else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+        event.preventDefault();
+        this.submitBox(edit, false);
+      }
+    });
+    input.addEventListener('blur', (event) => {
+      // 焦点去了选项栏的字号框：编辑框留着
+      const to = event.relatedTarget;
+      if (to instanceof Element && to.closest('[data-keeps-text-edit]')) return;
+      this.submitBox(edit, false);
+    });
+    this.layoutBox(edit);
+    edit.field.focus();
+  }
+
+  /** 第一行的锚点现在在屏幕上哪里（画布内的 CSS 像素）。 */
+  private boxAnchorScreen(edit: BoxTextEdit): Point {
+    const origin = this.layout.pageRect(edit.page);
+    return docToScreen(this.view, { x: origin.x + edit.anchor.x, y: origin.y + edit.anchor.y });
+  }
+
+  /**
+   * 编辑框里文字区的顶在屏幕上哪里（y）。新建文字：第一行的竖直中线在锚点上；改组件：第一行的基线在锚点上。
+   * 对齐到设备像素：浏览器画出来的基线落在整数像素上，按对齐了的位置算，建出来的文字才不会差半个像素。
+   */
+  private boxContentTop(edit: BoxTextEdit): number {
+    const y = this.boxAnchorScreen(edit).y;
+    const { size, lineHeight } = edit.style;
+    const linePx = size * cssPxPerPt(this.view.zoom) * lineHeight;
+    const raw = edit.anchorAt === 'middle' ? y - linePx / 2 : y - edit.field.baselineOffset;
+    return Math.round(raw * this.dpr) / this.dpr;
+  }
+
+  /** 按现在的缩放、滚动、样式和内容，摆好多行编辑框：字体、字号、大小、位置。 */
+  private layoutBox(edit: BoxTextEdit): void {
+    if (edit.page >= this.layout.pageCount) return;
+    const scale = cssPxPerPt(this.view.zoom);
+    const { font, bold, italic, size, color, align, lineHeight } = edit.style;
+    const fontPx = size * scale;
+    edit.field.setFormat({
+      fontPx,
+      linePx: fontPx * lineHeight,
+      align,
+      family: font,
+      bold,
+      italic,
+      color,
+    });
+    const left = this.boxAnchorScreen(edit).x + this.rulerOffset - TEXT_BOX_INSET;
+    const top = this.boxContentTop(edit);
+    edit.field.fit(Math.max(64, this.containerSize.width - left), this.boxCover(edit, top, scale));
+    edit.field.moveTo(left, top + this.rulerOffset - TEXT_BOX_BORDER);
+  }
+
+  /**
+   * 改已有的“文本”组件时，框至少要盖住原来的外框：原来的字在编辑期间还画在下面，内容删短以后框缩得比它小，
+   * 就会看见两层字。`contentTop` 是文字区顶（画布内的 CSS 像素）。新建文字下面没有东西，不用盖。
+   */
+  private boxCover(
+    edit: BoxTextEdit,
+    contentTop: number,
+    scale: number,
+  ): { width: number; height: number } | undefined {
+    const bbox = edit.kind === 'component' ? edit.target?.object.bbox : undefined;
+    if (!bbox) return undefined;
+    const origin = this.layout.pageRect(edit.page);
+    const bottom = docToScreen(this.view, { x: 0, y: origin.y + bbox.y + bbox.height }).y;
+    return { width: bbox.width * scale, height: Math.max(0, bottom - contentTop) };
+  }
+
+  /**
+   * 新建文字的“文本”组件放在哪里：框的左上角（页面坐标，pt）。组件的第一行基线要落在编辑框里第一行基线那里
+   * （文字区顶往下 `baselineOffset`），框顶在基线之上 `engineAscentEm` 个字号；左边缘就是锚点的 x。
+   */
+  private boxPlacement(edit: BoxTextEdit, content: string): Point {
+    const baselineScreen = this.boxContentTop(edit) + edit.field.baselineOffset;
+    const baseline = screenToDoc(this.view, { x: 0, y: baselineScreen }).y;
+    const origin = this.layout.pageRect(edit.page);
+    return {
+      x: edit.anchor.x,
+      y: baseline - origin.y - engineAscentEm(content) * edit.style.size,
+    };
+  }
+
+  /**
+   * 提交多行编辑框里写的字。`leaving` 为真是不得不关了（换工具、换文档、打印……）：写得不对的丢掉，在状态栏说
+   * 一声；否则写得不对的框标红留着，让用户接着改。返回框关了没有。
+   */
+  private submitBox(edit: BoxTextEdit, leaving: boolean): boolean {
+    if (this.textEdit !== edit) return true;
+    const state = this.store.getState();
+    const value = edit.field.value;
+    if (edit.kind === 'new') {
+      // 没写什么（空的、只有空白）就什么也不建，也不报错
+      const content = value.trimEnd();
+      if (content.trim() === '') {
+        this.closeTextEdit();
+        return true;
+      }
+      const values = newTextValues(content, edit.style);
+      const problem = checkComponent('text', { ...componentDefaults('text'), ...values });
+      if (problem) return this.rejectBox(edit, problem.message, leaving);
+      const at = this.boxPlacement(edit, content);
+      this.closeTextEdit();
+      if (this.editor) {
+        // 引擎不收（选的字体不能用）：框再打开、标红，字不丢
+        this.editor.placeComponent(edit.page, 'text', at, values, {
+          failed: (message) => this.reopenNewText(edit, content, message),
+        });
+      } else {
+        state.placeComponent(this.documentId, edit.page, 'text', at, values);
+      }
+      this.invalidate();
+      return true;
+    }
+    // 改“文本”组件：没改就不发命令；清空了、写得不对的不收
+    if (value === edit.original) {
+      this.closeTextEdit();
+      return true;
+    }
+    const problem = checkComponent('text', {
+      ...(edit.values ?? componentDefaults('text')),
+      content: value,
+    });
+    if (problem) return this.rejectBox(edit, problem.message, leaving);
+    const id = edit.target?.object.id;
+    this.closeTextEdit();
+    if (id === undefined) return true;
+    if (this.editor) this.editor.updateComponent(id, { content: value });
+    else state.updateComponent(this.documentId, id, { content: value });
+    return true;
+  }
+
+  /** 多行编辑框里的内容不能收：状态栏、框的提示里说原因；不是非关不可的话，框标红留着。返回框关了没有。 */
+  private rejectBox(edit: BoxTextEdit, message: string, leaving: boolean): boolean {
+    this.store.getState().setStatusMessage(message, 'warning');
+    if (leaving) {
+      this.closeTextEdit();
+      return true;
+    }
+    edit.field.element.setAttribute('aria-invalid', 'true');
+    edit.field.element.title = message;
+    return false;
   }
 
   /** 从组件面板拖过来的才接，别的（文件、文字）不接。 */
@@ -1616,6 +2003,14 @@ export class CanvasController {
           // 模拟文档没有可见区域可改
           if (this.editor?.cropPage) this.editor.cropPage(effect.page, effect.rect);
           else state.setStatusMessage(t.status.cropUnavailable);
+          break;
+        case 'editText': {
+          const target = this.objectById(effect.id);
+          if (target) this.beginTextEdit(target);
+          break;
+        }
+        case 'newText':
+          this.openNewText(effect.page, effect.at);
           break;
         case 'setView':
           this.setView(effect.view);

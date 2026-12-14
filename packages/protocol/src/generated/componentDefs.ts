@@ -75,7 +75,7 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
   {
     "kind": "text",
     "name": "文本",
-    "note": "按 Enter 换行。全是英文的行用标准字体 Helvetica（不嵌入）；有中文的行共用一份系统字体，只嵌用到的字",
+    "note": "按 Enter 换行。字体不选（自动）时，全是英文的行用标准字体 Helvetica（不嵌入），有中文的行共用一份系统字体，只嵌用到的字；选了字体就整段用它，里面没有的字换一款字体写，并提示换了哪些字",
     "params": [
       {
         "key": "content",
@@ -94,6 +94,34 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
         "unit": "pt",
         "min": 4.0,
         "max": 200.0
+      },
+      {
+        "key": "extra.font",
+        "label": "字体",
+        "type": "string",
+        "default": "",
+        "maxChars": 100,
+        "help": "系统里字体的名字，如 Arial、宋体；不填用自动字体"
+      },
+      {
+        "key": "extra.bold",
+        "label": "粗体",
+        "type": "bool",
+        "default": false,
+        "help": "选了字体而它没有粗体时生成不了，不做假粗体"
+      },
+      {
+        "key": "extra.italic",
+        "label": "斜体",
+        "type": "bool",
+        "default": false,
+        "help": "选了字体而它没有斜体时生成不了，不做假斜体"
+      },
+      {
+        "key": "color",
+        "label": "颜色",
+        "type": "color",
+        "default": "#000000"
       },
       {
         "key": "extra.align",

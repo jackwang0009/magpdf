@@ -7,14 +7,16 @@
 //! 照抄的只有矩阵、字号、填充色、描边色、渲染模式。字间距、词间距、水平缩放这些文字状态 PDFium 的
 //! 公开接口读不到，剪切路径和标记内容也不跟过来（原型的限制）。
 
+use std::sync::Arc;
+
 use pdfium_sys::{Document, Page, PageObject};
 
 use crate::edit::{
-    EditTier, SkipOrErr, TierSkipped, build_with_face, copy_text_style, covering_match,
+    EditTier, SkipOrErr, TierSkipped, build_with_face_sized, copy_text_style, covering_match,
     embedded_full_face, font_map_from_page_font, same_name_font,
 };
 use crate::error::{EditError, Result};
-use crate::fontfile::coverage;
+use crate::fontfile::{FontFace, coverage};
 use crate::fontmap::{self, FontMap};
 use crate::fontmatch::{FLAG_ITALIC, Family, FontLibrary};
 use crate::glyph::PageText;
@@ -27,7 +29,7 @@ pub struct ObjectText {
     pub text: String,
     /// 字体名（去掉子集前缀）
     pub font: String,
-    /// `Tf` 字号（pt）
+    /// 页面上看到的字号（pt）：`Tf` 字号乘上文字矩阵的竖向缩放（[`visible_size`]），矩阵没缩放时就是 `Tf`。
     pub size: f32,
     /// 不能改的原因；能改时为 `None`。
     pub blocked: Option<String>,
@@ -94,13 +96,38 @@ fn inspect(page: &Page<'_>, object: &PageObject<'_>) -> Result<Inspected> {
     })
 }
 
+/// 文字在页面上竖着放大了几倍：文字矩阵里“文字空间的竖直方向”对应的长度（行列式除以横向的长度，
+/// 斜体那样的错切不算在内）。字号 Tf 乘它才是页面上看到的字号：有的生成器把字号写成 `1 Tf`，放大靠矩阵。
+/// 读不到矩阵、矩阵退化时按 1。
+pub fn vertical_scale(object: &PageObject<'_>) -> f32 {
+    let Some(m) = object.matrix() else {
+        return 1.0;
+    };
+    let across = m.a.hypot(m.b);
+    let scale = if across > f32::EPSILON {
+        (m.a * m.d - m.b * m.c).abs() / across
+    } else {
+        m.c.hypot(m.d)
+    };
+    if scale.is_finite() && scale > f32::EPSILON {
+        scale
+    } else {
+        1.0
+    }
+}
+
+/// 页面上看到的字号（pt）：Tf 字号乘上矩阵的竖向缩放（[`vertical_scale`]）。矩阵没缩放时就是 Tf。
+pub fn visible_size(object: &PageObject<'_>) -> f32 {
+    object.font_size().unwrap_or(0.0) * vertical_scale(object)
+}
+
 /// 读一个文字对象现在的文字和能不能改。
 pub fn object_text(page: &Page<'_>, object: &PageObject<'_>) -> Result<ObjectText> {
     let inspected = inspect(page, object)?;
     Ok(ObjectText {
         text: inspected.text,
         font: inspected.font_name,
-        size: object.font_size().unwrap_or(0.0),
+        size: visible_size(object),
         blocked: inspected.blocked.map(|e| match e {
             EditError::Type3Font => {
                 "这段文字用的是 Type3 字体，原型改不了（方案 5.5 放到 P4）".to_owned()
@@ -121,6 +148,91 @@ pub fn retext_object(
     new_text: &str,
 ) -> Result<Retext> {
     let inspected = inspect(page, object)?;
+    retext_with(doc, page, object, inspected, new_text, None, true)
+}
+
+/// 生成一个只改了字号的新对象替换 `object`：文字、字体、基线起点、颜色、渲染模式都不变。`visible` 是页面上看到的
+/// 字号（[`visible_size`] 的口径）：新对象的 Tf 字号是它除以矩阵的竖向缩放，矩阵原样带过去，所以起点不动、
+/// 宽高比不变。只走用原来这份字体的两级（第 1、2 级），不换字体。
+///
+/// PDFium 的 `FPDFTextObj_SetFontSize` 只改字号、不重新算每个字的位置，页面上的字会挤在原来的位置，
+/// 所以要新建对象。
+pub fn resize_object(
+    doc: &Document<'_>,
+    page: &Page<'_>,
+    object: &PageObject<'_>,
+    visible: f32,
+) -> Result<Retext> {
+    let inspected = inspect(page, object)?;
+    let text = inspected.text.clone();
+    let size = visible / vertical_scale(object);
+    retext_with(doc, page, object, inspected, &text, Some(size), false)
+}
+
+/// 生成一个换了字体（`face`）的新对象替换 `object`，文字内容不变，只嵌入用到的字的子集；`visible` 有值时
+/// 同时改字号（口径同 [`resize_object`]）。矩阵（基线起点）、颜色、渲染模式照抄。字体里没有这段文字里的
+/// 某些字时报 [`EditError::MissingGlyphs`]，不换成别的字体。
+pub fn restyle_object(
+    doc: &Document<'_>,
+    page: &Page<'_>,
+    object: &PageObject<'_>,
+    face: &Arc<FontFace>,
+    visible: Option<f32>,
+) -> Result<Retext> {
+    use crate::compose::{ComposeError, compose_runs, plan_single_font};
+
+    let inspected = inspect(page, object)?;
+    if let Some(blocked) = inspected.blocked {
+        return Err(blocked);
+    }
+    let size = match visible {
+        Some(visible) => visible / vertical_scale(object),
+        None => object.font_size().unwrap_or(12.0),
+    };
+    let to_edit_error = |error: ComposeError| match error {
+        ComposeError::NoFont { missing } => EditError::MissingGlyphs(missing),
+        ComposeError::Failed(reason) => EditError::Subset(reason),
+    };
+    let plan = plan_single_font(
+        Arc::clone(face),
+        face.postscript_name().to_owned(),
+        std::slice::from_ref(&inspected.text),
+    )
+    .map_err(to_edit_error)?;
+    let composed = compose_runs(doc, &plan).map_err(to_edit_error)?;
+    let (Some(Some(font)), Some(run)) = (
+        composed.fonts.first(),
+        composed.lines.first().and_then(|runs| runs.first()),
+    ) else {
+        return Err(EditError::NotEditable);
+    };
+    let matrix = object.matrix().ok_or(EditError::NoTextPage)?;
+    let new = PageObject::new_text(page, font, size, matrix)?;
+    // 复合字体走 Identity-H：字符码是子集里的新 GID，不能用 SetText
+    if !new.set_charcodes(&run.charcodes) {
+        page.destroy_object(new);
+        return Err(EditError::Subset("写不进字符码".to_owned()));
+    }
+    copy_text_style(object, &new);
+    Ok(Retext {
+        object: new,
+        tier: EditTier::Tier3,
+        font_replaced: true,
+        font: face.postscript_name().to_owned(),
+        skipped: Vec::new(),
+    })
+}
+
+/// 三级回退的主体。`size` 有值时新对象用这个 Tf 字号（不然照旧）；`substitute` 为假时不走第 3 级（不换字体）。
+fn retext_with(
+    doc: &Document<'_>,
+    page: &Page<'_>,
+    object: &PageObject<'_>,
+    inspected: Inspected,
+    new_text: &str,
+    size: Option<f32>,
+    substitute: bool,
+) -> Result<Retext> {
     if let Some(blocked) = inspected.blocked {
         return Err(blocked);
     }
@@ -128,7 +240,7 @@ pub fn retext_object(
     let mut skipped = Vec::new();
 
     // 第 1 级：原字体里有这些字，用同一份字体新建
-    match tier1(page, object, &font, &inspected.text, new_text) {
+    match tier1(page, object, &font, &inspected.text, new_text, size) {
         Ok(new) => {
             return Ok(Retext {
                 object: new,
@@ -150,7 +262,7 @@ pub fn retext_object(
             .filter(|face| coverage(face, new_text).missing.is_empty())
     });
     match same {
-        Some(face) => match build_with_face(doc, page, object, &face, new_text) {
+        Some(face) => match build_with_face_sized(doc, page, object, &face, new_text, size) {
             Ok(new) => {
                 return Ok(Retext {
                     object: new,
@@ -168,28 +280,30 @@ pub fn retext_object(
         }),
     }
 
-    // 第 3 级：按族、字重、斜体换一份覆盖这些字的字体
-    let family = Family::from_name(&inspected.font_name);
-    match covering_match(lib, family, inspected.weight, inspected.italic, new_text) {
-        Some(candidate) => {
-            let face = lib.face(candidate)?;
-            match build_with_face(doc, page, object, &face, new_text) {
-                Ok(new) => {
-                    return Ok(Retext {
-                        object: new,
-                        tier: EditTier::Tier3,
-                        font_replaced: true,
-                        font: face.postscript_name().to_owned(),
-                        skipped,
-                    });
+    // 第 3 级：按族、字重、斜体换一份覆盖这些字的字体（只改字号时不换字体）
+    if substitute {
+        let family = Family::from_name(&inspected.font_name);
+        match covering_match(lib, family, inspected.weight, inspected.italic, new_text) {
+            Some(candidate) => {
+                let face = lib.face(candidate)?;
+                match build_with_face_sized(doc, page, object, &face, new_text, size) {
+                    Ok(new) => {
+                        return Ok(Retext {
+                            object: new,
+                            tier: EditTier::Tier3,
+                            font_replaced: true,
+                            font: face.postscript_name().to_owned(),
+                            skipped,
+                        });
+                    }
+                    Err(SkipOrErr::Skip(s)) => skipped.push(s),
+                    Err(SkipOrErr::Err(e)) => return Err(e),
                 }
-                Err(SkipOrErr::Skip(s)) => skipped.push(s),
-                Err(SkipOrErr::Err(e)) => return Err(e),
             }
+            None => skipped.push(TierSkipped::NoFamilyMatch {
+                family: format!("{family:?}"),
+            }),
         }
-        None => skipped.push(TierSkipped::NoFamilyMatch {
-            family: format!("{family:?}"),
-        }),
     }
     let detail = skipped
         .iter()
@@ -208,6 +322,7 @@ fn standard_font_object(
     old: &PageObject<'_>,
     font: &pdfium_sys::Font<'_>,
     new_text: &str,
+    size: Option<f32>,
 ) -> std::result::Result<Option<PageObject<'static>>, SkipOrErr> {
     const STANDARD: [&str; 6] = [
         "helvetica",
@@ -233,7 +348,7 @@ fn standard_font_object(
             reason: "读不到文字矩阵".into(),
         })
     })?;
-    let size = old.font_size().unwrap_or(12.0);
+    let size = size.unwrap_or_else(|| old.font_size().unwrap_or(12.0));
     let new = PageObject::new_text_with_font(page, font, size, matrix).map_err(EditError::from)?;
     if new.set_text(new_text).is_err() {
         page.destroy_object(new);
@@ -250,8 +365,9 @@ fn tier1(
     font: &pdfium_sys::Font<'_>,
     sample: &str,
     new_text: &str,
+    size: Option<f32>,
 ) -> std::result::Result<PageObject<'static>, SkipOrErr> {
-    if let Some(new) = standard_font_object(page, old, font, new_text)? {
+    if let Some(new) = standard_font_object(page, old, font, new_text, size)? {
         return Ok(new);
     }
     let needed: String = sample.chars().chain(new_text.chars()).collect();
@@ -272,7 +388,7 @@ fn tier1(
             reason: "读不到文字矩阵".into(),
         })
     })?;
-    let size = old.font_size().unwrap_or(12.0);
+    let size = size.unwrap_or_else(|| old.font_size().unwrap_or(12.0));
     let new = PageObject::new_text_with_font(page, font, size, matrix).map_err(EditError::from)?;
     // 同 edit 的第 1 级：嵌入字体先试 SetText（按原字体的 ToUnicode 反查），不行再写字符码
     let wrote = if font.is_embedded() == Some(true) {

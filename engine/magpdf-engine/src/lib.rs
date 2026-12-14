@@ -11,6 +11,7 @@ pub mod component;
 mod date_component;
 mod deleted_refs;
 pub mod edit;
+pub mod fonts;
 mod freight_component;
 pub mod image_component;
 pub mod ocr_layer;
@@ -21,6 +22,8 @@ mod serial_component;
 pub mod split;
 mod text_block;
 mod text_component;
+#[cfg(test)]
+mod text_font_tests;
 mod text_stamp;
 
 /// 同一进程只能有一个 PDFium `Library`。所有用到它的测试都先拿这把锁。

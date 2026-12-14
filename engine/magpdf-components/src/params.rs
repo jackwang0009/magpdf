@@ -389,12 +389,13 @@ const HAS_LABEL: Option<Condition> = Some(Condition {
     ..ALWAYS
 });
 
-/// 文本：可以手动换行（P2），每行按 `extra.align` 对齐，行距是字号的 `extra.lineHeight` 倍。
+/// 文本：可以手动换行（P2），每行按 `extra.align` 对齐，行距是字号的 `extra.lineHeight` 倍；
+/// 可以选字体（`extra.font`，空的是自动）、粗体、斜体和颜色。
 pub const TEXT: ComponentDef = ComponentDef {
     kind: "text",
     name: "文本",
     note: Some(
-        "按 Enter 换行。全是英文的行用标准字体 Helvetica（不嵌入）；有中文的行共用一份系统字体，只嵌用到的字",
+        "按 Enter 换行。字体不选（自动）时，全是英文的行用标准字体 Helvetica（不嵌入），有中文的行共用一份系统字体，只嵌用到的字；选了字体就整段用它，里面没有的字换一款字体写，并提示换了哪些字",
     ),
     params: &[
         ParamDef {
@@ -411,6 +412,31 @@ pub const TEXT: ComponentDef = ComponentDef {
             default: Some(DefaultValue::Number(12.0)),
             ..FONT_SIZE
         },
+        ParamDef {
+            key: "extra.font",
+            label: "字体",
+            default: Some(DefaultValue::Text("")),
+            max_chars: Some(100),
+            help: Some("系统里字体的名字，如 Arial、宋体；不填用自动字体"),
+            ..BASE
+        },
+        ParamDef {
+            key: "extra.bold",
+            label: "粗体",
+            kind: ParamType::Bool,
+            default: Some(DefaultValue::Bool(false)),
+            help: Some("选了字体而它没有粗体时生成不了，不做假粗体"),
+            ..BASE
+        },
+        ParamDef {
+            key: "extra.italic",
+            label: "斜体",
+            kind: ParamType::Bool,
+            default: Some(DefaultValue::Bool(false)),
+            help: Some("选了字体而它没有斜体时生成不了，不做假斜体"),
+            ..BASE
+        },
+        BLACK,
         ParamDef {
             key: "extra.align",
             label: "对齐",

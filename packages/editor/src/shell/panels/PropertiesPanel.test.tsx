@@ -3,7 +3,7 @@ import { COMPONENT_DEFS } from '@magpdf/protocol';
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   DocumentEditor,
   PageTransform,
@@ -13,6 +13,7 @@ import type {
 import { paramVisible, readParam } from '../../document/componentParams';
 import { PLACEABLE_COMPONENTS } from '../../document/components';
 import type { PageObject } from '../../document/types';
+import { FAKE_FONTS } from '../../engine/fakeEngine';
 import { mmToPt } from '../../geometry';
 import { format, t } from '../../i18n';
 import { editorStore } from '../../store/editorStore';
@@ -566,10 +567,12 @@ describe('属性面板：组件参数', () => {
     act(() =>
       lineHeight.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })),
     );
+    // 文本组件的参数定义里还有字体、粗体、斜体、颜色：提交时每一项都带上（没改的是默认值）
     expect(placed().component?.values).toEqual({
       content: 'SHIPPER:\nMAGPDF CO., LTD.',
       size: 12,
-      extra: { align: 'center', lineHeight: 1.5 },
+      color: '#000000',
+      extra: { font: '', bold: false, italic: false, align: 'center', lineHeight: 1.5 },
     });
     // 模拟文档按两行排：行距 1.5 × 12 pt
     expect(placed().appearance).toMatchObject({
@@ -579,6 +582,70 @@ describe('属性面板：组件参数', () => {
       lineHeight: 18,
     });
     expect(placed().bbox.height).toBeCloseTo(36, 6);
+  });
+
+  describe('文本的字体参数', () => {
+    const fontButton = (view: HTMLElement) =>
+      view.querySelector<HTMLButtonElement>('button#mg-comp-extra-font');
+    const pick = (view: HTMLElement, name: string) => {
+      act(() => fontButton(view)!.click());
+      const entry = [...document.body.querySelectorAll<HTMLElement>('[role="option"]')].find(
+        (option) => option.textContent === name,
+      );
+      act(() => entry!.click());
+    };
+    const placeText = (extra: Record<string, string | boolean>) =>
+      act(() =>
+        editorStore
+          .getState()
+          .placeComponent('props-doc', 0, 'text', { x: 30, y: 40 }, { content: 'Hello', extra }),
+      );
+
+    it('字体是字体下拉，不是文字框；选一款马上生效，选“自动”是空字符串', () => {
+      placeText({ font: 'Arial' });
+      const view = render();
+      expect(fontButton(view)).not.toBeNull();
+      expect(view.querySelector('input#mg-comp-extra-font')).toBeNull();
+      expect(fontButton(view)!.textContent).toContain('Arial');
+      expect(view.querySelector('label[for="mg-comp-extra-font"]')?.textContent).toBe(
+        t.fontPicker.label,
+      );
+
+      pick(view, 'Times New Roman');
+      expect(placed().component?.values.extra).toMatchObject({ font: 'Times New Roman' });
+      expect(fontButton(view)!.textContent).toContain('Times New Roman');
+      pick(view, t.fontPicker.auto);
+      expect(placed().component?.values.extra).toMatchObject({ font: '' });
+      expect(fontButton(view)!.textContent).toContain(t.fontPicker.auto);
+    });
+
+    it('换到没有粗体、斜体的字体：粗体、斜体一起关掉，同一次生效', () => {
+      placeText({ font: 'Arial', bold: true, italic: true });
+      const view = render();
+      pick(view, '宋体');
+      expect(placed().component?.values.extra).toMatchObject({
+        font: '宋体',
+        bold: false,
+        italic: false,
+      });
+      expect(view.querySelector<HTMLInputElement>('#mg-comp-extra-bold')?.checked).toBe(false);
+      expect(view.querySelector<HTMLInputElement>('#mg-comp-extra-italic')?.checked).toBe(false);
+    });
+
+    it('只有选中文本组件时才去要系统字体；选条码不要', async () => {
+      const { host } = withEditor(null);
+      const listFonts = vi.fn(() => Promise.resolve(FAKE_FONTS));
+      Object.assign(host.documentEditor('props-doc')!, { listFonts });
+      act(() => editorStore.getState().placeComponent('props-doc', 0, 'code128', { x: 0, y: 0 }));
+      await renderWith(host);
+      expect(listFonts).not.toHaveBeenCalled();
+
+      act(() => root?.unmount());
+      container?.remove();
+      placeText({});
+      await renderWith(host);
+      expect(listFonts).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('选中条码时优先显示内容和条高，校验通过后可回车提交', () => {
@@ -679,6 +746,31 @@ describe('属性面板：改原有文字', () => {
     // 回车之后离开输入框不再发一遍
     act(() => textInput(view).dispatchEvent(new FocusEvent('focusout', { bubbles: true })));
     expect(calls).toHaveLength(1);
+  });
+
+  it('输入法选字时的回车、Esc 是输入法的：不提交也不放弃；选完字再按回车才提交', async () => {
+    addText();
+    const { host, calls } = withEditor({
+      content: 'BL NO. 0042',
+      font: 'Helvetica',
+      size: 10,
+      editable: true,
+    });
+    const view = await renderWith(host);
+    const press = (key: string, isComposing: boolean) =>
+      act(() =>
+        textInput(view).dispatchEvent(
+          new KeyboardEvent('keydown', { key, isComposing, bubbles: true }),
+        ),
+      );
+
+    type(textInput(view), '提单号');
+    press('Enter', true);
+    expect(calls).toEqual([]);
+    press('Escape', true);
+    expect(textInput(view).value).toBe('提单号');
+    press('Enter', false);
+    expect(calls).toEqual([['t1', '提单号']]);
   });
 
   it('不能改的文字：输入框禁用，显示原因；不是文字（引擎说的）就不显示这一节', async () => {

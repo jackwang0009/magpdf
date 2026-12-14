@@ -114,7 +114,8 @@ function drawObject(
     }
     case 'text': {
       ctx.fillStyle = a.color;
-      ctx.font = `${a.bold ? 'bold ' : ''}${a.fontSize}px ${PAGE_FONT}`;
+      const family = a.font ? `${JSON.stringify(a.font)}, ${PAGE_FONT}` : PAGE_FONT;
+      ctx.font = `${a.italic ? 'italic ' : ''}${a.bold ? 'bold ' : ''}${a.fontSize}px ${family}`;
       ctx.textBaseline = 'top';
       const lineHeight = a.lineHeight ?? a.fontSize * 1.2;
       const lines = a.text.split('\n');

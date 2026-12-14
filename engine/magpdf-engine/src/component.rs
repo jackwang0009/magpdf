@@ -18,7 +18,8 @@
 //! - 文本可以用换行符手动换行，每行一个文字对象，按 `extra.align` 对齐（[`crate::text_component`]）。
 //!   全是英文字母、数字和常见符号的行用标准字体 Helvetica，不嵌入；有别的字（中文）的行挑一份覆盖这些行的
 //!   系统字体（先找黑体），共用一份只含用到的字的子集（[`magpdf_text::compose`]），找不到就报参数不合法。
-//!   P2 以前的文本是一个文字对象，改参数时换成 Form，字形留在原来的位置。
+//!   选了字体（`extra.font`）的文本整段用这款字体，它没有的字换一款字体写，换了哪些字记在标记内容里
+//!   （[`Substitution`]）。P2 以前的文本是一个文字对象，改参数时换成 Form，字形留在原来的位置。
 //! - Code 128 是自己编的（全是数字且位数为偶数时用 C 码集，否则用 B 码集），QR 码用 qrcodegen，没有改用 Zint；
 //!   和 ZXing 的识别对过（`tests/prototypes/components/`）。
 //! - 改参数时保留放置的位置（[`Placement`]）。日期和画成 Form 的组件同时保留旋转和缩放。
@@ -220,6 +221,34 @@ impl ComponentKind {
     }
 }
 
+/// 文本组件里选的字体缺字、换了别的字体的那些字（方案 5.2“不静默替换”）。生成时算好，写进组件的标记内容
+/// （`substFont`、`substChars`），所以存盘再打开还在，列对象时直接读，不用重新排一遍。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Substitution {
+    /// 换上去的字体的族名（`font.system` 里的 `family` 那样）；用了不止一款时是第一款。
+    pub font: String,
+    /// 被换的字，不重复，按出现的先后，最多 [`Substitution::MAX_CHARS`] 个。
+    pub chars: String,
+}
+
+impl Substitution {
+    pub const MAX_CHARS: usize = 20;
+
+    /// 从文本组件排字的结果里取：没有字换字体时是 `None`。
+    pub(crate) fn of(plan: &magpdf_text::compose::RunPlan) -> Option<Self> {
+        let font = plan.fonts.get(plan.first_substitute?)?.family.clone();
+        let chars: String = plan.substituted.iter().take(Self::MAX_CHARS).collect();
+        (!chars.is_empty()).then_some(Self { font, chars })
+    }
+
+    /// 读回组件的标记内容里记的；没有记（没换过字体、旧文件）时是 `None`。
+    pub fn read(object: &PageObject<'_>) -> Option<Self> {
+        let font = object.mark_string(MARK, "substFont")?;
+        let chars = object.mark_string(MARK, "substChars")?;
+        (!font.is_empty() && !chars.is_empty()).then_some(Self { font, chars })
+    }
+}
+
 /// 一个组件的参数。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComponentSpec {
@@ -351,10 +380,14 @@ impl ComponentSpec {
             })
     }
 
-    /// 能不能画出来：参数通过检查（[`Self::validate`]），QR 码在这个纠错等级下装得下。用不着页面，批量生成前
-    /// 逐张检查用；内容里的占位符要先换好。字体找不找得到要生成时才知道。
+    /// 能不能画出来：参数通过检查（[`Self::validate`]），QR 码在这个纠错等级下装得下，文本选的字体找得到、有要的
+    /// 粗体斜体、许可允许嵌入。用不着页面，批量生成前逐张检查用；内容里的占位符要先换好。字里有没有缺的字
+    /// 要生成时才知道。
     pub fn check_drawable(&self) -> Result<(), ComponentProblem> {
         self.validate()?;
+        if self.kind == ComponentKind::Text {
+            text_component::check_font(self)?;
+        }
         if self.kind == ComponentKind::Qr {
             let level = self.qr_correction()?;
             let content = template::fill(&self.content, &Vars::default()).unwrap_or_default();
@@ -507,11 +540,13 @@ impl ComponentSpec {
     ) -> Result<DetachedObject, BuildError> {
         let content = self.drawn_content(page, vars)?;
         let mut form_height = None;
+        let mut substituted = None;
         let object = match self.kind {
             ComponentKind::Text => {
-                let (form, height) = text_component::build(page, self, &content, left, top)?;
-                form_height = Some(height.to_string());
-                form
+                let built = text_component::build(page, self, &content, left, top)?;
+                form_height = Some(built.height.to_string());
+                substituted = built.substituted;
+                built.form
             }
             ComponentKind::Date => {
                 let date = self.formatted_date().map_err(BuildError::Parameter)?;
@@ -607,7 +642,14 @@ impl ComponentSpec {
         if let Some(format) = self.resolved_date_format() {
             params.push(("dateFormat", format));
         }
-        if let Some(color) = self.resolved_color() {
+        // 文本的颜色只在用户给过的时候记：没给的文本组件（旧文件里的、没动过颜色的）读回来还是“没给”，
+        // 显示时按默认的黑色
+        let marked_color = if self.kind == ComponentKind::Text {
+            self.color.as_deref()
+        } else {
+            self.resolved_color()
+        };
+        if let Some(color) = marked_color {
             params.push(("color", color));
         }
         if let Some(border) = self.stamp_border() {
@@ -615,6 +657,10 @@ impl ComponentSpec {
         }
         if let Some(height) = form_height.as_deref() {
             params.push(("formHeight", height));
+        }
+        if let Some(substituted) = substituted.as_ref() {
+            params.push(("substFont", substituted.font.as_str()));
+            params.push(("substChars", substituted.chars.as_str()));
         }
         let checkbox = self.resolved_checkbox().map(|options| {
             [

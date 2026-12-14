@@ -526,6 +526,10 @@ export function EditorShell({
           showRecognitionPanel();
           store.getState().requestOcrFind();
           return true;
+        case 'text.character':
+        case 'text.paragraph':
+          showTextPanel(command === 'text.character' ? 'character' : 'paragraph');
+          return true;
         case 'file.close':
           closeActiveDocument();
           return true;
@@ -539,7 +543,11 @@ export function EditorShell({
         case 'file.saveAs': {
           // 模拟文档存不了；按键照样算处理过，免得落到 WebView2 自己的“保存网页”上
           const id = store.getState().activeDocumentId;
-          if (id && host?.saveDocument) void host.saveDocument(id, command === 'file.saveAs');
+          if (id && host?.saveDocument) {
+            // 正在编辑的文字先提交：提交和保存排在同一个队列里，存下来的文件里有这些字
+            canvasRegistry.get(id)?.commitTextEdit();
+            void host.saveDocument(id, command === 'file.saveAs');
+          }
           return true;
         }
         default:
@@ -630,6 +638,15 @@ export function EditorShell({
       }
     };
 
+    /** 菜单“文字 > 字符… / 段落…”：打开面板并切过去；已经开着只是切过去。图标条里不再列它。 */
+    const showTextPanel = (id: 'character' | 'paragraph') => {
+      openPanel(id);
+      const collapsed = store.getState().collapsedPanels;
+      if (collapsed.includes(id)) {
+        store.getState().setCollapsedPanels(collapsed.filter((panel) => panel !== id));
+      }
+    };
+
     const openPanel = (id: PanelId) => {
       const api = apiRef.current;
       if (!api || api.getPanel(id)) {
@@ -677,10 +694,22 @@ export function EditorShell({
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (isTextInputTarget(event.target)) {
-        // 输入框里别的快捷键都留给输入框，只有 Ctrl+P 要管：不拦的话 WebView 会弹出自带的“打印网页”。
-        // 和在画布上按一样打开打印对话框（正在编辑的文字先提交）
-        if (defaultShortcutMap.resolve(event) === 'file.print') {
+        // 输入框里别的快捷键都留给输入框，只有打印和保存要管。
+        // Ctrl+P：不拦的话 WebView 会弹出自带的“打印网页”，和在画布上按一样打开打印对话框（正在编辑的文字先提交）
+        const inField = defaultShortcutMap.resolve(event);
+        if (inField === 'file.print') {
           commands.run('file.print');
+          event.preventDefault();
+        } else if (
+          (inField === 'file.save' || inField === 'file.saveAs') &&
+          !event.isComposing &&
+          event.target instanceof HTMLElement &&
+          !event.target.closest('[role="dialog"], dialog')
+        ) {
+          // Ctrl+S：写了一半的也要存进去。画布上的编辑框由保存命令先提交；面板里的输入框失焦时才生效，
+          // 先让它失焦。对话框里的输入框不管（对话框开着时不存后面的文档）
+          if (!event.target.classList.contains('mg-canvas-text-edit')) event.target.blur();
+          commands.run(inField);
           event.preventDefault();
         }
         return;

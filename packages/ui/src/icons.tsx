@@ -344,6 +344,31 @@ const glyphs = {
       fill="none"
     />
   ),
+  /** 段落面板的文字对齐：几行文字靠左、居中、靠右（和上面“对象对齐”的几个图标不同） */
+  textAlignLeft: (
+    <path
+      d="M3 3.5h10M3 6.8h6.5M3 10.1h10M3 13.4h6.5"
+      stroke="currentColor"
+      strokeWidth="1.3"
+      fill="none"
+    />
+  ),
+  textAlignCenter: (
+    <path
+      d="M3 3.5h10M4.75 6.8h6.5M3 10.1h10M4.75 13.4h6.5"
+      stroke="currentColor"
+      strokeWidth="1.3"
+      fill="none"
+    />
+  ),
+  textAlignRight: (
+    <path
+      d="M3 3.5h10M6.5 6.8h6.5M3 10.1h10M6.5 13.4h6.5"
+      stroke="currentColor"
+      strokeWidth="1.3"
+      fill="none"
+    />
+  ),
   components: (
     <path
       d="M3 3h4v4H3zM9 3h4v4H9zM3 9h4v4H3zM9.5 11h3M11 9.5v3"

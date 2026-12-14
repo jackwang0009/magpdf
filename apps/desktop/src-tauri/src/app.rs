@@ -1252,6 +1252,8 @@ mod tests {
             "obj.list",
             "obj.hitTest",
             "edit.transform",
+            "edit.setTextFont",
+            "font.system",
             "history.undo",
             "fidelity.check",
             "batch.check",

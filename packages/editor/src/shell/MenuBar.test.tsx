@@ -286,3 +286,50 @@ describe('菜单栏：打印', () => {
     expect(item(view, t.menuItems.print).disabled).toBe(true);
   });
 });
+
+describe('菜单栏：文字', () => {
+  function openTextMenu(host: EditorHost | null, run: string[]): HTMLDivElement {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    const commands = {
+      run: (command: string) => {
+        run.push(command);
+        return true;
+      },
+    } as unknown as ShellCommands;
+    act(() =>
+      root!.render(
+        <ShellContext.Provider value={commands}>
+          <EditorHostContext.Provider value={host}>
+            <MenuBar workspace="freight" showRulers showFrameStats={false} />
+          </EditorHostContext.Provider>
+        </ShellContext.Provider>,
+      ),
+    );
+    const menu = [...container.querySelectorAll<HTMLButtonElement>('.mg-menu')].find(
+      (button) => button.textContent === t.menu.text,
+    )!;
+    act(() => menu.click());
+    return container;
+  }
+
+  it('字符…、段落…：引擎的文档、模拟文档、没有宿主都能点，点了交给外壳打开面板', () => {
+    const hosts = [engineHost, { ...engineHost, documentEditor: () => undefined }, null];
+    const entries = [
+      [t.menuItems.character, 'text.character'],
+      [t.menuItems.paragraph, 'text.paragraph'],
+    ] as const;
+    for (const host of hosts) {
+      for (const [label, command] of entries) {
+        const run: string[] = [];
+        const view = openTextMenu(host, run);
+        expect(item(view, label).disabled).toBe(false);
+        act(() => item(view, label).click());
+        expect(run).toEqual([command]);
+        act(() => root?.unmount());
+        container?.remove();
+      }
+    }
+  });
+});

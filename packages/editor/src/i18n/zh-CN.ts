@@ -116,6 +116,10 @@ export const zhCN = {
     zoomOut: '缩小',
     zoomHint: '按住 Alt 缩小；拖出矩形放大到该区域',
     pendingToolHint: '（P0 外壳占位：该工具的编辑交互在后续里程碑实现）',
+    /** 文字工具的字号框 */
+    textSize: '字号',
+    textSizeRange: '字号要在 {min}–{max} pt 之间',
+    textToolHint: '点文字修改，点空白处新建。Ctrl+Enter 完成，Esc 放弃。',
     search: '搜索',
   },
   panels: {
@@ -622,6 +626,66 @@ export const zhCN = {
     colorInvalid: '颜色写成 #RRGGBB，比如 #1A6FD0',
     colorNote: '修改 CMYK 或专色填充时，颜色会写为 RGB。',
   },
+  /** 字体下拉：字符面板、选项栏、属性面板里的字体框 */
+  fontPicker: {
+    label: '字体',
+    /** 文本组件才有：`extra.font` 为空 */
+    auto: '自动',
+    autoTitle: '英文用 Helvetica，中文用黑体',
+    search: '搜索字体',
+    list: '系统字体',
+    noMatch: '没有对得上的字体',
+    loading: '正在读取系统字体…',
+    unavailable: '读不到系统字体',
+    /** 不许嵌入的字体：置灰，悬停时说明 */
+    notEmbeddable: '这款字体的许可不允许嵌入，不能用',
+    /** 当前的字体不在系统字体里（PDF 里原有的字体名、卸载了的字体） */
+    notInstalled: '这款字体不在系统字体里',
+  },
+  /** 字符面板（方案 8.5）。字距引擎没有，这次不做 */
+  character: {
+    caption: {
+      component: '选中的文本组件',
+      text: '选中的原有文字',
+      newText: '新建文字的样式',
+    },
+    /** 没有可以改的东西时 */
+    hint: '选中文字或文本组件，在这里改字体、字号和颜色；或者选文字工具，先定好新文字的样式',
+    multiple: '选中一个文字对象或文本组件',
+    font: '字体',
+    style: '样式',
+    bold: '粗体',
+    italic: '斜体',
+    noBold: '这款字体没有粗体',
+    noItalic: '这款字体没有斜体',
+    /** 原有文字的字体对不上系统字体：不知道有没有粗体、斜体，不让改 */
+    styleUnknown: '这款字体不在系统字体里，不能改粗体、斜体',
+    size: '字号',
+    sizeRange: '字号要在 {min}–{max} pt 之间',
+    color: '颜色',
+    newTextNote: '点空白处新建文字时用这个样式',
+    /** 选的字体里缺字，这些字换了别的字体画 */
+    substituted: '字体已替换：「{chosen}」里没有“{chars}”，这些字用了「{font}」',
+  },
+  /** 段落面板（缩进引擎没有，这次不做） */
+  paragraph: {
+    caption: {
+      component: '选中的文本组件',
+      text: '选中的原有文字',
+      newText: '新建文字的样式',
+    },
+    hint: '选中文本组件，在这里改对齐和行距；或者选文字工具，先定好新文字的样式',
+    multiple: '选中一个文本组件',
+    align: '对齐',
+    alignLeft: '靠左',
+    alignCenter: '居中',
+    alignRight: '靠右',
+    alignNote: '多行时各行按最长的一行对齐',
+    lineHeight: '行距',
+    lineHeightRange: '行距要在 {min}–{max} 之间',
+    lineHeightUnit: '倍',
+    textObject: '原有文字的对齐和行距暂时不能改',
+  },
   layers: {
     filterPlaceholder: '筛选图层',
     noMatch: '这一页没有对得上的对象',
@@ -696,6 +760,7 @@ export const zhCN = {
     placeComponent: '置入组件',
     updateComponent: '改组件参数',
     setText: '改字',
+    setTextFont: '改字体字号',
     setFill: '改 {n} 个对象的填充色',
     /** 和“对象”菜单的叫法一样 */
     reorder: {
@@ -710,7 +775,10 @@ export const zhCN = {
     jumpTo: '回到“{label}”之后的样子',
   },
   placeholder: {
-    panel: '{name}面板在 P1 实现',
+    /** 还没排进哪个阶段的面板（导航器、信息） */
+    panel: '{name}面板还没有做',
+    /** 方案 14.2 排了阶段的面板（颜色 / 色板在 P3） */
+    panelAt: '{name}面板在 {phase} 实现',
   },
   documents: {
     none: '没有打开的文档',
@@ -749,6 +817,9 @@ export const zhCN = {
     webglUnavailable: 'WebGL2 不可用，无法显示画布',
     label: '画布',
     editText: '编辑页面文字',
+    /** 文字工具：新建文字的编辑框，和改“文本”组件的编辑框 */
+    newText: '新建文字',
+    editComponentText: '编辑文本组件的文字',
     textOverlayOnly: '这一页只能添加内容，无法修改原有文字',
     textSingleLine: '原位编辑仅支持单行文字',
   },
@@ -758,6 +829,10 @@ export const zhCN = {
     ok: '知道了',
     openFailed: '这个文件打不开：{reason}',
     editFailed: '修改没有成功：{reason}',
+    /** 调用的人自己说原因时（字符面板、新建文字）：这一页的内容还没读完、改不了 */
+    pageNotReady: '这一页还没有读完，稍等一下再试',
+    /** 要改的对象找不到、在只能叠加内容的页上不能改（原因由调用的人自己说） */
+    cannotEdit: '这个对象现在改不了',
     saved: '已保存“{name}”',
     savedWithLayers: '已保存“{name}”，{n} 页扫描页写入了识别文字层',
     saveFailed: '无法保存“{name}”：{reason}',

@@ -368,6 +368,8 @@ function TextFields({
     else editorStore.getState().setText(documentId, object.id, content);
   };
   const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    // 输入法选字时的回车、Esc 是输入法的：不提交，也不放弃
+    if (event.nativeEvent.isComposing) return;
     if (event.key === 'Enter') commit();
     if (event.key === 'Escape') {
       setContent(info.content);
@@ -448,8 +450,8 @@ function RotateField({
   );
 }
 
-/** 模拟文档的颜色：方块的填充和描边，文字、文字条的颜色。 */
-function mockStyle(object: PageObject): StyleInfo {
+/** 模拟文档的颜色：方块的填充和描边，文字、文字条的颜色。字符面板读原有文字的颜色也用它。 */
+export function mockStyle(object: PageObject): StyleInfo {
   const look = object.appearance;
   if (look?.kind === 'rect') return { fill: look.fill ?? null, stroke: look.stroke ?? null };
   if (look?.kind === 'text' || look?.kind === 'textBars') return { fill: look.color, stroke: null };

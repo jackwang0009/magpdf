@@ -27,8 +27,9 @@ import { createEditorStore } from '../store/editorStore';
 import { EngineSession } from './engineSession';
 import type { EngineSessionOptions } from './engineSession';
 import {
+  FAKE_FONTS,
   FAKE_OVERLAY_REASON,
-  FAKE_REPLACEMENT_FONT,
+  FAKE_SUBSTITUTE_FAMILY,
   FAKE_THUMBNAIL,
   FakeEngine,
 } from './fakeEngine';
@@ -716,6 +717,28 @@ describe('EngineSession：组件（P0 原型）', () => {
     expect(store.getState().documents['engine-1']!.selection).toEqual(['p0-7']);
   });
 
+  it('置入文字（文字工具新建）：内容和字号随请求发给引擎，别的参数不发；放好的组件带着这两项并选中', async () => {
+    const { engine, editor, store, objects } = await attached();
+    editor.placeComponent(0, 'text', { x: 30, y: 40 }, { content: '提单号\n第二行', size: 20 });
+    await flush();
+    expect(engine.transport.sent(METHOD.COMP_PLACE)).toEqual([
+      {
+        docId: 1,
+        baseVersion: 0,
+        pageId: 20,
+        type: 'text',
+        params: { content: '提单号\n第二行', size: 20 },
+        at: [30, 400],
+      },
+    ]);
+    const placed = objects(0).at(-1)!;
+    expect(placed.component).toMatchObject({
+      kind: 'text',
+      values: { content: '提单号\n第二行', size: 20 },
+    });
+    expect(store.getState().documents['engine-1']!.selection).toEqual([placed.id]);
+  });
+
   it('只能叠加内容的页上也能放；放上去的组件能移动、能改参数，原有的对象仍然不能动', async () => {
     const { engine, editor, object } = await attached();
     engine.page(1, 20).overlayOnly = true;
@@ -800,7 +823,7 @@ describe('EngineSession：改原有文字（方案 5.2）', () => {
     editor.setText('p0-2', '提单号 0042');
     await flush();
     expect(store.getState().statusMessage?.text).toBe(
-      format(t.properties.fontReplaced, { font: FAKE_REPLACEMENT_FONT }),
+      format(t.properties.fontReplaced, { font: '黑体' }),
     );
   });
 
@@ -827,6 +850,250 @@ describe('EngineSession：改原有文字（方案 5.2）', () => {
     editor.setText('p0-2', 'Y');
     await flush();
     expect(engine.transport.sent(METHOD.EDIT_SET_TEXT)).toHaveLength(1);
+  });
+});
+
+describe('EngineSession：字体和字号（字符面板）', () => {
+  it('系统字体：整个会话只问引擎一次，之后（哪份文档问都一样）用缓存；顺序照引擎给的，不再排', async () => {
+    const { engine, session, open } = setup();
+    open.push(engine.open('提单.pdf', fourPages()), engine.open('发票.pdf', [plainPage(30)]));
+    await session.attach();
+    await flush();
+    const editor = session.documentEditor('engine-1')!;
+    const other = session.documentEditor('engine-2')!;
+
+    const first = await editor.listFonts!();
+    expect(first.map((font) => font.family)).toEqual(FAKE_FONTS.map((font) => font.family));
+    expect(first[0]).toMatchObject({ family: '微软雅黑', cjk: true, embeddable: true });
+    expect(first.find((font) => font.family === '华文彩云')).toMatchObject({ embeddable: false });
+    expect(await other.listFonts!()).toBe(first);
+    await editor.listFonts!();
+    expect(engine.transport.sent(METHOD.FONT_SYSTEM)).toEqual([{}]);
+  });
+
+  it('问不到系统字体：拒绝，不弹框；没有缓存，下一次再问，问到了就用', async () => {
+    const { engine, editor, notices } = await attached();
+    engine.fontSystemError = { code: ERROR_CODE.E_UNSUPPORTED, message: '读不到系统字体' };
+    await expect(editor.listFonts!()).rejects.toMatchObject({ message: '读不到系统字体' });
+    await expect(editor.listFonts!()).rejects.toMatchObject({ code: ERROR_CODE.E_UNSUPPORTED });
+    expect(engine.transport.sent(METHOD.FONT_SYSTEM)).toHaveLength(2);
+
+    engine.fontSystemError = null;
+    expect((await editor.listFonts!()).length).toBe(FAKE_FONTS.length);
+    expect((await editor.listFonts!()).length).toBe(FAKE_FONTS.length);
+    expect(engine.transport.sent(METHOD.FONT_SYSTEM)).toHaveLength(3);
+    expect(notices).toEqual([]);
+  });
+
+  it('改字体：只发给了的项；引擎说改成了什么（字体名、字号）就是什么，再读一次一样；撤销回来', async () => {
+    const { engine, editor, snapshot } = await attached();
+    const done: unknown[] = [];
+    editor.setTextFont!(
+      'p0-2',
+      { font: { family: 'Arial', bold: true, italic: false } },
+      { done: (result) => done.push(result), failed: () => done.push('failed') },
+    );
+    await flush();
+    expect(engine.transport.sent(METHOD.EDIT_SET_TEXT_FONT)).toEqual([
+      { docId: 1, baseVersion: 0, id: 2, font: { family: 'Arial', bold: true, italic: false } },
+    ]);
+    expect(done).toEqual([{ font: 'Arial-Bold', size: 10 }]);
+    expect(snapshot()).toMatchObject({ version: 1, dirty: true });
+    await expect(editor.readText('p0-2')).resolves.toMatchObject({
+      font: 'Arial-Bold',
+      size: 10,
+    });
+
+    editor.undo();
+    await flush();
+    await expect(editor.readText('p0-2')).resolves.toMatchObject({ font: 'Helvetica', size: 10 });
+  });
+
+  it('改字号：只发 size；字体、字号两样一起改是一步', async () => {
+    const { engine, editor, snapshot } = await attached();
+    editor.setTextFont!('p0-2', { size: 18 });
+    await flush();
+    expect(engine.transport.sent(METHOD.EDIT_SET_TEXT_FONT)).toEqual([
+      { docId: 1, baseVersion: 0, id: 2, size: 18 },
+    ]);
+    editor.setTextFont!('p0-2', {
+      font: { family: 'Times New Roman', bold: false, italic: true },
+      size: 9.5,
+    });
+    await flush();
+    expect(engine.transport.sent(METHOD.EDIT_SET_TEXT_FONT)[1]).toEqual({
+      docId: 1,
+      baseVersion: 1,
+      id: 2,
+      font: { family: 'Times New Roman', bold: false, italic: true },
+      size: 9.5,
+    });
+    expect(snapshot().version).toBe(2);
+    await expect(editor.readText('p0-2')).resolves.toMatchObject({
+      font: 'TimesNewRoman-Italic',
+      size: 9.5,
+    });
+  });
+
+  it('引擎不收：不许嵌入（4002）、缺字用不了（4003）、文字不能编辑（4001）；有 feedback 时原因交给它，不弹框', async () => {
+    const { engine, editor, notices, snapshot } = await attached();
+    const failures: string[] = [];
+    const feedback = { failed: (message: string) => failures.push(message) };
+    const choose = (family: string, bold = false, italic = false) => ({
+      font: { family, bold, italic },
+    });
+
+    editor.setTextFont!('p0-2', choose('Segoe Script'), feedback);
+    await flush();
+    expect(failures).toEqual(['“Segoe Script”这款字体的许可不允许嵌入，换一款']);
+
+    // 假字体只有 ASCII，这段文字里有汉字（第 1 页的文字对象换成中文）
+    engine.page(1, 20).objects[1]!.text = { content: '提单号', font: 'Helvetica', size: 10 };
+    editor.setTextFont!('p0-2', choose('Arial'), feedback);
+    await flush();
+    expect(failures[1]).toContain('“Arial”里没有“提单号”这几个字');
+
+    editor.setTextFont!('p0-2', choose('Verdana', false, true), feedback);
+    await flush();
+    expect(failures[2]).toBe('Verdana 没有斜体');
+
+    engine.page(1, 20).objects[1]!.text = {
+      content: 'BL NO. 0042',
+      font: 'T3Font',
+      size: 10,
+      reason: '这段文字用的是 Type 3 字体',
+    };
+    editor.setTextFont!('p0-2', { size: 14 }, feedback);
+    await flush();
+    expect(failures[3]).toBe('这段文字用的是 Type 3 字体');
+
+    expect(failures).toHaveLength(4);
+    expect(notices).toEqual([]);
+    expect(snapshot().version).toBe(0);
+  });
+
+  it('没给 feedback：不收时照旧弹框说原因', async () => {
+    const { editor, notices } = await attached();
+    editor.setTextFont!('p0-2', { font: { family: 'Segoe Script', bold: false, italic: false } });
+    await flush();
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toMatchObject({ kind: 'error' });
+    expect(notices[0]!.message).toContain('Segoe Script');
+  });
+
+  it('只能叠加内容的页上原有的文字不发：feedback 收到“这个对象现在改不了”；对象 id 不对也一样', async () => {
+    const { engine, editor, notices } = await attached();
+    engine.page(1, 20).overlayOnly = true;
+    engine.finishBackgroundCheck(1, 20);
+    const failures: string[] = [];
+    editor.setTextFont!('p0-2', { size: 14 }, { failed: (message) => failures.push(message) });
+    editor.setTextFont!('nonsense', { size: 14 }, { failed: (message) => failures.push(message) });
+    await flush();
+    expect(engine.transport.sent(METHOD.EDIT_SET_TEXT_FONT)).toEqual([]);
+    expect(failures).toEqual([t.host.cannotEdit, t.host.cannotEdit]);
+    expect(notices).toEqual([]);
+  });
+
+  it('改文本组件的样式：引擎不收（5001）时原因交给 feedback，不弹框，组件参数不变；收了调 done', async () => {
+    const { editor, notices, object } = await attached();
+    editor.placeComponent(0, 'text', { x: 30, y: 40 }, { content: 'Hello', size: 20 });
+    await flush();
+    const id = object('p0-7').id;
+    const log: string[] = [];
+    const feedback = {
+      done: () => log.push('done'),
+      failed: (message: string) => log.push(message),
+    };
+
+    editor.updateComponent(id, { extra: { font: '不存在的字体' } }, feedback);
+    editor.updateComponent(id, { extra: { font: 'Segoe Script' } }, feedback);
+    editor.updateComponent(id, { extra: { font: 'Verdana', italic: true } }, feedback);
+    await flush();
+    expect(log).toEqual([
+      '系统里没有“不存在的字体”这款字体',
+      '“Segoe Script”这款字体的许可不允许嵌入，换一款',
+      'Verdana 没有斜体',
+    ]);
+    expect(notices).toEqual([]);
+    expect(object(id).component?.values).toEqual({ content: 'Hello', size: 20 });
+
+    const good = { extra: { font: 'Arial', bold: true }, color: '#ff0000' };
+    editor.updateComponent(id, good, feedback);
+    await flush();
+    expect(log.at(-1)).toBe('done');
+    expect(object(id).component?.values).toEqual({
+      content: 'Hello',
+      size: 20,
+      color: '#ff0000',
+      extra: { font: 'Arial', bold: true },
+    });
+  });
+
+  it('文本组件选的字体里缺字：对象列表里带着 substituted（换成了什么字体、哪些字），换回能写的字体就没有了', async () => {
+    const { editor, object } = await attached();
+    editor.placeComponent(
+      0,
+      'text',
+      { x: 30, y: 40 },
+      { content: '提单 BL', size: 20, extra: { font: 'Arial' } },
+    );
+    await flush();
+    const id = object('p0-7').id;
+    expect(object(id).component).toEqual({
+      kind: 'text',
+      values: { content: '提单 BL', size: 20, extra: { font: 'Arial' } },
+      substituted: { font: FAKE_SUBSTITUTE_FAMILY, chars: '提单' },
+    });
+
+    editor.updateComponent(id, { extra: { font: '宋体' } });
+    await flush();
+    expect(object(id).component?.substituted).toBeUndefined();
+  });
+
+  it('置入文字时引擎不收字体：原因交给 feedback，不弹框，页上没有多出对象', async () => {
+    const { editor, objects, notices } = await attached();
+    const failures: string[] = [];
+    editor.placeComponent(
+      0,
+      'text',
+      { x: 30, y: 40 },
+      { content: 'Hello', size: 20, extra: { font: '不存在的字体' } },
+      { failed: (message) => failures.push(message) },
+    );
+    await flush();
+    expect(failures).toEqual(['系统里没有“不存在的字体”这款字体']);
+    expect(notices).toEqual([]);
+    expect(objects(0).map((o) => o.id)).toEqual(['p0-1', 'p0-2', 'p0-3']);
+  });
+
+  it('置入文字时这一页还没读完：feedback 收到说明，什么也没发', async () => {
+    const { engine, editor, notices } = await attached();
+    const failures: string[] = [];
+    // 没有这一页（页序号越界）
+    editor.placeComponent(
+      9,
+      'text',
+      { x: 30, y: 40 },
+      { content: 'Hello', size: 20 },
+      { failed: (message) => failures.push(message) },
+    );
+    await flush();
+    expect(failures).toEqual([t.host.pageNotReady]);
+    expect(engine.transport.sent(METHOD.COMP_PLACE)).toEqual([]);
+    expect(notices).toEqual([]);
+  });
+
+  it('没给 feedback 时置入、改组件不收照旧弹框（老行为不变）', async () => {
+    const { editor, notices } = await attached();
+    editor.placeComponent(
+      0,
+      'text',
+      { x: 30, y: 40 },
+      { content: 'Hello', size: 20, extra: { font: '不存在的字体' } },
+    );
+    await flush();
+    expect(notices).toHaveLength(1);
+    expect(notices[0]!.message).toContain('不存在的字体');
   });
 });
 

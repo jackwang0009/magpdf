@@ -2,9 +2,25 @@ import { createStore } from 'zustand/vanilla';
 import type { StoreApi } from 'zustand/vanilla';
 import { useStore } from 'zustand';
 import type { FrameStatsSummary } from '../canvas/frameStats';
-import { componentDefaults, mockComponentObject, resolveCheckbox } from '../document/components';
+import {
+  TEXT_SIZE_DEFAULT,
+  TEXT_SIZE_MAX,
+  TEXT_SIZE_MIN,
+  componentDefaults,
+  mockComponentObject,
+  resolveCheckbox,
+} from '../document/components';
 import type { ComponentValues, PlaceableComponent } from '../document/components';
+import { normalizeHex } from '../document/componentParams';
+import type { TextFontChange } from '../document/documentEditor';
 import type { OcrAutoState, OcrHighlight, OcrLanguage, OcrPageState } from '../document/ocr';
+import {
+  TEXT_FONT_MAX_CHARS,
+  TEXT_LINE_HEIGHT_MAX,
+  TEXT_LINE_HEIGHT_MIN,
+  TEXT_STYLE_DEFAULT,
+} from '../document/textStyle';
+import type { TextStyle } from '../document/textStyle';
 import type { DocumentSnapshot, ImageKind, PageObject, PageSnapshot } from '../document/types';
 import { arrangeZOrder } from '../document/zOrder';
 import type { ZOrderTarget } from '../document/zOrder';
@@ -83,6 +99,18 @@ export interface EditorState {
   readonly activeDocumentId: string | null;
   readonly activeTool: ToolId;
   readonly toolOptions: ToolOptions;
+  /** 文字工具新建文字用的字号（pt），在选项栏里改；这次运行期间记着，不存盘 */
+  readonly textSize: number;
+  /**
+   * 文字工具新建文字的其余样式，在字符面板、段落面板、选项栏里改；和 `textSize` 一样这次运行期间记着，不存盘。
+   * 字体是族名，空字符串是“自动”。
+   */
+  readonly textFont: string;
+  readonly textBold: boolean;
+  readonly textItalic: boolean;
+  readonly textColor: string;
+  readonly textAlign: TextStyle['align'];
+  readonly textLineHeight: number;
   readonly pointer: PointerInfo | null;
   readonly showRulers: boolean;
   readonly showFrameStats: boolean;
@@ -128,12 +156,23 @@ export interface EditorState {
   moveObjects(id: string, ids: readonly string[], dx: number, dy: number): void;
   resizeObjects(id: string, rects: ReadonlyMap<string, Rect>): void;
   deleteObjects(id: string, ids: readonly string[]): void;
-  /** 模拟文档：置入组件（默认参数，左上角在页面坐标 `at`）并选中它。引擎的文档走 `DocumentEditor`。 */
-  placeComponent(id: string, page: number, kind: PlaceableComponent, at: Point): void;
+  /**
+   * 模拟文档：置入组件（默认参数，`values` 里给了的项换掉默认值，左上角在页面坐标 `at`）并选中它。
+   * 引擎的文档走 `DocumentEditor`。
+   */
+  placeComponent(
+    id: string,
+    page: number,
+    kind: PlaceableComponent,
+    at: Point,
+    values?: Partial<ComponentValues>,
+  ): void;
   /** 模拟文档：改组件参数。 */
   updateComponent(id: string, objectId: string, values: Partial<ComponentValues>): void;
   /** 模拟文档：改文字对象（外观是一段文字的）的文字。 */
   setText(id: string, objectId: string, text: string): void;
+  /** 模拟文档：改文字对象（外观是一段文字的）的字体、字号。 */
+  setTextObjectFont(id: string, objectId: string, change: TextFontChange): void;
   /** 隐藏（`hidden` 为真）或显示这些对象。隐藏的从选区里去掉。 */
   setHidden(id: string, objectIds: readonly string[], hidden: boolean): void;
   /** 锁定或解锁这些对象。锁定的从选区里去掉。 */
@@ -178,6 +217,13 @@ export interface EditorState {
   setRunningJob(job: RunningJob | null): void;
   setTool(tool: ToolId): void;
   setToolOptions(options: Partial<ToolOptions>): void;
+  /** 改文字工具新建文字的字号；不是数、不在 4–200 pt 里的不收（选项栏不让输进来，这里再挡一道）。 */
+  setTextSize(size: number): void;
+  /**
+   * 改文字工具新建文字的字体、粗体、斜体、颜色、对齐、行距，给了哪项改哪项；写得不对的项不收
+   * （字体名太长、颜色不是 `#RRGGBB`、行距不在 0.8–3 里）。
+   */
+  setTextStyle(patch: Partial<Omit<TextStyle, 'size'>>): void;
   setPointer(pointer: PointerInfo | null): void;
   toggleRulers(): void;
   toggleFrameStats(): void;
@@ -250,6 +296,13 @@ export function createEditorStore(): EditorStore {
       activeDocumentId: null,
       activeTool: 'select',
       toolOptions: DEFAULT_TOOL_OPTIONS,
+      textSize: TEXT_SIZE_DEFAULT,
+      textFont: TEXT_STYLE_DEFAULT.font,
+      textBold: TEXT_STYLE_DEFAULT.bold,
+      textItalic: TEXT_STYLE_DEFAULT.italic,
+      textColor: TEXT_STYLE_DEFAULT.color,
+      textAlign: TEXT_STYLE_DEFAULT.align,
+      textLineHeight: TEXT_STYLE_DEFAULT.lineHeight,
       pointer: null,
       showRulers: true,
       showFrameStats: false,
@@ -374,12 +427,17 @@ export function createEditorStore(): EditorStore {
         editObjects(id, ids, format(t.history.delete, { n: ids.length }), () => null);
       },
 
-      placeComponent(id, page, kind, at) {
+      placeComponent(id, page, kind, at, values) {
         updateDocument(id, (doc) => {
           const target = doc.snapshot.pages[page];
           if (!target) return doc;
           const objectId = `p${page}-c${++placedCount}`;
-          const object = mockComponentObject(objectId, kind, componentDefaults(kind), at);
+          const object = mockComponentObject(
+            objectId,
+            kind,
+            { ...componentDefaults(kind), ...values },
+            at,
+          );
           const pages = doc.snapshot.pages.map((p) =>
             p === target ? { ...p, objects: [...p.objects, object] } : p,
           );
@@ -602,6 +660,23 @@ export function createEditorStore(): EditorStore {
         );
       },
 
+      setTextObjectFont(id, objectId, change) {
+        editObjects(id, [objectId], t.history.setTextFont, (object) => {
+          const look = object.appearance;
+          if (look?.kind !== 'text') return object;
+          return {
+            ...object,
+            appearance: {
+              ...look,
+              ...(change.size !== undefined ? { fontSize: change.size } : {}),
+              ...(change.font
+                ? { font: change.font.family, bold: change.font.bold, italic: change.font.italic }
+                : {}),
+            },
+          };
+        });
+      },
+
       setPlacing(placing) {
         if (get().placing !== placing) set({ placing });
       },
@@ -624,6 +699,43 @@ export function createEditorStore(): EditorStore {
 
       setToolOptions(options) {
         set({ toolOptions: { ...get().toolOptions, ...options } });
+      },
+
+      setTextSize(size) {
+        if (!Number.isFinite(size) || size < TEXT_SIZE_MIN || size > TEXT_SIZE_MAX) return;
+        if (get().textSize !== size) set({ textSize: size });
+      },
+
+      setTextStyle(patch) {
+        set((state) => {
+          const font = patch.font?.trim();
+          const color = patch.color === undefined ? null : normalizeHex(patch.color);
+          const lineHeight = patch.lineHeight;
+          const next = {
+            textFont:
+              font !== undefined && font.length <= TEXT_FONT_MAX_CHARS ? font : state.textFont,
+            textBold: patch.bold ?? state.textBold,
+            textItalic: patch.italic ?? state.textItalic,
+            textColor: color ?? state.textColor,
+            textAlign: patch.align ?? state.textAlign,
+            textLineHeight:
+              lineHeight !== undefined &&
+              Number.isFinite(lineHeight) &&
+              lineHeight >= TEXT_LINE_HEIGHT_MIN &&
+              lineHeight <= TEXT_LINE_HEIGHT_MAX
+                ? lineHeight
+                : state.textLineHeight,
+          };
+          const unchanged =
+            next.textFont === state.textFont &&
+            next.textBold === state.textBold &&
+            next.textItalic === state.textItalic &&
+            next.textColor === state.textColor &&
+            next.textAlign === state.textAlign &&
+            next.textLineHeight === state.textLineHeight;
+          // 一项也没变：原样返回，订阅的人不会被叫醒
+          return unchanged ? state : next;
+        });
       },
 
       setPointer(pointer) {
@@ -712,6 +824,19 @@ export function useEditorStore<T>(selector: (state: EditorState) => T): T {
 
 export function activeDocument(state: EditorState): DocumentState | undefined {
   return state.activeDocumentId ? state.documents[state.activeDocumentId] : undefined;
+}
+
+/** 文字工具新建文字现在用的样式（选项栏、字符面板、段落面板改的就是它）。 */
+export function newTextStyle(state: EditorState): TextStyle {
+  return {
+    font: state.textFont,
+    bold: state.textBold,
+    italic: state.textItalic,
+    size: state.textSize,
+    color: state.textColor,
+    align: state.textAlign,
+    lineHeight: state.textLineHeight,
+  };
 }
 
 /**

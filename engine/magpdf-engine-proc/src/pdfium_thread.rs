@@ -19,8 +19,8 @@ use magpdf_engine::batch::{self, BatchError, BatchReport, SerialBatch};
 use magpdf_engine::builtin::{self, BuiltinError};
 use magpdf_engine::component::{CheckboxOptions, ComponentKind, ComponentSpec, OwnedValue};
 use magpdf_engine::edit::{
-    Change, EditError, History, HitMode, ObjectId, ObjectStyle, ObjectSummary, ObjectText, Session,
-    TextOutcome, ZOrder,
+    Change, EditError, FontRequest, History, HitMode, ObjectId, ObjectStyle, ObjectSummary,
+    ObjectText, Session, TextFontOutcome, TextOutcome, ZOrder,
 };
 use magpdf_engine::image_component::{ImageAsset, ImageKind};
 use magpdf_engine::ocr_layer::OcrLayer;
@@ -451,6 +451,15 @@ pub enum Job {
         text: String,
         reply: Reply<(Change, TextOutcome)>,
     },
+    /// 改文字对象的字体、字号。`base_version` 先核对文档版本。
+    SetTextFont {
+        doc_id: u32,
+        base_version: u64,
+        id: ObjectId,
+        font: Option<FontRequest>,
+        size: Option<f32>,
+        reply: Reply<(Change, TextFontOutcome)>,
+    },
     /// 完整重写保存到 `path`（`None` 时存回打开的文件）。成功后文档的路径换成存到的地方。
     Save {
         doc_id: u32,
@@ -825,6 +834,26 @@ impl EngineHandle {
             base_version,
             id,
             text,
+            reply,
+        })
+        .await
+    }
+
+    /// 改文字对象的字体、字号（`font`、`size` 至少给一样）。
+    pub async fn set_text_font(
+        &self,
+        doc_id: u32,
+        base_version: u64,
+        id: ObjectId,
+        font: Option<FontRequest>,
+        size: Option<f32>,
+    ) -> std::result::Result<(Change, TextFontOutcome), EngineError> {
+        self.ask(|reply| Job::SetTextFont {
+            doc_id,
+            base_version,
+            id,
+            font,
+            size,
             reply,
         })
         .await
@@ -1328,6 +1357,34 @@ impl PdfiumState {
                         });
                     }
                     Ok(d.session.set_text(id, &text)?)
+                });
+                self.report_new_verdicts(doc_id);
+                if outcome.is_ok()
+                    && let Ok(d) = self.find_mut(doc_id)
+                    && d.unsaved()
+                    && d.dirty_since.is_none()
+                {
+                    d.dirty_since = Some(Instant::now());
+                }
+                let _ = reply.send(outcome);
+            }
+            Job::SetTextFont {
+                doc_id,
+                base_version,
+                id,
+                font,
+                size,
+                reply,
+            } => {
+                let outcome = self.find_mut(doc_id).and_then(|d| {
+                    let version = d.session.version();
+                    if base_version != version {
+                        return Err(EngineError::VersionConflict {
+                            current: version,
+                            base: base_version,
+                        });
+                    }
+                    Ok(d.session.set_text_font(id, font.as_ref(), size)?)
                 });
                 self.report_new_verdicts(doc_id);
                 if outcome.is_ok()

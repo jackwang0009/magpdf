@@ -1,4 +1,4 @@
-import type { ComponentDef, ParamDef } from '@magpdf/protocol';
+import type { ComponentDef, ParamDef, SystemFont } from '@magpdf/protocol';
 import { Icon } from '@magpdf/ui';
 import { Fragment, useState } from 'react';
 import type { KeyboardEvent, ReactNode } from 'react';
@@ -16,11 +16,19 @@ import {
 import type { ParamValue } from '../../document/componentParams';
 import { checkComponent, componentAdvice } from '../../document/components';
 import type { ComponentProblem, ComponentValues } from '../../document/components';
+import { findSystemFont, styleAfterFontChange } from '../../document/fontMatch';
 import type { PageObject } from '../../document/types';
 import { t } from '../../i18n';
+import { FontPicker } from '../FontPicker';
+import { useSystemFonts } from '../useSystemFonts';
 import { PropertySection } from './PropertySection';
 
 type Draft = Readonly<Record<string, string>>;
+
+/** 文本组件里放字体的参数：用字体下拉填，不是一个光秃秃的文字框。 */
+const FONT_KEY = 'extra.font';
+const BOLD_KEY = 'extra.bold';
+const ITALIC_KEY = 'extra.italic';
 
 interface ComponentParamsFormProps {
   readonly component: NonNullable<PageObject['component']>;
@@ -62,6 +70,34 @@ function parse(param: ParamDef, text: string, before: string, value: ParamValue 
   if (param.type === 'bool') return text === 'true';
   if (param.type === 'color') return normalizeHex(text) ?? text;
   return text;
+}
+
+/** 文本组件的“字体”参数：字体下拉，空字符串是“自动”。系统字体列表只有有这个参数的组件才去要。 */
+function FontParam({
+  id,
+  label,
+  value,
+  disabled,
+  onChoose,
+}: {
+  readonly id: string;
+  readonly label: string;
+  readonly value: string;
+  readonly disabled: boolean;
+  readonly onChoose: (family: string, font: SystemFont | undefined) => void;
+}) {
+  const fonts = useSystemFonts();
+  return (
+    <FontPicker
+      id={id}
+      label={label}
+      value={value}
+      fonts={fonts}
+      allowAuto
+      disabled={disabled}
+      onChange={(family) => onChoose(family, findSystemFont(family, fonts.fonts))}
+    />
+  );
 }
 
 /**
@@ -114,6 +150,18 @@ export function ComponentParamsForm({ component, readOnly, apply }: ComponentPar
     const next = { ...draft, [key]: text };
     setDraft(next);
     if (immediate) commit(next);
+  };
+  /** 选了字体：新字体里没有的粗体、斜体一起关掉，同一次生效（引擎不收没有的粗细）。 */
+  const chooseFont = (family: string, font: SystemFont | undefined) => {
+    const next: Record<string, string> = { ...draft, [FONT_KEY]: family };
+    const keep = styleAfterFontChange(font, {
+      bold: draft[BOLD_KEY] === 'true',
+      italic: draft[ITALIC_KEY] === 'true',
+    });
+    if (draft[BOLD_KEY] === 'true' && !keep.bold) next[BOLD_KEY] = 'false';
+    if (draft[ITALIC_KEY] === 'true' && !keep.italic) next[ITALIC_KEY] = 'false';
+    setDraft(next);
+    commit(next);
   };
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.nativeEvent.isComposing) return;
@@ -249,6 +297,17 @@ export function ComponentParamsForm({ component, readOnly, apply }: ComponentPar
         );
       case 'date':
       case 'string':
+        if (param.key === FONT_KEY) {
+          return (
+            <FontParam
+              id={id}
+              label={param.label}
+              value={text}
+              disabled={readOnly}
+              onChoose={chooseFont}
+            />
+          );
+        }
         return (
           <input
             {...common}

@@ -57,11 +57,24 @@ export function HistoryPanel() {
   );
 }
 
-/** 其余面板（字符、段落、导航器、色板、信息）的占位。 */
-export function PlaceholderPanel({ name }: { readonly name: string }) {
+/**
+ * 还没做的面板（导航器、色板、信息）的占位。方案 14.2 排了阶段的（色板在 P3）说在哪个阶段做，
+ * 没排阶段的（导航器、信息）只说还没有做。
+ */
+export function PlaceholderPanel({
+  name,
+  phase,
+}: {
+  readonly name: string;
+  readonly phase?: string;
+}) {
   return (
     <PanelFrame>
-      <p className="mg-empty">{t.placeholder.panel.replace('{name}', name)}</p>
+      <p className="mg-empty">
+        {phase
+          ? format(t.placeholder.panelAt, { name, phase })
+          : format(t.placeholder.panel, { name })}
+      </p>
     </PanelFrame>
   );
 }

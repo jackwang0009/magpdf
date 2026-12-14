@@ -402,3 +402,263 @@ export function summarize(values) {
   const round = (value) => Math.round(value * 10) / 10;
   return { median: round(at(0.5)), p95: round(at(0.95)), max: round(sorted[sorted.length - 1]) };
 }
+
+// ---- 文字工具、字符面板的端到端测试（text-tool.mjs、text-style.mjs）共用的几个函数 ----
+
+/** 问主进程一个命令（和界面发的是同一个 `invoke`）：成功时 `{ ok }`，出错时 `{ err }`，不抛异常。 */
+export function invokeTry(page, command, args) {
+  return page.evaluate(
+    async ([command, args]) => {
+      try {
+        return { ok: await window.__TAURI_INTERNALS__.invoke(command, args) };
+      } catch (err) {
+        return { err: typeof err === 'object' ? err : { message: String(err) } };
+      }
+    },
+    [command, args],
+  );
+}
+
+/** 问引擎一个方法（经 `engine_request`，和界面发的是同一条路）：出错时抛错，错误对象放在 `error.rpc` 里。 */
+export async function engineRequest(page, method, params) {
+  const result = await invokeTry(page, 'engine_request', { method, params });
+  if (result.err) {
+    throw Object.assign(new Error(`${method}：${JSON.stringify(result.err)}`), { rpc: result.err });
+  }
+  return result.ok;
+}
+
+/** 同 {@link engineRequest}，出错时不抛，返回 `{ err }`（要看错误码和 `message` 的场合）。 */
+export function engineTry(page, method, params) {
+  return invokeTry(page, 'engine_request', { method, params });
+}
+
+/** 活动文档在引擎里的编号和各页的页编号（按标题找，标题要唯一）。 */
+export async function engineDoc(page) {
+  const title = await page.evaluate(() => {
+    const state = window.__magpdf.store.getState();
+    return state.documents[state.activeDocumentId].snapshot.name;
+  });
+  const opened = await invokeTry(page, 'open_documents');
+  assert.ok(opened.ok, `open_documents：${JSON.stringify(opened.err)}`);
+  const info = opened.ok.find((doc) => doc.title === title);
+  assert.ok(info, `引擎里没有“${title}”`);
+  const snapshot = await engineRequest(page, 'doc.snapshot', { docId: info.docId });
+  return {
+    docId: info.docId,
+    title,
+    version: snapshot.version,
+    pageIds: snapshot.pages.map((entry) => entry.pageId),
+  };
+}
+
+/** 第 `index` 页上一点（页面坐标，pt，左上角为原点）在窗口里的位置（CSS 像素），和每 pt 多少 CSS 像素。 */
+export function pageToScreen(page, x, y, index = 0) {
+  return page.evaluate(
+    ([x, y, index]) => {
+      const controller = window.__magpdf.controller();
+      const view = controller.view;
+      const rect = controller.pageLayout.pageRect(index);
+      const scale = (view.zoom * 96) / 72;
+      const canvas = controller.container.querySelector('.mg-canvas-gl').getBoundingClientRect();
+      return {
+        x: canvas.left + (rect.x + x - view.x) * scale,
+        y: canvas.top + (rect.y + y - view.y) * scale,
+        scale,
+        zoom: view.zoom,
+      };
+    },
+    [x, y, index],
+  );
+}
+
+/** 窗口里一点（CSS 像素）对应第 `index` 页上的哪里（页面坐标，pt）。 */
+export function screenToPage(page, x, y, index = 0) {
+  return page.evaluate(
+    ([x, y, index]) => {
+      const controller = window.__magpdf.controller();
+      const view = controller.view;
+      const rect = controller.pageLayout.pageRect(index);
+      const scale = (view.zoom * 96) / 72;
+      const canvas = controller.container.querySelector('.mg-canvas-gl').getBoundingClientRect();
+      return {
+        x: (x - canvas.left) / scale + view.x - rect.x,
+        y: (y - canvas.top) / scale + view.y - rect.y,
+      };
+    },
+    [x, y, index],
+  );
+}
+
+/** 等画布空闲：没有要画的帧，视口里的瓦片都是最新的，没有在途和排队的。 */
+export async function canvasIdle(page, timeout = 15_000) {
+  await page.waitForFunction(
+    () => {
+      const controller = window.__magpdf?.controller();
+      if (!controller) return false;
+      const { inFlight, queued } = controller.scheduler;
+      return controller.upToDate && inFlight === 0 && queued === 0;
+    },
+    null,
+    { timeout, polling: 10 },
+  );
+}
+
+/**
+ * 把视图定到缩放 `zoom`（1 是 100%），让第 `index` 页上的 `point`（页面坐标，pt）落在画布的正中。等画布画完。
+ * 页面比画布大时，用它让要测的地方露在画布里。
+ */
+export async function viewPageAt(page, zoom, point, index = 0) {
+  await page.evaluate(
+    ([zoom, point, index]) => {
+      const controller = window.__magpdf.controller();
+      const viewport = controller.viewport;
+      const scale = (zoom * 96) / 72;
+      const rect = controller.pageLayout.pageRect(index);
+      controller.setView({
+        zoom,
+        x: rect.x + point.x - viewport.width / (2 * scale),
+        y: rect.y + point.y - viewport.height / (2 * scale),
+      });
+    },
+    [zoom, point, index],
+  );
+  await page.waitForFunction(
+    (expected) => Math.abs(window.__magpdf.controller().view.zoom - expected) < 1e-6,
+    zoom,
+    { timeout: 5_000, polling: 10 },
+  );
+  await canvasIdle(page);
+}
+
+/**
+ * 在页面里解码一张整窗口的截图（`page.screenshot({ scale: 'css' })`，一个像素对应一个 CSS 像素），量 `region`
+ * （窗口里的矩形，CSS 像素）里的字迹。“有墨”是离纸白（255）至少一半的像素：取三个通道里最小的那个算覆盖度，
+ * 所以黑字、红字、蓝字都一样量。PNG 交给页面自己解码，不另装图像库。
+ * 页面上本来就有别的字时，把加字之前的整窗口截图交给 `options.base`：量的是两张图的差（新加出来的那部分字迹）。
+ * 返回（坐标都是窗口里的，`right`、`bottom` 是最后一个有墨的像素之后的那条线）：
+ *   ink        有墨像素的包围盒 `{ left, top, right, bottom, count }`，一个也没有是 null
+ *   stemBottom 最左边三列里最低的墨点之后的那条线：第一个字是 H 一类有竖笔的字母时就是基线
+ *   centroid   按覆盖度加权的重心 `{ x, y }`：比包围盒的边准到亚像素，两张图里同一段字比位置用它
+ *   mass       覆盖度的总和：字变粗、变大它就变大
+ *   red        偏红（红 > 150、绿蓝 < 100）的像素个数
+ *   slant      字迹上三分之一和下三分之一的重心横坐标之差：斜体是正的，正体接近 0
+ */
+export function analyzeShot(page, png, region, options = {}) {
+  return page.evaluate(
+    async ({ base64, baseBase64, region, options }) => {
+      const decode = async (text) => {
+        const bytes = Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
+        const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
+        const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+        const context = canvas.getContext('2d');
+        context.drawImage(bitmap, 0, 0);
+        return { bitmap, context };
+      };
+      const { bitmap, context } = await decode(base64);
+      const left = Math.max(0, Math.floor(region.x));
+      const top = Math.max(0, Math.floor(region.y));
+      const right = Math.min(bitmap.width, Math.ceil(region.x + region.width));
+      const bottom = Math.min(bitmap.height, Math.ceil(region.y + region.height));
+      const width = right - left;
+      const height = bottom - top;
+      if (width <= 0 || height <= 0) {
+        return { ink: null, stemBottom: null, centroid: null, mass: 0, red: 0, slant: 0 };
+      }
+      const { data } = context.getImageData(left, top, width, height);
+      const base = baseBase64
+        ? (await decode(baseBase64)).context.getImageData(left, top, width, height).data
+        : null;
+      const inkAt = options.inkAt ?? 0.5;
+      const coverage = new Float32Array(width * height);
+      let x0 = Infinity;
+      let y0 = Infinity;
+      let x1 = -1;
+      let y1 = -1;
+      let count = 0;
+      let mass = 0;
+      let sumX = 0;
+      let sumY = 0;
+      let red = 0;
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+          const i = (y * width + x) * 4;
+          let cover = 1 - Math.min(data[i], data[i + 1], data[i + 2]) / 255;
+          if (base) {
+            cover = Math.abs(cover - (1 - Math.min(base[i], base[i + 1], base[i + 2]) / 255));
+          }
+          coverage[y * width + x] = cover;
+          if (data[i] > 150 && data[i + 1] < 100 && data[i + 2] < 100) red++;
+          mass += cover;
+          sumX += cover * (x + 0.5);
+          sumY += cover * (y + 0.5);
+          if (cover >= inkAt) {
+            count++;
+            if (x < x0) x0 = x;
+            if (x > x1) x1 = x;
+            if (y < y0) y0 = y;
+            if (y > y1) y1 = y;
+          }
+        }
+      }
+      if (count === 0) {
+        return { ink: null, stemBottom: null, centroid: null, mass, red, slant: 0 };
+      }
+      let stemBottom = y0;
+      for (let x = x0; x < Math.min(width, x0 + 3); x++) {
+        for (let y = height - 1; y >= 0; y--) {
+          if (coverage[y * width + x] >= inkAt) {
+            if (y + 1 > stemBottom) stemBottom = y + 1;
+            break;
+          }
+        }
+      }
+      const third = (y1 + 1 - y0) / 3;
+      const part = (from, to) => {
+        let weight = 0;
+        let sum = 0;
+        for (let y = Math.max(0, Math.floor(from)); y < Math.min(height, Math.ceil(to)); y++) {
+          for (let x = 0; x < width; x++) {
+            const cover = coverage[y * width + x];
+            weight += cover;
+            sum += cover * (x + 0.5);
+          }
+        }
+        return weight > 0 ? sum / weight : 0;
+      };
+      return {
+        ink: { left: left + x0, top: top + y0, right: left + x1 + 1, bottom: top + y1 + 1, count },
+        stemBottom: top + stemBottom,
+        centroid: { x: left + sumX / mass, y: top + sumY / mass },
+        mass,
+        red,
+        slant: part(y0, y0 + third) - part(y1 + 1 - third, y1 + 1),
+      };
+    },
+    {
+      base64: png.toString('base64'),
+      baseBase64: options.base ? options.base.toString('base64') : null,
+      region,
+      options: { inkAt: options.inkAt },
+    },
+  );
+}
+
+/**
+ * 同 `watchStatus`，每条多记一个 `tone`（平常的结果是 null，要注意的是 `'warning'`，界面上是黄字）。
+ * 每次调用在页面里装一个新的记录，返回读记录的函数：按出现的先后，每条 `{ text, tone, at }`。
+ */
+export async function watchStatusTones(page) {
+  await page.evaluate(() => {
+    const log = (window.__statusToneLog = []);
+    let last = null;
+    window.__magpdf.store.subscribe((state) => {
+      const message = state.statusMessage;
+      if (message && message !== last) {
+        log.push({ text: message.text, tone: message.tone ?? null, at: performance.now() });
+      }
+      last = message;
+    });
+  });
+  return () => page.evaluate(() => window.__statusToneLog.slice());
+}

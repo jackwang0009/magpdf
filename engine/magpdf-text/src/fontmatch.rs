@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
-use crate::fontfile::{FontFace, fs_type_allows_embedding};
+use crate::fontfile::{FontFace, fs_type_allows_embedding, read_face_facts};
 
 /// PDF 字体描述符 Flags 的位（PDF 32000-1 表 123）。
 pub const FLAG_FIXED_PITCH: u32 = 1;
@@ -117,11 +117,55 @@ pub struct Candidate {
     pub builtin: bool,
     /// OS/2 fsType；`None` 表示字体没有 OS/2 表。
     pub fs_type: Option<u16>,
+    /// 家族名的简体中文写法（`name` 表 ID 1，语言 0x0804），没有时为 `None`。
+    pub family_zh: Option<String>,
+    /// 家族名别的语言的写法，不含 `family_name` 和 `family_zh`。
+    pub family_others: Vec<String>,
+    /// 这个字体文件是粗体、斜体（OS/2 fsSelection、head macStyle 读出来的；两张表都没有时按名字猜）。
+    /// 和上面按名字猜的 `weight`、`italic` 不是一回事：字体列表和选粗体、斜体看的是这两个。
+    pub bold_face: bool,
+    pub italic_face: bool,
+    /// cmap 里有常用汉字（的、一、中、国）。
+    pub has_hanzi: bool,
+    /// cmap 里有拉丁字母，而且不是符号编码。
+    pub has_latin: bool,
+}
+
+impl Default for Candidate {
+    /// 空壳，测试里造假字体用：`Candidate { fs_type: Some(2), ..Candidate::default() }`。
+    fn default() -> Self {
+        Self {
+            path: PathBuf::new(),
+            index: 0,
+            family: Family::Unknown,
+            weight: 400,
+            italic: false,
+            name: String::new(),
+            family_name: String::new(),
+            builtin: false,
+            fs_type: None,
+            family_zh: None,
+            family_others: Vec::new(),
+            bold_face: false,
+            italic_face: false,
+            has_hanzi: false,
+            has_latin: true,
+        }
+    }
 }
 
 impl Candidate {
     pub fn embeddable(&self) -> bool {
         self.fs_type.map(fs_type_allows_embedding).unwrap_or(true)
+    }
+
+    /// 字体列表里不给用户看的：`@` 开头的竖排名，和既没有拉丁字母也没有常用汉字的（Symbol、Wingdings、
+    /// Marlett 这类符号字体，画出来是图案不是字）。
+    fn hidden(&self) -> bool {
+        let vertical = |name: &str| name.starts_with('@');
+        vertical(&self.family_name)
+            || self.family_zh.as_deref().is_some_and(vertical)
+            || !(self.has_latin || self.has_hanzi)
     }
 
     /// 与目标族的匹配分数：族相同 0，同类（中文/西文）1，不同 2。
@@ -158,6 +202,68 @@ pub struct FontLibrary {
     pub candidates: Vec<Candidate>,
     /// 加载过的字体面（路径, 面索引）→ 字体。内部可变，供 [`Self::shared`] 直接复用。
     cache: Mutex<FaceCache>,
+    /// 按族归并好的字体列表（[`Self::families`]），第一次要的时候算，之后不再变。
+    families: OnceLock<Vec<SystemFamily>>,
+}
+
+/// 一个字体族：常规、粗体、斜体、粗斜体几个字体文件合成一项（`font.system` 的一项，也是按名字选字体的依据）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemFamily {
+    /// 给用户看的族名：字体里有简体中文族名的用中文名（“微软雅黑”），没有的用英文名（“Arial”）。
+    pub family: String,
+    /// 这个族别的叫法（英文族名、别的语言的族名），不含 `family` 本身。
+    pub aliases: Vec<String>,
+    /// 许可允许嵌入（OS/2 fsType）。族里几个文件说法不一样时以常规体为准。
+    pub embeddable: bool,
+    /// 有常用汉字。
+    pub cjk: bool,
+    /// 各个样式的字体文件在 [`FontLibrary::candidates`] 里的下标：常规、粗体、斜体、粗斜体。
+    faces: [Option<usize>; 4],
+}
+
+impl SystemFamily {
+    /// 有粗体的字体文件（粗斜体不算）。
+    pub fn has_bold(&self) -> bool {
+        self.faces[1].is_some()
+    }
+
+    /// 有斜体的字体文件（粗斜体不算）。
+    pub fn has_italic(&self) -> bool {
+        self.faces[2].is_some()
+    }
+
+    /// 要这个样式的字体文件在候选列表里的下标。不要粗体、斜体时，没有常规体的族用它有的第一个文件；
+    /// 要粗体或斜体而没有对应的文件时是 `None`，不拿别的样式凑数（不做假粗体、假斜体）。
+    pub fn face_index(&self, bold: bool, italic: bool) -> Option<usize> {
+        if bold || italic {
+            return self.faces[usize::from(bold) + 2 * usize::from(italic)];
+        }
+        self.faces.iter().flatten().next().copied()
+    }
+}
+
+/// 按名字选字体选不了的原因，说法写给用户看。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum FontProblem {
+    #[error("系统里没有“{family}”这款字体")]
+    NotFound { family: String },
+    /// `style` 是“粗体”“斜体”“粗斜体”。
+    #[error("{family} 没有{style}")]
+    NoStyle {
+        family: String,
+        style: &'static str,
+        bold: bool,
+        italic: bool,
+    },
+    #[error("“{family}”这款字体的许可不允许嵌入，换一款")]
+    NotEmbeddable { family: String },
+}
+
+/// 按名字选中的一个字体文件。
+#[derive(Debug, Clone, Copy)]
+pub struct ResolvedFont<'a> {
+    pub candidate: &'a Candidate,
+    pub family: &'a SystemFamily,
 }
 
 impl FontLibrary {
@@ -200,25 +306,40 @@ impl FontLibrary {
             .collect();
         names.sort();
         for path in names {
+            // 一个文件读一遍：字体集合（TTC）里的每个面都从这份数据里读
+            let Ok(data) = std::fs::read(&path) else {
+                continue;
+            };
+            let origin = path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let stem = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
             for index in 0..ttc_faces(&path) {
-                if let Ok(face) = FontFace::from_path(&path, index) {
-                    let stem = path
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    let (family, weight, italic) = classify(&stem, &face);
-                    self.candidates.push(Candidate {
-                        path: path.clone(),
-                        index,
-                        family,
-                        weight,
-                        italic,
-                        name: face.postscript_name().to_owned(),
-                        family_name: face.family_name(),
-                        builtin,
-                        fs_type: face.fs_type(),
-                    });
-                }
+                let Some(facts) = read_face_facts(&data, index, &origin) else {
+                    continue;
+                };
+                let (family, weight, italic) = classify(&stem, &facts.postscript_name);
+                self.candidates.push(Candidate {
+                    path: path.clone(),
+                    index,
+                    family,
+                    weight,
+                    italic,
+                    name: facts.postscript_name,
+                    family_name: facts.family_name,
+                    builtin,
+                    fs_type: facts.fs_type,
+                    family_zh: facts.family_zh,
+                    family_others: facts.family_others,
+                    bold_face: facts.bold.unwrap_or(weight >= 600),
+                    italic_face: facts.italic.unwrap_or(italic),
+                    has_hanzi: facts.has_hanzi,
+                    has_latin: facts.has_latin,
+                });
             }
         }
     }
@@ -272,6 +393,188 @@ impl FontLibrary {
         }
         Ok(face)
     }
+
+    /// 字体族的列表：常规、粗体、斜体、粗斜体归成一项，没有重复的族，不含 `@` 开头的竖排名和符号字体；
+    /// 有汉字的在前，各自按族名排（不分大小写，按码点；汉字名没法按拼音排，就按码点）。第一次要的时候算，
+    /// 之后直接用。
+    pub fn families(&self) -> &[SystemFamily] {
+        self.families
+            .get_or_init(|| build_families(&self.candidates))
+    }
+
+    /// 按族名找族，族名和别名都行，不分大小写，去掉首尾空白。
+    pub fn find_family(&self, name: &str) -> Option<&SystemFamily> {
+        let want = name.trim().to_lowercase();
+        if want.is_empty() {
+            return None;
+        }
+        let families = self.families();
+        families
+            .iter()
+            .find(|f| f.family.to_lowercase() == want)
+            .or_else(|| {
+                families
+                    .iter()
+                    .find(|f| f.aliases.iter().any(|alias| alias.to_lowercase() == want))
+            })
+    }
+
+    /// 按名字、粗体、斜体选一个能嵌入的字体文件。找不到这个族、族里没有要的粗体或斜体、许可不让嵌入都是
+    /// 错误，不会悄悄换成别的字体。
+    pub fn resolve(
+        &self,
+        family: &str,
+        bold: bool,
+        italic: bool,
+    ) -> Result<ResolvedFont<'_>, FontProblem> {
+        let name = family.trim().to_owned();
+        let found = self
+            .find_family(&name)
+            .ok_or_else(|| FontProblem::NotFound {
+                family: name.clone(),
+            })?;
+        let candidate = found
+            .face_index(bold, italic)
+            .and_then(|index| self.candidates.get(index))
+            .ok_or_else(|| {
+                // 粗斜体都要而没有这个文件：族里粗体、斜体只缺一样的，直接说缺的那一样（用户关掉它就行）
+                let (style, bold, italic) = match (bold, italic) {
+                    (true, true) => match (found.has_bold(), found.has_italic()) {
+                        (true, false) => ("斜体", false, true),
+                        (false, true) => ("粗体", true, false),
+                        _ => ("粗斜体", true, true),
+                    },
+                    (true, false) => ("粗体", true, false),
+                    _ => ("斜体", false, true),
+                };
+                FontProblem::NoStyle {
+                    family: found.family.clone(),
+                    style,
+                    bold,
+                    italic,
+                }
+            })?;
+        if !candidate.embeddable() {
+            return Err(FontProblem::NotEmbeddable {
+                family: found.family.clone(),
+            });
+        }
+        Ok(ResolvedFont {
+            candidate,
+            family: found,
+        })
+    }
+
+    /// 字体族给用户看的名字（`font.system` 里的 `family`）。候选字体不在字体列表里（符号字体这类）时
+    /// 用它自己的族名。
+    pub fn display_name(&self, candidate: &Candidate) -> String {
+        let index = self
+            .candidates
+            .iter()
+            .position(|c| std::ptr::eq(c, candidate));
+        index
+            .and_then(|index| {
+                self.families()
+                    .iter()
+                    .find(|f| f.faces.contains(&Some(index)))
+            })
+            .map(|f| f.family.clone())
+            .unwrap_or_else(|| display_family(candidate))
+    }
+}
+
+/// 一个字体文件的族名：有简体中文名用中文名，没有用英文名，连英文名也没有的用 PS 名。
+fn display_family(candidate: &Candidate) -> String {
+    candidate
+        .family_zh
+        .clone()
+        .filter(|name| !name.is_empty())
+        .or_else(|| Some(candidate.family_name.clone()).filter(|name| !name.is_empty()))
+        .unwrap_or_else(|| candidate.name.clone())
+}
+
+/// 把字体文件按族归并（[`FontLibrary::families`]）。
+fn build_families(candidates: &[Candidate]) -> Vec<SystemFamily> {
+    // 先按英文族名（没有就按显示名）归并：同一个族的几个文件英文名总是一样，中文名不一定每个文件都有
+    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (index, candidate) in candidates.iter().enumerate() {
+        if candidate.hidden() {
+            continue;
+        }
+        let key = if candidate.family_name.is_empty() {
+            display_family(candidate)
+        } else {
+            candidate.family_name.clone()
+        };
+        groups.entry(key.to_lowercase()).or_default().push(index);
+    }
+    // 归并之后显示名一样的再并一次，保证没有重复的族
+    let mut merged: BTreeMap<String, SystemFamily> = BTreeMap::new();
+    for indices in groups.into_values() {
+        let mut faces = [None; 4];
+        for &index in &indices {
+            let c = &candidates[index];
+            let slot = usize::from(c.bold_face) + 2 * usize::from(c.italic_face);
+            faces[slot].get_or_insert(index);
+        }
+        // 常规体、没有常规体就用有的第一个文件：显示名、许可都看它
+        let Some(base) = faces
+            .iter()
+            .flatten()
+            .next()
+            .map(|&index| &candidates[index])
+        else {
+            continue;
+        };
+        let family = display_family(base);
+        let mut aliases: Vec<String> = Vec::new();
+        for &index in faces.iter().flatten().chain(indices.iter()) {
+            let c = &candidates[index];
+            let names = [Some(&c.family_name), c.family_zh.as_ref()]
+                .into_iter()
+                .flatten()
+                .chain(c.family_others.iter());
+            for name in names {
+                let known = name.is_empty()
+                    || name.to_lowercase() == family.to_lowercase()
+                    || aliases
+                        .iter()
+                        .any(|a| a.to_lowercase() == name.to_lowercase());
+                if !known {
+                    aliases.push(name.clone());
+                }
+            }
+        }
+        let item = SystemFamily {
+            family,
+            aliases,
+            embeddable: base.embeddable(),
+            cjk: indices.iter().any(|&index| candidates[index].has_hanzi),
+            faces,
+        };
+        match merged.entry(item.family.to_lowercase()) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(item);
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                let have = slot.get_mut();
+                for (mine, theirs) in have.faces.iter_mut().zip(item.faces) {
+                    if mine.is_none() {
+                        *mine = theirs;
+                    }
+                }
+                for alias in item.aliases {
+                    if !have.aliases.contains(&alias) {
+                        have.aliases.push(alias);
+                    }
+                }
+                have.cjk |= item.cjk;
+            }
+        }
+    }
+    let mut families: Vec<SystemFamily> = merged.into_values().collect();
+    families.sort_by_cached_key(|f| (!f.cjk, f.family.to_lowercase(), f.family.clone()));
+    families
 }
 
 /// 系统自带的常见字体优先级（同族同字重时先选这些）。
@@ -357,12 +660,12 @@ fn ttc_faces(path: &Path) -> u32 {
     }
 }
 
-/// 从文件名与字体名判断族、字重与斜体。
-fn classify(stem: &str, face: &FontFace) -> (Family, i32, bool) {
+/// 从文件名与字体名（PostScript 名）判断族、字重与斜体。
+fn classify(stem: &str, postscript_name: &str) -> (Family, i32, bool) {
     let n = format!(
         "{} {}",
         stem.to_ascii_lowercase(),
-        face.postscript_name().to_ascii_lowercase()
+        postscript_name.to_ascii_lowercase()
     );
     let family = Family::from_name(&n);
     let bold = n.contains("bold") || n.ends_with("b") || n.contains("bd");
@@ -459,6 +762,294 @@ mod tests {
         if single.is_file() {
             assert_eq!(ttc_faces(single), 1);
         }
+    }
+
+    /// 造一个假的字体文件（只填字体列表看的东西，不对应真的文件）。
+    fn fake(family: &str, bold: bool, italic: bool) -> Candidate {
+        Candidate {
+            name: format!(
+                "{}-{}{}",
+                family.replace(' ', ""),
+                if bold { "Bold" } else { "" },
+                if italic { "Italic" } else { "" }
+            ),
+            family_name: family.to_owned(),
+            bold_face: bold,
+            italic_face: italic,
+            ..Candidate::default()
+        }
+    }
+
+    fn library(candidates: Vec<Candidate>) -> FontLibrary {
+        FontLibrary {
+            candidates,
+            ..FontLibrary::default()
+        }
+    }
+
+    fn names(lib: &FontLibrary) -> Vec<&str> {
+        lib.families().iter().map(|f| f.family.as_str()).collect()
+    }
+
+    #[test]
+    fn the_style_files_of_one_family_make_one_entry() {
+        let lib = library(vec![
+            fake("Arial", false, false),
+            fake("Arial", true, false),
+            fake("Arial", false, true),
+            fake("Arial", true, true),
+            fake("Courier New", false, false),
+        ]);
+        assert_eq!(names(&lib), ["Arial", "Courier New"]);
+        let arial = &lib.families()[0];
+        assert!(arial.has_bold() && arial.has_italic());
+        assert_eq!(arial.face_index(false, false), Some(0));
+        assert_eq!(arial.face_index(true, false), Some(1));
+        assert_eq!(arial.face_index(false, true), Some(2));
+        assert_eq!(arial.face_index(true, true), Some(3));
+        let courier = &lib.families()[1];
+        assert!(!courier.has_bold() && !courier.has_italic());
+        assert_eq!(
+            courier.face_index(true, false),
+            None,
+            "没有粗体文件就是没有"
+        );
+    }
+
+    #[test]
+    fn a_family_without_a_regular_file_falls_back_to_the_file_it_has() {
+        let lib = library(vec![fake("Only Bold", true, false)]);
+        let found = lib.resolve("only bold", false, false).expect("用有的那个");
+        assert!(found.candidate.bold_face);
+        assert!(lib.resolve("Only Bold", true, false).is_ok());
+        assert_eq!(
+            lib.resolve("Only Bold", false, true).unwrap_err(),
+            FontProblem::NoStyle {
+                family: "Only Bold".to_owned(),
+                style: "斜体",
+                bold: false,
+                italic: true,
+            }
+        );
+    }
+
+    #[test]
+    fn the_chinese_name_is_the_family_and_the_english_name_an_alias() {
+        let lib = library(vec![
+            Candidate {
+                family_zh: Some("微软雅黑".to_owned()),
+                family_others: vec!["微軟正黑體".to_owned()],
+                has_hanzi: true,
+                ..fake("Microsoft YaHei", false, false)
+            },
+            Candidate {
+                // 粗体文件里没有写中文名：照样归进同一个族
+                has_hanzi: true,
+                ..fake("Microsoft YaHei", true, false)
+            },
+        ]);
+        let [yahei] = lib.families() else {
+            panic!("应该只有一个族：{:?}", names(&lib));
+        };
+        assert_eq!(yahei.family, "微软雅黑");
+        assert_eq!(yahei.aliases, ["Microsoft YaHei", "微軟正黑體"]);
+        assert!(yahei.cjk && yahei.has_bold());
+        for name in [
+            "微软雅黑",
+            "  microsoft yahei ",
+            "MICROSOFT YAHEI",
+            "微軟正黑體",
+        ] {
+            assert!(lib.find_family(name).is_some(), "{name}");
+        }
+        assert!(lib.find_family("").is_none());
+        assert!(
+            lib.find_family("雅黑").is_none(),
+            "名字要写全，不做模糊匹配"
+        );
+    }
+
+    #[test]
+    fn families_list_chinese_ones_first_then_sort_by_name() {
+        let lib = library(vec![
+            fake("Zeta", false, false),
+            fake("alpha", false, false),
+            Candidate {
+                family_zh: Some("宋体".to_owned()),
+                has_hanzi: true,
+                ..fake("SimSun", false, false)
+            },
+            fake("Beta", false, false),
+            Candidate {
+                family_zh: Some("黑体".to_owned()),
+                has_hanzi: true,
+                ..fake("SimHei", false, false)
+            },
+        ]);
+        // 汉字名按码点排：“宋”(5B8B) 在 “黑”(9ED1) 前面；西文名不分大小写
+        assert_eq!(names(&lib), ["宋体", "黑体", "alpha", "Beta", "Zeta"]);
+    }
+
+    #[test]
+    fn vertical_and_symbol_fonts_are_left_out() {
+        let lib = library(vec![
+            fake("Arial", false, false),
+            fake("@SimSun", false, false),
+            Candidate {
+                family_zh: Some("@宋体".to_owned()),
+                has_hanzi: true,
+                ..fake("SimSun", false, false)
+            },
+            // 既没有拉丁字母也没有常用汉字：Wingdings、Marlett 这类
+            Candidate {
+                has_latin: false,
+                ..fake("Wingdings", false, false)
+            },
+        ]);
+        assert_eq!(names(&lib), ["Arial"]);
+        // 列表里没有，按名字也选不到
+        assert!(lib.resolve("Wingdings", false, false).is_err());
+    }
+
+    #[test]
+    fn a_family_never_appears_twice() {
+        let lib = library(vec![
+            fake("Arial", false, false),
+            fake("ARIAL", true, false),
+            // 英文名不同、显示名（中文名）一样的两个族合成一个
+            Candidate {
+                family_zh: Some("方正".to_owned()),
+                has_hanzi: true,
+                ..fake("Founder A", false, false)
+            },
+            Candidate {
+                family_zh: Some("方正".to_owned()),
+                has_hanzi: true,
+                ..fake("Founder B", true, false)
+            },
+        ]);
+        let listed = names(&lib);
+        let mut unique: Vec<String> = listed.iter().map(|n| n.to_lowercase()).collect();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), listed.len(), "{listed:?}");
+        assert_eq!(listed, ["方正", "Arial"]);
+        let founder = lib.find_family("方正").unwrap();
+        assert!(founder.has_bold());
+        assert_eq!(founder.aliases, ["Founder A", "Founder B"]);
+    }
+
+    #[test]
+    fn a_license_that_forbids_embedding_is_reported_not_worked_around() {
+        let restricted = Candidate {
+            // fsType 2：受限制的许可，不能嵌入
+            fs_type: Some(2),
+            ..fake("Locked", false, false)
+        };
+        let lib = library(vec![
+            restricted,
+            fake("Open", false, false),
+            Candidate {
+                fs_type: Some(0),
+                ..fake("Open", true, false)
+            },
+        ]);
+        let locked = lib.find_family("Locked").unwrap();
+        assert!(!locked.embeddable);
+        assert!(lib.find_family("Open").unwrap().embeddable);
+        assert_eq!(
+            lib.resolve("locked", false, false).unwrap_err(),
+            FontProblem::NotEmbeddable {
+                family: "Locked".to_owned()
+            }
+        );
+        assert!(lib.resolve("Open", true, false).is_ok());
+    }
+
+    #[test]
+    fn missing_fonts_and_styles_have_plain_messages() {
+        let lib = library(vec![fake("Arial", false, false)]);
+        let message = |bold, italic, name| lib.resolve(name, bold, italic).unwrap_err().to_string();
+        assert_eq!(
+            message(false, false, "方正小标宋"),
+            "系统里没有“方正小标宋”这款字体"
+        );
+        assert_eq!(message(false, true, "arial"), "Arial 没有斜体");
+        assert_eq!(message(true, false, "Arial"), "Arial 没有粗体");
+        assert_eq!(message(true, true, "Arial"), "Arial 没有粗斜体");
+        // 粗斜体都要：族里有粗体没斜体就说没有斜体，有斜体没粗体就说没有粗体；
+        // 粗体、斜体各有、只是没有粗斜体的文件，才说没有粗斜体
+        let lib = library(vec![
+            fake("Bold Only", false, false),
+            fake("Bold Only", true, false),
+            fake("Italic Only", false, false),
+            fake("Italic Only", false, true),
+            fake("Split", false, false),
+            fake("Split", true, false),
+            fake("Split", false, true),
+        ]);
+        let problem = |name| lib.resolve(name, true, true).unwrap_err();
+        assert_eq!(problem("Bold Only").to_string(), "Bold Only 没有斜体");
+        assert_eq!(problem("Italic Only").to_string(), "Italic Only 没有粗体");
+        assert_eq!(problem("Split").to_string(), "Split 没有粗斜体");
+        assert!(matches!(
+            problem("Bold Only"),
+            FontProblem::NoStyle {
+                bold: false,
+                italic: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            problem("Italic Only"),
+            FontProblem::NoStyle {
+                bold: true,
+                italic: false,
+                ..
+            }
+        ));
+        let locked = library(vec![Candidate {
+            fs_type: Some(2),
+            ..fake("Locked", false, false)
+        }]);
+        assert!(
+            locked
+                .resolve("Locked", false, false)
+                .unwrap_err()
+                .to_string()
+                .ends_with("这款字体的许可不允许嵌入，换一款")
+        );
+    }
+
+    #[test]
+    fn the_system_family_list_is_sane_on_this_machine() {
+        let lib = FontLibrary::shared();
+        let families = lib.families();
+        if families.is_empty() {
+            return;
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for family in families {
+            assert!(!family.family.starts_with('@'), "{}", family.family);
+            assert!(
+                seen.insert(family.family.to_lowercase()),
+                "重复的族：{}",
+                family.family
+            );
+        }
+        // 有汉字的在前，各自按名字排
+        let first_plain = families
+            .iter()
+            .position(|f| !f.cjk)
+            .unwrap_or(families.len());
+        assert!(families[first_plain..].iter().all(|f| !f.cjk));
+        for group in [&families[..first_plain], &families[first_plain..]] {
+            assert!(group.windows(2).all(|pair| {
+                (pair[0].family.to_lowercase(), &pair[0].family)
+                    <= (pair[1].family.to_lowercase(), &pair[1].family)
+            }));
+        }
+        assert!(std::ptr::eq(lib.families(), families), "第二次直接用算好的");
     }
 
     #[test]

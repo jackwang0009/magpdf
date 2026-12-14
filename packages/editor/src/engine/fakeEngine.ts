@@ -14,12 +14,16 @@ import type {
   EditDeleteParams,
   EditResult,
   EditSetStyleParams,
+  EditSetTextFontParams,
+  EditSetTextFontResult,
   EditSetTextParams,
   EditSetTextResult,
   EditTransformParams,
   EditZOrderParams,
   FidelityCheckParams,
   FidelityResult,
+  FontSystemResult,
+  FontSubstitution,
   HistoryJumpParams,
   HistoryList,
   HistoryParams,
@@ -41,6 +45,7 @@ import type {
   RenderThumbnailParams,
   RenderThumbnailResult,
   RpcError,
+  SystemFont,
 } from '@magpdf/protocol';
 import {
   checkComponent as validateComponent,
@@ -82,6 +87,139 @@ export interface FakeObject {
 
 /** 假引擎改字时，写不出的字（非 ASCII）换成这个字体，和真引擎的第 3 级一样报“字体已替换”。 */
 export const FAKE_REPLACEMENT_FONT = 'SimHei';
+
+/**
+ * 假引擎的系统字体（`font.system`）：有汉字的在前，各自按族名排，和真引擎一样不再排。
+ * 假字体只覆盖 ASCII（有汉字的 `cjk` 款覆盖全部）；不许嵌入的两款、没有粗体或斜体的几款用来摆各种情形。
+ */
+export const FAKE_FONTS: readonly SystemFont[] = [
+  {
+    family: '微软雅黑',
+    aliases: ['Microsoft YaHei', 'MicrosoftYaHei'],
+    embeddable: true,
+    cjk: true,
+    bold: true,
+    italic: false,
+  },
+  {
+    family: '黑体',
+    aliases: ['SimHei'],
+    embeddable: true,
+    cjk: true,
+    bold: false,
+    italic: false,
+  },
+  {
+    family: '宋体',
+    aliases: ['SimSun', 'NSimSun'],
+    embeddable: true,
+    cjk: true,
+    bold: false,
+    italic: false,
+  },
+  {
+    family: '华文彩云',
+    aliases: ['STCaiyun'],
+    embeddable: false,
+    cjk: true,
+    bold: false,
+    italic: false,
+  },
+  {
+    family: 'Arial',
+    aliases: [],
+    embeddable: true,
+    cjk: false,
+    bold: true,
+    italic: true,
+  },
+  {
+    family: 'Segoe Script',
+    aliases: [],
+    embeddable: false,
+    cjk: false,
+    bold: true,
+    italic: false,
+  },
+  {
+    family: 'Times New Roman',
+    aliases: [],
+    embeddable: true,
+    cjk: false,
+    bold: true,
+    italic: true,
+  },
+  {
+    family: 'Verdana',
+    aliases: [],
+    embeddable: true,
+    cjk: false,
+    bold: true,
+    italic: false,
+  },
+];
+
+/** 假引擎里字体缺字时换上去的字体的族名（`ComponentInfo.substituted.font`）。 */
+export const FAKE_SUBSTITUTE_FAMILY = '黑体';
+
+/** 假字体的 PostScript 名字（PDF 里的字体名，`obj.get` 读到的）：英文别名或族名去掉空格，粗体、斜体加后缀。 */
+function postScriptName(font: SystemFont, bold: boolean, italic: boolean): string {
+  const ascii = [font.family, ...font.aliases].find((name) => /^[\x20-\x7e]+$/.test(name));
+  const style = bold && italic ? 'BoldItalic' : bold ? 'Bold' : italic ? 'Italic' : '';
+  return `${(ascii ?? 'Font').replace(/\s/g, '')}${style ? `-${style}` : ''}`;
+}
+
+/** 按族名或别名找假字体，不分大小写。 */
+function fakeFont(name: string): SystemFont | undefined {
+  const wanted = name.trim().toLowerCase();
+  return FAKE_FONTS.find((font) =>
+    [font.family, ...font.aliases].some((own) => own.toLowerCase() === wanted),
+  );
+}
+
+/** 假字体里没有的字：非 ASCII 的（空白除外），不重复，按出现的先后，最多 20 个；有汉字的假字体什么都有。 */
+function missingChars(font: SystemFont, content: string): string {
+  if (font.cjk) return '';
+  const seen = new Set<string>();
+  for (const char of content) {
+    if (/^[\x20-\x7e]$/.test(char) || /\s/.test(char)) continue;
+    seen.add(char);
+  }
+  return [...seen].slice(0, 20).join('');
+}
+
+interface FontProblem {
+  readonly kind: 'notFound' | 'notEmbeddable' | 'noStyle';
+  readonly message: string;
+}
+
+/** 选这款字体选不了的原因（和真引擎的 `FontProblem` 同一套说法）；能选时为 null。 */
+function fontProblem(name: string, bold: boolean, italic: boolean): FontProblem | null {
+  const font = fakeFont(name);
+  if (!font) return { kind: 'notFound', message: `系统里没有“${name}”这款字体` };
+  if (!font.embeddable) {
+    return {
+      kind: 'notEmbeddable',
+      message: `“${font.family}”这款字体的许可不允许嵌入，换一款`,
+    };
+  }
+  const lacks = (bold && !font.bold) || (italic && !font.italic);
+  if (!lacks) return null;
+  const style = bold && italic ? '粗斜体' : bold ? '粗体' : '斜体';
+  return { kind: 'noStyle', message: `${font.family} 没有${style}` };
+}
+
+/** 文本组件选的字体里缺字时的 `substituted`：选了字体（不是自动）、字体里没有这些字才有。 */
+function substitutionOf(comp: {
+  readonly type: string;
+  readonly params: ComponentValues;
+}): { readonly substituted: FontSubstitution } | null {
+  if (comp.type !== 'text') return null;
+  const name = String(comp.params.extra?.font ?? '').trim();
+  const font = name ? fakeFont(name) : undefined;
+  const chars = font ? missingChars(font, comp.params.content) : '';
+  return chars ? { substituted: { font: FAKE_SUBSTITUTE_FAMILY, chars } } : null;
+}
 
 export interface FakePage {
   readonly pageId: number;
@@ -141,6 +279,8 @@ export class FakeEngine {
   readonly transport = new FakeTransport();
   /** 修改命令的 `doc.changed` 和应答哪个先到界面：两条路没有先后保证，测试里两种都要走 */
   eventFirst = true;
+  /** 测试里设了它，`font.system` 就报这个错（读不到系统字体）；设回 null 恢复正常 */
+  fontSystemError: RpcError | null = null;
   private readonly documents = new Map<number, FakeDocument>();
   private nextDocId = 1;
 
@@ -274,6 +414,10 @@ export class FakeEngine {
         return this.details(params as ObjGetParams);
       case METHOD.EDIT_SET_TEXT:
         return this.setText(params as EditSetTextParams);
+      case METHOD.EDIT_SET_TEXT_FONT:
+        return this.setTextFont(params as EditSetTextFontParams);
+      case METHOD.FONT_SYSTEM:
+        return this.systemFonts();
       case METHOD.HISTORY_UNDO:
         return this.history(params as HistoryParams, 'undo');
       case METHOD.HISTORY_REDO:
@@ -354,7 +498,13 @@ export class FakeEngine {
       pickable: object.pickable ?? true,
       added: isAdded(object),
       ...(object.comp
-        ? { comp: { type: object.comp.type, params: { ...object.comp.params } } }
+        ? {
+            comp: {
+              type: object.comp.type,
+              params: { ...object.comp.params },
+              ...substitutionOf(object.comp),
+            },
+          }
         : {}),
       ...(object.image ? { image: { ...object.image } } : {}),
     }));
@@ -936,6 +1086,69 @@ export class FakeEngine {
     return { version: result.version, tier: ascii ? 1 : 3, fontReplaced: !ascii, font: after.font };
   }
 
+  /**
+   * 改文字的字体、字号：族名按系统字体找，粗体、斜体要这个族有；字体里缺这段文字里的字时不换字体，
+   * 报 `E_FONT_UNUSABLE`（和真引擎一样不悄悄替换）。返回的字体名和再读一次读到的一样。
+   */
+  private setTextFont(params: EditSetTextFontParams): EditSetTextFontResult {
+    const document = this.document(params.docId);
+    const [index, [object]] = [...this.locate(document, params.baseVersion, [params.id])][0]!;
+    const before = object?.text;
+    if (!object || object.kind !== 'text' || object.comp || !before) {
+      throw invalid(`对象 ${params.id} 不是文字`);
+    }
+    if (!params.font && params.size == null) throw invalid('font、size 至少要给一样');
+    if (params.size != null && !(params.size >= 4 && params.size <= 200)) {
+      throw invalid('size 要在 4–200 之间');
+    }
+    if (before.reason) {
+      const error: RpcError = { code: ERROR_CODE.E_TEXT_NOT_EDITABLE, message: before.reason };
+      throw error;
+    }
+    let font = before.font;
+    if (params.font) {
+      const { family, bold, italic } = params.font;
+      const problem = fontProblem(family, bold, italic);
+      if (problem) {
+        const error: RpcError = {
+          code:
+            problem.kind === 'notEmbeddable'
+              ? ERROR_CODE.E_FONT_NOT_EMBEDDABLE
+              : ERROR_CODE.E_FONT_UNUSABLE,
+          message: problem.message,
+        };
+        throw error;
+      }
+      const chosen = fakeFont(family)!;
+      const missing = missingChars(chosen, before.content);
+      if (missing) {
+        const error: RpcError = {
+          code: ERROR_CODE.E_FONT_UNUSABLE,
+          message: `“${chosen.family}”里没有“${missing}”这几个字，不能用它写这段文字`,
+        };
+        throw error;
+      }
+      font = postScriptName(chosen, bold, italic);
+    }
+    const after = { ...before, font, size: params.size ?? before.size };
+    const result = this.commit(document, {
+      label: '改字体字号',
+      pages: [index],
+      forward: () => {
+        object.text = after;
+      },
+      backward: () => {
+        object.text = before;
+      },
+    });
+    return { version: result.version, font: after.font, size: after.size };
+  }
+
+  private systemFonts(): FontSystemResult {
+    if (this.fontSystemError) throw this.fontSystemError;
+    return { fonts: FAKE_FONTS.map((font) => ({ ...font, aliases: [...font.aliases] })) };
+  }
+
   private checkVersion(document: FakeDocument, baseVersion: number): void {
     if (baseVersion === document.version) return;
     const conflict: RpcError = {
@@ -1034,7 +1247,7 @@ function invalid(detail: string): RpcError {
 /** 和真引擎一样：条码只认 ASCII（文本什么字都行）；不合法时报 `E_COMP_INVALID`，`data.checks` 标出参数。 */
 function checkComponent(type: string, params: ComponentValues): void {
   if (!isPlaceable(type)) throw invalid(`不认识组件类型 ${type}`);
-  const problem = validateComponent(type, params);
+  const problem = validateComponent(type, params) ?? textFontProblem(type, params);
   if (!problem) return;
   const error: RpcError = {
     code: ERROR_CODE.E_COMP_INVALID,
@@ -1042,6 +1255,26 @@ function checkComponent(type: string, params: ComponentValues): void {
     data: { checks: [{ severity: 'error', ...problem }] },
   };
   throw error;
+}
+
+/**
+ * 文本组件选的字体选不了（系统里没有、没有要的粗体斜体、不许嵌入）：和真引擎一样按参数报，
+ * 字体的问题标在 `extra.font`，缺粗体、斜体标在对应的开关上。没选字体（自动）的没有问题。
+ */
+function textFontProblem(
+  type: string,
+  params: ComponentValues,
+): { readonly key: string; readonly message: string } | null {
+  if (type !== 'text') return null;
+  const name = String(params.extra?.font ?? '').trim();
+  if (!name) return null;
+  const bold = params.extra?.bold === true;
+  const italic = params.extra?.italic === true;
+  const problem = fontProblem(name, bold, italic);
+  if (!problem) return null;
+  if (problem.kind !== 'noStyle') return { key: 'extra.font', message: problem.message };
+  const key = bold && !fakeFont(name)?.bold ? 'extra.bold' : 'extra.italic';
+  return { key, message: problem.message };
 }
 
 /** 包围盒的四个角按矩阵变换之后的包围盒。 */
