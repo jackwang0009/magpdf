@@ -89,7 +89,10 @@ export function StatusBar() {
       </span>
       <span className="mg-status-grow" />
       {statusMessage ? (
-        <span className="mg-status-message" role="status">
+        <span
+          className={`mg-status-message${statusMessage.tone === 'warning' ? ' is-warning' : ''}`}
+          role="status"
+        >
           {statusMessage.text}
         </span>
       ) : null}

@@ -7,6 +7,7 @@ import type {
   DocSaveResult,
   EditResult,
   PageExtractResult,
+  PrintCheck,
   PrintPreview,
   PrinterCapabilities,
   PrinterInfo,
@@ -67,6 +68,8 @@ export function createEngineHost(): EngineSession | null {
       invoke<PrinterCapabilities>('printer_capabilities', { params }),
     printerProperties: (params) => invoke<string | null>('printer_properties', { params }),
     printPreview: (params) => invoke<PrintPreview>('print_preview', { params }),
+    // 打印前条码检查：一页一页地问，打印对话框里用，按网格拆分之后也自动查新文档
+    printCheck: (params) => invoke<PrintCheck>('print_check', { params }),
     startPrint: (params) => invoke<number | null>('print_start', { params }),
     cancelJob: (jobId) => invoke('cancel_job', { jobId }),
     // 用户点了窗口的关闭按钮：主进程先不关，等外壳问过要不要保存。先回一声“收到了”，不然主进程过几秒就直接关

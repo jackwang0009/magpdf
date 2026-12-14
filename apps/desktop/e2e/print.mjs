@@ -2,8 +2,9 @@
  * 端到端：打印（方案 9.4、11.7，《交互设计》6.3）。用系统自带的 Microsoft Print to PDF 真打一遍：
  *   三页 A4（每页中间一块颜色：红、绿、蓝）→ 文件 > 打印… → 选 Microsoft Print to PDF → 预览出来，内容没有
  *   超出可打印区域，不出提示条 → 缩放改成 400%：预览里标出被裁掉的部分 → 改回实际大小 → 页码填“3, 1-2”，预览
- *   的第一张是蓝的 → 打印：对话框关掉，任务进程做完，状态栏“已发送到打印机，共 3 页” → 再开一个实例打开打出来
- *   的 PDF：三页 A4，顺序是蓝、红、绿 → 这台打印机的纸张记进了 settings.json。
+ *   的第一张是蓝的 → 等预览下面的条码检查查完（三页色块，没有条码：“没有找到条码。”）→ 打印：不出确认条，
+ *   对话框关掉，任务进程做完，状态栏“已发送到打印机，共 3 页” → 再开一个实例打开打出来的 PDF：三页 A4，顺序是
+ *   蓝、红、绿 → 这台打印机的纸张记进了 settings.json。条码有问题时的确认条、清单、预览上的框见 barcode-check.mjs。
  *
  * 打印到文件的打印机本来要弹“另存为”，这里用 MAGPDF_PRINT_OUTPUT 直接指定输出文件。机器上没有
  * Microsoft Print to PDF 时跳过（退出码 0，打印一行说明）。
@@ -204,8 +205,21 @@ async function printFromDialog() {
     );
     summary.previewCenter = await previewOf('预览的第一张是第 3 页（蓝）', COLORS[2][1]);
 
-    // 5. 点“打印”：对话框关掉，任务进程做完，状态栏说发出去了
+    // 5. 点“打印”之前等预览下面的条码检查查完：改了页码要重新查这三页，三页色块上没有条码，结论是“没有找到条码。”。
+    // 还没查完时点“打印”会出确认条、对话框不关，所以一定要等到结论再点；这时不出确认条，对话框关掉，
+    // 任务进程做完，状态栏说发出去了
+    const checkStart = Date.now();
+    await waitFor(
+      '条码检查查完，没有找到条码',
+      async () =>
+        (await dialog.locator('.mg-print-check-headline').allTextContents()).join('') ===
+        '没有找到条码。',
+      60_000,
+      100,
+    );
+    summary.checkWaitSeconds = Number(((Date.now() - checkStart) / 1000).toFixed(1));
     await dialog.locator('button[type="submit"]').click();
+    assert.equal(await dialog.locator('.mg-print-confirm').count(), 0, '没有条码问题，不出确认条');
     await dialog.waitFor({ state: 'detached', timeout: 10_000 });
     await waitFor(
       '状态栏说发出去了',

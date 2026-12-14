@@ -376,6 +376,25 @@ export function installEditTimer(page) {
   });
 }
 
+/**
+ * 在页面里记下状态栏上出现过的每一条消息。状态栏的消息几秒后自己消失（界面里是 4 秒），隔一会儿看一眼的话，
+ * 一闪而过的中间状态和结论都可能错过；订阅 store 就一条也不会漏。每次调用在页面里装一个新的记录。
+ * 返回读记录的函数：按出现的先后，每条是 `{ text, at }`（`at` 是页面的 `performance.now()`，毫秒）；
+ * 同一句话说了两次记两条。
+ */
+export async function watchStatus(page) {
+  await page.evaluate(() => {
+    const log = (window.__statusLog = []);
+    let last = null;
+    window.__magpdf.store.subscribe((state) => {
+      const message = state.statusMessage;
+      if (message && message !== last) log.push({ text: message.text, at: performance.now() });
+      last = message;
+    });
+  });
+  return () => page.evaluate(() => window.__statusLog.slice());
+}
+
 /** 一组数的中位数、P95（最近秩）和最大值，保留一位小数。 */
 export function summarize(values) {
   const sorted = [...values].sort((a, b) => a - b);

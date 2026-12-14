@@ -1,0 +1,23 @@
+[package]
+name = "zxing-sys"
+description = "ZXing-C++（third_party/zxing-cpp，Apache-2.0）的 Rust 绑定：编成静态库，只用识别和 C 接口，外加一层最小的安全封装"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+links = "zxing"
+build = "build.rs"
+
+[dependencies]
+thiserror.workspace = true
+
+[build-dependencies]
+cc.workspace = true
+
+[dev-dependencies]
+# 测试用 Zint 的矢量输出填出像素图，不往仓库里放二进制图片
+zint-sys.workspace = true
+
+[lints]
+workspace = true

@@ -2,14 +2,17 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
-import type { PrinterCapabilities, PrinterInfo } from '@magpdf/protocol';
+import type { CheckedBarcode, PrinterCapabilities, PrinterInfo } from '@magpdf/protocol';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { canvasRegistry } from '../canvas/canvasController';
+import type { CanvasController } from '../canvas/canvasController';
 import type { DocumentEditor } from '../document/documentEditor';
 import { format, t } from '../i18n';
 import { createEditorStore } from '../store/editorStore';
 import type { EditorStore } from '../store/editorStore';
+import { summarizeChecks } from './barcodeCheck';
 import { EditorShell } from './EditorShell';
-import type { EditorHost, PrintHost } from './editorHost';
+import type { BarcodeIssueReport, EditorHost, PrintHost } from './editorHost';
 
 declare global {
   // React 要求测试环境显式声明支持 act()
@@ -332,5 +335,169 @@ describe('外壳：打印', () => {
     await mount({ host: undefined, store });
     expect(await pressPrint()).toBe(true);
     expect(dialogs()).toHaveLength(0);
+  });
+});
+
+describe('外壳：拆分之后的条码检查结果', () => {
+  function barcodeOf(text: string, patch: Partial<CheckedBarcode> = {}): CheckedBarcode {
+    return {
+      symbology: 'code128',
+      text,
+      rect: [10, 20, 110, 60],
+      moduleMm: 0.2,
+      problems: [{ kind: 'unreadable' }],
+      ...patch,
+    };
+  }
+
+  /** 宿主能报条码检查的结果：`report` 是宿主往外壳里报一份结果。 */
+  function hostReporting(engineIds: readonly string[]) {
+    let listener: ((report: BarcodeIssueReport) => void) | null = null;
+    const host: EditorHost = {
+      ...hostWith(undefined, engineIds),
+      onBarcodeIssues: (next) => {
+        listener = next;
+        return () => {
+          listener = null;
+        };
+      },
+    };
+    return {
+      host,
+      subscribed: () => listener !== null,
+      report: (report: BarcodeIssueReport) => act(() => listener?.(report)),
+    };
+  }
+
+  const issueReport = (documentId = 'engine-2'): BarcodeIssueReport => ({
+    documentId,
+    summary: summarizeChecks([
+      { ok: true, page: 1, barcodes: [barcodeOf('AAA')] },
+      { ok: true, page: 3, barcodes: [barcodeOf('BBB'), barcodeOf('OK', { problems: [] })] },
+    ]),
+  });
+
+  const barcodeDialog = () => document.querySelector('.mg-barcode-dialog');
+  const rows = () => [...document.querySelectorAll<HTMLButtonElement>('.mg-barcode-issue')];
+
+  /** 当前页在拆分出来的文档（engine-2）里，用户正看着别的文档（engine-1）。 */
+  async function mountTwoDocuments() {
+    const store = createEditorStore();
+    store.getState().openDocument(snapshot('engine-1'));
+    store.getState().openDocument(snapshot('engine-2', 6));
+    const reporting = hostReporting(['engine-1', 'engine-2']);
+    await mount({ host: reporting.host, store });
+    // 工作台挂载时会把最后建的标签页当成当前的：这里再切回第一份
+    await act(async () => {
+      store.getState().activateDocument('engine-1');
+    });
+    await settle();
+    expect(store.getState().activeDocumentId).toBe('engine-1');
+    return { store, ...reporting };
+  }
+
+  it('宿主报了问题：弹“条码检查”对话框，一句说明、问题数和清单', async () => {
+    const { report } = await mountTwoDocuments();
+    expect(barcodeDialog()).toBeNull();
+    await report(issueReport());
+    const dialog = barcodeDialog()!;
+    expect(dialog).not.toBeNull();
+    expect(dialog.getAttribute('aria-label')).toBe(t.barcodeCheck.title);
+    expect(dialog.querySelector('.mg-dialog-title')?.textContent).toBe('条码检查');
+    const text = dialog.textContent ?? '';
+    expect(text).toContain(
+      '按 203 dpi 的标签打印机、实际大小检查。打印时会按选的打印机再检查一遍。',
+    );
+    expect(text).toContain('有 2 个条码可能扫不出：');
+    expect(rows().map((row) => row.getAttribute('aria-label'))).toEqual([
+      '第 2 页\u3000Code 128\u3000“AAA”\u3000打印后可能扫不出',
+      '第 4 页\u3000Code 128\u3000“BBB”\u3000打印后可能扫不出',
+    ]);
+    expect([...dialog.querySelectorAll('button')].some((b) => b.textContent === '关闭')).toBe(true);
+  });
+
+  it('点一行：编辑器切到那份文档、翻到那一页（当前页和画布都跟过去），对话框关掉', async () => {
+    const { store, report } = await mountTwoDocuments();
+    const scrollToPage = vi.fn();
+    canvasRegistry.set('engine-2', { scrollToPage } as unknown as CanvasController);
+    try {
+      await report(issueReport());
+      act(() => rows()[1]!.click());
+      // 工作台随后才把标签页切过去，等它在 act 里做完
+      await settle();
+      expect(store.getState().activeDocumentId).toBe('engine-2');
+      expect(store.getState().documents['engine-2']!.currentPage).toBe(3);
+      expect(scrollToPage).toHaveBeenCalledWith(3);
+      expect(barcodeDialog()).toBeNull();
+    } finally {
+      canvasRegistry.delete('engine-2');
+    }
+  });
+
+  it('画布这一刻还没挂上（刚切过来的文档）：隔一会儿看一次，挂上了就滚到那一页', async () => {
+    const { store, report } = await mountTwoDocuments();
+    await report(issueReport());
+    // 把工作台自己建的那个画布摘掉，模拟还没挂上
+    const mounted = canvasRegistry.get('engine-2');
+    canvasRegistry.delete('engine-2');
+    act(() => rows()[0]!.click());
+    expect(store.getState().activeDocumentId).toBe('engine-2');
+    expect(store.getState().documents['engine-2']!.currentPage).toBe(1);
+    const scrollToPage = vi.fn();
+    canvasRegistry.set('engine-2', { scrollToPage } as unknown as CanvasController);
+    try {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 120));
+      });
+      expect(scrollToPage).toHaveBeenCalledWith(1);
+    } finally {
+      if (mounted) canvasRegistry.set('engine-2', mounted);
+      else canvasRegistry.delete('engine-2');
+    }
+  });
+
+  it('“关闭”按钮和 Esc 都只关对话框，不翻页', async () => {
+    const { store, report } = await mountTwoDocuments();
+    await report(issueReport());
+    const close = [
+      ...document.querySelectorAll<HTMLButtonElement>('.mg-barcode-dialog button'),
+    ].find((b) => b.textContent === '关闭')!;
+    act(() => close.click());
+    expect(barcodeDialog()).toBeNull();
+    expect(store.getState().activeDocumentId).toBe('engine-1');
+
+    await report(issueReport());
+    expect(barcodeDialog()).not.toBeNull();
+    act(() => {
+      barcodeDialog()!.dispatchEvent(new Event('cancel', { cancelable: true }));
+    });
+    expect(barcodeDialog()).toBeNull();
+    expect(store.getState().activeDocumentId).toBe('engine-1');
+    expect(store.getState().documents['engine-2']!.currentPage).toBe(0);
+  });
+
+  it('文档在对话框开着时被关掉了：点一行不会切到不存在的文档', async () => {
+    const { store, report } = await mountTwoDocuments();
+    await report(issueReport());
+    act(() => store.getState().closeDocument('engine-2'));
+    // 工作台随后才把标签页摘掉，等它在 act 里做完
+    await settle();
+    act(() => rows()[0]!.click());
+    await settle();
+    expect(store.getState().activeDocumentId).toBe('engine-1');
+    expect(barcodeDialog()).toBeNull();
+  });
+
+  it('外壳卸载之后不再订阅宿主的检查结果；宿主没有这一项时也能正常挂载', async () => {
+    const { subscribed } = await mountTwoDocuments();
+    expect(subscribed()).toBe(true);
+    act(() => root?.unmount());
+    root = null;
+    expect(subscribed()).toBe(false);
+
+    const store = createEditorStore();
+    store.getState().openDocument(snapshot('engine-1'));
+    await mount({ host: hostWith(undefined, ['engine-1']), store });
+    expect(barcodeDialog()).toBeNull();
   });
 });

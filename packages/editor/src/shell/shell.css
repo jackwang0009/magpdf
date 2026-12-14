@@ -200,6 +200,10 @@
 .mg-status-message {
   color: var(--mg-success);
 }
+/* 要注意的结果（如拆分之后查出条码有问题）：不用表示成功的绿色 */
+.mg-status-message.is-warning {
+  color: var(--mg-search-highlight);
+}
 .mg-status-ocr {
   color: var(--mg-text-muted);
 }
@@ -1954,13 +1958,31 @@ button.mg-history-step:not(:disabled):hover {
   width: 780px;
   max-width: 94vw;
 }
+/* 窗口矮的时候只有中间那一块滚动，“仍然打印吗”和按钮一排始终看得见 */
+.mg-print-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+.mg-print-dialog > .mg-dialog-title {
+  flex: none;
+}
+.mg-print-dialog > form {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
 .mg-print-body {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 360px;
+  flex: 1 1 auto;
   gap: 14px;
-  max-height: calc(85vh - 110px);
+  min-height: 0;
   padding: 10px;
   overflow-y: auto;
+}
+.mg-print-dialog > form > :not(.mg-print-body) {
+  flex: none;
 }
 .mg-print-settings {
   display: grid;
@@ -2037,6 +2059,11 @@ button.mg-history-step:not(:disabled):hover {
 .mg-print-error {
   color: var(--mg-danger);
 }
+/* 状态词（“就绪”）不折行：中间的区域出滚动条、宽度变窄时也不被挤成两行 */
+.mg-print-status {
+  flex: none;
+  white-space: nowrap;
+}
 .mg-print-status-ready {
   color: var(--mg-success);
 }
@@ -2048,7 +2075,7 @@ button.mg-history-step:not(:disabled):hover {
   color: var(--mg-danger);
 }
 .mg-print-info,
-.mg-print-check,
+.mg-print-option,
 .mg-print-choice > label {
   display: flex;
   align-items: center;
@@ -2226,6 +2253,150 @@ button.mg-history-step:not(:disabled):hover {
   color: var(--mg-danger);
   font-size: var(--mg-font-size-small);
   text-align: center;
+}
+/* 打印前条码检查（《交互设计》6.3）：预览上有问题的条码画个框，点中的加重 */
+.mg-print-barcode-mark {
+  fill: none;
+  stroke: var(--mg-danger);
+  stroke-width: 1.5;
+}
+.mg-print-barcode-mark.is-selected {
+  fill: color-mix(in srgb, var(--mg-danger) 16%, transparent);
+  stroke-width: 3;
+}
+/* 预览下面的检查结果：一行进度或结论，有问题的条码列在下面 */
+.mg-print-check {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  padding-top: 6px;
+  border-top: 1px solid var(--mg-line);
+}
+.mg-print-check-headline {
+  margin: 0;
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
+}
+.mg-print-check-headline.has-issues {
+  color: var(--mg-danger);
+}
+.mg-barcode-issues {
+  display: grid;
+  gap: 2px;
+  max-height: 140px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+.mg-barcode-issues > li {
+  min-width: 0;
+}
+/* 每行固定两层：上一层是页码、码制、内容（不换行），下一层是原因（小一号、淡一点，放不下时换行） */
+.mg-barcode-issue {
+  box-sizing: border-box;
+  display: block;
+  width: 100%;
+  padding: 3px 6px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background: var(--mg-cell-background);
+  color: var(--mg-text);
+  font: inherit;
+  text-align: start;
+  cursor: default;
+}
+.mg-barcode-issue:hover {
+  background: var(--mg-control-active);
+}
+.mg-barcode-issue.is-selected {
+  border-color: var(--mg-danger);
+  background: var(--mg-control-active);
+}
+.mg-barcode-issue:focus-visible {
+  outline: 2px solid var(--mg-accent);
+  outline-offset: -2px;
+}
+.mg-barcode-issue-head {
+  display: flex;
+  gap: 12px;
+  min-width: 0;
+  white-space: nowrap;
+}
+.mg-barcode-issue-page,
+.mg-barcode-issue-kind {
+  flex: none;
+}
+/* 内容放不下时用省略号截断，完整的内容在鼠标提示里 */
+.mg-barcode-issue-text {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mg-barcode-issue-reason {
+  display: block;
+  margin-top: 1px;
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
+  overflow-wrap: anywhere;
+}
+/* 一个条码有几个问题时，每个问题是一块：放不下只在问题之间换行，不在一个问题的中间断开 */
+.mg-barcode-problem {
+  display: inline-block;
+}
+/* 数字和单位（“0.24 mm”）之间不换行 */
+.mg-nowrap {
+  white-space: nowrap;
+}
+/*
+ * 点“打印”时条码有问题或者还没查完：再问一次。确认条盖在“取消”“打印”那一排上，那一排藏起来（还占着地方），
+ * 所以对话框的位置和大小都不变；句子特别长要换行时，确认条往上长，盖住上面一点，不把对话框撑高。
+ */
+.mg-print-bottom {
+  position: relative;
+}
+.mg-print-actions.is-covered > * {
+  visibility: hidden;
+}
+.mg-print-confirm {
+  position: absolute;
+  right: 10px;
+  bottom: 5px;
+  left: 10px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: calc(100% - 10px);
+  padding: 3px 8px;
+  border: 1px solid var(--mg-search-highlight);
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--mg-search-highlight) 16%, var(--mg-panel));
+}
+.mg-print-confirm p {
+  flex: 1;
+  margin: 0;
+}
+.mg-print-confirm button {
+  flex: none;
+  min-width: 80px;
+  height: var(--mg-row-height);
+}
+/* 拆分之后自动检查条码查出问题：结果对话框 */
+.mg-barcode-dialog {
+  width: 520px;
+  max-width: 94vw;
+}
+.mg-barcode-heading {
+  margin-bottom: 4px;
+  color: var(--mg-danger);
+}
+.mg-barcode-dialog-list {
+  padding: 0 10px 4px;
+}
+.mg-barcode-dialog .mg-barcode-issues {
+  max-height: 46vh;
 }
 .mg-print-actions {
   align-items: center;

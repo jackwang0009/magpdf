@@ -4243,6 +4243,948 @@ async fn print_preview_refuses_bad_arguments_and_caps_the_width() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ---- 打印前的条码检查（`print.check`）----
+
+/// 条码检查的参数：没有打印设置（`sheet` 是 null）时纸张就是页面本身，按 203 dpi 的标签打印机算。
+fn check_params(doc_id: u64) -> Value {
+    json!({
+        "docId": doc_id, "pageId": 0,
+        "sheet": null,
+        "dpi": [203, 203],
+        "annotations": "docAndAnnots",
+        "label": true,
+    })
+}
+
+/// 有打印设置的：纸张 `paper`，可打印区域 `printable`（左、上、右、下），实际大小，没有偏移。
+fn check_params_on(doc_id: u64, paper: [f64; 2], printable: [f64; 4]) -> Value {
+    let mut params = check_params(doc_id);
+    params["sheet"] = json!({
+        "paper": paper, "printable": printable,
+        "scale": { "mode": "actual" }, "offsetMm": [0, 0],
+    });
+    params
+}
+
+/// 新建一页 `size`（宽、高，pt）的空白页，按 `(类型, 参数, 左上角)` 放上组件，返回 docId。
+async fn blank_with_components(
+    engine: &mut Engine,
+    dir: &std::path::Path,
+    name: &str,
+    size: [f64; 2],
+    components: &[(&str, Value, [f64; 2])],
+) -> u64 {
+    let path = dir.join(name);
+    engine
+        .call(
+            method::DOC_CREATE_BLANK,
+            json!({ "path": path, "width": size[0], "height": size[1] }),
+        )
+        .await;
+    let doc_id = open_path(engine, &path.to_string_lossy()).await;
+    for (version, (kind, params, at)) in components.iter().enumerate() {
+        engine
+            .edit(
+                method::COMP_PLACE,
+                json!({
+                    "docId": doc_id, "baseVersion": version, "pageId": 0, "type": kind,
+                    "params": params, "at": at,
+                }),
+            )
+            .await;
+    }
+    doc_id
+}
+
+/// 条码组件的白色底比符号多出来的静区（四边各多少 pt）：QR 四边各 4 个模块，Data Matrix 各 1 个，Code 128 没有；
+/// QR 和 Data Matrix 的模块都是 0.5 mm。
+fn quiet_zone(kind: &str) -> f64 {
+    let module = 0.5 / MM_PER_PT;
+    match kind {
+        "qr" => 4.0 * module,
+        "datamatrix" => module,
+        _ => 0.0,
+    }
+}
+
+/// 页面上第 `index` 个组件里符号（条、模块）的外接矩形，去掉了白色的静区（页面坐标：左、下、右、上，y 向上）：
+/// 检查量出来的是符号本身。
+async fn component_bbox(engine: &mut Engine, doc_id: u64, index: usize) -> [f64; 4] {
+    let objects = engine.objects(doc_id).await;
+    let components: Vec<&Value> = objects.iter().filter(|o| o.get("comp").is_some()).collect();
+    let component = components[index];
+    let quiet = quiet_zone(component["comp"]["type"].as_str().unwrap());
+    let [left, bottom, right, top] = bbox(component);
+    [left + quiet, bottom + quiet, right - quiet, top - quiet]
+}
+
+/// 页面坐标的矩形换成纸上的矩形：纸和页面一样大、不转（左、上、右、下，y 向下）。
+fn upright([left, bottom, right, top]: [f64; 4], page_height: f64) -> [f64; 4] {
+    [left, page_height - top, right, page_height - bottom]
+}
+
+#[track_caller]
+fn assert_rect_near(actual: &Value, expected: [f64; 4], tolerance: f64, what: &str) {
+    let rect: Vec<f64> = actual
+        .as_array()
+        .unwrap_or_else(|| panic!("{what}：rect 不是数组：{actual}"))
+        .iter()
+        .map(|v| v.as_f64().unwrap())
+        .collect();
+    assert_eq!(rect.len(), 4, "{what}：{actual}");
+    for (i, name) in ["左", "上", "右", "下"].into_iter().enumerate() {
+        assert!(
+            (rect[i] - expected[i]).abs() <= tolerance,
+            "{what}：{name}边应该是 {:.2}，实际是 {:.2}（整个矩形 {rect:?}，应该是 {expected:?}）",
+            expected[i],
+            rect[i]
+        );
+    }
+}
+
+/// 结果里找内容是 `text` 的那个条码。
+#[track_caller]
+fn barcode_with<'a>(result: &'a Value, text: &str) -> &'a Value {
+    result["barcodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["text"] == text)
+        .unwrap_or_else(|| panic!("结果里没有 {text}：{result}"))
+}
+
+/// 一个条码的 `problems` 里有没有这一种。
+fn has_problem(barcode: &Value, kind: &str) -> bool {
+    barcode["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["kind"] == kind)
+}
+
+/// 4 × 6 英寸的标签上放 Code 128、QR、Data Matrix 各一个：页面坐标里的位置（左上角）。
+fn label_components() -> Vec<(&'static str, Value, [f64; 2])> {
+    vec![
+        (
+            "code128",
+            json!({ "content": "BOX-0001", "size": 36.0 }),
+            [20.0, 400.0],
+        ),
+        ("qr", json!({ "content": "MAG-QR-0001" }), [20.0, 300.0]),
+        (
+            "datamatrix",
+            json!({ "content": "MAG-DM-0001" }),
+            [150.0, 300.0],
+        ),
+    ]
+}
+
+/// 1 pt 是多少 mm。
+const MM_PER_PT: f64 = 25.4 / 72.0;
+
+/// 页面上的条码找得到，内容、位置、模块宽度都对，没有问题；结果从上到下、从左到右；不动文档。
+#[tokio::test]
+async fn print_check_finds_each_barcode_with_its_text_position_and_module_width() {
+    let dir = std::env::temp_dir().join(format!("magpdf-check-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let doc_id = blank_with_components(
+        &mut engine,
+        &dir,
+        "labels.pdf",
+        [288.0, 432.0],
+        &label_components(),
+    )
+    .await;
+
+    let result = engine.call(method::PRINT_CHECK, check_params(doc_id)).await;
+    let barcodes = result["barcodes"].as_array().unwrap();
+    assert_eq!(barcodes.len(), 3, "{result}");
+    // 没有打印设置：纸张就是页面，页面落在整张纸上
+    assert_rect_near(
+        &result["placement"],
+        [0.0, 0.0, 288.0, 432.0],
+        0.01,
+        "placement",
+    );
+    assert_eq!(result["paper"], json!([288.0, 432.0]), "paper");
+    // 从上到下、从左到右：Code 128 在上面一行，QR 和 Data Matrix 在下面一行
+    let order: Vec<&str> = barcodes
+        .iter()
+        .map(|b| b["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(order, ["BOX-0001", "MAG-QR-0001", "MAG-DM-0001"]);
+
+    // 引擎自己放的组件，位置是知道的；模块宽度：Code 128 是 1 pt，QR 和 Data Matrix 是 0.5 mm
+    for (index, (text, symbology, module_mm)) in [
+        ("BOX-0001", "code128", MM_PER_PT),
+        ("MAG-QR-0001", "qrCode", 0.5),
+        ("MAG-DM-0001", "dataMatrix", 0.5),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let barcode = barcode_with(&result, text);
+        assert_eq!(barcode["symbology"], symbology, "{text}");
+        assert_eq!(barcode["problems"], json!([]), "{text}：{barcode}");
+        let bbox = component_bbox(&mut engine, doc_id, index).await;
+        assert_rect_near(&barcode["rect"], upright(bbox, 432.0), 1.0, text);
+        let measured = barcode["moduleMm"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("{text}：没有量出模块宽度：{barcode}"));
+        assert!(
+            (measured - module_mm).abs() <= 0.01,
+            "{text}：模块宽度应该是 {module_mm:.4} mm，量出 {measured:.4} mm"
+        );
+    }
+
+    let snapshot = engine
+        .call(method::DOC_SNAPSHOT, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(snapshot["version"], 3, "只读，版本号不变（放了三个组件）");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 缩得很小：模块宽度低于建议值是 `smallModule`（量出的宽度是缩放之后的），再小打印出来读不出来是 `unreadable`。
+#[tokio::test]
+async fn print_check_flags_small_modules_and_codes_that_no_longer_read() {
+    let dir = std::env::temp_dir().join(format!("magpdf-check-small-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let doc_id = blank_with_components(
+        &mut engine,
+        &dir,
+        "labels.pdf",
+        [288.0, 432.0],
+        &label_components(),
+    )
+    .await;
+    let scaled = |percent: f64, dpi: u32| {
+        let mut params = check_params_on(doc_id, [288.0, 432.0], [0.0, 0.0, 288.0, 432.0]);
+        params["sheet"]["scale"] = json!({ "mode": "custom", "percent": percent });
+        params["dpi"] = json!([dpi, dpi]);
+        params
+    };
+
+    // 缩到 30%、203 dpi：三个的模块都小于 0.25 mm，量出来的是缩放之后的宽度
+    let result = engine.call(method::PRINT_CHECK, scaled(30.0, 203)).await;
+    assert_eq!(result["barcodes"].as_array().unwrap().len(), 3, "{result}");
+    for (text, module_mm) in [
+        ("BOX-0001", MM_PER_PT * 0.3),
+        ("MAG-QR-0001", 0.5 * 0.3),
+        ("MAG-DM-0001", 0.5 * 0.3),
+    ] {
+        let barcode = barcode_with(&result, text);
+        let small = barcode["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["kind"] == "smallModule")
+            .unwrap_or_else(|| panic!("{text} 应该有 smallModule：{barcode}"));
+        assert_eq!(small["recommendedMm"].as_f64().unwrap(), 0.25, "{text}");
+        let measured = small["moduleMm"].as_f64().unwrap();
+        assert!(
+            (measured - module_mm).abs() <= 0.01,
+            "{text}：缩放之后的模块宽度应该是 {module_mm:.4} mm，量出 {measured:.4} mm"
+        );
+        assert_eq!(barcode["moduleMm"].as_f64().unwrap(), measured, "{text}");
+    }
+
+    // 600 dpi 的打印机缩到 40%：QR 的模块 0.2 mm 小于建议值，但有 4 个多点宽，打得出来也读得出来
+    let result = engine.call(method::PRINT_CHECK, scaled(40.0, 600)).await;
+    let qr = barcode_with(&result, "MAG-QR-0001");
+    assert!(has_problem(qr, "smallModule"), "{qr}");
+    assert!(!has_problem(qr, "unreadable"), "600 dpi 的点够细：{qr}");
+
+    // 缩到 5%：模块不到一个点，打印出来读不出来；页面本身还是读得出来的，所以三个都找得到
+    let result = engine.call(method::PRINT_CHECK, scaled(5.0, 600)).await;
+    assert_eq!(result["barcodes"].as_array().unwrap().len(), 3, "{result}");
+    for text in ["BOX-0001", "MAG-QR-0001", "MAG-DM-0001"] {
+        let barcode = barcode_with(&result, text);
+        assert!(has_problem(barcode, "unreadable"), "{text}：{barcode}");
+        assert!(has_problem(barcode, "smallModule"), "{text}：{barcode}");
+        assert!(!has_problem(barcode, "cut"), "{text}：{barcode}");
+    }
+
+    // 不是标签模式、300 dpi：打印网格比原页面粗，打印这一遍也要画（网格取打印机的分辨率，做边缘平滑）。
+    // 实际大小读得出来，缩到 5% 读不出来
+    let not_label = |percent: f64| {
+        let mut params = scaled(percent, 300);
+        params["label"] = json!(false);
+        params
+    };
+    let result = engine.call(method::PRINT_CHECK, not_label(100.0)).await;
+    assert_eq!(result["barcodes"].as_array().unwrap().len(), 3, "{result}");
+    for barcode in result["barcodes"].as_array().unwrap() {
+        assert_eq!(barcode["problems"], json!([]), "{barcode}");
+    }
+    let result = engine.call(method::PRINT_CHECK, not_label(5.0)).await;
+    for text in ["BOX-0001", "MAG-QR-0001", "MAG-DM-0001"] {
+        let barcode = barcode_with(&result, text);
+        assert!(has_problem(barcode, "unreadable"), "{text}：{barcode}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 偏移把条码推到纸外面或者可打印区域外面一半：`cut`；`cut` 的条码打印这一遍读不出来也不再算 `unreadable`。
+#[tokio::test]
+async fn print_check_flags_a_barcode_pushed_half_outside_the_printable_area() {
+    let dir = std::env::temp_dir().join(format!("magpdf-check-cut-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let doc_id = blank_with_components(
+        &mut engine,
+        &dir,
+        "one.pdf",
+        [288.0, 432.0],
+        &[("qr", json!({ "content": "MAG-QR-0001" }), [20.0, 300.0])],
+    )
+    .await;
+    let bbox = component_bbox(&mut engine, doc_id, 0).await;
+    let [left, _, right, _] = bbox;
+    let width = right - left;
+
+    // 没有偏移：整个在可打印区域里
+    let params = check_params_on(doc_id, [288.0, 432.0], [0.0, 0.0, 288.0, 432.0]);
+    let result = engine.call(method::PRINT_CHECK, params.clone()).await;
+    assert_eq!(barcode_with(&result, "MAG-QR-0001")["problems"], json!([]));
+
+    // 往左推到一半在纸外面
+    let mut pushed = params;
+    pushed["sheet"]["offsetMm"] = json!([-(left + width / 2.0) * MM_PER_PT, 0]);
+    let result = engine.call(method::PRINT_CHECK, pushed).await;
+    let barcode = barcode_with(&result, "MAG-QR-0001");
+    assert_eq!(barcode["problems"], json!([{ "kind": "cut" }]), "{barcode}");
+    let rect = &barcode["rect"];
+    assert!(
+        rect[0].as_f64().unwrap() < -5.0 && rect[2].as_f64().unwrap() > 5.0,
+        "一半在纸外面：{rect}"
+    );
+
+    // 可打印区域比纸小 10 pt：符号的左边在 25.7 pt，往左推 7 mm（19.8 pt）到 5.8 pt，压到了不可打印的边上，
+    // 但还在纸上
+    let mut params = check_params_on(doc_id, [288.0, 432.0], [10.0, 10.0, 278.0, 422.0]);
+    params["sheet"]["offsetMm"] = json!([-7.0, 0]);
+    let result = engine.call(method::PRINT_CHECK, params).await;
+    let barcode = barcode_with(&result, "MAG-QR-0001");
+    assert_eq!(barcode["problems"], json!([{ "kind": "cut" }]), "{barcode}");
+    assert!(
+        barcode["rect"][0].as_f64().unwrap() > 0.0,
+        "还在纸上：{barcode}"
+    );
+    // 不推的话在可打印区域里
+    let params = check_params_on(doc_id, [288.0, 432.0], [10.0, 10.0, 278.0, 422.0]);
+    let result = engine.call(method::PRINT_CHECK, params).await;
+    assert_eq!(barcode_with(&result, "MAG-QR-0001")["problems"], json!([]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 页面带 `/Rotate`、页面和纸张一横一竖（排版转 90°）时，`rect` 还是条码在纸上的位置。
+#[tokio::test]
+async fn print_check_rects_follow_the_page_rotation_and_the_layout_turn() {
+    let dir = std::env::temp_dir().join(format!("magpdf-check-rot-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let components = label_components();
+
+    // 竖的页转 90°（`/Rotate 90`）显示成横的，打到竖的纸上：排版再逆时针转 90°，两次抵消，位置和没转一样
+    let rotated = blank_with_components(
+        &mut engine,
+        &dir,
+        "rotated.pdf",
+        [288.0, 432.0],
+        &components,
+    )
+    .await;
+    let boxes = [
+        component_bbox(&mut engine, rotated, 0).await,
+        component_bbox(&mut engine, rotated, 1).await,
+        component_bbox(&mut engine, rotated, 2).await,
+    ];
+    engine
+        .edit(
+            method::PAGE_ROTATE,
+            json!({ "docId": rotated, "baseVersion": 3, "pageIds": [0], "angle": 90 }),
+        )
+        .await;
+    let result = engine
+        .call(
+            method::PRINT_CHECK,
+            check_params_on(rotated, [288.0, 432.0], [0.0, 0.0, 288.0, 432.0]),
+        )
+        .await;
+    assert_eq!(result["barcodes"].as_array().unwrap().len(), 3, "{result}");
+    for (text, bbox) in ["BOX-0001", "MAG-QR-0001", "MAG-DM-0001"]
+        .into_iter()
+        .zip(boxes)
+    {
+        assert_rect_near(
+            &barcode_with(&result, text)["rect"],
+            upright(bbox, 432.0),
+            1.0,
+            &format!("/Rotate 90 再转回来：{text}"),
+        );
+    }
+
+    // 同一页打到横的纸上：不用转，页面显示的位置（页面坐标 (x, y) 显示在 (y, x)）
+    let result = engine
+        .call(
+            method::PRINT_CHECK,
+            check_params_on(rotated, [432.0, 288.0], [0.0, 0.0, 432.0, 288.0]),
+        )
+        .await;
+    for (text, [left, bottom, right, top]) in ["BOX-0001", "MAG-QR-0001", "MAG-DM-0001"]
+        .into_iter()
+        .zip(boxes)
+    {
+        assert_rect_near(
+            &barcode_with(&result, text)["rect"],
+            [bottom, left, top, right],
+            1.0,
+            &format!("/Rotate 90：{text}"),
+        );
+    }
+
+    // 横的页（没有 /Rotate）打到竖的纸上：逆时针转 90°，页面显示的 (u, v) 到纸上的 (v, 宽 - u)
+    let landscape = blank_with_components(
+        &mut engine,
+        &dir,
+        "landscape.pdf",
+        [432.0, 288.0],
+        &[
+            (
+                "code128",
+                json!({ "content": "BOX-0001", "size": 36.0 }),
+                [20.0, 250.0],
+            ),
+            ("qr", json!({ "content": "MAG-QR-0001" }), [200.0, 200.0]),
+        ],
+    )
+    .await;
+    let result = engine
+        .call(
+            method::PRINT_CHECK,
+            check_params_on(landscape, [288.0, 432.0], [0.0, 0.0, 288.0, 432.0]),
+        )
+        .await;
+    assert_eq!(result["barcodes"].as_array().unwrap().len(), 2, "{result}");
+    for (index, text) in ["BOX-0001", "MAG-QR-0001"].into_iter().enumerate() {
+        let [left, bottom, right, top] = component_bbox(&mut engine, landscape, index).await;
+        // 页面显示：(x, 288 - y)；逆时针转 90° 之后：(288 - y, 432 - x)
+        let expected = [288.0 - top, 432.0 - right, 288.0 - bottom, 432.0 - left];
+        let barcode = barcode_with(&result, text);
+        assert_rect_near(
+            &barcode["rect"],
+            expected,
+            1.0,
+            &format!("横页打在竖纸上：{text}"),
+        );
+        assert_eq!(barcode["problems"], json!([]), "{text}：{barcode}");
+    }
+    assert_rect_near(
+        &result["placement"],
+        [0.0, 0.0, 288.0, 432.0],
+        0.01,
+        "placement",
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 没有条码的页（空白页、只有文字和图形的页）：`barcodes` 是空的。
+#[tokio::test]
+async fn print_check_finds_nothing_on_a_page_without_barcodes() {
+    let dir = std::env::temp_dir().join(format!("magpdf-check-none-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let plain = write_plain_pdf(
+        &dir,
+        "plain.pdf",
+        "[0 0 595.28 841.89]",
+        "1 0 0 rg 100 700 100 50 re f 0 0 0 rg 50 50 400 3 re f",
+        None,
+    );
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let blank = blank_with_components(&mut engine, &dir, "blank.pdf", [288.0, 432.0], &[]).await;
+    let plain = open_path(&mut engine, &plain).await;
+    for doc_id in [blank, plain] {
+        let result = engine.call(method::PRINT_CHECK, check_params(doc_id)).await;
+        assert_eq!(result["barcodes"], json!([]), "{result}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 参数不对、页不存在：报已有的 3005，不动文档。
+#[tokio::test]
+async fn print_check_refuses_bad_arguments() {
+    let dir = std::env::temp_dir().join(format!("magpdf-check-bad-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let doc_id = blank_with_components(
+        &mut engine,
+        &dir,
+        "labels.pdf",
+        [288.0, 432.0],
+        &label_components(),
+    )
+    .await;
+
+    let on_paper = |field: &str, value: Value| {
+        let mut params = check_params_on(doc_id, [288.0, 432.0], [0.0, 0.0, 288.0, 432.0]);
+        match field {
+            "paper" | "printable" | "scale" | "offsetMm" => params["sheet"][field] = value,
+            _ => params[field] = value,
+        }
+        params
+    };
+    let cases = [
+        ("没有的页", on_paper("pageId", json!(99))),
+        ("没有的文档", on_paper("docId", json!(4242))),
+        ("横向分辨率太低", on_paper("dpi", json!([49, 203]))),
+        ("纵向分辨率太低", on_paper("dpi", json!([203, 49]))),
+        ("横向分辨率太高", on_paper("dpi", json!([2401, 203]))),
+        ("纵向分辨率太高", on_paper("dpi", json!([203, 2401]))),
+        ("分辨率是 0", on_paper("dpi", json!([0, 0]))),
+        ("没有打印设置时分辨率也要查", {
+            let mut params = check_params(doc_id);
+            params["dpi"] = json!([203, 0]);
+            params
+        }),
+        ("纸张宽度是 0", on_paper("paper", json!([0, 432]))),
+        ("纸张大得离谱", on_paper("paper", json!([288, 90000]))),
+        (
+            "可打印区域是空的",
+            on_paper("printable", json!([100, 100, 100, 200])),
+        ),
+        (
+            "自定义比例是 0",
+            on_paper("scale", json!({ "mode": "custom", "percent": 0 })),
+        ),
+    ];
+    for (what, params) in cases {
+        let refused = engine.call_err(method::PRINT_CHECK, params).await;
+        assert_eq!(refused["code"], ErrorCode::InvalidArgument.code(), "{what}");
+    }
+    // 分辨率正好在边界上是可以的（不是标签模式：2400 dpi 按 600 dpi 的网格画，不用再画打印这一遍）
+    for dpi in [50, 2400] {
+        let mut params = on_paper("dpi", json!([dpi, dpi]));
+        params["label"] = json!(false);
+        let result = engine.call(method::PRINT_CHECK, params).await;
+        assert!(result["barcodes"].is_array(), "{dpi} dpi：{result}");
+    }
+    let snapshot = engine
+        .call(method::DOC_SNAPSHOT, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(snapshot["version"], 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 按网格把 `doc_id` 的第 1 页拆开（`page.extract` 取出这一页、交给任务进程拆，和界面的“按网格拆分”一样）：
+/// `grid` 是 `[列数, 行数]`，每格缩放到 `label`（宽、高，pt）的标签上，左页边距 `left` pt。返回拆出来的文档（已打开）。
+async fn split_into_labels(
+    engine: &mut Engine,
+    dir: &std::path::Path,
+    doc_id: u64,
+    name: &str,
+    grid: [u32; 2],
+    label: [f64; 2],
+    left: f64,
+) -> u64 {
+    let source = dir.join(format!("{name}-source.pdf"));
+    engine
+        .call(
+            method::PAGE_EXTRACT,
+            json!({ "docId": doc_id, "pageIds": [0], "path": source }),
+        )
+        .await;
+    let output = dir.join(format!("{name}.pdf"));
+    let spec = json!({
+        "kind": "splitGrid", "source": source, "output": output,
+        "cols": grid[0], "rows": grid[1],
+        "margins": { "top": 0.0, "right": 0.0, "bottom": 0.0, "left": left },
+        "labelSize": label,
+    });
+    let (lines, success) = finish_job(start_job(&spec));
+    assert!(success, "{lines:?}");
+    let opened = engine
+        .call(method::DOC_OPEN, json!({ "path": output }))
+        .await;
+    assert_eq!(opened["pageCount"], grid[0] * grid[1], "{opened}");
+    opened["docId"].as_u64().unwrap()
+}
+
+/// 按网格拆分会把条码缩得很小：A4 页上 6 个默认大小的 Code 128（模块 1 pt）按 3 × 2 拆成 30、25、20 mm 见方的标签，
+/// 缩到 20%、17%、13%，模块只有 0.07、0.06、0.05 mm。拆出来的每一页单独查（没有打印设置，203 dpi 的标签打印机）：
+/// 条码都找得到，位置和模块宽度对，报 `smallModule`。6 个条码在 A4 页上的小数位置各不相同，缩小之后落在像素里的位置
+/// （采样相位）也各不相同。原页面那一遍以前固定 600 dpi，这样的模块只有 1–1.7 个像素，有的页找得到、有的找不到，
+/// 界面说“没有找到条码”；现在小页面按 2400 dpi 渲染，模块有 4–7 个像素。
+#[tokio::test]
+async fn print_check_finds_the_barcodes_on_labels_shrunk_by_a_grid_split() {
+    let dir = std::env::temp_dir().join(format!("magpdf-check-shrunk-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+
+    let (page_width, page_height) = (595.28, 841.89);
+    // 每个条码在格子里的小数位置：横向、纵向各取一个，6 个互不相同
+    let phases = [0.0, 0.13, 0.29, 0.41, 0.57, 0.83];
+    let components: Vec<(&str, Value, [f64; 2])> = (0..6)
+        .map(|index| {
+            let (col, row) = ((index % 3) as f64, (index / 3) as f64);
+            (
+                "code128",
+                json!({ "content": format!("SAMPLE-{:04}", index + 1) }),
+                [
+                    12.0 + col * 198.0 + phases[index],
+                    page_height - 20.0 - row * 421.0 - phases[(index + 3) % 6],
+                ],
+            )
+        })
+        .collect();
+    let a4 = blank_with_components(
+        &mut engine,
+        &dir,
+        "a4.pdf",
+        [page_width, page_height],
+        &components,
+    )
+    .await;
+    let mut sources = Vec::new();
+    for index in 0..6 {
+        sources.push(component_bbox(&mut engine, a4, index).await);
+    }
+
+    // (标签边长 mm, 拆分时的左页边距 pt)：左页边距让同样的条码落在不同的小数位置
+    let mut found = 0;
+    for (label_mm, left) in [
+        (30.0, 0.0),
+        (25.0, 0.0),
+        (20.0, 0.0),
+        (30.0, 0.37),
+        (20.0, 0.71),
+    ] {
+        let label = label_mm / MM_PER_PT;
+        let name = format!("labels-{label_mm}-{left}");
+        let labels =
+            split_into_labels(&mut engine, &dir, a4, &name, [3, 2], [label, label], left).await;
+        // 一格有多大，缩多少：等比缩到放得下，居中
+        let cell = [(page_width - left) / 3.0, page_height / 2.0];
+        let scale = (label / cell[0]).min(label / cell[1]);
+        for (index, source) in sources.iter().enumerate() {
+            let what = format!("{label_mm} mm、左边距 {left} pt、第 {} 个", index + 1);
+            let mut params = check_params(labels);
+            params["pageId"] = json!(index);
+            let result = engine.call(method::PRINT_CHECK, params).await;
+            let barcodes = result["barcodes"].as_array().unwrap();
+            assert_eq!(barcodes.len(), 1, "{what}：{result}");
+            let barcode = &barcodes[0];
+            assert_eq!(barcode["symbology"], "code128", "{what}");
+            assert_eq!(
+                barcode["text"],
+                format!("SAMPLE-{:04}", index + 1),
+                "{what}"
+            );
+            found += 1;
+
+            // 模块是 1 pt，缩小之后就是 scale pt；实测差不到 0.0003 mm，断言放到 0.001 mm
+            let expected_mm = MM_PER_PT * scale;
+            let measured = barcode["moduleMm"]
+                .as_f64()
+                .unwrap_or_else(|| panic!("{what}：没有量出模块宽度：{barcode}"));
+            assert!(
+                (measured - expected_mm).abs() <= 0.001,
+                "{what}：模块宽度应该是 {expected_mm:.4} mm，量出 {measured:.4} mm"
+            );
+            // 模块比建议的 0.25 mm 小得多；203 dpi 的点是 0.125 mm，模块不到一个点，打出来读不出来
+            let small = barcode["problems"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|problem| problem["kind"] == "smallModule")
+                .unwrap_or_else(|| panic!("{what}：应该有 smallModule：{barcode}"));
+            assert_eq!(small["recommendedMm"].as_f64().unwrap(), 0.25, "{what}");
+            assert!(has_problem(barcode, "unreadable"), "{what}：{barcode}");
+            assert!(!has_problem(barcode, "cut"), "{what}：{barcode}");
+
+            // 位置：格子缩小之后居中放在标签上，条码在格子里的位置跟着缩
+            let [left_pt, bottom, right_pt, top] = *source;
+            let (cell_col, cell_row) = ((index % 3) as f64, (index / 3) as f64);
+            let x =
+                (label - cell[0] * scale) / 2.0 + (left_pt - (left + cell_col * cell[0])) * scale;
+            let y = (label - cell[1] * scale) / 2.0
+                + ((page_height - top) - cell_row * cell[1]) * scale;
+            assert_rect_near(
+                &barcode["rect"],
+                [
+                    x,
+                    y,
+                    x + (right_pt - left_pt) * scale,
+                    y + (top - bottom) * scale,
+                ],
+                0.1,
+                &what,
+            );
+        }
+    }
+    assert_eq!(found, 30);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 量一量原页面那一遍找得到的下限（不断言，只打印；要发布版才跑得快）：默认大小的 Code 128（模块 1 pt）缩到各种
+/// 模块宽度，放在 A4、A5、4 × 6 英寸、100 × 100 mm、30 × 30 mm 的页面上，每种 6 个小数位置，有几个找得到、
+/// 找得到的里面几个打印出来读不出（203 dpi、标签模式、没有打印设置）：
+/// `cargo test --release -p magpdf-engine-proc print_check_detection_limits -- --ignored --nocapture`。
+#[tokio::test]
+#[ignore = "只量下限"]
+async fn print_check_detection_limits() {
+    let dir = std::env::temp_dir().join(format!("magpdf-check-limit-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+
+    let pages: [(&str, [f64; 2]); 5] = [
+        ("A4", [595.28, 841.89]),
+        ("A5", [419.53, 595.28]),
+        ("4 × 6 英寸", [288.0, 432.0]),
+        ("100 × 100 mm", [100.0 / MM_PER_PT, 100.0 / MM_PER_PT]),
+        ("30 × 30 mm", [30.0 / MM_PER_PT, 30.0 / MM_PER_PT]),
+    ];
+    for (name, page) in pages {
+        let dpi = magpdf_print::barcode::grid::page_dpi(page);
+        eprintln!(
+            "== {name}，原页面那一遍 {dpi:.0} dpi（每个像素 {:.4} pt）",
+            72.0 / dpi
+        );
+        for module_mm in [0.2, 0.15, 0.12, 0.1, 0.09, 0.08, 0.07, 0.06, 0.05, 0.04] {
+            // 缩小的倍数：先在 `页面 / scale` 那么大的页上放默认大小的条码（模块 1 pt），再拆成一页（1 × 1，标签尺寸就是页面）
+            let scale = module_mm / MM_PER_PT;
+            let (width, height) = (156.0 * scale, 36.0 * scale);
+            let cols = (((page[0] - 6.0) / (width + 6.0)) as usize).clamp(1, 6);
+            let rows = 6_usize.div_ceil(cols);
+            if 4.0 + rows as f64 * (height + 4.0) > page[1] {
+                eprintln!("   模块 {module_mm} mm：页面放不下 6 个条码，跳过");
+                continue;
+            }
+            let pixel = 72.0 / dpi;
+            let components: Vec<(&str, Value, [f64; 2])> = (0..6)
+                .map(|index| {
+                    // 标签上的位置（pt，左上角）：每个条码比上一个多错开一点点，在一个像素里均匀地分散开
+                    let fraction =
+                        |step: f64, start: f64| (start + index as f64 * step).fract() * pixel;
+                    let x = 3.0 + (index % cols) as f64 * (width + 6.0) + fraction(0.618_034, 0.1);
+                    let y = 4.0 + (index / cols) as f64 * (height + 4.0) + fraction(0.381_966, 0.3);
+                    (
+                        "code128",
+                        json!({ "content": format!("SAMPLE-{:04}", index + 1) }),
+                        // 源页面是标签的 1 / scale 倍大，位置也放大
+                        [x / scale, (page[1] - y) / scale],
+                    )
+                })
+                .collect();
+            let source_size = [page[0] / scale, page[1] / scale];
+            let source = blank_with_components(
+                &mut engine,
+                &dir,
+                &format!("{name}-{module_mm}-large.pdf").replace(' ', "_"),
+                source_size,
+                &components,
+            )
+            .await;
+            let label = split_into_labels(
+                &mut engine,
+                &dir,
+                source,
+                &format!("{name}-{module_mm}").replace(' ', "_"),
+                [1, 1],
+                page,
+                0.0,
+            )
+            .await;
+            let started = Instant::now();
+            let result = engine.call(method::PRINT_CHECK, check_params(label)).await;
+            let barcodes = result["barcodes"].as_array().unwrap();
+            let unreadable = barcodes
+                .iter()
+                .filter(|barcode| has_problem(barcode, "unreadable"))
+                .count();
+            let measured: Vec<String> = barcodes
+                .iter()
+                .map(|barcode| {
+                    barcode["moduleMm"]
+                        .as_f64()
+                        .map_or("-".to_owned(), |mm| format!("{mm:.3}"))
+                })
+                .collect();
+            eprintln!(
+                "   模块 {module_mm} mm（{:.2} 个像素）：找到 {}/6，其中读不出 {unreadable}，量出的模块 {}；{:.0} ms",
+                module_mm / 25.4 * dpi,
+                barcodes.len(),
+                measured.join(" "),
+                started.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 量一页查多久（不断言快慢，要发布版才有意义）：
+/// `cargo test --release -p magpdf-engine-proc print_check_timing -- --ignored --nocapture`。
+#[tokio::test]
+#[ignore = "只量时间"]
+async fn print_check_timing() {
+    let dir = std::env::temp_dir().join(format!("magpdf-check-time-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+
+    // 4 × 6 英寸标签：Code 128、QR、Data Matrix 各一个，203 dpi，没有打印设置
+    let label = blank_with_components(
+        &mut engine,
+        &dir,
+        "label.pdf",
+        [288.0, 432.0],
+        &label_components(),
+    )
+    .await;
+    // A4：四行，每行 Code 128、QR、Data Matrix、PDF417、EAN-13
+    let mut components = Vec::new();
+    for row in 0..4 {
+        let top = 800.0 - f64::from(row) * 190.0;
+        components.extend([
+            (
+                "code128",
+                json!({ "content": format!("BOX-{row:04}"), "size": 36.0 }),
+                [30.0, top],
+            ),
+            (
+                "qr",
+                json!({ "content": format!("MAG-QR-{row:04}") }),
+                [160.0, top],
+            ),
+            (
+                "datamatrix",
+                json!({ "content": format!("MAG-DM-{row:04}") }),
+                [250.0, top],
+            ),
+            (
+                "pdf417",
+                json!({ "content": format!("MAG-PDF417-{row:04} 0123456789") }),
+                [330.0, top],
+            ),
+            ("ean13", json!({ "content": "590123412345" }), [450.0, top]),
+        ]);
+    }
+    let a4 =
+        blank_with_components(&mut engine, &dir, "a4.pdf", [595.28, 841.89], &components).await;
+
+    let time = |what: &str, started: Instant, result: &Value| {
+        eprintln!(
+            "{what}：{:.0} ms，{} 个条码",
+            started.elapsed().as_secs_f64() * 1000.0,
+            result["barcodes"].as_array().unwrap().len()
+        );
+    };
+    // 先热一遍（第一次要把 PDFium、字体这些起来）
+    engine.call(method::PRINT_CHECK, check_params(label)).await;
+    let started = Instant::now();
+    let result = engine.call(method::PRINT_CHECK, check_params(label)).await;
+    time(
+        "4 × 6 英寸标签、203 dpi、没有打印设置（原页面那一遍约 816 dpi）",
+        started,
+        &result,
+    );
+
+    // 30 × 30 mm 的小标签：原页面那一遍 2400 dpi，约 800 万个像素
+    let small = blank_with_components(
+        &mut engine,
+        &dir,
+        "small.pdf",
+        [85.04, 85.04],
+        &[("code128", json!({ "content": "A1" }), [10.0, 70.0])],
+    )
+    .await;
+    engine.call(method::PRINT_CHECK, check_params(small)).await;
+    let started = Instant::now();
+    let result = engine.call(method::PRINT_CHECK, check_params(small)).await;
+    time(
+        "30 × 30 mm 小标签、203 dpi、没有打印设置（原页面那一遍 2400 dpi）",
+        started,
+        &result,
+    );
+
+    let a4_params = |label_mode: bool| {
+        let mut params = check_params_on(a4, [595.28, 841.89], [14.17, 14.17, 581.11, 827.72]);
+        params["dpi"] = json!([600, 600]);
+        params["label"] = json!(label_mode);
+        params
+    };
+    for (what, label_mode) in [
+        ("A4、600 dpi 打印机、普通文档（只有原页面这一遍）", false),
+        ("A4、600 dpi 打印机、标签模式（两遍）", true),
+    ] {
+        let started = Instant::now();
+        let result = engine
+            .call(method::PRINT_CHECK, a4_params(label_mode))
+            .await;
+        time(what, started, &result);
+    }
+
+    // 最坏的情况：满页碎成一片的小方块（像一页很密的文字或者网点），没有条码，读码要在每一行上白费功夫
+    let mut state = 12_345_u32;
+    let mut content = String::new();
+    for _ in 0..40_000 {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let (x, y) = ((state >> 8) % 560, (state >> 18) % 800);
+        content.push_str(&format!(
+            "{} {} {} 2 re f\n",
+            14 + x,
+            14 + y,
+            1 + (state >> 4) % 6
+        ));
+    }
+    let busy = write_plain_pdf(&dir, "busy.pdf", "[0 0 595.28 841.89]", &content, None);
+    let busy = open_path(&mut engine, &busy).await;
+    for (what, label_mode) in [
+        ("A4、600 dpi、满页碎片、没有条码、普通文档（一遍）", false),
+        ("A4、600 dpi、满页碎片、没有条码、标签模式（两遍）", true),
+    ] {
+        let mut params = check_params_on(busy, [595.28, 841.89], [14.17, 14.17, 581.11, 827.72]);
+        params["dpi"] = json!([600, 600]);
+        params["label"] = json!(label_mode);
+        let started = Instant::now();
+        let result = engine.call(method::PRINT_CHECK, params).await;
+        time(what, started, &result);
+    }
+    // 小页面的最坏情况：4 × 6 英寸（原页面那一遍约 816 dpi，1600 万个像素）满页碎片，密度和上面的 A4 一样
+    let mut content = String::new();
+    for _ in 0..10_000 {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let (x, y) = ((state >> 8) % 260, (state >> 18) % 400);
+        content.push_str(&format!(
+            "{} {} {} 2 re f\n",
+            14 + x,
+            14 + y,
+            1 + (state >> 4) % 6
+        ));
+    }
+    let busy_label = write_plain_pdf(&dir, "busy-label.pdf", "[0 0 288 432]", &content, None);
+    let busy_label = open_path(&mut engine, &busy_label).await;
+    let started = Instant::now();
+    let result = engine
+        .call(method::PRINT_CHECK, check_params(busy_label))
+        .await;
+    time(
+        "4 × 6 英寸、203 dpi、满页碎片、没有条码（原页面那一遍约 816 dpi）",
+        started,
+        &result,
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 真打印的测试用的打印机：到文件的 Microsoft Print to PDF，Windows 10 以后默认都装着。
 const PRINT_TO_PDF: &str = "Microsoft Print to PDF";
 

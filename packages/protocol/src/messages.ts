@@ -4,6 +4,8 @@
  * 新增类型后在这里补一行；漏了的话 `cargo test -p magpdf-ipc` 会报错
  * （`protocol_package_reexports_every_generated_type`）。
  */
+export type { BarcodeProblem } from './generated/BarcodeProblem';
+export type { BarcodeSymbology } from './generated/BarcodeSymbology';
 export type { BatchCheckParams } from './generated/BatchCheckParams';
 export type { BatchCheckResult } from './generated/BatchCheckResult';
 export type { BatchPreviewRow } from './generated/BatchPreviewRow';
@@ -11,6 +13,7 @@ export type { BatchProblem } from './generated/BatchProblem';
 export type { BenchEngineParams } from './generated/BenchEngineParams';
 export type { BenchEngineResult } from './generated/BenchEngineResult';
 export type { Check } from './generated/Check';
+export type { CheckedBarcode } from './generated/CheckedBarcode';
 export type { CheckboxParams } from './generated/CheckboxParams';
 export type { CheckSeverity } from './generated/CheckSeverity';
 export type { Color } from './generated/Color';
@@ -93,13 +96,17 @@ export type { PageRotateParams } from './generated/PageRotateParams';
 export type { PageSetCropBoxParams } from './generated/PageSetCropBoxParams';
 export type { PingParams } from './generated/PingParams';
 export type { PrintAnnotations } from './generated/PrintAnnotations';
+export type { PrintCheck } from './generated/PrintCheck';
+export type { PrintCheckParams } from './generated/PrintCheckParams';
 export type { PrintColor } from './generated/PrintColor';
 export type { PrintDuplex } from './generated/PrintDuplex';
+export type { PrintLayoutCheckParams } from './generated/PrintLayoutCheckParams';
 export type { PrintLayoutPreviewParams } from './generated/PrintLayoutPreviewParams';
 export type { PrintPreview } from './generated/PrintPreview';
 export type { PrintPreviewParams } from './generated/PrintPreviewParams';
 export type { PrintScale } from './generated/PrintScale';
 export type { PrintSettings } from './generated/PrintSettings';
+export type { PrintSheet } from './generated/PrintSheet';
 export type { PrintStartParams } from './generated/PrintStartParams';
 export type { PrinterCapabilities } from './generated/PrinterCapabilities';
 export type { PrinterCapabilitiesParams } from './generated/PrinterCapabilitiesParams';

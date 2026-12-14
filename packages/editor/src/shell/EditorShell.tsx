@@ -25,9 +25,10 @@ import {
   saveWorkspace,
 } from '../workspace/workspaces';
 import type { WorkspaceStorage } from '../workspace/workspaces';
+import { BarcodeCheckDialog } from './BarcodeCheckDialog';
 import { BenchmarkDialog, NoticeDialog, RecoveryDialog, UnsavedDialog } from './Dialogs';
 import { EditorHostContext } from './editorHost';
-import type { EditorHost, HostNotice, RecoverableDocument } from './editorHost';
+import type { BarcodeIssueReport, EditorHost, HostNotice, RecoverableDocument } from './editorHost';
 import { MenuBar } from './MenuBar';
 import {
   deletePages,
@@ -54,6 +55,10 @@ import { builtinCounts, documentPreset } from './presets';
 import { PreferencesDialog } from './PreferencesDialog';
 import { loadSettings, localSettingsHost } from './settings';
 import { RIGHT_GROUP, captureWorkspace } from './workbenchState';
+
+/** 翻到另一份文档的某一页时，等它的画布挂上：隔多久看一次（ms）、最多看几次。 */
+const CANVAS_RETRY_MS = 50;
+const CANVAS_RETRIES = 20;
 
 export interface EditorShellProps {
   readonly store?: EditorStore;
@@ -122,6 +127,12 @@ export function EditorShell({
     if (!host) return undefined;
     return host.onNotice((notice) => setNotices((pending) => [...pending, notice]));
   }, [host]);
+  /** 拆分之后自动检查条码查出了问题，等着给用户看的结果；没有时是 null */
+  const [barcodeReport, setBarcodeReport] = useState<BarcodeIssueReport | null>(null);
+  useEffect(() => {
+    if (!host?.onBarcodeIssues) return undefined;
+    return host.onBarcodeIssues((report) => setBarcodeReport(report));
+  }, [host]);
   /** 上次没有正常退出时开着的文档，等用户答复；没有时是 null */
   const [recoverable, setRecoverable] = useState<readonly RecoverableDocument[] | null>(null);
   /** 正在批量生成对话框里的文档；没开时是 null */
@@ -173,6 +184,24 @@ export function EditorShell({
       });
     },
     [host],
+  );
+
+  /** 翻到某份文档的某一页（条码检查的问题清单里点了一行）：切到那份文档，当前页和画布都跟过去。 */
+  const showPage = useCallback(
+    (documentId: string, page: number) => {
+      const state = store.getState();
+      if (!state.documents[documentId]) return;
+      state.activateDocument(documentId);
+      state.setCurrentPage(documentId, page);
+      // 刚切过来的文档，画布要等 dockview 把它渲染出来才挂上：挂上了就滚过去，最多等 1 秒
+      const scroll = (triesLeft: number) => {
+        const controller = canvasRegistry.get(documentId);
+        if (controller) controller.scrollToPage(page);
+        else if (triesLeft > 0) setTimeout(() => scroll(triesLeft - 1), CANVAS_RETRY_MS);
+      };
+      scroll(CANVAS_RETRIES);
+    },
+    [store],
   );
 
   /**
@@ -797,6 +826,16 @@ export function EditorShell({
                 lastPrinter.current = printer;
               }}
               onClose={() => setPrintTarget(null)}
+            />
+          ) : null}
+          {barcodeReport ? (
+            <BarcodeCheckDialog
+              summary={barcodeReport.summary}
+              onSelect={(issue) => {
+                setBarcodeReport(null);
+                showPage(barcodeReport.documentId, issue.page);
+              }}
+              onClose={() => setBarcodeReport(null)}
             />
           ) : null}
           {settingsHost && preferencesOpen ? (

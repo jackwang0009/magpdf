@@ -2,6 +2,7 @@ import { createContext, useContext } from 'react';
 import type {
   BatchCheckResult,
   JobKind,
+  PrintCheck,
   PrintPreview,
   PrintSettings,
   PrinterCapabilities,
@@ -14,6 +15,7 @@ import type { DocumentEditor } from '../document/documentEditor';
 import type { OcrLanguage } from '../document/ocr';
 import type { ImageKind } from '../document/types';
 import type { SettingsHost } from '../settings';
+import type { CheckSummary } from './barcodeCheck';
 
 /**
  * 外壳向“宿主”要的东西：真实文档怎么打开、它们的瓦片找谁要、修改交给谁。
@@ -109,6 +111,11 @@ export interface EditorHost {
   exit?(): void;
   /** 宿主有事要告诉用户（引擎重启了、文档没能恢复）。返回取消订阅的函数。 */
   onNotice(listener: (notice: HostNotice) => void): () => void;
+  /**
+   * 按网格拆分完成之后，宿主自动检查了新文档里的条码（《交互设计》6.6，需要 {@link PrintHost.check}），查出了
+   * 问题：外壳弹“条码检查”对话框。查完没问题、没有查（页数太多）、中途停了都不报。返回取消订阅的函数。
+   */
+  onBarcodeIssues?(listener: (report: BarcodeIssueReport) => void): () => void;
   /** 崩溃恢复（方案 9.3、《交互设计》6.9）。宿主没有这一项时外壳不问。 */
   readonly recovery?: RecoveryHost;
   /** 桌面主进程维护的本机印章、签名库。 */
@@ -125,6 +132,14 @@ export interface EditorHost {
   readonly print?: PrintHost;
   /** 取消正在进行的任务（批量生成、拆分、打印，store 的 `runningJob`）。随后任务按取消结束。 */
   cancelJob?(jobId: number): void;
+}
+
+/** 拆分之后自动检查条码查出的问题（只有查出问题才报）。 */
+export interface BarcodeIssueReport {
+  /** 检查的是哪份文档 */
+  readonly documentId: string;
+  /** 问题清单，里面的页序号是报告这一刻的页序（检查期间删掉的页不在里面） */
+  readonly summary: CheckSummary;
 }
 
 /** 总数、起始值、步长（《组件参数定义》4.5）。 */
@@ -204,6 +219,13 @@ export interface PrintHost {
    * 用户在“存到哪里”那一步取消了，得到 false。开始不了时拒绝。
    */
   start(documentId: string, pages: readonly number[], settings: PrintSettings): Promise<boolean>;
+  /**
+   * 打印前条码检查（方案 11.5、《交互设计》6.3）：第 `page` 页按 `settings` 打出来之后，上面的条码扫不扫得出；
+   * 返回这一页上找到的全部条码（没问题的也在里面）。`settings` 是 null 表示还没选打印机：纸张就是页面本身、
+   * 实际大小，按 203 dpi 的标签打印机算。和 {@link preview} 一样排在这份文档已经提交的修改后面。一次只问一页
+   * （引擎同一时间只做一件事，A4 的一页要零点几秒）。宿主没有这一项时打印对话框里没有条码检查，打印照旧。
+   */
+  check?(documentId: string, page: number, settings: PrintSettings | null): Promise<PrintCheck>;
 }
 
 export interface TemplateEntry {

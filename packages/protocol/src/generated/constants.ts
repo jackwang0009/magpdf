@@ -41,6 +41,7 @@ export const METHOD = {
   BATCH_PREPARE: 'batch.prepare',
   SPLIT_DETECT: 'split.detect',
   PRINT_PREVIEW: 'print.preview',
+  PRINT_CHECK: 'print.check',
   OCR_PAGE: 'ocr.page',
   OCR_APPLY_LAYER: 'ocr.applyLayer',
   OCR_PAGE_KINDS: 'ocr.pageKinds',

@@ -1,10 +1,13 @@
-//! 打印（方案 9.4，《交互设计》6.3）：主进程这边的五个命令。
+//! 打印（方案 9.4，《交互设计》6.3）：主进程这边的六个命令。
 //!
 //! - `printers_list`：系统里的打印机，默认的排最前；
 //! - `printer_capabilities`：纸张、分辨率、双面、彩色、逐份、最多几份，加上驱动校验过的驱动设置（`devmode`）和这台
 //!   打印机上次用的偏移、纸张（settings.json 的 `printers`）；
 //! - `printer_properties`：弹驱动自己的“属性”对话框，返回改过的驱动设置，取消返回 null；
 //! - `print_preview`：向打印机问好纸张和可打印区域，请引擎 `print.preview` 画一页（预览在引擎进程里，不占界面）；
+//! - `print_check`：打印前的条码检查：同样向打印机问好纸张、可打印区域和分辨率，请引擎 `print.check` 查一页上的条码
+//!   （ZXing-C++ 在引擎进程里，主进程不链接它）；还没选打印机时（`settings` 是 null）不问打印机，按页面本身、
+//!   203 dpi 的标签打印机查；
 //! - `print_start`：检查参数，（打印到文件的打印机）问存到哪里，请引擎用 `page.extract` 把要打的页写成快照，起任务
 //!   进程（[`crate::batch_job`]）。打印本身在任务进程里做，进度、取消和别的任务一样。
 //!
@@ -19,12 +22,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use magpdf_ipc::messages::{
-    ErrorCode, JobKind, JobSpec, PrintLayoutPreviewParams, PrintPreview, PrintPreviewParams,
-    PrintStartParams, PrinterCapabilities, PrinterCapabilitiesParams, PrinterInfo,
-    PrinterPropertiesParams, RpcError, method,
+    ErrorCode, JobKind, JobSpec, PrintAnnotations, PrintCheck, PrintCheckParams,
+    PrintLayoutCheckParams, PrintLayoutPreviewParams, PrintPreview, PrintPreviewParams,
+    PrintSettings, PrintSheet, PrintStartParams, PrinterCapabilities, PrinterCapabilitiesParams,
+    PrinterInfo, PrinterPropertiesParams, RpcError, method,
 };
 use magpdf_print::PrintError;
 use magpdf_print::check::check_settings;
+use magpdf_print::geometry::DeviceGeometry;
 use serde_json::json;
 use tauri::{AppHandle, Manager, WebviewWindow};
 
@@ -132,6 +137,74 @@ pub(crate) async fn print_preview(
         .await?;
     serde_json::from_value(value)
         .map_err(|e| ErrorCode::Internal.error_with(format!("print.preview 的返回值看不懂：{e}")))
+}
+
+/// 还没选打印机时（[`PrintCheckParams::settings`] 是 null）查条码按多少 dpi 算：203 dpi 是标签打印机最常见的分辨率。
+const UNSELECTED_DPI: u32 = 203;
+
+/// 请引擎 `print.check` 的参数。有打印设置时（`printer` 是设置和向打印机问好的纸张、可打印区域、分辨率）：排版、
+/// 批注、标签模式按设置；没有时纸张就是页面本身、实际大小，按 [`UNSELECTED_DPI`] 的标签打印机算（标签模式，连批注
+/// 一起画）。
+fn check_request(
+    doc_id: u32,
+    page_id: u32,
+    printer: Option<(&PrintSettings, &DeviceGeometry)>,
+) -> PrintLayoutCheckParams {
+    match printer {
+        Some((settings, geometry)) => PrintLayoutCheckParams {
+            doc_id,
+            page_id,
+            sheet: Some(PrintSheet {
+                paper: geometry.paper_pt(),
+                printable: geometry.printable_pt(),
+                scale: settings.scale,
+                offset_mm: settings.offset_mm,
+            }),
+            dpi: geometry.dpi,
+            annotations: settings.annotations,
+            label: settings.label,
+        },
+        None => PrintLayoutCheckParams {
+            doc_id,
+            page_id,
+            sheet: None,
+            dpi: [UNSELECTED_DPI; 2],
+            annotations: PrintAnnotations::DocAndAnnots,
+            label: true,
+        },
+    }
+}
+
+/// 命令 `print_check`：查这一页上的条码，按打印设置排在纸上之后有没有问题（读不出来、被可打印区域切掉、模块太窄）。
+/// `settings` 有的话向打印机问好这份设置下纸张、可打印区域、分辨率（和 `print_preview` 同一个接口），没有就不问。
+/// 真正的检查在引擎里（`print.check`），结果原样带回。
+pub(crate) async fn print_check(
+    shell: &Shell,
+    params: PrintCheckParams,
+) -> Result<PrintCheck, RpcError> {
+    let geometry = match &params.settings {
+        Some(settings) => {
+            check_settings(settings).map_err(invalid_settings)?;
+            let settings = settings.clone();
+            Some(blocking(move || os::geometry(&settings)).await?)
+        }
+        None => None,
+    };
+    let request = check_request(
+        params.doc_id,
+        params.page_id,
+        params.settings.as_ref().zip(geometry.as_ref()),
+    );
+    let value = shell
+        .supervisor
+        .request(
+            method::PRINT_CHECK,
+            serde_json::to_value(request)
+                .map_err(|_| ErrorCode::Internal.error_with("条码检查的参数编不出来"))?,
+        )
+        .await?;
+    serde_json::from_value(value)
+        .map_err(|e| ErrorCode::Internal.error_with(format!("print.check 的返回值看不懂：{e}")))
 }
 
 /// 开始前检查参数：页号不空、不太多，设置里的数值在范围里。
@@ -465,9 +538,7 @@ mod tests {
 
     use std::ffi::OsString;
 
-    use magpdf_ipc::messages::{
-        PrintAnnotations, PrintColor, PrintDuplex, PrintScale, PrintSettings, PrinterStatus,
-    };
+    use magpdf_ipc::messages::{PrintColor, PrintDuplex, PrintScale, PrinterStatus};
 
     use super::*;
 
@@ -546,6 +617,84 @@ mod tests {
 
         params.settings.printer = String::new();
         assert_eq!(check_start(&params).unwrap_err().code, 3005);
+    }
+
+    /// 4 × 6 英寸的标签纸，203 dpi，四周各 3 mm（24 点）不能打。
+    fn label_geometry() -> DeviceGeometry {
+        DeviceGeometry::new([203, 203], [812, 1218], [24, 24], [764, 1170]).unwrap()
+    }
+
+    #[test]
+    fn a_check_with_settings_uses_the_printers_paper_printable_area_and_dpi() {
+        let mut chosen = settings("标签机");
+        chosen.scale = PrintScale::Custom { percent: 80.0 };
+        chosen.offset_mm = [1.5, -2.0];
+        chosen.annotations = PrintAnnotations::DocOnly;
+        chosen.label = true;
+        let geometry = label_geometry();
+        let request = check_request(7, 3, Some((&chosen, &geometry)));
+        assert_eq!((request.doc_id, request.page_id), (7, 3));
+        assert_eq!(request.dpi, [203, 203]);
+        assert_eq!(request.annotations, PrintAnnotations::DocOnly);
+        assert!(request.label);
+        let sheet = request.sheet.unwrap();
+        assert_eq!(sheet.paper, geometry.paper_pt());
+        assert_eq!(sheet.printable, geometry.printable_pt());
+        assert_eq!(sheet.scale, PrintScale::Custom { percent: 80.0 });
+        assert_eq!(sheet.offset_mm, [1.5, -2.0]);
+        // 纸张是 288 × 432 pt，可打印区域每边缩进 24 点（8.5 pt）
+        assert!((sheet.paper[0] - 288.0).abs() < 0.1 && (sheet.paper[1] - 431.9).abs() < 0.2);
+        assert!(
+            (sheet.printable[0] - 8.51).abs() < 0.05,
+            "{:?}",
+            sheet.printable
+        );
+
+        // 不是标签模式、带批注：照设置
+        chosen.label = false;
+        chosen.annotations = PrintAnnotations::DocAndAnnots;
+        let request = check_request(7, 3, Some((&chosen, &geometry)));
+        assert!(!request.label);
+        assert_eq!(request.annotations, PrintAnnotations::DocAndAnnots);
+    }
+
+    #[test]
+    fn a_check_without_settings_takes_the_page_as_it_is_on_a_203_dpi_label_printer() {
+        let request = check_request(7, 3, None);
+        assert_eq!(request.sheet, None);
+        assert_eq!(request.dpi, [203, 203]);
+        assert!(request.label);
+        assert_eq!(request.annotations, PrintAnnotations::DocAndAnnots);
+        assert_eq!((request.doc_id, request.page_id), (7, 3));
+    }
+
+    #[test]
+    fn the_check_request_has_the_shape_the_engine_expects() {
+        let json = serde_json::to_value(check_request(1, 2, None)).unwrap();
+        assert_eq!(
+            json,
+            json!({
+                "docId": 1, "pageId": 2, "sheet": null, "dpi": [203, 203],
+                "annotations": "docAndAnnots", "label": true,
+            })
+        );
+        let geometry = label_geometry();
+        let json =
+            serde_json::to_value(check_request(1, 2, Some((&settings("P"), &geometry)))).unwrap();
+        assert_eq!(json["sheet"]["scale"], json!({ "mode": "actual" }));
+        assert_eq!(json["sheet"]["offsetMm"], json!([0.0, 0.0]));
+        assert_eq!(json["dpi"], json!([203, 203]));
+        assert_eq!(json["label"], false);
+        // 回来的结果界面认得
+        let result = json!({
+            "barcodes": [{
+                "symbology": "qrCode", "text": "A", "rect": [1.0, 2.0, 3.0, 4.0],
+                "moduleMm": 0.5, "problems": [{ "kind": "cut" }],
+            }],
+            "paper": [288.0, 432.0], "placement": [0.0, 0.0, 288.0, 432.0],
+        });
+        let parsed: PrintCheck = serde_json::from_value(result).unwrap();
+        assert_eq!(parsed.barcodes.len(), 1);
     }
 
     #[test]

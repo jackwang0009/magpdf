@@ -36,6 +36,25 @@ export function clippedPath(
   return covered ? null : boxPath(onPaper) + boxPath(printable);
 }
 
+/**
+ * 条码在预览图上的框：条码的外接矩形（`rect`，纸张坐标，pt）向四周放宽 `pad`（框线不压在条上），再裁到纸张里。
+ * 预览上的 SVG 层和整张纸用同一个坐标系（`viewBox` 就是纸张的宽高），所以结果可以直接画在上面。条码可以有一部分在
+ * 纸外面（被裁掉的），那一部分不画。左右、上下写反了的矩形先摆正；矩形有一边不是数、整个落在纸外面时是 null。
+ */
+export function barcodeBox(rect: Box, paper: readonly [number, number], pad = 0): Box | null {
+  if (!rect.every(Number.isFinite)) return null;
+  const [x0, y0, x1, y1] = rect;
+  return overlap(
+    [
+      Math.min(x0, x1) - pad,
+      Math.min(y0, y1) - pad,
+      Math.max(x0, x1) + pad,
+      Math.max(y0, y1) + pad,
+    ],
+    [0, 0, paper[0], paper[1]],
+  );
+}
+
 /** 纸张画在 `maxWidth`×`maxHeight`（CSS 像素）的框里，保持比例放得下的大小。 */
 export function sheetSize(
   paper: readonly [number, number],

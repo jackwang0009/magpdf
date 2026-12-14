@@ -7,3 +7,7 @@
 	path = third_party/zint
 	url = https://github.com/zint/zint.git
 	shallow = true
+[submodule "third_party/zxing-cpp"]
+	path = third_party/zxing-cpp
+	url = https://github.com/zxing-cpp/zxing-cpp.git
+	shallow = true

@@ -3,16 +3,18 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
 import type {
+  CheckedBarcode,
+  PrintCheck,
   PrintPreview,
   PrintSettings,
   PrinterCapabilities,
   PrinterInfo,
   PrinterPaper,
 } from '@magpdf/protocol';
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mmToPt } from '../geometry';
 import { format, t } from '../i18n';
-import { PrintDialog } from './PrintDialog';
+import { BARCODE_CHECK_DELAY_MS, PrintDialog } from './PrintDialog';
 import type { PrintHost } from './editorHost';
 
 declare global {
@@ -130,7 +132,9 @@ interface Setup {
   readonly properties?: string | null | Error;
   /** 驱动设置变了之后，这台打印机的能力改成什么（按新的 devmode） */
   readonly capsAfter?: Readonly<Record<string, Partial<PrinterCapabilities>>>;
-  readonly start?: boolean | Error;
+  readonly start?: boolean | Error | Promise<boolean>;
+  /** 条码检查怎么回答；不给就是宿主没有条码检查 */
+  readonly check?: (page: number, settings: PrintSettings | null) => Promise<PrintCheck>;
   /** 预览怎么回答；不给就是马上回一张 */
   readonly preview?: (settings: PrintSettings, page: number) => Promise<PrintPreview>;
   readonly pageCount?: number;
@@ -156,6 +160,7 @@ function setup(options: Setup = {}) {
   const previews: { documentId: string; page: number; settings: PrintSettings; width: number }[] =
     [];
   const starts: { documentId: string; pages: readonly number[]; settings: PrintSettings }[] = [];
+  const checks: { documentId: string; page: number; settings: PrintSettings | null }[] = [];
   const used: string[] = [];
   let closed = 0;
   const print: PrintHost = {
@@ -182,6 +187,14 @@ function setup(options: Setup = {}) {
       starts.push({ documentId, pages, settings });
       return start instanceof Error ? Promise.reject(start) : Promise.resolve(start);
     },
+    ...(options.check
+      ? {
+          check: (documentId: string, page: number, settings: PrintSettings | null) => {
+            checks.push({ documentId, page, settings });
+            return options.check!(page, settings);
+          },
+        }
+      : {}),
   };
   container = document.createElement('div');
   document.body.append(container);
@@ -242,6 +255,14 @@ function setup(options: Setup = {}) {
   const sheetImage = () => view.querySelector('.mg-print-sheet img')?.getAttribute('src') ?? null;
   const sheetMessage = () => view.querySelector('.mg-print-sheet-message')?.textContent ?? null;
   const warning = () => view.querySelector('.mg-print-warning')?.textContent ?? null;
+  const checkBlock = () => view.querySelector('.mg-print-check');
+  const checkHeadline = () => view.querySelector('.mg-print-check-headline')?.textContent ?? null;
+  const issueRows = () => [
+    ...view.querySelectorAll<HTMLButtonElement>('.mg-print-check .mg-barcode-issue'),
+  ];
+  const marks = () => [...view.querySelectorAll<SVGRectElement>('.mg-print-barcode-mark')];
+  const confirmBar = () => view.querySelector('.mg-print-confirm');
+  const pagerText = () => view.querySelector('.mg-print-pager span')?.textContent ?? null;
   return {
     view,
     button,
@@ -258,10 +279,17 @@ function setup(options: Setup = {}) {
     sheetImage,
     sheetMessage,
     warning,
+    checkBlock,
+    checkHeadline,
+    issueRows,
+    marks,
+    confirmBar,
+    pagerText,
     capabilityCalls,
     propertyCalls,
     previews,
     starts,
+    checks,
     used,
     closed: () => closed,
   };
@@ -324,6 +352,10 @@ describe('打印对话框：打印机和默认值', () => {
     expect(found.select(t.print.color).value).toBe('color');
     expect(found.select(t.print.annotations).value).toBe('docAndAnnots');
     expect(found.text()).toContain(t.print.printerStatus.ready);
+    // 状态词（“就绪”）有固定的类名，样式上不折行
+    expect(found.view.querySelector('.mg-print-status.mg-print-status-ready')?.textContent).toBe(
+      t.print.printerStatus.ready,
+    );
     expect(found.text()).toContain(format(t.print.rangeCount, { n: 5 }));
     expect(found.capabilityCalls).toEqual([['Office', null]]);
     expect(found.previews).toEqual([
@@ -942,5 +974,704 @@ describe('打印对话框：开始打印', () => {
     } finally {
       window.removeEventListener('keydown', listener);
     }
+  });
+});
+
+function barcodeOf(patch: Partial<CheckedBarcode> = {}): CheckedBarcode {
+  return {
+    symbology: 'code128',
+    text: 'ABC123',
+    rect: [100, 200, 300, 260],
+    moduleMm: 0.33,
+    problems: [],
+    ...patch,
+  };
+}
+
+/** 扫不出的条码。 */
+function unreadable(patch: Partial<CheckedBarcode> = {}): CheckedBarcode {
+  return barcodeOf({ problems: [{ kind: 'unreadable' }], ...patch });
+}
+
+function resultOf(...barcodes: CheckedBarcode[]): PrintCheck {
+  const paper: [number, number] = [mmToPt(210), mmToPt(297)];
+  return { barcodes, paper, placement: [0, 0, paper[0], paper[1]] };
+}
+
+/** 条码检查一页一页地等着，由测试放行。 */
+function gate() {
+  const waiting = new Map<number, ReturnType<typeof deferred<PrintCheck>>>();
+  return {
+    check: (page: number): Promise<PrintCheck> => {
+      const entry = deferred<PrintCheck>();
+      waiting.set(page, entry);
+      return entry.promise;
+    },
+    async answer(page: number, value: PrintCheck | Error): Promise<void> {
+      const entry = waiting.get(page);
+      if (!entry) throw new Error(`第 ${page} 页还没有问过`);
+      await act(async () => {
+        if (value instanceof Error) entry.reject(value);
+        else entry.resolve(value);
+        await vi.advanceTimersByTimeAsync(0);
+      });
+    },
+  };
+}
+
+describe('打印对话框：条码检查', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** 时间往前走 ms 毫秒：先让已经回来的应答画出来、effect 跑完（新的定时器是在 effect 里设的），再走。 */
+  async function advance(ms: number) {
+    for (let i = 0; i < 4; i++) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+    }
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+    for (let i = 0; i < 2; i++) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+    }
+  }
+
+  /** 打开对话框，等打印机的设置回来、停顿过去，检查开始。 */
+  async function opened(options: Setup) {
+    const found = setup(options);
+    await advance(BARCODE_CHECK_DELAY_MS);
+    return found;
+  }
+
+  it('能力问到了、设置和范围都填对了之后，停 400 ms 才开始查；范围里的每一页一页页地查', async () => {
+    expect(BARCODE_CHECK_DELAY_MS).toBe(400);
+    const found = setup({ check: () => Promise.resolve(resultOf()) });
+    await advance(BARCODE_CHECK_DELAY_MS - 50);
+    expect(found.checks).toEqual([]);
+    expect(found.checkHeadline()).toBe('正在检查条码 0/5…');
+    await advance(50);
+    expect(found.checks.map((call) => call.page)).toEqual([0, 1, 2, 3, 4]);
+    expect(found.checks.every((call) => call.documentId === 'engine-1')).toBe(true);
+    // 交给宿主的是和预览同一份设置（份数按 1 份）
+    expect(found.checks.every((call) => call.settings?.printer === 'Office')).toBe(true);
+    expect(found.checks[0]!.settings).toEqual(OFFICE_SETTINGS);
+  });
+
+  it('一次只问一页：上一页回来了再问下一页；在查时写进度', async () => {
+    const pages = gate();
+    const found = await opened({ check: pages.check });
+    expect(found.checks.map((call) => call.page)).toEqual([0]);
+    expect(found.checkHeadline()).toBe('正在检查条码 0/5…');
+    await pages.answer(0, resultOf());
+    expect(found.checks.map((call) => call.page)).toEqual([0, 1]);
+    expect(found.checkHeadline()).toBe('正在检查条码 1/5…');
+    await pages.answer(1, resultOf());
+    await pages.answer(2, resultOf());
+    expect(found.checks.map((call) => call.page)).toEqual([0, 1, 2, 3]);
+    expect(found.checkHeadline()).toBe('正在检查条码 3/5…');
+  });
+
+  it('查完一个条码也没有：写“没有找到条码。”，没有清单', async () => {
+    const found = await opened({ check: () => Promise.resolve(resultOf()) });
+    expect(found.checkHeadline()).toBe('没有找到条码。');
+    expect(found.issueRows()).toEqual([]);
+    expect(found.checkBlock()?.getAttribute('aria-busy')).toBe('false');
+  });
+
+  it('查完都没问题：写“条码检查通过，共 5 个条码。”，没有清单', async () => {
+    const found = await opened({ check: () => Promise.resolve(resultOf(barcodeOf())) });
+    expect(found.checkHeadline()).toBe('条码检查通过，共 5 个条码。');
+    expect(found.issueRows()).toEqual([]);
+  });
+
+  it('有问题：写“有 2 个条码可能扫不出：”，清单里一个条码一行（页码、码制、内容、原因）', async () => {
+    const found = await opened({
+      check: (page) =>
+        Promise.resolve(
+          page === 1 || page === 3
+            ? resultOf(barcodeOf({ text: 'OK' }), unreadable({ text: `P${page + 1}` }))
+            : resultOf(),
+        ),
+    });
+    expect(found.checkHeadline()).toBe('有 2 个条码可能扫不出：');
+    // 每行分两层：上一层页码、码制、内容，下一层原因；按钮的名字是合起来的一句
+    const rows = found.issueRows();
+    expect(rows.map((row) => row.getAttribute('aria-label'))).toEqual([
+      '第 2 页\u3000Code 128\u3000“P2”\u3000打印后可能扫不出',
+      '第 4 页\u3000Code 128\u3000“P4”\u3000打印后可能扫不出',
+    ]);
+    expect(
+      rows.map((row) =>
+        [...row.querySelector('.mg-barcode-issue-head')!.children].map((c) => c.textContent),
+      ),
+    ).toEqual([
+      ['第 2 页', 'Code 128', '“P2”'],
+      ['第 4 页', 'Code 128', '“P4”'],
+    ]);
+    expect(rows.map((row) => row.querySelector('.mg-barcode-issue-reason')?.textContent)).toEqual([
+      '打印后可能扫不出',
+      '打印后可能扫不出',
+    ]);
+  });
+
+  it('查的过程中发现了问题就先列出来，不用等查完；这时上面一行还是进度', async () => {
+    const pages = gate();
+    const found = await opened({ check: pages.check });
+    await pages.answer(0, resultOf(unreadable({ text: '第一个' })));
+    expect(found.checkHeadline()).toBe('正在检查条码 1/5…');
+    expect(found.issueRows()).toHaveLength(1);
+    expect(found.issueRows()[0]!.textContent).toContain('“第一个”');
+  });
+
+  it('有的页没检查成：清单里列出来，算作有问题', async () => {
+    const found = await opened({
+      check: (page) =>
+        page === 2 ? Promise.reject(new Error('引擎正忙')) : Promise.resolve(resultOf(barcodeOf())),
+    });
+    expect(found.checkHeadline()).toBe('有 1 页没有检查成：');
+    const [row] = found.issueRows();
+    expect(found.issueRows()).toHaveLength(1);
+    expect(row!.getAttribute('aria-label')).toBe('第 3 页没有检查成：引擎正忙');
+    expect(row!.querySelector('.mg-barcode-issue-head')?.textContent).toBe('第 3 页没有检查成');
+    expect(row!.querySelector('.mg-barcode-issue-reason')?.textContent).toBe('引擎正忙');
+  });
+
+  it('范围里重复的页只查一次', async () => {
+    const found = setup({ check: () => Promise.resolve(resultOf(barcodeOf())) });
+    await advance(0);
+    type(found.rangeInput(), '2, 2, 1');
+    await advance(BARCODE_CHECK_DELAY_MS);
+    expect(found.checks.map((call) => call.page)).toEqual([1, 0]);
+    expect(found.checkHeadline()).toBe('条码检查通过，共 2 个条码。');
+  });
+
+  it('宿主没有条码检查：没有这一块，打印照旧直接打', async () => {
+    const found = setup();
+    await advance(BARCODE_CHECK_DELAY_MS + 100);
+    expect(found.checkBlock()).toBeNull();
+    act(() => found.button(t.print.start).click());
+    await advance(0);
+    expect(found.confirmBar()).toBeNull();
+    expect(found.starts).toHaveLength(1);
+    expect(found.closed()).toBe(1);
+  });
+
+  it('点清单里的一行：预览翻到这一页，把页上有问题的条码都框出来，点中的加重', async () => {
+    const rect: [number, number, number, number] = [100, 200, 300, 260];
+    const found = await opened({
+      check: (page) =>
+        Promise.resolve(
+          page === 3
+            ? resultOf(
+                unreadable({ text: 'X', rect }),
+                unreadable({ text: 'Y', rect: [100, 400, 300, 460] }),
+                barcodeOf({ text: 'Z', rect: [100, 600, 200, 650] }),
+              )
+            : resultOf(unreadable({ text: `其他${page}` })),
+        ),
+    });
+    // 预览现在是第 1 页，第 1 页上有一个有问题的条码
+    expect(found.pagerText()).toBe(format(t.print.pager, { i: 1, n: 5 }));
+    expect(found.marks()).toHaveLength(1);
+    expect(found.marks()[0]!.classList.contains('is-selected')).toBe(false);
+
+    const row = found.issueRows().find((entry) => entry.textContent?.includes('“Y”'))!;
+    act(() => row.click());
+    expect(row.classList.contains('is-selected')).toBe(true);
+    await advance(300);
+    expect(found.pagerText()).toBe(format(t.print.pager, { i: 4, n: 5 }));
+    expect(found.previews.at(-1)!.page).toBe(3);
+    // 这一页上有问题的两个都有框（没问题的 Z 没有），点中的 Y 加重
+    expect(found.marks()).toHaveLength(2);
+    expect(found.marks().map((mark) => mark.classList.contains('is-selected'))).toEqual([
+      false,
+      true,
+    ]);
+    // 框是条码的矩形（纸张坐标）向外放宽一点
+    const [x, y, width, height] = ['x', 'y', 'width', 'height'].map((name) =>
+      Number(found.marks()[1]!.getAttribute(name)),
+    ) as [number, number, number, number];
+    expect(x).toBeLessThan(100);
+    expect(x).toBeGreaterThan(90);
+    expect(y).toBeLessThan(400);
+    expect(y).toBeGreaterThan(390);
+    expect(x + width).toBeGreaterThan(300);
+    expect(y + height).toBeGreaterThan(460);
+    expect(width).toBeLessThan(220);
+  });
+
+  it('清单里点的页在打印顺序里排第几，预览就翻到第几个；页码自己写的、顺序倒着时也对', async () => {
+    const found = setup({
+      check: (page) =>
+        Promise.resolve(page === 1 ? resultOf(unreadable({ text: 'P2' })) : resultOf()),
+    });
+    await advance(0);
+    type(found.rangeInput(), '4, 2, 1');
+    await advance(BARCODE_CHECK_DELAY_MS);
+    act(() => found.issueRows()[0]!.click());
+    await advance(300);
+    expect(found.pagerText()).toBe(format(t.print.pager, { i: 2, n: 3 }));
+    expect(found.previews.at(-1)!.page).toBe(1);
+    expect(found.marks()).toHaveLength(1);
+  });
+
+  it('没检查成的页也能点：预览翻到这一页，行加重，没有框', async () => {
+    const found = await opened({
+      check: (page) =>
+        page === 2 ? Promise.reject(new Error('坏了')) : Promise.resolve(resultOf()),
+    });
+    const row = found.issueRows()[0]!;
+    act(() => row.click());
+    await advance(300);
+    expect(found.pagerText()).toBe(format(t.print.pager, { i: 3, n: 5 }));
+    expect(found.issueRows()[0]!.classList.contains('is-selected')).toBe(true);
+    expect(found.marks()).toEqual([]);
+  });
+
+  it('翻到别的页，选中就取消，翻回来也不再选中', async () => {
+    const found = await opened({
+      check: (page) =>
+        Promise.resolve(
+          page === 1 ? resultOf(unreadable({ text: 'A' }), unreadable({ text: 'B' })) : resultOf(),
+        ),
+    });
+    act(() => found.issueRows()[1]!.click());
+    await advance(300);
+    expect(found.marks().map((mark) => mark.classList.contains('is-selected'))).toEqual([
+      false,
+      true,
+    ]);
+    act(() => found.turn(t.print.next).click());
+    await advance(300);
+    expect(found.marks()).toEqual([]);
+    expect(found.issueRows().some((row) => row.classList.contains('is-selected'))).toBe(false);
+    act(() => found.turn(t.print.previous).click());
+    await advance(300);
+    expect(found.marks()).toHaveLength(2);
+    expect(found.marks().some((mark) => mark.classList.contains('is-selected'))).toBe(false);
+    expect(found.issueRows().some((row) => row.classList.contains('is-selected'))).toBe(false);
+  });
+
+  it('设置变了，选中就取消', async () => {
+    const found = await opened({
+      check: (page) =>
+        Promise.resolve(page === 0 ? resultOf(unreadable({ text: 'A' })) : resultOf()),
+    });
+    act(() => found.issueRows()[0]!.click());
+    expect(found.issueRows()[0]!.classList.contains('is-selected')).toBe(true);
+    choose(found.select(t.print.scale), 'fit');
+    await advance(BARCODE_CHECK_DELAY_MS);
+    expect(found.issueRows()).toHaveLength(1);
+    expect(found.issueRows()[0]!.classList.contains('is-selected')).toBe(false);
+    await advance(300);
+    expect(found.marks().some((mark) => mark.classList.contains('is-selected'))).toBe(false);
+  });
+
+  it('预览和现在的设置对不上时（新的还在路上）不画框', async () => {
+    const found = await opened({
+      check: (page) => Promise.resolve(page === 0 ? resultOf(unreadable()) : resultOf()),
+    });
+    expect(found.marks()).toHaveLength(1);
+    // 改了份数以外的设置：预览要重画，检查要重查；这中间框先撤掉
+    choose(found.select(t.print.annotations), 'docOnly');
+    expect(found.marks()).toEqual([]);
+    await advance(BARCODE_CHECK_DELAY_MS + 300);
+    expect(found.marks()).toHaveLength(1);
+  });
+
+  it('份数、逐份、双面、颜色变了不重新查', async () => {
+    const found = await opened({ check: () => Promise.resolve(resultOf(unreadable())) });
+    expect(found.checks).toHaveLength(5);
+    type(found.input(t.print.copies), '3');
+    act(() => found.check(t.print.collate).click());
+    choose(found.select(t.print.duplex), 'long');
+    choose(found.select(t.print.color), 'gray');
+    await advance(BARCODE_CHECK_DELAY_MS + 300);
+    expect(found.checks).toHaveLength(5);
+    expect(found.checkHeadline()).toBe('有 5 个条码可能扫不出：');
+  });
+
+  it('打印机、纸张、范围、缩放、批注变了就重新查（清单先清掉，停 400 ms 没再变才开始）', async () => {
+    const found = await opened({
+      check: () => Promise.resolve(resultOf(unreadable())),
+      caps: { Office: OFFICE_CAPS, Label: LABEL_CAPS },
+      printers: [OFFICE, LABELER],
+    });
+    let expected = 5;
+    expect(found.checks).toHaveLength(expected);
+
+    const changes: [string, () => void][] = [
+      ['缩放', () => choose(found.select(t.print.scale), 'fit')],
+      ['纸张', () => choose(found.select(t.print.paper), '1')],
+      ['批注', () => choose(found.select(t.print.annotations), 'docOnly')],
+      ['范围', () => type(found.rangeInput(), '1-2')],
+      ['打印机', () => choose(found.select(t.print.printer), 'Label')],
+    ];
+    for (const [name, change] of changes) {
+      change();
+      // 马上清掉旧结果，写进度
+      await advance(0);
+      expect(found.issueRows(), name).toEqual([]);
+      expect(found.checkHeadline(), name).toMatch(/^正在检查条码 0\//);
+      await advance(BARCODE_CHECK_DELAY_MS - 50);
+      expect(found.checks, name).toHaveLength(expected);
+      await advance(50);
+      expect(found.checks.length, name).toBeGreaterThan(expected);
+      expected = found.checks.length;
+    }
+    // 最后一次是换了打印机：之后的检查都是按标签打印机的设置查的
+    expect(found.checks.at(-1)!.settings?.printer).toBe('Label');
+  });
+
+  it('设置连着改几次，停 400 ms 没再变才开始，按最后的设置查', async () => {
+    const found = await opened({ check: () => Promise.resolve(resultOf()) });
+    expect(found.checks).toHaveLength(5);
+    choose(found.select(t.print.scale), 'fit');
+    await advance(300);
+    choose(found.select(t.print.scale), 'shrink');
+    await advance(300);
+    expect(found.checks).toHaveLength(5);
+    await advance(100);
+    expect(found.checks).toHaveLength(10);
+    expect(found.checks.slice(5).every((call) => call.settings?.scale.mode === 'shrink')).toBe(
+      true,
+    );
+  });
+
+  it('设置变了：在路上的旧应答不算数，不会混进新的清单', async () => {
+    const pages = gate();
+    const found = await opened({ check: pages.check });
+    expect(found.checks.map((call) => call.page)).toEqual([0]);
+    choose(found.select(t.print.scale), 'fit');
+    await advance(0);
+    // 旧的那一页现在才回来，带着问题
+    await pages.answer(0, resultOf(unreadable({ text: '旧的' })));
+    expect(found.issueRows()).toEqual([]);
+    expect(found.checkHeadline()).toBe('正在检查条码 0/5…');
+    // 旧的检查没有再往下问
+    expect(found.checks.map((call) => call.page)).toEqual([0]);
+    await advance(BARCODE_CHECK_DELAY_MS);
+    expect(found.checks.map((call) => call.page)).toEqual([0, 0]);
+  });
+
+  it('缩放比例没填对时不查、这一块先不显示；填对了才开始', async () => {
+    const found = await opened({ check: () => Promise.resolve(resultOf()) });
+    expect(found.checks).toHaveLength(5);
+    choose(found.select(t.print.scale), 'custom');
+    await advance(0);
+    const percent = () =>
+      found.view.querySelector<HTMLInputElement>(`input[aria-label="${t.print.percent}"]`)!;
+    type(percent(), '');
+    await advance(BARCODE_CHECK_DELAY_MS + 100);
+    expect(found.checkBlock()).toBeNull();
+    expect(found.checks).toHaveLength(5);
+    type(percent(), '80');
+    await advance(BARCODE_CHECK_DELAY_MS);
+    expect(found.checks).toHaveLength(10);
+    expect(found.checks.at(-1)!.settings?.scale).toEqual({ mode: 'custom', percent: 80 });
+    expect(found.checkBlock()).not.toBeNull();
+  });
+
+  it('对话框关掉之后不再发请求，路上的应答也不处理', async () => {
+    const pages = gate();
+    const found = await opened({ check: pages.check });
+    expect(found.checks.map((call) => call.page)).toEqual([0]);
+    act(() => root?.unmount());
+    root = null;
+    await pages.answer(0, resultOf(unreadable()));
+    await advance(BARCODE_CHECK_DELAY_MS * 3);
+    expect(found.checks.map((call) => call.page)).toEqual([0]);
+  });
+
+  it('还没开始查（停顿里）就关掉：一个请求也不发', async () => {
+    const found = setup({ check: () => Promise.resolve(resultOf()) });
+    await advance(BARCODE_CHECK_DELAY_MS - 100);
+    act(() => root?.unmount());
+    root = null;
+    await advance(BARCODE_CHECK_DELAY_MS);
+    expect(found.checks).toEqual([]);
+  });
+});
+
+describe('打印对话框：条码有问题或者没查完时点“打印”要再确认', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  async function advance(ms: number) {
+    for (let i = 0; i < 4; i++) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+    }
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+    for (let i = 0; i < 2; i++) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+    }
+  }
+
+  async function opened(options: Setup) {
+    const found = setup(options);
+    await advance(BARCODE_CHECK_DELAY_MS);
+    return found;
+  }
+
+  /** 第 2、4 页各有一个扫不出的条码 */
+  const twoProblems = (page: number) =>
+    Promise.resolve(page === 1 || page === 3 ? resultOf(unreadable()) : resultOf(barcodeOf()));
+
+  it('有问题：不直接打，在按钮上面出确认条；“仍然打印”才真的开始打印', async () => {
+    const found = await opened({ check: twoProblems });
+    act(() => found.button(t.print.start).click());
+    const bar = found.confirmBar()!;
+    expect(bar.getAttribute('role')).toBe('alertdialog');
+    expect(bar.textContent).toContain('有 2 个条码可能扫不出。仍然打印吗？');
+    expect(found.starts).toEqual([]);
+    expect(found.closed()).toBe(0);
+    // 确认条盖在“取消”“打印”那一排上（和那一排在同一个外层里），那一排藏起来，对话框的大小不变
+    const footer = found.view.querySelector('footer')!;
+    expect(bar.parentElement).toBe(footer.parentElement);
+    expect(bar.parentElement!.classList.contains('mg-print-bottom')).toBe(true);
+    expect(footer.classList.contains('is-covered')).toBe(true);
+
+    act(() => found.button('仍然打印').click());
+    await advance(0);
+    expect(found.starts).toEqual([
+      { documentId: 'engine-1', pages: [0, 1, 2, 3, 4], settings: OFFICE_SETTINGS },
+    ]);
+    expect(found.closed()).toBe(1);
+    expect(found.confirmBar()).toBeNull();
+  });
+
+  it('确认条盖在“取消”“打印”那一排上：那一排一直在（对话框不变高），收起来就露出来', async () => {
+    const found = await opened({ check: twoProblems });
+    const footer = found.view.querySelector('footer')!;
+    const covered = () => footer.classList.contains('is-covered');
+    expect(covered()).toBe(false);
+    act(() => found.button(t.print.start).click());
+    expect(covered()).toBe(true);
+    // 那一排还在页面上（只是藏起来、被盖住），确认条是叠上去的，不另占一行
+    expect(footer.isConnected).toBe(true);
+    expect(footer.contains(found.button(t.print.start))).toBe(true);
+    expect(footer.contains(found.confirmBar())).toBe(false);
+    act(() => found.button('返回').click());
+    expect(covered()).toBe(false);
+    // 设置变了收起来、按 Esc 收起来，那一排同样露出来
+    act(() => found.button(t.print.start).click());
+    expect(covered()).toBe(true);
+    type(found.input(t.print.copies), '2');
+    expect(covered()).toBe(false);
+    act(() => found.button(t.print.start).click());
+    expect(covered()).toBe(true);
+    act(() => {
+      found.view.querySelector('dialog')!.dispatchEvent(new Event('cancel', { cancelable: true }));
+    });
+    expect(covered()).toBe(false);
+  });
+
+  it('确认条一出来，焦点在“返回”上；点“返回”收起来，不打印，焦点回到“打印”', async () => {
+    const found = await opened({ check: twoProblems });
+    act(() => found.button(t.print.start).click());
+    expect(document.activeElement).toBe(found.button('返回'));
+    act(() => found.button('返回').click());
+    expect(found.confirmBar()).toBeNull();
+    expect(found.starts).toEqual([]);
+    expect(document.activeElement).toBe(found.button(t.print.start));
+    // 再点一次还是会问
+    act(() => found.button(t.print.start).click());
+    expect(found.confirmBar()).not.toBeNull();
+  });
+
+  it('还没查完：写“条码检查还没有做完（已检查 d/5 页）。现在就打印吗？”，数字跟着进度走', async () => {
+    const pages = gate();
+    const found = await opened({ check: pages.check });
+    await pages.answer(0, resultOf());
+    await pages.answer(1, resultOf());
+    act(() => found.button(t.print.start).click());
+    expect(found.confirmBar()!.textContent).toContain(
+      '条码检查还没有做完（已检查 2/5 页）。现在就打印吗？',
+    );
+    await pages.answer(2, resultOf());
+    expect(found.confirmBar()!.textContent).toContain('已检查 3/5 页');
+    expect(found.starts).toEqual([]);
+  });
+
+  it('有问题而且没查完：一句话说两件事', async () => {
+    const pages = gate();
+    const found = await opened({ check: pages.check });
+    await pages.answer(0, resultOf(unreadable()));
+    await pages.answer(1, resultOf(unreadable()));
+    act(() => found.button(t.print.start).click());
+    expect(found.confirmBar()!.textContent).toContain(
+      '有 2 个条码可能扫不出，另外条码检查还没有做完（已检查 2/5 页）。仍然打印吗？',
+    );
+  });
+
+  it('有的页没检查成也要确认', async () => {
+    const found = await opened({
+      check: (page) =>
+        page === 4 ? Promise.reject(new Error('坏了')) : Promise.resolve(resultOf()),
+    });
+    act(() => found.button(t.print.start).click());
+    expect(found.confirmBar()!.textContent).toContain('有 1 页没有检查成。仍然打印吗？');
+  });
+
+  it('还没开始查（停顿里）就点打印：也说没查完，已检查 0 页', async () => {
+    const found = setup({ check: () => Promise.resolve(resultOf()) });
+    await advance(100);
+    act(() => found.button(t.print.start).click());
+    expect(found.confirmBar()!.textContent).toContain(
+      '条码检查还没有做完（已检查 0/5 页）。现在就打印吗？',
+    );
+    expect(found.starts).toEqual([]);
+  });
+
+  it('查完没问题：直接打印，不问', async () => {
+    const found = await opened({ check: () => Promise.resolve(resultOf(barcodeOf())) });
+    act(() => found.button(t.print.start).click());
+    expect(found.confirmBar()).toBeNull();
+    await advance(0);
+    expect(found.starts).toHaveLength(1);
+    expect(found.closed()).toBe(1);
+  });
+
+  it('查完一个条码也没有：也直接打印', async () => {
+    const found = await opened({ check: () => Promise.resolve(resultOf()) });
+    act(() => found.button(t.print.start).click());
+    await advance(0);
+    expect(found.confirmBar()).toBeNull();
+    expect(found.starts).toHaveLength(1);
+  });
+
+  it('确认条开着时设置变了：收起来', async () => {
+    const found = await opened({ check: twoProblems });
+    act(() => found.button(t.print.start).click());
+    expect(found.confirmBar()).not.toBeNull();
+    type(found.input(t.print.copies), '2');
+    expect(found.confirmBar()).toBeNull();
+    // 重新点还是会问
+    act(() => found.button(t.print.start).click());
+    expect(found.confirmBar()).not.toBeNull();
+    choose(found.select(t.print.scale), 'fit');
+    expect(found.confirmBar()).toBeNull();
+  });
+
+  it('确认条因为设置变了自己收起来：焦点留在用户正在改的地方，不抢到“打印”上', async () => {
+    const found = await opened({ check: twoProblems });
+    act(() => found.button(t.print.start).click());
+    expect(document.activeElement).toBe(found.button('返回'));
+    const copies = found.input(t.print.copies);
+    act(() => copies.focus());
+    type(copies, '2');
+    expect(found.confirmBar()).toBeNull();
+    expect(document.activeElement).toBe(copies);
+  });
+
+  it('确认条开着时换了打印机：收起来', async () => {
+    const found = await opened({
+      check: twoProblems,
+      caps: { Office: OFFICE_CAPS, Label: LABEL_CAPS },
+      printers: [OFFICE, LABELER],
+    });
+    act(() => found.button(t.print.start).click());
+    expect(found.confirmBar()).not.toBeNull();
+    choose(found.select(t.print.printer), 'Label');
+    expect(found.confirmBar()).toBeNull();
+    // 新打印机的设置回来、预览画出来
+    await advance(300);
+  });
+
+  it('确认条开着时检查变成没问题（查完了没有问题）：收起来，之后也不会自己冒出来', async () => {
+    const pages = gate();
+    const found = await opened({ check: pages.check });
+    for (const page of [0, 1, 2, 3]) await pages.answer(page, resultOf(barcodeOf()));
+    act(() => found.button(t.print.start).click());
+    expect(found.confirmBar()!.textContent).toContain('已检查 4/5 页');
+    await pages.answer(4, resultOf(barcodeOf()));
+    expect(found.confirmBar()).toBeNull();
+    expect(found.checkHeadline()).toBe('条码检查通过，共 5 个条码。');
+    expect(found.starts).toEqual([]);
+    // 再点，没有问题了，直接打印
+    act(() => found.button(t.print.start).click());
+    await advance(0);
+    expect(found.starts).toHaveLength(1);
+  });
+
+  it('确认条开着时按 Esc：先收起确认条，再按一次才关对话框', async () => {
+    const found = await opened({ check: twoProblems });
+    act(() => found.button(t.print.start).click());
+    const dialog = found.view.querySelector('dialog')!;
+    act(() => {
+      dialog.dispatchEvent(new Event('cancel', { cancelable: true }));
+    });
+    expect(found.confirmBar()).toBeNull();
+    expect(found.closed()).toBe(0);
+    expect(document.activeElement).toBe(found.button(t.print.start));
+    act(() => {
+      dialog.dispatchEvent(new Event('cancel', { cancelable: true }));
+    });
+    expect(found.closed()).toBe(1);
+    expect(found.starts).toEqual([]);
+  });
+
+  it('确认之后打印被宿主拒绝：显示原因，确认条已收起，可以再点', async () => {
+    const found = await opened({ check: twoProblems, start: new Error('这台打印机脱机') });
+    act(() => found.button(t.print.start).click());
+    act(() => found.button('仍然打印').click());
+    await advance(0);
+    expect(found.alert()).toBe('这台打印机脱机');
+    expect(found.confirmBar()).toBeNull();
+    expect(found.closed()).toBe(0);
+    act(() => found.button(t.print.start).click());
+    expect(found.confirmBar()).not.toBeNull();
+  });
+
+  it('开始打印之后不再往下查；打印到文件时用户取消了，从没查的页接着查，查过的不重来', async () => {
+    const pages = gate();
+    const started = deferred<boolean>();
+    const found = await opened({ check: pages.check, start: started.promise });
+    await pages.answer(0, resultOf(unreadable()));
+    await pages.answer(1, resultOf());
+    expect(found.checks.map((call) => call.page)).toEqual([0, 1, 2]);
+    act(() => found.button(t.print.start).click());
+    act(() => found.button('仍然打印').click());
+    await advance(0);
+    expect(found.starts).toHaveLength(1);
+    // 打印开始了：在路上的第 3 页回来了也不处理，不再问第 4 页
+    await pages.answer(2, resultOf());
+    await advance(BARCODE_CHECK_DELAY_MS);
+    expect(found.checks.map((call) => call.page)).toEqual([0, 1, 2]);
+    expect(found.checkHeadline()).toBe('正在检查条码 2/5…');
+    // 用户取消了“存到哪里”：对话框还开着，接着查
+    await act(async () => {
+      started.resolve(false);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await advance(BARCODE_CHECK_DELAY_MS);
+    expect(found.closed()).toBe(0);
+    expect(found.checks.map((call) => call.page)).toEqual([0, 1, 2, 2]);
+    expect(found.checkHeadline()).toBe('正在检查条码 2/5…');
+    // 之前查出的问题还在
+    expect(found.issueRows()).toHaveLength(1);
+    await pages.answer(2, resultOf());
+    await pages.answer(3, resultOf());
+    await pages.answer(4, resultOf());
+    expect(found.checks.map((call) => call.page)).toEqual([0, 1, 2, 2, 3, 4]);
+    expect(found.checkHeadline()).toBe('有 1 个条码可能扫不出：');
   });
 });

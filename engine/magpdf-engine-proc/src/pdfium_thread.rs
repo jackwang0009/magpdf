@@ -27,9 +27,10 @@ use magpdf_engine::save::{SaveError, write_replacing};
 use magpdf_engine::scan_page::PageKind;
 use magpdf_engine::split::{self, Detected};
 use magpdf_ipc::messages::{
-    CheckboxParams, ComponentParamValue, ComponentParams, DocInfo, PrintLayoutPreviewParams,
-    PrintPreview, SaveMode, TemplatePreview,
+    CheckboxParams, ComponentParamValue, ComponentParams, DocInfo, PrintCheck,
+    PrintLayoutCheckParams, PrintLayoutPreviewParams, PrintPreview, SaveMode, TemplatePreview,
 };
+use magpdf_print::barcode::{CheckError, check_page};
 use magpdf_print::layout::{Layout, LayoutError, LayoutInput, layout};
 use magpdf_print::render::{PreviewPlan, RenderStyle, content_outside_printable, render_preview};
 use pdfium_sys::{
@@ -466,6 +467,11 @@ pub enum Job {
         params: PrintLayoutPreviewParams,
         reply: Reply<PrintPreview>,
     },
+    /// 打印前的条码检查（`print.check`）：这一页上有哪些条码，按打印设置排在纸上之后有没有问题。不是修改。
+    PrintCheck {
+        params: PrintLayoutCheckParams,
+        reply: Reply<PrintCheck>,
+    },
     /// 把这几页另存成新文件，回写出的字节数。
     ExtractPages {
         doc_id: u32,
@@ -892,6 +898,14 @@ impl EngineHandle {
         self.ask(|reply| Job::PrintPreview { params, reply }).await
     }
 
+    /// 打印前的条码检查：这一页上的条码，按打印设置排在纸上之后有没有问题（见 [`PdfiumState::print_check`]）。
+    pub async fn print_check(
+        &self,
+        params: PrintLayoutCheckParams,
+    ) -> std::result::Result<PrintCheck, EngineError> {
+        self.ask(|reply| Job::PrintCheck { params, reply }).await
+    }
+
     pub async fn create_blank(
         &self,
         path: String,
@@ -1237,6 +1251,9 @@ impl PdfiumState {
             }
             Job::PrintPreview { params, reply } => {
                 let _ = reply.send(self.print_preview(&params));
+            }
+            Job::PrintCheck { params, reply } => {
+                let _ = reply.send(self.print_check(&params));
             }
             Job::Style { doc_id, id, reply } => {
                 let _ = reply.send(self.find_mut(doc_id).and_then(|d| Ok(d.session.style(id)?)));
@@ -2026,6 +2043,45 @@ impl PdfiumState {
             clipped,
             size_mismatch: placed.size_mismatch,
             fit_scale: placed.fit_scale,
+        })
+    }
+}
+
+/// 打印机分辨率（每英寸点数）的下限和上限：和打印机能问出来的、标签打印机到照排机的范围对得上，再离谱的是传错了。
+const MIN_CHECK_DPI: u32 = 50;
+const MAX_CHECK_DPI: u32 = 2400;
+
+impl PdfiumState {
+    /// 打印前的条码检查（《接口协议》12.3 `print.check`）：这一页上有哪些条码（码制、内容、在纸上的位置、
+    /// 模块宽度），按打印设置排在纸上之后有没有问题：读不出来（`unreadable`）、被可打印区域切掉（`cut`）、
+    /// 模块太窄（`smallModule`）。`sheet` 是 `None` 时没有打印设置，纸张就是页面本身。
+    /// 排版用 `magpdf-print` 里和预览、任务进程同一个函数，所以这里看到的位置就是打出来的位置。
+    /// 不是修改，文档、撤销记录都不变。
+    fn print_check(
+        &mut self,
+        params: &PrintLayoutCheckParams,
+    ) -> std::result::Result<PrintCheck, EngineError> {
+        if params
+            .dpi
+            .iter()
+            .any(|dpi| !(MIN_CHECK_DPI..=MAX_CHECK_DPI).contains(dpi))
+        {
+            return Err(EngineError::InvalidArgument("打印机分辨率不合法"));
+        }
+        if let Some(sheet) = &params.sheet
+            && sheet.paper.iter().any(|side| *side > MAX_PAPER_PT)
+        {
+            return Err(EngineError::InvalidArgument("纸张尺寸不合法"));
+        }
+        let (document, index) = self.page_of(params.doc_id, params.page_id)?;
+        let page = document
+            .session
+            .page(index)
+            .map_err(|error| EngineError::Render(error.to_string()))?;
+        check_page(&page, params).map_err(|error| match error {
+            CheckError::Layout(error) => layout_error(error),
+            CheckError::Device => EngineError::InvalidArgument("纸张尺寸或打印机分辨率不合法"),
+            CheckError::Failed(message) => EngineError::Render(message),
         })
     }
 }

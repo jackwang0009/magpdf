@@ -38,6 +38,10 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
+      # 条码库（Zint 生成、ZXing-C++ 识别）是子模块，编 `zint-sys`、`zxing-sys` 要用它们的源码。只拉这两个：
+      # `third_party/pdfium/src`（自家 PDFium 分支）很大，流水线用预编译库，不拉。
+      - name: 拉取条码库子模块（Zint、ZXing-C++）
+        run: git submodule update --init --depth 1 third_party/zint third_party/zxing-cpp
       - name: 拉取 PDFium 预编译库
         run: pwsh scripts/fetch-pdfium-prebuilt.ps1
       - uses: dtolnay/rust-toolchain@stable

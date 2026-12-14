@@ -10,6 +10,20 @@ function setup() {
 }
 
 describe('编辑器状态', () => {
+  it('状态栏的结果提示可以带色调：不写是平常的结果，写 warning 是要注意的结果，不沿用上一条的', () => {
+    const store = createEditorStore();
+    const message = () => store.getState().statusMessage;
+    store.getState().setStatusMessage('已保存');
+    expect(message()).toMatchObject({ text: '已保存' });
+    expect('tone' in message()!).toBe(false);
+    store.getState().setStatusMessage('有 2 个条码可能扫不出', 'warning');
+    expect(message()).toMatchObject({ text: '有 2 个条码可能扫不出', tone: 'warning' });
+    store.getState().setStatusMessage('已保存');
+    expect('tone' in message()!).toBe(false);
+    store.getState().setStatusMessage(null);
+    expect(message()).toBeNull();
+  });
+
   it('打开文档后成为活动文档，重复打开不重复加入', () => {
     const { store, doc } = setup();
     expect(store.getState().documentOrder).toEqual(['doc']);

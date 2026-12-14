@@ -52,6 +52,8 @@ import type {
   PageMoveParams,
   PageRotateParams,
   PageSetCropBoxParams,
+  PrintCheck,
+  PrintCheckParams,
   PrintPreview,
   PrintPreviewParams,
   PrintSettings,
@@ -99,7 +101,15 @@ import type {
 } from '../document/types';
 import type { Point, Rect } from '../geometry';
 import { format, t } from '../i18n';
+import {
+  AUTO_CHECK_MAX_PAGES,
+  describeIssues,
+  startBarcodeCheck,
+  summarizeChecks,
+} from '../shell/barcodeCheck';
+import type { BarcodeCheckRun, PageCheck } from '../shell/barcodeCheck';
 import type {
+  BarcodeIssueReport,
   BatchHost,
   BatchParams,
   EditorHost,
@@ -114,7 +124,7 @@ import type {
   TemplateHost,
 } from '../shell/editorHost';
 import type { SettingsHost } from '../settings';
-import type { EditorStore } from '../store/editorStore';
+import type { EditorStore, StatusTone } from '../store/editorStore';
 import { EngineTileProvider } from './engineTileProvider';
 import { jobWords } from './jobWords';
 import { engineIds, objectId, pageOfObject } from './objectIds';
@@ -199,6 +209,12 @@ export interface EngineSessionOptions {
   readonly printerProperties?: (params: PrinterPropertiesParams) => Promise<string | null>;
   readonly printPreview?: (params: PrintPreviewParams) => Promise<PrintPreview>;
   readonly startPrint?: (params: PrintStartParams) => Promise<number | null>;
+  /**
+   * 打印前条码检查（`print_check`，方案 11.5）：引擎把一页按设置排在纸上、渲染成打出来的样子，再读一遍上面的
+   * 条码。给了它，打印对话框里就有条码检查（要五个打印命令都给了），按网格拆分完成之后也会自动查一遍新文档。
+   * 出错时以可以直接显示的原因拒绝。
+   */
+  readonly printCheck?: (params: PrintCheckParams) => Promise<PrintCheck>;
   /** 取消任务：主进程结束任务进程，随后来 `job.failed`。 */
   readonly cancelJob?: (jobId: number) => Promise<void>;
   /** 订阅“用户要关掉程序”（主进程拦下了关窗）。返回取消订阅的函数。不给就没有关窗前的询问。 */
@@ -295,6 +311,9 @@ export class EngineSession implements EditorHost {
   /** 正在接进来的文档（按 docId），防止同一份文档被接两次 */
   private readonly adopting = new Map<number, Promise<void>>();
   private readonly noticeListeners = new Set<(notice: HostNotice) => void>();
+  private readonly issueListeners = new Set<(report: BarcodeIssueReport) => void>();
+  /** 拆分之后正在自动检查条码的那一次（同一时间最多一次） */
+  private autoCheck: { readonly documentId: string; readonly run: BarcodeCheckRun } | null = null;
   private readonly unsubscribeEvents: () => void;
   private readonly unsubscribeStore: () => void;
   private sequence = 0;
@@ -367,9 +386,10 @@ export class EngineSession implements EditorHost {
         start: (documentId, pages, grid) => this.startSplit(documentId, pages, grid, startSplit),
       };
     }
-    const { listPrinters, printerCapabilities, printerProperties, printPreview } = options;
+    const { listPrinters, printerCapabilities, printerProperties, printPreview, printCheck } =
+      options;
     if (listPrinters && printerCapabilities && printerProperties && printPreview && startPrint) {
-      this.print = {
+      const print: PrintHost = {
         printers: listPrinters,
         capabilities: (printer, devmode) =>
           printerCapabilities({ printer, devmode: devmode ?? null }),
@@ -379,6 +399,13 @@ export class EngineSession implements EditorHost {
         start: (documentId, pages, settings) =>
           this.startPrint(documentId, pages, settings, startPrint),
       };
+      this.print = printCheck
+        ? {
+            ...print,
+            check: (documentId, page, settings) =>
+              this.checkPrintPage(documentId, page, settings, printCheck),
+          }
+        : print;
     }
     if (options.exitRequests && options.exitApp) {
       this.onExitRequest = options.exitRequests;
@@ -396,6 +423,8 @@ export class EngineSession implements EditorHost {
     }
     this.unsubscribeEvents = this.transport.onEvent((event) => this.onEvent(event));
     this.unsubscribeStore = this.store.subscribe((state, previous) => {
+      // 用户又开始了别的任务（批量生成、拆分、打印）：拆分之后的自动检查悄悄停掉，不跟它抢引擎
+      if (this.autoCheck && state.runningJob !== null) this.stopAutoCheck();
       if (state.documents === previous.documents) return;
       for (const document of [...this.documents.values()]) {
         const now = state.documents[document.id];
@@ -1047,6 +1076,107 @@ export class EngineSession implements EditorHost {
   }
 
   /**
+   * 第 `page` 页（从 0 数）按 `settings` 打出来之后条码扫不扫得出（`settings` 是 null 时按“还没选打印机”查）。
+   * 页序号马上换成 pageId，问的时候排在这份文档已经提交的修改后面。检查不是修改，不动版本号。
+   */
+  private checkPrintPage(
+    documentId: string,
+    page: number,
+    settings: PrintSettings | null,
+    check: NonNullable<EngineSessionOptions['printCheck']>,
+  ): Promise<PrintCheck> {
+    const [pageId] = this.pageIdsOf(documentId, [page]) ?? [];
+    if (pageId === undefined) return Promise.reject(new Error(t.print.unavailable));
+    return this.askCheck(documentId, pageId, settings, check);
+  }
+
+  private askCheck(
+    documentId: string,
+    pageId: number,
+    settings: PrintSettings | null,
+    check: NonNullable<EngineSessionOptions['printCheck']>,
+  ): Promise<PrintCheck> {
+    return this.afterEdits(
+      documentId,
+      (docId) => check({ docId, pageId, settings }),
+      t.print.unavailable,
+    );
+  }
+
+  /**
+   * 按网格拆分完成、新文档打开之后自动查一遍条码（《交互设计》6.6）：每页都按“还没选打印机”的条件查（`settings`
+   * 给 null）。新文档超过 {@link AUTO_CHECK_MAX_PAGES} 页不查，打印时再查。状态栏上说进度和结果，有问题时通知外壳
+   * 弹结果对话框。检查期间这份文档被关掉、用户又开始了别的任务、引擎重启时悄悄停下来，不弹任何东西。检查在后台
+   * 一页一页地问引擎，页和页之间编辑可以插进来（引擎同一时间只做一件事，A4 的一页要零点几秒，编辑最多等当前这一页查完）。
+   * 查的是打开那一刻的各页（按 pageId），页面后来挪了位置也还是这几页。
+   */
+  private checkAfterSplit(info: DocInfo): void {
+    const check = this.options.printCheck;
+    const document = this.find(info.docId);
+    const n = info.pageCount;
+    const status = (text: string) => this.store.getState().setStatusMessage(text);
+    if (!check || !document || this.disposed) {
+      status(format(t.split.done, { n }));
+      return;
+    }
+    if (document.pages.length > AUTO_CHECK_MAX_PAGES) {
+      status(format(t.split.doneTooMany, { n }));
+      return;
+    }
+    // 刚拆完就又开始了别的任务：不查了
+    if (this.store.getState().runningJob !== null) {
+      status(format(t.split.done, { n }));
+      return;
+    }
+    this.stopAutoCheck();
+    const pageIds = document.pages.map((page) => page.pageId);
+    status(format(t.split.doneChecking, { n, done: 0, total: pageIds.length }));
+    const run = startBarcodeCheck(
+      pageIds,
+      (pageId) => this.askCheck(document.id, pageId, null, check),
+      (progress) => {
+        if (this.autoCheck?.run !== run) return;
+        if (progress.done < progress.total) {
+          status(format(t.split.doneChecking, { n, done: progress.done, total: progress.total }));
+          return;
+        }
+        this.autoCheck = null;
+        this.reportSplitCheck(document, n, progress.results);
+      },
+    );
+    this.autoCheck = { documentId: document.id, run };
+  }
+
+  /** 拆分之后的检查做完了：状态栏说结果，有问题的话通知外壳。结果里的页是 pageId，换成现在的页序。 */
+  private reportSplitCheck(
+    document: EngineDocument,
+    n: number,
+    results: readonly PageCheck[],
+  ): void {
+    const status = (text: string, tone?: StatusTone) =>
+      this.store.getState().setStatusMessage(text, tone);
+    const now = results.flatMap((result): PageCheck[] => {
+      const page = document.pages.findIndex((entry) => entry.pageId === result.page);
+      return page < 0 ? [] : [{ ...result, page }];
+    });
+    const summary = summarizeChecks(now);
+    if (summary.issues.length > 0) {
+      // 查出问题：状态栏上这一句用“要注意”的色调，不是表示成功的绿色
+      status(format(t.split.doneIssues, { n, issues: describeIssues(summary) }), 'warning');
+      for (const listener of this.issueListeners) listener({ documentId: document.id, summary });
+    } else if (summary.barcodes === 0) {
+      status(format(t.split.doneNoBarcodes, { n }));
+    } else {
+      status(format(t.split.donePassed, { n, count: summary.barcodes }));
+    }
+  }
+
+  private stopAutoCheck(): void {
+    this.autoCheck?.run.stop();
+    this.autoCheck = null;
+  }
+
+  /**
    * 打印这几页（页序号从 0 数，按打印的先后，可以重复）：页序号马上换成 pageId，排在已经提交的修改后面让主进程
    * 写快照、起任务进程（打印的是改完的样子，打印期间编辑照常）。开始了状态栏显示进度（总数先按页数记，引擎
    * 报了份数之后换成它报的）；打印到文件的打印机用户取消了存到哪里时得到 false。
@@ -1233,14 +1363,21 @@ export class EngineSession implements EditorHost {
     return () => this.noticeListeners.delete(listener);
   }
 
+  onBarcodeIssues(listener: (report: BarcodeIssueReport) => void): () => void {
+    this.issueListeners.add(listener);
+    return () => this.issueListeners.delete(listener);
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.stopAutoCheck();
     this.unsubscribeEvents();
     this.unsubscribeStore();
     for (const document of this.documents.values()) document.provider.dispose();
     this.documents.clear();
     this.noticeListeners.clear();
+    this.issueListeners.clear();
   }
 
   // ---------- 打开与关闭 ----------
@@ -1341,6 +1478,7 @@ export class EngineSession implements EditorHost {
 
   /** 界面这边不再用这份文档了：释放瓦片来源，让引擎关掉它。 */
   private release(document: EngineDocument): void {
+    if (this.autoCheck?.documentId === document.id) this.stopAutoCheck();
     this.documents.delete(document.id);
     this.releasePageWaiters(document, true);
     document.provider.dispose();
@@ -1943,6 +2081,7 @@ export class EngineSession implements EditorHost {
       case EVENT.ENGINE_RESTARTING:
         // 旧的 docId 全部作废，等 engine.restored 给新的（《接口协议》5.1）
         for (const document of this.documents.values()) document.docId = null;
+        this.stopAutoCheck();
         break;
       case EVENT.ENGINE_RESTORED:
         void this.onRestored(event.params as EngineRestored);
@@ -1963,13 +2102,18 @@ export class EngineSession implements EditorHost {
         const message = format(jobWords(done.kind).done, {
           n: done.document?.pageCount ?? done.pages,
         });
-        if (!done.document) {
+        const info = done.document;
+        if (!info) {
           // 打印没有新文档：状态栏说一声就够了
           this.store.getState().setStatusMessage(message);
           break;
         }
-        this.adopt(done.document).then(
-          () => this.store.getState().setStatusMessage(message),
+        this.adopt(info).then(
+          () => {
+            // 拆分的新文档接着自动查一遍条码，状态栏上的话由检查来说；其余的说一声就够了
+            if (done.kind === 'splitGrid') this.checkAfterSplit(info);
+            else this.store.getState().setStatusMessage(message);
+          },
           (error: unknown) =>
             this.notify('error', format(t.host.openFailed, { reason: describeError(error) })),
         );

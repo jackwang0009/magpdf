@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { clippedPath, overlap, sheetSize } from './previewGeometry';
+import { barcodeBox, clippedPath, overlap, sheetSize } from './previewGeometry';
 
 /** A4 纸（pt），可打印区域四边各缩进 10。 */
 const PAPER: [number, number] = [595, 842];
@@ -93,6 +93,46 @@ describe('超出可打印区域的部分', () => {
         clipped: true,
       }),
     ).toBeNull();
+  });
+});
+
+describe('条码在预览上的框', () => {
+  it('条码的矩形（纸张坐标，pt）就是预览上 SVG 层的坐标，不用换算', () => {
+    expect(barcodeBox([100, 200, 300, 260], PAPER)).toEqual([100, 200, 300, 260]);
+  });
+
+  it('向四周放宽 pad，框线不压在条上', () => {
+    expect(barcodeBox([100, 200, 300, 260], PAPER, 3)).toEqual([97, 197, 303, 263]);
+  });
+
+  it('放宽之后伸出纸外的部分裁掉', () => {
+    expect(barcodeBox([1, 1, 50, 50], PAPER, 3)).toEqual([0, 0, 53, 53]);
+    expect(barcodeBox([500, 800, 594, 841], PAPER, 5)).toEqual([495, 795, 595, 842]);
+  });
+
+  it('条码有一部分在纸外面（被裁掉的）：只框纸上的那一部分', () => {
+    expect(barcodeBox([-20, 100, 80, 140], PAPER)).toEqual([0, 100, 80, 140]);
+    expect(barcodeBox([550, 100, 650, 140], PAPER)).toEqual([550, 100, 595, 140]);
+  });
+
+  it('整个在纸外面、或者只挨着纸边：没有框', () => {
+    expect(barcodeBox([600, 100, 700, 140], PAPER)).toBeNull();
+    expect(barcodeBox([-50, -50, -10, -10], PAPER)).toBeNull();
+    expect(barcodeBox([-50, 100, 0, 140], PAPER)).toBeNull();
+  });
+
+  it('左右、上下写反了的矩形先摆正', () => {
+    expect(barcodeBox([300, 260, 100, 200], PAPER)).toEqual([100, 200, 300, 260]);
+  });
+
+  it('矩形里有不是数的：没有框，不出 NaN', () => {
+    expect(barcodeBox([Number.NaN, 0, 10, 10], PAPER)).toBeNull();
+    expect(barcodeBox([0, 0, Number.POSITIVE_INFINITY, 10], PAPER)).toBeNull();
+  });
+
+  it('没有宽或高的条码（量出来是一条线）加上 pad 也能画出来', () => {
+    expect(barcodeBox([100, 100, 100, 100], PAPER, 2)).toEqual([98, 98, 102, 102]);
+    expect(barcodeBox([100, 100, 100, 100], PAPER)).toBeNull();
   });
 });
 

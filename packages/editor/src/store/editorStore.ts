@@ -58,6 +58,9 @@ export interface DocumentState {
 
 export type ComponentView = 'grid' | 'list';
 
+/** 状态栏上结果提示的色调：不写是平常的结果（绿字），`'warning'` 是要注意的结果（黄字）。 */
+export type StatusTone = 'warning';
+
 /** 等着在页面上点一下放下去的东西：生成型组件，或者某份文档里选好的一张图片（图片、印章、签名）。 */
 export type Placement =
   | PlaceableComponent
@@ -93,8 +96,15 @@ export interface EditorState {
   readonly collapsedPanels: readonly PanelId[];
   /** 在组件面板里点了、等着在页面上点一下放下去的组件；没有时为 null */
   readonly placing: Placement | null;
-  /** 状态栏上的一句结果（如“已保存”，《交互设计》第 9 节），过几秒自己消失；没有时为 null */
-  readonly statusMessage: { readonly text: string; readonly at: number } | null;
+  /**
+   * 状态栏上的一句结果（如“已保存”，《交互设计》第 9 节），过几秒自己消失；没有时为 null。`tone` 不写是平常的结果
+   * （绿字），写 `'warning'` 是要注意的结果（如拆分之后查出条码有问题，黄字）。
+   */
+  readonly statusMessage: {
+    readonly text: string;
+    readonly at: number;
+    readonly tone?: StatusTone;
+  } | null;
   /** 正在进行的批量生成；没有时为 null */
   readonly runningJob: RunningJob | null;
   /** 识别面板选的识别语言，所有文档共用 */
@@ -164,7 +174,7 @@ export interface EditorState {
   setSettings(settings: AppSettings): void;
   requestOcrFind(): void;
   setPlacing(placement: Placement | null): void;
-  setStatusMessage(text: string | null): void;
+  setStatusMessage(text: string | null, tone?: StatusTone): void;
   setRunningJob(job: RunningJob | null): void;
   setTool(tool: ToolId): void;
   setToolOptions(options: Partial<ToolOptions>): void;
@@ -596,8 +606,12 @@ export function createEditorStore(): EditorStore {
         if (get().placing !== placing) set({ placing });
       },
 
-      setStatusMessage(text) {
-        set({ statusMessage: text === null ? null : { text, at: Date.now() } });
+      setStatusMessage(text, tone) {
+        const at = Date.now();
+        set({
+          statusMessage:
+            text === null ? null : tone === undefined ? { text, at } : { text, at, tone },
+        });
       },
 
       setRunningJob(runningJob) {

@@ -1,7 +1,8 @@
 import { useId } from 'react';
 import type { PrintPreview } from '@magpdf/protocol';
 import { format, t } from '../i18n';
-import { clippedPath, sheetSize } from './previewGeometry';
+import { barcodeBox, clippedPath, sheetSize } from './previewGeometry';
+import type { Box } from './previewGeometry';
 
 /** 预览框（CSS 像素）：整张纸按比例放进这个框。 */
 export const PREVIEW_BOX_WIDTH = 340;
@@ -11,10 +12,21 @@ const PLACEHOLDER = { width: 240, height: 340 };
 /** 红色斜线的间距和线宽（CSS 像素）。 */
 const HATCH_GAP_PX = 6;
 const HATCH_STROKE_PX = 1.2;
+/** 有问题的条码的框离条码多远（CSS 像素）：框线不压在条上。 */
+const MARK_PAD_PX = 2;
+
+/** 预览上要框出来的一个条码。 */
+export interface BarcodeMark {
+  readonly key: string;
+  /** 条码的外接矩形：左、上、右、下，纸张坐标（pt） */
+  readonly rect: Box;
+  /** 清单里点中的那一个：框画得更重 */
+  readonly selected: boolean;
+}
 
 /**
  * 打印预览：整张纸的位图，上面叠一层 SVG——可打印区域的虚线框，和页面落在可打印区域外面（打不出来）的部分用
- * 红色斜线标出来。下面是在要打印的页之间翻页的“第 i / n 页”。
+ * 红色斜线标出来，再加上条码检查找出的有问题的条码（`marks`）的框。下面是在要打印的页之间翻页的“第 i / n 页”。
  */
 export function PrintPreviewPane({
   preview,
@@ -24,6 +36,7 @@ export function PrintPreviewPane({
   page,
   index,
   count,
+  marks,
   onTurn,
 }: {
   /** 最近一次画好的预览；设置变了、新的还在路上时还是它（压暗显示） */
@@ -38,6 +51,8 @@ export function PrintPreviewPane({
   /** 在要打印的页里翻到第几个（从 0 数）、一共几个 */
   readonly index: number;
   readonly count: number;
+  /** 这一页上有问题的条码，画成框叠在预览上；预览和它对不上（设置刚改）时给空的 */
+  readonly marks: readonly BarcodeMark[];
   readonly onTurn: (delta: -1 | 1) => void;
 }) {
   const patternId = `hatch-${useId().replace(/[^\w-]/g, '')}`;
@@ -106,6 +121,20 @@ export function PrintPreviewPane({
                     fill={`url(#${patternId})`}
                   />
                 ) : null}
+                {marks.map((mark) => {
+                  const box = barcodeBox(mark.rect, image.paper, MARK_PAD_PX * unit);
+                  return box ? (
+                    <rect
+                      key={mark.key}
+                      className={`mg-print-barcode-mark${mark.selected ? ' is-selected' : ''}`}
+                      x={box[0]}
+                      y={box[1]}
+                      width={box[2] - box[0]}
+                      height={box[3] - box[1]}
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  ) : null;
+                })}
               </svg>
             </>
           ) : null}

@@ -2,8 +2,10 @@
  * 按网格拆分（方案 11.7，《交互设计》6.6）：自己生成一份两页的 A4，每页 2 列 3 行共 6 张标签（四边空 10 mm，
  * 标签之间空 6 mm，每张有黑框、“LABEL n”和一条颜色各不相同的色带），走一遍：
  *   选中两页 → 页面 > 按网格拆分… → 自动检测：认出 2 列 × 3 行 → 标签尺寸选 100×100 mm → 拆分：任务进程做完，
- *   12 页的新文档自动打开，每页 100×100 mm，按原页序、每页从上到下从左到右（看每页色带的颜色），每页都通过
- *   保真校验（能修改，不是只能叠加内容）→ 原文档还是两页，没有改动。
+ *   12 页的新文档自动打开，状态栏先说“…正在检查条码 k/12…”（拆分之后自动做打印前条码检查），查完说“拆分完成，
+ *   共 12 页，没有找到条码”（标签上只有黑框、文字和色带，没有条码），不弹条码检查的结果对话框；每页 100×100 mm，
+ *   按原页序、每页从上到下从左到右（看每页色带的颜色），每页都通过保真校验（能修改，不是只能叠加内容）→
+ *   原文档还是两页，没有改动。
  *
  * 先构建发布版（步骤见 smoke.mjs 开头），再运行：
  *   node apps/desktop/e2e/split.mjs
@@ -17,7 +19,16 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { cleanUp, connect, launchApp, parkMouse, repo, tilesSettled, waitFor } from './harness.mjs';
+import {
+  cleanUp,
+  connect,
+  launchApp,
+  parkMouse,
+  repo,
+  tilesSettled,
+  waitFor,
+  watchStatus,
+} from './harness.mjs';
 
 const appBin = resolve(
   process.env.MAGPDF_DESKTOP_BIN ?? join(repo, 'target/release/magpdf-desktop.exe'),
@@ -231,11 +242,13 @@ try {
   }
   assert.equal(await dialog.locator('.mg-split-cell').count(), 6);
 
-  // 3. 标签尺寸选 100×100 mm，拆分
+  // 3. 标签尺寸选 100×100 mm，拆分；新文档打开后等条码自动检查的结论
   await dialog.locator('select').selectOption('100x100');
   const summary = await dialog.locator('.mg-split-settings .mg-dialog-meta').first().textContent();
   assert.match(summary, /拆成 12 页，每页 100\.0×100\.0 mm/);
   await page.screenshot({ path: join(shots, 'split-dialog.png') });
+  // 状态栏的消息 4 秒后自己消失，先在页面里装好记录，拆分之后说过的每一句都读得到
+  const statuses = await watchStatus(page);
   await dialog.locator('button[type="submit"]').click();
   try {
     await dialog.waitFor({ state: 'detached', timeout: 10_000 });
@@ -258,10 +271,26 @@ try {
       `${width}×${height}`,
     );
   }
-  assert.equal(
-    await page.evaluate(() => window.__magpdf.store.getState().statusMessage?.text),
-    '拆分完成，共 12 页',
+
+  // 新文档打开之后，引擎在后台一页一页地检查条码：状态栏先说“…正在检查条码 k/12…”，查完才是结论。
+  // 等到不再是“正在检查”的那一句；标签上没有条码，结论就该是“没有找到条码”，也不该弹出条码检查的结果对话框
+  const opened = Date.now();
+  const verdict = await waitFor(
+    '条码检查有了结论',
+    async () =>
+      (await statuses())
+        .map(({ text }) => text)
+        .find((text) => text.startsWith('拆分完成') && !text.includes('正在检查条码')),
+    60_000,
+    100,
   );
+  const checkSeconds = Number(((Date.now() - opened) / 1000).toFixed(1));
+  const said = (await statuses()).map(({ text }) => text);
+  const started = said.indexOf('拆分完成，共 12 页，正在检查条码 0/12…');
+  assert.ok(started >= 0, `状态栏说过开始检查：${JSON.stringify(said)}`);
+  assert.ok(said.lastIndexOf(verdict) > started, '结论在开始检查之后');
+  assert.equal(verdict, '拆分完成，共 12 页，没有找到条码');
+  assert.equal(await page.locator('.mg-barcode-dialog').count(), 0, '没有查出问题，不弹结果对话框');
 
   // 4. 顺序：第 k 页是第 k 张标签（色带的红色分量是 20k）
   const colors = await bandColors(page, 12);
@@ -279,6 +308,8 @@ try {
   await tilesSettled(page, 1);
   await parkMouse(page);
   assert.equal(await page.locator('.mg-doc-banner').count(), 0, '没有提示条');
+  // 整个过程里都没有弹出过条码检查的结果对话框
+  assert.equal(await page.locator('.mg-barcode-dialog').count(), 0, '没有结果对话框');
   await page.screenshot({ path: join(shots, 'split-result.png') });
 
   // 6. 原文档不变
@@ -293,6 +324,7 @@ try {
       pages: result.pages.length,
       size: result.pages[0].map((pt) => Number((pt / MM).toFixed(1))),
       reds: colors.map(([r]) => r),
+      barcodeCheck: { verdict, seconds: checkSeconds, statusMessages: said.length },
     }),
   );
 } finally {

@@ -1,11 +1,14 @@
 import { ERROR_CODE, EVENT, METHOD, OBJ_LIST_MAX } from '@magpdf/protocol';
 import type {
   BatchCheckResult,
+  CheckedBarcode,
   DocChanged,
   DocInfo,
   EditResult,
   EditTransformParams,
   PageInsertParams,
+  PrintCheck,
+  PrintCheckParams,
   PrintPreview,
   PrintPreviewParams,
   PrintSettings,
@@ -19,7 +22,7 @@ import type {
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { rectToRectMatrix, translationMatrix } from '../document/pageSpace';
 import { format, t } from '../i18n';
-import type { HostNotice } from '../shell/editorHost';
+import type { BarcodeIssueReport, HostNotice } from '../shell/editorHost';
 import { createEditorStore } from '../store/editorStore';
 import { EngineSession } from './engineSession';
 import type { EngineSessionOptions } from './engineSession';
@@ -1967,5 +1970,426 @@ describe('EngineSession：打印', () => {
     const none = await attached({ cancelJob: () => Promise.resolve() });
     expect(none.session.print).toBeUndefined();
     expect(none.session.cancelJob).toBeUndefined();
+  });
+});
+
+describe('EngineSession：打印前条码检查', () => {
+  const settings: PrintSettings = {
+    printer: 'Office',
+    devmode: 'T2ZmaWNl',
+    paperId: 9,
+    copies: 1,
+    collate: false,
+    scale: { mode: 'shrink' },
+    duplex: 'none',
+    color: 'color',
+    annotations: 'docAndAnnots',
+    offsetMm: [1, 2],
+    asImage: false,
+    label: true,
+  };
+
+  function barcodeOf(patch: Partial<CheckedBarcode> = {}): CheckedBarcode {
+    return {
+      symbology: 'code128',
+      text: 'ABC123',
+      rect: [10, 20, 110, 60],
+      moduleMm: 0.33,
+      problems: [],
+      ...patch,
+    };
+  }
+
+  function unreadable(patch: Partial<CheckedBarcode> = {}): CheckedBarcode {
+    return barcodeOf({ problems: [{ kind: 'unreadable' }], ...patch });
+  }
+
+  function resultOf(...barcodes: CheckedBarcode[]): PrintCheck {
+    return { barcodes, paper: [300, 440], placement: [0, 0, 300, 440] };
+  }
+
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  /** 打印的五个命令（这里用不到，只为了让会话有 `print`）。 */
+  function printCommands(): Partial<EngineSessionOptions> {
+    return {
+      listPrinters: () => Promise.resolve([]),
+      printerCapabilities: () => Promise.reject(new Error('不该问')),
+      printerProperties: () => Promise.resolve(null),
+      printPreview: () => Promise.reject(new Error('不该问')),
+      startPrint: () => Promise.resolve(1),
+      cancelJob: () => Promise.resolve(),
+    };
+  }
+
+  /** 每一页的检查都等着，由测试一页一页地放行。 */
+  function controlled() {
+    const calls: PrintCheckParams[] = [];
+    const waiting: ReturnType<typeof deferred<PrintCheck>>[] = [];
+    return {
+      calls,
+      printCheck: (params: PrintCheckParams): Promise<PrintCheck> => {
+        calls.push(params);
+        const entry = deferred<PrintCheck>();
+        waiting.push(entry);
+        return entry.promise;
+      },
+      async answer(index: number, value: PrintCheck | Error): Promise<void> {
+        const entry = waiting[index];
+        if (!entry) throw new Error(`第 ${index} 个请求还没发出`);
+        if (value instanceof Error) entry.reject(value);
+        else entry.resolve(value);
+        await flush();
+      },
+    };
+  }
+
+  /** 拆分任务做完了：新文档 `pageCount` 页，页的 pageId 从 50 起。 */
+  function splitDone(context: ReturnType<typeof setup>, pageCount: number): DocInfo {
+    const pages = Array.from({ length: pageCount }, (_, index) => plainPage(50 + index));
+    const document = context.engine.open('未命名-2.pdf', pages, true);
+    context.engine.transport.emit(EVENT.JOB_DONE, {
+      jobId: 12,
+      kind: 'splitGrid',
+      document,
+      pages: pageCount,
+    });
+    return document;
+  }
+
+  function reportsOf(session: EngineSession): BarcodeIssueReport[] {
+    const reports: BarcodeIssueReport[] = [];
+    session.onBarcodeIssues((report) => reports.push(report));
+    return reports;
+  }
+
+  const status = (store: ReturnType<typeof setup>['store']) => store.getState().statusMessage?.text;
+  /** 状态栏这一条的色调：平常的结果没有这一项 */
+  const toneOf = (store: ReturnType<typeof setup>['store']) =>
+    store.getState().statusMessage?.tone ?? null;
+
+  it('check：页序号换成 pageId，文档和设置原样带给主进程；settings 可以是 null', async () => {
+    const asked: PrintCheckParams[] = [];
+    const found = resultOf(unreadable());
+    const { session } = await attached({
+      ...printCommands(),
+      printCheck: (params) => {
+        asked.push(params);
+        return Promise.resolve(found);
+      },
+    });
+    const print = session.print!;
+    expect(await print.check!('engine-1', 2, settings)).toEqual(found);
+    expect(await print.check!('engine-1', 0, null)).toEqual(found);
+    expect(asked).toEqual([
+      { docId: 1, pageId: 22, settings },
+      { docId: 1, pageId: 20, settings: null },
+    ]);
+  });
+
+  it('check：文档不在了、页不存在时拒绝，不问主进程；主进程拒绝时原因交给界面', async () => {
+    const asked: PrintCheckParams[] = [];
+    const { session } = await attached({
+      ...printCommands(),
+      printCheck: (params) => {
+        asked.push(params);
+        return params.pageId === 21
+          ? Promise.reject({ code: 1001, message: '这一页读不出来' })
+          : Promise.resolve(resultOf());
+      },
+    });
+    const print = session.print!;
+    await expect(print.check!('engine-9', 0, settings)).rejects.toThrow(t.print.unavailable);
+    await expect(print.check!('engine-1', 9, settings)).rejects.toThrow(t.print.unavailable);
+    expect(asked).toEqual([]);
+    await expect(print.check!('engine-1', 1, settings)).rejects.toMatchObject({
+      message: '这一页读不出来',
+    });
+  });
+
+  it('check 排在这份文档已经提交的修改后面，查的是改完的样子', async () => {
+    const order: string[] = [];
+    const { engine, session, editor } = await attached({
+      ...printCommands(),
+      printCheck: () => {
+        order.push('检查');
+        return Promise.resolve(resultOf());
+      },
+    });
+    const release = engine.transport.hold(METHOD.EDIT_TRANSFORM);
+    editor.transformObjects([{ page: 0, ids: ['p0-2'], matrix: translationMatrix(10, 0) }]);
+    await flush();
+    const checking = session.print!.check!('engine-1', 0, settings);
+    await flush();
+    expect(order).toEqual([]);
+    release();
+    await checking;
+    expect(order).toEqual(['检查']);
+  });
+
+  it('printCheck 没给时没有 check；打印的其余命令照旧', async () => {
+    const { session } = await attached(printCommands());
+    expect(session.print).toBeDefined();
+    expect(session.print!.check).toBeUndefined();
+    expect(session.print!.preview).toBeDefined();
+  });
+
+  it('printCheck 没给时拆分完成只说“拆分完成”，不查', async () => {
+    const context = await attached(printCommands());
+    const reports = reportsOf(context.session);
+    splitDone(context, 3);
+    await flush();
+    expect(status(context.store)).toBe(format(t.split.done, { n: 3 }));
+    expect(reports).toEqual([]);
+  });
+
+  it('拆分完成后自动一页一页地查（settings 给 null，一次一页），状态栏说进度，查完没问题说通过', async () => {
+    const check = controlled();
+    const context = await attached({ printCheck: check.printCheck });
+    const reports = reportsOf(context.session);
+    splitDone(context, 3);
+    await flush();
+    expect(status(context.store)).toBe('拆分完成，共 3 页，正在检查条码 0/3…');
+    expect(toneOf(context.store)).toBeNull();
+    // 新文档是 engine-2（docId 2），按页序一页一页地问
+    expect(check.calls).toEqual([{ docId: 2, pageId: 50, settings: null }]);
+
+    await check.answer(0, resultOf(barcodeOf()));
+    expect(status(context.store)).toBe('拆分完成，共 3 页，正在检查条码 1/3…');
+    expect(check.calls.map((call) => call.pageId)).toEqual([50, 51]);
+    await check.answer(1, resultOf(barcodeOf(), barcodeOf()));
+    expect(check.calls.map((call) => call.pageId)).toEqual([50, 51, 52]);
+    expect(status(context.store)).toBe('拆分完成，共 3 页，正在检查条码 2/3…');
+    await check.answer(2, resultOf(barcodeOf()));
+    expect(status(context.store)).toBe('拆分完成，共 3 页，条码检查通过（共 4 个条码）');
+    // 检查通过是平常的结果，不用“要注意”的色调
+    expect(toneOf(context.store)).toBeNull();
+    expect(check.calls).toHaveLength(3);
+    expect(reports).toEqual([]);
+    // 检查是后台的：新文档已经打开、可以编辑
+    expect(context.store.getState().documents['engine-2']).toBeDefined();
+    expect(context.store.getState().runningJob).toBeNull();
+  });
+
+  it('查完一个条码也没有：状态栏说没有找到条码，不弹对话框', async () => {
+    const check = controlled();
+    const context = await attached({ printCheck: check.printCheck });
+    const reports = reportsOf(context.session);
+    splitDone(context, 2);
+    await flush();
+    await check.answer(0, resultOf());
+    await check.answer(1, resultOf());
+    expect(status(context.store)).toBe('拆分完成，共 2 页，没有找到条码');
+    expect(toneOf(context.store)).toBeNull();
+    expect(reports).toEqual([]);
+  });
+
+  it('有问题：状态栏说有几个条码可能扫不出，通知外壳弹结果；清单里的页是页序，不是 pageId', async () => {
+    const check = controlled();
+    const context = await attached({ printCheck: check.printCheck });
+    const reports = reportsOf(context.session);
+    splitDone(context, 3);
+    await flush();
+    await check.answer(0, resultOf(barcodeOf()));
+    await check.answer(1, resultOf(unreadable({ text: 'B' }), unreadable({ text: 'C' })));
+    await check.answer(2, resultOf());
+    expect(status(context.store)).toBe('拆分完成，共 3 页，有 2 个条码可能扫不出');
+    // 查出问题的这一条用“要注意”的色调，不是表示成功的绿色
+    expect(toneOf(context.store)).toBe('warning');
+    expect(reports).toHaveLength(1);
+    const report = reports[0]!;
+    expect(report.documentId).toBe('engine-2');
+    expect(report.summary).toMatchObject({ barcodes: 3, problems: 2, failedPages: 0 });
+    expect(report.summary.issues.map((issue) => issue.page)).toEqual([1, 1]);
+    expect(
+      report.summary.issues.map((issue) => issue.kind === 'barcode' && issue.barcode.text),
+    ).toEqual(['B', 'C']);
+  });
+
+  it('有的页没检查成：状态栏和对话框里都算问题，原因照引擎给的', async () => {
+    const check = controlled();
+    const context = await attached({ printCheck: check.printCheck });
+    const reports = reportsOf(context.session);
+    splitDone(context, 2);
+    await flush();
+    await check.answer(0, new Error('引擎正忙'));
+    await check.answer(1, resultOf(unreadable()));
+    expect(status(context.store)).toBe(
+      '拆分完成，共 2 页，有 1 个条码可能扫不出，另有 1 页没有检查成',
+    );
+    expect(toneOf(context.store)).toBe('warning');
+    expect(reports[0]!.summary.issues).toMatchObject([
+      { kind: 'failed', page: 0, reason: '引擎正忙' },
+      { kind: 'barcode', page: 1 },
+    ]);
+  });
+
+  it('只有没检查成的页：状态栏说有几页没有检查成，也弹结果', async () => {
+    const check = controlled();
+    const context = await attached({ printCheck: check.printCheck });
+    const reports = reportsOf(context.session);
+    splitDone(context, 1);
+    await flush();
+    await check.answer(0, new Error('读不出'));
+    expect(status(context.store)).toBe('拆分完成，共 1 页，有 1 页没有检查成');
+    expect(toneOf(context.store)).toBe('warning');
+    expect(reports).toHaveLength(1);
+  });
+
+  it('超过 200 页不查：状态栏说页数较多没有自动检查，打印时会检查', async () => {
+    const check = controlled();
+    const context = await attached({ printCheck: check.printCheck });
+    const reports = reportsOf(context.session);
+    splitDone(context, 201);
+    await flush();
+    expect(status(context.store)).toBe(
+      '拆分完成，共 201 页。页数较多，没有自动检查条码，打印时会检查',
+    );
+    expect(toneOf(context.store)).toBeNull();
+    expect(check.calls).toEqual([]);
+    expect(reports).toEqual([]);
+    expect(context.store.getState().documents['engine-2']).toBeDefined();
+  });
+
+  it('恰好 200 页还是查', async () => {
+    const check = controlled();
+    const context = await attached({ printCheck: check.printCheck });
+    splitDone(context, 200);
+    await flush();
+    expect(status(context.store)).toBe('拆分完成，共 200 页，正在检查条码 0/200…');
+    expect(check.calls).toHaveLength(1);
+  });
+
+  it('批量生成、打印做完不查条码，状态栏照旧', async () => {
+    const check = controlled();
+    const context = await attached({ printCheck: check.printCheck, ...printCommands() });
+    const pages = [plainPage(50)];
+    const document = context.engine.open('批量.pdf', pages, true);
+    context.engine.transport.emit(EVENT.JOB_DONE, {
+      jobId: 5,
+      kind: 'batchSerial',
+      document,
+      pages: 1,
+    });
+    await flush();
+    expect(status(context.store)).toBe(format(t.batch.done, { n: 1 }));
+    context.engine.transport.emit(EVENT.JOB_DONE, {
+      jobId: 6,
+      kind: 'print',
+      document: null,
+      pages: 2,
+    });
+    await flush();
+    expect(status(context.store)).toBe(format(t.print.done, { n: 2 }));
+    expect(check.calls).toEqual([]);
+  });
+
+  it('查的过程中这个文档被关掉：悄悄停掉，不再发请求，也不弹结果', async () => {
+    const check = controlled();
+    const context = await attached({ printCheck: check.printCheck });
+    const reports = reportsOf(context.session);
+    splitDone(context, 3);
+    await flush();
+    await check.answer(0, resultOf(unreadable()));
+    expect(check.calls).toHaveLength(2);
+    context.store.getState().closeDocument('engine-2');
+    await flush();
+    const message = status(context.store);
+    await check.answer(1, resultOf(unreadable()));
+    expect(check.calls).toHaveLength(2);
+    expect(reports).toEqual([]);
+    // 状态栏上也没有再说什么
+    expect(status(context.store)).toBe(message);
+  });
+
+  it('查的过程中用户又开始了别的任务：悄悄停掉', async () => {
+    const check = controlled();
+    const context = await attached({ printCheck: check.printCheck });
+    const reports = reportsOf(context.session);
+    splitDone(context, 3);
+    await flush();
+    await check.answer(0, resultOf(unreadable()));
+    expect(check.calls).toHaveLength(2);
+    context.store.getState().setRunningJob({ jobId: 77, kind: 'print', done: 0, total: 1 });
+    await check.answer(1, resultOf(unreadable()));
+    expect(check.calls).toHaveLength(2);
+    expect(reports).toEqual([]);
+    expect(status(context.store)).toBe('拆分完成，共 3 页，正在检查条码 1/3…');
+  });
+
+  it('拆分刚完成就有别的任务在跑：不查，状态栏只说拆分完成', async () => {
+    const check = controlled();
+    const context = await attached({ printCheck: check.printCheck });
+    context.store.getState().setRunningJob({ jobId: 77, kind: 'print', done: 0, total: 1 });
+    splitDone(context, 3);
+    await flush();
+    expect(check.calls).toEqual([]);
+    expect(status(context.store)).toBe(format(t.split.done, { n: 3 }));
+  });
+
+  it('引擎重启：停掉，不再发请求，也不弹结果', async () => {
+    const check = controlled();
+    const context = await attached({ printCheck: check.printCheck });
+    const reports = reportsOf(context.session);
+    splitDone(context, 2);
+    await flush();
+    context.engine.transport.emit(EVENT.ENGINE_RESTARTING, {});
+    await check.answer(0, resultOf(unreadable()));
+    expect(check.calls).toHaveLength(1);
+    expect(reports).toEqual([]);
+  });
+
+  it('会话释放之后：停掉，不再发请求，也不弹结果', async () => {
+    const check = controlled();
+    const context = await attached({ printCheck: check.printCheck });
+    const reports = reportsOf(context.session);
+    splitDone(context, 2);
+    await flush();
+    context.session.dispose();
+    await check.answer(0, resultOf(unreadable()));
+    expect(check.calls).toHaveLength(1);
+    expect(reports).toEqual([]);
+  });
+
+  it('查的是打开那一刻的各页（pageId）：中途删掉一页，清单里的页序按现在的排，删掉的页不在里面', async () => {
+    const check = controlled();
+    const context = await attached({ printCheck: check.printCheck });
+    const reports = reportsOf(context.session);
+    splitDone(context, 3);
+    await flush();
+    await check.answer(0, resultOf(unreadable({ text: 'A' })));
+    // 用户把第 1 页（pageId 50）删了：排在在路上的第 2 页检查后面，下一页的检查又排在删页后面
+    const deleting = context.session.deletePages('engine-2', [0]);
+    await check.answer(1, resultOf(unreadable({ text: 'B' })));
+    await deleting;
+    await check.answer(2, resultOf(unreadable({ text: 'C' })));
+    expect(check.calls.map((call) => call.pageId)).toEqual([50, 51, 52]);
+    const issues = reports[0]!.summary.issues;
+    expect(issues.map((issue) => issue.kind === 'barcode' && issue.barcode.text)).toEqual([
+      'B',
+      'C',
+    ]);
+    // B 在原来的第 2 页，现在是第 1 页；C 现在是第 2 页
+    expect(issues.map((issue) => issue.page)).toEqual([0, 1]);
+  });
+
+  it('订阅可以取消，取消之后不再收到结果', async () => {
+    const check = controlled();
+    const context = await attached({ printCheck: check.printCheck });
+    const reports: BarcodeIssueReport[] = [];
+    const unsubscribe = context.session.onBarcodeIssues((report) => reports.push(report));
+    unsubscribe();
+    splitDone(context, 1);
+    await flush();
+    await check.answer(0, resultOf(unreadable()));
+    expect(reports).toEqual([]);
   });
 });

@@ -25,6 +25,7 @@ fn main() {
             "printer_capabilities",
             "printer_properties",
             "print_preview",
+            "print_check",
             "print_start",
             "cancel_job",
             "acknowledge_close_request",

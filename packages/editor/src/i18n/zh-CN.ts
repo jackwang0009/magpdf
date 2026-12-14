@@ -257,6 +257,12 @@ export const zhCN = {
     unavailable: '当前文档暂时不能拆分',
     running: '拆分 {done}/{total}',
     done: '拆分完成，共 {n} 页',
+    /** 拆分完成之后自动检查条码（《交互设计》6.6）：状态栏上的几句话 */
+    doneChecking: '拆分完成，共 {n} 页，正在检查条码 {done}/{total}…',
+    donePassed: '拆分完成，共 {n} 页，条码检查通过（共 {count} 个条码）',
+    doneNoBarcodes: '拆分完成，共 {n} 页，没有找到条码',
+    doneIssues: '拆分完成，共 {n} 页，{issues}',
+    doneTooMany: '拆分完成，共 {n} 页。页数较多，没有自动检查条码，打印时会检查',
     cancelled: '已取消拆分',
     failed: '拆分没有完成：{reason}',
   },
@@ -367,6 +373,67 @@ export const zhCN = {
     done: '已发送到打印机，共 {n} 页',
     cancelled: '已取消打印',
     failed: '打印没有完成：{reason}',
+  },
+  /** 打印前条码检查（方案 11.5、《交互设计》6.3、6.6） */
+  barcodeCheck: {
+    title: '条码检查',
+    /** 码制的名字；认不出的写“条码” */
+    symbologies: {
+      code128: 'Code 128',
+      code39: 'Code 39',
+      code93: 'Code 93',
+      codabar: 'Codabar',
+      ean13: 'EAN-13',
+      ean8: 'EAN-8',
+      upcA: 'UPC-A',
+      upcE: 'UPC-E',
+      itf: 'ITF',
+      dataBar: 'GS1 DataBar',
+      qrCode: 'QR 码',
+      microQrCode: 'Micro QR 码',
+      dataMatrix: 'Data Matrix',
+      pdf417: 'PDF417',
+      aztec: 'Aztec',
+      maxiCode: 'MaxiCode',
+      other: '条码',
+    },
+    /** 三种问题的说明；一个条码有几种问题时用 `problemSeparator` 连起来 */
+    problems: {
+      unreadable: '打印后可能扫不出',
+      cut: '有一部分在可打印区域外面，打不全',
+      smallModule: '模块宽度 {module} mm，低于建议的 {recommended} mm',
+    },
+    problemSeparator: '；',
+    /** 问题清单（列表的名字、每一行的几个部分） */
+    list: '有问题的条码',
+    page: '第 {n} 页',
+    content: '“{text}”',
+    /** 没检查成的页：清单里分两层，上一层写这一句，下一层写原因；读屏软件读合起来的 `pageFailed` */
+    pageFailedHead: '第 {n} 页没有检查成',
+    pageFailed: '第 {n} 页没有检查成：{reason}',
+    /** 一页没检查成，宿主又没给原因 */
+    unknownReason: '原因不明',
+    /** 几类问题放在一句里：先说扫不出的条码，再说没检查成的页 */
+    someProblems: '有 {n} 个条码可能扫不出',
+    someFailed: '有 {n} 页没有检查成',
+    alsoFailed: '另有 {n} 页没有检查成',
+    comma: '，',
+    /** 打印对话框里预览下面那一块 */
+    checking: '正在检查条码 {done}/{total}…',
+    noBarcodes: '没有找到条码。',
+    passed: '条码检查通过，共 {n} 个条码。',
+    heading: '{issues}：',
+    /** “打印”前的再确认（有问题或者还没查完） */
+    confirmTitle: '条码检查',
+    unfinished: '条码检查还没有做完（已检查 {done}/{total} 页）',
+    alsoUnfinished: '另外条码检查还没有做完（已检查 {done}/{total} 页）',
+    askPrint: '。仍然打印吗？',
+    askPrintNow: '。现在就打印吗？',
+    printAnyway: '仍然打印',
+    back: '返回',
+    /** 拆分之后弹出的结果对话框 */
+    dialogNote: '按 203 dpi 的标签打印机、实际大小检查。打印时会按选的打印机再检查一遍。',
+    close: '关闭',
   },
   templates: {
     newTitle: '新建 PDF',

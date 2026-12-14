@@ -14,8 +14,9 @@ path = "src/main.rs"
 [dependencies]
 magpdf-engine.workspace = true
 magpdf-ipc.workspace = true
-# 打印：预览（`print.preview`）和任务进程里的打印都在这里画，要 PDFium 的那一部分用 `pdfium` 特性打开
-magpdf-print = { workspace = true, features = ["pdfium"] }
+# 打印：预览（`print.preview`）和任务进程里的打印都在这里画，要 PDFium 的那一部分用 `pdfium` 特性打开；
+# 打印前的条码检查（`print.check`）要 ZXing-C++，用 `check` 特性打开（只有引擎进程链接 ZXing，主进程不链接）
+magpdf-print = { workspace = true, features = ["pdfium", "check"] }
 magpdf-scan.workspace = true
 pdfium-sys.workspace = true
 anyhow.workspace = true

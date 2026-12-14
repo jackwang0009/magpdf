@@ -252,6 +252,9 @@ names! {
         SPLIT_DETECT = "split.detect";
         /// 主进程用：把一页按打印设置排在纸上渲染出来（《接口协议》6.12），参数见 [`PrintLayoutPreviewParams`]。
         PRINT_PREVIEW = "print.preview";
+        /// 主进程用：把一页按打印出来的样子渲染出来，找出上面的条码，看扫不扫得出（《接口协议》6.12），参数见
+        /// [`PrintLayoutCheckParams`]。只读。
+        PRINT_CHECK = "print.check";
         OCR_PAGE = "ocr.page";
         OCR_APPLY_LAYER = "ocr.applyLayer";
         OCR_PAGE_KINDS = "ocr.pageKinds";
@@ -1962,6 +1965,124 @@ pub struct PrintStartParams {
     pub doc_id: u32,
     pub page_ids: Vec<u32>,
     pub settings: PrintSettings,
+}
+
+// ---- 打印前条码检查（方案 11.5，《交互设计》6.3、6.6）----
+//
+// 一页一页查：界面调主进程命令 `print_check`，主进程向打印机问好纸张、可打印区域和分辨率，转给引擎
+// （`print.check`）。引擎把这一页按打印出来的样子渲染成位图，用 ZXing-C++ 找条码、解码。矩形和预览
+// （[`PrintPreview`]）是同一个坐标系：左、上、右、下，纸张左上角为原点，y 向下，单位 pt。
+
+/// 条码的码制。ZXing-C++ 认得、这里没列的归 `other`。GS1-128 是 `code128`（内容以 FNC1 开头），
+/// GS1 DataBar 各种变体都是 `dataBar`，ITF-14 是 `itf`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum BarcodeSymbology {
+    Code128,
+    Code39,
+    Code93,
+    Codabar,
+    Ean13,
+    Ean8,
+    UpcA,
+    UpcE,
+    Itf,
+    DataBar,
+    QrCode,
+    MicroQrCode,
+    DataMatrix,
+    Pdf417,
+    Aztec,
+    MaxiCode,
+    Other,
+}
+
+/// 一个条码的一处问题。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+#[ts(export)]
+pub enum BarcodeProblem {
+    /// 原页面上读得出，按打印出来的样子（打印机的分辨率、缩放之后）读不出来。
+    Unreadable,
+    /// 有一部分落在可打印区域外面，打不全。
+    Cut,
+    /// 模块宽度（最窄的条、最小的格子，打在纸上的尺寸）低于建议值。
+    #[serde(rename_all = "camelCase")]
+    SmallModule {
+        /// 量出来的（mm）。
+        module_mm: f32,
+        /// 这种码制建议的最小值（mm）。
+        recommended_mm: f32,
+    },
+}
+
+/// 页面上找到的一个条码。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CheckedBarcode {
+    pub symbology: BarcodeSymbology,
+    /// 内容（文本）。最多 200 个字符，长的截断，末尾加“…”。
+    pub text: String,
+    /// 条码在纸上的外接矩形（可以有一部分在纸外面）。
+    pub rect: [f32; 4],
+    /// 量出来的模块宽度（mm，打在纸上的尺寸）；量不出来时是 null。
+    pub module_mm: Option<f32>,
+    /// 有什么问题；空的就是没有问题。
+    pub problems: Vec<BarcodeProblem>,
+}
+
+/// 主进程命令 `print_check` 的参数。`settings` 是 null 时还没有选打印机（按网格拆分之后的检查）：纸张就是
+/// 页面本身、实际大小，按 203 dpi 的标签打印机算。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PrintCheckParams {
+    pub doc_id: u32,
+    pub page_id: u32,
+    pub settings: Option<PrintSettings>,
+}
+
+/// 一页怎么排在纸上（[`PrintLayoutCheckParams::sheet`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PrintSheet {
+    /// 纸张的宽、高（已经按驱动设置的方向）。
+    pub paper: [f32; 2],
+    /// 可打印区域：左、上、右、下。
+    pub printable: [f32; 4],
+    pub scale: PrintScale,
+    pub offset_mm: [f32; 2],
+}
+
+/// 引擎方法 `print.check` 的参数（只有主进程能调）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PrintLayoutCheckParams {
+    pub doc_id: u32,
+    pub page_id: u32,
+    /// 纸张和排版；null 时纸张就是页面本身，实际大小，没有偏移，整张都能打。
+    pub sheet: Option<PrintSheet>,
+    /// 打印机横向、纵向每英寸的点数。
+    pub dpi: [u32; 2],
+    pub annotations: PrintAnnotations,
+    /// 标签模式：和打印一样不做边缘平滑。
+    pub label: bool,
+}
+
+/// `print_check`（和 `print.check`）的返回值：这一页上的条码，从上到下、从左到右。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PrintCheck {
+    pub barcodes: Vec<CheckedBarcode>,
+    /// 纸张的宽、高（`rect` 的坐标系）。
+    pub paper: [f32; 2],
+    /// 页面落在纸上的位置（和 [`PrintPreview::placement`] 一样）。
+    pub placement: [f32; 4],
 }
 
 // ---- 基准 ----

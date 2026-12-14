@@ -959,6 +959,17 @@ async fn handle_request(
                 .map_err(map_engine_error)?;
             Ok(Some(frame::response_ok(id, &result)))
         }
+        method::PRINT_CHECK => {
+            // 和 print.preview 一样：有打印设置时纸张和可打印区域是主进程向打印机问好的，界面不能直接调；
+            // 页不存在、尺寸或分辨率不合法报 3005
+            let p: messages::PrintLayoutCheckParams = decode(params)?;
+            let result = engine
+                .engine
+                .print_check(p)
+                .await
+                .map_err(map_engine_error)?;
+            Ok(Some(frame::response_ok(id, &result)))
+        }
         method::PAGE_MOVE => {
             let p: messages::PageMoveParams = decode(params)?;
             if p.page_ids.is_empty() {

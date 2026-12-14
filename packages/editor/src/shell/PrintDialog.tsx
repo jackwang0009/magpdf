@@ -1,10 +1,19 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { Icon } from '@magpdf/ui';
-import type { PrintPreview, PrinterCapabilities, PrinterInfo } from '@magpdf/protocol';
+import type {
+  PrintCheck as BarcodePageCheck,
+  PrintPreview,
+  PrinterCapabilities,
+  PrinterInfo,
+} from '@magpdf/protocol';
 import { describeError } from '../engine/transport';
 import { format, t } from '../i18n';
+import { BarcodeIssueList } from './BarcodeIssueList';
+import { checkHeadline, checkSignature, confirmMessage } from './barcodeCheck';
+import type { BarcodeIssue } from './barcodeCheck';
 import type { PrintHost } from './editorHost';
 import { PREVIEW_BOX_WIDTH, PrintPreviewPane } from './PrintPreviewPane';
+import type { BarcodeMark } from './PrintPreviewPane';
 import { resolveRange } from './printRange';
 import type { RangeChoice } from './printRange';
 import {
@@ -23,9 +32,12 @@ import {
 } from './printSettings';
 import type { PrintFields, ScaleChoice } from './printSettings';
 import type { PageSize } from './splitGrid';
+import { useBarcodeCheck } from './useBarcodeCheck';
 
 /** 设置变了停多久再刷新预览（ms），和批量生成对话框一样。 */
 const PREVIEW_DELAY_MS = 250;
+/** 影响打出来的样子的设置变了，停多久没再变才开始（重新）检查条码（ms）。 */
+export const BARCODE_CHECK_DELAY_MS = 400;
 
 const RANGE_CHOICES: readonly RangeChoice[] = ['all', 'current', 'selected', 'custom'];
 
@@ -65,6 +77,8 @@ export interface PrintDialogProps {
  * 打印（《交互设计》6.3、方案 9.4）：左边是设置——打印机（带状态和驱动的“属性…”）、纸张、范围、份数、缩放、
  * 双面、颜色、批注，折叠的“高级”里是作为图像打印和打印偏移；右边是预览，按所选纸张和缩放把页面排在整张纸上，
  * 可以在要打的页之间翻页，页面超出打印机可打印区域的部分用红色斜线标出，页面和纸张不一样大时上面有黄色提示条。
+ * 预览下面是打印前条码检查：把要打的每一页按这套设置检查一遍，有问题的条码列出来，点一行预览翻到那一页、框出
+ * 这个条码；有问题或者还没查完时点“打印”要再确认一次。
  * 点“打印”后对话框关掉，打印在任务进程里做，进度在状态栏。
  */
 export function PrintDialog({
@@ -100,6 +114,18 @@ export function PrintDialog({
   const [busy, setBusy] = useState(false);
   const [propertiesBusy, setPropertiesBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
+  /** 清单里点中的一条：点的时候是哪一页、哪一套检查结果（翻页、设置变了就不算选中了） */
+  const [selection, setSelection] = useState<{
+    readonly issue: string;
+    readonly page: number;
+    readonly key: string;
+  } | null>(null);
+  /** 点了“打印”，因为条码有问题或者还没查完，在问“仍然打印吗” */
+  const [confirming, setConfirming] = useState(false);
+  const startButton = useRef<HTMLButtonElement>(null);
+  const backButton = useRef<HTMLButtonElement>(null);
+  /** 用户点了“返回”（或者按了 Esc）收起确认条：收起之后焦点回到“打印”；设置变了自己收起的不动焦点 */
+  const refocusStart = useRef(false);
   /** 预览图的像素宽度：框的宽度乘屏幕的缩放，最多按 2 倍 */
   const [previewWidth] = useState(() =>
     Math.round(
@@ -234,9 +260,83 @@ export function PrintDialog({
   // 和现在的设置、页对得上的预览（设置刚改、新的预览还没回来时是 null）
   const current = drawn !== null && drawn.key === previewKey ? drawn.value : null;
 
+  // 条码检查：能力问到了、设置和范围都填对了才查；只有改变“打出来什么样”的设置才重查（份数、逐份、双面、颜色不算）
+  const checkKey =
+    print.check !== undefined && settings !== null && pages !== null && count > 0
+      ? checkSignature(settings, pages)
+      : null;
+  const checkPage =
+    print.check !== undefined && settings !== null
+      ? (page: number): Promise<BarcodePageCheck> => print.check!(documentId, page, settings)
+      : null;
+  const barcodes = useBarcodeCheck({
+    key: checkKey,
+    pages: pages ?? [],
+    checkPage,
+    delayMs: BARCODE_CHECK_DELAY_MS,
+    // 开始打印之后不再往下查；打印到文件时用户取消了、对话框还开着，再接着查
+    paused: busy,
+  });
+  const issues = barcodes?.summary.issues ?? [];
+  const selectedIssue =
+    selection !== null && selection.page === previewPage && selection.key === checkKey
+      ? selection.issue
+      : null;
+  // 翻到别的页、设置变了，选中就取消（不是翻回来又选上）
+  useEffect(() => {
+    if (selection !== null && selectedIssue === null) setSelection(null);
+  }, [selection, selectedIssue]);
+  // 预览这一页上有问题的条码都框出来，点中的加重；预览和现在的设置对不上时不画（框的位置是按现在的设置查的）
+  const marks: BarcodeMark[] =
+    current !== null && previewPage !== null
+      ? issues.flatMap((issue) =>
+          issue.kind === 'barcode' && issue.page === previewPage
+            ? [{ key: issue.key, rect: issue.barcode.rect, selected: issue.key === selectedIssue }]
+            : [],
+        )
+      : [];
+  // 有问题、或者还没查完，点“打印”前要再确认一次
+  const needsConfirm =
+    barcodes !== null && (!barcodes.finished || barcodes.summary.issues.length > 0);
+  const confirmText =
+    confirming && barcodes !== null && needsConfirm
+      ? confirmMessage(barcodes.done, barcodes.total, barcodes.summary)
+      : null;
+  const confirmOpen = confirmText !== null;
+  // 检查变成没问题了：确认条收起来，之后再有问题也不自己冒出来
+  useEffect(() => {
+    if (confirming && !needsConfirm) setConfirming(false);
+  }, [confirming, needsConfirm]);
+  // 确认条一出来，焦点放在“返回”上；用户自己收起来之后（点“返回”、按 Esc）回到“打印”。确认条盖着按钮一排的时候
+  // 那排按钮是藏起来的，要等它们重新露出来才能把焦点放上去，所以放在这里而不是点的时候
+  useEffect(() => {
+    if (confirmOpen) {
+      refocusStart.current = false;
+      backButton.current?.focus();
+    } else if (refocusStart.current) {
+      refocusStart.current = false;
+      startButton.current?.focus();
+    }
+  }, [confirmOpen]);
+
   function change(patch: Partial<PrintFields>) {
     setFields((before) => ({ ...before, ...patch }));
     setProblem(null);
+    setConfirming(false);
+  }
+
+  /** 清单里点了一行：预览翻到打印顺序里第一个是这一页的位置，把这个条码框出来 */
+  function selectIssue(issue: BarcodeIssue) {
+    const at = pages?.indexOf(issue.page) ?? -1;
+    if (at < 0 || checkKey === null) return;
+    setPreviewIndex(at);
+    setSelection({ issue: issue.key, page: issue.page, key: checkKey });
+  }
+
+  /** 收起“仍然打印吗”，回到“打印”按钮 */
+  function backToSettings() {
+    refocusStart.current = true;
+    setConfirming(false);
   }
 
   async function openProperties() {
@@ -245,7 +345,10 @@ export function PrintDialog({
     setProblem(null);
     try {
       const next = await print.properties(printer, devmode);
-      if (next !== null) setDevmodes((before) => ({ ...before, [printer]: next }));
+      if (next !== null) {
+        setDevmodes((before) => ({ ...before, [printer]: next }));
+        setConfirming(false);
+      }
     } catch (error) {
       setProblem(describeError(error));
     } finally {
@@ -253,8 +356,13 @@ export function PrintDialog({
     }
   }
 
-  async function startPrinting() {
+  async function startPrinting(confirmed = false) {
     if (busy || printer === null || !check?.ok) return;
+    if (!confirmed && needsConfirm) {
+      setConfirming(true);
+      return;
+    }
+    setConfirming(false);
     setBusy(true);
     setProblem(null);
     try {
@@ -329,7 +437,10 @@ export function PrintDialog({
       }}
       onCancel={(event) => {
         event.preventDefault();
-        if (!busy) onClose();
+        if (busy) return;
+        // 先收起“仍然打印吗”，再按一次才关对话框
+        if (confirmOpen) backToSettings();
+        else onClose();
       }}
     >
       <header className="mg-dialog-title">{t.print.title}</header>
@@ -353,6 +464,7 @@ export function PrintDialog({
                   onChange={(event) => {
                     setPrinter(event.currentTarget.value);
                     setProblem(null);
+                    setConfirming(false);
                   }}
                 >
                   {(printers ?? []).map((entry) => (
@@ -380,7 +492,7 @@ export function PrintDialog({
               ) : null}
               {info ? (
                 <p className="mg-print-note">
-                  <span className={`mg-print-status-${info.status}`}>
+                  <span className={`mg-print-status mg-print-status-${info.status}`}>
                     {t.print.printerStatus[info.status]}
                   </span>
                   {info.toFile ? <span>{t.print.toFile}</span> : null}
@@ -487,7 +599,7 @@ export function PrintDialog({
                   disabled={locked}
                   onChange={(event) => change({ copies: event.currentTarget.value })}
                 />
-                <label className="mg-print-check">
+                <label className="mg-print-option">
                   <input
                     type="checkbox"
                     checked={fields.collate && (copies ?? 1) > 1}
@@ -605,7 +717,7 @@ export function PrintDialog({
               {advancedOpen ? (
                 <div id={advancedId} className="mg-print-advanced-body">
                   {caps && !caps.label ? (
-                    <label className="mg-print-check">
+                    <label className="mg-print-option">
                       <input
                         type="checkbox"
                         checked={fields.label}
@@ -615,7 +727,7 @@ export function PrintDialog({
                       <span>{format(t.print.labelMode, { dpi: dpiText(caps.dpi) })}</span>
                     </label>
                   ) : null}
-                  <label className="mg-print-check">
+                  <label className="mg-print-option">
                     <input
                       type="checkbox"
                       checked={fields.asImage}
@@ -677,8 +789,28 @@ export function PrintDialog({
               page={previewPage}
               index={shown}
               count={count}
+              marks={marks}
               onTurn={(delta) => setPreviewIndex(Math.max(0, Math.min(count - 1, shown + delta)))}
             />
+            {barcodes !== null ? (
+              <div
+                className="mg-print-check"
+                role="group"
+                aria-label={t.barcodeCheck.title}
+                aria-busy={!barcodes.finished}
+              >
+                <p className={`mg-print-check-headline${issues.length > 0 ? ' has-issues' : ''}`}>
+                  {checkHeadline(barcodes.done, barcodes.total, barcodes.summary)}
+                </p>
+                {issues.length > 0 ? (
+                  <BarcodeIssueList
+                    issues={issues}
+                    selected={selectedIssue}
+                    onSelect={selectIssue}
+                  />
+                ) : null}
+              </div>
+            ) : null}
           </div>
         </div>
         {shownProblem ? (
@@ -686,15 +818,36 @@ export function PrintDialog({
             {shownProblem}
           </p>
         ) : null}
-        <footer className="mg-dialog-actions mg-template-actions mg-print-actions">
-          <span className="mg-print-background">{t.print.background}</span>
-          <button type="button" disabled={busy} onClick={onClose}>
-            {t.print.cancel}
-          </button>
-          <button type="submit" disabled={!canPrint}>
-            {t.print.start}
-          </button>
-        </footer>
+        {/* 点“打印”时条码有问题或者还没查完：确认条盖在“取消”“打印”那一排上（那一排藏起来），对话框的大小不变 */}
+        <div className="mg-print-bottom">
+          <footer
+            className={`mg-dialog-actions mg-template-actions mg-print-actions${confirmOpen ? ' is-covered' : ''}`}
+          >
+            <span className="mg-print-background">{t.print.background}</span>
+            <button type="button" disabled={busy} onClick={onClose}>
+              {t.print.cancel}
+            </button>
+            <button ref={startButton} type="submit" disabled={!canPrint}>
+              {t.print.start}
+            </button>
+          </footer>
+          {confirmText !== null ? (
+            <div
+              className="mg-print-confirm"
+              role="alertdialog"
+              aria-label={t.barcodeCheck.confirmTitle}
+              aria-describedby={`${ids}-confirm`}
+            >
+              <p id={`${ids}-confirm`}>{confirmText}</p>
+              <button type="button" disabled={busy} onClick={() => void startPrinting(true)}>
+                {t.barcodeCheck.printAnyway}
+              </button>
+              <button type="button" ref={backButton} disabled={busy} onClick={backToSettings}>
+                {t.barcodeCheck.back}
+              </button>
+            </div>
+          ) : null}
+        </div>
       </form>
     </dialog>
   );

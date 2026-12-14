@@ -14,9 +14,10 @@
 //! - 命令 `batch_serial`、`split_grid`、`cancel_job`：按序号批量生成、按网格拆分在任务进程里跑
 //!   （[`crate::batch_job`]），结果作为新的草稿文档打开。`batch.prepare`、`page.extract` 要写文件，界面不能直接调；
 //!   检查和预览用的 `batch.check`、`split.detect` 照常转发。
-//! - 命令 `printers_list`、`printer_capabilities`、`printer_properties`、`print_preview`、`print_start`：打印
-//!   （[`crate::printing`]）。打印机、驱动设置和“属性”对话框都是主进程问的，预览请引擎画，打印在任务进程里做
-//!   （进度、取消和别的任务一样）。`print.preview` 要的纸张和可打印区域是主进程问好的，界面不能直接调。
+//! - 命令 `printers_list`、`printer_capabilities`、`printer_properties`、`print_preview`、`print_check`、
+//!   `print_start`：打印（[`crate::printing`]）。打印机、驱动设置和“属性”对话框都是主进程问的，预览和打印前的
+//!   条码检查请引擎做，打印在任务进程里做（进度、取消和别的任务一样）。`print.preview`、`print.check` 要的纸张和
+//!   可打印区域是主进程问好的，界面不能直接调。
 //! - 命令 `acknowledge_close_request`、`confirm_exit`：用户要关窗时主进程先不关，发 Tauri 事件
 //!   [`CLOSE_REQUESTED_EVENT`] 让界面问要不要保存，界面同意了才关（[`on_window_event`]）。
 //! - 命令 `settings_get`、`settings_set`：偏好设置（`%APPDATA%\MagPDF\settings.json`，[`crate::settings`]）。
@@ -42,9 +43,10 @@ use anyhow::{Context, Result};
 use magpdf_ipc::host::{EngineLaunch, HostError, HostEvent, Supervisor};
 use magpdf_ipc::messages::{
     DocCreateBlankParams, DocExportTemplateParams, DocInfo, DocSaveResult, DocSaved, EngineFailed,
-    EngineRestored, ErrorCode, PageExtractResult, PrintPreview, PrintPreviewParams,
-    PrintStartParams, PrinterCapabilities, PrinterCapabilitiesParams, PrinterInfo,
-    PrinterPropertiesParams, RpcError, SplitGridParams, TemplatePreview, event, method,
+    EngineRestored, ErrorCode, PageExtractResult, PrintCheck, PrintCheckParams, PrintPreview,
+    PrintPreviewParams, PrintStartParams, PrinterCapabilities, PrinterCapabilitiesParams,
+    PrinterInfo, PrinterPropertiesParams, RpcError, SplitGridParams, TemplatePreview, event,
+    method,
 };
 use magpdf_ipc::shm::ShmError;
 use serde_json::{Value, json};
@@ -186,6 +188,7 @@ fn forwardable(name: &str) -> bool {
         || name == method::PAGE_EXTRACT
         || name == method::BATCH_PREPARE
         || name == method::PRINT_PREVIEW
+        || name == method::PRINT_CHECK
         || name == method::TILE_FETCH)
 }
 
@@ -349,6 +352,16 @@ async fn print_preview(
     params: PrintPreviewParams,
 ) -> Result<PrintPreview, RpcError> {
     printing::print_preview(&shell, params).await
+}
+
+/// 打印前的条码检查：查这一页上的条码，按这份设置排在纸上之后读不读得出来、有没有被切掉、模块够不够宽，`print.check`
+/// 在引擎里做。`settings` 是 `null`（还没选打印机）时按页面本身、203 dpi 的标签打印机查。
+#[tauri::command]
+async fn print_check(
+    shell: State<'_, Shell>,
+    params: PrintCheckParams,
+) -> Result<PrintCheck, RpcError> {
+    printing::print_check(&shell, params).await
 }
 
 /// 开始打印：检查参数、（打印到文件的打印机）问存到哪里、写快照、起任务进程，返回任务编号，进度和结果走 `job.*`
@@ -1037,6 +1050,7 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
             printer_capabilities,
             printer_properties,
             print_preview,
+            print_check,
             print_start,
             cancel_job,
             acknowledge_close_request,
@@ -1115,6 +1129,7 @@ mod tests {
             "doc.exportTemplate",
             "batch.prepare",
             "print.preview",
+            "print.check",
             "tile.fetch",
             "bench.echo",
             "bench.stall",

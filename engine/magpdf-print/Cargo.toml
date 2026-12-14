@@ -11,6 +11,9 @@ repository.workspace = true
 # 把页面用 PDFium 直接画到打印设备上（`PrintDc::render_page`）。默认不开：排版和打印机接口不依赖 PDFium，
 # 主进程只用这两样，不用链接 PDFium；引擎和任务进程开它。
 pdfium = ["dep:pdfium-sys"]
+# 打印前的条码检查（`barcode::check_page`）：用 PDFium 渲染、用 ZXing-C++ 读条码。只有引擎进程开它；主进程不开，
+# 所以不会链接 ZXing 和 PDFium。
+check = ["pdfium", "dep:zxing-sys"]
 
 [dependencies]
 # 打印设置、打印机信息这些类型在协议里定义，排版和打印机接口直接用，不再抄一份
@@ -18,9 +21,14 @@ magpdf-ipc.workspace = true
 base64 = "0.21"
 thiserror.workspace = true
 pdfium-sys = { workspace = true, optional = true }
+zxing-sys = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
+
+[dev-dependencies]
+# 量模块宽度的测试用引擎自己画的条码，模块宽度是已知的
+magpdf-components.workspace = true
 
 [lints]
 workspace = true
