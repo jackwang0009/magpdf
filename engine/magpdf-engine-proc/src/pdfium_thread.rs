@@ -27,8 +27,9 @@ use magpdf_engine::save::{SaveError, write_replacing};
 use magpdf_engine::scan_page::PageKind;
 use magpdf_engine::split::{self, Detected};
 use magpdf_ipc::messages::{
-    CheckboxParams, ComponentParamValue, ComponentParams, DocInfo, PrintCheck,
-    PrintLayoutCheckParams, PrintLayoutPreviewParams, PrintPreview, SaveMode, TemplatePreview,
+    CheckboxParams, ComponentParamValue, ComponentParams, DocInfo, MAX_BLANK_PAGES,
+    MAX_BLANK_SIDE_PT, PrintCheck, PrintLayoutCheckParams, PrintLayoutPreviewParams, PrintPreview,
+    SaveMode, TemplatePreview,
 };
 use magpdf_print::barcode::{CheckError, check_page};
 use magpdf_print::layout::{Layout, LayoutError, LayoutInput, layout};
@@ -328,6 +329,7 @@ pub enum Job {
         path: String,
         width: f32,
         height: f32,
+        pages: u32,
         reply: Reply<()>,
     },
     ExportTemplate {
@@ -906,16 +908,19 @@ impl EngineHandle {
         self.ask(|reply| Job::PrintCheck { params, reply }).await
     }
 
+    /// 在 `path` 写一份新的空白 PDF：`pages` 页，每页 `width`×`height`（pt）。
     pub async fn create_blank(
         &self,
         path: String,
         width: f32,
         height: f32,
+        pages: u32,
     ) -> std::result::Result<(), EngineError> {
         self.ask(|reply| Job::CreateBlank {
             path,
             width,
             height,
+            pages,
             reply,
         })
         .await
@@ -1062,9 +1067,10 @@ impl PdfiumState {
                 path,
                 width,
                 height,
+                pages,
                 reply,
             } => {
-                let _ = reply.send(self.create_blank(&path, width, height));
+                let _ = reply.send(self.create_blank(&path, width, height, pages));
             }
             Job::ExportTemplate {
                 doc_id,
@@ -1481,15 +1487,21 @@ impl PdfiumState {
         path: &str,
         width: f32,
         height: f32,
+        pages: u32,
     ) -> std::result::Result<(), EngineError> {
         if ![width, height]
             .iter()
-            .all(|size| (1.0..=14_400.0).contains(size))
+            .all(|size| (1.0..=MAX_BLANK_SIDE_PT).contains(size))
         {
             return Err(EngineError::InvalidArgument("页面尺寸不合法"));
         }
+        if !(1..=MAX_BLANK_PAGES).contains(&pages) {
+            return Err(EngineError::InvalidArgument("页数要在 1 到 500 之间"));
+        }
         let mut session = Session::create(self.lib)?;
-        session.add_blank_page(width, height)?;
+        for _ in 0..pages {
+            session.add_blank_page(width, height)?;
+        }
         let saved = session.save_full()?;
         write_replacing(std::path::Path::new(path), &saved.bytes).map_err(SaveError::Io)?;
         Ok(())

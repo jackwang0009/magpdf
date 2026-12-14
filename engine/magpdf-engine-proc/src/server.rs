@@ -622,7 +622,7 @@ async fn handle_request(
             let p: messages::DocCreateBlankParams = decode(params)?;
             engine
                 .engine
-                .create_blank(p.path, p.width, p.height)
+                .create_blank(p.path, p.width, p.height, p.pages)
                 .await
                 .map_err(map_engine_error)?;
             Ok(Some(frame::response_ok(id, &())))

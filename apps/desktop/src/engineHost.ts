@@ -29,7 +29,17 @@ export function createEngineHost(): EngineSession | null {
     transport,
     store: editorStore,
     listTemplates: () => invoke('template_list'),
-    createDocument: (templateId) => invoke('create_document', { templateId }),
+    // 从模板新建只给 templateId，空白文档只给 blank（宽、高是 pt，已经按方向换好）；两个都给主进程会拒绝
+    createDocument: (source) =>
+      invoke(
+        'create_document',
+        source.kind === 'template'
+          ? { templateId: source.id, blank: null }
+          : {
+              templateId: null,
+              blank: { width: source.width, height: source.height, pages: source.pages },
+            },
+      ),
     storeTemplate: (docId, name, category) => invoke('store_template', { docId, name, category }),
     // 偏好设置在主进程的 settings.json 里；改了撤销步数、恢复文件间隔时主进程告诉引擎
     settings: {

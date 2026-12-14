@@ -114,6 +114,7 @@ import type {
   BatchParams,
   EditorHost,
   HostNotice,
+  NewDocumentSource,
   PrintHost,
   RecoverableDocument,
   RecoveryHost,
@@ -138,7 +139,7 @@ export interface EngineSessionOptions {
   /** 偏好设置（主进程的 settings.json），原样交给外壳 */
   readonly settings?: SettingsHost;
   readonly listTemplates?: TemplateHost['list'];
-  readonly createDocument?: (templateId: string | null) => Promise<DocInfo>;
+  readonly createDocument?: (source: NewDocumentSource) => Promise<DocInfo>;
   readonly storeTemplate?: (
     docId: number,
     name: string,
@@ -357,7 +358,7 @@ export class EngineSession implements EditorHost {
     if (listTemplates && createDocument && storeTemplate) {
       this.templates = {
         list: listTemplates,
-        create: async (templateId) => this.adopt(await createDocument(templateId)),
+        create: async (source) => this.adopt(await createDocument(source)),
         store: (documentId, name, category) =>
           this.storeAsTemplate(documentId, (docId) => storeTemplate(docId, name, category)),
       };

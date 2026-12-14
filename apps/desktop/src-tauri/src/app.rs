@@ -43,12 +43,13 @@ use anyhow::{Context, Result};
 use magpdf_ipc::host::{EngineLaunch, HostError, HostEvent, Supervisor};
 use magpdf_ipc::messages::{
     DocCreateBlankParams, DocExportTemplateParams, DocInfo, DocSaveResult, DocSaved, EngineFailed,
-    EngineRestored, ErrorCode, PageExtractResult, PrintCheck, PrintCheckParams, PrintPreview,
-    PrintPreviewParams, PrintStartParams, PrinterCapabilities, PrinterCapabilitiesParams,
-    PrinterInfo, PrinterPropertiesParams, RpcError, SplitGridParams, TemplatePreview, event,
-    method,
+    EngineRestored, ErrorCode, MAX_BLANK_PAGES, PageExtractResult, PrintCheck, PrintCheckParams,
+    PrintPreview, PrintPreviewParams, PrintStartParams, PrinterCapabilities,
+    PrinterCapabilitiesParams, PrinterInfo, PrinterPropertiesParams, RpcError, SplitGridParams,
+    TemplatePreview, event, method,
 };
 use magpdf_ipc::shm::ShmError;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tauri::http::{Method, Request, Response, StatusCode, header};
 use tauri::{
@@ -377,37 +378,131 @@ async fn print_start(
     printing::print_start(app, window, engine, params).await
 }
 
+/// 新建文档：`template_id` 有值时从模板新建（这时 `blank` 必须是空）；否则按 `blank` 建空白文档，`blank` 也没有
+/// 时是一页 A4。都是在草稿目录里生成一份“未命名-n.pdf”，打开之后返回文档信息。
 #[tauri::command]
 async fn create_document(
     shell: State<'_, Shell>,
     template_id: Option<String>,
+    blank: Option<BlankPage>,
 ) -> Result<DocInfo, RpcError> {
+    let source = check_new_document(template_id.as_deref(), blank)?;
     let draft = shell.templates.prepare_draft()?;
-    if let Some(id) = template_id {
-        let source = shell.templates.template_path(&id)?;
-        let target = draft.path.clone();
-        tauri::async_runtime::spawn_blocking(move || std::fs::copy(source, target))
-            .await
-            .map_err(|_| ErrorCode::Internal.error_with("复制模板失败"))?
-            .map_err(template_library::library_io)?;
-    } else {
-        let request = DocCreateBlankParams {
-            path: draft.path.to_string_lossy().into_owned(),
-            width: 210.0 * 72.0 / 25.4,
-            height: 297.0 * 72.0 / 25.4,
-        };
-        shell
-            .supervisor
-            .request(
-                method::DOC_CREATE_BLANK,
-                serde_json::to_value(request)
-                    .map_err(|_| ErrorCode::Internal.error_with("无法新建文档"))?,
-            )
-            .await?;
+    match source {
+        NewDocument::Template(id) => {
+            let source = shell.templates.template_path(id)?;
+            let target = draft.path.clone();
+            tauri::async_runtime::spawn_blocking(move || std::fs::copy(source, target))
+                .await
+                .map_err(|_| ErrorCode::Internal.error_with("复制模板失败"))?
+                .map_err(template_library::library_io)?;
+        }
+        NewDocument::Blank {
+            width,
+            height,
+            pages,
+        } => {
+            let request = DocCreateBlankParams {
+                path: draft.path.to_string_lossy().into_owned(),
+                width,
+                height,
+                pages,
+            };
+            shell
+                .supervisor
+                .request(
+                    method::DOC_CREATE_BLANK,
+                    serde_json::to_value(request)
+                        .map_err(|_| ErrorCode::Internal.error_with("无法新建文档"))?,
+                )
+                .await?;
+        }
     }
     let document = shell.open(&draft.path).await?;
     draft.keep();
     Ok(document)
+}
+
+/// 空白页一边最短 10 mm。
+const MIN_BLANK_SIDE_MM: f64 = 10.0;
+/// 空白页一边最长 5080 mm，就是 PDF 页面的上限 14400 pt（`magpdf_ipc::messages::MAX_BLANK_SIDE_PT`）。
+const MAX_BLANK_SIDE_MM: f64 = 5080.0;
+/// 界面按 mm 填、换成 pt 再传过来，换算有舍入误差：差不到这么多的边界值照样算在范围里。
+const BLANK_SIDE_TOLERANCE_MM: f64 = 1e-6;
+/// 没有指定纸张时新建的空白文档：一页 A4。
+const A4_WIDTH_PT: f32 = 210.0 * 72.0 / 25.4;
+const A4_HEIGHT_PT: f32 = 297.0 * 72.0 / 25.4;
+
+/// 新建空白文档的纸张：宽、高（pt，已经按方向换好）和页数。界面发来的，主进程先查范围再交给引擎，引擎自己还会再查
+/// 一遍（[`DocCreateBlankParams`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BlankPage {
+    width: f64,
+    height: f64,
+    pages: u32,
+}
+
+/// 检查过的新建请求。
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum NewDocument<'a> {
+    /// 从模板库里这个编号的模板新建。
+    Template(&'a str),
+    /// 空白文档：宽、高（pt）、页数。
+    Blank { width: f32, height: f32, pages: u32 },
+}
+
+/// 新建参数不对。界面直接把 `message` 显示给用户，所以写成说得清楚的中文，不用错误码自带的“参数不合法”。
+fn invalid_new_document(message: impl Into<String>) -> RpcError {
+    RpcError::new(ErrorCode::InvalidArgument, message)
+}
+
+/// 一边（pt）在不在 10 mm 到 5080 mm 之间。不是数、无穷大自然不在范围里。
+fn blank_side_in_range(pt: f64) -> bool {
+    let mm = pt * 25.4 / 72.0;
+    (MIN_BLANK_SIDE_MM - BLANK_SIDE_TOLERANCE_MM..=MAX_BLANK_SIDE_MM + BLANK_SIDE_TOLERANCE_MM)
+        .contains(&mm)
+}
+
+/// 检查 `create_document` 的参数。`template_id` 和 `blank` 只能给一个；都没给时是一页 A4（老的调用）。
+fn check_new_document(
+    template_id: Option<&str>,
+    blank: Option<BlankPage>,
+) -> Result<NewDocument<'_>, RpcError> {
+    let blank = match (template_id, blank) {
+        (Some(_), Some(_)) => {
+            return Err(invalid_new_document(
+                "新建文档只能从模板或者空白文档中选一样",
+            ));
+        }
+        (Some(id), None) => return Ok(NewDocument::Template(id)),
+        (None, None) => {
+            return Ok(NewDocument::Blank {
+                width: A4_WIDTH_PT,
+                height: A4_HEIGHT_PT,
+                pages: 1,
+            });
+        }
+        (None, Some(blank)) => blank,
+    };
+    for (side, name) in [(blank.width, "宽度"), (blank.height, "高度")] {
+        if !blank_side_in_range(side) {
+            return Err(invalid_new_document(format!(
+                "页面{name}要在 {MIN_BLANK_SIDE_MM} 到 {MAX_BLANK_SIDE_MM} mm 之间"
+            )));
+        }
+    }
+    if !(1..=MAX_BLANK_PAGES).contains(&blank.pages) {
+        return Err(invalid_new_document(format!(
+            "页数要在 1 到 {MAX_BLANK_PAGES} 之间"
+        )));
+    }
+    Ok(NewDocument::Blank {
+        // 范围查过了，转成引擎用的 f32 不会溢出
+        width: blank.width as f32,
+        height: blank.height as f32,
+        pages: blank.pages,
+    })
 }
 
 /// 弹“另存为”对话框（系统对话框自己会问要不要覆盖已有的文件）；用户选好了记下那个地方，返回 `true`，
@@ -1161,6 +1256,149 @@ mod tests {
         assert!(
             !forwardable("page.extract"),
             "提取总带着路径，走主进程的对话框"
+        );
+    }
+
+    fn blank(width: f64, height: f64, pages: u32) -> BlankPage {
+        BlankPage {
+            width,
+            height,
+            pages,
+        }
+    }
+
+    /// 毫米换成 pt，和界面传过来之前做的换算一样。
+    fn mm(value: f64) -> f64 {
+        value * 72.0 / 25.4
+    }
+
+    #[test]
+    fn a_template_or_a_blank_page_is_created_but_not_both() {
+        assert_eq!(
+            check_new_document(Some("abc"), None).unwrap(),
+            NewDocument::Template("abc")
+        );
+        let both = check_new_document(Some("abc"), Some(blank(mm(100.0), mm(150.0), 1)))
+            .expect_err("模板和空白文档不能同时给");
+        assert_eq!(both.code, ErrorCode::InvalidArgument.code());
+        assert!(both.message.contains("模板"), "{}", both.message);
+    }
+
+    #[test]
+    fn neither_a_template_nor_a_blank_page_means_one_a4_page() {
+        let NewDocument::Blank {
+            width,
+            height,
+            pages,
+        } = check_new_document(None, None).unwrap()
+        else {
+            panic!("没有模板时应当新建空白文档");
+        };
+        assert_eq!(pages, 1);
+        assert!((width - 595.2756).abs() < 0.001, "{width}");
+        assert!((height - 841.8898).abs() < 0.001, "{height}");
+    }
+
+    #[test]
+    fn blank_pages_are_passed_on_in_points_as_given() {
+        let NewDocument::Blank {
+            width,
+            height,
+            pages,
+        } = check_new_document(None, Some(blank(283.4646, 425.1969, 3))).unwrap()
+        else {
+            panic!("应当新建空白文档");
+        };
+        assert!((width - 283.4646).abs() < 0.001, "{width}");
+        assert!((height - 425.1969).abs() < 0.001, "{height}");
+        assert_eq!(pages, 3);
+    }
+
+    #[test]
+    fn blank_page_sides_must_be_between_10_and_5080_mm() {
+        // 边界上的值（界面按 mm 填，换成 pt 有舍入误差）算在范围里
+        for side in [10.0, 10.1, 100.0, 5079.9, 5080.0] {
+            assert!(
+                check_new_document(None, Some(blank(mm(side), mm(100.0), 1))).is_ok(),
+                "宽 {side} mm"
+            );
+            assert!(
+                check_new_document(None, Some(blank(mm(100.0), mm(side), 1))).is_ok(),
+                "高 {side} mm"
+            );
+        }
+        for side in [-5.0, 0.0, 9.9, 9.99, 5080.1, 5081.0, 1.0e9] {
+            let width = check_new_document(None, Some(blank(mm(side), mm(100.0), 1)))
+                .expect_err("宽度超出范围");
+            assert_eq!(
+                width.code,
+                ErrorCode::InvalidArgument.code(),
+                "宽 {side} mm"
+            );
+            assert!(width.message.contains("宽度"), "{}", width.message);
+            let height = check_new_document(None, Some(blank(mm(100.0), mm(side), 1)))
+                .expect_err("高度超出范围");
+            assert_eq!(
+                height.code,
+                ErrorCode::InvalidArgument.code(),
+                "高 {side} mm"
+            );
+            assert!(height.message.contains("高度"), "{}", height.message);
+        }
+    }
+
+    #[test]
+    fn blank_page_sides_that_are_not_numbers_are_refused() {
+        for side in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(check_new_document(None, Some(blank(side, mm(100.0), 1))).is_err());
+            assert!(check_new_document(None, Some(blank(mm(100.0), side, 1))).is_err());
+        }
+    }
+
+    #[test]
+    fn the_largest_blank_side_is_the_pdf_limit() {
+        let largest = f64::from(magpdf_ipc::messages::MAX_BLANK_SIDE_PT);
+        assert!((mm(MAX_BLANK_SIDE_MM) - largest).abs() < 1e-9);
+        assert!(blank_side_in_range(largest));
+        assert!(!blank_side_in_range(largest + 0.01));
+    }
+
+    #[test]
+    fn blank_page_count_must_be_between_1_and_500() {
+        for pages in [1, 2, 3, 499, 500] {
+            assert!(
+                check_new_document(None, Some(blank(mm(100.0), mm(150.0), pages))).is_ok(),
+                "{pages} 页"
+            );
+        }
+        for pages in [0, 501, 1000, u32::MAX] {
+            let error = check_new_document(None, Some(blank(mm(100.0), mm(150.0), pages)))
+                .expect_err("页数超出范围");
+            assert_eq!(error.code, ErrorCode::InvalidArgument.code(), "{pages} 页");
+            assert!(error.message.contains("页数"), "{}", error.message);
+        }
+    }
+
+    #[test]
+    fn the_webview_sends_blank_pages_as_camel_case_json() {
+        let blank: BlankPage =
+            serde_json::from_value(json!({ "width": 283.46, "height": 425.2, "pages": 3 }))
+                .unwrap();
+        assert_eq!(
+            blank,
+            BlankPage {
+                width: 283.46,
+                height: 425.2,
+                pages: 3
+            }
+        );
+        // 页数缺了、不是整数的不收（反序列化就失败，界面本来也不会这样发）
+        assert!(serde_json::from_value::<BlankPage>(json!({ "width": 1, "height": 1 })).is_err());
+        assert!(
+            serde_json::from_value::<BlankPage>(
+                json!({ "width": 100, "height": 100, "pages": 1.5 })
+            )
+            .is_err()
         );
     }
 

@@ -238,9 +238,22 @@ export interface TemplateEntry {
   readonly thumbnail: string | null;
 }
 
+/** 新建文档从哪里来：模板库里的一份模板，或者按这个纸张建的空白文档。 */
+export type NewDocumentSource =
+  | { readonly kind: 'template'; readonly id: string }
+  | {
+      readonly kind: 'blank';
+      /** 页面宽、高（pt，已经按方向换好） */
+      readonly width: number;
+      readonly height: number;
+      /** 页数 */
+      readonly pages: number;
+    };
+
 export interface TemplateHost {
   list(): Promise<readonly TemplateEntry[]>;
-  create(templateId: string | null): Promise<void>;
+  /** 新建一份未命名的草稿并打开。 */
+  create(source: NewDocumentSource): Promise<void>;
   store(documentId: string, name: string, category: string): Promise<TemplateEntry>;
 }
 

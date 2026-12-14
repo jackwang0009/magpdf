@@ -404,13 +404,26 @@ pub struct DocInfo {
     pub draft: Option<bool>,
 }
 
-/// 主进程在自己的草稿目录生成一页空白 PDF。
+/// `doc.createBlank` 一次最多建多少页。
+pub const MAX_BLANK_PAGES: u32 = 500;
+
+/// 空白页一边的上限（pt）：ISO 32000-1 附录 C 规定 PDF 页面的边长不超过 14400 个单位（5080 mm）。
+pub const MAX_BLANK_SIDE_PT: f32 = 14_400.0;
+
+/// 主进程在自己的草稿目录生成空白 PDF：`pages` 页，每页都是 `width`×`height`（pt）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DocCreateBlankParams {
     pub path: String,
     pub width: f32,
     pub height: f32,
+    /// 页数，1 到 [`MAX_BLANK_PAGES`]；省略时一页，老的调用不用改。
+    #[serde(default = "default_blank_pages")]
+    pub pages: u32,
+}
+
+fn default_blank_pages() -> u32 {
+    1
 }
 
 /// 主进程把文档的当前状态写到模板库，不改变它的路径、保存状态和历史。
@@ -2266,6 +2279,21 @@ mod tests {
         let names: BTreeSet<_> = ErrorCode::ALL.iter().map(|c| c.name()).collect();
         assert_eq!(names.len(), ErrorCode::ALL.len());
         assert!(names.iter().all(|n| n.starts_with("E_")));
+    }
+
+    /// `doc.createBlank` 老的调用没有 `pages`：还是一页；给了就按给的。
+    #[test]
+    fn create_blank_params_default_to_one_page() {
+        let old: DocCreateBlankParams = serde_json::from_value(serde_json::json!({
+            "path": "a.pdf", "width": 283.5, "height": 425.2,
+        }))
+        .unwrap();
+        assert_eq!(old.pages, 1);
+        let three: DocCreateBlankParams = serde_json::from_value(serde_json::json!({
+            "path": "a.pdf", "width": 283.5, "height": 425.2, "pages": 3,
+        }))
+        .unwrap();
+        assert_eq!(three.pages, 3);
     }
 
     /// 和 ts-rs 的导出测试做法一样：`cargo test` 时把协议常量写进导出目录，与生成的类型放在一起。

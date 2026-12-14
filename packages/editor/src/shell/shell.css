@@ -1350,6 +1350,198 @@ button.mg-history-step:not(:disabled):hover {
   background: var(--mg-accent);
   color: #fff;
 }
+/* 新建（《交互设计》6.1）：左边分组，右边是这一组的内容 */
+.mg-new-dialog {
+  width: 780px;
+  max-width: 94vw;
+}
+/* 窗口矮的时候只有右边那一块滚动，“取消”“新建”一排始终看得见 */
+.mg-new-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+.mg-new-dialog > .mg-dialog-title {
+  flex: none;
+}
+.mg-new-dialog > form {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+.mg-new-dialog > form > :not(.mg-new-body) {
+  flex: none;
+}
+.mg-new-body {
+  display: grid;
+  grid-template-columns: 150px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  /* 内容少的时候也留这么高，免得在两组之间切换时对话框忽高忽低；窗口矮了就缩 */
+  flex: 0 1 380px;
+  min-height: 0;
+}
+.mg-new-groups {
+  display: flex;
+  flex-direction: column;
+  padding: 6px 0;
+  border-right: 1px solid var(--mg-separator);
+}
+.mg-new-group {
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: var(--mg-row-height);
+  padding: 0 12px;
+}
+.mg-new-group:has(input:checked) {
+  background: var(--mg-cell-background);
+  color: var(--mg-accent);
+}
+.mg-new-group:has(input:focus-visible) {
+  outline: 2px solid var(--mg-accent);
+  outline-offset: -2px;
+}
+/* 单选的圆点不画，选中的那一行高亮就够了；输入框还在，键盘上下照样能走 */
+.mg-new-group input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.mg-new-pane {
+  min-height: 0;
+  overflow-y: auto;
+}
+/* 模板的卡片网格跟着右边一起滚，不再自己出滚动条 */
+.mg-new-pane .mg-template-choices {
+  max-height: none;
+  min-height: 0;
+  overflow: visible;
+}
+/* 空白文档的纸张设置：左上是尺寸预设，右上是页面示意图，下面是宽、高、方向、页数 */
+.mg-paper {
+  display: grid;
+  gap: 12px;
+  padding: 10px 12px;
+}
+.mg-paper-top {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 150px;
+  gap: 16px;
+  align-items: start;
+}
+.mg-paper-sizes {
+  display: grid;
+  gap: 2px;
+}
+.mg-paper-caption {
+  padding-bottom: 2px;
+  color: var(--mg-text-muted);
+}
+.mg-paper-size {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: var(--mg-row-height);
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+}
+.mg-paper-size:has(input:checked) {
+  border-color: var(--mg-accent);
+  background: var(--mg-cell-background);
+}
+.mg-paper-size input,
+.mg-paper-orientation input {
+  margin: 0;
+  accent-color: var(--mg-accent);
+}
+.mg-paper-preview {
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  margin: 0;
+}
+.mg-paper-frame {
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  width: 150px;
+  height: 150px;
+  background: var(--mg-tab-active);
+}
+.mg-paper-page {
+  background: #fff;
+  box-shadow: 0 0 2px var(--mg-line);
+}
+/* 宽或高还没填对：画一个虚线框占位 */
+.mg-paper-page-unknown {
+  box-sizing: border-box;
+  width: 60px;
+  height: 80px;
+  border: 1px dashed var(--mg-text-muted);
+  background: transparent;
+  box-shadow: none;
+}
+.mg-paper-preview figcaption {
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
+  text-align: center;
+}
+.mg-paper-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 16px;
+}
+.mg-paper-field {
+  display: grid;
+  /* 标签一律占 2.6em，宽、高、页数的输入框才左对齐；单位贴在输入框后面 */
+  grid-template-columns: 2.6em 110px auto;
+  align-content: start;
+  align-items: center;
+  gap: 4px 8px;
+  min-height: var(--mg-row-height);
+}
+.mg-paper-field > input[type='number'] {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: var(--mg-row-height);
+  padding: 0 6px;
+  border: 1px solid var(--mg-line);
+  border-radius: 3px;
+  background: var(--mg-cell-background);
+  color: var(--mg-text);
+  font: inherit;
+}
+.mg-paper-field > input:disabled {
+  color: var(--mg-text-muted);
+}
+.mg-paper-field > input[aria-invalid='true'] {
+  border-color: var(--mg-danger);
+}
+.mg-paper-unit {
+  color: var(--mg-text-muted);
+}
+.mg-paper-problem {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--mg-danger);
+  font-size: var(--mg-font-size-small);
+}
+.mg-paper-orientation {
+  grid-template-columns: 2.6em auto auto;
+  justify-content: start;
+}
+.mg-paper-orientation label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
 .mg-stamp-library {
   box-sizing: border-box;
   padding: 0;

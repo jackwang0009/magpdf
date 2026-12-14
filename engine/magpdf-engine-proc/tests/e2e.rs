@@ -1731,6 +1731,122 @@ async fn template_export_and_new_draft_use_independent_files() {
     std::fs::remove_dir(dir).unwrap();
 }
 
+/// 每一页（`doc.snapshot`）的显示宽高，按页序。
+async fn page_sizes(engine: &mut Engine, doc_id: u64) -> Vec<(f64, f64)> {
+    let snapshot = engine
+        .call(method::DOC_SNAPSHOT, json!({ "docId": doc_id }))
+        .await;
+    snapshot["pages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|page| {
+            (
+                page["width"].as_f64().unwrap(),
+                page["height"].as_f64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// `doc.createBlank` 的 `pages`：建出这么多页一样大的空白页；不给就是一页（老的调用）；页数、尺寸超出范围报 3005，
+/// 什么也不写。
+#[tokio::test]
+async fn blank_documents_have_the_requested_number_of_equal_pages() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let dir = std::env::temp_dir().join(format!("magpdf-blank-e2e-{}", engine.session));
+    std::fs::create_dir(&dir).unwrap();
+    let (width, height) = (283.4646, 425.1969); // 100×150 mm
+
+    // 三页：每页一样大，上面什么也没有
+    let three = dir.join("三页.pdf");
+    engine
+        .call(
+            method::DOC_CREATE_BLANK,
+            json!({ "path": three, "width": width, "height": height, "pages": 3 }),
+        )
+        .await;
+    let opened = engine
+        .call(method::DOC_OPEN, json!({ "path": three }))
+        .await;
+    assert_eq!(opened["pageCount"], 3);
+    let doc_id = opened["docId"].as_u64().unwrap();
+    let sizes = page_sizes(&mut engine, doc_id).await;
+    assert_eq!(sizes.len(), 3);
+    for (page, (w, h)) in sizes.iter().enumerate() {
+        assert!((w - width).abs() < 0.01, "第 {} 页宽 {w}", page + 1);
+        assert!((h - height).abs() < 0.01, "第 {} 页高 {h}", page + 1);
+        let objects = engine
+            .call(method::OBJ_LIST, json!({ "docId": doc_id, "pageId": page }))
+            .await;
+        assert_eq!(
+            objects.as_array().map(Vec::len),
+            Some(0),
+            "第 {} 页",
+            page + 1
+        );
+    }
+
+    // 不给 pages：一页，和以前一样
+    let one = dir.join("一页.pdf");
+    engine
+        .call(
+            method::DOC_CREATE_BLANK,
+            json!({ "path": one, "width": width, "height": height }),
+        )
+        .await;
+    let opened = engine.call(method::DOC_OPEN, json!({ "path": one })).await;
+    assert_eq!(opened["pageCount"], 1);
+
+    // 最多 500 页
+    let most = dir.join("五百页.pdf");
+    engine
+        .call(
+            method::DOC_CREATE_BLANK,
+            json!({ "path": most, "width": 200.0, "height": 300.0, "pages": 500 }),
+        )
+        .await;
+    let opened = engine.call(method::DOC_OPEN, json!({ "path": most })).await;
+    assert_eq!(opened["pageCount"], 500);
+    let sizes = page_sizes(&mut engine, opened["docId"].as_u64().unwrap()).await;
+    assert!(sizes.iter().all(|size| *size == (200.0, 300.0)));
+
+    // 范围外：页数 0、501，边长太小、太大；都报 3005，说法是写给用户看的，文件没有写
+    for (what, mut params) in [
+        (
+            "0 页",
+            json!({ "width": width, "height": height, "pages": 0 }),
+        ),
+        (
+            "501 页",
+            json!({ "width": width, "height": height, "pages": 501 }),
+        ),
+        (
+            "宽 0.5 pt",
+            json!({ "width": 0.5, "height": height, "pages": 2 }),
+        ),
+        (
+            "高 14401 pt",
+            json!({ "width": width, "height": 14401.0, "pages": 2 }),
+        ),
+    ] {
+        let path = dir.join("不行.pdf");
+        params["path"] = json!(path);
+        let refused = engine.call_err(method::DOC_CREATE_BLANK, params).await;
+        assert_eq!(refused["code"], ErrorCode::InvalidArgument.code(), "{what}");
+        let message = refused["message"].as_str().unwrap();
+        assert!(
+            message.contains("页数") || message.contains("尺寸"),
+            "{what}：{message}"
+        );
+        assert!(!path.exists(), "{what}：不该写出文件");
+    }
+
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 保存（《接口协议》6.1 `doc.save`）：存回原文件、另存为、增量保存、事件、恢复文件跟着换路径、出错。
 #[tokio::test]
 async fn documents_are_saved_in_place_and_saved_as_a_new_file() {
