@@ -1,14 +1,16 @@
 /**
- * 新建空白文档（方案 11.7，《交互设计》6.1）：Ctrl+N 打开新建对话框，左边是分组（空白文档、我的模板），空白文档里选纸张
- * 尺寸（预设或自定义）、方向、页数。不带文档启动程序，一路新建四份：
+ * 新建空白文档（方案 11.7，《交互设计》6.1）：Ctrl+N 打开新建对话框，左边是分组（空白文档、内置模板、我的模板），空白文档里选
+ * 纸张尺寸（预设或自定义）、方向、页数。不带文档启动程序，一路新建四份：
  *   Ctrl+N：默认选着“空白文档”和 A4，直接点“新建”→ 一页 A4（210×297 mm）
  *   → 再 Ctrl+N 选 100×150 mm、页数改成 3 → 3 页，每页 100×150 mm
  *   → 再 Ctrl+N 选 60×40 mm（预设就是横向），按 Enter 新建 → 一页 60×40 mm
  *   → 再 Ctrl+N 选“自定义”填 80×120、点“横向”（宽高对调成 120×80）→ 一页 120×80 mm
  * 每一份都核对两处：界面里的页数和各页尺寸，和引擎那边（`doc.snapshot`）的页数和各页尺寸；标题是“未命名-n.pdf”，
- * 是还没有保存过的草稿。另外：左边的分组用键盘上下键切换，“我的模板”里没有模板时写“还没有模板…”、“新建”不能点；
- * 自定义的宽填 9 mm 时说明写在输入框下面、“新建”不能点；Esc 关掉对话框什么也不新建；窗口矮的时候（调试接口把页面高度
- * 模拟成 300 px，程序窗口本身最矮 600 px）右边的内容出滚动条，“取消”“新建”一排仍然在窗口里。
+ * 是还没有保存过的草稿。另外：左边的分组用键盘上下键切换，从“空白文档”往下依次是“内置模板”（有四个模板，第一个默认选中，
+ * “新建”能点）、“我的模板”（用户一个模板也没有时，即使内置模板有四个，也写“还没有模板…”、“新建”不能点，不列内置模板的卡片；
+ * 内置模板的各项见 builtin-templates.mjs）；自定义的宽填 9 mm 时说明写在输入框下面、“新建”不能点；Esc 关掉对话框
+ * 什么也不新建；窗口矮的时候（调试接口把页面高度模拟成 300 px，程序窗口本身最矮 600 px）右边的内容出滚动条，“取消”“新建”
+ * 一排仍然在窗口里。
  *
  * 先构建发布版（步骤见 smoke.mjs 开头），再运行：
  *   node apps/desktop/e2e/new-document.mjs
@@ -193,24 +195,45 @@ try {
   assert.equal(new Set(names).size, 4, `四份文档的标题各不相同：${names}`);
   result.documents = names;
 
-  // 5. 左边的分组用键盘上下键换；“我的模板”里一份模板也没有
+  // 5. 左边的分组用键盘上下键换，从上到下是“空白文档”“内置模板”“我的模板”：内置模板里有四个，第一个默认选中；
+  // “我的模板”里一份模板也没有，内置的四个不算在里面
   dialog = await openDialog(page);
   const blankGroup = dialog.getByRole('radio', { name: '空白文档', exact: true });
+  const builtinGroup = dialog.getByRole('radio', { name: '内置模板', exact: true });
   const mineGroup = dialog.getByRole('radio', { name: '我的模板', exact: true });
+  const createButton = dialog.getByRole('button', { name: '新建', exact: true });
   await blankGroup.focus();
   await page.keyboard.press('ArrowDown');
-  assert.equal(await mineGroup.isChecked(), true, '按下键：选中“我的模板”');
+  assert.equal(await builtinGroup.isChecked(), true, '按下键：选中“内置模板”');
   assert.equal(await dialog.locator('.mg-paper').count(), 0, '纸张设置换成了模板列表');
-  await dialog.getByText('还没有模板。可以用 文件 > 存储为模板… 把当前文档存进来。').waitFor();
-  assert.equal(
-    await dialog.getByRole('button', { name: '新建', exact: true }).isDisabled(),
-    true,
-    '没有选中模板时不能新建',
+  await waitFor(
+    '内置模板的四张卡片出来了',
+    async () => (await dialog.locator('.mg-template-card').count()) === 4,
+    15_000,
   );
+  assert.equal(
+    await dialog.locator('.mg-template-card').first().getAttribute('aria-pressed'),
+    'true',
+    '内置模板默认选中第一个',
+  );
+  assert.equal(await createButton.isDisabled(), false, '内置模板默认选着第一个，“新建”能点');
+  assert.equal(
+    await dialog.getByText('还没有模板。可以用 文件 > 存储为模板… 把当前文档存进来。').count(),
+    0,
+    '内置模板里不写“还没有模板”',
+  );
+  await page.keyboard.press('ArrowDown');
+  assert.equal(await mineGroup.isChecked(), true, '再按下键：选中“我的模板”');
+  assert.equal(await dialog.locator('.mg-paper').count(), 0, '纸张设置换成了模板列表');
+  // 内置模板有四个，“我的模板”里一个也没有：照样写“还没有模板…”，内置模板的卡片不出现在这里
+  await dialog.getByText('还没有模板。可以用 文件 > 存储为模板… 把当前文档存进来。').waitFor();
+  assert.equal(await createButton.isDisabled(), true, '没有选中模板时不能新建');
   assert.equal(await dialog.locator('.mg-template-card').count(), 0);
   await page.screenshot({ path: join(shots, 'new-document-templates.png') });
   await page.keyboard.press('ArrowUp');
-  assert.equal(await blankGroup.isChecked(), true, '按上键：回到“空白文档”');
+  assert.equal(await builtinGroup.isChecked(), true, '按上键：回到“内置模板”');
+  await page.keyboard.press('ArrowUp');
+  assert.equal(await blankGroup.isChecked(), true, '再按上键：回到“空白文档”');
   assert.equal(await dialog.locator('.mg-paper').count(), 1);
 
   // 6. 自定义的宽填 9 mm：说明写在输入框下面，“新建”不能点；改回 10 就能点

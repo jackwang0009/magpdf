@@ -1,0 +1,42 @@
+{
+  "id": "sorting",
+  "name": "分拣标签",
+  "category": "标签",
+  "page": [100, 150],
+  "pages": [
+    {
+      "items": [
+        { "type": "rule", "from": [3.55, 3.8], "to": [96.45, 3.8], "width": 0.5 },
+        { "type": "rule", "from": [3.55, 146.2], "to": [96.45, 146.2], "width": 0.5 },
+        { "type": "rule", "from": [3.8, 3.8], "to": [3.8, 146.2], "width": 0.5 },
+        { "type": "rule", "from": [96.2, 3.8], "to": [96.2, 146.2], "width": 0.5 },
+        { "type": "rule", "from": [3.8, 35.8], "to": [96.2, 35.8], "width": 0.3 },
+        { "type": "rule", "from": [3.8, 62.8], "to": [96.2, 62.8], "width": 0.3 },
+        { "type": "rule", "from": [3.8, 90.8], "to": [96.2, 90.8], "width": 0.3 },
+        { "type": "rule", "from": [3.8, 126.8], "to": [96.2, 126.8], "width": 0.3 },
+        { "type": "text", "at": [8.0, 8.64], "params": { "content": "目的仓代码", "size": 8 } },
+        { "type": "text", "at": [8.0, 12.67], "params": { "content": "ONT8", "size": 72 } },
+        { "type": "rule", "from": [64.0, 35.8], "to": [64.0, 62.8], "width": 0.3 },
+        { "type": "text", "at": [8.0, 40.94], "params": { "content": "客户代码", "size": 8 } },
+        { "type": "text", "at": [8.0, 44.96], "params": { "content": "ACME01", "size": 28 } },
+        { "type": "text", "at": [68.0, 40.94], "params": { "content": "渠道", "size": 8 } },
+        { "type": "text", "at": [68.0, 44.96], "params": { "content": "海卡", "size": 36 } },
+        { "type": "text", "at": [8.0, 67.93], "params": { "content": "箱数", "size": 8 } },
+        {
+          "type": "serial",
+          "at": [8.0, 71.95],
+          "params": { "content": "{n}/{N}", "size": 54, "extra": { "total": 10 } }
+        },
+        { "type": "text", "at": [8.0, 94.99], "params": { "content": "内部单号", "size": 8 } },
+        { "type": "text", "at": [8.0, 99.01], "params": { "content": "NB2608150001", "size": 26 } },
+        {
+          "type": "code128",
+          "at": [8.0, 107.61],
+          "params": { "content": "NB2608150001", "size": 42.5 }
+        },
+        { "type": "text", "at": [8.0, 131.69], "params": { "content": "FBA 货件号", "size": 8 } },
+        { "type": "text", "at": [8.0, 135.72], "params": { "content": "FBA17K9QJ4TD", "size": 22 } }
+      ]
+    }
+  ]
+}

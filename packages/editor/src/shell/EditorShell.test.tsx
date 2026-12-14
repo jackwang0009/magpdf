@@ -12,7 +12,14 @@ import { createEditorStore } from '../store/editorStore';
 import type { EditorStore } from '../store/editorStore';
 import { summarizeChecks } from './barcodeCheck';
 import { EditorShell } from './EditorShell';
-import type { BarcodeIssueReport, EditorHost, PrintHost } from './editorHost';
+import type {
+  BarcodeIssueReport,
+  EditorHost,
+  NewDocumentSource,
+  PrintHost,
+  TemplateEntry,
+  TemplateHost,
+} from './editorHost';
 
 declare global {
   // React 要求测试环境显式声明支持 act()
@@ -499,5 +506,91 @@ describe('外壳：拆分之后的条码检查结果', () => {
     store.getState().openDocument(snapshot('engine-1'));
     await mount({ host: hostWith(undefined, ['engine-1']), store });
     expect(barcodeDialog()).toBeNull();
+  });
+});
+
+describe('外壳：新建对话框', () => {
+  const CARTON: TemplateEntry = {
+    id: 'builtin:carton-mark',
+    name: '箱唛（主唛、侧唛）',
+    category: '标签',
+    builtin: true,
+    pageCount: 2,
+    pageWidth: 283.46,
+    pageHeight: 283.46,
+    thumbnail: null,
+  };
+
+  /** 宿主的模板库：一个内置模板；`created` 记下新建的来源 */
+  function hostWithTemplates() {
+    const created: NewDocumentSource[] = [];
+    const templates: TemplateHost = {
+      list: () => Promise.resolve([CARTON]),
+      create: (source) => {
+        created.push(source);
+        return Promise.resolve();
+      },
+      store: () => Promise.reject(new Error('这个用例用不到')),
+    };
+    const host: EditorHost = { ...hostWith(undefined, []), templates };
+    return { host, created };
+  }
+
+  const newDialog = () => document.querySelector('.mg-new-dialog');
+
+  async function pressNew() {
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'n', ctrlKey: true, bubbles: true, cancelable: true }),
+      );
+      for (let i = 0; i < 3; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+
+  function choose(group: string) {
+    const label = [...document.querySelectorAll('.mg-new-group')].find(
+      (l) => l.textContent === group,
+    );
+    act(() => label?.querySelector('input')?.click());
+  }
+
+  function submit() {
+    const create = [...document.querySelectorAll<HTMLButtonElement>('.mg-new-dialog button')].find(
+      (b) => b.textContent === t.templates.create,
+    );
+    act(() => create?.click());
+  }
+
+  it('Ctrl+N 开新建对话框；从内置模板新建成功后对话框关掉，状态栏说接下来怎么做（不带警告色）', async () => {
+    const store = createEditorStore();
+    const { host, created } = hostWithTemplates();
+    await mount({ host, store });
+    await pressNew();
+    await settle();
+    expect(newDialog()).not.toBeNull();
+
+    choose('内置模板');
+    submit();
+    await settle();
+    expect(created).toEqual([{ kind: 'template', id: 'builtin:carton-mark' }]);
+    expect(newDialog()).toBeNull();
+    const message = store.getState().statusMessage;
+    expect(message?.text).toBe(
+      '已从模板“箱唛（主唛、侧唛）”新建。改好内容后，用 文件 > 批量生成… 按件数生成。',
+    );
+    expect(message?.tone).toBeUndefined();
+  });
+
+  it('从空白文档新建：对话框关掉，状态栏什么也不说', async () => {
+    const store = createEditorStore();
+    const { host, created } = hostWithTemplates();
+    await mount({ host, store });
+    await pressNew();
+    await settle();
+    submit();
+    await settle();
+    expect(created).toMatchObject([{ kind: 'blank', pages: 1 }]);
+    expect(newDialog()).toBeNull();
+    expect(store.getState().statusMessage).toBeNull();
   });
 });

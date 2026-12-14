@@ -1,0 +1,40 @@
+{
+  "id": "warehouse-receipt",
+  "name": "进仓标签",
+  "category": "标签",
+  "page": [100, 100],
+  "pages": [
+    {
+      "items": [
+        { "type": "rule", "from": [3.55, 3.8], "to": [96.45, 3.8], "width": 0.5 },
+        { "type": "rule", "from": [3.55, 96.2], "to": [96.45, 96.2], "width": 0.5 },
+        { "type": "rule", "from": [3.8, 3.8], "to": [3.8, 96.2], "width": 0.5 },
+        { "type": "rule", "from": [96.2, 3.8], "to": [96.2, 96.2], "width": 0.5 },
+        { "type": "rule", "from": [3.8, 44.0], "to": [96.2, 44.0], "width": 0.3 },
+        { "type": "rule", "from": [3.8, 61.0], "to": [96.2, 61.0], "width": 0.3 },
+        { "type": "rule", "from": [3.8, 73.5], "to": [96.2, 73.5], "width": 0.3 },
+        { "type": "rule", "from": [3.8, 85.5], "to": [96.2, 85.5], "width": 0.3 },
+        { "type": "text", "at": [8.0, 6.2], "params": { "content": "进仓编号", "size": 8 } },
+        { "type": "text", "at": [8.0, 10.52], "params": { "content": "202608150001", "size": 30 } },
+        {
+          "type": "code128",
+          "at": [8.0, 22.56],
+          "params": { "content": "202608150001", "size": 51.0 }
+        },
+        { "type": "rule", "from": [24.0, 44.0], "to": [24.0, 96.2], "width": 0.3 },
+        { "type": "text", "at": [8.0, 51.09], "params": { "content": "件数", "size": 8 } },
+        {
+          "type": "serial",
+          "at": [27.0, 47.42],
+          "params": { "content": "{n}/{N}", "size": 40, "extra": { "total": 10 } }
+        },
+        { "type": "text", "at": [8.0, 65.84], "params": { "content": "客户代码", "size": 8 } },
+        { "type": "text", "at": [27.0, 64.2], "params": { "content": "ACME01", "size": 24 } },
+        { "type": "text", "at": [8.0, 78.09], "params": { "content": "目的港", "size": 8 } },
+        { "type": "text", "at": [27.0, 76.45], "params": { "content": "LOS ANGELES", "size": 24 } },
+        { "type": "text", "at": [8.0, 89.44], "params": { "content": "进仓日期", "size": 8 } },
+        { "type": "date", "at": [27.0, 86.33], "params": { "size": 20 } }
+      ]
+    }
+  ]
+}

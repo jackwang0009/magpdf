@@ -5,6 +5,7 @@
 mod amount_component;
 mod barcode_component;
 pub mod batch;
+pub mod builtin;
 mod checkbox;
 pub mod component;
 mod date_component;

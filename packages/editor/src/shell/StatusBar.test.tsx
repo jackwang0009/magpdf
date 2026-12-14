@@ -4,7 +4,7 @@ import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { editorStore } from '../store/editorStore';
-import { StatusBar } from './StatusBar';
+import { StatusBar, statusMessageMs } from './StatusBar';
 import { ShellContext } from './shellContext';
 import type { ShellCommands } from './shellContext';
 
@@ -71,5 +71,26 @@ describe('状态栏：结果提示的色调', () => {
     expect(message()?.classList.contains('is-warning')).toBe(true);
     act(() => editorStore.getState().setStatusMessage('已保存'));
     expect(message()?.classList.contains('is-warning')).toBe(false);
+  });
+});
+
+describe('状态栏：结果提示留多久', () => {
+  it('短的留 4 秒', () => {
+    expect(statusMessageMs('已保存')).toBe(4000);
+    expect(statusMessageMs('拆分完成，共 12 页，没有找到条码')).toBe(4000);
+  });
+
+  it('长的按字数加长，最多 10 秒', () => {
+    const created =
+      '已从模板“箱唛（主唛、侧唛）”新建。改好内容后，用 文件 > 批量生成… 按件数生成。';
+    expect(statusMessageMs(created)).toBe(Array.from(created).length * 150);
+    expect(statusMessageMs(created)).toBeGreaterThan(6000);
+    expect(statusMessageMs('字'.repeat(200))).toBe(10000);
+  });
+
+  it('完整的提示放在 title 里（窗口窄时文字会截成省略号）', () => {
+    const message = render();
+    act(() => editorStore.getState().setStatusMessage('已保存'));
+    expect(message()?.title).toBe('已保存');
   });
 });

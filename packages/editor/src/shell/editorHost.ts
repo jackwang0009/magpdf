@@ -232,6 +232,11 @@ export interface TemplateEntry {
   readonly id: string;
   readonly name: string;
   readonly category: string;
+  /**
+   * 软件自带的内置模板（方案 11.7，编号以 `builtin:` 开头），不是用户存进模板库的。内置模板排在列表最前面，
+   * 顺序固定。宿主给的老数据没有这个字段时，会话补成 false，界面里不用判 undefined。
+   */
+  readonly builtin: boolean;
   readonly pageCount: number;
   readonly pageWidth: number;
   readonly pageHeight: number;
@@ -251,8 +256,9 @@ export type NewDocumentSource =
     };
 
 export interface TemplateHost {
+  /** 内置模板在前、用户自己的模板在后。 */
   list(): Promise<readonly TemplateEntry[]>;
-  /** 新建一份未命名的草稿并打开。 */
+  /** 新建一份未命名的草稿并打开。内置模板的编号原样传回来，由主进程认出。 */
   create(source: NewDocumentSource): Promise<void>;
   store(documentId: string, name: string, category: string): Promise<TemplateEntry>;
 }

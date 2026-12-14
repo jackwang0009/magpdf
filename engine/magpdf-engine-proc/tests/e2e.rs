@@ -5556,3 +5556,312 @@ async fn print_job_killed_midway_prints_nothing_and_leaves_only_an_empty_file() 
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------- 内置标签模板（《货代业务规则》第 2 节）
+
+/// 四个内置模板的编号和名字，按列出的先后；页数、页面大小（pt）。
+const BUILTIN_TEMPLATES: [(&str, &str, u64, [f64; 2]); 4] = [
+    ("carton-mark", "箱唛（主唛、侧唛）", 2, [283.46, 283.46]),
+    ("warehouse-receipt", "进仓标签", 1, [283.46, 283.46]),
+    ("air-cargo", "空运货物标签", 1, [283.46, 425.2]),
+    ("sorting", "分拣标签", 1, [283.46, 425.2]),
+];
+
+/// 每个模板里该有的条码（条码里的内容）：进仓编号、内部单号是文本加一维码，空运主单号是空运单号组件带的条码
+/// （11 位数字，不带连字符，也不加件序号）；箱唛没有条码。
+fn builtin_barcodes(id: &str) -> &'static [&'static str] {
+    match id {
+        "warehouse-receipt" => &["202608150001"],
+        "air-cargo" => &["99912345675"],
+        "sorting" => &["NB2608150001"],
+        _ => &[],
+    }
+}
+
+/// 标签每一页的 `print.check` 参数：页面就是纸、实际大小、203 dpi、标签模式。
+fn check_params_of_page(doc_id: u64, page: u64) -> Value {
+    let mut params = check_params(doc_id);
+    params["pageId"] = json!(page);
+    params
+}
+
+/// 一页上的全部对象（`obj.list`）。
+async fn objects_of_page(engine: &mut Engine, doc_id: u64, page: u64) -> Vec<Value> {
+    let list = engine
+        .call(method::OBJ_LIST, json!({ "docId": doc_id, "pageId": page }))
+        .await;
+    list.as_array().unwrap().clone()
+}
+
+/// 页面上是组件的对象。
+fn components_of(objects: &[Value]) -> Vec<&Value> {
+    objects.iter().filter(|o| o.get("comp").is_some()).collect()
+}
+
+/// 内置模板的列表：四项，顺序固定；缩略图是能解开的 PNG，画着东西；再问一次，结果一样。
+#[tokio::test]
+async fn builtin_templates_are_listed_in_a_fixed_order_with_thumbnails() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let listed = engine.call(method::TEMPLATE_BUILTINS, json!({})).await;
+    let items = listed.as_array().expect("返回数组");
+    assert_eq!(items.len(), 4, "{listed}");
+    for (item, (id, name, pages, [width, height])) in items.iter().zip(BUILTIN_TEMPLATES) {
+        assert_eq!(item["id"], id);
+        assert_eq!(item["name"], name);
+        assert_eq!(item["category"], "标签", "{id}");
+        assert_eq!(item["pageCount"], pages, "{id}");
+        assert_close(&item["pageWidth"], width, id);
+        assert_close(&item["pageHeight"], height, id);
+        let png = STANDARD
+            .decode(
+                item["thumbnail"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{id} 没有缩略图")),
+            )
+            .unwrap();
+        let thumbnail = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+            .unwrap()
+            .to_rgba8();
+        // 装进 192×192 的框，保持比例；画着字和条码，不是白纸
+        assert!(
+            thumbnail.width() <= 192 && thumbnail.height() <= 192,
+            "{id}"
+        );
+        let ratio = f64::from(thumbnail.width()) / f64::from(thumbnail.height());
+        assert!(
+            (ratio - width / height).abs() < 0.02,
+            "{id}：比例不对（{}×{}）",
+            thumbnail.width(),
+            thumbnail.height()
+        );
+        let dark = thumbnail.pixels().filter(|p| p.0[0] < 100).count();
+        assert!(
+            dark > 200,
+            "{id}：缩略图上几乎没有东西（{dark} 个深色像素）"
+        );
+    }
+    let again = engine.call(method::TEMPLATE_BUILTINS, json!({})).await;
+    assert_eq!(again, listed, "第二次问结果不一样");
+}
+
+/// 做成文档：没有历史，页数、尺寸对，组件都认得，条码一个不少、内容对、一个问题都没有；能改参数；
+/// 编号不认识时报参数不合法，不留文件。
+#[tokio::test]
+async fn builtin_templates_become_documents_whose_barcodes_read() {
+    let dir = std::env::temp_dir().join(format!("magpdf-builtin-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    for (id, _, pages, size) in BUILTIN_TEMPLATES {
+        let path = dir.join(format!("{id}.pdf"));
+        engine
+            .call(
+                method::DOC_CREATE_BUILTIN,
+                json!({ "path": path, "id": id }),
+            )
+            .await;
+        let doc_id = open_path(&mut engine, &path.to_string_lossy()).await;
+        let snapshot = engine
+            .call(method::DOC_SNAPSHOT, json!({ "docId": doc_id }))
+            .await;
+        assert_eq!(snapshot["version"], 0, "{id}");
+        let sizes = page_sizes(&mut engine, doc_id).await;
+        assert_eq!(sizes.len() as u64, pages, "{id}");
+        for (width, height) in sizes {
+            assert!(
+                (width - size[0]).abs() < 0.01 && (height - size[1]).abs() < 0.01,
+                "{id}：{width} × {height}"
+            );
+        }
+        let history = engine
+            .call(method::HISTORY_LIST, json!({ "docId": doc_id }))
+            .await;
+        assert_eq!(history, json!({ "entries": [], "current": 0 }), "{id}");
+
+        // 定义里每个组件都在，种类对得上
+        let template = magpdf_engine::builtin::find(id)
+            .unwrap()
+            .expect("有这个模板");
+        let mut found_barcodes = Vec::new();
+        for (page, items) in template.pages.iter().enumerate() {
+            let objects = objects_of_page(&mut engine, doc_id, page as u64).await;
+            let kinds: Vec<&str> = components_of(&objects)
+                .iter()
+                .map(|o| o["comp"]["type"].as_str().unwrap())
+                .collect();
+            let expected: Vec<&str> = items
+                .iter()
+                .filter_map(|item| match item {
+                    magpdf_engine::builtin::Item::Component { kind, .. } => Some(kind.name()),
+                    magpdf_engine::builtin::Item::Rule { .. } => None,
+                })
+                .collect();
+            assert_eq!(kinds, expected, "{id} 第 {} 页", page + 1);
+
+            let result = engine
+                .call(
+                    method::PRINT_CHECK,
+                    check_params_of_page(doc_id, page as u64),
+                )
+                .await;
+            for barcode in result["barcodes"].as_array().unwrap() {
+                assert_eq!(barcode["symbology"], "code128", "{id}：{barcode}");
+                assert_eq!(barcode["problems"], json!([]), "{id}：{barcode}");
+                let module = barcode["moduleMm"].as_f64().unwrap();
+                assert!((module - MM_PER_PT).abs() <= 0.01, "{id}：模块 {module} mm");
+                found_barcodes.push(barcode["text"].as_str().unwrap().to_owned());
+            }
+        }
+        assert_eq!(found_barcodes, builtin_barcodes(id), "{id}");
+
+        // 组件还能改：第一个文本组件换个内容
+        let objects = objects_of_page(&mut engine, doc_id, 0).await;
+        let text = components_of(&objects)
+            .into_iter()
+            .find(|o| o["comp"]["type"] == "text")
+            .expect("每个模板都有文本");
+        let (version, _) = engine
+            .edit(
+                method::COMP_UPDATE,
+                json!({
+                    "docId": doc_id, "baseVersion": 0, "compId": text["id"],
+                    "params": { "content": "CHANGED" },
+                }),
+            )
+            .await;
+        assert_eq!(version, 1, "{id}");
+    }
+
+    let missing = dir.join("没有.pdf");
+    for (params, what) in [
+        (json!({ "path": missing, "id": "nope" }), "不认识的编号"),
+        (json!({ "path": missing, "id": "" }), "空的编号"),
+        (
+            json!({ "path": missing, "id": "builtin:sorting" }),
+            "带前缀的编号",
+        ),
+    ] {
+        let error = engine.call_err(method::DOC_CREATE_BUILTIN, params).await;
+        assert_eq!(
+            error["code"],
+            ErrorCode::InvalidArgument.code(),
+            "{what}：{error}"
+        );
+        assert!(!missing.exists(), "{what}：出错不留文件");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 按序号批量生成 1000 张：检查通过，任务进程在 30 秒内做完，页数是 1000 乘模板的页数，抽第 1、500、1000 张看序号，
+/// 条码照样读得出来。每个模板的用时打出来（`cargo test --release -- --nocapture` 看）。
+#[tokio::test]
+async fn builtin_templates_generate_a_thousand_labels_in_time() {
+    const TOTAL: u64 = 1000;
+    let dir = std::env::temp_dir().join(format!("magpdf-builtin-batch-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    for (id, _, pages, _) in BUILTIN_TEMPLATES {
+        let path = dir.join(format!("{id}.pdf"));
+        engine
+            .call(
+                method::DOC_CREATE_BUILTIN,
+                json!({ "path": path, "id": id }),
+            )
+            .await;
+        let doc_id = open_path(&mut engine, &path.to_string_lossy()).await;
+        let checked = engine
+            .call(
+                method::BATCH_CHECK,
+                json!({ "docId": doc_id, "total": TOTAL, "start": 1, "step": 1 }),
+            )
+            .await;
+        assert_eq!(checked["problemCount"], 0, "{id}：{checked}");
+        assert_eq!(checked["total"], TOTAL, "{id}");
+        assert_eq!(checked["pages"], pages, "{id}");
+        assert_eq!(
+            checked["preview"].as_array().unwrap().last().unwrap()["n"],
+            TOTAL,
+            "{id}"
+        );
+        let source = dir.join(format!("{id}-source.pdf"));
+        let prepared = engine
+            .call(
+                method::BATCH_PREPARE,
+                json!({ "docId": doc_id, "path": source, "total": TOTAL, "start": 1, "step": 1 }),
+            )
+            .await;
+        assert_eq!(prepared["pages"], pages, "{id}");
+
+        let output = dir.join(format!("{id}-1000.pdf"));
+        let started = Instant::now();
+        let (lines, success) = finish_job(start_job(&json!({
+            "kind": "batchSerial", "source": source, "output": output,
+            "total": TOTAL, "start": 1, "step": 1,
+        })));
+        let elapsed = started.elapsed();
+        println!("内置模板 {id}：生成 {TOTAL} 张用了 {elapsed:.2?}");
+        assert!(success, "{id}：{:?}", lines.last());
+        assert_eq!(
+            lines.last().unwrap(),
+            &json!({ "done": { "pages": TOTAL * pages } }),
+            "{id}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(30),
+            "{id}：生成 {TOTAL} 张用了 {elapsed:?}，要在 30 秒内"
+        );
+
+        let result = engine
+            .call(method::DOC_OPEN, json!({ "path": output }))
+            .await;
+        assert_eq!(result["pageCount"], TOTAL * pages, "{id}");
+        let result_id = result["docId"].as_u64().unwrap();
+        for n in [1, 500, TOTAL] {
+            // 每一张是模板的全部页；序号组件在其中的一页上
+            let mut serials = Vec::new();
+            for page in 0..pages {
+                let page_id = (n - 1) * pages + page;
+                let objects = objects_of_page(&mut engine, result_id, page_id).await;
+                for comp in components_of(&objects) {
+                    if comp["comp"]["type"] == "serial" {
+                        serials.push(comp["comp"]["params"].clone());
+                    }
+                }
+                // 条码在共用的固定内容里，每一张照样读得出来
+                let checked = engine
+                    .call(
+                        method::PRINT_CHECK,
+                        check_params_of_page(result_id, page_id),
+                    )
+                    .await;
+                let texts: Vec<&str> = checked["barcodes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|b| b["text"].as_str().unwrap())
+                    .collect();
+                let expected = if page == 0 { builtin_barcodes(id) } else { &[] };
+                assert_eq!(texts, expected, "{id} 第 {n} 张第 {} 页", page + 1);
+                for barcode in checked["barcodes"].as_array().unwrap() {
+                    assert_eq!(barcode["problems"], json!([]), "{id} 第 {n} 张：{barcode}");
+                }
+            }
+            assert_eq!(serials.len(), 1, "{id} 第 {n} 张：{serials:?}");
+            assert_eq!(
+                serials[0]["extra"]["preview"].as_f64(),
+                Some(n as f64),
+                "{id}"
+            );
+            assert_eq!(
+                serials[0]["extra"]["total"].as_f64(),
+                Some(TOTAL as f64),
+                "{id}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

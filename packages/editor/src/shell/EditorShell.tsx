@@ -782,7 +782,11 @@ export function EditorShell({
           </div>
           <StatusBar />
           {host?.templates && templateDialog?.mode === 'new' ? (
-            <NewPdfDialog templates={host.templates} onClose={() => setTemplateDialog(null)} />
+            <NewPdfDialog
+              templates={host.templates}
+              setStatusMessage={(text) => store.getState().setStatusMessage(text)}
+              onClose={() => setTemplateDialog(null)}
+            />
           ) : null}
           {host?.templates && templateDialog?.mode === 'store' ? (
             <StoreTemplateDialog

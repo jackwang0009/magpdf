@@ -28,8 +28,10 @@ export function createEngineHost(): EngineSession | null {
   const session = new EngineSession({
     transport,
     store: editorStore,
+    // 内置模板（builtin 为真，编号以 builtin: 开头）在前，用户自己存的在后；老版本没有 builtin 这一项，会话里补成 false
     listTemplates: () => invoke('template_list'),
-    // 从模板新建只给 templateId，空白文档只给 blank（宽、高是 pt，已经按方向换好）；两个都给主进程会拒绝
+    // 从模板新建只给 templateId（内置模板的编号也原样放在这里，主进程自己认），空白文档只给 blank
+    // （宽、高是 pt，已经按方向换好）；两个都给主进程会拒绝
     createDocument: (source) =>
       invoke(
         'create_document',

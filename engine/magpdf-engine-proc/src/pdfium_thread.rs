@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use crate::ocr::OcrBitmap;
 use anyhow::{Context, Result};
 use magpdf_engine::batch::{self, BatchError, BatchReport, SerialBatch};
+use magpdf_engine::builtin::{self, BuiltinError};
 use magpdf_engine::component::{CheckboxOptions, ComponentKind, ComponentSpec, OwnedValue};
 use magpdf_engine::edit::{
     Change, EditError, History, HitMode, ObjectId, ObjectStyle, ObjectSummary, ObjectText, Session,
@@ -27,9 +28,9 @@ use magpdf_engine::save::{SaveError, write_replacing};
 use magpdf_engine::scan_page::PageKind;
 use magpdf_engine::split::{self, Detected};
 use magpdf_ipc::messages::{
-    CheckboxParams, ComponentParamValue, ComponentParams, DocInfo, MAX_BLANK_PAGES,
-    MAX_BLANK_SIDE_PT, PrintCheck, PrintLayoutCheckParams, PrintLayoutPreviewParams, PrintPreview,
-    SaveMode, TemplatePreview,
+    BuiltinTemplate, CheckboxParams, ComponentParamValue, ComponentParams, DocInfo,
+    MAX_BLANK_PAGES, MAX_BLANK_SIDE_PT, PrintCheck, PrintLayoutCheckParams,
+    PrintLayoutPreviewParams, PrintPreview, SaveMode, TemplatePreview,
 };
 use magpdf_print::barcode::{CheckError, check_page};
 use magpdf_print::layout::{Layout, LayoutError, LayoutInput, layout};
@@ -95,6 +96,8 @@ pub enum EngineError {
     Save(#[from] SaveError),
     #[error(transparent)]
     Batch(#[from] BatchError),
+    #[error(transparent)]
+    Builtin(#[from] BuiltinError),
 }
 
 /// 一条修改文档的操作。
@@ -337,6 +340,16 @@ pub enum Job {
         path: String,
         reply: Reply<TemplatePreview>,
     },
+    /// 列出内置模板（做缩略图要现做文档，第一次之后用缓存的）。
+    BuiltinTemplates {
+        reply: Reply<Vec<BuiltinTemplate>>,
+    },
+    /// 把内置模板 `id` 做成 PDF，写到 `path`。
+    CreateBuiltin {
+        path: String,
+        id: String,
+        reply: Reply<()>,
+    },
     OcrBitmap {
         doc_id: u32,
         page_id: u32,
@@ -547,6 +560,7 @@ impl EngineHandle {
                     thumbnails: VecDeque::new(),
                     snapshots,
                     history_limit: None,
+                    builtins: None,
                 };
                 // 专用线程里同步取任务；通信线程不依赖这条线程的响应速度来处理心跳。
                 loop {
@@ -939,6 +953,23 @@ impl EngineHandle {
         .await
     }
 
+    /// 全部内置模板，按固定的先后。
+    pub async fn builtin_templates(
+        &self,
+    ) -> std::result::Result<Vec<BuiltinTemplate>, EngineError> {
+        self.ask(|reply| Job::BuiltinTemplates { reply }).await
+    }
+
+    /// 把内置模板 `id` 做成 PDF 写到 `path`。没有这个模板时报参数不合法。
+    pub async fn create_builtin(
+        &self,
+        path: String,
+        id: String,
+    ) -> std::result::Result<(), EngineError> {
+        self.ask(|reply| Job::CreateBuiltin { path, id, reply })
+            .await
+    }
+
     pub async fn ocr_bitmap(
         &self,
         doc_id: u32,
@@ -1023,6 +1054,8 @@ struct PdfiumState {
     snapshots: Option<SnapshotConfig>,
     /// 撤销步数上限（`session.configure`）；`None` 时用编辑会话的默认值。
     history_limit: Option<usize>,
+    /// 内置模板的列表（带缩略图），第一次问的时候做好，之后用它。
+    builtins: Option<Vec<BuiltinTemplate>>,
 }
 
 /// 排着队的 `ocr.pageKinds`：`kinds` 是已经判断完的前几页。
@@ -1078,6 +1111,12 @@ impl PdfiumState {
                 reply,
             } => {
                 let _ = reply.send(self.export_template(doc_id, &path));
+            }
+            Job::BuiltinTemplates { reply } => {
+                let _ = reply.send(self.builtin_templates());
+            }
+            Job::CreateBuiltin { path, id, reply } => {
+                let _ = reply.send(self.create_builtin(&path, &id));
             }
             Job::OcrBitmap {
                 doc_id,
@@ -1503,6 +1542,46 @@ impl PdfiumState {
             session.add_blank_page(width, height)?;
         }
         let saved = session.save_full()?;
+        write_replacing(std::path::Path::new(path), &saved.bytes).map_err(SaveError::Io)?;
+        Ok(())
+    }
+
+    /// 内置模板的列表：每个现做一份文档，取第一页画缩略图。做一次之后记下来（内容是编进引擎的，不会变）。
+    /// 哪个模板做不出来（比如没有能显示中文的字体）也照样列出来，只是没有缩略图：新建的时候再报原因。
+    fn builtin_templates(&mut self) -> std::result::Result<Vec<BuiltinTemplate>, EngineError> {
+        if let Some(listed) = &self.builtins {
+            return Ok(listed.clone());
+        }
+        let mut listed = Vec::new();
+        for template in builtin::templates()? {
+            let thumbnail = match template.create(self.lib) {
+                Ok(session) => template_thumbnail(&session),
+                Err(error) => {
+                    tracing::warn!("内置模板 {} 做不出来：{error}", template.id);
+                    None
+                }
+            };
+            let (page_width, page_height) = template.page_size_pt();
+            listed.push(BuiltinTemplate {
+                id: template.id.clone(),
+                name: template.name.clone(),
+                category: template.category.clone(),
+                preview: TemplatePreview {
+                    page_count: u32::try_from(template.pages.len()).unwrap_or(u32::MAX),
+                    page_width,
+                    page_height,
+                    thumbnail,
+                },
+            });
+        }
+        self.builtins = Some(listed.clone());
+        Ok(listed)
+    }
+
+    fn create_builtin(&self, path: &str, id: &str) -> std::result::Result<(), EngineError> {
+        let template =
+            builtin::find(id)?.ok_or(EngineError::InvalidArgument("没有这个内置模板"))?;
+        let saved = template.create(self.lib)?.save_full()?;
         write_replacing(std::path::Path::new(path), &saved.bytes).map_err(SaveError::Io)?;
         Ok(())
     }

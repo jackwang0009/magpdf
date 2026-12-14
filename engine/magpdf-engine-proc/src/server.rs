@@ -15,6 +15,7 @@ use crate::ocr_cache::OcrCache;
 use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use magpdf_engine::batch::{BatchError, BatchReport, SerialBatch};
+use magpdf_engine::builtin::BuiltinError;
 use magpdf_engine::component::{ComponentKind, ComponentProblem};
 use magpdf_engine::edit::{Change, EditError, HitMode, ObjectId, ObjectSummary, ZOrder};
 use magpdf_engine::image_component::{ImageAsset, ImageKind};
@@ -623,6 +624,23 @@ async fn handle_request(
             engine
                 .engine
                 .create_blank(p.path, p.width, p.height, p.pages)
+                .await
+                .map_err(map_engine_error)?;
+            Ok(Some(frame::response_ok(id, &())))
+        }
+        method::TEMPLATE_BUILTINS => {
+            let templates = engine
+                .engine
+                .builtin_templates()
+                .await
+                .map_err(map_engine_error)?;
+            Ok(Some(frame::response_ok(id, &templates)))
+        }
+        method::DOC_CREATE_BUILTIN => {
+            let p: messages::DocCreateBuiltinParams = decode(params)?;
+            engine
+                .engine
+                .create_builtin(p.path, p.id)
                 .await
                 .map_err(map_engine_error)?;
             Ok(Some(frame::response_ok(id, &())))
@@ -1728,6 +1746,15 @@ fn map_engine_error(e: EngineError) -> RpcError {
     if let EngineError::InvalidArgument(message) = e {
         return RpcError::new(ErrorCode::InvalidArgument, message);
     }
+    // 内置模板做文档时出的错：放不上组件、找不到字体……和用户自己放组件时一样处理；定义本身有问题是我们的错
+    if let EngineError::Builtin(builtin) = e {
+        return match builtin {
+            BuiltinError::Edit(edit) => map_engine_error(EngineError::Edit(edit)),
+            definition @ BuiltinError::Definition { .. } => {
+                ErrorCode::Internal.error_with(definition.to_string())
+            }
+        };
+    }
     // 总数不对、有一张检查不通过：说法是写给用户看的
     if let EngineError::Batch(batch @ (BatchError::Invalid(_) | BatchError::Build(_))) = &e {
         return RpcError::new(ErrorCode::InvalidArgument, batch.to_string());
@@ -1770,7 +1797,7 @@ fn map_engine_error(e: EngineError) -> RpcError {
             error,
             with_password,
         } => open_error_code(error, *with_password),
-        EngineError::Render(_) => ErrorCode::Internal,
+        EngineError::Render(_) | EngineError::Builtin(_) => ErrorCode::Internal,
         EngineError::Batch(BatchError::Cancelled) => ErrorCode::Cancelled,
         EngineError::Batch(BatchError::Invalid(_) | BatchError::Build(_)) => {
             ErrorCode::InvalidArgument
@@ -1883,6 +1910,36 @@ mod tests {
         assert_eq!(
             open_error_code(&Error::Load(LoadError::Security), false),
             ErrorCode::Unsupported
+        );
+    }
+
+    /// 内置模板放不上组件（比如找不到字体）：和用户自己放组件失败时一样，原因照样给用户看；定义有问题是内部错误。
+    #[test]
+    fn builtin_template_errors_map_like_the_same_edit_errors() {
+        let problem = || ComponentProblem {
+            key: "content",
+            message: "找不到能显示这些字的字体".to_owned(),
+        };
+        let direct = map_engine_error(EngineError::Edit(EditError::Component(problem())));
+        let through_template = map_engine_error(EngineError::Builtin(BuiltinError::Edit(
+            EditError::Component(problem()),
+        )));
+        assert_eq!(through_template.code, ErrorCode::CompInvalid.code());
+        assert_eq!(through_template.code, direct.code);
+        assert_eq!(through_template.message, direct.message);
+
+        let broken = BuiltinError::Definition {
+            id: "carton-mark".to_owned(),
+            reason: "第 1 页第 2 项：线只能是横线或竖线".to_owned(),
+        };
+        let mapped = map_engine_error(EngineError::Builtin(broken));
+        assert_eq!(mapped.code, ErrorCode::Internal.code());
+        let Some(JsonValue::Object(data)) = &mapped.data else {
+            panic!("内部错误带着 detail：{mapped:?}");
+        };
+        assert!(
+            matches!(data.get("detail"), Some(JsonValue::String(text)) if text.contains("carton-mark")),
+            "{data:?}"
         );
     }
 }

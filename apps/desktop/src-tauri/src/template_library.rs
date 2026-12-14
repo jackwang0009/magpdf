@@ -6,13 +6,21 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use magpdf_ipc::messages::{ErrorCode, RpcError, TemplatePreview};
+use std::future::Future;
+
+use magpdf_ipc::messages::{BuiltinTemplate, ErrorCode, RpcError, TemplatePreview};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::OnceCell;
 
 const PDF: &str = "template.pdf";
 const ENTRY: &str = "entry.json";
 const MAX_ENTRY_BYTES: u64 = 256 * 1024;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// 内置模板在模板列表里的编号前缀：`builtin:` 加内置模板自己的编号（`assets/templates/labels/` 下的文件名）。
+/// 用户模板的编号只有十六进制数字和连字符（[`valid_id`]），不会和它撞。
+pub(crate) const BUILTIN_PREFIX: &str = "builtin:";
 
 #[derive(Clone)]
 pub(crate) struct TemplateLibrary {
@@ -20,14 +28,78 @@ pub(crate) struct TemplateLibrary {
     drafts: PathBuf,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TemplateEntry {
     id: String,
     name: String,
     category: String,
+    /// 内置模板（随程序带的，由引擎现做，不在模板库里）。从 `entry.json` 读出来的一律是用户模板，文件里写了
+    /// 也不算。
+    #[serde(default, skip_deserializing)]
+    builtin: bool,
     #[serde(flatten)]
     preview: TemplatePreview,
+}
+
+impl TemplateEntry {
+    /// 引擎列出的内置模板：编号前加 [`BUILTIN_PREFIX`]。
+    fn from_builtin(template: BuiltinTemplate) -> Self {
+        Self {
+            id: format!("{BUILTIN_PREFIX}{}", template.id),
+            name: template.name,
+            category: template.category,
+            builtin: true,
+            preview: template.preview,
+        }
+    }
+}
+
+/// 内置模板自己的编号（不带前缀）：小写字母、数字和连字符，不能是空的。
+pub(crate) fn valid_builtin_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == b'-')
+}
+
+/// 把引擎 `template.builtins` 的答复变成模板列表里的项，顺序照引擎给的。
+fn builtin_entries(answer: Value) -> Result<Vec<TemplateEntry>, RpcError> {
+    let templates: Vec<BuiltinTemplate> = serde_json::from_value(answer)
+        .map_err(|_| RpcError::new(ErrorCode::Internal, "内置模板列表看不懂"))?;
+    Ok(templates
+        .into_iter()
+        .filter(|template| valid_builtin_id(&template.id))
+        .map(TemplateEntry::from_builtin)
+        .collect())
+}
+
+/// 内置模板的列表。内容是编进引擎里的，引擎重启也不会变，所以向引擎问到一次之后就记下来；问不到（引擎没起来、
+/// 正在重启）或者答复看不懂时，这一次没有内置模板，也不报错，下次再问。
+#[derive(Default)]
+pub(crate) struct BuiltinCache {
+    known: OnceCell<Vec<TemplateEntry>>,
+}
+
+impl BuiltinCache {
+    /// 记着的列表；还没有就调 `ask` 向引擎问，问到了记下来。
+    pub(crate) async fn entries<F>(&self, ask: impl FnOnce() -> F) -> Vec<TemplateEntry>
+    where
+        F: Future<Output = Result<Value, RpcError>>,
+    {
+        let known = self
+            .known
+            .get_or_try_init(|| async { builtin_entries(ask().await?) })
+            .await;
+        match known {
+            Ok(entries) => entries.clone(),
+            Err(error) => {
+                tracing::warn!("读取内置模板失败：{}", error.message);
+                Vec::new()
+            }
+        }
+    }
 }
 
 impl TemplateLibrary {
@@ -90,6 +162,9 @@ impl TemplateLibrary {
     }
 
     pub(crate) fn template_path(&self, id: &str) -> Result<PathBuf, RpcError> {
+        if id.starts_with(BUILTIN_PREFIX) {
+            return Err(invalid("内置模板由引擎新建，没有模板文件"));
+        }
         if !valid_id(id) {
             return Err(invalid("模板编号不合法"));
         }
@@ -184,6 +259,7 @@ impl PendingTemplate {
             id: self.id.clone(),
             name: self.name.clone(),
             category: self.category.clone(),
+            builtin: false,
             preview,
         };
         let bytes = serde_json::to_vec(&entry).map_err(|_| invalid("模板目录信息写入失败"))?;
@@ -269,4 +345,191 @@ pub(crate) fn library_io(error: io::Error) -> RpcError {
         _ => "无法读写本机模板库或草稿文件",
     };
     RpcError::new(ErrorCode::WriteFailed, message.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// 引擎 `template.builtins` 答复里的一项（页面尺寸用 f32 里存得精确的数，转成 JSON 之后和这里写的一样）。
+    fn builtin_json(id: &str, name: &str, pages: u32) -> Value {
+        json!({
+            "id": id, "name": name, "category": "标签",
+            "pageCount": pages, "pageWidth": 283.5, "pageHeight": 283.5,
+            "thumbnail": "iVBORw0KGgo=",
+        })
+    }
+
+    fn answer() -> Value {
+        json!([
+            builtin_json("carton-mark", "箱唛（主唛、侧唛）", 2),
+            builtin_json("warehouse-receipt", "进仓标签", 1),
+        ])
+    }
+
+    #[test]
+    fn user_template_ids_never_look_like_builtin_ones() {
+        // 用户模板的编号是三段十六进制数字，没有冒号，也不是 `builtin:` 开头
+        let root = std::env::temp_dir().join(format!("magpdf-tpl-id-test-{}", std::process::id()));
+        let (_, id, _) = reserve_directory(&root, "").expect("能建目录");
+        assert!(valid_id(&id), "{id}");
+        assert!(!id.starts_with(BUILTIN_PREFIX));
+        let _ = fs::remove_dir_all(&root);
+        for builtin in [
+            "builtin:carton-mark",
+            "builtin:warehouse-receipt",
+            "builtin:air-cargo",
+            "builtin:sorting",
+            "builtin:",
+        ] {
+            assert!(!valid_id(builtin), "{builtin}");
+        }
+    }
+
+    #[test]
+    fn builtin_entries_keep_the_engines_order_and_get_a_prefix() {
+        let entries = builtin_entries(answer()).unwrap();
+        let ids: Vec<&str> = entries.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, ["builtin:carton-mark", "builtin:warehouse-receipt"]);
+        assert!(entries.iter().all(|entry| entry.builtin));
+        assert_eq!(entries[0].name, "箱唛（主唛、侧唛）");
+        assert_eq!(entries[0].category, "标签");
+        assert_eq!(entries[0].preview.page_count, 2);
+    }
+
+    #[test]
+    fn the_webview_gets_builtin_true_and_camel_case_for_every_entry() {
+        let builtin = builtin_entries(answer()).unwrap();
+        let shown = serde_json::to_value(&builtin[0]).unwrap();
+        assert_eq!(
+            shown,
+            json!({
+                "id": "builtin:carton-mark", "name": "箱唛（主唛、侧唛）", "category": "标签",
+                "builtin": true,
+                "pageCount": 2, "pageWidth": 283.5, "pageHeight": 283.5,
+                "thumbnail": "iVBORw0KGgo=",
+            })
+        );
+        let user = TemplateEntry {
+            id: "1a-2b-3c".to_owned(),
+            name: "我的模板".to_owned(),
+            category: "未分类".to_owned(),
+            builtin: false,
+            preview: TemplatePreview {
+                page_count: 1,
+                page_width: 100.0,
+                page_height: 150.0,
+                thumbnail: None,
+            },
+        };
+        assert_eq!(serde_json::to_value(&user).unwrap()["builtin"], false);
+    }
+
+    #[test]
+    fn an_entry_file_cannot_claim_to_be_builtin() {
+        let file = json!({
+            "id": "1a-2b-3c", "name": "冒充的", "category": "标签", "builtin": true,
+            "pageCount": 1, "pageWidth": 100.0, "pageHeight": 150.0, "thumbnail": null,
+        });
+        let entry: TemplateEntry = serde_json::from_value(file).unwrap();
+        assert!(!entry.builtin);
+        // 老的 entry.json 里没有这个字段
+        let old = json!({
+            "id": "1a-2b-3c", "name": "旧的", "category": "标签",
+            "pageCount": 1, "pageWidth": 100.0, "pageHeight": 150.0, "thumbnail": null,
+        });
+        assert!(
+            !serde_json::from_value::<TemplateEntry>(old)
+                .unwrap()
+                .builtin
+        );
+    }
+
+    #[test]
+    fn engine_answers_with_odd_ids_or_the_wrong_shape_do_not_reach_the_list() {
+        let odd = json!([
+            builtin_json("carton-mark", "好的", 1),
+            builtin_json("../etc", "路径", 1),
+            builtin_json("", "空的", 1),
+            builtin_json("Upper", "大写", 1),
+        ]);
+        let entries = builtin_entries(odd).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "builtin:carton-mark");
+        let error = builtin_entries(json!({ "not": "a list" })).expect_err("不是数组");
+        assert_eq!(error.code, ErrorCode::Internal.code());
+        assert!(builtin_entries(json!([{ "id": "x" }])).is_err());
+        assert!(builtin_entries(json!([])).unwrap().is_empty());
+    }
+
+    #[test]
+    fn builtin_ids_are_plain_lowercase_words() {
+        for good in ["carton-mark", "sorting", "air-cargo", "a1"] {
+            assert!(valid_builtin_id(good), "{good}");
+        }
+        for bad in [
+            "",
+            "Carton",
+            "carton mark",
+            "a/b",
+            "..",
+            "a:b",
+            "名字",
+            &"a".repeat(65),
+        ] {
+            assert!(!valid_builtin_id(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_builtin_id_has_no_template_file() {
+        let root =
+            std::env::temp_dir().join(format!("magpdf-tpl-path-test-{}", std::process::id()));
+        let library = TemplateLibrary::new(&root, &root);
+        let error = library
+            .template_path("builtin:carton-mark")
+            .expect_err("内置模板没有文件");
+        assert_eq!(error.code, ErrorCode::InvalidArgument.code());
+        assert!(error.message.contains("内置"), "{}", error.message);
+        // 别的写法一样不行
+        assert!(library.template_path("carton-mark").is_err());
+        assert!(library.template_path("").is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn the_engine_is_asked_once_and_the_answer_is_remembered() {
+        let cache = BuiltinCache::default();
+        let asked = std::sync::atomic::AtomicU32::new(0);
+        for _ in 0..3 {
+            let entries = cache
+                .entries(|| async {
+                    asked.fetch_add(1, Ordering::Relaxed);
+                    Ok(answer())
+                })
+                .await;
+            assert_eq!(entries.len(), 2);
+        }
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn when_the_engine_cannot_answer_there_are_no_builtins_and_it_is_asked_again() {
+        let cache = BuiltinCache::default();
+        let down = cache
+            .entries(|| async { Err(ErrorCode::EngineRestarted.error()) })
+            .await;
+        assert!(down.is_empty(), "引擎答不上来时只有用户的模板");
+        let garbled = cache.entries(|| async { Ok(json!("???")) }).await;
+        assert!(garbled.is_empty());
+        // 下次再问，问到了就记下来
+        let up = cache.entries(|| async { Ok(answer()) }).await;
+        assert_eq!(up.len(), 2);
+        let remembered = cache
+            .entries(|| async { Err(ErrorCode::EngineRestarted.error()) })
+            .await;
+        assert_eq!(remembered.len(), 2, "记下来之后引擎怎么样都不用再问");
+    }
 }

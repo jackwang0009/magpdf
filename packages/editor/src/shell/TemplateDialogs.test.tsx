@@ -34,11 +34,57 @@ afterEach(() => {
   container = null;
 });
 
-const ENTRIES: readonly TemplateEntry[] = [
+/** 四个内置模板，顺序和主进程给的一样（《货代业务规则》第 2 节） */
+const BUILTIN_ENTRIES: readonly TemplateEntry[] = [
+  {
+    id: 'builtin:carton-mark',
+    name: '箱唛（主唛、侧唛）',
+    category: '标签',
+    builtin: true,
+    pageCount: 2,
+    pageWidth: mmToPt(100),
+    pageHeight: mmToPt(100),
+    thumbnail: null,
+  },
+  {
+    id: 'builtin:warehouse-receipt',
+    name: '进仓标签',
+    category: '标签',
+    builtin: true,
+    pageCount: 1,
+    pageWidth: mmToPt(100),
+    pageHeight: mmToPt(100),
+    thumbnail: null,
+  },
+  {
+    id: 'builtin:air-cargo',
+    name: '空运货物标签',
+    category: '标签',
+    builtin: true,
+    pageCount: 1,
+    pageWidth: mmToPt(100),
+    pageHeight: mmToPt(150),
+    thumbnail: null,
+  },
+  {
+    id: 'builtin:sorting',
+    name: '分拣标签',
+    category: '标签',
+    builtin: true,
+    pageCount: 1,
+    pageWidth: mmToPt(100),
+    pageHeight: mmToPt(150),
+    thumbnail: null,
+  },
+];
+
+/** 用户自己存的两份：有一份和内置的分类一样都是“标签” */
+const MY_ENTRIES: readonly TemplateEntry[] = [
   {
     id: 'box',
     name: '箱唛',
     category: '标签',
+    builtin: false,
     pageCount: 1,
     pageWidth: mmToPt(100),
     pageHeight: mmToPt(100),
@@ -48,12 +94,20 @@ const ENTRIES: readonly TemplateEntry[] = [
     id: 'bl',
     name: '提单',
     category: '货代',
+    builtin: false,
     pageCount: 2,
     pageWidth: mmToPt(210),
     pageHeight: mmToPt(297),
     thumbnail: null,
   },
 ];
+
+/** 主进程给的样子：内置模板排在用户的前面 */
+const ENTRIES: readonly TemplateEntry[] = [...BUILTIN_ENTRIES, ...MY_ENTRIES];
+
+/** 从内置模板新建成功后状态栏上的那一句（箱唛） */
+const CARTON_MARK_STATUS =
+  '已从模板“箱唛（主唛、侧唛）”新建。改好内容后，用 文件 > 批量生成… 按件数生成。';
 
 interface Options {
   readonly entries?: readonly TemplateEntry[];
@@ -67,6 +121,8 @@ interface Options {
 
 function setup({ entries = ENTRIES, refuse, listFails, hold = false }: Options = {}) {
   const creates: NewDocumentSource[] = [];
+  /** 对话框要状态栏说的话 */
+  const statuses: string[] = [];
   let release: () => void = () => undefined;
   let closed = 0;
   const templates: TemplateHost = {
@@ -86,7 +142,17 @@ function setup({ entries = ENTRIES, refuse, listFails, hold = false }: Options =
   container = document.createElement('div');
   document.body.append(container);
   root = createRoot(container);
-  act(() => root!.render(<NewPdfDialog templates={templates} onClose={() => closed++} />));
+  act(() =>
+    root!.render(
+      <NewPdfDialog
+        templates={templates}
+        setStatusMessage={(text) => {
+          statuses.push(text);
+        }}
+        onClose={() => closed++}
+      />,
+    ),
+  );
   const view = container;
   const dialog = () => view.querySelector('dialog')!;
   const radio = (name: string) => {
@@ -121,11 +187,15 @@ function setup({ entries = ENTRIES, refuse, listFails, hold = false }: Options =
     button,
     card,
     cards: () => view.querySelectorAll('.mg-template-card').length,
+    /** 现在列着的卡片，从上到下（按模板名字） */
+    cardNames: () =>
+      [...view.querySelectorAll<HTMLButtonElement>('.mg-template-card')].map((b) => b.title),
     create: () => button(t.templates.create),
     text: () => view.textContent ?? '',
     alert: () => view.querySelector('[role="alert"]')?.textContent ?? null,
     problems: () => [...view.querySelectorAll('.mg-paper-problem')].map((p) => p.textContent),
     creates,
+    statuses,
     release: () => release(),
     closed: () => closed,
   };
@@ -156,17 +226,22 @@ async function settle() {
 }
 
 describe('新建 PDF 对话框：空白文档', () => {
-  it('左边是“空白文档”“我的模板”两个单选项，一开始选的是空白文档', async () => {
+  it('左边从上到下是“空白文档”“内置模板”“我的模板”三个单选项，一开始选的是空白文档', async () => {
     const { view, radio } = setup();
     await settle();
     const group = view.querySelector('[role="radiogroup"][aria-label="新建方式"]');
     expect(group).not.toBeNull();
     const names = [...group!.querySelectorAll('label')].map((l) => l.textContent);
-    expect(names).toEqual(['空白文档', '我的模板']);
+    expect(names).toEqual(['空白文档', '内置模板', '我的模板']);
     expect(radio('空白文档').checked).toBe(true);
+    expect(radio('内置模板').checked).toBe(false);
     expect(radio('我的模板').checked).toBe(false);
     // 单选的组：键盘上下走靠的是同一个 name
-    expect(radio('空白文档').name).toBe(radio('我的模板').name);
+    expect(radio('空白文档').name).toBe(radio('内置模板').name);
+    expect(radio('内置模板').name).toBe(radio('我的模板').name);
+    // 默认的空白文档：右边是纸张设置，不是模板卡片
+    expect(view.querySelector('.mg-paper')).not.toBeNull();
+    expect(view.querySelectorAll('.mg-template-card')).toHaveLength(0);
   });
 
   it('默认是 A4、纵向、一页：宽高不能改，示意图下写“210 × 297 mm · 1 页”；直接新建就是一页 A4', async () => {
@@ -409,6 +484,7 @@ describe('新建 PDF 对话框：空白文档', () => {
     expect(button(t.templates.cancel).disabled).toBe(true);
     expect(field('页数').disabled).toBe(true);
     expect(radio('A4（210×297 mm）').disabled).toBe(true);
+    expect(radio('内置模板').disabled).toBe(true);
     expect(radio('我的模板').disabled).toBe(true);
     expect(closed()).toBe(0);
     release();
@@ -447,6 +523,38 @@ describe('新建 PDF 对话框：我的模板', () => {
     expect(text()).toContain('提单');
     expect(text()).not.toContain('空白 A4');
     expect(create().disabled).toBe(true);
+  });
+
+  it('“我的模板”只列不是内置的：内置的四张不在里面，和内置模板同名分类的也一样', async () => {
+    const { radio, cardNames, text } = setup();
+    await settle();
+    click(radio('我的模板'));
+    expect(cardNames()).toEqual(['箱唛', '提单']);
+    for (const builtin of BUILTIN_ENTRIES) expect(text()).not.toContain(builtin.name);
+    // 用户自己的卡片除了尺寸页数还有分类这一行
+    expect(text()).toContain('标签');
+    expect(text()).toContain('货代');
+  });
+
+  it('只有内置模板、用户一份也没存过：“我的模板”照样写“还没有模板…”，不能新建', async () => {
+    const { radio, text, cards, create } = setup({ entries: BUILTIN_ENTRIES });
+    await settle();
+    click(radio('我的模板'));
+    expect(text()).toContain('还没有模板。可以用 文件 > 存储为模板… 把当前文档存进来。');
+    expect(cards()).toBe(0);
+    expect(create().disabled).toBe(true);
+  });
+
+  it('宿主给的老数据没有 builtin：按用户自己的模板算，列在“我的模板”里，不在“内置模板”里', async () => {
+    // 类型上 builtin 一定有；这里模拟主进程还没带这个字段的老数据，界面按“不是内置”处理
+    const { builtin: _builtin, ...rest } = MY_ENTRIES[1]!;
+    const legacy = { ...rest, id: 'legacy', name: '旧模板' } as unknown as TemplateEntry;
+    const { radio, cardNames } = setup({ entries: [...BUILTIN_ENTRIES, legacy] });
+    await settle();
+    click(radio('我的模板'));
+    expect(cardNames()).toEqual(['旧模板']);
+    click(radio('内置模板'));
+    expect(cardNames()).toEqual(BUILTIN_ENTRIES.map((entry) => entry.name));
   });
 
   it('选中一张卡片再点“新建”：从这份模板新建', async () => {
@@ -536,20 +644,264 @@ describe('新建 PDF 对话框：我的模板', () => {
     expect(cards()).toBe(2);
   });
 
-  it('在两组之间来回切：空白文档填的东西留着，选中的模板也留着', async () => {
+  it('搜索只搜“我的模板”：内置模板的名字、分类（也是“标签”）都搜不出来', async () => {
+    const { view, radio, cardNames, text } = setup();
+    await settle();
+    click(radio('我的模板'));
+    const search = view.querySelector<HTMLInputElement>('input[type="search"]')!;
+    // “标签”既是内置四张的分类，也是用户那份“箱唛”的分类：只搜到用户的
+    type(search, '标签');
+    expect(cardNames()).toEqual(['箱唛']);
+    type(search, '进仓');
+    expect(cardNames()).toEqual([]);
+    expect(text()).toContain(t.templates.noMatches);
+    type(search, '空运');
+    expect(cardNames()).toEqual([]);
+    type(search, '');
+    expect(cardNames()).toEqual(['箱唛', '提单']);
+    // 搜的字留在“我的模板”里，内置模板那一组照样是四张
+    type(search, '提单');
+    click(radio('内置模板'));
+    expect(cardNames()).toEqual(BUILTIN_ENTRIES.map((entry) => entry.name));
+  });
+
+  it('在三组之间来回切：空白文档填的东西留着，两组模板各自选中的那张也留着', async () => {
     const { radio, field, card, create, creates } = setup();
     await settle();
     click(radio('60×40 mm'));
     type(field('页数'), '4');
     click(radio('我的模板'));
     click(card('箱唛'));
+    click(radio('内置模板'));
+    click(card('空运货物标签'));
     click(radio('空白文档'));
     expect(radio('60×40 mm').checked).toBe(true);
     expect(field('页数').value).toBe('4');
     click(radio('我的模板'));
     expect(card('箱唛').getAttribute('aria-pressed')).toBe('true');
+    click(radio('内置模板'));
+    expect(card('空运货物标签').getAttribute('aria-pressed')).toBe('true');
+    expect(card('箱唛（主唛、侧唛）').getAttribute('aria-pressed')).toBe('false');
+    click(create());
+    await settle();
+    expect(creates).toEqual([{ kind: 'template', id: 'builtin:air-cargo' }]);
+  });
+});
+
+describe('新建 PDF 对话框：内置模板', () => {
+  it('选“内置模板”：右边是四张内置模板的卡片，顺序固定；没有搜索框和纸张设置，上面有一行说明', async () => {
+    const { view, radio, cardNames, text } = setup();
+    await settle();
+    click(radio('内置模板'));
+    expect(radio('内置模板').checked).toBe(true);
+    expect(cardNames()).toEqual(['箱唛（主唛、侧唛）', '进仓标签', '空运货物标签', '分拣标签']);
+    expect(view.querySelector('input[type="search"]')).toBeNull();
+    expect(view.querySelector('.mg-paper')).toBeNull();
+    expect(text()).toContain(
+      '模板里的字段都是组件，新建后在属性面板里改内容；要出一批，用 文件 > 批量生成…。',
+    );
+    // 只列内置的：用户自己的“箱唛”“提单”不在这里
+    expect(text()).not.toContain('提单');
+    expect(text()).not.toContain(t.templates.loading);
+    expect(text()).not.toContain(t.templates.builtinUnavailable);
+  });
+
+  it('卡片上是名字、页面尺寸和页数，不再写分类；我的模板的卡片才有分类这一行', async () => {
+    const { radio, card } = setup();
+    await settle();
+    click(radio('内置模板'));
+    expect(card('箱唛（主唛、侧唛）').textContent).toBe('箱唛（主唛、侧唛）100 × 100 mm · 2 页');
+    expect(card('进仓标签').textContent).toBe('进仓标签100 × 100 mm · 1 页');
+    expect(card('空运货物标签').textContent).toBe('空运货物标签100 × 150 mm · 1 页');
+    expect(card('分拣标签').textContent).toBe('分拣标签100 × 150 mm · 1 页');
+    click(radio('我的模板'));
+    expect(card('提单').textContent).toBe('提单210 × 297 mm · 2 页货代');
+  });
+
+  it('有缩略图时卡片上画缩略图（第一页），没有就画空白页', async () => {
+    const withThumbnail = BUILTIN_ENTRIES.map((entry, index) =>
+      index === 0 ? { ...entry, thumbnail: 'AAAA' } : entry,
+    );
+    const { view, radio, card } = setup({ entries: withThumbnail });
+    await settle();
+    click(radio('内置模板'));
+    expect(card('箱唛（主唛、侧唛）').querySelector('img')?.getAttribute('src')).toBe(
+      'data:image/png;base64,AAAA',
+    );
+    expect(card('进仓标签').querySelector('img')).toBeNull();
+    expect(view.querySelectorAll('.mg-template-blank')).toHaveLength(3);
+  });
+
+  it('进这一组时先选中第一张，“新建”能点：直接点它，编号原样传回去，对话框关掉', async () => {
+    const { radio, card, create, creates, closed } = setup();
+    await settle();
+    click(radio('内置模板'));
+    expect(card('箱唛（主唛、侧唛）').getAttribute('aria-pressed')).toBe('true');
+    expect(card('进仓标签').getAttribute('aria-pressed')).toBe('false');
+    expect(create().disabled).toBe(false);
+    click(create());
+    await settle();
+    expect(creates).toEqual([{ kind: 'template', id: 'builtin:carton-mark' }]);
+    expect(closed()).toBe(1);
+  });
+
+  it('提交表单（单选项上按 Enter）就是从选中的那张新建；第一张是默认的', async () => {
+    const { view, radio, creates } = setup();
+    await settle();
+    click(radio('内置模板'));
+    act(() => view.querySelector('form')!.requestSubmit());
+    await settle();
+    expect(creates).toEqual([{ kind: 'template', id: 'builtin:carton-mark' }]);
+  });
+
+  it('点另一张卡片选中它，再点“新建”：新建的是点中的那张', async () => {
+    const { radio, card, create, creates } = setup();
+    await settle();
+    click(radio('内置模板'));
+    click(card('空运货物标签'));
+    expect(card('空运货物标签').getAttribute('aria-pressed')).toBe('true');
+    expect(card('箱唛（主唛、侧唛）').getAttribute('aria-pressed')).toBe('false');
+    click(create());
+    await settle();
+    expect(creates).toEqual([{ kind: 'template', id: 'builtin:air-cargo' }]);
+  });
+
+  it('双击卡片直接新建', async () => {
+    const { radio, card, creates } = setup();
+    await settle();
+    click(radio('内置模板'));
+    act(() => {
+      card('分拣标签').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    });
+    await settle();
+    expect(creates).toEqual([{ kind: 'template', id: 'builtin:sorting' }]);
+  });
+
+  it('卡片上按 Enter 就是新建这一张', async () => {
+    const { radio, card, creates } = setup();
+    await settle();
+    click(radio('内置模板'));
+    press(card('进仓标签'), 'Enter');
+    await settle();
+    expect(creates).toEqual([{ kind: 'template', id: 'builtin:warehouse-receipt' }]);
+  });
+
+  it('列表还没读到：写“正在读取模板…”，没有卡片，“新建”不能点；读到之后第一张自动选中', async () => {
+    const { radio, text, cards, create, card } = setup();
+    click(radio('内置模板'));
+    expect(text()).toContain('正在读取模板…');
+    expect(text()).not.toContain(t.templates.builtinUnavailable);
+    expect(cards()).toBe(0);
+    expect(create().disabled).toBe(true);
+    await settle();
+    expect(text()).not.toContain('正在读取模板…');
+    expect(cards()).toBe(4);
+    expect(card('箱唛（主唛、侧唛）').getAttribute('aria-pressed')).toBe('true');
+    expect(create().disabled).toBe(false);
+  });
+
+  it('读到了但一个内置模板也没有（引擎没起来）：写“内置模板暂时读不到，请稍后再试。”，不能新建', async () => {
+    // 用户自己的模板读得到、内置的一个也没有
+    const { radio, text, cards, create } = setup({ entries: MY_ENTRIES });
+    await settle();
+    click(radio('内置模板'));
+    expect(text()).toContain('内置模板暂时读不到，请稍后再试。');
+    expect(text()).not.toContain('还没有模板');
+    expect(cards()).toBe(0);
+    expect(create().disabled).toBe(true);
+    // 空白文档、我的模板不受影响
+    click(radio('我的模板'));
+    expect(text()).not.toContain('内置模板暂时读不到');
+    expect(cards()).toBe(2);
+    click(radio('空白文档'));
+    expect(create().disabled).toBe(false);
+  });
+
+  it('整个模板库都读不出来：对话框里写原因，内置模板那一组写“暂时读不到”', async () => {
+    const { radio, alert, text, create } = setup({ listFails: '没有权限访问本机模板库' });
+    await settle();
+    expect(alert()).toBe('没有权限访问本机模板库');
+    click(radio('内置模板'));
+    expect(text()).toContain('内置模板暂时读不到，请稍后再试。');
+    expect(create().disabled).toBe(true);
+  });
+
+  it('新建失败：原因写在对话框里，对话框不关，状态栏什么也不说；可以再试', async () => {
+    const { radio, create, alert, closed, creates, statuses } = setup({
+      refuse: '内置模板暂时不能用',
+    });
+    await settle();
+    click(radio('内置模板'));
+    click(create());
+    await settle();
+    expect(alert()).toBe('内置模板暂时不能用');
+    expect(closed()).toBe(0);
+    expect(statuses).toEqual([]);
+    expect(create().disabled).toBe(false);
+    click(create());
+    await settle();
+    expect(creates).toHaveLength(2);
+  });
+});
+
+describe('新建 PDF 对话框：新建之后状态栏的提示', () => {
+  it('从内置模板新建成功：状态栏说“已从模板……新建。改好内容后，用 文件 > 批量生成… 按件数生成。”', async () => {
+    const { radio, create, statuses, closed } = setup();
+    await settle();
+    click(radio('内置模板'));
+    click(create());
+    await settle();
+    expect(statuses).toEqual([CARTON_MARK_STATUS]);
+    expect(closed()).toBe(1);
+  });
+
+  it('提示里写的是新建的那一张的名字，双击、卡片上按 Enter 也说', async () => {
+    const { radio, card, statuses } = setup();
+    await settle();
+    click(radio('内置模板'));
+    act(() => {
+      card('分拣标签').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    });
+    await settle();
+    press(card('进仓标签'), 'Enter');
+    await settle();
+    expect(statuses).toEqual([
+      '已从模板“分拣标签”新建。改好内容后，用 文件 > 批量生成… 按件数生成。',
+      '已从模板“进仓标签”新建。改好内容后，用 文件 > 批量生成… 按件数生成。',
+    ]);
+  });
+
+  it('新建做完才说：新建还没返回时状态栏没有话，做完了才有', async () => {
+    const { radio, create, statuses, release } = setup({ hold: true });
+    await settle();
+    click(radio('内置模板'));
+    click(create());
+    await settle();
+    expect(statuses).toEqual([]);
+    release();
+    await settle();
+    expect(statuses).toEqual([CARTON_MARK_STATUS]);
+  });
+
+  it('从“我的模板”新建不说这句（用户那份“箱唛”的分类也是“标签”，照样不说）', async () => {
+    const { radio, card, create, creates, statuses, closed } = setup();
+    await settle();
+    click(radio('我的模板'));
+    click(card('箱唛'));
     click(create());
     await settle();
     expect(creates).toEqual([{ kind: 'template', id: 'box' }]);
+    expect(statuses).toEqual([]);
+    expect(closed()).toBe(1);
+  });
+
+  it('从空白文档新建不说这句', async () => {
+    const { create, creates, statuses, closed } = setup();
+    await settle();
+    click(create());
+    await settle();
+    expect(creates).toMatchObject([{ kind: 'blank', pages: 1 }]);
+    expect(statuses).toEqual([]);
+    expect(closed()).toBe(1);
   });
 });

@@ -22,7 +22,7 @@ import type {
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { rectToRectMatrix, translationMatrix } from '../document/pageSpace';
 import { format, t } from '../i18n';
-import type { BarcodeIssueReport, HostNotice } from '../shell/editorHost';
+import type { BarcodeIssueReport, HostNotice, NewDocumentSource } from '../shell/editorHost';
 import { createEditorStore } from '../store/editorStore';
 import { EngineSession } from './engineSession';
 import type { EngineSessionOptions } from './engineSession';
@@ -2391,5 +2391,86 @@ describe('EngineSession：打印前条码检查', () => {
     await flush();
     await check.answer(0, resultOf(unreadable()));
     expect(reports).toEqual([]);
+  });
+});
+
+describe('EngineSession：模板库', () => {
+  /** 老版本的主进程给的一项：没有 `builtin` */
+  const legacy = {
+    id: 'bl',
+    name: '提单',
+    category: '货代',
+    pageCount: 2,
+    pageWidth: 595.28,
+    pageHeight: 841.89,
+    thumbnail: null,
+  };
+  const carton = {
+    id: 'builtin:carton-mark',
+    name: '箱唛（主唛、侧唛）',
+    category: '标签',
+    builtin: true,
+    pageCount: 2,
+    pageWidth: 283.46,
+    pageHeight: 283.46,
+    thumbnail: 'AAAA',
+  };
+  const unused = () => Promise.reject(new Error('这个用例用不到'));
+
+  it('list 的结果每一项都带 builtin：主进程给了就照用，老数据没有这个字段就是 false，顺序不变', async () => {
+    const { session } = setup({
+      listTemplates: () =>
+        Promise.resolve([carton, { ...legacy, builtin: false }, { ...legacy, id: 'old' }]),
+      createDocument: unused,
+      storeTemplate: unused,
+    });
+    const entries = await session.templates!.list();
+    expect(entries.map((entry) => [entry.id, entry.builtin])).toEqual([
+      ['builtin:carton-mark', true],
+      ['bl', false],
+      ['old', false],
+    ]);
+    // 别的字段原样交给界面
+    expect(entries[0]).toEqual(carton);
+    expect(entries[2]).toEqual({ ...legacy, id: 'old', builtin: false });
+  });
+
+  it('主进程给的 builtin 不是真的布尔（null 之类）：按 false 算，不会把用户的模板当成内置的', async () => {
+    const odd = { ...legacy, builtin: null } as unknown as typeof legacy;
+    const { session } = setup({
+      listTemplates: () => Promise.resolve([odd]),
+      createDocument: unused,
+      storeTemplate: unused,
+    });
+    expect((await session.templates!.list()).map((entry) => entry.builtin)).toEqual([false]);
+  });
+
+  it('存储为模板返回的那一项也带 builtin（老数据按 false）', async () => {
+    const { session } = await attached({
+      listTemplates: () => Promise.resolve([]),
+      createDocument: unused,
+      storeTemplate: () => Promise.resolve(legacy),
+    });
+    expect(await session.templates!.store('engine-1', '提单', '货代')).toEqual({
+      ...legacy,
+      builtin: false,
+    });
+  });
+
+  it('从内置模板新建：编号原样交给主进程，新建出来的文档接进来打开', async () => {
+    const sources: NewDocumentSource[] = [];
+    const context = setup({
+      listTemplates: () => Promise.resolve([carton]),
+      createDocument: (source) => {
+        sources.push(source);
+        return Promise.resolve(context.engine.open('未命名-1.pdf', [plainPage(30), plainPage(31)]));
+      },
+      storeTemplate: unused,
+    });
+    await context.session.templates!.create({ kind: 'template', id: 'builtin:carton-mark' });
+    await flush();
+    expect(sources).toEqual([{ kind: 'template', id: 'builtin:carton-mark' }]);
+    expect(context.store.getState().documentOrder).toEqual(['engine-1']);
+    expect(context.snapshot().pages).toHaveLength(2);
   });
 });

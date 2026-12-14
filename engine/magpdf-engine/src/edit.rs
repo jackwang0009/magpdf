@@ -970,6 +970,34 @@ impl<'lib> Session<'lib> {
         })
     }
 
+    /// 画一条黑色的直线（内置模板的分栏线和边框），插在页面最上面：一条只描边的路径，不是组件。
+    /// 两端 `from`、`to` 在 PDF 用户空间，`width` 是线宽（pt），线头是平的。
+    pub(crate) fn place_rule(
+        &mut self,
+        page: usize,
+        from: (f32, f32),
+        to: (f32, f32),
+        width: f32,
+    ) -> Result<(ObjectId, Change)> {
+        self.place_object(page, "画线".to_owned(), Vec::new(), |_| {
+            let line = DetachedObject::adopt(
+                PageObject::new_path(from.0, from.1).ok_or(pdfium_sys::Error::PageObject)?,
+            );
+            let path = line.as_object();
+            path.line_to(to.0, to.1)?;
+            path.set_path_stroke(
+                width,
+                Rgba {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 255,
+                },
+            )?;
+            Ok::<_, pdfium_sys::Error>(line)
+        })
+    }
+
     /// 置入图片，左上角放在页面显示坐标 `at`，单位 pt。
     pub fn place_image(
         &mut self,

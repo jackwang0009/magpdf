@@ -3,6 +3,9 @@
 //! 界面到主进程有四条路：
 //! - 命令 `engine_request`：文档类请求原样转给引擎，不解析业务字段。`session.*`、`bench.*`、`tile.fetch`
 //!   是主进程自己用的，`doc.open` 带着路径，都不让界面直接调。
+//! - 命令 `template_list`、`store_template`、`create_document`：模板库和新建文档。内置模板（《货代业务规则》第 2 节）
+//!   是编进引擎的定义，列表向引擎问（`template.builtins`），新建请引擎做到草稿路径（`doc.createBuiltin`），这两个
+//!   方法只有主进程能调。
 //! - 命令 `open_document_dialog`：主进程弹“打开”对话框，用户选了文件就交给引擎打开。界面拿不到任意路径。
 //! - 命令 `choose_save_path`、`save_to_chosen_path`：主进程弹“另存为”对话框，记下用户选的地方；界面做完存盘前
 //!   要做的（保存时写入识别文字层）再让引擎存到那里。路径一直在主进程手里。界面经 `engine_request` 发的
@@ -42,11 +45,11 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use magpdf_ipc::host::{EngineLaunch, HostError, HostEvent, Supervisor};
 use magpdf_ipc::messages::{
-    DocCreateBlankParams, DocExportTemplateParams, DocInfo, DocSaveResult, DocSaved, EngineFailed,
-    EngineRestored, ErrorCode, MAX_BLANK_PAGES, PageExtractResult, PrintCheck, PrintCheckParams,
-    PrintPreview, PrintPreviewParams, PrintStartParams, PrinterCapabilities,
-    PrinterCapabilitiesParams, PrinterInfo, PrinterPropertiesParams, RpcError, SplitGridParams,
-    TemplatePreview, event, method,
+    DocCreateBlankParams, DocCreateBuiltinParams, DocExportTemplateParams, DocInfo, DocSaveResult,
+    DocSaved, EngineFailed, EngineRestored, ErrorCode, MAX_BLANK_PAGES, PageExtractResult,
+    PrintCheck, PrintCheckParams, PrintPreview, PrintPreviewParams, PrintStartParams,
+    PrinterCapabilities, PrinterCapabilitiesParams, PrinterInfo, PrinterPropertiesParams, RpcError,
+    SplitGridParams, TemplatePreview, event, method,
 };
 use magpdf_ipc::shm::ShmError;
 use serde::Deserialize;
@@ -64,7 +67,9 @@ use crate::printing::{self, PrintSpool};
 use crate::settings::{Settings, SettingsError, SettingsFile, SettingsPatch};
 use crate::shared_tiles::{self, FillError, SharedTile, SharedTiles};
 use crate::stamp_library::{self, StampLibrary};
-use crate::template_library::{self, TemplateEntry, TemplateLibrary};
+use crate::template_library::{
+    self, BUILTIN_PREFIX, BuiltinCache, TemplateEntry, TemplateLibrary, valid_builtin_id,
+};
 
 /// 界面收引擎事件用的 Tauri 事件名。Tauri 的事件名里不能有点号，所以协议里的事件名放在载荷的 `method` 里。
 pub(crate) const ENGINE_EVENT: &str = "engine-event";
@@ -88,6 +93,8 @@ pub(crate) struct Shell {
     /// 恢复文件，正常退出时删掉。
     recovery: PathBuf,
     pub(crate) templates: TemplateLibrary,
+    /// 内置模板的列表，向引擎问到之后记在这里。
+    builtin_templates: BuiltinCache,
     /// 取瓦片走 WebView2 共享缓冲区（[`crate::shared_tiles`]）；没打开这条路时为空。
     shared_tiles: Option<Arc<SharedTiles>>,
     /// 上次没有正常退出时留下的恢复文件（[`crate::leftover`]）。用户答复之后清空。
@@ -186,6 +193,8 @@ fn forwardable(name: &str) -> bool {
         || name == method::DOC_OPEN
         || name == method::DOC_CREATE_BLANK
         || name == method::DOC_EXPORT_TEMPLATE
+        || name == method::DOC_CREATE_BUILTIN
+        || name == method::TEMPLATE_BUILTINS
         || name == method::PAGE_EXTRACT
         || name == method::BATCH_PREPARE
         || name == method::PRINT_PREVIEW
@@ -260,12 +269,24 @@ async fn open_document_dialog(
     }
 }
 
+/// 模板列表：内置的在前（`builtin:` 加内置模板的编号，固定的先后），后面是用户存的模板。内置模板的列表向引擎
+/// 问一次就记下来；引擎这时答不上来，就只有用户的模板，不报错，下次再问。
 #[tauri::command]
 async fn template_list(shell: State<'_, Shell>) -> Result<Vec<TemplateEntry>, RpcError> {
     let templates = shell.templates.clone();
-    tauri::async_runtime::spawn_blocking(move || templates.list())
+    let user = tauri::async_runtime::spawn_blocking(move || templates.list())
         .await
-        .map_err(|_| ErrorCode::Internal.error_with("读取模板库失败"))?
+        .map_err(|_| ErrorCode::Internal.error_with("读取模板库失败"))??;
+    let mut all = shell
+        .builtin_templates
+        .entries(|| {
+            shell
+                .supervisor
+                .request(method::TEMPLATE_BUILTINS, json!({}))
+        })
+        .await;
+    all.extend(user);
+    Ok(all)
 }
 
 #[tauri::command]
@@ -379,7 +400,8 @@ async fn print_start(
 }
 
 /// 新建文档：`template_id` 有值时从模板新建（这时 `blank` 必须是空）；否则按 `blank` 建空白文档，`blank` 也没有
-/// 时是一页 A4。都是在草稿目录里生成一份“未命名-n.pdf”，打开之后返回文档信息。
+/// 时是一页 A4。都是在草稿目录里生成一份“未命名-n.pdf”，打开之后返回文档信息。`template_id` 以 `builtin:` 开头
+/// 的是内置模板，请引擎现做到草稿路径；别的是用户存的模板，复制模板文件。
 #[tauri::command]
 async fn create_document(
     shell: State<'_, Shell>,
@@ -389,6 +411,20 @@ async fn create_document(
     let source = check_new_document(template_id.as_deref(), blank)?;
     let draft = shell.templates.prepare_draft()?;
     match source {
+        NewDocument::Builtin(id) => {
+            let request = DocCreateBuiltinParams {
+                path: draft.path.to_string_lossy().into_owned(),
+                id: id.to_owned(),
+            };
+            shell
+                .supervisor
+                .request(
+                    method::DOC_CREATE_BUILTIN,
+                    serde_json::to_value(request)
+                        .map_err(|_| ErrorCode::Internal.error_with("无法新建文档"))?,
+                )
+                .await?;
+        }
         NewDocument::Template(id) => {
             let source = shell.templates.template_path(id)?;
             let target = draft.path.clone();
@@ -448,6 +484,8 @@ struct BlankPage {
 enum NewDocument<'a> {
     /// 从模板库里这个编号的模板新建。
     Template(&'a str),
+    /// 内置模板（不带 `builtin:` 前缀的编号），请引擎现做。
+    Builtin(&'a str),
     /// 空白文档：宽、高（pt）、页数。
     Blank { width: f32, height: f32, pages: u32 },
 }
@@ -475,7 +513,13 @@ fn check_new_document(
                 "新建文档只能从模板或者空白文档中选一样",
             ));
         }
-        (Some(id), None) => return Ok(NewDocument::Template(id)),
+        (Some(id), None) => {
+            return match id.strip_prefix(BUILTIN_PREFIX) {
+                Some(builtin) if valid_builtin_id(builtin) => Ok(NewDocument::Builtin(builtin)),
+                Some(_) => Err(invalid_new_document("内置模板的编号不合法")),
+                None => Ok(NewDocument::Template(id)),
+            };
+        }
         (None, None) => {
             return Ok(NewDocument::Blank {
                 width: A4_WIDTH_PT,
@@ -1107,6 +1151,7 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
         origins: page_origins(&context),
         recovery,
         templates: TemplateLibrary::new(&dirs.roaming, &dirs.local),
+        builtin_templates: BuiltinCache::default(),
         shared_tiles: shared_tiles::enabled().then(|| Arc::new(SharedTiles::default())),
         leftover: Mutex::new(leftover),
         exit_confirmed: AtomicBool::new(false),
@@ -1222,6 +1267,8 @@ mod tests {
             "doc.open",
             "doc.createBlank",
             "doc.exportTemplate",
+            "doc.createBuiltin",
+            "template.builtins",
             "batch.prepare",
             "print.preview",
             "print.check",
@@ -1257,6 +1304,50 @@ mod tests {
             !forwardable("page.extract"),
             "提取总带着路径，走主进程的对话框"
         );
+    }
+
+    #[test]
+    fn a_builtin_template_is_made_by_the_engine_and_a_user_template_is_copied() {
+        for id in ["carton-mark", "warehouse-receipt", "air-cargo", "sorting"] {
+            assert_eq!(
+                check_new_document(Some(&format!("builtin:{id}")), None).unwrap(),
+                NewDocument::Builtin(id)
+            );
+        }
+        assert_eq!(
+            check_new_document(Some("1a2b-3c-4d"), None).unwrap(),
+            NewDocument::Template("1a2b-3c-4d")
+        );
+    }
+
+    #[test]
+    fn builtin_template_ids_from_the_webview_are_checked() {
+        for bad in [
+            "builtin:",
+            "builtin:Carton",
+            "builtin:../x",
+            "builtin:a b",
+            "builtin:builtin:x",
+        ] {
+            let error = check_new_document(Some(bad), None).expect_err(bad);
+            assert_eq!(error.code, ErrorCode::InvalidArgument.code(), "{bad}");
+            assert!(error.message.contains("内置模板"), "{}", error.message);
+        }
+        // 前缀写成别的样子的，按用户模板编号处理，到模板库那里不合法
+        assert_eq!(
+            check_new_document(Some("Builtin:carton-mark"), None).unwrap(),
+            NewDocument::Template("Builtin:carton-mark")
+        );
+    }
+
+    #[test]
+    fn a_builtin_template_and_a_blank_page_are_not_created_together() {
+        let both = check_new_document(
+            Some("builtin:carton-mark"),
+            Some(blank(mm(100.0), mm(100.0), 1)),
+        )
+        .expect_err("模板和空白文档不能同时给");
+        assert_eq!(both.code, ErrorCode::InvalidArgument.code());
     }
 
     fn blank(width: f64, height: f64, pages: u32) -> BlankPage {

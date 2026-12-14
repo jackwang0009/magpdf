@@ -12,6 +12,8 @@ export const METHOD = {
   DOC_OPEN: 'doc.open',
   DOC_CREATE_BLANK: 'doc.createBlank',
   DOC_EXPORT_TEMPLATE: 'doc.exportTemplate',
+  DOC_CREATE_BUILTIN: 'doc.createBuiltin',
+  TEMPLATE_BUILTINS: 'template.builtins',
   DOC_CLOSE: 'doc.close',
   DOC_SAVE: 'doc.save',
   DOC_SNAPSHOT: 'doc.snapshot',

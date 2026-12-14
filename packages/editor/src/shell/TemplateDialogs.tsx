@@ -48,24 +48,85 @@ function TemplateDialog({
 }
 
 /**
- * 新建对话框左边的分组（《交互设计》6.1）：新建的文档从哪里来。`pane` 是右边显示什么：纸张设置，或者一列模板。
- * “最近使用”“内置模板”还没有；加一组就是在这里加一项、在 `i18n` 的 `templates.groups` 里加名字。
+ * 新建对话框左边的分组（《交互设计》6.1），从上到下就是这里的顺序：新建的文档从哪里来。`pane` 是右边显示什么：
+ * 纸张设置，或者一列模板（“内置模板”列软件自带的，“我的模板”列用户存的）。“最近使用”还没有；加一组就是在这里加一项、
+ * 在 `i18n` 的 `templates.groups` 里加名字。
  */
 const NEW_GROUPS = [
   { id: 'blank', pane: 'paper' },
+  { id: 'builtin', pane: 'templates' },
   { id: 'mine', pane: 'templates' },
 ] as const;
 type NewGroup = (typeof NEW_GROUPS)[number];
 
+/** 模板卡片：缩略图、名字、页面尺寸和页数，用户自己的模板再多一行分类。单击选中，双击或者按 Enter 新建。 */
+function TemplateCard({
+  item,
+  selected,
+  busy,
+  showCategory,
+  onSelect,
+  onCreate,
+}: {
+  readonly item: TemplateEntry;
+  readonly selected: boolean;
+  readonly busy: boolean;
+  /** 内置模板的分类都是“标签”，卡片上不再写 */
+  readonly showCategory: boolean;
+  readonly onSelect: () => void;
+  readonly onCreate: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      className="mg-template-card"
+      aria-pressed={selected}
+      disabled={busy}
+      title={item.name}
+      onClick={onSelect}
+      onDoubleClick={onCreate}
+      onKeyDown={(event) => {
+        // 卡片上按 Enter：就是它，直接新建（不然 Enter 只是“点”了这张卡片）
+        if (event.key !== 'Enter') return;
+        event.preventDefault();
+        onSelect();
+        onCreate();
+      }}
+    >
+      <span className="mg-template-preview">
+        {item.thumbnail ? (
+          <img src={`data:image/png;base64,${item.thumbnail}`} alt="" draggable={false} />
+        ) : (
+          <span className="mg-template-blank" />
+        )}
+      </span>
+      <span className="mg-template-card-name">{item.name}</span>
+      <span className="mg-template-card-details">
+        {Math.round(ptToMm(item.pageWidth))} × {Math.round(ptToMm(item.pageHeight))} mm ·{' '}
+        {format(t.templates.pageCount, { n: item.pageCount })}
+      </span>
+      {showCategory ? (
+        <span className="mg-template-card-details" title={item.category}>
+          {item.category}
+        </span>
+      ) : null}
+    </button>
+  );
+}
+
 /**
  * 新建 PDF（Ctrl+N，《交互设计》6.1）：左边是分组，右边是这一组的内容。“空白文档”选纸张尺寸（预设或自定义）、方向、
- * 页数；“我的模板”搜索、选一份模板。Enter 新建，Esc 关闭，“新建”在这一组还没选好（纸张填错了、没选模板）时不能点。
+ * 页数；“内置模板”选软件自带的标签模板；“我的模板”搜索、选一份自己存的模板。Enter 新建，Esc 关闭，“新建”在这一组
+ * 还没选好（纸张填错了、没选模板）时不能点。从内置模板新建成功后，在状态栏说接下来怎么做（`setStatusMessage`）。
  */
 export function NewPdfDialog({
   templates,
+  setStatusMessage,
   onClose,
 }: {
   readonly templates: TemplateHost;
+  /** 在状态栏上说一句话（不带警告的颜色） */
+  readonly setStatusMessage: (text: string) => void;
   readonly onClose: () => void;
 }) {
   const ids = useId();
@@ -75,22 +136,30 @@ export function NewPdfDialog({
   /** 模板库没读出来：这时不能说“还没有模板” */
   const [loadFailed, setLoadFailed] = useState(false);
   const [query, setQuery] = useState('');
-  const [selected, setSelected] = useState<string | null>(null);
+  /** 各个模板分组里自己点中的那张（模板编号），点过才有；两组各记各的，来回切也留着 */
+  const [picks, setPicks] = useState<Readonly<Record<string, string | null>>>({});
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
+  const isBuiltin = group.id === 'builtin';
+  const builtinEntries = entries?.filter((entry) => entry.builtin) ?? [];
+  const myEntries = entries?.filter((entry) => !entry.builtin) ?? [];
   const search = query.trim().toLowerCase();
-  const visible =
-    entries?.filter(
-      (entry) =>
-        entry.name.toLowerCase().includes(search) || entry.category.toLowerCase().includes(search),
-    ) ?? [];
+  // 搜索只搜“我的模板”；内置模板一共就几张，不用搜
+  const matching = myEntries.filter(
+    (entry) =>
+      entry.name.toLowerCase().includes(search) || entry.category.toLowerCase().includes(search),
+  );
+  const visible = isBuiltin ? builtinEntries : matching;
+  const picked = picks[group.id] ?? null;
+  // 选中的模板：点中的那张；内置模板进来时还没点过就是第一张，这样直接按 Enter 就能新建
+  let selected: string | null = null;
+  if (picked !== null && visible.some((entry) => entry.id === picked)) selected = picked;
+  else if (isBuiltin) selected = visible[0]?.id ?? null;
   const check = checkBlank(fields);
   // 这一组现在能新建什么：纸张要填对，模板要选中一份
   let source: NewDocumentSource | null = null;
   if (group.pane === 'paper') source = blankSource(check);
-  else if (selected !== null && visible.some((entry) => entry.id === selected)) {
-    source = { kind: 'template', id: selected };
-  }
+  else if (selected !== null) source = { kind: 'template', id: selected };
 
   useEffect(() => {
     let alive = true;
@@ -111,12 +180,22 @@ export function NewPdfDialog({
     };
   }, [templates]);
 
+  function select(id: string) {
+    setPicks((before) => ({ ...before, [group.id]: id }));
+  }
+
   async function create(chosen: NewDocumentSource) {
     if (busy) return;
     setBusy(true);
     setProblem(null);
     try {
       await templates.create(chosen);
+      // 内置模板新建出来的是一份等着改字段的标签：状态栏说接下来怎么做。我的模板、空白文档不说
+      const made =
+        chosen.kind === 'template' ? entries?.find((entry) => entry.id === chosen.id) : undefined;
+      if (made?.builtin) {
+        setStatusMessage(format(t.templates.createdFromBuiltin, { name: made.name }));
+      }
       onClose();
     } catch (error) {
       setProblem(describeError(error));
@@ -170,70 +249,48 @@ export function NewPdfDialog({
               />
             ) : (
               <>
-                <div className="mg-template-search">
-                  <input
-                    type="search"
-                    aria-label={t.templates.search}
-                    placeholder={t.templates.search}
-                    disabled={busy}
-                    value={query}
-                    onChange={(event) => {
-                      setQuery(event.currentTarget.value);
-                      setSelected(null);
-                    }}
-                  />
-                </div>
+                {isBuiltin ? (
+                  <p className="mg-dialog-meta">{t.templates.builtinNote}</p>
+                ) : (
+                  <div className="mg-template-search">
+                    <input
+                      type="search"
+                      aria-label={t.templates.search}
+                      placeholder={t.templates.search}
+                      disabled={busy}
+                      value={query}
+                      onChange={(event) => {
+                        setQuery(event.currentTarget.value);
+                        setPicks((before) => ({ ...before, [group.id]: null }));
+                      }}
+                    />
+                  </div>
+                )}
                 <div className="mg-template-choices" aria-busy={entries === null || busy}>
                   <ul className="mg-template-grid">
                     {visible.map((item) => (
                       <li key={item.id}>
-                        <button
-                          type="button"
-                          className="mg-template-card"
-                          aria-pressed={selected === item.id}
-                          disabled={busy}
-                          title={item.name}
-                          onClick={() => setSelected(item.id)}
-                          onDoubleClick={() => void create({ kind: 'template', id: item.id })}
-                          onKeyDown={(event) => {
-                            // 卡片上按 Enter：就是它，直接新建（不然 Enter 只是“点”了这张卡片）
-                            if (event.key !== 'Enter') return;
-                            event.preventDefault();
-                            setSelected(item.id);
-                            void create({ kind: 'template', id: item.id });
-                          }}
-                        >
-                          <span className="mg-template-preview">
-                            {item.thumbnail ? (
-                              <img
-                                src={`data:image/png;base64,${item.thumbnail}`}
-                                alt=""
-                                draggable={false}
-                              />
-                            ) : (
-                              <span className="mg-template-blank" />
-                            )}
-                          </span>
-                          <span className="mg-template-card-name">{item.name}</span>
-                          <span className="mg-template-card-details">
-                            {Math.round(ptToMm(item.pageWidth))} ×{' '}
-                            {Math.round(ptToMm(item.pageHeight))} mm ·{' '}
-                            {format(t.templates.pageCount, { n: item.pageCount })}
-                          </span>
-                          <span className="mg-template-card-details" title={item.category}>
-                            {item.category}
-                          </span>
-                        </button>
+                        <TemplateCard
+                          item={item}
+                          selected={selected === item.id}
+                          busy={busy}
+                          showCategory={!isBuiltin}
+                          onSelect={() => select(item.id)}
+                          onCreate={() => void create({ kind: 'template', id: item.id })}
+                        />
                       </li>
                     ))}
                   </ul>
                   {entries === null ? (
                     <p className="mg-dialog-meta">{t.templates.loading}</p>
                   ) : null}
-                  {entries !== null && entries.length === 0 && !loadFailed ? (
+                  {isBuiltin && entries !== null && builtinEntries.length === 0 ? (
+                    <p className="mg-dialog-meta">{t.templates.builtinUnavailable}</p>
+                  ) : null}
+                  {!isBuiltin && entries !== null && myEntries.length === 0 && !loadFailed ? (
                     <p className="mg-dialog-meta">{t.templates.noTemplates}</p>
                   ) : null}
-                  {search && visible.length === 0 && entries !== null && entries.length > 0 ? (
+                  {!isBuiltin && search && matching.length === 0 && myEntries.length > 0 ? (
                     <p className="mg-dialog-meta">{t.templates.noMatches}</p>
                   ) : null}
                 </div>

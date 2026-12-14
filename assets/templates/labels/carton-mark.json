@@ -1,0 +1,57 @@
+{
+  "id": "carton-mark",
+  "name": "箱唛（主唛、侧唛）",
+  "category": "标签",
+  "page": [100, 100],
+  "pages": [
+    {
+      "items": [
+        { "type": "rule", "from": [3.55, 3.8], "to": [96.45, 3.8], "width": 0.5 },
+        { "type": "rule", "from": [3.55, 96.2], "to": [96.45, 96.2], "width": 0.5 },
+        { "type": "rule", "from": [3.8, 3.8], "to": [3.8, 96.2], "width": 0.5 },
+        { "type": "rule", "from": [96.2, 3.8], "to": [96.2, 96.2], "width": 0.5 },
+        { "type": "rule", "from": [3.8, 30.3], "to": [96.2, 30.3], "width": 0.3 },
+        { "type": "rule", "from": [3.8, 47.2], "to": [96.2, 47.2], "width": 0.3 },
+        { "type": "rule", "from": [3.8, 64.1], "to": [96.2, 64.1], "width": 0.3 },
+        { "type": "rule", "from": [3.8, 81.0], "to": [96.2, 81.0], "width": 0.3 },
+        { "type": "text", "at": [8.0, 7.79], "params": { "content": "SHIPPING MARK", "size": 7 } },
+        { "type": "text", "at": [8.0, 11.07], "params": { "content": "ACME", "size": 60 } },
+        { "type": "text", "at": [8.0, 33.56], "params": { "content": "DESTINATION", "size": 7 } },
+        { "type": "text", "at": [8.0, 36.83], "params": { "content": "LOS ANGELES", "size": 28 } },
+        { "type": "text", "at": [8.0, 50.46], "params": { "content": "P.O. NO.", "size": 7 } },
+        { "type": "text", "at": [8.0, 53.73], "params": { "content": "PO-2026-0815", "size": 28 } },
+        {
+          "type": "serial",
+          "at": [8.0, 68.49],
+          "params": { "content": "C/NO. {n}/{N}", "size": 32, "extra": { "total": 10 } }
+        },
+        { "type": "text", "at": [8.0, 86.06], "params": { "content": "MADE IN CHINA", "size": 20 } }
+      ]
+    },
+    {
+      "items": [
+        { "type": "rule", "from": [3.55, 3.8], "to": [96.45, 3.8], "width": 0.5 },
+        { "type": "rule", "from": [3.55, 96.2], "to": [96.45, 96.2], "width": 0.5 },
+        { "type": "rule", "from": [3.8, 3.8], "to": [3.8, 96.2], "width": 0.5 },
+        { "type": "rule", "from": [96.2, 3.8], "to": [96.2, 96.2], "width": 0.5 },
+        { "type": "rule", "from": [3.8, 21.8], "to": [96.2, 21.8], "width": 0.3 },
+        { "type": "rule", "from": [3.8, 39.8], "to": [96.2, 39.8], "width": 0.3 },
+        { "type": "rule", "from": [3.8, 57.8], "to": [96.2, 57.8], "width": 0.3 },
+        { "type": "rule", "from": [3.8, 75.8], "to": [96.2, 75.8], "width": 0.3 },
+        { "type": "text", "at": [8.0, 7.86], "params": { "content": "ITEM NO.", "size": 7 } },
+        { "type": "text", "at": [8.0, 11.14], "params": { "content": "CT-8802-BLK", "size": 26 } },
+        { "type": "text", "at": [8.0, 25.86], "params": { "content": "QTY", "size": 7 } },
+        { "type": "text", "at": [8.0, 29.14], "params": { "content": "24 PCS", "size": 26 } },
+        { "type": "text", "at": [8.0, 43.86], "params": { "content": "G.W. / N.W.", "size": 7 } },
+        {
+          "type": "text",
+          "at": [8.0, 47.14],
+          "params": { "content": "18.50 / 16.80 KGS", "size": 26 }
+        },
+        { "type": "text", "at": [8.0, 61.86], "params": { "content": "MEAS.", "size": 7 } },
+        { "type": "text", "at": [8.0, 65.14], "params": { "content": "60X40X35 CM", "size": 26 } },
+        { "type": "text", "at": [8.0, 82.95], "params": { "content": "MADE IN CHINA", "size": 24 } }
+      ]
+    }
+  ]
+}

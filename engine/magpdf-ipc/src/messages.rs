@@ -218,6 +218,11 @@ names! {
         DOC_OPEN = "doc.open";
         DOC_CREATE_BLANK = "doc.createBlank";
         DOC_EXPORT_TEMPLATE = "doc.exportTemplate";
+        /// 主进程用：把一个内置模板做成 PDF 写到草稿路径（《货代业务规则》第 2 节），参数见
+        /// [`DocCreateBuiltinParams`]。
+        DOC_CREATE_BUILTIN = "doc.createBuiltin";
+        /// 主进程用：列出内置模板，没有参数，返回 [`BuiltinTemplate`] 的数组，顺序固定。
+        TEMPLATE_BUILTINS = "template.builtins";
         DOC_CLOSE = "doc.close";
         DOC_SAVE = "doc.save";
         DOC_SNAPSHOT = "doc.snapshot";
@@ -441,6 +446,31 @@ pub struct TemplatePreview {
     pub page_width: f32,
     pub page_height: f32,
     pub thumbnail: Option<String>,
+}
+
+// ---- 内置模板（方案 11.7，《货代业务规则》第 2 节）----
+//
+// 内置模板不是预先做好的 PDF，是编进引擎的一份定义（`assets/templates/labels/*.json`），新建的时候由引擎现做：
+// 文本组件里有中文的行要嵌系统字体的子集，现做就和用户自己一个个放组件是同一条路。两个方法都只有主进程能调。
+
+/// 一个内置模板（引擎方法 `template.builtins` 返回它的数组）。`id` 是模板自己的名字（如 `carton-mark`），
+/// 主进程交给界面时前面加 `builtin:`。缩略图是第一页。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuiltinTemplate {
+    pub id: String,
+    pub name: String,
+    pub category: String,
+    #[serde(flatten)]
+    pub preview: TemplatePreview,
+}
+
+/// 引擎方法 `doc.createBuiltin` 的参数：把内置模板 `id` 做成 PDF 写到 `path`（主进程的草稿路径）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocCreateBuiltinParams {
+    pub path: String,
+    pub id: String,
 }
 
 /// `doc.open` 的返回值。

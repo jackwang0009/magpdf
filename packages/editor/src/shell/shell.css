@@ -197,8 +197,13 @@
 .mg-status-pointer {
   font-family: var(--mg-mono-font-family);
 }
+/* 提示长、窗口窄的时候自己截成省略号（完整的在 title 里），不把状态栏挤成两行 */
 .mg-status-message {
   color: var(--mg-success);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 /* 要注意的结果（如拆分之后查出条码有问题）：不用表示成功的绿色 */
 .mg-status-message.is-warning {

@@ -9,8 +9,17 @@ import { formatMs } from '../canvas/frameStats';
 import { useEditorHost } from './editorHost';
 import { useShellCommands } from './shellContext';
 
-/** 状态栏上的结果提示留多久（ms）。 */
+/** 状态栏上的结果提示至少留多久（ms）。 */
 const STATUS_MESSAGE_MS = 4000;
+/** 长的提示按字数多留一会儿：每个字这么久（ms），最多 [`STATUS_MESSAGE_MAX_MS`]。 */
+const STATUS_MESSAGE_MS_PER_CHAR = 150;
+const STATUS_MESSAGE_MAX_MS = 10000;
+
+/** 这句提示留多久：短的 4 秒，长的（比如从模板新建之后那句 40 多个字的）按字数加长，来得及读完。 */
+export function statusMessageMs(text: string): number {
+  const byLength = Array.from(text).length * STATUS_MESSAGE_MS_PER_CHAR;
+  return Math.min(STATUS_MESSAGE_MAX_MS, Math.max(STATUS_MESSAGE_MS, byLength));
+}
 
 /** 状态栏 22px：页码、页面尺寸、光标坐标（mm）、选区数量、帧时间（开发开关）。 */
 export function StatusBar() {
@@ -28,7 +37,7 @@ export function StatusBar() {
   // 结果提示（“已保存”）留几秒就消失
   useEffect(() => {
     if (!statusMessage) return undefined;
-    const timer = setTimeout(() => setStatusMessage(null), STATUS_MESSAGE_MS);
+    const timer = setTimeout(() => setStatusMessage(null), statusMessageMs(statusMessage.text));
     return () => clearTimeout(timer);
   }, [statusMessage, setStatusMessage]);
 
@@ -92,6 +101,7 @@ export function StatusBar() {
         <span
           className={`mg-status-message${statusMessage.tone === 'warning' ? ' is-warning' : ''}`}
           role="status"
+          title={statusMessage.text}
         >
           {statusMessage.text}
         </span>

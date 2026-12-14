@@ -1,0 +1,59 @@
+{
+  "id": "air-cargo",
+  "name": "空运货物标签",
+  "category": "标签",
+  "page": [100, 150],
+  "pages": [
+    {
+      "items": [
+        { "type": "rule", "from": [3.55, 3.8], "to": [96.45, 3.8], "width": 0.5 },
+        { "type": "rule", "from": [3.55, 146.2], "to": [96.45, 146.2], "width": 0.5 },
+        { "type": "rule", "from": [3.8, 3.8], "to": [3.8, 146.2], "width": 0.5 },
+        { "type": "rule", "from": [96.2, 3.8], "to": [96.2, 146.2], "width": 0.5 },
+        { "type": "rule", "from": [3.8, 20.3], "to": [96.2, 20.3], "width": 0.3 },
+        { "type": "rule", "from": [3.8, 58.3], "to": [96.2, 58.3], "width": 0.3 },
+        { "type": "rule", "from": [3.8, 92.3], "to": [96.2, 92.3], "width": 0.3 },
+        { "type": "rule", "from": [3.8, 112.8], "to": [96.2, 112.8], "width": 0.3 },
+        { "type": "rule", "from": [3.8, 127.8], "to": [96.2, 127.8], "width": 0.3 },
+        { "type": "text", "at": [8.0, 7.62], "params": { "content": "AIRLINE", "size": 7 } },
+        {
+          "type": "text",
+          "at": [8.0, 10.9],
+          "params": { "content": "AIR CHINA CARGO", "size": 22 }
+        },
+        { "type": "text", "at": [8.0, 24.12], "params": { "content": "MAWB NO.", "size": 7 } },
+        {
+          "type": "awb",
+          "at": [8.0, 27.4],
+          "params": {
+            "content": "999-1234 5675",
+            "size": 28,
+            "extra": { "label": "", "barcode": "code128", "barHeight": 48.2 }
+          }
+        },
+        { "type": "text", "at": [8.0, 62.23], "params": { "content": "DESTINATION", "size": 7 } },
+        { "type": "text", "at": [8.0, 65.51], "params": { "content": "LAX", "size": 90 } },
+        { "type": "rule", "from": [36.0, 92.3], "to": [36.0, 112.8], "width": 0.3 },
+        { "type": "text", "at": [8.0, 95.83], "params": { "content": "TOTAL PIECES", "size": 7 } },
+        { "type": "text", "at": [8.0, 99.11], "params": { "content": "10", "size": 40 } },
+        { "type": "text", "at": [40.0, 95.83], "params": { "content": "PIECE NO.", "size": 7 } },
+        {
+          "type": "serial",
+          "at": [40.0, 99.11],
+          "params": { "content": "{n}/{N}", "size": 40, "extra": { "total": 10 } }
+        },
+        { "type": "rule", "from": [66.0, 112.8], "to": [66.0, 127.8], "width": 0.3 },
+        { "type": "text", "at": [8.0, 116.38], "params": { "content": "HAWB NO.", "size": 7 } },
+        {
+          "type": "text",
+          "at": [8.0, 119.65],
+          "params": { "content": "SHA2608150001", "size": 18 }
+        },
+        { "type": "text", "at": [70.0, 116.38], "params": { "content": "HAWB PCS", "size": 7 } },
+        { "type": "text", "at": [70.0, 119.65], "params": { "content": "5", "size": 18 } },
+        { "type": "text", "at": [8.0, 131.55], "params": { "content": "ORIGIN", "size": 7 } },
+        { "type": "text", "at": [8.0, 134.83], "params": { "content": "PVG", "size": 30 } }
+      ]
+    }
+  ]
+}

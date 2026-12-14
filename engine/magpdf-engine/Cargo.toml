@@ -17,8 +17,7 @@ image.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 serde.workspace = true
-
-[dev-dependencies]
+# 内置标签模板的定义是 JSON（builtin.rs）
 serde_json.workspace = true
 
 [lints]

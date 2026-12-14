@@ -132,19 +132,30 @@ import { engineIds, objectId, pageOfObject } from './objectIds';
 import { describeError, isEngineRestarted, isRpcError } from './transport';
 import type { EngineEvent, EngineTransport } from './transport';
 
+/**
+ * 主进程（`template_list`、`store_template`）给的模板条目。老版本的数据没有 `builtin`：交给外壳之前由会话补成
+ * false（都是用户自己存的模板），外壳里的 {@link TemplateEntry} 一定有这个字段。
+ */
+export type HostTemplateEntry = Omit<TemplateEntry, 'builtin'> & { readonly builtin?: boolean };
+
+function templateEntry(entry: HostTemplateEntry): TemplateEntry {
+  return { ...entry, builtin: entry.builtin === true };
+}
+
 export interface EngineSessionOptions {
   readonly transport: EngineTransport;
   readonly store: EditorStore;
   readonly stampLibrary?: StampLibrary;
   /** 偏好设置（主进程的 settings.json），原样交给外壳 */
   readonly settings?: SettingsHost;
-  readonly listTemplates?: TemplateHost['list'];
+  /** 模板库里的模板（`template_list`）：内置模板在前，用户的在后 */
+  readonly listTemplates?: () => Promise<readonly HostTemplateEntry[]>;
   readonly createDocument?: (source: NewDocumentSource) => Promise<DocInfo>;
   readonly storeTemplate?: (
     docId: number,
     name: string,
     category: string,
-  ) => Promise<TemplateEntry>;
+  ) => Promise<HostTemplateEntry>;
   /**
    * 请主进程弹“打开”对话框并让引擎打开选中的文件；用户取消时返回 null。
    * 路径由主进程经手，界面不传路径（《接口协议》第 2 节：文件对话框由主进程处理）。
@@ -357,10 +368,12 @@ export class EngineSession implements EditorHost {
     const { listTemplates, createDocument, storeTemplate } = options;
     if (listTemplates && createDocument && storeTemplate) {
       this.templates = {
-        list: listTemplates,
+        list: async () => (await listTemplates()).map(templateEntry),
         create: async (source) => this.adopt(await createDocument(source)),
-        store: (documentId, name, category) =>
-          this.storeAsTemplate(documentId, (docId) => storeTemplate(docId, name, category)),
+        store: async (documentId, name, category) =>
+          templateEntry(
+            await this.storeAsTemplate(documentId, (docId) => storeTemplate(docId, name, category)),
+          ),
       };
     }
     const { insertPagesFromFile, extractPages } = options;
@@ -1342,8 +1355,8 @@ export class EngineSession implements EditorHost {
 
   private storeAsTemplate(
     id: string,
-    save: (docId: number) => Promise<TemplateEntry>,
-  ): Promise<TemplateEntry> {
+    save: (docId: number) => Promise<HostTemplateEntry>,
+  ): Promise<HostTemplateEntry> {
     const document = this.documents.get(id);
     if (!document) return Promise.reject(new Error(t.templates.documentUnavailable));
     const task = document.queue.then(() => {
