@@ -33,7 +33,7 @@ use magpdf_components::template::{self, Vars};
 use magpdf_components::{params, qr};
 use magpdf_text::compose::{ComposeError, new_text_object};
 use magpdf_text::fontmatch::Family;
-use pdfium_sys::{DetachedObject, LoadedFont, Matrix, Page, PageObject, Rgba};
+use pdfium_sys::{DetachedObject, LoadedFont, Matrix, Page, PageObject, Rect, Rgba};
 
 use crate::{
     amount_component, barcode_component, checkbox, date_component, freight_component,
@@ -821,6 +821,44 @@ pub(crate) struct Placement {
     size: f32,
     /// 原来的 Form 的高（标记内容里的 `formHeight`）。
     form_height: Option<f32>,
+    /// Code 128 和 QR 码被转过（置入在转过方向的页面上时摆正，或者自由变换里转了）：重新生成的那一份要绕锚点
+    /// 转得和原来一样。它们的锚点就是包围盒的左上角，不记 Form 的高，上面的 `matrix` 对它们不管用。
+    turn: Option<Matrix>,
+}
+
+/// 把线性变换 `linear`（只取 `a`、`b`、`c`、`d`）绕 `anchor` 这一点做：`anchor` 自己不动。
+/// 用在刚生成、还没变换过的对象上，对象的矩阵左乘它（[`pdfium_sys::PageObject::transform`]）。
+pub(crate) fn turn_about(linear: Matrix, anchor: (f32, f32)) -> Matrix {
+    let (x, y) = anchor;
+    Matrix {
+        e: x - (linear.a * x + linear.c * y),
+        f: y - (linear.b * x + linear.d * y),
+        ..linear
+    }
+}
+
+/// 转过方向的页面（`/Rotate` 不是 0）上新置入的组件，绕锚点 `at`（PDF 用户空间）要转多少才显示得正：
+/// 组件自己的 +x 落在显示的 +x 上，自己的 +y（向上）落在显示的 −y 上（显示坐标的 y 向下）。
+/// 转完之后组件的左上角还在 `at`，显示出来就在 `at` 换到显示坐标的那一点上，往右、往下展开，和没转过的页一样。
+///
+/// `display` 是页面的显示矩阵（[`pdfium_sys::PageGeometry::display_matrix`]），旋转和可见区域的原点都在里面；
+/// 要的转动用它的逆矩阵算，不按角度分支。页面没转过时组件本来就是正的，返回 `None`：一点变换都不做，
+/// 生成的对象和没有这一步时逐位相同。
+pub(crate) fn upright_turn(display: Matrix, at: (f32, f32)) -> Option<Matrix> {
+    let back = display.inverse()?;
+    // 转动的第一列是显示的 +x 在用户空间里的方向，第二列是显示的 −y 的方向。
+    // 加减 0.0 是为了不留负零（写进内容流会多一个负号）。
+    let linear = Matrix {
+        a: back.a + 0.0,
+        b: back.b + 0.0,
+        c: 0.0 - back.c,
+        d: 0.0 - back.d,
+        ..Matrix::IDENTITY
+    };
+    if (linear.a, linear.b, linear.c, linear.d) == (1.0, 0.0, 0.0, 1.0) {
+        return None;
+    }
+    Some(turn_about(linear, at))
 }
 
 impl Placement {
@@ -837,7 +875,7 @@ impl Placement {
         let legacy_text = kind == ComponentKind::Text && form_height.is_none();
         // 包围盒的左上角不一定是放置时的锚点（文字的顶边在字形上）。按现在的参数在原点生成一份，
         // 量出包围盒相对锚点偏了多少，减回去就是锚点；不然每改一次文字都会往下漂。
-        let (left, top) = if !legacy_text
+        let (mut left, mut top) = if !legacy_text
             && (kind.is_form() || matches!(kind, ComponentKind::Qr | ComponentKind::Date))
         {
             (bounds.left, bounds.top)
@@ -849,13 +887,22 @@ impl Placement {
                 .ok_or(pdfium_sys::Error::PageObject)?;
             (bounds.left - offset.left, bounds.top - offset.top)
         };
+        let matrix = object.matrix();
+        let turn = match turned_anchor(page, current, bounds, matrix)? {
+            Some(turned) => {
+                (left, top) = turned.anchor;
+                Some(turned.turn)
+            }
+            None => None,
+        };
         Ok(Self {
             kind,
             left,
             top,
-            matrix: object.matrix(),
+            matrix,
             size: current.size,
             form_height,
+            turn,
         })
     }
 
@@ -867,6 +914,11 @@ impl Placement {
         vars: Option<&Vars>,
     ) -> Result<DetachedObject, BuildError> {
         let replacement = spec.build_with(page, self.left, self.top, vars)?;
+        if spec.kind == self.kind
+            && let Some(turn) = self.turn
+        {
+            replacement.as_object().transform(turn)?;
+        }
         if spec.kind == self.kind
             && let Some(matrix) = self.matrix
         {
@@ -896,6 +948,76 @@ fn form_height(object: &PageObject<'_>) -> Option<f32> {
         .mark_string(MARK, "formHeight")
         .and_then(|height| height.parse::<f32>().ok())
         .filter(|height| height.is_finite() && *height > 0.0)
+}
+
+/// 被转过的 Code 128、QR 码：锚点（PDF 用户空间），和绕锚点重现这个转动的矩阵（[`Placement::turn`]）。
+struct Turned {
+    anchor: (f32, f32),
+    turn: Matrix,
+}
+
+/// Code 128、QR 码被转过时的锚点和转动（[`Turned`]）；没转过时是 `None`。
+///
+/// 这两种组件的锚点就是没转时包围盒的左上角，对象转过之后包围盒的左上角不再是锚点。按现在的参数在原点生成一份
+/// （没转的），把它的四个角按对象现在的线性变换转过去，转过之后的包围盒相对锚点偏了多少就量出来了，对象的包围盒
+/// 减去这个偏移就是锚点。QR 码的矩阵里还带着模块尺寸的缩放，先除掉，改了尺寸的话新的缩放由重新生成的那一份自己带。
+/// 只是平移、矩阵读不出来的，照没转过的办法找锚点。
+fn turned_anchor(
+    page: &Page<'_>,
+    current: &ComponentSpec,
+    bounds: Rect,
+    matrix: Option<Matrix>,
+) -> Result<Option<Turned>, BuildError> {
+    if !matches!(current.kind, ComponentKind::Code128 | ComponentKind::Qr) {
+        return Ok(None);
+    }
+    let Some(matrix) = matrix else {
+        return Ok(None);
+    };
+    let scale = if current.kind == ComponentKind::Qr {
+        current.size
+    } else {
+        1.0
+    };
+    if !scale.is_finite() || scale <= 0.0 {
+        return Ok(None);
+    }
+    let linear = Matrix {
+        a: matrix.a / scale,
+        b: matrix.b / scale,
+        c: matrix.c / scale,
+        d: matrix.d / scale,
+        e: 0.0,
+        f: 0.0,
+    };
+    // 没转过的矩阵是正的缩放（对角线为正，b、c 为 0）；存盘再读回来的矩阵有一点小数位上的误差，不算转
+    const SLACK: f32 = 1e-3;
+    let turned =
+        linear.a <= 0.0 || linear.d <= 0.0 || linear.b.abs() > SLACK || linear.c.abs() > SLACK;
+    if !turned {
+        return Ok(None);
+    }
+    let probe = current.build(page, 0.0, 0.0)?;
+    // 还没插进页面的路径对象没算过包围盒（读出来是全 0），变换一下（单位矩阵）PDFium 才会算
+    probe.as_object().mark_modified()?;
+    let rect = probe
+        .as_object()
+        .bounds()
+        .ok_or(pdfium_sys::Error::PageObject)?;
+    let moved = [
+        (rect.left, rect.bottom),
+        (rect.right, rect.bottom),
+        (rect.right, rect.top),
+        (rect.left, rect.top),
+    ]
+    .map(|(x, y)| linear.apply(x, y));
+    let left = moved.iter().map(|corner| corner.0).fold(f32::MAX, f32::min);
+    let bottom = moved.iter().map(|corner| corner.1).fold(f32::MAX, f32::min);
+    let anchor = (bounds.left - left, bounds.bottom - bottom);
+    Ok(Some(Turned {
+        anchor,
+        turn: turn_about(linear, anchor),
+    }))
 }
 
 pub(crate) fn hex_color(color: &str, alpha: u8) -> Result<Rgba, ComponentProblem> {
@@ -1004,6 +1126,87 @@ pub fn code128_modules(content: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 可见区域是 `[10 20 210 120]`、`/Rotate` 为 `quarter_turns` 个 90° 的页面的显示矩阵。
+    fn display_of(quarter_turns: i32) -> Matrix {
+        let bounds = Rect {
+            left: 10.0,
+            bottom: 20.0,
+            right: 210.0,
+            top: 120.0,
+        };
+        pdfium_sys::PageGeometry {
+            index: 0,
+            width: if quarter_turns % 2 == 0 { 200.0 } else { 100.0 },
+            height: if quarter_turns % 2 == 0 { 100.0 } else { 200.0 },
+            rotation: quarter_turns,
+            bounds: Some(bounds),
+        }
+        .display_matrix()
+        .expect("有可见区域")
+    }
+
+    /// 转过方向的页上新置入的组件：锚点不动，组件自己的 +x 显示成向右，+y 显示成向上（显示坐标 y 向下，
+    /// 所以是 (0, -1)）。没转过的页什么也不做。
+    #[test]
+    fn upright_turn_keeps_the_anchor_and_puts_the_axes_right_way_up() {
+        let at = (60.0, 90.0);
+        for rotation in 0..4 {
+            let display = display_of(rotation);
+            let Some(turn) = upright_turn(display, at) else {
+                assert_eq!(rotation, 0, "只有没转过的页不用转");
+                continue;
+            };
+            assert_ne!(rotation, 0);
+            let shown = |dx: f32, dy: f32| {
+                let (x, y) = turn.apply(at.0 + dx, at.1 + dy);
+                display.apply(x, y)
+            };
+            let (ox, oy) = display.apply(at.0, at.1);
+            assert!(
+                (turn.apply(at.0, at.1).0 - at.0).abs() < 1e-4
+                    && (turn.apply(at.0, at.1).1 - at.1).abs() < 1e-4,
+                "/Rotate {}：锚点动了",
+                rotation * 90
+            );
+            let (rx, ry) = shown(1.0, 0.0);
+            assert!(
+                (rx - ox - 1.0).abs() < 1e-4 && (ry - oy).abs() < 1e-4,
+                "/Rotate {}：+x 显示成 ({}, {})",
+                rotation * 90,
+                rx - ox,
+                ry - oy
+            );
+            let (ux, uy) = shown(0.0, 1.0);
+            assert!(
+                (ux - ox).abs() < 1e-4 && (uy - oy + 1.0).abs() < 1e-4,
+                "/Rotate {}：+y 显示成 ({}, {})",
+                rotation * 90,
+                ux - ox,
+                uy - oy
+            );
+        }
+    }
+
+    /// 90 逆时针转 90°，180 转 180°，270 顺时针转 90°（`upright_turn` 是用矩阵算的，这里单独列出结果）。
+    #[test]
+    fn upright_turn_is_the_quarter_turn_that_undoes_the_page_rotation() {
+        let linear =
+            |rotation| upright_turn(display_of(rotation), (0.0, 0.0)).map(|m| (m.a, m.b, m.c, m.d));
+        assert_eq!(linear(0), None);
+        assert_eq!(linear(1), Some((0.0, 1.0, -1.0, 0.0)));
+        assert_eq!(linear(2), Some((-1.0, 0.0, 0.0, -1.0)));
+        assert_eq!(linear(3), Some((0.0, -1.0, 1.0, 0.0)));
+        // 没有可见区域的页算不出显示矩阵，调用的地方不转
+        let none = pdfium_sys::PageGeometry {
+            index: 0,
+            width: 100.0,
+            height: 200.0,
+            rotation: 1,
+            bounds: None,
+        };
+        assert!(none.display_matrix().is_none());
+    }
 
     #[test]
     fn every_symbol_is_eleven_modules_and_the_stop_is_thirteen() {

@@ -14,6 +14,8 @@
  *     → 在图形上单击也能新建 → 写到一半关文档标签 → 新建文字后 Ctrl+S 存回去
  *   C 重开 B 存好的文件：新建的文字还在，还是文本组件，能双击接着改；改过的原有文字还是改后的
  *   D struct-page-rotate.pdf（/Rotate 90、180、270 的三页）：每页上新建文字，截图，量文字的方向和位置
+ *     → 选择工具双击它：编辑框里的字迹对得上页面上的，改一个字提交，字还是正的、左上角不动
+ *     → 组件面板点 Code 128 再点页面：条码是横的、左上角在点的地方 → 撤销两次、重做两次，对象数对得上
  *   E text-standard14.pdf（只能添加内容的页）：原有的文字改不了并有提示，新建的能建、能改
  *   F 两份文档：新建文字的编辑框开着时，用别的办法离开（切到另一个文档、点图层面板、点菜单、Ctrl+Z、Ctrl+S、
  *     关窗口），写了一半的字会不会丢；关窗口之后重开，交掉的字都在
@@ -26,6 +28,7 @@
  *
  * 环境变量：
  *   MAGPDF_DESKTOP_BIN   被测的可执行文件，默认 target/release/magpdf-desktop.exe；引擎要在同一个目录
+ *   MAGPDF_E2E_ONLY      只跑哪几次（字母，逗号隔开，如 A,D），调试脚本用；平常不设
  *
  * 结果打印成一行 JSON（各步实际看到的文字、数值、用时），截图存到 tests/out/e2e/text-tool-*.png。
  * 测试窗口不抢焦点，不动真实的鼠标键盘。
@@ -61,6 +64,7 @@ const appBin = resolve(
 const shots = join(repo, 'tests/out/e2e');
 mkdirSync(shots, { recursive: true });
 const work = mkdtempSync(join(tmpdir(), 'magpdf-text-tool-e2e-'));
+const only = (process.env.MAGPDF_E2E_ONLY ?? '').split(',').filter(Boolean);
 
 /** 多行编辑框、单行输入框 */
 const BOX = 'textarea.mg-canvas-text-edit.mg-canvas-text-box';
@@ -1443,8 +1447,25 @@ async function sessionC(saved) {
 
 // ---------- D：旋转过的页 ----------
 
-/** 旋转过的页上置入的组件按显示方向摆正了没有：还没有（见会话 D 里的说明），修好以后改成 true。 */
-const ROTATED_PAGES_UPRIGHT = false;
+/** 某一页上某种组件（界面里的快照）：编号、包围盒（页面坐标，pt）、参数。 */
+function componentsOfKind(page, kind, index = 0) {
+  return page.evaluate(
+    ([kind, index]) => {
+      const state = window.__magpdf.store.getState();
+      const doc = state.documents[state.activeDocumentId];
+      return doc.snapshot.pages[index].objects
+        .filter((o) => o.component?.kind === kind)
+        .map((o) => ({ id: o.id, bbox: o.bbox, values: o.component.values }));
+    },
+    [kind, index],
+  );
+}
+
+/** 组件面板里点 `name`（面板上写的名字），再点第 `index` 页上的一点（页面坐标，pt）。返回点的屏幕位置。 */
+async function placeFromPanel(page, name, x, y, index = 0) {
+  await page.locator('.mg-comp-item:not([disabled])', { hasText: name }).first().click();
+  return clickPage(page, x, y, index);
+}
 
 async function sessionD() {
   const pdf = copyCorpus('struct-page-rotate.pdf');
@@ -1453,28 +1474,41 @@ async function sessionD() {
   try {
     await tilesSettled(page, 1);
     await parkMouse(page);
-    await useTool(page, 'text');
+    const zoom = 1.5;
+    /** 字迹在画布上的位置、编辑框里的字迹，差多少算对：和会话 A 的落点一样 */
+    const tolerance = zoom >= 2 ? 3 : 2;
     const rotated = [];
+    const edited = [];
+    const barcodes = [];
+    const undone = [];
     for (const [index, angle] of [
       [0, 90],
       [1, 180],
       [2, 270],
     ]) {
+      /** 这一页上前面几步量到的，后面几步接着用 */
+      const kept = {};
+      /** 取消选中、鼠标挪开，画面上只剩引擎画的东西 */
+      const settle = async () => {
+        await deselect(page);
+        await parkMouse(page);
+        await canvasIdle(page);
+      };
+
       await step(`11 /Rotate ${angle} 的页上新建文字`, page, async () => {
+        await useTool(page, 'text');
         const size = await page.evaluate((index) => {
           const rect = window.__magpdf.controller().pageLayout.pageRect(index);
           return { width: rect.width, height: rect.height };
         }, index);
-        await viewPageAt(page, 1.5, { x: size.width / 2, y: size.height / 2 }, index);
+        await viewPageAt(page, zoom, { x: size.width / 2, y: size.height / 2 }, index);
         await parkMouse(page);
         const base = await page.screenshot({ scale: 'css' });
         const point = { x: size.width * 0.2, y: size.height * 0.35 };
         const click = await pageToScreen(page, point.x, point.y, index);
         const content = `R${angle} Hxg 测试`;
         const made = await newText(page, point.x, point.y, content, index);
-        await deselect(page);
-        await parkMouse(page);
-        await canvasIdle(page);
+        await settle();
         const shot = await page.screenshot({ scale: 'css' });
         const corner0 = await pageToScreen(page, 0, 0, index);
         const corner1 = await pageToScreen(page, size.width, size.height, index);
@@ -1507,32 +1541,257 @@ async function sessionD() {
           engineBboxUserSpace: engineBbox,
         };
         rotated.push(entry);
+        Object.assign(kept, { size, base, region, content, made, ink: found.ink });
         console.log(
           `旋转页 /Rotate ${angle}：字迹 ${inkWidth}×${inkHeight} px（${upright ? '横着，正的' : '竖着，歪的'}），离点击处 左 ${offsets.left}、垂直中线 ${offsets.midY}`,
         );
-        // 旋转过的页上，置入的组件（不只是文字）现在按没旋转的页面方向摆：字是歪的，位置也不在点击处。
-        // 这是置入组件本来就有的问题，另外修；修好之前这里只记数值，不算发现的问题
-        if (ROTATED_PAGES_UPRIGHT) {
-          expectThat(
-            `11 /Rotate ${angle}`,
-            upright,
-            '新建的文字在屏幕上是正的（横排，宽大于高）',
-            entry,
-          );
-          expectThat(
-            `11 /Rotate ${angle}`,
-            Math.abs(offsets.left) <= 6 && Math.abs(offsets.midY) <= 8,
-            '字迹左边、第一行的垂直中线离点击处不超过 6 / 8 px（手册：文字左边贴着点下去的地方，第一行上下居中对着那一点）',
-            entry,
-          );
-        }
+        expectThat(
+          `11 /Rotate ${angle}`,
+          upright,
+          '新建的文字在屏幕上是正的（横排，宽大于高）',
+          entry,
+        );
+        expectThat(
+          `11 /Rotate ${angle}`,
+          Math.abs(offsets.left) <= 6 && Math.abs(offsets.midY) <= 8,
+          '字迹左边、第一行的垂直中线离点击处不超过 6 / 8 px（手册：文字左边贴着点下去的地方，第一行上下居中对着那一点）',
+          entry,
+        );
         await page.screenshot({
           path: join(shots, `text-tool-rotate-${angle}.png`),
           clip: grow(region, 0, 0, 0, 0),
         });
       });
+
+      // 选择工具双击刚建的文字：编辑框里的字迹和页面上的对得上；改一个字提交，字还是正的，左上角不动
+      await step(`11 /Rotate ${angle} 的页上双击改字`, page, async () => {
+        assert.ok(kept.made, '前面没有建出文字');
+        const { base, region, made, ink } = kept;
+        await useTool(page, 'select');
+        const center = await pageToScreen(
+          page,
+          made.bbox.x + made.bbox.width / 2,
+          made.bbox.y + made.bbox.height / 2,
+          index,
+        );
+        await page.mouse.dblclick(center.x, center.y);
+        const box = page.locator(BOX);
+        await box.waitFor({ timeout: 5_000 });
+        // 光标会闪，闪到的那一帧会多出一道竖线；只为量字的位置把它藏起来
+        await box.evaluate((element) => {
+          element.style.caretColor = 'transparent';
+        });
+        const rect = await box.boundingBox();
+        assert.ok(rect, '编辑框有位置');
+        const editor = await analyzeShot(
+          page,
+          await page.screenshot({ scale: 'css' }),
+          grow(rect, -2, -2, -2, -2),
+        );
+        assert.ok(editor.ink, `/Rotate ${angle}：编辑框里量不到字迹`);
+        const boxDiff = {
+          left: ink.left - editor.ink.left,
+          top: ink.top - editor.ink.top,
+          bottom: ink.bottom - editor.ink.bottom,
+        };
+        console.log(
+          `旋转页 /Rotate ${angle} 双击：页面上的字迹 − 编辑框里的 左 ${boxDiff.left}、顶 ${boxDiff.top}、底 ${boxDiff.bottom}`,
+        );
+        expectThat(
+          `11 /Rotate ${angle} 双击`,
+          Math.max(...Object.values(boxDiff).map(Math.abs)) <= tolerance,
+          `编辑框里字迹的左边、顶、底和页面上的相差不超过 ${tolerance} px`,
+          { ...boxDiff, editorInk: editor.ink, pageInk: ink },
+        );
+
+        // 改一个字（H 换成 K，字高一样）：提交，等引擎做好
+        const changed = kept.content.replace('H', 'K');
+        await box.fill(changed);
+        const before = await uiState(page);
+        await page.keyboard.press('Control+Enter');
+        await editSettled(page, before.version + 1, `/Rotate ${angle} 的页上改一个字`);
+        await settle();
+        const after = (await textComponents(page, index)).find((c) => c.id === made.id);
+        assert.ok(after, '改完之后还是那个组件');
+        const found = await analyzeShot(page, await page.screenshot({ scale: 'css' }), region, {
+          base,
+        });
+        assert.ok(found.ink, `/Rotate ${angle}：改字之后页面上量不到字迹`);
+        const inkWidth = found.ink.right - found.ink.left;
+        const inkHeight = found.ink.bottom - found.ink.top;
+        const moved = {
+          bboxX: round1(after.bbox.x - made.bbox.x),
+          bboxY: round1(after.bbox.y - made.bbox.y),
+          inkLeft: found.ink.left - ink.left,
+          inkTop: found.ink.top - ink.top,
+        };
+        const entry = {
+          page: index + 1,
+          angle,
+          content: after.values.content,
+          boxDiff,
+          before: { uiBboxPt: made.bbox, ink },
+          after: {
+            uiBboxPt: after.bbox,
+            ink: { ...found.ink, width: inkWidth, height: inkHeight },
+          },
+          moved,
+        };
+        edited.push(entry);
+        console.log(
+          `旋转页 /Rotate ${angle} 改字之后：字迹 ${inkWidth}×${inkHeight} px，外框左上角挪了 ${moved.bboxX}, ${moved.bboxY} pt，字迹左边挪了 ${moved.inkLeft}、顶 ${moved.inkTop} px`,
+        );
+        expectThat(
+          `11 /Rotate ${angle} 改字`,
+          after.values.content === changed,
+          `内容变成“${changed}”`,
+          after.values.content,
+        );
+        expectThat(
+          `11 /Rotate ${angle} 改字`,
+          inkWidth > inkHeight,
+          '改了一个字之后文字还是正的（宽大于高）',
+          entry,
+        );
+        expectThat(
+          `11 /Rotate ${angle} 改字`,
+          Math.abs(moved.bboxX) <= 0.5 && Math.abs(moved.bboxY) <= 0.5,
+          '改了一个字之后外框的左上角不动（不超过 0.5 pt）',
+          entry,
+        );
+        expectThat(
+          `11 /Rotate ${angle} 改字`,
+          Math.abs(moved.inkLeft) <= tolerance && Math.abs(moved.inkTop) <= tolerance,
+          `改了一个字之后字迹的左边、顶不动（不超过 ${tolerance} px）`,
+          entry,
+        );
+        kept.afterEdit = after;
+      });
+
+      // 组件面板里点 Code 128，再点页面：条码是横的，左上角在点的地方
+      await step(`11 /Rotate ${angle} 的页上放 Code 128`, page, async () => {
+        assert.ok(kept.afterEdit, '前面没有改成字');
+        const { size, region } = kept;
+        await settle();
+        const base = await page.screenshot({ scale: 'css' });
+        const before = await uiState(page);
+        const point = { x: size.width * 0.1, y: size.height * 0.6 };
+        const click = await placeFromPanel(page, 'Code 128', point.x, point.y, index);
+        await editSettled(page, before.version + 1, `/Rotate ${angle} 的页上放 Code 128`);
+        const code = await waitFor(
+          '新放的条码被选中',
+          async () => {
+            const state = await uiState(page);
+            if (state.selection.length !== 1) return null;
+            return (
+              (await componentsOfKind(page, 'code128', index)).find(
+                (c) => c.id === state.selection[0],
+              ) ?? null
+            );
+          },
+          5_000,
+        );
+        await settle();
+        const found = await analyzeShot(page, await page.screenshot({ scale: 'css' }), region, {
+          base,
+        });
+        assert.ok(found.ink, `/Rotate ${angle}：页面上量不到条码`);
+        const inkWidth = found.ink.right - found.ink.left;
+        const inkHeight = found.ink.bottom - found.ink.top;
+        const corner = await pageToScreen(page, code.bbox.x, code.bbox.y, index);
+        const offsets = {
+          left: round1(found.ink.left - click.x),
+          top: round1(found.ink.top - click.y),
+          bboxLeft: round1(corner.x - click.x),
+          bboxTop: round1(corner.y - click.y),
+        };
+        const objects = await engineObjects(page, index);
+        const entry = {
+          page: index + 1,
+          angle,
+          clickPx: { x: round1(click.x), y: round1(click.y) },
+          ink: { ...found.ink, width: inkWidth, height: inkHeight },
+          offsets,
+          uiBboxPt: code.bbox,
+          engineBboxUserSpace: objects.find((o) => o.id === engineIdOf(code.id))?.bbox ?? null,
+        };
+        barcodes.push(entry);
+        Object.assign(kept, { code, codeInk: found.ink, codeClick: click });
+        console.log(
+          `旋转页 /Rotate ${angle} Code 128：${inkWidth}×${inkHeight} px（${inkWidth > inkHeight ? '横着，正的' : '竖着，歪的'}），离点击处 左 ${offsets.left}、顶 ${offsets.top}`,
+        );
+        expectThat(
+          `11 /Rotate ${angle} Code 128`,
+          inkWidth > inkHeight && code.bbox.width > code.bbox.height,
+          '条码是横的（画面上和外框都是宽大于高）',
+          entry,
+        );
+        expectThat(
+          `11 /Rotate ${angle} Code 128`,
+          Math.abs(offsets.left) <= 6 && Math.abs(offsets.top) <= 6,
+          '条码的左上角离点击处不超过 6 px',
+          entry,
+        );
+        await page.screenshot({
+          path: join(shots, `text-tool-rotate-${angle}-barcode.png`),
+          clip: grow(region, 0, 0, 0, 0),
+        });
+      });
+
+      // 撤销两次（条码没了、字改回去），重做两次（都回来）：对象数、内容、位置对得上
+      await step(`11 /Rotate ${angle} 的页上撤销两次、重做两次`, page, async () => {
+        assert.ok(kept.code, '前面没有放出条码');
+        const look = async () => ({
+          version: (await uiState(page)).version,
+          uiObjects: (await uiState(page)).objects[index],
+          engineObjects: (await engineObjects(page, index)).length,
+          texts: (await textComponents(page, index)).map((c) => [c.values.content, c.bbox]),
+          codes: (await componentsOfKind(page, 'code128', index)).map((c) => c.bbox),
+        });
+        const full = await look();
+        for (const n of [1, 2]) {
+          await page.keyboard.press('Control+z');
+          await editSettled(page, full.version + n, `第 ${n} 次撤销`);
+        }
+        const gone = await look();
+        for (const n of [1, 2]) {
+          await page.keyboard.press('Control+Shift+z');
+          await editSettled(page, full.version + 2 + n, `第 ${n} 次重做`);
+        }
+        const back = await look();
+        undone.push({ page: index + 1, angle, full, gone, back });
+        console.log(
+          `旋转页 /Rotate ${angle} 撤销两次、重做两次：对象数（界面、引擎）${full.uiObjects}、${full.engineObjects} → ${gone.uiObjects}、${gone.engineObjects} → ${back.uiObjects}、${back.engineObjects}`,
+        );
+        expectThat(
+          `11 /Rotate ${angle} 撤销`,
+          gone.uiObjects === full.uiObjects - 1 &&
+            gone.engineObjects === full.engineObjects - 1 &&
+            gone.codes.length === 0,
+          '撤销两次：条码没了，对象数少一个',
+          { full, gone },
+        );
+        expectThat(
+          `11 /Rotate ${angle} 撤销`,
+          gone.texts.length === 1 && gone.texts[0][0] === kept.content,
+          '撤销两次：文字改回原来的内容',
+          gone.texts.map((text) => text[0]),
+        );
+        expectThat(
+          `11 /Rotate ${angle} 重做`,
+          back.uiObjects === full.uiObjects &&
+            back.engineObjects === full.engineObjects &&
+            JSON.stringify(back.texts) === JSON.stringify(full.texts) &&
+            JSON.stringify(back.codes) === JSON.stringify(full.codes),
+          '重做两次：对象数、文字的内容和位置、条码的位置都和撤销前一样',
+          { full, back },
+        );
+      });
     }
     observe('11', rotated);
+    observe('11 双击改字', edited);
+    observe('11 Code 128', barcodes);
+    observe('11 撤销重做', undone);
   } finally {
     await stop(run);
   }
@@ -1881,6 +2140,8 @@ async function sessionF() {
 
 /** 一次会话：起不来、连不上这类整体失败也只记一条，不拦着后面的会话。 */
 async function session(name, body) {
+  // MAGPDF_E2E_ONLY=D：只跑名字以 D 开头的那次
+  if (only.length > 0 && !only.includes(name.split(' ')[0])) return;
   const started = Date.now();
   try {
     await body();

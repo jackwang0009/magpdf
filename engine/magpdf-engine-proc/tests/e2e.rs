@@ -6508,3 +6508,187 @@ async fn a_batch_keeps_the_font_of_text_components_over_the_pipe() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 可见区域是 `[0 0 300 200]` 的页转了 `rotate` 度（0、90、180、270）之后，PDF 用户空间里的点显示在哪里
+/// （左上角为原点，x 向右、y 向下，pt）。`PageGeometry::display_matrix` 那张表，这里单独再写一遍。
+fn shown_point(rotate: u32, (x, y): (f64, f64)) -> (f64, f64) {
+    match rotate {
+        0 => (x, 200.0 - y),
+        90 => (y, x),
+        180 => (300.0 - x, y),
+        _ => (200.0 - y, 300.0 - x),
+    }
+}
+
+/// 反过来：显示坐标的点在 PDF 用户空间里是哪一点，就是界面置入组件时 `at` 要给的值。
+fn user_point_of(rotate: u32, (u, v): (f64, f64)) -> [f64; 2] {
+    let (x, y) = match rotate {
+        0 => (u, 200.0 - v),
+        90 => (v, u),
+        180 => (300.0 - u, v),
+        _ => (300.0 - v, 200.0 - u),
+    };
+    [x, y]
+}
+
+/// 用户空间里的包围盒 `[左, 下, 右, 上]` 显示出来是 `[左, 上, 宽, 高]`。
+fn shown_box(rotate: u32, [left, bottom, right, top]: [f64; 4]) -> [f64; 4] {
+    let a = shown_point(rotate, (left, bottom));
+    let b = shown_point(rotate, (right, top));
+    [
+        a.0.min(b.0),
+        a.1.min(b.1),
+        (a.0 - b.0).abs(),
+        (a.1 - b.1).abs(),
+    ]
+}
+
+#[track_caller]
+fn assert_shown_near(shown: [f64; 4], expected: [f64; 4], what: &str) {
+    assert!(
+        shown
+            .iter()
+            .zip(&expected)
+            .all(|(actual, expected)| (actual - expected).abs() <= 0.5),
+        "{what}：显示出来的 [左, 上, 宽, 高] 是 {shown:?}，没转的页上是 {expected:?}"
+    );
+}
+
+/// 转过方向的页（`/Rotate` 90、180、270）上 `comp.place` 的组件：`at` 还是 PDF 用户空间里的点，组件按显示方向摆正，
+/// 左上角显示在这一点上，宽高和没转的页上同样参数的组件一样；改参数之后还是这样；撤销、重做和一般的置入一样。
+#[tokio::test]
+async fn components_placed_on_rotated_pages_stand_upright_over_the_pipe() {
+    let dir = std::env::temp_dir().join(format!("magpdf-rotated-place-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+
+    // 点下去的地方（显示坐标，pt）：一个文本，一个 Code 128（路径，不是 Form）
+    let items = [
+        (
+            "text",
+            json!({ "content": "Hello 123", "size": 14 }),
+            (40.0, 30.0),
+        ),
+        (
+            "code128",
+            json!({ "content": "BOX-0001", "size": 36 }),
+            (40.0, 100.0),
+        ),
+    ];
+    let edits = [
+        json!({ "content": "Hi, a longer text", "size": 18 }),
+        json!({ "content": "BOX-0001-LONGER", "size": 24 }),
+    ];
+
+    // 参照：没转的 300 × 200 的页，同样的组件放在同样的显示位置，改同样的参数
+    let on_flat: Vec<(&str, Value, [f64; 2])> = items
+        .iter()
+        .map(|(kind, params, click)| (*kind, params.clone(), user_point_of(0, *click)))
+        .collect();
+    let flat = blank_with_components(&mut engine, &dir, "flat.pdf", [300.0, 200.0], &on_flat).await;
+    let flat_shown = |objects: &[Value]| -> Vec<[f64; 4]> {
+        components_of(objects)
+            .into_iter()
+            .map(|o| shown_box(0, bbox(o)))
+            .collect()
+    };
+    let objects = objects_of_page(&mut engine, flat, 0).await;
+    let flat_placed = flat_shown(&objects);
+    assert_eq!(flat_placed.len(), 2);
+    let flat_ids: Vec<u64> = components_of(&objects)
+        .iter()
+        .map(|o| o["id"].as_u64().unwrap())
+        .collect();
+    for (index, (id, edit)) in flat_ids.iter().zip(&edits).enumerate() {
+        engine
+            .edit(
+                method::COMP_UPDATE,
+                json!({ "docId": flat, "baseVersion": 2 + index, "compId": id, "params": edit }),
+            )
+            .await;
+    }
+    let flat_edited = flat_shown(&objects_of_page(&mut engine, flat, 0).await);
+
+    let doc_id = engine.open("struct-page-rotate.pdf").await;
+    let mut version = 0u64;
+    for (page, rotate) in [(0u64, 90u32), (1, 180), (2, 270)] {
+        let original = objects_of_page(&mut engine, doc_id, page).await.len();
+        let mut ids = Vec::new();
+        for (kind, params, click) in &items {
+            let placed = engine
+                .call(
+                    method::COMP_PLACE,
+                    json!({
+                        "docId": doc_id, "baseVersion": version, "pageId": page, "type": kind,
+                        "params": params, "at": user_point_of(rotate, *click),
+                    }),
+                )
+                .await;
+            assert_eq!(placed["checks"], json!([]), "{placed}");
+            version = placed["version"].as_u64().unwrap();
+            ids.push(placed["compId"].as_u64().unwrap());
+            engine.event(event::DOC_CHANGED).await;
+        }
+        let check = |objects: &[Value], expected: &[[f64; 4]], step: &str| {
+            for (index, (kind, ..)) in items.iter().enumerate() {
+                assert_shown_near(
+                    shown_box(rotate, bbox(by_id(objects, ids[index]))),
+                    expected[index],
+                    &format!("/Rotate {rotate} 的页，{kind}，{step}"),
+                );
+            }
+        };
+        let objects = objects_of_page(&mut engine, doc_id, page).await;
+        assert_eq!(objects.len(), original + 2);
+        check(&objects, &flat_placed, "置入");
+
+        // 改参数：左上角不动，还是正的
+        for (index, edit) in edits.iter().enumerate() {
+            (version, _) = engine
+                .edit(
+                    method::COMP_UPDATE,
+                    json!({ "docId": doc_id, "baseVersion": version, "compId": ids[index], "params": edit }),
+                )
+                .await;
+        }
+        check(
+            &objects_of_page(&mut engine, doc_id, page).await,
+            &flat_edited,
+            "改参数",
+        );
+
+        // 撤销两次改参数回到刚置入的样子，再撤销两次置入就没有这两个组件了；重做两次置入又回来
+        for _ in 0..2 {
+            (version, _) = engine
+                .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+                .await;
+        }
+        check(
+            &objects_of_page(&mut engine, doc_id, page).await,
+            &flat_placed,
+            "撤销改参数",
+        );
+        for _ in 0..2 {
+            (version, _) = engine
+                .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+                .await;
+        }
+        assert_eq!(
+            objects_of_page(&mut engine, doc_id, page).await.len(),
+            original,
+            "/Rotate {rotate} 的页：撤销两次置入"
+        );
+        for _ in 0..2 {
+            (version, _) = engine
+                .edit(method::HISTORY_REDO, json!({ "docId": doc_id }))
+                .await;
+        }
+        check(
+            &objects_of_page(&mut engine, doc_id, page).await,
+            &flat_placed,
+            "重做置入",
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -22,12 +22,14 @@ use magpdf_content::pdf::object::{PdfObject, PdfStreamRef};
 use magpdf_content::pdf::ocg::reveal_view_layers;
 use magpdf_content::pdf::pages::{PageInfo, walk_pages};
 use pdfium_sys::{
-    DetachedObject, Document, Library, Matrix, ObjectKind, Page, PageObject, Rect, RenderOptions,
-    Rgba, SaveFlags,
+    DetachedObject, Document, Library, Matrix, ObjectKind, Page, PageGeometry, PageObject, Rect,
+    RenderOptions, Rgba, SaveFlags,
 };
 
 use crate::compare::{Thresholds, compare};
-use crate::component::{BuildError, ComponentProblem, ComponentSpec, Placement, Substitution};
+use crate::component::{
+    BuildError, ComponentProblem, ComponentSpec, Placement, Substitution, upright_turn,
+};
 use crate::image_component::{ImageAsset, ImageInfo, ImageKind, check_opacity};
 use crate::ocr_layer::{self, LayerError, OcrLayer, is_ocr_layer};
 use crate::serial_component;
@@ -1024,6 +1026,11 @@ impl<'lib> Session<'lib> {
     }
 
     /// 置入组件：左上角放在 `at`（PDF 用户空间），插在页面最上面。返回新对象的编号。
+    ///
+    /// 页面的 `/Rotate` 不是 0 时，组件先照没转的方向在 `at` 生成，再绕 `at` 转到显示出来是正的
+    /// （[`upright_turn`]）：显示出来左上角还在 `at` 换到显示坐标的那一点上，往右、往下展开，和没转过的页一样。
+    /// 做法同自由变换里的旋转（对象的矩阵左乘一个绕 `at` 的旋转），所以改参数时保留左上角、旋转和缩放的
+    /// 办法（[`Placement`]）照样管用。
     pub fn place_component(
         &mut self,
         page: usize,
@@ -1046,8 +1053,24 @@ impl<'lib> Session<'lib> {
             None => Vec::new(),
         };
         let label = format!("置入{}", spec.kind.display_name());
-        self.place_object(page, label.trim_end().to_owned(), follow, |page| {
-            spec.build(page, at.0, at.1)
+        self.place_object(page, label.trim_end().to_owned(), follow, |page_obj| {
+            let object = spec.build(page_obj, at.0, at.1)?;
+            if page_obj.rotation().rem_euclid(4) != 0 {
+                let geometry = PageGeometry {
+                    index: page,
+                    width: page_obj.width(),
+                    height: page_obj.height(),
+                    rotation: page_obj.rotation(),
+                    bounds: page_obj.bounding_box(),
+                };
+                if let Some(turn) = geometry
+                    .display_matrix()
+                    .and_then(|display| upright_turn(display, at))
+                {
+                    object.as_object().transform(turn)?;
+                }
+            }
+            Ok::<_, BuildError>(object)
         })
     }
 
@@ -5818,6 +5841,504 @@ mod tests {
                 components,
                 vec![text_component(TRICKY, 14.0), barcode_spec("0042", 25.0)]
             );
+        });
+    }
+
+    // ---------- 转过方向的页上置入组件 ----------
+
+    /// 每一种组件，按置入时用的先后。
+    const EVERY_KIND: [ComponentKind; 18] = [
+        ComponentKind::Text,
+        ComponentKind::Date,
+        ComponentKind::Checkbox,
+        ComponentKind::Code128,
+        ComponentKind::Qr,
+        ComponentKind::TextStamp,
+        ComponentKind::Container,
+        ComponentKind::BlNo,
+        ComponentKind::Awb,
+        ComponentKind::AmountWords,
+        ComponentKind::Serial,
+        ComponentKind::Gs1128,
+        ComponentKind::Code39,
+        ComponentKind::Ean13,
+        ComponentKind::UpcA,
+        ComponentKind::Itf14,
+        ComponentKind::DataMatrix,
+        ComponentKind::Pdf417,
+    ];
+
+    /// 点下去的地方：页面显示坐标（左上角为原点，y 向下，pt）。四页显示出来的尺寸不同，这一点都在页面里。
+    const CLICK: (f32, f32) = (30.0, 25.0);
+
+    /// 显示坐标里量位置、宽高允许差多少（pt）。
+    const SHOWN_TOLERANCE: f32 = 0.1;
+
+    /// 一种组件的默认参数（`comp.place` 不给 `params` 时的样子）。
+    fn default_spec(kind: ComponentKind) -> ComponentSpec {
+        ComponentSpec {
+            kind,
+            content: kind.default_content(),
+            size: kind.default_size(),
+            ..text_spec("", 12.0)
+        }
+    }
+
+    /// 改参数用的：能换内容的换个更长的内容，尺寸放大四分之一。
+    fn edited_spec(spec: &ComponentSpec) -> ComponentSpec {
+        let content = match spec.kind {
+            ComponentKind::Text => "Hello\nWorld, a longer line".to_owned(),
+            ComponentKind::Code128 => "ABC-123-LONGER".to_owned(),
+            ComponentKind::Qr => "BL-0042 with a longer text for a bigger symbol".to_owned(),
+            _ => spec.content.clone(),
+        };
+        ComponentSpec {
+            content,
+            size: spec.size * 1.25,
+            ..spec.clone()
+        }
+    }
+
+    /// 四页，可见区域都是 `[10 20 210 120]`（原点不是 (0, 0)），`/Rotate` 依次是 0、90、180、270，没有内容。
+    fn rotated_pages_pdf() -> Vec<u8> {
+        build_minimal_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R] /Count 4 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [10 20 210 120] >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [10 20 210 120] /Rotate 90 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [10 20 210 120] /Rotate 180 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [10 20 210 120] /Rotate 270 >>".to_vec(),
+        ])
+    }
+
+    fn with_rotated_pages(f: impl FnOnce(&mut Session<'_>)) {
+        let _guard = crate::pdfium_lock::lock();
+        let lib = Library::init().expect("PDFium");
+        let doc = pdfium_sys::Document::load_bytes(&lib, rotated_pages_pdf(), None).unwrap();
+        let mut session = Session::from_document(&lib, doc);
+        session.set_history_limit(1000);
+        f(&mut session);
+    }
+
+    /// 页面的显示矩阵（PDF 用户空间到显示坐标）。
+    fn display_of(session: &Session<'_>, page: usize) -> Matrix {
+        session
+            .doc
+            .page_geometry(page)
+            .unwrap()
+            .display_matrix()
+            .expect("有可见区域")
+    }
+
+    /// 页面上显示坐标 `shown` 那一点在 PDF 用户空间里是哪一点：界面置入组件时做的换算。
+    fn user_point(session: &Session<'_>, page: usize, shown: (f32, f32)) -> (f32, f32) {
+        display_of(session, page)
+            .inverse()
+            .unwrap()
+            .apply(shown.0, shown.1)
+    }
+
+    /// 对象在显示坐标里的包围盒 `[左, 上, 宽, 高]`；页面的 `/Rotate` 和可见区域的原点都算在里面。
+    fn display_box(session: &mut Session<'_>, page: usize, id: ObjectId) -> [f32; 4] {
+        let display = display_of(session, page);
+        let bounds = session
+            .objects(page)
+            .unwrap()
+            .into_iter()
+            .find(|o| o.id == id)
+            .expect("对象在页上")
+            .bounds
+            .unwrap();
+        let corners = [
+            (bounds.left, bounds.bottom),
+            (bounds.right, bounds.bottom),
+            (bounds.right, bounds.top),
+            (bounds.left, bounds.top),
+        ]
+        .map(|(x, y)| display.apply(x, y));
+        let xs = corners.map(|corner| corner.0);
+        let ys = corners.map(|corner| corner.1);
+        let left = xs.into_iter().fold(f32::MAX, f32::min);
+        let right = xs.into_iter().fold(f32::MIN, f32::max);
+        let top = ys.into_iter().fold(f32::MAX, f32::min);
+        let bottom = ys.into_iter().fold(f32::MIN, f32::max);
+        [left, top, right - left, bottom - top]
+    }
+
+    /// 对象自己的矩阵。
+    fn object_matrix(session: &mut Session<'_>, page: usize, id: ObjectId) -> Matrix {
+        let z = session
+            .objects(page)
+            .unwrap()
+            .into_iter()
+            .find(|o| o.id == id)
+            .expect("对象在页上")
+            .z;
+        let page = session.doc.keep_page(page).unwrap();
+        page.object(z).unwrap().matrix().unwrap()
+    }
+
+    fn bits(matrix: Matrix) -> [u32; 6] {
+        [matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f].map(f32::to_bits)
+    }
+
+    /// 对象是正的：自己的 +x 在显示出来的页上朝右，+y 朝上（显示坐标的 y 向下，所以 y 分量是负的）。
+    #[track_caller]
+    fn assert_upright(session: &mut Session<'_>, page: usize, id: ObjectId, what: &str) {
+        let display = display_of(session, page);
+        let matrix = object_matrix(session, page, id);
+        let shown =
+            |(x, y): (f32, f32)| (display.a * x + display.c * y, display.b * x + display.d * y);
+        let (x_axis, y_axis) = (shown((matrix.a, matrix.b)), shown((matrix.c, matrix.d)));
+        assert!(
+            x_axis.0 > 0.0
+                && x_axis.1.abs() < 1e-3 * x_axis.0
+                && y_axis.1 < 0.0
+                && y_axis.0.abs() < -1e-3 * y_axis.1,
+            "{what}：自己的 +x 显示成 {x_axis:?}，+y 显示成 {y_axis:?}"
+        );
+    }
+
+    /// 两个显示坐标里的包围盒，相对 `click` 的位置和宽高都一样。
+    #[track_caller]
+    fn assert_same_box(shown: [f32; 4], expected: [f32; 4], click: (f32, f32), what: &str) {
+        let relative = |b: [f32; 4]| [b[0] - click.0, b[1] - click.1, b[2], b[3]];
+        let (a, b) = (relative(shown), relative(expected));
+        assert!(
+            a.iter()
+                .zip(&b)
+                .all(|(x, y)| (x - y).abs() < SHOWN_TOLERANCE),
+            "{what}：相对点下去的地方是 [左, 上, 宽, 高] = {a:?}，没转的页上是 {b:?}"
+        );
+    }
+
+    /// 转过方向的页（`/Rotate` 90、180、270，可见区域不从原点开始）上置入组件：显示出来是正的，左上角在点下去的
+    /// 地方（文字类组件按没转的页上同一个组件的锚点到包围盒左上角的偏移比），往右、往下展开，宽高和没转的页上置入同样
+    /// 参数的一样。改参数（先原样改一次，再换内容、放大尺寸）之后还是这样。每一种组件都试：Form、文字对象、路径各有
+    /// 各的重新生成办法。
+    #[test]
+    fn components_on_rotated_pages_stand_upright_where_they_were_clicked() {
+        with_rotated_pages(|session| {
+            let mut placed = Vec::new();
+            for kind in EVERY_KIND {
+                let spec = default_spec(kind);
+                let mut ids = [ObjectId(0); 4];
+                for (page, slot) in ids.iter_mut().enumerate() {
+                    let at = user_point(session, page, CLICK);
+                    let (id, _) =
+                        session
+                            .place_component(page, &spec, at)
+                            .unwrap_or_else(|error| {
+                                panic!("{kind:?} 放不上第 {} 页：{error:?}", page + 1)
+                            });
+                    *slot = id;
+                }
+                placed.push((kind, ids));
+            }
+
+            for &(kind, ids) in &placed {
+                let flat = display_box(session, 0, ids[0]);
+                for (page, &id) in ids.iter().enumerate() {
+                    let what = format!("{kind:?} 置入，/Rotate {}", page * 90);
+                    let shown = display_box(session, page, id);
+                    assert_same_box(shown, flat, CLICK, &what);
+                    assert_upright(session, page, id, &what);
+                    // 外框的左上角就是锚点的几种（Form、条码、QR 码）：显示出来就在点下去的地方，不止是和没转的页一样
+                    if kind.is_form() || matches!(kind, ComponentKind::Code128 | ComponentKind::Qr)
+                    {
+                        assert!(
+                            (shown[0] - CLICK.0).abs() <= 0.5 && (shown[1] - CLICK.1).abs() <= 0.5,
+                            "{what}：左上角显示在 ({}, {})，点的是 {CLICK:?}",
+                            shown[0],
+                            shown[1]
+                        );
+                    }
+                }
+            }
+
+            // 原样改一次参数：哪里都不动
+            for &(kind, ids) in &placed {
+                for (page, &id) in ids.iter().enumerate() {
+                    let what = format!("{kind:?} 原样改参数，/Rotate {}", page * 90);
+                    let before = display_box(session, page, id);
+                    session.update_component(id, &default_spec(kind)).unwrap();
+                    assert_same_box(display_box(session, page, id), before, (0.0, 0.0), &what);
+                    assert_upright(session, page, id, &what);
+                }
+            }
+
+            // 换内容、放大尺寸：和没转的页上做同样的改动之后一样
+            for &(kind, ids) in &placed {
+                let edited = edited_spec(&default_spec(kind));
+                for &id in &ids {
+                    session.update_component(id, &edited).unwrap();
+                }
+                let flat = display_box(session, 0, ids[0]);
+                for (page, &id) in ids.iter().enumerate().skip(1) {
+                    let what = format!("{kind:?} 改参数，/Rotate {}", page * 90);
+                    assert_same_box(display_box(session, page, id), flat, CLICK, &what);
+                    assert_upright(session, page, id, &what);
+                }
+            }
+        });
+    }
+
+    /// `/Rotate 0` 的页上置入的对象不转：矩阵和直接生成的逐位相同，没有多出一步变换。
+    #[test]
+    fn components_on_unrotated_pages_are_not_turned() {
+        with_session(|session| {
+            for kind in EVERY_KIND {
+                let spec = default_spec(kind);
+                let (id, _) = session
+                    .place_component(0, &spec, (20.0, 90.0))
+                    .unwrap_or_else(|error| panic!("{kind:?} 放不上去：{error:?}"));
+                let placed = object_matrix(session, 0, id);
+                let built = {
+                    let page = session.doc.keep_page(0).unwrap();
+                    let object = spec.build(&page, 20.0, 90.0).unwrap();
+                    object.as_object().matrix().unwrap()
+                };
+                assert_eq!(bits(placed), bits(built), "{kind:?}");
+            }
+        });
+    }
+
+    /// 转过方向的页上置入还是一步：撤销回到没有这个对象，重做回来矩阵和显示出来的位置都和原来一样。
+    #[test]
+    fn placing_on_a_rotated_page_is_one_step_to_undo_and_redo() {
+        with_rotated_pages(|session| {
+            for page in 1..4 {
+                for kind in [
+                    ComponentKind::Text,
+                    ComponentKind::Date,
+                    ComponentKind::Code128,
+                    ComponentKind::Qr,
+                ] {
+                    let what = format!("{kind:?}，/Rotate {}", page * 90);
+                    let objects = session.objects(page).unwrap().len();
+                    let steps = session.history().entries.len();
+                    let at = user_point(session, page, CLICK);
+                    let (id, _) = session
+                        .place_component(page, &default_spec(kind), at)
+                        .unwrap();
+                    assert_eq!(
+                        session.history().entries.len(),
+                        steps + 1,
+                        "{what}：置入是一步"
+                    );
+                    let matrix = object_matrix(session, page, id);
+                    let shown = display_box(session, page, id);
+
+                    assert_eq!(session.undo().unwrap().pages[0].removed, vec![id], "{what}");
+                    assert_eq!(session.objects(page).unwrap().len(), objects, "{what}");
+                    assert_eq!(session.redo().unwrap().pages[0].added, vec![id], "{what}");
+                    assert_eq!(
+                        bits(object_matrix(session, page, id)),
+                        bits(matrix),
+                        "{what}"
+                    );
+                    assert_same_box(display_box(session, page, id), shown, (0.0, 0.0), &what);
+                }
+            }
+        });
+    }
+
+    /// 序号组件变了，同一页上引用 `{n}` 的组件重新生成：转过方向的页上它们也留在原处、还是正的。
+    #[test]
+    fn serial_followers_on_a_rotated_page_keep_their_corner() {
+        use crate::component::OwnedValue;
+
+        with_rotated_pages(|session| {
+            let followers = [
+                (ComponentKind::Code128, "A{n}", (30.0, 25.0)),
+                (ComponentKind::Text, "No. {n}", (30.0, 70.0)),
+                (ComponentKind::Qr, "Q{n}", (30.0, 110.0)),
+            ];
+            for page in [1, 2, 3] {
+                let mut ids = Vec::new();
+                for (kind, content, spot) in followers {
+                    let spec = ComponentSpec {
+                        content: content.to_owned(),
+                        ..default_spec(kind)
+                    };
+                    let at = user_point(session, page, spot);
+                    ids.push(session.place_component(page, &spec, at).unwrap().0);
+                }
+                // 预览序号从 0 变到 8：数字 0 和 8 的字形一样宽，Code 128 和 QR 码的大小也不随数字变
+                let mut serial_spec = default_spec(ComponentKind::Serial);
+                serial_spec
+                    .extra
+                    .insert("preview".to_owned(), OwnedValue::Number(0.0));
+                let at = user_point(session, page, (30.0, 160.0));
+                let (serial, _) = session.place_component(page, &serial_spec, at).unwrap();
+                let before: Vec<[f32; 4]> = ids
+                    .iter()
+                    .map(|&id| display_box(session, page, id))
+                    .collect();
+
+                let mut next = session.component(serial).unwrap();
+                next.extra
+                    .insert("preview".to_owned(), OwnedValue::Number(8.0));
+                let change = session.update_component(serial, &next).unwrap();
+                for (index, (&id, (kind, ..))) in ids.iter().zip(followers).enumerate() {
+                    let what = format!("{kind:?}，/Rotate {}", page * 90);
+                    assert!(
+                        change.pages[0].modified.contains(&id),
+                        "{what}：序号变了它要跟着重新生成"
+                    );
+                    assert_same_box(
+                        display_box(session, page, id),
+                        before[index],
+                        (0.0, 0.0),
+                        &what,
+                    );
+                    assert_upright(session, page, id, &what);
+                }
+            }
+        });
+    }
+
+    /// 存盘再打开之后改转过方向的页上的组件：矩阵是从文件读回来的，照样认得出被转过（Code 128 和 QR 码要靠它找回
+    /// 锚点），左上角不动、还是正的，改完和没转的页上一样。
+    #[test]
+    fn components_on_rotated_pages_keep_their_pose_when_edited_after_reopening() {
+        use pdfium_sys::{Document, SaveFlags};
+
+        let kinds = [
+            ComponentKind::Text,
+            ComponentKind::Date,
+            ComponentKind::Code128,
+            ComponentKind::Qr,
+            ComponentKind::TextStamp,
+        ];
+        with_rotated_pages(|session| {
+            let mut flat = Vec::new();
+            for kind in kinds {
+                let mut ids = [ObjectId(0); 4];
+                for (page, slot) in ids.iter_mut().enumerate() {
+                    let at = user_point(session, page, CLICK);
+                    *slot = session
+                        .place_component(page, &default_spec(kind), at)
+                        .unwrap()
+                        .0;
+                }
+                // 没转的页上改参数之后的样子，当参照
+                session
+                    .update_component(ids[0], &edited_spec(&default_spec(kind)))
+                    .unwrap();
+                flat.push(display_box(session, 0, ids[0]));
+            }
+            let bytes = session
+                .document()
+                .save_to_vec(SaveFlags::NO_INCREMENTAL)
+                .unwrap();
+            let doc = Document::load_bytes(session.lib, bytes, None).unwrap();
+            let mut reopened = Session::from_document(session.lib, doc);
+            for page in 1..4 {
+                let components: Vec<_> = reopened
+                    .objects(page)
+                    .unwrap()
+                    .into_iter()
+                    .filter_map(|o| Some((o.id, o.component?.kind)))
+                    .collect();
+                assert_eq!(components.len(), kinds.len());
+                for (&(id, kind), expected) in components.iter().zip(&flat) {
+                    let what = format!("{kind:?}，重新打开后，/Rotate {}", page * 90);
+                    assert_upright(&mut reopened, page, id, &what);
+                    reopened
+                        .update_component(id, &edited_spec(&default_spec(kind)))
+                        .unwrap_or_else(|error| panic!("{what}：{error:?}"));
+                    assert_same_box(
+                        display_box(&mut reopened, page, id),
+                        *expected,
+                        CLICK,
+                        &what,
+                    );
+                    assert_upright(&mut reopened, page, id, &what);
+                }
+            }
+        });
+    }
+
+    /// 批量生成按原来的位置重新生成随序号变的组件：转过方向的页上放的组件（对象是转过的）也一样，每一张和模板页
+    /// 显示得一样。
+    #[test]
+    fn batch_regenerates_components_placed_on_rotated_pages_where_they_were() {
+        use pdfium_sys::Document;
+
+        use crate::batch::{SerialBatch, generate};
+
+        with_rotated_pages(|session| {
+            let items = [
+                (ComponentKind::Code128, "A{n}", (30.0, 25.0)),
+                (ComponentKind::Text, "No. {n}", (30.0, 70.0)),
+                (ComponentKind::Qr, "Q{n}", (30.0, 110.0)),
+                (ComponentKind::Serial, "C/NO. {n}/{N}", (30.0, 160.0)),
+            ];
+            for page in 0..4 {
+                for (kind, content, spot) in items {
+                    let spec = ComponentSpec {
+                        content: content.to_owned(),
+                        ..default_spec(kind)
+                    };
+                    let at = user_point(session, page, spot);
+                    session.place_component(page, &spec, at).unwrap();
+                }
+            }
+            let source = session.extract_pages(session.pages()).unwrap();
+            let bytes = generate(
+                session.lib,
+                source.clone(),
+                SerialBatch {
+                    total: 1,
+                    start: 1,
+                    step: 1,
+                },
+                |_, _| true,
+            )
+            .unwrap()
+            .bytes;
+            let template = Document::load_bytes(session.lib, source, None).unwrap();
+            let out = Document::load_bytes(session.lib, bytes, None).unwrap();
+            assert_eq!(out.page_count(), 4);
+
+            // 页面上每个组件在显示坐标里的包围盒 [左, 上, 右, 下]，按层级
+            let boxes = |doc: &Document<'_>, page: usize| {
+                let display = doc
+                    .page_geometry(page)
+                    .unwrap()
+                    .display_matrix()
+                    .expect("有可见区域");
+                let page = doc.page(page).unwrap();
+                page.objects()
+                    .filter(|object| ComponentSpec::read(object).is_some())
+                    .map(|object| {
+                        let b = object.bounds().unwrap();
+                        let corners = [
+                            display.apply(b.left, b.bottom),
+                            display.apply(b.right, b.top),
+                        ];
+                        [
+                            corners[0].0.min(corners[1].0),
+                            corners[0].1.min(corners[1].1),
+                            corners[0].0.max(corners[1].0),
+                            corners[0].1.max(corners[1].1),
+                        ]
+                    })
+                    .collect::<Vec<_>>()
+            };
+            for page in 0..4 {
+                let (before, after) = (boxes(&template, page), boxes(&out, page));
+                assert_eq!(before.len(), items.len(), "/Rotate {}", page * 90);
+                assert_eq!(after.len(), before.len(), "/Rotate {}", page * 90);
+                for ((kind, ..), (a, b)) in items.iter().zip(before.iter().zip(&after)) {
+                    assert!(
+                        a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.5),
+                        "{kind:?}，/Rotate {}：模板页上 {a:?}，生成的页上 {b:?}",
+                        page * 90
+                    );
+                }
+            }
         });
     }
 
