@@ -877,6 +877,32 @@ async fn handle_request(
             });
             Ok(None)
         }
+        method::FONT_DOCUMENT => {
+            let p: messages::FontDocumentParams = decode(params)?;
+            // 参数先查：空的、太多、有重复的都不用去问 PDFium 线程
+            if p.page_ids.is_empty() || p.page_ids.len() > messages::FONT_DOCUMENT_MAX_PAGES {
+                return Err(ErrorCode::InvalidArgument.error_with(format!(
+                    "pageIds 要有 1 到 {} 个页",
+                    messages::FONT_DOCUMENT_MAX_PAGES
+                )));
+            }
+            let mut seen = std::collections::HashSet::new();
+            if !p.page_ids.iter().all(|page_id| seen.insert(*page_id)) {
+                return Err(ErrorCode::InvalidArgument.error_with("pageIds 里有重复的页"));
+            }
+            // 缓存里没有的页要等 PDFium 线程空闲时才查，第一次还要扫描系统字体目录：另起一个任务等，
+            // 请求接着往下处理，不挡后面的渲染（同 ocr.pageKinds、font.system）。
+            let engine = engine.clone();
+            let out = out.clone();
+            tokio::spawn(async move {
+                let response = match document_fonts(&engine, p).await {
+                    Ok(result) => frame::response_ok(id, &result),
+                    Err(error) => frame::response_err(id, error),
+                };
+                let _ = out.send(Outgoing::Response(response));
+            });
+            Ok(None)
+        }
         method::EDIT_TRANSFORM => {
             let p: EditTransformParams = decode(params)?;
             let [a, b, c, d, e, f] = p.matrix;
@@ -1733,6 +1759,62 @@ fn system_fonts() -> messages::FontSystemResult {
     }
 }
 
+/// `font.document`：让 PDFium 线程查这几页用到的字体（缓存里没有的页空闲时一页一页查），再在这里把字体名对上
+/// 这台电脑上的字体（[`magpdf_engine::fonts::Classifier`]）。对字体要用到系统字体库，第一次建它要扫描字体目录，
+/// 所以放在阻塞线程里做，和查页面同时进行；PDFium 线程只做页面那一步。
+async fn document_fonts(
+    engine: &Arc<Engine>,
+    params: messages::FontDocumentParams,
+) -> std::result::Result<messages::FontDocumentResult, RpcError> {
+    let prepare = async {
+        if magpdf_engine::fonts::system_fonts_ready() {
+            return Ok(());
+        }
+        tokio::task::spawn_blocking(magpdf_engine::fonts::prepare_system_fonts).await
+    };
+    let (prepared, scanned) = tokio::join!(
+        prepare,
+        engine.engine.document_fonts(params.doc_id, params.page_ids)
+    );
+    let scan = scanned.map_err(map_engine_error)?;
+    if prepared.is_err() {
+        return Err(ErrorCode::Internal.error_with("系统字体列表读不出来"));
+    }
+    let mut classifier = magpdf_engine::fonts::Classifier::system();
+    let pages = scan
+        .pages
+        .into_iter()
+        .map(|(page_id, fonts)| messages::PageFonts {
+            page_id,
+            fonts: classifier
+                .describe(&fonts)
+                .into_iter()
+                .map(wire_document_font)
+                .collect(),
+        })
+        .collect();
+    Ok(messages::FontDocumentResult {
+        version: wire_version(scan.version),
+        pages,
+    })
+}
+
+fn wire_document_font(font: magpdf_engine::fonts::DocumentFont) -> messages::DocumentFont {
+    use magpdf_engine::fonts::FontState;
+    messages::DocumentFont {
+        name: font.name,
+        state: match font.state {
+            FontState::Embedded => messages::FontState::Embedded,
+            FontState::Subset => messages::FontState::Subset,
+            FontState::Standard => messages::FontState::Standard,
+            FontState::System => messages::FontState::System,
+            FontState::Missing => messages::FontState::Missing,
+        },
+        family: font.family,
+        uses: font.uses,
+    }
+}
+
 /// 组件全部特有参数现在的值；没有特有参数的组件省略。
 fn wire_extra(
     spec: &magpdf_engine::component::ComponentSpec,
@@ -2014,6 +2096,49 @@ mod tests {
             matches!(data.get("detail"), Some(JsonValue::String(text)) if text.contains("carton-mark")),
             "{data:?}"
         );
+    }
+
+    /// `font.document`：引擎里的五种字体状态一一对上协议里的写法，名字、族名、个数照搬；页或文档不存在报 3005。
+    #[test]
+    fn font_document_states_and_missing_pages_map_to_the_protocol() {
+        use magpdf_engine::fonts::{DocumentFont, FontState};
+        for (state, wire) in [
+            (FontState::Embedded, messages::FontState::Embedded),
+            (FontState::Subset, messages::FontState::Subset),
+            (FontState::Standard, messages::FontState::Standard),
+            (FontState::System, messages::FontState::System),
+            (FontState::Missing, messages::FontState::Missing),
+        ] {
+            let mapped = wire_document_font(DocumentFont {
+                name: "Arial-BoldMT".to_owned(),
+                state,
+                family: Some("Arial".to_owned()),
+                uses: 3,
+            });
+            assert_eq!(mapped.state, wire);
+            assert_eq!(mapped.name, "Arial-BoldMT");
+            assert_eq!(mapped.family.as_deref(), Some("Arial"));
+            assert_eq!(mapped.uses, 3);
+        }
+        let without_family = wire_document_font(DocumentFont {
+            name: String::new(),
+            state: FontState::Embedded,
+            family: None,
+            uses: 1,
+        });
+        assert_eq!(without_family.family, None);
+        for error in [
+            EngineError::NoPage {
+                doc_id: 1,
+                page_id: 9,
+            },
+            EngineError::NoDocument { doc_id: 1 },
+        ] {
+            assert_eq!(
+                map_engine_error(error).code,
+                ErrorCode::InvalidArgument.code()
+            );
+        }
     }
 
     /// 改字体的错误各有各的码，原因（写给用户看的）放在 `message` 里：这台机器上不一定装着许可禁止嵌入的字体，

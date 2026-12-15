@@ -6,7 +6,7 @@
 //!
 //! 内置子集缺失时只用系统字体，报告里会写明（网络下载的字体不入库，避免无谓的体积）。
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -204,6 +204,9 @@ pub struct FontLibrary {
     cache: Mutex<FaceCache>,
     /// 按族归并好的字体列表（[`Self::families`]），第一次要的时候算，之后不再变。
     families: OnceLock<Vec<SystemFamily>>,
+    /// 按 PDF 里的字体名找族用的索引（[`Self::match_pdf_font`]）：族名、别名去掉大小写、空白、`-`、`_` 之后
+    /// → 列表里第一个有这个名字的族的下标。第一次要的时候算，之后不再变。
+    pdf_names: OnceLock<HashMap<String, usize>>,
 }
 
 /// 一个字体族：常规、粗体、斜体、粗斜体几个字体文件合成一项（`font.system` 的一项，也是按名字选字体的依据）。
@@ -267,6 +270,14 @@ pub struct ResolvedFont<'a> {
 }
 
 impl FontLibrary {
+    /// 用现成的候选字体列表造一个字体库，不扫描任何目录（别的 crate 的测试里用假的字体列表）。
+    pub fn from_candidates(candidates: Vec<Candidate>) -> Self {
+        Self {
+            candidates,
+            ..Self::default()
+        }
+    }
+
     /// 扫描系统字体目录（Windows 用 `%WINDIR%\Fonts`，其他平台此时返回空表）与内置字体目录。
     pub fn scan_default() -> Self {
         let mut lib = Self::default();
@@ -419,6 +430,78 @@ impl FontLibrary {
             })
     }
 
+    /// PDF 里的字体名对上的系统字体族，和名字里带的粗体、斜体。规矩和界面的 `matchPdfFont`
+    /// （`packages/editor/src/document/fontMatch.ts`）一样，改一边要改另一边：
+    ///
+    /// 1. 去掉首尾空白和子集前缀（`ABCDEF+`，六个大写字母加加号），空了就对不上；
+    /// 2. 整个名字对族名或别名，不分大小写，忽略空白、`-`、`_`，名字末尾的 `PSMT`、`MT`、`PS` 可有可无
+    ///    （`ArialMT`、`TimesNewRomanPSMT`）；族按列表里的先后，第一个对上的算；
+    /// 3. 对不上，把最后一个 `-`、`,` 或空白后面的英文词当样式词（`Bold`、`Italic`、`Oblique`、`Regular`……，
+    ///    后面可以再连 `MT`、`PS`、`PSMT`）拆出来，剩下的名字再对（`Arial-BoldMT`、`Arial,Bold`）；
+    /// 4. 还对不上，试名字末尾直接连着样式词的（`ArialBold`、`ArialBoldItalicMT`）。
+    ///
+    /// 第 3、4 步样式词认得、剩下的名字对不上族时就是对不上，不会再换个拆法试。对不上返回 `None`。
+    pub fn match_pdf_font(&self, pdf_name: &str) -> Option<PdfFontMatch<'_>> {
+        let name = strip_subset_tag(pdf_name);
+        if name.is_empty() {
+            return None;
+        }
+        if let Some(family) = self.lookup_pdf_name(name) {
+            return Some(PdfFontMatch {
+                family,
+                bold: false,
+                italic: false,
+            });
+        }
+        if let Some((head, word)) = split_style_word(name)
+            && let Some((bold, italic)) = style_of(word)
+            && let Some(family) = self.lookup_pdf_name(head)
+        {
+            return Some(PdfFontMatch {
+                family,
+                bold,
+                italic,
+            });
+        }
+        if let Some((head, word)) = split_glued_style(name)
+            && let Some((bold, italic)) = style_of(word)
+            && let Some(family) = self.lookup_pdf_name(head)
+        {
+            return Some(PdfFontMatch {
+                family,
+                bold,
+                italic,
+            });
+        }
+        None
+    }
+
+    /// 名字（已经去掉样式）对族名或别名：整个名字比，再把末尾的 `PSMT`、`MT`、`PS` 去掉比。
+    fn lookup_pdf_name(&self, name: &str) -> Option<&SystemFamily> {
+        let index = self.pdf_names.get_or_init(|| {
+            let mut index: HashMap<String, usize> = HashMap::new();
+            for (position, family) in self.families().iter().enumerate() {
+                for own in std::iter::once(&family.family).chain(family.aliases.iter()) {
+                    index.entry(squash_name(own)).or_insert(position);
+                }
+            }
+            index
+        });
+        let squashed = squash_name(name);
+        let mut variants = vec![squashed.clone()];
+        for suffix in ["psmt", "mt", "ps"] {
+            if squashed.len() > suffix.len()
+                && let Some(stem) = squashed.strip_suffix(suffix)
+            {
+                variants.push(stem.to_owned());
+            }
+        }
+        variants
+            .iter()
+            .find_map(|variant| index.get(variant))
+            .and_then(|&position| self.families().get(position))
+    }
+
     /// 按名字、粗体、斜体选一个能嵌入的字体文件。找不到这个族、族里没有要的粗体或斜体、许可不让嵌入都是
     /// 错误，不会悄悄换成别的字体。
     pub fn resolve(
@@ -491,6 +574,129 @@ fn display_family(candidate: &Candidate) -> String {
         .filter(|name| !name.is_empty())
         .or_else(|| Some(candidate.family_name.clone()).filter(|name| !name.is_empty()))
         .unwrap_or_else(|| candidate.name.clone())
+}
+
+/// PDF 里的字体名对上的系统字体（[`FontLibrary::match_pdf_font`] 的结果）。
+#[derive(Debug, Clone, Copy)]
+pub struct PdfFontMatch<'a> {
+    pub family: &'a SystemFamily,
+    /// 名字里带的粗体、斜体（`Arial-BoldMT` 是粗体）；整个名字就对上了的是 `false`。
+    pub bold: bool,
+    pub italic: bool,
+}
+
+/// 和 JS 正则 `\s` 一样的空白：比 [`char::is_whitespace`] 多一个 U+FEFF，少一个 U+0085。
+/// 界面（`fontMatch.ts`）用的是 JS 的写法，两边认的空白要一样。
+fn is_js_space(c: char) -> bool {
+    (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
+}
+
+/// 去掉首尾空白和子集前缀（`ABCDEF+`，六个大写字母加加号），同界面的 `stripSubsetPrefix`。
+/// 第一个返回值说有没有子集前缀；名字只有前缀时（`ABCDEF+`）剩下的是空串。
+pub fn split_subset_tag(name: &str) -> (bool, &str) {
+    let name = name.trim_matches(is_js_space);
+    let bytes = name.as_bytes();
+    if bytes.len() >= 7 && bytes[..6].iter().all(u8::is_ascii_uppercase) && bytes[6] == b'+' {
+        (true, &name[7..])
+    } else {
+        (false, name)
+    }
+}
+
+/// 去掉首尾空白和子集前缀，见 [`split_subset_tag`]。
+pub fn strip_subset_tag(name: &str) -> &str {
+    split_subset_tag(name).1
+}
+
+/// 比对字体名时忽略的东西：大小写、空白、连字符、下划线。
+fn squash_name(name: &str) -> String {
+    name.to_lowercase()
+        .chars()
+        .filter(|&c| !is_js_space(c) && c != '-' && c != '_')
+        .collect()
+}
+
+/// 拆样式词的分隔符：`-`、`,`、空白。
+fn is_style_separator(c: char) -> bool {
+    c == '-' || c == ',' || is_js_space(c)
+}
+
+/// JS 里 `.` 不匹配的换行符。
+fn is_js_line_end(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
+/// 名字末尾的“分隔符 + 英文字母词”拆成（前面的部分，字母词），等于 JS 正则 `/^(.+?)[-,\s]+([A-Za-z]+)$/`：
+/// 前面的部分至少一个字符、尽量短。拆不出来返回 `None`。
+fn split_style_word(name: &str) -> Option<(&str, &str)> {
+    let head_and_separators = name.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let word = &name[head_and_separators.len()..];
+    if word.is_empty() {
+        return None;
+    }
+    let head = head_and_separators.trim_end_matches(is_style_separator);
+    if head.len() == head_and_separators.len() {
+        // 字母词前面没有分隔符
+        return None;
+    }
+    let head = if head.is_empty() {
+        // 全是分隔符：`.+?` 先吃第一个字符，剩下的至少还要有一个分隔符
+        let first = head_and_separators.chars().next()?;
+        if head_and_separators.len() == first.len_utf8() {
+            return None;
+        }
+        &head_and_separators[..first.len_utf8()]
+    } else {
+        head
+    };
+    if head.chars().any(is_js_line_end) {
+        return None;
+    }
+    Some((head, word))
+}
+
+/// 名字末尾直接连着的样式词拆成（前面的部分，样式词），等于 JS 正则
+/// `/^(.+?)(BoldItalic|BoldOblique|Bold|Italic|Oblique)(?:PSMT|MT|PS)?$/i`：前面的部分至少一个字符、
+/// 尽量短；样式词后面只能是可有可无的 `PSMT`、`MT`、`PS`，英文字母不分大小写。
+fn split_glued_style(name: &str) -> Option<(&str, &str)> {
+    const WORDS: [&str; 5] = ["BoldItalic", "BoldOblique", "Bold", "Italic", "Oblique"];
+    const SUFFIXES: [&str; 4] = ["", "PSMT", "MT", "PS"];
+    for (start, _) in name.char_indices().skip(1) {
+        let tail = &name[start..];
+        for word in WORDS {
+            let Some(found) = tail.get(..word.len()) else {
+                continue;
+            };
+            if found.eq_ignore_ascii_case(word)
+                && SUFFIXES
+                    .iter()
+                    .any(|suffix| tail[word.len()..].eq_ignore_ascii_case(suffix))
+            {
+                let head = &name[..start];
+                if head.chars().any(is_js_line_end) {
+                    return None;
+                }
+                return Some((head, found));
+            }
+        }
+    }
+    None
+}
+
+/// 样式词（去掉末尾的 `PSMT`、`MT`、`PS` 之后）说的（粗体，斜体）；不是样式词返回 `None`。
+fn style_of(word: &str) -> Option<(bool, bool)> {
+    let lower = word.to_lowercase();
+    let key = ["psmt", "mt", "ps"]
+        .iter()
+        .find_map(|suffix| lower.strip_suffix(suffix))
+        .unwrap_or(&lower);
+    match key {
+        "" | "regular" | "roman" | "normal" | "book" => Some((false, false)),
+        "bold" => Some((true, false)),
+        "italic" | "oblique" => Some((false, true)),
+        "bolditalic" | "boldoblique" => Some((true, true)),
+        _ => None,
+    }
 }
 
 /// 把字体文件按族归并（[`FontLibrary::families`]）。
@@ -1050,6 +1256,220 @@ mod tests {
             }));
         }
         assert!(std::ptr::eq(lib.families(), families), "第二次直接用算好的");
+    }
+
+    /// 和界面 `fontMatch.test.ts` 里一样的五个族：微软雅黑（有粗体没有斜体）、宋体、Arial、Times New Roman、
+    /// Courier New。
+    fn pdf_name_library() -> FontLibrary {
+        let zh = |zh: &str, english: &str, others: &[&str]| Candidate {
+            name: english.replace(' ', ""),
+            family_name: english.to_owned(),
+            family_zh: Some(zh.to_owned()),
+            family_others: others.iter().map(|name| (*name).to_owned()).collect(),
+            has_hanzi: true,
+            ..Candidate::default()
+        };
+        library(vec![
+            zh("微软雅黑", "Microsoft YaHei", &["MicrosoftYaHei"]),
+            zh("宋体", "SimSun", &["NSimSun"]),
+            fake("Arial", false, false),
+            fake("Times New Roman", false, false),
+            fake("Courier New", false, false),
+        ])
+    }
+
+    /// PDF 字体名对上的（族名，粗体，斜体）。
+    fn matched(lib: &FontLibrary, name: &str) -> Option<(String, bool, bool)> {
+        lib.match_pdf_font(name)
+            .map(|found| (found.family.family.clone(), found.bold, found.italic))
+    }
+
+    fn found(family: &str, bold: bool, italic: bool) -> Option<(String, bool, bool)> {
+        Some((family.to_owned(), bold, italic))
+    }
+
+    #[test]
+    fn the_subset_tag_is_six_capital_letters_and_a_plus() {
+        assert_eq!(strip_subset_tag("ABCDEF+ArialMT"), "ArialMT");
+        assert_eq!(strip_subset_tag("  ABCDEF+Arial-BoldMT "), "Arial-BoldMT");
+        assert_eq!(strip_subset_tag("Arial"), "Arial");
+        assert_eq!(strip_subset_tag("abcdef+Arial"), "abcdef+Arial");
+        assert_eq!(strip_subset_tag("ABCDE+Arial"), "ABCDE+Arial");
+        assert_eq!(strip_subset_tag("ABCDEFG+Arial"), "ABCDEFG+Arial");
+        assert_eq!(strip_subset_tag("ABCDEF+"), "");
+        assert_eq!(strip_subset_tag(""), "");
+        assert_eq!(split_subset_tag("ABCDEF+Arial"), (true, "Arial"));
+        assert_eq!(split_subset_tag(" ABCDEF+Arial "), (true, "Arial"));
+        assert_eq!(split_subset_tag("ABCDEF+"), (true, ""));
+        assert_eq!(split_subset_tag("Arial"), (false, "Arial"));
+        assert_eq!(split_subset_tag("ABCDE+Arial"), (false, "ABCDE+Arial"));
+    }
+
+    #[test]
+    fn a_pdf_name_with_subset_tag_and_mt_matches_the_plain_family() {
+        let lib = pdf_name_library();
+        assert_eq!(
+            matched(&lib, "ABCDEF+ArialMT"),
+            found("Arial", false, false)
+        );
+        assert_eq!(matched(&lib, "Arial"), found("Arial", false, false));
+    }
+
+    #[test]
+    fn style_suffixes_are_split_off_and_give_bold_and_italic() {
+        let lib = pdf_name_library();
+        assert_eq!(matched(&lib, "Arial-BoldMT"), found("Arial", true, false));
+        assert_eq!(
+            matched(&lib, "ABCDEF+Arial,Bold"),
+            found("Arial", true, false)
+        );
+        assert_eq!(matched(&lib, "Arial-ItalicMT"), found("Arial", false, true));
+        assert_eq!(
+            matched(&lib, "Arial-BoldItalicMT"),
+            found("Arial", true, true)
+        );
+        assert_eq!(
+            matched(&lib, "Arial,BoldItalic"),
+            found("Arial", true, true)
+        );
+        assert_eq!(matched(&lib, "Arial-Oblique"), found("Arial", false, true));
+        assert_eq!(matched(&lib, "Arial-Regular"), found("Arial", false, false));
+    }
+
+    #[test]
+    fn spaces_ps_and_mt_in_the_family_name_do_not_matter() {
+        let lib = pdf_name_library();
+        assert_eq!(
+            matched(&lib, "TimesNewRomanPS-ItalicMT"),
+            found("Times New Roman", false, true)
+        );
+        assert_eq!(
+            matched(&lib, "TimesNewRomanPSMT"),
+            found("Times New Roman", false, false)
+        );
+        assert_eq!(
+            matched(&lib, "TimesNewRomanPS-BoldMT"),
+            found("Times New Roman", true, false)
+        );
+        assert_eq!(
+            matched(&lib, "CourierNewPSMT"),
+            found("Courier New", false, false)
+        );
+    }
+
+    #[test]
+    fn aliases_and_case_are_accepted() {
+        let lib = pdf_name_library();
+        assert_eq!(matched(&lib, "SimSun"), found("宋体", false, false));
+        assert_eq!(matched(&lib, "simsun"), found("宋体", false, false));
+        assert_eq!(matched(&lib, "宋体"), found("宋体", false, false));
+        assert_eq!(
+            matched(&lib, "MicrosoftYaHei-Bold"),
+            found("微软雅黑", true, false)
+        );
+        assert_eq!(
+            matched(&lib, "Microsoft YaHei Bold"),
+            found("微软雅黑", true, false)
+        );
+    }
+
+    #[test]
+    fn a_style_word_glued_to_the_name_is_accepted() {
+        let lib = pdf_name_library();
+        assert_eq!(matched(&lib, "ArialBold"), found("Arial", true, false));
+        assert_eq!(
+            matched(&lib, "ArialBoldItalicMT"),
+            found("Arial", true, true)
+        );
+        assert_eq!(matched(&lib, "ARIALBOLD"), found("Arial", true, false));
+        assert_eq!(matched(&lib, "ArialItalicPS"), found("Arial", false, true));
+    }
+
+    #[test]
+    fn names_that_do_not_match_a_family_give_none() {
+        let lib = pdf_name_library();
+        for name in [
+            "Helvetica",
+            "ABCDEF+Calibri-Bold",
+            "Arial-Black",
+            "Arial-Narrow",
+            "",
+            "   ",
+            "ABCDEF+",
+            "-Bold",
+            "Bold",
+            "ArialBoldX",
+        ] {
+            assert_eq!(matched(&lib, name), None, "{name:?}");
+        }
+        assert!(FontLibrary::default().match_pdf_font("Arial").is_none());
+    }
+
+    #[test]
+    fn the_first_family_in_the_list_wins_when_two_names_squash_the_same() {
+        let lib = library(vec![
+            fake("FooBar", false, false),
+            fake("Foo Bar", false, false),
+        ]);
+        // 列表按族名的小写排：“foo bar”在“foobar”前面
+        assert_eq!(matched(&lib, "FooBar"), found("Foo Bar", false, false));
+        assert_eq!(matched(&lib, "foo_bar"), found("Foo Bar", false, false));
+    }
+
+    #[test]
+    fn the_style_word_split_follows_the_ui_regular_expression() {
+        // /^(.+?)[-,\s]+([A-Za-z]+)$/
+        assert_eq!(split_style_word("Arial-Bold"), Some(("Arial", "Bold")));
+        assert_eq!(split_style_word("Arial - Bold"), Some(("Arial", "Bold")));
+        assert_eq!(split_style_word("Foo-Bar-Bold"), Some(("Foo-Bar", "Bold")));
+        assert_eq!(split_style_word("Foo,Bar"), Some(("Foo", "Bar")));
+        assert_eq!(split_style_word("ArialBold"), None);
+        assert_eq!(split_style_word("Arial-"), None);
+        assert_eq!(split_style_word("Arial-Bold9"), None);
+        assert_eq!(split_style_word("-Bold"), None);
+        assert_eq!(split_style_word("--Bold"), Some(("-", "Bold")));
+        assert_eq!(split_style_word("字体-Bold"), Some(("字体", "Bold")));
+        assert_eq!(split_style_word("Foo\nBar-Bold"), None);
+    }
+
+    #[test]
+    fn the_glued_style_split_follows_the_ui_regular_expression() {
+        // /^(.+?)(BoldItalic|BoldOblique|Bold|Italic|Oblique)(?:PSMT|MT|PS)?$/i
+        assert_eq!(split_glued_style("ArialBold"), Some(("Arial", "Bold")));
+        assert_eq!(
+            split_glued_style("ArialBoldItalicMT"),
+            Some(("Arial", "BoldItalic"))
+        );
+        assert_eq!(
+            split_glued_style("arialboldobliqueps"),
+            Some(("arial", "boldoblique"))
+        );
+        assert_eq!(
+            split_glued_style("Arial-BOLDPSMT"),
+            Some(("Arial-", "BOLD"))
+        );
+        assert_eq!(split_glued_style("Bold"), None);
+        assert_eq!(split_glued_style("ArialBolder"), None);
+        assert_eq!(
+            split_glued_style("ArialBoldBold"),
+            Some(("ArialBold", "Bold"))
+        );
+        assert_eq!(split_glued_style("字体Bold"), Some(("字体", "Bold")));
+    }
+
+    #[test]
+    fn style_words_mean_what_the_ui_table_says() {
+        assert_eq!(style_of(""), Some((false, false)));
+        assert_eq!(style_of("Regular"), Some((false, false)));
+        assert_eq!(style_of("RomanMT"), Some((false, false)));
+        assert_eq!(style_of("Book"), Some((false, false)));
+        assert_eq!(style_of("MT"), Some((false, false)));
+        assert_eq!(style_of("Bold"), Some((true, false)));
+        assert_eq!(style_of("BoldPSMT"), Some((true, false)));
+        assert_eq!(style_of("Oblique"), Some((false, true)));
+        assert_eq!(style_of("BoldOblique"), Some((true, true)));
+        assert_eq!(style_of("Black"), None);
+        assert_eq!(style_of("Narrow"), None);
     }
 
     #[test]

@@ -27,6 +27,8 @@ import type {
   EngineRestored,
   FidelityCheckParams,
   FidelityResult,
+  FontDocumentParams,
+  FontDocumentResult,
   FontSystemResult,
   HistoryJumpParams,
   HistoryList,
@@ -82,6 +84,7 @@ import type { ComponentValues, PlaceableComponent } from '../document/components
 import type {
   DocumentEditor,
   EditFeedback,
+  PageFontList,
   PageTransform,
   StyleInfo,
   TextFontChange,
@@ -1673,6 +1676,7 @@ export class EngineSession implements EditorHost {
       },
       setFill: (objectIds, color) => on((document) => this.setFill(document, objectIds, color)),
       listFonts: () => this.systemFonts(),
+      documentFonts: (pages) => this.documentFonts(id, pages),
       setTextFont: (objectId, change, feedback) =>
         on((document) => this.setTextFont(document, objectId, change, feedback)),
       reorder: (objectIds, op) => on((document) => this.reorder(document, objectIds, op)),
@@ -1916,6 +1920,44 @@ export class EngineSession implements EditorHost {
       if (this.fontList === request) this.fontList = null;
     });
     return request;
+  }
+
+  /**
+   * 这几页（页序号）用到的字体（`font.document`，字体面板用）。只读：不排进修改的队列（排进去会让后面的修改等着
+   * 它），但先等调用时已经排着的修改都有了结果再问，查到的是改完的样子。页序号在调用时就换成页本身：等的时候
+   * 页挪了位置也还是这几页；等完了删掉的页不问。结果里的页序号是回来时的页序号，删掉了的页没有。
+   * 文档关了、引擎正在重启时拒绝；等完之后问的页一页都不在了（删光了，或者引擎重启换了页面的记录）也拒绝，
+   * 免得把“没查到”当成“没有字体”。
+   */
+  private async documentFonts(
+    documentId: string,
+    indexes: readonly number[],
+  ): Promise<readonly PageFontList[]> {
+    const document = this.documents.get(documentId);
+    if (!document) throw new Error(t.fonts.documentGone);
+    const wanted = [...new Set(indexes.flatMap((index) => document.pages[index] ?? []))];
+    if (wanted.length === 0) return [];
+    await document.queue;
+    if (this.documents.get(documentId) !== document) throw new Error(t.fonts.documentGone);
+    const docId = document.docId;
+    if (docId === null) {
+      const restarting: RpcError = {
+        code: ERROR_CODE.E_ENGINE_RESTARTED,
+        message: t.fonts.engineRestarting,
+      };
+      throw restarting;
+    }
+    // 排队期间删掉了的页不问
+    const pages = wanted.filter((page) => document.pages.includes(page));
+    if (pages.length === 0) throw new Error(t.fonts.pagesGone);
+    const params: FontDocumentParams = { docId, pageIds: pages.map((page) => page.pageId) };
+    const result = await this.transport.request<FontDocumentResult>(METHOD.FONT_DOCUMENT, params);
+    // 问的时候页又挪了位置、删了：页序号按现在的算，删掉了的页不报
+    return result.pages.flatMap((entry) => {
+      const page = pages.find((candidate) => candidate.pageId === entry.pageId);
+      const index = page ? document.pages.indexOf(page) : -1;
+      return index < 0 ? [] : [{ page: index, fonts: entry.fonts }];
+    });
   }
 
   /**

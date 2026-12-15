@@ -25,6 +25,7 @@ export const METHOD = {
   EDIT_SET_TEXT_FONT: 'edit.setTextFont',
   EDIT_SET_STYLE: 'edit.setStyle',
   FONT_SYSTEM: 'font.system',
+  FONT_DOCUMENT: 'font.document',
   EDIT_Z_ORDER: 'edit.zOrder',
   EDIT_DELETE: 'edit.delete',
   PAGE_ROTATE: 'page.rotate',
@@ -107,4 +108,5 @@ export const ERROR_CODE = {
 
 /** `obj.list` 一次最多返回的条数；对象更多的页面用 `offset` 分几次取（《接口协议》5.3）。 */
 export const OBJ_LIST_MAX = 2000 as const;
+export const FONT_DOCUMENT_MAX_PAGES = 100 as const;
 export const MAX_IMAGE_FILE_BYTES = 25165824 as const;

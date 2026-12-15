@@ -1,4 +1,4 @@
-import type { FontChoice, SystemFont } from '@magpdf/protocol';
+import type { DocumentFont, FontChoice, SystemFont } from '@magpdf/protocol';
 import type { Point, Rect } from '../geometry';
 import type { ComponentValues, PlaceableComponent } from './components';
 import type { Matrix } from './pageSpace';
@@ -30,6 +30,13 @@ export interface TextInfo {
 export interface StyleInfo {
   readonly fill: string | null;
   readonly stroke: string | null;
+}
+
+/** 一页上用到的字体（字体面板用）：引擎排好的顺序，一款字体（名字加状态）一项。 */
+export interface PageFontList {
+  /** 页序号 */
+  readonly page: number;
+  readonly fonts: readonly DocumentFont[];
 }
 
 /** 改普通文字对象的字体、字号：至少给一样，两样都给时算一步。 */
@@ -105,6 +112,12 @@ export interface DocumentEditor {
    * 一次，之后用缓存；问不到时拒绝，下一次再问。
    */
   listFonts?(): Promise<readonly SystemFont[]>;
+  /**
+   * 这几页上用到的字体（`font.document`，字体面板用）：每页一项，顺序和 `pages` 一样；`pages` 是页序号，一次最多
+   * 100 页，不能重复。只读：不进编辑队列、不产生历史记录，但会等这份文档排着的修改都发出去再问，查到的是修改之后的
+   * 样子。等的时候被删掉的页不问，也不在结果里；文档关了、引擎在重启、问的页一页都不在了时拒绝。
+   */
+  documentFonts?(pages: readonly number[]): Promise<readonly PageFontList[]>;
   /**
    * 改普通文字对象的字体、字号（`edit.setTextFont`，文字内容、位置、颜色不变）。文本组件的字体在组件参数里，
    * 用 {@link updateComponent}。不能改的（文字不能编辑、字体不许嵌入、字体里缺字）由 `feedback.failed` 说明原因；

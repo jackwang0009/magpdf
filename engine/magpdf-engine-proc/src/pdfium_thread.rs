@@ -22,6 +22,7 @@ use magpdf_engine::edit::{
     Change, EditError, FontRequest, History, HitMode, ObjectId, ObjectStyle, ObjectSummary,
     ObjectText, Session, TextFontOutcome, TextOutcome, ZOrder,
 };
+use magpdf_engine::fonts::{FontCache, PageFont};
 use magpdf_engine::image_component::{ImageAsset, ImageKind};
 use magpdf_engine::ocr_layer::OcrLayer;
 use magpdf_engine::save::{SaveError, write_replacing};
@@ -360,6 +361,12 @@ pub enum Job {
         page_ids: Vec<u32>,
         reply: Reply<Vec<PageKind>>,
     },
+    /// 这几页页面内容用到的字体（`font.document`），按 `page_ids` 的顺序。
+    FontDocument {
+        doc_id: u32,
+        page_ids: Vec<u32>,
+        reply: Reply<FontScan>,
+    },
     Thumbnail {
         doc_id: u32,
         page_id: u32,
@@ -566,6 +573,7 @@ impl EngineHandle {
                     background: VecDeque::new(),
                     queued: HashSet::new(),
                     kinds: VecDeque::new(),
+                    fonts: VecDeque::new(),
                     thumbnails: VecDeque::new(),
                     snapshots,
                     history_limit: None,
@@ -580,6 +588,7 @@ impl EngineHandle {
                             // 队列空了：做一项后台工作，做完马上回头看有没有新任务。
                             if state.thumbnail_step()
                                 || state.kinds_step()
+                                || state.fonts_step()
                                 || state.background_step()
                             {
                                 continue;
@@ -1028,6 +1037,23 @@ impl EngineHandle {
         .await
     }
 
+    /// 这几页页面内容用到的字体（《接口协议》6.10 `font.document`），按 `page_ids` 的顺序；有一页不存在就整个
+    /// 报错。每页的结果按页缓存（页面内容变了才重新查）：缓存里都有的马上回答，有没查过的页等 PDFium 线程空闲
+    /// 时一页一页查，中间来了新任务（渲染、取对象）先做新任务，和 [`Self::page_kinds`] 一样。
+    /// 返回的字体还没有和这台电脑上的字体对过（[`magpdf_engine::fonts::Classifier`]）。
+    pub async fn document_fonts(
+        &self,
+        doc_id: u32,
+        page_ids: Vec<u32>,
+    ) -> std::result::Result<FontScan, EngineError> {
+        self.ask(|reply| Job::FontDocument {
+            doc_id,
+            page_ids,
+            reply,
+        })
+        .await
+    }
+
     /// 页面面板的缩略图：放进 `width` × `height` 像素的框里。和 [`Self::page_kinds`] 一样等 PDFium 线程
     /// 空闲时才画，不耽误瓦片；排在页面判断、后台保真校验前面。
     pub async fn thumbnail(
@@ -1077,6 +1103,8 @@ struct PdfiumState {
     queued: HashSet<(u32, usize)>,
     /// 等着在空闲时判断的 `ocr.pageKinds`，按到达的先后。排在保真校验前面：界面等着它开始自动识别。
     kinds: VecDeque<PendingKinds>,
+    /// 缓存里还没有全部结果的 `font.document`，按到达的先后。缓存里都有的当场回答，不排队。
+    fonts: VecDeque<PendingFonts>,
     /// 排着的缩略图，空闲时一张一张画。
     thumbnails: VecDeque<PendingThumbnail>,
     /// 自动备份；`None` 时不做。
@@ -1093,6 +1121,21 @@ struct PendingKinds {
     page_ids: Vec<u32>,
     kinds: Vec<PageKind>,
     reply: Reply<Vec<PageKind>>,
+}
+
+/// 排着队的 `font.document`：缓存里没有的页空闲时一页一页查（[`PdfiumState::fonts_step`]）。
+struct PendingFonts {
+    doc_id: u32,
+    page_ids: Vec<u32>,
+    reply: Reply<FontScan>,
+}
+
+/// `font.document` 在 PDFium 线程上查到的结果：文档当时的版本号，加上每页（按请求的先后）用到的字体。
+/// 字体还没有和这台电脑上的字体对过，那一步放在线程外面做（见 [`magpdf_engine::fonts::Classifier`]）。
+#[derive(Debug, Clone)]
+pub struct FontScan {
+    pub version: u64,
+    pub pages: Vec<(u32, Vec<PageFont>)>,
 }
 
 struct PendingThumbnail {
@@ -1160,6 +1203,17 @@ impl PdfiumState {
                 reply,
             } => {
                 self.queue_page_kinds(doc_id, page_ids, reply);
+            }
+            Job::FontDocument {
+                doc_id,
+                page_ids,
+                reply,
+            } => {
+                self.queue_font_scan(PendingFonts {
+                    doc_id,
+                    page_ids,
+                    reply,
+                });
             }
             Job::Thumbnail {
                 doc_id,
@@ -1248,6 +1302,7 @@ impl PdfiumState {
             } => {
                 // 修改已经做了，页面列表取不出来也不算命令失败：不带列表，界面自己再问
                 let outcome = self.edit(doc_id, base_version, op).map(|change| {
+                    self.forget_fonts(doc_id, &change);
                     let pages = change
                         .pages_changed
                         .then(|| self.snapshot(doc_id, None).ok().map(|(_, pages)| pages))
@@ -1358,6 +1413,9 @@ impl PdfiumState {
                     }
                     Ok(d.session.set_text(id, &text)?)
                 });
+                if let Ok((change, _)) = &outcome {
+                    self.forget_fonts(doc_id, change);
+                }
                 self.report_new_verdicts(doc_id);
                 if outcome.is_ok()
                     && let Ok(d) = self.find_mut(doc_id)
@@ -1386,6 +1444,9 @@ impl PdfiumState {
                     }
                     Ok(d.session.set_text_font(id, font.as_ref(), size)?)
                 });
+                if let Ok((change, _)) = &outcome {
+                    self.forget_fonts(doc_id, change);
+                }
                 self.report_new_verdicts(doc_id);
                 if outcome.is_ok()
                     && let Ok(d) = self.find_mut(doc_id)
@@ -1571,6 +1632,7 @@ impl PdfiumState {
             dirty_since: (from_snapshot || draft).then(Instant::now),
             snapshot_version: from_snapshot.then_some(session.version()),
             last_snapshot: None,
+            fonts: FontCache::default(),
             session,
         };
         let info = info(&entry);
@@ -1986,6 +2048,84 @@ impl PdfiumState {
         });
     }
 
+    /// 先确认页都在（不在的马上报错），缓存里都有的当场回答，否则排进 `fonts`，空闲时一页一页查
+    /// （[`Self::fonts_step`]）。
+    fn queue_font_scan(&mut self, pending: PendingFonts) {
+        match self.font_step(&pending, false) {
+            Ok(None) => self.fonts.push_back(pending),
+            Ok(Some(scan)) => {
+                let _ = pending.reply.send(Ok(scan));
+            }
+            Err(error) => {
+                let _ = pending.reply.send(Err(error));
+            }
+        }
+    }
+
+    /// 查排在最前面的那个 `font.document` 的下一页。没有排着的返回 false。
+    fn fonts_step(&mut self) -> bool {
+        let Some(pending) = self.fonts.pop_front() else {
+            return false;
+        };
+        match self.font_step(&pending, true) {
+            Ok(None) => self.fonts.push_front(pending),
+            Ok(Some(scan)) => {
+                let _ = pending.reply.send(Ok(scan));
+            }
+            Err(error) => {
+                let _ = pending.reply.send(Err(error));
+            }
+        }
+        true
+    }
+
+    /// 往前做一步：页都还在才继续（排队期间文档关了、页没了，照样报错）；`scan` 为真时先查一页缓存里没有的；
+    /// 每一页都在缓存里了就把结果交出去，没有就是还没做完（`None`）。结果是一口气从缓存里取出来的，所以版本号
+    /// 和各页的字体是同一个时刻的：排队期间文档被改了，改到的页缓存作废，会重新查。
+    fn font_step(
+        &mut self,
+        pending: &PendingFonts,
+        scan: bool,
+    ) -> std::result::Result<Option<FontScan>, EngineError> {
+        let doc_id = pending.doc_id;
+        let d = self.find_mut(doc_id)?;
+        if let Some(&page_id) = pending
+            .page_ids
+            .iter()
+            .find(|&&page_id| !d.session.has_page(page_id as usize))
+        {
+            return Err(EngineError::NoPage { doc_id, page_id });
+        }
+        if scan
+            && let Some(&page_id) = pending
+                .page_ids
+                .iter()
+                .find(|&&page_id| !d.fonts.contains(page_id as usize))
+        {
+            d.fonts
+                .fonts_of(d.session.document(), page_id as usize)
+                .map_err(|error| EngineError::Render(error.to_string()))?;
+        }
+        let mut pages = Vec::with_capacity(pending.page_ids.len());
+        for &page_id in &pending.page_ids {
+            let Some(fonts) = d.fonts.cached(page_id as usize) else {
+                return Ok(None);
+            };
+            pages.push((page_id, fonts.to_vec()));
+        }
+        Ok(Some(FontScan {
+            version: d.session.version(),
+            pages,
+        }))
+    }
+
+    /// 一次修改（命令、撤销、重做）动过的页，缓存里的字体作废。
+    fn forget_fonts(&mut self, doc_id: u32, change: &Change) {
+        if let Ok(d) = self.find_mut(doc_id) {
+            d.fonts.invalidate_change(change);
+        }
+    }
+
     fn queue_thumbnail(&mut self, pending: PendingThumbnail) {
         if !(1..=1024).contains(&pending.width) || !(1..=1024).contains(&pending.height) {
             let _ = pending.reply.send(Err(EngineError::InvalidArgument(
@@ -2113,6 +2253,8 @@ struct OpenDoc {
     snapshot_version: Option<u64>,
     /// 上次写（或者试着写）自动备份的时刻。
     last_snapshot: Option<Instant>,
+    /// 每页用到的字体（`font.document`），页面内容变了就作废（[`PdfiumState::forget_fonts`]）。
+    fonts: FontCache,
 }
 
 impl OpenDoc {

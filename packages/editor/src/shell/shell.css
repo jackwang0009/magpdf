@@ -2204,6 +2204,153 @@ button.mg-history-step:not(:disabled):hover {
 .mg-ocr-line-copy:hover {
   color: var(--mg-text);
 }
+/* 字体面板：顶上一行进度或汇总，中间是列表（自己滚动），缺失的说明贴在最下面。警告色用查找高亮的黄（没有单独的警告色变量） */
+.mg-fonts-panel .mg-panel-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mg-fonts-summary {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
+}
+/* 查完了：“共 5 款字体”和“，1 款缺失”是一句话，排在一行里（扫描中是字在上、进度条在下） */
+.mg-fonts-summary.is-done {
+  flex-direction: row;
+  flex-wrap: wrap;
+  gap: 0;
+}
+.mg-fonts-summary-missing {
+  color: var(--mg-search-highlight);
+}
+.mg-fonts-progress {
+  height: 3px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--mg-input);
+}
+.mg-fonts-progress-bar {
+  height: 100%;
+  background: var(--mg-accent);
+}
+.mg-fonts-failed {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--mg-danger);
+}
+.mg-fonts-failed-text {
+  flex: 1;
+  min-width: 0;
+}
+.mg-fonts-retry {
+  flex: none;
+  min-height: 24px;
+  padding: 0 10px;
+  border: 1px solid var(--mg-line);
+  border-radius: 3px;
+  background: var(--mg-cell-background);
+  color: var(--mg-text);
+  font: inherit;
+}
+.mg-fonts-retry:hover {
+  background: var(--mg-control-active);
+}
+.mg-fonts-list {
+  flex: 1 1 auto;
+  min-height: 60px;
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  list-style: none;
+  border: 1px solid var(--mg-line);
+  border-radius: 2px;
+  background: var(--mg-input);
+}
+/* 每行固定两层：上一层是名字（放不下用省略号）和状态标签，下一层是用在哪些页、几处（小一号、淡一点，放不下时换行） */
+.mg-fonts-row {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding: 4px 6px;
+  border: none;
+  border-left: 2px solid transparent;
+  background: transparent;
+  color: var(--mg-text);
+  font: inherit;
+  text-align: start;
+  cursor: default;
+}
+.mg-fonts-row:hover,
+.mg-fonts-row.is-selected {
+  background: var(--mg-control-active);
+}
+.mg-fonts-row.is-selected {
+  border-left-color: var(--mg-accent);
+}
+.mg-fonts-row:focus-visible {
+  outline: 2px solid var(--mg-accent);
+  outline-offset: -2px;
+}
+.mg-fonts-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.mg-fonts-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mg-fonts-state {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 4px;
+  border: 1px solid var(--mg-line);
+  border-radius: 2px;
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
+  white-space: nowrap;
+}
+.mg-fonts-state.is-missing {
+  border-color: var(--mg-search-highlight);
+  color: var(--mg-search-highlight);
+}
+.mg-fonts-usage {
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
+}
+.mg-fonts-notice {
+  flex: none;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px 8px;
+  border-left: 3px solid var(--mg-search-highlight);
+  background: color-mix(in srgb, var(--mg-search-highlight) 16%, transparent);
+  font-size: var(--mg-font-size-small);
+  line-height: 1.5;
+}
+.mg-fonts-notice > svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--mg-search-highlight);
+}
+.mg-fonts-notice p {
+  margin: 0;
+}
 /* 批量生成（《交互设计》6.5） */
 .mg-batch-dialog {
   width: 560px;

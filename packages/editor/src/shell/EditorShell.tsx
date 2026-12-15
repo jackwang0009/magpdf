@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { DockviewApi } from 'dockview-react';
+import type { DockviewApi, IDockviewPanel } from 'dockview-react';
 import { cssVar } from '@magpdf/ui';
 import { runBenchmark } from '../canvas/benchmark';
 import type { BenchmarkResult } from '../canvas/benchmark';
@@ -383,6 +383,9 @@ export function EditorShell({
         case 'window.togglePanels':
           store.getState().togglePanelsHidden();
           return true;
+        case 'window.fontsPanel':
+          showInRightDock('fonts');
+          return true;
         case 'window.resetWorkspace':
           if (persist) clearSavedWorkspace(persist, workspaceId);
           applyLayout(builtinWorkspace(workspaceId, sizeOf(rootRef.current)));
@@ -609,13 +612,40 @@ export function EditorShell({
       store.getState().setComponentPanelMode(mode);
     };
 
-    /** 识别面板放在右侧停靠区（「货代单证」的右下组、「基础」的右侧组）里做一个标签；已经开着就切过去。 */
-    const showRecognitionPanel = () => {
+    /**
+     * 识别、字体面板放在右侧停靠区（「货代单证」的右下组、「基础」的右侧组）里做一个标签；已经开着就切过去。
+     * 图标条里不再列它。找不到右侧的组时退回在右边另开一列。
+     */
+    /**
+     * 把面板的标签滚到看得见。右边一组里标签多了一行放不下时，dockview 会把当前标签滚出来，但那时“还有几个
+     * 标签”的下拉按钮还没出现；按钮一出现，标签栏窄了一截，刚滚出来的标签又被切掉半个（新开的“字体”就是）。
+     * 所以标签栏的宽度变了就再滚一次，只盯一小会儿。
+     */
+    const revealTab = (panel: IDockviewPanel) => {
+      requestAnimationFrame(() => {
+        const tab = panel.view.tab.element;
+        const target = tab.closest<HTMLElement>('.dv-tab') ?? tab;
+        const reveal = () => {
+          if (target.isConnected && typeof target.scrollIntoView === 'function') {
+            target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+          }
+        };
+        reveal();
+        const strip = target.parentElement;
+        if (!strip || typeof ResizeObserver === 'undefined') return;
+        const observer = new ResizeObserver(reveal);
+        observer.observe(strip);
+        setTimeout(() => observer.disconnect(), 1000);
+      });
+    };
+
+    const showInRightDock = (id: 'recognition' | 'fonts') => {
       const api = apiRef.current;
       if (!api) return;
-      const existing = api.getPanel('recognition');
+      const existing = api.getPanel(id);
       if (existing) {
         existing.api.setActive();
+        revealTab(existing);
         return;
       }
       const group =
@@ -623,20 +653,23 @@ export function EditorShell({
         api.getGroup(RIGHT_GROUP) ??
         api.groups.find((g) => g.id.startsWith('right'));
       if (!group) {
-        openPanel('recognition');
+        addPanelAtRight(id);
         return;
       }
-      api.addPanel({
-        id: 'recognition',
-        component: 'recognition',
-        title: panelTitle('recognition'),
+      const added = api.addPanel({
+        id,
+        component: id,
+        title: panelTitle(id),
         position: { referenceGroup: group.id, direction: 'within' },
       });
+      revealTab(added);
       const collapsed = store.getState().collapsedPanels;
-      if (collapsed.includes('recognition')) {
-        store.getState().setCollapsedPanels(collapsed.filter((id) => id !== 'recognition'));
+      if (collapsed.includes(id)) {
+        store.getState().setCollapsedPanels(collapsed.filter((panel) => panel !== id));
       }
     };
+
+    const showRecognitionPanel = () => showInRightDock('recognition');
 
     /** 菜单“文字 > 字符… / 段落…”：打开面板并切过去；已经开着只是切过去。图标条里不再列它。 */
     const showTextPanel = (id: 'character' | 'paragraph') => {
@@ -647,7 +680,8 @@ export function EditorShell({
       }
     };
 
-    const openPanel = (id: PanelId) => {
+    /** 在右侧新开一列放面板；已经开着就切过去 */
+    const addPanelAtRight = (id: PanelId) => {
       const api = apiRef.current;
       if (!api || api.getPanel(id)) {
         api?.getPanel(id)?.api.setActive();
@@ -662,6 +696,15 @@ export function EditorShell({
           ? { position: { referenceGroup: reference.id, direction: 'right' as const } }
           : {}),
       });
+    };
+
+    /**
+     * 图标条里点了一个面板、或者菜单里要打开它。字体面板和菜单一样做成右侧停靠区里的标签，
+     * 别的面板在右边另开一列。
+     */
+    const openPanel = (id: PanelId) => {
+      if (id === 'fonts') showInRightDock(id);
+      else addPanelAtRight(id);
     };
 
     return {

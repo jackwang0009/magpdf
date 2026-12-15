@@ -1037,4 +1037,98 @@ describe('外壳：编辑文字时的按键', () => {
       }
     });
   });
+
+  describe('字体面板', () => {
+    /** 点菜单“窗口”里的一项。 */
+    function chooseWindowMenu(label: string) {
+      const menu = [...document.querySelectorAll<HTMLButtonElement>('.mg-menu')].find(
+        (button) => button.textContent === t.menu.window,
+      )!;
+      act(() => menu.click());
+      const entry = [...document.querySelectorAll<HTMLButtonElement>('.mg-menu-item')].find(
+        (button) => button.querySelector('.mg-menu-label')?.textContent === label,
+      )!;
+      act(() => entry.click());
+    }
+
+    /** 引擎打开的文档：查字体时每页回一款缺失的字体 */
+    function fontsHost(): EditorHost {
+      return {
+        ...hostWith(undefined, []),
+        documentEditor: () =>
+          ({
+            documentFonts: (pages: readonly number[]) =>
+              Promise.resolve(
+                pages.map((page) => ({
+                  page,
+                  fonts: [{ name: 'Foo-Regular', state: 'missing', uses: 1 }],
+                })),
+              ),
+          }) as unknown as DocumentEditor,
+      };
+    }
+
+    const stripButton = () =>
+      document.querySelector<HTMLButtonElement>(
+        `.mg-strip-btn[aria-label="${format(t.panelActions.openPanel, { name: t.panels.fonts })}"]`,
+      );
+    const panels = () => document.querySelectorAll<HTMLElement>('.mg-fonts-panel');
+
+    it('图标条里有字体面板；菜单“窗口 > 字体”把它做成右下组里的一个标签打开，图标条里不再列它；再点不会多开一个', async () => {
+      const { store, restore } = await mountTextTool('doc', fontsHost());
+      try {
+        expect(store.getState().collapsedPanels).toContain('fonts');
+        expect(stripButton()).not.toBeNull();
+        expect(panels()).toHaveLength(0);
+
+        chooseWindowMenu(t.menuItems.fontsPanel);
+        await settle();
+        expect(panels()).toHaveLength(1);
+        expect(store.getState().collapsedPanels).not.toContain('fonts');
+        expect(stripButton()).toBeNull();
+        // 和图层、页面、历史记录在同一个组里（组里的标签头列着它们）
+        const tabs = panels()[0]!.closest('.dv-groupview')!.textContent ?? '';
+        expect(tabs).toContain(t.panels.fonts);
+        expect(tabs).toContain(t.panels.layers);
+        // 面板挂上就开始查，列出这份文档用到的字体
+        expect(document.querySelectorAll('.mg-fonts-row')).toHaveLength(1);
+        expect(document.querySelector('.mg-fonts-summary')?.textContent).toBe(
+          '共 1 款字体，1 款缺失',
+        );
+
+        chooseWindowMenu(t.menuItems.fontsPanel);
+        await settle();
+        expect(panels()).toHaveLength(1);
+      } finally {
+        restore();
+      }
+    });
+
+    it('点图标条里的字体图标：和菜单一样，做成右下组里的标签', async () => {
+      const { store, restore } = await mountTextTool('doc', fontsHost());
+      try {
+        act(() => stripButton()!.click());
+        await settle();
+        expect(panels()).toHaveLength(1);
+        expect(store.getState().collapsedPanels).not.toContain('fonts');
+        expect(panels()[0]!.closest('.dv-groupview')!.textContent).toContain(t.panels.layers);
+      } finally {
+        restore();
+      }
+    });
+
+    it('模拟文档（宿主不认得）：打开字体面板说看不到字体', async () => {
+      const { restore } = await mountTextTool('doc', undefined);
+      try {
+        chooseWindowMenu(t.menuItems.fontsPanel);
+        await settle();
+        expect(panels()).toHaveLength(1);
+        expect(panels()[0]!.querySelector('.mg-fonts-unavailable')?.textContent).toBe(
+          t.fonts.unavailable,
+        );
+      } finally {
+        restore();
+      }
+    });
+  });
 });

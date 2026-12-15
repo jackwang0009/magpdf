@@ -239,6 +239,7 @@ names! {
         EDIT_SET_TEXT_FONT = "edit.setTextFont";
         EDIT_SET_STYLE = "edit.setStyle";
         FONT_SYSTEM = "font.system";
+        FONT_DOCUMENT = "font.document";
         EDIT_Z_ORDER = "edit.zOrder";
         EDIT_DELETE = "edit.delete";
         PAGE_ROTATE = "page.rotate";
@@ -1222,6 +1223,73 @@ pub struct SystemFont {
 #[ts(export)]
 pub struct FontSystemResult {
     pub fonts: Vec<SystemFont>,
+}
+
+/// `font.document` 的参数：查这几页的页面内容用到了哪些字体（字体面板）。只读，不要 `baseVersion`。
+/// 界面一批一批地问完整份文档。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct FontDocumentParams {
+    pub doc_id: u32,
+    /// 要查的页，1–[`FONT_DOCUMENT_MAX_PAGES`] 个，不许重复。
+    pub page_ids: Vec<u32>,
+}
+
+/// `font.document` 一次最多查多少页。
+pub const FONT_DOCUMENT_MAX_PAGES: usize = 100;
+
+/// 文档里一款字体的状态（`font.document`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum FontState {
+    /// 字体嵌在文档里，名字没有子集前缀。
+    Embedded,
+    /// 字体嵌在文档里，名字带子集前缀（`ABCDEF+`）：只嵌入了用到的字。
+    Subset,
+    /// 没有嵌入，是 PDF 的 14 款标准字体，阅读器都自带。
+    Standard,
+    /// 没有嵌入，这台电脑上有这款字体。
+    System,
+    /// 没有嵌入，这台电脑上也没有：显示用的是替代字体。
+    Missing,
+}
+
+/// 一页上用到的一款字体（`font.document`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DocumentFont {
+    /// PDF 里的字体名（BaseFont），去掉子集前缀。没有名字的（Type3 之类）是空字符串。
+    pub name: String,
+    pub state: FontState,
+    /// 名字对上的系统字体族名，和 `font.system` 的 `family` 同一个叫法；对不上就没有。
+    /// `state` 是 `system` 时一定有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub family: Option<String>,
+    /// 这一页上用这款字体的文字对象个数（Form XObject 里面的也算）。
+    pub uses: u32,
+}
+
+/// 一页用到的字体（`font.document`）：同一款（`name` 和 `state` 都相同）只出一项，按 `name` 的码点顺序排。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PageFonts {
+    pub page_id: u32,
+    pub fonts: Vec<DocumentFont>,
+}
+
+/// `font.document` 的返回值：`pages` 和参数里的 `pageIds` 一一对应、顺序相同。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct FontDocumentResult {
+    /// 查的时候文档的版本号。
+    pub version: u32,
+    pub pages: Vec<PageFonts>,
 }
 
 /// `edit.transform` 的参数。
@@ -2385,6 +2453,11 @@ mod tests {
             "/** `obj.list` 一次最多返回的条数；对象更多的页面用 `offset` 分几次取（《接口协议》5.3）。 */\n",
         );
         writeln!(out, "export const OBJ_LIST_MAX = {OBJ_LIST_MAX} as const;").unwrap();
+        writeln!(
+            out,
+            "export const FONT_DOCUMENT_MAX_PAGES = {FONT_DOCUMENT_MAX_PAGES} as const;"
+        )
+        .unwrap();
         writeln!(
             out,
             "export const MAX_IMAGE_FILE_BYTES = {MAX_IMAGE_FILE_BYTES} as const;"

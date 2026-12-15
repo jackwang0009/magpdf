@@ -12,6 +12,7 @@ import { DocumentTab, DocumentsWatermark } from './DocumentTab';
 import { useEditorHost } from './editorHost';
 import { CharacterPanel } from './panels/CharacterPanel';
 import { ComponentsPanel, ComponentStrip } from './panels/ComponentsPanel';
+import { FontsPanel } from './panels/FontsPanel';
 import { LayersPanel } from './panels/LayersPanel';
 import { PagesPanel } from './panels/PagesPanel';
 import { ParagraphPanel } from './panels/ParagraphPanel';
@@ -77,6 +78,7 @@ const COMPONENTS: Record<string, React.FunctionComponent<IDockviewPanelProps>> =
   swatches: () => <Placeholder name={t.panels.swatches} phase="P3" />,
   info: () => <Placeholder name={t.panels.info} />,
   recognition: RecognitionPanel,
+  fonts: FontsPanel,
   strip: ComponentStrip,
   'right-strip': RightStrip,
 };

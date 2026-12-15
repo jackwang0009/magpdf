@@ -73,6 +73,7 @@ export const zhCN = {
     saveWorkspace: '存储工作区…',
     resetWorkspace: '重置工作区布局',
     componentsPanel: '组件',
+    fontsPanel: '字体',
     manual: '用户手册',
     about: '关于 MagPDF',
   },
@@ -685,6 +686,58 @@ export const zhCN = {
     lineHeightRange: '行距要在 {min}–{max} 之间',
     lineHeightUnit: '倍',
     textObject: '原有文字的对齐和行距暂时不能改',
+  },
+  /** 字体面板（方案 8.5）：文档页面内容里用到的字体，一款一行 */
+  fonts: {
+    noDocument: '没有打开的文档',
+    /** 模拟文档（不是引擎打开的）查不了 */
+    unavailable: '这份文档不是引擎打开的，看不到字体。打开 PDF 文件之后，这里会列出它用到的字体。',
+    list: '文档里用到的字体',
+    /** 正在查：已经查了几页 */
+    scanning: '已查 {done} / {total} 页…',
+    summary: '共 {count} 款字体',
+    /** 接在“共 n 款字体”后面，用警告色 */
+    summaryMissing: '，{count} 款缺失',
+    none: '这份文档里没有用到字体',
+    failed: '字体列表读不出来',
+    retry: '重试',
+    /** 读字体列表没有成功的原因（会话给的，放在“读不出来”的悬停说明里） */
+    documentGone: '文档已经关闭',
+    engineRestarting: '引擎正在重启，请稍后再试',
+    pagesGone: '要查的页已经变了',
+    /** 名字是空的（Type3 之类） */
+    unnamed: '没有名字的字体（Type3）',
+    /** 对上了系统字体：族名在前，PDF 里的名字在括号里 */
+    nameWithFamily: '{family}（{name}）',
+    state: {
+      embedded: '已嵌入',
+      subset: '已嵌入（子集）',
+      standard: '未嵌入 · 标准字体',
+      system: '未嵌入 · 电脑上有',
+      missing: '缺失',
+    },
+    /** 状态标签的悬停说明，一句话 */
+    stateTitle: {
+      embedded: '字体在文档里，换一台电脑也是这个样子。',
+      subset: '文档里只有用到的那些字；用这款字体改字、加字时，没有的字会换一款字体。',
+      standard: '文档里没有带这款字体，阅读器都自带相近的字体，显示基本一致。',
+      system: '文档里没有带这款字体，现在用的是这台电脑上的；别的电脑上没有的话显示会不一样。',
+      missing:
+        '文档里没有带这款字体，这台电脑上也没有，现在显示用的是替代字体，打印出来、别人打开时可能不一样。',
+    },
+    /** 用到的页：连续的页并成一段 */
+    pagesList: '第 {pages} 页',
+    /** 超过六段时只写前六段 */
+    pagesMany: '第 {pages} 等 {n} 页',
+    pageSeparator: '、',
+    rangeDash: '–',
+    /** 第二行：用到的页。文字对象的个数不写：一段话可能是很多个对象，用户看不懂这个数 */
+    usage: '{pages}',
+    /** 列表下面的说明：有字体缺失时 */
+    missingNotice:
+      '有 {count} 款字体缺失：显示用的是替代字体。要让别的电脑上看到的一样，需要在这台电脑上装上这款字体，或者让发文件的人把字体嵌进去。',
+    missingNoticeMany:
+      '有 {count} 款字体缺失：显示用的是替代字体。要让别的电脑上看到的一样，需要在这台电脑上装上这几款字体，或者让发文件的人把字体嵌进去。',
   },
   layers: {
     filterPlaceholder: '筛选图层',

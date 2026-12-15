@@ -15,7 +15,8 @@ export type PanelId =
   | 'navigator'
   | 'swatches'
   | 'info'
-  | 'recognition';
+  | 'recognition'
+  | 'fonts';
 
 export const PANEL_IDS: readonly PanelId[] = [
   'components',
@@ -29,10 +30,17 @@ export const PANEL_IDS: readonly PanelId[] = [
   'swatches',
   'info',
   'recognition',
+  'fonts',
 ];
 
 /** 内置工作区里没放、需要时打开的面板（图标条里显示的默认集合） */
-export const STARTER_PANELS: readonly PanelId[] = ['character', 'paragraph', 'swatches', 'info'];
+export const STARTER_PANELS: readonly PanelId[] = [
+  'character',
+  'paragraph',
+  'swatches',
+  'info',
+  'fonts',
+];
 
 export const DOCUMENTS_GROUP_ID = 'documents';
 export const COMPONENTS_GROUP_ID = 'components';

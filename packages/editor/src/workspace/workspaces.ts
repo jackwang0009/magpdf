@@ -160,7 +160,7 @@ function freightWorkspace(size: WorkspaceSize): WorkspaceLayout {
     dockview,
     componentPanelMode: 'expanded',
     sideWidths: widths,
-    collapsedPanels: ['character', 'paragraph', 'swatches', 'info'],
+    collapsedPanels: ['character', 'paragraph', 'swatches', 'info', 'fonts'],
   };
 }
 
@@ -192,7 +192,7 @@ function basicWorkspace(size: WorkspaceSize): WorkspaceLayout {
     dockview,
     componentPanelMode: 'collapsed',
     sideWidths: widths,
-    collapsedPanels: ['character', 'paragraph', 'navigator', 'swatches', 'info'],
+    collapsedPanels: ['character', 'paragraph', 'navigator', 'swatches', 'info', 'fonts'],
   };
 }
 

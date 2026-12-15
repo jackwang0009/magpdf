@@ -284,6 +284,7 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
           command: 'window.resetWorkspace',
         },
         { id: 'togglePanels', label: t.menuItems.componentsPanel, command: 'window.togglePanels' },
+        { id: 'fontsPanel', label: t.menuItems.fontsPanel, command: 'window.fontsPanel' },
       ],
     },
     {

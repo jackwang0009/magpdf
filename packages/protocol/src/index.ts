@@ -10,6 +10,7 @@ import { PROTOCOL_VERSION } from './generated/constants';
 export {
   ERROR_CODE,
   EVENT,
+  FONT_DOCUMENT_MAX_PAGES,
   MAX_IMAGE_FILE_BYTES,
   METHOD,
   OBJ_LIST_MAX,

@@ -13,7 +13,7 @@ import {
   stripDocumentPanels,
 } from './workspaces';
 import type { WorkspaceStorage } from './workspaces';
-import { PANEL_IDS, isPanelId } from './workspaceTypes';
+import { PANEL_IDS, STARTER_PANELS, isPanelId } from './workspaceTypes';
 
 const size = { width: 1440, height: 900 };
 
@@ -280,5 +280,56 @@ describe('工作区', () => {
 
   it('没有保存过时默认「货代单证」', () => {
     expect(loadCurrentWorkspaceId(memoryStorage())).toBe('freight');
+  });
+});
+
+describe('字体面板和工作区', () => {
+  it('字体面板认得；内置的两个工作区默认把它折叠在右侧图标条里，和信息、导航器放一起', () => {
+    expect(isPanelId('fonts')).toBe(true);
+    expect(PANEL_IDS).toContain('fonts');
+    expect(STARTER_PANELS).toContain('fonts');
+    for (const id of ['basic', 'freight'] as const) {
+      const layout = builtinWorkspace(id, size);
+      expect(layout.collapsedPanels).toEqual(expect.arrayContaining(['info', 'fonts']));
+      // 默认没有停靠，要用时再开
+      expect(Object.keys(layout.dockview.panels)).not.toContain('fonts');
+    }
+    expect(builtinWorkspace('basic', size).collapsedPanels).toContain('navigator');
+  });
+
+  it('旧布局（保存在字体面板加进来之前，图标条里没有它）照样能用：不重置，不悄悄改', () => {
+    for (const id of ['basic', 'freight'] as const) {
+      const current = builtinWorkspace(id, size);
+      const old = {
+        ...current,
+        collapsedPanels: current.collapsedPanels.filter((panel) => panel !== 'fonts'),
+      };
+      expect(old.collapsedPanels).not.toContain('fonts');
+      const storage = memoryStorage();
+      storage.setItem(`magpdf.workspace.${id}`, JSON.stringify(old));
+      const loaded = loadWorkspace(storage, id);
+      expect(loaded).not.toBeNull();
+      expect(loaded).toEqual(old);
+      expect(loaded?.version).toBe(3);
+      // 存着的布局没有被换成内置的
+      expect(storage.getItem(`magpdf.workspace.${id}`)).toBe(JSON.stringify(old));
+    }
+  });
+
+  it('开过字体面板、布局里存着它（做成右侧组里的一个标签）：往返不丢', () => {
+    const layout = builtinWorkspace('freight', size);
+    const json = JSON.parse(JSON.stringify(layout.dockview)) as typeof layout.dockview;
+    json.panels['fonts'] = { id: 'fonts', contentComponent: 'fonts', title: '字体' };
+    const leaves = leafById(json.grid.root);
+    const bottom = leaves.get('right-bottom')!;
+    (bottom.data as { views: string[] }).views.push('fonts');
+    const withFonts = {
+      ...layout,
+      dockview: json,
+      collapsedPanels: layout.collapsedPanels.filter((panel) => panel !== 'fonts'),
+    };
+    const parsed = parseWorkspace(serializeWorkspace(withFonts));
+    expect(parsed).toEqual(withFonts);
+    expect(Object.keys(parsed!.dockview.panels)).toContain('fonts');
   });
 });

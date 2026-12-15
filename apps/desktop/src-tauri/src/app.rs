@@ -1254,6 +1254,7 @@ mod tests {
             "edit.transform",
             "edit.setTextFont",
             "font.system",
+            "font.document",
             "history.undo",
             "fidelity.check",
             "batch.check",

@@ -39,7 +39,19 @@ impl Font<'_> {
         }
     }
 
+    /// 句柄的不透明标识：同一页面存活期间，用同一个字体字典的文字对象返回相同的值。
+    ///
+    /// 只用于在同一页面内判断"是不是同一款字体"（一页上几千个文字对象只查一次字体名），页面关闭后没有
+    /// 意义，也不能跨页面、跨进程比较或持久化。
+    pub fn handle_id(&self) -> usize {
+        self.handle as usize
+    }
+
     /// 字体字典的 `BaseFont` 名；Type3 字体通常没有，返回空串。
+    ///
+    /// 注意 PDFium 读进来时会改名字：嵌了字体文件的简单字体（TrueType、Type1）去掉 `ABCDEF+` 子集前缀；
+    /// 没嵌入的 Type1 字体，名字是 14 款标准字体的别名（`Arial`、`Helvetica,Bold`）时换成标准名
+    /// （`Helvetica`、`Helvetica-Bold`）。复合字体（Type0）的名字原样给，带着子集前缀。
     pub fn base_name(&self) -> String {
         // SAFETY: handle 有效；buffer 为 NULL、length 为 0 时只查询所需长度（含结尾 NUL）。
         let needed = unsafe { raw::FPDFFont_GetBaseFontName(self.handle, ptr::null_mut(), 0) };

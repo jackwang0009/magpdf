@@ -6692,3 +6692,573 @@ async fn components_placed_on_rotated_pages_stand_upright_over_the_pipe() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---- 字体面板：`font.document` ----
+
+/// 问几页用到的字体（`font.document`），返回整个结果。
+async fn document_fonts(engine: &mut Engine, doc_id: u64, page_ids: &[u64]) -> Value {
+    engine
+        .call(
+            method::FONT_DOCUMENT,
+            json!({ "docId": doc_id, "pageIds": page_ids }),
+        )
+        .await
+}
+
+/// `font.document` 结果里的一页：每款字体的（字体名，状态，个数），按回来的先后。
+fn font_rows(page: &Value) -> Vec<(String, String, u64)> {
+    page["fonts"]
+        .as_array()
+        .expect("fonts 是数组")
+        .iter()
+        .map(|font| {
+            (
+                font["name"].as_str().expect("name").to_owned(),
+                font["state"].as_str().expect("state").to_owned(),
+                font["uses"].as_u64().expect("uses"),
+            )
+        })
+        .collect()
+}
+
+/// 写成 [`font_rows`] 那样的表，测试里对比用。
+fn expected_rows(rows: &[(&str, &str, u64)]) -> Vec<(String, String, u64)> {
+    rows.iter()
+        .map(|&(name, state, uses)| (name.to_owned(), state.to_owned(), uses))
+        .collect()
+}
+
+/// 每款字体只有 `name`、`state`、`uses` 和可选的 `family`；`family` 有的话是 `font.system` 里的一个族名。
+fn check_font_fields(page: &Value, system: &[Value]) {
+    for font in page["fonts"].as_array().expect("fonts 是数组") {
+        for key in font.as_object().expect("每款是对象").keys() {
+            assert!(
+                ["name", "state", "family", "uses"].contains(&key.as_str()),
+                "多出来的字段 {key}：{font}"
+            );
+        }
+        assert!(font["uses"].as_u64().is_some_and(|uses| uses > 0), "{font}");
+        if let Some(family) = font.get("family") {
+            let family = family.as_str().expect("family 是字符串");
+            assert!(
+                font_named(system, family).is_some(),
+                "family 要是 font.system 里的族名：{font}"
+            );
+        }
+        if font["state"] == "system" {
+            assert!(
+                font.get("family").is_some(),
+                "状态是 system 就要有 family：{font}"
+            );
+        }
+    }
+}
+
+/// 字体面板问字体（《接口协议》6.10 `font.document`）：标准字体、嵌入的子集字体（简单字体的子集前缀 PDFium 不给，
+/// 引擎从文件里补）、Type3、不可见的文字、没嵌入的中文字体、只能叠加内容的页、没有文字的页；返回的页和问的页一一对应、
+/// 同一款只出一项、按名字排；只读，不进撤销记录。
+#[tokio::test]
+async fn document_fonts_are_listed_per_page_over_the_pipe() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let system = system_fonts(&mut engine).await;
+
+    // 14 款标准字体：没嵌入，名字就是标准名，同名的合成一项，按名字的码点顺序排
+    let doc_id = engine.open("text-standard14.pdf").await;
+    let result = document_fonts(&mut engine, doc_id, &[0]).await;
+    assert_eq!(result["version"], 0, "{result}");
+    assert_eq!(result["pages"].as_array().map(Vec::len), Some(1));
+    assert_eq!(result["pages"][0]["pageId"], 0);
+    assert_eq!(
+        font_rows(&result["pages"][0]),
+        expected_rows(&[
+            ("Courier", "standard", 1),
+            ("Helvetica", "standard", 2),
+            ("Helvetica-Bold", "standard", 1),
+            ("Symbol", "standard", 1),
+            ("Times-BoldItalic", "standard", 1),
+            ("Times-Roman", "standard", 1),
+            ("ZapfDingbats", "standard", 1),
+        ])
+    );
+    check_font_fields(&result["pages"][0], &system);
+
+    // 嵌入的 TrueType 子集字体：名字去掉子集前缀（原文件里是 MAGSYN+MagSynthGeo），状态是 subset。简单字体的前缀 PDFium
+    // 给的名字里没有，Type0 字体的有，两种都要认出来
+    for name in [
+        "text-truetype-embedded.pdf",
+        "text-cid-truetype-identity.pdf",
+    ] {
+        let doc_id = engine.open(name).await;
+        let result = document_fonts(&mut engine, doc_id, &[0]).await;
+        assert_eq!(
+            font_rows(&result["pages"][0]),
+            expected_rows(&[("Helvetica", "standard", 1), ("MagSynthGeo", "subset", 2)]),
+            "{name}"
+        );
+        check_font_fields(&result["pages"][0], &system);
+    }
+
+    // Type3：没有名字，算嵌入的；空名字排在最前面
+    for name in ["text-type3.pdf", "text-type3-multistream.pdf"] {
+        let doc_id = engine.open(name).await;
+        let result = document_fonts(&mut engine, doc_id, &[0]).await;
+        assert_eq!(
+            font_rows(&result["pages"][0]),
+            expected_rows(&[("", "embedded", 1), ("Helvetica", "standard", 1)]),
+            "{name}"
+        );
+    }
+
+    // 不可见的文字（渲染模式 3）和裁剪用的文字照样算
+    let doc_id = engine.open("text-render-modes.pdf").await;
+    let result = document_fonts(&mut engine, doc_id, &[0]).await;
+    assert_eq!(
+        font_rows(&result["pages"][0]),
+        expected_rows(&[("Helvetica-Bold", "standard", 5)])
+    );
+
+    // 没嵌入的中文字体：这台电脑上有就是 system（带 family），没有就是 missing
+    let doc_id = engine.open("text-cid-cjk-nonembedded.pdf").await;
+    let result = document_fonts(&mut engine, doc_id, &[0]).await;
+    let rows = font_rows(&result["pages"][0]);
+    assert_eq!(rows.len(), 2, "{result}");
+    assert_eq!(rows[0], expected_rows(&[("Helvetica", "standard", 1)])[0]);
+    assert_eq!((rows[1].0.as_str(), rows[1].2), ("STSong-Light", 4));
+    assert!(
+        ["system", "missing"].contains(&rows[1].1.as_str()),
+        "{rows:?}"
+    );
+    check_font_fields(&result["pages"][0], &system);
+    println!("STSong-Light 在这台电脑上是 {}", rows[1].1);
+
+    // 只能叠加内容的页（改不了）也能问：查的是页面内容，不用重写页
+    let doc_id = engine.open("freight-bl-composite.pdf").await;
+    let result = document_fonts(&mut engine, doc_id, &[0]).await;
+    let rows = font_rows(&result["pages"][0]);
+    let names: Vec<(&str, u64)> = rows.iter().map(|(n, _, u)| (n.as_str(), *u)).collect();
+    assert_eq!(
+        names,
+        [
+            ("Courier", 4),
+            ("Helvetica", 30),
+            ("Helvetica-Bold", 3),
+            ("STSong-Light", 1)
+        ]
+    );
+    check_font_fields(&result["pages"][0], &system);
+
+    // 没有文字的页：fonts 是空数组；几页一起问，回来的顺序和问的顺序一样（不按页码排）
+    let doc_id = engine.open("struct-empty-pages.pdf").await;
+    let result = document_fonts(&mut engine, doc_id, &[3, 0, 2, 1]).await;
+    let ids: Vec<u64> = result["pages"]
+        .as_array()
+        .expect("pages")
+        .iter()
+        .map(|page| page["pageId"].as_u64().expect("pageId"))
+        .collect();
+    assert_eq!(ids, [3, 0, 2, 1]);
+    for page in result["pages"].as_array().unwrap() {
+        assert_eq!(page["fonts"], json!([]), "{page}");
+    }
+    let doc_id = engine.open("struct-page-rotate.pdf").await;
+    let result = document_fonts(&mut engine, doc_id, &[2, 0, 1]).await;
+    let ids: Vec<u64> = result["pages"]
+        .as_array()
+        .expect("pages")
+        .iter()
+        .map(|page| page["pageId"].as_u64().expect("pageId"))
+        .collect();
+    assert_eq!(ids, [2, 0, 1]);
+    for page in result["pages"].as_array().unwrap() {
+        assert_eq!(
+            font_rows(page),
+            expected_rows(&[("Helvetica", "standard", 1)]),
+            "{page}"
+        );
+    }
+
+    // 只读：版本没动，也没有什么可撤销的
+    let snapshot = engine
+        .call(method::DOC_SNAPSHOT, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(snapshot["version"], 0);
+    let nothing = engine
+        .call_err(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(nothing["code"], ErrorCode::InvalidArgument.code());
+}
+
+/// `font.document` 的参数：1–100 页、不能重复、页要在文档里、文档要打开着、不认识的字段不收；出错时什么也没改。
+#[tokio::test]
+async fn document_fonts_refuse_bad_requests_over_the_pipe() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let dir = std::env::temp_dir().join(format!("magpdf-font-doc-args-{}", engine.session));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("一百零一页.pdf");
+    engine
+        .call(
+            method::DOC_CREATE_BLANK,
+            json!({ "path": path, "width": 200.0, "height": 300.0, "pages": 101 }),
+        )
+        .await;
+    let doc_id = open_path(&mut engine, &path.to_string_lossy()).await;
+    let invalid = ErrorCode::InvalidArgument.code();
+
+    // 一次 100 页正好；空白页上没有文字
+    let hundred: Vec<u64> = (0..100).collect();
+    let result = document_fonts(&mut engine, doc_id, &hundred).await;
+    let pages = result["pages"].as_array().expect("pages");
+    assert_eq!(pages.len(), 100);
+    assert!(pages.iter().all(|page| page["fonts"] == json!([])));
+
+    let too_many: Vec<u64> = (0..101).collect();
+    for (what, params) in [
+        ("一页也没有", json!({ "docId": doc_id, "pageIds": [] })),
+        ("101 页", json!({ "docId": doc_id, "pageIds": too_many })),
+        ("页重复", json!({ "docId": doc_id, "pageIds": [4, 5, 4] })),
+        ("页不存在", json!({ "docId": doc_id, "pageIds": [0, 101] })),
+        (
+            "文档不存在",
+            json!({ "docId": doc_id + 100, "pageIds": [0] }),
+        ),
+        (
+            "多给了 baseVersion",
+            json!({ "docId": doc_id, "baseVersion": 0, "pageIds": [0] }),
+        ),
+        ("没给 pageIds", json!({ "docId": doc_id })),
+        ("pageIds 不是数组", json!({ "docId": doc_id, "pageIds": 0 })),
+    ] {
+        let error = engine.call_err(method::FONT_DOCUMENT, params).await;
+        assert_eq!(error["code"], invalid, "{what}：{error}");
+    }
+
+    // 删掉的页不在文档里了：问它报错，问别的页不受影响；撤销之后又能问
+    engine
+        .edit(
+            method::PAGE_DELETE,
+            json!({ "docId": doc_id, "baseVersion": 0, "pageIds": [7] }),
+        )
+        .await;
+    let gone = engine
+        .call_err(
+            method::FONT_DOCUMENT,
+            json!({ "docId": doc_id, "pageIds": [6, 7] }),
+        )
+        .await;
+    assert_eq!(gone["code"], invalid, "{gone}");
+    let result = document_fonts(&mut engine, doc_id, &[6, 8]).await;
+    assert_eq!(result["version"], 1);
+    engine
+        .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+        .await;
+    let result = document_fonts(&mut engine, doc_id, &[7]).await;
+    assert_eq!(result["pages"][0]["fonts"], json!([]));
+
+    // 关掉的文档也问不了
+    engine
+        .call(method::DOC_CLOSE, json!({ "docId": doc_id }))
+        .await;
+    let closed = engine
+        .call_err(
+            method::FONT_DOCUMENT,
+            json!({ "docId": doc_id, "pageIds": [0] }),
+        )
+        .await;
+    assert_eq!(closed["code"], invalid, "{closed}");
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 缓存跟着修改走：置入、改参数、撤销、重做之后，动过的页重新查，没动的页不受影响；插入空白页、删页、撤销删页之后
+/// 页还是对得上；版本号是查的时候文档的版本。
+#[tokio::test]
+async fn document_fonts_follow_edits_undo_and_page_changes_over_the_pipe() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let doc_id = engine.open("color-devicergb.pdf").await;
+    let original = expected_rows(&[("Helvetica", "standard", 2)]);
+    let with_bold = expected_rows(&[
+        ("Helvetica", "standard", 2),
+        ("Helvetica-Bold", "standard", 1),
+    ]);
+    let all_plain = expected_rows(&[("Helvetica", "standard", 3)]);
+
+    let first = document_fonts(&mut engine, doc_id, &[0]).await;
+    assert_eq!(first["version"], 0);
+    assert_eq!(font_rows(&first["pages"][0]), original);
+    // 第二次是缓存里的：结果一样
+    assert_eq!(document_fonts(&mut engine, doc_id, &[0]).await, first);
+
+    // 置入一个粗体文本组件：这一页多了 Helvetica-Bold
+    let placed = engine
+        .call(
+            method::COMP_PLACE,
+            json!({
+                "docId": doc_id, "baseVersion": 0, "pageId": 0, "type": "text",
+                "params": { "content": "Label", "extra": { "bold": true } }, "at": [10, 50],
+            }),
+        )
+        .await;
+    let comp_id = placed["compId"].as_u64().expect("compId");
+    engine.event(event::DOC_CHANGED).await;
+    let result = document_fonts(&mut engine, doc_id, &[0]).await;
+    assert_eq!(result["version"], 1);
+    assert_eq!(font_rows(&result["pages"][0]), with_bold);
+
+    // 改成不是粗体：Helvetica-Bold 没了，Helvetica 多一个
+    let (version, _) = engine
+        .edit(
+            method::COMP_UPDATE,
+            json!({ "docId": doc_id, "baseVersion": 1, "compId": comp_id, "params": { "extra": { "bold": false } } }),
+        )
+        .await;
+    assert_eq!(version, 2);
+    let result = document_fonts(&mut engine, doc_id, &[0]).await;
+    assert_eq!(result["version"], 2);
+    assert_eq!(font_rows(&result["pages"][0]), all_plain);
+
+    // 撤销：粗体回来；再撤销：回到原样。重做两次：又回去
+    for (step, command, rows) in [
+        ("撤销改参数", method::HISTORY_UNDO, &with_bold),
+        ("撤销置入", method::HISTORY_UNDO, &original),
+        ("重做置入", method::HISTORY_REDO, &with_bold),
+        ("重做改参数", method::HISTORY_REDO, &all_plain),
+    ] {
+        let (version, _) = engine.edit(command, json!({ "docId": doc_id })).await;
+        let result = document_fonts(&mut engine, doc_id, &[0]).await;
+        assert_eq!(result["version"], version, "{step}");
+        assert_eq!(font_rows(&result["pages"][0]), *rows, "{step}");
+    }
+
+    // 插入一页空白页（页编号 1）：新页没有文字，原来那页不受影响；删掉原来那页，问它报错，撤销之后又能问
+    let (_, changed) = engine
+        .edit(
+            method::PAGE_INSERT,
+            json!({ "docId": doc_id, "baseVersion": 6, "at": 1, "source": { "blank": { "width": 400, "height": 300 } } }),
+        )
+        .await;
+    let new_page = changed["pages"][1]["pageId"].as_u64().expect("新页的编号");
+    assert_eq!(new_page, 1);
+    let result = document_fonts(&mut engine, doc_id, &[1, 0]).await;
+    assert_eq!(result["pages"][0]["fonts"], json!([]));
+    assert_eq!(font_rows(&result["pages"][1]), all_plain);
+    engine
+        .edit(
+            method::PAGE_DELETE,
+            json!({ "docId": doc_id, "baseVersion": 7, "pageIds": [0] }),
+        )
+        .await;
+    let gone = engine
+        .call_err(
+            method::FONT_DOCUMENT,
+            json!({ "docId": doc_id, "pageIds": [0] }),
+        )
+        .await;
+    assert_eq!(gone["code"], ErrorCode::InvalidArgument.code(), "{gone}");
+    engine
+        .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+        .await;
+    let result = document_fonts(&mut engine, doc_id, &[0]).await;
+    assert_eq!(font_rows(&result["pages"][0]), all_plain);
+}
+
+/// 给一段原有的文字换字体（`edit.setTextFont`）：这一页多了换上去的字体（嵌入的子集，`family` 是它的族名），原来的字体少一个；
+/// 撤销、重做之后跟着变。系统里没有带粗体的 Arial 就跳过。
+#[tokio::test]
+async fn document_fonts_follow_a_font_change_over_the_pipe() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let system = system_fonts(&mut engine).await;
+    if !font_named(&system, "Arial").is_some_and(|f| f["bold"] == true) {
+        println!("这台机器上没有带粗体的 Arial，跳过");
+        return;
+    }
+    let doc_id = engine.open("color-devicergb.pdf").await;
+    let text_id = engine
+        .objects(doc_id)
+        .await
+        .iter()
+        .find(|o| o["kind"] == "text")
+        .and_then(|o| o["id"].as_u64())
+        .expect("样本里有文字");
+    let original = expected_rows(&[("Helvetica", "standard", 2)]);
+    let before = document_fonts(&mut engine, doc_id, &[0]).await;
+    assert_eq!(font_rows(&before["pages"][0]), original);
+
+    let (version, _) = engine
+        .edit(
+            method::EDIT_SET_TEXT_FONT,
+            set_font_params(
+                doc_id,
+                0,
+                text_id,
+                json!({ "font": { "family": "Arial", "bold": true } }),
+            ),
+        )
+        .await;
+    let after = document_fonts(&mut engine, doc_id, &[0]).await;
+    assert_eq!(after["version"], version);
+    let page = &after["pages"][0];
+    check_font_fields(page, &system);
+    let fonts = page["fonts"].as_array().expect("fonts");
+    println!("换成 Arial 粗体之后：{fonts:?}");
+    assert_eq!(fonts.len(), 2, "{page}");
+    let arial = fonts
+        .iter()
+        .find(|f| f["name"].as_str().is_some_and(|n| n.contains("Arial")))
+        .unwrap_or_else(|| panic!("换上去的字体在列表里：{page}"));
+    assert!(
+        ["embedded", "subset"].contains(&arial["state"].as_str().expect("state")),
+        "{arial}"
+    );
+    assert_eq!(arial["family"], "Arial", "{arial}");
+    assert_eq!(arial["uses"], 1);
+    let helvetica = fonts
+        .iter()
+        .find(|f| f["name"] == "Helvetica")
+        .expect("Helvetica");
+    assert_eq!(
+        (&helvetica["state"], &helvetica["uses"]),
+        (&json!("standard"), &json!(1))
+    );
+
+    // 撤销：回到原样；重做：又是 Arial
+    engine
+        .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+        .await;
+    let undone = document_fonts(&mut engine, doc_id, &[0]).await;
+    assert_eq!(font_rows(&undone["pages"][0]), original);
+    engine
+        .edit(method::HISTORY_REDO, json!({ "docId": doc_id }))
+        .await;
+    let redone = document_fonts(&mut engine, doc_id, &[0]).await;
+    assert_eq!(redone["pages"], after["pages"]);
+}
+
+/// OCR 文字层是不可见的文字（Form XObject 里），照样算页面内容：写了文字层的页列出文字层用的那份嵌入的字体，撤销之后没有。
+#[tokio::test]
+async fn invisible_ocr_text_is_listed_in_document_fonts_over_the_pipe() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let system = system_fonts(&mut engine).await;
+    let dir = std::env::temp_dir().join(format!("magpdf-font-doc-ocr-{}", engine.session));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("扫描件.pdf");
+    engine
+        .call(
+            method::DOC_CREATE_BLANK,
+            json!({ "path": path, "width": 595.0, "height": 842.0 }),
+        )
+        .await;
+    let doc_id = open_path(&mut engine, &path.to_string_lossy()).await;
+    let line = |text: &str, top: f32| json!({ "text": text, "quad": [[60, top], [300, top], [300, top + 24.0], [60, top + 24.0]] });
+    let none = document_fonts(&mut engine, doc_id, &[0]).await;
+    assert_eq!(none["pages"][0]["fonts"], json!([]));
+
+    engine
+        .edit(
+            method::OCR_APPLY_LAYER,
+            json!({
+                "docId": doc_id, "baseVersion": 0, "pageId": 0, "language": "mixed",
+                "lines": [line("BILL OF LADING", 100.0), line("提单号 SHIPPER", 140.0)],
+            }),
+        )
+        .await;
+    let result = document_fonts(&mut engine, doc_id, &[0]).await;
+    let page = &result["pages"][0];
+    check_font_fields(page, &system);
+    println!("OCR 文字层用到的字体：{}", page["fonts"]);
+    let fonts = page["fonts"].as_array().expect("fonts");
+    assert_eq!(fonts.len(), 1, "文字层共用一份子集字体：{page}");
+    assert!(
+        ["embedded", "subset"].contains(&fonts[0]["state"].as_str().expect("state")),
+        "{page}"
+    );
+    assert!(fonts[0]["uses"].as_u64().is_some_and(|n| n >= 1), "{page}");
+
+    engine
+        .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+        .await;
+    let undone = document_fonts(&mut engine, doc_id, &[0]).await;
+    assert_eq!(undone["pages"][0]["fonts"], json!([]));
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 一遍问完 `total` 页，一批 `batch` 页；返回用时和每一页的结果（按页码）。
+async fn query_every_page(
+    engine: &mut Engine,
+    doc_id: u64,
+    total: u64,
+    batch: usize,
+) -> (Duration, Vec<Value>) {
+    let ids: Vec<u64> = (0..total).collect();
+    let started = Instant::now();
+    let mut pages = Vec::new();
+    for chunk in ids.chunks(batch) {
+        let result = document_fonts(engine, doc_id, chunk).await;
+        pages.extend(result["pages"].as_array().expect("pages").iter().cloned());
+    }
+    (started.elapsed(), pages)
+}
+
+/// 五百页的文件（进仓标签批量生成出来的）：字体面板一批 20 页地问完整份文档。第一遍要一页一页查，第二遍全在缓存里，
+/// 应当快得多；两遍结果一样，每一页都有字体。用时打出来（`cargo test -- --nocapture` 看）。
+#[tokio::test]
+async fn document_fonts_of_a_five_hundred_page_file_are_cached_after_the_first_pass() {
+    const TOTAL: u64 = 500;
+    let dir = std::env::temp_dir().join(format!("magpdf-font-doc-perf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+
+    let template = dir.join("进仓标签.pdf");
+    engine
+        .call(
+            method::DOC_CREATE_BUILTIN,
+            json!({ "path": template, "id": "warehouse-receipt" }),
+        )
+        .await;
+    let template_id = open_path(&mut engine, &template.to_string_lossy()).await;
+    let source = dir.join("source.pdf");
+    engine
+        .call(
+            method::BATCH_PREPARE,
+            json!({ "docId": template_id, "path": source, "total": TOTAL, "start": 1, "step": 1 }),
+        )
+        .await;
+    let output = dir.join("五百张.pdf");
+    let (lines, success) = finish_job(start_job(&json!({
+        "kind": "batchSerial", "source": source, "output": output,
+        "total": TOTAL, "start": 1, "step": 1,
+    })));
+    assert!(success, "{lines:?}");
+    let doc_id = open_path(&mut engine, &output.to_string_lossy()).await;
+
+    let (first_time, first) = query_every_page(&mut engine, doc_id, TOTAL, 20).await;
+    let (second_time, second) = query_every_page(&mut engine, doc_id, TOTAL, 20).await;
+    println!(
+        "font.document：{TOTAL} 页一批 20 页，第一遍 {first_time:.2?}，第二遍（缓存）{second_time:.2?}"
+    );
+    assert_eq!(first, second, "缓存的结果和第一遍查的一样");
+    assert_eq!(first.len() as u64, TOTAL);
+    let rows = font_rows(&first[0]);
+    println!("第一页的字体：{}", first[0]["fonts"]);
+    assert!(!rows.is_empty(), "标签上有字");
+    for (page, result) in first.iter().enumerate() {
+        assert_eq!(result["pageId"], page as u64);
+        assert_eq!(font_rows(result), rows, "每一页的字体一样：第 {page} 页");
+    }
+    assert!(
+        first_time < Duration::from_secs(60),
+        "第一遍用了 {first_time:?}"
+    );
+    assert!(
+        second_time < Duration::from_secs(10),
+        "第二遍用了 {second_time:?}"
+    );
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}

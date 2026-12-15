@@ -235,6 +235,34 @@ const glyphs = {
       Aa
     </text>
   ),
+  /** 字体面板的标签图标：一大一小两个字母，线条画的（上面的 `font` 是文字符号，大小受字体影响，不用在标签条上） */
+  fonts: (
+    <>
+      <path
+        d="M1.8 13L5.4 3.2L9 13M3.1 9.6h4.6"
+        stroke="currentColor"
+        strokeWidth="1.2"
+        fill="none"
+        strokeLinejoin="round"
+      />
+      <circle cx="11.7" cy="10.9" r="2" stroke="currentColor" strokeWidth="1.1" fill="none" />
+      <path d="M13.7 8.9V13" stroke="currentColor" strokeWidth="1.1" fill="none" />
+    </>
+  ),
+  /** 警告：三角里一个感叹号（字体面板里“缺失”用） */
+  warning: (
+    <>
+      <path
+        d="M8 2.3L14.2 13H1.8z"
+        stroke="currentColor"
+        strokeWidth="1.2"
+        fill="none"
+        strokeLinejoin="round"
+      />
+      <path d="M8 6.4v3.2" stroke="currentColor" strokeWidth="1.3" fill="none" />
+      <circle cx="8" cy="11.3" r=".8" fill="currentColor" />
+    </>
+  ),
   scan: (
     <>
       <path

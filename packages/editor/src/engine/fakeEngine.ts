@@ -1,4 +1,4 @@
-import { ERROR_CODE, EVENT, METHOD } from '@magpdf/protocol';
+import { ERROR_CODE, EVENT, FONT_DOCUMENT_MAX_PAGES, METHOD } from '@magpdf/protocol';
 import type {
   CompPlaceImageParams,
   CompPlaceParams,
@@ -11,6 +11,7 @@ import type {
   DocSaved,
   DocSnapshot,
   DocSnapshotParams,
+  DocumentFont,
   EditDeleteParams,
   EditResult,
   EditSetStyleParams,
@@ -22,6 +23,8 @@ import type {
   EditZOrderParams,
   FidelityCheckParams,
   FidelityResult,
+  FontDocumentParams,
+  FontDocumentResult,
   FontSystemResult,
   FontSubstitution,
   HistoryJumpParams,
@@ -78,8 +81,17 @@ export interface FakeObject {
   comp?: { readonly type: string; params: ComponentValues };
   /** 置入的图片、图片印章、签名。和组件一样算这次会话新加的 */
   image?: ImageInfo;
-  /** 文字对象的文字（`obj.get` 的文字详情）。`reason` 有值时不能改 */
-  text?: { content: string; font: string; readonly size: number; readonly reason?: string };
+  /**
+   * 文字对象的文字（`obj.get` 的文字详情）。`reason` 有值时不能改。`font` 是 PDF 里的字体名，可以带子集前缀
+   * （`ABCDEF+SimSun`）；`embedded` 为真表示字体嵌在文档里（`font.document` 报 `embedded`），名字是空的算 Type3。
+   */
+  text?: {
+    content: string;
+    font: string;
+    readonly size: number;
+    readonly reason?: string;
+    readonly embedded?: boolean;
+  };
   /** 填充色、描边色（RGB，分量 0–1）；没有就是不填充、不描边 */
   fill?: readonly number[] | undefined;
   readonly stroke?: readonly number[];
@@ -418,6 +430,8 @@ export class FakeEngine {
         return this.setTextFont(params as EditSetTextFontParams);
       case METHOD.FONT_SYSTEM:
         return this.systemFonts();
+      case METHOD.FONT_DOCUMENT:
+        return this.documentFonts(params as FontDocumentParams);
       case METHOD.HISTORY_UNDO:
         return this.history(params as HistoryParams, 'undo');
       case METHOD.HISTORY_REDO:
@@ -1149,6 +1163,28 @@ export class FakeEngine {
     return { fonts: FAKE_FONTS.map((font) => ({ ...font, aliases: [...font.aliases] })) };
   }
 
+  /**
+   * 这几页用到的字体（`font.document`，只读）。按页上文字对象（不含组件）的字体名算：同一款（名字和状态都相同）
+   * 一项，按名字的码点顺序排，`uses` 是用它的文字对象个数。状态规则见 {@link fontStateOf}。
+   * 参数检查：空的、多于 100 个、有重复都报 `E_INVALID_ARGUMENT`；不存在的页和别的命令一样报错。
+   */
+  private documentFonts(params: FontDocumentParams): FontDocumentResult {
+    const document = this.document(params.docId);
+    const { pageIds } = params;
+    if (pageIds.length === 0) throw invalid('pageIds 不能是空的');
+    if (pageIds.length > FONT_DOCUMENT_MAX_PAGES) {
+      throw invalid(`一次最多查 ${FONT_DOCUMENT_MAX_PAGES} 页`);
+    }
+    if (new Set(pageIds).size !== pageIds.length) throw invalid('pageIds 里有重复的页');
+    return {
+      version: document.version,
+      pages: pageIds.map((pageId) => ({
+        pageId,
+        fonts: pageFonts(this.page(params.docId, pageId)),
+      })),
+    };
+  }
+
   private checkVersion(document: FakeDocument, baseVersion: number): void {
     if (baseVersion === document.version) return;
     const conflict: RpcError = {
@@ -1242,6 +1278,53 @@ function isAdded(object: FakeObject): boolean {
 
 function invalid(detail: string): RpcError {
   return { code: ERROR_CODE.E_INVALID_ARGUMENT, message: '参数不合法', data: { detail } };
+}
+
+/** PDF 的 14 款标准字体：Helvetica、Times、Courier、Symbol、ZapfDingbats 各族 */
+const STANDARD_FONT = /^(Helvetica|Times-|Courier|Symbol$|ZapfDingbats$)/;
+
+/**
+ * 假引擎的字体状态规则（真引擎看文档里的字体字典和系统里的字体，这里只摆出五种情形，让测试能造出来）：
+ * 带子集前缀（`ABCDEF+`）的是 `subset`，名字去掉前缀；`embedded` 为真的、没有名字的（Type3）是 `embedded`；
+ * 标准字体族的名字是 `standard`；对得上假系统字体（族名或别名，去掉 `-Bold` 之类的后缀）的是 `system`；
+ * 别的都是 `missing`。名字对得上假系统字体的都带 `family`（族名）。
+ */
+function fontStateOf(font: string, embedded = false): Omit<DocumentFont, 'uses'> {
+  const subset = /^[A-Z]{6}\+/.test(font);
+  const name = subset ? font.slice(7) : font;
+  const match = fakeFont(name.replace(/-(Bold|Italic|BoldItalic)$/, ''));
+  const family = match ? { family: match.family } : {};
+  if (subset) return { name, state: 'subset', ...family };
+  if (embedded || name === '') return { name, state: 'embedded', ...family };
+  if (STANDARD_FONT.test(name)) return { name, state: 'standard', ...family };
+  if (match) return { name, state: 'system', ...family };
+  return { name, state: 'missing' };
+}
+
+/** 按码点比较两个字符串（`font.document` 的 `fonts` 按名字的码点顺序排） */
+function byCodePoint(a: string, b: string): number {
+  const left = Array.from(a);
+  const right = Array.from(b);
+  for (let i = 0; i < Math.min(left.length, right.length); i++) {
+    const difference = left[i]!.codePointAt(0)! - right[i]!.codePointAt(0)!;
+    if (difference !== 0) return difference;
+  }
+  return left.length - right.length;
+}
+
+/** 一页上用到的字体：只算页面上的文字对象（组件不算），同一款（名字、状态都相同）一项 */
+function pageFonts(page: FakePage): DocumentFont[] {
+  const fonts = new Map<string, DocumentFont>();
+  for (const object of page.objects) {
+    if (object.kind !== 'text' || object.comp || !object.text) continue;
+    const font = fontStateOf(object.text.font, object.text.embedded === true);
+    const key = `${font.state}:${font.name}`;
+    const seen = fonts.get(key);
+    fonts.set(key, seen ? { ...seen, uses: seen.uses + 1 } : { ...font, uses: 1 });
+  }
+  return [...fonts.values()].sort(
+    (a, b) => byCodePoint(a.name, b.name) || byCodePoint(a.state, b.state),
+  );
 }
 
 /** 和真引擎一样：条码只认 ASCII（文本什么字都行）；不合法时报 `E_COMP_INVALID`，`data.checks` 标出参数。 */

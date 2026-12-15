@@ -22,7 +22,13 @@ export type { PageLayoutOptions } from './document/pageLayout';
 export { linearHitTester } from './document/hitTest';
 export type { HitTester, MarqueeMode } from './document/hitTest';
 export * from './document/pageSpace';
-export type { DocumentEditor, PageTransform, StyleInfo, TextInfo } from './document/documentEditor';
+export type {
+  DocumentEditor,
+  PageFontList,
+  PageTransform,
+  StyleInfo,
+  TextInfo,
+} from './document/documentEditor';
 export { arrangeZOrder } from './document/zOrder';
 export type { ZOrderOp, ZOrderTarget } from './document/zOrder';
 
