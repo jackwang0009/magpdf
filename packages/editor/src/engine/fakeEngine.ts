@@ -1,8 +1,16 @@
-import { ERROR_CODE, EVENT, FONT_DOCUMENT_MAX_PAGES, METHOD } from '@magpdf/protocol';
+import {
+  ERROR_CODE,
+  EVENT,
+  FONT_DOCUMENT_MAX_PAGES,
+  METHOD,
+  SEAM_SEAL_MAX_PAGES,
+} from '@magpdf/protocol';
 import type {
   CompPlaceImageParams,
   CompPlaceParams,
   CompPlaceResult,
+  CompPlaceSeamSealParams,
+  CompPlaceSeamSealResult,
   CompUpdateParams,
   DocChanged,
   DocInfo,
@@ -61,8 +69,19 @@ import {
 } from '../document/components';
 import type { ComponentValues } from '../document/components';
 import { isZintBarcode } from '../document/barcodes';
+import { imageSizeOfBase64 } from '../document/imageSize';
+import { displayMatrix, invertMatrix, transformRect } from '../document/pageSpace';
+import {
+  SEAM_STRIP_MIN_MM,
+  SEAM_WIDTH_MAX_MM,
+  SEAM_WIDTH_MIN_MM,
+  seamStampHeight,
+  seamStripColumns,
+  seamStripIndex,
+  seamStripRect,
+} from '../document/seamGeometry';
 import { arrangeZOrder } from '../document/zOrder';
-import { mmToPt } from '../geometry';
+import { mmToPt, ptToMm } from '../geometry';
 import { FakeTransport } from './fakeTransport';
 
 /**
@@ -420,6 +439,8 @@ export class FakeEngine {
         return this.place(params as CompPlaceParams);
       case METHOD.COMP_PLACE_IMAGE:
         return this.placeImage(params as CompPlaceImageParams);
+      case METHOD.COMP_PLACE_SEAM_SEAL:
+        return this.placeSeamSeal(params as CompPlaceSeamSealParams);
       case METHOD.COMP_UPDATE:
         return this.updateComponent(params as CompUpdateParams);
       case METHOD.OBJ_GET:
@@ -632,13 +653,18 @@ export class FakeEngine {
     });
   }
 
+  /**
+   * 删除。`withSeamGroup` 为真时，`ids` 里是骑缝章分片的，同一组在整份文档里的其他分片（别的页上的，界面不一定
+   * 载入过）也一起删，还是一条命令；多出来的分片和 `ids` 里的一样按 `locate` 的规矩查。
+   */
   private remove(params: EditDeleteParams): EditResult {
     const document = this.document(params.docId);
-    const found = this.locate(document, params.baseVersion, params.ids);
+    const ids = params.withSeamGroup ? this.withSeamGroups(document, params.ids) : params.ids;
+    const found = this.locate(document, params.baseVersion, ids);
     const before = new Map(
       [...found.keys()].map((index) => [index, [...document.pages[index]!.objects]]),
     );
-    const gone = new Set(params.ids);
+    const gone = new Set(ids);
     return this.commit(document, {
       label: `删除 ${gone.size} 个对象`,
       pages: [...found.keys()],
@@ -652,6 +678,18 @@ export class FakeEngine {
         for (const [index, objects] of before) document.pages[index]!.objects = [...objects];
       },
     });
+  }
+
+  /** `ids` 加上和它们同一组的骑缝章分片（整份文档里找）；`ids` 里不是分片的、不存在的原样留着。 */
+  private withSeamGroups(document: FakeDocument, ids: readonly number[]): number[] {
+    const objects = document.pages.flatMap((page) => page.objects);
+    const groups = new Set(
+      ids.flatMap((id) => objects.find((o) => o.id === id)?.image?.seam?.group ?? []),
+    );
+    const members = objects
+      .filter((o) => o.image?.seam !== undefined && groups.has(o.image.seam.group))
+      .map((o) => o.id);
+    return [...new Set([...ids, ...members])];
   }
 
   /** 旋转页面：显示宽高按转的圈数对调，`rotate` 跟着变；转整圈什么也不做（和真引擎一样）。 */
@@ -910,6 +948,106 @@ export class FakeEngine {
       },
     });
     return { compId: id, version: result.version, checks: [] };
+  }
+
+  /** 骑缝章分片的组号，每盖一次加 1（真引擎给的是文档里不重复的标识）。 */
+  private seamGroups = 0;
+
+  /**
+   * 盖骑缝章：图片按像素宽度等分成 n 条，每页盖一条，贴在页面显示出来的右边（左边），位置按页面的显示方向算
+   * （转过方向、可见区域不从原点开始的页也一样）。不解码图片，只读文件头的尺寸；读不出时和 `placeImage` 一样
+   * 当成 200×100 像素。参数检查和报错照《骑缝章接口约定》。几页一起盖是一步，撤销一步全部拿掉。
+   */
+  private placeSeamSeal(params: CompPlaceSeamSealParams): CompPlaceSeamSealResult {
+    const document = this.document(params.docId);
+    this.checkVersion(document, params.baseVersion);
+    const count = params.pageIds.length;
+    if (count < 2 || count > SEAM_SEAL_MAX_PAGES || new Set(params.pageIds).size !== count) {
+      throw invalid(`pageIds 要有 2–${SEAM_SEAL_MAX_PAGES} 个，不许重复`);
+    }
+    const pages = params.pageIds.map((pageId) => this.page(params.docId, pageId));
+    const width = params.width;
+    if (
+      !Number.isFinite(width) ||
+      width < mmToPt(SEAM_WIDTH_MIN_MM) - 0.01 ||
+      width > mmToPt(SEAM_WIDTH_MAX_MM) + 0.01
+    ) {
+      throw seamInvalid('width', `印章宽度要在 ${SEAM_WIDTH_MIN_MM}–${SEAM_WIDTH_MAX_MM} mm 之间`);
+    }
+    const size = imageSizeOfBase64(params.data);
+    const pixelWidth = size?.width ?? 200;
+    const pixelHeight = size?.height ?? 100;
+    const height = seamStampHeight(width, pixelWidth, pixelHeight);
+    const shortest = Math.min(...pages.map((page) => page.height));
+    const top = params.top;
+    if (top !== undefined) {
+      if (!Number.isFinite(top) || top < 0) {
+        throw seamInvalid('top', '距页面顶部的距离不能是负的');
+      }
+      if (top + height > shortest) throw seamInvalid('top', '印章伸出了页面的底边');
+    } else if (height > shortest) {
+      throw seamInvalid('width', '印章比页面还高，请把印章宽度调小');
+    }
+    if (pixelWidth < count) throw seamInvalid('src', `印章图片太小，切不成 ${count} 条`);
+    const narrowest = Math.min(
+      ...pages.map((_, i) => {
+        const [from, to] = seamStripColumns(pixelWidth, count, i);
+        return to - from;
+      }),
+    );
+    if (ptToMm((width * narrowest) / pixelWidth) < SEAM_STRIP_MIN_MM) {
+      throw seamInvalid('pages', '页数太多，每一条不到 0.5 mm');
+    }
+
+    const group = `seam-${++this.seamGroups}`;
+    const layout = {
+      edge: params.edge,
+      count,
+      stampWidth: width,
+      stampHeight: height,
+      pixelWidth,
+    };
+    const name = params.name.split(/[\\/]/).pop() ?? '';
+    let nextId = Math.max(0, ...document.pages.flatMap((p) => p.objects.map((o) => o.id)));
+    const placed = pages.map((page, k) => {
+      const strip = seamStripIndex(params.edge, k, count);
+      const [from, to] = seamStripColumns(pixelWidth, count, strip);
+      const shown = seamStripRect(layout, strip, page, top ?? null);
+      const back = invertMatrix(displayMatrix({ cropBox: page.cropBox, rotate: page.rotate }));
+      const user = transformRect(back!, shown);
+      const object: FakeObject = {
+        id: ++nextId,
+        kind: 'image',
+        bbox: [user.x, user.y, user.x + user.width, user.y + user.height],
+        image: {
+          kind: 'seal',
+          name,
+          pixelWidth: to - from,
+          pixelHeight,
+          dpi: (pixelWidth * 72) / width,
+          opacity: 0.95,
+          seam: { group, index: k + 1, count },
+        },
+      };
+      return { page, object };
+    });
+    const result = this.commit(document, {
+      label: '盖骑缝章',
+      pages: pages.map((page) => document.pages.indexOf(page)),
+      forward: () => {
+        for (const { page, object } of placed) page.objects.push(object);
+      },
+      backward: () => {
+        for (const { page, object } of placed) {
+          page.objects = page.objects.filter((o) => o !== object);
+        }
+      },
+    });
+    return {
+      version: result.version,
+      compIds: placed.map(({ object }) => object.id),
+      group,
+    };
   }
 
   /** 置入组件：只能叠加内容的页也能放。条码按 100 pt 宽算，左上角在 `at`。 */
@@ -1278,6 +1416,15 @@ function isAdded(object: FakeObject): boolean {
 
 function invalid(detail: string): RpcError {
   return { code: ERROR_CODE.E_INVALID_ARGUMENT, message: '参数不合法', data: { detail } };
+}
+
+/** 骑缝章的参数检查没过：和真引擎一样报 `E_COMP_INVALID`，`data.checks[0]` 标出是哪个参数、为什么。 */
+function seamInvalid(key: string, message: string): RpcError {
+  return {
+    code: ERROR_CODE.E_COMP_INVALID,
+    message,
+    data: { checks: [{ severity: 'error', key, message }] },
+  };
 }
 
 /** PDF 的 14 款标准字体：Helvetica、Times、Courier、Symbol、ZapfDingbats 各族 */

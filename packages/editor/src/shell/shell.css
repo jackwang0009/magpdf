@@ -2982,3 +2982,224 @@ button.mg-history-step:not(:disabled):hover {
   padding: 0 4px;
   font-family: var(--mg-mono-font-family);
 }
+/* 骑缝章（《交互设计》6.10）：左边设置，右边预览 */
+.mg-seam-dialog {
+  width: 690px;
+  max-width: 94vw;
+}
+.mg-seam-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 210px;
+  gap: 14px;
+  padding: 10px;
+}
+.mg-seam-settings {
+  display: grid;
+  align-content: start;
+  gap: 10px;
+  min-width: 0;
+}
+.mg-seam-row {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  align-items: start;
+  gap: 8px;
+}
+.mg-seam-caption {
+  padding-top: 4px;
+  color: var(--mg-text-muted);
+}
+.mg-seam-control {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.mg-seam-settings input[type='text'],
+.mg-seam-settings input[type='number'] {
+  box-sizing: border-box;
+  min-width: 0;
+  height: var(--mg-row-height);
+  padding: 0 6px;
+  border: 1px solid var(--mg-line);
+  border-radius: 3px;
+  background: var(--mg-cell-background);
+  color: var(--mg-text);
+  font: inherit;
+}
+.mg-seam-settings input[aria-invalid='true'] {
+  border-color: var(--mg-danger);
+}
+.mg-seam-settings input:disabled {
+  color: var(--mg-text-muted);
+}
+.mg-seam-settings input[type='checkbox'],
+.mg-seam-settings input[type='radio'] {
+  margin: 0;
+  accent-color: var(--mg-accent);
+}
+.mg-seam-settings .mg-seam-number {
+  flex: none;
+  width: 84px;
+}
+.mg-seam-unit {
+  color: var(--mg-text-muted);
+}
+.mg-seam-option,
+.mg-seam-choice > label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.mg-seam-option + .mg-seam-option {
+  margin-left: 8px;
+}
+.mg-seam-choices {
+  display: grid;
+  gap: 4px;
+  width: 100%;
+}
+.mg-seam-choice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--mg-row-height);
+}
+.mg-seam-choice > label {
+  flex: none;
+}
+.mg-seam-settings .mg-seam-range {
+  flex: 1;
+}
+.mg-seam-note,
+.mg-seam-problem {
+  width: 100%;
+  margin: 0;
+  font-size: var(--mg-font-size-small);
+}
+.mg-seam-note {
+  color: var(--mg-text-muted);
+}
+.mg-seam-library {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(84px, 1fr));
+  gap: 6px;
+  width: 100%;
+  max-height: 148px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+.mg-seam-library > li {
+  min-width: 0;
+}
+.mg-seam-stamp {
+  display: grid;
+  width: 100%;
+  padding: 3px;
+  gap: 3px;
+  border: 1px solid var(--mg-line);
+  border-radius: 3px;
+  background: var(--mg-cell-background);
+  color: var(--mg-text);
+  font: inherit;
+}
+.mg-seam-stamp:hover:not(:disabled) {
+  background: var(--mg-control-active);
+}
+.mg-seam-stamp[aria-pressed='true'] {
+  border-color: var(--mg-accent);
+  box-shadow: inset 0 0 0 1px var(--mg-accent);
+}
+.mg-seam-stamp-thumb,
+.mg-seam-file-thumb {
+  background: repeating-conic-gradient(#fff 0% 25%, #e6e8ea 0% 50%) 0 0 / 10px 10px;
+}
+.mg-seam-stamp-thumb {
+  display: grid;
+  place-items: center;
+  height: 50px;
+  border-radius: 2px;
+}
+.mg-seam-stamp-thumb > img {
+  max-width: 100%;
+  max-height: 46px;
+  object-fit: contain;
+}
+.mg-seam-stamp-name,
+.mg-seam-file-name {
+  overflow: hidden;
+  text-align: start;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mg-seam-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+.mg-seam-file-button {
+  flex: none;
+  height: var(--mg-row-height);
+}
+.mg-seam-file-thumb {
+  flex: none;
+  max-width: 56px;
+  height: 28px;
+  border-radius: 2px;
+  object-fit: contain;
+}
+/* 预览：按第一个要盖的页的宽高比画的小页面，印章的第一条贴在所选的边上 */
+.mg-seam-preview {
+  display: grid;
+  justify-items: center;
+  align-content: start;
+  gap: 8px;
+  margin: 0;
+}
+.mg-seam-page {
+  position: relative;
+  overflow: hidden;
+  background: #fff;
+  box-shadow: 0 0 2px var(--mg-line);
+}
+.mg-seam-strip {
+  position: absolute;
+  overflow: hidden;
+  opacity: 0.95;
+  mix-blend-mode: multiply;
+}
+.mg-seam-strip:empty {
+  background: #c3c8cd;
+}
+.mg-seam-strip > img {
+  display: block;
+  max-width: none;
+}
+.mg-seam-summary {
+  min-height: 2.6em;
+  margin: 0;
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
+  text-align: center;
+}
+.mg-seam-warn {
+  color: var(--mg-search-highlight);
+}
+.mg-seam-bad,
+.mg-seam-problem {
+  color: var(--mg-danger);
+}
+@media (max-width: 760px) {
+  .mg-seam-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+/* 删除骑缝章的分片时的确认框用 .mg-notice 的样式；按钮一排靠右 */
+.mg-seam-delete .mg-dialog-actions button {
+  min-width: 88px;
+}

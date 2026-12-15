@@ -254,6 +254,8 @@ names! {
         HISTORY_JUMP = "history.jump";
         COMP_PLACE = "comp.place";
         COMP_PLACE_IMAGE = "comp.placeImage";
+        /// 不在《接口协议》第 6 节里：骑缝章（《组件参数定义》4.11）。
+        COMP_PLACE_SEAM_SEAL = "comp.placeSeamSeal";
         COMP_UPDATE = "comp.update";
         FIDELITY_CHECK = "fidelity.check";
         /// 按序号批量生成前的检查和预览（《接口协议》6.12）。只读。
@@ -963,6 +965,71 @@ pub struct CompPlaceImageParams {
     pub kind: Option<String>,
 }
 
+/// 骑缝章一次最多盖多少页（`comp.placeSeamSeal`）。
+pub const SEAM_SEAL_MAX_PAGES: usize = 200;
+
+/// 骑缝章盖在页面的哪一边（按页面显示出来的方向）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum SeamEdge {
+    #[default]
+    Right,
+    Left,
+}
+
+/// `comp.placeSeamSeal` 的参数：把一枚印章按页数切成竖条，每页一条，贴在页面的边上（《组件参数定义》4.11）。
+/// 各页叠放、错开一点时拼成完整的印章。几页一起盖是一条命令，撤销一步。只能添加内容的页也能盖。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct CompPlaceSeamSealParams {
+    pub doc_id: u32,
+    pub base_version: u32,
+    /// 要盖的页，2–[`SEAM_SEAL_MAX_PAGES`] 个，不许重复。先后就是分片的先后：盖在右边时第 1 个页拿印章最左边
+    /// 的一条，依次往右；盖在左边时第 1 个页拿最右边的一条，依次往左。
+    pub page_ids: Vec<u32>,
+    /// 印章图片的文件名（只是名字，记在对象上）。
+    pub name: String,
+    /// PNG / JPEG 的 Base64，限制同 `comp.placeImage`。
+    pub data: String,
+    /// 省略是右边。
+    #[serde(default)]
+    pub edge: SeamEdge,
+    /// 整枚印章的宽（pt），20–100 mm；高按图片比例。
+    pub width: f32,
+    /// 印章顶边离页面顶边多远（pt，按页面显示出来的方向）。省略时每一页各自上下居中。
+    /// 给了数：不能是负的，印章也不能伸出最矮那一页的底边。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub top: Option<f32>,
+}
+
+/// `comp.placeSeamSeal` 的返回值。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CompPlaceSeamSealResult {
+    pub version: u32,
+    /// 各页那一条的对象编号，和 `pageIds` 一一对应。
+    pub comp_ids: Vec<u64>,
+    /// 这次盖的这一组分片的标识（[`SeamPart::group`]）。
+    pub group: String,
+}
+
+/// 骑缝章的一条分片（[`ImageInfo::seam`]）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SeamPart {
+    /// 同一次盖的各条分片共用的标识（《文件私有数据格式规范》的 `/GID`）。
+    pub group: String,
+    /// 第几个页的那一条，1 起，按盖的时候 `pageIds` 的先后（和盖在哪一边无关）。
+    pub index: u32,
+    /// 一共几条。
+    pub count: u32,
+}
+
 /// 置入图片的信息。dpi 是置入后两个方向中较低的分辨率。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -978,6 +1045,10 @@ pub struct ImageInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub opacity: Option<f32>,
+    /// 这个对象是骑缝章的一条分片时有（这时 `kind` 是 `seal`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub seam: Option<SeamPart>,
 }
 
 /// 参数检查的结果（《接口协议》5.3 `Check`）。
@@ -1380,6 +1451,11 @@ pub struct EditDeleteParams {
     pub doc_id: u32,
     pub base_version: u32,
     pub ids: Vec<u64>,
+    /// 为真时，`ids` 里是骑缝章分片的，把同一组的其他分片（在别的页上）也一起删掉，还是一条命令。
+    /// 省略是假：只删 `ids` 里的。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub with_seam_group: Option<bool>,
 }
 
 /// `page.insert` 的参数（《接口协议》6.2）：在第 `at` 页（页序号，0 起，最大是页数）插入，原来的第 `at` 页和后面的
@@ -2453,6 +2529,11 @@ mod tests {
             "/** `obj.list` 一次最多返回的条数；对象更多的页面用 `offset` 分几次取（《接口协议》5.3）。 */\n",
         );
         writeln!(out, "export const OBJ_LIST_MAX = {OBJ_LIST_MAX} as const;").unwrap();
+        writeln!(
+            out,
+            "export const SEAM_SEAL_MAX_PAGES = {SEAM_SEAL_MAX_PAGES} as const;"
+        )
+        .unwrap();
         writeln!(
             out,
             "export const FONT_DOCUMENT_MAX_PAGES = {FONT_DOCUMENT_MAX_PAGES} as const;"

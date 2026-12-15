@@ -179,6 +179,7 @@ export const zhCN = {
       seal: '印章',
       signature: '签名',
       textstamp: '文字章',
+      seamseal: '骑缝章',
       container: '箱号',
       blno: '提单号',
       awb: '运单号',
@@ -193,6 +194,11 @@ export const zhCN = {
     imageNeedsPdf: '打开 PDF 后可置入{name}',
     imageTooLarge: '单张图片不能超过 {n} MiB',
     imageReadFailed: '无法读取所选图片',
+    /** 骑缝章：点它打开对话框，不是点了再点页面放下 */
+    seamHint: '{name}：把印章切成一条条，每页盖一条',
+    seamNeedsTwoPages: '骑缝章至少要两页',
+    /** 搜索框里写了字，一个组件也对不上 */
+    noMatch: '没有对得上的组件',
     /** 正在放置时状态栏的提示 */
     placing: '点页面放置{name}，Esc 取消',
   },
@@ -555,6 +561,68 @@ export const zhCN = {
     loading: '正在读取印章库…',
     empty: '这里还没有{kind}，可以导入 PNG 或 JPEG。',
     selectPdf: '打开 PDF 后可从库中置入。',
+  },
+  /** 骑缝章（《组件参数定义》4.11、《交互设计》6.10） */
+  seam: {
+    title: '骑缝章',
+    /** 图层面板、属性面板里每一条分片的名字：第几条/一共几条 */
+    partName: '骑缝章 {index}/{count}',
+    /** “全部删除”被引擎拒绝：这枚章有分片在只能添加内容的页上 */
+    deleteAllRefused:
+      '没有删除：这枚骑缝章有分片在无法安全修改原有内容的页上，不能全部删除。可以只删选中的这一条',
+    stamp: '印章',
+    libraryLabel: '印章库',
+    libraryLoading: '正在读取印章库…',
+    libraryEmpty: '印章库里还没有印章',
+    libraryFailed: '读不出印章库：{reason}',
+    readFailed: '读不出这枚印章：{reason}',
+    chooseFile: '从文件选…',
+    pages: '页码',
+    rangeAll: '全部页（共 {n} 页）',
+    rangeCustom: '页码范围',
+    rangeInput: '要盖章的页码',
+    rangePlaceholder: '如 1-5, 7',
+    edge: '盖在',
+    edgeRight: '右边',
+    edgeLeft: '左边',
+    width: '印章宽度',
+    position: '位置',
+    centered: '上下居中',
+    top: '距页面顶部',
+    preview: '预览',
+    /** 预览下面的一行：每条的平均宽度 */
+    summary: '共 {n} 页，每页一条，宽约 {w} mm',
+    /** 每条不到 1.5 mm：照样能盖，只是提醒 */
+    narrow: '页数太多，每条只有约 {w} mm，骑缝章难以辨认',
+    cancel: '取消',
+    confirm: '确定',
+    stamping: '正在盖…',
+    needStamp: '请先选一枚印章',
+    done: '已在 {n} 页盖上骑缝章',
+    problems: {
+      rangeEmpty: '请填写要盖章的页码，如 1-5, 7',
+      tooFew: '骑缝章至少要盖在两页上',
+      tooMany: '一次最多盖 {max} 页，现在选了 {n} 页',
+      width: '印章宽度要在 {min}–{max} mm 之间',
+      top: '距页面顶部要是不小于 0 的数（mm）',
+      /** 每条不到 0.5 mm：引擎不收 */
+      tooNarrow: '页数太多，每一条不到 0.5 mm',
+      imageTooSmall: '印章图片太小，切不成 {n} 条',
+      tooTall: '印章高 {h} mm，比第 {n} 页（高 {p} mm）还高，请把印章宽度调小',
+      topTooLow:
+        '距页面顶部 {top} mm，加上印章高 {h} mm，超出了第 {n} 页（高 {p} mm），请把距离调小，或者把印章宽度调小',
+    },
+    /** 删除骑缝章的分片时问用户：只删这一条，还是把各页的分片全删了 */
+    delete: {
+      title: '删除骑缝章',
+      one: '选中的是骑缝章的一条。要把这枚骑缝章在各页的分片全部删除吗？',
+      many: '选中的有 {n} 条骑缝章的分片。要把它们所在的骑缝章在各页的分片全部删除吗？',
+      others: '选中的其他对象会一起删除。',
+      all: '全部删除',
+      only: '只删这一条',
+      onlySelected: '只删选中的',
+      cancel: '取消',
+    },
   },
   /** 组件参数的检查（和引擎 `component.rs` 一致） */
   objectTypes: {

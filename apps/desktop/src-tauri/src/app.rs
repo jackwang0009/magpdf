@@ -1253,6 +1253,7 @@ mod tests {
             "obj.hitTest",
             "edit.transform",
             "edit.setTextFont",
+            "comp.placeSeamSeal",
             "font.system",
             "font.document",
             "history.undo",

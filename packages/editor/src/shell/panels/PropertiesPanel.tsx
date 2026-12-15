@@ -5,6 +5,7 @@ import type { KeyboardEvent } from 'react';
 import { normalizeHex } from '../../document/componentParams';
 import type { ComponentValues } from '../../document/components';
 import type { StyleInfo, TextInfo } from '../../document/documentEditor';
+import { objectLabel } from '../../document/objectLabel';
 import { rectToRectMatrix, rotationMatrix } from '../../document/pageSpace';
 import { imageKindOf } from '../../document/types';
 import type { PageObject } from '../../document/types';
@@ -98,8 +99,8 @@ export function PropertiesPanel() {
           <Icon name={objectTypeIcons[object.type]} size={16} />
         </span>
         <div className="mg-props-identity">
-          <h2 className="mg-props-name" title={object.name}>
-            {object.name}
+          <h2 className="mg-props-name" title={objectLabel(object)}>
+            {objectLabel(object)}
           </h2>
           <p className="mg-props-meta">
             {t.objectTypes[object.type]} · {format(t.layers.pageRow, { n: entry.page.index + 1 })}

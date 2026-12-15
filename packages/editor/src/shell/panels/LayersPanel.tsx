@@ -3,6 +3,8 @@ import { useEffect, useState } from 'react';
 import type { DragEvent, MouseEvent } from 'react';
 import { format, t } from '../../i18n';
 import { activeDocument, editorStore, useEditorStore } from '../../store/editorStore';
+import { requestDelete } from '../../store/deleteRequest';
+import { objectLabel } from '../../document/objectLabel';
 import type { PageObject } from '../../document/types';
 import { useEditorHost } from '../editorHost';
 import { ContextMenu, ContextMenuItem } from './ContextMenu';
@@ -49,7 +51,7 @@ export function LayersPanel() {
       .filter(
         (object) =>
           !query ||
-          object.name.toLowerCase().includes(query) ||
+          objectLabel(object).toLowerCase().includes(query) ||
           t.objectTypes[object.type].includes(query),
       )
       .reverse() ?? [];
@@ -92,9 +94,8 @@ export function LayersPanel() {
   const deleteLayers = (ids: readonly string[]) => {
     setMenu(null);
     if (!documentId) return;
-    const editor = host?.documentEditor(documentId);
-    if (editor) editor.deleteObjects(ids);
-    else editorStore.getState().deleteObjects(documentId, ids);
+    // 选中的里有骑缝章的分片时先问用户，别的照常删
+    requestDelete(editorStore, documentId, ids, host?.documentEditor(documentId));
   };
 
   const finishDrag = () => {
@@ -190,13 +191,14 @@ export function LayersPanel() {
                 drop?.id === object.id ? (drop.above ? 'mg-drop-above' : 'mg-drop-below') : '';
               const isHidden = hidden.has(object.id);
               const objectLocked = isLocked(object);
+              const label = objectLabel(object);
               const toggles = (
                 <>
                   <button
                     type="button"
                     className={`mg-layer-toggle${isHidden ? ' mg-off' : ''}`}
                     aria-pressed={!isHidden}
-                    aria-label={`${isHidden ? t.layers.show : t.layers.hide} ${object.name}`}
+                    aria-label={`${isHidden ? t.layers.show : t.layers.hide} ${label}`}
                     title={`${isHidden ? t.layers.show : t.layers.hide}（${t.layers.sessionOnly}）`}
                     onClick={() => setHidden(doc.snapshot.id, [object.id], !isHidden)}
                   >
@@ -206,7 +208,7 @@ export function LayersPanel() {
                     type="button"
                     className={`mg-layer-toggle${objectLocked ? ' mg-locked' : ' mg-off'}`}
                     aria-pressed={objectLocked}
-                    aria-label={`${objectLocked ? t.layers.unlock : t.layers.lockLayer} ${object.name}`}
+                    aria-label={`${objectLocked ? t.layers.unlock : t.layers.lockLayer} ${label}`}
                     title={`${objectLocked ? t.layers.unlock : t.layers.lockLayer}（${t.layers.sessionOnly}）`}
                     // 文件里本来就锁着的（模拟文档的数据）这里解不开
                     disabled={Boolean(object.locked)}
@@ -234,8 +236,8 @@ export function LayersPanel() {
                         size={15}
                         className="mg-layer-type"
                       />
-                      <span className="mg-layer-name" title={object.name}>
-                        {object.name}
+                      <span className="mg-layer-name" title={label}>
+                        {label}
                       </span>
                     </span>
                   ) : (
@@ -258,8 +260,8 @@ export function LayersPanel() {
                         size={15}
                         className="mg-layer-type"
                       />
-                      <span className="mg-layer-name" title={object.name}>
-                        {object.name}
+                      <span className="mg-layer-name" title={label}>
+                        {label}
                       </span>
                     </button>
                   )}
@@ -278,7 +280,7 @@ export function LayersPanel() {
         <ContextMenu
           x={shownMenu.x}
           y={shownMenu.y}
-          label={menuObject.name}
+          label={objectLabel(menuObject)}
           opener={shownMenu.opener}
           className="mg-layer-context-menu"
           onClose={() => setMenu(null)}

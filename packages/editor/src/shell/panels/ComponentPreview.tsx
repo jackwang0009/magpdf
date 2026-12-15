@@ -1,3 +1,4 @@
+import { Icon } from '@magpdf/ui';
 import type { ReactNode } from 'react';
 import type { t } from '../../i18n';
 
@@ -182,6 +183,12 @@ const previews = {
       strokeLinecap="round"
       strokeLinejoin="round"
     />
+  ),
+  seamseal: (
+    // 一枚圆章被切成三条：用 16 px 的图标放大到 24 px，居中放在 40×28 的缩略图里
+    <g color="var(--mg-danger)" transform="translate(8 2)">
+      <Icon name="seamSeal" size={24} />
+    </g>
   ),
   textstamp: (
     <g transform="rotate(-8 20 14)" color="var(--mg-danger)">

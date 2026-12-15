@@ -3,4 +3,9 @@
 /**
  * `edit.delete` 的参数。
  */
-export type EditDeleteParams = { docId: number, baseVersion: number, ids: Array<number>, };
+export type EditDeleteParams = { docId: number, baseVersion: number, ids: Array<number>, 
+/**
+ * 为真时，`ids` 里是骑缝章分片的，把同一组的其他分片（在别的页上）也一起删掉，还是一条命令。
+ * 省略是假：只删 `ids` 里的。
+ */
+withSeamGroup?: boolean, };

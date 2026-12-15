@@ -15,6 +15,7 @@ export {
   METHOD,
   OBJ_LIST_MAX,
   PROTOCOL_VERSION,
+  SEAM_SEAL_MAX_PAGES,
 } from './generated/constants';
 export type * from './messages';
 // 组件参数定义（《组件参数定义》），由 `cargo test -p magpdf-components` 生成

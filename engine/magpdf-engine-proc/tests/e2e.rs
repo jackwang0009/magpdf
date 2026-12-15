@@ -953,6 +953,520 @@ async fn images_and_seals_are_placed_and_seal_opacity_is_changed_over_the_pipe()
     assert_eq!(engine.objects(doc_id).await, before);
 }
 
+// ---- 骑缝章（`comp.placeSeamSeal`、`edit.delete` 的 `withSeamGroup`）----
+
+/// 前 `pages` 页上各有几个对象。
+async fn object_counts(engine: &mut Engine, doc_id: u64, pages: u64) -> Vec<usize> {
+    let mut counts = Vec::new();
+    for page_id in 0..pages {
+        counts.push(objects_of_page(engine, doc_id, page_id).await.len());
+    }
+    counts
+}
+
+/// 发 `comp.placeSeamSeal`，收下随后的 `doc.changed`，返回（应答，事件参数）。
+async fn place_seam(engine: &mut Engine, params: Value) -> (Value, Value) {
+    let placed = engine.call(method::COMP_PLACE_SEAM_SEAL, params).await;
+    let (_, changed) = engine.event(event::DOC_CHANGED).await;
+    assert_eq!(changed["version"], placed["version"], "{changed}");
+    (placed, changed)
+}
+
+/// 应答里的各页那一片的编号。
+fn seam_ids(placed: &Value) -> Vec<u64> {
+    placed["compIds"]
+        .as_array()
+        .expect("compIds")
+        .iter()
+        .map(|id| id.as_u64().expect("编号"))
+        .collect()
+}
+
+/// 界面把毫米换成 pt 发过来的样子（f64）。
+fn mm_to_pt(mm: f64) -> f64 {
+    mm * 72.0 / 25.4
+}
+
+/// 新建一份 `pages` 页、每页 `width`×`height` pt 的空白文件，打开，返回 docId。
+async fn open_blank(
+    engine: &mut Engine,
+    dir: &std::path::Path,
+    name: &str,
+    (width, height): (f64, f64),
+    pages: u32,
+) -> u64 {
+    let path = dir.join(name);
+    engine
+        .call(
+            method::DOC_CREATE_BLANK,
+            json!({ "path": path, "width": width, "height": height, "pages": pages }),
+        )
+        .await;
+    open_path(engine, &path.to_string_lossy()).await
+}
+
+/// 骑缝章（《接口协议》6.7 `comp.placeSeamSeal`、6.5 `edit.delete` 的 `withSeamGroup`，见 12.3）：几页一起盖是一步；
+/// 每页的分片在 `obj.list`、`obj.hitTest` 里带 `seam`；删一片时可以连同一组的别的片一起删；撤销、重做都是一步。
+#[tokio::test]
+async fn seam_seals_are_placed_listed_deleted_as_a_group_and_undone_over_the_pipe() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let dir = std::env::temp_dir().join(format!("magpdf-seam-e2e-{}", engine.session));
+    std::fs::create_dir(&dir).unwrap();
+    let doc_id = open_blank(&mut engine, &dir, "五页.pdf", (200.0, 100.0), 5).await;
+    let data = png_base64(60, 30, [200, 30, 10, 255]);
+    let width = mm_to_pt(40.0);
+
+    // 五页一起盖，盖在右边：60 像素宽切五条，每条 12 像素；整枚印章 40 mm 宽、20 mm 高
+    let (placed, changed) = place_seam(
+        &mut engine,
+        json!({
+            "docId": doc_id, "baseVersion": 0, "pageIds": [0, 1, 2, 3, 4],
+            "name": "C:\\seals\\公章.png", "data": data, "edge": "right", "width": width,
+        }),
+    )
+    .await;
+    assert_eq!(placed["version"], 1);
+    let ids = seam_ids(&placed);
+    assert_eq!(ids.len(), 5, "{placed}");
+    let group = placed["group"].as_str().expect("group").to_owned();
+    assert!(
+        !group.is_empty() && group.len() <= 64 && group.is_ascii(),
+        "{placed}"
+    );
+    let changes = changed["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 5, "{changed}");
+    for (page, change) in changes.iter().enumerate() {
+        assert_eq!(change["pageId"], page, "{changed}");
+        assert_eq!(change["added"], json!([ids[page]]), "{changed}");
+    }
+
+    // obj.list：每页一个图片印章，`seam` 里 group 一样、index 是页的先后、count 是 5；贴着右边、上下居中
+    let (strip_width, strip_height) = (width * 12.0 / 60.0, width * 30.0 / 60.0);
+    for page in 0..5_u64 {
+        let objects = objects_of_page(&mut engine, doc_id, page).await;
+        assert_eq!(objects.len(), 1, "第 {} 页", page + 1);
+        let strip = &objects[0];
+        assert_eq!(strip["id"], ids[page as usize], "{strip}");
+        assert_eq!(
+            (&strip["kind"], &strip["added"]),
+            (&json!("image"), &json!(true)),
+            "{strip}"
+        );
+        let info = &strip["image"];
+        assert_eq!(
+            (
+                &info["kind"],
+                &info["name"],
+                &info["pixelWidth"],
+                &info["pixelHeight"]
+            ),
+            (&json!("seal"), &json!("公章.png"), &json!(12), &json!(30)),
+            "{strip}"
+        );
+        assert_close(&info["opacity"], 0.95, "不透明度");
+        assert_eq!(
+            info["seam"],
+            json!({ "group": group, "index": page + 1, "count": 5 }),
+            "{strip}"
+        );
+        let [left, bottom, right, top] = bbox(strip);
+        assert!((right - 200.0).abs() < 0.01, "贴着右边：{strip}");
+        assert!((right - left - strip_width).abs() < 0.01, "宽：{strip}");
+        assert!((top - bottom - strip_height).abs() < 0.01, "高：{strip}");
+        assert!(
+            (bottom - (100.0 - strip_height) / 2.0).abs() < 0.01,
+            "上下居中：{strip}"
+        );
+    }
+    let hits = engine
+        .call(
+            method::OBJ_HIT_TEST,
+            json!({ "docId": doc_id, "pageId": 2, "point": [198.0, 50.0], "mode": "top" }),
+        )
+        .await;
+    assert_eq!(hits[0]["id"], ids[2], "{hits}");
+    assert_eq!(hits[0]["image"]["seam"]["index"], 3, "{hits}");
+    assert_eq!(object_counts(&mut engine, doc_id, 5).await, [1; 5]);
+
+    // 不带 withSeamGroup（或者给 false）：只删选中的那一片；撤销
+    for (version, flag) in [(1, None), (3, Some(false))] {
+        let mut params = json!({ "docId": doc_id, "baseVersion": version, "ids": [ids[2]] });
+        if let Some(flag) = flag {
+            params["withSeamGroup"] = json!(flag);
+        }
+        let (after, changed) = engine.edit(method::EDIT_DELETE, params).await;
+        assert_eq!(after, version + 1);
+        let changes = changed["changes"].as_array().unwrap();
+        assert_eq!(changes.len(), 1, "只动了第 3 页：{changed}");
+        assert_eq!(changes[0]["pageId"], 2, "{changed}");
+        assert_eq!(changes[0]["removed"], json!([ids[2]]), "{changed}");
+        assert_eq!(object_counts(&mut engine, doc_id, 5).await, [1, 1, 0, 1, 1]);
+        engine
+            .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+            .await;
+        assert_eq!(object_counts(&mut engine, doc_id, 5).await, [1; 5]);
+    }
+
+    // withSeamGroup：选一片，五片都删，是一步；撤销、重做各是一步，编号不变
+    let (version, changed) = engine
+        .edit(
+            method::EDIT_DELETE,
+            json!({ "docId": doc_id, "baseVersion": 5, "ids": [ids[1]], "withSeamGroup": true }),
+        )
+        .await;
+    assert_eq!(version, 6);
+    let changes = changed["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 5, "{changed}");
+    for (page, change) in changes.iter().enumerate() {
+        assert_eq!(change["pageId"], page, "{changed}");
+        assert_eq!(change["removed"], json!([ids[page]]), "{changed}");
+    }
+    assert_eq!(object_counts(&mut engine, doc_id, 5).await, [0; 5]);
+    let list = engine
+        .call(method::HISTORY_LIST, json!({ "docId": doc_id }))
+        .await;
+    let labels: Vec<&str> = list["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(labels, ["盖骑缝章", "删除骑缝章（5 片）"], "{list}");
+    engine
+        .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+        .await;
+    for page in 0..5_u64 {
+        let objects = objects_of_page(&mut engine, doc_id, page).await;
+        assert_eq!(objects.len(), 1);
+        assert_eq!(objects[0]["id"], ids[page as usize]);
+        assert_eq!(objects[0]["image"]["seam"]["group"], group);
+    }
+    engine
+        .edit(method::HISTORY_REDO, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(object_counts(&mut engine, doc_id, 5).await, [0; 5]);
+
+    // 撤销两步：删除、盖章；文档回到一张白纸
+    for _ in 0..2 {
+        engine
+            .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+            .await;
+    }
+    assert_eq!(object_counts(&mut engine, doc_id, 5).await, [0; 5]);
+
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 存盘、重开：分片的 `seam` 还在；界面从没载入过别的页，整组删除也找得到那些页上的分片；撤销全回来；
+/// 打印前检查、导出模板都照常。
+#[tokio::test]
+async fn seam_strips_survive_saving_and_are_still_deleted_as_a_group_after_reopening() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let dir = std::env::temp_dir().join(format!("magpdf-seam-save-e2e-{}", engine.session));
+    std::fs::create_dir(&dir).unwrap();
+    let doc_id = open_blank(&mut engine, &dir, "六页.pdf", (200.0, 100.0), 6).await;
+    let data = png_base64(60, 30, [200, 30, 10, 255]);
+
+    // 盖在第 2、4、6 页，盖在左边，离页面顶边 10 pt
+    let (placed, _) = place_seam(
+        &mut engine,
+        json!({
+            "docId": doc_id, "baseVersion": 0, "pageIds": [1, 3, 5],
+            "name": "seal.png", "data": data, "edge": "left", "width": mm_to_pt(40.0), "top": 10.0,
+        }),
+    )
+    .await;
+    let group = placed["group"].as_str().unwrap().to_owned();
+    let page_one = objects_of_page(&mut engine, doc_id, 1).await;
+    let [left, _, _, top] = bbox(&page_one[0]);
+    assert!(left.abs() < 0.01, "贴着左边：{}", page_one[0]);
+    assert!((top - 90.0).abs() < 0.01, "离顶边 10 pt：{}", page_one[0]);
+
+    // 存回原文件，关掉，再打开：另一个会话，什么都不记得
+    engine
+        .call(method::DOC_SAVE, json!({ "docId": doc_id }))
+        .await;
+    engine.event(event::DOC_SAVED).await;
+    engine
+        .call(method::DOC_CLOSE, json!({ "docId": doc_id }))
+        .await;
+    let doc_id = open_path(&mut engine, &dir.join("六页.pdf").to_string_lossy()).await;
+    assert_eq!(object_counts(&mut engine, doc_id, 1).await, [0]);
+    let listed = objects_of_page(&mut engine, doc_id, 3).await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        listed[0]["image"]["seam"],
+        json!({ "group": group, "index": 2, "count": 3 }),
+        "{}",
+        listed[0]
+    );
+    assert_eq!(listed[0]["added"], json!(false), "重开之后不是新加的");
+
+    // 打印前检查、导出模板：带着分片照常做
+    let checked = engine
+        .call(method::PRINT_CHECK, check_params_of_page(doc_id, 1))
+        .await;
+    assert_eq!(checked["barcodes"], json!([]), "{checked}");
+    let template = dir.join("模板.pdf");
+    let exported = engine
+        .call(
+            method::DOC_EXPORT_TEMPLATE,
+            json!({ "docId": doc_id, "path": template }),
+        )
+        .await;
+    assert_eq!(exported["pageCount"], 6);
+    let template_id = open_path(&mut engine, &template.to_string_lossy()).await;
+    let in_template = objects_of_page(&mut engine, template_id, 5).await;
+    assert_eq!(in_template.len(), 1, "模板里的第 6 页");
+    assert_eq!(
+        in_template[0]["image"]["seam"],
+        json!({ "group": group, "index": 3, "count": 3 })
+    );
+
+    // 只列过第 4 页（pageId 3）的对象，选它的那一片带 withSeamGroup 删：第 2、6 页上的也删了
+    let (_, changed) = engine
+        .edit(
+            method::EDIT_DELETE,
+            json!({
+                "docId": doc_id, "baseVersion": 0, "ids": [listed[0]["id"]], "withSeamGroup": true,
+            }),
+        )
+        .await;
+    let pages: Vec<(u64, usize)> = changed["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|change| {
+            (
+                change["pageId"].as_u64().unwrap(),
+                change["removed"].as_array().unwrap().len(),
+            )
+        })
+        .collect();
+    assert_eq!(pages, [(1, 1), (3, 1), (5, 1)], "{changed}");
+    assert_eq!(object_counts(&mut engine, doc_id, 6).await, [0; 6]);
+    engine
+        .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(
+        object_counts(&mut engine, doc_id, 6).await,
+        [0, 1, 0, 1, 0, 1]
+    );
+    let back = objects_of_page(&mut engine, doc_id, 5).await;
+    assert_eq!(back[0]["image"]["seam"]["group"], group);
+
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 约定里的“报错”表：页数不对、页不存在、版本不对是协议层的错；宽、位置、图片不对是组件参数不合法
+/// （`E_COMP_INVALID`，`data.checks[0].key` 是出问题的参数）。每一种都不改文档；刚好 20 mm、100 mm 的宽收。
+#[tokio::test]
+async fn seam_seal_requests_that_cannot_be_done_are_refused_and_change_nothing() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let dir = std::env::temp_dir().join(format!("magpdf-seam-bad-e2e-{}", engine.session));
+    std::fs::create_dir(&dir).unwrap();
+    let doc_id = open_blank(&mut engine, &dir, "六十页.pdf", (400.0, 300.0), 60).await;
+    let data = png_base64(60, 30, [200, 30, 10, 255]);
+    let params = |page_ids: Value, width: f64| {
+        json!({
+            "docId": doc_id, "baseVersion": 0, "pageIds": page_ids,
+            "name": "seal.png", "data": data, "width": width,
+        })
+    };
+    let width = mm_to_pt(40.0);
+
+    // 页数：不到 2 页、多于 200 页、有重复
+    let too_many: Vec<u32> = (0..201).collect();
+    for (what, page_ids) in [
+        ("0 页", json!([])),
+        ("1 页", json!([0])),
+        ("201 页", json!(too_many)),
+        ("页重复", json!([3, 4, 3])),
+    ] {
+        let refused = engine
+            .call_err(method::COMP_PLACE_SEAM_SEAL, params(page_ids, width))
+            .await;
+        assert_eq!(
+            refused["code"],
+            ErrorCode::InvalidArgument.code(),
+            "{what}：{refused}"
+        );
+    }
+    // 页不存在、文档不存在：和别的修改命令一样的错误码；版本不对
+    let no_page = engine
+        .call_err(method::COMP_PLACE_SEAM_SEAL, params(json!([0, 60]), width))
+        .await;
+    assert_eq!(
+        no_page["code"],
+        ErrorCode::InvalidArgument.code(),
+        "{no_page}"
+    );
+    let mut missing = params(json!([0, 1]), width);
+    missing["docId"] = json!(9999);
+    let refused = engine.call_err(method::COMP_PLACE_SEAM_SEAL, missing).await;
+    assert_eq!(refused["code"], ErrorCode::InvalidArgument.code());
+    let mut stale = params(json!([0, 1]), width);
+    stale["baseVersion"] = json!(9);
+    let refused = engine.call_err(method::COMP_PLACE_SEAM_SEAL, stale).await;
+    assert_eq!(refused["code"], ErrorCode::VersionConflict.code());
+
+    // 组件参数不对：5001，key 是出问题的参数
+    let png_of_size = |width: u32, height: u32| png_base64(width, height, [20, 120, 200, 255]);
+    let mut cases: Vec<(&str, Value, &str)> = vec![
+        ("19.9 mm", params(json!([0, 1, 2]), mm_to_pt(19.9)), "width"),
+        (
+            "100.1 mm",
+            params(json!([0, 1, 2]), mm_to_pt(100.1)),
+            "width",
+        ),
+        ("宽是 0", params(json!([0, 1, 2]), 0.0), "width"),
+        ("宽是负数", params(json!([0, 1, 2]), -3.0), "width"),
+    ];
+    let mut with = |what: &'static str, key: &'static str, name: &str, value: Value| {
+        let mut request = params(json!([0, 1, 2]), width);
+        request[name] = value;
+        cases.push((what, request, key));
+    };
+    with("top 是负数", "top", "top", json!(-1.0));
+    with("印章伸出页面底边", "top", "top", json!(260.0));
+    with("不是 Base64", "image", "data", json!("这不是 Base64"));
+    with("图片比页数还窄", "src", "data", json!(png_of_size(2, 2)));
+    let mut crowded = params(json!((0..50).collect::<Vec<u32>>()), mm_to_pt(20.0));
+    crowded["data"] = json!(png_of_size(100, 50));
+    cases.push(("每一条不到 0.5 mm", crowded, "pages"));
+    let mut tall = params(json!([0, 1, 2]), mm_to_pt(100.0));
+    tall["data"] = json!(png_of_size(30, 120));
+    cases.push(("省略 top 时印章比页面还高", tall, "width"));
+    for (what, request, key) in cases {
+        let refused = engine.call_err(method::COMP_PLACE_SEAM_SEAL, request).await;
+        assert_eq!(
+            refused["code"],
+            ErrorCode::CompInvalid.code(),
+            "{what}：{refused}"
+        );
+        assert_eq!(
+            refused["data"]["checks"][0]["key"], key,
+            "{what}：{refused}"
+        );
+    }
+    // 一样也没动：没有对象、没有历史、版本还是 0
+    assert_eq!(object_counts(&mut engine, doc_id, 60).await, [0; 60]);
+    let list = engine
+        .call(method::HISTORY_LIST, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(list["entries"], json!([]), "{list}");
+
+    // 刚好 20 mm、100 mm 的宽收（界面发的是 f64 换算出来的数，不能被误拒）；版本接着往上
+    for (version, mm, pages) in [(0, 20.0, [0, 1]), (1, 100.0, [2, 3])] {
+        let mut request = params(json!(pages), mm_to_pt(mm));
+        request["baseVersion"] = json!(version);
+        let (placed, _) = place_seam(&mut engine, request).await;
+        assert_eq!(placed["version"], version + 1, "{mm} mm：{placed}");
+    }
+    assert_eq!(object_counts(&mut engine, doc_id, 5).await, [1, 1, 1, 1, 0]);
+
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 一次最多盖的页数，引擎和协议里的常量是同一个数。
+#[test]
+fn the_seam_page_limit_is_the_same_in_the_engine_and_the_protocol() {
+    assert_eq!(
+        magpdf_engine::edit::SEAM_MAX_PAGES,
+        magpdf_ipc::messages::SEAM_SEAL_MAX_PAGES
+    );
+}
+
+/// 量时间（`cargo test --release -p magpdf-engine-proc --test e2e seam_seal_timing -- --ignored --nocapture`）：
+/// 五百页的文档，200 页一次盖完，存盘重开，选一片带 `withSeamGroup` 删（要扫页找分片、要给 200 页做保真校验），
+/// 撤销。用时打出来，不断言快慢。
+#[tokio::test]
+#[ignore = "只量时间"]
+async fn seam_seal_timing_over_the_pipe() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let dir = std::env::temp_dir().join(format!("magpdf-seam-perf-e2e-{}", engine.session));
+    std::fs::create_dir(&dir).unwrap();
+    let doc_id = open_blank(&mut engine, &dir, "五百页.pdf", (595.0, 842.0), 500).await;
+    // 600×600 的透明印章，每个像素都不一样
+    let mut seed = 12345_u32;
+    let stamp = image::RgbaImage::from_fn(600, 600, |x, y| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        let [a, b, c, _] = seed.to_le_bytes();
+        let ring = ((f64::from(x) - 300.0).hypot(f64::from(y) - 300.0) - 250.0).abs() < 20.0;
+        image::Rgba([a, b, c, if ring { 255 } else { 0 }])
+    });
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png)
+        .write_image(stamp.as_raw(), 600, 600, ExtendedColorType::Rgba8)
+        .unwrap();
+    let data = STANDARD.encode(&png);
+    println!("印章 PNG {} 字节", png.len());
+
+    let pages: Vec<u32> = (300..500).collect();
+    let started = Instant::now();
+    let (placed, _) = place_seam(
+        &mut engine,
+        json!({
+            "docId": doc_id, "baseVersion": 0, "pageIds": pages,
+            "name": "seal.png", "data": data, "width": mm_to_pt(100.0), "top": 100.0,
+        }),
+    )
+    .await;
+    println!(
+        "200 页一次盖完（含应答和 doc.changed）：{:.2?}",
+        started.elapsed()
+    );
+    let ids = seam_ids(&placed);
+
+    let started = Instant::now();
+    engine
+        .call(method::DOC_SAVE, json!({ "docId": doc_id }))
+        .await;
+    engine.event(event::DOC_SAVED).await;
+    println!("500 页的文档存盘：{:.2?}", started.elapsed());
+    engine
+        .call(method::DOC_CLOSE, json!({ "docId": doc_id }))
+        .await;
+    let path = dir.join("五百页.pdf");
+    println!("文件 {} 字节", std::fs::metadata(&path).unwrap().len());
+    let doc_id = open_path(&mut engine, &path.to_string_lossy()).await;
+    let listed = objects_of_page(&mut engine, doc_id, 400).await;
+    assert_eq!(listed.len(), 1);
+
+    let started = Instant::now();
+    let (version, changed) = engine
+        .edit(
+            method::EDIT_DELETE,
+            json!({
+                "docId": doc_id, "baseVersion": 0, "ids": [listed[0]["id"]], "withSeamGroup": true,
+            }),
+        )
+        .await;
+    println!(
+        "withSeamGroup 删 200 片（重开之后，含找分片和保真校验）：{:.2?}",
+        started.elapsed()
+    );
+    assert_eq!(version, 1);
+    assert_eq!(changed["changes"].as_array().unwrap().len(), ids.len());
+    let started = Instant::now();
+    engine
+        .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+        .await;
+    println!("撤销：{:.2?}", started.elapsed());
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn components_are_placed_listed_updated_and_undone_over_the_pipe() {
     let mut engine = Engine::start(None).await;

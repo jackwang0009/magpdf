@@ -25,6 +25,7 @@ import type { ZOrderOp } from '../document/zOrder';
 import { MM_PER_INCH, PT_PER_INCH, intersectRect, translateRect, unionRects } from '../geometry';
 import type { Point, Rect, Size } from '../geometry';
 import { format, t } from '../i18n';
+import { requestDelete } from '../store/deleteRequest';
 import { findObject, newTextStyle } from '../store/editorStore';
 import type { DocumentState, EditorState, EditorStore, Placement } from '../store/editorStore';
 import type {
@@ -1996,8 +1997,11 @@ export class CanvasController {
           }
           break;
         case 'deleteObjects':
-          if (this.editor) this.editor.deleteObjects(effect.ids);
-          else state.deleteObjects(this.documentId, effect.ids);
+          // 选中的里有骑缝章的分片时先问用户（外壳弹确认框），回答之前什么也不删；
+          // 问的时候对象还在，工具临时记着的“删掉之后的选区”作废，免得取消之后再按一次 Delete 没有反应
+          if (!requestDelete(this.store, this.documentId, effect.ids, this.editor)) {
+            this.tools.forgetSelectionOverride();
+          }
           break;
         case 'cropPage':
           // 模拟文档没有可见区域可改

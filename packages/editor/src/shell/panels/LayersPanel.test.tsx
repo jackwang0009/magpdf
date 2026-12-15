@@ -307,3 +307,108 @@ it('工具栏只删除当前筛选列表里选中的图层', () => {
   expect(order()).toEqual(['b', 'c']);
   expect(remove.disabled).toBe(true);
 });
+
+describe('图层面板：骑缝章的分片', () => {
+  /** 骑缝章的一条分片：图片印章，名字是文件名（各条都一样） */
+  function part(id: string, index: number): PageObject {
+    return {
+      id,
+      type: 'image',
+      name: '公章.png',
+      bbox: box,
+      image: {
+        kind: 'seal',
+        name: '公章.png',
+        pixelWidth: 10,
+        pixelHeight: 10,
+        dpi: 72,
+        seam: { group: 'seam-1', index, count: 5 },
+      },
+    };
+  }
+
+  /** 第 1 页上从下到上是：框 a、第 2 条、第 3 条 */
+  function showParts() {
+    act(() => {
+      const state = editorStore.getState();
+      const snapshot = state.documents['layers-doc']!.snapshot;
+      state.updateSnapshot('layers-doc', {
+        ...snapshot,
+        pages: [{ ...snapshot.pages[0]!, objects: [objects[0]!, part('s2', 2), part('s3', 3)] }],
+      });
+    });
+  }
+
+  const trash = (view: HTMLElement) =>
+    view.querySelector<HTMLButtonElement>(`button[aria-label="${t.layers.deleteSelection}"]`)!;
+  const question = () => editorStore.getState().seamDeleteQuestion;
+
+  it('分片的名字写“骑缝章 第几条/一共几条”，各条分得出来；按这个名字也筛得出来', () => {
+    showParts();
+    const view = render();
+    expect(rows(view)).toEqual(['骑缝章 3/5', '骑缝章 2/5', '框 a']);
+    const input = view.querySelector<HTMLInputElement>('.mg-panel-search-input')!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    act(() => {
+      setter.call(input, '骑缝章 2');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(rows(view)).toEqual(['骑缝章 2/5']);
+    // 文件名不再是图层的名字
+    act(() => {
+      setter.call(input, '公章.png');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(rows(view)).toEqual([]);
+  });
+
+  it('工具栏的删除：选中的有分片就不马上删，先问；问题里记着要删的对象', () => {
+    showParts();
+    const { host, deletions } = recordingHost();
+    act(() => editorStore.getState().setSelection('layers-doc', ['s2']));
+    const view = render(host);
+    act(() => trash(view).click());
+    expect(deletions).toEqual([]);
+    expect(question()).toEqual({ documentId: 'layers-doc', ids: ['s2'], parts: 1 });
+    expect(rows(view)).toHaveLength(3);
+    expect(editorStore.getState().documents['layers-doc']!.selection).toEqual(['s2']);
+  });
+
+  it('分片和别的图层一起选中：整批都先问，分片数只算分片', () => {
+    showParts();
+    const { host, deletions } = recordingHost();
+    act(() => editorStore.getState().setSelection('layers-doc', ['a', 's2', 's3']));
+    const view = render(host);
+    act(() => trash(view).click());
+    expect(deletions).toEqual([]);
+    expect(question()?.parts).toBe(2);
+    expect([...(question()?.ids ?? [])].sort()).toEqual(['a', 's2', 's3']);
+  });
+
+  it('右键菜单里的删除：点在分片上也先问；点在别的图层上照旧马上删', () => {
+    showParts();
+    const { host, deletions } = recordingHost();
+    const view = render(host);
+    const deleteItem = () => document.body.querySelector<HTMLButtonElement>('[role="menuitem"]')!;
+    fire(row(view, '骑缝章 2/5'), 'contextmenu');
+    expect(deleteItem().textContent).toBe(t.menuItems.delete);
+    act(() => deleteItem().click());
+    expect(deletions).toEqual([]);
+    expect(question()).toEqual({ documentId: 'layers-doc', ids: ['s2'], parts: 1 });
+    editorStore.getState().setSeamDeleteQuestion(null);
+
+    fire(row(view, '框 a'), 'contextmenu');
+    act(() => deleteItem().click());
+    expect(deletions).toEqual([['a']]);
+    expect(question()).toBeNull();
+  });
+
+  it('模拟文档（没有修改入口）里也先问，问的时候对象还在', () => {
+    showParts();
+    act(() => editorStore.getState().setSelection('layers-doc', ['s3']));
+    const view = render();
+    act(() => trash(view).click());
+    expect(question()).toEqual({ documentId: 'layers-doc', ids: ['s3'], parts: 1 });
+    expect(rows(view)).toHaveLength(3);
+  });
+});

@@ -1,4 +1,4 @@
-import type { DocumentFont, FontChoice, SystemFont } from '@magpdf/protocol';
+import type { DocumentFont, FontChoice, SeamEdge, SystemFont } from '@magpdf/protocol';
 import type { Point, Rect } from '../geometry';
 import type { ComponentValues, PlaceableComponent } from './components';
 import type { Matrix } from './pageSpace';
@@ -52,6 +52,28 @@ export interface TextFontResult {
   readonly size: number;
 }
 
+/** 盖骑缝章的请求：把一枚印章按页数切成竖条，每页一条，贴在页面的边上（《组件参数定义》4.11）。 */
+export interface SeamSealRequest {
+  /** 要盖的页（页序号），按页面先后排好、不重复，2–200 个；分片的先后就是页的先后 */
+  readonly pages: readonly number[];
+  /** 印章图片的文件名，记在对象上 */
+  readonly name: string;
+  /** 印章图片（PNG 或 JPEG）的 Base64 */
+  readonly data: string;
+  /** 盖在页面的哪一边（按显示出来的方向）：盖在右边时第 1 页拿最左边的一条，盖在左边时第 1 页拿最右边的一条 */
+  readonly edge: SeamEdge;
+  /** 整枚印章的宽（pt） */
+  readonly width: number;
+  /** 印章顶边离页面顶边的距离（pt，按显示出来的方向）；null 是每页各自上下居中 */
+  readonly top: number | null;
+}
+
+/** 删除对象的选项。 */
+export interface DeleteOptions {
+  /** 删的是骑缝章的分片时，同一枚章在别的页上的分片也一起删（还是一次撤销）。 */
+  readonly withSeamGroup?: boolean;
+}
+
 /**
  * 调用的人想自己说明结果时给的回调（字符面板把原因写进状态栏、让控件退回原来的值）。给了它：做成了调 `done`，
  * 做不成调 `failed`（`message` 是引擎写给用户看的原因，可以直接显示），宿主不再弹框；没给的话做不成时由
@@ -73,7 +95,8 @@ export interface EditFeedback<R = void> {
 export interface DocumentEditor {
   /** 变换对象。几页上都有选中的对象时每页一条，各页的矩阵都是那一页的页面坐标里的。 */
   transformObjects(changes: readonly PageTransform[]): void;
-  deleteObjects(ids: readonly string[]): void;
+  /** 删除对象。`options.withSeamGroup` 见 {@link DeleteOptions}；不给就只删 `ids` 里的。 */
+  deleteObjects(ids: readonly string[], options?: DeleteOptions): void;
   /**
    * 置入组件，左上角放在 `at`（页面坐标，pt）。放好之后选中它。参数用默认值；`values` 里给了的项（文字工具新建
    * 文字时给内容、字号和不是默认值的样式）换掉默认值。给了 `feedback` 时引擎拒绝（比如选的字体不能用）由它说明。
@@ -87,6 +110,12 @@ export interface DocumentEditor {
   ): void;
   /** 把用户选中的图片嵌到页面中，左上角放在 `at`。`kind` 不给时是普通图片。 */
   placeImage?(page: number, file: File, at: Point, kind?: ImageKind): void;
+  /**
+   * 盖骑缝章：把印章切成 `pages.length` 条，每页盖一条，一条命令、撤销一步。盖好之后选中第一个页上的那一条。
+   * 页面不先改，分片随页面的对象列表回来。引擎拒绝（页数太多、图片太小、印章伸出页面等）由 `feedback.failed`
+   * 说明原因（可以直接显示）；没给 `feedback` 时由宿主弹框。做成了 `feedback.done` 得到盖了几页。
+   */
+  placeSeamSeal?(request: SeamSealRequest, feedback?: EditFeedback<{ pages: number }>): void;
   /** 改图片印章、签名的不透明度（0.3–1）。 */
   setImageOpacity?(id: string, opacity: number): void;
   /**

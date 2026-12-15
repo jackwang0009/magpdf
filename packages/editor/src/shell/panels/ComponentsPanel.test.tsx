@@ -3,7 +3,9 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
 import { MAX_IMAGE_FILE_BYTES } from '@magpdf/protocol';
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { canvasRegistry } from '../../canvas/canvasController';
+import type { CanvasController } from '../../canvas/canvasController';
 import { COMPONENT_DRAG_TYPE } from '../../document/components';
 import type { DocumentEditor } from '../../document/documentEditor';
 import { format, t } from '../../i18n';
@@ -19,6 +21,13 @@ declare global {
 
 beforeAll(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  // 骑缝章的对话框是模态的，jsdom 没有
+  HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
+    this.open = true;
+  };
+  HTMLDialogElement.prototype.close ??= function (this: HTMLDialogElement) {
+    this.open = false;
+  };
 });
 
 let root: Root | null = null;
@@ -212,5 +221,174 @@ describe('组件面板', () => {
     });
     act(() => text!.dispatchEvent(event));
     expect(data.get(COMPONENT_DRAG_TYPE)).toBe('text');
+  });
+});
+
+/** 开着一份 `pages` 页的文档，修改入口会（或者不会）盖骑缝章时的组件面板。 */
+function renderWithSeamDocument(options: { pages?: number; seam?: boolean } = {}): HTMLDivElement {
+  const { pages = 5, seam = true } = options;
+  editorStore.getState().openDocument({
+    id: 'comp-doc',
+    name: '测试.pdf',
+    dirty: false,
+    version: 0,
+    pages: Array.from({ length: pages }, (_, index) => ({
+      index,
+      width: 600,
+      height: 800,
+      objects: [],
+    })),
+  });
+  const editor = (seam ? { placeSeamSeal: () => undefined } : {}) as unknown as DocumentEditor;
+  const host: EditorHost = {
+    openDocument: () => Promise.resolve(),
+    tileProvider: () => undefined,
+    documentEditor: () => editor,
+    onNotice: () => () => undefined,
+  };
+  container = document.createElement('div');
+  document.body.append(container);
+  root = createRoot(container);
+  act(() =>
+    root!.render(
+      <EditorHostContext.Provider value={host}>
+        <ComponentsPanel />
+      </EditorHostContext.Provider>,
+    ),
+  );
+  return container;
+}
+
+describe('组件面板：骑缝章', () => {
+  const name = t.components.items.seamseal;
+  const seamDialog = () => document.body.querySelector<HTMLDialogElement>('dialog.mg-seam-dialog');
+
+  it('在“印章”这一组里，排在文字章后面，和别的组件一样有缩略图和名字', () => {
+    const view = render();
+    const stampGroup = [...view.querySelectorAll<HTMLDetailsElement>('.mg-comp-group')].find(
+      (group) =>
+        group.querySelector('summary')?.textContent?.startsWith(t.components.categories.stamp),
+    )!;
+    expect(
+      [...stampGroup.querySelectorAll('.mg-comp-item .mg-comp-name')].map((n) => n.textContent),
+    ).toEqual([
+      t.components.items.seal,
+      t.components.items.signature,
+      t.components.items.textstamp,
+      name,
+    ]);
+    expect(stampGroup.querySelector('.mg-comp-count')?.textContent).toBe('4');
+    const [button] = items(stampGroup, name);
+    expect(button!.querySelector('svg.mg-comp-preview')).not.toBeNull();
+    // 不是拖出去放的组件
+    expect(button!.draggable).toBe(false);
+  });
+
+  it('没有打开 PDF，或者文档不是引擎打开的（修改入口不会盖骑缝章）：不能点，提示里说明原因', () => {
+    const view = render();
+    const [none] = items(view, name);
+    expect(none!.disabled).toBe(true);
+    expect(none!.title).toBe(format(t.components.imageNeedsPdf, { name }));
+  });
+
+  it('模拟文档：修改入口不会盖骑缝章，不能点', () => {
+    const view = renderWithSeamDocument({ seam: false });
+    const [button] = items(view, name);
+    expect(button!.disabled).toBe(true);
+    expect(button!.title).toBe(format(t.components.imageNeedsPdf, { name }));
+  });
+
+  it('文档只有一页：不能点，提示至少要两页', () => {
+    const view = renderWithSeamDocument({ pages: 1 });
+    const [button] = items(view, name);
+    expect(button!.disabled).toBe(true);
+    expect(button!.title).toBe(t.components.seamNeedsTwoPages);
+  });
+
+  it('点一下：先把正在编辑的文字交掉，再开“骑缝章”对话框（挂在页面最外层）；对话框里取消就关掉', () => {
+    const commitTextEdit = vi.fn(() => expect(seamDialog()).toBeNull());
+    canvasRegistry.set('comp-doc', { commitTextEdit } as unknown as CanvasController);
+    try {
+      const view = renderWithSeamDocument();
+      const [button] = items(view, name);
+      expect(button!.disabled).toBe(false);
+      expect(button!.title).toBe(format(t.components.seamHint, { name }));
+      expect(seamDialog()).toBeNull();
+      act(() => button!.click());
+      expect(commitTextEdit).toHaveBeenCalledTimes(1);
+      const dialog = seamDialog()!;
+      expect(dialog.getAttribute('aria-label')).toBe(t.seam.title);
+      expect(dialog.parentElement).toBe(document.body);
+      // 不进入“点页面放置”的状态
+      expect(editorStore.getState().placing).toBeNull();
+      const cancel = [...dialog.querySelectorAll('button')].find(
+        (b) => b.textContent === t.seam.cancel,
+      )!;
+      act(() => cancel.click());
+      expect(seamDialog()).toBeNull();
+    } finally {
+      canvasRegistry.delete('comp-doc');
+    }
+  });
+});
+
+describe('组件面板：搜索', () => {
+  const type = (view: HTMLElement, text: string) => {
+    const input = view.querySelector<HTMLInputElement>('.mg-panel-search-input')!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    act(() => {
+      setter.call(input, text);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  };
+  const names = (view: HTMLElement) =>
+    [...view.querySelectorAll('.mg-comp-item .mg-comp-name')].map((n) => n.textContent);
+
+  it('写了字就不分类，平铺显示名字对得上的组件；同一个组件只出现一次', () => {
+    const view = render();
+    expect(view.querySelectorAll('.mg-comp-group')).toHaveLength(6);
+    type(view, '印章');
+    expect(view.querySelectorAll('.mg-comp-group')).toHaveLength(0);
+    expect(view.querySelectorAll('.mg-comp-results')).toHaveLength(1);
+    expect(names(view)).toEqual([t.components.items.seal]);
+    type(view, '骑缝');
+    expect(names(view)).toEqual([t.components.items.seamseal]);
+  });
+
+  it('拼音首字母也行，大小写不分', () => {
+    const view = render();
+    type(view, 'qfz');
+    expect(names(view)).toEqual([t.components.items.seamseal]);
+    type(view, 'QM');
+    expect(names(view)).toEqual([t.components.items.signature]);
+    // 序号和箱号首字母一样
+    type(view, 'xh');
+    expect(names(view)).toEqual([t.components.items.serial, t.components.items.container]);
+  });
+
+  it('对不上：说一声；清掉或者按 Esc 又回到分类', () => {
+    const view = render();
+    type(view, '不存在的组件');
+    expect(view.querySelector('.mg-empty')?.textContent).toBe(t.components.noMatch);
+    expect(names(view)).toEqual([]);
+    act(() => {
+      view
+        .querySelector('.mg-panel-search-input')!
+        .dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(view.querySelector<HTMLInputElement>('.mg-panel-search-input')!.value).toBe('');
+    expect(view.querySelectorAll('.mg-comp-group')).toHaveLength(6);
+    expect(view.querySelector('.mg-empty')).toBeNull();
+  });
+
+  it('搜出来的组件和分类里的一样用：点一下进入放置状态，骑缝章开对话框', () => {
+    const view = renderWithSeamDocument();
+    type(view, 'code128');
+    act(() => items(view, t.components.items.code128)[0]!.click());
+    expect(editorStore.getState().placing).toBe('code128');
+    act(() => editorStore.getState().setPlacing(null));
+    type(view, 'qfz');
+    act(() => items(view, t.components.items.seamseal)[0]!.click());
+    expect(document.body.querySelector('dialog.mg-seam-dialog')).not.toBeNull();
   });
 });

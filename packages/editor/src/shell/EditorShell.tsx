@@ -7,6 +7,7 @@ import { canvasRegistry } from '../canvas/canvasController';
 import { createMockDocument } from '../document/mockDocument';
 import { describeError } from '../engine/transport';
 import { format, t } from '../i18n';
+import { deleteNow } from '../store/deleteRequest';
 import { editorStore } from '../store/editorStore';
 import type { EditorStore } from '../store/editorStore';
 import type { CommandId } from '../tools/shortcuts';
@@ -46,6 +47,7 @@ import type { ShellCommands } from './shellContext';
 import { StatusBar } from './StatusBar';
 import { BatchDialog } from './BatchDialog';
 import { PrintDialog } from './PrintDialog';
+import { SeamDeleteDialog } from './SeamDeleteDialog';
 import { SplitDialog } from './SplitDialog';
 import type { PageSize } from './splitGrid';
 import { NewPdfDialog, StoreTemplateDialog } from './TemplateDialogs';
@@ -121,6 +123,16 @@ export function EditorShell({
   );
   const [preferencesOpen, setPreferencesOpen] = useState(false);
   const settings = useStoreValue(store, (s) => s.settings);
+  /** 删骑缝章的分片时要问用户的事（只删选中的，还是整枚都删）；没有时是 null */
+  const seamDelete = useStoreValue(store, (s) => s.seamDeleteQuestion);
+  /** 回答了删骑缝章的问题：撤掉问题，再照回答删。 */
+  const answerSeamDelete = (withSeamGroup: boolean) => {
+    const question = store.getState().seamDeleteQuestion;
+    store.getState().setSeamDeleteQuestion(null);
+    if (!question) return;
+    const editor = host?.documentEditor(question.documentId);
+    deleteNow(store, question.documentId, question.ids, editor, withSeamGroup);
+  };
   /** 等着给用户看的提示，一次显示一条 */
   const [notices, setNotices] = useState<readonly HostNotice[]>([]);
   useEffect(() => {
@@ -937,6 +949,15 @@ export function EditorShell({
               onSave={() => void saveThenClose()}
               onDiscard={() => finishClose(closing.ids, closing.exit)}
               onCancel={() => setClosing(null)}
+            />
+          ) : null}
+          {seamDelete ? (
+            <SeamDeleteDialog
+              parts={seamDelete.parts}
+              others={seamDelete.ids.length - seamDelete.parts}
+              onAll={() => answerSeamDelete(true)}
+              onOnly={() => answerSeamDelete(false)}
+              onCancel={() => store.getState().setSeamDeleteQuestion(null)}
             />
           ) : null}
           {recoverable ? (

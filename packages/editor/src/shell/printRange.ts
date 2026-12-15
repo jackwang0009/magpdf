@@ -19,9 +19,14 @@ export type RangeResult =
 
 /**
  * 解自己写的页码，如 `1-3, 6`（页码从 1 数）。逗号可以是中文的（，、），也可以只用空格隔开；`-` 两边可以有空格，
- * 全角的数字和横线、`~` 也认。不认的写法、超出 1 到 `pageCount` 的页码给出可以直接显示的原因。
+ * 全角的数字和横线、`~` 也认。不认的写法、超出 1 到 `pageCount` 的页码给出可以直接显示的原因。什么也没写时的说法
+ * 默认是打印用的，别的地方（盖骑缝章）用页码范围时给自己的。
  */
-export function parsePageList(text: string, pageCount: number): RangeResult {
+export function parsePageList(
+  text: string,
+  pageCount: number,
+  emptyProblem: string = t.print.problems.rangeEmpty,
+): RangeResult {
   // NFKC 把全角的数字、逗号、横线换成半角的
   const cleaned = text
     .normalize('NFKC')
@@ -29,7 +34,7 @@ export function parsePageList(text: string, pageCount: number): RangeResult {
     .replace(/[、;]/g, ',')
     .replace(/\s*-\s*/g, '-');
   const tokens = cleaned.split(/[,\s]+/).filter((token) => token !== '');
-  if (tokens.length === 0) return { ok: false, problem: t.print.problems.rangeEmpty };
+  if (tokens.length === 0) return { ok: false, problem: emptyProblem };
   const pages: number[] = [];
   for (const token of tokens) {
     const match = /^(\d+)(?:-(\d+))?$/.exec(token);

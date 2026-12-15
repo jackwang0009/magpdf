@@ -74,6 +74,15 @@ export interface DocumentState {
 
 export type ComponentView = 'grid' | 'list';
 
+/** 删除对象之前要问用户的事：要删的对象里有骑缝章的分片。 */
+export interface SeamDeleteQuestion {
+  readonly documentId: string;
+  /** 要删的对象（界面上的对象 id），其中至少有一个是骑缝章的分片 */
+  readonly ids: readonly string[];
+  /** `ids` 里有几个是骑缝章的分片；别的是普通对象，不管用户怎么答都一起删 */
+  readonly parts: number;
+}
+
 /** 状态栏上结果提示的色调：不写是平常的结果（绿字），`'warning'` 是要注意的结果（黄字）。 */
 export type StatusTone = 'warning';
 
@@ -135,6 +144,11 @@ export interface EditorState {
   } | null;
   /** 正在进行的批量生成；没有时为 null */
   readonly runningJob: RunningJob | null;
+  /**
+   * 删除时要问用户的事：选中的对象里有骑缝章的分片，问是整枚都删还是只删选中的（外壳弹确认框）。
+   * 没有要问的事时为 null。
+   */
+  readonly seamDeleteQuestion: SeamDeleteQuestion | null;
   /** 识别面板选的识别语言，所有文档共用 */
   readonly ocrLanguage: OcrLanguage;
   /** 偏好设置（《交互设计》6.8）。微移步长同时进 `toolOptions.nudgeStep` */
@@ -215,6 +229,8 @@ export interface EditorState {
   setPlacing(placement: Placement | null): void;
   setStatusMessage(text: string | null, tone?: StatusTone): void;
   setRunningJob(job: RunningJob | null): void;
+  /** 记下（或者撤掉）删除时要问用户的事。 */
+  setSeamDeleteQuestion(question: SeamDeleteQuestion | null): void;
   setTool(tool: ToolId): void;
   setToolOptions(options: Partial<ToolOptions>): void;
   /** 改文字工具新建文字的字号；不是数、不在 4–200 pt 里的不收（选项栏不让输进来，这里再挡一道）。 */
@@ -316,6 +332,7 @@ export function createEditorStore(): EditorStore {
       placing: null,
       statusMessage: null,
       runningJob: null,
+      seamDeleteQuestion: null,
       ocrLanguage: 'mixed',
       settings: DEFAULT_SETTINGS,
       ocrFindRequest: 0,
@@ -370,6 +387,9 @@ export function createEditorStore(): EditorStore {
           activeDocumentId: active,
           placing: placementFor(state.placing, active),
           pointer: null,
+          // 问的是这份文档里的删除：文档关了就不问了
+          seamDeleteQuestion:
+            state.seamDeleteQuestion?.documentId === id ? null : state.seamDeleteQuestion,
         });
       },
 
@@ -691,6 +711,10 @@ export function createEditorStore(): EditorStore {
 
       setRunningJob(runningJob) {
         set({ runningJob });
+      },
+
+      setSeamDeleteQuestion(seamDeleteQuestion) {
+        set({ seamDeleteQuestion });
       },
 
       setTool(tool) {

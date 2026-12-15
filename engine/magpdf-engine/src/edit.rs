@@ -35,6 +35,13 @@ use crate::ocr_layer::{self, LayerError, OcrLayer, is_ocr_layer};
 use crate::serial_component;
 use magpdf_components::template::Vars;
 
+mod seam;
+
+pub use seam::{
+    SEAM_MAX_PAGES, SEAM_STRIP_MIN_MM, SEAM_WIDTH_MAX_MM, SEAM_WIDTH_MIN_MM, SeamPlaced,
+    check_seam_numbers,
+};
+
 /// 对象在一次会话内的稳定编号（《接口协议》5.1）。只在会话内有效，不写进文件。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ObjectId(pub u64);
@@ -570,6 +577,8 @@ pub struct Session<'lib> {
     new_verdicts: Vec<(usize, Option<&'static str>)>,
     /// 本次会话里新加的对象。改它们不用过保真校验。
     created: BTreeSet<ObjectId>,
+    /// 引擎知道的骑缝章分片（见 [`seam`]），删分片时用它找同一组的别的分片。
+    seams: seam::SeamRegistry,
     undo: Vec<Command>,
     redo: Vec<Command>,
     limit: usize,
@@ -647,6 +656,7 @@ impl<'lib> Session<'lib> {
             fidelity: BTreeMap::new(),
             new_verdicts: Vec::new(),
             created: BTreeSet::new(),
+            seams: seam::SeamRegistry::default(),
             undo: Vec::new(),
             redo: Vec::new(),
             limit: DEFAULT_LIMIT,

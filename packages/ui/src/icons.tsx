@@ -415,6 +415,16 @@ const glyphs = {
     />
   ),
   stats: <path d="M2.5 13.5l3.5-5 3 3 4.5-7" stroke="currentColor" strokeWidth="1.3" fill="none" />,
+  // 骑缝章：一枚圆章被切成三条竖条，每条盖在一页上
+  seamSeal: (
+    <path
+      d="M2.5 8A5.5 5.5 0 0 1 5.1 3.33V12.67A5.5 5.5 0 0 1 2.5 8ZM6.7 2.66A5.5 5.5 0 0 1 9.3 2.66V13.34A5.5 5.5 0 0 1 6.7 13.34ZM10.9 3.33A5.5 5.5 0 0 1 13.5 8A5.5 5.5 0 0 1 10.9 12.67Z"
+      stroke="currentColor"
+      strokeWidth="1"
+      strokeLinejoin="round"
+      fill="none"
+    />
+  ),
 } satisfies Record<string, ReactElement>;
 
 export type IconName = keyof typeof glyphs;

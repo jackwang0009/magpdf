@@ -5,6 +5,8 @@ import type {
   CompPlaceImageParams,
   CompPlaceParams,
   CompPlaceResult,
+  CompPlaceSeamSealParams,
+  CompPlaceSeamSealResult,
   CompUpdateParams,
   DocChanged,
   DocCloseParams,
@@ -86,6 +88,7 @@ import type {
   EditFeedback,
   PageFontList,
   PageTransform,
+  SeamSealRequest,
   StyleInfo,
   TextFontChange,
   TextFontResult,
@@ -1655,11 +1658,14 @@ export class EngineSession implements EditorHost {
     };
     return {
       transformObjects: (changes) => on((document) => this.transformObjects(document, changes)),
-      deleteObjects: (ids) => on((document) => this.deleteObjects(document, ids)),
+      deleteObjects: (ids, options) =>
+        on((document) => this.deleteObjects(document, ids, options?.withSeamGroup === true)),
       placeComponent: (page, kind, at, values, feedback) =>
         on((document) => this.placeComponent(document, page, kind, at, values, feedback)),
       placeImage: (page, file, at, kind) =>
         on((document) => this.placeImage(document, page, file, at, kind ?? 'image')),
+      placeSeamSeal: (request, feedback) =>
+        on((document) => this.placeSeamSeal(document, request, feedback)),
       cropPage: (page, rect) => on((document) => this.cropPage(document, page, rect)),
       setImageOpacity: (objectId, opacity) =>
         on((document) => this.setImageOpacity(document, objectId, opacity)),
@@ -1773,7 +1779,15 @@ export class EngineSession implements EditorHost {
     });
   }
 
-  private deleteObjects(document: EngineDocument, ids: readonly string[]): void {
+  /**
+   * 删除对象。`withSeamGroup` 为真时，选中的骑缝章分片所在的整枚章（别的页上的分片）由引擎一起删，还是一条命令；
+   * 别的页上的分片界面不先去掉，随引擎的修改通知回来。
+   */
+  private deleteObjects(
+    document: EngineDocument,
+    ids: readonly string[],
+    withSeamGroup: boolean,
+  ): void {
     const targets = engineIds(ids);
     if (targets.length === 0) return;
     const gone = new Set(ids);
@@ -1787,8 +1801,20 @@ export class EngineSession implements EditorHost {
     // 几页上的对象一起删是一条命令，撤销时一起回来
     this.enqueue(document, [...patches.keys()], () =>
       this.command(document, METHOD.EDIT_DELETE, (docId, baseVersion) => {
-        const params: EditDeleteParams = { docId, baseVersion, ids: targets };
+        const params: EditDeleteParams = {
+          docId,
+          baseVersion,
+          ids: targets,
+          ...(withSeamGroup ? { withSeamGroup: true } : {}),
+        };
         return params;
+      }).catch((error: unknown) => {
+        // 整枚章有分片在只能添加内容的页上（存盘重开之后）：引擎整条命令都不做。这种拒绝平常不弹框
+        // （对象回到原处，提示条在那一页上），可那一页用户多半没在看，要说一声为什么一条也没删。
+        if (withSeamGroup && isRpcError(error) && error.code === ERROR_CODE.E_PAGE_OVERLAY_ONLY) {
+          this.store.getState().setStatusMessage(t.seam.deleteAllRefused, 'warning');
+        }
+        throw error;
       }),
     );
   }
@@ -1867,6 +1893,54 @@ export class EngineSession implements EditorHost {
       );
       this.selectPlacedObject(document, document.pages.indexOf(page), result.compId);
     });
+  }
+
+  /**
+   * 盖骑缝章（`comp.placeSeamSeal`）：页序号在这里换成页本身，排队等着的时候页挪了位置、删了，盖的还是这几页。
+   * 界面上不先画：分片随 `doc.changed` 回来，第一个页上新的那一条列出来时选中它。引擎拒绝（5001）的原因在
+   * `data.checks[0].message` 里，交给 `feedback.failed`。
+   */
+  private placeSeamSeal(
+    document: EngineDocument,
+    request: SeamSealRequest,
+    feedback?: EditFeedback<{ pages: number }>,
+  ): void {
+    const pages = request.pages.flatMap((index) => document.pages[index] ?? []);
+    if (pages.length !== request.pages.length || pages.length === 0) {
+      feedback?.failed(t.host.pageNotReady);
+      return;
+    }
+    this.enqueue(
+      document,
+      [],
+      async () => {
+        const result = await this.command<CompPlaceSeamSealResult>(
+          document,
+          METHOD.COMP_PLACE_SEAM_SEAL,
+          (docId, baseVersion) => {
+            const params: CompPlaceSeamSealParams = {
+              docId,
+              baseVersion,
+              pageIds: pages.map((page) => page.pageId),
+              name: request.name,
+              data: request.data,
+              edge: request.edge,
+              width: request.width,
+              ...(request.top === null ? {} : { top: request.top }),
+            };
+            return params;
+          },
+        ).catch((error: unknown) => {
+          throw withCheckMessage(error);
+        });
+        const first = result.compIds[0];
+        if (first !== undefined) {
+          this.selectPlacedObject(document, document.pages.indexOf(pages[0]!), first);
+        }
+        feedback?.done?.({ pages: pages.length });
+      },
+      feedback,
+    );
   }
 
   private selectPlacedObject(document: EngineDocument, index: number, engineId: number): void {
@@ -2544,6 +2618,21 @@ const OBJECT_TYPES: Record<ObjectKind, ObjectType> = {
   form: 'form',
   unknown: 'other',
 };
+
+/**
+ * 引擎报“参数不合法”（`E_COMP_INVALID`，5001）时，是哪个参数、为什么写在 `data.checks[0].message` 里：
+ * 换成它作为这个错误的说明，别的原样。盖骑缝章盖不成时，对话框把这句话写给用户看。
+ */
+function withCheckMessage(error: unknown): unknown {
+  if (!isRpcError(error) || error.code !== ERROR_CODE.E_COMP_INVALID) return error;
+  const data = error.data;
+  const checks =
+    typeof data === 'object' && data !== null && !Array.isArray(data) ? data.checks : null;
+  const first = Array.isArray(checks) ? checks[0] : null;
+  const message =
+    typeof first === 'object' && first !== null && !Array.isArray(first) ? first.message : null;
+  return typeof message === 'string' && message !== '' ? { ...error, message } : error;
+}
 
 /** 引擎的对象摘要换成界面的对象：包围盒从 PDF 用户空间换到页面坐标。 */
 function toPageObject(page: number, summary: ObjectSummary, display: Matrix): PageObject {

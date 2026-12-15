@@ -17,8 +17,10 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use magpdf_engine::batch::{BatchError, BatchReport, SerialBatch};
 use magpdf_engine::builtin::BuiltinError;
 use magpdf_engine::component::{ComponentKind, ComponentProblem};
-use magpdf_engine::edit::{Change, EditError, HitMode, ObjectId, ObjectSummary, ZOrder};
-use magpdf_engine::image_component::{ImageAsset, ImageKind};
+use magpdf_engine::edit::{
+    Change, EditError, HitMode, ObjectId, ObjectSummary, ZOrder, check_seam_numbers,
+};
+use magpdf_engine::image_component::{ImageAsset, ImageKind, SealPicture, SeamEdge};
 use magpdf_engine::ocr_layer::{OcrLayer, OcrLayerLine};
 use magpdf_engine::save::SaveError;
 use magpdf_engine::scan_page::PageKind;
@@ -934,6 +936,7 @@ async fn handle_request(
             let p: EditDeleteParams = decode(params)?;
             let op = EditOp::Delete {
                 ids: object_ids(&p.ids),
+                with_seam_group: p.with_seam_group.unwrap_or(false),
             };
             apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
         }
@@ -1150,6 +1153,37 @@ async fn handle_request(
             };
             let change = run_edit(engine, p.doc_id, Some(p.base_version), op, out).await?;
             place_response(id, &change)
+        }
+        method::COMP_PLACE_SEAM_SEAL => {
+            let p: messages::CompPlaceSeamSealParams = decode(params)?;
+            // 不用文档、不用图片就能查的先查：页数不对是参数不合法，宽和位置不对是组件参数不合法
+            check_seam_pages(&p.page_ids)?;
+            check_seam_numbers(p.width, p.top).map_err(|problem| comp_invalid(&problem))?;
+            let (name, data) = (p.name, p.data);
+            let picture = tokio::task::spawn_blocking(move || decode_seam_picture(&name, &data))
+                .await
+                .map_err(|_| ErrorCode::Internal.error_with("图片读取失败"))?
+                .map_err(|problem| comp_invalid(&problem))?;
+            let op = EditOp::PlaceSeamSeal {
+                page_ids: p.page_ids,
+                picture,
+                edge: match p.edge {
+                    messages::SeamEdge::Right => SeamEdge::Right,
+                    messages::SeamEdge::Left => SeamEdge::Left,
+                },
+                width: p.width,
+                top: p.top,
+            };
+            let edited = run_edit_full(engine, p.doc_id, Some(p.base_version), op, out).await?;
+            let seam = edited
+                .seam
+                .ok_or_else(|| ErrorCode::Internal.error_with("盖章之后找不到新的分片"))?;
+            let result = messages::CompPlaceSeamSealResult {
+                version: wire_version(edited.change.version),
+                comp_ids: seam.ids.iter().map(|id| id.0).collect(),
+                group: seam.group,
+            };
+            Ok(Some(frame::response_ok(id, &result)))
         }
         method::OCR_PAGE_KINDS => {
             // PDFium 线程空闲时才判断（见 `PdfiumEngine::page_kinds`）：在这里等的话，后面的请求（渲染瓦片）
@@ -1549,7 +1583,8 @@ fn decode<T: serde::de::DeserializeOwned>(
         .map_err(|e| ErrorCode::InvalidArgument.error_with(format!("参数不合法：{e}")))
 }
 
-fn decode_image(name: &str, data: &str) -> std::result::Result<ImageAsset, ComponentProblem> {
+/// 图片的 Base64 解成字节，大小限制在这里查（`comp.placeImage` 和 `comp.placeSeamSeal` 一样）。
+fn image_bytes(data: &str) -> std::result::Result<Vec<u8>, ComponentProblem> {
     const MAX_BYTES: usize = messages::MAX_IMAGE_FILE_BYTES;
     let problem = |message: &str| ComponentProblem {
         key: "image",
@@ -1565,7 +1600,35 @@ fn decode_image(name: &str, data: &str) -> std::result::Result<ImageAsset, Compo
     if bytes.len() > MAX_BYTES {
         return Err(too_large());
     }
-    ImageAsset::decode(name, bytes)
+    Ok(bytes)
+}
+
+fn decode_image(name: &str, data: &str) -> std::result::Result<ImageAsset, ComponentProblem> {
+    ImageAsset::decode(name, image_bytes(data)?)
+}
+
+/// 骑缝章的印章图片：解出像素（PNG 的透明通道保留，EXIF 方向转正），等着按页数切。
+fn decode_seam_picture(
+    name: &str,
+    data: &str,
+) -> std::result::Result<SealPicture, ComponentProblem> {
+    SealPicture::decode(name, &image_bytes(data)?)
+}
+
+/// `comp.placeSeamSeal` 的页数：2 到 200 页，不许重复。
+fn check_seam_pages(page_ids: &[u32]) -> std::result::Result<(), RpcError> {
+    let max = messages::SEAM_SEAL_MAX_PAGES;
+    if !(2..=max).contains(&page_ids.len()) {
+        return Err(ErrorCode::InvalidArgument.error_with(format!(
+            "骑缝章要盖 2 到 {max} 页，现在给了 {} 页",
+            page_ids.len()
+        )));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(page_ids.len());
+    if !page_ids.iter().all(|page_id| seen.insert(*page_id)) {
+        return Err(ErrorCode::InvalidArgument.error_with("pageIds 里有重复的页"));
+    }
+    Ok(())
 }
 
 fn place_response(
@@ -1607,16 +1670,29 @@ async fn run_edit(
     op: EditOp,
     out: &mpsc::UnboundedSender<Outgoing>,
 ) -> std::result::Result<Change, RpcError> {
-    let Edited { change, pages } = engine
+    Ok(run_edit_full(engine, doc_id, base_version, op, out)
+        .await?
+        .change)
+}
+
+/// 同 [`run_edit`]，连修改的其余结果（盖骑缝章的各条编号）一起给调用方。
+async fn run_edit_full(
+    engine: &Arc<Engine>,
+    doc_id: u32,
+    base_version: Option<u32>,
+    op: EditOp,
+    out: &mpsc::UnboundedSender<Outgoing>,
+) -> std::result::Result<Edited, RpcError> {
+    let edited = engine
         .engine
         .edit(doc_id, base_version.map(u64::from), op)
         .await
         .map_err(map_engine_error)?;
     // 什么都没变（历史记录原地不动、层级本来就是那样）：不推送，界面收到它会把文档标成已修改
-    if !change.pages.is_empty() || change.pages_changed {
-        announce(engine, doc_id, &change, pages.as_deref(), out);
+    if !edited.change.pages.is_empty() || edited.change.pages_changed {
+        announce(engine, doc_id, &edited.change, edited.pages.as_deref(), out);
     }
-    Ok(change)
+    Ok(edited)
 }
 
 /// 推送 `doc.changed`（页面本身没有变的修改）。
@@ -1711,6 +1787,11 @@ fn wire_object(object: &ObjectSummary) -> messages::ObjectSummary {
             pixel_height: image.pixel_height,
             dpi: image.dpi,
             opacity: image.opacity,
+            seam: image.seam.as_ref().map(|seam| messages::SeamPart {
+                group: seam.group.clone(),
+                index: seam.index,
+                count: seam.count,
+            }),
         }),
         comp: object.component.as_ref().map(|spec| ComponentInfo {
             substituted: object.substituted.as_ref().map(|substituted| {

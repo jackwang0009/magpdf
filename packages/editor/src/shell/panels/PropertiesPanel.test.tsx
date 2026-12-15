@@ -300,6 +300,29 @@ describe('属性面板：图片、印章、签名', () => {
     expect(input.value).toBe('80');
     expect(input.disabled).toBe(true);
   });
+
+  it('骑缝章的一条分片：标题写“骑缝章 第几条/一共几条”，不是各条都一样的文件名；不透明度照样能改', async () => {
+    const { host, opacities } = withOpacity();
+    addObject(
+      sealObject({
+        kind: 'seal',
+        name: '公章.png',
+        pixelWidth: 40,
+        pixelHeight: 100,
+        dpi: 288,
+        opacity: 0.95,
+        seam: { group: 'seam-1', index: 2, count: 5 },
+      }),
+    );
+    const view = await renderWith(host);
+    const title = view.querySelector('.mg-props-name')!;
+    expect(title.textContent).toBe('骑缝章 2/5');
+    expect(title.getAttribute('title')).toBe('骑缝章 2/5');
+    const input = view.querySelector<HTMLInputElement>('#mg-image-opacity')!;
+    type(input, '70');
+    act(() => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
+    expect(opacities).toEqual([['p0-9', 0.7]]);
+  });
 });
 
 describe('属性面板：组件参数', () => {

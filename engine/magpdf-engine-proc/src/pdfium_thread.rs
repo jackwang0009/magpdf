@@ -20,10 +20,10 @@ use magpdf_engine::builtin::{self, BuiltinError};
 use magpdf_engine::component::{CheckboxOptions, ComponentKind, ComponentSpec, OwnedValue};
 use magpdf_engine::edit::{
     Change, EditError, FontRequest, History, HitMode, ObjectId, ObjectStyle, ObjectSummary,
-    ObjectText, Session, TextFontOutcome, TextOutcome, ZOrder,
+    ObjectText, SeamPlaced, Session, TextFontOutcome, TextOutcome, ZOrder,
 };
 use magpdf_engine::fonts::{FontCache, PageFont};
-use magpdf_engine::image_component::{ImageAsset, ImageKind};
+use magpdf_engine::image_component::{ImageAsset, ImageKind, SealPicture, SeamEdge};
 use magpdf_engine::ocr_layer::OcrLayer;
 use magpdf_engine::save::{SaveError, write_replacing};
 use magpdf_engine::scan_page::PageKind;
@@ -122,6 +122,8 @@ pub enum EditOp {
     },
     Delete {
         ids: Vec<ObjectId>,
+        /// `ids` 里有骑缝章分片的，把同一组在整份文档里的其他分片也一起删掉（见 `Session::delete_with_seam_group`）。
+        with_seam_group: bool,
     },
     /// 置入组件，左上角放在 `at`。没给的参数用默认值。
     PlaceComponent {
@@ -135,6 +137,14 @@ pub enum EditOp {
         kind: ImageKind,
         image: ImageAsset,
         at: (f32, f32),
+    },
+    /// 盖骑缝章：印章按页数切成竖条，每页一条（见 `Session::place_seam_seal`）。
+    PlaceSeamSeal {
+        page_ids: Vec<u32>,
+        picture: SealPicture,
+        edge: SeamEdge,
+        width: f32,
+        top: Option<f32>,
     },
     /// 写这一页的 OCR 文字层（已经有了就换掉）。
     OcrLayer {
@@ -317,6 +327,8 @@ pub struct Edited {
     /// 页面本身变了（`change.pages_changed`）时，变了之后的全部页面，和不带 `pageIds` 的 `doc.snapshot` 一样。
     /// 和修改在 PDFium 线程上一起取，中间不会插进别的命令。取不出来时是 `None`。
     pub pages: Option<Vec<PageShape>>,
+    /// 盖骑缝章：各页那一片的对象编号和这一组的标识。别的命令是 `None`。
+    pub seam: Option<SeamPlaced>,
 }
 
 /// 对 PDFium 线程的请求。
@@ -1301,13 +1313,17 @@ impl PdfiumState {
                 reply,
             } => {
                 // 修改已经做了，页面列表取不出来也不算命令失败：不带列表，界面自己再问
-                let outcome = self.edit(doc_id, base_version, op).map(|change| {
+                let outcome = self.edit(doc_id, base_version, op).map(|(change, seam)| {
                     self.forget_fonts(doc_id, &change);
                     let pages = change
                         .pages_changed
                         .then(|| self.snapshot(doc_id, None).ok().map(|(_, pages)| pages))
                         .flatten();
-                    Edited { change, pages }
+                    Edited {
+                        change,
+                        pages,
+                        seam,
+                    }
                 });
                 // 修改命令会先校验它碰到的页；刚得出的结论（不管命令成没成）也要让界面知道。
                 self.report_new_verdicts(doc_id);
@@ -1856,12 +1872,13 @@ impl PdfiumState {
         Ok((d, page_id as usize))
     }
 
+    /// 做一条修改。盖骑缝章时除了变化，还给各页那一片的编号和这一组的标识。
     fn edit(
         &mut self,
         doc_id: u32,
         base_version: Option<u64>,
         op: EditOp,
-    ) -> std::result::Result<Change, EngineError> {
+    ) -> std::result::Result<(Change, Option<SeamPlaced>), EngineError> {
         let session = &mut self.find_mut(doc_id)?.session;
         if let Some(base) = base_version
             && base != session.version()
@@ -1871,11 +1888,21 @@ impl PdfiumState {
                 base,
             });
         }
-        Ok(match op {
+        let mut seam = None;
+        let change = match op {
             EditOp::Transform { ids, matrix } => session.transform(&ids, matrix)?,
             EditOp::FillRgb { ids, r, g, b } => session.set_fill_rgb(&ids, r, g, b)?,
             EditOp::ImageOpacity { ids, opacity } => session.set_image_opacity(&ids, opacity)?,
-            EditOp::Delete { ids } => session.delete(&ids)?,
+            EditOp::Delete {
+                ids,
+                with_seam_group,
+            } => {
+                if with_seam_group {
+                    session.delete_with_seam_group(&ids)?
+                } else {
+                    session.delete(&ids)?
+                }
+            }
             EditOp::PlaceComponent {
                 page_id,
                 kind,
@@ -1908,6 +1935,19 @@ impl PdfiumState {
                     return Err(EngineError::NoPage { doc_id, page_id });
                 }
                 session.place_image(page_id as usize, kind, image, at)?.1
+            }
+            EditOp::PlaceSeamSeal {
+                page_ids,
+                picture,
+                edge,
+                width,
+                top,
+            } => {
+                let pages = live_pages(session, doc_id, &page_ids)?;
+                let (placed, change) =
+                    session.place_seam_seal(&pages, &picture, edge, width, top)?;
+                seam = Some(placed);
+                change
             }
             EditOp::OcrLayer { page_id, layer } => {
                 if !session.has_page(page_id as usize) {
@@ -1971,7 +2011,8 @@ impl PdfiumState {
                 let pages = live_pages(session, doc_id, &page_ids)?;
                 session.move_pages(&pages, to)?
             }
-        })
+        };
+        Ok((change, seam))
     }
 
     fn render_tile(

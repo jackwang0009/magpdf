@@ -2,15 +2,18 @@ import { MAX_IMAGE_FILE_BYTES } from '@magpdf/protocol';
 import { Icon, IconButton } from '@magpdf/ui';
 import { useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { canvasRegistry } from '../../canvas/canvasController';
 import { COMPONENT_DRAG_TYPE, isPlaceable } from '../../document/components';
 import { IMAGE_FILE_ACCEPT } from '../../document/imageFile';
 import type { ImageKind } from '../../document/types';
 import { format, t } from '../../i18n';
-import { editorStore, useEditorStore } from '../../store/editorStore';
+import { activeDocument, editorStore, useEditorStore } from '../../store/editorStore';
 import { useEditorHost } from '../editorHost';
+import { SeamSealDialog } from '../SeamSealDialog';
 import { useShellCommands } from '../shellContext';
 import { ComponentPreview } from './ComponentPreview';
 import type { ComponentId } from './ComponentPreview';
+import { componentMatches } from './componentSearch';
 import { PanelFrame, PanelMenuButton, PanelSearch } from './PanelFrame';
 import { StampLibraryDialog } from './StampLibraryDialog';
 
@@ -23,20 +26,29 @@ const CATEGORIES: readonly { id: Category; items: readonly ComponentId[] }[] = [
     id: 'barcode',
     items: ['code128', 'qr', 'gs1128', 'code39', 'ean13', 'upca', 'itf14', 'datamatrix', 'pdf417'],
   },
-  { id: 'stamp', items: ['seal', 'signature', 'textstamp'] },
+  { id: 'stamp', items: ['seal', 'signature', 'textstamp', 'seamseal'] },
   { id: 'freight', items: ['container', 'blno', 'awb', 'amountwords'] },
   { id: 'marks', items: ['seal', 'signature'] },
 ];
 
+/** 搜索时平铺的结果列表里的组件：各个分类里的，同一个只出现一次，按分类里先出现的先后。 */
+const ALL_COMPONENTS: readonly ComponentId[] = [
+  ...new Set(CATEGORIES.flatMap(({ items }) => items)),
+];
+
 /**
  * 组件面板：分类可展开成缩略图网格或列表。整个面板折叠时显示 32px 图标条。
+ * 搜索框里写了字（名称或拼音首字母）时不分类，平铺显示对得上的组件。
  */
 export function ComponentsPanel() {
   const view = useEditorStore((s) => s.componentView);
   const setView = useEditorStore((s) => s.setComponentView);
   const mode = useEditorStore((s) => s.componentPanelMode);
   const setMode = useEditorStore((s) => s.setComponentPanelMode);
+  const [query, setQuery] = useState('');
   if (mode === 'collapsed') return <ComponentStrip />;
+  const searching = query.trim() !== '';
+  const found = searching ? ALL_COMPONENTS.filter((id) => componentMatches(id, query)) : [];
   return (
     <PanelFrame
       className="mg-components-panel"
@@ -46,7 +58,11 @@ export function ComponentsPanel() {
       }}
       toolbar={
         <>
-          <PanelSearch placeholder={t.components.searchPlaceholder} />
+          <PanelSearch
+            placeholder={t.components.searchPlaceholder}
+            value={query}
+            onChange={setQuery}
+          />
           <IconButton
             icon="gridView"
             small
@@ -72,25 +88,46 @@ export function ComponentsPanel() {
       }
     >
       {mode !== 'expanded' ? <CollapsedHint /> : null}
-      {CATEGORIES.map(({ id, items }) => (
-        <details key={id} className="mg-comp-group" open={id !== 'marks'}>
-          <summary className="mg-comp-heading">
-            <Icon name="caret" size={10} />
-            {t.components.categories[id]}
-            <span className="mg-panel-count mg-comp-count">{items.length}</span>
-          </summary>
-          <ul className="mg-comp-items" data-view={view}>
-            {items.map((item) => (
+      {searching ? (
+        found.length === 0 ? (
+          <p className="mg-empty">{t.components.noMatch}</p>
+        ) : (
+          <ul className="mg-comp-items mg-comp-results" data-view={view}>
+            {found.map((item) => (
               <li key={item}>
-                {isImageKind(item) ? <ImageButton kind={item} /> : <ComponentButton id={item} />}
+                <ComponentItem id={item} />
               </li>
             ))}
           </ul>
-          {id === 'stamp' ? <StampLibraryButton /> : null}
-        </details>
-      ))}
+        )
+      ) : (
+        CATEGORIES.map(({ id, items }) => (
+          <details key={id} className="mg-comp-group" open={id !== 'marks'}>
+            <summary className="mg-comp-heading">
+              <Icon name="caret" size={10} />
+              {t.components.categories[id]}
+              <span className="mg-panel-count mg-comp-count">{items.length}</span>
+            </summary>
+            <ul className="mg-comp-items" data-view={view}>
+              {items.map((item) => (
+                <li key={item}>
+                  <ComponentItem id={item} />
+                </li>
+              ))}
+            </ul>
+            {id === 'stamp' ? <StampLibraryButton /> : null}
+          </details>
+        ))
+      )}
     </PanelFrame>
   );
+}
+
+/** 一个组件的按钮：图片、印章、签名选图再放；骑缝章开对话框；别的是生成型组件。 */
+function ComponentItem({ id }: { readonly id: ComponentId }) {
+  if (isImageKind(id)) return <ImageButton kind={id} />;
+  if (id === 'seamseal') return <SeamSealButton />;
+  return <ComponentButton id={id} />;
 }
 
 /** 生成型组件可点击选中后再置入，也可从面板拖到页面。 */
@@ -199,6 +236,52 @@ function ImageButton({ kind }: { readonly kind: ImageKind }) {
           state.setPlacing({ documentId, file, kind });
         }}
       />
+    </>
+  );
+}
+
+/**
+ * 骑缝章：不是点了再点页面放下，点它打开「骑缝章」对话框（盖哪些页、哪一边、多宽、什么位置）。
+ * 当前文档不是引擎打开的、宿主不会盖时置灰（和图片、印章按钮一样）；文档只有一页时也置灰，没法跨页。
+ */
+function SeamSealButton() {
+  const host = useEditorHost();
+  const documentId = useEditorStore((s) => s.activeDocumentId);
+  const pageCount = useEditorStore((s) => activeDocument(s)?.snapshot.pages.length ?? 0);
+  /** 对话框开着时是在哪份文档上打开的；没开是 null */
+  const [openFor, setOpenFor] = useState<string | null>(null);
+  const name = t.components.items.seamseal;
+  const supported = Boolean(documentId && host?.documentEditor(documentId)?.placeSeamSeal);
+  const enabled = supported && pageCount >= 2;
+  const title = !supported
+    ? format(t.components.imageNeedsPdf, { name })
+    : pageCount < 2
+      ? t.components.seamNeedsTwoPages
+      : format(t.components.seamHint, { name });
+  return (
+    <>
+      <button
+        type="button"
+        className="mg-comp-item"
+        title={title}
+        disabled={!enabled}
+        aria-haspopup="dialog"
+        onClick={() => {
+          if (!documentId || !enabled) return;
+          // 正在编辑的文字先交掉，和别的对话框一样
+          canvasRegistry.get(documentId)?.commitTextEdit();
+          setOpenFor(documentId);
+        }}
+      >
+        <ComponentPreview id="seamseal" />
+        <span className="mg-comp-name">{name}</span>
+      </button>
+      {openFor
+        ? createPortal(
+            <SeamSealDialog documentId={openFor} onClose={() => setOpenFor(null)} />,
+            document.body,
+          )
+        : null}
     </>
   );
 }

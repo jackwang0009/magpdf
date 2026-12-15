@@ -160,7 +160,8 @@ try {
   await editSettled(page, 5, '图层面板里拖动');
   await waitFor('拖到了最上面', async () => (await order(page)).at(-1) === square.id, 5_000);
   await page.locator('.mg-layers').screenshot({ path: join(shots, 'layers-dragged.png') });
-  const search = page.locator('.mg-panel-search-input');
+  // 组件面板也有一个搜索框（同一个类），只认图层面板里的筛选框
+  const search = page.locator('.mg-layers-panel .mg-panel-search-input');
   await search.fill('文字');
   const textRows = await page.locator('.mg-layer-name').allTextContents();
   assert.ok(

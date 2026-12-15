@@ -280,6 +280,126 @@ describe('工具产生的修改交给谁', () => {
     }
   });
 
+  describe('删除骑缝章的分片', () => {
+    /** 两页的文档，第 1 页的第一个对象换成骑缝章的一条分片 */
+    function mountSeam(editor?: DocumentEditor) {
+      vi.spyOn(GlTileRenderer, 'create').mockReturnValue(stubRenderer());
+      const mounted = mount({ pages: 2, ...(editor ? { editor } : {}) });
+      const snapshot = mounted.store.getState().documents.doc!.snapshot;
+      const [first, second] = snapshot.pages;
+      const [part, other] = first!.objects;
+      mounted.store.getState().updateSnapshot('doc', {
+        ...snapshot,
+        pages: [
+          {
+            ...first!,
+            objects: [
+              {
+                ...part!,
+                type: 'image',
+                image: {
+                  kind: 'seal',
+                  name: '公章.png',
+                  pixelWidth: 10,
+                  pixelHeight: 10,
+                  dpi: 72,
+                  seam: { group: 'seam-1', index: 1, count: 2 },
+                },
+              },
+              ...first!.objects.slice(1),
+            ],
+          },
+          second!,
+        ],
+      });
+      return { ...mounted, partId: part!.id, otherId: other!.id, onSecond: second!.objects[0]!.id };
+    }
+
+    it('选中的有分片：Delete 不删，记下要问的事；取消之后再按 Delete 还是问，不是没反应', () => {
+      const { editor, calls } = recordingEditor();
+      const { store, controller, partId } = mountSeam(editor);
+      try {
+        store.getState().setSelection('doc', [partId]);
+        expect(controller.runCommand('edit.delete')).toBe(true);
+        expect(calls).toEqual([]);
+        expect(store.getState().seamDeleteQuestion).toEqual({
+          documentId: 'doc',
+          ids: [partId],
+          parts: 1,
+        });
+        // 取消：问题撤掉，选区还是这一条
+        store.getState().setSeamDeleteQuestion(null);
+        expect(store.getState().documents.doc!.selection).toEqual([partId]);
+        controller.runCommand('edit.delete');
+        expect(calls).toEqual([]);
+        expect(store.getState().seamDeleteQuestion).toMatchObject({ ids: [partId], parts: 1 });
+      } finally {
+        controller.dispose();
+      }
+    });
+
+    it('分片和别的对象一起选中：整批都先不删，问的时候带着全部要删的对象', () => {
+      const { editor, calls } = recordingEditor();
+      const { store, controller, partId, otherId, onSecond } = mountSeam(editor);
+      try {
+        store.getState().setSelection('doc', [partId, otherId, onSecond]);
+        controller.runCommand('edit.delete');
+        expect(calls).toEqual([]);
+        expect(store.getState().seamDeleteQuestion).toEqual({
+          documentId: 'doc',
+          ids: [partId, otherId, onSecond],
+          parts: 1,
+        });
+      } finally {
+        controller.dispose();
+      }
+    });
+
+    it('选中的里没有分片：照旧马上删，不问', () => {
+      const { editor, calls } = recordingEditor();
+      const { store, controller, otherId } = mountSeam(editor);
+      try {
+        store.getState().setSelection('doc', [otherId]);
+        controller.runCommand('edit.delete');
+        expect(calls).toEqual([['delete', [otherId]]]);
+        expect(store.getState().seamDeleteQuestion).toBeNull();
+      } finally {
+        controller.dispose();
+      }
+    });
+
+    it('只能叠加内容的页上的原有对象不让删，也就不问', () => {
+      const { editor, calls } = recordingEditor();
+      const { store, controller, partId } = mountSeam(editor);
+      try {
+        const snapshot = store.getState().documents.doc!.snapshot;
+        store.getState().updateSnapshot('doc', {
+          ...snapshot,
+          pages: [{ ...snapshot.pages[0]!, overlayOnly: { reason: '测试' } }, snapshot.pages[1]!],
+        });
+        store.getState().setSelection('doc', [partId]);
+        controller.runCommand('edit.delete');
+        expect(calls).toEqual([]);
+        expect(store.getState().seamDeleteQuestion).toBeNull();
+      } finally {
+        controller.dispose();
+      }
+    });
+
+    it('文档没有修改入口（模拟文档）：也问；问的时候快照不变', () => {
+      const { store, controller, partId } = mountSeam();
+      try {
+        const before = store.getState().documents.doc!.snapshot;
+        store.getState().setSelection('doc', [partId]);
+        controller.runCommand('edit.delete');
+        expect(store.getState().documents.doc!.snapshot).toBe(before);
+        expect(store.getState().seamDeleteQuestion).toMatchObject({ ids: [partId], parts: 1 });
+      } finally {
+        controller.dispose();
+      }
+    });
+  });
+
   describe('双击原位改字', () => {
     const info: TextInfo = { content: 'BL NO. 0042', font: 'Helvetica', size: 12, editable: true };
 

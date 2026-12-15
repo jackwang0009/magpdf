@@ -9,6 +9,7 @@ import type { CanvasController } from '../canvas/canvasController';
 import type { TileProvider } from '../canvas/tileProvider';
 import { COMPONENT_DEFAULTS, mockComponentObject } from '../document/components';
 import type { DocumentEditor } from '../document/documentEditor';
+import type { PageObject } from '../document/types';
 import { format, t } from '../i18n';
 import { createEditorStore, editorStore } from '../store/editorStore';
 import type { EditorStore } from '../store/editorStore';
@@ -1130,5 +1131,176 @@ describe('外壳：编辑文字时的按键', () => {
         restore();
       }
     });
+  });
+});
+
+describe('外壳：删除骑缝章的分片', () => {
+  // 工作台里的画布接的是全局的 store，所以这一组也用它；每个用例做完把开着的文档关掉
+  afterEach(() => {
+    act(() => {
+      for (const id of [...editorStore.getState().documentOrder]) {
+        editorStore.getState().closeDocument(id);
+      }
+    });
+  });
+
+  const box = { x: 20, y: 20, width: 30, height: 40 };
+  const part = (id: string, index: number): PageObject => ({
+    id,
+    type: 'image',
+    name: '公章.png',
+    bbox: box,
+    image: {
+      kind: 'seal',
+      name: '公章.png',
+      pixelWidth: 10,
+      pixelHeight: 10,
+      dpi: 72,
+      seam: { group: 'seam-1', index, count: 3 },
+    },
+  });
+
+  /** 开着一份有一个框和两条骑缝章分片的文档；`calls` 是交给修改入口的删除 */
+  async function mountSeamDocument() {
+    const calls: (readonly unknown[])[] = [];
+    // 属性面板选中一个对象时会问修改入口要颜色，所以别的方法也要有
+    const editor: DocumentEditor = {
+      transformObjects: () => undefined,
+      deleteObjects: (...args: readonly unknown[]) => {
+        calls.push(args);
+      },
+      placeComponent: () => undefined,
+      updateComponent: () => undefined,
+      readText: () => Promise.resolve(null),
+      setText: () => undefined,
+      readStyle: () => Promise.resolve({ fill: null, stroke: null }),
+      setFill: () => undefined,
+      reorder: () => undefined,
+      undo: () => undefined,
+      redo: () => undefined,
+      jumpHistory: () => undefined,
+    };
+    const store = editorStore;
+    store.getState().openDocument({
+      id: 'doc',
+      name: '合同.pdf',
+      dirty: false,
+      version: 0,
+      pages: [
+        {
+          index: 0,
+          width: 600,
+          height: 800,
+          objects: [{ id: 'a', type: 'path', name: '框', bbox: box }, part('s1', 1), part('s2', 2)],
+        },
+      ],
+    });
+    // 瓦片一直“在画”、不真的画：jsdom 里没有 OffscreenCanvas，模拟来源会往控制台报错
+    const tiles: TileProvider = { renderTile: () => new Promise(() => undefined) };
+    await mount({
+      host: {
+        ...hostWith(undefined, ['doc']),
+        documentEditor: () => editor,
+        tileProvider: () => tiles,
+      },
+      store,
+    });
+    await settle();
+    const select = (...ids: string[]) => act(() => store.getState().setSelection('doc', ids));
+    const pressDelete = () =>
+      act(() => {
+        window.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true }),
+        );
+      });
+    const dialog = () =>
+      document.querySelector<HTMLElement>(
+        `[role="alertdialog"][aria-label="${t.seam.delete.title}"]`,
+      );
+    const click = (selector: string) =>
+      act(() => document.querySelector<HTMLButtonElement>(selector)!.click());
+    return { store, calls, select, pressDelete, dialog, click };
+  }
+
+  it('Delete 键删分片：不马上删，弹出确认框，三个按钮；“全部删除”带 withSeamGroup 交给修改入口，框关掉', async () => {
+    const { store, calls, select, pressDelete, dialog, click } = await mountSeamDocument();
+    select('s1');
+    pressDelete();
+    expect(dialog()).not.toBeNull();
+    expect(calls).toEqual([]);
+    expect(dialog()!.textContent).toContain(t.seam.delete.one);
+    expect([...dialog()!.querySelectorAll('button')].map((b) => b.textContent)).toEqual([
+      t.seam.delete.all,
+      t.seam.delete.only,
+      t.seam.delete.cancel,
+    ]);
+
+    click('.mg-seam-delete-all');
+    expect(calls).toEqual([[['s1'], { withSeamGroup: true }]]);
+    expect(dialog()).toBeNull();
+    expect(store.getState().seamDeleteQuestion).toBeNull();
+  });
+
+  it('“只删这一条”：和平常的删除一样，不带别的参数', async () => {
+    const { calls, select, pressDelete, dialog, click } = await mountSeamDocument();
+    select('s2');
+    pressDelete();
+    click('.mg-seam-delete-only');
+    expect(calls).toEqual([[['s2']]]);
+    expect(dialog()).toBeNull();
+  });
+
+  it('取消和 Esc：什么也不删，框关掉；选中的还是那一条，再按 Delete 又会问', async () => {
+    const { store, calls, select, pressDelete, dialog, click } = await mountSeamDocument();
+    select('s1');
+    pressDelete();
+    click('.mg-seam-delete-cancel');
+    expect(dialog()).toBeNull();
+    expect(calls).toEqual([]);
+    expect(store.getState().documents.doc!.selection).toEqual(['s1']);
+
+    pressDelete();
+    expect(dialog()).not.toBeNull();
+    act(() => {
+      document
+        .querySelector('.mg-seam-delete-all')!
+        .dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(dialog()).toBeNull();
+    expect(calls).toEqual([]);
+    pressDelete();
+    expect(dialog()).not.toBeNull();
+  });
+
+  it('选中的不是分片：照旧马上删，不问', async () => {
+    const { calls, select, pressDelete, dialog } = await mountSeamDocument();
+    select('a');
+    pressDelete();
+    expect(dialog()).toBeNull();
+    expect(calls).toEqual([[['a']]]);
+  });
+
+  it('分片和别的对象一起选中：框里补一句别的对象会一起删，第二个按钮写“只删选中的”，全删时一起交出去', async () => {
+    const { calls, select, pressDelete, dialog, click } = await mountSeamDocument();
+    select('a', 's1');
+    pressDelete();
+    expect(dialog()!.textContent).toContain(t.seam.delete.others);
+    expect(document.querySelector('.mg-seam-delete-only')?.textContent).toBe(
+      t.seam.delete.onlySelected,
+    );
+    click('.mg-seam-delete-all');
+    expect(calls).toHaveLength(1);
+    expect([...(calls[0]![0] as string[])].sort()).toEqual(['a', 's1']);
+    expect(calls[0]![1]).toEqual({ withSeamGroup: true });
+  });
+
+  it('框开着时文档被关掉：框跟着没有，不会删到别的文档', async () => {
+    const { store, calls, select, pressDelete, dialog } = await mountSeamDocument();
+    select('s1');
+    pressDelete();
+    expect(dialog()).not.toBeNull();
+    act(() => store.getState().closeDocument('doc'));
+    expect(dialog()).toBeNull();
+    expect(calls).toEqual([]);
   });
 });
