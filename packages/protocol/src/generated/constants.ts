@@ -57,6 +57,7 @@ export const METHOD = {
   RENDER_TILES: 'render.tiles',
   RENDER_CANCEL: 'render.cancel',
   RENDER_THUMBNAIL: 'render.thumbnail',
+  RENDER_REGION: 'render.region',
   TILE_FETCH: 'tile.fetch',
   BENCH_ECHO: 'bench.echo',
   BENCH_ROUNDTRIP: 'bench.roundtrip',
@@ -113,5 +114,9 @@ export const ERROR_CODE = {
 export const OBJ_LIST_MAX = 2000 as const;
 export const SEAM_SEAL_MAX_PAGES = 200 as const;
 export const FORM_EXPLODE_MAX_OBJECTS = 5000 as const;
+/** `render.region` 的分辨率范围（每英寸像素）和像素上限。 */
+export const RENDER_REGION_DPI_MIN = 36 as const;
+export const RENDER_REGION_DPI_MAX = 1200 as const;
+export const RENDER_REGION_MAX_PIXELS = 16000000 as const;
 export const FONT_DOCUMENT_MAX_PAGES = 100 as const;
 export const MAX_IMAGE_FILE_BYTES = 25165824 as const;

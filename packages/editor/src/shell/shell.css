@@ -1860,7 +1860,8 @@ button.mg-history-step:not(:disabled):hover {
   margin: 6px 10px;
   color: var(--mg-danger);
 }
-.mg-stamp-library-actions button:first-child {
+/* 「导入图片…」「提取印章…」靠左，「移除…」「置入」靠右 */
+.mg-stamp-library-actions .mg-stamp-library-extract {
   margin-right: auto;
 }
 .mg-stamp-library-actions .mg-stamp-library-place:not(:disabled) {
@@ -3218,4 +3219,271 @@ button.mg-history-step:not(:disabled):hover {
 /* 删除骑缝章的分片时的确认框用 .mg-notice 的样式；按钮一排靠右 */
 .mg-seam-delete .mg-dialog-actions button {
   min-width: 88px;
+}
+/* 提取印章（方案 11.6）：盖在印章库对话框上面。左边是来源图像和框，右边是预览和调整；
+   中间一段自己滚动，标题、底部的说明和按钮始终看得见 */
+.mg-extract-dialog {
+  box-sizing: border-box;
+  width: 860px;
+  max-width: 94vw;
+  max-height: calc(100vh - 24px);
+  padding: 0;
+  color: var(--mg-text);
+  font: inherit;
+}
+.mg-extract-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+.mg-extract-dialog::backdrop {
+  background: var(--mg-page-outline);
+}
+.mg-extract-form {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+.mg-extract-body {
+  display: grid;
+  flex: 1;
+  grid-template-columns: minmax(0, 1fr) 320px;
+  gap: 14px;
+  min-height: 0;
+  padding: 10px;
+  overflow-y: auto;
+}
+.mg-extract-source,
+.mg-extract-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.mg-extract-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  min-width: 0;
+}
+.mg-extract-option {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.mg-extract-dialog input[type='radio'],
+.mg-extract-dialog input[type='checkbox'],
+.mg-extract-dialog input[type='range'] {
+  margin: 0;
+  accent-color: var(--mg-accent);
+}
+.mg-extract-dialog input[type='text'],
+.mg-extract-dialog input[type='number'] {
+  box-sizing: border-box;
+  min-width: 0;
+  height: var(--mg-row-height);
+  padding: 0 6px;
+  border: 1px solid var(--mg-line);
+  border-radius: 3px;
+  background: var(--mg-cell-background);
+  color: var(--mg-text);
+  font: inherit;
+}
+.mg-extract-page {
+  width: 64px;
+}
+.mg-extract-field {
+  display: grid;
+  gap: 4px;
+}
+.mg-extract-caption,
+.mg-extract-note {
+  color: var(--mg-text-muted);
+}
+.mg-extract-note,
+.mg-extract-hint,
+.mg-extract-placeholder,
+.mg-extract-error,
+.mg-extract-notice {
+  font-size: var(--mg-font-size-small);
+}
+.mg-extract-file-name {
+  max-width: 280px;
+  overflow: hidden;
+  color: var(--mg-text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mg-extract-strength {
+  flex: 1;
+  min-width: 0;
+}
+.mg-extract-stage-area {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 220px;
+  padding: 6px;
+  border: 1px dashed var(--mg-line);
+  border-radius: 3px;
+  background: var(--mg-cell-background);
+}
+.mg-extract-stage {
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+  line-height: 0;
+  cursor: crosshair;
+  touch-action: none;
+  user-select: none;
+}
+.mg-extract-source-canvas {
+  display: block;
+  max-width: 100%;
+  max-height: min(46vh, 400px);
+  width: auto;
+  height: auto;
+}
+.mg-extract-stage:focus-visible,
+.mg-extract-box:focus-visible {
+  outline: 2px solid var(--mg-accent);
+  outline-offset: 2px;
+}
+.mg-extract-box {
+  position: absolute;
+  box-sizing: border-box;
+  border: 2px solid var(--mg-accent);
+  box-shadow: 0 0 0 1px var(--mg-handle-fill);
+  cursor: move;
+}
+.mg-extract-handle {
+  position: absolute;
+  box-sizing: border-box;
+  width: 10px;
+  height: 10px;
+  margin: -5px 0 0 -5px;
+  border: 1px solid var(--mg-accent);
+  background: var(--mg-handle-fill);
+}
+.mg-extract-handle[data-handle='nw'] {
+  left: 0;
+  top: 0;
+  cursor: nwse-resize;
+}
+.mg-extract-handle[data-handle='n'] {
+  left: 50%;
+  top: 0;
+  cursor: ns-resize;
+}
+.mg-extract-handle[data-handle='ne'] {
+  left: 100%;
+  top: 0;
+  cursor: nesw-resize;
+}
+.mg-extract-handle[data-handle='e'] {
+  left: 100%;
+  top: 50%;
+  cursor: ew-resize;
+}
+.mg-extract-handle[data-handle='se'] {
+  left: 100%;
+  top: 100%;
+  cursor: nwse-resize;
+}
+.mg-extract-handle[data-handle='s'] {
+  left: 50%;
+  top: 100%;
+  cursor: ns-resize;
+}
+.mg-extract-handle[data-handle='sw'] {
+  left: 0;
+  top: 100%;
+  cursor: nesw-resize;
+}
+.mg-extract-handle[data-handle='w'] {
+  left: 0;
+  top: 50%;
+  cursor: ew-resize;
+}
+.mg-extract-hint,
+.mg-extract-placeholder {
+  margin: 6px 0 0;
+  color: var(--mg-text-muted);
+  text-align: center;
+}
+/* 画了框之后提示是空的，这一行的高度留着，来源图才不会跳 */
+.mg-extract-hint {
+  box-sizing: border-box;
+  min-height: 1.4em;
+  line-height: 1.4;
+}
+.mg-extract-preview {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+}
+.mg-extract-preview-area {
+  display: grid;
+  /* 单元格就是这块区域的大小：结果图的 max-width / max-height: 100% 才有依据，不会撑出去 */
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  place-items: center;
+  height: 170px;
+  overflow: hidden;
+  border: 1px solid var(--mg-line);
+  border-radius: 3px;
+  background: repeating-conic-gradient(#fff 0% 25%, #e6e8ea 0% 50%) 0 0 / 12px 12px;
+}
+.mg-extract-preview-area[data-background='white'] {
+  background: #fff;
+}
+.mg-extract-preview-area > * {
+  grid-area: 1 / 1;
+}
+/* 预览处的背景总是浅的（棋盘格或白纸），不跟着界面的深浅：文字用固定的深色，垫一块白底，棋盘格不透上来 */
+.mg-extract-preview-area .mg-extract-placeholder,
+.mg-extract-preview-area .mg-extract-error {
+  margin: 0 10px;
+  padding: 4px 8px;
+  border-radius: 3px;
+  background: #fff;
+  font-size: inherit;
+  text-align: center;
+}
+.mg-extract-preview-area .mg-extract-placeholder {
+  color: #44494f;
+}
+.mg-extract-preview-area .mg-extract-error {
+  color: #b3261e;
+}
+.mg-extract-result {
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+}
+.mg-extract-caption {
+  min-height: 1.3em;
+}
+.mg-extract-error {
+  margin: 0;
+  color: var(--mg-danger);
+}
+.mg-extract-save-error {
+  margin: 0 10px 4px;
+}
+.mg-extract-notice {
+  margin: 0;
+  padding: 0 10px 4px;
+  color: var(--mg-text-muted);
+}
+.mg-extract-actions button:last-child:not(:disabled) {
+  background: var(--mg-accent);
+  color: #fff;
+}
+@media (max-width: 760px) {
+  .mg-extract-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }

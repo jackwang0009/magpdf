@@ -14,8 +14,16 @@ import type { TileProvider } from '../canvas/tileProvider';
 import type { DocumentEditor } from '../document/documentEditor';
 import type { OcrLanguage } from '../document/ocr';
 import type { ImageKind } from '../document/types';
+import type { Rect } from '../geometry';
 import type { SettingsHost } from '../settings';
 import type { CheckSummary } from './barcodeCheck';
+
+/** {@link EditorHost.renderRegion} 画出来的一块页面：PNG 的 data URL 和它的像素宽高。 */
+export interface RegionImage {
+  readonly dataUrl: string;
+  readonly width: number;
+  readonly height: number;
+}
 
 /**
  * 外壳向“宿主”要的东西：真实文档怎么打开、它们的瓦片找谁要、修改交给谁。
@@ -65,6 +73,14 @@ export interface EditorHost {
     width: number,
     height: number,
   ): Promise<string | null>;
+  /**
+   * 把页面上的一块按 `dpi` 画成 PNG（《接口协议》6.3 `render.region`），提取印章用（方案 11.6）。`rect` 是页面坐标
+   * （左上角为原点、显示方向、pt，和 `PageObject.bbox` 一样），伸出页面可见区域的部分由引擎裁掉；`dpi` 在 36–1200 之间。
+   * 画的是页面显示出来的样子（含批注、未保存的修改），只读。返回的宽高是裁过之后那一块的像素大小。
+   * 文档不是宿主打开的、页不存在、这一块太小或太大、画不出来时拒绝，原因是能直接给用户看的话（用 `describeError` 取）。
+   * 宿主没有这一项时，“提取印章”里没有“当前文档的页面”。
+   */
+  renderRegion?(documentId: string, page: number, rect: Rect, dpi: number): Promise<RegionImage>;
   /**
    * 旋转这几页（《接口协议》6.2 `page.rotate`）：`angle` 是 90 的倍数，正的顺时针。只改页面的旋转，内容不动，
    * 只能叠加内容的页也能转。是一步可以撤销的修改；失败按修改失败提示用户。返回的 Promise 在这一步做完

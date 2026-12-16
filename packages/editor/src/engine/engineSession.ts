@@ -71,6 +71,8 @@ import type {
   PrinterCapabilitiesParams,
   PrinterInfo,
   PrinterPropertiesParams,
+  RenderRegionParams,
+  RenderRegionResult,
   RenderThumbnailParams,
   RenderThumbnailResult,
   RpcError,
@@ -134,6 +136,7 @@ import type {
   PrintHost,
   RecoverableDocument,
   RecoveryHost,
+  RegionImage,
   SplitGrid,
   SplitHost,
   StampLibrary,
@@ -1330,6 +1333,40 @@ export class EngineSession implements EditorHost {
       if (!isEngineRestarted(error)) console.error('render.thumbnail 失败', error);
       return null;
     }
+  }
+
+  /**
+   * 页面上一块的图像（见 {@link EditorHost.renderRegion}）。`rect` 是页面坐标，按这一页的显示矩阵换成用户空间
+   * （和 {@link cropPage} 一样，取对角的两个点再取大小）发给引擎。只读，不排进修改队列：画一块页面和别的修改无关，
+   * 引擎自己在空闲时画。引擎的拒绝（太小、太大、分辨率不对）原样抛出，`message` 就是给用户看的话。
+   */
+  async renderRegion(
+    documentId: string,
+    index: number,
+    rect: Rect,
+    dpi: number,
+  ): Promise<RegionImage> {
+    const document = this.documents.get(documentId);
+    const page = document?.pages[index];
+    if (!document || !page || document.docId === null) throw new Error(t.host.pageUnavailable);
+    const display = page.display ?? (await this.displayOf(document, page));
+    const back = display && invertMatrix(display);
+    const docId = document.docId;
+    if (!back || docId === null) throw new Error(t.host.pageUnavailable);
+    const p = applyMatrix(back, rect.x, rect.y);
+    const q = applyMatrix(back, rect.x + rect.width, rect.y + rect.height);
+    const params: RenderRegionParams = {
+      docId,
+      pageId: page.pageId,
+      rect: [Math.min(p.x, q.x), Math.min(p.y, q.y), Math.max(p.x, q.x), Math.max(p.y, q.y)],
+      dpi,
+    };
+    const result = await this.transport.request<RenderRegionResult>(METHOD.RENDER_REGION, params);
+    return {
+      dataUrl: `data:image/png;base64,${result.png}`,
+      width: result.width,
+      height: result.height,
+    };
   }
 
   /**

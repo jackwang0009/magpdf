@@ -4396,6 +4396,477 @@ async fn thumbnails_fit_the_box_and_follow_edits() {
     assert_eq!(missing["code"], ErrorCode::InvalidArgument.code());
 }
 
+/// 页面上一块的颜色（`render.region` 的图，左上角为原点）。
+fn region_rgb(image: &image::RgbaImage, x: u32, y: u32) -> [u8; 3] {
+    let [r, g, b, _] = image.get_pixel(x, y).0;
+    [r, g, b]
+}
+
+/// 四个数的区域（`[左, 下, 右, 上]`）和期望的一样。
+#[track_caller]
+fn assert_rect(value: &Value, expected: [f64; 4], what: &str) {
+    let numbers: Vec<f64> = value
+        .as_array()
+        .unwrap_or_else(|| panic!("{what}：应该是数组：{value}"))
+        .iter()
+        .map(|number| number.as_f64().expect("rect 的分量是数"))
+        .collect();
+    assert!(
+        numbers.len() == 4
+            && numbers
+                .iter()
+                .zip(expected)
+                .all(|(got, want)| (got - want).abs() < 0.01),
+        "{what}：应该是 {expected:?}，实际是 {value}"
+    );
+}
+
+/// 提取印章用的 `render.region`（《接口协议》12.3）：页面上的一块按给定分辨率画成 PNG，是页面显示出来的样子
+/// （含批注、白底不透明），伸出页面的部分裁掉、应答里的 `rect` 是裁过之后的；没保存的修改也画上；
+/// 只读：不推 `doc.changed`，版本号和撤销历史都不变；不合法的参数都是 3005，说得出是哪里不合法。
+#[tokio::test]
+async fn render_region_draws_one_block_of_the_page_and_leaves_the_document_alone() {
+    const WHITE: [u8; 3] = [255, 255, 255];
+    const RED: [u8; 3] = [255, 0, 0];
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let dir = std::env::temp_dir().join(format!("magpdf-region-e2e-{}", engine.session));
+    std::fs::create_dir(&dir).unwrap();
+    // A4：红块 (100..200, 100..160)、蓝块 (300..400, 300..400)；第一页上还有一个绿色的批注 [300 700 400 750]
+    let path = write_pages_pdf(
+        &dir,
+        "region.pdf",
+        &[(
+            "[0 0 595.28 841.89]",
+            "1 0 0 rg 100 100 100 60 re f\n0 0 1 rg 300 300 100 100 re f",
+        )],
+        Some("0 0.6 0 rg 0 0 100 50 re f"),
+    );
+    let doc_id = open_path(&mut engine, &path).await;
+
+    async fn region(engine: &mut Engine, doc_id: u64, rect: [f64; 4], dpi: u32) -> Value {
+        engine
+            .call(
+                method::RENDER_REGION,
+                json!({ "docId": doc_id, "pageId": 0, "rect": rect, "dpi": dpi }),
+            )
+            .await
+    }
+    /// 文档的版本号、页面形状和撤销历史：画区域前后都不该变的东西。
+    async fn state(engine: &mut Engine, doc_id: u64) -> (Value, Value) {
+        let snapshot = engine
+            .call(method::DOC_SNAPSHOT, json!({ "docId": doc_id }))
+            .await;
+        let history = engine
+            .call(method::HISTORY_LIST, json!({ "docId": doc_id }))
+            .await;
+        (snapshot, history)
+    }
+
+    // 页面里的一块：红块在 x 20..220、y 20..140（页面上下翻过来：这一块的顶边 170 在图的最上面）
+    let red = region(&mut engine, doc_id, [90.0, 90.0, 210.0, 170.0], 144).await;
+    let mut keys: Vec<&str> = red
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["height", "pageId", "png", "rect", "width"]);
+    assert_eq!(red["pageId"], 0);
+    assert_rect(
+        &red["rect"],
+        [90.0, 90.0, 210.0, 170.0],
+        "要的一块在页面里面，原样回来",
+    );
+    assert_eq!(
+        (red["width"].as_u64(), red["height"].as_u64()),
+        (Some(240), Some(160))
+    );
+    let image = preview_image(&red);
+    assert_eq!(image.dimensions(), (240, 160));
+    assert_rgb_near(region_rgb(&image, 120, 80), RED, "红块");
+    assert_rgb_near(region_rgb(&image, 10, 10), WHITE, "红块外面是白的");
+    assert_rgb_near(region_rgb(&image, 230, 150), WHITE, "红块外面是白的");
+    assert!(image.pixels().all(|pixel| pixel.0[3] == 255), "白底不透明");
+
+    // 批注也画上：绿色的批注盖在 [300 700 400 750]，这一块是 [290 690 410 760]
+    let stamp = region(&mut engine, doc_id, [290.0, 690.0, 410.0, 760.0], 72).await;
+    let image = preview_image(&stamp);
+    assert_eq!(image.dimensions(), (120, 70));
+    assert_rgb_near(region_rgb(&image, 60, 35), [0, 153, 0], "批注");
+    assert_rgb_near(region_rgb(&image, 5, 5), WHITE, "批注外面");
+
+    // 伸出页面的部分裁掉，应答里是裁过之后的
+    let corner = region(&mut engine, doc_id, [-100.0, -100.0, 50.0, 50.0], 72).await;
+    assert_rect(&corner["rect"], [0.0, 0.0, 50.0, 50.0], "裁到页面里");
+    assert_eq!(
+        (corner["width"].as_u64(), corner["height"].as_u64()),
+        (Some(50), Some(50))
+    );
+    assert_eq!(preview_image(&corner).dimensions(), (50, 50));
+
+    // 没保存的修改也画上：把红块往右挪 100 pt（不保存）
+    let objects = engine.objects(doc_id).await;
+    let red_id = objects
+        .iter()
+        .find(|object| {
+            let [left, bottom, ..] = bbox(object);
+            (left - 100.0).abs() < 1.0 && (bottom - 100.0).abs() < 1.0
+        })
+        .expect("红块在对象列表里")["id"]
+        .as_u64()
+        .unwrap();
+    let (version, _) = engine
+        .edit(
+            method::EDIT_TRANSFORM,
+            json!({
+                "docId": doc_id, "baseVersion": 0, "ids": [red_id],
+                "matrix": [1, 0, 0, 1, 100, 0], "clipFollows": true,
+            }),
+        )
+        .await;
+    assert_eq!(version, 1);
+    let after_edit = state(&mut engine, doc_id).await;
+    let moved = region(&mut engine, doc_id, [90.0, 90.0, 310.0, 170.0], 72).await;
+    let image = preview_image(&moved);
+    assert_eq!(image.dimensions(), (220, 80));
+    assert_rgb_near(region_rgb(&image, 60, 40), WHITE, "红块离开了原来的地方");
+    assert_rgb_near(region_rgb(&image, 160, 40), RED, "没保存的修改也画上了");
+
+    // 只读：版本号、页面、撤销历史都没变，也没有推 `doc.changed`
+    region(&mut engine, doc_id, [0.0, 0.0, 595.28, 841.89], 72).await;
+    assert_eq!(state(&mut engine, doc_id).await, after_edit);
+    engine.call(method::SESSION_PING, json!({ "t": 1 })).await;
+    assert!(
+        !engine
+            .events
+            .iter()
+            .any(|(_, name, _)| name == event::DOC_CHANGED),
+        "画区域不该推 doc.changed：{:?}",
+        engine.events
+    );
+
+    // 不合法的参数：都是 3005，说法里写明是哪里不合法；引擎照常
+    let ok = json!([10, 10, 60, 60]);
+    let bad: [(&str, Value, &str); 14] = [
+        ("分辨率 0", json!({ "rect": ok, "dpi": 0 }), "分辨率"),
+        ("分辨率 35", json!({ "rect": ok, "dpi": 35 }), "分辨率"),
+        ("分辨率 1201", json!({ "rect": ok, "dpi": 1201 }), "分辨率"),
+        (
+            "坐标只有三个",
+            json!({ "rect": [10, 10, 60], "dpi": 72 }),
+            "参数不合法",
+        ),
+        (
+            "坐标是 null",
+            json!({ "rect": [10, null, 60, 60], "dpi": 72 }),
+            "参数不合法",
+        ),
+        (
+            "左右颠倒",
+            json!({ "rect": [60, 10, 10, 60], "dpi": 72 }),
+            "颠倒",
+        ),
+        (
+            "宽是 0",
+            json!({ "rect": [10, 10, 10, 60], "dpi": 72 }),
+            "不到 1 pt",
+        ),
+        (
+            "整块在页面外面",
+            json!({ "rect": [1000, 1000, 1100, 1100], "dpi": 72 }),
+            "页面外面",
+        ),
+        (
+            "太大了",
+            json!({ "rect": [0, 0, 595.28, 841.89], "dpi": 1200 }),
+            "这一块太大了",
+        ),
+        ("没有分辨率", json!({ "rect": ok }), "参数不合法"),
+        (
+            "多出来的字段",
+            json!({ "rect": ok, "dpi": 72, "extra": 1 }),
+            "参数不合法",
+        ),
+        (
+            "页不存在",
+            json!({ "pageId": 99, "rect": ok, "dpi": 72 }),
+            "参数不合法",
+        ),
+        (
+            "文档不存在",
+            json!({ "docId": doc_id + 100, "rect": ok, "dpi": 72 }),
+            "参数不合法",
+        ),
+        (
+            "两个都不对",
+            json!({ "rect": [60, 10, 10, 60], "dpi": 0 }),
+            "分辨率",
+        ),
+    ];
+    for (what, params, mentions) in bad {
+        let mut full = json!({ "docId": doc_id, "pageId": 0 });
+        full.as_object_mut()
+            .unwrap()
+            .extend(params.as_object().unwrap().clone());
+        let error = engine.call_err(method::RENDER_REGION, full).await;
+        assert_eq!(
+            error["code"],
+            ErrorCode::InvalidArgument.code(),
+            "{what}：{error}"
+        );
+        let message = error["message"].as_str().unwrap();
+        assert!(
+            message.contains(mentions),
+            "{what}：说法是“{message}”，应该提到“{mentions}”"
+        );
+    }
+    // 刚好 1 pt 见方的可以；出过错之后也照常画
+    let tiny = region(&mut engine, doc_id, [10.0, 10.0, 11.0, 11.0], 72).await;
+    assert_eq!(
+        (tiny["width"].as_u64(), tiny["height"].as_u64()),
+        (Some(1), Some(1))
+    );
+    assert_eq!(state(&mut engine, doc_id).await, after_edit);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 画区域排在瓦片后面：区域在 PDFium 线程空闲时才画，画大图（1600 万像素）和编 PNG 的时候，瓦片请求照样先得到应答、
+/// `session.ping` 照样秒回；排着队的区域，文档关了就得到应答（3005），不会一直等下去。
+#[tokio::test]
+async fn render_region_does_not_hold_up_tiles_and_a_closed_document_answers_the_waiting_ones() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let dir = std::env::temp_dir().join(format!("magpdf-region-busy-e2e-{}", engine.session));
+    std::fs::create_dir(&dir).unwrap();
+    let big = write_pages_pdf(
+        &dir,
+        "big.pdf",
+        &[("[0 0 4000 4000]", "1 0 0 rg 1900 1900 200 200 re f")],
+        None,
+    );
+    let small = write_pages_pdf(
+        &dir,
+        "small.pdf",
+        &[("[0 0 200 100]", "0 0 1 rg 20 20 60 40 re f")],
+        None,
+    );
+    let (big, small) = (
+        open_path(&mut engine, &big).await,
+        open_path(&mut engine, &small).await,
+    );
+    // 整页 4000 × 4000 pt、72 dpi：正好 1600 万像素，PDFium 画一次要几十毫秒，编 PNG 更久
+    let whole = json!({ "docId": big, "pageId": 0, "rect": [0, 0, 4000, 4000], "dpi": 72 });
+
+    // 两块大的排在前面，再要一块瓦片：瓦片不用等它们（区域在线程空闲时才画，编码在线程外面），
+    // 瓦片到的时候，两块大的都还没有应答
+    let first = engine.send(method::RENDER_REGION, whole.clone()).await;
+    let second = engine.send(method::RENDER_REGION, whole.clone()).await;
+    let (_, tile) = engine.render_tile(small, 1.0, 0, 0).await;
+    assert_eq!(tile["docId"], small, "{tile}");
+    assert!(
+        !engine.has_response(first) && !engine.has_response(second),
+        "瓦片应该先于两块大区域应答"
+    );
+    let sent = Instant::now();
+    let pong = engine.call(method::SESSION_PING, json!({ "t": 7 })).await;
+    assert_eq!(pong["t"], 7);
+    // 两块大的编 PNG 在没优化的测试程序里要几秒；ping 要是排在它们后面，就得等那么久。这里留得宽一点，免得机器忙的时候误报
+    assert!(
+        sent.elapsed() < Duration::from_secs(1),
+        "区域排着的时候 ping 用了 {:?}",
+        sent.elapsed()
+    );
+    engine
+        .call(method::DOC_CLOSE, json!({ "docId": big }))
+        .await;
+    drop(engine);
+
+    // 另起一个引擎：三块大的占着 PDFium 线程（每块画几十毫秒），小文档上的区域排在它们后面，这时关掉小文档，
+    // 等着的区域得到 3005。先等一小会儿，让三块大的先到 PDFium 线程那里：每个请求在引擎里是另起的任务，
+    // 紧接着发的小区域有可能比它们先到，那就被当场画掉了，不是在排着队的时候被关掉的
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let big = open_path(&mut engine, &dir.join("big.pdf").to_string_lossy()).await;
+    let small = open_path(&mut engine, &dir.join("small.pdf").to_string_lossy()).await;
+    let whole = json!({ "docId": big, "pageId": 0, "rect": [0, 0, 4000, 4000], "dpi": 72 });
+    for _ in 0..3 {
+        engine.send(method::RENDER_REGION, whole.clone()).await;
+    }
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let waiting = engine
+        .send(
+            method::RENDER_REGION,
+            json!({ "docId": small, "pageId": 0, "rect": [0, 0, 200, 100], "dpi": 72 }),
+        )
+        .await;
+    let closing = engine
+        .send(method::DOC_CLOSE, json!({ "docId": small }))
+        .await;
+    engine.response(closing).await.1.expect("关得掉");
+    let error = engine
+        .response(waiting)
+        .await
+        .1
+        .expect_err("文档关了，排着的区域得到的是错误");
+    assert_eq!(error["code"], ErrorCode::InvalidArgument.code(), "{error}");
+    // 引擎照常
+    let pong = engine.call(method::SESSION_PING, json!({ "t": 9 })).await;
+    assert_eq!(pong["t"], 9);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 像素上限经协议走一遍：正好 1600 万像素（4000 × 4000）画得出来，多一行、多一列、分辨率高一点都说“太大了”（3005），
+/// 被拒绝的请求马上有应答（没有去分配 230 GB 的位图），引擎照常。
+#[tokio::test]
+async fn render_region_takes_exactly_the_pixel_limit_and_refuses_one_more_row() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let dir = std::env::temp_dir().join(format!("magpdf-region-limit-e2e-{}", engine.session));
+    std::fs::create_dir(&dir).unwrap();
+    let path = write_pages_pdf(
+        &dir,
+        "limit.pdf",
+        &[
+            ("[0 0 4000 4000]", "1 0 0 rg 1990 1990 20 20 re f"),
+            ("[0 0 4000 4001]", ""),
+            ("[0 0 4001 4000]", ""),
+            ("[0 0 14400 14400]", ""),
+        ],
+        None,
+    );
+    let doc_id = open_path(&mut engine, &path).await;
+    let region = |page: u32, rect: Value, dpi: u32| json!({ "docId": doc_id, "pageId": page, "rect": rect, "dpi": dpi });
+
+    // 正好 1600 万像素
+    let exact = engine
+        .call(
+            method::RENDER_REGION,
+            region(0, json!([0, 0, 4000, 4000]), 72),
+        )
+        .await;
+    assert_eq!(
+        (exact["width"].as_u64(), exact["height"].as_u64()),
+        (Some(4000), Some(4000))
+    );
+    let image = preview_image(&exact);
+    assert_eq!(image.dimensions(), (4000, 4000));
+    assert_rgb_near(region_rgb(&image, 2000, 2000), [255, 0, 0], "中间的红方块");
+    assert_rgb_near(region_rgb(&image, 10, 10), [255, 255, 255], "白底");
+    assert!(image.pixels().all(|pixel| pixel.0[3] == 255), "白底不透明");
+
+    // 多一点：都说太大了，而且马上就有应答
+    let started = Instant::now();
+    for (what, params) in [
+        ("多一行", region(1, json!([0, 0, 4000, 4001]), 72)),
+        ("多一列", region(2, json!([0, 0, 4001, 4000]), 72)),
+        ("分辨率高一点", region(0, json!([0, 0, 2000, 2001]), 144)),
+        (
+            "最大的页、最高的分辨率",
+            region(3, json!([0, 0, 14400, 14400]), 1200),
+        ),
+    ] {
+        let error = engine.call_err(method::RENDER_REGION, params).await;
+        assert_eq!(
+            error["code"],
+            ErrorCode::InvalidArgument.code(),
+            "{what}：{error}"
+        );
+        assert_eq!(error["message"], "这一块太大了，请调低分辨率", "{what}");
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "四个被拒绝的请求用了 {:?}",
+        started.elapsed()
+    );
+    // 引擎照常
+    let pong = engine.call(method::SESSION_PING, json!({ "t": 3 })).await;
+    assert_eq!(pong["t"], 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 量时间（发布版才有意义）：
+/// `cargo test --release -p magpdf-engine-proc --test e2e render_region_timing -- --ignored --nocapture`。
+/// A4 页上 60 × 60 mm 的一块、400 dpi（945 × 945 像素），和整页 A4、400 dpi（接近 1547 万像素）：
+/// 从发请求到收到应答，含画、编 PNG、Base64、走管道。不断言快慢。
+#[tokio::test]
+#[ignore = "只量时间"]
+async fn render_region_timing() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let dir = std::env::temp_dir().join(format!("magpdf-region-time-e2e-{}", engine.session));
+    std::fs::create_dir(&dir).unwrap();
+    // 一枚圆形的章（红圈、五角星、一圈字）压在一页有字有线的 A4 上
+    let mut content = String::from("0.2 g 0.5 w\n");
+    for row in 0..60 {
+        content += &format!(
+            "BT /F1 9 Tf 40 {} Td (Row {row}: the quick brown fox jumps over the lazy dog 0123456789) Tj ET\n40 {} m 555 {} l S\n",
+            800 - row * 12,
+            798 - row * 12,
+            798 - row * 12
+        );
+    }
+    content += "1 0 0 RG 3 w 300 300 m 300 380 340 420 400 420 c 460 420 500 380 500 300 c 500 220 460 180 400 180 c 340 180 300 220 300 300 c S\n";
+    content += "1 0 0 rg 400 390 m 410 330 l 470 330 l 420 300 l 440 240 l 400 280 l 360 240 l 380 300 l 330 330 l 390 330 l f\n";
+    content += "BT /F1 14 Tf 1 0 0 rg 330 200 Td (MAGPDF DEMO SEAL) Tj ET\n";
+    let path = write_pages_pdf(
+        &dir,
+        "a4.pdf",
+        &[("[0 0 595.28 841.89]", content.as_str())],
+        None,
+    );
+    let doc_id = open_path(&mut engine, &path).await;
+
+    // 60 × 60 mm（170.08 pt）见方，框住章的中间一大块
+    let side = 60.0 * 72.0 / 25.4;
+    let seal = [320.0, 240.0, 320.0 + side, 240.0 + side];
+    let mut times = Vec::new();
+    let mut png_bytes = 0;
+    for run in 0..11 {
+        let started = Instant::now();
+        let result = engine
+            .call(
+                method::RENDER_REGION,
+                json!({ "docId": doc_id, "pageId": 0, "rect": seal, "dpi": 400 }),
+            )
+            .await;
+        let elapsed = started.elapsed();
+        if run == 0 {
+            eprintln!(
+                "60 × 60 mm、400 dpi：图 {} × {} 像素",
+                result["width"], result["height"]
+            );
+        }
+        png_bytes = result["png"].as_str().unwrap().len();
+        times.push(elapsed.as_secs_f64() * 1000.0);
+    }
+    let first = times.remove(0);
+    times.sort_by(f64::total_cmp);
+    eprintln!(
+        "A4 上 60 × 60 mm、400 dpi：第一次 {first:.0} ms；之后 10 次最快 {:.0} ms，中位数 {:.0} ms，最慢 {:.0} ms；应答里的 PNG（Base64）{png_bytes} 字符",
+        times[0],
+        times[times.len() / 2],
+        times[times.len() - 1]
+    );
+
+    let started = Instant::now();
+    let page = engine
+        .call(
+            method::RENDER_REGION,
+            json!({ "docId": doc_id, "pageId": 0, "rect": [0, 0, 595.28, 841.89], "dpi": 400 }),
+        )
+        .await;
+    eprintln!(
+        "整页 A4、400 dpi（{} × {} 像素）：{:.0} ms，PNG（Base64）{} 字符",
+        page["width"],
+        page["height"],
+        started.elapsed().as_secs_f64() * 1000.0,
+        page["png"].as_str().unwrap().len()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn page_kinds_tell_scans_with_and_without_a_text_layer_from_regular_pages() {
     let mut engine = Engine::start(None).await;

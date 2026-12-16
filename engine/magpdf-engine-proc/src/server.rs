@@ -1232,9 +1232,8 @@ async fn handle_request(
             // 和 ocr.pageKinds 一样：PDFium 线程空闲时才画，另起任务等，不挡后面的请求
             let p: messages::RenderThumbnailParams = decode(params)?;
             let engine = engine.clone();
-            let out = out.clone();
-            tokio::spawn(async move {
-                let response = match engine
+            respond_later(out, async move {
+                match engine
                     .engine
                     .thumbnail(p.doc_id, p.page_id, p.width, p.height)
                     .await
@@ -1249,8 +1248,33 @@ async fn handle_request(
                         },
                     ),
                     Err(error) => frame::response_err(id, map_engine_error(error)),
-                };
-                let _ = out.send(Outgoing::Response(response));
+                }
+            });
+            Ok(None)
+        }
+        method::RENDER_REGION => {
+            // 和缩略图一样：PDFium 线程空闲时才画，另起任务等，不挡后面的请求（瓦片请求不在这里排队，
+            // 在读循环里就处理了）。参数和页的检查在引擎里做，不合法的马上回 3005。
+            let p: messages::RenderRegionParams = decode(params)?;
+            let engine = engine.clone();
+            respond_later(out, async move {
+                match engine
+                    .engine
+                    .region(p.doc_id, p.page_id, p.rect, p.dpi)
+                    .await
+                {
+                    Ok(image) => frame::response_ok(
+                        id,
+                        &messages::RenderRegionResult {
+                            page_id: p.page_id,
+                            rect: image.rect,
+                            width: image.width,
+                            height: image.height,
+                            png: image.png,
+                        },
+                    ),
+                    Err(error) => frame::response_err(id, map_engine_error(error)),
+                }
             });
             Ok(None)
         }
@@ -1584,6 +1608,19 @@ fn fetch_tile(
         width: shm::TILE_SIZE,
         height: shm::TILE_SIZE,
     })
+}
+
+/// 另起一个任务等 `response` 出结果，出来了再把应答排进写队列；调用的地方接着返回 `Ok(None)`，这一轮不应答。
+/// 等 PDFium 线程空闲才做的请求（缩略图、`render.region`）都这样处理：在工作任务里等的话，后面的请求
+/// 也发不到 PDFium 线程，成了先把这一个做完再做别的。
+fn respond_later(
+    out: &mpsc::UnboundedSender<Outgoing>,
+    response: impl Future<Output = Response> + Send + 'static,
+) {
+    let out = out.clone();
+    tokio::spawn(async move {
+        let _ = out.send(Outgoing::Response(response.await));
+    });
 }
 
 fn decode<T: serde::de::DeserializeOwned>(
@@ -2300,5 +2337,35 @@ mod tests {
             mapped.data.is_none(),
             "原因在 message 里，不放 data：{mapped:?}"
         );
+    }
+
+    /// `render.region` 的错误都是参数不合法（3005）：参数的毛病把说法（写给用户看的）放在 `message` 里，
+    /// 文档或页不存在和缩略图一样，原因放在 `data.detail` 里。
+    #[test]
+    fn region_errors_are_invalid_arguments_with_the_reason_in_the_message() {
+        for reason in [
+            "这一块太大了，请调低分辨率",
+            "分辨率要在 36 到 1200 dpi 之间",
+        ] {
+            let mapped = map_engine_error(EngineError::InvalidArgument(reason));
+            assert_eq!(mapped.code, ErrorCode::InvalidArgument.code());
+            assert_eq!(mapped.message, reason);
+            assert!(mapped.data.is_none(), "{mapped:?}");
+        }
+        for error in [
+            EngineError::NoDocument { doc_id: 3 },
+            EngineError::NoPage {
+                doc_id: 3,
+                page_id: 9,
+            },
+        ] {
+            let detail = error.to_string();
+            let mapped = map_engine_error(error);
+            assert_eq!(mapped.code, ErrorCode::InvalidArgument.code());
+            let Some(JsonValue::Object(data)) = &mapped.data else {
+                panic!("文档或页不存在带着 detail：{mapped:?}");
+            };
+            assert_eq!(data.get("detail"), Some(&JsonValue::String(detail)));
+        }
     }
 }

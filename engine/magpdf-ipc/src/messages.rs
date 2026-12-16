@@ -281,6 +281,8 @@ names! {
         RENDER_TILES = "render.tiles";
         RENDER_CANCEL = "render.cancel";
         RENDER_THUMBNAIL = "render.thumbnail";
+        /// 把页面上的一块按给定的分辨率画成 PNG（提取印章用）。只读。
+        RENDER_REGION = "render.region";
         /// 不在《接口协议》里：主进程请引擎核对槽位的代数（V06 原型加的，见 V06 报告）。
         TILE_FETCH = "tile.fetch";
         BENCH_ECHO = "bench.echo";
@@ -714,6 +716,42 @@ pub struct RenderThumbnailParams {
 pub struct RenderThumbnailResult {
     pub page_id: u32,
     /// 缩略图的实际像素宽高。
+    pub width: u32,
+    pub height: u32,
+    /// PNG，Base64。
+    pub png: String,
+}
+
+/// `render.region` 的分辨率下限、上限，每英寸像素。
+pub const RENDER_REGION_DPI_MIN: u32 = 36;
+pub const RENDER_REGION_DPI_MAX: u32 = 1200;
+/// `render.region` 画出来的图最多多少像素（宽 × 高）。
+pub const RENDER_REGION_MAX_PIXELS: u32 = 16_000_000;
+
+/// 把页面上的一块画成 PNG（`render.region`，从扫描页里提取印章用，方案 11.6）。只读，不改文档、不改版本号。
+/// 画的是页面显示出来的样子：含批注、按 `/Rotate` 转好，白底不透明。PDFium 线程空闲时才画，和 `render.thumbnail` 排在一起。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct RenderRegionParams {
+    pub doc_id: u32,
+    pub page_id: u32,
+    /// 要画的那一块 `[left, bottom, right, top]`（PDF 用户空间，和 `obj.list` 的 `bbox` 一样）。伸出页面可见区域的
+    /// 部分裁掉；裁完宽或高不到 1 pt 按参数不合法拒绝。
+    pub rect: [f32; 4],
+    /// 分辨率，每英寸像素，[`RENDER_REGION_DPI_MIN`]–[`RENDER_REGION_DPI_MAX`]。画出来超过
+    /// [`RENDER_REGION_MAX_PIXELS`] 像素时按参数不合法拒绝，由界面调低。
+    pub dpi: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RenderRegionResult {
+    pub page_id: u32,
+    /// 实际画的那一块（裁到页面可见区域之后），写法同参数里的 `rect`。
+    pub rect: [f32; 4],
+    /// 图的像素宽高（显示方向：页面转了 90° 的话，宽对应的是用户空间的高）。
     pub width: u32,
     pub height: u32,
     /// PNG，Base64。
@@ -2567,6 +2605,26 @@ mod tests {
         writeln!(
             out,
             "export const FORM_EXPLODE_MAX_OBJECTS = {FORM_EXPLODE_MAX_OBJECTS} as const;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "/** `render.region` 的分辨率范围（每英寸像素）和像素上限。 */"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "export const RENDER_REGION_DPI_MIN = {RENDER_REGION_DPI_MIN} as const;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "export const RENDER_REGION_DPI_MAX = {RENDER_REGION_DPI_MAX} as const;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "export const RENDER_REGION_MAX_PIXELS = {RENDER_REGION_MAX_PIXELS} as const;"
         )
         .unwrap();
         writeln!(

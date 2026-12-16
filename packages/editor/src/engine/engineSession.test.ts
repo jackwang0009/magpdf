@@ -1265,6 +1265,147 @@ describe('EngineSession：页面缩略图', () => {
   });
 });
 
+describe('EngineSession：页面上一块的图像', () => {
+  /** 四页，可见区域都是 [10, 20, 310, 220]（300×200，不在原点），分别转 0、90、180、270°。 */
+  function rotatedPages(): FakePage[] {
+    return [0, 90, 180, 270].map((rotate, i): FakePage => ({
+      pageId: 40 + i,
+      width: rotate % 180 === 0 ? 300 : 200,
+      height: rotate % 180 === 0 ? 200 : 300,
+      rotate,
+      cropBox: [10, 20, 310, 220],
+      objects: [],
+    }));
+  }
+
+  async function attachedRotated() {
+    const context = setup();
+    context.open.push(context.engine.open('旋转.pdf', rotatedPages()));
+    await context.session.attach();
+    await flush();
+    return context;
+  }
+
+  /** 从 PNG 的 IHDR 读出宽高。 */
+  function pngSize(dataUrl: string): [number, number] {
+    const prefix = 'data:image/png;base64,';
+    expect(dataUrl.startsWith(prefix)).toBe(true);
+    const bytes = Uint8Array.from(atob(dataUrl.slice(prefix.length)), (c) => c.charCodeAt(0));
+    expect([...bytes.subarray(1, 4)]).toEqual([0x50, 0x4e, 0x47]);
+    const view = new DataView(bytes.buffer);
+    return [view.getUint32(16), view.getUint32(20)];
+  }
+
+  // 页面坐标里的 (30, 40) 起、100×50 的一块，在各个旋转下对应的用户空间的框（和 pageSpace.ts 里的换算表对照）：
+  // 0：(x − l, t − y)；90：(y − b, x − l)；180：(r − x, y − b)；270：(t − y, r − x)，l、b、r、t = 10、20、310、220
+  const ASKED = { x: 30, y: 40, width: 100, height: 50 };
+  const USER_RECTS: readonly (readonly [number, number, number, number])[] = [
+    [40, 130, 140, 180],
+    [50, 50, 100, 150],
+    [180, 60, 280, 110],
+    [220, 90, 270, 190],
+  ];
+
+  for (const [index, rotate] of [0, 90, 180, 270].entries()) {
+    it(`页面转 ${rotate}°：页面坐标的框换成用户空间的框发给引擎，图是显示方向的`, async () => {
+      const { engine, session, snapshot } = await attachedRotated();
+      const image = await session.renderRegion('engine-1', index, ASKED, 144);
+      expect(engine.transport.sent(METHOD.RENDER_REGION)).toEqual([
+        { docId: 1, pageId: 40 + index, rect: USER_RECTS[index], dpi: 144 },
+      ]);
+      // 宽 100 pt、高 50 pt（显示方向），144 dpi：200×100
+      expect([image.width, image.height]).toEqual([200, 100]);
+      expect(pngSize(image.dataUrl)).toEqual([200, 100]);
+      // 只读：版本号不变，文档没有被改过
+      expect(snapshot()).toMatchObject({ version: 0, dirty: false });
+      expect(engine.version(1)).toBe(0);
+    });
+  }
+
+  it('伸出页面的部分由引擎裁掉，图的大小是裁过之后的', async () => {
+    const { engine, session } = await attachedRotated();
+    // 页面坐标 x −50…50、y −30…70；转 0° 时只有 x 0…50、y 0…70 在页面上
+    const image = await session.renderRegion(
+      'engine-1',
+      0,
+      { x: -50, y: -30, width: 100, height: 100 },
+      144,
+    );
+    expect(engine.transport.sent(METHOD.RENDER_REGION)).toEqual([
+      { docId: 1, pageId: 40, rect: [-40, 150, 60, 250], dpi: 144 },
+    ]);
+    expect([image.width, image.height]).toEqual([100, 140]);
+    // 转 90° 时用户空间里只剩 x 10…80、y 20…70；图还是显示方向：宽是用户空间的高 50 pt，高是用户空间的宽 70 pt
+    const turned = await session.renderRegion(
+      'engine-1',
+      1,
+      { x: -50, y: -30, width: 100, height: 100 },
+      144,
+    );
+    expect([turned.width, turned.height]).toEqual([100, 140]);
+  });
+
+  it('还没取过显示矩阵的页，先向引擎要', async () => {
+    const { engine, session } = await attachedRotated();
+    const asked = { docId: 1, pageIds: [43] };
+    expect(engine.transport.sent(METHOD.DOC_SNAPSHOT)).not.toContainEqual(asked);
+    const image = await session.renderRegion('engine-1', 3, ASKED, 72);
+    expect(engine.transport.sent(METHOD.DOC_SNAPSHOT)).toContainEqual(asked);
+    expect(engine.transport.sent(METHOD.RENDER_REGION)).toEqual([
+      { docId: 1, pageId: 43, rect: USER_RECTS[3], dpi: 72 },
+    ]);
+    expect([image.width, image.height]).toEqual([100, 50]);
+  });
+
+  it('引擎拒绝时原样抛出，message 是给用户看的话', async () => {
+    const { session } = await attachedRotated();
+    const rejects = (rect: typeof ASKED, dpi: number) =>
+      session.renderRegion('engine-1', 0, rect, dpi);
+    const bad = { code: ERROR_CODE.E_INVALID_ARGUMENT };
+    // 分辨率不在 36–1200
+    await expect(rejects(ASKED, 20)).rejects.toMatchObject({
+      ...bad,
+      message: '分辨率要在 36–1200 dpi 之间',
+    });
+    await expect(rejects(ASKED, 1201)).rejects.toMatchObject(bad);
+    await expect(rejects(ASKED, Number.NaN)).rejects.toMatchObject(bad);
+    // 分辨率是整数：真引擎解析参数时就拒绝小数，假引擎照做，免得界面发了小数测试却看不出来
+    await expect(rejects(ASKED, 171.021)).rejects.toMatchObject(bad);
+    // 太小：不到 1 pt；完全在页面外面
+    await expect(rejects({ ...ASKED, width: 0.5 }, 144)).rejects.toMatchObject(bad);
+    await expect(rejects({ ...ASKED, height: 0 }, 144)).rejects.toMatchObject(bad);
+    await expect(rejects({ x: 400, y: 40, width: 50, height: 50 }, 144)).rejects.toMatchObject(bad);
+    // NaN、无穷
+    await expect(rejects({ ...ASKED, x: Number.NaN }, 144)).rejects.toMatchObject(bad);
+    await expect(rejects({ ...ASKED, width: Number.POSITIVE_INFINITY }, 144)).rejects.toMatchObject(
+      bad,
+    );
+    // 整页 1200 dpi：5000×3334 超过 1600 万像素
+    await expect(rejects({ x: 0, y: 0, width: 300, height: 200 }, 1200)).rejects.toMatchObject({
+      ...bad,
+      message: '这一块太大了，请调低分辨率',
+    });
+    // 同一块调低分辨率就行
+    await expect(rejects({ x: 0, y: 0, width: 300, height: 200 }, 600)).resolves.toMatchObject({
+      width: 2500,
+      height: 1667,
+    });
+  });
+
+  it('文档不是引擎打开的、页不存在时拒绝，原因能直接给用户看', async () => {
+    const { session } = await attachedRotated();
+    await expect(session.renderRegion('nope', 0, ASKED, 144)).rejects.toThrow(
+      t.host.pageUnavailable,
+    );
+    await expect(session.renderRegion('engine-1', 99, ASKED, 144)).rejects.toThrow(
+      t.host.pageUnavailable,
+    );
+    await expect(session.renderRegion('engine-1', -1, ASKED, 144)).rejects.toThrow(
+      t.host.pageUnavailable,
+    );
+  });
+});
+
 describe('EngineSession：裁剪页面', () => {
   it('画布上画的框按这一页的显示矩阵换成用户空间；页面尺寸、对象跟着变；撤销回来', async () => {
     const { engine, editor, session, snapshot, object } = await attached();

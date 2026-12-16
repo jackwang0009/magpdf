@@ -29,9 +29,15 @@ impl PageSurface {
     ///
     /// [`Page::width`] 和 [`Page::height`] 已经是按页面旋转换好的显示尺寸，这里不用再换。
     pub fn new(page: &Page<'_>, scale: f32) -> Self {
+        Self::of_size(page.width(), page.height(), scale)
+    }
+
+    /// 同 [`PageSurface::new`]，页面的显示尺寸（pt）直接给：已经从页面上读到了尺寸、不想再碰页面的时候用
+    /// （`render.region` 在分配位图之前先把要画的像素数算出来）。
+    pub fn of_size(width: f32, height: f32, scale: f32) -> Self {
         Self {
-            width: (page.width() * scale).round().max(1.0) as u32,
-            height: (page.height() * scale).round().max(1.0) as u32,
+            width: (width * scale).round().max(1.0) as u32,
+            height: (height * scale).round().max(1.0) as u32,
         }
     }
 }

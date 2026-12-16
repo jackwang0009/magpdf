@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::ocr::OcrBitmap;
+use crate::region;
 use anyhow::{Context, Result};
 use magpdf_engine::batch::{self, BatchError, BatchReport, SerialBatch};
 use magpdf_engine::builtin::{self, BuiltinError};
@@ -37,8 +38,8 @@ use magpdf_print::barcode::{CheckError, check_page};
 use magpdf_print::layout::{Layout, LayoutError, LayoutInput, layout};
 use magpdf_print::render::{PreviewPlan, RenderStyle, content_outside_printable, render_preview};
 use pdfium_sys::{
-    Bitmap, Document, LayerFilter, Library, Matrix, Page, PageSurface, PixelRect, RenderFlags,
-    render_rect, render_rect_filtered,
+    Bitmap, Document, LayerFilter, Library, Matrix, Page, PageGeometry, PageSurface, PixelRect,
+    RenderFlags, render_rect, render_rect_filtered,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -399,6 +400,15 @@ pub enum Job {
         height: u32,
         reply: Reply<Thumbnail>,
     },
+    /// 把页面上的一块（`rect`，PDF 用户空间）按 `dpi` 画成位图（`render.region`）。和缩略图一样空闲时才画，
+    /// 参数不合法、页不在的马上回错误。回的是位图，PNG 编码在线程外面做。
+    Region {
+        doc_id: u32,
+        page_id: u32,
+        rect: [f32; 4],
+        dpi: u32,
+        reply: Reply<DrawnRegion>,
+    },
     /// 渲染一块瓦片，返回 512×512 BGRA 和渲染时的文档版本号。`layer` 有值时只画页面的那一层。
     RenderTile {
         doc_id: u32,
@@ -540,6 +550,14 @@ pub enum Job {
         history_limit: Option<usize>,
         snapshot_interval: Option<Duration>,
     },
+    /// 只在测试里用：线程停在这里，直到收到放行（`release` 那头发了消息或者丢了）。这时投递的任务都排在通道里，
+    /// 放行之后线程先把它们一口气收下，才去做空闲时的活，测试靠它把任务的处理顺序固定下来。
+    /// 线程停稳之后从 `entered` 通知测试。
+    #[cfg(test)]
+    Gate {
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    },
     Shutdown,
 }
 
@@ -599,6 +617,7 @@ impl EngineHandle {
                     queued: HashSet::new(),
                     kinds: VecDeque::new(),
                     fonts: VecDeque::new(),
+                    regions: VecDeque::new(),
                     thumbnails: VecDeque::new(),
                     snapshots,
                     history_limit: None,
@@ -611,7 +630,9 @@ impl EngineHandle {
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
                         Err(std::sync::mpsc::TryRecvError::Empty) => {
                             // 队列空了：做一项后台工作，做完马上回头看有没有新任务。
-                            if state.thumbnail_step()
+                            // `render.region` 是用户点出来的，排在缩略图前面。
+                            if state.region_step()
+                                || state.thumbnail_step()
                                 || state.kinds_step()
                                 || state.fonts_step()
                                 || state.background_step()
@@ -1098,6 +1119,44 @@ impl EngineHandle {
         .await
     }
 
+    /// 页面上的一块画成 PNG（《接口协议》12.3 `render.region`，提取印章用）：`rect` 是 PDF 用户空间里要的那一块，
+    /// `dpi` 是分辨率。和 [`Self::thumbnail`] 一样等 PDFium 线程空闲时才画，排在瓦片后面、缩略图前面；是页面
+    /// 现在的样子，没保存的修改也画上，不改文档。
+    ///
+    /// 一块最大 1600 万像素，PNG 编码要几百毫秒到一两秒，放在 PDFium 线程外面做：线程画好位图就去做别的，
+    /// 瓦片不用等编码。
+    pub async fn region(
+        &self,
+        doc_id: u32,
+        page_id: u32,
+        rect: [f32; 4],
+        dpi: u32,
+    ) -> std::result::Result<RegionImage, EngineError> {
+        let drawn = self
+            .ask(|reply| Job::Region {
+                doc_id,
+                page_id,
+                rect,
+                dpi,
+                reply,
+            })
+            .await?;
+        let DrawnRegion { rect, bitmap } = drawn;
+        let (width, height) = (bitmap.width(), bitmap.height());
+        let encoded = tokio::task::spawn_blocking(move || encode_png(&bitmap))
+            .await
+            .ok()
+            .flatten();
+        let png = encoded.ok_or_else(|| EngineError::Render("这一块没有编成 PNG".to_owned()))?;
+        region::check_fits_in_frame(png.len())?;
+        Ok(RegionImage {
+            rect,
+            width,
+            height,
+            png,
+        })
+    }
+
     /// 马上校验这几页的保真度。结论不在返回值里，而是每页一条 [`Notice::Fidelity`]。
     pub async fn check_fidelity(
         &self,
@@ -1130,6 +1189,8 @@ struct PdfiumState {
     kinds: VecDeque<PendingKinds>,
     /// 缓存里还没有全部结果的 `font.document`，按到达的先后。缓存里都有的当场回答，不排队。
     fonts: VecDeque<PendingFonts>,
+    /// 排着的 `render.region`，空闲时一块一块画；排在缩略图前面。
+    regions: VecDeque<PendingRegion>,
     /// 排着的缩略图，空闲时一张一张画。
     thumbnails: VecDeque<PendingThumbnail>,
     /// 自动备份；`None` 时不做。
@@ -1174,6 +1235,35 @@ struct PendingThumbnail {
 /// 一页的缩略图。
 #[derive(Debug, Clone)]
 pub struct Thumbnail {
+    pub width: u32,
+    pub height: u32,
+    /// PNG，Base64。
+    pub png: String,
+}
+
+/// 排着队的 `render.region`。
+struct PendingRegion {
+    doc_id: u32,
+    page_id: u32,
+    rect: [f32; 4],
+    dpi: u32,
+    reply: Reply<DrawnRegion>,
+}
+
+/// 画好的一块页面（`render.region`）：位图还没有编成 PNG。
+#[derive(Debug)]
+pub struct DrawnRegion {
+    /// 实际画的那一块 `[left, bottom, right, top]`（PDF 用户空间），裁到了页面的可见区域里。
+    pub rect: [f32; 4],
+    /// 白底不透明的 BGRA，宽高是显示方向上的像素数。
+    pub bitmap: Bitmap,
+}
+
+/// 一块页面的图（`render.region` 的结果）。
+#[derive(Debug, Clone)]
+pub struct RegionImage {
+    /// 实际画的那一块，写法同 [`DrawnRegion::rect`]。
+    pub rect: [f32; 4],
     pub width: u32,
     pub height: u32,
     /// PNG，Base64。
@@ -1252,6 +1342,21 @@ impl PdfiumState {
                     page_id,
                     width,
                     height,
+                    reply,
+                });
+            }
+            Job::Region {
+                doc_id,
+                page_id,
+                rect,
+                dpi,
+                reply,
+            } => {
+                self.queue_region(PendingRegion {
+                    doc_id,
+                    page_id,
+                    rect,
+                    dpi,
                     reply,
                 });
             }
@@ -1500,6 +1605,12 @@ impl PdfiumState {
                 if let (Some(interval), Some(config)) = (snapshot_interval, &mut self.snapshots) {
                     config.interval = interval;
                 }
+            }
+            #[cfg(test)]
+            Job::Gate { entered, release } => {
+                let _ = entered.send(());
+                // 测试出了岔子也不能把线程永远卡住
+                let _ = release.recv_timeout(Duration::from_secs(120));
             }
             Job::Shutdown => {}
         }
@@ -2219,6 +2330,58 @@ impl PdfiumState {
         true
     }
 
+    /// 先查不用翻页面就能查的：参数不合法、文档或页不在的马上回错误，不用等空闲；都过了才排进 `regions`。
+    /// 文档在排队期间关了、页被删了的，到画的时候（[`Self::region_step`]）照样报错，所以在等的请求一定有应答。
+    fn queue_region(&mut self, pending: PendingRegion) {
+        if let Err(error) = region::check_args(pending.rect, pending.dpi) {
+            let _ = pending.reply.send(Err(error));
+            return;
+        }
+        if let Err(error) = self.page_of(pending.doc_id, pending.page_id) {
+            let _ = pending.reply.send(Err(error));
+            return;
+        }
+        self.regions.push_back(pending);
+    }
+
+    /// 画排在最前面的那一块。没有排着的返回 false。
+    fn region_step(&mut self) -> bool {
+        let Some(pending) = self.regions.pop_front() else {
+            return false;
+        };
+        let result = self.draw_region(&pending);
+        let _ = pending.reply.send(result);
+        true
+    }
+
+    /// 画一块页面：画在页面现在的样子上（一直开着的那一份，没保存的修改也在），含批注，白底不透明。
+    /// 和瓦片一样只画要的这一块：整页当作画在 `surface` 那么大的像素网格上，位图只有这一块那么大，
+    /// 不会先画整页再裁。要画多少像素在分配位图之前就算好、查过了（[`region::plan`]）。
+    fn draw_region(
+        &mut self,
+        pending: &PendingRegion,
+    ) -> std::result::Result<DrawnRegion, EngineError> {
+        let (document, index) = self.page_of(pending.doc_id, pending.page_id)?;
+        let page = document
+            .session
+            .page(index)
+            .map_err(|error| EngineError::Render(error.to_string()))?;
+        let geometry = PageGeometry {
+            index,
+            width: page.width(),
+            height: page.height(),
+            rotation: page.rotation(),
+            bounds: page.bounding_box(),
+        };
+        let plan = region::plan(&geometry, pending.rect, pending.dpi)?;
+        let bitmap = render_rect(&page, plan.surface, plan.pixels, RenderFlags::ANNOT, PAPER)
+            .map_err(|error| EngineError::Render(error.to_string()))?;
+        Ok(DrawnRegion {
+            rect: plan.rect,
+            bitmap,
+        })
+    }
+
     /// 判断排在最前面的那个请求的下一页。没有排着的请求返回 false。
     fn kinds_step(&mut self) -> bool {
         let Some(mut pending) = self.kinds.pop_front() else {
@@ -2553,3 +2716,6 @@ fn encode_png(bitmap: &Bitmap) -> Option<String> {
     }
     Some(STANDARD.encode(bytes))
 }
+
+#[cfg(test)]
+mod region_tests;

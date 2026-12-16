@@ -5,6 +5,7 @@ import { format, t } from '../../i18n';
 import { editorStore, useEditorStore } from '../../store/editorStore';
 import { useEditorHost } from '../editorHost';
 import type { StampEntry, StampKind, StampLibrary } from '../editorHost';
+import { StampExtractDialog } from './StampExtractDialog';
 
 export function StampLibraryDialog({
   library,
@@ -17,12 +18,15 @@ export function StampLibraryDialog({
   const documentId = useEditorStore((s) => s.activeDocumentId);
   const dialog = useRef<HTMLDialogElement>(null);
   const input = useRef<HTMLInputElement>(null);
+  const extractButton = useRef<HTMLButtonElement>(null);
   const [kind, setKind] = useState<StampKind>('seal');
   const [entries, setEntries] = useState<readonly StampEntry[] | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [confirmRemoval, setConfirmRemoval] = useState(false);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
+  /** 「提取印章」对话框开着（盖在这个对话框上面） */
+  const [extracting, setExtracting] = useState(false);
   const visible = entries?.filter((entry) => entry.kind === kind) ?? [];
   const selected = visible.find((entry) => entry.id === selectedId);
   const pending = entries === null || busy;
@@ -52,6 +56,17 @@ export function StampLibraryDialog({
     };
   }, [library]);
 
+  // 提取印章的对话框关了之后，焦点回到打开它的按钮
+  const wasExtracting = useRef(false);
+  useEffect(() => {
+    if (extracting) {
+      wasExtracting.current = true;
+    } else if (wasExtracting.current) {
+      wasExtracting.current = false;
+      extractButton.current?.focus();
+    }
+  }, [extracting]);
+
   async function perform(task: () => Promise<void>) {
     setBusy(true);
     setProblem(null);
@@ -64,16 +79,20 @@ export function StampLibraryDialog({
     }
   }
 
+  /** 新进库的一枚：按名字排进列表（库里已经有同一条的不重复），并选中。 */
+  function addEntry(entry: StampEntry) {
+    setEntries((items) => {
+      const previous = items ?? [];
+      if (previous.some((item) => item.kind === entry.kind && item.id === entry.id))
+        return previous;
+      return [...previous, entry].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+    });
+    setSelectedId(entry.id);
+  }
+
   function importFile(file: File) {
     void perform(async () => {
-      const entry = await library.import(kind, file.name, await imageFileData(file));
-      setEntries((items) => {
-        const previous = items ?? [];
-        if (previous.some((item) => item.kind === entry.kind && item.id === entry.id))
-          return previous;
-        return [...previous, entry].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
-      });
-      setSelectedId(entry.id);
+      addEntry(await library.import(kind, file.name, await imageFileData(file)));
     });
   }
 
@@ -197,6 +216,15 @@ export function StampLibraryDialog({
             {t.stampLibrary.import}
           </button>
           <button
+            ref={extractButton}
+            type="button"
+            className="mg-stamp-library-extract"
+            disabled={pending}
+            onClick={() => setExtracting(true)}
+          >
+            {t.stampLibrary.extract}
+          </button>
+          <button
             type="button"
             disabled={pending || !selected}
             onClick={() => setConfirmRemoval(true)}
@@ -226,6 +254,15 @@ export function StampLibraryDialog({
           if (file) importFile(file);
         }}
       />
+      {extracting ? (
+        <StampExtractDialog
+          kind={kind}
+          library={library}
+          documentId={documentId}
+          onSaved={addEntry}
+          onClose={() => setExtracting(false)}
+        />
+      ) : null}
     </dialog>
   );
 }

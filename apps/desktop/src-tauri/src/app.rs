@@ -1262,6 +1262,7 @@ mod tests {
             "batch.check",
             "render.tiles",
             "render.cancel",
+            "render.region",
         ] {
             assert!(forwardable(allowed), "{allowed}");
         }

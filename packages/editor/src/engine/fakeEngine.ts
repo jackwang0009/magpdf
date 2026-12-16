@@ -4,6 +4,9 @@ import {
   FONT_DOCUMENT_MAX_PAGES,
   FORM_EXPLODE_MAX_OBJECTS,
   METHOD,
+  RENDER_REGION_DPI_MAX,
+  RENDER_REGION_DPI_MIN,
+  RENDER_REGION_MAX_PIXELS,
   SEAM_SEAL_MAX_PAGES,
 } from '@magpdf/protocol';
 import type {
@@ -56,6 +59,8 @@ import type {
   PageMoveParams,
   PageRotateParams,
   PageSetCropBoxParams,
+  RenderRegionParams,
+  RenderRegionResult,
   RenderThumbnailParams,
   RenderThumbnailResult,
   RpcError,
@@ -545,6 +550,8 @@ export class FakeEngine {
         };
         return result;
       }
+      case METHOD.RENDER_REGION:
+        return this.renderRegion(params as RenderRegionParams);
       case METHOD.OCR_PAGE_KINDS: {
         const { docId, pageIds } = params as OcrPageKindsParams;
         const result: OcrPageKindsResult = {
@@ -558,6 +565,44 @@ export class FakeEngine {
       default:
         throw { code: ERROR_CODE.E_PROTOCOL, message: `假引擎没有实现 ${method}` };
     }
+  }
+
+  /**
+   * `render.region`（《接口协议》6.3）：和真引擎一样，先查参数、裁到可见区域（这里就是 `cropBox`）、按显示方向算出
+   * 像素宽高，超过上限在“画”之前就拒绝；画出来是一张这么大的纯白 PNG。参数不对都报 `E_INVALID_ARGUMENT`，
+   * `message` 是给用户看的原因。只读：不动版本号。
+   */
+  private renderRegion(params: RenderRegionParams): RenderRegionResult {
+    const page = this.page(params.docId, params.pageId);
+    const { rect, dpi } = params;
+    if (!rect.every(Number.isFinite) || !Number.isFinite(dpi)) {
+      throw regionInvalid('区域和分辨率要是有限的数');
+    }
+    // 真引擎在解析参数时就拒绝带小数的 dpi（协议里是整数），说不出具体原因
+    if (!Number.isInteger(dpi)) throw regionInvalid('参数不合法');
+    if (rect[0] > rect[2] || rect[1] > rect[3]) throw regionInvalid('区域的左右或上下颠倒了');
+    if (dpi < RENDER_REGION_DPI_MIN || dpi > RENDER_REGION_DPI_MAX) {
+      throw regionInvalid(`分辨率要在 ${RENDER_REGION_DPI_MIN}–${RENDER_REGION_DPI_MAX} dpi 之间`);
+    }
+    const [left, bottom, right, top] = page.cropBox;
+    const clipped: UserBox = [
+      Math.max(rect[0], left),
+      Math.max(rect[1], bottom),
+      Math.min(rect[2], right),
+      Math.min(rect[3], top),
+    ];
+    const userWidth = clipped[2] - clipped[0];
+    const userHeight = clipped[3] - clipped[1];
+    if (!(userWidth >= 1 && userHeight >= 1)) {
+      throw regionInvalid('这一块在页面可见区域之外，或者宽、高不到 1 pt');
+    }
+    // 转了 90° 或 270° 的页：显示出来的宽是用户空间的高
+    const turned = Math.abs(page.rotate % 180) === 90;
+    const width = Math.max(1, Math.round(((turned ? userHeight : userWidth) * dpi) / 72));
+    const height = Math.max(1, Math.round(((turned ? userWidth : userHeight) * dpi) / 72));
+    if (width * height > RENDER_REGION_MAX_PIXELS)
+      throw regionInvalid('这一块太大了，请调低分辨率');
+    return { pageId: page.pageId, rect: clipped, width, height, png: fakeWhitePng(width, height) };
   }
 
   private snapshot(params: DocSnapshotParams): DocSnapshot {
@@ -1536,6 +1581,90 @@ function isAdded(object: FakeObject): boolean {
 
 function invalid(detail: string): RpcError {
   return { code: ERROR_CODE.E_INVALID_ARGUMENT, message: '参数不合法', data: { detail } };
+}
+
+/** `render.region` 的参数不合格：和真引擎一样 `message` 就是能给用户看的原因。 */
+function regionInvalid(message: string): RpcError {
+  return { code: ERROR_CODE.E_INVALID_ARGUMENT, message };
+}
+
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(bytes: Uint8Array): number {
+  let c = 0xffffffff;
+  for (const byte of bytes) c = CRC_TABLE[(c ^ byte) & 0xff]! ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function adler32(bytes: Uint8Array): number {
+  let a = 1;
+  let b = 0;
+  for (const byte of bytes) {
+    a = (a + byte) % 65521;
+    b = (b + a) % 65521;
+  }
+  return ((b << 16) | a) >>> 0;
+}
+
+function u32be(value: number): number[] {
+  return [(value >>> 24) & 0xff, (value >>> 16) & 0xff, (value >>> 8) & 0xff, value & 0xff];
+}
+
+/** 一个 PNG 数据块：长度、类型、数据、校验。 */
+function pngChunk(type: string, data: Uint8Array): Uint8Array {
+  const chunk = new Uint8Array(12 + data.length);
+  chunk.set(u32be(data.length), 0);
+  for (let i = 0; i < 4; i++) chunk[4 + i] = type.charCodeAt(i);
+  chunk.set(data, 8);
+  chunk.set(u32be(crc32(chunk.subarray(4, 8 + data.length))), 8 + data.length);
+  return chunk;
+}
+
+/**
+ * 宽 `width`、高 `height` 的纯白 PNG（Base64）：1 位灰度，压缩用不压缩的块。是真的、能解码的 PNG，
+ * 大小和请求的一样，不用在测试里存一大张图。
+ */
+function fakeWhitePng(width: number, height: number): string {
+  const rowBytes = 1 + Math.ceil(width / 8);
+  const raw = new Uint8Array(rowBytes * height).fill(0xff);
+  for (let y = 0; y < height; y++) raw[y * rowBytes] = 0; // 每行的滤波方式：无
+  const blocks = Math.ceil(raw.length / 0xffff);
+  const zlib = new Uint8Array(2 + raw.length + 5 * blocks + 4);
+  zlib.set([0x78, 0x01]);
+  let at = 2;
+  for (let b = 0; b < blocks; b++) {
+    const block = raw.subarray(b * 0xffff, (b + 1) * 0xffff);
+    const n = block.length;
+    zlib.set([b === blocks - 1 ? 1 : 0, n & 0xff, n >>> 8, ~n & 0xff, (~n >>> 8) & 0xff], at);
+    zlib.set(block, at + 5);
+    at += 5 + n;
+  }
+  zlib.set(u32be(adler32(raw)), at);
+  const parts = [
+    Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a),
+    pngChunk('IHDR', Uint8Array.from([...u32be(width), ...u32be(height), 1, 0, 0, 0, 0])),
+    pngChunk('IDAT', zlib),
+    pngChunk('IEND', new Uint8Array(0)),
+  ];
+  const png = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
+  let offset = 0;
+  for (const part of parts) {
+    png.set(part, offset);
+    offset += part.length;
+  }
+  let text = '';
+  for (let from = 0; from < png.length; from += 0x8000) {
+    text += String.fromCharCode(...png.subarray(from, from + 0x8000));
+  }
+  return btoa(text);
 }
 
 /** 内容组拆不了：和真引擎一样报 `E_FORM_NOT_EXPLODABLE`，`message` 是给用户看的原因。 */

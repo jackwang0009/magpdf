@@ -133,6 +133,8 @@ export type { PrinterPaper } from './generated/PrinterPaper';
 export type { PrinterPropertiesParams } from './generated/PrinterPropertiesParams';
 export type { PrinterStatus } from './generated/PrinterStatus';
 export type { RenderPriority } from './generated/RenderPriority';
+export type { RenderRegionParams } from './generated/RenderRegionParams';
+export type { RenderRegionResult } from './generated/RenderRegionResult';
 export type { RenderThumbnailParams } from './generated/RenderThumbnailParams';
 export type { RenderThumbnailResult } from './generated/RenderThumbnailResult';
 export type { RenderTilesParams } from './generated/RenderTilesParams';

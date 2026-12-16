@@ -16,6 +16,9 @@ export {
   METHOD,
   OBJ_LIST_MAX,
   PROTOCOL_VERSION,
+  RENDER_REGION_DPI_MAX,
+  RENDER_REGION_DPI_MIN,
+  RENDER_REGION_MAX_PIXELS,
   SEAM_SEAL_MAX_PAGES,
 } from './generated/constants';
 export type * from './messages';
