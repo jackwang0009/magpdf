@@ -1,9 +1,16 @@
 //! 拆开内容组（Form XObject，《接口协议》12.3 `edit.explodeForm`）。
 //!
-//! 原版 PDFium 改不了 Form 里面的对象：子对象在内存里能改能渲染，但 `FPDFPage_GenerateContent` 不重写
-//! Form 的内容流，保存重开后改动全丢，也没有往 Form 里插对象的接口。所以原型不做“进去改”，而是把内容组
-//! 拆开：Form 里的对象一个个摘出来，乘上 Form 对象的矩阵（剪切路径一起变换），插到页面上 Form 原来的层级
-//! 位置，Form 对象自己从页面上拿掉。之后它们就是普通的页面对象。
+//! PDFium 改不了 Form 里面的对象（原版和修补版一样：修补版的补丁没碰这一块）：子对象在内存里能改能渲染，
+//! 但 `FPDFPage_GenerateContent` 只在从 Form 里删过对象时才重写 Form 的内容流（`ProcessForm` 里的
+//! `HasDirtyStreams`），改子对象的位置、外观，保存重开后改动全丢，也没有往 Form 里插对象的接口。所以原型
+//! 不做“进去改”，而是把内容组拆开：Form 里的对象一个个摘出来，乘上 Form 对象的矩阵（剪切路径一起变换），
+//! 插到页面上 Form 原来的层级位置，Form 对象自己从页面上拿掉。之后它们就是普通的页面对象。
+//!
+//! 拆开之后页面要重新生成内容流，所以哪些内容组拆得开，要看内容流生成器写回去的东西对不对。原版 PDFium 的
+//! 生成器写不好灰度、CMYK、专色、渐变、图案、字距、叠印，含这些的内容组会被拒绝；现在默认链接的是修补版
+//! （`third_party/pdfium/README.md`），这些都能写对了，仍然拒绝的是：透明组、可选内容图层、外面套着的剪切这类
+//! 拆下来就丢的东西，和生成器自己写不出的 Type3 文字（见 [`Hints`]）。判断依据始终是校验的结果，不是这份清单：
+//! 换回原版 PDFium（`-Flavor stock`）时，写不好的会在校验里被拒绝，不会拆坏。
 //!
 //! 做法：
 //!
@@ -20,6 +27,13 @@
 //! - 正文做完之后再核对一遍：内容流里对象的先后、位置，再把正文这一页导出、存出来、重新读入、渲染，和拆之前
 //!   的画面比。正常不会不过（副本上已经做过同样的事）；万一不过就换回去，和没拆过一样，只是这一页的内容流
 //!   重新写过一遍。
+//! - **内存里的画面也要核对**：用户在编辑器里看到的是内存里解析出来的这一页，不是存出来重新读入的那一份，
+//!   两边可以不一样。例如内联图像的颜色空间是页面资源里的间接对象时，PDFium 解析时只留着名字（`/CS /CSidx`），
+//!   渲染时才按所在页面的资源去找；图像摘到页面上之后，页面的资源里没有这个名字，内存里的这一页就画错；
+//!   而生成内容流时生成器会在页面资源里另起一个名字写进去，存出来重开是对的。所以拆之前先把正文这一页（主解析，
+//!   不是副本）渲染一遍，渲染不出来就拒绝（文档没动）；拆完之后再渲染一遍，阈值同页面保真校验，比拆之前的。
+//!   不一样（或者渲染不出来）时，把页面关掉、按刚生成的内容流重新解析一份（[`Document::release_pages`]），
+//!   再渲染再比：重新解析之后对了就是上面这种情况，已经补救；还不对，就换回去、拒绝。
 //!
 //! 操作符级比对的口径同页面保真校验（[`magpdf_content::map::ops`]），但拆之前的那一边要自己算：解释器不进
 //! Form，Form 里的内容读出来的颜色空间、图形状态是从默认状态起算的，而真实情况里它们继承自页面上 `Do`
@@ -56,6 +70,17 @@ pub const FORM_EXPLODE_MAX_OBJECTS: usize = 5000;
 const LOSSY: &str = "拆开后外观会变，不能拆开这个内容组";
 /// 没法确认拆开后画面不变（副本建不出来、两边对不上……）。拿不准就拒绝。
 const UNSURE: &str = "没法确认拆开后外观不变，不能拆开这个内容组";
+
+/// 内存里的画面核对（[`Session::memory_still_looks_the_same`]）的哪一次渲染。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum When {
+    /// 拆之前。
+    Before,
+    /// 刚拆完。
+    After,
+    /// 关掉页面、按新的内容流重新解析之后。
+    Reparsed,
+}
 
 /// 读 Form 的内容流时前面加的颜色设置：CMYK 和 RGB。两遍读出来一样的是 Form 自己设的，不一样的是继承来的。
 const SEED_CMYK: &[u8] = b"0 0 0 0 k 0 0 0 0 K\n";
@@ -133,6 +158,14 @@ fn lossy(why: &str) -> EditError {
 }
 
 /// 拆开会丢的东西，能说出原因的记在这里，没过校验时拼进给用户看的话里。
+///
+/// 其中 `gradient`、`spot`、`gray`、`other_space`、`spacing`、`state`（渐变或图案、专色或 CMYK、灰度、别的颜色空间、
+/// 字距、叠印这类图形状态）是原版 PDFium 的内容流生成器写不好的东西（方案 2.1）。默认链接的修补版把它们都写对了
+/// （V03 修复项 a 到 e），含这些的内容组直接拆得开，用修补版时碰不上这几项，也就走不到“说原因”这一步。它们留着，
+/// 是因为换回原版 PDFium（取库脚本的 `-Flavor stock`）时校验照样会没过，仍然要告诉用户是什么原因，以后生成器在
+/// 别处写坏了，分类也是现成的。修补版上还会碰到的是 `group`、`layer`、`clip`、`soft_mask`（Form 外面套着的状态，
+/// 子对象摘出来就没有了）、`type3`（生成器写不出 Type3 文字）和 `order`。
+/// 说法和分类有测试直接对着（`tests/refusals.rs`），不依赖用哪个 PDFium。
 #[derive(Default)]
 struct Hints {
     group: bool,
@@ -145,6 +178,9 @@ struct Hints {
     other_space: bool,
     spacing: bool,
     state: bool,
+    /// Form 里有用 Type3 字体的文字：生成器写不出 Type3，整个丢掉；摘到没有 `/Font` 资源的页面上再生成内容流，
+    /// PDFium 还会崩溃（见 [`Session::screen_form`]）。
+    type3: bool,
     /// 对象一个不少，只是写回内容流之后上下的先后变了。
     order: bool,
 }
@@ -162,6 +198,7 @@ impl Hints {
             (self.spot, "用了专色或 CMYK 颜色"),
             (self.gray, "用了灰度颜色"),
             (self.other_space, "用了 RGB 以外的颜色空间"),
+            (self.type3, "文字用了 Type3 字体"),
             (self.spacing, "文字用了字距"),
             (self.state, "用了叠印、软蒙版之类的图形状态"),
         ] {
@@ -505,6 +542,20 @@ impl Session<'_> {
             "拆开内容组：试拆校验通过"
         );
 
+        // 拆之前正文这一页在内存里的画面：拆完之后内存里的这一页要和它一样（见本模块的说明）。拿不到就拒绝，
+        // 这时候文档还一点没动。
+        let started = Instant::now();
+        let in_memory_before = self
+            .picture_in_memory(page, When::Before)
+            .ok_or_else(|| unsure())?;
+        tracing::debug!(
+            page,
+            elapsed_ms = started.elapsed().as_millis(),
+            "拆开内容组：拆之前内存里的画面已渲染"
+        );
+        #[cfg(test)]
+        tests::MEMORY_MS.with(|ms| ms.set((started.elapsed().as_millis(), 0)));
+
         // 正文：从第二份解析里取子对象。
         let children = self.take_second_parse(page, z, &screened, &trial.shapes)?;
         let count = children.len();
@@ -528,10 +579,14 @@ impl Session<'_> {
         // 再把这一页导出、存出来、重新读入、渲染，和拆之前的画面比（和试拆时一样的办法，这回比的是正文）。
         // 没过就换回去，文档和没拆过一样（只是这一页的内容流重新写过一遍）。
         // 核对本身出了错（页面打不开）也算没过，一样换回去：这时候不能带着拆了一半的状态返回。
+        // 最后一项是内存里的画面和拆之前的比（用的是正文自己的两次渲染，不拿副本的画面比）。
         let matches = self
             .explode_matches(page, z, &screened.shape, &trial.shapes)
             .unwrap_or(false);
-        if !matches || !self.page_still_looks_the_same(page, &trial.picture) {
+        if !matches
+            || !self.page_still_looks_the_same(page, &trial.picture)
+            || !self.memory_still_looks_the_same(page, &in_memory_before)
+        {
             let mut scratch = ChangeLog::default();
             let _ = self.apply(&mut atom, false, &mut scratch);
             self.next_id = before_next_id;
@@ -570,12 +625,22 @@ impl Session<'_> {
         // Form 里的子对象自己带着可选内容标记（`/OC /名字 BDC`）的也不拆：标记里的名字指向 Form 自己的
         // `/Properties` 资源，摘出来之后页面的资源里没有这一项，存出来的标记是悬空的，图层的开关管不到这些对象
         // （默认隐藏的图层里的对象还会露出来）。
+        //
+        // Form 里有 Type3 文字的也在这里拒绝，不留给试拆。Type3 文字生成器写不出，试拆时本来就会因为对象少了
+        // 而被拒绝，但试拆得把子对象摘到副本的页面上、再生成内容流：页面的资源里没有 `/Font`（常见：字体只在
+        // Form 的资源里），又没有别的文字让生成器建出 `/Font` 的时候，`FPDFPage_GenerateContent` 里
+        // `RemoveOrRestoreUnusedResources` 会对着空的 `/Font` 字典调 `GetKeys()`，整个进程崩溃（访问冲突）。
+        // 这是 PDFium 上游的代码，补丁没有碰。只有 Type3 文字这样“被记成用了页面的字体、又没写出来”的才会碰上，
+        // 页面自己的 Type3 文字字体一定在页面的资源里，不会。
         let hints = Hints {
             clip: object.clip_path_count() > 0,
             layer: object.has_mark("OC") || object.form_objects().any(|child| child.has_mark("OC")),
+            type3: object
+                .form_objects()
+                .any(|child| child.font().is_some_and(|font| font.is_type3())),
             ..Hints::default()
         };
-        if hints.clip || hints.layer {
+        if hints.clip || hints.layer || hints.type3 {
             return Err(lossy(&hints.text()));
         }
         Ok(Screened {
@@ -722,6 +787,79 @@ impl Session<'_> {
         };
         let thresholds = Thresholds::default();
         compare(before, &picture, &thresholds).passes(&thresholds)
+    }
+
+    /// 正文这一页在内存里（主解析，用户在编辑器里看到的就是它）现在的渲染，参数同页面保真校验。页面打不开、
+    /// 渲染不出来是 `None`。`when` 只用来写日志、给测试的开关分辨是哪一次。
+    fn picture_in_memory(&self, page: usize, when: When) -> Option<Bitmap> {
+        #[cfg(test)]
+        if tests::memory_render_fails(when) {
+            return None;
+        }
+        let rendered = self
+            .doc
+            .keep_page(page)
+            .and_then(|kept| kept.render(fidelity_render(&kept)));
+        match rendered {
+            Ok(picture) => Some(picture),
+            Err(error) => {
+                tracing::debug!(page, ?when, ?error, "拆开内容组：内存里的这一页渲染不出来");
+                None
+            }
+        }
+    }
+
+    /// 内存里的这一页现在的画面和 `before`（拆之前内存里的画面）一样吗，阈值同页面保真校验。
+    fn memory_matches(&self, page: usize, before: &Bitmap, when: When) -> bool {
+        let Some(picture) = self.picture_in_memory(page, when) else {
+            return false;
+        };
+        #[cfg(test)]
+        if tests::memory_picture_differs(when) {
+            return false;
+        }
+        let thresholds = Thresholds::default();
+        compare(before, &picture, &thresholds).passes(&thresholds)
+    }
+
+    /// 拆完之后，正文这一页在内存里的画面和拆之前的（`before`）一样吗。
+    ///
+    /// 不一样时（或者渲染不出来）补救一次：把页面关掉，按刚生成的内容流重新解析一份，再比。内存里的这一页是
+    /// 拆之前解析出来的，摘到页面上的对象带着解析时的状态（内联图像只留着颜色空间的名字，之类），而生成内容流
+    /// 时生成器已经把它们按页面的资源写对了，所以重新解析一份就对。`Document::release_pages` 只有“留最近用
+    /// 过的几页”这一种用法，这里留 0 页，别的页也跟着关；关掉的页下次用到时重新加载，没有未生成内容流的
+    /// 改动，不丢东西（改完页面马上生成内容流，是所有修改命令都守的规矩）。
+    fn memory_still_looks_the_same(&mut self, page: usize, before: &Bitmap) -> bool {
+        let started = Instant::now();
+        let mut reparsed = false;
+        let mut same = self.memory_matches(page, before, When::After);
+        if !same {
+            #[cfg(test)]
+            let allowed = !tests::no_reparse();
+            #[cfg(not(test))]
+            let allowed = true;
+            if allowed {
+                #[cfg(test)]
+                tests::REPARSES.set(tests::REPARSES.get() + 1);
+                tracing::debug!(
+                    page,
+                    "拆开内容组：内存里的画面和拆之前不一样，关掉这一页按新的内容流重新解析再比"
+                );
+                self.doc.release_pages(0);
+                reparsed = true;
+                same = self.memory_matches(page, before, When::Reparsed);
+            }
+        }
+        tracing::debug!(
+            page,
+            elapsed_ms = started.elapsed().as_millis(),
+            reparsed,
+            same,
+            "拆开内容组：内存里的画面已核对"
+        );
+        #[cfg(test)]
+        tests::MEMORY_MS.with(|ms| ms.set((ms.get().0, started.elapsed().as_millis())));
+        same
     }
 
     /// 正文这一页的第二份解析里的第 `z` 个对象（Form）：核对它和主解析里的是同一个，取出子对象。

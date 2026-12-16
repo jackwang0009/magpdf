@@ -12,8 +12,9 @@
  *   C 拆完能改、撤销重做、历史面板：拖一个子对象、改填充色、删除，别的不动；一路撤销到头、重做到头；历史面板点早的一步再点回来
  *   D 保存重开：增量保存（Ctrl+S）、完整重写（doc.save 的 full）各一份；拆完存、拆完改了一个子对象再存，重开
  *   E 同一个 XObject 用了两次（同页两个 Do、第二页一个 Do）、嵌套的内容组
- *   F 拒绝：灰度、CMYK、渐变、外面套着剪切、文字字距、空的、组件、不是内容组的对象，状态栏、对象表、历史、画面、“已修改”都不动
- *   G 只能添加内容的页：语料里的 struct-form-xobject-reused.pdf、校验还没做完时点
+ *   F 拒绝：外面套着剪切、透明组、可选内容图层、空的、组件、不是内容组的对象，状态栏、对象表、历史、画面、“已修改”都不动；
+ *     灰度、CMYK、专色、渐变、文字字距、叠印（原版 PDFium 写不好、默认链接的修补版写得对）拆得开、画面不变
+ *   G 只能添加内容的页：两页共用一条内容流的文档、校验还没做完时点
  *   H 界面状态：没选、选了多个、选的不是内容组；锁定、隐藏；别的工具下双击；双击文字、组件、空白处；连点
  *   I 大的内容组：2000 个对象拆开用了多久、“正在拆开内容组…”、界面卡不卡、图层面板、撤销重做；5001 个被拒绝；
  *     引擎答完到界面换上新对象表之间再点一下按钮
@@ -307,7 +308,10 @@ class Pdf {
   }
 }
 
-/** 页面内容开头把填充色、描边色都明着设成 RGB：页面保真校验认为 `Do` 那一刻是默认灰度的页颜色空间“变了”，整页不让改。 */
+/**
+ * 页面内容开头把填充色、描边色都明着设成 RGB：原版 PDFium 会把默认灰度写成 RGB，页面保真校验认为颜色空间“变了”，整页不让改。
+ * 默认链接的修补版没有这个问题，明着设是让样本在两种 PDFium 上都能改。
+ */
 const RGB = '0 0 0 rg 0 0 0 RG';
 /** 三个纯色块：红、蓝、绿，在 BBox [0 0 120 70] 里。 */
 const BLOCKS = '1 0 0 rg 0 0 40 20 re f 0 0 1 rg 50 10 40 30 re f 0 0.6 0 rg 10 40 30 20 re f';
@@ -584,24 +588,26 @@ const GRADIENT =
   '/Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> /Extend [true true] >> >>';
 
 /**
- * 拆不开的十一种内容组，每种一页（300×200 pt，页面内容照例先把颜色设成 RGB 再 `Do`），再加最后一页放
- * “灰、内容组、黑”。`reason` 是引擎给的原因；`either` 的那种拆得开拆不开都算对（拆不开时原因要对）。
- * 样本的做法照 `form_explode/tests/refusals.rs` 的 `lossy_cases`。
+ * 十一种内容组，每种一页（300×200 pt，页面内容照例先把颜色设成 RGB 再 `Do`），再加最后一页放“灰、内容组、黑”。
+ * `reason` 是引擎拒绝时给的原因；`explodes` 的那几种拆得开、画面不变（原版 PDFium 写不好它们，会拒绝；默认链接的
+ * 修补版写得对）；`either` 的那种拆得开拆不开都算对（拆不开时原因要对）。
+ * 样本的做法照 `form_explode/tests/refusals.rs` 的 `lossy_cases`、`faithful_cases`。
  */
 const REFUSALS = [
   {
     name: '灰度颜色',
-    reason: '用了灰度颜色',
+    explodes: true,
     build: (pdf) => formPage(pdf, { form: '0.5 g 10 10 50 30 re f 1 0 0 rg 70 10 40 30 re f' }),
   },
   {
     name: 'CMYK 颜色',
-    reason: '用了专色或 CMYK 颜色',
+    explodes: true,
     build: (pdf) => formPage(pdf, { form: '0 1 1 0 k 0 0 100 60 re f' }),
   },
   {
     name: '渐变',
-    reason: '用了渐变或图案',
+    explodes: true,
+    allowEdge: true,
     build: (pdf) => formPage(pdf, { form: '0 0 100 60 re W n /Sh1 sh', formResources: GRADIENT }),
   },
   {
@@ -612,7 +618,7 @@ const REFUSALS = [
   },
   {
     name: '文字字距',
-    reason: '文字用了字距',
+    explodes: true,
     build: (pdf) =>
       formPage(pdf, {
         form: 'BT /F1 12 Tf 4 Tc 10 40 Td (Hello World) Tj ET',
@@ -639,7 +645,7 @@ const REFUSALS = [
   },
   {
     name: '叠印',
-    reason: '用了叠印、软蒙版之类的图形状态',
+    explodes: true,
     build: (pdf) =>
       formPage(pdf, {
         form: '/GS1 gs 1 0 0 rg 0 0 70 40 re f',
@@ -648,7 +654,7 @@ const REFUSALS = [
   },
   {
     name: '专色',
-    reason: '用了专色或 CMYK 颜色',
+    explodes: true,
     build: (pdf) =>
       formPage(pdf, {
         form: '/CS1 cs 1 scn 0 0 100 60 re f',
@@ -688,11 +694,32 @@ function refusalsPdf() {
   return pdf;
 }
 
-/** 只能添加内容的页：前 5 页正常，第 6 页画内容组之前没有把颜色设成 RGB（默认灰度），页面保真校验过不了。 */
+/** 加两页，共用同一条内容流：改了一页另一页跟着变，所以这样的页只能添加内容（和用哪种 PDFium 无关）。 */
+function twinPages(pdf, resources, content) {
+  const shared = pdf.stream('', content);
+  for (let i = 0; i < 2; i++) {
+    pdf.page(`/MediaBox [0 0 300 200] /Contents ${shared} 0 R /Resources << ${resources} >>`);
+  }
+}
+
+/** 只能添加内容的页：前 5 页正常，最后两页共用同一条内容流，页面保真校验过不了。 */
 function readonlyPdf() {
   const pdf = new Pdf();
   for (let i = 0; i < 5; i++) formPage(pdf, { content: LAYERED });
-  formPage(pdf, { content: 'q 1 0 0 1 20 10 cm /Fm1 Do Q' });
+  const form = makeForm(pdf);
+  twinPages(pdf, `/XObject << /Fm1 ${form} 0 R >>`, `${RGB} q 1 0 0 1 20 10 cm /Fm1 Do Q`);
+  return pdf;
+}
+
+/** 第一页就只能添加内容：同一个内容组用三个矩阵画了三次，两页共用一条内容流。 */
+function reusedPdf() {
+  const pdf = new Pdf();
+  const form = makeForm(pdf);
+  twinPages(
+    pdf,
+    `/XObject << /St ${form} 0 R >>`,
+    `${RGB} q 1 0 0 1 20 100 cm /St Do Q q 0.866 0.5 -0.5 0.866 170 60 cm /St Do Q q 0.6 0 0 0.6 20 20 cm /St Do Q`,
+  );
   return pdf;
 }
 
@@ -751,6 +778,7 @@ const FILES = {
   nested: writePdf('嵌套.pdf', nestedPdf()),
   refusals: writePdf('拒绝.pdf', refusalsPdf()),
   readonly: writePdf('只能添加内容.pdf', readonlyPdf()),
+  reused: writePdf('共用内容流.pdf', reusedPdf()),
   big: writePdf('大.pdf', bigPdf()),
   states: writePdf('界面状态.pdf', statesPdf()),
 };
@@ -1292,7 +1320,8 @@ function samePicture(stats) {
 
 /**
  * 差别只是一条宽（或高）不超过 1 像素的边：嵌套的内容组少了一层，里层剪切边界的坐标换了一次矩阵乘法，正好落在像素
- * 边界上时取整差一列。只给 E2 拆外层用。
+ * 边界上时取整差一列。渐变（`sh`）也一样：它填满剪切区域，边上没有抗锯齿，剪切换了坐标就可能差一列。
+ * 只给 E2 拆外层、F 里的渐变用。
  */
 function oneEdgeOnly(stats) {
   if (stats.sizeMismatch || !stats.box) return false;
@@ -2717,7 +2746,12 @@ async function explodeRefused(ctx, index, how, label, o = {}) {
     );
     const picture = await snap(page, doc, index);
     const canvasDiff = await diffPictures(page, before.png, picture.png);
-    expectThat(label, samePicture(canvasDiff), '拆开了的话画面和拆之前一样', statsLine(canvasDiff));
+    expectThat(
+      label,
+      samePicture(canvasDiff) || (o.allowEdge === true && oneEdgeOnly(canvasDiff)),
+      '拆开了的话画面和拆之前一样',
+      statsLine(canvasDiff),
+    );
     return { exploded: true };
   }
   const log = (await statuses()).slice(said).map((e) => ({ text: e.text, tone: e.tone }));
@@ -2813,7 +2847,7 @@ async function explodeRefused(ctx, index, how, label, o = {}) {
   return { exploded: false, result, dom };
 }
 
-/** 拒绝：每种拆不开的内容组一页；组件、不是内容组的对象走引擎。 */
+/** 拒绝（和原版 PDFium 会拒绝、现在拆得开的）：每种内容组一页；组件、不是内容组的对象走引擎。 */
 async function sessionF() {
   const run = await start([FILES.refusals]);
   const { page } = run;
@@ -2829,13 +2863,17 @@ async function sessionF() {
         const list = await listAll(page, doc.docId, doc.pageIds[k]);
         const form = list.find((object) => object.kind === 'form');
         const how = refusal.noCanvas ? 'layerMenu' : hows[k % hows.length];
-        await explodeRefused(ctx, k, how, label, {
+        const outcome = await explodeRefused(ctx, k, how, label, {
           message:
             refusal.message ?? (refusal.reason ? `${TEXT.lossy}（${refusal.reason}）` : undefined),
-          reason: refusal.reason,
-          either: refusal.either ?? false,
+          reason: refusal.reason ?? '',
+          either: refusal.either ?? refusal.explodes ?? false,
+          allowEdge: refusal.allowEdge ?? false,
           at: refusal.noCanvas || !form ? null : centreOf(form),
         });
+        if (refusal.explodes) {
+          expectThat(label, outcome.exploded, '拆得开（修补版写得对）', outcome.result);
+        }
       });
     }
 
@@ -2981,15 +3019,13 @@ function pageSize(page, index) {
  * 校验还没做完（界面还不知道）时去拆，引擎自己拦下，界面说同一句话，并马上请引擎校验、标出这一页。
  */
 async function sessionG() {
-  const corpus = join(work, 'struct-form-xobject-reused.pdf');
-  copyFileSync(join(repo, 'tests/corpus/synthetic/struct-form-xobject-reused.pdf'), corpus);
-  const run = await start([corpus]);
+  const run = await start([FILES.reused]);
   try {
     const { page } = run;
     const statuses = await watchStatusTones(page);
     await logRequests(page);
     const doc = await engineDoc(page);
-    await step('G1 语料里的共用内容组：只能添加内容的页', page, async () => {
+    await step('G1 两页共用内容流、内容组画了三次：只能添加内容的页', page, async () => {
       const frozen = await waitFor(
         '界面标出这一页只能添加内容',
         () => uiOverlayOnly(page, 0),

@@ -24,7 +24,7 @@ fn corpus_files() -> Vec<PathBuf> {
 
 /// 包出来的文档第 0 页上那个 Form 里的各个对象，在“页面上 `Do` 那一刻填充色、描边色都是 RGB”这个前提下画它们用的颜色空间
 /// （独立于引擎里的分析：只读 Form 的内容流，前面加一段 RGB 颜色设置）。读不下去时是 `None`。
-fn form_spaces(wrapped: &[u8]) -> Option<Vec<(Option<String>, Option<String>)>> {
+pub(super) fn form_spaces(wrapped: &[u8]) -> Option<Vec<(Option<String>, Option<String>)>> {
     let pdf = PdfDocument::load(wrapped.to_vec()).ok()?;
     let info = walk_pages(&pdf).into_iter().next().flatten()?;
     let holder = pdf
@@ -67,6 +67,8 @@ struct Tally {
     page_refused: Vec<(String, &'static str)>,
     skipped: Vec<(String, String)>,
     colors_checked: usize,
+    /// 拆开之后内存里的这一页画得不对、关掉页面重新解析才对的（内存画面核对的补救，见 `form_explode` 模块说明）。
+    reparsed: Vec<String>,
     /// 拆了但走样的，或者拒绝之后文档变了的：一份也不许有。
     broken: Vec<String>,
 }
@@ -77,7 +79,8 @@ fn every_corpus_page_is_exploded_faithfully_or_refused_cleanly() {
     let lib = Library::init().expect("PDFium");
     let mut tally = Tally::default();
     let files = corpus_files();
-    assert!(files.len() > 40, "语料目录里只有 {} 份", files.len());
+    let file_count = files.len();
+    assert!(file_count > 40, "语料目录里只有 {file_count} 份");
 
     for path in files {
         let name = path.file_stem().unwrap().to_string_lossy().into_owned();
@@ -108,8 +111,12 @@ fn every_corpus_page_is_exploded_faithfully_or_refused_cleanly() {
         let checked = catch_unwind(AssertUnwindSafe(|| {
             let before = render(&mut session, 0);
             let snapshot = Snapshot::take(&mut session, 0);
+            let reparses = REPARSES.get();
             match session.explode_form(found[0]) {
                 Ok((ids, _)) => {
+                    if REPARSES.get() > reparses {
+                        tally.reparsed.push(name.clone());
+                    }
                     assert_same_picture(
                         &before,
                         &render(&mut session, 0),
@@ -195,6 +202,33 @@ fn every_corpus_page_is_exploded_faithfully_or_refused_cleanly() {
     for (name, why) in &tally.skipped {
         eprintln!("  跳过 {name}：{why}");
     }
+    eprintln!(
+        "  拆开之后内存里的画面不对、关掉页面重新解析才对的 {} 份：{}",
+        tally.reparsed.len(),
+        tally.reparsed.join("、")
+    );
     assert!(tally.broken.is_empty(), "{}", tally.broken.join("\n"));
     assert!(!tally.exploded.is_empty(), "语料里至少要有拆得开的");
+    // 每一份都有交代：拆开、拒绝、页面不能改、没法包成 Form，四样加起来就是语料的份数。
+    assert_eq!(
+        tally.exploded.len() + tally.refused.len() + tally.page_refused.len() + tally.skipped.len(),
+        file_count,
+        "有的语料既没拆开、也没被拒绝"
+    );
+    // 拆得开的页数不能少于这个数。默认链接的修补版把灰度、CMYK、专色、渐变、图案、字距、叠印、内联图像都写对了，
+    // 语料里只有这几份被拒绝：Type3 文字（生成器写不出）、可选内容图层（图层的开关管不到摘出来的对象）、
+    // 网格渐变、空页。原版 PDFium 上这个数小得多（写不好的都被拒绝），换回原版时这条会失败，是预期的。
+    assert!(
+        tally.exploded.len() >= MIN_EXPLODED,
+        "语料里拆得开的只有 {} 份，应该不少于 {MIN_EXPLODED} 份：拒绝的是 {:?}",
+        tally.exploded.len(),
+        tally
+            .refused
+            .iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>()
+    );
 }
+
+/// 修补版上语料里拆得开的页数的下限（见 [`every_corpus_page_is_exploded_faithfully_or_refused_cleanly`]）。
+const MIN_EXPLODED: usize = 56;

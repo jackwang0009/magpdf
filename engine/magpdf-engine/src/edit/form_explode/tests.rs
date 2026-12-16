@@ -4,8 +4,13 @@
 //! 拆出来的对象能照常被别的命令处理；拒绝的样本要查文档什么都没变（版本号、历史记录、对象、画面、编号、
 //! 保存出来的文件）。
 //!
-//! 页面上 `Do` 之前要把填充色和描边色都明着设成 RGB：页面保真校验（`check_fidelity`）认为 PDFium 重新生成内容流
-//! 时会在每个 Form 前面写上 RGB 的 `rg`/`RG`，`Do` 那一刻是默认灰度的页，颜色空间“变了”，整页不让改。
+//! 这些测试按默认链接的修补版 PDFium 写（`third_party/pdfium/README.md`）。换回原版 PDFium（取库脚本的
+//! `-Flavor stock`）时，写“拆得开”的那几条（灰度、CMYK、渐变、字距……）会失败：原版的生成器写不好它们，拆开
+//! 要被拒绝，这是预期的。
+//!
+//! 样本里页面上 `Do` 之前把填充色和描边色都明着设成 RGB：修补版没有这个必要（默认灰度的页也能改，见 `refusals`
+//! 里专门的一条）；原版的生成器会在每个 Form 前面写上 RGB 的 `rg`/`RG`，`Do` 那一刻是默认灰度的页，颜色空间
+//! “变了”，整页不让改。明着设成 RGB，是让别的测试不受这一点影响。
 
 mod corpus;
 mod edits;
@@ -20,14 +25,69 @@ use magpdf_content::pdf::object::PdfObject;
 use magpdf_content::pdf::pages::walk_pages;
 use pdfium_sys::{Bitmap, Document, Library, ObjectKind, RenderOptions, SaveFlags};
 
-use super::{FORM_EXPLODE_MAX_OBJECTS, LOSSY};
+use super::{FORM_EXPLODE_MAX_OBJECTS, LOSSY, When};
 use crate::compare::{Thresholds, compare};
 use crate::edit::{EditError, History, ObjectId, ObjectSummary, Session};
+
+/// 内存画面核对（`Session::memory_still_looks_the_same`）的测试开关：让它在各种状况下走一遍。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MemoryCheck {
+    /// 照常。
+    Normal,
+    /// 拆之前，内存里的这一页渲染不出来。
+    BeforeFails,
+    /// 拆之后，内存里的这一页渲染不出来，关掉页面重新解析之后也一样。
+    AfterFails,
+    /// 拆之后，内存里的画面和拆之前不一样，关掉页面重新解析之后也一样。
+    AfterDiffers,
+    /// 不关页面重新解析：内存里的画面真的画错时，看核对能不能拦下来（没有补救就只能拒绝）。
+    NoReparse,
+}
 
 thread_local! {
     /// 让正文做完之后的最后一道核对（`Session::page_still_looks_the_same`）说“不一样”：正常不会不过，
     /// 要靠它测没过的时候有没有换回去。每个测试一个线程，开关互不影响。
     pub(super) static FAIL_FINAL_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static MEMORY_CHECK: std::cell::Cell<MemoryCheck> =
+        const { std::cell::Cell::new(MemoryCheck::Normal) };
+    /// 内存画面核对不过、关掉页面重新解析的次数（这个线程里累计）。
+    pub(super) static REPARSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// 最近一次拆开里内存画面核对花的时间，毫秒：（拆之前把内存里的这一页渲染一遍，拆之后核对一遍），规模测试
+    /// 拿它报“多出来的两次渲染”要多久。
+    pub(super) static MEMORY_MS: std::cell::Cell<(u128, u128)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+/// 这一次内存渲染要不要说“渲染不出来”（见 [`MemoryCheck`]）。
+pub(super) fn memory_render_fails(when: When) -> bool {
+    match MEMORY_CHECK.get() {
+        MemoryCheck::BeforeFails => when == When::Before,
+        MemoryCheck::AfterFails => when != When::Before,
+        _ => false,
+    }
+}
+
+/// 这一次内存渲染出来的画面要不要说“和拆之前不一样”。
+pub(super) fn memory_picture_differs(when: When) -> bool {
+    MEMORY_CHECK.get() == MemoryCheck::AfterDiffers && when != When::Before
+}
+
+/// 不一样时不关页面重新解析。
+pub(super) fn no_reparse() -> bool {
+    MEMORY_CHECK.get() == MemoryCheck::NoReparse
+}
+
+/// 开着某个内存画面核对的开关跑 `f`，跑完（包括 `f` 里 panic）关回去。
+fn with_memory_check<T>(check: MemoryCheck, f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            MEMORY_CHECK.set(MemoryCheck::Normal);
+        }
+    }
+    let _reset = Reset;
+    MEMORY_CHECK.set(check);
+    f()
 }
 
 // ---------------------------------------------------------------------------------------------

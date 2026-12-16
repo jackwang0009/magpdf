@@ -377,11 +377,11 @@ async function makeJpeg(page) {
 // ---------- 造 PDF ----------
 
 /**
- * 一页：宽高（pt）、`/Rotate`、MediaBox 的原点、CropBox 向里缩多少、是不是用灰度画（`g` 运算符：原版 PDFium 重写之后
- * 颜色会变，保真校验过不了，这样的页只能叠加内容）。两边留出 70 pt 的空白，骑缝章盖在那里。
+ * 一页：宽高（pt）、`/Rotate`、MediaBox 的原点、CropBox 向里缩多少、和第几页（从 0 数）共用内容流。两边留出 70 pt
+ * 的空白，骑缝章盖在那里。
  */
 function pageSpec(width, height, options = {}) {
-  return { width, height, rotate: 0, origin: [0, 0], inset: null, gray: false, ...options };
+  return { width, height, rotate: 0, origin: [0, 0], inset: null, ...options };
 }
 
 function visibleBox(spec) {
@@ -398,10 +398,10 @@ function pageContent(spec, n, total) {
   const [x0, y0, x1, y1] = [l + 70, b + 60, r - 70, t - 60];
   const cx = (x0 + x1) / 2;
   const cy = (y0 + y1) / 2;
-  const fill = spec.gray ? '0.93 g' : '0.93 0.95 1 rg';
-  const stroke = spec.gray ? '0.5 G' : '0.55 0.6 0.7 RG';
-  const ink = spec.gray ? '0.3 g' : '0.25 0.3 0.4 rg';
-  const caption = `${n}/${total} ${spec.width}x${spec.height} R${spec.rotate}${spec.gray ? ' gray' : ''}`;
+  const fill = '0.93 0.95 1 rg';
+  const stroke = '0.55 0.6 0.7 RG';
+  const ink = '0.25 0.3 0.4 rg';
+  const caption = `${n}/${total} ${spec.width}x${spec.height} R${spec.rotate}`;
   return [
     fill,
     `${x0} ${y0} ${x1 - x0} ${y1 - y0} re f`,
@@ -430,7 +430,7 @@ function writePdf(name, specs) {
         `/MediaBox [${ox} ${oy} ${ox + spec.width} ${oy + spec.height}]`,
         crop ? `/CropBox [${crop.join(' ')}]` : '',
         spec.rotate ? `/Rotate ${spec.rotate}` : '',
-        `/Contents ${5 + 2 * i} 0 R`,
+        `/Contents ${5 + 2 * (spec.sameContentAs ?? i)} 0 R`,
         '/Resources << /Font << /F1 3 0 R >> >>',
       ]
         .filter(Boolean)
@@ -484,11 +484,11 @@ const FILES = {
     pageSpec(300, 300),
     pageSpec(612, 792),
   ]),
-  /** 四页：1、3 页是灰度画的（只能叠加内容），2、4 页能改 */
+  /** 四页：1、3 页共用一条内容流（改一页另一页跟着变，所以只能添加内容），2、4 页能改 */
   overlay: writePdf('只能添加内容.pdf', [
-    pageSpec(420, 595, { gray: true }),
     pageSpec(420, 595),
-    pageSpec(420, 595, { gray: true }),
+    pageSpec(420, 595),
+    pageSpec(420, 595, { sameContentAs: 0 }),
     pageSpec(420, 595),
   ]),
   /** 两页：第 1 页右边一条 120 pt 宽的中灰色块，第 2 页是白的 */

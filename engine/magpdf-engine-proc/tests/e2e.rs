@@ -537,8 +537,9 @@ fn by_id(objects: &[Value], id: u64) -> &Value {
 
 /// 列对象、点选、变换、删除、改填充色、撤销和重做，都经管道走一遍（《接口协议》6.4、6.5、6.8）。
 ///
-/// 样本用全是 RGB 色块的那一份：它的页面用原版 PDFium 重写之后对象、画面、颜色空间都不变，所以允许修改。
-/// 布局一样的灰度那一份，原版 PDFium 会把灰度写成 RGB，只能叠加内容；提单样本里有 CMYK 色块，同样不让改，见下一个用例。
+/// 样本用全是 RGB 色块的那一份：它的页面用哪种 PDFium 重写之后对象、画面、颜色空间都不变，所以都允许修改。
+/// 布局一样的灰度那一份、有 CMYK 色块的提单样本，默认链接的修补版写得对，也能改；原版 PDFium 会写成 RGB，只能叠加内容，
+/// 见下一个用例。
 #[tokio::test]
 async fn edit_commands_change_the_document_and_can_be_undone() {
     let mut engine = Engine::start(None).await;
@@ -728,9 +729,9 @@ async fn edit_commands_change_the_document_and_can_be_undone() {
 }
 
 /// 生成器写不出来的页，修改命令要被拒绝（方案 2.3）：一改，整页的内容流都要重写，没碰过的对象跟着坏。
-/// 两份样本坏的方式不同：带渐变的页重写后渐变对象没了（方案 2.1）；提单样本里有 CMYK 色块和专色印章，
+/// 两份样本在原版 PDFium 上坏的方式不同：带渐变的页重写后渐变对象没了（方案 2.1）；提单样本里有 CMYK 色块和专色印章，
 /// 重写后对象都在，但变成了黑色和灰色，要比画面才看得出来。
-/// 生成器以后修好了，这些页就应该能正常编辑，两种结果这里都接受。
+/// 默认链接的修补版写得对，这些页能正常编辑；换回原版时被拒绝。两种结果这里都接受，不许的是改了一半。
 #[tokio::test]
 async fn pages_the_generator_cannot_rewrite_refuse_edits() {
     for sample in ["shading-axial.pdf", "freight-bl-composite.pdf"] {
@@ -773,7 +774,7 @@ async fn edits_are_refused_or_applied_but_never_half_done(sample: &str) {
 }
 
 /// 组件原型（《接口协议》6.3 的 `comp.place`、`comp.update`）：置入、列出参数、改参数、移动、撤销。
-/// 用提单样本：原版 PDFium 上这一页只能叠加内容，组件是新加的对象，照样能放、能改、能移动。
+/// 用提单样本：组件是新加的对象，这一页能不能改原有内容（原版 PDFium 上不能，默认链接的修补版上能）都照样能放、能改、能移动。
 /// 一张纯色 PNG 的 Base64（`comp.placeImage` 的 `data`）。
 fn png_base64(width: u32, height: u32, rgba: [u8; 4]) -> String {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -1387,7 +1388,7 @@ fn the_seam_page_limit_is_the_same_in_the_engine_and_the_protocol() {
 
 /// 内容组测试页（200×200 pt）的内容：灰块在内容组下面，黑块压在内容组上面，内容组画在 (20, 20)。
 /// 开头把填充色、描边色都明着设成 RGB：原版 PDFium 重写内容流时会把没设过的默认灰色写成 RGB，
-/// 这一页就会因为“颜色空间变了”不让改。
+/// 这一页就会因为“颜色空间变了”不让改。默认链接的修补版没有这个问题，明着设是让两种 PDFium 上都能改。
 const FORM_PAGE: &str = "0 0 0 rg 0 0 0 RG 0.5 0.5 0.5 rg 15 15 60 40 re f \
                          q 1 0 0 1 20 20 cm /Fm1 Do Q 0 0 0 rg 40 30 30 30 re f";
 
@@ -1397,12 +1398,35 @@ const FORM_BLOCKS: &str =
 
 /// 一页（200×200 pt）、一个内容组（`/Fm1`，BBox `[0 0 100 100]`）的 PDF，写到 `dir` 下，返回路径。
 fn write_form_pdf(dir: &std::path::Path, name: &str, page: &str, form: &str) -> String {
-    let objects = [
+    write_form_pages(dir, name, page, form, 1)
+}
+
+/// 同上，但有两页，共用同一条内容流（4 号对象）：改一页另一页跟着变，所以原有内容不让改，和用哪种 PDFium 无关。
+fn write_shared_content_pdf(dir: &std::path::Path, name: &str, page: &str, form: &str) -> String {
+    write_form_pages(dir, name, page, form, 2)
+}
+
+/// `pages` 页，每页的 `/Contents` 都指到同一条内容流。
+fn write_form_pages(
+    dir: &std::path::Path,
+    name: &str,
+    page: &str,
+    form: &str,
+    pages: usize,
+) -> String {
+    let page_dict = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R \
+                     /Resources << /XObject << /Fm1 5 0 R >> >> >>";
+    // 第一页是 3 号对象，后面的页从 6 号起
+    let kids: Vec<String> = (0..pages)
+        .map(|i| format!("{} 0 R", if i == 0 { 3 } else { 5 + i }))
+        .collect();
+    let mut objects = vec![
         "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
-        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R \
-         /Resources << /XObject << /Fm1 5 0 R >> >> >>"
-            .to_owned(),
+        format!(
+            "<< /Type /Pages /Kids [{}] /Count {pages} >>",
+            kids.join(" ")
+        ),
+        page_dict.to_owned(),
         format!("<< /Length {} >>\nstream\n{page}\nendstream", page.len()),
         format!(
             "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << >> /Length {} >>\n\
@@ -1410,6 +1434,7 @@ fn write_form_pdf(dir: &std::path::Path, name: &str, page: &str, form: &str) -> 
             form.len()
         ),
     ];
+    objects.extend((1..pages).map(|_| page_dict.to_owned()));
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut offsets = Vec::new();
     for (index, body) in objects.iter().enumerate() {
@@ -1683,7 +1708,7 @@ async fn a_form_is_exploded_over_the_pipe_and_undone_redone_and_saved() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 拆不开的内容组：拆开会让画面走样的（里面用了灰度）、空的、太大的、组件，还有对象不是内容组、不存在、版本过期、
+/// 拆不开的内容组：拆开会让画面走样的（外面套着剪切）、空的、太大的、组件，还有对象不是内容组、不存在、版本过期、
 /// 页面本来就不让改：各报各的错，文档都没变，也不推送 `doc.changed`。
 #[tokio::test]
 async fn a_form_that_cannot_be_exploded_is_refused_and_the_document_does_not_change() {
@@ -1702,8 +1727,10 @@ async fn a_form_that_cannot_be_exploded_is_refused_and_the_document_does_not_cha
     let refused_message =
         |error: &Value| -> String { error["message"].as_str().unwrap().to_owned() };
 
-    // 里面用了灰度：拆开要把灰度写成 RGB，画面里的颜色就不是原来的了
-    let file = write_form_pdf(&dir, "灰度.pdf", FORM_PAGE, "0.5 g 0 0 40 40 re f");
+    // 外面套着剪切，而且真的裁掉了一块：剪切是内容组对象自己的，拆下来就没了，露出原来看不见的部分
+    let clipped_page = "0 0 0 rg 0 0 0 RG 0.5 0.5 0.5 rg 15 15 60 40 re f \
+                        q 10 5 80 80 re W n 1 0 0 1 20 20 cm /Fm1 Do Q 0 0 0 rg 40 30 30 30 re f";
+    let file = write_form_pdf(&dir, "套着剪切.pdf", clipped_page, FORM_BLOCKS);
     let doc_id = open_path(&mut engine, &file).await;
     let objects = engine.objects(doc_id).await;
     let error = explode_refused(&mut engine, doc_id, 0, form_id(&objects)).await;
@@ -1714,7 +1741,7 @@ async fn a_form_that_cannot_be_exploded_is_refused_and_the_document_does_not_cha
     );
     let message = refused_message(&error);
     assert!(
-        message.starts_with("拆开后外观会变，不能拆开这个内容组") && message.contains("灰度"),
+        message.starts_with("拆开后外观会变，不能拆开这个内容组") && message.contains("剪切"),
         "{error}"
     );
 
@@ -1801,8 +1828,9 @@ async fn a_form_that_cannot_be_exploded_is_refused_and_the_document_does_not_cha
     assert_eq!(exploded["version"], 2);
     assert_eq!(exploded["ids"].as_array().map(Vec::len), Some(3));
 
-    // 页面本来就不让改：内容组画在没设过颜色的默认状态下，原版 PDFium 重写内容流会把灰色写成 RGB。和别的修改命令一个说法
-    let doc_id = engine.open("struct-form-xobject-reused.pdf").await;
+    // 页面本来就不让改：两页共用一条内容流，改一页另一页跟着变。和别的修改命令一个说法
+    let file = write_shared_content_pdf(&dir, "共用内容流.pdf", FORM_PAGE, FORM_BLOCKS);
+    let doc_id = open_path(&mut engine, &file).await;
     let objects = engine.objects(doc_id).await;
     let error = explode_refused(&mut engine, doc_id, 0, form_id(&objects)).await;
     assert_eq!(error["code"], ErrorCode::PageOverlayOnly.code(), "{error}");
@@ -3121,8 +3149,8 @@ async fn fidelity_is_checked_ahead_of_time_and_on_request() {
         json!({ "docId": fresh, "pageId": 0, "status": "ok" })
     );
 
-    // 生成器写不出渐变（方案 2.1）：带渐变的页只能叠加内容，结论里带着原因，快照里也有。
-    // 生成器以后修好了这一页就能改，所以两种结论都接受，但事件和快照要一致。
+    // 原版 PDFium 的生成器写不出渐变（方案 2.1）：带渐变的页只能叠加内容，结论里带着原因，快照里也有。
+    // 默认链接的修补版写得出，这一页能改。两种结论都接受，但事件和快照要一致。
     let shading = engine.open("shading-axial.pdf").await;
     engine
         .call(

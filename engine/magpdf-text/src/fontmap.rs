@@ -16,7 +16,7 @@
 //! ```
 //!
 //! 本模块只定义数据与算法（可单元测试），FFI 调用在 `edit::tier1` 里。
-//! 现有原版 PDFium 没有这三个接口，`FontMap::Unavailable` 表示拿不到映射，
+//! 现在链接的 PDFium（原版和修补版都一样）没有这三个接口，`FontMap::Unavailable` 表示拿不到映射，
 //! 第 1 级回退在 P0 只能对"有子集字符表可用"的情况生效，报告里说明。
 
 use std::collections::BTreeMap;
@@ -58,7 +58,7 @@ pub enum FontMap {
         /// 字符码 → GID。
         to_gid: BTreeMap<u32, u32>,
     },
-    /// PDFium 没有提供反查接口（原版 PDFium，缺少 `FPDFFont_GetCharcodeFromUnicode` 等）。
+    /// PDFium 没有提供反查接口（原版和修补版都缺少 `FPDFFont_GetCharcodeFromUnicode` 等）。
     Unavailable { reason: String },
 }
 
@@ -205,7 +205,7 @@ mod tests {
     #[test]
     fn unavailable_map_never_matches() {
         let map = FontMap::Unavailable {
-            reason: "原版 PDFium".into(),
+            reason: "PDFium 没有反查接口".into(),
         };
         assert!(tier1_charcodes(&map, "A").is_err());
     }

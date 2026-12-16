@@ -15,6 +15,9 @@ coverage/
 
 # PDFium 预编译库：由 scripts/fetch-pdfium-prebuilt.ps1 拉取，不入库
 /third_party/pdfium-prebuilt/
+# 同一个脚本 -Flavor stock 装的原版（往返对比的实验用），以及脚本装到一半留下的临时目录（*.partial）
+/third_party/pdfium-prebuilt-stock/
+/third_party/pdfium-prebuilt*.partial/
 # 在子模块 third_party/pdfium/src 上同步时，gclient 写在它父目录里的东西（third_party/pdfium/README.md 第 1 节）
 /third_party/pdfium/.gclient*
 /third_party/pdfium/.gcs_entries

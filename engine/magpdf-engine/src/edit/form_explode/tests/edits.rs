@@ -356,6 +356,222 @@ fn a_failed_final_check_puts_everything_back() {
     });
 }
 
+/// 内存里的画面核对没过、拆不成：开着 `check` 拆，被拒绝，换回去之后文档和没拆过一样（和最后一道核对没过一样：
+/// 只有这一页的内容流重新写过）。内存里的画面、保存重开之后的画面都和拆之前的一样；`reparses` 是这一次拆关掉页面
+/// 重新解析了几次。之后（开关关掉）照常能拆，新编号接着原来的往下排，这一次关掉页面重新解析了 `reexplode_reparses` 次。
+#[track_caller]
+fn assert_refused_and_put_back(
+    pdf: Vec<u8>,
+    check: MemoryCheck,
+    reparses: u32,
+    reexplode_reparses: u32,
+    what: &str,
+) {
+    with_pdf(pdf, |lib, session, _| {
+        let form = forms(session, 0)[0];
+        let objects = session.objects(0).unwrap();
+        let picture = render(session, 0);
+        assert!(ink(&picture) > 0, "{what}：拆之前页面上就没有东西");
+        let (version, history, next_id) = (session.version(), session.history(), session.next_id);
+
+        let count = REPARSES.get();
+        let error = with_memory_check(check, || session.explode_form(form)).unwrap_err();
+        assert!(
+            matches!(&error, EditError::FormNotExplodable(message) if message.starts_with("没法确认")),
+            "{what}：{error:?}"
+        );
+        assert_eq!(REPARSES.get() - count, reparses, "{what}：重新解析的次数");
+        assert_eq!(session.version(), version, "{what}：版本号");
+        assert_eq!(session.history(), history, "{what}：历史记录");
+        assert_eq!(session.next_id, next_id, "{what}：编号");
+        assert_eq!(session.objects(0).unwrap(), objects, "{what}：对象");
+        assert_same_picture(
+            &picture,
+            &render(session, 0),
+            &format!("{what}：换回去之后"),
+        );
+        check_saved(
+            lib,
+            session,
+            0,
+            &picture,
+            &format!("{what}：换回去之后保存重开"),
+        );
+
+        let count = REPARSES.get();
+        let ids = explode_and_check(lib, session, 0, &format!("{what}：换回去之后再拆"));
+        assert_eq!(ids.first(), Some(&ObjectId(next_id + 1)), "{what}");
+        assert_eq!(
+            REPARSES.get() - count,
+            reexplode_reparses,
+            "{what}：再拆时重新解析的次数"
+        );
+    });
+}
+
+/// 拆之前，内存里的这一页渲染不出来：拒绝，而且文档一点没动（连保存出来的文件都逐字节一样），也没有关页面
+/// 重新解析。
+#[test]
+fn a_page_that_cannot_be_drawn_before_the_explode_is_refused_untouched() {
+    with_pdf(layered().pdf(), |_, session, _| {
+        let form = forms(session, 0)[0];
+        let snapshot = Snapshot::take(session, 0);
+        let count = REPARSES.get();
+        let error =
+            with_memory_check(MemoryCheck::BeforeFails, || session.explode_form(form)).unwrap_err();
+        assert!(
+            matches!(&error, EditError::FormNotExplodable(message) if message.starts_with("没法确认")),
+            "{error:?}"
+        );
+        assert_eq!(REPARSES.get(), count);
+        snapshot.assert_unchanged(session, 0, "拆之前画不出来被拒绝之后");
+    });
+}
+
+/// 拆完之后，内存里的这一页渲染不出来，关掉页面重新解析之后还是渲染不出来：换回去。
+#[test]
+fn a_page_that_cannot_be_drawn_after_the_explode_is_put_back() {
+    assert_refused_and_put_back(
+        layered().pdf(),
+        MemoryCheck::AfterFails,
+        1,
+        0,
+        "拆之后画不出来",
+    );
+}
+
+/// 拆完之后，内存里的画面和拆之前的不一样，关掉页面重新解析之后还是不一样：换回去。
+#[test]
+fn a_picture_that_still_differs_in_memory_after_the_explode_is_put_back() {
+    assert_refused_and_put_back(
+        layered().pdf(),
+        MemoryCheck::AfterDiffers,
+        1,
+        0,
+        "拆之后内存里的画面不一样",
+    );
+}
+
+/// 内存里的画面没有任何毛病时，核对不会关页面：拆别的样本都不重新解析（上面几条之外所有测试的前提；
+/// 这里挑几个有代表性的单独写出来）。
+#[test]
+fn an_ordinary_explode_does_not_reparse_the_page() {
+    for (label, sample) in [
+        ("色块", Sample::new(BLOCKS)),
+        ("上下各有对象", layered()),
+        ("多条内容流", three_streams()),
+    ] {
+        with_pdf(sample.pdf(), |lib, session, _| {
+            let count = REPARSES.get();
+            let before = render(session, 0);
+            let form = forms(session, 0)[0];
+            // 多条内容流的拆不拆得开不是这里要查的；拆开了就一次也不该重新解析
+            if session.explode_form(form).is_ok() {
+                assert_same_picture(&before, &render(session, 0), label);
+                check_saved(lib, session, 0, &before, label);
+            }
+            assert_eq!(REPARSES.get(), count, "{label}");
+        });
+    }
+}
+
+/// Form 里一个内联图像，用的是 Form 自己资源里的命名颜色空间，而且是间接对象（`/CS /CSidx`，6 号对象是
+/// Indexed）；页面的资源里没有这个名字。PDFium 解析内联图像时对间接对象的颜色空间只留着名字，渲染时才按图像
+/// 所在的页面或 Form 的资源去找：图像摘到页面上之后，内存里的这一页找不到 `/CSidx`，整块画错；生成内容流时
+/// 生成器会在页面资源里另起一个名字（`/FXC1` 之类）写进内容流，所以存出来重开是对的。
+fn inline_image_with_a_named_space() -> Vec<u8> {
+    Sample::new("q 60 0 0 40 10 10 cm BI /W 4 /H 4 /CS /CSidx /BPC 1 /F /AHx ID\nA050A050 >\nEI Q")
+        .form_resources("/ColorSpace << /CSidx 6 0 R >>")
+        .extra(vec![b"[/Indexed /DeviceRGB 1 <FF8800 0044AA>]".to_vec()])
+        .pdf()
+}
+
+/// 内联图像的例子：拆开之后内存里的这一页本来画错了（图像按页面的资源找不到颜色空间），核对发现之后把页面关掉、
+/// 按刚生成的内容流重新解析，内存里的画面就对了；存出来重开、撤销、重做之后画面也都对。
+#[test]
+fn an_inline_image_with_a_named_color_space_looks_right_in_memory_after_the_explode() {
+    with_pdf(inline_image_with_a_named_space(), |lib, session, _| {
+        let picture = render(session, 0);
+        assert!(ink(&picture) > 0);
+        let count = REPARSES.get();
+        let ids = explode_and_check(lib, session, 0, "命名颜色空间的内联图像");
+        assert_eq!(ids.len(), 1);
+        assert_eq!(kinds(&session.objects(0).unwrap()), vec![ObjectKind::Image]);
+        assert_eq!(
+            REPARSES.get() - count,
+            1,
+            "这个例子里内存里的这一页要关掉重新解析一次才对"
+        );
+
+        // 撤销、重做：画面一直是对的（关过页面也不影响撤销重做用到的对象）。
+        session.undo().unwrap();
+        assert_same_picture(&picture, &render(session, 0), "撤销");
+        session.redo().unwrap();
+        assert_same_picture(&picture, &render(session, 0), "重做");
+        check_saved(lib, session, 0, &picture, "重做之后保存重开");
+    });
+}
+
+/// 内联图像的例子，关掉页面重新解析之后撤销、重做，来回几轮，每一步内存里的画面都对。
+///
+/// 重做把撤销时摘下来的对象再插回页面。摘下来的是撤销那一刻页面上现有的对象（核对之后重新解析出来的那一份，
+/// 颜色空间已经写在页面的资源里），不是拆开时从第二份解析里取的那些（它们带着页面上找不到的颜色空间名字，
+/// 随着旧的页面关掉了），所以重做不会让内联图像又画错。中间再把页面关掉（`release_pages`）、下次用到时重新加载，
+/// 画面一样对：撤销之后关一次，重做之后关一次，存出来重开也对。
+#[test]
+fn undo_and_redo_of_an_exploded_inline_image_keep_the_picture_right_in_memory() {
+    with_pdf(inline_image_with_a_named_space(), |lib, session, _| {
+        let picture = render(session, 0);
+        explode_and_check(lib, session, 0, "命名颜色空间的内联图像");
+        for round in 0..3 {
+            session.undo().unwrap();
+            assert_same_picture(&picture, &render(session, 0), &format!("第 {round} 轮撤销"));
+            assert_eq!(
+                forms(session, 0).len(),
+                1,
+                "第 {round} 轮撤销之后 Form 回来了"
+            );
+            if round >= 1 {
+                session.doc.release_pages(0);
+                assert_same_picture(
+                    &picture,
+                    &render(session, 0),
+                    &format!("第 {round} 轮撤销之后关掉页面"),
+                );
+            }
+            session.redo().unwrap();
+            assert_same_picture(&picture, &render(session, 0), &format!("第 {round} 轮重做"));
+            assert_eq!(
+                kinds(&session.objects(0).unwrap()),
+                vec![ObjectKind::Image],
+                "第 {round} 轮重做之后只有拆出来的图像"
+            );
+            if round >= 1 {
+                session.doc.release_pages(0);
+                assert_same_picture(
+                    &picture,
+                    &render(session, 0),
+                    &format!("第 {round} 轮重做之后关掉页面"),
+                );
+            }
+        }
+        check_saved(lib, session, 0, &picture, "来回三轮之后保存重开");
+    });
+}
+
+/// 同一个例子，没有“关掉页面重新解析”这个补救：内存里的这一页真的画错了，核对要把它拦下来，拒绝，换回去。
+/// （证明核对不是摆设：补救失灵时，错的画面不会被留下。）
+#[test]
+fn a_really_wrong_picture_in_memory_is_caught_when_the_page_cannot_be_reparsed() {
+    assert_refused_and_put_back(
+        inline_image_with_a_named_space(),
+        MemoryCheck::NoReparse,
+        0,
+        1,
+        "命名颜色空间的内联图像，不重新解析",
+    );
+}
+
 /// Form 已经拆掉了，再拆同一个编号：对象不存在，什么都没变。
 #[test]
 fn exploding_the_same_form_again_says_it_is_gone() {

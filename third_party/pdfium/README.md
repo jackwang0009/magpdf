@@ -2,8 +2,11 @@
 
 PDFium 分支本身在 `magpdf-pdfium` 仓库（分支 `mag/main`），挂在这个目录下的子模块 `src/` 上；**克隆主仓库时默认不取它**，
 `src/` 是个空目录。这里放构建它所需的脚本、参数、补丁与流水线文件。
-`pdfium-sys` 默认链接 `third_party/pdfium-prebuilt/`（pdfium-binaries 原版），引擎组用这里的脚本构建分支产物后，
-把 `PDFIUM_PREBUILT_DIR` 指向 `<out>/dist` 即可切换，Rust 侧零改动（V01 报告：`docs/p0/V01-原生构建与预编译库.md`）。
+`pdfium-sys` 默认链接 `third_party/pdfium-prebuilt/`，里面是这个分支的预编译产物（2026-12-15 起默认就是修补版，不再是 pdfium-binaries 原版）：
+`scripts/fetch-pdfium-prebuilt.ps1` 默认从 `magpdf-pdfium` 的 Release 取。**Release 还没有发布**，发布之前取库脚本会报错退出；
+引擎组用这里的脚本构建出产物之后，用 `pwsh scripts/fetch-pdfium-prebuilt.ps1 -From <out>/dist` 装进去（或者把 `PDFIUM_PREBUILT_DIR`
+指向 `<out>/dist`，不用装），Rust 侧零改动（V01 报告：`docs/p0/V01-原生构建与预编译库.md`）。pdfium-binaries 的原版用 `-Flavor stock`
+装到 `third_party/pdfium-prebuilt-stock/`，只给两种 PDFium 对比的实验用。
 
 ```
 third_party/pdfium/
@@ -51,7 +54,8 @@ third_party/pdfium/
 0002–0012 是 P0 的 V03 三轮对内容流生成器的修复，每个都带单元测试；做法、测量和各自能不能提交上游，见
 `docs/p0/V03-修复内容流生成器（第一轮）.md`（第三轮在第 11 节）。都还没有提交上游（要先签 Google 的企业贡献者许可协议）。
 在 `6537e3b998` 上，`pdfium_unittests` 1175 个用例里有 3 个本机环境造成的失败，`pdfium_embeddertests` 899 个里有 1 个，都不是这些补丁带来的。
-主仓库默认链接的仍然是原版预编译库；要用修补后的构建，按第 3 节构建，再把 `PDFIUM_PREBUILT_DIR` 指向产物目录。
+主仓库默认链接的是修补版预编译库（2026-12-15 定的，《P0 复盘材料》C2）：Release 发布之前，按第 3 节构建，再用
+`pwsh scripts/fetch-pdfium-prebuilt.ps1 -From <out>/dist` 装进 `third_party/pdfium-prebuilt/`，或者把 `PDFIUM_PREBUILT_DIR` 指向产物目录。
 
 0001 新增 gn 参数 `pdf_is_shared_lib`（`pdfium.gni`），为真时 `pdfium` 目标用 `shared_library` 而不是 `component`，
 并通过 `pdfium_public_config` 定义 `FPDF_SHARED_LIBRARY`，让 `public/fpdfview.h` 里的 `FPDF_EXPORT` 在非 component 构建下
@@ -136,7 +140,19 @@ dist/VERSION  args.gn  LICENSE  licenses/*  PDFiumConfig.cmake  BUILD-INFO.txt
 它多了没链进去的 libpng、simdutf，少了实际链进去的 brotli、libc++、libyuv）。
 
 发布给其他组的预编译包命名为 `pdfium-win-x64-<MAJOR.MINOR.BUILD.PATCH>.zip`，在 `magpdf-pdfium` 仓库打 `v*` 标签发 Release；
-`scripts/fetch-pdfium-prebuilt.ps1` 在 Release 可用后增加"从我们的 Release 拉取"的开关，让其他组在原版与分支预编译库之间切换（《工程规范》第 7 节、V01 报告 8.5）。
+`scripts/fetch-pdfium-prebuilt.ps1` 的 `-Flavor mag|stock` 在分支预编译库（默认）与原版之间切换（《工程规范》第 7 节、V01 报告 8.5）：
+`mag` 从 `https://github.com/jackwang0009/magpdf-pdfium/releases/download/<标签>/pdfium-win-x64-<版本>.zip` 取（标签现在写的是
+`v159.0.8138.0-mag.1`），装到 `third_party/pdfium-prebuilt/`；`stock` 取 pdfium-binaries 的 `chromium/8138`，装到
+`third_party/pdfium-prebuilt-stock/`；`-From <dist 目录或 zip>` 装本地构建，不下载、不查校验和，打印 DLL 的 SHA-256。
+装好的目录里有 `SOURCE.txt`（风味、来源、DLL 的 SHA-256），脚本靠它判断装没装好（两种的 `VERSION` 一样，分不出来）。
+
+**Release 还没有发布，脚本里的 `$MagSha256` 是空的**，所以现在不带 `-From` 装 `mag` 会报错退出。发布之后要做的事：
+
+1. 在 `magpdf-pdfium` 打标签发 Release，确认附件名是 `pdfium-win-x64-159.0.8138.0.zip`（标签和脚本里的 `$MagTag` 要一致）。
+2. 对下载下来的 zip 算 SHA-256（`Get-FileHash <zip> -Algorithm SHA256`），填进脚本的 `$MagSha256`；标签变了同时改 `$MagTag`。
+3. 在干净的检出里真跑一遍 `pwsh scripts/fetch-pdfium-prebuilt.ps1`（Windows PowerShell 5.1 和 pwsh 7 各一次），再跑一遍确认第二次跳过。
+4. 用下载的 DLL 重跑 `cargo test --workspace` 和每晚往返测试（和 `tests/baselines/` 比，没有退步），确认流水线上的 PDFium 和基线是同一个构建（`pdfium_dll_sha256`）。
+5. 把各文档里“Release 还没有发布”的说法改成实际情况。
 
 ## 4. 耗时与体积（Ryzen 7 9800X3D 16 线程 / NVMe，`-Jobs 12`，另有 5 个 agent 在同时编译）
 
@@ -170,5 +186,5 @@ dist/VERSION  args.gn  LICENSE  licenses/*  PDFiumConfig.cmake  BUILD-INFO.txt
 1. 改 `upstream-branch.txt` 为新的 `chromium/NNNN`；`sync.ps1` 会把 `upstream` 指过去。
 2. `git -C D:\pdfium-src\pdfium rebase upstream mag/main`，逐个解决冲突，保持每个提交独立。
 3. `gclient sync` 后检查 `patches/build/` 是否还能应用（`apply-patches.ps1 -Check`）。
-4. `build.ps1 -Clean`，跑 `pdfium_unittests`、`cargo test --workspace`（指向新 dist）、V02 全量往返测试一周无退步，再更新主仓库子模块与 `scripts/fetch-pdfium-prebuilt.ps1` 的版本。
+4. `build.ps1 -Clean`，跑 `pdfium_unittests`、`cargo test --workspace`（指向新 dist）、V02 全量往返测试一周无退步，再更新主仓库子模块与 `scripts/fetch-pdfium-prebuilt.ps1` 的版本（标签、zip 名、SHA-256，原版的下载地址和 SHA-256 也要跟着升）。
 5. 重新导出 `patches/pdfium/`（`git format-patch upstream..mag/main -o third_party/pdfium/patches/pdfium/`，先清空旧文件）——远程仓库建立后此步省略。

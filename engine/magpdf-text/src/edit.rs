@@ -362,7 +362,7 @@ fn cached_embedded_face(data: Vec<u8>) -> Result<Arc<FontFace>> {
 
 /// 从页面文字对象的字体构造 [`FontMap`]。
 ///
-/// 原版 PDFium 没有 `FPDFFont_GetCharcodeFromUnicode`，这里用嵌入字体程序的 cmap：
+/// PDFium（原版和修补版都）没有 `FPDFFont_GetCharcodeFromUnicode`，这里用嵌入字体程序的 cmap：
 /// Type0/Identity-H 下字符码等于 GID；若探测到按 Unicode 单字节当字符码（简单字体的常见情况），
 /// 则按简单编码建表。未嵌入时不能用 PDFium 的替代字体 cmap，否则字符码会对不上。
 pub fn font_map_from_page_font(font: &pdfium_sys::Font<'_>, sample: &str, needed: &str) -> FontMap {

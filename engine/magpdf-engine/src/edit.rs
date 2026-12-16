@@ -3395,8 +3395,8 @@ mod tests {
 
     /// CMYK 的色块：原版 PDFium 的生成器写不出 `k`、`K`（方案 2.1），重写之后对象一个不少、位置也不动，
     /// 只是变成了黑色。光比对象看不出来，要比画面。这样的页也不能改：一改，整页的内容流重写，
-    /// 没碰过的色块跟着变黑。生成器修好之后这一页就能编辑，所以两种结论都接受，但要和实际重写一遍
-    /// 的结果对得上。
+    /// 没碰过的色块跟着变黑。默认链接的修补版把它写对了，这一页就能编辑（现在走这一支），所以两种结论都接受，
+    /// 但要和实际重写一遍的结果对得上。
     #[test]
     fn a_page_whose_colors_change_when_rewritten_is_not_editable() {
         use pdfium_sys::{Document, RenderOptions};
@@ -3640,12 +3640,21 @@ mod tests {
     }
 
     fn ocg_pdf(content: &[u8]) -> Vec<u8> {
-        build_minimal_pdf(&[
+        ocg_pdf_with(content, "", &[])
+    }
+
+    /// 同 [`ocg_pdf`]：5 号对象是默认隐藏的图层 `/H`。页面资源里再加 `resources`（例如 `/Font << ... >>`），
+    /// 文件里再加 `extra` 里的对象（从 6 号起）。
+    fn ocg_pdf_with(content: &[u8], resources: &str, extra: &[Vec<u8>]) -> Vec<u8> {
+        let mut objects = vec![
             b"<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R] /D << >> >> >>"
                 .to_vec(),
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
-            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /Properties << /H 5 0 R >> >> /Contents 4 0 R >>"
-                .to_vec(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] \
+                 /Resources << /Properties << /H 5 0 R >> {resources} >> /Contents 4 0 R >>"
+            )
+            .into_bytes(),
             {
                 let mut body = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
                 body.extend_from_slice(content);
@@ -3653,7 +3662,9 @@ mod tests {
                 body
             },
             b"<< /Type /OCG /Usage << /View << /ViewState /OFF >> >> >>".to_vec(),
-        ])
+        ];
+        objects.extend(extra.iter().cloned());
+        build_minimal_pdf(&objects)
     }
 
     fn red_pixels(bmp: &pdfium_sys::Bitmap) -> usize {
@@ -3858,28 +3869,128 @@ mod tests {
         assert_eq!(session.check_fidelity(0).unwrap(), None);
     }
 
-    /// 隐藏图层里放一块原版生成器写不好的 CMYK 色块，可见部分是一块普通的黑块。
-    /// 图层不打开时两边屏幕上都只有黑块，对象的个数和位置也不变，校验会误放行；
-    /// 打开之后重写前后的画面不一样，必须拒绝修改原有对象。
+    /// 隐藏图层里放一块 CMYK 色块，可见部分是一块普通的黑块。原版 PDFium 的生成器写不出 `k`、`K`（方案 2.1），
+    /// 重写之后这块变成黑色：图层不打开时两边屏幕上都只有黑块，对象的个数和位置也不变，校验会误放行；打开之后
+    /// 重写前后的画面不一样，必须拒绝修改原有对象（原版上走这一支，靠的是打开图层再比一遍）。默认链接的修补版把
+    /// CMYK 写对了（V03 修复项 b），这一页就能改，改完仍然是 DeviceCMYK、仍然藏在图层里、打开图层之后是红的不是黑的。
+    /// 两种结论都接受，但要和实际重写一遍的结果对得上。
     #[test]
-    fn hidden_cmyk_mark_is_rejected_once_layers_are_opened() {
-        use pdfium_sys::Document;
+    fn hidden_cmyk_mark_is_editable_when_the_generator_keeps_cmyk() {
+        use pdfium_sys::{Document, RenderOptions};
 
         let _guard = crate::pdfium_lock::lock();
         let lib = Library::init().expect("PDFium");
         let content = b"/OC /H BDC 0 1 1 0 k 10 10 40 20 re f EMC\n0 0 0 rg 60 10 30 20 re f";
-        let doc = Document::load_bytes(&lib, ocg_pdf(content), None).expect("打开");
+        let pdf = ocg_pdf(content);
+        let written = rewritten_fill_space(&lib, &pdf, 0);
+        let doc = Document::load_bytes(&lib, pdf, None).expect("打开");
         let screen = doc
             .page(0)
             .unwrap()
-            .render(pdfium_sys::RenderOptions::default())
+            .render(RenderOptions::default())
             .unwrap();
         assert_eq!(red_pixels(&screen), 0, "隐藏的 CMYK 色块不该出现在屏幕上");
         let mut session = Session::from_document(&lib, doc);
-        assert_eq!(
-            session.check_fidelity(0).unwrap(),
-            Some("重新生成内容流后页面的画面变了")
+        let verdict = session.check_fidelity(0).unwrap();
+        if written != "DeviceCMYK" {
+            // 原版：`k` 被换算成别的颜色空间，画面变了，要靠打开图层才看得出来。
+            assert_eq!(verdict, Some("重新生成内容流后页面的画面变了"));
+            return;
+        }
+
+        assert_eq!(verdict, None, "生成器把 CMYK 写对了，这一页可以改");
+        let hidden = session.objects(0).unwrap()[0].id;
+        session
+            .transform(&[hidden], Matrix::translation(3.0, 0.0))
+            .expect("隐藏图层里的色块可以改");
+        let saved = session.save_full().expect("保存").bytes.to_vec();
+
+        // 存出来的页面上这个对象仍然用 DeviceCMYK 画。
+        let parsed = magpdf_content::PdfDocument::load(saved.clone()).unwrap();
+        let info = magpdf_content::pdf::pages::walk_pages(&parsed)
+            .remove(0)
+            .unwrap();
+        let map = magpdf_content::map::map_page(&parsed, &info);
+        assert_eq!(map.objects[0].fill_space, "DeviceCMYK");
+
+        // 仍然藏在图层里（屏幕上没有红色）；打开图层之后是红色，不是黑色。
+        let screen = Document::load_bytes(&lib, saved.clone(), None)
+            .unwrap()
+            .page(0)
+            .unwrap()
+            .render(RenderOptions::default())
+            .unwrap();
+        assert_eq!(red_pixels(&screen), 0, "改完之后色块还在隐藏的图层里");
+        let revealed = magpdf_content::pdf::ocg::reveal_view_layers(&saved)
+            .unwrap()
+            .expect("存出来的文件还有隐藏图层");
+        let shown = Document::load_bytes(&lib, revealed, None)
+            .unwrap()
+            .page(0)
+            .unwrap()
+            .render(RenderOptions::default())
+            .unwrap();
+        assert!(
+            red_pixels(&shown) > 30,
+            "打开图层之后色块还是红的，红色像素 {}",
+            red_pixels(&shown)
         );
+    }
+
+    /// 隐藏图层里放一段 Type3 文字，可见部分是一块普通的黑块。生成器（原版、修补版一样）写不出 Type3 文字，
+    /// 重写之后这段文字整个没了。图层不打开时屏幕上只有黑块，看不出缺了什么，但隐藏的对象也是页面上的对象：
+    /// 这一页必须拒绝修改原有对象，不能因为缺的东西看不见就放行。打开图层之后能看到这段文字是红色的。
+    #[test]
+    fn hidden_type3_mark_is_rejected() {
+        use pdfium_sys::{Document, RenderOptions};
+
+        let _guard = crate::pdfium_lock::lock();
+        let lib = Library::init().expect("PDFium");
+        let glyph = b"1000 0 0 0 800 800 d1 0 0 800 800 re f";
+        let mut glyph_proc = format!("<< /Length {} >>\nstream\n", glyph.len()).into_bytes();
+        glyph_proc.extend_from_slice(glyph);
+        glyph_proc.extend_from_slice(b"\nendstream");
+        let font = b"<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] \
+            /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /sq 7 0 R >> \
+            /Encoding << /Type /Encoding /Differences [97 /sq] >> \
+            /FirstChar 97 /LastChar 97 /Widths [1000] >>"
+            .to_vec();
+        let content =
+            b"/OC /H BDC 1 0 0 rg BT /T3 40 Tf 10 20 Td (a) Tj ET EMC\n0 0 0 rg 60 10 30 20 re f";
+        let pdf = ocg_pdf_with(content, "/Font << /T3 6 0 R >>", &[font, glyph_proc]);
+
+        let revealed = magpdf_content::pdf::ocg::reveal_view_layers(&pdf)
+            .unwrap()
+            .expect("样本有隐藏图层");
+        let shown = Document::load_bytes(&lib, revealed, None)
+            .unwrap()
+            .page(0)
+            .unwrap()
+            .render(RenderOptions::default())
+            .unwrap();
+        assert!(
+            red_pixels(&shown) > 30,
+            "打开图层之后应看到红色的 Type3 文字，红色像素 {}",
+            red_pixels(&shown)
+        );
+
+        let doc = Document::load_bytes(&lib, pdf, None).expect("打开");
+        let screen = doc
+            .page(0)
+            .unwrap()
+            .render(RenderOptions::default())
+            .unwrap();
+        assert_eq!(red_pixels(&screen), 0, "隐藏的 Type3 文字不该出现在屏幕上");
+        let mut session = Session::from_document(&lib, doc);
+        let verdict = session.check_fidelity(0).unwrap();
+        assert_eq!(verdict, Some("重新生成内容流后对象的个数变了"));
+        let target = session.objects(0).unwrap()[1].id;
+        let outcome = session.transform(&[target], Matrix::translation(3.0, 0.0));
+        assert!(
+            matches!(outcome, Err(EditError::PageNotEditable { page: 0, .. })),
+            "{outcome:?}"
+        );
+        assert_eq!(session.version(), 0);
     }
 
     fn text_spec(content: &str, size: f32) -> ComponentSpec {

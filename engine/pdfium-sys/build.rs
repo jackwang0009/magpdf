@@ -27,6 +27,13 @@ fn main() {
     let version_file = prebuilt.join("VERSION");
     println!("cargo:rerun-if-changed={}", version_file.display());
     println!("cargo:rerun-if-changed={}", dll.display());
+    // cargo 看文件的修改时间比上次编译新不新，而换上来的 pdfium.dll 时间是它自己编译的那天，往往更早，只看它就发现
+    // 不了换了库，旧的 DLL 会一直留在可执行文件旁边。SOURCE.txt 是脚本装库的时候写的，时间总是新的。
+    // 别处来的目录里没有这个文件，不能写进去：cargo 碰到不存在的文件每次都要重跑。
+    let source_file = prebuilt.join("SOURCE.txt");
+    if source_file.is_file() {
+        println!("cargo:rerun-if-changed={}", source_file.display());
+    }
 
     if !import_lib.is_file() || !dll.is_file() {
         panic!(
@@ -101,11 +108,12 @@ fn copy_dll_next_to_binaries(dll: &Path) {
             continue;
         }
         let dest = dir.join("pdfium.dll");
+        // 复制不成不能只警告：下次编译 cargo 当这一步做过了，程序会一直用着旧的 DLL
         if needs_copy(dll, &dest)
             && let Err(e) = fs::copy(dll, &dest)
         {
-            println!(
-                "cargo:warning=复制 pdfium.dll 到 {} 失败：{e}",
+            panic!(
+                "复制 pdfium.dll 到 {} 失败：{e}。多半是有程序正在用它，关掉再编译。",
                 dest.display()
             );
         }

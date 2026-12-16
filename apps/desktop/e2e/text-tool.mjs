@@ -16,7 +16,7 @@
  *   D struct-page-rotate.pdf（/Rotate 90、180、270 的三页）：每页上新建文字，截图，量文字的方向和位置
  *     → 选择工具双击它：编辑框里的字迹对得上页面上的，改一个字提交，字还是正的、左上角不动
  *     → 组件面板点 Code 128 再点页面：条码是横的、左上角在点的地方 → 撤销两次、重做两次，对象数对得上
- *   E text-standard14.pdf（只能添加内容的页）：原有的文字改不了并有提示，新建的能建、能改
+ *   E text-type3.pdf（有 Type3 文字，只能添加内容的页）：原有的文字改不了并有提示，新建的能建、能改
  *   F 两份文档：新建文字的编辑框开着时，用别的办法离开（切到另一个文档、点图层面板、点菜单、Ctrl+Z、Ctrl+S、
  *     关窗口），写了一半的字会不会丢；关窗口之后重开，交掉的字都在
  *
@@ -1800,7 +1800,8 @@ async function sessionD() {
 // ---------- E：只能添加内容的页 ----------
 
 async function sessionE() {
-  const pdf = copyCorpus('text-standard14.pdf');
+  // PDFium（原版和修补版都）写不出 Type3 字体的文字，重写这一页会丢掉它，所以这一页只能添加内容
+  const pdf = copyCorpus('text-type3.pdf');
   const run = await start([pdf]);
   const { page } = run;
   try {
@@ -1812,7 +1813,8 @@ async function sessionE() {
     const input = page.locator(LINE);
 
     await step('E 只能添加内容的页', page, async () => {
-      const [target] = await originalTexts(page);
+      // 最上面的一个：Helvetica 的那一行，不是 Type3 的
+      const target = (await originalTexts(page)).at(-1);
       assert.ok(target, '页面上有原有的文字');
       const center = await pageToScreen(
         page,
@@ -1871,7 +1873,8 @@ async function sessionE() {
       );
       // 新建的能建，也能改
       await useTool(page, 'text');
-      const made = await newText(page, 200, 120, 'Added on overlay');
+      // 落在 Helvetica 那一行和下面的绿条之间的空白处
+      const made = await newText(page, 100, 137, 'Added on overlay');
       expectThat('E', made.added === true, '只能添加内容的页上能新建文字', made);
       await useTool(page, 'select');
       const at = await pageToScreen(

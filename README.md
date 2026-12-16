@@ -35,10 +35,14 @@ models/  assets/       模型清单与下载脚本；内置素材与模板
 | Visual Studio Build Tools 2022 | C++ 桌面工作负载、Windows 11 SDK、Clang | Rust msvc 目标与 PDFium 都需要 |
 | Rust | `rust-toolchain.toml` 固定版本 | `rustup` 安装 |
 | Node.js / pnpm | Node ≥ 22，pnpm 见 `package.json` 的 `packageManager` | |
-| PDFium 预编译库 | `scripts/fetch-pdfium-prebuilt.ps1` | 只有引擎组需要从源码构建 PDFium（方案 12） |
+| PDFium 预编译库 | `scripts/fetch-pdfium-prebuilt.ps1` | 默认是我们自己的修补版（`magpdf-pdfium` 的 `mag/main`）；只有引擎组需要从源码构建 PDFium（方案 12） |
 
 ```powershell
-pwsh scripts/fetch-pdfium-prebuilt.ps1   # 拉取原版 PDFium 预编译库到 third_party/pdfium-prebuilt
+# 拉取 PDFium 预编译库（修补版）到 third_party/pdfium-prebuilt。修补版的 Release 还没有发布，现在会报错退出，
+# 要用 -From 指到本地构建的 dist 目录（或同样布局的 zip），做法见 third_party/pdfium/README.md
+pwsh scripts/fetch-pdfium-prebuilt.ps1
+pwsh scripts/fetch-pdfium-prebuilt.ps1 -From <构建出的 dist 目录>
+pwsh scripts/fetch-pdfium-prebuilt.ps1 -Flavor stock   # pdfium-binaries 的原版，装到 third_party/pdfium-prebuilt-stock，只给对比实验用
 cargo test --workspace                   # 引擎
 cargo run -p magpdf-cli -- info 某文件.pdf
 cargo run -p magpdf-cli -- fidelity 某文件.pdf   # 逐页报告能不能修改原有对象；不能的页只能叠加内容（方案 2.3）

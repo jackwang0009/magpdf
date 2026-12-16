@@ -5,6 +5,8 @@
 .DESCRIPTION
     同一个 magpdf-cli.exe 分别配原版预编译库和修补版的 pdfium.dll：把可执行文件和 DLL 各复制到
     一个目录里，从那里运行（Windows 先从可执行文件所在目录装载 DLL）。
+    原版预编译库用 `pwsh scripts/fetch-pdfium-prebuilt.ps1 -Flavor stock` 装到 third_party/pdfium-prebuilt-stock/
+    （主仓库默认链接的 third_party/pdfium-prebuilt/ 现在是修补版，不再是原版）。
 
     每个组合跑四次：
       roundtrip            不改动；对得上的页也经改写层写一遍再读回核对（--rewrite-all）；带生成器对照组
@@ -23,8 +25,9 @@
 param(
     # 输出目录名：tests/out/v17/<Tag>
     [string]$Tag = 'r2',
-    # 原版预编译库（含 bin/pdfium.dll）
-    [string]$StockDir = $(if ($env:PDFIUM_PREBUILT_DIR) { $env:PDFIUM_PREBUILT_DIR } else { 'third_party/pdfium-prebuilt' }),
+    # 原版预编译库（含 bin/pdfium.dll），默认是 fetch-pdfium-prebuilt.ps1 -Flavor stock 装的那份。
+    # 不读 PDFIUM_PREBUILT_DIR：那是编译时链接的目录，默认链接的是修补版。
+    [string]$StockDir = 'third_party/pdfium-prebuilt-stock',
     # 修补版的固定副本（含 bin/pdfium.dll）
     [string]$PatchedDir = 'D:\workspace\magpdf-wt\pdfium-dist-8477545cb9',
     # PDFium 公开测试集

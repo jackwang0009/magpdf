@@ -122,7 +122,8 @@ impl Font<'_> {
 
     /// 是否 Type3 字体。公共 API 没有直接的字体类型查询；PDFium 的 `CPDF_Font::IsEmbedded()`
     /// 对 Type3 恒为真，而 Type3 又是唯一没有字体程序的"嵌入"字体，两者结合即可判定。
-    /// 方案 2.1：原版生成器遇到 Type3 文字会留下未闭合的 `q`、`BT`，是往返测试要单独统计的一类。
+    /// 方案 2.1：Type3 文字是往返测试要单独统计的一类。原版生成器遇到它会留下未闭合的 `q`、`BT`；
+    /// 默认链接的修补版不再留下，但仍然不写出这个对象（补丁 0003），页面重写后这个对象就没了。
     pub fn is_type3(&self) -> bool {
         self.is_embedded() == Some(true) && self.font_data_len() == Some(0)
     }

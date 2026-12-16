@@ -11,7 +11,7 @@
  *     段落面板灰着）；一轮字体的“引擎写出来的 PDF 字体名 → 界面显示什么”；再放一个带字体、粗体、颜色的
  *     文本组件，Ctrl+S 存回去
  *   C 重开 B 存好的文件：文本组件的参数、`substituted` 还在，改过字体的原有文字还是新字体、字读得出来
- *   D 几个测试 PDF（标准 14 字体、嵌入子集、不嵌入的宋体、提单）：原有文字选中后面板怎么显示（字体名对应表），
+ *   D 几个测试 PDF（标准 14 字体、嵌入子集、不嵌入的宋体、提单、Type3 文字）：原有文字选中后面板怎么显示（字体名对应表），
  *     只能添加内容的页上面板灰着并说明原因
  *
  * 程序的行为和任务书、用户手册不一致时，那条断言照期望写：不过的记进“发现的问题”，脚本接着往下走，
@@ -2158,6 +2158,8 @@ async function sessionD() {
     'text-cid-cjk-nonembedded.pdf',
     'text-truetype-embedded.pdf',
     'freight-bl-composite.pdf',
+    // 有 Type3 文字，重写会丢掉它，所以只能添加内容
+    'text-type3.pdf',
   ];
   const files = names.map((name) => copyCorpus(name));
   const run = await start(files);

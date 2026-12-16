@@ -65,7 +65,8 @@ pub struct ObjectStats {
     pub form_inner: usize,
     /// 带透明（混合模式、透明度、软蒙版）的顶层对象数。
     pub transparent: usize,
-    /// 使用 Type3 字体的文字对象数（方案 2.1：原版生成器遇到 Type3 会损坏整条流）。
+    /// 使用 Type3 字体的文字对象数（方案 2.1：原版生成器遇到 Type3 会损坏整条流；默认链接的修补版不再损坏流，
+    /// 但仍然不写出这个对象，所以还是单独统计）。
     pub type3_text: usize,
     /// 渲染模式 4–7（字形作为裁剪）的文字对象数（方案 2.3 第 3 条）。
     pub clip_text: usize,

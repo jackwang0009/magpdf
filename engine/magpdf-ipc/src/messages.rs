@@ -1489,7 +1489,7 @@ pub struct EditZOrderParams {
 pub const FORM_EXPLODE_MAX_OBJECTS: usize = 5000;
 
 /// `edit.explodeForm` 的参数：把一个内容组（Form XObject）拆开，里面的对象按原来的样子、位置、层级变成页面上
-/// 单独的对象（原型对《接口协议》6.5 `edit.enterForm` 的做法：原版 PDFium 改不了 Form 里面的东西）。
+/// 单独的对象（原型对《接口协议》6.5 `edit.enterForm` 的做法：PDFium 改不了 Form 里面的东西，原版、修补版都一样）。
 /// 同一个 Form 在别处的引用不动。拆开会让页面走样的、组件、OCR 文字层报 `E_FORM_NOT_EXPLODABLE`，文档不变。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

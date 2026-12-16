@@ -8,8 +8,10 @@
 //! 线程模型：PDFium 不是线程安全的，[`Library`] 不 `Send`/`Sync`，由它派生的所有句柄都借用它，
 //! 因此所有 PDFium 调用必然在同一线程（方案 3.3 的"PDFium 专用线程"）。
 //!
-//! 当前链接的是 pdfium-binaries 发布的原版 PDFium 预编译库（`scripts/fetch-pdfium-prebuilt.ps1`），
-//! 用于 P0 的往返基线（V02）。切换到自家分支后，`MAG_*` 扩展通过同一套机制暴露。
+//! 默认链接的是我们自己的修补版 PDFium 预编译库（`scripts/fetch-pdfium-prebuilt.ps1`；magpdf-pdfium 的 `mag/main`，
+//! 上游 `chromium/8138` 加 12 个补丁，补丁只改内容流生成器，清单见 `third_party/pdfium/README.md`）。
+//! P0 往返基线（V02）当初用的 pdfium-binaries 原版，现在用 `-Flavor stock` 装到 `third_party/pdfium-prebuilt-stock/`，
+//! 只给两种 PDFium 对比的实验用。`MAG_*` 扩展（目前没有）将来通过同一套机制暴露。
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod raw;
