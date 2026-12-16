@@ -2,6 +2,7 @@ import type { ImageInfo } from '@magpdf/protocol';
 import { Field, Icon } from '@magpdf/ui';
 import { useEffect, useState } from 'react';
 import type { KeyboardEvent } from 'react';
+import { canvasRegistry } from '../../canvas/canvasController';
 import { normalizeHex } from '../../document/componentParams';
 import type { ComponentValues } from '../../document/components';
 import type { StyleInfo, TextInfo } from '../../document/documentEditor';
@@ -13,6 +14,8 @@ import { ptToMm } from '../../geometry';
 import type { Rect } from '../../geometry';
 import { format, t } from '../../i18n';
 import { activeDocument, editorStore, useEditorStore } from '../../store/editorStore';
+import type { DocumentState } from '../../store/editorStore';
+import { canExplodeForm, explodeForm } from '../../store/formExplode';
 import { overlayOnlyDetail } from '../DocumentBanner';
 import { useEditorHost } from '../editorHost';
 import { MmField } from '../MmField';
@@ -108,6 +111,9 @@ export function PropertiesPanel() {
         </div>
       </div>
       {readOnly}
+      {object.type === 'form' && !object.ocrText ? (
+        <FormFields doc={doc} objectId={object.id} />
+      ) : null}
       {object.component ? (
         <ComponentParamsForm
           // 参数变了（引擎重新生成之后、撤销之后）输入框跟着换成新的值
@@ -226,6 +232,33 @@ export function PropertiesPanel() {
         </PropertySection>
       ) : null}
     </PanelFrame>
+  );
+}
+
+/**
+ * 内容组（Form XObject）：引擎改不了里面的对象，只能拆开，拆出来的对象和别的对象一样改。按钮在只能叠加内容的页上、
+ * 模拟文档里是灰的；点了之后的进度、结果和拒绝的原因在状态栏上。
+ */
+function FormFields({ doc, objectId }: { readonly doc: DocumentState; readonly objectId: string }) {
+  const host = useEditorHost();
+  const documentId = doc.snapshot.id;
+  const editor = host?.documentEditor(documentId);
+  return (
+    <PropertySection title={t.objectTypes.form}>
+      <button
+        type="button"
+        className="mg-props-action"
+        disabled={!canExplodeForm(doc, objectId, editor)}
+        onClick={() => {
+          // 正在编辑的文字先交掉，和别的修改一样
+          canvasRegistry.get(documentId)?.commitTextEdit();
+          explodeForm(editorStore, documentId, objectId, editor);
+        }}
+      >
+        {t.menuItems.explodeForm}
+      </button>
+      <p className="mg-props-hint">{t.form.explodeHint}</p>
+    </PropertySection>
   );
 }
 

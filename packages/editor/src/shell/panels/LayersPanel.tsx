@@ -1,9 +1,11 @@
 import { Icon, IconButton } from '@magpdf/ui';
 import { useEffect, useState } from 'react';
 import type { DragEvent, MouseEvent } from 'react';
+import { canvasRegistry } from '../../canvas/canvasController';
 import { format, t } from '../../i18n';
 import { activeDocument, editorStore, useEditorStore } from '../../store/editorStore';
 import { requestDelete } from '../../store/deleteRequest';
+import { canExplodeForm, explodeForm } from '../../store/formExplode';
 import { objectLabel } from '../../document/objectLabel';
 import type { PageObject } from '../../document/types';
 import { useEditorHost } from '../editorHost';
@@ -70,6 +72,8 @@ export function LayersPanel() {
       : undefined;
   const shownMenu = menuObject ? menu : null;
   const canDelete = menuObject && canDeleteObject(menuObject);
+  const editor = documentId ? host?.documentEditor(documentId) : undefined;
+  const canExplode = menuObject !== undefined && canExplodeForm(doc, menuObject.id, editor);
 
   useEffect(() => {
     setMenu(null);
@@ -96,6 +100,14 @@ export function LayersPanel() {
     if (!documentId) return;
     // 选中的里有骑缝章的分片时先问用户，别的照常删
     requestDelete(editorStore, documentId, ids, host?.documentEditor(documentId));
+  };
+
+  const explodeLayer = (id: string) => {
+    setMenu(null);
+    if (!documentId) return;
+    // 正在编辑的文字先交掉，和别的修改一样
+    canvasRegistry.get(documentId)?.commitTextEdit();
+    explodeForm(editorStore, documentId, id, editor);
   };
 
   const finishDrag = () => {
@@ -290,6 +302,11 @@ export function LayersPanel() {
             label={t.menuItems.delete}
             disabled={!canDelete}
             onSelect={() => deleteLayers([menuObject.id])}
+          />
+          <ContextMenuItem
+            label={t.menuItems.explodeForm}
+            disabled={!canExplode}
+            onSelect={() => explodeLayer(menuObject.id)}
           />
         </ContextMenu>
       ) : null}

@@ -1252,6 +1252,7 @@ mod tests {
             "obj.list",
             "obj.hitTest",
             "edit.transform",
+            "edit.explodeForm",
             "edit.setTextFont",
             "comp.placeSeamSeal",
             "font.system",

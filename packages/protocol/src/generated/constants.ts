@@ -28,6 +28,7 @@ export const METHOD = {
   FONT_DOCUMENT: 'font.document',
   EDIT_Z_ORDER: 'edit.zOrder',
   EDIT_DELETE: 'edit.delete',
+  EDIT_EXPLODE_FORM: 'edit.explodeForm',
   PAGE_ROTATE: 'page.rotate',
   PAGE_SET_CROP_BOX: 'page.setCropBox',
   PAGE_DELETE: 'page.delete',
@@ -98,6 +99,7 @@ export const ERROR_CODE = {
   E_TEXT_NOT_EDITABLE: 4001,
   E_FONT_NOT_EMBEDDABLE: 4002,
   E_FONT_UNUSABLE: 4003,
+  E_FORM_NOT_EXPLODABLE: 4004,
   E_COMP_INVALID: 5001,
   E_PRINTER_NOT_FOUND: 6001,
   E_PRINT_FAILED: 6002,
@@ -110,5 +112,6 @@ export const ERROR_CODE = {
 /** `obj.list` 一次最多返回的条数；对象更多的页面用 `offset` 分几次取（《接口协议》5.3）。 */
 export const OBJ_LIST_MAX = 2000 as const;
 export const SEAM_SEAL_MAX_PAGES = 200 as const;
+export const FORM_EXPLODE_MAX_OBJECTS = 5000 as const;
 export const FONT_DOCUMENT_MAX_PAGES = 100 as const;
 export const MAX_IMAGE_FILE_BYTES = 25165824 as const;

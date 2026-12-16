@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Icon } from '@magpdf/ui';
 import { t } from '../i18n';
 import { useEditorStore } from '../store/editorStore';
+import { explodableSelection } from '../store/formExplode';
 import type { CommandId } from '../tools/shortcuts';
 import { defaultShortcutMap } from '../tools/shortcuts';
 import type { WorkspaceId } from '../workspace/workspaceTypes';
@@ -41,7 +42,8 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
   // 撤销记录在引擎里：只有引擎打开的文档能撤销、能保存，模拟文档不能
   const host = useEditorHost();
   const activeDocumentId = useEditorStore((s) => s.activeDocumentId);
-  const editable = Boolean(activeDocumentId && host?.documentEditor(activeDocumentId));
+  const editor = activeDocumentId ? host?.documentEditor(activeDocumentId) : undefined;
+  const editable = editor !== undefined;
   // 历史记录里现在在哪一条、一共几条（第一条是打开时的样子）
   const historyAt = useEditorStore((s) => {
     const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
@@ -63,6 +65,12 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
       (page) => page.overlayOnly && page.objects.some((object) => selected.has(object.id)),
     );
   });
+  // 拆开内容组：选中的正好是一个内容组，并且它能拆（不是组件，没锁定，所在的页不是只能叠加内容）
+  const canExplode = useEditorStore(
+    (s) =>
+      explodableSelection(activeDocumentId ? s.documents[activeDocumentId] : undefined, editor) !==
+      null,
+  );
 
   const menus: Menu[] = [
     {
@@ -141,6 +149,12 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
         { id: 'sep1', label: '', separator: true },
         { id: 'group', label: t.menuItems.group, disabled: true },
         { id: 'ungroup', label: t.menuItems.ungroup, disabled: true },
+        {
+          id: 'explodeForm',
+          label: t.menuItems.explodeForm,
+          command: 'object.explodeForm',
+          disabled: !canExplode,
+        },
         { id: 'sep2', label: '', separator: true },
         {
           id: 'bringToFront',

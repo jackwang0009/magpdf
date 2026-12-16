@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { DocumentEditor } from '../document/documentEditor';
+import type { PageObject } from '../document/types';
 import { t } from '../i18n';
 import { editorStore } from '../store/editorStore';
 import { EditorHostContext } from './editorHost';
@@ -330,6 +331,140 @@ describe('菜单栏：文字', () => {
         act(() => root?.unmount());
         container?.remove();
       }
+    }
+  });
+});
+
+describe('菜单栏：拆开内容组', () => {
+  const box = { x: 0, y: 0, width: 9, height: 9 };
+  /** 第 1 页从下到上：内容组 f1、路径 r1、组件 c1、识别出来的文字层 o1、内容组 f2、文件里锁着的内容组 f3 */
+  const pageObjects: PageObject[] = [
+    { id: 'f1', type: 'form', name: '内容组 1', bbox: box },
+    { id: 'r1', type: 'path', name: '框', bbox: box },
+    { id: 'c1', type: 'component', name: '条码', bbox: box },
+    { id: 'o1', type: 'form', name: '文字层', bbox: box, ocrText: true },
+    { id: 'f2', type: 'form', name: '内容组 2', bbox: box },
+    { id: 'f3', type: 'form', name: '内容组 3', bbox: box, locked: true },
+  ];
+  function withObjects(overlayOnly = false) {
+    act(() => {
+      const state = editorStore.getState();
+      const snapshot = state.documents['menu-doc']!.snapshot;
+      const { overlayOnly: _before, ...page } = snapshot.pages[0]!;
+      state.updateSnapshot('menu-doc', {
+        ...snapshot,
+        pages: [
+          {
+            ...page,
+            ...(overlayOnly ? { overlayOnly: { reason: '测试' } } : {}),
+            objects: pageObjects,
+          },
+        ],
+      });
+    });
+  }
+  /** 修改入口：只会拆开内容组（菜单项只看它会不会拆，点了之后由外壳的命令去拆） */
+  const exploding = (): EditorHost => ({
+    ...engineHost,
+    documentEditor: () => ({ explodeForm: () => undefined }) as unknown as DocumentEditor,
+  });
+
+  function openObjectMenu(host: EditorHost | null, run: string[]): HTMLDivElement {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    const commands = {
+      run: (command: string) => {
+        run.push(command);
+        return true;
+      },
+    } as unknown as ShellCommands;
+    act(() =>
+      root!.render(
+        <ShellContext.Provider value={commands}>
+          <EditorHostContext.Provider value={host}>
+            <MenuBar workspace="freight" showRulers showFrameStats={false} />
+          </EditorHostContext.Provider>
+        </ShellContext.Provider>,
+      ),
+    );
+    const menu = [...container.querySelectorAll<HTMLButtonElement>('.mg-menu')].find(
+      (button) => button.textContent === t.menu.object,
+    )!;
+    act(() => menu.click());
+    return container;
+  }
+  const select = (...ids: string[]) =>
+    act(() => editorStore.getState().setSelection('menu-doc', ids));
+
+  it('在“对象”菜单里、取消编组的后面；没有快捷键', () => {
+    withObjects();
+    const view = openObjectMenu(exploding(), []);
+    const labels = [...view.querySelectorAll('.mg-menu-popup .mg-menu-label')].map(
+      (label) => label.textContent,
+    );
+    const at = labels.indexOf(t.menuItems.explodeForm);
+    expect(at).toBeGreaterThan(-1);
+    expect(labels[at - 1]).toBe(t.menuItems.ungroup);
+    expect(item(view, t.menuItems.explodeForm).getAttribute('role')).toBe('menuitem');
+    expect(item(view, t.menuItems.explodeForm).querySelector('.mg-menu-key')?.textContent).toBe('');
+  });
+
+  it('选中的正好是一个内容组：能点，点了交给外壳执行 object.explodeForm', () => {
+    withObjects();
+    select('f1');
+    const run: string[] = [];
+    const view = openObjectMenu(exploding(), run);
+    expect(item(view, t.menuItems.explodeForm).disabled).toBe(false);
+    act(() => item(view, t.menuItems.explodeForm).click());
+    expect(run).toEqual(['object.explodeForm']);
+  });
+
+  it('什么也没选、选了不止一个、选的不是内容组（路径、组件、识别出来的文字层）：灰着，点了没反应', () => {
+    withObjects();
+    const run: string[] = [];
+    const view = openObjectMenu(exploding(), run);
+    const button = () => item(view, t.menuItems.explodeForm);
+    expect(button().disabled).toBe(true);
+    for (const selection of [['f1', 'f2'], ['f1', 'r1'], ['r1'], ['c1'], ['o1']]) {
+      select(...selection);
+      expect(button().disabled).toBe(true);
+    }
+    act(() => button().click());
+    expect(run).toEqual([]);
+    // 选中的换成一个内容组，又能点了
+    select('f2');
+    expect(button().disabled).toBe(false);
+  });
+
+  it('选中的内容组在只能叠加内容的页上：灰着；那一页又能修改了，又能点', () => {
+    withObjects(true);
+    select('f1');
+    const view = openObjectMenu(exploding(), []);
+    expect(item(view, t.menuItems.explodeForm).disabled).toBe(true);
+    withObjects(false);
+    expect(item(view, t.menuItems.explodeForm).disabled).toBe(false);
+  });
+
+  it('选中的内容组是锁着的：灰着', () => {
+    withObjects();
+    select('f3');
+    const view = openObjectMenu(exploding(), []);
+    expect(item(view, t.menuItems.explodeForm).disabled).toBe(true);
+  });
+
+  it('模拟文档（没有修改入口）、修改入口不会拆、没有宿主：灰着', () => {
+    withObjects();
+    select('f1');
+    for (const host of [
+      { ...engineHost, documentEditor: () => undefined },
+      engineHost,
+      null,
+    ] satisfies (EditorHost | null)[]) {
+      const view = openObjectMenu(host, []);
+      expect(item(view, t.menuItems.explodeForm).disabled).toBe(true);
+      act(() => root?.unmount());
+      container?.remove();
     }
   });
 });

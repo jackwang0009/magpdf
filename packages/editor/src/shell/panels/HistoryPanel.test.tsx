@@ -110,4 +110,18 @@ describe('历史记录面板', () => {
     expect(view.querySelector('button')).toBeNull();
     expect(steps(view)).toEqual([{ label: t.history.opened, on: true, undone: false }]);
   });
+
+  it('引擎给的“拆开内容组”这一步照样列出来；撤销了的划掉，点它跳回拆开之后', () => {
+    act(() =>
+      editorStore.getState().setHistory('history-doc', [t.history.opened, '拆开内容组'], 0),
+    );
+    const jumps: number[] = [];
+    const view = render(hostWith(jumps));
+    expect(steps(view)).toEqual([
+      { label: '拆开内容组', on: false, undone: true },
+      { label: t.history.opened, on: true, undone: false },
+    ]);
+    act(() => view.querySelector<HTMLButtonElement>('button.mg-history-step')!.click());
+    expect(jumps).toEqual([1]);
+  });
 });

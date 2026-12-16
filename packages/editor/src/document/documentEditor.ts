@@ -154,6 +154,14 @@ export interface DocumentEditor {
    */
   setTextFont?(id: string, change: TextFontChange, feedback?: EditFeedback<TextFontResult>): void;
   /**
+   * 拆开内容组（`edit.explodeForm`，Form XObject）：引擎改不了内容组里面的对象，所以把它拆成页面上一个个单独的对象，
+   * 摆在原来内容组的层级位置上，内容组本身去掉；一条命令、撤销一步（撤销把内容组原样放回来）。页面不先改，拆出来
+   * 的对象随对象列表回来，回来之后选中它们。引擎拒绝（拆开后外观会变、里面是空的、对象太多、这是组件或识别出来的
+   * 文字层、这一页只能添加内容）由 `feedback.failed` 说明原因（可以直接显示）；没给 `feedback` 时由宿主弹框。
+   * 做成了 `feedback.done` 得到拆出来几个对象。
+   */
+  explodeForm?(id: string, feedback?: EditFeedback<{ count: number }>): void;
+  /**
    * 调整层级。页面不先改：引擎可能拒绝（对象分在几段内容流里时跨段挪不了），由宿主告诉用户原因；
    * 新的顺序随对象列表回来。
    */

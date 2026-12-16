@@ -41,6 +41,8 @@ export type { DocSaved } from './generated/DocSaved';
 export type { DocSnapshot } from './generated/DocSnapshot';
 export type { DocSnapshotParams } from './generated/DocSnapshotParams';
 export type { EditDeleteParams } from './generated/EditDeleteParams';
+export type { EditExplodeFormParams } from './generated/EditExplodeFormParams';
+export type { EditExplodeFormResult } from './generated/EditExplodeFormResult';
 export type { EditResult } from './generated/EditResult';
 export type { EditSetStyleParams } from './generated/EditSetStyleParams';
 export type { EditSetTextParams } from './generated/EditSetTextParams';

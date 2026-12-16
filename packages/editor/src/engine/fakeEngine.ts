@@ -2,6 +2,7 @@ import {
   ERROR_CODE,
   EVENT,
   FONT_DOCUMENT_MAX_PAGES,
+  FORM_EXPLODE_MAX_OBJECTS,
   METHOD,
   SEAM_SEAL_MAX_PAGES,
 } from '@magpdf/protocol';
@@ -21,6 +22,8 @@ import type {
   DocSnapshotParams,
   DocumentFont,
   EditDeleteParams,
+  EditExplodeFormParams,
+  EditExplodeFormResult,
   EditResult,
   EditSetStyleParams,
   EditSetTextFontParams,
@@ -114,6 +117,60 @@ export interface FakeObject {
   /** 填充色、描边色（RGB，分量 0–1）；没有就是不填充、不描边 */
   fill?: readonly number[] | undefined;
   readonly stroke?: readonly number[];
+  /** 内容组（`kind` 为 `form`）里面的东西；没有这一项的内容组是空的。 */
+  readonly form?: FakeForm;
+  /** MagPDF 写的 OCR 文字层：`obj.list` 报 `ocrText`，不能拆开 */
+  readonly ocrText?: boolean;
+}
+
+/** 内容组里的一个对象：和页面上的对象一样，只是还没有编号，拆开的时候才排。 */
+export type FakeChild = Omit<FakeObject, 'id'>;
+
+export interface FakeForm {
+  /**
+   * 里面的对象，从下到上。包围盒已经是页面上的位置：假引擎不算内容组的矩阵，拆开时只是把它们按这个先后
+   * 放到页面上内容组原来的层级位置。里面可以再有内容组，一次拆一层。
+   */
+  readonly children: readonly FakeChild[];
+  /** 拆开会让页面走样的原因（括号里的说明）；有这一项时引擎拒绝拆开，和真引擎校验没通过一样 */
+  readonly wontLookSame?: string;
+}
+
+/** `fakeWarpingForm` 的内容组拆开会走样的原因，和真引擎能看出原因时说的一样 */
+export const FAKE_WARP_REASON = '用了透明组';
+
+/**
+ * 假内容组样本：里面一个底框、一条线、一段文字（从下到上），拆开之后外观不变。`id` 是内容组在页面上的编号，
+ * `box` 是它在页面上的位置（`[left, bottom, right, top]`）。`wontLookSame` 有值时拆开会走样（见 {@link FakeForm}）。
+ */
+export function fakeForm(
+  id: number,
+  box: UserBox = [100, 600, 200, 660],
+  wontLookSame?: string,
+): FakeObject {
+  const [left, bottom, right, top] = box;
+  return {
+    id,
+    kind: 'form',
+    bbox: [...box],
+    form: {
+      children: [
+        { kind: 'path', bbox: [...box], fill: [0.9, 0.9, 0.9] },
+        { kind: 'path', bbox: [left, bottom, right, bottom + 1] },
+        {
+          kind: 'text',
+          bbox: [left + 4, top - 18, right - 4, top - 4],
+          text: { content: 'SHIPPER', font: 'Helvetica', size: 12 },
+        },
+      ],
+      ...(wontLookSame === undefined ? {} : { wontLookSame }),
+    },
+  };
+}
+
+/** 拆开会走样的内容组样本（用了透明组）：引擎拒绝拆开，原因跟在话后面。 */
+export function fakeWarpingForm(id: number, box: UserBox = [300, 600, 400, 660]): FakeObject {
+  return fakeForm(id, box, FAKE_WARP_REASON);
 }
 
 /** 假引擎改字时，写不出的字（非 ASCII）换成这个字体，和真引擎的第 3 级一样报“字体已替换”。 */
@@ -290,6 +347,10 @@ interface FakeDocument {
   readonly pages: FakePage[];
   /** 用过的最大页面编号：插入的页接着往下排 */
   lastPageId: number;
+  /** 拆开内容组排过的最大对象编号：拆出来的对象接着往下排，撤销之后也不重用（和真引擎一样） */
+  lastObjectId: number;
+  /** 每一页上次告诉界面时有哪些对象（页面编号 → 对象编号）：`doc.changed` 的 `added`、`removed` 和它比出来 */
+  readonly told: Map<number, readonly number[]>;
   /** 撤销栈：每一步记下受影响的页，以及怎么撤、怎么重做 */
   readonly undo: Step[];
   readonly redo: Step[];
@@ -330,6 +391,8 @@ export class FakeEngine {
       version: 0,
       pages: pages.map((page) => ({ ...page, objects: page.objects.map((o) => ({ ...o })) })),
       lastPageId: Math.max(-1, ...pages.map((page) => page.pageId)),
+      lastObjectId: Math.max(0, ...pages.flatMap((page) => page.objects.map((o) => o.id))),
+      told: new Map(pages.map((page) => [page.pageId, page.objects.map((o) => o.id)])),
       undo: [],
       redo: [],
     });
@@ -429,6 +492,8 @@ export class FakeEngine {
         return this.insertPage(params as PageInsertParams);
       case METHOD.EDIT_DELETE:
         return this.remove(params as EditDeleteParams);
+      case METHOD.EDIT_EXPLODE_FORM:
+        return this.explodeForm(params as EditExplodeFormParams);
       case METHOD.EDIT_SET_STYLE:
         return this.setStyle(params as EditSetStyleParams);
       case METHOD.EDIT_Z_ORDER:
@@ -542,6 +607,7 @@ export class FakeEngine {
           }
         : {}),
       ...(object.image ? { image: { ...object.image } } : {}),
+      ...(object.ocrText ? { ocrText: true } : {}),
     }));
   }
 
@@ -690,6 +756,49 @@ export class FakeEngine {
       .filter((o) => o.image?.seam !== undefined && groups.has(o.image.seam.group))
       .map((o) => o.id);
     return [...new Set([...ids, ...members])];
+  }
+
+  /**
+   * 拆开内容组：它在页面上的位置换成里面的对象（原来的先后），编号接着往下排、不重用撤销掉的。撤销把内容组（编号还是
+   * 原来的）放回原位，重做放回同一批对象（编号不变）。拒绝的情形、错误码和说法照《内容组拆开接口约定》；
+   * 校验用 `wontLookSame` 代替（真引擎要把页面重新生成、渲染、比对）。拒绝时文档、历史记录、版本号都不变。
+   */
+  private explodeForm(params: EditExplodeFormParams): EditExplodeFormResult {
+    const document = this.document(params.docId);
+    const [index, [object]] = [...this.locate(document, params.baseVersion, [params.id])][0]!;
+    if (!object) throw { code: ERROR_CODE.E_OBJECT_NOT_FOUND, message: '对象不存在' };
+    const page = document.pages[index]!;
+    if (object.comp) throw notExplodable('这是一个组件，请在属性面板里改它的参数');
+    if (object.kind !== 'form') {
+      const error: RpcError = {
+        code: ERROR_CODE.E_INVALID_ARGUMENT,
+        message: '这个对象不是内容组',
+      };
+      throw error;
+    }
+    if (object.ocrText) throw notExplodable('识别出来的文字层不能拆开');
+    const children = object.form?.children ?? [];
+    if (children.length === 0) throw notExplodable('这个内容组是空的');
+    if (children.length > FORM_EXPLODE_MAX_OBJECTS) {
+      throw notExplodable(`这个内容组里有 ${children.length} 个对象，太多了，不能拆开`);
+    }
+    const reason = object.form?.wontLookSame;
+    if (reason !== undefined) {
+      throw notExplodable(`拆开后外观会变，不能拆开这个内容组（${reason}）`);
+    }
+
+    const live = document.pages.flatMap((p) => p.objects.map((o) => o.id));
+    const first = Math.max(document.lastObjectId, ...live) + 1;
+    document.lastObjectId = first + children.length - 1;
+    const exploded = children.map((child, i): FakeObject => ({ ...child, id: first + i }));
+    const result = this.commit(document, {
+      label: '拆开内容组',
+      pages: [index],
+      forward: () => page.objects.splice(page.objects.indexOf(object), 1, ...exploded),
+      backward: () =>
+        page.objects.splice(page.objects.indexOf(exploded[0]!), exploded.length, object),
+    });
+    return { version: result.version, ids: exploded.map((o) => o.id) };
   }
 
   /** 旋转页面：显示宽高按转的圈数对调，`rotate` 跟着变；转整圈什么也不做（和真引擎一样）。 */
@@ -1397,7 +1506,18 @@ export class FakeEngine {
       version: document.version,
       changes: pages.flatMap((index) => {
         const page = document.pages[index];
-        return page ? [{ pageId: page.pageId, added: [], removed: [], modified: [] }] : [];
+        if (!page) return [];
+        const before = document.told.get(page.pageId) ?? [];
+        const now = page.objects.map((object) => object.id);
+        document.told.set(page.pageId, now);
+        return [
+          {
+            pageId: page.pageId,
+            added: now.filter((id) => !before.includes(id)),
+            removed: before.filter((id) => !now.includes(id)),
+            modified: [],
+          },
+        ];
       }),
       pagesChanged,
       ...(pagesChanged ? { pages: this.snapshot({ docId: document.docId }).pages } : {}),
@@ -1416,6 +1536,11 @@ function isAdded(object: FakeObject): boolean {
 
 function invalid(detail: string): RpcError {
   return { code: ERROR_CODE.E_INVALID_ARGUMENT, message: '参数不合法', data: { detail } };
+}
+
+/** 内容组拆不了：和真引擎一样报 `E_FORM_NOT_EXPLODABLE`，`message` 是给用户看的原因。 */
+function notExplodable(message: string): RpcError {
+  return { code: ERROR_CODE.E_FORM_NOT_EXPLODABLE, message };
 }
 
 /** 骑缝章的参数检查没过：和真引擎一样报 `E_COMP_INVALID`，`data.checks[0]` 标出是哪个参数、为什么。 */

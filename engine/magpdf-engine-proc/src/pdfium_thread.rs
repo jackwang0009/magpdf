@@ -125,6 +125,10 @@ pub enum EditOp {
         /// `ids` 里有骑缝章分片的，把同一组在整份文档里的其他分片也一起删掉（见 `Session::delete_with_seam_group`）。
         with_seam_group: bool,
     },
+    /// 拆开内容组（Form XObject）：里面的对象变成页面上单独的对象（见 `Session::explode_form`）。
+    ExplodeForm {
+        id: ObjectId,
+    },
     /// 置入组件，左上角放在 `at`。没给的参数用默认值。
     PlaceComponent {
         page_id: u32,
@@ -329,6 +333,15 @@ pub struct Edited {
     pub pages: Option<Vec<PageShape>>,
     /// 盖骑缝章：各页那一片的对象编号和这一组的标识。别的命令是 `None`。
     pub seam: Option<SeamPlaced>,
+    /// 拆开内容组：拆出来的各个对象的编号，从下到上。别的命令是 `None`。
+    pub exploded: Option<Vec<ObjectId>>,
+}
+
+/// 一条修改做完之后，变化（[`Change`]）之外还要带回去的东西。
+#[derive(Debug, Default)]
+struct EditExtras {
+    seam: Option<SeamPlaced>,
+    exploded: Option<Vec<ObjectId>>,
 }
 
 /// 对 PDFium 线程的请求。
@@ -1313,7 +1326,7 @@ impl PdfiumState {
                 reply,
             } => {
                 // 修改已经做了，页面列表取不出来也不算命令失败：不带列表，界面自己再问
-                let outcome = self.edit(doc_id, base_version, op).map(|(change, seam)| {
+                let outcome = self.edit(doc_id, base_version, op).map(|(change, extras)| {
                     self.forget_fonts(doc_id, &change);
                     let pages = change
                         .pages_changed
@@ -1322,7 +1335,8 @@ impl PdfiumState {
                     Edited {
                         change,
                         pages,
-                        seam,
+                        seam: extras.seam,
+                        exploded: extras.exploded,
                     }
                 });
                 // 修改命令会先校验它碰到的页；刚得出的结论（不管命令成没成）也要让界面知道。
@@ -1872,13 +1886,13 @@ impl PdfiumState {
         Ok((d, page_id as usize))
     }
 
-    /// 做一条修改。盖骑缝章时除了变化，还给各页那一片的编号和这一组的标识。
+    /// 做一条修改。盖骑缝章时除了变化，还给各页那一片的编号和这一组的标识；拆开内容组时还给拆出来的对象的编号。
     fn edit(
         &mut self,
         doc_id: u32,
         base_version: Option<u64>,
         op: EditOp,
-    ) -> std::result::Result<(Change, Option<SeamPlaced>), EngineError> {
+    ) -> std::result::Result<(Change, EditExtras), EngineError> {
         let session = &mut self.find_mut(doc_id)?.session;
         if let Some(base) = base_version
             && base != session.version()
@@ -1888,7 +1902,7 @@ impl PdfiumState {
                 base,
             });
         }
-        let mut seam = None;
+        let mut extras = EditExtras::default();
         let change = match op {
             EditOp::Transform { ids, matrix } => session.transform(&ids, matrix)?,
             EditOp::FillRgb { ids, r, g, b } => session.set_fill_rgb(&ids, r, g, b)?,
@@ -1902,6 +1916,11 @@ impl PdfiumState {
                 } else {
                     session.delete(&ids)?
                 }
+            }
+            EditOp::ExplodeForm { id } => {
+                let (ids, change) = session.explode_form(id)?;
+                extras.exploded = Some(ids);
+                change
             }
             EditOp::PlaceComponent {
                 page_id,
@@ -1946,7 +1965,7 @@ impl PdfiumState {
                 let pages = live_pages(session, doc_id, &page_ids)?;
                 let (placed, change) =
                     session.place_seam_seal(&pages, &picture, edge, width, top)?;
-                seam = Some(placed);
+                extras.seam = Some(placed);
                 change
             }
             EditOp::OcrLayer { page_id, layer } => {
@@ -2012,7 +2031,7 @@ impl PdfiumState {
                 session.move_pages(&pages, to)?
             }
         };
-        Ok((change, seam))
+        Ok((change, extras))
     }
 
     fn render_tile(

@@ -29,14 +29,14 @@ use magpdf_ipc::messages::{
     self, BenchEngineParams, Check, CheckSeverity, Color, ColorSpace, CompPlaceParams,
     CompPlaceResult, CompUpdateParams, ComponentInfo, ComponentValues, DocChanged, DocCloseParams,
     DocInfo, DocOpenParams, DocSaveParams, DocSaveResult, DocSaved, DocSnapshot, DocSnapshotParams,
-    EchoParams, EditDeleteParams, EditResult, EditSetStyleParams, EditSetTextParams,
-    EditSetTextResult, EditTransformParams, EditZOrderParams, ErrorCode, Fidelity,
-    FidelityCheckParams, FidelityResult, HelloParams, HelloResult, HistoryJumpParams, HistoryList,
-    HistoryParams, JsonValue, LayerMode, OBJ_LIST_MAX, ObjDetail, ObjDetailKind, ObjGetParams,
-    ObjHitTestParams, ObjListParams, PageChange, PageInfo, PingParams, RenderTilesParams,
-    RenderTilesResult, Request, RequestId, Response, RoundtripParams, RoundtripResult, RpcError,
-    SaveMode, StallParams, StyleDetail, TextDetail, TileCoord, TileFetchParams, TileFetchResult,
-    ZOrderOp, method,
+    EchoParams, EditDeleteParams, EditExplodeFormParams, EditExplodeFormResult, EditResult,
+    EditSetStyleParams, EditSetTextParams, EditSetTextResult, EditTransformParams,
+    EditZOrderParams, ErrorCode, Fidelity, FidelityCheckParams, FidelityResult, HelloParams,
+    HelloResult, HistoryJumpParams, HistoryList, HistoryParams, JsonValue, LayerMode, OBJ_LIST_MAX,
+    ObjDetail, ObjDetailKind, ObjGetParams, ObjHitTestParams, ObjListParams, PageChange, PageInfo,
+    PingParams, RenderTilesParams, RenderTilesResult, Request, RequestId, Response,
+    RoundtripParams, RoundtripResult, RpcError, SaveMode, StallParams, StyleDetail, TextDetail,
+    TileCoord, TileFetchParams, TileFetchResult, ZOrderOp, method,
 };
 use magpdf_ipc::shm::{self, Layout, MappedRegion};
 use magpdf_ipc::{PROTOCOL_VERSION, pipe, pump};
@@ -939,6 +939,19 @@ async fn handle_request(
                 with_seam_group: p.with_seam_group.unwrap_or(false),
             };
             apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
+        }
+        method::EDIT_EXPLODE_FORM => {
+            let p: EditExplodeFormParams = decode(params)?;
+            let op = EditOp::ExplodeForm { id: ObjectId(p.id) };
+            let edited = run_edit_full(engine, p.doc_id, Some(p.base_version), op, out).await?;
+            let ids = edited
+                .exploded
+                .ok_or_else(|| ErrorCode::Internal.error_with("拆开之后找不到拆出来的对象"))?;
+            let result = EditExplodeFormResult {
+                version: wire_version(edited.change.version),
+                ids: ids.iter().map(|id| id.0).collect(),
+            };
+            Ok(Some(frame::response_ok(id, &result)))
         }
         method::PAGE_DELETE => {
             let p: messages::PageDeleteParams = decode(params)?;
@@ -2010,6 +2023,7 @@ fn map_engine_error(e: EngineError) -> RpcError {
         | EditError::Argument(_)
         | EditError::FontUnusable(_)
         | EditError::FontNotEmbeddable(_)
+        | EditError::FormNotExplodable(_)
         | EditError::ReorderAcrossStreams { .. }
         | EditError::Pages(_)),
     ) = &e
@@ -2070,6 +2084,7 @@ fn edit_error_code(error: &EditError) -> ErrorCode {
         EditError::Argument(_) => ErrorCode::InvalidArgument,
         EditError::FontUnusable(_) => ErrorCode::FontUnusable,
         EditError::FontNotEmbeddable(_) => ErrorCode::FontNotEmbeddable,
+        EditError::FormNotExplodable(_) => ErrorCode::FormNotExplodable,
         EditError::OcrLayer(_) | EditError::Pages(_) => ErrorCode::InvalidArgument,
         EditError::Source(source) => open_error_code(source, false),
         EditError::Pdfium(_) | EditError::NoFill => ErrorCode::Internal,
@@ -2249,5 +2264,41 @@ mod tests {
                 "原因在 message 里，不放 data：{mapped:?}"
             );
         }
+    }
+
+    /// 内容组拆不开：4004，原因（写给用户看的）放在 `message` 里；不是内容组、对象不在、这一页不能改各用各的码。
+    #[test]
+    fn explode_errors_map_to_their_own_codes_with_the_reason_as_message() {
+        for (error, code) in [
+            (
+                EditError::FormNotExplodable("这个内容组是空的".to_owned()),
+                ErrorCode::FormNotExplodable,
+            ),
+            (
+                EditError::Argument("这个对象不是内容组".to_owned()),
+                ErrorCode::InvalidArgument,
+            ),
+            (EditError::NoObject(ObjectId(7)), ErrorCode::ObjectNotFound),
+            (
+                EditError::PageNotEditable {
+                    page: 0,
+                    reason: "这一页的内容流与别处共用",
+                },
+                ErrorCode::PageOverlayOnly,
+            ),
+        ] {
+            let message = error.to_string();
+            let mapped = map_engine_error(EngineError::Edit(error));
+            assert_eq!(mapped.code, code.code(), "{message}");
+        }
+        let error = EditError::FormNotExplodable("这个内容组是空的".to_owned());
+        let message = error.to_string();
+        let mapped = map_engine_error(EngineError::Edit(error));
+        assert_eq!(mapped.message, message);
+        assert_eq!(mapped.message, "这个内容组是空的");
+        assert!(
+            mapped.data.is_none(),
+            "原因在 message 里，不放 data：{mapped:?}"
+        );
     }
 }

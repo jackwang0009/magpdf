@@ -412,3 +412,99 @@ describe('图层面板：骑缝章的分片', () => {
     expect(rows(view)).toHaveLength(3);
   });
 });
+
+describe('图层面板：右键拆开内容组', () => {
+  /** 从下到上：内容组 f1、路径 a、识别出来的文字层 o1、内容组 f2 */
+  const withForms = (overlayOnly = false) =>
+    act(() => {
+      const state = editorStore.getState();
+      const snapshot = state.documents['layers-doc']!.snapshot;
+      const { overlayOnly: _before, ...page } = snapshot.pages[0]!;
+      state.updateSnapshot('layers-doc', {
+        ...snapshot,
+        pages: [
+          {
+            ...page,
+            ...(overlayOnly ? { overlayOnly: { reason: '测试' } } : {}),
+            objects: [
+              { id: 'f1', type: 'form', name: '内容组 1', bbox: box },
+              { id: 'a', type: 'path', name: '框 a', bbox: box },
+              { id: 'o1', type: 'form', name: '文字层', bbox: box, ocrText: true },
+              { id: 'f2', type: 'form', name: '内容组 2', bbox: box },
+            ],
+          },
+        ],
+      });
+    });
+  /** 宿主：修改入口会拆开内容组，记下收到的对象 */
+  function explodingHost() {
+    const explodes: string[] = [];
+    const { host } = recordingHost();
+    host.documentEditor('layers-doc')!.explodeForm = (id) => explodes.push(id);
+    return { host, explodes };
+  }
+  const items = () => [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
+  const explodeItem = () => items().find((i) => i.textContent === t.menuItems.explodeForm);
+
+  it('右键内容组：菜单里除了删除还有“拆开内容组”，点了拆开这个内容组并收起菜单', () => {
+    withForms();
+    const { host, explodes } = explodingHost();
+    const view = render(host);
+    fire(row(view, '内容组 1'), 'contextmenu');
+    expect(items().map((item) => item.textContent)).toEqual([
+      t.menuItems.delete,
+      t.menuItems.explodeForm,
+    ]);
+    expect(explodeItem()!.disabled).toBe(false);
+    act(() => explodeItem()!.click());
+    expect(explodes).toEqual(['f1']);
+    expect(editorStore.getState().statusMessage?.text).toBe(t.form.exploding);
+    expect(items()).toEqual([]);
+  });
+
+  it('右键别的对象（路径、识别出来的文字层）：灰着，点了没反应', () => {
+    withForms();
+    const { host, explodes } = explodingHost();
+    const view = render(host);
+    for (const name of ['框 a', '文字层']) {
+      fire(row(view, name), 'contextmenu');
+      expect(explodeItem()!.disabled).toBe(true);
+      act(() => explodeItem()!.click());
+    }
+    expect(explodes).toEqual([]);
+  });
+
+  it('图层面板里锁定、隐藏的内容组：灰着', () => {
+    withForms();
+    act(() => {
+      const state = editorStore.getState();
+      state.setLocked('layers-doc', ['f1'], true);
+      state.setHidden('layers-doc', ['f2'], true);
+    });
+    const { host, explodes } = explodingHost();
+    const view = render(host);
+    for (const name of ['内容组 1', '内容组 2']) {
+      fire(row(view, name), 'contextmenu');
+      expect(explodeItem()!.disabled).toBe(true);
+      act(() => explodeItem()!.click());
+    }
+    expect(explodes).toEqual([]);
+  });
+
+  it('只能叠加内容的页、模拟文档（没有修改入口）：灰着', () => {
+    withForms(true);
+    const { host, explodes } = explodingHost();
+    let view = render(host);
+    fire(row(view, '内容组 1'), 'contextmenu');
+    expect(explodeItem()!.disabled).toBe(true);
+    act(() => explodeItem()!.click());
+    expect(explodes).toEqual([]);
+    act(() => root?.unmount());
+    container?.remove();
+
+    withForms(false);
+    view = render();
+    fire(row(view, '内容组 1'), 'contextmenu');
+    expect(explodeItem()!.disabled).toBe(true);
+  });
+});

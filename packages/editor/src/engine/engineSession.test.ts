@@ -1624,6 +1624,28 @@ describe('EngineSession：引擎推送的变化', () => {
     expect(snapshot()).toBe(settled);
   });
 
+  it('引擎说没了的对象马上去掉，选区也跟着去掉，不等新的对象列表；去掉又加回来的留着', async () => {
+    const { engine, store, snapshot } = await attached();
+    const ids = () => snapshot().pages[0]!.objects.map((object) => object.id);
+    const before = ids();
+    expect(before.length).toBeGreaterThan(1);
+    const [first, second] = before.map((id) => Number(id.split('-')[1]));
+    store.getState().setSelection('engine-1', [before[0]!, before[1]!]);
+    const release = engine.transport.hold(METHOD.OBJ_LIST);
+    engine.transport.emit(EVENT.DOC_CHANGED, {
+      docId: 1,
+      version: 1,
+      changes: [{ pageId: 20, added: [second!], removed: [first!, second!], modified: [] }],
+      pagesChanged: false,
+    });
+    // 同一下就换好：版本号变了的那一刻，不在了的对象已经不在
+    expect(snapshot().version).toBe(1);
+    expect(ids()).toEqual(before.slice(1));
+    expect(store.getState().documents['engine-1']!.selection).toEqual([before[1]]);
+    release();
+    await flush();
+  });
+
   it('引擎说了画面变在哪里：记成这一页修订号的变化范围（页面坐标）；下次没说就整页重画', async () => {
     const { engine, snapshot } = await attached();
     const before = snapshot().pages[0]!;

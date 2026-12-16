@@ -43,6 +43,7 @@ export const zhCN = {
     duplicate: '复制对象',
     group: '编组',
     ungroup: '取消编组',
+    explodeForm: '拆开内容组',
     bringForward: '上移一层',
     sendBackward: '下移一层',
     bringToFront: '置顶',
@@ -623,6 +624,16 @@ export const zhCN = {
       onlySelected: '只删选中的',
       cancel: '取消',
     },
+  },
+  /** 拆开内容组（Form XObject，《交互设计》2.1）：引擎改不了内容组里面的对象，只能拆开 */
+  form: {
+    /** 属性面板里按钮下面的说明 */
+    explodeHint: '拆开后，里面的对象可以单独选中和修改。拆开后不再合回去，可以撤销。',
+    /** 引擎要把拆开后的页面重新生成、渲染、比对，可能要一两秒 */
+    exploding: '正在拆开内容组…',
+    exploded: '已拆开内容组：{n} 个对象可以单独修改（Ctrl+Z 撤销）',
+    /** 和 `canvas.textOverlayOnly` 一个说法：这一页的原有内容不能动 */
+    overlayOnly: '这一页只能添加内容，无法拆开原有的内容组',
   },
   /** 组件参数的检查（和引擎 `component.rs` 一致） */
   objectTypes: {

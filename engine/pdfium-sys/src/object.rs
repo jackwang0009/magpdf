@@ -4,6 +4,7 @@ use std::marker::PhantomData;
 use crate::error::{Error, Result};
 use crate::font::Font;
 use crate::geom::{Matrix, Rect, Rgba};
+use crate::page::DetachedObject;
 use crate::raw;
 
 /// 页面对象类型，对应 `FPDF_PAGEOBJ_*`。
@@ -318,6 +319,116 @@ impl PageObject<'_> {
     pub fn form_objects(&self) -> impl Iterator<Item = PageObject<'_>> + '_ {
         (0..self.form_object_count()).filter_map(move |i| self.form_object(i))
     }
+
+    /// 把 Form 里的一个子对象摘出来（`FPDFFormObj_RemoveObject`），所有权交给调用方。
+    ///
+    /// `self` 必须是 Form 对象，`child` 必须是用 [`PageObject::form_object`] 从它里面取到的子对象，
+    /// 否则返回错误。摘下之后：
+    ///
+    /// - 这个 Form 少了一个子对象，之后的子对象下标往前挪，之前取到的下标要重新取；
+    /// - 传进来的 `child`（以及它的拷贝）不能再用，要用返回的 [`DetachedObject`]；
+    /// - 子对象的矩阵、剪切路径还是它在 Form 里的坐标（Form 空间）。移到页面上要自己乘 Form 对象的矩阵，
+    ///   路径点、文字位置用 [`PageObject::transform`]，剪切路径用 [`PageObject::transform_clip_path`]；
+    /// - 子对象不再依赖这份 Form 所在的页面：页面关掉之后它仍然可以插进别的页面。
+    ///
+    /// 只在内存里摘：Form 的内容流不会跟着改，`FPDFPage_GenerateContent` 也不会重写它。
+    pub fn form_remove_object(&self, child: PageObject<'_>) -> Result<DetachedObject> {
+        if self.kind() != ObjectKind::Form {
+            return Err(Error::PageObject);
+        }
+        let child = child.raw_handle();
+        // SAFETY: self 是有效的 Form 对象，child 是调用方从它里面取到的子对象；
+        // 成功时所有权交给调用方，失败时什么也没变。
+        let ok = unsafe { raw::FPDFFormObj_RemoveObject(self.handle, child) };
+        if ok == 0 {
+            return Err(Error::PageObject);
+        }
+        // SAFETY: child 已从 Form 摘下，不再属于任何页面或 Form，由 DetachedObject 接管并负责销毁。
+        Ok(DetachedObject::adopt(unsafe {
+            PageObject::from_raw(child)
+        }))
+    }
+
+    /// 变换对象的剪切路径（`FPDFPageObj_TransformClipPath`），不动对象本身。
+    ///
+    /// [`PageObject::transform`] 只动对象自己的路径点和矩阵，剪切路径不跟着走；把对象从一个坐标系
+    /// 搬到另一个坐标系（比如把 Form 里的子对象搬到页面上）时，两个都要变换，对象才还在原来的剪切里面。
+    /// 对象没有剪切路径时什么也不做。剪切路径是几个对象共用的数据，这里只改这个对象自己的那一份。
+    pub fn transform_clip_path(&self, matrix: Matrix) {
+        // SAFETY: handle 有效；该 API 无返回值，对象没有剪切路径时直接返回。
+        unsafe {
+            raw::FPDFPageObj_TransformClipPath(
+                self.handle,
+                f64::from(matrix.a),
+                f64::from(matrix.b),
+                f64::from(matrix.c),
+                f64::from(matrix.d),
+                f64::from(matrix.e),
+                f64::from(matrix.f),
+            );
+        }
+    }
+
+    /// 对象的剪切路径有几条（`FPDFClipPath_CountPaths`）。没有剪切时是 0。
+    ///
+    /// PDFium 解析内容流时会去掉包得住对象的单个矩形剪切，所以 0 不等于内容流里没有写剪切。
+    pub fn clip_path_count(&self) -> usize {
+        // SAFETY: handle 有效；返回的剪切路径归对象所在的页面，不需要释放，没有剪切时是 NULL。
+        let clip = unsafe { raw::FPDFPageObj_GetClipPath(self.handle) };
+        if clip.is_null() {
+            return 0;
+        }
+        // SAFETY: clip 非空且有效。
+        let count = unsafe { raw::FPDFClipPath_CountPaths(clip) };
+        usize::try_from(count).unwrap_or(0)
+    }
+
+    /// 所有剪切路径的点（含曲线的控制点）的外接矩形，坐标系和对象的路径点一样。
+    /// 没有剪切路径（或者里面一个点也读不到）时返回 `None`。
+    ///
+    /// 只看点的范围，不求剪切路径的交集，也不判断路径是不是闭合：够用来判断“剪切跟着对象搬过没有”。
+    pub fn clip_path_bounds(&self) -> Option<Rect> {
+        // SAFETY: handle 有效；返回的剪切路径归对象所在的页面，不需要释放，没有剪切时是 NULL。
+        let clip = unsafe { raw::FPDFPageObj_GetClipPath(self.handle) };
+        if clip.is_null() {
+            return None;
+        }
+        // SAFETY: clip 非空且有效。
+        let paths = unsafe { raw::FPDFClipPath_CountPaths(clip) };
+        let mut bounds: Option<Rect> = None;
+        for path in 0..paths.max(0) {
+            // SAFETY: clip 有效，path 在 [0, CountPaths) 里。
+            let segments = unsafe { raw::FPDFClipPath_CountPathSegments(clip, path) };
+            for index in 0..segments.max(0) {
+                // SAFETY: path、index 都在范围内；返回的线段归剪切路径，不需要释放。
+                let segment = unsafe { raw::FPDFClipPath_GetPathSegment(clip, path, index) };
+                if segment.is_null() {
+                    continue;
+                }
+                let (mut x, mut y) = (0f32, 0f32);
+                // SAFETY: segment 非空且有效，x、y 是有效的输出位置。
+                let ok = unsafe { raw::FPDFPathSegment_GetPoint(segment, &mut x, &mut y) };
+                if ok == 0 {
+                    continue;
+                }
+                bounds = Some(match bounds {
+                    None => Rect {
+                        left: x,
+                        bottom: y,
+                        right: x,
+                        top: y,
+                    },
+                    Some(b) => Rect {
+                        left: b.left.min(x),
+                        bottom: b.bottom.min(y),
+                        right: b.right.max(x),
+                        top: b.top.max(y),
+                    },
+                });
+            }
+        }
+        bounds
+    }
 }
 
 fn to_rgba(r: c_uint, g: c_uint, b: c_uint, a: c_uint) -> Rgba {
@@ -327,5 +438,211 @@ fn to_rgba(r: c_uint, g: c_uint, b: c_uint, a: c_uint) -> Rgba {
         g: clamp(g),
         b: clamp(b),
         a: clamp(a),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::ObjectKind;
+    use crate::{Document, Library, Matrix, Rect};
+
+    /// 同一进程只能有一个 Library，用到 PDFium 的测试串行跑。
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    /// 拼一份交叉引用表正确的 PDF：对象号从 1 开始，按顺序给。
+    fn build_pdf(objects: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (index, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+        out.extend_from_slice(b"0000000000 65535 f \n");
+        for offset in offsets {
+            out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
+        let mut body = format!("<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes();
+        body.extend_from_slice(data);
+        body.extend_from_slice(b"\nendstream");
+        body
+    }
+
+    /// 一页 200×100，页面上把 `/Fm1` 放大一倍画在 (10, 5)，外面包着一层可选内容的标记内容（`/OC … BDC`）。
+    /// Form 的 BBox 是 40×20，里面三个路径：红块、蓝块、一块被 `(5,5)-(15,15)` 剪切的绿块（第 2 个子对象）。
+    fn sample() -> Vec<u8> {
+        build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R \
+              /Resources << /XObject << /Fm1 5 0 R >> /Properties << /MC0 6 0 R >> >> >>"
+                .to_vec(),
+            stream("", b"/OC /MC0 BDC q 2 0 0 2 10 5 cm /Fm1 Do Q EMC"),
+            stream(
+                "/Type /XObject /Subtype /Form /BBox [0 0 40 20]",
+                b"1 0 0 rg 0 0 20 10 re f 0 0 1 rg 20 10 20 10 re f \
+                  q 5 5 10 10 re W n 0 1 0 rg 0 0 40 20 re f Q",
+            ),
+            b"<< /Type /OCG /Name (Layer) >>".to_vec(),
+        ])
+    }
+
+    fn translate(e: f32, f: f32) -> Matrix {
+        Matrix {
+            e,
+            f,
+            ..Matrix::IDENTITY
+        }
+    }
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 0.01
+    }
+
+    #[test]
+    fn a_removed_child_is_owned_by_the_caller_and_leaves_the_form() {
+        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let lib = Library::init().expect("PDFium");
+        let doc = Document::load_bytes(&lib, sample(), None).expect("打开");
+        let page = doc.keep_page(0).expect("页");
+        let form = page.object(0).expect("Form");
+        assert_eq!(form.kind(), ObjectKind::Form);
+        assert_eq!(form.form_object_count(), 3);
+        // 外面的标记内容在 Form 对象身上，不在它里面的子对象身上。
+        assert!(form.has_mark("OC"));
+        assert!(!form.has_mark("MagComponent"));
+        assert!(!form.form_object(0).expect("子对象").has_mark("OC"));
+
+        let child = form.form_object(1).expect("子对象");
+        let child_bounds = child.bounds().expect("范围");
+        let mut detached = form.form_remove_object(child).expect("摘出来");
+        assert_eq!(form.form_object_count(), 2);
+        // 摘出来的对象在 Form 空间里：蓝块 (20,10)-(40,20)，还没乘 Form 对象的矩阵。
+        let bounds = detached.as_object().bounds().expect("范围");
+        assert!(close(bounds.left, child_bounds.left) && close(bounds.left, 20.0));
+        assert!(close(bounds.top, 20.0));
+
+        // 插进页面：成为页面上的普通对象，画在 Form 后面一层。
+        page.attach(&mut detached, 1).expect("插入");
+        assert_eq!(page.object_count(), 2);
+        let inserted = page.object(1).expect("新对象");
+        assert_eq!(inserted.kind(), ObjectKind::Path);
+        assert_eq!(page.object(0).expect("Form").form_object_count(), 2);
+    }
+
+    #[test]
+    fn removing_from_a_non_form_or_a_stranger_fails() {
+        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let lib = Library::init().expect("PDFium");
+        let doc = Document::load_bytes(&lib, sample(), None).expect("打开");
+        let page = doc.keep_page(0).expect("页");
+        let form = page.object(0).expect("Form");
+        let other = doc.load_page(0).expect("另一份");
+        let other_form = other.object(0).expect("Form");
+        let stranger = other_form.form_object(0).expect("子对象");
+        // 子对象不在这个 Form 里：PDFium 不认，什么也不变。
+        assert!(form.form_remove_object(stranger).is_err());
+        assert_eq!(form.form_object_count(), 3);
+        assert_eq!(other_form.form_object_count(), 3);
+        // 路径对象不是 Form。
+        let child = form.form_object(0).expect("子对象");
+        assert!(child.form_remove_object(child).is_err());
+        assert_eq!(form.form_object_count(), 3);
+    }
+
+    #[test]
+    fn two_parses_of_one_page_hold_independent_forms() {
+        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let lib = Library::init().expect("PDFium");
+        let doc = Document::load_bytes(&lib, sample(), None).expect("打开");
+        let page = doc.keep_page(0).expect("页");
+        let main_form = page.object(0).expect("Form");
+        {
+            let other = doc.load_page(0).expect("另一份");
+            let other_form = other.object(0).expect("Form");
+            assert_eq!(other_form.form_object_count(), 3);
+            while other_form.form_object_count() > 0 {
+                let child = other_form.form_object(0).expect("子对象");
+                other_form.form_remove_object(child).expect("摘");
+            }
+        }
+        // 另一份关掉之后，主页上的 Form 仍是完整的。
+        assert_eq!(main_form.form_object_count(), 3);
+        assert_eq!(page.object_count(), 1);
+    }
+
+    #[test]
+    fn the_clip_path_moves_only_when_it_is_transformed_with_the_object() {
+        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let lib = Library::init().expect("PDFium");
+        let doc = Document::load_bytes(&lib, sample(), None).expect("打开");
+        let page = doc.load_page(0).expect("页");
+        let form = page.object(0).expect("Form");
+        // 红块、蓝块都在 BBox 里面，没有剪切路径；绿块被 (5,5)-(15,15) 剪切。
+        assert_eq!(form.form_object(0).expect("红块").clip_path_count(), 0);
+        assert!(
+            form.form_object(0)
+                .expect("红块")
+                .clip_path_bounds()
+                .is_none()
+        );
+        let green = form.form_object(2).expect("绿块");
+        assert!(green.clip_path_count() >= 1);
+        let clip = green.clip_path_bounds().expect("剪切范围");
+        assert!(close(clip.left, 5.0) && close(clip.bottom, 5.0), "{clip:?}");
+        assert!(close(clip.right, 15.0) && close(clip.top, 15.0), "{clip:?}");
+
+        let matrix = form.matrix().expect("Form 矩阵");
+        assert!(close(matrix.a, 2.0) && close(matrix.e, 10.0) && close(matrix.f, 5.0));
+        let detached = form.form_remove_object(green).expect("摘出来");
+        let child = detached.as_object();
+        child.transform(matrix).expect("变换");
+        // 只变换对象：剪切路径还在 Form 空间里。
+        let unmoved: Rect = child.clip_path_bounds().expect("剪切范围");
+        assert!(
+            close(unmoved.left, 5.0) && close(unmoved.right, 15.0),
+            "{unmoved:?}"
+        );
+        child.transform_clip_path(matrix);
+        let moved = child.clip_path_bounds().expect("剪切范围");
+        // 先放大一倍再平移 (10, 5)：(5,5)-(15,15) 变成 (20,15)-(40,35)。
+        assert!(
+            close(moved.left, 20.0) && close(moved.bottom, 15.0),
+            "{moved:?}"
+        );
+        assert!(
+            close(moved.right, 40.0) && close(moved.top, 35.0),
+            "{moved:?}"
+        );
+        // 对象自己也在页面坐标里：整块绿色 (0,0)-(40,20) 变成 (10,5)-(90,45)。
+        let bounds = child.bounds().expect("范围");
+        assert!(
+            close(bounds.left, 10.0) && close(bounds.right, 90.0),
+            "{bounds:?}"
+        );
+        // 再平移一次：剪切跟着走，其余的对象不受影响。
+        child.transform_clip_path(translate(100.0, 0.0));
+        let shifted = child.clip_path_bounds().expect("剪切范围");
+        assert!(
+            close(shifted.left, 120.0) && close(shifted.right, 140.0),
+            "{shifted:?}"
+        );
+        assert_eq!(form.form_object(1).expect("蓝块").clip_path_count(), 0);
     }
 }

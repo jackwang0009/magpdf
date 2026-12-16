@@ -671,6 +671,22 @@
   font-size: var(--mg-font-size-small);
   line-height: 1.5;
 }
+/* 属性面板里的操作按钮（拆开内容组）：占满一行，说明文字在它下面 */
+.mg-props-action {
+  width: 100%;
+  min-height: 24px;
+  border: 1px solid var(--mg-line);
+  border-radius: 3px;
+  background: var(--mg-cell-background);
+  color: var(--mg-text);
+  font: inherit;
+}
+.mg-props-action:hover:not(:disabled) {
+  background: var(--mg-control-active);
+}
+.mg-props-action:disabled {
+  opacity: 0.5;
+}
 /* 组件参数：标签一列，输入框占满另一列 */
 .mg-props-form {
   display: grid;

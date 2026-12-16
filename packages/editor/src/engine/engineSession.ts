@@ -17,6 +17,8 @@ import type {
   DocSnapshot,
   DocSnapshotParams,
   EditDeleteParams,
+  EditExplodeFormParams,
+  EditExplodeFormResult,
   EditResult,
   EditSetStyleParams,
   EditSetTextFontParams,
@@ -307,8 +309,11 @@ interface EngineDocument {
   pageWaiters: { readonly version: number; readonly resolve: () => void }[];
   /** 修改命令排着队一条一条发：后一条要带上前一条之后的版本号 */
   queue: Promise<void>;
-  /** 刚置入的组件：它出现在对象列表里的时候选中它 */
-  selectWhenListed: string | null;
+  /**
+   * 刚做出来的对象（置入的组件、骑缝章的第一条、拆开内容组拆出来的对象）：它们都出现在对象列表里的时候选中。
+   * 都在同一页上，所以一次对象列表里要么都有，要么都没有。
+   */
+  selectWhenListed: readonly string[] | null;
   /** 历史记录：`loading` 在取，`stale` 在取的那份回来之后还要再取一次 */
   history: 'idle' | 'loading' | 'stale';
   readonly provider: EngineTileProvider;
@@ -1626,9 +1631,9 @@ export class EngineSession implements EditorHost {
       const objects = summaries.map((summary) => toPageObject(at, summary, matrix));
       this.patchObjects(document, new Map([[at, () => objects]]));
       const wanted = document.selectWhenListed;
-      if (wanted && objects.some((object) => object.id === wanted)) {
+      if (wanted && wanted.every((id) => objects.some((object) => object.id === id))) {
         document.selectWhenListed = null;
-        this.store.getState().setSelection(document.id, [wanted]);
+        this.store.getState().setSelection(document.id, wanted);
       }
     } catch (error) {
       if (page.loading === turn) page.loading = 0;
@@ -1685,6 +1690,8 @@ export class EngineSession implements EditorHost {
       documentFonts: (pages) => this.documentFonts(id, pages),
       setTextFont: (objectId, change, feedback) =>
         on((document) => this.setTextFont(document, objectId, change, feedback)),
+      explodeForm: (objectId, feedback) =>
+        on((document) => this.explodeForm(document, objectId, feedback)),
       reorder: (objectIds, op) => on((document) => this.reorder(document, objectIds, op)),
       undo: () => on((document) => this.stepHistory(document, METHOD.HISTORY_UNDO)),
       redo: () => on((document) => this.stepHistory(document, METHOD.HISTORY_REDO)),
@@ -1944,15 +1951,27 @@ export class EngineSession implements EditorHost {
   }
 
   private selectPlacedObject(document: EngineDocument, index: number, engineId: number): void {
-    // 放的那一页在等的时候删掉了
-    if (index < 0) return;
-    const id = objectId(index, engineId);
+    this.selectPlacedObjects(document, index, [engineId]);
+  }
+
+  /**
+   * 选中刚做出来的对象（引擎编号 `created`，都在第 `index` 页上）：已经在对象列表里就马上选，还没有就等它们
+   * 都列出来再选（`loadPage`）。
+   */
+  private selectPlacedObjects(
+    document: EngineDocument,
+    index: number,
+    created: readonly number[],
+  ): void {
+    // 页在等的时候删掉了，或者什么也没做出来
+    if (index < 0 || created.length === 0) return;
+    const ids = created.map((engineId) => objectId(index, engineId));
     const state = this.store.getState();
-    const listed = state.documents[document.id]?.snapshot.pages[index]?.objects.some(
-      (object) => object.id === id,
-    );
-    if (listed) state.setSelection(document.id, [id]);
-    else document.selectWhenListed = id;
+    const objects = state.documents[document.id]?.snapshot.pages[index]?.objects;
+    const listed =
+      objects !== undefined && ids.every((id) => objects.some((object) => object.id === id));
+    if (listed) state.setSelection(document.id, ids);
+    else document.selectWhenListed = ids;
   }
 
   private updateComponent(
@@ -2069,6 +2088,60 @@ export class EngineSession implements EditorHost {
           },
         );
         feedback?.done?.({ font: result.font, size: result.size });
+      },
+      feedback,
+    );
+  }
+
+  /**
+   * 拆开内容组（`edit.explodeForm`）。界面上不先改：拆出来的对象随 `doc.changed` 回来，列出来之后选中它们。
+   * 页序号在这里换成页本身，排队等着的时候页挪了位置，选中的还是原来那一页上的。引擎拒绝（拆开后外观会变、是
+   * 组件或识别出来的文字层、里面是空的或太多……，4004）时说的原因已经是写给用户看的话，原样交给
+   * `feedback.failed`；只有“这一页只能添加内容”（3004）换成界面别处用的那一句。
+   */
+  private explodeForm(
+    document: EngineDocument,
+    id: string,
+    feedback?: EditFeedback<{ count: number }>,
+  ): void {
+    const [target] = engineIds([id]);
+    const index = pageOfObject(id);
+    const page = index === null ? undefined : document.pages[index];
+    if (target === undefined || index === null || !page) {
+      feedback?.failed(t.host.cannotEdit);
+      return;
+    }
+    if (this.touchesFrozen(document, index, [id])) {
+      feedback?.failed(t.form.overlayOnly);
+      return;
+    }
+    this.enqueue(
+      document,
+      [],
+      async () => {
+        const result = await this.command<EditExplodeFormResult>(
+          document,
+          METHOD.EDIT_EXPLODE_FORM,
+          (docId, baseVersion) => {
+            const params: EditExplodeFormParams = { docId, baseVersion, id: target };
+            return params;
+          },
+        ).catch((error: unknown) => {
+          if (!isRpcError(error) || error.code !== ERROR_CODE.E_PAGE_OVERLAY_ONLY) throw error;
+          // 用户赶在后台的保真校验做完之前动了手：界面还不知道这一页只能添加内容的话，请引擎马上校验，提示条随结论出现
+          const now = document.pages.indexOf(page);
+          if (now >= 0 && !this.isOverlayOnly(document, now)) this.askFidelity(document, [page]);
+          throw { ...error, message: t.form.overlayOnly };
+        });
+        const now = document.pages.indexOf(page);
+        // 应答可能比 `doc.changed` 先到：内容组已经不在了，别让人在它身上再拆一次
+        const exploded = objectId(now, target);
+        this.patchObjects(
+          document,
+          new Map([[now, (objects) => objects.filter((object) => object.id !== exploded)]]),
+        );
+        this.selectPlacedObjects(document, now, result.ids);
+        feedback?.done?.({ count: result.ids.length });
       },
       feedback,
     );
@@ -2377,9 +2450,13 @@ export class EngineSession implements EditorHost {
     if (change.pages) this.applyPages(document, change.pages, change.version);
     else if (change.pagesChanged) void this.refetchPages(document, change.version);
     const repainted = new Map<number, { revision: number; rect: Rect | null }>();
-    for (const { pageId, area } of change.changes) {
+    /** 已经没了的对象：和版本号一起换上，不等新的对象列表。等的话这段空档里还会去读、去改不在了的对象 */
+    const gone = new Set<string>();
+    for (const { pageId, added, removed, area } of change.changes) {
       const index = document.pages.findIndex((page) => page.pageId === pageId);
       if (index < 0) continue;
+      // 一次跳了几步历史的话，同一个对象可能去掉了又回来：留给新的对象列表说
+      for (const id of removed) if (!added.includes(id)) gone.add(objectId(index, id));
       const display = document.pages[index]!.display;
       const rect = area && display ? userBoxToPageRect(display, area) : null;
       repainted.set(index, { revision: ++this.revision, rect });
@@ -2398,7 +2475,10 @@ export class EngineSession implements EditorHost {
       pages: snapshot.pages.map((page) => {
         const next = repainted.get(page.index);
         if (!next) return page;
-        const { damage: _previous, ...rest } = page;
+        const { damage: _previous, ...kept } = page;
+        const rest = page.objects.some((object) => gone.has(object.id))
+          ? { ...kept, objects: page.objects.filter((object) => !gone.has(object.id)) }
+          : kept;
         return next.rect && page.revision !== undefined
           ? { ...rest, revision: next.revision, damage: { since: page.revision, rect: next.rect } }
           : { ...rest, revision: next.revision };
@@ -2486,7 +2566,11 @@ export class EngineSession implements EditorHost {
     document.pages = ordered.map(
       (info) => records.get(info.pageId)?.page ?? emptyPage(info.pageId),
     );
-    if (document.selectWhenListed) document.selectWhenListed = renamed(document.selectWhenListed);
+    if (document.selectWhenListed) {
+      // 都在同一页上：这一页删掉了就一个也不选
+      const moved = document.selectWhenListed.map(renamed);
+      document.selectWhenListed = moved.every((id) => id !== null) ? moved : null;
+    }
     this.store
       .getState()
       .remapPages(document.id, pages, (index) => moves.get(index) ?? null, renamed);

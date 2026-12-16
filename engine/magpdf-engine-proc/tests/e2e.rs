@@ -1383,6 +1383,450 @@ fn the_seam_page_limit_is_the_same_in_the_engine_and_the_protocol() {
     );
 }
 
+// ---- 拆开内容组（`edit.explodeForm`，《接口协议》12.3）----
+
+/// 内容组测试页（200×200 pt）的内容：灰块在内容组下面，黑块压在内容组上面，内容组画在 (20, 20)。
+/// 开头把填充色、描边色都明着设成 RGB：原版 PDFium 重写内容流时会把没设过的默认灰色写成 RGB，
+/// 这一页就会因为“颜色空间变了”不让改。
+const FORM_PAGE: &str = "0 0 0 rg 0 0 0 RG 0.5 0.5 0.5 rg 15 15 60 40 re f \
+                         q 1 0 0 1 20 20 cm /Fm1 Do Q 0 0 0 rg 40 30 30 30 re f";
+
+/// 内容组里的三个色块：红、蓝、绿，颜色都明着写成 RGB。
+const FORM_BLOCKS: &str =
+    "1 0 0 rg 0 0 40 20 re f 0 0 1 rg 50 10 40 30 re f 0 0.6 0 rg 10 40 30 20 re f";
+
+/// 一页（200×200 pt）、一个内容组（`/Fm1`，BBox `[0 0 100 100]`）的 PDF，写到 `dir` 下，返回路径。
+fn write_form_pdf(dir: &std::path::Path, name: &str, page: &str, form: &str) -> String {
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R \
+         /Resources << /XObject << /Fm1 5 0 R >> >> >>"
+            .to_owned(),
+        format!("<< /Length {} >>\nstream\n{page}\nendstream", page.len()),
+        format!(
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << >> /Length {} >>\n\
+             stream\n{form}\nendstream",
+            form.len()
+        ),
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, body) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", index + 1).as_bytes());
+    }
+    let xref = out.len();
+    out.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
+    for offset in offsets {
+        out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    let path = dir.join(name);
+    std::fs::write(&path, out).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+/// 发 `edit.explodeForm`，收下随后的 `doc.changed`，返回（应答，事件参数）。
+async fn explode_form(engine: &mut Engine, params: Value) -> (Value, Value) {
+    let exploded = engine.call(method::EDIT_EXPLODE_FORM, params).await;
+    let (_, changed) = engine.event(event::DOC_CHANGED).await;
+    assert_eq!(changed["version"], exploded["version"], "{changed}");
+    (exploded, changed)
+}
+
+/// 发 `edit.explodeForm`，它应该被拒绝：返回错误。同时看文档没变（版本、对象列表原样）、没有推送 `doc.changed`。
+async fn explode_refused(engine: &mut Engine, doc_id: u64, version: u64, id: u64) -> Value {
+    let objects = engine.objects(doc_id).await;
+    let error = engine
+        .call_err(
+            method::EDIT_EXPLODE_FORM,
+            json!({ "docId": doc_id, "baseVersion": version, "id": id }),
+        )
+        .await;
+    assert!(
+        !engine
+            .events
+            .iter()
+            .any(|(_, name, _)| name == event::DOC_CHANGED),
+        "拒绝了就不该推送 doc.changed：{error}"
+    );
+    assert_eq!(
+        engine.objects(doc_id).await,
+        objects,
+        "拒绝之后对象列表要原样：{error}"
+    );
+    let snapshot = engine
+        .call(method::DOC_SNAPSHOT, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(snapshot["version"], version, "{error}");
+    error
+}
+
+/// 第 0 页在 1 倍缩放下的瓦片（BGRA，页面占着左上角 200×200 像素，别处是白纸）。
+async fn page_tile(engine: &mut Engine, region: &shm::MappedRegion, doc_id: u64) -> Vec<u8> {
+    let (_, ready) = engine.render_tile(doc_id, 1.0, 0, 0).await;
+    let slot = u32::try_from(ready["slot"].as_u64().unwrap()).unwrap();
+    let generation = u32::try_from(ready["generation"].as_u64().unwrap()).unwrap();
+    region.read_tile(slot, generation).unwrap()
+}
+
+/// 瓦片里某个像素的 BGRA。
+fn pixel_at(tile: &[u8], (x, y): (usize, usize)) -> [u8; 4] {
+    let at = (y * shm::TILE_SIZE as usize + x) * 4;
+    [tile[at], tile[at + 1], tile[at + 2], tile[at + 3]]
+}
+
+/// 内容组测试页上的几个点（1 倍缩放下的像素）：红、蓝、绿块的中心，黑块压在红块上的那一小块，灰块露在外面的角。
+const RED_AT: (usize, usize) = (25, 175);
+const BLUE_AT: (usize, usize) = (90, 155);
+const GREEN_AT: (usize, usize) = (45, 130);
+const BLACK_ON_RED_AT: (usize, usize) = (50, 165);
+const GRAY_AT: (usize, usize) = (17, 183);
+const NOTHING: [u8; 4] = [0, 0, 0, 0];
+
+fn assert_pixel(tile: &[u8], at: (usize, usize), bgra: [u8; 4], what: &str) {
+    let got = pixel_at(tile, at);
+    assert!(
+        got.iter().zip(bgra).all(|(a, b)| a.abs_diff(b) <= 2),
+        "{what}：{at:?} 应该是 {bgra:?}，实际是 {got:?}"
+    );
+}
+
+/// 拆开内容组（《接口协议》12.3 `edit.explodeForm`）：里面的对象变成页面上单独的对象，放在内容组原来的层级位置，
+/// 画面一样；是一步修改：`doc.changed` 里内容组是 `removed`，拆出来的是 `added`。拆出来的和别的对象一样能分层渲染、
+/// 能变换。撤销之后内容组回来、编号不变，重做之后拆出来的还是原来那几个编号；存盘重开之后画面一样、里面是单独的对象。
+#[tokio::test]
+async fn a_form_is_exploded_over_the_pipe_and_undone_redone_and_saved() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let dir = std::env::temp_dir().join(format!("magpdf-explode-e2e-{}", engine.session));
+    std::fs::create_dir(&dir).unwrap();
+    let file = write_form_pdf(&dir, "内容组.pdf", FORM_PAGE, FORM_BLOCKS);
+    let doc_id = open_path(&mut engine, &file).await;
+    let region = shm::open(&engine.session).unwrap();
+
+    let ids_of = |objects: &[Value]| -> Vec<u64> {
+        objects.iter().map(|o| o["id"].as_u64().unwrap()).collect()
+    };
+    let kinds_of = |objects: &[Value]| -> Vec<String> {
+        objects
+            .iter()
+            .map(|o| o["kind"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let before = engine.objects(doc_id).await;
+    assert_eq!(kinds_of(&before), ["path", "form", "path"]);
+    let (gray, form, black) = (
+        before[0]["id"].as_u64().unwrap(),
+        before[1]["id"].as_u64().unwrap(),
+        before[2]["id"].as_u64().unwrap(),
+    );
+    let whole = page_tile(&mut engine, &region, doc_id).await;
+    assert_pixel(&whole, RED_AT, [0, 0, 255, 255], "红块");
+    assert_pixel(&whole, BLUE_AT, [255, 0, 0, 255], "蓝块");
+    assert_pixel(&whole, GREEN_AT, [0, 153, 0, 255], "绿块");
+    assert_pixel(&whole, BLACK_ON_RED_AT, [0, 0, 0, 255], "黑块压在红块上");
+    assert_pixel(&whole, GRAY_AT, [127, 127, 127, 255], "灰块");
+
+    // 拆开：三个对象从内容组原来的位置（灰块和黑块之间）出来，从下到上是红、蓝、绿
+    let (exploded, changed) = explode_form(
+        &mut engine,
+        json!({ "docId": doc_id, "baseVersion": 0, "id": form }),
+    )
+    .await;
+    assert_eq!(exploded["version"], 1, "{exploded}");
+    let ids: Vec<u64> = exploded["ids"]
+        .as_array()
+        .expect("ids")
+        .iter()
+        .map(|id| id.as_u64().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 3, "{exploded}");
+    assert!(!ids.contains(&form), "拆出来的是新编号：{exploded}");
+    let mut changed = changed;
+    let area = changed["changes"][0]
+        .as_object_mut()
+        .and_then(|change| change.remove("area"))
+        .expect("doc.changed 带着画面变了的地方");
+    assert_eq!(area.as_array().map(Vec::len), Some(4), "{area}");
+    assert_eq!(
+        changed,
+        json!({
+            "docId": doc_id,
+            "version": 1,
+            "changes": [{
+                "pageId": 0, "added": ids, "removed": [form], "modified": [],
+            }],
+            "pagesChanged": false,
+        })
+    );
+    let exploded_list = engine.objects(doc_id).await;
+    assert_eq!(kinds_of(&exploded_list), ["path"; 5]);
+    assert_eq!(
+        ids_of(&exploded_list),
+        [vec![gray], ids.clone(), vec![black]].concat(),
+        "层级：灰块、红、蓝、绿、黑块"
+    );
+    for (z, object) in exploded_list.iter().enumerate() {
+        assert_eq!(object["z"], z, "{object}");
+    }
+    // 位置对：红块 (20, 20)–(60, 40)，页面内容组在 (20, 20)
+    let [left, bottom, right, top] = bbox(&exploded_list[1]);
+    assert!(
+        (left - 20.0).abs() < 0.6
+            && (bottom - 20.0).abs() < 0.6
+            && (right - 60.0).abs() < 0.6
+            && (top - 40.0).abs() < 0.6,
+        "{}",
+        exploded_list[1]
+    );
+    let after = page_tile(&mut engine, &region, doc_id).await;
+    assert!(after == whole, "拆开前后的画面不一样");
+
+    // 拆出来的对象和别的对象一样：能只画它一层（拖动预览），能单独挪
+    let (_, ready) = engine
+        .render_tile_of(
+            doc_id,
+            1.0,
+            (0, 0),
+            Some(json!({ "mode": "only", "objectIds": [ids[1]] })),
+        )
+        .await;
+    let slot = u32::try_from(ready["slot"].as_u64().unwrap()).unwrap();
+    let generation = u32::try_from(ready["generation"].as_u64().unwrap()).unwrap();
+    let only_blue = region.read_tile(slot, generation).unwrap();
+    assert_pixel(&only_blue, BLUE_AT, [255, 0, 0, 255], "只画蓝块");
+    assert_eq!(pixel_at(&only_blue, RED_AT), NOTHING);
+    assert_eq!(pixel_at(&only_blue, GREEN_AT), NOTHING);
+    let (version, changed) = engine
+        .edit(
+            method::EDIT_TRANSFORM,
+            json!({
+                "docId": doc_id, "baseVersion": 1, "ids": [ids[0]],
+                "matrix": [1, 0, 0, 1, 100, 0], "clipFollows": true,
+            }),
+        )
+        .await;
+    assert_eq!(version, 2);
+    assert_eq!(changed["changes"][0]["modified"], json!([ids[0]]));
+    let moved = page_tile(&mut engine, &region, doc_id).await;
+    assert_pixel(&moved, RED_AT, [127, 127, 127, 255], "红块挪走之后露出灰块");
+    assert_pixel(&moved, (140, 170), [0, 0, 255, 255], "红块在新的位置");
+    engine
+        .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+        .await;
+    assert!(page_tile(&mut engine, &region, doc_id).await == whole);
+
+    // 撤销拆开：内容组回来，还是原来的编号、原来的位置
+    let (version, changed) = engine
+        .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(version, 4);
+    assert_eq!(
+        changed["changes"][0]["added"],
+        json!([form]),
+        "内容组回来：{changed}"
+    );
+    assert_eq!(changed["changes"][0]["removed"], json!(ids), "{changed}");
+    let undone = engine.objects(doc_id).await;
+    assert_eq!(kinds_of(&undone), ["path", "form", "path"]);
+    assert_eq!(ids_of(&undone), [gray, form, black]);
+    assert!(page_tile(&mut engine, &region, doc_id).await == whole);
+
+    // 重做：拆出来的还是原来那几个编号
+    let (version, changed) = engine
+        .edit(method::HISTORY_REDO, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(version, 5);
+    assert_eq!(changed["changes"][0]["added"], json!(ids), "{changed}");
+    assert_eq!(changed["changes"][0]["removed"], json!([form]), "{changed}");
+    assert_eq!(
+        ids_of(&engine.objects(doc_id).await),
+        [vec![gray], ids.clone(), vec![black]].concat()
+    );
+    assert!(page_tile(&mut engine, &region, doc_id).await == whole);
+    // 历史记录里拆开是一步：第 1 步，现在生效；它后面那步（挪红块）是撤销了的
+    let history = engine
+        .call(method::HISTORY_LIST, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(history["current"], 1, "{history}");
+    let entries = history["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{history}");
+    assert_eq!(entries[0]["label"], "拆开内容组", "{history}");
+
+    // 存盘、重开：里面是单独的对象，画面和拆开之前一样
+    engine
+        .call(method::DOC_SAVE, json!({ "docId": doc_id }))
+        .await;
+    engine.event(event::DOC_SAVED).await;
+    engine
+        .call(method::DOC_CLOSE, json!({ "docId": doc_id }))
+        .await;
+    let doc_id = open_path(&mut engine, &file).await;
+    let reopened = engine.objects(doc_id).await;
+    assert_eq!(kinds_of(&reopened), ["path"; 5], "重开之后没有内容组了");
+    assert!(
+        page_tile(&mut engine, &region, doc_id).await == whole,
+        "存盘重开之后的画面和拆开前不一样"
+    );
+
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 拆不开的内容组：拆开会让画面走样的（里面用了灰度）、空的、太大的、组件，还有对象不是内容组、不存在、版本过期、
+/// 页面本来就不让改：各报各的错，文档都没变，也不推送 `doc.changed`。
+#[tokio::test]
+async fn a_form_that_cannot_be_exploded_is_refused_and_the_document_does_not_change() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let dir = std::env::temp_dir().join(format!("magpdf-explode-bad-e2e-{}", engine.session));
+    std::fs::create_dir(&dir).unwrap();
+    let form_id = |objects: &[Value]| -> u64 {
+        objects
+            .iter()
+            .find(|o| o["kind"] == "form")
+            .expect("有内容组")["id"]
+            .as_u64()
+            .unwrap()
+    };
+    let refused_message =
+        |error: &Value| -> String { error["message"].as_str().unwrap().to_owned() };
+
+    // 里面用了灰度：拆开要把灰度写成 RGB，画面里的颜色就不是原来的了
+    let file = write_form_pdf(&dir, "灰度.pdf", FORM_PAGE, "0.5 g 0 0 40 40 re f");
+    let doc_id = open_path(&mut engine, &file).await;
+    let objects = engine.objects(doc_id).await;
+    let error = explode_refused(&mut engine, doc_id, 0, form_id(&objects)).await;
+    assert_eq!(
+        error["code"],
+        ErrorCode::FormNotExplodable.code(),
+        "{error}"
+    );
+    let message = refused_message(&error);
+    assert!(
+        message.starts_with("拆开后外观会变，不能拆开这个内容组") && message.contains("灰度"),
+        "{error}"
+    );
+
+    // 空的
+    let file = write_form_pdf(&dir, "空.pdf", FORM_PAGE, "");
+    let doc_id = open_path(&mut engine, &file).await;
+    let objects = engine.objects(doc_id).await;
+    let error = explode_refused(&mut engine, doc_id, 0, form_id(&objects)).await;
+    assert_eq!(
+        error["code"],
+        ErrorCode::FormNotExplodable.code(),
+        "{error}"
+    );
+    assert_eq!(refused_message(&error), "这个内容组是空的");
+
+    // 太大：比上限多一个对象
+    let too_many = magpdf_ipc::messages::FORM_EXPLODE_MAX_OBJECTS + 1;
+    let content = "0 0 1 rg 0 0 1 1 re f ".repeat(too_many);
+    let file = write_form_pdf(&dir, "太多.pdf", FORM_PAGE, &content);
+    let doc_id = open_path(&mut engine, &file).await;
+    let objects = engine.objects(doc_id).await;
+    let error = explode_refused(&mut engine, doc_id, 0, form_id(&objects)).await;
+    assert_eq!(
+        error["code"],
+        ErrorCode::FormNotExplodable.code(),
+        "{error}"
+    );
+    assert_eq!(
+        refused_message(&error),
+        format!("这个内容组里有 {too_many} 个对象，太多了，不能拆开")
+    );
+
+    // 能拆的那一份上：不是内容组的对象、不存在的对象、过期的版本、组件
+    let file = write_form_pdf(&dir, "内容组.pdf", FORM_PAGE, FORM_BLOCKS);
+    let doc_id = open_path(&mut engine, &file).await;
+    let objects = engine.objects(doc_id).await;
+    let error = explode_refused(&mut engine, doc_id, 0, objects[0]["id"].as_u64().unwrap()).await;
+    assert_eq!(error["code"], ErrorCode::InvalidArgument.code(), "{error}");
+    assert_eq!(refused_message(&error), "这个对象不是内容组");
+    let error = explode_refused(&mut engine, doc_id, 0, 999_999).await;
+    assert_eq!(error["code"], ErrorCode::ObjectNotFound.code(), "{error}");
+    let placed = engine
+        .call(
+            method::COMP_PLACE,
+            json!({
+                "docId": doc_id, "baseVersion": 0, "pageId": 0,
+                "type": "code128", "params": {}, "at": [100, 190],
+            }),
+        )
+        .await;
+    engine.event(event::DOC_CHANGED).await;
+    let comp = placed["compId"].as_u64().unwrap();
+    let error = explode_refused(&mut engine, doc_id, 1, comp).await;
+    assert_eq!(
+        error["code"],
+        ErrorCode::FormNotExplodable.code(),
+        "{error}"
+    );
+    assert_eq!(
+        refused_message(&error),
+        "这是一个组件，请在属性面板里改它的参数"
+    );
+    let stale = engine
+        .call_err(
+            method::EDIT_EXPLODE_FORM,
+            json!({ "docId": doc_id, "baseVersion": 0, "id": form_id(&objects) }),
+        )
+        .await;
+    assert_eq!(stale["code"], ErrorCode::VersionConflict.code(), "{stale}");
+    // 多了不认识的字段：参数不合法，不是拆开失败
+    let extra = engine
+        .call_err(
+            method::EDIT_EXPLODE_FORM,
+            json!({ "docId": doc_id, "baseVersion": 1, "id": form_id(&objects), "all": true }),
+        )
+        .await;
+    assert_eq!(extra["code"], ErrorCode::InvalidArgument.code(), "{extra}");
+    // 都被拒绝之后，那份文档照常能拆
+    let (exploded, _) = explode_form(
+        &mut engine,
+        json!({ "docId": doc_id, "baseVersion": 1, "id": form_id(&objects) }),
+    )
+    .await;
+    assert_eq!(exploded["version"], 2);
+    assert_eq!(exploded["ids"].as_array().map(Vec::len), Some(3));
+
+    // 页面本来就不让改：内容组画在没设过颜色的默认状态下，原版 PDFium 重写内容流会把灰色写成 RGB。和别的修改命令一个说法
+    let doc_id = engine.open("struct-form-xobject-reused.pdf").await;
+    let objects = engine.objects(doc_id).await;
+    let error = explode_refused(&mut engine, doc_id, 0, form_id(&objects)).await;
+    assert_eq!(error["code"], ErrorCode::PageOverlayOnly.code(), "{error}");
+    let delete = engine
+        .call_err(
+            method::EDIT_DELETE,
+            json!({ "docId": doc_id, "baseVersion": 0, "ids": [objects[0]["id"]] }),
+        )
+        .await;
+    assert_eq!(delete["code"], error["code"], "{delete}");
+
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 内容组里最多让拆多少个对象，引擎和协议里的常量是同一个数。
+#[test]
+fn the_form_explode_limit_is_the_same_in_the_engine_and_the_protocol() {
+    assert_eq!(
+        magpdf_engine::edit::FORM_EXPLODE_MAX_OBJECTS,
+        magpdf_ipc::messages::FORM_EXPLODE_MAX_OBJECTS
+    );
+}
+
 /// 量时间（`cargo test --release -p magpdf-engine-proc --test e2e seam_seal_timing -- --ignored --nocapture`）：
 /// 五百页的文档，200 页一次盖完，存盘重开，选一片带 `withSeamGroup` 删（要扫页找分片、要给 200 页做保真校验），
 /// 撤销。用时打出来，不断言快慢。

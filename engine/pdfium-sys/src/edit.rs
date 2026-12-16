@@ -301,6 +301,11 @@ impl PageObject<'_> {
         })
     }
 
+    /// 对象身上有没有叫 `name` 的标记内容（`BDC`/`BMC` 的标签，比如可选内容的 `OC`）。
+    pub fn has_mark(&self, name: &str) -> bool {
+        self.named_mark(name).is_some()
+    }
+
     /// 改第一层叫 `name` 的标记内容里参数 `key` 的字符串值（`FPDFPageObjMark_SetStringParam`），
     /// 原来没有这个参数就加上。没有这层标记时报错。
     pub fn set_mark_string(

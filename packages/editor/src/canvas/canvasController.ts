@@ -28,6 +28,7 @@ import { format, t } from '../i18n';
 import { requestDelete } from '../store/deleteRequest';
 import { findObject, newTextStyle } from '../store/editorStore';
 import type { DocumentState, EditorState, EditorStore, Placement } from '../store/editorStore';
+import { explodableSelection, explodeForm } from '../store/formExplode';
 import type {
   InteractionOverlay,
   ObjectRef,
@@ -407,6 +408,17 @@ export class CanvasController {
     this.invalidate();
   }
 
+  /**
+   * 拆开选中的内容组（“对象”菜单）。选中的不是正好一个能拆开的内容组（菜单上本来是灰的）时什么也不做。
+   * 写着的字先交掉。
+   */
+  explodeSelection(): void {
+    const id = explodableSelection(this.document, this.editor);
+    if (id === null) return;
+    this.commitTextEdit();
+    explodeForm(this.store, this.documentId, id, this.editor);
+  }
+
   actualSize(): void {
     const page = this.currentPage;
     if (page === null) return;
@@ -475,6 +487,9 @@ export class CanvasController {
         return true;
       case 'object.sendToBack':
         this.reorderSelection('back');
+        return true;
+      case 'object.explodeForm':
+        this.explodeSelection();
         return true;
       default: {
         if (command.startsWith('edit.')) {
@@ -1155,7 +1170,9 @@ export class CanvasController {
     if (screen.x < 0 || screen.y < 0) return;
     const id = this.hitAt(screen);
     const target = id ? this.objectById(id) : undefined;
-    if (target) this.beginTextEdit(target);
+    if (!target) return;
+    if (target.object.type === 'form') this.explodeAt(target);
+    else this.beginTextEdit(target);
   };
 
   /** 就地修改一段已有的文字：普通文字开单行的输入框，“文本”组件开多行的文本框，别的什么也不做。 */
@@ -1164,6 +1181,21 @@ export class CanvasController {
     else if (target.object.type === 'component' && target.object.component?.kind === 'text') {
       this.openComponentEdit(target);
     }
+  }
+
+  /**
+   * 双击内容组：拆开它（引擎改不了内容组里面的对象，只能拆开）。只能添加内容的页上原有的内容组不能拆，状态栏
+   * 说一声，和双击文字一样；别的拆不了的（识别出来的文字层、没有修改入口的模拟文档）什么也不做。
+   */
+  private explodeAt(target: ObjectRef): void {
+    const doc = this.document;
+    if (!doc || !this.editor?.explodeForm || target.object.ocrText) return;
+    if (doc.snapshot.pages[target.page]?.overlayOnly && !target.object.added) {
+      this.store.getState().setStatusMessage(t.form.overlayOnly, 'warning');
+      return;
+    }
+    this.commitTextEdit();
+    explodeForm(this.store, this.documentId, target.object.id, this.editor);
   }
 
   /** 正在编辑的那个输入框（单行是 `<input>`，多行是 `<textarea>`）；单行的文字详情还没回来时是 undefined。 */

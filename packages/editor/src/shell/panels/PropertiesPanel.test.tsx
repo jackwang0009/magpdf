@@ -6,6 +6,7 @@ import type { Root } from 'react-dom/client';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   DocumentEditor,
+  EditFeedback,
   PageTransform,
   StyleInfo,
   TextInfo,
@@ -959,5 +960,136 @@ describe('属性面板：颜色', () => {
       });
     });
     expect(fillInput(view)!.disabled).toBe(true);
+  });
+});
+
+describe('属性面板：内容组', () => {
+  const box = { x: 20, y: 30, width: 100, height: 60 };
+  const formObject = (extra: Partial<PageObject> = {}): PageObject => ({
+    id: 'f1',
+    type: 'form',
+    name: '内容组 1',
+    bbox: box,
+    ...extra,
+  });
+  /** 宿主：修改入口会拆开内容组，记下收到的对象和回调 */
+  function explodingHost() {
+    const calls: { id: string; feedback: EditFeedback<{ count: number }> | undefined }[] = [];
+    const { host } = withEditor(null);
+    host.documentEditor('props-doc')!.explodeForm = (id, feedback) => calls.push({ id, feedback });
+    return { host, calls };
+  }
+  const button = (view: HTMLElement) =>
+    [...view.querySelectorAll<HTMLButtonElement>('button')].find(
+      (b) => b.textContent === t.menuItems.explodeForm,
+    );
+  const freeze = () =>
+    act(() => {
+      const state = editorStore.getState();
+      const snapshot = state.documents['props-doc']!.snapshot;
+      state.updateSnapshot('props-doc', {
+        ...snapshot,
+        pages: [{ ...snapshot.pages[0]!, overlayOnly: { reason: '测试' } }],
+      });
+    });
+
+  it('选中内容组：信息下面有“拆开内容组”按钮和一行说明', async () => {
+    addObject(formObject());
+    const { host } = explodingHost();
+    const view = await renderWith(host);
+    const section = button(view)!.closest('.mg-property-section')!;
+    expect(section.querySelector('h3')?.textContent).toBe(t.objectTypes.form);
+    expect(button(view)!.disabled).toBe(false);
+    expect(section.querySelector('.mg-props-hint')?.textContent).toBe(
+      '拆开后，里面的对象可以单独选中和修改。拆开后不再合回去，可以撤销。',
+    );
+    // 在名字、类型那一块信息的下面
+    const head = view.querySelector('.mg-props-head')!;
+    expect(head.compareDocumentPosition(section) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('点按钮：把这个内容组交给修改入口拆开，状态栏说正在拆开；成功了说拆出几个、失败了写原因', async () => {
+    editorStore.getState().setStatusMessage(null);
+    addObject(formObject());
+    const { host, calls } = explodingHost();
+    const view = await renderWith(host);
+    act(() => button(view)!.click());
+    expect(calls.map((call) => call.id)).toEqual(['f1']);
+    expect(editorStore.getState().statusMessage?.text).toBe(t.form.exploding);
+    // 正在拆的时候再点不重复发
+    act(() => button(view)!.click());
+    expect(calls).toHaveLength(1);
+
+    act(() => calls[0]!.feedback!.failed('拆开后外观会变，不能拆开这个内容组（用了透明组）'));
+    expect(editorStore.getState().statusMessage).toMatchObject({
+      text: '拆开后外观会变，不能拆开这个内容组（用了透明组）',
+      tone: 'warning',
+    });
+    act(() => button(view)!.click());
+    expect(calls).toHaveLength(2);
+    act(() => calls[1]!.feedback!.done!({ count: 5 }));
+    expect(editorStore.getState().statusMessage?.text).toBe(format(t.form.exploded, { n: 5 }));
+  });
+
+  it('只能叠加内容的页上的内容组：按钮是灰的，点了没反应', async () => {
+    addObject(formObject());
+    freeze();
+    const { host, calls } = explodingHost();
+    const view = await renderWith(host);
+    expect(button(view)!.disabled).toBe(true);
+    act(() => button(view)!.click());
+    expect(calls).toEqual([]);
+  });
+
+  it('文件里锁着的内容组：按钮是灰的', async () => {
+    addObject(formObject({ locked: true }));
+    const { host } = explodingHost();
+    const view = await renderWith(host);
+    expect(button(view)!.disabled).toBe(true);
+  });
+
+  it('模拟文档、修改入口不会拆：按钮是灰的', async () => {
+    addObject(formObject());
+    let view = render();
+    expect(button(view)!.disabled).toBe(true);
+    act(() => root?.unmount());
+    container?.remove();
+
+    view = await renderWith(withEditor(null).host);
+    expect(button(view)!.disabled).toBe(true);
+  });
+
+  it('不是内容组（路径）、组件、识别出来的文字层、选了不止一个：没有这个按钮', async () => {
+    const { host } = explodingHost();
+    addObject({ id: 'r1', type: 'path', name: '框', bbox: box });
+    let view = await renderWith(host);
+    expect(button(view)).toBeUndefined();
+    act(() => root?.unmount());
+    container?.remove();
+
+    act(() => editorStore.getState().placeComponent('props-doc', 0, 'code128', { x: 30, y: 40 }));
+    view = await renderWith(host);
+    expect(button(view)).toBeUndefined();
+    act(() => root?.unmount());
+    container?.remove();
+
+    addObject(formObject({ id: 'o1', ocrText: true }));
+    view = await renderWith(host);
+    expect(button(view)).toBeUndefined();
+    expect(view.textContent).not.toContain(t.form.explodeHint);
+    act(() => root?.unmount());
+    container?.remove();
+
+    act(() => {
+      const state = editorStore.getState();
+      const snapshot = state.documents['props-doc']!.snapshot;
+      state.updateSnapshot('props-doc', {
+        ...snapshot,
+        pages: [{ ...snapshot.pages[0]!, objects: [formObject(), formObject({ id: 'f2' })] }],
+      });
+      state.setSelection('props-doc', ['f1', 'f2']);
+    });
+    view = await renderWith(host);
+    expect(button(view)).toBeUndefined();
   });
 });

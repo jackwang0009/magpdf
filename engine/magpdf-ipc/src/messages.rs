@@ -181,6 +181,8 @@ error_codes! {
     FontNotEmbeddable = 4002, "E_FONT_NOT_EMBEDDABLE", "字体的许可不允许嵌入";
     /// 《接口协议》第 8 节里还没有这个码：选的字体里没有要写的字，或者系统里没有这款字体。
     FontUnusable = 4003, "E_FONT_UNUSABLE", "这款字体写不了这些字";
+    /// 《接口协议》第 8 节里还没有这个码：内容组（Form XObject）不能拆开，`message` 是给用户看的原因。
+    FormNotExplodable = 4004, "E_FORM_NOT_EXPLODABLE", "内容组不能拆开";
     CompInvalid = 5001, "E_COMP_INVALID", "组件参数不合法";
     // 6xxx 是打印（《接口协议》第 8 节）：主进程的打印命令用，任务进程里的失败走 `job.failed`
     PrinterNotFound = 6001, "E_PRINTER_NOT_FOUND", "打印机不存在或离线";
@@ -242,6 +244,8 @@ names! {
         FONT_DOCUMENT = "font.document";
         EDIT_Z_ORDER = "edit.zOrder";
         EDIT_DELETE = "edit.delete";
+        /// 不在《接口协议》第 6 节里：原型用它代替 `edit.enterForm`。
+        EDIT_EXPLODE_FORM = "edit.explodeForm";
         PAGE_ROTATE = "page.rotate";
         PAGE_SET_CROP_BOX = "page.setCropBox";
         PAGE_DELETE = "page.delete";
@@ -1443,6 +1447,32 @@ pub struct EditZOrderParams {
     pub index: Option<u32>,
 }
 
+/// 一个内容组（Form XObject）里最多有多少个对象还让拆开（`edit.explodeForm`）。
+pub const FORM_EXPLODE_MAX_OBJECTS: usize = 5000;
+
+/// `edit.explodeForm` 的参数：把一个内容组（Form XObject）拆开，里面的对象按原来的样子、位置、层级变成页面上
+/// 单独的对象（原型对《接口协议》6.5 `edit.enterForm` 的做法：原版 PDFium 改不了 Form 里面的东西）。
+/// 同一个 Form 在别处的引用不动。拆开会让页面走样的、组件、OCR 文字层报 `E_FORM_NOT_EXPLODABLE`，文档不变。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct EditExplodeFormParams {
+    pub doc_id: u32,
+    pub base_version: u32,
+    /// 那个 Form 对象的编号。
+    pub id: u64,
+}
+
+/// `edit.explodeForm` 的返回值。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct EditExplodeFormResult {
+    pub version: u32,
+    /// 拆出来的各个对象的编号，从下到上。撤销后这些编号作废、Form 回到原来的编号；重做后还是这些。
+    pub ids: Vec<u64>,
+}
+
 /// `edit.delete` 的参数。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -2532,6 +2562,11 @@ mod tests {
         writeln!(
             out,
             "export const SEAM_SEAL_MAX_PAGES = {SEAM_SEAL_MAX_PAGES} as const;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "export const FORM_EXPLODE_MAX_OBJECTS = {FORM_EXPLODE_MAX_OBJECTS} as const;"
         )
         .unwrap();
         writeln!(

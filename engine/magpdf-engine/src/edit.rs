@@ -35,8 +35,10 @@ use crate::ocr_layer::{self, LayerError, OcrLayer, is_ocr_layer};
 use crate::serial_component;
 use magpdf_components::template::Vars;
 
+mod form_explode;
 mod seam;
 
+pub use form_explode::FORM_EXPLODE_MAX_OBJECTS;
 pub use seam::{
     SEAM_MAX_PAGES, SEAM_STRIP_MIN_MM, SEAM_WIDTH_MAX_MM, SEAM_WIDTH_MIN_MM, SeamPlaced,
     check_seam_numbers,
@@ -158,6 +160,10 @@ pub enum EditError {
     /// 页面命令做不了，内容是给用户看的说明。
     #[error("{0}")]
     Pages(String),
+    /// 内容组拆不开（组件、OCR 文字层、空的、太大的，或者拆开后画面会变），内容是给用户看的说明
+    /// （《接口协议》第 8 节的 `E_FORM_NOT_EXPLODABLE`）。出现时文档什么都没变。
+    #[error("{0}")]
+    FormNotExplodable(String),
 }
 
 pub use magpdf_text::retext::ObjectText;
@@ -360,6 +366,14 @@ enum Atom {
     Order {
         before: Vec<usize>,
         after: Vec<usize>,
+    },
+    /// 拆开内容组（见 [`form_explode`]）：页面上的 Form 换成它里面的对象，各有自己的编号，放在 Form 原来的层级
+    /// 位置。正着做、反着做都是换句柄，Form 和子对象总有一边在 `held` 里。
+    Explode {
+        form: ObjectId,
+        /// 子对象的编号，从下到上；撤销重做之后不变。
+        children: Vec<ObjectId>,
+        held: form_explode::Held,
     },
 }
 
@@ -2182,6 +2196,11 @@ impl<'lib> Session<'lib> {
                 };
                 log.pages_changed = true;
             }
+            Atom::Explode {
+                form,
+                children,
+                held,
+            } => self.apply_explode(*form, children, held, forward, log)?,
         }
         Ok(())
     }

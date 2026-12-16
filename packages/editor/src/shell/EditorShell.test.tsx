@@ -1304,3 +1304,110 @@ describe('外壳：删除骑缝章的分片', () => {
     expect(calls).toEqual([]);
   });
 });
+
+describe('外壳：拆开内容组', () => {
+  // 工作台里的画布接的是全局的 store，所以这一组也用它；每个用例做完把开着的文档关掉
+  afterEach(() => {
+    act(() => {
+      for (const id of [...editorStore.getState().documentOrder]) {
+        editorStore.getState().closeDocument(id);
+      }
+    });
+    editorStore.getState().setStatusMessage(null);
+  });
+
+  const box = { x: 20, y: 20, width: 30, height: 40 };
+
+  /** 开着一份有一个内容组和一个路径的文档；`explodes` 是交给修改入口的拆开 */
+  async function mountFormDocument() {
+    const explodes: string[] = [];
+    const editor: DocumentEditor = {
+      transformObjects: () => undefined,
+      deleteObjects: () => undefined,
+      placeComponent: () => undefined,
+      updateComponent: () => undefined,
+      readText: () => Promise.resolve(null),
+      setText: () => undefined,
+      readStyle: () => Promise.resolve({ fill: null, stroke: null }),
+      setFill: () => undefined,
+      explodeForm: (id) => {
+        explodes.push(id);
+      },
+      reorder: () => undefined,
+      undo: () => undefined,
+      redo: () => undefined,
+      jumpHistory: () => undefined,
+    };
+    const store = editorStore;
+    store.getState().openDocument({
+      id: 'doc',
+      name: '合同.pdf',
+      dirty: false,
+      version: 0,
+      pages: [
+        {
+          index: 0,
+          width: 600,
+          height: 800,
+          objects: [
+            { id: 'f1', type: 'form', name: '内容组 1', bbox: box },
+            { id: 'a', type: 'path', name: '框', bbox: box },
+          ],
+        },
+      ],
+    });
+    // 瓦片一直“在画”、不真的画：jsdom 里没有 OffscreenCanvas，模拟来源会往控制台报错
+    const tiles: TileProvider = { renderTile: () => new Promise(() => undefined) };
+    await mount({
+      host: {
+        ...hostWith(undefined, ['doc']),
+        documentEditor: () => editor,
+        tileProvider: () => tiles,
+      },
+      store,
+    });
+    await settle();
+    const select = (...ids: string[]) => act(() => store.getState().setSelection('doc', ids));
+    /** 打开“对象”菜单（开着就不再点，再点会收起），返回里面的“拆开内容组” */
+    const menuItem = () => {
+      const menu = [...document.querySelectorAll<HTMLButtonElement>('.mg-menu')].find(
+        (button) => button.textContent === t.menu.object,
+      )!;
+      if (!document.querySelector('.mg-menu-popup')) act(() => menu.click());
+      return [...document.querySelectorAll<HTMLButtonElement>('.mg-menu-item')].find(
+        (button) => button.querySelector('.mg-menu-label')?.textContent === t.menuItems.explodeForm,
+      )!;
+    };
+    return { store, explodes, select, menuItem };
+  }
+
+  it('选中内容组，点“对象 > 拆开内容组”：交给修改入口拆开，状态栏说正在拆开', async () => {
+    const { store, explodes, select, menuItem } = await mountFormDocument();
+    select('f1');
+    const item = menuItem();
+    expect(item.disabled).toBe(false);
+    act(() => item.click());
+    expect(explodes).toEqual(['f1']);
+    expect(store.getState().statusMessage?.text).toBe(t.form.exploding);
+  });
+
+  it('没选中、选的不是内容组：菜单项是灰的', async () => {
+    const { explodes, select, menuItem } = await mountFormDocument();
+    expect(menuItem().disabled).toBe(true);
+    select('a');
+    expect(menuItem().disabled).toBe(true);
+    act(() => menuItem().click());
+    expect(explodes).toEqual([]);
+  });
+
+  it('属性面板里的“拆开内容组”按钮：选中内容组时有，点了拆开；选中路径时没有', async () => {
+    const { explodes, select } = await mountFormDocument();
+    const button = () => document.querySelector<HTMLButtonElement>('.mg-props-action');
+    select('a');
+    expect(button()).toBeNull();
+    select('f1');
+    expect(button()?.textContent).toBe(t.menuItems.explodeForm);
+    act(() => button()!.click());
+    expect(explodes).toEqual(['f1']);
+  });
+});
