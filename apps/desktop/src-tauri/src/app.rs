@@ -31,11 +31,14 @@
 //! - 自定义协议 `magpdf://tile/<槽位>/<代数>`：从共享内存取一块瓦片的 BGRA 像素（WebView2 里的地址是
 //!   `http://magpdf.localhost/tile/<槽位>/<代数>`）。打开了 [`crate::shared_tiles`] 时改走命令
 //!   `fetch_tile_shared`，像素放在 WebView2 的共享缓冲区里。
+//! - 网页消息（字符串，内容是 `{"magpdfDroppedFiles": token}`，不是命令）：用户把 PDF 拖进窗口，页面把文件连同这条
+//!   消息一起发给主进程，主进程取出文件的真实路径、交给引擎打开（[`crate::dropped_files`]）。
 //!
-//! 主进程到界面只有一个 Tauri 事件 [`ENGINE_EVENT`]，载荷是 `{ method, params }`：引擎推送的事件原样转发
+//! 主进程到界面有两个 Tauri 事件。[`ENGINE_EVENT`]，载荷是 `{ method, params }`：引擎推送的事件原样转发
 //! （打开了共享缓冲区时 `render.tileReady` 多带一个 `sharedBuffer`，见 [`push_tile`]）；
 //! 引擎重启时主进程自己发 `engine.restarting`、`engine.restored`、`engine.failed`；任务进程的进度和结果也走它
-//!（`job.progress`、`job.done`、`job.failed`）。
+//!（`job.progress`、`job.done`、`job.failed`）。另一个是 `files-dropped`（[`crate::dropped_files`]）：拖进窗口的
+//! 那些 PDF 打开的结果。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -62,6 +65,7 @@ use tauri::{
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::batch_job::{self, Jobs};
+use crate::dropped_files;
 use crate::leftover::{self, Leftover, RecoverableDocument};
 use crate::printing::{self, PrintSpool};
 use crate::settings::{Settings, SettingsError, SettingsFile, SettingsPatch};
@@ -1077,7 +1081,19 @@ fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
     let Some(config) = app.config().app.windows.first() else {
         return Err(tauri::Error::WindowNotFound);
     };
-    let mut builder = tauri::WebviewWindowBuilder::from_config(app, config)?;
+    // `Shell` 在 `run` 里先于窗口托管给 Tauri，这里取得到。
+    let origins = app.state::<Shell>().origins.clone();
+    // 窗口只显示应用自己的页面。外面的拖放进得来之后，拖一个链接进窗口，浏览器默认是跳过去：整个界面被换掉，
+    // 没保存的修改也丢了。页面自己会拦（`useFileDrop.ts`），这里再挡一道，别的原因引起的跳转也一样。
+    let allowed = origins.clone();
+    let mut builder =
+        tauri::WebviewWindowBuilder::from_config(app, config)?.on_navigation(move |url| {
+            let own = dropped_files::source_allowed(url.as_str(), &allowed);
+            if !own {
+                tracing::warn!("拦下了一次跳到别的页面的导航");
+            }
+            own
+        });
     if let Some(port) = webview_debug_port() {
         tracing::warn!("WebView2 的远程调试端口开在 {port}，只应在测试时使用");
         builder = builder
@@ -1087,7 +1103,9 @@ fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
             // 测试时窗口不抢焦点：在开发机上跑测试，不能把正在用电脑的人的键盘输入截过来。
             .focused(false);
     }
-    builder.build()?;
+    let window = builder.build()?;
+    // 拖进窗口的 PDF（《用户手册》第 4 节）：只收应用自己的页面发来的，来源和读瓦片的一样。
+    dropped_files::attach(&window, origins);
     Ok(())
 }
 

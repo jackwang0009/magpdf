@@ -10,6 +10,7 @@
 mod app;
 mod batch_job;
 mod console;
+mod dropped_files;
 mod host;
 mod leftover;
 mod printing;

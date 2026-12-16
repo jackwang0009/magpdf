@@ -12,6 +12,8 @@ import type {
   PrinterCapabilities,
   PrinterInfo,
 } from '@magpdf/protocol';
+import { DROPPED_EVENT, createDroppedFilesOpener, pageWebview } from './droppedFiles';
+import type { FilesDropped } from './droppedFiles';
 import { TauriTransport } from './tauriTransport';
 
 /**
@@ -57,6 +59,12 @@ export function createEngineHost(): EngineSession | null {
     // 路径由主进程经手：对话框是它弹的，文件是它交给引擎打开的
     pickDocument: () => invoke<DocInfo | null>('open_document_dialog'),
     listDocuments: () => invoke<DocInfo[]>('open_documents'),
+    // 拖进窗口的 PDF：页面里的文件没有路径，连同一条消息发给主进程，由它取出路径、让引擎打开，
+    // 结果走 files-dropped 事件（src-tauri/src/dropped_files.rs）
+    openDroppedFiles: createDroppedFilesOpener({
+      listen: (handler) => listen<FilesDropped>(DROPPED_EVENT, (event) => handler(event.payload)),
+      webview: pageWebview,
+    }),
     recoverableDocuments: () => invoke<RecoverableDocument[]>('recoverable_documents'),
     recoverDocuments: (ids) => invoke<DocInfo[]>('recover_documents', { ids }),
     // 主进程弹对话框、记下选的地方；界面写完保存时要写的文字层，再让主进程存到那里

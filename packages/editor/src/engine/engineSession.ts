@@ -130,6 +130,8 @@ import type {
   BarcodeIssueReport,
   BatchHost,
   BatchParams,
+  DroppedFileFailure,
+  DroppedFilesResult,
   EditorHost,
   HostNotice,
   NewDocumentSource,
@@ -161,6 +163,13 @@ function templateEntry(entry: HostTemplateEntry): TemplateEntry {
   return { ...entry, builtin: entry.builtin === true };
 }
 
+/** 主进程处理完一批拖进窗口的文件的结果（{@link EngineSessionOptions.openDroppedFiles}）。 */
+export interface DroppedFilesOutcome {
+  /** 打开了的文档，按拖进来的先后；本来就开着的也在里面 */
+  readonly documents: readonly DocInfo[];
+  readonly failures: readonly DroppedFileFailure[];
+}
+
 export interface EngineSessionOptions {
   readonly transport: EngineTransport;
   readonly store: EditorStore;
@@ -182,6 +191,12 @@ export interface EngineSessionOptions {
   readonly pickDocument: () => Promise<DocInfo | null>;
   /** 主进程知道的、已经开着的文档：启动时命令行给的，或者界面重新加载之前打开的。 */
   readonly listDocuments: () => Promise<readonly DocInfo[]>;
+  /**
+   * 把拖进窗口的文件交给主进程：主进程取出它们的路径，一个一个让引擎打开（路径只在主进程里，界面不经手）。
+   * 返回打开了的文档（本来就开着的也在里面，按拖进来的先后）和没能打开的文件及原因；只有整件事做不成时拒绝。
+   * 不给就没有“把 PDF 拖进窗口打开”。
+   */
+  readonly openDroppedFiles?: (files: readonly File[]) => Promise<DroppedFilesOutcome>;
   /** 上次没有正常退出时开着的文档（崩溃恢复）。不给就不问。 */
   readonly recoverableDocuments?: () => Promise<readonly RecoverableDocument[]>;
   /** 重新打开选中的那几份，返回打开了的；之后主进程不再报可恢复的文档。 */
@@ -368,6 +383,8 @@ export class EngineSession implements EditorHost {
   readonly templates?: TemplateHost;
   readonly onExitRequest?: (listener: () => void) => () => void;
   readonly exit?: () => void;
+  /** 把拖进窗口的文件当 PDF 打开（见 {@link EditorHost.openDroppedFiles}）。主进程没有这条路时没有。 */
+  readonly openDroppedFiles?: (files: readonly File[]) => Promise<DroppedFilesResult>;
   /** 从文件插入页面（见 {@link EditorHost.insertPagesFromFile}）。主进程弹不了对话框时没有。 */
   readonly insertPagesFromFile?: (documentId: string, at: number) => Promise<boolean>;
   /** 提取页面（见 {@link EditorHost.extractPages}）。主进程弹不了对话框时没有。 */
@@ -400,7 +417,10 @@ export class EngineSession implements EditorHost {
           ),
       };
     }
-    const { insertPagesFromFile, extractPages } = options;
+    const { openDroppedFiles, insertPagesFromFile, extractPages } = options;
+    if (openDroppedFiles) {
+      this.openDroppedFiles = (files) => this.openDropped(files, openDroppedFiles);
+    }
     if (extractPages) {
       this.extractPages = (documentId, pages) => this.extract(documentId, pages, extractPages);
     }
@@ -491,6 +511,28 @@ export class EngineSession implements EditorHost {
   async openDocument(): Promise<void> {
     const info = await this.options.pickDocument();
     if (info) await this.adopt(info);
+  }
+
+  /**
+   * 拖进窗口的文件：主进程一个一个让引擎打开，这里按同样的先后把文档接进来（本来就开着的切过去），所以最后
+   * 一份显示在前面。主进程报的打不开，和这边接不进来的（取不到文档的页面信息），一起放进 `failures`。
+   */
+  private async openDropped(
+    files: readonly File[],
+    open: NonNullable<EngineSessionOptions['openDroppedFiles']>,
+  ): Promise<DroppedFilesResult> {
+    const outcome = await open(files);
+    const failures: DroppedFileFailure[] = [...outcome.failures];
+    let opened = 0;
+    for (const info of outcome.documents) {
+      try {
+        await this.adopt(info);
+        opened += 1;
+      } catch (error) {
+        failures.push({ name: info.title, message: describeError(error) });
+      }
+    }
+    return { opened, failures };
   }
 
   tileProvider(documentId: string): TileProvider | undefined {

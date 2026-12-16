@@ -30,6 +30,7 @@ import { BarcodeCheckDialog } from './BarcodeCheckDialog';
 import { BenchmarkDialog, NoticeDialog, RecoveryDialog, UnsavedDialog } from './Dialogs';
 import { EditorHostContext } from './editorHost';
 import type { BarcodeIssueReport, EditorHost, HostNotice, RecoverableDocument } from './editorHost';
+import { FileDropOverlay } from './FileDropOverlay';
 import { MenuBar } from './MenuBar';
 import {
   deletePages,
@@ -56,6 +57,7 @@ import { Workbench } from './Workbench';
 import { builtinCounts, documentPreset } from './presets';
 import { PreferencesDialog } from './PreferencesDialog';
 import { loadSettings, localSettingsHost } from './settings';
+import { useFileDrop } from './useFileDrop';
 import { RIGHT_GROUP, captureWorkspace } from './workbenchState';
 
 /** 翻到另一份文档的某一页时，等它的画布挂上：隔多久看一次（ms）、最多看几次。 */
@@ -139,6 +141,10 @@ export function EditorShell({
     if (!host) return undefined;
     return host.onNotice((notice) => setNotices((pending) => [...pending, notice]));
   }, [host]);
+  // 把 PDF 拖进窗口打开（《用户手册》第 4 节）：整个窗口收文件的拖动，没打开的文件合成一条提示
+  const fileDropActive = useFileDrop(host, (notice) =>
+    setNotices((pending) => [...pending, notice]),
+  );
   /** 拆分之后自动检查条码查出了问题，等着给用户看的结果；没有时是 null */
   const [barcodeReport, setBarcodeReport] = useState<BarcodeIssueReport | null>(null);
   useEffect(() => {
@@ -865,6 +871,7 @@ export function EditorShell({
             />
           </div>
           <StatusBar />
+          {fileDropActive ? <FileDropOverlay /> : null}
           {host?.templates && templateDialog?.mode === 'new' ? (
             <NewPdfDialog
               templates={host.templates}

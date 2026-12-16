@@ -84,12 +84,14 @@ export {
 } from './engine/engineTileProvider';
 export type { EngineTileProviderOptions, EngineTileTarget } from './engine/engineTileProvider';
 export { EngineSession } from './engine/engineSession';
-export type { EngineSessionOptions } from './engine/engineSession';
+export type { DroppedFilesOutcome, EngineSessionOptions } from './engine/engineSession';
 
 // 界面外壳
 export { EditorShell } from './shell/EditorShell';
 export type { EditorShellProps } from './shell/EditorShell';
 export type {
+  DroppedFileFailure,
+  DroppedFilesResult,
   EditorHost,
   HostNotice,
   RecoverableDocument,

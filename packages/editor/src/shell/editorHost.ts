@@ -25,6 +25,22 @@ export interface RegionImage {
   readonly height: number;
 }
 
+/** 拖进窗口的文件里没能打开的一个（{@link EditorHost.openDroppedFiles}）。 */
+export interface DroppedFileFailure {
+  /** 文件名；没有取到路径的文件没有名字，是空串 */
+  readonly name: string;
+  /** 没打开的原因，能直接给用户看 */
+  readonly message: string;
+}
+
+/** 一批拖进窗口的文件处理完的结果。 */
+export interface DroppedFilesResult {
+  /** 打开了（或者本来就开着、切过去了）几份文档 */
+  readonly opened: number;
+  /** 没能打开的文件，按拖进来的先后；一个都没有出错时是空的 */
+  readonly failures: readonly DroppedFileFailure[];
+}
+
 /**
  * 外壳向“宿主”要的东西：真实文档怎么打开、它们的瓦片找谁要、修改交给谁。
  * 桌面应用里宿主是接着引擎的 `EngineSession`；没有宿主时（浏览器里看界面、测试）外壳用模拟文档。
@@ -35,6 +51,13 @@ export interface EditorHost {
    * （协议的错误对象或 Error，用 `describeError` 取文字）。
    */
   openDocument(): Promise<void>;
+  /**
+   * 把拖进窗口的文件当 PDF 打开（《用户手册》第 4 节）：一次可以有好几个，按给的先后一个一个打开，本来就开着的
+   * 切过去，打开之后最后一份显示在前面。打不开的文件（不是 PDF、文件夹、损坏、要密码）不影响别的：连同原因放在
+   * 结果的 `failures` 里，外壳合并成一条提示。只有整件事做不成时才拒绝（比如这台电脑上的 WebView2 太旧），
+   * 原因由外壳告诉用户（用 `describeError` 取文字）。宿主没有这一项时，拖进窗口的文件只是被拦下，不会打开。
+   */
+  openDroppedFiles?(files: readonly File[]): Promise<DroppedFilesResult>;
   /** 某份文档的瓦片来源。不是宿主打开的文档返回 undefined，画布退回模拟来源。 */
   tileProvider(documentId: string): TileProvider | undefined;
   /** 某份文档的修改入口。不是宿主打开的文档返回 undefined，修改直接落在 store 的快照上。 */
