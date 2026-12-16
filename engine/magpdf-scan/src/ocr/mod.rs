@@ -12,6 +12,7 @@ pub mod eval;
 pub mod format;
 pub mod geometry;
 pub mod image;
+pub mod line_lang;
 pub mod models;
 pub mod rec;
 pub mod runtime;
@@ -27,6 +28,9 @@ pub use self::cls::{ClsKind, ClsParams};
 pub use self::det::{DetParams, DetTimings, LimitType};
 pub use self::geometry::{Point, Quad};
 pub use self::image::{ImageView, PixelFormat};
+pub use self::line_lang::{
+    LINE_RECHECK_VERSION, LineRecheck, LineRecheckConfig, PickRule, RecheckSummary,
+};
 pub use self::models::{Manifest, ModelSelection};
 pub use self::rec::RecParams;
 
@@ -34,6 +38,7 @@ use self::cls::{Classifier, Verify, needs_verify, prefer_reversed};
 use self::det::Detector;
 use self::geometry::quad_sides;
 use self::image::RgbImage;
+use self::line_lang::EnglishState;
 use self::rec::Recognizer;
 
 /// OCR 模块的错误。
@@ -74,6 +79,11 @@ impl Millis {
     pub fn since(start: Instant) -> Self {
         Self(start.elapsed().as_secs_f64() * 1000.0)
     }
+
+    /// 结果文件里没用到的阶段（0）不写出来。
+    pub fn is_zero(&self) -> bool {
+        self.0 == 0.0
+    }
 }
 
 impl Add for Millis {
@@ -99,11 +109,13 @@ impl std::fmt::Display for Millis {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Lang {
-    /// 中英混合（PP-OCRv5 中文模型本身覆盖中英文、日文与拼音）。
+    /// 中英混合（PP-OCRv5 中文模型本身覆盖中英文、日文与拼音），整页只用多语言模型。
     Zh,
-    /// 纯英文（`en_PP-OCRv5_mobile_rec`，字典小、速度快）。
+    /// 纯英文（`en_PP-OCRv5_mobile_rec`，字典小、速度快），整页只用英文专用模型。
     En,
-    /// 自动：P0 阶段等同于 `Zh`；方案 6.2 的“按页语言选模型”待正式评测后再定。
+    /// 自动：先用多语言模型读，再按行复核——结果里没有汉字、假名、谚文的行，用同一张行图让英文专用
+    /// 模型再读一遍，两个读法去掉空白、全角折成半角之后一字不差才采用英文模型的文字（只借它的空格和
+    /// 标点，不让它改字母数字）。做法和理由见 [`line_lang`]、V09 报告 8.7、9.1。
     #[default]
     Auto,
 }
@@ -132,6 +144,12 @@ pub struct ModelIdentity {
     /// 推理运行时（如 `onnxruntime 1.31.1`）。
     #[serde(default)]
     pub runtime: String,
+    /// 按行复核用的英文识别模型（`Lang::Auto`）；没有按行复核时是 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rec_en: Option<String>,
+    /// 按行复核的版本号（[`LINE_RECHECK_VERSION`]）；没有按行复核时是 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_recheck: Option<u32>,
 }
 
 /// 引擎配置。
@@ -145,6 +163,8 @@ pub struct OcrConfig {
     pub rec_dict: Option<PathBuf>,
     /// 方向分类模型；`None` 跳过方向分类。
     pub cls_model: Option<PathBuf>,
+    /// 按行复核用的英文识别模型（`Lang::Auto`）；`None` 就是不复核，只用多语言模型。这是关掉它的开关。
+    pub line_recheck: Option<LineRecheckConfig>,
     /// 每个会话的算子内线程数；0 交给 ONNX Runtime 默认。
     pub intra_threads: usize,
     pub det: DetParams,
@@ -166,6 +186,7 @@ impl OcrConfig {
             rec_model,
             rec_dict: None,
             cls_model,
+            line_recheck: None,
             intra_threads: 0,
             det: DetParams::default(),
             cls: ClsParams::default(),
@@ -195,6 +216,9 @@ pub struct OcrLine {
     pub rotated_180: bool,
     /// 裁切后高宽比 ≥ 1.5、按竖排处理（逆时针旋转 90° 后识别）。
     pub vertical: bool,
+    /// 按行复核的记录：两个模型各读出了什么、采用了哪个。没挑去复核的行是 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recheck: Option<LineRecheck>,
 }
 
 /// 各阶段耗时。
@@ -206,7 +230,14 @@ pub struct StageTimings {
     /// 透视裁切。
     pub crop: Millis,
     pub cls: Millis,
+    /// 多语言识别（含方向复核多读的那一遍）。
     pub rec: Millis,
+    /// 按行复核：英文模型读挑出来的行。
+    #[serde(default, skip_serializing_if = "Millis::is_zero")]
+    pub rec_en: Millis,
+    /// 按行复核：这一页里加载英文模型花的时间（只有第一次用到它的那一页不是 0）。已含在 `total` 里，不含在 `rec_en` 里。
+    #[serde(default, skip_serializing_if = "Millis::is_zero")]
+    pub rec_en_load: Millis,
     pub total: Millis,
 }
 
@@ -234,6 +265,9 @@ pub struct OcrResult {
     /// 复核之后没有采用方向分类的判断的行数。
     #[serde(default)]
     pub orientation_overruled: usize,
+    /// 按行复核的汇总（没有按行复核时全是 0）。
+    #[serde(default, skip_serializing_if = "RecheckSummary::is_empty")]
+    pub recheck: RecheckSummary,
     pub timings: StageTimings,
     pub models: ModelIdentity,
 }
@@ -244,6 +278,8 @@ pub struct OcrEngine {
     detector: Detector,
     classifier: Option<Classifier>,
     recognizer: Recognizer,
+    /// 按行复核用的英文识别模型：用到才加载（`config.line_recheck` 是 `None` 时一直不会加载）。
+    english: EnglishState<Recognizer>,
     load_timings: LoadTimings,
 }
 
@@ -254,6 +290,7 @@ impl std::fmt::Debug for OcrEngine {
             .field("detector", &self.detector)
             .field("classifier", &self.classifier)
             .field("recognizer", &self.recognizer)
+            .field("english", &self.english)
             .field("load_timings", &self.load_timings)
             .finish()
     }
@@ -308,6 +345,7 @@ impl OcrEngine {
             detector,
             classifier,
             recognizer,
+            english: EnglishState::NotLoaded,
             load_timings,
         })
     }
@@ -377,10 +415,11 @@ impl OcrEngine {
             .collect();
         let mut overruled = 0usize;
         if !to_check.is_empty() {
-            let reversed: Vec<RgbImage> = to_check.iter().map(|&i| crops[i].rotate_180()).collect();
+            let mut reversed: Vec<RgbImage> =
+                to_check.iter().map(|&i| crops[i].rotate_180()).collect();
             let (reversed_results, ms) = self.recognizer.recognize(&reversed)?;
             timings.rec += ms;
-            for (&i, alt) in to_check.iter().zip(reversed_results) {
+            for (k, (&i, alt)) in to_check.iter().zip(reversed_results).enumerate() {
                 if prefer_reversed(
                     verify[i],
                     rec_results[i].confidence,
@@ -389,9 +428,44 @@ impl OcrEngine {
                 ) {
                     rec_results[i] = alt;
                     rotated[i] = !rotated[i];
+                    // 按行复核要用读出这个结果的那张行图。
+                    std::mem::swap(&mut crops[i], &mut reversed[k]);
                     overruled += 1;
                 }
             }
+        }
+
+        // 按行复核语言（`Lang::Auto`）：没有汉字假名谚文的行，让英文专用模型再读一遍，只借它的空格和标点。
+        let kept: Vec<bool> = rec_results
+            .iter()
+            .map(|r| !r.text.is_empty() && r.confidence >= self.config.drop_score)
+            .collect();
+        let mut rechecks: Vec<Option<LineRecheck>> = vec![None; rec_results.len()];
+        let mut recheck_summary = RecheckSummary::default();
+        if let Some(recheck) = &self.config.line_recheck {
+            let (config, english) = (&self.config, &mut self.english);
+            let done = line_lang::recheck_page(
+                english,
+                || {
+                    let env = runtime::environment(config.ort_dylib.as_deref())?;
+                    Recognizer::load(
+                        &env,
+                        &recheck.rec_model,
+                        recheck.rec_dict.as_deref(),
+                        recheck.rec,
+                        config.intra_threads,
+                    )
+                },
+                recheck.pick,
+                &mut rec_results,
+                &mut crops,
+                &kept,
+                &vertical,
+            );
+            timings.rec_en = done.read;
+            timings.rec_en_load = done.load;
+            rechecks = done.lines;
+            recheck_summary = done.summary;
         }
 
         let mut lines = Vec::with_capacity(boxes.len());
@@ -410,6 +484,7 @@ impl OcrEngine {
                 det_score: b.score,
                 rotated_180: rotated[i],
                 vertical: vertical[i],
+                recheck: rechecks[i].take(),
             });
         }
         timings.total = Millis::since(total);
@@ -418,9 +493,14 @@ impl OcrEngine {
             dropped,
             orientation_checked = to_check.len(),
             orientation_overruled = overruled,
+            recheck_picked = recheck_summary.picked,
+            recheck_adopted = recheck_summary.adopted,
+            recheck_disagreed = recheck_summary.disagreed,
             det_ms = timings.det.infer.0,
             cls_ms = timings.cls.0,
             rec_ms = timings.rec.0,
+            rec_en_ms = timings.rec_en.0,
+            rec_en_load_ms = timings.rec_en_load.0,
             total_ms = timings.total.0,
             "OCR 一页完成"
         );
@@ -431,6 +511,7 @@ impl OcrEngine {
             dropped,
             orientation_checked: to_check.len(),
             orientation_overruled: overruled,
+            recheck: recheck_summary,
             timings,
             models: self.config.identity.clone(),
         })

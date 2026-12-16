@@ -9,6 +9,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::geometry::Point;
+use super::line_lang::{LineRecheck, RecheckSummary};
 use super::{LoadTimings, Millis, ModelIdentity, OcrError, OcrResult, StageTimings};
 
 pub const RESULT_FMT: &str = "magpdf-ocr-result/1";
@@ -30,6 +31,9 @@ pub struct LineRecord {
     pub vertical: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub char_confidences: Vec<f32>,
+    /// 按行复核的记录（`--lang auto` 时，被挑去复核的行才有）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recheck: Option<LineRecheck>,
 }
 
 /// 一页（一张图）的预测结果文件。
@@ -55,6 +59,9 @@ pub struct PageResultFile {
     pub orientation_checked: usize,
     #[serde(default)]
     pub orientation_overruled: usize,
+    /// 按行复核的汇总（`OcrResult` 的同名字段）。
+    #[serde(default, skip_serializing_if = "RecheckSummary::is_empty")]
+    pub recheck: RecheckSummary,
     #[serde(default)]
     pub timings: StageTimings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -93,11 +100,13 @@ impl PageResultFile {
                     rotated_180: l.rotated_180,
                     vertical: l.vertical,
                     char_confidences: l.char_confidences.clone(),
+                    recheck: l.recheck.clone(),
                 })
                 .collect(),
             dropped: result.dropped,
             orientation_checked: result.orientation_checked,
             orientation_overruled: result.orientation_overruled,
+            recheck: result.recheck,
             timings: result.timings,
             load_timings: None,
             acquire: None,
@@ -302,5 +311,36 @@ mod tests {
         let back = serde_json::to_string(&f).unwrap();
         let f2: PageResultFile = serde_json::from_str(&back).unwrap();
         assert_eq!(f, f2);
+        // 没有按行复核的结果文件里不写这几个字段，旧文件照样读得进来
+        assert!(!back.contains("recheck"));
+        assert!(!back.contains("rec_en"));
+        assert!(f.lines[0].recheck.is_none() && f.recheck.is_empty());
+    }
+
+    #[test]
+    fn result_file_keeps_recheck_records() {
+        let json = serde_json::json!({
+            "fmt": RESULT_FMT,
+            "source": "x/en_1.png",
+            "width": 10, "height": 20,
+            "recheck": {"picked": 2, "read": 2, "same": 0, "adopted": 1, "disagreed": 1},
+            "models": {"det": "d", "rec": "r", "version": "v", "rec_en": "e", "line_recheck": 1},
+            "lines": [
+                {"points": [[0,0],[5,0],[5,2],[0,2]], "text": "B/L No. A1", "confidence": 0.9,
+                 "recheck": {"multilingual": "B/L No.A1", "english": "B/L No. A1", "adopted": true}},
+                {"points": [[0,3],[5,3],[5,5],[0,5]], "text": "INV-9", "confidence": 0.9,
+                 "recheck": {"multilingual": "INV-9", "english": "INv-9", "adopted": false}},
+                {"points": [[0,6],[5,6],[5,8],[0,8]], "text": "甲乙", "confidence": 0.9}
+            ]
+        });
+        let f: PageResultFile = serde_json::from_value(json).unwrap();
+        assert_eq!(f.recheck.adopted, 1);
+        assert_eq!(f.models.rec_en.as_deref(), Some("e"));
+        assert_eq!(f.models.line_recheck, Some(1));
+        assert!(f.lines[0].recheck.as_ref().unwrap().adopted);
+        assert_eq!(f.lines[1].recheck.as_ref().unwrap().english, "INv-9");
+        assert!(f.lines[2].recheck.is_none());
+        let back = serde_json::to_string(&f).unwrap();
+        assert_eq!(f, serde_json::from_str::<PageResultFile>(&back).unwrap());
     }
 }

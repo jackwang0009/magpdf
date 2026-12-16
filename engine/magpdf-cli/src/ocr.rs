@@ -13,6 +13,7 @@ use clap::Args;
 use magpdf_scan::ocr::det::LimitType;
 use magpdf_scan::ocr::eval::{EvalOptions, PageMetrics, Report, evaluate_page};
 use magpdf_scan::ocr::format::{PageResultFile, infer_lang_from_path, read_label_file};
+use magpdf_scan::ocr::line_lang::{LineRecheck, RecheckSummary};
 use magpdf_scan::ocr::models::{Manifest, ModelKind, ModelSelection, find_models_dir};
 use magpdf_scan::{ImageView, Lang, Millis, OcrEngine, OcrResult, StageTimings};
 use pdfium_sys::{Document, Library, RenderOptions};
@@ -33,7 +34,8 @@ pub struct OcrArgs {
     /// 结果 JSON 路径；输入为目录或 --all-pages 时为输出目录
     #[arg(long)]
     pub json: Option<PathBuf>,
-    /// 语言：zh | en | auto（决定识别模型）
+    /// 语言：zh（整页只用多语言模型）| en（整页只用英文专用模型）| auto（多语言读完，没有汉字假名谚文的行
+    /// 再让英文专用模型按行复核，只借它的空格和标点）
     #[arg(long, default_value = "auto")]
     pub lang: Lang,
     /// 模型目录（含 manifest.json）；默认 MAGPDF_MODELS_DIR 或向上查找 models/
@@ -57,6 +59,16 @@ pub struct OcrArgs {
     /// 不复核方向：和同页多数行方向不一样的行，照方向分类的判断识别，不再正反各试一次
     #[arg(long)]
     pub no_cls_verify: bool,
+    /// --lang auto 时不做按行复核（结果和 --lang zh 一样，不加载英文模型）
+    #[arg(long)]
+    pub no_line_recheck: bool,
+    /// 按行复核挑行的下限：多语言的结果里至少有几个 ASCII 字母或数字（默认见 line_lang::DEFAULT_MIN_ALNUM；
+    /// 低于 2 按 2 算，单个字符的行不挑）
+    #[arg(long)]
+    pub line_min_alnum: Option<usize>,
+    /// 按行复核挑行时，其中至少要有几个 ASCII 字母（默认 1，只有数字和标点的行不挑；0 就是纯数字的行也挑）
+    #[arg(long)]
+    pub line_min_letters: Option<usize>,
     /// 检测缩放规则：max（长边不超过 --det-limit-side）| min（短边不小于 --det-limit-side）
     #[arg(long, value_parser = parse_limit_type)]
     pub det_limit_type: Option<LimitType>,
@@ -179,6 +191,7 @@ pub fn ocr(lib: &Library, args: OcrArgs) -> Result<()> {
         rec: args.rec.clone(),
         cls: args.cls.clone(),
         no_cls: args.no_cls,
+        no_line_recheck: args.no_line_recheck,
     };
     let missing = manifest.missing_files(&selection)?;
     if !missing.is_empty() {
@@ -191,9 +204,24 @@ pub fn ocr(lib: &Library, args: OcrArgs) -> Result<()> {
                 .join("\n  ")
         );
     }
+    // 英文复核模型缺了不算错：用到时加载失败，沿用多语言的结果。先说一声。
+    let recheck_missing = manifest.recheck_missing_files(&selection);
+    if !recheck_missing.is_empty() {
+        println!(
+            "提示：按行复核用的英文模型文件不在，将沿用多语言结果：{}",
+            recheck_missing
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join("、")
+        );
+    }
     if args.verify {
         let (det, rec, cls) = manifest.select(&selection)?;
-        for entry in [Some(det), Some(rec), cls].into_iter().flatten() {
+        let recheck = manifest
+            .select_recheck(&selection)
+            .filter(|_| recheck_missing.is_empty());
+        for entry in [Some(det), Some(rec), cls, recheck].into_iter().flatten() {
             let t = Instant::now();
             manifest
                 .verify(entry)
@@ -205,16 +233,21 @@ pub fn ocr(lib: &Library, args: OcrArgs) -> Result<()> {
             );
         }
         // 字典文件也校验。
-        if let Some(dict_rel) = &rec.dict
-            && let Some(dict_entry) = manifest
+        for dict_rel in [Some(&rec.dict), recheck.map(|e| &e.dict)]
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if let Some(dict_entry) = manifest
                 .models
                 .iter()
                 .find(|m| m.kind == ModelKind::Dict && &m.file == dict_rel)
-        {
-            manifest
-                .verify(dict_entry)
-                .with_context(|| format!("校验 {}", dict_entry.id))?;
-            println!("校验通过 {}", dict_entry.id);
+            {
+                manifest
+                    .verify(dict_entry)
+                    .with_context(|| format!("校验 {}", dict_entry.id))?;
+                println!("校验通过 {}", dict_entry.id);
+            }
         }
     }
     let mut config = manifest.engine_config(&selection)?;
@@ -233,6 +266,14 @@ pub fn ocr(lib: &Library, args: OcrArgs) -> Result<()> {
     if args.no_cls_verify {
         config.cls.verify = false;
     }
+    if let Some(recheck) = &mut config.line_recheck {
+        if let Some(n) = args.line_min_alnum {
+            recheck.pick.min_alnum = n;
+        }
+        if let Some(n) = args.line_min_letters {
+            recheck.pick.min_letters = n;
+        }
+    }
 
     // 任务列表。
     let jobs = collect_jobs(lib, &args)?;
@@ -248,10 +289,20 @@ pub fn ocr(lib: &Library, args: OcrArgs) -> Result<()> {
     let mut engine = OcrEngine::new(config).context("加载 OCR 引擎")?;
     let load = engine.load_timings();
     println!(
-        "模型：det={} rec={} cls={}（{}，字典 {}）",
+        "模型：det={} rec={} cls={}{}（{}，字典 {}）",
         engine.config().identity.det,
         engine.config().identity.rec,
         engine.config().identity.cls.as_deref().unwrap_or("无"),
+        match (
+            &engine.config().identity.rec_en,
+            &engine.config().line_recheck
+        ) {
+            (Some(id), Some(recheck)) => format!(
+                " rec_en={id}（按行复核，挑行：字母数字至少 {} 个、其中字母至少 {} 个）",
+                recheck.pick.min_alnum, recheck.pick.min_letters
+            ),
+            _ => String::new(),
+        },
         engine.config().identity.runtime,
         engine.dict_source(),
     );
@@ -277,6 +328,9 @@ pub fn ocr(lib: &Library, args: OcrArgs) -> Result<()> {
     let mut total_low = 0usize;
     let mut total_checked = 0usize;
     let mut total_overruled = 0usize;
+    let mut total_recheck = RecheckSummary::default();
+    let mut en_load = Millis::default();
+    let rechecking = engine.config().line_recheck.is_some();
     for job in &jobs {
         let done = run_job(lib, &mut engine, job, &args)?;
         let (width, height, result, runs) = (done.width, done.height, done.result, done.runs);
@@ -284,9 +338,11 @@ pub fn ocr(lib: &Library, args: OcrArgs) -> Result<()> {
         total_low += result.lines.iter().filter(|l| l.low_confidence).count();
         total_checked += result.orientation_checked;
         total_overruled += result.orientation_overruled;
+        total_recheck.add(&result.recheck);
+        en_load += result.timings.rec_en_load;
         let t = &result.timings;
         println!(
-            "{}{}：{}×{}，{} 行（低置信度 {}，丢弃 {}，方向复核 {} 改 {}），det 输入 {}×{}，耗时 {} {} / det {} / cls {} / rec {} / 识别合计 {}",
+            "{}{}：{}×{}，{} 行（低置信度 {}，丢弃 {}，方向复核 {} 改 {}{}），det 输入 {}×{}，耗时 {} {} / det {} / cls {} / rec {}{} / 识别合计 {}",
             job.source().display(),
             match job {
                 Job::PdfPage { page, .. } => format!(" 第 {page} 页"),
@@ -299,6 +355,14 @@ pub fn ocr(lib: &Library, args: OcrArgs) -> Result<()> {
             result.dropped,
             result.orientation_checked,
             result.orientation_overruled,
+            if rechecking {
+                format!(
+                    "；英文复核 挑 {} 采用 {} 不一致 {}",
+                    result.recheck.picked, result.recheck.adopted, result.recheck.disagreed
+                )
+            } else {
+                String::new()
+            },
             t.det.input_size.0,
             t.det.input_size.1,
             match job {
@@ -309,6 +373,11 @@ pub fn ocr(lib: &Library, args: OcrArgs) -> Result<()> {
             t.det.infer,
             t.cls,
             t.rec,
+            if rechecking {
+                format!(" / rec_en {}", t.rec_en)
+            } else {
+                String::new()
+            },
             t.total
         );
         if args.show_text {
@@ -356,6 +425,17 @@ pub fn ocr(lib: &Library, args: OcrArgs) -> Result<()> {
     }
     if total_checked > 0 {
         println!("方向复核 {total_checked} 行，其中 {total_overruled} 行没有采用方向分类的判断");
+    }
+    if rechecking {
+        println!(
+            "英文复核：挑 {} 行，英文模型读了 {} 行；两个读法一样 {}，采用英文的 {}，不一致保留多语言的 {}；英文模型加载 {}",
+            total_recheck.picked,
+            total_recheck.read,
+            total_recheck.same,
+            total_recheck.adopted,
+            total_recheck.disagreed,
+            en_load
+        );
     }
     if args.json.is_none() && !args.show_text {
         println!("提示：识别文字不打印到终端；用 --json 写出结果或 --show-text 查看。");
@@ -495,6 +575,9 @@ struct DetailLine {
     iou: f32,
     edit_distance: usize,
     gt_chars: usize,
+    /// 匹配上的预测行有按行复核的记录时：两个模型各读出了什么、采用了哪个。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recheck: Option<LineRecheck>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -576,6 +659,7 @@ pub fn ocr_eval(args: OcrEvalArgs) -> Result<()> {
                         iou: m.iou,
                         edit_distance: m.edit_distance,
                         gt_chars: m.gt_chars,
+                        recheck: m.pred_index.and_then(|pi| pred.lines[pi].recheck.clone()),
                     }
                 })
                 .collect();

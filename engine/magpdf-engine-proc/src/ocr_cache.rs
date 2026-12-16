@@ -265,6 +265,39 @@ mod tests {
     }
 
     #[test]
+    fn results_from_before_the_line_recheck_do_not_pass_for_new_ones() {
+        // 「混合」加了按行复核：身份末尾多一段英文模型和版本号；英文模型文件缺的时候那段是 missing
+        let before = "det@a;rec@b;cls@c";
+        let with_english = format!("{before};line-recheck-v1:rec_en@d");
+        let without_english = format!("{before};line-recheck-v1:rec_en@missing");
+        let pixels = vec![7u8; 2 * 3 * 4];
+        let keys: Vec<String> = [before, &with_english, &without_english]
+            .iter()
+            .map(|models| key(models, OcrLanguage::Mixed, 2, 3, 8, &pixels))
+            .collect();
+        assert!(keys[0] != keys[1] && keys[1] != keys[2] && keys[0] != keys[2]);
+
+        let cache = scratch("recheck-identity");
+        let old = Entry::new(
+            before,
+            OcrLanguage::Mixed,
+            200.0,
+            100.0,
+            vec![line("OLD", 10.0)],
+        );
+        cache.put(&keys[0], &old).unwrap();
+        assert_eq!(cache.get(&keys[0], before, OcrLanguage::Mixed), Some(old));
+        // 键不一样本来就找不到；就算文件在（比如文件名撞上了），文件里记的身份不一样也不给
+        assert_eq!(cache.get(&keys[1], &with_english, OcrLanguage::Mixed), None);
+        assert_eq!(cache.get(&keys[0], &with_english, OcrLanguage::Mixed), None);
+        assert_eq!(
+            cache.get(&keys[0], &without_english, OcrLanguage::Mixed),
+            None
+        );
+        let _ = fs::remove_dir_all(&cache.dir);
+    }
+
+    #[test]
     fn entries_come_back_only_for_the_same_models_and_language() {
         let cache = scratch("roundtrip");
         let entry = Entry::new(

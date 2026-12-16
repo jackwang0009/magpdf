@@ -100,7 +100,7 @@ impl<'a> ImageView<'a> {
 }
 
 /// 内部使用的紧凑 RGB 图像（每像素 3 字节）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct RgbImage {
     pub(crate) width: usize,
     pub(crate) height: usize,

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use super::line_lang::{LINE_RECHECK_VERSION, LineRecheckConfig, PickRule};
 use super::{ClsKind, ClsParams, DetParams, Lang, ModelIdentity, OcrConfig, OcrError, RecParams};
 
 /// 模型类别。
@@ -110,6 +111,8 @@ pub struct ModelSelection {
     pub cls: Option<String>,
     /// 不做方向分类。
     pub no_cls: bool,
+    /// `Lang::Auto` 时不做按行复核（只用多语言模型，和 `Lang::Zh` 一样）。
+    pub no_line_recheck: bool,
 }
 
 impl Manifest {
@@ -214,6 +217,33 @@ impl Manifest {
         Ok((det, rec, cls))
     }
 
+    /// 按行复核用的英文识别模型：`Lang::Auto`、没有显式指定识别模型、没有关掉按行复核时，
+    /// 取清单默认集里只支持英文的识别模型；其余情况（`Zh`、`En`、关掉了、清单里没有）是 `None`。
+    pub fn select_recheck(&self, sel: &ModelSelection) -> Option<&ModelEntry> {
+        if sel.lang != Lang::Auto || sel.no_line_recheck || sel.rec.is_some() {
+            return None;
+        }
+        self.models.iter().find(|m| {
+            m.kind == ModelKind::Rec
+                && m.in_set("default")
+                && m.langs.len() == 1
+                && m.langs.first().is_some_and(|l| l == "en")
+        })
+    }
+
+    /// 按行复核要用、但本机不在的文件（英文识别模型和它的字典）。缺了不算错：引擎用到时加载失败，
+    /// 沿用多语言的结果。调用方可以用它提示一声，或者在识别缓存的身份里记一笔。
+    pub fn recheck_missing_files(&self, sel: &ModelSelection) -> Vec<PathBuf> {
+        let Some(en) = self.select_recheck(sel) else {
+            return Vec::new();
+        };
+        let mut paths = vec![self.path_of(en)];
+        if let Some(d) = &en.dict {
+            paths.push(self.base_dir.join(d));
+        }
+        paths.into_iter().filter(|p| !p.is_file()).collect()
+    }
+
     fn find_kind(&self, id: &str, kind: ModelKind) -> Result<&ModelEntry, OcrError> {
         let entry = self
             .find(id)
@@ -281,7 +311,27 @@ impl Manifest {
             cls: cls.map(|c| c.id.clone()),
             version: rec.version.clone(),
             runtime: format!("{} {}", self.runtime.id, self.runtime.version),
+            rec_en: None,
+            line_recheck: None,
         };
+
+        if let Some(en) = self.select_recheck(sel) {
+            let mut en_params = RecParams::default();
+            if let Some(v) = en.param_usize("image_height") {
+                en_params.image_height = v;
+            }
+            if let Some(v) = en.param_usize("base_width") {
+                en_params.base_width = v;
+            }
+            config.line_recheck = Some(LineRecheckConfig {
+                rec_model: self.path_of(en),
+                rec_dict: en.dict.as_ref().map(|d| self.base_dir.join(d)),
+                rec: en_params,
+                pick: PickRule::default(),
+            });
+            config.identity.rec_en = Some(en.id.clone());
+            config.identity.line_recheck = Some(LINE_RECHECK_VERSION);
+        }
         Ok(config)
     }
 
@@ -443,6 +493,101 @@ mod tests {
             })
             .unwrap_err();
         assert!(matches!(err, OcrError::Manifest(_)));
+    }
+
+    #[test]
+    fn line_recheck_model_is_only_for_auto() {
+        let m = sample();
+        let auto = ModelSelection {
+            lang: Lang::Auto,
+            ..Default::default()
+        };
+        assert_eq!(
+            m.select_recheck(&auto).map(|e| e.id.as_str()),
+            Some("rec_en")
+        );
+        // 主识别模型还是多语言的
+        let (_, r, _) = m.select(&auto).unwrap();
+        assert_eq!(r.id, "rec_zh");
+
+        for lang in [Lang::Zh, Lang::En] {
+            let sel = ModelSelection {
+                lang,
+                ..Default::default()
+            };
+            assert!(m.select_recheck(&sel).is_none(), "{lang:?} 不做按行复核");
+        }
+        let off = ModelSelection {
+            no_line_recheck: true,
+            ..auto.clone()
+        };
+        assert!(m.select_recheck(&off).is_none(), "开关关掉");
+        let explicit = ModelSelection {
+            rec: Some("rec_zh".into()),
+            ..auto.clone()
+        };
+        assert!(m.select_recheck(&explicit).is_none(), "显式指定了识别模型");
+    }
+
+    #[test]
+    fn line_recheck_is_absent_when_the_manifest_has_no_english_model() {
+        let mut m = sample();
+        m.models.retain(|e| e.id != "rec_en");
+        assert!(m.select_recheck(&ModelSelection::default()).is_none());
+        let cfg = m.engine_config(&ModelSelection::default()).unwrap();
+        assert!(cfg.line_recheck.is_none());
+        assert!(
+            m.recheck_missing_files(&ModelSelection::default())
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn auto_config_carries_the_english_model_and_identity() {
+        let m = sample();
+        // 默认就是 Auto
+        let cfg = m.engine_config(&ModelSelection::default()).unwrap();
+        let en = cfg.line_recheck.as_ref().expect("Auto 带英文复核模型");
+        assert_eq!(en.rec_model, PathBuf::from("M").join("ocr/rec_en.onnx"));
+        assert_eq!(en.rec_dict, Some(PathBuf::from("M").join("ocr/en.txt")));
+        assert_eq!(en.pick, PickRule::default());
+        assert_eq!(cfg.identity.rec, "rec_zh", "主识别模型不变");
+        assert_eq!(cfg.identity.rec_en.as_deref(), Some("rec_en"));
+        assert_eq!(cfg.identity.line_recheck, Some(LINE_RECHECK_VERSION));
+
+        for sel in [
+            ModelSelection {
+                lang: Lang::Zh,
+                ..Default::default()
+            },
+            ModelSelection {
+                lang: Lang::En,
+                ..Default::default()
+            },
+            ModelSelection {
+                no_line_recheck: true,
+                ..Default::default()
+            },
+        ] {
+            let cfg = m.engine_config(&sel).unwrap();
+            assert!(cfg.line_recheck.is_none(), "{sel:?}");
+            assert_eq!(cfg.identity.rec_en, None);
+            assert_eq!(cfg.identity.line_recheck, None);
+        }
+    }
+
+    #[test]
+    fn missing_english_files_are_reported_but_not_required() {
+        let m = sample();
+        let sel = ModelSelection::default();
+        // 样本清单的路径都不存在：英文模型和它的字典都算缺
+        let missing = m.recheck_missing_files(&sel);
+        assert_eq!(missing.len(), 2);
+        assert!(missing.iter().any(|p| p.ends_with("rec_en.onnx")));
+        assert!(missing.iter().any(|p| p.ends_with("en.txt")));
+        // 必需的文件里没有英文模型
+        let required = m.missing_files(&sel).unwrap();
+        assert!(required.iter().all(|p| !p.ends_with("rec_en.onnx")));
     }
 
     #[test]

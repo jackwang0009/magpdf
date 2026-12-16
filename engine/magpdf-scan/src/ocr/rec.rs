@@ -38,7 +38,7 @@ impl Default for RecParams {
 }
 
 /// 一行的识别结果。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RecResult {
     pub text: String,
     /// 全行置信度：保留字符概率的平均值；无字符时为 0。
