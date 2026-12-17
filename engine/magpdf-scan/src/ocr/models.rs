@@ -2,6 +2,7 @@
 //!
 //! 清单格式见 `models/README.md`。模型文件本身不入库，由 `models/fetch-models.ps1` 下载。
 
+use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -399,30 +400,54 @@ pub fn verify_file(path: &Path, expected_sha256: &str, expected_size: u64) -> Re
     Ok(())
 }
 
-/// 寻找模型目录：环境变量 `MAGPDF_MODELS_DIR`，否则从当前目录与可执行文件目录向上找含 `models/manifest.json` 的目录。
+/// 寻找模型目录，按下面的次序，找到哪个用哪个：
+///
+/// 1. 环境变量 `MAGPDF_MODELS_DIR`（指到哪就用哪，不检查里面有什么）；
+/// 2. 程序所在目录下的 `models`（装好以后的样子）；
+/// 3. 只给开发用：从程序所在目录往上找名叫 `target` 的目录，用它旁边的 `models`
+///    （仓库里 `target/release`、`target/debug/deps`、`target/<目标>/release` 里的程序都是这样找到的）。
+///
+/// 第 2、3 步里的 `models` 要有 `manifest.json` 才算。**不看当前目录，也不在别的上级目录里找**：
+/// 模型目录里的 `onnxruntime/onnxruntime.dll` 会被加载，而装到用户电脑上以后，双击 PDF 打开时当前目录
+/// 可能就是 PDF 所在的文件夹，旁边有人放一个 `models` 文件夹就能让程序加载他的 DLL；上级目录同理。
 pub fn find_models_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("MAGPDF_MODELS_DIR").filter(|s| !s.is_empty()) {
+    resolve_models_dir(
+        std::env::var_os("MAGPDF_MODELS_DIR"),
+        std::env::current_exe().ok().as_deref(),
+    )
+}
+
+/// [`find_models_dir`] 去掉环境和进程状态的部分：`env_dir` 是 `MAGPDF_MODELS_DIR` 的值，`exe` 是程序的路径。
+fn resolve_models_dir(env_dir: Option<OsString>, exe: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = env_dir.filter(|s| !s.is_empty()) {
         return Some(PathBuf::from(dir));
     }
-    let mut starts = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        starts.push(cwd);
+    find_models_dir_for(exe?)
+}
+
+/// 按程序的路径找模型目录（上面的第 2、3 步）。只看文件系统，不看环境变量和当前目录。
+pub fn find_models_dir_for(exe: &Path) -> Option<PathBuf> {
+    let exe_dir = exe.parent()?;
+    let installed = exe_dir.join("models");
+    if has_manifest(&installed) {
+        return Some(installed);
     }
-    if let Some(exe_dir) = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-    {
-        starts.push(exe_dir);
-    }
-    for start in starts {
-        for dir in start.ancestors() {
-            let candidate = dir.join("models");
-            if candidate.join("manifest.json").is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    // Windows 的路径不分大小写，`Target` 也算。
+    exe_dir
+        .ancestors()
+        .filter(|dir| {
+            dir.file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("target"))
+        })
+        .find_map(|target| {
+            let beside = target.parent()?.join("models");
+            has_manifest(&beside).then_some(beside)
+        })
+}
+
+/// 这个目录像不像模型目录：里面有 `manifest.json`。
+fn has_manifest(models: &Path) -> bool {
+    models.join("manifest.json").is_file()
 }
 
 #[cfg(test)]
@@ -632,5 +657,138 @@ mod tests {
         assert!(verify_file(&path, &hex.to_uppercase(), 3).is_ok());
         assert!(verify_file(&path, &hex, 4).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 找模型目录的测试用的临时目录树：用完（断言失败也一样）就删。
+    struct TempTree(PathBuf);
+
+    impl TempTree {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("magpdf-models-dir-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            Self(root)
+        }
+
+        /// 建一个有 `manifest.json` 的模型目录，返回它。
+        fn models(&self, rel: &str) -> PathBuf {
+            let dir = self.0.join(rel);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("manifest.json"), b"{}").unwrap();
+            dir
+        }
+
+        /// 一个程序的路径：它所在的目录建出来，程序文件本身不用真的有。
+        fn exe(&self, rel: &str) -> PathBuf {
+            let path = self.0.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            path
+        }
+    }
+
+    impl Drop for TempTree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn installed_layout_uses_the_models_beside_the_program() {
+        let t = TempTree::new("installed");
+        let models = t.models("Programs/MagPDF/models");
+        let exe = t.exe("Programs/MagPDF/magpdf-engine.exe");
+        assert_eq!(find_models_dir_for(&exe), Some(models));
+    }
+
+    #[test]
+    fn development_layouts_use_the_models_beside_target() {
+        let t = TempTree::new("dev");
+        let models = t.models("repo/models");
+        for exe in [
+            "repo/target/release/magpdf-engine.exe",
+            "repo/target/debug/magpdf-cli.exe",
+            "repo/target/debug/deps/engine_smoke-0123abcd.exe",
+            "repo/target/x86_64-pc-windows-msvc/release/magpdf-engine.exe",
+            "repo/target/x86_64-pc-windows-msvc/debug/deps/engine_smoke-0123abcd.exe",
+            "repo/target/installer/staging/magpdf-desktop.exe",
+        ] {
+            assert_eq!(
+                find_models_dir_for(&t.exe(exe)),
+                Some(models.clone()),
+                "{exe}"
+            );
+        }
+        // Windows 的路径不分大小写
+        assert_eq!(
+            find_models_dir_for(&t.exe("repo/Target/release/magpdf-engine.exe")),
+            Some(models)
+        );
+    }
+
+    #[test]
+    fn the_models_beside_the_program_win_over_the_ones_beside_target() {
+        let t = TempTree::new("order");
+        t.models("repo/models");
+        let own = t.models("repo/target/release/models");
+        let exe = t.exe("repo/target/release/magpdf-engine.exe");
+        assert_eq!(find_models_dir_for(&exe), Some(own));
+    }
+
+    #[test]
+    fn models_in_the_current_directory_are_not_used() {
+        // 用户双击 PDF 打开，当前目录是 PDF 所在的文件夹；别人在那里放了一个 models。程序装在别处，不能去用它。
+        let t = TempTree::new("cwd");
+        t.models("Downloads/models");
+        let exe = t.exe("Programs/MagPDF/magpdf-engine.exe");
+        assert_eq!(find_models_dir_for(&exe), None);
+        // 程序装在当前目录的下面也一样：只认程序自己旁边的
+        let exe = t.exe("Downloads/MagPDF/magpdf-engine.exe");
+        assert_eq!(find_models_dir_for(&exe), None);
+    }
+
+    #[test]
+    fn models_in_parent_directories_are_not_used() {
+        let t = TempTree::new("parents");
+        t.models("models");
+        t.models("a/models");
+        t.models("a/b/models");
+        let exe = t.exe("a/b/c/magpdf-engine.exe");
+        assert_eq!(find_models_dir_for(&exe), None);
+        // 程序在 target 的下面，但 target 旁边没有 models：上级的 models 照样不用
+        let exe = t.exe("a/b/c/target/release/magpdf-engine.exe");
+        assert_eq!(find_models_dir_for(&exe), None);
+    }
+
+    #[test]
+    fn a_models_directory_needs_a_manifest() {
+        let t = TempTree::new("manifest");
+        std::fs::create_dir_all(t.0.join("app/models")).unwrap();
+        std::fs::create_dir_all(t.0.join("repo/models")).unwrap();
+        assert_eq!(find_models_dir_for(&t.exe("app/magpdf-engine.exe")), None);
+        assert_eq!(
+            find_models_dir_for(&t.exe("repo/target/release/magpdf-engine.exe")),
+            None
+        );
+    }
+
+    #[test]
+    fn the_environment_variable_comes_first() {
+        let t = TempTree::new("env");
+        let own = t.models("app/models");
+        let exe = t.exe("app/magpdf-engine.exe");
+        // 指到哪就用哪，哪怕那里什么也没有
+        assert_eq!(
+            resolve_models_dir(Some(OsString::from("Z:/nowhere")), Some(&exe)),
+            Some(PathBuf::from("Z:/nowhere"))
+        );
+        // 空的当没设
+        assert_eq!(
+            resolve_models_dir(Some(OsString::new()), Some(&exe)),
+            Some(own.clone())
+        );
+        assert_eq!(resolve_models_dir(None, Some(&exe)), Some(own));
+        // 没有环境变量、也取不到程序的路径：找不到，不去猜别的地方
+        assert_eq!(resolve_models_dir(None, None), None);
     }
 }

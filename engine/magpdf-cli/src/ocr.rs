@@ -38,7 +38,8 @@ pub struct OcrArgs {
     /// 再让英文专用模型按行复核，只借它的空格和标点）
     #[arg(long, default_value = "auto")]
     pub lang: Lang,
-    /// 模型目录（含 manifest.json）；默认 MAGPDF_MODELS_DIR 或向上查找 models/
+    /// 模型目录（含 manifest.json）；默认 MAGPDF_MODELS_DIR，再是程序所在目录下的 models/，
+    /// 再是程序在仓库 target/ 下时 target/ 旁边的 models/（不看当前目录）
     #[arg(long)]
     pub models_dir: Option<PathBuf>,
     /// 使用 server 集的检测/识别模型（高精度、慢）
@@ -179,7 +180,7 @@ pub fn ocr(lib: &Library, args: OcrArgs) -> Result<()> {
     let models_dir = match &args.models_dir {
         Some(d) => d.clone(),
         None => find_models_dir().context(
-            "找不到模型目录：用 --models-dir 指定，或设置 MAGPDF_MODELS_DIR，或在仓库内运行（先执行 models/fetch-models.ps1）",
+            "找不到模型目录：用 --models-dir 指定，或设置 MAGPDF_MODELS_DIR，或把 models/ 放在程序旁边（仓库里用 target/ 下的程序时，放在 target/ 旁边的 models/，先执行 models/fetch-models.ps1）。不会从当前目录找",
         )?,
     };
     let manifest = Manifest::load_dir(&models_dir)
