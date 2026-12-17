@@ -17,6 +17,7 @@ use std::time::SystemTime;
 
 use tracing::Level;
 
+use crate::clock;
 use crate::scrub::{self, Scrubber};
 
 /// 单个日志文件最多多少字节。
@@ -73,7 +74,7 @@ impl LogFile {
     pub fn create_in(dir: &Path, limit: u64, scrubber: &'static Scrubber) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
         prune(dir, LOG_PREFIX, LOG_SUFFIX, KEEP_LOGS.saturating_sub(1));
-        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let stamp = clock::file_seconds(clock::now());
         let pid = std::process::id();
         // 同一秒、同一个进程号只可能是进程号被复用得极快，加个序号就行
         for attempt in 0..100u32 {
@@ -123,9 +124,7 @@ impl LogFile {
             return;
         }
         let message = self.scrubber.scrub(message);
-        let time = chrono::Local::now()
-            .format("%Y-%m-%d %H:%M:%S%.3f")
-            .to_string();
+        let time = clock::millis(clock::now());
         let mut text = String::with_capacity(message.len() + 48);
         for line in message.lines() {
             text.push_str(&header(&time, level, source));

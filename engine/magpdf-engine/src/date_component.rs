@@ -1,27 +1,52 @@
-use chrono::{Datelike, Local, NaiveDate};
+use time::{Date, Month, OffsetDateTime};
 
 use crate::component::ComponentProblem;
 
 pub(crate) const DEFAULT_FORMAT: &str = "YYYY-MM-DD";
 
 pub(crate) fn today() -> String {
-    Local::now().date_naive().format("%Y-%m-%d").to_string()
+    // Windows 上一定问得出当地时间；问不出时用 UTC 的日期
+    let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
+    let date = now.date();
+    format!(
+        "{:04}-{:02}-{:02}",
+        date.year(),
+        u8::from(date.month()),
+        date.day()
+    )
+}
+
+/// 读 `YYYY-MM-DD`：正好这个样子、年份不是 0、日历上真有这一天才算。
+fn parse(value: &str) -> Option<Date> {
+    let bytes = value.as_bytes();
+    let shaped = bytes.len() == 10
+        && bytes.iter().enumerate().all(|(index, byte)| match index {
+            4 | 7 => *byte == b'-',
+            _ => byte.is_ascii_digit(),
+        });
+    if !shaped {
+        return None;
+    }
+    let year: i32 = value.get(..4)?.parse().ok()?;
+    let month: u8 = value.get(5..7)?.parse().ok()?;
+    let day: u8 = value.get(8..)?.parse().ok()?;
+    if year == 0 {
+        return None;
+    }
+    Date::from_calendar_date(year, Month::try_from(month).ok()?, day).ok()
 }
 
 pub(crate) fn render(value: &str, format: &str) -> Result<String, ComponentProblem> {
-    let date = NaiveDate::parse_from_str(value, "%Y-%m-%d")
-        .ok()
-        .filter(|date| value.len() == 10 && date.year() > 0 && date.to_string() == value)
-        .ok_or_else(|| ComponentProblem {
-            key: "content",
-            message: "请选择有效的日期".to_owned(),
-        })?;
+    let date = parse(value).ok_or_else(|| ComponentProblem {
+        key: "content",
+        message: "请选择有效的日期".to_owned(),
+    })?;
     let year = date.year();
-    let month = date.month();
+    let month = u8::from(date.month());
     let day = date.day();
     let name = [
         "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
-    ][date.month0() as usize];
+    ][usize::from(month) - 1];
     Ok(match format {
         DEFAULT_FORMAT => value.to_owned(),
         "MMM. DD, YYYY" => {
@@ -68,6 +93,13 @@ mod tests {
             "2026-04-31",
             "0000-01-01",
             "2026-1-01",
+            "2026-13-01",
+            "2026-00-10",
+            "2026-01-00",
+            "+026-01-01",
+            "2026/01/01",
+            "２026-1-1",
+            "",
         ] {
             assert_eq!(render(value, DEFAULT_FORMAT).unwrap_err().key, "content");
         }

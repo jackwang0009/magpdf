@@ -11,9 +11,11 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
+use time::OffsetDateTime;
 use zip::write::{SimpleFileOptions, ZipWriter};
 use zip::{CompressionMethod, DateTime};
 
+use crate::clock;
 use crate::scrub::Scrubber;
 use crate::sysinfo::human_bytes;
 
@@ -92,14 +94,12 @@ pub struct BundleReport {
 
 /// 保存对话框里的默认文件名：`MagPDF-诊断-<年月日-时分>.zip`。
 pub fn default_file_name() -> String {
-    chrono::Local::now()
-        .format("MagPDF-诊断-%Y%m%d-%H%M.zip")
-        .to_string()
+    format!("MagPDF-诊断-{}.zip", clock::file_minutes(clock::now()))
 }
 
 /// 现在的本地时间，写在《说明.txt》和《系统信息.txt》里：`2026-12-17 10:30`。
 pub fn now_text() -> String {
-    chrono::Local::now().format("%Y-%m-%d %H:%M").to_string()
+    clock::minutes(clock::now())
 }
 
 /// 看一眼日志目录里有什么：`magpdf-*.log` 是日志，`magpdf-*.dmp` 是崩溃转储。按文件名排，也就是按时间排。
@@ -204,13 +204,13 @@ fn write_into(
     let file = File::create_new(temp)?;
     let mut zip = ZipWriter::new(BufWriter::new(file));
     let inventory = inventory(request.log_dir);
-    let now = chrono::Local::now();
-    let stamp = zip_time(&now);
+    let now = clock::now();
+    let stamp = zip_time(now);
     let options = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
         .last_modified_time(stamp);
 
-    let generated = now.format("%Y-%m-%d %H:%M").to_string();
+    let generated = clock::minutes(now);
     let readme = readme_text(&inventory, request.document.is_some(), &generated);
     add_text(&mut zip, README_NAME, &readme, options, scrubber)?;
     add_text(
@@ -265,17 +265,15 @@ fn write_into(
 }
 
 /// zip 的时间字段（本地时间，只到 2 秒）。时间不在 zip 能表示的范围里就用默认值。
-fn zip_time(now: &chrono::DateTime<chrono::Local>) -> DateTime {
-    use chrono::{Datelike, Timelike};
+fn zip_time(now: OffsetDateTime) -> DateTime {
     let year = u16::try_from(now.year()).unwrap_or(1980);
-    let part = |value: u32| u8::try_from(value).unwrap_or(0);
     DateTime::from_date_and_time(
         year,
-        part(now.month()),
-        part(now.day()),
-        part(now.hour()),
-        part(now.minute()),
-        part(now.second()),
+        u8::from(now.month()),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second(),
     )
     .unwrap_or_default()
 }

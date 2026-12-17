@@ -12,6 +12,7 @@
 //! - [`sysinfo`]、[`bundle`]：导出诊断包（《系统信息.txt》的事实、zip 的写法）。
 
 pub mod bundle;
+mod clock;
 pub mod dumpscrub;
 pub mod exit_code;
 pub mod layer;

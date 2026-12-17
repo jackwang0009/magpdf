@@ -13,6 +13,7 @@ use std::panic::{self, AssertUnwindSafe, PanicHookInfo};
 
 use tracing::Level;
 
+use crate::clock;
 use crate::logfile::{self, Source};
 
 /// 最多写几层调用栈。
@@ -53,7 +54,7 @@ fn report(info: &PanicHookInfo<'_>, output: PanicOutput) {
             }
         }
         PanicOutput::Child => {
-            let time = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.6fZ");
+            let time = clock::tracing_stamp(time::OffsetDateTime::now_utc());
             let mut stderr = std::io::stderr().lock();
             for line in &lines {
                 let _ = writeln!(stderr, "{time} ERROR {line}");
