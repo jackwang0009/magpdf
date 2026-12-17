@@ -36,6 +36,9 @@ pub enum EditError {
     /// 选的字体里没有这几个字（按出现的先后，不重复）。
     #[error("字体里没有这些字：{}", .0.iter().collect::<String>())]
     MissingGlyphs(Vec<char>),
+    /// 生成的字读回来和要写的不一样，各种办法都试过了（见 [`crate::verify`]）：写进去的字会变成别的字，不改。
+    #[error("这款字体的编码读不准，写进去的字会变成别的字，这段文字改不了")]
+    Unreadable,
     #[error("保存失败")]
     Save,
     #[error("读文件 {path} 失败：{source}")]
@@ -60,6 +63,7 @@ impl EditError {
             Self::Shape(_) => "shape",
             Self::NoTier(_) => "no_tier",
             Self::MissingGlyphs(_) => "missing_glyphs",
+            Self::Unreadable => "unreadable",
             Self::Save => "save",
             Self::Io { .. } => "io",
         }

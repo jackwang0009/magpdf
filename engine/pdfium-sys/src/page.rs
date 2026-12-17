@@ -37,6 +37,18 @@ impl DetachedObject {
         // SAFETY: handle 是本类型持有的对象，借出期间本类型存活。
         unsafe { PageObject::from_raw(self.handle) }
     }
+
+    /// 不再持有：对象不销毁，句柄还给调用方，当作“新建的、还没插进页面的对象”接着用——插进页面
+    /// （[`Page::insert_object_at`]）或者销毁（[`Page::destroy_object`]）。已经插进页面的（[`Page::attach`]
+    /// 成功之后）没有句柄可还，返回 `None`。
+    pub fn release(mut self) -> Option<PageObject<'static>> {
+        if self.handle.is_null() {
+            return None;
+        }
+        let handle = std::mem::replace(&mut self.handle, ptr::null_mut());
+        // SAFETY: handle 是摘下后尚未插入页面的对象；本类型的句柄已置空，不会再销毁它，所有权交给调用方。
+        Some(unsafe { PageObject::from_raw(handle) })
+    }
 }
 
 impl Drop for DetachedObject {

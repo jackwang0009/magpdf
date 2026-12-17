@@ -163,6 +163,13 @@ impl<'lib> Document<'lib> {
         Self::create_empty()
     }
 
+    /// 在同一个库里再新建一份空文档，给一时用的草稿用：把刚生成、还没放进页面的文字对象放进它的空白页读字，
+    /// 读完摘回来（见 `magpdf_text::verify`）。和 [`Document::create`] 一样，只是不用再传库：`self` 还在，
+    /// 库就还开着。
+    pub fn create_scratch(&self) -> Result<Document<'lib>> {
+        Self::create_empty()
+    }
+
     fn create_empty() -> Result<Self> {
         // SAFETY: 库已初始化；返回的文档句柄归 Document 所有。
         let handle = unsafe { raw::FPDF_CreateNewDocument() };

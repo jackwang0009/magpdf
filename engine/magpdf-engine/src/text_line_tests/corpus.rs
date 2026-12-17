@@ -5,18 +5,24 @@
 //! ```
 //!
 //! 目录只读：只从里面读文件，不往里写任何东西（Windows 上多个目录用 `;` 隔开，Linux 上用 `:`；`MAGPDF_LINE_ONLY=<名字里的一段>`
-//! 只跑名字里带这段的文件，调试用）。每个文件在 PDFium 里
+//! 只跑名字里带这段的文件，`MAGPDF_LINE_VERBOSE=1` 每次改成了都打一行用了第几级、什么字体，调试、两次运行对比用）。每个文件在 PDFium 里
 //! 打开成会话，每页（最多 [`MAX_PAGES`] 页）从前面几个文字对象里找第一个读得出一行的，在这一行末尾补一个英文字母、
 //! 再补一个汉字（各一次）：补完这一行读出来是新文字，撤销之后整页的画面和改之前逐字节一样。打印各种原因（读不出一行、
 //! 改不了）各有多少页，出了问题的列出来；有问题时测试失败。
 //!
 //! 能不能改取决于文件本身：Type3 字体、没有 Unicode 映射、页面保真校验没过（只能叠加内容）、文字压在一起这些情形，
 //! 引擎老实说改不了，这里只统计，不算问题。
+//!
+//! 改字之后有读回核对（`magpdf_text::verify`），这里是对它的硬断言：**改成了的，改完以后这一行（或这个对象）的各个对象
+//! 读回来的字，连起来一定等于改之前的加上补的那个字**（行尾连字符、连字、空白的比法见 [`essentials`]、`same_text`），
+//! 不等的算问题、测试失败；写出来会变样的只能是被拒绝（“编码读不准”）。整行重新读一遍（`text.line`）和要写的不一样
+//! 不算错：版面分析的结论可能因为多了一个字变（字距巨大、斜着的行），字本身是对的。
 
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
+use magpdf_text::verify::{Back, same_text};
 use pdfium_sys::{Bitmap, Library, ObjectKind, RenderOptions};
 
 use crate::edit::{EditError, ObjectId, Session, TextScope};
@@ -45,9 +51,13 @@ struct Stats {
     edits: usize,
     /// 有字换了字体的次数
     substituted: usize,
+    /// 改成功了的各用到第几级 → 次数
+    tiers: BTreeMap<u8, usize>,
+    /// 因为读回核对不过（写进去的字会变样）被拒绝的：页、范围、原来的字和字体
+    unreadable_refusals: Vec<String>,
     /// 一行里有几个对象 → 页数
     line_sizes: BTreeMap<usize, usize>,
-    /// 改完再读一行，读到的不是新文字（不算出错：版面分析的结论可能因为多了一个字变）
+    /// 整行改之后重新读一行，读到的不是新文字（不算出错：版面分析的结论可能因为多了一个字变，字本身由硬断言管）
     reread_differs: Vec<String>,
     problems: Vec<String>,
 }
@@ -60,6 +70,46 @@ fn reason_of(error: &EditError) -> String {
         EditError::NotText(_) => "不是能直接改字的文字对象".to_owned(),
         other => other.to_string(),
     }
+}
+
+/// 读出来的字里要比的部分：控制字符（改字时本来就换成空格）和空白都不比——对象之间 PDFium 生成的空格不在对象自己的
+/// 文字里，对象里面的空白个数它又读不准；空白的有无由读回核对在每个对象上逐个比过了（见 `magpdf_text::verify`），
+/// 这里管的是别的字一个都不能变。
+fn essentials(text: &str) -> Vec<char> {
+    text.chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .collect()
+}
+
+/// 改完以后读回来的字（各个对象读到的连起来，[`objects_text`]）和应该有的字是不是一样：连字按 PDFium 的拆法比，
+/// 别的规则见 [`essentials`]。
+fn reads_as(expected: &str, got: &str) -> bool {
+    let got: Vec<Back> = essentials(got)
+        .into_iter()
+        .map(|c| Back {
+            unicode: u32::from(c),
+            hyphen: false,
+            unmapped: false,
+        })
+        .collect();
+    same_text(&essentials(expected), &got)
+}
+
+/// 这些对象现在各自读到的字，连起来。PDFium 把行尾连字符读成 U+0002（只会是对象的最后一个字），这里换回 `-`：
+/// 同一个连字符改完以后不在行尾了，读出来就是 `-`。
+fn objects_text(session: &mut Session<'_>, ids: &[ObjectId]) -> Result<String, String> {
+    let mut all = String::new();
+    for &one in ids {
+        let info = session.text_info(one).map_err(|error| error.to_string())?;
+        match info.text.strip_suffix('\u{2}') {
+            Some(head) => {
+                all.push_str(head);
+                all.push('-');
+            }
+            None => all.push_str(&info.text),
+        }
+    }
+    Ok(all)
 }
 
 fn shot(session: &mut Session<'_>, page: usize) -> Option<Bitmap> {
@@ -145,6 +195,8 @@ fn check_page(session: &mut Session<'_>, page: usize, name: &str, stats: &mut St
     };
     let at = format!("{name} 第 {} 页", page + 1);
     let was = describe(session, page, &line.ids);
+    // 每次改成了都打一行（MAGPDF_LINE_VERBOSE=1），两次运行之间好逐条比
+    let verbose = std::env::var_os("MAGPDF_LINE_VERBOSE").is_some();
     // 整行改和只改这一个对象各做一遍
     for scope in [TextScope::Line, TextScope::Object] {
         let base = match scope {
@@ -154,41 +206,60 @@ fn check_page(session: &mut Session<'_>, page: usize, name: &str, stats: &mut St
                 Err(_) => continue,
             },
         };
+        // 改之前这一行（或这个对象）的各个对象读到的字：改完以后应该是它们加上补的那个字
+        let scope_ids = match scope {
+            TextScope::Line => line.ids.clone(),
+            TextScope::Object => vec![id],
+        };
+        let Ok(before_text) = objects_text(session, &scope_ids) else {
+            continue;
+        };
         for suffix in ["x", "字"] {
             let wanted = format!("{base}{suffix}");
+            let expected = format!("{before_text}{suffix}");
             let label = format!("{at}（{scope:?}）");
             match session.set_text_scoped(id, &wanted, scope) {
                 Ok((_, outcome)) => {
                     stats.edits += 1;
+                    *stats.tiers.entry(outcome.tier).or_default() += 1;
                     if !outcome.substituted.is_empty() {
                         stats.substituted += 1;
                     }
-                    let reread = match scope {
-                        TextScope::Line => session
-                            .text_line(id)
-                            .map(|again| (again.text, again.blocked))
-                            .map_err(|error| error.to_string()),
-                        // 缺的字另成对象时，这个对象的字不全；一起读才是新文字
-                        TextScope::Object => outcome
-                            .ids
-                            .iter()
-                            .map(|&one| session.text_info(one).map(|again| again.text))
-                            .collect::<Result<String, _>>()
-                            .map(|text| (text, None))
-                            .map_err(|error| error.to_string()),
-                    };
-                    match reread {
-                        Ok((text, _)) if text == wanted => {}
-                        Ok((text, blocked)) => {
+                    if verbose {
+                        println!(
+                            "改成了：{label} 补“{suffix}” 第 {} 级 字体 {} 换了字体的字 {:?}",
+                            outcome.tier, outcome.font, outcome.substituted
+                        );
+                    }
+                    // 硬断言：改完以后各个对象读回来的字连起来，等于改之前的加上补的那个字
+                    match objects_text(session, &outcome.ids) {
+                        Ok(text) if reads_as(&expected, &text) => {}
+                        Ok(text) => {
                             let now = describe(session, page, &outcome.ids);
-                            stats.reread_differs.push(format!(
-                                "{label}：想要 {wanted:?}，读到 {text:?}（{blocked:?}）第 {} 级、字体 {}\n      原来：{was}\n      改后：{now}",
+                            stats.problems.push(format!(
+                                "{label}：改成了，可是读回来是 {text:?}，应该是 {expected:?}（第 {} 级、字体 {}）\n      原来：{was}\n      改后：{now}",
                                 outcome.tier, outcome.font
                             ));
                         }
                         Err(error) => stats
-                            .reread_differs
-                            .push(format!("{label}：改完读不出：{error}")),
+                            .problems
+                            .push(format!("{label}：改成了，可是读不出来：{error}")),
+                    }
+                    // 整行再读一遍：只统计
+                    if scope == TextScope::Line {
+                        match session.text_line(id) {
+                            Ok(again) if again.text == wanted => {}
+                            Ok(again) => {
+                                let now = describe(session, page, &outcome.ids);
+                                stats.reread_differs.push(format!(
+                                    "{label}：想要 {wanted:?}，整行读到 {:?}（{:?}）第 {} 级、字体 {}\n      原来：{was}\n      改后：{now}",
+                                    again.text, again.blocked, outcome.tier, outcome.font
+                                ));
+                            }
+                            Err(error) => stats
+                                .reread_differs
+                                .push(format!("{label}：改完读不出：{error}")),
+                        }
                     }
                     if let Err(error) = session.undo() {
                         stats.problems.push(format!("{label}：撤销失败：{error}"));
@@ -203,9 +274,15 @@ fn check_page(session: &mut Session<'_>, page: usize, name: &str, stats: &mut St
                     }
                 }
                 Err(error) => {
+                    let reason = reason_of(&error);
+                    if reason.contains("编码读不准") {
+                        stats
+                            .unreadable_refusals
+                            .push(format!("{label}（补“{suffix}”）：{was}"));
+                    }
                     *stats
                         .refused
-                        .entry(format!("{scope:?}：{}", reason_of(&error)))
+                        .entry(format!("{scope:?}：{reason}"))
                         .or_default() += 1;
                 }
             }
@@ -304,14 +381,22 @@ fn every_page_of_the_corpus_takes_a_line_edit_and_undoes_it() {
         stats.substituted,
         stats.refused.values().sum::<usize>()
     );
+    println!("改成功了的各用到第几级（次数）：{:?}", stats.tiers);
     print_counts("读不出一行的原因（按对象数）", &stats.unreadable);
     print_counts("改字被拒绝的原因（按次数）", &stats.refused);
     println!("一行里的对象数（页数）：{:?}", stats.line_sizes);
-    for line in &stats.reread_differs {
-        println!("改完再读一行不一样：{line}");
+    for line in &stats.unreadable_refusals {
+        println!("读回核对不过被拒绝：{line}");
     }
     println!(
-        "改完再读一行不一样的共 {} 次（不算出错）",
+        "读回核对不过被拒绝的共 {} 次",
+        stats.unreadable_refusals.len()
+    );
+    for line in &stats.reread_differs {
+        println!("整行改完再读一行不一样：{line}");
+    }
+    println!(
+        "整行改完再读一行不一样的共 {} 次（不算出错，字本身由硬断言管）",
         stats.reread_differs.len()
     );
     for problem in &stats.problems {

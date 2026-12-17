@@ -16,3 +16,4 @@ mod mixed;
 mod perf;
 mod spacing;
 mod support;
+mod verify;

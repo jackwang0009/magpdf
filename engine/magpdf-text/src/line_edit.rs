@@ -28,6 +28,7 @@ use crate::layout::{LayoutParams, analyze};
 use crate::line::{Fate, LineRead, Plan, Segment, WriterId, Writers, plan, read_line};
 use crate::retext::{in_winansi, is_standard_font, tier1_with};
 use crate::subset;
+use crate::verify::{ReadBack, read_back, same_text};
 
 /// 字和字之间的偏差小到这个数（点）以内，按字体的进距排就行。
 const KEEP_MIN: f32 = 0.02;
@@ -156,6 +157,11 @@ struct LineWriters<'a> {
     kinds: Vec<Kind>,
     resolved: HashMap<(usize, char), WriterId>,
     needed: String,
+    /// 读回核对（[`crate::verify`]）发现写出来的字会变样的办法，不再用：`bad_orig[i]` 是第 i 款字体按自己字符码写的办法
+    /// （第 1 级）不可信。
+    bad_orig: Vec<bool>,
+    /// 同上，整字体（第 2 级的嵌入整字体、同名系统字体，第 3 级的系统字体）：来源、字体名、字体数据的长度。
+    bad_faces: Vec<(Source, String, usize)>,
 }
 
 impl<'a> LineWriters<'a> {
@@ -226,6 +232,7 @@ impl<'a> LineWriters<'a> {
                 scale.push(size * matrix.a.hypot(matrix.b));
             }
         }
+        let bad_orig = vec![false; fonts.len()];
         Ok(Self {
             view,
             lib: FontLibrary::shared(),
@@ -236,7 +243,43 @@ impl<'a> LineWriters<'a> {
             kinds: Vec::new(),
             resolved: HashMap::new(),
             needed: String::new(),
+            bad_orig,
+            bad_faces: Vec::new(),
         })
+    }
+
+    fn face_key(face: &FontFace, source: Source) -> (Source, String, usize) {
+        (source, face.postscript_name().to_owned(), face.data().len())
+    }
+
+    fn face_is_bad(&self, face: &FontFace, source: Source) -> bool {
+        self.bad_faces.contains(&Self::face_key(face, source))
+    }
+
+    /// 这个写字办法写出来的字读回来对不上：以后不再用它。有新记下的返回 `true`（没有就是没有进展，再试也一样）。
+    fn distrust(&mut self, writer: WriterId) -> bool {
+        let changed = match self.kinds.get(writer) {
+            Some(Kind::Orig(font)) => !std::mem::replace(&mut self.bad_orig[*font], true),
+            Some(Kind::Face { face, source, .. }) => {
+                let key = Self::face_key(face, *source);
+                let new = !self.bad_faces.contains(&key);
+                if new {
+                    self.bad_faces.push(key);
+                }
+                new
+            }
+            None => false,
+        };
+        if changed {
+            // 之前问出来的“这个字用什么办法写”作废，重新问
+            self.resolved.clear();
+        }
+        changed
+    }
+
+    /// 有没有记过不可信的办法。
+    fn distrusted(&self) -> bool {
+        self.bad_orig.iter().any(|bad| *bad) || !self.bad_faces.is_empty()
     }
 
     fn orig_writer(&mut self, font: usize) -> WriterId {
@@ -299,6 +342,9 @@ impl<'a> LineWriters<'a> {
 
     /// 第 `font` 款字体按它自己的字符码能不能写 `ch`。
     fn orig_can_write(&mut self, font: usize, ch: char) -> bool {
+        if self.bad_orig[font] {
+            return false;
+        }
         if self.fonts[font].standard && in_winansi(ch) {
             return true;
         }
@@ -352,7 +398,7 @@ impl<'a> LineWriters<'a> {
         }
         let name = self.fonts[font].name.clone();
         for face in self.full_faces(font) {
-            if face.glyph_for_char(ch).is_some() {
+            if face.glyph_for_char(ch).is_some() && !self.face_is_bad(&face, Source::Font(font)) {
                 return Some(self.face_writer(&face, name.clone(), name, Source::Font(font)));
             }
         }
@@ -395,6 +441,9 @@ impl<'a> LineWriters<'a> {
         let lib = self.lib;
         let candidate = covering_match_styled(lib, family, bold, italic, text)?;
         let face = lib.face(candidate).ok()?;
+        if self.face_is_bad(&face, Source::System) {
+            return None;
+        }
         let name = face.postscript_name().to_owned();
         let display = lib.display_name(candidate);
         Some(self.face_writer(&face, name, display, Source::System))
@@ -404,9 +453,13 @@ impl<'a> LineWriters<'a> {
         match self.kinds.get(writer) {
             Some(Kind::Orig(font)) => {
                 let entry = &self.fonts[*font];
-                (entry.standard && in_winansi(ch)) || Self::map_writes(entry.map.as_ref(), ch)
+                !self.bad_orig[*font]
+                    && ((entry.standard && in_winansi(ch))
+                        || Self::map_writes(entry.map.as_ref(), ch))
             }
-            Some(Kind::Face { face, .. }) => face.glyph_for_char(ch).is_some(),
+            Some(Kind::Face { face, source, .. }) => {
+                face.glyph_for_char(ch).is_some() && !self.face_is_bad(face, *source)
+            }
             None => false,
         }
     }
@@ -587,29 +640,25 @@ fn skip_error(error: SkipOrErr) -> EditError {
     }
 }
 
-/// 把这一行改成 `new_text`：生成要换进去、插进去的文字对象，算出要平移的对象。缺的字（谁也写不出来）报
-/// [`EditError::MissingGlyphs`]。页面和原有的对象都不动。
-pub fn rewrite_line(
+/// 一轮试写的结果。
+enum Round {
+    /// 生成好的对象，读回来都和要写的字一样
+    Good(Vec<PageObject<'static>>),
+    /// 读回来对不上的段用的写字办法
+    Bad(Vec<WriterId>),
+}
+
+/// 一轮：按计划生成对象、钉位置、放进草稿页读回来核对（[`crate::verify`]）。对不上的对象当场销毁，
+/// 把它们用的写字办法交给调用方记成不可信，换办法再来。
+fn attempt(
     doc: &Document<'_>,
     page: &Page<'_>,
-    view: &LineView,
-    new_text: &str,
-) -> Result<Rewritten> {
-    if let Some(reason) = &view.read.blocked {
-        return Err(EditError::NoTier(reason.clone()));
-    }
-    let new: Vec<char> = new_text.chars().collect();
-    let mut writers = LineWriters::new(page, view)?;
-    let planned = plan(&view.read, &new, &mut writers).map_err(|missing| {
-        if missing.is_empty() {
-            EditError::NotEditable
-        } else {
-            EditError::MissingGlyphs(missing)
-        }
-    })?;
+    writers: &LineWriters<'_>,
+    planned: &Plan,
+) -> Result<Round> {
     let mut slots: Vec<Option<PageObject<'static>>> =
         (0..planned.segments.len()).map(|_| None).collect();
-    if let Err(error) = build_objects(doc, page, &writers, &planned, &mut slots) {
+    if let Err(error) = build_objects(doc, page, writers, planned, &mut slots) {
         for object in slots.into_iter().flatten() {
             page.destroy_object(object);
         }
@@ -617,7 +666,7 @@ pub fn rewrite_line(
     }
     for (segment, slot) in planned.segments.iter().zip(&slots) {
         if let Some(object) = slot {
-            keep_positions(&writers, segment, object);
+            keep_positions(writers, segment, object);
         }
     }
     let mut objects = Vec::with_capacity(slots.len());
@@ -632,6 +681,76 @@ pub fn rewrite_line(
             }
         }
     }
+    let ReadBack { objects, texts } = read_back(doc, page, objects)?;
+    let mut bad: Vec<WriterId> = Vec::new();
+    for (segment, got) in planned.segments.iter().zip(&texts) {
+        if !same_text(&segment.text, got) && !bad.contains(&segment.writer) {
+            bad.push(segment.writer);
+        }
+    }
+    if bad.is_empty() {
+        return Ok(Round::Good(objects));
+    }
+    for object in objects {
+        page.destroy_object(object);
+    }
+    Ok(Round::Bad(bad))
+}
+
+/// 读回核对最多试几轮。每一轮至少多记一个不可信的办法，办法的个数有限（这一行的字体、它们的整字体、系统字体），
+/// 到不了这个数；这是保险。
+const MAX_ROUNDS: usize = 8;
+
+/// 把这一行改成 `new_text`：生成要换进去、插进去的文字对象，算出要平移的对象。缺的字（谁也写不出来）报
+/// [`EditError::MissingGlyphs`]。页面和原有的对象都不动。
+///
+/// 生成的每个对象都先放进草稿页读回来，和要写的字对得上才交出去（[`crate::verify`]）。对不上的，说明那种写字办法
+/// （多半是第 1 级：猜原字体的编码猜错了）写出来的字会变样：记下它不可信，换更稳的办法（同款字体的整字体、别的字体）
+/// 重新排、重新生成、再核对；各种办法都不行就报 [`EditError::Unreadable`]，什么都不改。
+pub fn rewrite_line(
+    doc: &Document<'_>,
+    page: &Page<'_>,
+    view: &LineView,
+    new_text: &str,
+) -> Result<Rewritten> {
+    if let Some(reason) = &view.read.blocked {
+        return Err(EditError::NoTier(reason.clone()));
+    }
+    let new: Vec<char> = new_text.chars().collect();
+    let mut writers = LineWriters::new(page, view)?;
+    let mut round = 0;
+    let (planned, objects) = loop {
+        let planned = plan(&view.read, &new, &mut writers).map_err(|missing| {
+            if missing.is_empty() {
+                EditError::NotEditable
+            } else if writers.distrusted() {
+                // 第一次排的时候这些字都有办法写，信不过的办法去掉以后谁也写不出来了
+                EditError::Unreadable
+            } else {
+                EditError::MissingGlyphs(missing)
+            }
+        })?;
+        match attempt(doc, page, &writers, &planned) {
+            Ok(Round::Good(objects)) => break (planned, objects),
+            Ok(Round::Bad(bad)) => {
+                round += 1;
+                // 对不上的段用的办法都记下来（一个也不能漏，所以不用会提前停的 any）；一个新的都没记下来：
+                // 再排也是一样的结果
+                let mut learned = false;
+                for writer in bad {
+                    learned |= writers.distrust(writer);
+                }
+                if !learned || round >= MAX_ROUNDS {
+                    return Err(EditError::Unreadable);
+                }
+            }
+            // 信不过的办法去掉以后，换的办法也生成不出来：根子还是写进去会变样
+            Err(EditError::NoTier(_) | EditError::MissingGlyphs(_)) if writers.distrusted() => {
+                return Err(EditError::Unreadable);
+            }
+            Err(error) => return Err(error),
+        }
+    };
     let (dx, dy) = view.read.dir;
     let mut shifts = Vec::new();
     for (member, fate) in planned.fates.iter().enumerate() {

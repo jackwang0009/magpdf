@@ -180,7 +180,7 @@ const REASON_UNMAPPED: &str =
 const REASON_SPANS_LINES: &str = "这段文字跨了几行，改不了整行";
 const REASON_ORDER: &str = "这段文字里字的先后和位置对不上，改不了";
 const REASON_OVERLAP: &str = "这段文字和旁边的字压在一起，改不了整行";
-const REASON_RTL: &str = "这段文字是从右往左写的（阿拉伯文、希伯来文等），原型改不了整行";
+const REASON_RTL: &str = "这段文字是从右往左写的（阿拉伯文、希伯来文等），这一版改不了";
 
 /// 从右往左写的文字（希伯来文、阿拉伯文、叙利亚文、它拿文等）：字的先后、位置要按双向排版算，原型不做。
 fn is_rtl(ch: char) -> bool {
@@ -188,6 +188,11 @@ fn is_rtl(ch: char) -> bool {
         ch as u32,
         0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF
     )
+}
+
+/// 这段文字里有没有从右往左写的字。
+pub fn has_rtl(text: &str) -> bool {
+    text.chars().any(is_rtl)
 }
 
 fn probe(
@@ -225,7 +230,9 @@ fn probe(
         .windows(2)
         .any(|w| w[1] < w[0] - BACKSTEP_EM * first.font_size)
     {
-        out.mark(REASON_ORDER);
+        // PDFium 把从右往左的字按阅读顺序读出来，位置自然是倒的：说清楚是这个原因
+        let rtl = glyphs.iter().any(|&g| is_rtl(glyph_char(&page.glyphs[g])));
+        out.mark(if rtl { REASON_RTL } else { REASON_ORDER });
     }
     for (k, &g) in glyphs.iter().enumerate() {
         let glyph = &page.glyphs[g];

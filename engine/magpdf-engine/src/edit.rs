@@ -226,6 +226,8 @@ fn text_problem(error: &magpdf_text::EditError) -> String {
             "这段文字没有 Unicode 映射，读不出原来的字，改不了".to_owned()
         }
         magpdf_text::EditError::Type3Font => "这段文字用的是 Type3 字体，原型改不了".to_owned(),
+        // 读回核对（magpdf_text::verify）：各种写字的办法都试过了，写进去的字还是会读成别的字，文档没动
+        magpdf_text::EditError::Unreadable => error.to_string(),
         magpdf_text::EditError::NoTier(detail) => format!("找不到能显示这些字的字体（{detail}）"),
         magpdf_text::EditError::MissingGlyphs(missing) => {
             let listed: String = missing.iter().take(LISTED_MISSING).collect();
@@ -272,6 +274,11 @@ fn chosen_face(request: &FontRequest) -> Result<(Arc<magpdf_text::FontFace>, Str
 
 /// 换字体失败时给用户看的说法：字体里缺字要说清楚缺哪几个（最多列 [`LISTED_MISSING`] 个），别的原因同改字。
 fn restyle_problem(family: &str, error: &magpdf_text::EditError) -> EditError {
+    if matches!(error, magpdf_text::EditError::Unreadable) {
+        return EditError::FontUnusable(format!(
+            "“{family}”写进文件之后有的字会读成别的字，这次没有改字体"
+        ));
+    }
     let magpdf_text::EditError::MissingGlyphs(missing) = error else {
         return EditError::Text(text_problem(error));
     };

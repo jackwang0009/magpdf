@@ -22,6 +22,7 @@ use crate::fontmatch::{FLAG_ITALIC, Family, FontLibrary};
 use crate::glyph::PageText;
 use crate::layout::LayoutParams;
 use crate::subset;
+use crate::verify::verify_one;
 
 /// 一个文字对象现在的文字。
 #[derive(Debug, Clone, PartialEq)]
@@ -214,6 +215,10 @@ pub fn restyle_object(
         return Err(EditError::Subset("写不进字符码".to_owned()));
     }
     copy_text_style(object, &new);
+    // 读回来和原来的字对不上就不换（这份字体写出来的字会变样），不留半截
+    let Some(new) = verify_one(doc, page, new, &inspected.text)? else {
+        return Err(EditError::Unreadable);
+    };
     Ok(Retext {
         object: new,
         tier: EditTier::Tier3,
@@ -239,17 +244,23 @@ fn retext_with(
     let font = object.font().ok_or(EditError::NoTextPage)?;
     let mut skipped = Vec::new();
 
+    // 每一级生成的对象都先读回来核对（[`crate::verify`]）：写出来的字会变样的，当作这一级不行，换下一级
     // 第 1 级：原字体里有这些字，用同一份字体新建
     match tier1(page, object, &font, &inspected.text, new_text, size) {
-        Ok(new) => {
-            return Ok(Retext {
-                object: new,
+        Ok(new) => match verify_one(doc, page, new, new_text)? {
+            Some(new) => {
+                return Ok(Retext {
+                    object: new,
+                    tier: EditTier::Tier1,
+                    font_replaced: false,
+                    font: inspected.font_name,
+                    skipped,
+                });
+            }
+            None => skipped.push(TierSkipped::ReadBackDiffers {
                 tier: EditTier::Tier1,
-                font_replaced: false,
-                font: inspected.font_name,
-                skipped,
-            });
-        }
+            }),
+        },
         Err(SkipOrErr::Skip(s)) => skipped.push(s),
         Err(SkipOrErr::Err(e)) => return Err(e),
     }
@@ -263,15 +274,20 @@ fn retext_with(
     });
     match same {
         Some(face) => match build_with_face_sized(doc, page, object, &face, new_text, size) {
-            Ok(new) => {
-                return Ok(Retext {
-                    object: new,
+            Ok(new) => match verify_one(doc, page, new, new_text)? {
+                Some(new) => {
+                    return Ok(Retext {
+                        object: new,
+                        tier: EditTier::Tier2,
+                        font_replaced: false,
+                        font: inspected.font_name,
+                        skipped,
+                    });
+                }
+                None => skipped.push(TierSkipped::ReadBackDiffers {
                     tier: EditTier::Tier2,
-                    font_replaced: false,
-                    font: inspected.font_name,
-                    skipped,
-                });
-            }
+                }),
+            },
             Err(SkipOrErr::Skip(s)) => skipped.push(s),
             Err(SkipOrErr::Err(e)) => return Err(e),
         },
@@ -287,15 +303,20 @@ fn retext_with(
             Some(candidate) => {
                 let face = lib.face(candidate)?;
                 match build_with_face_sized(doc, page, object, &face, new_text, size) {
-                    Ok(new) => {
-                        return Ok(Retext {
-                            object: new,
+                    Ok(new) => match verify_one(doc, page, new, new_text)? {
+                        Some(new) => {
+                            return Ok(Retext {
+                                object: new,
+                                tier: EditTier::Tier3,
+                                font_replaced: true,
+                                font: face.postscript_name().to_owned(),
+                                skipped,
+                            });
+                        }
+                        None => skipped.push(TierSkipped::ReadBackDiffers {
                             tier: EditTier::Tier3,
-                            font_replaced: true,
-                            font: face.postscript_name().to_owned(),
-                            skipped,
-                        });
-                    }
+                        }),
+                    },
                     Err(SkipOrErr::Skip(s)) => skipped.push(s),
                     Err(SkipOrErr::Err(e)) => return Err(e),
                 }
@@ -304,6 +325,13 @@ fn retext_with(
                 family: format!("{family:?}"),
             }),
         }
+    }
+    // 有一级是因为读回来对不上才放弃的：说的是“写进去会变样”，不是“找不到字体”
+    if skipped
+        .iter()
+        .any(|s| matches!(s, TierSkipped::ReadBackDiffers { .. }))
+    {
+        return Err(EditError::Unreadable);
     }
     let detail = skipped
         .iter()

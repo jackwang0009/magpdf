@@ -185,8 +185,17 @@ impl Session<'_> {
         }
         let rewritten = {
             let page_obj = self.doc.keep_page(page)?;
-            rewrite_line(&self.doc, &page_obj, &view, text)
-                .map_err(|error| EditError::Text(text_problem(&error)))?
+            rewrite_line(&self.doc, &page_obj, &view, text).map_err(|error| {
+                // 从右往左的字读回来一定是倒的，和字体的编码没有关系：照实说
+                let message = if matches!(error, magpdf_text::EditError::Unreadable)
+                    && magpdf_text::line::has_rtl(text)
+                {
+                    "这一版写不了从右往左的文字（阿拉伯文、希伯来文等），这段文字没有改".to_owned()
+                } else {
+                    text_problem(&error)
+                };
+                EditError::Text(message)
+            })?
         };
         let Rewritten {
             plan,

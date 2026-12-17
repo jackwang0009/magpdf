@@ -99,16 +99,37 @@ impl fmt::Display for EditTier {
 /// 某一级被跳过的原因（软失败，不是流程终止）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TierSkipped {
-    MapUnavailable { reason: String },
-    MissingGlyphs { tier: EditTier, chars: Vec<char> },
+    MapUnavailable {
+        reason: String,
+    },
+    MissingGlyphs {
+        tier: EditTier,
+        chars: Vec<char>,
+    },
     NotEmbedded,
-    NoSameNameFont { name: String },
-    NoFamilyMatch { family: String },
-    Shape { reason: String },
-    Subset { reason: String },
-    LoadFont { reason: String },
+    NoSameNameFont {
+        name: String,
+    },
+    NoFamilyMatch {
+        family: String,
+    },
+    Shape {
+        reason: String,
+    },
+    Subset {
+        reason: String,
+    },
+    LoadFont {
+        reason: String,
+    },
     SetCharcodesFailed,
-    ReplaceFailed { reason: String },
+    ReplaceFailed {
+        reason: String,
+    },
+    /// 生成的字放进页面读回来，和要写的字不一样（这一级写出来的字会变样），换下一级。
+    ReadBackDiffers {
+        tier: EditTier,
+    },
 }
 
 impl fmt::Display for TierSkipped {
@@ -130,6 +151,9 @@ impl fmt::Display for TierSkipped {
             Self::LoadFont { reason } => write!(f, "载入新字体失败：{reason}"),
             Self::SetCharcodesFailed => f.write_str("第 1 级：SetCharcodes 失败"),
             Self::ReplaceFailed { reason } => write!(f, "替换文字对象失败：{reason}"),
+            Self::ReadBackDiffers { tier } => {
+                write!(f, "{tier}：写进去再读出来的字和要写的不一样")
+            }
         }
     }
 }

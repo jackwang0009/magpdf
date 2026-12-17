@@ -34,6 +34,7 @@ pub mod line_edit;
 pub mod retext;
 pub mod shaping;
 pub mod subset;
+pub mod verify;
 
 pub use edit::{EditOutcome, EditRequest, EditTarget, EditTier, TierSkipped, edit_line};
 pub use error::{EditError, Result as EditResult};
