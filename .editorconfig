@@ -18,5 +18,9 @@ trim_trailing_whitespace = false
 [*.ps1]
 charset = utf-8-bom
 
+# NSIS 直接读这个文件，靠 BOM 认出 UTF-8；同目录的 installer.nsi、SimpChinese.nsh 由 Tauri 加 BOM，不能自己带
+[apps/desktop/src-tauri/installer/installer-hooks.nsh]
+charset = utf-8-bom
+
 [Makefile]
 indent_style = tab

@@ -32,7 +32,25 @@
     }
   },
   "bundle": {
-    "active": false,
-    "icon": ["icons/icon.ico"]
+    "active": true,
+    "targets": ["nsis"],
+    "publisher": "MagPDF",
+    "copyright": "MagPDF",
+    "icon": ["icons/icon.ico"],
+    "createUpdaterArtifacts": false,
+    "windows": {
+      "webviewInstallMode": { "type": "downloadBootstrapper", "silent": true },
+      "nsis": {
+        "template": "installer/installer.nsi",
+        "installerHooks": "installer/installer-hooks.nsh",
+        "installMode": "currentUser",
+        "languages": ["SimpChinese"],
+        "customLanguageFiles": { "SimpChinese": "installer/SimpChinese.nsh" },
+        "displayLanguageSelector": false,
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "compression": "lzma"
+      }
+    }
   }
 }

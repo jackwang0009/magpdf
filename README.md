@@ -73,6 +73,21 @@ cargo run --release -p magpdf-cli -- perf tests/out/perf/drawing-5000-objects.pd
 pnpm --filter @magpdf/desktop perf
 ```
 
+Windows 安装包（NSIS，装给当前用户，不要管理员权限；Windows PowerShell 5.1 就能跑）。要先有 `third_party/pdfium-prebuilt`（修补版，
+`SOURCE.txt` 里是 `flavor=mag`）和 `models/` 里的默认识别模型（`models/fetch-models.ps1`）：
+
+```powershell
+# 检查前提 → 编界面、引擎、桌面程序 → 生成 THIRD-PARTY-NOTICES.txt → 把要装的文件摆进 target\installer\staging\ → 打 NSIS 包。
+# 输出 target\installer\MagPDF-<版本>-setup.exe，最后打印大小、SHA-256 和每个装进去的文件的大小。约 2–3 分钟；
+# 第一次要联网，Tauri 会把 NSIS 下载到 %LOCALAPPDATA%\tauri\NSIS。没有签名时会警告（SmartScreen 会拦未签名的安装包）。
+powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
+# 只检查许可、不写文件（依赖许可必须在 deny.toml 的白名单里）：
+node scripts/generate-notices.mjs --check
+```
+
+流程、签名和没做的部分见 [`docs/发布手册.md`](docs/发布手册.md)；第三方许可声明怎么生成见 [`docs/开源许可与合规清单.md`](docs/开源许可与合规清单.md)。
+`apps/desktop/e2e/installer.mjs` 会真的装、用、覆盖装、卸载一遍，**只能在干净的虚拟机或测试账户里跑**（开头有说明，不带 `--really-install` 什么都不做）。
+
 代码检查：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo deny check`、
 `pnpm lint`、`pnpm format:check`、`pnpm typecheck`。CI 对 PR 跑同样的检查（`.github/workflows/ci.yml`）。
 

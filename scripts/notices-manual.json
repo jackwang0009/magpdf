@@ -1,0 +1,213 @@
+{
+  "_comment": [
+    "scripts/generate-notices.mjs 读的手工清单：脚本自己读不到的第三方组件写在这里，和《开源许可与合规清单》第 2 节对着改。",
+    "脚本自己读的有：Rust 依赖（cargo metadata + cargo tree）、界面的 npm 依赖（pnpm licenses）、PDFium 带的库（third_party/pdfium-prebuilt/licenses）、模型和字典（models/manifest.json 里 default 集）。",
+    "license 是 SPDX 表达式，必须落在 deny.toml 的白名单里；白名单管不到的 C 库许可只能写在 acceptedOutsideAllowList，每一条要写依据。"
+  ],
+
+  "acceptedOutsideAllowList": {
+    "LicenseRef-IJG": "libjpeg-turbo 的 IJG 许可（随 PDFium）。《开源许可与合规清单》2.1 已列，条件是写明致谢语（见 acknowledgements）。deny.toml 只管 Rust 依赖",
+    "LicenseRef-AGG-2.3": "AGG 2.3 的许可（随 PDFium）。《开源许可与合规清单》2.1 已列，宽松许可，保留声明即可。deny.toml 只管 Rust 依赖",
+    "LicenseRef-HarfBuzz-Old-MIT": "HarfBuzz 的 Old MIT 许可（随 PDFium）。《开源许可与合规清单》2.1 已列，保留声明即可。deny.toml 只管 Rust 依赖"
+  },
+
+  "standardTexts": {
+    "Apache-2.0": "scripts/notices-texts/Apache-2.0.txt"
+  },
+
+  "acknowledgements": [
+    "Portions of this software are copyright © The FreeType Project (https://freetype.org). All rights reserved.",
+    "This software is based in part on the work of the Independent JPEG Group.",
+    "本软件的文字识别使用 PaddleOCR（PaddlePaddle 团队）的 PP-OCRv5 系列模型和字典，ONNX 格式由 RapidAI/RapidOCR 转换，许可 Apache-2.0。",
+    "安装包里带了 Microsoft Visual C++ 运行库的几个文件（msvcp140.dll、msvcp140_1.dll、vcruntime140.dll、vcruntime140_1.dll），© Microsoft Corporation，没有修改，按 Microsoft Visual Studio 的可再分发条款随软件分发。"
+  ],
+
+  "notShipped": [
+    "Microsoft Edge WebView2 运行时：界面靠它渲染。它不在本安装包里；安装程序在电脑上没有它时，从微软下载官方引导程序来安装，按微软的条款。"
+  ],
+
+  "pdfium": {
+    "dir": "third_party/pdfium-prebuilt",
+    "name": "PDFium",
+    "version": { "file": "third_party/pdfium-prebuilt/BUILD-INFO.txt", "regex": "^version=(.+)$" },
+    "url": "https://pdfium.googlesource.com/pdfium/",
+    "usage": "PDF 引擎（pdfium.dll，MagPDF 修补版：上游 PDFium chromium/8138 加了 MagPDF 自己的补丁）",
+    "license": "BSD-3-Clause AND Apache-2.0",
+    "identicalToLicense": ["pdfium.txt"],
+    "libraries": [
+      { "name": "Abseil", "license": "Apache-2.0", "files": ["abseil.txt"] },
+      {
+        "name": "Anti-Grain Geometry (AGG) 2.3",
+        "license": "LicenseRef-AGG-2.3",
+        "files": ["agg23.txt"]
+      },
+      { "name": "Brotli", "license": "MIT", "files": ["brotli.txt"] },
+      {
+        "name": "dragonbox",
+        "license": "Apache-2.0 WITH LLVM-exception OR BSL-1.0",
+        "files": ["dragonbox-Apache2-LLVM.txt", "dragonbox-Boost.txt"]
+      },
+      {
+        "name": "fast_float",
+        "license": "Apache-2.0 OR MIT OR BSL-1.0",
+        "files": ["fast_float.txt"]
+      },
+      { "name": "FreeType", "license": "FTL", "files": ["freetype.txt"] },
+      { "name": "HarfBuzz", "license": "LicenseRef-HarfBuzz-Old-MIT", "files": ["harfbuzz.txt"] },
+      { "name": "Highway", "license": "Apache-2.0 OR BSD-3-Clause", "files": ["highway.txt"] },
+      { "name": "ICU", "license": "Unicode-3.0", "files": ["icu.txt"] },
+      { "name": "Little CMS", "license": "MIT", "files": ["lcms.txt"] },
+      {
+        "name": "libc++",
+        "license": "Apache-2.0 WITH LLVM-exception",
+        "files": ["libcxx.txt"]
+      },
+      {
+        "name": "libjpeg-turbo（IJG 部分）",
+        "license": "LicenseRef-IJG",
+        "files": ["libjpeg_turbo.ijg"]
+      },
+      {
+        "name": "libjpeg-turbo",
+        "license": "BSD-3-Clause",
+        "files": ["libjpeg_turbo.md"]
+      },
+      { "name": "OpenJPEG", "license": "BSD-2-Clause", "files": ["libopenjpeg.txt"] },
+      { "name": "libyuv", "license": "BSD-3-Clause", "files": ["libyuv.txt"] },
+      {
+        "name": "LLVM libc",
+        "license": "Apache-2.0 WITH LLVM-exception",
+        "files": ["llvm-libc.txt"]
+      },
+      { "name": "zlib", "license": "Zlib", "files": ["zlib.txt"] }
+    ]
+  },
+
+  "components": [
+    {
+      "name": "ONNX Runtime",
+      "version": { "file": "models/onnxruntime/VERSION_NUMBER", "regex": "([0-9][0-9.]*)" },
+      "license": "MIT",
+      "files": ["models/onnxruntime/LICENSE"],
+      "url": "https://github.com/microsoft/onnxruntime",
+      "usage": "模型推理（models/onnxruntime/onnxruntime.dll，运行时加载；CPU 版）",
+      "attachments": [
+        {
+          "title": "ONNX Runtime 自带的第三方声明（ThirdPartyNotices.txt，原文）",
+          "file": "models/onnxruntime/ThirdPartyNotices.txt"
+        }
+      ]
+    },
+    {
+      "name": "Zint",
+      "version": { "file": "third_party/zint/backend/zint.h", "regex": "Version: ([0-9][0-9.]*)" },
+      "license": "BSD-3-Clause",
+      "textExtract": {
+        "file": "third_party/zint/backend/zint.h",
+        "from": "libzint - the open source barcode library",
+        "to": "SUCH DAMAGE."
+      },
+      "url": "https://github.com/zint/zint",
+      "usage": "条码生成（只用 backend/ 里的条码库，静态链接进 magpdf-engine.exe）",
+      "note": "条码下方文字用的点阵字体里，EAN/UPC 的数字改编自 Matthew Skala 的 OCR-B 0.2（基于 Norbert Schwarz 的 Metafont 定义）；原作者声明可以不受限制地使用、修改和分发"
+    },
+    {
+      "name": "libzueci",
+      "version": {
+        "file": "third_party/zxing-cpp/core/src/libzueci/zueci.h",
+        "regex": "Version: ([0-9][0-9.]*)"
+      },
+      "license": "BSD-3-Clause",
+      "textExtract": {
+        "file": "third_party/zint/backend/zint.h",
+        "from": "libzint - the open source barcode library",
+        "to": "SUCH DAMAGE."
+      },
+      "url": "https://sourceforge.net/projects/libzueci/",
+      "usage": "UTF-8 与 ECI 字符集的转换（随 ZXing-C++，静态链接进 magpdf-engine.exe）",
+      "note": "版权 Copyright (C) 2022 gitlost，改编自 libzint；源码里只有 SPDX 标记 BSD-3-Clause 和版权行，没有附许可全文，这里附 Zint 同样的 BSD-3-Clause 条款"
+    },
+    {
+      "name": "ZXing-C++",
+      "version": {
+        "file": "third_party/zxing-cpp/core/CMakeLists.txt",
+        "regex": "project \\(ZXing VERSION \"([0-9][0-9.]*)\""
+      },
+      "license": "Apache-2.0",
+      "files": ["third_party/zxing-cpp/LICENSE"],
+      "url": "https://github.com/zxing-cpp/zxing-cpp",
+      "usage": "条码识别（只编译 core/src 里读码的源码，静态链接进 magpdf-engine.exe）"
+    },
+    {
+      "name": "Flexible and Economical UTF-8 Decoder",
+      "version": "-",
+      "license": "MIT",
+      "textExtract": {
+        "file": "third_party/zint/backend/common.c",
+        "from": "Copyright (c) 2008-2009 Bjoern Hoehrmann",
+        "to": "for details."
+      },
+      "url": "https://bjoern.hoehrmann.de/utf-8/decoder/dfa/",
+      "usage": "UTF-8 解码状态机（Zint 的 common.c、ZXing-C++ 的 Utf.cpp 和 libzueci 都用了它的代码）"
+    }
+  ],
+
+  "crateTextOverrides": {
+    "dunce": {
+      "files": ["scripts/notices-texts/Apache-2.0.txt"],
+      "alsoWhenFilesExist": true,
+      "reason": "许可是 CC0-1.0 OR MIT-0 OR Apache-2.0，包里只带了 CC0 的文本；白名单里只有 Apache-2.0，选它，附 Apache-2.0 标准文本"
+    },
+    "ts-rs": {
+      "files": ["scripts/notices-texts/ts-rs.LICENSE.txt"],
+      "source": "https://github.com/Aleph-Alpha/ts-rs/blob/7182ad8289596097235406b715fa04506443b4ad/LICENSE",
+      "reason": "crates.io 上的包没带许可文件，全文取自包里 .cargo_vcs_info.json 记的那次提交"
+    },
+    "ts-rs-macros": {
+      "files": ["scripts/notices-texts/ts-rs.LICENSE.txt"],
+      "source": "https://github.com/Aleph-Alpha/ts-rs/blob/7182ad8289596097235406b715fa04506443b4ad/LICENSE",
+      "reason": "crates.io 上的包没带许可文件，全文取自包里 .cargo_vcs_info.json 记的那次提交"
+    },
+    "webview2-com": {
+      "files": ["scripts/notices-texts/webview2-rs.LICENSE.txt"],
+      "source": "https://github.com/wravery/webview2-rs/blob/edc2caf886175ccaebe86078c9cfe1ae2a187328/LICENSE",
+      "reason": "crates.io 上的包没带许可文件，全文取自包里 .cargo_vcs_info.json 记的那次提交"
+    },
+    "webview2-com-sys": {
+      "files": ["scripts/notices-texts/webview2-rs.LICENSE.txt"],
+      "source": "https://github.com/wravery/webview2-rs/blob/edc2caf886175ccaebe86078c9cfe1ae2a187328/LICENSE",
+      "reason": "crates.io 上的包没带许可文件，全文取自同一仓库（webview2-com 记的那次提交）"
+    },
+    "webview2-com-macros": {
+      "files": ["scripts/notices-texts/webview2-rs.LICENSE.txt"],
+      "source": "https://github.com/wravery/webview2-rs/blob/dffa41a8a46d3f5565eefbff2de57d38d399f158/LICENSE",
+      "reason": "crates.io 上的包没带许可文件，全文取自包里 .cargo_vcs_info.json 记的那次提交（内容和 webview2-com 的一样）"
+    },
+    "alloc-stdlib": {
+      "files": ["scripts/notices-texts/alloc-stdlib.LICENSE.txt"],
+      "source": "https://github.com/dropbox/rust-alloc-no-stdlib/blob/0a81fd6928ea3b33c8cd484aa4575d50ffb98012/LICENSE",
+      "reason": "crates.io 上的包没带许可文件，全文取自包里 .cargo_vcs_info.json 记的那次提交"
+    },
+    "qrcodegen": {
+      "extractFromCrate": {
+        "file": "src/lib.rs",
+        "from": "Copyright (c) Project Nayuki. (MIT License)",
+        "to": "*   Software."
+      },
+      "reason": "包里没有许可文件，许可全文写在 src/lib.rs 的文件头注释里"
+    },
+    "selectors": {
+      "textsOfCrate": "cssparser",
+      "reason": "包里没带许可文件，Cargo.toml 写的是 MPL-2.0；附 cssparser（同一个项目群、同样的 MPL-2.0 标准文本）的许可全文"
+    }
+  },
+
+  "sourceOffers": [
+    {
+      "name": "Eigen（ONNX Runtime 的一部分）",
+      "component": "ONNX Runtime",
+      "license": "MPL-2.0",
+      "text": "Eigen 在 ONNX Runtime 的 onnxruntime.dll 里，MPL-2.0，MagPDF 没有修改它。源码：https://gitlab.com/libeigen/eigen ；ONNX Runtime {version} 用的具体版本记在它源码的 cmake/deps.txt：https://github.com/microsoft/onnxruntime/blob/v{version}/cmake/deps.txt"
+    }
+  ]
+}
