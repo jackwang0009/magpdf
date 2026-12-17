@@ -3,7 +3,12 @@
 import { metrics } from '@magpdf/ui';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { COMPONENT_DEFAULTS, COMPONENT_DRAG_TYPE } from '../document/components';
-import type { DocumentEditor, PageTransform, TextInfo } from '../document/documentEditor';
+import type {
+  DocumentEditor,
+  PageTransform,
+  TextInfo,
+  TextLineInfo,
+} from '../document/documentEditor';
 import { createMockDocument } from '../document/mockDocument';
 import { transformRect } from '../document/pageSpace';
 import type { Rect } from '../geometry';
@@ -403,14 +408,27 @@ describe('工具产生的修改交给谁', () => {
   describe('双击原位改字', () => {
     const info: TextInfo = { content: 'BL NO. 0042', font: 'Helvetica', size: 12, editable: true };
 
-    function mountText(readText: DocumentEditor['readText'] = async () => info) {
+    function mountText(
+      readText: DocumentEditor['readText'] = async () => info,
+      readTextLine?: DocumentEditor['readTextLine'],
+    ) {
       vi.spyOn(GlTileRenderer, 'create').mockReturnValue(stubRenderer());
       vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(
         new DOMRect(0, 0, 800, 600),
       );
       const { editor, calls } = recordingEditor();
       const read = vi.fn(readText);
-      const { controller, container, store } = mount({ editor: { ...editor, readText: read } });
+      const readLine = readTextLine ? vi.fn(readTextLine) : undefined;
+      const { controller, container, store } = mount({
+        editor: {
+          ...editor,
+          readText: read,
+          // 第三个参数有才记（老办法只改一个对象时不给）
+          setText: (id, text, options) =>
+            calls.push(options ? ['setText', id, text, options] : ['setText', id, text]),
+          ...(readLine ? { readTextLine: readLine } : {}),
+        },
+      });
       const overlay = container.querySelector('.mg-canvas-overlay')!;
       const page = store.getState().documents.doc!.snapshot.pages[0]!;
       const object = page.objects.find(({ appearance }) => appearance?.kind === 'text')!;
@@ -433,7 +451,7 @@ describe('工具产生的修改交给谁', () => {
         await vi.waitFor(() => expect(field()).not.toBeNull());
         return field()!;
       };
-      return { controller, store, object, read, calls, doubleClick, field, open };
+      return { controller, store, object, read, readLine, calls, doubleClick, field, open };
     }
 
     function press(input: HTMLInputElement, key: string, options: KeyboardEventInit = {}) {
@@ -526,6 +544,130 @@ describe('工具产生的修改交给谁', () => {
       } finally {
         controller.dispose();
       }
+    });
+
+    describe('整行改', () => {
+      /** 引擎把这一页的第一个文字对象和第二个对象认成一行 */
+      function lineOf(ids: readonly string[], text = '提单号 BL NO. 0042'): TextLineInfo {
+        return {
+          ids,
+          text,
+          bounds: { x: 50, y: 60, width: 300, height: 14 },
+          segments: ids.map((id, i) => ({ id, start: i * 4, end: i * 4 + 3 })),
+        };
+      }
+
+      it('编辑框里是整行的字、盖住整行，光标不全选；提交按整行改，一次', async () => {
+        let ids: string[] = [];
+        const { controller, object, store, calls, readLine, open, field } = mountText(
+          async () => info,
+          async () => lineOf(ids),
+        );
+        try {
+          const page = store.getState().documents.doc!.snapshot.pages[0]!;
+          const other = page.objects.find((o) => o.id !== object.id)!;
+          ids = [object.id, other.id];
+          const input = await open();
+          expect(readLine).toHaveBeenCalledExactlyOnceWith(object.id);
+          expect(input.value).toBe('提单号 BL NO. 0042');
+          expect(input.selectionStart).toBe(input.selectionEnd);
+          // 盖住整行：宽 300 pt 加两边各 4 px
+          const scale = cssPxPerPt(controller.view.zoom);
+          expect(parseFloat(input.style.width)).toBeCloseTo(300 * scale + 8, 2);
+          input.value = '提单号 BL NO. 0043';
+          press(input, 'Enter');
+          expect(field()).toBeNull();
+          expect(calls).toEqual([['setText', object.id, '提单号 BL NO. 0043', { scope: 'line' }]]);
+        } finally {
+          controller.dispose();
+        }
+      });
+
+      it('行里有锁定的对象：只改点到的这一个；对象已经不在页面上也一样', async () => {
+        let ids: string[] = [];
+        const { controller, object, store, calls, open, field } = mountText(
+          async () => info,
+          async () => lineOf(ids),
+        );
+        try {
+          const page = store.getState().documents.doc!.snapshot.pages[0]!;
+          const other = page.objects.find((o) => o.id !== object.id)!;
+          ids = [object.id, other.id];
+          store.getState().setLocked('doc', [other.id], true);
+          let input = await open();
+          expect(input.value).toBe(info.content);
+          input.value = 'BL NO. 0043';
+          press(input, 'Enter');
+          expect(calls).toEqual([['setText', object.id, 'BL NO. 0043']]);
+
+          ids = [object.id, 'p0-不存在'];
+          input = await open();
+          expect(input.value).toBe(info.content);
+          press(input, 'Escape');
+          expect(field()).toBeNull();
+        } finally {
+          controller.dispose();
+        }
+      });
+
+      it('读一行出错（引擎不认）：退回只改点到的这一个，不提示', async () => {
+        const { controller, store, calls, open, field } = mountText(
+          async () => info,
+          () => Promise.reject(new Error('不认识 text.line')),
+        );
+        try {
+          const input = await open();
+          expect(input.value).toBe(info.content);
+          // 只改一个对象时和老办法一样：全选
+          expect([input.selectionStart, input.selectionEnd]).toEqual([0, info.content.length]);
+          expect(store.getState().statusMessage).toBeNull();
+          input.value = '改了';
+          press(input, 'Enter');
+          expect(field()).toBeNull();
+          expect(calls).toEqual([['setText', expect.any(String), '改了']]);
+        } finally {
+          controller.dispose();
+        }
+      });
+
+      it('等引擎回话的时候点到别处：这次编辑取消，迟到的一行不再开框', async () => {
+        let arrive!: (line: TextLineInfo) => void;
+        const pending = new Promise<TextLineInfo>((resolve) => (arrive = resolve));
+        const { controller, object, readLine, calls, doubleClick, field } = mountText(
+          async () => info,
+          () => pending,
+        );
+        try {
+          doubleClick();
+          expect(readLine).toHaveBeenCalledTimes(1);
+          expect(field()).toBeNull();
+          document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+          arrive(lineOf([object.id]));
+          await pending;
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          expect(field()).toBeNull();
+          expect(calls).toEqual([]);
+        } finally {
+          controller.dispose();
+        }
+      });
+
+      it('点到的对象自己不能改：状态栏写原因，不开编辑框', async () => {
+        const reason = '这段文字没有字符映射，不能直接修改，可以整体移动和缩放';
+        let ids: string[] = [];
+        const { controller, store, object, doubleClick, field } = mountText(
+          async () => ({ ...info, editable: false, reason }),
+          async () => ({ ...lineOf(ids), blocked: reason }),
+        );
+        try {
+          ids = [object.id];
+          doubleClick();
+          await vi.waitFor(() => expect(store.getState().statusMessage?.text).toBe(reason));
+          expect(field()).toBeNull();
+        } finally {
+          controller.dispose();
+        }
+      });
     });
   });
 });

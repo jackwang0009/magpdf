@@ -2237,7 +2237,10 @@ async fn existing_text_is_read_changed_and_undone_over_the_pipe() {
         .await;
     assert_eq!(
         result,
-        json!({ "version": 2, "tier": 1, "fontReplaced": false, "font": "Helvetica" })
+        json!({
+            "version": 2, "tier": 1, "fontReplaced": false, "font": "Helvetica",
+            "ids": [text_id],
+        })
     );
     let (_, changed) = engine.event(event::DOC_CHANGED).await;
     assert_eq!(changed["changes"][0]["modified"], json!([text_id]));
@@ -2285,6 +2288,166 @@ async fn existing_text_is_read_changed_and_undone_over_the_pipe() {
         )
         .await;
     assert_eq!(undone[0]["text"]["content"], json!(original));
+}
+
+/// 一页三个词、三个文字对象（Courier 10 号，词和词隔一个字宽、文件里没有空格字符），拼成一份最简单的 PDF。
+fn three_words_pdf() -> Vec<u8> {
+    let stream = "BT /F1 10 Tf 1 0 0 1 20 50 Tm (Hello) Tj ET \
+                  BT /F1 10 Tf 1 0 0 1 56 50 Tm (World) Tj ET \
+                  BT /F1 10 Tf 1 0 0 1 92 50 Tm (Foo) Tj ET";
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 100] \
+         /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"
+            .to_owned(),
+        format!(
+            "<< /Length {} >>\nstream\n{stream}\nendstream",
+            stream.len()
+        ),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>".to_owned(),
+    ];
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, body) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
+    for offset in offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
+/// 按整行改字（《接口协议》`text.line`、`edit.setText` 的 `scope`）：读一行、整行改、撤销；参数和对象不对时的错误码。
+#[tokio::test]
+async fn a_line_of_text_is_read_and_changed_as_one_over_the_pipe() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let dir = std::env::temp_dir().join(format!("magpdf-line-e2e-{}", engine.session));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("三个词.pdf");
+    std::fs::write(&path, three_words_pdf()).unwrap();
+    let doc_id = open_path(&mut engine, &path.to_string_lossy()).await;
+    let ids: Vec<u64> = engine
+        .objects(doc_id)
+        .await
+        .iter()
+        .filter(|o| o["kind"] == "text")
+        .map(|o| o["id"].as_u64().unwrap())
+        .collect();
+    let [hello, world, foo] = ids[..] else {
+        panic!("三个文字对象：{ids:?}")
+    };
+
+    // 读一行：点哪一个都是同一行；区间按字符数，补出来的空格不属于任何一段
+    for clicked in [hello, world, foo] {
+        let line = engine
+            .call(method::TEXT_LINE, json!({ "docId": doc_id, "id": clicked }))
+            .await;
+        assert_eq!(line["ids"], json!([hello, world, foo]), "{line}");
+        assert_eq!(line["text"], "Hello World Foo");
+        assert_eq!(
+            line["segments"],
+            json!([
+                { "id": hello, "start": 0, "end": 5, "font": "Courier" },
+                { "id": world, "start": 6, "end": 11, "font": "Courier" },
+                { "id": foo, "start": 12, "end": 15, "font": "Courier" },
+            ])
+        );
+        assert!(line.get("blocked").is_none(), "{line}");
+        let bounds: Vec<f64> = line["bounds"]
+            .as_array()
+            .expect("整行的包围盒")
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+        assert_eq!(bounds.len(), 4, "{line}");
+        // 包围盒是字的墨迹（H 的左边在 20.5 之后）：盖得住第一个词的起点和最后一个词的末尾
+        assert!(bounds[0] <= 21.0 && bounds[2] >= 109.0, "{bounds:?}");
+    }
+
+    // 整行改：头上没动的对象不动，后面的平移，返回这一行里全部对象
+    let result = engine
+        .call(
+            method::EDIT_SET_TEXT,
+            json!({
+                "docId": doc_id, "baseVersion": 0, "id": world,
+                "text": "Hello Wonderful Foo", "scope": "line",
+            }),
+        )
+        .await;
+    assert_eq!(result["ids"], json!([hello, world, foo]), "{result}");
+    assert_eq!(result["tier"], 1);
+    assert_eq!(result["fontReplaced"], false);
+    assert_eq!(result["font"], "Courier");
+    assert!(result.get("substituted").is_none() && result.get("substituteFont").is_none());
+    let (_, changed) = engine.event(event::DOC_CHANGED).await;
+    assert!(
+        changed["changes"][0]["modified"]
+            .as_array()
+            .is_some_and(|ids| ids.contains(&json!(world)) && ids.contains(&json!(foo))),
+        "{changed}"
+    );
+    let line = engine
+        .call(method::TEXT_LINE, json!({ "docId": doc_id, "id": hello }))
+        .await;
+    assert_eq!(line["text"], "Hello Wonderful Foo", "{line}");
+
+    // 参数不对：范围写错、文字里有换行、对象不存在
+    let bad_scope = engine
+        .call_err(
+            method::EDIT_SET_TEXT,
+            json!({ "docId": doc_id, "baseVersion": 1, "id": hello, "text": "x", "scope": "paragraph" }),
+        )
+        .await;
+    assert_eq!(
+        bad_scope["code"],
+        ErrorCode::InvalidArgument.code(),
+        "{bad_scope}"
+    );
+    let newline = engine
+        .call_err(
+            method::EDIT_SET_TEXT,
+            json!({ "docId": doc_id, "baseVersion": 1, "id": hello, "text": "a\nb", "scope": "line" }),
+        )
+        .await;
+    assert_eq!(
+        newline["code"],
+        ErrorCode::TextNotEditable.code(),
+        "{newline}"
+    );
+    let missing = engine
+        .call_err(method::TEXT_LINE, json!({ "docId": doc_id, "id": 9999 }))
+        .await;
+    assert_eq!(
+        missing["code"],
+        ErrorCode::ObjectNotFound.code(),
+        "{missing}"
+    );
+
+    // 撤销：一步回到改之前
+    engine
+        .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+        .await;
+    let line = engine
+        .call(method::TEXT_LINE, json!({ "docId": doc_id, "id": hello }))
+        .await;
+    assert_eq!(line["text"], "Hello World Foo", "{line}");
+    // 引擎还开着这份文件时 Windows 删不掉目录：先让引擎退出
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 颜色（《接口协议》6.4 `obj.get` 的 `style`、6.5 `edit.setStyle`）：读出填充色和描边色，改了填充色读到新的。

@@ -20,6 +20,7 @@ export const METHOD = {
   OBJ_LIST: 'obj.list',
   OBJ_HIT_TEST: 'obj.hitTest',
   OBJ_GET: 'obj.get',
+  TEXT_LINE: 'text.line',
   EDIT_TRANSFORM: 'edit.transform',
   EDIT_SET_TEXT: 'edit.setText',
   EDIT_SET_TEXT_FONT: 'edit.setTextFont',

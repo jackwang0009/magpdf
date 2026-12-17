@@ -313,17 +313,8 @@ fn retext_with(
     Err(EditError::NoTier(detail))
 }
 
-/// 不嵌入的标准字体（Helvetica、Times、Courier 和常见的别名 Arial、Times New Roman）、新字都在 WinAnsi
-/// 编码里（ASCII 和拉丁 1）：PDFium 自己知道这些字体的编码，用同一份字体新建、`SetText` 就对。
-/// 按原字体映射反查的路要先在系统里找同名字体，Windows 上没有叫 Helvetica 的字体，会一路落到换字体。
-/// 不是这种情况返回 `None`。
-fn standard_font_object(
-    page: &Page<'_>,
-    old: &PageObject<'_>,
-    font: &pdfium_sys::Font<'_>,
-    new_text: &str,
-    size: Option<f32>,
-) -> std::result::Result<Option<PageObject<'static>>, SkipOrErr> {
+/// 不嵌入的标准字体（Helvetica、Times、Courier 和常见的别名 Arial、Times New Roman）。
+pub(crate) fn is_standard_font(font: &pdfium_sys::Font<'_>) -> bool {
     const STANDARD: [&str; 6] = [
         "helvetica",
         "times",
@@ -333,29 +324,69 @@ fn standard_font_object(
         "couriernew",
     ];
     let name = subset::strip_subset_prefix(&font.base_name()).to_ascii_lowercase();
-    let standard = font.is_embedded() == Some(false)
+    font.is_embedded() == Some(false)
         && STANDARD
             .iter()
-            .any(|s| name.replace([' ', '-', ','], "").starts_with(s));
-    let winansi = new_text
-        .chars()
-        .all(|c| (' '..='~').contains(&c) || ('\u{a0}'..='\u{ff}').contains(&c));
-    if !standard || !winansi {
+            .any(|s| name.replace([' ', '-', ','], "").starts_with(s))
+}
+
+/// 标准字体的字符码就是 WinAnsi 编码：ASCII 和拉丁 1。
+pub(crate) fn in_winansi(c: char) -> bool {
+    (' '..='~').contains(&c) || ('\u{a0}'..='\u{ff}').contains(&c)
+}
+
+/// 不嵌入的标准字体、新字都在 WinAnsi 编码里（ASCII 和拉丁 1）：PDFium 自己知道这些字体的编码，用同一份字体新建、
+/// `SetText` 就对。按原字体映射反查的路要先在系统里找同名字体，Windows 上没有叫 Helvetica 的字体，会一路落到换字体。
+/// 不是这种情况返回 `None`。
+fn standard_font_object(
+    page: &Page<'_>,
+    old: &PageObject<'_>,
+    font: &pdfium_sys::Font<'_>,
+    new_text: &str,
+    size: Option<f32>,
+) -> std::result::Result<Option<PageObject<'static>>, SkipOrErr> {
+    if !is_standard_font(font) || !new_text.chars().all(in_winansi) {
         return Ok(None);
     }
-    let matrix = old.matrix().ok_or_else(|| {
-        SkipOrErr::Skip(TierSkipped::ReplaceFailed {
-            reason: "读不到文字矩阵".into(),
-        })
-    })?;
-    let size = size.unwrap_or_else(|| old.font_size().unwrap_or(12.0));
+    let (size, matrix) = size_and_matrix(old, size)?;
+    standard_font_object_with(page, old, font, new_text, size, matrix)
+}
+
+/// 同 [`standard_font_object`]，字号和矩阵由调用方给，样式（颜色、渲染模式）抄 `style` 的。
+pub(crate) fn standard_font_object_with(
+    page: &Page<'_>,
+    style: &PageObject<'_>,
+    font: &pdfium_sys::Font<'_>,
+    new_text: &str,
+    size: f32,
+    matrix: pdfium_sys::Matrix,
+) -> std::result::Result<Option<PageObject<'static>>, SkipOrErr> {
+    if !is_standard_font(font) || !new_text.chars().all(in_winansi) {
+        return Ok(None);
+    }
     let new = PageObject::new_text_with_font(page, font, size, matrix).map_err(EditError::from)?;
     if new.set_text(new_text).is_err() {
         page.destroy_object(new);
         return Ok(None);
     }
-    copy_text_style(old, &new);
+    copy_text_style(style, &new);
     Ok(Some(new))
+}
+
+/// 新对象用的字号（没指定就照旧对象的 Tf）和矩阵（旧对象的）。
+fn size_and_matrix(
+    old: &PageObject<'_>,
+    size: Option<f32>,
+) -> std::result::Result<(f32, pdfium_sys::Matrix), SkipOrErr> {
+    let matrix = old.matrix().ok_or_else(|| {
+        SkipOrErr::Skip(TierSkipped::ReplaceFailed {
+            reason: "读不到文字矩阵".into(),
+        })
+    })?;
+    Ok((
+        size.unwrap_or_else(|| old.font_size().unwrap_or(12.0)),
+        matrix,
+    ))
 }
 
 /// 第 1 级：用旧对象的字体新建，字符码按原字体的映射反查（同 [`crate::edit`] 的第 1 级）。
@@ -368,6 +399,24 @@ fn tier1(
     size: Option<f32>,
 ) -> std::result::Result<PageObject<'static>, SkipOrErr> {
     if let Some(new) = standard_font_object(page, old, font, new_text, size)? {
+        return Ok(new);
+    }
+    let (size, matrix) = size_and_matrix(old, size)?;
+    tier1_with(page, old, font, sample, new_text, size, matrix)
+}
+
+/// 同 [`tier1`]：字体是 `font`（可以是另一个对象正在用的），字号和矩阵由调用方给，样式（颜色、渲染模式）抄 `style` 的。
+/// 按整行改字时，缺字的那一段拿同一行里别的对象的字体写，就走这里。
+pub(crate) fn tier1_with(
+    page: &Page<'_>,
+    style: &PageObject<'_>,
+    font: &pdfium_sys::Font<'_>,
+    sample: &str,
+    new_text: &str,
+    size: f32,
+    matrix: pdfium_sys::Matrix,
+) -> std::result::Result<PageObject<'static>, SkipOrErr> {
+    if let Some(new) = standard_font_object_with(page, style, font, new_text, size, matrix)? {
         return Ok(new);
     }
     let needed: String = sample.chars().chain(new_text.chars()).collect();
@@ -383,12 +432,6 @@ fn tier1(
             chars,
         })
     })?;
-    let matrix = old.matrix().ok_or_else(|| {
-        SkipOrErr::Skip(TierSkipped::ReplaceFailed {
-            reason: "读不到文字矩阵".into(),
-        })
-    })?;
-    let size = size.unwrap_or_else(|| old.font_size().unwrap_or(12.0));
     let new = PageObject::new_text_with_font(page, font, size, matrix).map_err(EditError::from)?;
     // 同 edit 的第 1 级：嵌入字体先试 SetText（按原字体的 ToUnicode 反查），不行再写字符码
     let wrote = if font.is_embedded() == Some(true) {
@@ -400,6 +443,6 @@ fn tier1(
         page.destroy_object(new);
         return Err(SkipOrErr::Skip(TierSkipped::SetCharcodesFailed));
     }
-    copy_text_style(old, &new);
+    copy_text_style(style, &new);
     Ok(new)
 }

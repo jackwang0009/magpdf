@@ -81,9 +81,12 @@ import type {
   SplitGridParams,
   SplitGuess,
   SystemFont,
+  TextLineParams,
+  TextLineResult,
 } from '@magpdf/protocol';
 import type { TileProvider } from '../canvas/tileProvider';
 import { matchPdfFont, stripSubsetPrefix } from '../document/fontMatch';
+import { shownSubstitutedChars } from '../document/textStyle';
 import { imageFileData } from '../document/imageFile';
 import { componentTitle, isPlaceable } from '../document/components';
 import type { ComponentValues, PlaceableComponent } from '../document/components';
@@ -93,10 +96,13 @@ import type {
   PageFontList,
   PageTransform,
   SeamSealRequest,
+  SetTextOptions,
   StyleInfo,
   TextFontChange,
   TextFontResult,
   TextInfo,
+  TextLineInfo,
+  TextScope,
 } from '../document/documentEditor';
 import {
   applyMatrix,
@@ -1759,7 +1765,12 @@ export class EngineSession implements EditorHost {
         const document = this.documents.get(id);
         return document ? this.readText(document, objectId) : null;
       },
-      setText: (objectId, text) => on((document) => this.setText(document, objectId, text)),
+      readTextLine: async (objectId) => {
+        const document = this.documents.get(id);
+        return document ? this.readTextLine(document, objectId) : null;
+      },
+      setText: (objectId, text, options?: SetTextOptions) =>
+        on((document) => this.setText(document, objectId, text, options?.scope ?? 'object')),
       readStyle: async (objectId) => {
         const document = this.documents.get(id);
         return document ? this.readStyle(document, objectId) : { fill: null, stroke: null };
@@ -2049,7 +2060,10 @@ export class EngineSession implements EditorHost {
     const objects = state.documents[document.id]?.snapshot.pages[index]?.objects;
     const listed =
       objects !== undefined && ids.every((id) => objects.some((object) => object.id === id));
-    if (listed) state.setSelection(document.id, ids);
+    // 这一页的对象列表正在重新取（改字之后 `doc.changed` 带起来的）：现在列表里的位置已经过时。等新列表回来和它
+    // 一起换：先选的话选框先画在旧位置上再跳，选区一变，对象很多的页上图层面板还要多渲染一遍
+    const reloading = (document.pages[index]?.loading ?? 0) !== 0;
+    if (listed && !reloading) state.setSelection(document.id, ids);
     else document.selectWhenListed = ids;
   }
 
@@ -2243,6 +2257,33 @@ export class EngineSession implements EditorHost {
     };
   }
 
+  /**
+   * 读文字对象所在的一整行（`text.line`）。引擎给的包围盒是 PDF 用户空间里的，按这一页的显示矩阵换成页面坐标；
+   * 对象编号换成界面的编号。引擎不认这个方法（老引擎）或者对象不是文字时请求会被拒绝，原样抛出，由调用的人退回
+   * 只改一个对象。
+   */
+  private async readTextLine(document: EngineDocument, id: string): Promise<TextLineInfo | null> {
+    const [target] = engineIds([id]);
+    const index = pageOfObject(id);
+    const page = index === null ? undefined : document.pages[index];
+    const docId = document.docId;
+    if (target === undefined || index === null || !page || docId === null) return null;
+    const params: TextLineParams = { docId, id: target };
+    const line = await this.transport.request<TextLineResult>(METHOD.TEXT_LINE, params);
+    const display = page.display ?? (await this.displayOf(document, page));
+    return {
+      ids: line.ids.map((engineId) => objectId(index, engineId)),
+      text: line.text,
+      bounds: line.bounds && display ? userBoxToPageRect(display, line.bounds) : null,
+      segments: line.segments.map((segment) => ({
+        id: objectId(index, segment.id),
+        start: segment.start,
+        end: segment.end,
+      })),
+      ...(line.blocked ? { blocked: line.blocked } : {}),
+    };
+  }
+
   private async readStyle(document: EngineDocument, id: string): Promise<StyleInfo> {
     const [target] = engineIds([id]);
     const docId = document.docId;
@@ -2305,29 +2346,56 @@ export class EngineSession implements EditorHost {
 
   /**
    * 改字。界面上不先改：新文字的样子（字体、宽度）要引擎生成之后才知道，`doc.changed` 到了重画、重新取对象。
-   * 换了字体时在状态栏上说一声（方案 5.2：字体替换要提示）。
+   * `scope` 是 `line` 时改的是整行，做完选中这一行里的全部对象（有新加的，等它们都列出来再选）。
+   * 有字换了字体时在状态栏上说一声，说是哪几个字、换成了什么（方案 5.2：字体替换要提示）。
    */
-  private setText(document: EngineDocument, id: string, text: string): void {
+  private setText(document: EngineDocument, id: string, text: string, scope: TextScope): void {
     const [target] = engineIds([id]);
-    const page = pageOfObject(id);
-    if (target === undefined || page === null || this.touchesFrozen(document, page, [id])) return;
+    const index = pageOfObject(id);
+    if (target === undefined || index === null || this.touchesFrozen(document, index, [id])) return;
+    const page = document.pages[index];
     this.enqueue(document, [], async () => {
       const result = await this.command<EditSetTextResult>(
         document,
         METHOD.EDIT_SET_TEXT,
         (docId, baseVersion) => {
-          const params: EditSetTextParams = { docId, baseVersion, id: target, text };
+          const params: EditSetTextParams = {
+            docId,
+            baseVersion,
+            id: target,
+            text,
+            ...(scope === 'line' ? { scope } : {}),
+          };
           return params;
         },
       );
-      if (result.fontReplaced) {
-        // 写系统里的字体名（和字符面板显示的一样，如“黑体”）；对不上、或者字体列表问不到，就写 PDF 里的名字
-        const fonts = await this.systemFonts().catch((): readonly SystemFont[] => []);
-        const font =
-          matchPdfFont(result.font, fonts)?.font.family ?? stripSubsetPrefix(result.font);
-        this.store.getState().setStatusMessage(format(t.properties.fontReplaced, { font }));
-      }
+      // 等的时候页可能挪了位置、被删了
+      const now = page ? document.pages.indexOf(page) : -1;
+      if (scope === 'line') this.selectPlacedObjects(document, now, result.ids);
+      const notice = await this.fontNotice(result);
+      if (notice) this.store.getState().setStatusMessage(notice);
     });
+  }
+
+  /**
+   * 改字之后状态栏上的“字体已替换”。引擎说了是哪几个字（`substituted`）时写具体的（《交互设计》3.2：原字体缺少
+   * “柒”字，这个字用了某某）；只说换了字体、没说哪几个字（老的）时写换成了什么。字体名写系统里的名字（和字符面板
+   * 显示的一样，如“黑体”）；对不上、或者字体列表问不到，就写 PDF 里的名字。没换字体时返回 null。
+   */
+  private async fontNotice(result: EditSetTextResult): Promise<string | null> {
+    if (!result.fontReplaced && !result.substituted) return null;
+    const fonts = await this.systemFonts().catch((): readonly SystemFont[] => []);
+    const name = result.substituteFont ?? result.font;
+    const font = matchPdfFont(name, fonts)?.font.family ?? stripSubsetPrefix(name);
+    const chars = result.substituted ?? '';
+    if (chars === '') return format(t.properties.fontReplaced, { font });
+    const text = format(
+      Array.from(chars).length === 1
+        ? t.properties.fontSubstitutedOne
+        : t.properties.fontSubstituted,
+      { chars: shownSubstitutedChars(chars), font },
+    );
+    return text;
   }
 
   private stepHistory(document: EngineDocument, method: string): void {

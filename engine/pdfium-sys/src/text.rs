@@ -252,6 +252,40 @@ impl TextPage<'_> {
     pub fn chars(&self) -> impl Iterator<Item = CharInfo> + '_ {
         (0..self.char_count()).filter_map(move |i| self.char_info(i))
     }
+
+    /// 用 PDFium 自己的搜索（`FPDFText_FindStart`）在这一页里找 `needle`，返回每处命中的（起始字符序号，字符数）。
+    /// 字符序号是 PDFium 文字页里的序号，PDFium 为排版插进去的空格也算一个字符，所以命中的字符数可能比 `needle`
+    /// 的字数多。`needle` 为空时没有命中。
+    pub fn find_all(&self, needle: &str, match_case: bool) -> Vec<(usize, usize)> {
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let wide: Vec<u16> = needle.encode_utf16().chain(std::iter::once(0)).collect();
+        let flags = if match_case { raw::FPDF_MATCHCASE } else { 0 };
+        // SAFETY: handle 有效；wide 以 0 结尾，在调用期间有效。
+        let search =
+            unsafe { raw::FPDFText_FindStart(self.handle, wide.as_ptr(), c_ulong::from(flags), 0) };
+        if search.is_null() {
+            return Vec::new();
+        }
+        let mut hits = Vec::new();
+        // SAFETY: search 是刚返回的有效搜索句柄，在下面的 FindClose 之前一直有效。
+        while unsafe { raw::FPDFText_FindNext(search) } != 0 {
+            // SAFETY: 同上，FindNext 成功后可以读命中的位置。
+            let (start, count) = unsafe {
+                (
+                    raw::FPDFText_GetSchResultIndex(search),
+                    raw::FPDFText_GetSchCount(search),
+                )
+            };
+            if let (Ok(start), Ok(count)) = (usize::try_from(start), usize::try_from(count)) {
+                hits.push((start, count));
+            }
+        }
+        // SAFETY: search 只关闭这一次，之后不再使用。
+        unsafe { raw::FPDFText_FindClose(search) };
+        hits
+    }
 }
 
 impl Drop for TextPage<'_> {

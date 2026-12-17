@@ -3,9 +3,12 @@
  *
  * 用 color-devicergb.pdf：文字是不嵌入的 Helvetica。走一遍：
  *   双击文字 → 原位编辑后按 Esc 放弃 → 属性面板改成英文，原字体写得出
- *   → 双击原位改成中文，换成系统字体，状态栏提示“字体已替换为 …” → 撤销两步，回到原文
+ *   → 双击原位整行改成中文，缺的“提单号”换成系统字体、数字仍是 Helvetica，状态栏说缺哪几个字、用了什么字体
+ *     → 撤销两步，回到原文
  *   → 历史记录面板里两步“改字”划掉了，点最上面那条一次重做两步，又是中文。
  *   → 保存后再原位改字，直接点标签页关闭，等到保存提示后仍可取消关闭。
+ * 整行改字之后一行可能是好几个对象（换了字体的字另成一个对象），选中的是这一行的全部对象，属性面板读不出单个文字，
+ * 所以改过的那几处是问引擎整行读出来是什么（`text.line`），再核对选中的是这一行的全部对象。
  *
  * 先构建发布版（步骤见 smoke.mjs 开头），再运行：
  *   node apps/desktop/e2e/text.mjs
@@ -24,6 +27,8 @@ import {
   connect,
   documentState,
   editSettled,
+  engineDoc,
+  engineRequest,
   launchApp,
   parkMouse,
   repo,
@@ -91,6 +96,17 @@ async function panelShows(page, content, what) {
   await waitFor(what, async () => (await input.inputValue().catch(() => null)) === content, 5_000);
 }
 
+/**
+ * 引擎里 `id` 所在的整行现在读出来是 `content`；返回这一行的全部对象（界面上的编号）。
+ * 整行改字之后一行可能是好几个对象，属性面板只读得出选中的那一个，所以问引擎读整行。
+ */
+async function lineShows(page, doc, id, content, what) {
+  const read = () =>
+    engineRequest(page, 'text.line', { docId: doc.docId, id: Number(id.split('-')[1]) });
+  await waitFor(what, async () => (await read()).text === content, 5_000);
+  return (await read()).ids.map((n) => `p0-${n}`);
+}
+
 const { app, port } = await launchApp(appBin, [pdf], { scratch });
 let browser;
 try {
@@ -100,6 +116,7 @@ try {
   await parkMouse(page);
   const before = await documentState(page);
   assert.equal(before.version, 0);
+  const doc = await engineDoc(page);
 
   // 1. 点文字：属性面板读出原文、字体
   const target = await firstText(page);
@@ -150,9 +167,12 @@ try {
   await page.screenshot({ path: join(shots, 'text-inline.png') });
   await inline.press('Control+Enter');
   await editSettled(page, 2, '改成中文');
-  await panelShows(page, '提单号 0042', '面板读到中文');
+  const lineIds = await lineShows(page, doc, target.id, '提单号 0042', '整行读到中文');
+  assert.equal(lineIds[0], target.id, '原来的编号留给整行的第一个对象');
+  assert.ok(lineIds.length >= 2, `汉字和数字不是同一种字体，分成了两个对象：${lineIds}`);
+  assert.deepEqual((await documentState(page)).selection, lineIds, '选中这一行的全部对象');
   const notice = await waitFor('状态栏提示换了字体', () => statusMessage(page), 3_000);
-  assert.match(notice, /^字体已替换为 \S+/);
+  assert.match(notice, /^字体已替换：原字体缺少“提单号”，这些字用了\S+/);
   await parkMouse(page);
   await tilesSettled(page, 1);
   await page.screenshot({ path: join(shots, 'text-chinese.png') });
@@ -195,7 +215,8 @@ try {
     3_000,
   );
   await page.locator('.dv-tab', { hasText: '属性' }).click();
-  await panelShows(page, '提单号 0042', '跳回去之后面板读到中文');
+  await lineShows(page, doc, target.id, '提单号 0042', '跳回去之后整行读到中文');
+  await panelShows(page, '提单号', '跳回去之后面板读到选中的那一段（汉字）');
   await parkMouse(page);
   await page.screenshot({ path: join(shots, 'text-history.png') });
 
@@ -226,7 +247,14 @@ try {
   await saveQuestion.waitFor({ timeout: 5_000 });
   await saveQuestion.getByRole('button', { name: '取消' }).click();
   await editSettled(page, 7, '关标签时提交改字');
-  await panelShows(page, '提单号 0044', '取消关闭后仍显示刚改的字');
+  const closeIds = await lineShows(
+    page,
+    doc,
+    target.id,
+    '提单号 0044',
+    '取消关闭后整行仍是刚改的字',
+  );
+  assert.deepEqual((await documentState(page)).selection, closeIds, '提交之后选中这一行的全部对象');
 
   console.log(
     JSON.stringify({

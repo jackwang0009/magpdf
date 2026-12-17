@@ -121,6 +121,16 @@ impl PageObject<'_> {
         }
     }
 
+    /// 设置每个字的位置（`FPDFText_SetPositions`，上游的实验接口）：`positions` 是除第一个字以外每个字的位置，
+    /// 从文字对象的原点量起，沿基线方向，单位是文字空间（字号乘字的进距，不含文字矩阵的缩放）。字数是 N 时要给 N-1 个值，
+    /// 所以只有一个字的对象设不了。成功返回 `true`。
+    pub fn set_char_positions(&self, positions: &[f32]) -> bool {
+        // SAFETY: handle 是有效对象；positions 在调用期间有效，长度和传进去的 count 一致。
+        unsafe {
+            raw::FPDFText_SetPositions(self.raw_handle(), positions.as_ptr(), positions.len()) != 0
+        }
+    }
+
     /// 按 Unicode 设置文字（`FPDFText_SetText`），PDFium 用字体的 ToUnicode/cmap 反查字符码。
     pub fn set_text(&self, text: &str) -> Result<()> {
         let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();

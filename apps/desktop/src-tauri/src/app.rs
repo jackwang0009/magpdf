@@ -1272,6 +1272,7 @@ mod tests {
             "edit.transform",
             "edit.explodeForm",
             "edit.setTextFont",
+            "text.line",
             "comp.placeSeamSeal",
             "font.system",
             "font.document",

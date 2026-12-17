@@ -317,12 +317,12 @@ export async function editSettled(page, version, what) {
 }
 
 /**
- * 在页面里装一个计时器：方向键按下的那一刻开始，记下“文档版本号变了”（收到 doc.changed）和
+ * 在页面里装一个计时器：方向键（`keyPrefix` 默认 `Arrow`，整行改字的计时用 `Enter`）按下的那一刻开始，记下“文档版本号变了”（收到 doc.changed）和
  * “画面重画完了”各用了多久，以及这期间向引擎取了几块瓦片、画布收到了几块瓦片。
  * 画面在每一帧画完之后看一眼，所以重画完的时间含等下一帧的时间，和用户看到的一致。
  */
-export function installEditTimer(page) {
-  return page.evaluate(() => {
+export function installEditTimer(page, keyPrefix = 'Arrow') {
+  return page.evaluate((keyPrefix) => {
     const { store } = window.__magpdf;
     const timer = { samples: [], current: null };
     const version = () => {
@@ -339,7 +339,7 @@ export function installEditTimer(page) {
     window.addEventListener(
       'keydown',
       (event) => {
-        if (event.key.startsWith('Arrow')) {
+        if (event.key.startsWith(keyPrefix)) {
           timer.current = { started: performance.now(), version: version(), tiles: tiles() };
         }
       },
@@ -373,7 +373,7 @@ export function installEditTimer(page) {
     };
     requestAnimationFrame(tick);
     window.__editTimer = timer;
-  });
+  }, keyPrefix);
 }
 
 /**

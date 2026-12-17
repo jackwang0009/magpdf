@@ -331,7 +331,7 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 ///
 /// 命中时逐字节核对内容，杜绝哈希碰撞；同一份大字体在第 1 级探查完落到第 2 级、
 /// 或同一文档连续改多行时不必重复解析字体与 cmap。
-fn cached_embedded_face(data: Vec<u8>) -> Result<Arc<FontFace>> {
+pub(crate) fn cached_embedded_face(data: Vec<u8>) -> Result<Arc<FontFace>> {
     static CACHE: OnceLock<Mutex<VecDeque<EmbeddedFaceEntry>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
     let hash = fnv1a_64(&data);

@@ -20,8 +20,9 @@ use magpdf_engine::batch::{self, BatchError, BatchReport, SerialBatch};
 use magpdf_engine::builtin::{self, BuiltinError};
 use magpdf_engine::component::{CheckboxOptions, ComponentKind, ComponentSpec, OwnedValue};
 use magpdf_engine::edit::{
-    Change, EditError, FontRequest, History, HitMode, ObjectId, ObjectStyle, ObjectSummary,
-    ObjectText, SeamPlaced, Session, TextFontOutcome, TextOutcome, ZOrder,
+    Change, EditError, FontRequest, History, HitMode, LineText, ObjectId, ObjectStyle,
+    ObjectSummary, ObjectText, SeamPlaced, Session, TextFontOutcome, TextOutcome, TextScope,
+    ZOrder,
 };
 use magpdf_engine::fonts::{FontCache, PageFont};
 use magpdf_engine::image_component::{ImageAsset, ImageKind, SealPicture, SeamEdge};
@@ -485,12 +486,19 @@ pub enum Job {
         id: ObjectId,
         reply: Reply<ObjectText>,
     },
+    /// 文字对象所在的一行（按整行改字用），只读。
+    TextLine {
+        doc_id: u32,
+        id: ObjectId,
+        reply: Reply<LineText>,
+    },
     /// 改字。`base_version` 先核对文档版本。
     SetText {
         doc_id: u32,
         base_version: u64,
         id: ObjectId,
         text: String,
+        scope: TextScope,
         reply: Reply<(Change, TextOutcome)>,
     },
     /// 改文字对象的字体、字号。`base_version` 先核对文档版本。
@@ -877,18 +885,29 @@ impl EngineHandle {
         self.ask(|reply| Job::TextInfo { doc_id, id, reply }).await
     }
 
+    /// 文字对象所在的一行。
+    pub async fn text_line(
+        &self,
+        doc_id: u32,
+        id: ObjectId,
+    ) -> std::result::Result<LineText, EngineError> {
+        self.ask(|reply| Job::TextLine { doc_id, id, reply }).await
+    }
+
     pub async fn set_text(
         &self,
         doc_id: u32,
         base_version: u64,
         id: ObjectId,
         text: String,
+        scope: TextScope,
     ) -> std::result::Result<(Change, TextOutcome), EngineError> {
         self.ask(|reply| Job::SetText {
             doc_id,
             base_version,
             id,
             text,
+            scope,
             reply,
         })
         .await
@@ -1531,11 +1550,18 @@ impl PdfiumState {
                         .and_then(|d| Ok(d.session.text_info(id)?)),
                 );
             }
+            Job::TextLine { doc_id, id, reply } => {
+                let _ = reply.send(
+                    self.find_mut(doc_id)
+                        .and_then(|d| Ok(d.session.text_line(id)?)),
+                );
+            }
             Job::SetText {
                 doc_id,
                 base_version,
                 id,
                 text,
+                scope,
                 reply,
             } => {
                 let outcome = self.find_mut(doc_id).and_then(|d| {
@@ -1546,7 +1572,7 @@ impl PdfiumState {
                             base: base_version,
                         });
                     }
-                    Ok(d.session.set_text(id, &text)?)
+                    Ok(d.session.set_text_scoped(id, &text, scope)?)
                 });
                 if let Ok((change, _)) = &outcome {
                     self.forget_fonts(doc_id, change);

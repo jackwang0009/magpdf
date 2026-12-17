@@ -53,6 +53,10 @@ pub struct Glyph {
     pub loose_bbox: Option<Rect>,
     /// 基线起点。
     pub origin: Point,
+    /// 沿基线方向一个字的进距（页面点），不含字距、词距；算不出来是 0（调用方退回宽松包围盒）。
+    /// 斜体（文字矩阵带剪切）时宽松包围盒是平行四边形的外框，比进距宽，所以单独算。
+    #[serde(default)]
+    pub advance: f32,
     /// 页面坐标系里的实际字号：`Tf` 字号 × 文字矩阵的纵向缩放。
     pub font_size: f32,
     /// 指向 [`PageText::fonts`] 的下标。
@@ -119,6 +123,23 @@ pub struct PageText {
     pub rulings: Vec<Rect>,
 }
 
+/// 宽松字符框是字符格（沿基线 `w` 长、沿竖轴 `h` 高的平行四边形）的轴对齐外框：已知文字矩阵里两条轴的方向，
+/// 从外框的宽、高解出 `w`。两条轴几乎重合（行列式接近 0，比如转 45 度的不剪切文字，外框的宽高相等）时解不出，返回 `None`。
+fn cell_advance(loose: Rect, m: pdfium_sys::Matrix) -> Option<f32> {
+    let unit = |x: f32, y: f32| {
+        let len = x.hypot(y);
+        (len > 1e-6).then(|| (x.abs() / len, y.abs() / len))
+    };
+    let (ux, uy) = unit(m.a, m.b)?;
+    let (vx, vy) = unit(m.c, m.d)?;
+    let det = ux * vy - vx * uy;
+    if det.abs() < 0.2 {
+        return None;
+    }
+    let w = (loose.width() * vy - vx * loose.height()) / det;
+    (w.is_finite() && w > 1e-3).then_some(w)
+}
+
 impl PageText {
     pub fn new(width: f32, height: f32) -> Self {
         Self {
@@ -170,6 +191,11 @@ impl PageText {
             None => (1.0, 0.0),
         };
         let bbox: Rect = info.bbox.into();
+        let loose_bbox: Option<Rect> = info.loose_bbox.map(Into::into);
+        let advance = match (loose_bbox, info.matrix) {
+            (Some(loose), Some(m)) => cell_advance(loose, m).unwrap_or(0.0),
+            _ => 0.0,
+        };
         let mut font_size = info.font_size.abs() as f32 * scale_v;
         if font_size <= 1e-3 {
             font_size = if bbox.height() > 1e-3 {
@@ -181,8 +207,9 @@ impl PageText {
         self.glyphs.push(Glyph {
             unicode: info.unicode,
             bbox,
-            loose_bbox: info.loose_bbox.map(Into::into),
+            loose_bbox,
             origin: Point::new(info.origin.0 as f32, info.origin.1 as f32),
+            advance,
             font_size,
             font_id,
             angle,
@@ -385,12 +412,45 @@ mod tests {
     }
 
     #[test]
+    fn cell_advance_ignores_the_shear_of_italic_text() {
+        use pdfium_sys::Matrix;
+        let matrix = |a: f32, b: f32, c: f32, d: f32| Matrix {
+            a,
+            b,
+            c,
+            d,
+            e: 0.0,
+            f: 0.0,
+        };
+        // 横排，竖轴向右偏 0.3：外框宽 = 进距 + 0.3 × 高
+        let loose = Rect::new(0.0, 0.0, 6.0 + 0.3 * 11.0, 11.0);
+        let got = cell_advance(loose, matrix(1.0, 0.0, 0.3, 1.0)).unwrap();
+        assert!((got - 6.0).abs() < 1e-3, "{got}");
+        // 转 90 度、不剪切：外框的宽是字高，高是进距
+        let got =
+            cell_advance(Rect::new(0.0, 0.0, 11.0, 6.0), matrix(0.0, 1.0, -1.0, 0.0)).unwrap();
+        assert!((got - 6.0).abs() < 1e-3, "{got}");
+        // 转 30 度：外框 = 进距和字高各投影一份
+        let (sin, cos) = 30.0_f32.to_radians().sin_cos();
+        let loose = Rect::new(0.0, 0.0, 6.0 * cos + 11.0 * sin, 6.0 * sin + 11.0 * cos);
+        let got = cell_advance(loose, matrix(cos, sin, -sin, cos)).unwrap();
+        assert!((got - 6.0).abs() < 1e-3, "{got}");
+        // 转 45 度：外框的宽和高相等，解不出
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        assert_eq!(
+            cell_advance(Rect::new(0.0, 0.0, 8.0, 8.0), matrix(s, s, -s, s)),
+            None
+        );
+    }
+
+    #[test]
     fn vertical_extent_rejects_absurd_loose_box() {
         let g = Glyph {
             unicode: 65,
             bbox: Rect::new(0.0, 0.0, 5.0, 7.0),
             loose_bbox: Some(Rect::new(0.0, -40.0, 5.0, 60.0)),
             origin: Point::new(0.0, 0.0),
+            advance: 0.0,
             font_size: 10.0,
             font_id: 0,
             angle: 0.0,
@@ -416,6 +476,7 @@ mod tests {
             bbox: Rect::new(0.0, 0.0, 5.0, 7.0),
             loose_bbox: None,
             origin: Point::new(0.0, 0.0),
+            advance: 0.0,
             font_size: 10.0,
             font_id: 0,
             angle: 0.0,

@@ -29,6 +29,8 @@ pub mod fontmatch;
 pub mod geom;
 pub mod glyph;
 pub mod layout;
+pub mod line;
+pub mod line_edit;
 pub mod retext;
 pub mod shaping;
 pub mod subset;

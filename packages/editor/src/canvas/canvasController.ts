@@ -6,7 +6,12 @@ import {
   isPlaceable,
 } from '../document/components';
 import type { ComponentValues } from '../document/components';
-import type { DocumentEditor, PageTransform } from '../document/documentEditor';
+import type {
+  DocumentEditor,
+  PageTransform,
+  TextInfo,
+  TextLineInfo,
+} from '../document/documentEditor';
 import { linearHitTester } from '../document/hitTest';
 import { findOcrMatches, sameLineRef } from '../document/ocr';
 import type { OcrLineRef } from '../document/ocr';
@@ -67,6 +72,7 @@ import type { OverlayScene } from './overlay';
 import { computeRenderPlan } from './renderPlan';
 import type { RenderPlan, TileRequestSpec } from './renderPlan';
 import { TextBoxField, TEXT_BOX_BORDER, TEXT_BOX_INSET, engineAscentEm } from './textBoxEdit';
+import { caretOffset, lineIsEditable } from './textLine';
 import { TileCache } from './tileCache';
 import type { TileEntry } from './tileCache';
 import type { TileLayer, TileProvider } from './tileProvider';
@@ -98,6 +104,8 @@ interface LineTextEdit {
   readonly kind: 'line';
   readonly target: ObjectRef;
   readonly version: number;
+  /** 编辑框盖住的地方（文档坐标）：整行改字时是整行的包围盒，只改一个对象时是这个对象的 */
+  rect: Rect;
   field?: { readonly input: HTMLInputElement; readonly fontSize: number };
 }
 
@@ -1172,12 +1180,15 @@ export class CanvasController {
     const target = id ? this.objectById(id) : undefined;
     if (!target) return;
     if (target.object.type === 'form') this.explodeAt(target);
-    else this.beginTextEdit(target);
+    else this.beginTextEdit(target, screen);
   };
 
-  /** 就地修改一段已有的文字：普通文字开单行的输入框，“文本”组件开多行的文本框，别的什么也不做。 */
-  private beginTextEdit(target: ObjectRef): void {
-    if (target.object.type === 'text') void this.openTextEdit(target);
+  /**
+   * 就地修改一段已有的文字：普通文字开单行的输入框，“文本”组件开多行的文本框，别的什么也不做。
+   * `screen` 是点下去的位置（画布内的 CSS 像素），整行改字时光标放在点到的字旁边；不知道时放在这段文字的末尾。
+   */
+  private beginTextEdit(target: ObjectRef, screen?: Point): void {
+    if (target.object.type === 'text') void this.openTextEdit(target, screen);
     else if (target.object.type === 'component' && target.object.component?.kind === 'text') {
       this.openComponentEdit(target);
     }
@@ -1229,7 +1240,13 @@ export class CanvasController {
     }
   };
 
-  private async openTextEdit(target: ObjectRef): Promise<void> {
+  /**
+   * 就地改一段已有的文字。编辑框盖住的是整行：先向引擎问这一行（`text.line`），框里是整行的字，光标放在点到的字旁边，
+   * 提交时按整行改（没动的对象不动，后面的跟着平移，缺的字只换缺的那几个字的字体，做完选中这一行的全部对象）。
+   * 问不到行（模拟文档、老引擎）、行里有锁定或隐藏的对象时，退回只改点到的这一个对象。
+   * 等引擎回话的时候画面不动、不抢焦点；这时点到别处就取消这次编辑。
+   */
+  private async openTextEdit(target: ObjectRef, screen?: Point): Promise<void> {
     const doc = this.document;
     if (!doc) return;
     this.closeTextEdit();
@@ -1241,32 +1258,54 @@ export class CanvasController {
 
     const object = target.object;
     state.setSelection(this.documentId, [object.id]);
-    const edit: LineTextEdit = { kind: 'line', target, version: doc.snapshot.version };
+    const edit: LineTextEdit = {
+      kind: 'line',
+      target,
+      version: doc.snapshot.version,
+      rect: target.docRect,
+    };
     this.textEdit = edit;
     document.addEventListener('pointerdown', this.onTextEditOutside, true);
 
     const mock = object.appearance;
-    const info = this.editor
-      ? await this.editor.readText(object.id).catch(() => null)
-      : mock?.kind === 'text'
-        ? { content: mock.text, font: '', size: mock.fontSize, editable: true }
-        : null;
+    let info: TextInfo | null;
+    let line: TextLineInfo | null = null;
+    if (this.editor) {
+      [info, line] = await Promise.all([
+        this.editor.readText(object.id).catch(() => null),
+        // 问不到这一行（引擎不认、出错）就只改这一个对象
+        this.editor.readTextLine?.(object.id).catch(() => null) ?? null,
+      ]);
+    } else {
+      info =
+        mock?.kind === 'text'
+          ? { content: mock.text, font: '', size: mock.fontSize, editable: true }
+          : null;
+    }
     if (this.textEdit !== edit) return;
     if (!info?.editable || /[\r\n]/.test(info.content)) {
       this.closeTextEdit();
       state.setStatusMessage(
-        info?.editable ? t.canvas.textSingleLine : info?.reason || t.properties.textUnreadable,
+        info?.editable
+          ? t.canvas.textSingleLine
+          : info?.reason || line?.blocked || t.properties.textUnreadable,
         'warning',
       );
       return;
     }
+    const whole = line && !/[\r\n]/.test(line.text) && this.lineEditable(line) ? line : null;
+    if (whole?.bounds) {
+      const origin = this.layout.pageRect(target.page);
+      edit.rect = translateRect(whole.bounds, origin.x, origin.y);
+    }
+    const original = whole ? whole.text : info.content;
 
     const input = document.createElement('input');
     input.type = 'text';
     input.className = 'mg-canvas-text-edit';
     input.setAttribute('aria-label', t.canvas.editText);
     input.spellcheck = false;
-    input.value = info.content;
+    input.value = original;
     if (info.font) input.style.fontFamily = JSON.stringify(info.font) + ', sans-serif';
     edit.field = { input, fontSize: info.size };
 
@@ -1278,15 +1317,16 @@ export class CanvasController {
         : /\p{Cc}/u.test(value)
           ? t.canvas.textSingleLine
           : null;
-      if (error && value !== info.content) {
+      if (error && value !== original) {
         state.setStatusMessage(error, 'warning');
         input.setAttribute('aria-invalid', 'true');
         if (!leaving) return;
       }
       this.closeTextEdit();
-      if (error || value === info.content) return;
-      if (this.editor) this.editor.setText(object.id, value);
-      else state.setText(this.documentId, object.id, value);
+      if (error || value === original) return;
+      if (!this.editor) state.setText(this.documentId, object.id, value);
+      else if (whole) this.editor.setText(object.id, value, { scope: 'line' });
+      else this.editor.setText(object.id, value);
     };
 
     let composing = false;
@@ -1305,7 +1345,32 @@ export class CanvasController {
     this.container.append(input);
     this.positionTextEdit();
     input.focus({ preventScroll: true });
-    input.select();
+    if (whole) {
+      // 整行的字：不全选（一敲就把整行换掉），光标放在点到的字旁边
+      const offset = caretOffset(
+        whole,
+        { id: object.id, bbox: object.bbox },
+        screen ? this.pagePoint(screen, target.page) : null,
+      );
+      input.setSelectionRange(offset, offset);
+    } else {
+      input.select();
+    }
+  }
+
+  /** 引擎说的这一行能不能整行改：行里的对象都在页面上、没有锁定、没有隐藏（见 {@link lineIsEditable}）。 */
+  private lineEditable(line: TextLineInfo): boolean {
+    const doc = this.document;
+    if (!doc) return false;
+    const blocked = new Set([...(doc.hidden ?? []), ...(doc.locked ?? [])]);
+    return lineIsEditable(line, (id) => this.objectById(id)?.object, blocked);
+  }
+
+  /** 屏幕上的一点（画布内的 CSS 像素）在第 `page` 页上的位置（页面坐标，pt）。 */
+  private pagePoint(screen: Point, page: number): Point {
+    const doc = screenToDoc(this.view, screen);
+    const origin = this.layout.pageRect(page);
+    return { x: doc.x - origin.x, y: doc.y - origin.y };
   }
 
   private positionTextEdit(): void {
@@ -1317,7 +1382,7 @@ export class CanvasController {
     }
     if (!edit.field) return;
     const { input, fontSize } = edit.field;
-    const rect = docRectToScreen(this.view, edit.target.docRect);
+    const rect = docRectToScreen(this.view, edit.rect);
     const font = Math.max(11, fontSize * cssPxPerPt(this.view.zoom));
     const height = Math.max(rect.height, font * 1.2) + 4;
     const left = rect.x + this.rulerOffset - 4;
@@ -2042,7 +2107,7 @@ export class CanvasController {
           break;
         case 'editText': {
           const target = this.objectById(effect.id);
-          if (target) this.beginTextEdit(target);
+          if (target) this.beginTextEdit(target, this.hoverScreen ?? undefined);
           break;
         }
         case 'newText':

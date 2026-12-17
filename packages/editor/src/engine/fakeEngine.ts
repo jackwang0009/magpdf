@@ -65,6 +65,8 @@ import type {
   RenderThumbnailResult,
   RpcError,
   SystemFont,
+  TextLineParams,
+  TextLineResult,
 } from '@magpdf/protocol';
 import {
   checkComponent as validateComponent,
@@ -281,6 +283,20 @@ function missingChars(font: SystemFont, content: string): string {
   return [...seen].slice(0, 20).join('');
 }
 
+/** 改字换了字体的字（非 ASCII 的，空白除外，不重复）和换成的字体，和真引擎的 `substituted`、`substituteFont` 一样；没换时是空对象。 */
+function replacedChars(
+  text: string,
+  ascii: boolean,
+): { substituted?: string; substituteFont?: string } {
+  if (ascii) return {};
+  const chars = [
+    ...new Set(Array.from(text).filter((c) => !/^[\x20-\x7e]$/.test(c) && !/\s/.test(c))),
+  ];
+  return chars.length === 0
+    ? {}
+    : { substituted: chars.join(''), substituteFont: FAKE_SUBSTITUTE_FAMILY };
+}
+
 interface FontProblem {
   readonly kind: 'notFound' | 'notEmbeddable' | 'noStyle';
   readonly message: string;
@@ -312,6 +328,61 @@ function substitutionOf(comp: {
   const font = name ? fakeFont(name) : undefined;
   const chars = font ? missingChars(font, comp.params.content) : '';
   return chars ? { substituted: { font: FAKE_SUBSTITUTE_FAMILY, chars } } : null;
+}
+
+/** 假引擎认“一行”的办法：同一页上的文字对象，竖直方向重叠过半、水平方向的空隙不超过一个字高；组件、识别出来的文字层不算，不能改的对象挡住范围。 */
+function lineAround(objects: readonly FakeObject[], clicked: FakeObject): FakeObject[] {
+  const [, bottom, , top] = clicked.bbox ?? [0, 0, 0, 0];
+  const height = Math.max(1, top - bottom);
+  const candidates = objects
+    .filter((o) => o.kind === 'text' && !o.comp && !o.ocrText && o.text && o.bbox)
+    .filter((o) => {
+      const [, b, , t] = o.bbox!;
+      return Math.min(t, top) - Math.max(b, bottom) >= 0.5 * Math.min(t - b, height);
+    })
+    .sort((a, b) => a.bbox![0] - b.bbox![0]);
+  const at = candidates.indexOf(clicked);
+  if (at < 0) return [clicked];
+  const gap = (a: FakeObject, b: FakeObject) => b.bbox![0] - a.bbox![2];
+  let from = at;
+  let to = at;
+  // 不能改的对象（有 `reason`）挡住范围：左右连着的能改的对象才算
+  const joins = (a: FakeObject, b: FakeObject) =>
+    gap(a, b) <= height && !a.text!.reason && !b.text!.reason;
+  while (from > 0 && joins(candidates[from - 1]!, candidates[from]!)) from--;
+  while (to < candidates.length - 1 && joins(candidates[to]!, candidates[to + 1]!)) to++;
+  return candidates.slice(from, to + 1);
+}
+
+/** 一行的字和每个对象占的区间（按码点数）：两个对象之间看着有空格（空隙超过字高的 15%）、两边都没有空白的地方补一个，补的不属于任何一段。 */
+function lineLayout(line: readonly FakeObject[]): {
+  readonly text: string;
+  readonly spans: readonly {
+    readonly object: FakeObject;
+    readonly start: number;
+    readonly end: number;
+  }[];
+} {
+  let text = '';
+  let length = 0;
+  const spans: { object: FakeObject; start: number; end: number }[] = [];
+  line.forEach((object, i) => {
+    const content = object.text!.content;
+    const previous = line[i - 1];
+    if (previous) {
+      const [, bottom, , top] = object.bbox!;
+      const gap = object.bbox![0] - previous.bbox![2];
+      if (gap > 0.15 * (top - bottom) && !/\s$/.test(text) && !/^\s/.test(content)) {
+        text += ' ';
+        length += 1;
+      }
+    }
+    const size = Array.from(content).length;
+    spans.push({ object, start: length, end: length + size });
+    text += content;
+    length += size;
+  });
+  return { text, spans };
 }
 
 export interface FakePage {
@@ -515,6 +586,8 @@ export class FakeEngine {
         return this.updateComponent(params as CompUpdateParams);
       case METHOD.OBJ_GET:
         return this.details(params as ObjGetParams);
+      case METHOD.TEXT_LINE:
+        return this.textLine(params as TextLineParams);
       case METHOD.EDIT_SET_TEXT:
         return this.setText(params as EditSetTextParams);
       case METHOD.EDIT_SET_TEXT_FONT:
@@ -1358,7 +1431,46 @@ export class FakeEngine {
     });
   }
 
-  /** 改字：ASCII 用原字体（第 1 级），别的字换成 `FAKE_REPLACEMENT_FONT`（第 3 级）。 */
+  /** `text.line`：点到的文字所在的一行（怎么认见 {@link lineAround}）。点的对象不能改时只有它自己，带原因。 */
+  private textLine(params: TextLineParams): TextLineResult {
+    const document = this.document(params.docId);
+    const page = document.pages.find((p) => p.objects.some((o) => o.id === params.id));
+    const clicked = page?.objects.find((o) => o.id === params.id);
+    if (!page || !clicked) throw { code: ERROR_CODE.E_OBJECT_NOT_FOUND, message: '对象不存在' };
+    if (clicked.kind !== 'text' || clicked.comp || !clicked.text) {
+      throw invalid(`对象 ${params.id} 不是文字`);
+    }
+    const line = clicked.text.reason ? [clicked] : lineAround(page.objects, clicked);
+    const layout = lineLayout(line);
+    const boxes = line.flatMap((o) => (o.bbox ? [o.bbox] : []));
+    const bounds: UserBox | undefined =
+      boxes.length === 0
+        ? undefined
+        : [
+            Math.min(...boxes.map((b) => b[0])),
+            Math.min(...boxes.map((b) => b[1])),
+            Math.max(...boxes.map((b) => b[2])),
+            Math.max(...boxes.map((b) => b[3])),
+          ];
+    return {
+      ids: line.map((o) => o.id),
+      text: layout.text,
+      ...(bounds ? { bounds } : {}),
+      segments: layout.spans.map(({ object, start, end }) => ({
+        id: object.id,
+        start,
+        end,
+        font: object.text!.font.replace(/^[A-Z]{6}\+/, ''),
+      })),
+      ...(clicked.text.reason ? { blocked: clicked.text.reason } : {}),
+    };
+  }
+
+  /**
+   * 改字：ASCII 用原字体（第 1 级），别的字换成 `FAKE_REPLACEMENT_FONT`（第 3 级），`substituted` 是换了字体的字。
+   * 范围是 `line` 时 `text` 是整行的新文字：头尾没动的部分不动，碰到的第一个对象拿新字，碰到的别的对象没了，
+   * 后面的对象按每个字半个字号宽平移（假引擎不量字宽）。
+   */
   private setText(params: EditSetTextParams): EditSetTextResult {
     const document = this.document(params.docId);
     const [index, [object]] = [...this.locate(document, params.baseVersion, [params.id])][0]!;
@@ -1373,6 +1485,7 @@ export class FakeEngine {
       };
       throw error;
     }
+    if (params.scope === 'line') return this.setLine(document, index, object, params.text);
     const ascii = /^[\x20-\x7e]*$/.test(params.text);
     const after = {
       ...before,
@@ -1389,7 +1502,119 @@ export class FakeEngine {
         object.text = before;
       },
     });
-    return { version: result.version, tier: ascii ? 1 : 3, fontReplaced: !ascii, font: after.font };
+    return {
+      version: result.version,
+      tier: ascii ? 1 : 3,
+      fontReplaced: !ascii,
+      font: after.font,
+      ids: [object.id],
+      ...replacedChars(params.text, ascii),
+    };
+  }
+
+  private setLine(
+    document: FakeDocument,
+    pageIndex: number,
+    clicked: FakeObject,
+    text: string,
+  ): EditSetTextResult {
+    const page = document.pages[pageIndex]!;
+    const line = lineAround(page.objects, clicked);
+    const { text: oldText, spans } = lineLayout(line);
+    const previous = Array.from(oldText);
+    const next = Array.from(text);
+    let head = 0;
+    while (head < previous.length && head < next.length && previous[head] === next[head]) head++;
+    let tail = 0;
+    while (
+      tail < previous.length - head &&
+      tail < next.length - head &&
+      previous[previous.length - 1 - tail] === next[next.length - 1 - tail]
+    ) {
+      tail++;
+    }
+    const end = previous.length - tail;
+    const inserted = next.slice(head, next.length - tail);
+    // 碰到的对象：和被改掉的那一段有重叠的；纯插入时是插入点前面的那个（行首插入是第一个）
+    let touched = spans.filter((span) => span.end > head && span.start < end);
+    if (touched.length === 0) {
+      const before = [...spans].reverse().find((span) => span.end <= head);
+      touched = [before ?? spans[0]!];
+    }
+    const first = touched[0]!;
+    const last = touched[touched.length - 1]!;
+    const own = (span: (typeof spans)[number]) => Array.from(span.object.text!.content);
+    const kept = [
+      ...own(first).slice(0, Math.max(0, head - first.start)),
+      ...inserted,
+      ...own(last).slice(Math.max(0, end - last.start)),
+    ];
+    const content = kept.join('');
+    const rest = line.filter((o) => !touched.some((span) => span.object === o));
+    if (content === '' && rest.length === 0) {
+      throw { code: ERROR_CODE.E_TEXT_NOT_EDITABLE, message: '文字不能是空的' };
+    }
+    const wide = (chars: number, o: FakeObject) => chars * o.text!.size * 0.5;
+    const touchedLength = touched.reduce((sum, span) => sum + (span.end - span.start), 0);
+    const delta = wide(kept.length - touchedLength, first.object);
+    const ascii = /^[\x20-\x7e]*$/.test(inserted.join(''));
+    const saved = line.map((o) => ({
+      object: o,
+      text: { ...o.text! },
+      bbox: [...o.bbox!] as UserBox,
+      at: page.objects.indexOf(o),
+    }));
+    const lastRight = last.object.bbox![2];
+    const apply = () => {
+      const target = first.object;
+      if (content === '') {
+        page.objects.splice(page.objects.indexOf(target), 1);
+      } else {
+        target.text = {
+          ...target.text!,
+          content,
+          font: ascii ? target.text!.font : FAKE_REPLACEMENT_FONT,
+        };
+        target.bbox = [
+          target.bbox![0],
+          target.bbox![1],
+          target.bbox![0] + wide(kept.length, target),
+          target.bbox![3],
+        ];
+      }
+      for (const span of touched.slice(1)) {
+        page.objects.splice(page.objects.indexOf(span.object), 1);
+      }
+      for (const o of line) {
+        if (o.bbox![0] >= lastRight - 0.001 && !touched.some((span) => span.object === o)) {
+          o.bbox = [o.bbox![0] + delta, o.bbox![1], o.bbox![2] + delta, o.bbox![3]];
+        }
+      }
+    };
+    const result = this.commit(document, {
+      label: '改字',
+      pages: [pageIndex],
+      forward: apply,
+      backward: () => {
+        for (const entry of saved) {
+          entry.object.text = entry.text;
+          entry.object.bbox = entry.bbox;
+        }
+        // 没了的对象放回原来的层级位置（从下往上放，位置才对得上）
+        for (const entry of [...saved].sort((a, b) => a.at - b.at)) {
+          if (!page.objects.includes(entry.object)) page.objects.splice(entry.at, 0, entry.object);
+        }
+      },
+    });
+    const ids = line.filter((o) => page.objects.includes(o)).map((o) => o.id);
+    return {
+      version: result.version,
+      tier: ascii ? 1 : 3,
+      fontReplaced: !ascii,
+      font: ascii ? clicked.text!.font : FAKE_REPLACEMENT_FONT,
+      ids,
+      ...replacedChars(inserted.join(''), ascii),
+    };
   }
 
   /**

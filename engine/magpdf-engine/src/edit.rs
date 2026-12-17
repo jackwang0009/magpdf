@@ -36,9 +36,11 @@ use crate::serial_component;
 use magpdf_components::template::Vars;
 
 mod form_explode;
+mod line_edit;
 mod seam;
 
 pub use form_explode::FORM_EXPLODE_MAX_OBJECTS;
+pub use line_edit::{LineSegment, LineText, TextScope};
 pub use seam::{
     SEAM_MAX_PAGES, SEAM_STRIP_MIN_MM, SEAM_WIDTH_MAX_MM, SEAM_WIDTH_MIN_MM, SeamPlaced,
     check_seam_numbers,
@@ -180,12 +182,18 @@ pub struct ObjectStyle {
 /// 改字的结果（方案 5.2 的哪一级）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextOutcome {
-    /// 1 用原字体，2 补字形，3 换字体
+    /// 用到的最高一级：1 用原字体，2 补字形，3 换字体
     pub tier: u8,
-    /// 换了字体：界面提示“字体已替换”
+    /// 有字换了字体：界面提示“字体已替换”
     pub font_replaced: bool,
-    /// 新对象用的字体
+    /// 主要用的字体：新字用的，没有新字时是第一段用的
     pub font: String,
+    /// 改完以后这一行（`scope` 是对象时是这个对象）里的全部对象，按阅读顺序：没动的、平移的、重新生成的、新加的
+    pub ids: Vec<ObjectId>,
+    /// 换了字体的字（不含空白），按出现的先后，不重复
+    pub substituted: Vec<char>,
+    /// 第一个换了字体的字用的字体（给用户看的名字）
+    pub substitute_font: Option<String>,
 }
 
 /// 改字体时要换成的字体：族名（`font.system` 里的名字，大小写不分，别名也行）和要不要粗体、斜体。
@@ -219,6 +227,17 @@ fn text_problem(error: &magpdf_text::EditError) -> String {
         }
         magpdf_text::EditError::Type3Font => "这段文字用的是 Type3 字体，原型改不了".to_owned(),
         magpdf_text::EditError::NoTier(detail) => format!("找不到能显示这些字的字体（{detail}）"),
+        magpdf_text::EditError::MissingGlyphs(missing) => {
+            let listed: String = missing.iter().take(LISTED_MISSING).collect();
+            if missing.len() > LISTED_MISSING {
+                format!(
+                    "找不到能显示这些字的字体（{listed} 等 {} 个字）",
+                    missing.len()
+                )
+            } else {
+                format!("找不到能显示这些字的字体（{listed}）")
+            }
+        }
         other => format!("改不了：{other}"),
     }
 }
@@ -306,6 +325,13 @@ enum Atom {
         id: ObjectId,
         forward: Matrix,
         inverse: Matrix,
+    },
+    /// 把文字对象的矩阵整个换掉（改字时平移后面没碰到的对象）。和 `Transform` 不同，撤销是写回原来的矩阵，
+    /// 不是乘逆矩阵，浮点数逐位还原。
+    SetMatrix {
+        id: ObjectId,
+        before: Matrix,
+        after: Matrix,
     },
     Fill {
         id: ObjectId,
@@ -601,6 +627,8 @@ pub struct Session<'lib> {
     saved_bytes: Option<Arc<Vec<u8>>>,
     /// 几次增量保存之间要记住的对象号（[`crate::save::Numbering`]）。
     numbering: crate::save::Numbering,
+    /// 成批做几步时（[`Session::batch`]）改过、还没生成内容流的页。`None` 是不在批里：每一步改完马上生成。
+    pending: std::cell::RefCell<Option<BTreeSet<usize>>>,
 }
 
 impl std::fmt::Debug for Session<'_> {
@@ -677,6 +705,7 @@ impl<'lib> Session<'lib> {
             version: 0,
             saved_bytes: None,
             numbering: crate::save::Numbering::default(),
+            pending: std::cell::RefCell::new(None),
         }
     }
 
@@ -1199,16 +1228,32 @@ impl<'lib> Session<'lib> {
 
     /// 依次做这几步；有一步失败就把做了的撤回去。
     fn apply_all(&mut self, atoms: &mut [Atom], log: &mut ChangeLog) -> Result<()> {
-        for i in 0..atoms.len() {
-            if let Err(err) = self.apply(&mut atoms[i], true, log) {
-                let mut scratch = ChangeLog::default();
-                for atom in atoms[..i].iter_mut().rev() {
-                    let _ = self.apply(atom, false, &mut scratch);
-                }
-                return Err(err);
+        self.run(atoms, true, log)
+    }
+
+    /// 把这几步做一遍：`forward` 为真时从头到尾做，为假时从尾到头撤。成批做（见 [`Self::batch`]）；有一步失败，
+    /// 或者最后内容流生成不出来，就把做了的几步按相反的次序退回去，文档和没动过一样，调用方的撤销记录才对得上。
+    fn run(&mut self, atoms: &mut [Atom], forward: bool, log: &mut ChangeLog) -> Result<()> {
+        let count = atoms.len();
+        let index = |step: usize| if forward { step } else { count - 1 - step };
+        let mut done = 0;
+        let result = self.batch(|session| {
+            while done < count {
+                session.apply(&mut atoms[index(done)], forward, log)?;
+                done += 1;
             }
+            Ok(())
+        });
+        if result.is_err() {
+            let mut scratch = ChangeLog::default();
+            let _ = self.batch(|session| {
+                for step in (0..done).rev() {
+                    let _ = session.apply(&mut atoms[index(step)], !forward, &mut scratch);
+                }
+                Ok(())
+            });
         }
-        Ok(())
+        result
     }
 
     /// 序号组件变了（置入、改参数）：这一页上引用了 `{n}`、`{N}` 的组件按新的 `vars` 重新生成（《组件参数定义》
@@ -1713,46 +1758,10 @@ impl<'lib> Session<'lib> {
     }
 
     /// 把文字对象的文字换成 `text`（方案 5.2 三级回退）：生成新的文字对象换掉旧的，编号不变，撤销换回旧对象。
+    /// 范围是这一个对象（[`TextScope::Object`]）；按整行改用 [`Self::set_text_scoped`]。
     /// 原有的对象要过保真校验（同移动、删除）。
     pub fn set_text(&mut self, id: ObjectId, text: &str) -> Result<(Change, TextOutcome)> {
-        if text.is_empty() {
-            return Err(EditError::Text("文字不能是空的".to_owned()));
-        }
-        if text.chars().any(char::is_control) {
-            return Err(EditError::Text(
-                "原型只改一行字，不能有换行这类控制字符".to_owned(),
-            ));
-        }
-        self.doc.release_pages(KEPT_PAGES);
-        let (page, z) = self.locate(id)?;
-        if !self.created.contains(&id)
-            && let Some(reason) = self.check_fidelity(page)?
-        {
-            return Err(EditError::PageNotEditable { page, reason });
-        }
-        let (replacement, outcome) = {
-            let page_obj = self.doc.keep_page(page)?;
-            let object = page_obj.object(z).ok_or(EditError::NoObject(id))?;
-            if !object.is_text() || ComponentSpec::read(&object).is_some() {
-                return Err(EditError::NotText(id));
-            }
-            let made = magpdf_text::retext::retext_object(&self.doc, &page_obj, &object, text)
-                .map_err(|error| EditError::Text(text_problem(&error)))?;
-            let outcome = TextOutcome {
-                tier: made.tier.as_u8(),
-                font_replaced: made.font_replaced,
-                font: made.font,
-            };
-            (DetachedObject::adopt(made.object), outcome)
-        };
-        let mut atom = Atom::Replace {
-            id,
-            spare: Some(replacement),
-        };
-        let mut log = ChangeLog::default();
-        self.apply(&mut atom, true, &mut log)?;
-        self.record("改字".to_owned(), vec![atom]);
-        Ok((log.finish(self.version), outcome))
+        self.set_text_scoped(id, text, TextScope::Object)
     }
 
     /// 改文字对象的字体、字号：文字、基线起点、颜色、渲染模式不变，生成新的文字对象换掉旧的，编号不变，撤销换回
@@ -1903,16 +1912,10 @@ impl<'lib> Session<'lib> {
         self.doc.release_pages(KEPT_PAGES);
         let mut command = self.undo.pop().ok_or(EditError::NothingToUndo)?;
         let mut log = ChangeLog::default();
-        for i in (0..command.atoms.len()).rev() {
-            if let Err(err) = self.apply(&mut command.atoms[i], false, &mut log) {
-                // 撤到一半失败：把已经撤回的几步重新做一遍，这条记录仍然留在撤销栈里。
-                let mut scratch = ChangeLog::default();
-                for atom in &mut command.atoms[i + 1..] {
-                    let _ = self.apply(atom, true, &mut scratch);
-                }
-                self.undo.push(command);
-                return Err(err);
-            }
+        if let Err(err) = self.run(&mut command.atoms, false, &mut log) {
+            // 撤到一半失败：已经撤回的几步重新做过了，这条记录仍然留在撤销栈里。
+            self.undo.push(command);
+            return Err(err);
         }
         self.redo.push(command);
         self.version += 1;
@@ -1923,15 +1926,9 @@ impl<'lib> Session<'lib> {
         self.doc.release_pages(KEPT_PAGES);
         let mut command = self.redo.pop().ok_or(EditError::NothingToRedo)?;
         let mut log = ChangeLog::default();
-        for i in 0..command.atoms.len() {
-            if let Err(err) = self.apply(&mut command.atoms[i], true, &mut log) {
-                let mut scratch = ChangeLog::default();
-                for atom in command.atoms[..i].iter_mut().rev() {
-                    let _ = self.apply(atom, false, &mut scratch);
-                }
-                self.redo.push(command);
-                return Err(err);
-            }
+        if let Err(err) = self.run(&mut command.atoms, true, &mut log) {
+            self.redo.push(command);
+            return Err(err);
         }
         self.undo.push(command);
         self.trim();
@@ -1971,16 +1968,8 @@ impl<'lib> Session<'lib> {
         }
         let mut atoms: Vec<Atom> = targets.into_iter().map(make).collect();
         let mut log = ChangeLog::default();
-        for i in 0..atoms.len() {
-            if let Err(err) = self.apply(&mut atoms[i], true, &mut log) {
-                // 命令是原子的：把已经做了的几步撤回去。
-                let mut scratch = ChangeLog::default();
-                for atom in atoms[..i].iter_mut().rev() {
-                    let _ = self.apply(atom, false, &mut scratch);
-                }
-                return Err(err);
-            }
-        }
+        // 命令是原子的：有一步失败就把已经做了的几步撤回去。
+        self.apply_all(&mut atoms, &mut log)?;
         let label = label.replace("{n}", &atoms.len().to_string());
         self.record(label, atoms);
         Ok(log.finish(self.version))
@@ -2056,6 +2045,18 @@ impl<'lib> Session<'lib> {
                 let (was, now) = self.with_object(page, z, *id, |object| {
                     let was = object.bounds();
                     object.transform(matrix)?;
+                    Ok((was, object.bounds()))
+                })?;
+                log.page(page).modified.push(*id);
+                log.painted(page, was);
+                log.painted(page, now);
+            }
+            Atom::SetMatrix { id, before, after } => {
+                let (page, z) = self.locate(*id)?;
+                let matrix = if forward { *after } else { *before };
+                let (was, now) = self.with_object(page, z, *id, |object| {
+                    let was = object.bounds();
+                    object.set_matrix(matrix)?;
                     Ok((was, object.bounds()))
                 })?;
                 log.page(page).modified.push(*id);
@@ -2169,6 +2170,7 @@ impl<'lib> Session<'lib> {
             } => {
                 let page = *page;
                 let rotation = if forward { *after } else { *before };
+                self.settle()?;
                 self.doc.release_pages(KEPT_PAGES);
                 self.doc.keep_page(page)?.set_rotation(rotation);
                 log.page(page);
@@ -2182,6 +2184,7 @@ impl<'lib> Session<'lib> {
             } => {
                 let page = *page;
                 let rect = if forward { *after } else { *before };
+                self.settle()?;
                 self.doc.release_pages(KEPT_PAGES);
                 self.doc.keep_page(page)?.set_crop_box(rect);
                 log.page(page);
@@ -2242,7 +2245,7 @@ impl<'lib> Session<'lib> {
             ids.insert(z.min(ids.len()), id);
         }
         let now = page_obj.object(z).and_then(|o| o.bounds());
-        page_obj.generate_content()?;
+        self.generate(page, &page_obj)?;
         log.page(page).added.push(id);
         log.painted(page, now);
         Ok(())
@@ -2275,11 +2278,64 @@ impl<'lib> Session<'lib> {
 
     /// 改的是一直开着的那一份页面。改完马上 `generate_content`：页面随时可能被关掉（超出 [`KEPT_PAGES`]），
     /// 关掉之前没写进内容流的改动就没了；保存、保真校验用的副本看的也是内容流。
+    ///
+    /// 在 [`Session::batch`] 里只记下这一页改过，批做完再生成一次：一页上几千个对象时，每挪一个对象就重新生成一遍内容流
+    /// （同一行平移二十几个对象就是二十几遍）要几百毫秒。
     fn with_page<T>(&self, page: usize, f: impl FnOnce(&Page<'_>) -> Result<T>) -> Result<T> {
         let page_obj = self.doc.keep_page(page)?;
         let value = f(&page_obj)?;
-        page_obj.generate_content()?;
+        self.generate(page, &page_obj)?;
         Ok(value)
+    }
+
+    /// 改过 `page_obj` 之后生成内容流；在批里就只记下。
+    fn generate(&self, page: usize, page_obj: &Page<'_>) -> Result<()> {
+        if let Some(pending) = self.pending.borrow_mut().as_mut() {
+            pending.insert(page);
+            return Ok(());
+        }
+        page_obj.generate_content()?;
+        Ok(())
+    }
+
+    /// 成批做几步：里面每一步改完不马上生成内容流，整批做完（不管成败）每个改过的页生成一次。已经在批里就直接做。
+    /// 批里要关页面（[`Document::release_pages`]）的步骤，关之前先 [`Self::settle`]，没写进内容流的改动才不会丢。
+    fn batch<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.pending.borrow().is_some() {
+            return f(self);
+        }
+        *self.pending.borrow_mut() = Some(BTreeSet::new());
+        let result = f(self);
+        let settled = self.settle();
+        *self.pending.borrow_mut() = None;
+        let value = result?;
+        settled?;
+        Ok(value)
+    }
+
+    /// 给批里改过、还没生成内容流的页生成内容流。有一页生成不出来，别的页照样生成，最后报第一个错。不在批里时什么也不做。
+    fn settle(&self) -> Result<()> {
+        let pages = match self.pending.borrow_mut().as_mut() {
+            Some(pending) => std::mem::take(pending),
+            None => return Ok(()),
+        };
+        let mut settled = Ok(());
+        for page in pages {
+            #[cfg(test)]
+            if tests::FAIL_SETTLE.replace(false) {
+                settled = Err(EditError::from(pdfium_sys::Error::PageObject));
+                continue;
+            }
+            let generated = self
+                .doc
+                .keep_page(page)
+                .and_then(|page_obj| page_obj.generate_content())
+                .map_err(EditError::from);
+            if settled.is_ok() {
+                settled = generated;
+            }
+        }
+        settled
     }
 
     fn with_object<T>(
@@ -2702,6 +2758,11 @@ mod tests {
     use super::{EditError, HitMode, ObjectId, ObjectStyle, Session, ZOrder, font_error};
     use crate::component::{ComponentKind, ComponentSpec};
 
+    thread_local! {
+        /// 让下一次成批生成内容流（[`Session::settle`]）失败一次：正常不会失败，要靠它测失败时有没有整批退回去。
+        pub(super) static FAIL_SETTLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     const DARK: Rgba = Rgba {
         r: 10,
         g: 20,
@@ -2778,6 +2839,85 @@ mod tests {
             EditError::FontUnusable(text) => assert_eq!(text, "宋体 没有斜体"),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// 几步都做完了、内容流却生成不出来：整批退回去，不留下没有撤销记录的改动；撤销、重做也一样，记录还在原来的栈里。
+    #[test]
+    fn a_batch_that_cannot_be_written_is_rolled_back() {
+        with_session(|session| {
+            add_rect(session, 100.0, 10.0, 40.0, 20.0, DARK);
+            let ids: Vec<ObjectId> = session.objects(0).unwrap().iter().map(|o| o.id).collect();
+            assert_eq!(ids.len(), 2);
+            let lefts = |session: &mut Session<'_>| {
+                [left_of(session, ids[0]), left_of(session, ids[1])].map(f32::round)
+            };
+            let right = Matrix {
+                a: 1.0,
+                b: 0.0,
+                c: 0.0,
+                d: 1.0,
+                e: 5.0,
+                f: 0.0,
+            };
+            assert_eq!(lefts(session), [10.0, 100.0]);
+
+            FAIL_SETTLE.set(true);
+            session.transform(&ids, right).unwrap_err();
+            assert_eq!(lefts(session), [10.0, 100.0], "退回去了");
+            assert!(!session.can_undo(), "没做成的不进撤销记录");
+
+            session.transform(&ids, right).unwrap();
+            assert_eq!(lefts(session), [15.0, 105.0]);
+
+            FAIL_SETTLE.set(true);
+            session.undo().unwrap_err();
+            assert_eq!(lefts(session), [15.0, 105.0], "没撤成，还是改过的样子");
+            session.undo().unwrap();
+            assert_eq!(lefts(session), [10.0, 100.0]);
+
+            FAIL_SETTLE.set(true);
+            session.redo().unwrap_err();
+            assert_eq!(lefts(session), [10.0, 100.0], "没重做成");
+            session.redo().unwrap();
+            assert_eq!(lefts(session), [15.0, 105.0]);
+        });
+    }
+
+    /// 一批里先改对象、再做会关页面的步骤（旋转很多页）：关页面之前先写进内容流，改动不丢。
+    #[test]
+    fn edits_survive_pages_being_closed_in_the_same_batch() {
+        with_session(|session| {
+            let id = session.objects(0).unwrap()[0].id;
+            let pages = super::KEPT_PAGES * 2;
+            for _ in 0..pages {
+                session.add_blank_page(200.0, 100.0).unwrap();
+            }
+            let shift = |e: f32| Matrix {
+                a: 1.0,
+                b: 0.0,
+                c: 0.0,
+                d: 1.0,
+                e,
+                f: 0.0,
+            };
+            let mut atoms = vec![super::Atom::Transform {
+                id,
+                forward: shift(30.0),
+                inverse: shift(-30.0),
+            }];
+            atoms.extend((1..=pages).map(|page| super::Atom::Rotate {
+                page,
+                before: 0,
+                after: 1,
+            }));
+            let mut log = super::ChangeLog::default();
+            session.run(&mut atoms, true, &mut log).unwrap();
+            assert!(
+                !session.doc.kept_pages().contains(&0),
+                "第 0 页中途关掉了，才测得到"
+            );
+            assert_eq!(left_of(session, id).round(), 40.0);
+        });
     }
 
     #[test]
@@ -5709,10 +5849,25 @@ mod tests {
                     .any(|w| outcome.font.contains(w)),
                 "常规字重的 Helvetica 换成常规字重的黑体：{outcome:?}"
             );
-            assert_eq!(session.text_info(text_id).unwrap().text, "提单号 MagPDF");
+            // 只有缺的字换字体：原对象（编号不变）成了“提单号”，写在黑体里；“ MagPDF”还是原来的 Helvetica，是紧跟在
+            // 它上面的新对象。改的是这一个对象，`ids` 是改完以后它对应的全部对象（原来这里是整个对象换成一款黑体）
+            assert_eq!(outcome.substituted, ['提', '单', '号']);
+            assert_eq!(outcome.ids.len(), 2, "{outcome:?}");
+            assert_eq!(outcome.ids[0], text_id);
+            assert_eq!(session.text_info(text_id).unwrap().text, "提单号");
+            let tail = session.text_info(outcome.ids[1]).unwrap();
+            assert_eq!(
+                (tail.text.as_str(), tail.font.as_str()),
+                (" MagPDF", "Helvetica")
+            );
         }
 
-        let expected = session.text_info(text_id).unwrap().text;
+        // 改完的字（中文那一段改成了两个对象：连起来才是整句）
+        let expected = if chinese {
+            "提单号 MagPDF".to_owned()
+        } else {
+            session.text_info(text_id).unwrap().text
+        };
         let saved = session.save_full().unwrap();
         let reopened = Document::load_bytes(&lib, saved.bytes.to_vec(), None).unwrap();
         let page = reopened.page(0).unwrap();

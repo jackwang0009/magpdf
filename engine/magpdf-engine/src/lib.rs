@@ -24,6 +24,8 @@ mod text_block;
 mod text_component;
 #[cfg(test)]
 mod text_font_tests;
+#[cfg(test)]
+mod text_line_tests;
 mod text_stamp;
 
 /// 同一进程只能有一个 PDFium `Library`。所有用到它的测试都先拿这把锁。

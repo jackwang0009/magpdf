@@ -1842,7 +1842,20 @@ async function sessionB(saved) {
       await input.fill('提单号 0042');
       await input.press('Enter');
       await editSettled(page, vChinese + 1, '原位改成中文');
-      const chinese = await waitText('文字成了中文', (t) => t.content === '提单号 0042');
+      // 整行改字：汉字缺字形，换成黑体另成一个对象，原来的编号留给它；数字原字体（Helvetica）写得出，是这一行里的另一个对象
+      const chinese = await waitText('汉字那一段成了中文', (t) => t.content === '提单号');
+      const lineNow = await engineRequest(page, 'text.line', {
+        docId: (await engineDoc(page)).docId,
+        id: engineIdOf(id),
+      });
+      expectThat(
+        '5 中文',
+        lineNow.text === '提单号 0042' &&
+          lineNow.ids.length === 2 &&
+          lineNow.ids[0] === engineIdOf(id),
+        '整行读出来是“提单号 0042”：汉字（原编号）和数字是这一行里的两个对象',
+        lineNow,
+      );
       const panelCn = await selectText(page, id);
       const replacedStatus = (await statuses()).filter((s) => REPLACED.test(s.text)).at(-1) ?? null;
       observe('5-chinese', { engine: chinese, panel: panelCn, status: replacedStatus });
@@ -1978,7 +1991,7 @@ async function sessionB(saved) {
       await pickFont(page, trigger, '宋体');
       const song = await waitText(
         '字体换成宋体',
-        (t) => t.content === '提单号 0042' && t.font !== chineseBefore.font,
+        (t) => t.content === '提单号' && t.font !== chineseBefore.font,
       );
       await canvasIdle(page);
       const songPanel = await waitFor(

@@ -26,6 +26,39 @@ export interface TextInfo {
   readonly reason?: string;
 }
 
+/** 改字的范围：`object` 只改这一个对象的文字，`line` 改它所在的整行（方案 5.2）。 */
+export type TextScope = 'object' | 'line';
+
+/**
+ * 一整行文字（`text.line`）：点到的文字对象所在的行。双击、文字工具点已有的文字时先问一下，编辑框盖住整行，
+ * 提交时按 `line` 范围改字。
+ */
+export interface TextLineInfo {
+  /** 这一行里的对象，按阅读顺序（点到的那个一定在里面）。编号是界面的对象编号 */
+  readonly ids: readonly string[];
+  /** 整行的字；两个对象之间看着有空格、文件里没有空格字符的地方补了一个空格 */
+  readonly text: string;
+  /** 整行的包围盒（页面坐标，pt）；引擎给不出来时为 null */
+  readonly bounds: Rect | null;
+  /**
+   * 每个对象占 `text` 里的哪一段：`start`、`end` 按字符（Unicode 码点）数，不是 JavaScript 字符串的下标；
+   * 补出来的空格不属于任何一段。
+   */
+  readonly segments: readonly {
+    readonly id: string;
+    readonly start: number;
+    readonly end: number;
+  }[];
+  /** 点的那个对象自己不能改时的原因，可以直接显示 */
+  readonly blocked?: string;
+}
+
+/** 改字的选项。 */
+export interface SetTextOptions {
+  /** 改的范围，不给是 `object` */
+  readonly scope?: TextScope;
+}
+
 /** 对象画出来用的颜色，`#rrggbb`；没有填充（描边）时为 null。 */
 export interface StyleInfo {
   readonly fill: string | null;
@@ -130,8 +163,17 @@ export interface DocumentEditor {
   updateComponent(id: string, values: Partial<ComponentValues>, feedback?: EditFeedback): void;
   /** 读文字对象的文字。不是文字对象（或者是文本组件）时为 null。这一个要等引擎。 */
   readText(id: string): Promise<TextInfo | null>;
-  /** 把文字对象的文字换掉（方案 5.2 三级回退）。换了字体时由宿主在状态栏上说一声。 */
-  setText(id: string, text: string): void;
+  /**
+   * 读文字对象所在的一整行（`text.line`）。不是文字对象（或者是文本组件）、引擎问不到时为 null；这一个要等引擎。
+   * 没有这个方法的（模拟文档、老引擎）按只改一个对象走。
+   */
+  readTextLine?(id: string): Promise<TextLineInfo | null>;
+  /**
+   * 把文字对象的文字换掉（方案 5.2 三级回退）。`scope` 是 `line`（默认 `object`）时 `text` 是整行的新文字：
+   * 没改的对象不动，后面的对象跟着平移，缺的字只换缺的那几个字的字体；做完选中这一行里的全部对象。
+   * 换了字体时由宿主在状态栏上说一声，说是哪几个字、换成了什么。
+   */
+  setText(id: string, text: string, options?: SetTextOptions): void;
   /** 读对象的颜色。这一个要等引擎。 */
   readStyle(id: string): Promise<StyleInfo>;
   /** 改填充色（`#rrggbb`），不透明度不动。 */

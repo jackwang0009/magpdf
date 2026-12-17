@@ -821,11 +821,47 @@ async fn handle_request(
             }
             Ok(Some(frame::response_ok(id, &details)))
         }
+        method::TEXT_LINE => {
+            let p: messages::TextLineParams = decode(params)?;
+            let line = engine
+                .engine
+                .text_line(p.doc_id, ObjectId(p.id))
+                .await
+                .map_err(map_engine_error)?;
+            let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+            let result = messages::TextLineResult {
+                ids: line.ids.iter().map(|id| id.0).collect(),
+                text: line.text,
+                bounds: line.bounds.map(|b| [b.left, b.bottom, b.right, b.top]),
+                segments: line
+                    .segments
+                    .into_iter()
+                    .map(|segment| messages::TextLineSegment {
+                        id: segment.id.0,
+                        start: count(segment.start),
+                        end: count(segment.end),
+                        font: segment.font,
+                    })
+                    .collect(),
+                blocked: line.blocked,
+            };
+            Ok(Some(frame::response_ok(id, &result)))
+        }
         method::EDIT_SET_TEXT => {
             let p: EditSetTextParams = decode(params)?;
+            let scope = match p.scope.unwrap_or_default() {
+                messages::TextScope::Object => magpdf_engine::edit::TextScope::Object,
+                messages::TextScope::Line => magpdf_engine::edit::TextScope::Line,
+            };
             let (change, outcome) = engine
                 .engine
-                .set_text(p.doc_id, u64::from(p.base_version), ObjectId(p.id), p.text)
+                .set_text(
+                    p.doc_id,
+                    u64::from(p.base_version),
+                    ObjectId(p.id),
+                    p.text,
+                    scope,
+                )
                 .await
                 .map_err(map_engine_error)?;
             announce_change(engine, p.doc_id, &change, out);
@@ -834,6 +870,10 @@ async fn handle_request(
                 tier: outcome.tier,
                 font_replaced: outcome.font_replaced,
                 font: outcome.font,
+                ids: outcome.ids.iter().map(|id| id.0).collect(),
+                substituted: (!outcome.substituted.is_empty())
+                    .then(|| outcome.substituted.iter().collect()),
+                substitute_font: outcome.substitute_font,
             };
             Ok(Some(frame::response_ok(id, &result)))
         }

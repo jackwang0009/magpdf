@@ -234,6 +234,8 @@ names! {
         OBJ_LIST = "obj.list";
         OBJ_HIT_TEST = "obj.hitTest";
         OBJ_GET = "obj.get";
+        /// 不在《接口协议》第 6 节里：点到的文字对象所在的一行（按整行改字用）。只读，参数见 [`TextLineParams`]。
+        TEXT_LINE = "text.line";
         EDIT_TRANSFORM = "edit.transform";
         /// 不在《接口协议》里：原型用一条命令代替 `text.beginEdit`、`text.preview`、`text.commit`。
         EDIT_SET_TEXT = "edit.setText";
@@ -1239,7 +1241,66 @@ pub struct ObjDetail {
 
 // ---- 编辑与撤销（《接口协议》6.5、6.8）----
 
-/// `edit.setText` 的参数：把文字对象的文字换掉（方案 5.2 三级回退），编号不变。
+/// `text.line` 的参数：`id` 是一个文字对象，返回它所在的一行。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct TextLineParams {
+    pub doc_id: u32,
+    pub id: u64,
+}
+
+/// 一行里的一个文字对象在整行文字里占的区间。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct TextLineSegment {
+    pub id: u64,
+    /// 在 [`TextLineResult::text`] 里的起止位置，按字符（Unicode 码点）数，不是 JavaScript 字符串的下标；
+    /// 两个对象之间补出来的空格不属于任何一段。
+    pub start: u32,
+    pub end: u32,
+    /// 这个对象的字体名（去掉了子集前缀）
+    pub font: String,
+}
+
+/// `text.line` 的返回值：点到的文字对象所在的一行。一行是排版上在同一行、方向相同、字全在这一行里、能一起改的
+/// 文字对象（不是组件，看不见的文字不和看得见的混在一起）；遇到不能改的对象（Type3、没有 Unicode 映射）范围缩到点的
+/// 对象左右连着的、能改的那些；点的对象自己跨了几行的，只有它自己。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct TextLineResult {
+    /// 这一行里的对象，按阅读顺序
+    pub ids: Vec<u64>,
+    /// 整行的字。两个对象之间看上去有空格、文件里没有空格字符的地方补一个空格（不属于任何一段）。
+    pub text: String,
+    /// 整行的包围盒 `[left, bottom, right, top]`（PDF 用户空间），口径同 `obj.list` 的 `bbox`。
+    /// PDFium 给不出来时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub bounds: Option<[f32; 4]>,
+    pub segments: Vec<TextLineSegment>,
+    /// 点的那个对象本身不能改时的原因，可以直接显示
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub blocked: Option<String>,
+}
+
+/// `edit.setText` 改的范围。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum TextScope {
+    /// 只改 `id` 这一个对象，`text` 是它的新文字（老行为的范围，不给 `scope` 就是它）。
+    #[default]
+    Object,
+    /// 改整行：`text` 是 `text.line` 读到的那一行的新文字。没碰到的对象前面的一个都不动，后面的只沿基线平移，
+    /// 碰到的重新生成。
+    Line,
+}
+
+/// `edit.setText` 的参数：把文字对象（或者它所在的一行）的文字换掉（方案 5.2 三级回退），原对象编号不变。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -1248,6 +1309,10 @@ pub struct EditSetTextParams {
     pub base_version: u32,
     pub id: u64,
     pub text: String,
+    /// 改的范围，不给就是 `object`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub scope: Option<TextScope>,
 }
 
 /// `edit.setText` 的返回值。
@@ -1256,12 +1321,23 @@ pub struct EditSetTextParams {
 #[ts(export)]
 pub struct EditSetTextResult {
     pub version: u32,
-    /// 用的是哪一级：1 原字体，2 补字形，3 换字体
+    /// 用到的最高一级：1 原字体，2 补字形，3 换字体
     pub tier: u8,
-    /// 换了字体：界面提示“字体已替换”（方案 5.2）
+    /// 有字换了字体：界面提示“字体已替换”（方案 5.2）
     pub font_replaced: bool,
-    /// 新文字用的字体
+    /// 主要用的字体：新字用的，没有新字时是第一段用的
     pub font: String,
+    /// 改完以后这一行（`scope` 是 `object` 时是这个对象）里的全部对象，按阅读顺序：没动的、平移的、重新生成的、
+    /// 新加的。界面改完选中它们。
+    pub ids: Vec<u64>,
+    /// 换了字体的字（不含空白），不重复，按出现的先后；没有字换字体时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub substituted: Option<String>,
+    /// 第一个换了字体的字用的字体（给用户看的名字，像“宋体”）；没有字换字体时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub substitute_font: Option<String>,
 }
 
 /// 选定的一款字体：族名加粗细、斜体。族名是 [`SystemFont::family`] 或它的别名，不分大小写。

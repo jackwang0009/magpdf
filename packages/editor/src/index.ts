@@ -26,8 +26,11 @@ export type {
   DocumentEditor,
   PageFontList,
   PageTransform,
+  SetTextOptions,
   StyleInfo,
   TextInfo,
+  TextLineInfo,
+  TextScope,
 } from './document/documentEditor';
 export { arrangeZOrder } from './document/zOrder';
 export type { ZOrderOp, ZOrderTarget } from './document/zOrder';

@@ -5,6 +5,7 @@ import type {
   DocChanged,
   DocInfo,
   EditResult,
+  EditSetTextResult,
   EditTransformParams,
   PageInsertParams,
   PrintCheck,
@@ -818,8 +819,39 @@ describe('EngineSession：改原有文字（方案 5.2）', () => {
     expect((await editor.readText('p0-2'))?.content).toBe('BL NO. 0042');
   });
 
-  it('换了字体：状态栏说换成了什么字体', async () => {
+  it('换了字体：状态栏说是哪几个字、换成了什么字体（《交互设计》3.2）', async () => {
     const { editor, store } = await attached();
+    editor.setText('p0-2', '提单号 0042');
+    await flush();
+    expect(store.getState().statusMessage?.text).toBe(
+      format(t.properties.fontSubstituted, { chars: '提单号', font: '黑体' }),
+    );
+    // 只缺一个字：“这个字”
+    editor.setText('p0-2', 'BL NO. 柒');
+    await flush();
+    expect(store.getState().statusMessage?.text).toBe(
+      format(t.properties.fontSubstitutedOne, { chars: '柒', font: '黑体' }),
+    );
+  });
+
+  it('缺的字太多时只写前 10 个，后面加“等”', async () => {
+    const { editor, store } = await attached();
+    editor.setText('p0-2', '壹贰叁肆伍陆柒捌玖拾佰仟');
+    await flush();
+    expect(store.getState().statusMessage?.text).toBe(
+      format(t.properties.fontSubstituted, { chars: '壹贰叁肆伍陆柒捌玖拾等', font: '黑体' }),
+    );
+  });
+
+  it('引擎没说是哪几个字（老的应答）：写换成了什么字体', async () => {
+    const { engine, editor, store } = await attached();
+    const handle = engine.transport.handle;
+    engine.transport.handle = (method, params) => {
+      const result = handle(method, params);
+      if (method !== METHOD.EDIT_SET_TEXT) return result;
+      const { substituted: _chars, substituteFont: _font, ...old } = result as EditSetTextResult;
+      return old;
+    };
     editor.setText('p0-2', '提单号 0042');
     await flush();
     expect(store.getState().statusMessage?.text).toBe(
@@ -850,6 +882,134 @@ describe('EngineSession：改原有文字（方案 5.2）', () => {
     editor.setText('p0-2', 'Y');
     await flush();
     expect(engine.transport.sent(METHOD.EDIT_SET_TEXT)).toHaveLength(1);
+  });
+});
+
+describe('EngineSession：按整行改字（text.line）', () => {
+  /** 第 1 页的文字 `BL NO. 0042`（编号 2）右边再加一段中文（编号 14），两个对象连成一行。 */
+  async function withLine() {
+    const context = setup();
+    const pages = fourPages();
+    pages[0]!.objects.push({
+      id: 14,
+      kind: 'text',
+      bbox: [126, 400, 160, 420],
+      text: { content: '提单号', font: 'SimHei', size: 10 },
+    });
+    context.open.push(context.engine.open('提单.pdf', pages));
+    await context.session.attach();
+    await flush();
+    const editor = context.session.documentEditor('engine-1')!;
+    return { ...context, editor };
+  }
+
+  it('读一行：编号换成界面的编号，包围盒换算成页面坐标，区间照引擎给的', async () => {
+    const { engine, editor } = await withLine();
+    const line = await editor.readTextLine!('p0-2');
+    expect(engine.transport.sent(METHOD.TEXT_LINE)).toEqual([{ docId: 1, id: 2 }]);
+    expect(line).toEqual({
+      ids: ['p0-2', 'p0-14'],
+      text: 'BL NO. 0042 提单号',
+      // 用户空间 [20,400,160,420]，页高 440：页面坐标里 y 翻过来
+      bounds: { x: 20, y: 20, width: 140, height: 20 },
+      segments: [
+        { id: 'p0-2', start: 0, end: 11 },
+        { id: 'p0-14', start: 12, end: 15 },
+      ],
+    });
+    // 点中文也读到同一行
+    await expect(editor.readTextLine!('p0-14')).resolves.toMatchObject({ ids: ['p0-2', 'p0-14'] });
+  });
+
+  it('点的对象自己不能改：带原因，范围只有它；不是文字对象时拒绝', async () => {
+    const { engine, editor } = await withLine();
+    engine.page(1, 20).objects[1]!.text = {
+      content: 'BL NO. 0042',
+      font: 'T3Font',
+      size: 10,
+      reason: '这段文字用的是 Type 3 字体',
+    };
+    await expect(editor.readTextLine!('p0-2')).resolves.toMatchObject({
+      ids: ['p0-2'],
+      blocked: '这段文字用的是 Type 3 字体',
+    });
+    await expect(editor.readTextLine!('p0-3')).rejects.toMatchObject({
+      code: ERROR_CODE.E_INVALID_ARGUMENT,
+    });
+  });
+
+  it('整行改字：发 scope 为 line，做完选中这一行里留下的全部对象', async () => {
+    const { engine, editor, store, snapshot } = await withLine();
+    editor.setText('p0-2', 'BL NO. 0043 提单号', { scope: 'line' });
+    await flush();
+    expect(engine.transport.sent(METHOD.EDIT_SET_TEXT)).toEqual([
+      { docId: 1, baseVersion: 0, id: 2, text: 'BL NO. 0043 提单号', scope: 'line' },
+    ]);
+    expect(snapshot()).toMatchObject({ version: 1, dirty: true });
+    expect(store.getState().documents['engine-1']!.selection).toEqual(['p0-2', 'p0-14']);
+    expect(store.getState().statusMessage).toBeNull();
+  });
+
+  it('整行改字：这一页的对象列表还在重新取时，选区等新列表回来和它一起换，不先选在旧位置上', async () => {
+    const { engine, editor, store } = await withLine();
+    const release = engine.transport.hold(METHOD.OBJ_LIST);
+    editor.setText('p0-2', 'BL NO. 0043 提单号', { scope: 'line' });
+    await flush();
+    // 命令做完了（版本号变了），新列表还没回来：选区还是原来的
+    expect(store.getState().documents['engine-1']!.snapshot.version).toBe(1);
+    expect(store.getState().documents['engine-1']!.selection).toEqual([]);
+    release();
+    await flush();
+    expect(store.getState().documents['engine-1']!.selection).toEqual(['p0-2', 'p0-14']);
+  });
+
+  it('整行改字删掉了一个对象：选中的只有留下的', async () => {
+    const { editor, store } = await withLine();
+    editor.setText('p0-2', 'BL NO. 0042', { scope: 'line' });
+    await flush();
+    expect(store.getState().documents['engine-1']!.selection).toEqual(['p0-2']);
+    const texts = store
+      .getState()
+      .documents['engine-1']!.snapshot.pages[0]!.objects.filter((o) => o.type === 'text');
+    expect(texts.map((o) => o.id)).toEqual(['p0-2']);
+  });
+
+  it('整行改字换了字体：状态栏说是哪几个字；撤销一步回到改之前', async () => {
+    const { editor, store } = await withLine();
+    editor.setText('p0-2', 'BL NO. 0042 提单号柒', { scope: 'line' });
+    await flush();
+    // 引擎只报换了字体的字（新打的“柒”），原来就有的“提单号”不算
+    expect(store.getState().statusMessage?.text).toBe(
+      format(t.properties.fontSubstitutedOne, { chars: '柒', font: '黑体' }),
+    );
+    editor.undo();
+    await flush();
+    expect((await editor.readTextLine!('p0-2'))?.text).toBe('BL NO. 0042 提单号');
+  });
+
+  it('属性面板的老办法（不给 scope）：只发 id、text，不选别的对象', async () => {
+    const { engine, editor, store } = await withLine();
+    store.getState().setSelection('engine-1', ['p0-2']);
+    editor.setText('p0-2', 'BL NO. 0043');
+    await flush();
+    expect(engine.transport.sent(METHOD.EDIT_SET_TEXT)).toEqual([
+      { docId: 1, baseVersion: 0, id: 2, text: 'BL NO. 0043' },
+    ]);
+    expect(store.getState().documents['engine-1']!.selection).toEqual(['p0-2']);
+  });
+
+  it('只能叠加内容的页上整行改字也不发', async () => {
+    const { engine, editor } = await withLine();
+    engine.transport.emit(EVENT.FIDELITY_RESULT, {
+      docId: 1,
+      pageId: 20,
+      status: 'overlayOnly',
+      reason: FAKE_OVERLAY_REASON,
+    });
+    await flush();
+    editor.setText('p0-2', 'X', { scope: 'line' });
+    await flush();
+    expect(engine.transport.sent(METHOD.EDIT_SET_TEXT)).toEqual([]);
   });
 });
 

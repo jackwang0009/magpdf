@@ -2,7 +2,13 @@
 // 文字工具：点一下新建文字、多行原位编辑“文本”组件、切工具时交掉写着的字。
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { COMPONENT_DEFAULTS, mockComponentObject } from '../document/components';
-import type { DocumentEditor, EditFeedback, TextInfo } from '../document/documentEditor';
+import type {
+  DocumentEditor,
+  EditFeedback,
+  SetTextOptions,
+  TextInfo,
+  TextLineInfo,
+} from '../document/documentEditor';
 import type { PageObject } from '../document/types';
 import type { Point } from '../geometry';
 import { t } from '../i18n';
@@ -34,13 +40,21 @@ function stubRenderer(): GlTileRenderer {
   } as unknown as GlTileRenderer;
 }
 
-/** 记下修改入口收到的命令；`texts` 是各个文字对象读出来的详情。 */
-function recordingEditor(texts: Readonly<Record<string, TextInfo>> = {}) {
+/**
+ * 记下修改入口收到的命令；`texts` 是各个文字对象读出来的详情。给了 `lines` 才有 `readTextLine`（没给的和老引擎一样没有
+ * 这个方法）：值是 `'reject'` 的读一行时出错。
+ */
+function recordingEditor(
+  texts: Readonly<Record<string, TextInfo>> = {},
+  lines?: Readonly<Record<string, TextLineInfo | 'reject' | Promise<TextLineInfo>>>,
+) {
   const places: { page: number; kind: string; at: Point; values: unknown }[] = [];
   /** 每次置入收到的“失败了说一声”的回调（和 `places` 一一对应） */
   const placeFeedback: (EditFeedback | undefined)[] = [];
   const updates: { id: string; values: unknown }[] = [];
   const setTexts: [string, string][] = [];
+  /** 每次改字收到的第三个参数（和 `setTexts` 一一对应），没给的是 undefined */
+  const setTextOptions: (SetTextOptions | undefined)[] = [];
   const editor: DocumentEditor = {
     transformObjects: () => undefined,
     deleteObjects: () => undefined,
@@ -50,7 +64,19 @@ function recordingEditor(texts: Readonly<Record<string, TextInfo>> = {}) {
     },
     updateComponent: (id, values) => updates.push({ id, values }),
     readText: (id) => Promise.resolve(texts[id] ?? null),
-    setText: (id, text) => setTexts.push([id, text]),
+    ...(lines
+      ? {
+          readTextLine: (id: string) => {
+            const line = lines[id];
+            if (line === 'reject') return Promise.reject(new Error('引擎不认 text.line'));
+            return line ? Promise.resolve(line) : Promise.resolve(null);
+          },
+        }
+      : {}),
+    setText: (id, text, options) => {
+      setTexts.push([id, text]);
+      setTextOptions.push(options);
+    },
     readStyle: () => Promise.resolve({ fill: null, stroke: null }),
     setFill: () => undefined,
     reorder: () => undefined,
@@ -58,7 +84,7 @@ function recordingEditor(texts: Readonly<Record<string, TextInfo>> = {}) {
     redo: () => undefined,
     jumpHistory: () => undefined,
   };
-  return { editor, places, placeFeedback, updates, setTexts };
+  return { editor, places, placeFeedback, updates, setTexts, setTextOptions };
 }
 
 /** 页面坐标里的位置：一个“文本”组件（多行，居中，行距 1.5 倍，20 pt）、一个条码、一行普通文字。 */
@@ -87,6 +113,7 @@ function mountText(
     mock?: boolean;
     tool?: ToolId;
     texts?: Record<string, TextInfo>;
+    lines?: Record<string, TextLineInfo | 'reject' | Promise<TextLineInfo>>;
   } = {},
 ) {
   vi.stubGlobal('requestAnimationFrame', () => 1);
@@ -109,7 +136,7 @@ function mountText(
   const container = document.createElement('div');
   container.getBoundingClientRect = () => new DOMRect(0, 0, 800, 600);
   document.body.append(container);
-  const recorder = recordingEditor(options.texts);
+  const recorder = recordingEditor(options.texts, options.lines);
   const controller = new CanvasController({
     store,
     documentId: 'doc',
@@ -861,6 +888,198 @@ describe('文字工具：普通文字的单行编辑', () => {
       expect(setTexts).toEqual([['t1', '改了']]);
       expect(input()).toBeNull();
       expect(field()).toBeNull();
+    } finally {
+      controller.dispose();
+    }
+  });
+});
+
+describe('文字工具：点已有的文字，整行改', () => {
+  /** 一行两个对象：`BL NO. 0042`（t1）和右边的 `提单号`（t2）；引擎把它们认成一行。 */
+  const second = (): PageObject => ({
+    id: 't2',
+    type: 'text',
+    name: '文字',
+    bbox: { x: 226, y: 300, width: 40, height: 14 },
+    appearance: { kind: 'text', text: '提单号', fontSize: 12, color: '#000000' },
+  });
+  const info: TextInfo = { content: 'BL NO. 0042', font: 'Helvetica', size: 12, editable: true };
+  const line: TextLineInfo = {
+    ids: ['t1', 't2'],
+    text: 'BL NO. 0042 提单号',
+    bounds: { x: 100, y: 300, width: 166, height: 14 },
+    segments: [
+      { id: 't1', start: 0, end: 11 },
+      { id: 't2', start: 12, end: 15 },
+    ],
+  };
+  const options = (lines: Record<string, TextLineInfo | 'reject' | Promise<TextLineInfo>>) => ({
+    objects: [plainText(), second()],
+    texts: { t1: info },
+    lines,
+  });
+
+  it('编辑框盖住整行、里面是整行的字，光标在点到的字旁边（不全选）；提交按整行改', async () => {
+    const { controller, tap, input, setTexts, setTextOptions, client } = mountText(
+      options({ t1: line }),
+    );
+    try {
+      // 点在 t1 右端附近：100 + 120 × 0.96 ≈ 215
+      tap(215, 305);
+      await vi.waitFor(() => expect(input()).not.toBeNull());
+      const box = input()!;
+      expect(box.value).toBe('BL NO. 0042 提单号');
+      expect(box.selectionStart).toBe(11);
+      expect(box.selectionEnd).toBe(11);
+      // 盖住整行：左边缘在整行的左边，宽度够整行
+      const scale = cssPxPerPt(controller.view.zoom);
+      expect(parseFloat(box.style.left) + 4).toBeCloseTo(client(100, 305).clientX, 2);
+      expect(parseFloat(box.style.width)).toBeCloseTo(166 * scale + 8, 2);
+      expect(document.activeElement).toBe(box);
+
+      write(box, 'BL NO. 0042 提单号码');
+      press(box, 'Enter');
+      expect(input()).toBeNull();
+      expect(setTexts).toEqual([['t1', 'BL NO. 0042 提单号码']]);
+      expect(setTextOptions).toEqual([{ scope: 'line' }]);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it('点在第二个对象上：光标在它的字里（按横向位置估），点的是 t2 就从 t2 起算', async () => {
+    const { controller, tap, input } = mountText({
+      ...options({ t2: line }),
+      texts: { t2: { ...info, content: '提单号' } },
+    });
+    try {
+      // t2 横跨 226–266，点在正中：第 12 个字之后再过 1.5 个字，四舍五入到 2 → 14
+      tap(246, 305);
+      await vi.waitFor(() => expect(input()).not.toBeNull());
+      expect(input()!.selectionStart).toBe(14);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it('光标的位置按字符（码点）数换成输入框里的下标：前面有代理对时也对', async () => {
+    const wide: TextLineInfo = {
+      ...line,
+      text: '𠀀 BL NO. 0042 提单号',
+      segments: [
+        { id: 't1', start: 2, end: 13 },
+        { id: 't2', start: 14, end: 17 },
+      ],
+    };
+    const { controller, tap, input } = mountText(options({ t1: wide }));
+    try {
+      tap(215, 305);
+      await vi.waitFor(() => expect(input()).not.toBeNull());
+      // 码点 13 在输入框里是第 14 个 UTF-16 单元（“𠀀”占两个）
+      expect(input()!.selectionStart).toBe(14);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it('行里有锁定的对象：只改点到的这一个，和以前一样发（没有 scope）', async () => {
+    const { controller, store, tap, input, setTexts, setTextOptions } = mountText(
+      options({ t1: line }),
+    );
+    try {
+      store.getState().setLocked('doc', ['t2'], true);
+      tap(110, 305);
+      await vi.waitFor(() => expect(input()).not.toBeNull());
+      expect(input()!.value).toBe('BL NO. 0042');
+      // 只改一个对象时和老办法一样：全选
+      expect(input()!.selectionStart).toBe(0);
+      expect(input()!.selectionEnd).toBe(11);
+      write(input()!, 'BL NO. 0043');
+      press(input()!, 'Enter');
+      expect(setTexts).toEqual([['t1', 'BL NO. 0043']]);
+      expect(setTextOptions).toEqual([undefined]);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it('行里有隐藏的对象：同样退回只改点到的这一个', async () => {
+    const { controller, store, tap, input, setTextOptions } = mountText(options({ t1: line }));
+    try {
+      store.getState().setHidden('doc', ['t2'], true);
+      tap(110, 305);
+      await vi.waitFor(() => expect(input()).not.toBeNull());
+      expect(input()!.value).toBe('BL NO. 0042');
+      write(input()!, 'BL NO. 0043');
+      press(input()!, 'Enter');
+      expect(setTextOptions).toEqual([undefined]);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it('引擎认不了这个方法（读一行出错）：退回只改点到的这一个，不提示', async () => {
+    const { controller, store, tap, input, setTexts, setTextOptions } = mountText(
+      options({ t1: 'reject' }),
+    );
+    try {
+      tap(110, 305);
+      await vi.waitFor(() => expect(input()).not.toBeNull());
+      expect(input()!.value).toBe('BL NO. 0042');
+      write(input()!, 'BL NO. 0043');
+      press(input()!, 'Enter');
+      expect(setTexts).toEqual([['t1', 'BL NO. 0043']]);
+      expect(setTextOptions).toEqual([undefined]);
+      expect(store.getState().statusMessage).toBeNull();
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it('点到的对象自己不能改：不开编辑框，状态栏写原因', async () => {
+    const reason = '这段文字没有字符映射，不能直接修改，可以整体移动和缩放';
+    const { controller, store, tap, input } = mountText({
+      objects: [plainText(), second()],
+      texts: { t1: { ...info, editable: false, reason } },
+      lines: { t1: { ...line, ids: ['t1'], blocked: reason } },
+    });
+    try {
+      tap(110, 305);
+      await vi.waitFor(() => expect(store.getState().statusMessage?.text).toBe(reason));
+      expect(input()).toBeNull();
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it('等引擎回话的时候点到别处：这次编辑取消，迟到的一行不再开框', async () => {
+    let arrive!: (value: TextLineInfo) => void;
+    const pending = new Promise<TextLineInfo>((resolve) => {
+      arrive = resolve;
+    });
+    const { controller, tap, input, setTexts } = mountText(options({ t1: pending }));
+    try {
+      tap(110, 305);
+      expect(input()).toBeNull();
+      clickOutside();
+      arrive(line);
+      await pending;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(input()).toBeNull();
+      expect(setTexts).toEqual([]);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it('没改的字：不发命令', async () => {
+    const { controller, tap, input, setTexts } = mountText(options({ t1: line }));
+    try {
+      tap(110, 305);
+      await vi.waitFor(() => expect(input()).not.toBeNull());
+      press(input()!, 'Enter');
+      expect(input()).toBeNull();
+      expect(setTexts).toEqual([]);
     } finally {
       controller.dispose();
     }

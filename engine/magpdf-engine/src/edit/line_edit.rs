@@ -1,0 +1,283 @@
+//! 按整行改原有文字（方案 5.1、5.2）：`text.line` 读点到的文字所在的一行，`edit.setText` 带 `scope: "line"` 按整行改。
+//!
+//! 算法在 [`magpdf_text::line`]（新旧两串比对、哪些对象不动、哪些平移、哪些重新生成），PDFium 的那一半在
+//! [`magpdf_text::line_edit`]（每个字用什么字体写、生成新的文字对象）。这里只管撤销记录、对象编号和层级：
+//! 一次改字是一步“改字”，里面是几种原子，撤销之后文件里的对象、层级、编号都回到原样。
+//!
+//! 原子的先后：换掉原对象（重新生成的第一段，编号不变）→ 平移后面没碰到的对象 → 插入新对象（层级紧跟在它跟着的
+//! 那个对象上面）→ 删掉一个字都不剩的对象。撤销反着来。
+
+use std::collections::BTreeMap;
+
+use magpdf_text::line::{Fate, Placed, Target};
+use magpdf_text::line_edit::{LineView, Rewritten, read_view, rewrite_line};
+use magpdf_text::subset::strip_subset_prefix;
+use pdfium_sys::{DetachedObject, Page, PageObject, Rect};
+
+use super::{
+    Atom, ChangeLog, ComponentSpec, EditError, KEPT_PAGES, ObjectId, Result, Session, TextOutcome,
+    text_problem, union,
+};
+use crate::ocr_layer::is_ocr_layer;
+
+/// 改字的范围（《接口协议》`edit.setText` 的 `scope`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextScope {
+    /// 只改点到的这一个对象，老行为的范围（字体还是会参考这一行里别的对象的）。
+    #[default]
+    Object,
+    /// 改整行：点到的对象所在的那一行里能一起改的对象。
+    Line,
+}
+
+/// 一行里的一个文字对象在整行文字里占的区间。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineSegment {
+    pub id: ObjectId,
+    /// 在 [`LineText::text`] 里的起止位置，按字符（Unicode 码点）数；两个对象之间补出来的空格不属于任何一段。
+    pub start: usize,
+    pub end: usize,
+    /// 这个对象的字体名（去掉子集前缀）
+    pub font: String,
+}
+
+/// 点到的文字对象所在的一行（《接口协议》`text.line`）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct LineText {
+    /// 这一行里一起改的对象，按阅读顺序
+    pub ids: Vec<ObjectId>,
+    /// 整行的字：两个对象之间看上去有空格、文件里没有空格字符的地方补一个空格
+    pub text: String,
+    /// 整行的包围盒（PDF 用户空间），口径同 `obj.list` 里的 `bbox`
+    pub bounds: Option<Rect>,
+    pub segments: Vec<LineSegment>,
+    /// 点的那个对象本身不能改时的原因
+    pub blocked: Option<String>,
+}
+
+/// 不能跟着一起改的对象（引擎知道的）：文本组件、OCR 文字层。`z` 是页内层级。
+fn unusable_in<'a>(page: &'a Page<'_>) -> impl Fn(usize) -> Option<String> + 'a {
+    move |z| {
+        let Some(object) = page.object(z) else {
+            return Some("读不到这个对象".to_owned());
+        };
+        if ComponentSpec::read(&object).is_some() {
+            return Some("这是文本组件，改它的参数".to_owned());
+        }
+        if is_ocr_layer(&object) {
+            return Some("这是 OCR 文字层，改不了".to_owned());
+        }
+        None
+    }
+}
+
+fn font_name(object: &PageObject<'_>) -> String {
+    object
+        .font()
+        .map(|font| strip_subset_prefix(&font.base_name()).to_owned())
+        .unwrap_or_default()
+}
+
+impl Session<'_> {
+    /// 点到的文字对象所在的一行（《接口协议》`text.line`），只读。文本组件不算。
+    pub fn text_line(&mut self, id: ObjectId) -> Result<LineText> {
+        self.doc.release_pages(KEPT_PAGES);
+        let (page, z) = self.locate(id)?;
+        let (view, fonts, bounds) = {
+            let page_obj = self.doc.keep_page(page)?;
+            let object = page_obj.object(z).ok_or(EditError::NoObject(id))?;
+            if !object.is_text() || ComponentSpec::read(&object).is_some() {
+                return Err(EditError::NotText(id));
+            }
+            let view = read_view(&page_obj, z, false, &unusable_in(&page_obj))
+                .map_err(|error| EditError::Text(text_problem(&error)))?;
+            let mut fonts = Vec::with_capacity(view.members.len());
+            let mut bounds: Option<Rect> = None;
+            for &member in &view.members {
+                let object = page_obj.object(member).ok_or(EditError::NoObject(id))?;
+                fonts.push(font_name(&object));
+                if let Some(b) = object.bounds() {
+                    bounds = Some(bounds.map_or(b, |a| union(a, b)));
+                }
+            }
+            (view, fonts, bounds)
+        };
+        let members = self.member_ids(page, &view, id)?;
+        let segments = view
+            .read
+            .objects
+            .iter()
+            .zip(&members)
+            .zip(fonts)
+            .map(|((object, id), font)| LineSegment {
+                id: *id,
+                start: object.chars.start,
+                end: object.chars.end,
+                font,
+            })
+            .collect();
+        Ok(LineText {
+            ids: members,
+            text: view.read.text(),
+            bounds,
+            segments,
+            blocked: view.read.blocked.clone(),
+        })
+    }
+
+    /// 一行里各对象的编号（和 `view.read.objects` 一一对应）。
+    fn member_ids(&self, page: usize, view: &LineView, id: ObjectId) -> Result<Vec<ObjectId>> {
+        let on_page = self.ids.get(&page).ok_or(EditError::NoObject(id))?;
+        view.members
+            .iter()
+            .map(|&z| on_page.get(z).copied().ok_or(EditError::NoObject(id)))
+            .collect()
+    }
+
+    /// 把文字对象的文字换成 `text`（方案 5.2 三级回退，细到每个字）：`scope` 是 [`TextScope::Line`] 时按整行改，
+    /// 没碰到的对象一个都不动（前面的）或者只沿基线平移（后面的），碰到的对象重新生成，缺字的那几个字换字体。
+    /// 一步“改字”：撤销之后文件里的对象、层级、编号都回到原样。原有的对象要过保真校验（同移动、删除）。
+    pub fn set_text_scoped(
+        &mut self,
+        id: ObjectId,
+        text: &str,
+        scope: TextScope,
+    ) -> Result<(super::Change, TextOutcome)> {
+        if text.is_empty() {
+            return Err(EditError::Text("文字不能是空的".to_owned()));
+        }
+        if text.chars().any(char::is_control) {
+            return Err(EditError::Text(
+                "原型只改一行字，不能有换行这类控制字符".to_owned(),
+            ));
+        }
+        self.doc.release_pages(KEPT_PAGES);
+        let (page, z) = self.locate(id)?;
+        // 先过保真校验再读：重新生成内容流会让对象变样的页，原有的文字一概不改
+        if !self.created.contains(&id)
+            && let Some(reason) = self.check_fidelity(page)?
+        {
+            return Err(EditError::PageNotEditable { page, reason });
+        }
+        let view = {
+            let page_obj = self.doc.keep_page(page)?;
+            let object = page_obj.object(z).ok_or(EditError::NoObject(id))?;
+            if !object.is_text() || ComponentSpec::read(&object).is_some() {
+                return Err(EditError::NotText(id));
+            }
+            read_view(
+                &page_obj,
+                z,
+                scope == TextScope::Object,
+                &unusable_in(&page_obj),
+            )
+            .map_err(|error| EditError::Text(text_problem(&error)))?
+        };
+        if let Some(reason) = &view.read.blocked {
+            return Err(EditError::Text(reason.clone()));
+        }
+        let members = self.member_ids(page, &view, id)?;
+        // 点的是本次会话新加的对象，可是同一行里还有原有的对象一起改：它们要过校验
+        if members.iter().any(|member| !self.created.contains(member))
+            && let Some(reason) = self.check_fidelity(page)?
+        {
+            return Err(EditError::PageNotEditable { page, reason });
+        }
+        let rewritten = {
+            let page_obj = self.doc.keep_page(page)?;
+            rewrite_line(&self.doc, &page_obj, &view, text)
+                .map_err(|error| EditError::Text(text_problem(&error)))?
+        };
+        let Rewritten {
+            plan,
+            objects,
+            shifts,
+            tier,
+            font_replaced,
+            font,
+            substitute_font,
+        } = rewritten;
+
+        // 编号：重新生成的第一段留原编号，别的段是新对象
+        let mut atoms: Vec<Atom> = Vec::new();
+        let mut segment_ids: Vec<ObjectId> = Vec::with_capacity(objects.len());
+        let mut inserts: Vec<(ObjectId, ObjectId, DetachedObject)> = Vec::new();
+        for (segment, object) in plan.segments.iter().zip(objects) {
+            let detached = DetachedObject::adopt(object);
+            match segment.target {
+                Target::Replace(member) => {
+                    segment_ids.push(members[member]);
+                    atoms.push(Atom::Replace {
+                        id: members[member],
+                        spare: Some(detached),
+                    });
+                }
+                Target::Above(member) => {
+                    self.next_id += 1;
+                    let new_id = ObjectId(self.next_id);
+                    segment_ids.push(new_id);
+                    inserts.push((new_id, members[member], detached));
+                }
+            }
+        }
+        for shifted in &shifts {
+            atoms.push(Atom::SetMatrix {
+                id: members[shifted.member],
+                before: shifted.before,
+                after: shifted.after,
+            });
+        }
+        // 新对象的层级：一个一个插，模拟一遍编号表，每个都落在它跟着的对象上面（同一个对象上面的几个按从左到右叠）
+        let mut simulated = self.ids.get(&page).cloned().unwrap_or_default();
+        let mut stacked: BTreeMap<ObjectId, usize> = BTreeMap::new();
+        let mut new_ids: Vec<ObjectId> = Vec::new();
+        for (new_id, anchor, detached) in inserts {
+            let at = simulated
+                .iter()
+                .position(|known| *known == anchor)
+                .ok_or(EditError::NoObject(anchor))?;
+            let above = stacked.entry(anchor).or_insert(0);
+            let slot = at + 1 + *above;
+            *above += 1;
+            simulated.insert(slot, new_id);
+            new_ids.push(new_id);
+            atoms.push(Atom::Insert {
+                id: new_id,
+                slot: (page, slot),
+                object: Some(detached),
+            });
+        }
+        for (member, fate) in plan.fates.iter().enumerate() {
+            if *fate == Fate::Delete {
+                atoms.push(Atom::Delete {
+                    id: members[member],
+                    slot: None,
+                    object: None,
+                });
+            }
+        }
+
+        let mut log = ChangeLog::default();
+        self.apply_all(&mut atoms, &mut log)?;
+        self.created.extend(new_ids);
+        self.record("改字".to_owned(), atoms);
+
+        let ids = plan
+            .order
+            .iter()
+            .filter_map(|placed| match placed {
+                Placed::Object(member) => members.get(*member).copied(),
+                Placed::Segment(segment) => segment_ids.get(*segment).copied(),
+            })
+            .collect();
+        let outcome = TextOutcome {
+            tier: tier.as_u8(),
+            font_replaced,
+            font,
+            ids,
+            substituted: plan.substituted.clone(),
+            substitute_font,
+        };
+        Ok((log.finish(self.version), outcome))
+    }
+}
