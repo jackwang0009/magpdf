@@ -438,6 +438,8 @@ try {
 
   let word = 'w2525';
   let bigVersion = 0;
+  /** 每次整行改字：画面重画完之后又过了多久，选区才换成这一行的全部对象（毫秒） */
+  const selectionLateMs = [];
   /** 双击这个词，在编辑框里改整行里的这一个词，回车；返回从回车到画面重画完的记录。 */
   const editLine = async () => {
     const next = word === 'w2525' ? 'w9999' : 'w2525';
@@ -452,7 +454,18 @@ try {
     await bigInline.press('Enter');
     await editSettled(big, ++bigVersion, `五千个对象的页上第 ${bigVersion} 次整行改字`);
     word = next;
-    return recorded(before);
+    const sample = await recorded(before);
+    // 整行改字之后选中这一行的全部对象。对象多的页上要等对象列表重新取回来才换选区：它可能比画面重画完还晚到
+    // （图层面板不再白白重画五千行之后，重画完得早了），不等它的话，后面按“只选这一个对象”的操作会被它盖掉
+    const waited = Date.now();
+    await waitFor(
+      '整行改字之后选中了这一行的全部对象',
+      async () => (await documentState(big)).selection.length === CROWDED_WORDS,
+      10_000,
+      10,
+    );
+    selectionLateMs.push(Date.now() - waited);
+    return sample;
   };
   /** 对照：用属性面板只改这一个对象（`scope: "object"`，改字的老办法）。 */
   const editObject = async () => {
@@ -521,13 +534,21 @@ try {
     withLayersPanel: { line: summary(lineSteady), object: summary(objectSteady) },
     // 图层面板收起
     withoutLayersPanel: { line: summary(lineNoPanel), object: summary(objectNoPanel) },
+    // 画面重画完之后，选区换成这一行的全部对象又等了多久（对象列表重新取回来才换）
+    selectionLateMs: summarize(selectionLateMs),
   };
-  // 方案第 7 节的线是修改到重绘 < 150 ms；这里只卡几条宽松的线，真实的数字在上面。图层面板五千行没有分段渲染，
-  // 开着它每次改动都要多花几十毫秒，这和改字用哪种办法无关
+  // 方案第 7 节的线是修改到重绘 < 150 ms：默认版面（图层面板开着）、收起时整行改字的中位数都要在线内。
+  // 另外几条宽松的线卡 doc.changed 的到达，和整行改字不比只改一个对象慢多少；真实的数字在上面。
+  // 图层面板的每一行单独记忆、屏外的行不排版（LayersPanel.tsx、shell.css）之后，五千行的图层面板每次改动只多花几毫秒；
+  // 在这之前它每次改动要多花几十毫秒，开着时中位数 155~162 ms
   for (const [label, { line, object }] of Object.entries({
     图层面板开着: perf.withLayersPanel,
     图层面板收起: perf.withoutLayersPanel,
   })) {
+    assert.ok(
+      line.repaintedMs.median < 150,
+      `${label}：五千个对象的页上整行改字到重画完的中位数要在 150 ms 以内：${JSON.stringify(perf)}`,
+    );
     assert.ok(
       line.changedMs.median < 100,
       `${label}：五千个对象的页上整行改字到收到 doc.changed 的中位数要在 100 ms 以内：${JSON.stringify(perf)}`,

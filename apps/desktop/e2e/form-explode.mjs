@@ -3644,7 +3644,10 @@ async function sessionH() {
       // 状态栏一出现“已拆开”（引擎答完、界面还没来得及更新对象表的那一刻），在同一个事件里马上再点一次按钮
       await page.evaluate(() => {
         window.__fxSecond = { 点了: false, 按钮还在: false };
+        // 上一步拆开的提示可能还留在状态栏上：那一条不算，不然 store 一有别的变化就提前点了
+        const stale = window.__magpdf.store.getState().statusMessage;
         const unsubscribe = window.__magpdf.store.subscribe((state) => {
+          if (state.statusMessage === stale) return;
           if (!state.statusMessage?.text?.startsWith('已拆开内容组') || window.__fxSecond.点了)
             return;
           window.__fxSecond.点了 = true;
