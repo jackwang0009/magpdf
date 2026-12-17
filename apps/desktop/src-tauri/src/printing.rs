@@ -337,6 +337,8 @@ async fn choose_output(
     if docs.iter().any(|doc| doc.path.to_lowercase() == wanted) {
         return Err(invalid("这份文件正开着，请换一个文件名"));
     }
+    // 登记成私密串：以后日志里出现这个路径、文件名都会被换掉（方案 13.4）
+    magpdf_diag::scrub::note_private_path(&path);
     Ok(Some(path))
 }
 

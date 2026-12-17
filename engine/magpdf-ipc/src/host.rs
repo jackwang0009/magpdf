@@ -50,6 +50,8 @@ pub struct EngineLaunch {
     pub heartbeat_timeout: Duration,
     /// 追加到引擎命令行末尾的参数。测试用它打开引擎的测试开关。
     pub extra_args: Vec<String>,
+    /// 日志和崩溃转储的目录（方案 13.4）。给了就用环境变量 `MAGPDF_LOG_DIR` 告诉引擎，引擎崩溃时把转储写在这里。
+    pub log_dir: Option<PathBuf>,
 }
 
 impl EngineLaunch {
@@ -68,6 +70,7 @@ impl EngineLaunch {
             heartbeat_interval: Duration::from_secs(2),
             heartbeat_timeout: Duration::from_secs(5),
             extra_args: Vec::new(),
+            log_dir: None,
         }
     }
 }
@@ -117,7 +120,16 @@ struct Live {
     pid: u32,
 }
 
+/// 引擎在 `session.hello` 里报的版本（“关于”和诊断包用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineInfo {
+    pub engine_version: String,
+    pub pdfium_revision: String,
+}
+
 struct Shared {
+    /// 最近一次启动成功的引擎报的版本；引擎正在重启时还是上一个的。
+    info: Mutex<Option<EngineInfo>>,
     live: Mutex<Option<Live>>,
     next_id: AtomicU64,
     shutting_down: AtomicBool,
@@ -232,6 +244,72 @@ impl Drop for Running {
     }
 }
 
+/// 引擎为什么不能用了。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gone {
+    /// 管道断了或者心跳出错：引擎多半已经退出，或者正在崩溃（写崩溃转储）。
+    Exited,
+    /// 心跳超时：进程还在，但是不应答了。
+    Hung,
+    /// 主进程要关了。
+    Shutdown,
+}
+
+/// 崩溃的引擎写转储最多要等的时间（崩溃转储那一头最多等 2 秒，再留点余量）。
+const EXIT_GRACE: Duration = Duration::from_secs(4);
+
+impl Running {
+    /// 这个引擎不用了：交给另一个线程收尾，不耽误换新引擎。
+    ///
+    /// 管道自己断了的（`Gone::Exited`）先等它自己退出：引擎崩溃时正在写崩溃转储，这时候结束它会留下半截的
+    /// 转储；等不到才结束。挂死的和要关的直接结束。收尾时把退出码记进日志。
+    fn retire(self, gone: Gone) {
+        let grace = if gone == Gone::Exited {
+            EXIT_GRACE
+        } else {
+            Duration::ZERO
+        };
+        let spawned = std::thread::Builder::new()
+            .name("magpdf-engine-reaper".to_owned())
+            .spawn(move || reap(self, grace));
+        // 线程起不来时，闭包连同 `Running` 一起丢掉，`Drop` 会结束进程
+        drop(spawned);
+    }
+}
+
+/// 等引擎退出（最多 `grace`），没退出就结束它，把退出码记进日志。
+fn reap(mut running: Running, grace: Duration) {
+    let started = std::time::Instant::now();
+    loop {
+        match running.child.try_wait() {
+            Ok(Some(status)) => {
+                let code = status.code();
+                if code == Some(0) {
+                    tracing::info!("引擎进程已退出，退出码 0");
+                } else {
+                    tracing::warn!(
+                        "引擎进程异常退出，退出码 {}",
+                        magpdf_diag::exit_code::describe(code)
+                    );
+                }
+                return;
+            }
+            Ok(None) if started.elapsed() < grace => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => break,
+        }
+    }
+    let _ = running.child.kill();
+    match running.child.wait() {
+        Ok(status) => tracing::info!(
+            "引擎进程已被结束，退出码 {}",
+            magpdf_diag::exit_code::describe(status.code())
+        ),
+        Err(_) => tracing::info!("引擎进程已被结束"),
+    }
+}
+
 /// 引擎的监督者。可以克隆，各处共用同一个引擎。
 #[derive(Clone)]
 pub struct Supervisor {
@@ -252,6 +330,7 @@ impl Supervisor {
         launch: EngineLaunch,
     ) -> Result<(Self, mpsc::UnboundedReceiver<HostEvent>, Vec<DocInfo>), HostError> {
         let shared = Arc::new(Shared {
+            info: Mutex::new(None),
             live: Mutex::new(None),
             next_id: AtomicU64::new(1),
             shutting_down: AtomicBool::new(false),
@@ -308,6 +387,11 @@ impl Supervisor {
         live.shm.read_tile_into(slot, generation, out)
     }
 
+    /// 引擎报的版本；引擎一次也没有启动成功时是 `None`。
+    pub fn engine_info(&self) -> Option<EngineInfo> {
+        self.shared.info.lock().ok().and_then(|info| info.clone())
+    }
+
     /// 当前引擎进程的 PID；正在重启时是 `None`。
     pub fn engine_pid(&self) -> Option<u32> {
         self.shared
@@ -345,15 +429,16 @@ async fn supervise(
     mut running: Running,
 ) {
     loop {
-        watch(&shared, &launch, &mut running).await;
+        let gone = watch(&shared, &launch, &mut running).await;
         // 先摘掉连接，新的请求立刻得到 E_ENGINE_RESTARTED；在途的由读写循环退出时结束。
         if let Ok(mut live) = shared.live.lock() {
             *live = None;
         }
-        drop(running);
+        running.retire(gone);
         if shared.shutting_down.load(Ordering::SeqCst) {
             return;
         }
+        tracing::warn!("引擎不能用了，重启引擎");
         let _ = events.send(HostEvent::Restarting);
         let mut attempt = 0u32;
         running = loop {
@@ -379,31 +464,31 @@ async fn supervise(
 }
 
 /// 等到这个引擎不能用了为止：管道断了、心跳超时，或者被要求退出。
-async fn watch(shared: &Shared, launch: &EngineLaunch, running: &mut Running) {
+async fn watch(shared: &Shared, launch: &EngineLaunch, running: &mut Running) -> Gone {
     let mut ticker = tokio::time::interval(launch.heartbeat_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticker.tick().await;
     loop {
         tokio::select! {
-            _ = &mut running.io => return,
-            () = shared.shutdown.notified() => return,
+            _ = &mut running.io => return Gone::Exited,
+            () = shared.shutdown.notified() => return Gone::Shutdown,
             _ = ticker.tick() => {
                 let ping = shared.request(method::SESSION_PING, json!({ "t": 0 }));
                 match tokio::time::timeout(launch.heartbeat_timeout, ping).await {
                     Ok(Ok(_)) => {}
                     Ok(Err(e)) => {
                         tracing::warn!("心跳失败：{e}");
-                        return;
+                        return Gone::Exited;
                     }
                     Err(_) => {
                         tracing::warn!("引擎 {:?} 没有应答心跳，按挂死处理", launch.heartbeat_timeout);
-                        return;
+                        return Gone::Hung;
                     }
                 }
             }
         }
         if shared.shutting_down.load(Ordering::SeqCst) {
-            return;
+            return Gone::Shutdown;
         }
     }
 }
@@ -431,7 +516,8 @@ async fn start_engine(
         .args(&launch.extra_args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
+        // 引擎的日志写在标准错误上：接成管道，一行一行读进日志文件，同时照样转到本进程的标准错误（方案 13.4）
+        .stderr(Stdio::piped())
         // 引擎是控制台程序。主进程是窗口程序、自己没有控制台时，不加这个标志系统会给引擎另开一个黑窗口。
         .creation_flags(CREATE_NO_WINDOW);
     if let Some(dir) = &launch.dll_dir {
@@ -440,7 +526,14 @@ async fn start_engine(
         path.push(std::env::var_os("PATH").unwrap_or_default());
         command.env("PATH", path);
     }
-    let child = command.spawn().map_err(HostError::Spawn)?;
+    if let Some(dir) = &launch.log_dir {
+        command.env(magpdf_diag::LOG_DIR_ENV, dir);
+    }
+    let mut child = command.spawn().map_err(HostError::Spawn)?;
+    if let Some(stderr) = child.stderr.take() {
+        // 读线程起不来时丢掉管道的读端：引擎写标准错误会失败，但失败被忽略，不会卡住它
+        let _ = magpdf_diag::relay::spawn_relay(stderr, magpdf_diag::logfile::Source::Engine, true);
+    }
     let job = KillOnCloseJob::assign(&child);
     let pid = child.id();
     // 从这里起，任何一步失败都要把进程收掉：交给 Running 的 Drop。
@@ -512,6 +605,18 @@ async fn start_engine(
             return Err(e);
         }
     };
+    tracing::info!(
+        "引擎已启动：进程号 {pid}，引擎 {}，PDFium {}，按恢复文件重新打开 {} 份文档",
+        hello.engine_version,
+        hello.pdfium_revision,
+        hello.restored.len()
+    );
+    if let Ok(mut info) = shared.info.lock() {
+        *info = Some(EngineInfo {
+            engine_version: hello.engine_version.clone(),
+            pdfium_revision: hello.pdfium_revision.clone(),
+        });
+    }
     Ok((running, hello.restored))
 }
 

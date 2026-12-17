@@ -1,9 +1,18 @@
+import { invoke, isTauri } from '@tauri-apps/api/core';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 
 import { App } from './App';
 import { createEngineHost } from './engineHost';
+import { installUiErrorLog } from './uiErrors';
 import './styles.css';
+
+// 界面脚本出错时往日志里记一行：只有错误类型名和位置，不记消息（方案 13.4）。要在别的初始化之前接上
+if (isTauri()) {
+  installUiErrorLog((report) => {
+    void invoke('log_ui_error', { ...report }).catch(() => undefined);
+  });
+}
 
 const container = document.getElementById('root');
 if (!container) {

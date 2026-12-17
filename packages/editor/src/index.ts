@@ -93,6 +93,7 @@ export type { DroppedFilesOutcome, EngineSessionOptions } from './engine/engineS
 export { EditorShell } from './shell/EditorShell';
 export type { EditorShellProps } from './shell/EditorShell';
 export type {
+  DiagnosticsHost,
   DroppedFileFailure,
   DroppedFilesResult,
   EditorHost,

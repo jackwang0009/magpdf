@@ -91,19 +91,28 @@ impl Jobs {
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-fn spawn_job(engine: &Path, spec: &JobSpec) -> std::io::Result<Child> {
+/// 起任务进程。`log_dir` 是日志和崩溃转储的目录（方案 13.4）：任务进程崩溃时把转储写在那里；它的标准错误
+/// 接成管道，一行一行读进日志文件（来源“任务进程”），不转到控制台。
+fn spawn_job(engine: &Path, spec: &JobSpec, log_dir: Option<&Path>) -> std::io::Result<Child> {
     let mut command = Command::new(engine);
     command
         .arg("--job")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
+    if let Some(dir) = log_dir {
+        command.env(magpdf_diag::LOG_DIR_ENV, dir);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(CREATE_NO_WINDOW);
     }
     let mut child = command.spawn()?;
+    if let Some(stderr) = child.stderr.take() {
+        // 读线程起不来时丢掉读端：任务进程写标准错误会失败，但失败被忽略，不会卡住它
+        let _ = magpdf_diag::relay::spawn_relay(stderr, magpdf_diag::logfile::Source::Job, false);
+    }
     let line = serde_json::to_string(spec).map_err(std::io::Error::other)?;
     if let Some(mut stdin) = child.stdin.take() {
         writeln!(stdin, "{line}")?;
@@ -213,7 +222,7 @@ pub(crate) fn launch(
     kind: JobKind,
 ) -> Result<u32, RpcError> {
     let shell = app.state::<Shell>();
-    let mut child = match spawn_job(engine, spec) {
+    let mut child = match spawn_job(engine, spec, shell.log_dir.as_deref()) {
         Ok(child) => child,
         Err(error) => {
             discard_source(&source, &result);
@@ -226,6 +235,7 @@ pub(crate) fn launch(
         return Err(ErrorCode::Internal.error_with("任务进程没有输出"));
     };
     let job_id = shell.jobs.next.fetch_add(1, Ordering::Relaxed) + 1;
+    tracing::info!("任务进程已启动：{}（任务 {job_id}）", kind_name(kind));
     let running = Running {
         child: Arc::new(Mutex::new(child)),
         cancelled: Arc::new(AtomicBool::new(false)),
@@ -255,6 +265,15 @@ fn discard_source(source: &Path, result: &JobResult) {
         JobResult::Pages { scratch, .. } => {
             let _ = std::fs::remove_dir(scratch);
         }
+    }
+}
+
+/// 任务的种类，日志和界面上都这么叫。
+fn kind_name(kind: JobKind) -> &'static str {
+    match kind {
+        JobKind::BatchSerial => "批量生成",
+        JobKind::SplitGrid => "拆分",
+        JobKind::Print => "打印",
     }
 }
 
@@ -295,11 +314,14 @@ async fn follow(
                 Err(_) => {}
             }
         }
-        let success = child
-            .lock()
-            .ok()
-            .and_then(|mut child| child.wait().ok())
-            .is_some_and(|status| status.success());
+        let status = child.lock().ok().and_then(|mut child| child.wait().ok());
+        // 只记退出码：任务进程报的失败原因里可能有路径、打印机名，不进日志
+        tracing::info!(
+            "任务进程已结束：{}（任务 {job_id}），退出码 {}",
+            kind_name(kind),
+            magpdf_diag::exit_code::describe(status.and_then(|status| status.code()))
+        );
+        let success = status.is_some_and(|status| status.success());
         (last, success)
     })
     .await
@@ -365,12 +387,7 @@ async fn follow(
             clean_output(print_output).await;
         }
         _ => {
-            let what = match kind {
-                JobKind::BatchSerial => "批量生成",
-                JobKind::SplitGrid => "拆分",
-                JobKind::Print => "打印",
-            };
-            failed(format!("{what}意外中止"), false);
+            failed(format!("{}意外中止", kind_name(kind)), false);
             clean_output(print_output).await;
         }
     }

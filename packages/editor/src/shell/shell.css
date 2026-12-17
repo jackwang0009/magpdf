@@ -2134,6 +2134,87 @@ button.mg-history-step:not(:disabled):hover {
 .mg-preferences-problem {
   color: var(--mg-danger);
 }
+/* 关于 MagPDF、导出诊断包（方案 13.4） */
+.mg-about-dialog {
+  width: 480px;
+}
+.mg-about-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-height: 110px;
+  padding: 14px 16px;
+}
+.mg-about-name {
+  font-size: 20px;
+  font-weight: 600;
+}
+.mg-about-copyright {
+  margin-top: 6px;
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
+}
+.mg-about-licenses-body {
+  display: flex;
+  flex-direction: column;
+  min-height: 110px;
+  padding: 10px;
+}
+.mg-about-licenses {
+  box-sizing: border-box;
+  width: 100%;
+  height: 56vh;
+  padding: 6px;
+  border: 1px solid var(--mg-line);
+  background: var(--mg-cell-background);
+  color: var(--mg-text);
+  font-family: var(--mg-mono-font-family);
+  font-size: var(--mg-font-size-small);
+  resize: none;
+}
+.mg-about-problem,
+.mg-diagnostics-problem {
+  color: var(--mg-danger);
+}
+.mg-diagnostics-dialog {
+  width: 560px;
+}
+.mg-diagnostics-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 16px;
+}
+.mg-diagnostics-body p {
+  margin: 0;
+}
+.mg-diagnostics-items {
+  width: 100%;
+  border-collapse: collapse;
+}
+.mg-diagnostics-items td {
+  padding: 3px 6px;
+  border-bottom: 1px solid var(--mg-separator);
+}
+.mg-diagnostics-detail {
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
+}
+.mg-diagnostics-size {
+  text-align: right;
+  white-space: nowrap;
+}
+.mg-diagnostics-attach {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.mg-diagnostics-body .mg-dialog-meta {
+  margin: 0;
+}
+.mg-diagnostics-warning {
+  color: var(--mg-search-highlight);
+}
 .mg-ocr-stale {
   color: var(--mg-search-highlight);
 }

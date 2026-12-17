@@ -3,6 +3,9 @@ import { listen } from '@tauri-apps/api/event';
 import { EngineSession, editorStore } from '@magpdf/editor';
 import type { AppSettings, RecoverableDocument } from '@magpdf/editor';
 import type {
+  AboutInfo,
+  DiagnosticsExportResult,
+  DiagnosticsPreview,
   DocInfo,
   DocSaveResult,
   EditResult,
@@ -92,6 +95,14 @@ export function createEngineHost(): EngineSession | null {
     printCheck: (params) => invoke<PrintCheck>('print_check', { params }),
     startPrint: (params) => invoke<number | null>('print_start', { params }),
     cancelJob: (jobId) => invoke('cancel_job', { jobId }),
+    // 关于和诊断包：都在主进程里做（不经引擎）。保存的位置是主进程弹的对话框里选的，要附的文档按引擎编号找，
+    // 界面不传路径
+    aboutInfo: () => invoke<AboutInfo>('about_info'),
+    thirdPartyLicenses: () => invoke<string | null>('third_party_licenses'),
+    diagnosticsPreview: (docId) => invoke<DiagnosticsPreview>('diagnostics_preview', { docId }),
+    diagnosticsExport: (attachDocId) =>
+      invoke<DiagnosticsExportResult>('diagnostics_export', { attachDocId }),
+    revealDiagnostics: () => invoke('reveal_diagnostics'),
     // 用户点了窗口的关闭按钮：主进程先不关，等外壳问过要不要保存。先回一声“收到了”，不然主进程过几秒就直接关
     exitRequests: (listener) => {
       const unlisten = listen('close-requested', () => {

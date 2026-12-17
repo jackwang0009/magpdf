@@ -28,6 +28,10 @@ import {
 import type { WorkspaceStorage } from '../workspace/workspaces';
 import { BarcodeCheckDialog } from './BarcodeCheckDialog';
 import { BenchmarkDialog, NoticeDialog, RecoveryDialog, UnsavedDialog } from './Dialogs';
+import { AboutDialog } from './AboutDialog';
+import { DiagnosticsDialog } from './DiagnosticsDialog';
+import { formatSize } from './formatSize';
+import { mockAboutHost } from './mockDiagnostics';
 import { EditorHostContext } from './editorHost';
 import type { BarcodeIssueReport, EditorHost, HostNotice, RecoverableDocument } from './editorHost';
 import { FileDropOverlay } from './FileDropOverlay';
@@ -124,6 +128,13 @@ export function EditorShell({
     [store, settingsHost, persist],
   );
   const [preferencesOpen, setPreferencesOpen] = useState(false);
+  /** 关于对话框开着没有 */
+  const [aboutOpen, setAboutOpen] = useState(false);
+  /** 导出诊断包对话框：要附的文档（只有引擎打开的文档能附）和它有没有没保存的修改；没开时是 null */
+  const [diagnosticsTarget, setDiagnosticsTarget] = useState<{
+    readonly documentId: string | null;
+    readonly unsaved: boolean;
+  } | null>(null);
   const settings = useStoreValue(store, (s) => s.settings);
   /** 删骑缝章的分片时要问用户的事（只删选中的，还是整枚都删）；没有时是 null */
   const seamDelete = useStoreValue(store, (s) => s.seamDeleteQuestion);
@@ -557,6 +568,21 @@ export function EditorShell({
         case 'edit.preferences':
           if (settingsHost) setPreferencesOpen(true);
           return true;
+        case 'help.about':
+          setAboutOpen(true);
+          return true;
+        case 'help.diagnostics': {
+          if (host?.diagnostics) {
+            const state = store.getState();
+            const id = state.activeDocumentId;
+            const attachable = id && host.documentEditor(id) ? id : null;
+            setDiagnosticsTarget({
+              documentId: attachable,
+              unsaved: Boolean(attachable && state.documents[attachable]?.snapshot.dirty),
+            });
+          }
+          return true;
+        }
         case 'file.exit':
           if (host?.exit) void requestClose(store.getState().documentOrder, true);
           return true;
@@ -931,6 +957,25 @@ export function EditorShell({
                 showPage(barcodeReport.documentId, issue.page);
               }}
               onClose={() => setBarcodeReport(null)}
+            />
+          ) : null}
+          {aboutOpen ? (
+            <AboutDialog
+              host={host?.diagnostics ?? mockAboutHost}
+              onClose={() => setAboutOpen(false)}
+            />
+          ) : null}
+          {host?.diagnostics && diagnosticsTarget ? (
+            <DiagnosticsDialog
+              host={host.diagnostics}
+              documentId={diagnosticsTarget.documentId}
+              unsaved={diagnosticsTarget.unsaved}
+              onExported={(result) =>
+                store
+                  .getState()
+                  .setStatusMessage(format(t.diagnostics.saved, { size: formatSize(result.bytes) }))
+              }
+              onClose={() => setDiagnosticsTarget(null)}
             />
           ) : null}
           {settingsHost && preferencesOpen ? (

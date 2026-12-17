@@ -10,6 +10,7 @@
 mod app;
 mod batch_job;
 mod console;
+mod diagnostics;
 mod dropped_files;
 mod host;
 mod leftover;
@@ -20,7 +21,7 @@ mod stamp_library;
 mod template_library;
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
@@ -33,7 +34,8 @@ const USAGE: &str = "\
 环境变量：
   MAGPDF_ENGINE_BIN     引擎可执行文件（默认和本程序在同一个目录）
   MAGPDF_DATA_DIR       数据目录（默认 %LOCALAPPDATA%\\MagPDF 和 %APPDATA%\\MagPDF）
-  MAGPDF_LOG            日志级别（默认 info）
+  MAGPDF_LOG            控制台上的日志级别（默认 info）；日志文件固定记 info 及以上，不受它管
+  MAGPDF_DIAG_EXPORT    导出诊断包时不弹“另存为”，直接写到这个文件，界面端到端测试用
   MAGPDF_WEBVIEW_DEBUG_PORT   打开 WebView2 的远程调试端口，界面端到端测试用
   MAGPDF_PRINT_OUTPUT   打印到文件的打印机（Microsoft Print to PDF）不弹“另存为”，直接把输出写到这个文件，
                         界面端到端测试用
@@ -63,17 +65,65 @@ fn parse_args(args: impl Iterator<Item = String>) -> Invocation {
     Invocation::Window(documents)
 }
 
+/// 初始化日志。控制台那一层和以前完全一样（`MAGPDF_LOG` 管级别，默认 info，不带来源名）；给了 `log_dir`
+/// 再加一层写日志文件，文件里固定记 info 及以上，和 `MAGPDF_LOG` 无关（方案 13.4）。
+fn init_tracing(log_dir: Option<&Path>) {
+    use magpdf_diag::layer::FileLayer;
+    use magpdf_diag::logfile::{self, Source};
+    use tracing::level_filters::LevelFilter;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    use tracing_subscriber::{EnvFilter, Layer};
+
+    let console = tracing_subscriber::fmt::layer()
+        .with_target(false)
+        .with_filter(
+            EnvFilter::try_from_env("MAGPDF_LOG").unwrap_or_else(|_| EnvFilter::new("info")),
+        );
+    let mut file_error = None;
+    let file = log_dir.and_then(|dir| match logfile::init(dir) {
+        Ok(_) => Some(FileLayer::new(Source::Main).with_filter(LevelFilter::INFO)),
+        Err(error) => {
+            file_error = Some(error);
+            None
+        }
+    });
+    tracing_subscriber::registry()
+        .with(console)
+        .with(file)
+        .init();
+    if let Some(error) = file_error {
+        tracing::warn!("日志文件建不了，这次运行不留日志：{error}");
+    }
+}
+
+/// 窗口模式下装上 panic 钩子（日志里只留位置和调用栈）和崩溃转储（方案 13.4），转储和日志放在同一个目录。
+fn install_crash_handling(log_dir: &Path) {
+    magpdf_diag::panic::install(magpdf_diag::panic::PanicOutput::MainProcess);
+    #[cfg(windows)]
+    {
+        if let Err(error) = magpdf_diag::crash::install(log_dir, "magpdf-desktop") {
+            tracing::warn!("没能装上崩溃转储：{error}");
+        }
+        magpdf_diag::crash::prune_dumps(log_dir);
+    }
+    #[cfg(not(windows))]
+    let _ = log_dir;
+}
+
 fn main() -> ExitCode {
     console::attach_to_parent();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_env("MAGPDF_LOG")
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_target(false)
-        .init();
+    let invocation = parse_args(std::env::args().skip(1));
+    // 只有开窗口的运行写日志文件（方案 13.4）；--bench、--help 不写
+    let log_dir = matches!(invocation, Invocation::Window(_))
+        .then(|| diagnostics::log_dir_in(&app::DataDirs::locate()));
+    init_tracing(log_dir.as_deref());
+    if let Some(dir) = &log_dir {
+        install_crash_handling(dir);
+        diagnostics::log_start();
+    }
 
-    let outcome = match parse_args(std::env::args().skip(1)) {
+    let outcome = match invocation {
         Invocation::Window(documents) => app::run(documents),
         Invocation::Bench => run_bench(),
         Invocation::Help => {

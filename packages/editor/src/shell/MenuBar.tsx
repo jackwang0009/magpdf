@@ -306,7 +306,15 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
       label: t.menu.help,
       items: [
         { id: 'manual', label: t.menuItems.manual, disabled: true },
-        { id: 'about', label: t.menuItems.about, disabled: true },
+        // 导出诊断包要主进程写文件：没有宿主（浏览器里、测试）时灰着；“关于”用替身也能看
+        {
+          id: 'diagnostics',
+          label: t.menuItems.diagnostics,
+          command: 'help.diagnostics',
+          disabled: !host?.diagnostics,
+        },
+        { id: 'sep1', label: '', separator: true },
+        { id: 'about', label: t.menuItems.about, command: 'help.about' },
       ],
     },
   ];

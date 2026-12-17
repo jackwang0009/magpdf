@@ -2511,6 +2511,81 @@ pub struct PrintCheck {
     pub placement: [f32; 4],
 }
 
+// ---- 诊断与关于（方案 13.4，《接口协议》12 节的主进程命令）----
+
+/// “关于 MagPDF”要显示的内容（主进程命令 `about_info`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AboutInfo {
+    /// 软件名。
+    pub name: String,
+    /// 软件版本。
+    pub version: String,
+    /// PDFium 的版本（引擎报的）；引擎一次也没有启动成功时没有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pdfium: Option<String>,
+    /// ONNX Runtime 的版本；程序旁边没有识别模型（开发版）时没有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub onnx_runtime: Option<String>,
+    /// 公司、版权（先和 `tauri.conf.json` 里的一样）。
+    pub copyright: String,
+}
+
+/// 诊断包里会放的一项（主进程命令 `diagnostics_preview`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DiagnosticsItem {
+    /// 名字，如“运行日志”“崩溃转储”。
+    pub name: String,
+    /// 一句话说明，如“3 个文件”“没有”。
+    pub detail: String,
+    /// 压缩前的字节数。
+    pub bytes: u64,
+}
+
+/// 当前文档能不能附进诊断包。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DiagnosticsDocument {
+    /// 能附：磁盘上有这份文档（存过盘）。
+    pub attachable: bool,
+    /// 不能附的原因，直接给用户看。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reason: Option<String>,
+    /// 磁盘上那一份的字节数；不能附时是 0。
+    pub bytes: u64,
+}
+
+/// 导出诊断包之前给用户看的清单（主进程命令 `diagnostics_preview`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DiagnosticsPreview {
+    /// 一定会放进去的东西。
+    pub items: Vec<DiagnosticsItem>,
+    /// 问的是哪份文档就是它的情况；没有当前文档时为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub document: Option<DiagnosticsDocument>,
+}
+
+/// 导出诊断包的结果（主进程命令 `diagnostics_export`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DiagnosticsExportResult {
+    /// 写出来了；用户在保存对话框里取消时是 `false`。
+    pub saved: bool,
+    /// 写出的 zip 的字节数。
+    pub bytes: u64,
+}
+
 // ---- 基准 ----
 
 /// `bench.echo` 的参数：原样返回，不碰 PDFium。

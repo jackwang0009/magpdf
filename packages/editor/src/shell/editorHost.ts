@@ -1,6 +1,9 @@
 import { createContext, useContext } from 'react';
 import type {
+  AboutInfo,
   BatchCheckResult,
+  DiagnosticsExportResult,
+  DiagnosticsPreview,
   JobKind,
   PrintCheck,
   PrintPreview,
@@ -163,6 +166,11 @@ export interface EditorHost {
   readonly settings?: SettingsHost;
   /** 本机模板库和真实 PDF 草稿。 */
   readonly templates?: TemplateHost;
+  /**
+   * 关于和诊断包（方案 13.4）。宿主没有这一项时（浏览器里看界面、测试）“关于”用替身（没有 PDFium、识别引擎的
+   * 版本，也没有第三方许可声明），“导出诊断包…”不能用。
+   */
+  readonly diagnostics?: DiagnosticsHost;
   /** 按序号批量生成（方案 11.7）。宿主没有这一项时菜单里没有“批量生成…”。 */
   readonly batch?: BatchHost;
   /** 按网格拆分页面（方案 11.7）。宿主没有这一项时页面菜单里没有“按网格拆分…”。 */
@@ -171,6 +179,29 @@ export interface EditorHost {
   readonly print?: PrintHost;
   /** 取消正在进行的任务（批量生成、拆分、打印，store 的 `runningJob`）。随后任务按取消结束。 */
   cancelJob?(jobId: number): void;
+}
+
+/**
+ * 关于 MagPDF、导出诊断包（方案 13.4、《接口协议》12 节）。导出和读声明都由主进程经手：界面不传路径，保存的位置
+ * 是主进程弹的系统对话框里选的，要附上的文档按文档编号找。出错时以可以直接显示的原因拒绝。
+ */
+export interface DiagnosticsHost {
+  /** “关于”对话框要显示的内容。 */
+  about(): Promise<AboutInfo>;
+  /** 第三方许可声明的全文；程序旁边没有声明文件（开发版）时是 null。 */
+  thirdPartyLicenses(): Promise<string | null>;
+  /**
+   * 导出前给用户看的清单：诊断包里一定会有什么、各多大，以及 `documentId` 那份文档能不能附上。`documentId` 是
+   * null 表示没有当前文档（结果里没有 `document`）。
+   */
+  preview(documentId: string | null): Promise<DiagnosticsPreview>;
+  /**
+   * 导出诊断包：主进程弹系统的保存对话框，写 zip。`attachDocumentId` 是要附上的文档，null 表示不附。
+   * 用户在保存对话框里取消时得到 `saved: false`。
+   */
+  export(attachDocumentId: string | null): Promise<DiagnosticsExportResult>;
+  /** 在资源管理器里显示刚导出的那个文件（没导出过时拒绝）。 */
+  reveal(): Promise<void>;
 }
 
 /** 拆分之后自动检查条码查出的问题（只有查出问题才报）。 */

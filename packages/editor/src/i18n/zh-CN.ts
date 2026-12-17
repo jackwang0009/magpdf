@@ -76,6 +76,7 @@ export const zhCN = {
     componentsPanel: '组件',
     fontsPanel: '字体',
     manual: '用户手册',
+    diagnostics: '导出诊断包…',
     about: '关于 MagPDF',
   },
   tools: {
@@ -228,6 +229,49 @@ export const zhCN = {
       nudgeMm: '微移步长要在 {min} 到 {max} mm 之间',
     },
     saveFailed: '设置没能保存：{reason}',
+  },
+  /** 关于 MagPDF（方案 13.4） */
+  about: {
+    title: '关于 MagPDF',
+    loading: '正在读取…',
+    failed: '没能读出版本信息：{reason}',
+    version: '版本 {version}',
+    pdfium: 'PDFium {version}',
+    onnxRuntime: 'ONNX Runtime {version}',
+    /** 浏览器里看界面（没有桌面程序）时代替版本号 */
+    previewVersion: '界面预览',
+    licenses: '第三方许可…',
+    licensesTitle: '第三方许可',
+    licensesLoading: '正在读取第三方许可声明…',
+    licensesMissing: '第三方许可声明在安装版里才有；现在运行的不是安装版。',
+    licensesFailed: '没能读出第三方许可声明：{reason}',
+    licensesBack: '返回',
+    close: '关闭',
+  },
+  /** 导出诊断包（方案 13.4）：程序出了问题时，发给技术支持的一个 zip */
+  diagnostics: {
+    title: '导出诊断包',
+    intro:
+      '诊断包是一个 zip 文件，程序出了问题时发给技术支持，帮他们查原因。里面有下面这些，不含你的文档内容和文件名。',
+    loading: '正在统计…',
+    previewFailed: '没能统计诊断包里的内容：{reason}',
+    contents: '诊断包里的内容',
+    attach: '附上当前文档',
+    attachWarning: '里面有这份文档的全部内容。',
+    attachUnsaved: '这份文档有没保存的修改，附上的是上次保存的样子。',
+    attachSize: '文档 {size}',
+    noDocument: '没有打开的文档，没法附上。',
+    export: '导出…',
+    exporting: '正在写…',
+    cancel: '取消',
+    failed: '没能导出诊断包：{reason}',
+    doneTitle: '诊断包已导出',
+    done: '诊断包已经写好（{size}）。',
+    reveal: '打开所在文件夹',
+    revealFailed: '没能打开文件夹：{reason}',
+    finish: '完成',
+    /** 状态栏上的一句 */
+    saved: '诊断包已导出（{size}）',
   },
   /** 按序号批量生成（《交互设计》6.5） */
   /** 按网格拆分（《交互设计》6.6、《货代业务规则》2.5） */

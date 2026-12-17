@@ -1,5 +1,6 @@
 import { ERROR_CODE, EVENT, METHOD, OBJ_LIST_MAX } from '@magpdf/protocol';
 import type {
+  AboutInfo,
   BatchCheckResult,
   Color,
   CompPlaceImageParams,
@@ -16,6 +17,8 @@ import type {
   DocSaved,
   DocSnapshot,
   DocSnapshotParams,
+  DiagnosticsExportResult,
+  DiagnosticsPreview,
   EditDeleteParams,
   EditExplodeFormParams,
   EditExplodeFormResult,
@@ -136,6 +139,7 @@ import type {
   BarcodeIssueReport,
   BatchHost,
   BatchParams,
+  DiagnosticsHost,
   DroppedFileFailure,
   DroppedFilesResult,
   EditorHost,
@@ -269,6 +273,19 @@ export interface EngineSessionOptions {
   readonly printCheck?: (params: PrintCheckParams) => Promise<PrintCheck>;
   /** 取消任务：主进程结束任务进程，随后来 `job.failed`。 */
   readonly cancelJob?: (jobId: number) => Promise<void>;
+  /**
+   * 关于和诊断包（方案 13.4）的五个主进程命令，五个都给了才有诊断包。`aboutInfo`（`about_info`）：软件和各组件的
+   * 版本；`thirdPartyLicenses`（`third_party_licenses`）：程序旁边的第三方许可声明，开发版没有时是 null；
+   * `diagnosticsPreview`（`diagnostics_preview`）：导出前的清单，参数是要附的文档的引擎编号（没有当前文档时
+   * null）；`diagnosticsExport`（`diagnostics_export`）：主进程弹保存对话框、写 zip，参数是要附的文档（不附时
+   * null）；`revealDiagnostics`（`reveal_diagnostics`）：在资源管理器里显示刚导出的文件。文档按编号找，路径由
+   * 主进程经手，界面不传路径。出错时以可以直接显示的原因拒绝。
+   */
+  readonly aboutInfo?: () => Promise<AboutInfo>;
+  readonly thirdPartyLicenses?: () => Promise<string | null>;
+  readonly diagnosticsPreview?: (docId: number | null) => Promise<DiagnosticsPreview>;
+  readonly diagnosticsExport?: (attachDocId: number | null) => Promise<DiagnosticsExportResult>;
+  readonly revealDiagnostics?: () => Promise<void>;
   /** 订阅“用户要关掉程序”（主进程拦下了关窗）。返回取消订阅的函数。不给就没有关窗前的询问。 */
   readonly exitRequests?: (listener: () => void) => () => void;
   /** 问过之后让主进程真的关掉程序。 */
@@ -403,6 +420,8 @@ export class EngineSession implements EditorHost {
   readonly print?: PrintHost;
   /** 取消任务（见 {@link EditorHost.cancelJob}）。 */
   readonly cancelJob?: (jobId: number) => void;
+  /** 关于和诊断包（见 {@link EditorHost.diagnostics}）。五个主进程命令没有给全时没有。 */
+  readonly diagnostics?: DiagnosticsHost;
   /** 做完了的任务：`job.done`、`job.failed` 可能比开始任务的返回先到，那样就不再记进度。 */
   private readonly finishedJobs = new Set<number>();
 
@@ -470,6 +489,23 @@ export class EngineSession implements EditorHost {
               this.checkPrintPage(documentId, page, settings, printCheck),
           }
         : print;
+    }
+    const { aboutInfo, thirdPartyLicenses, diagnosticsPreview, diagnosticsExport } = options;
+    const { revealDiagnostics } = options;
+    if (
+      aboutInfo &&
+      thirdPartyLicenses &&
+      diagnosticsPreview &&
+      diagnosticsExport &&
+      revealDiagnostics
+    ) {
+      this.diagnostics = {
+        about: aboutInfo,
+        thirdPartyLicenses,
+        preview: (documentId) => diagnosticsPreview(this.engineDocId(documentId)),
+        export: (attachDocumentId) => diagnosticsExport(this.engineDocId(attachDocumentId)),
+        reveal: revealDiagnostics,
+      };
     }
     if (options.exitRequests && options.exitApp) {
       this.onExitRequest = options.exitRequests;
@@ -775,6 +811,11 @@ export class EngineSession implements EditorHost {
       });
       return isRpcError(error) ? error.code : null;
     }
+  }
+
+  /** 界面里的文档 id 对应的引擎文档编号；不是引擎打开的文档、引擎重启期间时是 null。 */
+  private engineDocId(documentId: string | null): number | null {
+    return documentId === null ? null : (this.documents.get(documentId)?.docId ?? null);
   }
 
   /** 清空识别缓存（见 {@link EditorHost.clearOcrCache}）。 */

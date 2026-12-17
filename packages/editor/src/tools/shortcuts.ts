@@ -58,7 +58,9 @@ export type CommandId =
   | 'window.fontsPanel'
   | 'window.toggleFrameStats'
   | 'window.benchmark'
-  | 'window.resetWorkspace';
+  | 'window.resetWorkspace'
+  | 'help.about'
+  | 'help.diagnostics';
 
 export interface Shortcut {
   readonly combo: string;

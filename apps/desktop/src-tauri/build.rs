@@ -40,6 +40,12 @@ fn main() {
             "tile_transport",
             "attach_tile_buffers",
             "fetch_tile_shared",
+            "about_info",
+            "third_party_licenses",
+            "diagnostics_preview",
+            "diagnostics_export",
+            "reveal_diagnostics",
+            "log_ui_error",
         ]));
     if let Err(error) = tauri_build::try_build(attributes) {
         panic!("tauri-build 失败：{error:#}");

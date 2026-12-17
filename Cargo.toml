@@ -13,6 +13,7 @@ members = [
   "engine/magpdf-ipc",
   "engine/magpdf-print",
   "engine/magpdf-engine-proc",
+  "engine/magpdf-diag",
   "engine/magpdf-fuzz",
   "apps/desktop/src-tauri",
 ]
@@ -36,6 +37,7 @@ magpdf-scan = { path = "engine/magpdf-scan" }
 magpdf-content = { path = "engine/magpdf-content" }
 magpdf-ipc = { path = "engine/magpdf-ipc" }
 magpdf-print = { path = "engine/magpdf-print" }
+magpdf-diag = { path = "engine/magpdf-diag" }
 
 # 通用（《工程规范》4：库用 thiserror，应用层用 anyhow，日志用 tracing）
 anyhow = "1"
@@ -77,6 +79,12 @@ windows = { version = "0.62", features = [
   "Win32_Graphics_Printing",
   "Win32_Storage_Xps",
   "Win32_UI_WindowsAndMessaging",
+  # 诊断（方案 13.4）：崩溃转储（异常过滤器、MiniDumpWriteDump）、转储文件和磁盘剩余空间、
+  # 只读注册表（Windows 版本、处理器型号）、dll 的文件版本
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Kernel",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Registry",
 ] }
 
 # 桌面外壳（方案 3.4）：Tauri 2，界面跑在系统自带的 WebView2 里。文件对话框由主进程用 rfd 弹（方案 3.1），

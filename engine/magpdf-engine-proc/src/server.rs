@@ -164,9 +164,9 @@ pub async fn run(config: EngineConfig) -> Result<i32> {
     let engine = Arc::new(Engine::start(config)?);
     let pipe_name = engine.pipe.clone();
     let restored = engine.restored.lock().map(|r| r.len()).unwrap_or(0);
+    // 管道名不写进日志：它是路径的样子，里面有主进程的进程号和随机串，对排查没用
     tracing::info!(
         pid = std::process::id(),
-        pipe = %pipe_name,
         pdfium = %engine.pdfium_revision,
         restored,
         "engine started"

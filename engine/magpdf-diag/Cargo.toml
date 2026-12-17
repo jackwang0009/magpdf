@@ -1,0 +1,22 @@
+[package]
+name = "magpdf-diag"
+description = "诊断（方案 13.4、《发布手册》第 7 节）：日志文件、写文件前去掉路径和用户名的一层、panic 钩子、崩溃转储、系统信息、诊断包的 zip；主进程、引擎和任务进程共用，不依赖 PDFium"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+chrono.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+
+[lints]
+workspace = true

@@ -8,6 +8,8 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+# 引擎的标准错误读进日志文件（方案 13.4）；不依赖 PDFium
+magpdf-diag.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

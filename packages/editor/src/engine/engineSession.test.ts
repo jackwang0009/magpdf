@@ -3064,3 +3064,81 @@ describe('EngineSession：模板库', () => {
     expect(context.snapshot().pages).toHaveLength(2);
   });
 });
+
+describe('EngineSession：关于和诊断包', () => {
+  const about = { name: 'MagPDF', version: '1.0.0', copyright: 'MagPDF' };
+  const preview = { items: [{ name: '运行日志', detail: '1 个文件', bytes: 10 }] };
+
+  /** 五个主进程命令，记下收到的参数。 */
+  function commands() {
+    const previews: (number | null)[] = [];
+    const exports: (number | null)[] = [];
+    const reveals: number[] = [];
+    const options: Partial<EngineSessionOptions> = {
+      aboutInfo: () => Promise.resolve(about),
+      thirdPartyLicenses: () => Promise.resolve('许可全文'),
+      diagnosticsPreview: (docId) => {
+        previews.push(docId);
+        return Promise.resolve(preview);
+      },
+      diagnosticsExport: (attachDocId) => {
+        exports.push(attachDocId);
+        return Promise.resolve({ saved: true, bytes: 99 });
+      },
+      revealDiagnostics: () => {
+        reveals.push(1);
+        return Promise.resolve();
+      },
+    };
+    return { options, previews, exports, reveals };
+  }
+
+  it('五个命令都给了才有诊断包；少一个就没有', () => {
+    const { options } = commands();
+    expect(setup(options).session.diagnostics).toBeDefined();
+    for (const missing of [
+      'aboutInfo',
+      'thirdPartyLicenses',
+      'diagnosticsPreview',
+      'diagnosticsExport',
+      'revealDiagnostics',
+    ] as const) {
+      const rest = { ...options };
+      delete rest[missing];
+      expect(setup(rest).session.diagnostics, `少了 ${missing}`).toBeUndefined();
+    }
+    expect(setup().session.diagnostics).toBeUndefined();
+  });
+
+  it('关于的内容、第三方许可原样来自主进程', async () => {
+    const { options } = commands();
+    const { session } = setup(options);
+    expect(await session.diagnostics!.about()).toEqual(about);
+    expect(await session.diagnostics!.thirdPartyLicenses()).toBe('许可全文');
+  });
+
+  it('界面里的文档 id 换成引擎的文档编号再交给主进程；没有当前文档、不认得的文档时是 null', async () => {
+    const { options, previews, exports } = commands();
+    const { session } = await attached(options);
+    expect(await session.diagnostics!.preview('engine-1')).toEqual(preview);
+    await session.diagnostics!.preview(null);
+    await session.diagnostics!.preview('mock-1');
+    expect(previews).toEqual([1, null, null]);
+    expect(await session.diagnostics!.export('engine-1')).toEqual({ saved: true, bytes: 99 });
+    await session.diagnostics!.export(null);
+    await session.diagnostics!.export('nope');
+    expect(exports).toEqual([1, null, null]);
+  });
+
+  it('打开所在文件夹交给主进程；主进程拒绝时原样拒绝', async () => {
+    const { options, reveals } = commands();
+    const { session } = setup(options);
+    await session.diagnostics!.reveal();
+    expect(reveals).toEqual([1]);
+    const failing = setup({
+      ...options,
+      revealDiagnostics: () => Promise.reject(new Error('还没有导出过诊断包')),
+    });
+    await expect(failing.session.diagnostics!.reveal()).rejects.toThrow('还没有导出过诊断包');
+  });
+});

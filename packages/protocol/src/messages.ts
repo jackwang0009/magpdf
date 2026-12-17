@@ -4,6 +4,7 @@
  * 新增类型后在这里补一行；漏了的话 `cargo test -p magpdf-ipc` 会报错
  * （`protocol_package_reexports_every_generated_type`）。
  */
+export type { AboutInfo } from './generated/AboutInfo';
 export type { BarcodeProblem } from './generated/BarcodeProblem';
 export type { BarcodeSymbology } from './generated/BarcodeSymbology';
 export type { BatchCheckParams } from './generated/BatchCheckParams';
@@ -31,6 +32,10 @@ export type { ConfigureParams } from './generated/ConfigureParams';
 export type { ComponentParamValue } from './generated/ComponentParamValue';
 export type { ComponentParams } from './generated/ComponentParams';
 export type { ComponentValues } from './generated/ComponentValues';
+export type { DiagnosticsDocument } from './generated/DiagnosticsDocument';
+export type { DiagnosticsExportResult } from './generated/DiagnosticsExportResult';
+export type { DiagnosticsItem } from './generated/DiagnosticsItem';
+export type { DiagnosticsPreview } from './generated/DiagnosticsPreview';
 export type { DocChanged } from './generated/DocChanged';
 export type { DocCloseParams } from './generated/DocCloseParams';
 export type { DocInfo } from './generated/DocInfo';

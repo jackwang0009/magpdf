@@ -8,7 +8,7 @@ import type { PageObject } from '../document/types';
 import { t } from '../i18n';
 import { editorStore } from '../store/editorStore';
 import { EditorHostContext } from './editorHost';
-import type { EditorHost, PrintHost } from './editorHost';
+import type { DiagnosticsHost, EditorHost, PrintHost } from './editorHost';
 import { MenuBar } from './MenuBar';
 import { ShellContext } from './shellContext';
 import type { ShellCommands } from './shellContext';
@@ -285,6 +285,80 @@ describe('菜单栏：打印', () => {
   it('没有宿主（浏览器里直接看界面）：灰着', () => {
     const view = openFileMenu(null, []);
     expect(item(view, t.menuItems.print).disabled).toBe(true);
+  });
+});
+
+describe('菜单栏：帮助', () => {
+  function openHelpMenu(host: EditorHost | null, run: string[]): HTMLDivElement {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    const commands = {
+      run: (command: string) => {
+        run.push(command);
+        return true;
+      },
+    } as unknown as ShellCommands;
+    act(() =>
+      root!.render(
+        <ShellContext.Provider value={commands}>
+          <EditorHostContext.Provider value={host}>
+            <MenuBar workspace="freight" showRulers showFrameStats={false} />
+          </EditorHostContext.Provider>
+        </ShellContext.Provider>,
+      ),
+    );
+    const menu = [...container.querySelectorAll<HTMLButtonElement>('.mg-menu')].find(
+      (button) => button.textContent === t.menu.help,
+    )!;
+    act(() => menu.click());
+    return container;
+  }
+
+  const diagnostics: DiagnosticsHost = {
+    about: () => Promise.reject(new Error('用不到')),
+    thirdPartyLicenses: () => Promise.resolve(null),
+    preview: () => Promise.reject(new Error('用不到')),
+    export: () => Promise.reject(new Error('用不到')),
+    reveal: () => Promise.resolve(),
+  };
+
+  it('宿主有诊断包：“导出诊断包…”和“关于 MagPDF”都能点，点了交给外壳执行', () => {
+    const run: string[] = [];
+    const view = openHelpMenu({ ...engineHost, diagnostics }, run);
+    expect(item(view, t.menuItems.diagnostics).disabled).toBe(false);
+    expect(item(view, t.menuItems.about).disabled).toBe(false);
+    act(() => item(view, t.menuItems.diagnostics).click());
+    expect(run).toEqual(['help.diagnostics']);
+    // 点完菜单收起来了：再打开帮助菜单点“关于”
+    const help = [...view.querySelectorAll<HTMLButtonElement>('.mg-menu')].find(
+      (button) => button.textContent === t.menu.help,
+    )!;
+    act(() => help.click());
+    act(() => item(view, t.menuItems.about).click());
+    expect(run).toEqual(['help.diagnostics', 'help.about']);
+  });
+
+  it('宿主没有诊断包、没有宿主：导出灰着点了没反应；“关于”用替身，照样能点', () => {
+    for (const host of [engineHost, null]) {
+      const run: string[] = [];
+      const view = openHelpMenu(host, run);
+      expect(item(view, t.menuItems.diagnostics).disabled).toBe(true);
+      act(() => item(view, t.menuItems.diagnostics).click());
+      expect(run).toEqual([]);
+      expect(item(view, t.menuItems.about).disabled).toBe(false);
+      act(() => item(view, t.menuItems.about).click());
+      expect(run).toEqual(['help.about']);
+      act(() => root?.unmount());
+      container?.remove();
+      root = null;
+      container = null;
+    }
+  });
+
+  it('“用户手册”还没有：灰着', () => {
+    const view = openHelpMenu(null, []);
+    expect(item(view, t.menuItems.manual).disabled).toBe(true);
   });
 });
 

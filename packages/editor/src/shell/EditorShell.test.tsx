@@ -1411,3 +1411,133 @@ describe('外壳：拆开内容组', () => {
     expect(explodes).toEqual(['f1']);
   });
 });
+
+describe('外壳：关于和诊断包', () => {
+  const diagnosticsFor = (previews: (string | null)[], exports: (string | null)[]) => ({
+    about: () =>
+      Promise.resolve({
+        name: 'MagPDF',
+        version: '2.0.1',
+        pdfium: '7001',
+        copyright: 'MagPDF',
+      }),
+    thirdPartyLicenses: () => Promise.resolve<string | null>('许可全文'),
+    preview: (documentId: string | null) => {
+      previews.push(documentId);
+      return Promise.resolve({
+        items: [{ name: '运行日志', detail: '1 个文件', bytes: 2048 }],
+        ...(documentId ? { document: { attachable: true, bytes: 4096 } } : {}),
+      });
+    },
+    export: (attachDocumentId: string | null) => {
+      exports.push(attachDocumentId);
+      return Promise.resolve({ saved: true, bytes: 5 * 1024 });
+    },
+    reveal: () => Promise.resolve(),
+  });
+
+  /** 点开帮助菜单里的一项。 */
+  async function chooseHelp(label: string) {
+    const menu = [...document.querySelectorAll<HTMLButtonElement>('.mg-menu')].find(
+      (button) => button.textContent === t.menu.help,
+    )!;
+    act(() => menu.click());
+    const entry = [...document.querySelectorAll<HTMLButtonElement>('.mg-menu-item')].find(
+      (button) => button.querySelector('.mg-menu-label')?.textContent === label,
+    )!;
+    act(() => entry.click());
+    await settle();
+  }
+
+  it('没有宿主（浏览器里看界面）：“关于 MagPDF”用替身，说是界面预览，没有第三方许可；导出诊断包灰着', async () => {
+    await mount({ host: undefined, store: createEditorStore() });
+    await chooseHelp(t.menuItems.about);
+    const dialog = document.querySelector('.mg-about-dialog')!;
+    expect(dialog.textContent).toContain(t.about.previewVersion);
+    expect(dialog.textContent).not.toContain('PDFium');
+    const licenses = [...dialog.querySelectorAll('button')].find(
+      (button) => button.textContent === t.about.licenses,
+    )!;
+    act(() => licenses.click());
+    await settle();
+    expect(dialog.textContent).toContain('安装版里才有');
+    const close = [...dialog.querySelectorAll('button')].find(
+      (button) => button.textContent === t.about.close,
+    )!;
+    act(() => close.click());
+    expect(document.querySelector('.mg-about-dialog')).toBeNull();
+    const menu = [...document.querySelectorAll<HTMLButtonElement>('.mg-menu')].find(
+      (button) => button.textContent === t.menu.help,
+    )!;
+    act(() => menu.click());
+    const diagnostics = [...document.querySelectorAll<HTMLButtonElement>('.mg-menu-item')].find(
+      (button) => button.querySelector('.mg-menu-label')?.textContent === t.menuItems.diagnostics,
+    )!;
+    expect(diagnostics.disabled).toBe(true);
+  });
+
+  it('宿主有诊断包：“关于”显示宿主给的版本', async () => {
+    const host = { ...hostWith(undefined, []), diagnostics: diagnosticsFor([], []) };
+    await mount({ host, store: createEditorStore() });
+    await chooseHelp(t.menuItems.about);
+    const dialog = document.querySelector('.mg-about-dialog')!;
+    expect(dialog.textContent).toContain('2.0.1');
+    expect(dialog.textContent).toContain(format(t.about.pdfium, { version: '7001' }));
+  });
+
+  it('导出诊断包：把当前的引擎文档带进去，勾上附文档并导出，状态栏说一声', async () => {
+    const store = createEditorStore();
+    store.getState().openDocument(snapshot('engine-1'));
+    const previews: (string | null)[] = [];
+    const exports: (string | null)[] = [];
+    const host = {
+      ...hostWith(undefined, ['engine-1']),
+      diagnostics: diagnosticsFor(previews, exports),
+    };
+    await mount({ host, store });
+    await chooseHelp(t.menuItems.diagnostics);
+    const dialog = document.querySelector('.mg-diagnostics-dialog')!;
+    expect(previews).toEqual(['engine-1']);
+    expect(dialog.textContent).toContain('不含你的文档内容和文件名');
+    act(() => dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
+    const exportButton = [...dialog.querySelectorAll('button')].find(
+      (button) => button.textContent === t.diagnostics.export,
+    )!;
+    act(() => exportButton.click());
+    await settle();
+    expect(exports).toEqual(['engine-1']);
+    expect(store.getState().statusMessage?.text).toBe(
+      format(t.diagnostics.saved, { size: '5 KB' }),
+    );
+    const finish = [...dialog.querySelectorAll('button')].find(
+      (button) => button.textContent === t.diagnostics.finish,
+    )!;
+    act(() => finish.click());
+    expect(document.querySelector('.mg-diagnostics-dialog')).toBeNull();
+  });
+
+  it('当前文档是模拟的（宿主不认得）：不带文档 id，没法附上', async () => {
+    const store = createEditorStore();
+    store.getState().openDocument(snapshot('mock-1'));
+    const previews: (string | null)[] = [];
+    const host = { ...hostWith(undefined, []), diagnostics: diagnosticsFor(previews, []) };
+    await mount({ host, store });
+    await chooseHelp(t.menuItems.diagnostics);
+    expect(previews).toEqual([null]);
+    const checkbox = document.querySelector<HTMLInputElement>(
+      '.mg-diagnostics-dialog input[type="checkbox"]',
+    )!;
+    expect(checkbox.disabled).toBe(true);
+  });
+
+  it('文档有没保存的修改：勾上“附上当前文档”时说附的是上次保存的样子', async () => {
+    const store = createEditorStore();
+    store.getState().openDocument({ ...snapshot('engine-1'), dirty: true });
+    const host = { ...hostWith(undefined, ['engine-1']), diagnostics: diagnosticsFor([], []) };
+    await mount({ host, store });
+    await chooseHelp(t.menuItems.diagnostics);
+    const dialog = document.querySelector('.mg-diagnostics-dialog')!;
+    act(() => dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
+    expect(dialog.textContent).toContain(t.diagnostics.attachUnsaved);
+  });
+});

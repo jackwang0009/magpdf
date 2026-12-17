@@ -25,6 +25,9 @@
 //!   [`CLOSE_REQUESTED_EVENT`] 让界面问要不要保存，界面同意了才关（[`on_window_event`]）。
 //! - 命令 `settings_get`、`settings_set`：偏好设置（`%APPDATA%\MagPDF\settings.json`，[`crate::settings`]）。
 //!   改了撤销步数、恢复文件间隔时主进程用 `session.configure` 告诉引擎；启动时也发一次。
+//! - 命令 `about_info`、`third_party_licenses`、`diagnostics_preview`、`diagnostics_export`、`reveal_diagnostics`、
+//!   `log_ui_error`：“关于”对话框、导出诊断包、界面脚本错误进日志（[`crate::diagnostics`]）。诊断包的保存位置由主进程弹
+//!   系统对话框拿，附上文档用文档编号，界面给不了任何路径。
 //! - 命令 `open_documents`：主进程知道的、已经开着的文档（启动时命令行给的，或者界面重新加载之前打开的）。
 //! - 命令 `recoverable_documents`、`recover_documents`：上次没有正常退出时开着的文档，界面问过用户之后重新打开
 //!   （[`crate::leftover`]）。
@@ -65,6 +68,7 @@ use tauri::{
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::batch_job::{self, Jobs};
+use crate::diagnostics;
 use crate::dropped_files;
 use crate::leftover::{self, Leftover, RecoverableDocument};
 use crate::printing::{self, PrintSpool};
@@ -110,6 +114,10 @@ pub(crate) struct Shell {
     /// 另存为时用户选好的地方（docId → 路径），存的时候取走（[`choose_save_path`]）。
     chosen_paths: Mutex<HashMap<u32, PathBuf>>,
     pub(crate) settings: SettingsFile,
+    /// 日志和崩溃转储的目录（方案 13.4）；起任务进程时也告诉它们。
+    pub(crate) log_dir: Option<PathBuf>,
+    /// 最近一次导出的诊断包（“打开所在文件夹”用，路径一直在主进程手里）。
+    pub(crate) last_diagnostics: Mutex<Option<PathBuf>>,
     /// 正在跑的任务进程（批量生成、拆分、打印）。
     pub(crate) jobs: Jobs,
     /// 打印时放要打的页的快照的临时目录（[`crate::printing`]）。
@@ -125,6 +133,8 @@ impl Shell {
     /// 同上；`snapshot` 有值时读那份自动备份（上次没保存的修改），路径仍记作 `path`。
     async fn open_from(&self, path: &Path, snapshot: Option<&Path>) -> Result<DocInfo, RpcError> {
         let draft = self.templates.is_draft_path(path);
+        // 登记成私密串：以后日志里出现这个路径、文件名都会被换掉（方案 13.4）
+        magpdf_diag::scrub::note_private_path(path);
         let path = path.to_string_lossy().into_owned();
         if let Some(open) = self
             .docs()
@@ -176,6 +186,7 @@ impl Shell {
 
     /// 文档存好了：另存为之后路径和文件名是新的，界面重新加载时要按新的接回来。
     fn saved(&self, saved: &DocSaved) {
+        magpdf_diag::scrub::note_private_path(Path::new(&saved.path));
         let draft = self.docs.lock().ok().and_then(|mut docs| {
             let doc = docs.iter_mut().find(|doc| doc.doc_id == saved.doc_id)?;
             let previous = std::mem::replace(&mut doc.path, saved.path.clone());
@@ -585,6 +596,7 @@ async fn choose_save_path(
     if shell.templates.protects(&path) {
         return Err(ErrorCode::InvalidArgument.error_with("请在模板库和草稿目录之外保存"));
     }
+    magpdf_diag::scrub::note_private_path(&path);
     shell
         .chosen_paths
         .lock()
@@ -664,6 +676,7 @@ async fn insert_pages_dialog(
     let Some(file) = dialog.pick_file().await else {
         return Ok(None);
     };
+    magpdf_diag::scrub::note_private_path(file.path());
     let params = json!({
         "docId": doc_id,
         "baseVersion": base_version,
@@ -719,6 +732,7 @@ async fn extract_pages_dialog(
     if docs.iter().any(|doc| Path::new(&doc.path) == path) {
         return Err(ErrorCode::InvalidArgument.error_with("这份文件正开着，请换一个文件名"));
     }
+    magpdf_diag::scrub::note_private_path(&path);
     let value = shell
         .supervisor
         .request(
@@ -1011,13 +1025,13 @@ async fn forward_events(app: AppHandle, mut events: UnboundedReceiver<HostEvent>
 
 /// 数据目录。默认是 `%LOCALAPPDATA%\MagPDF`（恢复文件、缓存、日志；方案 9.3、13.4）和
 /// `%APPDATA%\MagPDF`（模板、组件、设置；方案 10）。设了 `MAGPDF_DATA_DIR` 就都放到它下面，测试用。
-struct DataDirs {
-    local: PathBuf,
-    roaming: PathBuf,
+pub(crate) struct DataDirs {
+    pub(crate) local: PathBuf,
+    pub(crate) roaming: PathBuf,
 }
 
 impl DataDirs {
-    fn locate() -> Self {
+    pub(crate) fn locate() -> Self {
         if let Some(root) = std::env::var_os("MAGPDF_DATA_DIR") {
             let root = PathBuf::from(root);
             return Self {
@@ -1038,8 +1052,11 @@ impl DataDirs {
     }
 }
 
+/// 界面语言，告诉引擎，也写在诊断包的系统信息里。
+pub(crate) const UI_LOCALE: &str = "zh-CN";
+
 /// 引擎的可执行文件：默认和本程序在同一个目录；`MAGPDF_ENGINE_BIN` 可以指到别处（开发时用）。
-fn engine_bin() -> Result<PathBuf> {
+pub(crate) fn engine_bin() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("MAGPDF_ENGINE_BIN") {
         return Ok(PathBuf::from(path));
     }
@@ -1140,8 +1157,11 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
     let _ = std::fs::remove_file(&recovery);
     let leftover = leftover::scan(&recovery_dir, &recovery, leftover::is_running_magpdf);
 
+    // 日志和崩溃转储（方案 13.4）：目录在 main 里已经建好、日志文件已经开了；引擎和任务进程崩溃时往这里写转储
+    let log_dir = diagnostics::log_dir_in(&dirs);
     let mut launch = EngineLaunch::new(engine_bin()?, recovery.clone(), env!("CARGO_PKG_VERSION"));
-    launch.locale = Some("zh-CN".to_owned());
+    launch.log_dir = Some(log_dir.clone());
+    launch.locale = Some(UI_LOCALE.to_owned());
     launch.user_data_dir = dirs.roaming.to_string_lossy().into_owned();
     launch.cache_dir = dirs.local.to_string_lossy().into_owned();
 
@@ -1175,6 +1195,8 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
         exit_confirmed: AtomicBool::new(false),
         close_acknowledged: AtomicBool::new(false),
         chosen_paths: Mutex::new(HashMap::new()),
+        log_dir: Some(log_dir),
+        last_diagnostics: Mutex::new(None),
         jobs: Jobs::default(),
         print_spool,
     };
@@ -1222,10 +1244,17 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
             stamp_library::stamp_library_remove,
             tile_transport,
             attach_tile_buffers,
-            fetch_tile_shared
+            fetch_tile_shared,
+            diagnostics::about_info,
+            diagnostics::third_party_licenses,
+            diagnostics::diagnostics_preview,
+            diagnostics::diagnostics_export,
+            diagnostics::reveal_diagnostics,
+            diagnostics::log_ui_error
         ])
         .setup(move |app| {
             open_main_window(app.handle())?;
+            diagnostics::log_webview_version();
             tauri::async_runtime::spawn(forward_events(app.handle().clone(), events));
             Ok(())
         })
