@@ -23,6 +23,11 @@ concurrency:
   group: build-pdfium-${{ github.ref }}
   cancel-in-progress: true
 
+# 打标签时最后一步要建 Release、传附件，令牌得能写仓库内容。仓库设置里默认给流水线的令牌是只读的，
+# 不写这一条，构建和测试都过了也会在建 Release 那一步失败（2026-12-18 第一次打标签时就是这样）。
+permissions:
+  contents: write
+
 env:
   MAGPDF_REPO: jackwang0009/magpdf
   MAGPDF_REF: main

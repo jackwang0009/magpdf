@@ -38,8 +38,8 @@ models/  assets/       模型清单与下载脚本；内置素材与模板
 | PDFium 预编译库 | `scripts/fetch-pdfium-prebuilt.ps1` | 默认是我们自己的修补版（`magpdf-pdfium` 的 `mag/main`）；只有引擎组需要从源码构建 PDFium（方案 12） |
 
 ```powershell
-# 拉取 PDFium 预编译库（修补版）到 third_party/pdfium-prebuilt。修补版的 Release 还没有发布，现在会报错退出，
-# 要用 -From 指到本地构建的 dist 目录（或同样布局的 zip），做法见 third_party/pdfium/README.md
+# 拉取 PDFium 预编译库（修补版，magpdf-pdfium 的 Release）到 third_party/pdfium-prebuilt；
+# 引擎组装自己构建的 dist 目录（或同样布局的 zip）用 -From，做法见 third_party/pdfium/README.md
 pwsh scripts/fetch-pdfium-prebuilt.ps1
 pwsh scripts/fetch-pdfium-prebuilt.ps1 -From <构建出的 dist 目录>
 pwsh scripts/fetch-pdfium-prebuilt.ps1 -Flavor stock   # pdfium-binaries 的原版，装到 third_party/pdfium-prebuilt-stock，只给对比实验用

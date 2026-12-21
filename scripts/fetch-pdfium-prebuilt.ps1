@@ -6,8 +6,7 @@
 #          只给往返对比的实验用（engine/magpdf-content/tools/run-experiments.ps1 的 -StockDir 默认指到这里）。
 # 版本、地址和校验和固定在下面，升级时一起改。
 #
-# 修补版的 Release 还没有发布，$MagSha256 是空的：不带 -From 装 mag 会在动手之前报错退出。
-# 现在用 -From 指到本地构建的产物；发布之后把 Release 里那个 zip 的 SHA-256 填进 $MagSha256。
+# 修补版的 Release 2026-12-21 发布（标签 v159.0.8138.0-mag.2）；换版本时标签、zip 名、$MagSha256 三样一起改，都要和 Release 一致。
 #
 # 用法：
 #   pwsh scripts/fetch-pdfium-prebuilt.ps1 [-Force]                        # 修补版，从 Release 取
@@ -29,10 +28,10 @@ $ErrorActionPreference = 'Stop'
 
 # 修补版：magpdf-pdfium 的 Release（third_party/pdfium/ci/build-pdfium.yml 打 v* 标签时发，zip 的内容就是 build.ps1 的 dist/）。
 $MagRepo = 'jackwang0009/magpdf-pdfium'
-$MagTag = 'v159.0.8138.0-mag.1'
+$MagTag = 'v159.0.8138.0-mag.2'
 $MagAsset = 'pdfium-win-x64-159.0.8138.0.zip'
-# 发布之后填：Release 里这个 zip 的 SHA-256。现在还没发布，没有这个数；为空时脚本不下载，报错退出。
-$MagSha256 = ''
+# Release 里这个 zip 的 SHA-256（2026-12-21 发布时算的）。
+$MagSha256 = 'ED34EFAC7C4E4BEBA3A017862B9198AC49B251D1860465F7961D764016483CA4'
 
 # 原版：pdfium-binaries 的 chromium/8138。
 $StockRepo = 'bblanchon/pdfium-binaries'
@@ -152,8 +151,8 @@ if ($From) {
 }
 # 不带 -From 的下载没有校验和就不下：在动手之前停下来，原来装的一点没动。
 if (-not $From -and -not $expectedArchiveSha256) {
-    throw ("修补版（$MagRepo 的 $MagTag）还没有发布，脚本里也还没有它的 SHA-256（`$MagSha256 是空的），不能下载。`n" +
-        "现在用 -From 指到本地构建的 dist 目录（或同样布局的 zip）：`n" +
+    throw ("脚本里没有修补版（$MagRepo 的 $MagTag）的 SHA-256（`$MagSha256 是空的），不能下载。发布了 Release 就把 zip 的 SHA-256 填进去；`n" +
+        "还没发布的话用 -From 指到本地构建的 dist 目录（或同样布局的 zip）：`n" +
         "  pwsh scripts/fetch-pdfium-prebuilt.ps1 -From <third_party/pdfium/build.ps1 构建出的 dist>`n" +
         "构建方法见 third_party/pdfium/README.md。只要原版的话加 -Flavor stock（装到 third_party/pdfium-prebuilt-stock/，用它编译要设 PDFIUM_PREBUILT_DIR）。")
 }

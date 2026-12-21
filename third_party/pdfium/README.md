@@ -3,7 +3,7 @@
 PDFium 分支本身在 `magpdf-pdfium` 仓库（分支 `mag/main`），挂在这个目录下的子模块 `src/` 上；**克隆主仓库时默认不取它**，
 `src/` 是个空目录。这里放构建它所需的脚本、参数、补丁与流水线文件。
 `pdfium-sys` 默认链接 `third_party/pdfium-prebuilt/`，里面是这个分支的预编译产物（2026-12-15 起默认就是修补版，不再是 pdfium-binaries 原版）：
-`scripts/fetch-pdfium-prebuilt.ps1` 默认从 `magpdf-pdfium` 的 Release 取。**Release 还没有发布**，发布之前取库脚本会报错退出；
+`scripts/fetch-pdfium-prebuilt.ps1` 默认从 `magpdf-pdfium` 的 Release（`v159.0.8138.0-mag.2`，2026-12-21 发布）取；
 引擎组用这里的脚本构建出产物之后，用 `pwsh scripts/fetch-pdfium-prebuilt.ps1 -From <out>/dist` 装进去（或者把 `PDFIUM_PREBUILT_DIR`
 指向 `<out>/dist`，不用装），Rust 侧零改动（V01 报告：`docs/p0/V01-原生构建与预编译库.md`）。pdfium-binaries 的原版用 `-Flavor stock`
 装到 `third_party/pdfium-prebuilt-stock/`，只给两种 PDFium 对比的实验用。
@@ -142,17 +142,17 @@ dist/VERSION  args.gn  LICENSE  licenses/*  PDFiumConfig.cmake  BUILD-INFO.txt
 发布给其他组的预编译包命名为 `pdfium-win-x64-<MAJOR.MINOR.BUILD.PATCH>.zip`，在 `magpdf-pdfium` 仓库打 `v*` 标签发 Release；
 `scripts/fetch-pdfium-prebuilt.ps1` 的 `-Flavor mag|stock` 在分支预编译库（默认）与原版之间切换（《工程规范》第 7 节、V01 报告 8.5）：
 `mag` 从 `https://github.com/jackwang0009/magpdf-pdfium/releases/download/<标签>/pdfium-win-x64-<版本>.zip` 取（标签现在写的是
-`v159.0.8138.0-mag.1`），装到 `third_party/pdfium-prebuilt/`；`stock` 取 pdfium-binaries 的 `chromium/8138`，装到
+`v159.0.8138.0-mag.2`），装到 `third_party/pdfium-prebuilt/`；`stock` 取 pdfium-binaries 的 `chromium/8138`，装到
 `third_party/pdfium-prebuilt-stock/`；`-From <dist 目录或 zip>` 装本地构建，不下载、不查校验和，打印 DLL 的 SHA-256。
 装好的目录里有 `SOURCE.txt`（风味、来源、DLL 的 SHA-256），脚本靠它判断装没装好（两种的 `VERSION` 一样，分不出来）。
 
-**Release 还没有发布，脚本里的 `$MagSha256` 是空的**，所以现在不带 `-From` 装 `mag` 会报错退出。发布之后要做的事：
+2026-12-21 打标签 `v159.0.8138.0-mag.2` 发了第一个 Release（流水线在 GitHub 上从源码构建，附件 `pdfium-win-x64-159.0.8138.0.zip`），zip 的 SHA-256 填进了脚本的 `$MagSha256`。（2026-12-18 先打的 `v159.0.8138.0-mag.1` 构建和测试都过了，但流水线的令牌只读，建不了 Release；流水线加上 `permissions: contents: write` 之后在新提交上打了 `mag.2`，PDFium 代码没有变，`mag.1` 下面没有 Release。）以后发新版照这几步做：
 
 1. 在 `magpdf-pdfium` 打标签发 Release，确认附件名是 `pdfium-win-x64-159.0.8138.0.zip`（标签和脚本里的 `$MagTag` 要一致）。
 2. 对下载下来的 zip 算 SHA-256（`Get-FileHash <zip> -Algorithm SHA256`），填进脚本的 `$MagSha256`；标签变了同时改 `$MagTag`。
 3. 在干净的检出里真跑一遍 `pwsh scripts/fetch-pdfium-prebuilt.ps1`（Windows PowerShell 5.1 和 pwsh 7 各一次），再跑一遍确认第二次跳过。
 4. 用下载的 DLL 重跑 `cargo test --workspace` 和每晚往返测试（和 `tests/baselines/` 比，没有退步），确认流水线上的 PDFium 和基线是同一个构建（`pdfium_dll_sha256`）。
-5. 把各文档里“Release 还没有发布”的说法改成实际情况。
+5. 文档里写着标签、版本的地方跟着改（`README.md`、`third_party/README.md`、本文、《工程规范》第 7 节、`tests/baselines/README.md`）。
 
 ## 4. 耗时与体积（Ryzen 7 9800X3D 16 线程 / NVMe，`-Jobs 12`，另有 5 个 agent 在同时编译）
 

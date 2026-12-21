@@ -92,8 +92,7 @@ git add tests/baselines/roundtrip/synthetic.json tests/baselines/roundtrip/publi
 原有 60 份的每一页都没有变，`meta` 里的提交记的是 `2c70ce6`（工作树里还有没提交的样本改动）。
 
 2026-12-15 默认链接的 PDFium 从原版换成修补版（`mag/main` @ `6537e3b998`，《P0 复盘材料》C2），两份往返基线按第 1 条重新生成
-（`pdfium_dll_sha256` 是 `cdb05f26…`，修补版在本机构建的 `dist/bin/pdfium.dll`；Release 还没有发布，发布之后要拿下载的 DLL 再核对一遍，
-见 `third_party/pdfium/README.md` 第 3 节）。和原版的基线比：
+（当时用的是修补版在本机构建的 `dist/bin/pdfium.dll`，SHA-256 `cdb05f26…`）。和原版的基线比：
 
 | 语料 | 页数 | 无差异（原版基线 → 修补版） | 变好 | 变坏 | 没变 | 文件状态变化 |
 |---|---|---|---|---|---|---|
@@ -143,6 +142,10 @@ PDFium 公开测试集 346 份 388 页，能改 183 页，31 份文件不是 `ok
 都是补丁还没有解决或不归生成器管的几类（共用的页对象和内容流、内容流解不开、剪切变了、对象个数变了）；`about_blank.pdf`、
 `annotation_fileattachment.pdf` 第 1 页不能改的原因从“图形状态参数变了”变成“剪切变了”（图形状态参数补上之后，下一项没修的差异露了出来）。
 31 份文件不是 `ok`（出错 30、崩溃 1），和以前一样。
+
+2026-12-21 修补版发了 Release（`magpdf-pdfium` 的 `v159.0.8138.0-mag.2`，见 `third_party/pdfium/README.md` 第 3 节）。GitHub 上构建的
+`pdfium.dll`（SHA-256 `28b9152a…`）和本机构建的不是同一份字节：源码和补丁一样，编译机器、MSVC 和 gn 的版本不一样。用取库脚本下载的 DLL 重跑了
+四份基线，每一页的结论都和入库的一样，只有 `meta` 变了；基线换成这次生成的，`pdfium_dll_sha256` 就和流水线上取的是同一个构建。
 
 ## 其他
 
