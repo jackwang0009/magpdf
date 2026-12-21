@@ -19,6 +19,7 @@ mod settings;
 mod shared_tiles;
 mod stamp_library;
 mod template_library;
+mod webview_env;
 
 use std::fs;
 use std::path::{Path, PathBuf};

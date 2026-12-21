@@ -78,6 +78,7 @@ use crate::stamp_library::{self, StampLibrary};
 use crate::template_library::{
     self, BUILTIN_PREFIX, BuiltinCache, TemplateEntry, TemplateLibrary, valid_builtin_id,
 };
+use crate::webview_env;
 
 /// 界面收引擎事件用的 Tauri 事件名。Tauri 的事件名里不能有点号，所以协议里的事件名放在载荷的 `method` 里。
 pub(crate) const ENGINE_EVENT: &str = "engine-event";
@@ -1079,10 +1080,6 @@ fn page_origins(context: &tauri::Context) -> Vec<String> {
     origins
 }
 
-/// wry 默认传给 WebView2 的参数：关掉 Edge 自带的界面和 SmartScreen（它会把访问的地址发给微软）。
-/// 自己给参数的时候 wry 就不加默认的了，得一起带上。
-const WEBVIEW_DEFAULT_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";
-
 /// 界面端到端测试要经 CDP 连进 WebView2（方案 13.2 第 8 项）。设了 `MAGPDF_WEBVIEW_DEBUG_PORT`
 /// 才打开调试端口，窗口启动时也不抢焦点；平时不开，开着的话本机任何程序都能操纵界面。
 fn webview_debug_port() -> Option<u16> {
@@ -1093,7 +1090,7 @@ fn webview_debug_port() -> Option<u16> {
 }
 
 /// 按 `tauri.conf.json` 里的窗口配置开主窗口。窗口在这里建而不是交给 Tauri 自动建，
-/// 是因为调试端口要按环境变量决定加不加。
+/// 是因为 WebView2 的环境要自己建（崩溃转储不发给微软，见 [`webview_env`]），调试端口也要按环境变量决定加不加。
 fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
     let Some(config) = app.config().app.windows.first() else {
         return Err(tauri::Error::WindowNotFound);
@@ -1103,22 +1100,27 @@ fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
     // 窗口只显示应用自己的页面。外面的拖放进得来之后，拖一个链接进窗口，浏览器默认是跳过去：整个界面被换掉，
     // 没保存的修改也丢了。页面自己会拦（`useFileDrop.ts`），这里再挡一道，别的原因引起的跳转也一样。
     let allowed = origins.clone();
-    let mut builder =
-        tauri::WebviewWindowBuilder::from_config(app, config)?.on_navigation(move |url| {
+    let debug_port = webview_debug_port();
+    // 和 Tauri 默认给 WebView2 的目录一样（`%LOCALAPPDATA%\MagPDF`）
+    let data_dir = app
+        .path()
+        .app_local_data_dir()
+        .inspect_err(|error| tracing::warn!("取不到 WebView2 的数据目录，用它默认的：{error}"))
+        .ok();
+    let environment = webview_env::create(data_dir.as_deref(), debug_port)?;
+    let mut builder = tauri::WebviewWindowBuilder::from_config(app, config)?
+        .with_environment(environment)
+        .on_navigation(move |url| {
             let own = dropped_files::source_allowed(url.as_str(), &allowed);
             if !own {
                 tracing::warn!("拦下了一次跳到别的页面的导航");
             }
             own
         });
-    if let Some(port) = webview_debug_port() {
+    if let Some(port) = debug_port {
         tracing::warn!("WebView2 的远程调试端口开在 {port}，只应在测试时使用");
-        builder = builder
-            .additional_browser_args(&format!(
-                "{WEBVIEW_DEFAULT_ARGS} --remote-debugging-port={port}"
-            ))
-            // 测试时窗口不抢焦点：在开发机上跑测试，不能把正在用电脑的人的键盘输入截过来。
-            .focused(false);
+        // 测试时窗口不抢焦点：在开发机上跑测试，不能把正在用电脑的人的键盘输入截过来。
+        builder = builder.focused(false);
     }
     let window = builder.build()?;
     // 拖进窗口的 PDF（《用户手册》第 4 节）：只收应用自己的页面发来的，来源和读瓦片的一样。

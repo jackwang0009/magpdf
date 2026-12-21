@@ -86,6 +86,9 @@ windows = { version = "0.62", features = [
   "Win32_System_Kernel",
   "Win32_Storage_FileSystem",
   "Win32_System_Registry",
+  # 自己建 WebView2 环境（崩溃转储不发给微软）：COM 初始化、当前用户的界面语言
+  "Win32_System_Com",
+  "Win32_Globalization",
 ] }
 
 # 桌面外壳（方案 3.4）：Tauri 2，界面跑在系统自带的 WebView2 里。文件对话框由主进程用 rfd 弹（方案 3.1），

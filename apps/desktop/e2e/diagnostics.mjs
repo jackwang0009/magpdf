@@ -12,7 +12,8 @@
  *   - 再导出一份“附上当前文档”的：包里的文档就是磁盘上最后保存的那一份（有没保存的修改也是这一份）；
  *     从没保存过的新文档附不了，灰着并说明原因；
  *   - “关于”：名字、版本、PDFium、ONNX Runtime；第三方许可在程序旁边没有声明文件时说“安装版里才有”，
- *     有时显示全文（约 1 MB），打开和滚动都不卡。
+ *     有时显示全文（约 1 MB），打开和滚动都不卡；
+ *   - WebView2 自己的崩溃转储只留在本机：它的崩溃库里“允许上传”是关着的（`webview_env.rs`）。
  * 崩溃转储本身（引擎故意崩溃一次，转储里没有私密内容）在 engine/magpdf-engine-proc/tests/crash_dump.rs 里测：
  * 发布版里没有让引擎崩溃的开关，这里测不了。
  *
@@ -294,6 +295,16 @@ async function exportBundle(page, { attach }) {
   await dialog.waitFor({ state: 'detached', timeout: 5_000 });
   assert.ok(!existsSync(`${exportPath}.part`), '导出之后不留 .part 临时文件');
   return { rows, intro, warning, done, status, bytes: readFileSync(exportPath) };
+}
+
+/**
+ * WebView2 的崩溃库（Crashpad）允不允许上传转储。开关记在 `settings.dat` 里：开头 4 个字节是标记 `sdPC`，
+ * 第 8 个字节起是 32 位的选项，最低一位是“允许上传”。这是 WebView2 内部的文件，标记变了就报错，不当成没问题。
+ */
+function webviewUploadsCrashes(userDataDir) {
+  const settings = readFileSync(join(userDataDir, 'EBWebView', 'Crashpad', 'settings.dat'));
+  assert.equal(settings.toString('latin1', 0, 4), 'sdPC', 'WebView2 崩溃库的设置文件换了格式');
+  return (settings.readUInt32LE(8) & 1) === 1;
 }
 
 writeFileSync(pdf, featurePdf());
@@ -712,6 +723,14 @@ try {
   }
   await about.getByRole('button', { name: '关闭', exact: true }).click();
   await about.waitFor({ state: 'detached', timeout: 5_000 });
+
+  // WebView2 崩溃了也不把转储发给微软。放在最后查：刚启动时设置文件可能还没写好
+  assert.equal(
+    webviewUploadsCrashes(join(scratch, 'webview')),
+    false,
+    'WebView2 的崩溃转储会发给微软',
+  );
+  result.webviewUploadsCrashes = false;
 
   // 退出：日志里没有新增的私密内容（再查一遍磁盘上的日志）
   await browser.close();
