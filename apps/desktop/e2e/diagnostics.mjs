@@ -22,7 +22,8 @@
  * 环境变量：
  *   MAGPDF_DESKTOP_BIN    被测的可执行文件，默认 target/release/magpdf-desktop.exe；引擎要在同一个目录
  *   MAGPDF_NOTICES_FILE   测“第三方许可”用的声明文件，默认 target/installer/THIRD-PARTY-NOTICES.txt
- *                         （node scripts/generate-notices.mjs 生成）；测的时候临时复制到程序旁边，测完删掉
+ *                         （node scripts/generate-notices.mjs 生成）；测的时候临时复制到程序旁边，测完删掉。
+ *                         程序旁边本来就有声明文件（拿 target/installer/staging 里的程序测）时先挪开，测完放回去
  *
  * 结果打印成一行 JSON。测试窗口不抢焦点，不动真实的鼠标键盘；数据目录在临时目录里，不碰真实的 %LOCALAPPDATA%\MagPDF。
  */
@@ -296,10 +297,6 @@ async function exportBundle(page, { attach }) {
 }
 
 writeFileSync(pdf, featurePdf());
-if (existsSync(noticesBeside)) {
-  // 上一次没跑完留下的
-  rmSync(noticesBeside, { force: true });
-}
 const { app, port, scratch } = await launchApp(appBin, [pdf], {
   env: { MAGPDF_DIAG_EXPORT: exportPath },
 });
@@ -315,8 +312,14 @@ const liveLines = () =>
     : [];
 let browser;
 let placedNotices = false;
+/** 程序旁边本来就有的声明文件的内容；没有是 null。 */
+let originalNotices = null;
 const result = {};
 try {
+  if (existsSync(noticesBeside)) {
+    originalNotices = readFileSync(noticesBeside);
+    rmSync(noticesBeside, { force: true });
+  }
   const connection = await connect(port);
   browser = connection.browser;
   const { page } = connection;
@@ -732,7 +735,8 @@ try {
 } finally {
   await browser?.close().catch(() => undefined);
   app.kill();
-  if (placedNotices) rmSync(noticesBeside, { force: true });
+  if (originalNotices) writeFileSync(noticesBeside, originalNotices);
+  else if (placedNotices) rmSync(noticesBeside, { force: true });
   try {
     chmodSync(pdf, 0o666);
   } catch {
