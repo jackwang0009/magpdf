@@ -20,6 +20,12 @@ fn two_ids(session: &mut Session<'_>) -> [ObjectId; 2] {
     [ids[0], ids[1]]
 }
 
+/// 这个对象用的字体名。做页面用的黑体一类的字体随机器不同（有黑体的是 SimHei，GitHub 的 Windows 机器上没有，用的是微软雅黑），
+/// 所以“同一款字体”拿改字之前中文对象的字体比，不写死名字。
+fn font_of(session: &mut Session<'_>, id: ObjectId) -> String {
+    session.text_info(id).unwrap().font
+}
+
 #[test]
 fn a_chinese_object_and_an_english_object_are_one_line() {
     with_runs(300.0, 100.0, &bill_of_lading(), |_, session| {
@@ -103,6 +109,7 @@ fn a_missing_chinese_character_is_added_from_the_same_font() {
         let [zh, en] = two_ids(session);
         let before = render(session, 2.0);
         let en_matrix = matrix_of(session, en);
+        let zh_font = font_of(session, zh);
         let outcome = edit_line(session, zh, "提货号 BL-0042");
         assert_eq!(
             (outcome.tier, outcome.font_replaced),
@@ -115,7 +122,7 @@ fn a_missing_chinese_character_is_added_from_the_same_font() {
             object_texts(session),
             [(zh, "提货号".to_owned()), (en, "BL-0042".to_owned())]
         );
-        assert_eq!(session.text_info(zh).unwrap().font, "SimHei");
+        assert_eq!(font_of(session, zh), zh_font);
         assert_eq!(matrix_of(session, en), en_matrix, "宽度没变，英文对象不动");
         assert!(
             untouched_in(session, en, &before, 100.0),
@@ -140,11 +147,12 @@ fn chinese_typed_after_english_is_a_new_object_in_the_chinese_font() {
         let snapshot = Snapshot::take(session);
         let before = render(session, 2.0);
         let en_matrix = matrix_of(session, en);
+        let zh_font = font_of(session, zh);
         let outcome = edit_line(session, en, "提单号 BL-0042上海");
         assert_eq!(outcome.tier, 3);
         assert!(outcome.font_replaced);
         assert_eq!(outcome.substituted, ['上', '海']);
-        assert_eq!(outcome.substitute_font.as_deref(), Some("SimHei"));
+        assert_eq!(outcome.substitute_font.as_deref(), Some(zh_font.as_str()));
         assert_eq!(outcome.ids.len(), 3);
         assert_eq!(&outcome.ids[..2], &[zh, en]);
         let added = outcome.ids[2];
@@ -152,7 +160,7 @@ fn chinese_typed_after_english_is_a_new_object_in_the_chinese_font() {
         let order: Vec<ObjectId> = all_objects(session).into_iter().map(|o| o.id).collect();
         assert_eq!(order, [zh, en, added]);
         assert_eq!(session.text_info(added).unwrap().text, "上海");
-        assert_eq!(session.text_info(added).unwrap().font, "SimHei");
+        assert_eq!(font_of(session, added), zh_font);
         // 接在英文后面：英文的右边（62 + “BL-0042” 的宽）
         let en_right = 62.0 + 12.0 * 3780.0 / 1000.0;
         close(matrix_of(session, added).e, en_right, "新对象的左边");
@@ -182,8 +190,9 @@ fn chinese_typed_after_english_is_a_new_object_in_the_chinese_font() {
 fn english_typed_into_a_chinese_run_uses_the_chinese_font() {
     with_runs(300.0, 100.0, &bill_of_lading(), |lib, session| {
         let [zh, en] = two_ids(session);
-        let Some(typed) = face_width("SimHei", "MagPDF ", 12.0) else {
-            return skip("没有黑体");
+        let zh_font = font_of(session, zh);
+        let Some(typed) = face_width(&zh_font, "MagPDF ", 12.0) else {
+            return skip(&format!("系统字体里找不到 {zh_font}"));
         };
         let before = render(session, 2.0);
         let outcome = edit_line(session, zh, "提单号 MagPDF BL-0042");
@@ -229,8 +238,9 @@ fn english_typed_into_a_chinese_run_uses_the_chinese_font() {
 fn english_typed_right_after_chinese_joins_the_chinese_object() {
     with_runs(300.0, 100.0, &bill_of_lading(), |lib, session| {
         let [zh, en] = two_ids(session);
-        let Some(typed) = face_width("SimHei", "MagPDF", 12.0) else {
-            return skip("没有黑体");
+        let zh_font = font_of(session, zh);
+        let Some(typed) = face_width(&zh_font, "MagPDF", 12.0) else {
+            return skip(&format!("系统字体里找不到 {zh_font}"));
         };
         let outcome = edit_line(session, zh, "提单号MagPDF BL-0042");
         assert_eq!(outcome.ids, [zh, en], "{outcome:?}");
