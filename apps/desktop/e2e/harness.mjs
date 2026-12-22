@@ -4,7 +4,7 @@
  */
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -756,4 +756,187 @@ export async function clickMenu(page, menu, label) {
       has: page.locator('.mg-menu-label', { hasText: label }),
     })
     .click();
+}
+
+// ---- 套打的端到端测试（overlay.mjs、overlay-fields.mjs、overlay-fill.mjs）共用的几个函数 ----
+
+/** 文件 > 新建套打模板…，等对话框出来（选底图用环境变量 `MAGPDF_OVERLAY_BASE` 指定的文件）。 */
+export async function openOverlayDialog(page) {
+  await clickMenu(page, '文件', '新建套打模板…');
+  const dialog = page.locator('dialog.mg-overlay-dialog');
+  await dialog.waitFor({ timeout: 15_000 });
+  return dialog;
+}
+
+/** 按住左键从第 1 页上一点拖到另一点（页面坐标，mm，左上角为原点）。 */
+export async function dragOnPage(page, from, to) {
+  const a = await pageToScreen(page, (from.x * 72) / 25.4, (from.y * 72) / 25.4);
+  const b = await pageToScreen(page, (to.x * 72) / 25.4, (to.y * 72) / 25.4);
+  await page.mouse.move(a.x, a.y);
+  await page.mouse.down();
+  await page.mouse.move((a.x + b.x) / 2, (a.y + b.y) / 2, { steps: 4 });
+  await page.mouse.move(b.x, b.y, { steps: 4 });
+  await page.mouse.up();
+}
+
+/** 有框的文本在画布上的编辑框。 */
+export const TEXT_BOX_EDITOR = 'textarea.mg-canvas-text-box';
+
+/** 文字工具（已经选着）拖出一个格子（mm），等编辑框开好；返回编辑框。 */
+export async function dragTextBox(page, cell) {
+  await dragOnPage(page, cell, { x: cell.x + cell.width, y: cell.y + cell.height });
+  const editor = page.locator(TEXT_BOX_EDITOR);
+  await waitFor(
+    '编辑框开了，是空的',
+    async () => (await editor.count()) === 1 && (await editor.inputValue()) === '',
+    5_000,
+  );
+  return editor;
+}
+
+/**
+ * 活动文档第 1 页上一块（mm，左上角为原点；`pageHeight` 是页高 mm）里深色像素的外框（mm，页面坐标）；没有深色的
+ * 是 null。用引擎按 200 dpi 渲染，格子的红线不算深色。
+ */
+export async function darkBounds(page, area, pageHeight) {
+  const doc = await engineDoc(page);
+  const dpi = 200;
+  const points = (mm) => (mm * 72) / 25.4;
+  const region = await engineRequest(page, 'render.region', {
+    docId: doc.docId,
+    pageId: doc.pageIds[0],
+    rect: [
+      points(area.x),
+      points(pageHeight - area.y - area.height),
+      points(area.x + area.width),
+      points(pageHeight - area.y),
+    ],
+    dpi,
+  });
+  const box = await page.evaluate(async (png) => {
+    const bytes = Uint8Array.from(atob(png), (c) => c.charCodeAt(0));
+    const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
+    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+    const context = canvas.getContext('2d');
+    context.drawImage(bitmap, 0, 0);
+    const { data, width } = context.getImageData(0, 0, bitmap.width, bitmap.height);
+    let found = null;
+    for (let i = 0; i < data.length; i += 4) {
+      // 按最亮的通道看：格子的红线不算深色
+      if (Math.max(data[i], data[i + 1], data[i + 2]) > 100) continue;
+      const x = (i / 4) % width;
+      const y = Math.floor(i / 4 / width);
+      found = found
+        ? {
+            left: Math.min(found.left, x),
+            top: Math.min(found.top, y),
+            right: Math.max(found.right, x + 1),
+            bottom: Math.max(found.bottom, y + 1),
+          }
+        : { left: x, top: y, right: x + 1, bottom: y + 1 };
+    }
+    return found;
+  }, region.png);
+  if (!box) return null;
+  const mm = (pixels) => (pixels * 25.4) / dpi;
+  return {
+    left: area.x + mm(box.left),
+    top: area.y + mm(box.top),
+    right: area.x + mm(box.right),
+    bottom: area.y + mm(box.bottom),
+  };
+}
+
+/** 把现在的文档存储为模板，名称填 `name`。 */
+export async function saveAsTemplate(page, name) {
+  await clickMenu(page, '文件', '存储为模板…');
+  const dialog = page.locator('dialog', { has: page.locator('.mg-template-fields') });
+  await dialog.waitFor({ timeout: 10_000 });
+  await dialog.locator('.mg-template-fields input').first().fill(name);
+  await dialog.locator('button[type="submit"]').click();
+  await dialog.waitFor({ state: 'detached', timeout: 20_000 });
+}
+
+/** Ctrl+N，从“我的模板”里名称含 `name` 的那张新建，等对话框关掉。 */
+export async function newFromTemplate(page, name) {
+  await page.keyboard.press('Control+n');
+  const dialog = page.locator('dialog.mg-new-dialog');
+  await dialog.waitFor({ timeout: 10_000 });
+  await dialog.locator('label.mg-new-group', { hasText: '我的模板' }).click();
+  await dialog.locator('.mg-template-card', { hasText: name }).click();
+  await dialog.getByRole('button', { name: '新建', exact: true }).click();
+  await dialog.waitFor({ state: 'detached', timeout: 20_000 });
+}
+
+/**
+ * 打印对话框已经开着：换到打印到文件的打印机，`paper` 给了就选名字以它开头的纸张，等预览里有字（`onPreview`
+ * 拿到预览里各种颜色的占比看一眼），等条码检查查完，打印，等文件写到 `output`（主进程要带
+ * `MAGPDF_PRINT_OUTPUT`）。机器上没有这台打印机时关掉对话框，返回 false。
+ */
+export async function printFromDialog(page, output, options = {}) {
+  const { printer = 'Microsoft Print to PDF', paper, onPreview } = options;
+  const dialog = page.locator('.mg-print-dialog');
+  await dialog.waitFor({ timeout: 10_000 });
+  const printers = dialog.locator('select').first();
+  await waitFor(
+    '打印机列表有了',
+    async () => (await printers.locator('option').count()) > 0,
+    10_000,
+  );
+  const names = await printers.locator('option').allTextContents();
+  if (!names.some((name) => name.includes(printer))) {
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'detached', timeout: 10_000 });
+    return false;
+  }
+  await printers.selectOption(printer);
+  if (paper) {
+    const sizes = dialog.getByLabel('纸张', { exact: true });
+    const label = await waitFor(
+      `纸张里有 ${paper}`,
+      async () =>
+        (await sizes.locator('option').allTextContents()).find((text) => text.startsWith(paper)),
+      10_000,
+    );
+    await sizes.selectOption({ label });
+  }
+  const preview = dialog.locator('.mg-print-sheet img');
+  const colors = await waitFor(
+    '预览里有字',
+    async () => {
+      if ((await dialog.locator('.mg-print-stale').count()) > 0) return null;
+      const src = (await preview.count()) > 0 ? await preview.getAttribute('src') : null;
+      if (!src?.startsWith('data:image/png;base64,')) return null;
+      const found = await colorShares(page, src.slice('data:image/png;base64,'.length));
+      return found.dark > 0 ? found : null;
+    },
+    20_000,
+    100,
+  );
+  await onPreview?.(colors);
+  await waitFor(
+    '条码检查查完',
+    async () =>
+      (await dialog.locator('.mg-print-check-headline').allTextContents()).join('') ===
+      '没有找到条码。',
+    60_000,
+    100,
+  );
+  await dialog.locator('button[type="submit"]').click();
+  await dialog.waitFor({ state: 'detached', timeout: 15_000 });
+  let last = -1;
+  await waitFor(
+    '输出文件写完',
+    async () => {
+      if (!existsSync(output)) return null;
+      const size = statSync(output).size;
+      if (size > 0 && size === last) return size;
+      last = size;
+      await sleep(400);
+      return null;
+    },
+    30_000,
+    200,
+  );
+  return true;
 }

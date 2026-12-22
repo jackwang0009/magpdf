@@ -13,9 +13,18 @@ export interface PanelFrameProps {
   readonly icon?: IconName;
   readonly className?: string;
   readonly onKeyDown?: KeyboardEventHandler<HTMLDivElement>;
+  /** 底部固定的一排，不跟着内容滚动 */
+  readonly footer?: ReactNode;
 }
 
-export function PanelFrame({ children, toolbar, icon, className, onKeyDown }: PanelFrameProps) {
+export function PanelFrame({
+  children,
+  toolbar,
+  icon,
+  className,
+  onKeyDown,
+  footer,
+}: PanelFrameProps) {
   return (
     <div className={className ? 'mg-panel ' + className : 'mg-panel'} onKeyDown={onKeyDown}>
       {toolbar ? (
@@ -25,6 +34,7 @@ export function PanelFrame({ children, toolbar, icon, className, onKeyDown }: Pa
         </div>
       ) : null}
       <div className="mg-panel-body">{children}</div>
+      {footer}
     </div>
   );
 }

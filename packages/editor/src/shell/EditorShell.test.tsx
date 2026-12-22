@@ -14,7 +14,7 @@ import { canvasRegistry } from '../canvas/canvasController';
 import type { CanvasController } from '../canvas/canvasController';
 import type { TileProvider } from '../canvas/tileProvider';
 import { COMPONENT_DEFAULTS, mockComponentObject } from '../document/components';
-import type { DocumentEditor } from '../document/documentEditor';
+import type { DocumentEditor, EditFeedback } from '../document/documentEditor';
 import type { PageObject } from '../document/types';
 import { format, t } from '../i18n';
 import { createEditorStore, editorStore } from '../store/editorStore';
@@ -605,6 +605,159 @@ describe('外壳：新建对话框', () => {
     expect(newDialog()).toBeNull();
     expect(store.getState().statusMessage).toBeNull();
   });
+
+  // 工作台里的“填写”页接的是全局的 store
+  describe('套打模板', () => {
+    afterEach(() => {
+      act(() => {
+        for (const id of [...editorStore.getState().documentOrder]) {
+          editorStore.getState().closeDocument(id);
+        }
+        editorStore.getState().clearFillRequest();
+      });
+    });
+
+    const entry = (id: string, overlay: boolean): TemplateEntry => ({
+      ...CARTON,
+      id,
+      name: id,
+      builtin: false,
+      overlay,
+    });
+
+    /** 从模板新建出来的文档：有底图、两个有框的文本。 */
+    function hostWithForms() {
+      const boxed = (id: string, y: number): PageObject =>
+        mockComponentObject(
+          id,
+          'text',
+          { ...COMPONENT_DEFAULTS.text, content: '', extra: { boxWidth: 150 } },
+          { x: 50, y },
+        );
+      const templates: TemplateHost = {
+        list: () => Promise.resolve([entry('空运单', true), entry('合同', false)]),
+        create: (source) => {
+          const id = source.kind === 'template' ? source.id : 'blank';
+          editorStore.getState().openDocument({
+            id: `new-${id}`,
+            name: id,
+            dirty: false,
+            version: 0,
+            pages: [
+              {
+                index: 0,
+                width: 600,
+                height: 800,
+                objects: [
+                  {
+                    id: 'bg',
+                    type: 'image',
+                    name: '套打底图',
+                    bbox: { x: 0, y: 0, width: 600, height: 800 },
+                    backdrop: true,
+                  },
+                  boxed('second', 300),
+                  boxed('first', 100),
+                ],
+              },
+            ],
+          });
+          return Promise.resolve();
+        },
+        store: () => Promise.reject(new Error('这个用例用不到')),
+      };
+      return { ...hostWith(undefined, []), templates } satisfies EditorHost;
+    }
+
+    const fillPanel = () => document.querySelector('.mg-fill-panel');
+    const fields = () => [...document.querySelectorAll<HTMLElement>('[data-fill-key]')];
+
+    async function createFrom(name: string, host: EditorHost = hostWithForms()) {
+      await mount({ host, store: editorStore });
+      await pressNew();
+      await settle();
+      choose(t.templates.groups.mine);
+      const card = [...document.querySelectorAll<HTMLButtonElement>('.mg-template-card')].find(
+        (button) => button.querySelector('.mg-template-card-name')?.textContent === name,
+      );
+      act(() => card!.click());
+      submit();
+      await settle();
+    }
+
+    it('从套打模板新建：切到“填写”，光标在第一项；在别处按 Tab 回到格子里，不收面板', async () => {
+      await createFrom('空运单');
+      await vi.waitFor(async () => {
+        await settle();
+        expect(document.activeElement).toBe(fields()[0]);
+      });
+      expect(fillPanel()).not.toBeNull();
+      expect(fields()).toHaveLength(2);
+      expect(editorStore.getState().documents['new-空运单']!.fillFocus).toBe('first');
+
+      act(() => fields()[0]!.blur());
+      const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+      act(() => {
+        document.body.dispatchEvent(tab);
+      });
+      await vi.waitFor(async () => {
+        await settle();
+        expect(document.activeElement).toBe(fields()[0]);
+      });
+      expect(tab.defaultPrevented).toBe(true);
+      expect(editorStore.getState().panelsHidden).toBe(false);
+    });
+
+    it('别的模板新建不切到“填写”', async () => {
+      await createFrom('合同');
+      expect(editorStore.getState().documentOrder).toEqual(['new-合同']);
+      expect(fillPanel()).toBeNull();
+      expect(editorStore.getState().fillRequest).toBeNull();
+    });
+
+    it('格子里写了一半时点窗口的关闭按钮：先把字交掉，再问要不要保存', async () => {
+      let requestExit: () => void = () => undefined;
+      const updates: unknown[] = [];
+      let exited = false;
+      const host: EditorHost = {
+        ...hostWithForms(),
+        documentEditor: () =>
+          ({
+            updateComponent: (id: string, values: object, feedback?: EditFeedback) => {
+              updates.push(values);
+              editorStore.getState().updateComponent('new-空运单', id, values);
+              feedback?.done?.();
+            },
+          }) as unknown as DocumentEditor,
+        saveDocument: () => Promise.resolve(true),
+        onExitRequest: (listener) => {
+          requestExit = listener;
+          return () => undefined;
+        },
+        exit: () => {
+          exited = true;
+        },
+      };
+      await createFrom('空运单', host);
+      await vi.waitFor(async () => {
+        await settle();
+        expect(document.activeElement).toBe(fields()[0]);
+      });
+      const input = fields()[0] as HTMLTextAreaElement;
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+      act(() => {
+        setter.call(input, '收货人');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => {
+        requestExit();
+        for (let i = 0; i < 3; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(updates).toEqual([{ content: '收货人' }]);
+      expect(document.querySelector('[role="alertdialog"]')).not.toBeNull();
+      expect(exited).toBe(false);
+    });
+  });
 });
 
 describe('外壳：编辑文字时的按键', () => {
@@ -881,6 +1034,52 @@ describe('外壳：编辑文字时的按键', () => {
       calls.length = 0;
       expect(await press(inDialog)).toBe(false);
       expect(calls).toEqual([]);
+    } finally {
+      input.remove();
+      dialog.remove();
+    }
+  });
+
+  it('面板的输入框里写了一半时点窗口的关闭按钮：先失焦再看有没有没保存的；对话框里的输入框不管', async () => {
+    const calls: string[] = [];
+    let requestExit: () => void = () => undefined;
+    const store = createEditorStore();
+    store.getState().openDocument(snapshot('engine-1'));
+    const host: EditorHost = {
+      ...hostWith(undefined, ['engine-1']),
+      waitForEdits: () => {
+        calls.push('wait');
+        return Promise.resolve();
+      },
+      onExitRequest: (listener) => {
+        requestExit = listener;
+        return () => undefined;
+      },
+      exit: () => calls.push('exit'),
+    };
+    await mount({ host, store });
+    const input = document.createElement('input');
+    input.addEventListener('blur', () => calls.push('blur'));
+    const dialog = document.createElement('div');
+    dialog.setAttribute('role', 'dialog');
+    const inDialog = document.createElement('input');
+    inDialog.addEventListener('blur', () => calls.push('dialog blur'));
+    dialog.append(inDialog);
+    document.body.append(input, dialog);
+    const close = async (target: HTMLElement) => {
+      target.focus();
+      await act(async () => {
+        requestExit();
+        for (let i = 0; i < 3; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    };
+    try {
+      await close(inDialog);
+      expect(calls).toEqual(['wait', 'exit']);
+      inDialog.blur();
+      calls.length = 0;
+      await close(input);
+      expect(calls).toEqual(['blur', 'wait', 'exit']);
     } finally {
       input.remove();
       dialog.remove();

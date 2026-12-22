@@ -1,5 +1,6 @@
-import { useEffect } from 'react';
+import { useEffect, useMemo } from 'react';
 import { componentName } from '../document/components';
+import { fillSummary } from '../document/fillFields';
 import { autoOcrDone } from '../document/ocr';
 import { jobWords } from '../engine/jobWords';
 import { format, t } from '../i18n';
@@ -43,6 +44,9 @@ export function StatusBar() {
 
   const pageIndex = doc?.currentPage ?? 0;
   const page = doc?.snapshot.pages[pageIndex];
+  // 套打文档：填了几项、几项放不下
+  const pages = doc?.snapshot.pages;
+  const fill = useMemo(() => (pages ? fillSummary(pages) : null), [pages]);
   const selected = doc?.selection ?? [];
   const objects = page?.objects.filter((o) => selected.includes(o.id)) ?? [];
 
@@ -96,6 +100,15 @@ export function StatusBar() {
             )}`
           : t.documents.none}
       </span>
+      {fill ? (
+        <>
+          <span className="mg-status-sep" />
+          <span className="mg-status-fill">
+            {format(t.status.fillCount, { filled: fill.filled, total: fill.total })}
+            {fill.overflow > 0 ? format(t.status.fillOverflow, { n: fill.overflow }) : ''}
+          </span>
+        </>
+      ) : null}
       <span className="mg-status-grow" />
       {statusMessage ? (
         <span

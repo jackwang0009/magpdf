@@ -19,13 +19,12 @@
  * 用法：node e2e/overlay.mjs。结果打印成一行 JSON，截图存到 tests/out/e2e/overlay-*.png。
  */
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
   cleanUp,
   clickMenu,
-  colorShares,
   connect,
   editSettled,
   engineDoc,
@@ -33,10 +32,13 @@ import {
   engineTry,
   isRunning,
   launchApp,
+  openOverlayDialog,
   pageColors,
   pageToScreen,
   parkMouse,
+  printFromDialog,
   repo,
+  saveAsTemplate,
   sleep,
   tilesSettled,
   vectorPdf,
@@ -48,7 +50,6 @@ const appBin = resolve(
 );
 const shots = join(repo, 'tests/out/e2e');
 mkdirSync(shots, { recursive: true });
-const PRINTER = 'Microsoft Print to PDF';
 const MM = 72 / 25.4;
 const A4 = { width: 210, height: 297 };
 /** 单据在 A4 上的位置（mm，左上角为原点）。 */
@@ -124,14 +125,6 @@ function assertBackdrop(doc, size, what) {
     },
     `${what}：最下面是底图，锁定、点不中`,
   );
-}
-
-/** 文件 > 新建套打模板…，等对话框出来。 */
-async function openOverlayDialog(page) {
-  await clickMenu(page, '文件', '新建套打模板…');
-  const dialog = page.locator('dialog.mg-overlay-dialog');
-  await dialog.waitFor({ timeout: 15_000 });
-  return dialog;
 }
 
 const scratch = mkdtempSync(join(tmpdir(), 'magpdf-e2e-'));
@@ -263,12 +256,7 @@ async function main() {
     await tilesSettled(page, 1);
 
     // 6. 存储为模板，再从它新建：卡片上有“套打”，新文档里底图还在、还是锁定的
-    await clickMenu(page, '文件', '存储为模板…');
-    const store = page.locator('dialog', { has: page.locator('.mg-template-fields') });
-    await store.waitFor({ timeout: 10_000 });
-    await store.locator('.mg-template-fields input').first().fill('提单套打');
-    await store.locator('button[type="submit"]').click();
-    await store.waitFor({ state: 'detached', timeout: 20_000 });
+    await saveAsTemplate(page, '提单套打');
     await page.keyboard.press('Control+n');
     const fresh = page.locator('dialog.mg-new-dialog');
     await fresh.waitFor({ timeout: 10_000 });
@@ -355,63 +343,17 @@ async function main() {
 /** 打印活动文档到 `printed`；没有这台打印机时跳过，`hasPrinter` 变成假。 */
 async function printToFile(page) {
   await clickMenu(page, '文件', '打印…');
-  const dialog = page.locator('.mg-print-dialog');
-  await dialog.waitFor({ timeout: 10_000 });
-  const printers = dialog.locator('select').first();
-  await waitFor(
-    '打印机列表有了',
-    async () => (await printers.locator('option').count()) > 0,
-    10_000,
-  );
-  const names = await printers.locator('option').allTextContents();
-  if (!names.some((name) => name.includes(PRINTER))) {
+  const done = await printFromDialog(page, printed, {
+    onPreview: async (colors) => {
+      summary.preview = colors;
+      assert.equal(colors.red, 0, '打印预览里没有底图');
+      await page.screenshot({ path: join(shots, 'overlay-print.png') });
+    },
+  });
+  if (!done) {
     hasPrinter = false;
-    console.log(`跳过打印：这台机器上没有 ${PRINTER}`);
-    await page.keyboard.press('Escape');
-    await dialog.waitFor({ state: 'detached', timeout: 10_000 });
-    return;
+    console.log('跳过打印：这台机器上没有 Microsoft Print to PDF');
   }
-  await printers.selectOption(PRINTER);
-  const preview = dialog.locator('.mg-print-sheet img');
-  const colors = await waitFor(
-    '预览里有字',
-    async () => {
-      if ((await dialog.locator('.mg-print-stale').count()) > 0) return null;
-      const src = (await preview.count()) > 0 ? await preview.getAttribute('src') : null;
-      if (!src?.startsWith('data:image/png;base64,')) return null;
-      const found = await colorShares(page, src.slice('data:image/png;base64,'.length));
-      return found.dark > 0 ? found : null;
-    },
-    20_000,
-    100,
-  );
-  summary.preview = colors;
-  assert.equal(colors.red, 0, '打印预览里没有底图');
-  await page.screenshot({ path: join(shots, 'overlay-print.png') });
-  await waitFor(
-    '条码检查查完',
-    async () =>
-      (await dialog.locator('.mg-print-check-headline').allTextContents()).join('') ===
-      '没有找到条码。',
-    60_000,
-    100,
-  );
-  await dialog.locator('button[type="submit"]').click();
-  await dialog.waitFor({ state: 'detached', timeout: 15_000 });
-  let last = -1;
-  await waitFor(
-    '输出文件写完',
-    async () => {
-      if (!existsSync(printed)) return null;
-      const size = statSync(printed).size;
-      if (size > 0 && size === last) return size;
-      last = size;
-      await sleep(400);
-      return null;
-    },
-    30_000,
-    200,
-  );
 }
 
 /** 打出来的 PDF 再开一个实例打开：有字，没有一个红像素。 */

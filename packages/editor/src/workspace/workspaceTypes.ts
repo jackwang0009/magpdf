@@ -6,6 +6,7 @@ export type WorkspaceId = 'basic' | 'freight';
 /** 停靠面板 id；文档面板另用 `doc:<文档 id>` */
 export type PanelId =
   | 'components'
+  | 'fill'
   | 'properties'
   | 'character'
   | 'paragraph'
@@ -20,6 +21,7 @@ export type PanelId =
 
 export const PANEL_IDS: readonly PanelId[] = [
   'components',
+  'fill',
   'properties',
   'character',
   'paragraph',

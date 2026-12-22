@@ -64,7 +64,7 @@ function leaf(
   extra: Partial<WorkspaceGroupState> = {},
 ): WorkspaceGridNode {
   const data: WorkspaceGroupState = { id, views: [...views], ...extra };
-  if (views.length > 0) data.activeView = views[0]!;
+  if (views.length > 0) data.activeView ??= views[0]!;
   return { type: 'leaf', data, size };
 }
 
@@ -120,12 +120,12 @@ export function stripPanelState(): SerializedDockview['panels'][string] {
   return { id: STRIP_PANEL_ID, contentComponent: 'strip', title: '' };
 }
 
-/** 「货代单证」：组件面板展开在左，属性在右上，图层/页面/历史记录/导航器在右下 */
+/** 「货代单证」：组件面板展开在左，填写和属性在右上（默认看属性），图层/页面/历史记录/导航器在右下 */
 function freightWorkspace(size: WorkspaceSize): WorkspaceLayout {
   const widths: SideWidths = { components: COMPONENT_PANEL_WIDTH, rightDock: RIGHT_DOCK_WIDTH };
   const center = Math.max(200, size.width - widths.components - widths.rightDock);
   const topHeight = Math.round(size.height * RIGHT_TOP_SHARE);
-  const rightTop: PanelId[] = ['properties', 'character', 'paragraph'];
+  const rightTop: PanelId[] = ['fill', 'properties', 'character', 'paragraph'];
   const rightBottom: PanelId[] = ['layers', 'pages', 'history', 'navigator'];
   const dockview: SerializedDockview = {
     grid: {
@@ -136,6 +136,7 @@ function freightWorkspace(size: WorkspaceSize): WorkspaceLayout {
           branch(
             [
               leaf(RIGHT_TOP_GROUP_ID, rightTop, topHeight, {
+                activeView: 'properties',
                 constraints: SIDE_PANEL_CONSTRAINTS,
               }),
               leaf(RIGHT_BOTTOM_GROUP_ID, rightBottom, size.height - topHeight, {
@@ -164,18 +165,21 @@ function freightWorkspace(size: WorkspaceSize): WorkspaceLayout {
   };
 }
 
-/** 「基础」：组件面板折叠成图标条，右侧一个面板组（属性、图层、页面、历史记录） */
+/** 「基础」：组件面板折叠成图标条，右侧一个面板组（填写、属性、图层、页面、历史记录，默认看属性） */
 function basicWorkspace(size: WorkspaceSize): WorkspaceLayout {
   const widths: SideWidths = { components: COMPONENT_PANEL_WIDTH, rightDock: RIGHT_DOCK_WIDTH };
   const center = Math.max(200, size.width - ICON_STRIP_WIDTH - widths.rightDock);
-  const right: PanelId[] = ['properties', 'layers', 'pages', 'history'];
+  const right: PanelId[] = ['fill', 'properties', 'layers', 'pages', 'history'];
   const dockview: SerializedDockview = {
     grid: {
       root: branch(
         [
           componentsLeaf('collapsed', widths.components),
           leaf(DOCUMENTS_GROUP_ID, [], center),
-          leaf('right', right, widths.rightDock, { constraints: SIDE_PANEL_CONSTRAINTS }),
+          leaf('right', right, widths.rightDock, {
+            activeView: 'properties',
+            constraints: SIDE_PANEL_CONSTRAINTS,
+          }),
         ],
         size.width,
       ),

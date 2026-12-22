@@ -12,6 +12,7 @@ import { DocumentTab, DocumentsWatermark } from './DocumentTab';
 import { useEditorHost } from './editorHost';
 import { CharacterPanel } from './panels/CharacterPanel';
 import { ComponentsPanel, ComponentStrip } from './panels/ComponentsPanel';
+import { FillPanel } from './panels/FillPanel';
 import { FontsPanel } from './panels/FontsPanel';
 import { LayersPanel } from './panels/LayersPanel';
 import { PagesPanel } from './panels/PagesPanel';
@@ -67,6 +68,7 @@ const Placeholder = ({ name, phase }: { readonly name: string; readonly phase?: 
 const COMPONENTS: Record<string, React.FunctionComponent<IDockviewPanelProps>> = {
   canvas: CanvasPanel as React.FunctionComponent<IDockviewPanelProps>,
   components: ComponentsPanel,
+  fill: FillPanel,
   properties: PropertiesPanel,
   character: CharacterPanel,
   paragraph: ParagraphPanel,

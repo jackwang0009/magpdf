@@ -6,6 +6,7 @@ import { runBenchmark } from '../canvas/benchmark';
 import type { BenchmarkResult } from '../canvas/benchmark';
 import { canvasRegistry } from '../canvas/canvasController';
 import { createMockDocument } from '../document/mockDocument';
+import { overflowingNames } from '../document/fillFields';
 import { describeError } from '../engine/transport';
 import { format, t } from '../i18n';
 import { deleteNow } from '../store/deleteRequest';
@@ -16,7 +17,7 @@ import { defaultShortcutMap, isTextInputTarget } from '../tools/shortcuts';
 import { toolForKey } from '../tools/tools';
 import type { ToolId } from '../tools/tools';
 import type { PanelId, WorkspaceId, WorkspaceLayout } from '../workspace/workspaceTypes';
-import { RIGHT_BOTTOM_GROUP_ID } from '../workspace/workspaceTypes';
+import { RIGHT_BOTTOM_GROUP_ID, RIGHT_TOP_GROUP_ID } from '../workspace/workspaceTypes';
 import {
   builtinWorkspace,
   loadCurrentWorkspaceId,
@@ -280,6 +281,16 @@ export function EditorShell({
       if (checkingClose.current || closingRef.current) return;
       checkingClose.current = true;
       try {
+        // 面板的输入框里写了一半的失焦时才交（点窗口的关闭按钮、Alt+F4 时不会自己失焦），先让它失焦。
+        // 画布上的编辑框在下面提交，对话框里的输入框不管
+        const active = document.activeElement;
+        if (
+          active instanceof HTMLElement &&
+          !active.classList.contains('mg-canvas-text-edit') &&
+          !active.closest('[role="dialog"], dialog')
+        ) {
+          active.blur();
+        }
         for (const id of ids) canvasRegistry.get(id)?.commitTextEdit();
         // 点关闭按钮会让原位输入框失焦，改字命令可能刚排入队列，未保存标记还没更新。
         if (host?.waitForEdits) await Promise.all(ids.map((id) => host.waitForEdits?.(id)));
@@ -420,6 +431,9 @@ export function EditorShell({
           return true;
         case 'window.fontsPanel':
           showInRightDock('fonts');
+          return true;
+        case 'window.fillPanel':
+          showFillPanel();
           return true;
         case 'window.resetWorkspace':
           if (persist) clearSavedWorkspace(persist, workspaceId);
@@ -741,6 +755,37 @@ export function EditorShell({
 
     const showRecognitionPanel = () => showInRightDock('recognition');
 
+    /** “填写”页：和“属性”同一组、排在它前面；开着只是切过去。 */
+    const showFillPanel = () => {
+      const api = apiRef.current;
+      if (!api) return;
+      let panel = api.getPanel('fill');
+      if (!panel) {
+        const properties = api.getPanel('properties');
+        const group =
+          properties?.group ?? api.getGroup(RIGHT_TOP_GROUP_ID) ?? api.getGroup(RIGHT_GROUP);
+        if (!group) {
+          addPanelAtRight('fill');
+          return;
+        }
+        panel = api.addPanel({
+          id: 'fill',
+          component: 'fill',
+          title: panelTitle('fill'),
+          position: {
+            referenceGroup: group.id,
+            index: properties ? Math.max(0, group.panels.indexOf(properties)) : 0,
+          },
+        });
+      }
+      panel.api.setActive();
+      revealTab(panel);
+      const collapsed = store.getState().collapsedPanels;
+      if (collapsed.includes('fill')) {
+        store.getState().setCollapsedPanels(collapsed.filter((id) => id !== 'fill'));
+      }
+    };
+
     /** 菜单“文字 > 字符… / 段落…”：打开面板并切过去；已经开着只是切过去。图标条里不再列它。 */
     const showTextPanel = (id: 'character' | 'paragraph') => {
       openPanel(id);
@@ -831,6 +876,15 @@ export function EditorShell({
         const controller = activeController();
         if (controller?.handleKeyDown(event)) event.preventDefault();
         return;
+      }
+      // “填写”页开着时 Tab 回到格子里走，不收起面板（《交互设计》第 8 节）
+      if (event.key === 'Tab' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        const state = store.getState();
+        if (state.fillViewOpen && state.activeDocumentId) {
+          state.requestFill(state.activeDocumentId, null);
+          event.preventDefault();
+          return;
+        }
       }
       const toolSpec =
         !event.ctrlKey && !event.metaKey && !event.altKey ? toolForKey(event.key) : undefined;
@@ -929,6 +983,12 @@ export function EditorShell({
               templates={host.templates}
               setStatusMessage={(text) => store.getState().setStatusMessage(text)}
               onClose={() => setTemplateDialog(null)}
+              onOverlayCreated={() => {
+                // 从套打模板新建：直接到“填写”，光标在第一项
+                commands.run('window.fillPanel');
+                const id = store.getState().activeDocumentId;
+                if (id) store.getState().requestFill(id, null);
+              }}
             />
           ) : null}
           {host?.templates && templateDialog?.mode === 'store' ? (
@@ -981,6 +1041,9 @@ export function EditorShell({
               currentPage={printTarget.currentPage}
               selectedPages={printTarget.selected}
               pageSizes={printTarget.sizes}
+              overflowing={
+                doc?.snapshot.id === printTarget.id ? overflowingNames(doc.snapshot.pages) : []
+              }
               initialPrinter={lastPrinter.current}
               onPrinterUsed={(printer) => {
                 lastPrinter.current = printer;

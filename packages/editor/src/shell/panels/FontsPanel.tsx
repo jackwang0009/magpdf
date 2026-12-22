@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Icon } from '@magpdf/ui';
 import { canvasRegistry } from '../../canvas/canvasController';
 import { formatPages, mergeFonts, missingCount, pageToShow } from '../../document/fontList';
@@ -8,26 +8,10 @@ import { editorStore, useEditorStore } from '../../store/editorStore';
 import { useEditorHost } from '../editorHost';
 import { PanelFrame } from './PanelFrame';
 import { useDocumentFonts } from './useDocumentFonts';
+import { usePanelVisible } from './usePanelVisible';
+import type { PanelVisibility } from './usePanelVisible';
 
-/** dockview 给面板的 `api` 里用到的两样：面板现在看不看得见（标签页被别的标签盖住时看不见），以及它变了的通知 */
-export interface PanelVisibility {
-  readonly isVisible: boolean;
-  readonly onDidVisibilityChange: (listener: (event: { readonly isVisible: boolean }) => void) => {
-    dispose(): void;
-  };
-}
-
-/** 面板现在看得见吗。没有 `api`（不在 dockview 里）时一直算看得见 */
-function usePanelVisible(api: PanelVisibility | undefined): boolean {
-  const [visible, setVisible] = useState(api?.isVisible ?? true);
-  useEffect(() => {
-    if (!api) return undefined;
-    setVisible(api.isVisible);
-    const subscription = api.onDidVisibilityChange((event) => setVisible(event.isVisible));
-    return () => subscription.dispose();
-  }, [api]);
-  return api ? visible : true;
-}
+export type { PanelVisibility };
 
 /**
  * 字体面板（方案 8.5）：列出文档页面内容里用到的字体，一款一行——名字、状态（已嵌入、子集、标准字体、电脑上有、

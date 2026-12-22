@@ -207,6 +207,9 @@
 .mg-status-pointer {
   font-family: var(--mg-mono-font-family);
 }
+.mg-status-fill {
+  white-space: nowrap;
+}
 /* 提示长、窗口窄的时候自己截成省略号（完整的在 title 里），不把状态栏挤成两行 */
 .mg-status-message {
   color: var(--mg-success);
@@ -2872,6 +2875,10 @@ button.mg-history-step:not(:disabled):hover {
   flex: none;
   height: var(--mg-row-height);
 }
+/* 套打的格子放不下：整个对话框顶上一条 */
+.mg-print-overflow {
+  margin: 10px 10px 0;
+}
 .mg-print-preview {
   display: grid;
   justify-items: center;
@@ -3926,6 +3933,123 @@ button.mg-history-step:not(:disabled):hover {
   .mg-overlay-body {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+/* ---- “填写”页（套打，《交互设计》6.7）：一项一个序号、名称和输入框，底部是打印按钮 ---- */
+.mg-fill-panel > .mg-panel-body {
+  padding: 4px 6px 8px;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--mg-text-muted) 72%, var(--mg-panel)) transparent;
+}
+.mg-fill-panel .mg-empty {
+  line-height: 1.6;
+}
+.mg-fill-page {
+  margin: 8px 0 2px 6px;
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
+  font-weight: 600;
+}
+.mg-fill-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.mg-fill-item {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr);
+  gap: 8px;
+  padding: 5px 6px 6px;
+  border-radius: 4px;
+}
+.mg-fill-item.mg-on {
+  background: color-mix(in srgb, var(--mg-accent) 18%, var(--mg-panel));
+}
+.mg-fill-number {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--mg-control-active);
+  font-size: var(--mg-font-size-small);
+  font-variant-numeric: tabular-nums;
+}
+.mg-fill-item.mg-on .mg-fill-number {
+  background: var(--mg-accent);
+  color: var(--mg-handle-fill);
+}
+.mg-fill-body {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+.mg-fill-name {
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+.mg-fill-item .mg-input {
+  box-sizing: border-box;
+  width: 100%;
+  height: var(--mg-row-height);
+  border-radius: 3px;
+}
+/* 多行文字框高度跟着内容长，最多 5 行，再多就滚动 */
+.mg-fill-item textarea.mg-input {
+  height: auto;
+  min-height: var(--mg-row-height);
+  max-height: calc(5 * 1.5em + 8px);
+  padding-block: 3px;
+  field-sizing: content;
+  line-height: 1.5;
+  overflow-y: auto;
+  resize: none;
+}
+.mg-fill-item select.mg-input,
+.mg-fill-item input.mg-input[type='date'] {
+  color-scheme: dark;
+}
+.mg-fill-item .mg-check-line {
+  align-items: flex-start;
+  margin: 0;
+  line-height: 1.5;
+}
+.mg-fill-item .mg-check-line > svg {
+  flex: none;
+  margin-top: 2px;
+}
+.mg-fill-item .mg-props-readonly {
+  margin: 0;
+}
+.mg-fill-footer {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 8px;
+  border-top: 1px solid var(--mg-line);
+}
+.mg-fill-print {
+  min-width: 72px;
+  height: var(--mg-row-height);
+  padding: 0 12px;
+  border: 1px solid var(--mg-accent);
+  border-radius: 3px;
+  background: var(--mg-accent);
+  color: var(--mg-handle-fill);
+  font: inherit;
+  font-weight: 600;
+}
+.mg-fill-print:focus-visible {
+  outline: 2px solid var(--mg-handle-fill);
+  outline-offset: -4px;
+}
+.mg-fill-keys {
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
 }
 
 /* ---- 把 PDF 拖进窗口：拖着文件在窗口上方时的提示（盖在对话框的上面，不接鼠标） ---- */

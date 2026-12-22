@@ -21,6 +21,7 @@ import type { PageObject } from '../../document/types';
 import { t } from '../../i18n';
 import { FontPicker } from '../FontPicker';
 import { useSystemFonts } from '../useSystemFonts';
+import { ParamControl, ParamPresets } from './ParamControl';
 import { PropertySection } from './PropertySection';
 
 type Draft = Readonly<Record<string, string>>;
@@ -227,42 +228,21 @@ export function ComponentParamsForm({ component, readOnly, apply }: ComponentPar
       disabled: readOnly,
       title: param.help,
     };
+    const shared = () => (
+      <ParamControl
+        param={param}
+        id={id}
+        value={text}
+        bad={bad(param.key)}
+        disabled={readOnly}
+        onChange={(value, immediate) => update(param.key, value, immediate)}
+      />
+    );
     switch (param.type) {
       case 'enum':
-        return (
-          <select
-            {...common}
-            className={`mg-input${bad(param.key)}`}
-            value={text}
-            onChange={(event) => update(param.key, event.target.value, true)}
-          >
-            {(param.options ?? []).map((choice) => (
-              <option key={choice.value} value={choice.value}>
-                {choice.label}
-              </option>
-            ))}
-          </select>
-        );
       case 'bool':
-        return (
-          <input
-            {...common}
-            type="checkbox"
-            className={bad(param.key).trim()}
-            checked={text === 'true'}
-            onChange={(event) => update(param.key, String(event.target.checked), true)}
-          />
-        );
       case 'text':
-        return (
-          <textarea
-            {...common}
-            className={`mg-input mg-component-content${bad(param.key)}`}
-            value={text}
-            spellCheck={false}
-            onChange={(event) => update(param.key, event.target.value)}
-          />
-        );
+        return shared();
       case 'number':
       case 'length':
         return (
@@ -308,18 +288,7 @@ export function ComponentParamsForm({ component, readOnly, apply }: ComponentPar
             />
           );
         }
-        return (
-          <input
-            {...common}
-            className={`mg-input${param.charset === 'ascii' ? ' mg-mono' : ''}${bad(param.key)}`}
-            type={param.type === 'date' ? 'date' : 'text'}
-            min={param.type === 'date' ? '0001-01-01' : undefined}
-            max={param.type === 'date' ? '9999-12-31' : undefined}
-            value={text}
-            spellCheck={false}
-            onChange={(event) => update(param.key, event.target.value)}
-          />
-        );
+        return shared();
     }
   };
 
@@ -337,26 +306,13 @@ export function ComponentParamsForm({ component, readOnly, apply }: ComponentPar
             {param.presets?.length ? (
               <>
                 <label htmlFor={`${fieldId(param.key)}-preset`}>{t.properties.preset}</label>
-                <select
+                <ParamPresets
+                  param={param}
                   id={`${fieldId(param.key)}-preset`}
-                  className="mg-input"
-                  value={
-                    param.presets.find((preset) => preset.value === draft[param.key])?.value ?? ''
-                  }
+                  value={draft[param.key]}
                   disabled={readOnly}
-                  onChange={(event) => {
-                    if (event.target.value) update(param.key, event.target.value, true);
-                  }}
-                >
-                  <option value="" disabled>
-                    {t.properties.custom}
-                  </option>
-                  {param.presets.map((preset) => (
-                    <option key={preset.value} value={preset.value}>
-                      {preset.label}
-                    </option>
-                  ))}
-                </select>
+                  onChoose={(value) => update(param.key, value, true)}
+                />
               </>
             ) : null}
             <label htmlFor={fieldId(param.key)} title={param.help}>

@@ -387,6 +387,49 @@ describe('套打字段：画布上的框', () => {
   });
 });
 
+describe('套打字段：“填写”页', () => {
+  it('正在填的那一格描蓝框，画在别的框上面；条码这样没有框的字段也描', () => {
+    const view = mount();
+    try {
+      view.store.getState().setFillFocus('doc', 'f2');
+      const marks = view.scene().fields;
+      expect(marks.map((f) => f.kind)).toEqual(['box', 'box', 'current']);
+      expect(marks.at(-1)!.rect.width).toBeCloseTo(barcode.bbox.width * view.scale(), 3);
+      view.store.getState().setFillFocus('doc', 'f1');
+      expect(view.scene().fields.map((f) => f.kind)).toEqual(['box', 'box', 'current']);
+      view.store.getState().setFillFocus('doc', null);
+      expect(view.scene().fields.map((f) => f.kind)).toEqual(['box', 'box']);
+    } finally {
+      view.controller.dispose();
+    }
+  });
+
+  it('开着时在字段上点一下：照样选中它，并要求把光标放进它的输入框；拖过、点别处不算', () => {
+    const view = mount();
+    const request = () => view.store.getState().fillRequest;
+    try {
+      view.tap(110, 110);
+      expect(request()).toBeNull();
+
+      view.store.getState().setFillViewOpen(true);
+      view.tap(110, 110);
+      expect(view.doc().selection).toEqual(['f1']);
+      expect(request()).toMatchObject({ documentId: 'doc', objectId: 'f1', reveal: false });
+      // 按下画布就作废原来那一次
+      view.drag({ x: 330, y: 110 }, { x: 340, y: 130 });
+      expect(request()).toBeNull();
+      view.tap(500, 700);
+      expect(request()).toBeNull();
+      // 序号组件不是字段
+      view.tap(110, 505);
+      expect(view.doc().selection).toEqual(['sn']);
+      expect(request()).toBeNull();
+    } finally {
+      view.controller.dispose();
+    }
+  });
+});
+
 describe('套打字段：显示填写顺序', () => {
   const status = (view: ReturnType<typeof mount>) => view.store.getState().statusMessage?.text;
   const next = (n: number) => format(t.field.orderNext, { n });

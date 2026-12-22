@@ -58,6 +58,7 @@ export type CommandId =
   | 'file.exit'
   | 'window.togglePanels'
   | 'window.fontsPanel'
+  | 'window.fillPanel'
   | 'window.toggleFrameStats'
   | 'window.benchmark'
   | 'window.resetWorkspace'

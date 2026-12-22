@@ -62,6 +62,8 @@ export interface DocumentState {
    * 点过的字段（跨页记在一起，每页从 1 数）。没开时没有这一项。
    */
   readonly tabOrder?: { readonly clicked: readonly string[] };
+  /** “填写”页里光标所在的那个字段（对象 id）：画布上给它描蓝框。没在填时没有这一项。 */
+  readonly fillFocus?: string;
   /**
    * 图层面板里隐藏的对象（方案 4.3、《接口协议》6.5 `view.setHidden`）：只在本次会话有效，不改文档，
    * 存盘照样存。画面上不画，点选、框选、全选都跳过。
@@ -92,6 +94,17 @@ export interface SeamDeleteQuestion {
 
 /** 状态栏上结果提示的色调：不写是平常的结果（绿字），`'warning'` 是要注意的结果（黄字）。 */
 export type StatusTone = 'warning';
+
+/** 要“填写”页把光标放进一个格子：在画布上点了字段、从套打模板新建、在画布上按了 Tab。 */
+export interface FillRequest {
+  readonly documentId: string;
+  /** 要填的字段；null 是“上次填的那格，没有就第一格” */
+  readonly objectId: string | null;
+  /** 画布要不要滚过去（在画布上点的不用） */
+  readonly reveal: boolean;
+  /** 什么时候要的（`Date.now()`）：过几秒还没办成就算了，免得很久以后突然抢光标 */
+  readonly at: number;
+}
 
 /** 等着在页面上点一下放下去的东西：生成型组件，或者某份文档里选好的一张图片（图片、印章、签名）。 */
 export type Placement =
@@ -162,6 +175,10 @@ export interface EditorState {
   readonly settings: AppSettings;
   /** 每要一次“把光标放进识别面板的查找框”（Ctrl+F）加 1，面板看到它变了就聚焦查找框 */
   readonly ocrFindRequest: number;
+  /** “填写”页开着（看得见，当前文档有可填的格子）：画布上点字段、按 Tab 都转到它的输入框 */
+  readonly fillViewOpen: boolean;
+  /** 还没办成的“把光标放进某个格子”；没有时为 null */
+  readonly fillRequest: FillRequest | null;
 
   openDocument(snapshot: DocumentSnapshot, options?: { activate?: boolean }): void;
   /**
@@ -198,6 +215,11 @@ export interface EditorState {
   setTabOrderMode(id: string, on: boolean): void;
   /** “显示填写顺序”开着时记下依次点过的字段。 */
   setTabOrderClicks(id: string, clicked: readonly string[]): void;
+  setFillViewOpen(open: boolean): void;
+  /** 要“填写”页把光标放进这个字段（`objectId` 见 {@link FillRequest}）。`reveal` 不写是要滚过去。 */
+  requestFill(documentId: string, objectId: string | null, reveal?: boolean): void;
+  clearFillRequest(): void;
+  setFillFocus(id: string, objectId: string | null): void;
   /** 模拟文档：改文字对象（外观是一段文字的）的文字。 */
   setText(id: string, objectId: string, text: string): void;
   /** 模拟文档：改文字对象（外观是一段文字的）的字体、字号。 */
@@ -358,6 +380,8 @@ export function createEditorStore(): EditorStore {
       ocrLanguage: 'mixed',
       settings: DEFAULT_SETTINGS,
       ocrFindRequest: 0,
+      fillViewOpen: false,
+      fillRequest: null,
 
       openDocument(snapshot, options) {
         const state = get();
@@ -563,6 +587,26 @@ export function createEditorStore(): EditorStore {
         );
       },
 
+      setFillViewOpen(open) {
+        if (get().fillViewOpen !== open) set({ fillViewOpen: open });
+      },
+
+      requestFill(documentId, objectId, reveal = true) {
+        set({ fillRequest: { documentId, objectId, reveal, at: Date.now() } });
+      },
+
+      clearFillRequest() {
+        if (get().fillRequest) set({ fillRequest: null });
+      },
+
+      setFillFocus(id, objectId) {
+        const doc = get().documents[id];
+        if (!doc || (doc.fillFocus ?? null) === objectId) return;
+        updateDocument(id, ({ fillFocus: _previous, ...rest }) =>
+          objectId === null ? rest : { ...rest, fillFocus: objectId },
+        );
+      },
+
       setHidden(id, objectIds, hidden) {
         updateDocument(id, (doc) => toggleIn(doc, 'hidden', objectIds, hidden));
       },
@@ -720,6 +764,8 @@ export function createEditorStore(): EditorStore {
             ...(doc.hidden ? { hidden: ids(doc.hidden) } : {}),
             ...(doc.locked ? { locked: ids(doc.locked) } : {}),
             ...(doc.tabOrder ? { tabOrder: { clicked: ids(doc.tabOrder.clicked) } } : {}),
+            // 删掉了的字段编号不会再用，留着旧的也对不到别的对象上
+            ...(doc.fillFocus ? { fillFocus: object(doc.fillFocus) ?? doc.fillFocus } : {}),
             ...(ocr ? { ocr } : {}),
             ...(doc.ocrHighlight
               ? {

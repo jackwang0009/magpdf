@@ -52,11 +52,11 @@ export interface OverlayScene {
 
 /**
  * 描出来的字段：`box` 是套打页上有框的文本（细虚线），`overflow` 是框里放不下的（红虚线），`order` 是
- * “显示填写顺序”时的每个字段（强调色细框）。
+ * “显示填写顺序”时的每个字段（强调色细框），`current` 是“填写”页正在填的那一格（蓝框、淡蓝底）。
  */
 export interface FieldMark {
   readonly rect: Rect;
-  readonly kind: 'box' | 'overflow' | 'order';
+  readonly kind: 'box' | 'overflow' | 'order' | 'current';
 }
 
 /** 一个字段的序号徽章：`x`、`y` 是字段左上角；`clicked` 是这次点过的（实心），没点过的空心。 */
@@ -121,6 +121,10 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, scene: OverlayScene):
 
   // 套打字段的框
   for (const field of scene.fields) {
+    if (field.kind === 'current') {
+      drawCurrentField(ctx, field.rect);
+      continue;
+    }
     ctx.strokeStyle =
       field.kind === 'overflow'
         ? palette.danger
@@ -380,6 +384,23 @@ export function formatDegrees(degrees: number): string {
 
 function crisp(v: number): number {
   return Math.round(v) + 0.5;
+}
+
+/** 正在填的那一格：稍大一圈（不压住字），淡淡填上强调色，描 2 px 的边。 */
+function drawCurrentField(ctx: CanvasRenderingContext2D, rect: Rect): void {
+  const x = Math.round(rect.x) - 2;
+  const y = Math.round(rect.y) - 2;
+  const width = Math.round(rect.width) + 4;
+  const height = Math.round(rect.height) + 4;
+  ctx.setLineDash([]);
+  ctx.fillStyle = palette.accent;
+  ctx.globalAlpha = 0.12;
+  ctx.fillRect(x, y, width, height);
+  ctx.globalAlpha = 1;
+  ctx.strokeStyle = palette.accent;
+  ctx.lineWidth = 2;
+  ctx.strokeRect(x, y, width, height);
+  ctx.lineWidth = 1;
 }
 
 function strokeCrisp(ctx: CanvasRenderingContext2D, r: Rect): void {

@@ -245,6 +245,8 @@ export class CanvasController {
   /** 最近结束的一次拖动预览 */
   private lastDrag: DragPreviewInfo | null = null;
   private textEdit: InlineTextEdit | null = null;
+  /** “填写”页开着时用选择工具按下的位置：原地抬起就把光标放进点到的字段 */
+  private fieldPress: Point | null = null;
   /** 这一下只用来交掉编辑框里写的字：抬起时不新建、不改字（拖出框照样建） */
   private commitOnly = false;
   /** 交掉了编辑框里的字的那个按下事件；画布收到同一个事件时才算“只交字” */
@@ -960,7 +962,8 @@ export class CanvasController {
 
   /**
    * 看得见的各页上要描出来的字段：套打页（有底图）上有框的文本描虚线框，放不下的在哪一页都标红；
-   * “显示填写顺序”开着时每个字段描一圈、左上角标上序号。正在拖、正在改字的对象不描。屏幕坐标。
+   * “显示填写顺序”开着时每个字段描一圈、左上角标上序号；“填写”页正在填的那一格描蓝框。正在拖、正在改字的对象
+   * 不描。屏幕坐标。
    */
   private fieldMarks(view: ViewState): {
     fields: readonly FieldMark[];
@@ -979,6 +982,8 @@ export class CanvasController {
     const editing = this.textEdit?.kind === 'component' ? this.textEdit.target?.object.id : null;
     const height = this.viewport.height / cssPxPerPt(view.zoom);
     const [first, last] = this.layout.visiblePages(view.y, view.y + height);
+    // 画在别的框上面
+    let current: FieldMark | null = null;
     for (let index = first; index < last; index++) {
       const page = doc.snapshot.pages[index];
       if (!page) continue;
@@ -987,9 +992,12 @@ export class CanvasController {
         docRectToScreen(view, translateRect(bbox, pageRect.x, pageRect.y));
       const backdrop = hasBackdrop(page);
       for (const object of page.objects) {
+        if (hidden.has(object.id) || moving.has(object.id) || object.id === editing) continue;
+        if (object.id === doc.fillFocus) {
+          current = { rect: toScreen(object.bbox), kind: 'current' };
+        }
         const box = object.component?.box;
         if (!box || (!backdrop && !box.overflow)) continue;
-        if (hidden.has(object.id) || moving.has(object.id) || object.id === editing) continue;
         fields.push({ rect: toScreen(object.bbox), kind: box.overflow ? 'overflow' : 'box' });
       }
       const ordering = doc.tabOrder;
@@ -1006,6 +1014,7 @@ export class CanvasController {
         });
       });
     }
+    if (current) fields.push(current);
     return { fields, badges };
   }
 
@@ -1014,6 +1023,27 @@ export class CanvasController {
     const fields = fieldsInOrder(objects);
     const byId = new Map(fields.map((object) => [object.id, object]));
     return renumbered([...byId.keys()], clicked).map((id) => byId.get(id)!);
+  }
+
+  // ---------- “填写”页 ----------
+
+  /**
+   * “填写”页开着时在字段上点了一下（照样选中它）：把光标放进它的输入框。拖过、点在别处（旁边的旋转热区之类）
+   * 不算。
+   */
+  private requestFieldInput(from: Point, to: Point): void {
+    const state = this.store.getState();
+    const doc = this.document;
+    if (!state.fillViewOpen || !doc || doc.selection.length !== 1) return;
+    if (Math.hypot(to.x - from.x, to.y - from.y) >= state.toolOptions.dragThreshold) return;
+    const found = findObject(doc, doc.selection[0]!);
+    if (!found || !isField(found.object)) return;
+    const pageRect = this.layout.pageRect(found.page);
+    const point = screenToDoc(this.view, to);
+    const local = { x: point.x - pageRect.x, y: point.y - pageRect.y };
+    const tolerance = 3 / cssPxPerPt(this.view.zoom);
+    if (!rectContainsPoint(inflateRect(found.object.bbox, tolerance), local)) return;
+    state.requestFill(this.documentId, found.object.id, false);
   }
 
   // ---------- 显示填写顺序 ----------
@@ -1296,8 +1326,11 @@ export class CanvasController {
   private readonly onPointerDown = (event: PointerEvent): void => {
     this.commitOnly = event === this.committingDown;
     this.committingDown = null;
+    this.fieldPress = null;
     if (!this.document) return;
     this.store.getState().activateDocument(this.documentId);
+    // 点了画布就是去做别的了：还没办成的“把光标放进格子”作废
+    this.store.getState().clearFillRequest();
     // 下面的 preventDefault 会让焦点留在原处：属性面板的输入框还拿着焦点的话，方向键、Delete 都到不了画布。
     // 点画布就是离开输入框，输入框按失焦处理（改了的参数这时生效）。
     const focused = document.activeElement;
@@ -1319,6 +1352,10 @@ export class CanvasController {
     }
     this.overlayCanvas.setPointerCapture(event.pointerId);
     this.hoverScreen = screen;
+    const modified = event.shiftKey || event.altKey || event.ctrlKey || event.metaKey;
+    if (event.button === 0 && !modified && this.tools.effective === 'select') {
+      this.fieldPress = screen;
+    }
     this.applyEffects(
       this.tools.dispatch(this.toolEvent('pointerdown', event), this.toolContext()),
     );
@@ -1344,6 +1381,10 @@ export class CanvasController {
     }
     const type = event.type === 'pointercancel' ? 'pointercancel' : 'pointerup';
     this.applyEffects(this.tools.dispatch(this.toolEvent(type, event), this.toolContext()));
+    if (this.fieldPress && type === 'pointerup') {
+      this.requestFieldInput(this.fieldPress, this.screenPoint(event));
+    }
+    this.fieldPress = null;
     this.commitOnly = false;
     this.stats.breakSequence();
     this.updateCursor();

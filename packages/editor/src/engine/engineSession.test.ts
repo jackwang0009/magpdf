@@ -3140,6 +3140,30 @@ describe('EngineSession：套打模板', () => {
     expect(path).not.toHaveProperty('backdrop');
   });
 
+  it('有底图的文档把后面没翻到的页也一页一页取完：“填写”页要看全部字段', async () => {
+    const context = setup();
+    const form = (pageId: number, id: number) =>
+      plainPage(pageId, [
+        { id, kind: 'image', bbox: [0, 0, 300, 440], backdrop: true },
+        { id: id + 1, kind: 'path', bbox: [10, 10, 60, 30] },
+      ]);
+    context.open.push(
+      context.engine.open(
+        '套打.pdf',
+        [40, 41, 42, 43].map((p, i) => form(p, i * 2)),
+      ),
+    );
+    await context.session.attach();
+    await flush();
+    await flush();
+    expect([0, 1, 2, 3].map((page) => context.objects(page).length)).toEqual([2, 2, 2, 2]);
+    const listed = context.engine.transport
+      .sent<{ pageId: number }>(METHOD.OBJ_LIST)
+      .map((p) => p.pageId);
+    // 每页只取一次
+    expect([...listed].sort()).toEqual([40, 41, 42, 43]);
+  });
+
   it('假引擎和真引擎一样：改底图的命令报锁定、文档不变；别的对象调不到它下面', async () => {
     const engine = new FakeEngine();
     const { docId } = engine.open('套打.pdf', [backdropPage()]);

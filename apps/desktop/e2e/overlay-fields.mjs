@@ -21,15 +21,21 @@ import {
   cleanUp,
   clickMenu,
   connect,
+  darkBounds,
+  dragOnPage,
+  dragTextBox,
   editSettled,
   engineDoc,
-  engineRequest,
   isRunning,
   launchApp,
+  newFromTemplate,
+  openOverlayDialog,
   pageToScreen,
   parkMouse,
   repo,
+  saveAsTemplate,
   sleep,
+  TEXT_BOX_EDITOR,
   tilesSettled,
   vectorPdf,
   waitFor,
@@ -109,80 +115,6 @@ function assertRect(actual, expected, tolerance, what) {
   }
 }
 
-/** 按住左键从一点拖到另一点（页面坐标，mm）。 */
-async function drag(page, from, to) {
-  const a = await pageToScreen(page, from.x * MM, from.y * MM);
-  const b = await pageToScreen(page, to.x * MM, to.y * MM);
-  await page.mouse.move(a.x, a.y);
-  await page.mouse.down();
-  await page.mouse.move((a.x + b.x) / 2, (a.y + b.y) / 2, { steps: 4 });
-  await page.mouse.move(b.x, b.y, { steps: 4 });
-  await page.mouse.up();
-}
-
-const EDITOR = 'textarea.mg-canvas-text-box';
-
-/** 文字工具拖出一个格子，等编辑框开好。 */
-async function dragCell(page, cell) {
-  await drag(page, cell, { x: cell.x + cell.width, y: cell.y + cell.height });
-  const editor = page.locator(EDITOR);
-  await waitFor(
-    '编辑框开了，是空的',
-    async () => (await editor.count()) === 1 && (await editor.inputValue()) === '',
-    5_000,
-  );
-  return editor;
-}
-
-/** 页面上一块（mm）里深色像素的外框（mm，页面坐标）；没有深色的是 null。 */
-async function darkBounds(page, area) {
-  const doc = await engineDoc(page);
-  const dpi = 200;
-  const region = await engineRequest(page, 'render.region', {
-    docId: doc.docId,
-    pageId: doc.pageIds[0],
-    rect: [
-      area.x * MM,
-      (A4.height - area.y - area.height) * MM,
-      (area.x + area.width) * MM,
-      (A4.height - area.y) * MM,
-    ],
-    dpi,
-  });
-  const box = await page.evaluate(async (png) => {
-    const bytes = Uint8Array.from(atob(png), (c) => c.charCodeAt(0));
-    const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
-    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
-    const context = canvas.getContext('2d');
-    context.drawImage(bitmap, 0, 0);
-    const { data, width } = context.getImageData(0, 0, bitmap.width, bitmap.height);
-    let found = null;
-    for (let i = 0; i < data.length; i += 4) {
-      // 按最亮的通道看：格子的红线不算深色
-      if (Math.max(data[i], data[i + 1], data[i + 2]) > 100) continue;
-      const x = (i / 4) % width;
-      const y = Math.floor(i / 4 / width);
-      found = found
-        ? {
-            left: Math.min(found.left, x),
-            top: Math.min(found.top, y),
-            right: Math.max(found.right, x + 1),
-            bottom: Math.max(found.bottom, y + 1),
-          }
-        : { left: x, top: y, right: x + 1, bottom: y + 1 };
-    }
-    return found;
-  }, region.png);
-  if (!box) return null;
-  const mm = (pixels) => (pixels * 25.4) / dpi;
-  return {
-    left: area.x + mm(box.left),
-    top: area.y + mm(box.top),
-    right: area.x + mm(box.right),
-    bottom: area.y + mm(box.bottom),
-  };
-}
-
 const around = (cell, margin) => ({
   x: cell.x - margin,
   y: cell.y - margin,
@@ -208,9 +140,7 @@ try {
   await waitFor('界面起来了', () => page.evaluate(() => Boolean(window.__magpdf?.store)), 30_000);
 
   // 1. 新建套打模板（不裁、不校正）
-  await clickMenu(page, '文件', '新建套打模板…');
-  const dialog = page.locator('dialog.mg-overlay-dialog');
-  await dialog.waitFor({ timeout: 15_000 });
+  const dialog = await openOverlayDialog(page);
   await dialog.getByRole('button', { name: '新建', exact: true }).click();
   await dialog.waitFor({ state: 'detached', timeout: 30_000 });
   await waitFor(
@@ -229,7 +159,7 @@ try {
 
   // 2. 文字工具拖框。甲：地址比格子长，字号缩小到放得下
   await page.keyboard.press('t');
-  let editor = await dragCell(page, CELLS.甲);
+  let editor = await dragTextBox(page, CELLS.甲);
   await editor.fill(ADDRESS);
   await page.screenshot({ path: join(shots, 'overlay-fields-editing.png') });
   await editor.press('Control+Enter');
@@ -244,7 +174,7 @@ try {
     first.box.size < 12 && first.box.size >= 6 && !first.box.overflow,
     `甲缩小到放得下：${JSON.stringify(first.box)}`,
   );
-  const ink = await darkBounds(page, around(CELLS.甲, 6));
+  const ink = await darkBounds(page, around(CELLS.甲, 6), A4.height);
   summary.shrunk = { size: first.box.size, ink };
   assert.ok(ink, '甲里有字');
   assert.ok(
@@ -256,9 +186,9 @@ try {
   );
 
   // 3. 一格接一格：乙写着的时候直接去拖丙，乙先交掉，丙的框照样开出来
-  editor = await dragCell(page, CELLS.乙);
+  editor = await dragTextBox(page, CELLS.乙);
   await editor.fill('LOS ANGELES');
-  editor = await dragCell(page, CELLS.丙);
+  editor = await dragTextBox(page, CELLS.丙);
   await waitFor(
     '乙交掉了',
     async () => (await state(page)).texts.some((text) => text.content === 'LOS ANGELES'),
@@ -287,7 +217,7 @@ try {
   );
 
   // 4. 丁：什么都不写，照样是一个空格子
-  editor = await dragCell(page, CELLS.丁);
+  editor = await dragTextBox(page, CELLS.丁);
   await editor.press('Control+Enter');
   await editSettled(page, (version += 1), '拖出空的丁');
   now = await state(page);
@@ -303,10 +233,10 @@ try {
     pageToScreen(page, (cell.x + 12) * MM, (cell.y + cell.height / 2) * MM);
   let spot = await pageToScreen(page, (CELLS.乙.x + 10) * MM, (CELLS.乙.y + 3) * MM);
   await page.mouse.dblclick(spot.x, spot.y);
-  await page.locator(EDITOR).waitFor({ timeout: 5_000 });
-  assert.equal(await page.locator(EDITOR).inputValue(), 'LOS ANGELES');
-  await page.locator(EDITOR).press('Control+Enter');
-  await page.locator(EDITOR).waitFor({ state: 'detached', timeout: 5_000 });
+  await page.locator(TEXT_BOX_EDITOR).waitFor({ timeout: 5_000 });
+  assert.equal(await page.locator(TEXT_BOX_EDITOR).inputValue(), 'LOS ANGELES');
+  await page.locator(TEXT_BOX_EDITOR).press('Control+Enter');
+  await page.locator(TEXT_BOX_EDITOR).waitFor({ state: 'detached', timeout: 5_000 });
   await sleep(300);
   assert.equal((await engineDoc(page)).version, version, '没改就没有新的一步');
 
@@ -315,13 +245,13 @@ try {
   const target = now.texts[1];
   assert.deepEqual((await state(page)).selection, [target.id]);
   const middle = CELLS.乙.y + CELLS.乙.height / 2;
-  await drag(page, { x: 190, y: middle }, { x: 170, y: middle });
+  await dragOnPage(page, { x: 190, y: middle }, { x: 170, y: middle });
   await editSettled(page, (version += 1), '拖右边');
   let second = (await state(page)).texts[1];
   assertRect(second.rect, { ...CELLS.乙, width: 60 }, 0.8, '拖右边');
   assert.equal(second.size, 12, '字号没变');
   assert.equal(second.box.size, 12);
-  await drag(page, { x: 110, y: middle }, { x: 120, y: middle });
+  await dragOnPage(page, { x: 110, y: middle }, { x: 120, y: middle });
   await editSettled(page, (version += 1), '拖左边');
   second = (await state(page)).texts[1];
   assertRect(second.rect, { ...CELLS.乙, x: 120, width: 50 }, 0.8, '拖左边');
@@ -382,19 +312,8 @@ try {
   assert.equal((await state(page)).ordering, false, 'Esc 结束');
 
   // 9. 存储为模板，从它新建：框、名字、顺序都在
-  await clickMenu(page, '文件', '存储为模板…');
-  const store = page.locator('dialog', { has: page.locator('.mg-template-fields') });
-  await store.waitFor({ timeout: 10_000 });
-  await store.locator('.mg-template-fields input').first().fill('四格套打');
-  await store.locator('button[type="submit"]').click();
-  await store.waitFor({ state: 'detached', timeout: 20_000 });
-  await page.keyboard.press('Control+n');
-  const fresh = page.locator('dialog.mg-new-dialog');
-  await fresh.waitFor({ timeout: 10_000 });
-  await fresh.locator('label.mg-new-group', { hasText: '我的模板' }).click();
-  await fresh.locator('.mg-template-card', { hasText: '四格套打' }).click();
-  await fresh.getByRole('button', { name: '新建', exact: true }).click();
-  await fresh.waitFor({ state: 'detached', timeout: 20_000 });
+  await saveAsTemplate(page, '四格套打');
+  await newFromTemplate(page, '四格套打');
   const copy = await waitFor(
     '从模板新建的文档打开',
     async () => {

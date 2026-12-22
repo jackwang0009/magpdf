@@ -118,6 +118,13 @@ describe('叠加层：套打字段', () => {
     expect(count('strokeRect')).toBe(3);
   });
 
+  it('“填写”页正在填的那一格：淡淡填上，再描一圈', () => {
+    const { ctx, count } = recordingContext();
+    drawOverlay(ctx, scene({ fields: [{ rect, kind: 'current' }] }));
+    expect(count('fillRect')).toBe(1);
+    expect(count('strokeRect')).toBe(1);
+  });
+
   it('序号徽章写上序号', () => {
     const { ctx, count } = recordingContext();
     drawOverlay(

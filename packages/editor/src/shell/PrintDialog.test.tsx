@@ -141,6 +141,8 @@ interface Setup {
   readonly currentPage?: number;
   readonly selected?: readonly number[];
   readonly initialPrinter?: string | null;
+  /** 放不下的格子（套打） */
+  readonly overflowing?: readonly string[];
 }
 
 function setup(options: Setup = {}) {
@@ -212,6 +214,7 @@ function setup(options: Setup = {}) {
           height: mmToPt(297),
         }))}
         initialPrinter={initialPrinter}
+        {...(options.overflowing ? { overflowing: options.overflowing } : {})}
         onPrinterUsed={(printer) => used.push(printer)}
         onClose={() => closed++}
       />,
@@ -598,6 +601,32 @@ describe('打印对话框：换打印机和驱动设置', () => {
     await settle();
     expect(broken.text()).toContain(format(t.print.settingsFailed, { reason: '打印机没有响应' }));
     expect(broken.button(t.print.start).disabled).toBe(true);
+  });
+});
+
+describe('打印对话框：套打放不下的格子', () => {
+  it('顶上提醒一句，名字最多列 3 个，不拦着打印；没有放不下的不提醒', async () => {
+    const found = setup({ overflowing: ['货物品名', '托运人', '收货人', '唛头'] });
+    await settle();
+    expect(found.view.querySelector('.mg-print-overflow')!.textContent).toBe(
+      '有 4 个格子的内容放不下：货物品名、托运人、收货人等。',
+    );
+    act(() => found.button(t.print.start).click());
+    await settle();
+    expect(found.starts).toHaveLength(1);
+  });
+
+  it('只有一两个时全列出来', async () => {
+    const found = setup({ overflowing: ['货物品名'] });
+    await settle();
+    expect(found.view.querySelector('.mg-print-overflow')!.textContent).toBe(
+      '有 1 个格子的内容放不下：货物品名。',
+    );
+    act(() => root?.unmount());
+    container?.remove();
+    const none = setup();
+    await settle();
+    expect(none.view.querySelector('.mg-print-overflow')).toBeNull();
   });
 });
 

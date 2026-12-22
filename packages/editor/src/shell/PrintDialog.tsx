@@ -66,11 +66,22 @@ export interface PrintDialogProps {
   readonly selectedPages: readonly number[];
   /** 每一页显示的宽高（pt），按页序号；“页面为 A×B mm”的提示用 */
   readonly pageSizes: readonly PageSize[];
+  /** 内容放不下的格子叫什么（套打）：顶上提醒一下，不拦着打印 */
+  readonly overflowing?: readonly string[];
   /** 上次用的打印机：还在列表里就先选它，没有就选默认打印机 */
   readonly initialPrinter?: string | null;
   /** 开始打印了：用的是哪台打印机 */
   readonly onPrinterUsed?: (printer: string) => void;
   readonly onClose: () => void;
+}
+
+/** “有 4 个格子的内容放不下：货物品名、托运人、收货人等。” */
+function overflowMessage(names: readonly string[]): string {
+  const shown = names.slice(0, 3).join(t.print.overflowSeparator);
+  return format(t.print.overflow, {
+    n: names.length,
+    names: names.length > 3 ? format(t.print.overflowMore, { names: shown }) : shown,
+  });
 }
 
 /**
@@ -88,6 +99,7 @@ export function PrintDialog({
   currentPage,
   selectedPages,
   pageSizes,
+  overflowing = [],
   initialPrinter = null,
   onPrinterUsed,
   onClose,
@@ -452,6 +464,11 @@ export function PrintDialog({
           void startPrinting();
         }}
       >
+        {overflowing.length > 0 ? (
+          <div className="mg-print-warning mg-print-overflow" role="status">
+            <p>{overflowMessage(overflowing)}</p>
+          </div>
+        ) : null}
         <div className="mg-print-body">
           <div className="mg-print-settings">
             <div className="mg-print-row">

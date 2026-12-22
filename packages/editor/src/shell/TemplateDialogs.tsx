@@ -128,11 +128,14 @@ export function NewPdfDialog({
   templates,
   setStatusMessage,
   onClose,
+  onOverlayCreated,
 }: {
   readonly templates: TemplateHost;
   /** 在状态栏上说一句话（不带警告的颜色） */
   readonly setStatusMessage: (text: string) => void;
   readonly onClose: () => void;
+  /** 从套打模板新建好了（对话框已经关掉）：切到“填写” */
+  readonly onOverlayCreated?: () => void;
 }) {
   const ids = useId();
   const [group, setGroup] = useState<NewGroup>(NEW_GROUPS[0]);
@@ -207,6 +210,7 @@ export function NewPdfDialog({
         setStatusMessage(format(t.templates.createdFromOverlay, { name: made.name }));
       }
       onClose();
+      if (made?.overlay) onOverlayCreated?.();
     } catch (error) {
       setProblem(describeError(error));
     } finally {

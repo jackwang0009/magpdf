@@ -86,6 +86,7 @@ export function PlaceholderPanel({
 /** 图标条上直接显示图标（与工具栏一致的 16px 线框图标） */
 const STRIP_ICON: Partial<Record<PanelId, IconName>> = {
   components: 'components',
+  fill: 'text',
   properties: 'properties',
   character: 'character',
   paragraph: 'paragraph',

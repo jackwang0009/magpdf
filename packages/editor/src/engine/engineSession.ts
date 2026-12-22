@@ -93,6 +93,7 @@ import type {
   TextLineResult,
 } from '@magpdf/protocol';
 import type { TileProvider } from '../canvas/tileProvider';
+import { hasBackdrop } from '../document/fieldOrder';
 import { matchPdfFont, stripSubsetPrefix } from '../document/fontMatch';
 import { newlyOverflowing, overflowStatus } from '../document/textBox';
 import { shownSubstitutedChars } from '../document/textStyle';
@@ -376,6 +377,8 @@ interface EngineDocument {
   selectWhenListed: readonly string[] | null;
   /** 历史记录：`loading` 在取，`stale` 在取的那份回来之后还要再取一次 */
   history: 'idle' | 'loading' | 'stale';
+  /** 套打文档：正在把没取过对象的页一页一页取完（见 `loadRemaining`） */
+  loadingRest?: boolean;
   readonly provider: EngineTileProvider;
   readonly editor: DocumentEditor;
 }
@@ -1742,6 +1745,29 @@ export class EngineSession implements EditorHost {
   }
 
   /**
+   * 套打文档（有底图）：“填写”页、状态栏的计数、打印前的提醒要看全部字段，没取过对象的页在后台一页一页取完
+   * （一次一页，和别的请求穿插着来）。
+   */
+  private async loadRemaining(document: EngineDocument): Promise<void> {
+    if (document.loadingRest) return;
+    document.loadingRest = true;
+    // 取过一次没取成的页不反复取
+    const tried = new Set<EnginePage>();
+    try {
+      while (!this.disposed && this.documents.get(document.id) === document) {
+        const index = document.pages.findIndex(
+          (page) => !page.loaded && page.loading === 0 && !tried.has(page),
+        );
+        if (index < 0 || document.docId === null) return;
+        tried.add(document.pages[index]!);
+        await this.loadPage(document, index);
+      }
+    } finally {
+      document.loadingRest = false;
+    }
+  }
+
+  /**
    * 取一页的对象列表放进 store（第一次还要先取这一页的旋转和可见区域）。
    * 已经取过的页再调就是重新取：文档变了之后以引擎的对象为准。
    */
@@ -1788,6 +1814,7 @@ export class EngineSession implements EditorHost {
       const objects = summaries.map((summary) => toPageObject(at, summary, matrix));
       const before = this.store.getState().documents[document.id]?.snapshot.pages[at]?.objects;
       this.patchObjects(document, new Map([[at, () => objects]]));
+      if (objects.some((object) => object.backdrop)) void this.loadRemaining(document);
       // 改完之后框里的字放不下了：状态栏说一次（方案 10.6）
       const overflowing = reloaded && before && newlyOverflowing(before, objects);
       if (overflowing) {
@@ -2883,6 +2910,10 @@ export class EngineSession implements EditorHost {
     this.releasePageWaiters(document);
     const currentPage = this.store.getState().documents[document.id]?.currentPage ?? 0;
     this.ensureAround(document, currentPage);
+    // 套打文档里插进来的页也要取（里面可能有字段）
+    if (this.store.getState().documents[document.id]?.snapshot.pages.some(hasBackdrop)) {
+      void this.loadRemaining(document);
+    }
   }
 
   /**

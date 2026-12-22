@@ -3,6 +3,7 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { COMPONENT_DEFAULTS, mockComponentObject } from '../document/components';
 import { editorStore } from '../store/editorStore';
 import { StatusBar, statusMessageMs } from './StatusBar';
 import { ShellContext } from './shellContext';
@@ -71,6 +72,78 @@ describe('状态栏：结果提示的色调', () => {
     expect(message()?.classList.contains('is-warning')).toBe(true);
     act(() => editorStore.getState().setStatusMessage('已保存'));
     expect(message()?.classList.contains('is-warning')).toBe(false);
+  });
+});
+
+describe('状态栏：套打填了几项', () => {
+  const text = () => container!.querySelector('.mg-status-fill')?.textContent ?? null;
+
+  function open(backdrop: boolean, overflow: boolean) {
+    const field = mockComponentObject(
+      'f1',
+      'text',
+      { ...COMPONENT_DEFAULTS.text, content: '收货人' },
+      { x: 100, y: 100 },
+    );
+    const empty = mockComponentObject(
+      'f2',
+      'text',
+      { ...COMPONENT_DEFAULTS.text, content: '' },
+      { x: 100, y: 200 },
+    );
+    const overflowing = {
+      ...field,
+      component: { ...field.component!, box: { size: 6, overflow: true, scale: 1 } },
+    };
+    act(() =>
+      editorStore.getState().openDocument({
+        id: 'fill',
+        name: '套打.pdf',
+        dirty: false,
+        version: 0,
+        pages: [
+          {
+            index: 0,
+            width: 600,
+            height: 800,
+            objects: [
+              ...(backdrop
+                ? [
+                    {
+                      id: 'bg',
+                      type: 'image' as const,
+                      name: '套打底图',
+                      bbox: { x: 0, y: 0, width: 600, height: 800 },
+                      backdrop: true,
+                    },
+                  ]
+                : []),
+              overflow ? overflowing : field,
+              empty,
+            ],
+          },
+        ],
+      }),
+    );
+  }
+
+  afterEach(() => {
+    act(() => editorStore.getState().closeDocument('fill'));
+  });
+
+  it('套打文档写已填几项，有放不下的再写几项超出格子', () => {
+    render();
+    open(true, false);
+    expect(text()).toBe('已填 1 项，共 2 项');
+    act(() => editorStore.getState().closeDocument('fill'));
+    open(true, true);
+    expect(text()).toBe('已填 1 项，共 2 项，1 项超出格子');
+  });
+
+  it('不是套打文档不写', () => {
+    render();
+    open(false, true);
+    expect(text()).toBeNull();
   });
 });
 

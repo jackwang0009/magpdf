@@ -77,6 +77,7 @@ export const zhCN = {
     resetWorkspace: '重置工作区布局',
     componentsPanel: '组件',
     fontsPanel: '字体',
+    fillPanel: '填写',
     manual: '用户手册',
     diagnostics: '导出诊断包…',
     about: '关于 MagPDF',
@@ -141,6 +142,7 @@ export const zhCN = {
     info: '信息',
     fonts: '字体',
     recognition: '识别',
+    fill: '填写',
     documents: '文档',
   },
   panelActions: {
@@ -360,6 +362,10 @@ export const zhCN = {
     printersFailed: '读不出打印机列表：{reason}',
     loadingSettings: '正在读取这台打印机的设置…',
     settingsFailed: '读不出这台打印机的设置：{reason}',
+    /** 套打的格子放不下时顶上的提醒（不拦着打印），名字最多列 3 个 */
+    overflow: '有 {n} 个格子的内容放不下：{names}。',
+    overflowSeparator: '、',
+    overflowMore: '{names}等',
     labelMode: '标签打印：按打印机分辨率 {dpi} dpi 输出',
     paper: '纸张',
     paperOption: '{name}（{w}×{h} mm）',
@@ -1028,6 +1034,17 @@ export const zhCN = {
     /** 这一页没有能编号的格子时（点在这样的页上） */
     orderNone: '这一页还没有可以填写的格子',
   },
+  /** “填写”页（套打，方案 10.6、《交互设计》6.7） */
+  fill: {
+    notOverlay: '这份文档不是套打文档。用 文件 > 新建套打模板… 做一份。',
+    noFields: '这份套打文档里还没有可以填写的格子。',
+    page: '第 {n} 页',
+    print: '打印…',
+    keys: 'Tab 下一项 · Shift+Tab 上一项',
+    /** 只提醒（`warn`）的框放不下 */
+    overflowed: '文字超出了格子',
+    frozen: '所在的页无法安全修改原有内容，这一项只能查看。',
+  },
   /** “新建套打模板”对话框 */
   overlayDialog: {
     title: '新建套打模板',
@@ -1152,6 +1169,10 @@ export const zhCN = {
     frameStatsCollecting: '帧时间统计：采集中…',
     benchmarkRunning: '性能基准运行中…',
     cropUnavailable: '这份文档不能裁剪页面',
+    /** 套打文档：填了几项（方案 10.6） */
+    fillCount: '已填 {filled} 项，共 {total} 项',
+    /** 接在上面那句后面 */
+    fillOverflow: '，{n} 项超出格子',
   },
   paperNames: {
     a4: 'A4',

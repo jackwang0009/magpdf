@@ -325,6 +325,7 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
         },
         { id: 'togglePanels', label: t.menuItems.componentsPanel, command: 'window.togglePanels' },
         { id: 'fontsPanel', label: t.menuItems.fontsPanel, command: 'window.fontsPanel' },
+        { id: 'fillPanel', label: t.menuItems.fillPanel, command: 'window.fillPanel' },
       ],
     },
     {
