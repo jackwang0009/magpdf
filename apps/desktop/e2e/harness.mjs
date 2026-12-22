@@ -452,6 +452,29 @@ export async function engineDoc(page) {
   };
 }
 
+/**
+ * 等引擎给出一份文档第 1 页保真校验的结论（方案 2.3）：页面显示之后引擎空闲时自己会做。按标题找文档，不给标题就是
+ * 打开的第一份。返回 `{ status: 'ok' | 'overlayOnly', reason }`。直接问引擎，因为界面上只有“只能叠加内容”才有表现。
+ *
+ * 在 Node 这边轮询：`waitForFunction` 的判断函数是 async 时，返回的 Promise 本身就算“成立”，只问一次就回来了，
+ * 结论还没出来也不等。
+ */
+export function fidelityOfFirstPage(page, title) {
+  return waitFor(
+    `${title ?? '第一份文档'}第 1 页的保真校验有结论`,
+    async () => {
+      const opened = await invokeTry(page, 'open_documents');
+      assert.ok(opened.ok, `open_documents：${JSON.stringify(opened.err)}`);
+      const doc = opened.ok.find((info) => title === undefined || info.title === title);
+      if (!doc) return null;
+      const snapshot = await engineRequest(page, 'doc.snapshot', { docId: doc.docId });
+      const { fidelity, fidelityReason } = snapshot.pages[0];
+      return fidelity === 'pending' ? null : { status: fidelity, reason: fidelityReason ?? null };
+    },
+    20_000,
+  );
+}
+
 /** 第 `index` 页上一点（页面坐标，pt，左上角为原点）在窗口里的位置（CSS 像素），和每 pt 多少 CSS 像素。 */
 export function pageToScreen(page, x, y, index = 0) {
   return page.evaluate(

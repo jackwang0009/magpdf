@@ -37,6 +37,7 @@ import {
   documentState,
   editSettled,
   enginePid,
+  fidelityOfFirstPage,
   installEditTimer,
   isRunning,
   launchApp,
@@ -84,29 +85,6 @@ async function activate(page, pdf) {
     return state.documents[state.activeDocumentId]?.snapshot.name === title;
   }, name);
   await tilesSettled(page, 1);
-}
-
-/**
- * 等引擎给出某份文档第 1 页保真校验的结论（方案 2.3）：页面显示之后引擎空闲时自己会做。
- * 返回 `{ status: 'ok' | 'overlayOnly', reason? }`。直接问引擎，因为界面上只有“只能叠加内容”才有表现。
- */
-async function fidelityOfFirstPage(page, pdf) {
-  const handle = await page.waitForFunction(
-    async (title) => {
-      const { invoke } = window.__TAURI_INTERNALS__;
-      const doc = (await invoke('open_documents')).find((info) => info.title === title);
-      if (!doc) return false;
-      const snapshot = await invoke('engine_request', {
-        method: 'doc.snapshot',
-        params: { docId: doc.docId },
-      });
-      const { fidelity, fidelityReason } = snapshot.pages[0];
-      return fidelity === 'pending' ? false : { status: fidelity, reason: fidelityReason ?? null };
-    },
-    basename(pdf),
-    { timeout: 20_000, polling: 50 },
-  );
-  return handle.jsonValue();
 }
 
 /**
@@ -678,7 +656,7 @@ async function main() {
     // 4. 保真校验：没有人要求，引擎在页面显示之后自己做。样本的第 1 页通不过的话只能叠加内容
     await page.keyboard.press('Control+0');
     await tilesSettled(page, 1);
-    result.sampleFidelity = (await fidelityOfFirstPage(page, samplePdf)).status;
+    result.sampleFidelity = (await fidelityOfFirstPage(page, basename(samplePdf))).status;
     if (result.sampleFidelity === 'overlayOnly') await checkOverlayOnlyPage(page);
     else assert.equal(await page.locator('.mg-doc-banner:visible').count(), 0);
 
@@ -689,7 +667,7 @@ async function main() {
       await page.keyboard.press('Control+0');
       await tilesSettled(page, 1);
     }
-    const editable = await fidelityOfFirstPage(page, editPdf);
+    const editable = await fidelityOfFirstPage(page, basename(editPdf));
     assert.equal(
       editable.status,
       'ok',

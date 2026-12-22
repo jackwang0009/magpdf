@@ -32,6 +32,7 @@ import {
   connect,
   documentState,
   editSettled,
+  fidelityOfFirstPage,
   installEditTimer,
   launchApp,
   pageRectOnScreen,
@@ -289,26 +290,6 @@ async function measureSelect(page, target) {
   return { clicks: samples.length, selectedMs: summarize(samples) };
 }
 
-/** 等引擎给出第 1 页保真校验的结论：第一次修改不该把校验的时间算进去。 */
-async function fidelityKnown(page) {
-  const handle = await page.waitForFunction(
-    async () => {
-      const { invoke } = window.__TAURI_INTERNALS__;
-      const [doc] = await invoke('open_documents');
-      if (!doc) return false;
-      const snapshot = await invoke('engine_request', {
-        method: 'doc.snapshot',
-        params: { docId: doc.docId },
-      });
-      const { fidelity, fidelityReason } = snapshot.pages[0];
-      return fidelity === 'pending' ? false : { status: fidelity, reason: fidelityReason ?? null };
-    },
-    null,
-    { timeout: 20_000, polling: 50 },
-  );
-  return handle.jsonValue();
-}
-
 /**
  * 在页面里记下每一次向主进程的请求（按方法名）和每一次取瓦片的起止时刻，以及主线程上超过 50 ms 的长任务，
  * 用来拆开“修改到重画完”的时间花在哪。Tauri 2 在 Windows 上的命令走 `fetch`（`http://ipc.localhost/<命令>`，
@@ -401,7 +382,8 @@ function breakdown(sample, log) {
 
 /** 单对象修改到重画完：选中一个对象，左右来回微移。 */
 async function measureEdit(page) {
-  const fidelity = await fidelityKnown(page);
+  // 第一次修改不该把校验的时间算进去
+  const fidelity = await fidelityOfFirstPage(page);
   assert.equal(
     fidelity.status,
     'ok',
