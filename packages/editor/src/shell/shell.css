@@ -697,6 +697,12 @@
 .mg-props-action:disabled {
   opacity: 0.5;
 }
+/* 图片的两个操作按钮并排 */
+.mg-props-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
 /* 组件参数：标签一列，输入框占满另一列 */
 .mg-props-form {
   display: grid;
@@ -3991,6 +3997,58 @@ button.mg-history-step:not(:disabled):hover {
 }
 @media (max-width: 760px) {
   .mg-overlay-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* ---- 裁剪图片（《交互设计》6.14）：版式同新建套打模板，左边整张图和裁剪框，右边四格毫米 ---- */
+.mg-image-crop-dialog {
+  width: 860px;
+}
+.mg-image-crop-dialog .mg-overlay-body {
+  grid-template-columns: minmax(0, 1fr) 260px;
+}
+/* 透明的地方垫浅灰棋盘格，不然白底上看不见 */
+.mg-image-crop-dialog .mg-overlay-image {
+  background: repeating-conic-gradient(#fff 0% 25%, #e6e8ea 0% 50%) 0 0 / 12px 12px;
+}
+/* 读图之前、读不出来时，话写在左边那一块的中间 */
+.mg-image-crop-message {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0;
+  padding: 16px;
+  color: var(--mg-text-muted);
+  text-align: center;
+}
+.mg-image-crop-failed {
+  color: var(--mg-danger);
+}
+.mg-image-crop-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 6px 10px;
+}
+.mg-image-crop-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.mg-image-crop-field .mg-mm-field {
+  flex: 1;
+}
+.mg-image-crop-field .mg-input {
+  height: var(--mg-row-height);
+}
+.mg-image-crop-size {
+  margin: 0;
+}
+@media (max-width: 760px) {
+  .mg-image-crop-dialog .mg-overlay-body {
     grid-template-columns: minmax(0, 1fr);
   }
 }

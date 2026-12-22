@@ -117,6 +117,47 @@ fn edit_the_children_then_undo_everything_and_redo_everything() {
     });
 }
 
+/// 图形状态直接写在页面、Form 的资源字典里（cairo 导出的文件都这样）：拆开、改、删，来回撤销重做、存盘都不出错。
+/// 这样的字典跟着对象搬到别处时，PDFium 会给它另分对象号，再放回原来的资源字典里就会崩。
+#[test]
+fn graphics_states_written_in_the_resources_survive_undo_and_redo() {
+    let sample = Sample::new(
+        "1 0 0 rg 0 0 70 40 re f /GS1 gs 0 0 1 rg 30 10 70 40 re f \
+         /GS2 gs 0 0.6 0 rg 10 20 50 40 re f",
+    )
+    .form_resources("/ExtGState << /GS1 << /ca 0.5 /CA 0.5 >> /GS2 << /BM /Multiply >> >>")
+    .page_resources("/ExtGState << /GS1 << /ca 0.3 /CA 0.3 >> /GS9 << /BM /Screen >> >>")
+    .content(&format!(
+        "{RGB} q 1 0 0 1 20 10 cm /Fm1 Do Q q /GS1 gs 0 0 0 rg 150 10 30 30 re f Q \
+         q /GS9 gs 0.5 g 150 50 30 30 re f Q"
+    ));
+    with_pdf(sample.pdf(), |lib, session, _| {
+        let objects = session.objects(0).unwrap();
+        let picture = render(session, 0);
+        let form = forms(session, 0)[0];
+        let (ids, _) = session.explode_form(form).unwrap();
+        session.set_fill_rgb(&[ids[1]], 255, 0, 255).unwrap();
+        session.delete(&[ids[2], objects[1].id]).unwrap();
+        let finished = session.objects(0).unwrap();
+        let finished_picture = render(session, 0);
+        check_saved(lib, session, 0, &finished_picture, "改完之后");
+        for _ in 0..3 {
+            while session.can_undo() {
+                session.undo().unwrap();
+            }
+            assert_eq!(session.objects(0).unwrap(), objects);
+            assert_same_picture(&picture, &render(session, 0), "全部撤销之后");
+            check_saved(lib, session, 0, &picture, "全部撤销之后");
+            while session.can_redo() {
+                session.redo().unwrap();
+            }
+            assert_eq!(session.objects(0).unwrap(), finished);
+            assert_same_picture(&finished_picture, &render(session, 0), "全部重做之后");
+            check_saved(lib, session, 0, &finished_picture, "全部重做之后");
+        }
+    });
+}
+
 /// 拆出来的对象和别的页面对象一样：移动、改色、删除、调层级、列在图层面板里、点得中。
 #[test]
 fn exploded_children_take_the_usual_commands() {

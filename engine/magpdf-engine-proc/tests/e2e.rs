@@ -9193,6 +9193,17 @@ async fn an_overlay_document_is_made_from_a_base_page_and_its_backdrop_is_locked
             method::EDIT_EXPLODE_FORM,
             json!({ "docId": doc_id, "baseVersion": 0, "id": id }),
         ),
+        (
+            method::EDIT_CROP_IMAGE,
+            json!({ "docId": doc_id, "baseVersion": 0, "id": id, "rect": [0, 0, 0.5, 0.5] }),
+        ),
+        (
+            method::EDIT_REPLACE_IMAGE,
+            json!({
+                "docId": doc_id, "baseVersion": 0, "id": id,
+                "name": "新图.png", "data": png_base64(4, 4, [0, 0, 0, 255]),
+            }),
+        ),
     ] {
         let refused = engine.call_err(name, params).await;
         assert_eq!(
@@ -10322,5 +10333,164 @@ async fn print_job_leaves_hidden_objects_out() {
         assert!(!output.exists());
     }
     drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- 图像裁剪、替换（`obj.imageCrop`、`edit.cropImage`、`edit.replaceImage`，《接口协议》6.4、6.5、12.3）----
+
+/// 置入一张图，裁剪、改回、替换，走完撤销。预览图是整张图，`obj.list` 里裁过的图带 `cropped`、包围盒是露出来的
+/// 部分；和现在一样时不算修改；做不了时报参数错误、什么都不变。
+#[tokio::test]
+async fn an_image_is_cropped_and_replaced_over_the_pipe() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let dir = std::env::temp_dir().join(format!("magpdf-crop-e2e-{}", engine.session));
+    std::fs::create_dir(&dir).unwrap();
+    let doc_id = open_blank(&mut engine, &dir, "裁剪.pdf", (200.0, 200.0), 1).await;
+    // 60×30 像素、没有分辨率信息：按 150 dpi，28.8 × 14.4 pt
+    let placed = engine
+        .call(
+            method::COMP_PLACE_IMAGE,
+            json!({
+                "docId": doc_id, "baseVersion": 0, "pageId": 0, "at": [40, 60],
+                "name": "原图.png", "data": png_base64(60, 30, [200, 30, 10, 255]),
+            }),
+        )
+        .await;
+    let id = placed["compId"].as_u64().expect("compId");
+    engine.event(event::DOC_CHANGED).await;
+    let image = async |engine: &mut Engine| by_id(&engine.objects(doc_id).await, id).clone();
+    let original = bbox(&image(&mut engine).await);
+    let [left, bottom, right, top] = original;
+
+    let view = engine
+        .call(method::OBJ_IMAGE_CROP, json!({ "docId": doc_id, "id": id }))
+        .await;
+    assert_eq!((&view["width"], &view["height"]), (&json!(60), &json!(30)));
+    assert_close(&view["sizePt"][0], 28.8, "宽");
+    assert_close(&view["sizePt"][1], 14.4, "高");
+    assert_eq!(view["rect"], json!([0.0, 0.0, 1.0, 1.0]));
+    let preview = preview_image(&view);
+    assert_eq!(preview.dimensions(), (60, 30));
+    assert_eq!(preview.get_pixel(30, 15).0, [200, 30, 10, 255]);
+
+    // 露出左半
+    let (version, changed) = engine
+        .edit(
+            method::EDIT_CROP_IMAGE,
+            json!({ "docId": doc_id, "baseVersion": 1, "id": id, "rect": [0, 0, 0.5, 1] }),
+        )
+        .await;
+    assert_eq!(version, 2);
+    assert_eq!(changed["changes"][0]["modified"], json!([id]), "{changed}");
+    let cropped = image(&mut engine).await;
+    assert_eq!(cropped["cropped"], true, "{cropped}");
+    let got = bbox(&cropped);
+    let middle = (left + right) / 2.0;
+    for (value, expected) in got.iter().zip([left, bottom, middle, top]) {
+        assert!((value - expected).abs() < 0.01, "{got:?}");
+    }
+    let view = engine
+        .call(method::OBJ_IMAGE_CROP, json!({ "docId": doc_id, "id": id }))
+        .await;
+    assert_eq!(view["rect"], json!([0.0, 0.0, 0.5, 1.0]));
+    assert_eq!(preview_image(&view).dimensions(), (60, 30), "预览是整张图");
+
+    // 和现在一样：版本号不变，也不推送
+    let same = engine
+        .call(
+            method::EDIT_CROP_IMAGE,
+            json!({ "docId": doc_id, "baseVersion": 2, "id": id, "rect": [0, 0, 0.5, 1] }),
+        )
+        .await;
+    assert_eq!(same["version"], 2);
+
+    // 恢复整张图
+    let (version, _) = engine
+        .edit(
+            method::EDIT_CROP_IMAGE,
+            json!({ "docId": doc_id, "baseVersion": 2, "id": id, "rect": null }),
+        )
+        .await;
+    assert_eq!(version, 3);
+    let restored = image(&mut engine).await;
+    assert!(restored.get("cropped").is_none(), "{restored}");
+    assert_eq!(bbox(&restored), original);
+
+    // 替换：放在原来的框里，比例不变，名字是新文件名
+    let (version, _) = engine
+        .edit(
+            method::EDIT_REPLACE_IMAGE,
+            json!({
+                "docId": doc_id, "baseVersion": 3, "id": id,
+                "name": "C:\\图\\新图.png", "data": png_base64(10, 10, [0, 0, 255, 255]),
+            }),
+        )
+        .await;
+    assert_eq!(version, 4);
+    let replaced = image(&mut engine).await;
+    assert_eq!(replaced["image"]["name"], "新图.png", "{replaced}");
+    assert_eq!(replaced["image"]["pixelWidth"], 10, "{replaced}");
+    let [l, b, r, t] = bbox(&replaced);
+    assert!(
+        (r - l - (top - bottom)).abs() < 0.01 && (t - b - (top - bottom)).abs() < 0.01,
+        "{replaced}"
+    );
+    assert!(((l + r) - (left + right)).abs() < 0.01, "{replaced}");
+
+    // 做不了：版本号对不上、太小、不是图片、读不了的图片
+    let stale = engine
+        .call_err(
+            method::EDIT_CROP_IMAGE,
+            json!({ "docId": doc_id, "baseVersion": 3, "id": id, "rect": [0, 0, 0.5, 0.5] }),
+        )
+        .await;
+    assert_eq!(stale["code"], ErrorCode::VersionConflict.code(), "{stale}");
+    let tiny = engine
+        .call_err(
+            method::EDIT_CROP_IMAGE,
+            json!({ "docId": doc_id, "baseVersion": 4, "id": id, "rect": [0, 0, 0.01, 1] }),
+        )
+        .await;
+    assert_eq!(tiny["code"], ErrorCode::InvalidArgument.code(), "{tiny}");
+    assert!(
+        tiny["message"].as_str().unwrap().contains("1 毫米"),
+        "{tiny}"
+    );
+    let text = engine
+        .call(
+            method::COMP_PLACE,
+            json!({
+                "docId": doc_id, "baseVersion": 4, "pageId": 0, "type": "date", "params": {},
+                "at": [20, 150],
+            }),
+        )
+        .await;
+    engine.event(event::DOC_CHANGED).await;
+    let not_image = engine
+        .call_err(
+            method::OBJ_IMAGE_CROP,
+            json!({ "docId": doc_id, "id": text["compId"] }),
+        )
+        .await;
+    assert_eq!(not_image["code"], ErrorCode::InvalidArgument.code());
+    assert_eq!(not_image["message"], "请选择一张图片", "{not_image}");
+    let broken = engine
+        .call_err(
+            method::EDIT_REPLACE_IMAGE,
+            json!({ "docId": doc_id, "baseVersion": 5, "id": id, "name": "坏.png", "data": "AAAA" }),
+        )
+        .await;
+    assert_eq!(broken["code"], ErrorCode::CompInvalid.code(), "{broken}");
+
+    // 撤销到置入之后，和原来一样
+    for _ in 0..4 {
+        engine
+            .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+            .await;
+    }
+    let back = image(&mut engine).await;
+    assert_eq!(bbox(&back), original);
+    assert_eq!(back["image"]["name"], "原图.png", "{back}");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -5,16 +5,23 @@ import { cssVar } from '@magpdf/ui';
 import { runBenchmark } from '../canvas/benchmark';
 import type { BenchmarkResult } from '../canvas/benchmark';
 import { canvasRegistry } from '../canvas/canvasController';
+import { IMAGE_FILE_ACCEPT } from '../document/imageFile';
 import { createMockDocument } from '../document/mockDocument';
 import { hasBackdrop } from '../document/fieldOrder';
 import { overflowingNames } from '../document/fillFields';
 import { describeError } from '../engine/transport';
 import { format, t } from '../i18n';
 import { deleteNow } from '../store/deleteRequest';
-import { editorStore, optimizeBlockedReason } from '../store/editorStore';
-import type { EditorStore } from '../store/editorStore';
+import { editorStore, findObject, optimizeBlockedReason } from '../store/editorStore';
+import type { EditorStore, ImageCropTarget } from '../store/editorStore';
 import { exportableSelection } from '../store/exportSelection';
 import { hiddenPerPage } from '../store/hiddenObjects';
+import {
+  canEditImage,
+  editableImageSelection,
+  replaceImage,
+  selectedImage,
+} from '../store/imageEdit';
 import type { CommandId } from '../tools/shortcuts';
 import { defaultShortcutMap, isTextInputTarget } from '../tools/shortcuts';
 import { toolForKey } from '../tools/tools';
@@ -43,6 +50,7 @@ import { ExportImagesDialog } from './ExportImagesDialog';
 import { loadExportPrefs, saveExportPrefs } from './exportPrefs';
 import type { ExportPrefs } from './exportPrefs';
 import { FileDropOverlay } from './FileDropOverlay';
+import { ImageCropDialog } from './ImageCropDialog';
 import { MenuBar } from './MenuBar';
 import {
   deletePages,
@@ -208,6 +216,22 @@ export function EditorShell({
   const exportTarget = useStoreValue(store, (s) => s.exportTarget);
   const canvasMenu = useStoreValue(store, (s) => s.canvasMenu);
   const exportPrefs = useRef<ExportPrefs | null>(null);
+  // 裁剪图片对话框对着哪张图（记在 store 里：属性面板、图层面板也能开）
+  const imageCropTarget = useStoreValue(store, (s) => s.imageCropTarget);
+  // 图没了（撤销、关了标签页）就收起对话框，之后重做回来也不再弹出
+  useEffect(
+    () =>
+      store.subscribe((state) => {
+        const target = state.imageCropTarget;
+        if (!target) return;
+        const document = state.documents[target.documentId];
+        if (!document || !findObject(document, target.objectId)) state.setImageCropTarget(null);
+      }),
+    [store],
+  );
+  // 替换图片：点菜单时记下要换哪张，弹系统的选文件框
+  const replaceInput = useRef<HTMLInputElement>(null);
+  const replaceTarget = useRef<ImageCropTarget | null>(null);
   const [templateDialog, setTemplateDialog] = useState<
     | { readonly mode: 'new' }
     | { readonly mode: 'store'; readonly id: string; readonly name: string }
@@ -630,6 +654,28 @@ export function EditorShell({
           if (found) {
             const { page, ids } = found;
             state.setExportTarget({ documentId: id, kind: 'objects', page, ids });
+          }
+          return true;
+        }
+        case 'object.cropImage':
+        case 'object.replaceImage': {
+          const id = store.getState().activeDocumentId;
+          if (!id) return true;
+          canvasRegistry.get(id)?.commitTextEdit();
+          // 交掉写的字之后再读：对象可能变了
+          const objectId = editableImageSelection(
+            store.getState().documents[id],
+            host?.documentEditor(id),
+          );
+          if (!objectId) return true;
+          const target = { documentId: id, objectId };
+          if (command === 'object.cropImage') {
+            store.getState().setImageCropTarget(target);
+          } else if (replaceInput.current) {
+            replaceTarget.current = target;
+            // 上次选过同一个文件也要触发 change
+            replaceInput.current.value = '';
+            replaceInput.current.click();
           }
           return true;
         }
@@ -1078,6 +1124,13 @@ export function EditorShell({
     : doc?.snapshot.id === exportTarget.documentId
       ? doc
       : store.getState().documents[exportTarget.documentId];
+  const cropEditor = imageCropTarget ? host?.documentEditor(imageCropTarget.documentId) : undefined;
+  // 右键菜单点在一张图上（只选了这一张）时多两项
+  const menuImage = canvasMenu && doc ? selectedImage(doc) : null;
+  const canEditMenuImage =
+    doc && menuImage
+      ? canEditImage(doc, menuImage.id, host?.documentEditor(doc.snapshot.id))
+      : false;
 
   return (
     <EditorHostContext.Provider value={host ?? null}>
@@ -1205,6 +1258,26 @@ export function EditorShell({
               className="mg-canvas-menu"
               onClose={() => store.getState().setCanvasMenu(null)}
             >
+              {menuImage ? (
+                <>
+                  <ContextMenuItem
+                    label={t.menuItems.cropImage}
+                    disabled={!canEditMenuImage}
+                    onSelect={() => {
+                      store.getState().setCanvasMenu(null);
+                      commands.run('object.cropImage');
+                    }}
+                  />
+                  <ContextMenuItem
+                    label={t.menuItems.replaceImage}
+                    disabled={!canEditMenuImage}
+                    onSelect={() => {
+                      store.getState().setCanvasMenu(null);
+                      commands.run('object.replaceImage');
+                    }}
+                  />
+                </>
+              ) : null}
               <ContextMenuItem
                 label={t.menuItems.exportImages}
                 disabled={
@@ -1219,6 +1292,29 @@ export function EditorShell({
               />
             </ContextMenu>
           ) : null}
+          {imageCropTarget && cropEditor ? (
+            <ImageCropDialog
+              key={`${imageCropTarget.documentId}:${imageCropTarget.objectId}`}
+              editor={cropEditor}
+              objectId={imageCropTarget.objectId}
+              onClose={() => store.getState().setImageCropTarget(null)}
+            />
+          ) : null}
+          <input
+            ref={replaceInput}
+            type="file"
+            accept={IMAGE_FILE_ACCEPT}
+            aria-label={t.imageEdit.replaceFile}
+            hidden
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              const target = replaceTarget.current;
+              replaceTarget.current = null;
+              if (!file || !target) return;
+              const editor = host?.documentEditor(target.documentId);
+              replaceImage(store, target.documentId, target.objectId, editor, file);
+            }}
+          />
           {barcodeReport ? (
             <BarcodeCheckDialog
               summary={barcodeReport.summary}

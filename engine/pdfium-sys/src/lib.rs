@@ -17,6 +17,7 @@
 pub mod raw;
 
 mod bitmap;
+mod clip;
 mod document;
 /// 编辑相关（P0 V08）：文字对象读写、新建字体与文字对象、字形度量与路径对象。
 pub mod edit;
@@ -38,7 +39,7 @@ pub use error::{Error, LoadError, Result};
 pub use font::Font;
 pub use geom::{Matrix, Rect, Rgba};
 pub use library::Library;
-pub use object::{ObjectKind, PageObject, TextRenderMode};
+pub use object::{ClipPoint, ObjectKind, PageObject, TextRenderMode};
 pub use page::{DetachedObject, Page, RenderFlags, RenderOptions};
 #[cfg(windows)]
 pub use placed::DeviceContext;

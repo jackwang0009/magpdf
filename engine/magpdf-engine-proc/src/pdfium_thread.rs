@@ -21,9 +21,9 @@ use magpdf_engine::builtin::{self, BuiltinError};
 use magpdf_engine::calibration::{self, CalibrationError, CalibrationPage};
 use magpdf_engine::component::{CheckboxOptions, ComponentKind, ComponentSpec, OwnedValue};
 use magpdf_engine::edit::{
-    Change, EditError, FontRequest, History, HitMode, LineText, ObjectId, ObjectStyle,
-    ObjectSummary, ObjectText, SeamPlaced, Session, TextFontOutcome, TextOutcome, TextScope,
-    ZOrder,
+    Change, EditError, FontRequest, History, HitMode, ImageCropView, LineText, ObjectId,
+    ObjectStyle, ObjectSummary, ObjectText, SeamPlaced, Session, TextFontOutcome, TextOutcome,
+    TextScope, ZOrder,
 };
 use magpdf_engine::fonts::{FontCache, PageFont};
 use magpdf_engine::image_component::{ImageAsset, ImageKind, SealPicture, SeamEdge};
@@ -136,6 +136,16 @@ pub enum EditOp {
     /// 拆开内容组（Form XObject）：里面的对象变成页面上单独的对象（见 `Session::explode_form`）。
     ExplodeForm {
         id: ObjectId,
+    },
+    /// 裁剪图片，`rect` 是 `None` 时恢复整张图（见 `Session::crop_image`）。
+    CropImage {
+        id: ObjectId,
+        rect: Option<[f32; 4]>,
+    },
+    /// 换掉一张图片（见 `Session::replace_image`）。
+    ReplaceImage {
+        id: ObjectId,
+        image: ImageAsset,
     },
     /// 置入组件，左上角放在 `at`。没给的参数用默认值。
     PlaceComponent {
@@ -522,6 +532,12 @@ pub enum Job {
         doc_id: u32,
         id: ObjectId,
         reply: Reply<LineText>,
+    },
+    /// 裁剪对话框要的整张图和现在露出的部分，只读。
+    ImageCrop {
+        doc_id: u32,
+        id: ObjectId,
+        reply: Reply<ImageCropView>,
     },
     /// 改字。`base_version` 先核对文档版本。
     SetText {
@@ -926,6 +942,15 @@ impl EngineHandle {
         id: ObjectId,
     ) -> std::result::Result<ObjectText, EngineError> {
         self.ask(|reply| Job::TextInfo { doc_id, id, reply }).await
+    }
+
+    /// 图片对象整张图的样子和现在露出的部分（`obj.imageCrop`）。
+    pub async fn image_crop(
+        &self,
+        doc_id: u32,
+        id: ObjectId,
+    ) -> std::result::Result<ImageCropView, EngineError> {
+        self.ask(|reply| Job::ImageCrop { doc_id, id, reply }).await
     }
 
     /// 文字对象所在的一行。
@@ -1741,6 +1766,12 @@ impl PdfiumState {
                         .and_then(|d| Ok(d.session.text_line(id)?)),
                 );
             }
+            Job::ImageCrop { doc_id, id, reply } => {
+                let _ = reply.send(
+                    self.find_mut(doc_id)
+                        .and_then(|d| Ok(d.session.image_crop(id)?)),
+                );
+            }
             Job::SetText {
                 doc_id,
                 base_version,
@@ -2270,6 +2301,8 @@ impl PdfiumState {
                 extras.exploded = Some(ids);
                 change
             }
+            EditOp::CropImage { id, rect } => session.crop_image(id, rect)?,
+            EditOp::ReplaceImage { id, image } => session.replace_image(id, image)?,
             EditOp::PlaceComponent {
                 page_id,
                 kind,

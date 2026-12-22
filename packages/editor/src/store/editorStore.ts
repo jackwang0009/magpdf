@@ -135,6 +135,12 @@ export type ExportScope =
 /** “导出为图片”对话框对着哪份文档、要导出什么。外壳看到了开对话框。 */
 export type ExportTarget = ExportScope & { readonly documentId: string };
 
+/** “裁剪图片”对话框对着哪份文档的哪一张图。外壳看到了开对话框。 */
+export interface ImageCropTarget {
+  readonly documentId: string;
+  readonly objectId: string;
+}
+
 /** 要“填写”页把光标放进一个格子：在画布上点了字段、从套打模板新建、在画布上按了 Tab。 */
 export interface FillRequest {
   readonly documentId: string;
@@ -215,6 +221,8 @@ export interface EditorState {
   readonly canvasMenu: CanvasMenu | null;
   /** 开着的“导出为图片”对话框；没开时为 null */
   readonly exportTarget: ExportTarget | null;
+  /** 开着的“裁剪图片”对话框；没开时为 null */
+  readonly imageCropTarget: ImageCropTarget | null;
   /** 识别面板选的识别语言，所有文档共用 */
   readonly ocrLanguage: OcrLanguage;
   /** 偏好设置（《交互设计》6.8）。微移步长同时进 `toolOptions.nudgeStep` */
@@ -328,6 +336,8 @@ export interface EditorState {
   setCanvasMenu(menu: CanvasMenu | null): void;
   /** 打开（或者关掉）“导出为图片”对话框。 */
   setExportTarget(target: ExportTarget | null): void;
+  /** 打开（或者关掉）“裁剪图片”对话框。 */
+  setImageCropTarget(target: ImageCropTarget | null): void;
   setTool(tool: ToolId): void;
   setToolOptions(options: Partial<ToolOptions>): void;
   /** 改文字工具新建文字的字号；不是数、不在 4–200 pt 里的不收（选项栏不让输进来，这里再挡一道）。 */
@@ -439,6 +449,7 @@ export function createEditorStore(): EditorStore {
       seamDeleteQuestion: null,
       canvasMenu: null,
       exportTarget: null,
+      imageCropTarget: null,
       ocrLanguage: 'mixed',
       settings: DEFAULT_SETTINGS,
       ocrFindRequest: 0,
@@ -498,9 +509,10 @@ export function createEditorStore(): EditorStore {
           // 问的是这份文档里的删除：文档关了就不问了
           seamDeleteQuestion:
             state.seamDeleteQuestion?.documentId === id ? null : state.seamDeleteQuestion,
-          // 右键菜单、导出对话框对着的文档关了也收掉
+          // 右键菜单、导出和裁剪图片的对话框对着的文档关了也收掉
           canvasMenu: state.canvasMenu?.documentId === id ? null : state.canvasMenu,
           exportTarget: state.exportTarget?.documentId === id ? null : state.exportTarget,
+          imageCropTarget: state.imageCropTarget?.documentId === id ? null : state.imageCropTarget,
         });
       },
 
@@ -932,6 +944,10 @@ export function createEditorStore(): EditorStore {
 
       setExportTarget(exportTarget) {
         set({ exportTarget });
+      },
+
+      setImageCropTarget(imageCropTarget) {
+        set({ imageCropTarget });
       },
 
       setTool(tool) {

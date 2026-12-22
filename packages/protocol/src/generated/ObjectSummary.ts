@@ -47,4 +47,8 @@ ocrText?: boolean,
 /**
  * 套打底图（方案 10.6）时为 true，否则省略：只在屏幕上显示，打印时不输出；锁定，画布上点不中。
  */
-backdrop?: boolean, };
+backdrop?: boolean, 
+/**
+ * 裁剪过的图（`edit.cropImage`，或者别的软件裁的）为 true，否则省略。这时 `bbox` 是露出来的那一块。
+ */
+cropped?: boolean, };

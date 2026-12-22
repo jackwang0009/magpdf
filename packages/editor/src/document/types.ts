@@ -115,6 +115,10 @@ export interface PageObject {
   };
   readonly image?: ImageInfo;
   /**
+   * 裁剪过的图（`edit.cropImage`，或者别的软件裁的）：`bbox` 是露出来的那一块，不是整张图的。
+   */
+  readonly cropped?: boolean;
+  /**
    * 本次打开以后新加的对象（置入的组件）。只能叠加内容的页上，原有的对象不能改，新加的可以（方案 2.3）。
    */
   readonly added?: boolean;

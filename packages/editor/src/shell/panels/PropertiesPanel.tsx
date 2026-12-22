@@ -1,7 +1,7 @@
 import { FIELD_NAME_MAX_CHARS } from '@magpdf/protocol';
 import type { ImageInfo } from '@magpdf/protocol';
 import { Field, Icon } from '@magpdf/ui';
-import { useEffect, useState } from 'react';
+import { useContext, useEffect, useState } from 'react';
 import type { KeyboardEvent } from 'react';
 import { canvasRegistry } from '../../canvas/canvasController';
 import { normalizeHex } from '../../document/componentParams';
@@ -19,11 +19,14 @@ import { format, t } from '../../i18n';
 import { activeDocument, editorStore, useEditorStore } from '../../store/editorStore';
 import type { DocumentState } from '../../store/editorStore';
 import { canExplodeForm, explodeForm } from '../../store/formExplode';
+import { canEditImage, isImageObject } from '../../store/imageEdit';
 import { overlayOnlyDetail } from '../DocumentBanner';
 import { useEditorHost } from '../editorHost';
 import { MmField } from '../MmField';
 import { ComponentParamsForm } from './ComponentParamsForm';
 import { objectTypeIcons } from './objectTypeIcons';
+import { ShellContext } from '../shellContext';
+import { isSeamPart } from '../../document/objectLabel';
 import { PanelFrame } from './PanelFrame';
 import { PropertySection } from './PropertySection';
 
@@ -149,12 +152,13 @@ export function PropertiesPanel() {
           documentId={documentId}
         />
       ) : null}
-      {object.image ? (
-        <ImageFields
-          key={`${object.image.kind}:${object.image.opacity ?? ''}`}
-          image={object.image}
+      {object.image || isImageObject(object) ? (
+        <ImageSection
+          key={`${object.image?.kind ?? ''}:${object.image?.opacity ?? ''}`}
+          object={object}
           readOnly={frozenHere}
           setOpacity={setImageOpacity}
+          editable={canEditImage(doc, object.id, imageEditor)}
         />
       ) : null}
       <PropertySection title={t.properties.transform}>
@@ -338,18 +342,25 @@ function FormFields({ doc, objectId }: { readonly doc: DocumentState; readonly o
 }
 
 /**
- * 置入的图片：原始像素和置入后的分辨率。印章和签名多一项不透明度（30%–100%），回车或离开输入框后生效。
+ * 图片这一组。置入的图片有文件名、原始像素和置入后的分辨率（印章和签名多一项不透明度，30%–100%，回车或离开输入框后
+ * 生效）；文件里原有的图片没有这些。下面是“裁剪图片…”“替换图片…”（套打底图没有），裁过的写“已裁剪”。
  */
-function ImageFields({
-  image,
+function ImageSection({
+  object,
   readOnly,
   setOpacity,
+  editable,
 }: {
-  readonly image: ImageInfo;
+  readonly object: PageObject;
   readonly readOnly: boolean;
   readonly setOpacity: ((opacity: number) => void) | undefined;
+  /** 这张图现在能不能裁剪、替换 */
+  readonly editable: boolean;
 }) {
-  const percent = image.opacity == null ? null : Math.round(image.opacity * 100);
+  // 测试里单独画属性面板时没有外壳，按钮是灰的
+  const commands = useContext(ShellContext);
+  const image: ImageInfo | undefined = object.image;
+  const percent = image?.opacity == null ? null : Math.round(image.opacity * 100);
   const [draft, setDraft] = useState(percent === null ? '' : String(percent));
   const [bad, setBad] = useState(false);
   const commit = () => {
@@ -360,50 +371,84 @@ function ImageFields({
     if (valid && value !== percent) setOpacity(value / 100);
   };
   return (
-    <PropertySection title={t.components.items[imageKindOf(image)]}>
-      <div className="mg-props-form mg-image-form">
-        <span className="mg-props-label">{t.properties.imagePixels}</span>
-        <Field value={`${image.pixelWidth} × ${image.pixelHeight}`} unit="px" />
-        <span className="mg-props-label">{t.properties.imageDpi}</span>
-        <Field value={image.dpi.toFixed(1)} unit="dpi" />
-        {percent === null ? null : (
-          <>
-            <label htmlFor="mg-image-opacity">{t.properties.imageOpacity}</label>
-            <span className="mg-props-number">
-              <input
-                id="mg-image-opacity"
-                className={`mg-input${bad ? ' mg-bad' : ''}`}
-                type="number"
-                min={30}
-                max={100}
-                step={5}
-                value={draft}
-                disabled={readOnly || !setOpacity}
-                onChange={(event) => setDraft(event.target.value)}
-                onBlur={commit}
-                onKeyDown={(event) => {
-                  if (event.nativeEvent.isComposing) return;
-                  if (event.key === 'Enter') {
-                    event.preventDefault();
-                    commit();
-                  } else if (event.key === 'Escape') {
-                    setDraft(String(percent));
-                    setBad(false);
-                  }
-                }}
-              />
-              <span className="mg-field-unit">%</span>
-            </span>
-          </>
-        )}
-      </div>
+    <PropertySection title={t.components.items[image ? imageKindOf(image) : 'image']}>
+      {image ? (
+        <div className="mg-props-form mg-image-form">
+          {image.name ? (
+            <>
+              <span className="mg-props-label">{t.imageEdit.fileName}</span>
+              <span className="mg-props-note" title={image.name}>
+                {image.name}
+              </span>
+            </>
+          ) : null}
+          <span className="mg-props-label">{t.properties.imagePixels}</span>
+          <Field value={`${image.pixelWidth} × ${image.pixelHeight}`} unit="px" />
+          <span className="mg-props-label">{t.properties.imageDpi}</span>
+          <Field value={image.dpi.toFixed(1)} unit="dpi" />
+          {percent === null ? null : (
+            <>
+              <label htmlFor="mg-image-opacity">{t.properties.imageOpacity}</label>
+              <span className="mg-props-number">
+                <input
+                  id="mg-image-opacity"
+                  className={`mg-input${bad ? ' mg-bad' : ''}`}
+                  type="number"
+                  min={30}
+                  max={100}
+                  step={5}
+                  value={draft}
+                  disabled={readOnly || !setOpacity}
+                  onChange={(event) => setDraft(event.target.value)}
+                  onBlur={commit}
+                  onKeyDown={(event) => {
+                    if (event.nativeEvent.isComposing) return;
+                    if (event.key === 'Enter') {
+                      event.preventDefault();
+                      commit();
+                    } else if (event.key === 'Escape') {
+                      setDraft(String(percent));
+                      setBad(false);
+                    }
+                  }}
+                />
+                <span className="mg-field-unit">%</span>
+              </span>
+            </>
+          )}
+        </div>
+      ) : null}
       {bad ? (
         <p className="mg-check-line mg-bad" role="alert">
           <Icon name="close" size={12} /> {t.properties.imageOpacityRange}
         </p>
       ) : null}
-      {image.dpi < 149.95 ? (
+      {image && image.dpi < 149.95 ? (
         <p className="mg-check-line mg-bad">{t.properties.imageLowDpi}</p>
+      ) : null}
+      {isImageObject(object) ? (
+        <>
+          {object.cropped ? <p className="mg-props-hint">{t.imageEdit.cropped}</p> : null}
+          <div className="mg-props-actions">
+            <button
+              type="button"
+              className="mg-props-action"
+              disabled={!editable || !commands}
+              onClick={() => commands?.run('object.cropImage')}
+            >
+              {t.menuItems.cropImage}
+            </button>
+            <button
+              type="button"
+              className="mg-props-action"
+              disabled={!editable || !commands}
+              onClick={() => commands?.run('object.replaceImage')}
+            >
+              {t.menuItems.replaceImage}
+            </button>
+          </div>
+          {isSeamPart(object) ? <p className="mg-props-hint">{t.imageEdit.seamPart}</p> : null}
+        </>
       ) : null}
     </PropertySection>
   );

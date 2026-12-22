@@ -1,5 +1,5 @@
 import { Icon, IconButton } from '@magpdf/ui';
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { DragEvent, MouseEvent } from 'react';
 import { canvasRegistry } from '../../canvas/canvasController';
 import { format, t } from '../../i18n';
@@ -7,10 +7,13 @@ import { activeDocument, editorStore, useEditorStore } from '../../store/editorS
 import { requestDelete } from '../../store/deleteRequest';
 import { exportableSelection } from '../../store/exportSelection';
 import { canExplodeForm, explodeForm } from '../../store/formExplode';
+import { canEditImage, isImageObject } from '../../store/imageEdit';
 import { objectLabel } from '../../document/objectLabel';
 import { overflowText } from '../../document/textBox';
 import type { ObjectType, PageObject } from '../../document/types';
 import { useEditorHost } from '../editorHost';
+import { ShellContext } from '../shellContext';
+import type { CommandId } from '../../tools/shortcuts';
 import { ContextMenu, ContextMenuItem } from './ContextMenu';
 import { objectTypeIcons } from './objectTypeIcons';
 import { PanelFrame, PanelSearch } from './PanelFrame';
@@ -216,6 +219,11 @@ export function LayersPanel() {
   const canDelete = menuObject && canDeleteObject(menuObject);
   const editor = documentId ? host?.documentEditor(documentId) : undefined;
   const canExplode = menuObject !== undefined && canExplodeForm(doc, menuObject.id, editor);
+  // 图片的行多两项：裁剪图片、替换图片（套打底图没有）。交给外壳做，选文件框和裁剪对话框在那儿
+  const commands = useContext(ShellContext);
+  const menuImage = menuObject && isImageObject(menuObject) ? menuObject : null;
+  const canEditMenuImage =
+    menuImage !== null && commands !== null && canEditImage(doc, menuImage.id, editor);
   // 右键菜单里的“导出为图片…”：和删除一样只对着点的那一行。套打底图选不中，单独导出它只能从这里。
   const exportable =
     menuObject && editor && host?.exportImages ? exportableSelection(doc, [menuObject.id]) : null;
@@ -340,6 +348,14 @@ export function LayersPanel() {
     explodeForm(editorStore, documentId, id, editor);
   };
 
+  const editImage = (id: string, command: CommandId) => {
+    setMenu(null);
+    if (!documentId) return;
+    // 菜单开着时选区可能变过：照点的那一行
+    setSelection(documentId, [id]);
+    commands?.run(command);
+  };
+
   const exportLayers = () => {
     setMenu(null);
     if (!documentId || !exportable) return;
@@ -425,6 +441,20 @@ export function LayersPanel() {
             disabled={!canExplode}
             onSelect={() => explodeLayer(menuObject.id)}
           />
+          {menuImage ? (
+            <>
+              <ContextMenuItem
+                label={t.menuItems.cropImage}
+                disabled={!canEditMenuImage}
+                onSelect={() => editImage(menuImage.id, 'object.cropImage')}
+              />
+              <ContextMenuItem
+                label={t.menuItems.replaceImage}
+                disabled={!canEditMenuImage}
+                onSelect={() => editImage(menuImage.id, 'object.replaceImage')}
+              />
+            </>
+          ) : null}
           <ContextMenuItem
             label={t.menuItems.exportImages}
             disabled={!exportable}

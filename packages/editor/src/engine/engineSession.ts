@@ -24,6 +24,8 @@ import type {
   EditDeleteParams,
   EditExplodeFormParams,
   EditExplodeFormResult,
+  EditCropImageParams,
+  EditReplaceImageParams,
   EditResult,
   EditSetStyleParams,
   EditSetTextFontParams,
@@ -48,8 +50,10 @@ import type {
   JobFailed,
   JobKind,
   JobProgress,
+  ImageCropInfo,
   ObjDetail,
   ObjGetParams,
+  ObjImageCropParams,
   ObjListParams,
   ObjectKind,
   ObjectSummary,
@@ -2148,6 +2152,18 @@ export class EngineSession implements EditorHost {
         on((document) => this.setTextFont(document, objectId, change, feedback)),
       explodeForm: (objectId, feedback) =>
         on((document) => this.explodeForm(document, objectId, feedback)),
+      readImageCrop: (objectId) => this.readImageCrop(id, objectId),
+      cropImage: (objectId, rect, feedback) => {
+        const document = this.documents.get(id);
+        // 裁剪对话框等着回话：文档已经关了时告诉它没做成
+        if (!document) feedback?.failed(t.host.cannotEdit);
+        else this.cropImage(document, objectId, rect, feedback);
+      },
+      replaceImage: (objectId, file, feedback) => {
+        const document = this.documents.get(id);
+        if (!document) feedback?.failed(t.host.cannotEdit);
+        else this.replaceImage(document, objectId, file, feedback);
+      },
       reorder: (objectIds, op) => on((document) => this.reorder(document, objectIds, op)),
       undo: () => on((document) => this.stepHistory(document, METHOD.HISTORY_UNDO)),
       redo: () => on((document) => this.stepHistory(document, METHOD.HISTORY_REDO)),
@@ -2696,6 +2712,110 @@ export class EngineSession implements EditorHost {
         );
         this.selectPlacedObjects(document, now, result.ids);
         feedback?.done?.({ count: result.ids.length });
+      },
+      feedback,
+    );
+  }
+
+  /**
+   * 读整张图和现在露出来的是哪一块（`obj.imageCrop`，裁剪对话框）。只读：不排进修改的队列（排进去会让后面的修改
+   * 等着它），但先等调用时已经排着的修改都有了结果再问，读到的是改完的样子。
+   */
+  private async readImageCrop(documentId: string, id: string): Promise<ImageCropInfo> {
+    const document = this.documents.get(documentId);
+    const [target] = engineIds([id]);
+    if (!document || target === undefined) throw new Error(t.host.cannotEdit);
+    await document.queue;
+    // 等的时候文档关掉了
+    if (this.documents.get(documentId) !== document) throw new Error(t.host.cannotEdit);
+    const docId = document.docId;
+    if (docId === null) {
+      const restarting: RpcError = {
+        code: ERROR_CODE.E_ENGINE_RESTARTED,
+        message: t.imageEdit.engineRestarting,
+      };
+      throw restarting;
+    }
+    const params: ObjImageCropParams = { docId, id: target };
+    return this.transport.request<ImageCropInfo>(METHOD.OBJ_IMAGE_CROP, params);
+  }
+
+  /** 裁剪一张图（`edit.cropImage`）；`rect` 是 null 时恢复整张图。 */
+  private cropImage(
+    document: EngineDocument,
+    id: string,
+    rect: ImageCropInfo['rect'] | null,
+    feedback?: EditFeedback,
+  ): void {
+    this.editImage(
+      document,
+      id,
+      METHOD.EDIT_CROP_IMAGE,
+      async (target) =>
+        (docId, baseVersion): EditCropImageParams => ({ docId, baseVersion, id: target, rect }),
+      feedback,
+    );
+  }
+
+  /** 把一张图换成用户选的文件（`edit.replaceImage`）。文件的大小、读不读得出在发之前查。 */
+  private replaceImage(
+    document: EngineDocument,
+    id: string,
+    file: File,
+    feedback?: EditFeedback,
+  ): void {
+    this.editImage(
+      document,
+      id,
+      METHOD.EDIT_REPLACE_IMAGE,
+      async (target) => {
+        const data = await imageFileData(file);
+        return (docId, baseVersion): EditReplaceImageParams => ({
+          docId,
+          baseVersion,
+          id: target,
+          name: file.name,
+          data,
+        });
+      },
+      feedback,
+    );
+  }
+
+  /**
+   * 裁剪、替换一张图。界面上不先改：改完的样子要引擎生成之后才知道，`doc.changed` 到了重画、重新取对象（编号、
+   * 层级不变，选区不用动）。只能叠加内容的页上原有的图不发；引擎这时拒绝（3004）的话，请它马上校验这一页，
+   * 原因换成界面的说法。
+   */
+  private editImage(
+    document: EngineDocument,
+    id: string,
+    method: string,
+    prepare: (target: number) => Promise<(docId: number, baseVersion: number) => unknown>,
+    feedback?: EditFeedback,
+  ): void {
+    const [target] = engineIds([id]);
+    const index = pageOfObject(id);
+    const page = index === null ? undefined : document.pages[index];
+    if (target === undefined || index === null || !page) {
+      feedback?.failed(t.host.cannotEdit);
+      return;
+    }
+    if (this.touchesFrozen(document, index, [id])) {
+      feedback?.failed(t.imageEdit.overlayOnly);
+      return;
+    }
+    this.enqueue(
+      document,
+      [],
+      async () => {
+        await this.command(document, method, await prepare(target)).catch((error: unknown) => {
+          if (!isRpcError(error) || error.code !== ERROR_CODE.E_PAGE_OVERLAY_ONLY) throw error;
+          const now = document.pages.indexOf(page);
+          if (now >= 0 && !this.isOverlayOnly(document, now)) this.askFidelity(document, [page]);
+          throw { ...error, message: t.imageEdit.overlayOnly };
+        });
+        feedback?.done?.();
       },
       feedback,
     );
@@ -3400,6 +3520,7 @@ function toPageObject(page: number, summary: ObjectSummary, display: Matrix): Pa
         }
       : {}),
     ...(summary.image ? { image: summary.image } : {}),
+    ...(summary.cropped ? { cropped: true } : {}),
     ...(summary.added ? { added: true } : {}),
     ...(summary.ocrText ? { ocrText: true } : {}),
     ...(summary.backdrop ? { backdrop: true } : {}),

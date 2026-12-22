@@ -190,6 +190,60 @@ impl ImageAsset {
         })
     }
 
+    /// 文件名（不带路径），写进 `/MagImage` 标记的那个。
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// 按拍摄方向转正以后的宽、高，只有两者的比例有意义（照置入时的算法：图片按两个方向的分辨率，印章、
+    /// 签名按像素）。
+    pub(crate) fn upright_size(&self, kind: ImageKind) -> (f32, f32) {
+        let (width, height) = if kind == ImageKind::Image {
+            (
+                self.width as f32 / self.dpi.0,
+                self.height as f32 / self.dpi.1,
+            )
+        } else {
+            (self.width as f32, self.height as f32)
+        };
+        if turned(self.orientation) {
+            (height, width)
+        } else {
+            (width, height)
+        }
+    }
+
+    /// 图像 XObject 的单位坐标（y 向上）到按拍摄方向转正以后的画面坐标（左上角原点、y 向下，0–1）。
+    pub(crate) fn orientation_matrix(&self) -> Matrix {
+        let (e, f) = oriented_point(self.orientation, 0.0, 0.0);
+        let (x, y) = oriented_point(self.orientation, 1.0, 0.0);
+        let (u, v) = oriented_point(self.orientation, 0.0, 1.0);
+        Matrix {
+            a: x - e,
+            b: y - f,
+            c: u - e,
+            d: v - f,
+            e,
+            f,
+        }
+    }
+
+    /// 新建一个装着这张图的图像对象，还没插进页面。
+    pub(crate) fn new_object(&mut self, page: &Page<'_>) -> pdfium_sys::Result<DetachedObject> {
+        match &mut self.encoding {
+            ImageEncoding::Bgra(pixels) => page.image_from_bgra(self.width, self.height, pixels),
+            ImageEncoding::Jpeg(bytes) => page.image_from_jpeg(bytes),
+        }
+    }
+
+    /// 把图像对象里的图换成这一张。对象的图像不能和别的对象共用（[`PageObject::set_image_bgra`]）。
+    pub(crate) fn load_into(&mut self, object: &PageObject<'_>) -> pdfium_sys::Result<()> {
+        match &mut self.encoding {
+            ImageEncoding::Bgra(pixels) => object.set_image_bgra(self.width, self.height, pixels),
+            ImageEncoding::Jpeg(bytes) => object.set_image_jpeg(bytes),
+        }
+    }
+
     pub(crate) fn build(
         mut self,
         kind: ImageKind,
@@ -212,13 +266,7 @@ impl ImageAsset {
         } else {
             (self.width as f32, self.height as f32)
         };
-        if matches!(
-            self.orientation,
-            Orientation::Rotate90
-                | Orientation::Rotate270
-                | Orientation::Rotate90FlipH
-                | Orientation::Rotate270FlipH
-        ) {
+        if turned(self.orientation) {
             std::mem::swap(&mut width, &mut height);
         }
         if let Some(default_width) = kind.default_width() {
@@ -235,10 +283,7 @@ impl ImageAsset {
         let (e, f) = point(0.0, 0.0);
         let (x, y) = point(1.0, 0.0);
         let (u, v) = point(0.0, 1.0);
-        let object = match &mut self.encoding {
-            ImageEncoding::Bgra(pixels) => page.image_from_bgra(self.width, self.height, pixels)?,
-            ImageEncoding::Jpeg(bytes) => page.image_from_jpeg(bytes)?,
-        };
+        let object = self.new_object(page)?;
         let live = object.as_object();
         live.set_matrix(Matrix {
             a: x - e,
@@ -525,6 +570,36 @@ fn problem(message: &str) -> ComponentProblem {
         key: "image",
         message: message.to_owned(),
     }
+}
+
+/// 换图以后：`/MagImage` 里的文件名换成新的，原来没有标记的加一层（算图片），种类、不透明度照旧。整层重写，
+/// 不改原来那一份：标记的参数可能和撤销备份、同一段标记内容里的别的对象共用。
+pub(crate) fn rename_mark(
+    doc: &Document<'_>,
+    object: &PageObject<'_>,
+    name: &str,
+) -> pdfium_sys::Result<()> {
+    let kind = object
+        .mark_string(MARK, "kind")
+        .unwrap_or_else(|| ImageKind::Image.name().to_owned());
+    let opacity = object.mark_string(MARK, "opacity");
+    object.remove_mark(MARK)?;
+    let mut params = vec![("name", name), ("kind", kind.as_str())];
+    if let Some(opacity) = &opacity {
+        params.push(("opacity", opacity));
+    }
+    object.add_string_mark(doc, MARK, &params)
+}
+
+/// 拍摄方向要不要把宽高对调。
+fn turned(orientation: Orientation) -> bool {
+    matches!(
+        orientation,
+        Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH
+    )
 }
 
 /// 图片 XObject 的坐标 y 向上，页面显示坐标 y 向下。

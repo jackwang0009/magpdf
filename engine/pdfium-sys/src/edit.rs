@@ -359,6 +359,54 @@ impl PageObject<'_> {
         Ok(())
     }
 
+    /// 去掉第一层叫 `name` 的标记内容（`FPDFPageObj_RemoveMark`）。没有这层时什么也不做。
+    pub fn remove_mark(&self, name: &str) -> Result<()> {
+        let Some(mark) = self.named_mark(name) else {
+            return Ok(());
+        };
+        // SAFETY: 对象、标记的句柄都有效。
+        if unsafe { raw::FPDFPageObj_RemoveMark(self.raw_handle(), mark) } == 0 {
+            return Err(Error::PageObject);
+        }
+        Ok(())
+    }
+
+    /// 把标记内容换成和 `source` 一样的几层（`FPDFPageObj_AddExistingMark`，两个对象要在同一份文档里）。
+    /// 接过来的是同一份标记：按页面资源名字写的（`/OC /名字 BDC`）还按那个名字写。
+    pub fn copy_marks_from(&self, source: &PageObject<'_>) -> Result<()> {
+        loop {
+            // SAFETY: handle 有效。
+            if unsafe { raw::FPDFPageObj_CountMarks(self.raw_handle()) } <= 0 {
+                break;
+            }
+            // SAFETY: 上面数到至少一层；返回的标记归对象所有。
+            let mark = unsafe { raw::FPDFPageObj_GetMark(self.raw_handle(), 0) };
+            if mark.is_null() {
+                return Err(Error::PageObject);
+            }
+            // SAFETY: 对象、标记的句柄都有效。
+            let ok = unsafe { raw::FPDFPageObj_RemoveMark(self.raw_handle(), mark) };
+            if ok == 0 {
+                return Err(Error::PageObject);
+            }
+        }
+        // SAFETY: source 有效。
+        let count = unsafe { raw::FPDFPageObj_CountMarks(source.raw_handle()) };
+        for index in 0..u32::try_from(count).unwrap_or(0) {
+            // SAFETY: index 在范围内；返回的标记归 source 所有。
+            let mark = unsafe { raw::FPDFPageObj_GetMark(source.raw_handle(), index) };
+            if mark.is_null() {
+                return Err(Error::PageObject);
+            }
+            // SAFETY: 对象、标记的句柄都有效；接过来之后两边共用这份标记的数据。
+            let ok = unsafe { raw::FPDFPageObj_AddExistingMark(self.raw_handle(), mark) };
+            if ok == 0 {
+                return Err(Error::PageObject);
+            }
+        }
+        Ok(())
+    }
+
     /// 第一层叫 `name` 的标记内容。返回的标记归对象所有。
     fn named_mark(&self, name: &str) -> Option<raw::FPDF_PAGEOBJECTMARK> {
         // SAFETY: handle 有效。

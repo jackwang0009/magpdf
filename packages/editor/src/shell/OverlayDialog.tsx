@@ -160,15 +160,13 @@ export function OverlayDialog({
   function cropField(side: CropSide) {
     return (
       <label key={side} className="mg-overlay-crop-field">
-        <span>{t.overlayDialog.cropSides[side]}</span>
+        <span>{t.cropBox.sides[side]}</span>
         <input
           type="text"
           inputMode="decimal"
           className="mg-overlay-number"
           data-side={side}
-          aria-label={format(t.overlayDialog.cropSideName, {
-            side: t.overlayDialog.cropSides[side],
-          })}
+          aria-label={format(t.cropBox.sideName, { side: t.cropBox.sides[side] })}
           value={crop.texts[side]}
           disabled={busy}
           onChange={(event) => setCrop(editCropText(crop, side, event.currentTarget.value, page))}

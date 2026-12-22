@@ -1,4 +1,10 @@
-import type { DocumentFont, FontChoice, SeamEdge, SystemFont } from '@magpdf/protocol';
+import type {
+  DocumentFont,
+  FontChoice,
+  ImageCropInfo,
+  SeamEdge,
+  SystemFont,
+} from '@magpdf/protocol';
 import type { Point, Rect } from '../geometry';
 import type { ComponentValues, PlaceableComponent } from './components';
 import type { Matrix } from './pageSpace';
@@ -154,6 +160,23 @@ export interface DocumentEditor {
   placeSeamSeal?(request: SeamSealRequest, feedback?: EditFeedback<{ pages: number }>): void;
   /** 改图片印章、签名的不透明度（0.3–1）。 */
   setImageOpacity?(id: string, opacity: number): void;
+  /**
+   * 读一张图整张的样子（连已经裁掉的部分，正着看）和现在露出来的是哪一块（`obj.imageCrop`），裁剪对话框打开时读。
+   * 只读：不进编辑队列、不产生历史记录，但会等这份文档排着的修改都有了结果再问，读到的是改完的样子。读不出时
+   * 拒绝，原因可以直接显示。这一个要等引擎。
+   */
+  readImageCrop?(id: string): Promise<ImageCropInfo>;
+  /**
+   * 裁剪一张图（`edit.cropImage`）：只露出 `rect` 里的部分（整张图正着看时占宽、高的比例 `[左, 上, 右, 下]`，
+   * 左上角是原点），null 是恢复整张图。图里的像素不动，以后还能改、能恢复。页面不先改。做不成时由
+   * `feedback.failed` 说明原因（可以直接显示）；没给 `feedback` 时由宿主弹框。
+   */
+  cropImage?(id: string, rect: ImageCropInfo['rect'] | null, feedback?: EditFeedback): void;
+  /**
+   * 把一张图换成用户选的 PNG、JPEG（`edit.replaceImage`）：新图放在原来看得见的框里，比例不变、放得下为止、居中，
+   * 编号、层级、不透明度、转的角度不变。页面不先改。做不成时由 `feedback.failed` 说明原因。
+   */
+  replaceImage?(id: string, file: File, feedback?: EditFeedback): void;
   /**
    * 裁剪一页：只留 `rect`（这一页现在的页面坐标，pt）里的部分。改的是页面的可见区域，内容不动；页面不先改，
    * 新的尺寸随页面列表回来。

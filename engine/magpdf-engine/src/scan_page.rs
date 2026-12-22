@@ -113,7 +113,7 @@ fn text_is_invisible(object: &PageObject<'_>) -> bool {
 }
 
 /// 先做 `inner` 再做 `outer`。
-fn concat(outer: Matrix, inner: Matrix) -> Matrix {
+pub(crate) fn concat(outer: Matrix, inner: Matrix) -> Matrix {
     Matrix {
         a: inner.a * outer.a + inner.b * outer.c,
         b: inner.a * outer.b + inner.b * outer.d,
@@ -124,7 +124,8 @@ fn concat(outer: Matrix, inner: Matrix) -> Matrix {
     }
 }
 
-fn transform_rect(matrix: Matrix, rect: Rect) -> Rect {
+/// `rect` 的四个角经 `matrix` 变过去之后的外接矩形。
+pub(crate) fn transform_rect(matrix: Matrix, rect: Rect) -> Rect {
     let corners = [
         matrix.apply(rect.left, rect.bottom),
         matrix.apply(rect.right, rect.bottom),

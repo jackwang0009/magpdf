@@ -23,6 +23,7 @@ export const METHOD = {
   OBJ_LIST: 'obj.list',
   OBJ_HIT_TEST: 'obj.hitTest',
   OBJ_GET: 'obj.get',
+  OBJ_IMAGE_CROP: 'obj.imageCrop',
   TEXT_LINE: 'text.line',
   EDIT_TRANSFORM: 'edit.transform',
   EDIT_SET_TEXT: 'edit.setText',
@@ -33,6 +34,8 @@ export const METHOD = {
   EDIT_Z_ORDER: 'edit.zOrder',
   EDIT_DELETE: 'edit.delete',
   EDIT_EXPLODE_FORM: 'edit.explodeForm',
+  EDIT_CROP_IMAGE: 'edit.cropImage',
+  EDIT_REPLACE_IMAGE: 'edit.replaceImage',
   PAGE_ROTATE: 'page.rotate',
   PAGE_SET_CROP_BOX: 'page.setCropBox',
   PAGE_DELETE: 'page.delete',
@@ -122,6 +125,7 @@ export const ERROR_CODE = {
 export const OBJ_LIST_MAX = 2000 as const;
 export const SEAM_SEAL_MAX_PAGES = 200 as const;
 export const FIELD_NAME_MAX_CHARS = 40 as const;
+export const IMAGE_CROP_MIN_MM = 1 as const;
 export const TAB_ORDER_MAX = 500 as const;
 export const EXPORT_MAX_PIXELS = 70000000 as const;
 export const CALIBRATION_CROSS_MM = 20 as const;

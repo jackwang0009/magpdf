@@ -14,6 +14,7 @@ use std::path::Path;
 
 use image::codecs::jpeg::{JpegEncoder, PixelDensity, PixelDensityUnit};
 use image::{ExtendedColorType, ImageError};
+use magpdf_engine::edit::visible_bounds;
 use magpdf_ipc::messages::{
     EXPORT_MAX_PIXELS, ExportFormat, RENDER_REGION_DPI_MAX, RENDER_REGION_DPI_MIN,
 };
@@ -209,7 +210,11 @@ fn object_area(
     let display = display?;
     let mut area: Option<Area> = None;
     for &index in objects {
-        let Some(bounds) = page.object(index).and_then(|object| object.bounds()) else {
+        // 裁过的图按露出来的部分算
+        let Some(bounds) = page
+            .object(index)
+            .and_then(|object| visible_bounds(&object))
+        else {
             continue;
         };
         for (x, y) in [

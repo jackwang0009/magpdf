@@ -34,6 +34,8 @@ export type CommandId =
   | 'object.sendToBack'
   | 'object.explodeForm'
   | 'object.exportImages'
+  | 'object.cropImage'
+  | 'object.replaceImage'
   | 'text.character'
   | 'text.paragraph'
   | 'text.recognizePage'

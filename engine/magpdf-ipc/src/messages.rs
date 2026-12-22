@@ -243,6 +243,9 @@ names! {
         OBJ_LIST = "obj.list";
         OBJ_HIT_TEST = "obj.hitTest";
         OBJ_GET = "obj.get";
+        /// 不在《接口协议》第 6 节里：一张图整个的样子和现在露出来的是哪一块（裁剪对话框用）。只读，参数见
+        /// [`ObjImageCropParams`]。
+        OBJ_IMAGE_CROP = "obj.imageCrop";
         /// 不在《接口协议》第 6 节里：点到的文字对象所在的一行（按整行改字用）。只读，参数见 [`TextLineParams`]。
         TEXT_LINE = "text.line";
         EDIT_TRANSFORM = "edit.transform";
@@ -257,6 +260,10 @@ names! {
         EDIT_DELETE = "edit.delete";
         /// 不在《接口协议》第 6 节里：原型用它代替 `edit.enterForm`。
         EDIT_EXPLODE_FORM = "edit.explodeForm";
+        /// 裁剪一张图（方案 1.1），参数见 [`EditCropImageParams`]，返回 [`EditResult`]。
+        EDIT_CROP_IMAGE = "edit.cropImage";
+        /// 把一张图换成另一张（方案 1.1），参数见 [`EditReplaceImageParams`]，返回 [`EditResult`]。
+        EDIT_REPLACE_IMAGE = "edit.replaceImage";
         PAGE_ROTATE = "page.rotate";
         PAGE_SET_CROP_BOX = "page.setCropBox";
         PAGE_DELETE = "page.delete";
@@ -997,6 +1004,70 @@ pub struct ObjectSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub backdrop: Option<bool>,
+    /// 裁剪过的图（`edit.cropImage`，或者别的软件裁的）为 true，否则省略。这时 `bbox` 是露出来的那一块。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cropped: Option<bool>,
+}
+
+/// 裁剪之后露出来的部分，宽、高都不能小于这么多（mm）。
+pub const IMAGE_CROP_MIN_MM: f32 = 1.0;
+
+/// `obj.imageCrop` 的参数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct ObjImageCropParams {
+    pub doc_id: u32,
+    /// 那张图的编号。
+    pub id: u64,
+}
+
+/// `obj.imageCrop` 的返回值：整张图（连已经裁掉的部分）正着看的样子，和现在露出来的是哪一块。
+///
+/// “正着看”是按页面显示出来的方向把图摆正：矩阵里的翻转、旋转和页面的 `/Rotate` 都由引擎消化掉了。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ImageCropInfo {
+    /// 整张图，PNG 的 Base64。长边最多 1200 像素，透明的地方还是透明的。
+    pub png: String,
+    /// `png` 的宽、高（像素）。
+    pub width: u32,
+    pub height: u32,
+    /// 整张图在页面上的 `[宽, 高]`（pt），沿图自己的边量。
+    pub size_pt: [f32; 2],
+    /// 露出来的部分 `[左, 上, 右, 下]`：占整张图宽、高的比例（0–1），左上角是原点，y 向下。没裁过是
+    /// `[0, 0, 1, 1]`。
+    pub rect: [f32; 4],
+}
+
+/// `edit.cropImage` 的参数。裁剪不删图里的像素，以后可以改、可以恢复。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct EditCropImageParams {
+    pub doc_id: u32,
+    pub base_version: u32,
+    pub id: u64,
+    /// 要露出来的部分，写法同 [`ImageCropInfo::rect`]；`null` 是恢复整张图。宽、高都不能小于
+    /// [`IMAGE_CROP_MIN_MM`]。
+    pub rect: Option<[f32; 4]>,
+}
+
+/// `edit.replaceImage` 的参数。新图放在原来看得见的那个框里：比例不变、放得下为止、居中；编号、层级、不透明度、
+/// 混合模式、转的角度不变。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct EditReplaceImageParams {
+    pub doc_id: u32,
+    pub base_version: u32,
+    pub id: u64,
+    /// 只传文件名。
+    pub name: String,
+    /// PNG、JPEG 的 Base64，限制同 `comp.placeImage`。
+    pub data: String,
 }
 
 // ---- 组件（《接口协议》6.3）----
@@ -3145,6 +3216,11 @@ mod tests {
         writeln!(
             out,
             "export const FIELD_NAME_MAX_CHARS = {FIELD_NAME_MAX_CHARS} as const;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "export const IMAGE_CROP_MIN_MM = {IMAGE_CROP_MIN_MM} as const;"
         )
         .unwrap();
         writeln!(

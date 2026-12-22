@@ -383,6 +383,51 @@ impl PageObject<'_> {
         usize::try_from(count).unwrap_or(0)
     }
 
+    /// 逐条读出剪切路径的点（`FPDFClipPath_GetPathSegment`），坐标系和对象的路径点一样；没有剪切时是空的。
+    /// 读不出来的点当作曲线上的点（按“不是矩形”处理）。
+    pub fn clip_paths(&self) -> Vec<Vec<ClipPoint>> {
+        // SAFETY: handle 有效；返回的剪切路径归对象所在的页面，不需要释放，没有剪切时是 NULL。
+        let clip = unsafe { raw::FPDFPageObj_GetClipPath(self.handle) };
+        if clip.is_null() {
+            return Vec::new();
+        }
+        // SAFETY: clip 非空且有效。
+        let paths = unsafe { raw::FPDFClipPath_CountPaths(clip) };
+        (0..paths.max(0))
+            .map(|path| {
+                // SAFETY: clip 有效，path 在 [0, CountPaths) 里。
+                let segments = unsafe { raw::FPDFClipPath_CountPathSegments(clip, path) };
+                (0..segments.max(0))
+                    .map(|index| {
+                        // SAFETY: path、index 都在范围内；返回的线段归剪切路径，不需要释放。
+                        let segment =
+                            unsafe { raw::FPDFClipPath_GetPathSegment(clip, path, index) };
+                        let (mut x, mut y) = (0f32, 0f32);
+                        // SAFETY: segment 非空时有效，x、y 是有效的输出位置。
+                        let read = !segment.is_null()
+                            && unsafe { raw::FPDFPathSegment_GetPoint(segment, &mut x, &mut y) }
+                                != 0;
+                        let kind = if read {
+                            // SAFETY: 上面读到了点，segment 非空且有效。
+                            unsafe { raw::FPDFPathSegment_GetType(segment) }
+                        } else {
+                            raw::FPDF_SEGMENT_UNKNOWN
+                        };
+                        ClipPoint {
+                            x,
+                            y,
+                            starts: u32::try_from(kind)
+                                .is_ok_and(|k| k == raw::FPDF_SEGMENT_MOVETO),
+                            curve: !u32::try_from(kind).is_ok_and(|k| {
+                                k == raw::FPDF_SEGMENT_MOVETO || k == raw::FPDF_SEGMENT_LINETO
+                            }),
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
     /// 所有剪切路径的点（含曲线的控制点）的外接矩形，坐标系和对象的路径点一样。
     /// 没有剪切路径（或者里面一个点也读不到）时返回 `None`。
     ///
@@ -429,6 +474,17 @@ impl PageObject<'_> {
         }
         bounds
     }
+}
+
+/// 剪切路径里的一个点（[`PageObject::clip_paths`]）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClipPoint {
+    pub x: f32,
+    pub y: f32,
+    /// 起一条新的子路径（`MoveTo`）。
+    pub starts: bool,
+    /// 贝塞尔曲线上的点（控制点或终点）。
+    pub curve: bool,
 }
 
 fn to_rgba(r: c_uint, g: c_uint, b: c_uint, a: c_uint) -> Rgba {

@@ -24,8 +24,8 @@ use magpdf_content::pdf::ocg::reveal_view_layers;
 use magpdf_content::pdf::overlay::{OverlayLayerError, register};
 use magpdf_content::pdf::pages::{PageInfo, walk_pages};
 use pdfium_sys::{
-    DetachedObject, Document, Library, Matrix, ObjectKind, Page, PageGeometry, PageObject, Rect,
-    RenderOptions, Rgba, SaveFlags,
+    Bitmap, DetachedObject, Document, Library, Matrix, ObjectKind, Page, PageGeometry, PageObject,
+    Rect, RenderOptions, Rgba, SaveFlags,
 };
 
 use crate::compare::{Thresholds, compare};
@@ -40,10 +40,12 @@ use crate::serial_component;
 use magpdf_components::template::Vars;
 
 mod form_explode;
+mod image_edit;
 mod line_edit;
 mod seam;
 
 pub use form_explode::FORM_EXPLODE_MAX_OBJECTS;
+pub use image_edit::{ImageCropView, visible_bounds};
 pub use line_edit::{LineSegment, LineText, TextScope};
 pub use seam::{
     SEAM_MAX_PAGES, SEAM_STRIP_MIN_MM, SEAM_WIDTH_MAX_MM, SEAM_WIDTH_MIN_MM, SeamPlaced,
@@ -98,6 +100,8 @@ pub struct ObjectSummary {
     pub text_box: Option<BoxState>,
     /// 设过名字或者填写顺序的字段才有（套打，方案 10.6）。
     pub field: Option<FieldMarks>,
+    /// 裁过的图（[`image_edit`]）；这时 `bounds` 是露出来那一块。
+    pub cropped: bool,
 }
 
 /// 有框的文本现在排成什么样（对象摘要里，协议的 `comp.box`）。
@@ -2652,6 +2656,27 @@ impl<'lib> Session<'lib> {
         Ok(value)
     }
 
+    /// 内存里这一页现在的画面（主解析，编辑器里看到的就是它），参数同页面保真校验。
+    fn render_live(&self, page: usize) -> Result<Bitmap> {
+        let page_obj = self.doc.keep_page(page)?;
+        Ok(page_obj.render(fidelity_render(&page_obj))?)
+    }
+
+    /// 这一页导出、存出来、重新读入后的画面（打开存盘的文件看到的样子），参数同页面保真校验。
+    fn render_exported(&self, page: usize) -> Result<Bitmap> {
+        let bytes = self.export_page(page)?;
+        let reopened = Document::load_bytes(self.lib, bytes, None).map_err(EditError::Source)?;
+        let page_obj = reopened.page(0)?;
+        Ok(page_obj.render(fidelity_render(&page_obj))?)
+    }
+
+    /// 把这一页单独导成一份文档（只导这一页，不整份存），返回存出来的字节。
+    fn export_page(&self, page: usize) -> Result<Vec<u8>> {
+        let single = Document::create(self.lib)?;
+        single.import_page(&self.doc, page)?;
+        Ok(single.save_to_vec(SaveFlags::NO_INCREMENTAL)?)
+    }
+
     /// 改过 `page_obj` 之后生成内容流；在批里就只记下。
     fn generate(&self, page: usize, page_obj: &Page<'_>) -> Result<()> {
         if let Some(pending) = self.pending.borrow_mut().as_mut() {
@@ -2916,8 +2941,31 @@ fn stream_also_an_xobject(pdf: &PdfDocument, stream: &PdfStreamRef) -> bool {
 /// 包围盒各边允许的偏差（pt）。生成器把坐标写成十进制小数再读回，会有很小的舍入误差。
 const BOUNDS_TOLERANCE: f32 = 0.5;
 
-fn page_shape(page: &Page<'_>) -> Vec<(ObjectKind, Option<Rect>)> {
+/// 一个页面对象的种类和包围盒（比两份解析是不是同一页、改前改后位置对不对用）。
+type Shape = (ObjectKind, Option<Rect>);
+
+fn page_shape(page: &Page<'_>) -> Vec<Shape> {
     page.objects().map(|o| (o.kind(), o.bounds())).collect()
+}
+
+fn same_shape(a: &Shape, b: &Shape) -> bool {
+    a.0 == b.0
+        && match (&a.1, &b.1) {
+            (None, None) => true,
+            (Some(a), Some(b)) => [
+                a.left - b.left,
+                a.bottom - b.bottom,
+                a.right - b.right,
+                a.top - b.top,
+            ]
+            .iter()
+            .all(|d| d.abs() <= BOUNDS_TOLERANCE),
+            _ => false,
+        }
+}
+
+fn same_shapes(a: &[Shape], b: &[Shape]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_shape(x, y))
 }
 
 /// 保真校验渲染一页最多用多少像素。超过的大幅面页面降低比对的分辨率，而不是直接判为不能改。
@@ -3096,9 +3144,9 @@ fn summary(
         .filter(|spec| spec.kind == ComponentKind::Text)
         .and_then(|_| BoxMarks::read(object));
     let matrix = object.matrix();
-    let bounds = match boxed {
-        Some(marks) => matrix.map(|matrix| box_bounds(marks, matrix)),
-        None => object.bounds(),
+    let (bounds, cropped) = match boxed {
+        Some(marks) => (matrix.map(|matrix| box_bounds(marks, matrix)), false),
+        None => image_edit::shown_bounds(object),
     };
     let text_box = boxed.map(|marks| BoxState {
         size: marks.size,
@@ -3128,14 +3176,15 @@ fn summary(
         backdrop,
         text_box,
         field,
+        cropped,
     }
 }
 
-/// 点选、摘要里对象的包围盒：有框的文本是框（不是字的墨迹），别的是对象的包围盒。
+/// 点选、摘要里对象的包围盒：有框的文本是框（不是字的墨迹），裁过的图是露出来那一块，别的是对象的包围盒。
 fn object_bounds(object: &PageObject<'_>) -> Option<Rect> {
     match BoxMarks::read(object) {
         Some(marks) => object.matrix().map(|matrix| box_bounds(marks, matrix)),
-        None => object.bounds(),
+        None => image_edit::shown_bounds(object).0,
     }
 }
 

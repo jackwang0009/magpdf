@@ -42,15 +42,50 @@ export function MmField({
     if (event.key === 'Escape') setDraft(shown);
   };
   return (
+    <MmInput
+      label={label}
+      text={draft}
+      disabled={disabled}
+      onText={setDraft}
+      onBlur={commit}
+      onKeyDown={onKeyDown}
+    />
+  );
+}
+
+/**
+ * 带 mm 单位的输入框本身，写的字由调用方管着。裁剪图片的四格直接用它：每打一个字框就跟着动，打的字原样
+ * 留着（《交互设计》6.14）。
+ */
+export function MmInput({
+  label,
+  text,
+  disabled = false,
+  invalid = false,
+  onText,
+  onBlur,
+  onKeyDown,
+}: {
+  readonly label: string;
+  readonly text: string;
+  readonly disabled?: boolean;
+  /** 写的数不行：标红 */
+  readonly invalid?: boolean;
+  readonly onText: (text: string) => void;
+  readonly onBlur?: () => void;
+  readonly onKeyDown?: (event: KeyboardEvent<HTMLInputElement>) => void;
+}) {
+  return (
     <span className="mg-mm-field">
       <input
-        className="mg-input"
+        className={invalid ? 'mg-input mg-bad' : 'mg-input'}
         aria-label={label}
-        value={draft}
+        aria-invalid={invalid || undefined}
+        value={text}
         disabled={disabled}
         inputMode="decimal"
-        onChange={(event) => setDraft(event.target.value)}
-        onBlur={commit}
+        onChange={(event) => onText(event.target.value)}
+        onBlur={onBlur}
         onKeyDown={onKeyDown}
       />
       <span className="mg-field-unit">mm</span>

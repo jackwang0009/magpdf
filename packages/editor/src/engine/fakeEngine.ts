@@ -4,6 +4,7 @@ import {
   FIELD_NAME_MAX_CHARS,
   FONT_DOCUMENT_MAX_PAGES,
   FORM_EXPLODE_MAX_OBJECTS,
+  IMAGE_CROP_MIN_MM,
   METHOD,
   RENDER_REGION_DPI_MAX,
   RENDER_REGION_DPI_MIN,
@@ -28,10 +29,12 @@ import type {
   DocSnapshot,
   DocSnapshotParams,
   DocumentFont,
+  EditCropImageParams,
   EditDeleteParams,
   EditExplodeFormParams,
   EditExplodeFormResult,
   EditResult,
+  EditReplaceImageParams,
   EditSetStyleParams,
   EditSetTextFontParams,
   EditSetTextFontResult,
@@ -49,9 +52,11 @@ import type {
   HistoryJumpParams,
   HistoryList,
   HistoryParams,
+  ImageCropInfo,
   ImageInfo,
   ObjDetail,
   ObjGetParams,
+  ObjImageCropParams,
   ObjListParams,
   ObjectKind,
   ObjectSummary,
@@ -118,6 +123,13 @@ export interface FakeObject {
   comp?: { readonly type: string; params: ComponentValues; readonly field?: FieldInfo };
   /** 置入的图片、图片印章、签名。和组件一样算这次会话新加的 */
   image?: ImageInfo;
+  /**
+   * 裁剪过的图：露出来的部分占整张图的比例 `[左, 上, 右, 下]`（左上角是原点，y 向下）。这时 `bbox` 是露出来的
+   * 那一块。假引擎不算旋转：整张图的大小按 `bbox` 和这个比例反推。
+   */
+  crop?: ImageCropInfo['rect'] | undefined;
+  /** 文件里原有的图换过之后带上了图片信息：仍然不算这次新加的 */
+  original?: boolean | undefined;
   /**
    * 文字对象的文字（`obj.get` 的文字详情）。`reason` 有值时不能改。`font` 是 PDF 里的字体名，可以带子集前缀
    * （`ABCDEF+SimSun`）；`embedded` 为真表示字体嵌在文档里（`font.document` 报 `embedded`），名字是空的算 Type3。
@@ -653,6 +665,12 @@ export class FakeEngine {
         return this.setTabOrder(params as CompSetTabOrderParams);
       case METHOD.OBJ_GET:
         return this.details(params as ObjGetParams);
+      case METHOD.OBJ_IMAGE_CROP:
+        return this.imageCrop(params as ObjImageCropParams);
+      case METHOD.EDIT_CROP_IMAGE:
+        return this.cropImage(params as EditCropImageParams);
+      case METHOD.EDIT_REPLACE_IMAGE:
+        return this.replaceImage(params as EditReplaceImageParams);
       case METHOD.TEXT_LINE:
         return this.textLine(params as TextLineParams);
       case METHOD.EDIT_SET_TEXT:
@@ -798,6 +816,7 @@ export class FakeEngine {
         : {}),
       ...(object.image ? { image: { ...object.image } } : {}),
       ...(object.ocrText ? { ocrText: true } : {}),
+      ...(object.crop ? { cropped: true } : {}),
     }));
   }
 
@@ -1258,6 +1277,126 @@ export class FakeEngine {
       },
     });
     return { compId: id, version: result.version, checks: [] };
+  }
+
+  /** 裁剪、替换认的图：是图片、给得出位置、不是骑缝章的分片，不然报给用户看的原因。 */
+  private checkImage(object: FakeObject, action: '裁剪' | '替换'): UserBox {
+    if (object.kind !== 'image' || !object.bbox) throw imageInvalid('请选择一张图片');
+    if (object.image?.seam) throw imageInvalid(`骑缝章的分片不能单独${action}`);
+    return object.bbox;
+  }
+
+  /** 整张图给一张正着的白图（长边至多 1200 像素），它在页面上的大小，和现在露出哪一块。 */
+  private imageCrop(params: ObjImageCropParams): ImageCropInfo {
+    const document = this.document(params.docId);
+    const object = document.pages.flatMap((p) => p.objects).find((o) => o.id === params.id);
+    if (!object) throw { code: ERROR_CODE.E_OBJECT_NOT_FOUND, message: '对象不存在' };
+    const box = this.checkImage(object, '裁剪');
+    const rect = object.crop ?? [0, 0, 1, 1];
+    const sizePt: [number, number] = [
+      (box[2] - box[0]) / (rect[2] - rect[0]),
+      (box[3] - box[1]) / (rect[3] - rect[1]),
+    ];
+    // 文件里原有的图不知道有多少像素，当成 150 dpi 的
+    const pixels = object.image
+      ? [object.image.pixelWidth, object.image.pixelHeight]
+      : sizePt.map((size) => (size * 150) / 72);
+    const scale = Math.min(1, 1200 / Math.max(...pixels));
+    const [width, height] = pixels.map((n) => Math.max(1, Math.round(n * scale)));
+    return {
+      png: fakeWhitePng(width!, height!),
+      width: width!,
+      height: height!,
+      sizePt,
+      rect: [...rect] as ImageCropInfo['rect'],
+    };
+  }
+
+  /** 裁剪：`rect` 夹到 0–1；和现在一样时什么也不做；null 是恢复整张图。 */
+  private cropImage(params: EditCropImageParams): EditResult {
+    const document = this.document(params.docId);
+    const [index, [object]] = [...this.locate(document, params.baseVersion, [params.id])][0]!;
+    const box = this.checkImage(object!, '裁剪');
+    const before = object!.crop;
+    const now = before ?? [0, 0, 1, 1];
+    const rect = (params.rect ?? [0, 0, 1, 1]).map((v) =>
+      Math.min(1, Math.max(0, v)),
+    ) as ImageCropInfo['rect'];
+    if (rect.every((v, i) => v === now[i])) return { version: document.version };
+
+    // 整张图在页面上的位置
+    const width = (box[2] - box[0]) / (now[2] - now[0]);
+    const height = (box[3] - box[1]) / (now[3] - now[1]);
+    const left = box[0] - now[0] * width;
+    const top = box[3] + now[1] * height;
+    const min = mmToPt(IMAGE_CROP_MIN_MM - 0.01);
+    if ((rect[2] - rect[0]) * width < min || (rect[3] - rect[1]) * height < min) {
+      throw invalid('露出来的部分不到 1 mm');
+    }
+    const after: UserBox = [
+      left + rect[0] * width,
+      top - rect[3] * height,
+      left + rect[2] * width,
+      top - rect[1] * height,
+    ];
+    const whole = rect.every((v, i) => v === [0, 0, 1, 1][i]);
+    const set = (bbox: UserBox, crop: ImageCropInfo['rect'] | undefined) => {
+      object!.bbox = bbox;
+      object!.crop = crop;
+    };
+    return this.commit(document, {
+      label: '裁剪图片',
+      pages: [index],
+      forward: () => set(after, whole ? undefined : rect),
+      backward: () => set(box, before),
+    });
+  }
+
+  /**
+   * 换图：新图按自己的比例放进现在看得见的那个框，放得下为止、居中；裁剪去掉。图片信息换成新图的（原来没有的
+   * 加上，种类是图片；读不出像素尺寸的当成 200×100）。
+   */
+  private replaceImage(params: EditReplaceImageParams): EditResult {
+    const document = this.document(params.docId);
+    const [index, [object]] = [...this.locate(document, params.baseVersion, [params.id])][0]!;
+    const box = this.checkImage(object!, '替换');
+    const size = imageSizeOfBase64(params.data) ?? { width: 200, height: 100 };
+    const scale = Math.min((box[2] - box[0]) / size.width, (box[3] - box[1]) / size.height);
+    const width = size.width * scale;
+    const height = size.height * scale;
+    const x = (box[0] + box[2] - width) / 2;
+    const y = (box[1] + box[3] - height) / 2;
+    const target = object!;
+    const before = {
+      bbox: box,
+      crop: target.crop,
+      image: target.image,
+      original: target.original,
+    };
+    const image: ImageInfo = {
+      ...(before.image ?? { kind: 'image' }),
+      name: params.name.split(/[\\/]/).pop() ?? '',
+      pixelWidth: size.width,
+      pixelHeight: size.height,
+      dpi: (size.width * 72) / width,
+    };
+    return this.commit(document, {
+      label: '替换图片',
+      pages: [index],
+      forward: () => {
+        target.bbox = [x, y, x + width, y + height];
+        target.crop = undefined;
+        target.image = image;
+        target.original = before.original || !before.image;
+      },
+      backward: () => {
+        target.bbox = before.bbox;
+        target.crop = before.crop;
+        if (before.image) target.image = before.image;
+        else delete target.image;
+        target.original = before.original;
+      },
+    });
   }
 
   /** 骑缝章分片的组号，每盖一次加 1（真引擎给的是文档里不重复的标识）。 */
@@ -1968,11 +2107,17 @@ export class FakeEngine {
 
 /** 这次会话新加的对象（组件、置入的图片）：只能叠加内容的页上也能改。套打底图是文件里本来就有的。 */
 function isAdded(object: FakeObject): boolean {
-  return !object.backdrop && (object.comp !== undefined || object.image !== undefined);
+  if (object.backdrop || object.original) return false;
+  return object.comp !== undefined || object.image !== undefined;
 }
 
 function invalid(detail: string): RpcError {
   return { code: ERROR_CODE.E_INVALID_ARGUMENT, message: '参数不合法', data: { detail } };
+}
+
+/** 裁剪、替换图片被拒绝：和真引擎一样 `message` 是给用户看的原因。 */
+function imageInvalid(message: string): RpcError {
+  return { code: ERROR_CODE.E_INVALID_ARGUMENT, message };
 }
 
 /** `render.region` 的参数不合格：和真引擎一样 `message` 就是能给用户看的原因。 */

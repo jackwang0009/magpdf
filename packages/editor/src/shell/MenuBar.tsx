@@ -5,6 +5,7 @@ import { t } from '../i18n';
 import { optimizeBlockedReason, useEditorStore } from '../store/editorStore';
 import { exportableSelection } from '../store/exportSelection';
 import { explodableSelection } from '../store/formExplode';
+import { editableImageSelection } from '../store/imageEdit';
 import type { CommandId } from '../tools/shortcuts';
 import { defaultShortcutMap } from '../tools/shortcuts';
 import type { WorkspaceId } from '../workspace/workspaceTypes';
@@ -78,6 +79,14 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
     (s) =>
       explodableSelection(activeDocumentId ? s.documents[activeDocumentId] : undefined, editor) !==
       null,
+  );
+  // 裁剪、替换图片：选中的正好是一张能做的图
+  const canEditSelectedImage = useEditorStore(
+    (s) =>
+      editableImageSelection(
+        activeDocumentId ? s.documents[activeDocumentId] : undefined,
+        editor,
+      ) !== null,
   );
   // 选中的对象导出为图片：选中的在同一页上，宿主能导出（只能导出引擎打开的文档）
   const canExportSelection = useEditorStore((s) => {
@@ -231,6 +240,18 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
           disabled: !canReorder,
         },
         { id: 'sep3', label: '', separator: true },
+        {
+          id: 'cropImage',
+          label: t.menuItems.cropImage,
+          command: 'object.cropImage',
+          disabled: !canEditSelectedImage,
+        },
+        {
+          id: 'replaceImage',
+          label: t.menuItems.replaceImage,
+          command: 'object.replaceImage',
+          disabled: !canEditSelectedImage,
+        },
         {
           id: 'exportImages',
           label: t.menuItems.exportImages,

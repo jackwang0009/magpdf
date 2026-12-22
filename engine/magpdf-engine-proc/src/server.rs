@@ -19,7 +19,7 @@ use magpdf_engine::builtin::BuiltinError;
 use magpdf_engine::calibration::CalibrationError;
 use magpdf_engine::component::{ComponentKind, ComponentProblem};
 use magpdf_engine::edit::{
-    Change, EditError, HitMode, ObjectId, ObjectSummary, ZOrder, check_seam_numbers,
+    Change, EditError, HitMode, ImageCropView, ObjectId, ObjectSummary, ZOrder, check_seam_numbers,
 };
 use magpdf_engine::image_component::{ImageAsset, ImageKind, SealPicture, SeamEdge};
 use magpdf_engine::ocr_layer::{OcrLayer, OcrLayerLine};
@@ -1006,6 +1006,40 @@ async fn handle_request(
             };
             apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
         }
+        method::OBJ_IMAGE_CROP => {
+            let p: messages::ObjImageCropParams = decode(params)?;
+            let view = engine
+                .engine
+                .image_crop(p.doc_id, ObjectId(p.id))
+                .await
+                .map_err(map_engine_error)?;
+            // 编 PNG 不占 PDFium 线程
+            let result = tokio::task::spawn_blocking(move || wire_image_crop(&view))
+                .await
+                .map_err(|_| ErrorCode::Internal.error_with("预览图编码失败"))??;
+            Ok(Some(frame::response_ok(id, &result)))
+        }
+        method::EDIT_CROP_IMAGE => {
+            let p: messages::EditCropImageParams = decode(params)?;
+            let op = EditOp::CropImage {
+                id: ObjectId(p.id),
+                rect: p.rect,
+            };
+            apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
+        }
+        method::EDIT_REPLACE_IMAGE => {
+            let p: messages::EditReplaceImageParams = decode(params)?;
+            // 名字、数据的规则和上限同 comp.placeImage
+            let image = tokio::task::spawn_blocking(move || decode_image(&p.name, &p.data))
+                .await
+                .map_err(|_| ErrorCode::Internal.error_with("图片读取失败"))?
+                .map_err(|problem| comp_invalid(&problem))?;
+            let op = EditOp::ReplaceImage {
+                id: ObjectId(p.id),
+                image,
+            };
+            apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
+        }
         method::EDIT_EXPLODE_FORM => {
             let p: EditExplodeFormParams = decode(params)?;
             let op = EditOp::ExplodeForm { id: ObjectId(p.id) };
@@ -1909,6 +1943,37 @@ fn wire_page(shape: &PageShape) -> PageInfo {
     }
 }
 
+/// `obj.imageCrop` 的应答：预览图编成带透明通道的 PNG，Base64。
+fn wire_image_crop(view: &ImageCropView) -> std::result::Result<messages::ImageCropInfo, RpcError> {
+    let bitmap = &view.bitmap;
+    let (width, height) = (bitmap.width(), bitmap.height());
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    for y in 0..height {
+        for &[b, g, r, a] in bitmap.row(y).as_chunks::<4>().0 {
+            rgba.extend_from_slice(&[r, g, b, a]);
+        }
+    }
+    let mut png = Vec::new();
+    let encode = |png: &mut Vec<u8>| -> std::result::Result<(), png::EncodingError> {
+        let mut encoder = png::Encoder::new(png, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        // 只给界面看一眼，压得快些
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&rgba)?;
+        writer.finish()
+    };
+    encode(&mut png).map_err(|e| ErrorCode::Internal.error_with(format!("预览图编码失败：{e}")))?;
+    Ok(messages::ImageCropInfo {
+        png: STANDARD.encode(&png),
+        width,
+        height,
+        size_pt: view.size_pt,
+        rect: view.rect,
+    })
+}
+
 /// 文档版本号在协议里是 32 位。
 fn wire_version(version: u64) -> u32 {
     u32::try_from(version).unwrap_or(u32::MAX)
@@ -1935,6 +2000,7 @@ fn wire_object(object: &ObjectSummary) -> messages::ObjectSummary {
         locked: object.backdrop,
         pickable: object.pickable,
         added: object.added,
+        cropped: object.cropped.then_some(true),
         image: object.image.as_ref().map(|image| messages::ImageInfo {
             kind: image.kind.name().to_owned(),
             name: image.name.clone(),

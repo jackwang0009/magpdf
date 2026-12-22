@@ -55,8 +55,8 @@ use magpdf_content::pdf::pages::{PageInfo, walk_pages};
 use pdfium_sys::{Bitmap, DetachedObject, Document, ObjectKind, PageObject, Rect, SaveFlags};
 
 use super::{
-    Atom, BOUNDS_TOLERANCE, Change, ChangeLog, EditError, KEPT_PAGES, ObjectId, Result, Session,
-    fidelity_render, page_shape,
+    Atom, Change, ChangeLog, EditError, KEPT_PAGES, ObjectId, Result, Session, Shape,
+    fidelity_render, page_shape, same_shape, same_shapes,
 };
 use crate::compare::{Thresholds, compare};
 use crate::component::{ComponentSpec, MARK as COMPONENT_MARK};
@@ -92,29 +92,6 @@ pub(super) enum Held {
     Children(Vec<DetachedObject>),
     /// 拆开之后：原来的 Form 对象，不在页面上。
     Form(DetachedObject),
-}
-
-/// 一个页面对象的种类和包围盒（比两份解析是不是同一页、拆开前后位置对不对用）。
-type Shape = (ObjectKind, Option<Rect>);
-
-fn same_shape(a: &Shape, b: &Shape) -> bool {
-    a.0 == b.0
-        && match (&a.1, &b.1) {
-            (None, None) => true,
-            (Some(a), Some(b)) => [
-                a.left - b.left,
-                a.bottom - b.bottom,
-                a.right - b.right,
-                a.top - b.top,
-            ]
-            .iter()
-            .all(|d| d.abs() <= BOUNDS_TOLERANCE),
-            _ => false,
-        }
-}
-
-fn same_shapes(a: &[Shape], b: &[Shape]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_shape(x, y))
 }
 
 /// 两串形状是同一批、只是先后不同吗。只在已经对不上、要给用户说原因时用，对象太多就不查了。
@@ -650,13 +627,6 @@ impl Session<'_> {
         })
     }
 
-    /// 把这一页单独导成一份文档（只导这一页，不整份存），返回存出来的字节。
-    fn export_page(&self, page: usize) -> Result<Vec<u8>> {
-        let single = Document::create(self.lib)?;
-        single.import_page(&self.doc, page)?;
-        Ok(single.save_to_vec(SaveFlags::NO_INCREMENTAL)?)
-    }
-
     /// 在导出的副本上把第 `z` 个对象（Form）真拆一遍，再校验。通过时返回拆出来的各个子对象在页面上的种类和
     /// 包围盒、拆之前的画面（做完正文之后核对用，见 [`Trial`]）；不通过报 [`EditError::FormNotExplodable`]。
     ///
@@ -774,16 +744,7 @@ impl Session<'_> {
         if tests::FAIL_FINAL_CHECK.get() {
             return false;
         }
-        let Ok(bytes) = self.export_page(page) else {
-            return false;
-        };
-        let Ok(reopened) = Document::load_bytes(self.lib, bytes, None) else {
-            return false;
-        };
-        let Ok(after) = reopened.page(0) else {
-            return false;
-        };
-        let Ok(picture) = after.render(fidelity_render(&after)) else {
+        let Ok(picture) = self.render_exported(page) else {
             return false;
         };
         let thresholds = Thresholds::default();
@@ -797,11 +758,7 @@ impl Session<'_> {
         if tests::memory_render_fails(when) {
             return None;
         }
-        let rendered = self
-            .doc
-            .keep_page(page)
-            .and_then(|kept| kept.render(fidelity_render(&kept)));
-        match rendered {
+        match self.render_live(page) {
             Ok(picture) => Some(picture),
             Err(error) => {
                 tracing::debug!(page, ?when, ?error, "拆开内容组：内存里的这一页渲染不出来");
