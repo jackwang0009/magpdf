@@ -1913,11 +1913,12 @@ async function sessionA() {
             observe('A3-图层右键菜单各项', items);
             expectThat(
               label,
-              items.length === 2 &&
+              items.length === 3 &&
                 items[0].label === '删除' &&
                 items[1].label === TEXT.menuLabel &&
-                !items[1].disabled,
-              '图层右键菜单第 1 项“删除”、第 2 项“拆开内容组”（可点）',
+                !items[1].disabled &&
+                items[2].label === '导出为图片…',
+              '图层右键菜单第 1 项“删除”、第 2 项“拆开内容组”（可点）、第 3 项“导出为图片…”',
               items,
             );
             await shot(page, 'layer-menu-form');
