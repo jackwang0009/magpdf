@@ -340,12 +340,94 @@ describe('选择工具状态机', () => {
   });
 });
 
+describe('选择工具：拖动时的 Alt（复制）和 Shift（限定方向）', () => {
+  const from = center('a');
+  const at = (dx: number, dy: number) => ({ x: from.x + dx, y: from.y + dy });
+
+  it('按着 Alt 松手是复制一份到拖到的地方；拖动中放开就照常移动', () => {
+    const copied = run({ kind: 'idle' }, [
+      pointer('pointerdown', from),
+      pointer('pointermove', at(30, 40), { alt: true }),
+      pointer('pointerup', at(30, 40), { alt: true }),
+    ]);
+    expect(copied.effects).toContainEqual({
+      type: 'duplicateObjects',
+      ids: ['a'],
+      dx: 30,
+      dy: 40,
+    });
+    expect(copied.effects.some((e) => e.type === 'moveObjects')).toBe(false);
+
+    const moved = run({ kind: 'idle' }, [
+      pointer('pointerdown', from),
+      pointer('pointermove', at(30, 40), { alt: true }),
+      pointer('pointerup', at(30, 40)),
+    ]);
+    expect(moved.effects).toContainEqual({ type: 'moveObjects', ids: ['a'], dx: 30, dy: 40 });
+  });
+
+  it('按住 Alt 点一下不算拖', () => {
+    const click = run({ kind: 'idle' }, [
+      pointer('pointerdown', from, { alt: true }),
+      pointer('pointermove', at(1, 1), { alt: true }),
+      pointer('pointerup', at(1, 1), { alt: true }),
+    ]);
+    expect(click.effects).toEqual([{ type: 'setSelection', ids: ['a'] }]);
+  });
+
+  it('拖动中按下、放开 Alt 时光标和预览马上跟着变', () => {
+    const ctx = context(['a']);
+    const dragging = run(
+      { kind: 'idle' },
+      [pointer('pointerdown', from), pointer('pointermove', at(30, 0))],
+      ctx,
+    );
+    expect(selectTool.cursor(dragging.state, ctx, null)).toBe('move');
+    const pressed = selectTool.modifiers!(dragging.state, { shift: false, alt: true }, ctx);
+    expect(selectTool.cursor(pressed.state, ctx, null)).toBe('copy');
+    expect(pressed.effects).toEqual([
+      { type: 'overlay', overlay: expect.objectContaining({ copy: true }) },
+    ]);
+  });
+
+  it('按着 Shift 只沿水平、竖直、45° 方向', () => {
+    const drag = (dx: number, dy: number, alt = false) =>
+      run({ kind: 'idle' }, [
+        pointer('pointerdown', from),
+        pointer('pointermove', at(dx, dy), { shift: true, alt }),
+        pointer('pointerup', at(dx, dy), { shift: true, alt }),
+      ]).effects.find((e) => e.type === 'moveObjects' || e.type === 'duplicateObjects');
+    expect(drag(50, 10)).toMatchObject({ dx: 50, dy: 0 });
+    expect(drag(-8, -50)).toMatchObject({ dx: 0, dy: -50 });
+    expect(drag(30, -40, true)).toMatchObject({ type: 'duplicateObjects', dx: 35, dy: -35 });
+  });
+});
+
 describe('选择工具：只能叠加内容的页上的对象（方案 2.3）', () => {
   /** 同一页，但没有通过保真校验 */
   const frozen = (selection: readonly string[] = []) =>
     context(selection, [{ ...page, overlayOnly: { reason: '测试' } }]);
   const changes = (effects: readonly ToolEffect[]) =>
     effects.filter((e) => ['moveObjects', 'resizeObjects', 'deleteObjects'].includes(e.type));
+
+  it('按着 Alt 拖是复制，原来的不动，可以', () => {
+    const from = center('a');
+    const to = { x: from.x + 30, y: from.y + 40 };
+    const ctx = frozen(['a']);
+    const dragging = run(
+      { kind: 'idle' },
+      [pointer('pointerdown', from), pointer('pointermove', to, { alt: true })],
+      ctx,
+    );
+    expect(dragging.effects.at(-1)).toMatchObject({ type: 'overlay', overlay: { copy: true } });
+    expect(selectTool.cursor(dragging.state, ctx, ctx.docToScreen(to))).toBe('copy');
+    // 放开 Alt：画着的撤掉，光标又是“不行”
+    const released = selectTool.modifiers!(dragging.state, { shift: false, alt: false }, ctx);
+    expect(released.effects).toEqual([{ type: 'overlay', overlay: null }]);
+    expect(selectTool.cursor(released.state, ctx, ctx.docToScreen(to))).toBe('not-allowed');
+    const up = run(dragging.state, [pointer('pointerup', to, { alt: true })], ctx);
+    expect(up.effects).toContainEqual({ type: 'duplicateObjects', ids: ['a'], dx: 30, dy: 40 });
+  });
 
   it('照常能点选、框选', () => {
     const click = run(
@@ -374,7 +456,7 @@ describe('选择工具：只能叠加内容的页上的对象（方案 2.3）', 
       [pointer('pointerdown', from), pointer('pointermove', to), pointer('pointermove', to)],
       ctx,
     );
-    expect(dragging.state).toEqual({ kind: 'refused' });
+    expect(dragging.state).toMatchObject({ kind: 'moving', frozen: true, copy: false });
     expect(dragging.effects).toEqual([]);
     expect(selectTool.cursor(dragging.state, ctx, ctx.docToScreen(to))).toBe('not-allowed');
 

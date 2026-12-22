@@ -51,5 +51,5 @@ pub use placed::{Placement, Rotation, render_placed};
 pub use text::{CharInfo, TextPage};
 pub use tile::{
     HiddenObjects, LayerFilter, PageSurface, PixelRect, TILE_SIZE, render_rect,
-    render_rect_filtered, render_rect_in_strips,
+    render_rect_filtered, render_rect_in_strips, render_with_matrix,
 };

@@ -20,6 +20,11 @@ export type CommandId =
   | 'edit.deselect'
   | 'edit.preferences'
   | 'edit.delete'
+  | 'edit.cut'
+  | 'edit.copy'
+  | 'edit.paste'
+  | 'edit.pasteInPlace'
+  | 'object.duplicate'
   | 'edit.nudgeLeft'
   | 'edit.nudgeRight'
   | 'edit.nudgeUp'
@@ -90,6 +95,13 @@ export const defaultShortcuts: readonly Shortcut[] = [
   { combo: 'Escape', command: 'edit.deselect' },
   { combo: 'Delete', command: 'edit.delete' },
   { combo: 'Backspace', command: 'edit.delete' },
+  // 剪切、复制、粘贴：按键不在这里拦，走浏览器的 cut、copy、paste 事件（见 `clipboardCommands`），这里只给菜单显示
+  { combo: 'Ctrl+X', command: 'edit.cut' },
+  { combo: 'Ctrl+C', command: 'edit.copy' },
+  { combo: 'Ctrl+V', command: 'edit.paste' },
+  // 浏览器自己的 Ctrl+Shift+V 只给 paste 事件纯文字：原位粘贴自己读系统剪贴板
+  { combo: 'Ctrl+Shift+V', command: 'edit.pasteInPlace' },
+  { combo: 'Ctrl+J', command: 'object.duplicate' },
   { combo: 'ArrowLeft', command: 'edit.nudgeLeft' },
   { combo: 'ArrowRight', command: 'edit.nudgeRight' },
   { combo: 'ArrowUp', command: 'edit.nudgeUp' },

@@ -332,7 +332,10 @@ pub(super) fn same_color(want: Option<&ColorKey>, got: Option<&ColorKey>) -> boo
 }
 
 /// 画这个对象用的填充色、描边色的身份。
-fn painted_keys(pdf: &PdfDocument, object: &MappedObject) -> (Option<ColorKey>, Option<ColorKey>) {
+pub(super) fn painted_keys(
+    pdf: &PdfDocument,
+    object: &MappedObject,
+) -> (Option<ColorKey>, Option<ColorKey>) {
     let (fill, stroke) = object.painted_colors();
     (
         fill.map(|color| key_of(pdf, color)),

@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use magpdf_content::PdfDocument;
 use magpdf_content::map::map_page;
@@ -40,6 +41,7 @@ use crate::overlay::is_backdrop;
 use crate::serial_component;
 use magpdf_components::template::Vars;
 
+mod clipboard;
 mod colors;
 mod form_explode;
 mod image_edit;
@@ -50,6 +52,7 @@ mod set_clip;
 mod shape;
 mod streams;
 
+pub use clipboard::Clipboard;
 pub use colors::Paint;
 pub use form_explode::FORM_EXPLODE_MAX_OBJECTS;
 pub use image_edit::{ImageCropView, visible_bounds};
@@ -700,6 +703,9 @@ fn union(a: Rect, b: Rect) -> Rect {
     }
 }
 
+/// 打开过几份文档，给每份一个编号。
+static INSTANCES: AtomicU64 = AtomicU64::new(1);
+
 /// 一份打开的文档和它的撤销栈。文档是数据的唯一来源（方案 3.1）。
 pub struct Session<'lib> {
     lib: &'lib Library,
@@ -746,6 +752,8 @@ pub struct Session<'lib> {
     untangled: BTreeSet<usize>,
     /// 原来的内容影响不到后加的东西的页（见 [`streams`]）。
     fenced: BTreeSet<usize>,
+    /// 这份打开的文档的编号（进程里不重复）：剪贴板靠它认出是不是粘回了同一份文档（见 [`clipboard`]）。
+    instance: u64,
 }
 
 impl std::fmt::Debug for Session<'_> {
@@ -823,6 +831,7 @@ impl<'lib> Session<'lib> {
             copied_resources: false,
             untangled: BTreeSet::new(),
             fenced: BTreeSet::new(),
+            instance: INSTANCES.fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -1924,9 +1933,27 @@ impl<'lib> Session<'lib> {
 
     /// 完整重写成一份新文件的字节（方案 9.1，见 [`crate::save`]）。不改文档，撤销记录照旧。
     pub fn save_full(&self) -> std::result::Result<crate::save::Saved, crate::save::SaveError> {
-        let order = self.pages_reordered().then_some(self.order.as_slice());
+        let touched = self.touched_pages();
         let password = self.password.as_deref();
-        crate::save::full_save(self.lib, &self.doc, order, self.merge_from(), password)
+        crate::save::full_save(
+            self.lib,
+            &self.doc,
+            self.page_edits(&touched),
+            self.merge_from(),
+            password,
+        )
+    }
+
+    /// 这次会话里改过内容的页：加过东西或者改过原有对象。
+    fn touched_pages(&self) -> BTreeSet<usize> {
+        self.fenced.union(&self.untangled).copied().collect()
+    }
+
+    fn page_edits<'a>(&'a self, touched: &'a BTreeSet<usize>) -> crate::save::PageEdits<'a> {
+        crate::save::PageEdits {
+            order: self.pages_reordered().then_some(self.order.as_slice()),
+            touched,
+        }
     }
 
     /// 存盘时并不并定义的副本：写过文件里定义的颜色空间、改剪切时复制过字体和图像时，从打开的文件里最大的号
@@ -1970,13 +1997,13 @@ impl<'lib> Session<'lib> {
             .ok_or_else(|| {
                 crate::save::SaveError::NotIncremental("文档不是从文件打开的".to_owned())
             })?;
-        let order = self.pages_reordered().then_some(self.order.as_slice());
+        let touched = self.touched_pages();
         crate::save::incremental_save(
             self.lib,
             &self.doc,
             &base,
             &self.numbering,
-            order,
+            self.page_edits(&touched),
             self.merge_from(),
             self.password.as_deref(),
         )

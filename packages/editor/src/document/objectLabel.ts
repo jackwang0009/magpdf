@@ -10,6 +10,11 @@ export function objectLabel(object: Pick<PageObject, 'name' | 'image'>): string 
   return seam ? format(t.seam.partName, { index: seam.index, count: seam.count }) : object.name;
 }
 
+/** 图层面板、画布右键菜单里一行的名字：起了名字的字段用名字。 */
+export function layerLabel(object: Pick<PageObject, 'name' | 'image' | 'component'>): string {
+  return object.component?.field?.name ?? objectLabel(object);
+}
+
 /** 这个对象是不是骑缝章的一条分片。 */
 export function isSeamPart(object: Pick<PageObject, 'image'>): boolean {
   return object.image?.seam !== undefined;

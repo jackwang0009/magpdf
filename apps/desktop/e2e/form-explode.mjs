@@ -1924,18 +1924,13 @@ async function sessionA() {
           boxes: LAYERED_CHILDREN,
           onLayerMenu: async (items) => {
             observe('A3-图层右键菜单各项', items);
+            const grey = (name) => items.find((item) => item.label === name)?.disabled;
             expectThat(
               label,
-              items.length === 5 &&
-                items[0].label === '删除' &&
-                items[1].label === TEXT.menuLabel &&
-                !items[1].disabled &&
-                items[2].label === '导出为图片…' &&
-                items[3].label === '用最上面的形状剪切' &&
-                items[3].disabled &&
-                items[4].label === '去掉剪切' &&
-                items[4].disabled,
-              '图层右键菜单第 1 项“删除”、第 2 项“拆开内容组”（可点）、第 3 项“导出为图片…”，后面两项剪切是灰的',
+              ['剪切', '复制', '粘贴', '删除', TEXT.menuLabel, '导出为图片…'].every(
+                (name) => grey(name) === false,
+              ) && ['用最上面的形状剪切', '去掉剪切'].every((name) => grey(name) === true),
+              '图层右键菜单里“拆开内容组”和剪切、复制、粘贴、删除、导出可点，两项剪切路径是灰的',
               items,
             );
             await shot(page, 'layer-menu-form');

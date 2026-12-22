@@ -8,7 +8,9 @@
 //! 做完一页就回头看有没有新任务。结论经 [`Notice`] 告诉通信线程。
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::hash::BuildHasher;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,7 +23,7 @@ use magpdf_engine::builtin::{self, BuiltinError};
 use magpdf_engine::calibration::{self, CalibrationError, CalibrationPage};
 use magpdf_engine::component::{CheckboxOptions, ComponentKind, ComponentSpec, OwnedValue};
 use magpdf_engine::edit::{
-    Change, EditError, FontRequest, History, HitMode, ImageCropView, LineText, ObjectId,
+    Change, Clipboard, EditError, FontRequest, History, HitMode, ImageCropView, LineText, ObjectId,
     ObjectStyle, ObjectSummary, ObjectText, Paint, PathStyle, SeamPlaced, Session, ShapeSpec,
     TextFontOutcome, TextOutcome, TextScope, ZOrder,
 };
@@ -145,6 +147,17 @@ pub enum EditOp {
     /// 拆开内容组（Form XObject）：里面的对象变成页面上单独的对象（见 `Session::explode_form`）。
     ExplodeForm {
         id: ObjectId,
+    },
+    /// 把剪贴板里的对象粘到一页上（见 `Session::paste`）。
+    Paste {
+        page_id: u32,
+        token: String,
+        at: Option<(f32, f32)>,
+    },
+    /// 把几个对象原样再来一份，挪一点（见 `Session::duplicate`）。
+    Duplicate {
+        ids: Vec<ObjectId>,
+        offset: (f32, f32),
     },
     /// 裁剪图片，`rect` 是 `None` 时恢复整张图（见 `Session::crop_image`）。
     CropImage {
@@ -378,13 +391,32 @@ pub struct Edited {
     pub seam: Option<SeamPlaced>,
     /// 拆开内容组：拆出来的各个对象的编号，从下到上。别的命令是 `None`。
     pub exploded: Option<Vec<ObjectId>>,
+    /// 粘贴、复制对象：新对象的编号，从下到上。别的命令是 `None`。
+    pub pasted: Option<Vec<ObjectId>>,
 }
+
+/// `clipboard.copy` 的结果。
+#[derive(Debug)]
+pub struct Copied {
+    /// 这一次复制的记号，`edit.paste` 带回来
+    pub token: String,
+    pub count: usize,
+    /// 外框（看得见的部分），原页面的 PDF 用户空间
+    pub bounds: pdfium_sys::Rect,
+}
+
+/// 剪贴板里的内容和它的记号。
+type Held = Option<(String, Arc<Clipboard>)>;
+
+/// 剪贴板的记号对不上：引擎重启过、被别的复制顶掉了。
+const NO_CLIPBOARD: &str = "剪贴板里的内容已经没有了，请重新复制";
 
 /// 一条修改做完之后，变化（[`Change`]）之外还要带回去的东西。
 #[derive(Debug, Default)]
 struct EditExtras {
     seam: Option<SeamPlaced>,
     exploded: Option<Vec<ObjectId>>,
+    pasted: Option<Vec<ObjectId>>,
 }
 
 /// 对 PDFium 线程的请求。
@@ -510,6 +542,12 @@ pub enum Job {
         y: f32,
         mode: HitMode,
         reply: Reply<Vec<ObjectSummary>>,
+    },
+    /// 把几个对象复制到剪贴板（见 `Session::copy`）。失败时原来复制的内容还在。
+    Copy {
+        doc_id: u32,
+        ids: Vec<ObjectId>,
+        reply: Reply<Copied>,
     },
     /// 修改命令、撤销或重做。`base_version` 有值时先核对文档版本。
     Edit {
@@ -730,6 +768,8 @@ impl EngineHandle {
                     snapshots,
                     history_limit: None,
                     builtins: None,
+                    clipboard: None,
+                    copies: 0,
                 };
                 // 专用线程里同步取任务；通信线程不依赖这条线程的响应速度来处理心跳。
                 loop {
@@ -948,6 +988,15 @@ impl EngineHandle {
             reply,
         })
         .await
+    }
+
+    /// 把几个对象复制到剪贴板。
+    pub async fn copy(
+        &self,
+        doc_id: u32,
+        ids: Vec<ObjectId>,
+    ) -> std::result::Result<Copied, EngineError> {
+        self.ask(|reply| Job::Copy { doc_id, ids, reply }).await
     }
 
     pub async fn edit(
@@ -1469,6 +1518,10 @@ struct PdfiumState {
     history_limit: Option<usize>,
     /// 内置模板的列表（带缩略图），第一次问的时候做好，之后用它。
     builtins: Option<Vec<BuiltinTemplate>>,
+    /// 剪贴板：整个程序一个，各份文档共用；引擎重启就没了。
+    clipboard: Held,
+    /// 复制过几次，做记号用。
+    copies: u64,
 }
 
 /// 排着队的 `ocr.pageKinds`：`kinds` 是已经判断完的前几页。
@@ -1741,6 +1794,9 @@ impl PdfiumState {
                         .and_then(|(d, page)| Ok(d.session.hit_test(page, x, y, mode)?)),
                 );
             }
+            Job::Copy { doc_id, ids, reply } => {
+                let _ = reply.send(self.copy(doc_id, &ids));
+            }
             Job::Edit {
                 doc_id,
                 base_version,
@@ -1759,6 +1815,7 @@ impl PdfiumState {
                         pages,
                         seam: extras.seam,
                         exploded: extras.exploded,
+                        pasted: extras.pasted,
                     }
                 });
                 // 修改命令会先校验它碰到的页；刚得出的结论（不管命令成没成）也要让界面知道。
@@ -2403,13 +2460,34 @@ impl PdfiumState {
         Ok((d, page_id as usize))
     }
 
-    /// 做一条修改。盖骑缝章时除了变化，还给各页那一片的编号和这一组的标识；拆开内容组时还给拆出来的对象的编号。
+    /// 把几个对象复制到剪贴板；复制不了时剪贴板不动。
+    fn copy(&mut self, doc_id: u32, ids: &[ObjectId]) -> std::result::Result<Copied, EngineError> {
+        let clipboard = self.find_mut(doc_id)?.session.copy(ids)?;
+        self.copies += 1;
+        // 起点随机：引擎重启以后，界面手里的旧记号不会碰巧对上
+        let token = format!(
+            "{:016x}-{}",
+            RandomState::new().hash_one(self.copies),
+            self.copies
+        );
+        let copied = Copied {
+            token: token.clone(),
+            count: clipboard.count(),
+            bounds: clipboard.bounds(),
+        };
+        self.clipboard = Some((token, Arc::new(clipboard)));
+        Ok(copied)
+    }
+
+    /// 做一条修改。盖骑缝章时除了变化，还给各页那一片的编号和这一组的标识；拆开内容组、粘贴、复制对象时还给新对象
+    /// 的编号。
     fn edit(
         &mut self,
         doc_id: u32,
         base_version: Option<u64>,
         op: EditOp,
     ) -> std::result::Result<(Change, EditExtras), EngineError> {
+        let clipboard = self.clipboard.clone();
         let session = &mut self.find_mut(doc_id)?.session;
         if let Some(base) = base_version
             && base != session.version()
@@ -2444,6 +2522,22 @@ impl PdfiumState {
             EditOp::ExplodeForm { id } => {
                 let (ids, change) = session.explode_form(id)?;
                 extras.exploded = Some(ids);
+                change
+            }
+            EditOp::Paste { page_id, token, at } => {
+                if !session.has_page(page_id as usize) {
+                    return Err(EngineError::NoPage { doc_id, page_id });
+                }
+                let Some((_, clip)) = clipboard.filter(|(held, _)| *held == token) else {
+                    return Err(EngineError::InvalidArgument(NO_CLIPBOARD));
+                };
+                let (ids, change) = session.paste(page_id as usize, &clip, at)?;
+                extras.pasted = Some(ids);
+                change
+            }
+            EditOp::Duplicate { ids, offset } => {
+                let (ids, change) = session.duplicate(&ids, offset)?;
+                extras.pasted = Some(ids);
                 change
             }
             EditOp::CropImage { id, rect } => session.crop_image(id, rect)?,
@@ -3209,3 +3303,6 @@ fn encode_png(bitmap: &Bitmap) -> Option<String> {
 
 #[cfg(test)]
 mod region_tests;
+
+#[cfg(test)]
+mod clipboard_tests;

@@ -74,6 +74,8 @@ export interface InteractionOverlay {
   readonly marquee?: Rect;
   /** 拖动/缩放预览：对象 id → 新的文档矩形 */
   readonly preview?: ReadonlyMap<string, Rect>;
+  /** 拖的是一份复制品（按着 Alt）：原来的对象留在原处 */
+  readonly copy?: boolean;
   /** 旋转预览角度（度） */
   readonly rotation?: number;
   /** 缩放工具的框选矩形 */
@@ -93,6 +95,14 @@ export type ToolEffect =
   | {
       readonly type: 'moveObjects';
       readonly ids: readonly string[];
+      readonly dx: number;
+      readonly dy: number;
+    }
+  | {
+      /** 按着 Alt 拖动松手：在同一页上复制一份到拖到的地方，原来的不动 */
+      readonly type: 'duplicateObjects';
+      readonly ids: readonly string[];
+      /** 挪了多少（文档坐标） */
       readonly dx: number;
       readonly dy: number;
     }

@@ -804,7 +804,12 @@ describe('拖动预览（方案 3.2）', () => {
     const snapshot = () => store.getState().documents.doc!.snapshot;
 
     const edits: PageTransform[][] = [];
+    const duplicates: { ids: readonly string[]; offset: { x: number; y: number } }[] = [];
     const editor: DocumentEditor = {
+      copyObjects: () => undefined,
+      duplicateObjects: (ids, offset) => {
+        duplicates.push({ ids, offset });
+      },
       transformObjects: (changes) => {
         edits.push([...changes]);
         if (options.accept === false) return;
@@ -866,9 +871,9 @@ describe('拖动预览（方案 3.2）', () => {
         y: (pageRect.y + y - view.y) * scale + ruler,
       };
     };
-    const pointer = (type: string, at: { x: number; y: number }) => {
+    const pointer = (type: string, at: { x: number; y: number }, init: MouseEventInit = {}) => {
       overlay.dispatchEvent(
-        new MouseEvent(type, { clientX: at.x, clientY: at.y, button: 0, bubbles: true }),
+        new MouseEvent(type, { clientX: at.x, clientY: at.y, button: 0, bubbles: true, ...init }),
       );
     };
     /** 页面的修订号加一，像引擎推送 doc.changed 之后那样 */
@@ -891,6 +896,7 @@ describe('拖动预览（方案 3.2）', () => {
       controller,
       provider,
       edits,
+      duplicates,
       deleted,
       draws,
       drawn,
@@ -1060,6 +1066,40 @@ describe('拖动预览（方案 3.2）', () => {
       const later = drawn('only')[0]!.rect;
       expect([later.x - home.x, later.y - home.y]).toEqual([75, -12]);
       expect(provider.requests).toHaveLength(sent);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it('按住 Alt 拖：原来的不动、底图不去掉它，松手交给复制；接着松开 Alt 归画布', async () => {
+    const context = mount();
+    const { controller, edits, duplicates, drawn, frame, deliver, client, pointer } = context;
+    try {
+      frame();
+      await deliver('page');
+      frame();
+      const from = client(140, 130);
+      const to = { x: from.x + 40, y: from.y + 30 };
+      pointer('pointerdown', from, { altKey: true });
+      pointer('pointermove', to, { altKey: true });
+      frame();
+      await deliver('without');
+      await deliver('only');
+      frame();
+      expect(drawn('only')).toHaveLength(1);
+      expect(drawn('without')).toEqual([]);
+
+      pointer('pointerup', to, { altKey: true });
+      expect(edits).toEqual([]);
+      const scale = cssPxPerPt(controller.view.zoom);
+      expect(duplicates).toHaveLength(1);
+      expect(duplicates[0]!.ids).toEqual(['p0-1']);
+      expect(duplicates[0]!.offset.x).toBeCloseTo(40 / scale, 6);
+      expect(duplicates[0]!.offset.y).toBeCloseTo(30 / scale, 6);
+      // 松开 Alt 的那一下拦下；之后照旧不归画布
+      const release = () => new KeyboardEvent('keyup', { key: 'Alt' });
+      expect(controller.handleModifiers(release())).toBe(true);
+      expect(controller.handleModifiers(release())).toBe(false);
     } finally {
       controller.dispose();
     }
@@ -1276,7 +1316,7 @@ describe('画布上的右键菜单', () => {
     bbox: { x, y: 100, width: 100, height: 100 },
   });
 
-  function mount() {
+  function mount(objects: readonly PageObject[] = [object('a', 50), object('b', 200)]) {
     vi.stubGlobal('requestAnimationFrame', () => 1);
     vi.stubGlobal('cancelAnimationFrame', () => undefined);
     vi.spyOn(GlTileRenderer, 'create').mockReturnValue(stubRenderer());
@@ -1286,14 +1326,7 @@ describe('画布上的右键菜单', () => {
       name: '测试.pdf',
       dirty: false,
       version: 0,
-      pages: [
-        {
-          index: 0,
-          width: 600,
-          height: 800,
-          objects: [object('a', 50), object('b', 200)],
-        },
-      ],
+      pages: [{ index: 0, width: 600, height: 800, objects }],
     });
     const container = document.createElement('div');
     container.getBoundingClientRect = () => new DOMRect(0, 0, 800, 600);
@@ -1332,7 +1365,45 @@ describe('画布上的右键菜单', () => {
       const at = client(250, 150);
       expect(rightClick(250, 150).defaultPrevented).toBe(true);
       expect(selection()).toEqual(['b']);
-      expect(menu()).toEqual({ documentId: 'doc', x: at.clientX, y: at.clientY });
+      expect(menu()).toMatchObject({
+        documentId: 'doc',
+        x: at.clientX,
+        y: at.clientY,
+        objects: ['b'],
+        blank: false,
+        at: { page: 0 },
+      });
+      expect(menu()!.at!.point.x).toBeCloseTo(250);
+      expect(menu()!.at!.point.y).toBeCloseTo(150);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it('叠着的对象从上到下列出；光标下已经有选中的（压在下面的）就不动选区', () => {
+    const under = object('under', 180);
+    const { store, controller, rightClick, menu, selection } = mount([under, object('b', 200)]);
+    try {
+      rightClick(250, 150);
+      expect(menu()!.objects).toEqual(['b', 'under']);
+      expect(selection()).toEqual(['b']);
+      store.getState().setSelection('doc', ['under']);
+      rightClick(250, 150);
+      expect(selection()).toEqual(['under']);
+      expect(menu()!.blank).toBe(false);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it('锁定的对象也列出来，但不会选它：只有它时是空白处的菜单', () => {
+    const { controller, rightClick, menu, selection } = mount([
+      { ...object('a', 50), locked: true },
+    ]);
+    try {
+      rightClick(100, 150);
+      expect(menu()).toMatchObject({ objects: ['a'], blank: true });
+      expect(selection()).toEqual([]);
     } finally {
       controller.dispose();
     }
@@ -1364,13 +1435,17 @@ describe('画布上的右键菜单', () => {
     }
   });
 
-  it('点在空白处、页面外、标尺上：什么也不弹，选区不变', () => {
+  it('点在空白处、页面外弹空白处的菜单（页面外没有落点），标尺上什么也不弹；选区不变', () => {
     const { store, controller, rightClick, rightClickAt, menu, selection } = mount();
     try {
       store.getState().setSelection('doc', ['a']);
       // 浏览器自己的菜单照样拦下
       expect(rightClick(500, 700).defaultPrevented).toBe(true);
+      expect(menu()).toMatchObject({ objects: [], blank: true, at: { page: 0 } });
       rightClick(-40, 150);
+      expect(menu()).toMatchObject({ objects: [], blank: true });
+      expect(menu()!.at).toBeUndefined();
+      store.getState().setCanvasMenu(null);
       rightClickAt({ clientX: 5, clientY: 200 });
       expect(menu()).toBeNull();
       expect(selection()).toEqual(['a']);
@@ -1379,12 +1454,12 @@ describe('画布上的右键菜单', () => {
     }
   });
 
-  it('藏起来的对象点不着：在它原来的地方右键什么也不弹', () => {
+  it('藏起来的对象不列：在它原来的地方右键是空白处的菜单', () => {
     const { store, controller, rightClick, menu } = mount();
     try {
       store.getState().setHidden('doc', ['b'], true);
       rightClick(250, 150);
-      expect(menu()).toBeNull();
+      expect(menu()).toMatchObject({ objects: [], blank: true });
     } finally {
       controller.dispose();
     }

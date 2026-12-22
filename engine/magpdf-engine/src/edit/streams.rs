@@ -77,7 +77,7 @@ impl Session<'_> {
     }
 
     /// 原来的内容末尾留着没关上的剪切时，在它外面套 `q … Q`。
-    fn fence(&mut self, page: usize) -> Result<()> {
+    pub(super) fn fence(&mut self, page: usize) -> Result<()> {
         if self.fenced.contains(&page) {
             return Ok(());
         }
@@ -124,7 +124,7 @@ impl Session<'_> {
 
     /// 内容流在一直开着的那一份外面改过，或者它内存里的状态走了样（标记“改过”是乘一个单位矩阵，渐变对象的包围盒会
     /// 跟着变）：关掉，下次用到时按内容流重新解析。改动都要已经写进内容流。
-    fn reload(&mut self, page: usize) {
+    pub(super) fn reload(&mut self, page: usize) {
         self.colors.touch(page);
         self.doc.release_page(page);
     }

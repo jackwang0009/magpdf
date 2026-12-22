@@ -6,7 +6,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { DocumentEditor } from '../../document/documentEditor';
 import type { PageObject } from '../../document/types';
 import type { ZOrderTarget } from '../../document/zOrder';
-import { format, t } from '../../i18n';
+import { t } from '../../i18n';
 import { editorStore } from '../../store/editorStore';
 import { EditorHostContext } from '../editorHost';
 import type { EditorHost } from '../editorHost';
@@ -227,8 +227,14 @@ describe('图层面板：拖动改层级', () => {
   });
 });
 
+/** 右键菜单里叫这个名字的一项；没有这一项时是 undefined。 */
+const menuItem = (label: string) =>
+  [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(
+    (item) => item.textContent === label,
+  );
+
 describe('图层面板：右键删除', () => {
-  const deleteButton = () => document.body.querySelector<HTMLButtonElement>('[role="menuitem"]')!;
+  const deleteButton = () => menuItem(t.menuItems.delete)!;
 
   it('右键未选中的行时删这行，原来选中的对象不在命令里', () => {
     const { host, deletions } = recordingHost();
@@ -236,10 +242,19 @@ describe('图层面板：右键删除', () => {
     const view = render(host);
     fire(row(view, '标题 b'), 'contextmenu');
     expect(editorStore.getState().documents['layers-doc']!.selection).toEqual(['b']);
-    expect(deleteButton().textContent).toBe(t.menuItems.delete);
     act(() => deleteButton().click());
     expect(deletions).toEqual([['b']]);
-    expect(deleteButton()).toBeNull();
+    expect(menuItem(t.menuItems.delete)).toBeUndefined();
+  });
+
+  it('右键选中的行：选区不动，删除对选中的全部起作用', () => {
+    const { host, deletions } = recordingHost();
+    act(() => editorStore.getState().setSelection('layers-doc', ['a', 'c']));
+    const view = render(host);
+    fire(row(view, '框 c'), 'contextmenu');
+    expect(editorStore.getState().documents['layers-doc']!.selection).toEqual(['a', 'c']);
+    act(() => deleteButton().click());
+    expect(deletions).toEqual([['a', 'c']]);
   });
 
   it('锁定、隐藏或只能叠加页的原有对象不能删，同页新置入的组件可以删', () => {
@@ -285,11 +300,11 @@ describe('图层面板：右键删除', () => {
     act(() =>
       deleteButton().dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })),
     );
-    expect(deleteButton()).toBeNull();
+    expect(menuItem(t.menuItems.delete)).toBeUndefined();
     expect(document.activeElement).toBe(opener);
     fire(opener, 'contextmenu');
     fire(document.body, 'pointerdown');
-    expect(deleteButton()).toBeNull();
+    expect(menuItem(t.menuItems.delete)).toBeUndefined();
     expect(order()).toEqual(['a', 'b', 'c']);
   });
 });
@@ -393,9 +408,8 @@ describe('图层面板：骑缝章的分片', () => {
     showParts();
     const { host, deletions } = recordingHost();
     const view = render(host);
-    const deleteItem = () => document.body.querySelector<HTMLButtonElement>('[role="menuitem"]')!;
+    const deleteItem = () => menuItem(t.menuItems.delete)!;
     fire(row(view, '骑缝章 2/5'), 'contextmenu');
-    expect(deleteItem().textContent).toBe(t.menuItems.delete);
     act(() => deleteItem().click());
     expect(deletions).toEqual([]);
     expect(question()).toEqual({ documentId: 'layers-doc', ids: ['s2'], parts: 1 });
@@ -456,6 +470,9 @@ describe('图层面板：右键拆开内容组', () => {
     const view = render(host);
     fire(row(view, '内容组 1'), 'contextmenu');
     expect(items().map((item) => item.textContent)).toEqual([
+      t.menuItems.cut,
+      t.menuItems.copy,
+      t.menuItems.paste,
       t.menuItems.delete,
       t.menuItems.explodeForm,
       t.menuItems.exportImages,
@@ -528,14 +545,25 @@ describe('图层面板：右键导出为图片', () => {
   }
   afterEach(() => act(() => editorStore.getState().setExportTarget(null)));
 
-  it('只对着点的那一行（和删除一样，右键把选区收成它），点了收起菜单、记下要导出它', () => {
+  it('点在选中的行上导出选中的全部，点在别的行上改选它；点了收起菜单、记下要导出谁', () => {
     act(() => editorStore.getState().setSelection('layers-doc', ['a', 'c']));
     const view = render(exportingHost());
     fire(row(view, '框 a'), 'contextmenu');
-    expect(editorStore.getState().documents['layers-doc']!.selection).toEqual(['a']);
+    expect(editorStore.getState().documents['layers-doc']!.selection).toEqual(['a', 'c']);
     act(() => exportItem().click());
-    expect(asked()).toEqual({ documentId: 'layers-doc', kind: 'objects', page: 0, ids: ['a'] });
+    expect(asked()).toEqual({
+      documentId: 'layers-doc',
+      kind: 'objects',
+      page: 0,
+      ids: ['a', 'c'],
+    });
     expect(exportItem()).toBeUndefined();
+    act(() => editorStore.getState().setExportTarget(null));
+
+    fire(row(view, '标题 b'), 'contextmenu');
+    expect(editorStore.getState().documents['layers-doc']!.selection).toEqual(['b']);
+    act(() => exportItem().click());
+    expect(asked()).toMatchObject({ ids: ['b'] });
   });
 
   it('锁定的行能导出；隐藏的行灰着；宿主不能导出、模拟文档（没有修改入口）灰着', () => {
@@ -596,13 +624,13 @@ describe('图层面板：右键剪切路径', () => {
   const release = () => item(t.menuItems.releaseClip);
   const selection = () => editorStore.getState().documents['layers-doc']!.selection;
 
-  it('右键多选里的一行：选区照旧收成这一行，“用最上面的形状剪切”剪右键之前选中的那几个', () => {
+  it('右键多选里的一行：选区不动，“用最上面的形状剪切”剪选中的那几个', () => {
     act(() => editorStore.getState().setSelection('layers-doc', ['a', 's']));
     const { host, calls } = clippingHost();
     const view = render(host);
     fire(row(view, '色块'), 'contextmenu');
-    expect(selection()).toEqual(['a']);
-    expect([clip().disabled, clip().title]).toEqual([false, format(t.clip.menuGroup, { n: 2 })]);
+    expect(selection()).toEqual(['a', 's']);
+    expect([clip().disabled, clip().title]).toEqual([false, '']);
     act(() => clip().click());
     expect(calls).toEqual([[['a'], 's']]);
     expect(editorStore.getState().statusMessage?.text).toBe(t.clip.clipping);
@@ -733,9 +761,9 @@ describe('图层面板：套打底图', () => {
     const view = render(host);
     fire(backdropRow(view), 'contextmenu');
     const items = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
-    // 宿主不能导出时“导出为图片”也灰着；剪切的两项（底图不能剪、也没有剪切）同样灰着
-    expect(items.map((item) => item.disabled)).toEqual([true, true, true, true, true]);
-    act(() => items[0]!.click());
+    // 宿主不能导出时“导出为图片”也灰着；剪切、复制、粘贴和剪切路径两项同样灰着
+    expect(items.map((item) => item.disabled)).toEqual(Array(8).fill(true));
+    act(() => menuItem(t.menuItems.delete)!.click());
     expect(deletions).toEqual([]);
   });
 

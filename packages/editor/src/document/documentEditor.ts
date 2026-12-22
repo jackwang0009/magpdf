@@ -158,6 +158,29 @@ export interface DeleteOptions {
   readonly withSeamGroup?: boolean;
 }
 
+/** 复制（`clipboard.copy`）的结果：界面要记的和要放进系统剪贴板的。 */
+export interface CopiedObjects {
+  /** 引擎剪贴板的记号，粘贴时带上 */
+  readonly token: string;
+  readonly count: number;
+  /** 复制时这几个对象露出来的外框（复制时那一页的页面坐标，pt，左上角为原点） */
+  readonly bounds: Rect;
+  /** 复制的是哪一页：引擎的页编号，页面增删、挪动后不变（见 {@link DocumentEditor.pageKey}） */
+  readonly pageKey: number;
+  /** 里面的文字对象、文本组件的字，从上到下一行一个拼起来；没有字是空串 */
+  readonly text: string;
+}
+
+/** 剪切时的回调。 */
+export interface CutFeedback {
+  /** 复制成了（引擎剪贴板里已经是这几个对象），接着删 */
+  readonly copied: (result: CopiedObjects) => void;
+  /** 删掉了 */
+  readonly done: () => void;
+  /** 复制不成（什么也没删），或者删不掉；`message` 可以直接显示 */
+  readonly failed: (message: string) => void;
+}
+
 /**
  * 调用的人想自己说明结果时给的回调（字符面板把原因写进状态栏、让控件退回原来的值）。给了它：做成了调 `done`，
  * 做不成调 `failed`（`message` 是引擎写给用户看的原因，可以直接显示），宿主不再弹框；没给的话做不成时由
@@ -341,6 +364,41 @@ export interface DocumentEditor {
    * 新的顺序随对象列表回来。
    */
   reorder(ids: readonly string[], op: ZOrderTarget): void;
+  /**
+   * 复制到引擎的剪贴板（`clipboard.copy`，全程序一块，几份文档共用），不改文档。`ids` 是同一页上的对象。做成了
+   * `feedback.done` 得到记号、外框和里面的字；引擎拒绝（识别出的文字层等）由 `feedback.failed` 说明原因。
+   */
+  copyObjects?(ids: readonly string[], feedback: EditFeedback<CopiedObjects>): void;
+  /**
+   * 剪切：复制到引擎的剪贴板，复制成了再删（撤销一步恢复删掉的）。`options` 同 {@link deleteObjects}。
+   */
+  cutObjects?(ids: readonly string[], options: DeleteOptions, feedback: CutFeedback): void;
+  /**
+   * 把引擎剪贴板里的对象粘到第 `page` 页（`edit.paste`），放在最上面。`center` 是粘出来的外框中心（页面坐标，
+   * pt）；null 是原位（显示出来离页面左上角的距离和复制时一样）。做完选中粘出来的对象。
+   */
+  pasteObjects?(
+    page: number,
+    token: string,
+    center: Point | null,
+    feedback: EditFeedback<{ count: number }>,
+  ): void;
+  /**
+   * 在同一页上复制一份、整体挪 `offset`（页面坐标，pt），放在最上面（`edit.duplicate`），做完选中新对象。
+   * 不动剪贴板。
+   */
+  duplicateObjects?(
+    ids: readonly string[],
+    offset: Point,
+    feedback: EditFeedback<{ count: number }>,
+  ): void;
+  /**
+   * 把系统剪贴板里别处来的图片置入第 `page` 页（`comp.placeImage`）：图的中心尽量放在 `center`（页面坐标），不出
+   * 页面。做完选中它。
+   */
+  pasteImage?(page: number, file: File, center: Point, feedback: EditFeedback): void;
+  /** 第 `page` 页在引擎里的页编号（页面增删、挪动后不变），认“粘到的是不是复制的那一页”用；不知道时是 null。 */
+  pageKey?(page: number): number | null;
   undo(): void;
   redo(): void;
   /** 撤销或重做到历史记录的第 `index` 条之后（0 是打开时的样子），历史记录面板点了一条时用。 */

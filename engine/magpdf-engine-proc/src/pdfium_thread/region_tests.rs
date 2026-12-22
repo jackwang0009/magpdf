@@ -22,7 +22,7 @@ use tokio::sync::oneshot::error::TryRecvError;
 use super::*;
 
 /// 共用的 PDFium 线程。`Library::init` 一个进程只能成功一次，所以整个测试进程只起这一条线程，不会退出。
-fn engine() -> &'static EngineHandle {
+pub(super) fn engine() -> &'static EngineHandle {
     type Started = (EngineHandle, Mutex<mpsc::UnboundedReceiver<Notice>>);
     static ENGINE: OnceLock<Started> = OnceLock::new();
     let (handle, _notices) = ENGINE.get_or_init(|| match EngineHandle::spawn(None) {
@@ -38,7 +38,7 @@ fn engine() -> &'static EngineHandle {
 // ---------------------------------------------------------------------------------------------
 
 /// 测试页。
-struct TestPage {
+pub(super) struct TestPage {
     media_box: [f32; 4],
     crop_box: Option<[f32; 4]>,
     rotate: i32,
@@ -48,7 +48,7 @@ struct TestPage {
 }
 
 impl TestPage {
-    fn new(media_box: [f32; 4], content: String) -> Self {
+    pub(super) fn new(media_box: [f32; 4], content: String) -> Self {
         Self {
             media_box,
             crop_box: None,
@@ -144,10 +144,10 @@ fn pdf_bytes(pages: &[TestPage]) -> Vec<u8> {
 }
 
 /// 写在临时目录里的测试文件，用完（包括测试中途失败）删掉。每个文件有自己的目录，互相不碍事。
-struct TestFile(PathBuf);
+pub(super) struct TestFile(PathBuf);
 
 impl TestFile {
-    fn write(name: &str, pages: &[TestPage]) -> Self {
+    pub(super) fn write(name: &str, pages: &[TestPage]) -> Self {
         let dir =
             std::env::temp_dir().join(format!("magpdf-region-unit-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("建临时目录");
@@ -156,7 +156,7 @@ impl TestFile {
         Self(path)
     }
 
-    fn path(&self) -> String {
+    pub(super) fn path(&self) -> String {
         self.0.to_string_lossy().into_owned()
     }
 }
@@ -171,7 +171,7 @@ impl Drop for TestFile {
 }
 
 /// 打开文件，返回文档编号。
-async fn open_file(path: &str) -> u32 {
+pub(super) async fn open_file(path: &str) -> u32 {
     engine()
         .open(path.to_owned(), None, None, false)
         .await

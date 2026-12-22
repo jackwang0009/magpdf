@@ -1108,6 +1108,39 @@ async fn handle_request(
             };
             apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
         }
+        method::CLIPBOARD_COPY => {
+            let p: messages::ClipboardCopyParams = decode(params)?;
+            let copied = engine
+                .engine
+                .copy(p.doc_id, object_ids(&p.ids))
+                .await
+                .map_err(map_engine_error)?;
+            let bounds = copied.bounds;
+            let result = messages::ClipboardInfo {
+                token: copied.token,
+                count: u32::try_from(copied.count).unwrap_or(u32::MAX),
+                bounds: [bounds.left, bounds.bottom, bounds.right, bounds.top],
+            };
+            Ok(Some(frame::response_ok(id, &result)))
+        }
+        method::EDIT_PASTE => {
+            let p: messages::EditPasteParams = decode(params)?;
+            let op = EditOp::Paste {
+                page_id: p.page_id,
+                token: p.token,
+                at: p.at.map(|[x, y]| (x, y)),
+            };
+            paste_edit(engine, id, p.doc_id, p.base_version, op, out).await
+        }
+        method::EDIT_DUPLICATE => {
+            let p: messages::EditDuplicateParams = decode(params)?;
+            let [dx, dy] = p.offset;
+            let op = EditOp::Duplicate {
+                ids: object_ids(&p.ids),
+                offset: (dx, dy),
+            };
+            paste_edit(engine, id, p.doc_id, p.base_version, op, out).await
+        }
         method::EDIT_EXPLODE_FORM => {
             let p: EditExplodeFormParams = decode(params)?;
             let op = EditOp::ExplodeForm { id: ObjectId(p.id) };
@@ -1955,6 +1988,26 @@ async fn apply_edit(
     let change = run_edit(engine, doc_id, base_version, op, out).await?;
     let version = wire_version(change.version);
     Ok(Some(frame::response_ok(id, &EditResult { version })))
+}
+
+/// 执行粘贴、复制对象，应答带上新对象的编号。
+async fn paste_edit(
+    engine: &Arc<Engine>,
+    id: RequestId,
+    doc_id: u32,
+    base_version: u32,
+    op: EditOp,
+    out: &mpsc::UnboundedSender<Outgoing>,
+) -> std::result::Result<Option<Response>, RpcError> {
+    let edited = run_edit_full(engine, doc_id, Some(base_version), op, out).await?;
+    let ids = edited
+        .pasted
+        .ok_or_else(|| ErrorCode::Internal.error_with("粘贴之后找不到新对象"))?;
+    let result = messages::EditPasteResult {
+        version: wire_version(edited.change.version),
+        ids: ids.iter().map(|id| id.0).collect(),
+    };
+    Ok(Some(frame::response_ok(id, &result)))
 }
 
 /// 执行一条修改命令，成功后推送 `doc.changed`。应答由调用方发。

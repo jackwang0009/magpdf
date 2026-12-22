@@ -10793,3 +10793,94 @@ async fn spot_and_cmyk_colours_travel_over_the_pipe_and_survive_saving() {
     assert_eq!(engine.call(method::COLOR_DOCUMENT, query).await, pages);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 复制、粘贴、复制对象（《接口协议》`clipboard.copy`、`edit.paste`、`edit.duplicate`）：提单样本上复制两行字，粘到
+/// 指定位置、再复制一份，新对象带 `added`，撤销回原样；记号对不上、要复制的对象不在同一页拒绝。
+#[tokio::test]
+async fn objects_are_copied_pasted_and_duplicated_over_the_pipe() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let doc_id = engine.open("freight-bl-composite.pdf").await;
+    let before = engine.objects(doc_id).await;
+    let picked: Vec<u64> = before
+        .iter()
+        .filter(|o| o["kind"] == "text")
+        .take(2)
+        .map(|o| o["id"].as_u64().unwrap())
+        .collect();
+    let copied = engine
+        .call(
+            method::CLIPBOARD_COPY,
+            json!({ "docId": doc_id, "ids": picked }),
+        )
+        .await;
+    assert_eq!(copied["count"], 2, "{copied}");
+    assert_eq!(
+        copied["bounds"].as_array().map(Vec::len),
+        Some(4),
+        "{copied}"
+    );
+    let token = copied["token"].as_str().expect("token");
+
+    let paste = |version: u64, token: &str| {
+        json!({
+            "docId": doc_id, "baseVersion": version, "pageId": 0, "token": token, "at": [150, 100],
+        })
+    };
+    let stale = engine
+        .call_err(method::EDIT_PASTE, paste(0, "没复制过"))
+        .await;
+    assert_eq!(stale["code"], ErrorCode::InvalidArgument.code(), "{stale}");
+    assert_eq!(
+        stale["message"], "剪贴板里的内容已经没有了，请重新复制",
+        "{stale}"
+    );
+
+    let pasted = engine.call(method::EDIT_PASTE, paste(0, token)).await;
+    assert_eq!(pasted["version"], 1, "{pasted}");
+    let new: Vec<u64> = serde_json::from_value(pasted["ids"].clone()).unwrap();
+    assert_eq!(new.len(), 2, "{pasted}");
+    let (_, changed) = engine.event(event::DOC_CHANGED).await;
+    assert_eq!(changed["changes"][0]["added"], json!(new), "{changed}");
+
+    let duplicated = engine
+        .call(
+            method::EDIT_DUPLICATE,
+            json!({ "docId": doc_id, "baseVersion": 1, "ids": new, "offset": [8, -8] }),
+        )
+        .await;
+    assert_eq!(duplicated["version"], 2, "{duplicated}");
+    engine.event(event::DOC_CHANGED).await;
+    let after = engine.objects(doc_id).await;
+    assert_eq!(after.len(), before.len() + 4);
+    let top: Vec<(u64, &Value)> = after[before.len()..]
+        .iter()
+        .map(|o| (o["id"].as_u64().unwrap(), &o["added"]))
+        .collect();
+    let copies: Vec<u64> = serde_json::from_value(duplicated["ids"].clone()).unwrap();
+    let expected: Vec<(u64, &Value)> = new
+        .iter()
+        .chain(&copies)
+        .map(|&id| (id, &Value::Bool(true)))
+        .collect();
+    assert_eq!(top, expected);
+
+    for version in [3, 4] {
+        let (next, _) = engine
+            .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+            .await;
+        assert_eq!(next, version);
+    }
+    let undone = engine.objects(doc_id).await;
+    assert_eq!(undone, before);
+    // 撤销掉的对象复制不了；复制失败时原来的剪贴板不动
+    let gone = engine
+        .call_err(
+            method::CLIPBOARD_COPY,
+            json!({ "docId": doc_id, "ids": [new[0]] }),
+        )
+        .await;
+    assert_eq!(gone["code"], ErrorCode::ObjectNotFound.code(), "{gone}");
+    let (version, _) = engine.edit(method::EDIT_PASTE, paste(4, token)).await;
+    assert_eq!(version, 5);
+}

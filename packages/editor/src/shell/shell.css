@@ -1111,6 +1111,24 @@
   inset: auto;
   min-width: 120px;
 }
+.mg-canvas-menu {
+  position: fixed;
+  inset: auto;
+  min-width: 180px;
+  max-height: calc(100vh - 8px);
+  overflow-y: auto;
+}
+/* 画布右键菜单最上面光标下的对象：超过 12 个时这一段自己滚 */
+.mg-canvas-menu-objects {
+  max-height: calc(var(--mg-row-height) * 12);
+  overflow-y: auto;
+}
+.mg-canvas-menu-objects .mg-menu-label {
+  max-width: 280px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
 .mg-layer-page {
   display: flex;
   align-items: center;

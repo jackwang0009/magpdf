@@ -141,6 +141,11 @@ async function mount(options: { readonly canExport?: boolean } = {}) {
 
 const dialog = () => document.querySelector<HTMLDialogElement>('.mg-export-dialog');
 const canvasMenu = () => document.querySelector<HTMLElement>('.mg-canvas-menu');
+/** 画布右键菜单里的“导出为图片…” */
+const exportItem = () =>
+  [...canvasMenu()!.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(
+    (item) => item.textContent === t.menuItems.exportImages,
+  )!;
 
 /** 点开菜单栏里的一个菜单，返回里面叫“导出为图片…”的那一项。 */
 async function menuItem(menu: string) {
@@ -224,8 +229,7 @@ describe('外壳里的导出为图片', () => {
       store.getState().setSelection('engine-1', ['p0-2']);
       store.getState().setCanvasMenu({ documentId: 'engine-1', x: 10, y: 10 });
     });
-    const item = canvasMenu()!.querySelector<HTMLButtonElement>('[role="menuitem"]')!;
-    expect(item.textContent).toBe(t.menuItems.exportImages);
+    const item = exportItem();
     expect(item.disabled).toBe(false);
     await act(async () => item.click());
     await settle();
@@ -254,7 +258,7 @@ describe('外壳里的导出为图片', () => {
       store.getState().setSelection('engine-1', ['p0-1', 'p1-3']);
       store.getState().setCanvasMenu({ documentId: 'engine-1', x: 10, y: 10 });
     });
-    const item = () => canvasMenu()!.querySelector<HTMLButtonElement>('[role="menuitem"]')!;
+    const item = exportItem;
     expect(item().disabled).toBe(true);
     unmount();
 

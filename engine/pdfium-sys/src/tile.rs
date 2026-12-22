@@ -9,7 +9,7 @@ use std::ffi::c_int;
 
 use crate::bitmap::Bitmap;
 use crate::error::{Error, Result};
-use crate::geom::Rect;
+use crate::geom::{Matrix, Rect};
 use crate::object::ObjectKind;
 use crate::page::{Page, RenderFlags};
 use crate::raw;
@@ -127,6 +127,63 @@ pub fn render_rect(
             sw,
             sh,
             0,
+            flags.0 as c_int,
+        );
+        let stride = usize::try_from(raw::FPDFBitmap_GetStride(bitmap)).unwrap_or(0);
+        let buffer = raw::FPDFBitmap_GetBuffer(bitmap).cast::<u8>();
+        let len = stride * height as usize;
+        let data = std::slice::from_raw_parts(buffer, len).to_vec();
+        raw::FPDFBitmap_Destroy(bitmap);
+        (stride, data)
+    };
+    Ok(Bitmap::new(width, height, data.0, data.1))
+}
+
+/// 照 `matrix` 把页面画到 `width × height` 像素的位图上（`FPDF_RenderPageBitmapWithMatrix`）：`matrix` 把页面的显示
+/// 坐标（左上角原点、y 向下、单位 pt，页面旋转已经算在里面，和 [`PageGeometry::display_matrix`](crate::PageGeometry::display_matrix)
+/// 一样）换成位图的像素，超出位图的部分裁掉。背景是 `background`（`0xAARRGGBB`），给全透明时位图里是没有预乘的
+/// BGRA。
+pub fn render_with_matrix(
+    page: &Page<'_>,
+    width: u32,
+    height: u32,
+    matrix: Matrix,
+    flags: RenderFlags,
+    background: u32,
+) -> Result<Bitmap> {
+    let (w, h) = match (c_int::try_from(width), c_int::try_from(height)) {
+        (Ok(w), Ok(h)) if w > 0 && h > 0 => (w, h),
+        _ => return Err(Error::InvalidSize { width, height }),
+    };
+    let matrix = raw::FS_MATRIX {
+        a: matrix.a,
+        b: matrix.b,
+        c: matrix.c,
+        d: matrix.d,
+        e: matrix.e,
+        f: matrix.f,
+    };
+    let clip = raw::FS_RECTF {
+        left: 0.0,
+        top: 0.0,
+        right: width as f32,
+        bottom: height as f32,
+    };
+    let format = c_int::try_from(raw::FPDFBitmap_BGRA).unwrap_or(4);
+    // SAFETY: 尺寸为正；first_scan 为 NULL 时 PDFium 自己分配缓冲区，stride 传 0 由它计算。
+    let bitmap = unsafe { raw::FPDFBitmap_CreateEx(w, h, format, std::ptr::null_mut(), 0) };
+    if bitmap.is_null() {
+        return Err(Error::Bitmap { width, height });
+    }
+    // SAFETY: bitmap 与 page 均有效；matrix、clip 在调用期间有效，clip 是整张位图；flags 为 PDFium 定义的位组合。
+    // 读取缓冲区后立即销毁位图，数据已复制出来。
+    let data = unsafe {
+        raw::FPDFBitmap_FillRect(bitmap, 0, 0, w, h, background);
+        raw::FPDF_RenderPageBitmapWithMatrix(
+            bitmap,
+            page.raw_handle(),
+            &raw const matrix,
+            &raw const clip,
             flags.0 as c_int,
         );
         let stride = usize::try_from(raw::FPDFBitmap_GetStride(bitmap)).unwrap_or(0);

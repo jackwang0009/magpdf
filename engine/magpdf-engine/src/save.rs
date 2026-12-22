@@ -28,6 +28,9 @@
 //!
 //! 改过颜色、写过文件里定义的颜色空间时，先把导回来的定义副本并起来（[`merge_color_spaces`]）：内容一样的
 //! 只留号最小的那个。改剪切时经草稿页复制过字体、图像的，这些也一样并起来（[`merge_resources`]）。
+//!
+//! PDFium 生成内容流时把没有对象记着的图形状态从页面资源里删掉，以前生成的流开头设默认状态的那一句可能还写着它的
+//! 名字。这次会话里改过内容的页缺的补回去（[`restore_states`]）。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
@@ -35,6 +38,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use magpdf_content::PdfDocument;
+use magpdf_content::content::Content;
+use magpdf_content::content::inline::handle_begin_image;
+use magpdf_content::content::parser::{Element, StreamParser, name_decode};
 use magpdf_content::pdf::object::{PdfDict, PdfObject};
 use magpdf_content::pdf::overlay::{OverlayLayerError, register};
 use magpdf_content::pdf::pages::walk_pages;
@@ -108,19 +114,28 @@ pub struct Merge {
     pub resources: bool,
 }
 
-/// 把文档完整重写成一份新文件的字节（见本模块开头）。`order` 是改过的页序（PDFium 的页序号，按显示的先后），
-/// 没改过时是 `None`。`merge`：并起定义副本（`None` 不并）。
+/// 这次会话里对页面做过的事，写出去之前照它整理 PDFium 存出来的那一份。页序号都是 PDFium 的。
+#[derive(Debug, Clone, Copy)]
+pub struct PageEdits<'a> {
+    /// 改过的页序（按显示的先后），没改过时是 `None`。
+    pub order: Option<&'a [usize]>,
+    /// 改过内容的页。
+    pub touched: &'a BTreeSet<usize>,
+}
+
+/// 把文档完整重写成一份新文件的字节（见本模块开头）。`merge`：并起定义副本（`None` 不并）。
 pub fn full_save(
     lib: &Library,
     doc: &Document<'_>,
-    order: Option<&[usize]>,
+    edits: PageEdits<'_>,
     merge: Option<Merge>,
     password: Option<&str>,
 ) -> Result<Saved, SaveError> {
     if doc.signature_count() > 0 {
         return Err(SaveError::Signed);
     }
-    let written = written_in_order(doc, order, merge)?;
+    let written = written_in_order(doc, edits, merge)?;
+    let order = edits.order;
     let opens = |bytes: &Arc<Vec<u8>>| {
         Document::load_shared(lib, Arc::clone(bytes), password)
             .is_ok_and(|reopened| pages_match(doc, order, &reopened))
@@ -152,20 +167,20 @@ pub fn full_save(
 
 /// 增量保存（见本模块开头）：`base` 是磁盘上那份文件现在的字节（打开时读进来的，或者上次存盘写出去的），
 /// `numbering` 是上次增量保存留下的（没有就用默认值）。返回 `base` 加上追加的一节；什么都没改时原样返回
-/// `base`。写出来的字节要能用 PDFium 打开、页数对得上。`order`、`merge` 同 [`full_save`]。
+/// `base`。写出来的字节要能用 PDFium 打开、页数对得上。`edits`、`merge` 同 [`full_save`]。
 pub fn incremental_save(
     lib: &Library,
     doc: &Document<'_>,
     base: &Arc<Vec<u8>>,
     numbering: &Numbering,
-    order: Option<&[usize]>,
+    edits: PageEdits<'_>,
     merge: Option<Merge>,
     password: Option<&str>,
 ) -> Result<Saved, SaveError> {
-    let written = written_in_order(doc, order, merge)?;
+    let written = written_in_order(doc, edits, merge)?;
     let (bytes, appended, numbering) = append_changes(base, &written, numbering)?;
     let opens = Document::load_shared(lib, Arc::clone(&bytes), password)
-        .is_ok_and(|reopened| pages_match(doc, order, &reopened));
+        .is_ok_and(|reopened| pages_match(doc, edits.order, &reopened));
     if !opens {
         return Err(SaveError::SelfCheck);
     }
@@ -178,14 +193,20 @@ pub fn incremental_save(
     })
 }
 
-/// PDFium 完整存一份；改过页序时按页序重写页树，再补登记套打底图的图层、并起定义的副本。两种保存都从这里走。
+/// PDFium 完整存一份，补回删掉的默认图形状态；改过页序时按页序重写页树，再补登记套打底图的图层、并起定义的副本。
+/// 两种保存都从这里走。
 fn written_in_order(
     doc: &Document<'_>,
-    order: Option<&[usize]>,
+    edits: PageEdits<'_>,
     merge: Option<Merge>,
 ) -> Result<Arc<Vec<u8>>, SaveError> {
     let written = Arc::new(doc.save_to_vec(SaveFlags::NO_INCREMENTAL)?);
-    let written = match order {
+    // 页序号是 PDFium 原来的，要赶在按页序重写页树之前
+    let written = match restore_states(&written, edits.touched) {
+        Some(restored) => Arc::new(restored),
+        None => written,
+    };
+    let written = match edits.order {
         Some(order) => apply_page_order(&written, order)?,
         None => written,
     };
@@ -202,6 +223,80 @@ fn written_in_order(
         }
     });
     Ok(merged.map_or(written, Arc::new))
+}
+
+/// `pages` 里的页，内容里 `gs` 用到而页面资源里没有的图形状态补一个空字典。画出来和原来一样（阅读器遇到没有的
+/// 名字就当没这一句），只是不再报页面有错。没什么可补的、读不了或者加了密时返回 `None`。
+fn restore_states(bytes: &Arc<Vec<u8>>, pages: &BTreeSet<usize>) -> Option<Vec<u8>> {
+    if pages.is_empty() {
+        return None;
+    }
+    let pdf = PdfDocument::load_shared(Arc::clone(bytes)).ok()?;
+    if pdf.trailer_dict().get(b"Encrypt").is_some() {
+        return None;
+    }
+    let all = walk_pages(&pdf);
+    let mut writer = IncrementalWriter::new(&pdf);
+    for info in pages.iter().filter_map(|&page| all.get(page)?.as_ref()) {
+        let mut resources = info.resources.clone().unwrap_or_default();
+        let mut states = pdf
+            .resolve(resources.get(b"ExtGState"))
+            .and_then(|states| states.as_dict().cloned())
+            .unwrap_or_default();
+        let content = Content::read(&pdf, &info.contents);
+        let missing: Vec<Vec<u8>> = state_names(&content.data)
+            .into_iter()
+            .filter(|name| states.get(name).is_none())
+            .collect();
+        if missing.is_empty() {
+            continue;
+        }
+        for name in missing {
+            let mut empty = PdfDict::new();
+            empty.set(b"Type", PdfObject::Name(b"ExtGState".to_vec()));
+            states.set(&name, PdfObject::Dict(empty));
+        }
+        resources.set(b"ExtGState", PdfObject::Dict(states));
+        // 资源写在页面字典里：原来和别的页共用的那一份不动
+        let Some(PdfObject::Dict(mut page)) = pdf.object(info.number) else {
+            continue;
+        };
+        page.set(b"Resources", PdfObject::Dict(resources));
+        writer.replace(info.number, PdfObject::Dict(page)).ok()?;
+    }
+    if writer.is_empty() {
+        return None;
+    }
+    writer.finish().ok()
+}
+
+/// 内容里 `gs` 用到的图形状态名字。内联图像的数据跳过去。
+fn state_names(data: &[u8]) -> BTreeSet<Vec<u8>> {
+    let mut parser = StreamParser::new(data);
+    let mut names = BTreeSet::new();
+    let mut last = None;
+    loop {
+        match parser.next_element() {
+            Element::EndOfData => return names,
+            Element::Name => {
+                last = Some(name_decode(&parser.word()[1..]));
+                continue;
+            }
+            Element::Keyword => match parser.word() {
+                b"gs" => names.extend(last.take()),
+                b"BI" => {
+                    // 内联图像的数据不是内容，跳过去；读不下去就到这里为止
+                    let skipped = handle_begin_image(&mut parser, &|_| None);
+                    if skipped.is_err() {
+                        return names;
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        last = None;
+    }
 }
 
 /// 存出来的文件重新打开之后，页数对得上；改过页序的话，每一页的尺寸也和按页序排的那一页一样。

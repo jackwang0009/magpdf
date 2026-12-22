@@ -3,6 +3,7 @@ import { Icon } from '@magpdf/ui';
 import { hasBackdrop } from '../document/fieldOrder';
 import { t } from '../i18n';
 import { planClip, planRelease } from '../store/clipEdit';
+import { copyBlocked, cutBlocked } from '../store/clipboard';
 import { optimizeBlockedReason, useEditorStore } from '../store/editorStore';
 import { exportableSelection } from '../store/exportSelection';
 import { explodableSelection } from '../store/formExplode';
@@ -81,6 +82,17 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
       explodableSelection(activeDocumentId ? s.documents[activeDocumentId] : undefined, editor) !==
       null,
   );
+  // 复制、剪切：同样不能做时灰着，原因见 store/clipboard（什么也没选时是空串，不写悬停说明）
+  const copyReason = useEditorStore((s) => {
+    const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
+    return copyBlocked(doc, doc?.selection ?? [], editor);
+  });
+  const cutReason = useEditorStore((s) => {
+    const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
+    return cutBlocked(doc, doc?.selection ?? [], editor);
+  });
+  // 粘贴什么在读系统剪贴板时才知道：这份文档能往里贴就能点
+  const canPaste = Boolean(editor?.pasteObjects);
   // 剪切路径：不能做时灰着，悬停写原因（见 store/clipEdit）。选出来的是一句话或 null，没变时不重画
   const clipBlocked = useEditorStore((s) => {
     const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
@@ -200,9 +212,32 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
         { id: 'undo', label: t.menuItems.undo, command: 'edit.undo', disabled: !canUndo },
         { id: 'redo', label: t.menuItems.redo, command: 'edit.redo', disabled: !canRedo },
         { id: 'sep1', label: '', separator: true },
-        { id: 'cut', label: t.menuItems.cut, disabled: true },
-        { id: 'copy', label: t.menuItems.copy, disabled: true },
-        { id: 'paste', label: t.menuItems.paste, disabled: true },
+        {
+          id: 'cut',
+          label: t.menuItems.cut,
+          command: 'edit.cut',
+          disabled: cutReason !== null,
+          ...(cutReason ? { title: cutReason } : {}),
+        },
+        {
+          id: 'copy',
+          label: t.menuItems.copy,
+          command: 'edit.copy',
+          disabled: copyReason !== null,
+          ...(copyReason ? { title: copyReason } : {}),
+        },
+        {
+          id: 'paste',
+          label: t.menuItems.paste,
+          command: 'edit.paste',
+          disabled: !canPaste,
+        },
+        {
+          id: 'pasteInPlace',
+          label: t.menuItems.pasteInPlace,
+          command: 'edit.pasteInPlace',
+          disabled: !canPaste,
+        },
         { id: 'delete', label: t.menuItems.delete, command: 'edit.delete' },
         { id: 'sep2', label: '', separator: true },
         { id: 'selectAll', label: t.menuItems.selectAll, command: 'edit.selectAll' },
@@ -216,7 +251,13 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
       label: t.menu.object,
       items: [
         { id: 'freeTransform', label: t.menuItems.freeTransform, disabled: true },
-        { id: 'duplicate', label: t.menuItems.duplicate, disabled: true },
+        {
+          id: 'duplicate',
+          label: t.menuItems.duplicate,
+          command: 'object.duplicate',
+          disabled: copyReason !== null,
+          ...(copyReason ? { title: copyReason } : {}),
+        },
         { id: 'sep1', label: '', separator: true },
         { id: 'group', label: t.menuItems.group, disabled: true },
         { id: 'ungroup', label: t.menuItems.ungroup, disabled: true },

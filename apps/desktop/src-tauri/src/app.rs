@@ -1286,6 +1286,9 @@ fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
     let environment = webview_env::create(data_dir.as_deref(), debug_port)?;
     let mut builder = tauri::WebviewWindowBuilder::from_config(app, config)?
         .with_environment(environment)
+        // 菜单和右键菜单里的“粘贴”要读系统剪贴板：放行这一种权限，不然 WebView2 会弹框问。窗口里只有应用自己的页面，
+        // 只在用户点了粘贴时读
+        .enable_clipboard_access()
         .on_navigation(move |url| {
             let own = dropped_files::source_allowed(url.as_str(), &allowed);
             if !own {

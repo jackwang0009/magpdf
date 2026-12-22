@@ -38,6 +38,7 @@ export const zhCN = {
     cut: '剪切',
     copy: '复制',
     paste: '粘贴',
+    pasteInPlace: '原位粘贴',
     delete: '删除',
     selectAll: '全选',
     deselect: '取消选择',
@@ -910,10 +911,24 @@ export const zhCN = {
     /** 属性面板里的一行 */
     row: '剪切',
     partial: '只露出一部分',
-    /** 图层面板右键菜单里“用最上面的形状剪切”的悬停提示：右键收成一行之后，剪的还是原来选中的那几个 */
-    menuGroup: '剪切右键之前选中的 {n} 个对象',
     /** 图被别的形状剪切着、不能裁剪时，接在引擎说的原因后面 */
     cropFirst: '先「去掉剪切」，再裁剪。',
+  },
+  /** 复制、剪切、粘贴、复制对象（《交互设计》2.2、7） */
+  clipboard: {
+    copied: '已复制 {n} 个对象',
+    cut: '已剪切 {n} 个对象',
+    pasted: '已粘贴 {n} 个对象',
+    nothing: '剪贴板里没有可以粘贴的内容',
+    /** 复制对象、复制、剪切：选中的跨了页 */
+    samePage: '选中的对象要在同一页上',
+    noBackdrop: '套打底图不能复制',
+    cutFrozen: '这一页只能添加内容，不能剪切原有的对象',
+    cutLocked: '锁定或隐藏的对象不能剪切',
+    hiddenObject: '隐藏的对象不能复制',
+    /** 模拟文档（没有引擎） */
+    unsupported: '这份文档不能复制对象',
+    unwritten: '没能写到系统剪贴板，请再试一次',
   },
   /** 组件参数的检查（和引擎 `component.rs` 一致） */
   objectTypes: {
@@ -1494,6 +1509,8 @@ export const zhCN = {
     editComponentText: '编辑文本组件的文字',
     textOverlayOnly: '这一页只能添加内容，无法修改原有文字',
     textSingleLine: '原位编辑仅支持单行文字',
+    /** 右键菜单最上面那一段：光标下的全部对象 */
+    objectsHere: '光标下的对象',
   },
   host: {
     noticeTitle: '提示',

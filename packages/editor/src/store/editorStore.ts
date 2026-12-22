@@ -114,6 +114,8 @@ export interface SeamDeleteQuestion {
   readonly ids: readonly string[];
   /** `ids` 里有几个是骑缝章的分片；别的是普通对象，不管用户怎么答都一起删 */
   readonly parts: number;
+  /** 是剪切：回答之后先复制再删 */
+  readonly cut?: boolean;
 }
 
 /** 状态栏上结果提示的色调：不写是平常的结果（绿字），`'warning'` 是要注意的结果（黄字）。 */
@@ -130,6 +132,27 @@ export interface CanvasMenu {
   readonly documentId: string;
   readonly x: number;
   readonly y: number;
+  /** 点在哪一页的哪一点（页面坐标，pt）：「粘贴」贴在这里。点在页面外面时没有 */
+  readonly at?: { readonly page: number; readonly point: Point };
+  /** 光标下的全部对象，从上到下，列在菜单最上面 */
+  readonly objects?: readonly string[];
+  /** 点在空白处（光标下没有点得到的对象）：只有粘贴、全选 */
+  readonly blank?: boolean;
+  /** 鼠标停在菜单里哪一个对象上：画布描出它的外框 */
+  readonly highlight?: string;
+}
+
+/** 这次运行里最近一次复制（引擎剪贴板里的那一份）的样子：粘贴时用它认记号、算位置。 */
+export interface ClipboardRecord {
+  readonly token: string;
+  readonly count: number;
+  readonly documentId: string;
+  /** 复制的那一页在引擎里的编号 */
+  readonly pageKey: number;
+  /** 复制时的外框（那一页的页面坐标，pt） */
+  readonly bounds: Rect;
+  /** 在复制的那一页上粘过几次：每次多往右下挪 5 mm */
+  readonly pastes: number;
 }
 
 /**
@@ -233,6 +256,8 @@ export interface EditorState {
   readonly seamDeleteQuestion: SeamDeleteQuestion | null;
   /** 画布上开着的右键菜单；没开时为 null */
   readonly canvasMenu: CanvasMenu | null;
+  /** 最近一次复制的对象；这次运行里还没复制过是 null */
+  readonly clipboard: ClipboardRecord | null;
   /** 开着的“导出为图片”对话框；没开时为 null */
   readonly exportTarget: ExportTarget | null;
   /** 开着的“裁剪图片”对话框；没开时为 null */
@@ -348,6 +373,8 @@ export interface EditorState {
   setSeamDeleteQuestion(question: SeamDeleteQuestion | null): void;
   /** 打开（或者收起）画布上的右键菜单。 */
   setCanvasMenu(menu: CanvasMenu | null): void;
+  /** 记下最近一次复制的对象。 */
+  setClipboard(record: ClipboardRecord): void;
   /** 打开（或者关掉）“导出为图片”对话框。 */
   setExportTarget(target: ExportTarget | null): void;
   /** 打开（或者关掉）“裁剪图片”对话框。 */
@@ -474,6 +501,7 @@ export function createEditorStore(): EditorStore {
       runningJob: null,
       seamDeleteQuestion: null,
       canvasMenu: null,
+      clipboard: null,
       exportTarget: null,
       imageCropTarget: null,
       ocrLanguage: 'mixed',
@@ -966,6 +994,10 @@ export function createEditorStore(): EditorStore {
 
       setCanvasMenu(canvasMenu) {
         if (get().canvasMenu !== canvasMenu) set({ canvasMenu });
+      },
+
+      setClipboard(clipboard) {
+        set({ clipboard });
       },
 
       setExportTarget(exportTarget) {

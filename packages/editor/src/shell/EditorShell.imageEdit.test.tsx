@@ -226,34 +226,41 @@ describe('外壳里的裁剪图片、替换图片', () => {
     const { select } = await mount();
     await select('p0-2');
     await openCanvasMenu();
+    // 上面是每个对象都有的：剪切、复制、删除、隐藏、排列；下面是看对象是什么的几项
+    const common = [
+      t.menuItems.cut,
+      t.menuItems.copy,
+      t.menuItems.paste,
+      t.menuItems.duplicate,
+      t.menuItems.delete,
+      t.layers.hide,
+      t.menuItems.bringToFront,
+      t.menuItems.bringForward,
+      t.menuItems.sendBackward,
+      t.menuItems.sendToBack,
+    ];
+    const rest = () => labels(canvasMenu()).slice(common.length);
+    const restDisabled = () =>
+      items(canvasMenu())
+        .slice(common.length)
+        .map((item) => item.disabled);
     // 最下面是剪切的两项：选中对象时总在，只选一个、没剪切时灰着
     const clipItems = [t.menuItems.clipWithShape, t.menuItems.releaseClip];
-    expect(labels(canvasMenu())).toEqual([
+    expect(labels(canvasMenu()).slice(0, common.length)).toEqual(common);
+    expect(rest()).toEqual([
       t.menuItems.cropImage,
       t.menuItems.replaceImage,
       t.menuItems.exportImages,
       ...clipItems,
     ]);
-    expect(items(canvasMenu()).map((item) => item.disabled)).toEqual([
-      false,
-      false,
-      true,
-      true,
-      true,
-    ]);
+    expect(restDisabled()).toEqual([false, false, true, true, true]);
     for (const ids of [['p0-1'], ['p0-2', 'p0-3']]) {
       await select(...ids);
-      expect(labels(canvasMenu())).toEqual([t.menuItems.exportImages, ...clipItems]);
+      expect(rest()).toEqual([t.menuItems.exportImages, ...clipItems]);
     }
     // 骑缝章的分片：有这两项，灰着
     await select('p0-5');
-    expect(items(canvasMenu()).map((item) => item.disabled)).toEqual([
-      true,
-      true,
-      true,
-      true,
-      true,
-    ]);
+    expect(restDisabled()).toEqual([true, true, true, true, true]);
   });
 
   it('图层面板的右键菜单：图片行多两项，套打底图没有', async () => {

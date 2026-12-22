@@ -9,6 +9,7 @@ import {
   componentDefaults,
   isPlaceable,
 } from '../document/components';
+import type { ClipboardContent } from '../document/clipboardData';
 import type { ComponentValues } from '../document/components';
 import type {
   DocumentEditor,
@@ -54,6 +55,8 @@ import {
 import type { Point, Rect, Size } from '../geometry';
 import { format, t } from '../i18n';
 import { clipWithShape, releaseClip } from '../store/clipEdit';
+import { copyObjects, cutObjects, duplicateObjects, pasteClipboard } from '../store/clipboard';
+import type { ClipboardWriter, PasteMode, PasteTarget } from '../store/clipboard';
 import { requestDelete } from '../store/deleteRequest';
 import { findObject, newTextStyle } from '../store/editorStore';
 import type { DocumentState, EditorState, EditorStore, Placement } from '../store/editorStore';
@@ -68,6 +71,7 @@ import type {
 } from '../tools/machine';
 import { mapRectBetween } from '../tools/handles';
 import { hasFrozenObject } from '../tools/machine';
+import type { SelectState } from '../tools/selectTool';
 import type { CommandId } from '../tools/shortcuts';
 import { isTextInputTarget } from '../tools/shortcuts';
 import { ToolManager } from '../tools/toolManager';
@@ -253,11 +257,15 @@ export class CanvasController {
     readonly deadline: number;
     /** 修改生效的话，各个对象应该在的位置（文档坐标） */
     readonly expected: ReadonlyMap<string, Rect>;
+    /** 在复制：底图里原来的对象留着，不画“去掉它”的那一层 */
+    readonly copy: boolean;
   } | null = null;
   /** 这一次拖动试过分层预览而用不了（对象跨页、瓦片渲染失败），拖动结束前不再试 */
   private dragGaveUp: readonly string[] | null = null;
   /** 最近结束的一次拖动预览 */
   private lastDrag: DragPreviewInfo | null = null;
+  /** 刚按着 Alt 拖出了一份：接下来松开 Alt 的那一下也归画布（拦下，别让它去开窗口菜单） */
+  private altDragged = false;
   private textEdit: InlineTextEdit | null = null;
   /** “填写”页开着时用选择工具按下的位置：原地抬起就把光标放进点到的字段 */
   private fieldPress: Point | null = null;
@@ -479,6 +487,55 @@ export class CanvasController {
     releaseClip(this.store, this.documentId, this.document?.selection ?? [], this.editor);
   }
 
+  /** 复制选中的对象（菜单、Ctrl+C）；写进系统剪贴板的办法由外壳给。 */
+  copySelection(write: ClipboardWriter): void {
+    this.commitTextEdit();
+    copyObjects(this.store, this.documentId, this.selected(), this.editor, write);
+  }
+
+  /** 剪切选中的对象（菜单、Ctrl+X）。 */
+  cutSelection(write: ClipboardWriter): void {
+    this.commitTextEdit();
+    cutObjects(this.store, this.documentId, this.selected(), this.editor, write);
+  }
+
+  /** 在同一页上复制一份选中的对象（“复制对象”，Ctrl+J）。 */
+  duplicateSelection(): void {
+    this.commitTextEdit();
+    duplicateObjects(this.store, this.documentId, this.selected(), this.editor);
+  }
+
+  /**
+   * 粘贴系统剪贴板里的东西。`at` 是右键菜单点的地方；不给就按 `mode` 粘到当前页，对得上的位置不合适时放到视口中间。
+   */
+  paste(content: ClipboardContent, mode: PasteMode, at?: PasteTarget): void {
+    this.commitTextEdit();
+    const target = at ?? this.viewCenter();
+    if (!target) return;
+    pasteClipboard(this.store, this.documentId, this.editor, content, target, at ? 'at' : mode);
+  }
+
+  /** 现在的选区（交掉写的字之后再读：对象可能变了）。 */
+  private selected(): readonly string[] {
+    return this.document?.selection ?? [];
+  }
+
+  /** 视口中间落在当前页上的哪一点（页面坐标，夹在页面里）。 */
+  private viewCenter(): PasteTarget | null {
+    const page = this.currentPage;
+    if (page === null || page >= this.layout.pageCount) return null;
+    const visible = visibleDocRect(this.view, this.viewport);
+    const rect = this.layout.pageRect(page);
+    const clamp = (value: number, max: number) => Math.min(Math.max(value, 0), max);
+    return {
+      page,
+      point: {
+        x: clamp(visible.x + visible.width / 2 - rect.x, rect.width),
+        y: clamp(visible.y + visible.height / 2 - rect.y, rect.height),
+      },
+    };
+  }
+
   actualSize(): void {
     const page = this.currentPage;
     if (page === null) return;
@@ -557,6 +614,9 @@ export class CanvasController {
       case 'object.releaseClip':
         this.releaseSelectionClip();
         return true;
+      case 'object.duplicate':
+        this.duplicateSelection();
+        return true;
       case 'view.tabOrder':
         this.toggleTabOrder();
         return true;
@@ -598,16 +658,22 @@ export class CanvasController {
   }
 
   /**
-   * Shift、Alt 按下或放开：拖着画形状时立刻生效。返回 true 表示这个键归画布用了（拦下默认行为，别让 Alt
-   * 去开菜单）。
+   * Shift、Alt 按下或放开：拖着画形状、拖着对象时立刻生效。返回 true 表示这个键归画布用了（拦下默认行为，别让
+   * Alt 去开菜单）。
    */
   handleModifiers(event: KeyboardEvent): boolean {
     // 吸管按住 Alt 点是用到另一样
     if (this.tools.effective === 'eyedropper') return true;
-    if (this.tools.effective !== 'shape') return false;
+    const released = this.altDragged && event.type === 'keyup' && event.key === 'Alt';
+    if (released) this.altDragged = false;
+    const dragging =
+      this.tools.effective === 'select' &&
+      this.tools.stateOf<SelectState>('select').kind === 'moving';
+    if (this.tools.effective !== 'shape' && !dragging) return released;
     this.applyEffects(
       this.tools.modifiers({ shift: event.shiftKey, alt: event.altKey }, this.toolContext()),
     );
+    this.updateCursor();
     this.invalidate();
     return true;
   }
@@ -770,6 +836,8 @@ export class CanvasController {
       this.syncTool(state.activeTool);
     }
     if (state.placing !== previous.placing) this.updateCursor();
+    // 右键菜单开了、关了、停到了别的一项上：描的框跟着变
+    if (state.canvasMenu !== previous.canvasMenu) this.invalidate();
     // 拖着画的时候改了形状的样子：预览跟着变
     if (state.shapeSettings !== previous.shapeSettings) this.invalidate();
     if (state.showFrameStats !== previous.showFrameStats) {
@@ -956,7 +1024,14 @@ export class CanvasController {
     }
     const preview = layered ? [] : dragged;
     const selectionBox = selectedRects.length ? unionRects(selectedRects) : null;
-    const hoverRect = this.hoverRect(view, selection);
+    // 右键菜单开着时描的是清单里停在上面的那一项，鼠标最后在画布上的位置不算数
+    const menu = state.canvasMenu?.documentId === this.documentId ? state.canvasMenu : null;
+    const highlighted = menu?.highlight ? this.objectById(menu.highlight) : undefined;
+    const hoverRect = menu
+      ? highlighted
+        ? docRectToScreen(view, highlighted.docRect)
+        : null
+      : this.hoverRect(view, selection);
     const current = this.currentPage ?? 0;
     const origin = this.layout.pageCount
       ? docToScreen(view, this.layout.pageRect(current))
@@ -1052,7 +1127,7 @@ export class CanvasController {
     if (!doc || this.layout.pageCount === 0) return { fields, badges };
     const hidden = new Set(doc.hidden ?? []);
     const moving = new Set([
-      ...(this.overlay?.preview?.keys() ?? []),
+      ...(this.overlay?.copy ? [] : (this.overlay?.preview?.keys() ?? [])),
       ...(this.overlay?.box && doc.selection.length === 1 ? doc.selection : []),
       ...(this.dragHeld?.expected.keys() ?? []),
     ]);
@@ -1412,6 +1487,8 @@ export class CanvasController {
     // 点画布就是离开输入框，输入框按失焦处理（改了的参数这时生效）。
     const focused = document.activeElement;
     if (focused instanceof HTMLElement && isTextInputTarget(focused)) focused.blur();
+    // 别处（状态栏、面板里）拖选着的字也取消：接着按 Ctrl+C 复制的该是画布上的对象
+    window.getSelection()?.removeAllRanges();
     const screen = this.screenPoint(event);
     if (screen.x < 0 || screen.y < 0) return; // 标尺区域
     const placing = this.store.getState().placing;
@@ -1505,10 +1582,27 @@ export class CanvasController {
     if (state.placing) return;
     const screen = this.screenPoint(event);
     if (screen.x < 0 || screen.y < 0) return;
-    const id = this.hitAt(screen);
-    if (!id) return;
-    if (!doc.selection.includes(id)) state.setSelection(this.documentId, [id]);
-    state.setCanvasMenu({ documentId: this.documentId, x: event.clientX, y: event.clientY });
+    const hit = this.layout.pageAtPoint(screenToDoc(this.view, screen));
+    const page = hit ? this.toolPages()[hit.index] : undefined;
+    const under =
+      hit && page
+        ? linearHitTester.objectsAtPoint(page, hit.local, 3 / cssPxPerPt(this.view.zoom))
+        : [];
+    // 光标下已经有选中的就不动选区（可能是从清单、图层面板里挑的、压在下面的那个）；没有就选最上面能选的
+    let blank = !under.some((object) => doc.selection.includes(object.id));
+    const top = blank ? this.hitAt(screen) : null;
+    if (top) {
+      state.setSelection(this.documentId, [top]);
+      blank = false;
+    }
+    state.setCanvasMenu({
+      documentId: this.documentId,
+      x: event.clientX,
+      y: event.clientY,
+      objects: under.map((object) => object.id),
+      blank,
+      ...(hit ? { at: { page: hit.index, point: hit.local } } : {}),
+    });
   };
 
   private readonly onDoubleClick = (event: MouseEvent): void => {
@@ -2251,7 +2345,9 @@ export class CanvasController {
     if (!layers?.ready || !from || !to) return;
     const pageRect = this.layout.pageRect(layers.page);
     const toDoc = (tile: Rect) => translateRect(tile, pageRect.x, pageRect.y);
-    for (const tile of layers.base()) {
+    // 拖的是复制品时原来的对象不动：页面平常的样子就是底图
+    const copying = this.dragHeld ? this.dragHeld.copy : this.overlay?.copy === true;
+    for (const tile of copying ? [] : layers.base()) {
       r.drawQuad(
         tileDeviceRect(toDoc(tile.pageRect), pageRect, view, scale),
         tile.texture as WebGLTexture,
@@ -2284,10 +2380,10 @@ export class CanvasController {
   }
 
   /**
-   * 松手了，修改正要交给修改入口。预览已经在用的话留着它，`to` 是被拖对象最后的外框；
+   * 松手了，修改正要交给修改入口。预览已经在用的话留着它，`to` 是被拖对象（`copy` 时是复制品）最后的外框；
    * 还没准备好就不留了（之后到的瓦片可能是修改之后渲染的，位置对不上）。
    */
-  private holdDragLayers(ids: readonly string[], to: Rect): void {
+  private holdDragLayers(ids: readonly string[], to: Rect, copy = false): void {
     const layers = this.dragLayers;
     const from = this.dragFrom;
     if (!layers) return;
@@ -2296,8 +2392,9 @@ export class CanvasController {
       this.endDragLayers();
       return;
     }
+    // 复制时原来的对象不动，新对象还没有编号：只等这一页重画好
     const expected = new Map<string, Rect>();
-    for (const id of ids) {
+    for (const id of copy ? [] : ids) {
       const ref = this.objectById(id);
       if (ref) expected.set(id, mapRectBetween(ref.docRect, from, to));
     }
@@ -2306,7 +2403,20 @@ export class CanvasController {
       revision: this.document?.snapshot.pages[layers.page]?.revision,
       deadline: performance.now() + HOLD_LIMIT_MS,
       expected,
+      copy,
     };
+  }
+
+  /** Alt 拖动松手：在同一页上复制一份到拖到的地方。预览留着，等这一页重画好；复制不成就撤掉。 */
+  private duplicateDragged(ids: readonly string[], dx: number, dy: number): void {
+    this.altDragged = true;
+    if (this.editor && this.dragFrom) {
+      this.holdDragLayers(ids, translateRect(this.dragFrom, dx, dy), true);
+    }
+    const held = this.dragHeld;
+    duplicateObjects(this.store, this.documentId, ids, this.editor, { x: dx, y: dy }, () => {
+      if (held && this.dragHeld === held) this.endDragLayers();
+    });
   }
 
   /** 松手之后留着的预览可以撤了吗。 */
@@ -2487,6 +2597,9 @@ export class CanvasController {
           } else {
             state.moveObjects(this.documentId, effect.ids, effect.dx, effect.dy);
           }
+          break;
+        case 'duplicateObjects':
+          this.duplicateDragged(effect.ids, effect.dx, effect.dy);
           break;
         case 'resizeObjects': {
           if (this.editor) {

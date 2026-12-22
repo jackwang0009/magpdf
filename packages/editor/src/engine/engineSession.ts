@@ -2,6 +2,8 @@ import { ERROR_CODE, EVENT, METHOD, OBJ_LIST_MAX } from '@magpdf/protocol';
 import type {
   AboutInfo,
   BatchCheckResult,
+  ClipboardCopyParams,
+  ClipboardInfo,
   Color,
   ColorDocumentParams,
   ColorObjectsParams,
@@ -27,7 +29,10 @@ import type {
   DiagnosticsExportResult,
   DiagnosticsPreview,
   EditDeleteParams,
+  EditDuplicateParams,
   EditExplodeFormParams,
+  EditPasteParams,
+  EditPasteResult,
   EditSetClipParams,
   EditInsertShapeParams,
   EditExplodeFormResult,
@@ -118,6 +123,7 @@ import { matchPdfFont, stripSubsetPrefix } from '../document/fontMatch';
 import { newlyOverflowing, overflowStatus } from '../document/textBox';
 import { shownSubstitutedChars } from '../document/textStyle';
 import { imageFileData } from '../document/imageFile';
+import { imageSizeOfBase64 } from '../document/imageSize';
 import { componentTitle, isPlaceable } from '../document/components';
 import type { ComponentValues, PlaceableComponent } from '../document/components';
 import { rgbToHex, swatchColor, wireColor } from '../document/colors';
@@ -130,6 +136,8 @@ import type {
   PickedColorInfo,
 } from '../document/colors';
 import type {
+  CopiedObjects,
+  CutFeedback,
   DocumentEditor,
   EditFeedback,
   PageFontList,
@@ -164,7 +172,7 @@ import type {
   PageObject,
   PageSnapshot,
 } from '../document/types';
-import type { Point, Rect } from '../geometry';
+import type { Point, Rect, Size } from '../geometry';
 import { format, t } from '../i18n';
 import {
   AUTO_CHECK_MAX_PAGES,
@@ -2218,6 +2226,32 @@ export class EngineSession implements EditorHost {
         else this.replaceImage(document, objectId, file, feedback);
       },
       reorder: (objectIds, op) => on((document) => this.reorder(document, objectIds, op)),
+      copyObjects: (objectIds, feedback) => {
+        const document = this.documents.get(id);
+        if (!document) feedback.failed(t.host.cannotEdit);
+        else this.copyObjects(document, objectIds, feedback);
+      },
+      cutObjects: (objectIds, options, feedback) => {
+        const document = this.documents.get(id);
+        if (!document) feedback.failed(t.host.cannotEdit);
+        else this.cutObjects(document, objectIds, options.withSeamGroup === true, feedback);
+      },
+      pasteObjects: (page, token, center, feedback) => {
+        const document = this.documents.get(id);
+        if (!document) feedback.failed(t.host.cannotEdit);
+        else this.pasteObjects(document, page, token, center, feedback);
+      },
+      duplicateObjects: (objectIds, offset, feedback) => {
+        const document = this.documents.get(id);
+        if (!document) feedback.failed(t.host.cannotEdit);
+        else this.duplicateObjects(document, objectIds, offset, feedback);
+      },
+      pasteImage: (page, file, center, feedback) => {
+        const document = this.documents.get(id);
+        if (!document) feedback.failed(t.host.cannotEdit);
+        else this.pasteImage(document, page, file, center, feedback);
+      },
+      pageKey: (page) => this.documents.get(id)?.pages[page]?.pageId ?? null,
       undo: () => on((document) => this.stepHistory(document, METHOD.HISTORY_UNDO)),
       redo: () => on((document) => this.stepHistory(document, METHOD.HISTORY_REDO)),
       jumpHistory: (index) => on((document) => this.jumpHistory(document, index)),
@@ -2342,32 +2376,35 @@ export class EngineSession implements EditorHost {
     this.enqueue(
       document,
       [...patches.keys()],
-      () =>
-        this.command(document, METHOD.EDIT_DELETE, (docId, baseVersion) => {
-          const params: EditDeleteParams = {
-            docId,
-            baseVersion,
-            ids: targets,
-            ...(withSeamGroup ? { withSeamGroup: true } : {}),
-          };
-          return params;
-        }).then(
-          () => feedback?.done?.(),
-          (error: unknown) => {
-            // 整枚章有分片在只能添加内容的页上（存盘重开之后）：引擎整条命令都不做。这种拒绝平常不弹框
-            // （对象回到原处，提示条在那一页上），可那一页用户多半没在看，要说一声为什么一条也没删。
-            if (
-              withSeamGroup &&
-              isRpcError(error) &&
-              error.code === ERROR_CODE.E_PAGE_OVERLAY_ONLY
-            ) {
-              this.store.getState().setStatusMessage(t.seam.deleteAllRefused, 'warning');
-            }
-            throw error;
-          },
-        ),
+      () => this.sendDelete(document, targets, withSeamGroup).then(() => feedback?.done?.()),
       feedback,
     );
+  }
+
+  /** 发 `edit.delete`。 */
+  private async sendDelete(
+    document: EngineDocument,
+    targets: readonly number[],
+    withSeamGroup: boolean,
+  ): Promise<void> {
+    try {
+      await this.command(document, METHOD.EDIT_DELETE, (docId, baseVersion) => {
+        const params: EditDeleteParams = {
+          docId,
+          baseVersion,
+          ids: [...targets],
+          ...(withSeamGroup ? { withSeamGroup: true } : {}),
+        };
+        return params;
+      });
+    } catch (error) {
+      // 整枚章有分片在只能添加内容的页上（存盘重开之后）：引擎整条命令都不做。这种拒绝平常不弹框
+      // （对象回到原处，提示条在那一页上），可那一页用户多半没在看，要说一声为什么一条也没删。
+      if (withSeamGroup && isRpcError(error) && error.code === ERROR_CODE.E_PAGE_OVERLAY_ONLY) {
+        this.store.getState().setStatusMessage(t.seam.deleteAllRefused, 'warning');
+      }
+      throw error;
+    }
   }
 
   /**
@@ -3011,6 +3048,283 @@ export class EngineSession implements EditorHost {
           this.selectPlacedObjects(document, now, targets);
         }
         feedback?.done?.({ count: targets.length });
+      },
+      feedback,
+    );
+  }
+
+  // ---------- 复制、粘贴（《交互设计》2.2、7） ----------
+
+  /** 同一页上的几个对象：页序号、页、引擎编号。空的、不在同一页的、不是引擎对象的返回 null。 */
+  private onOnePage(
+    document: EngineDocument,
+    ids: readonly string[],
+  ): { index: number; page: EnginePage; targets: number[] } | null {
+    const index = ids[0] === undefined ? null : pageOfObject(ids[0]);
+    const page = index === null ? undefined : document.pages[index];
+    const targets = engineIds(ids);
+    if (index === null || !page || targets.length !== ids.length) return null;
+    return ids.every((id) => pageOfObject(id) === index) ? { index, page, targets } : null;
+  }
+
+  /** 复制到引擎的剪贴板。排在修改的队列里：复制的是前面的修改做完之后的样子。 */
+  private copyObjects(
+    document: EngineDocument,
+    ids: readonly string[],
+    feedback: EditFeedback<CopiedObjects>,
+  ): void {
+    const found = this.onOnePage(document, ids);
+    if (!found) {
+      feedback.failed(t.host.cannotEdit);
+      return;
+    }
+    this.enqueue(
+      document,
+      [],
+      async () => feedback.done?.(await this.copy(document, found.page, found.targets)),
+      feedback,
+    );
+  }
+
+  /** 发 `clipboard.copy`，再把界面要的东西（外框、里面的字）凑齐。不改文档。 */
+  private async copy(
+    document: EngineDocument,
+    page: EnginePage,
+    targets: readonly number[],
+  ): Promise<CopiedObjects> {
+    const docId = document.docId;
+    if (docId === null) {
+      const restarting: RpcError = {
+        code: ERROR_CODE.E_ENGINE_RESTARTED,
+        message: '处理过程中引擎重启',
+      };
+      throw restarting;
+    }
+    const params: ClipboardCopyParams = { docId, ids: [...targets] };
+    const info = await this.transport.request<ClipboardInfo>(METHOD.CLIPBOARD_COPY, params);
+    const display = page.display ?? (await this.displayOf(document, page));
+    return {
+      token: info.token,
+      count: info.count,
+      bounds: display
+        ? userBoxToPageRect(display, info.bounds)
+        : { x: 0, y: 0, width: 0, height: 0 },
+      pageKey: page.pageId,
+      text: await this.copiedText(document, page, targets),
+    };
+  }
+
+  /**
+   * 复制的对象里的字（放进系统剪贴板的纯文字）：文字对象的向引擎现读，文本组件的字在参数里。从上到下（同一高度的
+   * 从左到右），一个对象一行。读不出时当作没有字，不耽误复制。
+   */
+  private async copiedText(
+    document: EngineDocument,
+    page: EnginePage,
+    targets: readonly number[],
+  ): Promise<string> {
+    const index = document.pages.indexOf(page);
+    const wanted = new Set(targets);
+    const objects = (
+      this.store.getState().documents[document.id]?.snapshot.pages[index]?.objects ?? []
+    ).filter((object) => wanted.has(engineIds([object.id])[0] ?? -1));
+    const plain = engineIds(
+      objects.filter((o) => o.type === 'text' && !o.ocrText).map((o) => o.id),
+    );
+    const read = new Map<string, string>();
+    try {
+      if (plain.length > 0 && document.docId !== null) {
+        const params: ObjGetParams = { docId: document.docId, ids: plain, detail: 'text' };
+        const details = await this.transport.request<ObjDetail[]>(METHOD.OBJ_GET, params);
+        for (const { id, text } of details) if (text) read.set(objectId(index, id), text.content);
+      }
+    } catch (error) {
+      if (!isEngineRestarted(error)) console.error('读复制的文字失败', error);
+    }
+    return objects
+      .map((object) => ({
+        box: object.bbox,
+        text:
+          object.component?.kind === 'text' ? object.component.values.content : read.get(object.id),
+      }))
+      .filter((each): each is { box: Rect; text: string } => Boolean(each.text))
+      .sort((a, b) => a.box.y - b.box.y || a.box.x - b.box.x)
+      .map((each) => each.text)
+      .join('\n');
+  }
+
+  /**
+   * 剪切：复制到引擎的剪贴板，复制成了再删，两步在队列里挨着。复制不成就什么也不删。删的做法和
+   * {@link deleteObjects} 一样，只是复制成了之后才把对象从界面上去掉。
+   */
+  private cutObjects(
+    document: EngineDocument,
+    ids: readonly string[],
+    withSeamGroup: boolean,
+    feedback: CutFeedback,
+  ): void {
+    const found = this.onOnePage(document, ids);
+    if (!found || this.touchesFrozen(document, found.index, ids)) {
+      feedback.failed(t.host.cannotEdit);
+      return;
+    }
+    const { index, page, targets } = found;
+    this.enqueue(
+      document,
+      [index],
+      async () => {
+        feedback.copied(await this.copy(document, page, targets));
+        const gone = new Set(targets);
+        this.patchObjects(
+          document,
+          new Map([
+            [
+              document.pages.indexOf(page),
+              (objects) => objects.filter((o) => !gone.has(engineIds([o.id])[0] ?? -1)),
+            ],
+          ]),
+        );
+        await this.sendDelete(document, targets, withSeamGroup).catch((error: unknown) => {
+          // 整枚章删不掉的那一句：调用的人拿 `failed` 写状态栏，别换回引擎那一句
+          if (withSeamGroup && isRpcError(error) && error.code === ERROR_CODE.E_PAGE_OVERLAY_ONLY) {
+            throw { ...error, message: t.seam.deleteAllRefused };
+          }
+          throw error;
+        });
+        feedback.done();
+      },
+      feedback,
+    );
+  }
+
+  /** 把引擎剪贴板里的对象粘到这一页（`edit.paste`），做完选中它们。页面不先改：长什么样要引擎画。 */
+  private pasteObjects(
+    document: EngineDocument,
+    index: number,
+    token: string,
+    center: Point | null,
+    feedback: EditFeedback<{ count: number }>,
+  ): void {
+    const page = document.pages[index];
+    if (!page) {
+      feedback.failed(t.host.pageNotReady);
+      return;
+    }
+    this.enqueue(
+      document,
+      [],
+      async () => {
+        const back = center ? await this.userSpace(document, page) : null;
+        const user = center && back ? applyMatrix(back, center.x, center.y) : null;
+        const result = await this.command<EditPasteResult>(
+          document,
+          METHOD.EDIT_PASTE,
+          (docId, baseVersion) => {
+            const params: EditPasteParams = {
+              docId,
+              baseVersion,
+              pageId: page.pageId,
+              token,
+              ...(user ? { at: [user.x, user.y] } : {}),
+            };
+            return params;
+          },
+        );
+        this.selectPlacedObjects(document, document.pages.indexOf(page), result.ids);
+        feedback.done?.({ count: result.ids.length });
+      },
+      feedback,
+    );
+  }
+
+  /** 在同一页上复制一份（`edit.duplicate`），`offset` 换成 PDF 用户空间里的位移；做完选中新对象。 */
+  private duplicateObjects(
+    document: EngineDocument,
+    ids: readonly string[],
+    offset: Point,
+    feedback: EditFeedback<{ count: number }>,
+  ): void {
+    const found = this.onOnePage(document, ids);
+    if (!found) {
+      feedback.failed(t.host.cannotEdit);
+      return;
+    }
+    const { page, targets } = found;
+    this.enqueue(
+      document,
+      [],
+      async () => {
+        const back = await this.userSpace(document, page);
+        const from = applyMatrix(back, 0, 0);
+        const to = applyMatrix(back, offset.x, offset.y);
+        const result = await this.command<EditPasteResult>(
+          document,
+          METHOD.EDIT_DUPLICATE,
+          (docId, baseVersion) => {
+            const params: EditDuplicateParams = {
+              docId,
+              baseVersion,
+              ids: targets,
+              offset: [to.x - from.x, to.y - from.y],
+            };
+            return params;
+          },
+        );
+        this.selectPlacedObjects(document, document.pages.indexOf(page), result.ids);
+        feedback.done?.({ count: result.ids.length });
+      },
+      feedback,
+    );
+  }
+
+  /** 页面坐标换到 PDF 用户空间的矩阵；取不到这一页的旋转和可见区域时抛出 {@link t.host.pageNotReady}。 */
+  private async userSpace(document: EngineDocument, page: EnginePage): Promise<Matrix> {
+    const display = page.display ?? (await this.displayOf(document, page));
+    const back = display && invertMatrix(display);
+    if (!back) throw new Error(t.host.pageNotReady);
+    return back;
+  }
+
+  /**
+   * 系统剪贴板里别处来的图片：当图片置入。`comp.placeImage` 要左上角，按引擎算大小的办法估一个宽高（没写分辨率的
+   * 按 150 dpi，比页面大的缩进页里），让图的中心落在 `center`、整张不出页面。
+   */
+  private pasteImage(
+    document: EngineDocument,
+    index: number,
+    file: File,
+    center: Point,
+    feedback: EditFeedback,
+  ): void {
+    const page = document.pages[index];
+    const size = this.store.getState().documents[document.id]?.snapshot.pages[index];
+    if (!page || !size) {
+      feedback.failed(t.host.pageNotReady);
+      return;
+    }
+    this.enqueue(
+      document,
+      [],
+      async () => {
+        const data = await imageFileData(file);
+        const at = imageTopLeft(center, data, size);
+        const result = await this.command<CompPlaceResult>(
+          document,
+          METHOD.COMP_PLACE_IMAGE,
+          (docId, baseVersion) => {
+            const params: CompPlaceImageParams = {
+              docId,
+              baseVersion,
+              pageId: page.pageId,
+              at: [at.x, at.y],
+              name: file.name,
+              data,
+            };
+            return params;
+          },
+        );
+        this.selectPlacedObject(document, document.pages.indexOf(page), result.compId);
+        feedback.done?.();
       },
       feedback,
     );
@@ -3839,6 +4153,24 @@ function withCheckMessage(error: unknown): unknown {
   const message =
     typeof first === 'object' && first !== null && !Array.isArray(first) ? first.message : null;
   return typeof message === 'string' && message !== '' ? { ...error, message } : error;
+}
+
+/**
+ * 粘贴图片时 `comp.placeImage` 要的左上角（页面坐标）：按引擎算大小的办法估出宽高（没写分辨率的按 150 dpi，
+ * 比页面大的缩进页里），让图的中心落在 `center`、整张不出页面。读不出像素尺寸时左上角就放在 `center`。
+ */
+function imageTopLeft(center: Point, data: string, page: Size): Point {
+  const pixels = imageSizeOfBase64(data);
+  if (!pixels) return center;
+  const natural = { width: (pixels.width * 72) / 150, height: (pixels.height * 72) / 150 };
+  const scale = Math.min(1, page.width / natural.width, page.height / natural.height);
+  const width = natural.width * scale;
+  const height = natural.height * scale;
+  const clamp = (value: number, max: number) => Math.min(Math.max(value, 0), Math.max(max, 0));
+  return {
+    x: clamp(center.x - width / 2, page.width - width),
+    y: clamp(center.y - height / 2, page.height - height),
+  };
 }
 
 /** 引擎的对象摘要换成界面的对象：包围盒从 PDF 用户空间换到页面坐标。 */

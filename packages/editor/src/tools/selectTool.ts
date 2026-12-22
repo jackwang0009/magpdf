@@ -15,11 +15,11 @@ import type { ToolContext, ToolEffect, ToolMachine, ToolPointerEvent, Transition
 import { ROTATE_CURSOR } from './cursors';
 
 /**
- * 选择工具（V）状态机：点选、Shift 加选、框选、拖动移动、控制点缩放、旋转热区、方向键微移。
- * 《交互设计》2.1–2.2。
+ * 选择工具（V）状态机：点选、Shift 加选、框选、拖动移动（Shift 限定方向，Alt 复制）、控制点缩放、旋转热区、方向键
+ * 微移。《交互设计》2.1–2.2。
  *
  * 只能叠加内容的页（方案 2.3）上，原有的对象照常可以点选、框选，但不能修改：选区里只要有一个这样的
- * 对象，就没有控制点和旋转热区，拖动、微移、删除都不起作用。
+ * 对象，就没有控制点和旋转热区，拖动、微移、删除都不起作用；按着 Alt 拖动是复制，原来的不动，照样可以。
  */
 export type SelectState =
   | { readonly kind: 'idle' }
@@ -45,6 +45,12 @@ export type SelectState =
       readonly currentDoc: Point;
       readonly ids: readonly string[];
       readonly startRects: ReadonlyMap<string, Rect>;
+      /** 按着 Alt：松手时复制一份到拖到的地方，原来的不动 */
+      readonly copy: boolean;
+      /** 按着 Shift：只沿水平、竖直、45° 方向 */
+      readonly constrain: boolean;
+      /** 里面有不能修改的对象：只能复制，不按 Alt 时什么都不动，光标提示“不行” */
+      readonly frozen: boolean;
     }
   | {
       readonly kind: 'pressedHandle';
@@ -76,9 +82,9 @@ export type SelectState =
       /** 按着 Shift：按 15° 吸附 */
       readonly snap: boolean;
       readonly ids: readonly string[];
-    }
-  /** 按住不能修改的对象在拖：什么都不动，光标提示“不行”，等鼠标抬起 */
-  | { readonly kind: 'refused' };
+    };
+
+type MovingState = Extract<SelectState, { kind: 'moving' }>;
 
 /** 点选容差（px） */
 const HIT_TOLERANCE_PX = 3;
@@ -105,10 +111,16 @@ export const selectTool: ToolMachine<SelectState> = {
         return cancel(state);
     }
   },
+  modifiers(state, keys) {
+    // 拖动中按下、放开 Alt（复制）、Shift（限定方向）立刻生效
+    if (state.kind !== 'moving') return transition(state);
+    return dragStep(state, { ...state, copy: keys.alt, constrain: keys.shift });
+  },
   cursor(state, ctx, hover) {
     switch (state.kind) {
       case 'moving':
-        return 'move';
+        if (state.copy) return 'copy';
+        return state.frozen ? 'not-allowed' : 'move';
       case 'marquee':
         return 'crosshair';
       case 'scaling':
@@ -116,8 +128,6 @@ export const selectTool: ToolMachine<SelectState> = {
         return handleCursor(state.handle);
       case 'rotating':
         return ROTATE_CURSOR;
-      case 'refused':
-        return 'not-allowed';
       case 'pressed':
         return state.hitId && !hasFrozenObject(ctx, dragTargets(ctx, state.hitId))
           ? 'move'
@@ -222,16 +232,16 @@ function onPointerMove(
       }
       if (state.hitId) {
         const ids = dragTargets(ctx, state.hitId);
-        if (hasFrozenObject(ctx, ids)) return transition<SelectState>({ kind: 'refused' });
-        const startRects = rectsFor(ctx, ids);
-        const next: SelectState = {
+        return dragStep(null, {
           kind: 'moving',
           startDoc: state.startDoc,
           currentDoc: event.doc,
           ids,
-          startRects,
-        };
-        return transition(next, { type: 'overlay', overlay: { preview: movePreview(next) } });
+          startRects: rectsFor(ctx, ids),
+          copy: event.alt,
+          constrain: event.shift,
+          frozen: hasFrozenObject(ctx, ids),
+        });
       }
       const base = state.shift ? ctx.selection : [];
       return transition<SelectState>(
@@ -255,13 +265,13 @@ function onPointerMove(
         overlay: { marquee: marqueeScreenRect(ctx, state.startDoc, event.doc) },
       });
     }
-    case 'moving': {
-      const next = { ...state, currentDoc: event.doc };
-      return transition<SelectState>(next, {
-        type: 'overlay',
-        overlay: { preview: movePreview(next) },
+    case 'moving':
+      return dragStep(state, {
+        ...state,
+        currentDoc: event.doc,
+        copy: event.alt,
+        constrain: event.shift,
       });
-    }
     case 'pressedHandle': {
       if (distance(state.startScreen, event.screen) < ctx.options.dragThreshold) {
         return transition(state);
@@ -298,7 +308,6 @@ function onPointerMove(
         overlay: { rotation: rotationDelta(next) },
       });
     }
-    case 'refused':
     case 'idle':
       return transition(state);
   }
@@ -328,10 +337,18 @@ function onPointerUp(
       return transition(idle, { type: 'overlay', overlay: null }, { type: 'setSelection', ids });
     }
     case 'moving': {
-      const dx = event.doc.x - state.startDoc.x;
-      const dy = event.doc.y - state.startDoc.y;
+      // 不能修改、又没按 Alt：什么也没画，什么也不做
+      if (state.frozen && !state.copy && !event.alt) return transition(idle);
+      const { x: dx, y: dy } = dragDelta({
+        ...state,
+        currentDoc: event.doc,
+        constrain: event.shift,
+      });
       const effects: ToolEffect[] = [{ type: 'overlay', overlay: null }];
-      if (dx !== 0 || dy !== 0) effects.push({ type: 'moveObjects', ids: state.ids, dx, dy });
+      if (dx !== 0 || dy !== 0) {
+        if (event.alt) effects.push({ type: 'duplicateObjects', ids: state.ids, dx, dy });
+        else if (!state.frozen) effects.push({ type: 'moveObjects', ids: state.ids, dx, dy });
+      }
       return transition(idle, ...effects);
     }
     case 'pressedHandle':
@@ -365,8 +382,6 @@ function onPointerUp(
       }
       return transition(idle, ...effects);
     }
-    case 'refused':
-      return transition(idle);
     case 'idle':
       return transition(state);
   }
@@ -485,11 +500,46 @@ function marqueeScreenRect(ctx: ToolContext, a: Point, b: Point): Rect {
   return rectFromPoints(ctx.docToScreen(a), ctx.docToScreen(b));
 }
 
-function movePreview(state: Extract<SelectState, { kind: 'moving' }>): Map<string, Rect> {
+/** 拖到当前位置挪了多少；按着 Shift 时只留水平、竖直、45° 方向上的那一部分。 */
+function dragDelta(state: MovingState): Point {
   const dx = state.currentDoc.x - state.startDoc.x;
   const dy = state.currentDoc.y - state.startDoc.y;
+  return state.constrain ? constrainDelta(dx, dy) : { x: dx, y: dy };
+}
+
+const TAN_22_5 = Math.tan(Math.PI / 8);
+
+/** 吸到最近的 45° 整数倍方向上，长度取指针在这个方向上的投影。 */
+export function constrainDelta(dx: number, dy: number): Point {
+  const ax = Math.abs(dx);
+  const ay = Math.abs(dy);
+  if (ay <= ax * TAN_22_5) return { x: dx, y: 0 };
+  if (ax <= ay * TAN_22_5) return { x: 0, y: dy };
+  const half = (ax + ay) / 2;
+  return { x: Math.sign(dx) * half, y: Math.sign(dy) * half };
+}
+
+/**
+ * 拖动中的一步：画出拖到的地方。复制时原来的对象也留着；不能修改、又不是在复制时什么也不画（刚放开 Alt 的话把画着
+ * 的撤掉）。
+ */
+function dragStep(previous: MovingState | null, next: MovingState): Transition<SelectState> {
+  if (next.frozen && !next.copy) {
+    return previous?.copy
+      ? transition<SelectState>(next, { type: 'overlay', overlay: null })
+      : transition<SelectState>(next);
+  }
+  const preview = movePreview(next);
+  return transition<SelectState>(next, {
+    type: 'overlay',
+    overlay: next.copy ? { preview, copy: true } : { preview },
+  });
+}
+
+function movePreview(state: MovingState): Map<string, Rect> {
+  const { x, y } = dragDelta(state);
   const out = new Map<string, Rect>();
-  for (const [id, rect] of state.startRects) out.set(id, translateRect(rect, dx, dy));
+  for (const [id, rect] of state.startRects) out.set(id, translateRect(rect, x, y));
   return out;
 }
 

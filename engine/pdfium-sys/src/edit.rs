@@ -371,6 +371,28 @@ impl PageObject<'_> {
         Ok(())
     }
 
+    /// 身上的标记内容只留 `keep` 认的几层（按名字），别的摘掉。解析出来的几个对象可能共用同一份标记清单（见
+    /// [`PageObject::clear_marks`]），共用的几个要按同一个标准摘。
+    pub fn retain_marks(&self, keep: impl Fn(&str) -> bool) -> Result<()> {
+        let names = self.mark_names();
+        // 从里往外摘，外面几层的序号不变
+        for (index, name) in (0u32..).zip(&names).collect::<Vec<_>>().into_iter().rev() {
+            if keep(name) {
+                continue;
+            }
+            // SAFETY: handle 有效；index 在层数范围内，返回的标记归对象所有。
+            let mark = unsafe { raw::FPDFPageObj_GetMark(self.raw_handle(), index) };
+            if mark.is_null() {
+                return Err(Error::PageObject);
+            }
+            // SAFETY: 对象、标记的句柄都有效。
+            if unsafe { raw::FPDFPageObj_RemoveMark(self.raw_handle(), mark) } == 0 {
+                return Err(Error::PageObject);
+            }
+        }
+        Ok(())
+    }
+
     /// 把身上的标记内容全摘掉。解析出来的几个对象可能共用同一份标记清单，从一个上面摘掉，别的也跟着没了。
     pub fn clear_marks(&self) -> Result<()> {
         loop {

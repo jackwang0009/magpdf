@@ -10,11 +10,11 @@ use pdfium_sys::{
 
 use crate::component::{BuildError, ComponentProblem, PT_PER_MM};
 
-const MARK: &str = "MagImage";
+pub(crate) const MARK: &str = "MagImage";
 /// 骑缝章分片的组标识和“第几片/共几片”，和《文件私有数据格式规范》4.2 的 `/GID`、`/Part` 同名，
 /// 写在图片印章已有的 `/MagImage` 标记里。
-const MARK_GROUP: &str = "GID";
-const MARK_PART: &str = "Part";
+pub(crate) const MARK_GROUP: &str = "GID";
+pub(crate) const MARK_PART: &str = "Part";
 const FALLBACK_DPI: f32 = 150.0;
 const MAX_PIXELS: u64 = 32_000_000;
 const MARK_OPACITY: f32 = 0.95;

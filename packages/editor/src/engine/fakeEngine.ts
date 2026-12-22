@@ -15,6 +15,8 @@ import {
   TAB_ORDER_MAX,
 } from '@magpdf/protocol';
 import type {
+  ClipboardCopyParams,
+  ClipboardInfo,
   Color,
   ColorDocumentParams,
   ColorObjectsParams,
@@ -39,8 +41,11 @@ import type {
   DocumentFont,
   EditCropImageParams,
   EditDeleteParams,
+  EditDuplicateParams,
   EditExplodeFormParams,
   EditExplodeFormResult,
+  EditPasteParams,
+  EditPasteResult,
   EditSetClipParams,
   EditInsertShapeParams,
   EditResult,
@@ -111,7 +116,14 @@ import { isZintBarcode } from '../document/barcodes';
 import { isFieldKind } from '../document/fieldOrder';
 import { boxSettings, estimateTextBox } from '../document/textBox';
 import { imageSizeOfBase64 } from '../document/imageSize';
-import { displayMatrix, invertMatrix, transformRect } from '../document/pageSpace';
+import {
+  applyMatrix,
+  composeMatrix,
+  displayMatrix,
+  invertMatrix,
+  transformRect,
+} from '../document/pageSpace';
+import type { Matrix } from '../document/pageSpace';
 import {
   SEAM_STRIP_MIN_MM,
   SEAM_WIDTH_MAX_MM,
@@ -185,6 +197,18 @@ export interface FakeObject {
    * 最低只能到它上面一层。和真引擎一样，底图放在页面的最下面。
    */
   readonly backdrop?: boolean;
+  /** 粘贴、复制对象做出来的：和组件一样算这次新加的 */
+  pasted?: boolean;
+}
+
+/** 假引擎的剪贴板（全引擎一块）：复制时照抄的对象，和复制那一页的样子（原位粘贴按显示出来的位置摆）。 */
+interface FakeClipboard {
+  readonly token: string;
+  readonly objects: readonly FakeChild[];
+  /** 复制那一页的显示矩阵（用户空间 → 页面坐标） */
+  readonly display: Matrix;
+  /** 露出来的外框（复制那一页的 PDF 用户空间） */
+  readonly bounds: UserBox;
 }
 
 /** 内容组里的一个对象：和页面上的对象一样，只是还没有编号，拆开的时候才排。 */
@@ -575,6 +599,10 @@ export class FakeEngine {
   fontSystemError: RpcError | null = null;
   private readonly documents = new Map<number, FakeDocument>();
   private nextDocId = 1;
+  private clipboard: FakeClipboard | null = null;
+  /** 和真引擎一样：记号在进程里不重复、每次随机起头 */
+  private readonly tokenBase = Math.random().toString(36).slice(2, 8);
+  private copies = 0;
 
   constructor() {
     this.transport.handle = (method, params) => this.handle(method, params);
@@ -633,6 +661,7 @@ export class FakeEngine {
     }[],
   ): DocInfo[] {
     this.documents.clear();
+    this.clipboard = null;
     this.nextDocId += 10;
     return keep.map(({ name, pages, unsaved }) => this.open(name, pages, unsaved));
   }
@@ -701,6 +730,12 @@ export class FakeEngine {
         return this.insertPage(params as PageInsertParams);
       case METHOD.EDIT_DELETE:
         return this.remove(params as EditDeleteParams);
+      case METHOD.CLIPBOARD_COPY:
+        return this.copy(params as ClipboardCopyParams);
+      case METHOD.EDIT_PASTE:
+        return this.paste(params as EditPasteParams);
+      case METHOD.EDIT_DUPLICATE:
+        return this.duplicate(params as EditDuplicateParams);
       case METHOD.EDIT_EXPLODE_FORM:
         return this.explodeForm(params as EditExplodeFormParams);
       case METHOD.EDIT_SET_CLIP:
@@ -1264,6 +1299,111 @@ export class FakeEngine {
       .filter((o) => o.image?.seam !== undefined && groups.has(o.image.seam.group))
       .map((o) => o.id);
     return [...new Set([...ids, ...members])];
+  }
+
+  /**
+   * 能复制的对象，按层级从下到上。照约定拒绝：空的、重复的、没有的、不在一页的、套打底图（3003）、识别出的文字层。
+   */
+  private copyable(document: FakeDocument, ids: readonly number[]) {
+    if (ids.length === 0 || new Set(ids).size !== ids.length) {
+      throw pasteInvalid('要复制的对象不能是空的，也不能重复');
+    }
+    const pages = ids.map((id) =>
+      document.pages.find((page) => page.objects.some((o) => o.id === id)),
+    );
+    if (pages.some((page) => !page)) {
+      throw { code: ERROR_CODE.E_OBJECT_NOT_FOUND, message: '对象不存在' };
+    }
+    const page = pages[0]!;
+    if (pages.some((each) => each !== page)) throw pasteInvalid('要复制的对象要在同一页上');
+    const wanted = new Set(ids);
+    const objects = page.objects.filter((o) => wanted.has(o.id));
+    if (objects.some((o) => o.backdrop)) {
+      throw { code: ERROR_CODE.E_OBJECT_LOCKED, message: '套打底图不能复制' };
+    }
+    if (objects.some((o) => o.ocrText)) throw pasteInvalid('识别出的文字层不能复制');
+    return { page, objects };
+  }
+
+  /** `clipboard.copy`：照抄一份放进剪贴板，不改文档。只能添加内容的页也能复制。 */
+  private copy(params: ClipboardCopyParams): ClipboardInfo {
+    const document = this.document(params.docId);
+    const { page, objects } = this.copyable(document, params.ids);
+    const bounds = unionBoxes(objects.map((o) => visibleBox(o) ?? o.bbox ?? [0, 0, 0, 0]));
+    const token = `fake-${this.tokenBase}-${++this.copies}`;
+    this.clipboard = {
+      token,
+      objects: objects.map(copyOf),
+      display: displayMatrix({ cropBox: page.cropBox, rotate: page.rotate }),
+      bounds,
+    };
+    return { token, count: objects.length, bounds };
+  }
+
+  /** `edit.paste`：放在最上面，`at` 是外框中心；省略是原位（按显示出来的位置和方向）。 */
+  private paste(params: EditPasteParams): EditPasteResult {
+    const document = this.document(params.docId);
+    this.checkVersion(document, params.baseVersion);
+    const clipboard = this.clipboard;
+    if (!clipboard || clipboard.token !== params.token) {
+      throw pasteInvalid('剪贴板里的内容已经没有了，请重新复制');
+    }
+    const page = this.page(params.docId, params.pageId);
+    const display = displayMatrix({ cropBox: page.cropBox, rotate: page.rotate });
+    const [left, bottom, right, top] = clipboard.bounds;
+    const shown = transformRect(clipboard.display, {
+      x: left,
+      y: bottom,
+      width: right - left,
+      height: top - bottom,
+    });
+    let shift = { x: 0, y: 0 };
+    if (params.at) {
+      const at = applyMatrix(display, params.at[0], params.at[1]);
+      shift = { x: at.x - shown.x - shown.width / 2, y: at.y - shown.y - shown.height / 2 };
+    }
+    // 复制那页的用户空间 → 显示出来的位置 → 挪 → 这一页的用户空间
+    const matrix = composeMatrix(
+      composeMatrix(clipboard.display, [1, 0, 0, 1, shift.x, shift.y]),
+      invertMatrix(display)!,
+    );
+    return this.insertCopies(document, page, clipboard.objects, matrix, '粘贴');
+  }
+
+  /** `edit.duplicate`：同一页上复制一份、挪 `offset`，放在最上面，不动剪贴板。 */
+  private duplicate(params: EditDuplicateParams): EditPasteResult {
+    const document = this.document(params.docId);
+    this.checkVersion(document, params.baseVersion);
+    const { page, objects } = this.copyable(document, params.ids);
+    const [dx, dy] = params.offset;
+    return this.insertCopies(document, page, objects.map(copyOf), [1, 0, 0, 1, dx, dy], '复制');
+  }
+
+  private insertCopies(
+    document: FakeDocument,
+    page: FakePage,
+    copies: readonly FakeChild[],
+    matrix: Matrix,
+    verb: '粘贴' | '复制',
+  ): EditPasteResult {
+    const live = document.pages.flatMap((p) => p.objects.map((o) => o.id));
+    const first = Math.max(document.lastObjectId, ...live) + 1;
+    document.lastObjectId = first + copies.length - 1;
+    const added = copies.map((copy, i): FakeObject => ({
+      ...copy,
+      id: first + i,
+      bbox: copy.bbox ? transformBox(matrix, copy.bbox) : null,
+      ...(copy.clip ? { clip: transformBox(matrix, copy.clip) } : {}),
+    }));
+    const result = this.commit(document, {
+      label: `${verb} ${added.length} 个对象`,
+      pages: [document.pages.indexOf(page)],
+      forward: () => page.objects.push(...added),
+      backward: () => {
+        page.objects = page.objects.filter((o) => !added.includes(o));
+      },
+    });
+    return { version: result.version, ids: added.map((o) => o.id) };
   }
 
   /**
@@ -2465,10 +2605,47 @@ export class FakeEngine {
   }
 }
 
-/** 这次会话新加的对象（组件、置入的图片、画的形状）：只能叠加内容的页上也能改。套打底图是文件里本来就有的。 */
+/** 这次会话新加的对象（组件、置入的图片、画的形状、粘贴的）：只能叠加内容的页上也能改。套打底图是文件里本来就有的。 */
 function isAdded(object: FakeObject): boolean {
   if (object.backdrop || object.original) return false;
-  return object.comp !== undefined || object.image !== undefined || object.drawn === true;
+  return (
+    object.pasted === true ||
+    object.comp !== undefined ||
+    object.image !== undefined ||
+    object.drawn === true
+  );
+}
+
+/**
+ * 复制时照抄一个对象。和真引擎一样：骑缝章的一条变成普通印章图片，字段名、填写顺序不抄；粘出来的算这次新加的。
+ */
+function copyOf(object: FakeObject): FakeChild {
+  const { id: _id, original: _original, comp, image, text, bbox, ...rest } = object;
+  const copy: FakeChild = {
+    ...rest,
+    bbox: bbox ? [...bbox] : null,
+    pasted: true,
+  };
+  if (comp) {
+    const { field: _field, ...plain } = comp;
+    copy.comp = { ...plain, params: { ...comp.params } };
+  }
+  if (image) {
+    const { seam: _seam, ...plain } = image;
+    copy.image = plain;
+  }
+  if (text) copy.text = { ...text };
+  return copy;
+}
+
+/** 几个用户空间包围盒合起来的。 */
+function unionBoxes(boxes: readonly UserBox[]): UserBox {
+  return [
+    Math.min(...boxes.map((box) => box[0])),
+    Math.min(...boxes.map((box) => box[1])),
+    Math.max(...boxes.map((box) => box[2])),
+    Math.max(...boxes.map((box) => box[3])),
+  ];
 }
 
 /** 能改样式的路径：组件画出来的不算。 */
@@ -2612,6 +2789,11 @@ function imageInvalid(message: string): RpcError {
 
 /** 剪切、去掉剪切被拒绝：和真引擎一样 `message` 是给用户看的原因。 */
 function clipInvalid(message: string): RpcError {
+  return { code: ERROR_CODE.E_INVALID_ARGUMENT, message };
+}
+
+/** 复制、粘贴、复制对象被拒绝：同上。 */
+function pasteInvalid(message: string): RpcError {
   return { code: ERROR_CODE.E_INVALID_ARGUMENT, message };
 }
 

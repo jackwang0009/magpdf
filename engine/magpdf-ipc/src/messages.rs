@@ -269,6 +269,13 @@ names! {
         COLOR_SHOW = "color.show";
         EDIT_Z_ORDER = "edit.zOrder";
         EDIT_DELETE = "edit.delete";
+        /// 把几个对象复制进引擎的剪贴板（全程序一块），参数见 [`ClipboardCopyParams`]，返回 [`ClipboardInfo`]。不改
+        /// 文档。
+        CLIPBOARD_COPY = "clipboard.copy";
+        /// 把剪贴板里的对象粘到一页的最上面，参数见 [`EditPasteParams`]，返回 [`EditPasteResult`]。
+        EDIT_PASTE = "edit.paste";
+        /// 在同一页上复制几个对象，不动剪贴板，参数见 [`EditDuplicateParams`]，返回 [`EditPasteResult`]。
+        EDIT_DUPLICATE = "edit.duplicate";
         /// 不在《接口协议》第 6 节里：原型用它代替 `edit.enterForm`。
         EDIT_EXPLODE_FORM = "edit.explodeForm";
         /// 裁剪一张图（方案 1.1），参数见 [`EditCropImageParams`]，返回 [`EditResult`]。
@@ -2160,6 +2167,69 @@ pub struct EditExplodeFormParams {
 pub struct EditExplodeFormResult {
     pub version: u32,
     /// 拆出来的各个对象的编号，从下到上。撤销后这些编号作废、Form 回到原来的编号；重做后还是这些。
+    pub ids: Vec<u64>,
+}
+
+/// `clipboard.copy` 的参数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct ClipboardCopyParams {
+    pub doc_id: u32,
+    /// 要复制的对象，都要在同一页上。先后随意，按层级复制。
+    pub ids: Vec<u64>,
+}
+
+/// `clipboard.copy` 的返回值。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ClipboardInfo {
+    /// 这次复制的标识，粘贴时带上。再复制一次、引擎重启以后就对不上了。
+    pub token: String,
+    /// 复制了几个对象。
+    pub count: u32,
+    /// 复制的对象合起来的外框 `[left, bottom, right, top]`（原来那一页的 PDF 用户空间，剪切过的按露出来的部分）。
+    pub bounds: [f32; 4],
+}
+
+/// `edit.paste` 的参数。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct EditPasteParams {
+    pub doc_id: u32,
+    pub base_version: u32,
+    /// 粘到哪一页。
+    pub page_id: u32,
+    /// [`ClipboardInfo::token`]。
+    pub token: String,
+    /// 外框的中心放在哪里（这一页的 PDF 用户空间）。省略是原位：显示出来离页面左上角的距离和复制时一样。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub at: Option<[f32; 2]>,
+}
+
+/// `edit.duplicate` 的参数。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct EditDuplicateParams {
+    pub doc_id: u32,
+    pub base_version: u32,
+    /// 要复制的对象，都要在同一页上。
+    pub ids: Vec<u64>,
+    /// 新对象比原来的挪开多少 `[dx, dy]`（PDF 用户空间）。
+    pub offset: [f32; 2],
+}
+
+/// `edit.paste`、`edit.duplicate` 的返回值。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct EditPasteResult {
+    pub version: u32,
+    /// 新对象的编号，从下到上。
     pub ids: Vec<u64>,
 }
 

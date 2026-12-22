@@ -12,18 +12,13 @@ import { overflowingNames } from '../document/fillFields';
 import { nextShape } from '../document/shapes';
 import { describeError } from '../engine/transport';
 import { format, t } from '../i18n';
-import { planClip, planRelease } from '../store/clipEdit';
+import { cutNow } from '../store/clipboard';
 import { deleteNow } from '../store/deleteRequest';
 import { editorStore, findObject, optimizeBlockedReason } from '../store/editorStore';
 import type { EditorStore, ImageCropTarget } from '../store/editorStore';
 import { exportableSelection } from '../store/exportSelection';
 import { hiddenPerPage } from '../store/hiddenObjects';
-import {
-  canEditImage,
-  editableImageSelection,
-  replaceImage,
-  selectedImage,
-} from '../store/imageEdit';
+import { editableImageSelection, replaceImage } from '../store/imageEdit';
 import type { CommandId } from '../tools/shortcuts';
 import { defaultShortcutMap, isTextInputTarget } from '../tools/shortcuts';
 import { toolForKey } from '../tools/tools';
@@ -41,6 +36,7 @@ import {
 } from '../workspace/workspaces';
 import type { WorkspaceStorage } from '../workspace/workspaces';
 import { BarcodeCheckDialog } from './BarcodeCheckDialog';
+import { CanvasContextMenu } from './CanvasContextMenu';
 import { BenchmarkDialog, NoticeDialog, RecoveryDialog, UnsavedDialog } from './Dialogs';
 import { AboutDialog } from './AboutDialog';
 import { DiagnosticsDialog } from './DiagnosticsDialog';
@@ -72,7 +68,6 @@ import { StatusBar } from './StatusBar';
 import { BatchDialog } from './BatchDialog';
 import { OverlayDialog } from './OverlayDialog';
 import { PrintDialog } from './PrintDialog';
-import { ContextMenu, ContextMenuItem } from './panels/ContextMenu';
 import { SeamDeleteDialog } from './SeamDeleteDialog';
 import { SplitDialog } from './SplitDialog';
 import type { PageSize } from './splitGrid';
@@ -82,6 +77,8 @@ import { Workbench } from './Workbench';
 import { builtinCounts, documentPreset } from './presets';
 import { PreferencesDialog } from './PreferencesDialog';
 import { loadSettings, localSettingsHost } from './settings';
+import { writeSystemClipboard } from './systemClipboard';
+import { useClipboard } from './useClipboard';
 import { useFileDrop } from './useFileDrop';
 import { useHiddenSave } from './useHiddenSave';
 import type { HiddenPlan } from './useHiddenSave';
@@ -171,13 +168,15 @@ export function EditorShell({
   const settings = useStoreValue(store, (s) => s.settings);
   /** 删骑缝章的分片时要问用户的事（只删选中的，还是整枚都删）；没有时是 null */
   const seamDelete = useStoreValue(store, (s) => s.seamDeleteQuestion);
-  /** 回答了删骑缝章的问题：撤掉问题，再照回答删。 */
+  /** 回答了删骑缝章的问题：撤掉问题，再照回答删（剪切时问的照回答剪切）。 */
   const answerSeamDelete = (withSeamGroup: boolean) => {
     const question = store.getState().seamDeleteQuestion;
     store.getState().setSeamDeleteQuestion(null);
     if (!question) return;
-    const editor = host?.documentEditor(question.documentId);
-    deleteNow(store, question.documentId, question.ids, editor, withSeamGroup);
+    const { documentId, ids, cut } = question;
+    const editor = host?.documentEditor(documentId);
+    if (cut) cutNow(store, documentId, ids, editor, withSeamGroup, writeSystemClipboard);
+    else deleteNow(store, documentId, ids, editor, withSeamGroup);
   };
   /** 等着给用户看的提示，一次显示一条 */
   const [notices, setNotices] = useState<readonly HostNotice[]>([]);
@@ -534,6 +533,8 @@ export function EditorShell({
     return id ? (canvasRegistry.get(id) ?? null) : null;
   }, [store]);
 
+  const { copy: copySelection, cut: cutSelection, paste } = useClipboard(store, activeController);
+
   const commands = useMemo<ShellCommands>(() => {
     const run = (command: CommandId): boolean => {
       switch (command) {
@@ -817,6 +818,18 @@ export function EditorShell({
           }
           return true;
         }
+        case 'edit.copy':
+          copySelection();
+          return true;
+        case 'edit.cut':
+          cutSelection();
+          return true;
+        case 'edit.paste':
+          paste('auto');
+          return true;
+        case 'edit.pasteInPlace':
+          paste('inPlace');
+          return true;
         default:
           break;
       }
@@ -1021,6 +1034,9 @@ export function EditorShell({
   }, [
     store,
     activeController,
+    copySelection,
+    cutSelection,
+    paste,
     persist,
     workspaceId,
     benchmark.running,
@@ -1100,6 +1116,8 @@ export function EditorShell({
       if (event.ctrlKey && (event.key === '=' || event.key === '+')) event.preventDefault();
       const command = defaultShortcutMap.resolve(event);
       if (!command) return;
+      // Ctrl+X/C/V 不拦：让浏览器发 cut、copy、paste 事件，见 useClipboard
+      if (command === 'edit.cut' || command === 'edit.copy' || command === 'edit.paste') return;
       if (command.startsWith('tool.')) {
         store.getState().setTool(command.slice(5) as ToolId);
         event.preventDefault();
@@ -1160,21 +1178,6 @@ export function EditorShell({
     cropDocument && imageCropTarget
       ? findObject(cropDocument, imageCropTarget.objectId)?.object
       : undefined;
-  // 右键菜单点在一张图上（只选了这一张）时多两项
-  const menuImage = canvasMenu && doc ? selectedImage(doc) : null;
-  const canEditMenuImage =
-    doc && menuImage
-      ? canEditImage(doc, menuImage.id, host?.documentEditor(doc.snapshot.id))
-      : false;
-  // 右键菜单里剪切的两项：选中了对象就有，不能做时灰着、悬停写原因
-  const menuClip =
-    canvasMenu && doc && doc.selection.length > 0
-      ? {
-          clip: planClip(doc, doc.selection, host?.documentEditor(doc.snapshot.id)),
-          release: planRelease(doc, doc.selection, host?.documentEditor(doc.snapshot.id)),
-        }
-      : null;
-
   return (
     <EditorHostContext.Provider value={host ?? null}>
       <ShellContext.Provider value={commands}>
@@ -1293,69 +1296,15 @@ export function EditorShell({
             />
           ) : null}
           {canvasMenu && doc?.snapshot.id === canvasMenu.documentId ? (
-            <ContextMenu
-              x={canvasMenu.x}
-              y={canvasMenu.y}
-              label={t.menu.object}
-              opener={null}
-              className="mg-canvas-menu"
-              onClose={() => store.getState().setCanvasMenu(null)}
-            >
-              {menuImage ? (
-                <>
-                  <ContextMenuItem
-                    label={t.menuItems.cropImage}
-                    disabled={!canEditMenuImage}
-                    onSelect={() => {
-                      store.getState().setCanvasMenu(null);
-                      commands.run('object.cropImage');
-                    }}
-                  />
-                  <ContextMenuItem
-                    label={t.menuItems.replaceImage}
-                    disabled={!canEditMenuImage}
-                    onSelect={() => {
-                      store.getState().setCanvasMenu(null);
-                      commands.run('object.replaceImage');
-                    }}
-                  />
-                </>
-              ) : null}
-              <ContextMenuItem
-                label={t.menuItems.exportImages}
-                disabled={
-                  !host?.exportImages ||
-                  !host.documentEditor(canvasMenu.documentId) ||
-                  !exportableSelection(doc, doc.selection)
-                }
-                onSelect={() => {
-                  store.getState().setCanvasMenu(null);
-                  commands.run('object.exportImages');
-                }}
-              />
-              {menuClip ? (
-                <>
-                  <ContextMenuItem
-                    label={t.menuItems.clipWithShape}
-                    disabled={!menuClip.clip.ok}
-                    title={menuClip.clip.ok ? undefined : menuClip.clip.reason}
-                    onSelect={() => {
-                      store.getState().setCanvasMenu(null);
-                      commands.run('object.clipWithShape');
-                    }}
-                  />
-                  <ContextMenuItem
-                    label={t.menuItems.releaseClip}
-                    disabled={!menuClip.release.ok}
-                    title={menuClip.release.ok ? undefined : menuClip.release.reason}
-                    onSelect={() => {
-                      store.getState().setCanvasMenu(null);
-                      commands.run('object.releaseClip');
-                    }}
-                  />
-                </>
-              ) : null}
-            </ContextMenu>
+            <CanvasContextMenu
+              store={store}
+              menu={canvasMenu}
+              doc={doc}
+              editor={host?.documentEditor(canvasMenu.documentId)}
+              canExport={Boolean(host?.exportImages)}
+              run={commands.run}
+              paste={(at) => paste('auto', at)}
+            />
           ) : null}
           {imageCropTarget && cropEditor ? (
             <ImageCropDialog

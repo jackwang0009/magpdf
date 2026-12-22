@@ -4,25 +4,22 @@ import type { DragEvent, MouseEvent } from 'react';
 import { canvasRegistry } from '../../canvas/canvasController';
 import { format, t } from '../../i18n';
 import { clipWithShape, planClip, planRelease, releaseClip } from '../../store/clipEdit';
-import { activeDocument, editorStore, useEditorStore } from '../../store/editorStore';
+import { copyBlocked, copyObjects, cutBlocked, cutObjects } from '../../store/clipboard';
+import { activeDocument, editorStore, findObject, useEditorStore } from '../../store/editorStore';
 import { requestDelete } from '../../store/deleteRequest';
 import { exportableSelection } from '../../store/exportSelection';
 import { canExplodeForm, explodeForm } from '../../store/formExplode';
 import { canEditImage, isImageObject } from '../../store/imageEdit';
-import { objectLabel } from '../../document/objectLabel';
+import { layerLabel } from '../../document/objectLabel';
 import { overflowText } from '../../document/textBox';
 import type { ObjectType, PageObject } from '../../document/types';
 import { useEditorHost } from '../editorHost';
 import { ShellContext } from '../shellContext';
+import { writeSystemClipboard } from '../systemClipboard';
 import type { CommandId } from '../../tools/shortcuts';
 import { ContextMenu, ContextMenuItem } from './ContextMenu';
 import { objectTypeIcons } from './objectTypeIcons';
 import { PanelFrame, PanelSearch } from './PanelFrame';
-
-/** 图层面板里一行的名字：起了名字的字段用名字。 */
-function layerLabel(object: PageObject): string {
-  return object.component?.field?.name ?? objectLabel(object);
-}
 
 /** 拖动图层时 dataTransfer 里的类型：只认自己拖出来的，别的东西拖进来不理。 */
 const LAYER_DRAG_TYPE = 'application/x-magpdf-layers';
@@ -36,8 +33,6 @@ interface DropTarget {
 interface LayerMenu {
   readonly documentId: string;
   readonly objectId: string;
-  /** 右键之前的选区（点在其中一行上时）或者只有这一行 */
-  readonly group: readonly string[];
   readonly x: number;
   readonly y: number;
   readonly opener: HTMLButtonElement | null;
@@ -219,25 +214,34 @@ export function LayersPanel() {
       ? page?.objects.find((object) => object.id === menu.objectId)
       : undefined;
   const shownMenu = menuObject ? menu : null;
-  const canDelete = menuObject && canDeleteObject(menuObject);
   const editor = documentId ? host?.documentEditor(documentId) : undefined;
-  const canExplode = menuObject !== undefined && canExplodeForm(doc, menuObject.id, editor);
-  // 图片的行多两项：裁剪图片、替换图片（套打底图没有）。交给外壳做，选文件框和裁剪对话框在那儿
+  // 右键菜单对着谁（和画布上一样）：点的这行选中着时是选中的全部，否则（选不中的行）只有它自己
+  const target = !menuObject
+    ? []
+    : selection.has(menuObject.id)
+      ? (doc?.selection ?? [])
+      : [menuObject.id];
+  const canDelete =
+    target.length > 0 &&
+    target.every((id) => {
+      const found = doc ? findObject(doc, id) : undefined;
+      if (!found || hidden.has(id) || isLocked(found.object)) return false;
+      return !doc?.snapshot.pages[found.page]?.overlayOnly || Boolean(found.object.added);
+    });
+  const cutReason = menuObject ? cutBlocked(doc, target, editor) : null;
+  const copyReason = menuObject ? copyBlocked(doc, target, editor) : null;
+  const canExplode = target.length === 1 && canExplodeForm(doc, target[0]!, editor);
+  // 只对着一张图时多两项：裁剪图片、替换图片（套打底图没有）。交给外壳做，选文件框和裁剪对话框在那儿
   const commands = useContext(ShellContext);
-  const menuImage = menuObject && isImageObject(menuObject) ? menuObject : null;
+  const menuImage =
+    menuObject && target.length === 1 && isImageObject(menuObject) ? menuObject : null;
   const canEditMenuImage =
     menuImage !== null && commands !== null && canEditImage(doc, menuImage.id, editor);
-  // 右键菜单里的“导出为图片…”：和删除一样只对着点的那一行。套打底图选不中，单独导出它只能从这里。
+  // 套打底图选不中，单独导出它只能从这里
   const exportable =
-    menuObject && editor && host?.exportImages ? exportableSelection(doc, [menuObject.id]) : null;
-  // 右键菜单里剪切的两项。“用最上面的形状剪切”要几个对象：剪右键之前选中的那几个；“去掉剪切”和别的项一样对点的这行
-  const menuClip = shownMenu ? planClip(doc, shownMenu.group, editor) : null;
-  const menuRelease = menuObject ? planRelease(doc, [menuObject.id], editor) : null;
-  const clipTitle = !menuClip
-    ? undefined
-    : !menuClip.ok
-      ? menuClip.reason
-      : format(t.clip.menuGroup, { n: shownMenu!.group.length });
+    menuObject && editor && host?.exportImages ? exportableSelection(doc, target) : null;
+  const menuClip = menuObject ? planClip(doc, target, editor) : null;
+  const menuRelease = menuObject ? planRelease(doc, target, editor) : null;
 
   useEffect(() => {
     setMenu(null);
@@ -298,16 +302,13 @@ export function LayersPanel() {
         if (!documentId) return;
         event.preventDefault();
         const opener = event.currentTarget.querySelector<HTMLButtonElement>('button.mg-layer');
-        // 右键把选区收成点的这一行；原来是多选、点在其中一行上的记下来，“用最上面的形状剪切”剪的是那几个
-        const selected = latest().now?.selection ?? [];
-        const group = opener && selected.includes(id) ? selected : [id];
-        if (opener) setSelection(documentId, [id]);
+        // 点在选中的行上不动选区，菜单对选中的全部起作用；点在别的行上改选它（锁着、藏着的行选不中）
+        if (opener && !latest().now?.selection.includes(id)) setSelection(documentId, [id]);
         const row = event.currentTarget.getBoundingClientRect();
         const keyboard = event.clientX === 0 && event.clientY === 0;
         setMenu({
           documentId,
           objectId: id,
-          group,
           x: keyboard ? row.left : event.clientX,
           y: keyboard ? row.bottom : event.clientY,
           opener,
@@ -378,19 +379,13 @@ export function LayersPanel() {
     editorStore.getState().setExportTarget({ documentId, kind: 'objects', page, ids });
   };
 
-  const clipLayers = (ids: readonly string[]) => {
+  /** 对菜单对着的对象做一件事。 */
+  const onTarget = (action: (documentId: string) => void) => {
     setMenu(null);
     if (!documentId) return;
     // 正在编辑的文字先交掉，和别的修改一样
     canvasRegistry.get(documentId)?.commitTextEdit();
-    clipWithShape(editorStore, documentId, ids, editor);
-  };
-
-  const releaseLayers = (id: string) => {
-    setMenu(null);
-    if (!documentId) return;
-    canvasRegistry.get(documentId)?.commitTextEdit();
-    releaseClip(editorStore, documentId, [id], editor);
+    action(documentId);
   };
 
   return (
@@ -461,15 +456,39 @@ export function LayersPanel() {
           onClose={() => setMenu(null)}
         >
           <ContextMenuItem
+            label={t.menuItems.cut}
+            disabled={cutReason !== null}
+            title={cutReason || undefined}
+            onSelect={() =>
+              onTarget((id) => cutObjects(editorStore, id, target, editor, writeSystemClipboard))
+            }
+          />
+          <ContextMenuItem
+            label={t.menuItems.copy}
+            disabled={copyReason !== null}
+            title={copyReason || undefined}
+            onSelect={() =>
+              onTarget((id) => copyObjects(editorStore, id, target, editor, writeSystemClipboard))
+            }
+          />
+          <ContextMenuItem
+            label={t.menuItems.paste}
+            disabled={!commands || !editor?.pasteObjects}
+            onSelect={() => {
+              setMenu(null);
+              commands?.run('edit.paste');
+            }}
+          />
+          <ContextMenuItem
             icon="trash"
             label={t.menuItems.delete}
             disabled={!canDelete}
-            onSelect={() => deleteLayers([menuObject.id])}
+            onSelect={() => deleteLayers(target)}
           />
           <ContextMenuItem
             label={t.menuItems.explodeForm}
             disabled={!canExplode}
-            onSelect={() => explodeLayer(menuObject.id)}
+            onSelect={() => explodeLayer(target[0]!)}
           />
           {menuImage ? (
             <>
@@ -493,14 +512,14 @@ export function LayersPanel() {
           <ContextMenuItem
             label={t.menuItems.clipWithShape}
             disabled={!menuClip?.ok}
-            title={clipTitle}
-            onSelect={() => clipLayers(shownMenu.group)}
+            title={menuClip && !menuClip.ok ? menuClip.reason : undefined}
+            onSelect={() => onTarget((id) => clipWithShape(editorStore, id, target, editor))}
           />
           <ContextMenuItem
             label={t.menuItems.releaseClip}
             disabled={!menuRelease?.ok}
             title={menuRelease && !menuRelease.ok ? menuRelease.reason : undefined}
-            onSelect={() => releaseLayers(menuObject.id)}
+            onSelect={() => onTarget((id) => releaseClip(editorStore, id, target, editor))}
           />
         </ContextMenu>
       ) : null}
