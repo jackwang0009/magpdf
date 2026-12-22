@@ -33,6 +33,7 @@ mod text;
 mod tile;
 
 pub use bitmap::Bitmap;
+pub use clip::ClipBoxes;
 pub use document::{Document, PageGeometry, PageXObject, SaveFlags};
 pub use edit::LoadedFont;
 pub use error::{Error, LoadError, Result};

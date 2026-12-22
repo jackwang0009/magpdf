@@ -151,6 +151,11 @@ pub enum EditOp {
         id: ObjectId,
         rect: Option<[f32; 4]>,
     },
+    /// 用形状剪切对象，`shape` 是 `None` 时去掉剪切（见 `Session::set_clip`）。
+    SetClip {
+        ids: Vec<ObjectId>,
+        shape: Option<ObjectId>,
+    },
     /// 换掉一张图片（见 `Session::replace_image`）。
     ReplaceImage {
         id: ObjectId,
@@ -2442,6 +2447,7 @@ impl PdfiumState {
                 change
             }
             EditOp::CropImage { id, rect } => session.crop_image(id, rect)?,
+            EditOp::SetClip { ids, shape } => session.set_clip(&ids, shape)?,
             EditOp::ReplaceImage { id, image } => session.replace_image(id, image)?,
             EditOp::PlaceComponent {
                 page_id,

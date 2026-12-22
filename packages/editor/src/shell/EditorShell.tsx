@@ -12,6 +12,7 @@ import { overflowingNames } from '../document/fillFields';
 import { nextShape } from '../document/shapes';
 import { describeError } from '../engine/transport';
 import { format, t } from '../i18n';
+import { planClip, planRelease } from '../store/clipEdit';
 import { deleteNow } from '../store/deleteRequest';
 import { editorStore, findObject, optimizeBlockedReason } from '../store/editorStore';
 import type { EditorStore, ImageCropTarget } from '../store/editorStore';
@@ -1152,12 +1153,27 @@ export function EditorShell({
       ? doc
       : store.getState().documents[exportTarget.documentId];
   const cropEditor = imageCropTarget ? host?.documentEditor(imageCropTarget.documentId) : undefined;
+  const cropDocument = imageCropTarget
+    ? store.getState().documents[imageCropTarget.documentId]
+    : undefined;
+  const cropObject =
+    cropDocument && imageCropTarget
+      ? findObject(cropDocument, imageCropTarget.objectId)?.object
+      : undefined;
   // 右键菜单点在一张图上（只选了这一张）时多两项
   const menuImage = canvasMenu && doc ? selectedImage(doc) : null;
   const canEditMenuImage =
     doc && menuImage
       ? canEditImage(doc, menuImage.id, host?.documentEditor(doc.snapshot.id))
       : false;
+  // 右键菜单里剪切的两项：选中了对象就有，不能做时灰着、悬停写原因
+  const menuClip =
+    canvasMenu && doc && doc.selection.length > 0
+      ? {
+          clip: planClip(doc, doc.selection, host?.documentEditor(doc.snapshot.id)),
+          release: planRelease(doc, doc.selection, host?.documentEditor(doc.snapshot.id)),
+        }
+      : null;
 
   return (
     <EditorHostContext.Provider value={host ?? null}>
@@ -1317,6 +1333,28 @@ export function EditorShell({
                   commands.run('object.exportImages');
                 }}
               />
+              {menuClip ? (
+                <>
+                  <ContextMenuItem
+                    label={t.menuItems.clipWithShape}
+                    disabled={!menuClip.clip.ok}
+                    title={menuClip.clip.ok ? undefined : menuClip.clip.reason}
+                    onSelect={() => {
+                      store.getState().setCanvasMenu(null);
+                      commands.run('object.clipWithShape');
+                    }}
+                  />
+                  <ContextMenuItem
+                    label={t.menuItems.releaseClip}
+                    disabled={!menuClip.release.ok}
+                    title={menuClip.release.ok ? undefined : menuClip.release.reason}
+                    onSelect={() => {
+                      store.getState().setCanvasMenu(null);
+                      commands.run('object.releaseClip');
+                    }}
+                  />
+                </>
+              ) : null}
             </ContextMenu>
           ) : null}
           {imageCropTarget && cropEditor ? (
@@ -1324,6 +1362,7 @@ export function EditorShell({
               key={`${imageCropTarget.documentId}:${imageCropTarget.objectId}`}
               editor={cropEditor}
               objectId={imageCropTarget.objectId}
+              clippedByShape={Boolean(cropObject?.clipped && !cropObject.cropped)}
               onClose={() => store.getState().setImageCropTarget(null)}
             />
           ) : null}

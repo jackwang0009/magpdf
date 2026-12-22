@@ -32,6 +32,16 @@ describe('快捷键映射', () => {
     expect(defaultShortcutMap.comboFor('object.bringToFront')).toBe('Ctrl+Shift+]');
   });
 
+  it('剪切、去掉剪切：和 Illustrator 一样是 Ctrl+7、Ctrl+Alt+7', () => {
+    expect(defaultShortcutMap.resolve(key('7', { ctrlKey: true }))).toBe('object.clipWithShape');
+    expect(defaultShortcutMap.resolve(key('7', { ctrlKey: true, altKey: true }))).toBe(
+      'object.releaseClip',
+    );
+    expect(defaultShortcutMap.comboFor('object.releaseClip')).toBe('Ctrl+Alt+7');
+    // 单按 7 什么也不是
+    expect(defaultShortcutMap.resolve(key('7'))).toBeUndefined();
+  });
+
   it('方案 8.4 的视图命令与微移命令', () => {
     expect(defaultShortcutMap.resolve(key('0', { ctrlKey: true }))).toBe('view.fitPage');
     expect(defaultShortcutMap.resolve(key('1', { ctrlKey: true }))).toBe('view.actualSize');

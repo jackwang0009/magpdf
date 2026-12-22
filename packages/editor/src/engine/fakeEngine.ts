@@ -41,6 +41,7 @@ import type {
   EditDeleteParams,
   EditExplodeFormParams,
   EditExplodeFormResult,
+  EditSetClipParams,
   EditInsertShapeParams,
   EditResult,
   EditReplaceImageParams,
@@ -145,6 +146,11 @@ export interface FakeObject {
    * 那一块。假引擎不算旋转：整张图的大小按 `bbox` 和这个比例反推。
    */
   crop?: ImageCropInfo['rect'] | undefined;
+  /**
+   * 剪切范围的外框（`edit.setClip` 剪的；测试里直接给就当文件里原来就有的）。假引擎只按外框算，不管形状。这时
+   * `bbox` 仍是整个对象的外框，`obj.list` 给两个框的交集。
+   */
+  clip?: UserBox | undefined;
   /** 文件里原有的图换过之后带上了图片信息：仍然不算这次新加的 */
   original?: boolean | undefined;
   /**
@@ -697,6 +703,8 @@ export class FakeEngine {
         return this.remove(params as EditDeleteParams);
       case METHOD.EDIT_EXPLODE_FORM:
         return this.explodeForm(params as EditExplodeFormParams);
+      case METHOD.EDIT_SET_CLIP:
+        return this.setClip(params as EditSetClipParams);
       case METHOD.EDIT_SET_STYLE:
         return this.setStyle(params as EditSetStyleParams);
       case METHOD.EDIT_Z_ORDER:
@@ -859,10 +867,13 @@ export class FakeEngine {
     return page.objects.slice(params.offset, params.offset + limit).map((object, i) => ({
       id: object.id,
       kind: object.kind,
-      ...(object.bbox ? { bbox: [...object.bbox] as UserBox } : {}),
+      // 和引擎一样：有剪切的给露出来的部分；一点都露不出来的给整个外框、点不中
+      ...(object.bbox ? { bbox: [...(visibleBox(object) ?? object.bbox)] as UserBox } : {}),
       z: params.offset + i,
       locked: object.backdrop === true,
-      pickable: object.backdrop ? false : (object.pickable ?? true),
+      pickable:
+        object.backdrop || (object.bbox && !visibleBox(object)) ? false : (object.pickable ?? true),
+      ...(object.clip || object.crop ? { clipped: true } : {}),
       ...(object.backdrop ? { backdrop: true } : {}),
       added: isAdded(object),
       ...(object.comp
@@ -930,15 +941,100 @@ export class FakeEngine {
     const document = this.document(params.docId);
     const found = this.locate(document, params.baseVersion, params.ids);
     const objects = [...found.values()].flat();
-    const before = objects.map((o) => o.bbox);
-    const after = before.map((box) => (box ? transformBox(params.matrix, box) : null));
-    const set = (boxes: readonly (UserBox | null)[]) =>
+    // 剪切跟着对象一起变
+    const before = objects.map((o) => ({ bbox: o.bbox, clip: o.clip }));
+    const after = before.map(({ bbox, clip }) => ({
+      bbox: bbox ? transformBox(params.matrix, bbox) : null,
+      clip: clip ? transformBox(params.matrix, clip) : undefined,
+    }));
+    const set = (boxes: typeof before) =>
       objects.forEach((object, i) => {
-        object.bbox = boxes[i] ?? null;
+        object.bbox = boxes[i]!.bbox;
+        object.clip = boxes[i]!.clip;
       });
     return this.commit(document, {
       label: `移动 ${objects.length} 个对象`,
       pages: [...found.keys()],
+      forward: () => set(after),
+      backward: () => set(before),
+    });
+  }
+
+  /**
+   * `edit.setClip`：剪切只按外框算（形状的外框就是剪切范围），对象原来有剪切的取两个框的交集。拒绝的情况和接口约定
+   * 一样，和真引擎一样 `message` 是给用户看的原因。
+   */
+  private setClip(params: EditSetClipParams): EditResult {
+    const document = this.document(params.docId);
+    const { ids, shape: shapeId } = params;
+    if (ids.length === 0 || new Set(ids).size !== ids.length) {
+      throw clipInvalid('要剪切的对象不能是空的，也不能重复');
+    }
+    if (shapeId !== null && ids.includes(shapeId)) throw clipInvalid('形状不能同时被剪切');
+    const all = shapeId === null ? ids : [...ids, shapeId];
+    const found = this.locate(document, params.baseVersion, all);
+    if (found.size !== 1) throw clipInvalid('要剪切的对象和形状要在同一页上');
+    const index = [...found.keys()][0]!;
+    const page = document.pages[index]!;
+    const targets = ids.map((id) => page.objects.find((object) => object.id === id)!);
+    if (targets.some((object) => object.comp)) {
+      throw clipInvalid('条码、文本这些按参数生成的组件不能剪切');
+    }
+    if (shapeId === null) return this.releaseClip(document, index, targets);
+
+    const shape = page.objects.find((object) => object.id === shapeId)!;
+    if (shape.kind !== 'path' || shape.comp) throw clipInvalid('用来剪切的要是形状（路径）');
+    if (shape.clip) throw clipInvalid('这个形状自己被剪切着，先去掉它的剪切');
+    const area = shape.bbox;
+    if (!area || area[2] - area[0] < 0.01 || area[3] - area[1] < 0.01) {
+      throw clipInvalid('这个形状围不出面（直线，或者宽、高几乎是 0），不能用来剪切');
+    }
+    const before = targets.map((object) => object.clip);
+    // 原来就有剪切的两个一起起作用；null 是两个框没有重叠
+    const after = before.map((clip) => (clip ? intersectBoxes(clip, area) : area));
+    const unseen = targets.some((object, i) => {
+      const clip = after[i];
+      return !clip || (object.bbox !== null && !intersectBoxes(object.bbox, clip));
+    });
+    if (unseen) throw clipInvalid('有对象剪完一点都露不出来');
+    const at = page.objects.indexOf(shape);
+    return this.commit(document, {
+      label: `用形状剪切 ${targets.length} 个对象`,
+      pages: [index],
+      forward: () => {
+        targets.forEach((object, i) => (object.clip = after[i]!));
+        page.objects.splice(page.objects.indexOf(shape), 1);
+      },
+      backward: () => {
+        targets.forEach((object, i) => (object.clip = before[i]));
+        page.objects.splice(at, 0, shape);
+      },
+    });
+  }
+
+  /** 去掉剪切：没有剪切的跳过；裁剪过的图恢复整张。 */
+  private releaseClip(
+    document: FakeDocument,
+    index: number,
+    targets: readonly FakeObject[],
+  ): EditResult {
+    const clipped = targets.filter((object) => object.clip || object.crop);
+    if (clipped.length === 0) throw clipInvalid('选中的对象没有剪切');
+    const before = clipped.map(({ bbox, clip, crop }) => ({ bbox, clip, crop }));
+    const after = before.map(({ bbox, crop }) => ({
+      bbox: crop && bbox ? wholeImageBox(bbox, crop) : bbox,
+      clip: undefined,
+      crop: undefined,
+    }));
+    const set = (states: readonly (typeof before)[number][]) =>
+      clipped.forEach((object, i) => {
+        object.bbox = states[i]!.bbox;
+        object.clip = states[i]!.clip;
+        object.crop = states[i]!.crop;
+      });
+    return this.commit(document, {
+      label: `去掉 ${clipped.length} 个对象的剪切`,
+      pages: [index],
       forward: () => set(after),
       backward: () => set(before),
     });
@@ -1475,7 +1571,12 @@ export class FakeEngine {
   private checkImage(object: FakeObject, action: '裁剪' | '替换'): UserBox {
     if (object.kind !== 'image' || !object.bbox) throw imageInvalid('请选择一张图片');
     if (object.image?.seam) throw imageInvalid(`骑缝章的分片不能单独${action}`);
-    return object.bbox;
+    if (action === '裁剪' && object.clip) {
+      throw imageInvalid('这张图已经被别的形状剪切，不能再裁剪');
+    }
+    const seen = visibleBox(object);
+    if (!seen) throw imageInvalid(`这张图整个被剪掉了，看不见，不能${action}`);
+    return seen;
   }
 
   /** 整张图给一张正着的白图（长边至多 1200 像素），它在页面上的大小，和现在露出哪一块。 */
@@ -1559,8 +1660,9 @@ export class FakeEngine {
     const x = (box[0] + box[2] - width) / 2;
     const y = (box[1] + box[3] - height) / 2;
     const target = object!;
+    // 有剪切的：`box` 是露出来的部分，撤销要放回整个外框
     const before = {
-      bbox: box,
+      bbox: target.bbox,
       crop: target.crop,
       image: target.image,
       original: target.original,
@@ -2243,8 +2345,9 @@ export class FakeEngine {
     });
     for (let i = page.objects.length - 1; i >= 0; i--) {
       const object = page.objects[i]!;
-      if (!object.bbox || params.hidden?.includes(object.id)) continue;
-      const [left, bottom, right, top] = object.bbox;
+      const seen = visibleBox(object);
+      if (!seen || params.hidden?.includes(object.id)) continue;
+      const [left, bottom, right, top] = seen;
       if (x < left || x > right || y < bottom || y > top) continue;
       if (object.image) return pixel(0.5);
       const fill = storedColor(object, 'fill');
@@ -2507,6 +2610,11 @@ function imageInvalid(message: string): RpcError {
   return { code: ERROR_CODE.E_INVALID_ARGUMENT, message };
 }
 
+/** 剪切、去掉剪切被拒绝：和真引擎一样 `message` 是给用户看的原因。 */
+function clipInvalid(message: string): RpcError {
+  return { code: ERROR_CODE.E_INVALID_ARGUMENT, message };
+}
+
 /** `render.region` 的参数不合格：和真引擎一样 `message` 就是能给用户看的原因。 */
 function regionInvalid(message: string): RpcError {
   return { code: ERROR_CODE.E_INVALID_ARGUMENT, message };
@@ -2683,6 +2791,32 @@ function textFontProblem(
   if (problem.kind !== 'noStyle') return { key: 'extra.font', message: problem.message };
   const key = bold && !fakeFont(name)?.bold ? 'extra.bold' : 'extra.italic';
   return { key, message: problem.message };
+}
+
+/** 两个框的交集；没有重叠时是 null。 */
+function intersectBoxes(a: UserBox, b: UserBox): UserBox | null {
+  const out: UserBox = [
+    Math.max(a[0], b[0]),
+    Math.max(a[1], b[1]),
+    Math.min(a[2], b[2]),
+    Math.min(a[3], b[3]),
+  ];
+  return out[2] > out[0] && out[3] > out[1] ? out : null;
+}
+
+/** 露出来的部分：没有剪切时就是 `bbox`，一点都露不出来时是 null。 */
+function visibleBox(object: FakeObject): UserBox | null {
+  if (!object.bbox || !object.clip) return object.bbox;
+  return intersectBoxes(object.bbox, object.clip);
+}
+
+/** 按露出来的那一块和裁剪比例反推整张图的框（假引擎不算旋转）。 */
+function wholeImageBox(box: UserBox, crop: ImageCropInfo['rect']): UserBox {
+  const width = (box[2] - box[0]) / (crop[2] - crop[0]);
+  const height = (box[3] - box[1]) / (crop[3] - crop[1]);
+  const left = box[0] - crop[0] * width;
+  const top = box[3] + crop[1] * height;
+  return [left, top - height, left + width, top];
 }
 
 /** 包围盒的四个角按矩阵变换之后的包围盒。 */

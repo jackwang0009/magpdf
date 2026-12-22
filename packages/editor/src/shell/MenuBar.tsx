@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Icon } from '@magpdf/ui';
 import { hasBackdrop } from '../document/fieldOrder';
 import { t } from '../i18n';
+import { planClip, planRelease } from '../store/clipEdit';
 import { optimizeBlockedReason, useEditorStore } from '../store/editorStore';
 import { exportableSelection } from '../store/exportSelection';
 import { explodableSelection } from '../store/formExplode';
@@ -80,6 +81,17 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
       explodableSelection(activeDocumentId ? s.documents[activeDocumentId] : undefined, editor) !==
       null,
   );
+  // 剪切路径：不能做时灰着，悬停写原因（见 store/clipEdit）。选出来的是一句话或 null，没变时不重画
+  const clipBlocked = useEditorStore((s) => {
+    const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
+    const plan = planClip(doc, doc?.selection ?? [], editor);
+    return plan.ok ? null : plan.reason;
+  });
+  const releaseBlocked = useEditorStore((s) => {
+    const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
+    const plan = planRelease(doc, doc?.selection ?? [], editor);
+    return plan.ok ? null : plan.reason;
+  });
   // 裁剪、替换图片：选中的正好是一张能做的图
   const canEditSelectedImage = useEditorStore(
     (s) =>
@@ -240,6 +252,21 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
           disabled: !canReorder,
         },
         { id: 'sep3', label: '', separator: true },
+        {
+          id: 'clipWithShape',
+          label: t.menuItems.clipWithShape,
+          command: 'object.clipWithShape',
+          disabled: clipBlocked !== null,
+          ...(clipBlocked !== null ? { title: clipBlocked } : {}),
+        },
+        {
+          id: 'releaseClip',
+          label: t.menuItems.releaseClip,
+          command: 'object.releaseClip',
+          disabled: releaseBlocked !== null,
+          ...(releaseBlocked !== null ? { title: releaseBlocked } : {}),
+        },
+        { id: 'sep4', label: '', separator: true },
         {
           id: 'cropImage',
           label: t.menuItems.cropImage,

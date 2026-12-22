@@ -33,6 +33,8 @@ export type CommandId =
   | 'object.bringToFront'
   | 'object.sendToBack'
   | 'object.explodeForm'
+  | 'object.clipWithShape'
+  | 'object.releaseClip'
   | 'object.exportImages'
   | 'object.cropImage'
   | 'object.replaceImage'
@@ -101,6 +103,9 @@ export const defaultShortcuts: readonly Shortcut[] = [
   { combo: 'Ctrl+[', command: 'object.sendBackward' },
   { combo: 'Ctrl+Shift+]', command: 'object.bringToFront' },
   { combo: 'Ctrl+Shift+[', command: 'object.sendToBack' },
+  // 剪切路径：和 Illustrator 的建立、释放剪切蒙版一样
+  { combo: 'Ctrl+7', command: 'object.clipWithShape' },
+  { combo: 'Ctrl+Alt+7', command: 'object.releaseClip' },
   // 识别面板的查找框（方案 6.2：搜索识别出的文字）
   { combo: 'Ctrl+F', command: 'text.findRecognized' },
   { combo: 'Ctrl+N', command: 'file.new' },

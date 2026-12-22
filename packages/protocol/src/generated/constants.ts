@@ -39,6 +39,7 @@ export const METHOD = {
   EDIT_DELETE: 'edit.delete',
   EDIT_EXPLODE_FORM: 'edit.explodeForm',
   EDIT_CROP_IMAGE: 'edit.cropImage',
+  EDIT_SET_CLIP: 'edit.setClip',
   EDIT_REPLACE_IMAGE: 'edit.replaceImage',
   EDIT_INSERT_SHAPE: 'edit.insertShape',
   PAGE_ROTATE: 'page.rotate',

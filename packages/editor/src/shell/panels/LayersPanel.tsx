@@ -3,6 +3,7 @@ import { memo, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { DragEvent, MouseEvent } from 'react';
 import { canvasRegistry } from '../../canvas/canvasController';
 import { format, t } from '../../i18n';
+import { clipWithShape, planClip, planRelease, releaseClip } from '../../store/clipEdit';
 import { activeDocument, editorStore, useEditorStore } from '../../store/editorStore';
 import { requestDelete } from '../../store/deleteRequest';
 import { exportableSelection } from '../../store/exportSelection';
@@ -35,6 +36,8 @@ interface DropTarget {
 interface LayerMenu {
   readonly documentId: string;
   readonly objectId: string;
+  /** 右键之前的选区（点在其中一行上时）或者只有这一行 */
+  readonly group: readonly string[];
   readonly x: number;
   readonly y: number;
   readonly opener: HTMLButtonElement | null;
@@ -227,6 +230,14 @@ export function LayersPanel() {
   // 右键菜单里的“导出为图片…”：和删除一样只对着点的那一行。套打底图选不中，单独导出它只能从这里。
   const exportable =
     menuObject && editor && host?.exportImages ? exportableSelection(doc, [menuObject.id]) : null;
+  // 右键菜单里剪切的两项。“用最上面的形状剪切”要几个对象：剪右键之前选中的那几个；“去掉剪切”和别的项一样对点的这行
+  const menuClip = shownMenu ? planClip(doc, shownMenu.group, editor) : null;
+  const menuRelease = menuObject ? planRelease(doc, [menuObject.id], editor) : null;
+  const clipTitle = !menuClip
+    ? undefined
+    : !menuClip.ok
+      ? menuClip.reason
+      : format(t.clip.menuGroup, { n: shownMenu!.group.length });
 
   useEffect(() => {
     setMenu(null);
@@ -287,12 +298,16 @@ export function LayersPanel() {
         if (!documentId) return;
         event.preventDefault();
         const opener = event.currentTarget.querySelector<HTMLButtonElement>('button.mg-layer');
+        // 右键把选区收成点的这一行；原来是多选、点在其中一行上的记下来，“用最上面的形状剪切”剪的是那几个
+        const selected = latest().now?.selection ?? [];
+        const group = opener && selected.includes(id) ? selected : [id];
         if (opener) setSelection(documentId, [id]);
         const row = event.currentTarget.getBoundingClientRect();
         const keyboard = event.clientX === 0 && event.clientY === 0;
         setMenu({
           documentId,
           objectId: id,
+          group,
           x: keyboard ? row.left : event.clientX,
           y: keyboard ? row.bottom : event.clientY,
           opener,
@@ -361,6 +376,21 @@ export function LayersPanel() {
     if (!documentId || !exportable) return;
     const { page, ids } = exportable;
     editorStore.getState().setExportTarget({ documentId, kind: 'objects', page, ids });
+  };
+
+  const clipLayers = (ids: readonly string[]) => {
+    setMenu(null);
+    if (!documentId) return;
+    // 正在编辑的文字先交掉，和别的修改一样
+    canvasRegistry.get(documentId)?.commitTextEdit();
+    clipWithShape(editorStore, documentId, ids, editor);
+  };
+
+  const releaseLayers = (id: string) => {
+    setMenu(null);
+    if (!documentId) return;
+    canvasRegistry.get(documentId)?.commitTextEdit();
+    releaseClip(editorStore, documentId, [id], editor);
   };
 
   return (
@@ -459,6 +489,18 @@ export function LayersPanel() {
             label={t.menuItems.exportImages}
             disabled={!exportable}
             onSelect={exportLayers}
+          />
+          <ContextMenuItem
+            label={t.menuItems.clipWithShape}
+            disabled={!menuClip?.ok}
+            title={clipTitle}
+            onSelect={() => clipLayers(shownMenu.group)}
+          />
+          <ContextMenuItem
+            label={t.menuItems.releaseClip}
+            disabled={!menuRelease?.ok}
+            title={menuRelease && !menuRelease.ok ? menuRelease.reason : undefined}
+            onSelect={() => releaseLayers(menuObject.id)}
           />
         </ContextMenu>
       ) : null}

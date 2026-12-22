@@ -90,7 +90,10 @@ export interface PageObject {
   readonly type: ObjectType;
   readonly componentKind?: ComponentKind;
   readonly name: string;
-  /** 页面坐标，pt，左上角为原点，y 向下 */
+  /**
+   * 页面坐标，pt，左上角为原点，y 向下。有剪切的对象（{@link clipped}）是露出来的那一部分，不是整个对象；一点都
+   * 露不出来的是整个对象（点不中）。
+   */
   readonly bbox: Rect;
   readonly locked?: boolean;
   /**
@@ -118,6 +121,11 @@ export interface PageObject {
    * 裁剪过的图（`edit.cropImage`，或者别的软件裁的）：`bbox` 是露出来的那一块，不是整张图的。
    */
   readonly cropped?: boolean;
+  /**
+   * 有剪切路径（`edit.setClip` 剪的，或者文件里原来就有的；裁剪过的图也算）：只露出一部分，`bbox` 是露出来的
+   * 那一部分。
+   */
+  readonly clipped?: boolean;
   /**
    * 形状工具画的图形：描边伸出 `bbox` 外面多少（pt），这时 `bbox` 是图形本身的外框，不含线宽。点选、估算画出来的
    * 范围时要放大这么多。别的对象没有，`bbox` 已经包着描边。

@@ -25,7 +25,9 @@ use magpdf_content::PdfDocument;
 use magpdf_content::map::{ObjKind, map_page};
 use magpdf_content::pdf::pages::walk_pages;
 use magpdf_ipc::messages::IMAGE_CROP_MIN_MM;
-use pdfium_sys::{Bitmap, ClipPoint, DetachedObject, Matrix, ObjectKind, PageObject, Rect, Rgba};
+use pdfium_sys::{
+    Bitmap, ClipBoxes, ClipPoint, DetachedObject, Matrix, ObjectKind, PageObject, Rect, Rgba,
+};
 
 use super::repaint::direct_gstates;
 use super::{
@@ -251,10 +253,11 @@ fn read_clip(object: &PageObject<'_>, matrix: Matrix) -> Clip {
     }
 }
 
-/// 对象看得见的部分的包围盒：裁过的图是露出来那一块（整张都裁没的还用整张图的），别的就是对象的包围盒。
-/// 导出选中的对象时按它取画面范围。
+/// 对象看得见的部分的包围盒：裁过的图是露出来那一块，剪切过的对象是和剪切外框的交集（整个都露不出来的还用
+/// 整个对象的），别的就是对象的包围盒。导出选中的对象时按它取画面范围。
 pub fn visible_bounds(object: &PageObject<'_>) -> Option<Rect> {
-    shown_bounds(object).0
+    let bounds = shown_bounds(object).0;
+    super::set_clip::visible_part(object, bounds, &mut ClipBoxes::default()).0
 }
 
 /// 摘要和点选用的包围盒、是不是裁过：裁过的图是露出来那一块的外接矩形；整张都裁没的还用整张图的。

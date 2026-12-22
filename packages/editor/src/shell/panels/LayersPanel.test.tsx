@@ -6,7 +6,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { DocumentEditor } from '../../document/documentEditor';
 import type { PageObject } from '../../document/types';
 import type { ZOrderTarget } from '../../document/zOrder';
-import { t } from '../../i18n';
+import { format, t } from '../../i18n';
 import { editorStore } from '../../store/editorStore';
 import { EditorHostContext } from '../editorHost';
 import type { EditorHost } from '../editorHost';
@@ -459,6 +459,8 @@ describe('图层面板：右键拆开内容组', () => {
       t.menuItems.delete,
       t.menuItems.explodeForm,
       t.menuItems.exportImages,
+      t.menuItems.clipWithShape,
+      t.menuItems.releaseClip,
     ]);
     expect(explodeItem()!.disabled).toBe(false);
     act(() => explodeItem()!.click());
@@ -561,6 +563,70 @@ describe('图层面板：右键导出为图片', () => {
     view = render();
     fire(row(view, '框 c'), 'contextmenu');
     expect(exportItem().disabled).toBe(true);
+  });
+});
+
+describe('图层面板：右键剪切路径', () => {
+  /** 从下到上：色块 a、已经剪过的文字 t、形状 s */
+  const clipObjects: PageObject[] = [
+    { id: 'a', type: 'path', name: '色块', bbox: box },
+    { id: 't', type: 'text', name: '收货人', bbox: box, clipped: true },
+    { id: 's', type: 'path', name: '椭圆', bbox: box },
+  ];
+  beforeEach(() => {
+    const state = editorStore.getState();
+    const snapshot = state.documents['layers-doc']!.snapshot;
+    state.updateSnapshot('layers-doc', {
+      ...snapshot,
+      pages: [{ ...snapshot.pages[0]!, objects: clipObjects }],
+    });
+  });
+  /** 宿主：修改入口会剪切，记下收到的参数 */
+  function clippingHost() {
+    const calls: [readonly string[], string | null][] = [];
+    const { host } = recordingHost();
+    host.documentEditor('layers-doc')!.setClip = (ids, shape) => calls.push([ids, shape]);
+    return { host, calls };
+  }
+  const item = (label: string) =>
+    [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(
+      (found) => found.textContent === label,
+    )!;
+  const clip = () => item(t.menuItems.clipWithShape);
+  const release = () => item(t.menuItems.releaseClip);
+  const selection = () => editorStore.getState().documents['layers-doc']!.selection;
+
+  it('右键多选里的一行：选区照旧收成这一行，“用最上面的形状剪切”剪右键之前选中的那几个', () => {
+    act(() => editorStore.getState().setSelection('layers-doc', ['a', 's']));
+    const { host, calls } = clippingHost();
+    const view = render(host);
+    fire(row(view, '色块'), 'contextmenu');
+    expect(selection()).toEqual(['a']);
+    expect([clip().disabled, clip().title]).toEqual([false, format(t.clip.menuGroup, { n: 2 })]);
+    act(() => clip().click());
+    expect(calls).toEqual([[['a'], 's']]);
+    expect(editorStore.getState().statusMessage?.text).toBe(t.clip.clipping);
+    expect(clip()).toBeUndefined();
+  });
+
+  it('只对着一行（没有多选）时剪切灰着、悬停写原因；“去掉剪切”对点的那一行', () => {
+    const { host, calls } = clippingHost();
+    const view = render(host);
+    fire(row(view, '椭圆'), 'contextmenu');
+    expect([clip().disabled, clip().title]).toEqual([true, t.clip.selectTwo]);
+    expect([release().disabled, release().title]).toEqual([true, t.clip.notClipped]);
+    act(() => clip().click());
+    fire(row(view, '收货人'), 'contextmenu');
+    expect(release().disabled).toBe(false);
+    act(() => release().click());
+    expect(calls).toEqual([[['t'], null]]);
+  });
+
+  it('模拟文档（没有修改入口）：两项都灰着', () => {
+    act(() => editorStore.getState().setSelection('layers-doc', ['a', 's']));
+    const view = render();
+    fire(row(view, '色块'), 'contextmenu');
+    expect([clip().disabled, release().disabled]).toEqual([true, true]);
   });
 });
 
@@ -667,8 +733,8 @@ describe('图层面板：套打底图', () => {
     const view = render(host);
     fire(backdropRow(view), 'contextmenu');
     const items = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
-    // 宿主不能导出时“导出为图片”也灰着
-    expect(items.map((item) => item.disabled)).toEqual([true, true, true]);
+    // 宿主不能导出时“导出为图片”也灰着；剪切的两项（底图不能剪、也没有剪切）同样灰着
+    expect(items.map((item) => item.disabled)).toEqual([true, true, true, true, true]);
     act(() => items[0]!.click());
     expect(deletions).toEqual([]);
   });

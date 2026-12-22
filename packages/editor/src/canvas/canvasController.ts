@@ -53,6 +53,7 @@ import {
 } from '../geometry';
 import type { Point, Rect, Size } from '../geometry';
 import { format, t } from '../i18n';
+import { clipWithShape, releaseClip } from '../store/clipEdit';
 import { requestDelete } from '../store/deleteRequest';
 import { findObject, newTextStyle } from '../store/editorStore';
 import type { DocumentState, EditorState, EditorStore, Placement } from '../store/editorStore';
@@ -464,6 +465,20 @@ export class CanvasController {
     explodeForm(this.store, this.documentId, id, this.editor);
   }
 
+  /**
+   * 用选中的最上面那个形状剪切其余的（“对象”菜单、画布右键菜单、Ctrl+7）。写着的字先交掉；做不了时状态栏说原因。
+   */
+  clipSelection(): void {
+    this.commitTextEdit();
+    clipWithShape(this.store, this.documentId, this.document?.selection ?? [], this.editor);
+  }
+
+  /** 去掉选中对象的剪切（“对象”菜单、画布右键菜单、Ctrl+Alt+7）。 */
+  releaseSelectionClip(): void {
+    this.commitTextEdit();
+    releaseClip(this.store, this.documentId, this.document?.selection ?? [], this.editor);
+  }
+
   actualSize(): void {
     const page = this.currentPage;
     if (page === null) return;
@@ -535,6 +550,12 @@ export class CanvasController {
         return true;
       case 'object.explodeForm':
         this.explodeSelection();
+        return true;
+      case 'object.clipWithShape':
+        this.clipSelection();
+        return true;
+      case 'object.releaseClip':
+        this.releaseSelectionClip();
         return true;
       case 'view.tabOrder':
         this.toggleTabOrder();
@@ -1684,11 +1705,12 @@ export class CanvasController {
     this.positionTextEdit();
     input.focus({ preventScroll: true });
     if (whole) {
-      // 整行的字：不全选（一敲就把整行换掉），光标放在点到的字旁边
+      // 整行的字：不全选（一敲就把整行换掉），光标放在点到的字旁边。被剪切着的对象 `bbox` 只是露出来的那一段，
+      // 按它估不出点在第几个字上，放在这个对象末尾
       const offset = caretOffset(
         whole,
         { id: object.id, bbox: object.bbox },
-        screen ? this.pagePoint(screen, target.page) : null,
+        screen && !object.clipped ? this.pagePoint(screen, target.page) : null,
       );
       input.setSelectionRange(offset, offset);
     } else {

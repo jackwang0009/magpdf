@@ -28,6 +28,7 @@ import type {
   DiagnosticsPreview,
   EditDeleteParams,
   EditExplodeFormParams,
+  EditSetClipParams,
   EditInsertShapeParams,
   EditExplodeFormResult,
   EditCropImageParams,
@@ -2199,6 +2200,11 @@ export class EngineSession implements EditorHost {
         on((document) => this.setTextFont(document, objectId, change, feedback)),
       explodeForm: (objectId, feedback) =>
         on((document) => this.explodeForm(document, objectId, feedback)),
+      setClip: (objectIds, shape, feedback) => {
+        const document = this.documents.get(id);
+        if (!document) feedback?.failed(t.host.cannotEdit);
+        else this.setClip(document, objectIds, shape, feedback);
+      },
       readImageCrop: (objectId) => this.readImageCrop(id, objectId),
       cropImage: (objectId, rect, feedback) => {
         const document = this.documents.get(id);
@@ -2941,6 +2947,70 @@ export class EngineSession implements EditorHost {
         );
         this.selectPlacedObjects(document, now, result.ids);
         feedback?.done?.({ count: result.ids.length });
+      },
+      feedback,
+    );
+  }
+
+  /**
+   * 用一个形状剪切几个对象，或者去掉它们的剪切（`edit.setClip`）。界面上不先改：露出哪一块要引擎按页面内容算，
+   * 改完随 `doc.changed` 回来。页序号和拆开内容组一样换成页本身。剪切时形状拿走了，应答可能比 `doc.changed` 先到，
+   * 先从列表里去掉它；做完选中剪过的对象。引擎拒绝时说的原因（3005 等）是写给用户看的话，原样交给
+   * `feedback.failed`；只有“这一页只能添加内容”（3004）换成界面别处用的那一句。
+   */
+  private setClip(
+    document: EngineDocument,
+    ids: readonly string[],
+    shape: string | null,
+    feedback?: EditFeedback<{ count: number }>,
+  ): void {
+    const all = shape === null ? ids : [...ids, shape];
+    const targets = engineIds(ids);
+    const [shapeTarget] = shape === null ? [] : engineIds([shape]);
+    const index = all[0] === undefined ? null : pageOfObject(all[0]);
+    const page = index === null ? undefined : document.pages[index];
+    if (
+      index === null ||
+      !page ||
+      targets.length !== ids.length ||
+      (shape !== null && shapeTarget === undefined) ||
+      all.some((id) => pageOfObject(id) !== index)
+    ) {
+      feedback?.failed(t.host.cannotEdit);
+      return;
+    }
+    if (this.touchesFrozen(document, index, all)) {
+      feedback?.failed(t.clip.overlayOnly);
+      return;
+    }
+    this.enqueue(
+      document,
+      [],
+      async () => {
+        await this.command(document, METHOD.EDIT_SET_CLIP, (docId, baseVersion) => {
+          const params: EditSetClipParams = {
+            docId,
+            baseVersion,
+            ids: targets,
+            shape: shapeTarget ?? null,
+          };
+          return params;
+        }).catch((error: unknown) => {
+          if (!isRpcError(error) || error.code !== ERROR_CODE.E_PAGE_OVERLAY_ONLY) throw error;
+          const now = document.pages.indexOf(page);
+          if (now >= 0 && !this.isOverlayOnly(document, now)) this.askFidelity(document, [page]);
+          throw { ...error, message: t.clip.overlayOnly };
+        });
+        if (shapeTarget !== undefined) {
+          const now = document.pages.indexOf(page);
+          const removed = objectId(now, shapeTarget);
+          this.patchObjects(
+            document,
+            new Map([[now, (objects) => objects.filter((object) => object.id !== removed)]]),
+          );
+          this.selectPlacedObjects(document, now, targets);
+        }
+        feedback?.done?.({ count: targets.length });
       },
       feedback,
     );
@@ -3805,6 +3875,7 @@ function toPageObject(page: number, summary: ObjectSummary, display: Matrix): Pa
       : {}),
     ...(summary.image ? { image: summary.image } : {}),
     ...(summary.cropped ? { cropped: true } : {}),
+    ...(summary.clipped ? { clipped: true } : {}),
     ...(summary.outset ? { outset: summary.outset } : {}),
     ...(summary.added ? { added: true } : {}),
     ...(summary.ocrText ? { ocrText: true } : {}),

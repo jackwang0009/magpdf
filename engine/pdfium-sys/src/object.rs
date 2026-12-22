@@ -602,37 +602,7 @@ impl PageObject<'_> {
         // SAFETY: clip 非空且有效。
         let paths = unsafe { raw::FPDFClipPath_CountPaths(clip) };
         (0..paths.max(0))
-            .map(|path| {
-                // SAFETY: clip 有效，path 在 [0, CountPaths) 里。
-                let segments = unsafe { raw::FPDFClipPath_CountPathSegments(clip, path) };
-                (0..segments.max(0))
-                    .map(|index| {
-                        // SAFETY: path、index 都在范围内；返回的线段归剪切路径，不需要释放。
-                        let segment =
-                            unsafe { raw::FPDFClipPath_GetPathSegment(clip, path, index) };
-                        let (mut x, mut y) = (0f32, 0f32);
-                        // SAFETY: segment 非空时有效，x、y 是有效的输出位置。
-                        let read = !segment.is_null()
-                            && unsafe { raw::FPDFPathSegment_GetPoint(segment, &mut x, &mut y) }
-                                != 0;
-                        let kind = if read {
-                            // SAFETY: 上面读到了点，segment 非空且有效。
-                            unsafe { raw::FPDFPathSegment_GetType(segment) }
-                        } else {
-                            raw::FPDF_SEGMENT_UNKNOWN
-                        };
-                        ClipPoint {
-                            x,
-                            y,
-                            starts: u32::try_from(kind)
-                                .is_ok_and(|k| k == raw::FPDF_SEGMENT_MOVETO),
-                            curve: !u32::try_from(kind).is_ok_and(|k| {
-                                k == raw::FPDF_SEGMENT_MOVETO || k == raw::FPDF_SEGMENT_LINETO
-                            }),
-                        }
-                    })
-                    .collect()
-            })
+            .map(|path| clip_path_points(clip, path))
             .collect()
     }
 
@@ -682,6 +652,35 @@ impl PageObject<'_> {
         }
         bounds
     }
+}
+
+/// 剪切路径第 `path` 条的点。`clip` 是一个对象有效的剪切路径，`path` 在范围里（越界时返回空的）。
+pub(crate) fn clip_path_points(clip: raw::FPDF_CLIPPATH, path: c_int) -> Vec<ClipPoint> {
+    // SAFETY: 调用方给的 clip 有效；path 越界时返回 -1。
+    let segments = unsafe { raw::FPDFClipPath_CountPathSegments(clip, path) };
+    (0..segments.max(0))
+        .map(|index| {
+            // SAFETY: path、index 都在范围内；返回的线段归剪切路径，不需要释放。
+            let segment = unsafe { raw::FPDFClipPath_GetPathSegment(clip, path, index) };
+            let (mut x, mut y) = (0f32, 0f32);
+            // SAFETY: segment 非空时有效，x、y 是有效的输出位置。
+            let read = !segment.is_null()
+                && unsafe { raw::FPDFPathSegment_GetPoint(segment, &mut x, &mut y) } != 0;
+            let kind = if read {
+                // SAFETY: 上面读到了点，segment 非空且有效。
+                unsafe { raw::FPDFPathSegment_GetType(segment) }
+            } else {
+                raw::FPDF_SEGMENT_UNKNOWN
+            };
+            ClipPoint {
+                x,
+                y,
+                starts: u32::try_from(kind).is_ok_and(|k| k == raw::FPDF_SEGMENT_MOVETO),
+                curve: !u32::try_from(kind)
+                    .is_ok_and(|k| k == raw::FPDF_SEGMENT_MOVETO || k == raw::FPDF_SEGMENT_LINETO),
+            }
+        })
+        .collect()
 }
 
 /// 剪切路径里的一个点（[`PageObject::clip_paths`]）。

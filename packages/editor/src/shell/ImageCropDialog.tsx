@@ -23,7 +23,8 @@ import { useModalDialog } from './useModalDialog';
 
 type Loaded =
   | { readonly state: 'loading' }
-  | { readonly state: 'failed'; readonly reason: string }
+  /** `refused`：是引擎说做不了（那句话写给用户看），不是读图出了错 */
+  | { readonly state: 'failed'; readonly reason: string; readonly refused: boolean }
   | {
       readonly state: 'ready';
       readonly info: ImageCropInfo;
@@ -33,9 +34,14 @@ type Loaded =
     };
 
 /** 读图没成时写的话。引擎说做不了的（参数错误），那句话本来就是写给用户看的，原样写；别的前面交代是读图没成。 */
-function loadFailure(error: unknown): string {
-  if (isRpcError(error) && error.code === ERROR_CODE.E_INVALID_ARGUMENT) return error.message;
-  return format(t.imageCrop.loadFailed, { reason: describeError(error) });
+function loadFailure(error: unknown): { reason: string; refused: boolean } {
+  if (isRpcError(error) && error.code === ERROR_CODE.E_INVALID_ARGUMENT) {
+    return { reason: error.message, refused: true };
+  }
+  return {
+    reason: format(t.imageCrop.loadFailed, { reason: describeError(error) }),
+    refused: false,
+  };
 }
 
 /** 回车就是“确定”：在格子里、框的手柄上、对话框本身上都算；在别的按钮上还是按那个按钮。 */
@@ -52,11 +58,14 @@ function confirmsOnEnter(event: ReactKeyboardEvent): boolean {
 export function ImageCropDialog({
   editor,
   objectId,
+  clippedByShape = false,
   onClose,
 }: {
   /** 这张图所在文档的修改入口 */
   readonly editor: DocumentEditor;
   readonly objectId: string;
+  /** 图被别的形状剪切着（不是裁剪过的）：引擎说不能裁剪时，接着说先去掉剪切 */
+  readonly clippedByShape?: boolean;
   readonly onClose: () => void;
 }) {
   // 用打开时的那一个修改入口：外壳重画时换了对象也不重新读图
@@ -94,7 +103,7 @@ export function ImageCropDialog({
         setCrop(cropState(start.insets));
       },
       (error: unknown) => {
-        if (current) setLoaded({ state: 'failed', reason: loadFailure(error) });
+        if (current) setLoaded({ state: 'failed', ...loadFailure(error) });
       },
     );
     return () => {
@@ -149,7 +158,9 @@ export function ImageCropDialog({
         </p>
       ) : (
         <p className="mg-image-crop-message mg-image-crop-failed" role="alert">
-          {loaded.reason}
+          {loaded.refused && clippedByShape
+            ? `${loaded.reason}。${t.clip.cropFirst}`
+            : loaded.reason}
         </p>
       );
     }

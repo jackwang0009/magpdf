@@ -211,6 +211,12 @@ fn near(a: f32, b: f32, tolerance: f32) -> bool {
 }
 
 fn same_shape(want: &ShapeState, got: &ShapeState) -> bool {
+    // 包得住对象的矩形剪切重新解析时会去掉
+    same_outline(want, got) && got.clips <= want.clips
+}
+
+/// 除了剪切，路径的点、矩阵、画法、线、不透明度都一样。
+pub(super) fn same_outline(want: &ShapeState, got: &ShapeState) -> bool {
     let matrix = |m: &Matrix| [m.a, m.b, m.c, m.d, m.e, m.f];
     // 不透明度经过 `ca` 的小数再读回来可能差 1
     let alpha = |a: Option<u8>, b: Option<u8>| match (a, b) {
@@ -233,10 +239,7 @@ fn same_shape(want: &ShapeState, got: &ShapeState) -> bool {
     want.modes == got.modes
         && want.segments.len() == got.segments.len()
         && want.segments.iter().zip(&got.segments).all(|(a, b)| {
-            a.kind == b.kind
-                && a.close == b.close
-                && near(a.x, b.x, 1e-4)
-                && near(a.y, b.y, 1e-4)
+            a.kind == b.kind && a.close == b.close && near(a.x, b.x, 1e-4) && near(a.y, b.y, 1e-4)
         })
         && matrix(&want.matrix)
             .iter()
@@ -245,8 +248,6 @@ fn same_shape(want: &ShapeState, got: &ShapeState) -> bool {
         && line
         && alpha(want.fill_alpha, got.fill_alpha)
         && alpha(want.stroke_alpha, got.stroke_alpha)
-        // 包得住对象的矩形剪切重新解析时会去掉
-        && got.clips <= want.clips
 }
 
 /// 颜色的身份：颜色空间（定义按内容比）和分量。
@@ -254,6 +255,13 @@ fn same_shape(want: &ShapeState, got: &ShapeState) -> bool {
 pub(super) struct ColorKey {
     space: SpaceKey,
     components: Vec<f32>,
+}
+
+impl ColorKey {
+    /// 颜色空间认不出、复制不了。
+    pub(super) fn is_unknown(&self) -> bool {
+        self.space == SpaceKey::Unknown
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

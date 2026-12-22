@@ -1246,3 +1246,84 @@ describe('属性面板：套打字段（方案 10.6）', () => {
     }
   });
 });
+
+describe('属性面板：剪切', () => {
+  const box = { x: 20, y: 30, width: 100, height: 60 };
+  const clipped = (id: string, extra: Partial<PageObject> = {}): PageObject => ({
+    id,
+    type: 'text',
+    name: id,
+    bbox: box,
+    clipped: true,
+    ...extra,
+  });
+  function select(objects: readonly PageObject[]) {
+    act(() => {
+      const state = editorStore.getState();
+      const snapshot = state.documents['props-doc']!.snapshot;
+      state.updateSnapshot('props-doc', {
+        ...snapshot,
+        pages: [{ ...snapshot.pages[0]!, objects: [...objects] }],
+      });
+      state.setSelection(
+        'props-doc',
+        objects.map((o) => o.id),
+      );
+    });
+  }
+  /** 宿主：修改入口会剪切，记下收到的参数 */
+  function clippingHost() {
+    const calls: [readonly string[], string | null][] = [];
+    const { host } = withEditor(null);
+    host.documentEditor('props-doc')!.setClip = (ids, shape) => calls.push([ids, shape]);
+    return { host, calls };
+  }
+  const section = (view: HTMLElement) =>
+    [...view.querySelectorAll('.mg-property-section')].find(
+      (node) => node.querySelector('h3')?.textContent === t.clip.row,
+    );
+  const button = (view: HTMLElement) =>
+    [...view.querySelectorAll<HTMLButtonElement>('button')].find(
+      (b) => b.textContent === t.menuItems.releaseClip,
+    )!;
+
+  it('选中被剪切着的对象：多一节“剪切”，写只露出一部分，点“去掉剪切”交给修改入口', async () => {
+    select([clipped('t1')]);
+    const { host, calls } = clippingHost();
+    const view = await renderWith(host);
+    expect(section(view)!.querySelector('.mg-props-hint')?.textContent).toBe(t.clip.partial);
+    act(() => button(view).click());
+    expect(calls).toEqual([[['t1'], null]]);
+    expect(editorStore.getState().statusMessage?.text).toBe(t.clip.releasing);
+  });
+
+  it('多选里有剪切着的也有这一节，只去掉被形状剪切的；裁剪过的图不算', async () => {
+    select([
+      clipped('t1'),
+      { id: 'r1', type: 'path', name: '框', bbox: box },
+      clipped('i1', { type: 'image', cropped: true }),
+    ]);
+    const { host, calls } = clippingHost();
+    const view = await renderWith(host);
+    act(() => button(view).click());
+    expect(calls).toEqual([[['t1'], null]]);
+  });
+
+  it('只有裁剪过的图、没剪切的对象：没有这一节', async () => {
+    const { host } = clippingHost();
+    select([clipped('i1', { type: 'image', cropped: true })]);
+    let view = await renderWith(host);
+    expect(section(view)).toBeUndefined();
+    act(() => root?.unmount());
+    container?.remove();
+    select([{ id: 'r1', type: 'path', name: '框', bbox: box }]);
+    view = await renderWith(host);
+    expect(section(view)).toBeUndefined();
+  });
+
+  it('不能去掉时（模拟文档）按钮灰着，悬停写原因', () => {
+    select([clipped('t1')]);
+    const view = render();
+    expect([button(view).disabled, button(view).title]).toEqual([true, t.clip.unsupported]);
+  });
+});

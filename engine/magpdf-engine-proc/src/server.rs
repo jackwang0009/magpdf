@@ -1087,6 +1087,14 @@ async fn handle_request(
             };
             apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
         }
+        method::EDIT_SET_CLIP => {
+            let p: messages::EditSetClipParams = decode(params)?;
+            let op = EditOp::SetClip {
+                ids: object_ids(&p.ids),
+                shape: p.shape.map(ObjectId),
+            };
+            apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
+        }
         method::EDIT_REPLACE_IMAGE => {
             let p: messages::EditReplaceImageParams = decode(params)?;
             // 名字、数据的规则和上限同 comp.placeImage
@@ -2100,6 +2108,7 @@ fn wire_object(object: &ObjectSummary) -> messages::ObjectSummary {
         pickable: object.pickable,
         added: object.added,
         cropped: object.cropped.then_some(true),
+        clipped: object.clipped.then_some(true),
         outset: object.outset,
         image: object.image.as_ref().map(|image| messages::ImageInfo {
             kind: image.kind.name().to_owned(),

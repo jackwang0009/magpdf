@@ -47,6 +47,8 @@ export const zhCN = {
     group: '编组',
     ungroup: '取消编组',
     explodeForm: '拆开内容组',
+    clipWithShape: '用最上面的形状剪切',
+    releaseClip: '去掉剪切',
     cropImage: '裁剪图片…',
     replaceImage: '替换图片…',
     bringForward: '上移一层',
@@ -887,6 +889,31 @@ export const zhCN = {
     exploded: '已拆开内容组：{n} 个对象可以单独修改（Ctrl+Z 撤销）',
     /** 和 `canvas.textOverlayOnly` 一个说法：这一页的原有内容不能动 */
     overlayOnly: '这一页只能添加内容，无法拆开原有的内容组',
+  },
+  /** 剪切路径（《交互设计》6.15）：用形状剪切、去掉剪切 */
+  clip: {
+    /** 现在不能做的原因：菜单项灰着时的悬停提示、按快捷键时状态栏上说的话 */
+    unsupported: '这份文档不能剪切对象',
+    selectTwo: '至少选中两个对象：最上面的形状用来剪切其余的',
+    samePage: '选中的对象要在同一页上',
+    locked: '选中的对象里有锁定或隐藏的',
+    overlayOnly: '这一页只能添加内容，原有对象的剪切不能改',
+    topNotShape: '最上面的对象要是形状（路径），才能用它剪切其余的',
+    shapeClipped: '最上面的形状自己被剪切着，先去掉它的剪切',
+    hasComponent: '条码、文本这些按参数生成的组件不能剪切',
+    notClipped: '选中的对象没有剪切',
+    /** 引擎要把改完的页面重新生成、渲染、比对，可能要一两秒 */
+    clipping: '正在剪切…',
+    clipped: '用形状剪切了 {n} 个对象，Ctrl+Z 撤销',
+    releasing: '正在去掉剪切…',
+    released: '去掉了 {n} 个对象的剪切，Ctrl+Z 撤销',
+    /** 属性面板里的一行 */
+    row: '剪切',
+    partial: '只露出一部分',
+    /** 图层面板右键菜单里“用最上面的形状剪切”的悬停提示：右键收成一行之后，剪的还是原来选中的那几个 */
+    menuGroup: '剪切右键之前选中的 {n} 个对象',
+    /** 图被别的形状剪切着、不能裁剪时，接在引擎说的原因后面 */
+    cropFirst: '先「去掉剪切」，再裁剪。',
   },
   /** 组件参数的检查（和引擎 `component.rs` 一致） */
   objectTypes: {

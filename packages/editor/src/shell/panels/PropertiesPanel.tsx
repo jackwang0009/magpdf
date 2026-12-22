@@ -17,6 +17,7 @@ import type { PageObject, PageSnapshot } from '../../document/types';
 import { ptToMm } from '../../geometry';
 import type { Rect } from '../../geometry';
 import { format, t } from '../../i18n';
+import { planRelease, releaseClip } from '../../store/clipEdit';
 import { activeDocument, editorStore, useEditorStore } from '../../store/editorStore';
 import type { DocumentState } from '../../store/editorStore';
 import { canExplodeForm, explodeForm } from '../../store/formExplode';
@@ -76,6 +77,9 @@ export function PropertiesPanel() {
       readOnly={frozen.length > 0}
     />
   ) : null;
+  // 被别的形状剪切着的（裁剪过的图用裁剪那一套，不在这里说）：多一行“剪切”，能在这里去掉
+  const shapeClipped = objects.filter(({ o }) => o.clipped && !o.cropped).map(({ o }) => o.id);
+  const clip = shapeClipped.length > 0 ? <ClipSection doc={doc} ids={shapeClipped} /> : null;
   if (objects.length > 1) {
     return (
       <PanelFrame className="mg-properties-panel">
@@ -83,6 +87,7 @@ export function PropertiesPanel() {
         <p className="mg-empty">
           {t.properties.multiSelection.replace('{n}', String(objects.length))}
         </p>
+        {clip}
         {appearance}
       </PanelFrame>
     );
@@ -176,6 +181,7 @@ export function PropertiesPanel() {
           editable={canEditImage(doc, object.id, imageEditor)}
         />
       ) : null}
+      {clip}
       <PropertySection title={t.properties.transform}>
         <div className="mg-transform-grid">
           {transformFields.map(([axis, label]) => {
@@ -353,6 +359,43 @@ function FormFields({ doc, objectId }: { readonly doc: DocumentState; readonly o
         {t.menuItems.explodeForm}
       </button>
       <p className="mg-props-hint">{t.form.explodeHint}</p>
+    </PropertySection>
+  );
+}
+
+/**
+ * 剪切：`ids`（选中的里被形状剪切着的那些）只露出一部分，位置和大小按露出来的部分算。“去掉剪切”把藏着的部分
+ * 露出来；不能做时灰着，悬停写原因。
+ */
+function ClipSection({
+  doc,
+  ids,
+}: {
+  readonly doc: DocumentState;
+  readonly ids: readonly string[];
+}) {
+  const host = useEditorHost();
+  const documentId = doc.snapshot.id;
+  const editor = host?.documentEditor(documentId);
+  const plan = planRelease(doc, ids, editor);
+  return (
+    <PropertySection title={t.clip.row}>
+      <p className="mg-props-hint">{t.clip.partial}</p>
+      <div className="mg-props-actions">
+        <button
+          type="button"
+          className="mg-props-action"
+          disabled={!plan.ok}
+          title={plan.ok ? undefined : plan.reason}
+          onClick={() => {
+            // 正在编辑的文字先交掉，和别的修改一样
+            canvasRegistry.get(documentId)?.commitTextEdit();
+            releaseClip(editorStore, documentId, ids, editor);
+          }}
+        >
+          {t.menuItems.releaseClip}
+        </button>
+      </div>
     </PropertySection>
   );
 }

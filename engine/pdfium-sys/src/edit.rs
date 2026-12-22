@@ -371,13 +371,12 @@ impl PageObject<'_> {
         Ok(())
     }
 
-    /// 把标记内容换成和 `source` 一样的几层（`FPDFPageObj_AddExistingMark`，两个对象要在同一份文档里）。
-    /// 接过来的是同一份标记：按页面资源名字写的（`/OC /名字 BDC`）还按那个名字写。
-    pub fn copy_marks_from(&self, source: &PageObject<'_>) -> Result<()> {
+    /// 把身上的标记内容全摘掉。解析出来的几个对象可能共用同一份标记清单，从一个上面摘掉，别的也跟着没了。
+    pub fn clear_marks(&self) -> Result<()> {
         loop {
             // SAFETY: handle 有效。
             if unsafe { raw::FPDFPageObj_CountMarks(self.raw_handle()) } <= 0 {
-                break;
+                return Ok(());
             }
             // SAFETY: 上面数到至少一层；返回的标记归对象所有。
             let mark = unsafe { raw::FPDFPageObj_GetMark(self.raw_handle(), 0) };
@@ -390,6 +389,12 @@ impl PageObject<'_> {
                 return Err(Error::PageObject);
             }
         }
+    }
+
+    /// 把标记内容换成和 `source` 一样的几层（`FPDFPageObj_AddExistingMark`，两个对象要在同一份文档里）。
+    /// 接过来的是同一份标记：按页面资源名字写的（`/OC /名字 BDC`）还按那个名字写。
+    pub fn copy_marks_from(&self, source: &PageObject<'_>) -> Result<()> {
+        self.clear_marks()?;
         // SAFETY: source 有效。
         let count = unsafe { raw::FPDFPageObj_CountMarks(source.raw_handle()) };
         for index in 0..u32::try_from(count).unwrap_or(0) {
@@ -405,6 +410,26 @@ impl PageObject<'_> {
             }
         }
         Ok(())
+    }
+
+    /// 身上几层标记内容的名字，从外到内（读不出名字的记空串）。
+    pub fn mark_names(&self) -> Vec<String> {
+        // SAFETY: handle 有效。
+        let count = unsafe { raw::FPDFPageObj_CountMarks(self.raw_handle()) };
+        (0..u32::try_from(count).unwrap_or(0))
+            .map(|index| {
+                // SAFETY: index 在范围内；返回的标记归对象所有。
+                let mark = unsafe { raw::FPDFPageObj_GetMark(self.raw_handle(), index) };
+                if mark.is_null() {
+                    return String::new();
+                }
+                utf16_out(|buffer, len, out| {
+                    // SAFETY: mark 有效；buffer 为空或指向 len 字节的可写内存。
+                    unsafe { raw::FPDFPageObjMark_GetName(mark, buffer, len, out) }
+                })
+                .unwrap_or_default()
+            })
+            .collect()
     }
 
     /// 第一层叫 `name` 的标记内容。返回的标记归对象所有。

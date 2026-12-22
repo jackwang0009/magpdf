@@ -450,7 +450,8 @@ const LOOKS = [
   {
     name: '越出 BBox',
     children: 4,
-    // 橙色条伸出 BBox 的左边和下边：BBox 之外的部分被裁掉，剪切路径跟着子对象走
+    // 橙色条伸出 BBox 的左边和下边：BBox 之外的部分被裁掉，剪切路径跟着子对象走。拆开后露出来的正好是 BBox
+    visible: [20, 10, 125, 85],
     build: (pdf) =>
       formPage(pdf, {
         form: `${BLOCKS} 1 0.5 0 rg -20 -10 200 20 re f`,
@@ -461,6 +462,8 @@ const LOOKS = [
   {
     name: '子对象自带剪切',
     children: 4,
+    // 紫色块被剪到三个色块里面去了，剩下的是三个色块的范围
+    visible: [20, 10, 146, 94],
     build: (pdf) =>
       formPage(pdf, {
         form: `${BLOCKS} q 5 5 50 30 re W n 0.5 0 0.5 rg 0 0 100 60 re f Q`,
@@ -483,6 +486,8 @@ const LOOKS = [
   {
     name: '文字',
     children: 2,
+    // 第一行比 BBox（宽 120）长，右边剪到 20 + 1.3 × 120
+    visible: [33.64, 59.27, 176, 114.34],
     build: (pdf) =>
       formPage(pdf, {
         form: 'BT /F1 24 Tf 10 40 Td (Hello Form) Tj ET 0.8 0 0 rg BT /F1 16 Tf 10 15 Td (second line) Tj ET',
@@ -1461,6 +1466,7 @@ async function snap(page, doc, index, { picture = true } = {}) {
 /**
  * 核对拆开之后引擎的对象表：内容组 `formId` 没了，原来的层级位置上是 `count` 个新对象（编号和原来的都不一样），
  * 上面、下面的对象编号和先后不变；层级序号连续；新对象的包围盒的并等于原来内容组的包围盒；都不是内容组（`allowForms` 除外）。
+ * 内容组的包围盒不管剪切，拆出来的对象的只算露出来的部分：有东西被剪掉的，`visible` 给出露出来的范围，和它比。
  * `exactBox` 为假（内容组外面套着旋转、斜切）时内容组原来的包围盒是子对象包围盒的并再过一遍矩阵取的外框，偏大，
  * 这时只要求并落在它里面。返回拆出来的编号（从下到上）。
  */
@@ -1470,7 +1476,7 @@ function checkChildren(
   after,
   formId,
   count,
-  { allowForms = false, boxTolerance = 0.6, exactBox = true } = {},
+  { allowForms = false, boxTolerance = 0.6, exactBox = true, visible = null } = {},
 ) {
   const at = before.list.findIndex((object) => object.id === formId);
   expectThat(label, at >= 0, `拆之前对象表里有内容组 ${formId}`, brief(before.list));
@@ -1515,7 +1521,14 @@ function checkChildren(
     );
   }
   const union = unionBox(created);
-  if (exactBox) {
+  if (visible) {
+    expectThat(
+      `${label} 位置`,
+      boxNear(union, visible, boxTolerance),
+      `拆出来的对象的包围盒的并是露出来的范围 ${JSON.stringify(visible)}（内容组原来的 ${JSON.stringify(form.bbox)}）`,
+      union,
+    );
+  } else if (exactBox) {
     expectThat(
       `${label} 位置`,
       boxNear(union, form.bbox, boxTolerance),
@@ -1913,12 +1926,16 @@ async function sessionA() {
             observe('A3-图层右键菜单各项', items);
             expectThat(
               label,
-              items.length === 3 &&
+              items.length === 5 &&
                 items[0].label === '删除' &&
                 items[1].label === TEXT.menuLabel &&
                 !items[1].disabled &&
-                items[2].label === '导出为图片…',
-              '图层右键菜单第 1 项“删除”、第 2 项“拆开内容组”（可点）、第 3 项“导出为图片…”',
+                items[2].label === '导出为图片…' &&
+                items[3].label === '用最上面的形状剪切' &&
+                items[3].disabled &&
+                items[4].label === '去掉剪切' &&
+                items[4].disabled,
+              '图层右键菜单第 1 项“删除”、第 2 项“拆开内容组”（可点）、第 3 项“导出为图片…”，后面两项剪切是灰的',
               items,
             );
             await shot(page, 'layer-menu-form');
@@ -1965,6 +1982,7 @@ async function sessionB() {
           boxes:
             look.boxes ?? (look.matrix ? BLOCK_RECTS.map((r) => mapBox(r, look.matrix)) : null),
           exactBox: look.exactBox ?? true,
+          visible: look.visible ?? null,
           ...(look.show ? { show: look.show } : {}),
         });
         sheet.push({ label: `${k + 1} ${look.name}`, a: result.before.png, b: result.picture.png });

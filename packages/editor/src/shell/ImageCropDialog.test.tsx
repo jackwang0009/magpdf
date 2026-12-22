@@ -55,7 +55,7 @@ function info(rect: ImageCropInfo['rect'] = [0, 0, 1, 1]): ImageCropInfo {
   return { png: 'AAAA', width: 200, height: 100, sizePt: [mmToPt(100), mmToPt(50)], rect };
 }
 
-function setup() {
+function setup({ clippedByShape = false } = {}) {
   const reads: { readonly id: string; readonly reply: Deferred<ImageCropInfo> }[] = [];
   const crops: {
     readonly id: string;
@@ -76,7 +76,14 @@ function setup() {
   document.body.append(container);
   root = createRoot(container);
   act(() =>
-    root!.render(<ImageCropDialog editor={editor} objectId="p0-2" onClose={() => void closed++} />),
+    root!.render(
+      <ImageCropDialog
+        editor={editor}
+        objectId="p0-2"
+        clippedByShape={clippedByShape}
+        onClose={() => void closed++}
+      />,
+    ),
   );
   const view = container;
   const dialog = view.querySelector('dialog')!;
@@ -257,6 +264,19 @@ describe('裁剪图片对话框', () => {
     await act(async () => reads[0]!.reply.reject({ code: 3005, message }));
     expect(alerts()).toEqual([message]);
     expect(submit().disabled).toBe(true);
+  });
+
+  it('图被别的形状剪切着时，引擎说的原因后面接着说先去掉剪切；读图本身出错不接这一句', async () => {
+    const refused = setup({ clippedByShape: true });
+    const message = '这张图已经被别的形状剪切，不能再裁剪';
+    await act(async () => refused.reads[0]!.reply.reject({ code: 3005, message }));
+    expect(refused.alerts()).toEqual([`${message}。${t.clip.cropFirst}`]);
+    act(() => root?.unmount());
+    container?.remove();
+
+    const broken = setup({ clippedByShape: true });
+    await act(async () => broken.reads[0]!.reply.reject(new Error('引擎没有回话')));
+    expect(broken.alerts()).toEqual([format(t.imageCrop.loadFailed, { reason: '引擎没有回话' })]);
   });
 
   it('关掉以后焦点不留在打开它的按钮上', async () => {

@@ -982,6 +982,23 @@ describe('文字工具：点已有的文字，整行改', () => {
     }
   });
 
+  it('被剪切着的字（包围盒只是露出来的那一段）：估不出点在第几个字上，光标放在它末尾', async () => {
+    const { controller, tap, input } = mountText({
+      ...options({ t1: line }),
+      objects: [
+        { ...plainText(), bbox: { x: 100, y: 300, width: 40, height: 14 }, clipped: true },
+        second(),
+      ],
+    });
+    try {
+      tap(105, 305);
+      await vi.waitFor(() => expect(input()).not.toBeNull());
+      expect(input()!.selectionStart).toBe(11);
+    } finally {
+      controller.dispose();
+    }
+  });
+
   it('行里有锁定的对象：只改点到的这一个，和以前一样发（没有 scope）', async () => {
     const { controller, store, tap, input, setTexts, setTextOptions } = mountText(
       options({ t1: line }),

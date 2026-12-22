@@ -25,8 +25,8 @@ use magpdf_content::pdf::overlay::{OverlayLayerError, register};
 use magpdf_content::pdf::pages::{PageInfo, walk_pages};
 use magpdf_ipc::messages::LineDash;
 use pdfium_sys::{
-    Bitmap, DetachedObject, Document, Library, Matrix, ObjectKind, Page, PageGeometry, PageObject,
-    Rect, RenderOptions, Rgba, SaveFlags,
+    Bitmap, ClipBoxes, DetachedObject, Document, Library, Matrix, ObjectKind, Page, PageGeometry,
+    PageObject, Rect, RenderOptions, Rgba, SaveFlags,
 };
 
 use crate::compare::{Thresholds, compare};
@@ -46,6 +46,7 @@ mod image_edit;
 mod line_edit;
 mod repaint;
 mod seam;
+mod set_clip;
 mod shape;
 
 pub use colors::Paint;
@@ -86,9 +87,10 @@ pub struct ObjectSummary {
     /// 页内层级：0 在最下面。
     pub z: usize,
     pub kind: ObjectKind,
+    /// 有剪切时是看得见的那一块（包围盒和剪切外框的交集）。
     pub bounds: Option<Rect>,
-    /// 在画布上点选、框选时算不算数。不可见文字、完全透明的对象、铺满页面的白底不算（方案 4.3），
-    /// 它们仍然列在图层面板里，可以从那里选中。
+    /// 在画布上点选、框选时算不算数。不可见文字、完全透明的对象、铺满页面的白底、整个剪没了的不算（方案
+    /// 4.3），它们仍然列在图层面板里，可以从那里选中。
     pub pickable: bool,
     /// 对象是组件时的参数。
     pub component: Option<ComponentSpec>,
@@ -108,7 +110,10 @@ pub struct ObjectSummary {
     pub field: Option<FieldMarks>,
     /// 裁过的图（[`image_edit`]）；这时 `bounds` 是露出来那一块。
     pub cropped: bool,
+    /// 有剪切路径（[`set_clip`]）。
+    pub clipped: bool,
     /// 形状工具画的图形（[`shape`]）描边伸出 `bounds` 外面多少；这时 `bounds` 是图形本身的外框，不含线宽。
+    /// 剪切过、还看得见的图形没有：`bounds` 是看得见的那一块，含描边。
     pub outset: Option<f32>,
 }
 
@@ -734,6 +739,8 @@ pub struct Session<'lib> {
     pending: std::cell::RefCell<Option<BTreeSet<usize>>>,
     /// 颜色面板、吸管要记的（见 [`colors`]）。
     colors: colors::ColorState,
+    /// 改剪切时经草稿页复制过字体、图像这些资源（见 [`set_clip`]）：存盘时把内容相同的副本并起来。
+    copied_resources: bool,
 }
 
 impl std::fmt::Debug for Session<'_> {
@@ -808,6 +815,7 @@ impl<'lib> Session<'lib> {
             numbering: crate::save::Numbering::default(),
             pending: std::cell::RefCell::new(None),
             colors: colors::ColorState::default(),
+            copied_resources: false,
         }
     }
 
@@ -883,11 +891,13 @@ impl<'lib> Session<'lib> {
         let view = PageView::of(page, &page_obj);
         let ids = page_ids(&mut self.ids, &mut self.next_id, page, count);
         let created = &self.created;
+        let mut clips = ClipBoxes::default();
         Ok((0..count)
             .filter_map(|z| {
                 let object = page_obj.object(z)?;
                 let id = *ids.get(z)?;
-                Some(summary(id, z, &object, &view, created.contains(&id)))
+                let added = created.contains(&id);
+                Some(summary(id, z, &object, &view, added, &mut clips))
             })
             .collect())
     }
@@ -906,14 +916,16 @@ impl<'lib> Session<'lib> {
         let view = PageView::of(page, &page_obj);
         let ids = page_ids(&mut self.ids, &mut self.next_id, page, count);
         let mut hits = Vec::new();
+        let mut clips = ClipBoxes::default();
         for z in (0..count).rev() {
             let (Some(object), Some(id)) = (page_obj.object(z), ids.get(z)) else {
                 continue;
             };
-            if !object_bounds(&object).is_some_and(|b| b.contains(x, y)) {
+            if !object_bounds(&object, &mut clips).is_some_and(|b| b.contains(x, y)) {
                 continue;
             }
-            let hit = summary(*id, z, &object, &view, self.created.contains(id));
+            let added = self.created.contains(id);
+            let hit = summary(*id, z, &object, &view, added, &mut clips);
             if mode == HitMode::Top && !hit.pickable {
                 continue;
             }
@@ -1192,18 +1204,27 @@ impl<'lib> Session<'lib> {
     /// Form（置入的组件、内容组）自己不画颜色，不能比：刚置入的读不出颜色，重新解析出来的是图形状态里的默认黑色。
     /// 换成比里面的东西，同样大小的两个章叠在一起也分得出来。
     fn order_written(&self, page: usize) -> Result<bool> {
+        self.order_written_after(page, &[])
+    }
+
+    /// 同 [`Self::order_written`]。`reclipped`（页面上第几个）是刚套了剪切插回页面的对象：其中的渐变对象，
+    /// PDFium 插回时把包围盒记成剪切的外框，重新解析出来的网格渐变却还要和网格本身的范围取交集，两边对不上，
+    /// 这几个改比剪切的外框。
+    fn order_written_after(&self, page: usize, reclipped: &[usize]) -> Result<bool> {
+        let rounded =
+            |b: Rect| [b.left, b.bottom, b.right, b.top].map(|v| (v * 10.0).round() as i64);
         let look = |o: &PageObject<'_>| {
-            let rounded = |v: f32| (v * 10.0).round() as i64;
-            let bounds = o
-                .bounds()
-                .map(|b| [b.left, b.bottom, b.right, b.top].map(rounded));
             let colors = (o.kind() != ObjectKind::Form).then(|| (o.fill_color(), o.stroke_color()));
-            (o.kind(), bounds, colors)
+            (o.kind(), o.bounds().map(rounded), colors)
         };
-        let signature = |object: Option<PageObject<'_>>| {
+        let signature = |z: usize, object: Option<PageObject<'_>>| {
             object.map(|o| {
                 let inside: Vec<_> = o.form_objects().map(|child| look(&child)).collect();
-                (look(&o), inside)
+                let mut own = look(&o);
+                if o.kind() == ObjectKind::Shading && reclipped.contains(&z) {
+                    own.1 = o.clip_box(&mut ClipBoxes::default()).map(rounded);
+                }
+                (own, inside)
             })
         };
         let kept = self.doc.keep_page(page)?;
@@ -1211,7 +1232,7 @@ impl<'lib> Session<'lib> {
         let fresh = self.doc.load_page(page)?;
         let count = kept.object_count();
         Ok(count == fresh.object_count()
-            && (0..count).all(|z| signature(kept.object(z)) == signature(fresh.object(z))))
+            && (0..count).all(|z| signature(z, kept.object(z)) == signature(z, fresh.object(z))))
     }
 
     /// 把一页上 `moved` 这几个对象摘下来，按 `target`（整页从下到上的顺序）插回去。
@@ -1901,16 +1922,20 @@ impl<'lib> Session<'lib> {
         crate::save::full_save(self.lib, &self.doc, order, self.merge_from(), password)
     }
 
-    /// 存盘时从哪个对象号起并颜色空间定义的副本：写过文件里定义的颜色空间时是打开的文件里最大的号之后
-    /// （新建的文档从 1 起），没写过不并。
-    fn merge_from(&self) -> Option<u32> {
-        if !self.colors.copied_definitions {
+    /// 存盘时并不并定义的副本：写过文件里定义的颜色空间、改剪切时复制过字体和图像时，从打开的文件里最大的号
+    /// 之后并起（新建的文档从 1 起）；都没有不并。
+    fn merge_from(&self) -> Option<crate::save::Merge> {
+        if !self.colors.copied_definitions && !self.copied_resources {
             return None;
         }
-        Some(match self.doc.shared_bytes() {
+        let first_new = match self.doc.shared_bytes() {
             Some(bytes) => PdfDocument::load_shared(bytes)
                 .map_or(u32::MAX, |doc| doc.max_object_number().saturating_add(1)),
             None => 1,
+        };
+        Some(crate::save::Merge {
+            first_new,
+            resources: self.copied_resources,
         })
     }
 
@@ -3219,6 +3244,7 @@ fn summary(
     object: &PageObject<'_>,
     view: &PageView,
     added: bool,
+    clips: &mut ClipBoxes,
 ) -> ObjectSummary {
     let ocr_text = is_ocr_layer(object);
     let backdrop = is_backdrop(object);
@@ -3230,11 +3256,21 @@ fn summary(
         .and_then(|_| BoxMarks::read(object));
     let matrix = object.matrix();
     let drawn = shape::drawn_box(object);
-    let (bounds, cropped) = match (boxed, drawn) {
+    let (full, cropped) = match (boxed, drawn) {
         (Some(marks), _) => (matrix.map(|matrix| box_bounds(marks, matrix)), false),
         (None, Some((bounds, _))) => (Some(bounds), false),
         (None, None) => image_edit::shown_bounds(object),
     };
+    // 剪切过的包围盒是看得见的那一块；画的图形按墨迹（含描边）算
+    let ink = match (boxed, drawn) {
+        (None, Some(_)) => object.bounds(),
+        _ => full,
+    };
+    let (part, clipped, hidden) = set_clip::visible_part(object, ink, clips);
+    let shows_part = clipped && !hidden;
+    let bounds = if shows_part { part } else { full };
+    let pickable =
+        !ocr_text && !backdrop && !hidden && !skipped_when_picking(object, bounds, view.page_box);
     let text_box = boxed.map(|marks| BoxState {
         size: marks.size,
         overflow: marks.overflow,
@@ -3254,7 +3290,7 @@ fn summary(
         z,
         kind: object.kind(),
         bounds,
-        pickable: !ocr_text && !backdrop && !skipped_when_picking(object, bounds, view.page_box),
+        pickable,
         component,
         substituted,
         image: ImageInfo::read(object),
@@ -3264,19 +3300,21 @@ fn summary(
         text_box,
         field,
         cropped,
+        clipped,
         outset: drawn
             .map(|(_, outset)| outset)
-            .filter(|&outset| outset > 0.0),
+            .filter(|&outset| outset > 0.0 && !shows_part),
     }
 }
 
 /// 点选用的包围盒：有框的文本是框（不是字的墨迹），裁过的图是露出来那一块，别的是对象的包围盒（画的图形含描边，
-/// 和摘要里的不一样，粗线的边上也点得中）。
-fn object_bounds(object: &PageObject<'_>) -> Option<Rect> {
-    match BoxMarks::read(object) {
+/// 和摘要里的不一样，粗线的边上也点得中）。剪切过的只算看得见的那一块。
+fn object_bounds(object: &PageObject<'_>, clips: &mut ClipBoxes) -> Option<Rect> {
+    let full = match BoxMarks::read(object) {
         Some(marks) => object.matrix().map(|matrix| box_bounds(marks, matrix)),
         None => image_edit::shown_bounds(object).0,
-    }
+    };
+    set_clip::visible_part(object, full, clips).0
 }
 
 /// 有框文本的框在页面上的包围盒（转过时是四个角的外接矩形）。

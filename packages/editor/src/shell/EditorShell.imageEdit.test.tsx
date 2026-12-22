@@ -226,19 +226,34 @@ describe('外壳里的裁剪图片、替换图片', () => {
     const { select } = await mount();
     await select('p0-2');
     await openCanvasMenu();
+    // 最下面是剪切的两项：选中对象时总在，只选一个、没剪切时灰着
+    const clipItems = [t.menuItems.clipWithShape, t.menuItems.releaseClip];
     expect(labels(canvasMenu())).toEqual([
       t.menuItems.cropImage,
       t.menuItems.replaceImage,
       t.menuItems.exportImages,
+      ...clipItems,
     ]);
-    expect(items(canvasMenu()).map((item) => item.disabled)).toEqual([false, false, true]);
+    expect(items(canvasMenu()).map((item) => item.disabled)).toEqual([
+      false,
+      false,
+      true,
+      true,
+      true,
+    ]);
     for (const ids of [['p0-1'], ['p0-2', 'p0-3']]) {
       await select(...ids);
-      expect(labels(canvasMenu())).toEqual([t.menuItems.exportImages]);
+      expect(labels(canvasMenu())).toEqual([t.menuItems.exportImages, ...clipItems]);
     }
     // 骑缝章的分片：有这两项，灰着
     await select('p0-5');
-    expect(items(canvasMenu()).map((item) => item.disabled)).toEqual([true, true, true]);
+    expect(items(canvasMenu()).map((item) => item.disabled)).toEqual([
+      true,
+      true,
+      true,
+      true,
+      true,
+    ]);
   });
 
   it('图层面板的右键菜单：图片行多两项，套打底图没有', async () => {

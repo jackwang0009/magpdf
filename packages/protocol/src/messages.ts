@@ -53,6 +53,7 @@ export type { EditExplodeFormParams } from './generated/EditExplodeFormParams';
 export type { EditExplodeFormResult } from './generated/EditExplodeFormResult';
 export type { EditReplaceImageParams } from './generated/EditReplaceImageParams';
 export type { EditResult } from './generated/EditResult';
+export type { EditSetClipParams } from './generated/EditSetClipParams';
 export type { EditSetStyleParams } from './generated/EditSetStyleParams';
 export type { EditInsertShapeParams } from './generated/EditInsertShapeParams';
 export type { LineDash } from './generated/LineDash';

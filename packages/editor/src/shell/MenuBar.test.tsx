@@ -872,3 +872,89 @@ describe('菜单栏：拆开内容组', () => {
     }
   });
 });
+
+describe('菜单栏：剪切路径', () => {
+  const box = { x: 0, y: 0, width: 9, height: 9 };
+  /** 第 1 页从下到上：色块 r1、已经剪过的文字 t1、形状 s1 */
+  const pageObjects: PageObject[] = [
+    { id: 'r1', type: 'path', name: '色块', bbox: box },
+    { id: 't1', type: 'text', name: '收货人', bbox: box, clipped: true },
+    { id: 's1', type: 'path', name: '椭圆', bbox: box },
+  ];
+  const clipping = (): EditorHost => ({
+    ...engineHost,
+    documentEditor: () => ({ setClip: () => undefined }) as unknown as DocumentEditor,
+  });
+
+  function openObjectMenu(host: EditorHost, run: string[]): HTMLDivElement {
+    act(() => {
+      const state = editorStore.getState();
+      const snapshot = state.documents['menu-doc']!.snapshot;
+      state.updateSnapshot('menu-doc', {
+        ...snapshot,
+        pages: [{ ...snapshot.pages[0]!, objects: pageObjects }],
+      });
+    });
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    const commands = {
+      run: (command: string) => {
+        run.push(command);
+        return true;
+      },
+    } as unknown as ShellCommands;
+    act(() =>
+      root!.render(
+        <ShellContext.Provider value={commands}>
+          <EditorHostContext.Provider value={host}>
+            <MenuBar workspace="freight" showRulers showFrameStats={false} />
+          </EditorHostContext.Provider>
+        </ShellContext.Provider>,
+      ),
+    );
+    const menu = [...container.querySelectorAll<HTMLButtonElement>('.mg-menu')].find(
+      (button) => button.textContent === t.menu.object,
+    )!;
+    act(() => menu.click());
+    return container;
+  }
+  const select = (...ids: string[]) =>
+    act(() => editorStore.getState().setSelection('menu-doc', ids));
+
+  it('两项都在“对象”菜单里，写着 Ctrl+7、Ctrl+Alt+7', () => {
+    const view = openObjectMenu(clipping(), []);
+    const keyOf = (label: string) => item(view, label).querySelector('.mg-menu-key')?.textContent;
+    expect(keyOf(t.menuItems.clipWithShape)).toBe('Ctrl+7');
+    expect(keyOf(t.menuItems.releaseClip)).toBe('Ctrl+Alt+7');
+  });
+
+  it('不能做时灰着、悬停写原因；能做时点了交给外壳执行', () => {
+    const run: string[] = [];
+    const view = openObjectMenu(clipping(), run);
+    const clip = () => item(view, t.menuItems.clipWithShape);
+    const release = () => item(view, t.menuItems.releaseClip);
+    expect([clip().disabled, clip().title]).toEqual([true, t.clip.selectTwo]);
+    expect([release().disabled, release().title]).toEqual([true, t.clip.notClipped]);
+
+    select('r1', 't1');
+    expect([clip().disabled, clip().title]).toEqual([true, t.clip.topNotShape]);
+    expect(release().disabled).toBe(false);
+
+    select('r1', 's1');
+    expect([clip().disabled, clip().title]).toEqual([false, '']);
+    expect([release().disabled, release().title]).toEqual([true, t.clip.notClipped]);
+
+    act(() => clip().click());
+    expect(run).toEqual(['object.clipWithShape']);
+  });
+
+  it('修改入口不会剪切（模拟文档、老引擎）：灰着', () => {
+    const view = openObjectMenu(engineHost, []);
+    select('r1', 's1');
+    expect(item(view, t.menuItems.clipWithShape).disabled).toBe(true);
+    select('t1');
+    expect(item(view, t.menuItems.releaseClip).disabled).toBe(true);
+    expect(item(view, t.menuItems.releaseClip).title).toBe(t.clip.unsupported);
+  });
+});

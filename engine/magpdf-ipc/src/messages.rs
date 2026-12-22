@@ -273,6 +273,8 @@ names! {
         EDIT_EXPLODE_FORM = "edit.explodeForm";
         /// 裁剪一张图（方案 1.1），参数见 [`EditCropImageParams`]，返回 [`EditResult`]。
         EDIT_CROP_IMAGE = "edit.cropImage";
+        /// 用一个形状剪切几个对象，或者去掉它们的剪切（方案 4.1），参数见 [`EditSetClipParams`]，返回 [`EditResult`]。
+        EDIT_SET_CLIP = "edit.setClip";
         /// 把一张图换成另一张（方案 1.1），参数见 [`EditReplaceImageParams`]，返回 [`EditResult`]。
         EDIT_REPLACE_IMAGE = "edit.replaceImage";
         /// 画一个形状（方案 8.4 的形状工具），参数见 [`EditInsertShapeParams`]，返回 [`CompPlaceResult`]。
@@ -1021,6 +1023,11 @@ pub struct ObjectSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub cropped: Option<bool>,
+    /// 有剪切路径（`edit.setClip`，或者文件里原来就有的）时为 true，否则省略；裁剪过的图也算。这时 `bbox` 是露出来的
+    /// 那一块（剪切外框以内的部分）；一点都露不出来的给整个对象的外框，`pickable` 为 false。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub clipped: Option<bool>,
     /// 形状工具画的图形，描边伸出 `bbox` 外面多少（pt）：这时 `bbox` 是图形本身的外框，不含线宽。点选、估算画出来的
     /// 范围时四边各放大这么多。别的对象省略，`bbox` 已经包着描边。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1071,6 +1078,20 @@ pub struct EditCropImageParams {
     /// 要露出来的部分，写法同 [`ImageCropInfo::rect`]；`null` 是恢复整张图。宽、高都不能小于
     /// [`IMAGE_CROP_MIN_MM`]。
     pub rect: Option<[f32; 4]>,
+}
+
+/// `edit.setClip` 的参数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct EditSetClipParams {
+    pub doc_id: u32,
+    pub base_version: u32,
+    /// 要剪切（或者去掉剪切）的对象，都要在同一页上。
+    pub ids: Vec<u64>,
+    /// 当剪切用的路径对象，和 `ids` 在同一页上、不在 `ids` 里：它从页面上拿走，`ids` 只露出它里面的部分。`null` 是
+    /// 去掉 `ids` 的剪切。
+    pub shape: Option<u64>,
 }
 
 /// `edit.replaceImage` 的参数。新图放在原来看得见的那个框里：比例不变、放得下为止、居中；编号、层级、不透明度、

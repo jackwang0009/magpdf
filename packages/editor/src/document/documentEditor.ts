@@ -325,6 +325,18 @@ export interface DocumentEditor {
    */
   explodeForm?(id: string, feedback?: EditFeedback<{ count: number }>): void;
   /**
+   * 剪切路径（`edit.setClip`）。`shape` 是和 `ids` 同一页上的一个形状：用它剪切 `ids`，它本身从页面上拿走，`ids`
+   * 只露出它里面的部分；null 是去掉 `ids` 的剪切（没有剪切的跳过，裁剪过的图恢复整张）。一条命令、撤销一步。
+   * 页面不先改（露出哪一块要引擎按页面内容算），剪完之后选中剪过的对象。引擎拒绝（形状围不出面、有对象剪完
+   * 一点都露不出来……）由 `feedback.failed` 说明原因（可以直接显示）；没给 `feedback` 时由宿主弹框。做成了
+   * `feedback.done` 得到做了几个对象。
+   */
+  setClip?(
+    ids: readonly string[],
+    shape: string | null,
+    feedback?: EditFeedback<{ count: number }>,
+  ): void;
+  /**
    * 调整层级。页面不先改：引擎可能拒绝（对象分在几段内容流里时跨段挪不了），由宿主告诉用户原因；
    * 新的顺序随对象列表回来。
    */

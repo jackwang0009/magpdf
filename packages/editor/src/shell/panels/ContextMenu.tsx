@@ -89,11 +89,14 @@ export function ContextMenuItem({
   icon,
   label,
   disabled,
+  title,
   onSelect,
 }: {
   readonly icon?: IconName;
   readonly label: string;
   readonly disabled?: boolean;
+  /** 悬停时说的话，比如灰着的原因 */
+  readonly title?: string | undefined;
   readonly onSelect: () => void;
 }) {
   return (
@@ -102,6 +105,7 @@ export function ContextMenuItem({
       role="menuitem"
       className="mg-menu-item"
       disabled={disabled}
+      title={title}
       onClick={() => {
         if (!disabled) onSelect();
       }}

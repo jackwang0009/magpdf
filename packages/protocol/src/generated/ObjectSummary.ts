@@ -53,6 +53,11 @@ backdrop?: boolean,
  */
 cropped?: boolean, 
 /**
+ * 有剪切路径（`edit.setClip`，或者文件里原来就有的）时为 true，否则省略；裁剪过的图也算。这时 `bbox` 是露出来的
+ * 那一块（剪切外框以内的部分）；一点都露不出来的给整个对象的外框，`pickable` 为 false。
+ */
+clipped?: boolean, 
+/**
  * 形状工具画的图形，描边伸出 `bbox` 外面多少（pt）：这时 `bbox` 是图形本身的外框，不含线宽。点选、估算画出来的
  * 范围时四边各放大这么多。别的对象省略，`bbox` 已经包着描边。
  */
