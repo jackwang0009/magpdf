@@ -34,6 +34,8 @@ import type {
   EditZOrderParams,
   EngineFailed,
   EngineRestored,
+  ExportImagesParams,
+  ExportImagesStarted,
   FidelityCheckParams,
   FidelityResult,
   FontDocumentParams,
@@ -154,6 +156,7 @@ import type {
   DroppedFileFailure,
   DroppedFilesResult,
   EditorHost,
+  ExportImagesRequest,
   HostNotice,
   NewDocumentSource,
   OverlayHost,
@@ -168,7 +171,7 @@ import type {
   TemplateHost,
 } from '../shell/editorHost';
 import type { SettingsHost } from '../settings';
-import type { EditorStore, StatusTone } from '../store/editorStore';
+import type { EditorStore, StatusAction, StatusTone } from '../store/editorStore';
 import { EngineTileProvider } from './engineTileProvider';
 import { jobWords } from './jobWords';
 import { engineIds, objectId, pageOfObject } from './objectIds';
@@ -303,6 +306,14 @@ export interface EngineSessionOptions {
    * 出错时以可以直接显示的原因拒绝。
    */
   readonly printCheck?: (params: PrintCheckParams) => Promise<PrintCheck>;
+  /**
+   * 导出为图片（方案 9.1、《接口协议》12.3）。`exportImages`（`export_images`）让主进程问存到哪里、请引擎写快照、
+   * 起任务进程，返回任务编号、要写几张和名字，用户取消了选位置时是 null；进度和结果走 `job.*` 事件。
+   * `revealExport`（`export_reveal`）在资源管理器里选中某次导出的第一张图。没有 `exportImages`（或 `cancelJob`）就
+   * 没有导出；没有 `revealExport` 时做完了的提示上没有“打开文件夹”。出错时以可以直接显示的原因拒绝。
+   */
+  readonly exportImages?: (params: ExportImagesParams) => Promise<ExportImagesStarted | null>;
+  readonly revealExport?: (jobId: number) => Promise<void>;
   /** 取消任务：主进程结束任务进程，随后来 `job.failed`。 */
   readonly cancelJob?: (jobId: number) => Promise<void>;
   /**
@@ -466,6 +477,10 @@ export class EngineSession implements EditorHost {
   readonly split?: SplitHost;
   /** 打印（见 {@link EditorHost.print}）。五个打印命令没有给全时没有。 */
   readonly print?: PrintHost;
+  /** 导出为图片（见 {@link EditorHost.exportImages}）。主进程起不了任务进程时没有。 */
+  readonly exportImages?: NonNullable<EditorHost['exportImages']>;
+  /** 在资源管理器里选中导出的图（见 {@link EditorHost.revealExport}）。 */
+  readonly revealExport?: NonNullable<EditorHost['revealExport']>;
   /** 取消任务（见 {@link EditorHost.cancelJob}）。 */
   readonly cancelJob?: (jobId: number) => void;
   /** 关于和诊断包（见 {@link EditorHost.diagnostics}）。五个主进程命令没有给全时没有。 */
@@ -511,10 +526,15 @@ export class EngineSession implements EditorHost {
       this.insertPagesFromFile = (documentId, at) =>
         this.insertFromFile(documentId, at, insertPagesFromFile);
     }
-    const { startBatch, startSplit, startPrint, cancelJob } = options;
-    if (cancelJob && (startBatch || startSplit || startPrint)) {
+    const { startBatch, startSplit, startPrint, cancelJob, exportImages, revealExport } = options;
+    if (cancelJob && (startBatch || startSplit || startPrint || exportImages)) {
       this.cancelJob = (jobId) => void cancelJob(jobId).catch(() => undefined);
     }
+    if (exportImages && cancelJob) {
+      this.exportImages = (documentId, request) =>
+        this.startExport(documentId, request, exportImages);
+    }
+    if (revealExport) this.revealExport = revealExport;
     if (startBatch && cancelJob) {
       this.batch = {
         check: (documentId, params) => this.checkBatch(documentId, params),
@@ -1406,6 +1426,40 @@ export class EngineSession implements EditorHost {
   }
 
   /**
+   * 导出为图片：页序号马上换成 pageId、对象换成引擎编号，文件名里的页号照用户看到的页序；排在已经提交的修改后面
+   * 让主进程问存到哪里、起任务进程（导出的是改完的样子，导出期间编辑照常），隐藏的对象到那一刻才读。开始了状态栏
+   * 显示进度；用户在选位置那一步取消了得到 null。
+   */
+  private async startExport(
+    documentId: string,
+    request: ExportImagesRequest,
+    start: NonNullable<EngineSessionOptions['exportImages']>,
+  ): Promise<ExportImagesStarted | null> {
+    const pageIds = this.pageIdsOf(documentId, request.pages);
+    const only = request.only ? engineIds(request.only) : undefined;
+    // 只导出选中的对象时一个也认不出来的话不能发出去：`only` 是空的会被当成导出整页
+    if (!pageIds || (only && only.length === 0)) throw new Error(t.exportImages.unavailable);
+    const started = await this.afterEdits(
+      documentId,
+      (docId) =>
+        start({
+          docId,
+          pageIds,
+          pageNumbers: request.pages.map((page) => page + 1),
+          ...this.hiddenParam(documentId),
+          ...(only ? { only } : {}),
+          format: request.format,
+          dpi: request.dpi,
+          quality: request.quality,
+          backdrop: request.backdrop,
+        }),
+      t.exportImages.unavailable,
+    );
+    if (started) this.track(started.jobId, 'exportImages', started.files);
+    return started;
+  }
+
+  /**
    * 打一张打印校准页：主进程请引擎按纸张做一页、起任务进程，返回任务编号（打印到文件的打印机用户取消了存到哪里
    * 时得到 null）。打的不是打开的文档，不用排在修改后面。进度和别的打印一样记在 `runningJob` 里；做完状态栏说
    * “校准页已送到打印机”（打到文件的说“已保存”）。任务怎么结束的经返回的 `finished` 告诉打印对话框。
@@ -1451,6 +1505,21 @@ export class EngineSession implements EditorHost {
     const job = this.store.getState().runningJob;
     if (job?.jobId !== progress.jobId) return;
     this.store.getState().setRunningJob({ ...job, done: progress.done, total: progress.total });
+  }
+
+  /** 导出做完的提示旁边的“打开文件夹”；主进程没有这条路时没有。 */
+  private revealAction(jobId: number): StatusAction | undefined {
+    const reveal = this.revealExport;
+    if (!reveal) return undefined;
+    return {
+      label: t.exportImages.reveal,
+      run: () => {
+        reveal(jobId).catch((error: unknown) => {
+          const reason = describeError(error);
+          this.notify('error', format(t.exportImages.revealFailed, { reason }));
+        });
+      },
+    };
   }
 
   /** 任务结束了：记下怎么结束的，进度拿掉。是在打的校准页时取出来，由调用的人接着告诉对话框。 */
@@ -2850,14 +2919,15 @@ export class EngineSession implements EditorHost {
           calibration.settle({ kind: 'done' });
           break;
         }
-        // 页数：有新文档的（批量生成、拆分）以打开的文档为准，打印是送进打印队列的页数
+        // 页数：有新文档的（批量生成、拆分）以打开的文档为准，打印是送进打印队列的页数，导出是写出的张数
         const message = format(jobWords(done.kind).done, {
           n: done.document?.pageCount ?? done.pages,
         });
         const info = done.document;
         if (!info) {
-          // 打印没有新文档：状态栏说一声就够了
-          this.store.getState().setStatusMessage(message);
+          // 打印、导出没有新文档：状态栏说一声就够了，导出的旁边带“打开文件夹”
+          const action = done.kind === 'exportImages' ? this.revealAction(done.jobId) : undefined;
+          this.store.getState().setStatusMessage(message, undefined, action);
           break;
         }
         this.adopt(info).then(

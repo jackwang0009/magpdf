@@ -32,6 +32,8 @@ fn main() {
             "print_start",
             "print_calibrate",
             "printer_remember_offset",
+            "export_images",
+            "export_reveal",
             "cancel_job",
             "acknowledge_close_request",
             "confirm_exit",

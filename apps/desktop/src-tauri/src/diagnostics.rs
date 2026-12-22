@@ -21,6 +21,7 @@ use magpdf_ipc::messages::{
 use tauri::{State, WebviewWindow};
 
 use crate::app::{DataDirs, Shell, UI_LOCALE, engine_bin};
+use crate::reveal;
 
 /// 软件名。
 const PRODUCT_NAME: &str = "MagPDF";
@@ -549,23 +550,8 @@ pub(crate) fn reveal_diagnostics(shell: State<'_, Shell>) -> Result<(), RpcError
         .ok()
         .and_then(|last| last.clone())
         .ok_or_else(|| ErrorCode::InvalidArgument.error_with("还没有导出过诊断包"))?;
-    reveal_in_explorer(&path)
+    reveal::in_explorer(&path)
         .map_err(|error| ErrorCode::Internal.error_with(format!("打不开资源管理器：{error}")))
-}
-
-#[cfg(windows)]
-fn reveal_in_explorer(path: &Path) -> std::io::Result<()> {
-    use std::os::windows::process::CommandExt;
-    // `/select,"路径"`：资源管理器自己解析这一整条参数，所以用 raw_arg，不让 Rust 再转义一遍
-    std::process::Command::new("explorer.exe")
-        .raw_arg(format!("/select,\"{}\"", path.display()))
-        .spawn()
-        .map(|_| ())
-}
-
-#[cfg(not(windows))]
-fn reveal_in_explorer(_path: &Path) -> std::io::Result<()> {
-    Err(std::io::Error::other("只有 Windows 上才有资源管理器"))
 }
 
 // ---------------------------------------------------------------------------------------------

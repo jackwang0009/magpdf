@@ -13,6 +13,7 @@ import { format, t } from '../i18n';
 import { deleteNow } from '../store/deleteRequest';
 import { editorStore } from '../store/editorStore';
 import type { EditorStore } from '../store/editorStore';
+import { exportableSelection } from '../store/exportSelection';
 import { hiddenPerPage } from '../store/hiddenObjects';
 import type { CommandId } from '../tools/shortcuts';
 import { defaultShortcutMap, isTextInputTarget } from '../tools/shortcuts';
@@ -38,6 +39,9 @@ import { formatSize } from './formatSize';
 import { mockAboutHost } from './mockDiagnostics';
 import { EditorHostContext } from './editorHost';
 import type { BarcodeIssueReport, EditorHost, HostNotice, RecoverableDocument } from './editorHost';
+import { ExportImagesDialog } from './ExportImagesDialog';
+import { loadExportPrefs, saveExportPrefs } from './exportPrefs';
+import type { ExportPrefs } from './exportPrefs';
 import { FileDropOverlay } from './FileDropOverlay';
 import { MenuBar } from './MenuBar';
 import {
@@ -57,6 +61,7 @@ import { StatusBar } from './StatusBar';
 import { BatchDialog } from './BatchDialog';
 import { OverlayDialog } from './OverlayDialog';
 import { PrintDialog } from './PrintDialog';
+import { ContextMenu, ContextMenuItem } from './panels/ContextMenu';
 import { SeamDeleteDialog } from './SeamDeleteDialog';
 import { SplitDialog } from './SplitDialog';
 import type { PageSize } from './splitGrid';
@@ -198,6 +203,11 @@ export function EditorShell({
     readonly sizes: readonly PageSize[];
   } | null>(null);
   const lastPrinter = useRef<string | null>(null);
+  // 导出为图片对话框对着什么（记在 store 里：右键菜单、图层面板也能开）。上次用的格式、分辨率、质量记在
+  // `exportPrefs` 和本地存储里。
+  const exportTarget = useStoreValue(store, (s) => s.exportTarget);
+  const canvasMenu = useStoreValue(store, (s) => s.canvasMenu);
+  const exportPrefs = useRef<ExportPrefs | null>(null);
   const [templateDialog, setTemplateDialog] = useState<
     | { readonly mode: 'new' }
     | { readonly mode: 'store'; readonly id: string; readonly name: string }
@@ -380,6 +390,12 @@ export function EditorShell({
   const showRulers = useStoreValue(store, (s) => s.showRulers);
   const showFrameStats = useStoreValue(store, (s) => s.showFrameStats);
   const componentMode = useStoreValue(store, (s) => s.componentPanelMode);
+
+  // 换了当前文档就收起画布上的右键菜单
+  const activeId = doc?.snapshot.id;
+  useEffect(() => {
+    store.getState().setCanvasMenu(null);
+  }, [store, activeId]);
 
   // 首次挂载时同步工作区状态并打开示例文档。
   const initialized = useRef(false);
@@ -567,6 +583,36 @@ export function EditorShell({
                 sizes: pages.map((page) => ({ width: page.width, height: page.height })),
               },
           );
+          return true;
+        }
+        case 'file.exportImages': {
+          const state = store.getState();
+          const id = state.activeDocumentId;
+          const document = id ? state.documents[id] : undefined;
+          if (!id || !document || !host?.exportImages || !host.documentEditor(id)) return true;
+          canvasRegistry.get(id)?.commitTextEdit();
+          const pages = document.snapshot.pages.length;
+          const selected = (document.pageSelection ?? [])
+            .filter((page) => page < pages)
+            .sort((a, b) => a - b);
+          const currentPage = Math.min(document.currentPage, Math.max(0, pages - 1));
+          store
+            .getState()
+            .setExportTarget({ documentId: id, kind: 'pages', currentPage, selected });
+          return true;
+        }
+        case 'object.exportImages': {
+          const id = store.getState().activeDocumentId;
+          if (!id || !host?.exportImages || !host.documentEditor(id)) return true;
+          canvasRegistry.get(id)?.commitTextEdit();
+          // 交掉写的字之后再读：对象可能变了
+          const state = store.getState();
+          const document = state.documents[id];
+          const found = exportableSelection(document, document?.selection ?? []);
+          if (found) {
+            const { page, ids } = found;
+            state.setExportTarget({ documentId: id, kind: 'objects', page, ids });
+          }
           return true;
         }
         case 'page.split': {
@@ -996,6 +1042,13 @@ export function EditorShell({
     [persist],
   );
 
+  // 导出对话框对着的文档。开着的时候换了当前文档（拖进来一个文件）对话框照旧对着原来那一份
+  const exportDocument = !exportTarget
+    ? undefined
+    : doc?.snapshot.id === exportTarget.documentId
+      ? doc
+      : store.getState().documents[exportTarget.documentId];
+
   return (
     <EditorHostContext.Provider value={host ?? null}>
       <ShellContext.Provider value={commands}>
@@ -1099,6 +1152,42 @@ export function EditorShell({
               }}
               onClose={() => setPrintTarget(null)}
             />
+          ) : null}
+          {host?.exportImages && exportTarget && exportDocument ? (
+            <ExportImagesDialog
+              doc={exportDocument}
+              scope={exportTarget}
+              initial={exportPrefs.current ?? loadExportPrefs(persist)}
+              exportImages={(request) => host.exportImages!(exportTarget.documentId, request)}
+              onExported={(prefs) => {
+                exportPrefs.current = prefs;
+                saveExportPrefs(persist, prefs);
+              }}
+              onClose={() => store.getState().setExportTarget(null)}
+            />
+          ) : null}
+          {canvasMenu && doc?.snapshot.id === canvasMenu.documentId ? (
+            <ContextMenu
+              x={canvasMenu.x}
+              y={canvasMenu.y}
+              label={t.menu.object}
+              opener={null}
+              className="mg-canvas-menu"
+              onClose={() => store.getState().setCanvasMenu(null)}
+            >
+              <ContextMenuItem
+                label={t.menuItems.exportImages}
+                disabled={
+                  !host?.exportImages ||
+                  !host.documentEditor(canvasMenu.documentId) ||
+                  !exportableSelection(doc, doc.selection)
+                }
+                onSelect={() => {
+                  store.getState().setCanvasMenu(null);
+                  commands.run('object.exportImages');
+                }}
+              />
+            </ContextMenu>
           ) : null}
           {barcodeReport ? (
             <BarcodeCheckDialog

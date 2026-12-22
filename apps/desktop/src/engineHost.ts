@@ -9,6 +9,7 @@ import type {
   DocInfo,
   DocSaveResult,
   EditResult,
+  ExportImagesStarted,
   OverlayBase,
   OverlayBasePage,
   PageExtractResult,
@@ -103,6 +104,10 @@ export function createEngineHost(): EngineSession | null {
     // 打印校准页也是任务进程里的任务；量过之后只记打印偏移（记着的纸张不动）
     calibratePrint: (params) => invoke<number | null>('print_calibrate', { params }),
     rememberPrinterOffset: (params) => invoke('printer_remember_offset', { params }),
+    // 导出为图片也是任务进程里的任务；存到哪里由主进程弹对话框问，返回 null 是用户取消了。“打开文件夹”同样只给
+    // 任务编号，路径一直在主进程里
+    exportImages: (params) => invoke<ExportImagesStarted | null>('export_images', { params }),
+    revealExport: (jobId) => invoke('export_reveal', { jobId }),
     cancelJob: (jobId) => invoke('cancel_job', { jobId }),
     // 关于和诊断包：都在主进程里做（不经引擎）。保存的位置是主进程弹的对话框里选的，要附的文档按引擎编号找，
     // 界面不传路径

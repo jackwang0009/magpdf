@@ -12,9 +12,11 @@ mod batch_job;
 mod console;
 mod diagnostics;
 mod dropped_files;
+mod export;
 mod host;
 mod leftover;
 mod printing;
+mod reveal;
 mod settings;
 mod shared_tiles;
 mod stamp_library;
@@ -40,7 +42,8 @@ const USAGE: &str = "\
   MAGPDF_WEBVIEW_DEBUG_PORT   打开 WebView2 的远程调试端口，界面端到端测试用
   MAGPDF_PRINT_OUTPUT   打印到文件的打印机（Microsoft Print to PDF）不弹“另存为”，直接把输出写到这个文件，
                         界面端到端测试用
-  MAGPDF_OVERLAY_BASE   新建套打模板时不弹“选择底图”，直接用这个文件，界面端到端测试用
+  MAGPDF_EXPORT_OUTPUT  导出为图片不弹对话框：一张图直接写到这个文件，几张图写进这个文件夹，界面端到端测试用
+  MAGPDF_OVERLAY_BASE  新建套打模板时不弹“选择底图”，直接用这个文件，界面端到端测试用
   PDFIUM_PREBUILT_DIR、MAGPDF_BENCH_PDF   只有 --bench 用";
 
 /// 命令行的意思。

@@ -373,9 +373,24 @@ fn remember_offset(settings: &SettingsFile, params: &PrinterOffsetParams) -> Res
     Ok(())
 }
 
-/// 起打印任务：请引擎把要打的内容写到应用数据目录下的临时目录里（`request` 按快照的路径给出引擎方法和参数），放着不
-/// 占草稿的编号；再起任务进程按 `settings` 打它，做完发 `job.done`。`hidden` 从引擎的返回值里取出每一页要跳过的
-/// 对象。返回任务编号。
+/// 请引擎把任务进程要读的内容写成快照，放在应用数据目录下的临时目录里，不占草稿的编号（打印、导出图片用）。
+/// `request` 按快照的路径给出引擎方法和参数；返回临时目录（丢掉时连快照一起删）和引擎的返回值。
+pub(crate) async fn snapshot(
+    shell: &Shell,
+    request: impl FnOnce(&str) -> Result<(&'static str, Value), RpcError>,
+) -> Result<(Scratch, Value), RpcError> {
+    let scratch = shell
+        .print_spool
+        .reserve()
+        .map_err(|_| ErrorCode::WriteFailed.error_with("建不了放页面快照的临时目录"))?;
+    let (method, params) = request(&scratch.source().to_string_lossy())?;
+    // 引擎报错（页面不在了之类）原样给界面；临时目录随 `scratch` 一起删
+    let value = shell.supervisor.request(method, params).await?;
+    Ok((scratch, value))
+}
+
+/// 起打印任务：请引擎把要打的内容写成快照（[`snapshot`]，`request` 同它的），再起任务进程按 `settings` 打它，做完发
+/// `job.done`。`hidden` 从引擎的返回值里取出每一页要跳过的对象。返回任务编号。
 async fn launch_print(
     app: &AppHandle,
     engine: &Path,
@@ -385,17 +400,10 @@ async fn launch_print(
     hidden: impl FnOnce(Value) -> Result<Vec<Vec<u32>>, RpcError>,
 ) -> Result<u32, RpcError> {
     let shell = app.state::<Shell>();
-    let scratch = shell
-        .print_spool
-        .reserve()
-        .map_err(|_| ErrorCode::WriteFailed.error_with("建不了放打印快照的临时目录"))?;
+    let (scratch, value) = snapshot(&shell, request).await?;
     let source = scratch.source();
-    let path = source.to_string_lossy().into_owned();
-    let (method, params) = request(&path)?;
-    // 引擎报错（页面不在了之类）原样给界面；临时目录随 `scratch` 一起删
-    let value = shell.supervisor.request(method, params).await?;
     let spec = JobSpec::Print {
-        source: path,
+        source: source.to_string_lossy().into_owned(),
         settings,
         output: output
             .as_ref()
@@ -492,12 +500,12 @@ fn output_extension(printer: &PrinterInfo) -> &'static str {
     }
 }
 
-/// [`OUTPUT_ENV`] 的值：空的当没设。
-fn output_override(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+/// [`OUTPUT_ENV`]（和导出图片的那个）的值：空的当没设。
+pub(crate) fn output_override(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
     value.filter(|value| !value.is_empty()).map(PathBuf::from)
 }
 
-/// 放要打的页的快照的地方：应用数据目录下的 `print\<编号>\source.pdf`，一个任务一个目录。
+/// 放要打、要导出的页的快照的地方：应用数据目录下的 `print\<编号>\source.pdf`，一个任务一个目录。
 #[derive(Debug, Clone)]
 pub(crate) struct PrintSpool {
     root: PathBuf,
@@ -558,7 +566,7 @@ impl PrintSpool {
     }
 }
 
-/// 一个打印任务的临时目录。
+/// 一个打印或导出任务的临时目录。
 #[derive(Debug)]
 pub(crate) struct Scratch {
     dir: Option<PathBuf>,

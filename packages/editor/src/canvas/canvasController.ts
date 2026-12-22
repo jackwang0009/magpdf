@@ -1399,6 +1399,8 @@ export class CanvasController {
   private readonly onWheel = (event: WheelEvent): void => {
     if (!this.document) return;
     event.preventDefault();
+    // 画布自己挪视图，没有浏览器的滚动事件，右键菜单收不到：滚轮一动在这里收起来
+    this.store.getState().setCanvasMenu(null);
     const screen = this.screenPoint(event);
     const delta = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? event.deltaY * 16 : event.deltaY;
     if (event.ctrlKey || event.metaKey || event.altKey) {
@@ -1414,8 +1416,22 @@ export class CanvasController {
     this.invalidate();
   };
 
+  /**
+   * 画布上的右键菜单（《交互设计》7）：选择工具点在对象上时开。点在没选中的对象上先改选它，点在选中的对象上选区
+   * 不变；点在空白处、别的工具、正在放组件或编号填写顺序时什么也不弹。菜单由外壳画，这里只记开在哪里。
+   */
   private readonly onContextMenu = (event: MouseEvent): void => {
     event.preventDefault();
+    const doc = this.document;
+    if (!doc || this.tools.effective !== 'select' || this.ordering || this.textEdit) return;
+    const state = this.store.getState();
+    if (state.placing) return;
+    const screen = this.screenPoint(event);
+    if (screen.x < 0 || screen.y < 0) return;
+    const id = this.hitAt(screen);
+    if (!id) return;
+    if (!doc.selection.includes(id)) state.setSelection(this.documentId, [id]);
+    state.setCanvasMenu({ documentId: this.documentId, x: event.clientX, y: event.clientY });
   };
 
   private readonly onDoubleClick = (event: MouseEvent): void => {

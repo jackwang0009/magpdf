@@ -4,6 +4,8 @@ import type {
   BatchCheckResult,
   DiagnosticsExportResult,
   DiagnosticsPreview,
+  ExportFormat,
+  ExportImagesStarted,
   JobKind,
   OverlayBase,
   OverlayBaseCut,
@@ -182,8 +184,35 @@ export interface EditorHost {
   readonly split?: SplitHost;
   /** 打印（方案 9.4）。宿主没有这一项时文件菜单里的“打印…”不能用。 */
   readonly print?: PrintHost;
-  /** 取消正在进行的任务（批量生成、拆分、打印，store 的 `runningJob`）。随后任务按取消结束。 */
+  /**
+   * 导出为图片（方案 9.1、《交互设计》6.12）：排在这份文档已经提交的修改后面，让主进程问存到哪里、起任务进程
+   * （导出的是改完的样子）。用户在选位置那一步取消了得到 null；开始不了时拒绝，原因可以直接显示。进度在 store 的
+   * `runningJob`，取消用 {@link EditorHost.cancelJob}，做完、失败由宿主在状态栏说。宿主没有这一项时菜单里的
+   * “导出为图片…”不能用。
+   */
+  exportImages?(
+    documentId: string,
+    request: ExportImagesRequest,
+  ): Promise<ExportImagesStarted | null>;
+  /** 在资源管理器里选中某次导出（任务编号）的第一张图。打不开时拒绝，原因可以直接显示。 */
+  revealExport?(jobId: number): Promise<void>;
+  /** 取消正在进行的任务（批量生成、拆分、打印、导出，store 的 `runningJob`）。随后任务按取消结束。 */
   cancelJob?(jobId: number): void;
+}
+
+/** “导出为图片”对话框定下来的这一次要导出什么（{@link EditorHost.exportImages}）。 */
+export interface ExportImagesRequest {
+  /** 页序号（从 0 数），按文档先后、不重复；有 `only` 时只有一页 */
+  readonly pages: readonly number[];
+  /** 只导出这几个对象（界面里的对象编号，都在那一页上）；省略时导出整页 */
+  readonly only?: readonly string[];
+  readonly format: ExportFormat;
+  /** 36–1200 */
+  readonly dpi: number;
+  /** 1–100，PNG 不管它 */
+  readonly quality: number;
+  /** 画不画套打底图 */
+  readonly backdrop: boolean;
 }
 
 /**
@@ -224,7 +253,7 @@ export interface BatchParams {
   readonly step: number;
 }
 
-/** 正在进行的任务：批量生成、拆分或者打印（状态栏上显示进度）。 */
+/** 正在进行的任务：批量生成、拆分、打印或者导出为图片（状态栏上显示进度）。 */
 export interface RunningJob {
   readonly jobId: number;
   readonly kind: JobKind;

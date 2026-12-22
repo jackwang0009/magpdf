@@ -11,6 +11,7 @@ import type {
 } from '../document/documentEditor';
 import { createMockDocument } from '../document/mockDocument';
 import { transformRect } from '../document/pageSpace';
+import type { PageObject } from '../document/types';
 import type { Rect } from '../geometry';
 import { t } from '../i18n';
 import { createEditorStore } from '../store/editorStore';
@@ -1261,6 +1262,152 @@ describe('拖动预览（方案 3.2）', () => {
       expect(controller.dragPreview).toBeNull();
       pointer('pointerup', { x: from.x + 40, y: from.y + 30 });
       expect(edits).toHaveLength(1);
+    } finally {
+      controller.dispose();
+    }
+  });
+});
+
+describe('画布上的右键菜单', () => {
+  const object = (id: string, x: number): PageObject => ({
+    id,
+    type: 'path',
+    name: id,
+    bbox: { x, y: 100, width: 100, height: 100 },
+  });
+
+  function mount() {
+    vi.stubGlobal('requestAnimationFrame', () => 1);
+    vi.stubGlobal('cancelAnimationFrame', () => undefined);
+    vi.spyOn(GlTileRenderer, 'create').mockReturnValue(stubRenderer());
+    const store = createEditorStore();
+    store.getState().openDocument({
+      id: 'doc',
+      name: '测试.pdf',
+      dirty: false,
+      version: 0,
+      pages: [
+        {
+          index: 0,
+          width: 600,
+          height: 800,
+          objects: [object('a', 50), object('b', 200)],
+        },
+      ],
+    });
+    const container = document.createElement('div');
+    container.getBoundingClientRect = () => new DOMRect(0, 0, 800, 600);
+    document.body.append(container);
+    const controller = new CanvasController({ store, documentId: 'doc', container });
+    const overlay = container.querySelector('.mg-canvas-overlay')!;
+    /** 页面坐标里的一点在窗口里的位置（标尺占了左、上各一条） */
+    const client = (x: number, y: number) => {
+      const view = controller.view;
+      const pageRect = controller.pageLayout.pageRect(0);
+      const scale = cssPxPerPt(view.zoom);
+      return {
+        clientX: (pageRect.x + x - view.x) * scale + 20,
+        clientY: (pageRect.y + y - view.y) * scale + 20,
+      };
+    };
+    /** 在窗口里的这一点右键；返回事件，菜单开在哪里看 store */
+    const rightClickAt = (at: { clientX: number; clientY: number }) => {
+      const event = new MouseEvent('contextmenu', { ...at, bubbles: true, cancelable: true });
+      overlay.dispatchEvent(event);
+      return event;
+    };
+    const rightClick = (x: number, y: number) => rightClickAt(client(x, y));
+    const menu = () => store.getState().canvasMenu;
+    const selection = () => store.getState().documents.doc!.selection;
+    return { store, controller, client, overlay, rightClick, rightClickAt, menu, selection };
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('点在没选中的对象上：改选它，菜单开在点的地方；浏览器自己的菜单拦下', () => {
+    const { controller, client, rightClick, menu, selection } = mount();
+    try {
+      const at = client(250, 150);
+      expect(rightClick(250, 150).defaultPrevented).toBe(true);
+      expect(selection()).toEqual(['b']);
+      expect(menu()).toEqual({ documentId: 'doc', x: at.clientX, y: at.clientY });
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it('菜单开着时滚轮一动就收起来', () => {
+    const { controller, client, overlay, rightClick, menu } = mount();
+    try {
+      rightClick(250, 150);
+      expect(menu()).not.toBeNull();
+      overlay.dispatchEvent(
+        new WheelEvent('wheel', { ...client(250, 150), deltaY: 100, cancelable: true }),
+      );
+      expect(menu()).toBeNull();
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it('点在选中的几个对象中的一个上：选区不变', () => {
+    const { store, controller, rightClick, menu, selection } = mount();
+    try {
+      store.getState().setSelection('doc', ['a', 'b']);
+      rightClick(100, 150);
+      expect(selection()).toEqual(['a', 'b']);
+      expect(menu()).not.toBeNull();
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it('点在空白处、页面外、标尺上：什么也不弹，选区不变', () => {
+    const { store, controller, rightClick, rightClickAt, menu, selection } = mount();
+    try {
+      store.getState().setSelection('doc', ['a']);
+      // 浏览器自己的菜单照样拦下
+      expect(rightClick(500, 700).defaultPrevented).toBe(true);
+      rightClick(-40, 150);
+      rightClickAt({ clientX: 5, clientY: 200 });
+      expect(menu()).toBeNull();
+      expect(selection()).toEqual(['a']);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it('藏起来的对象点不着：在它原来的地方右键什么也不弹', () => {
+    const { store, controller, rightClick, menu } = mount();
+    try {
+      store.getState().setHidden('doc', ['b'], true);
+      rightClick(250, 150);
+      expect(menu()).toBeNull();
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it('别的工具、正在放组件、正在编号填写顺序时不弹', () => {
+    const { store, controller, rightClick, menu, selection } = mount();
+    try {
+      store.getState().setTool('hand');
+      rightClick(250, 150);
+      store.getState().setTool('text');
+      rightClick(250, 150);
+      store.getState().setTool('select');
+      store.getState().setPlacing('code128');
+      rightClick(250, 150);
+      store.getState().setPlacing(null);
+      store.getState().setTabOrderMode('doc', true);
+      rightClick(250, 150);
+      expect(menu()).toBeNull();
+      expect(selection()).toEqual([]);
+      store.getState().setTabOrderMode('doc', false);
+      rightClick(250, 150);
+      expect(menu()).not.toBeNull();
     } finally {
       controller.dispose();
     }

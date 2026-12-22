@@ -122,6 +122,7 @@ export const OBJ_LIST_MAX = 2000 as const;
 export const SEAM_SEAL_MAX_PAGES = 200 as const;
 export const FIELD_NAME_MAX_CHARS = 40 as const;
 export const TAB_ORDER_MAX = 500 as const;
+export const EXPORT_MAX_PIXELS = 70000000 as const;
 export const CALIBRATION_CROSS_MM = 20 as const;
 export const CALIBRATION_MIN_PAPER_MM = 60 as const;
 export const FORM_EXPLODE_MAX_OBJECTS = 5000 as const;

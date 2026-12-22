@@ -1,20 +1,21 @@
-//! 任务进程（方案 3.3、《接口协议》6.12）：按序号批量生成、按网格拆分、打印这类长任务交给引擎程序带 `--job` 起的
-//! 另一个进程，不占编辑进程的 PDFium 线程，编辑照常。
+//! 任务进程（方案 3.3、《接口协议》6.12）：按序号批量生成、按网格拆分、打印、导出为图片这类长任务交给引擎程序带
+//! `--job` 起的另一个进程，不占编辑进程的 PDFium 线程，编辑照常。
 //!
 //! 一次任务：
-//! 1. 批量生成、拆分：在草稿目录里占一个位置（结果是一份新的草稿文档，和新建的一样，没存过）；打印没有结果
-//!    文件，在应用数据目录里占一个临时目录放快照（[`crate::printing`]）；
+//! 1. 批量生成、拆分：在草稿目录里占一个位置（结果是一份新的草稿文档，和新建的一样，没存过）；打印、导出图片的
+//!    结果不是文档，在应用数据目录里占一个临时目录放快照（[`crate::printing`]、[`crate::export`]）；
 //! 2. 请引擎把文档现在的样子（连同没保存的修改）写到同一个目录的 `source.pdf`：批量生成用 `batch.prepare`
-//!    （再逐张检查一遍，通过了才写），拆分、打印用 `page.extract`（只写要拆、要打的那几页）；
+//!    （再逐张检查一遍，通过了才写），拆分、打印、导出用 `page.extract`（只写要拆、要打、要导出的那几页）；
 //! 3. 起任务进程，从标准输入交给它一行任务；它按行报进度（[`JobLine`]），这里转成 `job.progress` 事件；
-//! 4. 做完了：批量生成、拆分打开结果，发 `job.done`（带 `document`）；打印只发 `job.done`（`document` 是
-//!    null，`pages` 是送出去的页数）。失败或取消发 `job.failed`。快照随后删掉。
+//! 4. 做完了：批量生成、拆分打开结果，发 `job.done`（带 `document`）；打印、导出只发 `job.done`（`document` 是
+//!    null，`pages` 是送出去的页数、写出的张数）。失败或取消发 `job.failed`。快照随后删掉。
 //!
-//! 取消时直接结束任务进程（[`Jobs::cancel`]），没写完的结果在临时文件里，一并删掉；打印到文件的打印机，系统的
-//! 后台处理程序在任务被结束之后才把输出文件建成（或清空）一个空文件，任务没做成时也要删掉它
+//! 取消时直接结束任务进程（[`Jobs::cancel`]），没写完的结果在临时文件里，一并删掉（导出写完整的图留着）；打印到
+//! 文件的打印机，系统的后台处理程序在任务被结束之后才把输出文件建成（或清空）一个空文件，任务没做成时也要删掉它
 //! （[`magpdf_print::output::remove_empty_output`]）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -43,6 +44,14 @@ pub(crate) enum JobResult {
         /// [`magpdf_print::output::remove_empty_output`] 删掉。
         output: Option<PathBuf>,
     },
+    /// 导出为图片：做完只报写了几张，记下第一张给“打开所在文件夹”用；没做成时清掉写了一半的东西（写完整的图
+    /// 留着，见 [`remove_partial_images`]）。
+    Images {
+        /// 同 [`JobResult::Pages`] 的 `scratch`。
+        scratch: PathBuf,
+        /// 要写的图片。
+        files: Vec<PathBuf>,
+    },
 }
 
 /// 正在跑的任务进程。
@@ -50,15 +59,27 @@ pub(crate) enum JobResult {
 pub(crate) struct Jobs {
     next: AtomicU32,
     running: Mutex<HashMap<u32, Running>>,
+    /// 做完的导出任务写出的第一张图（`export_reveal` 用）。
+    exported: Mutex<HashMap<u32, PathBuf>>,
 }
 
 #[derive(Clone)]
 struct Running {
     child: Arc<Mutex<Child>>,
     cancelled: Arc<AtomicBool>,
+    /// 导出任务要写的图片；别的任务没有。
+    images: Option<Arc<Vec<PathBuf>>>,
 }
 
 impl Jobs {
+    /// 这个导出任务做完写出的第一张图；没做完、没做成、没有这个任务时返回 `None`。
+    pub(crate) fn exported_image(&self, job_id: u32) -> Option<PathBuf> {
+        self.exported
+            .lock()
+            .ok()
+            .and_then(|exported| exported.get(&job_id).cloned())
+    }
+
     /// 取消：结束任务进程。已经做完或者没有这个任务时什么也不做。
     pub(crate) fn cancel(&self, job_id: u32) {
         let running = self
@@ -74,15 +95,63 @@ impl Jobs {
         }
     }
 
-    /// 退出程序时：还在跑的都结束掉。
+    /// 退出程序时：还在跑的都结束掉。导出写了一半的东西当场清掉（退出时来不及等 [`follow`] 收尾）。
     pub(crate) fn cancel_all(&self) {
-        let ids: Vec<u32> = self
+        let running: Vec<(u32, Running)> = self
             .running
             .lock()
-            .map(|running| running.keys().copied().collect())
+            .map(|running| {
+                running
+                    .iter()
+                    .map(|(&id, running)| (id, running.clone()))
+                    .collect()
+            })
             .unwrap_or_default();
-        for id in ids {
+        for (id, running) in running {
             self.cancel(id);
+            if let Some(images) = &running.images
+                && let Ok(mut child) = running.child.lock()
+            {
+                let _ = child.wait();
+                remove_partial_images(images, child.id());
+            }
+        }
+    }
+}
+
+/// 导出没做完（取消、出错、任务进程崩了）：删掉任务进程写了一半的临时文件（`<目标文件名>.<进程号>….part`），出
+/// 多张时还有它占名字用的空文件。写完整的图留着。单张时原有的同名文件是用户同意覆盖的，不动。
+fn remove_partial_images(files: &[PathBuf], pid: u32) {
+    let Some(folder) = files.first().and_then(|file| file.parent()) else {
+        return;
+    };
+    let targets: HashSet<&OsStr> = files.iter().filter_map(|file| file.file_name()).collect();
+    let pid = pid.to_string();
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let ours = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".part"))
+            .and_then(|name| name.rsplit_once('.'))
+            .is_some_and(|(target, writer)| {
+                targets.contains(OsStr::new(target))
+                    && (writer == pid
+                        || writer
+                            .strip_prefix(&pid)
+                            .is_some_and(|number| number.starts_with('-')))
+            });
+        if ours {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    if files.len() > 1 {
+        for file in files {
+            if file
+                .metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.len() == 0)
+            {
+                let _ = std::fs::remove_file(file);
+            }
         }
     }
 }
@@ -239,6 +308,10 @@ pub(crate) fn launch(
     let running = Running {
         child: Arc::new(Mutex::new(child)),
         cancelled: Arc::new(AtomicBool::new(false)),
+        images: match &result {
+            JobResult::Images { files, .. } => Some(Arc::new(files.clone())),
+            JobResult::Draft(_) | JobResult::Pages { .. } => None,
+        },
     };
     if let Ok(mut jobs) = shell.jobs.running.lock() {
         jobs.insert(job_id, running.clone());
@@ -255,14 +328,14 @@ pub(crate) fn launch(
     Ok(job_id)
 }
 
-/// 快照用完了：删掉，打印的话连放快照的临时目录一起删（里面只有它）。
+/// 快照用完了：删掉，打印、导出的话连放快照的临时目录一起删（里面只有它）。
 fn discard_source(source: &Path, result: &JobResult) {
     let _ = std::fs::remove_file(source);
     match result {
         JobResult::Draft(draft) => {
             let _ = std::fs::remove_file(draft.path.with_extension("pdf.partial"));
         }
-        JobResult::Pages { scratch, .. } => {
+        JobResult::Pages { scratch, .. } | JobResult::Images { scratch, .. } => {
             let _ = std::fs::remove_dir(scratch);
         }
     }
@@ -274,6 +347,7 @@ fn kind_name(kind: JobKind) -> &'static str {
         JobKind::BatchSerial => "批量生成",
         JobKind::SplitGrid => "拆分",
         JobKind::Print => "打印",
+        JobKind::ExportImages => "导出图片",
     }
 }
 
@@ -283,7 +357,7 @@ fn emit(app: &AppHandle, name: &str, params: serde_json::Value) {
     }
 }
 
-/// 读任务进程的输出直到它结束，转成事件；做完了打开结果（打印没有结果，只报页数）。
+/// 读任务进程的输出直到它结束，转成事件；做完了打开结果（打印、导出没有新文档，只报页数、张数）。
 async fn follow(
     app: AppHandle,
     job_id: u32,
@@ -334,7 +408,24 @@ async fn follow(
     // 打印到文件的输出文件：任务没做成时要清掉空文件，先记下路径（`result` 在做成的那一支里会被拿走）
     let print_output = match &result {
         JobResult::Pages { output, .. } => output.clone(),
-        JobResult::Draft(_) => None,
+        JobResult::Draft(_) | JobResult::Images { .. } => None,
+    };
+    // 导出写了一半的东西：任务没做成时也要清掉
+    let partial = running
+        .images
+        .clone()
+        .zip(running.child.lock().ok().map(|child| child.id()));
+    let finished = |pages: u32| {
+        emit(
+            &app,
+            event::JOB_DONE,
+            json!(JobDone {
+                job_id,
+                kind,
+                pages,
+                document: None,
+            }),
+        );
     };
     let failed = |message: String, cancelled: bool| {
         emit(
@@ -350,7 +441,7 @@ async fn follow(
     };
     if running.cancelled.load(Ordering::SeqCst) {
         failed("已取消".to_owned(), true);
-        clean_output(print_output).await;
+        clean_up(print_output, partial).await;
         return;
     }
     match (ended, result) {
@@ -372,34 +463,85 @@ async fn follow(
                 Err(error) => failed(format!("结果打不开：{}", error.message), false),
             }
         }
-        ((Some(JobLine::Done { pages }), true), JobResult::Pages { .. }) => emit(
-            &app,
-            event::JOB_DONE,
-            json!(JobDone {
-                job_id,
-                kind,
-                pages,
-                document: None,
-            }),
-        ),
+        ((Some(JobLine::Done { pages }), true), JobResult::Pages { .. }) => finished(pages),
+        ((Some(JobLine::Done { pages }), true), JobResult::Images { files, .. }) => {
+            // 先记下第一张：界面收到 job.done 就可能来要“打开所在文件夹”
+            if let Some(first) = files.into_iter().next()
+                && let Ok(mut exported) = shell.jobs.exported.lock()
+            {
+                exported.insert(job_id, first);
+            }
+            finished(pages);
+        }
         ((Some(JobLine::Failed { message }), _), _) => {
             failed(message, false);
-            clean_output(print_output).await;
+            clean_up(print_output, partial).await;
         }
         _ => {
             failed(format!("{}意外中止", kind_name(kind)), false);
-            clean_output(print_output).await;
+            clean_up(print_output, partial).await;
         }
     }
 }
 
-/// 打印没做成：盯着输出文件，系统的后台处理程序留下空文件就删掉（它在任务被结束之后才建，建好还拿着一小会儿，
-/// 要等一会儿，见 [`magpdf_print::output::remove_empty_output`]）。放在阻塞线程里做，不拖慢事件。
-async fn clean_output(output: Option<PathBuf>) {
-    if let Some(output) = output {
-        let _ = tauri::async_runtime::spawn_blocking(move || {
+/// 任务没做成时收拾残局，放在阻塞线程里做，不拖慢事件：
+/// - 打印：盯着输出文件，系统的后台处理程序留下空文件就删掉（它在任务被结束之后才建，建好还拿着一小会儿，要等
+///   一会儿，见 [`magpdf_print::output::remove_empty_output`]）；
+/// - 导出图片：删掉写了一半的临时文件（[`remove_partial_images`]）。
+async fn clean_up(output: Option<PathBuf>, images: Option<(Arc<Vec<PathBuf>>, u32)>) {
+    if output.is_none() && images.is_none() {
+        return;
+    }
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        if let Some(output) = output {
             magpdf_print::output::remove_empty_output(&output);
-        })
-        .await;
+        }
+        if let Some((files, pid)) = images {
+            remove_partial_images(&files, pid);
+        }
+    })
+    .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_half_written_files_of_that_job_are_removed() {
+        let dir = std::env::temp_dir().join(format!("magpdf-partial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let put = |name: &str, content: &str| std::fs::write(dir.join(name), content).unwrap();
+        // 做完的、占着名字还没写的、写了一半的（临时文件名带任务进程号）
+        put("a.b-1.png", "done");
+        put("a.b-2.png", "");
+        put("a.b-2.png.77.part", "half");
+        put("a.b-3.png.77-1.part", "half");
+        // 别的任务的、别的文件的，不动
+        put("a.b-2.png.771.part", "other job");
+        put("x.png.77.part", "other file");
+        put("x.png", "");
+        let files: Vec<PathBuf> = ["a.b-1.png", "a.b-2.png", "a.b-3.png"]
+            .iter()
+            .map(|name| dir.join(name))
+            .collect();
+        let left = || {
+            let mut names: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        remove_partial_images(&files, 77);
+        assert_eq!(
+            left(),
+            ["a.b-1.png", "a.b-2.png.771.part", "x.png", "x.png.77.part"]
+        );
+        // 单张：原来就有的空文件是用户同意覆盖的那一个，留着
+        remove_partial_images(&[dir.join("x.png")], 77);
+        assert_eq!(left(), ["a.b-1.png", "a.b-2.png.771.part", "x.png"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

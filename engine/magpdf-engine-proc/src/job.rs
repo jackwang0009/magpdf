@@ -4,7 +4,8 @@
 //!
 //! 进度和结果按行写到标准输出（[`JobLine`]），主进程转成 `job.progress`、`job.done`、`job.failed` 事件。取消时
 //! 主进程直接结束这个进程；结果先写在同目录的临时文件里，做完才换成 `output`，半截的不会留在那里。
-//! 打印没有结果文件：页面直接送进打印队列，没有 `EndDoc` 就结束的任务系统会丢掉（见 [`print`]）。
+//! 打印没有结果文件：页面直接送进打印队列，没有 `EndDoc` 就结束的任务系统会丢掉（见 [`print`]）。导出图片一页
+//! 一个文件，写法见 [`export`]。
 
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -14,6 +15,8 @@ use magpdf_engine::batch::{self, BatchError, SerialBatch};
 use magpdf_engine::split::{self, Grid, Margins, SplitError};
 use magpdf_ipc::messages::{JobLine, JobSpec, PrintSettings};
 use pdfium_sys::Library;
+
+use crate::export;
 
 /// 读一行任务，做完。返回进程的退出码：做成了是 0。
 pub fn run() -> Result<i32> {
@@ -59,6 +62,28 @@ pub fn run() -> Result<i32> {
             output,
             hidden,
         } => print(&source, &settings, output.as_deref(), &hidden),
+        JobSpec::ExportImages {
+            source,
+            files,
+            format,
+            dpi,
+            quality,
+            backdrop,
+            hidden,
+            only,
+        } => export::run(
+            &export::Export {
+                source: &source,
+                files: &files,
+                format,
+                dpi,
+                quality,
+                backdrop,
+                hidden: &hidden,
+                only: only.as_deref(),
+            },
+            |done, total| emit(&JobLine::Progress { done, total }),
+        ),
     };
     Ok(match outcome {
         Ok(pages) => {

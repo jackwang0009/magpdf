@@ -294,6 +294,104 @@ describe('菜单栏：打印', () => {
   });
 });
 
+describe('菜单栏：导出为图片', () => {
+  const object: PageObject = {
+    id: 'a',
+    type: 'path',
+    name: 'a',
+    bbox: { x: 0, y: 0, width: 10, height: 10 },
+  };
+  const exporting: EditorHost = { ...engineHost, exportImages: () => Promise.resolve(null) };
+
+  beforeEach(() => {
+    act(() =>
+      editorStore.getState().openDocument({
+        id: 'menu-doc',
+        name: '测试.pdf',
+        dirty: false,
+        version: 0,
+        pages: [
+          { index: 0, width: 600, height: 800, objects: [object] },
+          { index: 1, width: 600, height: 800, objects: [{ ...object, id: 'b' }] },
+        ],
+      }),
+    );
+  });
+
+  /** 打开一个菜单，返回里面叫“导出为图片…”的那一项。 */
+  function exportItemIn(title: string, host: EditorHost | null, run: string[] = []) {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    const commands = {
+      run: (command: string) => {
+        run.push(command);
+        return true;
+      },
+    } as unknown as ShellCommands;
+    act(() =>
+      root!.render(
+        <ShellContext.Provider value={commands}>
+          <EditorHostContext.Provider value={host}>
+            <MenuBar workspace="freight" showRulers showFrameStats={false} />
+          </EditorHostContext.Provider>
+        </ShellContext.Provider>,
+      ),
+    );
+    const menu = [...container.querySelectorAll<HTMLButtonElement>('.mg-menu')].find(
+      (button) => button.textContent === title,
+    )!;
+    act(() => menu.click());
+    return item(container, t.menuItems.exportImages);
+  }
+
+  it('文件菜单：在打印前面，能导出时点了交给外壳执行', () => {
+    const run: string[] = [];
+    const found = exportItemIn(t.menu.file, exporting, run);
+    expect(found.disabled).toBe(false);
+    const labels = [...container!.querySelectorAll('.mg-menu-label')].map((el) => el.textContent);
+    expect(labels.indexOf(t.menuItems.exportImages)).toBe(labels.indexOf(t.menuItems.print) - 1);
+    act(() => found.click());
+    expect(run).toEqual(['file.exportImages']);
+  });
+
+  it('文件菜单：宿主不能导出、模拟文档、没有宿主时灰着', () => {
+    for (const host of [engineHost, { ...exporting, documentEditor: () => undefined }, null]) {
+      const run: string[] = [];
+      const found = exportItemIn(t.menu.file, host, run);
+      expect(found.disabled).toBe(true);
+      act(() => found.click());
+      expect(run).toEqual([]);
+      act(() => root?.unmount());
+      container?.remove();
+    }
+  });
+
+  it('对象菜单：选中了同一页上的对象才能点', () => {
+    const run: string[] = [];
+    const found = exportItemIn(t.menu.object, exporting, run);
+    expect(found.disabled).toBe(true);
+    act(() => editorStore.getState().setSelection('menu-doc', ['a']));
+    expect(found.disabled).toBe(false);
+    // 跨页的、藏起来的导不成一张图
+    act(() => editorStore.getState().setSelection('menu-doc', ['a', 'b']));
+    expect(found.disabled).toBe(true);
+    act(() => editorStore.getState().setSelection('menu-doc', ['a']));
+    act(() => editorStore.getState().setHidden('menu-doc', ['a'], true));
+    act(() => editorStore.getState().setSelection('menu-doc', ['a']));
+    expect(found.disabled).toBe(true);
+    act(() => editorStore.getState().setHidden('menu-doc', ['a'], false));
+    expect(found.disabled).toBe(false);
+    act(() => found.click());
+    expect(run).toEqual(['object.exportImages']);
+  });
+
+  it('对象菜单：宿主不能导出时，选中了也灰着', () => {
+    act(() => editorStore.getState().setSelection('menu-doc', ['a']));
+    expect(exportItemIn(t.menu.object, engineHost).disabled).toBe(true);
+  });
+});
+
 describe('菜单栏：新建套打模板', () => {
   function openFileMenu(host: EditorHost | null, run: string[]): HTMLDivElement {
     container = document.createElement('div');

@@ -5,6 +5,7 @@ import { canvasRegistry } from '../../canvas/canvasController';
 import { format, t } from '../../i18n';
 import { activeDocument, editorStore, useEditorStore } from '../../store/editorStore';
 import { requestDelete } from '../../store/deleteRequest';
+import { exportableSelection } from '../../store/exportSelection';
 import { canExplodeForm, explodeForm } from '../../store/formExplode';
 import { objectLabel } from '../../document/objectLabel';
 import { overflowText } from '../../document/textBox';
@@ -215,6 +216,9 @@ export function LayersPanel() {
   const canDelete = menuObject && canDeleteObject(menuObject);
   const editor = documentId ? host?.documentEditor(documentId) : undefined;
   const canExplode = menuObject !== undefined && canExplodeForm(doc, menuObject.id, editor);
+  // 右键菜单里的“导出为图片…”：和删除一样只对着点的那一行。套打底图选不中，单独导出它只能从这里。
+  const exportable =
+    menuObject && editor && host?.exportImages ? exportableSelection(doc, [menuObject.id]) : null;
 
   useEffect(() => {
     setMenu(null);
@@ -336,6 +340,13 @@ export function LayersPanel() {
     explodeForm(editorStore, documentId, id, editor);
   };
 
+  const exportLayers = () => {
+    setMenu(null);
+    if (!documentId || !exportable) return;
+    const { page, ids } = exportable;
+    editorStore.getState().setExportTarget({ documentId, kind: 'objects', page, ids });
+  };
+
   return (
     <PanelFrame
       className="mg-layers-panel"
@@ -413,6 +424,11 @@ export function LayersPanel() {
             label={t.menuItems.explodeForm}
             disabled={!canExplode}
             onSelect={() => explodeLayer(menuObject.id)}
+          />
+          <ContextMenuItem
+            label={t.menuItems.exportImages}
+            disabled={!exportable}
+            onSelect={exportLayers}
           />
         </ContextMenu>
       ) : null}

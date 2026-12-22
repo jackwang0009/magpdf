@@ -9,6 +9,8 @@ use std::ffi::c_int;
 
 use crate::bitmap::Bitmap;
 use crate::error::{Error, Result};
+use crate::geom::Rect;
+use crate::object::ObjectKind;
 use crate::page::{Page, RenderFlags};
 use crate::raw;
 
@@ -137,6 +139,252 @@ pub fn render_rect(
     Ok(Bitmap::new(width, height, data.0, data.1))
 }
 
+/// 分条画时每一条上下最多多画的行数，见 [`render_rect_in_strips`]。
+const STRIP_MARGIN: u32 = 64;
+
+/// 和 [`render_rect`] 一样取整页上 `rect` 这一块（BGRA、自顶向下，超出整页的部分是 `background`），但从上到下分成
+/// 几条来画，每条画的像素不超过 `max_strip_pixels` 个（条高只有几行时会略超），画很大的图用。
+///
+/// 做法是整块只开一张位图，每画一条设一次剪切，页面到位图的变换不变：如果照打印那样每条单开小位图、把页面平移过去，
+/// 坐标的舍入跟着变，细线和字在条的交界处对不上。PDFium 按对象的包围盒跳过剪切范围外的东西，抗锯齿出框的那一圈
+/// 会漏掉，所以每条上下多画几行：下面多画的下一条重画，上面多画的换回上一条画好的。PDFium 临时要用的缓冲区只有
+/// 剪切范围那么大，不跟着整页长。
+///
+/// 这样画，文字、路径、正放的图片怎么分条都和一次画完逐像素一样。斜着放的图片、渐变、Form、带透明度或混合模式的
+/// 对象和注释要经过临时缓冲区，缓冲区的原点跟着剪切范围走，取样的舍入就变了。分条的位置会绕开它们（这一条提前在
+/// 它上沿结束），绕得开就同样逐像素一样；它比一条还高、绕不开时只能从中间切，那里会和一次画完差一点（半透明、混合
+/// 是一两个色阶，斜图是边缘像素的取样位置）。
+pub fn render_rect_in_strips(
+    page: &Page<'_>,
+    surface: PageSurface,
+    rect: PixelRect,
+    flags: RenderFlags,
+    background: u32,
+    max_strip_pixels: u32,
+) -> Result<Bitmap> {
+    let PixelRect {
+        x,
+        y,
+        width,
+        height,
+    } = rect;
+    let too_big = || Error::Bitmap { width, height };
+    let invalid = || Error::InvalidSize { width, height };
+    let (w, h) = match (c_int::try_from(width), c_int::try_from(height)) {
+        (Ok(w), Ok(h)) if w > 0 && h > 0 => (w, h),
+        _ => return Err(invalid()),
+    };
+    let stride = usize::try_from(width)
+        .ok()
+        .and_then(|width| width.checked_mul(4))
+        .ok_or_else(invalid)?;
+    let stride_c = c_int::try_from(stride).map_err(|_| invalid())?;
+    let len = stride
+        .checked_mul(usize::try_from(height).map_err(|_| invalid())?)
+        .ok_or_else(too_big)?;
+    let (page_width, page_height) = (page.width(), page.height());
+    if !(page_width > 0.0 && page_height > 0.0 && surface.width > 0 && surface.height > 0) {
+        return Err(Error::InvalidSize {
+            width: surface.width,
+            height: surface.height,
+        });
+    }
+    // 整页铺满 surface 那么大的像素网格（和瓦片一样），再把要的这一块挪到位图的左上角
+    let matrix = raw::FS_MATRIX {
+        a: surface.width as f32 / page_width,
+        b: 0.0,
+        c: 0.0,
+        d: surface.height as f32 / page_height,
+        e: -(x as f32),
+        f: -(y as f32),
+    };
+
+    // 位图的内存自己分配：PDFium 直接画在里面，画完原样交出去，不用再拷一份。分不出来要报错，不能让进程崩掉。
+    let mut data: Vec<u8> = Vec::new();
+    data.try_reserve_exact(len).map_err(|_| too_big())?;
+    data.resize(len, 0);
+    let base = data.as_mut_ptr();
+    let format = c_int::try_from(raw::FPDFBitmap_BGRA).unwrap_or(4);
+    // SAFETY: base 指向 len = stride * height 字节，在位图销毁之前一直有效，也不会移动（这期间不再经由 `data`
+    // 访问它）；宽、高为正，stride 是 width * 4。
+    let bitmap = unsafe { raw::FPDFBitmap_CreateEx(w, h, format, base.cast(), stride_c) };
+    if bitmap.is_null() {
+        return Err(too_big());
+    }
+    // 一条连同上下多画的行最多 rows 行
+    let rows = (max_strip_pixels / width).max(1);
+    let (margin, body) = if rows < height {
+        let margin = (rows / 8).clamp(2, STRIP_MARGIN);
+        (margin, rows.saturating_sub(margin * 2).max(1))
+    } else {
+        (0, height)
+    };
+    let keep = if body < height {
+        rows_to_keep_whole(page, surface, rect, flags)
+    } else {
+        Vec::new()
+    };
+    // 上面多画的那几行是上一条画好的结果，画之前先存在这里
+    let mut saved = Vec::new();
+    let mut top = 0;
+    while top < height {
+        let bottom = strip_bottom(top, body, height, &keep);
+        let from = top.saturating_sub(margin);
+        let to = bottom.saturating_add(margin).min(height);
+        let (start, size) = (from as usize * stride, (top - from) as usize * stride);
+        saved.clear();
+        // SAFETY: [start, start + size) 是位图里 [from, top) 这几行，在 len 以内；PDFium 此刻没有在画。
+        saved.extend_from_slice(unsafe { std::slice::from_raw_parts(base.add(start), size) });
+        let clip = raw::FS_RECTF {
+            left: 0.0,
+            top: from as f32,
+            right: width as f32,
+            bottom: to as f32,
+        };
+        // SAFETY: bitmap 和 page 有效；填的范围和剪切范围都在位图里，行号不超过 height（放得进 c_int）；
+        // matrix、clip 在调用期间有效；flags 为 PDFium 定义的位组合；换回去的就是刚存下的那一段。
+        unsafe {
+            raw::FPDFBitmap_FillRect(
+                bitmap,
+                0,
+                from as c_int,
+                w,
+                (to - from) as c_int,
+                background,
+            );
+            raw::FPDF_RenderPageBitmapWithMatrix(
+                bitmap,
+                page.raw_handle(),
+                &raw const matrix,
+                &raw const clip,
+                flags.0 as c_int,
+            );
+            std::ptr::copy_nonoverlapping(saved.as_ptr(), base.add(start), size);
+        }
+        top = bottom;
+    }
+    // SAFETY: bitmap 是上面建的，只销毁一次；缓冲区是外部的，销毁位图不释放它。
+    unsafe { raw::FPDFBitmap_Destroy(bitmap) };
+    Ok(Bitmap::new(width, height, stride, data))
+}
+
+/// 从第 `top` 行开始的一条画到哪一行（不含）：最多 `rows` 行；`keep` 里在这一条中间开始、又要被切开的那一段，
+/// 整段留给后面，这一条停在它上沿。
+fn strip_bottom(top: u32, rows: u32, height: u32, keep: &[(u32, u32)]) -> u32 {
+    let mut bottom = top.saturating_add(rows).min(height);
+    // 停在一段的上沿可能又切开了另一段，要一直往上找到哪一段都不切开为止
+    while let Some(start) = keep
+        .iter()
+        .filter(|&&(start, end)| top < start && start < bottom && bottom < end)
+        .map(|&(start, _)| start)
+        .min()
+    {
+        bottom = start;
+    }
+    bottom
+}
+
+/// 切开了会和一次画完差一点的东西（见 [`render_rect_in_strips`]）在位图里各占哪些行 `[起, 止)`。
+fn rows_to_keep_whole(
+    page: &Page<'_>,
+    surface: PageSurface,
+    rect: PixelRect,
+    flags: RenderFlags,
+) -> Vec<(u32, u32)> {
+    let size = (
+        c_int::try_from(surface.width).unwrap_or(c_int::MAX),
+        c_int::try_from(surface.height).unwrap_or(c_int::MAX),
+    );
+    // 页面坐标里的一个框在位图里占的行，上下各多算两行抗锯齿
+    let rows_of = |bounds: Rect| {
+        let mut span: Option<(c_int, c_int)> = None;
+        for (x, y) in [
+            (bounds.left, bounds.bottom),
+            (bounds.left, bounds.top),
+            (bounds.right, bounds.bottom),
+            (bounds.right, bounds.top),
+        ] {
+            let (mut device_x, mut device_y) = (0, 0);
+            // SAFETY: page 有效，两个输出指针有效。
+            let ok = unsafe {
+                raw::FPDF_PageToDevice(
+                    page.raw_handle(),
+                    0,
+                    0,
+                    size.0,
+                    size.1,
+                    0,
+                    f64::from(x),
+                    f64::from(y),
+                    &mut device_x,
+                    &mut device_y,
+                )
+            };
+            if ok != 0 {
+                let (low, high) = span.unwrap_or((device_y, device_y));
+                span = Some((low.min(device_y), high.max(device_y)));
+            }
+        }
+        let (low, high) = span?;
+        let clamp = |row: i64| row.clamp(0, i64::from(rect.height)) as u32;
+        let start = clamp(i64::from(low) - 2 - i64::from(rect.y));
+        let end = clamp(i64::from(high) + 3 - i64::from(rect.y));
+        (start < end).then_some((start, end))
+    };
+
+    let mut out: Vec<(u32, u32)> = page
+        .objects()
+        .filter(|object| {
+            // SAFETY: 对象句柄在页面打开期间有效。
+            let transparent = unsafe { raw::FPDFPageObj_HasTransparency(object.raw_handle()) } != 0;
+            match object.kind() {
+                ObjectKind::Form | ObjectKind::Shading => true,
+                ObjectKind::Image => {
+                    transparent
+                        || object.matrix().is_none_or(|m| {
+                            let upright = m.b == 0.0 && m.c == 0.0;
+                            let sideways = m.a == 0.0 && m.d == 0.0;
+                            !(upright || sideways)
+                        })
+                }
+                _ => transparent,
+            }
+        })
+        .filter_map(|object| object.bounds().and_then(rows_of))
+        .collect();
+
+    if flags.0 & RenderFlags::ANNOT.0 != 0 {
+        // SAFETY: page 有效。
+        let count = unsafe { raw::FPDFPage_GetAnnotCount(page.raw_handle()) };
+        for index in 0..count {
+            // SAFETY: page 有效，index 在范围内；返回的注释句柄下面关掉。
+            let annot = unsafe { raw::FPDFPage_GetAnnot(page.raw_handle(), index) };
+            if annot.is_null() {
+                continue;
+            }
+            let mut r = raw::FS_RECTF {
+                left: 0.0,
+                top: 0.0,
+                right: 0.0,
+                bottom: 0.0,
+            };
+            // SAFETY: annot 有效，r 是有效的输出位置。
+            let ok = unsafe { raw::FPDFAnnot_GetRect(annot, &mut r) };
+            // SAFETY: annot 是上面取的，只关一次。
+            unsafe { raw::FPDFPage_CloseAnnot(annot) };
+            if ok != 0 {
+                out.extend(rows_of(Rect {
+                    left: r.left,
+                    bottom: r.bottom,
+                    right: r.right,
+                    top: r.top,
+                }));
+            }
+        }
+    }
+    out
+}
+
 /// 分层渲染时只画页面上的哪些对象（拖动预览，方案 3.2）。对象用页内层级序号指代，0 在最下面。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayerFilter<'a> {
@@ -236,5 +484,25 @@ impl Drop for HiddenObjects<'_> {
             // SAFETY: 句柄在 `apply` 里取自仍然活着的页面，这期间没有对象被移除。
             unsafe { raw::FPDFPageObj_SetIsActive(handle, 1) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_bottom;
+
+    #[test]
+    fn a_strip_stops_above_something_it_would_cut_in_two() {
+        // 一条 100 行，什么都不挡
+        assert_eq!(strip_bottom(0, 100, 1000, &[]), 100);
+        assert_eq!(strip_bottom(950, 100, 1000, &[]), 1000);
+        // 80..150 会被切开：停在 80；整个在这一条里的、刚好贴着边的不算
+        let keep = [(80, 150), (10, 20), (30, 80)];
+        assert_eq!(strip_bottom(0, 100, 1000, &keep), 80);
+        // 停到 80 又切开了 60..90，再往上
+        assert_eq!(strip_bottom(0, 100, 1000, &[(80, 150), (60, 90)]), 60);
+        // 从这一条开头（或之前）就开始的，绕不开，照最大的高度切
+        assert_eq!(strip_bottom(80, 100, 1000, &[(80, 300)]), 180);
+        assert_eq!(strip_bottom(80, 100, 1000, &[(10, 300)]), 180);
     }
 }

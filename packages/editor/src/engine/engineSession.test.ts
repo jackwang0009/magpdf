@@ -7,6 +7,8 @@ import type {
   EditResult,
   EditSetTextResult,
   EditTransformParams,
+  ExportImagesParams,
+  ExportImagesStarted,
   OcrPageKindsResult,
   OverlayBaseCut,
   OverlayBasePage,
@@ -2761,6 +2763,218 @@ describe('EngineSession：打印', () => {
     const { session } = await attached(options);
     await session.print!.rememberOffset!('Office', [1.5, -2]);
     expect(remember).toEqual([{ printer: 'Office', offsetMm: [1.5, -2] }]);
+  });
+});
+
+describe('EngineSession：导出为图片', () => {
+  const request = { format: 'png', dpi: 200, quality: 90, backdrop: false } as const;
+
+  /** 三个主进程命令都接上，记下收到的参数。 */
+  function exportOptions(
+    started: ExportImagesStarted | null = { jobId: 51, files: 2, name: '图' },
+  ) {
+    const calls = {
+      start: [] as ExportImagesParams[],
+      reveal: [] as number[],
+      cancelled: [] as number[],
+    };
+    const options: Partial<EngineSessionOptions> = {
+      exportImages: (params) => {
+        calls.start.push(params);
+        return Promise.resolve(started);
+      },
+      revealExport: (jobId) => {
+        calls.reveal.push(jobId);
+        return Promise.resolve();
+      },
+      cancelJob: (id) => {
+        calls.cancelled.push(id);
+        return Promise.resolve();
+      },
+    };
+    return { calls, options };
+  }
+
+  const done = { jobId: 51, kind: 'exportImages', document: null, pages: 2 };
+
+  it('没有 export_images 或者不能取消任务时没有导出；两个都有时有，能取消', async () => {
+    const { options } = exportOptions();
+    const without = await attached({ cancelJob: options.cancelJob! });
+    expect(without.session.exportImages).toBeUndefined();
+    expect(without.session.revealExport).toBeUndefined();
+    const noCancel = await attached({ exportImages: options.exportImages! });
+    expect(noCancel.session.exportImages).toBeUndefined();
+    const all = await attached(options);
+    expect(all.session.exportImages).toBeDefined();
+    expect(all.session.cancelJob).toBeDefined();
+    expect(all.session.revealExport).toBeDefined();
+  });
+
+  it('参数逐项：页序号换成 pageId，页号是看到的第几页；隐藏的带上；记进度按要写的张数', async () => {
+    const { calls, options } = exportOptions();
+    const { session, store } = await attached(options);
+    store.getState().setHidden('engine-1', ['p1-4'], true);
+    const started = await session.exportImages!('engine-1', {
+      pages: [0, 2],
+      format: 'jpeg',
+      dpi: 300,
+      quality: 70,
+      backdrop: true,
+    });
+    expect(started).toEqual({ jobId: 51, files: 2, name: '图' });
+    expect(calls.start).toEqual([
+      {
+        docId: 1,
+        pageIds: [20, 22],
+        pageNumbers: [1, 3],
+        hidden: [4],
+        format: 'jpeg',
+        dpi: 300,
+        quality: 70,
+        backdrop: true,
+      },
+    ]);
+    expect(store.getState().runningJob).toEqual({
+      jobId: 51,
+      kind: 'exportImages',
+      done: 0,
+      total: 2,
+    });
+  });
+
+  it('只导出对象时带引擎里的编号；没有隐藏的就没有 hidden 字段', async () => {
+    const { calls, options } = exportOptions();
+    const { session } = await attached(options);
+    await session.exportImages!('engine-1', { ...request, pages: [0], only: ['p0-2', 'p0-3'] });
+    expect(calls.start).toEqual([
+      { docId: 1, pageIds: [20], pageNumbers: [1], only: [2, 3], ...request },
+    ]);
+  });
+
+  it('文档、页不在了，要导出的对象一个也认不出：拒绝，不问主进程（认不出的不能当成整页导出）', async () => {
+    const { calls, options } = exportOptions();
+    const { session } = await attached(options);
+    for (const [documentId, asked] of [
+      ['engine-9', { ...request, pages: [0] }],
+      ['engine-1', { ...request, pages: [7] }],
+      ['engine-1', { ...request, pages: [] }],
+      ['engine-1', { ...request, pages: [0], only: ['component-1'] }],
+    ] as const) {
+      await expect(session.exportImages!(documentId, asked)).rejects.toThrow(
+        t.exportImages.unavailable,
+      );
+    }
+    expect(calls.start).toEqual([]);
+  });
+
+  it('排在已经提交的修改后面：导出的是改完的样子，隐藏的到发出去那一刻才读', async () => {
+    const { calls, options } = exportOptions();
+    const { engine, store, session, editor } = await attached(options);
+    const release = engine.transport.hold(METHOD.EDIT_TRANSFORM);
+    editor.transformObjects([{ page: 0, ids: ['p0-3'], matrix: translationMatrix(10, 0) }]);
+    await flush();
+    const starting = session.exportImages!('engine-1', { ...request, pages: [0] });
+    await flush();
+    expect(calls.start).toEqual([]);
+    store.getState().setHidden('engine-1', ['p0-2'], true);
+    release();
+    await starting;
+    expect(calls.start[0]?.hidden).toEqual([2]);
+  });
+
+  it('用户取消了选位置：得到 null，不记进度；主进程拒绝时原因原样交回去', async () => {
+    const cancelled = await attached(exportOptions(null).options);
+    expect(
+      await cancelled.session.exportImages!('engine-1', { ...request, pages: [0] }),
+    ).toBeNull();
+    expect(cancelled.store.getState().runningJob).toBeNull();
+    const refused = await attached({
+      ...exportOptions().options,
+      exportImages: () => Promise.reject({ code: 3005, message: '请在模板库之外保存' }),
+    });
+    await expect(
+      refused.session.exportImages!('engine-1', { ...request, pages: [0] }),
+    ).rejects.toMatchObject({ message: '请在模板库之外保存' });
+    expect(refused.store.getState().runningJob).toBeNull();
+  });
+
+  it('进度照任务事件走；做完写已导出几张，带“打开文件夹”，点了按任务编号打开', async () => {
+    const { calls, options } = exportOptions();
+    const { engine, store, session } = await attached(options);
+    await session.exportImages!('engine-1', { ...request, pages: [0, 1] });
+    engine.transport.emit(EVENT.JOB_PROGRESS, {
+      jobId: 51,
+      kind: 'exportImages',
+      done: 1,
+      total: 2,
+    });
+    expect(store.getState().runningJob).toMatchObject({ done: 1, total: 2 });
+    engine.transport.emit(EVENT.JOB_DONE, done);
+    await flush();
+    expect(store.getState().runningJob).toBeNull();
+    const message = store.getState().statusMessage!;
+    expect(message.text).toBe(format(t.exportImages.done, { n: 2 }));
+    expect(message.action?.label).toBe(t.exportImages.reveal);
+    expect(calls.reveal).toEqual([]);
+    message.action!.run();
+    expect(calls.reveal).toEqual([51]);
+    // 没有新文档，不去打开
+    expect(store.getState().documentOrder).toEqual(['engine-1']);
+  });
+
+  it('打不开文件夹时弹提示', async () => {
+    const { options } = exportOptions();
+    const { engine, store, session, notices } = await attached({
+      ...options,
+      revealExport: () => Promise.reject({ code: 1002, message: '图片已经不在原来的地方了' }),
+    });
+    await session.exportImages!('engine-1', { ...request, pages: [0] });
+    engine.transport.emit(EVENT.JOB_DONE, done);
+    store.getState().statusMessage!.action!.run();
+    await flush();
+    expect(notices.at(-1)).toEqual({
+      kind: 'error',
+      message: format(t.exportImages.revealFailed, { reason: '图片已经不在原来的地方了' }),
+    });
+  });
+
+  it('主进程没有 export_reveal 时做完的提示没有按钮', async () => {
+    const { options } = exportOptions();
+    const { revealExport: _reveal, ...rest } = options;
+    const { engine, store, session } = await attached(rest);
+    await session.exportImages!('engine-1', { ...request, pages: [0] });
+    engine.transport.emit(EVENT.JOB_DONE, done);
+    await flush();
+    expect(store.getState().statusMessage?.text).toBe(format(t.exportImages.done, { n: 2 }));
+    expect(store.getState().statusMessage?.action).toBeUndefined();
+  });
+
+  it('取消：状态栏写写好的图留着，不弹错误；失败弹原因', async () => {
+    const { calls, options } = exportOptions();
+    const { engine, store, session, notices } = await attached(options);
+    await session.exportImages!('engine-1', { ...request, pages: [0, 1] });
+    session.cancelJob!(51);
+    expect(calls.cancelled).toEqual([51]);
+    const before = notices.length;
+    engine.transport.emit(EVENT.JOB_FAILED, {
+      jobId: 51,
+      kind: 'exportImages',
+      message: '已取消',
+      cancelled: true,
+    });
+    expect(store.getState().statusMessage?.text).toBe(t.exportImages.cancelled);
+    expect(store.getState().statusMessage?.action).toBeUndefined();
+    expect(notices.slice(before)).toEqual([]);
+    engine.transport.emit(EVENT.JOB_FAILED, {
+      jobId: 52,
+      kind: 'exportImages',
+      message: '第 2 页太大了',
+      cancelled: false,
+    });
+    expect(notices.at(-1)).toEqual({
+      kind: 'error',
+      message: format(t.exportImages.failed, { reason: '第 2 页太大了' }),
+    });
   });
 });
 

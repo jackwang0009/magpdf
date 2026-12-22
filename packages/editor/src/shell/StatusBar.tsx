@@ -16,8 +16,12 @@ const STATUS_MESSAGE_MS = 4000;
 const STATUS_MESSAGE_MS_PER_CHAR = 150;
 const STATUS_MESSAGE_MAX_MS = 10000;
 
-/** 这句提示留多久：短的 4 秒，长的（比如从模板新建之后那句 40 多个字的）按字数加长，来得及读完。 */
-export function statusMessageMs(text: string): number {
+/**
+ * 这句提示留多久：短的 4 秒，长的（比如从模板新建之后那句 40 多个字的）按字数加长，来得及读完；后面带按钮的
+ * （“打开文件夹”）按最长的留，来得及点。
+ */
+export function statusMessageMs(text: string, withAction = false): number {
+  if (withAction) return STATUS_MESSAGE_MAX_MS;
   const byLength = Array.from(text).length * STATUS_MESSAGE_MS_PER_CHAR;
   return Math.min(STATUS_MESSAGE_MAX_MS, Math.max(STATUS_MESSAGE_MS, byLength));
 }
@@ -38,7 +42,9 @@ export function StatusBar() {
   // 结果提示（“已保存”）留几秒就消失
   useEffect(() => {
     if (!statusMessage) return undefined;
-    const timer = setTimeout(() => setStatusMessage(null), statusMessageMs(statusMessage.text));
+    const { text, action } = statusMessage;
+    const ms = statusMessageMs(text, action !== undefined);
+    const timer = setTimeout(() => setStatusMessage(null), ms);
     return () => clearTimeout(timer);
   }, [statusMessage, setStatusMessage]);
 
@@ -118,6 +124,15 @@ export function StatusBar() {
         >
           {statusMessage.text}
         </span>
+      ) : null}
+      {statusMessage?.action ? (
+        <button
+          type="button"
+          className="mg-status-btn mg-status-action"
+          onClick={statusMessage.action.run}
+        >
+          {statusMessage.action.label}
+        </button>
       ) : null}
       {autoText ? <span className="mg-status-ocr">{autoText}</span> : null}
       {runningJob ? (

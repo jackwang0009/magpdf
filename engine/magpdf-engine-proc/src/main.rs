@@ -21,6 +21,7 @@
 #![forbid(unsafe_code)]
 
 mod bench;
+mod export;
 mod job;
 mod ocr;
 mod ocr_cache;

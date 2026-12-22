@@ -99,6 +99,30 @@ export interface SeamDeleteQuestion {
 /** 状态栏上结果提示的色调：不写是平常的结果（绿字），`'warning'` 是要注意的结果（黄字）。 */
 export type StatusTone = 'warning';
 
+/** 状态栏结果提示旁边的一个按钮（如导出之后的“打开文件夹”）。 */
+export interface StatusAction {
+  readonly label: string;
+  readonly run: () => void;
+}
+
+/** 画布上的右键菜单（《交互设计》7）开在哪里（视口坐标）。菜单里的项对着这份文档现在选中的对象。 */
+export interface CanvasMenu {
+  readonly documentId: string;
+  readonly x: number;
+  readonly y: number;
+}
+
+/**
+ * “导出为图片”要导出什么：整页（打开对话框时的当前页、页面面板里选中的页），或者同一页上的几个对象
+ * （{@link exportableSelection}）。页序号都从 0 数。
+ */
+export type ExportScope =
+  | { readonly kind: 'pages'; readonly currentPage: number; readonly selected: readonly number[] }
+  | { readonly kind: 'objects'; readonly page: number; readonly ids: readonly string[] };
+
+/** “导出为图片”对话框对着哪份文档、要导出什么。外壳看到了开对话框。 */
+export type ExportTarget = ExportScope & { readonly documentId: string };
+
 /** 要“填写”页把光标放进一个格子：在画布上点了字段、从套打模板新建、在画布上按了 Tab。 */
 export interface FillRequest {
   readonly documentId: string;
@@ -159,12 +183,14 @@ export interface EditorState {
   readonly placing: Placement | null;
   /**
    * 状态栏上的一句结果（如“已保存”，《交互设计》第 9 节），过几秒自己消失；没有时为 null。`tone` 不写是平常的结果
-   * （绿字），写 `'warning'` 是要注意的结果（如拆分之后查出条码有问题，黄字）。
+   * （绿字），写 `'warning'` 是要注意的结果（如拆分之后查出条码有问题，黄字）。有 `action` 的后面带一个按钮，
+   * 多留一会儿。
    */
   readonly statusMessage: {
     readonly text: string;
     readonly at: number;
     readonly tone?: StatusTone;
+    readonly action?: StatusAction;
   } | null;
   /** 正在进行的批量生成；没有时为 null */
   readonly runningJob: RunningJob | null;
@@ -173,6 +199,10 @@ export interface EditorState {
    * 没有要问的事时为 null。
    */
   readonly seamDeleteQuestion: SeamDeleteQuestion | null;
+  /** 画布上开着的右键菜单；没开时为 null */
+  readonly canvasMenu: CanvasMenu | null;
+  /** 开着的“导出为图片”对话框；没开时为 null */
+  readonly exportTarget: ExportTarget | null;
   /** 识别面板选的识别语言，所有文档共用 */
   readonly ocrLanguage: OcrLanguage;
   /** 偏好设置（《交互设计》6.8）。微移步长同时进 `toolOptions.nudgeStep` */
@@ -270,10 +300,14 @@ export interface EditorState {
   setSettings(settings: AppSettings): void;
   requestOcrFind(): void;
   setPlacing(placement: Placement | null): void;
-  setStatusMessage(text: string | null, tone?: StatusTone): void;
+  setStatusMessage(text: string | null, tone?: StatusTone, action?: StatusAction): void;
   setRunningJob(job: RunningJob | null): void;
   /** 记下（或者撤掉）删除时要问用户的事。 */
   setSeamDeleteQuestion(question: SeamDeleteQuestion | null): void;
+  /** 打开（或者收起）画布上的右键菜单。 */
+  setCanvasMenu(menu: CanvasMenu | null): void;
+  /** 打开（或者关掉）“导出为图片”对话框。 */
+  setExportTarget(target: ExportTarget | null): void;
   setTool(tool: ToolId): void;
   setToolOptions(options: Partial<ToolOptions>): void;
   /** 改文字工具新建文字的字号；不是数、不在 4–200 pt 里的不收（选项栏不让输进来，这里再挡一道）。 */
@@ -383,6 +417,8 @@ export function createEditorStore(): EditorStore {
       statusMessage: null,
       runningJob: null,
       seamDeleteQuestion: null,
+      canvasMenu: null,
+      exportTarget: null,
       ocrLanguage: 'mixed',
       settings: DEFAULT_SETTINGS,
       ocrFindRequest: 0,
@@ -442,6 +478,9 @@ export function createEditorStore(): EditorStore {
           // 问的是这份文档里的删除：文档关了就不问了
           seamDeleteQuestion:
             state.seamDeleteQuestion?.documentId === id ? null : state.seamDeleteQuestion,
+          // 右键菜单、导出对话框对着的文档关了也收掉
+          canvasMenu: state.canvasMenu?.documentId === id ? null : state.canvasMenu,
+          exportTarget: state.exportTarget?.documentId === id ? null : state.exportTarget,
         });
       },
 
@@ -838,11 +877,13 @@ export function createEditorStore(): EditorStore {
         if (get().placing !== placing) set({ placing });
       },
 
-      setStatusMessage(text, tone) {
+      setStatusMessage(text, tone, action) {
         const at = Date.now();
         set({
           statusMessage:
-            text === null ? null : tone === undefined ? { text, at } : { text, at, tone },
+            text === null
+              ? null
+              : { text, at, ...(tone ? { tone } : {}), ...(action ? { action } : {}) },
         });
       },
 
@@ -852,6 +893,14 @@ export function createEditorStore(): EditorStore {
 
       setSeamDeleteQuestion(seamDeleteQuestion) {
         set({ seamDeleteQuestion });
+      },
+
+      setCanvasMenu(canvasMenu) {
+        if (get().canvasMenu !== canvasMenu) set({ canvasMenu });
+      },
+
+      setExportTarget(exportTarget) {
+        set({ exportTarget });
       },
 
       setTool(tool) {

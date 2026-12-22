@@ -2287,6 +2287,23 @@ pub enum JobSpec {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         hidden: Vec<Vec<u32>>,
     },
+    /// 导出为图片：读 `source`（`page.extract` 写的那几页），第 i 页写成 `files[i]`。
+    #[serde(rename_all = "camelCase")]
+    ExportImages {
+        source: String,
+        /// 和 `source` 的页一一对应的完整路径，扩展名已经带上。
+        files: Vec<String>,
+        format: ExportFormat,
+        dpi: u32,
+        quality: u8,
+        backdrop: bool,
+        /// 每一页不画的对象，同 [`JobSpec::Print`] 的 `hidden`。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        hidden: Vec<Vec<u32>>,
+        /// 只画这几个对象（页内序号，从小到大），图的范围是它们外框的并集；这时 `source` 只有一页。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        only: Option<Vec<u32>>,
+    },
 }
 
 /// 任务进程往标准输出写的一行 JSON。
@@ -2309,6 +2326,8 @@ pub enum JobKind {
     BatchSerial,
     SplitGrid,
     Print,
+    /// 导出为图片；`job.done` 的 `pages` 是写好了几张图。
+    ExportImages,
 }
 
 /// `job.progress` 事件的参数。
@@ -2343,6 +2362,62 @@ pub struct JobFailed {
     pub kind: JobKind,
     pub message: String,
     pub cancelled: bool,
+}
+
+// ---- 导出为图片（方案 9.1） ----
+//
+// 和打印一个做法：主进程问好存到哪里，请引擎用 `page.extract` 写快照，任务进程逐页渲染、写文件。
+
+/// 导出成哪种图片。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum ExportFormat {
+    Png,
+    Jpeg,
+}
+
+/// 导出的一张图最多多少像素：A4 在 700 dpi 上下，A0 在 200 dpi 上下。
+pub const EXPORT_MAX_PIXELS: u32 = 70_000_000;
+
+/// 主进程命令 `export_images` 的参数。用户取消了选位置时命令返回 null。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ExportImagesParams {
+    pub doc_id: u32,
+    /// 要导出的页，一页一张图。不能重复。
+    pub page_ids: Vec<u32>,
+    /// 这几页各是文档的第几页（1 起，和 `pageIds` 一一对应）：文件名里用。
+    pub page_numbers: Vec<u32>,
+    /// 界面上隐藏着的对象，见 [`PrintPreviewParams::hidden`]。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<u64>>", optional)]
+    pub hidden: Vec<u64>,
+    /// 只导出这几个对象（会话内编号，都要在这一页上，`pageIds` 只能有一页）：图的范围是它们外框的并集，PNG 是
+    /// 透明底，JPEG 是白底。省略时导出整页，白底。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<u64>>", optional)]
+    pub only: Vec<u64>,
+    pub format: ExportFormat,
+    /// 分辨率，[`RENDER_REGION_DPI_MIN`]–[`RENDER_REGION_DPI_MAX`]。一张图超过 [`EXPORT_MAX_PIXELS`] 时整个任务不做。
+    pub dpi: u32,
+    /// JPEG 的质量，1–100；PNG 不管它。
+    pub quality: u8,
+    /// 套打底图画不画。为假时按打印用途画，别的只在屏幕上显示的图层也不画。
+    pub backdrop: bool,
+}
+
+/// 主进程命令 `export_images` 的返回值：任务起来了。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ExportImagesStarted {
+    pub job_id: u32,
+    /// 要写几张图。
+    pub files: u32,
+    /// 给用户看的名字：一张图是文件名，几张图是文件夹的名字。
+    pub name: String,
 }
 
 // ---- 打印（方案 9.4、11.7，《交互设计》6.3） ----
@@ -3008,6 +3083,11 @@ mod tests {
         writeln!(
             out,
             "export const TAB_ORDER_MAX = {TAB_ORDER_MAX} as const;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "export const EXPORT_MAX_PIXELS = {EXPORT_MAX_PIXELS} as const;"
         )
         .unwrap();
         writeln!(

@@ -3,6 +3,7 @@ import { Icon } from '@magpdf/ui';
 import { hasBackdrop } from '../document/fieldOrder';
 import { t } from '../i18n';
 import { useEditorStore } from '../store/editorStore';
+import { exportableSelection } from '../store/exportSelection';
 import { explodableSelection } from '../store/formExplode';
 import type { CommandId } from '../tools/shortcuts';
 import { defaultShortcutMap } from '../tools/shortcuts';
@@ -72,6 +73,15 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
       explodableSelection(activeDocumentId ? s.documents[activeDocumentId] : undefined, editor) !==
       null,
   );
+  // 选中的对象导出为图片：选中的在同一页上，宿主能导出（只能导出引擎打开的文档）
+  const canExportSelection = useEditorStore((s) => {
+    const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
+    return (
+      editable &&
+      Boolean(host?.exportImages) &&
+      exportableSelection(doc, doc?.selection ?? []) !== null
+    );
+  });
   // 填写顺序：只有套打的文档（有底图）能看；正开着时打勾
   const overlayDocument = useEditorStore((s) => {
     const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
@@ -130,6 +140,13 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
               },
             ] satisfies MenuItem[])
           : []),
+        // 导出为图片和打印一样：宿主能导出、引擎打开的文档才能用
+        {
+          id: 'exportImages',
+          label: t.menuItems.exportImages,
+          command: 'file.exportImages',
+          disabled: !editable || !host?.exportImages,
+        },
         // 打印走宿主给的打印通道：没有（浏览器里、测试里）时和以前一样灰着；有了也要是引擎打开的文档
         {
           id: 'print',
@@ -198,6 +215,13 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
           label: t.menuItems.sendToBack,
           command: 'object.sendToBack',
           disabled: !canReorder,
+        },
+        { id: 'sep3', label: '', separator: true },
+        {
+          id: 'exportImages',
+          label: t.menuItems.exportImages,
+          command: 'object.exportImages',
+          disabled: !canExportSelection,
         },
       ],
     },

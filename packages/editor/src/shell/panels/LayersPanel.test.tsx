@@ -458,6 +458,7 @@ describe('图层面板：右键拆开内容组', () => {
     expect(items().map((item) => item.textContent)).toEqual([
       t.menuItems.delete,
       t.menuItems.explodeForm,
+      t.menuItems.exportImages,
     ]);
     expect(explodeItem()!.disabled).toBe(false);
     act(() => explodeItem()!.click());
@@ -510,6 +511,56 @@ describe('图层面板：右键拆开内容组', () => {
     view = render();
     fire(row(view, '内容组 1'), 'contextmenu');
     expect(explodeItem()!.disabled).toBe(true);
+  });
+});
+
+describe('图层面板：右键导出为图片', () => {
+  const exportItem = () =>
+    [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(
+      (found) => found.textContent === t.menuItems.exportImages,
+    )!;
+  const asked = () => editorStore.getState().exportTarget;
+  function exportingHost() {
+    const { host } = recordingHost();
+    return { ...host, exportImages: () => Promise.resolve(null) };
+  }
+  afterEach(() => act(() => editorStore.getState().setExportTarget(null)));
+
+  it('只对着点的那一行（和删除一样，右键把选区收成它），点了收起菜单、记下要导出它', () => {
+    act(() => editorStore.getState().setSelection('layers-doc', ['a', 'c']));
+    const view = render(exportingHost());
+    fire(row(view, '框 a'), 'contextmenu');
+    expect(editorStore.getState().documents['layers-doc']!.selection).toEqual(['a']);
+    act(() => exportItem().click());
+    expect(asked()).toEqual({ documentId: 'layers-doc', kind: 'objects', page: 0, ids: ['a'] });
+    expect(exportItem()).toBeUndefined();
+  });
+
+  it('锁定的行能导出；隐藏的行灰着；宿主不能导出、模拟文档（没有修改入口）灰着', () => {
+    act(() => {
+      const state = editorStore.getState();
+      state.setLocked('layers-doc', ['a'], true);
+      state.setHidden('layers-doc', ['b'], true);
+    });
+    let view = render(exportingHost());
+    fire(row(view, '框 a'), 'contextmenu');
+    expect(exportItem().disabled).toBe(false);
+    fire(row(view, '标题 b'), 'contextmenu');
+    expect(exportItem().disabled).toBe(true);
+    act(() => exportItem().click());
+    expect(asked()).toBeNull();
+    act(() => root?.unmount());
+    container?.remove();
+
+    view = render(recordingHost().host);
+    fire(row(view, '框 c'), 'contextmenu');
+    expect(exportItem().disabled).toBe(true);
+    act(() => root?.unmount());
+    container?.remove();
+
+    view = render();
+    fire(row(view, '框 c'), 'contextmenu');
+    expect(exportItem().disabled).toBe(true);
   });
 });
 
@@ -616,8 +667,26 @@ describe('图层面板：套打底图', () => {
     const view = render(host);
     fire(backdropRow(view), 'contextmenu');
     const items = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
-    expect(items.map((item) => item.disabled)).toEqual([true, true]);
+    // 宿主不能导出时“导出为图片”也灰着
+    expect(items.map((item) => item.disabled)).toEqual([true, true, true]);
     act(() => items[0]!.click());
     expect(deletions).toEqual([]);
+  });
+
+  it('底图这一行能单独导出为图片（它选不中，只能从这里）', () => {
+    const { host } = recordingHost();
+    const view = render({ ...host, exportImages: () => Promise.resolve(null) });
+    fire(backdropRow(view), 'contextmenu');
+    const item = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(
+      (found) => found.textContent === t.menuItems.exportImages,
+    )!;
+    expect(item.disabled).toBe(false);
+    act(() => item.click());
+    expect(editorStore.getState().exportTarget).toEqual({
+      documentId: 'layers-doc',
+      kind: 'objects',
+      page: 0,
+      ids: ['bg'],
+    });
   });
 });

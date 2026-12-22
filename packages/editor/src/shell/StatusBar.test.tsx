@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { COMPONENT_DEFAULTS, mockComponentObject } from '../document/components';
 import { editorStore } from '../store/editorStore';
 import { StatusBar, statusMessageMs } from './StatusBar';
@@ -165,5 +165,47 @@ describe('状态栏：结果提示留多久', () => {
     const message = render();
     act(() => editorStore.getState().setStatusMessage('已保存'));
     expect(message()?.title).toBe('已保存');
+  });
+
+  it('后面带按钮的按最长的留', () => {
+    expect(statusMessageMs('已导出 2 张图', true)).toBe(10000);
+  });
+});
+
+describe('状态栏：提示后面的按钮', () => {
+  const button = () => container!.querySelector<HTMLButtonElement>('.mg-status-action');
+
+  afterEach(() => vi.useRealTimers());
+
+  it('带按钮的提示在后面画出按钮，点了做事；换一句不带的就没有了', () => {
+    let runs = 0;
+    const message = render();
+    expect(button()).toBeNull();
+    act(() =>
+      editorStore
+        .getState()
+        .setStatusMessage('已导出 2 张图', undefined, { label: '打开文件夹', run: () => runs++ }),
+    );
+    expect(message()?.textContent).toBe('已导出 2 张图');
+    expect(button()?.textContent).toBe('打开文件夹');
+    act(() => button()!.click());
+    expect(runs).toBe(1);
+    act(() => editorStore.getState().setStatusMessage('已保存'));
+    expect(button()).toBeNull();
+  });
+
+  it('提示和按钮一起留 10 秒', () => {
+    vi.useFakeTimers();
+    const message = render();
+    act(() =>
+      editorStore
+        .getState()
+        .setStatusMessage('已导出 2 张图', undefined, { label: '打开文件夹', run: () => {} }),
+    );
+    act(() => vi.advanceTimersByTime(9999));
+    expect(button()).not.toBeNull();
+    act(() => vi.advanceTimersByTime(1));
+    expect(message()).toBeNull();
+    expect(button()).toBeNull();
   });
 });
