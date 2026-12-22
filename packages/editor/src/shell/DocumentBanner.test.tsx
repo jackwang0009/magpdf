@@ -99,6 +99,48 @@ describe('文档面板顶部的提示条', () => {
     });
   });
 
+  it('已签名的文档：写明保存后签名怎么显示；又加了密的写明不能保存；不影响另外两条', async () => {
+    const snapshot: DocumentSnapshot = createMockDocument({
+      id,
+      name: '测试.pdf',
+      pageCount: 1,
+      template: 'report',
+    });
+    editorStore.getState().openDocument(snapshot);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<DocumentBanner documentId={id} />);
+    });
+    const banners = () =>
+      [...container.querySelectorAll('.mg-doc-banner')].map((banner) => banner.textContent);
+    const protect = (protection: { signed?: boolean; encrypted?: boolean }) =>
+      act(async () => {
+        editorStore.getState().setProtection(id, protection);
+      });
+
+    // 只加了密的能存，不提示
+    await protect({ encrypted: true });
+    expect(banners()).toEqual([]);
+    await protect({ signed: true });
+    expect(banners()).toEqual(['本文档已签名。保存后，签名会显示为"签名后已修改"。']);
+    await protect({ signed: true, encrypted: true });
+    expect(banners()).toEqual([t.signed.bannerNoSave]);
+
+    await protect({ signed: true });
+    await act(async () => {
+      editorStore.getState().updateSnapshot(id, {
+        ...snapshot,
+        pages: [{ ...snapshot.pages[0]!, overlayOnly: { reason: '测试' } }],
+      });
+    });
+    expect(banners()).toEqual([t.signed.banner, overlayOnlyMessage([0])]);
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
   it('有套打底图时提醒底图不打印、先校准偏移；和“只能添加内容”同时出现时两条都在', async () => {
     const snapshot: DocumentSnapshot = createMockDocument({
       id,

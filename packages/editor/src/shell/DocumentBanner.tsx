@@ -8,12 +8,14 @@ import { useEditorStore } from '../store/editorStore';
 const LISTED_PAGES = 3;
 
 /**
- * 文档面板顶部的提示条（《交互设计》9.1）：说的是整份文档的状态，不是某一次操作的结果。有两种，可能同时出现：
- * 有的页没有通过保真校验，只能在上面添加内容（方案 2.3）；文档里有套打底图（方案 10.6），提醒底图不打印、打印前
- * 校准偏移。对象还没取来的页不算。
+ * 文档面板顶部的提示条（《交互设计》9.1）：说的是整份文档的状态，不是某一次操作的结果。有三种，可能同时出现：
+ * 文档已签名，说明保存以后签名怎么显示（方案 9.2）；有的页没有通过保真校验，只能在上面添加内容（方案 2.3）；文档里
+ * 有套打底图（方案 10.6），提醒底图不打印、打印前校准偏移。对象还没取来的页不算。
  */
 export function DocumentBanner({ documentId }: { readonly documentId: string }) {
   const pages = useEditorStore((state) => state.documents[documentId]?.snapshot.pages);
+  const signed = useEditorStore((state) => state.documents[documentId]?.signed);
+  const encrypted = useEditorStore((state) => state.documents[documentId]?.encrypted);
   const frozen = (pages ?? []).filter((page) => page.overlayOnly);
   const backdrop = useMemo(
     () => (pages ?? []).some((page) => page.objects.some((object) => object.backdrop)),
@@ -21,6 +23,12 @@ export function DocumentBanner({ documentId }: { readonly documentId: string }) 
   );
   return (
     <>
+      {signed ? (
+        <div className="mg-doc-banner" role="status">
+          <Icon name="info" size={14} />
+          <span>{encrypted ? t.signed.bannerNoSave : t.signed.banner}</span>
+        </div>
+      ) : null}
       {frozen.length > 0 ? (
         <div className="mg-doc-banner" role="status" title={overlayOnlyDetail(frozen)}>
           <Icon name="info" size={14} />

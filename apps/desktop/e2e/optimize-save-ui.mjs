@@ -4,7 +4,7 @@
  *   点红块按 Delete（改一处，不存）→ 文件 > 优化保存… → 状态栏“已存为“优化结果.pdf”，X MB，原来 Y MB” → 存出去的
  *   比原来小得多，原文件一个字节没动，标题栏还带着没保存的星号 → 另开实例看存出去的：三页，第 1 页没有红块、图还在。
  *   另开两个实例分别打开一份已签名的、一份加了密的（两个口令都是空的，不用输）文档：文件菜单里“优化保存…”灰着，
- *   悬停写原因。
+ *   悬停写原因；已签名的页面上方提示保存后签名怎么显示。
  *
  * 环境变量：
  *   MAGPDF_DESKTOP_BIN   被测的可执行文件，默认 target/release/magpdf-desktop.exe；引擎要在同一个目录
@@ -263,10 +263,15 @@ await withApp(output, {}, async (page) => {
   summary.colors = colors;
 });
 
-// 已签名的、加了密的做不了：一打开，文件菜单里这一项就灰着，悬停写原因
-for (const [name, bytes, reason] of [
-  ['签过名.pdf', signedPdf(), '已签名的文档不能优化：完整重写会让签名失效'],
-  ['加了密.pdf', encryptedPdf(), '加密的文档不能优化保存'],
+// 已签名的、加了密的做不了：一打开，文件菜单里这一项就灰着，悬停写原因。已签名的页面上方还有一条提示
+for (const [name, bytes, reason, banners] of [
+  [
+    '签过名.pdf',
+    signedPdf(),
+    '已签名的文档不能优化：完整重写会让签名失效',
+    ['本文档已签名。保存后，签名会显示为"签名后已修改"。'],
+  ],
+  ['加了密.pdf', encryptedPdf(), '加密的文档不能优化保存', []],
 ]) {
   const file = join(scratch, name);
   writeFileSync(file, bytes);
@@ -277,6 +282,9 @@ for (const [name, bytes, reason] of [
     });
     assert.equal(await item.isDisabled(), true, `${name} 的菜单项该灰着`);
     assert.equal(await item.getAttribute('title'), reason);
+    assert.deepEqual(await page.locator('.mg-doc-banner').allTextContents(), banners, name);
+    await page.keyboard.press('Escape');
+    if (banners.length > 0) await page.screenshot({ path: join(shots, 'signed-banner.png') });
   });
 }
 
