@@ -944,7 +944,11 @@ describe('属性面板：颜色', () => {
     const input = fillInput(view)!;
     expect(input.value).toBe('#cc3333');
     expect(view.textContent).toContain(t.properties.stroke);
-    expect(view.textContent).toContain('#000000');
+    // 这个修改入口只会改填充色：描边色照样读出来，框是灰的，也没有“无”按钮
+    const stroke = view.querySelector<HTMLInputElement>('#mg-stroke')!;
+    expect(stroke.value).toBe('#000000');
+    expect(stroke.disabled).toBe(true);
+    expect(view.querySelector(`[aria-label="${t.shapes.noFill}"]`)).toBeNull();
 
     type(input, '红色');
     press(input, 'Enter');

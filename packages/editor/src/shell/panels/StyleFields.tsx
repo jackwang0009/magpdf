@@ -6,7 +6,7 @@ import { t } from '../../i18n';
 import { keepsTextEditProps } from '../keepsTextEdit';
 
 /*
- * 字符面板、段落面板用的几个小控件：数值框、颜色框、开关按钮。
+ * 字符面板、段落面板、形状工具的选项栏、路径外观用的几个小控件：数值框、颜色框（可带“无”）、开关按钮。
  * 改已有文字的时候，回车或者离开输入框才生效；改新建文字的样式（`live`）写的数在范围里就立刻生效。
  * `keepsTextEdit` 为真时，控件在新建文字的编辑框开着时也能用，不会让编辑框交掉写了一半的字。
  */
@@ -132,7 +132,8 @@ export function StyleNumberField({
 
 export interface ColorInputProps {
   readonly label: string;
-  /** `#rrggbb`；读不到（没有填充色）时是空字符串，框置灰 */
+  readonly id?: string;
+  /** `#rrggbb`；读不到（没有填充色）时是空字符串 */
   readonly value: string;
   readonly disabled?: boolean;
   readonly keepsTextEdit?: boolean;
@@ -143,6 +144,7 @@ export interface ColorInputProps {
 /** 色块加 `#RRGGBB` 输入框（和属性面板里填充色那一行一样）：回车或离开输入框生效，写得不对的标红不收，Esc 放弃。 */
 export function ColorInput({
   label,
+  id,
   value,
   disabled = false,
   keepsTextEdit = false,
@@ -181,9 +183,11 @@ export function ColorInput({
           aria-hidden
         />
         <input
+          id={id}
           className={`mg-input mg-mono${bad ? ' mg-bad' : ''}`}
           aria-label={label}
           aria-invalid={bad ? true : undefined}
+          title={bad ? t.properties.colorInvalid : undefined}
           value={shown}
           spellCheck={false}
           disabled={disabled}
@@ -196,6 +200,64 @@ export function ColorInput({
         <p className="mg-check-line mg-bad" role="alert">
           <Icon name="close" size={12} /> {t.properties.colorInvalid}
         </p>
+      ) : null}
+    </div>
+  );
+}
+
+export interface PaintFieldProps {
+  /** “填充”“描边” */
+  readonly label: string;
+  /** “无填充”“无描边” */
+  readonly noneLabel: string;
+  readonly id?: string;
+  /** `#rrggbb`；“无”或者几个对象不一样时是空字符串 */
+  readonly value: string;
+  /** “无”按下着 */
+  readonly none: boolean;
+  /** 再去掉这一样，填充、描边就都没了 */
+  readonly noneDisabled: boolean;
+  readonly disabled?: boolean;
+  /** 填了一个颜色（取消“无”时给的也走这里） */
+  readonly onColor: (color: string) => void;
+  /** 按下“无”；不给时没有“无”按钮 */
+  readonly onNone?: () => void;
+  /** 再按一下“无”：换回颜色 */
+  readonly onRestore?: () => void;
+}
+
+/** 填充、描边一行：颜色框加“无”按钮。 */
+export function PaintField({
+  label,
+  noneLabel,
+  id,
+  value,
+  none,
+  noneDisabled,
+  disabled = false,
+  onColor,
+  onNone,
+  onRestore,
+}: PaintFieldProps) {
+  return (
+    <div className="mg-paint">
+      <ColorInput
+        label={label}
+        {...(id ? { id } : {})}
+        value={value}
+        disabled={disabled}
+        onCommit={onColor}
+      />
+      {onNone ? (
+        <StyleToggle
+          label={noneLabel}
+          pressed={none}
+          disabled={disabled || (!none && noneDisabled)}
+          {...(!none && noneDisabled ? { title: t.shapes.needPaint } : {})}
+          onToggle={none ? (onRestore ?? onNone) : onNone}
+        >
+          {t.shapes.none}
+        </StyleToggle>
       ) : null}
     </div>
   );

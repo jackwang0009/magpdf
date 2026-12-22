@@ -5,6 +5,8 @@ import {
   FONT_DOCUMENT_MAX_PAGES,
   FORM_EXPLODE_MAX_OBJECTS,
   IMAGE_CROP_MIN_MM,
+  LINE_WIDTH_MAX_PT,
+  LINE_WIDTH_MIN_PT,
   METHOD,
   RENDER_REGION_DPI_MAX,
   RENDER_REGION_DPI_MIN,
@@ -33,6 +35,7 @@ import type {
   EditDeleteParams,
   EditExplodeFormParams,
   EditExplodeFormResult,
+  EditInsertShapeParams,
   EditResult,
   EditReplaceImageParams,
   EditSetStyleParams,
@@ -54,6 +57,7 @@ import type {
   HistoryParams,
   ImageCropInfo,
   ImageInfo,
+  LineDash,
   ObjDetail,
   ObjGetParams,
   ObjImageCropParams,
@@ -74,6 +78,7 @@ import type {
   RenderThumbnailParams,
   RenderThumbnailResult,
   RpcError,
+  StyleDetail,
   SystemFont,
   TextBox,
   TextLineParams,
@@ -104,7 +109,7 @@ import {
   seamStripRect,
 } from '../document/seamGeometry';
 import { arrangeZOrderAbove } from '../document/zOrder';
-import { mmToPt, ptToMm } from '../geometry';
+import { mmToPt, ptToMm, rectFromPoints } from '../geometry';
 import { FakeTransport } from './fakeTransport';
 
 /**
@@ -143,7 +148,13 @@ export interface FakeObject {
   };
   /** 填充色、描边色（RGB，分量 0–1）；没有就是不填充、不描边 */
   fill?: readonly number[] | undefined;
-  readonly stroke?: readonly number[];
+  stroke?: readonly number[] | undefined;
+  /** 路径的线宽（pt，缺省 1）、线型（缺省实线）、不透明度（缺省 1） */
+  lineWidth?: number | undefined;
+  dash?: LineDash | undefined;
+  opacity?: number | undefined;
+  /** 形状工具画的路径：和组件一样算这次新加的 */
+  drawn?: boolean;
   /** 内容组（`kind` 为 `form`）里面的东西；没有这一项的内容组是空的。 */
   readonly form?: FakeForm;
   /** MagPDF 写的 OCR 文字层：`obj.list` 报 `ocrText`，不能拆开 */
@@ -651,6 +662,8 @@ export class FakeEngine {
         return this.reorder(params as EditZOrderParams);
       case METHOD.DOC_SAVE:
         return this.save(params as DocSaveParams);
+      case METHOD.EDIT_INSERT_SHAPE:
+        return this.insertShape(params as EditInsertShapeParams);
       case METHOD.COMP_PLACE:
         return this.place(params as CompPlaceParams);
       case METHOD.COMP_PLACE_IMAGE:
@@ -817,6 +830,8 @@ export class FakeEngine {
       ...(object.image ? { image: { ...object.image } } : {}),
       ...(object.ocrText ? { ocrText: true } : {}),
       ...(object.crop ? { cropped: true } : {}),
+      // 和引擎一样：画的图形的 bbox 不含描边，另说描边伸出来多少
+      ...(object.drawn && object.stroke ? { outset: object.lineWidth ?? 1 } : {}),
     }));
   }
 
@@ -914,29 +929,133 @@ export class FakeEngine {
     });
   }
 
-  /** 和真引擎一样只认填充色和图片印章、签名的不透明度，一次改一样。 */
+  /**
+   * 和真引擎一样一次改一样：填充色谁都认；描边、线宽、线型、去掉填充或描边只认路径；不透明度是路径的（0–1），或者
+   * 图片印章、签名的（0.3–1）。里面有不认的对象时整条不做。
+   */
   private setStyle(params: EditSetStyleParams): EditResult {
     const document = this.document(params.docId);
+    const given = [
+      params.fill,
+      params.opacity,
+      params.stroke,
+      params.noFill || null,
+      params.noStroke || null,
+      params.lineWidth,
+      params.dash,
+    ].filter((value) => value != null).length;
+    if (given === 0) throw invalid('没有给出要改的样式');
+    if (given > 1) throw invalid('一次只能改一种样式');
     if (params.opacity != null) {
-      if (params.fill) throw invalid('一次只能改一种样式');
-      return this.setOpacity(document, params.baseVersion, params.ids, params.opacity);
+      const targets = document.pages
+        .flatMap((page) => page.objects)
+        .filter((o) => params.ids.includes(o.id));
+      if (!targets.every(isPath)) {
+        return this.setOpacity(document, params.baseVersion, params.ids, params.opacity);
+      }
     }
-    if (!params.fill) throw invalid('没有给出要改的样式');
-    const fill = [...params.fill.components];
     const found = this.locate(document, params.baseVersion, params.ids);
     const objects = [...found.values()].flat();
-    const before = objects.map((o) => o.fill);
+    if (params.fill == null && !objects.every(isPath)) throw styleInvalid('只能改路径的样式');
+    const change = this.styleChange(params, objects);
+    const before = objects.map(({ fill, stroke, lineWidth, dash, opacity }) => ({
+      fill,
+      stroke,
+      lineWidth,
+      dash,
+      opacity,
+    }));
     return this.commit(document, {
-      label: `改 ${objects.length} 个对象的填充色`,
+      label: `改 ${objects.length} 个对象的${change.label}`,
       pages: [...found.keys()],
       forward: () => {
-        for (const object of objects) object.fill = fill;
+        for (const object of objects) Object.assign(object, change.patch);
       },
       backward: () =>
         objects.forEach((object, i) => {
-          object.fill = before[i];
+          Object.assign(object, before[i]);
         }),
     });
+  }
+
+  /** 这条命令往对象上改什么，历史记录里叫什么；改了之后会看不见、超出范围的不收。 */
+  private styleChange(
+    params: EditSetStyleParams,
+    objects: readonly FakeObject[],
+  ): { readonly label: string; readonly patch: Partial<FakeObject> } {
+    if (params.fill != null) {
+      return { label: '填充色', patch: { fill: [...params.fill.components] } };
+    }
+    if (params.stroke != null) {
+      return { label: '描边色', patch: { stroke: [...params.stroke.components] } };
+    }
+    if (params.noFill) {
+      if (objects.some((o) => !o.stroke)) throw styleInvalid('没有描边的路径不能去掉填充');
+      return { label: '填充色', patch: { fill: undefined } };
+    }
+    if (params.noStroke) {
+      if (objects.some((o) => !o.fill)) throw styleInvalid('没有填充的路径不能去掉描边');
+      return { label: '描边色', patch: { stroke: undefined } };
+    }
+    if (params.lineWidth != null) {
+      checkLineWidth(params.lineWidth);
+      return { label: '线宽', patch: { lineWidth: params.lineWidth } };
+    }
+    if (params.dash != null) {
+      if (params.dash === 'custom') throw invalid('线型不能写 custom');
+      return { label: '线型', patch: { dash: params.dash } };
+    }
+    const opacity = params.opacity ?? 1;
+    if (opacity < 0 || opacity > 1) throw styleInvalid('不透明度应在 0%–100% 之间');
+    return { label: '不透明度', patch: { opacity } };
+  }
+
+  /**
+   * 画一个形状：路径的包围盒和真引擎一样算上描边（线宽的一半）。坐标是页面显示出来的样子，这里换到 PDF 用户空间。
+   * 只能叠加内容的页上也能画。
+   */
+  private insertShape(params: EditInsertShapeParams): CompPlaceResult {
+    const document = this.document(params.docId);
+    this.checkVersion(document, params.baseVersion);
+    const page = this.page(params.docId, params.pageId);
+    const { shape, style, from, to } = params;
+    const line = shape === 'line';
+    if (!style.fill && !style.stroke) throw invalid('填充、描边至少要有一样');
+    if (line && !style.stroke) throw invalid('直线要有描边');
+    checkLineWidth(style.lineWidth);
+    if (style.dash === 'custom') throw invalid('线型不能写 custom');
+    if (style.opacity < 0 || style.opacity > 1) throw invalid('不透明度应在 0–1 之间');
+    const inside = ([x, y]: [number, number]) =>
+      x >= -0.01 && y >= -0.01 && x <= page.width + 0.01 && y <= page.height + 0.01;
+    if (!inside(from) || !inside(to)) throw invalid('坐标超出页面');
+    const box = rectFromPoints({ x: from[0], y: from[1] }, { x: to[0], y: to[1] });
+    if (line ? box.width === 0 && box.height === 0 : box.width === 0 || box.height === 0) {
+      throw invalid('形状太小');
+    }
+    const back = invertMatrix(displayMatrix({ cropBox: page.cropBox, rotate: page.rotate }))!;
+    const user = transformRect(back, box);
+    const id = Math.max(0, ...document.pages.flatMap((p) => p.objects.map((o) => o.id))) + 1;
+    const object: FakeObject = {
+      id,
+      kind: 'path',
+      bbox: [user.x, user.y, user.x + user.width, user.y + user.height],
+      ...(style.fill && !line ? { fill: [...style.fill.components] } : {}),
+      ...(style.stroke ? { stroke: [...style.stroke.components] } : {}),
+      lineWidth: style.lineWidth,
+      dash: style.dash,
+      opacity: style.opacity,
+      drawn: true,
+    };
+    const index = document.pages.indexOf(page);
+    const result = this.commit(document, {
+      label: '画形状',
+      pages: [index],
+      forward: () => page.objects.push(object),
+      backward: () => {
+        page.objects = page.objects.filter((o) => o !== object);
+      },
+    });
+    return { compId: id, version: result.version, checks: [] };
   }
 
   /**
@@ -1709,19 +1828,7 @@ export class FakeEngine {
     return params.ids.map((id) => {
       const object = document.pages.flatMap((page) => page.objects).find((o) => o.id === id);
       if (!object) throw { code: ERROR_CODE.E_OBJECT_NOT_FOUND, message: '对象不存在' };
-      if (params.detail === 'style') {
-        const rgb = (components: readonly number[]) => ({
-          space: 'rgb' as const,
-          components: [...components],
-        });
-        return {
-          id,
-          style: {
-            ...(object.fill ? { fill: rgb(object.fill) } : {}),
-            ...(object.stroke ? { stroke: rgb(object.stroke) } : {}),
-          },
-        };
-      }
+      if (params.detail === 'style') return { id, style: styleDetail(object) };
       const text = object.kind === 'text' && !object.comp ? object.text : undefined;
       if (!text) return { id };
       return {
@@ -2105,10 +2212,43 @@ export class FakeEngine {
   }
 }
 
-/** 这次会话新加的对象（组件、置入的图片）：只能叠加内容的页上也能改。套打底图是文件里本来就有的。 */
+/** 这次会话新加的对象（组件、置入的图片、画的形状）：只能叠加内容的页上也能改。套打底图是文件里本来就有的。 */
 function isAdded(object: FakeObject): boolean {
   if (object.backdrop || object.original) return false;
-  return object.comp !== undefined || object.image !== undefined;
+  return object.comp !== undefined || object.image !== undefined || object.drawn === true;
+}
+
+/** 能改样式的路径：组件画出来的不算。 */
+function isPath(object: FakeObject): boolean {
+  return object.kind === 'path' && !object.comp;
+}
+
+/** `obj.get` 的样子：颜色（RGB）；路径另外给线宽、线型（描边的才有）和不透明度。 */
+function styleDetail(object: FakeObject): StyleDetail {
+  const rgb = (components: readonly number[]) => ({
+    space: 'rgb' as const,
+    components: [...components],
+  });
+  return {
+    ...(object.fill ? { fill: rgb(object.fill) } : {}),
+    ...(object.stroke ? { stroke: rgb(object.stroke) } : {}),
+    ...(isPath(object) && object.stroke
+      ? { lineWidth: object.lineWidth ?? 1, dash: object.dash ?? 'solid' }
+      : {}),
+    ...(isPath(object) ? { opacity: object.opacity ?? 1 } : {}),
+  };
+}
+
+function checkLineWidth(width: number): void {
+  // 线宽在协议里是 f32，0.1 这样的数收发之后差一点点
+  if (!(width >= LINE_WIDTH_MIN_PT - 1e-6 && width <= LINE_WIDTH_MAX_PT + 1e-6)) {
+    throw styleInvalid(`线宽应在 ${LINE_WIDTH_MIN_PT}–${LINE_WIDTH_MAX_PT} pt 之间`);
+  }
+}
+
+/** 改样式被拒绝：和真引擎一样 `message` 是给用户看的原因。 */
+function styleInvalid(message: string): RpcError {
+  return { code: ERROR_CODE.E_INVALID_ARGUMENT, message };
 }
 
 function invalid(detail: string): RpcError {

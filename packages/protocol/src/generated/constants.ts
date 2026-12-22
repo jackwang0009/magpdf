@@ -36,6 +36,7 @@ export const METHOD = {
   EDIT_EXPLODE_FORM: 'edit.explodeForm',
   EDIT_CROP_IMAGE: 'edit.cropImage',
   EDIT_REPLACE_IMAGE: 'edit.replaceImage',
+  EDIT_INSERT_SHAPE: 'edit.insertShape',
   PAGE_ROTATE: 'page.rotate',
   PAGE_SET_CROP_BOX: 'page.setCropBox',
   PAGE_DELETE: 'page.delete',
@@ -126,6 +127,8 @@ export const OBJ_LIST_MAX = 2000 as const;
 export const SEAM_SEAL_MAX_PAGES = 200 as const;
 export const FIELD_NAME_MAX_CHARS = 40 as const;
 export const IMAGE_CROP_MIN_MM = 1 as const;
+export const LINE_WIDTH_MIN_PT = 0.1 as const;
+export const LINE_WIDTH_MAX_PT = 50 as const;
 export const TAB_ORDER_MAX = 500 as const;
 export const EXPORT_MAX_PIXELS = 70000000 as const;
 export const CALIBRATION_CROSS_MM = 20 as const;

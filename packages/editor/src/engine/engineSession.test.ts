@@ -1312,7 +1312,12 @@ describe('EngineSession：调整层级', () => {
 describe('EngineSession：颜色', () => {
   it('读颜色换成 #rrggbb；改填充色发 edit.setStyle（RGB，分量 0–1），引擎改了再读是新的', async () => {
     const { engine, editor } = await attached();
-    await expect(editor.readStyle('p0-3')).resolves.toEqual({ fill: '#cc3333', stroke: null });
+    // 路径另外读得到不透明度（没有描边的没有线宽、线型）
+    await expect(editor.readStyle('p0-3')).resolves.toEqual({
+      fill: '#cc3333',
+      stroke: null,
+      opacity: 1,
+    });
     expect(engine.transport.sent(METHOD.OBJ_GET)).toEqual([
       { docId: 1, ids: [3], detail: 'style' },
     ]);
@@ -1323,7 +1328,11 @@ describe('EngineSession：颜色', () => {
     }[];
     expect(sent).toMatchObject({ docId: 1, baseVersion: 0, ids: [3] });
     expect(sent!.fill.components.map((c) => Math.round(c * 255))).toEqual([0x1a, 0x6f, 0xd0]);
-    await expect(editor.readStyle('p0-3')).resolves.toEqual({ fill: '#1a6fd0', stroke: null });
+    await expect(editor.readStyle('p0-3')).resolves.toEqual({
+      fill: '#1a6fd0',
+      stroke: null,
+      opacity: 1,
+    });
 
     // 写得不对的、只能叠加内容的页上原有的对象，都不发
     editor.setFill(['p0-3'], 'red');

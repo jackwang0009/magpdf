@@ -76,6 +76,62 @@ impl TextRenderMode {
     }
 }
 
+/// 路径怎么填充，对应 `FPDF_FILLMODE_*`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FillMode {
+    /// 不填充
+    None,
+    /// 奇偶规则（`f*`）
+    EvenOdd,
+    /// 非零缠绕（`f`）
+    Winding,
+}
+
+impl FillMode {
+    fn raw(self) -> c_int {
+        let mode = match self {
+            Self::None => raw::FPDF_FILLMODE_NONE,
+            Self::EvenOdd => raw::FPDF_FILLMODE_ALTERNATE,
+            Self::Winding => raw::FPDF_FILLMODE_WINDING,
+        };
+        mode as c_int
+    }
+}
+
+/// 线帽（`J`），对应 `FPDF_LINECAP_*`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LineCap {
+    Butt,
+    Round,
+    Square,
+}
+
+/// 线段接头（`j`），对应 `FPDF_LINEJOIN_*`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LineJoin {
+    Miter,
+    Round,
+    Bevel,
+}
+
+/// 路径里的一段：`MoveTo` 起一条子路径，`LineTo` 画到这一点，曲线是连着的三个 `BezierTo`（两个控制点、终点）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentKind {
+    MoveTo,
+    LineTo,
+    BezierTo,
+}
+
+/// 路径上的一个点（对象自己的坐标，还没乘对象矩阵）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PathSegment {
+    pub kind: SegmentKind,
+    pub x: f32,
+    pub y: f32,
+    /// 画完这一点接着闭合子路径（`h`）
+    pub close: bool,
+}
+
 /// 页面上的一个对象（文字、路径、图像、渐变或 Form XObject）。
 ///
 /// 非拥有句柄：对象归页面（或其所在的 Form）所有，寿命由 `'page` 约束。
@@ -132,13 +188,165 @@ impl PageObject<'_> {
 
     /// 路径怎么画：（填不填充，描不描边）。非路径对象返回 `None`。
     pub fn path_draw_mode(&self) -> Option<(bool, bool)> {
+        self.path_modes()
+            .map(|(fill, stroke)| (fill != FillMode::None, stroke))
+    }
+
+    /// 路径的填充规则和描不描边。非路径对象返回 `None`。
+    pub fn path_modes(&self) -> Option<(FillMode, bool)> {
         if self.kind() != ObjectKind::Path {
             return None;
         }
         let (mut fill, mut stroke): (c_int, raw::FPDF_BOOL) = (0, 0);
         // SAFETY: handle 是有效的路径对象，两个输出指针有效。
         let ok = unsafe { raw::FPDFPath_GetDrawMode(self.handle, &mut fill, &mut stroke) };
-        (ok != 0).then_some((fill != 0, stroke != 0))
+        if ok == 0 {
+            return None;
+        }
+        let fill = match u32::try_from(fill).unwrap_or(raw::FPDF_FILLMODE_NONE) {
+            raw::FPDF_FILLMODE_ALTERNATE => FillMode::EvenOdd,
+            raw::FPDF_FILLMODE_WINDING => FillMode::Winding,
+            _ => FillMode::None,
+        };
+        Some((fill, stroke != 0))
+    }
+
+    /// 改路径的画法（`FPDFPath_SetDrawMode`）：填充规则，描不描边。非路径对象报错。
+    pub fn set_draw_mode(&self, fill: FillMode, stroke: bool) -> Result<()> {
+        if self.kind() != ObjectKind::Path {
+            return Err(Error::PageObject);
+        }
+        // SAFETY: handle 是有效的路径对象，填充规则取 PDFium 定义的值。
+        let ok = unsafe {
+            raw::FPDFPath_SetDrawMode(self.handle, fill.raw(), raw::FPDF_BOOL::from(stroke))
+        };
+        ok_or_page_object(ok)
+    }
+
+    /// 线宽，对象自己的坐标里（还没乘对象矩阵）。
+    pub fn stroke_width(&self) -> Option<f32> {
+        let mut width = 0f32;
+        // SAFETY: handle 有效，width 是有效的输出位置。
+        let ok = unsafe { raw::FPDFPageObj_GetStrokeWidth(self.handle, &mut width) };
+        (ok != 0).then_some(width)
+    }
+
+    /// 改线宽（`w`），不能是负的。这几个改画法的接口不重算包围盒，插回页面（或 [`PageObject::mark_modified`]）时才算。
+    pub fn set_stroke_width(&self, width: f32) -> Result<()> {
+        if !width.is_finite() {
+            return Err(Error::PageObject);
+        }
+        // SAFETY: handle 有效。
+        ok_or_page_object(unsafe { raw::FPDFPageObj_SetStrokeWidth(self.handle, width) })
+    }
+
+    /// 线帽（`J`）。
+    pub fn line_cap(&self) -> Option<LineCap> {
+        // SAFETY: handle 有效。
+        let cap = unsafe { raw::FPDFPageObj_GetLineCap(self.handle) };
+        match u32::try_from(cap).ok()? {
+            raw::FPDF_LINECAP_BUTT => Some(LineCap::Butt),
+            raw::FPDF_LINECAP_ROUND => Some(LineCap::Round),
+            raw::FPDF_LINECAP_PROJECTING_SQUARE => Some(LineCap::Square),
+            _ => None,
+        }
+    }
+
+    pub fn set_line_cap(&self, cap: LineCap) -> Result<()> {
+        let cap = match cap {
+            LineCap::Butt => raw::FPDF_LINECAP_BUTT,
+            LineCap::Round => raw::FPDF_LINECAP_ROUND,
+            LineCap::Square => raw::FPDF_LINECAP_PROJECTING_SQUARE,
+        };
+        // SAFETY: handle 有效，线帽取 PDFium 定义的值。
+        ok_or_page_object(unsafe { raw::FPDFPageObj_SetLineCap(self.handle, cap as c_int) })
+    }
+
+    /// 线段接头（`j`）。
+    pub fn line_join(&self) -> Option<LineJoin> {
+        // SAFETY: handle 有效。
+        let join = unsafe { raw::FPDFPageObj_GetLineJoin(self.handle) };
+        match u32::try_from(join).ok()? {
+            raw::FPDF_LINEJOIN_MITER => Some(LineJoin::Miter),
+            raw::FPDF_LINEJOIN_ROUND => Some(LineJoin::Round),
+            raw::FPDF_LINEJOIN_BEVEL => Some(LineJoin::Bevel),
+            _ => None,
+        }
+    }
+
+    pub fn set_line_join(&self, join: LineJoin) -> Result<()> {
+        let join = match join {
+            LineJoin::Miter => raw::FPDF_LINEJOIN_MITER,
+            LineJoin::Round => raw::FPDF_LINEJOIN_ROUND,
+            LineJoin::Bevel => raw::FPDF_LINEJOIN_BEVEL,
+        };
+        // SAFETY: handle 有效，接头取 PDFium 定义的值。
+        ok_or_page_object(unsafe { raw::FPDFPageObj_SetLineJoin(self.handle, join as c_int) })
+    }
+
+    /// 虚线数组和起始相位（`d`），实线是空数组。
+    pub fn dash(&self) -> Option<(Vec<f32>, f32)> {
+        // SAFETY: handle 有效。
+        let count = unsafe { raw::FPDFPageObj_GetDashCount(self.handle) };
+        let mut pattern = vec![0f32; usize::try_from(count).ok()?];
+        if !pattern.is_empty() {
+            // SAFETY: handle 有效，pattern 有 count 个位置。
+            let ok = unsafe {
+                raw::FPDFPageObj_GetDashArray(self.handle, pattern.as_mut_ptr(), pattern.len())
+            };
+            if ok == 0 {
+                return None;
+            }
+        }
+        let mut phase = 0f32;
+        // SAFETY: handle 有效，phase 是有效的输出位置。
+        let ok = unsafe { raw::FPDFPageObj_GetDashPhase(self.handle, &mut phase) };
+        (ok != 0).then_some((pattern, phase))
+    }
+
+    pub fn set_dash(&self, pattern: &[f32], phase: f32) -> Result<()> {
+        // SAFETY: handle 有效；pattern 在调用期间有效，长度和传进去的个数一致（个数为 0 时 PDFium 不读指针）。
+        let ok = unsafe {
+            raw::FPDFPageObj_SetDashArray(self.handle, pattern.as_ptr(), pattern.len(), phase)
+        };
+        ok_or_page_object(ok)
+    }
+
+    /// 路径上的点，按画的先后（`FPDFPath_GetPathSegment`），对象自己的坐标。非路径对象、读不出来返回 `None`。
+    pub fn path_segments(&self) -> Option<Vec<PathSegment>> {
+        if self.kind() != ObjectKind::Path {
+            return None;
+        }
+        // SAFETY: handle 是有效的路径对象。
+        let count = unsafe { raw::FPDFPath_CountSegments(self.handle) };
+        (0..count.max(0))
+            .map(|index| {
+                // SAFETY: index 在 [0, CountSegments) 里；返回的线段归路径对象，不需要释放。
+                let segment = unsafe { raw::FPDFPath_GetPathSegment(self.handle, index) };
+                if segment.is_null() {
+                    return None;
+                }
+                let (mut x, mut y) = (0f32, 0f32);
+                // SAFETY: segment 有效，x、y 是有效的输出位置。
+                let read = unsafe { raw::FPDFPathSegment_GetPoint(segment, &mut x, &mut y) };
+                // SAFETY: segment 有效。
+                let kind = unsafe { raw::FPDFPathSegment_GetType(segment) };
+                // SAFETY: segment 有效。
+                let close = unsafe { raw::FPDFPathSegment_GetClose(segment) };
+                let kind = match u32::try_from(kind).ok()? {
+                    raw::FPDF_SEGMENT_MOVETO => SegmentKind::MoveTo,
+                    raw::FPDF_SEGMENT_LINETO => SegmentKind::LineTo,
+                    raw::FPDF_SEGMENT_BEZIERTO => SegmentKind::BezierTo,
+                    _ => return None,
+                };
+                (read != 0).then_some(PathSegment {
+                    kind,
+                    x,
+                    y,
+                    close: close != 0,
+                })
+            })
+            .collect()
     }
 
     /// 对象在页面坐标里的包围盒。
@@ -191,8 +399,8 @@ impl PageObject<'_> {
 
     /// 在现有矩阵上叠加一个变换。
     ///
-    /// 使用 `FPDFPageObj_Transform`（六个 double）：对路径对象会变换路径点本身，
-    /// `TransformF`/`SetMatrix` 只改矩阵，部分 PDFium 版本渲染与 `GenerateContent` 仍按原路径点输出。
+    /// 使用 `FPDFPageObj_Transform`（六个 double），改过的对象会被置脏。路径对象只把矩阵接到对象矩阵上，
+    /// 路径点不动：线宽、虚线跟着矩阵一起缩放。
     pub fn transform(&self, matrix: Matrix) -> Result<()> {
         // SAFETY: handle 有效；该 API 无返回值。
         unsafe {
@@ -485,6 +693,14 @@ pub struct ClipPoint {
     pub starts: bool,
     /// 贝塞尔曲线上的点（控制点或终点）。
     pub curve: bool,
+}
+
+fn ok_or_page_object(ok: raw::FPDF_BOOL) -> Result<()> {
+    if ok == 0 {
+        Err(Error::PageObject)
+    } else {
+        Ok(())
+    }
 }
 
 fn to_rgba(r: c_uint, g: c_uint, b: c_uint, a: c_uint) -> Rgba {

@@ -153,6 +153,43 @@
   width: 56px;
   text-align: right;
 }
+/* 形状工具：标签加控件一组，控件按栏高收窄 */
+.mg-option-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.mg-options .mg-color-field,
+.mg-options .mg-props-number {
+  width: 96px;
+  min-height: 22px;
+}
+.mg-options .mg-shape-number .mg-props-number {
+  width: 76px;
+}
+.mg-options .mg-style-button {
+  width: 24px;
+  height: 22px;
+}
+/* 选项栏只有一行高，写错的原因不在下面另起一行（框标红，鼠标停上去看得到，读屏软件照样读） */
+.mg-options .mg-check-line {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+/* 颜色框后面跟着“无”按钮 */
+.mg-paint {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+}
+.mg-paint > .mg-style-field {
+  flex: 1;
+}
 
 /* ---- 主体 ---- */
 .mg-body {
@@ -293,13 +330,25 @@
 .mg-swatch-fill {
   left: 0;
   top: 0;
-  background: var(--mg-text);
 }
+/* 描边的色块是个空心框，框的颜色就是描边色 */
 .mg-swatch-stroke {
   right: 0;
   bottom: 0;
-  background: var(--mg-canvas-backdrop);
-  box-shadow: 0 0 0 1px var(--mg-line);
+  border-width: 4px;
+  background: var(--mg-panel);
+  box-shadow: 0 0 0 1px var(--mg-handle-fill);
+}
+/* “无”：白底上一道红斜线 */
+.mg-swatch.mg-none {
+  border-width: 1px;
+  background: linear-gradient(
+      to top right,
+      transparent calc(50% - 1px),
+      var(--mg-danger) calc(50% - 1px) calc(50% + 1px),
+      transparent calc(50% + 1px)
+    )
+    var(--mg-handle-fill);
 }
 
 /* ---- 面板内部 ---- */

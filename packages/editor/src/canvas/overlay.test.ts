@@ -44,6 +44,7 @@ function scene(overrides: Partial<OverlayScene>): OverlayScene {
     fields: [],
     badges: [],
     boxPreview: null,
+    shape: null,
     rotation: null,
     scrollbars: { vertical: null, horizontal: null },
     statsText: null,
@@ -168,5 +169,44 @@ describe('叠加层：裁剪框', () => {
     expect(count('fill')).toBe(1);
     expect(count('rect')).toBeGreaterThanOrEqual(2);
     expect(count('strokeRect')).toBe(1);
+  });
+});
+
+describe('叠加层：形状工具拖着画的形状', () => {
+  const shape = {
+    kind: 'rect' as const,
+    from: { x: 100, y: 100 },
+    to: { x: 40, y: 60 },
+    fill: '#ff0000',
+    stroke: '#000000',
+    lineWidth: 2,
+    dash: [] as readonly number[],
+    dotted: false,
+    radius: 0,
+  };
+
+  it('照形状画：矩形、圆角矩形、椭圆、直线；直线不填充', () => {
+    for (const [kind, call] of [
+      ['rect', 'rect'],
+      ['roundRect', 'roundRect'],
+      ['ellipse', 'ellipse'],
+      ['line', 'lineTo'],
+    ] as const) {
+      const { ctx, count } = recordingContext();
+      drawOverlay(ctx, scene({ shape: { ...shape, kind, radius: 4 } }));
+      expect(count(call)).toBeGreaterThanOrEqual(1);
+      expect(count('fill')).toBe(kind === 'line' ? 0 : 1);
+      expect(count('stroke')).toBe(1);
+    }
+  });
+
+  it('“无填充”“无描边”时不画那一样', () => {
+    const noFill = recordingContext();
+    drawOverlay(noFill.ctx, scene({ shape: { ...shape, fill: null } }));
+    expect(noFill.count('fill')).toBe(0);
+    const noStroke = recordingContext();
+    drawOverlay(noStroke.ctx, scene({ shape: { ...shape, stroke: null } }));
+    expect(noStroke.count('stroke')).toBe(0);
+    expect(noStroke.count('fill')).toBe(1);
   });
 });

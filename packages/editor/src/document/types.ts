@@ -119,6 +119,11 @@ export interface PageObject {
    */
   readonly cropped?: boolean;
   /**
+   * 形状工具画的图形：描边伸出 `bbox` 外面多少（pt），这时 `bbox` 是图形本身的外框，不含线宽。点选、估算画出来的
+   * 范围时要放大这么多。别的对象没有，`bbox` 已经包着描边。
+   */
+  readonly outset?: number;
+  /**
    * 本次打开以后新加的对象（置入的组件）。只能叠加内容的页上，原有的对象不能改，新加的可以（方案 2.3）。
    */
   readonly added?: boolean;

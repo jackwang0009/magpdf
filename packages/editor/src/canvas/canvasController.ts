@@ -1,4 +1,5 @@
 import { TAB_ORDER_MAX } from '@magpdf/protocol';
+import type { ShapeKind } from '@magpdf/protocol';
 import { metrics, palette } from '@magpdf/ui';
 import {
   COMPONENT_DRAG_TYPE,
@@ -25,6 +26,14 @@ import {
   translationMatrix,
 } from '../document/pageSpace';
 import type { Matrix } from '../document/pageSpace';
+import {
+  cornerRadius,
+  dashPattern,
+  defaultShapeGeometry,
+  SHAPE_KINDS,
+  shapePaint,
+  shapeRequest,
+} from '../document/shapes';
 import { boxSettings, roundBoxLength } from '../document/textBox';
 import { newTextValues, sameTextStyle, textStyleOf } from '../document/textStyle';
 import type { TextStyle } from '../document/textStyle';
@@ -79,7 +88,7 @@ import { FrameStats, formatMs } from './frameStats';
 import { GlTileRenderer, parseCssColor } from './glRenderer';
 import { MockTileProvider } from './mockTileProvider';
 import { badgeRect, drawOverlay } from './overlay';
-import type { FieldBadge, FieldMark, OverlayScene } from './overlay';
+import type { FieldBadge, FieldMark, OverlayScene, ShapePreview } from './overlay';
 import { computeRenderPlan } from './renderPlan';
 import type { RenderPlan, TileRequestSpec } from './renderPlan';
 import { TextBoxField, TEXT_BOX_BORDER, TEXT_BOX_INSET, engineAscentEm } from './textBoxEdit';
@@ -561,6 +570,19 @@ export class CanvasController {
     return false;
   }
 
+  /**
+   * Shift、Alt 按下或放开：拖着画形状时立刻生效。返回 true 表示这个键归画布用了（拦下默认行为，别让 Alt
+   * 去开菜单）。
+   */
+  handleModifiers(event: KeyboardEvent): boolean {
+    if (this.tools.effective !== 'shape') return false;
+    this.applyEffects(
+      this.tools.modifiers({ shift: event.shiftKey, alt: event.altKey }, this.toolContext()),
+    );
+    this.invalidate();
+    return true;
+  }
+
   /** 工具切换由 store 驱动；这里同步状态机并取消进行中的交互 */
   syncTool(tool: ToolId): void {
     this.applyEffects(this.tools.setActiveTool(tool, this.toolContext()));
@@ -719,6 +741,8 @@ export class CanvasController {
       this.syncTool(state.activeTool);
     }
     if (state.placing !== previous.placing) this.updateCursor();
+    // 拖着画的时候改了形状的样子：预览跟着变
+    if (state.shapeSettings !== previous.shapeSettings) this.invalidate();
     if (state.showFrameStats !== previous.showFrameStats) {
       this.stats.reset();
       this.lastStatsPush = 0;
@@ -925,7 +949,9 @@ export class CanvasController {
       hover: hoverRect,
       selected: selectedRects,
       selectionBox,
+      // 形状工具在用时不画控制点：按在上面是画下一个，不是缩放
       handles:
+        state.activeTool !== 'shape' &&
         !layered &&
         !hasFrozenObject(
           {
@@ -946,6 +972,7 @@ export class CanvasController {
       fields: marks.fields,
       badges: marks.badges,
       boxPreview: this.overlay?.box ? docRectToScreen(view, this.overlay.box) : null,
+      shape: this.overlay?.shape ? this.shapePreview(this.overlay.shape) : null,
       rotation: this.overlay?.rotation ?? null,
       scrollbars: this.scrollbars(view, vp),
       statsText: summary
@@ -958,6 +985,27 @@ export class CanvasController {
         : null,
     };
     drawOverlay(ctx, scene);
+  }
+
+  /** 形状工具拖着画的样子：按形状设置的颜色、线宽、线型，换成屏幕像素。 */
+  private shapePreview(shape: NonNullable<InteractionOverlay['shape']>): ShapePreview {
+    const view = this.view;
+    const scale = cssPxPerPt(view.zoom);
+    const settings = this.store.getState().shapeSettings;
+    const { fill, stroke } = shapePaint({ ...settings, shape: shape.kind });
+    return {
+      kind: shape.kind,
+      from: docToScreen(view, shape.from),
+      to: docToScreen(view, shape.to),
+      fill,
+      stroke,
+      // 缩得很小时线也至少画一个设备像素，看得见
+      lineWidth: Math.max(1 / this.dpr, settings.lineWidth * scale),
+      dash: dashPattern(settings.dash, settings.lineWidth * scale),
+      dotted: settings.dash === 'dotted',
+      radius:
+        cornerRadius(settings.radius, shape.to.x - shape.from.x, shape.to.y - shape.from.y) * scale,
+    };
   }
 
   /**
@@ -1997,14 +2045,25 @@ export class CanvasController {
 
   private readonly onDrop = (event: DragEvent): void => {
     const kind = event.dataTransfer?.getData(COMPONENT_DRAG_TYPE);
-    if (!this.document || !kind || !isPlaceable(kind)) return;
+    const shape = SHAPE_KINDS.find((item) => item === kind);
+    if (!this.document || !kind || (!shape && !isPlaceable(kind))) return;
     event.preventDefault();
     this.store.getState().activateDocument(this.documentId);
     const screen = this.screenPoint(event);
     if (screen.x < 0 || screen.y < 0) return;
-    this.placeComponent(kind, screen);
+    if (shape) this.placeShape(shape, screen);
+    else if (isPlaceable(kind)) this.placeComponent(kind, screen);
     this.store.getState().setPlacing(null);
   };
+
+  /** 从组件面板拖过来的形状：默认尺寸，左上角（线的左端）放在这一点。点在页面外面时什么也不做。 */
+  private placeShape(shape: ShapeKind, screen: Point): void {
+    const hit = this.layout.pageAtPoint(screenToDoc(this.view, screen));
+    if (!hit) return;
+    const { from, to } = defaultShapeGeometry(shape, hit.local, this.layout.pageSize(hit.index));
+    this.insertShape(hit.index, shape, from, to);
+    this.invalidate();
+  }
 
   /** 把组件的左上角放在屏幕上这一点。点在页面外面时什么也不做，返回 false。 */
   private placeComponent(placement: Placement, screen: Point): boolean {
@@ -2320,6 +2379,7 @@ export class CanvasController {
       docToScreen: (p) => docToScreen(view, p),
       screenToDoc: (p) => screenToDoc(view, p),
       options: this.store.getState().toolOptions,
+      shapeKind: this.store.getState().shapeSettings.shape,
     };
   }
 
@@ -2437,6 +2497,9 @@ export class CanvasController {
           if (this.editor?.cropPage) this.editor.cropPage(effect.page, effect.rect);
           else state.setStatusMessage(t.status.cropUnavailable);
           break;
+        case 'insertShape':
+          this.insertShape(effect.page, effect.shape, effect.from, effect.to);
+          break;
         case 'editText': {
           if (this.commitOnly) break;
           const target = this.objectById(effect.id);
@@ -2463,6 +2526,16 @@ export class CanvasController {
           break;
       }
     }
+  }
+
+  /** 画一个形状，样子照现在的形状设置。模拟文档画不了。 */
+  private insertShape(page: number, shape: ShapeKind, from: Point, to: Point): void {
+    const state = this.store.getState();
+    if (!this.editor?.insertShape) {
+      state.setStatusMessage(t.status.shapeUnavailable);
+      return;
+    }
+    this.editor.insertShape(page, shapeRequest({ ...state.shapeSettings, shape }, from, to));
   }
 
   private updateCursor(): void {

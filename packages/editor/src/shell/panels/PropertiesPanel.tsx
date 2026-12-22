@@ -25,6 +25,7 @@ import { useEditorHost } from '../editorHost';
 import { MmField } from '../MmField';
 import { ComponentParamsForm } from './ComponentParamsForm';
 import { objectTypeIcons } from './objectTypeIcons';
+import { PathStyleSection } from './PathStyleSection';
 import { ShellContext } from '../shellContext';
 import { isSeamPart } from '../../document/objectLabel';
 import { PanelFrame } from './PanelFrame';
@@ -62,6 +63,18 @@ export function PropertiesPanel() {
         <Icon name="lock" size={12} /> {t.overlayOnly.properties}
       </p>
     ) : null;
+  // 选中的全是路径（不是组件）时能改外观；几个一起改，里面有别的对象时引擎整条不收，这里就不给改
+  const appearance = objects.every(({ o }) => o.type === 'path' && !o.component) ? (
+    <PathStyleSection
+      // 换了选区重新读
+      key={`${doc.snapshot.id}|${objects.map(({ o }) => o.id).join(' ')}`}
+      ids={objects.map(({ o }) => o.id)}
+      mockStyles={objects.map(({ o }) => mockStyle(o))}
+      documentId={doc.snapshot.id}
+      version={doc.snapshot.version}
+      readOnly={frozen.length > 0}
+    />
+  ) : null;
   if (objects.length > 1) {
     return (
       <PanelFrame className="mg-properties-panel">
@@ -69,6 +82,7 @@ export function PropertiesPanel() {
         <p className="mg-empty">
           {t.properties.multiSelection.replace('{n}', String(objects.length))}
         </p>
+        {appearance}
       </PanelFrame>
     );
   }
@@ -211,7 +225,8 @@ export function PropertiesPanel() {
           <p className="mg-props-hint">{t.properties.componentSizeHint}</p>
         ) : null}
       </PropertySection>
-      {object.component || object.type === 'component' ? null : (
+      {appearance}
+      {object.component || object.type === 'component' || object.type === 'path' ? null : (
         <ColorFields
           // 文档版本变了（改了颜色、撤销了）重新读一遍
           key={`color|${object.id}|${doc.snapshot.version}`}
@@ -607,14 +622,22 @@ function RotateField({
 /** 模拟文档的颜色：方块的填充和描边，文字、文字条的颜色。字符面板读原有文字的颜色也用它。 */
 export function mockStyle(object: PageObject): StyleInfo {
   const look = object.appearance;
-  if (look?.kind === 'rect') return { fill: look.fill ?? null, stroke: look.stroke ?? null };
+  if (look?.kind === 'rect') {
+    const stroke = look.stroke ?? null;
+    return {
+      fill: look.fill ?? null,
+      stroke,
+      ...(stroke ? { lineWidth: look.strokeWidth ?? 1, dash: 'solid' as const } : {}),
+      opacity: 1,
+    };
+  }
   if (look?.kind === 'text' || look?.kind === 'textBars') return { fill: look.color, stroke: null };
   return { fill: null, stroke: null };
 }
 
 /**
- * 颜色：填充色能改（回车或离开输入框生效），描边色只显示。不填充也不描边的对象（图像等）不显示这一节。
- * 引擎打开的文档向引擎读，模拟文档用外观里的颜色。
+ * 文字等的颜色（路径另有 {@link PathStyleSection}）：填充色能改（回车或离开输入框生效），描边色只显示。不填充也不
+ * 描边的对象（图像等）不显示这一节。引擎打开的文档向引擎读，模拟文档用外观里的颜色。
  */
 function ColorFields({
   object,

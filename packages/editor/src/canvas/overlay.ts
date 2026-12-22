@@ -1,6 +1,7 @@
+import type { ShapeKind } from '@magpdf/protocol';
 import { fontFamily, metrics, palette } from '@magpdf/ui';
 import type { Point, Rect, Size } from '../geometry';
-import { handleCenters } from '../tools/handles';
+import { visibleHandles } from '../tools/handles';
 import { rulerTicks } from './rulers';
 
 /**
@@ -43,11 +44,30 @@ export interface OverlayScene {
   readonly badges: readonly FieldBadge[];
   /** 文字工具拖出来的框、改着的文本框 */
   readonly boxPreview: Rect | null;
+  /** 形状工具拖着画的形状 */
+  readonly shape: ShapePreview | null;
   readonly rotation: number | null;
   /** 滚动条滑块（右侧、底部） */
   readonly scrollbars: { readonly vertical: Rect | null; readonly horizontal: Rect | null };
   /** 右下角的帧时间文字（可选） */
   readonly statsText: string | null;
+}
+
+/** 拖着画的形状，位置、线宽、虚线、圆角都已经换成屏幕像素。 */
+export interface ShapePreview {
+  readonly kind: ShapeKind;
+  /** 直线是两头，别的是外框的两个对角 */
+  readonly from: Point;
+  readonly to: Point;
+  /** `#rrggbb`；null 是不画 */
+  readonly fill: string | null;
+  readonly stroke: string | null;
+  readonly lineWidth: number;
+  /** 虚线的实、空长度，空数组是实线 */
+  readonly dash: readonly number[];
+  /** 点线用圆头线帽画圆点 */
+  readonly dotted: boolean;
+  readonly radius: number;
 }
 
 /**
@@ -138,6 +158,8 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, scene: OverlayScene):
   ctx.globalAlpha = 1;
   ctx.setLineDash([]);
 
+  if (scene.shape) drawShape(ctx, scene.shape);
+
   // 悬停
   if (scene.hover) {
     ctx.strokeStyle = palette.accent;
@@ -176,7 +198,7 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, scene: OverlayScene):
     ctx.lineWidth = metrics.selectionStroke;
     strokeCrisp(ctx, box);
     const size = metrics.handleSize;
-    for (const handle of scene.handles ? handleCenters(box) : []) {
+    for (const handle of scene.handles ? visibleHandles(box) : []) {
       const hx = Math.round(handle.center.x) - Math.floor(size / 2) - 0.5;
       const hy = Math.round(handle.center.y) - Math.floor(size / 2) - 0.5;
       ctx.fillStyle = palette.handleFill;
@@ -401,6 +423,38 @@ function drawCurrentField(ctx: CanvasRenderingContext2D, rect: Rect): void {
   ctx.lineWidth = 2;
   ctx.strokeRect(x, y, width, height);
   ctx.lineWidth = 1;
+}
+
+/** 画出来的样子和引擎画的差不多：先填充再描边，虚线、圆点、圆角照设置。 */
+function drawShape(ctx: CanvasRenderingContext2D, shape: ShapePreview): void {
+  const x = Math.min(shape.from.x, shape.to.x);
+  const y = Math.min(shape.from.y, shape.to.y);
+  const width = Math.abs(shape.to.x - shape.from.x);
+  const height = Math.abs(shape.to.y - shape.from.y);
+  ctx.save();
+  ctx.beginPath();
+  if (shape.kind === 'line') {
+    ctx.moveTo(shape.from.x, shape.from.y);
+    ctx.lineTo(shape.to.x, shape.to.y);
+  } else if (shape.kind === 'ellipse') {
+    ctx.ellipse(x + width / 2, y + height / 2, width / 2, height / 2, 0, 0, 2 * Math.PI);
+  } else if (shape.kind === 'roundRect') {
+    ctx.roundRect(x, y, width, height, Math.min(shape.radius, width / 2, height / 2));
+  } else {
+    ctx.rect(x, y, width, height);
+  }
+  if (shape.fill && shape.kind !== 'line') {
+    ctx.fillStyle = shape.fill;
+    ctx.fill();
+  }
+  if (shape.stroke) {
+    ctx.strokeStyle = shape.stroke;
+    ctx.lineWidth = shape.lineWidth;
+    ctx.lineCap = shape.dotted ? 'round' : 'butt';
+    ctx.setLineDash([...shape.dash]);
+    ctx.stroke();
+  }
+  ctx.restore();
 }
 
 function strokeCrisp(ctx: CanvasRenderingContext2D, r: Rect): void {

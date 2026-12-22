@@ -39,7 +39,10 @@ pub use error::{Error, LoadError, Result};
 pub use font::Font;
 pub use geom::{Matrix, Rect, Rgba};
 pub use library::Library;
-pub use object::{ClipPoint, ObjectKind, PageObject, TextRenderMode};
+pub use object::{
+    ClipPoint, FillMode, LineCap, LineJoin, ObjectKind, PageObject, PathSegment, SegmentKind,
+    TextRenderMode,
+};
 pub use page::{DetachedObject, Page, RenderFlags, RenderOptions};
 #[cfg(windows)]
 pub use placed::DeviceContext;

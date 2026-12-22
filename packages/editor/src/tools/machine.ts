@@ -1,3 +1,4 @@
+import type { ShapeKind } from '@magpdf/protocol';
 import type { HitTester } from '../document/hitTest';
 import type { PageLayout } from '../document/pageLayout';
 import type { PageObject, PageSnapshot } from '../document/types';
@@ -54,6 +55,8 @@ export interface ToolContext {
   readonly docToScreen: (p: Point) => Point;
   readonly screenToDoc: (p: Point) => Point;
   readonly options: ToolOptions;
+  /** 形状工具现在选的形状（不给是矩形） */
+  readonly shapeKind?: ShapeKind;
 }
 
 export interface ToolOptions {
@@ -79,6 +82,10 @@ export interface InteractionOverlay {
   readonly crop?: { readonly page: Rect; readonly rect: Rect };
   /** 文字工具拖出来的框、拖控制点改着的文本框（文档坐标），画虚线；框里的字不跟着拉伸 */
   readonly box?: Rect;
+  /**
+   * 形状工具拖着画的形状：直线是两头，别的是外框的两个对角（文档坐标）。按形状设置里的颜色、线宽、线型画出来
+   */
+  readonly shape?: { readonly kind: ShapeKind; readonly from: Point; readonly to: Point };
 }
 
 export type ToolEffect =
@@ -137,6 +144,15 @@ export type ToolEffect =
       readonly vertical: boolean;
     }
   | { readonly type: 'setView'; readonly view: ViewState }
+  /** 形状工具：在这一页上画一个形状。样子（颜色、线宽、圆角）由控制器按形状设置添上 */
+  | {
+      readonly type: 'insertShape';
+      readonly page: number;
+      readonly shape: ShapeKind;
+      /** 页面坐标，pt，左上角为原点，y 向下：直线是两头，别的是外框的两个对角 */
+      readonly from: Point;
+      readonly to: Point;
+    }
   | { readonly type: 'setTool'; readonly tool: ToolId }
   | { readonly type: 'overlay'; readonly overlay: InteractionOverlay | null }
   | { readonly type: 'cursor'; readonly cursor: string };
@@ -150,6 +166,12 @@ export interface ToolMachine<S> {
   readonly id: ToolId;
   initial(): S;
   transition(state: S, event: ToolEvent, ctx: ToolContext): Transition<S>;
+  /** 指针没动、Shift、Alt 按下或放开时（拖着画的时候要立刻生效）。不在意的工具不实现 */
+  modifiers?(
+    state: S,
+    keys: { readonly shift: boolean; readonly alt: boolean },
+    ctx: ToolContext,
+  ): Transition<S>;
   /** 当前光标；hover 为鼠标所在屏幕点（可能为空） */
   cursor(state: S, ctx: ToolContext, hover: Point | null): string;
 }

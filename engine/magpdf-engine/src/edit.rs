@@ -12,7 +12,7 @@
 //! 本次会话里新加的对象不受页面保真校验限制：PDFium 把新对象写进追加的内容流，改它们只重新生成那一条流，
 //! 原有的流不动，所以只能叠加内容的页上也能放组件、移动组件。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -23,6 +23,7 @@ use magpdf_content::pdf::object::{PdfObject, PdfStreamRef};
 use magpdf_content::pdf::ocg::reveal_view_layers;
 use magpdf_content::pdf::overlay::{OverlayLayerError, register};
 use magpdf_content::pdf::pages::{PageInfo, walk_pages};
+use magpdf_ipc::messages::LineDash;
 use pdfium_sys::{
     Bitmap, DetachedObject, Document, Library, Matrix, ObjectKind, Page, PageGeometry, PageObject,
     Rect, RenderOptions, Rgba, SaveFlags,
@@ -43,6 +44,7 @@ mod form_explode;
 mod image_edit;
 mod line_edit;
 mod seam;
+mod shape;
 
 pub use form_explode::FORM_EXPLODE_MAX_OBJECTS;
 pub use image_edit::{ImageCropView, visible_bounds};
@@ -51,6 +53,7 @@ pub use seam::{
     SEAM_MAX_PAGES, SEAM_STRIP_MIN_MM, SEAM_WIDTH_MAX_MM, SEAM_WIDTH_MIN_MM, SeamPlaced,
     check_seam_numbers,
 };
+pub use shape::{PathStyle, SHAPE_MARK, ShapeSpec};
 
 /// 字段名最多多少个字（和协议里的 `FIELD_NAME_MAX_CHARS` 一样）。
 pub const FIELD_NAME_MAX_CHARS: usize = 40;
@@ -102,6 +105,8 @@ pub struct ObjectSummary {
     pub field: Option<FieldMarks>,
     /// 裁过的图（[`image_edit`]）；这时 `bounds` 是露出来那一块。
     pub cropped: bool,
+    /// 形状工具画的图形（[`shape`]）描边伸出 `bounds` 外面多少；这时 `bounds` 是图形本身的外框，不含线宽。
+    pub outset: Option<f32>,
 }
 
 /// 有框的文本现在排成什么样（对象摘要里，协议的 `comp.box`）。
@@ -210,13 +215,19 @@ pub enum EditError {
 
 pub use magpdf_text::retext::ObjectText;
 
-/// 对象画出来用的颜色（属性面板显示，《接口协议》6.4 `obj.get` 的 `style`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 对象画出来的样子（属性面板显示，《接口协议》6.4 `obj.get` 的 `style`）。
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ObjectStyle {
     /// 填充色（文字的颜色）；不填充的路径、图像这类对象为 `None`
     pub fill: Option<Rgba>,
     /// 描边色；不描边时为 `None`
     pub stroke: Option<Rgba>,
+    /// 页面上看到的线宽（pt，四舍五入到 0.01）；不描边的路径、别的对象为 `None`
+    pub line_width: Option<f32>,
+    /// 线型；不描边的路径、别的对象为 `None`
+    pub dash: Option<LineDash>,
+    /// 路径的不透明度（0–1）；别的对象为 `None`
+    pub opacity: Option<f32>,
 }
 
 /// 改字的结果（方案 5.2 的哪一级）。
@@ -416,6 +427,13 @@ enum Atom {
         id: ObjectId,
         spare: Option<DetachedObject>,
     },
+    /// 同 `Replace`，换上去的是新建的对象（缩放画的图形时重新生成的路径），没有所在的内容流：先插在原对象前面
+    /// 沿用它的内容流，再摘原来的。反过来（先摘后插）它会挪到上面对象的流或者新开的流里，原来那条流空了会被删掉，
+    /// 撤销记录里那个对象记的流序号就对不上了。
+    Reshape {
+        id: ObjectId,
+        spare: Option<DetachedObject>,
+    },
     /// 改组件标记内容里的一项（字段名、填写顺序），不重新生成组件。`None` 是没有这一项。
     Mark {
         id: ObjectId,
@@ -532,6 +550,7 @@ impl Atom {
             | Self::Fill { id, .. }
             | Self::Opacity { id, .. }
             | Self::Replace { id, .. }
+            | Self::Reshape { id, .. }
             | Self::Mark { id, .. } => std::slice::from_ref(id),
             Self::Delete { id, .. } | Self::Explode { form: id, .. } if forward => {
                 std::slice::from_ref(id)
@@ -950,6 +969,7 @@ impl<'lib> Session<'lib> {
     }
 
     /// 把矩阵左乘到每个对象上，剪切路径跟着走（方案 4.1）：露出来的还是原来那一块。撤销时用逆矩阵再变一次。
+    /// 缩放画的图形不乘矩阵，按变换后的点重新生成（[`shape`]），线的粗细不变；撤销换回原来那个。
     pub fn transform(&mut self, ids: &[ObjectId], matrix: Matrix) -> Result<Change> {
         let inverse = matrix.inverse().ok_or(EditError::SingularMatrix)?;
         let stays = self.clip_stays(ids)?;
@@ -959,12 +979,28 @@ impl<'lib> Session<'lib> {
         } else {
             "变换 {n} 个对象"
         };
-        self.execute(label, ids, |id| Atom::Transform {
-            id,
-            forward: matrix,
-            inverse,
-            clip: !stays.contains(&id),
-        })
+        let targets = self.targets(ids)?;
+        let mut shapes = if shape::keeps_lengths(matrix) {
+            HashMap::new()
+        } else {
+            self.rebuilt_shapes(&targets, matrix)?
+        };
+        let atoms = targets
+            .into_iter()
+            .map(|id| match shapes.remove(&id) {
+                Some(rebuilt) => Atom::Reshape {
+                    id,
+                    spare: Some(rebuilt),
+                },
+                None => Atom::Transform {
+                    id,
+                    forward: matrix,
+                    inverse,
+                    clip: !stays.contains(&id),
+                },
+            })
+            .collect();
+        self.commit(label, atoms)
     }
 
     /// `ids` 里剪切路径不能跟着变换的那些：下面有当剪切用的文字（`Tr` 4–7），而且那行文字没有一起变换。它们的剪切里
@@ -1005,14 +1041,10 @@ impl<'lib> Session<'lib> {
         })
     }
 
-    /// 改填充色，只换颜色，各个对象的不透明度不动。
+    /// 改填充色，只换颜色，各个对象的不透明度不动。没有填充的路径同时开始填充（非零缠绕）。路径换上改好的
+    /// 副本（见 [`shape`]），撤销逐位还原。
     pub fn set_fill_rgb(&mut self, ids: &[ObjectId], r: u8, g: u8, b: u8) -> Result<Change> {
-        self.execute("改 {n} 个对象的填充色", ids, |id| Atom::Fill {
-            id,
-            before: None,
-            after: Rgba { r, g, b, a: 255 },
-            keep_alpha: true,
-        })
+        self.restyle(ids, shape::Restyle::Fill([r, g, b]))
     }
 
     /// 删除对象。对象留在撤销记录里，直到这一步被丢掉。
@@ -1999,7 +2031,8 @@ impl<'lib> Session<'lib> {
         Ok((change, outcome))
     }
 
-    /// 对象现在的颜色。路径看它画的时候填不填充、描不描边；文字按渲染模式；别的对象没有颜色可改。
+    /// 对象现在的样子。路径看它画的时候填不填充、描不描边，另给线宽、线型、不透明度；文字按渲染模式；别的
+    /// 对象没有颜色可改。
     pub fn style(&mut self, id: ObjectId) -> Result<ObjectStyle> {
         use pdfium_sys::{ObjectKind, TextRenderMode};
 
@@ -2018,9 +2051,13 @@ impl<'lib> Session<'lib> {
             },
             _ => (false, false),
         };
+        let (line_width, dash, opacity) = shape::path_appearance(&object);
         Ok(ObjectStyle {
             fill: filled.then(|| object.fill_color()).flatten(),
             stroke: stroked.then(|| object.stroke_color()).flatten(),
+            line_width,
+            dash,
+            opacity,
         })
     }
 
@@ -2253,6 +2290,12 @@ impl<'lib> Session<'lib> {
         ids: &[ObjectId],
         make: impl Fn(ObjectId) -> Atom,
     ) -> Result<Change> {
+        let targets = self.targets(ids)?;
+        self.commit(label, targets.into_iter().map(make).collect())
+    }
+
+    /// 命令要改的对象：去掉重复的，确认都在、都没锁定、所在的页都能改（只动了本次会话新加的对象的页不用校验）。
+    fn targets(&mut self, ids: &[ObjectId]) -> Result<Vec<ObjectId>> {
         let mut targets: Vec<ObjectId> = Vec::with_capacity(ids.len());
         for id in ids {
             if !targets.contains(id) {
@@ -2277,7 +2320,11 @@ impl<'lib> Session<'lib> {
                 return Err(EditError::PageNotEditable { page, reason });
             }
         }
-        let mut atoms: Vec<Atom> = targets.into_iter().map(make).collect();
+        Ok(targets)
+    }
+
+    /// 依次做完这几步记成一步撤销，`label` 里的 `{n}` 换成步数。
+    fn commit(&mut self, label: &str, mut atoms: Vec<Atom>) -> Result<Change> {
         let mut log = ChangeLog::default();
         // 命令是原子的：有一步失败就把已经做了的几步撤回去。
         self.apply_all(&mut atoms, &mut log)?;
@@ -2478,6 +2525,28 @@ impl<'lib> Session<'lib> {
                         let _ = page_obj.attach(&mut outgoing, z);
                         return Err(err.into());
                     }
+                    let now = page_obj.object(z).and_then(|o| o.bounds());
+                    Ok((outgoing, was, now))
+                })?;
+                *spare = Some(outgoing);
+                log.page(page).modified.push(*id);
+                log.painted(page, was);
+                log.painted(page, now);
+            }
+            Atom::Reshape { id, spare } => {
+                let (page, z) = self.locate(*id)?;
+                let incoming = spare.as_mut().ok_or(EditError::NoObject(*id))?;
+                let (outgoing, was, now) = self.with_page(page, |page_obj| {
+                    let was = page_obj.object(z).and_then(|o| o.bounds());
+                    // 原对象挪到 z + 1
+                    page_obj.attach(incoming, z)?;
+                    let outgoing = match page_obj.detach_at(z + 1) {
+                        Ok(outgoing) => outgoing,
+                        Err(err) => {
+                            *incoming = page_obj.detach_at(z)?;
+                            return Err(err.into());
+                        }
+                    };
                     let now = page_obj.object(z).and_then(|o| o.bounds());
                     Ok((outgoing, was, now))
                 })?;
@@ -3144,9 +3213,11 @@ fn summary(
         .filter(|spec| spec.kind == ComponentKind::Text)
         .and_then(|_| BoxMarks::read(object));
     let matrix = object.matrix();
-    let (bounds, cropped) = match boxed {
-        Some(marks) => (matrix.map(|matrix| box_bounds(marks, matrix)), false),
-        None => image_edit::shown_bounds(object),
+    let drawn = shape::drawn_box(object);
+    let (bounds, cropped) = match (boxed, drawn) {
+        (Some(marks), _) => (matrix.map(|matrix| box_bounds(marks, matrix)), false),
+        (None, Some((bounds, _))) => (Some(bounds), false),
+        (None, None) => image_edit::shown_bounds(object),
     };
     let text_box = boxed.map(|marks| BoxState {
         size: marks.size,
@@ -3177,10 +3248,14 @@ fn summary(
         text_box,
         field,
         cropped,
+        outset: drawn
+            .map(|(_, outset)| outset)
+            .filter(|&outset| outset > 0.0),
     }
 }
 
-/// 点选、摘要里对象的包围盒：有框的文本是框（不是字的墨迹），裁过的图是露出来那一块，别的是对象的包围盒。
+/// 点选用的包围盒：有框的文本是框（不是字的墨迹），裁过的图是露出来那一块，别的是对象的包围盒（画的图形含描边，
+/// 和摘要里的不一样，粗线的边上也点得中）。
 fn object_bounds(object: &PageObject<'_>) -> Option<Rect> {
     match BoxMarks::read(object) {
         Some(marks) => object.matrix().map(|matrix| box_bounds(marks, matrix)),
@@ -6612,7 +6687,10 @@ mod tests {
                 session.style(id).unwrap(),
                 ObjectStyle {
                     fill: Some(DARK),
-                    stroke: None
+                    stroke: None,
+                    line_width: None,
+                    dash: None,
+                    opacity: Some(1.0),
                 }
             );
             session.set_fill_rgb(&[id], 200, 10, 20).unwrap();

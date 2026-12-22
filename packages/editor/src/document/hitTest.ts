@@ -23,12 +23,17 @@ function selectable(object: PageObject): boolean {
   return !object.locked && object.pickable !== false;
 }
 
+/** 点在哪里算点中：包围盒四边放大容差；画的图形的 `bbox` 不含描边，再放大描边伸出来的那么多。 */
+function reach(object: PageObject, tolerance: number): Rect {
+  return inflateRect(object.bbox, tolerance + (object.outset ?? 0));
+}
+
 export const linearHitTester: HitTester = {
   hitPoint(page, point, tolerance) {
     for (let i = page.objects.length - 1; i >= 0; i--) {
       const object = page.objects[i]!;
       if (!selectable(object)) continue;
-      if (rectContainsPoint(inflateRect(object.bbox, tolerance), point)) return object;
+      if (rectContainsPoint(reach(object, tolerance), point)) return object;
     }
     return null;
   },
@@ -40,7 +45,7 @@ export const linearHitTester: HitTester = {
     const hits: PageObject[] = [];
     for (let i = page.objects.length - 1; i >= 0; i--) {
       const object = page.objects[i]!;
-      if (rectContainsPoint(inflateRect(object.bbox, tolerance), point)) hits.push(object);
+      if (rectContainsPoint(reach(object, tolerance), point)) hits.push(object);
     }
     return hits;
   },

@@ -19,7 +19,8 @@ use magpdf_engine::builtin::BuiltinError;
 use magpdf_engine::calibration::CalibrationError;
 use magpdf_engine::component::{ComponentKind, ComponentProblem};
 use magpdf_engine::edit::{
-    Change, EditError, HitMode, ImageCropView, ObjectId, ObjectSummary, ZOrder, check_seam_numbers,
+    Change, EditError, HitMode, ImageCropView, ObjectId, ObjectSummary, PathStyle, ShapeSpec,
+    ZOrder, check_seam_numbers,
 };
 use magpdf_engine::image_component::{ImageAsset, ImageKind, SealPicture, SeamEdge};
 use magpdf_engine::ocr_layer::{OcrLayer, OcrLayerLine};
@@ -32,14 +33,14 @@ use magpdf_ipc::messages::{
     CompPlaceResult, CompSetFieldParams, CompSetTabOrderParams, CompUpdateParams, ComponentInfo,
     ComponentValues, DocChanged, DocCloseParams, DocInfo, DocOpenParams, DocSaveParams,
     DocSaveResult, DocSaved, DocSnapshot, DocSnapshotParams, EchoParams, EditDeleteParams,
-    EditExplodeFormParams, EditExplodeFormResult, EditResult, EditSetStyleParams,
-    EditSetTextParams, EditSetTextResult, EditTransformParams, EditZOrderParams, ErrorCode,
-    Fidelity, FidelityCheckParams, FidelityResult, HelloParams, HelloResult, HistoryJumpParams,
-    HistoryList, HistoryParams, JsonValue, LayerMode, OBJ_LIST_MAX, ObjDetail, ObjDetailKind,
-    ObjGetParams, ObjHitTestParams, ObjListParams, PageChange, PageInfo, PingParams,
-    RenderTilesParams, RenderTilesResult, Request, RequestId, Response, RoundtripParams,
-    RoundtripResult, RpcError, SaveMode, StallParams, StyleDetail, TextDetail, TileCoord,
-    TileFetchParams, TileFetchResult, ZOrderOp, method,
+    EditExplodeFormParams, EditExplodeFormResult, EditInsertShapeParams, EditResult,
+    EditSetStyleParams, EditSetTextParams, EditSetTextResult, EditTransformParams,
+    EditZOrderParams, ErrorCode, Fidelity, FidelityCheckParams, FidelityResult, HelloParams,
+    HelloResult, HistoryJumpParams, HistoryList, HistoryParams, JsonValue, LayerMode, OBJ_LIST_MAX,
+    ObjDetail, ObjDetailKind, ObjGetParams, ObjHitTestParams, ObjListParams, PageChange, PageInfo,
+    PingParams, RenderTilesParams, RenderTilesResult, Request, RequestId, Response,
+    RoundtripParams, RoundtripResult, RpcError, SaveMode, StallParams, StyleDetail, TextDetail,
+    TileCoord, TileFetchParams, TileFetchResult, ZOrderOp, method,
 };
 use magpdf_ipc::shm::{self, Layout, MappedRegion};
 use magpdf_ipc::{PROTOCOL_VERSION, pipe, pump};
@@ -816,6 +817,9 @@ async fn handle_request(
                         style: Some(StyleDetail {
                             fill: style.fill.map(wire_color),
                             stroke: style.stroke.map(wire_color),
+                            line_width: style.line_width,
+                            dash: style.dash,
+                            opacity: style.opacity,
                         }),
                     });
                     continue;
@@ -982,21 +986,34 @@ async fn handle_request(
         }
         method::EDIT_SET_STYLE => {
             let p: EditSetStyleParams = decode(params)?;
-            let ids = object_ids(&p.ids);
-            let op = match (p.fill, p.opacity) {
-                (Some(fill), None) => {
-                    let (r, g, b) = rgb_bytes(&fill)?;
-                    EditOp::FillRgb { ids, r, g, b }
-                }
-                (None, Some(opacity)) => EditOp::ImageOpacity { ids, opacity },
-                (None, None) => {
-                    return Err(ErrorCode::InvalidArgument.error_with("没有给出要改的样式"));
-                }
-                (Some(_), Some(_)) => {
-                    return Err(ErrorCode::InvalidArgument.error_with("一次只能改一种样式"));
-                }
+            let (doc_id, base_version) = (p.doc_id, p.base_version);
+            let op = style_op(p)?;
+            apply_edit(engine, id, doc_id, Some(base_version), op, out).await
+        }
+        method::EDIT_INSERT_SHAPE => {
+            let p: EditInsertShapeParams = decode(params)?;
+            let color = |color: Option<Color>| {
+                color
+                    .map(|c| rgb_bytes(&c).map(|(r, g, b)| [r, g, b]))
+                    .transpose()
             };
-            apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
+            let spec = ShapeSpec {
+                kind: p.shape,
+                from: (p.from[0], p.from[1]),
+                to: (p.to[0], p.to[1]),
+                radius: p.radius.unwrap_or(0.0),
+                fill: color(p.style.fill)?,
+                stroke: color(p.style.stroke)?,
+                line_width: p.style.line_width,
+                dash: p.style.dash,
+                opacity: p.style.opacity,
+            };
+            let op = EditOp::InsertShape {
+                page_id: p.page_id,
+                spec,
+            };
+            let change = run_edit(engine, p.doc_id, Some(p.base_version), op, out).await?;
+            place_response(id, &change)
         }
         method::EDIT_DELETE => {
             let p: EditDeleteParams = decode(params)?;
@@ -1836,6 +1853,49 @@ fn place_response(
     Ok(Some(frame::response_ok(id, &result)))
 }
 
+/// `edit.setStyle` 的参数换成引擎的修改：一次只给一样。
+fn style_op(p: EditSetStyleParams) -> std::result::Result<EditOp, RpcError> {
+    let invalid = |message: &str| ErrorCode::InvalidArgument.error_with(message);
+    if p.no_fill == Some(false) || p.no_stroke == Some(false) {
+        return Err(invalid("noFill、noStroke 只能是 true"));
+    }
+    let ids = object_ids(&p.ids);
+    let color = |c: Color| rgb_bytes(&c).map(|(r, g, b)| [r, g, b]);
+    let mut ops = Vec::new();
+    if let Some(fill) = p.fill {
+        let [r, g, b] = color(fill)?;
+        ops.push(EditOp::FillRgb {
+            ids: ids.clone(),
+            r,
+            g,
+            b,
+        });
+    }
+    if let Some(opacity) = p.opacity {
+        ops.push(EditOp::Opacity {
+            ids: ids.clone(),
+            opacity,
+        });
+    }
+    let styles = [
+        p.stroke.map(color).transpose()?.map(PathStyle::Stroke),
+        p.no_fill.map(|_| PathStyle::NoFill),
+        p.no_stroke.map(|_| PathStyle::NoStroke),
+        p.line_width.map(PathStyle::LineWidth),
+        p.dash.map(PathStyle::Dash),
+    ];
+    ops.extend(styles.into_iter().flatten().map(|style| EditOp::PathStyle {
+        ids: ids.clone(),
+        style,
+    }));
+    let mut ops = ops.into_iter();
+    match (ops.next(), ops.next()) {
+        (Some(op), None) => Ok(op),
+        (None, _) => Err(invalid("没有给出要改的样式")),
+        (Some(_), Some(_)) => Err(invalid("一次只能改一种样式")),
+    }
+}
+
 /// 执行一条修改命令（或撤销、重做）：成功后先推送 `doc.changed`，再应答新的版本号。
 async fn apply_edit(
     engine: &Arc<Engine>,
@@ -2001,6 +2061,7 @@ fn wire_object(object: &ObjectSummary) -> messages::ObjectSummary {
         pickable: object.pickable,
         added: object.added,
         cropped: object.cropped.then_some(true),
+        outset: object.outset,
         image: object.image.as_ref().map(|image| messages::ImageInfo {
             kind: image.kind.name().to_owned(),
             name: image.name.clone(),

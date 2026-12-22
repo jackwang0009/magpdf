@@ -9,6 +9,7 @@ import { IMAGE_FILE_ACCEPT } from '../document/imageFile';
 import { createMockDocument } from '../document/mockDocument';
 import { hasBackdrop } from '../document/fieldOrder';
 import { overflowingNames } from '../document/fillFields';
+import { nextShape } from '../document/shapes';
 import { describeError } from '../engine/transport';
 import { format, t } from '../i18n';
 import { deleteNow } from '../store/deleteRequest';
@@ -48,6 +49,7 @@ import { EditorHostContext } from './editorHost';
 import type { BarcodeIssueReport, EditorHost, HostNotice, RecoverableDocument } from './editorHost';
 import { ExportImagesDialog } from './ExportImagesDialog';
 import { loadExportPrefs, saveExportPrefs } from './exportPrefs';
+import { loadShapeSettings, saveShapeSettings } from './shapePrefs';
 import type { ExportPrefs } from './exportPrefs';
 import { FileDropOverlay } from './FileDropOverlay';
 import { ImageCropDialog } from './ImageCropDialog';
@@ -147,6 +149,16 @@ export function EditorShell({
     () => (settingsHost ? loadSettings(store, settingsHost, persist) : undefined),
     [store, settingsHost, persist],
   );
+  // 形状工具上次用的样子：启动时读进来，改了就记下
+  useEffect(() => {
+    if (!persist) return undefined;
+    store.getState().setShapeSettings(loadShapeSettings(persist));
+    return store.subscribe((state, previous) => {
+      if (state.shapeSettings !== previous.shapeSettings) {
+        saveShapeSettings(persist, state.shapeSettings);
+      }
+    });
+  }, [store, persist]);
   const [preferencesOpen, setPreferencesOpen] = useState(false);
   /** 关于对话框开着没有 */
   const [aboutOpen, setAboutOpen] = useState(false);
@@ -1055,10 +1067,21 @@ export function EditorShell({
           return;
         }
       }
+      // 拖着画形状时按下 Shift、Alt 立刻生效
+      if (event.key === 'Shift' || event.key === 'Alt') {
+        if (activeController()?.handleModifiers(event)) event.preventDefault();
+        return;
+      }
       const toolSpec =
         !event.ctrlKey && !event.metaKey && !event.altKey ? toolForKey(event.key) : undefined;
       if (toolSpec) {
-        store.getState().setTool(toolSpec.id);
+        const state = store.getState();
+        // 已经在形状工具上时按 Shift+U：换下一种形状
+        if (toolSpec.id === 'shape' && event.shiftKey && state.activeTool === 'shape') {
+          state.setShapeSettings({ shape: nextShape(state.shapeSettings.shape) });
+        } else {
+          state.setTool(toolSpec.id);
+        }
         event.preventDefault();
         return;
       }
@@ -1084,6 +1107,9 @@ export function EditorShell({
     };
     const onKeyUp = (event: KeyboardEvent) => {
       if (event.key === ' ') activeController()?.handleKeyUp(event);
+      else if (event.key === 'Shift' || event.key === 'Alt') {
+        if (activeController()?.handleModifiers(event)) event.preventDefault();
+      }
     };
     // dockview 给标签页配了自己的键盘操作：焦点在标签上时，方向键换标签，Delete、Backspace 关掉标签。
     // 用户点过文档标签之后焦点就留在标签上（在画布上点选不会把焦点拿走），这时按 Delete 删对象，

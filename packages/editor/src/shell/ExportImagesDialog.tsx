@@ -3,7 +3,7 @@ import { EXPORT_MAX_PIXELS, RENDER_REGION_DPI_MAX, RENDER_REGION_DPI_MIN } from 
 import type { ExportFormat, ExportImagesStarted } from '@magpdf/protocol';
 import { hasBackdrop } from '../document/fieldOrder';
 import { describeError } from '../engine/transport';
-import { unionRects } from '../geometry';
+import { inflateRect, unionRects } from '../geometry';
 import type { Size } from '../geometry';
 import type { PageObject } from '../document/types';
 import { format, t } from '../i18n';
@@ -129,7 +129,7 @@ export function ExportImagesDialog({
     const page = doc.snapshot.pages[scope.page];
     objects = page?.objects.filter((object) => chosen.has(object.id)) ?? [];
   }
-  const area = unionRects(objects.map((object) => object.bbox));
+  const area = unionRects(objects.map((object) => inflateRect(object.bbox, object.outset ?? 0)));
   const sizeAt = (page: number, at: number): Size => {
     const shown = doc.snapshot.pages[page]!;
     return area ? areaPixels(shown, area, at) : pagePixels(shown, at);

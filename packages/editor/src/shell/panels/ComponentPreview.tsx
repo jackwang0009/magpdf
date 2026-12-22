@@ -102,6 +102,10 @@ const previews = {
       />
     </>
   ),
+  line: <path d="M9 22L31 6" stroke="currentColor" strokeWidth="2" fill="none" />,
+  rect: (
+    <rect x="9" y="6" width="22" height="16" stroke="currentColor" strokeWidth="1.6" fill="none" />
+  ),
   code128: (
     <BarcodeCard>
       <path d="M8.5 6h.7v16h-.7z M9.9 6h1.8v16h-1.8z M13.3 6h1.2v16h-1.2z M15.6 6h1.2v16h-1.2z M17.5 6h1.2v16h-1.2z M20.3 6h.7v16h-.7z M21.7 6h1.8v16h-1.8z M24.6 6h.7v16h-.7z M26.4 6h.7v16h-.7z M28.2 6h.7v16h-.7z M30.5 6h.7v16h-.7z" />

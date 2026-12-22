@@ -15,6 +15,8 @@ import { normalizeHex } from '../document/componentParams';
 import type { TextFontChange } from '../document/documentEditor';
 import { isField } from '../document/fieldOrder';
 import type { OcrAutoState, OcrHighlight, OcrLanguage, OcrPageState } from '../document/ocr';
+import { DEFAULT_SHAPE_SETTINGS, mergeShapeSettings } from '../document/shapes';
+import type { ShapeSettings } from '../document/shapes';
 import { newlyOverflowing, overflowStatus } from '../document/textBox';
 import {
   TEXT_FONT_MAX_CHARS,
@@ -174,6 +176,8 @@ export interface EditorState {
   readonly activeDocumentId: string | null;
   readonly activeTool: ToolId;
   readonly toolOptions: ToolOptions;
+  /** 形状工具下一次画出来的样子，在选项栏里改；记住上次用的（外壳存进本地存储） */
+  readonly shapeSettings: ShapeSettings;
   /** 文字工具新建文字用的字号（pt），在选项栏里改；这次运行期间记着，不存盘 */
   readonly textSize: number;
   /**
@@ -340,6 +344,8 @@ export interface EditorState {
   setImageCropTarget(target: ImageCropTarget | null): void;
   setTool(tool: ToolId): void;
   setToolOptions(options: Partial<ToolOptions>): void;
+  /** 改形状工具的样子，给了哪项改哪项；写得不对的项不收。 */
+  setShapeSettings(patch: Partial<ShapeSettings>): void;
   /** 改文字工具新建文字的字号；不是数、不在 4–200 pt 里的不收（选项栏不让输进来，这里再挡一道）。 */
   setTextSize(size: number): void;
   /**
@@ -426,6 +432,7 @@ export function createEditorStore(): EditorStore {
       activeDocumentId: null,
       activeTool: 'select',
       toolOptions: DEFAULT_TOOL_OPTIONS,
+      shapeSettings: DEFAULT_SHAPE_SETTINGS,
       textSize: TEXT_SIZE_DEFAULT,
       textFont: TEXT_STYLE_DEFAULT.font,
       textBold: TEXT_STYLE_DEFAULT.bold,
@@ -956,6 +963,11 @@ export function createEditorStore(): EditorStore {
 
       setToolOptions(options) {
         set({ toolOptions: { ...get().toolOptions, ...options } });
+      },
+
+      setShapeSettings(patch) {
+        const next = mergeShapeSettings(get().shapeSettings, patch);
+        if (next !== get().shapeSettings) set({ shapeSettings: next });
       },
 
       setTextSize(size) {

@@ -38,8 +38,22 @@ export function handleCenters(rect: Rect): readonly Handle[] {
   ];
 }
 
+/**
+ * 画出来、点得中的控制点。选框太扁、太窄（比如一条水平线）时 8 个控制点挤在一起、整个对象上都是控制点，拖不动它：
+ * 只留长边两头的两个；长边也太短时一个也不留，按下就是移动。`rect` 是屏幕坐标。
+ */
+export function visibleHandles(rect: Rect): readonly Handle[] {
+  const flat = rect.height <= 2 * HANDLE_HIT_RADIUS;
+  const narrow = rect.width <= 2 * HANDLE_HIT_RADIUS;
+  if (!flat && !narrow) return handleCenters(rect);
+  // 两头的控制点之间要留得出按住移动的地方
+  if ((flat && narrow) || (flat ? rect.width : rect.height) < 4 * HANDLE_HIT_RADIUS) return [];
+  const ends: readonly HandleId[] = flat ? ['w', 'e'] : ['n', 's'];
+  return handleCenters(rect).filter((handle) => ends.includes(handle.id));
+}
+
 export function hitHandle(rect: Rect, point: Point, radius = HANDLE_HIT_RADIUS): HandleId | null {
-  for (const handle of handleCenters(rect)) {
+  for (const handle of visibleHandles(rect)) {
     if (
       Math.abs(point.x - handle.center.x) <= radius &&
       Math.abs(point.y - handle.center.y) <= radius
@@ -116,12 +130,12 @@ export function resizeRectByHandle(
     }
   }
 
-  // 不允许翻转到负尺寸，留一个最小尺寸
-  if (right - left < minSize) {
+  // 不允许翻转到负尺寸，留一个最小尺寸。控制点动不到的方向照原样：水平线的高是 0，撑到最小尺寸会连线宽一起放大
+  if ((id.includes('w') || id.includes('e')) && right - left < minSize) {
     if (id.includes('w')) left = right - minSize;
     else right = left + minSize;
   }
-  if (bottom - top < minSize) {
+  if ((id.includes('n') || id.includes('s')) && bottom - top < minSize) {
     if (id.includes('n')) top = bottom - minSize;
     else bottom = top + minSize;
   }

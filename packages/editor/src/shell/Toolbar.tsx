@@ -1,5 +1,6 @@
 import { Icon, VerticalSeparator } from '@magpdf/ui';
-import { t } from '../i18n';
+import { shapePaint } from '../document/shapes';
+import { format, t } from '../i18n';
 import { useEditorStore } from '../store/editorStore';
 import { toolTooltip, v1Tools } from '../tools/tools';
 import type { ToolId } from '../tools/tools';
@@ -39,12 +40,26 @@ export function Toolbar({ onPick }: { readonly onPick?: (tool: ToolId) => void }
   );
 }
 
-/** 填充/描边色块：放在顶部那一行的行尾（纯展示，P0 无取色面板）。 */
+/** 填充/描边色块：放在顶部那一行的行尾，显示形状工具现在用的颜色（“无”画一道斜线）。只看不点。 */
 export function ToolbarSwatches() {
+  const settings = useEditorStore((s) => s.shapeSettings);
+  const { fill, stroke } = shapePaint(settings);
+  const label = format(t.toolbar.shapeColors, {
+    fill: fill ?? t.shapes.none,
+    stroke: stroke ?? t.shapes.none,
+  });
   return (
-    <div className="mg-swatches" title={t.toolbar.fillStroke}>
-      <span className="mg-swatch mg-swatch-fill" aria-hidden />
-      <span className="mg-swatch mg-swatch-stroke" aria-hidden />
+    <div className="mg-swatches" role="img" aria-label={label} title={label}>
+      <span
+        className={`mg-swatch mg-swatch-fill${fill ? '' : ' mg-none'}`}
+        style={fill ? { background: fill } : undefined}
+        aria-hidden
+      />
+      <span
+        className={`mg-swatch mg-swatch-stroke${stroke ? '' : ' mg-none'}`}
+        style={stroke ? { borderColor: stroke } : undefined}
+        aria-hidden
+      />
     </div>
   );
 }

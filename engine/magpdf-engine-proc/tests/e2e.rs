@@ -685,7 +685,7 @@ async fn edit_commands_change_the_document_and_can_be_undone() {
         .await;
     assert_eq!(version, 5);
 
-    // 把一个路径对象的填充改成红色。带了还不支持的样式字段要明确拒绝。
+    // 把一个路径对象的填充改成红色。一次给两样、带了不认识的字段要明确拒绝。
     let path = objects
         .iter()
         .find(|o| o["kind"] == "path")
@@ -705,18 +705,22 @@ async fn edit_commands_change_the_document_and_can_be_undone() {
         .await;
     assert_eq!(version, 6);
     assert_eq!(changed["changes"][0]["modified"], json!([path]));
-    let unsupported = engine
-        .call_err(
-            method::EDIT_SET_STYLE,
-            json!({
-                "docId": doc_id,
-                "baseVersion": 6,
-                "ids": [path],
-                "lineWidth": 2,
-            }),
-        )
-        .await;
-    assert_eq!(unsupported["code"], ErrorCode::InvalidArgument.code());
+    for extra in [
+        json!({ "lineWidth": 2, "dash": "solid" }),
+        json!({ "lineCap": "round" }),
+    ] {
+        let mut params = json!({ "docId": doc_id, "baseVersion": 6, "ids": [path] });
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let refused = engine.call_err(method::EDIT_SET_STYLE, params).await;
+        assert_eq!(
+            refused["code"],
+            ErrorCode::InvalidArgument.code(),
+            "{refused}"
+        );
+    }
     // 新命令清空了重做栈。
     let nothing = engine
         .call_err(method::HISTORY_REDO, json!({ "docId": doc_id }))
@@ -2510,8 +2514,122 @@ async fn styles_are_read_and_changed_over_the_pipe() {
         .await;
     assert_eq!(
         after[0]["style"],
-        json!({ "fill": { "space": "rgb", "components": [0.0, 0.0, 1.0] } })
+        json!({ "fill": { "space": "rgb", "components": [0.0, 0.0, 1.0] }, "opacity": 1.0 })
     );
+}
+
+/// 形状工具和路径外观（《接口协议》6.5 `edit.insertShape`、`edit.setStyle`，6.4 `obj.get` 的 `style`）：
+/// 画一个圆角矩形，读出样子，一样一样地改，不合法的拒绝，撤销到画之前。
+#[tokio::test]
+async fn shapes_are_drawn_and_restyled_over_the_pipe() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let doc_id = engine.open("freight-bl-composite.pdf").await;
+    let total = engine.objects(doc_id).await.len();
+    let rgb = |r: f32, g: f32, b: f32| json!({ "space": "rgb", "components": [r, g, b] });
+    let insert = |version: u64, style: Value| {
+        json!({
+            "docId": doc_id, "baseVersion": version, "pageId": 0, "shape": "roundRect",
+            "from": [140, 120], "to": [40, 60], "radius": 8, "style": style,
+        })
+    };
+
+    // 填充、描边都没有的画不了
+    let bare = json!({ "lineWidth": 1, "dash": "solid", "opacity": 1 });
+    let nothing = engine
+        .call_err(method::EDIT_INSERT_SHAPE, insert(0, bare))
+        .await;
+    assert_eq!(
+        nothing["code"],
+        ErrorCode::InvalidArgument.code(),
+        "{nothing}"
+    );
+    let style = json!({
+        "fill": rgb(1.0, 0.0, 0.0), "stroke": rgb(0.0, 0.0, 0.0),
+        "lineWidth": 2, "dash": "dashed", "opacity": 0.5,
+    });
+    let drawn = engine
+        .call(method::EDIT_INSERT_SHAPE, insert(0, style))
+        .await;
+    assert_eq!(drawn["version"], 1, "{drawn}");
+    let id = drawn["compId"].as_u64().expect("compId");
+    let (_, changed) = engine.event(event::DOC_CHANGED).await;
+    assert_eq!(changed["changes"][0]["added"], json!([id]));
+    let object = engine
+        .objects(doc_id)
+        .await
+        .into_iter()
+        .find(|o| o["id"] == id)
+        .expect("画的图形在列表里");
+    assert_eq!(
+        (&object["kind"], &object["added"]),
+        (&json!("path"), &json!(true))
+    );
+    assert!(object.get("comp").is_none(), "画出来的不是组件：{object}");
+
+    let read = json!({ "docId": doc_id, "ids": [id], "detail": "style" });
+    let got = engine.call(method::OBJ_GET, read.clone()).await;
+    assert_eq!(
+        got[0]["style"],
+        json!({
+            "fill": rgb(1.0, 0.0, 0.0), "stroke": rgb(0.0, 0.0, 0.0),
+            "lineWidth": 2.0, "dash": "dashed", "opacity": 0.5,
+        })
+    );
+
+    let set = |version: u64, change: Value| {
+        let mut params = json!({ "docId": doc_id, "baseVersion": version, "ids": [id] });
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(change.as_object().unwrap().clone());
+        params
+    };
+    for (version, change) in [
+        (1, json!({ "lineWidth": 6 })),
+        (2, json!({ "stroke": rgb(0.0, 0.0, 1.0) })),
+        (3, json!({ "noFill": true })),
+        (4, json!({ "opacity": 0.25 })),
+        (5, json!({ "dash": "dotted" })),
+    ] {
+        let (next, changed) = engine
+            .edit(method::EDIT_SET_STYLE, set(version, change))
+            .await;
+        assert_eq!(next, version + 1);
+        assert_eq!(changed["changes"][0]["modified"], json!([id]));
+    }
+    let got = engine.call(method::OBJ_GET, read).await;
+    assert_eq!(
+        got[0]["style"],
+        json!({
+            "stroke": rgb(0.0, 0.0, 1.0), "lineWidth": 6.0, "dash": "dotted", "opacity": 0.25,
+        })
+    );
+    // 没有填充了，描边去不掉；noFill、noStroke 不能是 false；线型不能写 custom；一次只能改一样
+    for change in [
+        json!({ "noStroke": true }),
+        json!({ "noFill": false }),
+        json!({ "dash": "custom" }),
+        json!({ "lineWidth": 0.05 }),
+        json!({ "noFill": true, "lineWidth": 2 }),
+        json!({}),
+    ] {
+        let refused = engine
+            .call_err(method::EDIT_SET_STYLE, set(6, change))
+            .await;
+        assert_eq!(
+            refused["code"],
+            ErrorCode::InvalidArgument.code(),
+            "{refused}"
+        );
+    }
+
+    for _ in 0..6 {
+        engine
+            .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+            .await;
+    }
+    assert_eq!(engine.objects(doc_id).await.len(), total);
 }
 
 /// 调整层级（《接口协议》6.5 `edit.zOrder`）：置于顶层、原地不动不推送、跨内容流拒绝、参数不全、撤销。

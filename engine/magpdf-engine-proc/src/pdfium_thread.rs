@@ -22,8 +22,8 @@ use magpdf_engine::calibration::{self, CalibrationError, CalibrationPage};
 use magpdf_engine::component::{CheckboxOptions, ComponentKind, ComponentSpec, OwnedValue};
 use magpdf_engine::edit::{
     Change, EditError, FontRequest, History, HitMode, ImageCropView, LineText, ObjectId,
-    ObjectStyle, ObjectSummary, ObjectText, SeamPlaced, Session, TextFontOutcome, TextOutcome,
-    TextScope, ZOrder,
+    ObjectStyle, ObjectSummary, ObjectText, PathStyle, SeamPlaced, Session, ShapeSpec,
+    TextFontOutcome, TextOutcome, TextScope, ZOrder,
 };
 use magpdf_engine::fonts::{FontCache, PageFont};
 use magpdf_engine::image_component::{ImageAsset, ImageKind, SealPicture, SeamEdge};
@@ -123,10 +123,20 @@ pub enum EditOp {
         g: u8,
         b: u8,
     },
-    /// 图片印章、签名的不透明度（0.3–1）。
-    ImageOpacity {
+    /// 不透明度：路径 0–1，图片印章、签名 0.3–1（见 `Session::set_opacity`）。
+    Opacity {
         ids: Vec<ObjectId>,
         opacity: f32,
+    },
+    /// 改路径的描边、线宽、线型，去掉填充或描边（见 `Session::set_path_style`）。
+    PathStyle {
+        ids: Vec<ObjectId>,
+        style: PathStyle,
+    },
+    /// 画一个形状（见 `Session::insert_shape`）。
+    InsertShape {
+        page_id: u32,
+        spec: ShapeSpec,
     },
     Delete {
         ids: Vec<ObjectId>,
@@ -2285,7 +2295,14 @@ impl PdfiumState {
         let change = match op {
             EditOp::Transform { ids, matrix } => session.transform(&ids, matrix)?,
             EditOp::FillRgb { ids, r, g, b } => session.set_fill_rgb(&ids, r, g, b)?,
-            EditOp::ImageOpacity { ids, opacity } => session.set_image_opacity(&ids, opacity)?,
+            EditOp::Opacity { ids, opacity } => session.set_opacity(&ids, opacity)?,
+            EditOp::PathStyle { ids, style } => session.set_path_style(&ids, style)?,
+            EditOp::InsertShape { page_id, spec } => {
+                if !session.has_page(page_id as usize) {
+                    return Err(EngineError::NoPage { doc_id, page_id });
+                }
+                session.insert_shape(page_id as usize, &spec)?.1
+            }
             EditOp::Delete {
                 ids,
                 with_seam_group,

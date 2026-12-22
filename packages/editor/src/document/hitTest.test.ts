@@ -47,6 +47,22 @@ describe('命中测试', () => {
     expect(linearHitTester.hitPoint(page, { x: 250, y: 20 }, 150)?.id).toBe('top');
   });
 
+  it('画的图形的外框不含描边：点在粗横线的边上也点得中，框选仍按外框', () => {
+    const line: PageObject = {
+      id: 'line',
+      type: 'path',
+      name: 'line',
+      bbox: { x: 200, y: 400, width: 100, height: 0 },
+      outset: 10,
+    };
+    const drawn: PageSnapshot = { ...page, objects: [line] };
+    expect(linearHitTester.hitPoint(drawn, { x: 250, y: 409 }, 0)?.id).toBe('line');
+    expect(linearHitTester.hitPoint(drawn, { x: 250, y: 411 }, 0)).toBeNull();
+    expect(linearHitTester.objectsAtPoint(drawn, { x: 250, y: 409 }, 0)).toEqual([line]);
+    const around = { x: 199, y: 399, width: 102, height: 2 };
+    expect(linearHitTester.hitRect(drawn, around, 'contain')).toEqual([line]);
+  });
+
   it('锁定对象不参与选中', () => {
     expect(linearHitTester.hitPoint(page, { x: 320, y: 320 }, 0)).toBeNull();
     expect(

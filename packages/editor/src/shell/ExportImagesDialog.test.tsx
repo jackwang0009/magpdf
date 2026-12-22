@@ -443,6 +443,16 @@ describe('导出为图片对话框：选中的对象', () => {
     expect(found.background()).toBe(t.exportImages.white);
   });
 
+  it('画的图形连伸出外框的描边一起算大小', () => {
+    const line = shape('p0-1', { bbox: { x: 20, y: 50, width: 72, height: 0 }, outset: 9 });
+    const found = setup({
+      snapshot: onePage(288, 144, [line]),
+      scope: { kind: 'objects', page: 0, ids: ['p0-1'] },
+    });
+    // 连描边是 x 11–101、y 41–59（pt），200 dpi 往外取到整像素是 251×51，四边各多 1 像素
+    expect(found.sizeLine()).toBe(format(t.exportImages.sizeSelection, { w: 253, h: 53 }));
+  });
+
   it('开始导出：只带选中的几个和它们那一页', async () => {
     const found = setup({ scope: chosen });
     found.click(found.start());

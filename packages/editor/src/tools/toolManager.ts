@@ -4,6 +4,7 @@ import { handTool } from './handTool';
 import { transition } from './machine';
 import type { ToolContext, ToolEffect, ToolEvent, ToolMachine } from './machine';
 import { selectTool } from './selectTool';
+import { shapeTool } from './shapeTool';
 import type { CommandId } from './shortcuts';
 import { textTool } from './textTool';
 import type { ToolId } from './tools';
@@ -50,7 +51,7 @@ export class ToolManager {
       textTool as ToolMachine<unknown>,
       placeholderTool('direct-select', 'default'),
       placeholderTool('pen', 'crosshair'),
-      placeholderTool('shape', 'crosshair'),
+      shapeTool as ToolMachine<unknown>,
       placeholderTool('heal', 'crosshair'),
       placeholderTool('eyedropper', 'crosshair'),
     ];
@@ -128,6 +129,18 @@ export class ToolManager {
   /** 外部改了选区（层面板点选、store 变更后调用），之后不再用工具内部的覆盖值 */
   forgetSelectionOverride(): void {
     this.selectionOverride = null;
+  }
+
+  /** Shift、Alt 按下或放开时告诉生效工具（拖着画形状时立刻生效）。 */
+  modifiers(
+    keys: { readonly shift: boolean; readonly alt: boolean },
+    ctx: ToolContext,
+  ): ToolEffect[] {
+    const slot = this.slots.get(this.effective);
+    if (!slot?.machine.modifiers) return [];
+    const result = slot.machine.modifiers(slot.state, keys, ctx);
+    slot.state = result.state;
+    return [...result.effects];
   }
 
   /** 把快捷键命令发给生效工具；返回 null 表示工具没有处理（交给应用层） */

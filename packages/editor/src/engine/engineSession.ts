@@ -23,6 +23,7 @@ import type {
   DiagnosticsPreview,
   EditDeleteParams,
   EditExplodeFormParams,
+  EditInsertShapeParams,
   EditExplodeFormResult,
   EditCropImageParams,
   EditReplaceImageParams,
@@ -115,6 +116,8 @@ import type {
   EditFeedback,
   PageFontList,
   PageTransform,
+  PathStylePatch,
+  ShapeRequest,
   SeamSealRequest,
   SetTextOptions,
   StyleInfo,
@@ -2120,6 +2123,11 @@ export class EngineSession implements EditorHost {
         on((document) => this.placeComponent(document, page, kind, at, values, feedback)),
       placeImage: (page, file, at, kind) =>
         on((document) => this.placeImage(document, page, file, at, kind ?? 'image')),
+      insertShape: (page, request, feedback) => {
+        const document = this.documents.get(id);
+        if (!document) feedback?.failed(t.host.cannotEdit);
+        else this.insertShape(document, page, request, feedback);
+      },
       placeSeamSeal: (request, feedback) =>
         on((document) => this.placeSeamSeal(document, request, feedback)),
       cropPage: (page, rect) => on((document) => this.cropPage(document, page, rect)),
@@ -2145,7 +2153,20 @@ export class EngineSession implements EditorHost {
         const document = this.documents.get(id);
         return document ? this.readStyle(document, objectId) : { fill: null, stroke: null };
       },
-      setFill: (objectIds, color) => on((document) => this.setFill(document, objectIds, color)),
+      readStyles: async (objectIds) => {
+        const document = this.documents.get(id);
+        return document ? this.readStyles(document, objectIds) : [];
+      },
+      setFill: (objectIds, color, feedback) => {
+        const document = this.documents.get(id);
+        if (!document) feedback?.failed(t.host.cannotEdit);
+        else this.setFill(document, objectIds, color, feedback);
+      },
+      setPathStyle: (objectIds, patch, feedback) => {
+        const document = this.documents.get(id);
+        if (!document) feedback?.failed(t.host.cannotEdit);
+        else this.setPathStyle(document, objectIds, patch, feedback);
+      },
       listFonts: () => this.systemFonts(),
       documentFonts: (pages) => this.documentFonts(id, pages),
       setTextFont: (objectId, change, feedback) =>
@@ -2391,6 +2412,58 @@ export class EngineSession implements EditorHost {
       );
       this.selectPlacedObject(document, document.pages.indexOf(page), result.compId);
     });
+  }
+
+  /**
+   * 画一个形状（`edit.insertShape`）。坐标和置入图片一样直接给页面坐标，页面的旋转由引擎消化；只能叠加内容的页上
+   * 也能画。界面上不先画：`doc.changed` 到了重画、重新取对象，新对象列出来时选中它。
+   */
+  private insertShape(
+    document: EngineDocument,
+    index: number,
+    request: ShapeRequest,
+    feedback?: EditFeedback,
+  ): void {
+    const page = document.pages[index];
+    const fill = request.fill === null ? null : hexToColor(request.fill);
+    const stroke = request.stroke === null ? null : hexToColor(request.stroke);
+    if (!page || (!fill && !stroke)) {
+      feedback?.failed(t.host.cannotEdit);
+      return;
+    }
+    const { shape, from, to, lineWidth, dash, radius } = request;
+    this.enqueue(
+      document,
+      [],
+      async () => {
+        const result = await this.command<CompPlaceResult>(
+          document,
+          METHOD.EDIT_INSERT_SHAPE,
+          (docId, baseVersion) => {
+            const params: EditInsertShapeParams = {
+              docId,
+              baseVersion,
+              pageId: page.pageId,
+              shape,
+              from: [from.x, from.y],
+              to: [to.x, to.y],
+              style: {
+                ...(fill ? { fill } : {}),
+                ...(stroke ? { stroke } : {}),
+                lineWidth,
+                dash,
+                opacity: 1,
+              },
+              ...(shape === 'roundRect' && radius !== undefined ? { radius } : {}),
+            };
+            return params;
+          },
+        );
+        this.selectPlacedObject(document, document.pages.indexOf(page), result.compId);
+        feedback?.done?.();
+      },
+      feedback,
+    );
   }
 
   /**
@@ -2866,29 +2939,82 @@ export class EngineSession implements EditorHost {
   }
 
   private async readStyle(document: EngineDocument, id: string): Promise<StyleInfo> {
-    const [target] = engineIds([id]);
+    const [style] = await this.readStyles(document, [id]);
+    return style ?? { fill: null, stroke: null };
+  }
+
+  /** 一次问几个对象的样子，结果和 `ids` 一样的先后。 */
+  private async readStyles(
+    document: EngineDocument,
+    ids: readonly string[],
+  ): Promise<readonly StyleInfo[]> {
+    const targets = engineIds(ids);
     const docId = document.docId;
-    if (target === undefined || docId === null) return { fill: null, stroke: null };
-    const params: ObjGetParams = { docId, ids: [target], detail: 'style' };
-    const [detail] = await this.transport.request<ObjDetail[]>(METHOD.OBJ_GET, params);
-    return {
-      fill: detail?.style?.fill ? colorToHex(detail.style.fill) : null,
-      stroke: detail?.style?.stroke ? colorToHex(detail.style.stroke) : null,
-    };
+    if (targets.length === 0 || docId === null) return [];
+    const params: ObjGetParams = { docId, ids: targets, detail: 'style' };
+    const details = await this.transport.request<ObjDetail[]>(METHOD.OBJ_GET, params);
+    return details.map(({ style }) => ({
+      fill: style?.fill ? colorToHex(style.fill) : null,
+      stroke: style?.stroke ? colorToHex(style.stroke) : null,
+      ...(style?.lineWidth != null ? { lineWidth: style.lineWidth } : {}),
+      ...(style?.dash != null ? { dash: style.dash } : {}),
+      ...(style?.opacity != null ? { opacity: style.opacity } : {}),
+    }));
   }
 
   /** 改填充色。界面上不先改（画面是引擎画的），`doc.changed` 到了重画。 */
-  private setFill(document: EngineDocument, ids: readonly string[], color: string): void {
-    const targets = engineIds(ids);
+  private setFill(
+    document: EngineDocument,
+    ids: readonly string[],
+    color: string,
+    feedback?: EditFeedback,
+  ): void {
     const fill = hexToColor(color);
-    if (targets.length === 0 || !fill) return;
+    if (fill) this.setStyle(document, ids, { fill }, feedback);
+  }
+
+  /** 改路径的描边、线宽、线型、不透明度，或者去掉填充、描边。 */
+  private setPathStyle(
+    document: EngineDocument,
+    ids: readonly string[],
+    patch: PathStylePatch,
+    feedback?: EditFeedback,
+  ): void {
+    if (!('stroke' in patch)) {
+      this.setStyle(document, ids, patch, feedback);
+      return;
+    }
+    const stroke = hexToColor(patch.stroke);
+    if (stroke) this.setStyle(document, ids, { stroke }, feedback);
+  }
+
+  /**
+   * 发一条 `edit.setStyle`（一次一样）。只能叠加内容的页上原有的对象不动：这时不发命令，有 `feedback` 的告诉它
+   * 没做成。
+   */
+  private setStyle(
+    document: EngineDocument,
+    ids: readonly string[],
+    change: Partial<Omit<EditSetStyleParams, 'docId' | 'baseVersion' | 'ids'>>,
+    feedback?: EditFeedback,
+  ): void {
+    const targets = engineIds(ids);
     const pages = [...new Set(ids.map(pageOfObject).filter((page) => page !== null))];
-    if (pages.some((page) => this.touchesFrozen(document, page, ids))) return;
-    this.enqueue(document, [], () =>
-      this.command(document, METHOD.EDIT_SET_STYLE, (docId, baseVersion) => {
-        const params: EditSetStyleParams = { docId, baseVersion, ids: targets, fill };
-        return params;
-      }),
+    if (targets.length === 0 || pages.some((page) => this.touchesFrozen(document, page, ids))) {
+      feedback?.failed(t.host.cannotEdit);
+      return;
+    }
+    this.enqueue(
+      document,
+      [],
+      async () => {
+        await this.command(document, METHOD.EDIT_SET_STYLE, (docId, baseVersion) => {
+          const params: EditSetStyleParams = { docId, baseVersion, ids: targets, ...change };
+          return params;
+        });
+        feedback?.done?.();
+      },
+      feedback,
     );
   }
 
@@ -3521,6 +3647,7 @@ function toPageObject(page: number, summary: ObjectSummary, display: Matrix): Pa
       : {}),
     ...(summary.image ? { image: summary.image } : {}),
     ...(summary.cropped ? { cropped: true } : {}),
+    ...(summary.outset ? { outset: summary.outset } : {}),
     ...(summary.added ? { added: true } : {}),
     ...(summary.ocrText ? { ocrText: true } : {}),
     ...(summary.backdrop ? { backdrop: true } : {}),

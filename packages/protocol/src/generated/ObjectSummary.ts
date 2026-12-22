@@ -51,4 +51,9 @@ backdrop?: boolean,
 /**
  * 裁剪过的图（`edit.cropImage`，或者别的软件裁的）为 true，否则省略。这时 `bbox` 是露出来的那一块。
  */
-cropped?: boolean, };
+cropped?: boolean, 
+/**
+ * 形状工具画的图形，描边伸出 `bbox` 外面多少（pt）：这时 `bbox` 是图形本身的外框，不含线宽。点选、估算画出来的
+ * 范围时四边各放大这么多。别的对象省略，`bbox` 已经包着描边。
+ */
+outset?: number, };

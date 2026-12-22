@@ -264,6 +264,8 @@ names! {
         EDIT_CROP_IMAGE = "edit.cropImage";
         /// 把一张图换成另一张（方案 1.1），参数见 [`EditReplaceImageParams`]，返回 [`EditResult`]。
         EDIT_REPLACE_IMAGE = "edit.replaceImage";
+        /// 画一个形状（方案 8.4 的形状工具），参数见 [`EditInsertShapeParams`]，返回 [`CompPlaceResult`]。
+        EDIT_INSERT_SHAPE = "edit.insertShape";
         PAGE_ROTATE = "page.rotate";
         PAGE_SET_CROP_BOX = "page.setCropBox";
         PAGE_DELETE = "page.delete";
@@ -1008,6 +1010,11 @@ pub struct ObjectSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub cropped: Option<bool>,
+    /// 形状工具画的图形，描边伸出 `bbox` 外面多少（pt）：这时 `bbox` 是图形本身的外框，不含线宽。点选、估算画出来的
+    /// 范围时四边各放大这么多。别的对象省略，`bbox` 已经包着描边。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub outset: Option<f32>,
 }
 
 /// 裁剪之后露出来的部分，宽、高都不能小于这么多（mm）。
@@ -1460,7 +1467,7 @@ pub enum ObjDetailKind {
     Style,
 }
 
-/// 对象画出来用的颜色（`obj.get` 的 `detail: "style"`）。原型只给 RGB，不透明度不在里面。
+/// 对象画出来的样子（`obj.get` 的 `detail: "style"`）。颜色原型只给 RGB。线宽、线型、不透明度只有路径有。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -1471,6 +1478,15 @@ pub struct StyleDetail {
     /// 描边色；不描边时省略
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stroke: Option<Color>,
+    /// 页面上看到的线宽（pt，四舍五入到 0.01）；不描边的路径、别的对象省略
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_width: Option<f32>,
+    /// 线型；不描边的路径、别的对象省略
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dash: Option<LineDash>,
+    /// 路径的不透明度（0–1）；别的对象省略
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<f32>,
 }
 
 /// `obj.get` 的参数（《接口协议》6.4）。返回 `ObjDetail[]`，和 `ids` 一一对应。
@@ -1785,8 +1801,77 @@ pub struct Color {
     pub components: Vec<f32>,
 }
 
-/// `edit.setStyle` 的参数。原型只支持 `fill` 和 `opacity`，一次给一样；带了别的样式字段会被当作参数不合法
-/// 拒绝，而不是悄悄忽略。
+/// 线宽的范围（pt，页面上看到的粗细）。
+pub const LINE_WIDTH_MIN_PT: f32 = 0.1;
+pub const LINE_WIDTH_MAX_PT: f32 = 50.0;
+
+/// 线型。`dashed`、`dotted` 的长短跟着线宽走，改线宽时重新算。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum LineDash {
+    /// 实线
+    Solid,
+    /// 虚线：线宽的 4 倍实、2 倍空
+    Dashed,
+    /// 点线：圆点，线宽的 2 倍一个
+    Dotted,
+    /// 文件里别的虚线。只读得到，不能写；不改它就原样留着
+    Custom,
+}
+
+/// 形状工具画的形状。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum ShapeKind {
+    Rect,
+    RoundRect,
+    Ellipse,
+    Line,
+}
+
+/// 新画的形状的样子。填充、描边至少有一样；直线只有描边。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct ShapeStyle {
+    /// 省略是不填充
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<Color>,
+    /// 省略是不描边
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke: Option<Color>,
+    /// 线宽（pt），[`LINE_WIDTH_MIN_PT`]–[`LINE_WIDTH_MAX_PT`]
+    pub line_width: f32,
+    /// 不能是 `custom`
+    pub dash: LineDash,
+    /// 不透明度（0–1），填充和描边一起
+    pub opacity: f32,
+}
+
+/// `edit.insertShape` 的参数。画出来的是普通路径，不是组件。返回 [`CompPlaceResult`]，`compId` 是新对象的编号。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct EditInsertShapeParams {
+    pub doc_id: u32,
+    pub base_version: u32,
+    pub page_id: u32,
+    pub shape: ShapeKind,
+    /// 起点，坐标同 `comp.placeImage` 的 `at`：可见页面左上角是原点，y 向下，pt。直线是一头，别的是外框的一个角
+    pub from: [f32; 2],
+    /// 终点：直线是另一头，别的是外框的对角。在起点的哪一边都行
+    pub to: [f32; 2],
+    pub style: ShapeStyle,
+    /// 圆角半径（pt），只有 `roundRect` 用；比短边的一半大时按一半算
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub radius: Option<f32>,
+}
+
+/// `edit.setStyle` 的参数。一次只给一样；带了别的样式字段会被当作参数不合法拒绝，而不是悄悄忽略。
+/// 除了 `fill` 和印章、签名的 `opacity`，都只对路径有效。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
@@ -1797,9 +1882,26 @@ pub struct EditSetStyleParams {
     /// 填充色。只换颜色，对象的不透明度不动。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill: Option<Color>,
-    /// 不透明度（0.3–1）。原型只支持置入的图片印章和签名。
+    /// 不透明度。置入的图片印章和签名是 0.3–1；路径是 0–1，填充和描边一起设。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opacity: Option<f32>,
+    /// 描边色。原来不描边的路径，设了就开始描边。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke: Option<Color>,
+    /// 为 true 时去掉填充；没有描边的路径不行（会什么也看不见）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub no_fill: Option<bool>,
+    /// 为 true 时去掉描边；没有填充的路径不行。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub no_stroke: Option<bool>,
+    /// 页面上看到的线宽（pt），[`LINE_WIDTH_MIN_PT`]–[`LINE_WIDTH_MAX_PT`]。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_width: Option<f32>,
+    /// 线型，不能是 `custom`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dash: Option<LineDash>,
 }
 
 /// 调整层级的方式（《接口协议》6.5 `edit.zOrder`）。
@@ -3221,6 +3323,16 @@ mod tests {
         writeln!(
             out,
             "export const IMAGE_CROP_MIN_MM = {IMAGE_CROP_MIN_MM} as const;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "export const LINE_WIDTH_MIN_PT = {LINE_WIDTH_MIN_PT} as const;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "export const LINE_WIDTH_MAX_PT = {LINE_WIDTH_MAX_PT} as const;"
         )
         .unwrap();
         writeln!(

@@ -2,12 +2,15 @@ import type {
   DocumentFont,
   FontChoice,
   ImageCropInfo,
+  LineDash,
   SeamEdge,
+  ShapeKind,
   SystemFont,
 } from '@magpdf/protocol';
 import type { Point, Rect } from '../geometry';
 import type { ComponentValues, PlaceableComponent } from './components';
 import type { Matrix } from './pageSpace';
+import type { PlainDash } from './shapes';
 import type { ImageKind } from './types';
 import type { ZOrderTarget } from './zOrder';
 
@@ -65,10 +68,41 @@ export interface SetTextOptions {
   readonly scope?: TextScope;
 }
 
-/** 对象画出来用的颜色，`#rrggbb`；没有填充（描边）时为 null。 */
+/** 对象画出来用的颜色，`#rrggbb`；没有填充（描边）时为 null。后三项只有路径有。 */
 export interface StyleInfo {
   readonly fill: string | null;
   readonly stroke: string | null;
+  /** 页面上看到的线宽（pt）；不描边的路径没有 */
+  readonly lineWidth?: number;
+  /** 线型（`custom` 是文件里别的虚线）；不描边的路径没有 */
+  readonly dash?: LineDash;
+  /** 不透明度（0–1），填充和描边一起 */
+  readonly opacity?: number;
+}
+
+/** 改路径的样子（`edit.setStyle`），一次只改一样。颜色是 `#rrggbb`；改填充色用 {@link DocumentEditor.setFill}。 */
+export type PathStylePatch =
+  | { readonly stroke: string }
+  | { readonly noFill: true }
+  | { readonly noStroke: true }
+  | { readonly lineWidth: number }
+  | { readonly dash: PlainDash }
+  | { readonly opacity: number };
+
+/** 要画的形状（`edit.insertShape`）。 */
+export interface ShapeRequest {
+  readonly shape: ShapeKind;
+  /** 页面坐标（pt，左上角为原点，y 向下）：直线是两头，别的是外框的两个对角 */
+  readonly from: Point;
+  readonly to: Point;
+  /** `#rrggbb`；null 是不画。填充、描边至少有一样，直线只有描边 */
+  readonly fill: string | null;
+  readonly stroke: string | null;
+  /** 线宽（pt） */
+  readonly lineWidth: number;
+  readonly dash: PlainDash;
+  /** 圆角半径（pt），只有圆角矩形用 */
+  readonly radius?: number;
 }
 
 /** 一页上用到的字体（字体面板用）：引擎排好的顺序，一款字体（名字加状态）一项。 */
@@ -153,6 +187,11 @@ export interface DocumentEditor {
   /** 把用户选中的图片嵌到页面中，左上角放在 `at`。`kind` 不给时是普通图片。 */
   placeImage?(page: number, file: File, at: Point, kind?: ImageKind): void;
   /**
+   * 在页面上画一个形状，画好之后选中它。画出来的是普通路径，不是组件。只能叠加内容的页上也能画。界面上不先改；
+   * 引擎拒绝时给了 `feedback` 由它说明，没给由宿主弹框。
+   */
+  insertShape?(page: number, request: ShapeRequest, feedback?: EditFeedback): void;
+  /**
    * 盖骑缝章：把印章切成 `pages.length` 条，每页盖一条，一条命令、撤销一步。盖好之后选中第一个页上的那一条。
    * 页面不先改，分片随页面的对象列表回来。引擎拒绝（页数太多、图片太小、印章伸出页面等）由 `feedback.failed`
    * 说明原因（可以直接显示）；没给 `feedback` 时由宿主弹框。做成了 `feedback.done` 得到盖了几页。
@@ -213,8 +252,15 @@ export interface DocumentEditor {
   setText(id: string, text: string, options?: SetTextOptions): void;
   /** 读对象的颜色。这一个要等引擎。 */
   readStyle(id: string): Promise<StyleInfo>;
-  /** 改填充色（`#rrggbb`），不透明度不动。 */
-  setFill(ids: readonly string[], color: string): void;
+  /** 读几个对象的样子，一次问完，结果和 `ids` 一样的先后。没有这个方法时一个一个读。这一个要等引擎。 */
+  readStyles?(ids: readonly string[]): Promise<readonly StyleInfo[]>;
+  /** 改填充色（`#rrggbb`），不透明度不动。给了 `feedback` 时引擎拒绝由它说明。 */
+  setFill(ids: readonly string[], color: string, feedback?: EditFeedback): void;
+  /**
+   * 改路径的描边色、线宽、线型、不透明度，或者去掉填充、描边，几个一起改是一步撤销。里面有不是路径的对象时引擎
+   * 整条不做。界面上不先改；给了 `feedback` 时引擎拒绝由它说明，没给由宿主弹框。
+   */
+  setPathStyle?(ids: readonly string[], patch: PathStylePatch, feedback?: EditFeedback): void;
   /**
    * 系统里装的字体（`font.system`，字体下拉用）：有汉字的排在前面，引擎排好的顺序不要再动。每个引擎会话只问
    * 一次，之后用缓存；问不到时拒绝，下一次再问。

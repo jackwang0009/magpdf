@@ -11,6 +11,8 @@ const PINYIN_INITIALS = {
   serial: ['xh'],
   checkbox: ['gxk'],
   image: ['tp'],
+  line: ['xt'],
+  rect: ['jx'],
   code128: [],
   qr: ['qrm'],
   gs1128: [],

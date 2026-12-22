@@ -21,7 +21,7 @@ type Category = keyof typeof t.components.categories;
 
 const CATEGORIES: readonly { id: Category; items: readonly ComponentId[] }[] = [
   { id: 'recent', items: ['code128', 'text', 'date', 'seal'] },
-  { id: 'basic', items: ['text', 'date', 'serial', 'checkbox', 'image'] },
+  { id: 'basic', items: ['text', 'date', 'serial', 'checkbox', 'image', 'line', 'rect'] },
   {
     id: 'barcode',
     items: ['code128', 'qr', 'gs1128', 'code39', 'ean13', 'upca', 'itf14', 'datamatrix', 'pdf417'],
@@ -123,11 +123,48 @@ export function ComponentsPanel() {
   );
 }
 
-/** 一个组件的按钮：图片、印章、签名选图再放；骑缝章开对话框；别的是生成型组件。 */
+/** 一个组件的按钮：图片、印章、签名选图再放；骑缝章开对话框；线条、矩形用形状工具画；别的是生成型组件。 */
 function ComponentItem({ id }: { readonly id: ComponentId }) {
   if (isImageKind(id)) return <ImageButton kind={id} />;
   if (id === 'seamseal') return <SeamSealButton />;
+  if (id === 'line' || id === 'rect') return <ShapeButton shape={id} />;
   return <ComponentButton id={id} />;
+}
+
+/**
+ * 线条、矩形：点了换到形状工具的对应形状（在页面上拖着画）；也能拖到页面上，按默认尺寸放。画出来的是普通路径，
+ * 不是组件。
+ */
+function ShapeButton({ shape }: { readonly shape: 'line' | 'rect' }) {
+  const documentId = useEditorStore((s) => s.activeDocumentId);
+  const active = useEditorStore((s) => s.activeTool === 'shape' && s.shapeSettings.shape === shape);
+  const host = useEditorHost();
+  const name = t.components.items[shape];
+  // 模拟文档画不了形状
+  const enabled = Boolean(documentId && host?.documentEditor(documentId)?.insertShape);
+  return (
+    <button
+      type="button"
+      className={`mg-comp-item${active ? ' mg-on' : ''}`}
+      title={format(enabled ? t.components.shapeHint : t.components.imageNeedsPdf, { name })}
+      disabled={!enabled}
+      aria-pressed={active}
+      draggable={enabled}
+      onClick={() => {
+        const state = editorStore.getState();
+        state.setPlacing(null);
+        state.setShapeSettings({ shape });
+        state.setTool('shape');
+      }}
+      onDragStart={(event) => {
+        event.dataTransfer.setData(COMPONENT_DRAG_TYPE, shape);
+        event.dataTransfer.effectAllowed = 'copy';
+      }}
+    >
+      <ComponentPreview id={shape} />
+      <span className="mg-comp-name">{name}</span>
+    </button>
+  );
 }
 
 /** 生成型组件可点击选中后再置入，也可从面板拖到页面。 */

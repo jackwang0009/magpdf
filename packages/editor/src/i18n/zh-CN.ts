@@ -101,7 +101,8 @@ export const zhCN = {
   toolTip: '{label}（{key}）',
   toolbar: {
     label: '工具栏',
-    fillStroke: '填充/描边颜色',
+    /** 工具栏行尾两个色块的提示：形状工具现在用的颜色 */
+    shapeColors: '形状工具：填充 {fill}，描边 {stroke}',
   },
   options: {
     label: '工具选项',
@@ -177,6 +178,8 @@ export const zhCN = {
       serial: '序号',
       checkbox: '勾选框',
       image: '图片',
+      line: '线条',
+      rect: '矩形',
       code128: 'Code 128',
       qr: 'QR 码',
       gs1128: 'GS1-128',
@@ -207,6 +210,8 @@ export const zhCN = {
     /** 骑缝章：点它打开对话框，不是点了再点页面放下 */
     seamHint: '{name}：把印章切成一条条，每页盖一条',
     seamNeedsTwoPages: '骑缝章至少要两页',
+    /** 线条、矩形：换到形状工具 */
+    shapeHint: '{name}：点一下换到形状工具在页面上拖着画，或者直接拖到页面上按默认尺寸放',
     /** 搜索框里写了字，一个组件也对不上 */
     noMatch: '没有对得上的组件',
     /** 正在放置时状态栏的提示 */
@@ -867,6 +872,8 @@ export const zhCN = {
     amountWords: '大写数量',
   },
   properties: {
+    /** 路径的填充、描边、线宽、线型、不透明度 */
+    appearance: '外观',
     imagePixels: '原始像素',
     imageDpi: '置入分辨率',
     imageLowDpi: '低于 150 dpi，图片可能模糊',
@@ -1288,6 +1295,29 @@ export const zhCN = {
     dirtyMark: '*',
     closeTab: '关闭',
   },
+  /** 形状工具（U）和路径的外观；“填充”“描边”用 properties 里的 */
+  shapes: {
+    kind: '形状',
+    kinds: { rect: '矩形', roundRect: '圆角矩形', ellipse: '椭圆', line: '直线' },
+    /** 形状下拉框的提示 */
+    kindHint: 'Shift+U 依次切换',
+    /** 不填充、不描边 */
+    none: '无',
+    noFill: '无填充',
+    noStroke: '无描边',
+    needPaint: '填充和描边至少要留一样',
+    /** 选项栏里的线宽 */
+    thickness: '粗细',
+    lineWidth: '线宽',
+    lineWidthRange: '线宽要在 {min}–{max} pt 之间',
+    dash: '线型',
+    /** custom 是文件里别的虚线：只在选中的就是它时列出来 */
+    dashes: { solid: '实线', dashed: '虚线', dotted: '点线', custom: '自定义' },
+    radius: '圆角半径',
+    radiusRange: '圆角半径要在 0–{max} mm 之间',
+    opacity: '不透明度',
+    opacityRange: '不透明度要在 0%–100% 之间',
+  },
   status: {
     largeDocument: '300 页测试文档',
     page: '第 {n}/{total} 页',
@@ -1302,6 +1332,7 @@ export const zhCN = {
     frameStatsCollecting: '帧时间统计：采集中…',
     benchmarkRunning: '性能基准运行中…',
     cropUnavailable: '这份文档不能裁剪页面',
+    shapeUnavailable: '这份文档不能画形状',
     /** 套打文档：填了几项（方案 10.6） */
     fillCount: '已填 {filled} 项，共 {total} 项',
     /** 接在上面那句后面 */
