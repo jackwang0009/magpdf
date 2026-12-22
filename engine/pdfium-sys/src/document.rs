@@ -410,6 +410,16 @@ impl<'lib> Document<'lib> {
         }
     }
 
+    /// 关掉一直开着的第 `index` 页，下次用到时按内容流重新解析。注意事项同 [`Document::release_pages`]。
+    pub fn release_page(&mut self, index: usize) {
+        let kept = self.kept.get_mut();
+        if let Some(at) = kept.iter().position(|page| page.index == index) {
+            let page = kept.swap_remove(at);
+            // SAFETY: 同 `release_pages`。
+            unsafe { raw::FPDF_ClosePage(page.handle) };
+        }
+    }
+
     /// 一直开着的是哪几页，按页序号从小到大。
     pub fn kept_pages(&self) -> Vec<usize> {
         let mut pages: Vec<usize> = self.kept.borrow().iter().map(|page| page.index).collect();

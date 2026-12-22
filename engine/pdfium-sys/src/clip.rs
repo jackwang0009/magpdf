@@ -365,6 +365,14 @@ fn cubic_extremes(p0: f32, p1: f32, p2: f32, p3: f32) -> impl Iterator<Item = f3
         })
 }
 
+impl Page<'_> {
+    /// 在页面整个内容流前面加一条 `q`、后面加一条 `Q`，中间原来的流不动。页面对象记着的流序号就对不上了：之后要
+    /// 关掉这一页重新加载，在这之前从这一页摘下来的对象不能再插回来。
+    pub fn wrap_content(&self) -> Result<()> {
+        shift_content(self, 0.0, 0.0)
+    }
+}
+
 /// 在页面整个内容流外面套一层 `q rect re W* n … Q`。
 fn wrap(page: &Page<'_>, rect: Rect) -> Result<()> {
     let rect = raw::FS_RECTF {

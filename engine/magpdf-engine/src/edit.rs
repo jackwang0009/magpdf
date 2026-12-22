@@ -48,6 +48,7 @@ mod repaint;
 mod seam;
 mod set_clip;
 mod shape;
+mod streams;
 
 pub use colors::Paint;
 pub use form_explode::FORM_EXPLODE_MAX_OBJECTS;
@@ -741,6 +742,10 @@ pub struct Session<'lib> {
     colors: colors::ColorState,
     /// 改剪切时经草稿页复制过字体、图像这些资源（见 [`set_clip`]）：存盘时把内容相同的副本并起来。
     copied_resources: bool,
+    /// 各条内容流已经互不依赖的页（见 [`streams`]）。
+    untangled: BTreeSet<usize>,
+    /// 原来的内容影响不到后加的东西的页（见 [`streams`]）。
+    fenced: BTreeSet<usize>,
 }
 
 impl std::fmt::Debug for Session<'_> {
@@ -816,6 +821,8 @@ impl<'lib> Session<'lib> {
             pending: std::cell::RefCell::new(None),
             colors: colors::ColorState::default(),
             copied_resources: false,
+            untangled: BTreeSet::new(),
+            fenced: BTreeSet::new(),
         }
     }
 
@@ -2449,6 +2456,7 @@ impl<'lib> Session<'lib> {
         for &id in atom.changed_objects(forward) {
             self.ensure_unlocked(id)?;
         }
+        self.prepare_streams(atom, forward)?;
         match atom {
             Atom::Transform {
                 id,
