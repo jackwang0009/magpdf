@@ -1,6 +1,7 @@
 import {
   ERROR_CODE,
   EVENT,
+  FIELD_NAME_MAX_CHARS,
   FONT_DOCUMENT_MAX_PAGES,
   FORM_EXPLODE_MAX_OBJECTS,
   METHOD,
@@ -8,6 +9,7 @@ import {
   RENDER_REGION_DPI_MIN,
   RENDER_REGION_MAX_PIXELS,
   SEAM_SEAL_MAX_PAGES,
+  TAB_ORDER_MAX,
 } from '@magpdf/protocol';
 import type {
   CompPlaceImageParams,
@@ -15,6 +17,8 @@ import type {
   CompPlaceResult,
   CompPlaceSeamSealParams,
   CompPlaceSeamSealResult,
+  CompSetFieldParams,
+  CompSetTabOrderParams,
   CompUpdateParams,
   DocChanged,
   DocInfo,
@@ -37,6 +41,7 @@ import type {
   EditZOrderParams,
   FidelityCheckParams,
   FidelityResult,
+  FieldInfo,
   FontDocumentParams,
   FontDocumentResult,
   FontSystemResult,
@@ -65,6 +70,7 @@ import type {
   RenderThumbnailResult,
   RpcError,
   SystemFont,
+  TextBox,
   TextLineParams,
   TextLineResult,
 } from '@magpdf/protocol';
@@ -79,6 +85,8 @@ import {
 } from '../document/components';
 import type { ComponentValues } from '../document/components';
 import { isZintBarcode } from '../document/barcodes';
+import { isFieldKind } from '../document/fieldOrder';
+import { boxSettings, estimateTextBox } from '../document/textBox';
 import { imageSizeOfBase64 } from '../document/imageSize';
 import { displayMatrix, invertMatrix, transformRect } from '../document/pageSpace';
 import {
@@ -106,8 +114,8 @@ export interface FakeObject {
   /** `[left, bottom, right, top]`；null 表示引擎给不出包围盒 */
   bbox: UserBox | null;
   readonly pickable?: boolean;
-  /** 置入的组件。假引擎里组件都是这次会话新加的 */
-  comp?: { readonly type: string; params: ComponentValues };
+  /** 置入的组件。假引擎里组件都是这次会话新加的。`field` 是字段名和填写顺序 */
+  comp?: { readonly type: string; params: ComponentValues; readonly field?: FieldInfo };
   /** 置入的图片、图片印章、签名。和组件一样算这次会话新加的 */
   image?: ImageInfo;
   /**
@@ -333,6 +341,56 @@ function substitutionOf(comp: {
   const font = name ? fakeFont(name) : undefined;
   const chars = font ? missingChars(font, comp.params.content) : '';
   return chars ? { substituted: { font: FAKE_SUBSTITUTE_FAMILY, chars } } : null;
+}
+
+type FakeComp = NonNullable<FakeObject['comp']>;
+
+/** 有框的文本的 `box`（估的）；放大倍数按外框的宽和框宽的比算。 */
+function textBoxOf(object: FakeObject): { readonly box: TextBox } | null {
+  const comp = object.comp;
+  if (comp?.type !== 'text') return null;
+  const estimated = estimateTextBox(comp.params);
+  if (!estimated) return null;
+  const width = object.bbox ? object.bbox[2] - object.bbox[0] : 0;
+  const scale = Math.round((width / boxSettings(comp.params)!.width) * 1e4) / 1e4 || 1;
+  return { box: { size: estimated.size, overflow: estimated.overflow, scale } };
+}
+
+/**
+ * `comp.update` 之后的外框：有框的文本按新的框（保持放大倍数，左上角不动），给了 `at` 的左上角挪到那里。
+ */
+function movedBox(
+  bbox: UserBox | null,
+  before: FakeComp,
+  after: ComponentValues,
+  at: readonly [number, number] | undefined,
+): UserBox | null {
+  if (!bbox) return bbox;
+  const [left, bottom, right, top] = bbox;
+  const x = at?.[0] ?? left;
+  const y = at?.[1] ?? top;
+  const old = before.type === 'text' ? boxSettings(before.params) : null;
+  const next = before.type === 'text' ? estimateTextBox(after) : null;
+  if (old && next) {
+    const scale = (right - left) / old.width;
+    return [x, y - next.height * scale, x + boxSettings(after)!.width * scale, y];
+  }
+  return [x, y - (top - bottom), x + (right - left), y];
+}
+
+function isFieldType(type: string): boolean {
+  return isPlaceable(type) && isFieldKind(type);
+}
+
+/** 换掉字段的名字和编号；都没有的话没有 `field`。 */
+function withFakeField(
+  comp: FakeComp,
+  name: string | undefined,
+  tab: number | undefined,
+): FakeComp {
+  const { field: _old, ...rest } = comp;
+  const field = { ...(name ? { name } : {}), ...(tab === undefined ? {} : { tab }) };
+  return Object.keys(field).length > 0 ? { ...rest, field } : rest;
 }
 
 /** 假引擎认“一行”的办法：同一页上的文字对象，竖直方向重叠过半、水平方向的空隙不超过一个字高；组件、识别出来的文字层不算，不能改的对象挡住范围。 */
@@ -589,6 +647,10 @@ export class FakeEngine {
         return this.placeSeamSeal(params as CompPlaceSeamSealParams);
       case METHOD.COMP_UPDATE:
         return this.updateComponent(params as CompUpdateParams);
+      case METHOD.COMP_SET_FIELD:
+        return this.setField(params as CompSetFieldParams);
+      case METHOD.COMP_SET_TAB_ORDER:
+        return this.setTabOrder(params as CompSetTabOrderParams);
       case METHOD.OBJ_GET:
         return this.details(params as ObjGetParams);
       case METHOD.TEXT_LINE:
@@ -729,6 +791,8 @@ export class FakeEngine {
               type: object.comp.type,
               params: { ...object.comp.params },
               ...substitutionOf(object.comp),
+              ...textBoxOf(object),
+              ...(object.comp.field ? { field: { ...object.comp.field } } : {}),
             },
           }
         : {}),
@@ -1355,6 +1419,12 @@ export class FakeEngine {
       }).bbox;
       bbox = [x, y - height, x + width, y];
     }
+    // 有框的文本：外框就是框（高是估的）
+    const textBox = comp.type === 'text' ? estimateTextBox(comp.params) : null;
+    if (textBox) {
+      kind = 'form';
+      bbox = [x, y - textBox.height, x + boxSettings(comp.params)!.width, y];
+    }
     const object: FakeObject = {
       id,
       kind,
@@ -1403,16 +1473,94 @@ export class FakeEngine {
           ? { extra: { ...before.params.extra, ...params.params.extra } }
           : {}),
       },
+      ...(before.field ? { field: before.field } : {}),
     };
     checkComponent(after.type, after.params);
+    const bbox = object.bbox;
+    const moved = movedBox(bbox, before, after.params, params.at);
+    // 参数、位置都没变：什么也不做，不产生历史记录
+    if (
+      JSON.stringify(after.params) === JSON.stringify(before.params) &&
+      JSON.stringify(moved) === JSON.stringify(bbox)
+    ) {
+      return { version: document.version };
+    }
     return this.commit(document, {
       label: '改组件参数',
+      pages: [index],
+      forward: () => {
+        object.comp = after;
+        object.bbox = moved;
+      },
+      backward: () => {
+        object.comp = before;
+        object.bbox = bbox;
+      },
+    });
+  }
+
+  private setField(params: CompSetFieldParams): EditResult {
+    const document = this.document(params.docId);
+    const [index, objects] = [
+      ...this.locate(document, params.baseVersion, [params.compId]).entries(),
+    ][0]!;
+    const object = objects[0]!;
+    const before = object.comp;
+    if (!before || !isFieldType(before.type)) throw invalid(`对象 ${params.compId} 不是字段`);
+    const name = params.name.trim();
+    if ([...name].length > FIELD_NAME_MAX_CHARS || /\p{Cc}/u.test(name)) {
+      throw invalid(`字段名最多 ${FIELD_NAME_MAX_CHARS} 个字，不能有控制字符`);
+    }
+    if ((before.field?.name ?? '') === name) return { version: document.version };
+    const after = withFakeField(before, name, before.field?.tab);
+    return this.commit(document, {
+      label: '改字段名称',
       pages: [index],
       forward: () => {
         object.comp = after;
       },
       backward: () => {
         object.comp = before;
+      },
+    });
+  }
+
+  private setTabOrder(params: CompSetTabOrderParams): EditResult {
+    const document = this.document(params.docId);
+    this.checkVersion(document, params.baseVersion);
+    const page = this.page(params.docId, params.pageId);
+    const ids = params.compIds;
+    if (ids.length === 0 || ids.length > TAB_ORDER_MAX || new Set(ids).size !== ids.length) {
+      throw invalid(`一次给 1–${TAB_ORDER_MAX} 个字段编号，不能重复`);
+    }
+    for (const id of ids) {
+      const object = page.objects.find((o) => o.id === id);
+      if (!object) throw { code: ERROR_CODE.E_OBJECT_NOT_FOUND, message: '对象不存在' };
+      if (!object.comp || !isFieldType(object.comp.type)) throw invalid(`对象 ${id} 不是字段`);
+    }
+    const changes = page.objects.flatMap((object) => {
+      const before = object.comp;
+      if (!before || !isFieldType(before.type)) return [];
+      const at = ids.indexOf(object.id);
+      const tab = at < 0 ? undefined : at + 1;
+      if (before.field?.tab === tab) return [];
+      return [{ object, before, after: withFakeField(before, before.field?.name, tab) }];
+    });
+    if (changes.length === 0) return { version: document.version };
+    // 改到的对象照别的修改查一遍（只能叠加内容的页、套打底图）
+    this.locate(
+      document,
+      params.baseVersion,
+      changes.map((change) => change.object.id),
+    );
+    return this.commit(document, {
+      label: '设置填写顺序',
+      pages: [document.pages.indexOf(page)],
+      forward: () => {
+        for (const change of changes) change.object.comp = change.after;
+      },
+      backward: () => {
+        for (const change of changes) change.object.comp = change.before;
       },
     });
   }

@@ -157,10 +157,21 @@ export interface DocumentEditor {
    */
   cropPage?(page: number, rect: Rect): void;
   /**
-   * 改组件参数，只给要改的项。按新参数重新生成，左上角不动。给了 `feedback` 时引擎拒绝由它说明
-   * （字符面板、段落面板改文本组件的样式时用）。
+   * 改组件参数，只给要改的项。按新参数重新生成，左上角不动；给了 `at`（页面坐标，pt）时左上角挪到那里，
+   * 和改参数算一步。给了 `feedback` 时引擎拒绝由它说明（字符面板、段落面板改文本组件的样式时用）。
    */
-  updateComponent(id: string, values: Partial<ComponentValues>, feedback?: EditFeedback): void;
+  updateComponent(
+    id: string,
+    values: Partial<ComponentValues>,
+    feedback?: EditFeedback,
+    at?: Point,
+  ): void;
+  /** 给字段起名字（套打，方案 10.6），去首尾空白，空的是去掉名字。 */
+  setField?(id: string, name: string, feedback?: EditFeedback): void;
+  /**
+   * 设置一页上字段的填写顺序（套打，方案 10.6）：`ids` 依次编成 1、2、3……，这一页上没列出的字段去掉编号。
+   */
+  setTabOrder?(page: number, ids: readonly string[], feedback?: EditFeedback): void;
   /** 读文字对象的文字。不是文字对象（或者是文本组件）时为 null。这一个要等引擎。 */
   readText(id: string): Promise<TextInfo | null>;
   /**

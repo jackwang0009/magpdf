@@ -1,3 +1,4 @@
+import { MIN_BOX_PT } from '../document/textBox';
 import { distance, mmToPt, rectFromPoints, translateRect, unionRects } from '../geometry';
 import type { Point, Rect } from '../geometry';
 import { cssPxPerPt } from '../view/viewState';
@@ -53,6 +54,8 @@ export type SelectState =
       readonly bbox: Rect;
       readonly ids: readonly string[];
       readonly startRects: ReadonlyMap<string, Rect>;
+      /** 只选中一个有框的文本：拖控制点改的是框，不整体缩放 */
+      readonly resizesBox: boolean;
     }
   | {
       readonly kind: 'scaling';
@@ -63,6 +66,7 @@ export type SelectState =
       readonly ids: readonly string[];
       readonly startRects: ReadonlyMap<string, Rect>;
       readonly keepRatio: boolean;
+      readonly resizesBox: boolean;
     }
   | {
       readonly kind: 'rotating';
@@ -159,6 +163,7 @@ function onPointerDown(
         bbox: selectionDocRect(ctx)!,
         ids: ctx.selection,
         startRects: selectionRects(ctx),
+        resizesBox: isBoxResize(ctx),
       });
     }
     if (inRotateZone(bbox, event.screen)) {
@@ -270,8 +275,9 @@ function onPointerMove(
         ids: state.ids,
         startRects: state.startRects,
         keepRatio: keepAspectRatio(ctx, state.ids, event.shift),
+        resizesBox: state.resizesBox,
       };
-      return transition(next, { type: 'overlay', overlay: { preview: scalePreview(next) } });
+      return transition(next, scaleOverlay(next));
     }
     case 'scaling': {
       const next = {
@@ -279,10 +285,7 @@ function onPointerMove(
         currentDoc: event.doc,
         keepRatio: keepAspectRatio(ctx, state.ids, event.shift),
       };
-      return transition<SelectState>(next, {
-        type: 'overlay',
-        overlay: { preview: scalePreview(next) },
-      });
+      return transition<SelectState>(next, scaleOverlay(next));
     }
     case 'rotating': {
       const next = {
@@ -335,16 +338,20 @@ function onPointerUp(
       return transition(idle);
     case 'scaling': {
       const final = { ...state, currentDoc: event.doc };
-      return transition(
-        idle,
-        { type: 'overlay', overlay: null },
-        {
-          type: 'resizeObjects',
-          rects: scalePreview(final),
+      const to = scaleTarget(final);
+      const effects: ToolEffect[] = [{ type: 'overlay', overlay: null }];
+      if (!state.resizesBox) {
+        effects.push({ type: 'resizeObjects', rects: scalePreview(final), from: state.bbox, to });
+      } else if (!sameRect(state.bbox, to)) {
+        effects.push({
+          type: 'resizeBox',
+          id: state.ids[0]!,
           from: state.bbox,
-          to: scaleTarget(final),
-        },
-      );
+          to,
+          vertical: state.handle.includes('n') || state.handle.includes('s'),
+        });
+      }
+      return transition(idle, ...effects);
     }
     case 'rotating': {
       const degrees = rotationDelta({
@@ -486,11 +493,36 @@ function movePreview(state: Extract<SelectState, { kind: 'moving' }>): Map<strin
   return out;
 }
 
+/**
+ * 拖控制点是不是改框：只选中一个有框的文本，并且它没转过、没拉变形（引擎给了放大倍数 `box.scale`）。
+ */
+function isBoxResize(ctx: ToolContext): boolean {
+  if (ctx.selection.length !== 1) return false;
+  return ctx.objectById(ctx.selection[0]!)?.object.component?.box?.scale !== undefined;
+}
+
 /** 拖到当前位置时，选区的包围盒变成什么样 */
 function scaleTarget(state: Extract<SelectState, { kind: 'scaling' }>): Rect {
   const dx = state.currentDoc.x - state.startDoc.x;
   const dy = state.currentDoc.y - state.startDoc.y;
-  return resizeRectByHandle(state.bbox, state.handle, dx, dy, state.keepRatio);
+  if (!state.resizesBox) {
+    return resizeRectByHandle(state.bbox, state.handle, dx, dy, state.keepRatio);
+  }
+  // 框最小 2 mm；原来就更小的那条边不因为别的方向拖动被撑大
+  const min = Math.min(MIN_BOX_PT, state.bbox.width, state.bbox.height);
+  return resizeRectByHandle(state.bbox, state.handle, dx, dy, state.keepRatio, min);
+}
+
+/** 拖控制点时画什么：整体缩放画各个对象的虚线框，改框只画新的框（框里的字不跟着拉伸）。 */
+function scaleOverlay(state: Extract<SelectState, { kind: 'scaling' }>): ToolEffect {
+  return {
+    type: 'overlay',
+    overlay: state.resizesBox ? { box: scaleTarget(state) } : { preview: scalePreview(state) },
+  };
+}
+
+function sameRect(a: Rect, b: Rect): boolean {
+  return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
 }
 
 function scalePreview(state: Extract<SelectState, { kind: 'scaling' }>): Map<string, Rect> {

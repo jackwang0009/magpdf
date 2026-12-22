@@ -137,6 +137,7 @@ pub struct Fraction {
 
 /// 显示条件，看 `key` 这个参数现在的值（没给时是默认值），几条都满足才显示：
 /// `not_empty` 去掉首尾空白后不是空的；`equals` 等于这个值；`not` 不等于这个值；`also` 另一个条件也满足。
+/// `positive` 看的是数值参数：大于 0。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Condition {
@@ -147,6 +148,8 @@ pub struct Condition {
     pub equals: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub not: Option<&'static str>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub positive: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub also: Option<&'static Condition>,
 }
@@ -156,6 +159,7 @@ const ALWAYS: Condition = Condition {
     not_empty: false,
     equals: None,
     not: None,
+    positive: false,
     also: None,
 };
 
@@ -182,6 +186,9 @@ pub struct ParamDef {
     /// 不能是空的（去掉首尾空白之后）。
     #[serde(skip_serializing_if = "is_false")]
     pub required: bool,
+    /// 满足这个条件时 `required` 不算数（有框的文本可以是空的：单据上还没有填的格子）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required_unless: Option<Condition>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unit: Option<Unit>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -283,6 +290,7 @@ const BASE: ParamDef = ParamDef {
     default: None,
     default_today: false,
     required: false,
+    required_unless: None,
     unit: None,
     min: None,
     max: None,
@@ -389,6 +397,13 @@ const HAS_LABEL: Option<Condition> = Some(Condition {
     ..ALWAYS
 });
 
+/// 有框的文本。
+const HAS_BOX: Option<Condition> = Some(Condition {
+    key: "extra.boxWidth",
+    positive: true,
+    ..ALWAYS
+});
+
 /// 文本：可以手动换行（P2），每行按 `extra.align` 对齐，行距是字号的 `extra.lineHeight` 倍；
 /// 可以选字体（`extra.font`，空的是自动）、粗体、斜体和颜色。
 pub const TEXT: ComponentDef = ComponentDef {
@@ -404,6 +419,7 @@ pub const TEXT: ComponentDef = ComponentDef {
             kind: ParamType::Text,
             default: Some(DefaultValue::Text("Text")),
             required: true,
+            required_unless: HAS_BOX,
             max_chars: Some(500),
             template: true,
             ..BASE
@@ -467,6 +483,72 @@ pub const TEXT: ComponentDef = ComponentDef {
             min: Some(0.8),
             max: Some(3.0),
             help: Some("上下两行基线的距离是字号的几倍，多行时才起作用"),
+            ..BASE
+        },
+        ParamDef {
+            key: "extra.boxWidth",
+            label: "框宽",
+            kind: ParamType::Length,
+            default: Some(DefaultValue::Number(0.0)),
+            unit: Some(Unit::Mm),
+            min: Some(0.0),
+            max: Some(5080.0 * MM),
+            help: Some("文字放在这么宽的框里，到边自动换行；0 表示没有框"),
+            ..BASE
+        },
+        ParamDef {
+            key: "extra.boxHeight",
+            label: "框高",
+            kind: ParamType::Length,
+            default: Some(DefaultValue::Number(0.0)),
+            unit: Some(Unit::Mm),
+            min: Some(0.0),
+            max: Some(5080.0 * MM),
+            visible_when: HAS_BOX,
+            help: Some("0 表示不限高"),
+            ..BASE
+        },
+        ParamDef {
+            key: "extra.overflow",
+            label: "超出框时",
+            kind: ParamType::Enum,
+            default: Some(DefaultValue::Text("none")),
+            options: &[
+                Choice {
+                    value: "none",
+                    label: "不处理",
+                },
+                Choice {
+                    value: "shrink",
+                    label: "缩小字号",
+                },
+                Choice {
+                    value: "warn",
+                    label: "只提醒",
+                },
+            ],
+            visible_when: HAS_BOX,
+            help: Some("缩小字号：逐级缩小到放得下，最小缩到“最小字号”"),
+            ..BASE
+        },
+        ParamDef {
+            key: "extra.minSize",
+            label: "最小字号",
+            kind: ParamType::Number,
+            default: Some(DefaultValue::Number(6.0)),
+            unit: Some(Unit::Pt),
+            min: Some(1.0),
+            max: Some(72.0),
+            visible_when: Some(Condition {
+                key: "extra.overflow",
+                equals: Some("shrink"),
+                also: Some(&Condition {
+                    key: "extra.boxWidth",
+                    positive: true,
+                    ..ALWAYS
+                }),
+                ..ALWAYS
+            }),
             ..BASE
         },
     ],
@@ -2122,7 +2204,11 @@ pub fn check<'a>(
                     },
                 };
                 // 必填只管显示出来的参数（比如选了“自定义”才显示的自定义单位）
-                let required = param.required && visible(def, param, &get);
+                let required = param.required
+                    && visible(def, param, &get)
+                    && !param
+                        .required_unless
+                        .is_some_and(|condition| holds(def, &condition, &get));
                 check_text(param, text, required).or_else(|template| match template {
                     Template::Plain(template) => problem(template, &[]),
                     Template::Count(template, n) => problem(template, &[("n", &n.to_string())]),
@@ -2320,6 +2406,14 @@ fn holds<'a>(
     (!condition.not_empty || !text.trim().is_empty())
         && condition.equals.is_none_or(|value| text == value)
         && condition.not.is_none_or(|value| text != value)
+        && (!condition.positive
+            || match get(condition.key) {
+                Some(Value::Number(number)) => number > 0.0,
+                Some(_) => false,
+                None => def
+                    .number_default(condition.key)
+                    .is_some_and(|number| number > 0.0),
+            })
         && condition.also.is_none_or(|also| holds(def, also, get))
 }
 
@@ -2792,6 +2886,8 @@ export interface VisibleWhen {
   readonly notEmpty?: boolean;
   readonly equals?: string;
   readonly not?: string;
+  /** 数值参数大于 0 */
+  readonly positive?: boolean;
   readonly also?: VisibleWhen;
 }
 
@@ -2802,6 +2898,8 @@ export interface ParamDef {
   readonly default?: string | number | boolean;
   readonly defaultToday?: boolean;
   readonly required?: boolean;
+  /** 满足这个条件时 `required` 不算数。 */
+  readonly requiredUnless?: VisibleWhen;
   readonly unit?: 'pt' | 'mm';
   readonly min?: number;
   readonly max?: number;

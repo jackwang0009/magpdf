@@ -473,6 +473,8 @@ pub fn ipc_message(data: &[u8]) {
         m::CompPlaceParams,
         m::CompPlaceImageParams,
         m::CompUpdateParams,
+        m::CompSetFieldParams,
+        m::CompSetTabOrderParams,
         m::ObjListParams,
         m::ObjHitTestParams,
         m::EditSetTextParams,

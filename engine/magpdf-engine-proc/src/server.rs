@@ -28,16 +28,17 @@ use magpdf_engine::scan_page::PageKind;
 use magpdf_ipc::frame::{self, Incoming};
 use magpdf_ipc::messages::{
     self, BenchEngineParams, Check, CheckSeverity, Color, ColorSpace, CompPlaceParams,
-    CompPlaceResult, CompUpdateParams, ComponentInfo, ComponentValues, DocChanged, DocCloseParams,
-    DocInfo, DocOpenParams, DocSaveParams, DocSaveResult, DocSaved, DocSnapshot, DocSnapshotParams,
-    EchoParams, EditDeleteParams, EditExplodeFormParams, EditExplodeFormResult, EditResult,
-    EditSetStyleParams, EditSetTextParams, EditSetTextResult, EditTransformParams,
-    EditZOrderParams, ErrorCode, Fidelity, FidelityCheckParams, FidelityResult, HelloParams,
-    HelloResult, HistoryJumpParams, HistoryList, HistoryParams, JsonValue, LayerMode, OBJ_LIST_MAX,
-    ObjDetail, ObjDetailKind, ObjGetParams, ObjHitTestParams, ObjListParams, PageChange, PageInfo,
-    PingParams, RenderTilesParams, RenderTilesResult, Request, RequestId, Response,
-    RoundtripParams, RoundtripResult, RpcError, SaveMode, StallParams, StyleDetail, TextDetail,
-    TileCoord, TileFetchParams, TileFetchResult, ZOrderOp, method,
+    CompPlaceResult, CompSetFieldParams, CompSetTabOrderParams, CompUpdateParams, ComponentInfo,
+    ComponentValues, DocChanged, DocCloseParams, DocInfo, DocOpenParams, DocSaveParams,
+    DocSaveResult, DocSaved, DocSnapshot, DocSnapshotParams, EchoParams, EditDeleteParams,
+    EditExplodeFormParams, EditExplodeFormResult, EditResult, EditSetStyleParams,
+    EditSetTextParams, EditSetTextResult, EditTransformParams, EditZOrderParams, ErrorCode,
+    Fidelity, FidelityCheckParams, FidelityResult, HelloParams, HelloResult, HistoryJumpParams,
+    HistoryList, HistoryParams, JsonValue, LayerMode, OBJ_LIST_MAX, ObjDetail, ObjDetailKind,
+    ObjGetParams, ObjHitTestParams, ObjListParams, PageChange, PageInfo, PingParams,
+    RenderTilesParams, RenderTilesResult, Request, RequestId, Response, RoundtripParams,
+    RoundtripResult, RpcError, SaveMode, StallParams, StyleDetail, TextDetail, TileCoord,
+    TileFetchParams, TileFetchResult, ZOrderOp, method,
 };
 use magpdf_ipc::shm::{self, Layout, MappedRegion};
 use magpdf_ipc::{PROTOCOL_VERSION, pipe, pump};
@@ -1369,6 +1370,23 @@ async fn handle_request(
             let op = EditOp::UpdateComponent {
                 id: ObjectId(p.comp_id),
                 params: p.params,
+                at: p.at.map(|[x, y]| (x, y)),
+            };
+            apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
+        }
+        method::COMP_SET_FIELD => {
+            let p: CompSetFieldParams = decode(params)?;
+            let op = EditOp::SetField {
+                id: ObjectId(p.comp_id),
+                name: p.name,
+            };
+            apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
+        }
+        method::COMP_SET_TAB_ORDER => {
+            let p: CompSetTabOrderParams = decode(params)?;
+            let op = EditOp::SetTabOrder {
+                page_id: p.page_id,
+                ids: p.comp_ids.into_iter().map(ObjectId).collect(),
             };
             apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
         }
@@ -1909,6 +1927,15 @@ fn wire_object(object: &ObjectSummary) -> messages::ObjectSummary {
             }),
         }),
         comp: object.component.as_ref().map(|spec| ComponentInfo {
+            text_box: object.text_box.map(|text_box| messages::TextBox {
+                size: text_box.size,
+                overflow: text_box.overflow,
+                scale: text_box.scale,
+            }),
+            field: object.field.as_ref().map(|field| messages::FieldInfo {
+                name: field.name.clone(),
+                tab: field.tab,
+            }),
             substituted: object.substituted.as_ref().map(|substituted| {
                 messages::FontSubstitution {
                     font: substituted.font.clone(),

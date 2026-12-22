@@ -13,6 +13,7 @@ export type CommandId =
   | 'view.fitPage'
   | 'view.actualSize'
   | 'view.toggleRulers'
+  | 'view.tabOrder'
   | 'edit.undo'
   | 'edit.redo'
   | 'edit.selectAll'

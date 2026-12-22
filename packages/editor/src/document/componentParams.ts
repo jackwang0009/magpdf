@@ -112,6 +112,7 @@ function holds(
     (!condition.notEmpty || text.trim() !== '') &&
     (condition.equals === undefined || text === condition.equals) &&
     (condition.not === undefined || text !== condition.not) &&
+    (!condition.positive || numberSetting(def, condition.key, get) > 0) &&
     (condition.also === undefined || holds(def, condition.also, get))
   );
 }
@@ -127,6 +128,17 @@ function textSetting(
   if (value !== undefined) return '';
   const fallback = def.params.find((entry) => entry.key === key)?.default;
   return typeof fallback === 'string' ? fallback : '';
+}
+
+/** 数值参数现在的值：给了的（属性面板的草稿里是写着的字），没给时是默认值；不是数时是 0。 */
+function numberSetting(
+  def: ComponentDef,
+  key: string,
+  get: (key: string) => ParamValue | undefined,
+): number {
+  const value = get(key) ?? def.params.find((entry) => entry.key === key)?.default;
+  const number = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
+  return typeof number === 'number' && Number.isFinite(number) ? number : 0;
 }
 
 function fill(template: string, param: ParamDef, args: Record<string, string> = {}): string {
@@ -174,7 +186,10 @@ export function checkParams(
         else if (param.defaultToday) continue;
         else text = typeof param.default === 'string' ? param.default : '';
         // 必填只管显示出来的参数（比如选了“自定义”才显示的自定义单位）
-        const required = param.required === true && paramVisible(def, param, get);
+        const required =
+          param.required === true &&
+          paramVisible(def, param, get) &&
+          !(param.requiredUnless && holds(def, param.requiredUnless, get));
         const found = checkText(param, text, required);
         if (found) return problem(found.template, found.args);
         if (param.template) {

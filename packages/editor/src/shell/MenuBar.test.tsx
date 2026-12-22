@@ -479,6 +479,70 @@ describe('菜单栏：文字', () => {
   });
 });
 
+describe('菜单栏：显示填写顺序', () => {
+  const backdrop: PageObject = {
+    id: 'bg',
+    type: 'image',
+    name: '底图',
+    bbox: { x: 0, y: 0, width: 600, height: 800 },
+    backdrop: true,
+  };
+
+  function openViewMenu(run: string[] = []): HTMLDivElement {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    const commands = {
+      run: (command: string) => {
+        run.push(command);
+        return true;
+      },
+    } as unknown as ShellCommands;
+    act(() =>
+      root!.render(
+        <ShellContext.Provider value={commands}>
+          <EditorHostContext.Provider value={null}>
+            <MenuBar workspace="freight" showRulers showFrameStats={false} />
+          </EditorHostContext.Provider>
+        </ShellContext.Provider>,
+      ),
+    );
+    const menu = [...container.querySelectorAll<HTMLButtonElement>('.mg-menu')].find(
+      (button) => button.textContent === t.menu.view,
+    )!;
+    act(() => menu.click());
+    return container;
+  }
+
+  it('没有底图的文档灰着；套打的文档能点，开着时打勾', () => {
+    let view = openViewMenu();
+    expect(item(view, t.menuItems.showTabOrder).disabled).toBe(true);
+    act(() => root?.unmount());
+    container?.remove();
+
+    act(() => {
+      const snapshot = editorStore.getState().documents['menu-doc']!.snapshot;
+      editorStore.getState().updateSnapshot('menu-doc', {
+        ...snapshot,
+        pages: [{ ...snapshot.pages[0]!, objects: [backdrop] }],
+      });
+    });
+    const run: string[] = [];
+    view = openViewMenu(run);
+    const entry = item(view, t.menuItems.showTabOrder);
+    expect(entry.disabled).toBe(false);
+    expect(entry.querySelector('.mg-menu-check svg')).toBeNull();
+    act(() => entry.click());
+    expect(run).toEqual(['view.tabOrder']);
+    act(() => root?.unmount());
+    container?.remove();
+
+    act(() => editorStore.getState().setTabOrderMode('menu-doc', true));
+    view = openViewMenu();
+    expect(item(view, t.menuItems.showTabOrder).querySelector('.mg-menu-check svg')).not.toBeNull();
+  });
+});
+
 describe('菜单栏：拆开内容组', () => {
   const box = { x: 0, y: 0, width: 9, height: 9 };
   /** 第 1 页从下到上：内容组 f1、路径 r1、组件 c1、识别出来的文字层 o1、内容组 f2、文件里锁着的内容组 f3 */

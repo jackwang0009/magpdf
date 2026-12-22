@@ -220,6 +220,77 @@ describe('文字工具：不算点的情况', () => {
   });
 });
 
+describe('文字工具：拖框', () => {
+  const drag = (from: Point, to: Point) =>
+    run([pointer('pointerdown', from), pointer('pointermove', to), pointer('pointerup', to)]);
+
+  it('在空白处拖出框：拖动中画虚线框，抬起时按框新建，点是框的左上角', () => {
+    const moving = run([
+      pointer('pointerdown', onFirst(40, 30)),
+      pointer('pointermove', onFirst(100, 55)),
+    ]);
+    expect(moving.state.kind).toBe('dragging');
+    // 预览是文档坐标
+    expect(moving.effects).toEqual([{ type: 'overlay', overlay: { box: box(64, 54, 60, 25) } }]);
+    expect(drag(onFirst(40, 30), onFirst(100, 55)).effects).toEqual([
+      { type: 'overlay', overlay: { box: box(64, 54, 60, 25) } },
+      { type: 'overlay', overlay: null },
+      { type: 'newText', page: 0, at: { x: 40, y: 30 }, box: { width: 60, height: 25 } },
+    ]);
+  });
+
+  it('往左上拖：左上角还是框的左上角；拖出页面的部分不要', () => {
+    expect(drag(onFirst(100, 55), onFirst(40, 30)).effects.at(-1)).toEqual({
+      type: 'newText',
+      page: 0,
+      at: { x: 40, y: 30 },
+      box: { width: 60, height: 25 },
+    });
+    expect(drag(onFirst(150, 60), onFirst(260, 200)).effects.at(-1)).toEqual({
+      type: 'newText',
+      page: 0,
+      at: { x: 150, y: 60 },
+      box: { width: 50, height: 40 },
+    });
+  });
+
+  it('框太小（宽或高不到 2 mm）当作在按下的地方点了一下', () => {
+    for (const to of [onFirst(46, 31), onFirst(100, 35)]) {
+      expect(drag(onFirst(40, 30), to).effects.at(-1)).toEqual({
+        type: 'newText',
+        page: 0,
+        at: { x: 40, y: 30 },
+      });
+    }
+  });
+
+  it('拖到一半按 Esc、切工具：虚线框撤掉，抬起不建', () => {
+    const cancels: ToolEvent[] = [
+      pointer('pointercancel', onFirst(100, 55)),
+      { type: 'cancel' },
+      { type: 'command', command: 'edit.deselect' },
+    ];
+    for (const cancel of cancels) {
+      const { state, effects } = run([
+        pointer('pointerdown', onFirst(40, 30)),
+        pointer('pointermove', onFirst(100, 55)),
+        cancel,
+        pointer('pointerup', onFirst(100, 55)),
+      ]);
+      expect(state.kind).toBe('idle');
+      expect(effects.at(-1)).toEqual({ type: 'overlay', overlay: null });
+    }
+  });
+
+  it('拖框中光标是十字', () => {
+    const { state } = run([
+      pointer('pointerdown', onFirst(40, 30)),
+      pointer('pointermove', onFirst(100, 55)),
+    ]);
+    expect(textTool.cursor(state, contextAt(), null)).toBe('crosshair');
+  });
+});
+
 describe('文字工具：光标', () => {
   it('一直是 I 形', () => {
     const ctx = contextAt();

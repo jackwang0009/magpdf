@@ -24,6 +24,9 @@ pub mod scan_page;
 mod serial_component;
 pub mod split;
 mod text_block;
+mod text_box;
+#[cfg(test)]
+mod text_box_tests;
 mod text_component;
 #[cfg(test)]
 mod text_font_tests;

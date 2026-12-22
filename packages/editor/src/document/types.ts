@@ -1,4 +1,4 @@
-import type { FontSubstitution, ImageInfo } from '@magpdf/protocol';
+import type { FieldInfo, FontSubstitution, ImageInfo, TextBox } from '@magpdf/protocol';
 import type { Rect } from '../geometry';
 import type {
   CheckboxOptions,
@@ -102,12 +102,16 @@ export interface PageObject {
   readonly appearance?: MockAppearance;
   /**
    * 置入组件的种类和参数，属性面板据此显示、修改参数。`substituted` 是文本组件选的字体里缺字、这些字换了别的字体
-   * 画时引擎给的说明（字符面板在字体下面提示）。
+   * 画时引擎给的说明（字符面板在字体下面提示）。`box`、`field` 见《接口协议》的 `ComponentInfo`。
    */
   readonly component?: {
     readonly kind: PlaceableComponent;
     readonly values: ComponentValues;
     readonly substituted?: FontSubstitution;
+    /** 有框的文本才有：框里实际用的字号、放不放得下、组件整体放大几倍。这时 `bbox` 是框 */
+    readonly box?: TextBox;
+    /** 字段设过的名字和填写顺序（套打，方案 10.6）；都没设过时没有这一项 */
+    readonly field?: FieldInfo;
   };
   readonly image?: ImageInfo;
   /**

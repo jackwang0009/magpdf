@@ -69,7 +69,7 @@ const only = (process.env.MAGPDF_E2E_ONLY ?? '').split(',').filter(Boolean);
 /** 多行编辑框、单行输入框 */
 const BOX = 'textarea.mg-canvas-text-edit.mg-canvas-text-box';
 const LINE = 'input.mg-canvas-text-edit';
-const HINT = '点文字修改，点空白处新建。Ctrl+Enter 完成，Esc 放弃。';
+const HINT = '点文字修改，点空白处新建，拖动画出文本框。Ctrl+Enter 完成，Esc 放弃。';
 
 const summary = { steps: {}, observed: {}, placement: [] };
 /** 程序的行为和期望不一致 */

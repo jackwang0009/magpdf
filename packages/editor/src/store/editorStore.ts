@@ -13,7 +13,9 @@ import {
 import type { ComponentValues, PlaceableComponent } from '../document/components';
 import { normalizeHex } from '../document/componentParams';
 import type { TextFontChange } from '../document/documentEditor';
+import { isField } from '../document/fieldOrder';
 import type { OcrAutoState, OcrHighlight, OcrLanguage, OcrPageState } from '../document/ocr';
+import { newlyOverflowing, overflowStatus } from '../document/textBox';
 import {
   TEXT_FONT_MAX_CHARS,
   TEXT_LINE_HEIGHT_MAX,
@@ -55,6 +57,11 @@ export interface DocumentState {
    * （模拟文档不记撤销）。
    */
   readonly historyAt?: number;
+  /**
+   * 正在“显示填写顺序”（套打，方案 10.6）：点字段就是按点的先后重新编号。`clicked` 是这次打开以后依次
+   * 点过的字段（跨页记在一起，每页从 1 数）。没开时没有这一项。
+   */
+  readonly tabOrder?: { readonly clicked: readonly string[] };
   /**
    * 图层面板里隐藏的对象（方案 4.3、《接口协议》6.5 `view.setHidden`）：只在本次会话有效，不改文档，
    * 存盘照样存。画面上不画，点选、框选、全选都跳过。
@@ -181,8 +188,16 @@ export interface EditorState {
     at: Point,
     values?: Partial<ComponentValues>,
   ): void;
-  /** 模拟文档：改组件参数。 */
-  updateComponent(id: string, objectId: string, values: Partial<ComponentValues>): void;
+  /** 模拟文档：改组件参数；给了 `at`（页面坐标）时左上角挪到那里。 */
+  updateComponent(id: string, objectId: string, values: Partial<ComponentValues>, at?: Point): void;
+  /** 模拟文档：给字段起名字，空的是去掉名字。 */
+  setFieldName(id: string, objectId: string, name: string): void;
+  /** 模拟文档：按 `objectIds` 的先后给这一页的字段编号，没列出的字段去掉编号。 */
+  setFieldOrder(id: string, page: number, objectIds: readonly string[]): void;
+  /** 打开、关掉“显示填写顺序”。打开时取消选中。 */
+  setTabOrderMode(id: string, on: boolean): void;
+  /** “显示填写顺序”开着时记下依次点过的字段。 */
+  setTabOrderClicks(id: string, clicked: readonly string[]): void;
   /** 模拟文档：改文字对象（外观是一段文字的）的文字。 */
   setText(id: string, objectId: string, text: string): void;
   /** 模拟文档：改文字对象（外观是一段文字的）的字体、字号。 */
@@ -304,6 +319,13 @@ export function createEditorStore(): EditorStore {
           history: [...doc.history, label].slice(-MAX_HISTORY),
         };
       });
+    };
+
+    /** 模拟文档：这一步改完有没有框里放不下的字，有的话状态栏说一次（引擎的文档由会话说）。 */
+    const announceOverflow = (id: string, page: number, before: readonly PageObject[]) => {
+      const after = get().documents[id]?.snapshot.pages[page]?.objects;
+      const overflowing = after && newlyOverflowing(before, after);
+      if (overflowing) get().setStatusMessage(overflowStatus(overflowing), 'warning');
     };
 
     return {
@@ -448,6 +470,7 @@ export function createEditorStore(): EditorStore {
       },
 
       placeComponent(id, page, kind, at, values) {
+        const before = get().documents[id]?.snapshot.pages[page]?.objects ?? [];
         updateDocument(id, (doc) => {
           const target = doc.snapshot.pages[page];
           if (!target) return doc;
@@ -468,9 +491,13 @@ export function createEditorStore(): EditorStore {
             history: [...doc.history, t.history.placeComponent].slice(-MAX_HISTORY),
           };
         });
+        announceOverflow(id, page, before);
       },
 
-      updateComponent(id, objectId, values) {
+      updateComponent(id, objectId, values, at) {
+        const doc = get().documents[id];
+        const found = doc && findObject(doc, objectId);
+        const before = found ? doc.snapshot.pages[found.page]!.objects : [];
         editObjects(id, [objectId], t.history.updateComponent, (object) => {
           if (!object.component) return object;
           const next = { ...object.component.values, ...values };
@@ -481,8 +508,59 @@ export function createEditorStore(): EditorStore {
             );
           }
           if (values.extra) next.extra = { ...object.component.values.extra, ...values.extra };
-          return mockComponentObject(object.id, object.component.kind, next, object.bbox);
+          const rebuilt = mockComponentObject(
+            object.id,
+            object.component.kind,
+            next,
+            at ?? object.bbox,
+          );
+          // 字段名和填写顺序跟着组件走
+          const { field } = object.component;
+          return field ? { ...rebuilt, component: { ...rebuilt.component!, field } } : rebuilt;
         });
+        if (found) announceOverflow(id, found.page, before);
+      },
+
+      setFieldName(id, objectId, name) {
+        const doc = get().documents[id];
+        const object = doc && findObject(doc, objectId)?.object;
+        const trimmed = name.trim();
+        if (!object || !isField(object) || (object.component!.field?.name ?? '') === trimmed)
+          return;
+        editObjects(id, [objectId], t.history.setFieldName, (target) =>
+          withField(target, { name: trimmed, tab: target.component!.field?.tab }),
+        );
+      },
+
+      setFieldOrder(id, page, objectIds) {
+        const objects = get().documents[id]?.snapshot.pages[page]?.objects ?? [];
+        const tabs = new Map(objectIds.map((objectId, i) => [objectId, i + 1]));
+        const changed = objects
+          .filter(
+            (object) => isField(object) && object.component!.field?.tab !== tabs.get(object.id),
+          )
+          .map((object) => object.id);
+        if (changed.length === 0) return;
+        editObjects(id, changed, t.history.setTabOrder, (object) =>
+          withField(object, { name: object.component!.field?.name, tab: tabs.get(object.id) }),
+        );
+      },
+
+      setTabOrderMode(id, on) {
+        updateDocument(id, (doc) => {
+          if (on) return { ...doc, selection: [], tabOrder: { clicked: [] } };
+          if (!doc.tabOrder) return doc;
+          const { tabOrder: _off, ...rest } = doc;
+          return rest;
+        });
+      },
+
+      setTabOrderClicks(id, clicked) {
+        updateDocument(id, (doc) =>
+          doc.tabOrder && !sameIds(doc.tabOrder.clicked, clicked)
+            ? { ...doc, tabOrder: { clicked: [...clicked] } }
+            : doc,
+        );
       },
 
       setHidden(id, objectIds, hidden) {
@@ -641,6 +719,7 @@ export function createEditorStore(): EditorStore {
             selection: ids(doc.selection),
             ...(doc.hidden ? { hidden: ids(doc.hidden) } : {}),
             ...(doc.locked ? { locked: ids(doc.locked) } : {}),
+            ...(doc.tabOrder ? { tabOrder: { clicked: ids(doc.tabOrder.clicked) } } : {}),
             ...(ocr ? { ocr } : {}),
             ...(doc.ocrHighlight
               ? {
@@ -816,6 +895,22 @@ export function createEditorStore(): EditorStore {
       },
     };
   });
+}
+
+/** 换掉字段的名字、编号（空的名字、没有编号就不带）。 */
+function withField(
+  object: PageObject,
+  field: { readonly name: string | undefined; readonly tab: number | undefined },
+): PageObject {
+  const { field: _old, ...component } = object.component!;
+  const next = {
+    ...(field.name ? { name: field.name } : {}),
+    ...(field.tab === undefined ? {} : { tab: field.tab }),
+  };
+  return {
+    ...object,
+    component: Object.keys(next).length > 0 ? { ...component, field: next } : component,
+  };
 }
 
 /** 把对象加进（`on` 为真）或拿出隐藏、锁定的记录；加进去的同时从选区里去掉。没变时返回原来的。 */

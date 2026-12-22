@@ -29,7 +29,8 @@ use pdfium_sys::{
 
 use crate::compare::{Thresholds, compare};
 use crate::component::{
-    BuildError, ComponentProblem, ComponentSpec, Placement, Substitution, upright_turn,
+    BoxMarks, BuildError, ComponentKind, ComponentProblem, ComponentSpec, FIELD_NAME_MARK,
+    FieldMarks, MARK, Placement, Substitution, TAB_MARK, upright_turn,
 };
 use crate::image_component::{ImageAsset, ImageInfo, ImageKind, check_opacity};
 use crate::ocr_layer::{self, LayerError, OcrLayer, is_ocr_layer};
@@ -47,6 +48,15 @@ pub use seam::{
     SEAM_MAX_PAGES, SEAM_STRIP_MIN_MM, SEAM_WIDTH_MAX_MM, SEAM_WIDTH_MIN_MM, SeamPlaced,
     check_seam_numbers,
 };
+
+/// 字段名最多多少个字（和协议里的 `FIELD_NAME_MAX_CHARS` 一样）。
+pub const FIELD_NAME_MAX_CHARS: usize = 40;
+
+/// 一次最多给几个字段排填写顺序（和协议里的 `TAB_ORDER_MAX` 一样）。
+pub const TAB_ORDER_MAX: usize = 500;
+
+/// 改参数时给的锚点和现在的差这么多以内算没挪（pt）。
+const SAME_PLACE: f32 = 0.01;
 
 /// 对象在一次会话内的稳定编号（《接口协议》5.1）。只在会话内有效，不写进文件。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -83,6 +93,21 @@ pub struct ObjectSummary {
     pub ocr_text: bool,
     /// 套打底图（[`crate::overlay`]）：打印不出来、锁定，点选、框选都跳过它。
     pub backdrop: bool,
+    /// 有框的文本现在排成什么样；这时 `bounds` 是框，不是字的墨迹。
+    pub text_box: Option<BoxState>,
+    /// 设过名字或者填写顺序的字段才有（套打，方案 10.6）。
+    pub field: Option<FieldMarks>,
+}
+
+/// 有框的文本现在排成什么样（对象摘要里，协议的 `comp.box`）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoxState {
+    /// 实际用的字号（pt，组件自己的坐标里）。
+    pub size: f32,
+    /// 缩到最小字号（或者只提醒时）仍然超出框。
+    pub overflow: bool,
+    /// 组件整体放大到几倍；在页面显示方向上转过、翻转过、两个方向缩放不一样时是 `None`。
+    pub scale: Option<f32>,
 }
 
 /// 一页上的变化。
@@ -384,6 +409,13 @@ enum Atom {
         id: ObjectId,
         spare: Option<DetachedObject>,
     },
+    /// 改组件标记内容里的一项（字段名、填写顺序），不重新生成组件。`None` 是没有这一项。
+    Mark {
+        id: ObjectId,
+        key: &'static str,
+        before: Option<String>,
+        after: Option<String>,
+    },
     /// 调整一页上几个对象的层级。`before`、`after` 是整页从下到上的顺序，只有 `moved` 里的对象位置变了，
     /// 别的对象之间的先后不变。
     Reorder {
@@ -492,7 +524,8 @@ impl Atom {
             | Self::SetMatrix { id, .. }
             | Self::Fill { id, .. }
             | Self::Opacity { id, .. }
-            | Self::Replace { id, .. } => std::slice::from_ref(id),
+            | Self::Replace { id, .. }
+            | Self::Mark { id, .. } => std::slice::from_ref(id),
             Self::Delete { id, .. } | Self::Explode { form: id, .. } if forward => {
                 std::slice::from_ref(id)
             }
@@ -819,21 +852,14 @@ impl<'lib> Session<'lib> {
         self.doc.release_pages(KEPT_PAGES);
         let page_obj = self.doc.keep_page(page)?;
         let count = page_obj.object_count();
-        let page_box = page_obj.bounding_box();
+        let view = PageView::of(page, &page_obj);
         let ids = page_ids(&mut self.ids, &mut self.next_id, page, count);
         let created = &self.created;
         Ok((0..count)
             .filter_map(|z| {
                 let object = page_obj.object(z)?;
                 let id = *ids.get(z)?;
-                Some(summary(
-                    id,
-                    page,
-                    z,
-                    &object,
-                    page_box,
-                    created.contains(&id),
-                ))
+                Some(summary(id, z, &object, &view, created.contains(&id)))
             })
             .collect())
     }
@@ -849,17 +875,17 @@ impl<'lib> Session<'lib> {
         self.doc.release_pages(KEPT_PAGES);
         let page_obj = self.doc.keep_page(page)?;
         let count = page_obj.object_count();
-        let page_box = page_obj.bounding_box();
+        let view = PageView::of(page, &page_obj);
         let ids = page_ids(&mut self.ids, &mut self.next_id, page, count);
         let mut hits = Vec::new();
         for z in (0..count).rev() {
             let (Some(object), Some(id)) = (page_obj.object(z), ids.get(z)) else {
                 continue;
             };
-            if !object.bounds().is_some_and(|b| b.contains(x, y)) {
+            if !object_bounds(&object).is_some_and(|b| b.contains(x, y)) {
                 continue;
             }
-            let hit = summary(*id, page, z, &object, page_box, self.created.contains(id));
+            let hit = summary(*id, z, &object, &view, self.created.contains(id));
             if mode == HitMode::Top && !hit.pickable {
                 continue;
             }
@@ -1955,12 +1981,43 @@ impl<'lib> Session<'lib> {
         ComponentSpec::read(&object).ok_or(EditError::NotComponent(id))
     }
 
-    /// 改组件参数：按新参数重新生成，放在原来放置的位置（锚点），编号不变。
+    /// 改组件参数：按新参数重新生成，放在原来放置的位置（锚点），编号不变。参数实际起作用的部分和现在一样时
+    /// 什么也不做。
     pub fn update_component(&mut self, id: ObjectId, spec: &ComponentSpec) -> Result<Change> {
+        self.update_component_at(id, spec, None)
+    }
+
+    /// 同 [`Self::update_component`]，`at`（PDF 用户空间）给了的话同时把锚点挪到那里，算一步。参数和现在一样、
+    /// 锚点也不挪时什么也不做：版本号不变，不记历史。
+    pub fn update_component_at(
+        &mut self,
+        id: ObjectId,
+        spec: &ComponentSpec,
+        at: Option<(f32, f32)>,
+    ) -> Result<Change> {
         spec.validate().map_err(EditError::Component)?;
+        if at.is_some_and(|(x, y)| !x.is_finite() || !y.is_finite()) {
+            return Err(EditError::Argument("at 要是页面上的一个点".to_owned()));
+        }
         self.doc.release_pages(KEPT_PAGES);
         self.ensure_unlocked(id)?;
         let (page, z) = self.locate(id)?;
+        {
+            let page_obj = self.doc.keep_page(page)?;
+            let object = page_obj.object(z).ok_or(EditError::NoObject(id))?;
+            let current = ComponentSpec::read(&object).ok_or(EditError::NotComponent(id))?;
+            let same = current.same_effect(spec)
+                && match at {
+                    None => true,
+                    Some((x, y)) => {
+                        let (now_x, now_y) = Placement::of(&page_obj, &object, &current)?.anchor();
+                        (now_x - x).abs() <= SAME_PLACE && (now_y - y).abs() <= SAME_PLACE
+                    }
+                };
+            if same {
+                return Ok(self.unchanged());
+            }
+        }
         if !self.created.contains(&id)
             && let Some(reason) = self.check_fidelity(page)?
         {
@@ -1970,7 +2027,11 @@ impl<'lib> Session<'lib> {
             let page_obj = self.doc.keep_page(page)?;
             let object = page_obj.object(z).ok_or(EditError::NoObject(id))?;
             let current = ComponentSpec::read(&object).ok_or(EditError::NotComponent(id))?;
-            Placement::of(&page_obj, &object, &current)?.rebuild(&page_obj, spec, None)?
+            let mut placement = Placement::of(&page_obj, &object, &current)?;
+            if let Some(at) = at {
+                placement.move_to(at);
+            }
+            placement.rebuild(&page_obj, spec, None)?
         };
         let mut atoms = vec![Atom::Replace {
             id,
@@ -1982,6 +2043,126 @@ impl<'lib> Session<'lib> {
         let mut log = ChangeLog::default();
         self.apply_all(&mut atoms, &mut log)?;
         self.record(format!("改{}参数", spec.kind.display_name()), atoms);
+        Ok(log.finish(self.version))
+    }
+
+    /// 什么都没改：版本号不变、不记历史。
+    fn unchanged(&self) -> Change {
+        Change {
+            version: self.version,
+            pages: Vec::new(),
+            pages_changed: false,
+        }
+    }
+
+    /// 给字段起名字（`comp.setField`，套打方案 10.6）：去掉首尾空白，空的是去掉名字。只改标记内容，不重新
+    /// 生成组件。名字和原来一样时什么也不做。
+    pub fn set_field(&mut self, id: ObjectId, name: &str) -> Result<Change> {
+        let name = name.trim();
+        if name.chars().count() > FIELD_NAME_MAX_CHARS {
+            return Err(EditError::Argument(format!(
+                "字段名最多 {FIELD_NAME_MAX_CHARS} 个字"
+            )));
+        }
+        if name.chars().any(char::is_control) {
+            return Err(EditError::Argument(
+                "字段名里不能有换行这类控制字符".to_owned(),
+            ));
+        }
+        self.doc.release_pages(KEPT_PAGES);
+        self.ensure_unlocked(id)?;
+        let (page, z) = self.locate(id)?;
+        let before = {
+            let page_obj = self.doc.keep_page(page)?;
+            let object = page_obj.object(z).ok_or(EditError::NoObject(id))?;
+            ensure_field(&object, id)?;
+            FieldMarks::read(&object).name
+        };
+        let after = (!name.is_empty()).then(|| name.to_owned());
+        if before == after {
+            return Ok(self.unchanged());
+        }
+        let atom = Atom::Mark {
+            id,
+            key: FIELD_NAME_MARK,
+            before,
+            after,
+        };
+        self.execute_marks("改字段名称", page, vec![atom])
+    }
+
+    /// 设置一页上字段的填写顺序（`comp.setTabOrder`）：`ids` 依次编成 1、2、3……，这一页上没有列出来的字段
+    /// 去掉编号。只改标记内容。编号和原来一样时什么也不做。
+    pub fn set_tab_order(&mut self, page: usize, ids: &[ObjectId]) -> Result<Change> {
+        if ids.is_empty() || ids.len() > TAB_ORDER_MAX {
+            return Err(EditError::Argument(format!(
+                "一次要排 1–{TAB_ORDER_MAX} 个字段"
+            )));
+        }
+        let mut wanted = BTreeMap::new();
+        for (tab, &id) in (1_u32..).zip(ids) {
+            if wanted.insert(id, tab).is_some() {
+                return Err(EditError::Argument("同一个字段列了两次".to_owned()));
+            }
+        }
+        self.doc.release_pages(KEPT_PAGES);
+        for &id in ids {
+            self.ensure_unlocked(id)?;
+            if self.locate(id)?.0 != page {
+                return Err(EditError::Argument(
+                    "要排填写顺序的字段得在同一页上".to_owned(),
+                ));
+            }
+        }
+        let mut atoms = Vec::new();
+        {
+            let page_obj = self.doc.keep_page(page)?;
+            let count = page_obj.object_count();
+            let on_page = page_ids(&mut self.ids, &mut self.next_id, page, count);
+            for (z, &id) in on_page.iter().enumerate() {
+                let Some(object) = page_obj.object(z) else {
+                    continue;
+                };
+                let tab = wanted.get(&id);
+                // 列出来的必须是字段；没列出来的、不是字段的不管
+                if let Err(error) = ensure_field(&object, id) {
+                    if tab.is_some() {
+                        return Err(error);
+                    }
+                    continue;
+                }
+                let before = FieldMarks::read(&object).tab;
+                if before != tab.copied() {
+                    atoms.push(Atom::Mark {
+                        id,
+                        key: TAB_MARK,
+                        before: before.map(|tab| tab.to_string()),
+                        after: tab.map(u32::to_string),
+                    });
+                }
+            }
+        }
+        if atoms.is_empty() {
+            return Ok(self.unchanged());
+        }
+        self.execute_marks("设置填写顺序", page, atoms)
+    }
+
+    /// 执行一组只改一页上组件标记内容的步骤：有原来就在文件里的对象时这一页要过保真校验（同改参数）。
+    fn execute_marks(&mut self, label: &str, page: usize, mut atoms: Vec<Atom>) -> Result<Change> {
+        let mut original = false;
+        for atom in &atoms {
+            for &id in atom.changed_objects(true) {
+                self.ensure_unlocked(id)?;
+                original |= !self.created.contains(&id);
+            }
+        }
+        if original && let Some(reason) = self.check_fidelity(page)? {
+            return Err(EditError::PageNotEditable { page, reason });
+        }
+        let mut log = ChangeLog::default();
+        self.apply_all(&mut atoms, &mut log)?;
+        self.record(label.to_owned(), atoms);
         Ok(log.finish(self.version))
     }
 
@@ -2247,6 +2428,26 @@ impl<'lib> Session<'lib> {
                 log.page(page).modified.push(*id);
                 log.painted(page, was);
                 log.painted(page, now);
+            }
+            Atom::Mark {
+                id,
+                key,
+                before,
+                after,
+            } => {
+                let (page, z) = self.locate(*id)?;
+                let value = if forward { after } else { before };
+                let bounds = self.with_object(page, z, *id, |object| {
+                    match value.as_deref() {
+                        Some(value) => object.set_mark_string(&self.doc, MARK, key, value)?,
+                        None => object.remove_mark_param(MARK, key)?,
+                    }
+                    // 只改了标记内容，也要让这条内容流重写
+                    object.mark_modified()?;
+                    Ok(object.bounds())
+                })?;
+                log.page(page).modified.push(*id);
+                log.painted(page, bounds);
             }
             Atom::Reorder {
                 page,
@@ -2784,34 +2985,139 @@ fn ops_verdict(
     }
 }
 
-/// `page_box` 是页面的可见区域（PDF 用户空间），用来认出铺满页面的底块。
+/// 列对象摘要要的页面信息。
+struct PageView {
+    page: usize,
+    /// 页面的可见区域（PDF 用户空间），用来认出铺满页面的底块。
+    page_box: Option<Rect>,
+    /// PDF 用户空间到显示坐标的矩阵。
+    display: Option<Matrix>,
+}
+
+impl PageView {
+    fn of(page: usize, page_obj: &Page<'_>) -> Self {
+        let page_box = page_obj.bounding_box();
+        let geometry = PageGeometry {
+            index: page,
+            width: page_obj.width(),
+            height: page_obj.height(),
+            rotation: page_obj.rotation(),
+            bounds: page_box,
+        };
+        Self {
+            page,
+            page_box,
+            display: geometry.display_matrix(),
+        }
+    }
+}
+
 fn summary(
     id: ObjectId,
-    page: usize,
     z: usize,
     object: &PageObject<'_>,
-    page_box: Option<Rect>,
+    view: &PageView,
     added: bool,
 ) -> ObjectSummary {
-    let bounds = object.bounds();
     let ocr_text = is_ocr_layer(object);
     let backdrop = is_backdrop(object);
     let component = ComponentSpec::read(object);
     let substituted = component.as_ref().and_then(|_| Substitution::read(object));
+    let boxed = component
+        .as_ref()
+        .filter(|spec| spec.kind == ComponentKind::Text)
+        .and_then(|_| BoxMarks::read(object));
+    let matrix = object.matrix();
+    let bounds = match boxed {
+        Some(marks) => matrix.map(|matrix| box_bounds(marks, matrix)),
+        None => object.bounds(),
+    };
+    let text_box = boxed.map(|marks| BoxState {
+        size: marks.size,
+        overflow: marks.overflow,
+        scale: view
+            .display
+            .zip(matrix)
+            .and_then(|(display, matrix)| upright_scale(display, matrix)),
+    });
+    let field = component
+        .as_ref()
+        .filter(|spec| spec.kind.is_field())
+        .map(|_| FieldMarks::read(object))
+        .filter(|field| !field.is_empty());
     ObjectSummary {
         id,
-        page,
+        page: view.page,
         z,
         kind: object.kind(),
         bounds,
-        pickable: !ocr_text && !backdrop && !skipped_when_picking(object, bounds, page_box),
+        pickable: !ocr_text && !backdrop && !skipped_when_picking(object, bounds, view.page_box),
         component,
         substituted,
         image: ImageInfo::read(object),
         added,
         ocr_text,
         backdrop,
+        text_box,
+        field,
     }
+}
+
+/// 点选、摘要里对象的包围盒：有框的文本是框（不是字的墨迹），别的是对象的包围盒。
+fn object_bounds(object: &PageObject<'_>) -> Option<Rect> {
+    match BoxMarks::read(object) {
+        Some(marks) => object.matrix().map(|matrix| box_bounds(marks, matrix)),
+        None => object.bounds(),
+    }
+}
+
+/// 有框文本的框在页面上的包围盒（转过时是四个角的外接矩形）。
+fn box_bounds(marks: BoxMarks, matrix: Matrix) -> Rect {
+    let (left, right) = (marks.left, marks.left + marks.width);
+    let (bottom, top) = (marks.top - marks.height, marks.top);
+    let corners = [(left, bottom), (right, bottom), (right, top), (left, top)]
+        .map(|(x, y)| matrix.apply(x, y));
+    corners.iter().fold(
+        Rect {
+            left: f32::MAX,
+            bottom: f32::MAX,
+            right: f32::MIN,
+            top: f32::MIN,
+        },
+        |all, &(x, y)| Rect {
+            left: all.left.min(x),
+            bottom: all.bottom.min(y),
+            right: all.right.max(x),
+            top: all.top.max(y),
+        },
+    )
+}
+
+/// 对象在页面上显示出来没转过、没翻转、两个方向缩放一样时的缩放倍数。`display` 是页面的显示矩阵（旋转只有
+/// 90° 的整数倍，不缩放）。
+fn upright_scale(display: Matrix, object: Matrix) -> Option<f32> {
+    // 对象自己的 x、y 方向显示出来是什么；显示坐标的 y 向下
+    let a = display.a * object.a + display.c * object.b;
+    let b = display.b * object.a + display.d * object.b;
+    let c = display.a * object.c + display.c * object.d;
+    let d = display.b * object.c + display.d * object.d;
+    // 存盘再读回来的矩阵有一点小数位上的误差
+    const SLACK: f32 = 1e-3;
+    let slack = SLACK * a;
+    let upright = a > 0.0 && b.abs() <= slack && c.abs() <= slack && (a + d).abs() <= slack;
+    upright.then(|| (a * 10_000.0).round() / 10_000.0)
+}
+
+/// 这个对象是不是字段组件（套打）。不是组件、序号和文字章都不行。
+fn ensure_field(object: &PageObject<'_>, id: ObjectId) -> Result<()> {
+    let spec = ComponentSpec::read(object).ok_or(EditError::NotComponent(id))?;
+    if !spec.kind.is_field() {
+        return Err(EditError::Argument(format!(
+            "{}不是字段",
+            spec.kind.display_name().trim()
+        )));
+    }
+    Ok(())
 }
 
 /// 点选、框选要跳过的对象：不可见文字、完全透明、铺满页面的白底（方案 4.3）。
@@ -4244,11 +4550,11 @@ mod tests {
         }
     }
 
-    /// 从页面上读回来的文本组件：特有参数（对齐、行距）带着默认值。
+    /// 从页面上读回来的文本组件：特有参数（对齐、行距）带着默认值；没有框时框的几项不写进文件，读回来没有。
     fn text_component(content: &str, size: f32) -> ComponentSpec {
         let spec = text_spec(content, size);
         ComponentSpec {
-            extra: spec.resolved_extras(),
+            extra: spec.marked_extras(),
             ..spec
         }
     }
@@ -5722,7 +6028,7 @@ mod tests {
             assert_eq!(
                 ComponentSpec::read(&form),
                 Some(ComponentSpec {
-                    extra: shorter.resolved_extras(),
+                    extra: shorter.marked_extras(),
                     ..shorter
                 })
             );
@@ -5733,6 +6039,8 @@ mod tests {
     /// 以后再改就按 Form 保留左上角。颜色照 PDFium 存出来的样子写成 RGB（灰度会被保真校验拦下）。
     #[test]
     fn legacy_single_line_text_component_becomes_a_form_in_place() {
+        use crate::component::OwnedValue;
+
         let _guard = crate::pdfium_lock::lock();
         let lib = Library::init().expect("PDFium");
         let pdf = single_page_pdf(
@@ -5753,9 +6061,21 @@ mod tests {
         assert_eq!(legacy.component, Some(text_spec("Hello", 12.0)));
         let before = legacy.bounds.unwrap();
 
+        // 参数和现在一样：什么也不做
+        let version = session.version();
         session
             .update_component(legacy.id, &text_spec("Hello", 12.0))
             .unwrap();
+        assert_eq!(session.version(), version);
+        let kept = summary_of(&mut session, legacy.id).unwrap();
+        assert_eq!(kept.kind, pdfium_sys::ObjectKind::Text);
+
+        // 单行时行距不影响字形的位置
+        let mut spaced = text_spec("Hello", 12.0);
+        spaced
+            .extra
+            .insert("lineHeight".to_owned(), OwnedValue::Number(1.5));
+        session.update_component(legacy.id, &spaced).unwrap();
         let after = summary_of(&mut session, legacy.id).unwrap();
         assert_eq!(after.kind, pdfium_sys::ObjectKind::Form);
         let now = after.bounds.unwrap();
@@ -6448,11 +6768,14 @@ mod tests {
                 }
             }
 
-            // 原样改一次参数：哪里都不动
+            // 改了内容和尺寸再改回来（参数和现在一样时什么也不做，不重新生成）：哪里都不动
             for &(kind, ids) in &placed {
                 for (page, &id) in ids.iter().enumerate() {
-                    let what = format!("{kind:?} 原样改参数，/Rotate {}", page * 90);
+                    let what = format!("{kind:?} 改了再改回来，/Rotate {}", page * 90);
                     let before = display_box(session, page, id);
+                    session
+                        .update_component(id, &edited_spec(&default_spec(kind)))
+                        .unwrap();
                     session.update_component(id, &default_spec(kind)).unwrap();
                     assert_same_box(display_box(session, page, id), before, (0.0, 0.0), &what);
                     assert_upright(session, page, id, &what);

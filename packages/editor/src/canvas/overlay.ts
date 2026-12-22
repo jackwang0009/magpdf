@@ -4,8 +4,8 @@ import { handleCenters } from '../tools/handles';
 import { rulerTicks } from './rulers';
 
 /**
- * 叠加层（Canvas 2D）：选择框、控制点、框选矩形、拖动预览、标尺、识别文字的查找高亮。
- * 全部按屏幕像素绘制，不随文档缩放改变线宽和控制点大小。
+ * 叠加层（Canvas 2D）：选择框、控制点、框选矩形、拖动预览、标尺、识别文字的查找高亮、套打字段的框和填写顺序
+ * 徽章。全部按屏幕像素绘制，不随文档缩放改变线宽和控制点大小。
  * 这里只画，不算：场景由 CanvasController 组装。
  */
 export interface OverlayScene {
@@ -37,11 +37,42 @@ export interface OverlayScene {
   readonly crop: { readonly page: Rect; readonly rect: Rect } | null;
   /** 拖动/缩放预览 */
   readonly preview: readonly Rect[];
+  /** 要描出来的套打字段 */
+  readonly fields: readonly FieldMark[];
+  /** “显示填写顺序”时的序号徽章 */
+  readonly badges: readonly FieldBadge[];
+  /** 文字工具拖出来的框、改着的文本框 */
+  readonly boxPreview: Rect | null;
   readonly rotation: number | null;
   /** 滚动条滑块（右侧、底部） */
   readonly scrollbars: { readonly vertical: Rect | null; readonly horizontal: Rect | null };
   /** 右下角的帧时间文字（可选） */
   readonly statsText: string | null;
+}
+
+/**
+ * 描出来的字段：`box` 是套打页上有框的文本（细虚线），`overflow` 是框里放不下的（红虚线），`order` 是
+ * “显示填写顺序”时的每个字段（强调色细框）。
+ */
+export interface FieldMark {
+  readonly rect: Rect;
+  readonly kind: 'box' | 'overflow' | 'order';
+}
+
+/** 一个字段的序号徽章：`x`、`y` 是字段左上角；`clicked` 是这次点过的（实心），没点过的空心。 */
+export interface FieldBadge {
+  readonly x: number;
+  readonly y: number;
+  readonly number: number;
+  readonly clicked: boolean;
+}
+
+const BADGE_SIZE = 18;
+
+/** 序号徽章占的地方：在字段左上角里面；三位数时宽一点。 */
+export function badgeRect(corner: Point, number: number): Rect {
+  const width = Math.max(BADGE_SIZE, 8 + 7 * String(number).length);
+  return { x: Math.round(corner.x), y: Math.round(corner.y), width, height: BADGE_SIZE };
 }
 
 const RULER = metrics.rulerSize;
@@ -88,6 +119,21 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, scene: OverlayScene):
     ctx.lineWidth = 1;
   }
 
+  // 套打字段的框
+  for (const field of scene.fields) {
+    ctx.strokeStyle =
+      field.kind === 'overflow'
+        ? palette.danger
+        : field.kind === 'box'
+          ? palette.textMuted
+          : palette.accent;
+    ctx.globalAlpha = field.kind === 'order' ? 0.6 : 1;
+    ctx.setLineDash(field.kind === 'order' ? [] : [4, 3]);
+    strokeCrisp(ctx, field.rect);
+  }
+  ctx.globalAlpha = 1;
+  ctx.setLineDash([]);
+
   // 悬停
   if (scene.hover) {
     ctx.strokeStyle = palette.accent;
@@ -104,11 +150,12 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, scene: OverlayScene):
     ctx.globalAlpha = 1;
   }
 
-  // 拖动/缩放预览：虚线
-  if (scene.preview.length > 0) {
+  // 拖动/缩放预览、拖着的框：虚线
+  const dashed = scene.boxPreview ? [...scene.preview, scene.boxPreview] : scene.preview;
+  if (dashed.length > 0) {
     ctx.strokeStyle = palette.accent;
     ctx.setLineDash([4, 3]);
-    for (const r of scene.preview) strokeCrisp(ctx, r);
+    for (const r of dashed) strokeCrisp(ctx, r);
     ctx.setLineDash([]);
   }
 
@@ -147,6 +194,24 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, scene: OverlayScene):
       ctx.textAlign = 'center';
       ctx.fillText(label, x + width / 2, y + 8);
     }
+  }
+
+  // 填写顺序的序号徽章：点过的实心，没点过的空心
+  if (scene.badges.length > 0) {
+    ctx.font = `600 ${metrics.fontSizeSmall}px ${fontFamily}`;
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'center';
+    ctx.lineWidth = 1.5;
+    for (const badge of scene.badges) {
+      const r = badgeRect(badge, badge.number);
+      ctx.fillStyle = badge.clicked ? palette.accent : palette.handleFill;
+      roundRect(ctx, r, BADGE_SIZE / 2);
+      ctx.strokeStyle = palette.accent;
+      ctx.stroke();
+      ctx.fillStyle = badge.clicked ? palette.handleFill : palette.accent;
+      ctx.fillText(String(badge.number), r.x + r.width / 2, r.y + r.height / 2 + 0.5);
+    }
+    ctx.lineWidth = 1;
   }
 
   // 框选矩形

@@ -30,6 +30,8 @@ export interface VisibleWhen {
   readonly notEmpty?: boolean;
   readonly equals?: string;
   readonly not?: string;
+  /** 数值参数大于 0 */
+  readonly positive?: boolean;
   readonly also?: VisibleWhen;
 }
 
@@ -40,6 +42,8 @@ export interface ParamDef {
   readonly default?: string | number | boolean;
   readonly defaultToday?: boolean;
   readonly required?: boolean;
+  /** 满足这个条件时 `required` 不算数。 */
+  readonly requiredUnless?: VisibleWhen;
   readonly unit?: 'pt' | 'mm';
   readonly min?: number;
   readonly max?: number;
@@ -83,6 +87,10 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
         "type": "text",
         "default": "Text",
         "required": true,
+        "requiredUnless": {
+          "key": "extra.boxWidth",
+          "positive": true
+        },
         "maxChars": 500,
         "template": true
       },
@@ -152,6 +160,72 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
         "min": 0.8,
         "max": 3.0,
         "help": "上下两行基线的距离是字号的几倍，多行时才起作用"
+      },
+      {
+        "key": "extra.boxWidth",
+        "label": "框宽",
+        "type": "length",
+        "default": 0.0,
+        "unit": "mm",
+        "min": 0.0,
+        "max": 14400.000000000002,
+        "help": "文字放在这么宽的框里，到边自动换行；0 表示没有框"
+      },
+      {
+        "key": "extra.boxHeight",
+        "label": "框高",
+        "type": "length",
+        "default": 0.0,
+        "unit": "mm",
+        "min": 0.0,
+        "max": 14400.000000000002,
+        "visibleWhen": {
+          "key": "extra.boxWidth",
+          "positive": true
+        },
+        "help": "0 表示不限高"
+      },
+      {
+        "key": "extra.overflow",
+        "label": "超出框时",
+        "type": "enum",
+        "default": "none",
+        "options": [
+          {
+            "value": "none",
+            "label": "不处理"
+          },
+          {
+            "value": "shrink",
+            "label": "缩小字号"
+          },
+          {
+            "value": "warn",
+            "label": "只提醒"
+          }
+        ],
+        "visibleWhen": {
+          "key": "extra.boxWidth",
+          "positive": true
+        },
+        "help": "缩小字号：逐级缩小到放得下，最小缩到“最小字号”"
+      },
+      {
+        "key": "extra.minSize",
+        "label": "最小字号",
+        "type": "number",
+        "default": 6.0,
+        "unit": "pt",
+        "min": 1.0,
+        "max": 72.0,
+        "visibleWhen": {
+          "key": "extra.overflow",
+          "equals": "shrink",
+          "also": {
+            "key": "extra.boxWidth",
+            "positive": true
+          }
+        }
       }
     ]
   },

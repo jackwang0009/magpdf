@@ -1,5 +1,6 @@
 //! 文本组件（《组件参数定义》4.1）：一个矢量 Form，一行一个文字对象（选了字体的行按字体切成几段，每段一个文字
-//! 对象），内容里的换行符另起一行（P2 的手动换行，不自动换行）。
+//! 对象），内容里的换行符另起一行（P2 的手动换行）。没有框时不自动换行；有框（`extra.boxWidth` > 0）时按框宽换行、
+//! 放不下时缩小字号，见下面“有框时”。
 //!
 //! 字体有两种排法：
 //! - **自动**（`extra.font` 是空的）：全是 ASCII 的行用标准字体 Helvetica，不嵌入（和货代编号的文字块一样，黑体的
@@ -20,20 +21,35 @@
 //!   字母的高）到最后一行的基线，并包住全部字形，免得被框裁掉。
 //! - 整个组件一种颜色（`color`）。
 //! - 制表符换成 4 个空格；`\r\n`、`\r` 当成换行。
+//!
+//! 有框时：
+//! - 换行、缩小字号见 [`crate::text_box`]。锚点是框的左上角，对齐相对框宽，第一行从框顶往下排；框外的墨迹照样画，
+//!   不裁（Form 包住框和全部字形）。没有看得见的字时是一个空的 Form。
+//! - 字体和没有框时一样挑；宽度按字体的进距量（不塑形，一个字一个字形），所以断行处可以随便切开。
+
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 use magpdf_text::compose::{
     ComposeError, ComposedRuns, compose_runs, plan_auto_cjk, plan_runs, shared_font_for_lines,
 };
+use magpdf_text::fontfile::FontFace;
 use magpdf_text::fontmatch::{Family, FontLibrary, FontProblem};
-use pdfium_sys::{DetachedObject, LoadedFont, Matrix, Page, PageObject, Rect, Rgba};
+use pdfium_sys::{DetachedObject, Document, LoadedFont, Matrix, Page, PageObject, Rect, Rgba};
 
-use crate::component::{BuildError, ComponentProblem, ComponentSpec, Substitution, hex_color};
-
-/// 第一行的顶至少在基线上面这么多个字号（Helvetica 大写字母的高约 0.72 em）。
-const MIN_ASCENT: f32 = 0.72;
+use crate::component::{
+    BoxMarks, BuildError, ComponentProblem, ComponentSpec, Substitution, hex_color,
+};
+use crate::text_box::{self, BoxRule, MIN_ASCENT, Overflow, Paragraph};
 
 /// 默认行距（字号的倍数），和参数定义一样。
 const DEFAULT_LINE_HEIGHT: f32 = 1.2;
+
+/// 缩小字号默认最小到多少（pt），和参数定义一样。
+const DEFAULT_MIN_SIZE: f32 = 6.0;
+
+/// 量字形用的字号：大一些，量出来的小数位够用。
+const PROBE_SIZE: f32 = 1000.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Align {
@@ -141,9 +157,11 @@ pub(crate) struct Built {
     pub height: f32,
     /// 选的字体里缺字、换了别的字体的字。
     pub substituted: Option<Substitution>,
+    /// 有框时框在 Form 里的位置、实际用的字号这些（写进标记内容）。
+    pub boxed: Option<BoxMarks>,
 }
 
-/// 生成 Form，框的左上角放在 `(left, top)`。
+/// 生成 Form，左上角放在 `(left, top)`；有框时 `(left, top)` 是框的左上角。
 pub(crate) fn build(
     page: &Page<'_>,
     spec: &ComponentSpec,
@@ -151,6 +169,9 @@ pub(crate) fn build(
     left: f32,
     top: f32,
 ) -> Result<Built, BuildError> {
+    if let Some(width) = spec.box_width() {
+        return build_boxed(page, spec, content, width, left, top);
+    }
     let style = Style::of(spec)?;
     let align = Align::parse(spec.extra_text("align").as_deref());
     let factor = spec
@@ -168,6 +189,391 @@ pub(crate) fn build(
     Ok(Built {
         form,
         height,
+        substituted,
+        boxed: None,
+    })
+}
+
+/// 有框的文本。
+fn build_boxed(
+    page: &Page<'_>,
+    spec: &ComponentSpec,
+    content: &str,
+    width: f32,
+    left: f32,
+    top: f32,
+) -> Result<Built, BuildError> {
+    let style = Style::of(spec)?;
+    let align = Align::parse(spec.extra_text("align").as_deref());
+    let rule = BoxRule {
+        width,
+        height: spec.extra_number("boxHeight").unwrap_or(0.0),
+        line_height: spec
+            .extra_number("lineHeight")
+            .unwrap_or(DEFAULT_LINE_HEIGHT),
+        size: spec.size,
+        min_size: spec.extra_number("minSize").unwrap_or(DEFAULT_MIN_SIZE),
+        overflow: Overflow::parse(spec.extra_text("overflow").as_deref()),
+    };
+    let lines = split_lines(content);
+    let mut made = None;
+    let (form, (_, height)) = page.document().create_measured_form(|block| {
+        let drawn = draw_boxed(block, &lines, &rule, align, &style)?;
+        made = Some((drawn.marks, drawn.substituted));
+        Ok::<_, BuildError>(drawn.extent)
+    })?;
+    let (marks, substituted) = made.ok_or(pdfium_sys::Error::PageObject)?;
+    form.as_object()
+        .set_matrix(Matrix::translation(left - marks.left, top - marks.top))?;
+    Ok(Built {
+        form,
+        height,
+        substituted,
+        boxed: Some(marks),
+    })
+}
+
+/// 有框时一个字用哪份字体、字符码，和进距（按字号 1；标准字体的量字形时才知道）。
+#[derive(Debug, Clone, Copy)]
+struct Cell {
+    font: usize,
+    code: u32,
+    advance: Option<f32>,
+}
+
+/// 有框时用到的一份字体。
+struct BoxFont<'doc> {
+    font: LoadedFont<'doc>,
+    /// 标准字体 Helvetica：按文字写（`SetText`），嵌入的子集按字符码写。
+    standard: bool,
+}
+
+/// 各段用到的字体和每个字。
+struct BoxGlyphs<'doc> {
+    /// [`Cell::font`] 是这里的下标；计划里列了、没用上的是 `None`。
+    fonts: Vec<Option<BoxFont<'doc>>>,
+    /// 和手动换行分出来的段一一对应，每个字一个。
+    paragraphs: Vec<Vec<Cell>>,
+}
+
+impl<'doc> BoxGlyphs<'doc> {
+    fn font(&self, index: usize) -> Result<&BoxFont<'doc>, BuildError> {
+        self.fonts
+            .get(index)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| pdfium_sys::Error::PageObject.into())
+    }
+}
+
+/// 一个字形按字号 1 的进距。
+fn em_advance(face: &FontFace, c: char) -> f32 {
+    face.glyph_for_char(c)
+        .map_or(0.0, |gid| f32::from(face.advance_1000(gid)) / 1000.0)
+}
+
+/// 自动字体：纯 ASCII 的段用标准字体 Helvetica，别的段共用一份系统字体的子集（挑法同没有框时）。
+fn auto_glyphs<'doc>(
+    doc: &'doc Document<'_>,
+    lines: &[String],
+    style: &Style,
+) -> Result<BoxGlyphs<'doc>, BuildError> {
+    let mut fonts = Vec::new();
+    let standard = if lines.iter().any(|line| line.is_ascii() && !blank(line)) {
+        fonts.push(Some(BoxFont {
+            font: LoadedFont::load_standard(doc, helvetica(style.bold, style.italic))?,
+            standard: true,
+        }));
+        Some(fonts.len() - 1)
+    } else {
+        None
+    };
+    let chinese: Vec<&str> = lines
+        .iter()
+        .map(String::as_str)
+        .filter(|line| !line.is_ascii() && !blank(line))
+        .collect();
+    let mut composed = Vec::new().into_iter();
+    if !chinese.is_empty() {
+        let plan = plan_auto_cjk(&chinese, style.bold, style.italic).map_err(font_error)?;
+        let ComposedRuns {
+            fonts: loaded,
+            lines: runs,
+        } = compose_runs(doc, &plan).map_err(font_error)?;
+        let index = fonts.len();
+        let font = loaded
+            .into_iter()
+            .next()
+            .flatten()
+            .ok_or(pdfium_sys::Error::PageObject)?;
+        fonts.push(Some(BoxFont {
+            font,
+            standard: false,
+        }));
+        let face = &plan
+            .fonts
+            .first()
+            .ok_or(pdfium_sys::Error::PageObject)?
+            .face;
+        let cells: Vec<Vec<Cell>> = chinese
+            .iter()
+            .zip(runs)
+            .map(|(line, runs)| {
+                line.chars()
+                    .zip(runs.iter().flat_map(|run| run.charcodes.iter()))
+                    .map(|(c, &code)| Cell {
+                        font: index,
+                        code,
+                        advance: Some(em_advance(face, c)),
+                    })
+                    .collect()
+            })
+            .collect();
+        composed = cells.into_iter();
+    }
+    let paragraphs = lines
+        .iter()
+        .map(|line| {
+            if blank(line) {
+                return Ok(Vec::new());
+            }
+            match standard {
+                Some(font) if line.is_ascii() => Ok(line
+                    .bytes()
+                    .map(|byte| Cell {
+                        font,
+                        code: u32::from(byte),
+                        advance: None,
+                    })
+                    .collect()),
+                _ => composed.next().ok_or(pdfium_sys::Error::PageObject),
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(BoxGlyphs { fonts, paragraphs })
+}
+
+/// 选了字体：和没有框时一样，每个字用这款字体，它没有的换一款。
+fn chosen_glyphs<'doc>(
+    doc: &'doc Document<'_>,
+    lines: &[String],
+    name: &str,
+    style: &Style,
+) -> Result<(BoxGlyphs<'doc>, Option<Substitution>), BuildError> {
+    let lib = FontLibrary::shared();
+    let resolved = lib
+        .resolve(name, style.bold, style.italic)
+        .map_err(|problem| BuildError::Parameter(font_problem(&problem)))?;
+    let plan = plan_runs(lib, &resolved, style.bold, style.italic, lines).map_err(font_error)?;
+    let ComposedRuns {
+        fonts,
+        lines: composed,
+    } = compose_runs(doc, &plan).map_err(font_error)?;
+    let paragraphs = plan
+        .lines
+        .iter()
+        .zip(&composed)
+        .map(|(runs, done)| {
+            runs.iter()
+                .zip(done)
+                .flat_map(|(run, done)| {
+                    let face = &plan.fonts[run.font].face;
+                    run.text
+                        .chars()
+                        .zip(&done.charcodes)
+                        .map(move |(c, &code)| Cell {
+                            font: run.font,
+                            code,
+                            advance: Some(em_advance(face, c)),
+                        })
+                })
+                .collect()
+        })
+        .collect();
+    let fonts = fonts
+        .into_iter()
+        .map(|font| {
+            font.map(|font| BoxFont {
+                font,
+                standard: false,
+            })
+        })
+        .collect();
+    Ok((BoxGlyphs { fonts, paragraphs }, Substitution::of(&plan)))
+}
+
+/// 给有框的文字对象写字：标准字体按文字写，嵌入的子集按字符码写（Identity-H 下 `SetText` 用不了）。
+fn write_glyphs(
+    object: &PageObject<'_>,
+    font: &BoxFont<'_>,
+    text: &str,
+    codes: &[u32],
+) -> Result<(), BuildError> {
+    if font.standard {
+        object.set_text(text)?;
+    } else if !object.set_charcodes(codes) {
+        return Err(BuildError::Font(
+            "这段文字的字体嵌不进去：写不进字符码".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// 量一个字形：返回进距（只给标准字体用）和顶高出基线多少，都按字号 1。
+fn probe(
+    page: &Page<'_>,
+    font: &BoxFont<'_>,
+    c: char,
+    code: u32,
+) -> Result<(f32, f32), BuildError> {
+    if c.is_whitespace() && !font.standard {
+        return Ok((0.0, 0.0));
+    }
+    let text = DetachedObject::adopt(PageObject::new_text(
+        page,
+        &font.font,
+        PROBE_SIZE,
+        Matrix::IDENTITY,
+    )?);
+    let object = text.as_object();
+    let advance = if font.standard {
+        object
+            .font()
+            .and_then(|face| face.glyph_width(code, PROBE_SIZE))
+            .ok_or(pdfium_sys::Error::PageObject)?
+    } else {
+        0.0
+    };
+    // 空格没有轮廓，不算顶高
+    let top = if c.is_whitespace() {
+        0.0
+    } else {
+        write_glyphs(&object, font, c.encode_utf8(&mut [0; 4]), &[code])?;
+        object.bounds().map_or(0.0, |bounds| bounds.top)
+    };
+    Ok((advance / PROBE_SIZE, top / PROBE_SIZE))
+}
+
+/// 画好的有框文本。
+struct Drawn {
+    /// Form 的宽、高。
+    extent: (f32, f32),
+    /// 框在 Form 里的位置这些（写进标记内容）。
+    marks: BoxMarks,
+    /// 换了字体的字。
+    substituted: Option<Substitution>,
+}
+
+/// 画有框的各行。
+fn draw_boxed(
+    page: &Page<'_>,
+    lines: &[String],
+    rule: &BoxRule,
+    align: Align,
+    style: &Style,
+) -> Result<Drawn, BuildError> {
+    let (glyphs, substituted) = match style.font.as_deref() {
+        Some(name) => chosen_glyphs(page.document(), lines, name, style)?,
+        None => (auto_glyphs(page.document(), lines, style)?, None),
+    };
+    // 每种字形（哪份字体的哪个字符码）量一次
+    let mut measured: BTreeMap<(usize, u32), (f32, f32)> = BTreeMap::new();
+    let mut paragraphs = Vec::with_capacity(lines.len());
+    for (line, cells) in lines.iter().zip(&glyphs.paragraphs) {
+        let chars: Vec<char> = line.chars().collect();
+        if chars.len() != cells.len() {
+            return Err(pdfium_sys::Error::PageObject.into());
+        }
+        let mut paragraph = Paragraph::default();
+        for (&c, cell) in chars.iter().zip(cells) {
+            let (advance, top) = match measured.entry((cell.font, cell.code)) {
+                Entry::Occupied(found) => *found.get(),
+                Entry::Vacant(slot) => {
+                    *slot.insert(probe(page, glyphs.font(cell.font)?, c, cell.code)?)
+                }
+            };
+            paragraph.advances.push(cell.advance.unwrap_or(advance));
+            paragraph.tops.push(top);
+        }
+        paragraph.chars = chars;
+        paragraphs.push(paragraph);
+    }
+    let fitted = text_box::fit(&paragraphs, rule);
+
+    // 框的左上角在 (0, 0)，第一行的基线在它下面 `ascent` 个字号
+    let size = fitted.size;
+    let mut ink: Option<Rect> = None;
+    let mut placed = Vec::new();
+    for (row, line) in fitted.lines.iter().enumerate() {
+        let cells = &glyphs.paragraphs[line.paragraph][line.chars.clone()];
+        let paragraph = &paragraphs[line.paragraph];
+        let chars = &paragraph.chars[line.chars.clone()];
+        let advances = &paragraph.advances[line.chars.clone()];
+        let mut x = align.offset(line.width * size, rule.width);
+        let y = -(fitted.ascent + row as f32 * rule.line_height) * size;
+        // 一行按字体切成几段，每段一个文字对象
+        let mut start = 0;
+        while start < cells.len() {
+            let index = cells[start].font;
+            let end = start
+                + cells[start..]
+                    .iter()
+                    .take_while(|cell| cell.font == index)
+                    .count();
+            let font = glyphs.font(index)?;
+            let text: String = chars[start..end].iter().collect();
+            let codes: Vec<u32> = cells[start..end].iter().map(|cell| cell.code).collect();
+            let object = DetachedObject::adopt(PageObject::new_text(
+                page,
+                &font.font,
+                size,
+                Matrix::IDENTITY,
+            )?);
+            write_glyphs(&object.as_object(), font, &text, &codes)?;
+            object.as_object().set_fill_color(style.fill)?;
+            if let Some(bounds) = object.as_object().bounds() {
+                let moved = Rect {
+                    left: bounds.left + x,
+                    bottom: bounds.bottom + y,
+                    right: bounds.right + x,
+                    top: bounds.top + y,
+                };
+                ink = Some(ink.map_or(moved, |all| union(all, moved)));
+            }
+            placed.push((object, x, y));
+            x += advances[start..end].iter().sum::<f32>() * size;
+            start = end;
+        }
+    }
+    let height = if rule.height > 0.0 {
+        rule.height
+    } else {
+        fitted.height
+    };
+    let area = Rect {
+        left: 0.0,
+        bottom: -height,
+        right: rule.width,
+        top: 0.0,
+    };
+    let outer = ink.map_or(area, |ink| union(ink, area));
+    // 摆进 Form：Form 的原点是 `outer` 的左下角
+    for (mut object, x, y) in placed {
+        object
+            .as_object()
+            .set_matrix(Matrix::translation(x - outer.left, y - outer.bottom))?;
+        page.attach(&mut object, page.object_count())?;
+    }
+    let marks = BoxMarks {
+        left: -outer.left,
+        top: -outer.bottom,
+        width: rule.width,
+        height,
+        size,
+        overflow: fitted.overflow,
+    };
+    Ok(Drawn {
+        extent: (outer.width().max(1.0), outer.height().max(1.0)),
+        marks,
         substituted,
     })
 }

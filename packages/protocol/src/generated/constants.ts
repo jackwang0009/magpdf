@@ -46,6 +46,8 @@ export const METHOD = {
   COMP_PLACE_IMAGE: 'comp.placeImage',
   COMP_PLACE_SEAM_SEAL: 'comp.placeSeamSeal',
   COMP_UPDATE: 'comp.update',
+  COMP_SET_FIELD: 'comp.setField',
+  COMP_SET_TAB_ORDER: 'comp.setTabOrder',
   FIDELITY_CHECK: 'fidelity.check',
   BATCH_CHECK: 'batch.check',
   BATCH_PREPARE: 'batch.prepare',
@@ -117,6 +119,8 @@ export const ERROR_CODE = {
 /** `obj.list` 一次最多返回的条数；对象更多的页面用 `offset` 分几次取（《接口协议》5.3）。 */
 export const OBJ_LIST_MAX = 2000 as const;
 export const SEAM_SEAL_MAX_PAGES = 200 as const;
+export const FIELD_NAME_MAX_CHARS = 40 as const;
+export const TAB_ORDER_MAX = 500 as const;
 export const FORM_EXPLODE_MAX_OBJECTS = 5000 as const;
 /** `render.region` 的分辨率范围（每英寸像素）和像素上限。 */
 export const RENDER_REGION_DPI_MIN = 36 as const;

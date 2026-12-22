@@ -8,6 +8,8 @@ import type {
   CompPlaceResult,
   CompPlaceSeamSealParams,
   CompPlaceSeamSealResult,
+  CompSetFieldParams,
+  CompSetTabOrderParams,
   CompUpdateParams,
   DocChanged,
   DocCloseParams,
@@ -92,6 +94,7 @@ import type {
 } from '@magpdf/protocol';
 import type { TileProvider } from '../canvas/tileProvider';
 import { matchPdfFont, stripSubsetPrefix } from '../document/fontMatch';
+import { newlyOverflowing, overflowStatus } from '../document/textBox';
 import { shownSubstitutedChars } from '../document/textStyle';
 import { imageFileData } from '../document/imageFile';
 import { componentTitle, isPlaceable } from '../document/components';
@@ -1776,12 +1779,20 @@ export class EngineSession implements EditorHost {
         page.reloadAfterEdits = true;
         return;
       }
+      // 原来取过的页这一次是文档改了之后重新取的
+      const reloaded = page.loaded;
       page.loaded = true;
       const matrix = display;
       // 取的过程中删过页的话，这一页可能换了位置：按现在的页序号起对象 id
       const at = document.pages.indexOf(page);
       const objects = summaries.map((summary) => toPageObject(at, summary, matrix));
+      const before = this.store.getState().documents[document.id]?.snapshot.pages[at]?.objects;
       this.patchObjects(document, new Map([[at, () => objects]]));
+      // 改完之后框里的字放不下了：状态栏说一次（方案 10.6）
+      const overflowing = reloaded && before && newlyOverflowing(before, objects);
+      if (overflowing) {
+        this.store.getState().setStatusMessage(overflowStatus(overflowing), 'warning');
+      }
       const wanted = document.selectWhenListed;
       if (wanted && wanted.every((id) => objects.some((object) => object.id === id))) {
         document.selectWhenListed = null;
@@ -1826,8 +1837,12 @@ export class EngineSession implements EditorHost {
       cropPage: (page, rect) => on((document) => this.cropPage(document, page, rect)),
       setImageOpacity: (objectId, opacity) =>
         on((document) => this.setImageOpacity(document, objectId, opacity)),
-      updateComponent: (objectId, values, feedback) =>
-        on((document) => this.updateComponent(document, objectId, values, feedback)),
+      updateComponent: (objectId, values, feedback, at) =>
+        on((document) => this.updateComponent(document, objectId, values, feedback, at)),
+      setField: (objectId, name, feedback) =>
+        on((document) => this.setField(document, objectId, name, feedback)),
+      setTabOrder: (page, ids, feedback) =>
+        on((document) => this.setTabOrder(document, page, ids, feedback)),
       readText: async (objectId) => {
         const document = this.documents.get(id);
         return document ? this.readText(document, objectId) : null;
@@ -2139,6 +2154,50 @@ export class EngineSession implements EditorHost {
     id: string,
     values: Partial<ComponentValues>,
     feedback?: EditFeedback,
+    at?: Point,
+  ): void {
+    const [compId] = engineIds([id]);
+    if (compId === undefined) {
+      feedback?.failed(t.host.cannotEdit);
+      return;
+    }
+    // 要挪左上角的话换成 PDF 用户空间（同置入）
+    let user: Point | undefined;
+    if (at) {
+      const display = document.pages[pageOfObject(id) ?? -1]?.display;
+      const back = display && invertMatrix(display);
+      if (!back) {
+        feedback?.failed(t.host.pageNotReady);
+        return;
+      }
+      user = applyMatrix(back, at.x, at.y);
+    }
+    this.enqueue(
+      document,
+      [],
+      async () => {
+        await this.command(document, METHOD.COMP_UPDATE, (docId, baseVersion) => {
+          const params: CompUpdateParams = {
+            docId,
+            baseVersion,
+            compId,
+            params: { ...values },
+            ...(user ? { at: [user.x, user.y] } : {}),
+          };
+          return params;
+        });
+        feedback?.done?.();
+      },
+      feedback,
+    );
+  }
+
+  /** 给字段起名字（`comp.setField`），名字随对象列表回来。 */
+  private setField(
+    document: EngineDocument,
+    id: string,
+    name: string,
+    feedback?: EditFeedback,
   ): void {
     const [compId] = engineIds([id]);
     if (compId === undefined) {
@@ -2149,8 +2208,40 @@ export class EngineSession implements EditorHost {
       document,
       [],
       async () => {
-        await this.command(document, METHOD.COMP_UPDATE, (docId, baseVersion) => {
-          const params: CompUpdateParams = { docId, baseVersion, compId, params: { ...values } };
+        await this.command(document, METHOD.COMP_SET_FIELD, (docId, baseVersion) => {
+          const params: CompSetFieldParams = { docId, baseVersion, compId, name };
+          return params;
+        });
+        feedback?.done?.();
+      },
+      feedback,
+    );
+  }
+
+  /** 设置一页上字段的填写顺序（`comp.setTabOrder`）。页序号在调用时换成页本身。 */
+  private setTabOrder(
+    document: EngineDocument,
+    index: number,
+    ids: readonly string[],
+    feedback?: EditFeedback,
+  ): void {
+    const page = document.pages[index];
+    const compIds = engineIds(ids);
+    if (!page || compIds.length === 0 || compIds.length !== ids.length) {
+      feedback?.failed(t.host.cannotEdit);
+      return;
+    }
+    this.enqueue(
+      document,
+      [],
+      async () => {
+        await this.command(document, METHOD.COMP_SET_TAB_ORDER, (docId, baseVersion) => {
+          const params: CompSetTabOrderParams = {
+            docId,
+            baseVersion,
+            pageId: page.pageId,
+            compIds,
+          };
           return params;
         });
         feedback?.done?.();
@@ -2959,6 +3050,8 @@ function toPageObject(page: number, summary: ObjectSummary, display: Matrix): Pa
             kind,
             values: { ...comp.params },
             ...(comp.substituted ? { substituted: { ...comp.substituted } } : {}),
+            ...(comp.box ? { box: { ...comp.box } } : {}),
+            ...(comp.field ? { field: { ...comp.field } } : {}),
           },
         }
       : {}),

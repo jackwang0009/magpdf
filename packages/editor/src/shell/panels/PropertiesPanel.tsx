@@ -1,3 +1,4 @@
+import { FIELD_NAME_MAX_CHARS } from '@magpdf/protocol';
 import type { ImageInfo } from '@magpdf/protocol';
 import { Field, Icon } from '@magpdf/ui';
 import { useEffect, useState } from 'react';
@@ -6,10 +7,12 @@ import { canvasRegistry } from '../../canvas/canvasController';
 import { normalizeHex } from '../../document/componentParams';
 import type { ComponentValues } from '../../document/components';
 import type { StyleInfo, TextInfo } from '../../document/documentEditor';
+import { fieldsInOrder, hasBackdrop, isField } from '../../document/fieldOrder';
 import { objectLabel } from '../../document/objectLabel';
 import { rectToRectMatrix, rotationMatrix } from '../../document/pageSpace';
+import { overflowText } from '../../document/textBox';
 import { imageKindOf } from '../../document/types';
-import type { PageObject } from '../../document/types';
+import type { PageObject, PageSnapshot } from '../../document/types';
 import { ptToMm } from '../../geometry';
 import type { Rect } from '../../geometry';
 import { format, t } from '../../i18n';
@@ -111,8 +114,22 @@ export function PropertiesPanel() {
         </div>
       </div>
       {readOnly}
+      {object.component?.box?.overflow ? (
+        <p className="mg-check-line mg-bad">{overflowText(object)}</p>
+      ) : null}
       {object.type === 'form' && !object.ocrText ? (
         <FormFields doc={doc} objectId={object.id} />
+      ) : null}
+      {/* 放在组件参数上面：参数很长（有框的文本十几项），名称和顺序排在后面要滚下去才看得见 */}
+      {isField(object) && hasBackdrop(entry.page) ? (
+        <FieldSection
+          // 名称变了（改完、撤销）输入框跟着换
+          key={object.component?.field?.name ?? ''}
+          page={entry.page}
+          object={object}
+          documentId={documentId}
+          readOnly={frozenHere}
+        />
       ) : null}
       {object.component ? (
         <ComponentParamsForm
@@ -232,6 +249,64 @@ export function PropertiesPanel() {
         </PropertySection>
       ) : null}
     </PanelFrame>
+  );
+}
+
+/**
+ * 套打页上的字段（方案 10.6）：名称（回车或离开输入框生效，Esc 放弃），这一页里填写顺序排第几个。
+ * 只能叠加内容的页上原有的组件改不了。
+ */
+function FieldSection({
+  page,
+  object,
+  documentId,
+  readOnly,
+}: {
+  readonly page: PageSnapshot;
+  readonly object: PageObject;
+  readonly documentId: string;
+  readonly readOnly: boolean;
+}) {
+  const host = useEditorHost();
+  const name = object.component?.field?.name ?? '';
+  const [draft, setDraft] = useState(name);
+  const fields = fieldsInOrder(page.objects);
+  const commit = () => {
+    const next = draft.replace(/\p{Cc}/gu, '').trim();
+    setDraft(next);
+    if (next === name || readOnly) return;
+    const editor = host?.documentEditor(documentId);
+    if (editor) editor.setField?.(object.id, next);
+    else editorStore.getState().setFieldName(documentId, object.id, next);
+  };
+  const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.nativeEvent.isComposing) return;
+    if (event.key === 'Enter') commit();
+    if (event.key === 'Escape') setDraft(name);
+  };
+  return (
+    <PropertySection title={t.field.section}>
+      <div className="mg-props-form mg-params-form">
+        <label htmlFor="mg-field-name">{t.field.name}</label>
+        <input
+          id="mg-field-name"
+          className="mg-input"
+          maxLength={FIELD_NAME_MAX_CHARS}
+          value={draft}
+          disabled={readOnly}
+          onChange={(event) => setDraft(event.target.value)}
+          onBlur={commit}
+          onKeyDown={onKeyDown}
+        />
+        <span className="mg-props-label">{t.field.tabOrder}</span>
+        <span className="mg-props-note">
+          {format(t.field.position, {
+            n: fields.findIndex((entry) => entry.id === object.id) + 1,
+            count: fields.length,
+          })}
+        </span>
+      </div>
+    </PropertySection>
   );
 }
 

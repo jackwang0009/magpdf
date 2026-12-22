@@ -509,6 +509,41 @@ describe('图层面板：右键拆开内容组', () => {
   });
 });
 
+describe('图层面板：套打字段', () => {
+  const field = (id: string, name: string | undefined, overflow: boolean): PageObject => ({
+    id,
+    type: 'component',
+    name: '文本',
+    bbox: box,
+    component: {
+      kind: 'text',
+      values: { content: '收货人', size: 12, extra: { boxWidth: 100, overflow: 'warn' } },
+      box: { size: 12, overflow, scale: 1 },
+      ...(name ? { field: { name } } : {}),
+    },
+  });
+
+  it('起了名字的字段显示名字，按名字也筛得出来；框里放不下的名字标红、悬停说原因', () => {
+    editorStore.getState().updateSnapshot('layers-doc', {
+      ...editorStore.getState().documents['layers-doc']!.snapshot,
+      pages: [
+        {
+          index: 0,
+          width: 600,
+          height: 800,
+          objects: [field('x', '收货人', false), field('y', undefined, true)],
+        },
+      ],
+    });
+    const view = render();
+    expect(rows(view)).toEqual(['文本', '收货人']);
+    const name = (label: string) => row(view, label).querySelector<HTMLElement>('.mg-layer-name')!;
+    expect(name('收货人').classList.contains('mg-bad')).toBe(false);
+    expect(name('文本').classList.contains('mg-bad')).toBe(true);
+    expect(name('文本').title).toBe(`文本（${t.field.overflowed}）`);
+  });
+});
+
 describe('图层面板：套打底图', () => {
   /** 会话给出的样子：铺满页面、锁定、点不到，在最下面 */
   const backdrop: PageObject = {

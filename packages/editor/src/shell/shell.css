@@ -1146,6 +1146,10 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* 框里的字放不下的字段 */
+.mg-layer-name.mg-bad {
+  color: var(--mg-danger);
+}
 /* 套打底图那一行的“不打印” */
 .mg-layer-badge {
   flex: none;
@@ -1422,7 +1426,7 @@ button.mg-history-step:not(:disabled):hover {
 .mg-canvas-text-edit[aria-invalid='true'] {
   border-color: var(--mg-danger);
 }
-/* 多行编辑框（文字工具新建文字、改“文本”组件）：不换行、不出滚动条，大小由控制器按内容算 */
+/* 多行编辑框（文字工具新建文字、改“文本”组件）：不出滚动条，大小由控制器按内容算；有框的文本自动换行（见下） */
 .mg-canvas-text-box {
   margin: 0;
   resize: none;
@@ -1446,6 +1450,12 @@ button.mg-history-step:not(:disabled):hover {
   visibility: hidden;
   pointer-events: none;
   white-space: pre;
+}
+/* 有框的文本：和框一样宽，自动换行（英文在词之间、中文在字之间断，一个词比框宽就在字符间断） */
+.mg-canvas-text-wrap {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-break: strict;
 }
 
 /* ---- 对话框（性能基准、提示框共用） ---- */

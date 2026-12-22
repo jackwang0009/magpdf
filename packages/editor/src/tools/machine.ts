@@ -77,6 +77,8 @@ export interface InteractionOverlay {
   readonly zoomRect?: Rect;
   /** 裁剪工具：在哪一页上画、画出来的框（都是文档坐标）。页面上框外的部分压暗 */
   readonly crop?: { readonly page: Rect; readonly rect: Rect };
+  /** 文字工具拖出来的框、拖控制点改着的文本框（文档坐标），画虚线；框里的字不跟着拉伸 */
+  readonly box?: Rect;
 }
 
 export type ToolEffect =
@@ -121,6 +123,18 @@ export type ToolEffect =
       readonly page: number;
       /** 页面坐标，pt，左上角为原点，y 向下 */
       readonly at: Point;
+      /** 拖出了一个框：建有框的文本，这时 `at` 是框的左上角（pt） */
+      readonly box?: Size;
+    }
+  | {
+      /** 拖控制点改一个有框的文本：改框的宽、高（字号不变），不整体缩放 */
+      readonly type: 'resizeBox';
+      readonly id: string;
+      /** 原来的框、改完的框（文档坐标） */
+      readonly from: Rect;
+      readonly to: Rect;
+      /** 拖的控制点动不动上下两条边 */
+      readonly vertical: boolean;
     }
   | { readonly type: 'setView'; readonly view: ViewState }
   | { readonly type: 'setTool'; readonly tool: ToolId }

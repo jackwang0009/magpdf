@@ -18,6 +18,7 @@ import type { ParamAdvice, ParamProblem, ParamValue } from './componentParams';
 import { formatDate } from './dates';
 import { displayAwbNo, isoSizeType, parseAwbNo, parseBl, parseContainerNo } from './freight';
 import { fillTemplate } from './template';
+import { boxSettings, estimateTextBox } from './textBox';
 import type { PageObject } from './types';
 
 /**
@@ -282,7 +283,8 @@ export function componentName(kind: PlaceableComponent): string {
 
 export function componentTitle(kind: PlaceableComponent, values: ComponentValues): string {
   const content = displayContent(kind, values);
-  if (kind === 'checkbox' && !content.trim()) return componentName(kind);
+  // 勾选框、套打的空格子可以没有内容
+  if (!content.trim()) return componentName(kind);
   return `${componentName(kind)} · ${content}`;
 }
 
@@ -447,6 +449,33 @@ export function mockComponentObject(
     const align = chosen === 'center' || chosen === 'right' ? chosen : 'left';
     const font = String(extraValue(kind, values, 'font'));
     const longest = Math.max(...lines.map((line) => [...line].length));
+    const style = {
+      kind: 'text' as const,
+      color: values.color ?? '#000000',
+      align,
+      ...(font ? { font } : {}),
+      ...(extraValue(kind, values, 'bold') === true ? { bold: true } : {}),
+      ...(extraValue(kind, values, 'italic') === true ? { italic: true } : {}),
+    } as const;
+    // 有框的：外框就是框，字按框宽换行、按需要缩小（估的，和引擎差不多）
+    const box = estimateTextBox(values);
+    if (box) {
+      return {
+        ...base,
+        component: {
+          kind,
+          values,
+          box: { size: box.size, overflow: box.overflow, scale: 1 },
+        },
+        bbox: { x: at.x, y: at.y, width: boxSettings(values)!.width, height: box.height },
+        appearance: {
+          ...style,
+          text: box.lines.join('\n'),
+          fontSize: box.size,
+          lineHeight: (lineHeight / values.size) * box.size,
+        },
+      };
+    }
     return {
       ...base,
       bbox: {
@@ -455,17 +484,7 @@ export function mockComponentObject(
         width: Math.max(values.size, longest * values.size * 0.55),
         height: lines.length * lineHeight,
       },
-      appearance: {
-        kind: 'text',
-        text: lines.join('\n'),
-        fontSize: values.size,
-        color: values.color ?? '#000000',
-        align,
-        lineHeight,
-        ...(font ? { font } : {}),
-        ...(extraValue(kind, values, 'bold') === true ? { bold: true } : {}),
-        ...(extraValue(kind, values, 'italic') === true ? { italic: true } : {}),
-      },
+      appearance: { ...style, text: lines.join('\n'), fontSize: values.size, lineHeight },
     };
   }
   const text = displayContent(kind, values);

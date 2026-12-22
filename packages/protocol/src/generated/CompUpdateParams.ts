@@ -2,6 +2,11 @@
 import type { ComponentParams } from "./ComponentParams";
 
 /**
- * `comp.update` 的参数：按新参数重新生成，左上角留在原处，编号不变。返回 [`EditResult`]。
+ * `comp.update` 的参数：按新参数重新生成，左上角留在原处（给了 `at` 时挪到那里），编号不变。返回 [`EditResult`]。
+ * 参数、位置都没变时什么也不做，不产生历史记录。
  */
-export type CompUpdateParams = { docId: number, baseVersion: number, compId: number, params: ComponentParams, };
+export type CompUpdateParams = { docId: number, baseVersion: number, compId: number, params: ComponentParams, 
+/**
+ * 左上角的新位置 `[x, y]`（PDF 用户空间，同 [`CompPlaceParams::at`]）。省略时不动。
+ */
+at?: [number, number], };

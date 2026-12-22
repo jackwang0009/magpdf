@@ -343,6 +343,22 @@ impl PageObject<'_> {
         Ok(())
     }
 
+    /// 去掉第一层叫 `name` 的标记内容里的参数 `key`（`FPDFPageObjMark_RemoveParam`）。没有这层标记时报错；
+    /// 本来就没有这个参数时什么也不做。
+    pub fn remove_mark_param(&self, name: &str, key: &str) -> Result<()> {
+        let mark = self.named_mark(name).ok_or(Error::PageObject)?;
+        if self.mark_string(name, key).is_none() {
+            return Ok(());
+        }
+        let key = std::ffi::CString::new(key)?;
+        // SAFETY: 对象、标记的句柄都有效；key 以 NUL 结尾。
+        let ok = unsafe { raw::FPDFPageObjMark_RemoveParam(self.raw_handle(), mark, key.as_ptr()) };
+        if ok == 0 {
+            return Err(Error::PageObject);
+        }
+        Ok(())
+    }
+
     /// 第一层叫 `name` 的标记内容。返回的标记归对象所有。
     fn named_mark(&self, name: &str) -> Option<raw::FPDF_PAGEOBJECTMARK> {
         // SAFETY: handle 有效。

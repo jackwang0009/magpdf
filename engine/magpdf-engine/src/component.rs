@@ -15,6 +15,9 @@
 //!   写的样子，画出来的是换过的；编辑时按这一页的序号组件换（[`crate::serial_component::page_vars`]），批量生成时
 //!   按每一张的序号换（[`crate::batch`]）。
 //! - 后加的组件特有的参数在 `extra` 里（[`ComponentSpec::extra`]），标记内容里每一项存成 `extra.键`。
+//! - 文本加了框（`extra.boxWidth`）时按框换行、缩小字号，标记内容里另记框在 Form 里的位置、实际用的字号这些
+//!   （[`BoxMarks`]）；没有框时框的几项参数不记，生成的东西和有框以前一样。
+//! - 套打的字段名、填写顺序记在标记内容里（[`FieldMarks`]），重新生成组件时带过去。
 //! - 文本可以用换行符手动换行，每行一个文字对象，按 `extra.align` 对齐（[`crate::text_component`]）。
 //!   全是英文字母、数字和常见符号的行用标准字体 Helvetica，不嵌入；有别的字（中文）的行挑一份覆盖这些行的
 //!   系统字体（先找黑体），共用一份只含用到的字的子集（[`magpdf_text::compose`]），找不到就报参数不合法。
@@ -33,7 +36,7 @@ use magpdf_components::template::{self, Vars};
 use magpdf_components::{params, qr};
 use magpdf_text::compose::{ComposeError, new_text_object};
 use magpdf_text::fontmatch::Family;
-use pdfium_sys::{DetachedObject, LoadedFont, Matrix, Page, PageObject, Rect, Rgba};
+use pdfium_sys::{DetachedObject, Document, LoadedFont, Matrix, Page, PageObject, Rect, Rgba};
 
 use crate::{
     amount_component, barcode_component, checkbox, date_component, freight_component,
@@ -43,6 +46,13 @@ pub use checkbox::CheckboxOptions;
 
 /// 标记内容的名字。
 pub const MARK: &str = "MagComponent";
+
+/// 字段名、填写顺序在标记内容里的键（套打，方案 10.6）。
+pub(crate) const FIELD_NAME_MARK: &str = "fieldName";
+pub(crate) const TAB_MARK: &str = "tab";
+
+/// 只在有框时起作用的文本参数（键不带 `extra.`）：没有框时不记进标记内容，改参数时也不算数。
+const BOX_PARAMS: [&str; 4] = ["boxWidth", "boxHeight", "overflow", "minSize"];
 
 pub(crate) const PT_PER_MM: f32 = 72.0 / 25.4;
 
@@ -94,6 +104,11 @@ impl ComponentKind {
             Self::Pdf417 => Some(Symbology::Pdf417),
             _ => None,
         }
+    }
+
+    /// 是不是字段（套打时页面上可以填写的组件，方案 10.6）：序号和文字章以外的都是。
+    pub fn is_field(self) -> bool {
+        !matches!(self, Self::Serial | Self::TextStamp)
     }
 
     /// 协议和标记内容里的名字。
@@ -246,6 +261,90 @@ impl Substitution {
         let font = object.mark_string(MARK, "substFont")?;
         let chars = object.mark_string(MARK, "substChars")?;
         (!font.is_empty() && !chars.is_empty()).then_some(Self { font, chars })
+    }
+}
+
+/// 有框的文本排好之后记在标记内容里的几样：框的左上角在 Form 坐标里的位置、框的宽高（不限高时高是文字排出来的
+/// 高）、实际用的字号、是不是超出。对象摘要的包围盒、改参数时保留左上角靠它。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct BoxMarks {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+    pub size: f32,
+    pub overflow: bool,
+}
+
+impl BoxMarks {
+    /// 读回有框的文本记的这几样；没有框的对象是 `None`。
+    pub(crate) fn read(object: &PageObject<'_>) -> Option<Self> {
+        let number = |key: &str| {
+            object
+                .mark_string(MARK, key)?
+                .parse::<f32>()
+                .ok()
+                .filter(|value| value.is_finite())
+        };
+        Some(Self {
+            left: number("boxLeft")?,
+            top: number("boxTop")?,
+            width: number("extra.boxWidth").filter(|width| *width > 0.0)?,
+            height: number("layoutHeight")?,
+            size: number("usedSize")?,
+            overflow: object.mark_string(MARK, "overflowed").is_some(),
+        })
+    }
+
+    /// 写进标记内容的几项（框宽在参数里，不另记）。
+    fn params(self) -> Vec<(&'static str, String)> {
+        let mut params = vec![
+            ("boxLeft", self.left.to_string()),
+            ("boxTop", self.top.to_string()),
+            ("layoutHeight", self.height.to_string()),
+            ("usedSize", self.size.to_string()),
+        ];
+        if self.overflow {
+            params.push(("overflowed", "1".to_owned()));
+        }
+        params
+    }
+}
+
+/// 字段的名字和填写顺序（套打，方案 10.6）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FieldMarks {
+    pub name: Option<String>,
+    /// 在这一页上的填写顺序，从 1 数。
+    pub tab: Option<u32>,
+}
+
+impl FieldMarks {
+    pub(crate) fn read(object: &PageObject<'_>) -> Self {
+        Self {
+            name: object
+                .mark_string(MARK, FIELD_NAME_MARK)
+                .filter(|name| !name.is_empty()),
+            tab: object
+                .mark_string(MARK, TAB_MARK)
+                .and_then(|tab| tab.parse().ok())
+                .filter(|&tab| tab > 0),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.name.is_none() && self.tab.is_none()
+    }
+
+    /// 写进对象的组件标记内容（重新生成的组件带上原来的名字和顺序）。
+    fn write(&self, object: &PageObject<'_>, doc: &Document<'_>) -> pdfium_sys::Result<()> {
+        if let Some(name) = &self.name {
+            object.set_mark_string(doc, MARK, FIELD_NAME_MARK, name)?;
+        }
+        if let Some(tab) = self.tab {
+            object.set_mark_string(doc, MARK, TAB_MARK, &tab.to_string())?;
+        }
+        Ok(())
     }
 }
 
@@ -460,6 +559,36 @@ impl ComponentSpec {
         }
     }
 
+    /// 有框的文本的框宽（pt）；没有框（框宽是 0）、不是文本时是 `None`。
+    pub fn box_width(&self) -> Option<f32> {
+        if self.kind != ComponentKind::Text {
+            return None;
+        }
+        self.extra_number("boxWidth").filter(|width| *width > 0.0)
+    }
+
+    /// 写进标记内容的特有参数（起作用的那些）现在的值：没有框时框的几项不算，不写。
+    pub(crate) fn marked_extras(&self) -> BTreeMap<String, OwnedValue> {
+        let mut extras = self.resolved_extras();
+        if self.kind == ComponentKind::Text && self.box_width().is_none() {
+            extras.retain(|key, _| !BOX_PARAMS.contains(&key.as_str()));
+        }
+        extras
+    }
+
+    /// 和 `other` 实际起作用的参数是不是一样（没给的按默认值算）：一样的话改参数什么也不做。
+    pub(crate) fn same_effect(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.content == other.content
+            && self.size == other.size
+            && self.qr_level() == other.qr_level()
+            && self.resolved_color() == other.resolved_color()
+            && self.stamp_border() == other.stamp_border()
+            && self.resolved_date_format() == other.resolved_date_format()
+            && self.resolved_checkbox() == other.resolved_checkbox()
+            && self.marked_extras() == other.marked_extras()
+    }
+
     pub fn qr_level(&self) -> Option<&str> {
         (self.kind == ComponentKind::Qr).then(|| self.ec_level.as_deref().unwrap_or("M"))
     }
@@ -541,11 +670,13 @@ impl ComponentSpec {
         let content = self.drawn_content(page, vars)?;
         let mut form_height = None;
         let mut substituted = None;
+        let mut boxed = None;
         let object = match self.kind {
             ComponentKind::Text => {
                 let built = text_component::build(page, self, &content, left, top)?;
                 form_height = Some(built.height.to_string());
                 substituted = built.substituted;
+                boxed = built.boxed;
                 built.form
             }
             ComponentKind::Date => {
@@ -674,7 +805,7 @@ impl ComponentSpec {
             params.extend(fields.iter().map(|(key, value)| (*key, value.as_str())));
         }
         let extras: Vec<(String, String)> = self
-            .resolved_extras()
+            .marked_extras()
             .into_iter()
             .map(|(key, value)| (format!("extra.{key}"), value.to_mark()))
             .collect();
@@ -683,6 +814,8 @@ impl ComponentSpec {
                 .iter()
                 .map(|(key, value)| (key.as_str(), value.as_str())),
         );
+        let box_params = boxed.map(BoxMarks::params).unwrap_or_default();
+        params.extend(box_params.iter().map(|(key, value)| (*key, value.as_str())));
         object
             .as_object()
             .add_string_mark(page.document(), MARK, &params)?;
@@ -808,8 +941,8 @@ pub(crate) fn build_text(
     Ok(object)
 }
 
-/// 组件放在哪里：改参数、批量生成时按它重新生成，锚点不动（方案 11.4）。
-#[derive(Debug, Clone, Copy)]
+/// 组件放在哪里：改参数、批量生成时按它重新生成，锚点不动（方案 11.4）。字段名、填写顺序也带过去。
+#[derive(Debug, Clone)]
 pub(crate) struct Placement {
     kind: ComponentKind,
     /// 锚点（[`ComponentSpec::build`]），PDF 用户空间。
@@ -824,6 +957,10 @@ pub(crate) struct Placement {
     /// Code 128 和 QR 码被转过（置入在转过方向的页面上时摆正，或者自由变换里转了）：重新生成的那一份要绕锚点
     /// 转得和原来一样。它们的锚点就是包围盒的左上角，不记 Form 的高，上面的 `matrix` 对它们不管用。
     turn: Option<Matrix>,
+    /// 有框的文本：框的左上角在原来对象坐标里的位置，它就是锚点。
+    box_anchor: Option<(f32, f32)>,
+    /// 字段名、填写顺序。
+    field: FieldMarks,
 }
 
 /// 把线性变换 `linear`（只取 `a`、`b`、`c`、`d`）绕 `anchor` 这一点做：`anchor` 自己不动。
@@ -895,6 +1032,10 @@ impl Placement {
             }
             None => None,
         };
+        let box_anchor = (kind == ComponentKind::Text)
+            .then(|| BoxMarks::read(object))
+            .flatten()
+            .map(|marks| (marks.left, marks.top));
         Ok(Self {
             kind,
             left,
@@ -903,7 +1044,40 @@ impl Placement {
             size: current.size,
             form_height,
             turn,
+            box_anchor,
+            field: FieldMarks::read(object),
         })
+    }
+
+    /// 锚点现在在哪（PDF 用户空间）。
+    pub(crate) fn anchor(&self) -> (f32, f32) {
+        match (self.matrix, self.local_anchor()) {
+            (Some(matrix), Some((x, y))) => matrix.apply(x, y),
+            _ => (self.left, self.top),
+        }
+    }
+
+    /// 锚点在原来对象坐标里的位置（按对象矩阵定位的那几种）：日期在基线上面一个字号，画成 Form 的组件是 Form 的
+    /// 左上角，有框的文本是框的左上角。条码、QR 码和旧的文字对象的文本按 `(left, top)` 定位，是 `None`。
+    fn local_anchor(&self) -> Option<(f32, f32)> {
+        match self.kind {
+            ComponentKind::Date => Some((0.0, self.size)),
+            kind if kind.is_form() => self
+                .box_anchor
+                .or_else(|| self.form_height.map(|height| (0.0, height))),
+            _ => None,
+        }
+    }
+
+    /// 把锚点挪到 `at`（`comp.update` 的 `at`），重新生成时就放在那里。
+    pub(crate) fn move_to(&mut self, at: (f32, f32)) {
+        let (x, y) = self.anchor();
+        if let Some(matrix) = &mut self.matrix {
+            matrix.e += at.0 - x;
+            matrix.f += at.1 - y;
+        }
+        self.turn = self.turn.map(|turn| turn_about(turn, at));
+        (self.left, self.top) = at;
     }
 
     /// 按 `spec` 在这里重新生成；`vars` 同 [`ComponentSpec::build_with`]。
@@ -922,22 +1096,30 @@ impl Placement {
         if spec.kind == self.kind
             && let Some(matrix) = self.matrix
         {
-            let heights = match self.kind {
-                ComponentKind::Date => Some((self.size, spec.size)),
+            // 新的一份里锚点在哪
+            let new_anchor = match self.kind {
+                ComponentKind::Date => Some((0.0, spec.size)),
                 kind if kind.is_form() => {
-                    self.form_height.zip(form_height(&replacement.as_object()))
+                    let object = replacement.as_object();
+                    BoxMarks::read(&object)
+                        .map(|marks| (marks.left, marks.top))
+                        .or_else(|| form_height(&object).map(|height| (0.0, height)))
                 }
                 _ => None,
             };
-            if let Some((old_height, new_height)) = heights {
-                // 锚点在局部坐标 (0, height)。沿用线性变换，只补偿高度带来的平移。
-                let change = old_height - new_height;
+            if let Some(((old_x, old_y), (new_x, new_y))) = self.local_anchor().zip(new_anchor) {
+                // 沿用线性变换（旋转、缩放），只补偿锚点在对象里挪了位置带来的平移
+                let (dx, dy) = (old_x - new_x, old_y - new_y);
                 replacement.as_object().set_matrix(Matrix {
-                    e: matrix.e + matrix.c * change,
-                    f: matrix.f + matrix.d * change,
+                    e: matrix.e + matrix.a * dx + matrix.c * dy,
+                    f: matrix.f + matrix.b * dx + matrix.d * dy,
                     ..matrix
                 })?;
             }
+        }
+        if !self.field.is_empty() && spec.kind.is_field() {
+            self.field
+                .write(&replacement.as_object(), page.document())?;
         }
         Ok(replacement)
     }

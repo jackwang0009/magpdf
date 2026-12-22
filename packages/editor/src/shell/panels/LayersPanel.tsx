@@ -7,11 +7,17 @@ import { activeDocument, editorStore, useEditorStore } from '../../store/editorS
 import { requestDelete } from '../../store/deleteRequest';
 import { canExplodeForm, explodeForm } from '../../store/formExplode';
 import { objectLabel } from '../../document/objectLabel';
+import { overflowText } from '../../document/textBox';
 import type { ObjectType, PageObject } from '../../document/types';
 import { useEditorHost } from '../editorHost';
 import { ContextMenu, ContextMenuItem } from './ContextMenu';
 import { objectTypeIcons } from './objectTypeIcons';
 import { PanelFrame, PanelSearch } from './PanelFrame';
+
+/** 图层面板里一行的名字：起了名字的字段用名字。 */
+function layerLabel(object: PageObject): string {
+  return object.component?.field?.name ?? objectLabel(object);
+}
 
 /** 拖动图层时 dataTransfer 里的类型：只认自己拖出来的，别的东西拖进来不理。 */
 const LAYER_DRAG_TYPE = 'application/x-magpdf-layers';
@@ -59,6 +65,8 @@ interface LayerRowProps {
   readonly lockedInFile: boolean;
   /** 套打底图：后面带“不打印”的小标签 */
   readonly backdrop: boolean;
+  /** 框里的字放不下时说的话（名字标红），没有就是空串 */
+  readonly problem: string;
   readonly draggable: boolean;
   /** 拖着的东西要放在这一行的上面（下面）时的提示线的类名，没有就是空串 */
   readonly marker: string;
@@ -79,6 +87,7 @@ const LayerRow = memo(function LayerRow({
   locked,
   lockedInFile,
   backdrop,
+  problem,
   draggable,
   marker,
   actions,
@@ -86,7 +95,10 @@ const LayerRow = memo(function LayerRow({
   const name = (
     <>
       <Icon name={objectTypeIcons[type]} size={15} className="mg-layer-type" />
-      <span className="mg-layer-name" title={label}>
+      <span
+        className={`mg-layer-name${problem ? ' mg-bad' : ''}`}
+        title={problem ? `${label}（${problem}）` : label}
+      >
         {label}
       </span>
       {backdrop ? <span className="mg-layer-badge">{t.overlay.noPrint}</span> : null}
@@ -180,7 +192,7 @@ export function LayersPanel() {
       .filter(
         (object) =>
           !query ||
-          objectLabel(object).toLowerCase().includes(query) ||
+          layerLabel(object).toLowerCase().includes(query) ||
           t.objectTypes[object.type].includes(query),
       )
       .reverse() ?? [];
@@ -358,12 +370,13 @@ export function LayersPanel() {
                 key={object.id}
                 id={object.id}
                 type={object.type}
-                label={objectLabel(object)}
+                label={layerLabel(object)}
                 selected={selection.has(object.id)}
                 hidden={hidden.has(object.id)}
                 locked={isLocked(object)}
                 lockedInFile={Boolean(object.locked)}
                 backdrop={object.backdrop === true}
+                problem={object.component?.box?.overflow ? overflowText(object) : ''}
                 draggable={draggable}
                 marker={
                   drop?.id === object.id ? (drop.above ? 'mg-drop-above' : 'mg-drop-below') : ''
@@ -383,7 +396,7 @@ export function LayersPanel() {
         <ContextMenu
           x={shownMenu.x}
           y={shownMenu.y}
-          label={objectLabel(menuObject)}
+          label={layerLabel(menuObject)}
           opener={shownMenu.opener}
           className="mg-layer-context-menu"
           onClose={() => setMenu(null)}

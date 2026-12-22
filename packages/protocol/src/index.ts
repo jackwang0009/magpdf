@@ -10,6 +10,7 @@ import { PROTOCOL_VERSION } from './generated/constants';
 export {
   ERROR_CODE,
   EVENT,
+  FIELD_NAME_MAX_CHARS,
   FONT_DOCUMENT_MAX_PAGES,
   FORM_EXPLODE_MAX_OBJECTS,
   MAX_IMAGE_FILE_BYTES,
@@ -20,6 +21,7 @@ export {
   RENDER_REGION_DPI_MIN,
   RENDER_REGION_MAX_PIXELS,
   SEAM_SEAL_MAX_PAGES,
+  TAB_ORDER_MAX,
 } from './generated/constants';
 export type * from './messages';
 // 组件参数定义（《组件参数定义》），由 `cargo test -p magpdf-components` 生成

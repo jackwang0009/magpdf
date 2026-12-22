@@ -9355,3 +9355,278 @@ async fn printing_an_overlay_document_leaves_the_backdrop_out() {
     drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---- 套打字段：有框的文本、字段名、填写顺序（《接口协议》6.7、12.3）----
+
+/// 字段名最长、一次最多排几个，引擎和协议里的常量是同一个数。
+#[test]
+fn the_field_limits_are_the_same_in_the_engine_and_the_protocol() {
+    assert_eq!(
+        magpdf_engine::edit::FIELD_NAME_MAX_CHARS,
+        magpdf_ipc::messages::FIELD_NAME_MAX_CHARS
+    );
+    assert_eq!(
+        magpdf_engine::edit::TAB_ORDER_MAX,
+        magpdf_ipc::messages::TAB_ORDER_MAX
+    );
+}
+
+/// 置入一个组件，收下随后的 `doc.changed`，返回编号。
+async fn place(
+    engine: &mut Engine,
+    doc_id: u64,
+    version: u64,
+    page: u64,
+    kind: &str,
+    params: Value,
+    at: [f64; 2],
+) -> u64 {
+    let placed = engine
+        .call(
+            method::COMP_PLACE,
+            json!({
+                "docId": doc_id, "baseVersion": version, "pageId": page,
+                "type": kind, "params": params, "at": at,
+            }),
+        )
+        .await;
+    engine.event(event::DOC_CHANGED).await;
+    assert_eq!(placed["version"], version + 1, "{placed}");
+    placed["compId"].as_u64().unwrap()
+}
+
+async fn history_labels(engine: &mut Engine, doc_id: u64) -> Vec<String> {
+    let list = engine
+        .call(method::HISTORY_LIST, json!({ "docId": doc_id }))
+        .await;
+    list["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["label"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn assert_bbox(object: &Value, expected: [f64; 4]) {
+    let actual = bbox(object);
+    assert!(
+        actual
+            .iter()
+            .zip(expected)
+            .all(|(a, b)| (a - b).abs() < 0.01),
+        "{actual:?} 应该是 {expected:?}：{object}"
+    );
+}
+
+/// 有框的文本带着 `box`，包围盒是框；`comp.update` 参数没变时什么也不做，`at` 同时挪锚点；`comp.setField`、
+/// `comp.setTabOrder` 改标记内容、能撤销、存盘重开还在。
+#[tokio::test]
+async fn boxed_text_field_names_and_tab_order_over_the_pipe() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let dir = std::env::temp_dir().join(format!("magpdf-field-e2e-{}", engine.session));
+    std::fs::create_dir(&dir).unwrap();
+    let doc_id = open_blank(&mut engine, &dir, "字段.pdf", (300.0, 200.0), 2).await;
+
+    let boxed = json!({
+        "content": "",
+        "size": 12,
+        "extra": { "boxWidth": 120, "boxHeight": 30, "overflow": "shrink", "minSize": 6 },
+    });
+    let text = place(&mut engine, doc_id, 0, 0, "text", boxed, [20.0, 180.0]).await;
+    let date = place(&mut engine, doc_id, 1, 0, "date", json!({}), [20.0, 100.0]).await;
+    let objects = objects_of_page(&mut engine, doc_id, 0).await;
+    let listed = by_id(&objects, text);
+    assert_bbox(listed, [20.0, 150.0, 140.0, 180.0]);
+    assert_eq!(
+        listed["comp"]["box"],
+        json!({ "size": 12.0, "overflow": false, "scale": 1.0 }),
+        "{listed}"
+    );
+    assert_eq!(listed["comp"]["params"]["extra"]["boxWidth"], 120.0);
+    assert!(listed["comp"].get("field").is_none(), "{listed}");
+    assert!(by_id(&objects, date)["comp"].get("box").is_none());
+    let hits = engine
+        .call(
+            method::OBJ_HIT_TEST,
+            json!({ "docId": doc_id, "pageId": 0, "point": [100.0, 165.0], "mode": "top" }),
+        )
+        .await;
+    assert_eq!(hits[0]["id"], text, "空格子点得中：{hits}");
+
+    // 参数和现在一样：版本号不变，没有历史记录
+    let same = engine
+        .call(
+            method::COMP_UPDATE,
+            json!({ "docId": doc_id, "baseVersion": 2, "compId": text, "params": {} }),
+        )
+        .await;
+    assert_eq!(same["version"], 2, "{same}");
+    assert_eq!(history_labels(&mut engine, doc_id).await.len(), 2);
+    // 改内容，同时挪锚点，算一步
+    let (version, changed) = engine
+        .edit(
+            method::COMP_UPDATE,
+            json!({
+                "docId": doc_id, "baseVersion": 2, "compId": text,
+                "params": { "content": "A LONG CONSIGNEE NAME THAT DOES NOT FIT IN ONE LINE" },
+                "at": [30, 190],
+            }),
+        )
+        .await;
+    assert_eq!(version, 3, "{changed}");
+    let objects = objects_of_page(&mut engine, doc_id, 0).await;
+    let listed = by_id(&objects, text);
+    assert_bbox(listed, [30.0, 160.0, 150.0, 190.0]);
+    assert!(
+        listed["comp"]["box"]["size"].as_f64().unwrap() < 12.0,
+        "缩小了：{listed}"
+    );
+    assert_eq!(listed["comp"]["params"]["size"], 12.0);
+
+    let (version, _) = engine
+        .edit(
+            method::COMP_SET_FIELD,
+            json!({ "docId": doc_id, "baseVersion": 3, "compId": text, "name": " 收货人 " }),
+        )
+        .await;
+    assert_eq!(version, 4);
+    let (version, _) = engine
+        .edit(
+            method::COMP_SET_TAB_ORDER,
+            json!({ "docId": doc_id, "baseVersion": 4, "pageId": 0, "compIds": [date, text] }),
+        )
+        .await;
+    assert_eq!(version, 5);
+    let objects = objects_of_page(&mut engine, doc_id, 0).await;
+    assert_eq!(
+        by_id(&objects, text)["comp"]["field"],
+        json!({ "name": "收货人", "tab": 2 })
+    );
+    assert_eq!(by_id(&objects, date)["comp"]["field"], json!({ "tab": 1 }));
+    assert_eq!(
+        history_labels(&mut engine, doc_id).await,
+        [
+            "置入文本",
+            "置入日期",
+            "改文本参数",
+            "改字段名称",
+            "设置填写顺序"
+        ]
+    );
+    // 一样的名字、一样的顺序：不记
+    for (method, params) in [
+        (
+            method::COMP_SET_FIELD,
+            json!({ "docId": doc_id, "baseVersion": 5, "compId": text, "name": "收货人" }),
+        ),
+        (
+            method::COMP_SET_TAB_ORDER,
+            json!({ "docId": doc_id, "baseVersion": 5, "pageId": 0, "compIds": [date, text] }),
+        ),
+    ] {
+        let result = engine.call(method, params).await;
+        assert_eq!(result["version"], 5, "{method}: {result}");
+    }
+
+    // 出错时文档不变
+    let serial = place(
+        &mut engine,
+        doc_id,
+        5,
+        1,
+        "serial",
+        json!({}),
+        [20.0, 180.0],
+    )
+    .await;
+    for (method, params, code) in [
+        (
+            method::COMP_SET_FIELD,
+            json!({ "docId": doc_id, "baseVersion": 6, "compId": serial, "name": "x" }),
+            ErrorCode::InvalidArgument,
+        ),
+        (
+            method::COMP_SET_FIELD,
+            json!({ "docId": doc_id, "baseVersion": 6, "compId": 999_999, "name": "x" }),
+            ErrorCode::ObjectNotFound,
+        ),
+        (
+            method::COMP_SET_FIELD,
+            json!({ "docId": doc_id, "baseVersion": 6, "compId": text, "name": "长".repeat(41) }),
+            ErrorCode::InvalidArgument,
+        ),
+        (
+            method::COMP_SET_FIELD,
+            json!({ "docId": doc_id, "baseVersion": 3, "compId": text, "name": "x" }),
+            ErrorCode::VersionConflict,
+        ),
+        (
+            method::COMP_SET_TAB_ORDER,
+            json!({ "docId": doc_id, "baseVersion": 6, "pageId": 0, "compIds": [text, text] }),
+            ErrorCode::InvalidArgument,
+        ),
+        (
+            method::COMP_SET_TAB_ORDER,
+            json!({ "docId": doc_id, "baseVersion": 6, "pageId": 0, "compIds": [serial] }),
+            ErrorCode::InvalidArgument,
+        ),
+        (
+            method::COMP_SET_TAB_ORDER,
+            json!({ "docId": doc_id, "baseVersion": 6, "pageId": 9, "compIds": [text] }),
+            ErrorCode::InvalidArgument,
+        ),
+        (
+            method::COMP_SET_TAB_ORDER,
+            json!({ "docId": doc_id, "baseVersion": 6, "pageId": 0, "compIds": [] }),
+            ErrorCode::InvalidArgument,
+        ),
+    ] {
+        let error = engine.call_err(method, params.clone()).await;
+        assert_eq!(error["code"], code.code(), "{method} {params}: {error}");
+    }
+    let objects = objects_of_page(&mut engine, doc_id, 0).await;
+    assert_eq!(
+        by_id(&objects, text)["comp"]["field"],
+        json!({ "name": "收货人", "tab": 2 })
+    );
+
+    // 撤销两步：名字和编号都回去
+    engine
+        .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+        .await;
+    engine
+        .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+        .await;
+    let objects = objects_of_page(&mut engine, doc_id, 0).await;
+    assert_eq!(
+        by_id(&objects, text)["comp"]["field"],
+        json!({ "name": "收货人" }),
+        "撤销了置入序号和设置填写顺序"
+    );
+    engine
+        .edit(method::HISTORY_REDO, json!({ "docId": doc_id }))
+        .await;
+
+    // 存盘、关掉、重开
+    engine
+        .call(method::DOC_SAVE, json!({ "docId": doc_id }))
+        .await;
+    engine.event(event::DOC_SAVED).await;
+    engine
+        .call(method::DOC_CLOSE, json!({ "docId": doc_id }))
+        .await;
+    let doc_id = open_path(&mut engine, &dir.join("字段.pdf").to_string_lossy()).await;
+    let objects = objects_of_page(&mut engine, doc_id, 0).await;
+    assert_eq!(objects.len(), 2);
+    assert_eq!(
+        objects[0]["comp"]["field"],
+        json!({ "name": "收货人", "tab": 2 })
+    );
+    assert_bbox(&objects[0], [30.0, 160.0, 150.0, 190.0]);
+    assert!(objects[0]["comp"]["box"]["size"].as_f64().unwrap() < 12.0);
+    assert_eq!(objects[1]["comp"]["field"], json!({ "tab": 1 }));
+
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1342,6 +1342,143 @@
       }
     },
     {
+      "name": "有框的文本",
+      "kind": "text",
+      "values": {
+        "content": "MAGPDF TRADING CO., LTD.",
+        "size": 12,
+        "extra": {
+          "boxWidth": 200,
+          "boxHeight": 40,
+          "overflow": "shrink",
+          "minSize": 6
+        }
+      },
+      "problem": null
+    },
+    {
+      "name": "有框的文本可以是空的",
+      "kind": "text",
+      "values": {
+        "content": "",
+        "size": 12,
+        "extra": {
+          "boxWidth": 200
+        }
+      },
+      "problem": null
+    },
+    {
+      "name": "没有框的文本不能是空的",
+      "kind": "text",
+      "values": {
+        "content": "",
+        "size": 12,
+        "extra": {
+          "boxWidth": 0,
+          "boxHeight": 40
+        }
+      },
+      "problem": {
+        "key": "content",
+        "message": "内容不能是空的"
+      }
+    },
+    {
+      "name": "有框的文本超过 500 个字也不行",
+      "kind": "text",
+      "values": {
+        "content": "字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字",
+        "size": 12,
+        "extra": {
+          "boxWidth": 200
+        }
+      },
+      "problem": {
+        "key": "content",
+        "message": "内容最多 500 个字"
+      }
+    },
+    {
+      "name": "框宽是负的",
+      "kind": "text",
+      "values": {
+        "content": "A",
+        "size": 12,
+        "extra": {
+          "boxWidth": -1
+        }
+      },
+      "problem": {
+        "key": "extra.boxWidth",
+        "message": "框宽要在 0–5080 mm 之间"
+      }
+    },
+    {
+      "name": "框宽太大",
+      "kind": "text",
+      "values": {
+        "content": "A",
+        "size": 12,
+        "extra": {
+          "boxWidth": 14401
+        }
+      },
+      "problem": {
+        "key": "extra.boxWidth",
+        "message": "框宽要在 0–5080 mm 之间"
+      }
+    },
+    {
+      "name": "框高太大",
+      "kind": "text",
+      "values": {
+        "content": "A",
+        "size": 12,
+        "extra": {
+          "boxWidth": 200,
+          "boxHeight": 14401
+        }
+      },
+      "problem": {
+        "key": "extra.boxHeight",
+        "message": "框高要在 0–5080 mm 之间"
+      }
+    },
+    {
+      "name": "超出框时只有三种",
+      "kind": "text",
+      "values": {
+        "content": "A",
+        "size": 12,
+        "extra": {
+          "boxWidth": 200,
+          "overflow": "clip"
+        }
+      },
+      "problem": {
+        "key": "extra.overflow",
+        "message": "超出框时只能是 不处理、缩小字号、只提醒"
+      }
+    },
+    {
+      "name": "最小字号太小",
+      "kind": "text",
+      "values": {
+        "content": "A",
+        "size": 12,
+        "extra": {
+          "boxWidth": 200,
+          "overflow": "shrink",
+          "minSize": 0.5
+        }
+      },
+      "problem": {
+        "key": "extra.minSize",
+        "message": "最小字号要在 1–72 pt 之间"
+      }
+    },
+    {
       "name": "文字章不认占位符，花括号照写",
       "kind": "textstamp",
       "values": {

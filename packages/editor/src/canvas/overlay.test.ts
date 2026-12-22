@@ -1,6 +1,6 @@
 import { metrics } from '@magpdf/ui';
 import { describe, expect, it } from 'vitest';
-import { drawOverlay } from './overlay';
+import { badgeRect, drawOverlay } from './overlay';
 import type { OverlayScene } from './overlay';
 
 /** 只记下画了什么的 2D 上下文。 */
@@ -41,6 +41,9 @@ function scene(overrides: Partial<OverlayScene>): OverlayScene {
     zoomRect: null,
     crop: null,
     preview: [],
+    fields: [],
+    badges: [],
+    boxPreview: null,
     rotation: null,
     scrollbars: { vertical: null, horizontal: null },
     statsText: null,
@@ -94,6 +97,52 @@ describe('叠加层：识别文字的查找高亮', () => {
     drawOverlay(ctx, scene({}));
     expect(count('fill')).toBe(0);
     expect(count('stroke')).toBe(0);
+  });
+});
+
+describe('叠加层：套打字段', () => {
+  const rect = { x: 100, y: 100, width: 200, height: 80 };
+
+  it('每个字段描一圈框', () => {
+    const { ctx, count } = recordingContext();
+    drawOverlay(
+      ctx,
+      scene({
+        fields: [
+          { rect, kind: 'box' },
+          { rect, kind: 'overflow' },
+          { rect, kind: 'order' },
+        ],
+      }),
+    );
+    expect(count('strokeRect')).toBe(3);
+  });
+
+  it('序号徽章写上序号', () => {
+    const { ctx, count } = recordingContext();
+    drawOverlay(
+      ctx,
+      scene({
+        badges: [
+          { x: 100, y: 100, number: 1, clicked: true },
+          { x: 100, y: 200, number: 2, clicked: false },
+        ],
+      }),
+    );
+    expect(count('roundRect')).toBe(2);
+    expect(count('fillText')).toBe(2);
+  });
+
+  it('徽章在字段左上角里面，序号位数多时宽一点', () => {
+    expect(badgeRect({ x: 10.4, y: 20 }, 7)).toEqual({ x: 10, y: 20, width: 18, height: 18 });
+    expect(badgeRect({ x: 0, y: 0 }, 100).width).toBeGreaterThan(18);
+  });
+
+  it('拖着的框画虚线框', () => {
+    const { ctx, count } = recordingContext();
+    drawOverlay(ctx, scene({ boxPreview: rect }));
+    expect(count('setLineDash')).toBeGreaterThanOrEqual(2);
+    expect(count('strokeRect')).toBe(1);
   });
 });
 

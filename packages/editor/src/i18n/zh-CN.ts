@@ -69,6 +69,7 @@ export const zhCN = {
     rulers: '标尺',
     guides: '参考线',
     grid: '网格',
+    showTabOrder: '显示填写顺序',
     frameStats: '帧时间统计（开发）',
     benchmark: '运行性能基准（开发）',
     workspace: '工作区',
@@ -123,7 +124,7 @@ export const zhCN = {
     /** 文字工具的字号框 */
     textSize: '字号',
     textSizeRange: '字号要在 {min}–{max} pt 之间',
-    textToolHint: '点文字修改，点空白处新建。Ctrl+Enter 完成，Esc 放弃。',
+    textToolHint: '点文字修改，点空白处新建，拖动画出文本框。Ctrl+Enter 完成，Esc 放弃。',
     search: '搜索',
   },
   panels: {
@@ -1007,6 +1008,26 @@ export const zhCN = {
     created:
       '底图只显示、不打印。在单据的格子里放文本、日期等组件，做好后用 文件 > 存储为模板… 存起来。',
   },
+  /** 套打字段（方案 10.6）：框、放不下、字段名、填写顺序 */
+  field: {
+    /** 属性面板里字段的一节 */
+    section: '字段',
+    name: '名称',
+    tabOrder: '填写顺序',
+    position: '第 {n} 个，共 {count} 个',
+    /** 属性面板上：放不下 */
+    shrunk: '已缩到最小字号 {size} pt，仍超出格子',
+    overflowed: '文字超出了框',
+    /** 状态栏：改完之后说一次 */
+    shrunkStatus: '“{name}”已缩到最小字号 {size} pt，仍超出格子。请精简内容或调大格子。',
+    overflowedStatus: '“{name}”的文字超出了框。请精简内容或调大格子。',
+    /** 填写顺序模式里状态栏的提示 */
+    orderNext: '点第 {n} 个要填的格子……',
+    orderDone: '这一页的 {count} 个格子都编好了，按 Esc 结束',
+    orderFrozen: '这一页只能添加内容，原有格子的填写顺序改不了',
+    /** 这一页没有能编号的格子时（点在这样的页上） */
+    orderNone: '这一页还没有可以填写的格子',
+  },
   /** “新建套打模板”对话框 */
   overlayDialog: {
     title: '新建套打模板',
@@ -1089,6 +1110,8 @@ export const zhCN = {
     delete: '删除 {n} 个对象',
     placeComponent: '置入组件',
     updateComponent: '改组件参数',
+    setFieldName: '改字段名称',
+    setTabOrder: '设置填写顺序',
     setText: '改字',
     setTextFont: '改字体字号',
     setFill: '改 {n} 个对象的填充色',

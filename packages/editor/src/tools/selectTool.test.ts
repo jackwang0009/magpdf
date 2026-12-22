@@ -497,3 +497,73 @@ describe('选择工具：套打底图点不中、框不到、全选不算（方�
     expect(all.effects).toEqual([{ type: 'setSelection', ids: ['a', 'b'] }]);
   });
 });
+
+describe('选择工具：有框的文本拖控制点改框（方案 10.6）', () => {
+  const bbox = { x: 100, y: 100, width: 120, height: 40 };
+  /** 有框的文本；`scale` 省略时（转过角度、拉变形的）和别的组件一样整体缩放 */
+  const boxed = (scale?: number): PageObject => ({
+    ...obj('t', bbox.x, bbox.y, bbox.width, bbox.height),
+    type: 'component',
+    component: {
+      kind: 'text',
+      values: { content: '收货人', size: 12, extra: { boxWidth: 120 } },
+      box: { size: 12, overflow: false, ...(scale === undefined ? {} : { scale }) },
+    },
+  });
+  const rect = { ...bbox, x: pageOrigin.x + bbox.x, y: pageOrigin.y + bbox.y };
+  const contextWith = (object: PageObject, selection: readonly string[] = ['t']): ToolContext => ({
+    ...context(selection),
+    objectById: (id) =>
+      id === 't' ? { page: 0, object, docRect: rect } : context().objectById(id),
+  });
+  /** 拖 `from` 上的控制点 (dx, dy) */
+  const drag = (ctx: ToolContext, from: Point, dx: number, dy: number) => {
+    const to = { x: from.x + dx, y: from.y + dy };
+    return run(
+      { kind: 'idle' },
+      [pointer('pointerdown', from), pointer('pointermove', to), pointer('pointerup', to)],
+      ctx,
+    ).effects;
+  };
+  const east = { x: rect.x + rect.width, y: rect.y + rect.height / 2 };
+  const south = { x: rect.x + rect.width / 2, y: rect.y + rect.height };
+
+  it('拖动中只画新的框，不画对象的虚线框；抬起时改框', () => {
+    const effects = drag(contextWith(boxed(1)), east, 30, 10);
+    const to = { ...rect, width: rect.width + 30 };
+    expect(effects).toEqual([
+      { type: 'overlay', overlay: { box: to } },
+      { type: 'overlay', overlay: null },
+      { type: 'resizeBox', id: 't', from: rect, to, vertical: false },
+    ]);
+  });
+
+  it('拖上下的控制点改的是框高（vertical）', () => {
+    expect(drag(contextWith(boxed(1)), south, 0, 20).at(-1)).toEqual({
+      type: 'resizeBox',
+      id: 't',
+      from: rect,
+      to: { ...rect, height: rect.height + 20 },
+      vertical: true,
+    });
+  });
+
+  it('框最小 2 mm；没改大小不提交', () => {
+    const last = drag(contextWith(boxed(1)), east, -500, 0).at(-1);
+    expect(last?.type === 'resizeBox' && last.to.width).toBeCloseTo(mmToPt(2), 6);
+    expect(drag(contextWith(boxed(1)), east, 0, 5).at(-1)).toEqual({
+      type: 'overlay',
+      overlay: null,
+    });
+  });
+
+  it('多选、转过的照旧整体缩放', () => {
+    // 'a' 在 't' 的左上方，选区的右下角就是 't' 的右下角
+    const corner = { x: rect.x + rect.width, y: rect.y + rect.height };
+    for (const ctx of [contextWith(boxed()), contextWith(boxed(1), ['t', 'a'])]) {
+      const effects = drag(ctx, corner, 10, 10);
+      expect(effects.map((e) => e.type)).toEqual(['overlay', 'overlay', 'resizeObjects']);
+      expect(effects[0]).toMatchObject({ overlay: { preview: expect.any(Map) } });
+    }
+  });
+});

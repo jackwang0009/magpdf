@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Icon } from '@magpdf/ui';
+import { hasBackdrop } from '../document/fieldOrder';
 import { t } from '../i18n';
 import { useEditorStore } from '../store/editorStore';
 import { explodableSelection } from '../store/formExplode';
@@ -70,6 +71,14 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
     (s) =>
       explodableSelection(activeDocumentId ? s.documents[activeDocumentId] : undefined, editor) !==
       null,
+  );
+  // 填写顺序：只有套打的文档（有底图）能看；正开着时打勾
+  const overlayDocument = useEditorStore((s) => {
+    const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
+    return doc?.snapshot.pages.some(hasBackdrop) ?? false;
+  });
+  const showTabOrder = useEditorStore((s) =>
+    Boolean(activeDocumentId && s.documents[activeDocumentId]?.tabOrder),
   );
 
   const menus: Menu[] = [
@@ -291,6 +300,13 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
         { id: 'rulers', label: t.menuItems.rulers, command: 'view.toggleRulers' },
         { id: 'guides', label: t.menuItems.guides, disabled: true },
         { id: 'grid', label: t.menuItems.grid, disabled: true },
+        {
+          id: 'tabOrder',
+          label: t.menuItems.showTabOrder,
+          command: 'view.tabOrder',
+          // 开着的时候底图被删了也得能关掉
+          disabled: !overlayDocument && !showTabOrder,
+        },
         { id: 'sep2', label: '', separator: true },
         { id: 'frameStats', label: t.menuItems.frameStats, command: 'window.toggleFrameStats' },
         { id: 'benchmark', label: t.menuItems.benchmark, command: 'window.benchmark' },
@@ -391,6 +407,7 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
     if (item.workspace) return item.workspace === workspace;
     if (item.command === 'view.toggleRulers') return showRulers;
     if (item.command === 'window.toggleFrameStats') return showFrameStats;
+    if (item.command === 'view.tabOrder') return showTabOrder;
     return false;
   };
 

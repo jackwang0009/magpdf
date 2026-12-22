@@ -270,6 +270,10 @@ names! {
         /// 不在《接口协议》第 6 节里：骑缝章（《组件参数定义》4.11）。
         COMP_PLACE_SEAM_SEAL = "comp.placeSeamSeal";
         COMP_UPDATE = "comp.update";
+        /// 给字段起名字（套打，方案 10.6），参数见 [`CompSetFieldParams`]，返回 [`EditResult`]。
+        COMP_SET_FIELD = "comp.setField";
+        /// 设置一页上字段的填写顺序（套打，方案 10.6），参数见 [`CompSetTabOrderParams`]，返回 [`EditResult`]。
+        COMP_SET_TAB_ORDER = "comp.setTabOrder";
         FIDELITY_CHECK = "fidelity.check";
         /// 按序号批量生成前的检查和预览（《接口协议》6.12）。只读。
         BATCH_CHECK = "batch.check";
@@ -1028,6 +1032,43 @@ pub struct ComponentInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub substituted: Option<FontSubstitution>,
+    /// 有框的文本（`extra.boxWidth` 大于 0）才有：框里的字现在是什么样。没有框时省略。
+    #[serde(default, rename = "box", skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub text_box: Option<TextBox>,
+    /// 设过字段名或者填写顺序的字段才有（套打，方案 10.6）。都没设时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub field: Option<FieldInfo>,
+}
+
+/// 有框的文本现在排成什么样（[`ComponentInfo::text_box`]）。这时 [`ObjectSummary::bbox`] 是框，不是字的墨迹。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct TextBox {
+    /// 实际用的字号（pt，组件自己的坐标里）：`extra.overflow` 是 `shrink` 时可能比参数里的 `size` 小。
+    pub size: f32,
+    /// 放不下：缩到最小字号仍超出框，或者 `extra.overflow` 是 `warn` 而超出了框。`none` 时恒为 false。
+    pub overflow: bool,
+    /// 组件被整体放大到几倍（没有缩放是 1）。转过角度、两个方向缩放不一样时省略，这时不能靠改框宽、框高来改大小。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub scale: Option<f32>,
+}
+
+/// 字段的名字和填写顺序（[`ComponentInfo::field`]）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct FieldInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub name: Option<String>,
+    /// 在这一页上的填写顺序，从 1 数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub tab: Option<u32>,
 }
 
 /// 组件里有字换了字体：选的字体里没有 `chars` 这些字，它们用 `font` 画的。
@@ -1220,7 +1261,8 @@ pub struct CompPlaceResult {
     pub checks: Vec<Check>,
 }
 
-/// `comp.update` 的参数：按新参数重新生成，左上角留在原处，编号不变。返回 [`EditResult`]。
+/// `comp.update` 的参数：按新参数重新生成，左上角留在原处（给了 `at` 时挪到那里），编号不变。返回 [`EditResult`]。
+/// 参数、位置都没变时什么也不做，不产生历史记录。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -1229,6 +1271,41 @@ pub struct CompUpdateParams {
     pub base_version: u32,
     pub comp_id: u64,
     pub params: ComponentParams,
+    /// 左上角的新位置 `[x, y]`（PDF 用户空间，同 [`CompPlaceParams::at`]）。省略时不动。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub at: Option<[f32; 2]>,
+}
+
+/// 字段名最多多少个字。
+pub const FIELD_NAME_MAX_CHARS: usize = 40;
+
+/// `comp.setField` 的参数。不是字段的组件（序号、文字章）报 `INVALID_ARGUMENT`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CompSetFieldParams {
+    pub doc_id: u32,
+    pub base_version: u32,
+    pub comp_id: u64,
+    /// 去掉首尾空白之后最多 [`FIELD_NAME_MAX_CHARS`] 个字，不许有控制字符；空的是去掉名字。
+    pub name: String,
+}
+
+/// `comp.setTabOrder` 一次最多几个字段。
+pub const TAB_ORDER_MAX: usize = 500;
+
+/// `comp.setTabOrder` 的参数：一页一页编号。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CompSetTabOrderParams {
+    pub doc_id: u32,
+    pub base_version: u32,
+    pub page_id: u32,
+    /// 依次编成 1、2、3……，1–[`TAB_ORDER_MAX`] 个，不许重复，都要是这一页上的字段。这一页上没有列出来的字段
+    /// 去掉编号。
+    pub comp_ids: Vec<u64>,
 }
 
 /// `obj.list` 一次最多返回的条数（《接口协议》5.3）。
@@ -2843,6 +2920,16 @@ mod tests {
         writeln!(
             out,
             "export const SEAM_SEAL_MAX_PAGES = {SEAM_SEAL_MAX_PAGES} as const;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "export const FIELD_NAME_MAX_CHARS = {FIELD_NAME_MAX_CHARS} as const;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "export const TAB_ORDER_MAX = {TAB_ORDER_MAX} as const;"
         )
         .unwrap();
         writeln!(

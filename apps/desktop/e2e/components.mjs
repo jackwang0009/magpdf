@@ -198,12 +198,22 @@ try {
     },
     5_000,
   );
-  // 文本组件多了字体、粗体、斜体、颜色（组件参数定义 4.1 的出入：默认自动字体、非粗非斜、黑）
+  // 文本组件多了字体、粗体、斜体、颜色（组件参数定义 4.1 的出入：默认自动字体、非粗非斜、黑）和框（默认没有）
   assert.deepEqual(text.component.values, {
     color: '#000000',
     content: 'Text',
     size: 12,
-    extra: { align: 'left', bold: false, font: '', italic: false, lineHeight: 1.2 },
+    extra: {
+      align: 'left',
+      bold: false,
+      boxHeight: 0,
+      boxWidth: 0,
+      font: '',
+      italic: false,
+      lineHeight: 1.2,
+      minSize: 6,
+      overflow: 'none',
+    },
   });
   assert.ok(Math.abs(text.bbox.x - 60) < 2, `文本放在松手的地方：${JSON.stringify(text.bbox)}`);
 

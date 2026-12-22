@@ -451,11 +451,20 @@ fn old_text_components_without_font_marks_still_read_and_rebuild() {
     assert_eq!(resolved.get("italic"), Some(&OwnedValue::Bool(false)));
     assert_eq!(spec.resolved_color(), Some("#000000"));
 
-    // 原样重建（没改任何参数）和重新放一个默认的文本组件，生成的东西一样
+    // 参数和现在一样时什么也不做
+    let version = session.version();
     session.update_component(old.id, &spec).unwrap();
+    assert_eq!(session.version(), version);
+    // 重新生成（单行时行距不改变字形）：和重新放一个默认的文本组件一样
+    let mut spaced = spec.clone();
+    spaced
+        .extra
+        .insert("lineHeight".to_owned(), OwnedValue::Number(1.5));
+    session.update_component(old.id, &spaced).unwrap();
     let rebuilt = summary(&mut session, old.id);
     assert_eq!(rebuilt.component.as_ref().unwrap().content, "Hello");
     assert!(rebuilt.substituted.is_none());
+    assert_eq!(rebuilt.kind, pdfium_sys::ObjectKind::Form);
 
     // 改成选了字体的，再改回来
     if has_family("Arial") {

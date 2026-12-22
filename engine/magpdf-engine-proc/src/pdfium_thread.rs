@@ -164,10 +164,21 @@ pub enum EditOp {
     OcrLayers {
         layers: Vec<(u32, OcrLayer)>,
     },
-    /// 改组件参数。没给的参数沿用现在的值。
+    /// 改组件参数。没给的参数沿用现在的值；`at` 给了的话同时把锚点挪过去。
     UpdateComponent {
         id: ObjectId,
         params: ComponentParams,
+        at: Option<(f32, f32)>,
+    },
+    /// 给字段起名字（套打，见 `Session::set_field`），空的是去掉名字。
+    SetField {
+        id: ObjectId,
+        name: String,
+    },
+    /// 设置一页上字段的填写顺序（见 `Session::set_tab_order`）。
+    SetTabOrder {
+        page_id: u32,
+        ids: Vec<ObjectId>,
     },
     Undo,
     Redo,
@@ -2241,7 +2252,7 @@ impl PdfiumState {
                     .collect();
                 session.set_ocr_layers(&layers)?
             }
-            EditOp::UpdateComponent { id, params } => {
+            EditOp::UpdateComponent { id, params, at } => {
                 let mut spec = session.component(id)?;
                 spec.content = params.content.unwrap_or(spec.content);
                 spec.size = params.size.unwrap_or(spec.size);
@@ -2251,7 +2262,14 @@ impl PdfiumState {
                 spec.date_format = params.date_format.or(spec.date_format);
                 spec.checkbox = patch_checkbox(spec.checkbox, params.checkbox);
                 spec.extra = patch_extra(spec.extra, params.extra);
-                session.update_component(id, &spec)?
+                session.update_component_at(id, &spec, at)?
+            }
+            EditOp::SetField { id, name } => session.set_field(id, &name)?,
+            EditOp::SetTabOrder { page_id, ids } => {
+                if !session.has_page(page_id as usize) {
+                    return Err(EngineError::NoPage { doc_id, page_id });
+                }
+                session.set_tab_order(page_id as usize, &ids)?
             }
             EditOp::Undo => session.undo()?,
             EditOp::Redo => session.redo()?,

@@ -12,7 +12,12 @@ import type {
   TextInfo,
 } from '../../document/documentEditor';
 import { paramVisible, readParam } from '../../document/componentParams';
-import { PLACEABLE_COMPONENTS } from '../../document/components';
+import type { ParamValue } from '../../document/componentParams';
+import {
+  COMPONENT_DEFAULTS,
+  PLACEABLE_COMPONENTS,
+  mockComponentObject,
+} from '../../document/components';
 import type { PageObject } from '../../document/types';
 import { FAKE_FONTS } from '../../engine/fakeEngine';
 import { mmToPt } from '../../geometry';
@@ -74,11 +79,13 @@ function withEditor(info: TextInfo | null, style: StyleInfo = { fill: null, stro
   const calls: [string, string][] = [];
   const fills: [readonly string[], string][] = [];
   const transforms: PageTransform[][] = [];
+  const names: [string, string][] = [];
   const editor: DocumentEditor = {
     transformObjects: (changes) => transforms.push([...changes]),
     deleteObjects: () => undefined,
     placeComponent: () => undefined,
     updateComponent: () => undefined,
+    setField: (id, name) => names.push([id, name]),
     readText: () => Promise.resolve(info),
     setText: (id, text) => calls.push([id, text]),
     readStyle: () => Promise.resolve(style),
@@ -94,7 +101,7 @@ function withEditor(info: TextInfo | null, style: StyleInfo = { fill: null, stro
     documentEditor: () => editor,
     onNotice: () => () => undefined,
   };
-  return { host, calls, fills, transforms };
+  return { host, calls, fills, transforms, names };
 }
 
 async function renderWith(host: EditorHost): Promise<HTMLDivElement> {
@@ -591,12 +598,22 @@ describe('属性面板：组件参数', () => {
     act(() =>
       lineHeight.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })),
     );
-    // 文本组件的参数定义里还有字体、粗体、斜体、颜色：提交时每一项都带上（没改的是默认值）
+    // 文本组件的参数定义里还有字体、粗体、斜体、颜色和框：提交时每一项都带上（没改的是默认值）
     expect(placed().component?.values).toEqual({
       content: 'SHIPPER:\nMAGPDF CO., LTD.',
       size: 12,
       color: '#000000',
-      extra: { font: '', bold: false, italic: false, align: 'center', lineHeight: 1.5 },
+      extra: {
+        font: '',
+        bold: false,
+        italic: false,
+        align: 'center',
+        lineHeight: 1.5,
+        boxWidth: 0,
+        boxHeight: 0,
+        overflow: 'none',
+        minSize: 6,
+      },
     });
     // 模拟文档按两行排：行距 1.5 × 12 pt
     expect(placed().appearance).toMatchObject({
@@ -606,6 +623,28 @@ describe('属性面板：组件参数', () => {
       lineHeight: 18,
     });
     expect(placed().bbox.height).toBeCloseTo(36, 6);
+  });
+
+  it('框宽大于 0 才有框高和超出框时，选了“缩小字号”才有最小字号；改了还没提交就跟着变', () => {
+    act(() => editorStore.getState().placeComponent('props-doc', 0, 'text', { x: 30, y: 40 }));
+    const view = render();
+    const param = (name: string) =>
+      view.querySelector<HTMLInputElement | HTMLSelectElement>(`#mg-comp-extra-${name}`);
+    expect(['box-height', 'overflow', 'min-size'].map(param)).toEqual([null, null, null]);
+    type(param('box-width') as HTMLInputElement, '50');
+    expect(param('box-height')).not.toBeNull();
+    expect(param('overflow')).not.toBeNull();
+    expect(param('min-size')).toBeNull();
+    const overflow = param('overflow') as HTMLSelectElement;
+    act(() => {
+      overflow.value = 'shrink';
+      overflow.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(param('min-size')).not.toBeNull();
+    expect(placed().component!.values.extra).toMatchObject({
+      boxWidth: expect.closeTo(mmToPt(50), 6),
+      overflow: 'shrink',
+    });
   });
 
   describe('文本的字体参数', () => {
@@ -1091,5 +1130,115 @@ describe('属性面板：内容组', () => {
     });
     view = await renderWith(host);
     expect(button(view)).toBeUndefined();
+  });
+});
+
+describe('属性面板：套打字段（方案 10.6）', () => {
+  const backdrop: PageObject = {
+    id: 'bg',
+    type: 'image',
+    name: '底图',
+    bbox: { x: 0, y: 0, width: 600, height: 800 },
+    locked: true,
+    pickable: false,
+    backdrop: true,
+  };
+  const text = (id: string, y: number, extra: Record<string, ParamValue> = {}) =>
+    mockComponentObject(
+      id,
+      'text',
+      { ...COMPONENT_DEFAULTS.text, content: '收货人', extra: { boxWidth: 150, ...extra } },
+      { x: 30, y },
+    );
+
+  /** 页上放这些对象，选中 `selected`。 */
+  function setup(objects: readonly PageObject[], selected: string) {
+    act(() => {
+      const state = editorStore.getState();
+      const snapshot = state.documents['props-doc']!.snapshot;
+      state.updateSnapshot('props-doc', {
+        ...snapshot,
+        pages: [{ ...snapshot.pages[0]!, objects: [...objects] }],
+      });
+      state.setSelection('props-doc', [selected]);
+    });
+  }
+  const section = (view: HTMLElement) =>
+    [...view.querySelectorAll('.mg-property-section')].find(
+      (node) => node.querySelector('h3')?.textContent === t.field.section,
+    );
+  const nameInput = (view: HTMLElement) => view.querySelector<HTMLInputElement>('#mg-field-name')!;
+  const press = (input: HTMLInputElement, key: string) =>
+    act(() => input.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true })));
+  const fieldName = () =>
+    editorStore
+      .getState()
+      .documents['props-doc']!.snapshot.pages[0]!.objects.find((o) => o.id === 'b')!.component!
+      .field?.name;
+
+  it('套打页上的字段有名称和填写顺序里的位置；名称回车或离开输入框生效，Esc 放弃', () => {
+    setup([backdrop, text('a', 100), text('b', 200)], 'b');
+    const view = render();
+    expect(section(view)!.textContent).toContain(format(t.field.position, { n: 2, count: 2 }));
+    type(nameInput(view), ' 收货人地址 ');
+    press(nameInput(view), 'Enter');
+    expect(fieldName()).toBe('收货人地址');
+    type(nameInput(view), '别的');
+    press(nameInput(view), 'Escape');
+    expect(nameInput(view).value).toBe('收货人地址');
+    type(nameInput(view), '');
+    act(() => nameInput(view).dispatchEvent(new FocusEvent('focusout', { bubbles: true })));
+    expect(fieldName()).toBeUndefined();
+  });
+
+  it('引擎的文档：名称交给修改入口，没变的不发', async () => {
+    const { host, names } = withEditor(null);
+    setup([backdrop, text('b', 200)], 'b');
+    const view = await renderWith(host);
+    press(nameInput(view), 'Enter');
+    expect(names).toEqual([]);
+    type(nameInput(view), '提单号');
+    press(nameInput(view), 'Enter');
+    expect(names).toEqual([['b', '提单号']]);
+  });
+
+  it('没有底图的页、序号（不是字段）没有这一节', () => {
+    setup([text('b', 200)], 'b');
+    let view = render();
+    expect(section(view)).toBeUndefined();
+    act(() => root?.unmount());
+    container?.remove();
+
+    setup(
+      [backdrop, mockComponentObject('s', 'serial', COMPONENT_DEFAULTS.serial, { x: 30, y: 40 })],
+      's',
+    );
+    view = render();
+    expect(section(view)).toBeUndefined();
+  });
+
+  it('框里放不下时面板顶上写原因', () => {
+    const long = '超长的地址'.repeat(20);
+    for (const [overflow, message] of [
+      ['warn', t.field.overflowed],
+      ['shrink', format(t.field.shrunk, { size: '6' })],
+    ] as const) {
+      const object = mockComponentObject(
+        'b',
+        'text',
+        {
+          ...COMPONENT_DEFAULTS.text,
+          content: long,
+          extra: { boxWidth: 80, boxHeight: 20, overflow },
+        },
+        { x: 30, y: 40 },
+      );
+      expect(object.component!.box!.overflow).toBe(true);
+      setup([object], 'b');
+      const view = render();
+      expect(view.querySelector('.mg-check-line.mg-bad')?.textContent).toBe(message);
+      act(() => root?.unmount());
+      container?.remove();
+    }
   });
 });

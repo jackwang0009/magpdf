@@ -195,6 +195,8 @@ describe('货代编号组件', () => {
     expect(
       freightLines('blno', { content: 'maeu 123456789', size: 10, extra: { label: 'HB/L NO.' } }),
     ).toEqual(['HB/L NO. MAEU123456789']);
+    // 套打的空格子没有内容，不写后面的点
+    expect(componentTitle('text', { content: '', size: 12 })).toBe('文本');
     expect(componentTitle('container', { content: 'csqu3054383', size: 10 })).toBe(
       '箱号 · CSQU3054383',
     );

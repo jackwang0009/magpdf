@@ -24,6 +24,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
   cleanUp,
+  clickMenu,
+  colorShares,
   connect,
   editSettled,
   engineDoc,
@@ -31,11 +33,13 @@ import {
   engineTry,
   isRunning,
   launchApp,
+  pageColors,
   pageToScreen,
   parkMouse,
   repo,
   sleep,
   tilesSettled,
+  vectorPdf,
   waitFor,
 } from './harness.mjs';
 
@@ -62,62 +66,7 @@ function basePdf() {
       `1 0 0 rg ${rect(FORM.x + 10, FORM.y + 10, 50, 10)} f ` +
       `0 0 1 rg ${rect(50, 150, 100, 80)} f`,
   ];
-  const box = `[0 0 ${(A4.width * MM).toFixed(3)} ${(A4.height * MM).toFixed(3)}]`;
-  const objects = [
-    '<< /Type /Catalog /Pages 2 0 R >>',
-    `<< /Type /Pages /Kids [${pages.map((_, i) => `${3 + 2 * i} 0 R`).join(' ')}] /Count 2 >>`,
-  ];
-  pages.forEach((content, i) => {
-    objects.push(
-      `<< /Type /Page /Parent 2 0 R /MediaBox ${box} /Contents ${4 + 2 * i} 0 R /Resources << >> >>`,
-      `<< /Length ${Buffer.byteLength(content)} >>\nstream\n${content}\nendstream`,
-    );
-  });
-  let out = '%PDF-1.7\n';
-  const offsets = objects.map((body, index) => {
-    const at = Buffer.byteLength(out);
-    out += `${index + 1} 0 obj\n${body}\nendobj\n`;
-    return at;
-  });
-  const xref = Buffer.byteLength(out);
-  out += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
-  for (const at of offsets) out += `${String(at).padStart(10, '0')} 00000 n \n`;
-  out += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
-  return out;
-}
-
-/** 一张 PNG 里红、绿、蓝、深色的像素各占多少。 */
-const colorShares = (page, png) =>
-  page.evaluate(async (png) => {
-    const bytes = Uint8Array.from(atob(png), (c) => c.charCodeAt(0));
-    const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
-    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
-    const context = canvas.getContext('2d');
-    context.drawImage(bitmap, 0, 0);
-    const { data } = context.getImageData(0, 0, bitmap.width, bitmap.height);
-    const found = { red: 0, green: 0, blue: 0, dark: 0 };
-    for (let i = 0; i < data.length; i += 4) {
-      const [r, g, b] = [data[i], data[i + 1], data[i + 2]];
-      // 只要偏向一种颜色就算：抗锯齿的淡红边也不能漏
-      if (r - Math.max(g, b) > 24) found.red += 1;
-      else if (g - Math.max(r, b) > 24) found.green += 1;
-      else if (b - Math.max(r, g) > 24) found.blue += 1;
-      else if (r + g + b < 3 * 100) found.dark += 1;
-    }
-    const total = data.length / 4;
-    return Object.fromEntries(Object.entries(found).map(([key, n]) => [key, n / total]));
-  }, png);
-
-/** 活动文档第 1 页在引擎里渲染的缩略图里各种颜色占多少。 */
-async function pageColors(page) {
-  const doc = await engineDoc(page);
-  const thumb = await engineRequest(page, 'render.thumbnail', {
-    docId: doc.docId,
-    pageId: doc.pageIds[0],
-    width: 800,
-    height: 800,
-  });
-  return colorShares(page, thumb.png);
+  return vectorPdf(A4, pages);
 }
 
 /** 活动文档：标题、各页尺寸（mm）、第 1 页的对象、选区。 */
@@ -177,19 +126,9 @@ function assertBackdrop(doc, size, what) {
   );
 }
 
-/** 点“文件”菜单里的一项。 */
-async function fileMenu(page, label) {
-  await page.locator('.mg-menubar .mg-menu', { hasText: '文件' }).click();
-  await page
-    .locator('.mg-menubar .mg-menu-item', {
-      has: page.locator('.mg-menu-label', { hasText: label }),
-    })
-    .click();
-}
-
 /** 文件 > 新建套打模板…，等对话框出来。 */
 async function openOverlayDialog(page) {
-  await fileMenu(page, '新建套打模板…');
+  await clickMenu(page, '文件', '新建套打模板…');
   const dialog = page.locator('dialog.mg-overlay-dialog');
   await dialog.waitFor({ timeout: 15_000 });
   return dialog;
@@ -324,7 +263,7 @@ async function main() {
     await tilesSettled(page, 1);
 
     // 6. 存储为模板，再从它新建：卡片上有“套打”，新文档里底图还在、还是锁定的
-    await fileMenu(page, '存储为模板…');
+    await clickMenu(page, '文件', '存储为模板…');
     const store = page.locator('dialog', { has: page.locator('.mg-template-fields') });
     await store.waitFor({ timeout: 10_000 });
     await store.locator('.mg-template-fields input').first().fill('提单套打');
@@ -387,7 +326,7 @@ async function main() {
 
     // 9. 不认识的文件：弹提示框，不开对话框、不新建
     writeFileSync(base, '这不是图片也不是 PDF');
-    await fileMenu(page, '新建套打模板…');
+    await clickMenu(page, '文件', '新建套打模板…');
     const notice = page.locator('.mg-notice .mg-notice-message');
     await notice.waitFor({ timeout: 15_000 });
     summary.refusedFile = await notice.textContent();
@@ -415,7 +354,7 @@ async function main() {
 
 /** 打印活动文档到 `printed`；没有这台打印机时跳过，`hasPrinter` 变成假。 */
 async function printToFile(page) {
-  await fileMenu(page, '打印…');
+  await clickMenu(page, '文件', '打印…');
   const dialog = page.locator('.mg-print-dialog');
   await dialog.waitFor({ timeout: 10_000 });
   const printers = dialog.locator('select').first();

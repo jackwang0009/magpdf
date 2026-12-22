@@ -1,3 +1,4 @@
+import { TAB_ORDER_MAX } from '@magpdf/protocol';
 import { metrics, palette } from '@magpdf/ui';
 import {
   COMPONENT_DRAG_TYPE,
@@ -12,6 +13,7 @@ import type {
   TextInfo,
   TextLineInfo,
 } from '../document/documentEditor';
+import { fieldsInOrder, hasBackdrop, isField, renumbered } from '../document/fieldOrder';
 import { linearHitTester } from '../document/hitTest';
 import { findOcrMatches, sameLineRef } from '../document/ocr';
 import type { OcrLineRef } from '../document/ocr';
@@ -23,11 +25,20 @@ import {
   translationMatrix,
 } from '../document/pageSpace';
 import type { Matrix } from '../document/pageSpace';
+import { boxSettings, roundBoxLength } from '../document/textBox';
 import { newTextValues, sameTextStyle, textStyleOf } from '../document/textStyle';
 import type { TextStyle } from '../document/textStyle';
-import type { DocumentSnapshot, PageSnapshot } from '../document/types';
+import type { DocumentSnapshot, PageObject, PageSnapshot } from '../document/types';
 import type { ZOrderOp } from '../document/zOrder';
-import { MM_PER_INCH, PT_PER_INCH, intersectRect, translateRect, unionRects } from '../geometry';
+import {
+  MM_PER_INCH,
+  PT_PER_INCH,
+  inflateRect,
+  intersectRect,
+  rectContainsPoint,
+  translateRect,
+  unionRects,
+} from '../geometry';
 import type { Point, Rect, Size } from '../geometry';
 import { format, t } from '../i18n';
 import { requestDelete } from '../store/deleteRequest';
@@ -67,8 +78,8 @@ import { DragLayers, layerTileSpecs } from './dragLayers';
 import { FrameStats, formatMs } from './frameStats';
 import { GlTileRenderer, parseCssColor } from './glRenderer';
 import { MockTileProvider } from './mockTileProvider';
-import { drawOverlay } from './overlay';
-import type { OverlayScene } from './overlay';
+import { badgeRect, drawOverlay } from './overlay';
+import type { FieldBadge, FieldMark, OverlayScene } from './overlay';
 import { computeRenderPlan } from './renderPlan';
 import type { RenderPlan, TileRequestSpec } from './renderPlan';
 import { TextBoxField, TEXT_BOX_BORDER, TEXT_BOX_INSET, engineAscentEm } from './textBoxEdit';
@@ -110,9 +121,10 @@ interface LineTextEdit {
 }
 
 /**
- * 多行：新建文字（文字工具点在空白处），或改“文本”组件的文字，盖一个文本框（`<textarea>`）。
- * 框里第一行的位置由 `anchor` 定：新建文字时是点下去的地方（第一行的竖直中线、左边缘），改组件时是原来
- * 那行字的基线（框盖在原来的字上）。`anchor` 是页内坐标（pt），跟着页面走，缩放、滚动时框跟着动。
+ * 多行：新建文字（文字工具点在空白处、拖出框），或改“文本”组件的文字，盖一个文本框（`<textarea>`）。
+ * 框里第一行的位置由 `anchor` 定：点着新建时是点下去的地方（第一行的竖直中线、左边缘），改组件时是原来
+ * 那行字的基线（框盖在原来的字上），有框的文本是框的左上角。`anchor` 是页内坐标（pt），跟着页面走，缩放、
+ * 滚动时框跟着动。
  */
 interface BoxTextEdit {
   readonly kind: 'new' | 'component';
@@ -121,7 +133,9 @@ interface BoxTextEdit {
   readonly target: ObjectRef | null;
   readonly page: number;
   readonly anchor: Point;
-  readonly anchorAt: 'middle' | 'baseline';
+  readonly anchorAt: 'middle' | 'baseline' | 'box';
+  /** 有框的文本的框（pt，页面上的大小），编辑框和它一样宽、自动换行；`height` 0 是不限高 */
+  readonly box: Size | null;
   /**
    * 框里的字用什么样式（字体、粗体斜体、字号、颜色、对齐、行距）。新建文字时跟着选项栏、字符面板、段落面板
    * 里新建文字的样式变；改组件时是组件现在的参数。
@@ -231,6 +245,12 @@ export class CanvasController {
   /** 最近结束的一次拖动预览 */
   private lastDrag: DragPreviewInfo | null = null;
   private textEdit: InlineTextEdit | null = null;
+  /** 这一下只用来交掉编辑框里写的字：抬起时不新建、不改字（拖出框照样建） */
+  private commitOnly = false;
+  /** 交掉了编辑框里的字的那个按下事件；画布收到同一个事件时才算“只交字” */
+  private committingDown: Event | null = null;
+  /** “显示填写顺序”开着时最后写在状态栏上的提示；关掉时一起撤 */
+  private orderHint: string | null = null;
   /** 识别文字的查找结果：识别结果和查找词都没变就不重新找（每一帧都要画高亮） */
   private ocrMatchCache: {
     readonly pages: DocumentState['ocr'];
@@ -499,7 +519,15 @@ export class CanvasController {
       case 'object.explodeForm':
         this.explodeSelection();
         return true;
+      case 'view.tabOrder':
+        this.toggleTabOrder();
+        return true;
       default: {
+        // Esc 先结束填写顺序
+        if (command === 'edit.deselect' && this.document?.tabOrder) {
+          this.endTabOrder();
+          return true;
+        }
         if (command.startsWith('edit.')) {
           this.applyEffects(this.tools.command(command, this.toolContext()));
           this.invalidate();
@@ -703,6 +731,10 @@ export class CanvasController {
       this.positionTextEdit();
       this.invalidate();
     }
+    // 撤销（历史退回去了）之后编号变了：填写顺序从第 1 个重新点。放在最后：它会再通知一次
+    if (doc.tabOrder?.clicked.length && (doc.historyAt ?? 0) < (prevDoc?.historyAt ?? 0)) {
+      this.store.getState().setTabOrderClicks(this.documentId, []);
+    }
   }
 
   /**
@@ -877,6 +909,7 @@ export class CanvasController {
     const vp = this.viewport;
     const summary = state.showFrameStats ? state.frameStats : null;
     const ocr = this.ocrHighlightQuads(view);
+    const marks = this.fieldMarks(view);
     const scene: OverlayScene = {
       viewport: this.containerSize,
       devicePixelRatio: this.dpr,
@@ -908,6 +941,9 @@ export class CanvasController {
           }
         : null,
       preview,
+      fields: marks.fields,
+      badges: marks.badges,
+      boxPreview: this.overlay?.box ? docRectToScreen(view, this.overlay.box) : null,
       rotation: this.overlay?.rotation ?? null,
       scrollbars: this.scrollbars(view, vp),
       statsText: summary
@@ -920,6 +956,179 @@ export class CanvasController {
         : null,
     };
     drawOverlay(ctx, scene);
+  }
+
+  /**
+   * 看得见的各页上要描出来的字段：套打页（有底图）上有框的文本描虚线框，放不下的在哪一页都标红；
+   * “显示填写顺序”开着时每个字段描一圈、左上角标上序号。正在拖、正在改字的对象不描。屏幕坐标。
+   */
+  private fieldMarks(view: ViewState): {
+    fields: readonly FieldMark[];
+    badges: readonly FieldBadge[];
+  } {
+    const fields: FieldMark[] = [];
+    const badges: FieldBadge[] = [];
+    const doc = this.document;
+    if (!doc || this.layout.pageCount === 0) return { fields, badges };
+    const hidden = new Set(doc.hidden ?? []);
+    const moving = new Set([
+      ...(this.overlay?.preview?.keys() ?? []),
+      ...(this.overlay?.box && doc.selection.length === 1 ? doc.selection : []),
+      ...(this.dragHeld?.expected.keys() ?? []),
+    ]);
+    const editing = this.textEdit?.kind === 'component' ? this.textEdit.target?.object.id : null;
+    const height = this.viewport.height / cssPxPerPt(view.zoom);
+    const [first, last] = this.layout.visiblePages(view.y, view.y + height);
+    for (let index = first; index < last; index++) {
+      const page = doc.snapshot.pages[index];
+      if (!page) continue;
+      const pageRect = this.layout.pageRect(index);
+      const toScreen = (bbox: Rect) =>
+        docRectToScreen(view, translateRect(bbox, pageRect.x, pageRect.y));
+      const backdrop = hasBackdrop(page);
+      for (const object of page.objects) {
+        const box = object.component?.box;
+        if (!box || (!backdrop && !box.overflow)) continue;
+        if (hidden.has(object.id) || moving.has(object.id) || object.id === editing) continue;
+        fields.push({ rect: toScreen(object.bbox), kind: box.overflow ? 'overflow' : 'box' });
+      }
+      const ordering = doc.tabOrder;
+      if (!ordering) continue;
+      this.orderedFields(page.objects, ordering.clicked).forEach((object, position) => {
+        if (hidden.has(object.id)) return;
+        const rect = toScreen(object.bbox);
+        fields.push({ rect, kind: 'order' });
+        badges.push({
+          x: rect.x,
+          y: rect.y,
+          number: position + 1,
+          clicked: ordering.clicked.includes(object.id),
+        });
+      });
+    }
+    return { fields, badges };
+  }
+
+  /** 一页上的字段按“显示填写顺序”里现在的顺序排：点过的在前。 */
+  private orderedFields(objects: readonly PageObject[], clicked: readonly string[]): PageObject[] {
+    const fields = fieldsInOrder(objects);
+    const byId = new Map(fields.map((object) => [object.id, object]));
+    return renumbered([...byId.keys()], clicked).map((id) => byId.get(id)!);
+  }
+
+  // ---------- 显示填写顺序 ----------
+
+  /** 现在左键点画布是不是在编填写顺序（抓手、缩放时照常拖动、缩放）。 */
+  private get ordering(): boolean {
+    const tool = this.tools.effective;
+    return this.document?.tabOrder !== undefined && tool !== 'hand' && tool !== 'zoom';
+  }
+
+  /** 打开、关掉“视图 > 显示填写顺序”。只有套打的文档（有底图）能打开。 */
+  private toggleTabOrder(): void {
+    const doc = this.document;
+    if (!doc) return;
+    if (doc.tabOrder) {
+      this.endTabOrder();
+      return;
+    }
+    if (!doc.snapshot.pages.some(hasBackdrop)) return;
+    this.commitTextEdit();
+    const state = this.store.getState();
+    state.setTabOrderMode(this.documentId, true);
+    this.tools.forgetSelectionOverride();
+    this.sayOrder(format(t.field.orderNext, { n: 1 }));
+    this.updateCursor();
+    this.invalidate();
+  }
+
+  private endTabOrder(): void {
+    const state = this.store.getState();
+    state.setTabOrderMode(this.documentId, false);
+    if (this.orderHint !== null && this.store.getState().statusMessage?.text === this.orderHint) {
+      state.setStatusMessage(null);
+    }
+    this.orderHint = null;
+    this.updateCursor();
+    this.invalidate();
+  }
+
+  private sayOrder(text: string, tone?: 'warning'): void {
+    this.orderHint = text;
+    this.store.getState().setStatusMessage(text, tone);
+  }
+
+  /** 屏幕上这一点在哪个字段上：序号徽章优先，其次是字段本身（上面的在先）。 */
+  private fieldAt(screen: Point): { page: number; object: PageObject } | null {
+    const doc = this.document;
+    if (!doc) return null;
+    const hit = this.layout.pageAtPoint(screenToDoc(this.view, screen));
+    if (!hit) return null;
+    const page = doc.snapshot.pages[hit.index];
+    if (!page) return null;
+    const hidden = new Set(doc.hidden ?? []);
+    const pageRect = this.layout.pageRect(hit.index);
+    const ordered = this.orderedFields(page.objects, doc.tabOrder?.clicked ?? []);
+    const badge = ordered.find((object, position) => {
+      if (hidden.has(object.id)) return false;
+      const corner = docToScreen(this.view, {
+        x: pageRect.x + object.bbox.x,
+        y: pageRect.y + object.bbox.y,
+      });
+      return rectContainsPoint(badgeRect(corner, position + 1), screen);
+    });
+    if (badge) return { page: hit.index, object: badge };
+    const tolerance = 3 / cssPxPerPt(this.view.zoom);
+    for (let i = page.objects.length - 1; i >= 0; i--) {
+      const object = page.objects[i]!;
+      if (hidden.has(object.id) || !isField(object)) continue;
+      if (rectContainsPoint(inflateRect(object.bbox, tolerance), hit.local)) {
+        return { page: hit.index, object };
+      }
+    }
+    return null;
+  }
+
+  /** “显示填写顺序”开着时点了一下：点到字段就把它排到下一个，并把这一页完整的顺序交给引擎。 */
+  private orderClick(screen: Point): void {
+    const doc = this.document;
+    const found = this.fieldAt(screen);
+    const mode = doc?.tabOrder;
+    if (!doc || !mode) return;
+    const index = found?.page ?? this.layout.pageAtPoint(screenToDoc(this.view, screen))?.index;
+    const page = index === undefined ? undefined : doc.snapshot.pages[index];
+    if (!page) return;
+    const fields = fieldsInOrder(page.objects).map((object) => object.id);
+    if (fields.length === 0) {
+      this.sayOrder(t.field.orderNone);
+      return;
+    }
+    // 只能叠加内容的页上原有的组件改不了：不给它们编号；它们要是带着编号，这一页的顺序就整个动不了
+    const originals = page.overlayOnly ? page.objects.filter((o) => isField(o) && !o.added) : [];
+    const frozen = new Set(originals.map((o) => o.id));
+    const numbered = originals.some((o) => o.component!.field?.tab !== undefined);
+    let { clicked } = mode;
+    if (found && !clicked.includes(found.object.id)) {
+      if (numbered || frozen.has(found.object.id)) {
+        this.sayOrder(t.field.orderFrozen, 'warning');
+        return;
+      }
+      clicked = [...clicked, found.object.id];
+      this.store.getState().setTabOrderClicks(this.documentId, clicked);
+      const order = renumbered(fields, clicked)
+        .filter((id) => !frozen.has(id))
+        .slice(0, TAB_ORDER_MAX);
+      if (this.editor) this.editor.setTabOrder?.(found.page, order);
+      else this.store.getState().setFieldOrder(this.documentId, found.page, order);
+    }
+    // 隐藏的、动不了的格子点不到，不算在“还差几个”里
+    const hidden = new Set(doc.hidden ?? []);
+    const open = fields.filter((id) => !hidden.has(id) && !frozen.has(id));
+    const done = open.filter((id) => clicked.includes(id)).length;
+    if (open.length === 0) this.sayOrder(t.field.orderFrozen, 'warning');
+    else if (done >= open.length) this.sayOrder(format(t.field.orderDone, { count: open.length }));
+    else this.sayOrder(format(t.field.orderNext, { n: done + 1 }));
+    this.invalidate();
   }
 
   /** 识别面板里查找命中的行，换成屏幕坐标的四点框。 */
@@ -964,7 +1173,9 @@ export class CanvasController {
   }
 
   private hoverRect(view: ViewState, selection: readonly string[]): Rect | null {
-    if (!this.hoverScreen || this.overlay || this.tools.effective !== 'select') return null;
+    if (!this.hoverScreen || this.overlay || this.tools.effective !== 'select' || this.ordering) {
+      return null;
+    }
     const id = this.hitAt(this.hoverScreen);
     if (!id || selection.includes(id)) return null;
     const ref = this.objectById(id);
@@ -1083,6 +1294,8 @@ export class CanvasController {
   }
 
   private readonly onPointerDown = (event: PointerEvent): void => {
+    this.commitOnly = event === this.committingDown;
+    this.committingDown = null;
     if (!this.document) return;
     this.store.getState().activateDocument(this.documentId);
     // 下面的 preventDefault 会让焦点留在原处：属性面板的输入框还拿着焦点的话，方向键、Delete 都到不了画布。
@@ -1095,6 +1308,12 @@ export class CanvasController {
     if (placing && event.button === 0) {
       // 在组件面板里点过组件：这一下是放组件，不交给工具
       if (this.placeComponent(placing, screen)) this.store.getState().setPlacing(null);
+      event.preventDefault();
+      return;
+    }
+    if (event.button === 0 && this.ordering) {
+      // “显示填写顺序”开着时左键只编号，不选中、不移动
+      this.orderClick(screen);
       event.preventDefault();
       return;
     }
@@ -1125,6 +1344,7 @@ export class CanvasController {
     }
     const type = event.type === 'pointercancel' ? 'pointercancel' : 'pointerup';
     this.applyEffects(this.tools.dispatch(this.toolEvent(type, event), this.toolContext()));
+    this.commitOnly = false;
     this.stats.breakSequence();
     this.updateCursor();
     this.invalidate();
@@ -1165,6 +1385,7 @@ export class CanvasController {
     }
     if (
       this.tools.effective !== 'select' ||
+      this.ordering ||
       event.button !== 0 ||
       event.shiftKey ||
       event.altKey ||
@@ -1234,9 +1455,13 @@ export class CanvasController {
       }
       this.focusTextEdit();
     } else if (onCanvas && this.tools.effective === 'text') {
-      // 文字工具：点到外面只是把写的字交掉，这一下不再新建下一段
-      event.stopPropagation();
-      event.preventDefault();
+      // 文字工具：点到外面只是把写的字交掉，这一下不再新建下一段；拖出框的话照样建下一个框（一格接一格地画）
+      if (event.button === 0 && !this.store.getState().placing) {
+        this.committingDown = event;
+      } else {
+        event.stopPropagation();
+        event.preventDefault();
+      }
     }
   };
 
@@ -1406,10 +1631,11 @@ export class CanvasController {
   // ---------- 多行编辑框：文字工具新建文字、改“文本”组件 ----------
 
   /**
-   * 文字工具点在空白处：在这一页的 `at`（页面坐标，pt）开一个空的多行编辑框，第一行的竖直中线和左边缘就在这个点上。
-   * 样式是新建文字现在用的样式（选项栏、字符面板、段落面板里定的）；写完提交时才在引擎里建一个“文本”组件。
+   * 文字工具点在空白处：在这一页的 `at`（页面坐标，pt）开一个空的多行编辑框，第一行的竖直中线和左边缘就在这个点上；
+   * 拖出框（给了 `box`）时 `at` 是框的左上角，编辑框和框一样宽、自动换行。样式是新建文字现在用的样式（选项栏、
+   * 字符面板、段落面板里定的）；写完提交时才在引擎里建一个“文本”组件。
    */
-  private openNewText(page: number, at: Point): void {
+  private openNewText(page: number, at: Point, box?: Size): void {
     const doc = this.document;
     if (!doc || page >= this.layout.pageCount) return;
     this.closeTextEdit();
@@ -1419,11 +1645,12 @@ export class CanvasController {
       target: null,
       page,
       anchor: at,
-      anchorAt: 'middle',
+      anchorAt: box ? 'box' : 'middle',
+      box: box ?? null,
       style: newTextStyle(this.store.getState()),
       original: '',
       values: null,
-      field: new TextBoxField(this.container, t.canvas.newText, ''),
+      field: new TextBoxField(this.container, t.canvas.newText, '', box !== undefined),
     });
   }
 
@@ -1446,7 +1673,7 @@ export class CanvasController {
     ) {
       return;
     }
-    const field = new TextBoxField(this.container, t.canvas.newText, content);
+    const field = new TextBoxField(this.container, t.canvas.newText, content, failed.box !== null);
     this.startBoxEdit({
       ...failed,
       version: doc.snapshot.version,
@@ -1460,7 +1687,8 @@ export class CanvasController {
 
   /**
    * 就地修改“文本”组件：多行编辑框盖在原来的字上，内容、字号、行距、对齐都按组件现在的参数
-   * （引擎已经把缩放折进了字号）。只能叠加内容的页上，原有的组件不能改，新加的可以。
+   * （引擎已经把缩放折进了字号）。有框的文本：编辑框和框一样宽、自动换行，字号用框里实际用的（缩小过的、
+   * 放大过的）。只能叠加内容的页上，原有的组件不能改，新加的可以。
    */
   private openComponentEdit(target: ObjectRef): void {
     const doc = this.document;
@@ -1474,7 +1702,14 @@ export class CanvasController {
     }
     state.setSelection(this.documentId, [target.object.id]);
     const { values } = component;
-    const style = textStyleOf(values);
+    const settings = boxSettings(values);
+    const written = textStyleOf(values);
+    const style = settings
+      ? {
+          ...written,
+          size: (component.box?.size ?? written.size) * (component.box?.scale ?? 1),
+        }
+      : written;
     const original = values.content.replace(/\r\n?/g, '\n');
     const bbox = target.object.bbox;
     this.startBoxEdit({
@@ -1482,13 +1717,21 @@ export class CanvasController {
       version: doc.snapshot.version,
       target,
       page: target.page,
-      // 框盖在原来的字上：第一行的基线在组件框顶往下“框顶到基线”那么远
-      anchor: { x: bbox.x, y: bbox.y + engineAscentEm(original) * style.size },
-      anchorAt: 'baseline',
+      // 有框的：框的左上角；没框的：框盖在原来的字上，第一行的基线在组件框顶往下“框顶到基线”那么远
+      anchor: settings
+        ? { x: bbox.x, y: bbox.y }
+        : { x: bbox.x, y: bbox.y + engineAscentEm(original) * style.size },
+      anchorAt: settings ? 'box' : 'baseline',
+      box: settings ? { width: bbox.width, height: settings.height > 0 ? bbox.height : 0 } : null,
       style,
       original,
       values,
-      field: new TextBoxField(this.container, t.canvas.editComponentText, original),
+      field: new TextBoxField(
+        this.container,
+        t.canvas.editComponentText,
+        original,
+        settings !== null,
+      ),
     });
   }
 
@@ -1533,14 +1776,20 @@ export class CanvasController {
   }
 
   /**
-   * 编辑框里文字区的顶在屏幕上哪里（y）。新建文字：第一行的竖直中线在锚点上；改组件：第一行的基线在锚点上。
+   * 编辑框里文字区的顶在屏幕上哪里（y）。新建文字：第一行的竖直中线在锚点上；改组件：第一行的基线在锚点上；
+   * 有框的文本：锚点是框顶，第一行基线在框顶往下“框顶到基线”那么远（按现在写的内容算，和引擎一样）。
    * 对齐到设备像素：浏览器画出来的基线落在整数像素上，按对齐了的位置算，建出来的文字才不会差半个像素。
    */
   private boxContentTop(edit: BoxTextEdit): number {
     const y = this.boxAnchorScreen(edit).y;
     const { size, lineHeight } = edit.style;
-    const linePx = size * cssPxPerPt(this.view.zoom) * lineHeight;
-    const raw = edit.anchorAt === 'middle' ? y - linePx / 2 : y - edit.field.baselineOffset;
+    const fontPx = size * cssPxPerPt(this.view.zoom);
+    let raw: number;
+    if (edit.anchorAt === 'middle') raw = y - (fontPx * lineHeight) / 2;
+    else {
+      const ascent = edit.anchorAt === 'box' ? engineAscentEm(edit.field.value) * fontPx : 0;
+      raw = y + ascent - edit.field.baselineOffset;
+    }
     return Math.round(raw * this.dpr) / this.dpr;
   }
 
@@ -1561,7 +1810,17 @@ export class CanvasController {
     });
     const left = this.boxAnchorScreen(edit).x + this.rulerOffset - TEXT_BOX_INSET;
     const top = this.boxContentTop(edit);
-    edit.field.fit(Math.max(64, this.containerSize.width - left), this.boxCover(edit, top, scale));
+    if (edit.box) {
+      // 有框的：和框一样宽，至少盖住框（改组件时盖住原来的字）
+      const cover = this.boxCover(edit, top, scale);
+      const bottom = this.boxAnchorScreen(edit).y + edit.box.height * scale;
+      edit.field.fitWrapped(edit.box.width * scale, Math.max(cover?.height ?? 0, bottom - top));
+    } else {
+      edit.field.fit(
+        Math.max(64, this.containerSize.width - left),
+        this.boxCover(edit, top, scale),
+      );
+    }
     edit.field.moveTo(left, top + this.rulerOffset - TEXT_BOX_BORDER);
   }
 
@@ -1586,6 +1845,8 @@ export class CanvasController {
    * （文字区顶往下 `baselineOffset`），框顶在基线之上 `engineAscentEm` 个字号；左边缘就是锚点的 x。
    */
   private boxPlacement(edit: BoxTextEdit, content: string): Point {
+    // 拖出框建的：左上角就是框的左上角
+    if (edit.box) return edit.anchor;
     const baselineScreen = this.boxContentTop(edit) + edit.field.baselineOffset;
     const baseline = screenToDoc(this.view, { x: 0, y: baselineScreen }).y;
     const origin = this.layout.pageRect(edit.page);
@@ -1604,13 +1865,27 @@ export class CanvasController {
     const state = this.store.getState();
     const value = edit.field.value;
     if (edit.kind === 'new') {
-      // 没写什么（空的、只有空白）就什么也不建，也不报错
-      const content = value.trimEnd();
-      if (content.trim() === '') {
+      // 没写什么（空的、只有空白）就什么也不建，也不报错；套打页上拖出的框照样建（空的格子）
+      const content = value.trim() === '' ? '' : value.trimEnd();
+      const page = this.document?.snapshot.pages[edit.page];
+      const backdrop = page !== undefined && hasBackdrop(page);
+      if (content === '' && !(edit.box && backdrop)) {
         this.closeTextEdit();
         return true;
       }
-      const values = newTextValues(content, edit.style);
+      const written = newTextValues(content, edit.style);
+      const values: ComponentValues = edit.box
+        ? {
+            ...written,
+            extra: {
+              ...written.extra,
+              boxWidth: roundBoxLength(edit.box.width),
+              boxHeight: roundBoxLength(edit.box.height),
+              // 套打的格子放不下时缩小字号
+              ...(backdrop ? { overflow: 'shrink' } : {}),
+            },
+          }
+        : written;
       const problem = checkComponent('text', { ...componentDefaults('text'), ...values });
       if (problem) return this.rejectBox(edit, problem.message, leaving);
       const at = this.boxPlacement(edit, content);
@@ -2106,12 +2381,16 @@ export class CanvasController {
           else state.setStatusMessage(t.status.cropUnavailable);
           break;
         case 'editText': {
+          if (this.commitOnly) break;
           const target = this.objectById(effect.id);
           if (target) this.beginTextEdit(target, this.hoverScreen ?? undefined);
           break;
         }
         case 'newText':
-          this.openNewText(effect.page, effect.at);
+          if (!this.commitOnly || effect.box) this.openNewText(effect.page, effect.at, effect.box);
+          break;
+        case 'resizeBox':
+          this.resizeBox(effect);
           break;
         case 'setView':
           this.setView(effect.view);
@@ -2134,7 +2413,35 @@ export class CanvasController {
       this.setCursor('copy');
       return;
     }
+    if (this.ordering) {
+      this.setCursor(this.hoverScreen && this.fieldAt(this.hoverScreen) ? 'pointer' : 'default');
+      return;
+    }
     this.setCursor(this.tools.cursor(this.toolContext(), this.hoverScreen));
+  }
+
+  /**
+   * 拖控制点改有框的文本：改框的宽、高（字号不变）。框的大小是组件自己坐标里的，页面上的大小除掉整体放大
+   * 倍数；拖左边、上边时左上角一起挪，算一步。
+   */
+  private resizeBox(effect: Extract<ToolEffect, { type: 'resizeBox' }>): void {
+    const ref = this.objectById(effect.id);
+    const component = ref?.object.component;
+    const scale = component?.box?.scale;
+    if (!ref || !component || scale === undefined || !boxSettings(component.values)) return;
+    const { from, to } = effect;
+    const points = (value: number) => roundBoxLength(value / scale);
+    // 只改真的变了的那一项。框高只在拖上下的边时改：原来不限高的这时变成限高
+    const extra: Record<string, number> = {};
+    if (Math.abs(to.width - from.width) > 1e-6) extra.boxWidth = points(to.width);
+    if (effect.vertical && Math.abs(to.height - from.height) > 1e-6) {
+      extra.boxHeight = points(to.height);
+    }
+    const origin = this.layout.pageRect(ref.page);
+    const at =
+      to.x === from.x && to.y === from.y ? undefined : { x: to.x - origin.x, y: to.y - origin.y };
+    if (this.editor) this.editor.updateComponent(effect.id, { extra }, undefined, at);
+    else this.store.getState().updateComponent(this.documentId, effect.id, { extra }, at);
   }
 
   private setCursor(cursor: string): void {

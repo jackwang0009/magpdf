@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { componentDefaults } from '../document/components';
 import { createMockDocument } from '../document/mockDocument';
+import { overflowStatus } from '../document/textBox';
 import { TEXT_FONT_MAX_CHARS, TEXT_STYLE_DEFAULT } from '../document/textStyle';
 import { t } from '../i18n';
 import { createEditorStore, newTextStyle } from './editorStore';
@@ -404,5 +405,41 @@ describe('编辑器状态：文字工具', () => {
     store.getState().placeComponent('doc', 0, 'text', { x: 30, y: 100 });
     const plain = store.getState().documents.doc!.snapshot.pages[0]!.objects.at(-1)!;
     expect(plain.component?.values).toMatchObject(componentDefaults('text'));
+  });
+});
+
+describe('编辑器状态：模拟文档里的套打字段', () => {
+  it('放不下时状态栏说一次；字段名跟着组件走，编号照给的顺序', () => {
+    const { store } = setup();
+    const page = () => store.getState().documents.doc!.snapshot.pages[0]!;
+    const object = () => page().objects.at(-1)!;
+    const status = () => store.getState().statusMessage?.text;
+    store.getState().placeComponent(
+      'doc',
+      0,
+      'text',
+      { x: 30, y: 40 },
+      {
+        content: '超长的收货地址'.repeat(10),
+        size: 12,
+        extra: { boxWidth: 80, boxHeight: 20, overflow: 'warn' },
+      },
+    );
+    const id = object().id;
+    expect(status()).toBe(overflowStatus(object()));
+    store.getState().setStatusMessage(null);
+
+    store.getState().setFieldName('doc', id, ' 收货地址 ');
+    store.getState().updateComponent('doc', id, {}, { x: 40, y: 40 });
+    expect(object().component!.field).toEqual({ name: '收货地址' });
+    expect(object().bbox.x).toBe(40);
+    expect(status()).toBeUndefined();
+
+    store.getState().setFieldOrder('doc', 0, [id]);
+    expect(object().component!.field).toEqual({ name: '收货地址', tab: 1 });
+    const history = store.getState().documents.doc!.history;
+    store.getState().setFieldOrder('doc', 0, [id]);
+    store.getState().setFieldName('doc', id, '收货地址');
+    expect(store.getState().documents.doc!.history).toEqual(history);
   });
 });

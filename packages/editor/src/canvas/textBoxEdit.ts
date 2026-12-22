@@ -1,7 +1,7 @@
 /**
  * 多行原位编辑框（文字工具新建文字、改“文本”组件）的 DOM 部分：一个盖在页面上的 `<textarea>`，
- * 按内容长大、不换行、不出滚动条；再配一个看不见的同字体的量具，量字宽和第一行的基线。
- * 放在哪里、什么时候提交是控制器的事（`canvasController.ts`）。
+ * 按内容长大、不出滚动条；平常不换行，有框的文本和框一样宽、自动换行。再配一个看不见的同字体的量具，量字宽、
+ * 换行后的高和第一行的基线。放在哪里、什么时候提交是控制器的事（`canvasController.ts`）。
  */
 
 /** 编辑框的字体：英文走 Arial（和引擎里的 Helvetica 字宽一样），中文落到后面的黑体、雅黑。 */
@@ -90,12 +90,15 @@ export class TextBoxField {
   private format: TextBoxFormat = { fontPx: 16, linePx: 19.2, align: 'left' };
   /** 量过的基线偏移，按字体、字号和行高记着；每次移动编辑框都量一遍太费事 */
   private readonly baselines = new Map<string, number>();
+  /** 有框的文本：文字区固定这么宽（CSS px），自动换行；null 是不换行、按内容定宽 */
+  private readonly wrapped: boolean;
 
-  constructor(container: HTMLElement, label: string, value: string) {
+  constructor(container: HTMLElement, label: string, value: string, wrapped = false) {
+    this.wrapped = wrapped;
     this.element = document.createElement('textarea');
-    this.element.className = 'mg-canvas-text-edit mg-canvas-text-box';
+    this.element.className = `mg-canvas-text-edit mg-canvas-text-box${wrapped ? ' mg-canvas-text-wrap' : ''}`;
     this.element.setAttribute('aria-label', label);
-    this.element.setAttribute('wrap', 'off');
+    this.element.setAttribute('wrap', wrapped ? 'soft' : 'off');
     this.element.spellcheck = false;
     this.element.rows = 1;
     this.element.value = value;
@@ -153,6 +156,18 @@ export class TextBoxField {
   }
 
   /**
+   * 有框的文本：文字区正好和框一样宽（`width`，CSS px），换行由浏览器做；高是换行后的高，至少盖住框
+   * （`minHeight`，限高的框、原来的字）。
+   */
+  fitWrapped(width: number, minHeight: number): void {
+    const style = this.element.style;
+    style.width = `${width + 2 * TEXT_BOX_INSET}px`;
+    style.height = `${Math.max(this.wrappedHeight(width), minHeight) + 2 * TEXT_BOX_BORDER}px`;
+    this.element.scrollTop = 0;
+    this.element.scrollLeft = 0;
+  }
+
+  /**
    * 按内容调框的大小：高是行数乘行高，宽是最长一行的宽（空的时候也留一点），最宽到 `maxWidth`。
    * `cover` 是文字区（边框和内边距之内）至少要有多大：改已有的组件时原来的字还画在下面，框缩得比它小，
    * 内容删短以后原来的字就会从框边上露出来。
@@ -189,6 +204,28 @@ export class TextBoxField {
   destroy(): void {
     this.element.remove();
     this.probe.remove();
+  }
+
+  /** 按 `width` 换行之后有多高（CSS px）。 */
+  private wrappedHeight(width: number): number {
+    const { linePx, fontPx } = this.format;
+    const lines = this.value.split('\n');
+    const probe = this.probe.style;
+    probe.width = `${width}px`;
+    this.probe.classList.add('mg-canvas-text-wrap');
+    this.probe.textContent = lines
+      .map((line) => (line === '' ? ZERO_WIDTH_SPACE : line))
+      .join('\n');
+    const height = this.probe.getBoundingClientRect().height;
+    probe.width = '';
+    this.probe.classList.remove('mg-canvas-text-wrap');
+    this.probe.textContent = '';
+    // 量得出才用（jsdom 里量出来是 0）
+    if (height >= linePx - 1) return height;
+    return lines.reduce(
+      (sum, line) => sum + Math.max(1, Math.ceil(estimateWidth(line, fontPx) / width)) * linePx,
+      0,
+    );
   }
 
   /** 最长一行的宽（CSS px）。 */
