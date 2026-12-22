@@ -9,8 +9,8 @@
 //! - 文字状态：`Tc`、`Tw`、渲染模式、字体（原来的字体找不到时不算），以及字号 × 水平缩放 × `Tm` × CTM 的
 //!   线性部分。`Tz` 折算进 `Tm`、`TL`/`Ts` 折算进位置的不算差异；
 //! - 剪切：生效的路径剪切（规则和路径构造操作符）、文字剪切（每组里的字体、字号、字节、渲染模式）。
-//!   和 `ops_diff.py` 不同的一处：重写之后路径剪切只是按顺序少了几条的不算差异（PDFium 解析时去掉的
-//!   多余矩形剪切，见 [`clip_paths_kept`]）。
+//!   和 `ops_diff.py` 不同的两处：重写之后路径剪切只是按顺序少了几条的不算差异（PDFium 解析时去掉的
+//!   多余矩形剪切，见 [`clip_paths_kept`]）；`h` 前面补上回到起点的那条 `l` 也不算（见 [`closed`]）。
 //!
 //! 对象按下标一一对应（两边都是 [`super::map_page`] 的结果，下标就是 PDFium 的页面对象索引）。
 
@@ -160,10 +160,43 @@ fn close_matrix(a: &Matrix, b: &Matrix) -> bool {
     .all(|(x, y)| close(*x, *y))
 }
 
+/// 路径构造操作符，`h` 之前不在起点的，补上回到起点的那条 `l`。
+///
+/// PDFium 把 `h` 读成一条回到起点的线段加闭合，写出来就是 `l` 接 `h`：围出来的是同一块，剪切不描边，没有接头的
+/// 分别。两边都补上再比。
+fn closed(ops: &[(&'static str, Vec<f64>)]) -> Vec<(&'static str, Vec<f64>)> {
+    let mut out = Vec::with_capacity(ops.len() + 1);
+    let mut start: &[f64] = &[];
+    let mut at: &[f64] = &[];
+    for (name, values) in ops {
+        match *name {
+            "h" => {
+                if at != start {
+                    out.push(("l", start.to_vec()));
+                }
+                at = start;
+            }
+            "re" => {
+                start = &values[..values.len().min(2)];
+                at = start;
+            }
+            _ => {
+                at = &values[values.len().saturating_sub(2)..];
+                if *name == "m" {
+                    start = at;
+                }
+            }
+        }
+        out.push((*name, values.clone()));
+    }
+    out
+}
+
 fn same_clip_path(x: &ClipPath, y: &ClipPath) -> bool {
+    let (a, b) = (closed(&x.ops), closed(&y.ops));
     x.even_odd == y.even_odd
-        && x.ops.len() == y.ops.len()
-        && x.ops.iter().zip(&y.ops).all(|((na, va), (nb, vb))| {
+        && a.len() == b.len()
+        && a.iter().zip(&b).all(|((na, va), (nb, vb))| {
             na == nb
                 && va.len() == vb.len()
                 && va
@@ -356,6 +389,17 @@ mod tests {
             ),
             Some(OpDiff::default()),
             "容差之内"
+        );
+        let triangle = b"q 0 0 m 10 0 l 5 5 l h W n 0 0 1 1 re f Q";
+        assert_eq!(
+            diff(triangle, b"q 0 0 m 10 0 l 5 5 l 0 0 l h W n 0 0 1 1 re f Q"),
+            Some(OpDiff::default()),
+            "PDFium 在 h 前面补的那条回到起点的线"
+        );
+        assert_eq!(
+            diff(triangle, b"q 0 0 m 10 0 l 5 5 l 0 1 l h W n 0 0 1 1 re f Q").map(|d| d.clip),
+            Some(1),
+            "多出来的线不是回到起点的"
         );
         assert_eq!(
             diff(

@@ -115,7 +115,8 @@ pub fn encode_flate(data: &[u8]) -> Vec<u8> {
 /// - LZW 解码失败、预测器的参数无效：整条流按原始字节用；
 /// - 遇到不认识的过滤器（图像类的，或者这一版 PDFium 没编进去的，比如 Brotli）就停下，
 ///   用到此为止解出来的数据；
-/// - 最后一个字节都没解出来时，用原始字节。
+/// - 最后一个字节都没解出来时，用原始字节（只有一种例外：完好的、压缩过的空流按空的算，PDFium 读那几个字节也
+///   什么都不画）。
 ///
 /// `filter`、`parms` 是已经解过一层引用的 `/Filter` 和 `/DecodeParms`；`resolve` 用来解数组里的引用。
 pub fn decode_like_pdfium(
@@ -209,9 +210,26 @@ pub fn decode_like_pdfium_checked(
     }
     match decoded {
         Some(out) if !out.is_empty() => (out, complete),
+        // 压缩过的空流（PDFium 整份重写时会把空的内容流写成这样）：真正的内容就是空的。
+        Some(_) if complete && decoders.len() == 1 && is_deflated_nothing(data) => {
+            (Vec::new(), true)
+        }
         // 有过滤器而一个字节都没解出来：PDFium 退回去用原始字节，那不是这条流真正的内容。
         _ => raw(false),
     }
+}
+
+/// 是不是完好的、什么都没压的 zlib 数据（`78 9c 03 00 00 00 00 01` 这样的十来个字节）。
+///
+/// PDFium 解不出东西时把这几个字节当内容流读，读到的是一两个不认得的操作符，什么也不画，和空的一样。长了的
+/// 不算：空块可以接很多个，不去保证里面凑不出别的操作符。
+fn is_deflated_nothing(data: &[u8]) -> bool {
+    const LONGEST: usize = 16;
+    data.len() <= LONGEST
+        && inflate(data).is_ok_and(|out| out.is_empty())
+        && data[inflate_lenient(data).1.min(data.len())..]
+            .iter()
+            .all(u8::is_ascii_whitespace)
 }
 
 fn is_text_decoder(name: &[u8]) -> bool {
@@ -947,6 +965,17 @@ mod tests {
             check(b">", Some(&name(b"ASCIIHexDecode"))),
             (b">".to_vec(), false)
         );
+        // 压缩过的空流：内容就是空的，是完整的。后面多出东西、数据坏了、串了别的过滤器的不算。
+        let nothing = encode_flate(b"");
+        let flate = name(b"FlateDecode");
+        assert_eq!(check(&nothing, Some(&flate)), (Vec::new(), true));
+        let with = |tail: &[u8]| [&nothing[..], tail].concat();
+        assert_eq!(check(&with(b"\r\n"), Some(&flate)), (Vec::new(), true));
+        for wrong in [with(b" q"), nothing[..nothing.len() - 1].to_vec()] {
+            assert_eq!(check(&wrong, Some(&flate)), (wrong.clone(), false));
+        }
+        let twice = PdfObject::Array(vec![flate.clone(), flate.clone()]);
+        assert!(!check(&encode_flate(&nothing), Some(&twice)).1);
         // 空数据谈不上解码。
         assert_eq!(check(b"", Some(&name(b"BrotliDecode"))), (Vec::new(), true));
         // 不带“完整”标记的那个函数给的字节不变。

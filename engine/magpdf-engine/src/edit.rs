@@ -4323,6 +4323,57 @@ mod tests {
         );
     }
 
+    /// 重写之后只是写法不同的两种，页面照常能改：压缩过的空内容流（PDFium 整份重写空白页就写成这样），和用 `h`
+    /// 收口的剪切路径（PDFium 在 `h` 前面补一条回到起点的线）。
+    #[test]
+    fn rewrites_that_only_differ_in_spelling_keep_the_page_editable() {
+        use pdfium_sys::{Document, SaveFlags};
+
+        let _guard = crate::pdfium_lock::lock();
+        let lib = Library::init().expect("PDFium");
+        let page = |content: &[u8], filter: &str| {
+            let mut stream =
+                format!("<< {filter} /Length {} >>\nstream\n", content.len()).into_bytes();
+            stream.extend_from_slice(content);
+            stream.extend_from_slice(b"\nendstream");
+            build_minimal_pdf(&[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R >>".to_vec(),
+                stream,
+            ])
+        };
+        let nothing = magpdf_content::pdf::encode_flate(b"");
+        let triangle = b"q 10 10 m 90 10 l 50 80 l h W n 1 0 0 rg 0 0 100 100 re f Q \
+                         q 110 10 m 190 10 l 150 80 l h W* n 0 0 1 rg 100 0 100 100 re f Q";
+        for (bytes, objects) in [
+            (page(b"", ""), 0),
+            (page(&nothing, "/Filter /FlateDecode"), 0),
+            (page(triangle, ""), 2),
+        ] {
+            let doc = Document::load_bytes(&lib, bytes, None).expect("PDFium 能打开");
+            // 整份重写再打开，还是能改
+            let again = doc.save_to_vec(SaveFlags::NO_INCREMENTAL).unwrap();
+            let again = Document::load_bytes(&lib, again, None).expect("PDFium 能打开");
+            for doc in [doc, again] {
+                let mut session = Session::from_document(&lib, doc);
+                assert_eq!(session.objects(0).unwrap().len(), objects);
+                assert_eq!(session.check_fidelity(0).unwrap(), None);
+                for id in session
+                    .objects(0)
+                    .unwrap()
+                    .iter()
+                    .map(|o| o.id)
+                    .collect::<Vec<_>>()
+                {
+                    session
+                        .transform(&[id], Matrix::translation(3.0, 0.0))
+                        .unwrap();
+                }
+            }
+        }
+    }
+
     /// 方案 2.1 / V03 11.4：两页共用同一条内容流时，生成器就地改写第 1 页会把第 2 页连带改坏；
     /// 保真校验必须拒绝直接修改原有对象。内容流同时带 `/Subtype /Form` 时同理。
     #[test]
