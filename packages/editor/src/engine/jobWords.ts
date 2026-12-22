@@ -8,5 +8,6 @@ import { t } from '../i18n';
 export function jobWords(kind: JobKind) {
   if (kind === 'print') return t.print;
   if (kind === 'exportImages') return t.exportImages;
+  if (kind === 'optimize') return t.optimize;
   return kind === 'splitGrid' ? t.split : t.batch;
 }

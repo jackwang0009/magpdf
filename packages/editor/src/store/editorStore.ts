@@ -75,6 +75,12 @@ export interface DocumentState {
    * 保存时问过隐藏的对象、用户选了“照常保存”：当时藏着的对象。藏着的没有超出这些就不再问（《交互设计》2.3）。
    */
   readonly hiddenKept?: readonly string[];
+  /**
+   * 文件已签名、加了密（文档信息里说的，`DocInfo.signed`、`DocInfo.encrypted`）：做不了优化保存，菜单里那一项灰掉
+   * （见 {@link optimizeBlockedReason}）。
+   */
+  readonly signed?: boolean;
+  readonly encrypted?: boolean;
   /** 识别文字的结果，按页序号（方案 6.2）。只在本次会话有效，不写进文件。 */
   readonly ocr?: Readonly<Record<number, OcrPageState>>;
   /** 识别面板里的查找高亮；没有在查找时没有这一项 */
@@ -83,6 +89,12 @@ export interface DocumentState {
   readonly ocrAuto?: OcrAutoState;
   /** 页面面板里选中的页（页序号，从小到大）。没有选过时没有这一项，当作只选了当前页 */
   readonly pageSelection?: readonly number[];
+}
+
+/** 这份文档为什么做不了优化保存（已签名、加了密），可以直接显示；做得了是 undefined。 */
+export function optimizeBlockedReason(doc: DocumentState | undefined): string | undefined {
+  if (doc?.signed) return t.optimize.signed;
+  return doc?.encrypted ? t.optimize.encrypted : undefined;
 }
 
 export type ComponentView = 'grid' | 'list';
@@ -264,6 +276,14 @@ export interface EditorState {
   setLocked(id: string, objectIds: readonly string[], locked: boolean): void;
   /** 记下现在藏着的对象：保存时问过，用户选了“照常保存”（见 `DocumentState.hiddenKept`）。 */
   keepHidden(id: string): void;
+  /** 记下文件是不是已签名、加了密（见 `DocumentState.signed`、`encrypted`），按这次给的换掉。 */
+  setProtection(
+    id: string,
+    protection: {
+      readonly signed?: boolean | undefined;
+      readonly encrypted?: boolean | undefined;
+    },
+  ): void;
   /** 清掉隐藏、锁定的记录（引擎重启之后对象编号换了，旧的编号会对到别的对象上）。 */
   clearHiddenAndLocked(id: string): void;
   /** 模拟文档：调整层级，每页各排各的。 */
@@ -662,6 +682,17 @@ export function createEditorStore(): EditorStore {
 
       keepHidden(id) {
         updateDocument(id, (doc) => ({ ...doc, hiddenKept: [...(doc.hidden ?? [])] }));
+      },
+
+      setProtection(id, protection) {
+        updateDocument(id, (doc) => {
+          const { signed: _signed, encrypted: _encrypted, ...rest } = doc;
+          return {
+            ...rest,
+            ...(protection.signed ? { signed: true } : {}),
+            ...(protection.encrypted ? { encrypted: true } : {}),
+          };
+        });
       },
 
       clearHiddenAndLocked(id) {

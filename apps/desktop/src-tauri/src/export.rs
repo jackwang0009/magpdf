@@ -21,6 +21,7 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 
 use crate::app::Shell;
 use crate::batch_job::{self, JobResult};
+use crate::save_location::{check_location, document_stem, invalid, single_file, start_beside};
 use crate::{printing, reveal};
 
 /// 测试用：设了这个环境变量就不弹对话框，一张图直接写到它指的文件，几张图写进它指的文件夹。平时不用设。
@@ -28,9 +29,6 @@ pub(crate) const OUTPUT_ENV: &str = "MAGPDF_EXPORT_OUTPUT";
 
 /// 一次最多导出多少页。
 const MAX_PAGES: usize = 100_000;
-
-/// 图片名里文档名最多留多长（UTF-16 单位，Windows 的文件名最长 255 个）。
-const MAX_STEM_UNITS: usize = 120;
 
 /// 整批重名时最多试到 ` (1000)`。
 const MAX_SUFFIX: u32 = 1000;
@@ -42,11 +40,6 @@ enum Target {
     File(PathBuf),
     /// 出几张图：这个文件夹。
     Folder(PathBuf),
-}
-
-/// 参数不对，说明原样给用户看。
-fn invalid(message: impl Into<String>) -> RpcError {
-    RpcError::new(ErrorCode::InvalidArgument, message)
 }
 
 /// 命令 `export_images`：见模块说明。用户取消了选位置返回 `None`。
@@ -209,21 +202,13 @@ async fn choose_target(
     let chosen = if let Some(path) = chosen {
         std::path::absolute(&path).map_err(|_| invalid("导出的位置不对"))?
     } else {
-        let mut dialog = rfd::AsyncFileDialog::new().set_parent(window);
-        // 从文档所在的目录开始（草稿除外）
-        if doc.draft != Some(true)
-            && let Some(dir) = Path::new(&doc.path).parent()
-        {
-            dialog = dialog.set_directory(dir);
-        }
+        let mut dialog = start_beside(rfd::AsyncFileDialog::new().set_parent(window), doc);
         let file = if single {
+            let (kind, extensions) = file_type(params.format);
             dialog = dialog
                 .set_title("导出为图片")
-                .set_file_name(default_name(doc, params));
-            dialog = match params.format {
-                ExportFormat::Png => dialog.add_filter("PNG 图片", &["png"]),
-                ExportFormat::Jpeg => dialog.add_filter("JPEG 图片", &["jpg", "jpeg"]),
-            };
+                .set_file_name(default_name(doc, params))
+                .add_filter(kind, extensions);
             dialog.save_file().await
         } else {
             dialog.set_title("导出到哪个文件夹").pick_folder().await
@@ -235,33 +220,17 @@ async fn choose_target(
     };
 
     let target = if single {
-        let path = with_extension(chosen.clone(), params.format);
-        // 补了扩展名才成了已有的文件：“另存为”没有问过能不能覆盖
-        if path != chosen && path.exists() {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            return Err(invalid(format!("已经有 {name} 了，请换一个文件名")));
-        }
-        Target::File(path)
+        Target::File(single_file(chosen, file_type(params.format).1)?)
     } else {
         if !chosen.is_dir() {
             return Err(invalid("要存进去的文件夹不在了"));
         }
         Target::Folder(chosen)
     };
-    let path = match &target {
-        Target::File(path) | Target::Folder(path) => path,
-    };
-    if shell.templates.protects(path) {
-        return Err(invalid("请在模板库和草稿目录之外保存"));
+    match &target {
+        Target::File(path) => check_location(shell, docs, path, true)?,
+        Target::Folder(path) => check_location(shell, docs, path, false)?,
     }
-    if let Target::File(path) = &target {
-        let wanted = path.to_string_lossy().to_lowercase();
-        if docs.iter().any(|doc| doc.path.to_lowercase() == wanted) {
-            return Err(invalid("这份文件正开着，请换一个文件名"));
-        }
-    }
-    // 登记成私密串：以后日志里出现这个路径、文件名都会被换掉（方案 13.4）
-    magpdf_diag::scrub::note_private_path(path);
     Ok(Some(target))
 }
 
@@ -287,7 +256,7 @@ fn output_files(
             let taken = |path: &Path| !matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound);
             let files = batch_files(
                 &folder,
-                &image_stem(&doc.title),
+                &document_stem(&doc.title),
                 &params.page_numbers,
                 extension(params.format),
                 taken,
@@ -323,7 +292,7 @@ fn batch_files(
 
 /// “另存为”里默认的文件名：多页文档只导出一页时带上页号；只导出选中的对象、单页文档就用文档名。
 fn default_name(doc: &DocInfo, params: &ExportImagesParams) -> String {
-    let stem = image_stem(&doc.title);
+    let stem = document_stem(&doc.title);
     let extension = extension(params.format);
     match params.page_numbers.first() {
         Some(number) if params.only.is_empty() && doc.page_count > 1 => {
@@ -333,65 +302,16 @@ fn default_name(doc: &DocInfo, params: &ExportImagesParams) -> String {
     }
 }
 
-/// 文档名（去掉扩展名）当图片名的开头：去掉 Windows 文件名里不能用的字符和头尾的空格、结尾的点，太长的截短；什么
-/// 都不剩就叫“未命名”。
-fn image_stem(title: &str) -> String {
-    let stem = match title.rsplit_once('.') {
-        Some((stem, extension)) if extension.eq_ignore_ascii_case("pdf") => stem,
-        _ => title,
-    };
-    let mut units = 0;
-    let cleaned: String = stem
-        .chars()
-        .filter(|&c| !c.is_control() && !r#"<>:"/\|?*"#.contains(c))
-        .take_while(|c| {
-            units += c.len_utf16();
-            units <= MAX_STEM_UNITS
-        })
-        .collect();
-    let cleaned = cleaned.trim().trim_end_matches(['.', ' ']);
-    if cleaned.is_empty() {
-        return "未命名".to_owned();
+/// “另存为”里这种格式叫什么、认哪些扩展名（第一个是缺省的）。
+fn file_type(format: ExportFormat) -> (&'static str, &'static [&'static str]) {
+    match format {
+        ExportFormat::Png => ("PNG 图片", &["png"]),
+        ExportFormat::Jpeg => ("JPEG 图片", &["jpg", "jpeg"]),
     }
-    // CON、NUL、COM1 这些名字（第一个点之前是它就算，带扩展名也一样）Windows 当设备用，做不了文件名
-    let device = cleaned.split('.').next().unwrap_or_default().trim_end();
-    let upper = device.to_ascii_uppercase();
-    let numbered = |prefix: &str| {
-        upper
-            .strip_prefix(prefix)
-            .is_some_and(|rest| matches!(rest.as_bytes(), [b'1'..=b'9']))
-    };
-    if ["CON", "PRN", "AUX", "NUL"].contains(&upper.as_str()) || numbered("COM") || numbered("LPT")
-    {
-        return format!("{device}_{}", &cleaned[device.len()..]);
-    }
-    cleaned.to_owned()
 }
 
 fn extension(format: ExportFormat) -> &'static str {
-    match format {
-        ExportFormat::Png => "png",
-        ExportFormat::Jpeg => "jpg",
-    }
-}
-
-/// 扩展名和格式对不上（或者没写）时补一个对的。
-fn with_extension(path: PathBuf, format: ExportFormat) -> PathBuf {
-    let written = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(str::to_ascii_lowercase);
-    let fits = matches!(
-        (format, written.as_deref()),
-        (ExportFormat::Png, Some("png")) | (ExportFormat::Jpeg, Some("jpg" | "jpeg"))
-    );
-    if fits {
-        return path;
-    }
-    let mut name = path.into_os_string();
-    name.push(".");
-    name.push(extension(format));
-    PathBuf::from(name)
+    file_type(format).1[0]
 }
 
 #[cfg(test)]
@@ -480,43 +400,6 @@ mod tests {
     }
 
     #[test]
-    fn the_document_name_becomes_a_legal_file_name() {
-        for (title, stem) in [
-            ("标签.pdf", "标签"),
-            ("Box.Label.PDF", "Box.Label"),
-            ("提单 v1.2", "提单 v1.2"),
-            (r#"a<b>c:d"e/f\g|h?i*j.pdf"#, "abcdefghij"),
-            (" 结尾有点 . . .pdf", "结尾有点"),
-            ("??.pdf", "未命名"),
-            ("con.pdf", "con_"),
-            ("LPT3.x.pdf", "LPT3_.x"),
-            ("COM10.pdf", "COM10"),
-        ] {
-            assert_eq!(image_stem(title), stem, "{title}");
-        }
-        let long = "长".repeat(300);
-        assert_eq!(image_stem(&long).chars().count(), 120);
-        // 按 UTF-16 算，代理对不切开
-        let wide = "𠀀".repeat(100);
-        assert_eq!(image_stem(&wide).chars().count(), 60);
-    }
-
-    #[test]
-    fn the_saved_name_gets_the_extension_of_the_format() {
-        let fixed = |path: &str, format| with_extension(PathBuf::from(path), format);
-        for (path, format, expected) in [
-            (r"D:\a.png", ExportFormat::Png, r"D:\a.png"),
-            (r"D:\a.PNG", ExportFormat::Png, r"D:\a.PNG"),
-            (r"D:\a.jpeg", ExportFormat::Jpeg, r"D:\a.jpeg"),
-            (r"D:\a", ExportFormat::Jpeg, r"D:\a.jpg"),
-            (r"D:\v1.2", ExportFormat::Png, r"D:\v1.2.png"),
-            (r"D:\a.jpg", ExportFormat::Png, r"D:\a.jpg.png"),
-        ] {
-            assert_eq!(fixed(path, format), PathBuf::from(expected), "{path}");
-        }
-    }
-
-    #[test]
     fn a_single_image_is_named_after_the_document_and_its_page() {
         let doc = |pages| DocInfo {
             doc_id: 1,
@@ -528,6 +411,8 @@ mod tests {
             page_height: 100.0,
             unsaved: false,
             draft: None,
+            signed: None,
+            encrypted: None,
         };
         assert_eq!(default_name(&doc(1), &params(&[1])), "标签.png");
         assert_eq!(default_name(&doc(5), &params(&[3])), "标签-3.png");

@@ -392,6 +392,104 @@ describe('菜单栏：导出为图片', () => {
   });
 });
 
+describe('菜单栏：优化保存', () => {
+  const optimizing: EditorHost = { ...engineHost, optimizeSave: () => Promise.resolve(false) };
+
+  // 已签名、加密记在文档上、关掉才清：每个用例换一份新的
+  beforeEach(() => {
+    act(() => {
+      editorStore.getState().closeDocument('menu-doc');
+      editorStore.getState().openDocument({
+        id: 'menu-doc',
+        name: '测试.pdf',
+        dirty: false,
+        version: 0,
+        pages: [{ index: 0, width: 600, height: 800, objects: [] }],
+      });
+    });
+  });
+
+  /** 打开“文件”菜单，返回里面叫“优化保存…”的那一项。 */
+  function optimizeItem(host: EditorHost | null, run: string[] = []) {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    const commands = {
+      run: (command: string) => {
+        run.push(command);
+        return true;
+      },
+    } as unknown as ShellCommands;
+    act(() =>
+      root!.render(
+        <ShellContext.Provider value={commands}>
+          <EditorHostContext.Provider value={host}>
+            <MenuBar workspace="freight" showRulers showFrameStats={false} />
+          </EditorHostContext.Provider>
+        </ShellContext.Provider>,
+      ),
+    );
+    const menu = [...container.querySelectorAll<HTMLButtonElement>('.mg-menu')].find(
+      (button) => button.textContent === t.menu.file,
+    )!;
+    act(() => menu.click());
+    return item(container, t.menuItems.optimizeSave);
+  }
+
+  it('紧跟在“另存为…”下面，引擎打开的文档能点，点了交给外壳执行', () => {
+    const run: string[] = [];
+    const found = optimizeItem(optimizing, run);
+    expect(found.disabled).toBe(false);
+    expect(found.title).toBe('');
+    const labels = [...container!.querySelectorAll('.mg-menu-label')].map((el) => el.textContent);
+    expect(labels.indexOf(t.menuItems.optimizeSave)).toBe(labels.indexOf(t.menuItems.saveAs) + 1);
+    act(() => found.click());
+    expect(run).toEqual(['file.optimizeSave']);
+  });
+
+  it('没开文档、宿主做不了、模拟文档、没有宿主时灰着', () => {
+    for (const host of [engineHost, { ...optimizing, documentEditor: () => undefined }, null]) {
+      const run: string[] = [];
+      const found = optimizeItem(host, run);
+      expect(found.disabled).toBe(true);
+      act(() => found.click());
+      expect(run).toEqual([]);
+      act(() => root?.unmount());
+      container?.remove();
+    }
+    act(() => editorStore.getState().closeDocument('menu-doc'));
+    expect(optimizeItem(optimizing).disabled).toBe(true);
+  });
+
+  it('已签名、加了密的文档：灰着，悬停写原因；别的文档不受影响', () => {
+    const found = optimizeItem(optimizing);
+    for (const [protection, reason] of [
+      [{ signed: true }, t.optimize.signed],
+      [{ encrypted: true }, t.optimize.encrypted],
+      [{ signed: true, encrypted: true }, t.optimize.signed],
+    ] as const) {
+      act(() => editorStore.getState().setProtection('menu-doc', protection));
+      expect(found.disabled).toBe(true);
+      expect(found.title).toBe(reason);
+    }
+    act(() => editorStore.getState().setProtection('menu-doc', {}));
+    expect(found.disabled).toBe(false);
+    act(() => editorStore.getState().setProtection('menu-doc', { encrypted: true }));
+    act(() => {
+      editorStore.getState().openDocument({
+        id: 'menu-doc-2',
+        name: '另一份.pdf',
+        dirty: false,
+        version: 0,
+        pages: [{ index: 0, width: 600, height: 800, objects: [] }],
+      });
+    });
+    expect(found.disabled).toBe(false);
+    expect(found.title).toBe('');
+    act(() => editorStore.getState().closeDocument('menu-doc-2'));
+  });
+});
+
 describe('菜单栏：新建套打模板', () => {
   function openFileMenu(host: EditorHost | null, run: string[]): HTMLDivElement {
     container = document.createElement('div');

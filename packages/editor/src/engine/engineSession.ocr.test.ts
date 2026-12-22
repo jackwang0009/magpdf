@@ -561,6 +561,52 @@ describe('EngineSession：保存时写入文字层', () => {
     );
   });
 
+  it('优化保存照另存为的顺序：选好了地方才写文字层，再起任务，做完说写了几页', async () => {
+    /** 主进程两步（选位置、起任务）时各写过哪些页 */
+    const seen: number[][][] = [];
+    let written = (): number[][] => [];
+    const context = await scanned({
+      optimizeSave: async (_docId, prepare) => {
+        seen.push(written());
+        await prepare();
+        seen.push(written());
+        return { jobId: 61, name: '扫描件-优化.pdf' };
+      },
+      cancelJob: () => Promise.resolve(),
+    });
+    written = context.written;
+    const { engine, store, session } = context;
+    expect(await session.optimizeSave!('engine-1')).toBe(true);
+    expect(seen).toEqual([[], [[20, 21, 22]]]);
+    engine.transport.emit(EVENT.JOB_DONE, {
+      jobId: 61,
+      kind: 'optimize',
+      document: null,
+      pages: 4,
+      optimized: { before: 3 * 1024 * 1024, after: 1024 * 1024, fallback: false },
+    });
+    expect(store.getState().statusMessage?.text).toBe(
+      format(t.optimize.done, { name: '扫描件-优化.pdf', size: '1.0 MB', before: '3.0 MB' }) +
+        format(t.optimize.layers, { n: 3 }),
+    );
+  });
+
+  it('优化保存取消了选位置：不写文字层，文档什么都不变', async () => {
+    const { store, session, written } = await scanned({
+      // 主进程选位置那一步是 false：`prepare` 不会调
+      optimizeSave: () => Promise.resolve(null),
+      cancelJob: () => Promise.resolve(),
+    });
+    const notices: unknown[] = [];
+    session.onNotice((notice) => notices.push(notice));
+    expect(await session.optimizeSave!('engine-1')).toBe(false);
+    expect(written()).toEqual([]);
+    expect(store.getState().documents['engine-1']!.snapshot.dirty).toBe(false);
+    expect(store.getState().statusMessage).toBeNull();
+    expect(store.getState().runningJob).toBeNull();
+    expect(notices).toEqual([]);
+  });
+
   it('写文字层失败：提示原因，照样保存', async () => {
     const { session, order, store } = await scanned({}, () => {
       throw { code: 2004, message: '页面不能修改' };

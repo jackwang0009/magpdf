@@ -61,6 +61,8 @@ import type {
   OcrPageKindsResult,
   OcrPageParams,
   OcrPageResult,
+  OptimizeOutcome,
+  OptimizeStarted,
   OverlayBase,
   OverlayBaseCut,
   OverlayBasePage,
@@ -146,6 +148,7 @@ import {
   summarizeChecks,
 } from '../shell/barcodeCheck';
 import type { BarcodeCheckRun, PageCheck } from '../shell/barcodeCheck';
+import { formatSize } from '../shell/formatSize';
 import type {
   BarcodeIssueReport,
   BatchHost,
@@ -314,6 +317,17 @@ export interface EngineSessionOptions {
    */
   readonly exportImages?: (params: ExportImagesParams) => Promise<ExportImagesStarted | null>;
   readonly revealExport?: (jobId: number) => Promise<void>;
+  /**
+   * 优化保存（方案 9.1、《接口协议》12.3），和另存为一样分两步：主进程先看文档能不能做（已签名、加密的拒绝），弹
+   * “另存为”记下选的地方（`choose_optimize_path`）；用户选好了先调 `prepare`（识别文字层在这里写），再
+   * `optimize_save`：请引擎把现在的样子写成快照、起任务进程优化着存成另一份文件，返回任务编号和存成的文件名。用户
+   * 取消时不调 `prepare`，返回 null。开着的文档不变。进度和结果走 `job.*` 事件（`job.done` 带 `optimized`）。没有它
+   * （或 `cancelJob`）就没有优化保存。出错时以可以直接显示的原因拒绝。
+   */
+  readonly optimizeSave?: (
+    docId: number,
+    prepare: () => Promise<void>,
+  ) => Promise<OptimizeStarted | null>;
   /** 取消任务：主进程结束任务进程，随后来 `job.failed`。 */
   readonly cancelJob?: (jobId: number) => Promise<void>;
   /**
@@ -337,9 +351,15 @@ export interface EngineSessionOptions {
 
 /** 任务是怎么结束的：做完了、取消了、没做成（原因可以直接显示）。 */
 type JobEnd =
-  | { readonly kind: 'done' }
+  | { readonly kind: 'done'; readonly optimized?: OptimizeOutcome }
   | { readonly kind: 'cancelled' }
   | { readonly kind: 'failed'; readonly message: string };
+
+/** 起了的优化保存任务：做完时要说的文件名，和这次顺带写了识别文字层的页数。 */
+interface Optimization {
+  readonly name: string;
+  readonly layers: number;
+}
 
 /** 在打的一张校准页：任务结束时告诉打印对话框。 */
 interface PendingCalibration {
@@ -481,6 +501,8 @@ export class EngineSession implements EditorHost {
   readonly exportImages?: NonNullable<EditorHost['exportImages']>;
   /** 在资源管理器里选中导出的图（见 {@link EditorHost.revealExport}）。 */
   readonly revealExport?: NonNullable<EditorHost['revealExport']>;
+  /** 优化保存（见 {@link EditorHost.optimizeSave}）。主进程起不了任务进程时没有。 */
+  readonly optimizeSave?: NonNullable<EditorHost['optimizeSave']>;
   /** 取消任务（见 {@link EditorHost.cancelJob}）。 */
   readonly cancelJob?: (jobId: number) => void;
   /** 关于和诊断包（见 {@link EditorHost.diagnostics}）。五个主进程命令没有给全时没有。 */
@@ -489,6 +511,8 @@ export class EngineSession implements EditorHost {
   private readonly finishedJobs = new Map<number, JobEnd>();
   /** 在打的校准页，按任务编号。 */
   private readonly calibrations = new Map<number, PendingCalibration>();
+  /** 起了、还没做完的优化保存，按任务编号。 */
+  private readonly optimizations = new Map<number, Optimization>();
 
   constructor(options: EngineSessionOptions) {
     this.options = options;
@@ -527,7 +551,8 @@ export class EngineSession implements EditorHost {
         this.insertFromFile(documentId, at, insertPagesFromFile);
     }
     const { startBatch, startSplit, startPrint, cancelJob, exportImages, revealExport } = options;
-    if (cancelJob && (startBatch || startSplit || startPrint || exportImages)) {
+    const { optimizeSave } = options;
+    if (cancelJob && (startBatch || startSplit || startPrint || exportImages || optimizeSave)) {
       this.cancelJob = (jobId) => void cancelJob(jobId).catch(() => undefined);
     }
     if (exportImages && cancelJob) {
@@ -535,6 +560,9 @@ export class EngineSession implements EditorHost {
         this.startExport(documentId, request, exportImages);
     }
     if (revealExport) this.revealExport = revealExport;
+    if (optimizeSave && cancelJob) {
+      this.optimizeSave = (documentId) => this.startOptimize(documentId, optimizeSave);
+    }
     if (startBatch && cancelJob) {
       this.batch = {
         check: (documentId, params) => this.checkBatch(documentId, params),
@@ -1460,6 +1488,76 @@ export class EngineSession implements EditorHost {
   }
 
   /**
+   * 优化保存：排在已经提交的修改后面，让主进程问存到哪里；用户选好了和另存为一样先把识别文字层写好
+   * （`writeOcrLayersOnSave`），再起任务进程。存出去的是另一份文件，除了文字层，开着的文档不动。开始了状态栏显示
+   * 进度（总数先按页数记）。开始不了时弹提示；不会拒绝。
+   */
+  private startOptimize(
+    documentId: string,
+    start: NonNullable<EngineSessionOptions['optimizeSave']>,
+  ): Promise<boolean> {
+    const document = this.documents.get(documentId);
+    if (!document) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      let started = false;
+      this.enqueue(document, [], async () => {
+        try {
+          const docId = document.docId;
+          if (docId === null) throw new Error(t.optimize.unavailable);
+          // 和另存为一样：用户选好了地方才写文字层，取消了就什么都不改
+          let layers = 0;
+          const job = await start(docId, async () => {
+            layers = await this.writeOcrLayersOnSave(document);
+          });
+          // 用户在选位置那一步取消了
+          if (!job) return;
+          started = true;
+          this.trackOptimize(job, layers, document.pages.length);
+        } catch (error) {
+          this.notify('error', optimizeFailure(error));
+        } finally {
+          resolve(started);
+        }
+      });
+    });
+  }
+
+  /**
+   * 优化保存的任务起来了：记下做完时要说的话，状态栏显示进度。任务在命令返回之前就做完了的话这就说（取消、失败
+   * 已经由事件说过了）。
+   */
+  private trackOptimize(job: OptimizeStarted, layers: number, pages: number): void {
+    const optimization = { name: job.name, layers };
+    const ended = this.finishedJobs.get(job.jobId);
+    if (!ended) this.optimizations.set(job.jobId, optimization);
+    else if (ended.kind === 'done') this.reportOptimized(optimization, ended.optimized);
+    this.track(job.jobId, 'optimize', pages);
+  }
+
+  /**
+   * 优化保存做完了：状态栏说存成了什么、多大、比原来小了没有。自检没过、存的是没优化的那一份时用“要注意”的色调。
+   */
+  private reportOptimized(
+    { name, layers }: Optimization,
+    outcome: OptimizeOutcome | undefined,
+  ): void {
+    let text: string;
+    if (!outcome) {
+      // 主进程总是带着结果；万一没有，只说存好了
+      text = format(t.host.saved, { name });
+    } else if (outcome.after < outcome.before) {
+      const size = formatSize(outcome.after);
+      text = format(t.optimize.done, { name, size, before: formatSize(outcome.before) });
+    } else {
+      text = format(t.optimize.doneNotSmaller, { name, size: formatSize(outcome.after) });
+    }
+    if (layers > 0) text += format(t.optimize.layers, { n: layers });
+    const fallback = outcome?.fallback === true;
+    if (fallback) text += t.optimize.fallback;
+    this.store.getState().setStatusMessage(text, fallback ? 'warning' : undefined);
+  }
+
+  /**
    * 打一张打印校准页：主进程请引擎按纸张做一页、起任务进程，返回任务编号（打印到文件的打印机用户取消了存到哪里
    * 时得到 null）。打的不是打开的文档，不用排在修改后面。进度和别的打印一样记在 `runningJob` 里；做完状态栏说
    * “校准页已送到打印机”（打到文件的说“已保存”）。任务怎么结束的经返回的 `finished` 告诉打印对话框。
@@ -1776,6 +1874,7 @@ export class EngineSession implements EditorHost {
     // 先登记再放进 store：画布一挂载就会来要瓦片来源和修改入口
     this.documents.set(id, document);
     this.store.getState().openDocument(this.blankSnapshot(id, info.title, snapshot, info.unsaved));
+    this.store.getState().setProtection(id, info);
     this.ensureAround(document, 0);
     // 界面重新加载时，引擎里的文档可能已经改过几步
     if (snapshot.version > 0) this.refreshHistory(document);
@@ -2913,10 +3012,20 @@ export class EngineSession implements EditorHost {
         break;
       case EVENT.JOB_DONE: {
         const done = event.params as JobDone;
-        const calibration = this.onJobEnded(done.jobId, { kind: 'done' });
+        const calibration = this.onJobEnded(done.jobId, {
+          kind: 'done',
+          ...(done.optimized ? { optimized: done.optimized } : {}),
+        });
         // 校准页做完了说它自己的那一句
         if (calibration) {
           calibration.settle({ kind: 'done' });
+          break;
+        }
+        // 优化保存也说自己的：文件名在开始任务的返回里，还没返回的话由它接着说（`trackOptimize`）
+        if (done.kind === 'optimize') {
+          const optimization = this.optimizations.get(done.jobId);
+          this.optimizations.delete(done.jobId);
+          if (optimization) this.reportOptimized(optimization, done.optimized);
           break;
         }
         // 页数：有新文档的（批量生成、拆分）以打开的文档为准，打印是送进打印队列的页数，导出是写出的张数
@@ -2948,6 +3057,7 @@ export class EngineSession implements EditorHost {
           : { kind: 'failed', message: failed.message };
         const calibration = this.onJobEnded(failed.jobId, end);
         calibration?.settle(end);
+        this.optimizations.delete(failed.jobId);
         const words = jobWords(failed.kind);
         if (failed.cancelled) this.store.getState().setStatusMessage(words.cancelled);
         // 校准页的对话框还开着时原因由它显示，提示框会被它挡住
@@ -3160,6 +3270,7 @@ export class EngineSession implements EditorHost {
             document.id,
             this.blankSnapshot(document.id, document.title, snapshot, match.unsaved),
           );
+        this.store.getState().setProtection(document.id, match);
         // 新引擎的撤销栈是空的：旧的几步撤销不了了
         document.history = 'idle';
         this.store.getState().setHistory(document.id, [t.history.opened], 0);
@@ -3228,6 +3339,18 @@ const OBJECT_TYPES: Record<ObjectKind, ObjectType> = {
   form: 'form',
   unknown: 'other',
 };
+
+/**
+ * 优化保存开始不了时弹的话。已签名、加密之类的拒绝本身说得清楚，原样说（已签名的用界面自己那一句）；别的前面加
+ * “没能优化保存”。
+ */
+function optimizeFailure(error: unknown): string {
+  if (isRpcError(error)) {
+    if (error.code === ERROR_CODE.E_SIGNED_FULL_SAVE) return t.optimize.signed;
+    if (error.code === ERROR_CODE.E_UNSUPPORTED) return error.message;
+  }
+  return format(t.optimize.failed, { reason: describeError(error) });
+}
 
 /**
  * 引擎报“参数不合法”（`E_COMP_INVALID`，5001）时，是哪个参数、为什么写在 `data.checks[0].message` 里：

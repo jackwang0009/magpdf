@@ -196,7 +196,17 @@ export interface EditorHost {
   ): Promise<ExportImagesStarted | null>;
   /** 在资源管理器里选中某次导出（任务编号）的第一张图。打不开时拒绝，原因可以直接显示。 */
   revealExport?(jobId: number): Promise<void>;
-  /** 取消正在进行的任务（批量生成、拆分、打印、导出，store 的 `runningJob`）。随后任务按取消结束。 */
+  /**
+   * 优化保存（方案 9.1、《交互设计》6.13）：排在这份文档已经提交的修改后面，照另存为的顺序：主进程弹“另存为”，选好了
+   * 地方才写识别文字层（取消时开着的文档什么都不变），再起任务进程把现在的样子优化着存成另一份文件。进度在 store 的
+   * `runningJob`，取消用 {@link EditorHost.cancelJob}。结果由宿主自己告诉用户（做完写状态栏，开始不了、没做成弹提示），
+   * 返回的 Promise 不会拒绝：任务起来了是 true，用户在选位置那一步取消了、开始不了是 false。宿主没有这一项时菜单里的
+   * “优化保存…”不能用。
+   */
+  optimizeSave?(documentId: string): Promise<boolean>;
+  /**
+   * 取消正在进行的任务（批量生成、拆分、打印、导出、优化保存，store 的 `runningJob`）。随后任务按取消结束。
+   */
   cancelJob?(jobId: number): void;
 }
 
@@ -253,7 +263,7 @@ export interface BatchParams {
   readonly step: number;
 }
 
-/** 正在进行的任务：批量生成、拆分、打印或者导出为图片（状态栏上显示进度）。 */
+/** 正在进行的任务：批量生成、拆分、打印、导出为图片或者优化保存（状态栏上显示进度）。 */
 export interface RunningJob {
   readonly jobId: number;
   readonly kind: JobKind;

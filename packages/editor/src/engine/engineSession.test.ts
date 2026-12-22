@@ -10,6 +10,7 @@ import type {
   ExportImagesParams,
   ExportImagesStarted,
   OcrPageKindsResult,
+  OptimizeOutcome,
   OverlayBaseCut,
   OverlayBasePage,
   PageInsertParams,
@@ -2975,6 +2976,243 @@ describe('EngineSession：导出为图片', () => {
       kind: 'error',
       message: format(t.exportImages.failed, { reason: '第 2 页太大了' }),
     });
+  });
+});
+
+describe('EngineSession：优化保存', () => {
+  const MB = 1024 * 1024;
+
+  /** `job.done` 带着优化保存的结果。 */
+  const done = (outcome: OptimizeOutcome, jobId = 71) => ({
+    jobId,
+    kind: 'optimize',
+    document: null,
+    pages: 4,
+    optimized: outcome,
+  });
+
+  /** 主进程的两个命令（起任务和取消），记下收到了什么。任务编号从 71 起往上数。 */
+  function optimizeOptions() {
+    const calls = { start: [] as number[], cancelled: [] as number[] };
+    let nextJob = 71;
+    const options: Partial<EngineSessionOptions> = {
+      optimizeSave: async (docId, prepare) => {
+        calls.start.push(docId);
+        await prepare();
+        return { jobId: nextJob++, name: '提单-优化.pdf' };
+      },
+      cancelJob: (id) => {
+        calls.cancelled.push(id);
+        return Promise.resolve();
+      },
+    };
+    return { calls, options };
+  }
+
+  it('没有 optimize_save 或者不能取消任务时没有优化保存；两个都有时有，能取消', async () => {
+    const { options } = optimizeOptions();
+    const without = await attached({ cancelJob: options.cancelJob! });
+    expect(without.session.optimizeSave).toBeUndefined();
+    const noCancel = await attached({ optimizeSave: options.optimizeSave! });
+    expect(noCancel.session.optimizeSave).toBeUndefined();
+    const all = await attached(options);
+    expect(all.session.optimizeSave).toBeDefined();
+    expect(all.session.cancelJob).toBeDefined();
+  });
+
+  it('已签名、加密从文档信息记到文档上：另存为之后照旧，引擎重启接回来按新的文档信息', async () => {
+    const { engine, store, session, open } = setup();
+    open.push(
+      { ...engine.open('签过.pdf', fourPages()), signed: true },
+      { ...engine.open('加密.pdf', fourPages()), encrypted: true },
+      engine.open('普通.pdf', fourPages()),
+    );
+    await session.attach();
+    await flush();
+    const flags = () =>
+      store.getState().documentOrder.map((id) => {
+        const { signed, encrypted } = store.getState().documents[id]!;
+        return [signed === true, encrypted === true];
+      });
+    const opened = [
+      [true, false],
+      [false, true],
+      [false, false],
+    ];
+    expect(flags()).toEqual(opened);
+
+    // 另存为：路径、标题换了，文件还是签过名的
+    engine.transport.emit(EVENT.DOC_SAVED, {
+      docId: 1,
+      path: 'C:\\docs\\另存.pdf',
+      title: '另存.pdf',
+      mode: 'incremental',
+      version: 0,
+    });
+    await flush();
+    expect(flags()).toEqual(opened);
+
+    // 重启这段时间里磁盘上的文件被换过：接回来按新引擎说的
+    const restored = engine.restart(
+      ['另存.pdf', '加密.pdf', '普通.pdf'].map((name) => ({ name, pages: fourPages() })),
+    );
+    engine.transport.emit(EVENT.ENGINE_RESTORED, {
+      docIds: restored.map((d) => d.docId),
+      docs: [{ ...restored[0]!, signed: true }, restored[1]!, { ...restored[2]!, encrypted: true }],
+    });
+    await flush();
+    expect(flags()).toEqual([
+      [true, false],
+      [false, false],
+      [false, true],
+    ]);
+  });
+
+  it('排在已经提交的修改后面问主进程；任务起来后按页数记进度，文档还是原来那份', async () => {
+    const { calls, options } = optimizeOptions();
+    const { engine, store, session, editor, snapshot } = await attached(options);
+    const release = engine.transport.hold(METHOD.EDIT_TRANSFORM);
+    editor.transformObjects([{ page: 0, ids: ['p0-3'], matrix: translationMatrix(10, 0) }]);
+    await flush();
+    const starting = session.optimizeSave!('engine-1');
+    await flush();
+    expect(calls.start).toEqual([]);
+    release();
+    expect(await starting).toBe(true);
+    expect(calls.start).toEqual([1]);
+    expect(store.getState().runningJob).toEqual({
+      jobId: 71,
+      kind: 'optimize',
+      done: 0,
+      total: 4,
+    });
+    engine.transport.emit(EVENT.JOB_PROGRESS, {
+      jobId: 71,
+      kind: 'optimize',
+      done: 3,
+      total: 4,
+    });
+    expect(store.getState().runningJob).toMatchObject({ done: 3, total: 4 });
+    // 存的是另一份文件：没保存的修改还是没保存，名字不变
+    engine.transport.emit(EVENT.JOB_DONE, done({ before: 2000, after: 1000, fallback: false }));
+    await flush();
+    expect(snapshot()).toMatchObject({ name: '提单.pdf', dirty: true });
+    expect(engine.transport.sent(METHOD.DOC_SAVE)).toEqual([]);
+  });
+
+  it('做完说存成了什么、多大、比原来小了没有；自检没过时多一句，用“要注意”的色调', async () => {
+    const { options } = optimizeOptions();
+    const { engine, store, session, snapshot } = await attached(options);
+    let jobId = 71;
+    const finish = async (before: number, after: number, fallback = false) => {
+      await session.optimizeSave!('engine-1');
+      engine.transport.emit(EVENT.JOB_DONE, done({ before, after, fallback }, jobId++));
+      await flush();
+      return store.getState().statusMessage!;
+    };
+    const name = '提单-优化.pdf';
+    const smaller = await finish(12.4 * MB, 8.1 * MB);
+    expect(smaller.text).toBe(format(t.optimize.done, { name, size: '8.1 MB', before: '12.4 MB' }));
+    expect(smaller.tone).toBeUndefined();
+    expect(smaller.action).toBeUndefined();
+    expect((await finish(8 * MB, 8 * MB)).text).toBe(
+      format(t.optimize.doneNotSmaller, { name, size: '8.0 MB' }),
+    );
+    expect((await finish(8 * MB, 9 * MB)).text).toBe(
+      format(t.optimize.doneNotSmaller, { name, size: '9.0 MB' }),
+    );
+    const fallback = await finish(12 * MB, 9 * MB, true);
+    expect(fallback.text).toBe(
+      format(t.optimize.done, { name, size: '9.0 MB', before: '12.0 MB' }) + t.optimize.fallback,
+    );
+    expect(fallback.tone).toBe('warning');
+    expect(snapshot()).toMatchObject({ name: '提单.pdf', dirty: false });
+    expect(store.getState().documentOrder).toEqual(['engine-1']);
+    expect(store.getState().runningJob).toBeNull();
+  });
+
+  it('命令返回之前任务就做完了：照样说，不记进度', async () => {
+    const { engine, session, store } = await attached({
+      ...optimizeOptions().options,
+      optimizeSave: () => {
+        engine.transport.emit(
+          EVENT.JOB_DONE,
+          done({ before: 3 * MB, after: 1 * MB, fallback: false }, 8),
+        );
+        return Promise.resolve({ jobId: 8, name: '快.pdf' });
+      },
+    });
+    expect(await session.optimizeSave!('engine-1')).toBe(true);
+    expect(store.getState().statusMessage?.text).toBe(
+      format(t.optimize.done, { name: '快.pdf', size: '1.0 MB', before: '3.0 MB' }),
+    );
+    expect(store.getState().runningJob).toBeNull();
+  });
+
+  it('用户取消了选位置：得到 false，不记进度、不说话、不弹提示，文档不变', async () => {
+    const { store, session, notices, snapshot } = await attached({
+      ...optimizeOptions().options,
+      optimizeSave: () => Promise.resolve(null),
+    });
+    expect(await session.optimizeSave!('engine-1')).toBe(false);
+    expect(store.getState().runningJob).toBeNull();
+    expect(store.getState().statusMessage).toBeNull();
+    expect(snapshot().dirty).toBe(false);
+    expect(notices).toEqual([]);
+  });
+
+  it('开始不了：已签名、加密的原样说为什么，别的前面加“没能优化保存”', async () => {
+    const answer = { error: { code: 0, message: '' } };
+    const { store, session, notices } = await attached({
+      ...optimizeOptions().options,
+      optimizeSave: () => Promise.reject(answer.error),
+    });
+    const refused = async (code: number, message: string) => {
+      answer.error = { code, message };
+      expect(await session.optimizeSave!('engine-1')).toBe(false);
+      return notices.at(-1);
+    };
+    expect(await refused(ERROR_CODE.E_UNSUPPORTED, '加密的文档不能优化保存')).toEqual({
+      kind: 'error',
+      message: '加密的文档不能优化保存',
+    });
+    expect(await refused(ERROR_CODE.E_SIGNED_FULL_SAVE, '已签名的文档不能优化保存')).toEqual({
+      kind: 'error',
+      message: t.optimize.signed,
+    });
+    expect(await refused(ERROR_CODE.E_INVALID_ARGUMENT, '这份文件正开着，请换一个文件名')).toEqual({
+      kind: 'error',
+      message: format(t.optimize.failed, { reason: '这份文件正开着，请换一个文件名' }),
+    });
+    expect(store.getState().runningJob).toBeNull();
+  });
+
+  it('取消：状态栏说已取消，不弹提示；没做成弹原因', async () => {
+    const { calls, options } = optimizeOptions();
+    const { engine, store, session, notices } = await attached(options);
+    await session.optimizeSave!('engine-1');
+    session.cancelJob!(71);
+    expect(calls.cancelled).toEqual([71]);
+    engine.transport.emit(EVENT.JOB_FAILED, {
+      jobId: 71,
+      kind: 'optimize',
+      message: '已取消',
+      cancelled: true,
+    });
+    expect(store.getState().statusMessage?.text).toBe(t.optimize.cancelled);
+    expect(store.getState().runningJob).toBeNull();
+    expect(notices).toEqual([]);
+
+    await session.optimizeSave!('engine-1');
+    engine.transport.emit(EVENT.JOB_FAILED, {
+      jobId: 72,
+      kind: 'optimize',
+      message: '磁盘已满',
+      cancelled: false,
+    });
+    expect(notices).toEqual([
+      { kind: 'error', message: format(t.optimize.failed, { reason: '磁盘已满' }) },
+    ]);
   });
 });
 

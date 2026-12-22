@@ -232,6 +232,20 @@ fn is_text_decoder(name: &[u8]) -> bool {
 
 /// `FlateOrLZWDecode`：参数无效、LZW 失败、预测器失败时返回 `None`。
 fn flate_or_lzw(lzw: bool, src: &[u8], parms: Option<&PdfObject>) -> Option<Vec<u8>> {
+    let predictor = predictor_of(parms)?;
+    let raw = if lzw {
+        lzw_decode_pdfium(src, parm_int(parms, b"EarlyChange", 1) != 0)?.0
+    } else {
+        inflate_lenient(src).0
+    };
+    if predictor >= 10 || predictor == 2 {
+        return Some(unpredict(&raw, predictor, parms));
+    }
+    Some(raw)
+}
+
+/// Flate、LZW 的 `/DecodeParms` 里的预测器。参数无效时是 `None`：PDFium 这时不解码，整条流按原始字节用。
+pub(crate) fn predictor_of(parms: Option<&PdfObject>) -> Option<i64> {
     let int = |key: &[u8], default: i64| parm_int(parms, key, default);
     let predictor = int(b"Predictor", 0);
     let colors = int(b"Colors", 1);
@@ -244,19 +258,22 @@ fn flate_or_lzw(lzw: bool, src: &[u8], parms: Option<&PdfObject>) -> Option<Vec<
     if bits > i64::from(i32::MAX) - 7 {
         return None;
     }
-    let raw = if lzw {
-        lzw_decode_pdfium(src, int(b"EarlyChange", 1) != 0)?.0
-    } else {
-        inflate_lenient(src).0
-    };
-    if predictor >= 10 || predictor == 2 {
-        let row_bytes = (bits + 7) / 8;
-        if row_bytes <= 0 {
-            return None;
-        }
-        return Some(unpredict(&raw, predictor, parms));
+    if (predictor >= 10 || predictor == 2) && (bits + 7) / 8 <= 0 {
+        return None;
     }
-    Some(raw)
+    Some(predictor)
+}
+
+/// 解开一层 zlib 数据，用最高级别重新压一遍；边解边压，内存里不放解出来的那一份。数据坏了或者没有结尾、解出来
+/// 超过 `limit` 字节、什么也没解出来时是 `None`。预测器不用管：它作用在解出来的数据上，原样压回去。
+pub(crate) fn reflate(data: &[u8], limit: u64) -> Option<Vec<u8>> {
+    let mut source = flate2::read::ZlibDecoder::new(data).take(limit.saturating_add(1));
+    let mut target = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    let length = std::io::copy(&mut source, &mut target).ok()?;
+    if length == 0 || length > limit {
+        return None;
+    }
+    target.finish().ok()
 }
 
 /// zlib 解压，解到流结束、出错或者输入用完为止；出错时保留已经解出来的部分。
@@ -800,6 +817,19 @@ mod tests {
         let data = b"BT /F1 12 Tf (hello) Tj ET".repeat(10);
         let packed = encode_flate(&data);
         assert_eq!(inflate(&packed).unwrap(), data);
+    }
+
+    #[test]
+    fn reflate_only_takes_complete_data_within_the_limit() {
+        let data = b"q 1 0 0 1 0 0 cm Q ".repeat(200);
+        let packed = encode_flate(&data);
+        let smaller = reflate(&packed, data.len() as u64).expect("完整的数据");
+        assert_eq!(inflate(&smaller).unwrap(), data);
+        // 超过上限、被截断、不是 zlib、解出来什么也没有：都不动
+        assert_eq!(reflate(&packed, data.len() as u64 - 1), None);
+        assert_eq!(reflate(&packed[..packed.len() - 5], 1 << 20), None);
+        assert_eq!(reflate(b"not zlib", 1 << 20), None);
+        assert_eq!(reflate(&encode_flate(b""), 1 << 20), None);
     }
 
     #[test]

@@ -1044,6 +1044,16 @@ async fn handle_request(
             };
             apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
         }
+        method::DOC_WRITE_COPY => {
+            let p: messages::DocWriteCopyParams = decode(params)?;
+            let bytes = engine
+                .engine
+                .write_copy(p.doc_id, p.path)
+                .await
+                .map_err(map_engine_error)?;
+            let result = messages::DocWriteCopyResult { bytes };
+            Ok(Some(frame::response_ok(id, &result)))
+        }
         method::PAGE_EXTRACT => {
             let p: messages::PageExtractParams = decode(params)?;
             if p.page_ids.is_empty() {
@@ -2181,6 +2191,10 @@ fn map_engine_error(e: EngineError) -> RpcError {
     {
         return RpcError::new(edit_error_code(edit), edit.to_string());
     }
+    // 优化保存不做加了密的文件：说法是写给用户看的
+    if let EngineError::Save(encrypted @ SaveError::Encrypted) = &e {
+        return RpcError::new(ErrorCode::Unsupported, encrypted.to_string());
+    }
     if let EngineError::Save(SaveError::Io(io)) = &e {
         // 给用户看的说法放在 message 里（界面直接显示），原始的系统错误放在 detail 里
         let mut error = RpcError::new(ErrorCode::WriteFailed, write_failure(io));
@@ -2207,6 +2221,7 @@ fn map_engine_error(e: EngineError) -> RpcError {
         EngineError::VersionConflict { .. } => ErrorCode::VersionConflict,
         EngineError::Edit(edit) => edit_error_code(edit),
         EngineError::Save(SaveError::Signed) => ErrorCode::SignedFullSave,
+        EngineError::Save(SaveError::Encrypted) => ErrorCode::Unsupported,
         EngineError::Save(SaveError::Io(_)) => ErrorCode::WriteFailed,
         // 写不了增量时 PDFium 线程已经退回完整重写或者换成 Signed，到不了这里
         EngineError::Save(

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Icon } from '@magpdf/ui';
 import { hasBackdrop } from '../document/fieldOrder';
 import { t } from '../i18n';
-import { useEditorStore } from '../store/editorStore';
+import { optimizeBlockedReason, useEditorStore } from '../store/editorStore';
 import { exportableSelection } from '../store/exportSelection';
 import { explodableSelection } from '../store/formExplode';
 import type { CommandId } from '../tools/shortcuts';
@@ -21,6 +21,8 @@ interface MenuItem {
   readonly workspace?: WorkspaceId;
   readonly checked?: boolean;
   readonly disabled?: boolean;
+  /** 悬停时说的话，比如灰着的原因 */
+  readonly title?: string;
   readonly separator?: boolean;
 }
 
@@ -57,6 +59,10 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
   const canUndo = editable && historyAt > 0;
   const canRedo = editable && historyAt < historyLength - 1;
   const canSave = editable && Boolean(host?.saveDocument);
+  // 已签名、加了密的文档做不了优化保存（打开时文档信息里就说了）：灰着，悬停写原因
+  const optimizeBlocked = useEditorStore((s) =>
+    optimizeBlockedReason(activeDocumentId ? s.documents[activeDocumentId] : undefined),
+  );
   const pages = pageAbilities(host, activeDocumentId);
   // 调整层级：有选中的对象，并且都不在只能叠加内容的页上（新加的组件也不行，见 reorderSelection）
   const canReorder = useEditorStore((s) => {
@@ -110,6 +116,14 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
         { id: 'sep2', label: '', separator: true },
         { id: 'save', label: t.menuItems.save, command: 'file.save', disabled: !canSave },
         { id: 'saveAs', label: t.menuItems.saveAs, command: 'file.saveAs', disabled: !canSave },
+        // 优化保存存的是另一份文件：宿主能做、引擎打开的文档才能用
+        {
+          id: 'optimizeSave',
+          label: t.menuItems.optimizeSave,
+          command: 'file.optimizeSave',
+          disabled: !editable || !host?.optimizeSave || optimizeBlocked !== undefined,
+          ...(optimizeBlocked ? { title: optimizeBlocked } : {}),
+        },
         ...(host?.templates
           ? ([
               {
@@ -473,6 +487,7 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
                       aria-checked={item.workspace ? checked(item) : undefined}
                       className="mg-menu-item"
                       disabled={item.disabled}
+                      title={item.title}
                       onClick={() => run(item)}
                     >
                       <span className="mg-menu-check">

@@ -4,7 +4,10 @@ import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { COMPONENT_DEFAULTS, mockComponentObject } from '../document/components';
+import { t } from '../i18n';
 import { editorStore } from '../store/editorStore';
+import { EditorHostContext } from './editorHost';
+import type { EditorHost } from './editorHost';
 import { StatusBar, statusMessageMs } from './StatusBar';
 import { ShellContext } from './shellContext';
 import type { ShellCommands } from './shellContext';
@@ -207,5 +210,33 @@ describe('状态栏：提示后面的按钮', () => {
     act(() => vi.advanceTimersByTime(1));
     expect(message()).toBeNull();
     expect(button()).toBeNull();
+  });
+});
+
+describe('状态栏：任务进度', () => {
+  afterEach(() => act(() => editorStore.getState().setRunningJob(null)));
+
+  it('优化保存写“正在优化 3/12…”，点“取消”取消这个任务', () => {
+    const cancelled: number[] = [];
+    const host = { cancelJob: (jobId: number) => cancelled.push(jobId) } as unknown as EditorHost;
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    act(() =>
+      root!.render(
+        <ShellContext.Provider value={{} as ShellCommands}>
+          <EditorHostContext.Provider value={host}>
+            <StatusBar />
+          </EditorHostContext.Provider>
+        </ShellContext.Provider>,
+      ),
+    );
+    act(() =>
+      editorStore.getState().setRunningJob({ jobId: 7, kind: 'optimize', done: 3, total: 12 }),
+    );
+    const progress = () => container!.querySelector<HTMLElement>('.mg-status-batch');
+    expect(progress()?.textContent).toBe(`正在优化 3/12…${t.batch.stop}`);
+    act(() => progress()!.querySelector('button')!.click());
+    expect(cancelled).toEqual([7]);
   });
 });

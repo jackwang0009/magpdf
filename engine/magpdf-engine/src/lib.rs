@@ -18,6 +18,7 @@ mod freight_component;
 mod hidden_tests;
 pub mod image_component;
 pub mod ocr_layer;
+pub mod optimize;
 pub mod overlay;
 #[cfg(test)]
 mod overlay_tests;

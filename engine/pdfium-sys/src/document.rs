@@ -326,6 +326,12 @@ impl<'lib> Document<'lib> {
         usize::try_from(n).unwrap_or(0)
     }
 
+    /// 文件是不是加了密（带安全处理器；口令是空的、打开时不用输的也算）。
+    pub fn is_encrypted(&self) -> bool {
+        // SAFETY: handle 有效。
+        unsafe { raw::FPDF_GetSecurityHandlerRevision(self.handle) >= 0 }
+    }
+
     /// 文档里的数字签名个数（`FPDF_GetSignatureCount`：表单里值为签名字典的签名域）。完整重写会让签名失效（方案 9.2）。
     pub fn signature_count(&self) -> usize {
         // SAFETY: handle 有效。

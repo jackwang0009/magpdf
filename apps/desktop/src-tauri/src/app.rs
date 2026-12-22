@@ -26,6 +26,9 @@
 //!   `print.preview`、`print.check`、`print.calibration` 要的纸张（和可打印区域）是主进程问好的，界面不能直接调。
 //! - 命令 `export_images`、`export_reveal`：导出为图片（[`crate::export`]）。存到哪里由主进程弹对话框问，画和写在
 //!   任务进程里做；“打开所在文件夹”界面只给任务编号，路径一直在主进程手里。
+//! - 命令 `choose_optimize_path`、`optimize_save`：优化保存（[`crate::optimize`]）。和另存为一样先选好地方、界面
+//!   做完存盘前要做的（写识别文字层）再开始；请引擎写副本（`doc.writeCopy`，界面不能直接调），优化、自检在任务进程
+//!   里做。
 //! - 命令 `acknowledge_close_request`、`confirm_exit`：用户要关窗时主进程先不关，发 Tauri 事件
 //!   [`CLOSE_REQUESTED_EVENT`] 让界面问要不要保存，界面同意了才关（[`on_window_event`]）。
 //! - 命令 `settings_get`、`settings_set`：偏好设置（`%APPDATA%\MagPDF\settings.json`，[`crate::settings`]）。
@@ -58,9 +61,9 @@ use magpdf_ipc::host::{EngineLaunch, HostError, HostEvent, Supervisor};
 use magpdf_ipc::messages::{
     DocCreateBlankParams, DocCreateBuiltinParams, DocCreateOverlayParams, DocExportTemplateParams,
     DocInfo, DocSaveResult, DocSaved, EngineFailed, EngineRestored, ErrorCode, ExportImagesParams,
-    ExportImagesStarted, MAX_BLANK_PAGES, OverlayBase, OverlayBaseCut, OverlayBasePage,
-    OverlayBasePageParams, PageExtractResult, PrintCalibrateParams, PrintCheck, PrintCheckParams,
-    PrintPreview, PrintPreviewParams, PrintStartParams, PrinterCapabilities,
+    ExportImagesStarted, MAX_BLANK_PAGES, OptimizeStarted, OverlayBase, OverlayBaseCut,
+    OverlayBasePage, OverlayBasePageParams, PageExtractResult, PrintCalibrateParams, PrintCheck,
+    PrintCheckParams, PrintPreview, PrintPreviewParams, PrintStartParams, PrinterCapabilities,
     PrinterCapabilitiesParams, PrinterInfo, PrinterOffsetParams, PrinterPropertiesParams, RpcError,
     SplitGridParams, TemplatePreview, event, method,
 };
@@ -79,6 +82,7 @@ use crate::diagnostics;
 use crate::dropped_files;
 use crate::export;
 use crate::leftover::{self, Leftover, RecoverableDocument};
+use crate::optimize;
 use crate::printing::{self, PrintSpool};
 use crate::settings::{Settings, SettingsFile, SettingsPatch};
 use crate::shared_tiles::{self, FillError, SharedTile, SharedTiles};
@@ -122,6 +126,8 @@ pub(crate) struct Shell {
     close_acknowledged: AtomicBool,
     /// 另存为时用户选好的地方（docId → 路径），存的时候取走（[`choose_save_path`]）。
     chosen_paths: Mutex<HashMap<u32, PathBuf>>,
+    /// 优化保存选好的地方（[`choose_optimize_path`]），和另存为的分开记。
+    pub(crate) optimize_paths: optimize::ChosenPaths,
     /// 用户选的套打底图文件（[`overlay_pick_base`]），读得出来才记下。
     overlay_base: Mutex<Option<PathBuf>>,
     pub(crate) settings: SettingsFile,
@@ -248,6 +254,7 @@ fn forwardable(name: &str) -> bool {
         || name == method::DOC_OPEN
         || name == method::DOC_CREATE_BLANK
         || name == method::DOC_EXPORT_TEMPLATE
+        || name == method::DOC_WRITE_COPY
         || name == method::DOC_CREATE_BUILTIN
         || name == method::DOC_CREATE_OVERLAY
         || name == method::OVERLAY_BASE_PAGE
@@ -486,6 +493,24 @@ async fn export_images(
 #[tauri::command]
 fn export_reveal(shell: State<'_, Shell>, job_id: u32) -> Result<(), RpcError> {
     export::export_reveal(&shell, job_id)
+}
+
+/// 优化保存第一步：弹“另存为”问存到哪里，用户取消返回 `false`。已签名、加密的文档在弹框之前就报错。
+#[tauri::command]
+async fn choose_optimize_path(
+    app: AppHandle,
+    window: WebviewWindow,
+    doc_id: u32,
+) -> Result<bool, RpcError> {
+    optimize::choose_optimize_path(app, window, doc_id).await
+}
+
+/// 优化保存第二步：把文档无损优化后存到选好的地方。
+#[tauri::command]
+async fn optimize_save(app: AppHandle, doc_id: u32) -> Result<OptimizeStarted, RpcError> {
+    let engine =
+        engine_bin().map_err(|error| ErrorCode::Internal.error_with(format!("{error:#}")))?;
+    optimize::optimize_save(app, engine, doc_id).await
 }
 
 /// 记下这台打印机的打印偏移（不动记着的纸张）。
@@ -1348,6 +1373,7 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
         exit_confirmed: AtomicBool::new(false),
         close_acknowledged: AtomicBool::new(false),
         chosen_paths: Mutex::new(HashMap::new()),
+        optimize_paths: optimize::ChosenPaths::default(),
         overlay_base: Mutex::new(None),
         log_dir: Some(log_dir),
         last_diagnostics: Mutex::new(None),
@@ -1393,6 +1419,8 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
             printer_remember_offset,
             export_images,
             export_reveal,
+            choose_optimize_path,
+            optimize_save,
             cancel_job,
             acknowledge_close_request,
             confirm_exit,
@@ -1482,6 +1510,7 @@ mod tests {
             "doc.open",
             "doc.createBlank",
             "doc.exportTemplate",
+            "doc.writeCopy",
             "doc.createBuiltin",
             "doc.createOverlay",
             "overlay.basePage",

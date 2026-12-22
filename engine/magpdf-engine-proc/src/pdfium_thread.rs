@@ -590,6 +590,12 @@ pub enum Job {
         hidden: Vec<ObjectId>,
         reply: Reply<Extracted>,
     },
+    /// 把文档现在的内容完整重写到别的文件（优化保存），不改会话。回写出的字节数。
+    WriteCopy {
+        doc_id: u32,
+        path: String,
+        reply: Reply<u64>,
+    },
     /// 改设置（`session.configure`）：撤销步数上限（开着的文档和以后打开的）、自动备份的间隔。没给的不变。
     Configure {
         history_limit: Option<usize>,
@@ -1000,6 +1006,20 @@ impl EngineHandle {
             page_ids,
             path,
             hidden,
+            reply,
+        })
+        .await
+    }
+
+    /// 把文档现在的内容完整重写到 `path`（见 `Session::write_copy`），返回写出的字节数。
+    pub async fn write_copy(
+        &self,
+        doc_id: u32,
+        path: String,
+    ) -> std::result::Result<u64, EngineError> {
+        self.ask(|reply| Job::WriteCopy {
+            doc_id,
+            path,
             reply,
         })
         .await
@@ -1652,6 +1672,13 @@ impl PdfiumState {
                 reply,
             } => {
                 let _ = reply.send(self.extract_pages(doc_id, &page_ids, &path, &hidden));
+            }
+            Job::WriteCopy {
+                doc_id,
+                path,
+                reply,
+            } => {
+                let _ = reply.send(self.write_copy(doc_id, &path));
             }
             Job::BatchCheck {
                 doc_id,
@@ -2871,13 +2898,7 @@ impl PdfiumState {
         hidden: &[ObjectId],
     ) -> std::result::Result<Extracted, EngineError> {
         let target = std::path::Path::new(path);
-        if self
-            .docs
-            .iter()
-            .any(|d| std::path::Path::new(&d.path) == target)
-        {
-            return Err(EngineError::InvalidArgument("不能存到正开着的文档上"));
-        }
+        self.refuse_open_document(target)?;
         let d = self.find_mut(doc_id)?;
         let pages = live_pages(&d.session, doc_id, page_ids)?;
         let bytes = d.session.extract_pages(&pages)?;
@@ -2886,6 +2907,28 @@ impl PdfiumState {
             bytes: bytes.len() as u64,
             hidden: hidden_per_page(&d.session, &pages, hidden),
         })
+    }
+
+    /// 优化保存的副本（见 `Session::write_copy`），同样不能是正开着的文档。
+    fn write_copy(&mut self, doc_id: u32, path: &str) -> std::result::Result<u64, EngineError> {
+        let target = std::path::Path::new(path);
+        self.refuse_open_document(target)?;
+        Ok(self.find(doc_id)?.session.write_copy(target)?)
+    }
+
+    /// 写别的文件时不能写到正开着的文档上：会把它的文件换掉，引擎这边却不知道。
+    fn refuse_open_document(
+        &self,
+        target: &std::path::Path,
+    ) -> std::result::Result<(), EngineError> {
+        if self
+            .docs
+            .iter()
+            .any(|d| std::path::Path::new(&d.path) == target)
+        {
+            return Err(EngineError::InvalidArgument("不能存到正开着的文档上"));
+        }
+        Ok(())
     }
 }
 
@@ -2935,6 +2978,8 @@ fn info(d: &OpenDoc) -> DocInfo {
         page_height,
         unsaved: d.unsaved(),
         draft: d.draft.then_some(true),
+        signed: (doc.signature_count() > 0).then_some(true),
+        encrypted: doc.is_encrypted().then_some(true),
     }
 }
 

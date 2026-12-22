@@ -25,6 +25,7 @@ export const zhCN = {
     close: '关闭',
     save: '保存',
     saveAs: '另存为…',
+    optimizeSave: '优化保存…',
     saveTemplate: '存储为模板…',
     saveAsTemplate: '存储为模板…',
     newOverlay: '新建套打模板…',
@@ -511,6 +512,24 @@ export const zhCN = {
     failed: '没能导出：{reason}',
     reveal: '打开文件夹',
     revealFailed: '没能打开文件夹：{reason}',
+  },
+  /** 优化保存（方案 9.1、《交互设计》6.13）：状态栏的进度和做完的说法，开始不了、没做成的原因 */
+  optimize: {
+    running: '正在优化 {done}/{total}…',
+    /** 存出去的比原来小：`{size}` 是存出去的大小，`{before}` 是原来的 */
+    done: '已存为“{name}”，{size}，原来 {before}',
+    doneNotSmaller: '已存为“{name}”，{size}，没有变小',
+    /** 像另存为一样先写了识别文字层时接在后面，`{n}` 是页数 */
+    layers: '，{n} 页扫描页写入了识别文字层',
+    /** 自检没过、存的是没优化的那一份时接在最后 */
+    fallback: '。优化后的画面和原来不一样，存的是没优化的',
+    cancelled: '已取消优化保存',
+    /** 开始不了、没做成时；主进程、引擎拒绝的理由本身说清了的（已签名、加密之类）不套这一句 */
+    failed: '没能优化保存：{reason}',
+    /** 已签名、加了密的文档做不了：菜单里灰着时悬停显示的话，引擎拒绝时的提示 */
+    signed: '已签名的文档不能优化：完整重写会让签名失效',
+    encrypted: '加密的文档不能优化保存',
+    unavailable: '当前文档暂时不能优化保存',
   },
   /** 打印前条码检查（方案 11.5、《交互设计》6.3、6.6） */
   barcodeCheck: {

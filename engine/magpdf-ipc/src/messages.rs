@@ -237,6 +237,8 @@ names! {
         DOC_CREATE_OVERLAY = "doc.createOverlay";
         DOC_CLOSE = "doc.close";
         DOC_SAVE = "doc.save";
+        /// 主进程用：把文档现在的样子完整重写成另一份文件，会话不变，参数见 [`DocWriteCopyParams`]。优化保存的快照。
+        DOC_WRITE_COPY = "doc.writeCopy";
         DOC_SNAPSHOT = "doc.snapshot";
         OBJ_LIST = "obj.list";
         OBJ_HIT_TEST = "obj.hitTest";
@@ -438,6 +440,14 @@ pub struct DocInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub draft: Option<bool>,
+    /// 已签名：只能增量保存（方案 9.2），不能优化保存。没签名时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub signed: Option<bool>,
+    /// 文件加了密：不能优化保存（读写层不解密）。没加密时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub encrypted: Option<bool>,
 }
 
 /// `doc.createBlank` 一次最多建多少页。
@@ -629,6 +639,25 @@ pub struct DocSaveResult {
     pub dropped: u32,
     /// 实际是怎么存的（要增量保存、写不了增量时会退回完整重写）。
     pub mode: SaveMode,
+}
+
+/// `doc.writeCopy` 的参数。只有主进程能发。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DocWriteCopyParams {
+    pub doc_id: u32,
+    /// 写到哪里（完整路径）。不能是正开着的文档。
+    pub path: String,
+}
+
+/// `doc.writeCopy` 的返回值。已签名的文档报 `E_SIGNED_FULL_SAVE`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DocWriteCopyResult {
+    /// 写出的字节数。
+    pub bytes: u64,
 }
 
 /// `doc.saved` 事件的参数（《接口协议》第 7 节）。另存为之后 `path`、`title` 是新的。
@@ -2304,6 +2333,9 @@ pub enum JobSpec {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         only: Option<Vec<u32>>,
     },
+    /// 优化保存：把 `source`（`doc.writeCopy` 写的）无损地变小，逐页比过画面之后写成 `file`。
+    #[serde(rename_all = "camelCase")]
+    Optimize { source: String, file: String },
 }
 
 /// 任务进程往标准输出写的一行 JSON。
@@ -2314,6 +2346,12 @@ pub enum JobLine {
     Progress { done: u32, total: u32 },
     /// 做完了，结果已经写好；`pages` 是结果的页数。
     Done { pages: u32 },
+    /// 优化保存做完了：`bytes` 是写出的字节数，`fallback` 为真是自检没过、写的是没优化的那一份。
+    Optimized {
+        pages: u32,
+        bytes: u64,
+        fallback: bool,
+    },
     /// 做不成，说明可以直接给用户看。
     Failed { message: String },
 }
@@ -2328,6 +2366,8 @@ pub enum JobKind {
     Print,
     /// 导出为图片；`job.done` 的 `pages` 是写好了几张图。
     ExportImages,
+    /// 优化保存；`job.done` 带着 `optimized`。
+    Optimize,
 }
 
 /// `job.progress` 事件的参数。
@@ -2351,6 +2391,33 @@ pub struct JobDone {
     pub kind: JobKind,
     pub document: Option<DocInfo>,
     pub pages: u32,
+    /// 优化保存的结果；别的任务没有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub optimized: Option<OptimizeOutcome>,
+}
+
+/// 优化保存省了多少（`job.done` 的 `optimized`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct OptimizeOutcome {
+    /// 原来多少字节：磁盘上那份文件现在的大小；还没存过的草稿是没优化时完整重写的大小。
+    pub before: u64,
+    /// 存出去的多少字节。
+    pub after: u64,
+    /// 优化后的画面和原来有不一样，存的是没优化的那一份。
+    pub fallback: bool,
+}
+
+/// 主进程命令 `optimize_save` 的返回值：任务起来了。位置在这之前由 `choose_optimize_path` 问好。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct OptimizeStarted {
+    pub job_id: u32,
+    /// 存成的文件名，给用户看。
+    pub name: String,
 }
 
 /// `job.failed` 事件的参数。`cancelled` 为真时是用户取消的，不用再提示。

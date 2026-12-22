@@ -16,9 +16,13 @@
 
 use std::collections::BTreeMap;
 
+use super::filter::encode_flate;
 use super::lexer::MAX_DEPTH;
 use super::object::{PdfDict, PdfObject, PdfStreamRef, encode_name};
 use super::reader::{EntryLocation, PdfDocument};
+
+/// [`write_packed`] 一条对象流最多装几个对象。
+pub(crate) const OBJECTS_PER_STREAM: usize = 200;
 
 /// 写不出来的原因。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -172,21 +176,14 @@ impl<'a> IncrementalWriter<'a> {
                     generation: *generation,
                 },
             );
-            out.extend_from_slice(format!("{number} {generation} obj\n").as_bytes());
-            write_object(&mut out, object);
-            out.extend_from_slice(b"\nendobj\n");
+            write_indirect(&mut out, *number, *generation, object);
         }
 
         if !self.packed.is_empty() {
             let archive = self.next_object;
             self.next_object += 1;
             allocated.push(archive);
-            let mut header = Vec::new();
-            let mut body = Vec::new();
-            for (index, (number, object)) in self.packed.iter().enumerate() {
-                header.extend_from_slice(format!("{number} {} ", body.len()).as_bytes());
-                write_object(&mut body, object);
-                body.push(b'\n');
+            for (index, number) in self.packed.keys().enumerate() {
                 entries.insert(
                     *number,
                     XrefEntry::Compressed {
@@ -195,12 +192,8 @@ impl<'a> IncrementalWriter<'a> {
                     },
                 );
             }
-            let mut dict = PdfDict::new();
-            dict.set(b"Type", PdfObject::Name(b"ObjStm".to_vec()));
-            dict.set(b"N", PdfObject::Int(self.packed.len() as i64));
-            dict.set(b"First", PdfObject::Int(header.len() as i64));
-            let mut data = header;
-            data.extend_from_slice(&body);
+            let stream =
+                object_stream(self.packed.iter().map(|(number, object)| (*number, object)));
             let offset = out.len() - base;
             entries.insert(
                 archive,
@@ -209,16 +202,7 @@ impl<'a> IncrementalWriter<'a> {
                     generation: 0,
                 },
             );
-            out.extend_from_slice(format!("{archive} 0 obj\n").as_bytes());
-            write_object(
-                &mut out,
-                &PdfObject::Stream(PdfStreamRef {
-                    dict,
-                    data,
-                    span: (0, 0),
-                }),
-            );
-            out.extend_from_slice(b"\nendobj\n");
+            write_indirect(&mut out, archive, 0, &PdfObject::Stream(stream));
         }
 
         let use_stream = if doc.rebuilt {
@@ -247,14 +231,122 @@ impl<'a> IncrementalWriter<'a> {
                 },
             );
             let size = old_size.max(number + 1);
-            write_xref_stream(&mut out, doc, number, size, prev, &entries)?;
+            write_xref_stream(
+                &mut out,
+                doc.trailer_dict(),
+                number,
+                size,
+                prev,
+                &entries,
+                false,
+            )?;
         } else {
             let last = entries.keys().next_back().copied().unwrap_or(0);
             let size = old_size.max(last + 1);
-            write_xref_table(&mut out, doc, size, prev, &entries)?;
+            write_xref_table(&mut out, doc.trailer_dict(), size, prev, &entries)?;
         }
         out.extend_from_slice(format!("startxref\n{xref_offset}\n%%EOF\n").as_bytes());
         Ok((out, allocated))
+    }
+}
+
+/// 写一份新文件，只有一节压缩的交叉引用流（PDF 1.5 起）：流、代号不是 0 的对象、`/Encrypt` 照写成普通对象，别的
+/// 装进压缩的对象流，每条最多 [`OBJECTS_PER_STREAM`] 个。对象号不变，对象流和交叉引用流从 `first_free` 起分号；
+/// `trailer` 里的 `/Root`、`/Info`、`/ID`、`/Encrypt` 带上。返回写出的字节和装进对象流的对象个数。
+pub(crate) fn write_packed(
+    objects: &BTreeMap<u32, (u16, PdfObject)>,
+    trailer: &PdfDict,
+    first_free: u32,
+) -> Result<(Vec<u8>, usize), WriteError> {
+    let encrypt = trailer
+        .get(b"Encrypt")
+        .and_then(PdfObject::as_ref)
+        .map(|(number, _)| number);
+    let mut out = b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n".to_vec();
+    let mut entries = BTreeMap::from([(0, XrefEntry::Free)]);
+    let mut packable = Vec::new();
+    for (&number, (generation, object)) in objects {
+        if *generation == 0 && !matches!(object, PdfObject::Stream(_)) && encrypt != Some(number) {
+            packable.push((number, object));
+            continue;
+        }
+        entries.insert(
+            number,
+            XrefEntry::Normal {
+                offset: out.len(),
+                generation: *generation,
+            },
+        );
+        write_indirect(&mut out, number, *generation, object);
+    }
+    let mut next = first_free;
+    for group in packable.chunks(OBJECTS_PER_STREAM) {
+        let mut stream = object_stream(group.iter().copied());
+        stream.data = encode_flate(&stream.data);
+        stream
+            .dict
+            .set(b"Filter", PdfObject::Name(b"FlateDecode".to_vec()));
+        for (index, &(number, _)) in group.iter().enumerate() {
+            entries.insert(
+                number,
+                XrefEntry::Compressed {
+                    stream: next,
+                    index: index as u32,
+                },
+            );
+        }
+        entries.insert(
+            next,
+            XrefEntry::Normal {
+                offset: out.len(),
+                generation: 0,
+            },
+        );
+        write_indirect(&mut out, next, 0, &PdfObject::Stream(stream));
+        next += 1;
+    }
+    let offset = out.len();
+    entries.insert(
+        next,
+        XrefEntry::Normal {
+            offset,
+            generation: 0,
+        },
+    );
+    let size = entries.keys().next_back().copied().unwrap_or(0) + 1;
+    write_xref_stream(&mut out, trailer, next, size, None, &entries, true)?;
+    out.extend_from_slice(format!("startxref\n{offset}\n%%EOF\n").as_bytes());
+    Ok((out, packable.len()))
+}
+
+/// 间接对象 `number generation obj … endobj`。
+fn write_indirect(out: &mut Vec<u8>, number: u32, generation: u16, object: &PdfObject) {
+    out.extend_from_slice(format!("{number} {generation} obj\n").as_bytes());
+    write_object(out, object);
+    out.extend_from_slice(b"\nendobj\n");
+}
+
+/// 把这些对象装成一条对象流（`/Type /ObjStm`，数据没压缩）。对象在流里的序号就是给的先后。
+fn object_stream<'a>(objects: impl Iterator<Item = (u32, &'a PdfObject)>) -> PdfStreamRef {
+    let mut header = Vec::new();
+    let mut body = Vec::new();
+    let mut count = 0i64;
+    for (number, object) in objects {
+        header.extend_from_slice(format!("{number} {} ", body.len()).as_bytes());
+        write_object(&mut body, object);
+        body.push(b'\n');
+        count += 1;
+    }
+    let mut dict = PdfDict::new();
+    dict.set(b"Type", PdfObject::Name(b"ObjStm".to_vec()));
+    dict.set(b"N", PdfObject::Int(count));
+    dict.set(b"First", PdfObject::Int(header.len() as i64));
+    let mut data = header;
+    data.extend_from_slice(&body);
+    PdfStreamRef {
+        dict,
+        data,
+        span: (0, 0),
     }
 }
 
@@ -271,9 +363,9 @@ fn runs(entries: &BTreeMap<u32, XrefEntry>) -> Vec<(u32, Vec<XrefEntry>)> {
 }
 
 /// trailer 里要带上的键（`/Size`、`/Prev` 另外写）。
-fn carry_trailer_keys(doc: &PdfDocument, dict: &mut PdfDict) {
+fn carry_trailer_keys(trailer: &PdfDict, dict: &mut PdfDict) {
     for key in [&b"Root"[..], b"Info", b"ID", b"Encrypt"] {
-        if let Some(value) = doc.trailer_dict().get(key) {
+        if let Some(value) = trailer.get(key) {
             dict.set(key, value.clone());
         }
     }
@@ -281,7 +373,7 @@ fn carry_trailer_keys(doc: &PdfDocument, dict: &mut PdfDict) {
 
 fn write_xref_table(
     out: &mut Vec<u8>,
-    doc: &PdfDocument,
+    trailer: &PdfDict,
     size: u32,
     prev: Option<usize>,
     entries: &BTreeMap<u32, XrefEntry>,
@@ -309,7 +401,7 @@ fn write_xref_table(
     if let Some(prev) = prev {
         dict.set(b"Prev", PdfObject::Int(prev as i64));
     }
-    carry_trailer_keys(doc, &mut dict);
+    carry_trailer_keys(trailer, &mut dict);
     out.extend_from_slice(b"trailer\n");
     write_object(out, &PdfObject::Dict(dict));
     out.push(b'\n');
@@ -318,13 +410,14 @@ fn write_xref_table(
 
 fn write_xref_stream(
     out: &mut Vec<u8>,
-    doc: &PdfDocument,
+    trailer: &PdfDict,
     number: u32,
     size: u32,
     prev: Option<usize>,
     entries: &BTreeMap<u32, XrefEntry>,
+    compress: bool,
 ) -> Result<(), WriteError> {
-    let mut data = Vec::with_capacity(entries.len() * 9);
+    let mut data: Vec<u8> = Vec::with_capacity(entries.len() * 9);
     let mut index = Vec::new();
     for (start, items) in runs(entries) {
         index.push(PdfObject::Int(i64::from(start)));
@@ -360,17 +453,21 @@ fn write_xref_stream(
     if let Some(prev) = prev {
         dict.set(b"Prev", PdfObject::Int(prev as i64));
     }
-    carry_trailer_keys(doc, &mut dict);
-    out.extend_from_slice(format!("{number} 0 obj\n").as_bytes());
-    write_object(
+    carry_trailer_keys(trailer, &mut dict);
+    if compress {
+        data = encode_flate(&data);
+        dict.set(b"Filter", PdfObject::Name(b"FlateDecode".to_vec()));
+    }
+    write_indirect(
         out,
+        number,
+        0,
         &PdfObject::Stream(PdfStreamRef {
             dict,
             data,
             span: (0, 0),
         }),
     );
-    out.extend_from_slice(b"\nendobj\n");
     Ok(())
 }
 

@@ -11,7 +11,7 @@ import { overflowingNames } from '../document/fillFields';
 import { describeError } from '../engine/transport';
 import { format, t } from '../i18n';
 import { deleteNow } from '../store/deleteRequest';
-import { editorStore } from '../store/editorStore';
+import { editorStore, optimizeBlockedReason } from '../store/editorStore';
 import type { EditorStore } from '../store/editorStore';
 import { exportableSelection } from '../store/exportSelection';
 import { hiddenPerPage } from '../store/hiddenObjects';
@@ -365,19 +365,37 @@ export function EditorShell({
     finishClose(pending.ids, pending.exit);
   }, [host, finishClose, hiddenSave]);
 
-  /** 保存或另存为。还有隐藏的对象时先问过、照回答做完再存。 */
-  const saveDocument = useCallback(
-    (id: string, saveAs: boolean) => {
-      if (!host?.saveDocument || hiddenSave.busy()) return;
+  /** 存之前：还有隐藏的对象时先问过、照回答做完，再 `save`。问到一半取消、删不掉就不存。 */
+  const askHiddenThenSave = useCallback(
+    (id: string, save: () => Promise<unknown>) => {
+      if (hiddenSave.busy()) return;
       if (!hiddenSave.needed(id)) {
-        void host.saveDocument(id, saveAs);
+        void save();
         return;
       }
       void hiddenSave.ask(id).then(async (plan) => {
-        if (plan && (await hiddenSave.apply(id, plan))) await host.saveDocument?.(id, saveAs);
+        if (plan && (await hiddenSave.apply(id, plan))) await save();
       });
     },
-    [host, hiddenSave],
+    [hiddenSave],
+  );
+
+  /** 保存或另存为。 */
+  const saveDocument = useCallback(
+    (id: string, saveAs: boolean) => {
+      if (!host?.saveDocument) return;
+      askHiddenThenSave(id, () => host.saveDocument!(id, saveAs));
+    },
+    [host, askHiddenThenSave],
+  );
+
+  /** 优化保存：存出去的是另一份文件，里面同样带着隐藏的对象，所以和另存为一样先问。 */
+  const optimizeSave = useCallback(
+    (id: string) => {
+      if (!host?.optimizeSave) return;
+      askHiddenThenSave(id, () => host.optimizeSave!(id));
+    },
+    [host, askHiddenThenSave],
   );
 
   // 用户点了窗口的关闭按钮：问过要不要保存再让宿主关
@@ -729,6 +747,17 @@ export function EditorShell({
           }
           return true;
         }
+        case 'file.optimizeSave': {
+          const state = store.getState();
+          const id = state.activeDocumentId;
+          const blocked = id ? optimizeBlockedReason(state.documents[id]) : undefined;
+          if (id && host?.optimizeSave && host.documentEditor(id) && blocked === undefined) {
+            // 和保存一样，正在编辑的文字先提交：存出去的那一份里有这些字
+            canvasRegistry.get(id)?.commitTextEdit();
+            optimizeSave(id);
+          }
+          return true;
+        }
         default:
           break;
       }
@@ -938,6 +967,7 @@ export function EditorShell({
     host,
     requestClose,
     saveDocument,
+    optimizeSave,
     settingsHost,
   ]);
 

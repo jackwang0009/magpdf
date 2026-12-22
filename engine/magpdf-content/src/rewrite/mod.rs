@@ -5,10 +5,13 @@
 //!   （[`RewriteError::Unsupported`]），调用方把这一页交给 PDFium 的生成器。
 //! - [`save_incremental`]：把新字节写进文件。内容流被多页共用时另建一条流并重写页字典；
 //!   重写不了的页原样留着并报告出来。
+//! - [`optimize`]：无损优化一份完整重写出来的文件（合并相同的流、重新压缩、装进对象流）。
 
+mod optimize;
 mod plan;
 mod save;
 
+pub use optimize::{OptimizeError, OptimizeStats, OptimizedDocument, optimize};
 pub use plan::{EditSet, EditTarget, PageRewrite, RewriteError, plan_page};
 pub use save::{
     CompactedDocument, PageUpdate, SavedDocument, reachable_objects, save_full_rewrite,

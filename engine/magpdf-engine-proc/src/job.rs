@@ -5,7 +5,7 @@
 //! 进度和结果按行写到标准输出（[`JobLine`]），主进程转成 `job.progress`、`job.done`、`job.failed` 事件。取消时
 //! 主进程直接结束这个进程；结果先写在同目录的临时文件里，做完才换成 `output`，半截的不会留在那里。
 //! 打印没有结果文件：页面直接送进打印队列，没有 `EndDoc` 就结束的任务系统会丢掉（见 [`print`]）。导出图片一页
-//! 一个文件，写法见 [`export`]。
+//! 一个文件，写法见 [`export`]；优化保存见 [`optimize`]。
 
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -16,7 +16,7 @@ use magpdf_engine::split::{self, Grid, Margins, SplitError};
 use magpdf_ipc::messages::{JobLine, JobSpec, PrintSettings};
 use pdfium_sys::Library;
 
-use crate::export;
+use crate::{export, optimize};
 
 /// 读一行任务，做完。返回进程的退出码：做成了是 0。
 pub fn run() -> Result<i32> {
@@ -33,7 +33,7 @@ pub fn run() -> Result<i32> {
             total,
             start,
             step,
-        } => batch_serial(&source, &output, SerialBatch { total, start, step }),
+        } => batch_serial(&source, &output, SerialBatch { total, start, step }).map(done),
         JobSpec::SplitGrid {
             source,
             output,
@@ -55,13 +55,14 @@ pub fn run() -> Result<i32> {
                 },
                 label: label_size.map(|[width, height]| (width, height)),
             },
-        ),
+        )
+        .map(done),
         JobSpec::Print {
             source,
             settings,
             output,
             hidden,
-        } => print(&source, &settings, output.as_deref(), &hidden),
+        } => print(&source, &settings, output.as_deref(), &hidden).map(done),
         JobSpec::ExportImages {
             source,
             files,
@@ -83,11 +84,15 @@ pub fn run() -> Result<i32> {
                 only: only.as_deref(),
             },
             |done, total| emit(&JobLine::Progress { done, total }),
-        ),
+        )
+        .map(done),
+        JobSpec::Optimize { source, file } => optimize::run(&source, &file, |done, total| {
+            emit(&JobLine::Progress { done, total });
+        }),
     };
     Ok(match outcome {
-        Ok(pages) => {
-            emit(&JobLine::Done { pages });
+        Ok(line) => {
+            emit(&line);
             0
         }
         Err(message) => {
@@ -95,6 +100,11 @@ pub fn run() -> Result<i32> {
             1
         }
     })
+}
+
+/// 做成了、只报页数的任务。
+fn done(pages: u32) -> JobLine {
+    JobLine::Done { pages }
 }
 
 fn emit(line: &JobLine) {

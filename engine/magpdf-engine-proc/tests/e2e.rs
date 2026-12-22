@@ -3160,6 +3160,27 @@ fn signed_pdf() -> Vec<u8> {
         b"<< /FT /Sig /T (Signature1) /Type /Annot /Subtype /Widget /Rect [0 0 0 0] /P 3 0 R /V 5 0 R >>",
         b"<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /ByteRange [0 0 0 0] /Contents <00> >>",
     ];
+    classic_pdf(&objects, "")
+}
+
+/// 一页、加了密的 PDF：标准安全处理器（40 位 RC4），两个口令都是空的，打开不用输口令。O、U 按空口令和这个 /ID
+/// 算好；没有字符串和流，不用另外加密。
+fn encrypted_pdf() -> Vec<u8> {
+    let objects: [&[u8]; 4] = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] >>",
+        b"<< /Filter /Standard /V 1 /R 2 /P -4 /O <2055C756C72E1AD702608E8196ACAD447AD32D17CFF583235F6DD15FED7DAB67> \
+          /U <B6271BB74F4FD4BF931172DCDE8682912EDC27B84AD0DC7CB83DC19FB91734D5> >>",
+    ];
+    classic_pdf(
+        &objects,
+        "/Encrypt 4 0 R /ID [<000102030405060708090A0B0C0D0E0F> <000102030405060708090A0B0C0D0E0F>]",
+    )
+}
+
+/// 按对象（从 1 号起，1 号是目录）拼一份经典交叉引用表的 PDF。
+fn classic_pdf(objects: &[&[u8]], trailer_extra: &str) -> Vec<u8> {
     let mut pdf = b"%PDF-1.7\n".to_vec();
     let mut offsets = Vec::new();
     for (i, body) in objects.iter().enumerate() {
@@ -3169,14 +3190,134 @@ fn signed_pdf() -> Vec<u8> {
         pdf.extend_from_slice(b"\nendobj\n");
     }
     let xref = pdf.len();
-    pdf.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+    let size = objects.len() + 1;
+    pdf.extend_from_slice(format!("xref\n0 {size}\n0000000000 65535 f \n").as_bytes());
     for offset in offsets {
         pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
     }
     pdf.extend_from_slice(
-        format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        format!(
+            "trailer\n<< /Size {size} /Root 1 0 R {trailer_extra} >>\nstartxref\n{xref}\n%%EOF\n"
+        )
+        .as_bytes(),
     );
     pdf
+}
+
+/// `doc.open` 带着签名、加密的标记（界面据此灰掉优化保存），普通文档没有；这两种写不了副本。
+#[tokio::test]
+async fn signed_and_encrypted_documents_say_so_and_cannot_be_copied() {
+    let dir = std::env::temp_dir().join(format!("magpdf-flags-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let signed = dir.join("合同.pdf");
+    std::fs::write(&signed, signed_pdf()).unwrap();
+    let encrypted = dir.join("加密.pdf");
+    std::fs::write(&encrypted, encrypted_pdf()).unwrap();
+    let copy = dir.join("副本.pdf");
+
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let plain = engine
+        .call(
+            method::DOC_OPEN,
+            json!({ "path": sample("freight-bl-composite.pdf") }),
+        )
+        .await;
+    assert_eq!(
+        (plain.get("signed"), plain.get("encrypted")),
+        (None, None),
+        "{plain}"
+    );
+    for (file, flags, code, message) in [
+        (
+            &signed,
+            (Some(&json!(true)), None),
+            ErrorCode::SignedFullSave,
+            None,
+        ),
+        (
+            &encrypted,
+            (None, Some(&json!(true))),
+            ErrorCode::Unsupported,
+            Some("加密的文档不能优化保存"),
+        ),
+    ] {
+        let doc = engine.call(method::DOC_OPEN, json!({ "path": file })).await;
+        assert_eq!((doc.get("signed"), doc.get("encrypted")), flags, "{doc}");
+        let error = engine
+            .call_err(
+                method::DOC_WRITE_COPY,
+                json!({ "docId": doc["docId"], "path": copy }),
+            )
+            .await;
+        assert_eq!(error["code"], code.code(), "{error}");
+        if let Some(message) = message {
+            assert_eq!(error["message"], message);
+        }
+        assert!(!copy.exists());
+    }
+
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 写副本（优化保存的快照）带着没存的修改，文档本身不变：版本号照旧，原文件不动，之后照样能存。
+#[tokio::test]
+async fn a_copy_carries_unsaved_changes_and_leaves_the_document_alone() {
+    let dir = std::env::temp_dir().join(format!("magpdf-copy-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("提单.pdf");
+    std::fs::copy(sample("freight-bl-composite.pdf"), &file).unwrap();
+    let original = std::fs::read(&file).unwrap();
+    let copy = dir.join("副本.pdf");
+
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let doc = engine.call(method::DOC_OPEN, json!({ "path": file })).await;
+    let doc_id = doc["docId"].as_u64().unwrap();
+    engine
+        .edit(
+            method::COMP_PLACE,
+            json!({
+                "docId": doc_id, "baseVersion": 0, "pageId": 0,
+                "type": "code128", "params": { "content": "UNSAVED" }, "at": [20, 60],
+            }),
+        )
+        .await;
+
+    let refused = engine
+        .call_err(
+            method::DOC_WRITE_COPY,
+            json!({ "docId": doc_id, "path": file }),
+        )
+        .await;
+    assert_eq!(refused["code"], ErrorCode::InvalidArgument.code());
+    let written = engine
+        .call(
+            method::DOC_WRITE_COPY,
+            json!({ "docId": doc_id, "path": copy }),
+        )
+        .await;
+    assert_eq!(written["bytes"], std::fs::metadata(&copy).unwrap().len());
+    assert_eq!(std::fs::read(&file).unwrap(), original, "原文件不动");
+    let snapshot = engine
+        .call(method::DOC_SNAPSHOT, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(snapshot["version"], 1);
+
+    let copied = engine.call(method::DOC_OPEN, json!({ "path": copy })).await;
+    let objects = engine.objects(copied["docId"].as_u64().unwrap()).await;
+    assert_eq!(
+        objects.last().unwrap()["comp"]["params"]["content"],
+        "UNSAVED"
+    );
+    let saved = engine
+        .call(method::DOC_SAVE, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(saved["mode"], "full");
+
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 已签名的文档（方案 9.2）：不指定方式时增量保存，签名签的那一版不动；指定完整重写报 E_SIGNED_FULL_SAVE。

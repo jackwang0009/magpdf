@@ -32,7 +32,7 @@ use crate::content::parser::{is_delimiter, is_whitespace};
 /// `kPDFHeaderSize`。
 const HEADER_SIZE: usize = 9;
 /// `CPDF_Parser::kMaxObjectNumber`。
-const MAX_OBJECT_NUMBER: u32 = 4 * 1024 * 1024;
+pub(crate) const MAX_OBJECT_NUMBER: u32 = 4 * 1024 * 1024;
 /// `kMaxXRefSize`。
 const MAX_XREF_SIZE: i64 = MAX_OBJECT_NUMBER as i64 + 1;
 
@@ -982,11 +982,26 @@ impl PdfDocument {
 
     /// 解析对象号对应的对象（带缓存）。取不到时返回 `None`。
     pub fn object(&self, number: u32) -> Option<PdfObject> {
-        if number == 0 {
-            return None;
-        }
         if let Some(cached) = self.cache.borrow().get(&number) {
             return Some(cached.clone());
+        }
+        let object = self.parse_object(number)?;
+        self.cache.borrow_mut().insert(number, object.clone());
+        Some(object)
+    }
+
+    /// 同 [`Self::object`]，但解析出来的不留进缓存。要把全部对象各取一遍、自己另存一份时用，省得内存里放两份。
+    pub fn object_uncached(&self, number: u32) -> Option<PdfObject> {
+        if let Some(cached) = self.cache.borrow().get(&number) {
+            return Some(cached.clone());
+        }
+        self.parse_object(number)
+    }
+
+    /// 从文件里解析对象号对应的对象，不看缓存。
+    fn parse_object(&self, number: u32) -> Option<PdfObject> {
+        if number == 0 {
+            return None;
         }
         let entry = *self.entries.get(&number)?;
         // 正在解析这个对象时又绕回来：循环引用，当作没有。
@@ -1001,9 +1016,7 @@ impl PdfDocument {
             _ => None,
         };
         self.parsing.borrow_mut().remove(&number);
-        let object = object?;
-        self.cache.borrow_mut().insert(number, object.clone());
-        Some(object)
+        object
     }
 
     /// `ParseIndirectObjectAt`：偏移处写的对象号必须是要取的那个。

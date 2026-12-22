@@ -25,6 +25,8 @@ mod export;
 mod job;
 mod ocr;
 mod ocr_cache;
+mod optimize;
+mod output_file;
 mod pdfium_thread;
 mod recovery;
 mod region;

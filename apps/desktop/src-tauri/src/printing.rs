@@ -41,6 +41,7 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 
 use crate::app::Shell;
 use crate::batch_job::{self, JobResult};
+use crate::save_location::check_location;
 use crate::settings::SettingsFile;
 
 /// 测试用：设了这个环境变量，打印到文件的打印机（Microsoft Print to PDF）不弹“另存为”，直接把输出写到它指的
@@ -478,15 +479,7 @@ async fn choose_output(
         }
         path
     };
-    if shell.templates.protects(&path) {
-        return Err(invalid("请在模板库和草稿目录之外保存"));
-    }
-    let wanted = path.to_string_lossy().to_lowercase();
-    if docs.iter().any(|doc| doc.path.to_lowercase() == wanted) {
-        return Err(invalid("这份文件正开着，请换一个文件名"));
-    }
-    // 登记成私密串：以后日志里出现这个路径、文件名都会被换掉（方案 13.4）
-    magpdf_diag::scrub::note_private_path(&path);
+    check_location(shell, &docs, &path, true)?;
     Ok(Some(Some(path)))
 }
 

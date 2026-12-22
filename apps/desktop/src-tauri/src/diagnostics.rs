@@ -726,6 +726,8 @@ mod tests {
             page_height: 842.0,
             unsaved: false,
             draft: None,
+            signed: None,
+            encrypted: None,
         }];
         assert!(is_open_document(&docs, Path::new(r"d:\单证\bill.pdf")));
         assert!(!is_open_document(&docs, Path::new(r"d:\单证\bill.zip")));

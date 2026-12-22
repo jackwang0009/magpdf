@@ -15,8 +15,10 @@ mod dropped_files;
 mod export;
 mod host;
 mod leftover;
+mod optimize;
 mod printing;
 mod reveal;
+mod save_location;
 mod settings;
 mod shared_tiles;
 mod stamp_library;
@@ -43,6 +45,7 @@ const USAGE: &str = "\
   MAGPDF_PRINT_OUTPUT   打印到文件的打印机（Microsoft Print to PDF）不弹“另存为”，直接把输出写到这个文件，
                         界面端到端测试用
   MAGPDF_EXPORT_OUTPUT  导出为图片不弹对话框：一张图直接写到这个文件，几张图写进这个文件夹，界面端到端测试用
+  MAGPDF_OPTIMIZE_OUTPUT  优化保存不弹“另存为”，直接写到这个文件，界面端到端测试用
   MAGPDF_OVERLAY_BASE  新建套打模板时不弹“选择底图”，直接用这个文件，界面端到端测试用
   PDFIUM_PREBUILT_DIR、MAGPDF_BENCH_PDF   只有 --bench 用";
 

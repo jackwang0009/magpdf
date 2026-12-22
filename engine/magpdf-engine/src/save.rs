@@ -73,6 +73,9 @@ pub enum SaveError {
     /// 文档已签名。
     #[error("文档已签名，完整重写会让签名失效")]
     Signed,
+    /// 优化保存要用自己的读写层重写一遍，它不解密。
+    #[error("加密的文档不能优化保存")]
+    Encrypted,
     #[error(transparent)]
     Pdfium(#[from] pdfium_sys::Error),
     /// 写出来的字节 PDFium 打不开，或者页数不对。
@@ -612,6 +615,25 @@ mod tests {
             b"<< /FT /Sig /T (Signature1) /Type /Annot /Subtype /Widget /Rect [0 0 0 0] /P 3 0 R /V 5 0 R >>",
             b"<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /ByteRange [0 0 0 0] /Contents <00> >>",
         ];
+        let pdf = plain_pdf(&objects, "");
+        let doc = Document::load_bytes(&lib, pdf.clone(), None).unwrap();
+        assert_eq!(doc.signature_count(), 1);
+        let mut session = Session::from_document(&lib, doc);
+        assert!(matches!(session.save_full(), Err(SaveError::Signed)));
+
+        // 增量保存可以：签名签的那一版的字节一个不动
+        session
+            .place_component(0, &barcode("AFTERSIGN"), (20.0, 60.0))
+            .unwrap();
+        let saved = session.save_incremental().unwrap();
+        assert!(saved.bytes.starts_with(&pdf));
+        let reopened = Document::load_shared(&lib, Arc::clone(&saved.bytes), None).unwrap();
+        assert_eq!(reopened.signature_count(), 1);
+        assert!(contains(&decoded_streams(&saved.bytes), b"AFTERSIGN"));
+    }
+
+    /// 按对象（从 1 号起，1 号是目录）拼一份经典交叉引用表的 PDF。
+    fn plain_pdf(objects: &[&[u8]], trailer_extra: &str) -> Vec<u8> {
         let mut pdf = b"%PDF-1.7\n".to_vec();
         let mut offsets = Vec::new();
         for (i, body) in objects.iter().enumerate() {
@@ -629,25 +651,80 @@ mod tests {
         }
         pdf.extend_from_slice(
             format!(
-                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                "trailer\n<< /Size {} /Root 1 0 R {trailer_extra} >>\nstartxref\n{xref}\n%%EOF\n",
                 objects.len() + 1
             )
             .as_bytes(),
         );
-        let doc = Document::load_bytes(&lib, pdf.clone(), None).unwrap();
-        assert_eq!(doc.signature_count(), 1);
-        let mut session = Session::from_document(&lib, doc);
-        assert!(matches!(session.save_full(), Err(SaveError::Signed)));
+        pdf
+    }
 
-        // 增量保存可以：签名签的那一版的字节一个不动
-        session
-            .place_component(0, &barcode("AFTERSIGN"), (20.0, 60.0))
+    /// 写副本（优化保存用）不改会话：没存过的改动在副本里，之后的增量保存和没写过副本时一个字节不差。
+    #[test]
+    fn writing_a_copy_leaves_the_session_alone() {
+        let _guard = crate::pdfium_lock::lock();
+        let lib = Library::init().expect("PDFium");
+        let dir = std::env::temp_dir().join(format!("magpdf-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("副本.pdf");
+        let base = std::fs::read(corpus("freight-bl-composite.pdf")).unwrap();
+        let doc = Document::load_bytes(&lib, base, None).unwrap();
+        let mut session = Session::from_document(&lib, doc);
+        let (id, _) = session
+            .place_component(0, &barcode("COPY1"), (20.0, 60.0))
             .unwrap();
-        let saved = session.save_incremental().unwrap();
-        assert!(saved.bytes.starts_with(&pdf));
-        let reopened = Document::load_shared(&lib, Arc::clone(&saved.bytes), None).unwrap();
-        assert_eq!(reopened.signature_count(), 1);
-        assert!(contains(&decoded_streams(&saved.bytes), b"AFTERSIGN"));
+        let first = session.save_incremental().unwrap();
+        session.mark_saved(&first);
+        session.update_component(id, &barcode("COPY2")).unwrap();
+
+        let expected = session.save_incremental().unwrap();
+        let state = (session.version(), session.history());
+        let written = session.write_copy(&path).unwrap();
+        assert_eq!((session.version(), session.history()), state);
+        let copy = std::fs::read(&path).unwrap();
+        assert_eq!(written, copy.len() as u64);
+        assert!(contains(&decoded_streams(&copy), b"COPY2"), "没存的改动在");
+        let again = session.save_incremental().unwrap();
+        assert_eq!(again.bytes, expected.bytes);
+        assert!(again.bytes.starts_with(&first.bytes));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn signed_and_encrypted_documents_are_not_written_as_copies() {
+        let _guard = crate::pdfium_lock::lock();
+        let lib = Library::init().expect("PDFium");
+        let path = std::env::temp_dir().join(format!("magpdf-refused-{}.pdf", std::process::id()));
+        let signed = plain_pdf(
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /SigFlags 3 >> >>",
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Annots [4 0 R] >>",
+                b"<< /FT /Sig /T (Signature1) /Type /Annot /Subtype /Widget /Rect [0 0 0 0] /P 3 0 R /V 5 0 R >>",
+                b"<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /ByteRange [0 0 0 0] /Contents <00> >>",
+            ],
+            "",
+        );
+        // 标准安全处理器（40 位 RC4），两个口令都是空的：打开时不用输口令。O、U 按空口令、下面这个 /ID 算好
+        let encrypted = plain_pdf(
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] >>",
+                b"<< /Filter /Standard /V 1 /R 2 /P -4 \
+                  /O <2055C756C72E1AD702608E8196ACAD447AD32D17CFF583235F6DD15FED7DAB67> \
+                  /U <B6271BB74F4FD4BF931172DCDE8682912EDC27B84AD0DC7CB83DC19FB91734D5> >>",
+            ],
+            "/Encrypt 4 0 R /ID [<000102030405060708090A0B0C0D0E0F> \
+             <000102030405060708090A0B0C0D0E0F>]",
+        );
+        for (raw, expected) in [(signed, "已签名"), (encrypted, "加密的文档")] {
+            let doc = Document::load_bytes(&lib, raw, None).unwrap();
+            let session = Session::from_document(&lib, doc);
+            let error = session.write_copy(&path).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+            assert!(!path.exists());
+        }
     }
 
     fn corpus(name: &str) -> PathBuf {

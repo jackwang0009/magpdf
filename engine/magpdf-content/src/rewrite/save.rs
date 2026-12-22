@@ -526,35 +526,66 @@ pub fn save_reachable(doc: &PdfDocument) -> CompactedDocument {
 
 /// 从 trailer 的 `/Root`、`/Info`、`/Encrypt` 出发，顺着间接引用找得到的对象号。不递归，嵌套再深也不会爆栈。
 pub fn reachable_objects(doc: &PdfDocument) -> BTreeSet<u32> {
+    reachable_from(doc.trailer_dict(), |number, pending| {
+        if let Some(object) = doc.object(number) {
+            push_refs(&object, pending);
+        }
+    })
+}
+
+/// 同 [`reachable_objects`]：`refs_of(对象号, 待查)` 把这个对象里的引用放进“待查”。
+pub(super) fn reachable_from(
+    trailer: &PdfDict,
+    mut refs_of: impl FnMut(u32, &mut Vec<u32>),
+) -> BTreeSet<u32> {
     let mut seen = BTreeSet::new();
     let mut pending: Vec<u32> = Vec::new();
-    let trailer = doc.trailer_dict();
-    let push_refs = |root: &PdfObject, pending: &mut Vec<u32>| {
-        let mut inner: Vec<&PdfObject> = vec![root];
-        while let Some(object) = inner.pop() {
-            match object {
-                PdfObject::Ref(number, _) => pending.push(*number),
-                PdfObject::Array(items) => inner.extend(items.iter()),
-                PdfObject::Dict(dict) => inner.extend(dict.iter().map(|(_, v)| v)),
-                PdfObject::Stream(stream) => inner.extend(stream.dict.iter().map(|(_, v)| v)),
-                _ => {}
-            }
-        }
-    };
     for key in [&b"Root"[..], b"Info", b"Encrypt"] {
         if let Some(value) = trailer.get(key) {
             push_refs(value, &mut pending);
         }
     }
     while let Some(number) = pending.pop() {
-        if !seen.insert(number) {
-            continue;
-        }
-        if let Some(object) = doc.object(number) {
-            push_refs(&object, &mut pending);
+        if seen.insert(number) {
+            refs_of(number, &mut pending);
         }
     }
     seen
+}
+
+/// 把对象里写着的间接引用的对象号放进 `refs`。
+pub(super) fn push_refs(root: &PdfObject, refs: &mut Vec<u32>) {
+    let mut inner: Vec<&PdfObject> = vec![root];
+    while let Some(object) = inner.pop() {
+        match object {
+            PdfObject::Ref(number, _) => refs.push(*number),
+            PdfObject::Array(items) => inner.extend(items.iter()),
+            PdfObject::Dict(dict) => inner.extend(dict.iter().map(|(_, v)| v)),
+            PdfObject::Stream(stream) => inner.extend(stream.dict.iter().map(|(_, v)| v)),
+            _ => {}
+        }
+    }
+}
+
+/// trailer 的 `/Root`、`/Info`、`/Encrypt` 直接指着的对象。
+pub(super) fn named_by_trailer(trailer: &PdfDict) -> BTreeSet<u32> {
+    [&b"Root"[..], b"Info", b"Encrypt"]
+        .into_iter()
+        .filter_map(|key| trailer.get(key)?.as_ref())
+        .map(|(number, _)| number)
+        .collect()
+}
+
+/// 对象流、交叉引用流这样的容器：里面的对象各自照抄，容器本身不带。trailer 直接指着的除外：坏文件把 `/Root`
+/// 写成了容器，PDFium 照样打得开（根对象取流的字典，一页都没有），不带的话新文件没有根对象，打不开。
+pub(super) fn is_container(object: &PdfObject) -> bool {
+    matches!(
+        object,
+        PdfObject::Stream(stream) if matches!(
+            stream.dict.get(b"Type").and_then(PdfObject::as_name),
+            Some(b"ObjStm" | b"XRef")
+        )
+    )
 }
 
 /// 照抄 `keep` 认可的现存对象，写成一份只有一节交叉引用表的新文件。返回（字节，写了几个，跳过几个）。
@@ -562,26 +593,12 @@ fn write_full(doc: &PdfDocument, keep: impl Fn(u32) -> bool) -> (Vec<u8>, usize,
     let mut out = b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n".to_vec();
     let mut offsets: BTreeMap<u32, (usize, u16)> = BTreeMap::new();
     let mut skipped = 0;
-    // trailer 直接指着的对象。
-    let named: BTreeSet<u32> = [&b"Root"[..], b"Info", b"Encrypt"]
-        .into_iter()
-        .filter_map(|key| doc.trailer_dict().get(key)?.as_ref())
-        .map(|(number, _)| number)
-        .collect();
+    let named = named_by_trailer(doc.trailer_dict());
     for (number, generation, location) in doc.live_entries() {
         let Some(object) = doc.object(number) else {
             continue;
         };
-        // 对象流和交叉引用流是容器：里面的对象各自照抄，容器本身不带。trailer 直接指着的除外：坏文件
-        // 把 `/Root` 写成了容器，PDFium 照样打得开（根对象取流的字典，一页都没有），不带的话新文件
-        // 没有根对象，打不开。
-        if let PdfObject::Stream(stream) = &object
-            && matches!(
-                stream.dict.get(b"Type").and_then(PdfObject::as_name),
-                Some(b"ObjStm" | b"XRef")
-            )
-            && !named.contains(&number)
-        {
+        if is_container(&object) && !named.contains(&number) {
             continue;
         }
         if !keep(number) {

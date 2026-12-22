@@ -51,6 +51,7 @@ export type CommandId =
   | 'file.open'
   | 'file.save'
   | 'file.saveAs'
+  | 'file.optimizeSave'
   | 'file.saveTemplate'
   | 'file.newOverlay'
   | 'file.batch'

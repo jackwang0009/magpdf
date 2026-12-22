@@ -18,6 +18,7 @@ export const METHOD = {
   DOC_CREATE_OVERLAY: 'doc.createOverlay',
   DOC_CLOSE: 'doc.close',
   DOC_SAVE: 'doc.save',
+  DOC_WRITE_COPY: 'doc.writeCopy',
   DOC_SNAPSHOT: 'doc.snapshot',
   OBJ_LIST: 'obj.list',
   OBJ_HIT_TEST: 'obj.hitTest',

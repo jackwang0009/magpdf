@@ -8,6 +8,7 @@ mod fidelity;
 mod image;
 mod ocr;
 mod ops_diff;
+mod optimize;
 mod perf;
 mod roundtrip;
 mod text_blocks;
@@ -79,6 +80,8 @@ enum Command {
     OcrEval(ocr::OcrEvalArgs),
     /// 引擎一侧各步各花多久：加载页面、渲染瓦片、列对象、保真校验、挪一个对象（V05）
     Perf(perf::PerfArgs),
+    /// 优化保存（方案 9.1）：完整重写后做无损优化、逐页自检，报省了多少
+    Optimize(optimize::Args),
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -138,6 +141,7 @@ fn main() -> Result<()> {
         Command::Ocr(args) => ocr::ocr(&lib, args),
         Command::OcrEval(args) => ocr::ocr_eval(args),
         Command::Perf(args) => perf::run(&lib, &args),
+        Command::Optimize(args) => optimize::run(&lib, &args),
     }
 }
 

@@ -139,6 +139,11 @@ impl PdfDict {
         self.entries.iter().map(|(k, v)| (k.as_slice(), v))
     }
 
+    /// 按先后给出每个值的可变引用（键不变）。
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut PdfObject> {
+        self.entries.iter_mut().map(|(_, v)| v)
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }

@@ -10,6 +10,7 @@ import type {
   DocSaveResult,
   EditResult,
   ExportImagesStarted,
+  OptimizeStarted,
   OverlayBase,
   OverlayBasePage,
   PageExtractResult,
@@ -108,6 +109,13 @@ export function createEngineHost(): EngineSession | null {
     // 任务编号，路径一直在主进程里
     exportImages: (params) => invoke<ExportImagesStarted | null>('export_images', { params }),
     revealExport: (jobId) => invoke('export_reveal', { jobId }),
+    // 优化保存和另存为一样分两步：主进程看过文档能不能做、弹对话框记下选的地方（取消是 false）；界面写完要写的
+    // 文字层，再让它起任务进程存到那里
+    optimizeSave: async (docId, prepare) => {
+      if (!(await invoke<boolean>('choose_optimize_path', { docId }))) return null;
+      await prepare();
+      return invoke<OptimizeStarted>('optimize_save', { docId });
+    },
     cancelJob: (jobId) => invoke('cancel_job', { jobId }),
     // 关于和诊断包：都在主进程里做（不经引擎）。保存的位置是主进程弹的对话框里选的，要附的文档按引擎编号找，
     // 界面不传路径

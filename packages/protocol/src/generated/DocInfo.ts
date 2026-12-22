@@ -11,4 +11,12 @@ pageWidth: number, pageHeight: number,
 /**
  * 有没保存的修改：从自动备份恢复的文档打开时就是这样（方案 9.3）；界面重新加载之后接回来的文档也看它。
  */
-unsaved: boolean, draft?: boolean, };
+unsaved: boolean, draft?: boolean, 
+/**
+ * 已签名：只能增量保存（方案 9.2），不能优化保存。没签名时省略。
+ */
+signed?: boolean, 
+/**
+ * 文件加了密：不能优化保存（读写层不解密）。没加密时省略。
+ */
+encrypted?: boolean, };

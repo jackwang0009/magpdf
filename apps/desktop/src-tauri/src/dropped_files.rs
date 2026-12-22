@@ -571,6 +571,8 @@ mod tests {
             page_height: 842.0,
             unsaved: false,
             draft: None,
+            signed: None,
+            encrypted: None,
         }
     }
 

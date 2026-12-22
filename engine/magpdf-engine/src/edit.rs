@@ -13,6 +13,7 @@
 //! 原有的流不动，所以只能叠加内容的页上也能放组件、移动组件。
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::Arc;
 
 use magpdf_content::PdfDocument;
@@ -735,11 +736,7 @@ fn page_ids<'a>(
 
 impl<'lib> Session<'lib> {
     /// 打开磁盘上的文档。版本号从 0 开始，每条成功的命令、每次撤销或重做加 1。
-    pub fn open(
-        lib: &'lib Library,
-        path: &std::path::Path,
-        password: Option<&str>,
-    ) -> Result<Self> {
+    pub fn open(lib: &'lib Library, path: &Path, password: Option<&str>) -> Result<Self> {
         let doc = Document::load_file(lib, path, password)?;
         let mut session = Self::from_document(lib, doc);
         session.password = password.map(str::to_owned);
@@ -1821,6 +1818,17 @@ impl<'lib> Session<'lib> {
     pub fn save_full(&self) -> std::result::Result<crate::save::Saved, crate::save::SaveError> {
         let order = self.pages_reordered().then_some(self.order.as_slice());
         crate::save::full_save(self.lib, &self.doc, order, self.password.as_deref())
+    }
+
+    /// 把现在的内容完整重写到 `path`（`doc.writeCopy`，优化保存的任务进程从这里读），返回写了多少字节。不改
+    /// 会话：撤销记录、版本号、下次增量保存接在哪份字节上都照旧。已签名、加了密的文档不写。
+    pub fn write_copy(&self, path: &Path) -> std::result::Result<u64, crate::save::SaveError> {
+        if self.doc.is_encrypted() {
+            return Err(crate::save::SaveError::Encrypted);
+        }
+        let saved = self.save_full()?;
+        crate::save::write_replacing(path, &saved.bytes)?;
+        Ok(saved.bytes.len() as u64)
     }
 
     /// 增量保存（方案 9.1、9.2，见 [`crate::save::incremental_save`]）：上次存盘写出去的字节（没存过就是打开时
