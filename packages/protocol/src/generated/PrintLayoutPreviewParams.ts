@@ -18,4 +18,8 @@ printable: [number, number, number, number],
 /**
  * 打印机横向、纵向每英寸的点数（标签模式按它渲染）。
  */
-dpi: [number, number], scale: PrintScale, color: PrintColor, annotations: PrintAnnotations, offsetMm: [number, number], label: boolean, width: number, };
+dpi: [number, number], scale: PrintScale, color: PrintColor, annotations: PrintAnnotations, offsetMm: [number, number], label: boolean, width: number, 
+/**
+ * 见 [`PrintPreviewParams::hidden`]。
+ */
+hidden?: Array<number>, };

@@ -25,18 +25,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use magpdf_ipc::messages::{
-    ErrorCode, JobKind, JobSpec, PrintAnnotations, PrintCalibrateParams, PrintCheck,
-    PrintCheckParams, PrintDuplex, PrintLayoutCalibrationParams, PrintLayoutCheckParams,
-    PrintLayoutPreviewParams, PrintPreview, PrintPreviewParams, PrintScale, PrintSettings,
-    PrintSheet, PrintStartParams, PrinterCapabilities, PrinterCapabilitiesParams, PrinterInfo,
-    PrinterOffsetParams, PrinterPropertiesParams, RpcError, method,
+    ErrorCode, JobKind, JobSpec, PageExtractParams, PageExtractResult, PrintAnnotations,
+    PrintCalibrateParams, PrintCheck, PrintCheckParams, PrintDuplex, PrintLayoutCalibrationParams,
+    PrintLayoutCheckParams, PrintLayoutPreviewParams, PrintPreview, PrintPreviewParams, PrintScale,
+    PrintSettings, PrintSheet, PrintStartParams, PrinterCapabilities, PrinterCapabilitiesParams,
+    PrinterInfo, PrinterOffsetParams, PrinterPropertiesParams, RpcError, method,
 };
 use magpdf_print::PrintError;
 use magpdf_print::check::{
     check_calibration_paper, check_offset, check_printer_name, check_settings,
 };
 use magpdf_print::geometry::DeviceGeometry;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tauri::{AppHandle, Manager, WebviewWindow};
 
 use crate::app::Shell;
@@ -136,6 +136,7 @@ pub(crate) async fn print_preview(
         offset_mm: settings.offset_mm,
         label: settings.label,
         width: params.width,
+        hidden: params.hidden,
     };
     let value = shell
         .supervisor
@@ -154,11 +155,12 @@ const UNSELECTED_DPI: u32 = 203;
 
 /// 请引擎 `print.check` 的参数。有打印设置时（`printer` 是设置和向打印机问好的纸张、可打印区域、分辨率）：排版、
 /// 批注、标签模式按设置；没有时纸张就是页面本身、实际大小，按 [`UNSELECTED_DPI`] 的标签打印机算（标签模式，连批注
-/// 一起画）。
+/// 一起画）。`hidden`（界面上隐藏着的对象）原样带过去。
 fn check_request(
     doc_id: u32,
     page_id: u32,
     printer: Option<(&PrintSettings, &DeviceGeometry)>,
+    hidden: Vec<u64>,
 ) -> PrintLayoutCheckParams {
     match printer {
         Some((settings, geometry)) => PrintLayoutCheckParams {
@@ -173,6 +175,7 @@ fn check_request(
             dpi: geometry.dpi,
             annotations: settings.annotations,
             label: settings.label,
+            hidden,
         },
         None => PrintLayoutCheckParams {
             doc_id,
@@ -181,6 +184,7 @@ fn check_request(
             dpi: [UNSELECTED_DPI; 2],
             annotations: PrintAnnotations::DocAndAnnots,
             label: true,
+            hidden,
         },
     }
 }
@@ -204,6 +208,7 @@ pub(crate) async fn print_check(
         params.doc_id,
         params.page_id,
         params.settings.as_ref().zip(geometry.as_ref()),
+        params.hidden,
     );
     let value = shell
         .supervisor
@@ -232,6 +237,7 @@ fn check_start(params: &PrintStartParams) -> Result<(), RpcError> {
 /// 1. 检查参数，问打印机（在不在、驱动设置对不对）：有问题现在就报错，不用等任务进程；
 /// 2. 打印到文件的打印机：问存到哪里（[`choose_output`]）；
 /// 3. 请引擎把要打的页（按给的先后，重复的页取几次就有几页）写成快照，放在应用数据目录下的临时目录里，不占草稿的编号；
+///    界面上隐藏着的对象照样在快照里，引擎另外说它们在每一页里排第几，任务进程打印时跳过；
 /// 4. 起任务进程（[`JobKind::Print`]），做完发 `job.done`（`document` 是 null，`pages` 是送出去的页数）；
 /// 5. 把这台打印机的偏移和纸张记进 settings.json。
 pub(crate) async fn print_start(
@@ -251,10 +257,25 @@ pub(crate) async fn print_start(
     let Some(output) = choose_output(&window, &shell, &checked.info, save_as).await? else {
         return Ok(None);
     };
-    let job_id = launch_print(&app, &engine, settings.clone(), output, |path| {
-        let extract = json!({ "docId": params.doc_id, "pageIds": params.page_ids, "path": path });
-        Ok((method::PAGE_EXTRACT, extract))
-    })
+    let extract = |path: &str| {
+        let request = PageExtractParams {
+            doc_id: params.doc_id,
+            page_ids: params.page_ids,
+            path: path.to_owned(),
+            hidden: params.hidden,
+        };
+        let request = serde_json::to_value(request)
+            .map_err(|_| ErrorCode::Internal.error_with("打印快照的参数编不出来"))?;
+        Ok((method::PAGE_EXTRACT, request))
+    };
+    let job_id = launch_print(
+        &app,
+        &engine,
+        settings.clone(),
+        output,
+        extract,
+        snapshot_hidden,
+    )
     .await?;
 
     if let Err(error) = shell.settings.remember_printer(
@@ -295,7 +316,7 @@ pub(crate) async fn print_calibrate(
         return Ok(None);
     };
     let offset_mm = settings.offset_mm;
-    let job_id = launch_print(&app, &engine, settings, output, |path| {
+    let calibration = |path: &str| {
         let request = PrintLayoutCalibrationParams {
             path: path.to_owned(),
             paper,
@@ -306,9 +327,20 @@ pub(crate) async fn print_calibrate(
         let request = serde_json::to_value(request)
             .map_err(|_| ErrorCode::Internal.error_with("校准页的参数编不出来"))?;
         Ok((method::PRINT_CALIBRATION, request))
+    };
+    // 校准页是现做的一页，没有隐藏的对象
+    let job_id = launch_print(&app, &engine, settings, output, calibration, |_| {
+        Ok(Vec::new())
     })
     .await?;
     Ok(Some(job_id))
+}
+
+/// 打印快照（`page.extract` 的返回值）里每一页要跳过的对象，交给任务进程。
+fn snapshot_hidden(value: Value) -> Result<Vec<Vec<u32>>, RpcError> {
+    let extracted: PageExtractResult = serde_json::from_value(value)
+        .map_err(|e| ErrorCode::Internal.error_with(format!("page.extract 的返回值看不懂：{e}")))?;
+    Ok(extracted.hidden)
 }
 
 /// 打校准页用的设置（见 [`PrintCalibrateParams`]）：打印机、驱动设置、纸张、颜色、标签模式、偏移照旧；一律实际大小、
@@ -342,13 +374,15 @@ fn remember_offset(settings: &SettingsFile, params: &PrinterOffsetParams) -> Res
 }
 
 /// 起打印任务：请引擎把要打的内容写到应用数据目录下的临时目录里（`request` 按快照的路径给出引擎方法和参数），放着不
-/// 占草稿的编号；再起任务进程按 `settings` 打它，做完发 `job.done`。返回任务编号。
+/// 占草稿的编号；再起任务进程按 `settings` 打它，做完发 `job.done`。`hidden` 从引擎的返回值里取出每一页要跳过的
+/// 对象。返回任务编号。
 async fn launch_print(
     app: &AppHandle,
     engine: &Path,
     settings: PrintSettings,
     output: Option<PathBuf>,
     request: impl FnOnce(&str) -> Result<(&'static str, Value), RpcError>,
+    hidden: impl FnOnce(Value) -> Result<Vec<Vec<u32>>, RpcError>,
 ) -> Result<u32, RpcError> {
     let shell = app.state::<Shell>();
     let scratch = shell
@@ -359,13 +393,14 @@ async fn launch_print(
     let path = source.to_string_lossy().into_owned();
     let (method, params) = request(&path)?;
     // 引擎报错（页面不在了之类）原样给界面；临时目录随 `scratch` 一起删
-    shell.supervisor.request(method, params).await?;
+    let value = shell.supervisor.request(method, params).await?;
     let spec = JobSpec::Print {
         source: path,
         settings,
         output: output
             .as_ref()
             .map(|path| path.to_string_lossy().into_owned()),
+        hidden: hidden(value)?,
     };
     let result = JobResult::Pages {
         scratch: scratch.release(),
@@ -646,6 +681,7 @@ mod tests {
     use std::ffi::OsString;
 
     use magpdf_ipc::messages::{PrintColor, PrinterStatus};
+    use serde_json::json;
 
     use super::*;
 
@@ -679,6 +715,7 @@ mod tests {
             doc_id: 1,
             page_ids: pages,
             settings: settings(printer),
+            hidden: Vec::new(),
         }
     }
 
@@ -817,8 +854,9 @@ mod tests {
         chosen.annotations = PrintAnnotations::DocOnly;
         chosen.label = true;
         let geometry = label_geometry();
-        let request = check_request(7, 3, Some((&chosen, &geometry)));
+        let request = check_request(7, 3, Some((&chosen, &geometry)), vec![12, 4]);
         assert_eq!((request.doc_id, request.page_id), (7, 3));
+        assert_eq!(request.hidden, [12, 4]);
         assert_eq!(request.dpi, [203, 203]);
         assert_eq!(request.annotations, PrintAnnotations::DocOnly);
         assert!(request.label);
@@ -838,14 +876,15 @@ mod tests {
         // 不是标签模式、带批注：照设置
         chosen.label = false;
         chosen.annotations = PrintAnnotations::DocAndAnnots;
-        let request = check_request(7, 3, Some((&chosen, &geometry)));
+        let request = check_request(7, 3, Some((&chosen, &geometry)), Vec::new());
         assert!(!request.label);
         assert_eq!(request.annotations, PrintAnnotations::DocAndAnnots);
     }
 
     #[test]
     fn a_check_without_settings_takes_the_page_as_it_is_on_a_203_dpi_label_printer() {
-        let request = check_request(7, 3, None);
+        let request = check_request(7, 3, None, vec![5]);
+        assert_eq!(request.hidden, [5]);
         assert_eq!(request.sheet, None);
         assert_eq!(request.dpi, [203, 203]);
         assert!(request.label);
@@ -855,7 +894,7 @@ mod tests {
 
     #[test]
     fn the_check_request_has_the_shape_the_engine_expects() {
-        let json = serde_json::to_value(check_request(1, 2, None)).unwrap();
+        let json = serde_json::to_value(check_request(1, 2, None, Vec::new())).unwrap();
         assert_eq!(
             json,
             json!({
@@ -863,9 +902,11 @@ mod tests {
                 "annotations": "docAndAnnots", "label": true,
             })
         );
+        let json = serde_json::to_value(check_request(1, 2, None, vec![3, 9])).unwrap();
+        assert_eq!(json["hidden"], json!([3, 9]), "隐藏的对象带给引擎");
         let geometry = label_geometry();
-        let json =
-            serde_json::to_value(check_request(1, 2, Some((&settings("P"), &geometry)))).unwrap();
+        let request = check_request(1, 2, Some((&settings("P"), &geometry)), Vec::new());
+        let json = serde_json::to_value(request).unwrap();
         assert_eq!(json["sheet"]["scale"], json!({ "mode": "actual" }));
         assert_eq!(json["sheet"]["offsetMm"], json!([0.0, 0.0]));
         assert_eq!(json["dpi"], json!([203, 203]));

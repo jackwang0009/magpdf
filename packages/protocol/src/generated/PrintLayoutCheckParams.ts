@@ -17,4 +17,8 @@ dpi: [number, number], annotations: PrintAnnotations,
 /**
  * 标签模式：和打印一样不做边缘平滑。
  */
-label: boolean, };
+label: boolean, 
+/**
+ * 见 [`PrintPreviewParams::hidden`]。
+ */
+hidden?: Array<number>, };

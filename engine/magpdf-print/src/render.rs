@@ -409,7 +409,7 @@ mod job {
     use std::path::Path;
 
     use magpdf_ipc::messages::PrintScale;
-    use pdfium_sys::Document;
+    use pdfium_sys::{Document, HiddenObjects, LayerFilter};
 
     use super::{PixelBox, StripPlan, render_strips, rotation_of};
     use crate::error::PrintError;
@@ -437,6 +437,44 @@ mod job {
         pub copies: u32,
         /// 自己重复送份数时：逐份是整份整份重复，不逐份是每页连着重复。
         pub collate: bool,
+        /// 每一页不打的对象（界面上隐藏着的，页内层级序号，见 `page.extract` 的返回值），和要打的页一一对应；
+        /// 空的就是都打。
+        pub hidden: &'a [Vec<u32>],
+    }
+
+    fn read_failed(index: usize) -> PrintError {
+        PrintError::Other(format!("读取第 {} 页失败", index + 1))
+    }
+
+    /// [`PrintRun::hidden`] 和要打的页对得上：一页一项，序号都在这一页的对象个数以内。开打之前就查，对不上整个
+    /// 任务不做：不能悄悄把该藏起来的打出去。
+    fn check_hidden(
+        doc: &Document<'_>,
+        page_count: usize,
+        hidden: &[Vec<u32>],
+    ) -> Result<(), PrintError> {
+        if !hidden.is_empty() && hidden.len() != page_count {
+            return Err(PrintError::Other(format!(
+                "要跳过的隐藏对象和要打的页对不上：要打 {page_count} 页，隐藏对象给了 {} 页",
+                hidden.len()
+            )));
+        }
+        for (index, skip) in hidden.iter().enumerate() {
+            let Some(&highest) = skip.iter().max() else {
+                continue;
+            };
+            let count = doc
+                .page(index)
+                .map_err(|_| read_failed(index))?
+                .object_count();
+            if highest as usize >= count {
+                return Err(PrintError::Other(format!(
+                    "第 {} 页要跳过的隐藏对象对不上：这一页只有 {count} 个对象",
+                    index + 1
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// 把 `doc` 的前 `page_count` 页按顺序送进打印队列，返回送了几页（不算重复的份数）。
@@ -452,6 +490,7 @@ mod job {
         if page_count == 0 {
             return Err(PrintError::Other("没有要打印的页面".to_owned()));
         }
+        check_hidden(doc, page_count, run.hidden)?;
         let copies = run.copies.max(1) as usize;
         let mut dc = PrintDc::create(run.printer, run.devmode)?;
         let geometry = dc.geometry();
@@ -474,9 +513,18 @@ mod job {
         };
         let total = u32::try_from(sequence.len()).unwrap_or(u32::MAX);
         for (sent, &index) in sequence.iter().enumerate() {
-            let page = doc
-                .page(index)
-                .map_err(|_| PrintError::Other(format!("读取第 {} 页失败", index + 1)))?;
+            // 每次另开一份页面句柄：让隐藏对象不参与渲染会在句柄里的对象上留下“已修改”的标记，打完这页就关掉
+            let page = doc.load_page(index).map_err(|_| read_failed(index))?;
+            let skip: Vec<usize> = run
+                .hidden
+                .get(index)
+                .into_iter()
+                .flatten()
+                .map(|&z| z as usize)
+                .collect();
+            // 矢量、作为图像、标签模式画的都是这一份页面
+            let _hidden = HiddenObjects::apply(&page, LayerFilter::Without(&skip))
+                .map_err(|_| PrintError::Other(format!("第 {} 页的隐藏对象没能跳过", index + 1)))?;
             let placed = layout(&LayoutInput {
                 page: [page.width(), page.height()],
                 paper,

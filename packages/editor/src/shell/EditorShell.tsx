@@ -13,6 +13,7 @@ import { format, t } from '../i18n';
 import { deleteNow } from '../store/deleteRequest';
 import { editorStore } from '../store/editorStore';
 import type { EditorStore } from '../store/editorStore';
+import { hiddenPerPage } from '../store/hiddenObjects';
 import type { CommandId } from '../tools/shortcuts';
 import { defaultShortcutMap, isTextInputTarget } from '../tools/shortcuts';
 import { toolForKey } from '../tools/tools';
@@ -66,6 +67,8 @@ import { builtinCounts, documentPreset } from './presets';
 import { PreferencesDialog } from './PreferencesDialog';
 import { loadSettings, localSettingsHost } from './settings';
 import { useFileDrop } from './useFileDrop';
+import { useHiddenSave } from './useHiddenSave';
+import type { HiddenPlan } from './useHiddenSave';
 import { RIGHT_GROUP, captureWorkspace } from './workbenchState';
 
 /** 翻到另一份文档的某一页时，等它的画布挂上：隔多久看一次（ms）、最多看几次。 */
@@ -156,6 +159,12 @@ export function EditorShell({
     if (!host) return undefined;
     return host.onNotice((notice) => setNotices((pending) => [...pending, notice]));
   }, [host]);
+  const notifyError = useCallback(
+    (message: string) => setNotices((pending) => [...pending, { kind: 'error', message }]),
+    [],
+  );
+  // 保存时还有隐藏的对象要先问（《交互设计》2.3）
+  const { guard: hiddenSave, dialog: hiddenSaveDialog } = useHiddenSave(store, host, notifyError);
   // 把 PDF 拖进窗口打开（《用户手册》第 4 节）：整个窗口收文件的拖动，没打开的文件合成一条提示
   const fileDropActive = useFileDrop(host, (notice) =>
     setNotices((pending) => [...pending, notice]),
@@ -253,6 +262,8 @@ export function EditorShell({
   const closingRef = useRef(closing);
   closingRef.current = closing;
   const [closingBusy, setClosingBusy] = useState(false);
+  /** 关闭前保存时在问隐藏的对象：“要不要保存”那个框先收起来 */
+  const [askingHidden, setAskingHidden] = useState(false);
   const checkingClose = useRef(false);
 
   const closePanel = useCallback(
@@ -279,7 +290,7 @@ export function EditorShell({
   /** 关掉这几份文档（`exit` 为真时是关掉整个程序）；有没保存的修改就先问。 */
   const requestClose = useCallback(
     async (ids: readonly string[], exit: boolean) => {
-      if (checkingClose.current || closingRef.current) return;
+      if (checkingClose.current || closingRef.current || hiddenSave.busy()) return;
       checkingClose.current = true;
       try {
         // 面板的输入框里写了一半的失焦时才交（点窗口的关闭按钮、Alt+F4 时不会自己失焦），先让它失焦。
@@ -306,16 +317,35 @@ export function EditorShell({
         checkingClose.current = false;
       }
     },
-    [host, store, finishClose],
+    [host, store, finishClose, hiddenSave],
   );
 
-  /** 对话框里点了“保存”：一份一份存，有一份没存成就停下（出错的提示由宿主弹），文档都不关。 */
+  /**
+   * 对话框里点了“保存”：一份一份存，有一份没存成就停下（出错的提示由宿主弹），文档都不关。还有隐藏对象的文档
+   * 先挨个问清楚，全问完了才动手：问到一半点“取消”等于没点“保存”，什么都没改、没存。
+   */
   const saveThenClose = useCallback(async () => {
     const pending = closingRef.current;
     if (!pending || !host?.saveDocument) return;
+    const plans = new Map<string, HiddenPlan>();
+    const hiding = pending.unsaved.filter((id) => hiddenSave.needed(id));
+    if (hiding.length > 0) {
+      setAskingHidden(true);
+      for (const id of hiding) {
+        const plan = await hiddenSave.ask(id);
+        if (!plan) {
+          setAskingHidden(false);
+          return;
+        }
+        plans.set(id, plan);
+      }
+    }
     setClosingBusy(true);
+    setAskingHidden(false);
     for (const id of pending.unsaved) {
-      if (!(await host.saveDocument(id, false))) {
+      const plan = plans.get(id);
+      const ready = !plan || (await hiddenSave.apply(id, plan));
+      if (!ready || !(await host.saveDocument(id, false))) {
         setClosingBusy(false);
         setClosing(null);
         return;
@@ -323,7 +353,22 @@ export function EditorShell({
     }
     setClosingBusy(false);
     finishClose(pending.ids, pending.exit);
-  }, [host, finishClose]);
+  }, [host, finishClose, hiddenSave]);
+
+  /** 保存或另存为。还有隐藏的对象时先问过、照回答做完再存。 */
+  const saveDocument = useCallback(
+    (id: string, saveAs: boolean) => {
+      if (!host?.saveDocument || hiddenSave.busy()) return;
+      if (!hiddenSave.needed(id)) {
+        void host.saveDocument(id, saveAs);
+        return;
+      }
+      void hiddenSave.ask(id).then(async (plan) => {
+        if (plan && (await hiddenSave.apply(id, plan))) await host.saveDocument?.(id, saveAs);
+      });
+    },
+    [host, hiddenSave],
+  );
 
   // 用户点了窗口的关闭按钮：问过要不要保存再让宿主关
   useEffect(() => {
@@ -634,7 +679,7 @@ export function EditorShell({
           if (id && host?.saveDocument) {
             // 正在编辑的文字先提交：提交和保存排在同一个队列里，存下来的文件里有这些字
             canvasRegistry.get(id)?.commitTextEdit();
-            void host.saveDocument(id, command === 'file.saveAs');
+            saveDocument(id, command === 'file.saveAs');
           }
           return true;
         }
@@ -846,6 +891,7 @@ export function EditorShell({
     benchmark.running,
     host,
     requestClose,
+    saveDocument,
     settingsHost,
   ]);
 
@@ -1046,6 +1092,7 @@ export function EditorShell({
                 doc?.snapshot.id === printTarget.id ? overflowingNames(doc.snapshot.pages) : []
               }
               overlay={doc?.snapshot.id === printTarget.id && doc.snapshot.pages.some(hasBackdrop)}
+              hiddenPerPage={doc?.snapshot.id === printTarget.id ? hiddenPerPage(doc) : []}
               initialPrinter={lastPrinter.current}
               onPrinterUsed={(printer) => {
                 lastPrinter.current = printer;
@@ -1096,7 +1143,7 @@ export function EditorShell({
             running={benchmark.running}
             onClose={() => setBenchmark({ result: null, running: false })}
           />
-          {closing ? (
+          {closing && !askingHidden ? (
             <UnsavedDialog
               names={closing.unsaved.map(
                 (id) => store.getState().documents[id]?.snapshot.name ?? id,
@@ -1107,6 +1154,7 @@ export function EditorShell({
               onCancel={() => setClosing(null)}
             />
           ) : null}
+          {hiddenSaveDialog}
           {seamDelete ? (
             <SeamDeleteDialog
               parts={seamDelete.parts}

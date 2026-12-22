@@ -71,6 +71,10 @@ export interface DocumentState {
   readonly hidden?: readonly string[];
   /** 图层面板里锁定的对象：只在本次会话有效。画面照常，点选、框选、全选都跳过。 */
   readonly locked?: readonly string[];
+  /**
+   * 保存时问过隐藏的对象、用户选了“照常保存”：当时藏着的对象。藏着的没有超出这些就不再问（《交互设计》2.3）。
+   */
+  readonly hiddenKept?: readonly string[];
   /** 识别文字的结果，按页序号（方案 6.2）。只在本次会话有效，不写进文件。 */
   readonly ocr?: Readonly<Record<number, OcrPageState>>;
   /** 识别面板里的查找高亮；没有在查找时没有这一项 */
@@ -228,6 +232,8 @@ export interface EditorState {
   setHidden(id: string, objectIds: readonly string[], hidden: boolean): void;
   /** 锁定或解锁这些对象。锁定的从选区里去掉。 */
   setLocked(id: string, objectIds: readonly string[], locked: boolean): void;
+  /** 记下现在藏着的对象：保存时问过，用户选了“照常保存”（见 `DocumentState.hiddenKept`）。 */
+  keepHidden(id: string): void;
   /** 清掉隐藏、锁定的记录（引擎重启之后对象编号换了，旧的编号会对到别的对象上）。 */
   clearHiddenAndLocked(id: string): void;
   /** 模拟文档：调整层级，每页各排各的。 */
@@ -615,10 +621,14 @@ export function createEditorStore(): EditorStore {
         updateDocument(id, (doc) => toggleIn(doc, 'locked', objectIds, locked));
       },
 
+      keepHidden(id) {
+        updateDocument(id, (doc) => ({ ...doc, hiddenKept: [...(doc.hidden ?? [])] }));
+      },
+
       clearHiddenAndLocked(id) {
         updateDocument(id, (doc) => {
-          if (!doc.hidden?.length && !doc.locked?.length) return doc;
-          const { hidden: _hidden, locked: _locked, ...rest } = doc;
+          if (!doc.hidden?.length && !doc.locked?.length && !doc.hiddenKept) return doc;
+          const { hidden: _hidden, locked: _locked, hiddenKept: _kept, ...rest } = doc;
           return rest;
         });
       },
@@ -763,6 +773,7 @@ export function createEditorStore(): EditorStore {
             selection: ids(doc.selection),
             ...(doc.hidden ? { hidden: ids(doc.hidden) } : {}),
             ...(doc.locked ? { locked: ids(doc.locked) } : {}),
+            ...(doc.hiddenKept ? { hiddenKept: ids(doc.hiddenKept) } : {}),
             ...(doc.tabOrder ? { tabOrder: { clicked: ids(doc.tabOrder.clicked) } } : {}),
             // 删掉了的字段编号不会再用，留着旧的也对不到别的对象上
             ...(doc.fillFocus ? { fillFocus: object(doc.fillFocus) ?? doc.fillFocus } : {}),

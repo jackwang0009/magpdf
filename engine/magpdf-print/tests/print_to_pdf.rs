@@ -164,6 +164,7 @@ fn print(lib: &Library, source: Vec<u8>, settings: &PrintSettings) -> Printed {
         as_image: settings.as_image,
         copies: prepared.software_copies,
         collate: settings.collate,
+        hidden: &[],
     };
     let mut progress = Vec::new();
     let sent = print_document(&doc, doc.page_count(), &run, |done, total| {
@@ -454,6 +455,7 @@ fn printing_to_a_missing_folder_fails_without_leaving_a_job() {
         as_image: false,
         copies: 1,
         collate: false,
+        hidden: &[],
     };
     let result = print_document(&doc, doc.page_count(), &run, |_, _| {});
     let error = result.expect_err("文件夹不存在，应该失败");

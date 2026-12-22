@@ -5,4 +5,8 @@ import type { PrintSettings } from "./PrintSettings";
  * 主进程命令 `print_check` 的参数。`settings` 是 null 时还没有选打印机（按网格拆分之后的检查）：纸张就是
  * 页面本身、实际大小，按 203 dpi 的标签打印机算。
  */
-export type PrintCheckParams = { docId: number, pageId: number, settings: PrintSettings | null, };
+export type PrintCheckParams = { docId: number, pageId: number, settings: PrintSettings | null, 
+/**
+ * 见 [`PrintPreviewParams::hidden`]。
+ */
+hidden?: Array<number>, };

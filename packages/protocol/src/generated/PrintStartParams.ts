@@ -5,4 +5,8 @@ import type { PrintSettings } from "./PrintSettings";
  * 主进程命令 `print_start` 的参数：`pageIds` 是要打的页，按打印的先后（范围由界面换算好）。返回任务编号；
  * 打印到文件的打印机用户取消了存到哪里时返回 null。
  */
-export type PrintStartParams = { docId: number, pageIds: Array<number>, settings: PrintSettings, };
+export type PrintStartParams = { docId: number, pageIds: Array<number>, settings: PrintSettings, 
+/**
+ * 见 [`PrintPreviewParams::hidden`]。
+ */
+hidden?: Array<number>, };

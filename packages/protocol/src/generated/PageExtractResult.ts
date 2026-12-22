@@ -15,4 +15,9 @@ title: string,
 /**
  * 写出的字节数。
  */
-bytes: number, };
+bytes: number, 
+/**
+ * 和 `pageIds` 一一对应：写出来的这一页里要跳过的对象的页内序号（0 起，从小到大）。没有给 `hidden`、
+ * 哪一页都没有时是空的。
+ */
+hidden?: Array<Array<number>>, };

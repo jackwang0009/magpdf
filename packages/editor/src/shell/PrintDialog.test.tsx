@@ -145,6 +145,8 @@ interface Setup {
   readonly overflowing?: readonly string[];
   /** 套打文档 */
   readonly overlay?: boolean;
+  /** 每一页藏着几个对象 */
+  readonly hiddenPerPage?: readonly number[];
   /** 给了宿主才能打校准页、记偏移；两个各怎么回答 */
   readonly calibration?: {
     readonly calibrate?: () => Promise<CalibrationRun | null>;
@@ -237,6 +239,7 @@ function setup(options: Setup = {}) {
         initialPrinter={initialPrinter}
         {...(options.overflowing ? { overflowing: options.overflowing } : {})}
         {...(options.overlay === undefined ? {} : { overlay: options.overlay })}
+        {...(options.hiddenPerPage ? { hiddenPerPage: options.hiddenPerPage } : {})}
         onPrinterUsed={(printer) => used.push(printer)}
         onClose={() => closed++}
       />,
@@ -280,6 +283,7 @@ function setup(options: Setup = {}) {
   const sheetImage = () => view.querySelector('.mg-print-sheet img')?.getAttribute('src') ?? null;
   const sheetMessage = () => view.querySelector('.mg-print-sheet-message')?.textContent ?? null;
   const warning = () => view.querySelector('.mg-print-warning')?.textContent ?? null;
+  const hiddenNote = () => view.querySelector('.mg-print-hidden')?.textContent ?? null;
   const checkBlock = () => view.querySelector('.mg-print-check');
   const checkHeadline = () => view.querySelector('.mg-print-check-headline')?.textContent ?? null;
   const issueRows = () => [
@@ -304,6 +308,7 @@ function setup(options: Setup = {}) {
     sheetImage,
     sheetMessage,
     warning,
+    hiddenNote,
     checkBlock,
     checkHeadline,
     issueRows,
@@ -777,6 +782,33 @@ describe('打印对话框：范围、份数、缩放的填写', () => {
       color: 'gray',
       scale: { mode: 'fit' },
     });
+  });
+});
+
+describe('打印对话框：隐藏的对象', () => {
+  const note = (n: number) => format(t.print.hiddenObjects, { n });
+
+  it('要打的页上有隐藏的对象时写明有几个不会打印，数的是所选范围里的页', async () => {
+    // 第 1 页藏 2 个、第 3 页藏 1 个，当前页是第 3 页
+    const found = setup({ hiddenPerPage: [2, 0, 1, 0, 0] });
+    await settle();
+    expect(found.hiddenNote()).toBe(note(3));
+    act(() => found.choice(format(t.print.rangeCurrent, { n: 3 })).click());
+    expect(found.hiddenNote()).toBe(note(1));
+    // 同一页写两次只算一次
+    type(found.rangeInput(), '1,1');
+    expect(found.hiddenNote()).toBe(note(2));
+    type(found.rangeInput(), '2,4-5');
+    expect(found.hiddenNote()).toBeNull();
+    // 页码填错了没法打印，也就不说
+    type(found.rangeInput(), '9');
+    expect(found.hiddenNote()).toBeNull();
+  });
+
+  it('没有隐藏的对象时不写这一行', async () => {
+    const none = setup();
+    await settle();
+    expect(none.hiddenNote()).toBeNull();
   });
 });
 

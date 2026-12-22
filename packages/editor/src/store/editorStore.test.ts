@@ -225,6 +225,7 @@ describe('编辑器状态：页面的先后变了', () => {
     ];
     // 隐藏的对象选不中：先隐藏，再选别的
     store.getState().setHidden('doc', [b], true);
+    store.getState().keepHidden('doc');
     store.getState().setSelection('doc', [a, c]);
     store.getState().setOcrPage('doc', 2, { status: 'failed', language: 'mixed', message: 'x' });
     store.getState().setOcrScanPages('doc', [0, 2], true);
@@ -246,6 +247,7 @@ describe('编辑器状态：页面的先后变了', () => {
     expect(state().snapshot.pages.map((page) => page.index)).toEqual([0, 1]);
     expect(state().selection).toEqual([`${c}*`]);
     expect(state().hidden).toEqual([`${b}*`]);
+    expect(state().hiddenKept).toEqual([`${b}*`]);
     expect(Object.keys(state().ocr ?? {})).toEqual(['1']);
     expect(state().ocrAuto?.scanPages).toEqual([1]);
     expect(state().ocrHighlight?.focus).toEqual({ page: 1, line: 1 });

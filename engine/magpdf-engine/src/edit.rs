@@ -2570,6 +2570,21 @@ impl<'lib> Session<'lib> {
             .collect()
     }
 
+    /// `ids` 里在这一页上的对象的页内层级序号，从小到大。别的页上的、对不上的（刚删掉、撤销掉）当没有，不报错：
+    /// 打印预览、条码检查、打印跳过界面上隐藏着的对象时用它，隐藏是界面记的，可能比文档慢一步。
+    ///
+    /// 序号在另开的页面句柄（[`Document::load_page`]）上、在 [`Session::extract_pages`] 写出来的文件里都指同一个
+    /// 对象：页面内容流改过就随手生成，重新解析出来的对象和一直开着的那一份一一对应。
+    pub fn present_z_indices(&self, page: usize, ids: &BTreeSet<ObjectId>) -> Vec<usize> {
+        let on_page = self.ids.get(&page).map_or(&[][..], Vec::as_slice);
+        on_page
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| ids.contains(id))
+            .map(|(z, _)| z)
+            .collect()
+    }
+
     /// 对象在哪一页（PDFium 的页序号）、第几层。删掉的页上的对象当作不存在：撤销记录里碰到它们的步骤，
     /// 总是在那一页放回来之后才会重做或撤销。
     fn locate(&self, id: ObjectId) -> Result<(usize, usize)> {

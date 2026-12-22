@@ -57,7 +57,8 @@ pub fn run() -> Result<i32> {
             source,
             settings,
             output,
-        } => print(&source, &settings, output.as_deref()),
+            hidden,
+        } => print(&source, &settings, output.as_deref(), &hidden),
     };
     Ok(match outcome {
         Ok(pages) => {
@@ -122,8 +123,15 @@ fn split_grid(source: &str, output: &str, grid: Grid) -> Result<u32, String> {
 /// 0.04–0.13 秒，后台处理程序会把输出文件建成一个空文件留在那里（原来有同名文件的话就是把它清空；任务还在做的
 /// 时候文件不存在，或者还是原来的内容），由主进程在取消、失败之后盯着、删掉这个空文件。
 /// 出错时设备上下文析构会 `AbortDoc`，情况一样。
+///
+/// `hidden` 是每一页不打的对象（界面上隐藏着的，和 `source` 的页一一对应，空的就是都打）。
 #[cfg(windows)]
-fn print(source: &str, settings: &PrintSettings, output: Option<&str>) -> Result<u32, String> {
+fn print(
+    source: &str,
+    settings: &PrintSettings,
+    output: Option<&str>,
+    hidden: &[Vec<u32>],
+) -> Result<u32, String> {
     use magpdf_ipc::messages::PrinterStatus;
     use magpdf_print::PrintError;
     use magpdf_print::check::check_settings;
@@ -159,6 +167,7 @@ fn print(source: &str, settings: &PrintSettings, output: Option<&str>) -> Result
         as_image: settings.as_image,
         copies: prepared.software_copies,
         collate: settings.collate,
+        hidden,
     };
     print_document(&doc, page_count, &run, |done, total| {
         emit(&JobLine::Progress { done, total });
@@ -177,7 +186,12 @@ fn print(source: &str, settings: &PrintSettings, output: Option<&str>) -> Result
 }
 
 #[cfg(not(windows))]
-fn print(_source: &str, _settings: &PrintSettings, _output: Option<&str>) -> Result<u32, String> {
+fn print(
+    _source: &str,
+    _settings: &PrintSettings,
+    _output: Option<&str>,
+    _hidden: &[Vec<u32>],
+) -> Result<u32, String> {
     Err("打印只能在 Windows 上做".to_owned())
 }
 

@@ -2433,6 +2433,52 @@ describe('EngineSession：打印', () => {
     expect(store.getState().runningJob).toMatchObject({ jobId: 31, done: 2 });
   });
 
+  it('预览、条码检查、开始打印带上隐藏着的对象（哪一页的都带）；没有隐藏的就没有这个字段', async () => {
+    const checks: PrintCheckParams[] = [];
+    const { calls, options } = printOptions();
+    const { session, store } = await attached({
+      ...options,
+      printCheck: (params) => {
+        checks.push(params);
+        return Promise.resolve({ barcodes: [], paper: [300, 440], placement: [0, 0, 300, 440] });
+      },
+    });
+    const print = session.print!;
+    const askAll = async () => {
+      await print.preview('engine-1', 0, settings, 340);
+      await print.check!('engine-1', 0, settings);
+      await print.start('engine-1', [0], settings);
+    };
+    await askAll();
+    for (const sent of [...calls.preview, ...checks, ...calls.start]) {
+      expect(sent).not.toHaveProperty('hidden');
+    }
+    // 打的是第 1 页，第 2 页藏的也带上，引擎自己挑这一页的
+    store.getState().setHidden('engine-1', ['p0-2', 'p1-4'], true);
+    await askAll();
+    for (const sent of [calls.preview.at(-1), checks.at(-1), calls.start.at(-1)]) {
+      expect(sent!.hidden).toEqual([2, 4]);
+    }
+    // 全部显示出来之后又没有这个字段了
+    store.getState().setHidden('engine-1', ['p0-2', 'p1-4'], false);
+    await askAll();
+    expect(calls.start.at(-1)).not.toHaveProperty('hidden');
+  });
+
+  it('排在修改后面的请求带发出去那一刻的记录：等着的时候清掉了（引擎重启）就不带旧编号', async () => {
+    const { calls, options } = printOptions();
+    const { engine, session, store, editor } = await attached(options);
+    store.getState().setHidden('engine-1', ['p0-2'], true);
+    const release = engine.transport.hold(METHOD.EDIT_TRANSFORM);
+    editor.transformObjects([{ page: 0, ids: ['p0-3'], matrix: translationMatrix(10, 0) }]);
+    await flush();
+    const starting = session.print!.start('engine-1', [0], settings);
+    store.getState().clearHiddenAndLocked('engine-1');
+    release();
+    await starting;
+    expect(calls.start[0]).not.toHaveProperty('hidden');
+  });
+
   it('打印到文件的打印机用户取消了选文件：主进程回 null，不记进度，对话框得到 false', async () => {
     const { options } = printOptions(null);
     const { store, session } = await attached(options);
@@ -3418,5 +3464,58 @@ describe('EngineSession：关于和诊断包', () => {
       revealDiagnostics: () => Promise.reject(new Error('还没有导出过诊断包')),
     });
     await expect(failing.session.diagnostics!.reveal()).rejects.toThrow('还没有导出过诊断包');
+  });
+});
+
+describe('EngineSession：删除的结果（保存前删隐藏对象要知道删掉了没有）', () => {
+  /** 记下删除的回话：`done` 记成“删掉了”，`failed` 记原因。 */
+  function listening() {
+    const heard: string[] = [];
+    return {
+      heard,
+      feedback: {
+        done: () => heard.push('删掉了'),
+        failed: (message: string) => heard.push(message),
+      },
+    };
+  }
+
+  it('引擎删掉了才叫 done', async () => {
+    const { engine, editor } = await attached();
+    const { heard, feedback } = listening();
+    const release = engine.transport.hold(METHOD.EDIT_DELETE);
+    editor.deleteObjects(['p0-3'], undefined, feedback);
+    await flush();
+    expect(heard).toEqual([]);
+    release();
+    await flush();
+    expect(heard).toEqual(['删掉了']);
+  });
+
+  it('引擎不收时叫 failed，带上原因，不另弹框', async () => {
+    const { engine, editor, notices } = await attached();
+    // 这一页其实通不过保真校验，界面还不知道
+    Object.assign(engine.page(1, 20), { overlayOnly: true });
+    const { heard, feedback } = listening();
+    editor.deleteObjects(['p0-3'], undefined, feedback);
+    await flush();
+    expect(heard).toEqual(['页面保真校验未通过，只能叠加内容']);
+    expect(notices).toEqual([]);
+  });
+
+  it('界面已经知道这一页改不了原有对象：不发请求，直接叫 failed', async () => {
+    const { engine, editor } = await attached();
+    Object.assign(engine.page(1, 20), { overlayOnly: true, checked: true });
+    engine.transport.emit(EVENT.FIDELITY_RESULT, {
+      docId: 1,
+      pageId: 20,
+      status: 'overlayOnly',
+      reason: FAKE_OVERLAY_REASON,
+    });
+    const { heard, feedback } = listening();
+    editor.deleteObjects(['p0-3'], undefined, feedback);
+    await flush();
+    expect(heard).toEqual([t.host.cannotEdit]);
+    expect(engine.transport.sent(METHOD.EDIT_DELETE)).toEqual([]);
   });
 });

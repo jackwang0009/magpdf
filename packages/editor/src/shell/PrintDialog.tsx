@@ -71,6 +71,8 @@ export interface PrintDialogProps {
   readonly overflowing?: readonly string[];
   /** 套打文档（有底图）：这台打印机还没记过偏移时“高级”自动展开，提一句先打校准页 */
   readonly overlay?: boolean;
+  /** 每一页藏着几个对象（图层面板里隐藏的），按页序号：要打的页上有时，预览下面说一声它们不会打印 */
+  readonly hiddenPerPage?: readonly number[];
   /** 上次用的打印机：还在列表里就先选它，没有就选默认打印机 */
   readonly initialPrinter?: string | null;
   /** 开始打印了：用的是哪台打印机 */
@@ -105,6 +107,7 @@ export function PrintDialog({
   pageSizes,
   overflowing = [],
   overlay = false,
+  hiddenPerPage = [],
   initialPrinter = null,
   onPrinterUsed,
   onClose,
@@ -241,6 +244,11 @@ export function PrintDialog({
   });
   const pages = range.ok ? range.pages : null;
   const count = pages?.length ?? 0;
+  // 范围里写了两次的页只算一次
+  const hiddenCount = [...new Set(pages ?? [])].reduce(
+    (sum, page) => sum + (hiddenPerPage[page] ?? 0),
+    0,
+  );
   const shown = count > 0 ? Math.min(previewIndex, count - 1) : 0;
   const previewPage = pages?.[shown] ?? null;
   const check = printer !== null && caps !== null ? checkPrint(printer, caps, fields, range) : null;
@@ -878,6 +886,9 @@ export function PrintDialog({
               marks={marks}
               onTurn={(delta) => setPreviewIndex(Math.max(0, Math.min(count - 1, shown + delta)))}
             />
+            {hiddenCount > 0 ? (
+              <p className="mg-print-hidden">{format(t.print.hiddenObjects, { n: hiddenCount })}</p>
+            ) : null}
             {barcodes !== null ? (
               <div
                 className="mg-print-check"

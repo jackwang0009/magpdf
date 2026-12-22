@@ -1252,6 +1252,16 @@ export class EngineSession implements EditorHost {
   }
 
   /**
+   * 这份文档里隐藏着的对象（引擎里的编号）：打印预览、条码检查、打印都当它们不在（《交互设计》2.3）。没有隐藏的
+   * 就不带这个字段。请求发给引擎的那一刻才读：排在前面的修改做完了，记录是最新的；引擎重启过的话记录已经清掉，
+   * 旧编号不会发给新引擎。记录里撤销掉、删掉了的编号引擎当没有。
+   */
+  private hiddenParam(documentId: string): { hidden?: number[] } {
+    const hidden = engineIds(this.store.getState().documents[documentId]?.hidden ?? []);
+    return hidden.length > 0 ? { hidden } : {};
+  }
+
+  /**
    * 第 `page` 页（从 0 数）按 `settings` 排在纸上的预览。页序号马上换成 pageId，问的时候排在这份文档已经提交的
    * 修改后面。预览不是修改，不动版本号。
    */
@@ -1266,7 +1276,7 @@ export class EngineSession implements EditorHost {
     if (pageId === undefined) return Promise.reject(new Error(t.print.unavailable));
     return this.afterEdits(
       documentId,
-      (docId) => preview({ docId, pageId, settings, width }),
+      (docId) => preview({ docId, pageId, settings, width, ...this.hiddenParam(documentId) }),
       t.print.unavailable,
     );
   }
@@ -1294,7 +1304,7 @@ export class EngineSession implements EditorHost {
   ): Promise<PrintCheck> {
     return this.afterEdits(
       documentId,
-      (docId) => check({ docId, pageId, settings }),
+      (docId) => check({ docId, pageId, settings, ...this.hiddenParam(documentId) }),
       t.print.unavailable,
     );
   }
@@ -1387,7 +1397,7 @@ export class EngineSession implements EditorHost {
     if (!pageIds) throw new Error(t.print.unavailable);
     const jobId = await this.afterEdits(
       documentId,
-      (docId) => start({ docId, pageIds, settings }),
+      (docId) => start({ docId, pageIds, settings, ...this.hiddenParam(documentId) }),
       t.print.unavailable,
     );
     if (jobId === null) return false;
@@ -1928,8 +1938,12 @@ export class EngineSession implements EditorHost {
     };
     return {
       transformObjects: (changes) => on((document) => this.transformObjects(document, changes)),
-      deleteObjects: (ids, options) =>
-        on((document) => this.deleteObjects(document, ids, options?.withSeamGroup === true)),
+      deleteObjects: (ids, options, feedback) => {
+        const document = this.documents.get(id);
+        // 等着结果的人要有个回话：文档已经关了时告诉它没做成
+        if (!document) feedback?.failed(t.host.cannotEdit);
+        else this.deleteObjects(document, ids, options?.withSeamGroup === true, feedback);
+      },
       placeComponent: (page, kind, at, values, feedback) =>
         on((document) => this.placeComponent(document, page, kind, at, values, feedback)),
       placeImage: (page, file, at, kind) =>
@@ -2062,41 +2076,60 @@ export class EngineSession implements EditorHost {
 
   /**
    * 删除对象。`withSeamGroup` 为真时，选中的骑缝章分片所在的整枚章（别的页上的分片）由引擎一起删，还是一条命令；
-   * 别的页上的分片界面不先去掉，随引擎的修改通知回来。
+   * 别的页上的分片界面不先去掉，随引擎的修改通知回来。给了 `feedback` 的话做成了叫 `done`，做不成叫 `failed`
+   * （由它说原因，不弹框）。
    */
   private deleteObjects(
     document: EngineDocument,
     ids: readonly string[],
     withSeamGroup: boolean,
+    feedback?: EditFeedback,
   ): void {
     const targets = engineIds(ids);
-    if (targets.length === 0) return;
+    if (targets.length === 0) {
+      feedback?.done?.();
+      return;
+    }
     const gone = new Set(ids);
     const patches = new Map<number, (objects: readonly PageObject[]) => readonly PageObject[]>();
     for (const id of ids) {
       const page = pageOfObject(id);
       if (page !== null) patches.set(page, (objects) => objects.filter((o) => !gone.has(o.id)));
     }
-    if ([...patches.keys()].some((page) => this.touchesFrozen(document, page, ids))) return;
+    if ([...patches.keys()].some((page) => this.touchesFrozen(document, page, ids))) {
+      feedback?.failed(t.host.cannotEdit);
+      return;
+    }
     this.patchObjects(document, patches);
     // 几页上的对象一起删是一条命令，撤销时一起回来
-    this.enqueue(document, [...patches.keys()], () =>
-      this.command(document, METHOD.EDIT_DELETE, (docId, baseVersion) => {
-        const params: EditDeleteParams = {
-          docId,
-          baseVersion,
-          ids: targets,
-          ...(withSeamGroup ? { withSeamGroup: true } : {}),
-        };
-        return params;
-      }).catch((error: unknown) => {
-        // 整枚章有分片在只能添加内容的页上（存盘重开之后）：引擎整条命令都不做。这种拒绝平常不弹框
-        // （对象回到原处，提示条在那一页上），可那一页用户多半没在看，要说一声为什么一条也没删。
-        if (withSeamGroup && isRpcError(error) && error.code === ERROR_CODE.E_PAGE_OVERLAY_ONLY) {
-          this.store.getState().setStatusMessage(t.seam.deleteAllRefused, 'warning');
-        }
-        throw error;
-      }),
+    this.enqueue(
+      document,
+      [...patches.keys()],
+      () =>
+        this.command(document, METHOD.EDIT_DELETE, (docId, baseVersion) => {
+          const params: EditDeleteParams = {
+            docId,
+            baseVersion,
+            ids: targets,
+            ...(withSeamGroup ? { withSeamGroup: true } : {}),
+          };
+          return params;
+        }).then(
+          () => feedback?.done?.(),
+          (error: unknown) => {
+            // 整枚章有分片在只能添加内容的页上（存盘重开之后）：引擎整条命令都不做。这种拒绝平常不弹框
+            // （对象回到原处，提示条在那一页上），可那一页用户多半没在看，要说一声为什么一条也没删。
+            if (
+              withSeamGroup &&
+              isRpcError(error) &&
+              error.code === ERROR_CODE.E_PAGE_OVERLAY_ONLY
+            ) {
+              this.store.getState().setStatusMessage(t.seam.deleteAllRefused, 'warning');
+            }
+            throw error;
+          },
+        ),
+      feedback,
     );
   }
 

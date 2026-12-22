@@ -171,21 +171,27 @@ pub fn render_rect_filtered(
     background: u32,
     filter: LayerFilter<'_>,
 ) -> Result<Bitmap> {
-    let hidden = Hidden::apply(page, filter)?;
+    let hidden = HiddenObjects::apply(page, filter)?;
     let bitmap = render_rect(page, surface, rect, flags, background);
     drop(hidden);
     bitmap
 }
 
-/// 暂时不参与渲染的对象。析构时设回“活动”，中途出错也一样。
-struct Hidden<'page> {
+/// 暂时不参与渲染的对象：[`render_rect_filtered`] 用它，打印预览、条码检查、打印也用它跳过界面上隐藏的对象
+///（这些地方用别的函数画页面，拿着这个值画就行）。析构时设回“活动”，中途出错也一样。
+///
+/// “已修改”的标记记在页面句柄里的对象上（见 [`render_rect_filtered`]），只在用完就关掉、不生成内容流的句柄上用
+///（[`crate::Document::load_page`] 另开的那一份），别在一直开着的那一份上用。
+#[derive(Debug)]
+pub struct HiddenObjects<'page> {
     objects: Vec<raw::FPDF_PAGEOBJECT>,
     /// 句柄属于这一页，页面要比它们活得久
     _page: std::marker::PhantomData<&'page Page<'page>>,
 }
 
-impl<'page> Hidden<'page> {
-    fn apply(page: &'page Page<'_>, filter: LayerFilter<'_>) -> Result<Self> {
+impl<'page> HiddenObjects<'page> {
+    /// 让 `filter` 不要的对象不参与渲染。序号超出范围返回 [`Error::PageObject`]，对象的状态不变。
+    pub fn apply(page: &'page Page<'_>, filter: LayerFilter<'_>) -> Result<Self> {
         let count = page.object_count();
         let (listed, hide_listed) = match filter {
             LayerFilter::Without(indices) => (indices, true),
@@ -224,7 +230,7 @@ impl<'page> Hidden<'page> {
     }
 }
 
-impl Drop for Hidden<'_> {
+impl Drop for HiddenObjects<'_> {
     fn drop(&mut self) {
         for &handle in &self.objects {
             // SAFETY: 句柄在 `apply` 里取自仍然活着的页面，这期间没有对象被移除。

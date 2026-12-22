@@ -14,6 +14,8 @@ mod deleted_refs;
 pub mod edit;
 pub mod fonts;
 mod freight_component;
+#[cfg(test)]
+mod hidden_tests;
 pub mod image_component;
 pub mod ocr_layer;
 pub mod overlay;

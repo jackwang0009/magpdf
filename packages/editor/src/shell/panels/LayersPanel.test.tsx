@@ -191,6 +191,10 @@ describe('图层面板：拖动改层级', () => {
     expect(state().selection).toEqual([]);
     expect(toggle('框 a', 0).getAttribute('aria-pressed')).toBe('false');
     expect(row(view, '框 a').querySelector('button.mg-layer')).toBeNull();
+    // 名字占满了整行，提示要写在它上面才看得到
+    expect(row(view, '框 a').querySelector<HTMLElement>('.mg-layer-name')!.title).toBe(
+      `框 a（${t.layers.hidden}）`,
+    );
     expect(row(view, '标题 b').querySelector('.mg-layer-locked')).not.toBeNull();
     expect(view.querySelectorAll('button[draggable="true"]')).toHaveLength(1);
 

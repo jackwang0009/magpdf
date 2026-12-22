@@ -9680,3 +9680,506 @@ async fn a_calibration_page_is_written_over_the_pipe() {
     drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---- 界面上隐藏着的对象不打印（《接口协议》12.3）----
+
+/// A4 的宽、高（pt）。
+const A4: [f64; 2] = [595.28, 841.89];
+
+/// 两页 A4：第一页从下到上是黑块、红块、左边 5 mm 不可打印边里的蓝块，第二页一个黑块。
+fn hidden_sample(dir: &std::path::Path) -> String {
+    write_pages_pdf(
+        dir,
+        "隐藏.pdf",
+        &[
+            (
+                "[0 0 595.28 841.89]",
+                "0 g 100 700 100 50 re f 1 0 0 rg 300 700 100 50 re f 0 0 1 rg 2 400 10 10 re f",
+            ),
+            ("[0 0 595.28 841.89]", "0 g 100 700 100 50 re f"),
+        ],
+        None,
+    )
+}
+
+/// 一页上对象的编号，从下到上。
+async fn ids_of_page(engine: &mut Engine, doc_id: u64, page: u64) -> Vec<u64> {
+    objects_of_page(engine, doc_id, page)
+        .await
+        .iter()
+        .map(|object| object["id"].as_u64().unwrap())
+        .collect()
+}
+
+/// `print.check` 结果里读到的条码内容，按结果里的顺序（从上到下、从左到右）。
+fn barcode_texts(checked: &Value) -> Vec<&str> {
+    checked["barcodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|barcode| barcode["text"].as_str().unwrap())
+        .collect()
+}
+
+/// 参数里加上 `hidden`。
+fn hiding(mut params: Value, ids: &[u64]) -> Value {
+    params["hidden"] = json!(ids);
+    params
+}
+
+/// 整页的图（页宽高 `page`，pt）上，页面坐标 `area`（左、下、右、上，y 向上）这一块里有几个深色像素。
+fn dark_pixels_in(image: &image::RgbaImage, page: [f64; 2], area: [f64; 4]) -> usize {
+    let scale = f64::from(image.width()) / page[0];
+    let [left, bottom, right, top] = area;
+    let columns = (left * scale) as u32..((right * scale).ceil() as u32).min(image.width());
+    let rows = ((page[1] - top) * scale) as u32
+        ..(((page[1] - bottom) * scale).ceil() as u32).min(image.height());
+    rows.flat_map(|y| columns.clone().map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            image.get_pixel(x, y).0[..3]
+                .iter()
+                .all(|&channel| channel < 100)
+        })
+        .count()
+}
+
+/// 第 `page` 页用 `render.region` 画出来（72 dpi）。
+async fn picture_of_page(engine: &mut Engine, doc_id: u64, page: u64) -> image::RgbaImage {
+    let region = engine
+        .call(
+            method::RENDER_REGION,
+            json!({ "docId": doc_id, "pageId": page, "rect": [0, 0, 2000, 2000], "dpi": 72 }),
+        )
+        .await;
+    preview_image(&region)
+}
+
+/// 打印预览、打印前的条码检查带着 `hidden`：藏起来的对象不画、藏起来的条码不算、“有内容打不出来”也不看它；别的页的、
+/// 对不上的编号不算。只是看：文档版本和保真结论不变，屏幕上的瓦片和原来一样。
+#[tokio::test]
+async fn print_preview_and_check_leave_out_hidden_objects() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let dir = std::env::temp_dir().join(format!("magpdf-hidden-e2e-{}", engine.session));
+    std::fs::create_dir(&dir).unwrap();
+    let doc_id = open_path(&mut engine, &hidden_sample(&dir)).await;
+    let shown_code = place(
+        &mut engine,
+        doc_id,
+        0,
+        0,
+        "code128",
+        json!({ "content": "SHOWN-1" }),
+        [100.0, 560.0],
+    )
+    .await;
+    let hidden_code = place(
+        &mut engine,
+        doc_id,
+        1,
+        0,
+        "code128",
+        json!({ "content": "HIDDEN-1" }),
+        [100.0, 460.0],
+    )
+    .await;
+    let objects = objects_of_page(&mut engine, doc_id, 0).await;
+    let ids = ids_of_page(&mut engine, doc_id, 0).await;
+    let [black, red, margin, first_code, second_code] = ids[..] else {
+        panic!("{objects:?}");
+    };
+    assert_eq!([first_code, second_code], [shown_code, hidden_code]);
+    let (shown_box, hidden_box) = (bbox(&objects[3]), bbox(&objects[4]));
+    let other_page = ids_of_page(&mut engine, doc_id, 1).await[0];
+
+    // 屏幕上先画出来，记下样子和保真结论
+    let region = shm::open(&engine.session).unwrap();
+    let tile = page_tile(&mut engine, &region, doc_id).await;
+    let fidelity = engine.fidelity_of_first_page(doc_id).await;
+
+    let checked = engine.call(method::PRINT_CHECK, check_params(doc_id)).await;
+    assert_eq!(barcode_texts(&checked), ["SHOWN-1", "HIDDEN-1"]);
+    let preview = engine
+        .call(method::PRINT_PREVIEW, preview_params(doc_id))
+        .await;
+    assert_eq!(preview["clipped"], true, "蓝块在不可打印边里");
+    let picture = preview_image(&preview);
+    let black_at = |image: &image::RgbaImage| preview_rgb(image, A4[0], 150.0, A4[1] - 725.0);
+    let red_at = |image: &image::RgbaImage| preview_rgb(image, A4[0], 350.0, A4[1] - 725.0);
+    assert_rgb_near(black_at(&picture), [0, 0, 0], "黑块");
+    assert_rgb_near(red_at(&picture), [255, 0, 0], "红块");
+    assert!(dark_pixels_in(&picture, A4, hidden_box) > 20, "前提");
+
+    // 红块、蓝块、一个条码藏起来；别的页的和对不上的编号一起给，不算
+    let hidden = [red, margin, hidden_code, other_page, 999_999];
+    let checked = engine
+        .call(method::PRINT_CHECK, hiding(check_params(doc_id), &hidden))
+        .await;
+    assert_eq!(barcode_texts(&checked), ["SHOWN-1"]);
+    let without = engine
+        .call(
+            method::PRINT_PREVIEW,
+            hiding(preview_params(doc_id), &hidden),
+        )
+        .await;
+    assert_eq!(without["clipped"], false, "伸到边里的那块藏起来了");
+    assert_eq!(without["placement"], preview["placement"]);
+    let picture = preview_image(&without);
+    assert_rgb_near(black_at(&picture), [0, 0, 0], "黑块照画");
+    assert_rgb_near(red_at(&picture), [255, 255, 255], "红块藏起来了");
+    assert_eq!(
+        dark_pixels_in(&picture, A4, hidden_box),
+        0,
+        "藏起来的条码不画"
+    );
+    assert!(dark_pixels_in(&picture, A4, shown_box) > 20);
+
+    // 这一页上没有要藏的：和不带 hidden 一样
+    let same = engine
+        .call(
+            method::PRINT_PREVIEW,
+            hiding(preview_params(doc_id), &[other_page, 999_999]),
+        )
+        .await;
+    assert!(same["png"] == preview["png"]);
+    // 第二页只看第二页自己的对象
+    let mut second = preview_params(doc_id);
+    second["pageId"] = json!(1);
+    let whole = engine.call(method::PRINT_PREVIEW, second.clone()).await;
+    let same = engine
+        .call(
+            method::PRINT_PREVIEW,
+            hiding(second.clone(), &[black, red, hidden_code]),
+        )
+        .await;
+    assert!(same["png"] == whole["png"]);
+    let blank = engine
+        .call(method::PRINT_PREVIEW, hiding(second, &[other_page]))
+        .await;
+    assert_eq!(dark_pixels(&preview_image(&blank)), 0);
+
+    // 只是看：不算修改，屏幕上、不带 hidden 的预览和检查都和原来一样
+    let snapshot = engine
+        .call(method::DOC_SNAPSHOT, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(snapshot["version"], 2, "{snapshot}");
+    assert_eq!(snapshot["pages"][0]["fidelity"], fidelity, "{snapshot}");
+    assert!(page_tile(&mut engine, &region, doc_id).await == tile);
+    let checked = engine.call(method::PRINT_CHECK, check_params(doc_id)).await;
+    assert_eq!(barcode_texts(&checked), ["SHOWN-1", "HIDDEN-1"]);
+    let again = engine
+        .call(method::PRINT_PREVIEW, preview_params(doc_id))
+        .await;
+    assert!(again["png"] == preview["png"]);
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 内容组整组藏起来，里面的都不打。套打文档的底图本来就不打，连底图一起藏也一样；藏起填上去的东西就什么都不打。
+#[tokio::test]
+async fn hidden_content_groups_and_overlay_documents_are_not_previewed() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let dir = std::env::temp_dir().join(format!("magpdf-hidden-group-e2e-{}", engine.session));
+    std::fs::create_dir(&dir).unwrap();
+
+    // 内容组（100×100 的黑块，里面一个红块）放在 (10, 10)，组外另有一个黑块
+    let source = write_form_pdf(
+        &dir,
+        "内容组.pdf",
+        "q 1 0 0 1 10 10 cm /Fm1 Do Q 0 g 150 150 40 40 re f",
+        "0 g 0 0 100 100 re f 1 0 0 rg 20 20 30 30 re f",
+    );
+    let doc_id = open_path(&mut engine, &source).await;
+    let objects = engine.objects(doc_id).await;
+    assert_eq!(objects[0]["kind"], "form", "{objects:?}");
+    let group = objects[0]["id"].as_u64().unwrap();
+    let page = [200.0, 200.0];
+    let mut params = preview_params(doc_id);
+    params["paper"] = json!(page);
+    params["printable"] = json!([0, 0, 200, 200]);
+    params["width"] = json!(200);
+    let whole = engine.call(method::PRINT_PREVIEW, params.clone()).await;
+    let whole = preview_image(&whole);
+    assert_rgb_near(
+        preview_rgb(&whole, 200.0, 35.0, 165.0),
+        [255, 0, 0],
+        "组里的红块",
+    );
+    let without = engine
+        .call(method::PRINT_PREVIEW, hiding(params, &[group]))
+        .await;
+    let without = preview_image(&without);
+    assert_eq!(
+        dark_pixels_in(&without, page, [10.0, 10.0, 110.0, 110.0]),
+        0
+    );
+    assert_rgb_near(
+        preview_rgb(&without, 200.0, 35.0, 165.0),
+        [255, 255, 255],
+        "整组不画",
+    );
+    assert_rgb_near(
+        preview_rgb(&without, 200.0, 170.0, 30.0),
+        [0, 0, 0],
+        "组外的照画",
+    );
+
+    let form = write_blank_form(&dir);
+    let made = dir.join("套打.pdf");
+    engine
+        .call(
+            method::DOC_CREATE_OVERLAY,
+            json!({
+                "path": made, "source": form, "page": 0,
+                "crop": [0, 0, 420, 595], "scale": 1,
+            }),
+        )
+        .await;
+    let overlay = open_path(&mut engine, &made.to_string_lossy()).await;
+    place(
+        &mut engine,
+        overlay,
+        0,
+        0,
+        "code128",
+        json!({ "content": "FILLED-IN" }),
+        [60.0, 420.0],
+    )
+    .await;
+    let ids = ids_of_page(&mut engine, overlay, 0).await;
+    assert_eq!(ids.len(), 2, "底图和填上去的条码");
+    let checked = engine
+        .call(
+            method::PRINT_CHECK,
+            hiding(check_params(overlay), &ids[..1]),
+        )
+        .await;
+    assert_eq!(barcode_texts(&checked), ["FILLED-IN"]);
+    let checked = engine
+        .call(method::PRINT_CHECK, hiding(check_params(overlay), &ids))
+        .await;
+    assert!(barcode_texts(&checked).is_empty(), "{checked}");
+    let preview = engine
+        .call(method::PRINT_PREVIEW, hiding(preview_params(overlay), &ids))
+        .await;
+    let preview = preview_image(&preview);
+    assert_eq!((colored_pixels(&preview), dark_pixels(&preview)), (0, 0));
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `page.extract` 带着 `hidden`：写出来的还是全部内容，另外按写出来的每一页说藏着的对象在页内排第几（从下到上，
+/// 从 0 起）。不改文档。
+#[tokio::test]
+async fn page_extract_reports_where_the_hidden_objects_are() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let dir = std::env::temp_dir().join(format!("magpdf-hidden-extract-e2e-{}", engine.session));
+    std::fs::create_dir(&dir).unwrap();
+    let doc_id = open_path(&mut engine, &hidden_sample(&dir)).await;
+    let [black, red, margin] = ids_of_page(&mut engine, doc_id, 0).await[..] else {
+        panic!("第一页应该有三个对象");
+    };
+    let other = ids_of_page(&mut engine, doc_id, 1).await[0];
+    let target = dir.join("快照.pdf");
+    let request = |pages: &[u64], hidden: &[u64]| {
+        hiding(
+            json!({ "docId": doc_id, "pageIds": pages, "path": target }),
+            hidden,
+        )
+    };
+
+    // 和写出来的页一一对应：页按给的先后，重复的页每一份都说
+    let result = engine
+        .call(
+            method::PAGE_EXTRACT,
+            request(&[1, 0, 0], &[margin, other, red, 999_999]),
+        )
+        .await;
+    assert_eq!(result["hidden"], json!([[0], [1, 2], [1, 2]]), "{result}");
+    let extracted = open_path(&mut engine, &target.to_string_lossy()).await;
+    assert_eq!(
+        ids_of_page(&mut engine, extracted, 1).await.len(),
+        3,
+        "藏起来的也写进文件"
+    );
+    engine
+        .call(method::DOC_CLOSE, json!({ "docId": extracted }))
+        .await;
+
+    // 没给、或者一个也对不上：结果里没有这一项
+    for hidden in [&[][..], &[999_999]] {
+        let result = engine
+            .call(method::PAGE_EXTRACT, request(&[0, 1], hidden))
+            .await;
+        assert!(result.get("hidden").is_none(), "{result}");
+    }
+
+    // 删掉的对象不算，后面的序号跟着往前挪；撤销回来又算
+    let (version, _) = engine
+        .edit(
+            method::EDIT_DELETE,
+            json!({ "docId": doc_id, "baseVersion": 0, "ids": [black] }),
+        )
+        .await;
+    let result = engine
+        .call(method::PAGE_EXTRACT, request(&[0], &[black, margin]))
+        .await;
+    assert_eq!(result["hidden"], json!([[1]]), "{result}");
+    engine
+        .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+        .await;
+    let result = engine
+        .call(method::PAGE_EXTRACT, request(&[0], &[black, margin]))
+        .await;
+    assert_eq!(result["hidden"], json!([[0, 2]]), "{result}");
+    let snapshot = engine
+        .call(method::DOC_SNAPSHOT, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(snapshot["version"], version + 1, "提取页面不改文档");
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 任务进程打印跳过 `hidden` 里的对象：矢量、作为图像、标签模式、自己重复份数都一样，内容组整组跳过。和主进程一样，
+/// 序号来自 `page.extract`，打的是它写出来的快照。序号对不上时整个任务不做。
+#[tokio::test]
+async fn print_job_leaves_hidden_objects_out() {
+    if !print_to_pdf_installed() {
+        return;
+    }
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let dir = std::env::temp_dir().join(format!("magpdf-hidden-print-e2e-{}", engine.session));
+    std::fs::create_dir(&dir).unwrap();
+    let doc_id = open_path(&mut engine, &hidden_sample(&dir)).await;
+    let mut codes = Vec::new();
+    for (version, (page, content, at)) in [
+        (0, "SHOWN-1", [100.0, 560.0]),
+        (0, "HIDDEN-1", [100.0, 460.0]),
+        (1, "PAGE-2", [100.0, 560.0]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        codes.push(
+            place(
+                &mut engine,
+                doc_id,
+                version as u64,
+                page,
+                "code128",
+                json!({ "content": content }),
+                at,
+            )
+            .await,
+        );
+    }
+    let first = objects_of_page(&mut engine, doc_id, 0).await;
+    let (red, hidden_code) = (first[1]["id"].as_u64().unwrap(), codes[1]);
+    let (shown_box, hidden_box) = (bbox(&first[3]), bbox(&first[4]));
+    let second_black = ids_of_page(&mut engine, doc_id, 1).await[0];
+    let snapshot = dir.join("快照.pdf");
+    let extracted = engine
+        .call(
+            method::PAGE_EXTRACT,
+            json!({
+                "docId": doc_id, "pageIds": [0, 1], "path": snapshot,
+                "hidden": [red, hidden_code, second_black],
+            }),
+        )
+        .await;
+    let hidden = extracted["hidden"].clone();
+    assert_eq!(hidden, json!([[1, 4], [0]]), "{extracted}");
+
+    // Print to PDF 的 A4 是 595.32 × 841.92
+    let paper = [595.32, 841.92];
+    let rect = |left: f64| [left, 700.0, left + 100.0, 750.0];
+    for (name, as_image, label, copies) in [
+        ("矢量.pdf", false, false, 1),
+        ("图片.pdf", true, false, 1),
+        ("标签.pdf", false, true, 1),
+        // 不逐份：每页连着打两张
+        ("两份.pdf", false, false, 2),
+    ] {
+        let mut settings = print_settings(PRINT_TO_PDF);
+        settings["asImage"] = json!(as_image);
+        settings["label"] = json!(label);
+        settings["copies"] = json!(copies);
+        let output = dir.join(name);
+        let (lines, success) = finish_job(start_job(&json!({
+            "kind": "print", "source": snapshot, "settings": settings,
+            "output": output, "hidden": hidden,
+        })));
+        assert!(success, "{name}: {lines:?}");
+        let printed = wait_for_printed_pdf(&mut engine, &output, 2 * copies).await;
+        for sheet in 0..2 * copies {
+            let what = format!("{name} 第 {} 张", sheet + 1);
+            let picture = picture_of_page(&mut engine, printed, sheet).await;
+            let checked = engine
+                .call(method::PRINT_CHECK, check_params_of_page(printed, sheet))
+                .await;
+            if sheet < copies {
+                assert_eq!(barcode_texts(&checked), ["SHOWN-1"], "{what}");
+                assert!(
+                    dark_pixels_in(&picture, paper, rect(100.0)) > 3000,
+                    "{what}"
+                );
+                assert!(dark_pixels_in(&picture, paper, shown_box) > 20, "{what}");
+                assert_eq!(dark_pixels_in(&picture, paper, hidden_box), 0, "{what}");
+                let red_at = preview_rgb(&picture, paper[0], 350.0, paper[1] - 725.0);
+                assert_rgb_near(red_at, [255, 255, 255], &what);
+            } else {
+                assert_eq!(barcode_texts(&checked), ["PAGE-2"], "{what}");
+                assert_eq!(dark_pixels_in(&picture, paper, rect(100.0)), 0, "{what}");
+            }
+        }
+    }
+
+    // 原有的内容组整组藏起来（见上一个测试的文件）：打出来只剩组外的黑块
+    let source = write_form_pdf(
+        &dir,
+        "内容组.pdf",
+        "q 1 0 0 1 10 10 cm /Fm1 Do Q 0 g 150 150 40 40 re f",
+        "0 g 0 0 100 100 re f 1 0 0 rg 20 20 30 30 re f",
+    );
+    let group_doc = open_path(&mut engine, &source).await;
+    let group = engine.objects(group_doc).await[0]["id"].as_u64().unwrap();
+    let group_snapshot = dir.join("内容组快照.pdf");
+    let extracted = engine
+        .call(
+            method::PAGE_EXTRACT,
+            json!({ "docId": group_doc, "pageIds": [0], "path": group_snapshot, "hidden": [group] }),
+        )
+        .await;
+    let output = dir.join("内容组打印.pdf");
+    let (lines, success) = finish_job(start_job(&json!({
+        "kind": "print", "source": group_snapshot, "settings": print_settings(PRINT_TO_PDF),
+        "output": output, "hidden": extracted["hidden"],
+    })));
+    assert!(success, "{lines:?}");
+    let printed = wait_for_printed_pdf(&mut engine, &output, 1).await;
+    let picture = page_picture(&mut engine, printed).await;
+    assert_eq!(colored_pixels(&picture), 0, "组里的红块没有打出来");
+    let dark = dark_pixels(&picture);
+    assert!(
+        (1000..2500).contains(&dark),
+        "只有组外 40×40 的黑块：{dark}"
+    );
+
+    // 序号和要打的页对不上：整个任务不做，说清楚原因
+    for wrong in [json!([[50], []]), json!([[0]])] {
+        let output = dir.join("不打.pdf");
+        let (lines, success) = finish_job(start_job(&json!({
+            "kind": "print", "source": snapshot, "settings": print_settings(PRINT_TO_PDF),
+            "output": output, "hidden": wrong,
+        })));
+        assert!(!success, "{lines:?}");
+        let message = lines.last().unwrap()["failed"]["message"].as_str().unwrap();
+        assert!(message.contains("对不上"), "{message}");
+        assert!(!output.exists());
+    }
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}

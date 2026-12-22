@@ -3004,6 +3004,12 @@ button.mg-history-step:not(:disabled):hover {
   font-size: var(--mg-font-size-small);
   text-align: center;
 }
+.mg-print-hidden {
+  margin: 0;
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
+  text-align: center;
+}
 /* 打印前条码检查（《交互设计》6.3）：预览上有问题的条码画个框，点中的加重 */
 .mg-print-barcode-mark {
   fill: none;

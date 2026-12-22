@@ -1049,9 +1049,9 @@ async fn handle_request(
             if p.page_ids.is_empty() {
                 return Err(ErrorCode::InvalidArgument.error_with("pageIds 不能是空的"));
             }
-            let bytes = engine
+            let extracted = engine
                 .engine
-                .extract_pages(p.doc_id, p.page_ids, p.path.clone())
+                .extract_pages(p.doc_id, p.page_ids, p.path.clone(), object_ids(&p.hidden))
                 .await
                 .map_err(map_engine_error)?;
             let title = Path::new(&p.path)
@@ -1060,7 +1060,8 @@ async fn handle_request(
             let result = messages::PageExtractResult {
                 path: p.path,
                 title,
-                bytes,
+                bytes: extracted.bytes,
+                hidden: extracted.hidden,
             };
             Ok(Some(frame::response_ok(id, &result)))
         }

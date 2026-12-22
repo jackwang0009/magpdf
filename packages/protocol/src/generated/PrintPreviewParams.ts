@@ -4,4 +4,8 @@ import type { PrintSettings } from "./PrintSettings";
 /**
  * 主进程命令 `print_preview` 的参数：`width` 是预览图（整张纸）的像素宽度。
  */
-export type PrintPreviewParams = { docId: number, pageId: number, settings: PrintSettings, width: number, };
+export type PrintPreviewParams = { docId: number, pageId: number, settings: PrintSettings, width: number, 
+/**
+ * 界面上隐藏着的对象（会话内编号，哪一页的都可以给）：预览、条码检查、打印都当它们不在。对不上的编号当没有。
+ */
+hidden?: Array<number>, };

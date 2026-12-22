@@ -4,4 +4,9 @@
  * `page.extract` 的参数（《接口协议》6.2）：把这几页按给的先后另存成新文件 `path`（写同目录临时文件再替换）。
  * 不是修改，版本号不变。路径只有主进程能给（和另存为一样）；不能存到正开着的文档上。
  */
-export type PageExtractParams = { docId: number, pageIds: Array<number>, path: string, };
+export type PageExtractParams = { docId: number, pageIds: Array<number>, path: string, 
+/**
+ * 界面上隐藏着的对象（会话内编号，哪一页的都可以给）。文件里照样有它们，只在返回值的 `hidden` 里说
+ * 它们在写出来的每一页里排第几，给打印跳过它们用。对不上的编号（刚删掉、撤销掉）当没有。
+ */
+hidden?: Array<number>, };

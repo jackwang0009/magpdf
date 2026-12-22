@@ -8,7 +8,7 @@
 //! 做完一页就回头看有没有新任务。结论经 [`Notice`] 告诉通信线程。
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -41,8 +41,8 @@ use magpdf_print::barcode::{CheckError, check_page};
 use magpdf_print::layout::{Layout, LayoutError, LayoutInput, layout};
 use magpdf_print::render::{PreviewPlan, RenderStyle, content_outside_printable, render_preview};
 use pdfium_sys::{
-    Bitmap, Document, LayerFilter, Library, Matrix, Page, PageGeometry, PageSurface, PixelRect,
-    RenderFlags, render_rect, render_rect_filtered,
+    Bitmap, Document, HiddenObjects, LayerFilter, Library, Matrix, Page, PageGeometry, PageSurface,
+    PixelRect, RenderFlags, render_rect, render_rect_filtered,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -582,12 +582,13 @@ pub enum Job {
         params: PrintLayoutCalibrationParams,
         reply: Reply<()>,
     },
-    /// 把这几页另存成新文件，回写出的字节数。
+    /// 把这几页另存成新文件，回写出的字节数，和隐藏对象在每一页里的序号。
     ExtractPages {
         doc_id: u32,
         page_ids: Vec<u32>,
         path: String,
-        reply: Reply<u64>,
+        hidden: Vec<ObjectId>,
+        reply: Reply<Extracted>,
     },
     /// 改设置（`session.configure`）：撤销步数上限（开着的文档和以后打开的）、自动备份的间隔。没给的不变。
     Configure {
@@ -985,17 +986,20 @@ impl EngineHandle {
         .await
     }
 
-    /// 把这几页（按给的先后）另存成新文件 `path`（见 `Session::extract_pages`），返回写出的字节数。
+    /// 把这几页（按给的先后）另存成新文件 `path`（见 `Session::extract_pages`），返回写出的字节数和 `hidden`（界面上
+    /// 隐藏着的对象）在写出来的每一页里的序号。
     pub async fn extract_pages(
         &self,
         doc_id: u32,
         page_ids: Vec<u32>,
         path: String,
-    ) -> std::result::Result<u64, EngineError> {
+        hidden: Vec<ObjectId>,
+    ) -> std::result::Result<Extracted, EngineError> {
         self.ask(|reply| Job::ExtractPages {
             doc_id,
             page_ids,
             path,
+            hidden,
             reply,
         })
         .await
@@ -1372,6 +1376,37 @@ struct PendingRegion {
     reply: Reply<DrawnRegion>,
 }
 
+/// `page.extract` 做完带回去的东西。
+#[derive(Debug)]
+pub struct Extracted {
+    /// 写出的字节数。
+    pub bytes: u64,
+    /// 隐藏对象在写出来的每一页里的序号，见 `PageExtractResult::hidden`。
+    pub hidden: Vec<Vec<u32>>,
+}
+
+/// 隐藏对象 `hidden` 在这几页（PDFium 的页序号）各页里的层级序号，和 `pages` 一一对应；哪一页上都没有时是空的。
+/// 页面导进新文件时内容流原样复制，在那份文件里序号不变。
+fn hidden_per_page(session: &Session<'_>, pages: &[usize], hidden: &[ObjectId]) -> Vec<Vec<u32>> {
+    let hidden: BTreeSet<ObjectId> = hidden.iter().copied().collect();
+    let per_page: Vec<Vec<u32>> = pages
+        .iter()
+        .map(|&page| {
+            session
+                .present_z_indices(page, &hidden)
+                .into_iter()
+                // 一页的对象数放不进 u32 是不可能的；真到了这一步，打印任务会因为序号超出范围报错
+                .map(|z| u32::try_from(z).unwrap_or(u32::MAX))
+                .collect()
+        })
+        .collect();
+    if per_page.iter().all(Vec::is_empty) {
+        Vec::new()
+    } else {
+        per_page
+    }
+}
+
 /// 画好的一块页面（`render.region`）：位图还没有编成 PNG。
 #[derive(Debug)]
 pub struct DrawnRegion {
@@ -1613,9 +1648,10 @@ impl PdfiumState {
                 doc_id,
                 page_ids,
                 path,
+                hidden,
                 reply,
             } => {
-                let _ = reply.send(self.extract_pages(doc_id, &page_ids, &path));
+                let _ = reply.send(self.extract_pages(doc_id, &page_ids, &path, &hidden));
             }
             Job::BatchCheck {
                 doc_id,
@@ -2683,10 +2719,41 @@ fn layout_error(error: LayoutError) -> EngineError {
 }
 
 impl PdfiumState {
+    /// 打印预览、条码检查看的那一页：界面上隐藏着的对象（`hidden`，别的页的、对不上的编号不算）当它们不在。这一页
+    /// 上没有隐藏的就用一直开着的那一份页面；有的话和分层渲染一样另开一份句柄（见 [`Self::render_tile`]），让它们
+    /// 不参与渲染，看完随句柄一起丢掉，一直开着的那一份和文档都没有变。
+    fn with_printed_page<T>(
+        &mut self,
+        doc_id: u32,
+        page_id: u32,
+        hidden: &[u64],
+        look: impl FnOnce(&Page<'_>) -> std::result::Result<T, EngineError>,
+    ) -> std::result::Result<T, EngineError> {
+        let (document, index) = self.page_of(doc_id, page_id)?;
+        let hidden: BTreeSet<ObjectId> = hidden.iter().copied().map(ObjectId).collect();
+        let skip = document.session.present_z_indices(index, &hidden);
+        if skip.is_empty() {
+            let page = document
+                .session
+                .page(index)
+                .map_err(|error| EngineError::Render(error.to_string()))?;
+            return look(&page);
+        }
+        let failed = |error: pdfium_sys::Error| EngineError::Render(error.to_string());
+        let page = document
+            .session
+            .document()
+            .load_page(index)
+            .map_err(failed)?;
+        let _hidden = HiddenObjects::apply(&page, LayerFilter::Without(&skip)).map_err(failed)?;
+        look(&page)
+    }
+
     /// 打印预览（《接口协议》12.3 `print.preview`）：这一页按打印设置排在白纸上，宽 `width` 像素（最多
     /// 2000）、高按纸张的比例；页面伸出纸张的部分不画，灰度、批注、标签模式的不平滑都和真正打印一样。
     /// 排版用 `magpdf-print` 里和任务进程同一个函数，所以这里看到的位置就是打出来的位置。
-    /// `clipped` 看渲染出来的像素：有内容落在可打印区域外面才算。不是修改，文档、撤销记录都不变。
+    /// `clipped` 看渲染出来的像素：有内容落在可打印区域外面才算。`params.hidden` 里的对象当它们不在。
+    /// 不是修改，文档、撤销记录都不变。
     fn print_preview(
         &mut self,
         params: &PrintLayoutPreviewParams,
@@ -2697,34 +2764,33 @@ impl PdfiumState {
         if params.paper.iter().any(|side| *side > MAX_PAPER_PT) {
             return Err(EngineError::InvalidArgument("纸张尺寸不合法"));
         }
-        let (document, index) = self.page_of(params.doc_id, params.page_id)?;
-        let page = document
-            .session
-            .page(index)
-            .map_err(|error| EngineError::Render(error.to_string()))?;
-        let placed: Layout = layout(&LayoutInput {
-            page: [page.width(), page.height()],
-            paper: params.paper,
-            printable: params.printable,
-            scale: params.scale,
-            offset_mm: params.offset_mm,
-        })
-        .map_err(layout_error)?;
         let style = RenderStyle::new(params.color, params.annotations, params.label);
         let render_error = |error: magpdf_print::PrintError| EngineError::Render(error.to_string());
-        let bitmap = render_preview(
-            &page,
-            &PreviewPlan {
-                paper_pt: params.paper,
-                layout: placed,
-                dpi: params.dpi,
-                style,
-                width: params.width,
-            },
-        )
-        .map_err(render_error)?;
-        let clipped = content_outside_printable(&page, &placed, params.printable, style)
-            .map_err(render_error)?;
+        let (placed, bitmap, clipped) =
+            self.with_printed_page(params.doc_id, params.page_id, &params.hidden, |page| {
+                let placed: Layout = layout(&LayoutInput {
+                    page: [page.width(), page.height()],
+                    paper: params.paper,
+                    printable: params.printable,
+                    scale: params.scale,
+                    offset_mm: params.offset_mm,
+                })
+                .map_err(layout_error)?;
+                let bitmap = render_preview(
+                    page,
+                    &PreviewPlan {
+                        paper_pt: params.paper,
+                        layout: placed,
+                        dpi: params.dpi,
+                        style,
+                        width: params.width,
+                    },
+                )
+                .map_err(render_error)?;
+                let clipped = content_outside_printable(page, &placed, params.printable, style)
+                    .map_err(render_error)?;
+                Ok((placed, bitmap, clipped))
+            })?;
         let png =
             encode_png(&bitmap).ok_or_else(|| EngineError::Render("预览图编码失败".to_owned()))?;
         Ok(PrintPreview {
@@ -2767,7 +2833,7 @@ impl PdfiumState {
     /// 模块宽度），按打印设置排在纸上之后有没有问题：读不出来（`unreadable`）、被可打印区域切掉（`cut`）、
     /// 模块太窄（`smallModule`）。`sheet` 是 `None` 时没有打印设置，纸张就是页面本身。
     /// 排版用 `magpdf-print` 里和预览、任务进程同一个函数，所以这里看到的位置就是打出来的位置。
-    /// 不是修改，文档、撤销记录都不变。
+    /// `params.hidden` 里的对象当它们不在：藏起来的条码不出现在结果里。不是修改，文档、撤销记录都不变。
     fn print_check(
         &mut self,
         params: &PrintLayoutCheckParams,
@@ -2784,27 +2850,26 @@ impl PdfiumState {
         {
             return Err(EngineError::InvalidArgument("纸张尺寸不合法"));
         }
-        let (document, index) = self.page_of(params.doc_id, params.page_id)?;
-        let page = document
-            .session
-            .page(index)
-            .map_err(|error| EngineError::Render(error.to_string()))?;
-        check_page(&page, params).map_err(|error| match error {
-            CheckError::Layout(error) => layout_error(error),
-            CheckError::Device => EngineError::InvalidArgument("纸张尺寸或打印机分辨率不合法"),
-            CheckError::Failed(message) => EngineError::Render(message),
+        self.with_printed_page(params.doc_id, params.page_id, &params.hidden, |page| {
+            check_page(page, params).map_err(|error| match error {
+                CheckError::Layout(error) => layout_error(error),
+                CheckError::Device => EngineError::InvalidArgument("纸张尺寸或打印机分辨率不合法"),
+                CheckError::Failed(message) => EngineError::Render(message),
+            })
         })
     }
 }
 
 impl PdfiumState {
-    /// 提取页面：存到别的文件，不能是正开着的文档（会把它的文件换掉，引擎这边却不知道）。
+    /// 提取页面：存到别的文件，不能是正开着的文档（会把它的文件换掉，引擎这边却不知道）。`hidden` 里的对象照样
+    /// 写进文件，只在结果里说它们在每一页里排第几（打印时跳过）。
     fn extract_pages(
         &mut self,
         doc_id: u32,
         page_ids: &[u32],
         path: &str,
-    ) -> std::result::Result<u64, EngineError> {
+        hidden: &[ObjectId],
+    ) -> std::result::Result<Extracted, EngineError> {
         let target = std::path::Path::new(path);
         if self
             .docs
@@ -2817,7 +2882,10 @@ impl PdfiumState {
         let pages = live_pages(&d.session, doc_id, page_ids)?;
         let bytes = d.session.extract_pages(&pages)?;
         write_replacing(target, &bytes).map_err(SaveError::Io)?;
-        Ok(bytes.len() as u64)
+        Ok(Extracted {
+            bytes: bytes.len() as u64,
+            hidden: hidden_per_page(&d.session, &pages, hidden),
+        })
     }
 }
 

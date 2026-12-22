@@ -92,12 +92,14 @@ const LayerRow = memo(function LayerRow({
   marker,
   actions,
 }: LayerRowProps) {
+  // 名字占满了整行，悬停看到的是它的提示：字段放不下、藏着的在这里写明
+  const notes = [problem, hidden ? t.layers.hidden : null].filter(Boolean).join('；');
   const name = (
     <>
       <Icon name={objectTypeIcons[type]} size={15} className="mg-layer-type" />
       <span
         className={`mg-layer-name${problem ? ' mg-bad' : ''}`}
-        title={problem ? `${label}（${problem}）` : label}
+        title={notes ? `${label}（${notes}）` : label}
       >
         {label}
       </span>

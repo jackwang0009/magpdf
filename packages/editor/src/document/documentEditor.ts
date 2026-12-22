@@ -128,8 +128,11 @@ export interface EditFeedback<R = void> {
 export interface DocumentEditor {
   /** 变换对象。几页上都有选中的对象时每页一条，各页的矩阵都是那一页的页面坐标里的。 */
   transformObjects(changes: readonly PageTransform[]): void;
-  /** 删除对象。`options.withSeamGroup` 见 {@link DeleteOptions}；不给就只删 `ids` 里的。 */
-  deleteObjects(ids: readonly string[], options?: DeleteOptions): void;
+  /**
+   * 删除对象。`options.withSeamGroup` 见 {@link DeleteOptions}；不给就只删 `ids` 里的。给了 `feedback` 时做成了、
+   * 做不成都告诉它（保存前删隐藏对象时，删掉了才接着保存）。
+   */
+  deleteObjects(ids: readonly string[], options?: DeleteOptions, feedback?: EditFeedback): void;
   /**
    * 置入组件，左上角放在 `at`（页面坐标，pt）。放好之后选中它。参数用默认值；`values` 里给了的项（文字工具新建
    * 文字时给内容、字号和不是默认值的样式）换掉默认值。给了 `feedback` 时引擎拒绝（比如选的字体不能用）由它说明。

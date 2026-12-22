@@ -44,4 +44,7 @@ pub use page::{DetachedObject, Page, RenderFlags, RenderOptions};
 pub use placed::DeviceContext;
 pub use placed::{Placement, Rotation, render_placed};
 pub use text::{CharInfo, TextPage};
-pub use tile::{LayerFilter, PageSurface, PixelRect, TILE_SIZE, render_rect, render_rect_filtered};
+pub use tile::{
+    HiddenObjects, LayerFilter, PageSurface, PixelRect, TILE_SIZE, render_rect,
+    render_rect_filtered,
+};

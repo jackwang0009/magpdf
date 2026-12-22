@@ -1822,6 +1822,11 @@ pub struct PageExtractParams {
     pub doc_id: u32,
     pub page_ids: Vec<u32>,
     pub path: String,
+    /// 界面上隐藏着的对象（会话内编号，哪一页的都可以给）。文件里照样有它们，只在返回值的 `hidden` 里说
+    /// 它们在写出来的每一页里排第几，给打印跳过它们用。对不上的编号（刚删掉、撤销掉）当没有。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<u64>>", optional)]
+    pub hidden: Vec<u64>,
 }
 
 /// `page.extract` 的返回值。
@@ -1835,6 +1840,11 @@ pub struct PageExtractResult {
     pub title: String,
     /// 写出的字节数。
     pub bytes: u64,
+    /// 和 `pageIds` 一一对应：写出来的这一页里要跳过的对象的页内序号（0 起，从小到大）。没有给 `hidden`、
+    /// 哪一页都没有时是空的。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<Vec<u32>>>", optional)]
+    pub hidden: Vec<Vec<u32>>,
 }
 
 /// `page.move` 的参数（《接口协议》6.2）。挪过去之后这几页按原来的先后挨着，第一页在第 `to` 页
@@ -2273,6 +2283,9 @@ pub enum JobSpec {
         source: String,
         settings: PrintSettings,
         output: Option<String>,
+        /// 每一页不打的对象（[`PageExtractResult::hidden`]）；空的就是都打。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        hidden: Vec<Vec<u32>>,
     },
 }
 
@@ -2505,6 +2518,10 @@ pub struct PrintPreviewParams {
     pub page_id: u32,
     pub settings: PrintSettings,
     pub width: u32,
+    /// 界面上隐藏着的对象（会话内编号，哪一页的都可以给）：预览、条码检查、打印都当它们不在。对不上的编号当没有。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<u64>>", optional)]
+    pub hidden: Vec<u64>,
 }
 
 /// 引擎方法 `print.preview` 的参数（只有主进程能调）：主进程已经向打印机问好了纸张和可打印区域。
@@ -2526,6 +2543,10 @@ pub struct PrintLayoutPreviewParams {
     pub offset_mm: [f32; 2],
     pub label: bool,
     pub width: u32,
+    /// 见 [`PrintPreviewParams::hidden`]。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<u64>>", optional)]
+    pub hidden: Vec<u64>,
 }
 
 /// `print_preview`（和 `print.preview`）的返回值。矩形都是左、上、右、下，纸张左上角为原点，y 向下。
@@ -2563,6 +2584,10 @@ pub struct PrintStartParams {
     pub doc_id: u32,
     pub page_ids: Vec<u32>,
     pub settings: PrintSettings,
+    /// 见 [`PrintPreviewParams::hidden`]。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<u64>>", optional)]
+    pub hidden: Vec<u64>,
 }
 
 // ---- 打印校准（方案 10.6，《交互设计》6.4）----
@@ -2682,6 +2707,10 @@ pub struct PrintCheckParams {
     pub doc_id: u32,
     pub page_id: u32,
     pub settings: Option<PrintSettings>,
+    /// 见 [`PrintPreviewParams::hidden`]。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<u64>>", optional)]
+    pub hidden: Vec<u64>,
 }
 
 /// 一页怎么排在纸上（[`PrintLayoutCheckParams::sheet`]）。
@@ -2711,6 +2740,10 @@ pub struct PrintLayoutCheckParams {
     pub annotations: PrintAnnotations,
     /// 标签模式：和打印一样不做边缘平滑。
     pub label: bool,
+    /// 见 [`PrintPreviewParams::hidden`]。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<u64>>", optional)]
+    pub hidden: Vec<u64>,
 }
 
 /// `print_check`（和 `print.check`）的返回值：这一页上的条码，从上到下、从左到右。
