@@ -588,8 +588,8 @@ fn exploding_the_same_form_again_says_it_is_gone() {
     });
 }
 
-/// 剪切路径：拆出来的对象带着剪切（Form 的 BBox 裁剪、Form 里的剪切）；之后移动它，剪切跟不跟着走，
-/// 和直接写在页面内容流里的带剪切的对象一样（`transform` 不动剪切路径）。
+/// 剪切路径：拆出来的对象带着剪切（Form 的 BBox 裁剪、Form 里的剪切）；之后移动它，剪切跟着走，和直接写在页面
+/// 内容流里的带剪切的对象一样。
 #[test]
 fn the_clip_of_an_exploded_object_behaves_like_the_clip_of_a_page_object() {
     let in_form = |bbox: &str, form: &str| {
@@ -625,8 +625,8 @@ fn the_clip_of_an_exploded_object_behaves_like_the_clip_of_a_page_object() {
                 .transform(&[first], Matrix::translation(0.0, 15.0))
                 .unwrap();
             let moved = render(session, 0);
-            // 红色出现在哪几行（2 倍分辨率，从上往下数）：剪切留在原处的话，红块往上挪了 15 之后只有原来剪切
-            // 范围 y 20–40 里的部分看得见（第 120–160 行）；剪切跟着走的话是 y 25–55（第 90–150 行）。
+            // 红色出现在哪几行（2 倍分辨率，从上往下数）：剪切跟着红块往上挪了 15，露出来的是 y 25–55（第 90–150
+            // 行）；剪切留在原处的话只看得见原来剪切范围里的 y 20–40（第 120–160 行）。
             let red_rows: Vec<u32> = (0..moved.height())
                 .filter(|&y| {
                     (0..moved.width()).any(|x| {
@@ -640,11 +640,10 @@ fn the_clip_of_an_exploded_object_behaves_like_the_clip_of_a_page_object() {
                 red_rows.first(),
                 red_rows.last()
             );
-            // 现在页面对象的行为（`transform` 不动剪切路径）：剪切留在原处。
             assert_eq!(
                 (red_rows.first(), red_rows.last()),
-                (Some(&120), Some(&159)),
-                "{label}：剪切留在原处"
+                (Some(&90), Some(&149)),
+                "{label}：剪切跟着走"
             );
             check_saved(lib, session, 0, &moved, label);
             pictures.push((label, before, moved));

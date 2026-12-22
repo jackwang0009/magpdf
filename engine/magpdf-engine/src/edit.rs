@@ -368,6 +368,8 @@ enum Atom {
         id: ObjectId,
         forward: Matrix,
         inverse: Matrix,
+        /// 剪切路径一起变换（见 [`Session::clip_stays`]）。
+        clip: bool,
     },
     /// 把文字对象的矩阵整个换掉（改字时平移后面没碰到的对象）。和 `Transform` 不同，撤销是写回原来的矩阵，
     /// 不是乘逆矩阵，浮点数逐位还原。
@@ -943,9 +945,10 @@ impl<'lib> Session<'lib> {
         std::mem::take(&mut self.new_verdicts)
     }
 
-    /// 把矩阵左乘到每个对象上。撤销时用逆矩阵再变一次。
+    /// 把矩阵左乘到每个对象上，剪切路径跟着走（方案 4.1）：露出来的还是原来那一块。撤销时用逆矩阵再变一次。
     pub fn transform(&mut self, ids: &[ObjectId], matrix: Matrix) -> Result<Change> {
         let inverse = matrix.inverse().ok_or(EditError::SingularMatrix)?;
+        let stays = self.clip_stays(ids)?;
         let moved_only = (matrix.a, matrix.b, matrix.c, matrix.d) == (1.0, 0.0, 0.0, 1.0);
         let label = if moved_only {
             "移动 {n} 个对象"
@@ -956,7 +959,36 @@ impl<'lib> Session<'lib> {
             id,
             forward: matrix,
             inverse,
+            clip: !stays.contains(&id),
         })
+    }
+
+    /// `ids` 里剪切路径不能跟着变换的那些：下面有当剪切用的文字（`Tr` 4–7），而且那行文字没有一起变换。它们的剪切里
+    /// 可能有这行文字，PDFium 写内容流时要拿剪切里的文字去和页面上的对，只挪一边就对不上，整个剪切会丢掉；这时
+    /// 剪切留在原地，对象在里面挪。公开接口读不出剪切里有没有文字，所以只看下面有没有这样的文字对象。
+    fn clip_stays(&mut self, ids: &[ObjectId]) -> Result<BTreeSet<ObjectId>> {
+        self.doc.release_pages(KEPT_PAGES);
+        let moving: BTreeSet<ObjectId> = ids.iter().copied().collect();
+        let mut pages = BTreeSet::new();
+        for &id in &moving {
+            pages.insert(self.locate(id)?.0);
+        }
+        let mut stays = BTreeSet::new();
+        for page in pages {
+            let page_obj = self.doc.keep_page(page)?;
+            let count = page_obj.object_count();
+            let ids = page_ids(&mut self.ids, &mut self.next_id, page, count);
+            let lowest = page_obj.objects().zip(ids).position(|(object, id)| {
+                object
+                    .text_render_mode()
+                    .is_some_and(pdfium_sys::TextRenderMode::is_clip)
+                    && !moving.contains(id)
+            });
+            if let Some(lowest) = lowest {
+                stays.extend(ids[lowest..].iter().filter(|id| moving.contains(id)));
+            }
+        }
+        Ok(stays)
     }
 
     /// 改填充色，颜色和不透明度都按 `color` 设。撤销恢复改之前的颜色。
@@ -2331,12 +2363,17 @@ impl<'lib> Session<'lib> {
                 id,
                 forward: matrix,
                 inverse,
+                clip,
             } => {
                 let (page, z) = self.locate(*id)?;
+                let clip = *clip;
                 let matrix = if forward { *matrix } else { *inverse };
                 let (was, now) = self.with_object(page, z, *id, |object| {
                     let was = object.bounds();
                     object.transform(matrix)?;
+                    if clip {
+                        object.transform_clip_path(matrix);
+                    }
                     Ok((was, object.bounds()))
                 })?;
                 log.page(page).modified.push(*id);
@@ -3184,6 +3221,9 @@ fn skipped_when_picking(
 }
 
 #[cfg(test)]
+mod clip_tests;
+
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
@@ -3338,6 +3378,7 @@ mod tests {
                 id,
                 forward: shift(30.0),
                 inverse: shift(-30.0),
+                clip: true,
             }];
             atoms.extend((1..=pages).map(|page| super::Atom::Rotate {
                 page,
