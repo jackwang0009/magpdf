@@ -43,6 +43,7 @@
     "allow-stamp-library-list",
     "allow-stamp-library-import",
     "allow-stamp-library-read",
+    "allow-stamp-library-set-password",
     "allow-stamp-library-remove",
     "allow-tile-transport",
     "allow-attach-tile-buffers",

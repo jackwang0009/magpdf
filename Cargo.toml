@@ -55,6 +55,12 @@ flate2 = "1"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "tracing", "api-31"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 sha2 = "0.10"
+# 印章库密码（《文件私有数据格式规范》9.3）：Argon2id 派生密钥、AES-256-GCM 加密，随机数问系统要，密码和明文用完清零。
+# 都不开默认特性里用不着的部分（密码哈希字符串、aes-gcm 自带的随机数）
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }
+getrandom = "0.4"
+zeroize = "1"
 # 编译 Zint 条码库（third_party/zint，C 代码）和 ZXing-C++（third_party/zxing-cpp，C++ 代码）
 cc = "1"
 # 桌面原型的组件：QR 码编码（含 UTF-8 ECI）

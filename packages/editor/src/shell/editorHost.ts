@@ -426,8 +426,10 @@ export interface StampEntry {
   readonly id: string;
   readonly name: string;
   readonly kind: StampKind;
-  /** Base64 编码的 PNG 缩略图。 */
+  /** Base64 编码的 PNG 缩略图。设了密码的只有长边 16 像素的小图，只看得出颜色和大概的形状。 */
   readonly thumbnail: string;
+  /** 设了密码：每次置入、当骑缝章用都要先输密码（《交互设计》4.2）。 */
+  readonly protected: boolean;
 }
 
 export interface StampSource {
@@ -436,10 +438,27 @@ export interface StampSource {
   readonly data: string;
 }
 
+/** 设置、更改、去掉密码时给的东西（{@link StampLibrary.setPassword}）。 */
+export interface StampPasswordChange {
+  /** 现在的密码：已经设了密码的要给对，没设的不看 */
+  readonly current?: string;
+  /** 新密码；不给就是去掉密码 */
+  readonly next?: string;
+}
+
+/** 印章库。失败时以协议的错误对象拒绝，用 `describeError` 取给用户看的话。 */
 export interface StampLibrary {
   list(): Promise<readonly StampEntry[]>;
+  /** 库里已经有这张图时返回原来那条，设了密码的照样是设了密码的。 */
   import(kind: StampKind, name: string, data: string): Promise<StampEntry>;
-  read(kind: StampKind, id: string): Promise<StampSource>;
+  /**
+   * 读出原图。设了密码的要给 `password`，没给、给错了以 `E_SEAL_PASSWORD` 拒绝；没设密码的不看它。
+   */
+  read(kind: StampKind, id: string, password?: string): Promise<StampSource>;
+  /**
+   * 设置、更改、去掉这一枚的密码，返回改好的那一条（缩略图跟着变）。现在的密码不对以 `E_SEAL_PASSWORD` 拒绝。
+   */
+  setPassword(kind: StampKind, id: string, change: StampPasswordChange): Promise<StampEntry>;
   remove(kind: StampKind, id: string): Promise<void>;
 }
 

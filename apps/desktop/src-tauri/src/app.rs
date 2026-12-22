@@ -1430,6 +1430,7 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
             stamp_library::stamp_library_list,
             stamp_library::stamp_library_import,
             stamp_library::stamp_library_read,
+            stamp_library::stamp_library_set_password,
             stamp_library::stamp_library_remove,
             tile_transport,
             attach_tile_buffers,

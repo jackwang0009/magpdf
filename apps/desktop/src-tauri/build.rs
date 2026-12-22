@@ -45,6 +45,7 @@ fn main() {
             "stamp_library_list",
             "stamp_library_import",
             "stamp_library_read",
+            "stamp_library_set_password",
             "stamp_library_remove",
             "tile_transport",
             "attach_tile_buffers",

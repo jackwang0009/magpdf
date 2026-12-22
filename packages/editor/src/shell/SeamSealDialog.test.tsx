@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
-import { MAX_IMAGE_FILE_BYTES } from '@magpdf/protocol';
+import { ERROR_CODE, MAX_IMAGE_FILE_BYTES } from '@magpdf/protocol';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { canvasRegistry } from '../canvas/canvasController';
 import type { CanvasController } from '../canvas/canvasController';
@@ -63,7 +63,12 @@ function pngBase64(width: number, height: number): string {
 const SEAL_200_100 = pngBase64(200, 100);
 
 function entry(id: string, name: string, kind: StampEntry['kind'] = 'seal'): StampEntry {
-  return { id, name, kind, thumbnail: 'AAAA' };
+  return { id, name, kind, thumbnail: 'AAAA', protected: false };
+}
+
+/** 设了密码的一枚。 */
+function lockedEntry(id: string, name: string): StampEntry {
+  return { ...entry(id, name), protected: true };
 }
 
 function source(name: string, data: string): StampSource {
@@ -127,6 +132,7 @@ function setup(options: SetupOptions = {}) {
         const found = options.sources?.[id];
         return found ? Promise.resolve(found) : Promise.reject(new Error('文件不见了'));
       }),
+    setPassword: () => Promise.reject(new Error('不该设密码')),
     remove: () => Promise.reject(new Error('不该删')),
   };
   const host: EditorHost = {
@@ -419,6 +425,159 @@ describe('骑缝章对话框：选印章', () => {
     );
     expect(view.querySelector('.mg-seam-file-name')).toBeNull();
     expect(confirm().disabled).toBe(true);
+  });
+});
+
+describe('骑缝章对话框：设了密码的印章', () => {
+  const SECRET = 'seam-secret';
+  const WRONG = { code: ERROR_CODE.E_SEAL_PASSWORD, message: '密码不对' };
+  const LOCKED_DATA = pngBase64(100, 100);
+
+  /** 一枚没设密码的“公章”、一枚设了密码的“合同章”；`slow` 让公章读得慢，手动给结果。 */
+  function withLocked(options: { readonly slow?: Promise<StampSource> } = {}) {
+    const calls: (string | undefined)[][] = [];
+    const found = setup({
+      entries: [entry('s1', '公章'), lockedEntry('s2', '合同章')],
+      read: (kind, id, password) => {
+        calls.push(password === undefined ? [kind, id] : [kind, id, password]);
+        if (id === 's1') {
+          return options.slow ?? Promise.resolve(source('公章.png', SEAL_200_100));
+        }
+        return password === SECRET
+          ? Promise.resolve(source('合同章.png', LOCKED_DATA))
+          : Promise.reject(WRONG);
+      },
+    });
+    const password = () => found.view.querySelector<HTMLDialogElement>('.mg-stamp-password');
+    const enter = async (value: string) => {
+      type(password()!.querySelector('input')!, value);
+      await act(async () => {
+        password()!.querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    };
+    const pressed = () => found.stamps().map((b) => b.getAttribute('aria-pressed'));
+    const preview = () => found.view.querySelector('.mg-seam-strip img')?.getAttribute('src');
+    return { ...found, calls, password, enter, pressed, preview };
+  }
+
+  it('缩略图带锁、放大铺满，悬停和读屏说“设了密码”；没设的和以前一样', async () => {
+    const { stamps } = withLocked();
+    await settle();
+    const [plain, locked] = stamps();
+    expect(plain!.title).toBe('公章');
+    expect(plain!.hasAttribute('aria-label')).toBe(false);
+    expect(plain!.querySelector('.mg-stamp-lock')).toBeNull();
+    expect(plain!.querySelector<HTMLElement>('.mg-seam-stamp-thumb')!.dataset.protected).toBe(
+      undefined,
+    );
+    expect(locked!.title).toBe('合同章（设了密码）');
+    expect(locked!.getAttribute('aria-label')).toBe('合同章（设了密码）');
+    expect(locked!.querySelector<HTMLElement>('.mg-seam-stamp-thumb')!.dataset.protected).toBe(
+      'true',
+    );
+    expect(locked!.querySelector('.mg-stamp-lock')).not.toBeNull();
+    expect(locked!.querySelector('.mg-seam-stamp-name')?.textContent).toBe('合同章');
+  });
+
+  it('点它先弹密码框，还不算选中；输对了才选上，焦点回到那一枚', async () => {
+    const { stamps, password, enter, pressed, preview, confirm, calls } = withLocked();
+    await settle();
+    const locked = stamps()[1]!;
+    locked.focus();
+    await pickStamp(stamps, 1);
+    expect(password()?.getAttribute('aria-label')).toBe('输入「合同章」的密码');
+    expect(calls).toEqual([]);
+    expect(pressed()).toEqual(['false', 'false']);
+    expect(confirm().disabled).toBe(true);
+
+    await enter(SECRET);
+    expect(calls).toEqual([['seal', 's2', SECRET]]);
+    expect(password()).toBeNull();
+    expect(pressed()).toEqual(['false', 'true']);
+    expect(preview()).toBe(`data:image/png;base64,${LOCKED_DATA}`);
+    expect(confirm().disabled).toBe(false);
+    expect(document.activeElement).toBe(locked);
+  });
+
+  it('密码不对框留着；取消的话原来选的不变', async () => {
+    const { view, stamps, password, enter, pressed, preview, calls, closed } = withLocked();
+    await settle();
+    await pickStamp(stamps, 0);
+    await pickStamp(stamps, 1);
+    await enter('wrong-pass');
+    expect(password()?.querySelector('[role="alert"]')?.textContent).toBe('密码不对');
+    expect(pressed()).toEqual(['true', 'false']);
+    await act(async () => {
+      [...password()!.querySelectorAll('button')]
+        .find((b) => b.textContent === t.stampPassword.cancel)!
+        .click();
+    });
+    expect(password()).toBeNull();
+    expect(pressed()).toEqual(['true', 'false']);
+    expect(preview()).toBe(`data:image/png;base64,${SEAL_200_100}`);
+    expect(view.querySelector('.mg-template-error')).toBeNull();
+    expect(calls).toEqual([
+      ['seal', 's1'],
+      ['seal', 's2', 'wrong-pass'],
+    ]);
+    expect(closed()).toBe(0);
+  });
+
+  it('密码框里按 Esc 只关它，骑缝章对话框留着', async () => {
+    const { stamps, password, closed } = withLocked();
+    await settle();
+    await pickStamp(stamps, 1);
+    act(() => {
+      password()!.dispatchEvent(new Event('cancel', { cancelable: true }));
+    });
+    expect(password()).toBeNull();
+    expect(closed()).toBe(0);
+  });
+
+  it('解开过、还选着的这一枚再点一次不用再输', async () => {
+    const { stamps, password, enter, pressed, calls } = withLocked();
+    await settle();
+    await pickStamp(stamps, 1);
+    await enter(SECRET);
+    await pickStamp(stamps, 1);
+    expect(password()).toBeNull();
+    expect(pressed()).toEqual(['false', 'true']);
+    expect(calls).toEqual([['seal', 's2', SECRET]]);
+    // 换过别的再点回来，要重新输
+    await pickStamp(stamps, 0);
+    await pickStamp(stamps, 1);
+    expect(password()).not.toBeNull();
+  });
+
+  it('只认最后选的：先点的那枚读得慢，解开设了密码的之后它才读回来，不改选择', async () => {
+    let finishFirst: (value: StampSource) => void = () => undefined;
+    const slow = new Promise<StampSource>((resolve) => {
+      finishFirst = resolve;
+    });
+    const { stamps, enter, pressed, preview, confirm } = withLocked({ slow });
+    await settle();
+    await pickStamp(stamps, 0);
+    await pickStamp(stamps, 1);
+    await enter(SECRET);
+    await act(async () => {
+      finishFirst(source('公章.png', SEAL_200_100));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(pressed()).toEqual(['false', 'true']);
+    expect(preview()).toBe(`data:image/png;base64,${LOCKED_DATA}`);
+    expect(confirm().disabled).toBe(false);
+  });
+
+  it('盖的是解开读出来的那一枚', async () => {
+    const { stamps, enter, confirm, requests } = withLocked();
+    await settle();
+    await pickStamp(stamps, 1);
+    await enter(SECRET);
+    act(() => confirm().click());
+    expect(requests.map((r) => [r.request.name, r.request.data])).toEqual([
+      ['合同章.png', LOCKED_DATA],
+    ]);
   });
 });
 

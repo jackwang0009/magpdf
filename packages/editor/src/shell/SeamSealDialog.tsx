@@ -10,7 +10,9 @@ import { mmToPt } from '../geometry';
 import { format, t } from '../i18n';
 import { editorStore, useEditorStore } from '../store/editorStore';
 import { useEditorHost } from './editorHost';
-import type { StampEntry } from './editorHost';
+import type { StampEntry, StampSource } from './editorHost';
+import { StampPasswordDialog } from './panels/StampPasswordDialog';
+import { StampThumbnail, stampLabel } from './panels/StampThumbnail';
 import { buildSeamRequest, defaultSeamFields, evaluateSeamForm, mmText } from './seamSeal';
 import type { SeamFormFields, SeamPlan } from './seamSeal';
 import { useModalDialog } from './useModalDialog';
@@ -85,9 +87,19 @@ export function SeamSealDialog({
   const [problem, setProblem] = useState<string | null>(null);
   /** 选印章是异步的（读文件、读印章库）：只认最后选的那一次 */
   const pickTurn = useRef(0);
+  /** 点了设了密码的一枚，密码框开着：输对了才算选中 */
+  const [unlocking, setUnlocking] = useState<StampEntry | null>(null);
+  /** 打开密码框的那一枚：密码框关了之后焦点回到它 */
+  const unlockOpener = useRef<HTMLElement | null>(null);
 
   // 正在盖的时候对话框不能关
   useModalDialog(dialog, busy);
+
+  useEffect(() => {
+    if (unlocking) return;
+    unlockOpener.current?.focus();
+    unlockOpener.current = null;
+  }, [unlocking]);
 
   // 文档关了（引擎重启之后没能重新载入），没什么可盖的了
   const gone = doc === undefined;
@@ -132,16 +144,29 @@ export function SeamSealDialog({
     setProblem(null);
   };
 
-  async function pickFromLibrary(entry: StampEntry) {
+  function selectLibraryStamp(entry: StampEntry, source: StampSource) {
+    setStamp(makeStamp('library', source.name, source.mime, source.data, entry.id));
+  }
+
+  async function pickFromLibrary(entry: StampEntry, opener: HTMLElement) {
     if (!library || busy) return;
+    if (entry.protected) {
+      // 已经选着的这一枚（输过密码，图还在手上）不用再问，只是别的在途读取作废
+      if (stamp?.source === 'library' && stamp.id === entry.id) {
+        pickTurn.current++;
+        setReading(null);
+      } else {
+        unlockOpener.current = opener;
+        setUnlocking(entry);
+      }
+      return;
+    }
     const turn = ++pickTurn.current;
     setProblem(null);
     setReading(entry.id);
     try {
       const source = await library.read(entry.kind, entry.id);
-      if (turn === pickTurn.current) {
-        setStamp(makeStamp('library', source.name, source.mime, source.data, entry.id));
-      }
+      if (turn === pickTurn.current) selectLibraryStamp(entry, source);
     } catch (error) {
       if (turn === pickTurn.current) {
         setProblem(format(t.seam.readFailed, { reason: describeError(error) }));
@@ -149,6 +174,16 @@ export function SeamSealDialog({
     } finally {
       if (turn === pickTurn.current) setReading(null);
     }
+  }
+
+  /** 密码框点了确定：输对了这一枚才算选中，在途的别的读取作废。密码不对等抛给密码框自己写。 */
+  async function unlock(entry: StampEntry, password: string | undefined) {
+    if (!library) return;
+    const source = await library.read(entry.kind, entry.id, password);
+    pickTurn.current++;
+    setReading(null);
+    setProblem(null);
+    selectLibraryStamp(entry, source);
   }
 
   async function pickFromFile(file: File) {
@@ -236,17 +271,12 @@ export function SeamSealDialog({
                                 ? reading === entry.id
                                 : stamp?.source === 'library' && stamp.id === entry.id
                             }
-                            title={entry.name}
+                            title={stampLabel(entry)}
+                            aria-label={entry.protected ? stampLabel(entry) : undefined}
                             disabled={busy}
-                            onClick={() => void pickFromLibrary(entry)}
+                            onClick={(event) => void pickFromLibrary(entry, event.currentTarget)}
                           >
-                            <span className="mg-seam-stamp-thumb">
-                              <img
-                                src={`data:image/png;base64,${entry.thumbnail}`}
-                                alt=""
-                                draggable={false}
-                              />
-                            </span>
+                            <StampThumbnail entry={entry} className="mg-seam-stamp-thumb" />
                             <span className="mg-seam-stamp-name">{entry.name}</span>
                           </button>
                         </li>
@@ -463,6 +493,15 @@ export function SeamSealDialog({
           </button>
         </footer>
       </form>
+      {/* 放在表单外面：密码框自己也是一张表单 */}
+      {unlocking ? (
+        <StampPasswordDialog
+          mode="unlock"
+          name={unlocking.name}
+          onSubmit={(change) => unlock(unlocking, change.current)}
+          onClose={() => setUnlocking(null)}
+        />
+      ) : null}
     </dialog>
   );
 }

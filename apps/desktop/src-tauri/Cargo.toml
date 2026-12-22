@@ -25,6 +25,11 @@ anyhow.workspace = true
 base64 = "0.21"
 image.workspace = true
 sha2.workspace = true
+# 印章库密码（[`crate::stamp_library`]）
+argon2.workspace = true
+aes-gcm.workspace = true
+getrandom.workspace = true
+zeroize.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

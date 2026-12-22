@@ -64,7 +64,11 @@ export function createEngineHost(): EngineSession | null {
     stampLibrary: {
       list: () => invoke('stamp_library_list'),
       import: (kind, name, data) => invoke('stamp_library_import', { kind, name, data }),
-      read: (kind, id) => invoke('stamp_library_read', { kind, id }),
+      // 设了密码的要带上密码；没给的话这一项不会发出去
+      read: (kind, id, password) => invoke('stamp_library_read', { kind, id, password }),
+      // next 不给就是去掉密码
+      setPassword: (kind, id, change) =>
+        invoke('stamp_library_set_password', { kind, id, ...change }),
       remove: (kind, id) => invoke('stamp_library_remove', { kind, id }),
     },
     // 路径由主进程经手：对话框是它弹的，文件是它交给引擎打开的

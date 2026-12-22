@@ -185,6 +185,8 @@ error_codes! {
     /// 《接口协议》第 8 节里还没有这个码：内容组（Form XObject）不能拆开，`message` 是给用户看的原因。
     FormNotExplodable = 4004, "E_FORM_NOT_EXPLODABLE", "内容组不能拆开";
     CompInvalid = 5001, "E_COMP_INVALID", "组件参数不合法";
+    /// 主进程的印章库命令用：设了密码的印章没给密码，或者密码不对。
+    SealPassword = 5003, "E_SEAL_PASSWORD", "印章密码错误";
     // 6xxx 是打印（《接口协议》第 8 节）：主进程的打印命令用，任务进程里的失败走 `job.failed`
     PrinterNotFound = 6001, "E_PRINTER_NOT_FOUND", "打印机不存在或离线";
     PrintFailed = 6002, "E_PRINT_FAILED", "打印失败";

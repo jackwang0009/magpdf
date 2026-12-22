@@ -2564,8 +2564,8 @@ async function sessionA() {
       expectThat(
         'A1',
         JSON.stringify(buttons.map((b) => b.text)) ===
-          JSON.stringify(['导入图片…', '提取印章…', '移除…', '置入']),
-        '底部按钮依次是“导入图片…”“提取印章…”“移除…”“置入”',
+          JSON.stringify(['导入图片…', '提取印章…', '密码…', '移除…', '置入']),
+        '底部按钮依次是“导入图片…”“提取印章…”“密码…”“移除…”“置入”',
         buttons.map((b) => b.text),
       );
       expectThat(

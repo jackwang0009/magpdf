@@ -1987,11 +1987,115 @@ button.mg-history-step:not(:disabled):hover {
   margin: 6px 10px;
   color: var(--mg-danger);
 }
-/* 「导入图片…」「提取印章…」靠左，「移除…」「置入」靠右 */
-.mg-stamp-library-actions .mg-stamp-library-extract {
-  margin-right: auto;
+/* 「导入图片…」「提取印章…」一组靠左，「密码…」「移除…」「置入」一组靠右；窄得放不下时右边一组整个换到下一行 */
+.mg-stamp-library-actions {
+  flex-wrap: wrap;
+}
+.mg-stamp-library-group {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.mg-stamp-library-group:last-child {
+  margin-left: auto;
+}
+.mg-stamp-library-actions button {
+  white-space: nowrap;
 }
 .mg-stamp-library-actions .mg-stamp-library-place:not(:disabled) {
+  background: var(--mg-accent);
+  color: #fff;
+}
+/* 设了密码的一枚（印章库、骑缝章对话框）：库里只给长边 16 像素的小图，放大铺满预览格（模糊是故意的），角上一把锁 */
+.mg-stamp-library-preview,
+.mg-seam-stamp-thumb {
+  position: relative;
+}
+.mg-stamp-library-preview[data-protected] > img {
+  width: 100%;
+  height: 70px;
+}
+.mg-seam-stamp-thumb[data-protected] > img {
+  width: 100%;
+  height: 46px;
+}
+.mg-stamp-lock {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  display: grid;
+  place-items: center;
+  width: 17px;
+  height: 17px;
+  border: 1px solid var(--mg-line);
+  border-radius: 50%;
+  background: var(--mg-panel);
+  color: var(--mg-text);
+}
+/* 印章库密码框：盖在印章库、骑缝章对话框上面 */
+.mg-stamp-password {
+  box-sizing: border-box;
+  width: 360px;
+  padding: 0;
+  color: var(--mg-text);
+  font: inherit;
+}
+.mg-stamp-password::backdrop {
+  background: var(--mg-page-outline);
+}
+.mg-stamp-password-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mg-stamp-password-body {
+  display: grid;
+  gap: 8px;
+  padding: 10px 10px 0;
+}
+.mg-stamp-password-field {
+  display: grid;
+  grid-template-columns: 80px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+.mg-stamp-password input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: var(--mg-row-height);
+  padding: 0 6px;
+  border: 1px solid var(--mg-line);
+  border-radius: 3px;
+  background: var(--mg-cell-background);
+  color: var(--mg-text);
+  font: inherit;
+}
+.mg-stamp-password input[aria-invalid='true'] {
+  border-color: var(--mg-danger);
+}
+.mg-stamp-password input:read-only {
+  color: var(--mg-text-muted);
+}
+.mg-stamp-password-problem,
+.mg-stamp-password-note {
+  margin: 0;
+  font-size: var(--mg-font-size-small);
+}
+.mg-stamp-password-problem {
+  color: var(--mg-danger);
+}
+.mg-stamp-password-note {
+  color: var(--mg-text-muted);
+  line-height: 1.5;
+}
+/* “去掉密码”靠左，“取消”“确定”靠右 */
+.mg-stamp-password-actions .mg-stamp-password-remove {
+  margin-right: auto;
+}
+.mg-stamp-password-actions button[type='submit']:not(:disabled) {
   background: var(--mg-accent);
   color: #fff;
 }

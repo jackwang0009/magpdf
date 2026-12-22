@@ -108,7 +108,7 @@ const BLUE_SEAL = photoOf({ ink: 'blue', paper: 'white' });
 const SIGNATURE = photoOf({ ink: 'black', paper: 'white', shape: 'signature' });
 
 function entry(id: string, name: string, kind: StampKind = 'seal'): StampEntry {
-  return { id, name, kind, thumbnail: 'AAAA' };
+  return { id, name, kind, thumbnail: 'AAAA', protected: false };
 }
 
 const DATA_URL = 'data:image/png;base64,AAAA';
@@ -161,6 +161,7 @@ function setup(options: SetupOptions = {}) {
         : Promise.resolve(entry('new-1', name.replace(/\.png$/, ''), importKind));
     }),
     read: () => Promise.reject(new Error('不该读')),
+    setPassword: () => Promise.reject(new Error('不该设密码')),
     remove: () => Promise.reject(new Error('不该删')),
   };
   const withPages = options.pages !== undefined;
@@ -1127,6 +1128,7 @@ describe('印章库对话框里的“提取印章…”', () => {
         return Promise.resolve(added);
       }),
       read: () => Promise.reject(new Error('不该读')),
+      setPassword: () => Promise.reject(new Error('不该设密码')),
       remove: () => Promise.reject(new Error('不该删')),
     };
     const host: EditorHost = {
@@ -1152,12 +1154,13 @@ describe('印章库对话框里的“提取印章…”', () => {
 
   it('在“导入图片…”后面；点开叠一层对话框，印章库留在下面', async () => {
     const { view, button } = await openLibrary();
-    const labels = [...view.querySelectorAll('.mg-stamp-library-actions > button')].map(
+    const labels = [...view.querySelectorAll('.mg-stamp-library-actions button')].map(
       (b) => b.textContent,
     );
     expect(labels).toEqual([
       t.stampLibrary.import,
       t.stampLibrary.extract,
+      t.stampLibrary.password,
       t.stampLibrary.remove,
       t.stampLibrary.place,
     ]);

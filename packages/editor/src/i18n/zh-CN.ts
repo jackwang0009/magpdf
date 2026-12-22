@@ -721,6 +721,35 @@ export const zhCN = {
     loading: '正在读取印章库…',
     empty: '这里还没有{kind}，可以导入 PNG 或 JPEG。',
     selectPdf: '打开 PDF 后可从库中置入。',
+    password: '密码…',
+    /** 设了密码的一枚：悬停、读屏说的话 */
+    protectedName: '{name}（设了密码）',
+  },
+  /** 印章库密码（《交互设计》4.2、《用户手册》9.3）：解锁、设置、更改三种密码框 */
+  stampPassword: {
+    unlockTitle: '输入「{name}」的密码',
+    setTitle: '给「{name}」设置密码',
+    changeTitle: '更改「{name}」的密码',
+    password: '密码',
+    current: '现在的密码',
+    next: '新密码',
+    repeat: '再输一次',
+    remove: '去掉密码',
+    cancel: '取消',
+    confirm: '确定',
+    working: '正在处理…',
+    note: '密码只保护印章库里的这一枚，盖进文档以后就是普通图片；忘了密码找不回来，只能移除后重新导入；导入用的原图还在电脑上，自己收好。',
+    /** 现在的密码输错了：顺便说忘了怎么办 */
+    forgotten: '忘了密码找不回来，只能移除这一枚后重新导入。',
+    wrong: '密码不对',
+    needPassword: '请输入密码',
+    needCurrent: '请输入现在的密码',
+    length: '密码要 {min} 到 {max} 个字符',
+    control: '密码里不能有制表符之类看不见的控制字符',
+    mismatch: '两次输入的密码不一样',
+    setDone: '已给「{name}」设置密码',
+    changeDone: '已更改「{name}」的密码',
+    removeDone: '已去掉「{name}」的密码',
   },
   /** 提取印章（方案 11.6、《用户手册》9.3）：从照片、扫描图或当前页面里把印迹分出来，存进印章库 */
   stampExtract: {
