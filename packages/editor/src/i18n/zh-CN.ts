@@ -754,6 +754,17 @@ export const zhCN = {
     changeDone: '已更改「{name}」的密码',
     removeDone: '已去掉「{name}」的密码',
   },
+  /** 打开有密码的文档时的框（《交互设计》6.9“密码”） */
+  documentPassword: {
+    title: '输入密码',
+    message: '“{name}”设了打开密码。',
+    password: '密码',
+    open: '打开',
+    opening: '正在打开…',
+    cancel: '取消',
+    needPassword: '请输入密码',
+    wrong: '密码不对，请重新输入',
+  },
   /** 提取印章（方案 11.6、《用户手册》9.3）：从照片、扫描图或当前页面里把印迹分出来，存进印章库 */
   stampExtract: {
     title: '提取印章',

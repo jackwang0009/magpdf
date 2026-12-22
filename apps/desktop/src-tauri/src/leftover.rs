@@ -8,12 +8,18 @@
 //! 有备份的从备份重新打开（没保存的修改最多丢最近一个间隔的），没有的重新打开磁盘上的文件。
 //! 重新打开了的那几份备份不删：它们记进了这一次运行的恢复文件，这次的备份写出来、存好或者关掉时才删；
 //! 别的备份（没选的、恢复文件里没记上的）答复之后就删。
+//!
+//! 有打开密码的（[`crate::password`]）要用户输了密码才打得开，引擎的恢复文件里还没有它。这种文档有备份的（或者
+//! 是草稿的），主进程另记进自己的恢复清单 `held-<PID>-<时刻>.json`（[`HeldList`]），取消密码、关掉程序都不删备份，
+//! 下次启动照样列出来；打开成了才从清单里去掉。
 
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
 
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// 一份可以恢复的文档。`id` 只在这一次运行里有效。
 #[derive(Debug, Clone, Serialize)]
@@ -54,10 +60,11 @@ pub fn scan(dir: &Path, current: &Path, alive: impl Fn(u32) -> bool) -> Leftover
         if path == current {
             continue;
         }
-        let Some(pid) = session_pid(&path) else {
+        let Some((pid, held)) = owner(&path) else {
             continue;
         };
-        if alive(pid) {
+        // 这时自己还没写过恢复清单：PID 和自己一样的清单是以前的进程留下的
+        if alive(pid) && !(held && pid == std::process::id()) {
             continue;
         }
         let modified = entry
@@ -69,10 +76,12 @@ pub fn scan(dir: &Path, current: &Path, alive: impl Fn(u32) -> bool) -> Leftover
         found.push((path, modified));
     }
     found.sort_by_key(|(_, modified)| std::cmp::Reverse(*modified));
-    for (file, modified) in found {
+    for (file, written) in found {
         leftover.snapshots.extend(stray_snapshots(&file));
-        for (doc, snapshot) in documents_in(&file) {
-            let snapshot = snapshot.filter(|s| s.is_file());
+        for entry in entries_in(&file) {
+            let doc = entry.path;
+            let snapshot = entry.snapshot.filter(|s| s.is_file());
+            let modified = entry.modified_ms.unwrap_or(written);
             if let Some(snapshot) = &snapshot
                 && !leftover.snapshots.contains(snapshot)
             {
@@ -80,9 +89,19 @@ pub fn scan(dir: &Path, current: &Path, alive: impl Fn(u32) -> bool) -> Leftover
             }
             let known = leftover
                 .documents
-                .iter()
-                .any(|d| d.path.as_os_str().eq_ignore_ascii_case(doc.as_os_str()));
-            if known || !doc.is_file() {
+                .iter_mut()
+                .find(|d| d.path.as_os_str().eq_ignore_ascii_case(doc.as_os_str()));
+            if let Some(known) = known {
+                // 新的那一份没有备份、旧的有（比如密码框点了取消，之后又直接打开过）：按有备份的列，不然答复
+                // 之后那份备份就被删了
+                if known.snapshot.is_none() && snapshot.is_some() {
+                    known.unsaved = true;
+                    known.modified_ms = modified;
+                    known.snapshot = snapshot;
+                }
+                continue;
+            }
+            if !doc.is_file() {
                 continue;
             }
             let name = doc
@@ -123,17 +142,28 @@ pub fn stray_snapshots(file: &Path) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// `session-<PID>.json` 里的 PID。
-fn session_pid(path: &Path) -> Option<u32> {
-    let name = path.file_name()?.to_str()?;
-    name.strip_prefix("session-")?
-        .strip_suffix(".json")?
-        .parse()
-        .ok()
+/// 恢复文件是谁写的：`session-<PID>.json`（引擎写的）或者 `held-<PID>-<时刻>.json`（主进程的恢复清单，
+/// 第二项为真）。
+fn owner(path: &Path) -> Option<(u32, bool)> {
+    let name = path.file_name()?.to_str()?.strip_suffix(".json")?;
+    if let Some(pid) = name.strip_prefix("session-") {
+        return Some((pid.parse().ok()?, false));
+    }
+    let (pid, stamp) = name.strip_prefix("held-")?.split_once('-')?;
+    stamp.parse::<u128>().ok()?;
+    Some((pid.parse().ok()?, true))
 }
 
-/// 恢复文件里记的文档路径和它的自动备份。读不了、格式不对的当作没有文档（文件照样删）。
-pub fn documents_in(file: &Path) -> Vec<(PathBuf, Option<PathBuf>)> {
+/// 恢复文件里记的一份文档。
+struct Entry {
+    path: PathBuf,
+    snapshot: Option<PathBuf>,
+    /// 只有主进程的恢复清单记着：原来那份恢复记录的时间（Unix 毫秒）。
+    modified_ms: Option<u64>,
+}
+
+/// 读不了、格式不对的当作没有文档（文件照样删）。
+fn entries_in(file: &Path) -> Vec<Entry> {
     let Some(state) = std::fs::read(file)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -145,12 +175,107 @@ pub fn documents_in(file: &Path) -> Vec<(PathBuf, Option<PathBuf>)> {
         .map(|docs| {
             docs.iter()
                 .filter_map(|doc| {
-                    let path = PathBuf::from(doc["path"].as_str()?);
-                    Some((path, doc["snapshot"].as_str().map(PathBuf::from)))
+                    Some(Entry {
+                        path: PathBuf::from(doc["path"].as_str()?),
+                        snapshot: doc["snapshot"].as_str().map(PathBuf::from),
+                        modified_ms: doc["modifiedMs"].as_u64(),
+                    })
                 })
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// 恢复文件里记的文档路径和它的自动备份。
+pub fn documents_in(file: &Path) -> Vec<(PathBuf, Option<PathBuf>)> {
+    entries_in(file)
+        .into_iter()
+        .map(|entry| (entry.path, entry.snapshot))
+        .collect()
+}
+
+/// 主进程的恢复清单里的一项：要密码、还没打开的文档和它的自动备份。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Held {
+    pub path: PathBuf,
+    pub snapshot: Option<PathBuf>,
+    /// 原来那份恢复记录的时间（Unix 毫秒），“上次没有正常退出”的框里显示它。
+    pub modified_ms: u64,
+}
+
+/// 主进程的恢复清单（见本模块开头）。清单空了就删掉文件。
+pub struct HeldList {
+    file: PathBuf,
+    entries: Mutex<Vec<Held>>,
+}
+
+impl HeldList {
+    /// 这一次运行的清单，写在恢复文件的目录 `dir` 里。
+    pub fn new(dir: &Path) -> Self {
+        let stamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        Self {
+            file: dir.join(format!("held-{}-{stamp}.json", std::process::id())),
+            entries: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// 记下一份（同一个文件记过了就换掉）。写不进磁盘时返回错误：调用的人别删原来的恢复文件。
+    pub fn hold(&self, held: Held) -> io::Result<()> {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        entries.retain(|e| {
+            !e.path
+                .as_os_str()
+                .eq_ignore_ascii_case(held.path.as_os_str())
+        });
+        entries.push(held);
+        self.write(&entries)
+    }
+
+    /// 打开成了：从清单里去掉。
+    pub fn release(&self, path: &Path) -> io::Result<()> {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = entries.len();
+        entries.retain(|e| !e.path.as_os_str().eq_ignore_ascii_case(path.as_os_str()));
+        if entries.len() == before {
+            return Ok(());
+        }
+        self.write(&entries)
+    }
+
+    /// 清单里记着的备份：退出时不能删。
+    pub fn snapshots(&self) -> Vec<PathBuf> {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter_map(|e| e.snapshot.clone())
+            .collect()
+    }
+
+    /// 写临时文件后替换，避免写到一半被杀留下半个文件。
+    fn write(&self, entries: &[Held]) -> io::Result<()> {
+        if entries.is_empty() {
+            return match std::fs::remove_file(&self.file) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+                _ => Ok(()),
+            };
+        }
+        let docs: Vec<Value> = entries
+            .iter()
+            .map(|e| {
+                json!({
+                    "path": e.path.to_string_lossy(),
+                    "snapshot": e.snapshot.as_ref().map(|s| s.to_string_lossy()),
+                    "modifiedMs": e.modified_ms,
+                })
+            })
+            .collect();
+        let tmp = self.file.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&json!({ "docs": docs }))?)?;
+        std::fs::rename(&tmp, &self.file)
+    }
 }
 
 /// 这个 PID 现在是不是一个 MagPDF 主进程（可执行文件名和本程序的一样）。PID 被别的程序复用了不算。
@@ -276,6 +401,122 @@ mod tests {
             "记的备份已经没了：只能打开磁盘上的"
         );
         assert!(found.snapshots.contains(&backup) && found.snapshots.contains(&stray));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("magpdf-held-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_held_backup_is_listed_again_with_its_original_time() {
+        let dir = scratch("listed");
+        let doc = dir.join("提单.pdf");
+        std::fs::write(&doc, b"%PDF").unwrap();
+        let backup = dir.join("session-7-900-doc1.pdf");
+        std::fs::write(&backup, b"%PDF").unwrap();
+        let held = HeldList::new(&dir);
+        held.hold(Held {
+            path: doc.clone(),
+            snapshot: Some(backup.clone()),
+            modified_ms: 1_234,
+        })
+        .unwrap();
+        assert_eq!(held.snapshots(), std::slice::from_ref(&backup));
+
+        // 写它的进程还在运行时不列；别的进程留下的列出来，时间还是原来那一次的
+        let other = dir.join("held-4000000000-1.json");
+        std::fs::rename(&held.file, &other).unwrap();
+        let running = scan(&dir, &dir.join("session-1.json"), |pid| {
+            pid == 4_000_000_000
+        });
+        assert!(running.documents.is_empty() && running.files.is_empty());
+        let found = scan(&dir, &dir.join("session-1.json"), |_| false);
+        assert_eq!(found.files, [other]);
+        assert_eq!(found.documents.len(), 1);
+        assert!(found.documents[0].unsaved);
+        assert_eq!(found.documents[0].modified_ms, 1_234);
+        assert_eq!(
+            found.documents[0].snapshot.as_deref(),
+            Some(backup.as_path())
+        );
+        assert!(found.snapshots.contains(&backup));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_held_list_left_by_an_earlier_process_with_this_pid_is_still_found() {
+        let dir = scratch("same-pid");
+        let doc = dir.join("a.pdf");
+        std::fs::write(&doc, b"%PDF").unwrap();
+        HeldList::new(&dir)
+            .hold(Held {
+                path: doc,
+                snapshot: None,
+                modified_ms: 1,
+            })
+            .unwrap();
+        let own = std::process::id();
+        let found = scan(&dir, &dir.join("session-1.json"), |pid| pid == own);
+        assert_eq!(found.documents.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn releasing_the_last_entry_removes_the_list() {
+        let dir = scratch("release");
+        let held = HeldList::new(&dir);
+        let entry = |name: &str| Held {
+            path: dir.join(name),
+            snapshot: Some(dir.join(format!("{name}.backup.pdf"))),
+            modified_ms: 1,
+        };
+        held.hold(entry("a.pdf")).unwrap();
+        held.hold(entry("b.pdf")).unwrap();
+        held.hold(entry("A.PDF")).unwrap();
+        assert_eq!(
+            entries_in(&held.file).len(),
+            2,
+            "同一个文件（大小写不同）只记一次"
+        );
+        held.release(&dir.join("a.pdf")).unwrap();
+        assert_eq!(documents_in(&held.file).len(), 1);
+        held.release(&dir.join("nothing.pdf")).unwrap();
+        held.release(&dir.join("b.pdf")).unwrap();
+        assert!(!held.file.exists());
+        assert!(held.snapshots().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_later_record_without_a_backup_does_not_hide_an_older_backup() {
+        let dir = scratch("merge");
+        let doc = dir.join("a.pdf");
+        std::fs::write(&doc, b"%PDF").unwrap();
+        let backup = dir.join("session-2-900-doc1.pdf");
+        std::fs::write(&backup, b"%PDF").unwrap();
+        std::fs::write(
+            dir.join("held-2-5.json"),
+            serde_json::to_vec(&json!({ "docs": [
+                { "path": doc.to_string_lossy(), "snapshot": backup.to_string_lossy(), "modifiedMs": 5 },
+            ]}))
+            .unwrap(),
+        )
+        .unwrap();
+        // 后写的这一份更新，没有备份
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write(&dir, "session-3.json", &[&doc]);
+        let found = scan(&dir, &dir.join("session-1.json"), |_| false);
+        assert_eq!(found.documents.len(), 1);
+        assert_eq!(
+            found.documents[0].snapshot.as_deref(),
+            Some(backup.as_path())
+        );
+        assert_eq!(found.documents[0].modified_ms, 5);
+        assert_eq!(found.files.len(), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 

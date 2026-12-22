@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use std::future::Future;
 
@@ -16,6 +16,8 @@ use tokio::sync::OnceCell;
 const PDF: &str = "template.pdf";
 const ENTRY: &str = "entry.json";
 const MAX_ENTRY_BYTES: u64 = 256 * 1024;
+/// 批量生成、拆分的任务从这份快照读文档，和做出来的草稿放在同一个目录（[`crate::batch_job`]）。
+pub(crate) const JOB_SOURCE: &str = "source.pdf";
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// 内置模板在模板列表里的编号前缀：`builtin:` 加内置模板自己的编号（`assets/templates/labels/` 下的文件名）。
@@ -177,6 +179,37 @@ impl TemplateLibrary {
         let (dir, _, number) = reserve_directory(&self.drafts, "").map_err(library_io)?;
         let path = dir.join(format!("未命名-{number}.pdf"));
         Ok(DraftFile { path, kept: false })
+    }
+
+    /// 清掉批量生成、拆分上次没清走的快照（做到一半程序被结束、断电时留下的；有密码的文档，快照里是没加密的内容）。
+    /// 只清放了一天以上的：同时开着的另一个 MagPDF 正在用的不动。同一个目录里的草稿不动。启动时调一次。
+    pub(crate) fn sweep_job_sources(&self) {
+        self.sweep_job_sources_older_than(Duration::from_secs(24 * 60 * 60));
+    }
+
+    fn sweep_job_sources_older_than(&self, age: Duration) {
+        let Ok(entries) = fs::read_dir(&self.drafts) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let ours = entry.file_name().to_str().is_some_and(valid_id)
+                && entry.file_type().is_ok_and(|kind| kind.is_dir());
+            if !ours {
+                continue;
+            }
+            let source = entry.path().join(JOB_SOURCE);
+            let stale = fs::symlink_metadata(&source)
+                .ok()
+                .filter(fs::Metadata::is_file)
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+                .is_some_and(|elapsed| elapsed >= age);
+            if stale {
+                let _ = fs::remove_file(source);
+                // 还有草稿时目录不是空的，删不掉，正好留着
+                let _ = fs::remove_dir(entry.path());
+            }
+        }
     }
 
     pub(crate) fn is_draft_path(&self, file: &Path) -> bool {
@@ -386,6 +419,39 @@ mod tests {
         ] {
             assert!(!valid_id(builtin), "{builtin}");
         }
+    }
+
+    #[test]
+    fn leftover_job_sources_are_swept_but_drafts_stay() {
+        let root = std::env::temp_dir().join(format!("magpdf-tpl-sweep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let library = TemplateLibrary::new(&root.join("roaming"), &root.join("local"));
+        library.sweep_job_sources(); // 目录还没有时什么也不做
+
+        let mut interrupted = library.prepare_draft().unwrap();
+        interrupted.kept = true;
+        let mut with_draft = library.prepare_draft().unwrap();
+        with_draft.kept = true;
+        fs::write(&with_draft.path, b"%PDF").unwrap();
+        let sources = [&interrupted, &with_draft].map(|draft| {
+            let source = draft.path.with_file_name(JOB_SOURCE);
+            fs::write(&source, b"%PDF").unwrap();
+            source
+        });
+        // 不是这里建的目录，不碰
+        let foreign = library.drafts.join("用户自己的");
+        fs::create_dir_all(&foreign).unwrap();
+        fs::write(foreign.join(JOB_SOURCE), b"%PDF").unwrap();
+
+        library.sweep_job_sources();
+        assert!(sources.iter().all(|source| source.exists()), "新的不能清");
+
+        library.sweep_job_sources_older_than(Duration::ZERO);
+        assert!(sources.iter().all(|source| !source.exists()));
+        assert!(!interrupted.path.parent().unwrap().exists());
+        assert!(with_draft.path.exists(), "同一个目录里的草稿不动");
+        assert!(foreign.join(JOB_SOURCE).exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

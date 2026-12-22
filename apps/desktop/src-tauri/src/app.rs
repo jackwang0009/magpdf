@@ -39,22 +39,25 @@
 //! - 命令 `open_documents`：主进程知道的、已经开着的文档（启动时命令行给的，或者界面重新加载之前打开的）。
 //! - 命令 `recoverable_documents`、`recover_documents`：上次没有正常退出时开着的文档，界面问过用户之后重新打开
 //!   （[`crate::leftover`]）。
+//! - 命令 `pending_passwords`、`open_with_password`、`cancel_password`：有打开密码的文档（[`crate::password`]）。打开时
+//!   碰到要密码的，主进程记下来发事件 [`PASSWORD_EVENT`]，界面问到密码、或者用户不开了，拿号回话。
 //! - 自定义协议 `magpdf://tile/<槽位>/<代数>`：从共享内存取一块瓦片的 BGRA 像素（WebView2 里的地址是
 //!   `http://magpdf.localhost/tile/<槽位>/<代数>`）。打开了 [`crate::shared_tiles`] 时改走命令
 //!   `fetch_tile_shared`，像素放在 WebView2 的共享缓冲区里。
 //! - 网页消息（字符串，内容是 `{"magpdfDroppedFiles": token}`，不是命令）：用户把 PDF 拖进窗口，页面把文件连同这条
 //!   消息一起发给主进程，主进程取出文件的真实路径、交给引擎打开（[`crate::dropped_files`]）。
 //!
-//! 主进程到界面有两个 Tauri 事件。[`ENGINE_EVENT`]，载荷是 `{ method, params }`：引擎推送的事件原样转发
+//! 主进程到界面有三个 Tauri 事件。[`ENGINE_EVENT`]，载荷是 `{ method, params }`：引擎推送的事件原样转发
 //! （打开了共享缓冲区时 `render.tileReady` 多带一个 `sharedBuffer`，见 [`push_tile`]）；
 //! 引擎重启时主进程自己发 `engine.restarting`、`engine.restored`、`engine.failed`；任务进程的进度和结果也走它
-//!（`job.progress`、`job.done`、`job.failed`）。另一个是 `files-dropped`（[`crate::dropped_files`]）：拖进窗口的
-//! 那些 PDF 打开的结果。
+//!（`job.progress`、`job.done`、`job.failed`）。`files-dropped`（[`crate::dropped_files`]）：拖进窗口的那些 PDF
+//! 打开的结果。[`PASSWORD_EVENT`]，载荷是 `{ token, name }`：有一份文档等着输密码。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use magpdf_ipc::host::{EngineLaunch, HostError, HostEvent, Supervisor};
@@ -81,8 +84,9 @@ use crate::batch_job::{self, Jobs};
 use crate::diagnostics;
 use crate::dropped_files;
 use crate::export;
-use crate::leftover::{self, Leftover, RecoverableDocument};
+use crate::leftover::{self, Held, HeldList, Leftover, RecoverableDocument};
 use crate::optimize;
+use crate::password::{PasswordRequest, Passwords, Secret};
 use crate::printing::{self, PrintSpool};
 use crate::settings::{Settings, SettingsFile, SettingsPatch};
 use crate::shared_tiles::{self, FillError, SharedTile, SharedTiles};
@@ -97,6 +101,12 @@ pub(crate) const ENGINE_EVENT: &str = "engine-event";
 
 /// 用户要关窗时发给界面的 Tauri 事件（[`on_window_event`]）。
 const CLOSE_REQUESTED_EVENT: &str = "close-requested";
+
+/// 有文档等着输打开密码时发给界面的 Tauri 事件（[`crate::password`]）。
+const PASSWORD_EVENT: &str = "password-required";
+
+/// 引擎重启后补开一份有密码的文档，连着试几次引擎都又没了就不试了。
+const MAX_REOPEN_ATTEMPTS: u32 = 2;
 
 /// 发出关窗请求之后等界面回应多久。
 const CLOSE_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
@@ -139,41 +149,237 @@ pub(crate) struct Shell {
     pub(crate) jobs: Jobs,
     /// 打印、导出图片时放页面快照的临时目录（[`crate::printing`]）。
     pub(crate) print_spool: PrintSpool,
+    /// 有打开密码的文档：等着输的，开着的记着的密码（[`crate::password`]）。
+    passwords: Passwords,
+    /// 崩溃恢复里要密码、还没打开的文档（[`crate::leftover`]）。
+    held: HeldList,
+    /// 发事件用，窗口建好（`setup`）时记下。
+    app: OnceLock<AppHandle>,
+}
+
+/// 打开一份文档的结果。
+pub(crate) enum Opened {
+    Document(DocInfo),
+    /// 有打开密码：记进了等着输密码的队列，界面问到了再开。`held` 为假是崩溃恢复来的、恢复清单没写成：原来的
+    /// 恢复文件要留着。
+    NeedsPassword {
+        held: bool,
+    },
+}
+
+impl Opened {
+    /// 打开了的文档；要密码的是 `None`（界面另外收到要密码的事件）。
+    pub(crate) fn document(self) -> Option<DocInfo> {
+        match self {
+            Self::Document(info) => Some(info),
+            Self::NeedsPassword { .. } => None,
+        }
+    }
 }
 
 impl Shell {
-    /// 让引擎打开一份文档。同一个文件已经开着就直接返回它，不开第二份。
-    pub(crate) async fn open(&self, path: &Path) -> Result<DocInfo, RpcError> {
-        self.open_from(path, None).await
+    /// 让引擎打开一份文档。同一个文件已经开着就直接返回它，不开第二份；有打开密码的记下来问界面。
+    pub(crate) async fn open(&self, path: &Path) -> Result<Opened, RpcError> {
+        self.open_from(path, None, None).await
     }
 
-    /// 同上；`snapshot` 有值时读那份自动备份（上次没保存的修改），路径仍记作 `path`。
-    async fn open_from(&self, path: &Path, snapshot: Option<&Path>) -> Result<DocInfo, RpcError> {
-        let draft = self.templates.is_draft_path(path);
+    /// 同上；`snapshot` 有值时读那份自动备份（上次没保存的修改），路径仍记作 `path`。`recovered` 是崩溃恢复来的
+    /// 那条记录的时间（Unix 毫秒）。
+    async fn open_from(
+        &self,
+        path: &Path,
+        snapshot: Option<&Path>,
+        recovered: Option<u64>,
+    ) -> Result<Opened, RpcError> {
+        match self.load(path, snapshot, None).await {
+            Ok(info) => Ok(Opened::Document(info)),
+            Err(error) if error.code == ErrorCode::PasswordRequired.code() => {
+                Ok(self.ask_password(path, snapshot, recovered))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// 让引擎打开一份文档，记进开着的文档；同一个文件已经开着就直接返回它。有打开密码的要给 `password`，没给时
+    /// 报 `E_PASSWORD_REQUIRED`。
+    pub(crate) async fn load(
+        &self,
+        path: &Path,
+        snapshot: Option<&Path>,
+        password: Option<&Secret>,
+    ) -> Result<DocInfo, RpcError> {
         // 登记成私密串：以后日志里出现这个路径、文件名都会被换掉（方案 13.4）
         magpdf_diag::scrub::note_private_path(path);
-        let path = path.to_string_lossy().into_owned();
-        if let Some(open) = self
-            .docs()
-            .into_iter()
-            .find(|doc| doc.path.eq_ignore_ascii_case(&path))
-        {
+        if let Some(open) = self.find_open(path) {
             return Ok(open);
         }
-        let mut params = json!({ "path": path });
+        let draft = self.templates.is_draft_path(path);
+        let info = self.request_open(path, snapshot, draft, password).await?;
+        if let Ok(mut docs) = self.docs.lock() {
+            docs.push(info.clone());
+        }
+        Ok(info)
+    }
+
+    /// 已经开着的那一份（Windows 的路径不分大小写）。
+    fn find_open(&self, path: &Path) -> Option<DocInfo> {
+        let path = path.to_string_lossy();
+        self.docs()
+            .into_iter()
+            .find(|doc| doc.path.eq_ignore_ascii_case(&path))
+    }
+
+    /// 只发 `doc.open`。
+    async fn request_open(
+        &self,
+        path: &Path,
+        snapshot: Option<&Path>,
+        draft: bool,
+        password: Option<&Secret>,
+    ) -> Result<DocInfo, RpcError> {
+        let mut params = json!({ "path": path.to_string_lossy() });
         if draft {
             params["draft"] = json!(true);
         }
         if let Some(snapshot) = snapshot {
             params["snapshot"] = json!(snapshot.to_string_lossy());
         }
+        if let Some(password) = password {
+            params["password"] = json!(password.expose());
+        }
         let value = self.supervisor.request(method::DOC_OPEN, params).await?;
-        let info: DocInfo = serde_json::from_value(value)
-            .map_err(|e| ErrorCode::Internal.error_with(format!("doc.open 的返回值看不懂：{e}")))?;
-        if let Ok(mut docs) = self.docs.lock() {
-            docs.push(info.clone());
+        serde_json::from_value(value)
+            .map_err(|e| ErrorCode::Internal.error_with(format!("doc.open 的返回值看不懂：{e}")))
+    }
+
+    /// 有打开密码：记进队列、告诉界面。崩溃恢复来的、有备份或者是草稿的，另记进恢复清单，取消、退出也不删。
+    fn ask_password(&self, path: &Path, snapshot: Option<&Path>, recovered: Option<u64>) -> Opened {
+        let draft = self.templates.is_draft_path(path);
+        let (waiting, request) = self.passwords.wait(path, snapshot, draft, recovered);
+        let held = match waiting.recovered {
+            Some(modified_ms) if waiting.snapshot.is_some() || waiting.draft => {
+                self.hold(&waiting.path, waiting.snapshot.as_deref(), modified_ms)
+            }
+            _ => true,
+        };
+        self.announce(&request);
+        Opened::NeedsPassword { held }
+    }
+
+    /// 记进恢复清单（[`HeldList`]）；写不成记日志，返回假。
+    fn hold(&self, path: &Path, snapshot: Option<&Path>, modified_ms: u64) -> bool {
+        let held = Held {
+            path: path.to_owned(),
+            snapshot: snapshot.map(Path::to_owned),
+            modified_ms,
+        };
+        match self.held.hold(held) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!("恢复清单没写成：{error}");
+                false
+            }
+        }
+    }
+
+    /// 有文档等着输密码：告诉界面（号和文件名）。窗口还没建好时（命令行给的文档）不发，界面启动时自己来问
+    ///（[`pending_passwords`]）。
+    fn announce(&self, request: &PasswordRequest) {
+        if let Some(app) = self.app.get()
+            && let Err(error) = app.emit(PASSWORD_EVENT, request)
+        {
+            tracing::warn!("要密码的事件没有发到界面：{error}");
+        }
+    }
+
+    /// 用用户输的密码打开等着的那一份（[`open_with_password`]）。
+    async fn unlock(&self, token: u32, password: Secret) -> Result<DocInfo, RpcError> {
+        // 一次一份：连着交两次不能开出两份；崩溃恢复还没做完时等它做完，备份才对得上
+        let _one = self.passwords.opening.lock().await;
+        let Some(waiting) = self.passwords.get(token) else {
+            return Err(RpcError::new(
+                ErrorCode::InvalidArgument,
+                "这份文档已经不在等密码了",
+            ));
+        };
+        // 别的路已经打开了它（比如另存到了这个文件上）：切过去就行，这个密码没验过，不记
+        if let Some(open) = self.find_open(&waiting.path) {
+            self.passwords.remove(token);
+            return Ok(open);
+        }
+        // C 字符串里不能有 NUL，这样的密码一定不对
+        if password.expose().contains('\0') {
+            return Err(ErrorCode::PasswordWrong.error());
+        }
+        let snapshot = waiting.snapshot.as_deref();
+        let (info, password) = match self.load(&waiting.path, snapshot, Some(&password)).await {
+            Ok(info) => (info, password),
+            Err(error) if error.code == ErrorCode::PasswordWrong.code() => {
+                // 超长的密码按规范只用前面一截（[`Secret::truncated`]）
+                let Some(short) = password.truncated() else {
+                    return Err(error);
+                };
+                let info = self.load(&waiting.path, snapshot, Some(&short)).await?;
+                (info, short)
+            }
+            Err(error) => return Err(error),
+        };
+        self.passwords.remember(info.doc_id, password);
+        self.passwords.remove(token);
+        if waiting.recovered.is_some()
+            && let Err(error) = self.held.release(&waiting.path)
+        {
+            tracing::warn!("恢复清单没改成：{error}");
         }
         Ok(info)
+    }
+
+    /// 引擎重启之后（方案 9.3）：有打开密码的文档引擎按恢复文件开不出来，用记着的密码补开（有自动备份的读备份），
+    /// 接在引擎开出来的那些后面。补开时引擎又没了返回 `None`：等下一次 `engine.restored`。
+    async fn reopen_protected(&self, mut restored: Vec<DocInfo>) -> Option<Vec<DocInfo>> {
+        let _one = self.passwords.opening.lock().await;
+        // 恢复文件里记着各份文档最新的自动备份
+        let recorded = leftover::documents_in(&self.recovery);
+        let mut moved = Vec::new();
+        for old in self.docs() {
+            if restored
+                .iter()
+                .any(|doc| doc.path.eq_ignore_ascii_case(&old.path))
+            {
+                continue;
+            }
+            let Some((password, attempt)) = self.passwords.retry(old.doc_id) else {
+                continue;
+            };
+            let path = Path::new(&old.path);
+            let snapshot = recorded
+                .iter()
+                .find(|(doc, _)| doc.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
+                .and_then(|(_, snapshot)| snapshot.as_deref())
+                .filter(|file| file.is_file());
+            let draft = old.draft == Some(true);
+            if attempt <= MAX_REOPEN_ATTEMPTS {
+                match self
+                    .request_open(path, snapshot, draft, Some(&password))
+                    .await
+                {
+                    Ok(info) => {
+                        self.passwords.succeeded(old.doc_id);
+                        moved.push((old.doc_id, info.doc_id));
+                        restored.push(info);
+                        continue;
+                    }
+                    Err(error) if error.code == ErrorCode::EngineRestarted.code() => return None,
+                    Err(error) => tracing::warn!("有密码的文档在引擎重启后没能接上：{error}"),
+                }
+            }
+            // 接不上，界面会关掉它。有自动备份、或者是草稿的记进恢复清单，下次启动还能恢复
+            if snapshot.is_some() || draft {
+                self.hold(path, snapshot, now_ms());
+            }
+        }
+        self.passwords.renumber(&moved);
+        Some(restored)
     }
 
     pub(crate) fn docs(&self) -> Vec<DocInfo> {
@@ -219,6 +425,9 @@ impl Shell {
                 .position(|doc| u64::from(doc.doc_id) == doc_id)?;
             Some(docs.remove(at))
         });
+        if let Some(doc) = &closed {
+            self.passwords.forget(doc.doc_id);
+        }
         if let Some(doc) = closed.filter(|doc| doc.draft == Some(true)) {
             self.templates.discard_draft(Path::new(&doc.path));
         }
@@ -245,6 +454,13 @@ impl Shell {
             self.templates.discard_draft(Path::new(&draft));
         }
     }
+}
+
+/// 现在的 Unix 毫秒数。
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// 界面能不能直接调这个方法（参数另查，见 [`check_params`]）。
@@ -316,7 +532,8 @@ async fn engine_request(
     Ok(result)
 }
 
-/// 弹“打开”对话框；用户选了文件就让引擎打开，取消返回 `null`。
+/// 弹“打开”对话框；用户选了文件就让引擎打开。取消返回 `null`，有打开密码的也返回 `null`（界面另外收到
+/// [`PASSWORD_EVENT`]）。
 #[tauri::command]
 async fn open_document_dialog(
     window: WebviewWindow,
@@ -329,7 +546,7 @@ async fn open_document_dialog(
         .pick_file()
         .await;
     match picked {
-        Some(file) => shell.open(file.path()).await.map(Some),
+        Some(file) => Ok(shell.open(file.path()).await?.document()),
         None => Ok(None),
     }
 }
@@ -524,13 +741,14 @@ async fn printer_remember_offset(
 
 /// 新建文档：`template_id` 有值时从模板新建（这时 `blank` 必须是空）；否则按 `blank` 建空白文档，`blank` 也没有
 /// 时是一页 A4。都是在草稿目录里生成一份“未命名-n.pdf”，打开之后返回文档信息。`template_id` 以 `builtin:` 开头
-/// 的是内置模板，请引擎现做到草稿路径；别的是用户存的模板，复制模板文件。
+/// 的是内置模板，请引擎现做到草稿路径；别的是用户存的模板，复制模板文件。从有打开密码的模板新建时返回 `null`，
+/// 草稿等界面问到密码再打开。
 #[tauri::command]
 async fn create_document(
     shell: State<'_, Shell>,
     template_id: Option<String>,
     blank: Option<BlankPage>,
-) -> Result<DocInfo, RpcError> {
+) -> Result<Option<DocInfo>, RpcError> {
     let source = check_new_document(template_id.as_deref(), blank)?;
     let draft = shell.templates.prepare_draft()?;
     match source {
@@ -577,9 +795,10 @@ async fn create_document(
                 .await?;
         }
     }
-    let document = shell.open(&draft.path).await?;
+    let opened = shell.open(&draft.path).await?;
+    // 要密码的草稿也留着：问到密码再打开它，用户不开了才删
     draft.keep();
-    Ok(document)
+    Ok(opened.document())
 }
 
 /// 空白页一边最短 10 mm。
@@ -917,7 +1136,8 @@ async fn overlay_create(shell: State<'_, Shell>, cut: OverlayBaseCut) -> Result<
                 .map_err(|_| ErrorCode::Internal.error_with("无法新建套打模板"))?,
         )
         .await?;
-    let document = shell.open(&draft.path).await?;
+    // 引擎新做出来的，没有打开密码
+    let document = shell.load(&draft.path, None, None).await?;
     draft.keep();
     Ok(document)
 }
@@ -989,25 +1209,38 @@ fn recoverable_documents(shell: State<'_, Shell>) -> Vec<RecoverableDocument> {
 }
 
 /// 用户答复了崩溃恢复：重新打开选中的文档（`ids` 来自 [`recoverable_documents`]），然后把上次留下的恢复文件
-/// 都删掉，不再问。返回打开了的文档；打不开的跳过（日志里不记文件名）。
+/// 都删掉，不再问。返回打开了的文档；打不开的跳过（日志里不记文件名）。有打开密码的不在返回里，界面另外收到
+/// [`PASSWORD_EVENT`]；它的备份记进主进程的恢复清单，用户取消了密码、关掉了程序也还在。
 #[tauri::command]
 async fn recover_documents(
     shell: State<'_, Shell>,
     ids: Vec<String>,
 ) -> Result<Vec<DocInfo>, RpcError> {
+    // 做完之前不让“用密码打开”插进来：它要用的是这里记下的备份
+    let _one = shell.passwords.opening.lock().await;
     let leftover = shell
         .leftover
         .lock()
         .map(|mut leftover| std::mem::take(&mut *leftover))
         .unwrap_or_default();
     let mut opened = Vec::new();
-    // 从备份重新打开了的：备份记进了这一次的恢复文件，留着
+    // 从备份重新打开了的（备份记进了这一次的恢复文件）、等着输密码的（记进了恢复清单）：备份留着
     let mut kept: Vec<&Path> = Vec::new();
+    // 要密码的都记进了恢复清单。没写成的话，上次的恢复文件也先不删
+    let mut recorded = true;
     for doc in leftover.documents.iter().filter(|d| ids.contains(&d.id)) {
-        match shell.open_from(&doc.path, doc.snapshot.as_deref()).await {
-            Ok(info) => {
-                kept.extend(doc.snapshot.as_deref());
+        let from = doc.snapshot.as_deref();
+        match shell
+            .open_from(&doc.path, from, Some(doc.modified_ms))
+            .await
+        {
+            Ok(Opened::Document(info)) => {
+                kept.extend(from);
                 opened.push(info);
+            }
+            Ok(Opened::NeedsPassword { held }) => {
+                kept.extend(from);
+                recorded &= held;
             }
             Err(error) => tracing::warn!("上次开着的文档没能重新打开：{error}"),
         }
@@ -1022,11 +1255,38 @@ async fn recover_documents(
     {
         let _ = std::fs::remove_file(snapshot);
     }
-    for file in &leftover.files {
+    for file in leftover.files.iter().filter(|_| recorded) {
         let _ = std::fs::remove_file(file);
         let _ = std::fs::remove_file(file.with_extension("json.tmp"));
     }
     Ok(opened)
+}
+
+/// 还在等打开密码的文档。界面启动（或重新加载）时问一次：命令行给的文档在窗口建好之前就打开过了。
+#[tauri::command]
+fn pending_passwords(shell: State<'_, Shell>) -> Vec<PasswordRequest> {
+    shell.passwords.requests()
+}
+
+/// 用用户输的密码打开号是 `token` 的那一份。密码不对时报 `E_PASSWORD_WRONG`，它接着等。
+#[tauri::command]
+async fn open_with_password(
+    shell: State<'_, Shell>,
+    token: u32,
+    password: Secret,
+) -> Result<DocInfo, RpcError> {
+    shell.unlock(token, password).await
+}
+
+/// 用户不开号是 `token` 的那一份了。还没打开过的新草稿删掉；崩溃恢复来的，备份和恢复清单留着，下次启动还能恢复。
+#[tauri::command]
+fn cancel_password(shell: State<'_, Shell>, token: u32) {
+    if let Some(waiting) = shell.passwords.remove(token)
+        && waiting.draft
+        && waiting.recovered.is_none()
+    {
+        shell.templates.discard_draft(&waiting.path);
+    }
 }
 
 /// 界面取瓦片走哪条路：`sharedBuffer`（[`crate::shared_tiles`]）或 `protocol`（《接口协议》3.3）。
@@ -1179,6 +1439,10 @@ async fn forward_events(app: AppHandle, mut events: UnboundedReceiver<HostEvent>
             }
             HostEvent::Restarting => (event::ENGINE_RESTARTING.to_owned(), json!({})),
             HostEvent::Restored { restored } => {
+                // 有打开密码的引擎开不出来，用记着的密码补开；补开时引擎又没了就等下一次
+                let Some(restored) = app.state::<Shell>().reopen_protected(restored).await else {
+                    continue;
+                };
                 app.state::<Shell>().replace_docs(restored.clone());
                 let payload = EngineRestored {
                     doc_ids: restored.iter().map(|doc| doc.doc_id).collect(),
@@ -1363,13 +1627,15 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
     }
     let print_spool = PrintSpool::new(&dirs.local);
     print_spool.sweep();
+    let templates = TemplateLibrary::new(&dirs.roaming, &dirs.local);
+    templates.sweep_job_sources();
     let shell = Shell {
         supervisor,
         settings,
         docs: Mutex::new(Vec::new()),
         origins: page_origins(&context),
         recovery,
-        templates: TemplateLibrary::new(&dirs.roaming, &dirs.local),
+        templates,
         builtin_templates: BuiltinCache::default(),
         shared_tiles: shared_tiles::enabled().then(|| Arc::new(SharedTiles::default())),
         leftover: Mutex::new(leftover),
@@ -1382,6 +1648,9 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
         last_diagnostics: Mutex::new(None),
         jobs: Jobs::default(),
         print_spool,
+        passwords: Passwords::default(),
+        held: HeldList::new(&recovery_dir),
+        app: OnceLock::new(),
     };
     for path in &open_paths {
         // 日志里不记文件名和路径（《工程规范》）。
@@ -1430,6 +1699,9 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
             open_documents,
             recoverable_documents,
             recover_documents,
+            pending_passwords,
+            open_with_password,
+            cancel_password,
             stamp_library::stamp_library_list,
             stamp_library::stamp_library_import,
             stamp_library::stamp_library_read,
@@ -1446,6 +1718,8 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
             diagnostics::log_ui_error
         ])
         .setup(move |app| {
+            // 之后打开碰到要密码的，发事件告诉界面
+            let _ = app.state::<Shell>().app.set(app.handle().clone());
             open_main_window(app.handle())?;
             diagnostics::log_webview_version();
             tauri::async_runtime::spawn(forward_events(app.handle().clone(), events));
@@ -1459,6 +1733,12 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
             let shell = app.state::<Shell>();
             shell.jobs.cancel_all();
             tauri::async_runtime::block_on(shell.supervisor.shutdown());
+            // 还没输密码的新草稿（从有密码的模板新建、没答就退出了）删掉；崩溃恢复来的记在恢复清单里，留着
+            for waiting in shell.passwords.drain() {
+                if waiting.draft && waiting.recovered.is_none() {
+                    shell.templates.discard_draft(&waiting.path);
+                }
+            }
             for doc in shell
                 .docs()
                 .into_iter()
@@ -1466,11 +1746,17 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
             {
                 shell.templates.discard_draft(Path::new(&doc.path));
             }
-            // 正常退出：恢复文件和自动备份都不要了（关窗前已经问过要不要保存）
+            // 正常退出：恢复文件和自动备份都不要了（关窗前已经问过要不要保存）。恢复清单里记着的备份留着
+            let held = shell.held.snapshots();
             for snapshot in leftover::documents_in(&shell.recovery)
                 .into_iter()
                 .filter_map(|(_, snapshot)| snapshot)
                 .chain(leftover::stray_snapshots(&shell.recovery))
+                .filter(|snapshot| {
+                    !held
+                        .iter()
+                        .any(|h| h.as_os_str().eq_ignore_ascii_case(snapshot.as_os_str()))
+                })
             {
                 let _ = std::fs::remove_file(snapshot);
             }

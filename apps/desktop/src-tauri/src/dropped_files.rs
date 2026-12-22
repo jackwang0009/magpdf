@@ -15,7 +15,8 @@
 //!
 //! 回调在窗口线程上，只做取路径、排队两件事，不等引擎。打开文档在 Tauri 的异步运行时上做：一批一批按到的先后，
 //! 一批里的文件按页面里的先后一个一个打开（命令行给了几份文档也是这样）。只打开扩展名是 `.pdf`（不分大小写）
-//! 的普通文件，文件夹和别的文件不打开，连同引擎打不开的一起写进 `failures`。
+//! 的普通文件，文件夹和别的文件不打开，连同引擎打不开的一起写进 `failures`。有打开密码的两边都不进：主进程记下
+//! 来问界面（[`crate::password`]），后面的文件不等它。
 //!
 //! 日志里不记文件名和路径（《工程规范》第 4 节）。
 
@@ -36,7 +37,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 use webview2_com::{WebMessageReceivedEventHandler, take_pwstr};
 use windows::core::{BOOL, Interface, PWSTR};
 
-use crate::app::Shell;
+use crate::app::{Opened, Shell};
 
 /// 主进程发给界面的事件：一批拖进来的文件打开的结果。
 pub(crate) const DROPPED_EVENT: &str = "files-dropped";
@@ -68,7 +69,7 @@ struct Batch {
 #[serde(rename_all = "camelCase")]
 struct FilesDropped {
     token: u64,
-    /// 打开了的文档，按页面里的先后（已经开着的也在里面，界面会切过去）。
+    /// 打开了的文档，按页面里的先后（已经开着的也在里面，界面会切过去）。要密码的不在里面。
     documents: Vec<DocInfo>,
     /// 没打开的文件和原因。
     failures: Vec<Failure>,
@@ -156,11 +157,12 @@ fn display_name(path: &Path) -> String {
         .into_owned()
 }
 
-/// 把一批文件一个一个交给 `open` 打开。打不开的记进 `failures`，不影响后面的。
+/// 把一批文件一个一个交给 `open` 打开。打不开的记进 `failures`，不影响后面的。有打开密码的 `open` 返回 `None`：
+/// 既不算打开了，也不算没打开。
 async fn open_batch<Open, Opening>(batch: Batch, open: Open) -> FilesDropped
 where
     Open: Fn(PathBuf) -> Opening,
-    Opening: Future<Output = Result<DocInfo, RpcError>>,
+    Opening: Future<Output = Result<Option<DocInfo>, RpcError>>,
 {
     let mut documents = Vec::new();
     let mut failures = Vec::new();
@@ -182,7 +184,8 @@ where
             continue;
         }
         match open(path).await {
-            Ok(info) => documents.push(info),
+            Ok(Some(info)) => documents.push(info),
+            Ok(None) => {}
             Err(error) => {
                 tracing::warn!(code = error.code, "拖进来的文档没能打开");
                 failures.push(Failure::new(name, error.message));
@@ -203,7 +206,7 @@ async fn serve<Open, Opening>(
     mut emit: impl FnMut(FilesDropped),
 ) where
     Open: Fn(PathBuf) -> Opening,
-    Opening: Future<Output = Result<DocInfo, RpcError>>,
+    Opening: Future<Output = Result<Option<DocInfo>, RpcError>>,
 {
     while let Some(batch) = batches.recv().await {
         emit(open_batch(batch, &open).await);
@@ -226,7 +229,10 @@ async fn run(app: AppHandle, queue: UnboundedReceiver<Batch>) {
         queue,
         move |path| {
             let app = opener.clone();
-            async move { app.state::<Shell>().open(&path).await }
+            async move {
+                let opened = app.state::<Shell>().open(&path).await;
+                opened.map(Opened::document)
+            }
         },
         |dropped| {
             tracing::debug!(
@@ -612,7 +618,7 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                     running.fetch_sub(1, Ordering::SeqCst);
                     calls.lock().unwrap().push(display_name(&path));
-                    Ok(info(&path))
+                    Ok(Some(info(&path)))
                 }
             },
         )
@@ -643,7 +649,7 @@ mod tests {
                 if name == "bad.pdf" {
                     Err(ErrorCode::FileDamaged.error())
                 } else {
-                    Ok(info(&path))
+                    Ok(Some(info(&path)))
                 }
             }
         })
@@ -673,13 +679,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_file_waiting_for_its_password_is_neither_opened_nor_failed() {
+        let (dir, paths) = make_files("password", &["a.pdf", "locked.pdf", "b.pdf"]);
+        let files = paths.iter().cloned().map(Some).collect();
+        let dropped = open_batch(Batch { token: 4, files }, |path| async move {
+            Ok((display_name(&path) != "locked.pdf").then(|| info(&path)))
+        })
+        .await;
+        let titles: Vec<_> = dropped.documents.iter().map(|d| d.title.as_str()).collect();
+        assert_eq!(titles, ["a.pdf", "b.pdf"]);
+        assert!(dropped.failures.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn an_empty_batch_still_gets_an_answer() {
         let dropped = open_batch(
             Batch {
                 token: 9,
                 files: Vec::new(),
             },
-            |path| async move { Ok(info(&path)) },
+            |path| async move { Ok(Some(info(&path))) },
         )
         .await;
         assert_eq!(
@@ -718,7 +738,7 @@ mod tests {
                 if display_name(&path) == "one.pdf" {
                     tokio::time::sleep(Duration::from_millis(30)).await;
                 }
-                Ok(info(&path))
+                Ok(Some(info(&path)))
             },
             |dropped| answers.lock().unwrap().push(dropped),
         )

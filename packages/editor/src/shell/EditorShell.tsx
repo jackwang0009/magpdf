@@ -40,10 +40,17 @@ import { CanvasContextMenu } from './CanvasContextMenu';
 import { BenchmarkDialog, NoticeDialog, RecoveryDialog, UnsavedDialog } from './Dialogs';
 import { AboutDialog } from './AboutDialog';
 import { DiagnosticsDialog } from './DiagnosticsDialog';
+import { DocumentPasswordDialog } from './DocumentPasswordDialog';
 import { formatSize } from './formatSize';
 import { mockAboutHost } from './mockDiagnostics';
 import { EditorHostContext } from './editorHost';
-import type { BarcodeIssueReport, EditorHost, HostNotice, RecoverableDocument } from './editorHost';
+import type {
+  BarcodeIssueReport,
+  EditorHost,
+  HostNotice,
+  PasswordRequest,
+  RecoverableDocument,
+} from './editorHost';
 import { ExportImagesDialog } from './ExportImagesDialog';
 import { loadExportPrefs, saveExportPrefs } from './exportPrefs';
 import { loadShapeSettings, saveShapeSettings } from './shapePrefs';
@@ -202,6 +209,23 @@ export function EditorShell({
   }, [host]);
   /** 上次没有正常退出时开着的文档，等用户答复；没有时是 null */
   const [recoverable, setRecoverable] = useState<readonly RecoverableDocument[] | null>(null);
+  /** 有没有可恢复的文档问过了：没问完先不问密码，免得两个框叠在一起 */
+  const [recoveryChecked, setRecoveryChecked] = useState(!host?.recovery);
+  /** 有打开密码、等着问密码的文档（《交互设计》6.9），按来的先后一份一份问 */
+  const [passwordRequests, setPasswordRequests] = useState<readonly PasswordRequest[]>([]);
+  useEffect(() => {
+    if (!host?.passwords) return undefined;
+    return host.passwords.subscribe((request) =>
+      setPasswordRequests((waiting) =>
+        waiting.some((other) => other.token === request.token) ? waiting : [...waiting, request],
+      ),
+    );
+  }, [host]);
+  const passwordAnswered = useCallback(
+    (token: number) =>
+      setPasswordRequests((waiting) => waiting.filter((request) => request.token !== token)),
+    [],
+  );
   /** 正在批量生成对话框里的文档；没开时是 null */
   const [batchDocument, setBatchDocument] = useState<string | null>(null);
   /** 按网格拆分对话框：哪份文档的哪几页（打开时的页面尺寸、取第一页缩略图）；没开时是 null */
@@ -262,7 +286,10 @@ export function EditorShell({
       .then((documents) => {
         if (!cancelled && documents.length > 0) setRecoverable(documents);
       })
-      .catch((error: unknown) => console.warn('取可恢复的文档失败', error));
+      .catch((error: unknown) => console.warn('取可恢复的文档失败', error))
+      .finally(() => {
+        if (!cancelled) setRecoveryChecked(true);
+      });
     return () => {
       cancelled = true;
     };
@@ -439,6 +466,11 @@ export function EditorShell({
     if (!host?.onExitRequest) return undefined;
     return host.onExitRequest(() => void requestClose(store.getState().documentOrder, true));
   }, [host, store, requestClose]);
+
+  // 现在要问密码的那一份。崩溃恢复的框、关闭前“要不要保存”的框开着时先收起，免得叠在上面挡住它们
+  const askingPassword =
+    recoveryChecked && !recoverable && !closing ? passwordRequests[0] : undefined;
+  const passwords = host?.passwords;
 
   const doc = useStoreDoc(store);
   const showRulers = useStoreValue(store, (s) => s.showRulers);
@@ -1392,6 +1424,20 @@ export function EditorShell({
               onAll={() => answerSeamDelete(true)}
               onOnly={() => answerSeamDelete(false)}
               onCancel={() => store.getState().setSeamDeleteQuestion(null)}
+            />
+          ) : null}
+          {askingPassword && passwords ? (
+            <DocumentPasswordDialog
+              key={askingPassword.token}
+              name={askingPassword.name}
+              onSubmit={async (password) => {
+                await passwords.open(askingPassword.token, password);
+                passwordAnswered(askingPassword.token);
+              }}
+              onCancel={() => {
+                passwords.cancel(askingPassword.token);
+                passwordAnswered(askingPassword.token);
+              }}
             />
           ) : null}
           {recoverable ? (

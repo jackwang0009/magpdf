@@ -2052,14 +2052,16 @@ button.mg-history-step:not(:disabled):hover {
   color: var(--mg-text);
 }
 /* 印章库密码框：盖在印章库、骑缝章对话框上面 */
-.mg-stamp-password {
+.mg-stamp-password,
+.mg-document-password {
   box-sizing: border-box;
   width: 360px;
   padding: 0;
   color: var(--mg-text);
   font: inherit;
 }
-.mg-stamp-password::backdrop {
+.mg-stamp-password::backdrop,
+.mg-document-password::backdrop {
   background: var(--mg-page-outline);
 }
 .mg-stamp-password-title {
@@ -2068,18 +2070,25 @@ button.mg-history-step:not(:disabled):hover {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.mg-stamp-password-body {
+.mg-stamp-password-body,
+.mg-document-password-body {
   display: grid;
   gap: 8px;
   padding: 10px 10px 0;
 }
-.mg-stamp-password-field {
+.mg-document-password-message {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.mg-stamp-password-field,
+.mg-document-password-field {
   display: grid;
   grid-template-columns: 80px minmax(0, 1fr);
   align-items: center;
   gap: 8px;
 }
-.mg-stamp-password input {
+.mg-stamp-password input,
+.mg-document-password input {
   box-sizing: border-box;
   width: 100%;
   min-width: 0;
@@ -2091,18 +2100,22 @@ button.mg-history-step:not(:disabled):hover {
   color: var(--mg-text);
   font: inherit;
 }
-.mg-stamp-password input[aria-invalid='true'] {
+.mg-stamp-password input[aria-invalid='true'],
+.mg-document-password input[aria-invalid='true'] {
   border-color: var(--mg-danger);
 }
-.mg-stamp-password input:read-only {
+.mg-stamp-password input:read-only,
+.mg-document-password input:read-only {
   color: var(--mg-text-muted);
 }
 .mg-stamp-password-problem,
+.mg-document-password-problem,
 .mg-stamp-password-note {
   margin: 0;
   font-size: var(--mg-font-size-small);
 }
-.mg-stamp-password-problem {
+.mg-stamp-password-problem,
+.mg-document-password-problem {
   color: var(--mg-danger);
 }
 .mg-stamp-password-note {
@@ -2113,7 +2126,8 @@ button.mg-history-step:not(:disabled):hover {
 .mg-stamp-password-actions .mg-stamp-password-remove {
   margin-right: auto;
 }
-.mg-stamp-password-actions button[type='submit']:not(:disabled) {
+.mg-stamp-password-actions button[type='submit']:not(:disabled),
+.mg-document-password-actions button[type='submit']:not(:disabled) {
   background: var(--mg-accent);
   color: #fff;
 }

@@ -1,7 +1,7 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { EngineSession, editorStore } from '@magpdf/editor';
-import type { AppSettings, RecoverableDocument } from '@magpdf/editor';
+import type { AppSettings, PasswordRequest, RecoverableDocument } from '@magpdf/editor';
 import type {
   AboutInfo,
   DiagnosticsExportResult,
@@ -41,8 +41,9 @@ export function createEngineHost(): EngineSession | null {
     listTemplates: () => invoke('template_list'),
     // 从模板新建只给 templateId（内置模板的编号也原样放在这里，主进程自己认），空白文档只给 blank
     // （宽、高是 pt，已经按方向换好）；两个都给主进程会拒绝
+    // 有打开密码的模板返回 null，主进程另发要密码的事件
     createDocument: (source) =>
-      invoke(
+      invoke<DocInfo | null>(
         'create_document',
         source.kind === 'template'
           ? { templateId: source.id, blank: null }
@@ -80,6 +81,15 @@ export function createEngineHost(): EngineSession | null {
       listen: (handler) => listen<FilesDropped>(DROPPED_EVENT, (event) => handler(event.payload)),
       webview: pageWebview,
     }),
+    // 有打开密码的文档：主进程发事件说有一份在等，界面问到密码拿号回话（src-tauri/src/password.rs）。密码只
+    // 经过这里，不存
+    passwords: {
+      listen: (handler) =>
+        listen<PasswordRequest>('password-required', (event) => handler(event.payload)),
+      pending: () => invoke<PasswordRequest[]>('pending_passwords'),
+      open: (token, password) => invoke<DocInfo>('open_with_password', { token, password }),
+      cancel: (token) => invoke('cancel_password', { token }),
+    },
     recoverableDocuments: () => invoke<RecoverableDocument[]>('recoverable_documents'),
     recoverDocuments: (ids) => invoke<DocInfo[]>('recover_documents', { ids }),
     // 主进程弹对话框、记下选的地方；界面写完保存时要写的文字层，再让主进程存到那里

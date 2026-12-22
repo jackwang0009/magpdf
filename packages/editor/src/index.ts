@@ -87,7 +87,11 @@ export {
 } from './engine/engineTileProvider';
 export type { EngineTileProviderOptions, EngineTileTarget } from './engine/engineTileProvider';
 export { EngineSession } from './engine/engineSession';
-export type { DroppedFilesOutcome, EngineSessionOptions } from './engine/engineSession';
+export type {
+  DroppedFilesOutcome,
+  EngineSessionOptions,
+  PasswordCommands,
+} from './engine/engineSession';
 
 // 界面外壳
 export { EditorShell } from './shell/EditorShell';
@@ -98,6 +102,8 @@ export type {
   DroppedFilesResult,
   EditorHost,
   HostNotice,
+  PasswordHost,
+  PasswordRequest,
   RecoverableDocument,
   RecoveryHost,
   RegionImage,

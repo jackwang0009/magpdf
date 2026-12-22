@@ -196,6 +196,8 @@ import type {
   HostNotice,
   NewDocumentSource,
   OverlayHost,
+  PasswordHost,
+  PasswordRequest,
   PrintHost,
   RecoverableDocument,
   RecoveryHost,
@@ -242,7 +244,8 @@ export interface EngineSessionOptions {
   readonly settings?: SettingsHost;
   /** 模板库里的模板（`template_list`）：内置模板在前，用户的在后 */
   readonly listTemplates?: () => Promise<readonly HostTemplateEntry[]>;
-  readonly createDocument?: (source: NewDocumentSource) => Promise<DocInfo>;
+  /** 新建一份草稿并打开。有打开密码的模板返回 null，草稿等问到密码再打开（见 `passwords`）。 */
+  readonly createDocument?: (source: NewDocumentSource) => Promise<DocInfo | null>;
   readonly storeTemplate?: (
     docId: number,
     name: string,
@@ -380,6 +383,21 @@ export interface EngineSessionOptions {
   readonly exitRequests?: (listener: () => void) => () => void;
   /** 问过之后让主进程真的关掉程序。 */
   readonly exitApp?: () => void;
+  /** 打开有密码的文档（《交互设计》6.9）。不给就不问密码。 */
+  readonly passwords?: PasswordCommands;
+}
+
+/**
+ * 打开有密码的文档要用的主进程事件和命令。`listen` 订阅“有文档等着输密码”（`password-required`），订阅生效了才完成；
+ * `pending`（`pending_passwords`）是已经在等的，启动、界面重新加载时问一次（命令行给的文档在窗口建好之前就打开过
+ * 了）；`open`（`open_with_password`）、`cancel`（`cancel_password`）拿号回话，密码不对时 `open` 以
+ * `E_PASSWORD_WRONG` 拒绝。
+ */
+export interface PasswordCommands {
+  readonly listen: (listener: (request: PasswordRequest) => void) => Promise<() => void>;
+  readonly pending: () => Promise<readonly PasswordRequest[]>;
+  readonly open: (token: number, password: string) => Promise<DocInfo>;
+  readonly cancel: (token: number) => Promise<unknown>;
 }
 
 /** 任务是怎么结束的：做完了、取消了、没做成（原因可以直接显示）。 */
@@ -511,6 +529,13 @@ export class EngineSession implements EditorHost {
   private fontList: Promise<readonly SystemFont[]> | null = null;
 
   readonly recovery?: RecoveryHost;
+  /** 打开有密码的文档时问密码（见 {@link EditorHost.passwords}）。没给主进程命令时没有。 */
+  readonly passwords?: PasswordHost;
+  /** 等着输密码的，按号 */
+  private readonly passwordRequests = new Map<number, PasswordRequest>();
+  private readonly passwordListeners = new Set<(request: PasswordRequest) => void>();
+  /** 要密码事件的订阅；没有时不问密码 */
+  private readonly listeningPasswords?: Promise<() => void>;
   readonly stampLibrary?: StampLibrary;
   readonly settings?: SettingsHost;
   readonly templates?: TemplateHost;
@@ -557,7 +582,11 @@ export class EngineSession implements EditorHost {
     if (listTemplates && createDocument && storeTemplate) {
       this.templates = {
         list: async () => (await listTemplates()).map(templateEntry),
-        create: async (source) => this.adopt(await createDocument(source)),
+        create: async (source) => {
+          const info = await createDocument(source);
+          // 有打开密码的模板：草稿建好了，问到密码再打开
+          if (info) await this.adopt(info);
+        },
         store: async (documentId, name, category) =>
           templateEntry(
             await this.storeAsTemplate(documentId, (docId) => storeTemplate(docId, name, category)),
@@ -671,6 +700,34 @@ export class EngineSession implements EditorHost {
         },
       };
     }
+    const { passwords } = options;
+    if (passwords) {
+      this.passwords = {
+        subscribe: (listener) => {
+          this.passwordListeners.add(listener);
+          for (const request of this.passwordRequests.values()) listener(request);
+          return () => this.passwordListeners.delete(listener);
+        },
+        open: async (token, password) => {
+          const info = await passwords.open(token, password);
+          this.passwordRequests.delete(token);
+          // 主进程已经打开了；界面接不进来是另一回事，密码框照样关
+          await this.adopt(info).catch((error: unknown) =>
+            this.notify('error', format(t.host.openFailed, { reason: describeError(error) })),
+          );
+        },
+        cancel: (token) => {
+          this.passwordRequests.delete(token);
+          passwords
+            .cancel(token)
+            .catch((error: unknown) => console.warn('没能告诉主进程不开这一份', error));
+        },
+      };
+      this.listeningPasswords = passwords.listen((request) => this.askPassword(request));
+      this.listeningPasswords.catch((error: unknown) =>
+        console.error('订阅要密码的事件失败', error),
+      );
+    }
     this.unsubscribeEvents = this.transport.onEvent((event) => this.onEvent(event));
     this.unsubscribeStore = this.store.subscribe((state, previous) => {
       // 用户又开始了别的任务（批量生成、拆分、打印）：拆分之后的自动检查悄悄停掉，不跟它抢引擎
@@ -694,10 +751,29 @@ export class EngineSession implements EditorHost {
     });
   }
 
-  /** 把已经开着的文档接进来。界面启动时调一次。 */
+  /** 把已经开着的文档接进来，还在等密码的接着问。界面启动时调一次。 */
   async attach(): Promise<void> {
+    await Promise.all([this.adoptOpen(), this.askPendingPasswords()]);
+  }
+
+  private async adoptOpen(): Promise<void> {
     const open = await this.options.listDocuments();
     for (const info of open) await this.adopt(info);
+  }
+
+  private async askPendingPasswords(): Promise<void> {
+    const { passwords } = this.options;
+    if (!passwords) return;
+    // 订阅上了再问，两头之间来的事件才不会漏
+    await this.listeningPasswords?.catch(() => undefined);
+    for (const request of await passwords.pending()) this.askPassword(request);
+  }
+
+  /** 有一份文档等着输密码了：告诉外壳。同一个号只说一次。 */
+  private askPassword(request: PasswordRequest): void {
+    if (this.disposed || this.passwordRequests.has(request.token)) return;
+    this.passwordRequests.set(request.token, request);
+    for (const listener of this.passwordListeners) listener(request);
   }
 
   async openDocument(): Promise<void> {
@@ -1856,6 +1932,9 @@ export class EngineSession implements EditorHost {
     this.documents.clear();
     this.noticeListeners.clear();
     this.issueListeners.clear();
+    this.passwordListeners.clear();
+    this.passwordRequests.clear();
+    void this.listeningPasswords?.then((stop) => stop()).catch(() => undefined);
   }
 
   // ---------- 打开与关闭 ----------

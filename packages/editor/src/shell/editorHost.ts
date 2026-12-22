@@ -56,13 +56,14 @@ export interface DroppedFilesResult {
 export interface EditorHost {
   /**
    * 文件 > 打开。用户取消时正常结束；打不开时拒绝，原因由外壳告诉用户
-   * （协议的错误对象或 Error，用 `describeError` 取文字）。
+   * （协议的错误对象或 Error，用 `describeError` 取文字）。有打开密码的也正常结束，接着经 `passwords` 问密码。
    */
   openDocument(): Promise<void>;
   /**
    * 把拖进窗口的文件当 PDF 打开（《用户手册》第 4 节）：一次可以有好几个，按给的先后一个一个打开，本来就开着的
-   * 切过去，打开之后最后一份显示在前面。打不开的文件（不是 PDF、文件夹、损坏、要密码）不影响别的：连同原因放在
-   * 结果的 `failures` 里，外壳合并成一条提示。只有整件事做不成时才拒绝（比如这台电脑上的 WebView2 太旧），
+   * 切过去，打开之后最后一份显示在前面。打不开的文件（不是 PDF、文件夹、损坏）不影响别的：连同原因放在结果的
+   * `failures` 里，外壳合并成一条提示；有打开密码的不算打不开，经 `passwords` 问密码，别的不等它。只有整件事做
+   * 不成时才拒绝（比如这台电脑上的 WebView2 太旧），
    * 原因由外壳告诉用户（用 `describeError` 取文字）。宿主没有这一项时，拖进窗口的文件只是被拦下，不会打开。
    */
   openDroppedFiles?(files: readonly File[]): Promise<DroppedFilesResult>;
@@ -165,6 +166,8 @@ export interface EditorHost {
   onBarcodeIssues?(listener: (report: BarcodeIssueReport) => void): () => void;
   /** 崩溃恢复（方案 9.3、《交互设计》6.9）。宿主没有这一项时外壳不问。 */
   readonly recovery?: RecoveryHost;
+  /** 打开有密码的文档时问密码（《交互设计》6.9）。宿主没有这一项时不问。 */
+  readonly passwords?: PasswordHost;
   /** 桌面主进程维护的本机印章、签名库。 */
   readonly stampLibrary?: StampLibrary;
   /** 偏好设置存在哪里（桌面应用里是主进程的 settings.json）。不给的话外壳退回本地存储 */
@@ -415,7 +418,10 @@ export type NewDocumentSource =
 export interface TemplateHost {
   /** 内置模板在前、用户自己的模板在后。 */
   list(): Promise<readonly TemplateEntry[]>;
-  /** 新建一份未命名的草稿并打开。内置模板的编号原样传回来，由主进程认出。 */
+  /**
+   * 新建一份未命名的草稿并打开。内置模板的编号原样传回来，由主进程认出。有打开密码的模板建好草稿之后经
+   * `passwords` 问密码。
+   */
   create(source: NewDocumentSource): Promise<void>;
   store(documentId: string, name: string, category: string): Promise<TemplateEntry>;
 }
@@ -478,6 +484,21 @@ export interface RecoveryHost {
   list(): Promise<readonly RecoverableDocument[]>;
   /** 用户答复了：重新打开 `ids` 这几份，其余的放弃。之后不再问。 */
   resolve(ids: readonly string[]): Promise<void>;
+}
+
+/** 一份等着输打开密码的文档。路径在主进程手里，界面只拿到号和文件名。 */
+export interface PasswordRequest {
+  readonly token: number;
+  readonly name: string;
+}
+
+export interface PasswordHost {
+  /** 有文档等着输密码时告诉 `listener`；订阅时已经在等的也按先后交过来。返回取消订阅的函数。 */
+  subscribe(listener: (request: PasswordRequest) => void): () => void;
+  /** 用这个密码打开，打开了的接进界面。密码不对时以 `E_PASSWORD_WRONG` 拒绝，这一份接着等。 */
+  open(token: number, password: string): Promise<void>;
+  /** 不开了。 */
+  cancel(token: number): void;
 }
 
 export interface HostNotice {

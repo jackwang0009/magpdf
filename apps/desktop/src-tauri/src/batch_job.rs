@@ -33,7 +33,7 @@ use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::app::{ENGINE_EVENT, Shell};
-use crate::template_library::DraftFile;
+use crate::template_library::{DraftFile, JOB_SOURCE};
 
 /// 任务做完之后结果怎么处理。
 pub(crate) enum JobResult {
@@ -223,7 +223,7 @@ pub(crate) async fn start_serial_batch(
 ) -> Result<u32, RpcError> {
     let shell = app.state::<Shell>();
     let draft = shell.templates.prepare_draft()?;
-    let source = draft.path.with_file_name("source.pdf");
+    let source = draft.path.with_file_name(JOB_SOURCE);
     let prepare = BatchPrepareParams {
         doc_id,
         path: source.to_string_lossy().into_owned(),
@@ -270,7 +270,7 @@ pub(crate) async fn start_split_grid(
     }
     let shell = app.state::<Shell>();
     let draft = shell.templates.prepare_draft()?;
-    let source = draft.path.with_file_name("source.pdf");
+    let source = draft.path.with_file_name(JOB_SOURCE);
     let extracted = shell
         .supervisor
         .request(
@@ -470,7 +470,8 @@ async fn follow(
     }
     match (ended, result) {
         ((Some(JobLine::Done { .. }), true), JobResult::Draft(draft)) => {
-            match shell.open(&draft.path).await {
+            // 任务做出来的结果没有打开密码
+            match shell.load(&draft.path, None, None).await {
                 Ok(document) => {
                     draft.keep();
                     emit(

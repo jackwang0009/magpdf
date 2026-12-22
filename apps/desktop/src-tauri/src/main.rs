@@ -16,6 +16,7 @@ mod export;
 mod host;
 mod leftover;
 mod optimize;
+mod password;
 mod printing;
 mod reveal;
 mod save_location;
