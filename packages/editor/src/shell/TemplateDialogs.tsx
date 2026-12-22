@@ -59,7 +59,10 @@ const NEW_GROUPS = [
 ] as const;
 type NewGroup = (typeof NEW_GROUPS)[number];
 
-/** 模板卡片：缩略图、名字、页面尺寸和页数，用户自己的模板再多一行分类。单击选中，双击或者按 Enter 新建。 */
+/**
+ * 模板卡片：缩略图、名字、页面尺寸和页数，用户自己的模板再多一行分类；套打模板在缩略图角上标“套打”。单击选中，
+ * 双击或者按 Enter 新建。
+ */
 function TemplateCard({
   item,
   selected,
@@ -99,6 +102,7 @@ function TemplateCard({
         ) : (
           <span className="mg-template-blank" />
         )}
+        {item.overlay ? <span className="mg-template-tag">{t.templates.overlayTag}</span> : null}
       </span>
       <span className="mg-template-card-name">{item.name}</span>
       <span className="mg-template-card-details">
@@ -117,7 +121,8 @@ function TemplateCard({
 /**
  * 新建 PDF（Ctrl+N，《交互设计》6.1）：左边是分组，右边是这一组的内容。“空白文档”选纸张尺寸（预设或自定义）、方向、
  * 页数；“内置模板”选软件自带的标签模板；“我的模板”搜索、选一份自己存的模板。Enter 新建，Esc 关闭，“新建”在这一组
- * 还没选好（纸张填错了、没选模板）时不能点。从内置模板新建成功后，在状态栏说接下来怎么做（`setStatusMessage`）。
+ * 还没选好（纸张填错了、没选模板）时不能点。从内置模板、套打模板新建成功后，在状态栏说一句接下来怎么做、要注意
+ * 什么（`setStatusMessage`）。
  */
 export function NewPdfDialog({
   templates,
@@ -144,10 +149,12 @@ export function NewPdfDialog({
   const builtinEntries = entries?.filter((entry) => entry.builtin) ?? [];
   const myEntries = entries?.filter((entry) => !entry.builtin) ?? [];
   const search = query.trim().toLowerCase();
-  // 搜索只搜“我的模板”；内置模板一共就几张，不用搜
+  // 搜索只搜“我的模板”；内置模板一共就几张，不用搜。搜“套打”找得到套打模板
   const matching = myEntries.filter(
     (entry) =>
-      entry.name.toLowerCase().includes(search) || entry.category.toLowerCase().includes(search),
+      entry.name.toLowerCase().includes(search) ||
+      entry.category.toLowerCase().includes(search) ||
+      (entry.overlay && t.templates.overlayTag.includes(search)),
   );
   const visible = isBuiltin ? builtinEntries : matching;
   const picked = picks[group.id] ?? null;
@@ -190,11 +197,14 @@ export function NewPdfDialog({
     setProblem(null);
     try {
       await templates.create(chosen);
-      // 内置模板新建出来的是一份等着改字段的标签：状态栏说接下来怎么做。我的模板、空白文档不说
+      // 内置模板新建出来的是一份等着改字段的标签：状态栏说接下来怎么做。套打模板说底图不打印。别的我的模板、
+      // 空白文档不说
       const made =
         chosen.kind === 'template' ? entries?.find((entry) => entry.id === chosen.id) : undefined;
       if (made?.builtin) {
         setStatusMessage(format(t.templates.createdFromBuiltin, { name: made.name }));
+      } else if (made?.overlay) {
+        setStatusMessage(format(t.templates.createdFromOverlay, { name: made.name }));
       }
       onClose();
     } catch (error) {

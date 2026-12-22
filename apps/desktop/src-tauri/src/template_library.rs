@@ -410,6 +410,7 @@ mod tests {
                 "builtin": true,
                 "pageCount": 2, "pageWidth": 283.5, "pageHeight": 283.5,
                 "thumbnail": "iVBORw0KGgo=",
+                "overlay": false,
             })
         );
         let user = TemplateEntry {
@@ -422,6 +423,7 @@ mod tests {
                 page_width: 100.0,
                 page_height: 150.0,
                 thumbnail: None,
+                overlay: false,
             },
         };
         assert_eq!(serde_json::to_value(&user).unwrap()["builtin"], false);

@@ -20,6 +20,7 @@ use magpdf_content::map::map_page;
 use magpdf_content::map::ops::{OpParams, compare_pages};
 use magpdf_content::pdf::object::{PdfObject, PdfStreamRef};
 use magpdf_content::pdf::ocg::reveal_view_layers;
+use magpdf_content::pdf::overlay::{OverlayLayerError, register};
 use magpdf_content::pdf::pages::{PageInfo, walk_pages};
 use pdfium_sys::{
     DetachedObject, Document, Library, Matrix, ObjectKind, Page, PageGeometry, PageObject, Rect,
@@ -32,6 +33,7 @@ use crate::component::{
 };
 use crate::image_component::{ImageAsset, ImageInfo, ImageKind, check_opacity};
 use crate::ocr_layer::{self, LayerError, OcrLayer, is_ocr_layer};
+use crate::overlay::is_backdrop;
 use crate::serial_component;
 use magpdf_components::template::Vars;
 
@@ -79,6 +81,8 @@ pub struct ObjectSummary {
     pub added: bool,
     /// MagPDF 写的 OCR 文字层（[`crate::ocr_layer`]）。看不见，点选、框选都跳过它。
     pub ocr_text: bool,
+    /// 套打底图（[`crate::overlay`]）：打印不出来、锁定，点选、框选都跳过它。
+    pub backdrop: bool,
 }
 
 /// 一页上的变化。
@@ -115,8 +119,14 @@ pub enum EditError {
     NothingToRedo,
     #[error("对象 {} 不存在", .0.0)]
     NoObject(ObjectId),
+    /// 锁定的对象（套打底图，[`crate::overlay`]）不能改：移动、改色、删除、调层级、拆开都不行。
+    #[error("底图是锁定的，不能修改")]
+    Locked,
     #[error("命令没有指定对象")]
     NoTarget,
+    /// 套打底图的图层没能登记进提取出的文件（[`magpdf_content::pdf::overlay::register`]），说明是给开发看的。
+    #[error("套打图层写不进文件：{0}")]
+    Layers(#[from] OverlayLayerError),
     /// 这一页重新生成内容流后对象会变，不能修改原有对象（方案 2.3 的降级）。
     #[error("第 {} 页不能修改原有对象：{reason}", .page + 1)]
     PageNotEditable { page: usize, reason: &'static str },
@@ -469,6 +479,30 @@ impl ZOrder {
                 }
                 arranged
             }
+        }
+    }
+}
+
+impl Atom {
+    /// 这一步要改的、原来就在页面上的对象（`forward` 为假是反着做）。插入、按撤销删除放回来的是新对象或者
+    /// 删掉时已经查过的对象。
+    fn changed_objects(&self, forward: bool) -> &[ObjectId] {
+        match self {
+            Self::Transform { id, .. }
+            | Self::SetMatrix { id, .. }
+            | Self::Fill { id, .. }
+            | Self::Opacity { id, .. }
+            | Self::Replace { id, .. } => std::slice::from_ref(id),
+            Self::Delete { id, .. } | Self::Explode { form: id, .. } if forward => {
+                std::slice::from_ref(id)
+            }
+            Self::Reorder { moved, .. } => moved,
+            Self::Delete { .. }
+            | Self::Explode { .. }
+            | Self::Insert { .. }
+            | Self::Rotate { .. }
+            | Self::Crop { .. }
+            | Self::Order { .. } => &[],
         }
     }
 }
@@ -943,6 +977,7 @@ impl<'lib> Session<'lib> {
         let mut pages: Vec<usize> = Vec::new();
         for id in &selected {
             let (page, _) = self.locate(*id)?;
+            self.ensure_unlocked(*id)?;
             if !pages.contains(&page) {
                 pages.push(page);
             }
@@ -956,7 +991,7 @@ impl<'lib> Session<'lib> {
         let mut atoms = Vec::new();
         for page in pages {
             let before = self.ids.get(&page).cloned().unwrap_or_default();
-            let after = op.arrange(&before, &selected);
+            let after = self.arrange_above_backdrop(page, op, &before, &selected)?;
             if after == before {
                 continue;
             }
@@ -1012,6 +1047,36 @@ impl<'lib> Session<'lib> {
         }
         self.record(label, atoms);
         Ok(log.finish(self.version))
+    }
+
+    /// 一页上按 `op` 挪过之后的顺序。底图（和它下面的东西）不动，别的对象只在底图上面排：置底、下移一层、
+    /// 指定位置最低到紧挨着底图上面。
+    fn arrange_above_backdrop(
+        &self,
+        page: usize,
+        op: ZOrder,
+        before: &[ObjectId],
+        selected: &BTreeSet<ObjectId>,
+    ) -> Result<Vec<ObjectId>> {
+        let page_obj = self.doc.keep_page(page)?;
+        let floor = (0..page_obj.object_count())
+            .rev()
+            .find(|&z| {
+                page_obj
+                    .object(z)
+                    .is_some_and(|object| is_backdrop(&object))
+            })
+            .map_or(0, |z| (z + 1).min(before.len()));
+        let (below, above) = before.split_at(floor);
+        let op = match op {
+            ZOrder::Index(index) => ZOrder::Index(index.saturating_sub(floor)),
+            other => other,
+        };
+        Ok(below
+            .iter()
+            .copied()
+            .chain(op.arrange(above, selected))
+            .collect())
     }
 
     /// 内容流里写下来的先后和页面上的一样吗：按现在的内容流重新解析一份这一页，逐个比对象的种类、包围盒和
@@ -1184,6 +1249,7 @@ impl<'lib> Session<'lib> {
         check_opacity(opacity).map_err(EditError::Component)?;
         self.doc.release_pages(KEPT_PAGES);
         for &id in ids {
+            self.ensure_unlocked(id)?;
             let (page, z) = self.locate(id)?;
             let page = self.doc.keep_page(page)?;
             let object = page.object(z).ok_or(EditError::NoObject(id))?;
@@ -1634,7 +1700,9 @@ impl<'lib> Session<'lib> {
         for &page in pages {
             out.import_page(&self.doc, page)?;
         }
-        Ok(out.save_to_vec(SaveFlags::NO_INCREMENTAL)?)
+        let bytes = out.save_to_vec(SaveFlags::NO_INCREMENTAL)?;
+        // 导入页面不带文档目录里的图层登记，套打底图要补上
+        Ok(register(&bytes)?.unwrap_or(bytes))
     }
 
     /// 删掉这几页（《接口协议》6.2 `page.delete`）：页面从页序里拿掉，还留在 PDFium 的文档里，撤销时放回原处
@@ -1796,6 +1864,7 @@ impl<'lib> Session<'lib> {
             )));
         }
         self.doc.release_pages(KEPT_PAGES);
+        self.ensure_unlocked(id)?;
         let (page, z) = self.locate(id)?;
         if !self.created.contains(&id)
             && let Some(reason) = self.check_fidelity(page)?
@@ -1890,6 +1959,7 @@ impl<'lib> Session<'lib> {
     pub fn update_component(&mut self, id: ObjectId, spec: &ComponentSpec) -> Result<Change> {
         spec.validate().map_err(EditError::Component)?;
         self.doc.release_pages(KEPT_PAGES);
+        self.ensure_unlocked(id)?;
         let (page, z) = self.locate(id)?;
         if !self.created.contains(&id)
             && let Some(reason) = self.check_fidelity(page)?
@@ -1960,10 +2030,11 @@ impl<'lib> Session<'lib> {
             return Err(EditError::NoTarget);
         }
         self.doc.release_pages(KEPT_PAGES);
-        // 先确认对象都在、所在的页都能改，再动文档。只动了本次会话新加的对象的页不用校验。
+        // 先确认对象都在、都没锁定、所在的页都能改，再动文档。只动了本次会话新加的对象的页不用校验。
         let mut pages: Vec<usize> = Vec::new();
         for id in &targets {
             let (page, _) = self.locate(*id)?;
+            self.ensure_unlocked(*id)?;
             if !pages.contains(&page) && !self.created.contains(id) {
                 pages.push(page);
             }
@@ -2039,8 +2110,25 @@ impl<'lib> Session<'lib> {
         Ok(merged.finish(self.version))
     }
 
+    /// 锁定的对象（套打底图，[`crate::overlay`]）一样也改不了。改原有对象的每一步都在 [`Session::apply`]
+    /// 里过这一关，哪个命令都漏不掉；会先报别的错（不是文字、不是组件……）的命令另外在开头查一次。
+    fn ensure_unlocked(&self, id: ObjectId) -> Result<()> {
+        let (page, z) = self.locate(id)?;
+        let page_obj = self.doc.keep_page(page)?;
+        if page_obj
+            .object(z)
+            .is_some_and(|object| is_backdrop(&object))
+        {
+            return Err(EditError::Locked);
+        }
+        Ok(())
+    }
+
     /// 正向（`forward` 为真）或反向执行一步，并把变化记进 `log`。
     fn apply(&mut self, atom: &mut Atom, forward: bool, log: &mut ChangeLog) -> Result<()> {
+        for &id in atom.changed_objects(forward) {
+            self.ensure_unlocked(id)?;
+        }
         match atom {
             Atom::Transform {
                 id,
@@ -2707,6 +2795,7 @@ fn summary(
 ) -> ObjectSummary {
     let bounds = object.bounds();
     let ocr_text = is_ocr_layer(object);
+    let backdrop = is_backdrop(object);
     let component = ComponentSpec::read(object);
     let substituted = component.as_ref().and_then(|_| Substitution::read(object));
     ObjectSummary {
@@ -2715,12 +2804,13 @@ fn summary(
         z,
         kind: object.kind(),
         bounds,
-        pickable: !ocr_text && !skipped_when_picking(object, bounds, page_box),
+        pickable: !ocr_text && !backdrop && !skipped_when_picking(object, bounds, page_box),
         component,
         substituted,
         image: ImageInfo::read(object),
         added,
         ocr_text,
+        backdrop,
     }
 }
 

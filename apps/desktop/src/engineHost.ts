@@ -9,6 +9,8 @@ import type {
   DocInfo,
   DocSaveResult,
   EditResult,
+  OverlayBase,
+  OverlayBasePage,
   PageExtractResult,
   PrintCheck,
   PrintPreview,
@@ -48,6 +50,10 @@ export function createEngineHost(): EngineSession | null {
             },
       ),
     storeTemplate: (docId, name, category) => invoke('store_template', { docId, name, category }),
+    // 套打模板：底图文件是主进程弹对话框选的，记着路径，界面只说要看第几页、怎么裁、缩放多少
+    pickOverlayBase: () => invoke<OverlayBase | null>('overlay_pick_base'),
+    overlayBasePage: (page) => invoke<OverlayBasePage>('overlay_base_page', { page }),
+    createOverlay: (cut) => invoke<DocInfo>('overlay_create', { cut }),
     // 偏好设置在主进程的 settings.json 里；改了撤销步数、恢复文件间隔时主进程告诉引擎
     settings: {
       get: () => invoke<AppSettings>('settings_get'),

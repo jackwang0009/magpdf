@@ -172,6 +172,7 @@ error_codes! {
     SignedFullSave = 2008, "E_SIGNED_FULL_SAVE", "已签名的文档不能完整重写";
     VersionConflict = 3001, "E_VERSION_CONFLICT", "文档已经被别的操作修改";
     ObjectNotFound = 3002, "E_OBJECT_NOT_FOUND", "对象不存在";
+    ObjectLocked = 3003, "E_OBJECT_LOCKED", "对象已锁定，不能修改";
     PageOverlayOnly = 3004, "E_PAGE_OVERLAY_ONLY", "页面保真校验未通过，只能叠加内容";
     InvalidArgument = 3005, "E_INVALID_ARGUMENT", "参数不合法";
     /// 瓦片的代数对不上：槽位已被复用（《接口协议》3.3，主进程转成 HTTP 410）。
@@ -228,6 +229,12 @@ names! {
         DOC_CREATE_BUILTIN = "doc.createBuiltin";
         /// 主进程用：列出内置模板，没有参数，返回 [`BuiltinTemplate`] 的数组，顺序固定。
         TEMPLATE_BUILTINS = "template.builtins";
+        /// 主进程用：读一份要当套打底图的文件（PDF 或者图片），给出这一页的尺寸和预览图，参数见
+        /// [`OverlayBasePageParams`]。不打开成文档。
+        OVERLAY_BASE_PAGE = "overlay.basePage";
+        /// 主进程用：把底图裁好、校正好尺寸，放进“只显示不打印”的图层，做成一页的 PDF 写到草稿路径，参数见
+        /// [`DocCreateOverlayParams`]。
+        DOC_CREATE_OVERLAY = "doc.createOverlay";
         DOC_CLOSE = "doc.close";
         DOC_SAVE = "doc.save";
         DOC_SNAPSHOT = "doc.snapshot";
@@ -463,6 +470,9 @@ pub struct TemplatePreview {
     pub page_width: f32,
     pub page_height: f32,
     pub thumbnail: Option<String>,
+    /// 套打模板：文档里有套打底图（方案 10.6）。以前存的模板没有这一项，算不是。
+    #[serde(default)]
+    pub overlay: bool,
 }
 
 // ---- 内置模板（方案 11.7，《货代业务规则》第 2 节）----
@@ -488,6 +498,83 @@ pub struct BuiltinTemplate {
 pub struct DocCreateBuiltinParams {
     pub path: String,
     pub id: String,
+}
+
+// ---- 套打（方案 10.6，《文件私有数据格式规范》第 6 节）----
+//
+// 底图是空白单据的扫描件或 PDF 的一页，放在页面最底下、锁定，在“只显示不打印”的可选内容组里。底图只在新建的时候
+// 做一次：裁剪、校正尺寸都在对话框里定好，再一次写进新文档，之后不能改。对象摘要里用 [`ObjectSummary::backdrop`]
+// 标出来（不叫 overlay，免得和 [`Fidelity::OverlayOnly`]“只能叠加内容”混）。
+
+/// 预览图长边最多多少像素。
+pub const OVERLAY_PREVIEW_MAX_SIDE: u32 = 4000;
+
+/// 引擎方法 `overlay.basePage` 的参数。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayBasePageParams {
+    pub path: String,
+    /// 第几页（从 0 数）。图片只有第 0 页。
+    pub page: u32,
+    /// 预览图长边的像素数，1 到 [`OVERLAY_PREVIEW_MAX_SIDE`]。
+    pub max_side: u32,
+}
+
+/// 要当底图的那一页（引擎方法 `overlay.basePage` 的返回值，主进程原样交给界面）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct OverlayBasePage {
+    /// 文件一共几页，图片是 1。
+    pub page_count: u32,
+    /// 这是第几页（从 0 数）。
+    pub page: u32,
+    /// 显示出来的宽、高（pt）：按页面旋转、可见区域算好。
+    pub page_width: f32,
+    pub page_height: f32,
+    /// 尺寸是猜的：图片文件里没有写分辨率（或者写的是没有意义的默认值），先按长边 297 mm 算。界面提醒用户校正。
+    pub size_guessed: bool,
+    /// 预览图的像素宽、高。
+    pub width: u32,
+    pub height: u32,
+    /// 预览图，PNG 的 Base64。
+    pub png: String,
+}
+
+/// 用户在系统对话框里选的底图（主进程命令 `overlay_pick_base` 的返回值）。路径留在主进程手里，界面只知道文件名。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct OverlayBase {
+    /// 文件名，不带目录。
+    pub name: String,
+    /// 第一页。
+    pub first: OverlayBasePage,
+}
+
+/// 底图怎么取：哪一页、留下哪一块、放大多少。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct OverlayBaseCut {
+    /// 第几页（从 0 数）。
+    pub page: u32,
+    /// 留下的那一块 `[x, y, 宽, 高]`（pt）：显示出来的页面，左上角为原点，y 向下，校正尺寸之前。
+    pub crop: [f32; 4],
+    /// 尺寸校正：实际长度是文件里长度的几倍，1 是不校正。新文档的页面是裁剪之后的宽、高乘上它。
+    pub scale: f32,
+}
+
+/// 引擎方法 `doc.createOverlay` 的参数。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocCreateOverlayParams {
+    /// 写到哪里（主进程的草稿路径）。
+    pub path: String,
+    /// 底图文件。
+    pub source: String,
+    #[serde(flatten)]
+    pub cut: OverlayBaseCut,
 }
 
 /// `doc.open` 的返回值。
@@ -848,7 +935,8 @@ pub struct ObjectSummary {
     pub bbox: Option<[f32; 4]>,
     /// 页内层级，0 在最下面。
     pub z: u32,
-    /// 原型还没有锁定功能，恒为 false。
+    /// 锁定的对象不能改，改它的命令报 `E_OBJECT_LOCKED`。现在只有套打底图（[`Self::backdrop`]）是锁定的，
+    /// 图层面板里的锁定只在界面里，不写进文件。
     pub locked: bool,
     /// 在画布上点选、框选时算不算数（方案 4.3）：不可见文字、完全透明的对象、铺满页面的白色底块为 false。
     /// 这些对象仍然列出来，可以在图层面板里选中。《接口协议》5.3 里还没有这个字段：界面在本地按包围盒
@@ -869,6 +957,10 @@ pub struct ObjectSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub ocr_text: Option<bool>,
+    /// 套打底图（方案 10.6）时为 true，否则省略：只在屏幕上显示，打印时不输出；锁定，画布上点不中。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub backdrop: Option<bool>,
 }
 
 // ---- 组件（《接口协议》6.3）----

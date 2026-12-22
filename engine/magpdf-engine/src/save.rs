@@ -33,6 +33,7 @@ use std::sync::Arc;
 
 use magpdf_content::PdfDocument;
 use magpdf_content::pdf::object::{PdfDict, PdfObject};
+use magpdf_content::pdf::overlay::{OverlayLayerError, register};
 use magpdf_content::pdf::pages::walk_pages;
 use magpdf_content::pdf::writer::IncrementalWriter;
 use magpdf_content::rewrite::{reachable_objects, save_reachable};
@@ -83,6 +84,9 @@ pub enum SaveError {
     /// 改过的页序写不进这份文件（[`apply_page_order`]），说明是给开发看的。
     #[error("页面的先后写不进文件：{0}")]
     PageTree(String),
+    /// 套打底图的图层没能登记进文件（[`register`]），说明是给开发看的。
+    #[error("套打图层写不进文件：{0}")]
+    Layers(#[from] OverlayLayerError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -155,16 +159,21 @@ pub fn incremental_save(
     })
 }
 
-/// PDFium 完整存一份；改过页序时按页序重写页树。
+/// PDFium 完整存一份；改过页序时按页序重写页树，再补登记套打底图的图层。两种保存都从这里走。
 fn written_in_order(
     doc: &Document<'_>,
     order: Option<&[usize]>,
 ) -> Result<Arc<Vec<u8>>, SaveError> {
     let written = Arc::new(doc.save_to_vec(SaveFlags::NO_INCREMENTAL)?);
-    match order {
-        Some(order) => apply_page_order(&written, order),
-        None => Ok(written),
-    }
+    let written = match order {
+        Some(order) => apply_page_order(&written, order)?,
+        None => written,
+    };
+    // 页序写好之后再登记：删掉的页上的底图不算
+    Ok(match register(&written)? {
+        Some(registered) => Arc::new(registered),
+        None => written,
+    })
 }
 
 /// 存出来的文件重新打开之后，页数对得上；改过页序的话，每一页的尺寸也和按页序排的那一页一样。

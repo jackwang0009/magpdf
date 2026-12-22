@@ -20,7 +20,8 @@ bbox?: [number, number, number, number] | null,
  */
 z: number, 
 /**
- * 原型还没有锁定功能，恒为 false。
+ * 锁定的对象不能改，改它的命令报 `E_OBJECT_LOCKED`。现在只有套打底图（[`Self::backdrop`]）是锁定的，
+ * 图层面板里的锁定只在界面里，不写进文件。
  */
 locked: boolean, 
 /**
@@ -42,4 +43,8 @@ comp?: ComponentInfo | null, image?: ImageInfo,
 /**
  * MagPDF 写的 OCR 文字层（`/Role (OCRText)`）时为 true，否则省略。《接口协议》5.3 里还没有这个字段。
  */
-ocrText?: boolean, };
+ocrText?: boolean, 
+/**
+ * 套打底图（方案 10.6）时为 true，否则省略：只在屏幕上显示，打印时不输出；锁定，画布上点不中。
+ */
+backdrop?: boolean, };

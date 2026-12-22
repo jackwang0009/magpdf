@@ -43,7 +43,8 @@ impl RenderStyle {
     }
 
     /// PDFium 的渲染标志。总是按打印输出画（带 `FPDF_PRINTING`：批注没有“打印”标志的不画），预览和打印一样。
-    /// 不打印的图层（`/PrintState /OFF`）这一版不处理（方案里是 P3）。
+    /// 带了 `FPDF_PRINTING`，PDFium 照可选内容组的打印状态画：打印时关掉的图层（`/PrintState /OFF`，比如套打底图，
+    /// 见 `magpdf-content` 的 `pdf::overlay`）不画。
     pub fn flags(self) -> RenderFlags {
         let mut flags = RenderFlags::PRINTING;
         if self.annotations {

@@ -15,6 +15,9 @@ pub mod fonts;
 mod freight_component;
 pub mod image_component;
 pub mod ocr_layer;
+pub mod overlay;
+#[cfg(test)]
+mod overlay_tests;
 pub mod roundtrip;
 pub mod save;
 pub mod scan_page;

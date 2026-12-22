@@ -522,6 +522,7 @@ impl Session<'_> {
     /// 这一页不能改原有对象是 [`EditError::PageNotEditable`]。
     pub fn explode_form(&mut self, id: ObjectId) -> Result<(Vec<ObjectId>, Change)> {
         self.doc.release_pages(KEPT_PAGES);
+        self.ensure_unlocked(id)?;
         let (page, z) = self.locate(id)?;
         // 和别的修改命令一样：这一页要先过保真校验。拆开要重新生成整页的内容流，所以本次会话新加的 Form
         // 也不例外。

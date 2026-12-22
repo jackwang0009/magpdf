@@ -55,8 +55,10 @@ interface LayerRowProps {
   readonly hidden: boolean;
   /** 锁着：文件里本来就锁着，或者在这里锁的 */
   readonly locked: boolean;
-  /** 文件里本来就锁着的（模拟文档的数据），这里解不开 */
+  /** 文件里本来就锁着的（套打底图、模拟文档的数据），这里解不开 */
   readonly lockedInFile: boolean;
+  /** 套打底图：后面带“不打印”的小标签 */
+  readonly backdrop: boolean;
   readonly draggable: boolean;
   /** 拖着的东西要放在这一行的上面（下面）时的提示线的类名，没有就是空串 */
   readonly marker: string;
@@ -76,6 +78,7 @@ const LayerRow = memo(function LayerRow({
   hidden,
   locked,
   lockedInFile,
+  backdrop,
   draggable,
   marker,
   actions,
@@ -86,6 +89,7 @@ const LayerRow = memo(function LayerRow({
       <span className="mg-layer-name" title={label}>
         {label}
       </span>
+      {backdrop ? <span className="mg-layer-badge">{t.overlay.noPrint}</span> : null}
     </>
   );
   return (
@@ -110,8 +114,12 @@ const LayerRow = memo(function LayerRow({
         className={`mg-layer-toggle${locked ? ' mg-locked' : ' mg-off'}`}
         aria-pressed={locked}
         aria-label={`${locked ? t.layers.unlock : t.layers.lockLayer} ${label}`}
-        title={`${locked ? t.layers.unlock : t.layers.lockLayer}（${t.layers.sessionOnly}）`}
-        // 文件里本来就锁着的（模拟文档的数据）这里解不开
+        title={
+          backdrop
+            ? t.overlay.backdropLocked
+            : `${locked ? t.layers.unlock : t.layers.lockLayer}（${t.layers.sessionOnly}）`
+        }
+        // 文件里本来就锁着的这里解不开
         disabled={lockedInFile}
         onClick={() => actions.setLocked(id, !locked)}
       >
@@ -209,10 +217,14 @@ export function LayersPanel() {
       dragging.current = null;
       setDrop(null);
     };
+    /** 套打底图垫在最下面：别的图层放不到它下面 */
+    const belowBackdrop = (target: DropTarget) =>
+      !target.above &&
+      latest().page?.objects.find((object) => object.id === target.id)?.backdrop === true;
     /** 拖的这几个对象放到 `target` 那一行的上面或下面。 */
     const dropOn = (moving: readonly string[], target: DropTarget) => {
       const { page } = latest();
-      if (!documentId || !page || moving.includes(target.id)) return;
+      if (!documentId || !page || moving.includes(target.id) || belowBackdrop(target)) return;
       const moved = new Set(moving);
       // 没被拖的对象从下往上数，target 在第几个；放在它上面就是它后面那个位置
       const others = page.objects.filter((object) => !moved.has(object.id));
@@ -276,9 +288,13 @@ export function LayersPanel() {
       dragOver: (event, id) => {
         const moving = dragging.current;
         if (!moving || moving.includes(id)) return;
+        const over = above(event);
+        if (belowBackdrop({ id, above: over })) {
+          setDrop(null);
+          return;
+        }
         event.preventDefault();
         if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
-        const over = above(event);
         setDrop((now) => (now?.id === id && now.above === over ? now : { id, above: over }));
       },
       drop: (event, id) => {
@@ -347,6 +363,7 @@ export function LayersPanel() {
                 hidden={hidden.has(object.id)}
                 locked={isLocked(object)}
                 lockedInFile={Boolean(object.locked)}
+                backdrop={object.backdrop === true}
                 draggable={draggable}
                 marker={
                   drop?.id === object.id ? (drop.above ? 'mg-drop-above' : 'mg-drop-below') : ''

@@ -5,6 +5,8 @@
 
 use pdfium_sys::{Matrix, ObjectKind, Page, PageObject, Rect, TextRenderMode};
 
+use crate::overlay::is_backdrop;
+
 /// 图像加起来盖住可见区域的这么大比例以上，才算“盖住大部分面积”。分条扫描的页（一页由几张横条图像
 /// 拼成）按面积加起来算。
 const COVERAGE: f32 = 0.6;
@@ -45,7 +47,8 @@ pub fn classify(page: &Page<'_>) -> PageKind {
         let Some(object) = page.object(z) else {
             continue;
         };
-        if visit(&object, None, page_box, &mut tally, 0).is_err() {
+        // 套打底图是拿来对位置的空白单据，不当扫描页去识别
+        if is_backdrop(&object) || visit(&object, None, page_box, &mut tally, 0).is_err() {
             return PageKind::Regular;
         }
     }

@@ -8,7 +8,13 @@ import type { PageObject } from '../document/types';
 import { t } from '../i18n';
 import { editorStore } from '../store/editorStore';
 import { EditorHostContext } from './editorHost';
-import type { DiagnosticsHost, EditorHost, PrintHost } from './editorHost';
+import type {
+  DiagnosticsHost,
+  EditorHost,
+  OverlayHost,
+  PrintHost,
+  TemplateHost,
+} from './editorHost';
 import { MenuBar } from './MenuBar';
 import { ShellContext } from './shellContext';
 import type { ShellCommands } from './shellContext';
@@ -285,6 +291,70 @@ describe('菜单栏：打印', () => {
   it('没有宿主（浏览器里直接看界面）：灰着', () => {
     const view = openFileMenu(null, []);
     expect(item(view, t.menuItems.print).disabled).toBe(true);
+  });
+});
+
+describe('菜单栏：新建套打模板', () => {
+  function openFileMenu(host: EditorHost | null, run: string[]): HTMLDivElement {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    const commands = {
+      run: (command: string) => {
+        run.push(command);
+        return true;
+      },
+    } as unknown as ShellCommands;
+    act(() =>
+      root!.render(
+        <ShellContext.Provider value={commands}>
+          <EditorHostContext.Provider value={host}>
+            <MenuBar workspace="freight" showRulers showFrameStats={false} />
+          </EditorHostContext.Provider>
+        </ShellContext.Provider>,
+      ),
+    );
+    const menu = [...container.querySelectorAll<HTMLButtonElement>('.mg-menu')].find(
+      (button) => button.textContent === t.menu.file,
+    )!;
+    act(() => menu.click());
+    return container;
+  }
+
+  const templates: TemplateHost = {
+    list: () => Promise.resolve([]),
+    create: () => Promise.resolve(),
+    store: () => Promise.reject(new Error('用不到')),
+  };
+  const overlay: OverlayHost = {
+    pickBase: () => Promise.resolve(null),
+    basePage: () => Promise.reject(new Error('用不到')),
+    create: () => Promise.resolve(),
+  };
+
+  it('宿主能做套打模板：在“存储为模板…”下面，没开着文档也能点，点了交给外壳', () => {
+    const run: string[] = [];
+    const view = openFileMenu({ ...engineHost, templates, overlay }, run);
+    const labels = [...view.querySelectorAll('.mg-menu-popup .mg-menu-label')].map(
+      (label) => label.textContent,
+    );
+    expect(labels[labels.indexOf(t.menuItems.saveTemplate) + 1]).toBe(t.menuItems.newOverlay);
+    act(() => item(view, t.menuItems.newOverlay).click());
+    expect(run).toEqual(['file.newOverlay']);
+    act(() => root?.unmount());
+    container?.remove();
+    act(() => editorStore.getState().closeDocument('menu-doc'));
+    const empty = openFileMenu({ ...engineHost, overlay }, []);
+    expect(item(empty, t.menuItems.newOverlay).disabled).toBe(false);
+  });
+
+  it('宿主不能做套打模板、没有宿主：菜单里没有这一项', () => {
+    for (const host of [{ ...engineHost, templates }, null]) {
+      const view = openFileMenu(host, []);
+      expect(item(view, t.menuItems.newOverlay)).toBeUndefined();
+      act(() => root?.unmount());
+      container?.remove();
+    }
   });
 });
 

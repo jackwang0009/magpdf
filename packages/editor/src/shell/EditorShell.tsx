@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DockviewApi, IDockviewPanel } from 'dockview-react';
+import type { OverlayBase } from '@magpdf/protocol';
 import { cssVar } from '@magpdf/ui';
 import { runBenchmark } from '../canvas/benchmark';
 import type { BenchmarkResult } from '../canvas/benchmark';
@@ -51,6 +52,7 @@ import { ShellContext } from './shellContext';
 import type { ShellCommands } from './shellContext';
 import { StatusBar } from './StatusBar';
 import { BatchDialog } from './BatchDialog';
+import { OverlayDialog } from './OverlayDialog';
 import { PrintDialog } from './PrintDialog';
 import { SeamDeleteDialog } from './SeamDeleteDialog';
 import { SplitDialog } from './SplitDialog';
@@ -190,6 +192,10 @@ export function EditorShell({
     | { readonly mode: 'store'; readonly id: string; readonly name: string }
     | null
   >(null);
+  // 套打模板：系统对话框里选好底图之后，才弹出裁剪、校正的对话框。`pickingBase` 防止系统对话框还没返回时
+  // 又点一次菜单
+  const [overlayBase, setOverlayBase] = useState<OverlayBase | null>(null);
+  const pickingBase = useRef(false);
   useEffect(() => {
     const recovery = host?.recovery;
     if (!recovery) return undefined;
@@ -448,6 +454,26 @@ export function EditorShell({
               name: document.snapshot.name.replace(/\.pdf$/i, ''),
             });
           }
+          return true;
+        }
+        case 'file.newOverlay': {
+          const overlay = host?.overlay;
+          if (!overlay || pickingBase.current) return true;
+          const id = store.getState().activeDocumentId;
+          if (id) canvasRegistry.get(id)?.commitTextEdit();
+          pickingBase.current = true;
+          overlay
+            .pickBase()
+            .then((base) => {
+              if (base) setOverlayBase(base);
+            })
+            .catch((error: unknown) => {
+              const message = describeError(error);
+              setNotices((pending) => [...pending, { kind: 'error', message }]);
+            })
+            .finally(() => {
+              pickingBase.current = false;
+            });
           return true;
         }
         case 'file.batch': {
@@ -915,6 +941,19 @@ export function EditorShell({
                 store.getState().setStatusMessage(format(t.templates.saved, { name: entry.name }));
                 setTemplateDialog(null);
               }}
+            />
+          ) : null}
+          {host?.overlay && overlayBase ? (
+            <OverlayDialog
+              overlay={host.overlay}
+              base={overlayBase}
+              onCreated={() => {
+                setOverlayBase(null);
+                // 接下来要往单据的格子里放组件
+                store.getState().setComponentPanelMode('expanded');
+                store.getState().setStatusMessage(t.overlay.created);
+              }}
+              onClose={() => setOverlayBase(null)}
             />
           ) : null}
           {host?.batch && batchDocument ? (

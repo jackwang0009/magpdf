@@ -8,6 +8,22 @@ export type ZOrderOp = 'forward' | 'backward' | 'front' | 'back';
 export type ZOrderTarget = ZOrderOp | { readonly index: number };
 
 /**
+ * 和 {@link arrangeZOrder} 一样，但 `isFloor` 认出的那些（套打底图）一直垫在最下面：它们自己不挪，别的对象
+ * 也挪不到它们下面（置于底层、下移一层、拖到某一层，最低都在它们上面一层）。规则和引擎一样。
+ */
+export function arrangeZOrderAbove<T>(
+  order: readonly T[],
+  selected: ReadonlySet<T>,
+  op: ZOrderTarget,
+  isFloor: (item: T) => boolean,
+): T[] {
+  const floor = order.filter(isFloor);
+  const rest = order.filter((item) => !isFloor(item));
+  const target = typeof op === 'object' ? { index: op.index - floor.length } : op;
+  return [...floor, ...arrangeZOrder(rest, selected, target)];
+}
+
+/**
  * 一页从下到上的对象 `order` 里，把 `selected` 这几个按 `op` 挪过之后的顺序。规则和引擎一样：
  * 没选中的对象之间先后不变；上移、下移一层时挨着的几个选中对象一起动，已经到头的不动。
  */

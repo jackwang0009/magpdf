@@ -508,3 +508,77 @@ describe('图层面板：右键拆开内容组', () => {
     expect(explodeItem()!.disabled).toBe(true);
   });
 });
+
+describe('图层面板：套打底图', () => {
+  /** 会话给出的样子：铺满页面、锁定、点不到，在最下面 */
+  const backdrop: PageObject = {
+    id: 'bg',
+    type: 'image',
+    name: t.overlay.backdropName,
+    bbox: box,
+    locked: true,
+    pickable: false,
+    backdrop: true,
+  };
+  beforeEach(() => {
+    act(() => {
+      const state = editorStore.getState();
+      const snapshot = state.documents['layers-doc']!.snapshot;
+      state.updateSnapshot('layers-doc', {
+        ...snapshot,
+        pages: [{ ...snapshot.pages[0]!, objects: [backdrop, ...objects] }],
+      });
+    });
+  });
+  const backdropRow = (view: HTMLElement) => row(view, t.overlay.backdropName);
+  const toggles = (li: HTMLElement) => [
+    ...li.querySelectorAll<HTMLButtonElement>('.mg-layer-toggle'),
+  ];
+
+  it('带“不打印”标记；锁定解不开；看得见看不见可以开关；点不中、拖不动', () => {
+    const view = render();
+    const li = backdropRow(view);
+    expect(li.querySelector('.mg-layer-badge')?.textContent).toBe(t.overlay.noPrint);
+    expect(view.querySelectorAll('.mg-layer-badge')).toHaveLength(1);
+    const [eye, lock] = toggles(li);
+    expect(lock!.disabled).toBe(true);
+    expect(lock!.title).toBe(t.overlay.backdropLocked);
+    expect(li.querySelector('button.mg-layer')).toBeNull();
+    act(() => eye!.click());
+    expect(editorStore.getState().documents['layers-doc']!.hidden).toEqual(['bg']);
+  });
+
+  it('别的图层拖不到底图下面：下半行不让放；上半行放在它上面一层', () => {
+    const { host, calls } = recordingHost();
+    const view = render(host);
+    const target = backdropRow(view);
+    target.getBoundingClientRect = () => ({ top: 100, height: 20 }) as DOMRect;
+    const handle = row(view, '框 c').querySelector('button.mg-layer')!;
+    fire(handle, 'dragstart');
+    fire(target, 'dragover', 116);
+    expect(target.className).not.toContain('mg-drop-below');
+    fire(target, 'drop', 116);
+    fire(handle, 'dragend');
+    expect(calls).toEqual([]);
+
+    drag(view, '框 c', t.overlay.backdropName, true);
+    expect(calls).toEqual([[['c'], { index: 1 }]]);
+  });
+
+  it('模拟文档里拖到最下面的图层下边，就是紧挨着底图上面', () => {
+    const view = render();
+    drag(view, '框 c', '框 a', false);
+    expect(order()).toEqual(['bg', 'c', 'a', 'b']);
+  });
+
+  it('右键菜单里删除、拆开都是灰的', () => {
+    const { host, deletions } = recordingHost();
+    host.documentEditor('layers-doc')!.explodeForm = () => undefined;
+    const view = render(host);
+    fire(backdropRow(view), 'contextmenu');
+    const items = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
+    expect(items.map((item) => item.disabled)).toEqual([true, true]);
+    act(() => items[0]!.click());
+    expect(deletions).toEqual([]);
+  });
+});

@@ -2,7 +2,13 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
-import type { CheckedBarcode, PrinterCapabilities, PrinterInfo } from '@magpdf/protocol';
+import type {
+  CheckedBarcode,
+  OverlayBase,
+  OverlayBaseCut,
+  PrinterCapabilities,
+  PrinterInfo,
+} from '@magpdf/protocol';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { canvasRegistry } from '../canvas/canvasController';
 import type { CanvasController } from '../canvas/canvasController';
@@ -20,6 +26,7 @@ import type {
   BarcodeIssueReport,
   EditorHost,
   NewDocumentSource,
+  OverlayHost,
   PrintHost,
   TemplateEntry,
   TemplateHost,
@@ -519,6 +526,7 @@ describe('外壳：新建对话框', () => {
     name: '箱唛（主唛、侧唛）',
     category: '标签',
     builtin: true,
+    overlay: false,
     pageCount: 2,
     pageWidth: 283.46,
     pageHeight: 283.46,
@@ -1539,5 +1547,101 @@ describe('外壳：关于和诊断包', () => {
     const dialog = document.querySelector('.mg-diagnostics-dialog')!;
     act(() => dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
     expect(dialog.textContent).toContain(t.diagnostics.attachUnsaved);
+  });
+});
+
+describe('外壳：新建套打模板', () => {
+  const BASE: OverlayBase = {
+    name: '提单.pdf',
+    first: {
+      pageCount: 1,
+      page: 0,
+      pageWidth: 600,
+      pageHeight: 800,
+      sizeGuessed: false,
+      width: 6,
+      height: 8,
+      png: 'AAAA',
+    },
+  };
+
+  function overlayHost(pick: () => Promise<OverlayBase | null>) {
+    const cuts: OverlayBaseCut[] = [];
+    const overlay: OverlayHost = {
+      pickBase: pick,
+      basePage: () => Promise.reject(new Error('这个用例用不到')),
+      create: (cut) => {
+        cuts.push(cut);
+        return Promise.resolve();
+      },
+    };
+    return { overlay, cuts };
+  }
+
+  /** 点开“文件”菜单里的“新建套打模板…”。 */
+  async function chooseNewOverlay() {
+    const menu = [...document.querySelectorAll<HTMLButtonElement>('.mg-menu')].find(
+      (button) => button.textContent === t.menu.file,
+    )!;
+    act(() => menu.click());
+    const entry = [...document.querySelectorAll<HTMLButtonElement>('.mg-menu-item')].find(
+      (button) => button.querySelector('.mg-menu-label')?.textContent === t.menuItems.newOverlay,
+    )!;
+    act(() => entry.click());
+    await settle();
+  }
+
+  const overlayDialog = () => document.querySelector('.mg-overlay-dialog');
+
+  it('正在编辑的文字先提交，选好底图弹出对话框；建好之后展开组件面板、状态栏说底图不打印', async () => {
+    const store = createEditorStore();
+    store.getState().openDocument(snapshot('engine-1'));
+    const { overlay, cuts } = overlayHost(() => Promise.resolve(BASE));
+    await mount({ host: { ...hostWith(undefined, ['engine-1']), overlay }, store });
+    act(() => store.getState().setComponentPanelMode('collapsed'));
+    const commit = vi.fn();
+    canvasRegistry.set('engine-1', { commitTextEdit: commit } as unknown as CanvasController);
+
+    await chooseNewOverlay();
+    canvasRegistry.delete('engine-1');
+    expect(commit).toHaveBeenCalledTimes(1);
+    expect(overlayDialog()?.textContent).toContain('提单.pdf');
+
+    const create = overlayDialog()!.querySelector<HTMLButtonElement>(
+      '.mg-overlay-actions button[type="submit"]',
+    )!;
+    act(() => create.click());
+    await settle();
+    expect(cuts).toEqual([{ page: 0, crop: [0, 0, 600, 800], scale: 1 }]);
+    expect(overlayDialog()).toBeNull();
+    expect(store.getState().componentPanelMode).toBe('expanded');
+    expect(store.getState().statusMessage?.text).toBe(t.overlay.created);
+  });
+
+  it('在系统对话框里取消什么也不弹；文件读不了时弹出原因', async () => {
+    let answer: () => Promise<OverlayBase | null> = () => Promise.resolve(null);
+    const { overlay } = overlayHost(() => answer());
+    await mount({ host: { ...hostWith(undefined, []), overlay }, store: createEditorStore() });
+    await chooseNewOverlay();
+    expect(overlayDialog()).toBeNull();
+    expect(document.querySelector('.mg-notice')).toBeNull();
+
+    const reason = '这份 PDF 设了打开密码，不能当底图';
+    answer = () => Promise.reject({ code: 2002, message: reason });
+    await chooseNewOverlay();
+    expect(overlayDialog()).toBeNull();
+    expect(document.querySelector('.mg-notice-message')?.textContent).toBe(reason);
+  });
+
+  it('系统对话框还没返回时再点菜单，不会开第二个', async () => {
+    let picks = 0;
+    const { overlay } = overlayHost(() => {
+      picks++;
+      return new Promise<OverlayBase | null>(() => undefined);
+    });
+    await mount({ host: { ...hostWith(undefined, []), overlay }, store: createEditorStore() });
+    await chooseNewOverlay();
+    await chooseNewOverlay();
+    expect(picks).toBe(1);
   });
 });

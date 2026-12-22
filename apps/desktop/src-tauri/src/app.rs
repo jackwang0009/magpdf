@@ -7,6 +7,9 @@
 //!   是编进引擎的定义，列表向引擎问（`template.builtins`），新建请引擎做到草稿路径（`doc.createBuiltin`），这两个
 //!   方法只有主进程能调。
 //! - 命令 `open_document_dialog`：主进程弹“打开”对话框，用户选了文件就交给引擎打开。界面拿不到任意路径。
+//! - 命令 `overlay_pick_base`、`overlay_base_page`、`overlay_create`：套打模板的底图（方案 10.6）。主进程弹对话框选底图
+//!   文件（PDF 或图片），路径一直记在主进程手里；看别的页、做成套打草稿都是请引擎读这个文件（`overlay.basePage`、
+//!   `doc.createOverlay`，这两个方法界面不能直接调）。
 //! - 命令 `choose_save_path`、`save_to_chosen_path`：主进程弹“另存为”对话框，记下用户选的地方；界面做完存盘前
 //!   要做的（保存时写入识别文字层）再让引擎存到那里。路径一直在主进程手里。界面经 `engine_request` 发的
 //!   `doc.save` 只能存回打开的文件，带了路径就拒绝。
@@ -51,8 +54,9 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use magpdf_ipc::host::{EngineLaunch, HostError, HostEvent, Supervisor};
 use magpdf_ipc::messages::{
-    DocCreateBlankParams, DocCreateBuiltinParams, DocExportTemplateParams, DocInfo, DocSaveResult,
-    DocSaved, EngineFailed, EngineRestored, ErrorCode, MAX_BLANK_PAGES, PageExtractResult,
+    DocCreateBlankParams, DocCreateBuiltinParams, DocCreateOverlayParams, DocExportTemplateParams,
+    DocInfo, DocSaveResult, DocSaved, EngineFailed, EngineRestored, ErrorCode, MAX_BLANK_PAGES,
+    OverlayBase, OverlayBaseCut, OverlayBasePage, OverlayBasePageParams, PageExtractResult,
     PrintCheck, PrintCheckParams, PrintPreview, PrintPreviewParams, PrintStartParams,
     PrinterCapabilities, PrinterCapabilitiesParams, PrinterInfo, PrinterPropertiesParams, RpcError,
     SplitGridParams, TemplatePreview, event, method,
@@ -114,6 +118,8 @@ pub(crate) struct Shell {
     close_acknowledged: AtomicBool,
     /// 另存为时用户选好的地方（docId → 路径），存的时候取走（[`choose_save_path`]）。
     chosen_paths: Mutex<HashMap<u32, PathBuf>>,
+    /// 用户选的套打底图文件（[`overlay_pick_base`]），读得出来才记下。
+    overlay_base: Mutex<Option<PathBuf>>,
     pub(crate) settings: SettingsFile,
     /// 日志和崩溃转储的目录（方案 13.4）；起任务进程时也告诉它们。
     pub(crate) log_dir: Option<PathBuf>,
@@ -167,6 +173,35 @@ impl Shell {
             .unwrap_or_default()
     }
 
+    /// 用户选过的套打底图文件。
+    fn overlay_source(&self) -> Result<PathBuf, RpcError> {
+        self.overlay_base
+            .lock()
+            .map_err(|_| ErrorCode::Internal.error())?
+            .clone()
+            .ok_or_else(|| RpcError::new(ErrorCode::InvalidArgument, "还没有选底图"))
+    }
+
+    /// 让引擎读底图文件的第 `page` 页（从 0 数）。
+    async fn read_base_page(&self, path: &Path, page: u32) -> Result<OverlayBasePage, RpcError> {
+        let request = OverlayBasePageParams {
+            path: path.to_string_lossy().into_owned(),
+            page,
+            max_side: OVERLAY_PREVIEW_SIDE,
+        };
+        let value = self
+            .supervisor
+            .request(
+                method::OVERLAY_BASE_PAGE,
+                serde_json::to_value(request)
+                    .map_err(|_| ErrorCode::Internal.error_with("无法读取底图"))?,
+            )
+            .await?;
+        serde_json::from_value(value).map_err(|e| {
+            ErrorCode::Internal.error_with(format!("overlay.basePage 的返回值看不懂：{e}"))
+        })
+    }
+
     fn forget(&self, doc_id: u64) {
         let closed = self.docs.lock().ok().and_then(|mut docs| {
             let at = docs
@@ -210,6 +245,8 @@ fn forwardable(name: &str) -> bool {
         || name == method::DOC_CREATE_BLANK
         || name == method::DOC_EXPORT_TEMPLATE
         || name == method::DOC_CREATE_BUILTIN
+        || name == method::DOC_CREATE_OVERLAY
+        || name == method::OVERLAY_BASE_PAGE
         || name == method::TEMPLATE_BUILTINS
         || name == method::PAGE_EXTRACT
         || name == method::BATCH_PREPARE
@@ -746,6 +783,78 @@ async fn extract_pages_dialog(
     Ok(Some(extracted))
 }
 
+/// 测试时由这个环境变量指定底图文件，不弹系统对话框。
+const OVERLAY_BASE_ENV: &str = "MAGPDF_OVERLAY_BASE";
+/// 套打底图预览图长边的像素数。
+const OVERLAY_PREVIEW_SIDE: u32 = 2400;
+const _: () = assert!(OVERLAY_PREVIEW_SIDE <= magpdf_ipc::messages::OVERLAY_PREVIEW_MAX_SIDE);
+
+/// 弹对话框选套打模板的底图（PDF 或图片），返回它的文件名和第一页；取消返回 `null`。引擎读得出来才换掉上次选的
+/// 文件，所以取消、读不了时以前选的还算数。
+#[tauri::command]
+async fn overlay_pick_base(
+    window: WebviewWindow,
+    shell: State<'_, Shell>,
+) -> Result<Option<OverlayBase>, RpcError> {
+    let picked = match std::env::var_os(OVERLAY_BASE_ENV).filter(|path| !path.is_empty()) {
+        Some(path) => Some(PathBuf::from(path)),
+        None => rfd::AsyncFileDialog::new()
+            .set_title("选择底图")
+            .add_filter("PDF 或图片", &["pdf", "jpg", "jpeg", "png"])
+            .set_parent(&window)
+            .pick_file()
+            .await
+            .map(|file| file.path().to_path_buf()),
+    };
+    let Some(path) = picked else {
+        return Ok(None);
+    };
+    magpdf_diag::scrub::note_private_path(&path);
+    let first = shell.read_base_page(&path, 0).await?;
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    *shell
+        .overlay_base
+        .lock()
+        .map_err(|_| ErrorCode::Internal.error())? = Some(path);
+    Ok(Some(OverlayBase { name, first }))
+}
+
+/// 选好的底图文件的第 `page` 页（从 0 数）。
+#[tauri::command]
+async fn overlay_base_page(
+    shell: State<'_, Shell>,
+    page: u32,
+) -> Result<OverlayBasePage, RpcError> {
+    let path = shell.overlay_source()?;
+    shell.read_base_page(&path, page).await
+}
+
+/// 用选好的底图做一份套打草稿“未命名-n”并打开，返回文档信息（同 [`create_document`]）。
+#[tauri::command]
+async fn overlay_create(shell: State<'_, Shell>, cut: OverlayBaseCut) -> Result<DocInfo, RpcError> {
+    let source = shell.overlay_source()?;
+    let draft = shell.templates.prepare_draft()?;
+    let request = DocCreateOverlayParams {
+        path: draft.path.to_string_lossy().into_owned(),
+        source: source.to_string_lossy().into_owned(),
+        cut,
+    };
+    shell
+        .supervisor
+        .request(
+            method::DOC_CREATE_OVERLAY,
+            serde_json::to_value(request)
+                .map_err(|_| ErrorCode::Internal.error_with("无法新建套打模板"))?,
+        )
+        .await?;
+    let document = shell.open(&draft.path).await?;
+    draft.keep();
+    Ok(document)
+}
+
 /// 用户要关窗（点了关闭按钮、Alt+F4、文件 > 退出）：先不关，交给界面问要不要保存没保存的修改
 ///（《交互设计》9.1“关闭前保存”）；界面答复 [`confirm_exit`] 才真的关。界面卡住、过了
 /// [`CLOSE_ACK_TIMEOUT`] 还没有回 [`acknowledge_close_request`] 的话直接关，免得窗口永远关不掉。
@@ -1197,6 +1306,7 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
         exit_confirmed: AtomicBool::new(false),
         close_acknowledged: AtomicBool::new(false),
         chosen_paths: Mutex::new(HashMap::new()),
+        overlay_base: Mutex::new(None),
         log_dir: Some(log_dir),
         last_diagnostics: Mutex::new(None),
         jobs: Jobs::default(),
@@ -1226,6 +1336,9 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
             template_list,
             store_template,
             create_document,
+            overlay_pick_base,
+            overlay_base_page,
+            overlay_create,
             batch_serial,
             split_grid,
             printers_list,
@@ -1324,6 +1437,8 @@ mod tests {
             "doc.createBlank",
             "doc.exportTemplate",
             "doc.createBuiltin",
+            "doc.createOverlay",
+            "overlay.basePage",
             "template.builtins",
             "batch.prepare",
             "print.preview",

@@ -57,6 +57,9 @@ import type {
   OcrPageKindsResult,
   OcrPageParams,
   OcrPageResult,
+  OverlayBase,
+  OverlayBaseCut,
+  OverlayBasePage,
   PageDeleteParams,
   PageExtractResult,
   PageInfo,
@@ -145,6 +148,7 @@ import type {
   EditorHost,
   HostNotice,
   NewDocumentSource,
+  OverlayHost,
   PrintHost,
   RecoverableDocument,
   RecoveryHost,
@@ -164,13 +168,16 @@ import { describeError, isEngineRestarted, isRpcError } from './transport';
 import type { EngineEvent, EngineTransport } from './transport';
 
 /**
- * 主进程（`template_list`、`store_template`）给的模板条目。老版本的数据没有 `builtin`：交给外壳之前由会话补成
- * false（都是用户自己存的模板），外壳里的 {@link TemplateEntry} 一定有这个字段。
+ * 主进程（`template_list`、`store_template`）给的模板条目。老版本的数据没有 `builtin`、`overlay`：交给外壳之前由
+ * 会话补成 false（用户自己存的、不带底图的模板），外壳里的 {@link TemplateEntry} 一定有这两个字段。
  */
-export type HostTemplateEntry = Omit<TemplateEntry, 'builtin'> & { readonly builtin?: boolean };
+export type HostTemplateEntry = Omit<TemplateEntry, 'builtin' | 'overlay'> & {
+  readonly builtin?: boolean;
+  readonly overlay?: boolean;
+};
 
 function templateEntry(entry: HostTemplateEntry): TemplateEntry {
-  return { ...entry, builtin: entry.builtin === true };
+  return { ...entry, builtin: entry.builtin === true, overlay: entry.overlay === true };
 }
 
 /** 主进程处理完一批拖进窗口的文件的结果（{@link EngineSessionOptions.openDroppedFiles}）。 */
@@ -194,6 +201,15 @@ export interface EngineSessionOptions {
     name: string,
     category: string,
   ) => Promise<HostTemplateEntry>;
+  /**
+   * 套打模板（方案 10.6）的三个主进程命令，三个都给了才有“新建套打模板…”。`pickOverlayBase`
+   * （`overlay_pick_base`）：主进程弹对话框选空白单据的扫描件或 PDF，返回文件名和第一页的样子，用户取消时是
+   * null；`overlayBasePage`（`overlay_base_page`）：选好的文件的另一页；`createOverlay`（`overlay_create`）：
+   * 照裁剪、校正做出带底图的新文档并打开。路径由主进程经手，界面不传路径。出错时以可以直接显示的原因拒绝。
+   */
+  readonly pickOverlayBase?: () => Promise<OverlayBase | null>;
+  readonly overlayBasePage?: (page: number) => Promise<OverlayBasePage>;
+  readonly createOverlay?: (cut: OverlayBaseCut) => Promise<DocInfo>;
   /**
    * 请主进程弹“打开”对话框并让引擎打开选中的文件；用户取消时返回 null。
    * 路径由主进程经手，界面不传路径（《接口协议》第 2 节：文件对话框由主进程处理）。
@@ -404,6 +420,8 @@ export class EngineSession implements EditorHost {
   readonly stampLibrary?: StampLibrary;
   readonly settings?: SettingsHost;
   readonly templates?: TemplateHost;
+  /** 套打模板（见 {@link EditorHost.overlay}）。三个主进程命令没有给全时没有。 */
+  readonly overlay?: OverlayHost;
   readonly onExitRequest?: (listener: () => void) => () => void;
   readonly exit?: () => void;
   /** 把拖进窗口的文件当 PDF 打开（见 {@link EditorHost.openDroppedFiles}）。主进程没有这条路时没有。 */
@@ -440,6 +458,14 @@ export class EngineSession implements EditorHost {
           templateEntry(
             await this.storeAsTemplate(documentId, (docId) => storeTemplate(docId, name, category)),
           ),
+      };
+    }
+    const { pickOverlayBase, overlayBasePage, createOverlay } = options;
+    if (pickOverlayBase && overlayBasePage && createOverlay) {
+      this.overlay = {
+        pickBase: pickOverlayBase,
+        basePage: overlayBasePage,
+        create: async (cut) => this.adopt(await createOverlay(cut)),
       };
     }
     const { openDroppedFiles, insertPagesFromFile, extractPages } = options;
@@ -2916,10 +2942,12 @@ function toPageObject(page: number, summary: ObjectSummary, display: Matrix): Pa
   return {
     id: objectId(page, summary.id),
     type,
-    name: summary.ocrText
-      ? t.ocr.layerName
-      : summary.image?.name ||
-        (kind ? componentTitle(kind, comp!.params) : `${t.objectTypes[type]} ${summary.id}`),
+    name: summary.backdrop
+      ? t.overlay.backdropName
+      : summary.ocrText
+        ? t.ocr.layerName
+        : summary.image?.name ||
+          (kind ? componentTitle(kind, comp!.params) : `${t.objectTypes[type]} ${summary.id}`),
     bbox: summary.bbox
       ? userBoxToPageRect(display, summary.bbox)
       : { x: 0, y: 0, width: 0, height: 0 },
@@ -2937,6 +2965,7 @@ function toPageObject(page: number, summary: ObjectSummary, display: Matrix): Pa
     ...(summary.image ? { image: summary.image } : {}),
     ...(summary.added ? { added: true } : {}),
     ...(summary.ocrText ? { ocrText: true } : {}),
+    ...(summary.backdrop ? { backdrop: true } : {}),
   };
 }
 

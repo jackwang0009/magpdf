@@ -7,6 +7,9 @@ import type {
   EditResult,
   EditSetTextResult,
   EditTransformParams,
+  OcrPageKindsResult,
+  OverlayBaseCut,
+  OverlayBasePage,
   PageInsertParams,
   PrintCheck,
   PrintCheckParams,
@@ -2985,7 +2988,7 @@ describe('EngineSession：打印前条码检查', () => {
 });
 
 describe('EngineSession：模板库', () => {
-  /** 老版本的主进程给的一项：没有 `builtin` */
+  /** 老版本的主进程给的一项：没有 `builtin`、`overlay` */
   const legacy = {
     id: 'bl',
     name: '提单',
@@ -3007,22 +3010,26 @@ describe('EngineSession：模板库', () => {
   };
   const unused = () => Promise.reject(new Error('这个用例用不到'));
 
-  it('list 的结果每一项都带 builtin：主进程给了就照用，老数据没有这个字段就是 false，顺序不变', async () => {
+  it('list 的结果每一项都带 builtin、overlay：主进程给了就照用，老数据没有就是 false，顺序不变', async () => {
     const { session } = setup({
       listTemplates: () =>
-        Promise.resolve([carton, { ...legacy, builtin: false }, { ...legacy, id: 'old' }]),
+        Promise.resolve([
+          carton,
+          { ...legacy, builtin: false, overlay: true },
+          { ...legacy, id: 'old' },
+        ]),
       createDocument: unused,
       storeTemplate: unused,
     });
     const entries = await session.templates!.list();
-    expect(entries.map((entry) => [entry.id, entry.builtin])).toEqual([
-      ['builtin:carton-mark', true],
-      ['bl', false],
-      ['old', false],
+    expect(entries.map((entry) => [entry.id, entry.builtin, entry.overlay])).toEqual([
+      ['builtin:carton-mark', true, false],
+      ['bl', false, true],
+      ['old', false, false],
     ]);
     // 别的字段原样交给界面
-    expect(entries[0]).toEqual(carton);
-    expect(entries[2]).toEqual({ ...legacy, id: 'old', builtin: false });
+    expect(entries[0]).toEqual({ ...carton, overlay: false });
+    expect(entries[2]).toEqual({ ...legacy, id: 'old', builtin: false, overlay: false });
   });
 
   it('主进程给的 builtin 不是真的布尔（null 之类）：按 false 算，不会把用户的模板当成内置的', async () => {
@@ -3035,7 +3042,7 @@ describe('EngineSession：模板库', () => {
     expect((await session.templates!.list()).map((entry) => entry.builtin)).toEqual([false]);
   });
 
-  it('存储为模板返回的那一项也带 builtin（老数据按 false）', async () => {
+  it('存储为模板返回的那一项也带 builtin、overlay（老数据按 false）', async () => {
     const { session } = await attached({
       listTemplates: () => Promise.resolve([]),
       createDocument: unused,
@@ -3044,6 +3051,7 @@ describe('EngineSession：模板库', () => {
     expect(await session.templates!.store('engine-1', '提单', '货代')).toEqual({
       ...legacy,
       builtin: false,
+      overlay: false,
     });
   });
 
@@ -3062,6 +3070,100 @@ describe('EngineSession：模板库', () => {
     expect(sources).toEqual([{ kind: 'template', id: 'builtin:carton-mark' }]);
     expect(context.store.getState().documentOrder).toEqual(['engine-1']);
     expect(context.snapshot().pages).toHaveLength(2);
+  });
+});
+
+describe('EngineSession：套打模板', () => {
+  const basePage: OverlayBasePage = {
+    pageCount: 2,
+    page: 0,
+    pageWidth: 300,
+    pageHeight: 440,
+    sizeGuessed: false,
+    width: 30,
+    height: 44,
+    png: 'AAAA',
+  };
+  /** 套打底图：铺满页面的一张图，上面再放一个路径 */
+  const backdropPage = () =>
+    plainPage(40, [
+      { id: 1, kind: 'image', bbox: [0, 0, 300, 440], backdrop: true },
+      { id: 2, kind: 'path', bbox: [10, 10, 60, 30] },
+    ]);
+  const unused = () => Promise.reject(new Error('这个用例用不到'));
+
+  it('三个主进程命令都给了才有套打；选文件、换页原样交给主进程，出错照样拒绝', async () => {
+    const pages: number[] = [];
+    const { session } = setup({
+      pickOverlayBase: () => Promise.resolve({ name: '提单.pdf', first: basePage }),
+      overlayBasePage: (page) => {
+        pages.push(page);
+        return Promise.reject({ code: ERROR_CODE.E_INVALID_ARGUMENT, message: '页码超出范围' });
+      },
+      createOverlay: unused,
+    });
+    expect(await session.overlay!.pickBase()).toEqual({ name: '提单.pdf', first: basePage });
+    await expect(session.overlay!.basePage(1)).rejects.toMatchObject({ message: '页码超出范围' });
+    expect(pages).toEqual([1]);
+
+    for (const missing of [
+      { pickOverlayBase: unused, overlayBasePage: unused },
+      { pickOverlayBase: unused, createOverlay: unused },
+      { overlayBasePage: unused, createOverlay: unused },
+    ]) {
+      expect(setup(missing).session.overlay).toBeUndefined();
+    }
+  });
+
+  it('新建出来的文档接进来打开；底图对象锁定、点不到，名字是“套打底图”', async () => {
+    const cuts: OverlayBaseCut[] = [];
+    const context = setup({
+      pickOverlayBase: unused,
+      overlayBasePage: unused,
+      createOverlay: (cut) => {
+        cuts.push(cut);
+        return Promise.resolve(context.engine.open('未命名-1.pdf', [backdropPage()]));
+      },
+    });
+    const cut: OverlayBaseCut = { page: 1, crop: [0, 0, 300, 440], scale: 1.012 };
+    await context.session.overlay!.create(cut);
+    await flush();
+    expect(cuts).toEqual([cut]);
+    expect(context.store.getState().activeDocumentId).toBe('engine-1');
+    const [backdrop, path] = context.objects(0);
+    expect(backdrop).toMatchObject({
+      name: t.overlay.backdropName,
+      backdrop: true,
+      locked: true,
+      pickable: false,
+    });
+    expect(path).not.toHaveProperty('backdrop');
+  });
+
+  it('假引擎和真引擎一样：改底图的命令报锁定、文档不变；别的对象调不到它下面', async () => {
+    const engine = new FakeEngine();
+    const { docId } = engine.open('套打.pdf', [backdropPage()]);
+    const call = <R>(method: string, params: object) => engine.transport.request<R>(method, params);
+    const version = engine.version(docId);
+    const locked = { code: ERROR_CODE.E_OBJECT_LOCKED };
+    await expect(
+      call(METHOD.EDIT_DELETE, { docId, baseVersion: version, ids: [1] }),
+    ).rejects.toMatchObject(locked);
+    await expect(
+      call(METHOD.EDIT_TRANSFORM, {
+        docId,
+        baseVersion: version,
+        ids: [2, 1],
+        matrix: [1, 0, 0, 1, 5, 5],
+      }),
+    ).rejects.toMatchObject(locked);
+    expect(engine.version(docId)).toBe(version);
+    expect(engine.page(docId, 40).objects.map((o) => o.id)).toEqual([1, 2]);
+
+    await call(METHOD.EDIT_Z_ORDER, { docId, baseVersion: version, ids: [2], op: 'back' });
+    expect(engine.page(docId, 40).objects.map((o) => o.id)).toEqual([1, 2]);
+    const kinds = await call<OcrPageKindsResult>(METHOD.OCR_PAGE_KINDS, { docId, pageIds: [40] });
+    expect(kinds.pages).toEqual([{ pageId: 40, kind: 'regular' }]);
   });
 });
 

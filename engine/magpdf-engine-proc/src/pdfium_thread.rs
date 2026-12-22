@@ -27,12 +27,13 @@ use magpdf_engine::edit::{
 use magpdf_engine::fonts::{FontCache, PageFont};
 use magpdf_engine::image_component::{ImageAsset, ImageKind, SealPicture, SeamEdge};
 use magpdf_engine::ocr_layer::OcrLayer;
+use magpdf_engine::overlay::{self, Base, BaseCut, BasePreview, OverlayError};
 use magpdf_engine::save::{SaveError, write_replacing};
 use magpdf_engine::scan_page::PageKind;
 use magpdf_engine::split::{self, Detected};
 use magpdf_ipc::messages::{
     BuiltinTemplate, CheckboxParams, ComponentParamValue, ComponentParams, DocInfo,
-    MAX_BLANK_PAGES, MAX_BLANK_SIDE_PT, PrintCheck, PrintLayoutCheckParams,
+    MAX_BLANK_PAGES, MAX_BLANK_SIDE_PT, OverlayBasePage, PrintCheck, PrintLayoutCheckParams,
     PrintLayoutPreviewParams, PrintPreview, SaveMode, TemplatePreview,
 };
 use magpdf_print::barcode::{CheckError, check_page};
@@ -101,6 +102,8 @@ pub enum EngineError {
     Batch(#[from] BatchError),
     #[error(transparent)]
     Builtin(#[from] BuiltinError),
+    #[error(transparent)]
+    Overlay(#[from] OverlayError),
 }
 
 /// 一条修改文档的操作。
@@ -367,6 +370,20 @@ pub enum Job {
         doc_id: u32,
         path: String,
         reply: Reply<TemplatePreview>,
+    },
+    /// 读要当套打底图的文件的一页，画出预览图（[`Base::preview`]）。
+    OverlayBasePage {
+        path: String,
+        page: u32,
+        max_side: u32,
+        reply: Reply<BasePreview>,
+    },
+    /// 用底图做一份套打文档写到 `path`（[`overlay::create`]）。
+    CreateOverlay {
+        path: String,
+        source: String,
+        cut: BaseCut,
+        reply: Reply<()>,
     },
     /// 列出内置模板（做缩略图要现做文档，第一次之后用缓存的）。
     BuiltinTemplates {
@@ -1056,6 +1073,64 @@ impl EngineHandle {
         .await
     }
 
+    /// 要当套打底图的文件的第 `page` 页：尺寸和长边 `max_side` 像素的预览图。编码不占 PDFium 线程。
+    pub async fn overlay_base_page(
+        &self,
+        path: String,
+        page: u32,
+        max_side: u32,
+    ) -> std::result::Result<OverlayBasePage, EngineError> {
+        let preview = self
+            .ask(|reply| Job::OverlayBasePage {
+                path,
+                page,
+                max_side,
+                reply,
+            })
+            .await?;
+        let BasePreview {
+            page_count,
+            page,
+            page_width,
+            page_height,
+            size_guessed,
+            bitmap,
+        } = preview;
+        let (width, height) = (bitmap.width(), bitmap.height());
+        let encoded = tokio::task::spawn_blocking(move || encode_png(&bitmap))
+            .await
+            .ok()
+            .flatten();
+        let png = encoded.ok_or_else(|| EngineError::Render("底图预览没有编成 PNG".to_owned()))?;
+        region::check_fits_in_frame(png.len())?;
+        Ok(OverlayBasePage {
+            page_count: u32::try_from(page_count).unwrap_or(u32::MAX),
+            page: u32::try_from(page).unwrap_or(u32::MAX),
+            page_width,
+            page_height,
+            size_guessed,
+            width,
+            height,
+            png,
+        })
+    }
+
+    /// 用 `source` 当底图做一份套打文档写到 `path`。
+    pub async fn create_overlay(
+        &self,
+        path: String,
+        source: String,
+        cut: BaseCut,
+    ) -> std::result::Result<(), EngineError> {
+        self.ask(|reply| Job::CreateOverlay {
+            path,
+            source,
+            cut,
+            reply,
+        })
+        .await
+    }
+
     /// 全部内置模板，按固定的先后。
     pub async fn builtin_templates(
         &self,
@@ -1317,6 +1392,22 @@ impl PdfiumState {
                 reply,
             } => {
                 let _ = reply.send(self.export_template(doc_id, &path));
+            }
+            Job::OverlayBasePage {
+                path,
+                page,
+                max_side,
+                reply,
+            } => {
+                let _ = reply.send(self.overlay_base_page(&path, page, max_side));
+            }
+            Job::CreateOverlay {
+                path,
+                source,
+                cut,
+                reply,
+            } => {
+                let _ = reply.send(self.create_overlay(&path, &source, &cut));
             }
             Job::BuiltinTemplates { reply } => {
                 let _ = reply.send(self.builtin_templates());
@@ -1857,6 +1948,7 @@ impl PdfiumState {
                     page_width,
                     page_height,
                     thumbnail,
+                    overlay: false,
                 },
             });
         }
@@ -1887,7 +1979,32 @@ impl PdfiumState {
             page_width: info.page_width,
             page_height: info.page_height,
             thumbnail,
+            overlay: overlay::has_backdrop(&saved.bytes),
         })
+    }
+
+    fn overlay_base_page(
+        &self,
+        path: &str,
+        page: u32,
+        max_side: u32,
+    ) -> std::result::Result<BasePreview, EngineError> {
+        let bytes = overlay::read_base_file(std::path::Path::new(path))?;
+        let base = Base::open(self.lib, bytes)?;
+        Ok(base.preview(page as usize, max_side)?)
+    }
+
+    fn create_overlay(
+        &self,
+        path: &str,
+        source: &str,
+        cut: &BaseCut,
+    ) -> std::result::Result<(), EngineError> {
+        let bytes = overlay::read_base_file(std::path::Path::new(source))?;
+        let base = Base::open(self.lib, bytes)?;
+        let made = overlay::create(self.lib, &base, cut)?;
+        write_replacing(std::path::Path::new(path), &made).map_err(SaveError::Io)?;
+        Ok(())
     }
 
     /// 存盘（方案 9.1、9.2）。`mode` 省略时：已签名的文档增量保存（完整重写会让签名失效），别的完整重写。

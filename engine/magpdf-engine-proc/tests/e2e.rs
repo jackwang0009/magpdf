@@ -8882,3 +8882,476 @@ async fn document_fonts_of_a_five_hundred_page_file_are_cached_after_the_first_p
     drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---- 套打底图（方案 10.6）----
+
+/// 底图预览图长边的上限，引擎和协议里的常量是同一个数。
+#[test]
+fn the_overlay_preview_limit_is_the_same_in_the_engine_and_the_protocol() {
+    assert_eq!(
+        magpdf_engine::overlay::MAX_PREVIEW_SIDE,
+        magpdf_ipc::messages::OVERLAY_PREVIEW_MAX_SIDE
+    );
+}
+
+/// 一页 420 × 595 pt 的“空白单据”：上面一块红的（y 500–560），下面一块蓝的（y 40–100）。
+fn write_blank_form(dir: &std::path::Path) -> String {
+    write_pages_pdf(
+        dir,
+        "单据.pdf",
+        &[(
+            "[0 0 420 595]",
+            "1 0 0 rg 40 500 120 60 re f 0 0 1 rg 250 40 120 60 re f",
+        )],
+        None,
+    )
+}
+
+/// 有几个颜色鲜的像素（底图上的红、蓝是；套打上去的东西是黑白的）。
+fn colored_pixels(image: &image::RgbaImage) -> usize {
+    image
+        .pixels()
+        .filter(|pixel| {
+            let [r, g, b, _] = pixel.0;
+            r.max(g).max(b) - r.min(g).min(b) > 96
+        })
+        .count()
+}
+
+/// 有几个深色像素。
+fn dark_pixels(image: &image::RgbaImage) -> usize {
+    image
+        .pixels()
+        .filter(|pixel| pixel.0[..3].iter().all(|&channel| channel < 100))
+        .count()
+}
+
+/// 整页用 `render.region` 画出来（72 dpi）。
+async fn page_picture(engine: &mut Engine, doc_id: u64) -> image::RgbaImage {
+    let region = engine
+        .call(
+            method::RENDER_REGION,
+            json!({ "docId": doc_id, "pageId": 0, "rect": [0, 0, 2000, 2000], "dpi": 72 }),
+        )
+        .await;
+    preview_image(&region)
+}
+
+/// 看底图文件的一页（`overlay.basePage`），做成套打文档（`doc.createOverlay`，《接口协议》12.3）。打开做出来的
+/// 文档：底图锁定、点不中，改它的命令都报 3003，版本号不变；扫描页判断算普通页；存成模板带着 `overlay`。
+#[tokio::test]
+async fn an_overlay_document_is_made_from_a_base_page_and_its_backdrop_is_locked() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let dir = std::env::temp_dir().join(format!("magpdf-overlay-e2e-{}", engine.session));
+    std::fs::create_dir(&dir).unwrap();
+    let source = write_blank_form(&dir);
+
+    let page = engine
+        .call(
+            method::OVERLAY_BASE_PAGE,
+            json!({ "path": source, "page": 0, "maxSide": 595 }),
+        )
+        .await;
+    assert_eq!((&page["pageCount"], &page["page"]), (&json!(1), &json!(0)));
+    assert_close(&page["pageWidth"], 420.0, "宽");
+    assert_close(&page["pageHeight"], 595.0, "高");
+    assert_eq!(
+        (&page["sizeGuessed"], &page["width"], &page["height"]),
+        (&json!(false), &json!(420), &json!(595))
+    );
+    let preview = preview_image(&page);
+    assert_eq!(preview.dimensions(), (420, 595));
+    // 红块在图的上面（y 35–95），蓝块在下面
+    assert_eq!(region_rgb(&preview, 100, 65), [255, 0, 0]);
+    assert_eq!(region_rgb(&preview, 310, 525), [0, 0, 255]);
+
+    // 图片：一页，没有分辨率时长边按 297 mm
+    let scan = dir.join("扫描.png");
+    let png = STANDARD
+        .decode(png_base64(200, 100, [255, 0, 0, 255]))
+        .unwrap();
+    std::fs::write(&scan, png).unwrap();
+    let page = engine
+        .call(
+            method::OVERLAY_BASE_PAGE,
+            json!({ "path": scan, "page": 0, "maxSide": 400 }),
+        )
+        .await;
+    assert_eq!(
+        (
+            &page["pageCount"],
+            &page["sizeGuessed"],
+            &page["width"],
+            &page["height"]
+        ),
+        (&json!(1), &json!(true), &json!(400), &json!(200))
+    );
+    assert_close(&page["pageWidth"], 297.0 * 72.0 / 25.4, "长边");
+
+    let made = dir.join("套打.pdf");
+    let created = engine
+        .call(
+            method::DOC_CREATE_OVERLAY,
+            json!({
+                "path": made, "source": source, "page": 0,
+                "crop": [0, 0, 420, 595], "scale": 1,
+            }),
+        )
+        .await;
+    assert_eq!(created, Value::Null);
+    let doc_id = open_path(&mut engine, &made.to_string_lossy()).await;
+    let objects = engine.objects(doc_id).await;
+    let [backdrop] = &objects[..] else {
+        panic!("只有底图：{objects:?}");
+    };
+    assert_eq!(
+        (
+            &backdrop["kind"],
+            &backdrop["backdrop"],
+            &backdrop["locked"],
+            &backdrop["pickable"]
+        ),
+        (&json!("form"), &json!(true), &json!(true), &json!(false))
+    );
+    let id = backdrop["id"].as_u64().unwrap();
+    // 点在红块上：最上面可点的没有，全部列出时有底图
+    for (mode, found) in [("top", 0), ("all", 1)] {
+        let hits = engine
+            .call(
+                method::OBJ_HIT_TEST,
+                json!({ "docId": doc_id, "pageId": 0, "point": [100.0, 530.0], "mode": mode }),
+            )
+            .await;
+        assert_eq!(hits.as_array().unwrap().len(), found, "{mode}: {hits}");
+    }
+    let ids = json!([id]);
+    for (name, params) in [
+        (
+            method::EDIT_TRANSFORM,
+            json!({ "docId": doc_id, "baseVersion": 0, "ids": ids, "matrix": [1, 0, 0, 1, 5, 0] }),
+        ),
+        (
+            method::EDIT_DELETE,
+            json!({ "docId": doc_id, "baseVersion": 0, "ids": ids, "withSeamGroup": true }),
+        ),
+        (
+            method::EDIT_SET_STYLE,
+            json!({
+                "docId": doc_id, "baseVersion": 0, "ids": ids,
+                "fill": { "space": "rgb", "components": [0, 0, 0] },
+            }),
+        ),
+        (
+            method::EDIT_Z_ORDER,
+            json!({ "docId": doc_id, "baseVersion": 0, "ids": ids, "op": "front" }),
+        ),
+        (
+            method::EDIT_EXPLODE_FORM,
+            json!({ "docId": doc_id, "baseVersion": 0, "id": id }),
+        ),
+    ] {
+        let refused = engine.call_err(name, params).await;
+        assert_eq!(
+            refused["code"],
+            ErrorCode::ObjectLocked.code(),
+            "{name}: {refused}"
+        );
+        assert_eq!(refused["message"], "底图是锁定的，不能修改", "{name}");
+    }
+    let snapshot = engine
+        .call(method::DOC_SNAPSHOT, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(snapshot["version"], 0, "{snapshot}");
+    let kinds = engine
+        .call(
+            method::OCR_PAGE_KINDS,
+            json!({ "docId": doc_id, "pageIds": [0] }),
+        )
+        .await;
+    assert_eq!(kinds["pages"], json!([{ "pageId": 0, "kind": "regular" }]));
+
+    // 放一个组件（版本号还是 0 起），存盘重开，底图还是底图
+    engine
+        .edit(
+            method::COMP_PLACE,
+            json!({
+                "docId": doc_id, "baseVersion": 0, "pageId": 0,
+                "type": "code128", "params": {}, "at": [60, 420],
+            }),
+        )
+        .await;
+    engine
+        .call(method::DOC_SAVE, json!({ "docId": doc_id }))
+        .await;
+    engine.event(event::DOC_SAVED).await;
+    let template = dir.join("模板.pdf");
+    let exported = engine
+        .call(
+            method::DOC_EXPORT_TEMPLATE,
+            json!({ "docId": doc_id, "path": template }),
+        )
+        .await;
+    assert_eq!(exported["overlay"], true, "{exported}");
+    engine
+        .call(method::DOC_CLOSE, json!({ "docId": doc_id }))
+        .await;
+    let doc_id = open_path(&mut engine, &template.to_string_lossy()).await;
+    let objects = engine.objects(doc_id).await;
+    assert_eq!(objects.len(), 2, "{objects:?}");
+    assert_eq!(objects[0]["backdrop"], true);
+    assert_eq!(objects[0]["locked"], true);
+    assert!(objects[1].get("backdrop").is_none());
+    assert_eq!(objects[1]["locked"], false);
+
+    // 普通文档存成模板不带 overlay
+    let plain = open_path(&mut engine, &source).await;
+    let exported = engine
+        .call(
+            method::DOC_EXPORT_TEMPLATE,
+            json!({ "docId": plain, "path": dir.join("普通模板.pdf") }),
+        )
+        .await;
+    assert_eq!(exported["overlay"], false, "{exported}");
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 两个底图方法的各种报错：错误码和给用户看的话；做不成时不写文件。
+#[tokio::test]
+async fn overlay_methods_say_why_a_base_file_or_a_cut_is_refused() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let dir = std::env::temp_dir().join(format!("magpdf-overlay-bad-e2e-{}", engine.session));
+    std::fs::create_dir(&dir).unwrap();
+    let form = write_blank_form(&dir);
+    let text = dir.join("说明.pdf");
+    std::fs::write(&text, "这不是 PDF").unwrap();
+    let broken = dir.join("坏的.pdf");
+    std::fs::write(&broken, "%PDF-1.7\n什么也没有").unwrap();
+    // 打开密码：O、U 乱填，空密码过不去
+    let locked = dir.join("加密.pdf");
+    let zeros = "0".repeat(64);
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>".to_owned(),
+        format!("<< /Filter /Standard /V 1 /R 2 /O <{zeros}> /U <{zeros}> /P -4 >>"),
+    ];
+    let mut bytes = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, body) in objects.iter().enumerate() {
+        offsets.push(bytes.len());
+        bytes.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = bytes.len();
+    bytes.extend_from_slice(b"xref\n0 5\n0000000000 65535 f \n");
+    for offset in offsets {
+        bytes.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    let id = "<00112233445566778899AABBCCDDEEFF>";
+    bytes.extend_from_slice(
+        format!("trailer\n<< /Size 5 /Root 1 0 R /Encrypt 4 0 R /ID [{id} {id}] >>\nstartxref\n{xref}\n%%EOF\n")
+            .as_bytes(),
+    );
+    std::fs::write(&locked, bytes).unwrap();
+
+    let base_page = |path: &std::path::Path, page: u32, max_side: u32| json!({ "path": path, "page": page, "maxSide": max_side });
+    let form_path = PathBuf::from(&form);
+    for (params, code, message) in [
+        (
+            base_page(&dir.join("没有.pdf"), 0, 100),
+            ErrorCode::FileNotFound,
+            "底图文件不存在",
+        ),
+        (
+            base_page(&text, 0, 100),
+            ErrorCode::Unsupported,
+            "底图要选 PDF、JPEG 或 PNG 文件",
+        ),
+        (
+            base_page(&broken, 0, 100),
+            ErrorCode::FileDamaged,
+            "底图文件坏了，打不开",
+        ),
+        (
+            base_page(&locked, 0, 100),
+            ErrorCode::PasswordRequired,
+            "这份 PDF 设了打开密码，不能当底图",
+        ),
+        (
+            base_page(&form_path, 1, 100),
+            ErrorCode::InvalidArgument,
+            "底图没有第 2 页，一共 1 页",
+        ),
+        (
+            base_page(&form_path, 0, 0),
+            ErrorCode::InvalidArgument,
+            "预览图长边要在 1–4000 像素之间",
+        ),
+        (
+            base_page(&form_path, 0, 4001),
+            ErrorCode::InvalidArgument,
+            "预览图长边要在 1–4000 像素之间",
+        ),
+    ] {
+        let refused = engine
+            .call_err(method::OVERLAY_BASE_PAGE, params.clone())
+            .await;
+        assert_eq!(refused["code"], code.code(), "{params}: {refused}");
+        assert_eq!(refused["message"], message, "{params}");
+    }
+
+    let made = dir.join("套打.pdf");
+    let cut = |source: &std::path::Path, crop: [f64; 4], scale: f64| json!({ "path": made, "source": source, "page": 0, "crop": crop, "scale": scale });
+    for (params, code) in [
+        (
+            cut(&dir.join("没有.pdf"), [0.0, 0.0, 100.0, 100.0], 1.0),
+            ErrorCode::FileNotFound,
+        ),
+        (
+            cut(&text, [0.0, 0.0, 100.0, 100.0], 1.0),
+            ErrorCode::Unsupported,
+        ),
+        (
+            cut(&locked, [0.0, 0.0, 100.0, 100.0], 1.0),
+            ErrorCode::PasswordRequired,
+        ),
+        (
+            cut(&form_path, [0.0, 0.0, 421.0, 595.0], 1.0),
+            ErrorCode::InvalidArgument,
+        ),
+        (
+            cut(&form_path, [0.0, 0.0, 420.0, 595.0], 5.5),
+            ErrorCode::InvalidArgument,
+        ),
+        (
+            cut(&form_path, [0.0, 0.0, 20.0, 595.0], 1.0),
+            ErrorCode::InvalidArgument,
+        ),
+    ] {
+        let refused = engine
+            .call_err(method::DOC_CREATE_OVERLAY, params.clone())
+            .await;
+        assert_eq!(refused["code"], code.code(), "{params}: {refused}");
+        assert!(!made.exists(), "做不成时不写文件：{params}");
+    }
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 套打文档打印出来没有底图：打印预览、打印前的条码检查、任务进程打印（矢量和按图片两条路）都一样。
+#[tokio::test]
+async fn printing_an_overlay_document_leaves_the_backdrop_out() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let dir = std::env::temp_dir().join(format!("magpdf-overlay-print-e2e-{}", engine.session));
+    std::fs::create_dir(&dir).unwrap();
+    // 底图上除了红、蓝两块，还有一个条码
+    let source = write_blank_form(&dir);
+    let source_id = open_path(&mut engine, &source).await;
+    engine
+        .edit(
+            method::COMP_PLACE,
+            json!({
+                "docId": source_id, "baseVersion": 0, "pageId": 0,
+                "type": "code128", "params": { "content": "ON-THE-FORM" }, "at": [60, 200],
+            }),
+        )
+        .await;
+    engine
+        .call(method::DOC_SAVE, json!({ "docId": source_id }))
+        .await;
+    engine.event(event::DOC_SAVED).await;
+    let barcodes = |checked: &Value| -> Vec<String> {
+        checked["barcodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|barcode| barcode["text"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let checked = engine
+        .call(method::PRINT_CHECK, check_params(source_id))
+        .await;
+    assert_eq!(
+        barcodes(&checked),
+        ["ON-THE-FORM"],
+        "前提：底图文件上的条码读得到"
+    );
+
+    let made = dir.join("套打.pdf");
+    engine
+        .call(
+            method::DOC_CREATE_OVERLAY,
+            json!({
+                "path": made, "source": source, "page": 0,
+                "crop": [0, 0, 420, 595], "scale": 1,
+            }),
+        )
+        .await;
+    let doc_id = open_path(&mut engine, &made.to_string_lossy()).await;
+    engine
+        .edit(
+            method::COMP_PLACE,
+            json!({
+                "docId": doc_id, "baseVersion": 0, "pageId": 0,
+                "type": "code128", "params": { "content": "FILLED-IN" }, "at": [60, 420],
+            }),
+        )
+        .await;
+    let checked = engine.call(method::PRINT_CHECK, check_params(doc_id)).await;
+    assert_eq!(
+        barcodes(&checked),
+        ["FILLED-IN"],
+        "底图上的条码打不出来，不算"
+    );
+    let screen = page_picture(&mut engine, doc_id).await;
+    assert!(colored_pixels(&screen) > 1000, "前提：屏幕上看得见底图");
+    let preview = engine
+        .call(method::PRINT_PREVIEW, preview_params(doc_id))
+        .await;
+    let preview = preview_image(&preview);
+    assert_eq!(colored_pixels(&preview), 0, "打印预览里没有底图");
+    assert!(dark_pixels(&preview) > 100);
+
+    if !print_to_pdf_installed() {
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    // 和主进程一样：用 page.extract 写一份要打的快照，任务进程打印它
+    let snapshot = dir.join("快照.pdf");
+    engine
+        .call(
+            method::PAGE_EXTRACT,
+            json!({ "docId": doc_id, "pageIds": [0], "path": snapshot }),
+        )
+        .await;
+    for (name, as_image, printed_source) in [
+        ("矢量.pdf", false, &snapshot),
+        ("图片.pdf", true, &snapshot),
+        // 前提：同样的打法打原来的单据，红蓝两块打得出来
+        ("原单据.pdf", false, &PathBuf::from(&source)),
+    ] {
+        let mut settings = print_settings(PRINT_TO_PDF);
+        settings["asImage"] = json!(as_image);
+        let output = dir.join(name);
+        let (lines, success) = finish_job(start_job(&json!({
+            "kind": "print", "source": printed_source, "settings": settings, "output": output,
+        })));
+        assert!(success, "{name}: {lines:?}");
+        let printed = wait_for_printed_pdf(&mut engine, &output, 1).await;
+        let picture = page_picture(&mut engine, printed).await;
+        if printed_source == &snapshot {
+            assert_eq!(colored_pixels(&picture), 0, "{name}：打出来没有底图");
+        } else {
+            assert!(colored_pixels(&picture) > 1000, "{name}：前提");
+        }
+        assert!(dark_pixels(&picture) > 100, "{name}：条码打出来了");
+    }
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}

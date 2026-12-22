@@ -465,3 +465,35 @@ describe('选择工具：只能叠加内容的页上的对象（方案 2.3）', 
     expect(hasFrozenObject(ctx, ['gone'])).toBe(false);
   });
 });
+
+describe('选择工具：套打底图点不中、框不到、全选不算（方案 10.6）', () => {
+  // 会话给出的样子：铺满页面、锁定、点不到
+  const backdrop: PageObject = {
+    ...obj('底图', 0, 0, A4.width, A4.height),
+    type: 'image',
+    locked: true,
+    pickable: false,
+    backdrop: true,
+  };
+  const overlay: PageSnapshot = { ...page, objects: [backdrop, ...page.objects] };
+  const ctx = (selection: readonly string[] = []) => context(selection, [overlay]);
+
+  it('点在只有底图的地方等于点空白', () => {
+    const at = { x: pageOrigin.x + 300, y: pageOrigin.y + 300 };
+    const result = run({ kind: 'idle' }, [pointer('pointerdown', at)], ctx(['a']));
+    expect(result.effects[0]).toEqual({ type: 'setSelection', ids: [] });
+    expect(linearHitTester.hitPoint(overlay, { x: 300, y: 300 }, 1)).toBeNull();
+  });
+
+  it('框选整页只选中底图上面的对象', () => {
+    const rect = { x: 0, y: 0, width: A4.width, height: A4.height };
+    for (const mode of ['intersect', 'contain'] as const) {
+      expect(linearHitTester.hitRect(overlay, rect, mode).map((o) => o.id)).toEqual(['a', 'b']);
+    }
+  });
+
+  it('全选不选底图', () => {
+    const all = run({ kind: 'idle' }, [{ type: 'command', command: 'edit.selectAll' }], ctx());
+    expect(all.effects).toEqual([{ type: 'setSelection', ids: ['a', 'b'] }]);
+  });
+});

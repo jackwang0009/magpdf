@@ -41,6 +41,7 @@ const BUILTIN_ENTRIES: readonly TemplateEntry[] = [
     name: '箱唛（主唛、侧唛）',
     category: '标签',
     builtin: true,
+    overlay: false,
     pageCount: 2,
     pageWidth: mmToPt(100),
     pageHeight: mmToPt(100),
@@ -51,6 +52,7 @@ const BUILTIN_ENTRIES: readonly TemplateEntry[] = [
     name: '进仓标签',
     category: '标签',
     builtin: true,
+    overlay: false,
     pageCount: 1,
     pageWidth: mmToPt(100),
     pageHeight: mmToPt(100),
@@ -61,6 +63,7 @@ const BUILTIN_ENTRIES: readonly TemplateEntry[] = [
     name: '空运货物标签',
     category: '标签',
     builtin: true,
+    overlay: false,
     pageCount: 1,
     pageWidth: mmToPt(100),
     pageHeight: mmToPt(150),
@@ -71,6 +74,7 @@ const BUILTIN_ENTRIES: readonly TemplateEntry[] = [
     name: '分拣标签',
     category: '标签',
     builtin: true,
+    overlay: false,
     pageCount: 1,
     pageWidth: mmToPt(100),
     pageHeight: mmToPt(150),
@@ -85,6 +89,7 @@ const MY_ENTRIES: readonly TemplateEntry[] = [
     name: '箱唛',
     category: '标签',
     builtin: false,
+    overlay: false,
     pageCount: 1,
     pageWidth: mmToPt(100),
     pageHeight: mmToPt(100),
@@ -95,6 +100,7 @@ const MY_ENTRIES: readonly TemplateEntry[] = [
     name: '提单',
     category: '货代',
     builtin: false,
+    overlay: false,
     pageCount: 2,
     pageWidth: mmToPt(210),
     pageHeight: mmToPt(297),
@@ -685,6 +691,37 @@ describe('新建 PDF 对话框：我的模板', () => {
     click(create());
     await settle();
     expect(creates).toEqual([{ kind: 'template', id: 'builtin:air-cargo' }]);
+  });
+});
+
+describe('新建 PDF 对话框：套打模板', () => {
+  const OVERLAY: TemplateEntry = {
+    ...MY_ENTRIES[1]!,
+    id: 'overlay-bl',
+    name: '海运提单',
+    overlay: true,
+  };
+  const entries = [...ENTRIES, OVERLAY];
+
+  it('卡片上标“套打”，搜“套打”找得到', async () => {
+    const { view, radio, card, cardNames } = setup({ entries });
+    await settle();
+    click(radio('我的模板'));
+    expect(card('海运提单').querySelector('.mg-template-tag')?.textContent).toBe('套打');
+    expect(card('提单').querySelector('.mg-template-tag')).toBeNull();
+    type(view.querySelector<HTMLInputElement>('input[type="search"]')!, '套打');
+    expect(cardNames()).toEqual(['海运提单']);
+  });
+
+  it('从套打模板新建：状态栏说底图不打印', async () => {
+    const { radio, card, create, creates, statuses } = setup({ entries });
+    await settle();
+    click(radio('我的模板'));
+    click(card('海运提单'));
+    click(create());
+    await settle();
+    expect(creates).toEqual([{ kind: 'template', id: 'overlay-bl' }]);
+    expect(statuses).toEqual(['已从套打模板“海运提单”新建。底图只显示、不打印。']);
   });
 });
 

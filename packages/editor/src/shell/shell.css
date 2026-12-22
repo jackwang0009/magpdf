@@ -1146,6 +1146,17 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* 套打底图那一行的“不打印” */
+.mg-layer-badge {
+  flex: none;
+  padding: 0 4px;
+  border: 1px solid var(--mg-line);
+  border-radius: 3px;
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
+  font-weight: 400;
+  line-height: 14px;
+}
 
 /* 页面：虚拟列表，行高固定（PagesPanel 的 ROW_HEIGHT），行绝对定位在轨道上 */
 .mg-pages-panel > .mg-panel-body {
@@ -1548,10 +1559,23 @@ button.mg-history-step:not(:disabled):hover {
   border-color: var(--mg-accent);
 }
 .mg-template-preview {
+  position: relative;
   display: grid;
   place-items: center;
   height: 92px;
   background: var(--mg-tab-active);
+}
+/* 套打模板缩略图角上的“套打” */
+.mg-template-tag {
+  position: absolute;
+  top: 4px;
+  left: 4px;
+  padding: 0 5px;
+  border-radius: 3px;
+  background: var(--mg-accent);
+  color: #fff;
+  font-size: var(--mg-font-size-small);
+  line-height: 16px;
 }
 .mg-template-preview > img {
   max-width: 100%;
@@ -3460,42 +3484,43 @@ button.mg-history-step:not(:disabled):hover {
   border: 1px solid var(--mg-accent);
   background: var(--mg-handle-fill);
 }
-.mg-extract-handle[data-handle='nw'] {
+/* 框上八个手柄放在哪、用什么光标（提取印章、套打裁剪共用）；大小和样子各自定 */
+.mg-box-handle[data-handle='nw'] {
   left: 0;
   top: 0;
   cursor: nwse-resize;
 }
-.mg-extract-handle[data-handle='n'] {
+.mg-box-handle[data-handle='n'] {
   left: 50%;
   top: 0;
   cursor: ns-resize;
 }
-.mg-extract-handle[data-handle='ne'] {
+.mg-box-handle[data-handle='ne'] {
   left: 100%;
   top: 0;
   cursor: nesw-resize;
 }
-.mg-extract-handle[data-handle='e'] {
+.mg-box-handle[data-handle='e'] {
   left: 100%;
   top: 50%;
   cursor: ew-resize;
 }
-.mg-extract-handle[data-handle='se'] {
+.mg-box-handle[data-handle='se'] {
   left: 100%;
   top: 100%;
   cursor: nwse-resize;
 }
-.mg-extract-handle[data-handle='s'] {
+.mg-box-handle[data-handle='s'] {
   left: 50%;
   top: 100%;
   cursor: ns-resize;
 }
-.mg-extract-handle[data-handle='sw'] {
+.mg-box-handle[data-handle='sw'] {
   left: 0;
   top: 100%;
   cursor: nesw-resize;
 }
-.mg-extract-handle[data-handle='w'] {
+.mg-box-handle[data-handle='w'] {
   left: 0;
   top: 50%;
   cursor: ew-resize;
@@ -3577,6 +3602,318 @@ button.mg-history-step:not(:disabled):hover {
 }
 @media (max-width: 760px) {
   .mg-extract-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* ---- 新建套打模板（《交互设计》6.7）：左边底图，右边尺寸校正；窗口矮时只有中间滚动 ---- */
+.mg-overlay-dialog {
+  box-sizing: border-box;
+  width: 940px;
+  max-width: 94vw;
+  max-height: calc(100vh - 24px);
+  padding: 0;
+  color: var(--mg-text);
+  font: inherit;
+}
+.mg-overlay-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+.mg-overlay-dialog::backdrop {
+  background: var(--mg-page-outline);
+}
+.mg-overlay-form {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+.mg-overlay-body {
+  display: grid;
+  flex: 1;
+  grid-template-columns: minmax(0, 1fr) 300px;
+  align-items: start;
+  gap: 14px;
+  min-height: 0;
+  padding: 10px;
+  overflow-y: auto;
+}
+.mg-overlay-source,
+.mg-overlay-controls,
+.mg-overlay-picture,
+.mg-overlay-stage-area {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.mg-overlay-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  min-width: 0;
+}
+.mg-overlay-zoom {
+  margin-left: auto;
+}
+.mg-overlay-option {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.mg-overlay-dialog input[type='radio'] {
+  margin: 0;
+  accent-color: var(--mg-accent);
+}
+.mg-overlay-dialog input[type='text'],
+.mg-overlay-dialog input[type='number'] {
+  box-sizing: border-box;
+  min-width: 0;
+  height: var(--mg-row-height);
+  padding: 0 6px;
+  border: 1px solid var(--mg-line);
+  border-radius: 3px;
+  background: var(--mg-cell-background);
+  color: var(--mg-text);
+  font: inherit;
+}
+.mg-overlay-page {
+  width: 64px;
+}
+.mg-overlay-view {
+  position: relative;
+  height: clamp(220px, 58vh, 560px);
+  border: 1px solid var(--mg-line);
+  border-radius: 3px;
+  background: var(--mg-canvas-backdrop);
+}
+.mg-overlay-scroll {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  overflow: auto;
+}
+/* 用 margin: auto 居中：放大到超出时两边都滚得到 */
+.mg-overlay-pad {
+  flex: none;
+  margin: auto;
+}
+.mg-overlay-stage {
+  position: relative;
+  line-height: 0;
+  touch-action: none;
+  user-select: none;
+}
+.mg-overlay-stage[data-mode='measure'] {
+  cursor: crosshair;
+}
+.mg-overlay-stage:focus-visible {
+  outline: 2px solid var(--mg-accent);
+  outline-offset: 2px;
+}
+.mg-overlay-image {
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: var(--mg-handle-fill);
+}
+.mg-overlay-drawing {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+.mg-overlay-shade {
+  fill: var(--mg-page-outline);
+}
+.mg-overlay-ruler-halo {
+  stroke: var(--mg-handle-fill);
+  stroke-width: 3px;
+}
+.mg-overlay-ruler-line {
+  stroke: var(--mg-accent);
+  stroke-width: 1px;
+}
+.mg-overlay-box {
+  position: absolute;
+  box-sizing: border-box;
+  border: 1px solid var(--mg-accent);
+  box-shadow: 0 0 0 1px var(--mg-handle-fill);
+}
+.mg-overlay-handle {
+  position: absolute;
+  box-sizing: border-box;
+  width: 12px;
+  height: 12px;
+  margin: -6px 0 0 -6px;
+  padding: 0;
+  border: 1px solid var(--mg-accent);
+  border-radius: 0;
+  background: var(--mg-handle-fill);
+}
+/* 选中的手柄要一直看得出来：方向键挪的就是它 */
+.mg-overlay-handle:focus {
+  outline: 2px solid var(--mg-accent);
+  outline-offset: 1px;
+  background: var(--mg-accent);
+}
+.mg-overlay-point {
+  position: absolute;
+  box-sizing: border-box;
+  width: 22px;
+  height: 22px;
+  margin: -11px 0 0 -11px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  cursor: move;
+}
+.mg-overlay-point::before,
+.mg-overlay-point::after {
+  content: '';
+  position: absolute;
+  background: var(--mg-accent);
+  box-shadow: 0 0 0 1px var(--mg-handle-fill);
+}
+.mg-overlay-point::before {
+  left: 10px;
+  top: 1px;
+  width: 2px;
+  height: 20px;
+}
+.mg-overlay-point::after {
+  left: 1px;
+  top: 10px;
+  width: 20px;
+  height: 2px;
+}
+.mg-overlay-point:focus {
+  outline: 2px solid var(--mg-accent);
+  outline-offset: 1px;
+}
+/* 量得的长度写在连线中点上方；底下总是单据的图（浅色），不跟着界面的深浅 */
+.mg-overlay-distance {
+  position: absolute;
+  transform: translate(-50%, calc(-100% - 6px));
+  padding: 0 6px;
+  border-radius: 3px;
+  background: var(--mg-handle-fill);
+  color: #1e1e1e;
+  font-size: var(--mg-font-size-small);
+  line-height: 18px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.mg-overlay-hint,
+.mg-overlay-note,
+.mg-overlay-error,
+.mg-overlay-warning,
+.mg-overlay-footnote {
+  margin: 0;
+  font-size: var(--mg-font-size-small);
+}
+.mg-overlay-hint,
+.mg-overlay-note,
+.mg-overlay-footnote,
+.mg-overlay-caption,
+.mg-overlay-unit,
+.mg-overlay-measured {
+  color: var(--mg-text-muted);
+}
+.mg-overlay-error {
+  color: var(--mg-danger);
+}
+.mg-overlay-warning {
+  color: var(--mg-search-highlight);
+}
+.mg-overlay-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.mg-overlay-file-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mg-overlay-group {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  padding: 8px;
+  border: 1px solid var(--mg-line);
+  border-radius: 3px;
+}
+.mg-overlay-group legend {
+  padding: 0 4px;
+}
+.mg-overlay-crop {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+}
+.mg-overlay-crop-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.mg-overlay-crop-field input {
+  width: 100%;
+}
+.mg-overlay-crop .mg-overlay-unit {
+  grid-column: 3;
+  grid-row: 1 / span 2;
+}
+.mg-overlay-reset {
+  justify-self: start;
+}
+.mg-overlay-detail {
+  display: grid;
+  gap: 4px;
+  padding-left: 20px;
+}
+.mg-overlay-detail p,
+.mg-overlay-result p {
+  margin: 0;
+}
+.mg-overlay-field {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+}
+.mg-overlay-dialog .mg-overlay-field input {
+  width: 80px;
+}
+.mg-overlay-result {
+  display: grid;
+  gap: 4px;
+}
+/* 中间那一块滚动时，和下面固定的小字分得开 */
+.mg-overlay-footnote {
+  padding: 8px 10px 0;
+  border-top: 1px solid var(--mg-line);
+}
+.mg-overlay-create-error {
+  padding: 4px 10px 0;
+}
+.mg-overlay-actions button:last-child:not(:disabled) {
+  background: var(--mg-accent);
+  color: #fff;
+}
+@media (max-width: 760px) {
+  .mg-overlay-body {
     grid-template-columns: minmax(0, 1fr);
   }
 }

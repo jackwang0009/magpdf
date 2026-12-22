@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { createMockDocument } from '../document/mockDocument';
 import type { DocumentSnapshot } from '../document/types';
+import { t } from '../i18n';
 import { editorStore } from '../store/editorStore';
 import { DocumentBanner, overlayOnlyDetail, overlayOnlyMessage } from './DocumentBanner';
 
@@ -93,6 +94,49 @@ describe('文档面板顶部的提示条', () => {
       editorStore.getState().updateSnapshot(id, snapshot);
     });
     expect(container.querySelector('.mg-doc-banner')).toBeNull();
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it('有套打底图时提醒底图不打印、先校准偏移；和“只能添加内容”同时出现时两条都在', async () => {
+    const snapshot: DocumentSnapshot = createMockDocument({
+      id,
+      name: '测试.pdf',
+      pageCount: 2,
+      template: 'report',
+    });
+    const backdrop = {
+      id: 'bg',
+      type: 'image',
+      name: '套打底图',
+      bbox: { x: 0, y: 0, width: 100, height: 100 },
+      locked: true,
+      backdrop: true,
+    } as const;
+    const [first, second] = snapshot.pages;
+    const withBackdrop = {
+      ...snapshot,
+      pages: [{ ...first!, objects: [backdrop, ...first!.objects] }, second!],
+    };
+    editorStore.getState().openDocument(withBackdrop);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<DocumentBanner documentId={id} />);
+    });
+    const banners = () =>
+      [...container.querySelectorAll('.mg-doc-banner')].map((banner) => banner.textContent);
+    expect(banners()).toEqual([t.overlay.banner]);
+
+    await act(async () => {
+      editorStore.getState().updateSnapshot(id, {
+        ...withBackdrop,
+        pages: [withBackdrop.pages[0]!, { ...second!, overlayOnly: { reason: '测试' } }],
+      });
+    });
+    expect(banners()).toEqual([overlayOnlyMessage([1]), t.overlay.banner]);
     await act(async () => {
       root.unmount();
     });

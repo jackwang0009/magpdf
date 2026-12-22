@@ -44,6 +44,8 @@ import { format, t } from '../../i18n';
 import { useEditorStore } from '../../store/editorStore';
 import { useEditorHost } from '../editorHost';
 import type { StampEntry, StampKind, StampLibrary } from '../editorHost';
+import { PagePager } from '../PagePager';
+import { useModalDialog } from '../useModalDialog';
 
 type SourceKind = 'file' | 'page';
 type Background = 'checker' | 'white';
@@ -157,9 +159,6 @@ export function StampExtractDialog({
   const [pageIndex, setPageIndex] = useState(() =>
     clampInt(currentPage, 0, Math.max(0, pageCount - 1)),
   );
-  const [pageDraft, setPageDraft] = useState(() =>
-    String(clampInt(currentPage, 0, Math.max(0, pageCount - 1)) + 1),
-  );
   const [pageSource, setPageSource] = useState<{
     readonly index: number;
     readonly image: DecodedImage;
@@ -194,32 +193,8 @@ export function StampExtractDialog({
   /** 下一次框有了，把焦点给它（用键盘放出框之后接着用方向键） */
   const focusBox = useRef(false);
 
-  useEffect(() => {
-    const node = dialog.current;
-    node?.showModal();
-    return () => node?.close();
-  }, []);
-
-  // 存的时候对话框不能关，做法同骑缝章对话框：Esc 在窗口上拦住；万一浏览器还是关了，马上再打开
-  const busyNow = useRef(false);
-  busyNow.current = busy;
-  useEffect(() => {
-    if (!busy) return;
-    const hold = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') event.preventDefault();
-    };
-    window.addEventListener('keydown', hold, true);
-    return () => window.removeEventListener('keydown', hold, true);
-  }, [busy]);
-  useEffect(() => {
-    const node = dialog.current;
-    if (!node) return;
-    const reopen = () => {
-      if (busyNow.current && node.isConnected && !node.open) node.showModal();
-    };
-    node.addEventListener('close', reopen);
-    return () => node.removeEventListener('close', reopen);
-  }, []);
+  // 存的时候对话框不能关
+  useModalDialog(dialog, busy);
 
   // 文档关了（引擎重启后没能重新载入）：页面来源没有了，回到图片文件
   useEffect(() => {
@@ -395,12 +370,6 @@ export function StampExtractDialog({
     } catch (error) {
       if (turn === fileTurn.current) setFileProblem(describeError(error));
     }
-  }
-
-  function goToPage(index: number) {
-    const next = clampInt(index, 0, Math.max(0, pageCount - 1));
-    setPageIndex(next);
-    setPageDraft(String(next + 1));
   }
 
   function pointFrom(event: ReactPointerEvent<HTMLDivElement>): Point | null {
@@ -596,56 +565,19 @@ export function StampExtractDialog({
                 ) : null}
               </div>
             ) : (
-              <div className="mg-extract-row mg-extract-pager">
-                <button
-                  type="button"
-                  aria-label={t.stampExtract.previousPage}
-                  disabled={busy || pageIndex <= 0}
-                  onClick={() => goToPage(pageIndex - 1)}
-                >
-                  ‹
-                </button>
-                <label className="mg-extract-option">
-                  <span>{t.stampExtract.page}</span>
-                  <input
-                    type="number"
-                    className="mg-extract-page"
-                    aria-label={t.stampExtract.page}
-                    min={1}
-                    max={pageCount}
-                    step={1}
-                    value={pageDraft}
-                    disabled={busy}
-                    onChange={(event) => {
-                      const text = event.currentTarget.value;
-                      setPageDraft(text);
-                      const n = Number(text);
-                      if (text.trim() !== '' && Number.isInteger(n) && n >= 1 && n <= pageCount) {
-                        setPageIndex(n - 1);
-                      }
-                    }}
-                    onBlur={() => setPageDraft(String(pageIndex + 1))}
-                    onKeyDown={(event) => {
-                      // 页码框里按回车是确认页码，不是存印章
-                      if (event.key === 'Enter') {
-                        event.preventDefault();
-                        setPageDraft(String(pageIndex + 1));
-                      }
-                    }}
-                  />
-                </label>
-                <span className="mg-extract-note">
-                  {format(t.stampExtract.pageCount, { n: pageCount })}
-                </span>
-                <button
-                  type="button"
-                  aria-label={t.stampExtract.nextPage}
-                  disabled={busy || pageIndex >= pageCount - 1}
-                  onClick={() => goToPage(pageIndex + 1)}
-                >
-                  ›
-                </button>
-              </div>
+              <PagePager
+                page={pageIndex}
+                count={pageCount}
+                disabled={busy}
+                onChange={setPageIndex}
+                prefix="mg-extract"
+                labels={{
+                  previous: t.stampExtract.previousPage,
+                  next: t.stampExtract.nextPage,
+                  page: t.stampExtract.page,
+                  total: t.stampExtract.pageCount,
+                }}
+              />
             )}
 
             <div className="mg-extract-stage-area" aria-busy={pageLoading}>
@@ -688,7 +620,7 @@ export function StampExtractDialog({
                       {HANDLES.map((handle) => (
                         <span
                           key={handle}
-                          className="mg-extract-handle"
+                          className="mg-box-handle mg-extract-handle"
                           data-handle={handle}
                           aria-hidden="true"
                         />

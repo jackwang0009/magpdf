@@ -13,6 +13,7 @@
 //!   空白带（只有一格）时不算数。
 //! - 拆分在任务进程里跑（方案 3.3），读的是编辑进程写出来的这几页（`page.extract`），结果是一份新文档。
 
+use magpdf_content::pdf::overlay::{OverlayLayerError, register};
 use pdfium_sys::{Document, Library, Matrix, Page, RenderOptions, SaveFlags};
 
 /// 行数、列数最多几个。
@@ -62,6 +63,9 @@ pub enum SplitError {
     Invalid(String),
     #[error(transparent)]
     Pdfium(#[from] pdfium_sys::Error),
+    /// 套打底图的图层没能登记进结果（[`register`]），说明是给开发看的。
+    #[error("套打图层写不进文件：{0}")]
+    Layers(#[from] OverlayLayerError),
     #[error("已取消")]
     Cancelled,
 }
@@ -200,8 +204,10 @@ pub fn split(
             fit_to_labels(lib, &cells_doc, width, height, |done| progress(done, total))?
         }
     };
+    let bytes = out.save_to_vec(SaveFlags::NO_INCREMENTAL)?;
     Ok(Split {
-        bytes: out.save_to_vec(SaveFlags::NO_INCREMENTAL)?,
+        // 拼页、导入页面不带文档目录里的图层登记，套打底图要补上
+        bytes: register(&bytes)?.unwrap_or(bytes),
         pages: out.page_count(),
     })
 }

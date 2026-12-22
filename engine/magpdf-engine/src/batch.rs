@@ -10,13 +10,17 @@
 //!   Form XObject，每张都引用它，每一批只存一份（一批最多 [`PAGES_PER_CHUNK`] 页，原因见那个常量）；随序号
 //!   变的组件每张按原来的位置重新生成（[`Placement`]），还是组件：序号组件记着这一张的序号，别的组件的内容换成
 //!   这一张的文字（花括号写两遍，不再是占位符）。
+//! - 套打模板的底图（[`crate::overlay`]）不并进固定内容：单独做成一个 Form（同样每一批只存一份），放在每一张
+//!   的最下面，带底图的标记，还是锁定的底图，打印不出来。
 //! - 结果是一份新文档，模板不动。
 
 use magpdf_components::params::{self, MAX_BATCH};
 use magpdf_components::template::{self, Vars};
+use magpdf_content::pdf::overlay::{MARK, OverlayLayerError, ROLE, register};
 use pdfium_sys::{Document, Library, Matrix, Page, Rect, SaveFlags};
 
 use crate::component::{BuildError, ComponentKind, ComponentSpec, OwnedValue, Placement};
+use crate::overlay::is_backdrop;
 
 /// 总数、起始值和步长。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +71,9 @@ pub enum BatchError {
     /// 有一张生成不出来（比如找不到字体），说明可以直接给用户看。
     #[error("{0}")]
     Build(String),
+    /// 套打底图的图层没能登记进结果（[`register`]），说明是给开发看的。
+    #[error("套打图层写不进文件：{0}")]
+    Layers(#[from] OverlayLayerError),
     #[error("已取消")]
     Cancelled,
 }
@@ -306,7 +313,8 @@ pub fn generate(
     mut progress: impl FnMut(u32, u32) -> bool,
 ) -> Result<Generated, BatchError> {
     batch.validate()?;
-    let src = Document::load_shared(lib, std::sync::Arc::new(source), None)?;
+    let source = std::sync::Arc::new(source);
+    let src = Document::load_shared(lib, std::sync::Arc::clone(&source), None)?;
     let out = Document::create(lib)?;
     struct Prepared {
         width: f32,
@@ -314,8 +322,12 @@ pub fn generate(
         matrix: Matrix,
         pad: u32,
         variables: Vec<(ComponentSpec, Placement)>,
+        /// 这一页有套打底图。
+        backdrop: bool,
     }
     let mut prepared = Vec::new();
+    // 只留套打底图的一份：和 `src` 是同一份模板，有底图的页把别的对象摘掉。没有底图时不开
+    let mut backdrops: Option<Document<'_>> = None;
     for index in 0..src.page_count() {
         let page = src.page(index)?;
         let template = read_page(&page, index);
@@ -327,9 +339,37 @@ pub fn generate(
             let placement = Placement::of(&page, &object, &variable.spec).map_err(build_error)?;
             variables.push((variable.spec.clone(), placement));
         }
-        // 随序号变的组件拿掉，剩下的是各张共用的固定内容
-        for variable in template.variables.iter().rev() {
-            drop(page.detach_at(variable.z)?);
+        let backdrop_at: Vec<usize> = (0..page.object_count())
+            .filter(|&z| page.object(z).is_some_and(|object| is_backdrop(&object)))
+            .collect();
+        if !backdrop_at.is_empty() {
+            let only = match &backdrops {
+                Some(doc) => doc,
+                None => backdrops.insert(Document::load_shared(
+                    lib,
+                    std::sync::Arc::clone(&source),
+                    None,
+                )?),
+            };
+            let page = only.page(index)?;
+            for z in (0..page.object_count()).rev() {
+                if !backdrop_at.contains(&z) {
+                    drop(page.detach_at(z)?);
+                }
+            }
+            page.generate_content()?;
+        }
+        // 随序号变的组件和底图拿掉，剩下的是各张共用的固定内容
+        let mut removed: Vec<usize> = template
+            .variables
+            .iter()
+            .map(|variable| variable.z)
+            .chain(backdrop_at.iter().copied())
+            .collect();
+        removed.sort_unstable();
+        removed.dedup();
+        for &z in removed.iter().rev() {
+            drop(page.detach_at(z)?);
         }
         page.generate_content()?;
         let bounds = page.bounding_box().unwrap_or_else(|| page.media_box());
@@ -339,6 +379,7 @@ pub fn generate(
             matrix: page_matrix(bounds, page.rotation()),
             pad: template.pad,
             variables,
+            backdrop: !backdrop_at.is_empty(),
         });
     }
     // 每一批的页数不超过 PAGES_PER_CHUNK，但至少装得下一张的全部页
@@ -349,17 +390,31 @@ pub fn generate(
     while first < batch.total {
         let last = first.saturating_add(labels_per_chunk).min(batch.total);
         let chunk = Document::create(lib)?;
-        // 这一批的固定内容：每个模板页一个 Form XObject，这一批的每一张都引用它
+        // 这一批的固定内容和底图：每个模板页一个 Form XObject，这一批的每一张都引用它
         let fixed = (0..prepared.len())
             .map(|index| chunk.xobject_from_page(&src, index))
             .collect::<Result<Vec<_>, _>>()?;
+        let beneath = prepared
+            .iter()
+            .enumerate()
+            .map(|(index, template)| match &backdrops {
+                Some(only) if template.backdrop => chunk.xobject_from_page(only, index).map(Some),
+                _ => Ok(None),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         for k in first..last {
             let n = batch.number(k);
-            for (template, fixed) in prepared.iter().zip(&fixed) {
+            for ((template, fixed), beneath) in prepared.iter().zip(&fixed).zip(&beneath) {
                 let page =
                     chunk.add_blank_page(chunk.page_count(), template.width, template.height)?;
+                if let Some(beneath) = beneath {
+                    let mut form = beneath.new_form()?;
+                    form.as_object()
+                        .add_string_mark(&chunk, MARK, &[("Role", ROLE)])?;
+                    page.attach(&mut form, 0)?;
+                }
                 let mut form = fixed.new_form()?;
-                page.attach(&mut form, 0)?;
+                page.attach(&mut form, page.object_count())?;
                 for (spec, placement) in &template.variables {
                     let (label, _) = label_spec(spec, n, &batch, template.pad);
                     let mut object = placement
@@ -383,8 +438,10 @@ pub fn generate(
         out.import_pages(&chunk, &pages)?;
         first = last;
     }
+    let bytes = out.save_to_vec(SaveFlags::NO_INCREMENTAL)?;
     Ok(Generated {
-        bytes: out.save_to_vec(SaveFlags::NO_INCREMENTAL)?,
+        // 导入页面不带文档目录里的图层登记，套打底图要补上
+        bytes: register(&bytes)?.unwrap_or(bytes),
         pages: out.page_count(),
     })
 }

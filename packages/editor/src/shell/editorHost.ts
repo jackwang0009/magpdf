@@ -5,6 +5,9 @@ import type {
   DiagnosticsExportResult,
   DiagnosticsPreview,
   JobKind,
+  OverlayBase,
+  OverlayBaseCut,
+  OverlayBasePage,
   PrintCheck,
   PrintPreview,
   PrintSettings,
@@ -166,6 +169,8 @@ export interface EditorHost {
   readonly settings?: SettingsHost;
   /** 本机模板库和真实 PDF 草稿。 */
   readonly templates?: TemplateHost;
+  /** 套打：用空白单据做带底图的文档（方案 10.6）。宿主没有这一项时菜单里没有“新建套打模板…”。 */
+  readonly overlay?: OverlayHost;
   /**
    * 关于和诊断包（方案 13.4）。宿主没有这一项时（浏览器里看界面、测试）“关于”用替身（没有 PDFium、识别引擎的
    * 版本，也没有第三方许可声明），“导出诊断包…”不能用。
@@ -307,10 +312,25 @@ export interface TemplateEntry {
    * 顺序固定。宿主给的老数据没有这个字段时，会话补成 false，界面里不用判 undefined。
    */
   readonly builtin: boolean;
+  /** 套打模板：文档里有底图。老数据没有这个字段时，会话补成 false。 */
+  readonly overlay: boolean;
   readonly pageCount: number;
   readonly pageWidth: number;
   readonly pageHeight: number;
   readonly thumbnail: string | null;
+}
+
+/**
+ * 用空白单据新建套打文档（方案 10.6、《交互设计》6.7）。选文件、读文件、写文档都由主进程经手，界面不传路径。
+ * 出错时以可以直接显示给用户的原因拒绝。
+ */
+export interface OverlayHost {
+  /** 弹系统对话框选底图；取消是 null。 */
+  pickBase(): Promise<OverlayBase | null>;
+  /** 选好的文件的另一页（从 0 数）。 */
+  basePage(page: number): Promise<OverlayBasePage>;
+  /** 新建套打文档并打开。 */
+  create(cut: OverlayBaseCut): Promise<void>;
 }
 
 /** 新建文档从哪里来：模板库里的一份模板，或者按这个纸张建的空白文档。 */

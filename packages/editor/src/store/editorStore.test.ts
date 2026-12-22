@@ -120,6 +120,37 @@ describe('编辑器状态', () => {
   });
 });
 
+describe('编辑器状态：模拟文档里调层级', () => {
+  it('套打底图垫在最下面：置于底层只到它上面一层', () => {
+    const store = createEditorStore();
+    const bbox = { x: 0, y: 0, width: 10, height: 10 };
+    store.getState().openDocument({
+      id: 'overlay',
+      name: '套打.pdf',
+      dirty: false,
+      version: 0,
+      pages: [
+        {
+          index: 0,
+          width: 600,
+          height: 800,
+          objects: [
+            { id: 'bg', type: 'image', name: '套打底图', bbox, locked: true, backdrop: true },
+            { id: 'a', type: 'path', name: 'a', bbox },
+            { id: 'b', type: 'path', name: 'b', bbox },
+          ],
+        },
+      ],
+    });
+    const order = () =>
+      store.getState().documents['overlay']!.snapshot.pages[0]!.objects.map((o) => o.id);
+    store.getState().reorderObjects('overlay', ['b'], 'back');
+    expect(order()).toEqual(['bg', 'b', 'a']);
+    store.getState().reorderObjects('overlay', ['b'], 'backward');
+    expect(order()).toEqual(['bg', 'b', 'a']);
+  });
+});
+
 describe('编辑器状态：识别文字', () => {
   const lines = [
     {

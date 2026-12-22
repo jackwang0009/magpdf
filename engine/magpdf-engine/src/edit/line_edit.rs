@@ -152,6 +152,7 @@ impl Session<'_> {
             ));
         }
         self.doc.release_pages(KEPT_PAGES);
+        self.ensure_unlocked(id)?;
         let (page, z) = self.locate(id)?;
         // 先过保真校验再读：重新生成内容流会让对象变样的页，原有的文字一概不改
         if !self.created.contains(&id)

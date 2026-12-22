@@ -13,6 +13,7 @@ import { useEditorHost } from './editorHost';
 import type { StampEntry } from './editorHost';
 import { buildSeamRequest, defaultSeamFields, evaluateSeamForm, mmText } from './seamSeal';
 import type { SeamFormFields, SeamPlan } from './seamSeal';
+import { useModalDialog } from './useModalDialog';
 
 /** 选好的印章：来自印章库或者一个图片文件。 */
 interface Stamp {
@@ -85,34 +86,8 @@ export function SeamSealDialog({
   /** 选印章是异步的（读文件、读印章库）：只认最后选的那一次 */
   const pickTurn = useRef(0);
 
-  useEffect(() => {
-    const node = dialog.current;
-    node?.showModal();
-    return () => node?.close();
-  }, []);
-
-  // 正在盖的时候对话框不能关。连按 Esc 时浏览器会不理 `cancel` 上的 preventDefault 直接关掉：
-  // Esc 在 keydown 上就拦住；万一还是关了，马上再打开。盖的时候按钮都禁用了，焦点不在对话框里的
-  // 控件上，按键不经过对话框，所以在窗口上拦。
-  const busyNow = useRef(false);
-  busyNow.current = busy;
-  useEffect(() => {
-    if (!busy) return;
-    const hold = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') event.preventDefault();
-    };
-    window.addEventListener('keydown', hold, true);
-    return () => window.removeEventListener('keydown', hold, true);
-  }, [busy]);
-  useEffect(() => {
-    const node = dialog.current;
-    if (!node) return;
-    const reopen = () => {
-      if (busyNow.current && node.isConnected && !node.open) node.showModal();
-    };
-    node.addEventListener('close', reopen);
-    return () => node.removeEventListener('close', reopen);
-  }, []);
+  // 正在盖的时候对话框不能关
+  useModalDialog(dialog, busy);
 
   // 文档关了（引擎重启之后没能重新载入），没什么可盖的了
   const gone = doc === undefined;

@@ -116,6 +116,11 @@ export interface PageObject {
   readonly added?: boolean;
   /** MagPDF 写的 OCR 文字层（看不见的文字，方案 6.2 第 4 步）。 */
   readonly ocrText?: boolean;
+  /**
+   * 套打底图（方案 10.6）：只在屏幕上显示、不打印的那个对象。它总是锁定的、画布上点不到，在图层面板里是最下面
+   * 的一层，别的对象不能调到它下面。
+   */
+  readonly backdrop?: boolean;
 }
 
 export interface PageSnapshot {

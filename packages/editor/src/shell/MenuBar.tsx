@@ -101,6 +101,16 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
               },
             ] satisfies MenuItem[])
           : []),
+        // 新建套打模板不用先开着文档：底图是另选的文件
+        ...(host?.overlay
+          ? ([
+              {
+                id: 'newOverlay',
+                label: t.menuItems.newOverlay,
+                command: 'file.newOverlay',
+              },
+            ] satisfies MenuItem[])
+          : []),
         ...(host?.batch
           ? ([
               {

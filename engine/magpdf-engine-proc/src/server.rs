@@ -22,6 +22,7 @@ use magpdf_engine::edit::{
 };
 use magpdf_engine::image_component::{ImageAsset, ImageKind, SealPicture, SeamEdge};
 use magpdf_engine::ocr_layer::{OcrLayer, OcrLayerLine};
+use magpdf_engine::overlay::{BaseCut, OverlayError};
 use magpdf_engine::save::SaveError;
 use magpdf_engine::scan_page::PageKind;
 use magpdf_ipc::frame::{self, Incoming};
@@ -643,6 +644,29 @@ async fn handle_request(
             engine
                 .engine
                 .create_builtin(p.path, p.id)
+                .await
+                .map_err(map_engine_error)?;
+            Ok(Some(frame::response_ok(id, &())))
+        }
+        method::OVERLAY_BASE_PAGE => {
+            let p: messages::OverlayBasePageParams = decode(params)?;
+            let page = engine
+                .engine
+                .overlay_base_page(p.path, p.page, p.max_side)
+                .await
+                .map_err(map_engine_error)?;
+            Ok(Some(frame::response_ok(id, &page)))
+        }
+        method::DOC_CREATE_OVERLAY => {
+            let p: messages::DocCreateOverlayParams = decode(params)?;
+            let cut = BaseCut {
+                page: p.cut.page as usize,
+                crop: p.cut.crop,
+                scale: p.cut.scale,
+            };
+            engine
+                .engine
+                .create_overlay(p.path, p.source, cut)
                 .await
                 .map_err(map_engine_error)?;
             Ok(Some(frame::response_ok(id, &())))
@@ -1867,7 +1891,8 @@ fn wire_object(object: &ObjectSummary) -> messages::ObjectSummary {
         },
         bbox: object.bounds.map(|b| [b.left, b.bottom, b.right, b.top]),
         z: u32::try_from(object.z).unwrap_or(u32::MAX),
-        locked: false,
+        // 现在只有套打底图是锁定的
+        locked: object.backdrop,
         pickable: object.pickable,
         added: object.added,
         image: object.image.as_ref().map(|image| messages::ImageInfo {
@@ -1910,6 +1935,7 @@ fn wire_object(object: &ObjectSummary) -> messages::ObjectSummary {
             },
         }),
         ocr_text: object.ocr_text.then_some(true),
+        backdrop: object.backdrop.then_some(true),
     }
 }
 
@@ -2064,6 +2090,10 @@ fn map_engine_error(e: EngineError) -> RpcError {
     if let EngineError::InvalidArgument(message) = e {
         return RpcError::new(ErrorCode::InvalidArgument, message);
     }
+    // 读底图、做底图的错误：说法是写给用户看的
+    if let EngineError::Overlay(overlay) = &e {
+        return RpcError::new(overlay_error_code(overlay), overlay.to_string());
+    }
     // 内置模板做文档时出的错：放不上组件、找不到字体……和用户自己放组件时一样处理；定义本身有问题是我们的错
     if let EngineError::Builtin(builtin) = e {
         return match builtin {
@@ -2102,6 +2132,7 @@ fn map_engine_error(e: EngineError) -> RpcError {
         | EditError::FontNotEmbeddable(_)
         | EditError::FormNotExplodable(_)
         | EditError::ReorderAcrossStreams { .. }
+        | EditError::Locked
         | EditError::Pages(_)),
     ) = &e
     {
@@ -2126,7 +2157,8 @@ fn map_engine_error(e: EngineError) -> RpcError {
         EngineError::Batch(BatchError::Invalid(_) | BatchError::Build(_)) => {
             ErrorCode::InvalidArgument
         }
-        EngineError::Batch(BatchError::Pdfium(_)) => ErrorCode::Internal,
+        EngineError::Batch(BatchError::Pdfium(_) | BatchError::Layers(_)) => ErrorCode::Internal,
+        EngineError::Overlay(overlay) => overlay_error_code(overlay),
         EngineError::VersionConflict { .. } => ErrorCode::VersionConflict,
         EngineError::Edit(edit) => edit_error_code(edit),
         EngineError::Save(SaveError::Signed) => ErrorCode::SignedFullSave,
@@ -2136,10 +2168,26 @@ fn map_engine_error(e: EngineError) -> RpcError {
             SaveError::Pdfium(_)
             | SaveError::SelfCheck
             | SaveError::NotIncremental(_)
-            | SaveError::PageTree(_),
+            | SaveError::PageTree(_)
+            | SaveError::Layers(_),
         ) => ErrorCode::Internal,
     };
     code.error_with(e.to_string())
+}
+
+/// 读底图、做底图失败时用哪个错误码。
+fn overlay_error_code(error: &OverlayError) -> ErrorCode {
+    match error {
+        OverlayError::NotFound => ErrorCode::FileNotFound,
+        OverlayError::Password => ErrorCode::PasswordRequired,
+        OverlayError::Damaged => ErrorCode::FileDamaged,
+        OverlayError::Format | OverlayError::Unsupported(_) => ErrorCode::Unsupported,
+        OverlayError::Argument(_) => ErrorCode::InvalidArgument,
+        OverlayError::Io(_)
+        | OverlayError::Pdfium(_)
+        | OverlayError::Layer(_)
+        | OverlayError::SelfCheck => ErrorCode::Internal,
+    }
 }
 
 /// 编辑失败时用哪个错误码（《接口协议》第 8 节）。
@@ -2147,6 +2195,7 @@ fn edit_error_code(error: &EditError) -> ErrorCode {
     match error {
         EditError::NoObject(_) => ErrorCode::ObjectNotFound,
         EditError::PageNotEditable { .. } => ErrorCode::PageOverlayOnly,
+        EditError::Locked => ErrorCode::ObjectLocked,
         // 协议里没有“没有可撤销的操作”这样的码，按参数不合法报。
         EditError::NoTarget
         | EditError::SingularMatrix
@@ -2164,7 +2213,7 @@ fn edit_error_code(error: &EditError) -> ErrorCode {
         EditError::FormNotExplodable(_) => ErrorCode::FormNotExplodable,
         EditError::OcrLayer(_) | EditError::Pages(_) => ErrorCode::InvalidArgument,
         EditError::Source(source) => open_error_code(source, false),
-        EditError::Pdfium(_) | EditError::NoFill => ErrorCode::Internal,
+        EditError::Pdfium(_) | EditError::NoFill | EditError::Layers(_) => ErrorCode::Internal,
     }
 }
 

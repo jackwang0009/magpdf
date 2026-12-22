@@ -22,7 +22,7 @@ import {
 } from '../document/textStyle';
 import type { TextStyle } from '../document/textStyle';
 import type { DocumentSnapshot, ImageKind, PageObject, PageSnapshot } from '../document/types';
-import { arrangeZOrder } from '../document/zOrder';
+import { arrangeZOrderAbove } from '../document/zOrder';
 import type { ZOrderTarget } from '../document/zOrder';
 import { mmToPt, translateRect } from '../geometry';
 import type { Point, Rect } from '../geometry';
@@ -506,10 +506,11 @@ export function createEditorStore(): EditorStore {
         updateDocument(id, (doc) => {
           let changed = false;
           const pages = doc.snapshot.pages.map((page) => {
-            const objects = arrangeZOrder(
+            const objects = arrangeZOrderAbove(
               page.objects,
               new Set(page.objects.filter((o) => selected.has(o.id))),
               op,
+              (object) => object.backdrop === true,
             );
             if (objects.every((object, i) => object === page.objects[i])) return page;
             changed = true;

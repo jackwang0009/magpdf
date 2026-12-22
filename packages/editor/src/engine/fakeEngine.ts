@@ -90,7 +90,7 @@ import {
   seamStripIndex,
   seamStripRect,
 } from '../document/seamGeometry';
-import { arrangeZOrder } from '../document/zOrder';
+import { arrangeZOrderAbove } from '../document/zOrder';
 import { mmToPt, ptToMm } from '../geometry';
 import { FakeTransport } from './fakeTransport';
 
@@ -128,6 +128,11 @@ export interface FakeObject {
   readonly form?: FakeForm;
   /** MagPDF 写的 OCR 文字层：`obj.list` 报 `ocrText`，不能拆开 */
   readonly ocrText?: boolean;
+  /**
+   * 套打底图：`obj.list` 报 `backdrop`、锁定、点不到；改它的命令报 `E_OBJECT_LOCKED`，别的对象调层级时
+   * 最低只能到它上面一层。和真引擎一样，底图放在页面的最下面。
+   */
+  readonly backdrop?: boolean;
 }
 
 /** 内容组里的一个对象：和页面上的对象一样，只是还没有编号，拆开的时候才排。 */
@@ -628,10 +633,12 @@ export class FakeEngine {
       case METHOD.OCR_PAGE_KINDS: {
         const { docId, pageIds } = params as OcrPageKindsParams;
         const result: OcrPageKindsResult = {
-          pages: pageIds.map((pageId) => ({
-            pageId,
-            kind: this.page(docId, pageId).kind ?? 'regular',
-          })),
+          pages: pageIds.map((pageId) => {
+            const page = this.page(docId, pageId);
+            // 有套打底图的页算一般页面：底图是用来对位的，不识别上面的字
+            const backdrop = page.objects.some((object) => object.backdrop);
+            return { pageId, kind: backdrop ? 'regular' : (page.kind ?? 'regular') };
+          }),
         };
         return result;
       }
@@ -712,8 +719,9 @@ export class FakeEngine {
       kind: object.kind,
       ...(object.bbox ? { bbox: [...object.bbox] as UserBox } : {}),
       z: params.offset + i,
-      locked: false,
-      pickable: object.pickable ?? true,
+      locked: object.backdrop === true,
+      pickable: object.backdrop ? false : (object.pickable ?? true),
+      ...(object.backdrop ? { backdrop: true } : {}),
       added: isAdded(object),
       ...(object.comp
         ? {
@@ -746,6 +754,14 @@ export class FakeEngine {
       const list = found.get(index) ?? [];
       list.push(page.objects.find((o) => o.id === id)!);
       found.set(index, list);
+    }
+    // 套打底图是锁定的：改它的命令整条不做
+    if ([...found.values()].some((objects) => objects.some((o) => o.backdrop))) {
+      const locked: RpcError = {
+        code: ERROR_CODE.E_OBJECT_LOCKED,
+        message: '对象已锁定，不能修改',
+      };
+      throw locked;
     }
     // 动手之前先校验碰到的页（还没校验过的现在做，结论照样推送）；有一页通不过，整条命令都不做。
     // 只动了新加的组件的页不用校验
@@ -794,7 +810,10 @@ export class FakeEngine {
       [...found.keys()].map((index) => [index, [...document.pages[index]!.objects]]),
     );
     const after = new Map(
-      [...before].map(([index, objects]) => [index, arrangeZOrder(objects, selected, op)]),
+      [...before].map(([index, objects]) => [
+        index,
+        arrangeZOrderAbove(objects, selected, op, (object) => object.backdrop === true),
+      ]),
     );
     const moved = [...after].filter(([index, objects]) =>
       objects.some((object, i) => object !== before.get(index)![i]),
@@ -1799,9 +1818,9 @@ export class FakeEngine {
   }
 }
 
-/** 这次会话新加的对象（组件、置入的图片）：只能叠加内容的页上也能改。 */
+/** 这次会话新加的对象（组件、置入的图片）：只能叠加内容的页上也能改。套打底图是文件里本来就有的。 */
 function isAdded(object: FakeObject): boolean {
-  return object.comp !== undefined || object.image !== undefined;
+  return !object.backdrop && (object.comp !== undefined || object.image !== undefined);
 }
 
 function invalid(detail: string): RpcError {

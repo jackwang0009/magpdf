@@ -83,30 +83,40 @@ enum ImageEncoding {
 }
 
 /// 解出来的图片，像素还没有按 EXIF 方向转。
-struct Decoded {
-    format: ImageFormat,
-    width: u32,
-    height: u32,
-    orientation: Orientation,
-    image: DynamicImage,
+pub(crate) struct Decoded {
+    pub(crate) format: ImageFormat,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) orientation: Orientation,
+    pub(crate) image: DynamicImage,
 }
 
-/// 读 PNG 或 JPEG：格式、尺寸上限（边长、总像素）都在这里查，置入图片和骑缝章用同一套。
-fn decode_pixels(bytes: &[u8]) -> Result<Decoded, ComponentProblem> {
+/// 图片读不进来的原因。
+pub(crate) enum DecodeError {
+    /// 不是 PNG 或 JPEG。
+    Format,
+    /// 文件坏了，或者解码要的内存超过上限。
+    Damaged,
+    /// 像素数超过给的上限。
+    TooLarge,
+}
+
+/// 读 PNG 或 JPEG：格式、尺寸上限（边长、总像素 `max_pixels`）都在这里查，置入图片、骑缝章、套打底图用同一套。
+pub(crate) fn decode_pixels(bytes: &[u8], max_pixels: u64) -> Result<Decoded, DecodeError> {
     let format = match image::guess_format(bytes) {
         Ok(format @ (ImageFormat::Png | ImageFormat::Jpeg)) => format,
-        _ => return Err(problem("请选择 PNG 或 JPEG 图片")),
+        _ => return Err(DecodeError::Format),
     };
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = Limits::default();
     limits.max_image_width = Some(32_768);
     limits.max_image_height = Some(32_768);
     reader.limits(limits);
-    let decode_error = |_| problem("图片读取失败，文件可能已损坏或尺寸过大");
+    let decode_error = |_| DecodeError::Damaged;
     let mut decoder = reader.into_decoder().map_err(decode_error)?;
     let (width, height) = decoder.dimensions();
-    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_PIXELS {
-        return Err(problem("图片像素过多，请选择不超过 3200 万像素的图片"));
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > max_pixels {
+        return Err(DecodeError::TooLarge);
     }
     let orientation = decoder.orientation().map_err(decode_error)?;
     let image = DynamicImage::from_decoder(decoder).map_err(decode_error)?;
@@ -117,6 +127,26 @@ fn decode_pixels(bytes: &[u8]) -> Result<Decoded, ComponentProblem> {
         orientation,
         image,
     })
+}
+
+/// 置入图片、骑缝章用的上限和说法。
+fn decode_for_placing(bytes: &[u8]) -> Result<Decoded, ComponentProblem> {
+    decode_pixels(bytes, MAX_PIXELS).map_err(|error| {
+        problem(match error {
+            DecodeError::Format => "请选择 PNG 或 JPEG 图片",
+            DecodeError::Damaged => "图片读取失败，文件可能已损坏或尺寸过大",
+            DecodeError::TooLarge => "图片像素过多，请选择不超过 3200 万像素的图片",
+        })
+    })
+}
+
+/// RGBA 像素换成 PDFium 要的 BGRA（R、B 对调）。
+pub(crate) fn bgra_pixels(image: DynamicImage) -> Vec<u8> {
+    let mut bgra = image.into_rgba8().into_raw();
+    for pixel in bgra.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    bgra
 }
 
 /// 只写文件名，避免把源图片在本机的路径写进 PDF。
@@ -138,7 +168,7 @@ impl ImageAsset {
             height,
             orientation,
             image,
-        } = decode_pixels(&bytes)?;
+        } = decode_for_placing(&bytes)?;
         let dpi = match format {
             ImageFormat::Png => png_dpi(&bytes),
             _ => jpeg_dpi(&bytes),
@@ -148,11 +178,7 @@ impl ImageAsset {
             // 解码检查完成，嵌入时使用原始 JPEG 码流，保留其压缩质量。
             ImageEncoding::Jpeg(bytes)
         } else {
-            let mut bgra = image.into_rgba8().into_raw();
-            for pixel in bgra.as_chunks_mut::<4>().0 {
-                pixel.swap(0, 2);
-            }
-            ImageEncoding::Bgra(bgra)
+            ImageEncoding::Bgra(bgra_pixels(image))
         };
         Ok(Self {
             name: display_name(name),
@@ -361,7 +387,7 @@ impl SealPicture {
             mut image,
             orientation,
             ..
-        } = decode_pixels(bytes)?;
+        } = decode_for_placing(bytes)?;
         image.apply_orientation(orientation);
         let (width, height) = (image.width(), image.height());
         Ok(Self {
@@ -502,7 +528,7 @@ fn problem(message: &str) -> ComponentProblem {
 }
 
 /// 图片 XObject 的坐标 y 向上，页面显示坐标 y 向下。
-fn oriented_point(orientation: Orientation, x: f32, y: f32) -> (f32, f32) {
+pub(crate) fn oriented_point(orientation: Orientation, x: f32, y: f32) -> (f32, f32) {
     match orientation {
         Orientation::NoTransforms => (x, 1.0 - y),
         Orientation::FlipHorizontal => (1.0 - x, 1.0 - y),
@@ -515,7 +541,7 @@ fn oriented_point(orientation: Orientation, x: f32, y: f32) -> (f32, f32) {
     }
 }
 
-fn png_dpi(bytes: &[u8]) -> Option<(f32, f32)> {
+pub(crate) fn png_dpi(bytes: &[u8]) -> Option<(f32, f32)> {
     let mut chunks = bytes.get(8..)?;
     while let Some(header) = chunks.first_chunk::<8>() {
         let length = u32::from_be_bytes(header[..4].try_into().ok()?) as usize;
@@ -535,7 +561,7 @@ fn png_dpi(bytes: &[u8]) -> Option<(f32, f32)> {
     None
 }
 
-fn jpeg_dpi(bytes: &[u8]) -> Option<(f32, f32)> {
+pub(crate) fn jpeg_dpi(bytes: &[u8]) -> Option<(f32, f32)> {
     let mut segments = bytes.get(2..)?;
     while let Some(tail) = segments.strip_prefix(&[0xff]) {
         let (&marker, rest) = tail.split_first()?;

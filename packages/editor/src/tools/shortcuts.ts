@@ -50,6 +50,7 @@ export type CommandId =
   | 'file.save'
   | 'file.saveAs'
   | 'file.saveTemplate'
+  | 'file.newOverlay'
   | 'file.batch'
   | 'file.print'
   | 'file.close'
