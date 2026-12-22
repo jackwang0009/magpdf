@@ -7,17 +7,20 @@
 //!
 //! 这一层只做**字节层面的解释**：不解析字体度量，不计算包围盒（几何以 PDFium 为准）。
 
+pub mod color;
 mod interp;
 pub mod ops;
 pub mod resources;
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::content::Content;
 use crate::pdf::pages::PageInfo;
 use crate::pdf::reader::PdfDocument;
 
-pub use resources::{DocResources, NoResources, Resources};
+pub use color::{PaintColor, PaintSpace};
+pub use resources::{DocResources, NoResources, Resources, SpaceInfo, SpaceKind};
 
 /// 变换矩阵 `[a b c d e f]`，行向量在左：`(x, y) → (a·x + c·y + e, b·x + d·y + f)`。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -248,6 +251,9 @@ pub struct MappedObject {
     /// 保真校验拿它比较重写前后的颜色空间：灰度写成 `rg` 之类画面一样、颜色空间已经变了的情况。
     pub fill_space: String,
     pub stroke_space: String,
+    /// 对象画的时候用的填充色、描边色（见 [`color`]）。
+    pub fill_color: Arc<PaintColor>,
+    pub stroke_color: Arc<PaintColor>,
     /// 对象出现时生效的图形状态参数和文字状态（[`ops::compare_pages`] 用）。
     pub params: ops::OpParams,
     /// 这个对象的字节紧挨在一处“往后多读、又退回来”的地方后面。改它的时候要小心别让前面那次往后读
@@ -271,26 +277,38 @@ pub enum Lookahead {
 }
 
 impl MappedObject {
-    /// 画这个对象实际用到的填充色、描边色的颜色空间。表单里的内容继承当前的填充色和描边色，两样都算；
+    /// 画这个对象实际用不用得到当前的填充色、描边色。表单里的内容继承当前的填充色和描边色，两样都算；
     /// 图像蒙版用填充色；别的图像和渐变的颜色不来自当前的颜色，不算；Type3 文字的颜色由字形自己决定，
-    /// 也不比。
-    pub fn painted_spaces(&self) -> (Option<&str>, Option<&str>) {
+    /// 也不算。
+    pub fn painted(&self) -> (bool, bool) {
         match &self.detail {
-            Detail::Form => (
-                Some(self.fill_space.as_str()),
-                Some(self.stroke_space.as_str()),
-            ),
-            Detail::Image(image) if image.mask => (Some(self.fill_space.as_str()), None),
-            Detail::Path(path) => (
-                (path.fill != FillRule::None).then_some(self.fill_space.as_str()),
-                path.stroke.then_some(self.stroke_space.as_str()),
-            ),
+            Detail::Form => (true, true),
+            Detail::Image(image) if image.mask => (true, false),
+            Detail::Path(path) => (path.fill != FillRule::None, path.stroke),
             Detail::Text(text) if !text.type3 => (
-                matches!(text.render_mode, 0 | 2 | 4 | 6).then_some(self.fill_space.as_str()),
-                matches!(text.render_mode, 1 | 2 | 5 | 6).then_some(self.stroke_space.as_str()),
+                matches!(text.render_mode, 0 | 2 | 4 | 6),
+                matches!(text.render_mode, 1 | 2 | 5 | 6),
             ),
-            _ => (None, None),
+            _ => (false, false),
         }
+    }
+
+    /// 画这个对象实际用到的填充色、描边色的颜色空间（见 [`Self::painted`]）。
+    pub fn painted_spaces(&self) -> (Option<&str>, Option<&str>) {
+        let (fill, stroke) = self.painted();
+        (
+            fill.then_some(self.fill_space.as_str()),
+            stroke.then_some(self.stroke_space.as_str()),
+        )
+    }
+
+    /// 画这个对象实际用到的填充色、描边色（见 [`Self::painted`]）。
+    pub fn painted_colors(&self) -> (Option<&PaintColor>, Option<&PaintColor>) {
+        let (fill, stroke) = self.painted();
+        (
+            fill.then_some(&*self.fill_color),
+            stroke.then_some(&*self.stroke_color),
+        )
     }
 }
 
@@ -340,6 +358,20 @@ pub fn map_page(doc: &PdfDocument, page: &PageInfo) -> PageMap {
 /// 解释已经取出来的内容流。
 pub fn map_content(content: Content, resources: &dyn Resources) -> PageMap {
     let outcome = interp::interpret(&content.data, resources);
+    into_map(content, outcome)
+}
+
+/// 解释表单的内容：开始时的填充色、描边色（和它们的颜色空间）照画这个表单的 `outer` 对象。
+pub fn map_form_content(
+    content: Content,
+    resources: &dyn Resources,
+    outer: &MappedObject,
+) -> PageMap {
+    let outcome = interp::interpret_inherited(&content.data, resources, Some(outer));
+    into_map(content, outcome)
+}
+
+fn into_map(content: Content, outcome: interp::Outcome) -> PageMap {
     PageMap {
         content,
         objects: outcome.objects,

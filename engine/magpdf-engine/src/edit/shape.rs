@@ -4,27 +4,33 @@
 //! 存的线宽就是看到的线宽），加一个 `/MagShape` 标记（写法同 `/MagImage`），存盘重开还认得是画的。
 //!
 //! 缩放画的图形时不乘矩阵（线会跟着变粗、虚线变稀、圆点压扁）：按变换后的点重新生成一条路径换上去
-//! （[`Atom::Reshape`]），颜色、线宽、线型、不透明度照搬。纯平移、旋转，带剪切的，带了照搬不了的状态
-//! （CMYK、专色、混合模式、叠印……）的，和文件里原有的路径一样乘矩阵。
+//! （[`Atom::Reshape`]），颜色、线宽、线型、不透明度照搬（RGB 以外的颜色经 [`repaint`](super::repaint) 写
+//! 回去）。纯平移、旋转，带剪切的，带了照搬不了的状态（图案、混合模式、叠印……）的，和文件里原有的路径
+//! 一样乘矩阵。
 //!
 //! 改样式（含路径的填充色）：从同一页的第二份解析里取同一个对象，在它上面改，走 [`Atom::Replace`]：原对象
-//! 整个留在撤销记录里，撤销逐位还原（CMYK、专色、图案、剪切、图形状态字典都不动）。
+//! 整个留在撤销记录里，撤销逐位还原（CMYK、专色、图案、剪切、图形状态字典都不动）。要写 RGB 以外的颜色
+//! 时改好的副本再经 [`repaint`](super::repaint) 重新解析一遍，改完核对。
 //!
 //! 线宽对外一律是页面上看到的粗细：路径自己带缩放过的矩阵时按 [`width_scale`] 折算。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use magpdf_content::PdfDocument;
-use magpdf_content::map::{MappedObject, PageMap, map_page};
-use magpdf_content::pdf::pages::walk_pages;
-use magpdf_ipc::messages::{LINE_WIDTH_MAX_PT, LINE_WIDTH_MIN_PT, LineDash, ShapeKind};
+use magpdf_content::map::{MappedObject, PageMap, PaintColor, PaintSpace};
+use magpdf_content::pdf::pages::Contents;
+use magpdf_ipc::messages::{Color, LINE_WIDTH_MAX_PT, LINE_WIDTH_MIN_PT, LineDash, ShapeKind};
 use pdfium_sys::{
     DetachedObject, FillMode, LineCap, Matrix, ObjectKind, Page, PageGeometry, PageObject,
     PathSegment, Rect, Rgba, SegmentKind,
 };
 
+use super::colors::{Dye, Paint, Source, painted};
+use super::repaint::{
+    ColorKey, PageCheck, Repaint, Target, direct_gstates, key_of, key_of_dye, shape_state,
+};
 use super::{
-    Atom, Change, EditError, KEPT_PAGES, ObjectId, Result, Session, page_shape, same_shapes,
+    Atom, Change, EditError, KEPT_PAGES, ObjectId, Result, Session, page_ids, page_shape,
+    same_shapes,
 };
 use crate::component::ComponentSpec;
 use crate::scan_page::concat;
@@ -42,10 +48,11 @@ const DASH_TOLERANCE: f32 = 0.02;
 
 const NOT_PATH: &str = "只能改路径的样式";
 const UNCHANGEABLE: &str = "这一页重新解析后对不上，改样式可能走样，不能改";
-const NOT_RGB: &str = "这个对象用的是 CMYK、专色或图案颜色，改不透明度会把颜色换成 RGB，所以不能改";
+const PATTERN: &str = "这个对象用的是图案或者认不出的颜色，改不透明度会把颜色换掉，所以不能改";
+const RGB_ONLY_PAGE: &str = "这一页的内容解释不全，只能画 RGB 颜色的形状";
 
 /// 要画的形状（`edit.insertShape`）。`from`、`to` 是页面显示坐标（左上角原点、y 向下，pt）。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ShapeSpec {
     pub kind: ShapeKind,
     /// 直线是一头，别的是外框的一个角
@@ -54,8 +61,8 @@ pub struct ShapeSpec {
     pub to: (f32, f32),
     /// 圆角半径（pt），只有圆角矩形用；超过短边一半按一半算
     pub radius: f32,
-    pub fill: Option<[u8; 3]>,
-    pub stroke: Option<[u8; 3]>,
+    pub fill: Option<Paint>,
+    pub stroke: Option<Paint>,
     /// 线宽（pt）
     pub line_width: f32,
     pub dash: LineDash,
@@ -63,12 +70,12 @@ pub struct ShapeSpec {
     pub opacity: f32,
 }
 
-/// `edit.setStyle` 里只对路径的几样改动。填充色另走 [`Session::set_fill_rgb`]，不透明度走
+/// `edit.setStyle` 里只对路径的几样改动。填充色另走 [`Session::set_fill_paint`]，不透明度走
 /// [`Session::set_opacity`]。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum PathStyle {
     /// 描边色；原来不描边的开始描边
-    Stroke([u8; 3]),
+    Stroke(Paint),
     NoFill,
     NoStroke,
     /// 页面上看到的线宽（pt）
@@ -77,15 +84,33 @@ pub enum PathStyle {
 }
 
 /// 走“换上改好的副本”这条路的改动。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) enum Restyle {
-    Fill([u8; 3]),
+    Fill(Paint),
     Path(PathStyle),
     Opacity(f32),
 }
 
 impl Restyle {
-    fn label(self) -> &'static str {
+    /// 要写进内容流的那种颜色（RGB 以外的）。
+    fn other(&self) -> Option<&Color> {
+        match self {
+            Self::Fill(Paint::Other(color))
+            | Self::Path(PathStyle::Stroke(Paint::Other(color))) => Some(color),
+            _ => None,
+        }
+    }
+
+    /// RGB 以外的颜色换成看到的颜色：先照 RGB 改好别的样子，再写进原来的颜色空间。
+    fn seen(&self, rgb: [u8; 3]) -> Self {
+        match self {
+            Self::Fill(_) => Self::Fill(Paint::Rgb(rgb)),
+            Self::Path(PathStyle::Stroke(_)) => Self::Path(PathStyle::Stroke(Paint::Rgb(rgb))),
+            other => other.clone(),
+        }
+    }
+
+    fn label(&self) -> &'static str {
         match self {
             Self::Fill(_) | Self::Path(PathStyle::NoFill) => "改 {n} 个对象的填充色",
             Self::Path(PathStyle::Stroke(_) | PathStyle::NoStroke) => "改 {n} 个对象的描边色",
@@ -106,8 +131,107 @@ impl Session<'_> {
             ShapeKind::Ellipse => "画椭圆",
             ShapeKind::Line => "画直线",
         };
-        self.place_object(page, label.to_owned(), Vec::new(), |page_obj| {
-            shape_object(page, page_obj, spec)
+        let other = |paint: &Option<Paint>| matches!(paint, Some(Paint::Other(_)));
+        if !other(&spec.fill) && !other(&spec.stroke) {
+            return self.place_object(page, label.to_owned(), Vec::new(), |page_obj| {
+                shape_object(page, page_obj, spec)
+            });
+        }
+        self.insert_repainted(page, spec, label.to_owned())
+    }
+
+    /// 填充或者描边不是 RGB 的形状：先照看到的颜色画好，重新解析成要的颜色空间再放到最上面。
+    fn insert_repainted(
+        &mut self,
+        page: usize,
+        spec: &ShapeSpec,
+        label: String,
+    ) -> Result<(ObjectId, Change)> {
+        // 直线只描边
+        let fill = spec.fill.as_ref().filter(|_| spec.kind != ShapeKind::Line);
+        let (fill_rgb, fill_dye) = self.shape_paint(fill)?;
+        let (stroke_rgb, stroke_dye) = self.shape_paint(spec.stroke.as_ref())?;
+        let placeholder = ShapeSpec {
+            fill: fill_rgb.map(Paint::Rgb),
+            stroke: stroke_rgb.map(Paint::Rgb),
+            ..spec.clone()
+        };
+        self.doc.release_pages(KEPT_PAGES);
+        let Some((pdf, info, map)) = self.parse_page(page)? else {
+            return Err(argument(RGB_ONLY_PAGE));
+        };
+        let (object, size) = {
+            let page_obj = self.doc.keep_page(page)?;
+            let object = shape_object(page, &page_obj, &placeholder)?;
+            (object, (page_obj.width(), page_obj.height()))
+        };
+        let shape = shape_state(&object.as_object()).ok_or_else(|| argument(UNCHANGEABLE))?;
+        // 放在新的一条内容流里，画在最上面，原来的内容流一条不动
+        let stream = match &info.contents {
+            Contents::None => 0,
+            Contents::Single(_) => 1,
+            Contents::Array(items) => items.len(),
+        };
+        let item = Repaint {
+            object,
+            fill: fill_dye.clone(),
+            stroke: stroke_dye.clone(),
+            stream,
+        };
+        let object = self
+            .repaint(size, vec![item])?
+            .pop()
+            .ok_or_else(|| argument(UNCHANGEABLE))?;
+        let (filled, stroked) = painted(&object.as_object());
+        let want = |used: bool, rgb: Option<[u8; 3]>, dye: &Option<Dye>| {
+            let rgb_key = |[r, g, b]: [u8; 3]| {
+                let part = |v: u8| f32::from(v) / 255.0;
+                key_of(&pdf, &PaintColor::rgb(part(r), part(g), part(b)))
+            };
+            used.then(|| dye.as_ref().map(key_of_dye).or_else(|| rgb.map(rgb_key)))
+                .flatten()
+        };
+        let target = Target {
+            z: map.objects.len(),
+            shape,
+            fill: want(filled, fill_rgb, &fill_dye),
+            stroke: want(stroked, stroke_rgb, &stroke_dye),
+        };
+        let count = map.objects.len();
+        let _ = page_ids(&mut self.ids, &mut self.next_id, page, count);
+        self.next_id += 1;
+        let id = ObjectId(self.next_id);
+        let atoms = vec![Atom::Insert {
+            id,
+            slot: (page, count),
+            object: Some(object),
+        }];
+        self.created.insert(id);
+        let check = PageCheck {
+            page,
+            pdf,
+            map,
+            targets: vec![target],
+            others: Vec::new(),
+        };
+        match self.commit_checked(label, atoms, &[check]) {
+            Ok(change) => Ok((id, change)),
+            Err(error) => {
+                self.created.remove(&id);
+                Err(error)
+            }
+        }
+    }
+
+    /// 画形状的一样颜色：画的时候先用什么 RGB，之后要写成什么。
+    fn shape_paint(&mut self, paint: Option<&Paint>) -> Result<(Option<[u8; 3]>, Option<Dye>)> {
+        Ok(match paint {
+            None => (None, None),
+            Some(Paint::Rgb(rgb)) => (Some(*rgb), None),
+            Some(Paint::Other(color)) => {
+                let dye = self.colors.dye(color)?;
+                (Some(self.seen_rgb(&dye)?), Some(dye))
+            }
         })
     }
 
@@ -145,30 +269,39 @@ impl Session<'_> {
     }
 
     /// 把样式改到对象上，记成一步撤销：路径换上从第二份解析里取出来改好的副本（撤销换回原来那个）；
-    /// 改填充色时别的对象（文字、组件……）照原来的办法改颜色。
+    /// 改填充色时别的对象（文字、组件……）照原来的办法改颜色（只能记 RGB，别的颜色换成看到的颜色）。
     pub(super) fn restyle(&mut self, ids: &[ObjectId], what: Restyle) -> Result<Change> {
         let targets = self.targets(ids)?;
+        // 颜色先核对、算出看起来的样子，再动手
+        let dye = match what.other() {
+            Some(color) => {
+                let dye = self.colors.dye(color)?;
+                Some((self.seen_rgb(&dye)?, dye))
+            }
+            None => None,
+        };
+        let what = match &dye {
+            Some((rgb, _)) => what.seen(*rgb),
+            None => what,
+        };
+        let dye = dye.map(|(_, dye)| dye);
         // 先把能不能改都查过，再动手
         let mut atoms = Vec::with_capacity(targets.len());
         let mut copies: BTreeMap<usize, Vec<(usize, ObjectId)>> = BTreeMap::new();
+        let mut others: BTreeMap<usize, Vec<(usize, ObjectId, ObjectKind)>> = BTreeMap::new();
         for &id in &targets {
             let (page, z) = self.locate(id)?;
             let page_obj = self.doc.keep_page(page)?;
             let object = page_obj.object(z).ok_or(EditError::NoObject(id))?;
             if !is_plain_path(&object) {
-                let Restyle::Fill([r, g, b]) = what else {
+                if !matches!(what, Restyle::Fill(Paint::Rgb(_))) {
                     return Err(argument(NOT_PATH));
-                };
-                atoms.push(Atom::Fill {
-                    id,
-                    before: None,
-                    after: Rgba { r, g, b, a: 255 },
-                    keep_alpha: true,
-                });
+                }
+                others.entry(page).or_default().push((z, id, object.kind()));
                 continue;
             }
             let (fill, stroked) = object.path_modes().ok_or(pdfium_sys::Error::PageObject)?;
-            match what {
+            match &what {
                 Restyle::Path(PathStyle::NoFill) if !stroked => {
                     return Err(argument("没有描边的路径不能去掉填充"));
                 }
@@ -179,12 +312,33 @@ impl Session<'_> {
             }
             copies.entry(page).or_default().push((z, id));
         }
-        if matches!(what, Restyle::Opacity(_)) {
-            self.check_rgb_paints(&copies)?;
+        let opacity = matches!(what, Restyle::Opacity(_));
+        let recolored = if opacity {
+            self.opacity_repaints(&copies)?
+        } else if dye.is_some() {
+            copies.keys().copied().collect()
+        } else {
+            BTreeSet::new()
+        };
+        if let Restyle::Fill(Paint::Rgb(rgb)) = what {
+            for (&page, list) in &others {
+                self.fill_others(page, list, rgb, &mut atoms)?;
+            }
         }
+        let mut checks = Vec::new();
         for (page, mut list) in copies {
             // 从上往下摘：摘掉一个，它下面的序号不变
             list.sort_unstable_by_key(|&(z, _)| std::cmp::Reverse(z));
+            if recolored.contains(&page) {
+                let mut check =
+                    self.restyle_repainted(page, &list, &what, dye.as_ref(), &mut atoms)?;
+                check.others = others
+                    .get(&page)
+                    .map(|list| list.iter().map(|&(z, ..)| z).collect())
+                    .unwrap_or_default();
+                checks.push(check);
+                continue;
+            }
             let live = page_shape(&self.doc.keep_page(page)?);
             let fresh = self.doc.load_page(page)?;
             if !same_shapes(&page_shape(&fresh), &live) {
@@ -192,41 +346,208 @@ impl Session<'_> {
             }
             for (z, id) in list {
                 let copy = fresh.detach_at(z)?;
-                apply_style(&copy.as_object(), what)?;
+                apply_style(&copy.as_object(), &what)?;
                 atoms.push(Atom::Replace {
                     id,
                     spare: Some(copy),
                 });
             }
         }
-        self.commit(what.label(), atoms)
+        let label = what.label().replace("{n}", &atoms.len().to_string());
+        self.commit_checked(label, atoms, &checks)
     }
 
-    /// 改不透明度只能动画出来的颜色是 DeviceRGB、DeviceGray 的路径：PDFium 只有设颜色的接口能改不透明度，
-    /// 连颜色一起换成 DeviceRGB。
-    fn check_rgb_paints(&self, targets: &BTreeMap<usize, Vec<(usize, ObjectId)>>) -> Result<()> {
-        for (&page, list) in targets {
-            let map = self.page_map(page)?.ok_or_else(|| argument(UNCHANGEABLE))?;
-            for &(z, _) in list {
-                let (fill, stroke) = map
-                    .objects
-                    .get(z)
-                    .ok_or_else(|| argument(UNCHANGEABLE))?
-                    .painted_spaces();
-                if [fill, stroke]
-                    .into_iter()
-                    .flatten()
-                    .any(|space| space != "DeviceRGB" && space != "DeviceGray")
-                {
-                    return Err(argument(NOT_RGB));
-                }
+    /// 路径以外的对象改填充色：照原来的办法用 PDFium 设 RGB（撤销时设回原来的）。文字原来的颜色用 8 位
+    /// RGB 记不下来的（CMYK、专色、带小数的灰度……），改成换上改好的副本，撤销才换得回原样。
+    fn fill_others(
+        &mut self,
+        page: usize,
+        list: &[(usize, ObjectId, ObjectKind)],
+        [r, g, b]: [u8; 3],
+        atoms: &mut Vec<Atom>,
+    ) -> Result<()> {
+        let parsed = if list.iter().any(|&(.., kind)| kind == ObjectKind::Text) {
+            self.parse_page(page)?
+        } else {
+            None
+        };
+        let mut copies = Vec::new();
+        for &(z, id, kind) in list {
+            let kept = parsed
+                .as_ref()
+                .and_then(|(_, _, map)| map.objects.get(z))
+                .is_some_and(|object| in_rgb_bytes(&object.fill_color));
+            if kind == ObjectKind::Text && !kept {
+                copies.push((z, id));
+            } else {
+                atoms.push(Atom::Fill {
+                    id,
+                    before: None,
+                    after: Rgba { r, g, b, a: 255 },
+                    keep_alpha: true,
+                });
             }
+        }
+        if copies.is_empty() {
+            return Ok(());
+        }
+        let live = page_shape(&self.doc.keep_page(page)?);
+        let fresh = self.doc.load_page(page)?;
+        if !same_shapes(&page_shape(&fresh), &live) {
+            return Err(argument(UNCHANGEABLE));
+        }
+        copies.sort_unstable_by_key(|&(z, _)| std::cmp::Reverse(z));
+        for (z, id) in copies {
+            let copy = fresh.detach_at(z)?;
+            let object = copy.as_object();
+            let a = object.fill_color().map_or(255, |color| color.a);
+            object.set_fill_color(Rgba { r, g, b, a })?;
+            atoms.push(Atom::Replace {
+                id,
+                spare: Some(copy),
+            });
         }
         Ok(())
     }
 
+    /// 改不透明度只能用 PDFium 设颜色的接口，连颜色一起换成 DeviceRGB：用别的颜色空间的页要重新解析、
+    /// 把原来的颜色写回去。图案、认不出的颜色写不回去，整条拒绝。返回要重新解析的页。
+    fn opacity_repaints(
+        &mut self,
+        targets: &BTreeMap<usize, Vec<(usize, ObjectId)>>,
+    ) -> Result<BTreeSet<usize>> {
+        let mut repaint = BTreeSet::new();
+        for (&page, list) in targets {
+            let (pdf, _, map) = self
+                .parse_page(page)?
+                .ok_or_else(|| argument(UNCHANGEABLE))?;
+            for &(z, _) in list {
+                let object = map.objects.get(z).ok_or_else(|| argument(UNCHANGEABLE))?;
+                let (fill, stroke) = object.painted_colors();
+                for color in [fill, stroke].into_iter().flatten() {
+                    if !matches!(self.colors.source(&pdf, color), Source::Dye(_)) {
+                        return Err(argument(PATTERN));
+                    }
+                }
+                if !all_rgb(object) {
+                    repaint.insert(page);
+                }
+            }
+        }
+        Ok(repaint)
+    }
+
+    /// 这一页上要写 RGB 以外颜色的路径：照改好别的样子，重新解析出带着要的颜色的对象，记下改完应有的样子。
+    /// `list` 按序号从大到小。
+    fn restyle_repainted(
+        &mut self,
+        page: usize,
+        list: &[(usize, ObjectId)],
+        what: &Restyle,
+        dye: Option<&Dye>,
+        atoms: &mut Vec<Atom>,
+    ) -> Result<PageCheck> {
+        let (pdf, info, map) = self
+            .parse_page(page)?
+            .ok_or_else(|| argument(UNCHANGEABLE))?;
+        let direct = direct_gstates(&pdf, &info);
+        let live = page_shape(&self.doc.keep_page(page)?);
+        let fresh = self.doc.load_page(page)?;
+        if !same_shapes(&page_shape(&fresh), &live) {
+            return Err(argument(UNCHANGEABLE));
+        }
+        let opacity = matches!(what, Restyle::Opacity(_));
+        let set_fill = matches!(what, Restyle::Fill(_));
+        let set_stroke = matches!(what, Restyle::Path(PathStyle::Stroke(_)));
+        let mut items = Vec::with_capacity(list.len());
+        let mut wants = Vec::with_capacity(list.len());
+        for &(z, id) in list {
+            let before = map.objects.get(z).ok_or_else(|| argument(UNCHANGEABLE))?;
+            let stream = stream_of(&map, before)?;
+            let copy = if direct {
+                let copy = self.doc.clone_object(page, z)?;
+                if copy.as_object().kind() != ObjectKind::Path {
+                    return Err(argument(UNCHANGEABLE));
+                }
+                copy
+            } else {
+                fresh.detach_at(z)?
+            };
+            apply_style(&copy.as_object(), what)?;
+            let shape = shape_state(&copy.as_object()).ok_or_else(|| argument(UNCHANGEABLE))?;
+            let (filled, stroked) = painted(&copy.as_object());
+            // 一样颜色：要写进内容流的是什么、改完应该是什么
+            let mut side = |used: bool,
+                            set: bool,
+                            original: &PaintColor|
+             -> Result<(Option<Dye>, Option<ColorKey>)> {
+                if !used {
+                    return Ok((None, None));
+                }
+                if set && let Some(dye) = dye {
+                    return Ok((Some(dye.clone()), Some(key_of_dye(dye))));
+                }
+                // 改不透明度时设颜色的接口把颜色换成了 RGB（连分量都舍入过），原样写回去
+                let write = if opacity {
+                    match self.colors.source(&pdf, original) {
+                        Source::Dye(dye) => Some(dye),
+                        _ => return Err(argument(PATTERN)),
+                    }
+                } else {
+                    None
+                };
+                Ok((write, Some(key_of(&pdf, original))))
+            };
+            let (fill, want_fill) = side(filled, set_fill, &before.fill_color)?;
+            let (stroke, want_stroke) = side(stroked, set_stroke, &before.stroke_color)?;
+            items.push(Repaint {
+                object: copy,
+                fill,
+                stroke,
+                stream,
+            });
+            wants.push((
+                id,
+                Target {
+                    z,
+                    shape,
+                    fill: want_fill,
+                    stroke: want_stroke,
+                },
+            ));
+        }
+        let size = {
+            let page_obj = self.doc.keep_page(page)?;
+            (page_obj.width(), page_obj.height())
+        };
+        drop(fresh);
+        let objects = self.repaint(size, items)?;
+        // 按页面资源名字写的标记内容经过临时页会丢，从原来的对象接回来
+        let original = self.doc.load_page(page)?;
+        let mut targets = Vec::with_capacity(wants.len());
+        for (object, (id, target)) in objects.into_iter().zip(wants) {
+            let source = original
+                .object(target.z)
+                .ok_or(pdfium_sys::Error::PageObject)?;
+            object.as_object().copy_marks_from(&source)?;
+            atoms.push(Atom::Replace {
+                id,
+                spare: Some(object),
+            });
+            targets.push(target);
+        }
+        Ok(PageCheck {
+            page,
+            pdf,
+            map,
+            targets,
+            others: Vec::new(),
+        })
+    }
+
     /// 缩放时要重新生成的画的图形（带 `/MagShape`、没有剪切、状态照搬得了的路径）：编号到换上去的新路径。
-    /// 本次会话画的一定照搬得了（改样式只会留下 RGB 颜色和默认的图形状态）；打开时就有的逐个看内容流。
+    /// 画的颜色逐个看内容流：RGB 以外的照原样写回去。页面解释不下去时，只有本次画的、本次没写过别的颜色的
+    /// 还能重新生成。
     pub(super) fn rebuilt_shapes(
         &mut self,
         ids: &[ObjectId],
@@ -246,42 +567,114 @@ impl Session<'_> {
         }
         let mut shapes = HashMap::new();
         for (page, list) in candidates {
-            let map = if list.iter().all(|&(_, id)| self.created.contains(&id)) {
+            // 本次画的、本次又没写过别的颜色的一定是 RGB，不用解析整页
+            let parsed = if !self.colors.wrote_other
+                && list.iter().all(|(_, id)| self.created.contains(id))
+            {
                 None
             } else {
-                self.page_map(page)?
+                self.parse_page(page)?
             };
-            let page_obj = self.doc.keep_page(page)?;
+            let mut repainted = Vec::new();
             for (z, id) in list {
-                let copies = self.created.contains(&id)
-                    || map
-                        .as_ref()
-                        .is_some_and(|map| map.objects.get(z).is_some_and(copyable));
+                let before = parsed.as_ref().and_then(|(_, _, map)| map.objects.get(z));
+                let copies = match before {
+                    Some(before) => copyable(before),
+                    None => self.created.contains(&id) && !self.colors.wrote_other,
+                };
                 if !copies {
                     continue;
                 }
+                let page_obj = self.doc.keep_page(page)?;
                 let object = page_obj.object(z).ok_or(EditError::NoObject(id))?;
-                if let Some(shape) = rebuild(&object, matrix)? {
+                let Some(shape) = rebuild(&object, matrix)? else {
+                    continue;
+                };
+                let (Some((pdf, _, map)), Some(before)) = (&parsed, before) else {
                     shapes.insert(id, shape);
+                    continue;
+                };
+                if all_rgb(before) {
+                    shapes.insert(id, shape);
+                    continue;
                 }
+                // 新路径设的是 RGB：原来的颜色写回去
+                let (fill, stroke) = before.painted_colors();
+                let dyes = [fill, stroke].map(|color| {
+                    color.map(|color| match self.colors.source(pdf, color) {
+                        Source::Dye(dye) => Some(dye),
+                        _ => None,
+                    })
+                });
+                if dyes.iter().any(|dye| matches!(dye, Some(None))) {
+                    continue;
+                }
+                let [fill, stroke] = dyes.map(Option::flatten);
+                let stream = stream_of(map, before)?;
+                repainted.push((
+                    id,
+                    z,
+                    Repaint {
+                        object: shape,
+                        fill,
+                        stroke,
+                        stream,
+                    },
+                ));
+            }
+            if repainted.is_empty() {
+                continue;
+            }
+            let size = {
+                let page_obj = self.doc.keep_page(page)?;
+                (page_obj.width(), page_obj.height())
+            };
+            let mut names = Vec::with_capacity(repainted.len());
+            let items = repainted
+                .into_iter()
+                .map(|(id, z, item)| {
+                    names.push((id, z));
+                    item
+                })
+                .collect();
+            let objects = self.repaint(size, items)?;
+            let original = self.doc.load_page(page)?;
+            for (object, (id, z)) in objects.into_iter().zip(names) {
+                let source = original.object(z).ok_or(pdfium_sys::Error::PageObject)?;
+                object.as_object().copy_marks_from(&source)?;
+                shapes.insert(id, object);
             }
         }
         Ok(shapes)
     }
+}
 
-    /// 这一页按内容流逐个对象解释出来的样子，下标和 PDFium 的页面对象一一对应；解释不下去、个数对不上时
-    /// 返回 `None`。
-    fn page_map(&self, page: usize) -> Result<Option<PageMap>> {
-        let count = self.doc.keep_page(page)?.object_count();
-        let Ok(pdf) = PdfDocument::load(self.export_page(page)?) else {
-            return Ok(None);
-        };
-        let Some(info) = walk_pages(&pdf).into_iter().next().flatten() else {
-            return Ok(None);
-        };
-        let map = map_page(&pdf, &info);
-        Ok((map.blocked.is_none() && map.objects.len() == count).then_some(map))
-    }
+/// 这个颜色用 PDFium 的 8 位 RGB 接口设得回原样。
+fn in_rgb_bytes(color: &PaintColor) -> bool {
+    color.space == PaintSpace::Rgb
+        && color
+            .components
+            .iter()
+            .all(|&c| ((c * 255.0).round() / 255.0 - c).abs() < 1e-6)
+}
+
+/// 画出来的颜色都是 DeviceRGB：PDFium 设颜色的接口写出来的就是它。
+fn all_rgb(object: &MappedObject) -> bool {
+    let (fill, stroke) = object.painted_spaces();
+    [fill, stroke]
+        .into_iter()
+        .flatten()
+        .all(|space| space == "DeviceRGB")
+}
+
+/// 这个对象写在第几条内容流里。
+fn stream_of(map: &PageMap, object: &MappedObject) -> Result<usize> {
+    object
+        .op
+        .end
+        .checked_sub(1)
+        .and_then(|at| map.content.segment_of(at))
+        .ok_or_else(|| argument(UNCHANGEABLE))
 }
 
 /// 画的图形本身的外框（页面用户空间，不含线宽），和描边伸出外框多少（PDFium 的包围盒四边比它各大多少）。不是画的
@@ -448,7 +841,7 @@ fn shape_object(page: usize, page_obj: &Page<'_>, spec: &ShapeSpec) -> Result<De
     let path = build_path(&segments)?;
     let object = path.as_object();
     // 直线只描边
-    let fill = spec.fill.filter(|_| spec.kind != ShapeKind::Line);
+    let fill = spec.fill.as_ref().filter(|_| spec.kind != ShapeKind::Line);
     let fill_mode = if fill.is_some() {
         FillMode::Winding
     } else {
@@ -456,14 +849,18 @@ fn shape_object(page: usize, page_obj: &Page<'_>, spec: &ShapeSpec) -> Result<De
     };
     object.set_draw_mode(fill_mode, spec.stroke.is_some())?;
     let alpha = alpha_byte(spec.opacity);
-    let rgba = |[r, g, b]: [u8; 3]| Rgba { r, g, b, a: alpha };
+    // 别的颜色空间的由调用方换成看到的颜色再传进来
+    let rgba = |paint: &Paint| match *paint {
+        Paint::Rgb([r, g, b]) => Ok(Rgba { r, g, b, a: alpha }),
+        Paint::Other(_) => Err(argument(UNCHANGEABLE)),
+    };
     if let Some(fill) = fill {
-        object.set_fill_color(rgba(fill))?;
+        object.set_fill_color(rgba(fill)?)?;
     }
     // 不描边时也记下线宽：以后加描边就用它
     object.set_stroke_width(spec.line_width)?;
-    if let Some(stroke) = spec.stroke {
-        object.set_stroke_color(rgba(stroke))?;
+    if let Some(stroke) = &spec.stroke {
+        object.set_stroke_color(rgba(stroke)?)?;
         let (pattern, cap) = dash_pattern(spec.dash, spec.line_width);
         object.set_dash(&pattern, 0.0)?;
         object.set_line_cap(cap)?;
@@ -760,8 +1157,9 @@ pub(super) fn path_appearance(
     (width, dash, Some(opacity))
 }
 
-/// 把改动做到路径对象上（从第二份解析里取出来、还没插回页面的那一个）。
-fn apply_style(object: &PageObject<'_>, what: Restyle) -> Result<()> {
+/// 把改动做到路径对象上（从第二份解析里取出来、还没插回页面的那一个）。RGB 以外的颜色先换成看到的颜色
+/// （[`Restyle::seen`]），原来的颜色空间之后由 [`repaint`](super::repaint) 写进去。
+fn apply_style(object: &PageObject<'_>, what: &Restyle) -> Result<()> {
     let (fill_mode, stroked) = object.path_modes().ok_or(pdfium_sys::Error::PageObject)?;
     let filled = fill_mode != FillMode::None;
     let black = Rgba {
@@ -772,8 +1170,8 @@ fn apply_style(object: &PageObject<'_>, what: Restyle) -> Result<()> {
     };
     // 新打开的填充、描边用对象现在的不透明度
     let alpha = current_alpha(object, filled, stroked);
-    match what {
-        Restyle::Fill([r, g, b]) => {
+    match *what {
+        Restyle::Fill(Paint::Rgb([r, g, b])) => {
             let a = if filled {
                 object.fill_color().map_or(alpha, |c| c.a)
             } else {
@@ -784,7 +1182,10 @@ fn apply_style(object: &PageObject<'_>, what: Restyle) -> Result<()> {
             }
             object.set_fill_color(Rgba { r, g, b, a })?;
         }
-        Restyle::Path(PathStyle::Stroke([r, g, b])) => {
+        Restyle::Fill(Paint::Other(_)) | Restyle::Path(PathStyle::Stroke(Paint::Other(_))) => {
+            return Err(argument(UNCHANGEABLE));
+        }
+        Restyle::Path(PathStyle::Stroke(Paint::Rgb([r, g, b]))) => {
             let a = if stroked {
                 object.stroke_color().map_or(alpha, |c| c.a)
             } else {
@@ -841,16 +1242,18 @@ fn apply_style(object: &PageObject<'_>, what: Restyle) -> Result<()> {
     Ok(())
 }
 
-/// 重新生成时照搬得了的状态：画出来的颜色是 DeviceRGB，没有混合模式、软蒙版、叠印这些图形状态字典里的
-/// 东西，斜接限制是默认值，没有文字剪切。画出来的图形本来就是这样；不是的是别的软件改过的。
+/// 重新生成时照搬得了的状态：画出来的颜色不是图案、认得出（RGB 以外的另写回去），没有混合模式、软蒙版、
+/// 叠印这些图形状态字典里的东西，斜接限制是默认值，没有文字剪切。画出来的图形本来就是这样；不是的是别的
+/// 软件改过的。
 fn copyable(object: &MappedObject) -> bool {
-    let (fill, stroke) = object.painted_spaces();
+    let (fill, stroke) = object.painted_colors();
     let params = &object.params;
-    [fill, stroke]
-        .into_iter()
-        .flatten()
-        .all(|space| space == "DeviceRGB")
-        && params.blend == b"Normal"
+    [fill, stroke].into_iter().flatten().all(|color| {
+        !matches!(
+            color.space,
+            PaintSpace::Pattern { .. } | PaintSpace::Unknown
+        )
+    }) && params.blend == b"Normal"
         && params.smask == "None"
         && !params.overprint_fill
         && !params.overprint_stroke

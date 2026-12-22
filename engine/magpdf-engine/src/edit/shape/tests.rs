@@ -13,6 +13,7 @@ use pdfium_sys::{
 
 use super::*;
 use crate::component::{ComponentKind, ComponentSpec};
+use crate::edit::repaint::key_of;
 use crate::edit::{EditError, HitMode, ObjectStyle, ObjectSummary, Session};
 
 const RED: [u8; 3] = [220, 30, 30];
@@ -257,7 +258,7 @@ fn spec(kind: ShapeKind, from: (f32, f32), to: (f32, f32)) -> ShapeSpec {
         to,
         radius: 0.0,
         fill: None,
-        stroke: Some(BLACK),
+        stroke: Some(BLACK.into()),
         line_width: 1.0,
         dash: LineDash::Solid,
         opacity: 1.0,
@@ -356,7 +357,7 @@ fn the_box_of_a_drawn_shape_leaves_the_stroke_out() {
         assert_eq!(hits[0].id, id);
         let mut plain = spec(ShapeKind::Rect, (20.0, 30.0), (80.0, 70.0));
         plain.stroke = None;
-        plain.fill = Some([255, 0, 0]);
+        plain.fill = Some([255, 0, 0].into());
         let (id, _) = session.insert_shape(0, &plain).unwrap();
         assert_eq!(summary(session, id).outset, None);
     });
@@ -443,7 +444,7 @@ fn a_shape_lands_where_it_was_dragged_on_every_page_rotation() {
         with_session(pdf(&page, "", &[], ""), |lib, session| {
             // 从右下往左上拖
             let mut rect = spec(ShapeKind::Rect, (100.0, 90.0), (40.0, 30.0));
-            (rect.fill, rect.stroke) = (Some(RED), None);
+            (rect.fill, rect.stroke) = (Some(RED.into()), None);
             let (id, change) = session.insert_shape(0, &rect).unwrap();
             assert_eq!(change.pages[0].added, [id]);
             let found = summary(session, id);
@@ -509,7 +510,7 @@ fn shapes_get_the_style_that_was_asked_for() {
         for (i, (kind, fill, stroke, width, dash, opacity)) in cases.into_iter().enumerate() {
             let top = 10.0 + 60.0 * i as f32;
             let mut shape = spec(kind, (10.0, top), (90.0, top + 40.0));
-            (shape.fill, shape.stroke) = (fill, stroke);
+            (shape.fill, shape.stroke) = (fill.map(Paint::from), stroke.map(Paint::from));
             (shape.line_width, shape.dash, shape.opacity) = (width, dash, opacity);
             shape.radius = 5.0;
             let (id, _) = session.insert_shape(0, &shape).unwrap();
@@ -543,50 +544,50 @@ fn shapes_that_cannot_be_drawn_are_refused() {
         let bad = [
             ShapeSpec {
                 stroke: None,
-                ..good
+                ..good.clone()
             },
             ShapeSpec {
                 kind: ShapeKind::Line,
                 stroke: None,
-                fill: Some(RED),
-                ..good
+                fill: Some(RED.into()),
+                ..good.clone()
             },
             ShapeSpec {
                 to: (10.0, 40.0),
-                ..good
+                ..good.clone()
             },
             ShapeSpec {
                 kind: ShapeKind::Line,
                 to: (10.0, 10.0),
-                ..good
+                ..good.clone()
             },
             ShapeSpec {
                 to: (260.0, 40.0),
-                ..good
+                ..good.clone()
             },
             ShapeSpec {
                 from: (10.0, f32::NAN),
-                ..good
+                ..good.clone()
             },
             ShapeSpec {
                 line_width: 0.05,
-                ..good
+                ..good.clone()
             },
             ShapeSpec {
                 line_width: 51.0,
-                ..good
+                ..good.clone()
             },
             ShapeSpec {
                 dash: LineDash::Custom,
-                ..good
+                ..good.clone()
             },
             ShapeSpec {
                 opacity: 1.5,
-                ..good
+                ..good.clone()
             },
             ShapeSpec {
                 radius: -1.0,
-                ..good
+                ..good.clone()
             },
         ];
         for shape in bad {
@@ -613,7 +614,7 @@ fn shapes_that_cannot_be_drawn_are_refused() {
 fn every_style_change_is_one_step_and_undone_exactly() {
     with_session(blank(), |_, session| {
         let mut rect = spec(ShapeKind::Rect, (20.0, 20.0), (120.0, 80.0));
-        rect.fill = Some(RED);
+        rect.fill = Some(RED.into());
         rect.line_width = 4.0;
         let (id, _) = session.insert_shape(0, &rect).unwrap();
         let one = [id];
@@ -625,7 +626,7 @@ fn every_style_change_is_one_step_and_undone_exactly() {
             states.push((want, geometry(session, id)));
         };
         session
-            .set_path_style(&one, PathStyle::Stroke(BLUE))
+            .set_path_style(&one, PathStyle::Stroke(BLUE.into()))
             .unwrap();
         step(
             session,
@@ -642,7 +643,7 @@ fn every_style_change_is_one_step_and_undone_exactly() {
         step(session, expected(rgba(GREEN, 255), None, None, 1.0));
         // 文件里写着线宽的接着用，实线
         session
-            .set_path_style(&one, PathStyle::Stroke(BLACK))
+            .set_path_style(&one, PathStyle::Stroke(BLACK.into()))
             .unwrap();
         step(
             session,
@@ -749,7 +750,7 @@ fn a_stroke_turned_on_is_one_point_wide_unless_the_file_says_otherwise() {
     with_session(pdf("", "", &[], content), |lib, session| {
         let all = ids(session);
         session
-            .set_path_style(&all, PathStyle::Stroke(BLUE))
+            .set_path_style(&all, PathStyle::Stroke(BLUE.into()))
             .unwrap();
         let widths: Vec<f32> = all
             .iter()
@@ -967,7 +968,7 @@ fn scaling_a_drawn_line_keeps_width_and_dots_and_still_works_after_turning() {
     });
 }
 
-/// 文件里原有的路径、别的软件改过（CMYK、套了剪切）的图形照旧乘矩阵。
+/// 文件里原有的路径、套了剪切的图形照旧乘矩阵；别的软件改成 CMYK 的图形照样重新生成，颜色不变。
 #[test]
 fn other_paths_are_scaled_by_their_matrix() {
     let content = "2 w 10 10 40 20 re S \
@@ -979,11 +980,20 @@ fn other_paths_are_scaled_by_their_matrix() {
         session
             .transform(&all, scale_about(2.0, 1.0, (0.0, 0.0)))
             .unwrap();
-        for &id in &all {
-            let matrix = geometry(session, id).0;
+        for i in [0, 2] {
+            let matrix = geometry(session, all[i]).0;
             assert!(near(matrix.a, 2.0) && near(matrix.d, 1.0), "{matrix:?}");
         }
-        assert_eq!(saved_map(session).objects[1].fill_space, "DeviceCMYK");
+        let matrix = geometry(session, all[1]).0;
+        assert!(near(matrix.a, 1.0) && near(matrix.d, 1.0), "{matrix:?}");
+        let bounds = summary(session, all[1]).bounds.unwrap();
+        assert!(
+            (bounds.left - 20.0).abs() < 0.01 && (bounds.right - 100.0).abs() < 0.01,
+            "{bounds:?}"
+        );
+        let map = saved_map(session);
+        assert_eq!(map.objects[1].fill_space, "DeviceCMYK");
+        assert_eq!(map.objects[1].fill_color.components, [0.0, 0.0, 0.0, 1.0]);
     });
 }
 
@@ -1033,7 +1043,7 @@ fn changing_the_stroke_keeps_everything_else() {
         assert_eq!(all.len(), 5);
         let before = live(session);
         session
-            .set_path_style(&all, PathStyle::Stroke(GREEN))
+            .set_path_style(&all, PathStyle::Stroke(GREEN.into()))
             .unwrap();
         session
             .set_path_style(&all, PathStyle::LineWidth(5.0))
@@ -1087,26 +1097,49 @@ fn filling_a_cmyk_path_is_undone_in_its_own_colour_space() {
     });
 }
 
+/// 存盘之后各个对象画出来的填充色、描边色，颜色空间的定义按内容认。
+fn colour_keys(bytes: &[u8]) -> Vec<(String, String)> {
+    let pdf = PdfDocument::load(bytes.to_vec()).unwrap();
+    map_of(bytes)
+        .objects
+        .iter()
+        .map(|object| {
+            let (fill, stroke) = object.painted_colors();
+            let key = |color: Option<&_>| format!("{:?}", color.map(|c| key_of(&pdf, c)));
+            (key(fill), key(stroke))
+        })
+        .collect()
+}
+
 #[test]
-fn opacity_is_refused_where_it_would_turn_colours_into_rgb() {
+fn opacity_keeps_cmyk_spot_and_grey_colours_and_refuses_patterns() {
+    let original = colour_keys(&prepress());
     with_session(prepress(), |_, session| {
         let all = ids(session);
-        for &id in &all[..3] {
-            let error = session.set_opacity(&[id], 0.5).unwrap_err();
+        // 图案写不回去：单改、一起改都整条拒绝
+        for targets in [&all[2..3], &all[..]] {
+            let error = session.set_opacity(targets, 0.5).unwrap_err();
             assert!(matches!(error, EditError::Argument(_)), "{error}");
         }
-        // 一起选中时整条拒绝
-        assert!(session.set_opacity(&all, 0.5).is_err());
         assert_eq!(session.version(), 0);
-        // RGB、灰色的可以；填充、描边一起
-        session.set_opacity(&all[3..], 0.5).unwrap();
-        let after = saved_map(session);
-        for object in &after.objects[3..] {
-            assert!((object.params.fill_alpha - 0.5).abs() < 0.01, "{object:?}");
-            assert!((object.params.stroke_alpha - 0.5).abs() < 0.01);
+        // CMYK、专色、RGB、灰色一起改；填充、描边一起
+        let others = [all[0], all[1], all[3], all[4]];
+        session.set_opacity(&others, 0.5).unwrap();
+        assert_eq!(session.history().entries.len(), 1);
+        let bytes = session.save_full().unwrap().bytes;
+        assert_eq!(colour_keys(&bytes), original, "颜色和颜色空间都不变");
+        let after = map_of(&bytes);
+        for i in [0, 1, 3, 4] {
+            let params = &after.objects[i].params;
+            assert!((params.fill_alpha - 0.5).abs() < 0.01, "{i}: {params:?}");
+            assert!((params.stroke_alpha - 0.5).abs() < 0.01, "{i}: {params:?}");
+            assert_eq!(style(session, all[i]).opacity, Some(0.5));
         }
-        assert_eq!(style(session, all[3]).opacity, Some(0.5));
+        assert!(after.objects[0].params.overprint_fill, "叠印还在");
         assert_ne!(after.objects[3].params.smask, "None", "软蒙版还在");
+        session.undo().unwrap();
+        assert_eq!(colour_keys(&session.save_full().unwrap().bytes), original);
+        assert_eq!(style(session, all[0]).opacity, Some(1.0));
     });
 }
 
@@ -1138,16 +1171,16 @@ fn path_styles_are_only_for_paths_and_never_leave_nothing_to_see() {
         let (filled, stroked, text) = (all[0], all[1], all[2]);
         let version = session.version();
         for (targets, style) in [
-            (vec![text], PathStyle::Stroke(BLUE)),
+            (vec![text], PathStyle::Stroke(BLUE.into())),
             (vec![barcode_id], PathStyle::LineWidth(2.0)),
             (vec![filled], PathStyle::NoFill),
             (vec![stroked], PathStyle::NoStroke),
-            (vec![filled, text], PathStyle::Stroke(BLUE)),
+            (vec![filled, text], PathStyle::Stroke(BLUE.into())),
             (vec![filled], PathStyle::LineWidth(0.05)),
             (vec![filled], PathStyle::LineWidth(60.0)),
             (vec![filled], PathStyle::Dash(LineDash::Custom)),
         ] {
-            let error = session.set_path_style(&targets, style).unwrap_err();
+            let error = session.set_path_style(&targets, style.clone()).unwrap_err();
             assert!(
                 matches!(error, EditError::Argument(_)),
                 "{style:?}: {error}"
@@ -1213,14 +1246,14 @@ fn shapes_work_on_overlay_only_pages() {
     with_session(build_pdf(&objects), |_, session| {
         let original = ids(session)[0];
         let mut rect = spec(ShapeKind::Rect, (80.0, 20.0), (120.0, 60.0));
-        rect.fill = Some(RED);
+        rect.fill = Some(RED.into());
         let (first, _) = session.insert_shape(0, &rect).unwrap();
         let (second, _) = session
             .insert_shape(0, &spec(ShapeKind::Line, (10.0, 150.0), (90.0, 150.0)))
             .unwrap();
         assert!(session.check_fidelity(0).unwrap().is_some());
         session
-            .set_path_style(&[first], PathStyle::Stroke(BLUE))
+            .set_path_style(&[first], PathStyle::Stroke(BLUE.into()))
             .unwrap();
         session
             .transform(&[first], scale_about(2.0, 1.0, (80.0, 160.0)))
@@ -1233,7 +1266,7 @@ fn shapes_work_on_overlay_only_pages() {
             .transform(&[second], scale_about(2.0, 1.0, (10.0, 50.0)))
             .unwrap();
         assert!(matches!(
-            session.set_path_style(&[original], PathStyle::Stroke(BLUE)),
+            session.set_path_style(&[original], PathStyle::Stroke(BLUE.into())),
             Err(EditError::PageNotEditable { page: 0, .. })
         ));
         for _ in 0..4 {
@@ -1262,7 +1295,7 @@ fn the_fill_rule_of_a_path_is_kept() {
         |_, session| {
             let one = ids(session);
             session
-                .set_path_style(&one, PathStyle::Stroke(BLUE))
+                .set_path_style(&one, PathStyle::Stroke(BLUE.into()))
                 .unwrap();
             session.set_fill_rgb(&one, 0, 0, 0).unwrap();
             let (page, z) = session.locate(one[0]).unwrap();

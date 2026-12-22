@@ -25,6 +25,9 @@
 //!
 //! 删过页（页面的先后改过，见 [`crate::edit::Session::pages`]）时，两种保存都先把 PDFium 存出的那一份按页序
 //! 重写页树（[`apply_page_order`]），去掉删掉的页留下的引用（[`crate::deleted_refs`]），再照上面的做。
+//!
+//! 改过颜色、写过文件里定义的颜色空间时，先把导回来的定义副本并起来（[`merge_color_spaces`]）：内容一样的
+//! 只留号最小的那个。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
@@ -36,7 +39,7 @@ use magpdf_content::pdf::object::{PdfDict, PdfObject};
 use magpdf_content::pdf::overlay::{OverlayLayerError, register};
 use magpdf_content::pdf::pages::walk_pages;
 use magpdf_content::pdf::writer::IncrementalWriter;
-use magpdf_content::rewrite::{reachable_objects, save_reachable};
+use magpdf_content::rewrite::{merge_color_spaces, reachable_objects, save_reachable};
 use pdfium_sys::{Document, Library, SaveFlags};
 
 use crate::deleted_refs::{Overrides, prune};
@@ -95,17 +98,18 @@ pub enum SaveError {
 }
 
 /// 把文档完整重写成一份新文件的字节（见本模块开头）。`order` 是改过的页序（PDFium 的页序号，按显示的先后），
-/// 没改过时是 `None`。
+/// 没改过时是 `None`。`merge_from`：号不小于它的颜色空间定义副本并到内容相同的那个上（`None` 不并）。
 pub fn full_save(
     lib: &Library,
     doc: &Document<'_>,
     order: Option<&[usize]>,
+    merge_from: Option<u32>,
     password: Option<&str>,
 ) -> Result<Saved, SaveError> {
     if doc.signature_count() > 0 {
         return Err(SaveError::Signed);
     }
-    let written = written_in_order(doc, order)?;
+    let written = written_in_order(doc, order, merge_from)?;
     let opens = |bytes: &Arc<Vec<u8>>| {
         Document::load_shared(lib, Arc::clone(bytes), password)
             .is_ok_and(|reopened| pages_match(doc, order, &reopened))
@@ -137,16 +141,17 @@ pub fn full_save(
 
 /// 增量保存（见本模块开头）：`base` 是磁盘上那份文件现在的字节（打开时读进来的，或者上次存盘写出去的），
 /// `numbering` 是上次增量保存留下的（没有就用默认值）。返回 `base` 加上追加的一节；什么都没改时原样返回
-/// `base`。写出来的字节要能用 PDFium 打开、页数对得上。`order` 同 [`full_save`]。
+/// `base`。写出来的字节要能用 PDFium 打开、页数对得上。`order`、`merge_from` 同 [`full_save`]。
 pub fn incremental_save(
     lib: &Library,
     doc: &Document<'_>,
     base: &Arc<Vec<u8>>,
     numbering: &Numbering,
     order: Option<&[usize]>,
+    merge_from: Option<u32>,
     password: Option<&str>,
 ) -> Result<Saved, SaveError> {
-    let written = written_in_order(doc, order)?;
+    let written = written_in_order(doc, order, merge_from)?;
     let (bytes, appended, numbering) = append_changes(base, &written, numbering)?;
     let opens = Document::load_shared(lib, Arc::clone(&bytes), password)
         .is_ok_and(|reopened| pages_match(doc, order, &reopened));
@@ -162,10 +167,12 @@ pub fn incremental_save(
     })
 }
 
-/// PDFium 完整存一份；改过页序时按页序重写页树，再补登记套打底图的图层。两种保存都从这里走。
+/// PDFium 完整存一份；改过页序时按页序重写页树，再补登记套打底图的图层、并起颜色空间定义的副本。两种
+/// 保存都从这里走。
 fn written_in_order(
     doc: &Document<'_>,
     order: Option<&[usize]>,
+    merge_from: Option<u32>,
 ) -> Result<Arc<Vec<u8>>, SaveError> {
     let written = Arc::new(doc.save_to_vec(SaveFlags::NO_INCREMENTAL)?);
     let written = match order {
@@ -173,10 +180,16 @@ fn written_in_order(
         None => written,
     };
     // 页序写好之后再登记：删掉的页上的底图不算
-    Ok(match register(&written)? {
+    let written = match register(&written)? {
         Some(registered) => Arc::new(registered),
         None => written,
-    })
+    };
+    Ok(
+        match merge_from.and_then(|first| merge_color_spaces(&written, first)) {
+            Some(merged) => Arc::new(merged),
+            None => written,
+        },
+    )
 }
 
 /// 存出来的文件重新打开之后，页数对得上；改过页序的话，每一页的尺寸也和按页序排的那一页一样。

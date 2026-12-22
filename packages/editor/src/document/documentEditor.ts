@@ -8,6 +8,14 @@ import type {
   SystemFont,
 } from '@magpdf/protocol';
 import type { Point, Rect } from '../geometry';
+import type {
+  AppColor,
+  ObjectColorInfo,
+  OriginalColor,
+  PageColorList,
+  PaintRole,
+  PickedColorInfo,
+} from './colors';
 import type { ComponentValues, PlaceableComponent } from './components';
 import type { Matrix } from './pageSpace';
 import type { PlainDash } from './shapes';
@@ -98,6 +106,9 @@ export interface ShapeRequest {
   /** `#rrggbb`；null 是不画。填充、描边至少有一样，直线只有描边 */
   readonly fill: string | null;
   readonly stroke: string | null;
+  /** 原色（CMYK、灰度、专色），有就按它写；别的文档的 `named` 原色不用，按 `fill`、`stroke` 写 */
+  readonly fillOriginal?: OriginalColor;
+  readonly strokeOriginal?: OriginalColor;
   /** 线宽（pt） */
   readonly lineWidth: number;
   readonly dash: PlainDash;
@@ -256,6 +267,33 @@ export interface DocumentEditor {
   readStyles?(ids: readonly string[]): Promise<readonly StyleInfo[]>;
   /** 改填充色（`#rrggbb`），不透明度不动。给了 `feedback` 时引擎拒绝由它说明。 */
   setFill(ids: readonly string[], color: string, feedback?: EditFeedback): void;
+  /**
+   * 把几个对象的填充或描边改成一个颜色（`edit.setStyle`），一条命令、撤销一步。有原色的照原色写进路径（CMYK、专色
+   * 不变成 RGB）；文字和文本组件只有填充色，存成看到的颜色。给了 `feedback` 时做成了、做不成都告诉它。
+   */
+  setPaint?(
+    ids: readonly string[],
+    role: PaintRole,
+    color: AppColor,
+    feedback?: EditFeedback,
+  ): void;
+  /**
+   * 几个对象文件里写的填充色、描边色（`color.objects`），每个 id 一项，顺序一样。只读：不进编辑队列、不产生历史
+   * 记录，但会等这份文档排着的修改都有了结果再问。这一个要等引擎。
+   */
+  objectColors?(ids: readonly string[]): Promise<readonly ObjectColorInfo[]>;
+  /**
+   * 这几页（页序号）的路径、文字用到的颜色（`color.document`，颜色面板用）：每页一项，顺序和 `pages` 一样。只读，
+   * 和 {@link documentFonts} 一样：等排着的修改，等的时候删掉的页不问、不在结果里。
+   */
+  documentColors?(pages: readonly number[]): Promise<readonly PageColorList[]>;
+  /**
+   * 吸页面上一个点的颜色（`color.pick`，吸管）。`at` 是页面坐标，`scale` 是现在 1 pt 对应几个设备像素。只读，等排着
+   * 的修改。这一个要等引擎。
+   */
+  pickColor?(page: number, at: Point, scale: number): Promise<PickedColorInfo>;
+  /** 一个颜色渲染出来看到的样子（`color.show`），`#rrggbb`。只读。 */
+  showColor?(color: AppColor): Promise<string>;
   /**
    * 改路径的描边色、线宽、线型、不透明度，或者去掉填充、描边，几个一起改是一步撤销。里面有不是路径的对象时引擎
    * 整条不做。界面上不先改；给了 `feedback` 时引擎拒绝由它说明，没给由宿主弹框。

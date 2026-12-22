@@ -2,6 +2,12 @@
 import type { ColorSpace } from "./ColorSpace";
 
 /**
- * 带色彩空间的颜色。分量在 0–1 之间，RGB 是三个分量。
+ * 带色彩空间的颜色。`rgb`、`cmyk`、`gray` 的分量在 0–1 之间；`named` 的分量照文件里的写法（专色、ICC 是 0–1，
+ * Lab、索引色不是）。
  */
-export type Color = { space: ColorSpace, components: Array<number>, };
+export type Color = { space: ColorSpace, components: Array<number>, 
+/**
+ * `named` 必须给，别的不能给：引擎给这份文档里的色彩空间编的号（[`Swatch`] 里带着）。只在这次打开期间、只在
+ * 这份文档里有效
+ */
+id?: number, };

@@ -3,6 +3,11 @@ import type {
   AboutInfo,
   BatchCheckResult,
   Color,
+  ColorDocumentParams,
+  ColorObjectsParams,
+  ColorPickParams,
+  ColorShowParams,
+  ColorShown,
   CompPlaceImageParams,
   CompPlaceParams,
   CompPlaceResult,
@@ -56,6 +61,7 @@ import type {
   ObjGetParams,
   ObjImageCropParams,
   ObjListParams,
+  ObjectColors,
   ObjectKind,
   ObjectSummary,
   OcrApplyLayerParams,
@@ -71,6 +77,7 @@ import type {
   OverlayBase,
   OverlayBaseCut,
   OverlayBasePage,
+  PageColors,
   PageDeleteParams,
   PageExtractResult,
   PageInfo,
@@ -78,6 +85,7 @@ import type {
   PageMoveParams,
   PageRotateParams,
   PageSetCropBoxParams,
+  PickedColor,
   PrintCalibrateParams,
   PrintCheck,
   PrintCheckParams,
@@ -111,6 +119,15 @@ import { shownSubstitutedChars } from '../document/textStyle';
 import { imageFileData } from '../document/imageFile';
 import { componentTitle, isPlaceable } from '../document/components';
 import type { ComponentValues, PlaceableComponent } from '../document/components';
+import { rgbToHex, swatchColor, wireColor } from '../document/colors';
+import type {
+  AppColor,
+  ObjectColorInfo,
+  OriginalColor,
+  PageColorList,
+  PaintRole,
+  PickedColorInfo,
+} from '../document/colors';
 import type {
   DocumentEditor,
   EditFeedback,
@@ -1307,8 +1324,8 @@ export class EngineSession implements EditorHost {
   }
 
   /**
-   * 这份文档里隐藏着的对象（引擎里的编号）：打印预览、条码检查、打印都当它们不在（《交互设计》2.3）。没有隐藏的
-   * 就不带这个字段。请求发给引擎的那一刻才读：排在前面的修改做完了，记录是最新的；引擎重启过的话记录已经清掉，
+   * 这份文档里隐藏着的对象（引擎里的编号）：打印预览、条码检查、打印、吸管都当它们不在（《交互设计》2.3）。没有
+   * 隐藏的就不带这个字段。请求发给引擎的那一刻才读：排在前面的修改做完了，记录是最新的；引擎重启过的话记录已经清掉，
    * 旧编号不会发给新引擎。记录里撤销掉、删掉了的编号引擎当没有。
    */
   private hiddenParam(documentId: string): { hidden?: number[] } {
@@ -2162,6 +2179,15 @@ export class EngineSession implements EditorHost {
         if (!document) feedback?.failed(t.host.cannotEdit);
         else this.setFill(document, objectIds, color, feedback);
       },
+      setPaint: (objectIds, role, color, feedback) => {
+        const document = this.documents.get(id);
+        if (!document) feedback?.failed(t.host.cannotEdit);
+        else this.setPaint(document, objectIds, role, color, feedback);
+      },
+      objectColors: (objectIds) => this.objectColors(id, objectIds),
+      documentColors: (pages) => this.documentColors(id, pages),
+      pickColor: (page, at, scale) => this.pickColor(id, page, at, scale),
+      showColor: (color) => this.showColor(id, color),
       setPathStyle: (objectIds, patch, feedback) => {
         const document = this.documents.get(id);
         if (!document) feedback?.failed(t.host.cannotEdit);
@@ -2425,8 +2451,10 @@ export class EngineSession implements EditorHost {
     feedback?: EditFeedback,
   ): void {
     const page = document.pages[index];
-    const fill = request.fill === null ? null : hexToColor(request.fill);
-    const stroke = request.stroke === null ? null : hexToColor(request.stroke);
+    const paint = (hex: string | null, original: OriginalColor | undefined) =>
+      hex === null ? null : wireColor(original ? { hex, original } : { hex }, document.id);
+    const fill = paint(request.fill, request.fillOriginal);
+    const stroke = paint(request.stroke, request.strokeOriginal);
     if (!page || (!fill && !stroke)) {
       feedback?.failed(t.host.cannotEdit);
       return;
@@ -2673,16 +2701,7 @@ export class EngineSession implements EditorHost {
     if (!document) throw new Error(t.fonts.documentGone);
     const wanted = [...new Set(indexes.flatMap((index) => document.pages[index] ?? []))];
     if (wanted.length === 0) return [];
-    await document.queue;
-    if (this.documents.get(documentId) !== document) throw new Error(t.fonts.documentGone);
-    const docId = document.docId;
-    if (docId === null) {
-      const restarting: RpcError = {
-        code: ERROR_CODE.E_ENGINE_RESTARTED,
-        message: t.fonts.engineRestarting,
-      };
-      throw restarting;
-    }
+    const docId = await this.idleDocId(documentId, document);
     // 排队期间删掉了的页不问
     const pages = wanted.filter((page) => document.pages.includes(page));
     if (pages.length === 0) throw new Error(t.fonts.pagesGone);
@@ -2694,6 +2713,143 @@ export class EngineSession implements EditorHost {
       const index = page ? document.pages.indexOf(page) : -1;
       return index < 0 ? [] : [{ page: index, fonts: entry.fonts }];
     });
+  }
+
+  /**
+   * 只读的查询（字体、颜色）先等这份文档排着的修改都有了结果，问到的是改完的样子。文档关了、引擎正在重启时拒绝；
+   * 返回引擎里的文档编号。
+   */
+  private async idleDocId(documentId: string, document: EngineDocument): Promise<number> {
+    await document.queue;
+    if (this.documents.get(documentId) !== document) throw new Error(t.fonts.documentGone);
+    return this.runningDocId(document);
+  }
+
+  private runningDocId(document: EngineDocument): number {
+    if (document.docId === null) {
+      const restarting: RpcError = {
+        code: ERROR_CODE.E_ENGINE_RESTARTED,
+        message: t.fonts.engineRestarting,
+      };
+      throw restarting;
+    }
+    return document.docId;
+  }
+
+  // ---------- 颜色（颜色面板、吸管） ----------
+
+  /** 这几页上用到的颜色（`color.document`）。页序号的换法和 {@link documentFonts} 一样。 */
+  private async documentColors(
+    documentId: string,
+    indexes: readonly number[],
+  ): Promise<readonly PageColorList[]> {
+    const document = this.documents.get(documentId);
+    if (!document) throw new Error(t.fonts.documentGone);
+    const wanted = [...new Set(indexes.flatMap((index) => document.pages[index] ?? []))];
+    if (wanted.length === 0) return [];
+    const docId = await this.idleDocId(documentId, document);
+    const pages = wanted.filter((page) => document.pages.includes(page));
+    if (pages.length === 0) throw new Error(t.fonts.pagesGone);
+    const params: ColorDocumentParams = { docId, pageIds: pages.map((page) => page.pageId) };
+    const result = await this.transport.request<PageColors[]>(METHOD.COLOR_DOCUMENT, params);
+    return result.flatMap((entry) => {
+      const page = pages.find((candidate) => candidate.pageId === entry.pageId);
+      const index = page ? document.pages.indexOf(page) : -1;
+      if (index < 0) return [];
+      const colors = entry.colors.map(({ swatch, count }) => ({
+        color: swatchColor(swatch, documentId),
+        count,
+      }));
+      return [{ page: index, colors }];
+    });
+  }
+
+  /** 几个对象文件里写的填充色、描边色（`color.objects`），和 `ids` 一样的先后。 */
+  private async objectColors(
+    documentId: string,
+    ids: readonly string[],
+  ): Promise<readonly ObjectColorInfo[]> {
+    const document = this.documents.get(documentId);
+    if (!document) throw new Error(t.fonts.documentGone);
+    const targets = engineIds(ids);
+    if (ids.length === 0 || targets.length !== ids.length) return [];
+    const docId = await this.idleDocId(documentId, document);
+    const params: ColorObjectsParams = { docId, ids: targets };
+    const result = await this.transport.request<ObjectColors[]>(METHOD.COLOR_OBJECTS, params);
+    return ids.map((id, i) => {
+      const { fill, stroke } = result[i] ?? {};
+      return {
+        id,
+        fill: fill ? swatchColor(fill, documentId) : null,
+        stroke: stroke ? swatchColor(stroke, documentId) : null,
+      };
+    });
+  }
+
+  /**
+   * 吸一页上某个点的颜色（`color.pick`，吸管），隐藏着的对象不算。`at` 是页面坐标，按这一页的显示矩阵换成 PDF
+   * 用户空间。页序号在调用时就换成页本身，和别的只读查询一样先等排着的修改。
+   */
+  private async pickColor(
+    documentId: string,
+    index: number,
+    at: Point,
+    scale: number,
+  ): Promise<PickedColorInfo> {
+    const document = this.documents.get(documentId);
+    const page = document?.pages[index];
+    if (!document || !page) throw new Error(t.host.pageUnavailable);
+    await this.idleDocId(documentId, document);
+    if (!document.pages.includes(page)) throw new Error(t.host.pageUnavailable);
+    const display = page.display ?? (await this.displayOf(document, page));
+    const back = display && invertMatrix(display);
+    if (!back) throw new Error(t.host.pageUnavailable);
+    const user = applyMatrix(back, at.x, at.y);
+    const params: ColorPickParams = {
+      docId: this.runningDocId(document),
+      pageId: page.pageId,
+      point: [user.x, user.y],
+      scale,
+      ...this.hiddenParam(documentId),
+    };
+    const picked = await this.transport.request<PickedColor>(METHOD.COLOR_PICK, params);
+    const now = document.pages.indexOf(page);
+    return {
+      color: swatchColor(picked.swatch, documentId),
+      source: picked.source,
+      ...(picked.object !== undefined && now >= 0
+        ? { objectId: objectId(now, picked.object) }
+        : {}),
+    };
+  }
+
+  /** 一个颜色渲染出来看到的样子（`color.show`），`#rrggbb`。RGB 的不用问。 */
+  private async showColor(documentId: string, color: AppColor): Promise<string> {
+    const document = this.documents.get(documentId);
+    if (!document) throw new Error(t.fonts.documentGone);
+    const wire = wireColor(color, documentId);
+    if (!wire || wire.space === 'rgb') return color.hex;
+    const params: ColorShowParams = { docId: this.runningDocId(document), color: wire };
+    const { rgb } = await this.transport.request<ColorShown>(METHOD.COLOR_SHOW, params);
+    return rgbToHex(rgb);
+  }
+
+  /**
+   * 把几个对象的填充（描边）改成一个颜色（`edit.setStyle`）。有原色的按原色写，别的文档的专色换成看到的颜色。
+   */
+  private setPaint(
+    document: EngineDocument,
+    ids: readonly string[],
+    role: PaintRole,
+    color: AppColor,
+    feedback?: EditFeedback,
+  ): void {
+    const wire = wireColor(color, document.id);
+    if (!wire) {
+      feedback?.failed(t.host.cannotEdit);
+      return;
+    }
+    this.setStyle(document, ids, role === 'fill' ? { fill: wire } : { stroke: wire }, feedback);
   }
 
   /**
@@ -3522,6 +3678,8 @@ export class EngineSession implements EditorHost {
         this.store.getState().setHistory(document.id, [t.history.opened], 0);
         // 对象编号也是新的：隐藏、锁定的记录会对到别的对象上，清掉
         this.store.getState().clearHiddenAndLocked(document.id);
+        // 专色这些的颜色编号是新引擎重新编的：记着的原色丢掉，颜色面板重新收集
+        this.store.getState().dropNamedColors(document.id);
         const currentPage = this.store.getState().documents[document.id]?.currentPage ?? 0;
         this.ensureAround(document, currentPage);
         // 重启打断了问扫描页的话从头再问；页序号没变，问完的不用再问

@@ -15,6 +15,12 @@ import {
   TAB_ORDER_MAX,
 } from '@magpdf/protocol';
 import type {
+  Color,
+  ColorDocumentParams,
+  ColorObjectsParams,
+  ColorPickParams,
+  ColorShowParams,
+  ColorShown,
   CompPlaceImageParams,
   CompPlaceParams,
   CompPlaceResult,
@@ -58,7 +64,9 @@ import type {
   ImageCropInfo,
   ImageInfo,
   LineDash,
+  NamedSpaceKind,
   ObjDetail,
+  ObjectColors,
   ObjGetParams,
   ObjImageCropParams,
   ObjListParams,
@@ -67,22 +75,26 @@ import type {
   OcrPageKind,
   OcrPageKindsParams,
   OcrPageKindsResult,
+  PageColors,
   PageDeleteParams,
   PageInfo,
   PageInsertParams,
   PageMoveParams,
   PageRotateParams,
   PageSetCropBoxParams,
+  PickedColor,
   RenderRegionParams,
   RenderRegionResult,
   RenderThumbnailParams,
   RenderThumbnailResult,
   RpcError,
   StyleDetail,
+  Swatch,
   SystemFont,
   TextBox,
   TextLineParams,
   TextLineResult,
+  UsedColor,
 } from '@magpdf/protocol';
 import {
   checkComponent as validateComponent,
@@ -146,9 +158,12 @@ export interface FakeObject {
     readonly reason?: string;
     readonly embedded?: boolean;
   };
-  /** 填充色、描边色（RGB，分量 0–1）；没有就是不填充、不描边 */
+  /** 填充色、描边色的分量（在 `fillSpace`、`strokeSpace` 里，缺省 RGB，0–1）；没有就是不填充、不描边 */
   fill?: readonly number[] | undefined;
   stroke?: readonly number[] | undefined;
+  /** 填充色、描边色写在哪个色彩空间里；RGB 没有这一项 */
+  fillSpace?: FakeSpace | undefined;
+  strokeSpace?: FakeSpace | undefined;
   /** 路径的线宽（pt，缺省 1）、线型（缺省实线）、不透明度（缺省 1） */
   lineWidth?: number | undefined;
   dash?: LineDash | undefined;
@@ -168,6 +183,21 @@ export interface FakeObject {
 
 /** 内容组里的一个对象：和页面上的对象一样，只是还没有编号，拆开的时候才排。 */
 export type FakeChild = Omit<FakeObject, 'id'>;
+
+/** 颜色写在哪个色彩空间里（RGB 不用写）。`named` 的编号见 {@link FakeEngine.defineSpace}。 */
+export type FakeSpace =
+  { readonly space: 'cmyk' | 'gray' } | { readonly space: 'named'; readonly id: number };
+
+/** 文件里定义的色彩空间（专色、ICC……）。 */
+export interface FakeNamedSpace {
+  readonly kind: NamedSpaceKind;
+  /** 墨的名字（专色、DeviceN） */
+  readonly colorants: readonly string[];
+  /** 分量个数 */
+  readonly components: number;
+  /** 满墨看到的颜色（0–255） */
+  readonly rgb: readonly [number, number, number];
+}
 
 export interface FakeForm {
   /**
@@ -516,6 +546,8 @@ interface FakeDocument {
   /** 撤销栈：每一步记下受影响的页，以及怎么撤、怎么重做 */
   readonly undo: Step[];
   readonly redo: Step[];
+  /** 文件里定义的色彩空间（编号 → 定义），只在这次打开期间有效 */
+  readonly spaces: Map<number, FakeNamedSpace>;
 }
 
 interface Step {
@@ -557,8 +589,17 @@ export class FakeEngine {
       told: new Map(pages.map((page) => [page.pageId, page.objects.map((o) => o.id)])),
       undo: [],
       redo: [],
+      spaces: new Map(),
     });
     return this.info(docId);
+  }
+
+  /** 在文档里登记一个色彩空间，返回它的编号（对象的 `fillSpace`、`strokeSpace` 用）。 */
+  defineSpace(docId: number, space: FakeNamedSpace): number {
+    const spaces = this.document(docId).spaces;
+    const id = spaces.size + 1;
+    spaces.set(id, space);
+    return id;
   }
 
   info(docId: number): DocInfo {
@@ -694,6 +735,14 @@ export class FakeEngine {
         return this.systemFonts();
       case METHOD.FONT_DOCUMENT:
         return this.documentFonts(params as FontDocumentParams);
+      case METHOD.COLOR_DOCUMENT:
+        return this.documentColors(params as ColorDocumentParams);
+      case METHOD.COLOR_OBJECTS:
+        return this.objectColors(params as ColorObjectsParams);
+      case METHOD.COLOR_PICK:
+        return this.pickColor(params as ColorPickParams);
+      case METHOD.COLOR_SHOW:
+        return this.showColor(params as ColorShowParams);
       case METHOD.HISTORY_UNDO:
         return this.history(params as HistoryParams, 'undo');
       case METHOD.HISTORY_REDO:
@@ -957,19 +1006,23 @@ export class FakeEngine {
     const found = this.locate(document, params.baseVersion, params.ids);
     const objects = [...found.values()].flat();
     if (params.fill == null && !objects.every(isPath)) throw styleInvalid('只能改路径的样式');
-    const change = this.styleChange(params, objects);
-    const before = objects.map(({ fill, stroke, lineWidth, dash, opacity }) => ({
-      fill,
-      stroke,
-      lineWidth,
-      dash,
-      opacity,
-    }));
+    const change = this.styleChange(document, params, objects);
+    const before = objects.map(
+      ({ fill, stroke, fillSpace, strokeSpace, lineWidth, dash, opacity }) => ({
+        fill,
+        stroke,
+        fillSpace,
+        strokeSpace,
+        lineWidth,
+        dash,
+        opacity,
+      }),
+    );
     return this.commit(document, {
       label: `改 ${objects.length} 个对象的${change.label}`,
       pages: [...found.keys()],
       forward: () => {
-        for (const object of objects) Object.assign(object, change.patch);
+        for (const object of objects) Object.assign(object, change.patch(object));
       },
       backward: () =>
         objects.forEach((object, i) => {
@@ -978,36 +1031,54 @@ export class FakeEngine {
     });
   }
 
-  /** 这条命令往对象上改什么，历史记录里叫什么；改了之后会看不见、超出范围的不收。 */
+  /**
+   * 这条命令往对象上改什么，历史记录里叫什么；改了之后会看不见、超出范围的不收。填充色用到不是路径的对象（文字、
+   * 组件）上时换成看到的 RGB。
+   */
   private styleChange(
+    document: FakeDocument,
     params: EditSetStyleParams,
     objects: readonly FakeObject[],
-  ): { readonly label: string; readonly patch: Partial<FakeObject> } {
+  ): { readonly label: string; readonly patch: (object: FakeObject) => Partial<FakeObject> } {
     if (params.fill != null) {
-      return { label: '填充色', patch: { fill: [...params.fill.components] } };
+      const color = params.fill;
+      checkColor(color, document.spaces);
+      const rgb: Color = {
+        space: 'rgb',
+        components: seenRgb(color, document.spaces).map((value) => value / 255),
+      };
+      return {
+        label: '填充色',
+        patch: (object) =>
+          paintPatch('fill', isPath(object) || color.space === 'rgb' ? color : rgb),
+      };
     }
     if (params.stroke != null) {
-      return { label: '描边色', patch: { stroke: [...params.stroke.components] } };
+      const color = params.stroke;
+      checkColor(color, document.spaces);
+      return { label: '描边色', patch: () => paintPatch('stroke', color) };
     }
     if (params.noFill) {
       if (objects.some((o) => !o.stroke)) throw styleInvalid('没有描边的路径不能去掉填充');
-      return { label: '填充色', patch: { fill: undefined } };
+      return { label: '填充色', patch: () => ({ fill: undefined, fillSpace: undefined }) };
     }
     if (params.noStroke) {
       if (objects.some((o) => !o.fill)) throw styleInvalid('没有填充的路径不能去掉描边');
-      return { label: '描边色', patch: { stroke: undefined } };
+      return { label: '描边色', patch: () => ({ stroke: undefined, strokeSpace: undefined }) };
     }
     if (params.lineWidth != null) {
-      checkLineWidth(params.lineWidth);
-      return { label: '线宽', patch: { lineWidth: params.lineWidth } };
+      const lineWidth = params.lineWidth;
+      checkLineWidth(lineWidth);
+      return { label: '线宽', patch: () => ({ lineWidth }) };
     }
     if (params.dash != null) {
-      if (params.dash === 'custom') throw invalid('线型不能写 custom');
-      return { label: '线型', patch: { dash: params.dash } };
+      const dash = params.dash;
+      if (dash === 'custom') throw invalid('线型不能写 custom');
+      return { label: '线型', patch: () => ({ dash }) };
     }
     const opacity = params.opacity ?? 1;
     if (opacity < 0 || opacity > 1) throw styleInvalid('不透明度应在 0%–100% 之间');
-    return { label: '不透明度', patch: { opacity } };
+    return { label: '不透明度', patch: () => ({ opacity }) };
   }
 
   /**
@@ -1022,6 +1093,8 @@ export class FakeEngine {
     const line = shape === 'line';
     if (!style.fill && !style.stroke) throw invalid('填充、描边至少要有一样');
     if (line && !style.stroke) throw invalid('直线要有描边');
+    if (style.fill) checkColor(style.fill, document.spaces);
+    if (style.stroke) checkColor(style.stroke, document.spaces);
     checkLineWidth(style.lineWidth);
     if (style.dash === 'custom') throw invalid('线型不能写 custom');
     if (style.opacity < 0 || style.opacity > 1) throw invalid('不透明度应在 0–1 之间');
@@ -1039,8 +1112,8 @@ export class FakeEngine {
       id,
       kind: 'path',
       bbox: [user.x, user.y, user.x + user.width, user.y + user.height],
-      ...(style.fill && !line ? { fill: [...style.fill.components] } : {}),
-      ...(style.stroke ? { stroke: [...style.stroke.components] } : {}),
+      ...(style.fill && !line ? paintPatch('fill', style.fill) : {}),
+      ...(style.stroke ? paintPatch('stroke', style.stroke) : {}),
       lineWidth: style.lineWidth,
       dash: style.dash,
       opacity: style.opacity,
@@ -1828,7 +1901,7 @@ export class FakeEngine {
     return params.ids.map((id) => {
       const object = document.pages.flatMap((page) => page.objects).find((o) => o.id === id);
       if (!object) throw { code: ERROR_CODE.E_OBJECT_NOT_FOUND, message: '对象不存在' };
-      if (params.detail === 'style') return { id, style: styleDetail(object) };
+      if (params.detail === 'style') return { id, style: styleDetail(object, document.spaces) };
       const text = object.kind === 'text' && !object.comp ? object.text : undefined;
       if (!text) return { id };
       return {
@@ -2115,6 +2188,83 @@ export class FakeEngine {
     };
   }
 
+  /** `color.document`：每页路径、文字（不含组件）的填充、描边色，同一种合在一起，用得多的在前。 */
+  private documentColors(params: ColorDocumentParams): PageColors[] {
+    const document = this.document(params.docId);
+    const { pageIds } = params;
+    if (pageIds.length === 0) throw invalid('pageIds 不能是空的');
+    if (new Set(pageIds).size !== pageIds.length) throw invalid('pageIds 里有重复的页');
+    return pageIds.map((pageId) => {
+      const used = new Map<string, UsedColor>();
+      for (const object of this.page(params.docId, pageId).objects) {
+        for (const color of paintedColors(object)) {
+          const key = JSON.stringify(color);
+          const seen = used.get(key);
+          const swatch = seen?.swatch ?? swatchOf(color, document.spaces);
+          used.set(key, { swatch, count: (seen?.count ?? 0) + 1 });
+        }
+      }
+      const colors = [...used.values()].sort((a, b) => b.count - a.count).slice(0, 256);
+      return { pageId, colors };
+    });
+  }
+
+  /** `color.objects`：填充、描边原来的颜色；不填充（描边）的、不是路径和文字的省略。 */
+  private objectColors(params: ColorObjectsParams): ObjectColors[] {
+    const document = this.document(params.docId);
+    return params.ids.map((id) => {
+      const object = document.pages.flatMap((page) => page.objects).find((o) => o.id === id);
+      if (!object) throw { code: ERROR_CODE.E_OBJECT_NOT_FOUND, message: '对象不存在' };
+      const fill = storedColor(object, 'fill');
+      const stroke = storedColor(object, 'stroke');
+      return {
+        id,
+        ...(fill ? { fill: swatchOf(fill, document.spaces) } : {}),
+        ...(stroke ? { stroke: swatchOf(stroke, document.spaces) } : {}),
+      };
+    });
+  }
+
+  /**
+   * `color.pick`。假引擎不渲染：点上最靠上的、没隐藏的对象是路径时，点在描边上（边框左右线宽的一半以内）取描边，点在里面
+   * 取填充；文字取它的颜色；图片是灰的像素；什么也没有是白的。
+   */
+  private pickColor(params: ColorPickParams): PickedColor {
+    const document = this.document(params.docId);
+    const page = this.page(params.docId, params.pageId);
+    const [x, y] = params.point;
+    if (!(params.scale > 0)) throw invalid('scale 要大于 0');
+    const pixel = (gray: number): PickedColor => ({
+      swatch: {
+        color: { space: 'rgb', components: [gray, gray, gray] },
+        rgb: [gray * 255, gray * 255, gray * 255],
+      },
+      source: 'pixel',
+    });
+    for (let i = page.objects.length - 1; i >= 0; i--) {
+      const object = page.objects[i]!;
+      if (!object.bbox || params.hidden?.includes(object.id)) continue;
+      const [left, bottom, right, top] = object.bbox;
+      if (x < left || x > right || y < bottom || y > top) continue;
+      if (object.image) return pixel(0.5);
+      const fill = storedColor(object, 'fill');
+      const stroke = storedColor(object, 'stroke');
+      const half = (object.lineWidth ?? 1) / 2;
+      const edge = Math.min(x - left, right - x, y - bottom, top - y) <= half;
+      const role = stroke && edge ? 'stroke' : fill ? 'fill' : null;
+      if (!role) continue;
+      const color = role === 'fill' ? fill! : stroke!;
+      return { swatch: swatchOf(color, document.spaces), source: role, object: object.id };
+    }
+    return pixel(1);
+  }
+
+  private showColor(params: ColorShowParams): ColorShown {
+    const document = this.document(params.docId);
+    checkColor(params.color, document.spaces);
+    return { rgb: seenRgb(params.color, document.spaces) };
+  }
+
   private checkVersion(document: FakeDocument, baseVersion: number): void {
     if (baseVersion === document.version) return;
     const conflict: RpcError = {
@@ -2223,19 +2373,116 @@ function isPath(object: FakeObject): boolean {
   return object.kind === 'path' && !object.comp;
 }
 
-/** `obj.get` 的样子：颜色（RGB）；路径另外给线宽、线型（描边的才有）和不透明度。 */
-function styleDetail(object: FakeObject): StyleDetail {
-  const rgb = (components: readonly number[]) => ({
-    space: 'rgb' as const,
-    components: [...components],
+/** `obj.get` 的样子：颜色（看到的 RGB）；路径另外给线宽、线型（描边的才有）和不透明度。 */
+function styleDetail(object: FakeObject, spaces: ReadonlyMap<number, FakeNamedSpace>): StyleDetail {
+  const rgb = (color: Color): Color => ({
+    space: 'rgb',
+    components:
+      color.space === 'rgb'
+        ? [...color.components]
+        : seenRgb(color, spaces).map((value) => value / 255),
   });
+  const fill = storedColor(object, 'fill', false);
+  const stroke = storedColor(object, 'stroke', false);
   return {
-    ...(object.fill ? { fill: rgb(object.fill) } : {}),
-    ...(object.stroke ? { stroke: rgb(object.stroke) } : {}),
+    ...(fill ? { fill: rgb(fill) } : {}),
+    ...(stroke ? { stroke: rgb(stroke) } : {}),
     ...(isPath(object) && object.stroke
       ? { lineWidth: object.lineWidth ?? 1, dash: object.dash ?? 'solid' }
       : {}),
     ...(isPath(object) ? { opacity: object.opacity ?? 1 } : {}),
+  };
+}
+
+/**
+ * 对象上写的填充（描边）色。`paintOnly` 时只看路径和文字（`color.*` 只说它们的），别的（组件、图片）是 null。
+ */
+function storedColor(object: FakeObject, role: 'fill' | 'stroke', paintOnly = true): Color | null {
+  const painted = !object.comp && (object.kind === 'path' || object.kind === 'text');
+  if (paintOnly && !painted) return null;
+  const components = role === 'fill' ? object.fill : object.stroke;
+  if (!components) return null;
+  const space = role === 'fill' ? object.fillSpace : object.strokeSpace;
+  return {
+    space: space?.space ?? 'rgb',
+    components: [...components],
+    ...(space?.space === 'named' ? { id: space.id } : {}),
+  };
+}
+
+/** 一个对象用到的颜色（填充、描边各算一处）。 */
+function paintedColors(object: FakeObject): Color[] {
+  return [storedColor(object, 'fill'), storedColor(object, 'stroke')].filter(
+    (color): color is Color => color !== null,
+  );
+}
+
+/** 写到对象上的几项。 */
+function paintPatch(role: 'fill' | 'stroke', color: Color): Partial<FakeObject> {
+  const components = [...color.components];
+  const space: FakeSpace | undefined =
+    color.space === 'rgb'
+      ? undefined
+      : color.space === 'named'
+        ? { space: 'named', id: color.id! }
+        : { space: color.space };
+  return role === 'fill'
+    ? { fill: components, fillSpace: space }
+    : { stroke: components, strokeSpace: space };
+}
+
+/** 色彩空间、分量个数、范围、编号有一样不对的，和真引擎一样按参数不合法拒绝。 */
+function checkColor(color: Color, spaces: ReadonlyMap<number, FakeNamedSpace>): void {
+  const count =
+    color.space === 'named'
+      ? spaces.get(color.id ?? -1)?.components
+      : { rgb: 3, cmyk: 4, gray: 1 }[color.space];
+  if (count === undefined) throw invalid(`不认识的色彩空间编号 ${color.id}`);
+  if (color.components.length !== count) throw invalid('分量个数不对');
+  if (!color.components.every((value) => value >= 0 && value <= 1)) throw invalid('分量超出 0–1');
+}
+
+/**
+ * 一个颜色画出来看到的样子（0–255）。CMYK 比界面的公式估计暗一成，测试里分得出用的是引擎给的还是界面估的。
+ */
+function seenRgb(
+  color: Color,
+  spaces: ReadonlyMap<number, FakeNamedSpace>,
+): [number, number, number] {
+  const unit = (value: number) => Math.round(Math.min(1, Math.max(0, value)) * 255);
+  const [a = 0, b = 0, c = 0, d = 0] = color.components;
+  const cmyk = (): [number, number, number] => [
+    unit((1 - a) * (1 - d) * 0.9),
+    unit((1 - b) * (1 - d) * 0.9),
+    unit((1 - c) * (1 - d) * 0.9),
+  ];
+  if (color.space === 'rgb') return [unit(a), unit(b), unit(c)];
+  if (color.space === 'cmyk') return cmyk();
+  if (color.space === 'gray') return [unit(a), unit(a), unit(a)];
+  const space = spaces.get(color.id ?? -1);
+  if (!space) throw invalid(`不认识的色彩空间编号 ${color.id}`);
+  if (space.kind === 'icc') {
+    if (space.components === 4) return cmyk();
+    return space.components === 1 ? [unit(a), unit(a), unit(a)] : [unit(a), unit(b), unit(c)];
+  }
+  // 专色按浓度在纸白和满墨之间；几个墨一起的按平均浓度
+  const tint =
+    space.kind === 'separation' || space.kind === 'deviceN'
+      ? color.components.reduce((sum, value) => sum + value, 0) / color.components.length
+      : 1;
+  return space.rgb.map((value) => Math.round(255 - (255 - value) * tint)) as [
+    number,
+    number,
+    number,
+  ];
+}
+
+function swatchOf(color: Color, spaces: ReadonlyMap<number, FakeNamedSpace>): Swatch {
+  const space = color.space === 'named' ? spaces.get(color.id ?? -1) : undefined;
+  return {
+    color: { ...color, components: [...color.components] },
+    rgb: seenRgb(color, spaces),
+    ...(space ? { named: { kind: space.kind, colorants: [...space.colorants] } } : {}),
   };
 }
 

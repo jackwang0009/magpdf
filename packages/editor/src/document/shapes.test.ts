@@ -9,6 +9,8 @@ import {
   dragGeometry,
   mergeShapeSettings,
   nextShape,
+  shapeColor,
+  shapeColorPatch,
   shapePaint,
   shapeRequest,
   tooSmallShape,
@@ -194,5 +196,70 @@ describe('形状的样子', () => {
     expect(nextShape('roundRect')).toBe('ellipse');
     expect(nextShape('ellipse')).toBe('line');
     expect(nextShape('line')).toBe('rect');
+  });
+
+  const cyan = { color: { space: 'cmyk' as const, components: [1, 0, 0, 0] } };
+  const spot = {
+    color: { space: 'named' as const, components: [1], id: 2 },
+    named: { kind: 'separation' as const, colorants: ['Orange'] },
+    documentId: 'doc',
+  };
+
+  it('原色跟着颜色走：只给了 #rrggbb 的清掉，给了原色的记下，写错的原色不收', () => {
+    const cmyk = mergeShapeSettings(DEFAULT_SHAPE_SETTINGS, {
+      fillColor: '#00ffff',
+      fillNone: false,
+      fillOriginal: cyan,
+    });
+    expect(cmyk.fillOriginal).toEqual(cyan);
+    // 和原来一样时还是原来的那一份
+    expect(mergeShapeSettings(cmyk, { fillColor: '#00ffff', fillOriginal: cyan })).toBe(cmyk);
+    // 选项栏里只给 #rrggbb：原色清掉
+    const rgb = mergeShapeSettings(cmyk, { fillColor: '#00ffff' });
+    expect(rgb).not.toBe(cmyk);
+    expect('fillOriginal' in rgb).toBe(false);
+    // 去掉填充不动原色，取消“无”时换回来的还是原来的颜色
+    expect(mergeShapeSettings(cmyk, { fillNone: true }).fillOriginal).toEqual(cyan);
+    // 描边的互不相干
+    expect(mergeShapeSettings(cmyk, { strokeColor: '#ff0000' }).fillOriginal).toEqual(cyan);
+    expect(
+      'fillOriginal' in
+        mergeShapeSettings(cmyk, {
+          fillColor: '#00ffff',
+          fillOriginal: { color: { space: 'cmyk', components: [1, 0] } },
+        }),
+    ).toBe(false);
+  });
+
+  it('发给修改入口的内容带上原色；不画的那一样不带', () => {
+    const settings = mergeShapeSettings(DEFAULT_SHAPE_SETTINGS, {
+      fillColor: '#00ffff',
+      fillNone: false,
+      fillOriginal: cyan,
+      strokeColor: '#ff6600',
+      strokeOriginal: spot,
+    });
+    const from = { x: 0, y: 0 };
+    const to = { x: 10, y: 10 };
+    expect(shapeRequest(settings, from, to)).toMatchObject({
+      fill: '#00ffff',
+      fillOriginal: cyan,
+      stroke: '#ff6600',
+      strokeOriginal: spot,
+    });
+    const line = shapeRequest({ ...settings, shape: 'line' }, from, to);
+    expect(line.fill).toBeNull();
+    expect('fillOriginal' in line).toBe(false);
+    expect(line.strokeOriginal).toEqual(spot);
+  });
+
+  it('形状工具的颜色：读出来、换掉；换颜色时“无”取消', () => {
+    const color = { hex: '#ff6600', original: spot };
+    const next = mergeShapeSettings(DEFAULT_SHAPE_SETTINGS, shapeColorPatch('fill', color));
+    expect(next.fillNone).toBe(false);
+    expect(shapeColor(next, 'fill')).toEqual(color);
+    expect(shapeColor(next, 'stroke')).toEqual({ hex: '#000000' });
+    const back = mergeShapeSettings(next, shapeColorPatch('fill', { hex: '#123456' }));
+    expect(shapeColor(back, 'fill')).toEqual({ hex: '#123456' });
   });
 });

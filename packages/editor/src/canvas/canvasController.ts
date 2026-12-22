@@ -1,6 +1,8 @@
 import { TAB_ORDER_MAX } from '@magpdf/protocol';
 import type { ShapeKind } from '@magpdf/protocol';
 import { metrics, palette } from '@magpdf/ui';
+import { otherRole } from '../document/colors';
+import type { AppColor, PaintRole } from '../document/colors';
 import {
   COMPONENT_DRAG_TYPE,
   checkComponent,
@@ -16,6 +18,7 @@ import type {
 } from '../document/documentEditor';
 import { fieldsInOrder, hasBackdrop, isField, renumbered } from '../document/fieldOrder';
 import { linearHitTester } from '../document/hitTest';
+import { mockStyle } from '../document/mockStyle';
 import { findOcrMatches, sameLineRef } from '../document/ocr';
 import type { OcrLineRef } from '../document/ocr';
 import { PageLayout } from '../document/pageLayout';
@@ -54,6 +57,7 @@ import { requestDelete } from '../store/deleteRequest';
 import { findObject, newTextStyle } from '../store/editorStore';
 import type { DocumentState, EditorState, EditorStore, Placement } from '../store/editorStore';
 import { explodableSelection, explodeForm } from '../store/formExplode';
+import { applyColor, pickedMessage, pickRefusedMessage } from '../store/paint';
 import type {
   InteractionOverlay,
   ObjectRef,
@@ -269,6 +273,8 @@ export class CanvasController {
     readonly matches: readonly OcrLineRef[];
   } | null = null;
   private disposed = false;
+  /** 吸管点到第几下：引擎回来得晚的让后点的盖过 */
+  private pickSequence = 0;
 
   constructor(options: CanvasControllerOptions) {
     this.store = options.store;
@@ -575,6 +581,8 @@ export class CanvasController {
    * 去开菜单）。
    */
   handleModifiers(event: KeyboardEvent): boolean {
+    // 吸管按住 Alt 点是用到另一样
+    if (this.tools.effective === 'eyedropper') return true;
     if (this.tools.effective !== 'shape') return false;
     this.applyEffects(
       this.tools.modifiers({ shift: event.shiftKey, alt: event.altKey }, this.toolContext()),
@@ -2500,6 +2508,9 @@ export class CanvasController {
         case 'insertShape':
           this.insertShape(effect.page, effect.shape, effect.from, effect.to);
           break;
+        case 'pickColor':
+          if (!this.commitOnly) this.pickColor(effect.page, effect.at, effect.alt);
+          break;
         case 'editText': {
           if (this.commitOnly) break;
           const target = this.objectById(effect.id);
@@ -2536,6 +2547,59 @@ export class CanvasController {
       return;
     }
     this.editor.insertShape(page, shapeRequest({ ...state.shapeSettings, shape }, from, to));
+  }
+
+  /**
+   * 吸管：吸这一页上这个点（页面坐标）的颜色，用到按下时的选区上（没有选区时用到形状工具上），`alt` 时用到另一样。
+   * 引擎问回来之前又点了的话，只用后点的那一次。
+   */
+  private pickColor(page: number, at: Point, alt: boolean): void {
+    const state = this.store.getState();
+    const role = alt ? otherRole(state.paintRole) : state.paintRole;
+    const selection = state.documents[this.documentId]?.selection ?? [];
+    const sequence = ++this.pickSequence;
+    const current = () => sequence === this.pickSequence && !this.disposed;
+    if (!this.editor?.pickColor) {
+      // 模拟文档：取点上那个对象的填充色；点上没有对象什么也不做
+      const color = this.mockColorAt(page, at);
+      if (color) this.usePicked(color, role, selection);
+      return;
+    }
+    const scale = cssPxPerPt(this.view.zoom) * this.dpr;
+    this.editor.pickColor(page, at, scale).then(
+      (picked) => {
+        if (current()) this.usePicked(picked.color, role, selection);
+      },
+      (error: unknown) => {
+        if (!current()) return;
+        const message = format(t.colors.pickFailed, { reason: reasonOf(error) });
+        this.store.getState().setStatusMessage(message, 'warning');
+      },
+    );
+  }
+
+  /** 吸到了：记下来（选项栏里显示），用到选区或形状工具上，状态栏说一声。 */
+  private usePicked(color: AppColor, role: PaintRole, selection: readonly string[]): void {
+    this.store.getState().setLastPicked(color);
+    applyColor({
+      store: this.store,
+      documentId: this.documentId,
+      editor: this.editor ?? undefined,
+      selection,
+      role,
+      color,
+      done: (result) => this.store.getState().setStatusMessage(pickedMessage(color, result)),
+      failed: (reason) =>
+        this.store.getState().setStatusMessage(pickRefusedMessage(color, reason), 'warning'),
+    });
+  }
+
+  private mockColorAt(page: number, at: Point): AppColor | null {
+    const shown = this.toolPages()[page];
+    if (!shown) return null;
+    const object = linearHitTester.hitPoint(shown, at, 3 / cssPxPerPt(this.view.zoom));
+    const fill = object ? mockStyle(object).fill : null;
+    return fill ? { hex: fill } : null;
   }
 
   private updateCursor(): void {
@@ -2579,6 +2643,13 @@ export class CanvasController {
     this.cursor = cursor;
     this.overlayCanvas.style.cursor = cursor;
   }
+}
+
+/** 引擎拒绝的原因（可以直接显示）。 */
+function reasonOf(error: unknown): string {
+  return typeof error === 'object' && error !== null && 'message' in error
+    ? String(error.message)
+    : String(error);
 }
 
 function buildLayout(snapshot: DocumentSnapshot | undefined): PageLayout {

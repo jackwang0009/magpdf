@@ -23,11 +23,11 @@ use std::collections::HashMap;
 
 use magpdf_content::PdfDocument;
 use magpdf_content::map::{ObjKind, map_page};
-use magpdf_content::pdf::object::PdfObject;
-use magpdf_content::pdf::pages::{PageInfo, walk_pages};
+use magpdf_content::pdf::pages::walk_pages;
 use magpdf_ipc::messages::IMAGE_CROP_MIN_MM;
 use pdfium_sys::{Bitmap, ClipPoint, DetachedObject, Matrix, ObjectKind, PageObject, Rect, Rgba};
 
+use super::repaint::direct_gstates;
 use super::{
     Atom, Change, ChangeLog, EditError, KEPT_PAGES, ObjectId, PageView, Result, Session,
     page_shape, same_shapes,
@@ -569,18 +569,6 @@ struct Written {
     /// 页面资源的 `/ExtGState` 里有直接写在里面的字典。带着它的对象放到别的页上生成内容，PDFium 会给它另分
     /// 对象号，原页面以后从资源里摘掉又放回它时会崩（`CPDF_Dictionary::SetFor` 的 CHECK）。
     direct_gstates: bool,
-}
-
-fn direct_gstates(pdf: &PdfDocument, page: &PageInfo) -> bool {
-    page.resources
-        .as_ref()
-        .and_then(|resources| pdf.resolve(resources.get(b"ExtGState")))
-        .and_then(|states| states.as_dict().cloned())
-        .is_some_and(|states| {
-            states
-                .iter()
-                .any(|(_, value)| matches!(value, PdfObject::Dict(_)))
-        })
 }
 
 /// 要动的那张图（主解析里读出来的）。

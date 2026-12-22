@@ -6,12 +6,18 @@
 //! - [`save_incremental`]：把新字节写进文件。内容流被多页共用时另建一条流并重写页字典；
 //!   重写不了的页原样留着并报告出来。
 //! - [`optimize`]：无损优化一份完整重写出来的文件（合并相同的流、重新压缩、装进对象流）。
+//! - [`merge_color_spaces`]：存盘时把改颜色时复制出来的、内容相同的颜色空间定义并成一个。
+//! - [`write_inks`]：给单页文件里的对象写上 CMYK、专色这些颜色，让 PDFium 重新解析。
 
+mod merge;
 mod optimize;
+mod paint;
 mod plan;
 mod save;
 
+pub use merge::merge_color_spaces;
 pub use optimize::{OptimizeError, OptimizeStats, OptimizedDocument, optimize};
+pub use paint::{Ink, InkColor, ObjectInks, PaintError, probe_page, write_inks};
 pub use plan::{EditSet, EditTarget, PageRewrite, RewriteError, plan_page};
 pub use save::{
     CompactedDocument, PageUpdate, SavedDocument, reachable_objects, save_full_rewrite,

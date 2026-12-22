@@ -125,6 +125,13 @@ export type ToolEffect =
   /** 文字工具：就地修改这段已有的文字（文字对象，或“文本”组件） */
   | { readonly type: 'editText'; readonly id: string }
   | {
+      /** 吸管：吸这一页上这个点（页面坐标）的颜色；`alt` 是用到另一样（填充 ↔ 描边） */
+      readonly type: 'pickColor';
+      readonly page: number;
+      readonly at: Point;
+      readonly alt: boolean;
+    }
+  | {
       /** 文字工具：在这一页上这个点新建文字，点就是第一行的竖直中线和左边缘所在的位置 */
       readonly type: 'newText';
       readonly page: number;

@@ -10612,3 +10612,184 @@ async fn an_image_is_cropped_and_replaced_over_the_pipe() {
     assert_eq!(back["image"]["name"], "原图.png", "{back}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `color.document` 第一页里第一个 `space` 色彩空间的色板。
+fn swatch_of(pages: &Value, space: &str) -> Value {
+    pages[0]["colors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|used| &used["swatch"])
+        .find(|swatch| swatch["color"]["space"] == space)
+        .unwrap_or_else(|| panic!("没有 {space} 色：{pages}"))
+        .clone()
+}
+
+/// 颜色（《接口协议》`color.*`、`edit.setStyle`、`edit.insertShape`）：文档里的专色认得出名字，画形状、改描边、
+/// 改文字颜色，吸管吸回原色；存盘重开还是专色；撤销。
+#[tokio::test]
+async fn spot_and_cmyk_colours_travel_over_the_pipe_and_survive_saving() {
+    let dir = std::env::temp_dir().join(format!("magpdf-colour-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("提单.pdf");
+    std::fs::copy(sample("freight-bl-composite.pdf"), &file).unwrap();
+    let path = file.to_string_lossy().into_owned();
+
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let doc = engine.call(method::DOC_OPEN, json!({ "path": path })).await;
+    let doc_id = doc["docId"].as_u64().unwrap();
+
+    let query = json!({ "docId": doc_id, "pageIds": [0] });
+    let pages = engine.call(method::COLOR_DOCUMENT, query.clone()).await;
+    assert_eq!(pages[0]["pageId"], 0);
+    let spot = swatch_of(&pages, "named");
+    assert_eq!(
+        spot["named"],
+        json!({ "kind": "separation", "colorants": ["SampleStampRed"] })
+    );
+    let cmyk = swatch_of(&pages, "cmyk");
+    let shown = engine
+        .call(
+            method::COLOR_SHOW,
+            json!({ "docId": doc_id, "color": spot["color"] }),
+        )
+        .await;
+    assert_eq!(shown["rgb"], spot["rgb"]);
+
+    // 右下角的空白处画一个专色填充、CMYK 描边的矩形（页面高 440 pt，显示坐标 y 向下）
+    let placed = engine
+        .call(
+            method::EDIT_INSERT_SHAPE,
+            json!({
+                "docId": doc_id, "baseVersion": 0, "pageId": 0, "shape": "rect",
+                "from": [250, 385], "to": [290, 410],
+                "style": {
+                    "fill": spot["color"], "stroke": cmyk["color"],
+                    "lineWidth": 2, "dash": "solid", "opacity": 1,
+                },
+            }),
+        )
+        .await;
+    let shape = placed["compId"].as_u64().unwrap();
+    engine.event(event::DOC_CHANGED).await;
+    let colors = engine
+        .call(
+            method::COLOR_OBJECTS,
+            json!({ "docId": doc_id, "ids": [shape] }),
+        )
+        .await;
+    assert_eq!(colors[0]["id"], shape);
+    assert_eq!(colors[0]["fill"]["color"], spot["color"]);
+    assert_eq!(colors[0]["stroke"]["color"]["space"], "cmyk");
+
+    // 吸管点在矩形中间（PDF 用户空间），得到原来的专色
+    let picked = engine
+        .call(
+            method::COLOR_PICK,
+            json!({ "docId": doc_id, "pageId": 0, "point": [270, 42.5], "scale": 2 }),
+        )
+        .await;
+    assert_eq!(
+        (&picked["source"], &picked["object"]),
+        (&json!("fill"), &json!(shape)),
+        "{picked}"
+    );
+    assert_eq!(picked["swatch"]["color"], spot["color"]);
+
+    // 描边换成另一个浓度的专色；文字改成 CMYK，记成看到的 RGB
+    let mut tint = spot["color"].clone();
+    tint["components"] = json!([0.5]);
+    engine
+        .edit(
+            method::EDIT_SET_STYLE,
+            json!({ "docId": doc_id, "baseVersion": 1, "ids": [shape], "stroke": tint }),
+        )
+        .await;
+    let text = engine
+        .objects(doc_id)
+        .await
+        .iter()
+        .find(|o| o["kind"] == "text")
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    engine
+        .edit(
+            method::EDIT_SET_STYLE,
+            json!({ "docId": doc_id, "baseVersion": 2, "ids": [text], "fill": cmyk["color"] }),
+        )
+        .await;
+    let colors = engine
+        .call(
+            method::COLOR_OBJECTS,
+            json!({ "docId": doc_id, "ids": [shape, text] }),
+        )
+        .await;
+    assert_eq!(colors[0]["fill"]["color"], spot["color"]);
+    assert_eq!(colors[0]["stroke"]["color"]["components"], json!([0.5]));
+    assert_eq!(colors[1]["fill"]["color"]["space"], "rgb");
+    assert_eq!(colors[1]["fill"]["rgb"], cmyk["rgb"]);
+
+    // 不认识的编号、页面外的点、没有的页都按参数不合法拒绝
+    let unknown = json!({ "space": "named", "components": [1.0], "id": 999 });
+    for (method, params) in [
+        (
+            method::COLOR_SHOW,
+            json!({ "docId": doc_id, "color": unknown }),
+        ),
+        (
+            method::EDIT_SET_STYLE,
+            json!({ "docId": doc_id, "baseVersion": 3, "ids": [shape], "fill": unknown }),
+        ),
+        (
+            method::COLOR_PICK,
+            json!({ "docId": doc_id, "pageId": 0, "point": [1000, 0], "scale": 1 }),
+        ),
+        (
+            method::COLOR_DOCUMENT,
+            json!({ "docId": doc_id, "pageIds": [0, 5] }),
+        ),
+    ] {
+        let refused = engine.call_err(method, params).await;
+        assert_eq!(
+            refused["code"],
+            ErrorCode::InvalidArgument.code(),
+            "{method}: {refused}"
+        );
+    }
+
+    // 存盘重开：专色还是专色，名字没变
+    engine
+        .call(method::DOC_SAVE, json!({ "docId": doc_id }))
+        .await;
+    engine.event(event::DOC_SAVED).await;
+    let again = engine.call(method::DOC_OPEN, json!({ "path": path })).await;
+    let again_id = again["docId"].as_u64().unwrap();
+    let last = engine.objects(again_id).await.last().unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let colors = engine
+        .call(
+            method::COLOR_OBJECTS,
+            json!({ "docId": again_id, "ids": [last] }),
+        )
+        .await;
+    for side in ["fill", "stroke"] {
+        assert_eq!(
+            colors[0][side]["named"]["colorants"],
+            json!(["SampleStampRed"]),
+            "{colors}"
+        );
+    }
+    assert_eq!(colors[0]["stroke"]["color"]["components"], json!([0.5]));
+
+    // 撤销三步，页面上的颜色和原来一样
+    for _ in 0..3 {
+        engine
+            .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+            .await;
+    }
+    assert_eq!(engine.call(method::COLOR_DOCUMENT, query).await, pages);
+    let _ = std::fs::remove_dir_all(&dir);
+}

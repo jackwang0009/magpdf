@@ -331,11 +331,15 @@ function collectLeafIds(root: WorkspaceGridNode, into: Set<string>): void {
  * 视图过滤到面板表里还存在的（面板表里没有的视图在 fromJSON 时同样会被
  * 跳过）；最后删掉视图已空的非结构叶节点（变空的分支一并删掉，根分支除外）。
  * 结构组即使视图为空也保留。activeGroup 指向被删的组时改指文档组，文档
- * 组也不存在时删掉。输入不改动，返回新对象。
+ * 组也不存在时删掉。面板的标签名换成现在的叫法（存下来的可能是旧的，比如
+ * “色板”改叫“颜色”了）。输入不改动，返回新对象。
  */
 export function cleanDockviewLayout(layout: SerializedDockview): SerializedDockview {
   const stripped = stripDocumentPanels(layout);
-  const panels = stripped.panels;
+  const panels: SerializedDockview['panels'] = {};
+  for (const [id, state] of Object.entries(stripped.panels)) {
+    panels[id] = isPanelId(id) ? { ...state, title: panelTitle(id) } : state;
+  }
   const cleanLeaf = (data: WorkspaceGroupState): WorkspaceGroupState => {
     const views = data.views.filter((v) => panels[v]);
     const next: WorkspaceGroupState = { ...data, views };
@@ -362,6 +366,7 @@ export function cleanDockviewLayout(layout: SerializedDockview): SerializedDockv
   const nextRoot = pruned ?? root;
   const result: SerializedDockview = {
     ...stripped,
+    panels,
     grid: { ...stripped.grid, root: nextRoot as unknown as SerializedDockview['grid']['root'] },
   };
   if (stripped.floatingGroups) {

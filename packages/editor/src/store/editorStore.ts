@@ -10,6 +10,7 @@ import {
   mockComponentObject,
   resolveCheckbox,
 } from '../document/components';
+import type { AppColor, PaintRole } from '../document/colors';
 import type { ComponentValues, PlaceableComponent } from '../document/components';
 import { normalizeHex } from '../document/componentParams';
 import type { TextFontChange } from '../document/documentEditor';
@@ -91,6 +92,11 @@ export interface DocumentState {
   readonly ocrAuto?: OcrAutoState;
   /** 页面面板里选中的页（页序号，从小到大）。没有选过时没有这一项，当作只选了当前页 */
   readonly pageSelection?: readonly number[];
+  /**
+   * 专色这些的颜色编号作废过几次（引擎重启以后是新编的）。颜色面板收集到的颜色跟着这个数清掉重新问；没有过就
+   * 没有这一项。
+   */
+  readonly colorEpoch?: number;
 }
 
 /** 这份文档为什么做不了优化保存（已签名、加了密），可以直接显示；做得了是 undefined。 */
@@ -178,6 +184,10 @@ export interface EditorState {
   readonly toolOptions: ToolOptions;
   /** 形状工具下一次画出来的样子，在选项栏里改；记住上次用的（外壳存进本地存储） */
   readonly shapeSettings: ShapeSettings;
+  /** 现在改的是填充还是描边：颜色面板、吸管、选项栏共用，不存盘 */
+  readonly paintRole: PaintRole;
+  /** 吸管上次吸到的颜色（选项栏里显示）；还没吸过是 null */
+  readonly lastPicked: AppColor | null;
   /** 文字工具新建文字用的字号（pt），在选项栏里改；这次运行期间记着，不存盘 */
   readonly textSize: number;
   /**
@@ -346,6 +356,13 @@ export interface EditorState {
   setToolOptions(options: Partial<ToolOptions>): void;
   /** 改形状工具的样子，给了哪项改哪项；写得不对的项不收。 */
   setShapeSettings(patch: Partial<ShapeSettings>): void;
+  setPaintRole(role: PaintRole): void;
+  setLastPicked(color: AppColor): void;
+  /**
+   * 引擎重启以后这份文档的专色这些颜色编号作废：记着的原色丢掉（只留看到的颜色），`colorEpoch` 加一让颜色面板
+   * 重新收集。
+   */
+  dropNamedColors(id: string): void;
   /** 改文字工具新建文字的字号；不是数、不在 4–200 pt 里的不收（选项栏不让输进来，这里再挡一道）。 */
   setTextSize(size: number): void;
   /**
@@ -433,6 +450,8 @@ export function createEditorStore(): EditorStore {
       activeTool: 'select',
       toolOptions: DEFAULT_TOOL_OPTIONS,
       shapeSettings: DEFAULT_SHAPE_SETTINGS,
+      paintRole: 'fill',
+      lastPicked: null,
       textSize: TEXT_SIZE_DEFAULT,
       textFont: TEXT_STYLE_DEFAULT.font,
       textBold: TEXT_STYLE_DEFAULT.bold,
@@ -968,6 +987,30 @@ export function createEditorStore(): EditorStore {
       setShapeSettings(patch) {
         const next = mergeShapeSettings(get().shapeSettings, patch);
         if (next !== get().shapeSettings) set({ shapeSettings: next });
+      },
+
+      setPaintRole(role) {
+        if (get().paintRole !== role) set({ paintRole: role });
+      },
+
+      setLastPicked(color) {
+        set({ lastPicked: color });
+      },
+
+      dropNamedColors(id) {
+        const stale = (original: AppColor['original']) =>
+          original?.color.space === 'named' && original.documentId === id;
+        const { shapeSettings, lastPicked } = get();
+        // 只给 `#rrggbb` 原色就清掉
+        const settings = mergeShapeSettings(shapeSettings, {
+          ...(stale(shapeSettings.fillOriginal) ? { fillColor: shapeSettings.fillColor } : {}),
+          ...(stale(shapeSettings.strokeOriginal)
+            ? { strokeColor: shapeSettings.strokeColor }
+            : {}),
+        });
+        if (settings !== shapeSettings) set({ shapeSettings: settings });
+        if (lastPicked && stale(lastPicked.original)) set({ lastPicked: { hex: lastPicked.hex } });
+        updateDocument(id, (doc) => ({ ...doc, colorEpoch: (doc.colorEpoch ?? 0) + 1 }));
       },
 
       setTextSize(size) {

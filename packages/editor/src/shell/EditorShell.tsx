@@ -902,7 +902,8 @@ export function EditorShell({
       });
     };
 
-    const showInRightDock = (id: 'recognition' | 'fonts') => {
+    /** 识别、字体、颜色面板做成右侧停靠区里的标签页。颜色面板要高一些，放进上面那一组（和属性面板一起）。 */
+    const showInRightDock = (id: 'recognition' | 'fonts' | 'swatches') => {
       const api = apiRef.current;
       if (!api) return;
       const existing = api.getPanel(id);
@@ -912,7 +913,7 @@ export function EditorShell({
         return;
       }
       const group =
-        api.getGroup(RIGHT_BOTTOM_GROUP_ID) ??
+        api.getGroup(id === 'swatches' ? RIGHT_TOP_GROUP_ID : RIGHT_BOTTOM_GROUP_ID) ??
         api.getGroup(RIGHT_GROUP) ??
         api.groups.find((g) => g.id.startsWith('right'));
       if (!group) {
@@ -993,11 +994,11 @@ export function EditorShell({
     };
 
     /**
-     * 图标条里点了一个面板、或者菜单里要打开它。字体面板和菜单一样做成右侧停靠区里的标签，
+     * 图标条里点了一个面板、点了工具栏的色块，或者菜单里要打开它。字体面板、颜色面板做成右侧停靠区里的标签，
      * 别的面板在右边另开一列。
      */
     const openPanel = (id: PanelId) => {
-      if (id === 'fonts') showInRightDock(id);
+      if (id === 'fonts' || id === 'swatches') showInRightDock(id);
       else addPanelAtRight(id);
     };
 

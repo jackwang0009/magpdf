@@ -8,6 +8,7 @@ import { normalizeHex } from '../../document/componentParams';
 import type { ComponentValues } from '../../document/components';
 import type { StyleInfo, TextInfo } from '../../document/documentEditor';
 import { fieldsInOrder, hasBackdrop, isField } from '../../document/fieldOrder';
+import { mockStyle } from '../../document/mockStyle';
 import { objectLabel } from '../../document/objectLabel';
 import { rectToRectMatrix, rotationMatrix } from '../../document/pageSpace';
 import { overflowText } from '../../document/textBox';
@@ -617,22 +618,6 @@ function RotateField({
       <span className="mg-field-unit">°</span>
     </span>
   );
-}
-
-/** 模拟文档的颜色：方块的填充和描边，文字、文字条的颜色。字符面板读原有文字的颜色也用它。 */
-export function mockStyle(object: PageObject): StyleInfo {
-  const look = object.appearance;
-  if (look?.kind === 'rect') {
-    const stroke = look.stroke ?? null;
-    return {
-      fill: look.fill ?? null,
-      stroke,
-      ...(stroke ? { lineWidth: look.strokeWidth ?? 1, dash: 'solid' as const } : {}),
-      opacity: 1,
-    };
-  }
-  if (look?.kind === 'text' || look?.kind === 'textBars') return { fill: look.color, stroke: null };
-  return { fill: null, stroke: null };
 }
 
 /**

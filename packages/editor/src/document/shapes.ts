@@ -2,6 +2,8 @@ import { LINE_WIDTH_MAX_PT, LINE_WIDTH_MIN_PT } from '@magpdf/protocol';
 import type { LineDash, ShapeKind } from '@magpdf/protocol';
 import { clamp, distance, mmToPt } from '../geometry';
 import type { Point, Rect, Size } from '../geometry';
+import { parseOriginal, sameColor } from './colors';
+import type { AppColor, OriginalColor, PaintRole } from './colors';
 import { normalizeHex } from './componentParams';
 import type { ShapeRequest } from './documentEditor';
 
@@ -26,6 +28,9 @@ export interface ShapeSettings {
   readonly dash: PlainDash;
   /** 圆角半径（pt），只有圆角矩形用 */
   readonly radius: number;
+  /** 填充色的原色（颜色面板、吸管给的 CMYK、灰度、专色）；只改 `#rrggbb` 时清掉 */
+  readonly fillOriginal?: OriginalColor;
+  readonly strokeOriginal?: OriginalColor;
 }
 
 export const DEFAULT_SHAPE_SETTINGS: ShapeSettings = {
@@ -43,29 +48,72 @@ export const DEFAULT_SHAPE_SETTINGS: ShapeSettings = {
 export const SHAPE_RADIUS_MAX_MM = 1000;
 
 /**
- * 把 `patch` 里写得对的项换进 `base`：不认识的形状、线型，写错的颜色，超出范围的线宽、半径不收。什么也没变时
- * 返回 `base` 本身。`patch` 里的值来路不明（本地存储里读出来的）也行。
+ * 把 `patch` 里写得对的项换进 `base`：不认识的形状、线型，写错的颜色、原色，超出范围的线宽、半径不收。什么也没
+ * 变时返回 `base` 本身。`patch` 里的值来路不明（本地存储里读出来的）也行。给了颜色的那一样，原色照这次给的算：
+ * 只给了 `#rrggbb` 的话原色清掉。
  */
 export function mergeShapeSettings(
   base: ShapeSettings,
   patch: { readonly [K in keyof ShapeSettings]?: unknown },
 ): ShapeSettings {
-  const next = { ...base };
+  const next: { -readonly [K in keyof ShapeSettings]: ShapeSettings[K] } = { ...base };
   const { shape, fillColor, fillNone, strokeColor, strokeNone, lineWidth, dash, radius } = patch;
   const kind = SHAPE_KINDS.find((k) => k === shape);
   if (kind) next.shape = kind;
   const fill = typeof fillColor === 'string' ? normalizeHex(fillColor) : null;
-  if (fill) next.fillColor = fill;
+  if (fill) {
+    next.fillColor = fill;
+    delete next.fillOriginal;
+    const original = parseOriginal(patch.fillOriginal);
+    if (original) next.fillOriginal = original;
+  }
   if (typeof fillNone === 'boolean') next.fillNone = fillNone;
   const stroke = typeof strokeColor === 'string' ? normalizeHex(strokeColor) : null;
-  if (stroke) next.strokeColor = stroke;
+  if (stroke) {
+    next.strokeColor = stroke;
+    delete next.strokeOriginal;
+    const original = parseOriginal(patch.strokeOriginal);
+    if (original) next.strokeOriginal = original;
+  }
   if (typeof strokeNone === 'boolean') next.strokeNone = strokeNone;
   if (within(lineWidth, LINE_WIDTH_MIN_PT, LINE_WIDTH_MAX_PT)) next.lineWidth = lineWidth;
   const plain = PLAIN_DASHES.find((d) => d === dash);
   if (plain) next.dash = plain;
   if (within(radius, 0, mmToPt(SHAPE_RADIUS_MAX_MM))) next.radius = radius;
-  const keys = Object.keys(next) as (keyof ShapeSettings)[];
-  return keys.every((key) => next[key] === base[key]) ? base : next;
+  return sameSettings(base, next) ? base : next;
+}
+
+function sameSettings(a: ShapeSettings, b: ShapeSettings): boolean {
+  const keys = Object.keys({ ...a, ...b }) as (keyof ShapeSettings)[];
+  return keys.every((key) =>
+    key === 'fillOriginal' || key === 'strokeOriginal'
+      ? sameOriginal(a[key], b[key])
+      : a[key] === b[key],
+  );
+}
+
+function sameOriginal(a: OriginalColor | undefined, b: OriginalColor | undefined): boolean {
+  if (a === undefined || b === undefined) return a === b;
+  return sameColor({ hex: '', original: a }, { hex: '', original: b });
+}
+
+/** 形状工具填充（描边）现在的颜色。 */
+export function shapeColor(settings: ShapeSettings, role: PaintRole): AppColor {
+  const hex = role === 'fill' ? settings.fillColor : settings.strokeColor;
+  const original = role === 'fill' ? settings.fillOriginal : settings.strokeOriginal;
+  return original ? { hex, original } : { hex };
+}
+
+/** 把形状工具的填充（描边）换成 `color` 要改的几项；原来是“无”的也换成有。 */
+export function shapeColorPatch(role: PaintRole, color: AppColor): Partial<ShapeSettings> {
+  const original = color.original;
+  return role === 'fill'
+    ? { fillColor: color.hex, fillNone: false, ...(original ? { fillOriginal: original } : {}) }
+    : {
+        strokeColor: color.hex,
+        strokeNone: false,
+        ...(original ? { strokeOriginal: original } : {}),
+      };
 }
 
 function within(value: unknown, min: number, max: number): value is number {
@@ -75,13 +123,11 @@ function within(value: unknown, min: number, max: number): value is number {
 
 /** 按形状设置画一个形状：发给修改入口的内容。`from`、`to` 是页面坐标。 */
 export function shapeRequest(settings: ShapeSettings, from: Point, to: Point): ShapeRequest {
-  const { fill, stroke } = shapePaint(settings);
   return {
     shape: settings.shape,
     from,
     to,
-    fill,
-    stroke,
+    ...shapePaint(settings),
     lineWidth: settings.lineWidth,
     dash: settings.dash,
     ...(settings.shape === 'roundRect' ? { radius: settings.radius } : {}),
@@ -98,15 +144,26 @@ export function nextShape(kind: ShapeKind): ShapeKind {
   return SHAPE_KINDS[(SHAPE_KINDS.indexOf(kind) + 1) % SHAPE_KINDS.length]!;
 }
 
-/** 按现在的设置画出来用什么颜色（null 是不画）。直线只有描边；别的填充、描边至少有一样。 */
-export function shapePaint(settings: ShapeSettings): {
+/** 画一个形状用的颜色：null 是不画；有原色的带上原色。 */
+export interface ShapePaint {
   readonly fill: string | null;
   readonly stroke: string | null;
-} {
-  if (settings.shape === 'line') return { fill: null, stroke: settings.strokeColor };
-  const fill = settings.fillNone ? null : settings.fillColor;
-  const stroke = settings.strokeNone && fill !== null ? null : settings.strokeColor;
-  return { fill, stroke };
+  readonly fillOriginal?: OriginalColor;
+  readonly strokeOriginal?: OriginalColor;
+}
+
+/** 按现在的设置画出来用什么颜色。直线只有描边；别的填充、描边至少有一样。 */
+export function shapePaint(settings: ShapeSettings): ShapePaint {
+  const line = settings.shape === 'line';
+  const fill = line || settings.fillNone ? null : settings.fillColor;
+  const stroke = !line && settings.strokeNone && fill !== null ? null : settings.strokeColor;
+  const { fillOriginal, strokeOriginal } = settings;
+  return {
+    fill,
+    stroke,
+    ...(fill !== null && fillOriginal ? { fillOriginal } : {}),
+    ...(stroke !== null && strokeOriginal ? { strokeOriginal } : {}),
+  };
 }
 
 /** 虚线的实、空长度（和线宽一个单位）：虚线是线宽的 4 倍实、2 倍空；点线是圆点（长 0 的线段加圆头），隔线宽的 2 倍一个。 */

@@ -12,6 +12,9 @@
 //! `cpdf_stitchfunc.cpp`、`cpdf_psfunc.cpp`、`cpdf_psengine.cpp`）是凭对源码的记忆写的，没有逐行
 //! 对照；写错的地方会在与 PDFium 核对对象个数时暴露（那一页归为“对不上”，交给回退）。
 
+use std::sync::Arc;
+
+use super::color::{PaintColor, PaintSpace};
 use crate::content::parser::{is_delimiter, is_line_ending, is_whitespace};
 use crate::pdf::object::{PdfDict, PdfObject};
 use crate::pdf::reader::PdfDocument;
@@ -82,6 +85,15 @@ pub trait Resources {
     /// DeviceN 带色名，Indexed 带底色空间。资源名不进标签，生成器改了资源名也比得上。
     /// 没有这个名字或加载不了时返回 `None`。
     fn colorspace_label(&self, _name: &[u8]) -> Option<String> {
+        None
+    }
+    /// `cs`/`CS` 用 `/ColorSpace` 资源里名为 `name` 的颜色空间时得到的颜色：颜色空间和它的初始分量（见
+    /// [`super::color`]）。没有这个名字或加载不了时返回 `None`。
+    fn paint_color(&self, _name: &[u8]) -> Option<PaintColor> {
+        None
+    }
+    /// `/Pattern` 资源里名为 `name` 的那一项本身（引用不解开）。
+    fn pattern_object(&self, _name: &[u8]) -> Option<PdfObject> {
         None
     }
     /// `Tf` 引用的字体写成 `子类型:BaseFont`，资源里没有或不是字典时是 `Missing`。
@@ -294,8 +306,13 @@ impl<'a> DocResources<'a> {
 
     /// `FindResourceObj`：某一类资源字典（字典，或者流的字典）里的一项，解一层引用。
     fn find(&self, kind: &[u8], name: &[u8]) -> Option<PdfObject> {
+        self.doc.deref(&self.entry(kind, name)?)
+    }
+
+    /// 某一类资源字典里的那一项本身，引用不解开。
+    fn entry(&self, kind: &[u8], name: &[u8]) -> Option<PdfObject> {
         let holder = self.doc.deref(self.resources.as_ref()?.get(kind)?)?;
-        self.doc.deref(holder.as_dict()?.get(name)?)
+        holder.as_dict()?.get(name).cloned()
     }
 
     fn direct(&self, dict: &PdfDict, key: &[u8]) -> Option<PdfObject> {
@@ -555,6 +572,179 @@ impl Resources for DocResources<'_> {
         colorspace_info(self.doc, &obj, 0)?;
         Some(describe_colorspace(self.doc, &obj, 0))
     }
+
+    fn paint_color(&self, name: &[u8]) -> Option<PaintColor> {
+        let entry = self.entry(b"ColorSpace", name)?;
+        let obj = self.doc.deref(&entry)?;
+        let (family, components) = colorspace_info(self.doc, &obj, 0)?;
+        Some(initial_color(self.doc, &obj, entry, family, components))
+    }
+
+    fn pattern_object(&self, name: &[u8]) -> Option<PdfObject> {
+        self.entry(b"Pattern", name)
+    }
+}
+
+/// 颜色空间刚设上时的颜色（`CPDF_Color::SetColorSpace`）。`obj` 是 `entry` 解引用之后的值。
+fn initial_color(
+    doc: &PdfDocument,
+    obj: &PdfObject,
+    entry: PdfObject,
+    family: Family,
+    components: u32,
+) -> PaintColor {
+    let count = components as usize;
+    let defined = |components: Vec<f32>| PaintColor {
+        space: PaintSpace::Defined(Arc::new(entry.clone())),
+        components,
+    };
+    match family {
+        Family::Device => match count {
+            1 => PaintColor::gray(0.0),
+            3 => PaintColor::rgb(0.0, 0.0, 0.0),
+            _ => PaintColor::cmyk(0.0, 0.0, 0.0, 0.0),
+        },
+        // `[/Pattern]`、`/Pattern` 是现成的图案空间；带底色的那种记下它本身
+        Family::Pattern => PaintColor {
+            space: PaintSpace::Pattern {
+                space: obj
+                    .as_array()
+                    .filter(|items| items.len() > 1)
+                    .map(|_| Arc::new(entry.clone())),
+                pattern: None,
+            },
+            components: Vec::new(),
+        },
+        Family::Cal => defined(cal_default(doc, obj, count)),
+        Family::Icc | Family::Indexed => defined(vec![0.0; count]),
+        Family::Separation | Family::DeviceN => defined(vec![1.0; count]),
+    }
+}
+
+/// 资源里定义的颜色空间的种类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpaceKind {
+    Separation,
+    DeviceN,
+    Icc,
+    Lab,
+    Calibrated,
+    Indexed,
+}
+
+/// 资源里定义的颜色空间是哪一种、有哪些色名、每个分量能取什么值。
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpaceInfo {
+    pub kind: SpaceKind,
+    /// 专色、多色的色名（名字解码之后的字节）；别的种类是空的。
+    pub colorants: Vec<Vec<u8>>,
+    /// 每个分量的取值范围，个数就是分量数。
+    pub ranges: Vec<(f32, f32)>,
+}
+
+/// `obj`（解引用之后的颜色空间）的种类、色名、分量范围。设备颜色空间、图案空间、加载不了的返回 `None`。
+pub fn space_info(doc: &PdfDocument, obj: &PdfObject) -> Option<SpaceInfo> {
+    let (family, components) = colorspace_info(doc, obj, 0)?;
+    let count = components as usize;
+    let items = obj.as_array()?;
+    let item = |index: usize| items.get(index).and_then(|v| doc.deref(v));
+    let name = |v: PdfObject| v.as_name().map(<[u8]>::to_vec).unwrap_or_default();
+    let mut colorants = Vec::new();
+    let mut ranges = vec![(0.0, 1.0); count];
+    let kind = match family {
+        Family::Device | Family::Pattern => return None,
+        Family::Cal => match lab_ranges(doc, obj) {
+            Some(lab) => {
+                ranges = lab.to_vec();
+                SpaceKind::Lab
+            }
+            None => SpaceKind::Calibrated,
+        },
+        Family::Icc => {
+            let range = item(1)
+                .and_then(|s| s.as_dict().and_then(|d| d.get(b"Range")).cloned())
+                .and_then(|v| doc.deref(&v))
+                .and_then(|v| v.as_array().map(<[PdfObject]>::to_vec));
+            if let Some(range) = range {
+                let number = |index: usize| {
+                    range
+                        .get(index)
+                        .and_then(|v| doc.deref(v))
+                        .map_or(0.0, |v| v.get_number())
+                };
+                for (index, pair) in ranges.iter_mut().enumerate() {
+                    let (low, high) = (number(index * 2), number(index * 2 + 1));
+                    // 上下限写反的当没写
+                    if low <= high {
+                        *pair = (low, high);
+                    }
+                }
+            }
+            SpaceKind::Icc
+        }
+        Family::Indexed => {
+            let last = item(2).map_or(0, |v| v.get_integer()).clamp(0, 255);
+            ranges = vec![(0.0, last as f32)];
+            SpaceKind::Indexed
+        }
+        Family::Separation => {
+            colorants.push(item(1).map(name).unwrap_or_default());
+            SpaceKind::Separation
+        }
+        Family::DeviceN => {
+            let names = item(1)?;
+            colorants = names
+                .as_array()?
+                .iter()
+                .map(|v| doc.deref(v).map(name).unwrap_or_default())
+                .collect();
+            SpaceKind::DeviceN
+        }
+    };
+    Some(SpaceInfo {
+        kind,
+        colorants,
+        ranges,
+    })
+}
+
+/// CalGray、CalRGB 的初始值全是 0；Lab 是 0 夹到各分量的范围里（`CPDF_LabCS::GetDefaultValue`）。
+fn cal_default(doc: &PdfDocument, obj: &PdfObject, count: usize) -> Vec<f32> {
+    let mut values = vec![0.0; count];
+    if let Some(ranges) = lab_ranges(doc, obj) {
+        for (value, (min, max)) in values.iter_mut().zip(ranges) {
+            *value = 0f32.clamp(min, max);
+        }
+    }
+    values
+}
+
+/// Lab 颜色空间三个分量的取值范围（`CPDF_LabCS::v_Load`、`GetMinMax`）：L 是 0 到 100，a、b 照 `/Range`
+/// （没写时 -100 到 100；写反了的按 0 到 100）。不是 Lab 时返回 `None`。
+pub fn lab_ranges(doc: &PdfDocument, obj: &PdfObject) -> Option<[(f32, f32); 3]> {
+    let items = obj.as_array()?;
+    if doc.deref(items.first()?)?.as_name()? != b"Lab" {
+        return None;
+    }
+    let dict = doc.deref(items.get(1)?)?;
+    let range = dict
+        .as_dict()?
+        .get(b"Range")
+        .and_then(|v| doc.deref(v))
+        .and_then(|v| v.as_array().map(<[PdfObject]>::to_vec));
+    let value = |index: usize, default: f32| match &range {
+        Some(range) => range
+            .get(index)
+            .and_then(|v| doc.deref(v))
+            .map_or(0.0, |v| v.get_number()),
+        None => default,
+    };
+    let pair = |min: f32, max: f32| if min <= max { (min, max) } else { (0.0, 100.0) };
+    Some([
+        (0.0, 100.0),
+        pair(value(0, -100.0), value(1, 100.0)),
+        pair(value(2, -100.0), value(3, 100.0)),
+    ])
 }
 
 /// [`Resources::colorspace_label`] 的写法。调用前已经用 [`colorspace_info`] 确认加载得了。

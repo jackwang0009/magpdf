@@ -1016,6 +1016,7 @@ impl Session<'_> {
         } else {
             self.implode_swap(form, children, held, log)?
         };
+        self.colors.touch(page);
         if let Err(error) = self
             .doc
             .keep_page(page)

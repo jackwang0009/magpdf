@@ -11,6 +11,7 @@ import { DocumentBanner } from './DocumentBanner';
 import { DocumentTab, DocumentsWatermark } from './DocumentTab';
 import { useEditorHost } from './editorHost';
 import { CharacterPanel } from './panels/CharacterPanel';
+import { ColorPanel } from './panels/ColorPanel';
 import { ComponentsPanel, ComponentStrip } from './panels/ComponentsPanel';
 import { FillPanel } from './panels/FillPanel';
 import { FontsPanel } from './panels/FontsPanel';
@@ -61,10 +62,6 @@ function CanvasPanel(props: IDockviewPanelProps<{ documentId: string }>) {
   );
 }
 
-const Placeholder = ({ name, phase }: { readonly name: string; readonly phase?: string }) => (
-  <PlaceholderPanel name={name} {...(phase ? { phase } : {})} />
-);
-
 const COMPONENTS: Record<string, React.FunctionComponent<IDockviewPanelProps>> = {
   canvas: CanvasPanel as React.FunctionComponent<IDockviewPanelProps>,
   components: ComponentsPanel,
@@ -75,10 +72,9 @@ const COMPONENTS: Record<string, React.FunctionComponent<IDockviewPanelProps>> =
   layers: LayersPanel,
   pages: PagesPanel,
   history: HistoryPanel,
-  navigator: () => <Placeholder name={t.panels.navigator} />,
-  // 方案 14.2：颜色 / 色板在 P3
-  swatches: () => <Placeholder name={t.panels.swatches} phase="P3" />,
-  info: () => <Placeholder name={t.panels.info} />,
+  navigator: () => <PlaceholderPanel name={t.panels.navigator} />,
+  swatches: ColorPanel,
+  info: () => <PlaceholderPanel name={t.panels.info} />,
   recognition: RecognitionPanel,
   fonts: FontsPanel,
   strip: ComponentStrip,

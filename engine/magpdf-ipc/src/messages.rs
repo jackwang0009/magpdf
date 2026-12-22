@@ -256,6 +256,15 @@ names! {
         EDIT_SET_STYLE = "edit.setStyle";
         FONT_SYSTEM = "font.system";
         FONT_DOCUMENT = "font.document";
+        /// 几页上画东西用到的颜色，连色彩空间（方案 8.5 颜色面板），参数见 [`ColorDocumentParams`]，返回
+        /// [`PageColors`] 的数组。只读。
+        COLOR_DOCUMENT = "color.document";
+        /// 几个对象的填充色、描边色，连色彩空间，参数见 [`ColorObjectsParams`]，返回 [`ObjectColors`] 的数组。只读。
+        COLOR_OBJECTS = "color.objects";
+        /// 吸管：页面上一个点的颜色（方案 8.4），参数见 [`ColorPickParams`]，返回 [`PickedColor`]。只读。
+        COLOR_PICK = "color.pick";
+        /// 一个颜色画出来看到的是什么，参数见 [`ColorShowParams`]，返回 [`ColorShown`]。只读。
+        COLOR_SHOW = "color.show";
         EDIT_Z_ORDER = "edit.zOrder";
         EDIT_DELETE = "edit.delete";
         /// 不在《接口协议》第 6 节里：原型用它代替 `edit.enterForm`。
@@ -1467,7 +1476,8 @@ pub enum ObjDetailKind {
     Style,
 }
 
-/// 对象画出来的样子（`obj.get` 的 `detail: "style"`）。颜色原型只给 RGB。线宽、线型、不透明度只有路径有。
+/// 对象画出来的样子（`obj.get` 的 `detail: "style"`）。颜色给的是看到的 RGB，原来的色彩空间另问 `color.objects`。
+/// 线宽、线型、不透明度只有路径有。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -1784,21 +1794,190 @@ pub struct EditTransformParams {
     pub clip_follows: bool,
 }
 
-/// 颜色所在的色彩空间。原型只支持 RGB。
+/// 颜色所在的色彩空间。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub enum ColorSpace {
+    /// DeviceRGB，三个分量
     Rgb,
+    /// DeviceCMYK，四个分量，1 是满墨
+    Cmyk,
+    /// DeviceGray，一个分量，1 是白
+    Gray,
+    /// 文件里定义的色彩空间：专色、ICC 之类。是哪一个看 [`Color::id`]
+    Named,
 }
 
-/// 带色彩空间的颜色。分量在 0–1 之间，RGB 是三个分量。
+/// 带色彩空间的颜色。`rgb`、`cmyk`、`gray` 的分量在 0–1 之间；`named` 的分量照文件里的写法（专色、ICC 是 0–1，
+/// Lab、索引色不是）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct Color {
     pub space: ColorSpace,
     pub components: Vec<f32>,
+    /// `named` 必须给，别的不能给：引擎给这份文档里的色彩空间编的号（[`Swatch`] 里带着）。只在这次打开期间、只在
+    /// 这份文档里有效
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub id: Option<u32>,
+}
+
+/// 文件里定义的色彩空间是哪一种。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum NamedSpaceKind {
+    /// 专色（Separation），一个分量，1 是满墨
+    Separation,
+    /// 几个墨一起（DeviceN、NChannel）
+    DeviceN,
+    /// 带 ICC 特性文件的灰度、RGB、CMYK，看分量个数
+    Icc,
+    Lab,
+    /// CalGray、CalRGB
+    Calibrated,
+    /// 索引色，分量是色表里的序号
+    Indexed,
+}
+
+/// `named` 的色彩空间是什么，给界面起名字、决定能不能改数值用。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct NamedSpace {
+    pub kind: NamedSpaceKind,
+    /// 专色、DeviceN 每个墨的名字，和分量一一对应；别的是空的
+    pub colorants: Vec<String>,
+}
+
+/// 色板上的一个颜色。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct Swatch {
+    /// 原来的颜色，可以原样交给 `edit.setStyle`、`edit.insertShape`
+    pub color: Color,
+    /// 看到的颜色（0–255），引擎渲染用的就是它
+    pub rgb: [u8; 3],
+    /// `named` 才有
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub named: Option<NamedSpace>,
+}
+
+/// `color.document` 的参数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ColorDocumentParams {
+    pub doc_id: u32,
+    pub page_ids: Vec<u32>,
+}
+
+/// 色板上的一个颜色，和这一页上有几处用它。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct UsedColor {
+    pub swatch: Swatch,
+    pub count: u32,
+}
+
+/// 一页最多给几个颜色，多的只留用得最多的。
+pub const PAGE_COLORS_MAX: u32 = 256;
+
+/// 一页上路径、文字用到的颜色（填充、描边都算，图像、渐变里的不算），用得多的在前，最多 [`PAGE_COLORS_MAX`] 个。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PageColors {
+    pub page_id: u32,
+    pub colors: Vec<UsedColor>,
+}
+
+/// `color.objects` 的参数。返回 [`ObjectColors`] 的数组，和 `ids` 一一对应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ColorObjectsParams {
+    pub doc_id: u32,
+    pub ids: Vec<u64>,
+}
+
+/// 一个对象的颜色，连色彩空间。只有路径、文字有；不填充（描边）的、图案颜色的省略。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ObjectColors {
+    pub id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub fill: Option<Swatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub stroke: Option<Swatch>,
+}
+
+/// `color.pick` 的参数。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ColorPickParams {
+    pub doc_id: u32,
+    pub page_id: u32,
+    /// `[x, y]`，PDF 用户空间，同 `obj.hitTest`
+    pub point: [f32; 2],
+    /// 现在 1 pt 显示成几个设备像素：取色按这个大小画，和用户看到的那个像素一致
+    pub scale: f32,
+    /// 界面上隐藏着的对象，当它们不在，见 [`PrintPreviewParams::hidden`]。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<u64>>", optional)]
+    pub hidden: Vec<u64>,
+}
+
+/// 吸到的颜色是哪里来的。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum PickSource {
+    /// 一个对象的填充色（文字的颜色也是它）
+    Fill,
+    /// 一个对象的描边色
+    Stroke,
+    /// 对不上哪个对象的颜色（图片、渐变、半透明叠出来的、空白处）：看到的颜色，RGB
+    Pixel,
+}
+
+/// 吸管吸到的颜色。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PickedColor {
+    pub swatch: Swatch,
+    pub source: PickSource,
+    /// 是哪个对象的；`pixel` 时省略
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub object: Option<u64>,
+}
+
+/// `color.show` 的参数。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ColorShowParams {
+    pub doc_id: u32,
+    pub color: Color,
+}
+
+/// 一个颜色画出来看到的样子（0–255）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ColorShown {
+    pub rgb: [u8; 3],
 }
 
 /// 线宽的范围（pt，页面上看到的粗细）。
@@ -1879,7 +2058,7 @@ pub struct EditSetStyleParams {
     pub doc_id: u32,
     pub base_version: u32,
     pub ids: Vec<u64>,
-    /// 填充色。只换颜色，对象的不透明度不动。
+    /// 填充色。只换颜色，对象的不透明度不动。路径照给的色彩空间写；文字、组件只能是 RGB，给的不是时换成看到的颜色。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill: Option<Color>,
     /// 不透明度。置入的图片印章和签名是 0.3–1；路径是 0–1，填充和描边一起设。

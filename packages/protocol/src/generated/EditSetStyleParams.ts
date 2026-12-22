@@ -8,7 +8,7 @@ import type { LineDash } from "./LineDash";
  */
 export type EditSetStyleParams = { docId: number, baseVersion: number, ids: Array<number>, 
 /**
- * 填充色。只换颜色，对象的不透明度不动。
+ * 填充色。只换颜色，对象的不透明度不动。路径照给的色彩空间写；文字、组件只能是 RGB，给的不是时换成看到的颜色。
  */
 fill?: Color | null, 
 /**

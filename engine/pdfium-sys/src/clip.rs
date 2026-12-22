@@ -115,8 +115,29 @@ impl Document<'_> {
         Ok(copy)
     }
 
+    /// 把 `source` 第 `index` 页导进来，上面的对象按层级从下到上全摘出来，再删掉导进来的那一页。对象
+    /// 用到的资源（字体、颜色空间……）留在本文档里。
+    pub fn take_objects(&self, source: &Document<'_>, index: usize) -> Result<Vec<DetachedObject>> {
+        let at = self.page_count();
+        let last = c_int::try_from(at).map_err(|_| Error::PageObject)?;
+        self.import_page(source, index)?;
+        let detach = || {
+            let page = self.load_page(at)?;
+            let mut objects = (0..page.object_count())
+                .rev()
+                .map(|z| page.detach_at(z))
+                .collect::<Result<Vec<_>>>()?;
+            objects.reverse();
+            Ok(objects)
+        };
+        let result = detach();
+        // SAFETY: 文档有效；删的是刚才导进来、加在最后的那一页，它的句柄已经关了，别的页序号不变。
+        unsafe { raw::FPDFPage_Delete(self.raw_handle(), last) };
+        result
+    }
+
     /// 在文档末尾临时加一页交给 `f`（页序号、页面），做完删掉。
-    fn with_temp_page<T>(
+    pub fn with_temp_page<T>(
         &self,
         width: f32,
         height: f32,

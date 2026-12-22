@@ -28,6 +28,7 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 
+use super::color::PaintColor;
 use super::ops::{ClipPath, ClipText, OpParams};
 use super::resources::{FontLookup, GsParam, Resources, XObjectKind};
 use super::{
@@ -160,6 +161,9 @@ struct State {
     /// 当前的填充、描边颜色空间（[`Resources::colorspace_label`] 的写法）。
     fill_space: String,
     stroke_space: String,
+    /// 当前的填充色、描边色。
+    fill_color: Arc<PaintColor>,
+    stroke_color: Arc<PaintColor>,
     /// 操作符级比对要的其余状态。
     params: OpParams,
     at_line_start: bool,
@@ -186,6 +190,8 @@ impl Default for State {
             },
             fill_space: DEVICE_GRAY.to_owned(),
             stroke_space: DEVICE_GRAY.to_owned(),
+            fill_color: Arc::new(PaintColor::default()),
+            stroke_color: Arc::new(PaintColor::default()),
             params: OpParams::default(),
             at_line_start: true,
             last_show: None,
@@ -236,6 +242,22 @@ struct Interp<'r> {
 }
 
 pub(super) fn interpret(data: &[u8], resources: &dyn Resources) -> Outcome {
+    interpret_inherited(data, resources, None)
+}
+
+/// 同 [`interpret`]。`outer` 是画这段内容（表单）的那个 `Do` 对象时，开始时的颜色照它的。
+pub(super) fn interpret_inherited(
+    data: &[u8],
+    resources: &dyn Resources,
+    outer: Option<&MappedObject>,
+) -> Outcome {
+    let mut state = State::default();
+    if let Some(outer) = outer {
+        state.fill_space.clone_from(&outer.fill_space);
+        state.stroke_space.clone_from(&outer.stroke_space);
+        state.fill_color = Arc::clone(&outer.fill_color);
+        state.stroke_color = Arc::clone(&outer.stroke_color);
+    }
     let mut interp = Interp {
         resources,
         params: VecDeque::with_capacity(PARAM_BUF),
@@ -245,7 +267,7 @@ pub(super) fn interpret(data: &[u8], resources: &dyn Resources) -> Outcome {
         run_after_backoff: None,
         op_after_backoff: None,
         inline_scan_end: 0,
-        state: State::default(),
+        state,
         stack: Vec::new(),
         path: PathState::default(),
         in_text: false,
@@ -562,21 +584,24 @@ impl Interp<'_> {
             b"i" if count > 0 => self.state.params.flatness = f64::from(self.number(0)),
             b"ri" if count > 0 => self.state.params.intent = self.string(0),
 
-            // ---- 填充色（记来历，改色之后要设回去；也记颜色空间） ----
+            // ---- 填充色（记来历，改色之后要设回去；也记颜色空间和分量） ----
             b"g" => {
                 self.fill_absolute(operands..range.end);
                 self.state.fill_space = DEVICE_GRAY.to_owned();
+                self.state.fill_color = Arc::new(PaintColor::gray(self.number(0)));
             }
             b"rg" => {
                 if count == 3 {
                     self.fill_absolute(operands..range.end);
                     self.state.fill_space = DEVICE_RGB.to_owned();
+                    self.state.fill_color = Arc::new(self.rgb_operands());
                 }
             }
             b"k" => {
                 if count == 4 {
                     self.fill_absolute(operands..range.end);
                     self.state.fill_space = DEVICE_CMYK.to_owned();
+                    self.state.fill_color = Arc::new(self.cmyk_operands());
                 }
             }
             b"cs" => {
@@ -584,28 +609,55 @@ impl Interp<'_> {
                 if self.colorspace_resolves(&name) {
                     self.fill_absolute(operands..range.end);
                     self.state.fill_space = self.colorspace_tag(&name);
+                    self.state.fill_color = Arc::new(self.space_color(&name));
                 } else {
                     self.fill_relative(operands..range.end);
                 }
             }
-            b"sc" | b"scn" => self.fill_relative(operands..range.end),
+            b"sc" | b"scn" => {
+                self.fill_relative(operands..range.end);
+                let color = if op == b"sc" {
+                    self.plain_color(&self.state.fill_color)
+                } else {
+                    self.named_color(&self.state.fill_color)
+                };
+                if let Some(color) = color {
+                    self.state.fill_color = Arc::new(color);
+                }
+            }
 
-            // ---- 描边色（只记颜色空间） ----
-            b"G" => self.state.stroke_space = DEVICE_GRAY.to_owned(),
+            // ---- 描边色（记颜色空间和分量） ----
+            b"G" => {
+                self.state.stroke_space = DEVICE_GRAY.to_owned();
+                self.state.stroke_color = Arc::new(PaintColor::gray(self.number(0)));
+            }
             b"RG" => {
                 if count == 3 {
                     self.state.stroke_space = DEVICE_RGB.to_owned();
+                    self.state.stroke_color = Arc::new(self.rgb_operands());
                 }
             }
             b"K" => {
                 if count == 4 {
                     self.state.stroke_space = DEVICE_CMYK.to_owned();
+                    self.state.stroke_color = Arc::new(self.cmyk_operands());
                 }
             }
             b"CS" => {
                 let name = self.string(0);
                 if self.colorspace_resolves(&name) {
                     self.state.stroke_space = self.colorspace_tag(&name);
+                    self.state.stroke_color = Arc::new(self.space_color(&name));
+                }
+            }
+            b"SC" | b"SCN" => {
+                let color = if op == b"SC" {
+                    self.plain_color(&self.state.stroke_color)
+                } else {
+                    self.named_color(&self.state.stroke_color)
+                };
+                if let Some(color) = color {
+                    self.state.stroke_color = Arc::new(color);
                 }
             }
 
@@ -1104,6 +1156,72 @@ impl Interp<'_> {
             .unwrap_or_else(|| String::from_utf8_lossy(lookup).into_owned())
     }
 
+    // ---- 颜色分量（见 [`super::color`]） ----
+
+    fn rgb_operands(&self) -> PaintColor {
+        PaintColor::rgb(self.number(2), self.number(1), self.number(0))
+    }
+
+    fn cmyk_operands(&self) -> PaintColor {
+        PaintColor::cmyk(
+            self.number(3),
+            self.number(2),
+            self.number(1),
+            self.number(0),
+        )
+    }
+
+    /// `cs`/`CS` 设成的颜色（调用前已经确认 [`Self::colorspace_resolves`]）。
+    fn space_color(&self, name: &[u8]) -> PaintColor {
+        match name {
+            b"Pattern" => PaintColor::pattern(),
+            b"DeviceGray" | b"DeviceRGB" | b"DeviceCMYK" => {
+                let mut default = b"Default".to_vec();
+                default.extend_from_slice(&name[6..]);
+                self.resources
+                    .paint_color(&default)
+                    .unwrap_or_else(|| match name {
+                        b"DeviceGray" => PaintColor::gray(0.0),
+                        b"DeviceRGB" => PaintColor::rgb(0.0, 0.0, 0.0),
+                        _ => PaintColor::cmyk(0.0, 0.0, 0.0, 0.0),
+                    })
+            }
+            other => self
+                .resources
+                .paint_color(other)
+                .unwrap_or_else(PaintColor::unknown),
+        }
+    }
+
+    /// `GetNumbers(count)`：最后 `count` 个操作数，按先后。
+    fn numbers(&self, count: usize) -> Vec<f32> {
+        (0..count).rev().map(|i| self.number(i)).collect()
+    }
+
+    /// `sc`/`SC` 之后的颜色；`None` 表示不算数。
+    fn plain_color(&self, current: &PaintColor) -> Option<PaintColor> {
+        current.with_values(&self.numbers(self.params.len().min(4)))
+    }
+
+    /// `scn`/`SCN` 之后的颜色；`None` 表示不算数。
+    fn named_color(&self, current: &PaintColor) -> Option<PaintColor> {
+        match self.param(0)?.value {
+            ParamValue::Object(None) => None,
+            ParamValue::Name(ref name) => {
+                if !self.resources.pattern(name) {
+                    return None;
+                }
+                // 名字之前的操作数
+                let values = (1..self.params.len())
+                    .rev()
+                    .map(|i| self.number(i))
+                    .collect();
+                Some(current.with_pattern(self.resources.pattern_object(name), values))
+            }
+            _ => current.with_values(&self.numbers(self.params.len())),
+        }
+    }
+
     // ---- 文字 ----
 
     /// 重新定位：笔回到行首。
@@ -1283,6 +1401,8 @@ impl Interp<'_> {
             droppable_clip,
             fill_space: self.state.fill_space.clone(),
             stroke_space: self.state.stroke_space.clone(),
+            fill_color: Arc::clone(&self.state.fill_color),
+            stroke_color: Arc::clone(&self.state.stroke_color),
             params: self.state.params.clone(),
             follows_lookahead,
             detail,

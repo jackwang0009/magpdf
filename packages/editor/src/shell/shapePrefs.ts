@@ -14,9 +14,22 @@ export function loadShapeSettings(storage: WorkspaceStorage | null): ShapeSettin
   } catch {
     // 看不懂的当没记过
   }
-  return mergeShapeSettings(DEFAULT_SHAPE_SETTINGS, saved);
+  return mergeShapeSettings(DEFAULT_SHAPE_SETTINGS, withoutNamedOriginals(saved));
 }
 
 export function saveShapeSettings(storage: WorkspaceStorage | null, settings: ShapeSettings): void {
-  storage?.setItem(SHAPE_PREFS_KEY, JSON.stringify(settings));
+  storage?.setItem(SHAPE_PREFS_KEY, JSON.stringify(withoutNamedOriginals({ ...settings })));
+}
+
+/**
+ * 专色、ICC 这些 `named` 原色的编号只在打开的那份文档里能用，存下来下次打开时会指到别的东西上：不存、读到也
+ * 不认，只剩看到的颜色。CMYK、灰度照存。
+ */
+function withoutNamedOriginals<T extends Readonly<Record<string, unknown>>>(settings: T): T {
+  const kept: Record<string, unknown> = { ...settings };
+  for (const key of ['fillOriginal', 'strokeOriginal']) {
+    const original = kept[key] as { color?: { space?: unknown } } | null | undefined;
+    if (original?.color?.space === 'named') delete kept[key];
+  }
+  return kept as T;
 }

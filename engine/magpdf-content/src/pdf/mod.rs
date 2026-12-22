@@ -9,6 +9,7 @@
 //! 包括文件损坏时 PDFium 的容错结果（交叉引用重建、长度写错的流、解到一半的压缩数据）。
 //! 第一轮按规范自己写的读法在损坏文件上和 PDFium 对不上，是当时“不可对应”的主要来源之一。
 
+pub mod closure;
 pub(crate) mod filter;
 pub mod lexer;
 pub mod object;

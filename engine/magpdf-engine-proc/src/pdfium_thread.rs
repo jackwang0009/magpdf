@@ -22,7 +22,7 @@ use magpdf_engine::calibration::{self, CalibrationError, CalibrationPage};
 use magpdf_engine::component::{CheckboxOptions, ComponentKind, ComponentSpec, OwnedValue};
 use magpdf_engine::edit::{
     Change, EditError, FontRequest, History, HitMode, ImageCropView, LineText, ObjectId,
-    ObjectStyle, ObjectSummary, ObjectText, PathStyle, SeamPlaced, Session, ShapeSpec,
+    ObjectStyle, ObjectSummary, ObjectText, Paint, PathStyle, SeamPlaced, Session, ShapeSpec,
     TextFontOutcome, TextOutcome, TextScope, ZOrder,
 };
 use magpdf_engine::fonts::{FontCache, PageFont};
@@ -33,9 +33,10 @@ use magpdf_engine::save::{SaveError, write_replacing};
 use magpdf_engine::scan_page::PageKind;
 use magpdf_engine::split::{self, Detected};
 use magpdf_ipc::messages::{
-    BuiltinTemplate, CheckboxParams, ComponentParamValue, ComponentParams, DocInfo,
-    MAX_BLANK_PAGES, MAX_BLANK_SIDE_PT, OverlayBasePage, PrintCheck, PrintLayoutCalibrationParams,
-    PrintLayoutCheckParams, PrintLayoutPreviewParams, PrintPreview, SaveMode, TemplatePreview,
+    BuiltinTemplate, CheckboxParams, Color, ComponentParamValue, ComponentParams, DocInfo,
+    MAX_BLANK_PAGES, MAX_BLANK_SIDE_PT, ObjectColors, OverlayBasePage, PickedColor, PrintCheck,
+    PrintLayoutCalibrationParams, PrintLayoutCheckParams, PrintLayoutPreviewParams, PrintPreview,
+    SaveMode, TemplatePreview, UsedColor,
 };
 use magpdf_print::barcode::{CheckError, check_page};
 use magpdf_print::layout::{Layout, LayoutError, LayoutInput, layout};
@@ -116,12 +117,10 @@ pub enum EditOp {
         ids: Vec<ObjectId>,
         matrix: Matrix,
     },
-    /// 只换填充的颜色，不动不透明度。
-    FillRgb {
+    /// 只换填充的颜色，不动不透明度（见 `Session::set_fill_paint`）。
+    Fill {
         ids: Vec<ObjectId>,
-        r: u8,
-        g: u8,
-        b: u8,
+        paint: Paint,
     },
     /// 不透明度：路径 0–1，图片印章、签名 0.3–1（见 `Session::set_opacity`）。
     Opacity {
@@ -525,6 +524,33 @@ pub enum Job {
         doc_id: u32,
         id: ObjectId,
         reply: Reply<ObjectStyle>,
+    },
+    /// 一页上路径、文字用到的颜色（`color.document` 一页问一次，页与页之间别的任务插得进来），只读。
+    PageColors {
+        doc_id: u32,
+        page_id: u32,
+        reply: Reply<Vec<UsedColor>>,
+    },
+    /// 几个对象的填充色、描边色（`color.objects`），只读。
+    ObjectColors {
+        doc_id: u32,
+        ids: Vec<ObjectId>,
+        reply: Reply<Vec<ObjectColors>>,
+    },
+    /// 吸管（`color.pick`），只读。`hidden` 是界面上隐藏着的对象，当它们不在。
+    PickColor {
+        doc_id: u32,
+        page_id: u32,
+        point: (f32, f32),
+        scale: f32,
+        hidden: Vec<ObjectId>,
+        reply: Reply<PickedColor>,
+    },
+    /// 一个颜色画出来看到的样子（`color.show`），只读。
+    ShowColor {
+        doc_id: u32,
+        color: Color,
+        reply: Reply<[u8; 3]>,
     },
     /// 撤销栈的样子（历史记录面板）。
     History {
@@ -940,6 +966,64 @@ impl EngineHandle {
         id: ObjectId,
     ) -> std::result::Result<ObjectStyle, EngineError> {
         self.ask(|reply| Job::Style { doc_id, id, reply }).await
+    }
+
+    /// 一页上用到的颜色。
+    pub async fn page_colors(
+        &self,
+        doc_id: u32,
+        page_id: u32,
+    ) -> std::result::Result<Vec<UsedColor>, EngineError> {
+        self.ask(|reply| Job::PageColors {
+            doc_id,
+            page_id,
+            reply,
+        })
+        .await
+    }
+
+    /// 几个对象的颜色，和 `ids` 一一对应。
+    pub async fn object_colors(
+        &self,
+        doc_id: u32,
+        ids: Vec<ObjectId>,
+    ) -> std::result::Result<Vec<ObjectColors>, EngineError> {
+        self.ask(|reply| Job::ObjectColors { doc_id, ids, reply })
+            .await
+    }
+
+    /// 页面上一个点的颜色。
+    pub async fn pick_color(
+        &self,
+        doc_id: u32,
+        page_id: u32,
+        point: (f32, f32),
+        scale: f32,
+        hidden: Vec<ObjectId>,
+    ) -> std::result::Result<PickedColor, EngineError> {
+        self.ask(|reply| Job::PickColor {
+            doc_id,
+            page_id,
+            point,
+            scale,
+            hidden,
+            reply,
+        })
+        .await
+    }
+
+    /// 一个颜色画出来看到的 RGB。
+    pub async fn show_color(
+        &self,
+        doc_id: u32,
+        color: Color,
+    ) -> std::result::Result<[u8; 3], EngineError> {
+        self.ask(|reply| Job::ShowColor {
+            doc_id,
+            color,
+            reply,
+        })
+        .await
     }
 
     pub async fn history(&self, doc_id: u32) -> std::result::Result<History, EngineError> {
@@ -1761,6 +1845,45 @@ impl PdfiumState {
             Job::Style { doc_id, id, reply } => {
                 let _ = reply.send(self.find_mut(doc_id).and_then(|d| Ok(d.session.style(id)?)));
             }
+            Job::PageColors {
+                doc_id,
+                page_id,
+                reply,
+            } => {
+                let _ = reply.send(
+                    self.page_of(doc_id, page_id)
+                        .and_then(|(d, page)| Ok(d.session.page_colors(page)?)),
+                );
+            }
+            Job::ObjectColors { doc_id, ids, reply } => {
+                let _ = reply.send(
+                    self.find_mut(doc_id)
+                        .and_then(|d| Ok(d.session.object_colors(&ids)?)),
+                );
+            }
+            Job::PickColor {
+                doc_id,
+                page_id,
+                point,
+                scale,
+                hidden,
+                reply,
+            } => {
+                let _ = reply.send(self.page_of(doc_id, page_id).and_then(|(d, page)| {
+                    let hidden = hidden.into_iter().collect();
+                    Ok(d.session.pick_color(page, point, scale, &hidden)?)
+                }));
+            }
+            Job::ShowColor {
+                doc_id,
+                color,
+                reply,
+            } => {
+                let _ = reply.send(
+                    self.find_mut(doc_id)
+                        .and_then(|d| Ok(d.session.show_color(&color)?)),
+                );
+            }
             Job::History { doc_id, reply } => {
                 let _ = reply.send(self.find_mut(doc_id).map(|d| d.session.history()));
             }
@@ -2294,7 +2417,7 @@ impl PdfiumState {
         let mut extras = EditExtras::default();
         let change = match op {
             EditOp::Transform { ids, matrix } => session.transform(&ids, matrix)?,
-            EditOp::FillRgb { ids, r, g, b } => session.set_fill_rgb(&ids, r, g, b)?,
+            EditOp::Fill { ids, paint } => session.set_fill_paint(&ids, paint)?,
             EditOp::Opacity { ids, opacity } => session.set_opacity(&ids, opacity)?,
             EditOp::PathStyle { ids, style } => session.set_path_style(&ids, style)?,
             EditOp::InsertShape { page_id, spec } => {

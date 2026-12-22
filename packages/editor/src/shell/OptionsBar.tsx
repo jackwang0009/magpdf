@@ -4,6 +4,7 @@ import { t } from '../i18n';
 import { activeDocument, useEditorStore } from '../store/editorStore';
 import type { DocumentState } from '../store/editorStore';
 import { toolLabel } from '../tools/tools';
+import { EyedropperOptions } from './EyedropperOptions';
 import { NewTextFontPicker } from './NewTextFontPicker';
 import { ShapeOptions } from './ShapeOptions';
 import { useShellCommands } from './shellContext';
@@ -16,7 +17,8 @@ function mm(value: number): string {
 /**
  * 选项栏：与工具栏同一行（36px，方案 8.2），内容随工具变化。
  * 选择工具显示对齐、X/Y/W/H（mm）；抓手/缩放显示缩放命令；文字工具显示新建文字的字体和字号（和字符面板里
- * 新建文字的样式是同一份）；形状工具显示下一次画出来的样子；其余工具给占位控件。
+ * 新建文字的样式是同一份）；形状工具显示下一次画出来的样子；吸管显示吸到的颜色用到哪一样、上次吸到什么；其余
+ * 工具给占位控件。
  */
 export function OptionsBar() {
   const commands = useShellCommands();
@@ -108,12 +110,20 @@ export function OptionsBar() {
           <TransformFields doc={doc} />
         </>
       ) : null}
+      {tool === 'eyedropper' ? (
+        <>
+          <EyedropperOptions />
+          <VerticalSeparator />
+          <TransformFields doc={doc} />
+        </>
+      ) : null}
       {tool !== 'select' &&
       tool !== 'direct-select' &&
       tool !== 'hand' &&
       tool !== 'zoom' &&
       tool !== 'text' &&
-      tool !== 'shape' ? (
+      tool !== 'shape' &&
+      tool !== 'eyedropper' ? (
         <>
           <span className="mg-hint">{t.options.pendingToolHint}</span>
           <TransformFields doc={doc} />

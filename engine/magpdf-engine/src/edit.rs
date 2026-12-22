@@ -40,12 +40,15 @@ use crate::overlay::is_backdrop;
 use crate::serial_component;
 use magpdf_components::template::Vars;
 
+mod colors;
 mod form_explode;
 mod image_edit;
 mod line_edit;
+mod repaint;
 mod seam;
 mod shape;
 
+pub use colors::Paint;
 pub use form_explode::FORM_EXPLODE_MAX_OBJECTS;
 pub use image_edit::{ImageCropView, visible_bounds};
 pub use line_edit::{LineSegment, LineText, TextScope};
@@ -729,6 +732,8 @@ pub struct Session<'lib> {
     numbering: crate::save::Numbering,
     /// 成批做几步时（[`Session::batch`]）改过、还没生成内容流的页。`None` 是不在批里：每一步改完马上生成。
     pending: std::cell::RefCell<Option<BTreeSet<usize>>>,
+    /// 颜色面板、吸管要记的（见 [`colors`]）。
+    colors: colors::ColorState,
 }
 
 impl std::fmt::Debug for Session<'_> {
@@ -802,6 +807,7 @@ impl<'lib> Session<'lib> {
             saved_bytes: None,
             numbering: crate::save::Numbering::default(),
             pending: std::cell::RefCell::new(None),
+            colors: colors::ColorState::default(),
         }
     }
 
@@ -1044,7 +1050,13 @@ impl<'lib> Session<'lib> {
     /// 改填充色，只换颜色，各个对象的不透明度不动。没有填充的路径同时开始填充（非零缠绕）。路径换上改好的
     /// 副本（见 [`shape`]），撤销逐位还原。
     pub fn set_fill_rgb(&mut self, ids: &[ObjectId], r: u8, g: u8, b: u8) -> Result<Change> {
-        self.restyle(ids, shape::Restyle::Fill([r, g, b]))
+        self.set_fill_paint(ids, Paint::Rgb([r, g, b]))
+    }
+
+    /// 同 [`Self::set_fill_rgb`]，颜色可以是任何颜色空间的（`edit.setStyle` 的 `fill`）：路径照原样写进去，
+    /// 文字、组件只能记 RGB，换成看到的颜色。一步撤销。
+    pub fn set_fill_paint(&mut self, ids: &[ObjectId], paint: Paint) -> Result<Change> {
+        self.restyle(ids, shape::Restyle::Fill(paint))
     }
 
     /// 删除对象。对象留在撤销记录里，直到这一步被丢掉。
@@ -1885,7 +1897,21 @@ impl<'lib> Session<'lib> {
     /// 完整重写成一份新文件的字节（方案 9.1，见 [`crate::save`]）。不改文档，撤销记录照旧。
     pub fn save_full(&self) -> std::result::Result<crate::save::Saved, crate::save::SaveError> {
         let order = self.pages_reordered().then_some(self.order.as_slice());
-        crate::save::full_save(self.lib, &self.doc, order, self.password.as_deref())
+        let password = self.password.as_deref();
+        crate::save::full_save(self.lib, &self.doc, order, self.merge_from(), password)
+    }
+
+    /// 存盘时从哪个对象号起并颜色空间定义的副本：写过文件里定义的颜色空间时是打开的文件里最大的号之后
+    /// （新建的文档从 1 起），没写过不并。
+    fn merge_from(&self) -> Option<u32> {
+        if !self.colors.copied_definitions {
+            return None;
+        }
+        Some(match self.doc.shared_bytes() {
+            Some(bytes) => PdfDocument::load_shared(bytes)
+                .map_or(u32::MAX, |doc| doc.max_object_number().saturating_add(1)),
+            None => 1,
+        })
     }
 
     /// 把现在的内容完整重写到 `path`（`doc.writeCopy`，优化保存的任务进程从这里读），返回写了多少字节。不改
@@ -1919,6 +1945,7 @@ impl<'lib> Session<'lib> {
             &base,
             &self.numbering,
             order,
+            self.merge_from(),
             self.password.as_deref(),
         )
     }
@@ -2034,23 +2061,11 @@ impl<'lib> Session<'lib> {
     /// 对象现在的样子。路径看它画的时候填不填充、描不描边，另给线宽、线型、不透明度；文字按渲染模式；别的
     /// 对象没有颜色可改。
     pub fn style(&mut self, id: ObjectId) -> Result<ObjectStyle> {
-        use pdfium_sys::{ObjectKind, TextRenderMode};
-
         self.doc.release_pages(KEPT_PAGES);
         let (page, z) = self.locate(id)?;
         let page_obj = self.doc.keep_page(page)?;
         let object = page_obj.object(z).ok_or(EditError::NoObject(id))?;
-        let (filled, stroked) = match object.kind() {
-            ObjectKind::Path => object.path_draw_mode().unwrap_or((false, false)),
-            ObjectKind::Text => match object.text_render_mode() {
-                Some(TextRenderMode::Fill | TextRenderMode::FillClip) => (true, false),
-                Some(TextRenderMode::Stroke | TextRenderMode::StrokeClip) => (false, true),
-                Some(TextRenderMode::FillStroke | TextRenderMode::FillStrokeClip) => (true, true),
-                // 不可见、只做剪切：没有画出来的颜色
-                _ => (false, false),
-            },
-            _ => (false, false),
-        };
+        let (filled, stroked) = colors::painted(&object);
         let (line_width, dash, opacity) = shape::path_appearance(&object);
         Ok(ObjectStyle {
             fill: filled.then(|| object.fill_color()).flatten(),
@@ -2748,6 +2763,7 @@ impl<'lib> Session<'lib> {
 
     /// 改过 `page_obj` 之后生成内容流；在批里就只记下。
     fn generate(&self, page: usize, page_obj: &Page<'_>) -> Result<()> {
+        self.colors.touch(page);
         if let Some(pending) = self.pending.borrow_mut().as_mut() {
             pending.insert(page);
             return Ok(());

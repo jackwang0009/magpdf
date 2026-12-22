@@ -202,6 +202,24 @@ describe('外壳里的形状工具', () => {
     );
   });
 
+  it('点工具栏的色块打开颜色面板、改点的那一样，和属性面板在一组里', async () => {
+    await mount();
+    const stroke = swatches().querySelector<HTMLButtonElement>('.mg-swatch-stroke')!;
+    expect(stroke.getAttribute('aria-label')).toBe(
+      format(t.toolbar.openStroke, { color: '#000000' }),
+    );
+    await act(async () => stroke.click());
+    await settle();
+    expect(store.getState().paintRole).toBe('stroke');
+    const panel = document.querySelector<HTMLElement>('.mg-colors-panel')!;
+    expect(panel.querySelector('.mg-colors-chip-stroke')!.getAttribute('aria-pressed')).toBe(
+      'true',
+    );
+    expect(panel.closest('.dv-groupview')!.textContent).toContain(t.panels.properties);
+    expect(store.getState().collapsedPanels).not.toContain('swatches');
+    act(() => store.getState().setPaintRole('fill'));
+  });
+
   it('打开时读出上次用的样子；存的东西看不懂时用默认的', async () => {
     const saved = { shape: 'ellipse', lineWidth: 4, strokeColor: '#123456' };
     await mount(memoryStorage({ [SHAPE_PREFS_KEY]: JSON.stringify(saved) }).storage);

@@ -179,6 +179,14 @@ describe('工作区', () => {
     expect(cleanDockviewLayout(once)).toEqual(once);
   });
 
+  it('存过的布局里标签名换成现在的叫法（“色板”改叫“颜色”）', () => {
+    const layout = builtinWorkspace('freight', size);
+    const json = JSON.parse(JSON.stringify(layout.dockview)) as typeof layout.dockview;
+    json.panels['swatches'] = { id: 'swatches', contentComponent: 'swatches', title: '色板' };
+    expect(cleanDockviewLayout(json).panels['swatches']?.title).toBe('颜色');
+    expect(json.panels['swatches']?.title).toBe('色板');
+  });
+
   it('两侧宽度限制：内置布局里组件面板和右侧组都是 200–320，折叠的图标条保持 32', () => {
     const freight = builtinWorkspace('freight', size);
     const leaves = leafById(freight.dockview.grid.root);

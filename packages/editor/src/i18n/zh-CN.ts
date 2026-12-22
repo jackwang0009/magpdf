@@ -103,6 +103,9 @@ export const zhCN = {
     label: '工具栏',
     /** 工具栏行尾两个色块的提示：形状工具现在用的颜色 */
     shapeColors: '形状工具：填充 {fill}，描边 {stroke}',
+    /** 行尾两个色块本身是按钮：点开颜色面板并选中那一样 */
+    openFill: '填充色 {color}：点开颜色面板',
+    openStroke: '描边色 {color}：点开颜色面板',
   },
   options: {
     label: '工具选项',
@@ -142,7 +145,7 @@ export const zhCN = {
     pages: '页面',
     history: '历史记录',
     color: '颜色',
-    swatches: '色板',
+    swatches: '颜色',
     navigator: '导航器',
     info: '信息',
     fonts: '字体',
@@ -930,7 +933,7 @@ export const zhCN = {
     fill: '填充',
     stroke: '描边',
     colorInvalid: '颜色写成 #RRGGBB，比如 #1A6FD0',
-    colorNote: '修改 CMYK 或专色填充时，颜色会写为 RGB。',
+    colorNote: '在这里改的颜色存成 RGB；要用 CMYK、灰度或专色，到颜色面板里改。',
   },
   /** 字体下拉：字符面板、选项栏、属性面板里的字体框 */
   fontPicker: {
@@ -1285,10 +1288,8 @@ export const zhCN = {
     jumpTo: '回到“{label}”之后的样子',
   },
   placeholder: {
-    /** 还没排进哪个阶段的面板（导航器、信息） */
+    /** 还没做的面板（导航器、信息） */
     panel: '{name}面板还没有做',
-    /** 方案 14.2 排了阶段的面板（颜色 / 色板在 P3） */
-    panelAt: '{name}面板在 {phase} 实现',
   },
   documents: {
     none: '没有打开的文档',
@@ -1317,6 +1318,77 @@ export const zhCN = {
     radiusRange: '圆角半径要在 0–{max} mm 之间',
     opacity: '不透明度',
     opacityRange: '不透明度要在 0%–100% 之间',
+  },
+  /** 颜色面板（面板 id 是 swatches）和吸管 */
+  colors: {
+    /** 专色、DeviceN 没有墨名时 */
+    unnamedInk: '专色',
+    /** 一个颜色叫什么（`colorName`）。百分比几个分量用 / 分开；灰度写黑的多少 */
+    names: {
+      cmyk: 'CMYK {values}',
+      gray: '灰度 {value}%',
+      spot: '专色 {name}（{tint}）',
+      icc: 'ICC {space} {values}',
+      iccSpace: 'ICC（{space}）',
+      lab: 'Lab 颜色',
+      calibrated: '校准颜色',
+      indexed: '索引颜色',
+      other: '文件里的颜色',
+    },
+    modes: { rgb: 'RGB', cmyk: 'CMYK', gray: '灰度' },
+    /** 数值框前面的字母；专色用墨名，没有墨名用“浓度” */
+    channels: { r: 'R', g: 'G', b: 'B', c: 'C', m: 'M', y: 'Y', k: 'K', tint: '浓度' },
+    modeLabel: '模式',
+    hex: '色值',
+    /** 改哪一样的两个色块合在一起叫什么 */
+    roleLabel: '要改的颜色',
+    chip: '{role}：{color}',
+    /** 选中几个对象，颜色不一样 */
+    chipMixed: '几种颜色',
+    targetSelection: '选中的 {n} 个对象',
+    targetShapeTool: '形状工具',
+    mixedHint: '选中的对象颜色不一样。在这里改数值，它们会改成同一种颜色。',
+    textOnly: '文字和“文本”组件只有填充色，颜色存成 RGB。',
+    loading: '正在读取颜色…',
+    wholeOnly: '{name}只能整个用，不能改数值。',
+    channelRange: '{label} 要在 0–{max} 之间',
+    documentColors: '文档里的颜色',
+    spotList: '专色',
+    gridList: '其他颜色',
+    scanning: '正在收集颜色…（已看 {done} / {total} 页）',
+    scanFailed: '颜色收集不出来',
+    retry: '重试',
+    partial: '页数多，先收集了前 {n} 页和当前页。',
+    scanRest: '收集其余页',
+    documentEmpty: '文档里的路径和文字没有用到颜色',
+    documentUnsupported: '这份文档不是引擎打开的，收集不到它用到的颜色。',
+    /** 色块上停着看到的 */
+    swatch: '{name}，用了 {n} 处',
+    /** 吸管吸到以后状态栏的话 */
+    picked: '吸到{color}，用到{role}',
+    pickedForShape: '吸到{color}，画新形状时用作{role}色',
+    /** 接在后面：文字收到了不是 RGB 的颜色 */
+    textSavedRgb: '文字的颜色存成 RGB',
+    pickFailed: '吸色没有成功：{reason}',
+    pickedRefused: '吸到{color}，没有改颜色：{reason}',
+    /** 有改不了颜色的对象时不下命令，状态栏说原因 */
+    refused: {
+      image: '图片改不了颜色',
+      barcode: '条码组件改不了颜色',
+      component: '“{name}”组件的颜色不在这里改',
+      form: '内容组改不了颜色，先在属性面板里拆开',
+      other: '选中的对象里有改不了颜色的',
+      frozen: '这一页只能添加内容，原有的对象改不了颜色',
+      stroke: '文字和“文本”组件只有填充色，没有描边',
+      lineFill: '直线没有填充',
+      lastPaint: '填充和描边至少要留一样',
+    },
+    notApplied: '没有改颜色：{reason}',
+    /** 吸管的选项栏 */
+    applyTo: '用到',
+    lastPicked: '上次吸到',
+    notPicked: '还没吸过',
+    eyedropperHint: '点页面上的颜色吸取；按住 Alt 点，用到另一样',
   },
   status: {
     largeDocument: '300 页测试文档',

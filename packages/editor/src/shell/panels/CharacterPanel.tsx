@@ -9,6 +9,7 @@ import {
   stripSubsetPrefix,
   styleAfterFontChange,
 } from '../../document/fontMatch';
+import { mockStyle } from '../../document/mockStyle';
 import { format, t } from '../../i18n';
 import { editorStore, useEditorStore } from '../../store/editorStore';
 import { overlayOnlyDetail } from '../DocumentBanner';
@@ -19,7 +20,6 @@ import { ShellContext } from '../shellContext';
 import { useSystemFonts } from '../useSystemFonts';
 import type { SystemFonts } from '../useSystemFonts';
 import { PanelFrame } from './PanelFrame';
-import { mockStyle } from './PropertiesPanel';
 import { ColorInput, StyleNumberField, StyleToggle } from './StyleFields';
 import { useTextTarget } from './textTarget';
 import type { TextTarget } from './textTarget';

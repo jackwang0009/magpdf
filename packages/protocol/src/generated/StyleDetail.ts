@@ -3,7 +3,8 @@ import type { Color } from "./Color";
 import type { LineDash } from "./LineDash";
 
 /**
- * 对象画出来的样子（`obj.get` 的 `detail: "style"`）。颜色原型只给 RGB。线宽、线型、不透明度只有路径有。
+ * 对象画出来的样子（`obj.get` 的 `detail: "style"`）。颜色给的是看到的 RGB，原来的色彩空间另问 `color.objects`。
+ * 线宽、线型、不透明度只有路径有。
  */
 export type StyleDetail = { 
 /**

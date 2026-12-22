@@ -25,20 +25,16 @@ afterEach(() => {
   container = null;
 });
 
-function render(name: string, phase?: string): string {
+function render(name: string): string {
   container = document.createElement('div');
   document.body.append(container);
   root = createRoot(container);
-  act(() => root!.render(<PlaceholderPanel name={name} {...(phase ? { phase } : {})} />));
+  act(() => root!.render(<PlaceholderPanel name={name} />));
   return container.textContent ?? '';
 }
 
 describe('占位面板', () => {
-  it('方案里排了阶段的面板说在哪个阶段做（颜色和色板在 P3）', () => {
-    expect(render(t.panels.swatches, 'P3')).toBe('色板面板在 P3 实现');
-  });
-
-  it('没排阶段的面板（导航器、信息）只说还没有做，不编一个阶段', () => {
+  it('没做的面板（导航器、信息）只说还没有做', () => {
     expect(render(t.panels.navigator)).toBe('导航器面板还没有做');
     act(() => root?.unmount());
     container?.remove();

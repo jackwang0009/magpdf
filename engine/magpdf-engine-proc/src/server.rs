@@ -19,8 +19,8 @@ use magpdf_engine::builtin::BuiltinError;
 use magpdf_engine::calibration::CalibrationError;
 use magpdf_engine::component::{ComponentKind, ComponentProblem};
 use magpdf_engine::edit::{
-    Change, EditError, HitMode, ImageCropView, ObjectId, ObjectSummary, PathStyle, ShapeSpec,
-    ZOrder, check_seam_numbers,
+    Change, EditError, HitMode, ImageCropView, ObjectId, ObjectSummary, Paint, PathStyle,
+    ShapeSpec, ZOrder, check_seam_numbers,
 };
 use magpdf_engine::image_component::{ImageAsset, ImageKind, SealPicture, SeamEdge};
 use magpdf_engine::ocr_layer::{OcrLayer, OcrLayerLine};
@@ -29,18 +29,19 @@ use magpdf_engine::save::SaveError;
 use magpdf_engine::scan_page::PageKind;
 use magpdf_ipc::frame::{self, Incoming};
 use magpdf_ipc::messages::{
-    self, BenchEngineParams, Check, CheckSeverity, Color, ColorSpace, CompPlaceParams,
-    CompPlaceResult, CompSetFieldParams, CompSetTabOrderParams, CompUpdateParams, ComponentInfo,
-    ComponentValues, DocChanged, DocCloseParams, DocInfo, DocOpenParams, DocSaveParams,
-    DocSaveResult, DocSaved, DocSnapshot, DocSnapshotParams, EchoParams, EditDeleteParams,
-    EditExplodeFormParams, EditExplodeFormResult, EditInsertShapeParams, EditResult,
-    EditSetStyleParams, EditSetTextParams, EditSetTextResult, EditTransformParams,
-    EditZOrderParams, ErrorCode, Fidelity, FidelityCheckParams, FidelityResult, HelloParams,
-    HelloResult, HistoryJumpParams, HistoryList, HistoryParams, JsonValue, LayerMode, OBJ_LIST_MAX,
-    ObjDetail, ObjDetailKind, ObjGetParams, ObjHitTestParams, ObjListParams, PageChange, PageInfo,
-    PingParams, RenderTilesParams, RenderTilesResult, Request, RequestId, Response,
-    RoundtripParams, RoundtripResult, RpcError, SaveMode, StallParams, StyleDetail, TextDetail,
-    TileCoord, TileFetchParams, TileFetchResult, ZOrderOp, method,
+    self, BenchEngineParams, Check, CheckSeverity, Color, ColorDocumentParams, ColorObjectsParams,
+    ColorPickParams, ColorShowParams, ColorShown, ColorSpace, CompPlaceParams, CompPlaceResult,
+    CompSetFieldParams, CompSetTabOrderParams, CompUpdateParams, ComponentInfo, ComponentValues,
+    DocChanged, DocCloseParams, DocInfo, DocOpenParams, DocSaveParams, DocSaveResult, DocSaved,
+    DocSnapshot, DocSnapshotParams, EchoParams, EditDeleteParams, EditExplodeFormParams,
+    EditExplodeFormResult, EditInsertShapeParams, EditResult, EditSetStyleParams,
+    EditSetTextParams, EditSetTextResult, EditTransformParams, EditZOrderParams, ErrorCode,
+    Fidelity, FidelityCheckParams, FidelityResult, HelloParams, HelloResult, HistoryJumpParams,
+    HistoryList, HistoryParams, JsonValue, LayerMode, OBJ_LIST_MAX, ObjDetail, ObjDetailKind,
+    ObjGetParams, ObjHitTestParams, ObjListParams, PageChange, PageColors, PageInfo, PingParams,
+    RenderTilesParams, RenderTilesResult, Request, RequestId, Response, RoundtripParams,
+    RoundtripResult, RpcError, SaveMode, StallParams, StyleDetail, TextDetail, TileCoord,
+    TileFetchParams, TileFetchResult, ZOrderOp, method,
 };
 use magpdf_ipc::shm::{self, Layout, MappedRegion};
 use magpdf_ipc::{PROTOCOL_VERSION, pipe, pump};
@@ -990,20 +991,62 @@ async fn handle_request(
             let op = style_op(p)?;
             apply_edit(engine, id, doc_id, Some(base_version), op, out).await
         }
+        method::COLOR_DOCUMENT => {
+            let p: ColorDocumentParams = decode(params)?;
+            // 一页页问 PDFium 线程，页与页之间别的任务插得进来；另起一个任务等，不挡后面的请求
+            let engine = engine.clone();
+            let out = out.clone();
+            tokio::spawn(async move {
+                let response = match pages_colors(&engine, p).await {
+                    Ok(result) => frame::response_ok(id, &result),
+                    Err(error) => frame::response_err(id, error),
+                };
+                let _ = out.send(Outgoing::Response(response));
+            });
+            Ok(None)
+        }
+        method::COLOR_OBJECTS => {
+            let p: ColorObjectsParams = decode(params)?;
+            let colors = engine
+                .engine
+                .object_colors(p.doc_id, object_ids(&p.ids))
+                .await
+                .map_err(map_engine_error)?;
+            Ok(Some(frame::response_ok(id, &colors)))
+        }
+        method::COLOR_PICK => {
+            let p: ColorPickParams = decode(params)?;
+            let picked = engine
+                .engine
+                .pick_color(
+                    p.doc_id,
+                    p.page_id,
+                    (p.point[0], p.point[1]),
+                    p.scale,
+                    object_ids(&p.hidden),
+                )
+                .await
+                .map_err(map_engine_error)?;
+            Ok(Some(frame::response_ok(id, &picked)))
+        }
+        method::COLOR_SHOW => {
+            let p: ColorShowParams = decode(params)?;
+            let rgb = engine
+                .engine
+                .show_color(p.doc_id, p.color)
+                .await
+                .map_err(map_engine_error)?;
+            Ok(Some(frame::response_ok(id, &ColorShown { rgb })))
+        }
         method::EDIT_INSERT_SHAPE => {
             let p: EditInsertShapeParams = decode(params)?;
-            let color = |color: Option<Color>| {
-                color
-                    .map(|c| rgb_bytes(&c).map(|(r, g, b)| [r, g, b]))
-                    .transpose()
-            };
             let spec = ShapeSpec {
                 kind: p.shape,
                 from: (p.from[0], p.from[1]),
                 to: (p.to[0], p.to[1]),
                 radius: p.radius.unwrap_or(0.0),
-                fill: color(p.style.fill)?,
-                stroke: color(p.style.stroke)?,
+                fill: p.style.fill.map(paint).transpose()?,
+                stroke: p.style.stroke.map(paint).transpose()?,
                 line_width: p.style.line_width,
                 dash: p.style.dash,
                 opacity: p.style.opacity,
@@ -1860,15 +1903,11 @@ fn style_op(p: EditSetStyleParams) -> std::result::Result<EditOp, RpcError> {
         return Err(invalid("noFill、noStroke 只能是 true"));
     }
     let ids = object_ids(&p.ids);
-    let color = |c: Color| rgb_bytes(&c).map(|(r, g, b)| [r, g, b]);
     let mut ops = Vec::new();
     if let Some(fill) = p.fill {
-        let [r, g, b] = color(fill)?;
-        ops.push(EditOp::FillRgb {
+        ops.push(EditOp::Fill {
             ids: ids.clone(),
-            r,
-            g,
-            b,
+            paint: paint(fill)?,
         });
     }
     if let Some(opacity) = p.opacity {
@@ -1878,7 +1917,7 @@ fn style_op(p: EditSetStyleParams) -> std::result::Result<EditOp, RpcError> {
         });
     }
     let styles = [
-        p.stroke.map(color).transpose()?.map(PathStyle::Stroke),
+        p.stroke.map(paint).transpose()?.map(PathStyle::Stroke),
         p.no_fill.map(|_| PathStyle::NoFill),
         p.no_stroke.map(|_| PathStyle::NoStroke),
         p.line_width.map(PathStyle::LineWidth),
@@ -2132,6 +2171,23 @@ fn system_fonts() -> messages::FontSystemResult {
     }
 }
 
+/// `color.document`：一页一个任务地问 PDFium 线程，几页之间别的任务插得进来。
+async fn pages_colors(
+    engine: &Arc<Engine>,
+    params: ColorDocumentParams,
+) -> std::result::Result<Vec<PageColors>, RpcError> {
+    let mut pages = Vec::with_capacity(params.page_ids.len());
+    for page_id in params.page_ids {
+        let colors = engine
+            .engine
+            .page_colors(params.doc_id, page_id)
+            .await
+            .map_err(map_engine_error)?;
+        pages.push(PageColors { page_id, colors });
+    }
+    Ok(pages)
+}
+
 /// `font.document`：让 PDFium 线程查这几页用到的字体（缓存里没有的页空闲时一页一页查），再在这里把字体名对上
 /// 这台电脑上的字体（[`magpdf_engine::fonts::Classifier`]）。对字体要用到系统字体库，第一次建它要扫描字体目录，
 /// 所以放在阻塞线程里做，和查页面同时进行；PDFium 线程只做页面那一步。
@@ -2214,12 +2270,23 @@ fn wire_color(color: pdfium_sys::Rgba) -> Color {
     Color {
         space: ColorSpace::Rgb,
         components: vec![unit(color.r), unit(color.g), unit(color.b)],
+        id: None,
     }
 }
 
-/// 把协议里的颜色换成 8 位 RGB。原型只认 RGB，三个分量都要在 0–1 之间。
+/// 协议里的颜色换成引擎要写的颜色：RGB 换成 8 位，别的色彩空间原样交给引擎核对。
+fn paint(color: Color) -> std::result::Result<Paint, RpcError> {
+    if color.space != ColorSpace::Rgb {
+        return Ok(Paint::Other(color));
+    }
+    rgb_bytes(&color).map(|(r, g, b)| Paint::Rgb([r, g, b]))
+}
+
+/// 把 RGB 颜色换成 8 位的。三个分量都要在 0–1 之间。
 fn rgb_bytes(color: &Color) -> std::result::Result<(u8, u8, u8), RpcError> {
-    let ColorSpace::Rgb = color.space;
+    if color.id.is_some() {
+        return Err(ErrorCode::InvalidArgument.error_with("RGB 颜色不带 id"));
+    }
     let [r, g, b] = color.components[..] else {
         return Err(ErrorCode::InvalidArgument.error_with("RGB 颜色要有三个分量"));
     };

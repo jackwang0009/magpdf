@@ -1,9 +1,12 @@
 import { Icon, VerticalSeparator } from '@magpdf/ui';
+import { colorName, usableColor } from '../document/colors';
+import type { OriginalColor, PaintRole } from '../document/colors';
 import { shapePaint } from '../document/shapes';
 import { format, t } from '../i18n';
-import { useEditorStore } from '../store/editorStore';
+import { editorStore, useEditorStore } from '../store/editorStore';
 import { toolTooltip, v1Tools } from '../tools/tools';
 import type { ToolId } from '../tools/tools';
+import { useShellCommands } from './shellContext';
 
 /**
  * 顶部横排工具栏（方案 8.2）：v1.0 的 7 个工具横排在菜单栏下方、
@@ -40,25 +43,55 @@ export function Toolbar({ onPick }: { readonly onPick?: (tool: ToolId) => void }
   );
 }
 
-/** 填充/描边色块：放在顶部那一行的行尾，显示形状工具现在用的颜色（“无”画一道斜线）。只看不点。 */
+/**
+ * 色块的颜色叫什么：有原色（CMYK、灰度、专色）时写原色，只有 RGB 时写色值。别的文档的专色在现在这份文档里只当
+ * 看到的颜色。
+ */
+function paintName(
+  hex: string | null,
+  original: OriginalColor | undefined,
+  documentId: string | null,
+): string {
+  if (hex === null) return t.shapes.none;
+  const color = original ? usableColor({ hex, original }, documentId) : { hex };
+  return color.original ? colorName(color) : hex;
+}
+
+/**
+ * 填充/描边色块：放在顶部那一行的行尾，显示形状工具现在用的颜色（“无”画一道斜线）。点一下打开颜色面板，改点的
+ * 那一样。
+ */
 export function ToolbarSwatches() {
+  const commands = useShellCommands();
   const settings = useEditorStore((s) => s.shapeSettings);
-  const { fill, stroke } = shapePaint(settings);
-  const label = format(t.toolbar.shapeColors, {
-    fill: fill ?? t.shapes.none,
-    stroke: stroke ?? t.shapes.none,
-  });
+  const documentId = useEditorStore((s) => s.activeDocumentId);
+  const { fill, stroke, fillOriginal, strokeOriginal } = shapePaint(settings);
+  const names = {
+    fill: paintName(fill, fillOriginal, documentId),
+    stroke: paintName(stroke, strokeOriginal, documentId),
+  };
+  const label = format(t.toolbar.shapeColors, names);
+  const open = (role: PaintRole) => {
+    editorStore.getState().setPaintRole(role);
+    commands.openPanel('swatches');
+  };
   return (
-    <div className="mg-swatches" role="img" aria-label={label} title={label}>
-      <span
+    <div className="mg-swatches" role="group" aria-label={label} title={label}>
+      <button
+        type="button"
         className={`mg-swatch mg-swatch-fill${fill ? '' : ' mg-none'}`}
         style={fill ? { background: fill } : undefined}
-        aria-hidden
+        aria-label={format(t.toolbar.openFill, { color: names.fill })}
+        title={format(t.toolbar.openFill, { color: names.fill })}
+        onClick={() => open('fill')}
       />
-      <span
+      <button
+        type="button"
         className={`mg-swatch mg-swatch-stroke${stroke ? '' : ' mg-none'}`}
         style={stroke ? { borderColor: stroke } : undefined}
-        aria-hidden
+        aria-label={format(t.toolbar.openStroke, { color: names.stroke })}
+        title={format(t.toolbar.openStroke, { color: names.stroke })}
+        onClick={() => open('stroke')}
       />
     </div>
   );

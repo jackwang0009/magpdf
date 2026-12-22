@@ -1,5 +1,6 @@
 import type { Point } from '../geometry';
 import { cropTool } from './cropTool';
+import { eyedropperTool } from './eyedropperTool';
 import { handTool } from './handTool';
 import { transition } from './machine';
 import type { ToolContext, ToolEffect, ToolEvent, ToolMachine } from './machine';
@@ -53,7 +54,7 @@ export class ToolManager {
       placeholderTool('pen', 'crosshair'),
       shapeTool as ToolMachine<unknown>,
       placeholderTool('heal', 'crosshair'),
-      placeholderTool('eyedropper', 'crosshair'),
+      eyedropperTool as ToolMachine<unknown>,
     ];
     for (const machine of machines)
       this.slots.set(machine.id, { machine, state: machine.initial() });

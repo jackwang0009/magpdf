@@ -31,6 +31,8 @@ afterEach(() => {
     editorStore.getState().setTool('select');
     editorStore.getState().setTextSize(12);
     editorStore.getState().setTextStyle({ font: '', bold: false, italic: false });
+    editorStore.getState().setPaintRole('fill');
+    editorStore.setState({ lastPicked: null });
   });
 });
 
@@ -72,8 +74,38 @@ function press(input: HTMLInputElement, key: string, init: KeyboardEventInit = {
   return event;
 }
 
-const selectTool = (tool: 'select' | 'text' | 'crop') =>
+const selectTool = (tool: 'select' | 'text' | 'crop' | 'eyedropper') =>
   act(() => editorStore.getState().setTool(tool));
+
+describe('选项栏：吸管', () => {
+  const roleButton = (name: string) =>
+    container!.querySelector<HTMLButtonElement>(`button[aria-label="${name}"]`)!;
+
+  it('用到填充还是描边：和颜色面板是同一个开关', () => {
+    render();
+    selectTool('eyedropper');
+    expect(container!.textContent).toContain(t.colors.eyedropperHint);
+    expect(container!.textContent).not.toContain(t.options.pendingToolHint);
+    expect(roleButton(t.properties.fill).getAttribute('aria-pressed')).toBe('true');
+    act(() => roleButton(t.properties.stroke).click());
+    expect(editorStore.getState().paintRole).toBe('stroke');
+    act(() => editorStore.getState().setPaintRole('fill'));
+    expect(roleButton(t.properties.stroke).getAttribute('aria-pressed')).toBe('false');
+  });
+
+  it('写着上次吸到的颜色，没吸过时说没吸过', () => {
+    render();
+    selectTool('eyedropper');
+    expect(container!.textContent).toContain(t.colors.notPicked);
+    act(() =>
+      editorStore.getState().setLastPicked({
+        hex: '#00e6e6',
+        original: { color: { space: 'cmyk', components: [1, 0, 0, 0] } },
+      }),
+    );
+    expect(container!.textContent).toContain('CMYK 100/0/0/0');
+  });
+});
 
 describe('选项栏：文字工具', () => {
   it('文字工具：字号框默认 12，旁边是操作提示；别的工具没有字号框', () => {

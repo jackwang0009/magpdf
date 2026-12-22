@@ -76,6 +76,11 @@ impl<'a> IncrementalWriter<'a> {
         self.doc.rebuilt || self.doc.uses_xref_stream
     }
 
+    /// 下一个没人用的对象号：这个号起往上的可以用 [`Self::insert`] 放进新对象。
+    pub fn next_number(&self) -> u32 {
+        self.next_object
+    }
+
     /// 新增一个对象，返回分到的对象号（代号 0）。
     pub fn add(&mut self, object: PdfObject) -> u32 {
         let number = self.next_object;
