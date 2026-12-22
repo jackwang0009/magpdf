@@ -1,6 +1,15 @@
 //! 崩溃转储（方案 13.4，Windows）：主进程、引擎、任务进程都装。未处理的异常（访问冲突、栈溢出尽力而为）
-//! 写一份 `.dmp` 到日志目录，文件名带进程名、时间、进程号，然后照原来的样子往下走（退出码、WER 的处理、
-//! 主进程重启引擎的逻辑都不变）。
+//! 写一份 `.dmp` 到日志目录，文件名带进程名、时间、进程号，然后用 `TerminateProcess` 结束自己：退出码还是异常
+//! 代码，主进程重启引擎的逻辑不变。
+//!
+//! 结束自己是为了不交给 Windows 错误报告（WER）：它会把报告发给微软，里面可能有内存内容。两道都要：
+//! - 过滤器里直接结束进程，不返回给系统（返回了，系统默认会启动 WER）。这一道不靠下面的错误模式：错误模式
+//!   进程里哪段代码都能改掉；
+//! - 安装时把 `SEM_NOGPFAULTERRORBOX` 加进进程的错误模式（子进程会继承），挡住不经过过滤器的崩溃。`abort`
+//!   这类 fastfail 由系统直接结束进程，没有我们的转储，只看得到退出码 0xC0000409。
+//!
+//! 代价：系统的 LocalDumps 和事后调试器也收不到这几个进程的崩溃。连着调试器运行时不受影响（那时系统不调
+//! 过滤器，异常交给调试器）。
 //!
 //! 转储用 `MiniDumpWriteDump`，类型是 `MiniDumpNormal | MiniDumpFilterMemory | MiniDumpFilterModulePaths`，
 //! 再加 `MiniDumpWithoutOptionalData | MiniDumpWithoutAuxiliaryState` 两个只会让内容更少的开关：
@@ -13,11 +22,11 @@
 //! 异常过滤器里能做的事很有限（堆可能已经坏了、栈溢出时只剩一点点栈），所以：
 //! - 安装时就起好一个专门写转储的线程、建好两个事件、把文件路径的缓冲和前半截准备好（放在堆里，不放在栈上：
 //!   写转储的线程自己的栈也会进转储）；
-//! - 过滤器里不分配内存：把异常指针记下来、通知写转储的线程、等它写完（最多 [`DUMP_WAIT_MS`] 毫秒），然后
-//!   把异常交给原来的过滤器或者继续往下找；
+//! - 过滤器里不分配内存：把异常代码和指针记下来、通知写转储的线程、等它写完（最多 [`DUMP_WAIT_MS`] 毫秒），
+//!   然后结束进程；
 //! - 写转储的线程也不分配内存：文件名在准备好的缓冲里拼，`CreateFileW`、`MiniDumpWriteDump` 直接调，
 //!   清理用文件映射就地改。`MiniDumpWriteDump` 自己要用堆，堆被崩溃的线程占着的时候会卡住，这时候等满
-//!   时间就放弃，进程照常退出。
+//!   时间就放弃，进程照常结束。
 
 use std::ffi::c_void;
 use std::io;
@@ -34,9 +43,10 @@ use windows::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MoveFileExW,
 };
 use windows::Win32::System::Diagnostics::Debug::{
-    EXCEPTION_POINTERS, LPTOP_LEVEL_EXCEPTION_FILTER, MINIDUMP_EXCEPTION_INFORMATION,
-    MiniDumpFilterMemory, MiniDumpFilterModulePaths, MiniDumpNormal, MiniDumpWithoutAuxiliaryState,
-    MiniDumpWithoutOptionalData, MiniDumpWriteDump, SetUnhandledExceptionFilter,
+    EXCEPTION_CONTINUE_SEARCH, EXCEPTION_EXECUTE_HANDLER, EXCEPTION_POINTERS, GetErrorMode,
+    MINIDUMP_EXCEPTION_INFORMATION, MiniDumpFilterMemory, MiniDumpFilterModulePaths,
+    MiniDumpNormal, MiniDumpWithoutAuxiliaryState, MiniDumpWithoutOptionalData, MiniDumpWriteDump,
+    SEM_NOGPFAULTERRORBOX, SetErrorMode, SetUnhandledExceptionFilter, THREAD_ERROR_MODE,
 };
 use windows::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_WRITE, FlushViewOfFile, MapViewOfFile, PAGE_READWRITE,
@@ -45,7 +55,7 @@ use windows::Win32::System::Memory::{
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, INFINITE, SetEvent,
-    WaitForSingleObject,
+    TerminateProcess, WaitForSingleObject,
 };
 use windows::core::{BOOL, PCWSTR};
 
@@ -53,12 +63,12 @@ use crate::{dumpscrub, logfile, scrub};
 
 /// 最多留几份转储。
 pub const KEEP_DUMPS: usize = 5;
-/// 异常过滤器最多等多久写转储（毫秒）。写不出来也要照常退出。
+/// 异常过滤器最多等多久写转储（毫秒）。写不出来也照样结束进程。
 pub const DUMP_WAIT_MS: u32 = 2000;
 /// 转储文件的路径最多多少个 UTF-16 字符（含结尾的 0）。
 const PATH_CAP: usize = 1024;
-/// 过滤器返回“继续往下找”：系统按没有过滤器时的老办法处理。
-const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+/// 拿不到异常记录时进程的退出码（`STATUS_UNSUCCESSFUL`）。
+const UNKNOWN_EXCEPTION_EXIT_CODE: u32 = 0xC000_0001;
 /// 写到一半的转储的后缀；清理完才改成 `.dmp`。
 const PART_SUFFIX: &str = ".part";
 /// 转储再大也不会超过这么多字节；超过的不是正常的转储，不去清理（直接删）。
@@ -81,10 +91,10 @@ struct State {
     /// 崩溃的线程记下来的异常指针、线程号。
     exception: AtomicPtr<EXCEPTION_POINTERS>,
     thread_id: AtomicU32,
+    /// 第一个崩溃的线程的异常代码，进程拿它当退出码：几个线程同时崩、都在等转储时，不能变成后来那个的代码。
+    exit_code: AtomicU32,
     /// 已经有线程在处理崩溃了。
     crashing: AtomicBool,
-    /// 装上之前的过滤器。
-    previous: OnceLock<LPTOP_LEVEL_EXCEPTION_FILTER>,
 }
 
 /// 写转储用的两个路径缓冲，各 `PATH_CAP` 个 UTF-16 字符，以 0 结尾。
@@ -98,11 +108,14 @@ struct Paths {
 static STATE: OnceLock<State> = OnceLock::new();
 
 /// 装上崩溃处理。`dir` 是放转储的目录（日志目录），`process_name` 写在转储的文件名里（`magpdf-engine`）。
-/// 整个进程装一次；再调用什么也不做。建不出事件、起不了线程时返回错误（程序照常运行，只是没有转储）。
+/// 整个进程装一次；再调用什么也不做。建不出事件、起不了线程时返回错误（程序照常运行，只是没有转储；错误报告
+/// 照样挡住）。
 pub fn install(dir: &Path, process_name: &str) -> io::Result<()> {
     if STATE.get().is_some() {
         return Ok(());
     }
+    // 放在所有可能失败的步骤前面：后面哪一步不成，崩溃都照样不交给错误报告
+    suppress_error_reports();
     std::fs::create_dir_all(dir)?;
     let path = path_buffer(dir, process_name)?;
     // SAFETY: 不命名、不传安全属性的事件，句柄由本模块一直持有到进程结束。
@@ -125,15 +138,12 @@ pub fn install(dir: &Path, process_name: &str) -> io::Result<()> {
         names: dumpscrub::name_patterns(scrub::Scrubber::for_this_machine().identity_names()),
         exception: AtomicPtr::new(std::ptr::null_mut()),
         thread_id: AtomicU32::new(0),
+        exit_code: AtomicU32::new(UNKNOWN_EXCEPTION_EXIT_CODE),
         crashing: AtomicBool::new(false),
-        previous: OnceLock::new(),
     };
     if STATE.set(state).is_err() {
         return Ok(());
     }
-    let Some(state) = STATE.get() else {
-        return Ok(());
-    };
     std::thread::Builder::new()
         .name("magpdf-crash-dump".to_owned())
         .spawn(|| {
@@ -141,10 +151,19 @@ pub fn install(dir: &Path, process_name: &str) -> io::Result<()> {
                 dump_writer(state);
             }
         })?;
+    // 换下来的过滤器（C 运行库的）不留：我们的过滤器自己结束进程，异常不再往下交。
     // SAFETY: `exception_filter` 的签名和系统要求的一样；它只碰 `STATE` 里已经准备好的东西。
-    let previous = unsafe { SetUnhandledExceptionFilter(Some(exception_filter)) };
-    let _ = state.previous.set(previous);
+    unsafe { SetUnhandledExceptionFilter(Some(exception_filter)) };
     Ok(())
+}
+
+/// 把 `SEM_NOGPFAULTERRORBOX` 加进本进程的错误模式，原有的位不动。系统看到它就不启动错误报告，直接结束进程；
+/// fastfail 不经过异常过滤器，只靠这一项挡。
+fn suppress_error_reports() {
+    // SAFETY: 只读写本进程的错误模式。
+    unsafe {
+        SetErrorMode(THREAD_ERROR_MODE(GetErrorMode()) | SEM_NOGPFAULTERRORBOX);
+    }
 }
 
 /// 一次分配够：缓冲的容量一开始就是 `PATH_CAP`，不会在拼路径时重新分配（重新分配会在堆里留下半截路径的残片）。
@@ -176,31 +195,50 @@ pub fn prune_dumps(dir: &Path) -> usize {
     logfile::prune(dir, "magpdf-", ".dmp", KEEP_DUMPS)
 }
 
-/// 系统的未处理异常过滤器。崩溃的线程在这里等转储写完。
+/// 系统的未处理异常过滤器。崩溃的线程在这里等转储写完，然后结束进程，不返回给系统（见模块说明）。
 unsafe extern "system" fn exception_filter(info: *const EXCEPTION_POINTERS) -> i32 {
     let Some(state) = STATE.get() else {
         return EXCEPTION_CONTINUE_SEARCH;
     };
-    // SAFETY: `request`、`done` 是安装时建的事件，进程结束前一直有效。
-    unsafe {
-        if !state.crashing.swap(true, Ordering::SeqCst) {
-            state.exception.store(info.cast_mut(), Ordering::SeqCst);
-            state
-                .thread_id
-                .store(GetCurrentThreadId(), Ordering::SeqCst);
-            if SetEvent(HANDLE(state.request as *mut c_void)).is_err() {
-                return EXCEPTION_CONTINUE_SEARCH;
-            }
+    if !state.crashing.swap(true, Ordering::SeqCst) {
+        // SAFETY: `info` 是系统给过滤器的异常信息（或空指针），过滤器返回之前一直有效。
+        let code = unsafe { exception_code(info) };
+        // 要在通知写转储之前记下：转储一写完，同时崩的别的线程就会拿它结束进程
+        state.exit_code.store(code, Ordering::SeqCst);
+        state.exception.store(info.cast_mut(), Ordering::SeqCst);
+        // SAFETY: 没有参数的查询。
+        let thread_id = unsafe { GetCurrentThreadId() };
+        state.thread_id.store(thread_id, Ordering::SeqCst);
+        // SAFETY: `request` 是安装时建的事件，进程结束前一直有效。
+        if unsafe { SetEvent(HANDLE(state.request as *mut c_void)) }.is_err() {
+            // 通知不到就没有人写，不用等
+            return end_process(code);
         }
-        // 第一个崩溃的线程在等，同时崩的别的线程也等（转储没写完就退出会留下半截文件）；
-        // 写转储的线程自己崩了的话没有人通知，等满时间就放弃
-        let _ = WaitForSingleObject(HANDLE(state.done as *mut c_void), DUMP_WAIT_MS);
     }
-    match state.previous.get() {
-        // SAFETY: 这是安装时 `SetUnhandledExceptionFilter` 交还的上一个过滤器，系统本来就会这样调它。
-        Some(Some(previous)) => unsafe { previous(info) },
-        _ => EXCEPTION_CONTINUE_SEARCH,
-    }
+    // 第一个崩溃的线程在等，同时崩的别的线程也等（转储没写完就退出会留下半截文件）；
+    // 写转储的线程自己崩了的话没有人通知，等满时间就放弃
+    // SAFETY: `done` 是安装时建的事件，进程结束前一直有效。
+    let _ = unsafe { WaitForSingleObject(HANDLE(state.done as *mut c_void), DUMP_WAIT_MS) };
+    end_process(state.exit_code.load(Ordering::SeqCst))
+}
+
+/// 异常记录里的代码；指针是空的时候给 [`UNKNOWN_EXCEPTION_EXIT_CODE`]。
+///
+/// # Safety
+/// `info` 是空指针，或者指向有效的异常信息（里面的记录指针同样是空的或有效的）。
+unsafe fn exception_code(info: *const EXCEPTION_POINTERS) -> u32 {
+    // SAFETY: 调用方保证非空的指针都有效。
+    let record = unsafe { info.as_ref().and_then(|info| info.ExceptionRecord.as_ref()) };
+    record.map_or(UNKNOWN_EXCEPTION_EXIT_CODE, |record| {
+        record.ExceptionCode.0.cast_unsigned()
+    })
+}
+
+/// 用 `code` 结束本进程。返回值给过滤器用，只有结束不成时才走得到：让系统直接结束进程，这样也不启动错误报告。
+fn end_process(code: u32) -> i32 {
+    // SAFETY: 伪句柄指本进程。
+    let _ = unsafe { TerminateProcess(GetCurrentProcess(), code) };
+    EXCEPTION_EXECUTE_HANDLER
 }
 
 /// 写转储的线程：等着，来活了就写一份，写完通知崩溃的线程。
@@ -428,7 +466,6 @@ fn decimal(value: u32, width: usize) -> [Option<u8>; 10] {
 /// 文字缓冲）、堆里的 `String`，集成测试再核对转储里一个字也没有。
 #[cfg(debug_assertions)]
 pub fn crash_for_test(marker: &str) -> ! {
-    use windows::Win32::System::Diagnostics::Debug::{SEM_NOGPFAULTERRORBOX, SetErrorMode};
     let mut on_stack_utf16 = [0u16; 128];
     for (slot, unit) in on_stack_utf16.iter_mut().zip(marker.encode_utf16()) {
         *slot = unit;
@@ -439,9 +476,10 @@ pub fn crash_for_test(marker: &str) -> ! {
     }
     let on_heap = marker.to_owned();
     std::hint::black_box((&on_stack_utf16, &on_stack_utf8, &on_heap));
-    // SAFETY: 只改本进程的错误模式：测试里崩溃时不弹 Windows 的“程序已停止工作”对话框。
-    unsafe {
-        SetErrorMode(SEM_NOGPFAULTERRORBOX);
+    // 装了崩溃处理时不在这里设错误模式，会盖住被测的行为；没装（没有日志目录）时才设：测试里崩溃不弹
+    // Windows 的“程序已停止工作”对话框，也不发错误报告
+    if STATE.get().is_none() {
+        suppress_error_reports();
     }
     // SAFETY: 故意的。0x10 在系统保留的低地址里，写它一定触发访问冲突；非空、对齐，所以调试版的
     // `write_volatile` 前置检查不会先拦下来。
@@ -453,8 +491,22 @@ pub fn crash_for_test(marker: &str) -> ! {
     std::process::abort()
 }
 
+/// 用 `abort` 结束进程（fastfail，不经过异常过滤器）。只有调试版有，测试用：集成测试靠它核对这种崩溃也没有
+/// 交给 Windows 错误报告。
+#[cfg(debug_assertions)]
+pub fn abort_for_test() -> ! {
+    // 装了崩溃处理时不设：被测的正是安装时设的错误模式
+    if STATE.get().is_none() {
+        suppress_error_reports();
+    }
+    std::process::abort()
+}
+
 #[cfg(test)]
 mod tests {
+    use windows::Win32::Foundation::NTSTATUS;
+    use windows::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD;
+
     use super::*;
 
     fn state_with(prefix: &str) -> State {
@@ -473,8 +525,8 @@ mod tests {
             names: Vec::new(),
             exception: AtomicPtr::new(std::ptr::null_mut()),
             thread_id: AtomicU32::new(0),
+            exit_code: AtomicU32::new(UNKNOWN_EXCEPTION_EXIT_CODE),
             crashing: AtomicBool::new(false),
-            previous: OnceLock::new(),
         }
     }
 
@@ -580,6 +632,28 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_exit_code_is_the_exception_code_or_a_fixed_one() {
+        let mut record = EXCEPTION_RECORD {
+            ExceptionCode: NTSTATUS(0xC000_0005_u32.cast_signed()),
+            ..Default::default()
+        };
+        let mut info = EXCEPTION_POINTERS {
+            ExceptionRecord: &raw mut record,
+            ..Default::default()
+        };
+        // SAFETY: 传进去的是空指针，或者指向上面两个局部变量。
+        unsafe {
+            assert_eq!(exception_code(&raw const info), 0xC000_0005);
+            info.ExceptionRecord = std::ptr::null_mut();
+            assert_eq!(exception_code(&raw const info), UNKNOWN_EXCEPTION_EXIT_CODE);
+            assert_eq!(
+                exception_code(std::ptr::null()),
+                UNKNOWN_EXCEPTION_EXIT_CODE
+            );
+        }
     }
 
     #[test]

@@ -1,19 +1,62 @@
-//! 崩溃转储和 panic 钩子（方案 13.4）：调试版引擎的隐藏参数让它真的崩一次，核对转储文件和日志。
-//! 发布版里没有这两个参数，那边只核对它们被拒绝。
+//! 崩溃转储和 panic 钩子（方案 13.4）：调试版引擎的隐藏参数让它真的崩一次，核对转储文件和日志，还有崩溃没有
+//! 交给 Windows 错误报告（WER 的报告目录里不多出东西）。
+//! 发布版里没有这三个参数，那边只核对它们被拒绝。
 // 测试代码允许 unwrap/expect（《工程规范》4）；集成测试不在 #[cfg(test)] 下，需显式放开。
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #![cfg(windows)]
 // 发布版里只有最后一项测试，核对转储的那些辅助函数只给调试版的测试用。
 #![cfg_attr(not(debug_assertions), allow(dead_code))]
 
+use std::collections::BTreeSet;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// 访问冲突（STATUS_ACCESS_VIOLATION）作为退出码。
 const ACCESS_VIOLATION: i32 = 0xC000_0005_u32 as i32;
+/// `abort` 的退出码（fastfail，STATUS_STACK_BUFFER_OVERRUN）。
+const FAIL_FAST: i32 = 0xC000_0409_u32 as i32;
+/// WER 的报告在崩溃后 1 秒内落盘，多等一会儿再看。
+const WER_SETTLE: Duration = Duration::from_secs(3);
+/// `CreateProcess` 的 `CREATE_DEFAULT_ERROR_MODE`：不继承本进程的错误模式。
+const CREATE_DEFAULT_ERROR_MODE: u32 = 0x0400_0000;
 
+/// 引擎用系统默认的错误模式启动：跑测试的环境要是已经关了错误报告，子进程继承下去，“没有交给 WER”就查不出来了。
 fn engine() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_magpdf-engine"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_magpdf-engine"));
+    command.creation_flags(CREATE_DEFAULT_ERROR_MODE);
+    command
+}
+
+/// 这台电脑上 `magpdf-engine.exe` 的 WER 报告：`%ProgramData%` 和 `%LOCALAPPDATA%` 下 WER 的 `ReportArchive`、
+/// `ReportQueue` 里名字带 `_magpdf-engine` 的目录（形如 `AppCrash_magpdf-engine.e_…`、`BEX64_magpdf-engine.e_…`，
+/// 程序名会被截断）。目录不存在、读不了当作没有。
+fn wer_reports() -> BTreeSet<PathBuf> {
+    ["ProgramData", "LOCALAPPDATA"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .flat_map(|root| {
+            let wer = Path::new(&root).join(r"Microsoft\Windows\WER");
+            [wer.join("ReportArchive"), wer.join("ReportQueue")]
+        })
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flat_map(|entries| entries.filter_map(Result::ok))
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("_magpdf-engine")
+        })
+        .map(|entry| entry.path())
+        .collect()
+}
+
+/// 等报告落盘，返回比 `before` 多出来的报告。
+fn new_wer_reports(before: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
+    std::thread::sleep(WER_SETTLE);
+    wer_reports().difference(before).cloned().collect()
 }
 
 /// 每个测试一个自己的临时目录。
@@ -127,6 +170,7 @@ fn a_crashing_engine_leaves_a_minidump_and_exits_with_the_access_violation_code(
     // 崩溃前引擎把这段文字放在栈上和堆里；环境变量里也放一份。转储里一个字都不能有（UTF-8、UTF-16 都查）
     let secret = "机密货主张三-合同ABC-998877-SECRET";
     let dir = temp_dir("dump");
+    let reports_before = wer_reports();
     let child = engine()
         .arg("--crash-for-test")
         .arg(secret)
@@ -139,8 +183,14 @@ fn a_crashing_engine_leaves_a_minidump_and_exits_with_the_access_violation_code(
         .unwrap();
     let pid = child.id();
     let output = child.wait_with_output().unwrap();
-    // 退出码和没装崩溃处理时一样：照原来的样子往下走
+    // 退出码和没装崩溃处理时一样：过滤器用异常代码结束进程
     assert_eq!(output.status.code(), Some(ACCESS_VIOLATION), "{output:?}");
+    // 没有交给 Windows 错误报告
+    let reports = new_wer_reports(&reports_before);
+    assert!(
+        reports.is_empty(),
+        "崩溃交给了 Windows 错误报告：{reports:?}"
+    );
 
     let dumps = dumps_in(&dir);
     assert_eq!(dumps.len(), 1, "{dumps:?}");
@@ -238,6 +288,39 @@ fn a_crashing_engine_leaves_a_minidump_and_exits_with_the_access_violation_code(
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `abort`（fastfail）不经过异常过滤器，没有我们的转储；靠安装时设的错误模式挡住 Windows 错误报告。
+#[cfg(debug_assertions)]
+#[test]
+fn an_aborting_engine_is_not_handed_to_windows_error_reporting() {
+    let dir = temp_dir("abort");
+    let reports_before = wer_reports();
+    let output = engine()
+        .arg("--abort-for-test")
+        .env("MAGPDF_LOG_DIR", &dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(FAIL_FAST), "{output:?}");
+    let reports = new_wer_reports(&reports_before);
+    assert!(
+        reports.is_empty(),
+        "abort 交给了 Windows 错误报告：{reports:?}"
+    );
+    let dumps: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext == "dmp" || ext == "part")
+        })
+        .collect();
+    assert!(dumps.is_empty(), "{dumps:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 没有日志目录（直接从命令行启动引擎）时不装崩溃转储，崩溃照常，不留文件。
 #[cfg(debug_assertions)]
 #[test]
@@ -287,12 +370,12 @@ fn a_panic_is_logged_without_its_message() {
     }
 }
 
-/// 发布版里没有这两个隐藏参数：当成不认识的参数，不崩溃、不留转储。
+/// 发布版里没有这三个隐藏参数：当成不认识的参数，不崩溃、不留转储。
 #[cfg(not(debug_assertions))]
 #[test]
 fn release_builds_have_no_crash_switches() {
     let dir = temp_dir("release");
-    for flag in ["--crash-for-test", "--panic-for-test"] {
+    for flag in ["--crash-for-test", "--abort-for-test", "--panic-for-test"] {
         let output = engine()
             .arg(flag)
             .env("MAGPDF_LOG_DIR", &dir)

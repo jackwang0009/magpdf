@@ -8,9 +8,10 @@
 //! ```
 //! 带 `--job` 时是任务进程（[`job`]）：从标准输入读一个任务，做完就退出。
 //!
-//! 还有两个只在调试版里有的隐藏参数，给集成测试（`tests/crash_dump.rs`）用，发布版里没有：
+//! 还有三个只在调试版里有的隐藏参数，给集成测试（`tests/crash_dump.rs`）用，发布版里没有：
 //! `--crash-for-test [文字]` 装好崩溃转储后故意访问冲突一次，核对转储文件（崩溃前先把这段文字放在栈上和堆里，
 //! 转储里不能有它）；
+//! `--abort-for-test` 装好崩溃转储后 `abort` 一次（不经过异常过滤器），核对这种崩溃也不交给 Windows 错误报告；
 //! `--panic-for-test <文字>` 带着这段文字 panic 一次，核对日志里只有位置和调用栈、没有这段文字。
 //!
 //! 结构：
@@ -78,6 +79,10 @@ fn main() -> Result<()> {
     if first.as_deref() == Some("--crash-for-test") {
         let marker = std::env::args().nth(2).unwrap_or_default();
         magpdf_diag::crash::crash_for_test(&marker);
+    }
+    #[cfg(all(debug_assertions, windows))]
+    if first.as_deref() == Some("--abort-for-test") {
+        magpdf_diag::crash::abort_for_test();
     }
     #[cfg(debug_assertions)]
     if first.as_deref() == Some("--panic-for-test") {
