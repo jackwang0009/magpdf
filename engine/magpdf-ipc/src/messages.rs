@@ -286,6 +286,9 @@ names! {
         /// 主进程用：把一页按打印出来的样子渲染出来，找出上面的条码，看扫不扫得出（《接口协议》6.12），参数见
         /// [`PrintLayoutCheckParams`]。只读。
         PRINT_CHECK = "print.check";
+        /// 主进程用：按纸张的大小做一页打印校准页（《交互设计》6.4），参数见 [`PrintLayoutCalibrationParams`]，
+        /// 没有返回值。
+        PRINT_CALIBRATION = "print.calibration";
         OCR_PAGE = "ocr.page";
         OCR_APPLY_LAYER = "ocr.applyLayer";
         OCR_PAGE_KINDS = "ocr.pageKinds";
@@ -2562,6 +2565,48 @@ pub struct PrintStartParams {
     pub settings: PrintSettings,
 }
 
+// ---- 打印校准（方案 10.6，《交互设计》6.4）----
+
+/// 主进程命令 `print_calibrate` 的参数：打一张校准页。用 `settings` 里的打印机、驱动设置、纸张、颜色、标签模式和
+/// 偏移；缩放、份数、逐份、双面、批注、作为图像打印不管，一律实际大小、一份、单面、没有批注。返回任务编号，同
+/// `print_start`。纸张的宽或高不到 [`CALIBRATION_MIN_PAPER_MM`] 时报 `INVALID_ARGUMENT`。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PrintCalibrateParams {
+    pub settings: PrintSettings,
+}
+
+/// 校准页的十字线离纸边多远（mm）：左上角的离左边、上边，右下角的离右边、下边。
+pub const CALIBRATION_CROSS_MM: u32 = 20;
+
+/// 能打校准页的最小纸张宽、高（mm）。
+pub const CALIBRATION_MIN_PAPER_MM: u32 = 60;
+
+/// 主进程命令 `printer_remember_offset` 的参数：记住这台打印机的打印偏移（不动记着的纸张）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PrinterOffsetParams {
+    pub printer: String,
+    /// X、Y（mm，向右、向下为正），各在 ±100 之内。
+    pub offset_mm: [f32; 2],
+}
+
+/// 引擎方法 `print.calibration` 的参数（只有主进程能调）：按纸张的大小做一页校准页，写到 `path`。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PrintLayoutCalibrationParams {
+    pub path: String,
+    /// 纸张的宽、高（pt，已经按驱动设置的方向）。
+    pub paper: [f32; 2],
+    /// 印在页面中间的几项：打印机名、纸张名（驱动没给时是 null）、打这一页时的偏移（mm）。
+    pub printer: String,
+    pub paper_name: Option<String>,
+    pub offset_mm: [f32; 2],
+}
+
 // ---- 打印前条码检查（方案 11.5，《交互设计》6.3、6.6）----
 //
 // 一页一页查：界面调主进程命令 `print_check`，主进程向打印机问好纸张、可打印区域和分辨率，转给引擎
@@ -2930,6 +2975,16 @@ mod tests {
         writeln!(
             out,
             "export const TAB_ORDER_MAX = {TAB_ORDER_MAX} as const;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "export const CALIBRATION_CROSS_MM = {CALIBRATION_CROSS_MM} as const;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "export const CALIBRATION_MIN_PAPER_MM = {CALIBRATION_MIN_PAPER_MM} as const;"
         )
         .unwrap();
         writeln!(

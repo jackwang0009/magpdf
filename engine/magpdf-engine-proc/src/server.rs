@@ -16,6 +16,7 @@ use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use magpdf_engine::batch::{BatchError, BatchReport, SerialBatch};
 use magpdf_engine::builtin::BuiltinError;
+use magpdf_engine::calibration::CalibrationError;
 use magpdf_engine::component::{ComponentKind, ComponentProblem};
 use magpdf_engine::edit::{
     Change, EditError, HitMode, ObjectId, ObjectSummary, ZOrder, check_seam_numbers,
@@ -1137,6 +1138,16 @@ async fn handle_request(
                 .map_err(map_engine_error)?;
             Ok(Some(frame::response_ok(id, &result)))
         }
+        method::PRINT_CALIBRATION => {
+            // 纸张是主进程向打印机问好的，界面不能直接调；纸张太小、偏移不合法报 3005
+            let p: messages::PrintLayoutCalibrationParams = decode(params)?;
+            engine
+                .engine
+                .print_calibration(p)
+                .await
+                .map_err(map_engine_error)?;
+            Ok(Some(frame::response_ok(id, &())))
+        }
         method::PAGE_MOVE => {
             let p: messages::PageMoveParams = decode(params)?;
             if p.page_ids.is_empty() {
@@ -2121,6 +2132,10 @@ fn map_engine_error(e: EngineError) -> RpcError {
     if let EngineError::Overlay(overlay) = &e {
         return RpcError::new(overlay_error_code(overlay), overlay.to_string());
     }
+    // 校准页的纸张、偏移不合法：说法是写给用户看的
+    if let EngineError::Calibration(CalibrationError::Argument(message)) = &e {
+        return RpcError::new(ErrorCode::InvalidArgument, message.as_str());
+    }
     // 内置模板做文档时出的错：放不上组件、找不到字体……和用户自己放组件时一样处理；定义本身有问题是我们的错
     if let EngineError::Builtin(builtin) = e {
         return match builtin {
@@ -2179,7 +2194,9 @@ fn map_engine_error(e: EngineError) -> RpcError {
             error,
             with_password,
         } => open_error_code(error, *with_password),
-        EngineError::Render(_) | EngineError::Builtin(_) => ErrorCode::Internal,
+        EngineError::Render(_) | EngineError::Builtin(_) | EngineError::Calibration(_) => {
+            ErrorCode::Internal
+        }
         EngineError::Batch(BatchError::Cancelled) => ErrorCode::Cancelled,
         EngineError::Batch(BatchError::Invalid(_) | BatchError::Build(_)) => {
             ErrorCode::InvalidArgument

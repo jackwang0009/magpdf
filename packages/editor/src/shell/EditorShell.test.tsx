@@ -354,6 +354,38 @@ describe('外壳：打印', () => {
     expect(await pressPrint()).toBe(true);
     expect(dialogs()).toHaveLength(0);
   });
+
+  it('套打文档（有底图）告诉打印对话框：没记过偏移的打印机提一句先打校准页；别的文档不提', async () => {
+    const backdrop: PageObject = {
+      id: 'backdrop',
+      type: 'image',
+      name: t.overlay.backdropName,
+      bbox: { x: 0, y: 0, width: 600, height: 800 },
+      locked: true,
+      backdrop: true,
+    };
+    const calibrating = (): PrintHost => ({
+      ...fakePrint().print,
+      calibrate: () => Promise.resolve(null),
+      rememberOffset: () => Promise.resolve(),
+    });
+    for (const overlay of [true, false]) {
+      const doc = snapshot('engine-1');
+      const store = createEditorStore();
+      store.getState().openDocument({
+        ...doc,
+        pages: doc.pages.map((page) => ({ ...page, objects: overlay ? [backdrop] : [] })),
+      });
+      await mount({ host: hostWith(calibrating(), ['engine-1']), store });
+      await pressPrint();
+      await settle();
+      const text = dialogs()[0]!.textContent ?? '';
+      expect(text.includes(t.print.calibration.suggest), String(overlay)).toBe(overlay);
+      await act(async () => root!.unmount());
+      root = null;
+      container!.remove();
+    }
+  });
 });
 
 describe('外壳：拆分之后的条码检查结果', () => {

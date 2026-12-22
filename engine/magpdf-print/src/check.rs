@@ -1,9 +1,10 @@
 //! 打印设置的范围检查：主进程收到界面的请求时查一遍，任务进程收到任务时再查一遍（界面限制了的范围，
-//! 这里不能当成已经限制了）。纯函数，哪个平台都能测。
+//! 这里不能当成已经限制了）。打印校准页的纸张、打印偏移也在这里查，主进程和引擎用同一份。纯函数，哪个平台都能测。
 
-use magpdf_ipc::messages::{PrintScale, PrintSettings};
+use magpdf_ipc::messages::{CALIBRATION_MIN_PAPER_MM, PrintScale, PrintSettings};
 
 use crate::error::PrintError;
+use crate::layout::PT_PER_MM;
 
 /// 份数最多多少。
 pub const MAX_COPIES: u32 = 999;
@@ -13,12 +14,50 @@ pub const MAX_PERCENT: f32 = 1000.0;
 /// 打印偏移的范围：X、Y 各在 ±这么多 mm 之内。
 pub const MAX_OFFSET_MM: f32 = 100.0;
 
+/// 校准页的纸张下限留这么多余量（mm）：纸张尺寸是从设备像素换算来的，有取整，60 mm 的纸在 203 dpi 下量出来可能
+/// 是 59.94 mm。
+const CALIBRATION_SLACK_MM: f32 = 0.5;
+/// 校准页的纸张宽、高最大（pt），和引擎打印预览的上限一样。
+const MAX_PAPER_PT: f32 = 20_000.0;
+
+/// 打印机名不能空。
+pub fn check_printer_name(printer: &str) -> Result<(), PrintError> {
+    if printer.trim().is_empty() {
+        return Err(PrintError::Other("没有选打印机".to_owned()));
+    }
+    Ok(())
+}
+
+/// 打印偏移 X、Y（mm）各在 ±[`MAX_OFFSET_MM`] 之内（不是有限的数一律不合法）。
+pub fn check_offset(offset_mm: [f32; 2]) -> Result<(), PrintError> {
+    // `abs() <= 上限` 写成这样，NaN 也会落到报错里
+    if !offset_mm.iter().all(|value| value.abs() <= MAX_OFFSET_MM) {
+        return Err(PrintError::Other(format!(
+            "打印偏移要在 ±{MAX_OFFSET_MM} mm 之内"
+        )));
+    }
+    Ok(())
+}
+
+/// 这张纸（宽、高，pt）能不能打校准页：是正常的数，宽和高都在 [`CALIBRATION_MIN_PAPER_MM`] mm 以上。
+pub fn check_calibration_paper(paper: [f32; 2]) -> Result<(), PrintError> {
+    // 写成 `> 0.0 && <= 上限`，NaN、无穷大都落到报错里
+    if !paper.iter().all(|&side| side > 0.0 && side <= MAX_PAPER_PT) {
+        return Err(PrintError::Other("纸张尺寸不合法".to_owned()));
+    }
+    let least = (CALIBRATION_MIN_PAPER_MM as f32 - CALIBRATION_SLACK_MM) * PT_PER_MM;
+    if paper.iter().any(|&side| side < least) {
+        return Err(PrintError::Other(format!(
+            "纸张太小，打不了校准页：宽和高都要在 {CALIBRATION_MIN_PAPER_MM} mm 以上"
+        )));
+    }
+    Ok(())
+}
+
 /// 检查打印设置里的数值：打印机名不空、份数 1–999、自定义比例 1%–1000%、偏移在 ±100 mm 之内（不是
 /// 有限的数一律不合法）。报错文字可以直接给用户看。驱动设置（`devmode`）和纸张编号不在这里查，那要问驱动。
 pub fn check_settings(settings: &PrintSettings) -> Result<(), PrintError> {
-    if settings.printer.trim().is_empty() {
-        return Err(PrintError::Other("没有选打印机".to_owned()));
-    }
+    check_printer_name(&settings.printer)?;
     if !(1..=MAX_COPIES).contains(&settings.copies) {
         return Err(PrintError::Other(format!(
             "份数要在 1 到 {MAX_COPIES} 之间"
@@ -31,17 +70,7 @@ pub fn check_settings(settings: &PrintSettings) -> Result<(), PrintError> {
             "自定义缩放比例要在 {MIN_PERCENT}% 到 {MAX_PERCENT}% 之间"
         )));
     }
-    // `abs() <= 上限` 写成这样，NaN 也会落到报错里
-    if !settings
-        .offset_mm
-        .iter()
-        .all(|value| value.abs() <= MAX_OFFSET_MM)
-    {
-        return Err(PrintError::Other(format!(
-            "打印偏移要在 ±{MAX_OFFSET_MM} mm 之内"
-        )));
-    }
-    Ok(())
+    check_offset(settings.offset_mm)
 }
 
 #[cfg(test)]
@@ -105,6 +134,34 @@ mod tests {
             let mut bad = settings();
             bad.scale = PrintScale::Custom { percent };
             assert!(message(&bad).contains("缩放比例"), "{percent}");
+        }
+    }
+
+    #[test]
+    fn calibration_needs_at_least_60_mm_paper() {
+        let pt = |mm: f32| mm * PT_PER_MM;
+        for paper in [
+            [pt(60.0), pt(60.0)],
+            // 203 dpi 下 60 mm 取整成 479 个像素
+            [479.0 / 203.0 * 72.0, pt(100.0)],
+            [595.28, 841.89],
+            [20_000.0, pt(100.0)],
+        ] {
+            assert!(check_calibration_paper(paper).is_ok(), "{paper:?}");
+        }
+        for paper in [[pt(59.0), pt(297.0)], [pt(100.0), pt(40.0)]] {
+            let message = check_calibration_paper(paper).unwrap_err().to_string();
+            assert!(message.contains("60 mm"), "{paper:?} {message}");
+        }
+        for paper in [
+            [f32::NAN, pt(100.0)],
+            [pt(100.0), f32::INFINITY],
+            [-pt(100.0), pt(100.0)],
+            [0.0, pt(100.0)],
+            [20_001.0, pt(100.0)],
+        ] {
+            let message = check_calibration_paper(paper).unwrap_err().to_string();
+            assert!(message.contains("纸张尺寸不合法"), "{paper:?} {message}");
         }
     }
 

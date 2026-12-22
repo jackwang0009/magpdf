@@ -67,7 +67,7 @@ export function defaultFields(range: RangeChoice): PrintFields {
 }
 
 /** 偏移在对话框里的样子：最多两位小数，去掉多余的 0。 */
-function numberText(value: number): string {
+export function numberText(value: number): string {
   return String(Math.round(value * 100) / 100);
 }
 

@@ -69,6 +69,7 @@ import type {
   PageMoveParams,
   PageRotateParams,
   PageSetCropBoxParams,
+  PrintCalibrateParams,
   PrintCheck,
   PrintCheckParams,
   PrintPreview,
@@ -78,6 +79,7 @@ import type {
   PrinterCapabilities,
   PrinterCapabilitiesParams,
   PrinterInfo,
+  PrinterOffsetParams,
   PrinterPropertiesParams,
   RenderRegionParams,
   RenderRegionResult,
@@ -146,6 +148,8 @@ import type {
   BarcodeIssueReport,
   BatchHost,
   BatchParams,
+  CalibrationOptions,
+  CalibrationRun,
   DiagnosticsHost,
   DroppedFileFailure,
   DroppedFilesResult,
@@ -286,6 +290,14 @@ export interface EngineSessionOptions {
   readonly printPreview?: (params: PrintPreviewParams) => Promise<PrintPreview>;
   readonly startPrint?: (params: PrintStartParams) => Promise<number | null>;
   /**
+   * 打印校准页（《交互设计》6.4），两个都给了（另外五个打印命令也要给齐）打印对话框里才有“打印校准页”。
+   * `calibratePrint`（`print_calibrate`）和 `startPrint` 一样起任务进程、返回任务编号，打印到文件的打印机用户取消了
+   * 存到哪里时是 null；`rememberPrinterOffset`（`printer_remember_offset`）只记这台打印机的打印偏移。出错时以可以
+   * 直接显示的原因拒绝。
+   */
+  readonly calibratePrint?: (params: PrintCalibrateParams) => Promise<number | null>;
+  readonly rememberPrinterOffset?: (params: PrinterOffsetParams) => Promise<void>;
+  /**
    * 打印前条码检查（`print_check`，方案 11.5）：引擎把一页按设置排在纸上、渲染成打出来的样子，再读一遍上面的
    * 条码。给了它，打印对话框里就有条码检查（要五个打印命令都给了），按网格拆分完成之后也会自动查一遍新文档。
    * 出错时以可以直接显示的原因拒绝。
@@ -310,6 +322,18 @@ export interface EngineSessionOptions {
   readonly exitRequests?: (listener: () => void) => () => void;
   /** 问过之后让主进程真的关掉程序。 */
   readonly exitApp?: () => void;
+}
+
+/** 任务是怎么结束的：做完了、取消了、没做成（原因可以直接显示）。 */
+type JobEnd =
+  | { readonly kind: 'done' }
+  | { readonly kind: 'cancelled' }
+  | { readonly kind: 'failed'; readonly message: string };
+
+/** 在打的一张校准页：任务结束时告诉打印对话框。 */
+interface PendingCalibration {
+  readonly watching: AbortSignal;
+  readonly settle: (end: JobEnd) => void;
 }
 
 /** 一页在界面这边的记录。 */
@@ -447,7 +471,9 @@ export class EngineSession implements EditorHost {
   /** 关于和诊断包（见 {@link EditorHost.diagnostics}）。五个主进程命令没有给全时没有。 */
   readonly diagnostics?: DiagnosticsHost;
   /** 做完了的任务：`job.done`、`job.failed` 可能比开始任务的返回先到，那样就不再记进度。 */
-  private readonly finishedJobs = new Set<number>();
+  private readonly finishedJobs = new Map<number, JobEnd>();
+  /** 在打的校准页，按任务编号。 */
+  private readonly calibrations = new Map<number, PendingCalibration>();
 
   constructor(options: EngineSessionOptions) {
     this.options = options;
@@ -503,6 +529,7 @@ export class EngineSession implements EditorHost {
     }
     const { listPrinters, printerCapabilities, printerProperties, printPreview, printCheck } =
       options;
+    const { calibratePrint, rememberPrinterOffset } = options;
     if (listPrinters && printerCapabilities && printerProperties && printPreview && startPrint) {
       const print: PrintHost = {
         printers: listPrinters,
@@ -514,13 +541,23 @@ export class EngineSession implements EditorHost {
         start: (documentId, pages, settings) =>
           this.startPrint(documentId, pages, settings, startPrint),
       };
-      this.print = printCheck
-        ? {
-            ...print,
-            check: (documentId, page, settings) =>
-              this.checkPrintPage(documentId, page, settings, printCheck),
-          }
-        : print;
+      this.print = {
+        ...print,
+        ...(printCheck
+          ? {
+              check: (documentId: string, page: number, settings: PrintSettings | null) =>
+                this.checkPrintPage(documentId, page, settings, printCheck),
+            }
+          : {}),
+        ...(calibratePrint && rememberPrinterOffset
+          ? {
+              calibrate: (settings: PrintSettings, calibration: CalibrationOptions) =>
+                this.calibrate(settings, calibration, calibratePrint),
+              rememberOffset: (printer: string, offsetMm: [number, number]) =>
+                rememberPrinterOffset({ printer, offsetMm }),
+            }
+          : {}),
+      };
     }
     const { aboutInfo, thirdPartyLicenses, diagnosticsPreview, diagnosticsExport } = options;
     const { revealDiagnostics } = options;
@@ -1358,6 +1395,41 @@ export class EngineSession implements EditorHost {
     return true;
   }
 
+  /**
+   * 打一张打印校准页：主进程请引擎按纸张做一页、起任务进程，返回任务编号（打印到文件的打印机用户取消了存到哪里
+   * 时得到 null）。打的不是打开的文档，不用排在修改后面。进度和别的打印一样记在 `runningJob` 里；做完状态栏说
+   * “校准页已送到打印机”（打到文件的说“已保存”）。任务怎么结束的经返回的 `finished` 告诉打印对话框。
+   */
+  private async calibrate(
+    settings: PrintSettings,
+    { toFile, watching }: CalibrationOptions,
+    start: NonNullable<EngineSessionOptions['calibratePrint']>,
+  ): Promise<CalibrationRun | null> {
+    const jobId = await start({ settings });
+    if (jobId === null) return null;
+    const finished = new Promise<boolean>((resolve, reject) => {
+      const settle = (end: JobEnd) => {
+        if (end.kind === 'failed') {
+          reject(new Error(end.message));
+          return;
+        }
+        if (end.kind === 'done') {
+          const message = toFile
+            ? format(t.host.saved, { name: t.print.calibration.fileName })
+            : t.print.calibration.sent;
+          this.store.getState().setStatusMessage(message);
+        }
+        resolve(end.kind === 'done');
+      };
+      // 任务在命令返回之前就结束了：结果已经记下
+      const ended = this.finishedJobs.get(jobId);
+      if (ended) settle(ended);
+      else this.calibrations.set(jobId, { watching, settle });
+    });
+    this.track(jobId, 'print', 1);
+    return { finished, cancel: () => this.cancelJob?.(jobId) };
+  }
+
   /** 任务开始了：状态栏显示进度（任务已经结束了的话不显示）。 */
   private track(jobId: number, kind: JobKind, total: number): void {
     if (!this.finishedJobs.has(jobId)) {
@@ -1371,11 +1443,14 @@ export class EngineSession implements EditorHost {
     this.store.getState().setRunningJob({ ...job, done: progress.done, total: progress.total });
   }
 
-  /** 任务结束了：进度拿掉；做完了打开结果，失败了告诉用户。 */
-  private onJobEnded(jobId: number): void {
-    this.finishedJobs.add(jobId);
+  /** 任务结束了：记下怎么结束的，进度拿掉。是在打的校准页时取出来，由调用的人接着告诉对话框。 */
+  private onJobEnded(jobId: number, end: JobEnd): PendingCalibration | undefined {
+    this.finishedJobs.set(jobId, end);
     const state = this.store.getState();
     if (state.runningJob?.jobId === jobId) state.setRunningJob(null);
+    const calibration = this.calibrations.get(jobId);
+    this.calibrations.delete(jobId);
+    return calibration;
   }
 
   private extract(
@@ -2736,7 +2811,12 @@ export class EngineSession implements EditorHost {
         break;
       case EVENT.JOB_DONE: {
         const done = event.params as JobDone;
-        this.onJobEnded(done.jobId);
+        const calibration = this.onJobEnded(done.jobId, { kind: 'done' });
+        // 校准页做完了说它自己的那一句
+        if (calibration) {
+          calibration.settle({ kind: 'done' });
+          break;
+        }
         // 页数：有新文档的（批量生成、拆分）以打开的文档为准，打印是送进打印队列的页数
         const message = format(jobWords(done.kind).done, {
           n: done.document?.pageCount ?? done.pages,
@@ -2760,10 +2840,17 @@ export class EngineSession implements EditorHost {
       }
       case EVENT.JOB_FAILED: {
         const failed = event.params as JobFailed;
-        this.onJobEnded(failed.jobId);
+        const end: JobEnd = failed.cancelled
+          ? { kind: 'cancelled' }
+          : { kind: 'failed', message: failed.message };
+        const calibration = this.onJobEnded(failed.jobId, end);
+        calibration?.settle(end);
         const words = jobWords(failed.kind);
         if (failed.cancelled) this.store.getState().setStatusMessage(words.cancelled);
-        else this.notify('error', format(words.failed, { reason: failed.message }));
+        // 校准页的对话框还开着时原因由它显示，提示框会被它挡住
+        else if (!calibration || calibration.watching.aborted) {
+          this.notify('error', format(words.failed, { reason: failed.message }));
+        }
         break;
       }
       default:

@@ -8,6 +8,8 @@
 import { PROTOCOL_VERSION } from './generated/constants';
 
 export {
+  CALIBRATION_CROSS_MM,
+  CALIBRATION_MIN_PAPER_MM,
   ERROR_CODE,
   EVENT,
   FIELD_NAME_MAX_CHARS,

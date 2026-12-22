@@ -54,6 +54,7 @@ export const METHOD = {
   SPLIT_DETECT: 'split.detect',
   PRINT_PREVIEW: 'print.preview',
   PRINT_CHECK: 'print.check',
+  PRINT_CALIBRATION: 'print.calibration',
   OCR_PAGE: 'ocr.page',
   OCR_APPLY_LAYER: 'ocr.applyLayer',
   OCR_PAGE_KINDS: 'ocr.pageKinds',
@@ -121,6 +122,8 @@ export const OBJ_LIST_MAX = 2000 as const;
 export const SEAM_SEAL_MAX_PAGES = 200 as const;
 export const FIELD_NAME_MAX_CHARS = 40 as const;
 export const TAB_ORDER_MAX = 500 as const;
+export const CALIBRATION_CROSS_MM = 20 as const;
+export const CALIBRATION_MIN_PAPER_MM = 60 as const;
 export const FORM_EXPLODE_MAX_OBJECTS = 5000 as const;
 /** `render.region` 的分辨率范围（每英寸像素）和像素上限。 */
 export const RENDER_REGION_DPI_MIN = 36 as const;

@@ -1,4 +1,4 @@
-//! 打印（方案 9.4，《交互设计》6.3）：主进程这边的六个命令。
+//! 打印（方案 9.4，《交互设计》6.3、6.4）：主进程这边的八个命令。
 //!
 //! - `printers_list`：系统里的打印机，默认的排最前；
 //! - `printer_capabilities`：纸张、分辨率、双面、彩色、逐份、最多几份，加上驱动校验过的驱动设置（`devmode`）和这台
@@ -9,7 +9,10 @@
 //!   （ZXing-C++ 在引擎进程里，主进程不链接它）；还没选打印机时（`settings` 是 null）不问打印机，按页面本身、
 //!   203 dpi 的标签打印机查；
 //! - `print_start`：检查参数，（打印到文件的打印机）问存到哪里，请引擎用 `page.extract` 把要打的页写成快照，起任务
-//!   进程（[`crate::batch_job`]）。打印本身在任务进程里做，进度、取消和别的任务一样。
+//!   进程（[`crate::batch_job`]）。打印本身在任务进程里做，进度、取消和别的任务一样；
+//! - `print_calibrate`：打一张打印校准页。和 `print_start` 一样起任务进程，只是设置改成实际大小、一份、单面、没有
+//!   批注，打的是请引擎 `print.calibration` 按纸张大小做的一页；
+//! - `printer_remember_offset`：只记下这台打印机的打印偏移（量过校准页之后界面算出来的），不动记着的纸张。
 //!
 //! 打印机的事（枚举、驱动设置、能力、对话框）都是同步的 Win32 调用，有的会阻塞（属性对话框、慢的网络打印机），
 //! 一律放在阻塞线程里，不占 Tauri 的异步运行时。界面交回来的驱动设置（Base64）不可信，`magpdf-print` 让驱动校验
@@ -22,23 +25,30 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use magpdf_ipc::messages::{
-    ErrorCode, JobKind, JobSpec, PrintAnnotations, PrintCheck, PrintCheckParams,
-    PrintLayoutCheckParams, PrintLayoutPreviewParams, PrintPreview, PrintPreviewParams,
-    PrintSettings, PrintSheet, PrintStartParams, PrinterCapabilities, PrinterCapabilitiesParams,
-    PrinterInfo, PrinterPropertiesParams, RpcError, method,
+    ErrorCode, JobKind, JobSpec, PrintAnnotations, PrintCalibrateParams, PrintCheck,
+    PrintCheckParams, PrintDuplex, PrintLayoutCalibrationParams, PrintLayoutCheckParams,
+    PrintLayoutPreviewParams, PrintPreview, PrintPreviewParams, PrintScale, PrintSettings,
+    PrintSheet, PrintStartParams, PrinterCapabilities, PrinterCapabilitiesParams, PrinterInfo,
+    PrinterOffsetParams, PrinterPropertiesParams, RpcError, method,
 };
 use magpdf_print::PrintError;
-use magpdf_print::check::check_settings;
+use magpdf_print::check::{
+    check_calibration_paper, check_offset, check_printer_name, check_settings,
+};
 use magpdf_print::geometry::DeviceGeometry;
-use serde_json::json;
+use serde_json::{Value, json};
 use tauri::{AppHandle, Manager, WebviewWindow};
 
 use crate::app::Shell;
 use crate::batch_job::{self, JobResult};
+use crate::settings::SettingsFile;
 
 /// 测试用：设了这个环境变量，打印到文件的打印机（Microsoft Print to PDF）不弹“另存为”，直接把输出写到它指的
 /// 那个文件。界面端到端测试靠它绕开系统对话框；平时不用设。
 pub(crate) const OUTPUT_ENV: &str = "MAGPDF_PRINT_OUTPUT";
+
+/// 打校准页时“另存为”里默认的文件名（不带扩展名）。
+const CALIBRATION_NAME: &str = "打印校准页";
 
 /// 一次最多打印多少页（含重复的）：界面按范围换算出来的页号不会比这多，再多一定是传错了。
 const MAX_PAGES: usize = 100_000;
@@ -237,44 +247,15 @@ pub(crate) async fn print_start(
         let settings = settings.clone();
         blocking(move || os::check_start(&settings)).await?
     };
-    let output = if checked.info.to_file {
-        match choose_output(&window, &shell, params.doc_id, &checked.info).await? {
-            Some(path) => Some(path),
-            None => return Ok(None),
-        }
-    } else {
-        None
+    let save_as = SaveAs::Document(params.doc_id);
+    let Some(output) = choose_output(&window, &shell, &checked.info, save_as).await? else {
+        return Ok(None);
     };
-
-    let scratch = shell
-        .print_spool
-        .reserve()
-        .map_err(|_| ErrorCode::WriteFailed.error_with("建不了放打印快照的临时目录"))?;
-    let source = scratch.source();
-    // 没有任何一页不在：报错原样给界面；临时目录随 `scratch` 一起删
-    shell
-        .supervisor
-        .request(
-            method::PAGE_EXTRACT,
-            json!({
-                "docId": params.doc_id,
-                "pageIds": params.page_ids,
-                "path": source.to_string_lossy(),
-            }),
-        )
-        .await?;
-    let spec = JobSpec::Print {
-        source: source.to_string_lossy().into_owned(),
-        settings: settings.clone(),
-        output: output
-            .as_ref()
-            .map(|path| path.to_string_lossy().into_owned()),
-    };
-    let result = JobResult::Pages {
-        scratch: scratch.release(),
-        output,
-    };
-    let job_id = batch_job::launch(app.clone(), &engine, &spec, result, source, JobKind::Print)?;
+    let job_id = launch_print(&app, &engine, settings.clone(), output, |path| {
+        let extract = json!({ "docId": params.doc_id, "pageIds": params.page_ids, "path": path });
+        Ok((method::PAGE_EXTRACT, extract))
+    })
+    .await?;
 
     if let Err(error) = shell.settings.remember_printer(
         &checked.info.name,
@@ -287,15 +268,134 @@ pub(crate) async fn print_start(
     Ok(Some(job_id))
 }
 
-/// 打印到文件的打印机：问输出存到哪里。设了 [`OUTPUT_ENV`] 就直接用它（测试用）；否则弹“另存为”（系统对话框自己会问
-/// 要不要覆盖），用户取消返回 `None`。Microsoft Print to PDF 这类写 PDF 的默认存成 `.pdf`，别的存成 `.prn`，用户
-/// 没写扩展名时补上。不能存进模板库和草稿目录，也不能存到正开着的文档上（打印会把它清空）。
+/// 命令 `print_calibrate`：打一张打印校准页（见 [`PrintCalibrateParams`]），返回任务编号；打印到文件的打印机用户取消了
+/// 存到哪里时返回 `None`。步骤同 [`print_start`]，只是打的是请引擎按纸张大小做的一页（`print.calibration`），而且
+/// 不记进 settings.json：量过之后界面用 `printer_remember_offset` 记。纸张的宽或高不到 60 mm 时现在就报
+/// `INVALID_ARGUMENT`，不弹“另存为”。
+pub(crate) async fn print_calibrate(
+    app: AppHandle,
+    window: WebviewWindow,
+    engine: PathBuf,
+    params: PrintCalibrateParams,
+) -> Result<Option<u32>, RpcError> {
+    let settings = calibration_settings(&params.settings);
+    check_settings(&settings).map_err(invalid_settings)?;
+    let (checked, paper) = {
+        let settings = settings.clone();
+        blocking(move || {
+            let checked = os::check_start(&settings)?;
+            Ok((checked, os::geometry(&settings)?.paper_pt()))
+        })
+        .await?
+    };
+    check_calibration_paper(paper).map_err(invalid_settings)?;
+    let shell = app.state::<Shell>();
+    let save_as = SaveAs::Named(CALIBRATION_NAME);
+    let Some(output) = choose_output(&window, &shell, &checked.info, save_as).await? else {
+        return Ok(None);
+    };
+    let offset_mm = settings.offset_mm;
+    let job_id = launch_print(&app, &engine, settings, output, |path| {
+        let request = PrintLayoutCalibrationParams {
+            path: path.to_owned(),
+            paper,
+            printer: checked.info.name,
+            paper_name: checked.paper_name,
+            offset_mm,
+        };
+        let request = serde_json::to_value(request)
+            .map_err(|_| ErrorCode::Internal.error_with("校准页的参数编不出来"))?;
+        Ok((method::PRINT_CALIBRATION, request))
+    })
+    .await?;
+    Ok(Some(job_id))
+}
+
+/// 打校准页用的设置（见 [`PrintCalibrateParams`]）：打印机、驱动设置、纸张、颜色、标签模式、偏移照旧；一律实际大小、
+/// 一份、单面、没有批注、不作为图像打印。
+fn calibration_settings(settings: &PrintSettings) -> PrintSettings {
+    PrintSettings {
+        copies: 1,
+        collate: false,
+        scale: PrintScale::Actual,
+        duplex: PrintDuplex::None,
+        annotations: PrintAnnotations::DocOnly,
+        as_image: false,
+        ..settings.clone()
+    }
+}
+
+/// 命令 `printer_remember_offset`：记下这台打印机的打印偏移，记着的纸张不动。打印机名不能空，偏移要是有限的数、
+/// 在 ±100 mm 之内。
+pub(crate) fn printer_remember_offset(
+    shell: &Shell,
+    params: &PrinterOffsetParams,
+) -> Result<(), RpcError> {
+    remember_offset(&shell.settings, params)
+}
+
+fn remember_offset(settings: &SettingsFile, params: &PrinterOffsetParams) -> Result<(), RpcError> {
+    check_printer_name(&params.printer).map_err(invalid_settings)?;
+    check_offset(params.offset_mm).map_err(invalid_settings)?;
+    settings.remember_printer(&params.printer, params.offset_mm, None)?;
+    Ok(())
+}
+
+/// 起打印任务：请引擎把要打的内容写到应用数据目录下的临时目录里（`request` 按快照的路径给出引擎方法和参数），放着不
+/// 占草稿的编号；再起任务进程按 `settings` 打它，做完发 `job.done`。返回任务编号。
+async fn launch_print(
+    app: &AppHandle,
+    engine: &Path,
+    settings: PrintSettings,
+    output: Option<PathBuf>,
+    request: impl FnOnce(&str) -> Result<(&'static str, Value), RpcError>,
+) -> Result<u32, RpcError> {
+    let shell = app.state::<Shell>();
+    let scratch = shell
+        .print_spool
+        .reserve()
+        .map_err(|_| ErrorCode::WriteFailed.error_with("建不了放打印快照的临时目录"))?;
+    let source = scratch.source();
+    let path = source.to_string_lossy().into_owned();
+    let (method, params) = request(&path)?;
+    // 引擎报错（页面不在了之类）原样给界面；临时目录随 `scratch` 一起删
+    shell.supervisor.request(method, params).await?;
+    let spec = JobSpec::Print {
+        source: path,
+        settings,
+        output: output
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned()),
+    };
+    let result = JobResult::Pages {
+        scratch: scratch.release(),
+        output,
+    };
+    batch_job::launch(app.clone(), engine, &spec, result, source, JobKind::Print)
+}
+
+/// “另存为”里默认填什么。
+#[derive(Debug, Clone, Copy)]
+enum SaveAs {
+    /// 打印打开的文档：用文档的名字，从文档所在的目录开始（草稿除外）。
+    Document(u32),
+    /// 用这个名字（不带扩展名）。
+    Named(&'static str),
+}
+
+/// 打印到文件的打印机问输出存到哪里，别的打印机不用问（`Some(None)`）；用户取消返回 `None`。设了 [`OUTPUT_ENV`] 就
+/// 直接用它（测试用）；否则弹“另存为”（系统对话框自己会问要不要覆盖）。Microsoft Print to PDF 这类写 PDF 的默认
+/// 存成 `.pdf`，别的存成 `.prn`，用户没写扩展名时补上。不能存进模板库和草稿目录，也不能存到正开着的文档上（打印会把
+/// 它清空）。
 async fn choose_output(
     window: &WebviewWindow,
     shell: &Shell,
-    doc_id: u32,
     printer: &PrinterInfo,
-) -> Result<Option<PathBuf>, RpcError> {
+    save_as: SaveAs,
+) -> Result<Option<Option<PathBuf>>, RpcError> {
+    if !printer.to_file {
+        return Ok(Some(None));
+    }
     let docs = shell.docs();
     let extension = output_extension(printer);
     let path = if let Some(path) = output_override(std::env::var_os(OUTPUT_ENV)) {
@@ -309,16 +409,21 @@ async fn choose_output(
         } else {
             dialog.add_filter("打印文件", &[extension])
         };
-        if let Some(current) = docs.iter().find(|doc| doc.doc_id == doc_id) {
-            let stem = Path::new(&current.title).file_stem().map_or_else(
-                || current.title.clone(),
-                |s| s.to_string_lossy().into_owned(),
-            );
-            dialog = dialog.set_file_name(format!("{stem}.{extension}"));
-            if current.draft != Some(true)
-                && let Some(dir) = Path::new(&current.path).parent()
-            {
-                dialog = dialog.set_directory(dir);
+        match save_as {
+            SaveAs::Named(stem) => dialog = dialog.set_file_name(format!("{stem}.{extension}")),
+            SaveAs::Document(doc_id) => {
+                if let Some(current) = docs.iter().find(|doc| doc.doc_id == doc_id) {
+                    let stem = Path::new(&current.title).file_stem().map_or_else(
+                        || current.title.clone(),
+                        |s| s.to_string_lossy().into_owned(),
+                    );
+                    dialog = dialog.set_file_name(format!("{stem}.{extension}"));
+                    if current.draft != Some(true)
+                        && let Some(dir) = Path::new(&current.path).parent()
+                    {
+                        dialog = dialog.set_directory(dir);
+                    }
+                }
             }
         }
         let Some(file) = dialog.save_file().await else {
@@ -339,7 +444,7 @@ async fn choose_output(
     }
     // 登记成私密串：以后日志里出现这个路径、文件名都会被换掉（方案 13.4）
     magpdf_diag::scrub::note_private_path(&path);
-    Ok(Some(path))
+    Ok(Some(Some(path)))
 }
 
 /// 打印到文件的打印机写的是什么：名字或驱动里有 PDF 的是 PDF，别的是打印机语言的 `.prn`。
@@ -540,7 +645,7 @@ mod tests {
 
     use std::ffi::OsString;
 
-    use magpdf_ipc::messages::{PrintColor, PrintDuplex, PrintScale, PrinterStatus};
+    use magpdf_ipc::messages::{PrintColor, PrinterStatus};
 
     use super::*;
 
@@ -619,6 +724,84 @@ mod tests {
 
         params.settings.printer = String::new();
         assert_eq!(check_start(&params).unwrap_err().code, 3005);
+    }
+
+    #[test]
+    fn a_calibration_page_is_one_actual_size_copy_with_the_chosen_offset() {
+        let mut chosen = PrintSettings {
+            devmode: Some("AAAA".to_owned()),
+            paper_id: Some(9),
+            copies: 3,
+            collate: true,
+            scale: PrintScale::Fit,
+            duplex: PrintDuplex::Long,
+            color: PrintColor::Gray,
+            annotations: PrintAnnotations::DocAndAnnots,
+            offset_mm: [1.5, -2.0],
+            as_image: true,
+            label: true,
+            ..settings("标签机")
+        };
+        let used = calibration_settings(&chosen);
+        assert_eq!(
+            (used.copies, used.collate, used.as_image),
+            (1, false, false)
+        );
+        assert_eq!(used.scale, PrintScale::Actual);
+        assert_eq!(used.duplex, PrintDuplex::None);
+        assert_eq!(used.annotations, PrintAnnotations::DocOnly);
+        // 打印机、驱动设置、纸张、颜色、标签模式、偏移照旧
+        assert_eq!(used.printer, "标签机");
+        assert_eq!(used.devmode.as_deref(), Some("AAAA"));
+        assert_eq!(used.paper_id, Some(9));
+        assert_eq!(used.color, PrintColor::Gray);
+        assert!(used.label);
+        assert_eq!(used.offset_mm, [1.5, -2.0]);
+
+        // 打校准页不管的设置写错了也不挡着它；偏移还是要在范围里
+        chosen.copies = 0;
+        chosen.scale = PrintScale::Custom { percent: 0.0 };
+        assert!(check_settings(&calibration_settings(&chosen)).is_ok());
+        chosen.offset_mm = [0.0, 100.5];
+        assert!(check_settings(&calibration_settings(&chosen)).is_err());
+    }
+
+    fn offset_of(printer: &str, offset_mm: [f32; 2]) -> PrinterOffsetParams {
+        PrinterOffsetParams {
+            printer: printer.to_owned(),
+            offset_mm,
+        }
+    }
+
+    #[test]
+    fn remembering_an_offset_keeps_the_remembered_paper() {
+        let dir = scratch_dir("offset");
+        let file = SettingsFile::load(&dir);
+        file.remember_printer("标签机", [0.0, 0.0], Some("4×6 英寸"))
+            .unwrap();
+        remember_offset(&file, &offset_of("标签机", [1.5, -2.004])).unwrap();
+        let memory = SettingsFile::load(&dir).printer_memory("标签机");
+        assert_eq!(memory.offset_mm, Some([1.5, -2.0]));
+        assert_eq!(memory.paper.as_deref(), Some("4×6 英寸"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remembering_an_offset_checks_the_printer_name_and_the_range() {
+        let dir = scratch_dir("offset-bad");
+        let file = SettingsFile::load(&dir);
+        for (printer, offset_mm, said) in [
+            ("  ", [0.0, 0.0], "没有选打印机"),
+            ("P", [100.5, 0.0], "偏移"),
+            ("P", [0.0, f32::NAN], "偏移"),
+            ("P", [f32::NEG_INFINITY, 0.0], "偏移"),
+        ] {
+            let error = remember_offset(&file, &offset_of(printer, offset_mm)).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidArgument.code());
+            assert!(error.message.contains(said), "{}", error.message);
+        }
+        assert!(!dir.join("settings.json").exists(), "什么也没写");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// 4 × 6 英寸的标签纸，203 dpi，四周各 3 mm（24 点）不能打。

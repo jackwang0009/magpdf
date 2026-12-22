@@ -18,6 +18,7 @@ use crate::region;
 use anyhow::{Context, Result};
 use magpdf_engine::batch::{self, BatchError, BatchReport, SerialBatch};
 use magpdf_engine::builtin::{self, BuiltinError};
+use magpdf_engine::calibration::{self, CalibrationError, CalibrationPage};
 use magpdf_engine::component::{CheckboxOptions, ComponentKind, ComponentSpec, OwnedValue};
 use magpdf_engine::edit::{
     Change, EditError, FontRequest, History, HitMode, LineText, ObjectId, ObjectStyle,
@@ -33,8 +34,8 @@ use magpdf_engine::scan_page::PageKind;
 use magpdf_engine::split::{self, Detected};
 use magpdf_ipc::messages::{
     BuiltinTemplate, CheckboxParams, ComponentParamValue, ComponentParams, DocInfo,
-    MAX_BLANK_PAGES, MAX_BLANK_SIDE_PT, OverlayBasePage, PrintCheck, PrintLayoutCheckParams,
-    PrintLayoutPreviewParams, PrintPreview, SaveMode, TemplatePreview,
+    MAX_BLANK_PAGES, MAX_BLANK_SIDE_PT, OverlayBasePage, PrintCheck, PrintLayoutCalibrationParams,
+    PrintLayoutCheckParams, PrintLayoutPreviewParams, PrintPreview, SaveMode, TemplatePreview,
 };
 use magpdf_print::barcode::{CheckError, check_page};
 use magpdf_print::layout::{Layout, LayoutError, LayoutInput, layout};
@@ -104,6 +105,8 @@ pub enum EngineError {
     Builtin(#[from] BuiltinError),
     #[error(transparent)]
     Overlay(#[from] OverlayError),
+    #[error(transparent)]
+    Calibration(#[from] CalibrationError),
 }
 
 /// 一条修改文档的操作。
@@ -573,6 +576,11 @@ pub enum Job {
     PrintCheck {
         params: PrintLayoutCheckParams,
         reply: Reply<PrintCheck>,
+    },
+    /// 打印校准页（`print.calibration`）：按纸张大小做一页，写到 `params.path`。和打开的文档无关。
+    PrintCalibration {
+        params: PrintLayoutCalibrationParams,
+        reply: Reply<()>,
     },
     /// 把这几页另存成新文件，回写出的字节数。
     ExtractPages {
@@ -1051,6 +1059,15 @@ impl EngineHandle {
         params: PrintLayoutCheckParams,
     ) -> std::result::Result<PrintCheck, EngineError> {
         self.ask(|reply| Job::PrintCheck { params, reply }).await
+    }
+
+    /// 按纸张做一页打印校准页，写到 `params.path`（见 [`magpdf_engine::calibration`]）。
+    pub async fn print_calibration(
+        &self,
+        params: PrintLayoutCalibrationParams,
+    ) -> std::result::Result<(), EngineError> {
+        self.ask(|reply| Job::PrintCalibration { params, reply })
+            .await
     }
 
     /// 在 `path` 写一份新的空白 PDF：`pages` 页，每页 `width`×`height`（pt）。
@@ -1639,6 +1656,9 @@ impl PdfiumState {
             }
             Job::PrintCheck { params, reply } => {
                 let _ = reply.send(self.print_check(&params));
+            }
+            Job::PrintCalibration { params, reply } => {
+                let _ = reply.send(self.print_calibration(&params));
             }
             Job::Style { doc_id, id, reply } => {
                 let _ = reply.send(self.find_mut(doc_id).and_then(|d| Ok(d.session.style(id)?)));
@@ -2718,6 +2738,23 @@ impl PdfiumState {
             size_mismatch: placed.size_mismatch,
             fit_scale: placed.fit_scale,
         })
+    }
+
+    /// 打印校准页（《接口协议》12.3 `print.calibration`）：按纸张大小做一页，写到 `params.path`（先写临时文件
+    /// 再换上去）。和打开的文档无关。
+    fn print_calibration(
+        &self,
+        params: &PrintLayoutCalibrationParams,
+    ) -> std::result::Result<(), EngineError> {
+        let page = CalibrationPage {
+            paper: params.paper,
+            printer: &params.printer,
+            paper_name: params.paper_name.as_deref(),
+            offset_mm: params.offset_mm,
+        };
+        let bytes = calibration::create(self.lib, &page)?;
+        write_replacing(std::path::Path::new(&params.path), &bytes).map_err(SaveError::Io)?;
+        Ok(())
     }
 }
 

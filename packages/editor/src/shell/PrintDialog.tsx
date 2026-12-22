@@ -12,6 +12,7 @@ import { BarcodeIssueList } from './BarcodeIssueList';
 import { checkHeadline, checkSignature, confirmMessage } from './barcodeCheck';
 import type { BarcodeIssue } from './barcodeCheck';
 import type { PrintHost } from './editorHost';
+import { PrintCalibration } from './PrintCalibration';
 import { PREVIEW_BOX_WIDTH, PrintPreviewPane } from './PrintPreviewPane';
 import type { BarcodeMark } from './PrintPreviewPane';
 import { resolveRange } from './printRange';
@@ -68,6 +69,8 @@ export interface PrintDialogProps {
   readonly pageSizes: readonly PageSize[];
   /** 内容放不下的格子叫什么（套打）：顶上提醒一下，不拦着打印 */
   readonly overflowing?: readonly string[];
+  /** 套打文档（有底图）：这台打印机还没记过偏移时“高级”自动展开，提一句先打校准页 */
+  readonly overlay?: boolean;
   /** 上次用的打印机：还在列表里就先选它，没有就选默认打印机 */
   readonly initialPrinter?: string | null;
   /** 开始打印了：用的是哪台打印机 */
@@ -86,8 +89,9 @@ function overflowMessage(names: readonly string[]): string {
 
 /**
  * 打印（《交互设计》6.3、方案 9.4）：左边是设置——打印机（带状态和驱动的“属性…”）、纸张、范围、份数、缩放、
- * 双面、颜色、批注，折叠的“高级”里是作为图像打印和打印偏移；右边是预览，按所选纸张和缩放把页面排在整张纸上，
- * 可以在要打的页之间翻页，页面超出打印机可打印区域的部分用红色斜线标出，页面和纸张不一样大时上面有黄色提示条。
+ * 双面、颜色、批注，折叠的“高级”里是作为图像打印和打印偏移，偏移旁边的“打印校准页…”展开校准那一小节（6.4，
+ * {@link PrintCalibration}）；右边是预览，按所选纸张和缩放把页面排在整张纸上，可以在要打的页之间翻页，页面超出
+ * 打印机可打印区域的部分用红色斜线标出，页面和纸张不一样大时上面有黄色提示条。
  * 预览下面是打印前条码检查：把要打的每一页按这套设置检查一遍，有问题的条码列出来，点一行预览翻到那一页、框出
  * 这个条码；有问题或者还没查完时点“打印”要再确认一次。
  * 点“打印”后对话框关掉，打印在任务进程里做，进度在状态栏。
@@ -100,6 +104,7 @@ export function PrintDialog({
   selectedPages,
   pageSizes,
   overflowing = [],
+  overlay = false,
   initialPrinter = null,
   onPrinterUsed,
   onClose,
@@ -119,6 +124,7 @@ export function PrintDialog({
     defaultFields(selectedPages.length > 1 ? 'selected' : 'all'),
   );
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [calibrationOpen, setCalibrationOpen] = useState(false);
   const [previewIndex, setPreviewIndex] = useState(0);
   const [drawn, setDrawn] = useState<DrawnPreview | null>(null);
   const [previewProblem, setPreviewProblem] = useState<string | null>(null);
@@ -214,6 +220,19 @@ export function PrintDialog({
       ? loaded.caps
       : null;
   const info = printers?.find((entry) => entry.name === printer) ?? null;
+
+  // 宿主能打校准页、能记偏移时才有“打印校准页…”
+  const calibrates = print.calibrate !== undefined && print.rememberOffset !== undefined;
+  // 套打文档、这台打印机还没记过偏移：“高级”自动展开，偏移旁边提一句先打校准页。换驱动设置时用之前问到的，
+  // 不会把用户收起的“高级”又展开
+  const suggestCalibration =
+    calibrates &&
+    overlay &&
+    loaded?.printer === printer &&
+    loaded.caps.remembered.offsetMm === null;
+  useEffect(() => {
+    if (suggestCalibration) setAdvancedOpen(true);
+  }, [suggestCalibration, printer]);
 
   const range = resolveRange(fields.range, fields.rangeText, {
     pageCount,
@@ -351,6 +370,18 @@ export function PrintDialog({
     setConfirming(false);
   }
 
+  /** 校准时记下了这台打印机的偏移：问到的能力里也改过来（不再提“先打一张校准页”） */
+  function offsetRemembered(name: string, offsetMm: [number, number]) {
+    setLoaded((before) =>
+      before?.printer === name
+        ? {
+            ...before,
+            caps: { ...before.caps, remembered: { ...before.caps.remembered, offsetMm } },
+          }
+        : before,
+    );
+  }
+
   async function openProperties() {
     if (printer === null || busy || propertiesBusy) return;
     setPropertiesBusy(true);
@@ -396,6 +427,12 @@ export function PrintDialog({
   const canPrint = !busy && check?.ok === true;
   const shownProblem = problem ?? (check && !check.ok ? check.problem : null);
   const advancedId = `${ids}-advanced`;
+  const calibrationId = `${ids}-calibration`;
+  // 校准页按所选纸张的大小做；驱动里的自定义尺寸不在纸张列表里，看预览用的那张纸
+  const chosenPaper = caps?.papers.find((paper) => paper.id === fields.paperId);
+  const paperSize: readonly [number, number] | null = chosenPaper
+    ? [chosenPaper.width, chosenPaper.height]
+    : (current?.paper ?? null);
 
   // 适合纸张、缩小过大的页面：选中的这一项后面写实际缩放了多少（预览按选的那一项排的）
   const scaleName = (choice: ScaleChoice) => {
@@ -781,9 +818,41 @@ export function PrintDialog({
                       />
                     </label>
                     <span className="mg-print-unit">mm</span>
+                    {calibrates ? (
+                      <button
+                        type="button"
+                        className="mg-print-calibrate"
+                        aria-expanded={calibrationOpen}
+                        aria-controls={calibrationId}
+                        onClick={() => setCalibrationOpen((open) => !open)}
+                      >
+                        {t.print.calibration.open}
+                      </button>
+                    ) : null}
                   </div>
+                  {suggestCalibration ? (
+                    <p className="mg-print-hint mg-print-suggest">{t.print.calibration.suggest}</p>
+                  ) : null}
                   <p className="mg-print-hint">{t.print.offsetHint}</p>
                 </div>
+              ) : null}
+              {calibrates ? (
+                <PrintCalibration
+                  id={calibrationId}
+                  shown={advancedOpen && calibrationOpen}
+                  print={print}
+                  printer={printer}
+                  toFile={info?.toFile ?? false}
+                  caps={caps}
+                  fields={fields}
+                  paper={paperSize}
+                  busy={busy}
+                  onBusy={setBusy}
+                  onProblem={setProblem}
+                  onStarted={(name) => onPrinterUsed?.(name)}
+                  onOffset={(x, y) => change({ offsetX: x, offsetY: y })}
+                  onRemembered={offsetRemembered}
+                />
               ) : null}
             </div>
           </div>

@@ -15,7 +15,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { mmToPt } from '../geometry';
 import { format, t } from '../i18n';
 import { BARCODE_CHECK_DELAY_MS, PrintDialog } from './PrintDialog';
-import type { PrintHost } from './editorHost';
+import type { CalibrationOptions, CalibrationRun, PrintHost } from './editorHost';
 
 declare global {
   // React 要求测试环境显式声明支持 act()
@@ -143,6 +143,13 @@ interface Setup {
   readonly initialPrinter?: string | null;
   /** 放不下的格子（套打） */
   readonly overflowing?: readonly string[];
+  /** 套打文档 */
+  readonly overlay?: boolean;
+  /** 给了宿主才能打校准页、记偏移；两个各怎么回答 */
+  readonly calibration?: {
+    readonly calibrate?: () => Promise<CalibrationRun | null>;
+    readonly remember?: () => Promise<void>;
+  };
 }
 
 function setup(options: Setup = {}) {
@@ -164,6 +171,8 @@ function setup(options: Setup = {}) {
   const starts: { documentId: string; pages: readonly number[]; settings: PrintSettings }[] = [];
   const checks: { documentId: string; page: number; settings: PrintSettings | null }[] = [];
   const used: string[] = [];
+  const calibrations: { settings: PrintSettings; options: CalibrationOptions }[] = [];
+  const offsetsRemembered: [string, [number, number]][] = [];
   let closed = 0;
   const print: PrintHost = {
     printers: () =>
@@ -197,6 +206,18 @@ function setup(options: Setup = {}) {
           },
         }
       : {}),
+    ...(options.calibration
+      ? {
+          calibrate: (settings: PrintSettings, calibration: CalibrationOptions) => {
+            calibrations.push({ settings, options: calibration });
+            return options.calibration!.calibrate?.() ?? Promise.resolve(null);
+          },
+          rememberOffset: (printer: string, offsetMm: [number, number]) => {
+            offsetsRemembered.push([printer, offsetMm]);
+            return options.calibration!.remember?.() ?? Promise.resolve();
+          },
+        }
+      : {}),
   };
   container = document.createElement('div');
   document.body.append(container);
@@ -215,6 +236,7 @@ function setup(options: Setup = {}) {
         }))}
         initialPrinter={initialPrinter}
         {...(options.overflowing ? { overflowing: options.overflowing } : {})}
+        {...(options.overlay === undefined ? {} : { overlay: options.overlay })}
         onPrinterUsed={(printer) => used.push(printer)}
         onClose={() => closed++}
       />,
@@ -294,6 +316,8 @@ function setup(options: Setup = {}) {
     starts,
     checks,
     used,
+    calibrations,
+    offsetsRemembered,
     closed: () => closed,
   };
 }
@@ -1702,5 +1726,342 @@ describe('打印对话框：条码有问题或者没查完时点“打印”要�
     await pages.answer(4, resultOf());
     expect(found.checks.map((call) => call.page)).toEqual([0, 1, 2, 2, 3, 4]);
     expect(found.checkHeadline()).toBe('有 1 个条码可能扫不出：');
+  });
+});
+
+/** 打印校准页那一小节的文字。 */
+const CAL = t.print.calibration;
+
+/** 一张在打的校准页：什么时候结束由测试说了算。 */
+function calibrationRun() {
+  const finished = deferred<boolean>();
+  let cancelled = 0;
+  const run: CalibrationRun = { finished: finished.promise, cancel: () => cancelled++ };
+  return { run, finished, cancelled: () => cancelled };
+}
+
+/** 打开对话框，展开“高级”和打印校准页。 */
+async function calibrating(options: Setup = {}) {
+  const found = setup({ calibration: {}, ...options });
+  await settle();
+  const advanced = () => found.view.querySelector<HTMLButtonElement>('.mg-print-advanced-toggle')!;
+  if (advanced().getAttribute('aria-expanded') !== 'true') act(() => advanced().click());
+  act(() => found.button(CAL.open).click());
+  const section = () => found.view.querySelector('.mg-print-calibration');
+  const measured = (label: string) =>
+    found.view.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
+  return {
+    ...found,
+    advanced,
+    section,
+    left: () => measured(CAL.measuredLeft),
+    top: () => measured(CAL.measuredTop),
+    /** 这一节里第一条写着的原因 */
+    reason: () => section()?.querySelector('.mg-print-error')?.textContent ?? null,
+    offsetValues: () => found.offsets().map((field) => field.value),
+  };
+}
+
+describe('打印对话框：打印校准页', () => {
+  it('宿主不能打校准页、记偏移时没有“打印校准页…”', async () => {
+    const found = setup();
+    await settle();
+    act(() => found.view.querySelector<HTMLButtonElement>('.mg-print-advanced-toggle')!.click());
+    expect(found.offsets()).toHaveLength(2);
+    expect(found.text()).not.toContain(CAL.open);
+    expect(found.view.querySelector('.mg-print-calibration')).toBeNull();
+  });
+
+  it('点“打印校准页…”展开这一小节，再点收起；收起“高级”也不丢填过的数', async () => {
+    const found = setup({ calibration: {} });
+    await settle();
+    const advanced = () =>
+      found.view.querySelector<HTMLButtonElement>('.mg-print-advanced-toggle')!;
+    const section = () => found.view.querySelector('.mg-print-calibration');
+    const left = () =>
+      found.view.querySelector<HTMLInputElement>(`input[aria-label="${CAL.measuredLeft}"]`)!;
+    act(() => advanced().click());
+    const toggle = () => found.button(CAL.open);
+    expect(toggle().getAttribute('aria-expanded')).toBe('false');
+    expect(section()).toBeNull();
+    act(() => toggle().click());
+    expect(toggle().getAttribute('aria-expanded')).toBe('true');
+    expect(section()!.id).toBe(toggle().getAttribute('aria-controls'));
+    expect(section()!.textContent).toContain(CAL.intro);
+    expect(section()!.textContent).toContain(format(CAL.verify, { mm: 20 }));
+    expect(left().value).toBe('20');
+    type(left(), '18');
+    act(() => toggle().click());
+    expect(section()).toBeNull();
+    act(() => toggle().click());
+    expect(left().value).toBe('18');
+    // 收起“高级”这一节跟着不见，再展开还开着、数还在
+    act(() => advanced().click());
+    expect(section()).toBeNull();
+    act(() => advanced().click());
+    expect(left().value).toBe('18');
+  });
+
+  it('打一张：交给宿主现在的打印机、驱动设置、纸张和偏移，别的写成固定的；对话框不关', async () => {
+    const running = calibrationRun();
+    const found = await calibrating({
+      calibration: { calibrate: () => Promise.resolve(running.run) },
+    });
+    // 份数写错了不耽误打校准页
+    type(found.input(t.print.copies), '0');
+    type(found.offsets()[0]!, '1.5');
+    type(found.offsets()[1]!, '-2');
+    act(() => found.button(CAL.print).click());
+    await settle();
+    expect(found.calibrations.map((call) => call.settings)).toEqual([
+      { ...OFFICE_SETTINGS, annotations: 'docOnly', offsetMm: [1.5, -2] },
+    ]);
+    expect(found.calibrations[0]!.options.toFile).toBe(false);
+    expect(found.used).toEqual(['Office']);
+    expect(found.closed()).toBe(0);
+    expect(found.starts).toEqual([]);
+  });
+
+  it('在打的时候写着“正在打印校准页…”，按钮灰着，能取消；打完恢复', async () => {
+    const running = calibrationRun();
+    const found = await calibrating({
+      calibration: { calibrate: () => Promise.resolve(running.run) },
+    });
+    act(() => found.button(CAL.print).click());
+    await settle();
+    expect(found.section()!.textContent).toContain(CAL.running);
+    expect(found.button(CAL.print).disabled).toBe(true);
+    // 对话框没有忙住，能关
+    expect(found.button(t.print.cancel).disabled).toBe(false);
+    act(() => found.button(CAL.stop).click());
+    expect(running.cancelled()).toBe(1);
+    running.finished.resolve(false);
+    await settle();
+    expect(found.section()!.textContent).not.toContain(CAL.running);
+    expect(found.button(CAL.print).disabled).toBe(false);
+    expect(found.alert()).toBeNull();
+  });
+
+  it('打不成：原因写在对话框底下，可以再打', async () => {
+    const running = calibrationRun();
+    const found = await calibrating({
+      calibration: { calibrate: () => Promise.resolve(running.run) },
+    });
+    act(() => found.button(CAL.print).click());
+    await settle();
+    running.finished.reject(new Error('打印机脱机'));
+    await settle();
+    expect(found.alert()).toBe(format(t.print.failed, { reason: '打印机脱机' }));
+    expect(found.section()!.textContent).not.toContain(CAL.running);
+    expect(found.button(CAL.print).disabled).toBe(false);
+  });
+
+  it('开始不了（主进程不收）：原因写在对话框底下，对话框留着', async () => {
+    const found = await calibrating({
+      calibration: { calibrate: () => Promise.reject(new Error('这台打印机脱机')) },
+    });
+    act(() => found.button(CAL.print).click());
+    await settle();
+    expect(found.alert()).toBe('这台打印机脱机');
+    expect(found.closed()).toBe(0);
+    expect(found.used).toEqual([]);
+    expect(found.button(CAL.print).disabled).toBe(false);
+  });
+
+  it('开着“存到哪里”时对话框忙着；打到文件时取消了选文件，什么也没发生', async () => {
+    const pending = deferred<CalibrationRun | null>();
+    const found = await calibrating({
+      initialPrinter: PDF.name,
+      calibration: { calibrate: () => pending.promise },
+    });
+    act(() => found.button(CAL.print).click());
+    expect(found.calibrations[0]!.options.toFile).toBe(true);
+    expect(found.button(CAL.print).disabled).toBe(true);
+    expect(found.button(t.print.cancel).disabled).toBe(true);
+    expect(found.button(t.print.start).disabled).toBe(true);
+    pending.resolve(null);
+    await settle();
+    expect(found.section()!.textContent).not.toContain(CAL.running);
+    expect(found.button(CAL.print).disabled).toBe(false);
+    expect(found.button(t.print.cancel).disabled).toBe(false);
+    expect(found.used).toEqual([]);
+    expect(found.alert()).toBeNull();
+  });
+
+  it('对话框关掉时告诉宿主（之后打不成由宿主弹提示）', async () => {
+    const running = calibrationRun();
+    const found = await calibrating({
+      calibration: { calibrate: () => Promise.resolve(running.run) },
+    });
+    act(() => found.button(CAL.print).click());
+    await settle();
+    const { watching } = found.calibrations[0]!.options;
+    expect(watching.aborted).toBe(false);
+    act(() => root?.unmount());
+    root = null;
+    expect(watching.aborted).toBe(true);
+  });
+
+  it('按钮灰着并写原因：纸张太小（留 0.5 mm 余量）、偏移写错了', async () => {
+    const small: PrinterPaper = { id: 300, name: '60×40', width: mmToPt(60), height: mmToPt(40) };
+    const rounded: PrinterPaper = {
+      id: 301,
+      name: '59.9×100',
+      width: mmToPt(59.9),
+      height: mmToPt(100),
+    };
+    const found = await calibrating({
+      caps: { Office: { ...OFFICE_CAPS, papers: [A4, small, rounded] } },
+    });
+    choose(found.select(t.print.paper), '300');
+    expect(found.button(CAL.print).disabled).toBe(true);
+    expect(found.reason()).toBe(format(CAL.problems.paperSmall, { mm: 60 }));
+    choose(found.select(t.print.paper), '301');
+    expect(found.button(CAL.print).disabled).toBe(false);
+    expect(found.reason()).toBeNull();
+    type(found.offsets()[0]!, '200');
+    expect(found.button(CAL.print).disabled).toBe(true);
+    expect(found.reason()).toBe(t.print.problems.offset);
+    expect(found.button(CAL.apply).disabled).toBe(true);
+  });
+
+  it('纸张是驱动里的自定义尺寸：按预览用的那张纸看大小', async () => {
+    const found = await calibrating({
+      caps: { Office: { ...OFFICE_CAPS, paperId: null } },
+      preview: () => Promise.resolve(previewOf({ paper: [mmToPt(50), mmToPt(80)] })),
+    });
+    await settle();
+    expect(found.button(CAL.print).disabled).toBe(true);
+    expect(found.reason()).toBe(format(CAL.problems.paperSmall, { mm: 60 }));
+  });
+
+  it('没有打印机时按钮灰着，写明先选打印机', async () => {
+    const found = await calibrating({ printers: [] });
+    expect(found.button(CAL.print).disabled).toBe(true);
+    expect(found.button(CAL.apply).disabled).toBe(true);
+    expect(found.reason()).toBe(CAL.problems.noPrinter);
+  });
+
+  it('算偏移：现在的偏移 + (20 − 量到的)，正负、小数都算对；填进偏移框，马上记给这台打印机', async () => {
+    const remembered = { paper: null, offsetMm: [1.5, -2] as [number, number] };
+    const found = await calibrating({ caps: { Office: { ...OFFICE_CAPS, remembered } } });
+    expect(found.offsetValues()).toEqual(['1.5', '-2']);
+    // 十字线离左边只有 18（打偏左 2 mm，X 要加 2），离上边 23.4（打偏下 3.4 mm，Y 要减 3.4）
+    type(found.left(), '18');
+    type(found.top(), '23.4');
+    act(() => found.button(CAL.apply).click());
+    await settle();
+    expect(found.offsetValues()).toEqual(['3.5', '-5.4']);
+    expect(found.offsetsRemembered).toEqual([['Office', [3.5, -5.4]]]);
+    expect(found.text()).toContain(format(t.print.advanced, { x: '3.5', y: '-5.4' }));
+    expect(found.section()!.textContent).toContain(format(CAL.applied, { x: '3.5', y: '-5.4' }));
+    // 量到的框回到 20：再点一下偏移不会又改一遍
+    expect([found.left().value, found.top().value]).toEqual(['20', '20']);
+    act(() => found.button(CAL.apply).click());
+    await settle();
+    expect(found.offsetValues()).toEqual(['3.5', '-5.4']);
+    // 改了偏移框，“已记到这台打印机”那一句不再写着
+    type(found.offsets()[0]!, '4');
+    expect(found.section()!.textContent).not.toContain('已记到');
+  });
+
+  it('量到的数没填、写错、算出来超出 ±100 mm：按钮灰着写原因，什么也不记', async () => {
+    const found = await calibrating();
+    type(found.left(), '');
+    expect(found.button(CAL.apply).disabled).toBe(true);
+    expect(found.reason()).toBe(CAL.problems.measured);
+    type(found.left(), '-3');
+    expect(found.button(CAL.apply).disabled).toBe(true);
+    expect(found.reason()).toBe(CAL.problems.measured);
+    // 95 + (20 − 10) = 105
+    type(found.left(), '10');
+    type(found.offsets()[0]!, '95');
+    expect(found.button(CAL.apply).disabled).toBe(true);
+    expect(found.reason()).toBe(CAL.problems.outOfRange);
+    act(() => found.button(CAL.apply).click());
+    await settle();
+    expect(found.offsetsRemembered).toEqual([]);
+    expect(found.offsetValues()).toEqual(['95', '0']);
+    type(found.left(), '16');
+    expect(found.button(CAL.apply).disabled).toBe(false);
+    expect(found.reason()).toBeNull();
+  });
+
+  it('记不下来：偏移照样填上，原因写在对话框底下', async () => {
+    const found = await calibrating({
+      calibration: { remember: () => Promise.reject(new Error('磁盘满了')) },
+    });
+    type(found.left(), '19');
+    act(() => found.button(CAL.apply).click());
+    await settle();
+    expect(found.offsetValues()).toEqual(['1', '0']);
+    expect(found.alert()).toBe(format(CAL.notRemembered, { reason: '磁盘满了' }));
+    expect(found.section()!.textContent).not.toContain('已记到');
+  });
+
+  it('在量到的框里按回车是算偏移，不把文档打出来', async () => {
+    const found = await calibrating();
+    type(found.left(), '18');
+    const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+    act(() => {
+      found.left().dispatchEvent(enter);
+    });
+    await settle();
+    // 默认动作（提交表单，也就是“打印”）拦下了
+    expect(enter.defaultPrevented).toBe(true);
+    expect(found.offsetValues()).toEqual(['2', '0']);
+    expect(found.starts).toEqual([]);
+  });
+
+  it('套打文档、这台打印机还没记过偏移：“高级”自动展开，提一句先打校准页；记下之后不提了', async () => {
+    const found = setup({ overlay: true, calibration: {} });
+    await settle();
+    expect(found.offsets()).toHaveLength(2);
+    expect(found.text()).toContain(CAL.suggest);
+    // 校准那一小节不自动展开
+    expect(found.view.querySelector('.mg-print-calibration')).toBeNull();
+    act(() => found.button(CAL.open).click());
+    act(() => found.button(CAL.apply).click());
+    await settle();
+    expect(found.offsetsRemembered).toEqual([['Office', [0, 0]]]);
+    expect(found.text()).not.toContain(CAL.suggest);
+  });
+
+  it('记过偏移（哪怕是 0）、不是套打文档、宿主不能打校准页：不自动展开，也不提', async () => {
+    const zero = { paper: null, offsetMm: [0, 0] as [number, number] };
+    const cases: Setup[] = [
+      { overlay: true, calibration: {}, caps: { Office: { ...OFFICE_CAPS, remembered: zero } } },
+      { overlay: false, calibration: {} },
+      { overlay: true },
+    ];
+    for (const [index, options] of cases.entries()) {
+      const found = setup(options);
+      await settle();
+      expect(found.offsets(), `第 ${index + 1} 种`).toEqual([]);
+      expect(found.text()).not.toContain(CAL.suggest);
+      act(() => root?.unmount());
+      root = null;
+      container?.remove();
+    }
+  });
+
+  it('收起了自动展开的“高级”：改驱动设置不会又展开；换一台没记过的打印机才展开', async () => {
+    const found = setup({ overlay: true, calibration: {}, properties: 'bmV3' });
+    await settle();
+    const advanced = () =>
+      found.view.querySelector<HTMLButtonElement>('.mg-print-advanced-toggle')!;
+    act(() => advanced().click());
+    expect(found.offsets()).toEqual([]);
+    act(() => found.button(t.print.properties).click());
+    await settle();
+    expect(found.capabilityCalls).toEqual([
+      ['Office', null],
+      ['Office', 'bmV3'],
+    ]);
+    expect(advanced().getAttribute('aria-expanded')).toBe('false');
+    choose(found.select(t.print.printer), 'Label');
+    await settle();
+    expect(advanced().getAttribute('aria-expanded')).toBe('true');
+    expect(found.text()).toContain(CAL.suggest);
   });
 });

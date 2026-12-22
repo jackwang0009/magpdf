@@ -100,6 +100,9 @@ export function createEngineHost(): EngineSession | null {
     // 打印前条码检查：一页一页地问，打印对话框里用，按网格拆分之后也自动查新文档
     printCheck: (params) => invoke<PrintCheck>('print_check', { params }),
     startPrint: (params) => invoke<number | null>('print_start', { params }),
+    // 打印校准页也是任务进程里的任务；量过之后只记打印偏移（记着的纸张不动）
+    calibratePrint: (params) => invoke<number | null>('print_calibrate', { params }),
+    rememberPrinterOffset: (params) => invoke('printer_remember_offset', { params }),
     cancelJob: (jobId) => invoke('cancel_job', { jobId }),
     // 关于和诊断包：都在主进程里做（不经引擎）。保存的位置是主进程弹的对话框里选的，要附的文档按引擎编号找，
     // 界面不传路径

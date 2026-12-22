@@ -406,6 +406,34 @@ export const zhCN = {
     offsetX: 'X',
     offsetY: 'Y',
     offsetHint: '向右、向下为正，单位 mm。只在打印时生效，不改文档；主要用于套打。',
+    /** “高级”里的打印校准页（《交互设计》6.4） */
+    calibration: {
+      /** 打印偏移旁边的按钮：在对话框里展开这一小节 */
+      open: '打印校准页…',
+      intro: '先用白纸打一张校准页。用尺量十字线到纸边的距离，或者把它叠在预印单据上对着光看。',
+      print: '打印校准页',
+      running: '正在打印校准页…',
+      /** 和对话框的“取消”分开：停掉这次打印，对话框不关 */
+      stop: '取消打印',
+      measured: '量到的：',
+      measuredLeft: '十字线离纸的左边',
+      measuredTop: '离上边',
+      apply: '算出偏移',
+      applied: '打印偏移改成了 X {x}、Y {y} mm，已记到这台打印机。',
+      notRemembered: '打印偏移已经填好，但没能记到这台打印机：{reason}',
+      verify: '可以再打一张核对：十字线离左边、上边都是 {mm} mm 就对了。',
+      /** 套打文档、这台打印机还没记过偏移 */
+      suggest: '套打前建议先打一张校准页',
+      sent: '校准页已送到打印机',
+      /** 打到文件时“已保存”后面说的名字（主进程“另存为”里默认填的） */
+      fileName: '打印校准页',
+      problems: {
+        noPrinter: '先选一台打印机',
+        paperSmall: '纸张太小，打不了校准页：宽和高都要在 {mm} mm 以上',
+        measured: '把量到的两个数填上（mm，不能是负数）',
+        outOfRange: '算出来的偏移超出了 ±100 mm，看看量到的数有没有写错',
+      },
+    },
     preview: '打印预览',
     previewAlt: '第 {n} 页的打印预览',
     previewLoading: '正在生成预览…',

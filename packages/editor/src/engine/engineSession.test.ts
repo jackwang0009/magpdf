@@ -11,6 +11,7 @@ import type {
   OverlayBaseCut,
   OverlayBasePage,
   PageInsertParams,
+  PrintCalibrateParams,
   PrintCheck,
   PrintCheckParams,
   PrintPreview,
@@ -20,6 +21,7 @@ import type {
   PrinterCapabilities,
   PrinterCapabilitiesParams,
   PrinterInfo,
+  PrinterOffsetParams,
   PrinterPropertiesParams,
   SplitGridParams,
 } from '@magpdf/protocol';
@@ -2563,6 +2565,156 @@ describe('EngineSession：打印', () => {
     const none = await attached({ cancelJob: () => Promise.resolve() });
     expect(none.session.print).toBeUndefined();
     expect(none.session.cancelJob).toBeUndefined();
+  });
+
+  /** 打印的五个命令之外，再接上打校准页、记偏移。 */
+  function calibrationOptions(jobId: number | null = 51) {
+    const { calls, options } = printOptions();
+    const calibrate = [] as PrintCalibrateParams[];
+    const remember = [] as PrinterOffsetParams[];
+    return {
+      calls,
+      calibrate,
+      remember,
+      options: {
+        ...options,
+        calibratePrint: (params: PrintCalibrateParams) => {
+          calibrate.push(params);
+          return Promise.resolve(jobId);
+        },
+        rememberPrinterOffset: (params: PrinterOffsetParams) => {
+          remember.push(params);
+          return Promise.resolve();
+        },
+      } satisfies Partial<EngineSessionOptions>,
+    };
+  }
+
+  /** 对话框开着的样子；`close` 是关掉它。 */
+  function watching(toFile = false) {
+    const controller = new AbortController();
+    return { options: { toFile, watching: controller.signal }, close: () => controller.abort() };
+  }
+
+  it('打校准页、记偏移两个都给了才有这两项；打印照旧', async () => {
+    const { options } = calibrationOptions();
+    const { rememberPrinterOffset: _remember, ...noRemember } = options;
+    const one = await attached(noRemember);
+    expect(one.session.print).toBeDefined();
+    expect(one.session.print!.calibrate).toBeUndefined();
+    expect(one.session.print!.rememberOffset).toBeUndefined();
+    const { calibratePrint: _calibrate, ...noCalibrate } = options;
+    const other = await attached(noCalibrate);
+    expect(other.session.print!.calibrate).toBeUndefined();
+    expect(other.session.print!.rememberOffset).toBeUndefined();
+    const both = await attached(options);
+    expect(both.session.print!.calibrate).toBeDefined();
+    expect(both.session.print!.rememberOffset).toBeDefined();
+  });
+
+  it('打校准页：设置原样交给主进程，状态栏记一页的进度；做完说校准页已送到打印机', async () => {
+    const { calibrate, options } = calibrationOptions(51);
+    const { engine, store, session } = await attached(options);
+    const run = await session.print!.calibrate!(settings, watching().options);
+    expect(calibrate).toEqual([{ settings }]);
+    expect(store.getState().runningJob).toEqual({ jobId: 51, kind: 'print', done: 0, total: 1 });
+    engine.transport.emit(EVENT.JOB_DONE, { jobId: 51, kind: 'print', document: null, pages: 1 });
+    await expect(run!.finished).resolves.toBe(true);
+    expect(store.getState().runningJob).toBeNull();
+    expect(store.getState().statusMessage?.text).toBe(t.print.calibration.sent);
+    expect(store.getState().documentOrder).toEqual(['engine-1']);
+  });
+
+  it('打到文件的做完了说“已保存”', async () => {
+    const { options } = calibrationOptions(52);
+    const { engine, store, session } = await attached(options);
+    const run = await session.print!.calibrate!(settings, watching(true).options);
+    engine.transport.emit(EVENT.JOB_DONE, { jobId: 52, kind: 'print', document: null, pages: 1 });
+    await run!.finished;
+    expect(store.getState().statusMessage?.text).toBe(
+      format(t.host.saved, { name: t.print.calibration.fileName }),
+    );
+  });
+
+  it('打到文件时用户取消了存到哪里：得到 null，不记进度', async () => {
+    const { options } = calibrationOptions(null);
+    const { store, session } = await attached(options);
+    expect(await session.print!.calibrate!(settings, watching(true).options)).toBeNull();
+    expect(store.getState().runningJob).toBeNull();
+    expect(store.getState().statusMessage).toBeNull();
+  });
+
+  it('取消：按任务编号调 cancel_job，结果是 false，状态栏写已取消打印，不弹错误', async () => {
+    const { calls, options } = calibrationOptions(53);
+    const { engine, store, session, notices } = await attached(options);
+    const run = await session.print!.calibrate!(settings, watching().options);
+    run!.cancel();
+    expect(calls.cancelled).toEqual([53]);
+    const before = notices.length;
+    engine.transport.emit(EVENT.JOB_FAILED, {
+      jobId: 53,
+      kind: 'print',
+      message: '已取消',
+      cancelled: true,
+    });
+    await expect(run!.finished).resolves.toBe(false);
+    expect(store.getState().statusMessage?.text).toBe(t.print.cancelled);
+    expect(notices.slice(before)).toEqual([]);
+  });
+
+  it('打不成：对话框开着时原因只交给它（提示框会被挡住），关了就照常弹提示', async () => {
+    const failed = (jobId: number) => ({
+      jobId,
+      kind: 'print' as const,
+      message: '打印机脱机',
+      cancelled: false,
+    });
+    const open = calibrationOptions(54);
+    const first = await attached(open.options);
+    const run = await first.session.print!.calibrate!(settings, watching().options);
+    const before = first.notices.length;
+    first.engine.transport.emit(EVENT.JOB_FAILED, failed(54));
+    await expect(run!.finished).rejects.toThrow('打印机脱机');
+    expect(first.notices.slice(before)).toEqual([]);
+
+    const closed = calibrationOptions(55);
+    const second = await attached(closed.options);
+    const dialog = watching();
+    const later = await second.session.print!.calibrate!(settings, dialog.options);
+    later!.finished.catch(() => undefined);
+    dialog.close();
+    second.engine.transport.emit(EVENT.JOB_FAILED, failed(55));
+    expect(second.notices.at(-1)).toEqual({
+      kind: 'error',
+      message: format(t.print.failed, { reason: '打印机脱机' }),
+    });
+  });
+
+  it('任务在命令返回之前就结束了：结果照样给，状态栏还是校准页那一句', async () => {
+    const { options } = calibrationOptions();
+    const { engine, store, session } = await attached({
+      ...options,
+      calibratePrint: () => {
+        engine.transport.emit(EVENT.JOB_DONE, {
+          jobId: 56,
+          kind: 'print',
+          document: null,
+          pages: 1,
+        });
+        return Promise.resolve(56);
+      },
+    });
+    const run = await session.print!.calibrate!(settings, watching().options);
+    await expect(run!.finished).resolves.toBe(true);
+    expect(store.getState().runningJob).toBeNull();
+    expect(store.getState().statusMessage?.text).toBe(t.print.calibration.sent);
+  });
+
+  it('记偏移交给 printer_remember_offset', async () => {
+    const { remember, options } = calibrationOptions();
+    const { session } = await attached(options);
+    await session.print!.rememberOffset!('Office', [1.5, -2]);
+    expect(remember).toEqual([{ printer: 'Office', offsetMm: [1.5, -2] }]);
   });
 });
 

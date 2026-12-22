@@ -9,7 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use magpdf_ipc::messages::PrinterMemory;
+use magpdf_ipc::messages::{ErrorCode, PrinterMemory, RpcError};
 use magpdf_print::check::MAX_OFFSET_MM;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -69,6 +69,16 @@ pub(crate) enum SettingsError {
     Invalid(String),
     #[error("设置没能保存：{0}")]
     Io(#[from] io::Error),
+}
+
+/// 给界面的错误：值不合法是参数不合法，写不进文件是写入失败。
+impl From<SettingsError> for RpcError {
+    fn from(error: SettingsError) -> Self {
+        match error {
+            SettingsError::Invalid(message) => ErrorCode::InvalidArgument.error_with(message),
+            SettingsError::Io(_) => ErrorCode::WriteFailed.error_with(error.to_string()),
+        }
+    }
 }
 
 /// `printers`：以打印机名为键，记每台打印机的打印偏移和上次的纸张（《文件私有数据格式规范》9.6）。

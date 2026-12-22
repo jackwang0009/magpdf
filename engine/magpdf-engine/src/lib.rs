@@ -6,6 +6,7 @@ mod amount_component;
 mod barcode_component;
 pub mod batch;
 pub mod builtin;
+pub mod calibration;
 mod checkbox;
 pub mod component;
 mod date_component;

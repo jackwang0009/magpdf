@@ -30,6 +30,8 @@ fn main() {
             "print_preview",
             "print_check",
             "print_start",
+            "print_calibrate",
+            "printer_remember_offset",
             "cancel_job",
             "acknowledge_close_request",
             "confirm_exit",

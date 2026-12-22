@@ -21,9 +21,9 @@
 //!   （[`crate::batch_job`]），结果作为新的草稿文档打开。`batch.prepare`、`page.extract` 要写文件，界面不能直接调；
 //!   检查和预览用的 `batch.check`、`split.detect` 照常转发。
 //! - 命令 `printers_list`、`printer_capabilities`、`printer_properties`、`print_preview`、`print_check`、
-//!   `print_start`：打印（[`crate::printing`]）。打印机、驱动设置和“属性”对话框都是主进程问的，预览和打印前的
-//!   条码检查请引擎做，打印在任务进程里做（进度、取消和别的任务一样）。`print.preview`、`print.check` 要的纸张和
-//!   可打印区域是主进程问好的，界面不能直接调。
+//!   `print_start`、`print_calibrate`、`printer_remember_offset`：打印（[`crate::printing`]）。打印机、驱动设置和
+//!   “属性”对话框都是主进程问的，预览和打印前的条码检查请引擎做，打印在任务进程里做（进度、取消和别的任务一样）。
+//!   `print.preview`、`print.check`、`print.calibration` 要的纸张（和可打印区域）是主进程问好的，界面不能直接调。
 //! - 命令 `acknowledge_close_request`、`confirm_exit`：用户要关窗时主进程先不关，发 Tauri 事件
 //!   [`CLOSE_REQUESTED_EVENT`] 让界面问要不要保存，界面同意了才关（[`on_window_event`]）。
 //! - 命令 `settings_get`、`settings_set`：偏好设置（`%APPDATA%\MagPDF\settings.json`，[`crate::settings`]）。
@@ -57,9 +57,10 @@ use magpdf_ipc::messages::{
     DocCreateBlankParams, DocCreateBuiltinParams, DocCreateOverlayParams, DocExportTemplateParams,
     DocInfo, DocSaveResult, DocSaved, EngineFailed, EngineRestored, ErrorCode, MAX_BLANK_PAGES,
     OverlayBase, OverlayBaseCut, OverlayBasePage, OverlayBasePageParams, PageExtractResult,
-    PrintCheck, PrintCheckParams, PrintPreview, PrintPreviewParams, PrintStartParams,
-    PrinterCapabilities, PrinterCapabilitiesParams, PrinterInfo, PrinterPropertiesParams, RpcError,
-    SplitGridParams, TemplatePreview, event, method,
+    PrintCalibrateParams, PrintCheck, PrintCheckParams, PrintPreview, PrintPreviewParams,
+    PrintStartParams, PrinterCapabilities, PrinterCapabilitiesParams, PrinterInfo,
+    PrinterOffsetParams, PrinterPropertiesParams, RpcError, SplitGridParams, TemplatePreview,
+    event, method,
 };
 use magpdf_ipc::shm::ShmError;
 use serde::Deserialize;
@@ -76,7 +77,7 @@ use crate::diagnostics;
 use crate::dropped_files;
 use crate::leftover::{self, Leftover, RecoverableDocument};
 use crate::printing::{self, PrintSpool};
-use crate::settings::{Settings, SettingsError, SettingsFile, SettingsPatch};
+use crate::settings::{Settings, SettingsFile, SettingsPatch};
 use crate::shared_tiles::{self, FillError, SharedTile, SharedTiles};
 use crate::stamp_library::{self, StampLibrary};
 use crate::template_library::{
@@ -252,6 +253,7 @@ fn forwardable(name: &str) -> bool {
         || name == method::BATCH_PREPARE
         || name == method::PRINT_PREVIEW
         || name == method::PRINT_CHECK
+        || name == method::PRINT_CALIBRATION
         || name == method::TILE_FETCH)
 }
 
@@ -450,6 +452,27 @@ async fn print_start(
     let engine =
         engine_bin().map_err(|error| ErrorCode::Internal.error_with(format!("{error:#}")))?;
     printing::print_start(app, window, engine, params).await
+}
+
+/// 打一张打印校准页（[`PrintCalibrateParams`]），返回任务编号；打印到文件时用户取消了选文件，返回 `null`。
+#[tauri::command]
+async fn print_calibrate(
+    app: AppHandle,
+    window: WebviewWindow,
+    params: PrintCalibrateParams,
+) -> Result<Option<u32>, RpcError> {
+    let engine =
+        engine_bin().map_err(|error| ErrorCode::Internal.error_with(format!("{error:#}")))?;
+    printing::print_calibrate(app, window, engine, params).await
+}
+
+/// 记下这台打印机的打印偏移（不动记着的纸张）。
+#[tauri::command]
+async fn printer_remember_offset(
+    shell: State<'_, Shell>,
+    params: PrinterOffsetParams,
+) -> Result<(), RpcError> {
+    printing::printer_remember_offset(&shell, &params)
 }
 
 /// 新建文档：`template_id` 有值时从模板新建（这时 `blank` 必须是空）；否则按 `blank` 建空白文档，`blank` 也没有
@@ -676,10 +699,7 @@ fn settings_get(shell: State<'_, Shell>) -> Settings {
 /// 改几项偏好设置，写进 settings.json，返回改完的设置。撤销步数、恢复文件间隔变了时告诉引擎。
 #[tauri::command]
 async fn settings_set(shell: State<'_, Shell>, patch: SettingsPatch) -> Result<Settings, RpcError> {
-    let settings = shell.settings.set(&patch).map_err(|error| match error {
-        SettingsError::Invalid(message) => ErrorCode::InvalidArgument.error_with(message),
-        SettingsError::Io(_) => ErrorCode::WriteFailed.error_with(error.to_string()),
-    })?;
+    let settings = shell.settings.set(&patch)?;
     if patch.touches_engine() {
         shell
             .supervisor
@@ -1347,6 +1367,8 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
             print_preview,
             print_check,
             print_start,
+            print_calibrate,
+            printer_remember_offset,
             cancel_job,
             acknowledge_close_request,
             confirm_exit,
@@ -1443,6 +1465,7 @@ mod tests {
             "batch.prepare",
             "print.preview",
             "print.check",
+            "print.calibration",
             "tile.fetch",
             "bench.echo",
             "bench.stall",

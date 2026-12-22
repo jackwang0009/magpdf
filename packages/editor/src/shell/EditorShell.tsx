@@ -6,6 +6,7 @@ import { runBenchmark } from '../canvas/benchmark';
 import type { BenchmarkResult } from '../canvas/benchmark';
 import { canvasRegistry } from '../canvas/canvasController';
 import { createMockDocument } from '../document/mockDocument';
+import { hasBackdrop } from '../document/fieldOrder';
 import { overflowingNames } from '../document/fillFields';
 import { describeError } from '../engine/transport';
 import { format, t } from '../i18n';
@@ -1044,6 +1045,7 @@ export function EditorShell({
               overflowing={
                 doc?.snapshot.id === printTarget.id ? overflowingNames(doc.snapshot.pages) : []
               }
+              overlay={doc?.snapshot.id === printTarget.id && doc.snapshot.pages.some(hasBackdrop)}
               initialPrinter={lastPrinter.current}
               onPrinterUsed={(printer) => {
                 lastPrinter.current = printer;

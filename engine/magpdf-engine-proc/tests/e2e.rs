@@ -9630,3 +9630,53 @@ async fn boxed_text_field_names_and_tab_order_over_the_pipe() {
     drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 打印校准页（《接口协议》12.3 `print.calibration`）：按给的纸张大小写出一页 PDF；纸太小、偏移超范围报参数
+/// 不合法，说明直接写给用户，不写文件。
+#[tokio::test]
+async fn a_calibration_page_is_written_over_the_pipe() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let dir = std::env::temp_dir().join(format!("magpdf-calibration-e2e-{}", engine.session));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("校准页.pdf");
+    let (width, height) = (mm_to_pt(100.0), mm_to_pt(150.0));
+    let request = |path: &std::path::Path, paper: [f64; 2], offset: [f64; 2]| {
+        json!({
+            "path": path,
+            "paper": paper,
+            "printer": "标签机",
+            "paperName": null,
+            "offsetMm": offset,
+        })
+    };
+    engine
+        .call(
+            method::PRINT_CALIBRATION,
+            request(&path, [width, height], [1.5, -2.0]),
+        )
+        .await;
+    let doc_id = open_path(&mut engine, &path.to_string_lossy()).await;
+    let sizes = page_sizes(&mut engine, doc_id).await;
+    assert_eq!(sizes.len(), 1);
+    assert!((sizes[0].0 - width).abs() < 0.01 && (sizes[0].1 - height).abs() < 0.01);
+
+    let refused_path = dir.join("太小.pdf");
+    for (paper, offset, said) in [
+        ([mm_to_pt(50.0), height], [0.0, 0.0], "60 mm"),
+        ([width, height], [0.0, 101.0], "偏移"),
+    ] {
+        let error = engine
+            .call_err(
+                method::PRINT_CALIBRATION,
+                request(&refused_path, paper, offset),
+            )
+            .await;
+        assert_eq!(error["code"], ErrorCode::InvalidArgument.code(), "{error}");
+        assert!(error["message"].as_str().unwrap().contains(said), "{error}");
+        assert!(!refused_path.exists());
+    }
+
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}

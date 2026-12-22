@@ -2054,6 +2054,8 @@ dependencies = [
  "image",
  "magpdf-components",
  "magpdf-content",
+ "magpdf-ipc",
+ "magpdf-print",
  "magpdf-text",
  "pdfium-sys",
  "serde",

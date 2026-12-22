@@ -301,6 +301,34 @@ export interface PrintHost {
    * （引擎同一时间只做一件事，A4 的一页要零点几秒）。宿主没有这一项时打印对话框里没有条码检查，打印照旧。
    */
   check?(documentId: string, page: number, settings: PrintSettings | null): Promise<PrintCheck>;
+  /**
+   * 打一张打印校准页（《交互设计》6.4）：用 `settings` 里的打印机、驱动设置、纸张、颜色、标签模式和偏移（别的
+   * 设置主进程不管），和打印一样在任务进程里做，进度在 store 的 `runningJob`。打到文件的打印机用户在“存到哪里”
+   * 那一步取消了，得到 null。开始不了时拒绝。做完、取消由宿主在状态栏说。宿主没有这一项和
+   * {@link rememberOffset} 时，打印对话框里没有“打印校准页”。
+   */
+  calibrate?(settings: PrintSettings, options: CalibrationOptions): Promise<CalibrationRun | null>;
+  /** 记下这台打印机的打印偏移（X、Y，mm，向右、向下为正），记着的纸张不动。记不下时拒绝。 */
+  rememberOffset?(printer: string, offsetMm: [number, number]): Promise<void>;
+}
+
+/** 打校准页时要告诉宿主的（{@link PrintHost.calibrate}）。 */
+export interface CalibrationOptions {
+  /** 这台打印机把文档存成文件：做完时说“已保存”，不说“送到打印机” */
+  readonly toFile: boolean;
+  /**
+   * 打印对话框关掉时中止。没中止时打不成的原因只经 {@link CalibrationRun.finished} 告诉对话框（它是模态的，弹的
+   * 提示框会被挡在后面）；中止了就由宿主照常弹提示。
+   */
+  readonly watching: AbortSignal;
+}
+
+/** 在打的一张校准页。 */
+export interface CalibrationRun {
+  /** 任务结束：做完是 true，取消了是 false；没打成时拒绝，原因可以直接显示。 */
+  readonly finished: Promise<boolean>;
+  /** 取消这次打印。对话框开着时状态栏上的“取消”点不到。 */
+  cancel(): void;
 }
 
 export interface TemplateEntry {

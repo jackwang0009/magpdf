@@ -2851,6 +2851,53 @@ button.mg-history-step:not(:disabled):hover {
 .mg-print-offset input {
   width: 72px;
 }
+.mg-print-calibrate,
+.mg-print-calibration button {
+  flex: none;
+  height: var(--mg-row-height);
+}
+/* “套打前建议先打一张校准页”：比别的小字显眼一点 */
+.mg-print-hint.mg-print-suggest {
+  color: var(--mg-text);
+}
+/* 打印校准页（“高级”里展开的一小节） */
+.mg-print-calibration {
+  display: grid;
+  gap: 6px;
+  margin: 6px 0 0 16px;
+  padding: 8px;
+  border: 1px solid var(--mg-line);
+  border-radius: 3px;
+}
+.mg-print-calibration-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+/* “量到的”：两个框上下对齐，第二个排在第一个下面 */
+.mg-print-calibration-measured {
+  display: grid;
+  grid-template-columns: repeat(4, max-content);
+  align-items: center;
+  gap: 4px 6px;
+}
+.mg-print-calibration-measured > label {
+  display: grid;
+  grid-column: 2 / -1;
+  grid-template-columns: subgrid;
+  align-items: center;
+}
+.mg-print-calibration-measured > label > :first-child {
+  justify-self: end;
+}
+.mg-print-calibration input {
+  width: 64px;
+}
+/* 盖过 .mg-print-hint 的淡色 */
+.mg-print-calibration .mg-print-error {
+  color: var(--mg-danger);
+}
 .mg-print-right {
   display: grid;
   align-content: start;

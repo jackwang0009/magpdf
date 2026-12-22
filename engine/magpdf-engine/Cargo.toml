@@ -12,6 +12,10 @@ pdfium-sys.workspace = true
 magpdf-content.workspace = true
 magpdf-components.workspace = true
 magpdf-text.workspace = true
+# 打印校准页（calibration.rs）：十字线的位置、纸张下限和协议里的常量一致，纸张、偏移的检查和主进程同一份。
+# magpdf-print 用默认特性（纯计算，不带 PDFium 那一部分）
+magpdf-ipc.workspace = true
+magpdf-print.workspace = true
 image.workspace = true
 thiserror.workspace = true
 time.workspace = true
