@@ -1111,14 +1111,22 @@ impl<'lib> Session<'lib> {
     /// PDFium 重新生成内容流时只重写改过的那几条流，每个对象写回它原来所在的那条，流和流在 `/Contents`
     /// 里的先后不变；摘下再插回的对象也还记着原来那条流（公开接口改不了）。所以对象分在几条流里时，
     /// 跨流调层级页面上看着对，写下来的还是原来的先后，存盘再打开就变回去了。
+    ///
+    /// Form（置入的组件、内容组）自己不画颜色，不能比：刚置入的读不出颜色，重新解析出来的是图形状态里的默认黑色。
+    /// 换成比里面的东西，同样大小的两个章叠在一起也分得出来。
     fn order_written(&self, page: usize) -> Result<bool> {
+        let look = |o: &PageObject<'_>| {
+            let rounded = |v: f32| (v * 10.0).round() as i64;
+            let bounds = o
+                .bounds()
+                .map(|b| [b.left, b.bottom, b.right, b.top].map(rounded));
+            let colors = (o.kind() != ObjectKind::Form).then(|| (o.fill_color(), o.stroke_color()));
+            (o.kind(), bounds, colors)
+        };
         let signature = |object: Option<PageObject<'_>>| {
             object.map(|o| {
-                let rounded = |v: f32| (v * 10.0).round() as i64;
-                let bounds = o
-                    .bounds()
-                    .map(|b| [b.left, b.bottom, b.right, b.top].map(rounded));
-                (o.kind(), bounds, o.fill_color(), o.stroke_color())
+                let inside: Vec<_> = o.form_objects().map(|child| look(&child)).collect();
+                (look(&o), inside)
             })
         };
         let kept = self.doc.keep_page(page)?;
@@ -6419,6 +6427,66 @@ mod tests {
                 .map(|z| page.object(z).unwrap().fill_color().unwrap())
                 .collect();
             assert_eq!(fills, [DARK, GREEN, RED, BLUE]);
+        });
+    }
+
+    /// 页上有刚置入的组件时调层级：原来的内容之间、同一段里的照样能调，不因为组件的颜色读法不同误报；两个同样大小、
+    /// 内容不同的组件分在两段里，挪不过去的仍然拒绝，不会看着换了、存下来没换。
+    #[test]
+    fn placed_components_do_not_block_reordering() {
+        use pdfium_sys::Document;
+
+        with_session(|session| {
+            {
+                let page = session.doc.page(0).unwrap();
+                for left in [10.0, 20.0] {
+                    let path = PageObject::new_path(left, 10.0).unwrap();
+                    path.line_to(left + 40.0, 10.0).unwrap();
+                    path.line_to(left + 40.0, 30.0).unwrap();
+                    path.close_path().unwrap();
+                    path.set_path_fill(true, false).unwrap();
+                    page.insert_object_at(path, page.object_count()).unwrap();
+                }
+                page.generate_content().unwrap();
+            }
+            let ids: Vec<ObjectId> = session.objects(0).unwrap().iter().map(|o| o.id).collect();
+            let [_, first, second] = ids[..] else {
+                panic!("三个对象：{ids:?}")
+            };
+            let place = |session: &mut Session<'_>, text: &str| {
+                let spec = text_spec(text, 12.0);
+                session.place_component(0, &spec, (60.0, 150.0)).unwrap().0
+            };
+            let left = place(session, "AB");
+            let right = place(session, "BA");
+            let order = |session: &mut Session<'_>| -> Vec<ObjectId> {
+                session.objects(0).unwrap().iter().map(|o| o.id).collect()
+            };
+
+            session.reorder(&[first], ZOrder::Forward).unwrap();
+            assert_eq!(order(session)[1..], [second, first, left, right]);
+
+            // 两个组件是先后放上去的，各在一段内容流里：现在还写不下来，原样拒绝
+            let before = order(session);
+            assert!(matches!(
+                session.reorder(&[left], ZOrder::Front),
+                Err(EditError::ReorderAcrossStreams { page: 0 })
+            ));
+            assert_eq!(order(session), before);
+            // 两个组件左上角在一处，靠内容分出谁在上面
+            let looks = |page: &pdfium_sys::Page<'_>| -> Vec<(i32, Option<String>)> {
+                (0..page.object_count())
+                    .map(|z| {
+                        let object = page.object(z).unwrap();
+                        let left = object.bounds().unwrap().left.round() as i32;
+                        (left, ComponentSpec::read(&object).map(|spec| spec.content))
+                    })
+                    .collect()
+            };
+            let shown = looks(&session.doc.keep_page(0).unwrap());
+            let saved = session.save_full().unwrap();
+            let reopened = Document::load_bytes(session.lib, saved.bytes.to_vec(), None).unwrap();
+            assert_eq!(looks(&reopened.page(0).unwrap()), shown);
         });
     }
 
