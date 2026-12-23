@@ -18,6 +18,7 @@ pub mod overlay;
 pub mod pages;
 pub mod pairs;
 pub mod reader;
+pub mod repair;
 pub mod writer;
 
 pub use filter::{

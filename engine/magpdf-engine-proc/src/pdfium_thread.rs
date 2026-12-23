@@ -2441,7 +2441,8 @@ impl PdfiumState {
                 .iter()
                 .enumerate()
                 .map(|(index, &page)| {
-                    let (width, height) = doc.page_size(page).map_err(failed)?;
+                    // 类型写错、又补不了的页 PDFium 打不开（见 `magpdf_engine::prepare`）：给个 A4，别让整份文档打不开
+                    let (width, height) = doc.page_size(page).unwrap_or((595.0, 842.0));
                     Ok(PageShape {
                         page_id: page,
                         index,
@@ -2459,17 +2460,26 @@ impl PdfiumState {
                     let Some(index) = order.iter().position(|&p| p == page) else {
                         return Err(EngineError::NoPage { doc_id, page_id });
                     };
-                    let geometry = doc.page_geometry(page).map_err(failed)?;
+                    let (width, height, detail) = match doc.page_geometry(page) {
+                        Ok(geometry) => (
+                            geometry.width,
+                            geometry.height,
+                            Some(PageDetail {
+                                rotation: geometry.rotation,
+                                visible: geometry.bounds,
+                            }),
+                        ),
+                        // 打不开的坏页同上
+                        Err(_) if doc.page_size(page).is_err() => (595.0, 842.0, None),
+                        Err(error) => return Err(failed(error)),
+                    };
                     Ok(PageShape {
                         page_id: page,
                         index,
-                        width: geometry.width,
-                        height: geometry.height,
+                        width,
+                        height,
                         fidelity: fidelity(page),
-                        detail: Some(PageDetail {
-                            rotation: geometry.rotation,
-                            visible: geometry.bounds,
-                        }),
+                        detail,
                     })
                 })
                 .collect::<std::result::Result<Vec<_>, EngineError>>()?,

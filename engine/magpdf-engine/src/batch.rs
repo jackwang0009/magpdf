@@ -314,8 +314,9 @@ pub fn generate(
     mut progress: impl FnMut(u32, u32) -> bool,
 ) -> Result<Generated, BatchError> {
     batch.validate()?;
-    let source = std::sync::Arc::new(source);
-    let src = Document::load_shared(lib, std::sync::Arc::clone(&source), None)?;
+    // 内容组借页面资源、坏页要先补好（见 [`crate::prepare`]）；底图那一份用补好的同一份字节
+    let src = crate::prepare::load(lib, std::sync::Arc::new(source), None)?;
+    let source = src.shared_bytes().unwrap_or_default();
     let out = Document::create(lib)?;
     struct Prepared {
         width: f32,

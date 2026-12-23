@@ -241,6 +241,8 @@ impl Session<'_> {
         if at.is_some_and(|(x, y)| !(x.is_finite() && y.is_finite())) {
             return Err(argument("位置要是数"));
         }
+        // 坏页打不开，先查写不写得了
+        self.writable(page)?;
         let geometry = self.doc.page_geometry(page)?;
         let mut placement = in_place(&clip.geometry, &geometry)?;
         if let Some((x, y)) = at {
@@ -290,6 +292,8 @@ impl Session<'_> {
         }
         // 这一页从没改过时，核对不过可以给原来的内容套一层 `q … Q` 再试
         let mut may_wrap = !self.fenced.contains(&page) && !self.untangled.contains(&page);
+        // 打开时补不了的（加了密等）往这一页上什么都写不了
+        self.writable(page)?;
         // 生成过内容流的页，要删的早删了；没生成过的，连试着加东西（`fence`）都会删
         if may_wrap && Streams::of(&self.export_page(page)?)?.forms_need_page_resources() {
             return Err(changed());

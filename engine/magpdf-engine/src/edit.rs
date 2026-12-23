@@ -24,7 +24,7 @@ use magpdf_content::pdf::object::{PdfObject, PdfStreamRef};
 use magpdf_content::pdf::ocg::reveal_view_layers;
 use magpdf_content::pdf::overlay::{OverlayLayerError, register};
 use magpdf_content::pdf::pages::{PageInfo, walk_pages};
-use magpdf_ipc::messages::{GroupInfo, LineDash};
+use magpdf_ipc::messages::{GroupInfo, LineDash, TransformLabel};
 use pdfium_sys::{
     Bitmap, ClipBoxes, DetachedObject, Document, Library, Matrix, ObjectKind, Page, PageGeometry,
     PageObject, Rect, RenderOptions, Rgba, SaveFlags,
@@ -773,6 +773,8 @@ pub struct Session<'lib> {
     fenced: BTreeSet<usize>,
     /// 这份打开的文档的编号（进程里不重复）：剪贴板靠它认出是不是粘回了同一份文档（见 [`clipboard`]）。
     instance: u64,
+    /// 打开时补过什么、哪些地方不能改（见 [`crate::prepare`]）。
+    source: crate::prepare::Source,
 }
 
 impl std::fmt::Debug for Session<'_> {
@@ -822,8 +824,9 @@ impl<'lib> Session<'lib> {
         Ok(Self::from_document(lib, Document::create(lib)?))
     }
 
-    /// 接管一份已经打开的文档。
+    /// 接管一份已经打开的文档。里面有改了会画坏的东西时换成补好的那一份（见 [`crate::prepare`]）。
     pub fn from_document(lib: &'lib Library, doc: Document<'lib>) -> Self {
+        let (doc, source) = crate::prepare::prepare(lib, doc);
         let file_pages = doc.page_count();
         Self {
             lib,
@@ -851,6 +854,7 @@ impl<'lib> Session<'lib> {
             untangled: BTreeSet::new(),
             fenced: BTreeSet::new(),
             instance: INSTANCES.fetch_add(1, Ordering::Relaxed),
+            source,
         }
     }
 
@@ -1019,17 +1023,53 @@ impl<'lib> Session<'lib> {
             return Ok(*known);
         }
         // 页号越界直接返回错误，不记为保真结论。
-        let _ = self.doc.page_size(page)?;
-        let verdict = match self.imported.get(&page) {
-            Some(&(source, at)) => self.imports[source].verdict(self.lib, at, None, None)?,
+        if page >= self.doc.page_count() {
+            self.doc.page_size(page)?;
+        }
+        // 不能写的页不用比，有坏页的文件比了还会让进程中止
+        let verdict = match self.write_block(page)? {
+            Some(reason) => Some(reason),
             None => {
-                self.original
-                    .verdict(self.lib, page, self.password.as_deref(), Some(&self.doc))?
+                // 打不开的页同样返回错误，不记结论
+                let _ = self.doc.page_size(page)?;
+                match self.imported.get(&page) {
+                    Some(&(source, at)) => {
+                        self.imports[source].verdict(self.lib, at, None, None)?
+                    }
+                    None => self.original.verdict(
+                        self.lib,
+                        page,
+                        self.password.as_deref(),
+                        Some(&self.doc),
+                    )?,
+                }
             }
         };
         self.fidelity.insert(page, verdict);
         self.new_verdicts.push((page, verdict));
         Ok(verdict)
+    }
+
+    /// 这一页的内容流为什么不能写（加东西、改东西都一样）：打开时补不了的内容组、坏页。见 [`crate::prepare`]。
+    fn write_block(&mut self, page: usize) -> Result<Option<&'static str>> {
+        if self.source.read_only {
+            return Ok(Some(crate::prepare::BROKEN));
+        }
+        if self.source.check_each
+            && page < self.doc.page_count()
+            && !self.imported.contains_key(&page)
+            && !self.source.checked.contains(&page)
+        {
+            if crate::prepare::breaks(self.export_page(page)?) {
+                self.source.blocked.insert(page);
+            }
+            self.source.checked.insert(page);
+        }
+        Ok(self
+            .source
+            .blocked
+            .contains(&page)
+            .then_some(crate::prepare::BORROWED))
     }
 
     /// 这一页已经有的校验结论，不做校验。外层的 `None` 表示还没有校验过。
@@ -1055,7 +1095,7 @@ impl<'lib> Session<'lib> {
         let label = transforms::move_label([matrix]);
         let targets = self.targets(ids)?;
         let moves: Vec<(ObjectId, Matrix)> = targets.into_iter().map(|id| (id, matrix)).collect();
-        let atoms = self.transform_atoms(&moves, &stays, &clips)?;
+        let atoms = self.transform_atoms(&moves, &stays, &clips, TransformLabel::Transform)?;
         self.commit(label, atoms)
     }
 
@@ -1331,6 +1371,7 @@ impl<'lib> Session<'lib> {
         at: (f32, f32),
     ) -> Result<(ObjectId, Change)> {
         spec.validate().map_err(EditError::Component)?;
+        self.writable(page)?;
         // 一页最多一个序号组件（《组件参数定义》2.3）；放上去之后，这一页引用了 {n}、{N} 的组件跟着变
         let follow = match spec.serial_vars() {
             Some(vars) => {
@@ -1403,6 +1444,7 @@ impl<'lib> Session<'lib> {
         image: ImageAsset,
         at: (f32, f32),
     ) -> Result<(ObjectId, Change)> {
+        self.writable(page)?;
         let geometry = self.doc.page_geometry(page)?;
         self.place_object(
             page,
@@ -1561,6 +1603,7 @@ impl<'lib> Session<'lib> {
     /// 只能叠加内容的页上也能加；换掉打开时就有的文字层要改原有内容，那样的页不行。
     /// 返回文字层的对象编号。
     pub fn set_ocr_layer(&mut self, page: usize, layer: &OcrLayer) -> Result<(ObjectId, Change)> {
+        self.writable(page)?;
         self.doc.release_pages(KEPT_PAGES);
         let (mut atom, id, added) = self.ocr_layer_atom(page, layer)?;
         let mut log = ChangeLog::default();
@@ -1592,6 +1635,7 @@ impl<'lib> Session<'lib> {
         let mut atoms = Vec::with_capacity(layers.len());
         let mut added = Vec::new();
         for (page, layer) in layers {
+            self.writable(*page)?;
             let (atom, id, new) = self.ocr_layer_atom(*page, layer)?;
             atoms.push(atom);
             if new {
@@ -1835,8 +1879,9 @@ impl<'lib> Session<'lib> {
                 self.order.len()
             )));
         }
-        let source =
-            Document::load_shared(self.lib, Arc::clone(&bytes), None).map_err(EditError::Source)?;
+        let source = Document::load_shared(self.lib, bytes, None).map_err(EditError::Source)?;
+        // 那份文件里有改了会画坏的东西时用补好的那一份，保真校验也和它比
+        let (source, blocked) = crate::prepare::imported(self.lib, source);
         let count = source.page_count();
         let chosen: Vec<usize> = match pages {
             Some(pages) => pages.to_vec(),
@@ -1852,12 +1897,16 @@ impl<'lib> Session<'lib> {
             )));
         }
         let from = self.imports.len();
-        self.imports.push(Original::new(Some(bytes), count));
+        self.imports
+            .push(Original::new(source.shared_bytes(), count));
         let first = self.doc.page_count();
         for (i, &page) in chosen.iter().enumerate() {
             // 中途失败的话，已经复制进来的页没排进页序，和删掉的页一样留在 PDFium 的文档里
             self.doc.import_page(&source, page)?;
             self.imported.insert(first + i, (from, page));
+            if blocked.contains(&page) {
+                self.source.blocked.insert(first + i);
+            }
         }
         let mut after = self.order.clone();
         after.splice(at..at, first..first + chosen.len());
@@ -2014,14 +2063,18 @@ impl<'lib> Session<'lib> {
     pub fn save_incremental(
         &self,
     ) -> std::result::Result<crate::save::Saved, crate::save::SaveError> {
+        // 打开时补过的话，底子还是磁盘上那一份
         let base = self
             .saved_bytes
             .clone()
+            .or_else(|| self.source.original.clone())
             .or_else(|| self.doc.shared_bytes())
             .ok_or_else(|| {
                 crate::save::SaveError::NotIncremental("文档不是从文件打开的".to_owned())
             })?;
         let touched = self.touched_pages();
+        let patched = self.doc.shared_bytes();
+        let repaired = self.source.original.as_ref().zip(patched.as_ref());
         crate::save::incremental_save(
             self.lib,
             &self.doc,
@@ -2030,6 +2083,11 @@ impl<'lib> Session<'lib> {
             self.page_edits(&touched),
             self.merge_from(),
             self.password.as_deref(),
+            repaired.map(|(original, patched)| crate::save::Repaired {
+                original,
+                patched,
+                record: &self.source.record,
+            }),
         )
     }
 
@@ -2612,10 +2670,33 @@ impl<'lib> Session<'lib> {
         Ok(())
     }
 
+    /// 往内容流里写的步骤（转页面、裁剪、改页序不写）要那一页写得了（见 [`Session::write_block`]）。
+    fn ensure_writable(&mut self, atom: &Atom) -> Result<()> {
+        let page = match atom {
+            Atom::Insert { slot, .. } => slot.0,
+            _ => match atom.changed_objects(true).first() {
+                Some(&id) => self.locate(id)?.0,
+                None => return Ok(()),
+            },
+        };
+        self.writable(page)
+    }
+
+    fn writable(&mut self, page: usize) -> Result<()> {
+        match self.write_block(page)? {
+            Some(reason) => Err(EditError::PageNotEditable { page, reason }),
+            None => Ok(()),
+        }
+    }
+
     /// 正向（`forward` 为真）或反向执行一步，并把变化记进 `log`。
     fn apply(&mut self, atom: &mut Atom, forward: bool, log: &mut ChangeLog) -> Result<()> {
         for &id in atom.changed_objects(forward) {
             self.ensure_unlocked(id)?;
+        }
+        // 撤销不用查：做得了的那一步才记得下来
+        if forward {
+            self.ensure_writable(atom)?;
         }
         self.prepare_streams(atom, forward)?;
         match atom {

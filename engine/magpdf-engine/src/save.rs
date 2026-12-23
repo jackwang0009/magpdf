@@ -44,6 +44,7 @@ use magpdf_content::content::parser::{Element, StreamParser, name_decode};
 use magpdf_content::pdf::object::{PdfDict, PdfObject};
 use magpdf_content::pdf::overlay::{OverlayLayerError, register};
 use magpdf_content::pdf::pages::walk_pages;
+use magpdf_content::pdf::repair::{PRUNED, Record};
 use magpdf_content::pdf::writer::IncrementalWriter;
 use magpdf_content::rewrite::{
     merge_color_spaces, merge_resources, reachable_objects, save_reachable,
@@ -165,9 +166,101 @@ pub fn full_save(
     Err(SaveError::SelfCheck)
 }
 
+/// 打开时补过的文件（[`crate::prepare`]）：增量保存时，补的对象只有改过内容的页用得到时才写。
+#[derive(Debug, Clone, Copy)]
+pub struct Repaired<'a> {
+    /// 磁盘上原来的字节。
+    pub original: &'a Arc<Vec<u8>>,
+    /// PDFium 打开的补过的字节。
+    pub patched: &'a Arc<Vec<u8>>,
+    pub record: &'a Record,
+}
+
+impl Repaired<'_> {
+    /// 这次用不着写的补过的对象（PDFium 的对象号）：这次会话没有改它，`old`（保存的底子）里还是磁盘上原来的样子，
+    /// 改过内容的页也用不到。
+    fn unused(
+        &self,
+        old: &PdfDocument,
+        new: &PdfDocument,
+        numbering: &Numbering,
+        edits: PageEdits<'_>,
+    ) -> Result<BTreeSet<u32>, SaveError> {
+        let load = |bytes: &Arc<Vec<u8>>| {
+            PdfDocument::load_shared(Arc::clone(bytes))
+                .map_err(|_| SaveError::NotIncremental("原文件读不了".to_owned()))
+        };
+        let original = load(self.original)?;
+        let patched = load(self.patched)?;
+        let mut touched = edits.touched.clone();
+        touched.extend(self.lost(&patched, new, edits.order));
+        let needed = self.record.needed(&touched, edits.order.is_some());
+        let unused = |number: u32| {
+            let target = numbering.renumbered.get(&number).copied().unwrap_or(number);
+            let unchanged = match (patched.object(number), new.object(number)) {
+                (Some(before), Some(now)) => same_object(&patched, &before, new, &now),
+                _ => false,
+            };
+            unchanged
+                && match (original.object(number), old.object(target)) {
+                    (Some(before), Some(now)) => same_object(&original, &before, old, &now),
+                    (None, None) => true,
+                    _ => false,
+                }
+        };
+        Ok(self
+            .record
+            .objects
+            .iter()
+            .copied()
+            .filter(|number| !needed.contains(number) && unused(*number))
+            .collect())
+    }
+
+    /// 页面资源里会被删的几类少了东西、换了指向的页：PDFium 改别的页时也可能动到几页共用的资源，这样的页当改过。
+    fn lost(
+        &self,
+        patched: &PdfDocument,
+        new: &PdfDocument,
+        order: Option<&[usize]>,
+    ) -> BTreeSet<usize> {
+        let before = walk_pages(patched);
+        let after = walk_pages(new);
+        let entries = |doc: &PdfDocument, resources: Option<&PdfDict>, key: &[u8]| {
+            doc.resolve(resources.and_then(|resources| resources.get(key)))
+                .and_then(|entries| entries.as_dict().cloned())
+                .unwrap_or_default()
+        };
+        self.record
+            .pages()
+            .filter(|&page| {
+                let at = match order {
+                    None => Some(page),
+                    Some(order) => order.iter().position(|&p| p == page),
+                };
+                // 删掉的页不管
+                let Some(at) = at else {
+                    return false;
+                };
+                let (Some(Some(was)), Some(Some(now))) = (before.get(page), after.get(at)) else {
+                    return true;
+                };
+                PRUNED.iter().any(|key| {
+                    let now = entries(new, now.resources.as_ref(), key);
+                    entries(patched, was.resources.as_ref(), key)
+                        .iter()
+                        .any(|(name, value)| now.get(name).is_none_or(|other| !same(value, other)))
+                })
+            })
+            .collect()
+    }
+}
+
 /// 增量保存（见本模块开头）：`base` 是磁盘上那份文件现在的字节（打开时读进来的，或者上次存盘写出去的），
 /// `numbering` 是上次增量保存留下的（没有就用默认值）。返回 `base` 加上追加的一节；什么都没改时原样返回
-/// `base`。写出来的字节要能用 PDFium 打开、页数对得上。`edits`、`merge` 同 [`full_save`]。
+/// `base`。写出来的字节要能用 PDFium 打开、页数对得上。`edits`、`merge` 同 [`full_save`]；`repaired` 是打开时
+/// 补过的文件。
+#[allow(clippy::too_many_arguments)]
 pub fn incremental_save(
     lib: &Library,
     doc: &Document<'_>,
@@ -176,9 +269,11 @@ pub fn incremental_save(
     edits: PageEdits<'_>,
     merge: Option<Merge>,
     password: Option<&str>,
+    repaired: Option<Repaired<'_>>,
 ) -> Result<Saved, SaveError> {
     let written = written_in_order(doc, edits, merge)?;
-    let (bytes, appended, numbering) = append_changes(base, &written, numbering)?;
+    let (bytes, appended, numbering) =
+        append_changes(base, &written, numbering, repaired.as_ref(), edits)?;
     let opens = Document::load_shared(lib, Arc::clone(&bytes), password)
         .is_ok_and(|reopened| pages_match(doc, edits.order, &reopened));
     if !opens {
@@ -427,10 +522,14 @@ fn inherited(doc: &PdfDocument, page: &PdfDict, key: &[u8]) -> Option<PdfObject>
 ///
 /// 写好之后用读写层再读一遍：交叉引用不用重建就接得上（原文件本来接得上的话），PDFium 引用得到的对象
 /// 都找得到，追加的对象读出来就是写进去的值。不对就是 [`SaveError::SelfCheck`]。
+///
+/// `repaired`：打开时补过的对象里用不着的不写（[`Repaired::unused`]）；写的对象引用到磁盘上还没有的，一起写。
 pub fn append_changes(
     base: &Arc<Vec<u8>>,
     written: &Arc<Vec<u8>>,
     numbering: &Numbering,
+    repaired: Option<&Repaired<'_>>,
+    edits: PageEdits<'_>,
 ) -> Result<(Arc<Vec<u8>>, usize, Numbering), SaveError> {
     let not = |reason: &str| SaveError::NotIncremental(reason.to_owned());
     let old = PdfDocument::load_shared(Arc::clone(base)).map_err(|_| not("原文件读不了"))?;
@@ -469,10 +568,24 @@ pub fn append_changes(
     writer.allocate_from(fresh);
     let mut appended = Vec::new();
     let mut targets = Vec::with_capacity(reachable.len());
-    for number in reachable {
+    let mut unused = match repaired {
+        Some(repaired) => repaired.unused(&old, &new, &numbering, edits)?,
+        None => BTreeSet::new(),
+    };
+    // 从小到大
+    let mut queue: Vec<u32> = reachable.into_iter().rev().collect();
+    let mut visited = BTreeSet::new();
+    while let Some(number) = queue.pop() {
+        if unused.contains(&number) || !visited.insert(number) {
+            continue;
+        }
         let Some(mut object) = new.object(number) else {
             continue;
         };
+        let mut referenced = Vec::new();
+        if !unused.is_empty() {
+            references(&object, &mut referenced);
+        }
         if !numbering.renumbered.is_empty() {
             renumber(&mut object, &numbering.renumbered);
         }
@@ -486,6 +599,12 @@ pub fn append_changes(
             None => writer.insert(target, new.generation(number), object.clone()),
         }
         appended.push((target, object));
+        for next in referenced {
+            let target = numbering.renumbered.get(&next).copied().unwrap_or(next);
+            if old.object(target).is_none() && unused.remove(&next) {
+                queue.push(next);
+            }
+        }
     }
     if appended.is_empty() {
         return Ok((Arc::clone(base), 0, numbering));
@@ -509,6 +628,20 @@ pub fn append_changes(
         return Err(SaveError::SelfCheck);
     }
     Ok((bytes, appended.len(), numbering))
+}
+
+/// 对象里写着的间接引用的对象号。
+fn references(root: &PdfObject, found: &mut Vec<u32>) {
+    let mut inner = vec![root];
+    while let Some(object) = inner.pop() {
+        match object {
+            PdfObject::Ref(number, _) => found.push(*number),
+            PdfObject::Array(items) => inner.extend(items),
+            PdfObject::Dict(dict) => inner.extend(dict.iter().map(|(_, value)| value)),
+            PdfObject::Stream(stream) => inner.extend(stream.dict.iter().map(|(_, value)| value)),
+            _ => {}
+        }
+    }
 }
 
 /// 把对象里的间接引用按 `map` 换号。

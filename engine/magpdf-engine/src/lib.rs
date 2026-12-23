@@ -22,6 +22,7 @@ pub mod optimize;
 pub mod overlay;
 #[cfg(test)]
 mod overlay_tests;
+pub mod prepare;
 pub mod roundtrip;
 pub mod save;
 pub mod scan_page;

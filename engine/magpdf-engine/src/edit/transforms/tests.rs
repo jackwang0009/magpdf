@@ -989,14 +989,16 @@ fn a_gradient_cut_by_text_only_moves_with_its_text() {
             refusal(session.transform_each(&[(vec![gradient], down)], TransformLabel::Flip)),
             GRADIENT_CUT
         );
-        // 和文字用了不同的矩阵
-        assert_eq!(
-            refusal(session.transform_each(
-                &[(vec![text], down), (vec![gradient], shift(0.0, -20.0))],
-                TransformLabel::Align,
-            )),
-            GRADIENT_CUT
-        );
+        // 和文字用了不同的矩阵：对齐、分布时本来就一起选着，说法不一样
+        for label in [TransformLabel::Align, TransformLabel::Distribute] {
+            assert_eq!(
+                refusal(session.transform_each(
+                    &[(vec![text], down), (vec![gradient], shift(0.0, -20.0))],
+                    label,
+                )),
+                "用文字剪切的对象和剪它的文字不能分开对齐、分布，没有改"
+            );
+        }
         assert_eq!(
             state(&session),
             before,
@@ -1084,7 +1086,12 @@ fn a_gradient_on_an_unreadable_page_stays_put() {
         let stays = session.stays_in(&clips, &moves).unwrap();
         assert!(stays.contains(&gradient));
         assert_eq!(
-            refusal(session.ensure_moves_keep_clips(&clips, &moves, &stays)),
+            refusal(session.ensure_moves_keep_clips(
+                &clips,
+                &moves,
+                &stays,
+                TransformLabel::Transform
+            )),
             GRADIENT_UNREADABLE
         );
     });

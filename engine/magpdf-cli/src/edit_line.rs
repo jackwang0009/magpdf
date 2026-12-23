@@ -30,7 +30,8 @@ pub struct EditLineArgs {
 
 pub fn run(lib: &Library, args: EditLineArgs) -> Result<()> {
     anyhow::ensure!(args.page >= 1, "页码从 1 开始");
-    let doc = Document::load_file(lib, &args.file, None)
+    let bytes = std::fs::read(&args.file).with_context(|| format!("读 {}", args.file.display()))?;
+    let doc = magpdf_engine::prepare::load(lib, std::sync::Arc::new(bytes), None)
         .with_context(|| format!("打开 {}", args.file.display()))?;
     let req = EditRequest::line(args.page - 1, args.line, args.text.clone());
     let outcome = edit_line(&doc, &req).with_context(|| "改字失败")?;

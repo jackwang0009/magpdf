@@ -25,6 +25,7 @@ use magpdf_engine::edit::{
 use magpdf_engine::image_component::{ImageAsset, ImageKind, SealPicture, SeamEdge};
 use magpdf_engine::ocr_layer::{OcrLayer, OcrLayerLine};
 use magpdf_engine::overlay::{BaseCut, OverlayError};
+use magpdf_engine::prepare;
 use magpdf_engine::save::SaveError;
 use magpdf_engine::scan_page::PageKind;
 use magpdf_ipc::frame::{self, Incoming};
@@ -2495,6 +2496,14 @@ fn map_engine_error(e: EngineError) -> RpcError {
         error.data = code.error_with(source.to_string()).data;
         return error;
     }
+    // 打开时补不了的页连添加都不行，不能说“只能叠加内容”
+    if let EngineError::Edit(edit @ EditError::PageNotEditable { reason, .. }) = &e
+        && (*reason == prepare::BORROWED || *reason == prepare::BROKEN)
+    {
+        let mut error = RpcError::new(ErrorCode::PageOverlayOnly, *reason);
+        error.data = ErrorCode::PageOverlayOnly.error_with(edit.to_string()).data;
+        return error;
+    }
     // 原因是写给用户看的（界面直接显示 message）：放在 message 里，不放 data.detail
     if let EngineError::Edit(
         edit @ (EditError::Text(_)
@@ -2769,6 +2778,25 @@ mod tests {
                 "原因在 message 里，不放 data：{mapped:?}"
             );
         }
+    }
+
+    #[test]
+    fn pages_that_cannot_be_written_say_so_in_the_message() {
+        for reason in [prepare::BORROWED, prepare::BROKEN] {
+            let error = EditError::PageNotEditable { page: 0, reason };
+            let mapped = map_engine_error(EngineError::Edit(error));
+            assert_eq!(mapped.code, ErrorCode::PageOverlayOnly.code());
+            assert_eq!(mapped.message, reason);
+        }
+        // 别的只能叠加内容的页照旧
+        let error = EditError::PageNotEditable {
+            page: 0,
+            reason: "这一页的内容流与别处共用",
+        };
+        assert_eq!(
+            map_engine_error(EngineError::Edit(error)).message,
+            ErrorCode::PageOverlayOnly.error().message
+        );
     }
 
     /// 内容组拆不开：4004，原因（写给用户看的）放在 `message` 里；不是内容组、对象不在、这一页不能改各用各的码。

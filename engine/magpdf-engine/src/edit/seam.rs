@@ -209,6 +209,7 @@ impl Session<'_> {
         let stamp_height =
             f64::from(width) * f64::from(picture.height()) / f64::from(picture.width());
         for &page in pages {
+            self.writable(page)?;
             self.check_seam_fits(page, stamp_height, top)?;
         }
 

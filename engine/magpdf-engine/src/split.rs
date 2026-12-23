@@ -146,7 +146,7 @@ pub fn split(
     mut progress: impl FnMut(usize, usize) -> bool,
 ) -> Result<Split, SplitError> {
     grid.validate()?;
-    let src = Document::load_shared(lib, std::sync::Arc::new(source), None)?;
+    let src = crate::prepare::load(lib, std::sync::Arc::new(source), None)?;
     let mut plans = Vec::with_capacity(src.page_count());
     for index in 0..src.page_count() {
         let page = src.page(index)?;

@@ -16,6 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use magpdf_content::map::{Detail, ObjKind, PageMap};
+use magpdf_ipc::messages::TransformLabel;
 use pdfium_sys::{DetachedObject, Matrix, ObjectKind, TextRenderMode};
 
 use super::{EditError, KEPT_PAGES, ObjectId, Result, Session, page_ids};
@@ -32,6 +33,8 @@ pub(super) const EDIT_CLIPPED: &str = "这段文字是用别的文字剪出来�
 pub(super) const REBUILD_CLIPPED: &str = "这个组件是用文字剪出来的，改了会丢掉剪切，没有改";
 /// 单独变换渐变字的渐变。
 const GRADIENT_CUT: &str = "这块渐变是用文字剪出来的，和那行文字一起选中再移动";
+/// 对齐、分布把文字剪切和剪它的文字各挪各的（这时本来就一起选着，上面两句不对）。
+const ARRANGED_APART: &str = "用文字剪切的对象和剪它的文字不能分开对齐、分布，没有改";
 /// 页面解释不下去，看不出渐变是不是用文字剪的。
 const GRADIENT_UNREADABLE: &str =
     "这一页的内容流解释不了，看不出这块渐变是不是用文字剪出来的，没有改";
@@ -278,18 +281,22 @@ impl Session<'_> {
     }
 
     /// 变换之前查：渐变的剪切留不住的拒绝；剪别人的文字动了、被它剪的对象没有一起同样地动，剪切会丢，也拒绝。
+    /// `label` 是这次变换做什么用的，只影响拒绝时的说法。
     pub(super) fn ensure_moves_keep_clips(
         &mut self,
         clips: &TextClips,
         moves: &[(ObjectId, Matrix)],
         stays: &BTreeSet<ObjectId>,
+        label: TransformLabel,
     ) -> Result<()> {
         let changed = changing(moves);
+        let arranging = matches!(label, TransformLabel::Align | TransformLabel::Distribute);
+        let apart = |message| refuse(if arranging { ARRANGED_APART } else { message });
         // 渐变先查，说得更具体
         if clips.known().any(|clipped| {
             clipped.shading && changed.contains_key(&clipped.id) && !clipped.follows(&changed)
         }) {
-            return Err(refuse(GRADIENT_CUT));
+            return Err(apart(GRADIENT_CUT));
         }
         for &id in stays.iter().filter(|id| changed.contains_key(id)) {
             let (page, z) = self.locate(id)?;
@@ -305,7 +312,7 @@ impl Session<'_> {
         if clips.known().any(|clipped| {
             !clipped.follows(&changed) && clipped.texts().any(|text| changed.contains_key(&text))
         }) {
-            return Err(refuse(MOVE_CLIP_TEXT));
+            return Err(apart(MOVE_CLIP_TEXT));
         }
         Ok(())
     }

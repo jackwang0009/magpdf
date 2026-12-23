@@ -149,7 +149,8 @@ impl<'lib> Base<'lib> {
     pub fn open(lib: &'lib Library, bytes: Vec<u8>) -> Result<Self, OverlayError> {
         match detect(&bytes).ok_or(OverlayError::Format)? {
             Format::Pdf => {
-                let doc = Document::load_bytes(lib, bytes, None).map_err(load_error)?;
+                let doc = crate::prepare::load(lib, std::sync::Arc::new(bytes), None)
+                    .map_err(load_error)?;
                 if doc.page_count() == 0 {
                     return Err(OverlayError::Damaged);
                 }

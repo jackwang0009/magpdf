@@ -78,6 +78,8 @@ impl Session<'_> {
 
     /// 原来的内容末尾留着没关上的剪切时，在它外面套 `q … Q`。
     pub(super) fn fence(&mut self, page: usize) -> Result<()> {
+        // 试探本身就要生成内容流
+        self.writable(page)?;
         if self.fenced.contains(&page) {
             return Ok(());
         }

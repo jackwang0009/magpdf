@@ -1463,9 +1463,9 @@ fn saved_pages_keep_every_graphics_state_their_content_names() {
 }
 
 #[test]
-fn a_page_whose_forms_borrow_its_resources_is_refused_before_it_is_touched() {
+fn a_page_whose_forms_borrow_its_resources_takes_pastes_and_copies() {
     with_lib(|lib| {
-        // 内容组没带资源，用页面的字体：往页上加任何东西，PDFium 都会把这个字体从页面资源里删掉
+        // 内容组没带资源，用页面的字体。打开时给它补了自己的一份（[`crate::prepare`]），往页上加东西、复制它都照常
         let parts = [
             "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
@@ -1481,7 +1481,6 @@ fn a_page_whose_forms_borrow_its_resources_is_refused_before_it_is_touched() {
         ];
         let mut session = open(lib, assemble(&parts));
         let want = shown(&session, 0);
-        let before = contents(&session, 0);
         let form: Vec<ObjectId> = objects(&mut session, 0).iter().map(|o| o.id).collect();
         let clip = {
             let mut source = blank(lib, 200.0, 200.0);
@@ -1504,10 +1503,20 @@ fn a_page_whose_forms_borrow_its_resources_is_refused_before_it_is_touched() {
                 .0;
             source.copy(&[id]).unwrap()
         };
-        assert_eq!(refusal(session.paste(0, &clip, None)), CHANGED);
-        assert_eq!(contents(&session, 0), before);
-        assert_saved(lib, &session, 0, &want);
-        // 复制这个内容组本身，离开页面资源也画不对
-        assert_eq!(refusal(session.copy(&form)), CHANGED);
+        session.paste(0, &clip, None).unwrap();
+        let pasted = shown(&session, 0);
+        // 内容组画的字在页面中间，粘上的方块在左上角
+        let word = |bitmap_of: &Document<'_>| corner(bitmap_of, 0, (0.0, 60.0), (150.0, 60.0));
+        assert_same(
+            &word(session.document()),
+            &word(&load(lib, assemble(&parts))),
+            "内容组不变",
+        );
+        assert_saved(lib, &session, 0, &pasted);
+        // 复制内容组本身，粘到空白页上画得一样
+        let copied = session.copy(&form).unwrap();
+        let mut other = blank(lib, 200.0, 200.0);
+        other.paste(0, &copied, None).unwrap();
+        assert_same(&shown(&other, 0), &want, "复制到别的文档");
     });
 }

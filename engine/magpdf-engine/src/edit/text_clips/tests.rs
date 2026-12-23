@@ -12,6 +12,7 @@ use crate::image_component::ImageAsset;
 use crate::ocr_layer::{OcrLayer, OcrLayerLine};
 
 const MOVE: &str = "这行文字用来剪切别的对象，和被它剪的一起选中再移动";
+const ARRANGED_APART: &str = "用文字剪切的对象和剪它的文字不能分开对齐、分布，没有改";
 const DELETE: &str = "这行文字用来剪切别的对象，和被它剪的一起选中再删除";
 const EDIT_TEXT: &str = "这行文字用来剪切别的对象，改了会丢掉剪切，没有改";
 const EDIT_CLIPPED: &str = "这段文字是用别的文字剪出来的，改了会丢掉剪切，没有改";
@@ -269,13 +270,22 @@ fn moving_or_deleting_the_text_without_what_it_cuts_is_refused() {
         ] {
             assert_eq!(refusal(session.transform(&moved, down)), MOVE, "{moved:?}");
         }
+        for label in [TransformLabel::Align, TransformLabel::Distribute] {
+            assert_eq!(
+                refusal(session.transform_each(
+                    &[(vec![upper], down), (vec![blue], shift(0.0, -20.0))],
+                    label,
+                )),
+                ARRANGED_APART,
+                "矩阵不一样"
+            );
+        }
         assert_eq!(
             refusal(session.transform_each(
                 &[(vec![upper], down), (vec![blue], shift(0.0, -20.0))],
-                TransformLabel::Align,
+                TransformLabel::Flip,
             )),
-            MOVE,
-            "矩阵不一样"
+            MOVE
         );
         assert_eq!(refusal(session.delete(&[upper])), DELETE);
         assert_eq!(refusal(session.delete(&[lower, blue])), DELETE);

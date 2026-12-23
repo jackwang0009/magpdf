@@ -252,12 +252,29 @@ pub fn walk_pages(doc: &PdfDocument) -> Vec<Option<PageInfo>> {
 ///
 /// 这里的判断偏保守：`IsPageResourceShared` 在走到那一页之前就得出结论的情形也算在内。
 pub fn generator_may_abort(doc: &PdfDocument) -> bool {
+    !mistyped_pages(doc).is_empty()
+}
+
+/// 页树里一个类型写错的页：字典取得到、`/Type` 写了却不是 `Page`（[`generator_may_abort`]）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mistyped {
+    /// 页序（0 起）。
+    pub index: usize,
+    /// 页面对象号；页字典直接写在 `/Kids` 数组里时是 0。
+    pub number: u32,
+    /// 页字典。
+    pub dict: PdfDict,
+    /// 同 [`PageInfo::path`]。
+    pub path: Vec<PathStep>,
+}
+
+/// 类型写错的页，按页序。[`walk_pages`] 里它们是 `None`。
+pub fn mistyped_pages(doc: &PdfDocument) -> Vec<Mistyped> {
     walk(doc).1
 }
 
-/// [`walk_pages`] 的实现。第二个返回值：有没有哪一页的字典取得到、但类型不对（见
-/// [`generator_may_abort`]）。
-fn walk(doc: &PdfDocument) -> (Vec<Option<PageInfo>>, bool) {
+/// [`walk_pages`] 的实现。第二个返回值：类型写错的页。
+fn walk(doc: &PdfDocument) -> (Vec<Option<PageInfo>>, Vec<Mistyped>) {
     let Counted {
         count,
         fixed_as_page,
@@ -345,7 +362,7 @@ fn walk(doc: &PdfDocument) -> (Vec<Option<PageInfo>>, bool) {
     }
     found.truncate(count);
     found.resize(count, None);
-    let mut bad_type = false;
+    let mut mistyped = Vec::new();
     let pages = found
         .into_iter()
         .enumerate()
@@ -353,7 +370,12 @@ fn walk(doc: &PdfDocument) -> (Vec<Option<PageInfo>>, bool) {
             let (number, dict, path) = node?;
             let type_fixed = number != 0 && fixed_as_page.contains(&number);
             if !type_fixed && !is_valid_page_dict(doc, &dict) {
-                bad_type = true;
+                mistyped.push(Mistyped {
+                    index,
+                    number,
+                    dict,
+                    path,
+                });
                 return None;
             }
             let contents = contents_of(doc, &dict);
@@ -368,7 +390,7 @@ fn walk(doc: &PdfDocument) -> (Vec<Option<PageInfo>>, bool) {
             })
         })
         .collect();
-    (pages, bad_type)
+    (pages, mistyped)
 }
 
 /// 页的 `/Contents`（`CPDF_ContentParser` 的构造函数）。

@@ -98,7 +98,7 @@ impl Session<'_> {
         if moves.is_empty() {
             return Ok(self.unchanged());
         }
-        let label = match label {
+        let name = match label {
             TransformLabel::Transform => move_label(moves.iter().map(|&(_, matrix)| matrix)),
             TransformLabel::Align => "对齐 {n} 个对象",
             TransformLabel::Distribute => "分布 {n} 个对象",
@@ -109,8 +109,8 @@ impl Session<'_> {
         let stays = self.stays_in(&clips, &moves)?;
         // 查锁定、底图、页能不能改；前面查过没有重复，回来的就是这些
         self.targets(&ids)?;
-        let atoms = self.transform_atoms(&moves, &stays, &clips)?;
-        self.commit(label, atoms)
+        let atoms = self.transform_atoms(&moves, &stays, &clips, label)?;
+        self.commit(name, atoms)
     }
 
     /// 查 `edit.transformEach` 的各项：1 到 [`TRANSFORM_ITEMS_MAX`] 项，每项有对象、矩阵可用，一个对象只出现一次，
@@ -153,15 +153,17 @@ impl Session<'_> {
 
     /// 把每个对象按它的矩阵变换要做的几步：缩放画的图形按点重新生成一条换上去；剪切跟着走的文字剪切对象和剪它们
     /// 的文字换成变换好的副本；别的对象乘矩阵，`stays` 里的对象剪切路径不跟着走。条码翻转、斜切和会丢文字剪切的
-    /// 变换在这里拒绝。调用方先查过对象（[`Session::targets`]），`clips` 是这些对象所在页上文字剪切的情况。
+    /// 变换在这里拒绝。调用方先查过对象（[`Session::targets`]），`clips` 是这些对象所在页上文字剪切的情况，`label`
+    /// 是这次变换做什么用的。
     pub(super) fn transform_atoms(
         &mut self,
         moves: &[(ObjectId, Matrix)],
         stays: &BTreeSet<ObjectId>,
         clips: &TextClips,
+        label: TransformLabel,
     ) -> Result<Vec<Atom>> {
         self.ensure_undistorted(moves)?;
-        self.ensure_moves_keep_clips(clips, moves, stays)?;
+        self.ensure_moves_keep_clips(clips, moves, stays, label)?;
         let mut shapes = self.rebuilt_shapes(moves)?;
         let mut copies = self.moved_copies(clips, moves)?;
         moves

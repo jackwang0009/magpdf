@@ -946,6 +946,11 @@ impl PdfDocument {
         }
     }
 
+    /// 直接写在文件里的对象：从它的 `N G obj` 起到文件末尾。只看字典、不想把流数据读出来时用。
+    pub(crate) fn source(&self, number: u32) -> Option<&[u8]> {
+        self.data().get(self.object_offset(number)?..)
+    }
+
     /// 对象是不是放在对象流里。
     pub fn is_compressed(&self, number: u32) -> bool {
         matches!(

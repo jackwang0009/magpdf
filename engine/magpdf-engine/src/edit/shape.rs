@@ -125,6 +125,7 @@ impl Session<'_> {
     /// 画一个形状，插在页面最上面（《接口协议》6.5 `edit.insertShape`）。返回新对象的编号。
     pub fn insert_shape(&mut self, page: usize, spec: &ShapeSpec) -> Result<(ObjectId, Change)> {
         check_spec(spec)?;
+        self.writable(page)?;
         let label = match spec.kind {
             ShapeKind::Rect => "画矩形",
             ShapeKind::RoundRect => "画圆角矩形",
