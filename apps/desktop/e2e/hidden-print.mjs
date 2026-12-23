@@ -14,7 +14,14 @@
  * 用法：node e2e/hidden-print.mjs
  */
 import assert from 'node:assert/strict';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
@@ -176,7 +183,20 @@ await withApp(pdf, scratch, { MAGPDF_PRINT_OUTPUT: output }, async (page) => {
     const name = asImage ? '作为图像打印' : '照常打印';
     await page.keyboard.press('Control+p');
     const dialog = page.locator('.mg-print-dialog');
-    rmSync(output, { force: true });
+    // 不用 rmSync：Node 24.11 在 Windows 上删中文名的文件不报错，文件却还在
+    await waitFor(
+      '上一遍的输出能删掉',
+      () => {
+        try {
+          if (existsSync(output)) unlinkSync(output);
+          return true;
+        } catch {
+          return false;
+        }
+      },
+      10_000,
+      200,
+    );
     const sent = await printFromDialog(page, output, {
       paper: 'A4',
       onPreview: async (colors) => {

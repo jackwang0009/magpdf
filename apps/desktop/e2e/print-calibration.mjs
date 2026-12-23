@@ -23,7 +23,7 @@
  * 用法：node e2e/print-calibration.mjs
  */
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
@@ -416,7 +416,8 @@ async function throughTheDialog() {
         '上一张的输出能删掉',
         () => {
           try {
-            rmSync(printed);
+            // 不用 rmSync：Node 24.11 在 Windows 上删中文名的文件不报错，文件却还在
+            unlinkSync(printed);
             return true;
           } catch {
             return false;
