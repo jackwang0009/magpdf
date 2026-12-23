@@ -1232,18 +1232,29 @@ impl<'lib> Session<'lib> {
             }
             return Ok(objects);
         }
+        let places: Vec<usize> = targets.iter().map(|&(z, _)| z).collect();
+        self.reparsed_objects(page, &places)?
+            .ok_or_else(|| argument(UNREADABLE))
+    }
+
+    /// 按内容流另解析一份第 `page` 页，摘下第 `places`（从小到大）个对象；和一直开着的那份对不上时返回 `None`。
+    pub(super) fn reparsed_objects(
+        &self,
+        page: usize,
+        places: &[usize],
+    ) -> Result<Option<Vec<DetachedObject>>> {
         let live = matching_shape(&self.doc.keep_page(page)?);
         let fresh = self.doc.load_page(page)?;
         if !same_shapes(&matching_shape(&fresh), &live) {
-            return Err(argument(UNREADABLE));
+            return Ok(None);
         }
-        let mut objects = targets
+        let mut objects = places
             .iter()
             .rev()
-            .map(|&(z, _)| fresh.detach_at(z))
+            .map(|&z| fresh.detach_at(z))
             .collect::<pdfium_sys::Result<Vec<_>>>()?;
         objects.reverse();
-        Ok(objects)
+        Ok(Some(objects))
     }
 
     /// 单页草稿文档：只有这一页上的这几个对象（按层级从下到上），资源是复制出来的。

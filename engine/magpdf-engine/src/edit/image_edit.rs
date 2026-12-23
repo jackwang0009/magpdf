@@ -712,7 +712,7 @@ impl Session<'_> {
     pub fn replace_image(&mut self, id: ObjectId, mut image: ImageAsset) -> Result<Change> {
         self.ensure_not_locked(&[id])?;
         let target = self.image_target(id, Purpose::Replace)?;
-        // 下面有当剪切用的文字时，换过的图可能丢掉这层剪切，画面上看不出来、也核对不到
+        // 被文字剪着时，换过的图带不过这层剪切，画面上看不出来、也核对不到
         if self.clip_stays(&[id])?.contains(&id) {
             return Err(Purpose::Replace.lossy());
         }
@@ -799,7 +799,7 @@ impl Session<'_> {
         Ok(target)
     }
 
-    /// 别的形状的剪切、下面有当剪切用的文字（改了剪切路径，PDFium 写内容流时会把整个剪切丢掉）的不能裁剪。
+    /// 别的形状的剪切、被文字剪着的（改了剪切路径，PDFium 写内容流时会把整个剪切丢掉）不能裁剪。
     fn croppable(&mut self, id: ObjectId, target: &Target) -> Result<()> {
         if matches!(target.clip, Clip::Other(_)) || self.clip_stays(&[id])?.contains(&id) {
             return Err(argument(CROPPED_OTHER));

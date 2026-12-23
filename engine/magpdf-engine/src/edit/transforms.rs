@@ -3,24 +3,19 @@
 //!
 //! 哪些对象能怎么变：移动、旋转、缩放都行（画的图形缩放时按点重新生成，见 [`super::shape`]）；条码翻了、斜了扫不
 //! 出来，翻转、斜切拒绝。别的对象翻转、斜切都行：文字类组件改参数重新生成时沿用对象原来的矩阵
-//! （[`crate::component`]），翻过、斜过的样子留得住。用文字剪出来的渐变（“渐变字”）要和剪它的文字一起变换。
+//! （[`crate::component`]），翻过、斜过的样子留得住。页面上有用文字做的剪切时见 [`super::text_clips`]。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 
 use magpdf_ipc::messages::{TRANSFORM_ITEMS_MAX, TransformLabel};
-use pdfium_sys::{Matrix, ObjectKind};
+use pdfium_sys::Matrix;
 
-use super::{Atom, Change, EditError, KEPT_PAGES, ObjectId, Result, Session, page_ids};
+use super::text_clips::TextClips;
+use super::{Atom, Change, EditError, KEPT_PAGES, ObjectId, Result, Session};
 use crate::component::ComponentKind;
 
 /// 两条轴夹角的余弦超过这么多算斜了（约 0.06°）：浮点误差和写进内容流时的舍入都远小于它，人做的斜切远大于它。
 const SKEW_SLACK: f32 = 1e-3;
-
-/// 单独变换渐变字的渐变，剪切会丢、渐变铺出字外。
-const GRADIENT_CUT: &str = "这块渐变是用文字剪出来的，和那行文字一起选中再移动";
-/// 页面解释不下去，看不出渐变是不是用文字剪的。
-const GRADIENT_UNREADABLE: &str =
-    "这一页的内容流解释不了，看不出这块渐变是不是用文字剪出来的，没有改";
 
 /// 矩阵的六个数都是有限的，并且能求逆。
 pub(super) fn check_matrix(matrix: Matrix) -> Result<()> {
@@ -109,11 +104,12 @@ impl Session<'_> {
             TransformLabel::Distribute => "分布 {n} 个对象",
             TransformLabel::Flip => "翻转 {n} 个对象",
         };
-        let stays = self.clip_stays_each(&moves)?;
-        // 查锁定、底图、页能不能改；前面查过没有重复，回来的就是这些
         let ids: Vec<ObjectId> = moves.iter().map(|&(id, _)| id).collect();
+        let clips = self.text_clips(ids.iter().copied())?;
+        let stays = self.stays_in(&clips, &moves)?;
+        // 查锁定、底图、页能不能改；前面查过没有重复，回来的就是这些
         self.targets(&ids)?;
-        let atoms = self.transform_atoms(&moves, &stays)?;
+        let atoms = self.transform_atoms(&moves, &stays, &clips)?;
         self.commit(label, atoms)
     }
 
@@ -155,76 +151,44 @@ impl Session<'_> {
         Ok(moves)
     }
 
-    /// 把每个对象按它的矩阵变换要做的几步：缩放画的图形按点重新生成一条换上去，别的对象乘矩阵；`stays` 里的对象
-    /// 剪切路径不跟着走。条码翻转、斜切和单独变换渐变字的渐变在这里拒绝。调用方先查过对象（[`Session::targets`]）。
+    /// 把每个对象按它的矩阵变换要做的几步：缩放画的图形按点重新生成一条换上去；剪切跟着走的文字剪切对象和剪它们
+    /// 的文字换成变换好的副本；别的对象乘矩阵，`stays` 里的对象剪切路径不跟着走。条码翻转、斜切和会丢文字剪切的
+    /// 变换在这里拒绝。调用方先查过对象（[`Session::targets`]），`clips` 是这些对象所在页上文字剪切的情况。
     pub(super) fn transform_atoms(
         &mut self,
         moves: &[(ObjectId, Matrix)],
         stays: &BTreeSet<ObjectId>,
+        clips: &TextClips,
     ) -> Result<Vec<Atom>> {
         self.ensure_undistorted(moves)?;
-        self.ensure_gradient_texts_follow(moves, stays)?;
+        self.ensure_moves_keep_clips(clips, moves, stays)?;
         let mut shapes = self.rebuilt_shapes(moves)?;
+        let mut copies = self.moved_copies(clips, moves)?;
         moves
             .iter()
             .map(|&(id, matrix)| {
-                Ok(match shapes.remove(&id) {
-                    Some(rebuilt) => Atom::Reshape {
+                // 副本带着文字剪切，先用它
+                Ok(if let Some(copy) = copies.remove(&id) {
+                    Atom::Replace {
+                        id,
+                        spare: Some(copy),
+                    }
+                } else if let Some(rebuilt) = shapes.remove(&id) {
+                    Atom::Reshape {
                         id,
                         spare: Some(rebuilt),
-                    },
-                    None => Atom::Transform {
+                    }
+                } else {
+                    Atom::Transform {
                         id,
                         forward: matrix,
                         inverse: matrix.inverse().ok_or(EditError::SingularMatrix)?,
                         before: None,
                         clip: !stays.contains(&id),
-                    },
+                    }
                 })
             })
             .collect()
-    }
-
-    /// PDFium 变换渐变时一定连它的剪切一起挪（别的对象的剪切能留在原地）。剪它的文字没有全都用同一个矩阵一起挪时，
-    /// 写内容流时剪切里的文字和页面上的对不上，剪切整个丢掉、渐变铺出字外：动手之前拒绝。只有 `stays` 里的渐变才解析
-    /// 页面，别的变换不受影响。里面画着渐变的内容组不在此列：变换内容组不动它的剪切。
-    fn ensure_gradient_texts_follow(
-        &mut self,
-        moves: &[(ObjectId, Matrix)],
-        stays: &BTreeSet<ObjectId>,
-    ) -> Result<()> {
-        let mut pages: BTreeMap<usize, Vec<(usize, Matrix)>> = BTreeMap::new();
-        for &(id, matrix) in moves {
-            if matrix == Matrix::IDENTITY || !stays.contains(&id) {
-                continue;
-            }
-            let (page, z) = self.locate(id)?;
-            let page_obj = self.doc.keep_page(page)?;
-            let object = page_obj.object(z).ok_or(EditError::NoObject(id))?;
-            if object.kind() == ObjectKind::Shading {
-                pages.entry(page).or_default().push((z, matrix));
-            }
-        }
-        if pages.is_empty() {
-            return Ok(());
-        }
-        let moving: HashMap<ObjectId, Matrix> = moves.iter().copied().collect();
-        for (page, gradients) in pages {
-            let unreadable = || EditError::Argument(GRADIENT_UNREADABLE.to_owned());
-            let (_, _, map) = self.parse_page(page)?.ok_or_else(unreadable)?;
-            let ids = page_ids(&mut self.ids, &mut self.next_id, page, map.objects.len());
-            for (z, matrix) in gradients {
-                let object = map.objects.get(z).ok_or_else(unreadable)?;
-                let follows = object.params.clip_texts.iter().flatten().all(|text| {
-                    let id = text.object.and_then(|at| ids.get(at));
-                    id.and_then(|id| moving.get(id)) == Some(&matrix)
-                });
-                if !follows {
-                    return Err(EditError::Argument(GRADIENT_CUT.to_owned()));
-                }
-            }
-        }
-        Ok(())
     }
 
     /// 条码（含二维码）翻了、斜了扫不出来：会让它翻过去、斜掉的变换拒绝。看的是条码变换完的样子，不是矩阵本身：
@@ -259,4 +223,4 @@ impl Session<'_> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

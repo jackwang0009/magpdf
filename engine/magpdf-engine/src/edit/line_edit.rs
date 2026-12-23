@@ -14,8 +14,9 @@ use magpdf_text::line_edit::{LineView, Rewritten, read_view, rewrite_line};
 use magpdf_text::subset::strip_subset_prefix;
 use pdfium_sys::{DetachedObject, Page, PageObject, Rect};
 
+use super::text_clips::{EDIT_BREAKS_CLIP, EDIT_CLIPPED};
 use super::{
-    Atom, ChangeLog, ComponentSpec, EditError, KEPT_PAGES, ObjectId, Result, Session, TextOutcome,
+    Atom, ComponentSpec, EditError, KEPT_PAGES, ObjectId, Result, Session, TextOutcome,
     text_problem, union,
 };
 use crate::ocr_layer::is_ocr_layer;
@@ -209,6 +210,25 @@ impl Session<'_> {
             substitute_font,
         } = rewritten;
 
+        // 换掉（或者照着抄）、删掉、挪开的成员里有文字剪切的话，动手之前拒绝
+        let replaced: Vec<ObjectId> = plan
+            .segments
+            .iter()
+            .map(|segment| match segment.target {
+                Target::Replace(member) | Target::Above(member) => members[member],
+            })
+            .collect();
+        let removed: Vec<ObjectId> = plan
+            .fates
+            .iter()
+            .zip(&members)
+            .filter(|(fate, _)| **fate == Fate::Delete)
+            .map(|(_, &member)| member)
+            .collect();
+        let shifted: Vec<ObjectId> = shifts.iter().map(|shift| members[shift.member]).collect();
+        let layouts =
+            self.ensure_rewrite_keeps_clips(&replaced, &removed, &shifted, EDIT_CLIPPED)?;
+
         // 编号：重新生成的第一段留原编号，别的段是新对象
         let mut atoms: Vec<Atom> = Vec::new();
         let mut segment_ids: Vec<ObjectId> = Vec::with_capacity(objects.len());
@@ -285,10 +305,10 @@ impl Session<'_> {
             .collect();
         self.ensure_not_locked(&touched)?;
 
-        let mut log = ChangeLog::default();
-        self.apply_all(&mut atoms, &mut log)?;
+        let change = self.commit_verified("改字", atoms, |session| {
+            session.ensure_layouts(&layouts, EDIT_BREAKS_CLIP)
+        })?;
         self.created.extend(new_ids);
-        self.record("改字".to_owned(), atoms);
 
         let ids = plan
             .order
@@ -306,6 +326,6 @@ impl Session<'_> {
             substituted: plan.substituted.clone(),
             substitute_font,
         };
-        Ok((log.finish(self.version), outcome))
+        Ok((change, outcome))
     }
 }

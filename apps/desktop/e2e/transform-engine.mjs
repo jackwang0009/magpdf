@@ -7,6 +7,10 @@
  *   对象，和别的一起变换报 3003 → 撤销三步和放好文字、条码时一样（画面逐像素相同、包围盒一个数不差），重做回来
  *   → 增量保存，关掉程序重开：一样，锁还在 → 解锁，几页的对象一起挪回原处。
  *
+ * 另一份样本是一页两处用文字做的剪切（下面的词剪一块红色，上面的词剪一块蓝色）：单独挪、删剪切用的词报 3005 → 只挪
+ * 蓝色块，剪切留在原地 → 上面的词和蓝色块一起挪，和直接写在新位置画出来的一样 → 撤销、重做、增量保存重开都在，再挪回来
+ * 和打开时一样。
+ *
  * 先构建发布版（步骤见 smoke.mjs 开头），再运行：
  *   node apps/desktop/e2e/transform-engine.mjs
  *
@@ -44,6 +48,36 @@ const CONTENT =
   '1 0 0 rg 30 200 50 20 re f 0 0 1 rg 150 100 m 210 100 l 210 115 l 165 115 l 165 160 l 150 160 l h f';
 writeFileSync(pdf, vectorPdf({ width: 100, height: 100 }, [CONTENT, CONTENT, CONTENT]), 'latin1');
 const SIZE = (100 * 72) / 25.4;
+
+/** 一页 100×100 mm、资源里有 Helvetica（叫 F1）的样本。 */
+function wordPdf(content) {
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${SIZE} ${SIZE}] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>`,
+    `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+  ];
+  let out = '%PDF-1.7\n';
+  const offsets = objects.map((body, index) => {
+    const at = out.length;
+    out += `${index + 1} 0 obj\n${body}\nendobj\n`;
+    return at;
+  });
+  const xref = out.length;
+  out += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (const at of offsets) out += `${String(at).padStart(10, '0')} 00000 n \n`;
+  return `${out}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+}
+
+/** 一个当剪切用的词（`Tr` 7）和它剪的色块；`dx` 是整个往右挪多少。 */
+const word = (y, paint, dx) =>
+  `q BT /F1 60 Tf 7 Tr ${20 + dx} ${y} Td (XX) Tj ET ${paint[0]} ${dx} ${paint[1]} 290 130 re f Q`;
+const clipped = (dx) => `${word(40, ['1 0 0 rg', 0], 0)} ${word(180, ['0 0 1 rg', 150], dx)}`;
+const clipPdf = join(work, '文字剪切.pdf');
+const movedPdf = join(work, '挪好的.pdf');
+writeFileSync(clipPdf, wordPdf(clipped(0)), 'latin1');
+writeFileSync(movedPdf, wordPdf(clipped(150)), 'latin1');
 
 /** 参数不合法（`E_INVALID_ARGUMENT`）、没有这个对象、对象锁定。 */
 const INVALID_ARGUMENT = 3005;
@@ -179,8 +213,8 @@ const move = (dx, dy) => [1, 0, 0, 1, dx, dy];
 /** 绕 x = `at` 左右翻。 */
 const mirror = (at) => [-1, 0, 0, 1, 2 * at, 0];
 
-async function withApp(body) {
-  const { app, port, scratch } = await launchApp(appBin, [pdf]);
+async function withApp(body, file = pdf) {
+  const { app, port, scratch } = await launchApp(appBin, [file]);
   let browser;
   try {
     let page;
@@ -341,10 +375,82 @@ async function reopen(page, first) {
   await assertBox(page, 2, bar[2], [30, 200, 80, 220], '转回');
 }
 
+/** 两处文字剪切：上面的词和它剪的色块一起挪，拆开来挪、删的不做。`moved` 是直接写在新位置的画面。 */
+async function moveClippedWord(page, moved) {
+  const shown = async () => (await pictures(page))[0];
+  const base = await shown();
+  const list = await objects(page, 0);
+  assert.deepEqual(
+    list.map((object) => object.kind),
+    ['text', 'path', 'text', 'path'],
+  );
+  const [, red, upper, blue] = list.map((object) => object.id);
+  const together = (dx) => ({ items: [item(upper, ...move(dx, 0)), item(blue, ...move(dx, 0))] });
+
+  const MOVE_TEXT = '这行文字用来剪切别的对象，和被它剪的一起选中再移动';
+  await refused(
+    page,
+    'edit.transform',
+    { ids: [upper], matrix: move(20, 0) },
+    INVALID_ARGUMENT,
+    MOVE_TEXT,
+  );
+  await refused(
+    page,
+    'edit.transformEach',
+    { items: [item(upper, ...move(20, 0)), item(red, ...move(20, 0))] },
+    INVALID_ARGUMENT,
+    MOVE_TEXT,
+  );
+  await refused(
+    page,
+    'edit.delete',
+    { ids: [upper] },
+    INVALID_ARGUMENT,
+    '这行文字用来剪切别的对象，和被它剪的一起选中再删除',
+  );
+  assert.equal(await differing(page, base, await shown()), 0, '什么也没改');
+
+  // 色块比字大，只挪色块画面不变：剪切留在原地
+  await edit(page, 'edit.transform', { ids: [blue], matrix: move(10, 0) }, '色块在字里挪');
+  assert.equal(await differing(page, base, await shown()), 0, '剪切没动');
+  await edit(page, 'history.undo', {}, '撤销');
+
+  await edit(page, 'edit.transformEach', together(150), '词和色块一起挪');
+  assert.equal(await differing(page, moved, await shown()), 0, '和写在新位置的一样');
+  assert.ok((await differing(page, base, await shown())) > 100);
+  await edit(page, 'history.undo', {}, '撤销');
+  assert.equal(await differing(page, base, await shown()), 0, '撤销的画面');
+  await edit(page, 'history.redo', {}, '重做');
+  assert.equal(await differing(page, moved, await shown()), 0, '重做的画面');
+  const saved = await ask(page, 'doc.save', { mode: 'incremental' });
+  assert.equal(saved.mode, 'incremental');
+  return base;
+}
+
+/** 重开：还是挪好的样子，再挪回去和打开时一样。 */
+async function moveClippedWordBack(page, moved, base) {
+  const shown = async () => (await pictures(page))[0];
+  assert.equal(await differing(page, moved, await shown()), 0, '重开');
+  const [, , upper, blue] = (await objects(page, 0)).map((object) => object.id);
+  await edit(
+    page,
+    'edit.transformEach',
+    { items: [item(upper, ...move(-150, 0)), item(blue, ...move(-150, 0))] },
+    '挪回原处',
+  );
+  assert.equal(await differing(page, base, await shown()), 0, '挪回原处');
+}
+
 try {
   const first = await withApp(transformAndSave);
   await withApp((page) => reopen(page, first));
-  console.log(JSON.stringify({ pages: first.bars, flipped: 3, refused: 5, reopened: true }));
+  const moved = await withApp(async (page) => (await pictures(page))[0], movedPdf);
+  const base = await withApp((page) => moveClippedWord(page, moved), clipPdf);
+  await withApp((page) => moveClippedWordBack(page, moved, base), clipPdf);
+  console.log(
+    JSON.stringify({ pages: first.bars, flipped: 3, refused: 5, reopened: true, textClips: true }),
+  );
 } finally {
   rmSync(work, { recursive: true, force: true });
 }

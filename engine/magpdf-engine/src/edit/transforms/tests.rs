@@ -51,7 +51,7 @@ fn assemble(objects: &[String]) -> Vec<u8> {
 
 /// 一份文件：每页一条内容流，页面 200×200，资源里有字体 F1、图片 Im1、内容组 Fm0、渐变 Sh1、里面画着渐变的内容组
 /// Fm1。
-fn document(pages: &[&str]) -> Vec<u8> {
+pub(in crate::edit) fn document(pages: &[&str]) -> Vec<u8> {
     let mut objects = vec![
         "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
         String::new(),
@@ -120,13 +120,13 @@ const MIXED: &str = "q 0.8 0.6 -0.6 0.8 60 20 cm 2 w 0 0 1 RG 0 0 30 20 re S Q \
 
 // ---- 小工具 ----
 
-fn with_lib(f: impl FnOnce(&Library)) {
+pub(in crate::edit) fn with_lib(f: impl FnOnce(&Library)) {
     let _guard = crate::pdfium_lock::lock();
     let lib = Library::init().unwrap();
     f(&lib);
 }
 
-fn open(lib: &Library, bytes: Vec<u8>) -> Session<'_> {
+pub(in crate::edit) fn open(lib: &Library, bytes: Vec<u8>) -> Session<'_> {
     Session::from_document(lib, Document::load_bytes(lib, bytes, None).unwrap())
 }
 
@@ -134,7 +134,7 @@ fn objects(session: &mut Session<'_>, page: usize) -> Vec<ObjectSummary> {
     session.objects(page).unwrap()
 }
 
-fn ids(session: &mut Session<'_>, page: usize) -> Vec<ObjectId> {
+pub(in crate::edit) fn ids(session: &mut Session<'_>, page: usize) -> Vec<ObjectId> {
     objects(session, page).iter().map(|o| o.id).collect()
 }
 
@@ -153,21 +153,24 @@ fn center(session: &mut Session<'_>, page: usize, id: ObjectId) -> (f32, f32) {
 }
 
 /// 一直开着的那份页面上各个对象的矩阵和包围盒（比写进内容流的多几位有效数字）。
-fn live(session: &Session<'_>, page: usize) -> Vec<(Option<Matrix>, Option<Rect>)> {
+pub(in crate::edit) fn live(
+    session: &Session<'_>,
+    page: usize,
+) -> Vec<(Option<Matrix>, Option<Rect>)> {
     let page = session.doc.keep_page(page).unwrap();
     page.objects()
         .map(|object| (object.matrix(), object.bounds()))
         .collect()
 }
 
-fn shown(session: &Session<'_>, page: usize) -> Bitmap {
+pub(in crate::edit) fn shown(session: &Session<'_>, page: usize) -> Bitmap {
     let page = session.document().load_page(page).unwrap();
     page.render(RenderOptions::dpi(144.0)).unwrap()
 }
 
 /// 存出来的文件里这一页的内容流。PDFium 每次重新生成内容流，图片、内容组的资源名编号都往后排（`/FXX1`、
 /// `/FXX5`），比较时去掉编号。
-fn content(session: &Session<'_>, page: usize) -> String {
+pub(in crate::edit) fn content(session: &Session<'_>, page: usize) -> String {
     let saved = session.save_full().unwrap();
     let pdf = PdfDocument::load_shared(saved.bytes).unwrap();
     let info = walk_pages(&pdf).swap_remove(page).unwrap();
@@ -187,7 +190,7 @@ fn content(session: &Session<'_>, page: usize) -> String {
     text
 }
 
-fn labels(session: &Session<'_>) -> Vec<String> {
+pub(in crate::edit) fn labels(session: &Session<'_>) -> Vec<String> {
     let history = session.history();
     history.entries[..history.applied]
         .iter()
@@ -200,14 +203,14 @@ fn last_label(session: &Session<'_>) -> String {
 }
 
 #[track_caller]
-fn refusal<T: std::fmt::Debug>(result: Result<T, EditError>) -> String {
+pub(in crate::edit) fn refusal<T: std::fmt::Debug>(result: Result<T, EditError>) -> String {
     match result {
         Err(EditError::Argument(message)) => message,
         other => panic!("{other:?}"),
     }
 }
 
-fn shift(dx: f32, dy: f32) -> Matrix {
+pub(in crate::edit) fn shift(dx: f32, dy: f32) -> Matrix {
     Matrix::translation(dx, dy)
 }
 
@@ -222,7 +225,7 @@ fn linear(a: f32, b: f32, c: f32, d: f32) -> Matrix {
     }
 }
 
-fn rotate(degrees: f32, at: (f32, f32)) -> Matrix {
+pub(in crate::edit) fn rotate(degrees: f32, at: (f32, f32)) -> Matrix {
     let (sin, cos) = degrees.to_radians().sin_cos();
     turn_about(linear(cos, sin, -sin, cos), at)
 }
@@ -415,7 +418,7 @@ fn a_clipped_gradient_moves_with_its_clip() {
 }
 
 /// 页面高 200 pt、144 dpi 的画面上 `(x, y)`（PDF 用户空间）这一点的颜色（BGRA）。
-fn pixel(bitmap: &Bitmap, x: u32, y: u32) -> [u8; 4] {
+pub(in crate::edit) fn pixel(bitmap: &Bitmap, x: u32, y: u32) -> [u8; 4] {
     bitmap.pixel(x * 2, bitmap.height() - y * 2)
 }
 
@@ -911,7 +914,7 @@ fn a_flipped_text_stays_flipped_when_the_page_number_changes() {
 
 // ---- 剪切、画的图形 ----
 
-/// 下面的剪切文字和上面的对象用同一个矩阵一起动，剪切才跟着走。
+/// 被文字剪着的对象和剪它的文字用同一个矩阵一起动，剪切才跟着走；没被剪着的对象不受影响。
 #[test]
 fn a_text_clip_follows_only_with_the_same_matrix() {
     with_lib(|lib| {
@@ -933,12 +936,12 @@ fn a_text_clip_follows_only_with_the_same_matrix() {
                 .collect::<Vec<_>>()
         };
         assert!(stays(&mut session, &[(text, one), (rect, one), (other, one)]).is_empty());
-        // 读不出剪切里有没有文字：下面的剪切文字动得不一样，上面的一律留住剪切
-        assert_eq!(stays(&mut session, &[(text, one), (other, two)]), [other]);
+        // 上面那个方块没被文字剪着，怎么动都跟着走
+        assert!(stays(&mut session, &[(text, one), (other, two)]).is_empty());
         assert_eq!(stays(&mut session, &[(text, one), (rect, two)]), [rect]);
         assert_eq!(stays(&mut session, &[(rect, one)]), [rect]);
         assert!(stays(&mut session, &[(text, one)]).is_empty());
-        assert_eq!(stays(&mut session, &[(other, one)]), [other]);
+        assert!(stays(&mut session, &[(other, one)]).is_empty());
     });
 }
 
@@ -1077,10 +1080,11 @@ fn a_gradient_on_an_unreadable_page_stays_put() {
             Err(EditError::PageNotEditable { page: 0, .. })
         ));
         let moves = [(gradient, shift(10.0, 0.0))];
-        let stays = session.clip_stays_each(&moves).unwrap();
+        let clips = session.text_clips([gradient]).unwrap();
+        let stays = session.stays_in(&clips, &moves).unwrap();
         assert!(stays.contains(&gradient));
         assert_eq!(
-            refusal(session.ensure_gradient_texts_follow(&moves, &stays)),
+            refusal(session.ensure_moves_keep_clips(&clips, &moves, &stays)),
             GRADIENT_UNREADABLE
         );
     });

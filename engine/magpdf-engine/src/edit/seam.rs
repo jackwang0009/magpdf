@@ -385,11 +385,7 @@ impl Session<'_> {
         } else {
             "删除 {n} 个对象"
         };
-        self.execute(label, &targets, |id| Atom::Delete {
-            id,
-            slot: None,
-            object: None,
-        })
+        self.remove(label, &targets)
     }
 
     /// 对象是不是骑缝章的一片。是的话顺手登记。对象不在文档里时报错，和 `delete` 一样。

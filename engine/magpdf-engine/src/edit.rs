@@ -12,7 +12,7 @@
 //! 本次会话里新加的对象不受页面保真校验限制：PDFium 把新对象写进追加的内容流，改它们只重新生成那一条流，
 //! 原有的流不动，所以只能叠加内容的页上也能放组件、移动组件。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -52,6 +52,7 @@ mod seam;
 mod set_clip;
 mod shape;
 mod streams;
+mod text_clips;
 mod transforms;
 
 use grouping::{Groups, Meta, page_metas};
@@ -1047,54 +1048,15 @@ impl<'lib> Session<'lib> {
     /// 斜切拒绝（[`transforms`]）。
     pub fn transform(&mut self, ids: &[ObjectId], matrix: Matrix) -> Result<Change> {
         transforms::check_matrix(matrix)?;
-        let stays = self.clip_stays(ids)?;
+        self.doc.release_pages(KEPT_PAGES);
+        let clips = self.text_clips(ids.iter().copied())?;
+        let moves: Vec<(ObjectId, Matrix)> = ids.iter().map(|&id| (id, matrix)).collect();
+        let stays = self.stays_in(&clips, &moves)?;
         let label = transforms::move_label([matrix]);
         let targets = self.targets(ids)?;
         let moves: Vec<(ObjectId, Matrix)> = targets.into_iter().map(|id| (id, matrix)).collect();
-        let atoms = self.transform_atoms(&moves, &stays)?;
+        let atoms = self.transform_atoms(&moves, &stays, &clips)?;
         self.commit(label, atoms)
-    }
-
-    /// `ids` 一起变换时剪切路径不能跟着走的那些（[`Self::clip_stays_each`]，几个对象用同一个矩阵）。
-    fn clip_stays(&mut self, ids: &[ObjectId]) -> Result<BTreeSet<ObjectId>> {
-        let moves: Vec<(ObjectId, Matrix)> = ids.iter().map(|&id| (id, Matrix::IDENTITY)).collect();
-        self.clip_stays_each(&moves)
-    }
-
-    /// `moves` 里剪切路径不能跟着变换的对象：下面有当剪切用的文字（`Tr` 4–7），而且那行文字没有和它用同一个矩阵
-    /// 一起变换。它们的剪切里可能有这行文字，PDFium 写内容流时要拿剪切里的文字去和页面上的对，只挪一边就对不上，
-    /// 整个剪切会丢掉；这时剪切留在原地，对象在里面挪。公开接口读不出剪切里有没有文字，所以只看下面有没有这样的
-    /// 文字对象。
-    fn clip_stays_each(&mut self, moves: &[(ObjectId, Matrix)]) -> Result<BTreeSet<ObjectId>> {
-        self.doc.release_pages(KEPT_PAGES);
-        let moving: HashMap<ObjectId, Matrix> = moves.iter().copied().collect();
-        let mut pages = BTreeSet::new();
-        for &id in moving.keys() {
-            pages.insert(self.locate(id)?.0);
-        }
-        let mut stays = BTreeSet::new();
-        for page in pages {
-            let page_obj = self.doc.keep_page(page)?;
-            let count = page_obj.object_count();
-            let ids = page_ids(&mut self.ids, &mut self.next_id, page, count);
-            // 下面的剪切文字是怎么动的（`None` 是没动）；只要知道有没有和上面的对象不一样的，记两种就够了
-            let mut below: Vec<Option<Matrix>> = Vec::with_capacity(2);
-            for (object, id) in page_obj.objects().zip(ids) {
-                let own = moving.get(id).copied();
-                if own.is_some() && below.iter().any(|&other| other != own) {
-                    stays.insert(*id);
-                }
-                if below.len() < 2
-                    && !below.contains(&own)
-                    && object
-                        .text_render_mode()
-                        .is_some_and(pdfium_sys::TextRenderMode::is_clip)
-                {
-                    below.push(own);
-                }
-            }
-        }
-        Ok(stays)
     }
 
     /// 改填充色，颜色和不透明度都按 `color` 设。撤销恢复改之前的颜色。
@@ -1119,12 +1081,25 @@ impl<'lib> Session<'lib> {
         self.restyle(ids, shape::Restyle::Fill(paint))
     }
 
-    /// 删除对象。对象留在撤销记录里，直到这一步被丢掉。
+    /// 删除对象。对象留在撤销记录里，直到这一步被丢掉。删掉剪别人的文字、留下被它剪的对象的拒绝。
     pub fn delete(&mut self, ids: &[ObjectId]) -> Result<Change> {
-        self.execute("删除 {n} 个对象", ids, |id| Atom::Delete {
-            id,
-            slot: None,
-            object: None,
+        self.remove("删除 {n} 个对象", ids)
+    }
+
+    /// 删掉 `ids`，记成一步撤销，叫 `label`。
+    fn remove(&mut self, label: &str, ids: &[ObjectId]) -> Result<Change> {
+        let targets = self.targets(ids)?;
+        let layouts = self.ensure_deletion_keeps_clips(&targets)?;
+        let atoms = targets
+            .into_iter()
+            .map(|id| Atom::Delete {
+                id,
+                slot: None,
+                object: None,
+            })
+            .collect();
+        self.commit_verified(label, atoms, |session| {
+            session.ensure_layouts(&layouts, text_clips::DELETE_BREAKS_CLIP)
         })
     }
 
@@ -1153,11 +1128,18 @@ impl<'lib> Session<'lib> {
             }
         }
         let mut atoms = Vec::new();
+        // 有文字剪切的页记下挪之前谁被哪些文字剪着：挪完对一遍
+        let mut layouts = BTreeMap::new();
         for page in pages {
             let before = self.ids.get(&page).cloned().unwrap_or_default();
             let after = self.arrange_above_backdrop(page, op, &before, &selected)?;
             if after == before {
                 continue;
+            }
+            if let Some(layout) = self.clip_layout(page)?
+                && !layout.is_empty()
+            {
+                layouts.insert(page, layout);
             }
             // 这一页上选中的都摘下来再插回去：没选中的对象之间先后不变，按新顺序插回就对
             let moved: Vec<ObjectId> = before
@@ -1181,23 +1163,28 @@ impl<'lib> Session<'lib> {
         }
         let mut log = ChangeLog::default();
         for i in 0..atoms.len() {
-            let applied = self.apply(&mut atoms[i], true, &mut log).and_then(|()| {
+            let applied = self.apply(&mut atoms[i], true, &mut log);
+            let moved = applied.is_ok();
+            let checked = applied.and_then(|()| {
                 let Atom::Reorder { page, .. } = &atoms[i] else {
                     return Ok(());
                 };
-                if self.order_written(*page)? {
-                    Ok(())
-                } else {
-                    Err(EditError::ReorderAcrossStreams { page: *page })
+                let page = *page;
+                if !self.order_written(page)? {
+                    return Err(EditError::ReorderAcrossStreams { page });
                 }
+                if let Some(before) = layouts.get(&page)
+                    && self.clip_layout(page)?.as_ref() != Some(before)
+                {
+                    return Err(EditError::Argument(
+                        "这样调整层级会丢掉文字剪切，没有改".to_owned(),
+                    ));
+                }
+                Ok(())
             });
-            if let Err(err) = applied {
+            if let Err(err) = checked {
                 // 这一页挪过了（不管写没写对）也要挪回去
-                let undone = if matches!(err, EditError::ReorderAcrossStreams { .. }) {
-                    i + 1
-                } else {
-                    i
-                };
+                let undone = if moved { i + 1 } else { i };
                 let mut scratch = ChangeLog::default();
                 for atom in atoms[..undone].iter_mut().rev() {
                     let _ = self.apply(atom, false, &mut scratch);
@@ -1536,10 +1523,12 @@ impl<'lib> Session<'lib> {
         };
         let editable = candidates.iter().all(|(_, id)| self.created.contains(id))
             || self.check_fidelity(page)?.is_none();
+        // 被文字剪着的组件重新生成会丢剪切，一样不动
+        let clips = self.text_clips(candidates.iter().map(|&(_, id)| id))?;
         let page_obj = self.doc.keep_page(page)?;
         let mut atoms = Vec::new();
         for (z, id) in candidates {
-            if !editable && !self.created.contains(&id) {
+            if (!editable && !self.created.contains(&id)) || clips.is_clipped(id) {
                 continue;
             }
             let object = page_obj.object(z).ok_or(EditError::NoObject(id))?;
@@ -2129,6 +2118,8 @@ impl<'lib> Session<'lib> {
             };
             (DetachedObject::adopt(made.object), planned)
         };
+        // 新对象带不过文字剪切；剪别人的文字换了字体、字号，被剪的对象丢剪切
+        self.ensure_rewrite_keeps_clips(&[id], &[], &[], text_clips::EDIT_CLIPPED)?;
         let replacement = self.inherit(id, page, z, replacement)?;
         let mut atom = Atom::Replace {
             id,
@@ -2310,6 +2301,7 @@ impl<'lib> Session<'lib> {
         {
             return Err(EditError::PageNotEditable { page, reason });
         }
+        self.ensure_rewrite_keeps_clips(&[id], &[], &[], text_clips::REBUILD_CLIPPED)?;
         let replacement = {
             let page_obj = self.doc.keep_page(page)?;
             let object = page_obj.object(z).ok_or(EditError::NoObject(id))?;
@@ -2526,10 +2518,24 @@ impl<'lib> Session<'lib> {
     }
 
     /// 依次做完这几步记成一步撤销，`label` 里的 `{n}` 换成步数。
-    fn commit(&mut self, label: &str, mut atoms: Vec<Atom>) -> Result<Change> {
+    fn commit(&mut self, label: &str, atoms: Vec<Atom>) -> Result<Change> {
+        self.commit_verified(label, atoms, |_| Ok(()))
+    }
+
+    /// 同 [`Self::commit`]，做完过一遍 `check`，不过就撤回。
+    fn commit_verified(
+        &mut self,
+        label: &str,
+        mut atoms: Vec<Atom>,
+        check: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<Change> {
         let mut log = ChangeLog::default();
         // 命令是原子的：有一步失败就把已经做了的几步撤回去。
         self.apply_all(&mut atoms, &mut log)?;
+        if let Err(err) = check(self) {
+            let _ = self.run(&mut atoms, false, &mut ChangeLog::default());
+            return Err(err);
+        }
         let label = label.replace("{n}", &atoms.len().to_string());
         self.record(label, atoms);
         Ok(log.finish(self.version))
