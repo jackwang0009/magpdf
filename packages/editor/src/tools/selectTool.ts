@@ -1,5 +1,14 @@
+import { selectable } from '../document/hitTest';
+import { pageIndex } from '../document/groups';
 import { MIN_BOX_PT } from '../document/textBox';
-import { distance, mmToPt, rectFromPoints, translateRect, unionRects } from '../geometry';
+import {
+  distance,
+  mmToPt,
+  rectContainsPoint,
+  rectFromPoints,
+  translateRect,
+  unionRects,
+} from '../geometry';
 import type { Point, Rect } from '../geometry';
 import { cssPxPerPt } from '../view/viewState';
 import {
@@ -10,7 +19,7 @@ import {
   resizeRectByHandle,
 } from './handles';
 import type { HandleId } from './handles';
-import { hasFrozenObject, transition } from './machine';
+import { isImmovable, transition } from './machine';
 import type { ToolContext, ToolEffect, ToolMachine, ToolPointerEvent, Transition } from './machine';
 import { ROTATE_CURSOR } from './cursors';
 
@@ -18,8 +27,12 @@ import { ROTATE_CURSOR } from './cursors';
  * 选择工具（V）状态机：点选、Shift 加选、框选、拖动移动（Shift 限定方向，Alt 复制）、控制点缩放、旋转热区、方向键
  * 微移。《交互设计》2.1–2.2。
  *
+ * 编组（`ctx.expand`）：点到、框到组里的对象时选中整组，进到组里以后（`ctx.scope`）按当前这一层里的单位选；点到组
+ * 外面就出来。
+ *
  * 只能叠加内容的页（方案 2.3）上，原有的对象照常可以点选、框选，但不能修改：选区里只要有一个这样的
- * 对象，就没有控制点和旋转热区，拖动、微移、删除都不起作用；按着 Alt 拖动是复制，原来的不动，照样可以。
+ * 对象（锁定的对象也一样），就没有控制点和旋转热区，拖动、微移、删除都不起作用；按着 Alt 拖动是复制，原来的不动，
+ * 照样可以。
  */
 export type SelectState =
   | { readonly kind: 'idle' }
@@ -49,7 +62,7 @@ export type SelectState =
       readonly copy: boolean;
       /** 按着 Shift：只沿水平、竖直、45° 方向 */
       readonly constrain: boolean;
-      /** 里面有不能修改的对象：只能复制，不按 Alt 时什么都不动，光标提示“不行” */
+      /** 里面有不能修改、锁定的对象：只能复制，不按 Alt 时什么都不动，光标提示“不行” */
       readonly frozen: boolean;
     }
   | {
@@ -129,12 +142,10 @@ export const selectTool: ToolMachine<SelectState> = {
       case 'rotating':
         return ROTATE_CURSOR;
       case 'pressed':
-        return state.hitId && !hasFrozenObject(ctx, dragTargets(ctx, state.hitId))
-          ? 'move'
-          : 'default';
+        return state.hitId && !isImmovable(ctx, dragTargets(ctx, state.hitId)) ? 'move' : 'default';
       case 'idle': {
         if (!hover) return 'default';
-        const frozen = hasFrozenObject(ctx, ctx.selection);
+        const frozen = isImmovable(ctx, ctx.selection);
         const bbox = frozen ? null : selectionScreenRect(ctx);
         if (bbox) {
           const handle = hitHandle(bbox, hover);
@@ -148,9 +159,14 @@ export const selectTool: ToolMachine<SelectState> = {
   },
 };
 
-/** 按住 `hitId` 拖动时会一起动的对象：它在选区里就是整个选区，否则只有它自己。 */
+/** 点到这些对象时要一起选中的（编组）。 */
+function expand(ctx: ToolContext, ids: readonly string[]): readonly string[] {
+  return ctx.expand?.(ids) ?? ids;
+}
+
+/** 按住 `hitId` 拖动时会一起动的对象：它在选区里就是整个选区，否则是它所在的单位。 */
 function dragTargets(ctx: ToolContext, hitId: string): readonly string[] {
-  return ctx.selection.includes(hitId) ? ctx.selection : [hitId];
+  return ctx.selection.includes(hitId) ? ctx.selection : expand(ctx, [hitId]);
 }
 
 function onPointerDown(
@@ -161,7 +177,7 @@ function onPointerDown(
   if (event.button !== 0 || state.kind !== 'idle') return transition(state);
 
   // 选区里有不能修改的对象时没有控制点和旋转热区，按在那些位置上和按在别处一样
-  const bbox = hasFrozenObject(ctx, ctx.selection) ? null : selectionScreenRect(ctx);
+  const bbox = isImmovable(ctx, ctx.selection) ? null : selectionScreenRect(ctx);
   if (bbox && ctx.selection.length > 0) {
     const handle = hitHandle(bbox, event.screen);
     if (handle) {
@@ -197,15 +213,22 @@ function onPointerDown(
   const hitId = hitObjectAtScreen(ctx, event.screen);
   const wasSelected = hitId !== null && ctx.selection.includes(hitId);
   const effects: ToolEffect[] = [];
+  const { scope } = ctx;
+  // 进到组里时点到组外面：对象不在这一层里，或者空白处在组的外框之外
+  const leaving =
+    scope !== undefined &&
+    (hitId ? !scope.members.has(hitId) : !rectContainsPoint(scope.bounds, event.doc));
   if (hitId) {
     if (!wasSelected) {
-      effects.push({
-        type: 'setSelection',
-        ids: event.shift ? [...ctx.selection, hitId] : [hitId],
-      });
+      const unit = expand(ctx, [hitId]);
+      // 出组时不带着组里选的那些
+      const ids = event.shift && !leaving ? unique([...ctx.selection, ...unit]) : unit;
+      if (leaving) effects.push({ type: 'leaveGroup' });
+      effects.push({ type: 'setSelection', ids });
     }
-  } else if (!event.shift && ctx.selection.length > 0) {
-    effects.push({ type: 'setSelection', ids: [] });
+  } else if (!event.shift) {
+    if (leaving) effects.push({ type: 'leaveGroup' });
+    if (ctx.selection.length > 0) effects.push({ type: 'setSelection', ids: [] });
   }
   return transition<SelectState>(
     {
@@ -240,7 +263,7 @@ function onPointerMove(
           startRects: rectsFor(ctx, ids),
           copy: event.alt,
           constrain: event.shift,
-          frozen: hasFrozenObject(ctx, ids),
+          frozen: isImmovable(ctx, ids),
         });
       }
       const base = state.shift ? ctx.selection : [];
@@ -321,18 +344,19 @@ function onPointerUp(
   if (event.type === 'pointercancel') return cancel(state);
   switch (state.kind) {
     case 'pressed': {
-      // Shift 点击已选对象：抬起时取消选中（没有拖动才算点击）
+      // Shift 点击已选对象：抬起时取消选中（没有拖动才算点击），整个单位一起
       if (state.hitId && state.shift && state.wasSelected) {
+        const unit = new Set(expand(ctx, [state.hitId]));
         return transition(idle, {
           type: 'setSelection',
-          ids: ctx.selection.filter((id) => id !== state.hitId),
+          ids: ctx.selection.filter((id) => !unit.has(id)),
         });
       }
       return transition(idle);
     }
     case 'marquee': {
       const rect = rectFromPoints(state.startDoc, event.doc);
-      const hits = objectsInDocRect(ctx, rect);
+      const hits = marqueeUnits(ctx, rect);
       const ids = state.shift ? unique([...state.baseSelection, ...hits]) : hits;
       return transition(idle, { type: 'overlay', overlay: null }, { type: 'setSelection', ids });
     }
@@ -411,7 +435,7 @@ function onCommand(state: SelectState, command: string, ctx: ToolContext): Trans
     case 'edit.nudgeDownLarge':
       return nudge(ctx, 0, step * 10);
     case 'edit.delete':
-      return ctx.selection.length && !hasFrozenObject(ctx, ctx.selection)
+      return ctx.selection.length && !isImmovable(ctx, ctx.selection)
         ? transition(idle, { type: 'deleteObjects', ids: ctx.selection })
         : transition(idle);
     case 'edit.deselect':
@@ -419,10 +443,13 @@ function onCommand(state: SelectState, command: string, ctx: ToolContext): Trans
         ? transition(idle, { type: 'setSelection', ids: [] })
         : transition(idle);
     case 'edit.selectAll': {
-      const pageIndex = currentPage(ctx);
-      const page = ctx.pages[pageIndex];
-      const ids = page ? page.objects.filter((o) => !o.locked).map((o) => o.id) : [];
-      return transition(idle, { type: 'setSelection', ids });
+      // 进到组里时只全选这一层
+      const { scope } = ctx;
+      const page = ctx.pages[scope?.page ?? currentPage(ctx)];
+      const ids = (page?.objects ?? [])
+        .filter((o) => !o.locked && (!scope || scope.members.has(o.id)))
+        .map((o) => o.id);
+      return transition(idle, { type: 'setSelection', ids: expand(ctx, ids) });
     }
     default:
       return transition(state);
@@ -430,7 +457,7 @@ function onCommand(state: SelectState, command: string, ctx: ToolContext): Trans
 }
 
 function nudge(ctx: ToolContext, dx: number, dy: number): Transition<SelectState> {
-  if (ctx.selection.length === 0 || hasFrozenObject(ctx, ctx.selection)) return transition(idle);
+  if (ctx.selection.length === 0 || isImmovable(ctx, ctx.selection)) return transition(idle);
   return transition(idle, { type: 'moveObjects', ids: ctx.selection, dx, dy });
 }
 
@@ -448,7 +475,42 @@ export function hitObjectAtScreen(ctx: ToolContext, screen: Point): string | nul
   const page = ctx.pages[hit.index];
   if (!page) return null;
   const tolerance = HIT_TOLERANCE_PX / cssPxPerPt(ctx.view.zoom);
+  // 进到组里时组里的对象优先：压在上面的组外对象不挡着
+  const { scope } = ctx;
+  if (scope && scope.page === hit.index) {
+    const inside = ctx.hitTester
+      .objectsAtPoint(page, hit.local, tolerance)
+      .find((object) => scope.members.has(object.id) && selectable(object));
+    if (inside) return inside.id;
+  }
   return ctx.hitTester.hitPoint(page, hit.local, tolerance)?.id ?? null;
+}
+
+/**
+ * 框到的单位。进到组里时只框这一层里的；“完全包含”时整个单位（能选的成员）都在框里才算。
+ */
+function marqueeUnits(ctx: ToolContext, rect: Rect): readonly string[] {
+  const { scope } = ctx;
+  const found = objectsInDocRect(ctx, rect);
+  const hits = scope ? found.filter((id) => scope.members.has(id)) : found;
+  if (!ctx.expand || ctx.options.marqueeMode !== 'contain') return expand(ctx, hits);
+  const inside = new Set(hits);
+  const out: string[] = [];
+  const done = new Set<string>();
+  for (const id of hits) {
+    if (done.has(id)) continue;
+    const unit = ctx.expand([id]);
+    for (const member of unit) done.add(member);
+    // 隐藏的（不在工具的页面里）、锁定的本来就框不到，不算
+    const page = ctx.objectById(id)?.page;
+    const shown = page === undefined ? undefined : pageIndex(ctx.pages[page]!.objects).byId;
+    const whole = unit.every((member) => {
+      const object = shown?.get(member);
+      return inside.has(member) || !object || !selectable(object);
+    });
+    if (whole) out.push(...unit);
+  }
+  return out;
 }
 
 function objectsInDocRect(ctx: ToolContext, rect: Rect): string[] {

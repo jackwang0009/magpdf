@@ -40,6 +40,9 @@ export const METHOD = {
   CLIPBOARD_COPY: 'clipboard.copy',
   EDIT_PASTE: 'edit.paste',
   EDIT_DUPLICATE: 'edit.duplicate',
+  EDIT_GROUP: 'edit.group',
+  EDIT_UNGROUP: 'edit.ungroup',
+  EDIT_SET_META: 'edit.setMeta',
   EDIT_EXPLODE_FORM: 'edit.explodeForm',
   EDIT_CROP_IMAGE: 'edit.cropImage',
   EDIT_SET_CLIP: 'edit.setClip',
@@ -135,6 +138,7 @@ export const ERROR_CODE = {
 export const OBJ_LIST_MAX = 2000 as const;
 export const SEAM_SEAL_MAX_PAGES = 200 as const;
 export const FIELD_NAME_MAX_CHARS = 40 as const;
+export const OBJECT_NAME_MAX_CHARS = 200 as const;
 export const IMAGE_CROP_MIN_MM = 1 as const;
 export const LINE_WIDTH_MIN_PT = 0.1 as const;
 export const LINE_WIDTH_MAX_PT = 50 as const;

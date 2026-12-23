@@ -96,6 +96,27 @@ describe('能不能复制、剪切', () => {
     expect(reason(['a'])).toBe(t.clipboard.hiddenObject);
   });
 
+  it('整个选上的编组里藏着的成员跟着整组复制；只选了一部分时还是不能', () => {
+    const store = open();
+    const snapshot = doc(store)!.snapshot;
+    const groups = [{ id: '000000a1' }];
+    store.getState().updateSnapshot('doc', {
+      ...snapshot,
+      pages: [
+        {
+          ...snapshot.pages[0]!,
+          objects: snapshot.pages[0]!.objects.map((o) =>
+            o.id === 'a' || o.id === 'b' ? { ...o, groups } : o,
+          ),
+        },
+        snapshot.pages[1]!,
+      ],
+    });
+    store.getState().setHidden('doc', ['a'], true);
+    expect(copyBlocked(doc(store), ['a', 'b'], editor())).toBeNull();
+    expect(copyBlocked(doc(store), ['a'], editor())).toBe(t.clipboard.hiddenObject);
+  });
+
   it('剪切还要能删', () => {
     const store = open();
     const can = editor();

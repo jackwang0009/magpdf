@@ -181,6 +181,17 @@ export interface CutFeedback {
   readonly failed: (message: string) => void;
 }
 
+/** 改名、锁定改的是谁：几个对象自己（同一页上），或者第 `page` 页上的一个编组。 */
+export type MetaTarget =
+  | { readonly ids: readonly string[] }
+  | { readonly group: { readonly page: number; readonly id: string } };
+
+/** 改名、锁定（`edit.setMeta`）：至少给一样。`name` 是空串时去掉名字，恢复默认。 */
+export interface MetaPatch {
+  readonly name?: string;
+  readonly locked?: boolean;
+}
+
 /**
  * 调用的人想自己说明结果时给的回调（字符面板把原因写进状态栏、让控件退回原来的值）。给了它：做成了调 `done`，
  * 做不成调 `failed`（`message` 是引擎写给用户看的原因，可以直接显示），宿主不再弹框；没给的话做不成时由
@@ -364,6 +375,18 @@ export interface DocumentEditor {
    * 新的顺序随对象列表回来。
    */
   reorder(ids: readonly string[], op: ZOrderTarget): void;
+  /**
+   * 把同一页上的几个对象编成一组（`edit.group`）。里面有编组里的对象时那一组要整组带上。页面不先改，组的编号随
+   * 对象列表回来。做成了 `feedback.done` 得到新组的编号；引擎拒绝由 `feedback.failed` 说明原因。
+   */
+  groupObjects?(ids: readonly string[], feedback: EditFeedback<{ group: string }>): void;
+  /** 取消编组（`edit.ungroup`）：去掉 `ids` 各自最外层的组（整组去掉，不用把成员写全）。 */
+  ungroupObjects?(ids: readonly string[], feedback: EditFeedback): void;
+  /**
+   * 改名、锁定、解锁（`edit.setMeta`）。界面上先改，引擎不收时改回来。做不成由 `feedback.failed` 说明原因；
+   * 没给 `feedback` 时由宿主弹框。
+   */
+  setMeta?(target: MetaTarget, patch: MetaPatch, feedback?: EditFeedback): void;
   /**
    * 复制到引擎的剪贴板（`clipboard.copy`，全程序一块，几份文档共用），不改文档。`ids` 是同一页上的对象。做成了
    * `feedback.done` 得到记号、外框和里面的字；引擎拒绝（识别出的文字层等）由 `feedback.failed` 说明原因。

@@ -522,8 +522,9 @@ impl Session<'_> {
         };
         drop(fresh);
         let objects = self.repaint(size, items)?;
-        // 按页面资源名字写的标记内容经过临时页会丢，从原来的对象接回来
-        let original = self.doc.load_page(page)?;
+        // 按页面资源名字写的标记内容经过临时页会丢，从原来的对象接回来。接页面上现有对象身上的同一项，和旁边
+        // 照旧写成一段
+        let original = self.doc.keep_page(page)?;
         let mut targets = Vec::with_capacity(wants.len());
         for (object, (id, target)) in objects.into_iter().zip(wants) {
             let source = original
@@ -638,7 +639,7 @@ impl Session<'_> {
                 })
                 .collect();
             let objects = self.repaint(size, items)?;
-            let original = self.doc.load_page(page)?;
+            let original = self.doc.keep_page(page)?;
             for (object, (id, z)) in objects.into_iter().zip(names) {
                 let source = original.object(z).ok_or(pdfium_sys::Error::PageObject)?;
                 object.as_object().copy_marks_from(&source)?;

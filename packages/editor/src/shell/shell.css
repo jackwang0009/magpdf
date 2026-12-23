@@ -1260,6 +1260,40 @@
   font-weight: 400;
   line-height: 14px;
 }
+/* 编组的折叠箭头；有编组的页上别的行留同样宽的空位，名字对齐 */
+.mg-layer-fold {
+  flex: none;
+  width: 16px;
+  height: 21px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--mg-text-muted);
+}
+button.mg-layer-fold:hover {
+  background: var(--mg-control-active);
+  color: var(--mg-text);
+}
+.mg-layer-fold:focus-visible,
+.mg-layer-rename:focus-visible {
+  outline: 2px solid var(--mg-accent);
+  outline-offset: -2px;
+}
+.mg-layer-rename {
+  flex: 1;
+  min-width: 0;
+  height: 20px;
+  padding: 0 3px;
+  border: 1px solid var(--mg-line);
+  border-radius: 3px;
+  background: var(--mg-input);
+  color: var(--mg-text);
+  font: inherit;
+}
 
 /* 页面：虚拟列表，行高固定（PagesPanel 的 ROW_HEIGHT），行绝对定位在轨道上 */
 .mg-pages-panel > .mg-panel-body {

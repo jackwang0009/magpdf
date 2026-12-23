@@ -20,6 +20,7 @@ use magpdf_content::pdf::overlay::{MARK, OverlayLayerError, ROLE, register};
 use pdfium_sys::{Document, Library, Matrix, Page, Rect, SaveFlags};
 
 use crate::component::{BuildError, ComponentKind, ComponentSpec, OwnedValue, Placement};
+use crate::edit::LayerCopy;
 use crate::overlay::is_backdrop;
 
 /// 总数、起始值和步长。
@@ -321,7 +322,7 @@ pub fn generate(
         height: f32,
         matrix: Matrix,
         pad: u32,
-        variables: Vec<(ComponentSpec, Placement)>,
+        variables: Vec<(ComponentSpec, Placement, LayerCopy)>,
         /// 这一页有套打底图。
         backdrop: bool,
     }
@@ -337,7 +338,9 @@ pub fn generate(
                 .object(variable.z)
                 .ok_or(pdfium_sys::Error::PageObject)?;
             let placement = Placement::of(&page, &object, &variable.spec).map_err(build_error)?;
-            variables.push((variable.spec.clone(), placement));
+            // 编组、名字和锁定：新生成的对象照样带着
+            let layers = LayerCopy::of(&object);
+            variables.push((variable.spec.clone(), placement, layers));
         }
         let backdrop_at: Vec<usize> = (0..page.object_count())
             .filter(|&z| page.object(z).is_some_and(|object| is_backdrop(&object)))
@@ -415,7 +418,7 @@ pub fn generate(
                 }
                 let mut form = fixed.new_form()?;
                 page.attach(&mut form, page.object_count())?;
-                for (spec, placement) in &template.variables {
+                for (spec, placement, layers) in &template.variables {
                     let (label, _) = label_spec(spec, n, &batch, template.pad);
                     let mut object = placement
                         .rebuild(&page, &label, Some(&Vars::default()))
@@ -425,6 +428,7 @@ pub fn generate(
                     if template.matrix != Matrix::IDENTITY {
                         object.as_object().transform(template.matrix)?;
                     }
+                    layers.apply(&chunk, &object.as_object())?;
                     page.attach(&mut object, page.object_count())?;
                 }
                 page.generate_content()?;

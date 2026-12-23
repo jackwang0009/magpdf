@@ -597,3 +597,312 @@ impl Page<'_> {
         unsafe { raw::FPDFPageObj_Destroy(object.raw_handle()) }
     }
 }
+
+// ---- 一层一层地读写标记内容（编组、对象的名字和锁定） ----
+
+/// 身上的一层标记内容，指向 PDFium 里的清单项。拿着它的对象（或者接过它的对象）还在、没把它摘掉时才有效：摘清单
+/// 之前，还要接着用的项先接到一个临时对象上留住。
+#[derive(Debug, Clone, Copy)]
+pub struct ContentMark<'a> {
+    handle: raw::FPDF_PAGEOBJECTMARK,
+    _object: std::marker::PhantomData<&'a ()>,
+}
+
+/// 标记内容里一个参数的值。
+#[derive(Debug, Clone, PartialEq)]
+pub enum MarkValue {
+    /// 字符串：原始字节（内容流里写的字节，没按任何编码转过）。
+    Bytes(Vec<u8>),
+    Number(f32),
+    /// 别的类型（`FPDF_OBJECT_*`），读不出值。
+    Other(u32),
+}
+
+impl ContentMark<'_> {
+    /// 这一项的身份：同一项接在几个对象上，拿到的一样。只用来比对。
+    pub fn id(&self) -> usize {
+        self.handle as usize
+    }
+
+    /// 标签名（`/名字 … BDC` 的名字）。读不出来是空串。
+    pub fn name(&self) -> String {
+        short_utf16(|buffer, len, out| {
+            // SAFETY: handle 有效；buffer 指向 len 字节的可写内存。
+            unsafe { raw::FPDFPageObjMark_GetName(self.handle, buffer, len, out) }
+        })
+        .unwrap_or_default()
+    }
+
+    /// 标签名是 `names` 里的第几个。名字只取一次、不分配内存：一页几千个对象时逐层查用它。
+    pub fn name_among(&self, names: &[&str]) -> Option<usize> {
+        let mut buffer = [0u16; 32];
+        let mut needed: std::ffi::c_ulong = 0;
+        // SAFETY: handle 有效；buffer 指向 64 字节的可写内存。
+        let ok = unsafe {
+            raw::FPDFPageObjMark_GetName(self.handle, buffer.as_mut_ptr(), 64, &mut needed)
+        };
+        // 比缓冲区还长的名字不是我们要找的
+        if ok == 0 || needed > 64 {
+            return None;
+        }
+        let length = usize::try_from(needed / 2).ok()?.saturating_sub(1);
+        let tag = buffer.get(..length)?;
+        names
+            .iter()
+            .position(|name| name.encode_utf16().eq(tag.iter().copied()))
+    }
+
+    /// 字符串参数 `key` 的原始字节；没有这个参数、或者不是字符串时是 `None`。
+    pub fn string(&self, key: &std::ffi::CStr) -> Option<Vec<u8>> {
+        let mut small = [0u8; 64];
+        let mut needed: std::ffi::c_ulong = 0;
+        // SAFETY: handle 有效；key 以 NUL 结尾；small 指向 64 字节的可写内存。
+        let ok = unsafe {
+            raw::FPDFPageObjMark_GetParamBlobValue(
+                self.handle,
+                key.as_ptr(),
+                small.as_mut_ptr(),
+                64,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let length = usize::try_from(needed).ok()?;
+        if let Some(value) = small.get(..length) {
+            return Some(value.to_vec());
+        }
+        let mut buffer = vec![0u8; length];
+        // SAFETY: 同上，buffer 指向 needed 字节的可写内存。
+        let ok = unsafe {
+            raw::FPDFPageObjMark_GetParamBlobValue(
+                self.handle,
+                key.as_ptr(),
+                buffer.as_mut_ptr(),
+                needed,
+                &mut needed,
+            )
+        };
+        (ok != 0).then_some(buffer)
+    }
+
+    /// 数值参数 `key`；没有这个参数、或者不是数时是 `None`。
+    pub fn number(&self, key: &std::ffi::CStr) -> Option<f32> {
+        let mut value = 0f32;
+        // SAFETY: handle 有效；key 以 NUL 结尾；value 是有效的输出位置。
+        let ok = unsafe {
+            raw::FPDFPageObjMark_GetParamFloatValue(self.handle, key.as_ptr(), &mut value)
+        };
+        (ok != 0).then_some(value)
+    }
+
+    /// 参数字典里的键。
+    pub fn keys(&self) -> Vec<String> {
+        // SAFETY: handle 有效。
+        let count = unsafe { raw::FPDFPageObjMark_CountParams(self.handle) };
+        (0..u32::try_from(count).unwrap_or(0))
+            .filter_map(|index| {
+                short_utf16(|buffer, len, out| {
+                    // SAFETY: handle 有效；buffer 指向 len 字节的可写内存。
+                    unsafe {
+                        raw::FPDFPageObjMark_GetParamKey(self.handle, index, buffer, len, out)
+                    }
+                })
+            })
+            .collect()
+    }
+
+    /// 参数 `key` 的值；没有这个参数时是 `None`。
+    pub fn value(&self, key: &str) -> Option<MarkValue> {
+        let key = std::ffi::CString::new(key).ok()?;
+        // SAFETY: handle 有效；key 以 NUL 结尾。
+        let kind = unsafe { raw::FPDFPageObjMark_GetParamValueType(self.handle, key.as_ptr()) };
+        match u32::try_from(kind).ok()? {
+            raw::FPDF_OBJECT_UNKNOWN => None,
+            raw::FPDF_OBJECT_STRING => self.string(&key).map(MarkValue::Bytes),
+            raw::FPDF_OBJECT_NUMBER => self.number(&key).map(MarkValue::Number),
+            other => Some(MarkValue::Other(other)),
+        }
+    }
+}
+
+impl PageObject<'_> {
+    /// 身上有几层标记内容。
+    pub fn mark_count(&self) -> u32 {
+        // SAFETY: handle 有效。
+        u32::try_from(unsafe { raw::FPDFPageObj_CountMarks(self.raw_handle()) }).unwrap_or(0)
+    }
+
+    /// 从外到内第 `index` 层（从 0 数）。
+    pub fn mark_at(&self, index: u32) -> Option<ContentMark<'_>> {
+        // SAFETY: handle 有效；超出范围时返回空指针。
+        let handle = unsafe { raw::FPDFPageObj_GetMark(self.raw_handle(), index) };
+        (!handle.is_null()).then_some(ContentMark {
+            handle,
+            _object: std::marker::PhantomData,
+        })
+    }
+
+    /// 身上各层标记内容，从外到内。
+    pub fn marks(&self) -> impl Iterator<Item = ContentMark<'_>> {
+        (0..self.mark_count()).filter_map(|index| self.mark_at(index))
+    }
+
+    /// 在最里面加一层没有参数的标记内容，返回它（`FPDFPageObj_AddMark`）。身上的清单和别的对象共用时，它们也跟着
+    /// 多这一层。
+    pub fn push_mark(&self, name: &str) -> Result<ContentMark<'_>> {
+        let name = std::ffi::CString::new(name)?;
+        // SAFETY: handle 有效；name 以 NUL 结尾。返回的标记归对象所有。
+        let handle = unsafe { raw::FPDFPageObj_AddMark(self.raw_handle(), name.as_ptr()) };
+        if handle.is_null() {
+            return Err(Error::PageObject);
+        }
+        Ok(ContentMark {
+            handle,
+            _object: std::marker::PhantomData,
+        })
+    }
+
+    /// 在最里面接上一层已有的标记内容，两边共用这一项（`FPDFPageObj_AddExistingMark`）。
+    pub fn push_existing_mark(&self, mark: ContentMark<'_>) -> Result<()> {
+        // SAFETY: 对象、标记的句柄都有效。
+        if unsafe { raw::FPDFPageObj_AddExistingMark(self.raw_handle(), mark.handle) } == 0 {
+            return Err(Error::PageObject);
+        }
+        Ok(())
+    }
+
+    /// 把身上的一层摘掉（`FPDFPageObj_RemoveMark`）。
+    pub fn remove_mark_item(&self, mark: ContentMark<'_>) -> Result<()> {
+        // SAFETY: 对象、标记的句柄都有效。
+        if unsafe { raw::FPDFPageObj_RemoveMark(self.raw_handle(), mark.handle) } == 0 {
+            return Err(Error::PageObject);
+        }
+        Ok(())
+    }
+
+    /// 给身上的这一层写字符串参数（按字面量 `(…)` 写出，`FPDFPageObjMark_SetStringParam`）。
+    pub fn set_mark_text(
+        &self,
+        doc: &crate::Document<'_>,
+        mark: ContentMark<'_>,
+        key: &str,
+        value: &str,
+    ) -> Result<()> {
+        let (key, value) = (std::ffi::CString::new(key)?, std::ffi::CString::new(value)?);
+        // SAFETY: 文档、对象、标记的句柄都有效；key、value 以 NUL 结尾。
+        let ok = unsafe {
+            raw::FPDFPageObjMark_SetStringParam(
+                doc.raw_handle(),
+                self.raw_handle(),
+                mark.handle,
+                key.as_ptr(),
+                value.as_ptr(),
+            )
+        };
+        if ok == 0 {
+            return Err(Error::PageObject);
+        }
+        Ok(())
+    }
+
+    /// 给身上的这一层写字节串参数（按十六进制 `<…>` 写出，`FPDFPageObjMark_SetBlobParam`）。
+    pub fn set_mark_bytes(
+        &self,
+        doc: &crate::Document<'_>,
+        mark: ContentMark<'_>,
+        key: &str,
+        value: &[u8],
+    ) -> Result<()> {
+        let key = std::ffi::CString::new(key)?;
+        let Ok(len) = std::ffi::c_ulong::try_from(value.len()) else {
+            return Err(Error::PageObject);
+        };
+        // SAFETY: 文档、对象、标记的句柄都有效；key 以 NUL 结尾；value 指向 len 字节。
+        let ok = unsafe {
+            raw::FPDFPageObjMark_SetBlobParam(
+                doc.raw_handle(),
+                self.raw_handle(),
+                mark.handle,
+                key.as_ptr(),
+                value.as_ptr(),
+                len,
+            )
+        };
+        if ok == 0 {
+            return Err(Error::PageObject);
+        }
+        Ok(())
+    }
+
+    /// 给身上的这一层写数值参数：整数写成整数（`FPDFPageObjMark_SetIntParam`），带小数的按小数写
+    /// （`FPDFPageObjMark_SetFloatParam`）。
+    pub fn set_mark_number(
+        &self,
+        doc: &crate::Document<'_>,
+        mark: ContentMark<'_>,
+        key: &str,
+        value: f32,
+    ) -> Result<()> {
+        let key = std::ffi::CString::new(key)?;
+        // 2^24 以内的整数 f32 都能精确表示
+        let whole = value.fract() == 0.0 && value.abs() < 16_777_216.0;
+        // SAFETY: 文档、对象、标记的句柄都有效；key 以 NUL 结尾。
+        let ok = unsafe {
+            if whole {
+                raw::FPDFPageObjMark_SetIntParam(
+                    doc.raw_handle(),
+                    self.raw_handle(),
+                    mark.handle,
+                    key.as_ptr(),
+                    value as c_int,
+                )
+            } else {
+                raw::FPDFPageObjMark_SetFloatParam(
+                    doc.raw_handle(),
+                    self.raw_handle(),
+                    mark.handle,
+                    key.as_ptr(),
+                    value,
+                )
+            }
+        };
+        if ok == 0 {
+            return Err(Error::PageObject);
+        }
+        Ok(())
+    }
+
+    /// 去掉身上这一层的参数 `key`。本来就没有时什么也不做。
+    pub fn remove_mark_key(&self, mark: ContentMark<'_>, key: &str) -> Result<()> {
+        if mark.value(key).is_none() {
+            return Ok(());
+        }
+        let key = std::ffi::CString::new(key)?;
+        // SAFETY: 对象、标记的句柄都有效；key 以 NUL 结尾。
+        let ok = unsafe {
+            raw::FPDFPageObjMark_RemoveParam(self.raw_handle(), mark.handle, key.as_ptr())
+        };
+        if ok == 0 {
+            return Err(Error::PageObject);
+        }
+        Ok(())
+    }
+}
+
+/// 同 [`utf16_out`]，名字、键这类很短的字符串一次就取回来。
+fn short_utf16(
+    call: impl Fn(*mut raw::FPDF_WCHAR, std::ffi::c_ulong, *mut std::ffi::c_ulong) -> raw::FPDF_BOOL,
+) -> Option<String> {
+    let mut buffer = [0u16; 32];
+    let mut needed: std::ffi::c_ulong = 0;
+    if call(buffer.as_mut_ptr(), 64, &mut needed) == 0 || needed < 2 {
+        return None;
+    }
+    if needed > 64 {
+        return utf16_out(call);
+    }
+    let end = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    Some(String::from_utf16_lossy(&buffer[..end]))
+}

@@ -31,6 +31,10 @@ import type {
   EditDeleteParams,
   EditDuplicateParams,
   EditExplodeFormParams,
+  EditGroupParams,
+  EditGroupResult,
+  EditSetMetaParams,
+  EditUngroupParams,
   EditPasteParams,
   EditPasteResult,
   EditSetClipParams,
@@ -140,6 +144,8 @@ import type {
   CutFeedback,
   DocumentEditor,
   EditFeedback,
+  MetaPatch,
+  MetaTarget,
   PageFontList,
   PageTransform,
   PathStylePatch,
@@ -153,6 +159,7 @@ import type {
   TextLineInfo,
   TextScope,
 } from '../document/documentEditor';
+import { metaPatcher } from '../document/groups';
 import {
   applyMatrix,
   displayMatrix,
@@ -2305,6 +2312,21 @@ export class EngineSession implements EditorHost {
         else this.replaceImage(document, objectId, file, feedback);
       },
       reorder: (objectIds, op) => on((document) => this.reorder(document, objectIds, op)),
+      groupObjects: (objectIds, feedback) => {
+        const document = this.documents.get(id);
+        if (!document) feedback.failed(t.host.cannotEdit);
+        else this.groupObjects(document, objectIds, feedback);
+      },
+      ungroupObjects: (objectIds, feedback) => {
+        const document = this.documents.get(id);
+        if (!document) feedback.failed(t.host.cannotEdit);
+        else this.ungroupObjects(document, objectIds, feedback);
+      },
+      setMeta: (target, patch, feedback) => {
+        const document = this.documents.get(id);
+        if (!document) feedback?.failed(t.host.cannotEdit);
+        else this.setMeta(document, target, patch, feedback);
+      },
       copyObjects: (objectIds, feedback) => {
         const document = this.documents.get(id);
         if (!document) feedback.failed(t.host.cannotEdit);
@@ -3127,6 +3149,116 @@ export class EngineSession implements EditorHost {
           this.selectPlacedObjects(document, now, targets);
         }
         feedback?.done?.({ count: targets.length });
+      },
+      feedback,
+    );
+  }
+
+  // ---------- 编组、改名、锁定（《交互设计》2.1、5.2） ----------
+
+  /**
+   * 编组（`edit.group`）。界面上不先改：组的编号引擎给，组随对象列表回来。对象编号不变，选区留着就是整个组。
+   */
+  private groupObjects(
+    document: EngineDocument,
+    ids: readonly string[],
+    feedback: EditFeedback<{ group: string }>,
+  ): void {
+    const found = this.onOnePage(document, ids);
+    if (!found) {
+      feedback.failed(t.host.cannotEdit);
+      return;
+    }
+    this.enqueue(
+      document,
+      [],
+      async () => {
+        const result = await this.command<EditGroupResult>(
+          document,
+          METHOD.EDIT_GROUP,
+          (docId, baseVersion) => {
+            const params: EditGroupParams = { docId, baseVersion, ids: found.targets };
+            return params;
+          },
+        );
+        feedback.done?.({ group: result.group });
+      },
+      feedback,
+    );
+  }
+
+  /** 取消编组（`edit.ungroup`）。几页上都有时一页一条命令。 */
+  private ungroupObjects(
+    document: EngineDocument,
+    ids: readonly string[],
+    feedback: EditFeedback,
+  ): void {
+    const pages = new Map<number, number[]>();
+    for (const id of ids) {
+      const page = pageOfObject(id);
+      if (page === null) continue;
+      pages.set(page, [...(pages.get(page) ?? []), ...engineIds([id])]);
+    }
+    if (pages.size === 0) {
+      feedback.failed(t.host.cannotEdit);
+      return;
+    }
+    this.enqueue(
+      document,
+      [],
+      async () => {
+        for (const targets of pages.values()) {
+          await this.command(document, METHOD.EDIT_UNGROUP, (docId, baseVersion) => {
+            const params: EditUngroupParams = { docId, baseVersion, ids: targets };
+            return params;
+          });
+        }
+        feedback.done?.();
+      },
+      feedback,
+    );
+  }
+
+  /**
+   * 改名、锁定（`edit.setMeta`）。界面上先改（锁先变、名字先换），引擎不收时这一页按引擎的对象列表重新取，改回原样。
+   * 编组按页编号和组编号给引擎。
+   */
+  private setMeta(
+    document: EngineDocument,
+    target: MetaTarget,
+    patch: MetaPatch,
+    feedback?: EditFeedback,
+  ): void {
+    let index: number;
+    let subject: { ids: number[] } | { group: { pageId: number; id: string } };
+    if ('ids' in target) {
+      const found = this.onOnePage(document, target.ids);
+      if (!found) {
+        feedback?.failed(t.host.cannotEdit);
+        return;
+      }
+      index = found.index;
+      subject = { ids: found.targets };
+    } else {
+      const page = document.pages[target.group.page];
+      if (!page) {
+        feedback?.failed(t.host.cannotEdit);
+        return;
+      }
+      index = target.group.page;
+      subject = { group: { pageId: page.pageId, id: target.group.id } };
+    }
+    const change = metaPatcher(target, patch);
+    this.patchObjects(document, new Map([[index, (objects) => objects.map(change)]]));
+    this.enqueue(
+      document,
+      [index],
+      async () => {
+        await this.command(document, METHOD.EDIT_SET_META, (docId, baseVersion) => {
+          const params: EditSetMetaParams = { docId, baseVersion, ...subject, ...patch };
+          return params;
+        });
+        feedback?.done?.();
       },
       feedback,
     );
@@ -4272,6 +4404,8 @@ function toPageObject(page: number, summary: ObjectSummary, display: Matrix): Pa
       ? userBoxToPageRect(display, summary.bbox)
       : { x: 0, y: 0, width: 0, height: 0 },
     ...(summary.locked ? { locked: true } : {}),
+    ...(summary.name ? { customName: summary.name } : {}),
+    ...(summary.groups?.length ? { groups: summary.groups.map((group) => ({ ...group })) } : {}),
     ...(pickable ? {} : { pickable: false }),
     ...(kind && comp
       ? {

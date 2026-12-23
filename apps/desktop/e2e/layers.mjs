@@ -170,8 +170,8 @@ try {
   );
   await search.fill('');
 
-  // 5. 显示、锁定（只在本次会话有效，文档版本号不变）：隐藏之后那一块画的是白底、点不中；锁定之后照画、
-  //    点不中、全选不选它
+  // 5. 显示、锁定：隐藏只在本次会话有效，文档版本号不变，那一块画的是白底、点不中；锁定存进文件，算一步修改，
+  //    照画、点不中、全选不选它
   const toggles = layerRow(square.name).locator('.mg-layer-toggle');
   const at2 = await onPage(page, square.x, square.y);
   const clip = { x: at2.x - 4, y: at2.y - 4, width: 8, height: 8 };
@@ -194,21 +194,25 @@ try {
   await parkMouse(page);
   assert.deepEqual(await averageColor(page, clip), shown, '显示回来，颜色和原来一样');
 
+  assert.equal((await documentState(page)).version, 5, '隐藏、显示不改文档');
+
   await toggles.nth(1).click();
+  await editSettled(page, 6, '锁定');
+  assert.deepEqual(await averageColor(page, clip), shown, '锁定之后照画');
   await page.mouse.click(at2.x, at2.y);
   assert.ok(!(await documentState(page)).selection.includes(square.id), '锁定的点不中');
   await page.keyboard.press('Control+a');
   const all = (await documentState(page)).selection;
   assert.ok(all.length > 0 && !all.includes(square.id), `全选跳过锁定的：${all}`);
   await toggles.nth(1).click();
-  assert.equal((await documentState(page)).version, 5, '隐藏、锁定不改文档');
+  await editSettled(page, 7, '解锁');
 
   // 6. 新放的条码在另一段内容流里：挪到最下面写不下来，提示原因，文档不变
   await page.locator('.mg-comp-item:not([disabled])', { hasText: 'Code 128' }).first().click();
   // 页面只有 300×200 pt 左右，放在右下角的空处（点在页面外面不算放置）
   const spot = await onPage(page, 230, 150);
   await page.mouse.click(spot.x, spot.y);
-  await editSettled(page, 6, '放条码');
+  await editSettled(page, 8, '放条码');
   await waitFor(
     '条码被选中',
     async () => (await documentState(page)).selection.length === 1,
@@ -223,7 +227,7 @@ try {
   await page.screenshot({ path: join(shots, 'layers-refused.png') });
   await page.locator('.mg-notice[data-kind="error"] button').click();
   await sleep(300);
-  assert.equal((await documentState(page)).version, 6, '拒绝了的命令不改文档');
+  assert.equal((await documentState(page)).version, 8, '拒绝了的命令不改文档');
   assert.deepEqual(await order(page), placedOrder);
 
   // 7. 切到文字工具，从图层面板的右键菜单删条码，撤销后同一个对象回来。
@@ -234,13 +238,13 @@ try {
   await layerRow('Code 128').locator('button.mg-layer').click({ button: 'right' });
   const layerMenu = page.getByRole('menu', { name: /Code 128/ });
   await layerMenu.getByRole('menuitem', { name: '删除', exact: true }).click();
-  await editSettled(page, 7, '右键删除条码');
+  await editSettled(page, 9, '右键删除条码');
   assert.deepEqual(
     await order(page),
     placedOrder.filter((id) => id !== barcodeId),
   );
   await page.keyboard.press('Control+z');
-  await editSettled(page, 8, '撤销删除');
+  await editSettled(page, 10, '撤销删除');
   assert.deepEqual(await order(page), placedOrder);
 
   console.log(

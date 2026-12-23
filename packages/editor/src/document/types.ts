@@ -1,4 +1,4 @@
-import type { FieldInfo, FontSubstitution, ImageInfo, TextBox } from '@magpdf/protocol';
+import type { FieldInfo, FontSubstitution, GroupInfo, ImageInfo, TextBox } from '@magpdf/protocol';
 import type { Rect } from '../geometry';
 import type {
   CheckboxOptions,
@@ -90,11 +90,19 @@ export interface PageObject {
   readonly type: ObjectType;
   readonly componentKind?: ComponentKind;
   readonly name: string;
+  /** 用户起的名字（`edit.setMeta`，存在文件里）：有它时各处显示它，没有时显示 {@link name}。 */
+  readonly customName?: string;
+  /** 所在的编组，从最外层到最里层；不在编组里时没有这一项。同一页上编号一样的对象是同一组。 */
+  readonly groups?: readonly GroupInfo[];
   /**
    * 页面坐标，pt，左上角为原点，y 向下。有剪切的对象（{@link clipped}）是露出来的那一部分，不是整个对象；一点都
    * 露不出来的是整个对象（点不中）。
    */
   readonly bbox: Rect;
+  /**
+   * 文件里锁着：套打底图，或者用 `edit.setMeta` 锁的（对象自己、或者所在的组）。画布上点不中。只在这次打开有效的
+   * 锁定（存不进文件的）不在这里，在 store 的 `locked` 里。
+   */
   readonly locked?: boolean;
   /**
    * 为 false 时在画布上点选、框选都跳过它：不可见文字、完全透明的对象、铺满页面的白色底块（方案 4.3）。

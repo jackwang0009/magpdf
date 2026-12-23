@@ -8,6 +8,7 @@ import {
   LINE_WIDTH_MAX_PT,
   LINE_WIDTH_MIN_PT,
   METHOD,
+  OBJECT_NAME_MAX_CHARS,
   RENDER_REGION_DPI_MAX,
   RENDER_REGION_DPI_MIN,
   RENDER_REGION_MAX_PIXELS,
@@ -44,6 +45,10 @@ import type {
   EditDuplicateParams,
   EditExplodeFormParams,
   EditExplodeFormResult,
+  EditGroupParams,
+  EditGroupResult,
+  EditSetMetaParams,
+  EditUngroupParams,
   EditPasteParams,
   EditPasteResult,
   EditSetClipParams,
@@ -64,6 +69,7 @@ import type {
   FontDocumentResult,
   FontSystemResult,
   FontSubstitution,
+  GroupInfo,
   HistoryJumpParams,
   HistoryList,
   HistoryParams,
@@ -199,6 +205,12 @@ export interface FakeObject {
   readonly backdrop?: boolean;
   /** 粘贴、复制对象做出来的：和组件一样算这次新加的 */
   pasted?: boolean;
+  /** 用户起的名字（`edit.setMeta`） */
+  name?: string | undefined;
+  /** 自己锁着（`edit.setMeta`）；锁着的编组记在 `groups` 上 */
+  locked?: boolean | undefined;
+  /** 所在的编组，从外到内；同一页上编号一样的是同一组（名字、锁记在每个成员上） */
+  groups?: readonly GroupInfo[] | undefined;
 }
 
 /** 假引擎的剪贴板（全引擎一块）：复制时照抄的对象，和复制那一页的样子（原位粘贴按显示出来的位置摆）。 */
@@ -599,6 +611,7 @@ export class FakeEngine {
   fontSystemError: RpcError | null = null;
   private readonly documents = new Map<number, FakeDocument>();
   private nextDocId = 1;
+  private groupIds = 0;
   private clipboard: FakeClipboard | null = null;
   /** 和真引擎一样：记号在进程里不重复、每次随机起头 */
   private readonly tokenBase = Math.random().toString(36).slice(2, 8);
@@ -736,6 +749,12 @@ export class FakeEngine {
         return this.paste(params as EditPasteParams);
       case METHOD.EDIT_DUPLICATE:
         return this.duplicate(params as EditDuplicateParams);
+      case METHOD.EDIT_GROUP:
+        return this.group(params as EditGroupParams);
+      case METHOD.EDIT_UNGROUP:
+        return this.ungroup(params as EditUngroupParams);
+      case METHOD.EDIT_SET_META:
+        return this.setMeta(params as EditSetMetaParams);
       case METHOD.EDIT_EXPLODE_FORM:
         return this.explodeForm(params as EditExplodeFormParams);
       case METHOD.EDIT_SET_CLIP:
@@ -905,7 +924,9 @@ export class FakeEngine {
       // 和引擎一样：有剪切的给露出来的部分；一点都露不出来的给整个外框、点不中
       ...(object.bbox ? { bbox: [...(visibleBox(object) ?? object.bbox)] as UserBox } : {}),
       z: params.offset + i,
-      locked: object.backdrop === true,
+      locked: isLocked(object),
+      ...(object.name ? { name: object.name } : {}),
+      ...(object.groups?.length ? { groups: object.groups.map((group) => ({ ...group })) } : {}),
       pickable:
         object.backdrop || (object.bbox && !visibleBox(object)) ? false : (object.pickable ?? true),
       ...(object.clip || object.crop ? { clipped: true } : {}),
@@ -930,8 +951,16 @@ export class FakeEngine {
     }));
   }
 
-  /** 找到这些对象所在的页（页在文档里的序号 → 对象）。有不存在的对象，或者所在的页不让改，就报错。 */
-  private locate(document: FakeDocument, baseVersion: number, ids: readonly number[]) {
+  /**
+   * 找到这些对象所在的页（页在文档里的序号 → 对象）。有不存在的对象，或者所在的页不让改，就报错。锁着的对象不让改；
+   * `keepLocked` 是锁定不拦的命令（改组件参数、起名字、解锁），这时只拦套打底图。
+   */
+  private locate(
+    document: FakeDocument,
+    baseVersion: number,
+    ids: readonly number[],
+    keepLocked = false,
+  ) {
     if (baseVersion !== document.version) {
       const conflict: RpcError = {
         code: ERROR_CODE.E_VERSION_CONFLICT,
@@ -948,8 +977,9 @@ export class FakeEngine {
       list.push(page.objects.find((o) => o.id === id)!);
       found.set(index, list);
     }
-    // 套打底图是锁定的：改它的命令整条不做
-    if ([...found.values()].some((objects) => objects.some((o) => o.backdrop))) {
+    // 套打底图、锁着的对象：改它的命令整条不做
+    const forbidden = keepLocked ? (o: FakeObject) => o.backdrop === true : isLocked;
+    if ([...found.values()].some((objects) => objects.some(forbidden))) {
       const locked: RpcError = {
         code: ERROR_CODE.E_OBJECT_LOCKED,
         message: '对象已锁定，不能修改',
@@ -1325,6 +1355,140 @@ export class FakeEngine {
     return { page, objects };
   }
 
+  /** 新编组的编号（8 位十六进制） */
+  private nextGroupId(): string {
+    return (++this.groupIds).toString(16).padStart(8, '0');
+  }
+
+  /** `edit.group`：同一页上至少两个对象，里面碰到已有的组要整组带上；新组套在外面。 */
+  private group(params: EditGroupParams): EditGroupResult {
+    const document = this.document(params.docId);
+    const { ids } = params;
+    if (ids.length < 2 || new Set(ids).size !== ids.length) {
+      throw groupInvalid('编组至少要两个对象');
+    }
+    const found = this.locate(document, params.baseVersion, ids);
+    if (found.size !== 1) throw groupInvalid('要编组的对象要在同一页上');
+    const [index, objects] = [...found][0]!;
+    if (objects.some((object) => object.ocrText)) throw groupInvalid('识别出的文字层不能编组');
+    const wanted = new Set(ids);
+    const touched = new Set(objects.flatMap((o) => o.groups?.map((group) => group.id) ?? []));
+    const rest = document.pages[index]!.objects.filter((o) => !wanted.has(o.id));
+    if (rest.some((o) => o.groups?.some((group) => touched.has(group.id)))) {
+      throw groupInvalid('编组里的对象要一起选上');
+    }
+    const group = this.nextGroupId();
+    const before = objects.map((object) => object.groups);
+    const result = this.commit(document, {
+      label: `编组 ${objects.length} 个对象`,
+      pages: [index],
+      forward: () => {
+        for (const object of objects) object.groups = [{ id: group }, ...(object.groups ?? [])];
+      },
+      backward: () => objects.forEach((object, i) => (object.groups = before[i])),
+    });
+    return { version: result.version, group };
+  }
+
+  /** `edit.ungroup`：去掉这些对象各自最外层的组，整组都去掉。 */
+  private ungroup(params: EditUngroupParams): EditResult {
+    const document = this.document(params.docId);
+    const found = this.locate(document, params.baseVersion, params.ids);
+    const members: FakeObject[] = [];
+    const pages: number[] = [];
+    for (const [index, objects] of found) {
+      const outer = new Set(objects.flatMap((o) => o.groups?.[0]?.id ?? []));
+      if (outer.size === 0) continue;
+      const all = document.pages[index]!.objects.filter((o) => outer.has(o.groups?.[0]?.id ?? ''));
+      // 整组都要改：有锁着的、原有的成员也不行
+      this.locate(
+        document,
+        params.baseVersion,
+        all.map((o) => o.id),
+      );
+      members.push(...all);
+      pages.push(index);
+    }
+    if (members.length === 0) throw groupInvalid('选中的对象不在编组里');
+    const before = members.map((object) => object.groups);
+    return this.commit(document, {
+      label: '取消编组',
+      pages,
+      forward: () => {
+        for (const object of members) {
+          const inner = object.groups!.slice(1);
+          object.groups = inner.length > 0 ? inner : undefined;
+        }
+      },
+      backward: () => members.forEach((object, i) => (object.groups = before[i])),
+    });
+  }
+
+  /** `edit.setMeta`：改对象自己的名字、锁定，或者一个组的。和现在一样时版本号不变。 */
+  private setMeta(params: EditSetMetaParams): EditResult {
+    const document = this.document(params.docId);
+    const { group } = params;
+    if ((params.ids === undefined) === (group === undefined)) {
+      throw groupInvalid('ids、group 要正好给一个');
+    }
+    if (params.name === undefined && params.locked === undefined) {
+      throw groupInvalid('name、locked 至少给一个');
+    }
+    const name = params.name?.replace(/\p{Cc}/gu, '').trim();
+    if (name !== undefined && Array.from(name).length > OBJECT_NAME_MAX_CHARS) {
+      throw groupInvalid(`名字最长 ${OBJECT_NAME_MAX_CHARS} 个字`);
+    }
+    const ids =
+      params.ids ??
+      this.page(params.docId, group!.pageId)
+        .objects.filter((o) => o.groups?.some((each) => each.id === group!.id))
+        .map((o) => o.id);
+    if (ids.length === 0) throw { code: ERROR_CODE.E_OBJECT_NOT_FOUND, message: '对象不存在' };
+    const found = this.locate(document, params.baseVersion, ids, true);
+    if (found.size !== 1) throw groupInvalid('要改的对象要在同一页上');
+    const [index, objects] = [...found][0]!;
+    if (objects.some((object) => object.ocrText)) {
+      throw groupInvalid('识别出的文字层不能改名、锁定');
+    }
+    const read = (object: FakeObject) => ({
+      name: object.name,
+      locked: object.locked,
+      groups: object.groups,
+    });
+    const before = objects.map(read);
+    const after = objects.map((object) => {
+      if (!group) {
+        return {
+          name: name === undefined ? object.name : name || undefined,
+          locked: params.locked ?? object.locked,
+          groups: object.groups,
+        };
+      }
+      return {
+        ...read(object),
+        groups: object.groups!.map((each): GroupInfo => {
+          if (each.id !== group.id) return each;
+          const label = name ?? each.name;
+          const locked = params.locked ?? each.locked;
+          return { id: each.id, ...(label ? { name: label } : {}), ...(locked ? { locked } : {}) };
+        }),
+      };
+    });
+    const same = (a: ReturnType<typeof read>, b: ReturnType<typeof read>) =>
+      (a.name ?? '') === (b.name ?? '') &&
+      Boolean(a.locked) === Boolean(b.locked) &&
+      JSON.stringify(a.groups ?? []) === JSON.stringify(b.groups ?? []);
+    if (before.every((state, i) => same(state, after[i]!))) return { version: document.version };
+    const apply = (states: readonly ReturnType<typeof read>[]) =>
+      objects.forEach((object, i) => Object.assign(object, states[i]!));
+    return this.commit(document, {
+      label: params.locked === undefined ? '改名' : params.locked ? '锁定' : '解锁',
+      pages: [index],
+      forward: () => apply(after),
+      backward: () => apply(before),
+    });
+  }
+
   /** `clipboard.copy`：照抄一份放进剪贴板，不改文档。只能添加内容的页也能复制。 */
   private copy(params: ClipboardCopyParams): ClipboardInfo {
     const document = this.document(params.docId);
@@ -1333,7 +1497,7 @@ export class FakeEngine {
     const token = `fake-${this.tokenBase}-${++this.copies}`;
     this.clipboard = {
       token,
-      objects: objects.map(copyOf),
+      objects: wholeGroupsOnly(page, objects).map(copyOf),
       display: displayMatrix({ cropBox: page.cropBox, rotate: page.rotate }),
       bounds,
     };
@@ -1376,7 +1540,8 @@ export class FakeEngine {
     this.checkVersion(document, params.baseVersion);
     const { page, objects } = this.copyable(document, params.ids);
     const [dx, dy] = params.offset;
-    return this.insertCopies(document, page, objects.map(copyOf), [1, 0, 0, 1, dx, dy], '复制');
+    const copies = wholeGroupsOnly(page, objects).map(copyOf);
+    return this.insertCopies(document, page, copies, [1, 0, 0, 1, dx, dy], '复制');
   }
 
   private insertCopies(
@@ -1389,8 +1554,16 @@ export class FakeEngine {
     const live = document.pages.flatMap((p) => p.objects.map((o) => o.id));
     const first = Math.max(document.lastObjectId, ...live) + 1;
     document.lastObjectId = first + copies.length - 1;
+    // 整组粘出来的编成新的一组（换新编号，套组照套），组的锁不带
+    const renamed = new Map<string, string>();
+    const regroup = (group: GroupInfo): GroupInfo => {
+      const id = renamed.get(group.id) ?? this.nextGroupId();
+      renamed.set(group.id, id);
+      return { id, ...(group.name ? { name: group.name } : {}) };
+    };
     const added = copies.map((copy, i): FakeObject => ({
       ...copy,
+      ...(copy.groups ? { groups: copy.groups.map(regroup) } : {}),
       id: first + i,
       bbox: copy.bbox ? transformBox(matrix, copy.bbox) : null,
       ...(copy.clip ? { clip: transformBox(matrix, copy.clip) } : {}),
@@ -1438,7 +1611,12 @@ export class FakeEngine {
     const live = document.pages.flatMap((p) => p.objects.map((o) => o.id));
     const first = Math.max(document.lastObjectId, ...live) + 1;
     document.lastObjectId = first + children.length - 1;
-    const exploded = children.map((child, i): FakeObject => ({ ...child, id: first + i }));
+    // 拆出来的对象还在原来内容组所在的编组里
+    const exploded = children.map((child, i): FakeObject => ({
+      ...child,
+      ...(object.groups ? { groups: [...object.groups, ...(child.groups ?? [])] } : {}),
+      id: first + i,
+    }));
     const result = this.commit(document, {
       label: '拆开内容组',
       pages: [index],
@@ -2075,7 +2253,7 @@ export class FakeEngine {
   private setField(params: CompSetFieldParams): EditResult {
     const document = this.document(params.docId);
     const [index, objects] = [
-      ...this.locate(document, params.baseVersion, [params.compId]).entries(),
+      ...this.locate(document, params.baseVersion, [params.compId], true).entries(),
     ][0]!;
     const object = objects[0]!;
     const before = object.comp;
@@ -2125,6 +2303,7 @@ export class FakeEngine {
       document,
       params.baseVersion,
       changes.map((change) => change.object.id),
+      true,
     );
     return this.commit(document, {
       label: '设置填写顺序',
@@ -2620,7 +2799,17 @@ function isAdded(object: FakeObject): boolean {
  * 复制时照抄一个对象。和真引擎一样：骑缝章的一条变成普通印章图片，字段名、填写顺序不抄；粘出来的算这次新加的。
  */
 function copyOf(object: FakeObject): FakeChild {
-  const { id: _id, original: _original, comp, image, text, bbox, ...rest } = object;
+  // 名字带上，锁不带
+  const {
+    id: _id,
+    original: _original,
+    locked: _locked,
+    comp,
+    image,
+    text,
+    bbox,
+    ...rest
+  } = object;
   const copy: FakeChild = {
     ...rest,
     bbox: bbox ? [...bbox] : null,
@@ -2636,6 +2825,29 @@ function copyOf(object: FakeObject): FakeChild {
   }
   if (text) copy.text = { ...text };
   return copy;
+}
+
+/** 复制时组的规矩：整组复制的带上组，只复制了组里一部分的不带。 */
+function wholeGroupsOnly(page: FakePage, objects: readonly FakeObject[]): FakeObject[] {
+  const copied = new Set(objects.map((o) => o.id));
+  const partial = new Set(
+    page.objects
+      .filter((o) => !copied.has(o.id))
+      .flatMap((o) => o.groups?.map((group) => group.id) ?? []),
+  );
+  return objects.map((object) => {
+    const kept = object.groups?.filter((group) => !partial.has(group.id)) ?? [];
+    return { ...object, groups: kept.length > 0 ? kept : undefined };
+  });
+}
+
+/** 改它的命令要拦下的：套打底图、自己锁着的、在锁着的组里的。 */
+function isLocked(object: FakeObject): boolean {
+  return (
+    object.backdrop === true ||
+    object.locked === true ||
+    (object.groups?.some((group) => group.locked) ?? false)
+  );
 }
 
 /** 几个用户空间包围盒合起来的。 */
@@ -2780,6 +2992,11 @@ function styleInvalid(message: string): RpcError {
 
 function invalid(detail: string): RpcError {
   return { code: ERROR_CODE.E_INVALID_ARGUMENT, message: '参数不合法', data: { detail } };
+}
+
+/** 编组、改名、锁定被拒绝：和真引擎一样 `message` 是给用户看的原因。 */
+function groupInvalid(message: string): RpcError {
+  return { code: ERROR_CODE.E_INVALID_ARGUMENT, message };
 }
 
 /** 裁剪、替换图片被拒绝：和真引擎一样 `message` 是给用户看的原因。 */

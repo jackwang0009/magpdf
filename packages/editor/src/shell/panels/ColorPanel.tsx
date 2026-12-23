@@ -99,6 +99,10 @@ export function ColorPanel({ api }: { readonly api?: PanelVisibility }) {
   const selection = useEditorStore(
     (s) => (documentId ? s.documents[documentId]?.selection : undefined) ?? NO_SELECTION,
   );
+  /** 只在这次打开锁着的对象 */
+  const sessionLocked = useEditorStore((s) =>
+    documentId ? s.documents[documentId]?.locked : undefined,
+  );
   const epoch = useEditorStore((s) =>
     documentId ? (s.documents[documentId]?.colorEpoch ?? 0) : 0,
   );
@@ -157,7 +161,7 @@ export function ColorPanel({ api }: { readonly api?: PanelVisibility }) {
 
   const role: PaintRole = textOnly ? 'fill' : line ? 'stroke' : paintRole;
   const current = role === 'fill' ? fill : stroke;
-  const target = paintTarget(snapshot, selection);
+  const target = paintTarget(snapshot, selection, sessionLocked);
   const blocked =
     target.kind === 'refused'
       ? target.reason

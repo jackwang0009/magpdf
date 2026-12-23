@@ -2,6 +2,7 @@ import { useMemo } from 'react';
 import type { PageObject, PageSnapshot } from '../../document/types';
 import { activeDocument, useEditorStore } from '../../store/editorStore';
 import type { DocumentState } from '../../store/editorStore';
+import { hasLockedObject } from '../../store/grouping';
 import type { ToolId } from '../../tools/tools';
 
 /** 选中的对象所在的文档、页，和能不能改。 */
@@ -13,6 +14,8 @@ interface Located {
   readonly object: PageObject;
   /** 这一页只能叠加内容，而对象是原有的：不能改 */
   readonly frozen: boolean;
+  /** 对象锁定着：原有文字不能改；组件参数照常能改 */
+  readonly locked: boolean;
 }
 
 /** 字符面板、段落面板现在对着什么：选中的一个文本组件、选中的一个原有文字，或者新建文字的样式。 */
@@ -34,10 +37,9 @@ export type TextTarget =
  */
 export function resolveTextTarget(doc: DocumentState | undefined, tool: ToolId): TextTarget {
   if (!doc) return { kind: 'none' };
+  const wanted = new Set(doc.selection);
   const selected = doc.snapshot.pages.flatMap((page) =>
-    page.objects
-      .filter((object) => doc.selection.includes(object.id))
-      .map((object) => ({ page, object })),
+    page.objects.filter((object) => wanted.has(object.id)).map((object) => ({ page, object })),
   );
   if (selected.length > 1) return { kind: 'multiple' };
   const entry = selected[0];
@@ -49,6 +51,7 @@ export function resolveTextTarget(doc: DocumentState | undefined, tool: ToolId):
     page,
     object,
     frozen: Boolean(page.overlayOnly && !object.added),
+    locked: hasLockedObject(doc, [object.id]),
   };
   if (object.type === 'component' && object.component?.kind === 'text') {
     return { ...located, kind: 'component', component: object.component };

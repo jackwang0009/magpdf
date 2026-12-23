@@ -21,6 +21,7 @@ import { planRelease, releaseClip } from '../../store/clipEdit';
 import { activeDocument, editorStore, useEditorStore } from '../../store/editorStore';
 import type { DocumentState } from '../../store/editorStore';
 import { canExplodeForm, explodeForm } from '../../store/formExplode';
+import { hasLockedObject } from '../../store/grouping';
 import { canEditImage, isImageObject } from '../../store/imageEdit';
 import { overlayOnlyDetail } from '../DocumentBanner';
 import { useEditorHost } from '../editorHost';
@@ -45,8 +46,10 @@ export function PropertiesPanel() {
   const doc = useEditorStore(activeDocument);
   const host = useEditorHost();
   if (!doc) return <Empty />;
+  // 选中一个大编组时有几千个
+  const wanted = new Set(doc.selection);
   const objects = doc.snapshot.pages.flatMap((page) =>
-    page.objects.filter((o) => doc.selection.includes(o.id)).map((o) => ({ page, o })),
+    page.objects.filter((o) => wanted.has(o.id)).map((o) => ({ page, o })),
   );
   if (objects.length === 0) {
     return (
@@ -59,10 +62,19 @@ export function PropertiesPanel() {
   const frozen = objects
     .filter(({ page, o }) => page.overlayOnly && !o.added)
     .map(({ page }) => page);
+  // 锁定的（组里单独锁了一个、撤销又锁上了的）位置、大小、外观改不了；组件参数、字段名称照常能改
+  const locked = hasLockedObject(
+    doc,
+    objects.map(({ o }) => o.id),
+  );
   const readOnly =
     frozen.length > 0 ? (
       <p className="mg-props-readonly" title={overlayOnlyDetail(frozen)}>
         <Icon name="lock" size={12} /> {t.overlayOnly.properties}
+      </p>
+    ) : locked ? (
+      <p className="mg-props-readonly">
+        <Icon name="lock" size={12} /> {t.grouping.lockedProperties}
       </p>
     ) : null;
   // 选中的全是路径（不是组件）时能改外观；几个一起改，里面有别的对象时引擎整条不收，这里就不给改
@@ -74,7 +86,7 @@ export function PropertiesPanel() {
       mockStyles={objects.map(({ o }) => mockStyle(o))}
       documentId={doc.snapshot.id}
       version={doc.snapshot.version}
-      readOnly={frozen.length > 0}
+      readOnly={frozen.length > 0 || locked}
     />
   ) : null;
   // 被别的形状剪切着的（裁剪过的图用裁剪那一套，不在这里说）：多一行“剪切”，能在这里去掉
@@ -107,6 +119,7 @@ export function PropertiesPanel() {
     : undefined;
   // 只能叠加内容的页上原有的对象不能动；组件的大小由参数（条高、字号）决定，拉伸会把条码、字形拉变形
   const frozenHere = Boolean(entry.page.overlayOnly && !object.added);
+  const stuck = frozenHere || locked;
   const fixedSize = object.type === 'component';
   /** 把对象的外框改成 `next`（页面坐标，pt）：交给修改入口的是把原外框映到新外框的变换，撤销照常。 */
   const transformTo = (next: Rect) => {
@@ -168,7 +181,7 @@ export function PropertiesPanel() {
           // 文档版本变了（改了字、撤销了）重新读一遍
           key={`${object.id}|${doc.snapshot.version}`}
           object={object}
-          readOnly={frozenHere}
+          readOnly={stuck}
           documentId={documentId}
         />
       ) : null}
@@ -176,7 +189,7 @@ export function PropertiesPanel() {
         <ImageSection
           key={`${object.image?.kind ?? ''}:${object.image?.opacity ?? ''}`}
           object={object}
-          readOnly={frozenHere}
+          readOnly={stuck}
           setOpacity={setImageOpacity}
           editable={canEditImage(doc, object.id, imageEditor)}
         />
@@ -194,7 +207,7 @@ export function PropertiesPanel() {
                   label={label}
                   value={b[axis]}
                   positive={size}
-                  disabled={frozenHere || (size && fixedSize)}
+                  disabled={stuck || (size && fixedSize)}
                   onCommit={(value) => {
                     const next = { ...b, [axis]: value };
                     if (object.image && axis === 'width' && b.width > 0) {
@@ -212,7 +225,7 @@ export function PropertiesPanel() {
           <label className="mg-transform-field mg-transform-angle">
             <span aria-hidden>{t.properties.rotation}</span>
             <RotateField
-              disabled={frozenHere || !host?.documentEditor(documentId)}
+              disabled={stuck || !host?.documentEditor(documentId)}
               onCommit={(degrees) =>
                 host?.documentEditor(documentId)?.transformObjects([
                   {
@@ -228,7 +241,7 @@ export function PropertiesPanel() {
             />
           </label>
         </div>
-        {fixedSize && !frozenHere ? (
+        {fixedSize && !stuck ? (
           <p className="mg-props-hint">{t.properties.componentSizeHint}</p>
         ) : null}
       </PropertySection>
@@ -238,7 +251,7 @@ export function PropertiesPanel() {
           // 文档版本变了（改了颜色、撤销了）重新读一遍
           key={`color|${object.id}|${doc.snapshot.version}`}
           object={object}
-          readOnly={frozenHere}
+          readOnly={stuck}
           documentId={documentId}
         />
       )}

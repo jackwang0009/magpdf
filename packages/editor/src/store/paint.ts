@@ -73,10 +73,11 @@ function frozen({ object, page }: Selected): boolean {
   return page.overlayOnly !== undefined && object.added !== true;
 }
 
-/** 按现在的选区决定颜色用到哪里。 */
+/** 按现在的选区决定颜色用到哪里。`locked` 是只在这次打开锁着的对象（`DocumentState.locked`）。 */
 export function paintTarget(
   snapshot: DocumentSnapshot | undefined,
   selection: readonly string[],
+  locked?: readonly string[],
 ): PaintTarget {
   const objects = snapshot ? selectedObjects(snapshot, selection) : [];
   if (objects.length === 0) return { kind: 'shapeTool' };
@@ -91,6 +92,11 @@ export function paintTarget(
     if (reason) return { kind: 'refused', reason };
   }
   if (objects.some(frozen)) return { kind: 'refused', reason: t.colors.refused.frozen };
+  // 锁定的对象引擎不让改颜色（组件参数照常能改，上面已经走了组件那条）
+  const session = new Set(locked);
+  if (objects.some(({ object }) => object.locked || session.has(object.id))) {
+    return { kind: 'refused', reason: t.colors.refused.locked };
+  }
   const ids = (type: PageObject['type']) =>
     objects.flatMap(({ object }) => (object.type === type ? [object.id] : []));
   return { kind: 'objects', paths: ids('path'), texts: ids('text') };
@@ -119,8 +125,8 @@ export function applyColor({
   done,
   failed,
 }: ApplyColor): void {
-  const snapshot = documentId ? store.getState().documents[documentId]?.snapshot : undefined;
-  const target = paintTarget(snapshot, selection);
+  const doc = documentId ? store.getState().documents[documentId] : undefined;
+  const target = paintTarget(doc?.snapshot, selection, doc?.locked);
   if (target.kind === 'refused') {
     failed(target.reason);
     return;

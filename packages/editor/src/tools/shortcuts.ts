@@ -40,6 +40,8 @@ export type CommandId =
   | 'object.explodeForm'
   | 'object.clipWithShape'
   | 'object.releaseClip'
+  | 'object.group'
+  | 'object.ungroup'
   | 'object.exportImages'
   | 'object.cropImage'
   | 'object.replaceImage'
@@ -115,6 +117,9 @@ export const defaultShortcuts: readonly Shortcut[] = [
   { combo: 'Ctrl+[', command: 'object.sendBackward' },
   { combo: 'Ctrl+Shift+]', command: 'object.bringToFront' },
   { combo: 'Ctrl+Shift+[', command: 'object.sendToBack' },
+  // 编组：和 Illustrator、InDesign 一样
+  { combo: 'Ctrl+G', command: 'object.group' },
+  { combo: 'Ctrl+Shift+G', command: 'object.ungroup' },
   // 剪切路径：和 Illustrator 的建立、释放剪切蒙版一样
   { combo: 'Ctrl+7', command: 'object.clipWithShape' },
   { combo: 'Ctrl+Alt+7', command: 'object.releaseClip' },

@@ -57,6 +57,16 @@ export interface ToolContext {
   readonly options: ToolOptions;
   /** 形状工具现在选的形状（不给是矩形） */
   readonly shapeKind?: ShapeKind;
+  /** 点到的对象换成要一起选中的那些（编组，见 `document/groups`）；不给就照原样 */
+  readonly expand?: (ids: readonly string[]) => readonly string[];
+  /** 进到了编组里面：在哪一页、这一层里的对象、它们的外框（文档坐标） */
+  readonly scope?: {
+    readonly page: number;
+    readonly members: ReadonlySet<string>;
+    readonly bounds: Rect;
+  };
+  /** 图层面板里只在这次打开锁定的对象：`pages` 里标了 `locked`，`objectById` 给的没标 */
+  readonly uiLocked?: ReadonlySet<string>;
 }
 
 export interface ToolOptions {
@@ -126,6 +136,8 @@ export type ToolEffect =
       readonly degrees: number;
     }
   | { readonly type: 'deleteObjects'; readonly ids: readonly string[] }
+  /** 点到了进到的编组外面：全出来 */
+  | { readonly type: 'leaveGroup' }
   | {
       readonly type: 'cropPage';
       readonly page: number;
@@ -210,4 +222,25 @@ export function hasFrozenObject(
     const ref = ctx.objectById(id);
     return ref !== undefined && !ref.object.added && ctx.pages[ref.page]?.overlayOnly !== undefined;
   });
+}
+
+/**
+ * 这些对象里有没有锁定的（文件里锁的、只在这次打开锁的）。锁定的对象点不中，但可能跟着编组一起选上（组里单独锁了
+ * 一个），或者撤销以后还在选区里。
+ */
+export function hasLockedObject(
+  ctx: Pick<ToolContext, 'objectById' | 'uiLocked'>,
+  ids: readonly string[],
+): boolean {
+  return ids.some(
+    (id) => ctx.objectById(id)?.object.locked === true || (ctx.uiLocked?.has(id) ?? false),
+  );
+}
+
+/** 整个选区能不能移动、缩放、旋转、删除：有一个不能修改或锁定的就都不动。 */
+export function isImmovable(
+  ctx: Pick<ToolContext, 'pages' | 'objectById' | 'uiLocked'>,
+  ids: readonly string[],
+): boolean {
+  return hasFrozenObject(ctx, ids) || hasLockedObject(ctx, ids);
 }

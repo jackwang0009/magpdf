@@ -13,8 +13,10 @@ import {
 import type { AppColor, PaintRole } from '../document/colors';
 import type { ComponentValues, PlaceableComponent } from '../document/components';
 import { normalizeHex } from '../document/componentParams';
-import type { TextFontChange } from '../document/documentEditor';
+import type { MetaTarget, TextFontChange } from '../document/documentEditor';
 import { isField } from '../document/fieldOrder';
+import { inScope, metaPatcher, pageIndex, trimScope } from '../document/groups';
+import type { GroupScope } from '../document/groups';
 import type { OcrAutoState, OcrHighlight, OcrLanguage, OcrPageState } from '../document/ocr';
 import { DEFAULT_SHAPE_SETTINGS, mergeShapeSettings } from '../document/shapes';
 import type { ShapeSettings } from '../document/shapes';
@@ -72,8 +74,13 @@ export interface DocumentState {
    * 存盘照样存。画面上不画，点选、框选、全选都跳过。
    */
   readonly hidden?: readonly string[];
-  /** 图层面板里锁定的对象：只在本次会话有效。画面照常，点选、框选、全选都跳过。 */
+  /**
+   * 图层面板里锁定、又存不进文件的对象（只能添加内容的页上原有的、识别出的文字层、模拟文档）：只在本次会话有效。
+   * 画面照常，点选、框选、全选都跳过。存得进文件的锁定记在对象上（`PageObject.locked`）。
+   */
   readonly locked?: readonly string[];
+  /** 双击进到了哪一个编组里面（《交互设计》2.1）；没进时没有这一项 */
+  readonly groupScope?: GroupScope;
   /**
    * 保存时问过隐藏的对象、用户选了“照常保存”：当时藏着的对象。藏着的没有超出这些就不再问（《交互设计》2.3）。
    */
@@ -284,6 +291,12 @@ export interface EditorState {
   setView(id: string, view: ViewState): void;
   setCurrentPage(id: string, page: number): void;
   setSelection(id: string, ids: readonly string[]): void;
+  /** 进到编组里面（null 是全部出来）。选到范围外面、换页、换文档、组没了时自己出来。 */
+  setGroupScope(id: string, scope: GroupScope | null): void;
+  /** 模拟文档的编组、取消编组、改名（引擎打开的文档由引擎做，见 `store/grouping`） */
+  groupObjects(id: string, objectIds: readonly string[]): void;
+  ungroupObjects(id: string, objectIds: readonly string[]): void;
+  setObjectName(id: string, target: MetaTarget, name: string): void;
   moveObjects(id: string, ids: readonly string[], dx: number, dy: number): void;
   resizeObjects(id: string, rects: ReadonlyMap<string, Rect>): void;
   deleteObjects(id: string, ids: readonly string[]): void;
@@ -422,6 +435,8 @@ export type EditorStore = StoreApi<EditorState>;
 export function createEditorStore(): EditorStore {
   /** 模拟文档里置入的组件的编号 */
   let placedCount = 0;
+  /** 模拟文档里新编的组的编号 */
+  let groupCount = 0;
   return createStore<EditorState>()((set, get) => {
     const updateDocument = (id: string, update: (doc: DocumentState) => DocumentState) => {
       const doc = get().documents[id];
@@ -454,12 +469,12 @@ export function createEditorStore(): EditorStore {
         });
         if (!changed) return doc;
         const remaining = new Set(pages.flatMap((p) => p.objects.map((o) => o.id)));
-        return {
+        return settleScope({
           ...doc,
           snapshot: { ...doc.snapshot, pages, version: doc.snapshot.version + 1, dirty: true },
           selection: doc.selection.filter((sid) => remaining.has(sid)),
           history: [...doc.history, label].slice(-MAX_HISTORY),
-        };
+        });
       });
     };
 
@@ -526,8 +541,9 @@ export function createEditorStore(): EditorStore {
           (options?.activate ?? true) || !state.activeDocumentId
             ? snapshot.id
             : state.activeDocumentId;
+        const documents = leaveGroups(state.documents, state.activeDocumentId, activeDocumentId);
         set({
-          documents: { ...state.documents, [snapshot.id]: doc },
+          documents: { ...documents, [snapshot.id]: doc },
           documentOrder: existing ? state.documentOrder : [...state.documentOrder, snapshot.id],
           activeDocumentId,
           placing: placementFor(state.placing, activeDocumentId),
@@ -539,7 +555,9 @@ export function createEditorStore(): EditorStore {
           if (doc.snapshot === snapshot) return doc;
           const next = { ...doc, snapshot };
           const selection = doc.selection.filter((sid) => findObject(next, sid) !== undefined);
-          return selection.length === doc.selection.length ? next : { ...next, selection };
+          return settleScope(
+            selection.length === doc.selection.length ? next : { ...next, selection },
+          );
         });
       },
 
@@ -573,7 +591,12 @@ export function createEditorStore(): EditorStore {
       activateDocument(id) {
         const state = get();
         if (state.documents[id] && state.activeDocumentId !== id) {
-          set({ activeDocumentId: id, placing: placementFor(state.placing, id) });
+          const documents = leaveGroups(state.documents, state.activeDocumentId, id);
+          set({
+            activeDocumentId: id,
+            placing: placementFor(state.placing, id),
+            ...(documents === state.documents ? {} : { documents }),
+          });
         }
       },
 
@@ -586,14 +609,78 @@ export function createEditorStore(): EditorStore {
       },
 
       setCurrentPage(id, page) {
-        updateDocument(id, (doc) =>
-          doc.currentPage === page ? doc : { ...doc, currentPage: page },
-        );
+        updateDocument(id, (doc) => {
+          if (doc.currentPage === page) return doc;
+          // 换页：进到的组出来
+          const next = doc.groupScope && doc.groupScope.page !== page ? withoutScope(doc) : doc;
+          return { ...next, currentPage: page };
+        });
       },
 
       setSelection(id, ids) {
         updateDocument(id, (doc) =>
-          sameIds(doc.selection, ids) ? doc : { ...doc, selection: [...ids] },
+          sameIds(doc.selection, ids) ? doc : settleScope({ ...doc, selection: [...ids] }),
+        );
+      },
+
+      setGroupScope(id, scope) {
+        updateDocument(id, (doc) => {
+          if (!scope) return withoutScope(doc);
+          const same =
+            doc.groupScope?.page === scope.page && sameIds(doc.groupScope.ids, scope.ids);
+          return same ? doc : { ...doc, groupScope: scope };
+        });
+      },
+
+      groupObjects(id, objectIds) {
+        const group = (++groupCount).toString(16).padStart(8, '0');
+        editObjects(id, objectIds, format(t.history.group, { n: objectIds.length }), (object) => ({
+          ...object,
+          groups: [{ id: group }, ...(object.groups ?? [])],
+        }));
+      },
+
+      ungroupObjects(id, objectIds) {
+        const doc = get().documents[id];
+        if (!doc) return;
+        const wanted = new Set(objectIds);
+        const members = doc.snapshot.pages.flatMap((page) => {
+          const outer = new Set(
+            page.objects.flatMap((object) =>
+              wanted.has(object.id) ? (object.groups?.[0]?.id ?? []) : [],
+            ),
+          );
+          const index = pageIndex(page.objects);
+          return [...outer].flatMap((group) => index.members.get(group) ?? []).map((o) => o.id);
+        });
+        editObjects(id, members, t.history.ungroup, (object) => {
+          const { groups, ...rest } = object;
+          const inner = groups?.slice(1) ?? [];
+          return inner.length > 0 ? { ...rest, groups: inner } : rest;
+        });
+      },
+
+      setObjectName(id, target, name) {
+        const doc = get().documents[id];
+        if (!doc) return;
+        const objects =
+          'ids' in target
+            ? doc.snapshot.pages.flatMap((page) =>
+                page.objects.filter((object) => target.ids.includes(object.id)),
+              )
+            : (pageIndex(doc.snapshot.pages[target.group.page]?.objects ?? []).members.get(
+                target.group.id,
+              ) ?? []);
+        const current =
+          'ids' in target
+            ? objects[0]?.customName
+            : objects[0]?.groups?.find((group) => group.id === target.group.id)?.name;
+        if (objects.length === 0 || (current ?? '') === name) return;
+        editObjects(
+          id,
+          objects.map((object) => object.id),
+          t.history.rename,
+          metaPatcher(target, { name }),
         );
       },
 
@@ -639,12 +726,12 @@ export function createEditorStore(): EditorStore {
           const pages = doc.snapshot.pages.map((p) =>
             p === target ? { ...p, objects: [...p.objects, object] } : p,
           );
-          return {
+          return settleScope({
             ...doc,
             snapshot: { ...doc.snapshot, pages, version: doc.snapshot.version + 1, dirty: true },
             selection: [objectId],
             history: [...doc.history, t.history.placeComponent].slice(-MAX_HISTORY),
-          };
+          });
         });
         announceOverflow(id, page, before);
       },
@@ -703,7 +790,7 @@ export function createEditorStore(): EditorStore {
 
       setTabOrderMode(id, on) {
         updateDocument(id, (doc) => {
-          if (on) return { ...doc, selection: [], tabOrder: { clicked: [] } };
+          if (on) return { ...withoutScope(doc), selection: [], tabOrder: { clicked: [] } };
           if (!doc.tabOrder) return doc;
           const { tabOrder: _off, ...rest } = doc;
           return rest;
@@ -903,8 +990,11 @@ export function createEditorStore(): EditorStore {
           const focus = doc.ocrHighlight?.focus;
           const focusPage = focus ? page(focus.page) : null;
           const last = Math.max(0, pages.length - 1);
-          return {
-            ...doc,
+          const { groupScope: scope, ...base } = doc;
+          const scopePage = scope ? page(scope.page) : null;
+          return settleScope({
+            ...base,
+            ...(scope && scopePage !== null ? { groupScope: { ...scope, page: scopePage } } : {}),
             snapshot: { ...doc.snapshot, pages },
             selection: ids(doc.selection),
             ...(doc.hidden ? { hidden: ids(doc.hidden) } : {}),
@@ -927,7 +1017,7 @@ export function createEditorStore(): EditorStore {
               : {}),
             ...(doc.pageSelection ? { pageSelection: indices(doc.pageSelection) } : {}),
             currentPage: page(doc.currentPage) ?? Math.min(doc.currentPage, last),
-          };
+          });
         });
       },
 
@@ -1153,6 +1243,38 @@ function withField(
   };
 }
 
+/** 出进到的编组。没进时返回原来的。 */
+function withoutScope(doc: DocumentState): DocumentState {
+  if (!doc.groupScope) return doc;
+  const { groupScope: _left, ...rest } = doc;
+  return rest;
+}
+
+/** 进到的组还在不在、选区是不是还在组里面：组没了退到还在的那一层，选到了组外面就全出来。 */
+function settleScope(doc: DocumentState): DocumentState {
+  const scope = doc.groupScope;
+  if (!scope) return doc;
+  const trimmed = trimScope(doc.snapshot.pages, scope);
+  if (!trimmed) return withoutScope(doc);
+  const byId = pageIndex(doc.snapshot.pages[trimmed.page]!.objects).byId;
+  const inside = doc.selection.every((id) => {
+    const object = byId.get(id);
+    return object !== undefined && inScope(object, trimmed.page, trimmed);
+  });
+  if (!inside) return withoutScope(doc);
+  return trimmed === scope ? doc : { ...doc, groupScope: trimmed };
+}
+
+/** 换文档时出进到的编组（原来那份文档的）。没有要改的返回原来的。 */
+function leaveGroups(
+  documents: Readonly<Record<string, DocumentState>>,
+  from: string | null,
+  to: string,
+): Readonly<Record<string, DocumentState>> {
+  const previous = from !== null && from !== to ? documents[from] : undefined;
+  return previous?.groupScope ? { ...documents, [from!]: withoutScope(previous) } : documents;
+}
+
 /** 把对象加进（`on` 为真）或拿出隐藏、锁定的记录；加进去的同时从选区里去掉。没变时返回原来的。 */
 function toggleIn(
   doc: DocumentState,
@@ -1161,11 +1283,14 @@ function toggleIn(
   on: boolean,
 ): DocumentState {
   const current = doc[key] ?? [];
+  // 一个编组里可能有几千个对象
+  const had = new Set(current);
+  const given = new Set(ids);
   const next = on
-    ? [...current, ...ids.filter((id) => !current.includes(id))]
-    : current.filter((id) => !ids.includes(id));
+    ? [...current, ...ids.filter((id) => !had.has(id))]
+    : current.filter((id) => !given.has(id));
   if (sameIds(current, next)) return doc;
-  const selection = on ? doc.selection.filter((id) => !ids.includes(id)) : doc.selection;
+  const selection = on ? doc.selection.filter((id) => !given.has(id)) : doc.selection;
   return { ...doc, [key]: next, selection };
 }
 
@@ -1210,7 +1335,8 @@ export function findObject(
   const pages = prefix ? [doc.snapshot.pages[Number(prefix[1])]] : doc.snapshot.pages;
   for (const page of pages) {
     if (!page) continue;
-    const object = page.objects.find((o) => o.id === id);
+    // 按对象列表缓存的索引：选中一个很大的编组时一次要找几千个
+    const object = pageIndex(page.objects).byId.get(id);
     if (object) return { page: page.index, object };
   }
   return undefined;

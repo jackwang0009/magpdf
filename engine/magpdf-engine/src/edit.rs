@@ -24,7 +24,7 @@ use magpdf_content::pdf::object::{PdfObject, PdfStreamRef};
 use magpdf_content::pdf::ocg::reveal_view_layers;
 use magpdf_content::pdf::overlay::{OverlayLayerError, register};
 use magpdf_content::pdf::pages::{PageInfo, walk_pages};
-use magpdf_ipc::messages::LineDash;
+use magpdf_ipc::messages::{GroupInfo, LineDash};
 use pdfium_sys::{
     Bitmap, ClipBoxes, DetachedObject, Document, Library, Matrix, ObjectKind, Page, PageGeometry,
     PageObject, Rect, RenderOptions, Rgba, SaveFlags,
@@ -44,6 +44,7 @@ use magpdf_components::template::Vars;
 mod clipboard;
 mod colors;
 mod form_explode;
+mod grouping;
 mod image_edit;
 mod line_edit;
 mod repaint;
@@ -52,9 +53,12 @@ mod set_clip;
 mod shape;
 mod streams;
 
+use grouping::{Groups, Meta, page_metas};
+
 pub use clipboard::Clipboard;
 pub use colors::Paint;
 pub use form_explode::FORM_EXPLODE_MAX_OBJECTS;
+pub(crate) use grouping::LayerCopy;
 pub use image_edit::{ImageCropView, visible_bounds};
 pub use line_edit::{LineSegment, LineText, TextScope};
 pub use seam::{
@@ -119,6 +123,12 @@ pub struct ObjectSummary {
     /// 形状工具画的图形（[`shape`]）描边伸出 `bounds` 外面多少；这时 `bounds` 是图形本身的外框，不含线宽。
     /// 剪切过、还看得见的图形没有：`bounds` 是看得见的那一块，含描边。
     pub outset: Option<f32>,
+    /// 对象自己的名字（[`grouping`]）。
+    pub name: Option<String>,
+    /// 所在的编组，从最外层到最里层。
+    pub groups: Vec<GroupInfo>,
+    /// 用户锁定：自己锁着，或在锁着的组里。套打底图另看 `backdrop`。
+    pub locked: bool,
 }
 
 /// 有框的文本现在排成什么样（对象摘要里，协议的 `comp.box`）。
@@ -169,6 +179,9 @@ pub enum EditError {
     /// 锁定的对象（套打底图，[`crate::overlay`]）不能改：移动、改色、删除、调层级、拆开都不行。
     #[error("底图是锁定的，不能修改")]
     Locked,
+    /// 用户锁定的对象（自己锁着，或在锁着的组里，[`grouping`]）不能改，解锁再改。
+    #[error("对象已锁定，先解锁再改")]
+    UserLocked,
     #[error("命令没有指定对象")]
     NoTarget,
     /// 套打底图的图层没能登记进提取出的文件（[`magpdf_content::pdf::overlay::register`]），说明是给开发看的。
@@ -908,12 +921,19 @@ impl<'lib> Session<'lib> {
         let ids = page_ids(&mut self.ids, &mut self.next_id, page, count);
         let created = &self.created;
         let mut clips = ClipBoxes::default();
+        // 编组的名字、锁定要看整页才知道，先把每个对象身上记的东西读出来
+        let metas = page_metas(&page_obj);
+        let groups = Groups::of(&metas);
         Ok((0..count)
             .filter_map(|z| {
                 let object = page_obj.object(z)?;
                 let id = *ids.get(z)?;
                 let added = created.contains(&id);
-                Some(summary(id, z, &object, &view, added, &mut clips))
+                let labels = Labels {
+                    meta: &metas[z],
+                    groups: &groups,
+                };
+                Some(summary(id, z, &object, &view, added, &mut clips, labels))
             })
             .collect())
     }
@@ -941,16 +961,31 @@ impl<'lib> Session<'lib> {
                 continue;
             }
             let added = self.created.contains(id);
-            let hit = summary(*id, z, &object, &view, added, &mut clips);
+            let meta = Meta::read(&object);
+            // 组的名字、锁定要看整页，点中了组里的对象再去读
+            let labels = Labels {
+                meta: &meta,
+                groups: &Groups::default(),
+            };
+            let hit = summary(*id, z, &object, &view, added, &mut clips, labels);
             if mode == HitMode::Top && !hit.pickable {
                 continue;
             }
-            hits.push(hit);
+            hits.push((hit, meta));
             if mode == HitMode::Top {
                 break;
             }
         }
-        Ok(hits)
+        // 点中的对象在组里时，组的名字、锁定要看整页
+        if hits.iter().any(|(_, meta)| !meta.groups.is_empty()) {
+            let metas = page_metas(&page_obj);
+            let groups = Groups::of(&metas);
+            for (hit, meta) in &mut hits {
+                hit.groups = groups.info(meta);
+                hit.locked = groups.locks(meta);
+            }
+        }
+        Ok(hits.into_iter().map(|(hit, _)| hit).collect())
     }
 
     /// 一页能不能修改原有对象（方案 2.3 的保真校验）。返回 `None` 表示可以，`Some` 是原因。
@@ -1113,6 +1148,7 @@ impl<'lib> Session<'lib> {
                 pages.push(page);
             }
         }
+        self.ensure_not_locked(&selected.iter().copied().collect::<Vec<_>>())?;
         pages.sort_unstable();
         for &page in &pages {
             if let Some(reason) = self.check_fidelity(page)? {
@@ -1396,6 +1432,7 @@ impl<'lib> Session<'lib> {
     pub fn set_image_opacity(&mut self, ids: &[ObjectId], opacity: f32) -> Result<Change> {
         check_opacity(opacity).map_err(EditError::Component)?;
         self.doc.release_pages(KEPT_PAGES);
+        self.ensure_not_locked(ids)?;
         for &id in ids {
             self.ensure_unlocked(id)?;
             let (page, z) = self.locate(id)?;
@@ -1515,6 +1552,7 @@ impl<'lib> Session<'lib> {
                 &current,
                 Some(vars),
             )?;
+            grouping::carry_marks(&object, &replacement.as_object(), &[MARK])?;
             atoms.push(Atom::Replace {
                 id,
                 spare: Some(replacement),
@@ -2061,6 +2099,7 @@ impl<'lib> Session<'lib> {
         }
         self.doc.release_pages(KEPT_PAGES);
         self.ensure_unlocked(id)?;
+        self.ensure_not_locked(&[id])?;
         let (page, z) = self.locate(id)?;
         if !self.created.contains(&id)
             && let Some(reason) = self.check_fidelity(page)?
@@ -2093,6 +2132,7 @@ impl<'lib> Session<'lib> {
             };
             (DetachedObject::adopt(made.object), planned)
         };
+        let replacement = self.inherit(id, page, z, replacement)?;
         let mut atom = Atom::Replace {
             id,
             spare: Some(replacement),
@@ -2115,6 +2155,93 @@ impl<'lib> Session<'lib> {
             size: now.size,
         });
         Ok((change, outcome))
+    }
+
+    /// 换上去的新文字 `made` 接着原来那个对象（第 `page` 页第 `z` 个，编号 `id`）身上的剪切和标记内容（编组、
+    /// 名字和锁定、`/OC`、`/P`……）。
+    fn inherit(
+        &mut self,
+        id: ObjectId,
+        page: usize,
+        z: usize,
+        made: DetachedObject,
+    ) -> Result<DetachedObject> {
+        let clipped = {
+            let page_obj = self.doc.keep_page(page)?;
+            let object = page_obj.object(z).ok_or(EditError::NoObject(id))?;
+            object.clip_path_count() > 0
+        };
+        let made = if clipped {
+            self.clip_like(id, page, z, made)?
+        } else {
+            made
+        };
+        let page_obj = self.doc.keep_page(page)?;
+        let original = page_obj.object(z).ok_or(EditError::NoObject(id))?;
+        grouping::carry_marks(&original, &made.as_object(), &[])?;
+        Ok(made)
+    }
+
+    /// 给 `made` 套上第 `z` 个对象的剪切，写进那个对象所在的内容流（经临时页重新解析，见
+    /// [`Document::reparse_in_stream`]）。带不过去（剪切里有文字）就拒绝。
+    fn clip_like(
+        &mut self,
+        id: ObjectId,
+        page: usize,
+        z: usize,
+        made: DetachedObject,
+    ) -> Result<DetachedObject> {
+        let refuse = || {
+            EditError::Text(
+                "这段文字的剪切带不过去（剪切里有文字或者内容流解释不了），没有改".to_owned(),
+            )
+        };
+        if self.clip_stays(&[id])?.contains(&id) {
+            return Err(refuse());
+        }
+        // 内容分成几条流的原有页先理顺（本来写进页面时也要做），流的序号才对得上
+        if !self.created.contains(&id) {
+            self.untangle(page)?;
+        }
+        let (_, _, map) = self.parse_page(page)?.ok_or_else(refuse)?;
+        if map
+            .objects
+            .get(z)
+            .is_none_or(|object| !object.params.clip_texts.is_empty())
+        {
+            return Err(refuse());
+        }
+        let stream = set_clip::stream_of(&map, z)?;
+        let before = {
+            let object = made.as_object();
+            (object.matrix(), (object.kind(), object.bounds()))
+        };
+        let page_obj = self.doc.keep_page(page)?;
+        let source = page_obj.object(z).ok_or(EditError::NoObject(id))?;
+        let media = page_obj.media_box();
+        let crop = page_obj.bounding_box().unwrap_or(media);
+        let mut placed =
+            self.doc
+                .reparse_in_stream(vec![made], stream, media, crop, Some(&source))?;
+        let made = placed.pop().ok_or_else(refuse)?;
+        // 重新解析出来的还是那个文字对象
+        let object = made.as_object();
+        let same_matrix = object.matrix().zip(before.0).is_some_and(|(a, b)| {
+            [
+                (a.a, b.a),
+                (a.b, b.b),
+                (a.c, b.c),
+                (a.d, b.d),
+                (a.e, b.e),
+                (a.f, b.f),
+            ]
+            .iter()
+            .all(|(x, y)| (x - y).abs() <= 1e-3 * y.abs().max(1.0))
+        });
+        if !same_matrix || !same_shape(&(object.kind(), object.bounds()), &before.1) {
+            return Err(refuse());
+        }
+        Ok(made)
     }
 
     /// 对象现在的样子。路径看它画的时候填不填充、描不描边，另给线宽、线型、不透明度；文字按渲染模式；别的
@@ -2194,7 +2321,10 @@ impl<'lib> Session<'lib> {
             if let Some(at) = at {
                 placement.move_to(at);
             }
-            placement.rebuild(&page_obj, spec, None)?
+            let made = placement.rebuild(&page_obj, spec, None)?;
+            // 编组、名字和锁定带到新生成的对象上
+            grouping::carry_marks(&object, &made.as_object(), &[MARK])?;
+            made
         };
         let mut atoms = vec![Atom::Replace {
             id,
@@ -2389,6 +2519,7 @@ impl<'lib> Session<'lib> {
                 pages.push(page);
             }
         }
+        self.ensure_not_locked(&targets)?;
         for page in pages {
             if let Some(reason) = self.check_fidelity(page)? {
                 return Err(EditError::PageNotEditable { page, reason });
@@ -3273,6 +3404,13 @@ impl PageView {
     }
 }
 
+/// 一个对象身上记的东西，和看它所在组的名字、锁定要用的整页编组表。
+#[derive(Clone, Copy)]
+struct Labels<'a> {
+    meta: &'a Meta,
+    groups: &'a Groups<'a>,
+}
+
 fn summary(
     id: ObjectId,
     z: usize,
@@ -3280,17 +3418,23 @@ fn summary(
     view: &PageView,
     added: bool,
     clips: &mut ClipBoxes,
+    labels: Labels<'_>,
 ) -> ObjectSummary {
-    let ocr_text = is_ocr_layer(object);
-    let backdrop = is_backdrop(object);
-    let component = ComponentSpec::read(object);
+    let Labels { meta, groups } = labels;
+    let ocr_text = meta.is_ocr_text();
+    let backdrop = meta.is_backdrop();
+    // 身上没有对应标记的对象不用一层层找
+    let component = meta
+        .component
+        .then(|| ComponentSpec::read(object))
+        .flatten();
     let substituted = component.as_ref().and_then(|_| Substitution::read(object));
     let boxed = component
         .as_ref()
         .filter(|spec| spec.kind == ComponentKind::Text)
         .and_then(|_| BoxMarks::read(object));
     let matrix = object.matrix();
-    let drawn = shape::drawn_box(object);
+    let drawn = meta.drawn.then(|| shape::drawn_box(object)).flatten();
     let (full, cropped) = match (boxed, drawn) {
         (Some(marks), _) => (matrix.map(|matrix| box_bounds(marks, matrix)), false),
         (None, Some((bounds, _))) => (Some(bounds), false),
@@ -3328,7 +3472,7 @@ fn summary(
         pickable,
         component,
         substituted,
-        image: ImageInfo::read(object),
+        image: meta.image.then(|| ImageInfo::read(object)).flatten(),
         added,
         ocr_text,
         backdrop,
@@ -3339,6 +3483,9 @@ fn summary(
         outset: drawn
             .map(|(_, outset)| outset)
             .filter(|&outset| outset > 0.0 && !shows_part),
+        name: meta.name.clone(),
+        groups: groups.info(meta),
+        locked: groups.locks(meta),
     }
 }
 

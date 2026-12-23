@@ -353,9 +353,14 @@ function TextObjectCharacter({ target }: { readonly target: TextObjectTarget }) 
   const size = alive?.size ?? info.size;
   const color = alive?.color ?? fillNow ?? '';
 
-  const locked = frozen || !info.editable || (editor !== null && !editor.setTextFont);
-  /** 不能改的原因：这一页只能叠加内容，或者引擎说这段文字不能编辑 */
-  const reason = frozen ? t.overlayOnly.properties : info.reason;
+  const locked =
+    frozen || target.locked || !info.editable || (editor !== null && !editor.setTextFont);
+  /** 不能改的原因：这一页只能叠加内容、对象锁定着，或者引擎说这段文字不能编辑 */
+  const reason = frozen
+    ? t.overlayOnly.properties
+    : target.locked
+      ? t.grouping.lockedProperties
+      : info.reason;
 
   const changeFont = (change: TextFontChange) => {
     if (locked) return;

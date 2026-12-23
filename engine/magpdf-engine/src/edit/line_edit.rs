@@ -153,6 +153,7 @@ impl Session<'_> {
         }
         self.doc.release_pages(KEPT_PAGES);
         self.ensure_unlocked(id)?;
+        self.ensure_not_locked(&[id])?;
         let (page, z) = self.locate(id)?;
         // 先过保真校验再读：重新生成内容流会让对象变样的页，原有的文字一概不改
         if !self.created.contains(&id)
@@ -213,7 +214,12 @@ impl Session<'_> {
         let mut segment_ids: Vec<ObjectId> = Vec::with_capacity(objects.len());
         let mut inserts: Vec<(ObjectId, ObjectId, DetachedObject)> = Vec::new();
         for (segment, object) in plan.segments.iter().zip(objects) {
-            let detached = DetachedObject::adopt(object);
+            // 新写的段带着它换掉的、跟着的那个对象的剪切和标记内容
+            let source = match segment.target {
+                Target::Replace(member) | Target::Above(member) => members[member],
+            };
+            let (_, at) = self.locate(source)?;
+            let detached = self.inherit(source, page, at, DetachedObject::adopt(object))?;
             match segment.target {
                 Target::Replace(member) => {
                     segment_ids.push(members[member]);
@@ -266,6 +272,18 @@ impl Session<'_> {
                 });
             }
         }
+
+        // 同一行里别的对象也跟着改、挪、删：它们锁着一样不行
+        let touched: Vec<ObjectId> = atoms
+            .iter()
+            .filter_map(|atom| match atom {
+                Atom::Replace { id, .. } | Atom::SetMatrix { id, .. } | Atom::Delete { id, .. } => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .collect();
+        self.ensure_not_locked(&touched)?;
 
         let mut log = ChangeLog::default();
         self.apply_all(&mut atoms, &mut log)?;

@@ -1154,6 +1154,49 @@ async fn handle_request(
             };
             Ok(Some(frame::response_ok(id, &result)))
         }
+        method::EDIT_GROUP => {
+            let p: messages::EditGroupParams = decode(params)?;
+            let op = EditOp::Group {
+                ids: object_ids(&p.ids),
+            };
+            let edited = run_edit_full(engine, p.doc_id, Some(p.base_version), op, out).await?;
+            let group = edited
+                .group
+                .ok_or_else(|| ErrorCode::Internal.error_with("编组之后找不到新的组"))?;
+            let result = messages::EditGroupResult {
+                version: wire_version(edited.change.version),
+                group,
+            };
+            Ok(Some(frame::response_ok(id, &result)))
+        }
+        method::EDIT_UNGROUP => {
+            let p: messages::EditUngroupParams = decode(params)?;
+            let op = EditOp::Ungroup {
+                ids: object_ids(&p.ids),
+            };
+            apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
+        }
+        method::EDIT_SET_META => {
+            let p: messages::EditSetMetaParams = decode(params)?;
+            let (name, locked) = (p.name, p.locked);
+            let op = match (p.ids, p.group) {
+                (Some(ids), None) => EditOp::SetMeta {
+                    ids: object_ids(&ids),
+                    name,
+                    locked,
+                },
+                (None, Some(group)) => EditOp::SetGroupMeta {
+                    page_id: group.page_id,
+                    group: group.id,
+                    name,
+                    locked,
+                },
+                _ => {
+                    return Err(ErrorCode::InvalidArgument.error_with("ids 和 group 要正好给一个"));
+                }
+            };
+            apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
+        }
         method::PAGE_DELETE => {
             let p: messages::PageDeleteParams = decode(params)?;
             if p.page_ids.is_empty() {
@@ -2156,8 +2199,10 @@ fn wire_object(object: &ObjectSummary) -> messages::ObjectSummary {
         },
         bbox: object.bounds.map(|b| [b.left, b.bottom, b.right, b.top]),
         z: u32::try_from(object.z).unwrap_or(u32::MAX),
-        // 现在只有套打底图是锁定的
-        locked: object.backdrop,
+        // 套打底图、自己锁着、在锁着的组里
+        locked: object.backdrop || object.locked,
+        name: object.name.clone(),
+        groups: (!object.groups.is_empty()).then(|| object.groups.clone()),
         pickable: object.pickable,
         added: object.added,
         cropped: object.cropped.then_some(true),
@@ -2442,6 +2487,7 @@ fn map_engine_error(e: EngineError) -> RpcError {
         | EditError::FormNotExplodable(_)
         | EditError::ReorderAcrossStreams { .. }
         | EditError::Locked
+        | EditError::UserLocked
         | EditError::Pages(_)),
     ) = &e
     {
@@ -2511,7 +2557,7 @@ fn edit_error_code(error: &EditError) -> ErrorCode {
     match error {
         EditError::NoObject(_) => ErrorCode::ObjectNotFound,
         EditError::PageNotEditable { .. } => ErrorCode::PageOverlayOnly,
-        EditError::Locked => ErrorCode::ObjectLocked,
+        EditError::Locked | EditError::UserLocked => ErrorCode::ObjectLocked,
         // 协议里没有“没有可撤销的操作”这样的码，按参数不合法报。
         EditError::NoTarget
         | EditError::SingularMatrix

@@ -7,6 +7,7 @@ import { copyBlocked, cutBlocked } from '../store/clipboard';
 import { optimizeBlockedReason, useEditorStore } from '../store/editorStore';
 import { exportableSelection } from '../store/exportSelection';
 import { explodableSelection } from '../store/formExplode';
+import { groupBlocked, hasLockedObject, ungroupBlocked } from '../store/grouping';
 import { editableImageSelection } from '../store/imageEdit';
 import type { CommandId } from '../tools/shortcuts';
 import { defaultShortcutMap } from '../tools/shortcuts';
@@ -67,14 +68,23 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
     optimizeBlockedReason(activeDocumentId ? s.documents[activeDocumentId] : undefined),
   );
   const pages = pageAbilities(host, activeDocumentId);
-  // 调整层级：有选中的对象，并且都不在只能叠加内容的页上（新加的组件也不行，见 reorderSelection）
+  // 调整层级：有选中的对象，没有锁定的，并且都不在只能叠加内容的页上（新加的组件也不行，见 reorderSelection）
   const canReorder = useEditorStore((s) => {
     const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
-    if (!doc || doc.selection.length === 0) return false;
+    if (!doc || doc.selection.length === 0 || hasLockedObject(doc, doc.selection)) return false;
     const selected = new Set(doc.selection);
     return !doc.snapshot.pages.some(
       (page) => page.overlayOnly && page.objects.some((object) => selected.has(object.id)),
     );
+  });
+  // 编组、取消编组：不能做时灰着，悬停写原因（见 store/grouping）
+  const groupReason = useEditorStore((s) => {
+    const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
+    return groupBlocked(doc, doc?.selection ?? [], editor);
+  });
+  const ungroupReason = useEditorStore((s) => {
+    const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
+    return ungroupBlocked(doc, doc?.selection ?? [], editor);
   });
   // 拆开内容组：选中的正好是一个内容组，并且它能拆（不是组件，没锁定，所在的页不是只能叠加内容）
   const canExplode = useEditorStore(
@@ -259,8 +269,20 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
           ...(copyReason ? { title: copyReason } : {}),
         },
         { id: 'sep1', label: '', separator: true },
-        { id: 'group', label: t.menuItems.group, disabled: true },
-        { id: 'ungroup', label: t.menuItems.ungroup, disabled: true },
+        {
+          id: 'group',
+          label: t.menuItems.group,
+          command: 'object.group',
+          disabled: groupReason !== null,
+          ...(groupReason !== null ? { title: groupReason } : {}),
+        },
+        {
+          id: 'ungroup',
+          label: t.menuItems.ungroup,
+          command: 'object.ungroup',
+          disabled: ungroupReason !== null,
+          ...(ungroupReason !== null ? { title: ungroupReason } : {}),
+        },
         {
           id: 'explodeForm',
           label: t.menuItems.explodeForm,

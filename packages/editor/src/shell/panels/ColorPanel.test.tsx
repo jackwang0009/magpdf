@@ -330,6 +330,24 @@ describe('颜色面板：选中对象', () => {
     expect(fillChip()).toBe('填充：#00E6E6');
   });
 
+  it('锁定的对象改不了颜色：说原因，没有数值框', async () => {
+    const [first, ...rest] = fixture();
+    const objects = first!.objects.map((o) => (o.id === 1 ? { ...o, locked: true } : o));
+    await setup({ pages: [{ ...first!, objects }, ...rest] });
+    await select('p0-1');
+    expect(find('.mg-colors-blocked')!.textContent).toBe(t.colors.refused.locked);
+    expect(find('select')).toBeNull();
+  });
+
+  it('只在这次打开锁着的对象也改不了颜色', async () => {
+    await setup();
+    act(() => editorStore.getState().setLocked(ID, ['p0-1'], true));
+    await select('p0-1', 'p0-2');
+    expect(find('.mg-colors-blocked')!.textContent).toBe(t.colors.refused.locked);
+    await select('p0-2');
+    expect(find('.mg-colors-blocked')).toBeNull();
+  });
+
   it('图片改不了颜色：说原因，没有数值框', async () => {
     await setup();
     await select('p0-4');

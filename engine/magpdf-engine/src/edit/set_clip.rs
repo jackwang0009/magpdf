@@ -319,8 +319,8 @@ fn follows_clip(object: &PageObject<'_>) -> bool {
     object.kind() == ObjectKind::Shading || object.form_objects().any(|child| follows_clip(&child))
 }
 
-/// 一个对象 PDFium 读出来的样子。
-struct Look {
+/// 一个对象 PDFium 读出来的样子。改标记内容（[`super::grouping`]）改完也用它核对。
+pub(super) struct Look {
     kind: ObjectKind,
     /// 跟着剪切走的（[`follows_clip`]）不记。
     bounds: Option<Rect>,
@@ -336,7 +336,7 @@ struct Look {
 }
 
 impl Look {
-    fn of(object: &PageObject<'_>) -> Self {
+    pub(super) fn of(object: &PageObject<'_>) -> Self {
         let kind = object.kind();
         let bounds =
             |object: &PageObject<'_>| (!follows_clip(object)).then(|| object.bounds()).flatten();
@@ -363,6 +363,18 @@ impl Look {
 
     /// 除了剪切都一样。
     fn matches(&self, other: &Self) -> bool {
+        self.matches_apart_from_marks(other) && self.marks == other.marks
+    }
+
+    /// 除了标记内容都一样，剪切路径也一样（只改标记时的核对，标记另外逐项比）。
+    pub(super) fn same_but_marks(&self, other: &Self) -> bool {
+        self.matches_apart_from_marks(other)
+            && self.clips.len() == other.clips.len()
+            && self.clips.iter().zip(&other.clips).all(|(a, b)| a.same(b))
+    }
+
+    /// 剪切、标记内容以外都一样。
+    fn matches_apart_from_marks(&self, other: &Self) -> bool {
         let bounds = |a: &Option<Rect>, b: &Option<Rect>| match (a, b) {
             (Some(a), Some(b)) => same_rect(*a, *b),
             (None, None) => true,
@@ -412,7 +424,6 @@ impl Look {
                 .iter()
                 .zip(&other.children)
                 .all(|(a, b)| a.0 == b.0 && bounds(&a.1, &b.1))
-            && self.marks == other.marks
     }
 }
 
@@ -900,7 +911,7 @@ fn matching_shape(page: &Page<'_>) -> Vec<Shape> {
 }
 
 /// 这个对象写在页面内容流的第几条里。
-fn stream_of(map: &PageMap, z: usize) -> Result<usize> {
+pub(super) fn stream_of(map: &PageMap, z: usize) -> Result<usize> {
     map.objects
         .get(z)
         .and_then(|object| object.op.end.checked_sub(1))
@@ -938,6 +949,7 @@ impl<'lib> Session<'lib> {
             self.ensure_unlocked(id)?;
             targets.push((z, id));
         }
+        self.ensure_not_locked(ids)?;
         targets.sort_unstable();
         Ok(Picked {
             page: page.unwrap_or_default(),
@@ -1033,6 +1045,8 @@ impl<'lib> Session<'lib> {
             return Err(argument(APART));
         }
         self.ensure_unlocked(shape)?;
+        // 当形状用的对象随剪切一起删掉，锁着的也不行
+        self.ensure_not_locked(&[shape])?;
         let outline = {
             let page_obj = self.doc.keep_page(page)?;
             let object = page_obj.object(shape_z).ok_or(EditError::NoObject(shape))?;

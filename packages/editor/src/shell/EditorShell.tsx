@@ -1141,8 +1141,8 @@ export function EditorShell({
           store.getState().setPlacing(null);
           return;
         }
-        const controller = activeController();
-        controller?.runCommand('edit.deselect');
+        // 进到编组里面时先退一层，否则取消选择
+        activeController()?.escape();
         return;
       }
       if (event.ctrlKey && (event.key === '=' || event.key === '+')) event.preventDefault();

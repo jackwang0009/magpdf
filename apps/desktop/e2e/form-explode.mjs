@@ -1034,7 +1034,13 @@ const layerRow = (page, name) =>
 /** 在图层面板里右键一行，等菜单出来，返回菜单里各项（名字、灰不灰）。 */
 async function openLayerMenu(page, name) {
   await showTab(page, '图层');
-  await layerRow(page, name).first().locator('.mg-layer').click({ button: 'right' });
+  const row = layerRow(page, name).first().locator('.mg-layer');
+  // 先滚到看得见，等滚动事件过去再点：菜单开着时别处一滚就关
+  await row.scrollIntoViewIfNeeded();
+  await page.evaluate(
+    () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+  );
+  await row.click({ button: 'right' });
   const popup = page.locator('.mg-menu-popup.mg-layer-context-menu');
   await popup.waitFor({ timeout: 5_000 });
   const items = await popup.locator('button.mg-menu-item[role=menuitem]').evaluateAll((buttons) =>
@@ -3380,15 +3386,20 @@ async function sessionH() {
         const label = `H2 ${what}`;
         await showTab(page, '图层');
         const toggle = layerRow(page, formUi.name).first().locator('.mg-layer-toggle').nth(which);
+        // 锁定存进文件，要等引擎回来；隐藏只记在界面上
+        const isOn = async () =>
+          which === 1
+            ? (await uiObjects(page, 0)).find((o) => o.id === formUi.id)?.locked === true
+            : (await uiState(page)).hidden.includes(formUi.id);
+        const turned = async (on, version) => {
+          await editSettled(page, version, `${label}开关`);
+          return (await isOn()) === on;
+        };
         await toggle.click();
+        const on = await turned(true, before.version + (which === 1 ? 1 : 2));
         const state = await uiState(page);
-        observe(`${label}之后`, { 锁定: state.locked, 隐藏: state.hidden, 选中: state.selection });
-        expectThat(
-          label,
-          (which === 1 ? state.locked : state.hidden).includes(formUi.id),
-          `${what}开关生效`,
-          state,
-        );
+        observe(`${label}之后`, { 开关: on, 隐藏: state.hidden, 选中: state.selection });
+        expectThat(label, on, `${what}开关生效`, state);
         // 菜单、属性面板
         await selectObjects(page, [formUi.id]);
         await showTab(page, '属性');
@@ -3437,19 +3448,18 @@ async function sessionH() {
         );
         if (shown) await page.keyboard.press('Escape');
         await toggle.click();
-        const back = await uiState(page);
         expectThat(
           label,
-          !back.locked.includes(formUi.id) && !back.hidden.includes(formUi.id),
+          await turned(false, before.version + 2),
           `${what}开关还原`,
-          back,
+          await uiState(page),
         );
       }
       const after = await snap(page, doc, 0, { picture: false });
       expectThat(
         'H2',
-        listsMatch(after.list, before.list, 0.001) && after.version === before.version,
-        '对象表、版本号都没变',
+        listsMatch(after.list, before.list, 0.001) && after.version === before.version + 2,
+        '对象表没变，版本号多了锁定、解锁两步（隐藏不算）',
         { 版本: [before.version, after.version] },
       );
     });

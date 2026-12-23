@@ -19,7 +19,7 @@ export interface HitTester {
 }
 
 /** 画布上点选、框选能不能选到：锁定的对象不能（《交互设计》2.1），看不见的对象也不能（方案 4.3）。 */
-function selectable(object: PageObject): boolean {
+export function selectable(object: PageObject): boolean {
   return !object.locked && object.pickable !== false;
 }
 

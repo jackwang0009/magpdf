@@ -1,5 +1,6 @@
 import type { ShapeKind } from '@magpdf/protocol';
 import { fontFamily, metrics, palette } from '@magpdf/ui';
+import { inflateRect } from '../geometry';
 import type { Point, Rect, Size } from '../geometry';
 import { visibleHandles } from '../tools/handles';
 import { rulerTicks } from './rulers';
@@ -30,6 +31,8 @@ export interface OverlayScene {
   readonly selected: readonly Rect[];
   /** 选区整体包围盒 */
   readonly selectionBox: Rect | null;
+  /** 进到了编组里面时这一层的外框（画灰色虚线） */
+  readonly scope: Rect | null;
   /** 选框上画不画 8 个控制点。选区不能修改时不画（方案 2.3：只能叠加内容的页上的原有对象） */
   readonly handles: boolean;
   readonly marquee: Rect | null;
@@ -96,6 +99,8 @@ export function badgeRect(corner: Point, number: number): Rect {
 }
 
 const RULER = metrics.rulerSize;
+/** 进到的编组外框离对象多远（px） */
+const SCOPE_MARGIN = 4;
 
 export function drawOverlay(ctx: CanvasRenderingContext2D, scene: OverlayScene): void {
   const { viewport, devicePixelRatio: dpr } = scene;
@@ -159,6 +164,14 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, scene: OverlayScene):
   ctx.setLineDash([]);
 
   if (scene.shape) drawShape(ctx, scene.shape);
+
+  // 进到编组里面：这一层的外框，离对象远一点免得和选框叠在一起
+  if (scene.scope) {
+    ctx.strokeStyle = palette.textMuted;
+    ctx.setLineDash([6, 4]);
+    strokeCrisp(ctx, inflateRect(scene.scope, SCOPE_MARGIN));
+    ctx.setLineDash([]);
+  }
 
   // 悬停
   if (scene.hover) {

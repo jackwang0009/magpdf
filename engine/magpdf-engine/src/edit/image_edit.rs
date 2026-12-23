@@ -29,6 +29,7 @@ use pdfium_sys::{
     Bitmap, ClipBoxes, ClipPoint, DetachedObject, Matrix, ObjectKind, PageObject, Rect, Rgba,
 };
 
+use super::grouping::carry_marks;
 use super::repaint::direct_gstates;
 use super::{
     Atom, Change, ChangeLog, EditError, KEPT_PAGES, ObjectId, PageView, Result, Session,
@@ -36,7 +37,7 @@ use super::{
 };
 use crate::compare::{Thresholds, compare};
 use crate::component::PT_PER_MM;
-use crate::image_component::{ImageAsset, ImageInfo, ImageKind, SeamPart, rename_mark};
+use crate::image_component::{self, ImageAsset, ImageInfo, ImageKind, SeamPart, rename_mark};
 use crate::scan_page::{concat, transform_rect};
 
 /// 认剪切时各点允许的偏差（pt）：坐标写成十进制小数再读回有舍入。
@@ -658,6 +659,7 @@ impl Session<'_> {
         if rect.is_some_and(|rect| rect.iter().any(|v| !v.is_finite())) {
             return Err(argument("rect 要是 [左, 上, 右, 下] 四个 0 到 1 的数"));
         }
+        self.ensure_not_locked(&[id])?;
         let target = self.image_target(id, Purpose::Crop)?;
         self.croppable(id, &target)?;
         let size = target.view.size(target.matrix);
@@ -708,6 +710,7 @@ impl Session<'_> {
     /// 替换（`edit.replaceImage`）：新图放在原来看得见的框里（比例不变、放得下为止、居中），层级、不透明度、
     /// 混合模式、别的剪切、转的角度都不变。
     pub fn replace_image(&mut self, id: ObjectId, mut image: ImageAsset) -> Result<Change> {
+        self.ensure_not_locked(&[id])?;
         let target = self.image_target(id, Purpose::Replace)?;
         // 下面有当剪切用的文字时，换过的图可能丢掉这层剪切，画面上看不出来、也核对不到
         if self.clip_stays(&[id])?.contains(&id) {
@@ -814,12 +817,11 @@ impl Session<'_> {
         Ok(fresh.detach_at(target.z)?)
     }
 
-    /// 经过临时页的对象，按页面资源名字写的标记内容会丢：从原来那份解析里接回来。
+    /// 经过临时页的对象，按页面资源名字写的标记内容会丢：从页面上现有的对象接回来（接的是同一项，和旁边照旧写成
+    /// 一段）。
     fn restore_marks(&self, target: &Target, object: &DetachedObject) -> Result<()> {
-        let fresh = self.doc.load_page(target.page)?;
-        let original = fresh
-            .object(target.z)
-            .ok_or(pdfium_sys::Error::PageObject)?;
+        let page = self.doc.keep_page(target.page)?;
+        let original = page.object(target.z).ok_or(pdfium_sys::Error::PageObject)?;
         object.as_object().copy_marks_from(&original)?;
         Ok(())
     }
@@ -976,6 +978,18 @@ impl Session<'_> {
         let page = target.page;
         let live = self.render_live(page).map_err(|_| purpose.lossy())?;
         let saved = self.render_exported(page).map_err(|_| purpose.lossy())?;
+        {
+            // 编组、名字和锁定这些标记带过去；换图时 `/MagImage` 是新写的那一层
+            let page_obj = self.doc.keep_page(page)?;
+            let original = page_obj
+                .object(target.z)
+                .ok_or(pdfium_sys::Error::PageObject)?;
+            let renewed: &[&str] = match purpose {
+                Purpose::Replace => &[image_component::MARK],
+                Purpose::Crop => &[],
+            };
+            carry_marks(&original, &replacement.as_object(), renewed)?;
+        }
         let meant = Meant::of(&replacement.as_object()).ok_or_else(|| purpose.lossy())?;
         let mut atom = Atom::Replace {
             id,

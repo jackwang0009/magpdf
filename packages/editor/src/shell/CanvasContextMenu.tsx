@@ -4,6 +4,7 @@
  */
 import { layerLabel } from '../document/objectLabel';
 import type { DocumentEditor } from '../document/documentEditor';
+import { expandToUnits, groupCarried } from '../document/groups';
 import type { PageObject } from '../document/types';
 import { t } from '../i18n';
 import { planClip, planRelease } from '../store/clipEdit';
@@ -12,6 +13,14 @@ import type { PasteTarget } from '../store/clipboard';
 import { findObject } from '../store/editorStore';
 import type { CanvasMenu, DocumentState, EditorStore } from '../store/editorStore';
 import { exportableSelection } from '../store/exportSelection';
+import {
+  groupBlocked,
+  hasLockedObject,
+  lockState,
+  selectionTargets,
+  setLocked,
+  ungroupBlocked,
+} from '../store/grouping';
 import { canEditImage, selectedImage } from '../store/imageEdit';
 import type { CommandId } from '../tools/shortcuts';
 import { ContextMenu, ContextMenuItem } from './panels/ContextMenu';
@@ -75,30 +84,75 @@ export function CanvasContextMenu({
     const { highlight: _previous, ...rest } = current;
     store.getState().setCanvasMenu(active ? { ...rest, highlight: id } : rest);
   };
+  /** 点清单里的一个：选中它所在的单位（编组），按着 Shift 时把整个单位加上或拿掉 */
   const select = (id: string, extend: boolean) => {
     close();
-    const now = store.getState().documents[documentId]?.selection ?? [];
+    const current = store.getState().documents[documentId];
+    if (!current) return;
+    const now = current.selection;
+    const unit = expandToUnits(current.snapshot.pages, [id], current.groupScope);
+    const members = new Set(unit);
     const next = !extend
-      ? [id]
+      ? unit
       : now.includes(id)
-        ? now.filter((other) => other !== id)
-        : [...now, id];
+        ? now.filter((other) => !members.has(other))
+        : [...new Set([...now, ...unit])];
     store.getState().setSelection(documentId, next);
   };
 
-  /** 删除和图层面板同一套条件：每个都没隐藏、没锁定，只能添加内容的页上只有新加的能删 */
+  /**
+   * 删除和图层面板同一套条件：每个都没锁定、没单独隐藏（整组删时组里藏着的跟着删），只能添加内容的页上只有新加的
+   * 能删
+   */
+  const carried = groupCarried(doc.snapshot.pages, selection, hidden);
   const deletable =
     selection.length > 0 &&
     selection.every((id) => {
       const found = findObject(doc, id);
-      if (!found || hidden.has(id) || isLocked(found.object)) return false;
+      if (!found || (hidden.has(id) && !carried(id)) || isLocked(found.object)) return false;
       return !doc.snapshot.pages[found.page]?.overlayOnly || Boolean(found.object.added);
     });
   const arrangeable =
     selection.length > 0 &&
+    !hasLockedObject(doc, selection) &&
     !doc.snapshot.pages.some(
       (page) => page.overlayOnly && page.objects.some((object) => selected.has(object.id)),
     );
+
+  /** 编组、取消编组、锁定（和对象菜单、图层面板一样，见 `store/grouping`） */
+  const groupItems = () => {
+    const group = groupBlocked(doc, selection, editor);
+    const ungroup = ungroupBlocked(doc, selection, editor);
+    return (
+      <>
+        <ContextMenuItem
+          label={t.menuItems.group}
+          disabled={group !== null}
+          title={group ?? undefined}
+          onSelect={command('object.group')}
+        />
+        <ContextMenuItem
+          label={t.menuItems.ungroup}
+          disabled={ungroup !== null}
+          title={ungroup ?? undefined}
+          onSelect={command('object.ungroup')}
+        />
+      </>
+    );
+  };
+
+  const lockItem = () => {
+    const targets = selectionTargets(doc, selection);
+    const states = targets.map((target) => lockState(doc, target, editor));
+    return (
+      <ContextMenuItem
+        label={t.layers.lockLayer}
+        disabled={states.every((state) => state.locked)}
+        title={states.some((state) => state.sessionOnly) ? t.layers.sessionOnly : undefined}
+        onSelect={act(() => setLocked(store, documentId, targets, true, editor))}
+      />
+    );
+  };
 
   const pasteItem = (
     <ContextMenuItem
@@ -228,6 +282,9 @@ export function CanvasContextMenu({
             disabled={selection.every((id) => hidden.has(id))}
             onSelect={act(() => store.getState().setHidden(documentId, selection, true))}
           />
+          {lockItem()}
+          <Separator />
+          {groupItems()}
           <Separator />
           {ARRANGE.map(([id, label]) => (
             <ContextMenuItem

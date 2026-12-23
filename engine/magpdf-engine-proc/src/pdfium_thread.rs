@@ -220,6 +220,27 @@ pub enum EditOp {
         page_id: u32,
         ids: Vec<ObjectId>,
     },
+    /// 把一页上的几个对象编成一组（见 `Session::group`）。
+    Group {
+        ids: Vec<ObjectId>,
+    },
+    /// 去掉对象最外层的编组（见 `Session::ungroup`）。
+    Ungroup {
+        ids: Vec<ObjectId>,
+    },
+    /// 改对象自己的名字、锁定（见 `Session::set_meta`）。
+    SetMeta {
+        ids: Vec<ObjectId>,
+        name: Option<String>,
+        locked: Option<bool>,
+    },
+    /// 改一个编组的名字、锁定（见 `Session::set_group_meta`）。
+    SetGroupMeta {
+        page_id: u32,
+        group: String,
+        name: Option<String>,
+        locked: Option<bool>,
+    },
     Undo,
     Redo,
     /// 撤销或重做到只有前 `applied` 步生效（历史记录面板）。
@@ -393,6 +414,8 @@ pub struct Edited {
     pub exploded: Option<Vec<ObjectId>>,
     /// 粘贴、复制对象：新对象的编号，从下到上。别的命令是 `None`。
     pub pasted: Option<Vec<ObjectId>>,
+    /// 编组：新组的 `/ID`。别的命令是 `None`。
+    pub group: Option<String>,
 }
 
 /// `clipboard.copy` 的结果。
@@ -417,6 +440,7 @@ struct EditExtras {
     seam: Option<SeamPlaced>,
     exploded: Option<Vec<ObjectId>>,
     pasted: Option<Vec<ObjectId>>,
+    group: Option<String>,
 }
 
 /// 对 PDFium 线程的请求。
@@ -1816,6 +1840,7 @@ impl PdfiumState {
                         seam: extras.seam,
                         exploded: extras.exploded,
                         pasted: extras.pasted,
+                        group: extras.group,
                     }
                 });
                 // 修改命令会先校验它碰到的页；刚得出的结论（不管命令成没成）也要让界面知道。
@@ -2626,6 +2651,26 @@ impl PdfiumState {
                     return Err(EngineError::NoPage { doc_id, page_id });
                 }
                 session.set_tab_order(page_id as usize, &ids)?
+            }
+            EditOp::Group { ids } => {
+                let (group, change) = session.group(&ids)?;
+                extras.group = Some(group);
+                change
+            }
+            EditOp::Ungroup { ids } => session.ungroup(&ids)?,
+            EditOp::SetMeta { ids, name, locked } => {
+                session.set_meta(&ids, name.as_deref(), locked)?
+            }
+            EditOp::SetGroupMeta {
+                page_id,
+                group,
+                name,
+                locked,
+            } => {
+                if !session.has_page(page_id as usize) {
+                    return Err(EngineError::NoPage { doc_id, page_id });
+                }
+                session.set_group_meta(page_id as usize, &group, name.as_deref(), locked)?
             }
             EditOp::Undo => session.undo()?,
             EditOp::Redo => session.redo()?,

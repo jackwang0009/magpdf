@@ -6,6 +6,7 @@
 import { MAX_IMAGE_FILE_BYTES } from '@magpdf/protocol';
 import type { ClipboardContent, ClipboardPayload } from '../document/clipboardData';
 import type { CopiedObjects, DocumentEditor } from '../document/documentEditor';
+import { groupCarried } from '../document/groups';
 import { isSeamPart } from '../document/objectLabel';
 import type { PageObject } from '../document/types';
 import { mmToPt } from '../geometry';
@@ -52,8 +53,9 @@ function findAll(doc: DocumentState, ids: readonly string[]): Found[] {
 }
 
 /**
- * 这几个对象能不能复制（复制、复制对象）：同一页上、不是套打底图、没有隐藏。锁定的、只能添加内容的页上原有的也能
- * 复制（不改它们）。能时是 null，不能时是给用户看的原因；什么也没选时是空串（不用说什么）。
+ * 这几个对象能不能复制（复制、复制对象）：同一页上、不是套打底图、没有隐藏（整个选上的编组里藏着的成员跟着整组
+ * 走）。锁定的、只能添加内容的页上原有的也能复制（不改它们）。能时是 null，不能时是给用户看的原因；什么也没选时是
+ * 空串（不用说什么）。
  */
 export function copyBlocked(
   doc: DocumentState | undefined,
@@ -67,7 +69,10 @@ export function copyBlocked(
   if (found.some((each) => each.page !== found[0]!.page)) return t.clipboard.samePage;
   if (found.some(({ object }) => object.backdrop)) return t.clipboard.noBackdrop;
   const hidden = new Set(doc.hidden ?? []);
-  return found.some(({ object }) => hidden.has(object.id)) ? t.clipboard.hiddenObject : null;
+  const carried = groupCarried(doc.snapshot.pages, ids, hidden);
+  return found.some(({ object }) => hidden.has(object.id) && !carried(object.id))
+    ? t.clipboard.hiddenObject
+    : null;
 }
 
 /** 这几个对象能不能剪切：能复制，并且能删（没锁定、没隐藏；只能添加内容的页上只有新加的能删）。 */

@@ -155,8 +155,10 @@ function selectionBounds(doc: DocumentState) {
   let minY = Infinity;
   let maxX = -Infinity;
   let maxY = -Infinity;
+  // 选中一个大编组时有几千个
+  const selected = new Set(doc.selection);
   for (const object of page.objects) {
-    if (!doc.selection.includes(object.id)) continue;
+    if (!selected.has(object.id)) continue;
     minX = Math.min(minX, object.bbox.x);
     minY = Math.min(minY, object.bbox.y);
     maxX = Math.max(maxX, object.bbox.x + object.bbox.width);

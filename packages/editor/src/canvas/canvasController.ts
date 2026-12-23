@@ -18,6 +18,8 @@ import type {
   TextLineInfo,
 } from '../document/documentEditor';
 import { fieldsInOrder, hasBackdrop, isField, renumbered } from '../document/fieldOrder';
+import { expandToUnits, pageIndex, scopeMembers, unitGroup, unitIds } from '../document/groups';
+import type { GroupScope } from '../document/groups';
 import { linearHitTester } from '../document/hitTest';
 import { mockStyle } from '../document/mockStyle';
 import { findOcrMatches, sameLineRef } from '../document/ocr';
@@ -61,6 +63,7 @@ import { requestDelete } from '../store/deleteRequest';
 import { findObject, newTextStyle } from '../store/editorStore';
 import type { DocumentState, EditorState, EditorStore, Placement } from '../store/editorStore';
 import { explodableSelection, explodeForm } from '../store/formExplode';
+import { groupSelection, ungroupSelection } from '../store/grouping';
 import { applyColor, pickedMessage, pickRefusedMessage } from '../store/paint';
 import type {
   InteractionOverlay,
@@ -70,7 +73,8 @@ import type {
   ToolPointerEvent,
 } from '../tools/machine';
 import { mapRectBetween } from '../tools/handles';
-import { hasFrozenObject } from '../tools/machine';
+import { hasLockedObject, isImmovable } from '../tools/machine';
+import { hitObjectAtScreen } from '../tools/selectTool';
 import type { SelectState } from '../tools/selectTool';
 import type { CommandId } from '../tools/shortcuts';
 import { isTextInputTarget } from '../tools/shortcuts';
@@ -241,6 +245,14 @@ export class CanvasController {
     readonly hidden: readonly string[] | undefined;
     readonly locked: readonly string[] | undefined;
     readonly pages: readonly PageSnapshot[];
+    readonly uiLocked: ReadonlySet<string>;
+  } | null = null;
+  /** `toolScope` 的缓存 */
+  private toolScopeCache: {
+    readonly snapshot: DocumentSnapshot;
+    readonly scope: GroupScope;
+    readonly layout: PageLayout;
+    readonly value: ToolContext['scope'];
   } | null = null;
   private pendingVisibleTiles = 0;
   /** 已经打过“首屏画齐”的性能标记的文档 */
@@ -620,6 +632,10 @@ export class CanvasController {
       case 'view.tabOrder':
         this.toggleTabOrder();
         return true;
+      case 'object.group':
+      case 'object.ungroup':
+        this.groupOrUngroup(command);
+        return true;
       default: {
         // Esc 先结束填写顺序
         if (command === 'edit.deselect' && this.document?.tabOrder) {
@@ -627,6 +643,11 @@ export class CanvasController {
           return true;
         }
         if (command.startsWith('edit.')) {
+          if (command === 'edit.delete' || command.startsWith('edit.nudge')) this.sayLocked();
+          // 取消选择连进到的编组一起出来
+          if (command === 'edit.deselect' && this.selecting) {
+            this.store.getState().setGroupScope(this.documentId, null);
+          }
           this.applyEffects(this.tools.command(command, this.toolContext()));
           this.invalidate();
           return true;
@@ -634,6 +655,53 @@ export class CanvasController {
         return false;
       }
     }
+  }
+
+  /** Esc：先结束填写顺序；进到编组里面时退一层，选中刚出来的那一组；否则取消选择。 */
+  escape(): void {
+    const doc = this.document;
+    const scope = doc?.groupScope;
+    if (!doc || doc.tabOrder || !scope || !this.selecting) {
+      this.runCommand('edit.deselect');
+      return;
+    }
+    const inner = scope.ids[scope.ids.length - 1]!;
+    const page = doc.snapshot.pages[scope.page];
+    const members = page ? pageIndex(page.objects).members.get(inner) : undefined;
+    const state = this.store.getState();
+    state.setGroupScope(
+      this.documentId,
+      scope.ids.length > 1 ? { page: scope.page, ids: scope.ids.slice(0, -1) } : null,
+    );
+    state.setSelection(this.documentId, members?.map((object) => object.id) ?? []);
+    this.updateCursor();
+    this.invalidate();
+  }
+
+  /** 生效的是选择工具、手上没有正在做的手势。 */
+  private get selecting(): boolean {
+    return (
+      this.tools.effective === 'select' && this.tools.stateOf<SelectState>('select').kind === 'idle'
+    );
+  }
+
+  private groupOrUngroup(command: 'object.group' | 'object.ungroup'): void {
+    const doc = this.document;
+    if (!doc) return;
+    this.commitTextEdit();
+    const act = command === 'object.group' ? groupSelection : ungroupSelection;
+    act(this.store, this.documentId, this.document?.selection ?? [], this.editor);
+  }
+
+  /** 删除、微移锁定的对象没有反应时说一声原因。 */
+  private sayLocked(): void {
+    const doc = this.document;
+    if (!doc || !this.selecting || doc.selection.length === 0) return;
+    const uiLocked = new Set(doc.locked ?? []);
+    if (!hasLockedObject({ objectById: (id) => this.objectById(id), uiLocked }, doc.selection)) {
+      return;
+    }
+    this.store.getState().setStatusMessage(t.grouping.lockedSelection, 'warning');
   }
 
   /** 键盘：Space 临时抓手。返回是否处理 */
@@ -1014,14 +1082,22 @@ export class CanvasController {
     // 分层预览在用的时候，对象本身已经跟着鼠标走了：选框也跟过去（不带控制点），不再画虚线框
     const layered = dragged.length > 0 && this.dragLayers?.ready === true && !this.dragHeld;
     const selectedRects: Rect[] = [];
+    // 组里藏起来的成员跟着整组动（算在选框里），但不单独描
+    const hidden = new Set(this.document?.hidden ?? []);
+    const outlined: Rect[] = [];
     if (layered) {
       selectedRects.push(...dragged);
+      outlined.push(...dragged);
     } else {
       for (const id of selection) {
         const ref = this.objectById(id);
-        if (ref) selectedRects.push(docRectToScreen(view, ref.docRect));
+        if (!ref) continue;
+        const rect = docRectToScreen(view, ref.docRect);
+        selectedRects.push(rect);
+        if (!hidden.has(id)) outlined.push(rect);
       }
     }
+    const scopeBounds = this.toolScope()?.bounds;
     const preview = layered ? [] : dragged;
     const selectionBox = selectedRects.length ? unionRects(selectedRects) : null;
     // 右键菜单开着时描的是清单里停在上面的那一项，鼠标最后在画布上的位置不算数
@@ -1051,16 +1127,18 @@ export class CanvasController {
       ocrMatches: ocr.matches,
       ocrFocus: ocr.focus,
       hover: hoverRect,
-      selected: selectedRects,
+      selected: outlined,
       selectionBox,
+      scope: scopeBounds ? docRectToScreen(view, scopeBounds) : null,
       // 形状工具在用时不画控制点：按在上面是画下一个，不是缩放
       handles:
         state.activeTool !== 'shape' &&
         !layered &&
-        !hasFrozenObject(
+        !isImmovable(
           {
             pages: this.document?.snapshot.pages ?? [],
             objectById: (id) => this.objectById(id),
+            uiLocked: new Set(this.document?.locked ?? []),
           },
           selection,
         ),
@@ -1186,9 +1264,18 @@ export class CanvasController {
   private requestFieldInput(from: Point, to: Point): void {
     const state = this.store.getState();
     const doc = this.document;
-    if (!state.fillViewOpen || !doc || doc.selection.length !== 1) return;
+    if (!state.fillViewOpen || !doc || doc.selection.length === 0) return;
     if (Math.hypot(to.x - from.x, to.y - from.y) >= state.toolOptions.dragThreshold) return;
-    const found = findObject(doc, doc.selection[0]!);
+    // 点在编组里的字段上时选中的是整组：正好是点到的这个单位就算
+    let id = doc.selection.length === 1 ? doc.selection[0] : undefined;
+    if (!id) {
+      const hit = this.hitAt(to);
+      const unit = hit ? this.units([hit]) : [];
+      const selected = new Set(doc.selection);
+      if (unit.length === selected.size && unit.every((each) => selected.has(each))) id = hit!;
+    }
+    if (!id) return;
+    const found = findObject(doc, id);
     if (!found || !isField(found.object)) return;
     const pageRect = this.layout.pageRect(found.page);
     const point = screenToDoc(this.view, to);
@@ -1360,8 +1447,15 @@ export class CanvasController {
     }
     const id = this.hitAt(this.hoverScreen);
     if (!id || selection.includes(id)) return null;
-    const ref = this.objectById(id);
-    return ref ? docRectToScreen(view, ref.docRect) : null;
+    // 编组里的对象描整个单位的外框，藏起来的成员不算
+    const pages = this.toolPages();
+    const rects = this.units([id]).flatMap((member) => {
+      const ref = this.objectById(member);
+      const shown = ref && pageIndex(pages[ref.page]!.objects).byId.has(member);
+      return shown ? [ref.docRect] : [];
+    });
+    const box = unionRects(rects);
+    return box ? docRectToScreen(view, box) : null;
   }
 
   private scrollbars(view: ViewState, vp: Size): OverlayScene['scrollbars'] {
@@ -1592,7 +1686,7 @@ export class CanvasController {
     let blank = !under.some((object) => doc.selection.includes(object.id));
     const top = blank ? this.hitAt(screen) : null;
     if (top) {
-      state.setSelection(this.documentId, [top]);
+      state.setSelection(this.documentId, this.units([top]));
       blank = false;
     }
     state.setCanvasMenu({
@@ -1627,10 +1721,38 @@ export class CanvasController {
     if (screen.x < 0 || screen.y < 0) return;
     const id = this.hitAt(screen);
     const target = id ? this.objectById(id) : undefined;
-    if (!target) return;
+    // 编组：一层一层进去，到最里面才是改字、拆内容组
+    if (!target || this.enterGroup(target)) return;
     if (target.object.type === 'form') this.explodeAt(target);
     else this.beginTextEdit(target, screen);
   };
+
+  /** 双击组里的对象：进到它在当前这一层里的那一组，选中里面一层的单位。它不在组里时返回 false。 */
+  private enterGroup(target: ObjectRef): boolean {
+    const doc = this.document;
+    const page = doc?.snapshot.pages[target.page];
+    const group = page && unitGroup(target.object, target.page, doc.groupScope);
+    if (!group) return false;
+    const groups = target.object.groups!;
+    const depth = groups.findIndex((each) => each.id === group.id);
+    const scope = { page: target.page, ids: groups.slice(0, depth + 1).map((each) => each.id) };
+    const state = this.store.getState();
+    state.setGroupScope(this.documentId, scope);
+    state.setSelection(this.documentId, unitIds(page, target.object, scope));
+    this.updateCursor();
+    this.invalidate();
+    return true;
+  }
+
+  /** 改一个组里的对象之前进到它所在的最里面一层：改的时候只选它一个。 */
+  private enterAllGroups(target: ObjectRef): void {
+    const groups = target.object.groups;
+    if (!groups) return;
+    this.store.getState().setGroupScope(this.documentId, {
+      page: target.page,
+      ids: groups.map((each) => each.id),
+    });
+  }
 
   /**
    * 就地修改一段已有的文字：普通文字开单行的输入框，“文本”组件开多行的文本框，别的什么也不做。
@@ -1710,6 +1832,7 @@ export class CanvasController {
     }
 
     const object = target.object;
+    this.enterAllGroups(target);
     state.setSelection(this.documentId, [object.id]);
     const edit: LineTextEdit = {
       kind: 'line',
@@ -1929,6 +2052,7 @@ export class CanvasController {
       state.setStatusMessage(t.canvas.textOverlayOnly, 'warning');
       return;
     }
+    this.enterAllGroups(target);
     state.setSelection(this.documentId, [target.object.id]);
     const { values } = component;
     const settings = boxSettings(values);
@@ -2501,18 +2625,46 @@ export class CanvasController {
                 }
               : page,
           );
-    this.toolPagesCache = { snapshot, hidden, locked, pages };
+    this.toolPagesCache = { snapshot, hidden, locked, pages, uiLocked: lockedIds };
     return pages;
+  }
+
+  /** 进到编组里面时给工具的范围：这一层里的对象和它们的外框（文档坐标）。 */
+  private toolScope(): ToolContext['scope'] {
+    const doc = this.document;
+    const scope = doc?.groupScope;
+    if (!doc || !scope || scope.page >= this.layout.pageCount) return undefined;
+    const { snapshot } = doc;
+    const layout = this.layout;
+    const cached = this.toolScopeCache;
+    if (cached?.snapshot === snapshot && cached.scope === scope && cached.layout === layout) {
+      return cached.value;
+    }
+    const members = scopeMembers(snapshot.pages, scope);
+    const box = unionRects(members.map((object) => object.bbox));
+    const pageRect = layout.pageRect(scope.page);
+    const value = box
+      ? {
+          page: scope.page,
+          members: new Set(members.map((object) => object.id)),
+          bounds: translateRect(box, pageRect.x, pageRect.y),
+        }
+      : undefined;
+    this.toolScopeCache = { snapshot, scope, layout, value };
+    return value;
   }
 
   private toolContext(): ToolContext {
     const doc = this.document;
     const view = this.view;
+    const pages = this.toolPages();
+    const scope = this.toolScope();
+    const uiLocked = this.toolPagesCache?.uiLocked;
     return {
       view,
       viewport: this.viewport,
       layout: this.layout,
-      pages: this.toolPages(),
+      pages,
       hitTester: linearHitTester,
       selection: doc?.selection ?? [],
       objectById: (id) => this.objectById(id),
@@ -2520,7 +2672,16 @@ export class CanvasController {
       screenToDoc: (p) => screenToDoc(view, p),
       options: this.store.getState().toolOptions,
       shapeKind: this.store.getState().shapeSettings.shape,
+      expand: (ids) => this.units(ids),
+      ...(scope ? { scope } : {}),
+      ...(uiLocked?.size ? { uiLocked } : {}),
     };
+  }
+
+  /** 点到这些对象时要一起选中的（编组、进到的那一层）。 */
+  private units(ids: readonly string[]): readonly string[] {
+    const doc = this.document;
+    return doc ? expandToUnits(doc.snapshot.pages, ids, doc.groupScope) : ids;
   }
 
   private objectById(id: string): ObjectRef | undefined {
@@ -2566,14 +2727,7 @@ export class CanvasController {
   }
 
   private hitAt(screen: Point): string | null {
-    const doc = this.document;
-    if (!doc) return null;
-    const point = screenToDoc(this.view, screen);
-    const hit = this.layout.pageAtPoint(point);
-    if (!hit) return null;
-    const page = this.toolPages()[hit.index];
-    if (!page) return null;
-    return linearHitTester.hitPoint(page, hit.local, 3 / cssPxPerPt(this.view.zoom))?.id ?? null;
+    return this.document ? hitObjectAtScreen(this.toolContext(), screen) : null;
   }
 
   private applyEffects(effects: readonly ToolEffect[]): void {
@@ -2582,6 +2736,9 @@ export class CanvasController {
       switch (effect.type) {
         case 'setSelection':
           state.setSelection(this.documentId, effect.ids);
+          break;
+        case 'leaveGroup':
+          state.setGroupScope(this.documentId, null);
           break;
         case 'moveObjects':
           if (this.editor) {

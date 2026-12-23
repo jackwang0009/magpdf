@@ -36,6 +36,7 @@ function scene(overrides: Partial<OverlayScene>): OverlayScene {
     hover: null,
     selected: [],
     selectionBox: null,
+    scope: null,
     handles: true,
     marquee: null,
     zoomRect: null,

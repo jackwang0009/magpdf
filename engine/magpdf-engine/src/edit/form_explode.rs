@@ -500,6 +500,7 @@ impl Session<'_> {
     pub fn explode_form(&mut self, id: ObjectId) -> Result<(Vec<ObjectId>, Change)> {
         self.doc.release_pages(KEPT_PAGES);
         self.ensure_unlocked(id)?;
+        self.ensure_not_locked(&[id])?;
         let (page, z) = self.locate(id)?;
         // 和别的修改命令一样：这一页要先过保真校验。拆开要重新生成整页的内容流，所以本次会话新加的 Form
         // 也不例外。
@@ -536,6 +537,14 @@ impl Session<'_> {
 
         // 正文：从第二份解析里取子对象。
         let children = self.take_second_parse(page, z, &screened, &trial.shapes)?;
+        {
+            // 原来的内容组在编组里：拆出来的对象接着在原来的组里
+            let page_obj = self.doc.keep_page(page)?;
+            let form = page_obj.object(z).ok_or(EditError::NoObject(id))?;
+            for child in &children {
+                super::grouping::wrap_in_groups(&form, &child.as_object())?;
+            }
+        }
         let count = children.len();
         let before_next_id = self.next_id;
         let new_ids: Vec<ObjectId> = (1..=count as u64)

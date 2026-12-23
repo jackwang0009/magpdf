@@ -9,7 +9,7 @@
 //! 原来一个朝向。套在内容外面，而不是解析完逐个对象乘矩阵：剪切、软蒙版跟着一起摆（逐个乘矩阵时软蒙版留在原地）。
 //! 图案按页面默认坐标摆放、不跟 `cm` 走，图案自己的矩阵另乘一次。前面垫上和目标页内容流条数一样多的流，解析出来的
 //! 对象记着的流序号就排在目标页原有内容后面，生成时原来的流一个字节也不动。对象经 [`Document::take_objects`] 搬过来，
-//! 只留本软件自己的标记内容，接在页面最上层。
+//! 只留本软件自己的标记内容（名字带上，锁不带；整组复制的编组换新的 `/ID`，只复制了一部分的组去掉），接在页面最上层。
 //!
 //! 接上以后核对：原来的内容流没变、用得着的资源没少；新加对象的颜色、图形状态、文字状态和套了矩阵的剪贴板页一样；
 //! 画出来和剪贴板页按摆放矩阵对过去一样。对不上就整步撤回。原来内容末尾漏到后面的状态（虚线、字距）让画面对不上时，
@@ -38,14 +38,15 @@ use pdfium_sys::{
     PageGeometry, PageObject, Rect, RenderOptions, SaveFlags, render_with_matrix,
 };
 
+use super::grouping::{GROUP_MARK, complete_groups, paste_marks};
 use super::repaint::{painted_keys, same_color};
 use super::{
-    Atom, Change, ChangeLog, EditError, KEPT_PAGES, ObjectId, PageView, Result, SHAPE_MARK,
-    Session, fidelity_render, page_ids, summary, union,
+    Atom, Change, ChangeLog, EditError, Groups, KEPT_PAGES, Labels, Meta, ObjectId, PageView,
+    Result, SHAPE_MARK, Session, fidelity_render, page_ids, page_metas, summary, union,
 };
 use crate::component::{self, ComponentSpec, FIELD_NAME_MARK, TAB_MARK};
 use crate::image_component;
-use crate::ocr_layer::is_ocr_layer;
+use crate::ocr_layer::{self, is_ocr_layer};
 use crate::overlay::is_backdrop;
 use crate::scan_page::concat;
 use crate::serial_component;
@@ -104,6 +105,8 @@ pub struct Clipboard {
     own_layers: bool,
     /// 里面有序号组件时它给出的变量。
     serial: Option<Vars>,
+    /// 整组复制了的编组的 `/ID`：粘出来编成新的一组。
+    groups: BTreeSet<String>,
 }
 
 impl Clipboard {
@@ -154,9 +157,12 @@ impl Session<'_> {
             return Err(EditError::NoTarget);
         };
         targets.sort_unstable_by_key(|&(z, _)| z);
-        let (geometry, bounds, serial, total) = {
+        let (geometry, bounds, serial, total, groups) = {
             let page_obj = self.doc.keep_page(page)?;
             let view = PageView::of(page, &page_obj);
+            // 整组复制的组粘出来还是一组
+            let chosen = targets.iter().map(|&(z, _)| z).collect();
+            let groups = complete_groups(&page_metas(&page_obj), &chosen);
             let mut clips = ClipBoxes::default();
             let mut bounds: Option<Rect> = None;
             let mut serial = None;
@@ -172,7 +178,11 @@ impl Session<'_> {
                 {
                     serial = Some(vars);
                 }
-                let shown = summary(id, z, &object, &view, false, &mut clips)
+                let labels = Labels {
+                    meta: &Meta::read(&object),
+                    groups: &Groups::default(),
+                };
+                let shown = summary(id, z, &object, &view, false, &mut clips, labels)
                     .bounds
                     .or(view.page_box);
                 bounds = match (bounds, shown) {
@@ -185,6 +195,7 @@ impl Session<'_> {
                 bounds.ok_or_else(changed)?,
                 serial,
                 page_obj.object_count(),
+                groups,
             )
         };
 
@@ -215,6 +226,7 @@ impl Session<'_> {
             layers,
             own_layers,
             serial,
+            groups,
         })
     }
 
@@ -339,6 +351,9 @@ impl Session<'_> {
         for object in &objects {
             prune_marks(&object.as_object(), same_document)?;
         }
+        // 名字带上，锁不带；整组复制的编成新的一组
+        let target = page_metas(&self.doc.keep_page(page)?);
+        paste_marks(&self.doc, &objects, &clip.groups, &target)?;
 
         let follow = match &clip.serial {
             Some(vars) => self.follow_serial(page, None, vars)?,
@@ -973,6 +988,8 @@ fn prune_marks(object: &PageObject<'_>, layers: bool) -> pdfium_sys::Result<()> 
         name == component::MARK
             || name == image_component::MARK
             || name == SHAPE_MARK
+            || name == GROUP_MARK
+            || name == ocr_layer::MARK
             || (layers && name == "OC")
     })?;
     if object.has_mark(component::MARK) {

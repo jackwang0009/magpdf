@@ -1,6 +1,7 @@
 import { useEffect, useMemo } from 'react';
 import { componentName } from '../document/components';
 import { fillSummary } from '../document/fillFields';
+import { selectedGroup } from '../document/groups';
 import { autoOcrDone } from '../document/ocr';
 import { jobWords } from '../engine/jobWords';
 import { format, t } from '../i18n';
@@ -54,10 +55,14 @@ export function StatusBar() {
   const pages = doc?.snapshot.pages;
   const fill = useMemo(() => (pages ? fillSummary(pages) : null), [pages]);
   const selected = doc?.selection ?? [];
-  const objects = page?.objects.filter((o) => selected.includes(o.id)) ?? [];
+  const wanted = new Set(selected);
+  const objects = page?.objects.filter((o) => wanted.has(o.id)) ?? [];
+  const group = pages ? selectedGroup(pages, selected) : undefined;
 
   let selectionText = '';
-  if (objects.length === 1) {
+  if (group && group.page === pageIndex) {
+    selectionText = format(t.status.selectionGroup, { n: group.count });
+  } else if (objects.length === 1) {
     const object = objects[0]!;
     if (object.type === 'component' && object.componentKind) {
       selectionText = format(t.status.selectionOneComponent, {

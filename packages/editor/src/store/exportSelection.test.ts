@@ -51,4 +51,28 @@ describe('能一起导出为图片的对象', () => {
     // 别的对象藏着不影响
     expect(exportableSelection(doc(['p0-2']), ['p0-1'])).not.toBeNull();
   });
+
+  it('整个选上的编组：藏着的成员不算，导出看得见的；整组都藏着不能', () => {
+    const groups = [{ id: '000000a1' }];
+    const grouped: DocumentSnapshot = {
+      ...snapshot,
+      pages: [
+        {
+          ...snapshot.pages[0]!,
+          objects: snapshot.pages[0]!.objects.map((o) => ({ ...o, groups })),
+        },
+        snapshot.pages[1]!,
+      ],
+    };
+    const hiding = (...ids: string[]) => {
+      const store = createEditorStore();
+      store.getState().openDocument(grouped);
+      store.getState().setHidden('engine-1', ids, true);
+      return store.getState().documents['engine-1'];
+    };
+    expect(exportableSelection(hiding('p0-2'), ['p0-1', 'p0-2'])).toMatchObject({
+      ids: ['p0-1'],
+    });
+    expect(exportableSelection(hiding('p0-1', 'p0-2'), ['p0-1', 'p0-2'])).toBeNull();
+  });
 });

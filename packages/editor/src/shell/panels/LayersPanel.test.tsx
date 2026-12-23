@@ -474,6 +474,10 @@ describe('图层面板：右键拆开内容组', () => {
       t.menuItems.copy,
       t.menuItems.paste,
       t.menuItems.delete,
+      t.menuItems.group,
+      t.menuItems.ungroup,
+      t.layers.lockLayer,
+      t.layers.rename,
       t.menuItems.explodeForm,
       t.menuItems.exportImages,
       t.menuItems.clipWithShape,
@@ -761,8 +765,8 @@ describe('图层面板：套打底图', () => {
     const view = render(host);
     fire(backdropRow(view), 'contextmenu');
     const items = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
-    // 宿主不能导出时“导出为图片”也灰着；剪切、复制、粘贴和剪切路径两项同样灰着
-    expect(items.map((item) => item.disabled)).toEqual(Array(8).fill(true));
+    // 宿主不能导出时“导出为图片”也灰着；剪切、复制、粘贴、剪切路径两项、编组、锁定、改名同样灰着
+    expect(items.map((item) => item.disabled)).toEqual(Array(12).fill(true));
     act(() => menuItem(t.menuItems.delete)!.click());
     expect(deletions).toEqual([]);
   });

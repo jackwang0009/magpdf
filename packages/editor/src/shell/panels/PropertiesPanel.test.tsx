@@ -1327,3 +1327,43 @@ describe('属性面板：剪切', () => {
     expect([button(view).disabled, button(view).title]).toEqual([true, t.clip.unsupported]);
   });
 });
+
+describe('属性面板：锁定的对象', () => {
+  const box = { x: 100, y: 200, width: 80, height: 40 };
+  const field = (view: HTMLElement, label: string) =>
+    view.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
+
+  it('文件里锁着的：位置、大小、旋转、颜色都改不了，写明原因', async () => {
+    addObject({ id: 'r1', type: 'path', name: '框', bbox: box, locked: true });
+    const view = await renderWith(withEditor(null, { fill: '#cc3333', stroke: null }).host);
+    for (const label of [
+      t.options.x,
+      t.options.y,
+      t.options.w,
+      t.options.h,
+      t.properties.rotation,
+    ]) {
+      expect(field(view, label).disabled).toBe(true);
+    }
+    expect(view.querySelector<HTMLInputElement>('#mg-fill')!.disabled).toBe(true);
+    expect(view.textContent).toContain(t.grouping.lockedProperties);
+  });
+
+  it('只在这次打开锁定的一样；解锁后能改', () => {
+    addObject({ id: 'r1', type: 'path', name: '框', bbox: box });
+    act(() => editorStore.getState().setLocked('props-doc', ['r1'], true));
+    act(() => editorStore.getState().setSelection('props-doc', ['r1']));
+    const view = render();
+    expect(field(view, t.options.x).disabled).toBe(true);
+    act(() => editorStore.getState().setLocked('props-doc', ['r1'], false));
+    expect(field(view, t.options.x).disabled).toBe(false);
+  });
+
+  it('组件锁定着：位置不能改，参数照样能改', () => {
+    const component = mockComponentObject('c1', 'text', COMPONENT_DEFAULTS.text, { x: 30, y: 40 });
+    addObject({ ...component, locked: true });
+    const view = render();
+    expect(field(view, t.options.x).disabled).toBe(true);
+    expect(view.querySelector<HTMLInputElement>('#mg-comp-content')!.disabled).toBe(false);
+  });
+});

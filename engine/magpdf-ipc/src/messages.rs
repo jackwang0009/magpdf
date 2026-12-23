@@ -276,6 +276,12 @@ names! {
         EDIT_PASTE = "edit.paste";
         /// 在同一页上复制几个对象，不动剪贴板，参数见 [`EditDuplicateParams`]，返回 [`EditPasteResult`]。
         EDIT_DUPLICATE = "edit.duplicate";
+        /// 把一页上的几个对象编成一组，参数见 [`EditGroupParams`]，返回 [`EditGroupResult`]。
+        EDIT_GROUP = "edit.group";
+        /// 去掉几个对象最外层的编组，参数见 [`EditUngroupParams`]，返回 [`EditResult`]。
+        EDIT_UNGROUP = "edit.ungroup";
+        /// 给对象或者编组起名字、锁定，参数见 [`EditSetMetaParams`]，返回 [`EditResult`]。
+        EDIT_SET_META = "edit.setMeta";
         /// 不在《接口协议》第 6 节里：原型用它代替 `edit.enterForm`。
         EDIT_EXPLODE_FORM = "edit.explodeForm";
         /// 裁剪一张图（方案 1.1），参数见 [`EditCropImageParams`]，返回 [`EditResult`]。
@@ -987,6 +993,23 @@ pub enum ObjectKind {
     Unknown,
 }
 
+/// 对象所在的一个编组。同一页上 `id` 一样的对象是同一组，不要求上下挨着。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GroupInfo {
+    /// 这一组在页上的标识，8 位小写十六进制，存在文件里。别的页上可能有一样的，不是同一组。
+    pub id: String,
+    /// 用 `edit.setMeta` 起的名字，没起过时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub name: Option<String>,
+    /// 整组锁着时为 true，否则省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub locked: Option<bool>,
+}
+
 /// 对象摘要（《接口协议》5.3 的子集）。几何量用 PDF 用户空间，单位 pt。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -1000,9 +1023,17 @@ pub struct ObjectSummary {
     pub bbox: Option<[f32; 4]>,
     /// 页内层级，0 在最下面。
     pub z: u32,
-    /// 锁定的对象不能改，改它的命令报 `E_OBJECT_LOCKED`。现在只有套打底图（[`Self::backdrop`]）是锁定的，
-    /// 图层面板里的锁定只在界面里，不写进文件。
+    /// 锁定的对象不能改，改它的命令报 `E_OBJECT_LOCKED`（填组件的内容、起名字、解锁不算）。套打底图
+    /// （[`Self::backdrop`]）总是锁定的；别的是用 `edit.setMeta` 锁的：对象自己锁着，或者在锁着的编组里。
     pub locked: bool,
+    /// 用 `edit.setMeta` 起的名字，没起过时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub name: Option<String>,
+    /// 所在的编组，从最外层到最里层；不在编组里时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub groups: Option<Vec<GroupInfo>>,
     /// 在画布上点选、框选时算不算数（方案 4.3）：不可见文字、完全透明的对象、铺满页面的白色底块为 false。
     /// 这些对象仍然列出来，可以在图层面板里选中。《接口协议》5.3 里还没有这个字段：界面在本地按包围盒
     /// 做命中测试（悬停时每帧都要查，不能每次都问引擎），所以要引擎把这条规则的结果一起给出来。
@@ -2231,6 +2262,76 @@ pub struct EditPasteResult {
     pub version: u32,
     /// 新对象的编号，从下到上。
     pub ids: Vec<u64>,
+}
+
+/// 编组、起名字时，名字最长多少个字。
+pub const OBJECT_NAME_MAX_CHARS: u32 = 200;
+
+/// `edit.group` 的参数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct EditGroupParams {
+    pub doc_id: u32,
+    pub base_version: u32,
+    /// 至少两个，都在同一页上。里面有编组里的对象时，那一组在页上的全部对象都要带上。
+    pub ids: Vec<u64>,
+}
+
+/// `edit.group` 的返回值。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct EditGroupResult {
+    pub version: u32,
+    /// 新编组的 [`GroupInfo::id`]。
+    pub group: String,
+}
+
+/// `edit.ungroup` 的参数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct EditUngroupParams {
+    pub doc_id: u32,
+    pub base_version: u32,
+    /// 去掉这些对象各自最外层的编组。整组都去掉，不用把一组里的对象写全。
+    pub ids: Vec<u64>,
+}
+
+/// 一页上的一个编组。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct GroupRef {
+    pub page_id: u32,
+    /// [`GroupInfo::id`]。
+    pub id: String,
+}
+
+/// `edit.setMeta` 的参数。`ids`、`group` 正好给一个，`name`、`locked` 至少给一个。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct EditSetMetaParams {
+    pub doc_id: u32,
+    pub base_version: u32,
+    /// 改这几个对象自己的，都在同一页上。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub ids: Option<Vec<u64>>,
+    /// 改一个编组的（不动组里对象自己的）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub group: Option<GroupRef>,
+    /// 新名字，最长 [`OBJECT_NAME_MAX_CHARS`] 个字，控制字符、首尾空白会去掉；空串是去掉名字。省略是不改。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub name: Option<String>,
+    /// 锁定还是解锁。省略是不改。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub locked: Option<bool>,
 }
 
 /// `edit.delete` 的参数。
@@ -3590,6 +3691,11 @@ mod tests {
         writeln!(
             out,
             "export const FIELD_NAME_MAX_CHARS = {FIELD_NAME_MAX_CHARS} as const;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "export const OBJECT_NAME_MAX_CHARS = {OBJECT_NAME_MAX_CHARS} as const;"
         )
         .unwrap();
         writeln!(

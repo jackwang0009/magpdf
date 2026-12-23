@@ -47,7 +47,7 @@ impl Session<'_> {
     }
 
     /// 内容分成几条流的页整页重写一遍。
-    fn untangle(&mut self, page: usize) -> Result<()> {
+    pub(super) fn untangle(&mut self, page: usize) -> Result<()> {
         // 过不了校验的页不许改原有对象，整页重写会写坏
         if self.untangled.contains(&page) || self.check_fidelity(page)?.is_some() {
             return Ok(());

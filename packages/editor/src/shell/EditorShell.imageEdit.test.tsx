@@ -226,7 +226,7 @@ describe('外壳里的裁剪图片、替换图片', () => {
     const { select } = await mount();
     await select('p0-2');
     await openCanvasMenu();
-    // 上面是每个对象都有的：剪切、复制、删除、隐藏、排列；下面是看对象是什么的几项
+    // 上面是每个对象都有的：剪切、复制、删除、隐藏、锁定、编组、排列；下面是看对象是什么的几项
     const common = [
       t.menuItems.cut,
       t.menuItems.copy,
@@ -234,6 +234,9 @@ describe('外壳里的裁剪图片、替换图片', () => {
       t.menuItems.duplicate,
       t.menuItems.delete,
       t.layers.hide,
+      t.layers.lockLayer,
+      t.menuItems.group,
+      t.menuItems.ungroup,
       t.menuItems.bringToFront,
       t.menuItems.bringForward,
       t.menuItems.sendBackward,
