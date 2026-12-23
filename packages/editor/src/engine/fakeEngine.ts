@@ -586,7 +586,7 @@ export const FAKE_THUMBNAIL =
 export const FAKE_OVERLAY_REASON = '重新生成内容流后页面的画面变了';
 
 /** 假引擎给连添加都不行的页（{@link FakePage.readOnly}）报的原因，同真引擎内容组借字体时那一句。 */
-export const FAKE_READ_ONLY_REASON = '这一页的内容组借用页面的字体，改了会变样，暂时改不了';
+export const FAKE_READ_ONLY_REASON = '这一页的内容组借用页面的资源，改了会变样，暂时改不了';
 
 /** 保真校验的结论、原因、是不是连添加都不行。 */
 function fakeFidelity(page: FakePage): {

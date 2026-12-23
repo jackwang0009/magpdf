@@ -322,7 +322,7 @@ fn written_in_order(
 
 /// `pages` 里的页，内容里 `gs` 用到而页面资源里没有的图形状态补一个空字典。画出来和原来一样（阅读器遇到没有的
 /// 名字就当没这一句），只是不再报页面有错。没什么可补的、读不了或者加了密时返回 `None`。
-fn restore_states(bytes: &Arc<Vec<u8>>, pages: &BTreeSet<usize>) -> Option<Vec<u8>> {
+pub(crate) fn restore_states(bytes: &Arc<Vec<u8>>, pages: &BTreeSet<usize>) -> Option<Vec<u8>> {
     if pages.is_empty() {
         return None;
     }

@@ -1925,7 +1925,14 @@ impl<'lib> Session<'lib> {
         for &page in pages {
             out.import_page(&self.doc, page)?;
         }
-        let bytes = out.save_to_vec(SaveFlags::NO_INCREMENTAL)?;
+        let bytes = Arc::new(out.save_to_vec(SaveFlags::NO_INCREMENTAL)?);
+        // 和存盘一样：改过内容的页里，生成器删掉的图形状态名字补回去
+        let touched = self.touched_pages();
+        let changed = (0..pages.len())
+            .filter(|&at| touched.contains(&pages[at]))
+            .collect();
+        let bytes = crate::save::restore_states(&bytes, &changed)
+            .unwrap_or_else(|| Arc::unwrap_or_clone(bytes));
         // 导入页面不带文档目录里的图层登记，套打底图要补上
         Ok(register(&bytes)?.unwrap_or(bytes))
     }

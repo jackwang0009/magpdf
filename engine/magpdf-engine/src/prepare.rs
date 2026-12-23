@@ -13,7 +13,7 @@ use magpdf_content::pdf::repair::{self, Record};
 use pdfium_sys::{Document, Library, SaveFlags};
 
 /// 内容组借页面资源、又补不了时的说法。
-pub const BORROWED: &str = "这一页的内容组借用页面的字体，改了会变样，暂时改不了";
+pub const BORROWED: &str = "这一页的内容组借用页面的资源，改了会变样，暂时改不了";
 /// 有坏页、又补不了时的说法。
 pub const BROKEN: &str = "这份文件里有坏的页，只能查看";
 

@@ -10,7 +10,7 @@ import {
   readOnlyReason,
 } from './pageAccess';
 
-const REASON = '这一页的内容组借用页面的字体，改了会变样，暂时改不了';
+const REASON = '这一页的内容组借用页面的资源，改了会变样，暂时改不了';
 const readOnly = { overlayOnly: { reason: REASON, readOnly: true as const } };
 const addOnly = { overlayOnly: { reason: '测试' } };
 

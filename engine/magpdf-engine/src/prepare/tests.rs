@@ -82,6 +82,11 @@ fn image() -> Vec<u8> {
 /// 老写法的单证：`pages` 页，每页内容组上面一行标题，内容组不带资源。对象：1 目录、2 页树、3 F1、4 F2、
 /// 5 图形状态、6 图像，之后每页三个（页、内容、内容组）。
 fn old_style(pages: usize) -> Vec<u8> {
+    old_style_with(pages, "")
+}
+
+/// 同 [`old_style`]，内容组的字典里多写 `extra`。
+fn old_style_with(pages: usize, extra: &str) -> Vec<u8> {
     let mut objects = vec![
         dict("<< /Type /Catalog /Pages 2 0 R >>"),
         Vec::new(),
@@ -103,7 +108,7 @@ fn old_style(pages: usize) -> Vec<u8> {
         )));
         objects.push(stream("", b"BT /F2 14 Tf 20 180 Td (Title) Tj ET /Fm Do"));
         objects.push(stream(
-            &form_dict(""),
+            &form_dict(extra),
             &form_content(&format!("Form{page}")),
         ));
     }
@@ -585,6 +590,72 @@ fn inserted_and_loaded_documents_are_patched_too() {
             .save_to_vec(pdfium_sys::SaveFlags::NO_INCREMENTAL)
             .unwrap();
         assert_form_same(&plain(lib, &saved, 0), &want, "load");
+    });
+}
+
+/// 内容组自己有资源、缺类（没写、null、不是字典）时借页面的：补好以后往页上加东西不把它借的删掉。
+#[test]
+fn forms_lacking_a_category_keep_what_they_borrow() {
+    with_lib(|lib| {
+        for extra in [
+            "/Resources << /ProcSet [/PDF /Text /ImageC] >>",
+            "/Resources << /Font null /XObject 0 >>",
+        ] {
+            let original = old_style_with(1, extra);
+            let want = plain(lib, &original, 0);
+            let mut session = open(lib, original.clone());
+            assert_eq!(
+                &render(session.document(), 0),
+                &want,
+                "{extra}：补过的画得一样"
+            );
+            session
+                .insert_shape(0, &square((150.0, 5.0), (190.0, 25.0)))
+                .unwrap();
+            assert_form_same(&render(session.document(), 0), &want, "内存里");
+            let saved = session.save_incremental().unwrap();
+            assert!(saved.bytes.starts_with(&original), "原来的字节不动");
+            assert_form_same(&plain(lib, &saved.bytes, 0), &want, "增量保存");
+            let full = session.save_full().unwrap();
+            assert_form_same(&plain(lib, &full.bytes, 0), &want, "完整保存");
+            // 原有对象也能改了
+            assert_eq!(session.check_fidelity(0).unwrap(), None);
+        }
+    });
+}
+
+/// 借资源的内容组里有没写资源的 Type3 字体：字形用的页面资源一起借（不借的话打开时字形里的图就没了）。
+#[test]
+fn glyphs_of_a_bare_type3_font_keep_their_images() {
+    let original = assemble(
+        &[
+            dict("<< /Type /Catalog /Pages 2 0 R >>"),
+            dict("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+            dict(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /T3 4 0 R >> \
+                 /XObject << /Fm 6 0 R /G 7 0 R >> >> /Contents 5 0 R >>",
+            ),
+            dict(
+                "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] \
+                 /CharProcs << /a 8 0 R >> /Encoding << /Differences [97 /a] >> /FirstChar 97 /LastChar 97 \
+                 /Widths [1000] >>",
+            ),
+            stream("", b"/Fm Do"),
+            stream(&form_dict(""), b"BT /T3 100 Tf 50 30 Td (a) Tj ET"),
+            image(),
+            stream("", b"1000 0 d0 q 1000 0 0 1000 0 0 cm /G Do Q"),
+        ],
+        "",
+    );
+    with_lib(|lib| {
+        let want = plain(lib, &original, 0);
+        let mut session = open(lib, original.clone());
+        assert_form_same(&render(session.document(), 0), &want, "补过的画得一样");
+        session
+            .insert_shape(0, &square((150.0, 5.0), (190.0, 25.0)))
+            .unwrap();
+        let saved = session.save_incremental().unwrap();
+        assert_form_same(&plain(lib, &saved.bytes, 0), &want, "增量保存");
     });
 }
 

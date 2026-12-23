@@ -14,7 +14,7 @@ import { cssPxPerPt } from '../view/viewState';
 import { CanvasController } from './canvasController';
 import { GlTileRenderer } from './glRenderer';
 
-const REASON = '这一页的内容组借用页面的字体，改了会变样，暂时改不了';
+const REASON = '这一页的内容组借用页面的资源，改了会变样，暂时改不了';
 /** 第 1 页上的动作说的那一句。 */
 const BLOCKED = format(t.overlayOnly.onPages, { pages: '1', reason: REASON });
 

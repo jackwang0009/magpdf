@@ -41,7 +41,7 @@ beforeAll(() => {
 });
 
 const DOC = 'ro-doc';
-const REASON = '这一页的内容组借用页面的字体，改了会变样，暂时改不了';
+const REASON = '这一页的内容组借用页面的资源，改了会变样，暂时改不了';
 const BLOCKED = format(t.overlayOnly.onPages, { pages: '1', reason: REASON });
 
 let root: Root | null = null;

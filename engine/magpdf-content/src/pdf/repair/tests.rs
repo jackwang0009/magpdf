@@ -333,6 +333,260 @@ fn soft_mask_groups_and_appearances_borrow_from_the_page() {
     );
 }
 
+/// 一张 1×1 的图。
+fn image() -> String {
+    stream(
+        "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8",
+        "x",
+    )
+}
+
+/// 内容组自己有资源、某一类读不到时，PDFium 那一类读页面的：只补缺的类里用到的名字。这一类读得到、只是没有这个
+/// 名字时不借。
+#[test]
+fn forms_lacking_a_category_borrow_it_from_the_page() {
+    let page = "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 21 0 R >> \
+                /ExtGState << /GS0 << /ca 0.5 >> >> /XObject << /Fm0 22 0 R /Im 23 0 R >> >> \
+                /Contents 20 0 R >>";
+    let with = |resources: &str| {
+        file(
+            &[page],
+            &[
+                stream("", "/Fm0 Do"),
+                FONT.to_owned(),
+                form(resources, "/GS0 gs BT /F1 12 Tf (a) Tj ET /Im Do"),
+                image(),
+            ],
+        )
+    };
+    for resources in [
+        "/Resources << >>",
+        "/Resources << /XObject null /Font 3 /ExtGState /X >>",
+        "/Resources << /ProcSet [/PDF] /XObject 99 0 R >>",
+    ] {
+        let original = with(resources);
+        let doc = load(original.clone());
+        assert!(may_borrow(&doc), "{resources}");
+        assert!(breaks_when_generated(&doc), "{resources}");
+        let fixed = repair(&doc, true).unwrap().unwrap();
+        assert!(fixed.risky && fixed.unrepaired.is_empty());
+        let after = patched(&original, &fixed);
+        assert_eq!(
+            own(&after, 22, b"XObject"),
+            named(&[("Im", 23)]),
+            "{resources}"
+        );
+        assert_eq!(
+            own(&after, 22, b"Font"),
+            named(&[("F1", 21)]),
+            "{resources}"
+        );
+        assert_eq!(
+            own(&after, 22, b"ExtGState"),
+            named(&[("GS0", 0)]),
+            "{resources}"
+        );
+        assert_eq!(fixed.record.objects, set([22]));
+        assert_eq!(fixed.record.needed(&BTreeSet::from([0]), false), set([22]));
+        assert!(!may_borrow(&after) && !breaks_when_generated(&after));
+    }
+    // 三类都读得到的，有没有这个名字都不借
+    for resources in [
+        "/Resources << /XObject << >> /Font << >> /ExtGState << >> >>",
+        "/Resources << /XObject << /Im9 23 0 R >> /Font << /F9 21 0 R >> /ExtGState << /G9 << >> >> >>",
+    ] {
+        let doc = load(with(resources));
+        assert!(!may_borrow(&doc), "{resources}");
+        assert!(repair(&doc, true).unwrap().is_none(), "{resources}");
+    }
+    // 缺的类页面上有、内容没用到的，或者页面上那个名字就是它自己的，也不借
+    let unused = file(
+        &[page],
+        &[
+            stream("", "/Fm0 Do"),
+            FONT.to_owned(),
+            form("/Resources << >>", "/Fm0 Do 0 0 1 1 re f"),
+            image(),
+        ],
+    );
+    assert!(!may_borrow(&load(unused)));
+}
+
+/// 缺类时直接读页面的，不经过外层内容组（`FindResourceHolder`）；外层只在内容组整个没写 `/Resources` 时起作用。
+#[test]
+fn a_nested_form_lacking_a_category_reads_the_page_not_the_outer_form() {
+    let page = "<< /Type /Page /Parent 2 0 R /Resources << /XObject << /A 22 0 R /Im 24 0 R >> >> \
+                /Contents 20 0 R >>";
+    let original = file(
+        &[page],
+        &[
+            stream("", "/A Do"),
+            FONT.to_owned(),
+            form(
+                "/Resources << /XObject << /B 23 0 R /Im 25 0 R >> >>",
+                "/B Do",
+            ),
+            form("/Resources << >>", "/Im Do"),
+            image(),
+            image(),
+        ],
+    );
+    let doc = load(original.clone());
+    let fixed = repair(&doc, true).unwrap().unwrap();
+    let after = patched(&original, &fixed);
+    assert_eq!(own(&after, 23, b"XObject"), named(&[("Im", 24)]));
+    assert_eq!(own(&after, 22, b"XObject"), named(&[("B", 23), ("Im", 25)]));
+    assert_eq!(fixed.record.objects, set([23]));
+    assert_eq!(fixed.record.needed(&BTreeSet::from([0]), false), set([23]));
+}
+
+/// 缺类的内容组和没资源的一样：几页补出来不一样时复制；有的页没有那个名字时，那一页用的那份照旧什么也读不到。
+#[test]
+fn forms_lacking_a_category_are_copied_for_pages_whose_resources_differ() {
+    let page = |image: &str| {
+        format!(
+            "<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Fm0 22 0 R {image} >> >> \
+             /Contents 20 0 R >>"
+        )
+    };
+    for order in [
+        ["/Im 23 0 R", "/Im 24 0 R", "", "/Im 23 0 R"],
+        ["", "/Im 23 0 R", "/Im 24 0 R", ""],
+    ] {
+        let pages: Vec<String> = order.iter().map(|image| page(image)).collect();
+        let pages: Vec<&str> = pages.iter().map(String::as_str).collect();
+        let original = file(
+            &pages,
+            &[
+                stream("", "/Fm0 Do"),
+                FONT.to_owned(),
+                form("/Resources << >>", "/Im Do"),
+                image(),
+                image(),
+            ],
+        );
+        let doc = load(original.clone());
+        let fixed = repair(&doc, true).unwrap().unwrap();
+        assert!(fixed.unrepaired.is_empty());
+        let after = patched(&original, &fixed);
+        for (index, info) in walk_pages(&after).into_iter().enumerate() {
+            let resources = info.unwrap().resources.unwrap();
+            let form = entries(&after, &resources, b"XObject")
+                .into_iter()
+                .find(|(name, _)| name == "Fm0")
+                .unwrap()
+                .1;
+            let want: &[(&str, u32)] = match order[index] {
+                "/Im 23 0 R" => &[("Im", 23)],
+                "/Im 24 0 R" => &[("Im", 24)],
+                _ => &[],
+            };
+            assert_eq!(
+                own(&after, form, b"XObject"),
+                named(want),
+                "第 {index} 页 {order:?}"
+            );
+        }
+    }
+}
+
+/// 压缩过的、名字用 `#xx` 写的内容组照样认得出；页面的名字只出现在字符串里的不算用到。
+#[test]
+fn compressed_and_escaped_content_is_checked_too() {
+    let page = "<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Fm0 22 0 R /Im 23 0 R >> >> \
+                /Contents 20 0 R >>";
+    for (extra, content, uses) in [
+        (
+            "/Resources << >> /Filter /ASCIIHexDecode",
+            "2F496D20446F>",
+            true,
+        ),
+        ("/Resources << >>", "/I#6d Do", true),
+        ("/Resources << >>", "BT (/Im) Tj ET", false),
+    ] {
+        let original = file(
+            &[page],
+            &[
+                stream("", "/Fm0 Do"),
+                FONT.to_owned(),
+                form(extra, content),
+                image(),
+            ],
+        );
+        let doc = load(original.clone());
+        assert_eq!(may_borrow(&doc), uses, "{content}");
+        if uses {
+            let fixed = repair(&doc, true).unwrap().unwrap();
+            let after = patched(&original, &fixed);
+            assert_eq!(
+                own(&after, 22, b"XObject"),
+                named(&[("Im", 23)]),
+                "{content}"
+            );
+        }
+    }
+}
+
+/// Type3 字体没写资源时，字形按内容组的资源找，内容组里看不出字形用了什么：整类借。写了资源的字形不往外找。
+#[test]
+fn a_borrowing_form_with_a_bare_type3_font_borrows_everything() {
+    let page = "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 21 0 R /T3 23 0 R >> \
+                /XObject << /Fm0 22 0 R /G 24 0 R >> >> /Contents 20 0 R >>";
+    let with = |type3: &str| {
+        file(
+            &[page],
+            &[
+                stream("", "/Fm0 Do"),
+                FONT.to_owned(),
+                form("", "BT /T3 12 Tf (a) Tj ET"),
+                format!("<< /Type /Font /Subtype /Type3 {type3} >>"),
+                image(),
+            ],
+        )
+    };
+    let original = with("");
+    let fixed = repair(&load(original.clone()), true).unwrap().unwrap();
+    let after = patched(&original, &fixed);
+    assert_eq!(
+        own(&after, 22, b"XObject"),
+        named(&[("Fm0", 22), ("G", 24)])
+    );
+    assert_eq!(own(&after, 22, b"Font"), named(&[("F1", 21), ("T3", 23)]));
+    let original = with("/Resources << >>");
+    let fixed = repair(&load(original.clone()), true).unwrap().unwrap();
+    let after = patched(&original, &fixed);
+    assert_eq!(own(&after, 22, b"XObject"), named(&[]));
+    assert_eq!(own(&after, 22, b"Font"), named(&[("T3", 23)]));
+}
+
+/// 软蒙版组只由借来的图形状态提到、页面内容自己没用到时，改这一页也要把组一起写。
+#[test]
+fn mask_groups_reached_through_a_form_are_written_with_the_page() {
+    for resources in ["", "/Resources << >>"] {
+        let page = "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 21 0 R >> \
+                    /ExtGState << /GS0 << /SMask << /S /Luminosity /G 23 0 R >> >> >> \
+                    /XObject << /Fm0 22 0 R >> >> /Contents 20 0 R >>";
+        let original = file(
+            &[page],
+            &[
+                stream("", "/Fm0 Do"),
+                FONT.to_owned(),
+                form(resources, "/GS0 gs 0 0 10 10 re f"),
+                form(
+                    "/Group << /S /Transparency /CS /DeviceGray >>",
+                    "BT /F1 12 Tf (a) Tj ET",
+                ),
+            ],
+        );
+        let fixed = repair(&load(original), true).unwrap().unwrap();
+        assert_eq!(
+            fixed.record.needed(&BTreeSet::from([0]), false),
+            set([22, 23]),
+            "{resources}"
+        );
+    }
+}
+
 /// 页的类型写错的改成 `Page`：有对象号的改它自己，直接写在 `/Kids` 里的改上层节点。页数、顺序不变。
 #[test]
 fn mistyped_pages_become_pages() {

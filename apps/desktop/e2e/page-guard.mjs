@@ -1,11 +1,13 @@
 /**
- * 两种以前会被改坏的文件（引擎，《接口协议》12.3）：直接给引擎发命令，画面用引擎渲染的位图来比。
+ * 以前会被改坏的几种文件（引擎，《接口协议》12.3）：直接给引擎发命令，画面用引擎渲染的位图来比。
  *
  * - 老写法的单证（200×200 pt，两页）：内容组没带 `/Resources`，用页面的字体、图形状态、图像；内容组上面一行标题。
  *   记下内容组那一块的画面 → 第 1 页加一段文字、盖一个文字章、改标题的字 → 那一块逐像素不变 → 增量保存，
  *   原来的字节一个不动 → 关掉重开：两页的那一块逐像素不变。
  * - 坏页文件（同 pdfium 测试集的 `bad_page_type.pdf`）：第 2 页的 `/Type` 是 `/Template`。往第 1 页画一个形状（以前
  *   引擎在这里中止）→ 往第 2 页也画一个 → 增量保存 → 重开：两页都画得出来。
+ * - 三页：第 1、2 页内容末尾悬着没画的矩形（第 2 页还带着 `W`），第 3 页的内容组自己的资源只有字体、借页面的图形状态
+ *   和图像。每页画一个小方块 → 前两页只多出这一块、第 3 页内容组那一块不变 → 增量保存 → 重开：和画完时一样。
  *
  * 先构建发布版（步骤见 smoke.mjs 开头），再运行：
  *   node apps/desktop/e2e/page-guard.mjs
@@ -39,6 +41,7 @@ mkdirSync(shots, { recursive: true });
 const work = mkdtempSync(join(tmpdir(), 'magpdf-page-guard-e2e-'));
 const form = join(work, '老单证.pdf');
 const broken = join(work, '坏页.pdf');
+const partial = join(work, '缺类和悬着.pdf');
 
 /** 按对象（从 1 号起，1 号是目录）拼一份经典交叉引用表的 PDF。 */
 function pdf(objects) {
@@ -58,9 +61,9 @@ function pdf(objects) {
 const stream = (dict, data) => `<< ${dict} /Length ${data.length} >>\nstream\n${data}\nendstream`;
 
 /** 内容组在页面下面 150 pt 里，用页面的字体 F1、图形状态 GS0、图像 Im。 */
-const formStream = (word) =>
+const formStream = (word, resources = '') =>
   stream(
-    '/Type /XObject /Subtype /Form /BBox [0 0 200 150]',
+    `/Type /XObject /Subtype /Form /BBox [0 0 200 150] ${resources}`,
     `BT /F1 30 Tf 20 100 Td (${word}) Tj ET q /GS0 gs 1 0 0 rg 20 20 60 60 re f Q ` +
       'q 40 0 0 40 120 30 cm /Im Do Q',
   );
@@ -95,8 +98,32 @@ const brokenBytes = pdf([
   stream('', '0 0 1 rg 25 50 50 100 re f'),
   stream('', '1 0 0 rg 50 25 100 50 re f'),
 ]);
+const page = (contents, resources = '') =>
+  `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] ${resources} /Contents ${contents} 0 R >>`;
+const partialBytes = pdf([
+  '<< /Type /Catalog /Pages 2 0 R >>',
+  '<< /Type /Pages /Kids [3 0 R 5 0 R 7 0 R] /Count 3 >>',
+  page(4),
+  stream('', '1 0 0 rg 10 10 50 50 re f 100 100 60 60 re'),
+  page(6),
+  stream('', '1 0 0 rg 10 10 50 50 re f 100 100 60 60 re W'),
+  page(
+    8,
+    '/Resources << /Font << /F1 9 0 R >> /ExtGState << /GS0 10 0 R >> /XObject << /Im 11 0 R /Fm 12 0 R >> >>',
+  ),
+  stream('', '/Fm Do'),
+  '<< /Type /Font /Subtype /Type1 /BaseFont /Courier-Bold >>',
+  '<< /Type /ExtGState /ca 0.5 >>',
+  stream(
+    '/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 ' +
+      '/Filter /ASCIIHexDecode',
+    '00ff000000ff0000ff00ff00>',
+  ),
+  formStream('Part', '/Resources << /Font << /F1 9 0 R >> >>'),
+]);
 writeFileSync(form, formBytes);
 writeFileSync(broken, brokenBytes);
+writeFileSync(partial, partialBytes);
 
 /** 内容组那一块（PDF 用户空间）。 */
 const BLOCK = [0, 0, 200, 150];
@@ -159,7 +186,7 @@ async function same(page, a, b, what) {
 }
 
 async function withApp(body) {
-  const { app, port, scratch } = await launchApp(appBin, [broken, form]);
+  const { app, port, scratch } = await launchApp(appBin, [broken, partial, form]);
   let browser;
   try {
     let page;
@@ -238,7 +265,28 @@ async function editAndSave(page) {
   ];
   await parkMouse(page);
   await page.screenshot({ path: join(shots, 'page-guard-edited.png') });
-  return { blocks, pages };
+  return { blocks, pages, added: await addToPartial(page) };
+}
+
+const FULL = [0, 0, 200, 200];
+
+/** 缺类、悬着路径的三页各画一个方块，保存。返回画完的画面。 */
+async function addToPartial(page) {
+  const before = [0, 1, 2].map((index) => picture(page, '缺类', index, FULL));
+  const plain = await Promise.all(before);
+  const block = await picture(page, '缺类', 2, BLOCK);
+  const { pageIds } = await docNamed(page, '缺类');
+  for (const pageId of pageIds) await edit(page, '缺类', 'edit.insertShape', square(pageId));
+  const after = [];
+  for (const index of [0, 1, 2]) after.push(await picture(page, '缺类', index, FULL));
+  // 20 pt 见方、144 dpi：只多出 40×40 个像素。悬着的矩形被一起填上、方块被它剪掉都对不上
+  for (const index of [0, 1]) {
+    const { count } = await differing(page, plain[index], after[index]);
+    assert.ok(count > 1500 && count < 1700, `悬着路径第 ${index + 1} 页多出 ${count} 个像素`);
+  }
+  await same(page, block, await picture(page, '缺类', 2, BLOCK), '缺类的内容组');
+  await save(page, '缺类', partial, partialBytes);
+  return after;
 }
 
 /** 第二次打开：画面一样。 */
@@ -257,12 +305,17 @@ async function reopen(page, first) {
       `坏页第 ${index + 1} 页`,
     );
   }
+  for (const [index, after] of first.added.entries()) {
+    await same(page, after, await picture(page, '缺类', index, FULL), `缺类第 ${index + 1} 页`);
+  }
 }
 
 try {
   const first = await withApp(editAndSave);
   await withApp((page) => reopen(page, first));
-  console.log(JSON.stringify({ forms: 'unchanged', brokenPages: 2, reopened: true }));
+  console.log(
+    JSON.stringify({ forms: 'unchanged', brokenPages: 2, partialPages: 3, reopened: true }),
+  );
 } finally {
   rmSync(work, { recursive: true, force: true });
 }

@@ -10,7 +10,8 @@ use pdfium_sys::{Bitmap, Document, Library, Matrix, RenderOptions, Rgba};
 
 use crate::compare::{Thresholds, compare};
 use crate::component::{ComponentKind, ComponentSpec};
-use crate::edit::{EditError, ObjectId, Session, ZOrder};
+use crate::edit::{EditError, ObjectId, Paint, Session, ShapeSpec, ZOrder};
+use magpdf_ipc::messages::{LineDash, ShapeKind};
 
 const RED: [u8; 3] = [255, 0, 0];
 const GREEN: [u8; 3] = [0, 255, 0];
@@ -326,6 +327,161 @@ fn what_the_page_leaves_open_does_not_reach_what_is_added() {
                 assert!(dark > 100, "{what}：字没画出来（{dark}）");
                 assert_eq!(at(&now, 30, 30), RED, "{what}");
             }
+        });
+    }
+}
+
+/// 蓝色实心矩形，页面显示坐标（左上角原点）。
+fn blue(from: (f32, f32), to: (f32, f32)) -> ShapeSpec {
+    ShapeSpec {
+        kind: ShapeKind::Rect,
+        from,
+        to,
+        radius: 0.0,
+        fill: Some(Paint::Rgb(BLUE)),
+        stroke: None,
+        line_width: 1.0,
+        dash: LineDash::Solid,
+        opacity: 1.0,
+    }
+}
+
+/// 内容里画东西的操作符（`n` 不算）。
+fn paints(data: &[u8]) -> bool {
+    data.split(u8::is_ascii_whitespace).any(|word| {
+        [
+            &b"f"[..],
+            b"F",
+            b"f*",
+            b"S",
+            b"s",
+            b"B",
+            b"B*",
+            b"b",
+            b"b*",
+            b"sh",
+            b"Do",
+        ]
+        .contains(&word)
+    })
+}
+
+/// 原来的内容末尾有没画完的路径（连着剪切也一样）：往上加的图形不和它并在一起画出来；撤销以后存盘，页面和原来一样，
+/// 只多一条结束那条路径的流。
+#[test]
+fn a_dangling_path_is_ended_before_anything_is_added() {
+    let red = "1 0 0 rg 10 10 40 40 re f";
+    let rect = format!("{red} 0 0 200 200 re");
+    let clip = format!("{red} 0 0 50 50 re W");
+    let lines = format!("{red} 100 10 m 190 100 l 100 190 l h");
+    let clipped = format!("{red} q 100 100 20 20 re W n 0 0 200 200 re");
+    for (what, streams) in [
+        ("矩形", vec![rect.as_str()]),
+        ("连剪切", vec![clip.as_str()]),
+        ("折线", vec![lines.as_str()]),
+        ("没关上的剪切里", vec![clipped.as_str()]),
+        ("单独一条流", vec![red, "0 0 200 200 re"]),
+    ] {
+        with_lib(|lib| {
+            let bytes = file(&streams);
+            let original = picture(&Document::load_bytes(lib, bytes.clone(), None).unwrap());
+            let mut session = open(lib, bytes);
+            session
+                .insert_shape(0, &blue((100.0, 40.0), (160.0, 100.0)))
+                .unwrap();
+            let now = seen(lib, &session);
+            assert_eq!(at(&now, 130, 130), BLUE, "{what}");
+            assert_eq!(at(&now, 30, 30), RED, "{what}");
+            for (x, y) in [(80, 80), (120, 40), (180, 20), (20, 180)] {
+                assert_eq!(at(&now, x, y), WHITE, "{what} ({x}, {y})");
+            }
+            session.undo().unwrap();
+            assert_same(&seen(lib, &session), &original, what);
+            // 原来的流一个字节没动，后面只有结束路径的一条，什么也不画（剪切没关上的页前后再套 `q`、`Q`）
+            let written = contents(session.save_full().unwrap().bytes);
+            let kept: Vec<&[u8]> = written
+                .iter()
+                .map(|data| data.trim_ascii())
+                .filter(|data| !matches!(*data, b"q" | b"Q" | b"q 1 0 0 1 0 0 cm"))
+                .collect();
+            assert_eq!(kept.len(), streams.len() + 1, "{what}：{kept:?}");
+            for (stream, data) in streams.iter().zip(&kept) {
+                assert_eq!(*data, stream.as_bytes(), "{what}");
+            }
+            let ending = kept.last().unwrap();
+            assert!(!paints(ending), "{what}");
+            assert!(
+                ending
+                    .split(u8::is_ascii_whitespace)
+                    .any(|word| word == b"n"),
+                "{what}"
+            );
+        });
+    }
+}
+
+/// 粘贴走的是另一条路（先 `fence` 再核对），悬着路径的页照样贴得上；抽出来的页里没有找不到的图形状态名字。
+#[test]
+fn pasting_and_extracting_work_on_a_page_with_a_dangling_path() {
+    with_lib(|lib| {
+        let mut session = open(lib, file(&["1 0 0 rg 10 10 40 40 re f 0 0 200 200 re"]));
+        let all = ids(&mut session);
+        let clip = session.copy(&all).unwrap();
+        session.paste(0, &clip, Some((130.0, 130.0))).unwrap();
+        let now = seen(lib, &session);
+        assert_eq!(at(&now, 130, 130), RED);
+        assert_eq!(at(&now, 80, 80), WHITE);
+
+        let extracted = Arc::new(session.extract_pages(&[0]).unwrap());
+        let pdf = PdfDocument::load_shared(Arc::clone(&extracted)).unwrap();
+        let info = walk_pages(&pdf).into_iter().next().flatten().unwrap();
+        let states = info
+            .resources
+            .as_ref()
+            .and_then(|resources| pdf.resolve(resources.get(b"ExtGState")))
+            .and_then(|states| states.as_dict().cloned())
+            .unwrap_or_default();
+        let mut used = 0;
+        for data in contents(Arc::clone(&extracted)) {
+            let words: Vec<&[u8]> = data
+                .split(u8::is_ascii_whitespace)
+                .filter(|word| !word.is_empty())
+                .collect();
+            for pair in words.windows(2).filter(|pair| pair[1] == b"gs") {
+                used += 1;
+                let name = pair[0].strip_prefix(b"/").unwrap();
+                assert!(
+                    states.get(name).is_some(),
+                    "{}",
+                    String::from_utf8_lossy(name)
+                );
+            }
+        }
+        assert!(used > 0);
+    });
+}
+
+/// 末尾没有悬着路径的页：试探过后内容流一个字节不多（没有多生成结束路径的那一次）。
+#[test]
+fn a_page_without_a_dangling_path_gets_nothing_extra() {
+    for tail in [
+        "",
+        "f",
+        "S",
+        "n",
+        "0 0 10 10 re f",
+        "100 100 m",
+        "100 100 10 10 re W n Q q",
+        "f W",
+        "BT /F1 12 Tf (x) Tj ET",
+    ] {
+        with_lib(|lib| {
+            let first = format!("q 1 0 0 rg 10 10 40 40 re f {tail} Q");
+            let mut session = open(lib, file(&[&first]));
+            session.fence(0).unwrap();
+            let written = contents(session.save_full().unwrap().bytes);
+            assert_eq!(written.len(), 1, "{tail}");
+            assert_eq!(written[0].trim_ascii(), first.as_bytes(), "{tail}");
         });
     }
 }
