@@ -39,7 +39,7 @@ function context(
 ): ToolContext {
   const objects = new Map<string, Rect>();
   const byId = new Map<string, PageObject>();
-  for (const o of page.objects) {
+  for (const o of pages[0]!.objects) {
     objects.set(o.id, {
       x: o.bbox.x + pageOrigin.x,
       y: o.bbox.y + pageOrigin.y,
@@ -647,5 +647,178 @@ describe('选择工具：有框的文本拖控制点改框（方案 10.6）', ()
       expect(effects.map((e) => e.type)).toEqual(['overlay', 'overlay', 'resizeObjects']);
       expect(effects[0]).toMatchObject({ overlay: { preview: expect.any(Map) } });
     }
+  });
+
+  it('按着 Alt 拖右边：框的两边一起动，改框时中心不动', () => {
+    const to = { x: east.x + 20, y: east.y };
+    const effects = run(
+      { kind: 'idle' },
+      [
+        pointer('pointerdown', east),
+        pointer('pointermove', to, { alt: true }),
+        pointer('pointerup', to, { alt: true }),
+      ],
+      contextWith(boxed(1)),
+    ).effects;
+    expect(effects.at(-1)).toMatchObject({
+      type: 'resizeBox',
+      to: { x: rect.x - 20, y: rect.y, width: rect.width + 40, height: rect.height },
+    });
+  });
+});
+
+describe('选择工具：Alt 以中心为准、Ctrl 拖边中点斜切（《交互设计》2.2）', () => {
+  const a = { x: pageOrigin.x + 20, y: pageOrigin.y + 20, width: 40, height: 20 };
+  const se = { x: a.x + a.width, y: a.y + a.height };
+  const north = { x: a.x + a.width / 2, y: a.y };
+  const limited = (reason: string): ToolContext => ({
+    ...context(['a']),
+    limits: { distort: () => reason, rotate: () => null },
+  });
+
+  it('Alt 拖角控制点：中心不动，对角反着走', () => {
+    const to = { x: se.x + 10, y: se.y + 4 };
+    const result = run(
+      { kind: 'idle' },
+      [
+        pointer('pointerdown', se),
+        pointer('pointermove', to, { alt: true }),
+        pointer('pointerup', to, { alt: true }),
+      ],
+      context(['a']),
+    );
+    expect(result.effects.at(-1)).toMatchObject({
+      type: 'resizeObjects',
+      from: a,
+      to: { x: a.x - 10, y: a.y - 4, width: 60, height: 28 },
+    });
+  });
+
+  it('拖着按下、放开 Alt 立刻换算法', () => {
+    const to = { x: se.x + 10, y: se.y + 4 };
+    const ctx = context(['a']);
+    const dragging = run(
+      { kind: 'idle' },
+      [pointer('pointerdown', se), pointer('pointermove', to)],
+      ctx,
+    );
+    const pressed = selectTool.modifiers!(dragging.state, { shift: false, alt: true }, ctx);
+    const [effect] = pressed.effects;
+    const rect = effect?.type === 'overlay' ? effect.overlay?.preview?.get('a') : undefined;
+    expect(rect?.x).toBeCloseTo(a.x - 10, 6);
+    expect(rect?.y).toBeCloseTo(a.y - 4, 6);
+    expect(rect?.width).toBeCloseTo(60, 6);
+    expect(rect?.height).toBeCloseTo(28, 6);
+  });
+
+  it('Ctrl 拖上边中点：下边不动，预览和松手都是同一个斜切', () => {
+    const to = { x: north.x + 10, y: north.y };
+    const result = run(
+      { kind: 'idle' },
+      [
+        pointer('pointerdown', north, { ctrl: true }),
+        pointer('pointermove', to, { ctrl: true }),
+        pointer('pointerup', to, { ctrl: true }),
+      ],
+      context(['a']),
+    );
+    const effect = result.effects.find((e) => e.type === 'transformObjects');
+    expect(effect?.type === 'transformObjects' && effect.ids).toEqual(['a']);
+    const m = effect?.type === 'transformObjects' ? effect.matrix : [0, 0, 0, 0, 0, 0];
+    // 上边挪 10，下边不动
+    expect(m[0] * north.x + m[2] * north.y + m[4]).toBeCloseTo(north.x + 10, 6);
+    expect(m[0] * a.x + m[2] * se.y + m[4]).toBeCloseTo(a.x, 6);
+    expect(result.effects[0]).toMatchObject({ type: 'overlay', overlay: { transform: {} } });
+  });
+
+  it('宽高只能一起改时（转过的条码）：拖边中点，另一个方向按同样的倍数绕中线缩放', () => {
+    const ctx: ToolContext = {
+      ...context(['a']),
+      limits: { distort: () => null, rotate: () => null, uniform: () => '只能一起改' },
+    };
+    const east = { x: a.x + a.width, y: a.y + a.height / 2 };
+    const to = { x: east.x + 20, y: east.y };
+    const result = run(
+      { kind: 'idle' },
+      [pointer('pointerdown', east), pointer('pointermove', to), pointer('pointerup', to)],
+      ctx,
+    );
+    const effect = result.effects.find((e) => e.type === 'resizeObjects');
+    const rect = effect?.type === 'resizeObjects' ? effect.rects.get('a')! : null;
+    expect(rect).toMatchObject({ x: a.x, width: 60 });
+    expect(rect!.height).toBeCloseTo(30, 6);
+    expect(rect!.y).toBeCloseTo(a.y - 5, 6);
+  });
+
+  it('做不了斜切的：说一声原因，不画、不提交；缩放照旧', () => {
+    const to = { x: north.x + 10, y: north.y };
+    const ctx = limited('条码翻转或斜切后扫不出来');
+    const result = run(
+      { kind: 'idle' },
+      [
+        pointer('pointerdown', north, { ctrl: true }),
+        pointer('pointermove', to, { ctrl: true }),
+        pointer('pointermove', { x: to.x + 4, y: to.y }, { ctrl: true }),
+        pointer('pointerup', to, { ctrl: true }),
+      ],
+      ctx,
+    );
+    expect(result.effects.filter((e) => e.type === 'status')).toEqual([
+      { type: 'status', message: '条码翻转或斜切后扫不出来' },
+    ]);
+    expect(result.effects.some((e) => e.type === 'transformObjects')).toBe(false);
+    const up = { x: north.x, y: north.y - 10 };
+    const scale = run(
+      { kind: 'idle' },
+      [pointer('pointerdown', north), pointer('pointermove', up), pointer('pointerup', up)],
+      ctx,
+    );
+    expect(scale.effects.some((e) => e.type === 'resizeObjects')).toBe(true);
+  });
+});
+
+describe('选择工具：框外一圈旋转（《交互设计》2.2）', () => {
+  const a = { x: pageOrigin.x + 20, y: pageOrigin.y + 20, width: 40, height: 20 };
+  /** 下边中点往下 9 pt（12 px） */
+  const below = { x: a.x + a.width / 2, y: a.y + a.height + 9 };
+
+  it('边中点外面也能转：拖出去连对象一起预览', () => {
+    const ctx = context(['a']);
+    const to = { x: a.x - 20, y: a.y + a.height / 2 };
+    const result = run(
+      { kind: 'idle' },
+      [pointer('pointerdown', below), pointer('pointermove', to), pointer('pointerup', to)],
+      ctx,
+    );
+    expect(result.effects.find((e) => e.type === 'rotateObjects')).toMatchObject({ ids: ['a'] });
+    expect(result.effects[1]).toMatchObject({ type: 'overlay', overlay: { transform: {} } });
+  });
+
+  it('只点一下没拖：照点在空白处算，取消选中', () => {
+    const result = run(
+      { kind: 'idle' },
+      [pointer('pointerdown', below), pointer('pointerup', below)],
+      context(['a']),
+    );
+    expect(result.effects).toContainEqual({ type: 'setSelection', ids: [] });
+    expect(result.effects.some((e) => e.type === 'rotateObjects')).toBe(false);
+  });
+
+  it('圈里有别的对象时是点它，不是旋转', () => {
+    const near: PageSnapshot = { ...page, objects: [obj('a', 20, 20), obj('c', 20, 46)] };
+    const over = { x: a.x + a.width / 2, y: a.y + a.height + 8 };
+    const result = run({ kind: 'idle' }, [pointer('pointerdown', over)], context(['a'], [near]));
+    expect(result.state.kind).toBe('pressed');
+    expect(result.effects).toContainEqual({ type: 'setSelection', ids: ['c'] });
+  });
+
+  it('不能旋转时这一圈就是普通的空白处', () => {
+    const ctx: ToolContext = {
+      ...context(['a']),
+      limits: { distort: () => null, rotate: () => '没有引擎时不能旋转' },
+    };
+    const result = run({ kind: 'idle' }, [pointer('pointerdown', below)], ctx);
+    expect(result.state.kind).toBe('pressed');
+    expect(selectTool.cursor({ kind: 'idle' }, ctx, ctx.docToScreen(below))).toBe('default');
   });
 });

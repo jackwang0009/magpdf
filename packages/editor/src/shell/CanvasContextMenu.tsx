@@ -7,6 +7,7 @@ import type { DocumentEditor } from '../document/documentEditor';
 import { expandToUnits, groupCarried } from '../document/groups';
 import type { PageObject } from '../document/types';
 import { t } from '../i18n';
+import { flipReason } from '../store/arrange';
 import { planClip, planRelease } from '../store/clipEdit';
 import { copyBlocked, cutBlocked } from '../store/clipboard';
 import type { PasteTarget } from '../store/clipboard';
@@ -22,6 +23,7 @@ import {
   ungroupBlocked,
 } from '../store/grouping';
 import { canEditImage, selectedImage } from '../store/imageEdit';
+import { moveReason } from '../store/transformLimits';
 import type { CommandId } from '../tools/shortcuts';
 import { ContextMenu, ContextMenuItem } from './panels/ContextMenu';
 import { objectTypeIcons } from './panels/objectTypeIcons';
@@ -151,6 +153,34 @@ export function CanvasContextMenu({
         title={states.some((state) => state.sessionOnly) ? t.layers.sessionOnly : undefined}
         onSelect={act(() => setLocked(store, documentId, targets, true, editor))}
       />
+    );
+  };
+
+  /** 自由变换、翻转（和对象菜单一样，做不了时灰着写原因） */
+  const transformItems = () => {
+    const free = selection.length > 0 ? moveReason(doc, selection) : t.transform.nothingSelected;
+    const flip = flipReason(doc, editor !== undefined);
+    return (
+      <>
+        <ContextMenuItem
+          label={t.menuItems.freeTransform}
+          disabled={free !== null}
+          title={free ?? undefined}
+          onSelect={command('object.freeTransform')}
+        />
+        <ContextMenuItem
+          label={t.transform.flipHorizontal}
+          disabled={flip !== null}
+          title={flip ?? undefined}
+          onSelect={command('object.flipHorizontal')}
+        />
+        <ContextMenuItem
+          label={t.transform.flipVertical}
+          disabled={flip !== null}
+          title={flip ?? undefined}
+          onSelect={command('object.flipVertical')}
+        />
+      </>
     );
   };
 
@@ -285,6 +315,8 @@ export function CanvasContextMenu({
           {lockItem()}
           <Separator />
           {groupItems()}
+          <Separator />
+          {transformItems()}
           <Separator />
           {ARRANGE.map(([id, label]) => (
             <ContextMenuItem

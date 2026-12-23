@@ -1,22 +1,22 @@
 import { FIELD_NAME_MAX_CHARS } from '@magpdf/protocol';
 import type { ImageInfo } from '@magpdf/protocol';
 import { Field, Icon } from '@magpdf/ui';
-import { useContext, useEffect, useState } from 'react';
+import { Fragment, useContext, useEffect, useState } from 'react';
 import type { KeyboardEvent } from 'react';
 import { canvasRegistry } from '../../canvas/canvasController';
 import { normalizeHex } from '../../document/componentParams';
 import type { ComponentValues } from '../../document/components';
 import type { StyleInfo, TextInfo } from '../../document/documentEditor';
+import { evaluate } from '../../document/expression';
 import { fieldsInOrder, hasBackdrop, isField } from '../../document/fieldOrder';
 import { mockStyle } from '../../document/mockStyle';
 import { objectLabel } from '../../document/objectLabel';
-import { rectToRectMatrix, rotationMatrix } from '../../document/pageSpace';
 import { overflowText } from '../../document/textBox';
 import { imageKindOf } from '../../document/types';
 import type { PageObject, PageSnapshot } from '../../document/types';
 import { ptToMm } from '../../geometry';
-import type { Rect } from '../../geometry';
 import { format, t } from '../../i18n';
+import { turnReason, turnSelection } from '../../store/arrange';
 import { planRelease, releaseClip } from '../../store/clipEdit';
 import { activeDocument, editorStore, useEditorStore } from '../../store/editorStore';
 import type { DocumentState } from '../../store/editorStore';
@@ -26,6 +26,8 @@ import { canEditImage, isImageObject } from '../../store/imageEdit';
 import { overlayOnlyDetail } from '../DocumentBanner';
 import { useEditorHost } from '../editorHost';
 import { MmField } from '../MmField';
+import { RatioLock } from '../RatioLock';
+import { useSelectionBox } from '../useSelectionBox';
 import { ComponentParamsForm } from './ComponentParamsForm';
 import { objectTypeIcons } from './objectTypeIcons';
 import { PathStyleSection } from './PathStyleSection';
@@ -92,6 +94,13 @@ export function PropertiesPanel() {
   // 被别的形状剪切着的（裁剪过的图用裁剪那一套，不在这里说）：多一行“剪切”，能在这里去掉
   const shapeClipped = objects.filter(({ o }) => o.clipped && !o.cropped).map(({ o }) => o.id);
   const clip = shapeClipped.length > 0 ? <ClipSection doc={doc} ids={shapeClipped} /> : null;
+  const transform = (
+    <TransformSection
+      doc={doc}
+      component={objects.some(({ o }) => o.type === 'component')}
+      explained={readOnly !== null}
+    />
+  );
   if (objects.length > 1) {
     return (
       <PanelFrame className="mg-properties-panel">
@@ -99,6 +108,7 @@ export function PropertiesPanel() {
         <p className="mg-empty">
           {t.properties.multiSelection.replace('{n}', String(objects.length))}
         </p>
+        {transform}
         {clip}
         {appearance}
       </PanelFrame>
@@ -106,7 +116,6 @@ export function PropertiesPanel() {
   }
   const entry = objects[0]!;
   const object = entry.o;
-  const b = object.bbox;
   const documentId = doc.snapshot.id;
   const applyComponent = (values: Partial<ComponentValues>) => {
     const editor = host?.documentEditor(documentId);
@@ -117,23 +126,9 @@ export function PropertiesPanel() {
   const setImageOpacity = imageEditor?.setImageOpacity
     ? (opacity: number) => imageEditor.setImageOpacity?.(object.id, opacity)
     : undefined;
-  // 只能叠加内容的页上原有的对象不能动；组件的大小由参数（条高、字号）决定，拉伸会把条码、字形拉变形
+  // 只能叠加内容的页上原有的对象不能动
   const frozenHere = Boolean(entry.page.overlayOnly && !object.added);
   const stuck = frozenHere || locked;
-  const fixedSize = object.type === 'component';
-  /** 把对象的外框改成 `next`（页面坐标，pt）：交给修改入口的是把原外框映到新外框的变换，撤销照常。 */
-  const transformTo = (next: Rect) => {
-    const editor = host?.documentEditor(documentId);
-    if (editor) {
-      editor.transformObjects([
-        { page: entry.page.index, ids: [object.id], matrix: rectToRectMatrix(b, next) },
-      ]);
-    } else if (next.width === b.width && next.height === b.height) {
-      editorStore.getState().moveObjects(documentId, [object.id], next.x - b.x, next.y - b.y);
-    } else {
-      editorStore.getState().resizeObjects(documentId, new Map([[object.id, next]]));
-    }
-  };
   return (
     <PanelFrame key={`${documentId}:${object.id}`} className="mg-properties-panel">
       <div className="mg-props-head">
@@ -195,56 +190,7 @@ export function PropertiesPanel() {
         />
       ) : null}
       {clip}
-      <PropertySection title={t.properties.transform}>
-        <div className="mg-transform-grid">
-          {transformFields.map(([axis, label]) => {
-            const size = axis === 'width' || axis === 'height';
-            return (
-              <label key={axis} className="mg-transform-field">
-                <span aria-hidden>{label}</span>
-                <MmField
-                  key={b[axis]}
-                  label={label}
-                  value={b[axis]}
-                  positive={size}
-                  disabled={stuck || (size && fixedSize)}
-                  onCommit={(value) => {
-                    const next = { ...b, [axis]: value };
-                    if (object.image && axis === 'width' && b.width > 0) {
-                      next.height *= value / b.width;
-                    }
-                    if (object.image && axis === 'height' && b.height > 0) {
-                      next.width *= value / b.height;
-                    }
-                    transformTo(next);
-                  }}
-                />
-              </label>
-            );
-          })}
-          <label className="mg-transform-field mg-transform-angle">
-            <span aria-hidden>{t.properties.rotation}</span>
-            <RotateField
-              disabled={stuck || !host?.documentEditor(documentId)}
-              onCommit={(degrees) =>
-                host?.documentEditor(documentId)?.transformObjects([
-                  {
-                    page: entry.page.index,
-                    ids: [object.id],
-                    matrix: rotationMatrix(
-                      { x: b.x + b.width / 2, y: b.y + b.height / 2 },
-                      degrees,
-                    ),
-                  },
-                ])
-              }
-            />
-          </label>
-        </div>
-        {fixedSize && !stuck ? (
-          <p className="mg-props-hint">{t.properties.componentSizeHint}</p>
-        ) : null}
-      </PropertySection>
+      {transform}
       {appearance}
       {object.component || object.type === 'component' || object.type === 'path' ? null : (
         <ColorFields
@@ -288,6 +234,71 @@ export function PropertiesPanel() {
         </PropertySection>
       ) : null}
     </PanelFrame>
+  );
+}
+
+/**
+ * 变换：选区的 X、Y、宽、高（和选项栏同一套输入框，多选时按整个选区的框算）、宽高等比的锁、绕中心再转多少度。
+ * `component`：选区里有模拟文档的组件，大小由参数决定；`explained`：面板顶上已经写了锁定、只读的原因。
+ */
+function TransformSection({
+  doc,
+  component,
+  explained,
+}: {
+  readonly doc: DocumentState;
+  readonly component: boolean;
+  readonly explained: boolean;
+}) {
+  const host = useEditorHost();
+  const box = useSelectionBox(doc);
+  const inSession = useEditorStore((s) => s.transform?.documentId === doc.snapshot.id);
+  const documentId = doc.snapshot.id;
+  const editor = host?.documentEditor(documentId);
+  const turn = inSession ? t.transform.inSession : turnReason(doc, Boolean(editor));
+  // 锁定、只读的原因面板顶上写过了，这里只写别的
+  const note = explained
+    ? undefined
+    : (box.moveReason ?? (component ? t.properties.componentSizeHint : undefined));
+  return (
+    <PropertySection title={t.properties.transform}>
+      <div className="mg-transform-grid">
+        {transformFields.map(([axis, label]) => {
+          const size = axis === 'width' || axis === 'height';
+          const reason = size ? box.sizeReason : box.moveReason;
+          return (
+            <Fragment key={axis}>
+              <label className="mg-transform-field">
+                <span aria-hidden>{label}</span>
+                <MmField
+                  label={label}
+                  value={box.rect ? box.rect[axis] : null}
+                  positive={size}
+                  disabled={reason !== undefined}
+                  title={reason}
+                  onCommit={(value) => box.change(axis, value)}
+                />
+              </label>
+              {axis === 'y' ? <span /> : null}
+            </Fragment>
+          );
+        })}
+        <RatioLock locked={box.ratio} fixed={box.ratioFixed} onChange={box.setRatio} />
+        <label className="mg-transform-field mg-transform-angle">
+          <span aria-hidden>{t.properties.rotation}</span>
+          <RotateField
+            disabled={turn !== null}
+            title={turn ?? t.properties.rotateHint}
+            onCommit={(degrees) => {
+              // 正在编辑的文字先交掉，和别的修改一样
+              canvasRegistry.get(documentId)?.commitTextEdit();
+              turnSelection(editorStore, documentId, degrees, editor);
+            }}
+          />
+        </label>
+      </div>
+      {note ? <p className="mg-props-hint">{note}</p> : null}
+    </PropertySection>
   );
 }
 
@@ -643,20 +654,22 @@ function TextFields({
  */
 function RotateField({
   disabled,
+  title,
   onCommit,
 }: {
   readonly disabled: boolean;
+  readonly title: string;
   readonly onCommit: (degrees: number) => void;
 }) {
   const [text, setText] = useState('');
   const commit = () => {
-    const degrees = Number(text.replace(/[°\s]/g, ''));
+    const degrees = evaluate(text);
     setText('');
-    if (text.trim() === '' || !Number.isFinite(degrees) || degrees % 360 === 0) return;
+    if (degrees === null || degrees % 360 === 0) return;
     onCommit(degrees);
   };
   return (
-    <span className="mg-mm-field" title={t.properties.rotateHint}>
+    <span className="mg-mm-field" title={title}>
       <input
         className="mg-input"
         aria-label={t.properties.rotation}
@@ -666,6 +679,7 @@ function RotateField({
         disabled={disabled}
         onChange={(event) => setText(event.target.value)}
         onKeyDown={(event) => {
+          if (event.nativeEvent.isComposing) return;
           if (event.key === 'Enter') commit();
           if (event.key === 'Escape') setText('');
         }}

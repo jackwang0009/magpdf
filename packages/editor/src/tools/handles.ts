@@ -11,7 +11,7 @@ export const HANDLE_IDS: readonly HandleId[] = ['nw', 'n', 'ne', 'e', 'se', 's',
 
 /** 控制点命中半径（px）：比绘制尺寸略大，方便点中 */
 export const HANDLE_HIT_RADIUS = 5;
-/** 旋转热区：角控制点外侧 6–20 px 的环形区域 */
+/** 旋转热区：选择框外侧 6–20 px 的一圈 */
 export const ROTATE_ZONE_INNER = 6;
 export const ROTATE_ZONE_OUTER = 20;
 
@@ -64,16 +64,10 @@ export function hitHandle(rect: Rect, point: Point, radius = HANDLE_HIT_RADIUS):
   return null;
 }
 
-/** 点是否落在旋转热区（选择框外侧、角控制点附近的环形区域） */
+/** 点是否落在旋转热区（选择框外侧的一圈） */
 export function inRotateZone(rect: Rect, point: Point): boolean {
   if (rectContainsPoint(inflateRect(rect, ROTATE_ZONE_INNER), point)) return false;
-  if (!rectContainsPoint(inflateRect(rect, ROTATE_ZONE_OUTER), point)) return false;
-  // 只有靠近四角的区域算旋转热区，边中点外侧留给普通点击
-  const nearX =
-    point.x < rect.x + ROTATE_ZONE_OUTER || point.x > rect.x + rect.width - ROTATE_ZONE_OUTER;
-  const nearY =
-    point.y < rect.y + ROTATE_ZONE_OUTER || point.y > rect.y + rect.height - ROTATE_ZONE_OUTER;
-  return nearX && nearY;
+  return rectContainsPoint(inflateRect(rect, ROTATE_ZONE_OUTER), point);
 }
 
 /** 控制点对应的 CSS 光标 */
@@ -140,6 +134,24 @@ export function resizeRectByHandle(
     else bottom = top + minSize;
   }
   return { x: left, y: top, width: right - left, height: bottom - top };
+}
+
+/** 按着 Alt 拖控制点：以中心为准，拖着的边走多少，对着的边反着走多少。 */
+export function resizeRectAboutCenter(
+  rect: Rect,
+  id: HandleId,
+  dx: number,
+  dy: number,
+  keepRatio = false,
+  minSize = 0.5,
+): Rect {
+  const { width, height } = resizeRectByHandle(rect, id, dx * 2, dy * 2, keepRatio, minSize);
+  return {
+    x: rect.x + (rect.width - width) / 2,
+    y: rect.y + (rect.height - height) / 2,
+    width,
+    height,
+  };
 }
 
 /** 把 from 矩形到 to 矩形的仿射变换应用到子矩形（多选整体缩放用） */

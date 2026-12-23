@@ -1073,6 +1073,11 @@ pub struct ObjectSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub outset: Option<f32>,
+    /// 斜着放的条码（转过的角度不是 90° 的整数倍）为 true，否则省略：按页面方向单向拉长它就斜了、扫不出来，引擎不收，
+    /// 界面只让等比缩放。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub tilted: Option<bool>,
 }
 
 /// 裁剪之后露出来的部分，宽、高都不能小于这么多（mm）。

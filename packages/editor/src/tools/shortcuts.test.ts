@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { ShortcutMap, comboFromEvent, defaultShortcutMap, defaultShortcuts } from './shortcuts';
+import {
+  ShortcutMap,
+  allowedWhileTransforming,
+  comboFromEvent,
+  defaultShortcutMap,
+  defaultShortcuts,
+} from './shortcuts';
 import type { KeyLike } from './shortcuts';
 import { toolForKey, v1Tools } from './tools';
 
@@ -64,6 +70,36 @@ describe('快捷键映射', () => {
     expect(defaultShortcutMap.resolve(key('S', { ctrlKey: true, shiftKey: true }))).toBe(
       'file.saveAs',
     );
+  });
+
+  it('自由变换是 Ctrl+T；变换中改文档的命令不做，看图、换工具、保存、撤销、微移、翻转、旋转照常', () => {
+    expect(defaultShortcutMap.resolve(key('t', { ctrlKey: true }))).toBe('object.freeTransform');
+    for (const command of [
+      'view.zoomIn',
+      'tool.hand',
+      'file.save',
+      'edit.undo',
+      'edit.deselect',
+      'edit.nudgeLeft',
+      'object.flipHorizontal',
+      'object.rotateHalf',
+    ] as const) {
+      expect(allowedWhileTransforming(command)).toBe(true);
+    }
+    for (const command of [
+      'edit.delete',
+      'edit.redo',
+      'edit.selectAll',
+      'edit.paste',
+      'object.duplicate',
+      'object.alignLeft',
+      'object.freeTransform',
+      'object.group',
+      'view.tabOrder',
+      'page.delete',
+    ] as const) {
+      expect(allowedWhileTransforming(command)).toBe(false);
+    }
   });
 
   it('《交互设计》第 8 节的打印：Ctrl+P', () => {

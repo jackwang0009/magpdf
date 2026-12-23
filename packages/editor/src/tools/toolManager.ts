@@ -132,9 +132,9 @@ export class ToolManager {
     this.selectionOverride = null;
   }
 
-  /** Shift、Alt 按下或放开时告诉生效工具（拖着画形状时立刻生效）。 */
+  /** Shift、Alt、Ctrl 按下或放开时告诉生效工具（拖着画形状时立刻生效）。 */
   modifiers(
-    keys: { readonly shift: boolean; readonly alt: boolean },
+    keys: { readonly shift: boolean; readonly alt: boolean; readonly ctrl?: boolean },
     ctx: ToolContext,
   ): ToolEffect[] {
     const slot = this.slots.get(this.effective);

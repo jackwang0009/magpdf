@@ -130,6 +130,8 @@ pub struct ObjectSummary {
     pub groups: Vec<GroupInfo>,
     /// 用户锁定：自己锁着，或在锁着的组里。套打底图另看 `backdrop`。
     pub locked: bool,
+    /// 斜着放的条码：按页面方向单向拉长会斜（[`transforms`] 里拒绝）。
+    pub tilted: bool,
 }
 
 /// 有框的文本现在排成什么样（对象摘要里，协议的 `comp.box`）。
@@ -3442,6 +3444,10 @@ fn summary(
         .filter(|spec| spec.kind == ComponentKind::Text)
         .and_then(|_| BoxMarks::read(object));
     let matrix = object.matrix();
+    let tilted = component
+        .as_ref()
+        .is_some_and(|spec| spec.kind.is_barcode())
+        && matrix.is_some_and(transforms::tilted);
     let drawn = meta.drawn.then(|| shape::drawn_box(object)).flatten();
     let (full, cropped) = match (boxed, drawn) {
         (Some(marks), _) => (matrix.map(|matrix| box_bounds(marks, matrix)), false),
@@ -3494,6 +3500,7 @@ fn summary(
         name: meta.name.clone(),
         groups: groups.info(meta),
         locked: groups.locks(meta),
+        tilted,
     }
 }
 

@@ -13,7 +13,7 @@ function recordingContext() {
         (_target, name: string) =>
         (..._args: unknown[]) => {
           calls.push(name);
-          return undefined;
+          return name === 'measureText' ? { width: 30 } : undefined;
         },
       set: () => true,
     },
@@ -76,6 +76,41 @@ describe('叠加层：选框', () => {
     drawOverlay(ctx, scene({}));
     expect(count('fillRect')).toBe(0);
     expect(count('strokeRect')).toBe(0);
+  });
+});
+
+describe('叠加层：自由变换的框', () => {
+  const corners = [
+    { x: 100, y: 100 },
+    { x: 300, y: 120 },
+    { x: 290, y: 200 },
+    { x: 90, y: 180 },
+  ];
+  const handles = corners.concat(corners);
+
+  it('框描一圈、控制点填白、参考点画圆圈', () => {
+    const { ctx, count } = recordingContext();
+    drawOverlay(
+      ctx,
+      scene({ frame: { corners, handles, pivot: { x: 195, y: 150 }, angle: null } }),
+    );
+    expect(count('fillRect')).toBe(handles.length);
+    expect(count('strokeRect')).toBe(handles.length);
+    expect(count('arc')).toBe(1);
+    // 框一笔、圆圈一笔、十字一笔
+    expect(count('stroke')).toBe(3);
+    expect(count('fillText')).toBe(0);
+  });
+
+  it('转着的时候框上方标角度；预览里的对象描虚线框', () => {
+    const { ctx, count } = recordingContext();
+    drawOverlay(
+      ctx,
+      scene({ frame: { corners, handles: [], pivot: null, angle: 12.5 }, quads: [corners] }),
+    );
+    expect(count('arc')).toBe(0);
+    expect(count('stroke')).toBe(2);
+    expect(count('fillText')).toBe(1);
   });
 });
 

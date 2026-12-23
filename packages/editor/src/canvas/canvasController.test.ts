@@ -12,7 +12,7 @@ import type {
 import { createMockDocument } from '../document/mockDocument';
 import { transformRect } from '../document/pageSpace';
 import type { PageObject } from '../document/types';
-import type { Rect } from '../geometry';
+import type { Point, Rect } from '../geometry';
 import { t } from '../i18n';
 import { createEditorStore } from '../store/editorStore';
 import { NUDGE_STEP_PT } from '../tools/selectTool';
@@ -727,6 +727,8 @@ describe('拖动预览（方案 3.2）', () => {
   interface Drawn {
     readonly rect: Rect;
     readonly texture: { readonly layer: string; readonly tile: string } | null;
+    /** 按平行四边形画的（旋转、斜切、翻转的预览）：两条边的向量 */
+    readonly axes?: readonly [Point, Point];
   }
 
   /** 等瓦片结果的回调跑完。 */
@@ -761,6 +763,10 @@ describe('拖动预览（方案 3.2）', () => {
       },
       drawQuad: (rect: Rect, texture: Drawn['texture']) => {
         draws.push({ rect, texture });
+      },
+      drawParallelogram: (origin: Point, axisX: Point, axisY: Point, texture: Drawn['texture']) => {
+        const rect = { x: origin.x, y: origin.y, width: 0, height: 0 };
+        draws.push({ rect, texture, axes: [axisX, axisY] });
       },
       endFrame: () => undefined,
       // “纹理”就是像素对象本身，上面带着层和位置的标记
@@ -1305,6 +1311,305 @@ describe('拖动预览（方案 3.2）', () => {
     } finally {
       controller.dispose();
     }
+  });
+
+  describe('自由变换（《交互设计》2.2）', () => {
+    /** 页面画好、选中第一个对象（页面坐标 100,100，80×60），进入变换状态。 */
+    async function enter(context: ReturnType<typeof mount>) {
+      const { store, controller, frame, deliver } = context;
+      frame();
+      await deliver('page');
+      store.getState().setSelection('doc', ['p0-1']);
+      expect(controller.runCommand('object.freeTransform')).toBe(true);
+      frame();
+    }
+
+    const pressEnter = (controller: CanvasController) =>
+      controller.handleKeyDown(new KeyboardEvent('keydown', { key: 'Enter' }));
+
+    /** 起两层瓦片、给结果、画一帧。 */
+    async function ready(context: ReturnType<typeof mount>) {
+      context.frame();
+      await context.deliver('without');
+      await context.deliver('only');
+      context.frame();
+    }
+
+    const transformOf = (context: ReturnType<typeof mount>) => context.store.getState().transform;
+
+    it('框里拖动只动预览，回车发一条命令；Esc 原样，什么也不发', async () => {
+      const context = mount();
+      const { controller, store, edits, frame, client, pointer } = context;
+      try {
+        await enter(context);
+        expect(transformOf(context)?.ids).toEqual(['p0-1']);
+        expect(store.getState().statusMessage?.text).toBe(t.transform.entered);
+
+        // 按在框里（避开中间的参考点）拖 (40, 30) 个像素
+        const from = client(120, 115);
+        pointer('pointerdown', from);
+        pointer('pointermove', { x: from.x + 40, y: from.y + 30 });
+        pointer('pointerup', { x: from.x + 40, y: from.y + 30 });
+        frame();
+        expect(edits).toEqual([]);
+        const scale = cssPxPerPt(controller.view.zoom);
+        const matrix = transformOf(context)!.pose.matrix;
+        expect(matrix[4]).toBeCloseTo(40 / scale, 6);
+        expect(matrix[5]).toBeCloseTo(30 / scale, 6);
+
+        expect(pressEnter(controller)).toBe(true);
+        expect(transformOf(context)).toBeNull();
+        expect(edits).toHaveLength(1);
+        expect(edits[0]![0]!.ids).toEqual(['p0-1']);
+        expect(edits[0]![0]!.matrix[4]).toBeCloseTo(40 / scale, 6);
+        expect(store.getState().statusMessage?.text).toBe(t.transform.committed);
+        // 退出以后回车不归画布
+        expect(pressEnter(controller)).toBe(false);
+
+        controller.runCommand('object.freeTransform');
+        controller.runCommand('edit.nudgeRightLarge');
+        controller.escape();
+        expect(transformOf(context)).toBeNull();
+        expect(edits).toHaveLength(1);
+        expect(store.getState().statusMessage?.text).toBe(t.transform.cancelled);
+      } finally {
+        controller.dispose();
+      }
+    });
+
+    it('方向键挪框、撤销一步一步退回，翻转和旋转也记一步，都不发命令', async () => {
+      const context = mount();
+      const { controller, edits } = context;
+      try {
+        await enter(context);
+        controller.runCommand('edit.nudgeRight');
+        controller.runCommand('edit.nudgeDownLarge');
+        const moved = transformOf(context)!.pose.matrix;
+        expect(moved.slice(4)).toEqual([NUDGE_STEP_PT, 10 * NUDGE_STEP_PT]);
+        controller.runCommand('object.flipHorizontal');
+        expect(transformOf(context)!.pose.matrix[0]).toBeCloseTo(-1, 9);
+        controller.runCommand('edit.undo');
+        expect(transformOf(context)!.pose.matrix).toEqual(moved);
+        controller.runCommand('edit.undo');
+        controller.runCommand('edit.undo');
+        expect(transformOf(context)!.pose.matrix).toEqual([1, 0, 0, 1, 0, 0]);
+        // 改对象的别的命令这时不做
+        controller.runCommand('edit.delete');
+        controller.runCommand('object.duplicate');
+        expect(edits).toEqual([]);
+        expect(transformOf(context)).not.toBeNull();
+        // 原样确定：不发命令
+        pressEnter(controller);
+        expect(edits).toEqual([]);
+      } finally {
+        controller.dispose();
+      }
+    });
+
+    it('换工具、改选区、双击框里都按“确定”算', async () => {
+      const context = mount();
+      const { controller, store, edits, client, pointer } = context;
+      try {
+        await enter(context);
+        controller.runCommand('edit.nudgeRight');
+        store.getState().setTool('hand');
+        expect(transformOf(context)).toBeNull();
+        expect(edits).toHaveLength(1);
+
+        store.getState().setTool('select');
+        controller.runCommand('object.freeTransform');
+        controller.runCommand('edit.nudgeRight');
+        store.getState().setSelection('doc', ['p0-2']);
+        expect(edits).toHaveLength(2);
+        expect(edits[1]![0]!.ids).toEqual(['p0-1']);
+
+        store.getState().setSelection('doc', ['p0-1']);
+        controller.runCommand('object.freeTransform');
+        controller.runCommand('edit.nudgeDown');
+        // 框中间是参考点，双击那里也算双击框里
+        pointer('dblclick', client(100 + NUDGE_STEP_PT * 2 + 40, 100 + NUDGE_STEP_PT + 30));
+        expect(edits).toHaveLength(3);
+        expect(transformOf(context)).toBeNull();
+      } finally {
+        controller.dispose();
+      }
+    });
+
+    it('变换中对象被别的操作改了：这次变换作废，不发命令', async () => {
+      const context = mount();
+      const { controller, store, edits, snapshot } = context;
+      try {
+        await enter(context);
+        controller.runCommand('edit.nudgeRight');
+        const current = snapshot();
+        store.getState().updateSnapshot('doc', {
+          ...current,
+          pages: current.pages.map((page) => ({
+            ...page,
+            objects: page.objects.map((object) =>
+              object.id === 'p0-1'
+                ? { ...object, bbox: { ...object.bbox, x: object.bbox.x + 5 } }
+                : object,
+            ),
+          })),
+        });
+        expect(transformOf(context)).toBeNull();
+        expect(edits).toEqual([]);
+        expect(store.getState().statusMessage?.text).toBe(t.transform.discarded);
+      } finally {
+        controller.dispose();
+      }
+    });
+
+    it('锁定的、什么也没选时进不去，状态栏说原因', () => {
+      const context = mount();
+      const { controller, store, frame } = context;
+      try {
+        frame();
+        controller.runCommand('object.freeTransform');
+        expect(transformOf(context)).toBeNull();
+        expect(store.getState().statusMessage?.text).toBe(t.transform.nothingSelected);
+        store.getState().setLocked('doc', ['p0-1'], true);
+        store.getState().setSelection('doc', ['p0-1']);
+        controller.runCommand('object.freeTransform');
+        expect(transformOf(context)).toBeNull();
+        expect(store.getState().statusMessage?.text).toBe(t.transform.locked);
+      } finally {
+        controller.dispose();
+      }
+    });
+
+    it('顺时针 90°：对象层按平行四边形画，确定后留着，等重画好的瓦片到齐才撤', async () => {
+      const context = mount();
+      const { controller, edits, drawn, deliver, frame, repaint } = context;
+      try {
+        await enter(context);
+        controller.runCommand('object.rotateRight');
+        await ready(context);
+        // 原来的横边现在朝下，竖边朝左
+        const [across, down] = drawn('only')[0]!.axes!;
+        expect(across.x).toBeCloseTo(0, 6);
+        expect(across.y).toBeGreaterThan(0);
+        expect(down.x).toBeLessThan(0);
+        expect(down.y).toBeCloseTo(0, 6);
+        expect(edits).toEqual([]);
+
+        pressEnter(controller);
+        expect(edits).toHaveLength(1);
+        const m = edits[0]![0]!.matrix;
+        expect([m[0], m[1], m[2], m[3]].map((v) => Math.round(v))).toEqual([0, 1, -1, 0]);
+        expect(controller.dragPreview?.held).toBe(true);
+        frame();
+        expect(drawn('only')[0]!.axes).toBeDefined();
+        repaint();
+        frame();
+        expect(controller.dragPreview?.held).toBe(true);
+        await deliver('page');
+        frame();
+        expect(controller.dragPreview).toBeNull();
+      } finally {
+        controller.dispose();
+      }
+    });
+
+    it('转了斜角的修改被拒绝：对象还在原处，预览马上撤', async () => {
+      const context = mount({ accept: false });
+      const { controller, edits, frame, client, pointer } = context;
+      try {
+        await enter(context);
+        // 框外面拖：旋转
+        const from = client(220, 130);
+        pointer('pointerdown', from);
+        pointer('pointermove', { x: from.x - 10, y: from.y + 40 });
+        pointer('pointerup', { x: from.x - 10, y: from.y + 40 });
+        await ready(context);
+        expect(controller.dragPreview?.ready).toBe(true);
+        pressEnter(controller);
+        expect(edits).toHaveLength(1);
+        const [a, b] = edits[0]![0]!.matrix;
+        expect(Math.abs(a)).toBeLessThan(1);
+        expect(b).toBeGreaterThan(0);
+        frame();
+        expect(controller.dragPreview).toBeNull();
+      } finally {
+        controller.dispose();
+      }
+    });
+
+    it('转、翻的预览：几个对象挨个画虚线框，超过 500 个只画整个选区的框', () => {
+      let polygons = 0;
+      const recorder = new Proxy({} as Record<string | symbol, unknown>, {
+        get: (target, name) => {
+          if (name in target) return target[name];
+          if (name === 'measureText') return () => ({ width: 8 });
+          return () => {
+            if (name === 'closePath') polygons++;
+          };
+        },
+        set: (target, name, value) => {
+          target[name] = value;
+          return true;
+        },
+      });
+      vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(recorder as never);
+      const context = mount();
+      const { controller, store, frame, snapshot } = context;
+      const many = Array.from({ length: 501 }, (_, i): PageObject => ({
+        id: `p0-${i + 10}`,
+        type: 'path',
+        name: `${i}`,
+        bbox: { x: 50 + (i % 25) * 20, y: 50 + Math.floor(i / 25) * 20, width: 10, height: 10 },
+      }));
+      try {
+        frame();
+        store.getState().updateSnapshot('doc', {
+          ...snapshot(),
+          pages: [{ ...snapshot().pages[0]!, objects: many }],
+        });
+        const drawnAfterTurn = (count: number) => {
+          store.getState().setSelection(
+            'doc',
+            many.slice(0, count).map((o) => o.id),
+          );
+          controller.runCommand('object.freeTransform');
+          controller.runCommand('object.rotateRight');
+          polygons = 0;
+          frame();
+          const total = polygons;
+          controller.cancelTransform();
+          frame();
+          return total;
+        };
+        // 框是一个多边形
+        expect(drawnAfterTurn(3)).toBe(4);
+        expect(drawnAfterTurn(501)).toBe(1);
+      } finally {
+        controller.dispose();
+      }
+    });
+
+    it('选择工具在框外拖着转：对象层跟着转，松手后同样留着', async () => {
+      const context = mount();
+      const { controller, store, edits, drawn, deliver, frame, client, pointer } = context;
+      try {
+        frame();
+        await deliver('page');
+        store.getState().setSelection('doc', ['p0-1']);
+        frame();
+        // 左边线外 12 个像素
+        const edge = client(100, 130);
+        const from = { x: edge.x - 12, y: edge.y };
+        pointer('pointerdown', from);
+        pointer('pointermove', { x: from.x, y: from.y - 40 });
+        await ready(context);
+        expect(drawn('only')[0]!.axes).toBeDefined();
+        pointer('pointerup', { x: from.x, y: from.y - 40 });
+        expect(edits).toHaveLength(1);
+        expect(controller.dragPreview?.held).toBe(true);
+      } finally {
+        controller.dispose();
+      }
+    });
   });
 });
 

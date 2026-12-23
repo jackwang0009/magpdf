@@ -135,6 +135,11 @@ export interface PageObject {
    */
   readonly clipped?: boolean;
   /**
+   * 转过的角度不是 90° 的整数倍。条码这样时，按页面方向单向拉长它就斜了、扫不出来，宽高只能一起改（见
+   * `store/transformLimits`）。
+   */
+  readonly tilted?: boolean;
+  /**
    * 形状工具画的图形：描边伸出 `bbox` 外面多少（pt），这时 `bbox` 是图形本身的外框，不含线宽。点选、估算画出来的
    * 范围时要放大这么多。别的对象没有，`bbox` 已经包着描边。
    */

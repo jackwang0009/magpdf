@@ -1,4 +1,4 @@
-import type { Rect } from '../geometry';
+import type { Point, Rect } from '../geometry';
 import { isImageBitmap } from './tileProvider';
 import type { TilePixels } from './tileProvider';
 
@@ -9,13 +9,16 @@ import type { TilePixels } from './tileProvider';
  */
 export type RGBA = readonly [number, number, number, number];
 
+// 单位正方形的 (0, 0) 画在 u_origin，两条边是 u_axisX、u_axisY：平常的矩形、转过斜过翻过的平行四边形都这样画
 const VERTEX_SHADER = `#version 300 es
 in vec2 a_pos;
-uniform vec4 u_rect;
+uniform vec2 u_origin;
+uniform vec2 u_axisX;
+uniform vec2 u_axisY;
 uniform vec2 u_viewport;
 out vec2 v_uv;
 void main() {
-  vec2 px = u_rect.xy + a_pos * u_rect.zw;
+  vec2 px = u_origin + a_pos.x * u_axisX + a_pos.y * u_axisY;
   vec2 clip = vec2(px.x / u_viewport.x * 2.0 - 1.0, 1.0 - px.y / u_viewport.y * 2.0);
   gl_Position = vec4(clip, 0.0, 1.0);
   v_uv = a_pos;
@@ -39,7 +42,9 @@ export class GlTileRenderer {
   private readonly gl: WebGL2RenderingContext;
   private program: WebGLProgram | null = null;
   private vao: WebGLVertexArrayObject | null = null;
-  private uRect: WebGLUniformLocation | null = null;
+  private uOrigin: WebGLUniformLocation | null = null;
+  private uAxisX: WebGLUniformLocation | null = null;
+  private uAxisY: WebGLUniformLocation | null = null;
   private uViewport: WebGLUniformLocation | null = null;
   private uTint: WebGLUniformLocation | null = null;
   private white: WebGLTexture | null = null;
@@ -146,10 +151,26 @@ export class GlTileRenderer {
 
   /** 画一个四边形（设备像素矩形）。texture 为 null 时画纯色（tint）。 */
   drawQuad(rect: Rect, texture: WebGLTexture | null, tint: RGBA = WHITE): void {
+    const axisX = { x: rect.width, y: 0 };
+    this.drawParallelogram(rect, axisX, { x: 0, y: rect.height }, texture, tint);
+  }
+
+  /**
+   * 画一个平行四边形（设备像素）：纹理左上角在 `origin`，上边是 `axisX`、左边是 `axisY`。旋转、斜切、翻转的预览用。
+   */
+  drawParallelogram(
+    origin: Point,
+    axisX: Point,
+    axisY: Point,
+    texture: WebGLTexture | null,
+    tint: RGBA = WHITE,
+  ): void {
     if (this.lost || !this.program) return;
     const gl = this.gl;
     gl.bindTexture(gl.TEXTURE_2D, texture ?? this.white);
-    gl.uniform4f(this.uRect, rect.x, rect.y, rect.width, rect.height);
+    gl.uniform2f(this.uOrigin, origin.x, origin.y);
+    gl.uniform2f(this.uAxisX, axisX.x, axisX.y);
+    gl.uniform2f(this.uAxisY, axisY.x, axisY.y);
     gl.uniform4f(this.uTint, tint[0], tint[1], tint[2], tint[3]);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     this.frameStats.draws++;
@@ -184,7 +205,9 @@ export class GlTileRenderer {
       return;
     }
     this.program = program;
-    this.uRect = gl.getUniformLocation(program, 'u_rect');
+    this.uOrigin = gl.getUniformLocation(program, 'u_origin');
+    this.uAxisX = gl.getUniformLocation(program, 'u_axisX');
+    this.uAxisY = gl.getUniformLocation(program, 'u_axisY');
     this.uViewport = gl.getUniformLocation(program, 'u_viewport');
     this.uTint = gl.getUniformLocation(program, 'u_tint');
     gl.useProgram(program);

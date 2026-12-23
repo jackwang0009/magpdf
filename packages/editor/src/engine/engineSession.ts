@@ -1,4 +1,4 @@
-import { ERROR_CODE, EVENT, METHOD, OBJ_LIST_MAX } from '@magpdf/protocol';
+import { ERROR_CODE, EVENT, METHOD, OBJ_LIST_MAX, TRANSFORM_ITEMS_MAX } from '@magpdf/protocol';
 import type {
   AboutInfo,
   BatchCheckResult,
@@ -48,6 +48,7 @@ import type {
   EditSetTextFontResult,
   EditSetTextParams,
   EditSetTextResult,
+  EditTransformEachParams,
   EditTransformParams,
   EditZOrderParams,
   EngineFailed,
@@ -120,6 +121,8 @@ import type {
   SystemFont,
   TextLineParams,
   TextLineResult,
+  TransformItem,
+  TransformLabel,
 } from '@magpdf/protocol';
 import type { TileProvider } from '../canvas/tileProvider';
 import { hasBackdrop } from '../document/fieldOrder';
@@ -159,6 +162,7 @@ import type {
   TextLineInfo,
   TextScope,
 } from '../document/documentEditor';
+import { isIdentity } from '../document/freeTransform';
 import { metaPatcher } from '../document/groups';
 import {
   applyMatrix,
@@ -2224,7 +2228,8 @@ export class EngineSession implements EditorHost {
       if (document) run(document);
     };
     return {
-      transformObjects: (changes) => on((document) => this.transformObjects(document, changes)),
+      transformObjects: (changes, label) =>
+        on((document) => this.transformObjects(document, changes, label)),
       deleteObjects: (ids, options, feedback) => {
         const document = this.documents.get(id);
         // 等着结果的人要有个回话：文档已经关了时告诉它没做成
@@ -2405,45 +2410,79 @@ export class EngineSession implements EditorHost {
       });
   }
 
-  private transformObjects(document: EngineDocument, changes: readonly PageTransform[]): void {
-    const commands: { readonly ids: number[]; readonly matrix: Matrix }[] = [];
-    const patches = new Map<number, (objects: readonly PageObject[]) => readonly PageObject[]>();
+  /**
+   * 变换对象，一步撤销。只有一页、一个矩阵的移动和缩放照旧用 `edit.transform`；跨页、各单位各自的矩阵（对齐、分布），
+   * 或者要在历史记录里换个叫法的，用 `edit.transformEach`。
+   */
+  private transformObjects(
+    document: EngineDocument,
+    changes: readonly PageTransform[],
+    label?: TransformLabel,
+  ): void {
     // 工具不会让只能叠加内容的页上原有的对象动起来；这里再拦一道，这样的命令一个对象也不发给引擎
     if (changes.some((change) => this.touchesFrozen(document, change.page, change.ids))) return;
+    // 同一页上矩阵一样的合成一项：各页的旋转和可见区域可以不同，换到用户空间之后矩阵也就不同
+    const items = new Map<string, TransformItem>();
+    const moved = new Map<number, Map<string, Matrix>>();
     for (const change of changes) {
+      // 一点都没动的不发；全都没动时不发命令
+      if (isIdentity(change.matrix)) continue;
       const display = document.pages[change.page]?.display;
       const matrix = display && pageTransformToUser(display, change.matrix);
       const ids = engineIds(change.ids);
       if (!matrix || ids.length === 0) continue;
-      commands.push({ ids, matrix });
-      const moved = new Set(change.ids);
-      patches.set(change.page, (objects) =>
-        objects.map((object) =>
-          moved.has(object.id)
-            ? { ...object, bbox: transformRect(change.matrix, object.bbox) }
-            : object,
-        ),
+      const key = `${change.page} ${matrix.join(' ')}`;
+      const item = items.get(key);
+      if (item) item.ids.push(...ids);
+      else items.set(key, { ids, matrix: [...matrix] as TransformItem['matrix'] });
+      let page = moved.get(change.page);
+      if (!page) moved.set(change.page, (page = new Map()));
+      for (const id of change.ids) page.set(id, change.matrix);
+    }
+    if (items.size === 0) return;
+    if (items.size > TRANSFORM_ITEMS_MAX) {
+      const message = format(t.transform.tooMany, { n: TRANSFORM_ITEMS_MAX });
+      this.store.getState().setStatusMessage(message, 'warning');
+      return;
+    }
+    // 先按预期把包围盒挪过去，不等引擎；引擎的结果到了以它为准
+    const patches = new Map<number, (objects: readonly PageObject[]) => readonly PageObject[]>();
+    for (const [index, matrices] of moved) {
+      patches.set(index, (objects) =>
+        objects.map((object) => {
+          const matrix = matrices.get(object.id);
+          return matrix ? { ...object, bbox: transformRect(matrix, object.bbox) } : object;
+        }),
       );
     }
-    if (commands.length === 0) return;
-    // 先按预期把包围盒挪过去，不等引擎；引擎的结果到了以它为准
     this.patchObjects(document, patches);
-    // 一页一条命令：各页的旋转和可见区域可以不同，换到用户空间之后矩阵也就不同
-    this.enqueue(document, [...patches.keys()], async () => {
-      for (const { ids, matrix } of commands) {
-        await this.command(document, METHOD.EDIT_TRANSFORM, (docId, baseVersion) => {
-          // 剪切路径默认跟着对象一起动（方案 4.1）
-          const params: EditTransformParams = {
+    const [first] = items.values();
+    const single = items.size === 1 && (label === undefined || label === 'transform');
+    this.enqueue(document, [...patches.keys()], () =>
+      this.command(
+        document,
+        single ? METHOD.EDIT_TRANSFORM : METHOD.EDIT_TRANSFORM_EACH,
+        (docId, baseVersion) => {
+          if (single) {
+            // 剪切路径默认跟着对象一起动（方案 4.1）
+            const params: EditTransformParams = {
+              docId,
+              baseVersion,
+              ...first!,
+              clipFollows: true,
+            };
+            return params;
+          }
+          const params: EditTransformEachParams = {
             docId,
             baseVersion,
-            ids,
-            matrix: [...matrix],
-            clipFollows: true,
+            items: [...items.values()],
+            ...(label ? { label } : {}),
           };
           return params;
-        });
-      }
-    });
+        },
+      ),
+    );
   }
 
   /**
@@ -4404,6 +4443,7 @@ function toPageObject(page: number, summary: ObjectSummary, display: Matrix): Pa
       ? userBoxToPageRect(display, summary.bbox)
       : { x: 0, y: 0, width: 0, height: 0 },
     ...(summary.locked ? { locked: true } : {}),
+    ...(summary.tilted ? { tilted: true } : {}),
     ...(summary.name ? { customName: summary.name } : {}),
     ...(summary.groups?.length ? { groups: summary.groups.map((group) => ({ ...group })) } : {}),
     ...(pickable ? {} : { pickable: false }),

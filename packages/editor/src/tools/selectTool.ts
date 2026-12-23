@@ -1,5 +1,8 @@
+import { isIdentity, skewHandlePose, startPose } from '../document/freeTransform';
 import { selectable } from '../document/hitTest';
 import { pageIndex } from '../document/groups';
+import { rotationMatrix } from '../document/pageSpace';
+import type { Matrix } from '../document/pageSpace';
 import { MIN_BOX_PT } from '../document/textBox';
 import {
   distance,
@@ -16,6 +19,7 @@ import {
   hitHandle,
   inRotateZone,
   mapRectBetween,
+  resizeRectAboutCenter,
   resizeRectByHandle,
 } from './handles';
 import type { HandleId } from './handles';
@@ -24,8 +28,8 @@ import type { ToolContext, ToolEffect, ToolMachine, ToolPointerEvent, Transition
 import { ROTATE_CURSOR } from './cursors';
 
 /**
- * 选择工具（V）状态机：点选、Shift 加选、框选、拖动移动（Shift 限定方向，Alt 复制）、控制点缩放、旋转热区、方向键
- * 微移。《交互设计》2.1–2.2。
+ * 选择工具（V）状态机：点选、Shift 加选、框选、拖动移动（Shift 限定方向，Alt 复制）、控制点缩放（Alt 以中心为准，
+ * Ctrl 拖边中点斜切）、框外一圈旋转、方向键微移。《交互设计》2.1–2.2。
  *
  * 编组（`ctx.expand`）：点到、框到组里的对象时选中整组，进到组里以后（`ctx.scope`）按当前这一层里的单位选；点到组
  * 外面就出来。
@@ -85,7 +89,13 @@ export type SelectState =
       readonly ids: readonly string[];
       readonly startRects: ReadonlyMap<string, Rect>;
       readonly keepRatio: boolean;
+      /** 宽、高只能一起改（选区里有转过的条码）：边中点也按比例 */
+      readonly uniform: boolean;
       readonly resizesBox: boolean;
+      /** 按着 Alt：以选区中心为准缩放、斜切 */
+      readonly aboutCenter: boolean;
+      /** 按着 Ctrl 拖边中点：斜切，不缩放 */
+      readonly skew: boolean;
     }
   | {
       readonly kind: 'rotating';
@@ -95,9 +105,16 @@ export type SelectState =
       /** 按着 Shift：按 15° 吸附 */
       readonly snap: boolean;
       readonly ids: readonly string[];
+      /** 按下的地方：没拖出阈值、又按在空白处的，照点了一下空白处算 */
+      readonly startDoc: Point;
+      readonly startScreen: Point;
+      readonly blank: boolean;
+      readonly moved: boolean;
     };
 
 type MovingState = Extract<SelectState, { kind: 'moving' }>;
+type ScalingState = Extract<SelectState, { kind: 'scaling' }>;
+type RotatingState = Extract<SelectState, { kind: 'rotating' }>;
 
 /** 点选容差（px） */
 const HIT_TOLERANCE_PX = 3;
@@ -124,10 +141,21 @@ export const selectTool: ToolMachine<SelectState> = {
         return cancel(state);
     }
   },
-  modifiers(state, keys) {
-    // 拖动中按下、放开 Alt（复制）、Shift（限定方向）立刻生效
-    if (state.kind !== 'moving') return transition(state);
-    return dragStep(state, { ...state, copy: keys.alt, constrain: keys.shift });
+  modifiers(state, keys, ctx) {
+    // 拖动中按下、放开 Alt（复制、以中心为准）、Shift（限定方向、等比、吸附）、Ctrl（斜切）立刻生效
+    if (state.kind === 'moving') {
+      return dragStep(state, { ...state, copy: keys.alt, constrain: keys.shift });
+    }
+    if (state.kind === 'scaling') {
+      return scaleStep(ctx, state, {
+        ...state,
+        keepRatio: keepAspectRatio(ctx, state.ids, keys.shift),
+        aboutCenter: keys.alt,
+        skew: (keys.ctrl ?? state.skew) && state.handle.length === 1,
+      });
+    }
+    if (state.kind === 'rotating') return rotateStep({ ...state, snap: keys.shift });
+    return transition(state);
   },
   cursor(state, ctx, hover) {
     switch (state.kind) {
@@ -137,6 +165,9 @@ export const selectTool: ToolMachine<SelectState> = {
       case 'marquee':
         return 'crosshair';
       case 'scaling':
+        // 斜切沿着边走
+        if (!state.skew) return handleCursor(state.handle);
+        return state.handle === 'n' || state.handle === 's' ? 'ew-resize' : 'ns-resize';
       case 'pressedHandle':
         return handleCursor(state.handle);
       case 'rotating':
@@ -150,7 +181,7 @@ export const selectTool: ToolMachine<SelectState> = {
         if (bbox) {
           const handle = hitHandle(bbox, hover);
           if (handle) return handleCursor(handle);
-          if (inRotateZone(bbox, hover)) return ROTATE_CURSOR;
+          if (rotateTarget(ctx, bbox, hover)) return ROTATE_CURSOR;
         }
         const hit = hitObjectAtScreen(ctx, hover);
         return hit && ctx.selection.includes(hit) && !frozen ? 'move' : 'default';
@@ -192,7 +223,8 @@ function onPointerDown(
         resizesBox: isBoxResize(ctx),
       });
     }
-    if (inRotateZone(bbox, event.screen)) {
+    const rotate = rotateTarget(ctx, bbox, event.screen);
+    if (rotate) {
       const docBox = selectionDocRect(ctx)!;
       const center = { x: docBox.x + docBox.width / 2, y: docBox.y + docBox.height / 2 };
       const angle = angleTo(center, event.doc);
@@ -204,6 +236,10 @@ function onPointerDown(
           currentAngle: angle,
           snap: event.shift,
           ids: ctx.selection,
+          startDoc: event.doc,
+          startScreen: event.screen,
+          blank: rotate.blank,
+          moved: false,
         },
         { type: 'overlay', overlay: { rotation: 0 } },
       );
@@ -214,10 +250,8 @@ function onPointerDown(
   const wasSelected = hitId !== null && ctx.selection.includes(hitId);
   const effects: ToolEffect[] = [];
   const { scope } = ctx;
-  // 进到组里时点到组外面：对象不在这一层里，或者空白处在组的外框之外
-  const leaving =
-    scope !== undefined &&
-    (hitId ? !scope.members.has(hitId) : !rectContainsPoint(scope.bounds, event.doc));
+  // 进到组里时点到组外面：对象不在这一层里
+  const leaving = scope !== undefined && hitId !== null && !scope.members.has(hitId);
   if (hitId) {
     if (!wasSelected) {
       const unit = expand(ctx, [hitId]);
@@ -227,8 +261,7 @@ function onPointerDown(
       effects.push({ type: 'setSelection', ids });
     }
   } else if (!event.shift) {
-    if (leaving) effects.push({ type: 'leaveGroup' });
-    if (ctx.selection.length > 0) effects.push({ type: 'setSelection', ids: [] });
+    effects.push(...blankClick(ctx, event.doc));
   }
   return transition<SelectState>(
     {
@@ -299,7 +332,7 @@ function onPointerMove(
       if (distance(state.startScreen, event.screen) < ctx.options.dragThreshold) {
         return transition(state);
       }
-      const next: SelectState = {
+      return scaleStep(ctx, null, {
         kind: 'scaling',
         handle: state.handle,
         startDoc: state.startDoc,
@@ -308,29 +341,28 @@ function onPointerMove(
         ids: state.ids,
         startRects: state.startRects,
         keepRatio: keepAspectRatio(ctx, state.ids, event.shift),
+        uniform: isUniform(ctx, state.ids),
         resizesBox: state.resizesBox,
-      };
-      return transition(next, scaleOverlay(next));
+        aboutCenter: event.alt,
+        skew: event.ctrl && state.handle.length === 1,
+      });
     }
-    case 'scaling': {
-      const next = {
+    case 'scaling':
+      return scaleStep(ctx, state, {
         ...state,
         currentDoc: event.doc,
         keepRatio: keepAspectRatio(ctx, state.ids, event.shift),
-      };
-      return transition<SelectState>(next, scaleOverlay(next));
-    }
-    case 'rotating': {
-      const next = {
+        aboutCenter: event.alt,
+        skew: event.ctrl && state.handle.length === 1,
+      });
+    case 'rotating':
+      return rotateStep({
         ...state,
         currentAngle: angleTo(state.center, event.doc),
         snap: event.shift,
-      };
-      return transition<SelectState>(next, {
-        type: 'overlay',
-        overlay: { rotation: rotationDelta(next) },
+        moved:
+          state.moved || distance(state.startScreen, event.screen) >= ctx.options.dragThreshold,
       });
-    }
     case 'idle':
       return transition(state);
   }
@@ -379,8 +411,15 @@ function onPointerUp(
       return transition(idle);
     case 'scaling': {
       const final = { ...state, currentDoc: event.doc };
-      const to = scaleTarget(final);
       const effects: ToolEffect[] = [{ type: 'overlay', overlay: null }];
+      if (final.skew) {
+        const matrix = skewMatrix(final);
+        if (distortBlocked(ctx, state.ids) === null && !isIdentity(matrix)) {
+          effects.push({ type: 'transformObjects', ids: state.ids, matrix });
+        }
+        return transition(idle, ...effects);
+      }
+      const to = scaleTarget(final);
       if (!state.resizesBox) {
         effects.push({ type: 'resizeObjects', rects: scalePreview(final), from: state.bbox, to });
       } else if (!sameRect(state.bbox, to)) {
@@ -401,7 +440,12 @@ function onPointerUp(
         snap: event.shift,
       });
       const effects: ToolEffect[] = [{ type: 'overlay', overlay: null }];
-      if (Math.abs(degrees) >= 0.05) {
+      const moved =
+        state.moved || distance(state.startScreen, event.screen) >= ctx.options.dragThreshold;
+      if (!moved) {
+        // 没拖：按在空白处的照点了一下空白处算（和在框外面点一样取消选中）
+        if (state.blank && !event.shift) effects.push(...blankClick(ctx, state.startDoc));
+      } else if (Math.abs(degrees) >= 0.05) {
         effects.push({ type: 'rotateObjects', ids: state.ids, center: state.center, degrees });
       }
       return transition(idle, ...effects);
@@ -527,9 +571,25 @@ function objectsInDocRect(ctx: ToolContext, rect: Rect): string[] {
   return ids;
 }
 
+const isUniform = (ctx: ToolContext, ids: readonly string[]) =>
+  (ctx.limits?.uniform?.(ids) ?? null) !== null;
+
 function keepAspectRatio(ctx: ToolContext, ids: readonly string[], shift: boolean): boolean {
+  if (isUniform(ctx, ids)) return true;
   const placedImage = ids.length === 1 && Boolean(ctx.objectById(ids[0]!)?.object.image);
   return placedImage !== shift;
+}
+
+/** 只能按比例时拖边中点：另一个方向按同样的倍数、绕着中线缩放。 */
+function scaleBothAxes(from: Rect, to: Rect, handle: HandleId): Rect {
+  if (handle === 'e' || handle === 'w') {
+    if (from.width === 0) return to;
+    const height = (from.height * to.width) / from.width;
+    return { ...to, y: from.y + (from.height - height) / 2, height };
+  }
+  if (from.height === 0) return to;
+  const width = (from.width * to.height) / from.height;
+  return { ...to, x: from.x + (from.width - width) / 2, width };
 }
 
 function rectsFor(ctx: ToolContext, ids: readonly string[]): Map<string, Rect> {
@@ -614,30 +674,97 @@ function isBoxResize(ctx: ToolContext): boolean {
 }
 
 /** 拖到当前位置时，选区的包围盒变成什么样 */
-function scaleTarget(state: Extract<SelectState, { kind: 'scaling' }>): Rect {
+function scaleTarget(state: ScalingState): Rect {
   const dx = state.currentDoc.x - state.startDoc.x;
   const dy = state.currentDoc.y - state.startDoc.y;
+  const resize = state.aboutCenter ? resizeRectAboutCenter : resizeRectByHandle;
   if (!state.resizesBox) {
-    return resizeRectByHandle(state.bbox, state.handle, dx, dy, state.keepRatio);
+    const to = resize(state.bbox, state.handle, dx, dy, state.keepRatio);
+    return state.uniform && state.handle.length === 1
+      ? scaleBothAxes(state.bbox, to, state.handle)
+      : to;
   }
   // 框最小 2 mm；原来就更小的那条边不因为别的方向拖动被撑大
   const min = Math.min(MIN_BOX_PT, state.bbox.width, state.bbox.height);
-  return resizeRectByHandle(state.bbox, state.handle, dx, dy, state.keepRatio, min);
+  return resize(state.bbox, state.handle, dx, dy, state.keepRatio, min);
+}
+
+/** 斜切的变换：和自由变换一样算，框是选区的包围盒。 */
+function skewMatrix(state: ScalingState): Matrix {
+  const { bbox, handle, startDoc, currentDoc, aboutCenter } = state;
+  return skewHandlePose(bbox, startPose(bbox), handle, startDoc, currentDoc, aboutCenter).matrix;
+}
+
+/** 拖控制点的一步：斜切做不了的，刚开始斜切时说一声原因，什么也不画。 */
+function scaleStep(
+  ctx: ToolContext,
+  previous: ScalingState | null,
+  next: ScalingState,
+): Transition<SelectState> {
+  if (!next.skew) return transition<SelectState>(next, scaleOverlay(next));
+  const blocked = distortBlocked(ctx, next.ids);
+  if (blocked === null) {
+    const transform = { ids: next.ids, matrix: skewMatrix(next) };
+    return transition<SelectState>(next, { type: 'overlay', overlay: { transform } });
+  }
+  const effects: ToolEffect[] = previous?.skew ? [] : [{ type: 'status', message: blocked }];
+  return transition<SelectState>(next, ...effects, { type: 'overlay', overlay: null });
+}
+
+/** 旋转中的一步：拖出阈值以后连对象一起预览。 */
+function rotateStep(state: RotatingState): Transition<SelectState> {
+  const degrees = rotationDelta(state);
+  const preview = state.moved && degrees !== 0;
+  return transition<SelectState>(state, {
+    type: 'overlay',
+    overlay: {
+      rotation: degrees,
+      ...(preview
+        ? { transform: { ids: state.ids, matrix: rotationMatrix(state.center, degrees) } }
+        : {}),
+    },
+  });
 }
 
 /** 拖控制点时画什么：整体缩放画各个对象的虚线框，改框只画新的框（框里的字不跟着拉伸）。 */
-function scaleOverlay(state: Extract<SelectState, { kind: 'scaling' }>): ToolEffect {
+function scaleOverlay(state: ScalingState): ToolEffect {
   return {
     type: 'overlay',
     overlay: state.resizesBox ? { box: scaleTarget(state) } : { preview: scalePreview(state) },
   };
 }
 
+function distortBlocked(ctx: ToolContext, ids: readonly string[]): string | null {
+  return ctx.limits?.distort(ids) ?? null;
+}
+
+/** 这个屏幕点按下去是不是旋转：选择框外面一圈，能旋转，并且点上没有别的（没选中的）对象。 */
+function rotateTarget(
+  ctx: ToolContext,
+  bbox: Rect,
+  screen: Point,
+): { readonly blank: boolean } | null {
+  if (!inRotateZone(bbox, screen) || (ctx.limits?.rotate(ctx.selection) ?? null) !== null) {
+    return null;
+  }
+  const under = hitObjectAtScreen(ctx, screen);
+  if (under !== null && !ctx.selection.includes(under)) return null;
+  return { blank: under === null };
+}
+
+/** 点在空白处：进到组里又在组的外框之外时出组，有选区就取消。 */
+function blankClick(ctx: ToolContext, doc: Point): ToolEffect[] {
+  const effects: ToolEffect[] = [];
+  if (ctx.scope && !rectContainsPoint(ctx.scope.bounds, doc)) effects.push({ type: 'leaveGroup' });
+  if (ctx.selection.length > 0) effects.push({ type: 'setSelection', ids: [] });
+  return effects;
+}
+
 function sameRect(a: Rect, b: Rect): boolean {
   return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
 }
 
-function scalePreview(state: Extract<SelectState, { kind: 'scaling' }>): Map<string, Rect> {
+function scalePreview(state: ScalingState): Map<string, Rect> {
   const target = scaleTarget(state);
   const out = new Map<string, Rect>();
   for (const [id, rect] of state.startRects) out.set(id, mapRectBetween(rect, state.bbox, target));

@@ -42,6 +42,22 @@ export type CommandId =
   | 'object.releaseClip'
   | 'object.group'
   | 'object.ungroup'
+  | 'object.freeTransform'
+  | 'object.flipHorizontal'
+  | 'object.flipVertical'
+  | 'object.rotateRight'
+  | 'object.rotateLeft'
+  | 'object.rotateHalf'
+  | 'object.alignLeft'
+  | 'object.alignCenter'
+  | 'object.alignRight'
+  | 'object.alignTop'
+  | 'object.alignMiddle'
+  | 'object.alignBottom'
+  | 'object.distributeHorizontal'
+  | 'object.distributeVertical'
+  | 'object.alignToSelection'
+  | 'object.alignToPage'
   | 'object.exportImages'
   | 'object.cropImage'
   | 'object.replaceImage'
@@ -117,6 +133,8 @@ export const defaultShortcuts: readonly Shortcut[] = [
   { combo: 'Ctrl+[', command: 'object.sendBackward' },
   { combo: 'Ctrl+Shift+]', command: 'object.bringToFront' },
   { combo: 'Ctrl+Shift+[', command: 'object.sendToBack' },
+  // 自由变换：和 Photoshop 一样
+  { combo: 'Ctrl+T', command: 'object.freeTransform' },
   // 编组：和 Illustrator、InDesign 一样
   { combo: 'Ctrl+G', command: 'object.group' },
   { combo: 'Ctrl+Shift+G', command: 'object.ungroup' },
@@ -197,6 +215,44 @@ export class ShortcutMap {
 }
 
 export const defaultShortcutMap = new ShortcutMap();
+
+const TRANSFORM_COMMANDS: ReadonlySet<CommandId> = new Set<CommandId>([
+  'edit.undo',
+  'edit.deselect',
+  'edit.preferences',
+  'edit.nudgeLeft',
+  'edit.nudgeRight',
+  'edit.nudgeUp',
+  'edit.nudgeDown',
+  'edit.nudgeLeftLarge',
+  'edit.nudgeRightLarge',
+  'edit.nudgeUpLarge',
+  'edit.nudgeDownLarge',
+  'object.flipHorizontal',
+  'object.flipVertical',
+  'object.rotateRight',
+  'object.rotateLeft',
+  'object.rotateHalf',
+]);
+
+/**
+ * 变换状态下还能做的命令：缩放视图、换工具（按“确定”算）、保存打印这些文件命令（先确定）、窗口和帮助；撤销、取消、
+ * 微移、翻转、旋转作用在变换框上。别的改文档的命令灰着。
+ */
+export function allowedWhileTransforming(command: CommandId): boolean {
+  if (command === 'view.tabOrder') return false;
+  return /^(view|tool|window|help|file)\./.test(command) || TRANSFORM_COMMANDS.has(command);
+}
+
+/** 回车按在按钮、链接、菜单项、输入框上是按它们自己的，画布不抢。 */
+export function isActionTarget(target: EventTarget | null): boolean {
+  return (
+    target instanceof Element &&
+    target.closest(
+      'button, a[href], input, select, textarea, summary, [role="button"], [role="menuitem"], [role="menuitemradio"], [role="radio"], [role="checkbox"]',
+    ) !== null
+  );
+}
 
 /** 事件目标是否正在输入文字（输入框、可编辑区域），此时不处理单键快捷键。 */
 export function isTextInputTarget(target: EventTarget | null): boolean {

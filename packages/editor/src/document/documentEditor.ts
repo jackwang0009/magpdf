@@ -6,6 +6,7 @@ import type {
   SeamEdge,
   ShapeKind,
   SystemFont,
+  TransformLabel,
 } from '@magpdf/protocol';
 import type { Point, Rect } from '../geometry';
 import type {
@@ -211,8 +212,11 @@ export interface EditFeedback<R = void> {
  * 这些方法都立即返回，不等引擎。做不成的时候（比如这一页只能叠加内容）由宿主告诉用户，界面恢复原状。
  */
 export interface DocumentEditor {
-  /** 变换对象。几页上都有选中的对象时每页一条，各页的矩阵都是那一页的页面坐标里的。 */
-  transformObjects(changes: readonly PageTransform[]): void;
+  /**
+   * 变换对象，算一步撤销。几页上都有选中的对象时每页一条（对齐、分布时一个单位一条），各条的矩阵都是那一页的页面
+   * 坐标里的。`label` 是历史记录里怎么叫（不给是移动、变换）。
+   */
+  transformObjects(changes: readonly PageTransform[], label?: TransformLabel): void;
   /**
    * 删除对象。`options.withSeamGroup` 见 {@link DeleteOptions}；不给就只删 `ids` 里的。给了 `feedback` 时做成了、
    * 做不成都告诉它（保存前删隐藏对象时，删掉了才接着保存）。

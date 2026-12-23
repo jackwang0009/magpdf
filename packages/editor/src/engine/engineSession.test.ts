@@ -6,6 +6,7 @@ import type {
   DocInfo,
   EditResult,
   EditSetTextResult,
+  EditTransformEachParams,
   EditTransformParams,
   ExportImagesParams,
   ExportImagesStarted,
@@ -15,6 +16,7 @@ import type {
   OverlayBasePage,
   PageInsertParams,
   PrintCalibrateParams,
+  ObjectSummary,
   PrintCheck,
   PrintCheckParams,
   PrintPreview,
@@ -29,7 +31,8 @@ import type {
   SplitGridParams,
 } from '@magpdf/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { rectToRectMatrix, translationMatrix } from '../document/pageSpace';
+import { componentDefaults } from '../document/components';
+import { IDENTITY_MATRIX, rectToRectMatrix, translationMatrix } from '../document/pageSpace';
 import { format, t } from '../i18n';
 import type { BarcodeIssueReport, HostNotice, NewDocumentSource } from '../shell/editorHost';
 import { createEditorStore } from '../store/editorStore';
@@ -412,17 +415,164 @@ describe('EngineSession：修改', () => {
     expect(object('p0-3').bbox).toEqual({ x: 50, y: 140, width: 100, height: 50 });
   });
 
-  it('几页上的对象一起变换：每页一条命令，各用各的矩阵，一条接一条', async () => {
-    const { engine, editor } = await attached();
+  it('几页上的对象一起变换：一条命令、各页各用各的矩阵，一步撤销', async () => {
+    const { engine, store, editor, object } = await attached();
+    const image = object('p1-4').bbox;
     editor.transformObjects([
       { page: 0, ids: ['p0-2', 'p0-3'], matrix: translationMatrix(5, 0) },
       { page: 1, ids: ['p1-4'], matrix: translationMatrix(5, 0) },
     ]);
+    expect(object('p0-2').bbox.x).toBe(25);
+    expect(object('p1-4').bbox.x).toBe(image.x + 5);
     await flush();
-    expect(engine.transport.sent<EditTransformParams>(METHOD.EDIT_TRANSFORM)).toEqual([
-      { docId: 1, baseVersion: 0, ids: [2, 3], matrix: [1, 0, 0, 1, 5, 0], clipFollows: true },
-      { docId: 1, baseVersion: 1, ids: [4], matrix: [1, 0, 0, 1, 0, 5], clipFollows: true },
+    expect(engine.transport.sent(METHOD.EDIT_TRANSFORM)).toEqual([]);
+    expect(engine.transport.sent<EditTransformEachParams>(METHOD.EDIT_TRANSFORM_EACH)).toEqual([
+      {
+        docId: 1,
+        baseVersion: 0,
+        items: [
+          { ids: [2, 3], matrix: [1, 0, 0, 1, 5, 0] },
+          { ids: [4], matrix: [1, 0, 0, 1, 0, 5] },
+        ],
+      },
     ]);
+    expect(store.getState().documents['engine-1']!.history.at(-1)).toBe('移动 3 个对象');
+    editor.undo();
+    await flush();
+    expect(object('p0-2').bbox.x).toBe(20);
+    expect(object('p1-4').bbox).toEqual(image);
+  });
+
+  it('对齐、分布带上说法；同一页上各单位各自的矩阵，界面上先各挪各的', async () => {
+    const { engine, store, editor, object } = await attached();
+    editor.transformObjects(
+      [
+        { page: 0, ids: ['p0-2'], matrix: translationMatrix(30, 0) },
+        { page: 0, ids: ['p0-3'], matrix: translationMatrix(-30, 0) },
+      ],
+      'align',
+    );
+    expect(object('p0-2').bbox.x).toBe(50);
+    expect(object('p0-3').bbox.x).toBe(20);
+    await flush();
+    expect(engine.transport.sent<EditTransformEachParams>(METHOD.EDIT_TRANSFORM_EACH)).toEqual([
+      {
+        docId: 1,
+        baseVersion: 0,
+        items: [
+          { ids: [2], matrix: [1, 0, 0, 1, 30, 0] },
+          { ids: [3], matrix: [1, 0, 0, 1, -30, 0] },
+        ],
+        label: 'align',
+      },
+    ]);
+    expect(object('p0-2').bbox.x).toBe(50);
+    expect(object('p0-3').bbox.x).toBe(20);
+    expect(store.getState().documents['engine-1']!.history.at(-1)).toBe('对齐 2 个对象');
+  });
+
+  it('假引擎照约定拒绝：重复的对象、翻转条码、把转过的条码单向拉长；单位矩阵不算一步', async () => {
+    const { engine } = await attached();
+    const send = (items: EditTransformEachParams['items'], baseVersion = 0) =>
+      engine.transport.request(METHOD.EDIT_TRANSFORM_EACH, { docId: 1, baseVersion, items });
+    const nudge = [1, 0, 0, 1, 1, 0] as const;
+    await expect(
+      send([
+        { ids: [2], matrix: [...nudge] },
+        { ids: [2], matrix: [...nudge] },
+      ]),
+    ).rejects.toMatchObject({
+      code: ERROR_CODE.E_INVALID_ARGUMENT,
+      message: '同一个对象列了两次',
+    });
+    await expect(send([{ ids: [2], matrix: [1, 0, 0, 1, 0, 0] }])).resolves.toEqual({
+      version: 0,
+    });
+    // 单位矩阵的项里的对象锁着不拦；要动锁着的对象才整条不做
+    engine.page(1, 20).objects[2]!.locked = true;
+    const locked = engine.page(1, 20).objects[2]!.id;
+    await expect(send([{ ids: [locked], matrix: [1, 0, 0, 1, 0, 0] }])).resolves.toEqual({
+      version: 0,
+    });
+    await expect(send([{ ids: [locked], matrix: [...nudge] }])).rejects.toMatchObject({
+      code: ERROR_CODE.E_OBJECT_LOCKED,
+    });
+    engine.page(1, 20).objects[2]!.locked = false;
+    engine.page(1, 20).objects.push({
+      id: 9,
+      kind: 'form',
+      bbox: [0, 0, 50, 20],
+      comp: { type: 'code128', params: componentDefaults('code128') },
+    });
+    const refused = (message: string) => ({ code: ERROR_CODE.E_INVALID_ARGUMENT, message });
+    await expect(send([{ ids: [9], matrix: [-1, 0, 0, 1, 50, 0] }])).rejects.toMatchObject(
+      refused('条码翻转以后扫不出来，不能翻转'),
+    );
+    await expect(send([{ ids: [9], matrix: [1, 0, 0.5, 1, 0, 0] }])).rejects.toMatchObject(
+      refused('条码斜切以后扫不出来，不能斜切'),
+    );
+    // 转 30° 可以；转过以后按页面方向单向拉长就斜了，对象清单里标出来
+    const tilted = async () => {
+      const objects = await engine.transport.request<ObjectSummary[]>(METHOD.OBJ_LIST, {
+        docId: 1,
+        pageId: 20,
+        offset: 0,
+      });
+      return objects.filter((object) => object.tilted).map((object) => object.id);
+    };
+    const cos = Math.cos(Math.PI / 6);
+    expect(await tilted()).toEqual([]);
+    await expect(send([{ ids: [9], matrix: [cos, 0.5, -0.5, cos, 0, 0] }])).resolves.toMatchObject({
+      version: 1,
+    });
+    expect(await tilted()).toEqual([9]);
+    await expect(send([{ ids: [9], matrix: [2, 0, 0, 1, 0, 0] }], 1)).rejects.toMatchObject(
+      refused('条码斜切以后扫不出来，不能斜切'),
+    );
+    await expect(send([{ ids: [9], matrix: [2, 0, 0, 2, 0, 0] }], 1)).resolves.toMatchObject({
+      version: 2,
+    });
+    // 文字类组件翻得过来
+    engine.page(1, 20).objects.push({
+      id: 10,
+      kind: 'form',
+      bbox: [0, 0, 50, 20],
+      comp: { type: 'text', params: componentDefaults('text') },
+    });
+    await expect(send([{ ids: [10], matrix: [-1, 0, 0, 1, 50, 0] }], 2)).resolves.toMatchObject({
+      version: 3,
+    });
+  });
+
+  it('全都没动时不发命令', async () => {
+    const { engine, editor, snapshot } = await attached();
+    const sent = vi.spyOn(engine.transport, 'request');
+    editor.transformObjects(
+      [
+        { page: 0, ids: ['p0-2'], matrix: IDENTITY_MATRIX },
+        { page: 0, ids: ['p0-3'], matrix: IDENTITY_MATRIX },
+      ],
+      'align',
+    );
+    await flush();
+    expect(sent).not.toHaveBeenCalled();
+    expect(snapshot().version).toBe(0);
+  });
+
+  it('引擎拒绝（锁着的对象）时整条不做，界面退回原来的位置', async () => {
+    const { engine, editor, object, notices } = await attached();
+    engine.page(1, 20).objects[2]!.locked = true;
+    editor.transformObjects(
+      [
+        { page: 0, ids: ['p0-2'], matrix: translationMatrix(30, 0) },
+        { page: 0, ids: ['p0-3'], matrix: translationMatrix(-30, 0) },
+      ],
+      'distribute',
+    );
+    await flush();
+    expect(object('p0-2').bbox.x).toBe(20);
+    expect(object('p0-3').bbox.x).toBe(50);
+    expect(notices.at(-1)?.message).toContain('对象已锁定，先解锁再改');
   });
 
   it('连着两次修改：第二条命令带的是第一条之后的版本号', async () => {

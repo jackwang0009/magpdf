@@ -1,6 +1,7 @@
 import type { ShapeKind } from '@magpdf/protocol';
 import type { HitTester } from '../document/hitTest';
 import type { PageLayout } from '../document/pageLayout';
+import type { Matrix } from '../document/pageSpace';
 import type { PageObject, PageSnapshot } from '../document/types';
 import type { Point, Rect, Size } from '../geometry';
 import type { ViewState } from '../view/viewState';
@@ -67,6 +68,15 @@ export interface ToolContext {
   };
   /** 图层面板里只在这次打开锁定的对象：`pages` 里标了 `locked`，`objectById` 给的没标 */
   readonly uiLocked?: ReadonlySet<string>;
+  /**
+   * 这些对象做不了翻转、斜切（`distort`）或旋转（`rotate`）时的原因，能做是 null；`uniform` 有原因时宽、高只能一起
+   * 按比例改（边中点也一样）。不给就都能做。
+   */
+  readonly limits?: {
+    readonly distort: (ids: readonly string[]) => string | null;
+    readonly rotate: (ids: readonly string[]) => string | null;
+    readonly uniform?: (ids: readonly string[]) => string | null;
+  };
 }
 
 export interface ToolOptions {
@@ -88,6 +98,8 @@ export interface InteractionOverlay {
   readonly copy?: boolean;
   /** 旋转预览角度（度） */
   readonly rotation?: number;
+  /** 旋转、斜切的预览：这些对象做同一个变换（文档坐标） */
+  readonly transform?: { readonly ids: readonly string[]; readonly matrix: Matrix };
   /** 缩放工具的框选矩形 */
   readonly zoomRect?: Rect;
   /** 裁剪工具：在哪一页上画、画出来的框（都是文档坐标）。页面上框外的部分压暗 */
@@ -135,6 +147,14 @@ export type ToolEffect =
       /** 转多少度，正的是顺时针（文档坐标 y 向下） */
       readonly degrees: number;
     }
+  | {
+      /** 按着 Ctrl 拖边中点斜切松手：各对象做同一个变换（文档坐标） */
+      readonly type: 'transformObjects';
+      readonly ids: readonly string[];
+      readonly matrix: Matrix;
+    }
+  /** 做不了的动作，告诉用户原因 */
+  | { readonly type: 'status'; readonly message: string }
   | { readonly type: 'deleteObjects'; readonly ids: readonly string[] }
   /** 点到了进到的编组外面：全出来 */
   | { readonly type: 'leaveGroup' }
@@ -195,10 +215,10 @@ export interface ToolMachine<S> {
   readonly id: ToolId;
   initial(): S;
   transition(state: S, event: ToolEvent, ctx: ToolContext): Transition<S>;
-  /** 指针没动、Shift、Alt 按下或放开时（拖着画的时候要立刻生效）。不在意的工具不实现 */
+  /** 指针没动、Shift、Alt、Ctrl 按下或放开时（拖着画的时候要立刻生效）。不在意的工具不实现 */
   modifiers?(
     state: S,
-    keys: { readonly shift: boolean; readonly alt: boolean },
+    keys: { readonly shift: boolean; readonly alt: boolean; readonly ctrl?: boolean },
     ctx: ToolContext,
   ): Transition<S>;
   /** 当前光标；hover 为鼠标所在屏幕点（可能为空） */

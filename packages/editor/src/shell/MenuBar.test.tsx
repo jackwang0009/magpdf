@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { DocumentEditor } from '../document/documentEditor';
+import { startPose } from '../document/freeTransform';
 import type { PageObject } from '../document/types';
 import { t } from '../i18n';
 import { editorStore } from '../store/editorStore';
@@ -956,5 +957,150 @@ describe('菜单栏：剪切路径', () => {
     select('t1');
     expect(item(view, t.menuItems.releaseClip).disabled).toBe(true);
     expect(item(view, t.menuItems.releaseClip).title).toBe(t.clip.unsupported);
+  });
+});
+
+describe('菜单栏：对象 → 变换、对齐', () => {
+  const rects: PageObject[] = [1, 2].map((n) => ({
+    id: `r${n}`,
+    type: 'path',
+    name: `框 ${n}`,
+    bbox: { x: n * 40, y: 10, width: 20, height: 20 },
+  }));
+
+  function open(host: EditorHost | null, submenu: string, run: string[] = []): HTMLDivElement {
+    act(() => {
+      const state = editorStore.getState();
+      const snapshot = state.documents['menu-doc']!.snapshot;
+      state.updateSnapshot('menu-doc', {
+        ...snapshot,
+        pages: [{ ...snapshot.pages[0]!, objects: rects }],
+      });
+    });
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    const commands = {
+      run: (command: string) => {
+        run.push(command);
+        return true;
+      },
+    } as unknown as ShellCommands;
+    act(() =>
+      root!.render(
+        <ShellContext.Provider value={commands}>
+          <EditorHostContext.Provider value={host}>
+            <MenuBar workspace="freight" showRulers showFrameStats={false} />
+          </EditorHostContext.Provider>
+        </ShellContext.Provider>,
+      ),
+    );
+    const menu = [...container.querySelectorAll<HTMLButtonElement>('.mg-menu')].find(
+      (button) => button.textContent === t.menu.object,
+    )!;
+    act(() => menu.click());
+    act(() => item(container!, submenu).click());
+    return container;
+  }
+  const select = (...ids: string[]) =>
+    act(() => editorStore.getState().setSelection('menu-doc', ids));
+  const state = (view: HTMLElement, label: string) => [
+    item(view, label).disabled,
+    item(view, label).title,
+  ];
+
+  afterEach(() => {
+    act(() => {
+      editorStore.getState().setAlignTo('selection');
+      editorStore.getState().setTransform(null);
+    });
+  });
+
+  it('变换：自由变换写着 Ctrl+T；没选中灰着；模拟文档不能翻转、旋转', () => {
+    const run: string[] = [];
+    const view = open(null, t.transform.menu, run);
+    expect(state(view, t.menuItems.freeTransform)).toEqual([true, t.transform.nothingSelected]);
+    select('r1');
+    expect(item(view, t.menuItems.freeTransform).querySelector('.mg-menu-key')?.textContent).toBe(
+      'Ctrl+T',
+    );
+    expect(state(view, t.transform.flipHorizontal)).toEqual([true, t.transform.needsEngine]);
+    expect(state(view, t.transform.rotateRight)).toEqual([true, t.transform.needsEngine]);
+    act(() => item(view, t.menuItems.freeTransform).click());
+    expect(run).toEqual(['object.freeTransform']);
+    expect(view.querySelector('.mg-menu-popup')).toBeNull();
+  });
+
+  it('对齐：做不了写原因；下面两项单选，记着现在对齐到哪', () => {
+    const run: string[] = [];
+    const view = open(engineHost, t.transform.alignMenu, run);
+    select('r1');
+    expect(state(view, t.options.alignLeft)).toEqual([true, t.transform.needTwo]);
+    select('r1', 'r2');
+    expect(item(view, t.options.alignLeft).disabled).toBe(false);
+    expect(state(view, t.transform.distributeHorizontal)).toEqual([true, t.transform.needThree]);
+    const radio = (label: string) => [
+      item(view, label).getAttribute('role'),
+      item(view, label).getAttribute('aria-checked'),
+    ];
+    expect(radio(t.transform.alignToSelection)).toEqual(['menuitemradio', 'true']);
+    expect(radio(t.transform.alignToPage)).toEqual(['menuitemradio', 'false']);
+    act(() => item(view, t.transform.alignToPage).click());
+    expect(run).toEqual(['object.alignToPage']);
+  });
+
+  it('键盘：右方向键打开子菜单、焦点到第一项，左方向键、Esc 收起、焦点回父项', () => {
+    const view = open(engineHost, t.transform.menu);
+    select('r1');
+    const parent = item(view, t.transform.menu);
+    const press = (target: Element, key: string) =>
+      act(() => {
+        target.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+      });
+    press(parent, 'ArrowLeft');
+    expect(parent.getAttribute('aria-expanded')).toBe('false');
+    parent.focus();
+    press(parent, 'ArrowRight');
+    expect(parent.getAttribute('aria-expanded')).toBe('true');
+    expect(document.activeElement).toBe(item(view, t.menuItems.freeTransform));
+    press(document.activeElement!, 'Escape');
+    expect(parent.getAttribute('aria-expanded')).toBe('false');
+    expect(document.activeElement).toBe(parent);
+    // 子菜单收起后整个菜单还开着
+    expect(view.querySelector('.mg-menu-popup')).not.toBeNull();
+  });
+
+  it('自由变换中：改文档的命令灰着，撤销看变换里做没做过动作', () => {
+    select('r1');
+    const view = open(engineHost, t.transform.menu);
+    act(() =>
+      editorStore.getState().setTransform({
+        documentId: 'menu-doc',
+        ids: ['r1'],
+        start: rects[0]!.bbox,
+        pose: startPose(rects[0]!.bbox),
+        past: [],
+        lockRatio: false,
+        uniform: null,
+        distort: null,
+        rotate: null,
+        origins: new Map(),
+        pageOrigin: { x: 0, y: 0 },
+      }),
+    );
+    expect(item(view, t.menuItems.freeTransform).disabled).toBe(true);
+    expect(item(view, t.transform.flipVertical).disabled).toBe(false);
+    const edit = [...view.querySelectorAll<HTMLButtonElement>('.mg-menu')].find(
+      (button) => button.textContent === t.menu.edit,
+    )!;
+    act(() => edit.click());
+    expect(item(view, t.menuItems.delete).disabled).toBe(true);
+    expect(item(view, t.menuItems.undo).disabled).toBe(true);
+    const current = editorStore.getState().transform!;
+    act(() =>
+      editorStore.getState().setTransform({ ...current, past: [startPose(rects[0]!.bbox)] }),
+    );
+    expect(item(view, t.menuItems.undo).disabled).toBe(false);
+    expect(item(view, t.menuItems.redo).disabled).toBe(true);
   });
 });

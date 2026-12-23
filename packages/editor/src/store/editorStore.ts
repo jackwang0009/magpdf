@@ -10,11 +10,13 @@ import {
   mockComponentObject,
   resolveCheckbox,
 } from '../document/components';
+import type { AlignTo } from '../document/align';
 import type { AppColor, PaintRole } from '../document/colors';
 import type { ComponentValues, PlaceableComponent } from '../document/components';
 import { normalizeHex } from '../document/componentParams';
 import type { MetaTarget, TextFontChange } from '../document/documentEditor';
 import { isField } from '../document/fieldOrder';
+import type { TransformSession } from '../document/freeTransform';
 import { inScope, metaPatcher, pageIndex, trimScope } from '../document/groups';
 import type { GroupScope } from '../document/groups';
 import type { OcrAutoState, OcrHighlight, OcrLanguage, OcrPageState } from '../document/ocr';
@@ -263,6 +265,12 @@ export interface EditorState {
   readonly seamDeleteQuestion: SeamDeleteQuestion | null;
   /** 画布上开着的右键菜单；没开时为 null */
   readonly canvasMenu: CanvasMenu | null;
+  /** 正在做的自由变换；不在变换状态时为 null（进出、预览由画布控制器管） */
+  readonly transform: TransformSession | null;
+  /** 对齐到选区还是页面，记住（存在本机） */
+  readonly alignTo: AlignTo;
+  /** 宽、高等比的锁，记住（存在本机） */
+  readonly lockRatio: boolean;
   /** 最近一次复制的对象；这次运行里还没复制过是 null */
   readonly clipboard: ClipboardRecord | null;
   /** 开着的“导出为图片”对话框；没开时为 null */
@@ -299,6 +307,8 @@ export interface EditorState {
   setObjectName(id: string, target: MetaTarget, name: string): void;
   moveObjects(id: string, ids: readonly string[], dx: number, dy: number): void;
   resizeObjects(id: string, rects: ReadonlyMap<string, Rect>): void;
+  /** 对齐、分布（模拟文档）：各个对象挪各自的量，记一条历史 */
+  arrangeObjects(id: string, offsets: ReadonlyMap<string, Point>, label: string): void;
   deleteObjects(id: string, ids: readonly string[]): void;
   /**
    * 模拟文档：置入组件（默认参数，`values` 里给了的项换掉默认值，左上角在页面坐标 `at`）并选中它。
@@ -386,6 +396,9 @@ export interface EditorState {
   setSeamDeleteQuestion(question: SeamDeleteQuestion | null): void;
   /** 打开（或者收起）画布上的右键菜单。 */
   setCanvasMenu(menu: CanvasMenu | null): void;
+  setTransform(session: TransformSession | null): void;
+  setAlignTo(alignTo: AlignTo): void;
+  setLockRatio(lockRatio: boolean): void;
   /** 记下最近一次复制的对象。 */
   setClipboard(record: ClipboardRecord): void;
   /** 打开（或者关掉）“导出为图片”对话框。 */
@@ -516,6 +529,9 @@ export function createEditorStore(): EditorStore {
       runningJob: null,
       seamDeleteQuestion: null,
       canvasMenu: null,
+      transform: null,
+      alignTo: 'selection',
+      lockRatio: false,
       clipboard: null,
       exportTarget: null,
       imageCropTarget: null,
@@ -583,6 +599,7 @@ export function createEditorStore(): EditorStore {
             state.seamDeleteQuestion?.documentId === id ? null : state.seamDeleteQuestion,
           // 右键菜单、导出和裁剪图片的对话框对着的文档关了也收掉
           canvasMenu: state.canvasMenu?.documentId === id ? null : state.canvasMenu,
+          transform: state.transform?.documentId === id ? null : state.transform,
           exportTarget: state.exportTarget?.documentId === id ? null : state.exportTarget,
           imageCropTarget: state.imageCropTarget?.documentId === id ? null : state.imageCropTarget,
         });
@@ -704,6 +721,16 @@ export function createEditorStore(): EditorStore {
             return target ? { ...object, bbox: target } : object;
           },
         );
+      },
+
+      arrangeObjects(id, offsets, label) {
+        if (offsets.size === 0) return;
+        editObjects(id, [...offsets.keys()], label, (object) => {
+          const offset = offsets.get(object.id);
+          return offset
+            ? { ...object, bbox: translateRect(object.bbox, offset.x, offset.y) }
+            : object;
+        });
       },
 
       deleteObjects(id, ids) {
@@ -1086,6 +1113,18 @@ export function createEditorStore(): EditorStore {
         if (get().canvasMenu !== canvasMenu) set({ canvasMenu });
       },
 
+      setTransform(transform) {
+        if (get().transform !== transform) set({ transform });
+      },
+
+      setAlignTo(alignTo) {
+        if (get().alignTo !== alignTo) set({ alignTo });
+      },
+
+      setLockRatio(lockRatio) {
+        if (get().lockRatio !== lockRatio) set({ lockRatio });
+      },
+
       setClipboard(clipboard) {
         set({ clipboard });
       },
@@ -1309,6 +1348,11 @@ export function useEditorStore<T>(selector: (state: EditorState) => T): T {
 
 export function activeDocument(state: EditorState): DocumentState | undefined {
   return state.activeDocumentId ? state.documents[state.activeDocumentId] : undefined;
+}
+
+/** 当前文档是不是在自由变换中（《交互设计》2.2）。 */
+export function transformActive(state: EditorState): boolean {
+  return state.transform !== null && state.transform.documentId === state.activeDocumentId;
 }
 
 /** 文字工具新建文字现在用的样式（选项栏、字符面板、段落面板改的就是它）。 */

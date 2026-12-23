@@ -14,13 +14,22 @@ import { describeError } from '../engine/transport';
 import { format, t } from '../i18n';
 import { cutNow } from '../store/clipboard';
 import { deleteNow } from '../store/deleteRequest';
-import { editorStore, findObject, optimizeBlockedReason } from '../store/editorStore';
+import {
+  editorStore,
+  findObject,
+  optimizeBlockedReason,
+  transformActive,
+} from '../store/editorStore';
 import type { EditorStore, ImageCropTarget } from '../store/editorStore';
 import { exportableSelection } from '../store/exportSelection';
 import { hiddenPerPage } from '../store/hiddenObjects';
 import { editableImageSelection, replaceImage } from '../store/imageEdit';
 import type { CommandId } from '../tools/shortcuts';
-import { defaultShortcutMap, isTextInputTarget } from '../tools/shortcuts';
+import {
+  allowedWhileTransforming,
+  defaultShortcutMap,
+  isTextInputTarget,
+} from '../tools/shortcuts';
 import { toolForKey } from '../tools/tools';
 import type { ToolId } from '../tools/tools';
 import type { PanelId, WorkspaceId, WorkspaceLayout } from '../workspace/workspaceTypes';
@@ -54,6 +63,7 @@ import type {
 import { ExportImagesDialog } from './ExportImagesDialog';
 import { loadExportPrefs, saveExportPrefs } from './exportPrefs';
 import { loadShapeSettings, saveShapeSettings } from './shapePrefs';
+import { loadTransformPrefs, saveTransformPrefs } from './transformPrefs';
 import type { ExportPrefs } from './exportPrefs';
 import { FileDropOverlay } from './FileDropOverlay';
 import { ImageCropDialog } from './ImageCropDialog';
@@ -161,6 +171,26 @@ export function EditorShell({
     return store.subscribe((state, previous) => {
       if (state.shapeSettings !== previous.shapeSettings) {
         saveShapeSettings(persist, state.shapeSettings);
+      }
+    });
+  }, [store, persist]);
+  // 框选方式、对齐到哪、等比这几个开关也记着
+  useEffect(() => {
+    if (!persist) return undefined;
+    const saved = loadTransformPrefs(persist);
+    const state = store.getState();
+    state.setToolOptions({ marqueeMode: saved.marqueeMode });
+    state.setAlignTo(saved.alignTo);
+    state.setLockRatio(saved.lockRatio);
+    return store.subscribe((next, previous) => {
+      const { marqueeMode } = next.toolOptions;
+      if (
+        marqueeMode !== previous.toolOptions.marqueeMode ||
+        next.alignTo !== previous.alignTo ||
+        next.lockRatio !== previous.lockRatio
+      ) {
+        const { alignTo, lockRatio } = next;
+        saveTransformPrefs(persist, { marqueeMode, alignTo, lockRatio });
       }
     });
   }, [store, persist]);
@@ -569,6 +599,8 @@ export function EditorShell({
 
   const commands = useMemo<ShellCommands>(() => {
     const run = (command: CommandId): boolean => {
+      // 自由变换中，改文档的命令不做（《交互设计》2.2）
+      if (transformActive(store.getState()) && !allowedWhileTransforming(command)) return true;
       switch (command) {
         case 'view.toggleRulers':
           store.getState().toggleRulers();
@@ -1108,17 +1140,33 @@ export function EditorShell({
         if (controller?.handleKeyDown(event)) event.preventDefault();
         return;
       }
-      // “填写”页开着时 Tab 回到格子里走，不收起面板（《交互设计》第 8 节）
+      // 自由变换：回车确定（焦点在按钮上时按按钮）
+      if (event.key === 'Enter' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        if (activeController()?.handleKeyDown(event)) {
+          event.preventDefault();
+          return;
+        }
+      }
       if (event.key === 'Tab' && !event.ctrlKey && !event.metaKey && !event.altKey) {
         const state = store.getState();
+        // 自由变换中焦点还在画布上时，Tab 走进选项栏的数字框；进去以后照常一个个挪
+        if (transformActive(state)) {
+          const bar = rootRef.current?.querySelector<HTMLElement>('.mg-transform-bar');
+          if (bar && !bar.contains(event.target as Node)) {
+            bar.querySelector<HTMLInputElement>('input:not(:disabled)')?.focus();
+            event.preventDefault();
+          }
+          return;
+        }
+        // “填写”页开着时 Tab 回到格子里走，不收起面板（《交互设计》第 8 节）
         if (state.fillViewOpen && state.activeDocumentId) {
           state.requestFill(state.activeDocumentId, null);
           event.preventDefault();
           return;
         }
       }
-      // 拖着画形状时按下 Shift、Alt 立刻生效
-      if (event.key === 'Shift' || event.key === 'Alt') {
+      // 拖着画形状、拖着对象和控制点时按下 Shift、Alt、Ctrl 立刻生效
+      if (MODIFIER_KEYS.has(event.key)) {
         if (activeController()?.handleModifiers(event)) event.preventDefault();
         return;
       }
@@ -1159,7 +1207,7 @@ export function EditorShell({
     };
     const onKeyUp = (event: KeyboardEvent) => {
       if (event.key === ' ') activeController()?.handleKeyUp(event);
-      else if (event.key === 'Shift' || event.key === 'Alt') {
+      else if (MODIFIER_KEYS.has(event.key)) {
         if (activeController()?.handleModifiers(event)) event.preventDefault();
       }
     };
@@ -1453,6 +1501,9 @@ export function EditorShell({
     </EditorHostContext.Provider>
   );
 }
+
+/** 按下、放开时要告诉画布的修饰键（拖动中立刻生效）。 */
+const MODIFIER_KEYS: ReadonlySet<string> = new Set(['Shift', 'Alt', 'Control', 'Meta']);
 
 /** dockview 在标签页上自己处理的键（见 dockview-core 的 Tabs._onKeyDown）。 */
 const DOCKVIEW_TAB_KEYS: ReadonlySet<string> = new Set([

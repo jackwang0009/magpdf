@@ -1,54 +1,29 @@
-import { useState } from 'react';
 import type { KeyboardEvent } from 'react';
 import { mmToPt, ptToMm } from '../geometry';
+import { NumberField } from './NumberField';
 
 export interface MmFieldProps {
-  /** 现在的值（pt），显示成 mm、两位小数 */
-  readonly value: number;
+  /** 现在的值（pt），显示成 mm、两位小数；没有值时框是空的 */
+  readonly value: number | null;
   readonly label: string;
   readonly disabled?: boolean;
   /** 值必须大于 0（宽、高） */
   readonly positive?: boolean;
+  /** 悬停时说的话，比如灰着的原因 */
+  readonly title?: string | undefined;
   /** 改好的值（pt）。回车或离开输入框时调；没变、写错了不调 */
   readonly onCommit: (pt: number) => void;
+  readonly onInvalid?: () => void;
 }
 
-/**
- * 以 mm 为单位的数值输入框（属性面板的 X、Y、宽、高）。回车或离开输入框时生效，Esc 恢复原值；
- * 写的不是数（或者要求大于 0 而不是）就恢复原值。外面的值变了（引擎改完、撤销）输入框跟着换：
- * 调用方用 `key` 带上值。
- */
-export function MmField({
-  value,
-  label,
-  disabled = false,
-  positive = false,
-  onCommit,
-}: MmFieldProps) {
-  const shown = ptToMm(value).toFixed(2);
-  const [draft, setDraft] = useState(shown);
-  const commit = () => {
-    const mm = Number(draft);
-    if (draft.trim() === '' || !Number.isFinite(mm) || (positive && mm <= 0)) {
-      setDraft(shown);
-      return;
-    }
-    // 显示的是两位小数：差不到半个最小单位算没改
-    if (Math.abs(mm - Number(shown)) < 0.005) return;
-    onCommit(mmToPt(mm));
-  };
-  const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (event.key === 'Enter') commit();
-    if (event.key === 'Escape') setDraft(shown);
-  };
+/** 以 mm 为单位的 {@link NumberField}（选项栏和属性面板的 X、Y、宽、高），收发的都是 pt。 */
+export function MmField({ value, onCommit, ...rest }: MmFieldProps) {
   return (
-    <MmInput
-      label={label}
-      text={draft}
-      disabled={disabled}
-      onText={setDraft}
-      onBlur={commit}
-      onKeyDown={onKeyDown}
+    <NumberField
+      {...rest}
+      value={value === null ? null : ptToMm(value)}
+      unit="mm"
+      onCommit={(mm) => onCommit(mmToPt(mm))}
     />
   );
 }

@@ -1328,6 +1328,77 @@ describe('属性面板：剪切', () => {
   });
 });
 
+describe('属性面板：多选', () => {
+  const rect = (id: string, x: number): PageObject => ({
+    id,
+    type: 'path',
+    name: id,
+    bbox: { x, y: 72, width: 72, height: 36 },
+  });
+  const field = (view: HTMLElement, label: string) =>
+    view.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
+  const boxes = () =>
+    editorStore.getState().documents['props-doc']!.snapshot.pages[0]!.objects.map((o) => o.bbox);
+  const enter = (input: HTMLInputElement, value: string) => {
+    type(input, value);
+    act(() => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+  };
+  function addTwo() {
+    act(() => {
+      const state = editorStore.getState();
+      const snapshot = state.documents['props-doc']!.snapshot;
+      state.updateSnapshot('props-doc', {
+        ...snapshot,
+        pages: [{ ...snapshot.pages[0]!, objects: [rect('a', 72), rect('b', 216)] }],
+      });
+      state.setSelection('props-doc', ['a', 'b']);
+    });
+  }
+
+  afterEach(() => act(() => editorStore.getState().setLockRatio(false)));
+
+  it('变换一节按整个选区的框算：能写算式，锁着时宽高一起变', () => {
+    addTwo();
+    const view = render();
+    expect(view.textContent).toContain(t.properties.multiSelection.replace('{n}', '2'));
+    expect(field(view, t.options.x).value).toBe('25.40');
+    expect(field(view, t.options.w).value).toBe('76.20');
+    enter(field(view, t.options.x), '25.4*2');
+    expect(boxes().map((b) => b.x)).toEqual([144, 288]);
+    act(() =>
+      view
+        .querySelector<HTMLButtonElement>(`button[aria-label="${t.transform.lockRatio}"]`)!
+        .click(),
+    );
+    enter(field(view, t.options.w), '152.4');
+    const rounded = boxes().map((b) =>
+      [b.x, b.y, b.width, b.height].map((v) => Math.round(v * 1000) / 1000),
+    );
+    expect(rounded).toEqual([
+      [144, 72, 144, 72],
+      [432, 72, 144, 72],
+    ]);
+  });
+
+  it('角度：引擎的文档绕选区中心转', async () => {
+    addTwo();
+    const { host, transforms } = withEditor(null);
+    const view = await renderWith(host);
+    enter(field(view, t.properties.rotation), '45+45');
+    expect(transforms).toHaveLength(1);
+    const [change] = transforms[0]!;
+    expect(change!.ids).toEqual(['a', 'b']);
+    // 选区中心 (180, 90) 转过去还在原地
+    const [a, b, c, d, e, f] = change!.matrix;
+    expect([a * 180 + c * 90 + e, b * 180 + d * 90 + f]).toEqual([
+      expect.closeTo(180, 6),
+      expect.closeTo(90, 6),
+    ]);
+  });
+});
+
 describe('属性面板：锁定的对象', () => {
   const box = { x: 100, y: 200, width: 80, height: 40 };
   const field = (view: HTMLElement, label: string) =>

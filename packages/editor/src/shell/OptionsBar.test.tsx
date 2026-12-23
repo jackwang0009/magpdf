@@ -4,6 +4,10 @@ import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { TEXT_SIZE_MAX, TEXT_SIZE_MIN } from '../document/components';
+import { poseParams, startPose } from '../document/freeTransform';
+import type { TransformSession } from '../document/freeTransform';
+import type { PageObject } from '../document/types';
+import { mmToPt } from '../geometry';
 import { format, t } from '../i18n';
 import { editorStore } from '../store/editorStore';
 import { OptionsBar } from './OptionsBar';
@@ -76,6 +80,262 @@ function press(input: HTMLInputElement, key: string, init: KeyboardEventInit = {
 
 const selectTool = (tool: 'select' | 'text' | 'crop' | 'eyedropper') =>
   act(() => editorStore.getState().setTool(tool));
+
+/** 一个画框对象。 */
+const box = (id: string, x: number, y: number, width = 144, height = 72): PageObject => ({
+  id,
+  type: 'path',
+  name: id,
+  bbox: { x, y, width, height },
+});
+
+/** 打开一份两页的模拟文档：第 1 页两个框，第 2 页一个。 */
+function openBoxes() {
+  act(() => {
+    editorStore.getState().openDocument({
+      id: 'bar-doc',
+      name: '测试.pdf',
+      dirty: false,
+      version: 0,
+      pages: [
+        {
+          index: 0,
+          width: 600,
+          height: 800,
+          objects: [box('r1', 72, 72), box('r2', 300, 144, 72, 72)],
+        },
+        { index: 1, width: 600, height: 800, objects: [box('r3', 72, 72)] },
+      ],
+    });
+  });
+}
+
+const select = (...ids: string[]) => act(() => editorStore.getState().setSelection('bar-doc', ids));
+const bboxOf = (id: string) =>
+  editorStore
+    .getState()
+    .documents['bar-doc']!.snapshot.pages.flatMap((page) => page.objects)
+    .find((object) => object.id === id)!.bbox;
+const input = (label: string) =>
+  container!.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
+const button = (label: string) =>
+  container!.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
+const textButton = (label: string) =>
+  [...container!.querySelectorAll<HTMLButtonElement>('button')].find(
+    (entry) => entry.textContent === label,
+  )!;
+
+/** 带记录的命令和画布。 */
+function renderShell() {
+  const run = vi.fn(() => true);
+  const controller = {
+    focusTextEdit: vi.fn(),
+    commitTransform: vi.fn(),
+    cancelTransform: vi.fn(),
+    zoomTo: vi.fn(),
+  };
+  const commands = { controller: () => controller, run } as unknown as ShellCommands;
+  container = document.createElement('div');
+  document.body.append(container);
+  root = createRoot(container);
+  act(() =>
+    root!.render(
+      <ShellContext.Provider value={commands}>
+        <OptionsBar />
+      </ShellContext.Provider>,
+    ),
+  );
+  return { run, controller };
+}
+
+describe('选项栏：选择工具', () => {
+  afterEach(() => {
+    act(() => {
+      editorStore.getState().closeDocument('bar-doc');
+      editorStore.getState().setToolOptions({ marqueeMode: 'intersect' });
+      editorStore.getState().setLockRatio(false);
+      editorStore.getState().setAlignTo('selection');
+    });
+  });
+
+  it('“完全框住才选中”改的是框选方式', () => {
+    openBoxes();
+    renderShell();
+    const check = [...container!.querySelectorAll('label')].find(
+      (entry) => entry.textContent === t.options.marqueeContain,
+    )!;
+    act(() => check.querySelector('input')!.click());
+    expect(editorStore.getState().toolOptions.marqueeMode).toBe('contain');
+  });
+
+  it('对齐、分布：做不了时灰着、悬停写原因，能做时交给命令', () => {
+    openBoxes();
+    const { run } = renderShell();
+    expect(button(t.options.alignLeft).disabled).toBe(true);
+    expect(button(t.options.alignLeft).title).toContain(t.transform.nothingSelected);
+    select('r1', 'r2');
+    expect(button(t.options.alignLeft).disabled).toBe(false);
+    act(() => button(t.options.alignLeft).click());
+    expect(run).toHaveBeenLastCalledWith('object.alignLeft');
+    expect(textButton(t.transform.distributeHorizontal).disabled).toBe(true);
+    expect(textButton(t.transform.distributeHorizontal).title).toContain(t.transform.needThree);
+    select('r1', 'r3');
+    expect(button(t.options.alignLeft).title).toContain(t.transform.alignAcrossPages);
+    act(() => editorStore.getState().setAlignTo('page'));
+    expect(button(t.options.alignLeft).disabled).toBe(false);
+  });
+
+  it('选区的 X、Y、W、H 按 mm 显示、能写算式；锁着时宽高一起按比例变', () => {
+    openBoxes();
+    renderShell();
+    expect(input(t.options.selectionX).value).toBe('');
+    expect(input(t.options.selectionX).disabled).toBe(true);
+    select('r1');
+    expect(input(t.options.selectionX).value).toBe('25.40');
+    expect(input(t.options.selectionW).value).toBe('50.80');
+
+    type(input(t.options.selectionW), '100+20');
+    press(input(t.options.selectionW), 'Enter');
+    expect(bboxOf('r1').width).toBeCloseTo(mmToPt(120), 6);
+    expect(bboxOf('r1').height).toBe(72);
+
+    act(() => button(t.transform.lockRatio).click());
+    expect(editorStore.getState().lockRatio).toBe(true);
+    type(input(t.options.selectionH), '50.8');
+    press(input(t.options.selectionH), 'Enter');
+    expect(bboxOf('r1').height).toBeCloseTo(mmToPt(50.8), 6);
+    expect(bboxOf('r1').width).toBeCloseTo(mmToPt(240), 6);
+
+    type(input(t.options.selectionX), 'abc');
+    press(input(t.options.selectionX), 'Enter');
+    expect(input(t.options.selectionX).value).toBe('25.40');
+  });
+
+  it('多选按整个选区的框算；在几页上时灰着写原因', () => {
+    openBoxes();
+    renderShell();
+    select('r1', 'r2');
+    expect(input(t.options.selectionW).value).toBe((((372 - 72) * 25.4) / 72).toFixed(2));
+    type(input(t.options.selectionX), '0');
+    press(input(t.options.selectionX), 'Enter');
+    expect([bboxOf('r1').x, bboxOf('r2').x]).toEqual([0, 228]);
+    select('r1', 'r3');
+    expect(input(t.options.selectionX).disabled).toBe(true);
+    expect(input(t.options.selectionX).closest('[title]')!.getAttribute('title')).toBe(
+      t.transform.acrossPages,
+    );
+  });
+
+  it('缩放工具：比例框能写数字；没有“滚动所有窗口”', () => {
+    openBoxes();
+    const { controller } = renderShell();
+    act(() => editorStore.getState().setTool('zoom'));
+    expect(container!.textContent).not.toContain('滚动所有窗口');
+    type(input(t.options.zoomLevel), '50*3');
+    press(input(t.options.zoomLevel), 'Enter');
+    expect(controller.zoomTo).toHaveBeenCalledWith(1.5);
+  });
+});
+
+describe('选项栏：自由变换', () => {
+  const start = { x: 72, y: 72, width: 144, height: 72 };
+  function transforming(patch: Partial<TransformSession> = {}) {
+    openBoxes();
+    select('r1');
+    act(() =>
+      editorStore.getState().setTransform({
+        documentId: 'bar-doc',
+        ids: ['r1'],
+        start,
+        pose: startPose(start),
+        past: [],
+        lockRatio: false,
+        uniform: null,
+        distort: null,
+        rotate: null,
+        origins: new Map(),
+        pageOrigin: { x: 0, y: 0 },
+        ...patch,
+      }),
+    );
+  }
+  const session = () => editorStore.getState().transform!;
+  const enter = (label: string, value: string) => {
+    type(input(label), value);
+    press(input(label), 'Enter');
+  };
+
+  afterEach(() => {
+    act(() => {
+      editorStore.getState().setTransform(null);
+      editorStore.getState().closeDocument('bar-doc');
+      editorStore.getState().setLockRatio(false);
+    });
+  });
+
+  it('换成变换的那一套：改数字马上改预览，每改一次能撤一步', () => {
+    transforming();
+    renderShell();
+    expect(container!.querySelector('.mg-current-tool')!.textContent).toBe(t.transform.bar);
+    expect(input(t.transform.pivotX).value).toBe('50.80');
+    enter(t.transform.pivotX, '50.8+10');
+    enter(t.transform.angle, '90');
+    enter(t.transform.width, '200');
+    const params = poseParams(session().pose);
+    expect(params.position.x).toBeCloseTo(mmToPt(60.8), 6);
+    expect(params.angle).toBeCloseTo(90, 6);
+    expect(params.scaleX).toBeCloseTo(2, 6);
+    expect(params.scaleY).toBeCloseTo(1, 6);
+    expect(session().past).toHaveLength(3);
+  });
+
+  it('框里没改过时回车确定、Esc 取消；按钮也一样', () => {
+    transforming();
+    const { controller, run } = renderShell();
+    press(input(t.transform.angle), 'Enter');
+    press(input(t.transform.angle), 'Escape');
+    expect([
+      controller.commitTransform.mock.calls.length,
+      controller.cancelTransform.mock.calls.length,
+    ]).toEqual([1, 1]);
+    // 改了还没回车就按 Esc：只把这个框改回去
+    type(input(t.transform.angle), '30');
+    press(input(t.transform.angle), 'Escape');
+    expect(input(t.transform.angle).value).toBe('0.00');
+    expect(controller.cancelTransform).toHaveBeenCalledTimes(1);
+    act(() => textButton(t.transform.flipHorizontal).click());
+    expect(run).toHaveBeenCalledWith('object.flipHorizontal');
+    act(() => textButton(t.transform.confirm).click());
+    act(() => textButton(t.transform.cancel).click());
+    expect(controller.commitTransform).toHaveBeenCalledTimes(2);
+    expect(controller.cancelTransform).toHaveBeenCalledTimes(2);
+  });
+
+  it('锁着时改宽，高按同样的倍数跟着改；翻不得的不收负数', () => {
+    transforming({ lockRatio: true, distort: t.transform.barcodeNoDistort });
+    renderShell();
+    enter(t.transform.width, '150');
+    expect(poseParams(session().pose).scaleY).toBeCloseTo(1.5, 6);
+    enter(t.transform.height, '-100');
+    expect(poseParams(session().pose).scaleY).toBeCloseTo(1.5, 6);
+    expect(editorStore.getState().statusMessage?.text).toBe(t.transform.barcodeNoDistort);
+    expect(input(t.transform.skew).disabled).toBe(true);
+    expect(textButton(t.transform.flipVertical).disabled).toBe(true);
+  });
+
+  it('九宫格选参考点，方向键在里面换，整组只占一个 Tab 位', () => {
+    transforming();
+    renderShell();
+    const radios = () => [...container!.querySelectorAll<HTMLButtonElement>('[role="radio"]')];
+    expect(radios().map((radio) => radio.tabIndex)).toEqual([-1, -1, -1, -1, 0, -1, -1, -1, -1]);
+    act(() => button(t.transform.pivotAt[0]!).click());
+    expect(session().pose.pivot).toEqual({ x: 72, y: 72 });
+    const event = new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true });
+    act(() => radios()[0]!.dispatchEvent(event));
+    expect(session().pose.pivot).toEqual({ x: 144, y: 72 });
+    expect(radios()[1]!.getAttribute('aria-checked')).toBe('true');
+  });
+});
 
 describe('选项栏：吸管', () => {
   const roleButton = (name: string) =>

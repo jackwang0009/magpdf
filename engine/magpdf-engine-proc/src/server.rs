@@ -2224,6 +2224,7 @@ fn wire_object(object: &ObjectSummary) -> messages::ObjectSummary {
         cropped: object.cropped.then_some(true),
         clipped: object.clipped.then_some(true),
         outset: object.outset,
+        tilted: object.tilted.then_some(true),
         image: object.image.as_ref().map(|image| messages::ImageInfo {
             kind: image.kind.name().to_owned(),
             name: image.name.clone(),

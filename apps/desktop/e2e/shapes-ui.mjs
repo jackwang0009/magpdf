@@ -278,10 +278,8 @@ try {
   const handle = await pageToScreen(page, right, frame.y + frame.height / 2);
   await page.mouse.move(handle.x, handle.y);
   await page.mouse.down();
-  await page.keyboard.down('Control');
   await page.mouse.move(handle.x + 60 * handle.scale, handle.y, { steps: 8 });
   await page.mouse.up();
-  await page.keyboard.up('Control');
   await editSettled(page, 8, '拖控制点加宽');
   const wide = await waitFor(
     '矩形变宽了',

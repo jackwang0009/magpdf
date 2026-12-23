@@ -625,6 +625,11 @@ fn history_names_what_was_done() {
 
 #[test]
 fn barcodes_refuse_flipping_and_skewing() {
+    /// 对象清单里说它是斜着放的条码。
+    fn tilted(session: &mut Session<'_>, page: usize, id: ObjectId) -> bool {
+        let list = session.objects(page).unwrap();
+        list.iter().find(|object| object.id == id).unwrap().tilted
+    }
     with_lib(|lib| {
         let mut session = Session::create(lib).unwrap();
         let kinds = [
@@ -681,8 +686,13 @@ fn barcodes_refuse_flipping_and_skewing() {
                 session.undo().unwrap();
             }
 
-            // 转过 45° 以后：按页面方向单向拉长会斜，沿它自己的方向拉长不会
+            // 转过 45° 以后：按页面方向单向拉长会斜，沿它自己的方向拉长不会。对象清单里说得出来
+            assert!(!tilted(&mut session, page, id), "{name}");
+            session.transform(&[id], rotate(90.0, c)).unwrap();
+            assert!(!tilted(&mut session, page, id), "{name}");
+            session.undo().unwrap();
             session.transform(&[id], rotate(45.0, c)).unwrap();
+            assert!(tilted(&mut session, page, id), "{name}");
             assert_eq!(
                 refusal(session.transform(&[id], scale(1.5, 1.0, c))),
                 SKEW_REFUSED,

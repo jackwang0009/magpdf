@@ -14,6 +14,7 @@ import {
   RENDER_REGION_MAX_PIXELS,
   SEAM_SEAL_MAX_PAGES,
   TAB_ORDER_MAX,
+  TRANSFORM_ITEMS_MAX,
 } from '@magpdf/protocol';
 import type {
   ClipboardCopyParams,
@@ -60,6 +61,7 @@ import type {
   EditSetTextFontResult,
   EditSetTextParams,
   EditSetTextResult,
+  EditTransformEachParams,
   EditTransformParams,
   EditZOrderParams,
   FidelityCheckParams,
@@ -120,6 +122,7 @@ import {
 import type { ComponentValues } from '../document/components';
 import { isZintBarcode } from '../document/barcodes';
 import { isFieldKind } from '../document/fieldOrder';
+import { isIdentity, isTranslation } from '../document/freeTransform';
 import { boxSettings, estimateTextBox } from '../document/textBox';
 import { imageSizeOfBase64 } from '../document/imageSize';
 import {
@@ -169,6 +172,8 @@ export interface FakeObject {
    * `bbox` 仍是整个对象的外框，`obj.list` 给两个框的交集。
    */
   clip?: UserBox | undefined;
+  /** 变换过的对象累起来的线性部分 `[a, b, c, d]`（条码翻没翻、斜没斜看它）；没变换过的没有 */
+  linear?: readonly [number, number, number, number] | undefined;
   /** 文件里原有的图换过之后带上了图片信息：仍然不算这次新加的 */
   original?: boolean | undefined;
   /**
@@ -731,6 +736,8 @@ export class FakeEngine {
         return null;
       case METHOD.EDIT_TRANSFORM:
         return this.transform(params as EditTransformParams);
+      case METHOD.EDIT_TRANSFORM_EACH:
+        return this.transformEach(params as EditTransformEachParams);
       case METHOD.PAGE_ROTATE:
         return this.rotatePages(params as PageRotateParams);
       case METHOD.PAGE_SET_CROP_BOX:
@@ -948,6 +955,9 @@ export class FakeEngine {
       ...(object.crop ? { cropped: true } : {}),
       // 和引擎一样：画的图形的 bbox 不含描边，另说描边伸出来多少
       ...(object.drawn && object.stroke ? { outset: object.lineWidth ?? 1 } : {}),
+      ...(object.comp && isBarcodeType(object.comp.type) && object.linear && isTilted(object.linear)
+        ? { tilted: true }
+        : {}),
     }));
   }
 
@@ -977,15 +987,10 @@ export class FakeEngine {
       list.push(page.objects.find((o) => o.id === id)!);
       found.set(index, list);
     }
-    // 套打底图、锁着的对象：改它的命令整条不做
-    const forbidden = keepLocked ? (o: FakeObject) => o.backdrop === true : isLocked;
-    if ([...found.values()].some((objects) => objects.some(forbidden))) {
-      const locked: RpcError = {
-        code: ERROR_CODE.E_OBJECT_LOCKED,
-        message: '对象已锁定，不能修改',
-      };
-      throw locked;
-    }
+    // 套打底图、锁着的对象：改它的命令整条不做（提示和真引擎一样）
+    const all = [...found.values()].flat();
+    if (all.some((o) => o.backdrop)) throw lockedError('底图是锁定的，不能修改');
+    if (!keepLocked && all.some(isLocked)) throw lockedError('对象已锁定，先解锁再改');
     // 动手之前先校验碰到的页（还没校验过的现在做，结论照样推送）；有一页通不过，整条命令都不做。
     // 只动了新加的组件的页不用校验
     for (const [index, objects] of found) {
@@ -1006,20 +1011,72 @@ export class FakeEngine {
     const document = this.document(params.docId);
     const found = this.locate(document, params.baseVersion, params.ids);
     const objects = [...found.values()].flat();
-    // 剪切跟着对象一起变
-    const before = objects.map((o) => ({ bbox: o.bbox, clip: o.clip }));
-    const after = before.map(({ bbox, clip }) => ({
-      bbox: bbox ? transformBox(params.matrix, bbox) : null,
-      clip: clip ? transformBox(params.matrix, clip) : undefined,
-    }));
+    const matrices = new Map(objects.map((o) => [o.id, params.matrix]));
+    const verb = isTranslation(params.matrix) ? '移动' : '变换';
+    return this.applyMatrices(document, found, matrices, `${verb} ${objects.length} 个对象`);
+  }
+
+  /** `edit.transformEach`：几组对象各用各的矩阵，要么全做要么全不做，算一步。单位矩阵的项跳过。 */
+  private transformEach(params: EditTransformEachParams): EditResult {
+    const document = this.document(params.docId);
+    const { items } = params;
+    if (items.length === 0 || items.some((item) => item.ids.length === 0)) {
+      throw invalid('命令没有指定对象');
+    }
+    if (items.length > TRANSFORM_ITEMS_MAX) {
+      throw argumentInvalid(`一次最多变换 ${TRANSFORM_ITEMS_MAX} 项`);
+    }
+    const ids = items.flatMap((item) => item.ids);
+    if (new Set(ids).size !== ids.length) throw argumentInvalid('同一个对象列了两次');
+    const matrices = new Map<number, readonly number[]>();
+    for (const { ids: members, matrix } of items) {
+      if (!isIdentity(matrix)) for (const id of members) matrices.set(id, matrix);
+    }
+    // 锁着、页只能叠加内容只拦要动的对象；单位矩阵的项里的对象只要在就行
+    const found = this.locate(document, params.baseVersion, [...matrices.keys()]);
+    const existing = new Set(document.pages.flatMap((page) => page.objects.map((o) => o.id)));
+    if (!ids.every((id) => existing.has(id))) {
+      throw { code: ERROR_CODE.E_OBJECT_NOT_FOUND, message: '对象不存在' };
+    }
+    if (matrices.size === 0) return { version: document.version };
+    const moved = items.every((item) => isTranslation(item.matrix)) ? '移动' : '变换';
+    const verbs = { transform: moved, align: '对齐', distribute: '分布', flip: '翻转' };
+    const label = `${verbs[params.label ?? 'transform']} ${matrices.size} 个对象`;
+    return this.applyMatrices(document, found, matrices, label);
+  }
+
+  /** 按各自的矩阵挪对象（剪切跟着一起变）。条码翻不了、斜不了，有一个就整条不做。 */
+  private applyMatrices(
+    document: FakeDocument,
+    found: ReadonlyMap<number, readonly FakeObject[]>,
+    matrices: ReadonlyMap<number, readonly number[]>,
+    label: string,
+  ): EditResult {
+    const pages = [...found].filter(([, list]) => list.some((o) => matrices.has(o.id)));
+    const objects = pages.flatMap(([, list]) => list.filter((o) => matrices.has(o.id)));
+    for (const object of objects) {
+      if (!object.comp || !isBarcodeType(object.comp.type)) continue;
+      const refusal = barcodeRefusal(object.linear ?? [1, 0, 0, 1], matrices.get(object.id)!);
+      if (refusal) throw distortInvalid(refusal);
+    }
+    const before = objects.map((o) => ({ bbox: o.bbox, clip: o.clip, linear: o.linear }));
+    const after = objects.map((o) => {
+      const matrix = matrices.get(o.id)!;
+      return {
+        bbox: o.bbox ? transformBox(matrix, o.bbox) : null,
+        clip: o.clip ? transformBox(matrix, o.clip) : undefined,
+        linear: transformLinear(o.linear ?? [1, 0, 0, 1], matrix),
+      };
+    });
     const set = (boxes: typeof before) =>
       objects.forEach((object, i) => {
         object.bbox = boxes[i]!.bbox;
         object.clip = boxes[i]!.clip;
+        object.linear = boxes[i]!.linear;
       });
     return this.commit(document, {
-      label: `移动 ${objects.length} 个对象`,
-      pages: [...found.keys()],
+      label,
+      pages: pages.map(([index]) => index),
       forward: () => set(after),
       backward: () => set(before),
     });
@@ -1365,12 +1422,12 @@ export class FakeEngine {
     const document = this.document(params.docId);
     const { ids } = params;
     if (ids.length < 2 || new Set(ids).size !== ids.length) {
-      throw groupInvalid('编组至少要两个对象');
+      throw groupInvalid('至少要选两个对象才能编组');
     }
     const found = this.locate(document, params.baseVersion, ids);
-    if (found.size !== 1) throw groupInvalid('要编组的对象要在同一页上');
+    if (found.size !== 1) throw groupInvalid('只能把同一页上的对象编成一组');
     const [index, objects] = [...found][0]!;
-    if (objects.some((object) => object.ocrText)) throw groupInvalid('识别出的文字层不能编组');
+    if (objects.some((object) => object.ocrText)) throw groupInvalid('识别出来的文字层不能编组');
     const wanted = new Set(ids);
     const touched = new Set(objects.flatMap((o) => o.groups?.map((group) => group.id) ?? []));
     const rest = document.pages[index]!.objects.filter((o) => !wanted.has(o.id));
@@ -1445,10 +1502,10 @@ export class FakeEngine {
         .map((o) => o.id);
     if (ids.length === 0) throw { code: ERROR_CODE.E_OBJECT_NOT_FOUND, message: '对象不存在' };
     const found = this.locate(document, params.baseVersion, ids, true);
-    if (found.size !== 1) throw groupInvalid('要改的对象要在同一页上');
+    if (found.size !== 1) throw groupInvalid('只能一起改同一页上的对象');
     const [index, objects] = [...found][0]!;
     if (objects.some((object) => object.ocrText)) {
-      throw groupInvalid('识别出的文字层不能改名、锁定');
+      throw groupInvalid(group ? '识别出来的文字层不能改编组' : '识别出来的文字层不能改名字、锁定');
     }
     const read = (object: FakeObject) => ({
       name: object.name,
@@ -1478,11 +1535,12 @@ export class FakeEngine {
       (a.name ?? '') === (b.name ?? '') &&
       Boolean(a.locked) === Boolean(b.locked) &&
       JSON.stringify(a.groups ?? []) === JSON.stringify(b.groups ?? []);
-    if (before.every((state, i) => same(state, after[i]!))) return { version: document.version };
+    const changed = before.filter((state, i) => !same(state, after[i]!)).length;
+    if (changed === 0) return { version: document.version };
     const apply = (states: readonly ReturnType<typeof read>[]) =>
       objects.forEach((object, i) => Object.assign(object, states[i]!));
     return this.commit(document, {
-      label: params.locked === undefined ? '改名' : params.locked ? '锁定' : '解锁',
+      label: metaLabel(Boolean(group), name !== undefined, params.locked, changed),
       pages: [index],
       forward: () => apply(after),
       backward: () => apply(before),
@@ -2997,6 +3055,67 @@ function invalid(detail: string): RpcError {
 /** 编组、改名、锁定被拒绝：和真引擎一样 `message` 是给用户看的原因。 */
 function groupInvalid(message: string): RpcError {
   return { code: ERROR_CODE.E_INVALID_ARGUMENT, message };
+}
+
+/** 参数不合法、原因直接给用户看：和真引擎一样放在 `message` 里。 */
+function argumentInvalid(message: string): RpcError {
+  return { code: ERROR_CODE.E_INVALID_ARGUMENT, message };
+}
+
+const isBarcodeType = (type: string) => type === 'code128' || type === 'qr' || isZintBarcode(type);
+
+type Linear = readonly [number, number, number, number];
+
+/** 线性部分是 `own` 的对象再乘 `matrix`（左乘）之后的线性部分。 */
+function transformLinear([a, b, c, d]: Linear, matrix: readonly number[]): Linear {
+  const [ma, mb, mc, md] = matrix as [number, number, number, number];
+  return [ma * a + mc * b, mb * a + md * b, ma * c + mc * d, mb * c + md * d];
+}
+
+/** 两条轴夹角的余弦，0 是垂直。 */
+function skewOf([a, b, c, d]: Linear): number {
+  const lengths = Math.hypot(a, b) * Math.hypot(c, d);
+  return lengths > 0 ? Math.abs(a * c + b * d) / lengths : 0;
+}
+
+/** 横边既不是横的也不是竖的：按页面方向单向拉长就斜了。 */
+function isTilted([a, b]: Linear): boolean {
+  const [x, y] = [Math.abs(a), Math.abs(b)];
+  return Math.min(x, y) > 1e-3 * Math.max(x, y);
+}
+
+/**
+ * 条码翻了、斜了扫不出来（和真引擎一样看变换完的样子）：从正的翻成反的、比原来更斜的报原因；能做是 null。
+ */
+function barcodeRefusal(own: Linear, matrix: readonly number[]): string | null {
+  const determinant = ([a, b, c, d]: Linear) => a * d - b * c;
+  const turned = transformLinear(own, matrix);
+  if (determinant(own) > 0 && determinant(turned) < 0) return '条码翻转以后扫不出来，不能翻转';
+  return skewOf(turned) > skewOf(own) + 1e-3 ? '条码斜切以后扫不出来，不能斜切' : null;
+}
+
+function distortInvalid(message: string): RpcError {
+  return { code: ERROR_CODE.E_INVALID_ARGUMENT, message };
+}
+
+/** 对象锁定着（套打底图、用户锁的），改它的命令整条不做。 */
+function lockedError(message: string): RpcError {
+  return { code: ERROR_CODE.E_OBJECT_LOCKED, message };
+}
+
+/** `edit.setMeta` 在历史记录里的名字，和真引擎一样。 */
+function metaLabel(
+  group: boolean,
+  renamed: boolean,
+  locked: boolean | undefined,
+  count: number,
+): string {
+  if (group) {
+    if (!renamed) return locked ? '锁定编组' : '解锁编组';
+    return locked === undefined ? '改编组名称' : '改编组名称和锁定';
+  }
+  if (!renamed) return `${locked ? '锁定' : '解锁'} ${count} 个对象`;
+  return locked === undefined ? '改对象名称' : '改对象名称和锁定';
 }
 
 /** 裁剪、替换图片被拒绝：和真引擎一样 `message` 是给用户看的原因。 */

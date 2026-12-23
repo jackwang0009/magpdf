@@ -3,6 +3,7 @@ import { fontFamily, metrics, palette } from '@magpdf/ui';
 import { inflateRect } from '../geometry';
 import type { Point, Rect, Size } from '../geometry';
 import { visibleHandles } from '../tools/handles';
+import { TRANSFORM_HANDLE_SIZE } from '../tools/transformTool';
 import { rulerTicks } from './rulers';
 
 /**
@@ -50,10 +51,25 @@ export interface OverlayScene {
   /** 形状工具拖着画的形状 */
   readonly shape: ShapePreview | null;
   readonly rotation: number | null;
+  /** 自由变换（或斜切）时的框；平时没有 */
+  readonly frame?: TransformFrame | null;
+  /** 旋转、斜切、自由变换的预览里各个对象变换后的样子（四边形），虚线描出来 */
+  readonly quads?: readonly (readonly Point[])[];
   /** 滚动条滑块（右侧、底部） */
   readonly scrollbars: { readonly vertical: Rect | null; readonly horizontal: Rect | null };
   /** 右下角的帧时间文字（可选） */
   readonly statsText: string | null;
+}
+
+/** 变换框（屏幕坐标）：四个角按原来的左上、右上、右下、左下排，可能转过、斜过、翻过去。 */
+export interface TransformFrame {
+  readonly corners: readonly Point[];
+  /** 控制点；斜切的预览里没有 */
+  readonly handles: readonly Point[];
+  /** 参考点；斜切的预览里没有 */
+  readonly pivot: Point | null;
+  /** 转着的时候框上方标出的角度（度，顺时针为正） */
+  readonly angle: number | null;
 }
 
 /** 拖着画的形状，位置、线宽、虚线、圆角都已经换成屏幕像素。 */
@@ -101,6 +117,8 @@ export function badgeRect(corner: Point, number: number): Rect {
 const RULER = metrics.rulerSize;
 /** 进到的编组外框离对象多远（px） */
 const SCOPE_MARGIN = 4;
+/** 变换框参考点的圆圈半径（px） */
+const PIVOT_RADIUS = 4;
 
 export function drawOverlay(ctx: CanvasRenderingContext2D, scene: OverlayScene): void {
   const { viewport, devicePixelRatio: dpr } = scene;
@@ -189,14 +207,23 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, scene: OverlayScene):
     ctx.globalAlpha = 1;
   }
 
-  // 拖动/缩放预览、拖着的框：虚线
+  // 拖动/缩放预览、拖着的框、变换预览里的对象：虚线
   const dashed = scene.boxPreview ? [...scene.preview, scene.boxPreview] : scene.preview;
-  if (dashed.length > 0) {
+  const quads = scene.quads ?? [];
+  if (dashed.length > 0 || quads.length > 0) {
     ctx.strokeStyle = palette.accent;
     ctx.setLineDash([4, 3]);
     for (const r of dashed) strokeCrisp(ctx, r);
+    // 四边形攒成一条路径描一次：几百个时比一个个描快
+    if (quads.length > 0) {
+      ctx.beginPath();
+      for (const quad of quads) addPolygon(ctx, quad);
+      ctx.stroke();
+    }
     ctx.setLineDash([]);
   }
+
+  if (scene.frame) drawTransformFrame(ctx, scene.frame);
 
   // 选择框 + 8 个控制点（《方案》8.3：1px 强调色、白底方形）
   if (scene.selectionBox) {
@@ -221,17 +248,7 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, scene: OverlayScene):
     ctx.restore();
     // 旋转时选框上方标出转了多少度（顺时针为正）
     if (scene.rotation !== null) {
-      const label = `${formatDegrees(scene.rotation)}°`;
-      ctx.font = `${metrics.fontSizeSmall}px ${fontFamily}`;
-      const width = ctx.measureText(label).width + 8;
-      const x = Math.round(box.x + box.width / 2 - width / 2);
-      const y = Math.round(box.y - 24);
-      ctx.fillStyle = palette.accent;
-      ctx.fillRect(x, y, width, 16);
-      ctx.fillStyle = palette.handleFill;
-      ctx.textBaseline = 'middle';
-      ctx.textAlign = 'center';
-      ctx.fillText(label, x + width / 2, y + 8);
+      drawAngleLabel(ctx, scene.rotation, box.x + box.width / 2, box.y);
     }
   }
 
@@ -402,9 +419,70 @@ function drawRulers(ctx: CanvasRenderingContext2D, scene: OverlayScene): void {
   ctx.fillRect(0, 0, RULER, RULER);
 }
 
+/** 变换框：实线、控制点比平时大，参考点画成带十字的小圆圈。 */
+function drawTransformFrame(ctx: CanvasRenderingContext2D, frame: TransformFrame): void {
+  ctx.strokeStyle = palette.accent;
+  ctx.lineWidth = metrics.selectionStroke;
+  tracePolygon(ctx, frame.corners);
+  ctx.stroke();
+  const size = TRANSFORM_HANDLE_SIZE;
+  for (const center of frame.handles) {
+    const x = Math.round(center.x) - Math.floor(size / 2) - 0.5;
+    const y = Math.round(center.y) - Math.floor(size / 2) - 0.5;
+    ctx.fillStyle = palette.handleFill;
+    ctx.fillRect(x, y, size, size);
+    ctx.strokeRect(x, y, size, size);
+  }
+  if (frame.pivot) {
+    const x = Math.round(frame.pivot.x) + 0.5;
+    const y = Math.round(frame.pivot.y) + 0.5;
+    ctx.fillStyle = palette.handleFill;
+    ctx.beginPath();
+    ctx.arc(x, y, PIVOT_RADIUS, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(x - PIVOT_RADIUS - 3, y);
+    ctx.lineTo(x + PIVOT_RADIUS + 3, y);
+    ctx.moveTo(x, y - PIVOT_RADIUS - 3);
+    ctx.lineTo(x, y + PIVOT_RADIUS + 3);
+    ctx.stroke();
+  }
+  if (frame.angle !== null) {
+    const xs = frame.corners.map((point) => point.x);
+    const top = Math.min(...frame.corners.map((point) => point.y));
+    drawAngleLabel(ctx, frame.angle, (Math.min(...xs) + Math.max(...xs)) / 2, top);
+  }
+}
+
+/** 框上方的角度牌：`center` 是中线，`top` 是框的上边。 */
+function drawAngleLabel(
+  ctx: CanvasRenderingContext2D,
+  degrees: number,
+  center: number,
+  top: number,
+): void {
+  const label = `${formatDegrees(degrees)}°`;
+  ctx.font = `${metrics.fontSizeSmall}px ${fontFamily}`;
+  const width = ctx.measureText(label).width + 8;
+  const x = Math.round(center - width / 2);
+  const y = Math.round(top - 24);
+  ctx.fillStyle = palette.accent;
+  ctx.fillRect(x, y, width, 16);
+  ctx.fillStyle = palette.handleFill;
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'center';
+  ctx.fillText(label, x + width / 2, y + 8);
+}
+
 /** 角度：整数照写，否则留一位小数 */
 function tracePolygon(ctx: CanvasRenderingContext2D, points: readonly Point[]): void {
   ctx.beginPath();
+  addPolygon(ctx, points);
+}
+
+/** 往现在的路径里加一个闭合的多边形。 */
+function addPolygon(ctx: CanvasRenderingContext2D, points: readonly Point[]): void {
   points.forEach((point, index) => {
     if (index === 0) ctx.moveTo(point.x, point.y);
     else ctx.lineTo(point.x, point.y);

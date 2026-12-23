@@ -18,6 +18,21 @@ import type {
   TextLineInfo,
 } from '../document/documentEditor';
 import { fieldsInOrder, hasBackdrop, isField, renumbered } from '../document/fieldOrder';
+import {
+  frameCorners,
+  isAxisAligned,
+  isIdentity,
+  isTranslation,
+  isUprightScale,
+  mirrorPose,
+  movePose,
+  pivotPosition,
+  recordPose,
+  rotatePose,
+  startPose,
+  undoPose,
+} from '../document/freeTransform';
+import type { TransformSession } from '../document/freeTransform';
 import { expandToUnits, pageIndex, scopeMembers, unitGroup, unitIds } from '../document/groups';
 import type { GroupScope } from '../document/groups';
 import { linearHitTester } from '../document/hitTest';
@@ -26,9 +41,11 @@ import { findOcrMatches, sameLineRef } from '../document/ocr';
 import type { OcrLineRef } from '../document/ocr';
 import { PageLayout } from '../document/pageLayout';
 import {
+  applyMatrix,
   documentTransformToPage,
   rectToRectMatrix,
   rotationMatrix,
+  transformRect,
   translationMatrix,
 } from '../document/pageSpace';
 import type { Matrix } from '../document/pageSpace';
@@ -56,6 +73,12 @@ import {
 } from '../geometry';
 import type { Point, Rect, Size } from '../geometry';
 import { format, t } from '../i18n';
+import {
+  alignSelection,
+  distributeSelection,
+  flipSelection,
+  turnSelection,
+} from '../store/arrange';
 import { clipWithShape, releaseClip } from '../store/clipEdit';
 import { copyObjects, cutObjects, duplicateObjects, pasteClipboard } from '../store/clipboard';
 import type { ClipboardWriter, PasteMode, PasteTarget } from '../store/clipboard';
@@ -65,6 +88,7 @@ import type { DocumentState, EditorState, EditorStore, Placement } from '../stor
 import { explodableSelection, explodeForm } from '../store/formExplode';
 import { groupSelection, ungroupSelection } from '../store/grouping';
 import { applyColor, pickedMessage, pickRefusedMessage } from '../store/paint';
+import { distortReason, moveReason, rotateReason, uniformReason } from '../store/transformLimits';
 import type {
   InteractionOverlay,
   ObjectRef,
@@ -77,9 +101,17 @@ import { hasLockedObject, isImmovable } from '../tools/machine';
 import { hitObjectAtScreen } from '../tools/selectTool';
 import type { SelectState } from '../tools/selectTool';
 import type { CommandId } from '../tools/shortcuts';
-import { isTextInputTarget } from '../tools/shortcuts';
+import { isActionTarget, isTextInputTarget } from '../tools/shortcuts';
 import { ToolManager } from '../tools/toolManager';
 import type { ToolId } from '../tools/tools';
+import {
+  hitFrame,
+  screenHandles,
+  transformCursor,
+  transformIdle,
+  transformTransition,
+} from '../tools/transformTool';
+import type { TransformContext, TransformEvent, TransformState } from '../tools/transformTool';
 import {
   clampView,
   cssPxPerPt,
@@ -101,7 +133,7 @@ import { FrameStats, formatMs } from './frameStats';
 import { GlTileRenderer, parseCssColor } from './glRenderer';
 import { MockTileProvider } from './mockTileProvider';
 import { badgeRect, drawOverlay } from './overlay';
-import type { FieldBadge, FieldMark, OverlayScene, ShapePreview } from './overlay';
+import type { FieldBadge, FieldMark, OverlayScene, ShapePreview, TransformFrame } from './overlay';
 import { computeRenderPlan } from './renderPlan';
 import type { RenderPlan, TileRequestSpec } from './renderPlan';
 import { TextBoxField, TEXT_BOX_BORDER, TEXT_BOX_INSET, engineAscentEm } from './textBoxEdit';
@@ -183,12 +215,24 @@ const SCROLLBAR_THICKNESS = 6;
 const LAYER_MARGIN_PX = 4;
 /** 对象层最多用几块瓦片。对象比视口大很多时只取视口周围的部分；还是超过就不做分层预览 */
 const MAX_OBJECT_TILES = 128;
-/** 一次最多拖几个对象还做分层预览：对象的编号要随每一批瓦片请求发给引擎 */
+/**
+ * 一次最多拖几个对象还做分层预览：对象的编号要随每一批瓦片请求发给引擎。转、斜、翻的预览里挨个画虚线框也以它
+ * 为限，再多只画整个选区的框（几千个框每一步重画一遍会卡）。
+ */
 const MAX_LAYER_OBJECTS = 500;
 /** 松手之后预览最多留多久（ms）。正常情况下这一页的新瓦片几十毫秒就到齐 */
 const HOLD_LIMIT_MS = 1500;
 /** 松手之后对象应该在的位置和快照里的差多少算对不上（pt） */
 const HOLD_TOLERANCE_PT = 0.5;
+
+/** 这一帧分层预览要画什么（文档坐标）。 */
+interface PreviewSource {
+  readonly ids: readonly string[];
+  /** 旋转、斜切、自由变换的累计矩阵；拖着移动、缩放时是 null */
+  readonly matrix: Matrix | null;
+  /** 移动、缩放后各个对象的外框（`matrix` 是 null 时用） */
+  readonly rects: ReadonlyMap<string, Rect> | null;
+}
 
 /** 一次拖动预览的情况，测量和端到端测试用。 */
 export interface DragPreviewInfo {
@@ -269,9 +313,20 @@ export class CanvasController {
     readonly deadline: number;
     /** 修改生效的话，各个对象应该在的位置（文档坐标） */
     readonly expected: ReadonlyMap<string, Rect>;
+    /**
+     * 重画以后还按 `expected` 核对吗。转过、斜过的对象引擎给的包围盒和界面估的不一样，只在页面重画之前核对
+     * （改回原样就是没改成）。
+     */
+    readonly exact: boolean;
     /** 在复制：底图里原来的对象留着，不画“去掉它”的那一层 */
     readonly copy: boolean;
   } | null = null;
+  /** 分层预览现在做的变换（文档坐标）：旋转、斜切、翻转、自由变换。只是挪动、拉伸时为 null */
+  private dragMatrix: Matrix | null = null;
+  /** 自由变换状态下指针的状态机（变换会话本身在 store 里） */
+  private transformState: TransformState = transformIdle;
+  /** Ctrl 按着：变换框的边中点上显示斜切光标 */
+  private ctrlHeld = false;
   /** 这一次拖动试过分层预览而用不了（对象跨页、瓦片渲染失败），拖动结束前不再试 */
   private dragGaveUp: readonly string[] | null = null;
   /** 最近结束的一次拖动预览 */
@@ -368,6 +423,7 @@ export class CanvasController {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    if (this.transformSession) this.store.getState().setTransform(null);
     canvasRegistry.delete(this.documentId);
     if (this.frameHandle !== null) cancelAnimationFrame(this.frameHandle);
     this.detachEvents();
@@ -445,11 +501,13 @@ export class CanvasController {
   }
 
   zoomStep(direction: 1 | -1): void {
+    this.zoomTo(nextZoomStep(this.view.zoom, direction));
+  }
+
+  /** 缩放到 `zoom`（1 = 100%），画面中心不动；超出范围收到边上（选项栏的缩放框）。 */
+  zoomTo(zoom: number): void {
     const vp = this.viewport;
-    this.zoomAtPoint(
-      { x: vp.width / 2, y: vp.height / 2 },
-      nextZoomStep(this.view.zoom, direction),
-    );
+    this.zoomAtPoint({ x: vp.width / 2, y: vp.height / 2 }, zoom);
   }
 
   fitPage(): void {
@@ -465,7 +523,7 @@ export class CanvasController {
    */
   reorderSelection(op: ZOrderOp): void {
     const doc = this.store.getState().documents[this.documentId];
-    if (!doc || doc.selection.length === 0) return;
+    if (!doc || doc.selection.length === 0 || this.transforming) return;
     const selected = new Set(doc.selection);
     const frozen = doc.snapshot.pages.some(
       (page) => page.overlayOnly && page.objects.some((object) => selected.has(object.id)),
@@ -482,7 +540,7 @@ export class CanvasController {
    */
   explodeSelection(): void {
     const id = explodableSelection(this.document, this.editor);
-    if (id === null) return;
+    if (id === null || this.transforming) return;
     this.commitTextEdit();
     explodeForm(this.store, this.documentId, id, this.editor);
   }
@@ -491,30 +549,35 @@ export class CanvasController {
    * 用选中的最上面那个形状剪切其余的（“对象”菜单、画布右键菜单、Ctrl+7）。写着的字先交掉；做不了时状态栏说原因。
    */
   clipSelection(): void {
+    if (this.transforming) return;
     this.commitTextEdit();
     clipWithShape(this.store, this.documentId, this.document?.selection ?? [], this.editor);
   }
 
   /** 去掉选中对象的剪切（“对象”菜单、画布右键菜单、Ctrl+Alt+7）。 */
   releaseSelectionClip(): void {
+    if (this.transforming) return;
     this.commitTextEdit();
     releaseClip(this.store, this.documentId, this.document?.selection ?? [], this.editor);
   }
 
   /** 复制选中的对象（菜单、Ctrl+C）；写进系统剪贴板的办法由外壳给。 */
   copySelection(write: ClipboardWriter): void {
+    if (this.transforming) return;
     this.commitTextEdit();
     copyObjects(this.store, this.documentId, this.selected(), this.editor, write);
   }
 
   /** 剪切选中的对象（菜单、Ctrl+X）。 */
   cutSelection(write: ClipboardWriter): void {
+    if (this.transforming) return;
     this.commitTextEdit();
     cutObjects(this.store, this.documentId, this.selected(), this.editor, write);
   }
 
   /** 在同一页上复制一份选中的对象（“复制对象”，Ctrl+J）。 */
   duplicateSelection(): void {
+    if (this.transforming) return;
     this.commitTextEdit();
     duplicateObjects(this.store, this.documentId, this.selected(), this.editor);
   }
@@ -523,6 +586,7 @@ export class CanvasController {
    * 粘贴系统剪贴板里的东西。`at` 是右键菜单点的地方；不给就按 `mode` 粘到当前页，对得上的位置不合适时放到视口中间。
    */
   paste(content: ClipboardContent, mode: PasteMode, at?: PasteTarget): void {
+    if (this.transforming) return;
     this.commitTextEdit();
     const target = at ?? this.viewCenter();
     if (!target) return;
@@ -584,9 +648,328 @@ export class CanvasController {
     });
   }
 
+  // ---------- 自由变换（《交互设计》2.2） ----------
+
+  /** 进入变换状态：按现在的选区开一次会话。锁定的、动不了的进不去，状态栏说原因。 */
+  startTransform(): void {
+    if (!this.document || this.transformSession) return;
+    this.commitTextEdit();
+    const state = this.store.getState();
+    const doc = this.document;
+    if (!doc) return;
+    const ids = doc.selection;
+    const reason = ids.length === 0 ? t.transform.nothingSelected : moveReason(doc, ids);
+    const start = unionRects(ids.flatMap((id) => this.objectById(id)?.docRect ?? []));
+    if (reason || !start) {
+      if (reason) state.setStatusMessage(reason, 'warning');
+      return;
+    }
+    // 别的工具手上的手势作废，填写顺序、放组件结束
+    state.setTool('select');
+    state.setPlacing(null);
+    if (doc.tabOrder) this.endTabOrder();
+    this.applyEffects(this.tools.dispatch({ type: 'cancel' }, this.toolContext()));
+    this.endDragLayers();
+    const engine = this.editor !== null;
+    const image = ids.length === 1 && Boolean(this.objectById(ids[0]!)?.object.image);
+    const origins = new Map<string, Rect>();
+    const pages = new Set<number>();
+    for (const id of ids) {
+      const ref = this.objectById(id);
+      if (!ref) continue;
+      origins.set(id, ref.docRect);
+      pages.add(ref.page);
+    }
+    const page = pages.size === 1 ? this.layout.pageRect([...pages][0]!) : null;
+    this.transformState = transformIdle;
+    this.store.getState().setTransform({
+      documentId: this.documentId,
+      ids,
+      start,
+      pose: startPose(start),
+      past: [],
+      // 和平时拖控制点一样：单张图片默认等比
+      lockRatio: image || state.lockRatio,
+      uniform: uniformReason(doc, ids),
+      distort: distortReason(doc, ids, engine),
+      rotate: rotateReason(doc, ids, engine),
+      origins,
+      pageOrigin: page ? { x: page.x, y: page.y } : null,
+    });
+    state.setStatusMessage(t.transform.entered);
+    this.updateCursor();
+    this.invalidate();
+  }
+
+  /** 按“确定”：发一条修改命令（模拟文档直接改），退出变换状态。预览留着等重画好。 */
+  commitTransform(): void {
+    const session = this.transformSession;
+    if (!session) return;
+    this.endTransform();
+    const { matrix } = session.pose;
+    const state = this.store.getState();
+    if (isIdentity(matrix)) {
+      state.setStatusMessage(t.transform.unchanged);
+      this.endDragLayers();
+      return;
+    }
+    state.setStatusMessage(t.transform.committed);
+    if (this.editor) this.transformHeld(this.editor, session.ids, matrix);
+    else this.transformMock(session.ids, matrix);
+  }
+
+  /** 取消：原样，什么也不发。 */
+  cancelTransform(): void {
+    if (!this.transformSession) return;
+    this.endTransform();
+    this.endDragLayers();
+    this.store.getState().setStatusMessage(t.transform.cancelled);
+  }
+
+  private get transformSession(): TransformSession | null {
+    const session = this.store.getState().transform;
+    return session?.documentId === this.documentId ? session : null;
+  }
+
+  private get transforming(): boolean {
+    return this.transformSession !== null;
+  }
+
+  private endTransform(): void {
+    this.transformState = transformIdle;
+    this.store.getState().setTransform(null);
+    this.updateCursor();
+    this.invalidate();
+  }
+
+  /** 模拟文档只做得了移动和缩放。 */
+  private transformMock(ids: readonly string[], matrix: Matrix): void {
+    const state = this.store.getState();
+    if (isTranslation(matrix)) {
+      state.moveObjects(this.documentId, ids, matrix[4], matrix[5]);
+      return;
+    }
+    const rects = new Map<string, Rect>();
+    for (const id of ids) {
+      const ref = this.objectById(id);
+      if (!ref) continue;
+      const local = documentTransformToPage(matrix, this.layout.pageRect(ref.page));
+      rects.set(id, transformRect(local, ref.object.bbox));
+    }
+    state.resizeObjects(this.documentId, rects);
+  }
+
+  /**
+   * 变换中 store 变了：换了工具、换了文档、要放组件、选区被别处改了就按“确定”算（和 Photoshop 一样）；对象没了、被
+   * 别的操作改过时这次变换作废。
+   */
+  private watchTransform(state: EditorState, previous: ReturnType<EditorStore['getState']>): void {
+    const session = this.transformSession;
+    const doc = state.documents[this.documentId];
+    if (!session || !doc) return;
+    if (doc.snapshot !== previous.documents[this.documentId]?.snapshot) {
+      const changed = session.ids.some((id) => {
+        const now = this.objectById(id);
+        const before = session.origins.get(id);
+        return !now || !before || !rectsClose(now.docRect, before, HOLD_TOLERANCE_PT);
+      });
+      if (changed) {
+        this.endTransform();
+        this.endDragLayers();
+        this.store.getState().setStatusMessage(t.transform.discarded, 'warning');
+        return;
+      }
+    }
+    if (
+      state.activeDocumentId !== this.documentId ||
+      state.activeTool !== 'select' ||
+      state.placing !== null ||
+      (doc.selection !== session.ids && !sameIds(doc.selection, session.ids))
+    ) {
+      this.commitTransform();
+    }
+  }
+
+  private transformContext(session: TransformSession): TransformContext {
+    const view = this.view;
+    return {
+      session,
+      docToScreen: (p) => docToScreen(view, p),
+      dragThreshold: this.store.getState().toolOptions.dragThreshold,
+    };
+  }
+
+  private dispatchTransform(event: TransformEvent): void {
+    const session = this.transformSession;
+    if (!session) {
+      this.transformState = transformIdle;
+      return;
+    }
+    const result = transformTransition(this.transformState, event, this.transformContext(session));
+    this.transformState = result.state;
+    for (const effect of result.effects) {
+      const current = this.transformSession;
+      if (!current) break;
+      const state = this.store.getState();
+      switch (effect.type) {
+        case 'pose':
+          state.setTransform({ ...current, pose: effect.pose });
+          break;
+        case 'record':
+          state.setTransform(recordPose(current, effect.pose, effect.before));
+          break;
+        case 'status':
+          state.setStatusMessage(effect.message, 'warning');
+          break;
+      }
+    }
+    this.updateCursor();
+    this.invalidate();
+  }
+
+  /**
+   * 变换状态下的命令：方向键挪框，Esc 取消，撤销退一步，翻转、旋转作用在框上。改对象的别的命令不做；缩放视图这些
+   * 照常（返回 false 交给平常的处理）。
+   */
+  private runTransformCommand(session: TransformSession, command: CommandId): boolean {
+    const state = this.store.getState();
+    const step = state.toolOptions.nudgeStep;
+    const nudge = (dx: number, dy: number) => {
+      state.setTransform(recordPose(session, movePose(session.pose, dx * step, dy * step)));
+      return true;
+    };
+    const turn = (degrees: number) => {
+      if (session.rotate !== null) state.setStatusMessage(session.rotate, 'warning');
+      else state.setTransform(recordPose(session, rotatePose(session.pose, degrees)));
+      return true;
+    };
+    const flip = (axis: 'horizontal' | 'vertical') => {
+      if (session.distort !== null) state.setStatusMessage(session.distort, 'warning');
+      else state.setTransform(recordPose(session, mirrorPose(session.pose, axis)));
+      return true;
+    };
+    switch (command) {
+      case 'edit.nudgeLeft':
+        return nudge(-1, 0);
+      case 'edit.nudgeRight':
+        return nudge(1, 0);
+      case 'edit.nudgeUp':
+        return nudge(0, -1);
+      case 'edit.nudgeDown':
+        return nudge(0, 1);
+      case 'edit.nudgeLeftLarge':
+        return nudge(-10, 0);
+      case 'edit.nudgeRightLarge':
+        return nudge(10, 0);
+      case 'edit.nudgeUpLarge':
+        return nudge(0, -10);
+      case 'edit.nudgeDownLarge':
+        return nudge(0, 10);
+      case 'edit.deselect':
+        this.cancelTransform();
+        return true;
+      case 'edit.undo':
+        state.setTransform(undoPose(session));
+        return true;
+      case 'object.flipHorizontal':
+        return flip('horizontal');
+      case 'object.flipVertical':
+        return flip('vertical');
+      case 'object.rotateRight':
+        return turn(90);
+      case 'object.rotateLeft':
+        return turn(-90);
+      case 'object.rotateHalf':
+        return turn(180);
+      default:
+        return (
+          command.startsWith('edit.') ||
+          command.startsWith('object.') ||
+          command === 'view.tabOrder'
+        );
+    }
+  }
+
+  /** 翻转、旋转、对齐这些（菜单、选项栏、右键菜单）。 */
+  private arrange(command: CommandId): boolean {
+    const { store, documentId, editor } = this;
+    switch (command) {
+      case 'object.flipHorizontal':
+        flipSelection(store, documentId, 'horizontal', editor);
+        return true;
+      case 'object.flipVertical':
+        flipSelection(store, documentId, 'vertical', editor);
+        return true;
+      case 'object.rotateRight':
+        turnSelection(store, documentId, 90, editor);
+        return true;
+      case 'object.rotateLeft':
+        turnSelection(store, documentId, -90, editor);
+        return true;
+      case 'object.rotateHalf':
+        turnSelection(store, documentId, 180, editor);
+        return true;
+      case 'object.alignLeft':
+        alignSelection(store, documentId, 'left', editor);
+        return true;
+      case 'object.alignCenter':
+        alignSelection(store, documentId, 'center', editor);
+        return true;
+      case 'object.alignRight':
+        alignSelection(store, documentId, 'right', editor);
+        return true;
+      case 'object.alignTop':
+        alignSelection(store, documentId, 'top', editor);
+        return true;
+      case 'object.alignMiddle':
+        alignSelection(store, documentId, 'middle', editor);
+        return true;
+      case 'object.alignBottom':
+        alignSelection(store, documentId, 'bottom', editor);
+        return true;
+      case 'object.distributeHorizontal':
+        distributeSelection(store, documentId, 'horizontal', editor);
+        return true;
+      case 'object.distributeVertical':
+        distributeSelection(store, documentId, 'vertical', editor);
+        return true;
+      default:
+        return false;
+    }
+  }
+
   /** 执行快捷键命令；返回是否处理 */
   runCommand(command: CommandId): boolean {
+    const session = this.transformSession;
+    if (session && this.runTransformCommand(session, command)) {
+      this.invalidate();
+      return true;
+    }
     switch (command) {
+      case 'object.freeTransform':
+        this.startTransform();
+        return true;
+      case 'object.flipHorizontal':
+      case 'object.flipVertical':
+      case 'object.rotateRight':
+      case 'object.rotateLeft':
+      case 'object.rotateHalf':
+      case 'object.alignLeft':
+      case 'object.alignCenter':
+      case 'object.alignRight':
+      case 'object.alignTop':
+      case 'object.alignMiddle':
+      case 'object.alignBottom':
+      case 'object.distributeHorizontal':
+      case 'object.distributeVertical':
+        this.commitTextEdit();
+        return this.arrange(command);
+      case 'object.alignToSelection':
+        this.store.getState().setAlignTo('selection');
+        return true;
+      case 'object.alignToPage':
+        this.store.getState().setAlignTo('page');
+        return true;
       case 'view.zoomIn':
         this.zoomStep(1);
         return true;
@@ -659,8 +1042,14 @@ export class CanvasController {
     }
   }
 
-  /** Esc：先结束填写顺序；进到编组里面时退一层，选中刚出来的那一组；否则取消选择。 */
+  /**
+   * Esc：变换中是取消变换；否则先结束填写顺序；进到编组里面时退一层，选中刚出来的那一组；否则取消选择。
+   */
   escape(): void {
+    if (this.transformSession) {
+      this.cancelTransform();
+      return;
+    }
     const doc = this.document;
     const scope = doc?.groupScope;
     if (!doc || doc.tabOrder || !scope || !this.selecting) {
@@ -689,7 +1078,7 @@ export class CanvasController {
 
   private groupOrUngroup(command: 'object.group' | 'object.ungroup'): void {
     const doc = this.document;
-    if (!doc) return;
+    if (!doc || this.transforming) return;
     this.commitTextEdit();
     const act = command === 'object.group' ? groupSelection : ungroupSelection;
     act(this.store, this.documentId, this.document?.selection ?? [], this.editor);
@@ -715,6 +1104,11 @@ export class CanvasController {
       }
       return true;
     }
+    // 回车确定自由变换；焦点在按钮上时回车是按那个按钮
+    if (event.key === 'Enter' && this.transforming && !isActionTarget(event.target)) {
+      this.commitTransform();
+      return true;
+    }
     return false;
   }
 
@@ -728,24 +1122,33 @@ export class CanvasController {
   }
 
   /**
-   * Shift、Alt 按下或放开：拖着画形状、拖着对象时立刻生效。返回 true 表示这个键归画布用了（拦下默认行为，别让
-   * Alt 去开菜单）。
+   * Shift、Alt、Ctrl 按下或放开：拖着画形状、拖着对象和控制点时立刻生效。返回 true 表示这个键归画布用了（拦下默认
+   * 行为，别让 Alt 去开菜单）。
    */
   handleModifiers(event: KeyboardEvent): boolean {
+    const control = event.key === 'Control' || event.key === 'Meta';
     // 吸管按住 Alt 点是用到另一样
-    if (this.tools.effective === 'eyedropper') return true;
+    if (this.tools.effective === 'eyedropper') return !control;
     const released = this.altDragged && event.type === 'keyup' && event.key === 'Alt';
     if (released) this.altDragged = false;
-    const dragging =
-      this.tools.effective === 'select' &&
-      this.tools.stateOf<SelectState>('select').kind === 'moving';
-    if (this.tools.effective !== 'shape' && !dragging) return released;
-    this.applyEffects(
-      this.tools.modifiers({ shift: event.shiftKey, alt: event.altKey }, this.toolContext()),
-    );
+    const keys = {
+      shift: event.shiftKey,
+      alt: event.altKey,
+      ctrl: event.ctrlKey || event.metaKey,
+    };
+    this.ctrlHeld = keys.ctrl;
+    if (this.transformSession) {
+      this.dispatchTransform({ type: 'keys', keys });
+      return event.key === 'Alt';
+    }
+    const kind =
+      this.tools.effective === 'select' ? this.tools.stateOf<SelectState>('select').kind : null;
+    const dragging = kind === 'moving' || kind === 'scaling' || kind === 'rotating';
+    if (this.tools.effective === 'shape' ? control : !dragging) return released;
+    this.applyEffects(this.tools.modifiers(keys, this.toolContext()));
     this.updateCursor();
     this.invalidate();
-    return true;
+    return !control;
   }
 
   /** 工具切换由 store 驱动；这里同步状态机并取消进行中的交互 */
@@ -756,10 +1159,12 @@ export class CanvasController {
   }
 
   /**
-   * 不得不离开编辑框时（关文档、换文档、换工具、保存模板、批量、打印、拆分），按失焦规则提交已经输入的文字。
-   * 写得不对的（空的、没通过参数检查的）丢掉，在状态栏说一声。
+   * 不得不离开编辑框时（关文档、换文档、换工具、保存模板、批量、打印、拆分），按失焦规则提交已经输入的文字；正在做
+   * 的自由变换按“确定”算。写得不对的（空的、没通过参数检查的）丢掉，在状态栏说一声。
    */
   commitTextEdit(): void {
+    // 正在做的自由变换也按“确定”算
+    this.commitTransform();
     const edit = this.textEdit;
     if (!edit) return;
     if (edit.kind === 'line') {
@@ -894,6 +1299,12 @@ export class CanvasController {
     if (!doc) return;
     if (doc.snapshot !== this.snapshot) {
       this.onSnapshotChange(doc.snapshot);
+    }
+    // 放在换页面排布之后：比的是对象现在在文档里的位置。确定、作废都会改 store，那一次通知另外处理
+    this.watchTransform(state, previous);
+    if (state.transform !== previous.transform) {
+      this.updateCursor();
+      this.invalidate();
     }
     if (prevDoc && doc.hidden !== prevDoc.hidden) {
       // 图层面板里隐藏、显示了对象：这几页的瓦片要按新的“去掉哪些对象”重画
@@ -1107,6 +1518,7 @@ export class CanvasController {
     const scopeBounds = this.toolScope()?.bounds;
     const preview = layered ? [] : dragged;
     const selectionBox = selectedRects.length ? unionRects(selectedRects) : null;
+    const transform = this.transformPreview(view, selection, hidden);
     // 右键菜单开着时描的是清单里停在上面的那一项，鼠标最后在画布上的位置不算数
     const menu = state.canvasMenu?.documentId === this.documentId ? state.canvasMenu : null;
     const highlighted = menu?.highlight ? this.objectById(menu.highlight) : undefined;
@@ -1134,9 +1546,12 @@ export class CanvasController {
       ocrMatches: ocr.matches,
       ocrFocus: ocr.focus,
       hover: hoverRect,
-      selected: outlined,
-      selectionBox,
+      // 自由变换、斜切时画跟着变的框，平时的选框不画
+      selected: transform.frame ? [] : outlined,
+      selectionBox: transform.frame ? null : selectionBox,
       scope: scopeBounds ? docRectToScreen(view, scopeBounds) : null,
+      frame: transform.frame,
+      quads: transform.quads,
       // 形状工具在用时不画控制点：按在上面是画下一个，不是缩放
       handles:
         state.activeTool !== 'shape' &&
@@ -1176,6 +1591,54 @@ export class CanvasController {
     drawOverlay(ctx, scene);
   }
 
+  /**
+   * 旋转、斜切、自由变换时叠加层多画的东西（屏幕坐标）：自由变换的框（斜切时是跟着斜的框，不带控制点），对象层没
+   * 到齐（或者起不了分层）时各个对象变换后的虚线框。
+   */
+  private transformPreview(
+    view: ViewState,
+    selection: readonly string[],
+    hidden: ReadonlySet<string>,
+  ): { frame: TransformFrame | null; quads: readonly (readonly Point[])[] } {
+    const toScreen = (p: Point) => docToScreen(view, p);
+    const session = this.transformSession;
+    const changing = session
+      ? { ids: session.ids, matrix: session.pose.matrix }
+      : (this.overlay?.transform ?? null);
+    const layered = this.dragLayers?.ready === true && !this.dragHeld;
+    const quads: (readonly Point[])[] = [];
+    if (
+      changing &&
+      !layered &&
+      changing.ids.length <= MAX_LAYER_OBJECTS &&
+      !isIdentity(changing.matrix)
+    ) {
+      for (const id of changing.ids) {
+        const ref = hidden.has(id) ? undefined : this.objectById(id);
+        if (ref) quads.push(frameCorners(ref.docRect, changing.matrix).map(toScreen));
+      }
+    }
+    let frame: TransformFrame | null = null;
+    if (session) {
+      const state = this.transformState;
+      const rotating = state.kind === 'dragging' && state.target.kind === 'outside';
+      frame = {
+        corners: frameCorners(session.start, session.pose.matrix).map(toScreen),
+        handles: screenHandles(session, toScreen).map((handle) => handle.center),
+        pivot: toScreen(pivotPosition(session.pose)),
+        angle: rotating ? session.pose.angle : null,
+      };
+    } else if (changing && this.overlay?.rotation === undefined) {
+      // 斜切：框跟着斜过去
+      const box = unionRects(selection.flatMap((id) => this.objectById(id)?.docRect ?? []));
+      if (box) {
+        const corners = frameCorners(box, changing.matrix).map(toScreen);
+        frame = { corners, handles: [], pivot: null, angle: null };
+      }
+    }
+    return { frame, quads };
+  }
+
   /** 形状工具拖着画的样子：按形状设置的颜色、线宽、线型，换成屏幕像素。 */
   private shapePreview(shape: NonNullable<InteractionOverlay['shape']>): ShapePreview {
     const view = this.view;
@@ -1211,11 +1674,19 @@ export class CanvasController {
     const doc = this.document;
     if (!doc || this.layout.pageCount === 0) return { fields, badges };
     const hidden = new Set(doc.hidden ?? []);
-    const moving = new Set([
-      ...(this.overlay?.copy ? [] : (this.overlay?.preview?.keys() ?? [])),
-      ...(this.overlay?.box && doc.selection.length === 1 ? doc.selection : []),
-      ...(this.dragHeld?.expected.keys() ?? []),
-    ]);
+    const transform = this.transformSession;
+    // 正在拖、正在变换的对象。一起拖几千个时这个集合不小，要描到谁身上时才建
+    let moving: ReadonlySet<string> | null = null;
+    const isMoving = (id: string) => {
+      moving ??= new Set([
+        ...(this.overlay?.copy ? [] : (this.overlay?.preview?.keys() ?? [])),
+        ...(this.overlay?.transform?.ids ?? []),
+        ...(transform && !isIdentity(transform.pose.matrix) ? transform.ids : []),
+        ...(this.overlay?.box && doc.selection.length === 1 ? doc.selection : []),
+        ...(this.dragHeld?.expected.keys() ?? []),
+      ]);
+      return moving.has(id);
+    };
     const editing = this.textEdit?.kind === 'component' ? this.textEdit.target?.object.id : null;
     const height = this.viewport.height / cssPxPerPt(view.zoom);
     const [first, last] = this.layout.visiblePages(view.y, view.y + height);
@@ -1229,13 +1700,15 @@ export class CanvasController {
         docRectToScreen(view, translateRect(bbox, pageRect.x, pageRect.y));
       const backdrop = hasBackdrop(page);
       for (const object of page.objects) {
-        if (hidden.has(object.id) || moving.has(object.id) || object.id === editing) continue;
-        if (object.id === doc.fillFocus) {
-          current = { rect: toScreen(object.bbox), kind: 'current' };
-        }
+        const focused = object.id === doc.fillFocus;
         const box = object.component?.box;
-        if (!box || (!backdrop && !box.overflow)) continue;
-        fields.push({ rect: toScreen(object.bbox), kind: box.overflow ? 'overflow' : 'box' });
+        const marked = box && (backdrop || box.overflow) ? box : null;
+        if (!focused && !marked) continue;
+        if (hidden.has(object.id) || isMoving(object.id) || object.id === editing) continue;
+        if (focused) current = { rect: toScreen(object.bbox), kind: 'current' };
+        if (marked) {
+          fields.push({ rect: toScreen(object.bbox), kind: marked.overflow ? 'overflow' : 'box' });
+        }
       }
       const ordering = doc.tabOrder;
       if (!ordering) continue;
@@ -1452,6 +1925,7 @@ export class CanvasController {
     if (!this.hoverScreen || this.overlay || this.tools.effective !== 'select' || this.ordering) {
       return null;
     }
+    if (this.transforming) return null;
     const id = this.hitAt(this.hoverScreen);
     if (!id || selection.includes(id)) return null;
     // 编组里的对象描整个单位的外框，藏起来的成员不算
@@ -1592,6 +2066,15 @@ export class CanvasController {
     window.getSelection()?.removeAllRanges();
     const screen = this.screenPoint(event);
     if (screen.x < 0 || screen.y < 0) return; // 标尺区域
+    // 变换中左键是抓变换框，不交给选择工具；中键、空格临时换成抓手照常
+    if (this.transformSession && this.tools.effective === 'select' && event.button === 0) {
+      this.overlayCanvas.setPointerCapture(event.pointerId);
+      this.hoverScreen = screen;
+      this.ctrlHeld = event.ctrlKey || event.metaKey;
+      this.dispatchTransform(this.toolEvent('pointerdown', event));
+      event.preventDefault();
+      return;
+    }
     const placing = this.store.getState().placing;
     if (placing && event.button === 0) {
       // 在组件面板里点过组件：这一下是放组件，不交给工具
@@ -1622,6 +2105,11 @@ export class CanvasController {
   private readonly onPointerMove = (event: PointerEvent): void => {
     if (!this.document) return;
     this.hoverScreen = this.screenPoint(event);
+    this.ctrlHeld = event.ctrlKey || event.metaKey;
+    if (this.transformSession && this.tools.effective === 'select') {
+      this.dispatchTransform(this.toolEvent('pointermove', event));
+      return;
+    }
     this.applyEffects(
       this.tools.dispatch(this.toolEvent('pointermove', event), this.toolContext()),
     );
@@ -1635,6 +2123,11 @@ export class CanvasController {
       this.overlayCanvas.releasePointerCapture(event.pointerId);
     }
     const type = event.type === 'pointercancel' ? 'pointercancel' : 'pointerup';
+    if (this.transformState.kind !== 'idle') {
+      this.dispatchTransform(this.toolEvent(type, event));
+      this.stats.breakSequence();
+      return;
+    }
     this.applyEffects(this.tools.dispatch(this.toolEvent(type, event), this.toolContext()));
     if (this.fieldPress && type === 'pointerup') {
       this.requestFieldInput(this.fieldPress, this.screenPoint(event));
@@ -1678,7 +2171,9 @@ export class CanvasController {
   private readonly onContextMenu = (event: MouseEvent): void => {
     event.preventDefault();
     const doc = this.document;
+    // 变换中不开右键菜单：里面的命令这时都做不了
     if (!doc || this.tools.effective !== 'select' || this.ordering || this.textEdit) return;
+    if (this.transforming) return;
     const state = this.store.getState();
     if (state.placing) return;
     const screen = this.screenPoint(event);
@@ -1710,6 +2205,16 @@ export class CanvasController {
     // 抓手工具双击：适合页面（Photoshop 习惯）
     if (this.tools.effective === 'hand') {
       this.fitPage();
+      return;
+    }
+    const session = this.transformSession;
+    if (session && this.tools.effective === 'select') {
+      // 变换中双击框里：确定（框中间是参考点，也算框里）
+      const view = this.view;
+      const hit = hitFrame(session, (p) => docToScreen(view, p), this.screenPoint(event));
+      if (event.button === 0 && (hit.kind === 'inside' || hit.kind === 'pivot')) {
+        this.commitTransform();
+      }
       return;
     }
     if (
@@ -2337,60 +2842,77 @@ export class CanvasController {
 
   // ---------- 拖动预览（方案 3.2） ----------
   //
-  // 拖动（或拖控制点缩放）一开始，向瓦片来源要两层：去掉被拖对象的底图，和只有被拖对象的透明图层。
-  // 两层到齐之前照旧画虚线框；到齐之后每一帧只是把对象层挪到（或缩放到）新的位置叠在底图上，
-  // 不再向引擎要任何东西。松手后预览留着，等这一页重画好的瓦片到齐再撤，中间不会闪回原来的位置。
+  // 拖动（拖控制点缩放、旋转、斜切、自由变换也一样）一开始，向瓦片来源要两层：去掉被拖对象的底图，和只有被拖
+  // 对象的透明图层。两层到齐之前照旧画虚线框；到齐之后每一帧只是把对象层挪到（缩放到、按矩阵画到）新的位置叠在
+  // 底图上，不再向引擎要任何东西。松手后预览留着，等这一页重画好的瓦片到齐再撤，中间不会闪回原来的位置。
+
+  /**
+   * 这一帧分层预览要画什么：自由变换的框、旋转和斜切的变换（文档坐标里的矩阵），或者拖动、缩放后各个对象的外框。
+   * 什么也不画时是 null。自由变换刚进来还没动过时也不起分层：页面平常的样子就是对的。
+   */
+  private previewSource(): PreviewSource | null {
+    const session = this.transformSession;
+    if (session) {
+      const { matrix } = session.pose;
+      if (isIdentity(matrix) && !this.dragLayers) return null;
+      return { ids: session.ids, matrix, rects: null };
+    }
+    const transform = this.overlay?.transform;
+    if (transform) return { ids: transform.ids, matrix: transform.matrix, rects: null };
+    const rects = this.overlay?.preview;
+    return rects ? { ids: [...rects.keys()], matrix: null, rects } : null;
+  }
 
   /** 每一帧开头：按工具的拖动状态起、停两层瓦片。 */
   private syncDragLayers(plan: RenderPlan, now: number): void {
-    const preview = this.overlay?.preview;
-    const ids = preview ? [...preview.keys()] : [];
+    const source = this.previewSource();
     let layers = this.dragLayers;
 
     // 松手之后留着的预览：新瓦片到齐了（或者等不到了）就撤；这时又拖起别的来也撤
     if (layers && this.dragHeld) {
-      if (!preview && !this.dragSettled(layers, plan, now)) return;
+      if (!source && !this.dragSettled(layers, plan, now)) return;
       this.endDragLayers();
       layers = null;
     }
     // 拖动中：取消了、换了对象、缩放档变了、有瓦片没渲染出来
     if (
       layers &&
-      (!preview ||
-        !sameIds(layers.objects, ids) ||
+      (!source ||
+        !sameIds(layers.objects, source.ids) ||
         layers.level !== plan.targetLevel ||
         layers.failed ||
         this.renderer?.isLost)
     ) {
       // 渲染不出来的话这一次拖动不再试；缩放档变了则按新的档位重新来
-      if (preview && layers.failed) this.dragGaveUp = ids;
+      if (source && layers.failed) this.dragGaveUp = source.ids;
       this.endDragLayers();
       layers = null;
     }
-    if (!preview) {
+    if (!source) {
       this.dragGaveUp = null;
       return;
     }
     if (!layers) {
-      if (this.dragGaveUp && sameIds(this.dragGaveUp, ids)) return;
-      layers = this.startDragLayers(preview, plan);
+      if (this.dragGaveUp && sameIds(this.dragGaveUp, source.ids)) return;
+      layers = this.startDragLayers(source.ids, plan);
       if (!layers) {
-        this.dragGaveUp = ids;
+        this.dragGaveUp = source.ids;
         return;
       }
     }
-    this.dragTo = unionRects([...preview.values()]);
+    const { matrix, rects } = source;
+    this.dragMatrix = matrix;
+    this.dragTo = matrix ? transformRect(matrix, this.dragFrom!) : unionRects([...rects!.values()]);
     // 拖动途中视口挪了（滚轮）：这一页新露出来的部分补要底图
     layers.requestBase(this.visibleLayerSpecs(layers.page, layers.level));
   }
 
   /** 起两层瓦片。这一次拖动做不了分层预览时返回 null，画布照旧画虚线框。 */
-  private startDragLayers(preview: ReadonlyMap<string, Rect>, plan: RenderPlan): DragLayers | null {
+  private startDragLayers(ids: readonly string[], plan: RenderPlan): DragLayers | null {
     const doc = this.document;
     const renderer = this.renderer;
     // 只对交给修改入口的文档（引擎打开的）做；瓦片来源要能按层渲染
     if (!doc || !this.editor || !this.provider.layers || !renderer || renderer.isLost) return null;
-    const ids = [...preview.keys()];
     if (ids.length === 0 || ids.length > MAX_LAYER_OBJECTS) return null;
     const refs: ObjectRef[] = [];
     for (const id of ids) {
@@ -2451,6 +2973,7 @@ export class CanvasController {
     this.dragLayers = layers;
     this.dragFrom = from;
     this.dragTo = from;
+    this.dragMatrix = null;
     this.dragHeld = null;
     return layers;
   }
@@ -2473,7 +2996,10 @@ export class CanvasController {
     const layers = this.dragLayers;
     const from = this.dragFrom;
     const to = this.dragTo;
+    const matrix = this.dragMatrix;
     if (!layers?.ready || !from || !to) return;
+    // 自由变换退回原样时页面平常的样子就是对的（两层叠起来反而会把对象挪到最上面）
+    if (matrix && isIdentity(matrix)) return;
     const pageRect = this.layout.pageRect(layers.page);
     const toDoc = (tile: Rect) => translateRect(tile, pageRect.x, pageRect.y);
     // 拖的是复制品时原来的对象不动：页面平常的样子就是底图
@@ -2483,6 +3009,26 @@ export class CanvasController {
         tileDeviceRect(toDoc(tile.pageRect), pageRect, view, scale),
         tile.texture as WebGLTexture,
       );
+    }
+    // 转过、斜过、翻过的：每块瓦片按四个角画成平行四边形
+    if (matrix && !isUprightScale(matrix)) {
+      const device = (x: number, y: number): Point => {
+        const p = applyMatrix(matrix, x, y);
+        return { x: (p.x - view.x) * scale, y: (p.y - view.y) * scale };
+      };
+      for (const tile of layers.objectLayer()) {
+        const docRect = toDoc(tile.pageRect);
+        const origin = device(docRect.x, docRect.y);
+        const right = device(docRect.x + docRect.width, docRect.y);
+        const down = device(docRect.x, docRect.y + docRect.height);
+        r.drawParallelogram(
+          origin,
+          { x: right.x - origin.x, y: right.y - origin.y },
+          { x: down.x - origin.x, y: down.y - origin.y },
+          tile.texture as WebGLTexture,
+        );
+      }
+      return;
     }
     const resized =
       Math.abs(to.width - from.width) > 1e-6 || Math.abs(to.height - from.height) > 1e-6;
@@ -2512,9 +3058,14 @@ export class CanvasController {
 
   /**
    * 松手了，修改正要交给修改入口。预览已经在用的话留着它，`to` 是被拖对象（`copy` 时是复制品）最后的外框；
-   * 还没准备好就不留了（之后到的瓦片可能是修改之后渲染的，位置对不上）。
+   * 还没准备好就不留了（之后到的瓦片可能是修改之后渲染的，位置对不上）。旋转、斜切、自由变换时给 `matrix`。
    */
-  private holdDragLayers(ids: readonly string[], to: Rect, copy = false): void {
+  private holdDragLayers(
+    ids: readonly string[],
+    to: Rect,
+    copy = false,
+    matrix: Matrix | null = null,
+  ): void {
     const layers = this.dragLayers;
     const from = this.dragFrom;
     if (!layers) return;
@@ -2527,13 +3078,19 @@ export class CanvasController {
     const expected = new Map<string, Rect>();
     for (const id of copy ? [] : ids) {
       const ref = this.objectById(id);
-      if (ref) expected.set(id, mapRectBetween(ref.docRect, from, to));
+      if (!ref) continue;
+      const rect = matrix
+        ? transformRect(matrix, ref.docRect)
+        : mapRectBetween(ref.docRect, from, to);
+      expected.set(id, rect);
     }
     this.dragTo = to;
+    this.dragMatrix = matrix;
     this.dragHeld = {
       revision: this.document?.snapshot.pages[layers.page]?.revision,
       deadline: performance.now() + HOLD_LIMIT_MS,
       expected,
+      exact: matrix === null || isAxisAligned(matrix),
       copy,
     };
   }
@@ -2554,17 +3111,14 @@ export class CanvasController {
   private dragSettled(layers: DragLayers, plan: RenderPlan, now: number): boolean {
     const held = this.dragHeld;
     if (!held || layers.failed || now > held.deadline) return true;
+    const repainted = this.document?.snapshot.pages[layers.page]?.revision !== held.revision;
     // 对象不在该在的位置上：修改被拒绝了、撤回了，或者引擎给的结果不一样
-    for (const [id, expected] of held.expected) {
+    for (const [id, expected] of held.exact || !repainted ? held.expected : []) {
       const ref = this.objectById(id);
       if (!ref || !rectsClose(ref.docRect, expected, HOLD_TOLERANCE_PT)) return true;
     }
     // 这一页重画过了，而且视口里它的瓦片都换成了新的
-    const page = this.document?.snapshot.pages[layers.page];
-    return (
-      page?.revision !== held.revision &&
-      !plan.missing.some((spec) => spec.key.page === layers.page)
-    );
+    return repainted && !plan.missing.some((spec) => spec.key.page === layers.page);
   }
 
   private endDragLayers(): void {
@@ -2575,6 +3129,7 @@ export class CanvasController {
     this.dragLayers = null;
     this.dragFrom = null;
     this.dragTo = null;
+    this.dragMatrix = null;
     this.dragHeld = null;
     this.invalidate();
   }
@@ -2680,6 +3235,15 @@ export class CanvasController {
       options: this.store.getState().toolOptions,
       shapeKind: this.store.getState().shapeSettings.shape,
       expand: (ids) => this.units(ids),
+      ...(doc
+        ? {
+            limits: {
+              distort: (ids: readonly string[]) => distortReason(doc, ids, this.editor !== null),
+              rotate: (ids: readonly string[]) => rotateReason(doc, ids, this.editor !== null),
+              uniform: (ids: readonly string[]) => uniformReason(doc, ids),
+            },
+          }
+        : {}),
       ...(scope ? { scope } : {}),
       ...(uiLocked?.size ? { uiLocked } : {}),
     };
@@ -2785,12 +3349,15 @@ export class CanvasController {
         case 'rotateObjects':
           // 模拟文档的对象只有轴对齐的包围盒，转不了；引擎的文档绕选区中心转，和移动、缩放一样是一条变换
           if (this.editor) {
-            this.transformViaEditor(
-              this.editor,
-              effect.ids,
-              rotationMatrix(effect.center, effect.degrees),
-            );
+            const matrix = rotationMatrix(effect.center, effect.degrees);
+            this.transformHeld(this.editor, effect.ids, matrix);
           }
+          break;
+        case 'transformObjects':
+          if (this.editor) this.transformHeld(this.editor, effect.ids, effect.matrix);
+          break;
+        case 'status':
+          state.setStatusMessage(effect.message, 'warning');
           break;
         case 'deleteObjects':
           // 选中的里有骑缝章的分片时先问用户（外壳弹确认框），回答之前什么也不删；
@@ -2836,6 +3403,14 @@ export class CanvasController {
           break;
       }
     }
+  }
+
+  /** 旋转、斜切、自由变换的修改：预览留着等重画好，再交给修改入口。 */
+  private transformHeld(editor: DocumentEditor, ids: readonly string[], matrix: Matrix): void {
+    if (this.dragFrom) {
+      this.holdDragLayers(ids, transformRect(matrix, this.dragFrom), false, matrix);
+    }
+    this.transformViaEditor(editor, ids, matrix);
   }
 
   /** 画一个形状，样子照现在的形状设置。模拟文档画不了。 */
@@ -2902,15 +3477,32 @@ export class CanvasController {
   }
 
   private updateCursor(): void {
-    if (this.store.getState().placing) {
-      this.setCursor('copy');
-      return;
-    }
+    const cursor = this.currentCursor();
+    this.setCursor(cursor);
+    // 悬在缩放控制点上、宽高只能一起改时说为什么
+    const hint = cursor.endsWith('-resize') ? this.uniformHint() : '';
+    if (this.overlayCanvas.title !== hint) this.overlayCanvas.title = hint;
+  }
+
+  private uniformHint(): string {
+    if (this.tools.effective !== 'select') return '';
+    const session = this.transformSession;
+    if (session) return session.uniform ?? '';
+    const doc = this.document;
+    return doc ? (uniformReason(doc, doc.selection) ?? '') : '';
+  }
+
+  private currentCursor(): string {
+    if (this.store.getState().placing) return 'copy';
     if (this.ordering) {
-      this.setCursor(this.hoverScreen && this.fieldAt(this.hoverScreen) ? 'pointer' : 'default');
-      return;
+      return this.hoverScreen && this.fieldAt(this.hoverScreen) ? 'pointer' : 'default';
     }
-    this.setCursor(this.tools.cursor(this.toolContext(), this.hoverScreen));
+    const session = this.transformSession;
+    if (session && this.tools.effective === 'select') {
+      const context = this.transformContext(session);
+      return transformCursor(this.transformState, context, this.hoverScreen, this.ctrlHeld);
+    }
+    return this.tools.cursor(this.toolContext(), this.hoverScreen);
   }
 
   /**
@@ -2987,7 +3579,8 @@ function hiddenOnPage(hidden: readonly string[] | undefined, page: PageSnapshot)
 
 /** 两组对象 id 是不是同一组（顺序也一样）。 */
 function sameIds(a: readonly string[], b: readonly string[]): boolean {
-  return a.length === b.length && a.every((id, i) => id === b[i]);
+  // 变换时每一帧比的常是同一个数组
+  return a === b || (a.length === b.length && a.every((id, i) => id === b[i]));
 }
 
 /** 两个矩形的四条边都相差不超过 `tolerance`。 */

@@ -64,6 +64,12 @@ fn skew_of(a: f32, b: f32, c: f32, d: f32) -> f32 {
     }
 }
 
+/// 矩阵是 `own` 的对象的横边既不是横的也不是竖的：按页面方向单向拉长就斜了。
+pub(super) fn tilted(own: Matrix) -> bool {
+    let (x, y) = (own.a.abs(), own.b.abs());
+    x.min(y) > SKEW_SLACK * x.max(y)
+}
+
 /// 不翻面、不改变角度的矩阵：平移、旋转、等比缩放和它们的组合。
 fn keeps_angles(m: Matrix) -> bool {
     let (x, y) = (m.a.hypot(m.b), m.c.hypot(m.d));

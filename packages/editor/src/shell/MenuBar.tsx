@@ -1,16 +1,19 @@
 import { useEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { Icon } from '@magpdf/ui';
 import { hasBackdrop } from '../document/fieldOrder';
 import { t } from '../i18n';
+import { alignReason, distributeReason, flipReason, turnReason } from '../store/arrange';
 import { planClip, planRelease } from '../store/clipEdit';
 import { copyBlocked, cutBlocked } from '../store/clipboard';
-import { optimizeBlockedReason, useEditorStore } from '../store/editorStore';
+import { optimizeBlockedReason, transformActive, useEditorStore } from '../store/editorStore';
 import { exportableSelection } from '../store/exportSelection';
 import { explodableSelection } from '../store/formExplode';
 import { groupBlocked, hasLockedObject, ungroupBlocked } from '../store/grouping';
 import { editableImageSelection } from '../store/imageEdit';
+import { moveReason } from '../store/transformLimits';
 import type { CommandId } from '../tools/shortcuts';
-import { defaultShortcutMap } from '../tools/shortcuts';
+import { allowedWhileTransforming, defaultShortcutMap } from '../tools/shortcuts';
 import type { WorkspaceId } from '../workspace/workspaceTypes';
 import { WORKSPACE_IDS, workspaceLabel } from '../workspace/workspaces';
 import { useEditorHost } from './editorHost';
@@ -23,11 +26,14 @@ interface MenuItem {
   readonly command?: CommandId;
   readonly action?: 'new' | 'newContract' | 'newBlob' | 'newLarge' | 'closeDocument';
   readonly workspace?: WorkspaceId;
+  /** 单选的一项（对齐到选区、对齐到页面）是不是选着的 */
   readonly checked?: boolean;
   readonly disabled?: boolean;
   /** 悬停时说的话，比如灰着的原因 */
   readonly title?: string;
   readonly separator?: boolean;
+  /** 子菜单（对象 → 变换、对齐） */
+  readonly submenu?: readonly MenuItem[];
 }
 
 interface Menu {
@@ -46,6 +52,7 @@ export interface MenuBarProps {
 export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps) {
   const commands = useShellCommands();
   const [open, setOpen] = useState<string | null>(null);
+  const [openSub, setOpenSub] = useState<string | null>(null);
   const barRef = useRef<HTMLElement>(null);
   // 撤销记录在引擎里：只有引擎打开的文档能撤销、能保存，模拟文档不能
   const host = useEditorHost();
@@ -60,8 +67,40 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
   const historyLength = useEditorStore((s) =>
     activeDocumentId ? (s.documents[activeDocumentId]?.history.length ?? 0) : 0,
   );
-  const canUndo = editable && historyAt > 0;
-  const canRedo = editable && historyAt < historyLength - 1;
+  // 自由变换中：撤销退回变换里的上一步，改文档的别的命令灰着（《交互设计》2.2）
+  const transforming = useEditorStore(transformActive);
+  const sessionUndo = useEditorStore(
+    (s) => transformActive(s) && (s.transform?.past.length ?? 0) > 0,
+  );
+  const sessionDistort = useEditorStore((s) =>
+    transformActive(s) ? (s.transform?.distort ?? null) : undefined,
+  );
+  const sessionRotate = useEditorStore((s) =>
+    transformActive(s) ? (s.transform?.rotate ?? null) : undefined,
+  );
+  const canUndo = transforming ? sessionUndo : editable && historyAt > 0;
+  const canRedo = !transforming && editable && historyAt < historyLength - 1;
+  // 自由变换、翻转、旋转、对齐、分布：做不了时灰着，悬停写原因（见 store/arrange、store/transformLimits）
+  const freeReason = useEditorStore((s) => {
+    const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
+    if (!doc || doc.selection.length === 0) return t.transform.nothingSelected;
+    return moveReason(doc, doc.selection);
+  });
+  const storeFlipReason = useEditorStore((s) =>
+    flipReason(activeDocumentId ? s.documents[activeDocumentId] : undefined, editable),
+  );
+  const storeTurnReason = useEditorStore((s) =>
+    turnReason(activeDocumentId ? s.documents[activeDocumentId] : undefined, editable),
+  );
+  const flipBlocked = sessionDistort === undefined ? storeFlipReason : sessionDistort;
+  const turnBlocked = sessionRotate === undefined ? storeTurnReason : sessionRotate;
+  const alignTo = useEditorStore((s) => s.alignTo);
+  const alignBlocked = useEditorStore((s) =>
+    alignReason(activeDocumentId ? s.documents[activeDocumentId] : undefined, s.alignTo),
+  );
+  const distributeBlocked = useEditorStore((s) =>
+    distributeReason(activeDocumentId ? s.documents[activeDocumentId] : undefined),
+  );
   const canSave = editable && Boolean(host?.saveDocument);
   // 已签名、加了密的文档做不了优化保存（打开时文档信息里就说了）：灰着，悬停写原因
   const optimizeBlocked = useEditorStore((s) =>
@@ -139,6 +178,67 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
   const showTabOrder = useEditorStore((s) =>
     Boolean(activeDocumentId && s.documents[activeDocumentId]?.tabOrder),
   );
+
+  /** 带灰的原因的一条命令。 */
+  const blockable = (
+    id: string,
+    label: string,
+    command: CommandId,
+    reason: string | null,
+  ): MenuItem => ({
+    id,
+    label,
+    command,
+    disabled: reason !== null,
+    ...(reason !== null ? { title: reason } : {}),
+  });
+  const transformItems: MenuItem[] = [
+    blockable('freeTransform', t.menuItems.freeTransform, 'object.freeTransform', freeReason),
+    { id: 'transformSep', label: '', separator: true },
+    blockable('flipHorizontal', t.transform.flipHorizontal, 'object.flipHorizontal', flipBlocked),
+    blockable('flipVertical', t.transform.flipVertical, 'object.flipVertical', flipBlocked),
+    blockable('rotateRight', t.transform.rotateRight, 'object.rotateRight', turnBlocked),
+    blockable('rotateLeft', t.transform.rotateLeft, 'object.rotateLeft', turnBlocked),
+    blockable('rotateHalf', t.transform.rotateHalf, 'object.rotateHalf', turnBlocked),
+  ];
+  const alignItems: MenuItem[] = [
+    ...(
+      [
+        ['object.alignLeft', t.options.alignLeft],
+        ['object.alignCenter', t.options.alignCenter],
+        ['object.alignRight', t.options.alignRight],
+        ['object.alignTop', t.options.alignTop],
+        ['object.alignMiddle', t.options.alignMiddle],
+        ['object.alignBottom', t.options.alignBottom],
+      ] as const
+    ).map(([command, label]) => blockable(command, label, command, alignBlocked)),
+    { id: 'alignSep1', label: '', separator: true },
+    blockable(
+      'distributeHorizontal',
+      t.transform.distributeHorizontal,
+      'object.distributeHorizontal',
+      distributeBlocked,
+    ),
+    blockable(
+      'distributeVertical',
+      t.transform.distributeVertical,
+      'object.distributeVertical',
+      distributeBlocked,
+    ),
+    { id: 'alignSep2', label: '', separator: true },
+    {
+      id: 'alignToSelection',
+      label: t.transform.alignToSelection,
+      command: 'object.alignToSelection',
+      checked: alignTo === 'selection',
+    },
+    {
+      id: 'alignToPage',
+      label: t.transform.alignToPage,
+      command: 'object.alignToPage',
+      checked: alignTo === 'page',
+    },
+  ];
 
   const menus: Menu[] = [
     {
@@ -260,7 +360,9 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
       id: 'object',
       label: t.menu.object,
       items: [
-        { id: 'freeTransform', label: t.menuItems.freeTransform, disabled: true },
+        { id: 'transform', label: t.transform.menu, submenu: transformItems },
+        { id: 'align', label: t.transform.alignMenu, submenu: alignItems },
+        { id: 'sep0', label: '', separator: true },
         {
           id: 'duplicate',
           label: t.menuItems.duplicate,
@@ -511,9 +613,20 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
     };
   }, [open]);
 
+  /** 打开、收起一个菜单；子菜单总是从收起开始。 */
+  const show = (id: string | null) => {
+    setOpen(id);
+    setOpenSub(null);
+  };
+
+  /** 变换中不能做的命令灰着。 */
+  const isDisabled = (item: MenuItem) =>
+    Boolean(item.disabled) ||
+    (transforming && item.command !== undefined && !allowedWhileTransforming(item.command));
+
   const run = (item: MenuItem) => {
     setOpen(null);
-    if (item.disabled) return;
+    if (isDisabled(item)) return;
     if (item.workspace) {
       if (item.workspace !== workspace) commands.applyWorkspace(item.workspace);
       return;
@@ -554,11 +667,84 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
   };
 
   const checked = (item: MenuItem): boolean => {
+    if (item.checked !== undefined) return item.checked;
     if (item.workspace) return item.workspace === workspace;
     if (item.command === 'view.toggleRulers') return showRulers;
     if (item.command === 'window.toggleFrameStats') return showFrameStats;
     if (item.command === 'view.tabOrder') return showTabOrder;
     return false;
+  };
+
+  const radio = (item: MenuItem) => item.workspace !== undefined || item.checked !== undefined;
+
+  const entry = (item: MenuItem, onPointerEnter?: () => void) =>
+    item.separator ? (
+      <div key={item.id} className="mg-menu-sep" role="separator" />
+    ) : (
+      <button
+        key={item.id}
+        type="button"
+        role={radio(item) ? 'menuitemradio' : 'menuitem'}
+        aria-checked={radio(item) ? checked(item) : undefined}
+        className="mg-menu-item"
+        disabled={isDisabled(item)}
+        title={item.title}
+        onClick={() => run(item)}
+        onPointerEnter={onPointerEnter}
+      >
+        <span className="mg-menu-check">
+          {checked(item) ? <Icon name="check" size={12} /> : null}
+        </span>
+        <span className="mg-menu-label">{item.label}</span>
+        <span className="mg-menu-key">{shortcut(item)}</span>
+      </button>
+    );
+
+  /** 子菜单：指针移上去、点一下、按右方向键打开；左方向键、Esc 收起，焦点回到父项。 */
+  const submenu = (item: MenuItem, items: readonly MenuItem[]) => {
+    const opened = openSub === item.id;
+    const expand = (focus: boolean, wrap: HTMLElement) => {
+      flushSync(() => setOpenSub(item.id));
+      if (focus) wrap.querySelector<HTMLButtonElement>('.mg-submenu button:enabled')?.focus();
+    };
+    return (
+      <div
+        key={item.id}
+        className="mg-submenu-wrap"
+        onPointerEnter={() => setOpenSub(item.id)}
+        onKeyDown={(event) => {
+          const wrap = event.currentTarget;
+          if (event.key === 'ArrowRight') expand(true, wrap);
+          else if (event.key === 'ArrowLeft' || (event.key === 'Escape' && opened)) {
+            setOpenSub(null);
+            wrap.querySelector('button')?.focus();
+          } else return;
+          // 别让这几个键同时去挪画布上选中的对象、取消选择
+          event.preventDefault();
+          event.stopPropagation();
+        }}
+      >
+        <button
+          type="button"
+          role="menuitem"
+          aria-haspopup="menu"
+          aria-expanded={opened}
+          className="mg-menu-item"
+          onClick={(event) => expand(event.detail === 0, event.currentTarget.parentElement!)}
+        >
+          <span className="mg-menu-check" />
+          <span className="mg-menu-label">{item.label}</span>
+          <span className="mg-menu-key">
+            <Icon name="caretRight" size={12} />
+          </span>
+        </button>
+        {opened ? (
+          <div className="mg-menu-popup mg-submenu" role="menu" aria-label={item.label}>
+            {items.map((child) => entry(child))}
+          </div>
+        ) : null}
+      </div>
+    );
   };
 
   return (
@@ -578,9 +764,9 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
               className={`mg-menu${open === menu.id ? ' mg-open' : ''}`}
               aria-haspopup="menu"
               aria-expanded={open === menu.id}
-              onClick={() => setOpen(open === menu.id ? null : menu.id)}
+              onClick={() => show(open === menu.id ? null : menu.id)}
               onPointerEnter={() => {
-                if (open) setOpen(menu.id);
+                if (open && open !== menu.id) show(menu.id);
               }}
             >
               {menu.label}
@@ -588,26 +774,7 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
             {open === menu.id ? (
               <div className="mg-menu-popup" role="menu">
                 {menu.items.map((item) =>
-                  item.separator ? (
-                    <div key={item.id} className="mg-menu-sep" role="separator" />
-                  ) : (
-                    <button
-                      key={item.id}
-                      type="button"
-                      role={item.workspace ? 'menuitemradio' : 'menuitem'}
-                      aria-checked={item.workspace ? checked(item) : undefined}
-                      className="mg-menu-item"
-                      disabled={item.disabled}
-                      title={item.title}
-                      onClick={() => run(item)}
-                    >
-                      <span className="mg-menu-check">
-                        {checked(item) ? <Icon name="check" size={12} /> : null}
-                      </span>
-                      <span className="mg-menu-label">{item.label}</span>
-                      <span className="mg-menu-key">{shortcut(item)}</span>
-                    </button>
-                  ),
+                  item.submenu ? submenu(item, item.submenu) : entry(item, () => setOpenSub(null)),
                 )}
               </div>
             ) : null}
