@@ -71,6 +71,15 @@ impl SaveFlags {
     pub const REMOVE_SECURITY: Self = Self(raw::FPDF_REMOVE_SECURITY);
 }
 
+/// 加密文档的安全处理器给的两样东西（见 [`Document::security`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Security {
+    /// 修订号（加密字典的 `/R`）：2 是 40 位 RC4，没有第 9–12 位的权限。
+    pub revision: i32,
+    /// 权限位（`/P`），按打开时给的口令算：用权限密码打开的全部置上（`FPDF_GetDocPermissions`）。
+    pub permissions: u32,
+}
+
 /// 一个已打开的 PDF 文档。数据由 `Document` 持有（PDFium 要求内存文档的缓冲区在文档关闭前有效）。
 pub struct Document<'lib> {
     handle: raw::FPDF_DOCUMENT,
@@ -330,6 +339,17 @@ impl<'lib> Document<'lib> {
     pub fn is_encrypted(&self) -> bool {
         // SAFETY: handle 有效。
         unsafe { raw::FPDF_GetSecurityHandlerRevision(self.handle) >= 0 }
+    }
+
+    /// 加了密的文档的修订号和权限位；没加密的是 `None`。新建的文档也是 `None`：PDFium 对它的权限位给 0，不能照着用。
+    pub fn security(&self) -> Option<Security> {
+        // SAFETY: handle 有效。
+        let revision = unsafe { raw::FPDF_GetSecurityHandlerRevision(self.handle) };
+        (revision >= 0).then(|| Security {
+            revision,
+            // SAFETY: handle 有效。
+            permissions: unsafe { raw::FPDF_GetDocPermissions(self.handle) } as u32,
+        })
     }
 
     /// 文档里的数字签名个数（`FPDF_GetSignatureCount`：表单里值为签名字典的签名域）。完整重写会让签名失效（方案 9.2）。

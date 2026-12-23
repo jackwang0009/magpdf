@@ -5,6 +5,7 @@ import type { PageObject } from '../document/types';
 import { distance, rectFromPoints, translateRect } from '../geometry';
 import type { Point, Rect } from '../geometry';
 import { cssPxPerPt } from '../view/viewState';
+import { documentRestriction } from '../store/pageAccess';
 import { addBlockedUnder, transition } from './machine';
 import type { ToolContext, ToolEffect, ToolMachine, ToolPointerEvent } from './machine';
 
@@ -122,6 +123,11 @@ export const textTool: ToolMachine<TextToolState> = {
         // 要在连添加都不行的页上新建文字：点也好、拖框也好都不开始，说原因
         const blocked = action?.type === 'newText' ? ctx.addBlocked?.(action.page) : null;
         if (blocked) return transition(state, { type: 'status', message: blocked });
+        // 整份文档不许修改：弹权限密码框，输对了在按下的地方新建（改已有的文字由 `editText` 那一步问）
+        if (action?.type === 'newText' && documentRestriction(ctx, 'modify') !== null) {
+          const { page } = action;
+          return transition(state, { type: 'askPermission', need: 'modify', page, resume: action });
+        }
         return transition<TextToolState>({
           kind: 'pressed',
           startScreen: event.screen,

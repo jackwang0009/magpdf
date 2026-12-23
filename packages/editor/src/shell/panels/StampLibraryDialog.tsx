@@ -3,7 +3,7 @@ import { IMAGE_FILE_ACCEPT, imageFileData } from '../../document/imageFile';
 import { describeError } from '../../engine/transport';
 import { format, t } from '../../i18n';
 import { editorStore, useEditorStore } from '../../store/editorStore';
-import { addBlockedEverywhere } from '../../store/pageAccess';
+import { addBlockedEverywhereByPage, permitted } from '../../store/pageAccess';
 import { useEditorHost } from '../editorHost';
 import type {
   StampEntry,
@@ -130,12 +130,14 @@ export function StampLibraryDialog({
     if (!documentId || !canPlace || pending) return;
     // 哪一页都盖不上的，不用先输密码、读图。对话框挡着页面，框里也写一遍
     const state = editorStore.getState();
-    const blocked = addBlockedEverywhere(state.documents[documentId]);
+    const blocked = addBlockedEverywhereByPage(state.documents[documentId]);
     if (blocked !== null) {
       state.setStatusMessage(blocked, 'warning');
       setProblem(blocked);
       return;
     }
+    // 不许修改的先要权限密码，输对了接着置入
+    if (!permitted(editorStore, documentId, 'modify', () => place(entry, opener))) return;
     // 设了密码的先输密码，输对了接着置入
     if (entry.protected) {
       openPrompt({ mode: 'unlock', entry, documentId }, opener);

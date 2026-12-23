@@ -97,7 +97,16 @@ import { findObject, newTextStyle } from '../store/editorStore';
 import type { DocumentState, EditorState, EditorStore, Placement } from '../store/editorStore';
 import { explodableSelection, explodeForm } from '../store/formExplode';
 import { groupSelection, ungroupSelection } from '../store/grouping';
-import { addBlockedReason, isFrozenObject, readOnlyReason } from '../store/pageAccess';
+import {
+  addBlockedByPage,
+  addBlockedReason,
+  documentRestriction,
+  guardNativeCopy,
+  isFrozenObject,
+  mayAddOnPage,
+  mayEditObject,
+  permitted,
+} from '../store/pageAccess';
 import { applyColor, pickedMessage, pickRefusedMessage } from '../store/paint';
 import { distortReason, moveReason, rotateReason, uniformReason } from '../store/transformLimits';
 import type {
@@ -566,6 +575,11 @@ export class CanvasController {
       (page) => page.overlayOnly && page.objects.some((object) => selected.has(object.id)),
     );
     if (frozen) return;
+    const restricted = documentRestriction(doc, 'modify');
+    if (restricted !== null) {
+      this.store.getState().setStatusMessage(restricted, 'warning');
+      return;
+    }
     if (this.editor) this.editor.reorder(doc.selection, op);
     else this.store.getState().reorderObjects(this.documentId, doc.selection, op);
     this.invalidate();
@@ -1075,7 +1089,9 @@ export class CanvasController {
           return true;
         }
         if (command.startsWith('edit.')) {
-          if (command === 'edit.delete' || command.startsWith('edit.nudge')) this.sayLocked();
+          if (command === 'edit.delete' || command.startsWith('edit.nudge')) {
+            this.sayLocked(command);
+          }
           // 取消选择连进到的编组一起出来
           if (command === 'edit.deselect' && this.selecting) {
             this.store.getState().setGroupScope(this.documentId, null);
@@ -1135,10 +1151,17 @@ export class CanvasController {
     act(this.store, this.documentId, this.document?.selection ?? [], this.editor);
   }
 
-  /** 删除、微移锁定的对象没有反应时说一声原因。 */
-  private sayLocked(): void {
+  /**
+   * 删除、微移没有反应时说一声原因：整份文档不许修改时的微移（删除弹密码框，不在这里说）；锁定的对象。
+   */
+  private sayLocked(command: CommandId): void {
     const doc = this.document;
     if (!doc || !this.selecting || doc.selection.length === 0) return;
+    const restricted = command === 'edit.delete' ? null : documentRestriction(doc, 'modify');
+    if (restricted !== null) {
+      this.store.getState().setStatusMessage(restricted, 'warning');
+      return;
+    }
     const uiLocked = new Set(doc.locked ?? []);
     if (!hasLockedObject({ objectById: (id) => this.objectById(id), uiLocked }, doc.selection)) {
       return;
@@ -1386,7 +1409,10 @@ export class CanvasController {
     if (state.activeTool !== previous.activeTool) {
       this.syncTool(state.activeTool);
     }
-    if (state.placing !== previous.placing) this.updateCursor();
+    if (state.placing !== previous.placing || doc.permissions !== prevDoc?.permissions) {
+      // 放置状态变了、输过权限密码：光标跟着变
+      this.updateCursor();
+    }
     // 参考线、网格、吸附的开关变了：换了文档、藏起、锁上参考线时手上拖着的参考线放弃
     if (state.viewAids !== previous.viewAids || state.guidesLocked !== previous.guidesLocked) {
       if (!state.viewAids.showGuides || state.guidesLocked) this.cancelGuideDrag();
@@ -1439,7 +1465,7 @@ export class CanvasController {
       doc.snapshot.version !== edit.version ||
       doc.selection.length !== 1 ||
       doc.selection[0] !== target.object.id ||
-      isFrozenObject(doc.snapshot.pages[target.page], target.object)
+      isFrozenObject(doc, doc.snapshot.pages[target.page], target.object)
     );
   }
 
@@ -1923,37 +1949,56 @@ export class CanvasController {
     const index = found?.page ?? this.layout.pageAtPoint(screenToDoc(this.view, screen))?.index;
     const page = index === undefined ? undefined : doc.snapshot.pages[index];
     if (!page) return;
-    const fields = fieldsInOrder(page.objects).map((object) => object.id);
+    const { fields, frozen, numbered } = orderState(page);
     if (fields.length === 0) {
       this.sayOrder(t.field.orderNone);
       return;
     }
     // 连添加都不行的页什么也改不了（编号要写进页面）
-    const blocked = addBlockedReason(doc, index!);
+    const blocked = addBlockedByPage(doc, index!);
     if (blocked !== null) {
       this.sayOrder(blocked, 'warning');
       return;
     }
-    // 只能叠加内容的页上原有的组件改不了：不给它们编号；它们要是带着编号，这一页的顺序就整个动不了
-    const originals = page.overlayOnly ? page.objects.filter((o) => isField(o) && !o.added) : [];
-    const frozen = new Set(originals.map((o) => o.id));
-    const numbered = originals.some((o) => o.component!.field?.tab !== undefined);
-    let { clicked } = mode;
-    if (found && !clicked.includes(found.object.id)) {
+    if (found && !mode.clicked.includes(found.object.id)) {
       if (numbered || frozen.has(found.object.id)) {
         this.sayOrder(t.field.orderFrozen, 'warning');
         return;
       }
-      clicked = [...clicked, found.object.id];
-      this.store.getState().setTabOrderClicks(this.documentId, clicked);
-      const order = renumbered(fields, clicked)
-        .filter((id) => !frozen.has(id))
-        .slice(0, TAB_ORDER_MAX);
-      if (this.editor) this.editor.setTabOrder?.(found.page, order);
-      else this.store.getState().setFieldOrder(this.documentId, found.page, order);
+      const { page: at, object } = found;
+      const number = () => this.numberField(at, object.id);
+      // 整份文档不许修改：弹权限密码框，输对了给点中的这个格子编号
+      const target = { pages: [at], objects: [object.id] };
+      if (permitted(this.store, this.documentId, 'modify', number, target)) number();
+      return;
     }
+    const restricted = documentRestriction(doc, 'modify');
+    if (restricted !== null) this.sayOrder(restricted, 'warning');
+    else this.sayOrderProgress(page, mode.clicked);
+  }
+
+  /** 把这个字段排到下一个，并把这一页完整的顺序交给引擎。 */
+  private numberField(index: number, id: string): void {
+    const doc = this.document;
+    const page = doc?.snapshot.pages[index];
+    const mode = doc?.tabOrder;
+    if (!page || !mode || mode.clicked.includes(id)) return;
+    const { fields, frozen } = orderState(page);
+    const clicked = [...mode.clicked, id];
+    this.store.getState().setTabOrderClicks(this.documentId, clicked);
+    const order = renumbered(fields, clicked)
+      .filter((field) => !frozen.has(field))
+      .slice(0, TAB_ORDER_MAX);
+    if (this.editor) this.editor.setTabOrder?.(index, order);
+    else this.store.getState().setFieldOrder(this.documentId, index, order);
+    this.sayOrderProgress(page, clicked);
+  }
+
+  /** 状态栏说接下来点第几个，还是这一页都编好了。 */
+  private sayOrderProgress(page: PageSnapshot, clicked: readonly string[]): void {
+    const { fields, frozen } = orderState(page);
     // 隐藏的、动不了的格子点不到，不算在“还差几个”里
-    const hidden = new Set(doc.hidden ?? []);
+    const hidden = new Set(this.document?.hidden ?? []);
     const open = fields.filter((id) => !hidden.has(id) && !frozen.has(id));
     const done = open.filter((id) => clicked.includes(id)).length;
     if (open.length === 0) this.sayOrder(t.field.orderFrozen, 'warning');
@@ -2405,28 +2450,35 @@ export class CanvasController {
    * `screen` 是点下去的位置（画布内的 CSS 像素），整行改字时光标放在点到的字旁边；不知道时放在这段文字的末尾。
    */
   private beginTextEdit(target: ObjectRef, screen?: Point): void {
-    if (target.object.type === 'text') void this.openTextEdit(target, screen);
-    else if (target.object.type === 'component' && target.object.component?.kind === 'text') {
-      this.openComponentEdit(target);
+    const { object } = target;
+    const plain = object.type === 'text';
+    if (!plain && !(object.type === 'component' && object.component?.kind === 'text')) return;
+    // 改不了的页上原有的：说原因。整份文档不许修改：弹权限密码框，输对了接着改这一个
+    const again = () => {
+      const now = this.objectById(object.id);
+      if (now && !this.disposed) this.beginTextEdit(now, screen);
+    };
+    if (!mayEditObject(this.store, this.documentId, target, t.canvas.textOverlayOnly, again)) {
+      return;
     }
+    if (plain) void this.openTextEdit(target, screen);
+    else this.openComponentEdit(target);
   }
 
   /**
    * 双击内容组：拆开它（引擎改不了内容组里面的对象，只能拆开）。只能添加内容的页上原有的内容组不能拆，状态栏
-   * 说一声，和双击文字一样（连添加都不行的页说引擎的原因）；别的拆不了的（识别出来的文字层、没有修改入口的
-   * 模拟文档）什么也不做。
+   * 说一声，和双击文字一样（连添加都不行的页说引擎的原因）；整份文档不许修改时弹权限密码框。别的拆不了的
+   * （识别出来的文字层、没有修改入口的模拟文档）什么也不做。
    */
   private explodeAt(target: ObjectRef): void {
-    const doc = this.document;
-    if (!doc || !this.editor?.explodeForm || target.object.ocrText) return;
-    const page = doc.snapshot.pages[target.page];
-    if (isFrozenObject(page, target.object)) {
-      const reason = readOnlyReason(page) ?? t.form.overlayOnly;
-      this.store.getState().setStatusMessage(reason, 'warning');
-      return;
-    }
-    this.commitTextEdit();
-    explodeForm(this.store, this.documentId, target.object.id, this.editor);
+    if (!this.document || !this.editor?.explodeForm || target.object.ocrText) return;
+    const { id } = target.object;
+    const explode = () => {
+      if (this.disposed) return;
+      this.commitTextEdit();
+      explodeForm(this.store, this.documentId, id, this.editor);
+    };
+    if (mayEditObject(this.store, this.documentId, target, t.form.overlayOnly, explode)) explode();
   }
 
   /** 正在编辑的那个输入框（单行是 `<input>`，多行是 `<textarea>`）；单行的文字详情还没回来时是 undefined。 */
@@ -2475,11 +2527,6 @@ export class CanvasController {
     if (!doc) return;
     this.closeTextEdit();
     const state = this.store.getState();
-    const page = doc.snapshot.pages[target.page];
-    if (isFrozenObject(page, target.object)) {
-      state.setStatusMessage(readOnlyReason(page) ?? t.canvas.textOverlayOnly, 'warning');
-      return;
-    }
 
     const object = target.object;
     this.enterAllGroups(target);
@@ -2559,6 +2606,7 @@ export class CanvasController {
     input.addEventListener('compositionstart', () => (composing = true));
     input.addEventListener('compositionend', () => (composing = false));
     input.addEventListener('input', () => input.removeAttribute('aria-invalid'));
+    this.guardTextCopy(input);
     input.addEventListener('keydown', (event) => {
       if (composing || event.isComposing) return;
       if (event.key === 'Escape' || event.key === 'Enter') {
@@ -2698,11 +2746,6 @@ export class CanvasController {
     if (!doc || component?.kind !== 'text') return;
     this.closeTextEdit();
     const state = this.store.getState();
-    const page = doc.snapshot.pages[target.page];
-    if (isFrozenObject(page, target.object)) {
-      state.setStatusMessage(readOnlyReason(page) ?? t.canvas.textOverlayOnly, 'warning');
-      return;
-    }
     this.enterAllGroups(target);
     state.setSelection(this.documentId, [target.object.id]);
     const { values } = component;
@@ -2744,6 +2787,8 @@ export class CanvasController {
     this.textEdit = edit;
     document.addEventListener('pointerdown', this.onTextEditOutside, true);
     const input = edit.field.element;
+    // 新建的字是用户自己写的，随便复制；改已有的组件时照文档的权限
+    if (edit.kind === 'component') this.guardTextCopy(input);
     let composing = false;
     input.addEventListener('compositionstart', () => (composing = true));
     input.addEventListener('compositionend', () => (composing = false));
@@ -2771,6 +2816,13 @@ export class CanvasController {
     });
     this.layoutBox(edit);
     edit.field.focus();
+  }
+
+  /** 编辑框里是页面上原有的字：文档不许复制时，在框里复制、剪切也拦下。 */
+  private guardTextCopy(input: HTMLElement): void {
+    const guard = (event: Event) => guardNativeCopy(this.store, this.documentId, event);
+    input.addEventListener('copy', guard);
+    input.addEventListener('cut', guard);
   }
 
   /** 第一行的锚点现在在屏幕上哪里（画布内的 CSS 像素）。 */
@@ -2998,12 +3050,12 @@ export class CanvasController {
 
   /**
    * 把组件的左上角放在屏幕上这一点。组件多大界面事先不知道，开着吸附时只吸落点。点在页面外面时什么也不做，返回
-   * false。
+   * false。这一页连添加都不行时不放、放置状态留着（可以点别的页）；整份文档不许修改时弹权限密码框，输对了放在点的
+   * 地方。
    */
   private placeComponent(placement: Placement, screen: Point, noSnap: boolean): boolean {
     const hit = this.layout.pageAtPoint(screenToDoc(this.view, screen));
-    // 这一页连添加都不行时不放，放置状态留着，可以点别的页
-    if (!hit || this.refuseAdd(hit.index)) return false;
+    if (!hit) return false;
     let at = hit.local;
     const snap = this.dropSnap(noSnap);
     if (snap) {
@@ -3012,12 +3064,25 @@ export class CanvasController {
       const snapped = snapPoint(snap.targets(hit.index, []), point, snap);
       at = { x: snapped.x - page.x, y: snapped.y - page.y };
     }
+    const later = () => {
+      if (!this.disposed && this.putComponent(placement, hit.index, at)) {
+        this.store.getState().setPlacing(null);
+      }
+    };
+    return (
+      mayAddOnPage(this.store, this.documentId, hit.index, later) &&
+      this.putComponent(placement, hit.index, at)
+    );
+  }
+
+  /** 在第 `page` 页的 `at`（页面坐标）放下：组件，或者置入的图片（只放在选它时的那份文档里）。放了返回 true。 */
+  private putComponent(placement: Placement, page: number, at: Point): boolean {
     if (typeof placement === 'string') {
-      if (this.editor) this.editor.placeComponent(hit.index, placement, at);
-      else this.store.getState().placeComponent(this.documentId, hit.index, placement, at);
+      if (this.editor) this.editor.placeComponent(page, placement, at);
+      else this.store.getState().placeComponent(this.documentId, page, placement, at);
     } else {
       if (placement.documentId !== this.documentId || !this.editor?.placeImage) return false;
-      this.editor.placeImage(hit.index, placement.file, at, placement.kind);
+      this.editor.placeImage(page, placement.file, at, placement.kind);
     }
     this.invalidate();
     return true;
@@ -3647,7 +3712,8 @@ export class CanvasController {
       options: this.store.getState().toolOptions,
       shapeKind: this.store.getState().shapeSettings.shape,
       expand: (ids) => this.units(ids),
-      addBlocked: (page) => addBlockedReason(this.document, page),
+      addBlocked: (page) => addBlockedByPage(this.document, page),
+      ...(doc?.permissions ? { permissions: doc.permissions } : {}),
       ...(doc
         ? {
             limits: {
@@ -3773,6 +3839,19 @@ export class CanvasController {
         case 'status':
           state.setStatusMessage(effect.message, 'warning');
           break;
+        case 'askPermission': {
+          if (this.commitOnly) break;
+          // 弹出密码框以后，这一下的抬起画布收不到
+          this.pointerDown = false;
+          const { need, page, resume } = effect;
+          const later =
+            resume &&
+            (() => {
+              if (!this.disposed) this.applyEffects([resume]);
+            });
+          permitted(this.store, this.documentId, need, later, { pages: [page] });
+          break;
+        }
         case 'deleteObjects':
           // 选中的里有骑缝章的分片时先问用户（外壳弹确认框），回答之前什么也不删；
           // 问的时候对象还在，工具临时记着的“删掉之后的选区”作废，免得取消之后再按一次 Delete 没有反应
@@ -3960,6 +4039,23 @@ export class CanvasController {
     this.cursor = cursor;
     this.overlayCanvas.style.cursor = cursor;
   }
+}
+
+/**
+ * 一页上的填写顺序现在能动什么：字段按顺序的编号、改不了的（只能叠加内容的页上原有的组件：不给它们编号）、这些改不了
+ * 的里有没有带着编号的（有的话这一页的顺序整个动不了）。
+ */
+function orderState(page: PageSnapshot): {
+  readonly fields: string[];
+  readonly frozen: ReadonlySet<string>;
+  readonly numbered: boolean;
+} {
+  const originals = page.overlayOnly ? page.objects.filter((o) => isField(o) && !o.added) : [];
+  return {
+    fields: fieldsInOrder(page.objects).map((object) => object.id),
+    frozen: new Set(originals.map((o) => o.id)),
+    numbered: originals.some((o) => o.component!.field?.tab !== undefined),
+  };
 }
 
 /** 标注里的长度：mm，两位小数；舍到零的极小负数不写成“-0.00”。 */

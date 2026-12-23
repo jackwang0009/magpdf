@@ -17,7 +17,7 @@ use std::sync::{Mutex, PoisonError};
 
 use magpdf_ipc::messages::{
     DocInfo, ErrorCode, ExportFormat, ExportOriginalParams, ImageSource, ObjExportImageParams,
-    ObjImageSourceParams, OriginalExported, RpcError, method,
+    ObjImageSourceParams, OriginalExported, PermissionNeed, RpcError, method,
 };
 use serde::Serialize;
 use tauri::WebviewWindow;
@@ -74,6 +74,8 @@ pub(crate) async fn export_original(
 ) -> Result<Option<OriginalExported>, RpcError> {
     // 问引擎、等用户选位置之后还要再请引擎动手：认住文档（[`crate::doc_pin`]）
     let (pin, doc) = shell.pin(params.doc_id)?;
+    // 作者不许复制内容的现在就报
+    doc.require(&[PermissionNeed::Copy])?;
     let question = ObjImageSourceParams {
         doc_id: params.doc_id,
         id: params.id,
@@ -152,6 +154,7 @@ mod tests {
             draft: None,
             signed: None,
             encrypted: None,
+            permissions: None,
         }
     }
 

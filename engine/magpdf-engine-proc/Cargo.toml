@@ -39,5 +39,9 @@ rmp-serde.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
 
+[dev-dependencies]
+# 端到端测试按规范生成加密的 PDF（`tests/encrypted_pdf`）。版本和 aes-gcm 带进来的是同一个
+aes = { version = "0.9", default-features = false }
+
 [lints]
 workspace = true

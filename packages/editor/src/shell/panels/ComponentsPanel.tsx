@@ -8,7 +8,7 @@ import { IMAGE_FILE_ACCEPT } from '../../document/imageFile';
 import type { ImageKind } from '../../document/types';
 import { format, t } from '../../i18n';
 import { activeDocument, editorStore, useEditorStore } from '../../store/editorStore';
-import { refuseEverywhere } from '../../store/pageAccess';
+import { mayAddSomewhere } from '../../store/pageAccess';
 import { useEditorHost } from '../editorHost';
 import { SeamSealDialog } from '../SeamSealDialog';
 import { useShellCommands } from '../shellContext';
@@ -152,12 +152,14 @@ function ShapeButton({ shape }: { readonly shape: 'line' | 'rect' }) {
       aria-pressed={active}
       draggable={enabled}
       onClick={() => {
-        // 哪一页都画不上的，不换到形状工具
-        if (refuseEverywhere(editorStore, documentId)) return;
-        const state = editorStore.getState();
-        state.setPlacing(null);
-        state.setShapeSettings({ shape });
-        state.setTool('shape');
+        const pick = () => {
+          const state = editorStore.getState();
+          state.setPlacing(null);
+          state.setShapeSettings({ shape });
+          state.setTool('shape');
+        };
+        // 哪一页都画不上的不换到形状工具；不许修改的先要权限密码，输对了接着换
+        if (mayAddSomewhere(editorStore, documentId, pick)) pick();
       }}
       onDragStart={(event) => {
         event.dataTransfer.setData(COMPONENT_DRAG_TYPE, shape);
@@ -187,8 +189,12 @@ function ComponentButton({ id }: { readonly id: ComponentId }) {
       aria-pressed={kind ? active : undefined}
       draggable={kind !== null}
       onClick={() => {
-        if (active) setPlacing(null);
-        else if (!refuseEverywhere(editorStore, documentId)) setPlacing(kind);
+        if (active) {
+          setPlacing(null);
+          return;
+        }
+        const pick = () => setPlacing(kind);
+        if (mayAddSomewhere(editorStore, documentId, pick)) pick();
       }}
       onDragStart={(event) => {
         if (kind) {
@@ -253,8 +259,12 @@ function ImageButton({ kind }: { readonly kind: ImageKind }) {
         disabled={!enabled}
         aria-pressed={active}
         onClick={() => {
-          if (active) editorStore.getState().setPlacing(null);
-          else if (!refuseEverywhere(editorStore, documentId)) input.current?.click();
+          if (active) {
+            editorStore.getState().setPlacing(null);
+            return;
+          }
+          const pick = () => input.current?.click();
+          if (mayAddSomewhere(editorStore, documentId, pick)) pick();
         }}
       >
         <ComponentPreview id={kind} />
@@ -312,10 +322,12 @@ function SeamSealButton() {
         aria-haspopup="dialog"
         onClick={() => {
           if (!documentId || !enabled) return;
-          if (refuseEverywhere(editorStore, documentId)) return;
-          // 正在编辑的文字先交掉，和别的对话框一样
-          canvasRegistry.get(documentId)?.commitTextEdit();
-          setOpenFor(documentId);
+          const open = () => {
+            // 正在编辑的文字先交掉，和别的对话框一样
+            canvasRegistry.get(documentId)?.commitTextEdit();
+            setOpenFor(documentId);
+          };
+          if (mayAddSomewhere(editorStore, documentId, open)) open();
         }}
       >
         <ComponentPreview id="seamseal" />

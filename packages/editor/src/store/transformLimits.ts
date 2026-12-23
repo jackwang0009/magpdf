@@ -7,7 +7,7 @@ import { lookupObject } from '../document/groups';
 import type { PageObject } from '../document/types';
 import { t } from '../i18n';
 import type { DocumentState } from './editorStore';
-import { isFrozenObject, readOnlyReason } from './pageAccess';
+import { isFrozenObject, unmodifiableReason } from './pageAccess';
 
 function isBarcode(object: PageObject): boolean {
   const kind = object.component?.kind;
@@ -31,13 +31,20 @@ const cache = new WeakMap<
   {
     readonly snapshot: DocumentState['snapshot'];
     readonly locked: unknown;
+    readonly permissions: unknown;
     readonly value: Reasons;
   }
 >();
 
 function reasons(doc: DocumentState, ids: readonly string[]): Reasons {
   const cached = cache.get(ids);
-  if (cached?.snapshot === doc.snapshot && cached.locked === doc.locked) return cached.value;
+  if (
+    cached?.snapshot === doc.snapshot &&
+    cached.locked === doc.locked &&
+    cached.permissions === doc.permissions
+  ) {
+    return cached.value;
+  }
   const session = new Set(doc.locked ?? []);
   let move: string | null = null;
   let distort: string | null = null;
@@ -47,8 +54,8 @@ function reasons(doc: DocumentState, ids: readonly string[]): Reasons {
     if (!found) continue;
     const { object, page } = found;
     if (object.locked || session.has(id)) move ??= t.transform.locked;
-    else if (isFrozenObject(page, object)) {
-      move ??= readOnlyReason(page) ?? t.transform.overlayOnly;
+    else if (isFrozenObject(doc, page, object)) {
+      move ??= unmodifiableReason(doc, page) ?? t.transform.overlayOnly;
     }
     if (isBarcode(object)) {
       distort ??= t.transform.barcodeNoDistort;
@@ -56,11 +63,12 @@ function reasons(doc: DocumentState, ids: readonly string[]): Reasons {
     }
   }
   const value = { move, distort, uniform };
-  cache.set(ids, { snapshot: doc.snapshot, locked: doc.locked, value });
+  const { snapshot, locked, permissions } = doc;
+  cache.set(ids, { snapshot, locked, permissions, value });
   return value;
 }
 
-/** 移动、缩放为什么做不了（锁定的、只能添加内容的页上原有的）；能做是 null。 */
+/** 移动、缩放为什么做不了（锁定的、只能添加内容的页上原有的、整份文档不许修改）；能做是 null。 */
 export function moveReason(doc: DocumentState, ids: readonly string[]): string | null {
   return reasons(doc, ids).move;
 }

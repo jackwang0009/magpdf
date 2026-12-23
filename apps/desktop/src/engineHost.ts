@@ -91,6 +91,8 @@ export function createEngineHost(): EngineSession | null {
       open: (token, password) => invoke<DocInfo>('open_with_password', { token, password }),
       cancel: (token) => invoke('cancel_password', { token }),
     },
+    // 解开权限限制（方案 9.4）：权限密码只经过这里，主进程记在内存里
+    unlockDocument: (docId, password) => invoke<DocInfo>('unlock_document', { docId, password }),
     recoverableDocuments: () => invoke<RecoverableDocument[]>('recoverable_documents'),
     recoverDocuments: (ids) => invoke<DocInfo[]>('recover_documents', { ids }),
     // 主进程弹对话框、记下选的地方；界面写完保存时要写的文字层，再让主进程存到那里

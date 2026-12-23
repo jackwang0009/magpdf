@@ -222,6 +222,9 @@ pub enum EditError {
     /// 要插入页面的那份文件打不开（不存在、要密码、坏了）。
     #[error("要插入的文件打不开：{0}")]
     Source(pdfium_sys::Error),
+    /// 要插入页面的那份文件作者不许复制内容。
+    #[error("作者不允许复制要插入的文件的内容")]
+    SourceProtected,
     #[error("历史记录只有 {total} 步，跳不到第 {applied} 步")]
     NoHistoryStep { applied: usize, total: usize },
     /// 要挪的对象和要越过的对象在页面的不同内容流里，PDFium 写不出新的先后（见 `Session::order_written`）。
@@ -1884,6 +1887,10 @@ impl<'lib> Session<'lib> {
             )));
         }
         let source = Document::load_shared(self.lib, bytes, None).map_err(EditError::Source)?;
+        // 把它的页插进来是复制它的内容，要那一份自己许可复制（《接口协议》12.1）
+        if !crate::permissions::of(&source).copy {
+            return Err(EditError::SourceProtected);
+        }
         // 那份文件里有改了会画坏的东西时用补好的那一份，保真校验也和它比
         let (source, blocked) = crate::prepare::imported(self.lib, source);
         let count = source.page_count();

@@ -31,13 +31,14 @@ use magpdf_engine::fonts::{FontCache, PageFont};
 use magpdf_engine::image_component::{ImageAsset, ImageKind, SealPicture, SeamEdge};
 use magpdf_engine::ocr_layer::OcrLayer;
 use magpdf_engine::overlay::{self, Base, BaseCut, BasePreview, OverlayError};
+use magpdf_engine::permissions;
 use magpdf_engine::save::{SaveError, write_replacing};
 use magpdf_engine::scan_page::PageKind;
 use magpdf_engine::split::{self, Detected};
 use magpdf_ipc::messages::{
     BuiltinTemplate, CheckboxParams, Color, ComponentParamValue, ComponentParams, DocInfo,
-    ExportFormat, ImageSource, MAX_BLANK_PAGES, MAX_BLANK_SIDE_PT, ObjectColors, OverlayBasePage,
-    PickedColor, PrintCheck, PrintLayoutCalibrationParams, PrintLayoutCheckParams,
+    DocPermissions, ExportFormat, ImageSource, MAX_BLANK_PAGES, MAX_BLANK_SIDE_PT, ObjectColors,
+    OverlayBasePage, PickedColor, PrintCheck, PrintLayoutCalibrationParams, PrintLayoutCheckParams,
     PrintLayoutPreviewParams, PrintPreview, SaveMode, TemplatePreview, TransformLabel, UsedColor,
 };
 use magpdf_print::barcode::{CheckError, check_page};
@@ -88,6 +89,12 @@ pub enum EngineError {
     NoDocument { doc_id: u32 },
     #[error("页面 {page_id} 不存在（文档 {doc_id}）")]
     NoPage { doc_id: u32, page_id: u32 },
+    /// `doc.unlock`：密码不对，或者是打开密码不是权限密码。
+    #[error("不是这份文档的权限密码")]
+    NotOwner,
+    /// 别的文件（插页的源文件、套打的底图）作者不许复制内容，里面是称呼它的话（见 [`protected_file`]）。
+    #[error("作者不允许复制{0}的内容")]
+    Protected(String),
     /// 打开失败。`with_password` 记下请求里有没有带密码，用来区分“需要密码”和“密码错误”。
     #[error("打开文档失败：{error}")]
     Open {
@@ -546,6 +553,17 @@ pub enum Job {
     ListDocs {
         reply: oneshot::Sender<Vec<DocInfo>>,
     },
+    /// 这份文档现在许可做什么（见 [`crate::permissions`]）。
+    Permissions {
+        doc_id: u32,
+        reply: Reply<DocPermissions>,
+    },
+    /// `doc.unlock`（见 [`PdfiumState::unlock`]）。
+    Unlock {
+        doc_id: u32,
+        owner_password: String,
+        reply: Reply<DocInfo>,
+    },
     /// 关闭文档；应答是否找到了这份文档。
     CloseDoc {
         doc_id: u32,
@@ -978,6 +996,28 @@ impl EngineHandle {
             return Vec::new();
         }
         rx.await.unwrap_or_default()
+    }
+
+    /// 这份文档现在许可做什么：用权限密码解开过的什么都许可。
+    pub async fn permissions(
+        &self,
+        doc_id: u32,
+    ) -> std::result::Result<DocPermissions, EngineError> {
+        self.ask(|reply| Job::Permissions { doc_id, reply }).await
+    }
+
+    /// 用权限密码解开作者的限制（[`PdfiumState::unlock`]），返回这份文档现在的样子。
+    pub async fn unlock(
+        &self,
+        doc_id: u32,
+        owner_password: String,
+    ) -> std::result::Result<DocInfo, EngineError> {
+        self.ask(|reply| Job::Unlock {
+            doc_id,
+            owner_password,
+            reply,
+        })
+        .await
     }
 
     /// 关闭文档。返回 `false` 表示没有这份文档。
@@ -1828,6 +1868,16 @@ impl PdfiumState {
             Job::ListDocs { reply } => {
                 let _ = reply.send(self.docs.iter().map(info).collect());
             }
+            Job::Permissions { doc_id, reply } => {
+                let _ = reply.send(self.find(doc_id).map(|d| d.permissions));
+            }
+            Job::Unlock {
+                doc_id,
+                owner_password,
+                reply,
+            } => {
+                let _ = reply.send(self.unlock(doc_id, &owner_password));
+            }
             Job::CloseDoc { doc_id, reply } => {
                 let before = self.docs.len();
                 self.docs.retain(|d| d.doc_id != doc_id);
@@ -2286,6 +2336,8 @@ impl PdfiumState {
             session.set_history_limit(limit);
         }
         session.remember_password(password);
+        // 用权限密码打开的，这里就什么都许可了
+        let permissions = permissions::of(session.document());
         let from_snapshot = snapshot.is_some();
         let entry = OpenDoc {
             doc_id,
@@ -2298,11 +2350,44 @@ impl PdfiumState {
             snapshot_version: from_snapshot.then_some(session.version()),
             last_snapshot: None,
             fonts: FontCache::default(),
+            permissions,
             session,
         };
         let info = info(&entry);
         self.docs.push(entry);
         Ok(info)
+    }
+
+    /// `doc.unlock`（《接口协议》12.1）：拿这份文档打开时的原始字节带这个密码另开一份核对，开出来什么都许可才算数，
+    /// 核对完就关掉。只记下“解开了”：这份文档（修改、撤销记录、版本、对象编号、存盘用的密钥）一样不动。
+    /// 本来就没有限制的直接返回。
+    fn unlock(
+        &mut self,
+        doc_id: u32,
+        owner_password: &str,
+    ) -> std::result::Result<DocInfo, EngineError> {
+        let lib = self.lib;
+        let d = self.find_mut(doc_id)?;
+        if d.permissions != DocPermissions::ALL {
+            // C 字符串里不能有 NUL，这样的密码一定不对
+            if owner_password.contains('\0') {
+                return Err(EngineError::NotOwner);
+            }
+            let copy = match d.session.document().reopen(lib, Some(owner_password)) {
+                Some(copy) => copy.map_err(|error| EngineError::Open {
+                    error,
+                    with_password: true,
+                })?,
+                // 没有原始字节的新建文档不会有限制，到不了这里
+                None => return Err(EngineError::NotOwner),
+            };
+            // 打开密码也开得出来，但开出来的还是有限制的
+            if permissions::of(&copy) != DocPermissions::ALL {
+                return Err(EngineError::NotOwner);
+            }
+            d.permissions = DocPermissions::ALL;
+        }
+        Ok(info(d))
     }
 
     fn create_blank(
@@ -2409,7 +2494,10 @@ impl PdfiumState {
     ) -> std::result::Result<(), EngineError> {
         let bytes = overlay::read_base_file(std::path::Path::new(source))?;
         let base = Base::open(self.lib, bytes)?;
-        let made = overlay::create(self.lib, &base, cut)?;
+        let made = overlay::create(self.lib, &base, cut).map_err(|error| match error {
+            OverlayError::Protected => protected_file(std::path::Path::new(source), "底图文件"),
+            error => error.into(),
+        })?;
         write_replacing(std::path::Path::new(path), &made).map_err(SaveError::Io)?;
         Ok(())
     }
@@ -2770,7 +2858,12 @@ impl PdfiumState {
             EditOp::InsertFilePages { at, path, pages } => {
                 let bytes = std::fs::read(&path)
                     .map_err(|e| EditError::Source(pdfium_sys::Error::Io(e)))?;
-                session.insert_document_pages(at, Arc::new(bytes), pages.as_deref())?
+                session
+                    .insert_document_pages(at, Arc::new(bytes), pages.as_deref())
+                    .map_err(|error| match error {
+                        EditError::SourceProtected => protected_file(&path, "要插入的文件"),
+                        error => error.into(),
+                    })?
             }
             EditOp::MovePages { page_ids, to } => {
                 let pages = live_pages(session, doc_id, &page_ids)?;
@@ -3113,6 +3206,8 @@ struct OpenDoc {
     last_snapshot: Option<Instant>,
     /// 每页用到的字体（`font.document`），页面内容变了就作废（[`PdfiumState::forget_fonts`]）。
     fonts: FontCache,
+    /// 现在许可做什么：打开时照 PDFium 说的，`doc.unlock` 解开后什么都许可。
+    permissions: DocPermissions,
 }
 
 impl OpenDoc {
@@ -3357,6 +3452,14 @@ impl PdfiumState {
     }
 }
 
+/// 别的文件作者不许复制内容：用它的文件名称呼它（不带目录），拿不到文件名时说 `what`。
+fn protected_file(path: &std::path::Path, what: &str) -> EngineError {
+    let name = path
+        .file_name()
+        .map(|name| format!("“{}”", name.to_string_lossy()));
+    EngineError::Protected(name.unwrap_or_else(|| what.to_owned()))
+}
+
 /// 标签页上显示的文件名。
 fn title_of(path: &str) -> String {
     std::path::Path::new(path)
@@ -3383,6 +3486,7 @@ fn info(d: &OpenDoc) -> DocInfo {
         draft: d.draft.then_some(true),
         signed: (doc.signature_count() > 0).then_some(true),
         encrypted: doc.is_encrypted().then_some(true),
+        permissions: (d.permissions != DocPermissions::ALL).then_some(d.permissions),
     }
 }
 

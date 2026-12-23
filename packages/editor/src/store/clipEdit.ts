@@ -9,7 +9,7 @@ import type { DocumentEditor } from '../document/documentEditor';
 import type { PageObject } from '../document/types';
 import { format, t } from '../i18n';
 import type { DocumentState, EditorStore } from './editorStore';
-import { isFrozenObject, readOnlyReason } from './pageAccess';
+import { isFrozenObject, unmodifiableReason } from './pageAccess';
 
 /** 能不能用形状剪切：能时是拿哪个对象当形状、剪哪几个，不能时是给用户看的原因。 */
 export type ClipPlan =
@@ -44,15 +44,19 @@ function findAll(doc: DocumentState, ids: readonly string[]): Found[] {
 
 /**
  * 这几个对象能不能改，和别的修改命令一样：锁定、隐藏、套打底图、只能添加内容的页上原有的对象都不行（本次新加的
- * 可以）。能改时是 null。
+ * 可以），整份文档不许修改也不行。能改时是 null。
  */
 function editBlocked(doc: DocumentState, found: readonly Found[]): string | null {
   const locked = new Set([...(doc.locked ?? []), ...(doc.hidden ?? [])]);
   if (found.some(({ object }) => object.locked || object.backdrop || locked.has(object.id))) {
     return t.clip.locked;
   }
-  const frozen = found.find(({ object, page }) => isFrozenObject(doc.snapshot.pages[page], object));
-  return frozen ? (readOnlyReason(doc.snapshot.pages[frozen.page]) ?? t.clip.overlayOnly) : null;
+  const frozen = found.find(({ object, page }) =>
+    isFrozenObject(doc, doc.snapshot.pages[page], object),
+  );
+  return frozen
+    ? (unmodifiableReason(doc, doc.snapshot.pages[frozen.page]) ?? t.clip.overlayOnly)
+    : null;
 }
 
 /**

@@ -98,6 +98,7 @@ import type {
   PageMoveParams,
   PageRotateParams,
   PageSetCropBoxParams,
+  PermissionNeed,
   PickedColor,
   PrintCalibrateParams,
   PrintCheck,
@@ -224,7 +225,13 @@ import type {
 } from '../shell/editorHost';
 import type { SettingsHost } from '../settings';
 import type { EditorStore, StatusAction, StatusTone } from '../store/editorStore';
-import { addBlockedOnPages, isFrozenObject, pageReason, readOnlyReason } from '../store/pageAccess';
+import {
+  addBlockedOnPages,
+  documentRestriction,
+  isFrozenByPage,
+  pageReason,
+  readOnlyReason,
+} from '../store/pageAccess';
 import { EngineTileProvider } from './engineTileProvider';
 import { jobWords } from './jobWords';
 import { engineIds, objectId, pageOfObject } from './objectIds';
@@ -410,6 +417,11 @@ export interface EngineSessionOptions {
   readonly exitApp?: () => void;
   /** 打开有密码的文档（《交互设计》6.9）。不给就不问密码。 */
   readonly passwords?: PasswordCommands;
+  /**
+   * 用权限密码解开一份文档的限制（`unlock_document`，方案 9.4）：主进程请引擎核对（`doc.unlock`），对了记下密码、返回
+   * 没有限制的 `DocInfo`。密码不对时以 `E_PASSWORD_WRONG` 拒绝。不给就解不开。
+   */
+  readonly unlockDocument?: (docId: number, password: string) => Promise<DocInfo>;
 }
 
 /**
@@ -561,6 +573,8 @@ export class EngineSession implements EditorHost {
   readonly recovery?: RecoveryHost;
   /** 打开有密码的文档时问密码（见 {@link EditorHost.passwords}）。没给主进程命令时没有。 */
   readonly passwords?: PasswordHost;
+  /** 用权限密码解开限制（见 {@link EditorHost.unlockDocument}）。没给主进程命令时没有。 */
+  readonly unlockDocument?: (documentId: string, password: string) => Promise<void>;
   /** 等着输密码的，按号 */
   private readonly passwordRequests = new Map<number, PasswordRequest>();
   private readonly passwordListeners = new Set<(request: PasswordRequest) => void>();
@@ -636,6 +650,11 @@ export class EngineSession implements EditorHost {
         basePage: overlayBasePage,
         create: async (cut) => this.adopt(await createOverlay(cut)),
       };
+    }
+    const { unlockDocument } = options;
+    if (unlockDocument) {
+      this.unlockDocument = (documentId, password) =>
+        this.unlock(documentId, password, unlockDocument);
     }
     const { openDroppedFiles, insertPagesFromFile, extractPages } = options;
     if (openDroppedFiles) {
@@ -952,6 +971,11 @@ export class EngineSession implements EditorHost {
     const blocked = addBlockedOnPages(doc, skipped);
     const note = blocked === null ? null : format(t.ocr.layerSkipped, { blocked });
     if (pending.length === 0) return { layers: 0, skipped: note };
+    // 整份文档不许修改：一页也写不进去
+    const restricted = documentRestriction(doc, 'modify');
+    if (restricted !== null) {
+      return { layers: 0, skipped: format(t.ocr.layerSkipped, { blocked: restricted }) };
+    }
     const previous = pending.map(({ page }) => page.ocrLayerVersion);
     try {
       await this.command(document, METHOD.OCR_APPLY_LAYERS, (docId, baseVersion) => {
@@ -1205,17 +1229,14 @@ export class EngineSession implements EditorHost {
     }
     const pageIds = indices.map((index) => document.pages[index]!.pageId);
     return new Promise((done) => {
-      this.enqueue(document, indices, async () => {
-        try {
-          const result = await this.command(document, METHOD.PAGE_DELETE, (docId, baseVersion) => {
-            const params: PageDeleteParams = { docId, baseVersion, pageIds };
-            return params;
-          });
-          await this.pagesAt(document, result.version);
-        } finally {
-          done();
-        }
+      const remove = this.explicitly(document, async () => {
+        const result = await this.command(document, METHOD.PAGE_DELETE, (docId, baseVersion) => {
+          const params: PageDeleteParams = { docId, baseVersion, pageIds };
+          return params;
+        });
+        await this.pagesAt(document, result.version);
       });
+      this.enqueue(document, indices, () => remove().finally(done));
     });
   }
 
@@ -1441,6 +1462,24 @@ export class EngineSession implements EditorHost {
     });
   }
 
+  /**
+   * 用权限密码解开限制（见 {@link EditorHost.unlockDocument}）。核对期间引擎重启过的话不动界面：重启之后主进程按记下
+   * 的密码补开，限制跟着 `engine.restored` 换。
+   */
+  private async unlock(
+    documentId: string,
+    password: string,
+    unlockDocument: NonNullable<EngineSessionOptions['unlockDocument']>,
+  ): Promise<void> {
+    const document = this.documents.get(documentId);
+    if (!document) throw new Error(t.host.cannotEdit);
+    const { docId } = document;
+    if (docId === null) throw new Error(t.imageEdit.engineRestarting);
+    const info = await unlockDocument(docId, password);
+    if (this.documents.get(documentId) !== document || document.docId !== docId) return;
+    this.store.getState().setProtection(documentId, info);
+  }
+
   private checkBatch(documentId: string, params?: BatchParams): Promise<BatchCheckResult> {
     return this.afterEdits(documentId, (docId) =>
       this.transport.request<BatchCheckResult>(METHOD.BATCH_CHECK, { docId, ...params }),
@@ -1454,7 +1493,7 @@ export class EngineSession implements EditorHost {
   ): Promise<void> {
     const jobId = await this.afterEdits(documentId, (docId) =>
       start(docId, params.total, params.start, params.step),
-    );
+    ).catch((error: unknown) => this.rethrowRefused(documentId, error));
     this.track(jobId, 'batchSerial', params.total);
   }
 
@@ -1495,7 +1534,7 @@ export class EngineSession implements EditorHost {
         margins: grid.margins,
         labelSize: grid.labelSize ? [grid.labelSize[0], grid.labelSize[1]] : null,
       }),
-    );
+    ).catch((error: unknown) => this.rethrowRefused(documentId, error));
     this.track(jobId, 'splitGrid', pageIds.length * grid.cols * grid.rows);
   }
 
@@ -1669,7 +1708,7 @@ export class EngineSession implements EditorHost {
       documentId,
       (docId) => start({ docId, pageIds, settings, ...this.hiddenParam(documentId) }),
       t.print.unavailable,
-    );
+    ).catch((error: unknown) => this.rethrowRefused(documentId, error));
     if (jobId === null) return false;
     this.track(jobId, 'print', pageIds.length);
     return true;
@@ -1704,7 +1743,7 @@ export class EngineSession implements EditorHost {
           backdrop: request.backdrop,
         }),
       t.exportImages.unavailable,
-    );
+    ).catch((error: unknown) => this.rethrowRefused(documentId, error));
     if (started) this.track(started.jobId, 'exportImages', started.files);
     return started;
   }
@@ -1729,7 +1768,9 @@ export class EngineSession implements EditorHost {
     }
     const docId = document.docId;
     if (docId === null) throw new Error(t.imageEdit.engineRestarting);
-    return start({ docId, id: target });
+    return start({ docId, id: target }).catch((error: unknown) =>
+      this.rethrowRefused(documentId, error),
+    );
   }
 
   /**
@@ -1910,12 +1951,17 @@ export class EngineSession implements EditorHost {
             .getState()
             .setStatusMessage(format(t.host.extracted, { n: chosen.length, name: result.title }));
         } catch (error) {
-          this.notify(
-            'error',
-            isEngineRestarted(error)
-              ? t.host.extractRestarted
-              : format(t.host.extractFailed, { reason: describeError(error) }),
-          );
+          if (isPermissionRefusal(error)) {
+            this.promptRefused(documentId, error);
+            this.store.getState().setStatusMessage(error.message, 'warning');
+          } else {
+            this.notify(
+              'error',
+              isEngineRestarted(error)
+                ? t.host.extractRestarted
+                : format(t.host.extractFailed, { reason: describeError(error) }),
+            );
+          }
         } finally {
           done(extracted);
         }
@@ -2255,7 +2301,7 @@ export class EngineSession implements EditorHost {
     const page = this.pageSnapshot(document, index);
     if (!page?.overlayOnly) return false;
     return ids.some((id) =>
-      isFrozenObject(
+      isFrozenByPage(
         page,
         page.objects.find((object) => object.id === id),
       ),
@@ -2745,6 +2791,7 @@ export class EngineSession implements EditorHost {
         const message = isReadOnlyRefusal(error) ? error.message : t.seam.deleteAllRefused;
         this.store.getState().setStatusMessage(message, 'warning');
       }
+      this.promptRefused(document.id, error);
       throw error;
     }
   }
@@ -2771,7 +2818,7 @@ export class EngineSession implements EditorHost {
     this.enqueue(
       document,
       [],
-      async () => {
+      this.explicitly(document, async () => {
         const result = await this.command<CompPlaceResult>(
           document,
           METHOD.COMP_PLACE,
@@ -2789,7 +2836,7 @@ export class EngineSession implements EditorHost {
         );
         this.selectPlacedObject(document, document.pages.indexOf(page), result.compId);
         feedback?.done?.();
-      },
+      }),
       feedback,
       [index],
     );
@@ -2807,7 +2854,7 @@ export class EngineSession implements EditorHost {
     this.enqueue(
       document,
       [],
-      async () => {
+      this.explicitly(document, async () => {
         const data = await imageFileData(file);
         const result = await this.command<CompPlaceResult>(
           document,
@@ -2826,7 +2873,7 @@ export class EngineSession implements EditorHost {
           },
         );
         this.selectPlacedObject(document, document.pages.indexOf(page), result.compId);
-      },
+      }),
       undefined,
       [index],
     );
@@ -2855,7 +2902,7 @@ export class EngineSession implements EditorHost {
     this.enqueue(
       document,
       [],
-      async () => {
+      this.explicitly(document, async () => {
         const result = await this.command<CompPlaceResult>(
           document,
           METHOD.EDIT_INSERT_SHAPE,
@@ -2881,7 +2928,7 @@ export class EngineSession implements EditorHost {
         );
         this.selectPlacedObject(document, document.pages.indexOf(page), result.compId);
         feedback?.done?.();
-      },
+      }),
       feedback,
       [index],
     );
@@ -3557,7 +3604,9 @@ export class EngineSession implements EditorHost {
     this.enqueue(
       document,
       [],
-      async () => feedback.done?.(await this.copy(document, found.page, found.targets)),
+      this.explicitly(document, async () =>
+        feedback.done?.(await this.copy(document, found.page, found.targets)),
+      ),
       feedback,
     );
   }
@@ -3652,7 +3701,7 @@ export class EngineSession implements EditorHost {
     this.enqueue(
       document,
       [index],
-      async () => {
+      this.explicitly(document, async () => {
         feedback.copied(await this.copy(document, page, targets));
         const gone = new Set(targets);
         this.patchObjects(
@@ -3677,7 +3726,7 @@ export class EngineSession implements EditorHost {
           throw error;
         });
         feedback.done();
-      },
+      }),
       feedback,
       withSeamGroup ? [] : [index],
     );
@@ -3699,7 +3748,7 @@ export class EngineSession implements EditorHost {
     this.enqueue(
       document,
       [],
-      async () => {
+      this.explicitly(document, async () => {
         const back = center ? await this.userSpace(document, page) : null;
         const user = center && back ? applyMatrix(back, center.x, center.y) : null;
         const result = await this.command<EditPasteResult>(
@@ -3718,7 +3767,7 @@ export class EngineSession implements EditorHost {
         );
         this.selectPlacedObjects(document, document.pages.indexOf(page), result.ids);
         feedback.done?.({ count: result.ids.length });
-      },
+      }),
       feedback,
       [index],
     );
@@ -3793,7 +3842,7 @@ export class EngineSession implements EditorHost {
     this.enqueue(
       document,
       [],
-      async () => {
+      this.explicitly(document, async () => {
         const data = await imageFileData(file);
         const at = imageTopLeft(center, data, size);
         const result = await this.command<CompPlaceResult>(
@@ -3813,7 +3862,7 @@ export class EngineSession implements EditorHost {
         );
         this.selectPlacedObject(document, document.pages.indexOf(page), result.compId);
         feedback.done?.();
-      },
+      }),
       feedback,
       [index],
     );
@@ -4107,7 +4156,7 @@ export class EngineSession implements EditorHost {
     this.enqueue(
       document,
       [],
-      async () => {
+      this.explicitly(document, async () => {
         const result = await this.command<EditSetTextResult>(
           document,
           METHOD.EDIT_SET_TEXT,
@@ -4127,7 +4176,7 @@ export class EngineSession implements EditorHost {
         if (scope === 'line') this.selectPlacedObjects(document, now, result.ids);
         const notice = await this.fontNotice(result);
         if (notice) this.store.getState().setStatusMessage(notice);
-      },
+      }),
       undefined,
       [index],
     );
@@ -4251,6 +4300,12 @@ export class EngineSession implements EditorHost {
       this.reportReadOnly(document, writes, error, feedback);
       return;
     }
+    // 权限不许（界面本该先拦住）：说引擎的那一句；明确的动作另外弹了密码框（`explicitly`）
+    if (isPermissionRefusal(error)) {
+      if (feedback) feedback.failed(error.message);
+      else this.store.getState().setStatusMessage(error.message, 'warning');
+      return;
+    }
     if (isRpcError(error) && error.code === ERROR_CODE.E_PAGE_OVERLAY_ONLY) {
       // 用户赶在后台的保真校验做完之前动了手。不弹框：对象回到原处，这一页的提示条随校验结论出现。
       // 引擎拒绝时通常已经把结论推送过来了；万一界面还不知道，点名问一次。
@@ -4297,6 +4352,25 @@ export class EngineSession implements EditorHost {
     else this.store.getState().setStatusMessage(message, 'warning');
   }
 
+  /** 明确的动作（双击改字、删除、复制粘贴、放组件……）：引擎按权限拒绝时弹权限密码框。错误照样往外抛。 */
+  private explicitly(
+    document: EngineDocument,
+    task: () => Promise<unknown>,
+  ): () => Promise<unknown> {
+    return () => task().catch((error: unknown) => this.rethrowRefused(document.id, error));
+  }
+
+  /** 引擎按权限拒绝（界面本该先拦住）：弹权限密码框。 */
+  private promptRefused(documentId: string, error: unknown): void {
+    if (!isPermissionRefusal(error)) return;
+    this.store.getState().requestPermission({ documentId, need: error.data.need });
+  }
+
+  private rethrowRefused(documentId: string, error: unknown): never {
+    this.promptRefused(documentId, error);
+    throw error;
+  }
+
   /** 请引擎马上校验这几页；结论走 `fidelity.result`。 */
   private askFidelity(document: EngineDocument, pages: readonly EnginePage[]): void {
     if (document.docId === null) return;
@@ -4325,6 +4399,8 @@ export class EngineSession implements EditorHost {
       case EVENT.ENGINE_RESTARTING:
         // 旧的 docId 全部作废，等 engine.restored 给新的（《接口协议》5.1）
         for (const document of this.documents.values()) document.docId = null;
+        // 密码框后面记着的那一步按旧的对象编号、页：不能接着做了
+        this.store.getState().dropPermissionResume();
         this.stopAutoCheck();
         break;
       case EVENT.ENGINE_RESTORED:
@@ -4578,6 +4654,8 @@ export class EngineSession implements EditorHost {
 
   /** 新引擎就绪了：按路径把手里的文档和新的 `docId` 对上，重新载入；对不上的关掉。 */
   private async onRestored(restored: EngineRestored): Promise<void> {
+    // 重启期间弹出的密码框记着的那一步，同样按旧的编号
+    this.store.getState().dropPermissionResume();
     const lost: string[] = [];
     let fromBackup = false;
     for (const document of [...this.documents.values()]) {
@@ -4678,6 +4756,20 @@ function overlayOnlyOf(
 /** 这几个对象在哪几页上（页序号，不重复）。 */
 function pagesOfObjects(ids: readonly string[]): number[] {
   return [...new Set(ids.flatMap((id) => pageOfObject(id) ?? []))];
+}
+
+/** 2006：作者的权限不许（方案 9.4），`message` 是写给用户看的，`data.need` 是缺哪一种。 */
+type PermissionRefusal = RpcError & { readonly data: { readonly need: PermissionNeed } };
+
+function isPermissionRefusal(error: unknown): error is PermissionRefusal {
+  if (!isRpcError(error) || error.code !== ERROR_CODE.E_PERMISSION_DENIED) return false;
+  const data = error.data;
+  return (
+    typeof data === 'object' &&
+    data !== null &&
+    !Array.isArray(data) &&
+    typeof data.need === 'string'
+  );
 }
 
 /** 3004 带着 `data.readOnly`：这一页连添加内容都不行，`message` 是写给用户看的原因（《接口协议》12.3）。 */

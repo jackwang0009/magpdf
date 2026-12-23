@@ -66,6 +66,9 @@ pub enum OverlayError {
     /// 页号、裁剪范围、比例、预览尺寸不合法。
     #[error("{0}")]
     Argument(String),
+    /// 底图文件作者不许复制内容：这一页要抄进新文档。
+    #[error("作者不允许复制底图文件的内容")]
+    Protected,
     #[error(transparent)]
     Pdfium(#[from] pdfium_sys::Error),
     #[error("补底图图层失败：{0}")]
@@ -382,6 +385,10 @@ fn exif_block(bytes: &[u8]) -> Option<&[u8]> {
 
 /// 做出一份一页的套打文档，返回它的字节：`base` 第 `cut.page` 页裁出 `cut.crop`、放大 `cut.scale` 倍，当底图。
 pub fn create(lib: &Library, base: &Base<'_>, cut: &BaseCut) -> Result<Vec<u8>, OverlayError> {
+    // 新文档不带原来的限制，所以要底图自己许可复制（《接口协议》12.1）；只看一眼（`Base::preview`）不拦
+    if !crate::permissions::of(&base.doc).copy {
+        return Err(OverlayError::Protected);
+    }
     let (width, height) = base.page_size(cut.page)?;
     let scale = cut.scale;
     if !SCALE_RANGE.contains(&scale) {

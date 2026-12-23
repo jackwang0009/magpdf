@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useStore } from 'zustand';
 import type { DockviewApi, IDockviewPanel } from 'dockview-react';
 import type { OverlayBase } from '@magpdf/protocol';
 import { cssVar } from '@magpdf/ui';
@@ -21,7 +22,7 @@ import {
   transformActive,
 } from '../store/editorStore';
 import type { EditorStore, ImageCropTarget } from '../store/editorStore';
-import { exportableSelection } from '../store/exportSelection';
+import { exportableSelection, openExportImages } from '../store/exportSelection';
 import { hiddenPerPage } from '../store/hiddenObjects';
 import {
   exportOriginalBlocked,
@@ -29,6 +30,7 @@ import {
   originalsAvailable,
 } from '../store/exportOriginal';
 import { editableImageSelection, replaceImage } from '../store/imageEdit';
+import { lowQualityPrint, permitted } from '../store/pageAccess';
 import { runViewAidCommand } from '../store/viewAidCommands';
 import type { CommandId } from '../tools/shortcuts';
 import {
@@ -234,6 +236,19 @@ export function EditorShell({
     readonly unsaved: boolean;
   } | null>(null);
   const settings = useStoreValue(store, (s) => s.settings);
+  /** 做某件事要先输权限密码（方案 9.4，见 `store/pageAccess` 的 `permitted`）；没有时是 null */
+  const permissionRequest = useStoreValue(store, (s) => s.permissionRequest);
+  const permissionName = useStoreValue(store, (s) =>
+    s.permissionRequest ? s.documents[s.permissionRequest.documentId]?.snapshot.name : undefined,
+  );
+  /** 密码输对了、框收起来以后接着做的那一步 */
+  const pendingResume = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    if (permissionRequest !== null) return;
+    const resume = pendingResume.current;
+    pendingResume.current = null;
+    resume?.();
+  }, [permissionRequest]);
   /** 删骑缝章的分片时要问用户的事（只删选中的，还是整枚都删）；没有时是 null */
   const seamDelete = useStoreValue(store, (s) => s.seamDeleteQuestion);
   /** 回答了删骑缝章的问题：撤掉问题，再照回答删（剪切时问的照回答剪切）。 */
@@ -710,7 +725,9 @@ export function EditorShell({
           const id = store.getState().activeDocumentId;
           if (id && host?.batch && host.documentEditor(id)) {
             canvasRegistry.get(id)?.commitTextEdit();
-            setBatchDocument(id);
+            // 批量生成改模板里的内容、再抄出好多份：修改、复制两样都要
+            const open = () => setBatchDocument(id);
+            if (permitted(store, id, ['modify', 'copy'], open)) open();
           }
           return true;
         }
@@ -721,22 +738,27 @@ export function EditorShell({
           const document = id ? state.documents[id] : undefined;
           if (!id || !document || !host?.print || !host.documentEditor(id)) return true;
           canvasRegistry.get(id)?.commitTextEdit();
-          const pages = document.snapshot.pages;
-          // 只取页面面板里明确选过的页（不是“没选过就是当前页”）：对话框里“选中的页”要选了不止一页才可选
-          const selected = (document.pageSelection ?? [])
-            .filter((page) => page < pages.length)
-            .sort((a, b) => a - b);
-          // 已经开着就不再开一个
-          setPrintTarget(
-            (open) =>
-              open ?? {
-                id,
-                pageCount: pages.length,
-                currentPage: Math.min(document.currentPage, Math.max(0, pages.length - 1)),
-                selected,
-                sizes: pages.map((page) => ({ width: page.width, height: page.height })),
-              },
-          );
+          const openPrint = () => {
+            const current = store.getState().documents[id];
+            if (!current) return;
+            const pages = current.snapshot.pages;
+            // 只取页面面板里明确选过的页（不是“没选过就是当前页”）：对话框里“选中的页”要选了不止一页才可选
+            const selected = (current.pageSelection ?? [])
+              .filter((page) => page < pages.length)
+              .sort((a, b) => a - b);
+            // 已经开着就不再开一个
+            setPrintTarget(
+              (open) =>
+                open ?? {
+                  id,
+                  pageCount: pages.length,
+                  currentPage: Math.min(current.currentPage, Math.max(0, pages.length - 1)),
+                  selected,
+                  sizes: pages.map((page) => ({ width: page.width, height: page.height })),
+                },
+            );
+          };
+          if (permitted(store, id, 'print', openPrint)) openPrint();
           return true;
         }
         case 'file.exportImages': {
@@ -750,9 +772,7 @@ export function EditorShell({
             .filter((page) => page < pages)
             .sort((a, b) => a - b);
           const currentPage = Math.min(document.currentPage, Math.max(0, pages - 1));
-          store
-            .getState()
-            .setExportTarget({ documentId: id, kind: 'pages', currentPage, selected });
+          openExportImages(store, { documentId: id, kind: 'pages', currentPage, selected });
           return true;
         }
         case 'object.exportImages': {
@@ -760,12 +780,11 @@ export function EditorShell({
           if (!id || !host?.exportImages || !host.documentEditor(id)) return true;
           canvasRegistry.get(id)?.commitTextEdit();
           // 交掉写的字之后再读：对象可能变了
-          const state = store.getState();
-          const document = state.documents[id];
+          const document = store.getState().documents[id];
           const found = exportableSelection(document, document?.selection ?? []);
           if (found) {
             const { page, ids } = found;
-            state.setExportTarget({ documentId: id, kind: 'objects', page, ids });
+            openExportImages(store, { documentId: id, kind: 'objects', page, ids });
           }
           return true;
         }
@@ -818,7 +837,7 @@ export function EditorShell({
             return page ? [{ width: page.width, height: page.height }] : [];
           });
           const fetch = host.pageThumbnail?.bind(host);
-          setSplitTarget({
+          const target = {
             id,
             pages,
             sizes,
@@ -827,7 +846,10 @@ export function EditorShell({
                   thumbnail: (width: number, height: number) => fetch(id, pages[0]!, width, height),
                 }
               : {}),
-          });
+          };
+          // 拆分把这几页抄成一份新文档：要复制
+          const open = () => setSplitTarget(target);
+          if (permitted(store, id, 'copy', open, { pages })) open();
           return true;
         }
         case 'text.recognizePage': {
@@ -1397,6 +1419,7 @@ export function EditorShell({
               }
               overlay={doc?.snapshot.id === printTarget.id && doc.snapshot.pages.some(hasBackdrop)}
               hiddenPerPage={doc?.snapshot.id === printTarget.id ? hiddenPerPage(doc) : []}
+              lowQuality={doc?.snapshot.id === printTarget.id && lowQualityPrint(doc)}
               initialPrinter={lastPrinter.current}
               onPrinterUsed={(printer) => {
                 lastPrinter.current = printer;
@@ -1520,6 +1543,23 @@ export function EditorShell({
               onCancel={() => store.getState().setSeamDeleteQuestion(null)}
             />
           ) : null}
+          {permissionRequest && permissionName !== undefined && host?.unlockDocument ? (
+            <DocumentPasswordDialog
+              key={`${permissionRequest.documentId}:${permissionRequest.need}`}
+              name={permissionName}
+              need={permissionRequest.need}
+              onSubmit={async (password) => {
+                const { documentId } = permissionRequest;
+                await host.unlockDocument!(documentId, password);
+                const now = store.getState().permissionRequest;
+                // 核对期间文档关了：框已经收了。引擎重启过：记着的那一步已经去掉了，只收框
+                if (now?.documentId !== documentId) return;
+                pendingResume.current = now.resume ?? null;
+                store.getState().clearPermissionRequest();
+              }}
+              onCancel={() => store.getState().clearPermissionRequest()}
+            />
+          ) : null}
           {askingPassword && passwords ? (
             <DocumentPasswordDialog
               key={askingPassword.token}
@@ -1578,13 +1618,15 @@ function sizeOf(element: HTMLElement | null): { width: number; height: number } 
   return element ? { width: element.clientWidth, height: element.clientHeight } : fallbackSize();
 }
 
+/**
+ * store 里的一项。用 `useStore`（外部 store 的订阅）而不是在 effect 里订阅：提交阶段里改了 store 也不会漏掉——权限密码
+ * 输对以后接着做的那一步就是在 effect 里做的。
+ */
 function useStoreValue<T>(
   store: EditorStore,
   selector: (state: ReturnType<EditorStore['getState']>) => T,
 ): T {
-  const [value, setValue] = useState(() => selector(store.getState()));
-  useEffect(() => store.subscribe((state) => setValue(selector(state))), [store, selector]);
-  return value;
+  return useStore(store, selector);
 }
 
 function useStoreDoc(store: EditorStore) {

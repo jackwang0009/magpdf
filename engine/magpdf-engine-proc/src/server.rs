@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::method_permissions::needs;
 use crate::ocr::Recognizer;
 use crate::ocr_cache::OcrCache;
 use crate::picture_out;
@@ -38,12 +39,12 @@ use magpdf_ipc::messages::{
     DocSnapshot, DocSnapshotParams, EchoParams, EditDeleteParams, EditExplodeFormParams,
     EditExplodeFormResult, EditInsertShapeParams, EditResult, EditSetStyleParams,
     EditSetTextParams, EditSetTextResult, EditTransformEachParams, EditTransformParams,
-    EditZOrderParams, ErrorCode, Fidelity, FidelityCheckParams, FidelityResult, HelloParams,
-    HelloResult, HistoryJumpParams, HistoryList, HistoryParams, JsonValue, LayerMode, OBJ_LIST_MAX,
-    ObjDetail, ObjDetailKind, ObjGetParams, ObjHitTestParams, ObjListParams, PageChange,
-    PageColors, PageInfo, PingParams, RenderTilesParams, RenderTilesResult, Request, RequestId,
-    Response, RoundtripParams, RoundtripResult, RpcError, SaveMode, StallParams, StyleDetail,
-    TextDetail, TileCoord, TileFetchParams, TileFetchResult, ZOrderOp, method,
+    EditZOrderParams, ErrorCode, ExtractPurpose, Fidelity, FidelityCheckParams, FidelityResult,
+    HelloParams, HelloResult, HistoryJumpParams, HistoryList, HistoryParams, JsonValue, LayerMode,
+    OBJ_LIST_MAX, ObjDetail, ObjDetailKind, ObjGetParams, ObjHitTestParams, ObjListParams,
+    PageChange, PageColors, PageInfo, PingParams, RenderTilesParams, RenderTilesResult, Request,
+    RequestId, Response, RoundtripParams, RoundtripResult, RpcError, SaveMode, StallParams,
+    StyleDetail, TextDetail, TileCoord, TileFetchParams, TileFetchResult, ZOrderOp, method,
 };
 use magpdf_ipc::shm::{self, Layout, MappedRegion};
 use magpdf_ipc::{PROTOCOL_VERSION, pipe, pump};
@@ -496,6 +497,38 @@ async fn dispatch(
     }
 }
 
+/// 入口查作者给的权限（[`crate::method_permissions`] 那张表）：请求里 `docId` 指的那份文档缺哪一样就报 2006。
+///
+/// 要查权限的方法都不在读循环里直接应答（[`answered_inline`]），而是交给按到达顺序一个一个处理的工作任务（见
+/// [`serve_connection`]），所以前面的 `doc.unlock` 做完了才查后面的请求。查和做之间还可能插进别的请求的只有
+/// `render.region`（内容到 PDFium 线程空闲时才画）。插进来也不要紧：一份文档的权限只会从受限变成解开，`docId` 不
+/// 重用，查过放行的不会又变成不许；插进来的内容（`page.insert` 别的文件）也要那份文件许可复制。
+async fn check_permissions(
+    engine: &Engine,
+    method_name: &str,
+    params: Option<&JsonValue>,
+) -> std::result::Result<(), RpcError> {
+    // 不认识的方法下面照样报“未知方法”
+    if needs(method_name, ExtractPurpose::default()).is_none_or(<[_]>::is_empty) {
+        return Ok(());
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Target {
+        doc_id: u32,
+        #[serde(default)]
+        purpose: ExtractPurpose,
+    }
+    let target: Target = decode(params)?;
+    let needs = needs(method_name, target.purpose).unwrap_or_default();
+    let permissions = engine
+        .engine
+        .permissions(target.doc_id)
+        .await
+        .map_err(map_engine_error)?;
+    permissions.require(needs)
+}
+
 /// 处理一条请求。返回 `Ok(None)` 表示没有要在这一轮直接返回的应答。
 async fn handle_request(
     engine: &Arc<Engine>,
@@ -504,6 +537,7 @@ async fn handle_request(
     params: Option<&JsonValue>,
     out: &mpsc::UnboundedSender<Outgoing>,
 ) -> std::result::Result<Option<Response>, RpcError> {
+    check_permissions(engine, method_name, params).await?;
     match method_name {
         method::OCR_PAGE => {
             let p: messages::OcrPageParams = decode(params)?;
@@ -720,6 +754,17 @@ async fn handle_request(
                 }
             }
             Ok(Some(frame::response_ok(id, &())))
+        }
+        method::DOC_UNLOCK => {
+            // 解不开参数时只说不合法：serde 的说法里可能带着传进来的值
+            let p: messages::DocUnlockParams = decode(params)
+                .map_err(|_| ErrorCode::InvalidArgument.error_with("doc.unlock 的参数不合法"))?;
+            let info = engine
+                .engine
+                .unlock(p.doc_id, p.owner_password)
+                .await
+                .map_err(map_engine_error)?;
+            Ok(Some(frame::response_ok(id, &info)))
         }
         method::DOC_SAVE => {
             let p: DocSaveParams = decode(params)?;
@@ -2500,6 +2545,10 @@ fn map_engine_error(e: EngineError) -> RpcError {
     if let EngineError::InvalidArgument(message) = e {
         return RpcError::new(ErrorCode::InvalidArgument, message);
     }
+    // 插页的源文件、套打的底图作者不许复制内容。说的是别的文件：不带 `data.need`，带了界面会给当前文档弹权限密码框
+    if matches!(&e, EngineError::Protected(_)) {
+        return RpcError::new(ErrorCode::PermissionDenied, e.to_string());
+    }
     // 读底图、做底图的错误：说法是写给用户看的
     if let EngineError::Overlay(overlay) = &e {
         return RpcError::new(overlay_error_code(overlay), overlay.to_string());
@@ -2523,6 +2572,9 @@ fn map_engine_error(e: EngineError) -> RpcError {
     }
     if let EngineError::Edit(EditError::Component(problem)) = &e {
         return comp_invalid(problem);
+    }
+    if matches!(&e, EngineError::NotOwner) {
+        return ErrorCode::PasswordWrong.error();
     }
     if let EngineError::Edit(EditError::Source(source)) = &e {
         // 和 doc.open 用一样的错误码；给用户看的说法放在 message 里，原始的错误放在 detail 里
@@ -2578,6 +2630,8 @@ fn map_engine_error(e: EngineError) -> RpcError {
         EngineError::NoDocument { .. }
         | EngineError::NoPage { .. }
         | EngineError::InvalidArgument(_) => ErrorCode::InvalidArgument,
+        EngineError::NotOwner => ErrorCode::PasswordWrong,
+        EngineError::Protected(_) => ErrorCode::PermissionDenied,
         EngineError::Open {
             error,
             with_password,
@@ -2616,6 +2670,7 @@ fn overlay_error_code(error: &OverlayError) -> ErrorCode {
         OverlayError::Damaged => ErrorCode::FileDamaged,
         OverlayError::Format | OverlayError::Unsupported(_) => ErrorCode::Unsupported,
         OverlayError::Argument(_) => ErrorCode::InvalidArgument,
+        OverlayError::Protected => ErrorCode::PermissionDenied,
         OverlayError::Io(_)
         | OverlayError::Pdfium(_)
         | OverlayError::Layer(_)
@@ -2646,6 +2701,7 @@ fn edit_error_code(error: &EditError) -> ErrorCode {
         EditError::FormNotExplodable(_) => ErrorCode::FormNotExplodable,
         EditError::OcrLayer(_) | EditError::Pages(_) => ErrorCode::InvalidArgument,
         EditError::Source(source) => open_error_code(source, false),
+        EditError::SourceProtected => ErrorCode::PermissionDenied,
         EditError::Pdfium(_) | EditError::NoFill | EditError::Layers(_) => ErrorCode::Internal,
     }
 }
@@ -2700,6 +2756,19 @@ mod tests {
     use pdfium_sys::{Error, LoadError};
 
     use super::*;
+
+    #[test]
+    fn methods_that_need_a_permission_are_handled_one_at_a_time() {
+        for (_, name) in method::ALL {
+            let gated = [ExtractPurpose::Copy, ExtractPurpose::Print]
+                .into_iter()
+                .any(|purpose| !needs(name, purpose).unwrap_or_default().is_empty());
+            assert!(
+                !gated || !answered_inline(name),
+                "{name} 要查权限，不能在读循环里直接应答（见 check_permissions）"
+            );
+        }
+    }
 
     #[test]
     fn open_errors_map_to_protocol_codes() {

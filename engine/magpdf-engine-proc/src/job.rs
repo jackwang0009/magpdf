@@ -62,7 +62,8 @@ pub fn run() -> Result<i32> {
             settings,
             output,
             hidden,
-        } => print(&source, &settings, output.as_deref(), &hidden).map(done),
+            max_dpi,
+        } => print(&source, &settings, output.as_deref(), &hidden, max_dpi).map(done),
         JobSpec::ExportImages {
             source,
             files,
@@ -159,13 +160,15 @@ fn split_grid(source: &str, output: &str, grid: Grid) -> Result<u32, String> {
 /// 时候文件不存在，或者还是原来的内容），由主进程在取消、失败之后盯着、删掉这个空文件。
 /// 出错时设备上下文析构会 `AbortDoc`，情况一样。
 ///
-/// `hidden` 是每一页不打的对象（界面上隐藏着的，和 `source` 的页一一对应，空的就是都打）。
+/// `hidden` 是每一页不打的对象（界面上隐藏着的，和 `source` 的页一一对应，空的就是都打）。`max_dpi` 见
+/// [`JobSpec::Print`]。
 #[cfg(windows)]
 fn print(
     source: &str,
     settings: &PrintSettings,
     output: Option<&str>,
     hidden: &[Vec<u32>],
+    max_dpi: Option<u32>,
 ) -> Result<u32, String> {
     use magpdf_ipc::messages::PrinterStatus;
     use magpdf_print::PrintError;
@@ -200,6 +203,7 @@ fn print(
         offset_mm: settings.offset_mm,
         style: RenderStyle::new(settings.color, settings.annotations, settings.label),
         as_image: settings.as_image,
+        max_dpi,
         copies: prepared.software_copies,
         collate: settings.collate,
         hidden,
@@ -226,6 +230,7 @@ fn print(
     _settings: &PrintSettings,
     _output: Option<&str>,
     _hidden: &[Vec<u32>],
+    _max_dpi: Option<u32>,
 ) -> Result<u32, String> {
     Err("打印只能在 Windows 上做".to_owned())
 }

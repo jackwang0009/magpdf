@@ -2,22 +2,23 @@ import { useMemo } from 'react';
 import { Icon } from '@magpdf/ui';
 import type { PageSnapshot } from '../document/types';
 import { format, t } from '../i18n';
-import { useEditorStore } from '../store/editorStore';
-import { pageReason, readOnlyReason } from '../store/pageAccess';
+import { editorStore, useEditorStore } from '../store/editorStore';
+import { pageReason, readOnlyReason, restrictedItems, restrictedNeed } from '../store/pageAccess';
 
 /** 提示条里最多列出几个页码，再多就写“等 N 页” */
 const LISTED_PAGES = 3;
 
 /**
- * 文档面板顶部的提示条（《交互设计》9.1）：说的是整份文档的状态，不是某一次操作的结果。有四种，可能同时出现：
- * 文档已签名，说明保存以后签名怎么显示（方案 9.2）；有的页没有通过保真校验，只能在上面添加内容（方案 2.3）；有的页
- * 连添加内容都不行，只能查看，说引擎给的原因；文档里有套打底图（方案 10.6），提醒底图不打印、打印前校准偏移。
- * 对象还没取来的页不算。
+ * 文档面板顶部的提示条（《交互设计》9.1）：说的是整份文档的状态，不是某一次操作的结果。有五种，可能同时出现，从上到下：
+ * 文档已签名，说明保存以后签名怎么显示（方案 9.2）；作者用权限密码限制了文档，只列不许的，后面是“输入权限密码…”
+ * （方案 9.4）；有的页没有通过保真校验，只能在上面添加内容（方案 2.3）；有的页连添加内容都不行，只能查看，说引擎给的
+ * 原因；文档里有套打底图（方案 10.6），提醒底图不打印、打印前校准偏移。对象还没取来的页不算。
  */
 export function DocumentBanner({ documentId }: { readonly documentId: string }) {
   const pages = useEditorStore((state) => state.documents[documentId]?.snapshot.pages);
   const signed = useEditorStore((state) => state.documents[documentId]?.signed);
   const encrypted = useEditorStore((state) => state.documents[documentId]?.encrypted);
+  const permissions = useEditorStore((state) => state.documents[documentId]?.permissions);
   const frozen = (pages ?? []).filter((page) => page.overlayOnly && !page.overlayOnly.readOnly);
   const readOnly = readOnlyMessage(pages ?? []);
   const backdrop = useMemo(
@@ -30,6 +31,27 @@ export function DocumentBanner({ documentId }: { readonly documentId: string }) 
         <div className="mg-doc-banner" role="status">
           <Icon name="info" size={14} />
           <span>{encrypted ? t.signed.bannerNoSave : t.signed.banner}</span>
+        </div>
+      ) : null}
+      {permissions ? (
+        <div className="mg-doc-banner mg-permission-banner" role="status">
+          <Icon name="info" size={14} />
+          <span>
+            {format(t.permission.banner, {
+              items: restrictedItems(permissions).join(t.permission.itemSeparator),
+            })}
+          </span>
+          <button
+            type="button"
+            className="mg-option-button"
+            onClick={() =>
+              editorStore
+                .getState()
+                .requestPermission({ documentId, need: restrictedNeed(permissions) })
+            }
+          >
+            {t.permission.unlock}
+          </button>
         </div>
       ) : null}
       {frozen.length > 0 ? (

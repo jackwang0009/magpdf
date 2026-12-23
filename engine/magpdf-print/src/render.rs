@@ -433,6 +433,8 @@ mod job {
         pub style: RenderStyle,
         /// 作为图像打印：先渲染成位图再送。标签模式（`style.label`）也走位图。
         pub as_image: bool,
+        /// 有值时一律作为图像打印（标签模式也一样），位图最高按这个分辨率渲染（只许低质量打印的文档）。
+        pub max_dpi: Option<u32>,
         /// 这里自己重复送几份（驱动负责的份数不算在里面），至少 1。
         pub copies: u32,
         /// 自己重复送份数时：逐份是整份整份重复，不逐份是每页连着重复。
@@ -496,11 +498,11 @@ mod job {
         let geometry = dc.geometry();
         let paper = geometry.paper_pt();
         let printable = geometry.printable_pt();
-        let bitmap_mode = run.as_image || run.style.label;
-        let divisor = if run.style.label {
-            1
-        } else {
-            render_divisor(geometry.dpi, IMAGE_DPI_CAP)
+        let bitmap_mode = run.as_image || run.style.label || run.max_dpi.is_some();
+        let divisor = match run.max_dpi {
+            Some(cap) => render_divisor(geometry.dpi, cap.min(IMAGE_DPI_CAP)),
+            None if run.style.label => 1,
+            None => render_divisor(geometry.dpi, IMAGE_DPI_CAP),
         };
 
         dc.start_doc(run.title, run.output)?;

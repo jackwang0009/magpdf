@@ -2,6 +2,7 @@ import { alignmentLines, snapPoint } from '../document/snapping';
 import type { SnapContext, SnapTargets } from '../document/snapping';
 import { clamp, distance, rectFromPoints } from '../geometry';
 import type { Point, Rect } from '../geometry';
+import { documentRestriction } from '../store/pageAccess';
 import { transition } from './machine';
 import type { ToolContext, ToolEffect, ToolMachine } from './machine';
 
@@ -89,6 +90,10 @@ export const cropTool: ToolMachine<CropState> = {
         if (state.kind !== 'idle' || event.button !== 0) return transition(state);
         const hit = ctx.layout.pageAtPoint(event.doc);
         if (!hit) return transition(state);
+        // 整份文档不许调整页面：弹权限密码框，输对了再拖框
+        if (documentRestriction(ctx, 'assemble') !== null) {
+          return transition(state, { type: 'askPermission', need: 'assemble', page: hit.index });
+        }
         return transition<CropState>({
           kind: 'pressed',
           page: hit.index,
@@ -147,5 +152,8 @@ export const cropTool: ToolMachine<CropState> = {
     const next = { ...state, noSnap: keys.ctrl ?? state.noSnap };
     return transition<CropState>(next, overlayOf(ctx, next));
   },
-  cursor: () => 'crosshair',
+  cursor: (state, ctx) =>
+    state.kind === 'idle' && documentRestriction(ctx, 'assemble') !== null
+      ? 'not-allowed'
+      : 'crosshair',
 };

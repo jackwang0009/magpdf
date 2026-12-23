@@ -1,6 +1,6 @@
 import type { PageObject, PageSnapshot } from '../document/types';
 import type { DocumentState } from './editorStore';
-import { isFrozenObject, readOnlyReason } from './pageAccess';
+import { documentRestriction, isFrozenByPage, readOnlyReason } from './pageAccess';
 
 /**
  * 图层面板里隐藏的对象（《交互设计》2.3）。记录（`DocumentState.hidden`）里可能还留着已经撤销掉、删掉了的
@@ -36,23 +36,28 @@ export function needsHiddenQuestion(doc: DocumentState): boolean {
 export interface UndeletableHidden {
   /**
    * `locked` 是锁定的（文件里本来锁着的、这次锁的），`frozen` 是只能添加内容的页上原有的，`readOnly` 是里面有在
-   * 连添加都不行的页上的
+   * 连添加都不行的页上的、或者整份文档不许修改
    */
   readonly reason: 'locked' | 'frozen' | 'readOnly';
   readonly count: number;
-  /** `readOnly` 时引擎给的原因 */
+  /** `readOnly` 时引擎给的原因，或者权限限制那一句 */
   readonly detail?: string;
 }
 
 /** 按图层面板里删除的规则看隐藏的对象删不删得掉；全删得掉时是 null。有一个删不掉就都不删。 */
 export function undeletableHidden(doc: DocumentState): UndeletableHidden | null {
+  const restricted = documentRestriction(doc, 'modify');
+  const entries = hiddenEntries(doc);
+  if (restricted !== null && entries.length > 0) {
+    return { reason: 'readOnly', count: entries.length, detail: restricted };
+  }
   const locked = new Set(doc.locked ?? []);
   let lockedCount = 0;
   let frozenCount = 0;
   let detail: string | null = null;
-  for (const { page, object } of hiddenEntries(doc)) {
+  for (const { page, object } of entries) {
     if (object.locked || locked.has(object.id)) lockedCount++;
-    else if (isFrozenObject(page, object)) {
+    else if (isFrozenByPage(page, object)) {
       frozenCount++;
       detail ??= readOnlyReason(page);
     }

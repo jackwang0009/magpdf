@@ -35,7 +35,7 @@ export function canEditImage(
     !doc.locked?.includes(objectId) &&
     !doc.hidden?.includes(objectId) &&
     !isSeamPart(object) &&
-    !isFrozenObject(doc.snapshot.pages[found.page], object)
+    !isFrozenObject(doc, doc.snapshot.pages[found.page], object)
   );
 }
 

@@ -12,11 +12,12 @@ import type { FoundObject } from '../document/groups';
 import type { PageObject } from '../document/types';
 import { format, t } from '../i18n';
 import type { DocumentState, EditorStore, StatusTone } from './editorStore';
-import { isFrozenObject, readOnlyReason } from './pageAccess';
+import { isFrozenObject, unmodifiableReason } from './pageAccess';
+import type { Restricted } from './pageAccess';
 
-/** 引擎打开的文档里，这个对象的名字、锁定、编组存不存得进文件。 */
-export function storable({ page, object }: FoundObject): boolean {
-  return !object.backdrop && !object.ocrText && !isFrozenObject(page, object);
+/** 引擎打开的文档里，这个对象的名字、锁定、编组存不存得进文件（`doc` 整份不许修改时都存不进）。 */
+export function storable(doc: Restricted | undefined, { page, object }: FoundObject): boolean {
+  return !object.backdrop && !object.ocrText && !isFrozenObject(doc, page, object);
 }
 
 /**
@@ -66,7 +67,9 @@ export function groupBlocked(
   if (doc.groupScope) return t.grouping.inGroup;
   if (found.some(({ object }) => object.backdrop)) return t.grouping.backdrop;
   if (found.some(({ object }) => object.ocrText)) return t.grouping.ocrText;
-  if (editor && !found.every(storable)) return readOnlyReason(page) ?? t.grouping.overlayOnly;
+  if (editor && !found.every((each) => storable(doc, each))) {
+    return unmodifiableReason(doc, page) ?? t.grouping.overlayOnly;
+  }
   if (hasLockedObject(doc, ids)) return t.grouping.locked;
   // 碰到已有的组要整组带上；一个组、一个单独的对象各算一个
   const wanted = new Set(ids);
@@ -109,8 +112,8 @@ export function ungroupBlocked(
   const session = new Set(doc.locked ?? []);
   for (const { page, object } of groups) {
     const members = pageIndex(page.objects).members.get(object.groups![0]!.id) ?? [];
-    if (editor && !members.every((member) => storable({ page, object: member }))) {
-      return readOnlyReason(page) ?? t.grouping.ungroupOverlayOnly;
+    if (editor && !members.every((member) => storable(doc, { page, object: member }))) {
+      return unmodifiableReason(doc, page) ?? t.grouping.ungroupOverlayOnly;
     }
     if (members.some((member) => member.locked || session.has(member.id))) {
       return t.grouping.ungroupLocked;
@@ -200,30 +203,35 @@ export interface LockState {
   readonly sessionOnly: boolean;
 }
 
-/** 单个对象的锁。`session` 是只在这次打开锁的那些（store 的 `locked`），`engine` 是这份文档有没有修改入口。 */
+/**
+ * 单个对象的锁。`doc` 看整份文档的权限，`session` 是只在这次打开锁的那些（store 的 `locked`），`engine` 是这份文档有没有
+ * 修改入口。
+ */
 export function objectLockState(
+  doc: Restricted | undefined,
   found: FoundObject,
   session: ReadonlySet<string>,
   engine: boolean,
 ): LockState {
   const { object } = found;
-  const sessionOnly = !engine || !storable(found);
+  const sessionOnly = !engine || !storable(doc, found);
   if (object.backdrop) return { locked: true, blocked: t.overlay.backdropLocked, sessionOnly };
   if (object.groups?.some((group) => group.locked)) {
     return { locked: true, blocked: t.grouping.groupLocked, sessionOnly };
   }
   const locked = Boolean(object.locked) || session.has(object.id);
   const stuck = object.locked && engine && sessionOnly;
-  return { locked, sessionOnly, ...(stuck ? { blocked: unlockRefusal(found) } : {}) };
+  return { locked, sessionOnly, ...(stuck ? { blocked: unlockRefusal(doc, found) } : {}) };
 }
 
-/** 文件里锁着、又存不回去的解不开的原因（连添加都不行的页说引擎的那一句）。 */
-function unlockRefusal(found: FoundObject | undefined): string {
-  return readOnlyReason(found?.page) ?? t.grouping.unlockOverlayOnly;
+/** 文件里锁着、又存不回去的解不开的原因（连添加都不行的页说引擎的那一句，整份不许修改说权限那一句）。 */
+function unlockRefusal(doc: Restricted | undefined, found: FoundObject | undefined): string {
+  return unmodifiableReason(doc, found?.page) ?? t.grouping.unlockOverlayOnly;
 }
 
 /** 编组的锁：组自己锁着，或者组里每个都只在这次打开锁了。`members` 是组里的全部对象。 */
 export function groupLockState(
+  doc: Restricted | undefined,
   members: readonly FoundObject[],
   id: string,
   session: ReadonlySet<string>,
@@ -231,7 +239,7 @@ export function groupLockState(
 ): LockState {
   const chain = members[0]?.object.groups ?? [];
   const at = chain.findIndex((group) => group.id === id);
-  const sessionOnly = !engine || !members.every(storable);
+  const sessionOnly = !engine || !members.every((each) => storable(doc, each));
   if (chain.slice(0, Math.max(0, at)).some((group) => group.locked)) {
     return { locked: true, blocked: t.grouping.groupLocked, sessionOnly };
   }
@@ -239,7 +247,7 @@ export function groupLockState(
   const locked =
     own || (members.length > 0 && members.every(({ object }) => session.has(object.id)));
   const stuck = own && engine && sessionOnly;
-  return { locked, sessionOnly, ...(stuck ? { blocked: unlockRefusal(members[0]) } : {}) };
+  return { locked, sessionOnly, ...(stuck ? { blocked: unlockRefusal(doc, members[0]) } : {}) };
 }
 
 /** 一个目标的锁。 */
@@ -251,8 +259,8 @@ export function lockState(
   const session = new Set(doc.locked ?? []);
   const engine = Boolean(editor?.setMeta);
   const objects = targetObjects(doc, target);
-  if ('group' in target) return groupLockState(objects, target.group.id, session, engine);
-  const states = objects.map((each) => objectLockState(each, session, engine));
+  if ('group' in target) return groupLockState(doc, objects, target.group.id, session, engine);
+  const states = objects.map((each) => objectLockState(doc, each, session, engine));
   return {
     locked: states.length > 0 && states.every((state) => state.locked),
     sessionOnly: states.some((state) => state.sessionOnly),
@@ -317,7 +325,7 @@ export function setLocked(
     const found = targetObjects(doc, target);
     if (found.length === 0) continue;
     for (const { object } of found) affected.add(object.id);
-    const stored = Boolean(editor?.setMeta) && found.every(storable);
+    const stored = Boolean(editor?.setMeta) && found.every((each) => storable(doc, each));
     // 存不了的锁只记在界面里；解锁时界面里记的一起去掉
     if (!stored || !locked) session.push(...found.map(({ object }) => object.id));
     if (!stored) continue;
@@ -364,8 +372,8 @@ export function renameBlocked(
   if (has((object) => object.ocrText === true)) return t.grouping.renameOcr;
   if (!editor) return null;
   if (!editor.setMeta) return t.grouping.renameUnsupported;
-  if (found.every(storable)) return null;
-  return readOnlyReason(found[0]!.page) ?? t.grouping.renameOverlayOnly;
+  if (found.every((each) => storable(doc, each))) return null;
+  return unmodifiableReason(doc, found[0]!.page) ?? t.grouping.renameOverlayOnly;
 }
 
 /** 名字去掉控制字符和首尾空白（引擎也这样做）。 */

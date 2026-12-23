@@ -14,6 +14,7 @@ import type { EditorHost } from '../shell/editorHost';
 import { findObject } from './editorStore';
 import type { DocumentState, EditorStore, StatusAction } from './editorStore';
 import { isImageObject } from './imageEdit';
+import { permitted } from './pageAccess';
 
 /** 这份文档有没有导出原图这条路：主进程能弹对话框、写文件，文档是引擎打开的（模拟文档、浏览器里看界面时没有）。 */
 export function originalsAvailable(
@@ -71,6 +72,9 @@ export async function exportOriginalImage(
   fail: (message: string) => void,
 ): Promise<void> {
   if (!host.exportOriginal) return;
+  // 导出要复制的权限（方案 9.4）：不许复制的弹权限密码框，输对了接着导这一张
+  const again = () => void exportOriginalImage(store, host, documentId, objectId, fail);
+  if (!permitted(store, documentId, 'copy', again, { objects: [objectId] })) return;
   // 上一次还没完时再点一次：只把这句重新说一遍
   store.getState().setStatusMessage(t.exportOriginal.running);
   if (running.has(host)) return;

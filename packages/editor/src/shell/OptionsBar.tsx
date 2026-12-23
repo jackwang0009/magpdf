@@ -4,6 +4,7 @@ import { format, t } from '../i18n';
 import { alignReason, distributeReason } from '../store/arrange';
 import { activeDocument, useEditorStore } from '../store/editorStore';
 import type { DocumentState } from '../store/editorStore';
+import { documentRestriction } from '../store/pageAccess';
 import type { CommandId } from '../tools/shortcuts';
 import { toolLabel } from '../tools/tools';
 import { useEditorHost } from './editorHost';
@@ -136,13 +137,17 @@ function CropOptions({ doc }: { readonly doc: DocumentState | undefined }) {
   const host = useEditorHost();
   const pages = doc ? selectedPages(doc) : [];
   const uncropped = pages.every((index) => doc?.snapshot.pages[index]?.uncropped);
-  const blocked = !pageAbilities(host, doc?.snapshot.id).resetCrop || uncropped;
+  // 作者不许调整页面时灰着、悬停写原因
+  const restricted = documentRestriction(doc, 'assemble');
+  const blocked =
+    !pageAbilities(host, doc?.snapshot.id).resetCrop || uncropped || restricted !== null;
   return (
     <>
       <button
         type="button"
         className="mg-option-button"
         disabled={blocked}
+        title={restricted ?? undefined}
         onClick={() => commands.run('page.resetCrop')}
       >
         {pages.length > 1

@@ -35,6 +35,7 @@ import type {
   CompUpdateParams,
   DocChanged,
   DocInfo,
+  DocPermissions,
   DocSaveParams,
   DocSaveResult,
   DocSaved,
@@ -94,6 +95,7 @@ import type {
   OcrPageKindsResult,
   PageColors,
   PageDeleteParams,
+  PermissionNeed,
   PageInfo,
   PageInsertParams,
   PageMoveParams,
@@ -602,6 +604,62 @@ function fakeFidelity(page: FakePage): {
     : { status: 'ok' };
 }
 
+/** 文件的权限限制：作者不许的几样，和解开它们的权限密码。 */
+export interface FakeProtection {
+  readonly permissions: DocPermissions;
+  readonly ownerPassword: string;
+}
+
+/** 每个方法要哪种权限，和引擎的对照表一样，只列假引擎做了的；没列的不查。 */
+const NEEDS = new Map<string, PermissionNeed>([
+  ...[
+    METHOD.EDIT_TRANSFORM,
+    METHOD.EDIT_TRANSFORM_EACH,
+    METHOD.EDIT_DELETE,
+    METHOD.EDIT_PASTE,
+    METHOD.EDIT_DUPLICATE,
+    METHOD.EDIT_GROUP,
+    METHOD.EDIT_UNGROUP,
+    METHOD.EDIT_SET_META,
+    METHOD.EDIT_EXPLODE_FORM,
+    METHOD.EDIT_SET_CLIP,
+    METHOD.EDIT_SET_STYLE,
+    METHOD.EDIT_Z_ORDER,
+    METHOD.EDIT_INSERT_SHAPE,
+    METHOD.COMP_PLACE,
+    METHOD.COMP_PLACE_IMAGE,
+    METHOD.COMP_PLACE_SEAM_SEAL,
+    METHOD.COMP_UPDATE,
+    METHOD.COMP_SET_FIELD,
+    METHOD.COMP_SET_TAB_ORDER,
+    METHOD.EDIT_CROP_IMAGE,
+    METHOD.EDIT_REPLACE_IMAGE,
+    METHOD.EDIT_SET_TEXT,
+    METHOD.EDIT_SET_TEXT_FONT,
+  ].map((method) => [method, 'modify'] as const),
+  ...[
+    METHOD.PAGE_ROTATE,
+    METHOD.PAGE_SET_CROP_BOX,
+    METHOD.PAGE_DELETE,
+    METHOD.PAGE_MOVE,
+    METHOD.PAGE_INSERT,
+  ].map((method) => [method, 'assemble'] as const),
+  ...[
+    METHOD.CLIPBOARD_COPY,
+    METHOD.OBJ_IMAGE_SOURCE,
+    METHOD.OBJ_EXPORT_IMAGE,
+    METHOD.RENDER_REGION,
+  ].map((method) => [method, 'copy'] as const),
+]);
+
+/** 引擎拒绝时写给用户看的话（《接口协议》2006）。 */
+const DENIED: Record<PermissionNeed, string> = {
+  modify: '作者不允许修改这份文档',
+  assemble: '作者不允许修改这份文档',
+  copy: '作者不允许复制这份文档的内容',
+  print: '作者不允许打印这份文档',
+};
+
 interface FakeDocument {
   readonly docId: number;
   path: string;
@@ -620,6 +678,10 @@ interface FakeDocument {
   readonly redo: Step[];
   /** 文件里定义的色彩空间（编号 → 定义），只在这次打开期间有效 */
   readonly spaces: Map<number, FakeNamedSpace>;
+  /** 文件的权限限制；没有限制时没有 */
+  readonly protection: FakeProtection | undefined;
+  /** 用权限密码解开过了：这次打开期间不再拦 */
+  unlocked: boolean;
 }
 
 interface Step {
@@ -653,8 +715,13 @@ export class FakeEngine {
     this.transport.handle = (method, params) => this.handle(method, params);
   }
 
-  /** 打开一份文档，返回主进程会交给界面的 `DocInfo`。 */
-  open(name: string, pages: readonly FakePage[], unsaved = false): DocInfo {
+  /** 打开一份文档，返回主进程会交给界面的 `DocInfo`。`protection` 是文件的权限限制。 */
+  open(
+    name: string,
+    pages: readonly FakePage[],
+    unsaved = false,
+    protection?: FakeProtection,
+  ): DocInfo {
     const docId = this.nextDocId++;
     const path = `C:\\docs\\${name}`;
     this.documents.set(docId, {
@@ -669,7 +736,22 @@ export class FakeEngine {
       undo: [],
       redo: [],
       spaces: new Map(),
+      protection,
+      unlocked: false,
     });
+    return this.info(docId);
+  }
+
+  /**
+   * 模拟主进程的 `unlock_document`：权限密码对了这份文档不再拦，返回没有 `permissions` 的 `DocInfo`；不对以
+   * `E_PASSWORD_WRONG` 拒绝。
+   */
+  async unlock(docId: number, password: string): Promise<DocInfo> {
+    const document = this.document(docId);
+    if (document.protection && password !== document.protection.ownerPassword) {
+      throw { code: ERROR_CODE.E_PASSWORD_WRONG, message: '密码不对' };
+    }
+    document.unlocked = true;
     return this.info(docId);
   }
 
@@ -693,6 +775,9 @@ export class FakeEngine {
       pageWidth: first?.width ?? 0,
       pageHeight: first?.height ?? 0,
       unsaved: document.unsaved ?? false,
+      ...(document.protection && !document.unlocked
+        ? { permissions: document.protection.permissions }
+        : {}),
     };
   }
 
@@ -703,12 +788,22 @@ export class FakeEngine {
       readonly pages: readonly FakePage[];
       /** 从自动备份重新打开的（真引擎恢复文件里有备份时） */
       readonly unsaved?: boolean;
+      readonly protection?: FakeProtection;
     }[],
   ): DocInfo[] {
+    // 主进程记着输对过的权限密码：补开时用它，解开过的照样解开着
+    const unlocked = new Set(
+      [...this.documents.values()].filter((doc) => doc.unlocked).map((doc) => doc.path),
+    );
     this.documents.clear();
     this.clipboard = null;
     this.nextDocId += 10;
-    return keep.map(({ name, pages, unsaved }) => this.open(name, pages, unsaved));
+    return keep.map(({ name, pages, unsaved, protection }) => {
+      const opened = this.open(name, pages, unsaved, protection);
+      const document = this.document(opened.docId);
+      document.unlocked = unlocked.has(document.path);
+      return this.info(opened.docId);
+    });
   }
 
   page(docId: number, pageId: number): FakePage {
@@ -747,7 +842,19 @@ export class FakeEngine {
     return document;
   }
 
+  /** 这个方法要的权限有一样不许时照引擎的样子拒绝（2006，`data.need`）。 */
+  private permit(method: string, params: unknown): void {
+    const need = NEEDS.get(method);
+    const docId = (params as { docId?: number } | null)?.docId;
+    if (need === undefined || need === 'print' || docId === undefined) return;
+    const document = this.documents.get(docId);
+    if (!document?.protection || document.unlocked) return;
+    if (document.protection.permissions[need]) return;
+    throw { code: ERROR_CODE.E_PERMISSION_DENIED, message: DENIED[need], data: { need } };
+  }
+
   private handle(method: string, params: unknown): unknown {
+    this.permit(method, params);
     switch (method) {
       case METHOD.DOC_SNAPSHOT:
         return this.snapshot(params as DocSnapshotParams);

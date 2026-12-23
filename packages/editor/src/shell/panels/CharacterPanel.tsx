@@ -11,7 +11,6 @@ import {
 import { mockStyle } from '../../document/mockStyle';
 import { format, t } from '../../i18n';
 import { editorStore, useEditorStore } from '../../store/editorStore';
-import { readOnlyReason } from '../../store/pageAccess';
 import { useEditorHost } from '../editorHost';
 import { FontPicker } from '../FontPicker';
 import { keepsTextEditProps } from '../keepsTextEdit';
@@ -191,7 +190,7 @@ function checkSizeRange(size: number): string | null {
 // ---- (a) 选中一个“文本”组件 ----
 
 function ComponentCharacter({ target }: { readonly target: ComponentTarget }) {
-  const { component, frozen, page } = target;
+  const { component, frozen, blockedReason, page } = target;
   const fonts = useSystemFonts();
   const { shown, apply, failures } = useComponentStyle(target);
   const known = findSystemFont(shown.font, fonts.fonts);
@@ -208,7 +207,7 @@ function ComponentCharacter({ target }: { readonly target: ComponentTarget }) {
   return (
     <PanelFrame className="mg-character-panel">
       <p className="mg-panel-caption">{t.character.caption.component}</p>
-      {frozen ? <FrozenLine page={page} /> : null}
+      {frozen ? <FrozenLine page={page} reason={blockedReason} /> : null}
       <CharacterForm
         key={failures}
         fonts={fonts}
@@ -224,7 +223,7 @@ function ComponentCharacter({ target }: { readonly target: ComponentTarget }) {
         }
         color={shown.color}
         disabled={frozen}
-        disabledReason={frozen ? (readOnlyReason(page) ?? t.overlayOnly.properties) : undefined}
+        disabledReason={frozen ? (blockedReason ?? t.overlayOnly.properties) : undefined}
         forNewText={false}
         fontNote={
           substituted ? (
@@ -276,7 +275,7 @@ interface TextPending {
 }
 
 function TextObjectCharacter({ target }: { readonly target: TextObjectTarget }) {
-  const { documentId, version, object, frozen, page } = target;
+  const { documentId, version, object, frozen, blockedReason, page } = target;
   const host = useEditorHost();
   const editor = host?.documentEditor(documentId) ?? null;
   const fonts = useSystemFonts();
@@ -348,7 +347,7 @@ function TextObjectCharacter({ target }: { readonly target: TextObjectTarget }) 
     frozen || target.locked || !info.editable || (editor !== null && !editor.setTextFont);
   /** 不能改的原因：这一页只能叠加内容（或连添加都不行）、对象锁定着，或者引擎说这段文字不能编辑 */
   const reason = frozen
-    ? (readOnlyReason(page) ?? t.overlayOnly.properties)
+    ? (blockedReason ?? t.overlayOnly.properties)
     : target.locked
       ? t.grouping.lockedProperties
       : info.reason;
@@ -406,7 +405,7 @@ function TextObjectCharacter({ target }: { readonly target: TextObjectTarget }) 
   return (
     <PanelFrame className="mg-character-panel">
       <p className="mg-panel-caption">{t.character.caption.text}</p>
-      {frozen ? <FrozenLine page={page} /> : null}
+      {frozen ? <FrozenLine page={page} reason={blockedReason} /> : null}
       <CharacterForm
         key={failures}
         fonts={fonts}

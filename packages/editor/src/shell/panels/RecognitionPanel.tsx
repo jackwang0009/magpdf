@@ -13,7 +13,7 @@ import type {
 import { describeError } from '../../engine/transport';
 import { format, t } from '../../i18n';
 import { activeDocument, editorStore, useEditorStore } from '../../store/editorStore';
-import { addBlockedReason } from '../../store/pageAccess';
+import { addBlockedReason, guardNativeCopy, permitted } from '../../store/pageAccess';
 import { useEditorHost } from '../editorHost';
 import { PanelFrame, PanelSearch } from './PanelFrame';
 
@@ -114,6 +114,8 @@ export function RecognitionPanel() {
   };
 
   const copy = (lines: readonly OcrLine[]) => {
+    // 识别出来的文字也是这份文档的内容：不许复制的先要权限密码，输对了接着复制这几行
+    if (!permitted(editorStore, id, 'copy', () => copy(lines), { pages: [page] })) return;
     const store = editorStore.getState();
     const clipboard = typeof navigator === 'undefined' ? undefined : navigator.clipboard;
     if (!clipboard) {
@@ -226,7 +228,11 @@ export function RecognitionPanel() {
       </div>
       {lines.length > 0 ? (
         <>
-          <ol className="mg-ocr-lines" onKeyDown={onListKey}>
+          <ol
+            className="mg-ocr-lines"
+            onKeyDown={onListKey}
+            onCopy={(event) => guardNativeCopy(editorStore, id, event)}
+          >
             {lines.map((line, index) => {
               const ref = { page, line: index };
               const on = sameLineRef(ref, focus);

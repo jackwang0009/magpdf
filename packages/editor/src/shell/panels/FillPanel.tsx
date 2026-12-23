@@ -24,7 +24,7 @@ import { boxSettings, overflowText } from '../../document/textBox';
 import { engineIds } from '../../engine/objectIds';
 import { format, t } from '../../i18n';
 import { activeDocument, editorStore, useEditorStore } from '../../store/editorStore';
-import { isFrozenObject, readOnlyReason } from '../../store/pageAccess';
+import { guardNativeCopy, isFrozenObject, unmodifiableReason } from '../../store/pageAccess';
 import { defaultShortcutMap } from '../../tools/shortcuts';
 import { overlayOnlyDetail } from '../DocumentBanner';
 import { useEditorHost } from '../editorHost';
@@ -154,7 +154,8 @@ export function FillPanel({ api }: { readonly api?: PanelVisibility }) {
       const edit = editsRef.current[key];
       if (!edit) return;
       const found = locate(documentId, key);
-      if (!found || isFrozenObject(found.page, found.object)) {
+      const doc = editorStore.getState().documents[documentId];
+      if (!found || isFrozenObject(doc, found.page, found.object)) {
         setEdit(key, null);
         return;
       }
@@ -404,9 +405,9 @@ export function FillPanel({ api }: { readonly api?: PanelVisibility }) {
     const inputId = `${ids}-${key}`;
     const messageId = `${inputId}-message`;
     const page = doc.snapshot.pages[field.page]!;
-    // 只能添加内容的页上原有的组件改不了，连添加都不行的页上哪个都改不了
-    const frozen = isFrozenObject(page, object);
-    const blockedReason = readOnlyReason(page);
+    // 只能添加内容的页上原有的组件改不了，连添加都不行的页上、作者不许修改的文档里哪个都改不了
+    const frozen = isFrozenObject(doc, page, object);
+    const blockedReason = unmodifiableReason(doc, page);
     const edit = edits[key];
     const value = mainValue(kind, values);
     const text = frozen ? value : (edit?.text ?? value);
@@ -509,7 +510,12 @@ export function FillPanel({ api }: { readonly api?: PanelVisibility }) {
         </div>
       }
     >
-      <div ref={list}>
+      {/* 不许复制的文档：格子里原有的内容也不许复制、剪切出去 */}
+      <div
+        ref={list}
+        onCopy={(event) => guardNativeCopy(editorStore, doc.snapshot.id, event)}
+        onCut={(event) => guardNativeCopy(editorStore, doc.snapshot.id, event)}
+      >
         {fields.length === 0 ? <p className="mg-empty">{t.fill.noFields}</p> : null}
         {groups.map((group) => (
           <section key={group.page}>

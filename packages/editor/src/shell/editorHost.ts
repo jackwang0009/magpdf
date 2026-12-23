@@ -169,6 +169,11 @@ export interface EditorHost {
   readonly recovery?: RecoveryHost;
   /** 打开有密码的文档时问密码（《交互设计》6.9）。宿主没有这一项时不问。 */
   readonly passwords?: PasswordHost;
+  /**
+   * 用权限密码解开这份文档的限制（方案 9.4、《交互设计》6.9“权限”）：解开了这次打开期间不再拦，store 里的
+   * `permissions` 随之去掉。密码不对时以 `E_PASSWORD_WRONG` 拒绝。宿主没有这一项时解不开。
+   */
+  unlockDocument?(documentId: string, password: string): Promise<void>;
   /** 桌面主进程维护的本机印章、签名库。 */
   readonly stampLibrary?: StampLibrary;
   /** 偏好设置存在哪里（桌面应用里是主进程的 settings.json）。不给的话外壳退回本地存储 */

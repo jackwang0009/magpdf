@@ -1,7 +1,8 @@
 import { groupCarried } from '../document/groups';
 import type { PageObject } from '../document/types';
 import { findObject } from './editorStore';
-import type { DocumentState } from './editorStore';
+import type { DocumentState, EditorStore, ExportTarget } from './editorStore';
+import { permitted } from './pageAccess';
 
 /** 能一起导出为图片的几个对象（《交互设计》6.12）。 */
 export interface ExportableSelection {
@@ -37,4 +38,17 @@ export function exportableSelection(
     objects.push(found.object);
   }
   return page === undefined || kept.length === 0 ? null : { page, ids: kept, objects };
+}
+
+/**
+ * 打开“导出为图片”对话框。导出要复制的权限（方案 9.4）：不许复制的弹权限密码框，输对了接着开（要导出的页、对象没变
+ * 的话）。
+ */
+export function openExportImages(store: EditorStore, target: ExportTarget): void {
+  const open = () => store.getState().setExportTarget(target);
+  const need =
+    target.kind === 'objects'
+      ? { pages: [target.page], objects: target.ids }
+      : { pages: [target.currentPage, ...target.selected] };
+  if (permitted(store, target.documentId, 'copy', open, need)) open();
 }

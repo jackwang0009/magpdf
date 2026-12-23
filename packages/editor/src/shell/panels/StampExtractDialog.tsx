@@ -41,7 +41,8 @@ import type { BoxHandle, NormalBox } from '../../document/stampSource';
 import { describeError } from '../../engine/transport';
 import type { Point } from '../../geometry';
 import { format, t } from '../../i18n';
-import { useEditorStore } from '../../store/editorStore';
+import { editorStore, useEditorStore } from '../../store/editorStore';
+import { documentRestriction, permitted } from '../../store/pageAccess';
 import { useEditorHost } from '../editorHost';
 import type { StampEntry, StampKind, StampLibrary } from '../editorHost';
 import { PagePager } from '../PagePager';
@@ -135,6 +136,10 @@ export function StampExtractDialog({
   const currentPage = useEditorStore((s) =>
     documentId === null ? 0 : (s.documents[documentId]?.currentPage ?? 0),
   );
+  // 作者不许复制的文档：页面上的图取不出来，默认选图片文件
+  const copyRestricted = useEditorStore(
+    (s) => documentId !== null && documentRestriction(s.documents[documentId], 'copy') !== null,
+  );
   const pageCount = pages?.length ?? 0;
   const pageAvailable =
     documentId !== null &&
@@ -151,7 +156,9 @@ export function StampExtractDialog({
   const previewCanvas = useRef<HTMLCanvasElement>(null);
   const ids = useId();
 
-  const [sourceKind, setSourceKind] = useState<SourceKind>(pageAvailable ? 'page' : 'file');
+  const [sourceKind, setSourceKind] = useState<SourceKind>(
+    pageAvailable && !copyRestricted ? 'page' : 'file',
+  );
   const [file, setFile] = useState<{ readonly name: string; readonly image: DecodedImage } | null>(
     null,
   );
@@ -541,7 +548,13 @@ export function StampExtractDialog({
                     name={`${ids}-source`}
                     checked={sourceKind === 'page'}
                     disabled={busy}
-                    onChange={() => setSourceKind('page')}
+                    onChange={() => {
+                      // 从页面上提取要复制权限：没有的先要权限密码，输对了接着换过去
+                      const pick = () => setSourceKind('page');
+                      if (documentId === null || permitted(editorStore, documentId, 'copy', pick)) {
+                        pick();
+                      }
+                    }}
                   />
                   <span>{t.stampExtract.sourcePage}</span>
                 </label>

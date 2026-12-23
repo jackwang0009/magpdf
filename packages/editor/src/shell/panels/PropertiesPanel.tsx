@@ -28,7 +28,12 @@ import {
   originalsAvailable,
 } from '../../store/exportOriginal';
 import { canEditImage, isImageObject } from '../../store/imageEdit';
-import { isFrozenObject, readOnlyReason } from '../../store/pageAccess';
+import {
+  documentRestriction,
+  guardNativeCopy,
+  isFrozenObject,
+  unmodifiableReason,
+} from '../../store/pageAccess';
 import { overlayOnlyDetail } from '../DocumentBanner';
 import { useEditorHost } from '../editorHost';
 import { MmField } from '../MmField';
@@ -67,9 +72,13 @@ export function PropertiesPanel() {
     );
   }
   // 只能叠加内容的页上，原有对象的属性只读，面板顶部说明原因（《交互设计》5.3）；新加的组件照样能改。
-  // 连添加都不行的页上全部只读，说引擎给的原因
-  const frozen = objects.filter(({ page, o }) => isFrozenObject(page, o)).map(({ page }) => page);
-  const blockedReason = frozen.map(readOnlyReason).find((reason) => reason !== null);
+  // 连添加都不行的页上全部只读，说引擎给的原因；作者不许修改的文档同样全部只读
+  const frozen = objects
+    .filter(({ page, o }) => isFrozenObject(doc, page, o))
+    .map(({ page }) => page);
+  const blockedReason = frozen
+    .map((page) => unmodifiableReason(doc, page))
+    .find((reason) => reason !== null);
   // 锁定的（组里单独锁了一个、撤销又锁上了的）位置、大小、外观改不了；组件参数、字段名称照常能改
   const locked = hasLockedObject(
     doc,
@@ -136,7 +145,7 @@ export function PropertiesPanel() {
     ? (opacity: number) => imageEditor.setImageOpacity?.(object.id, opacity)
     : undefined;
   // 只能叠加内容的页上原有的对象不能动，连添加都不行的页上哪个都不能动
-  const frozenHere = isFrozenObject(entry.page, object);
+  const frozenHere = isFrozenObject(doc, entry.page, object);
   const stuck = frozenHere || locked;
   return (
     <PanelFrame key={`${documentId}:${object.id}`} className="mg-properties-panel">
@@ -196,6 +205,7 @@ export function PropertiesPanel() {
           readOnly={stuck}
           setOpacity={setImageOpacity}
           editable={canEditImage(doc, object.id, imageEditor)}
+          restricted={documentRestriction(doc, 'modify')}
           originalBlocked={exportOriginalBlocked(
             doc,
             [object.id],
@@ -388,6 +398,7 @@ function FormFields({ doc, objectId }: { readonly doc: DocumentState; readonly o
         type="button"
         className="mg-props-action"
         disabled={!canExplodeForm(doc, objectId, editor)}
+        title={documentRestriction(doc, 'modify') ?? undefined}
         onClick={() => {
           // 正在编辑的文字先交掉，和别的修改一样
           canvasRegistry.get(documentId)?.commitTextEdit();
@@ -447,6 +458,7 @@ function ImageSection({
   readOnly,
   setOpacity,
   editable,
+  restricted,
   originalBlocked,
 }: {
   readonly object: PageObject;
@@ -454,6 +466,8 @@ function ImageSection({
   readonly setOpacity: ((opacity: number) => void) | undefined;
   /** 这张图现在能不能裁剪、替换 */
   readonly editable: boolean;
+  /** 作者不许修改时的原因：裁剪、替换两个按钮悬停说它 */
+  readonly restricted: string | null;
   /** 现在不能导出原图的原因；能导出时是 null */
   readonly originalBlocked: string | null;
 }) {
@@ -534,6 +548,7 @@ function ImageSection({
               type="button"
               className="mg-props-action"
               disabled={!editable || !commands}
+              title={restricted ?? undefined}
               onClick={() => commands?.run('object.cropImage')}
             >
               {t.menuItems.cropImage}
@@ -542,6 +557,7 @@ function ImageSection({
               type="button"
               className="mg-props-action"
               disabled={!editable || !commands}
+              title={restricted ?? undefined}
               onClick={() => commands?.run('object.replaceImage')}
             >
               {t.menuItems.replaceImage}
@@ -655,6 +671,9 @@ function TextFields({
           onChange={(event) => setContent(event.target.value)}
           onBlur={commit}
           onKeyDown={onKeyDown}
+          // 不许复制的文档：输入框里原有的文字也不让复制、剪切
+          onCopy={(event) => guardNativeCopy(editorStore, documentId, event)}
+          onCut={(event) => guardNativeCopy(editorStore, documentId, event)}
         />
         <label>{t.properties.font}</label>
         <span className="mg-props-note">{info.font || '—'}</span>

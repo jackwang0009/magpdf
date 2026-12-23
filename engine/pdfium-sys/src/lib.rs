@@ -34,7 +34,7 @@ mod tile;
 
 pub use bitmap::Bitmap;
 pub use clip::ClipBoxes;
-pub use document::{Document, PageGeometry, PageXObject, SaveFlags};
+pub use document::{Document, PageGeometry, PageXObject, SaveFlags, Security};
 pub use edit::{ContentMark, LoadedFont, MarkValue};
 pub use error::{Error, LoadError, Result};
 pub use font::Font;

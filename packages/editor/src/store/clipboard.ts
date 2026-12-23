@@ -13,7 +13,13 @@ import { mmToPt } from '../geometry';
 import type { Point, Rect, Size } from '../geometry';
 import { format, t } from '../i18n';
 import type { ClipboardRecord, DocumentState, EditorStore } from './editorStore';
-import { addBlockedReason, isFrozenObject, readOnlyReason } from './pageAccess';
+import {
+  addBlockedByPage,
+  addBlockedReason,
+  isFrozenByPage,
+  permitted,
+  readOnlyReason,
+} from './pageAccess';
 
 /** 在复制的那一页上接着粘：每次往右下多挪这么多。 */
 export const PASTE_STEP_PT = mmToPt(5);
@@ -76,7 +82,10 @@ export function copyBlocked(
     : null;
 }
 
-/** 这几个对象能不能剪切：能复制，并且能删（没锁定、没隐藏；只能添加内容的页上只有新加的能删）。 */
+/**
+ * 这几个对象能不能剪切：能复制，并且能删（没锁定、没隐藏；只能添加内容的页上只有新加的能删）。整份文档的权限不在这里
+ * 判：剪切是明确的动作，做的时候弹权限密码框。
+ */
 export function cutBlocked(
   doc: DocumentState | undefined,
   ids: readonly string[],
@@ -90,7 +99,7 @@ export function cutBlocked(
   if (found.some(({ object }) => object.locked || locked.has(object.id))) {
     return t.clipboard.cutLocked;
   }
-  const frozen = found.find(({ object, page }) => isFrozenObject(doc.snapshot.pages[page], object));
+  const frozen = found.find(({ object, page }) => isFrozenByPage(doc.snapshot.pages[page], object));
   return frozen ? (readOnlyReason(doc.snapshot.pages[frozen.page]) ?? t.clipboard.cutFrozen) : null;
 }
 
@@ -144,6 +153,9 @@ export function copyObjects(
     warn(store, blocked);
     return;
   }
+  // 不许复制的文档：弹权限密码框，输对了接着复制这几个
+  const again = () => copyObjects(store, documentId, ids, editor, write);
+  if (!permitted(store, documentId, 'copy', again, { objects: ids })) return;
   editor?.copyObjects?.(ids, {
     done: (result) => {
       say(store, t.clipboard.copied, result.count);
@@ -171,6 +183,9 @@ export function cutObjects(
     warn(store, blocked ?? '');
     return;
   }
+  // 剪切要复制、修改两样，权限密码一次全解开
+  const again = () => cutObjects(store, documentId, ids, editor, write);
+  if (!permitted(store, documentId, ['copy', 'modify'], again, { objects: ids })) return;
   const parts = findAll(doc, ids).filter(({ object }) => isSeamPart(object)).length;
   if (parts > 0) {
     store.getState().setSeamDeleteQuestion({ documentId, ids: [...ids], parts, cut: true });
@@ -262,6 +277,18 @@ export function pasteCenter(
   return mostlyOutside(record.bounds, page) ? point : null;
 }
 
+/** 系统剪贴板里不是自己复制的记号时，图片置不置得进；能置是 null。 */
+function imageProblem(
+  image: File | undefined,
+  editor: DocumentEditor | null | undefined,
+): string | null {
+  if (!image) return t.clipboard.nothing;
+  if (!editor?.pasteImage) return t.clipboard.unsupported;
+  return image.size > MAX_IMAGE_FILE_BYTES
+    ? format(t.components.imageTooLarge, { n: MAX_IMAGE_FILE_BYTES / (1024 * 1024) })
+    : null;
+}
+
 /**
  * 粘贴：系统剪贴板里是自己最近一次复制的记号就粘引擎里那一份；是图片就当图片置入；别的什么也不做，状态栏说一声。
  */
@@ -278,42 +305,40 @@ export function pasteClipboard(
   const page = doc?.snapshot.pages[target.page];
   if (!page) return;
   // 这一页连添加都不行：引擎剪贴板里的、系统剪贴板里的图片都不粘
-  const blocked = addBlockedReason(doc, target.page);
+  const blocked = addBlockedByPage(doc, target.page);
   if (blocked !== null) {
     warn(store, blocked);
     return;
   }
   const record = state.clipboard;
-  if (record && content.token === record.token) {
-    if (!editor?.pasteObjects) {
-      warn(store, t.clipboard.unsupported);
-      return;
-    }
+  const own = record && content.token === record.token ? record : null;
+  const image = content.images[0];
+  // 做不了的（剪贴板里没有能粘的、不支持、图太大）先说清楚，不弹密码框
+  const problem = own
+    ? editor?.pasteObjects
+      ? null
+      : t.clipboard.unsupported
+    : imageProblem(image, editor);
+  if (problem !== null) {
+    warn(store, problem);
+    return;
+  }
+  // 整份文档不许修改：弹权限密码框，输对了接着粘这一份
+  const again = () => pasteClipboard(store, documentId, editor, content, target, mode);
+  if (!permitted(store, documentId, 'modify', again, { pages: [target.page] })) return;
+  if (own) {
     const samePage =
-      record.documentId === documentId && editor.pageKey?.(target.page) === record.pageKey;
-    const center = pasteCenter(record, samePage, page, target.point, mode);
+      own.documentId === documentId && editor!.pageKey?.(target.page) === own.pageKey;
+    const center = pasteCenter(own, samePage, page, target.point, mode);
     // 连着按几下，每一下都要比上一下多挪一点：不等引擎回话就记下
-    if (samePage && mode === 'auto') state.setClipboard({ ...record, pastes: record.pastes + 1 });
-    editor.pasteObjects(target.page, record.token, center, {
+    if (samePage && mode === 'auto') state.setClipboard({ ...own, pastes: own.pastes + 1 });
+    editor!.pasteObjects!(target.page, own.token, center, {
       done: ({ count }) => say(store, t.clipboard.pasted, count),
       failed: (message) => warn(store, message),
     });
     return;
   }
-  const image = content.images[0];
-  if (!image) {
-    warn(store, t.clipboard.nothing);
-    return;
-  }
-  if (!editor?.pasteImage) {
-    warn(store, t.clipboard.unsupported);
-    return;
-  }
-  if (image.size > MAX_IMAGE_FILE_BYTES) {
-    warn(store, format(t.components.imageTooLarge, { n: MAX_IMAGE_FILE_BYTES / (1024 * 1024) }));
-    return;
-  }
-  editor.pasteImage(target.page, image, target.point, {
+  editor!.pasteImage!(target.page, image!, target.point, {
     done: () => say(store, t.clipboard.pasted, 1),
     failed: (message) => warn(store, message),
   });

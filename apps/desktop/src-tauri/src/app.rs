@@ -72,10 +72,10 @@ use magpdf_ipc::messages::{
     DocInfo, DocSaveResult, DocSaved, EngineFailed, EngineRestored, ErrorCode, ExportImagesParams,
     ExportImagesStarted, ExportOriginalParams, MAX_BLANK_PAGES, OptimizeStarted, OriginalExported,
     OverlayBase, OverlayBaseCut, OverlayBasePage, OverlayBasePageParams, PageExtractResult,
-    PrintCalibrateParams, PrintCheck, PrintCheckParams, PrintPreview, PrintPreviewParams,
-    PrintStartParams, PrinterCapabilities, PrinterCapabilitiesParams, PrinterInfo,
-    PrinterOffsetParams, PrinterPropertiesParams, RpcError, SplitGridParams, TemplatePreview,
-    event, method,
+    PermissionNeed, PrintCalibrateParams, PrintCheck, PrintCheckParams, PrintPreview,
+    PrintPreviewParams, PrintStartParams, PrinterCapabilities, PrinterCapabilitiesParams,
+    PrinterInfo, PrinterOffsetParams, PrinterPropertiesParams, RpcError, SplitGridParams,
+    TemplatePreview, event, method,
 };
 use magpdf_ipc::shm::ShmError;
 use serde::Deserialize;
@@ -349,17 +349,20 @@ impl Shell {
     }
 
     /// 引擎重启之后（方案 9.3）：有打开密码的文档引擎按恢复文件开不出来，用记着的密码补开（有自动备份的读备份），
-    /// 接在引擎开出来的那些后面。补开时引擎又没了返回 `None`：等下一次 `engine.restored`。
+    /// 接在引擎开出来的那些后面；用权限密码解开过限制的，用记着的权限密码再解一次。补开、再解时引擎又没了返回
+    /// `None`：等下一次 `engine.restored`。
     async fn reopen_protected(&self, mut restored: Vec<DocInfo>) -> Option<Vec<DocInfo>> {
         let _one = self.passwords.opening.lock().await;
         // 恢复文件里记着各份文档最新的自动备份
         let recorded = leftover::documents_in(&self.recovery);
+        // 旧号、新号
         let mut moved = Vec::new();
         for old in self.docs() {
-            if restored
+            if let Some(doc) = restored
                 .iter()
-                .any(|doc| doc.path.eq_ignore_ascii_case(&old.path))
+                .find(|doc| doc.path.eq_ignore_ascii_case(&old.path))
             {
+                moved.push((old.doc_id, doc.doc_id));
                 continue;
             }
             let Some((password, attempt)) = self.passwords.retry(old.doc_id) else {
@@ -392,8 +395,67 @@ impl Shell {
                 self.hold(path, snapshot, now_ms());
             }
         }
+        for &(old_id, new_id) in &moved {
+            let Some(password) = self.passwords.owner(old_id) else {
+                continue;
+            };
+            let Some(doc) = restored
+                .iter_mut()
+                .find(|doc| doc.doc_id == new_id && doc.permissions.is_some())
+            else {
+                continue;
+            };
+            match self.request_unlock(new_id, &password).await {
+                Ok(info) => doc.permissions = info.permissions,
+                Err(error) if error.code == ErrorCode::EngineRestarted.code() => return None,
+                // 比如文件在别处改过、换了密码：照限制开着，界面要用到时再问
+                Err(error) => tracing::warn!("引擎重启后没能再解开文档的限制：{error}"),
+            }
+        }
         self.passwords.renumber(&moved);
         Some(restored)
+    }
+
+    /// 只发 `doc.unlock`。
+    async fn request_unlock(&self, doc_id: u32, password: &Secret) -> Result<DocInfo, RpcError> {
+        let params = json!({ "docId": doc_id, "ownerPassword": password.expose() });
+        let value = self.supervisor.request(method::DOC_UNLOCK, params).await?;
+        serde_json::from_value(value)
+            .map_err(|e| ErrorCode::Internal.error_with(format!("doc.unlock 的返回值看不懂：{e}")))
+    }
+
+    /// 用权限密码解开作者的限制（[`unlock_document`]）：请引擎核对（`doc.unlock`），改记着的那份文档，记住密码
+    ///（引擎重启后再解一次）。超过 127 字节的和打开密码一样截短再试。
+    async fn lift_restrictions(&self, doc_id: u32, password: Secret) -> Result<DocInfo, RpcError> {
+        let (pin, _) = self.pin(doc_id)?;
+        // C 字符串里不能有 NUL，这样的密码一定不对
+        if password.expose().contains('\0') {
+            return Err(ErrorCode::PasswordWrong.error());
+        }
+        let (info, password) = match self.request_unlock(doc_id, &password).await {
+            Ok(info) => (info, password),
+            Err(error) if error.code == ErrorCode::PasswordWrong.code() => {
+                // 超长的密码按规范只用前面一截（[`Secret::truncated`]）
+                let Some(short) = password.truncated() else {
+                    return Err(error);
+                };
+                self.still(&pin)?;
+                (self.request_unlock(doc_id, &short).await?, short)
+            }
+            Err(error) => return Err(error),
+        };
+        // 等引擎的工夫里文档关了、引擎重启了就不记
+        let now = self.still(&pin)?;
+        // 本来就没有限制的（或者别的请求刚解开），引擎没核对这个密码，不记
+        if now.permissions.is_some() {
+            self.passwords.remember_owner(doc_id, password);
+        }
+        if let Ok(mut docs) = self.docs.lock()
+            && let Some(doc) = docs.iter_mut().find(|doc| doc.doc_id == doc_id)
+        {
+            doc.permissions = info.permissions;
+        }
+        Ok(info)
     }
 
     pub(crate) fn docs(&self) -> Vec<DocInfo> {
@@ -411,6 +473,15 @@ impl Shell {
             .generation
             .pin(doc_id, self.supervisor.engine_pid(), &docs)?;
         Ok((pin, doc.clone()))
+    }
+
+    /// 这份开着的文档缺 `needs` 里哪一样许可就报 2006（《接口协议》12.1）：主进程弹对话框、起任务之前先查，引擎动手
+    /// 时再查一遍。没开着的不在这里管，照原来的路报错。
+    pub(crate) fn require(&self, doc_id: u32, needs: &[PermissionNeed]) -> Result<(), RpcError> {
+        self.docs()
+            .iter()
+            .find(|doc| doc.doc_id == doc_id)
+            .map_or(Ok(()), |doc| doc.require(needs))
     }
 
     /// 认住的还是那份文档时返回它现在的样子，动手前调。引擎换过报 1002，文档关掉了报 3005。
@@ -503,6 +574,7 @@ fn forwardable(name: &str) -> bool {
         || name == method::DOC_CREATE_BLANK
         || name == method::DOC_EXPORT_TEMPLATE
         || name == method::DOC_WRITE_COPY
+        || name == method::DOC_UNLOCK
         || name == method::OBJ_IMAGE_SOURCE
         || name == method::OBJ_EXPORT_IMAGE
         || name == method::DOC_CREATE_BUILTIN
@@ -1032,6 +1104,7 @@ async fn insert_pages_dialog(
     at: u32,
 ) -> Result<Option<Value>, RpcError> {
     let (pin, current) = shell.pin(doc_id)?;
+    current.require(&[PermissionNeed::Assemble])?;
     let mut dialog = rfd::AsyncFileDialog::new()
         .set_title("插入页面")
         .add_filter("PDF 文档", &["pdf"])
@@ -1072,6 +1145,7 @@ async fn extract_pages_dialog(
     page_ids: Vec<u32>,
 ) -> Result<Option<PageExtractResult>, RpcError> {
     let (pin, current) = shell.pin(doc_id)?;
+    current.require(&[PermissionNeed::Copy])?;
     let stem = Path::new(&current.title).file_stem().map_or_else(
         || current.title.clone(),
         |s| s.to_string_lossy().into_owned(),
@@ -1322,6 +1396,17 @@ async fn open_with_password(
     password: Secret,
 ) -> Result<DocInfo, RpcError> {
     shell.unlock(token, password).await
+}
+
+/// 用权限密码解开号是 `doc_id` 的文档作者设的限制，返回解开之后的样子（没有 `permissions` 了）。密码不对、只是打开
+/// 密码时报 `E_PASSWORD_WRONG`。
+#[tauri::command]
+async fn unlock_document(
+    shell: State<'_, Shell>,
+    doc_id: u32,
+    password: Secret,
+) -> Result<DocInfo, RpcError> {
+    shell.lift_restrictions(doc_id, password).await
 }
 
 /// 用户不开号是 `token` 的那一份了。还没打开过的新草稿删掉；崩溃恢复来的，备份和恢复清单留着，下次启动还能恢复。
@@ -1757,6 +1842,7 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
             pending_passwords,
             open_with_password,
             cancel_password,
+            unlock_document,
             stamp_library::stamp_library_list,
             stamp_library::stamp_library_import,
             stamp_library::stamp_library_read,
@@ -1857,6 +1943,7 @@ mod tests {
             "doc.createBlank",
             "doc.exportTemplate",
             "doc.writeCopy",
+            "doc.unlock",
             "obj.imageSource",
             "obj.exportImage",
             "doc.createBuiltin",

@@ -1,27 +1,57 @@
 import { ERROR_CODE } from '@magpdf/protocol';
+import type { PermissionNeed } from '@magpdf/protocol';
 import { useEffect, useId, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { describeError, isRpcError } from '../engine/transport';
 import { format, t } from '../i18n';
 import { useModalDialog } from './useModalDialog';
 
+/** 框上的话：打开密码一套，权限密码按缺的是哪种权限换一套。 */
+function words(name: string, need: PermissionNeed | undefined) {
+  if (need === undefined) {
+    const open = t.documentPassword;
+    return {
+      title: open.title,
+      message: format(open.message, { name }),
+      password: open.password,
+      submit: open.open,
+      busy: open.opening,
+      wrong: open.wrong,
+    };
+  }
+  const unlock = t.permission;
+  return {
+    title: unlock.title,
+    message: format(unlock.messages[need], { name }),
+    password: unlock.password,
+    submit: unlock.submit,
+    busy: unlock.checking,
+    wrong: unlock.wrong,
+  };
+}
+
 /**
  * 打开有密码的文档时的“输入密码”框（《交互设计》6.9“密码”），样子和印章库的密码框一样。回车等于“打开”，Esc 取消；
- * 正在打开时按钮不能再按、框关不掉。密码不对时框不关，标红、选中原来输的，不限次数。
+ * 正在打开时按钮不能再按、框关不掉。密码不对时框不关，标红、选中原来输的，不限次数。给了 `need` 时是要权限密码
+ * （6.9“权限”）：同一个框，换一套话。
  *
  * 密码只在输入框里：不进组件状态、store、本地存储、日志和状态栏；打开了、取消了就把输入框清掉。
  */
 export function DocumentPasswordDialog({
   name,
+  need,
   onSubmit,
   onCancel,
 }: {
   /** 是哪一份 */
   readonly name: string;
-  /** 用这个密码打开；打开了框由外面收起。密码不对时以 `E_PASSWORD_WRONG` 拒绝，别的原因拒绝时框里写出来 */
+  /** 要权限密码：缺的是哪一种权限；打开密码不给 */
+  readonly need?: PermissionNeed | undefined;
+  /** 用这个密码打开（解开限制）；成了框由外面收起。密码不对时以 `E_PASSWORD_WRONG` 拒绝，别的原因拒绝时框里写出来 */
   readonly onSubmit: (password: string) => Promise<void>;
   readonly onCancel: () => void;
 }) {
+  const text = words(name, need);
   const dialog = useRef<HTMLDialogElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const ids = useId();
@@ -64,7 +94,7 @@ export function DocumentPasswordDialog({
       field.value = '';
     } catch (error) {
       const wrong = isRpcError(error) && error.code === ERROR_CODE.E_PASSWORD_WRONG;
-      setProblem({ text: wrong ? t.documentPassword.wrong : describeError(error), wrong });
+      setProblem({ text: wrong ? text.wrong : describeError(error), wrong });
       retry.current = true;
       running.current = false;
       setBusy(false);
@@ -80,8 +110,8 @@ export function DocumentPasswordDialog({
   return (
     <dialog
       ref={dialog}
-      className="mg-dialog mg-document-password"
-      aria-label={t.documentPassword.title}
+      className={`mg-dialog mg-document-password${need ? ' mg-permission-password' : ''}`}
+      aria-label={text.title}
       aria-describedby={`${ids}-message`}
       aria-busy={busy}
       onKeyDown={(event) => event.stopPropagation()}
@@ -91,14 +121,14 @@ export function DocumentPasswordDialog({
         cancel();
       }}
     >
-      <header className="mg-dialog-title">{t.documentPassword.title}</header>
+      <header className="mg-dialog-title">{text.title}</header>
       <form noValidate onSubmit={(event) => void submit(event)}>
         <div className="mg-document-password-body">
           <p id={`${ids}-message`} className="mg-document-password-message">
-            {format(t.documentPassword.message, { name })}
+            {text.message}
           </p>
           <div className="mg-document-password-field">
-            <label htmlFor={`${ids}-password`}>{t.documentPassword.password}</label>
+            <label htmlFor={`${ids}-password`}>{text.password}</label>
             <input
               id={`${ids}-password`}
               ref={input}
@@ -121,7 +151,7 @@ export function DocumentPasswordDialog({
             {t.documentPassword.cancel}
           </button>
           <button type="submit" disabled={busy}>
-            {busy ? t.documentPassword.opening : t.documentPassword.open}
+            {busy ? text.busy : text.submit}
           </button>
         </footer>
       </form>

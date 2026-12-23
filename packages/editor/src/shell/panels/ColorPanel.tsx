@@ -106,6 +106,10 @@ export function ColorPanel({ api }: { readonly api?: PanelVisibility }) {
   const epoch = useEditorStore((s) =>
     documentId ? (s.documents[documentId]?.colorEpoch ?? 0) : 0,
   );
+  /** 整份文档的权限：作者不许修改时原有对象的颜色也改不了 */
+  const permissions = useEditorStore((s) =>
+    documentId ? s.documents[documentId]?.permissions : undefined,
+  );
   const settings = useEditorStore((s) => s.shapeSettings);
   const paintRole = useEditorStore((s) => s.paintRole);
   /** 拖滑块中途的颜色 */
@@ -161,7 +165,7 @@ export function ColorPanel({ api }: { readonly api?: PanelVisibility }) {
 
   const role: PaintRole = textOnly ? 'fill' : line ? 'stroke' : paintRole;
   const current = role === 'fill' ? fill : stroke;
-  const target = paintTarget(snapshot, selection, sessionLocked);
+  const target = paintTarget(snapshot, selection, sessionLocked, permissions);
   const blocked =
     target.kind === 'refused'
       ? target.reason

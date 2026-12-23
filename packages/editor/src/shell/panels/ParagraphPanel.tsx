@@ -11,7 +11,6 @@ import {
 import type { TextAlign } from '../../document/textStyle';
 import { format, t } from '../../i18n';
 import { useEditorStore } from '../../store/editorStore';
-import { readOnlyReason } from '../../store/pageAccess';
 import { keepsTextEditProps } from '../keepsTextEdit';
 import { ShellContext } from '../shellContext';
 import { FrozenLine } from './FrozenLine';
@@ -151,17 +150,17 @@ function checkLineHeightRange(lineHeight: number): string | null {
 
 /** 选中一个文本组件：改它的 `extra.align`、`extra.lineHeight`，每改一样一步撤销。 */
 function ComponentParagraph({ target }: { readonly target: ComponentTarget }) {
-  const { component, frozen, page } = target;
+  const { component, frozen, blockedReason, page } = target;
   const { shown, apply, failures } = useComponentStyle(target);
   return (
     <Frame caption={t.paragraph.caption.component}>
-      {frozen ? <FrozenLine page={page} /> : null}
+      {frozen ? <FrozenLine page={page} reason={blockedReason} /> : null}
       <ParagraphForm
         key={failures}
         align={shown.align}
         lineHeight={shown.lineHeight}
         disabled={frozen}
-        disabledReason={frozen ? (readOnlyReason(page) ?? t.overlayOnly.properties) : undefined}
+        disabledReason={frozen ? (blockedReason ?? t.overlayOnly.properties) : undefined}
         forNewText={false}
         validateLineHeight={(lineHeight) =>
           checkComponent('text', {

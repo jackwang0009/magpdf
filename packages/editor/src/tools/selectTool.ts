@@ -32,6 +32,7 @@ import {
   resizeRectByHandle,
 } from './handles';
 import type { HandleId } from './handles';
+import { documentRestriction } from '../store/pageAccess';
 import { addBlockedForObjects, isImmovable, transition } from './machine';
 import type {
   InteractionOverlay,
@@ -332,7 +333,7 @@ function onPointerMove(
         const ids = dragTargets(ctx, state.hitId);
         const startRects = rectsFor(ctx, ids);
         const snapping = moveSnapping(ctx, state.hitId, ids, startRects, event.alt);
-        const noCopy = addBlockedForObjects(ctx, ids);
+        const noCopy = addBlockedForObjects(ctx, ids) ?? documentRestriction(ctx, 'modify');
         return dragStep(ctx, null, {
           kind: 'moving',
           startDoc: state.startDoc,
@@ -547,7 +548,8 @@ function onCommand(state: SelectState, command: string, ctx: ToolContext): Trans
     case 'edit.nudgeDownLarge':
       return nudge(ctx, 0, step * 10);
     case 'edit.delete':
-      return ctx.selection.length && !isImmovable(ctx, ctx.selection)
+      // 整份文档不许修改的照样发出去：删除入口弹权限密码框（`store/deleteRequest`）
+      return ctx.selection.length && !isImmovable({ ...ctx, permissions: undefined }, ctx.selection)
         ? transition(idle, { type: 'deleteObjects', ids: ctx.selection })
         : transition(idle);
     case 'edit.deselect':

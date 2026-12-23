@@ -168,6 +168,8 @@ error_codes! {
     PasswordWrong = 2003, "E_PASSWORD_WRONG", "密码错误";
     FileDamaged = 2004, "E_FILE_DAMAGED", "文件损坏，自动修复也失败";
     Unsupported = 2005, "E_UNSUPPORTED", "不支持的文件";
+    /// `data.need` 是缺的那一种（[`PermissionNeed`]），`message` 是写给用户看的原因。
+    PermissionDenied = 2006, "E_PERMISSION_DENIED", "作者不允许这样操作";
     WriteFailed = 2007, "E_WRITE_FAILED", "写文件失败";
     SignedFullSave = 2008, "E_SIGNED_FULL_SAVE", "已签名的文档不能完整重写";
     VersionConflict = 3001, "E_VERSION_CONFLICT", "文档已经被别的操作修改";
@@ -238,6 +240,8 @@ names! {
         /// [`DocCreateOverlayParams`]。
         DOC_CREATE_OVERLAY = "doc.createOverlay";
         DOC_CLOSE = "doc.close";
+        /// 主进程用：用权限密码解开作者的限制（方案 9.4），参数见 [`DocUnlockParams`]，返回 [`DocInfo`]。不改文档。
+        DOC_UNLOCK = "doc.unlock";
         DOC_SAVE = "doc.save";
         /// 主进程用：把文档现在的样子完整重写成另一份文件，会话不变，参数见 [`DocWriteCopyParams`]。优化保存的快照。
         DOC_WRITE_COPY = "doc.writeCopy";
@@ -489,6 +493,118 @@ pub struct DocInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub encrypted: Option<bool>,
+    /// 作者限制了这份文档（方案 9.4）。没有限制的（没加密、用权限密码打开的、已经用权限密码解开的）省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub permissions: Option<DocPermissions>,
+}
+
+/// 作者许可的操作（ISO 32000-1 表 22，照 PDFium 说的），`true` 是许可。至少有一项不许可时才有这个结构。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DocPermissions {
+    /// 修改内容（第 4 位）：对象、组件、识别文字层。
+    pub modify: bool,
+    /// 插入、删除、移动、旋转、裁剪页面（第 11 位，或者第 4 位）。
+    pub assemble: bool,
+    /// 复制内容（第 5 位）：复制、剪切到剪贴板，导出为图片、导出原图、提取印章、拆分、提取页面，插进别的文档。
+    pub copy: bool,
+    pub print: PrintPermission,
+}
+
+/// 作者许可怎样打印（第 3、12 位）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum PrintPermission {
+    /// 不许打印。
+    None,
+    /// 只许低质量打印：按 150 dpi 作为图像打印。
+    Low,
+    Full,
+}
+
+/// 一个操作要作者许可的是哪一种：2006 `E_PERMISSION_DENIED` 的 `data.need`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum PermissionNeed {
+    Modify,
+    Assemble,
+    Copy,
+    Print,
+}
+
+impl DocPermissions {
+    /// 什么都许可：没加密的、用权限密码打开的、解开了的。
+    pub const ALL: Self = Self {
+        modify: true,
+        assemble: true,
+        copy: true,
+        print: PrintPermission::Full,
+    };
+
+    /// 这一种能不能做。只许低质量打印也算能打。
+    pub fn allows(&self, need: PermissionNeed) -> bool {
+        match need {
+            PermissionNeed::Modify => self.modify,
+            PermissionNeed::Assemble => self.assemble,
+            PermissionNeed::Copy => self.copy,
+            PermissionNeed::Print => self.print != PrintPermission::None,
+        }
+    }
+
+    /// 按先后查 `needs`，缺哪一种就按它报 2006。
+    pub fn require(&self, needs: &[PermissionNeed]) -> Result<(), RpcError> {
+        match needs.iter().find(|&&need| !self.allows(need)) {
+            Some(need) => Err(need.denied()),
+            None => Ok(()),
+        }
+    }
+}
+
+impl DocInfo {
+    /// 这份文档许不许做要 `needs` 的事：主进程弹对话框、起任务之前查的就是它（引擎那边还会再查一遍）。
+    pub fn require(&self, needs: &[PermissionNeed]) -> Result<(), RpcError> {
+        self.permissions
+            .map_or(Ok(()), |permissions| permissions.require(needs))
+    }
+}
+
+impl PermissionNeed {
+    /// 不许做这一种时给用户看的话。引擎和主进程都从这里拿，不各写一份。
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Modify | Self::Assemble => "作者不允许修改这份文档",
+            Self::Copy => "作者不允许复制这份文档的内容",
+            Self::Print => "作者不允许打印这份文档",
+        }
+    }
+
+    /// 2006 `E_PERMISSION_DENIED`：`message` 是 [`Self::reason`]，`data.need` 是这一种。
+    pub fn denied(self) -> RpcError {
+        let mut error = RpcError::new(ErrorCode::PermissionDenied, self.reason());
+        error.data = serde_json::from_value(serde_json::json!({ "need": self })).ok();
+        error
+    }
+}
+
+/// `doc.unlock` 的参数，只有主进程能发。密码不对、对的是打开密码而不是权限密码，都报 2003。
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocUnlockParams {
+    pub doc_id: u32,
+    pub owner_password: String,
+}
+
+/// 不写出密码，免得进日志。
+impl fmt::Debug for DocUnlockParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DocUnlockParams")
+            .field("doc_id", &self.doc_id)
+            .finish_non_exhaustive()
+    }
 }
 
 /// `doc.createBlank` 一次最多建多少页。
@@ -2531,6 +2647,22 @@ pub struct PageExtractParams {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<Vec<u64>>", optional)]
     pub hidden: Vec<u64>,
+    /// 写出来做什么用：引擎照它查作者给的权限。
+    #[serde(default)]
+    #[ts(as = "Option<ExtractPurpose>", optional)]
+    pub purpose: ExtractPurpose,
+}
+
+/// `page.extract` 写出来的页做什么用。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum ExtractPurpose {
+    /// 提取页面、拆分、导出为图片：要“复制内容”。没给时算这一种。
+    #[default]
+    Copy,
+    /// 打印：要“打印”。
+    Print,
 }
 
 /// `page.extract` 的返回值。
@@ -2994,6 +3126,9 @@ pub enum JobSpec {
         /// 每一页不打的对象（[`PageExtractResult::hidden`]）；空的就是都打。
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         hidden: Vec<Vec<u32>>,
+        /// 有值时一律作为图像打印，位图最高按这个分辨率渲染（作者只许低质量打印的文档，《接口协议》12.1）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_dpi: Option<u32>,
     },
     /// 导出为图片：读 `source`（`page.extract` 写的那几页），第 i 页写成 `files[i]`。
     #[serde(rename_all = "camelCase")]
@@ -3907,6 +4042,84 @@ mod tests {
         )
         .unwrap();
         out
+    }
+
+    #[test]
+    fn debug_output_of_unlock_never_shows_the_password() {
+        let params = DocUnlockParams {
+            doc_id: 7,
+            owner_password: "提单 secret 123".to_owned(),
+        };
+        assert_eq!(format!("{params:?}"), "DocUnlockParams { doc_id: 7, .. }");
+    }
+
+    #[test]
+    fn a_denied_operation_says_why_and_which_permission_it_needs() {
+        use PermissionNeed::{Assemble, Copy, Modify, Print};
+        for (need, name, reason) in [
+            (Modify, "modify", "作者不允许修改这份文档"),
+            (Assemble, "assemble", "作者不允许修改这份文档"),
+            (Copy, "copy", "作者不允许复制这份文档的内容"),
+            (Print, "print", "作者不允许打印这份文档"),
+        ] {
+            let error = need.denied();
+            assert_eq!(
+                serde_json::to_value(&error).unwrap(),
+                serde_json::json!({ "code": 2006, "message": reason, "data": { "need": name } })
+            );
+        }
+    }
+
+    #[test]
+    fn each_permission_is_checked_on_its_own_and_low_quality_still_prints() {
+        use PermissionNeed::{Assemble, Copy, Modify, Print};
+        assert_eq!(
+            DocPermissions::ALL.require(&[Modify, Assemble, Copy, Print]),
+            Ok(())
+        );
+        for (without, denied) in [
+            (
+                DocPermissions {
+                    modify: false,
+                    ..DocPermissions::ALL
+                },
+                Modify,
+            ),
+            (
+                DocPermissions {
+                    assemble: false,
+                    ..DocPermissions::ALL
+                },
+                Assemble,
+            ),
+            (
+                DocPermissions {
+                    copy: false,
+                    ..DocPermissions::ALL
+                },
+                Copy,
+            ),
+            (
+                DocPermissions {
+                    print: PrintPermission::None,
+                    ..DocPermissions::ALL
+                },
+                Print,
+            ),
+        ] {
+            for need in [Modify, Assemble, Copy, Print] {
+                assert_eq!(without.allows(need), need != denied, "{without:?} {need:?}");
+            }
+            assert_eq!(
+                without.require(&[Modify, Assemble, Copy, Print]),
+                Err(denied.denied())
+            );
+        }
+        let low = DocPermissions {
+            print: PrintPermission::Low,
+            ..DocPermissions::ALL
+        };
+        assert!(low.allows(Print), "只许低质量打印也能打");
     }
 
     #[test]

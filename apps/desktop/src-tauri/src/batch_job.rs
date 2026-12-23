@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 
 use magpdf_ipc::messages::{
     BatchPrepareParams, ErrorCode, JobDone, JobFailed, JobKind, JobLine, JobProgress, JobSpec,
-    OptimizeOutcome, RpcError, SplitGridParams, event, method,
+    OptimizeOutcome, PermissionNeed, RpcError, SplitGridParams, event, method,
 };
 use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager};
@@ -222,6 +222,8 @@ pub(crate) async fn start_serial_batch(
     step: u64,
 ) -> Result<u32, RpcError> {
     let shell = app.state::<Shell>();
+    // 生成出来的是新文件，原文档要又能改又能复制（《接口协议》12.1）
+    shell.require(doc_id, &[PermissionNeed::Modify, PermissionNeed::Copy])?;
     let draft = shell.templates.prepare_draft()?;
     let source = draft.path.with_file_name(JOB_SOURCE);
     let prepare = BatchPrepareParams {
@@ -269,6 +271,7 @@ pub(crate) async fn start_split_grid(
         return Err(ErrorCode::InvalidArgument.error_with("pageIds 不能是空的"));
     }
     let shell = app.state::<Shell>();
+    shell.require(params.doc_id, &[PermissionNeed::Copy])?;
     let draft = shell.templates.prepare_draft()?;
     let source = draft.path.with_file_name(JOB_SOURCE);
     let extracted = shell

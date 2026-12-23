@@ -47,6 +47,7 @@ fn main() {
             "pending_passwords",
             "open_with_password",
             "cancel_password",
+            "unlock_document",
             "stamp_library_list",
             "stamp_library_import",
             "stamp_library_read",

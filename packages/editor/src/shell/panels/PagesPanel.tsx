@@ -5,6 +5,7 @@ import { ptToMm } from '../../geometry';
 import { format, t } from '../../i18n';
 import { activeDocument, editorStore, useEditorStore } from '../../store/editorStore';
 import type { PageSnapshot } from '../../document/types';
+import { documentRestriction } from '../../store/pageAccess';
 import { overlayOnlyDetail } from '../DocumentBanner';
 import { useEditorHost } from '../editorHost';
 import {
@@ -66,6 +67,8 @@ export function PagesPanel() {
   const selection = useMemo(() => new Set(doc ? selectedPages(doc) : []), [doc]);
   const scanPages = useMemo(() => new Set(doc?.ocrAuto?.scanPages ?? []), [doc?.ocrAuto]);
   const can = pageAbilities(host, documentId);
+  // 作者不许调整页面时：插入、旋转、取消裁剪灰着、悬停写原因，页拖不动；删除、提取、拆分照常点（弹权限密码框）
+  const assembleBlocked = documentRestriction(doc, 'assemble');
   const pageTarget: PageTarget | null = documentId
     ? { host, documentId, scrollToPage: (index) => commands.controller()?.scrollToPage(index) }
     : null;
@@ -166,6 +169,10 @@ export function PagesPanel() {
           event.stopPropagation();
           const chosen = [...selection].sort((a, b) => a - b);
           if (!can.move || chosen.length === 0) break;
+          if (assembleBlocked !== null) {
+            editorStore.getState().setStatusMessage(assembleBlocked, 'warning');
+            break;
+          }
           const to = Math.max(0, Math.min(count - chosen.length, chosen[0]! + step));
           if (!isInPlace(chosen, to)) reorder(chosen, to);
           break;
@@ -247,7 +254,7 @@ export function PagesPanel() {
 
   /** 拖放的那几个事件。拖的是选中的页：带上全部选中的；拖的是没选中的：只拖它，并选中它。 */
   const rowDragProps = (index: number, selected: boolean): HTMLAttributes<HTMLDivElement> => {
-    if (!can.move || !documentId) return {};
+    if (!can.move || !documentId || assembleBlocked !== null) return {};
     const gapAt = (event: DragEvent<HTMLDivElement>) => {
       const rect = event.currentTarget.getBoundingClientRect();
       return event.clientY < rect.top + rect.height / 2 ? index : index + 1;
@@ -349,6 +356,7 @@ export function PagesPanel() {
                       : null
                 }
                 dragProps={rowDragProps(page.index, selection.has(page.index))}
+                title={assembleBlocked ?? undefined}
                 onClick={(event) => onRowClick(event, page.index)}
                 onContextMenu={(event) => {
                   event.preventDefault();
@@ -374,18 +382,21 @@ export function PagesPanel() {
           <ContextMenuItem
             icon="rotateRight"
             label={t.pages.rotateRight}
-            disabled={!can.rotate}
+            disabled={!can.rotate || assembleBlocked !== null}
+            title={assembleBlocked ?? undefined}
             onSelect={() => rotate(shownMenu.pages, 90)}
           />
           <ContextMenuItem
             icon="rotateLeft"
             label={t.pages.rotateLeft}
-            disabled={!can.rotate}
+            disabled={!can.rotate || assembleBlocked !== null}
+            title={assembleBlocked ?? undefined}
             onSelect={() => rotate(shownMenu.pages, -90)}
           />
           <ContextMenuItem
             label={t.pages.rotateHalf}
-            disabled={!can.rotate}
+            disabled={!can.rotate || assembleBlocked !== null}
+            title={assembleBlocked ?? undefined}
             onSelect={() => rotate(shownMenu.pages, 180)}
           />
           <ContextMenuItem
@@ -394,7 +405,8 @@ export function PagesPanel() {
                 ? format(t.pages.resetCropSome, { n: shownMenu.pages.length })
                 : t.pages.resetCrop
             }
-            disabled={!can.resetCrop}
+            disabled={!can.resetCrop || assembleBlocked !== null}
+            title={assembleBlocked ?? undefined}
             onSelect={() => {
               setMenu(null);
               if (pageTarget) void resetCropBox(pageTarget, shownMenu.pages);
@@ -403,12 +415,14 @@ export function PagesPanel() {
           <div className="mg-menu-sep" role="separator" />
           <ContextMenuItem
             label={t.pages.insertBefore}
-            disabled={!can.insertBlank}
+            disabled={!can.insertBlank || assembleBlocked !== null}
+            title={assembleBlocked ?? undefined}
             onSelect={() => insertBlank(shownMenu.pages[0]!, shownMenu.pages[0]!)}
           />
           <ContextMenuItem
             label={t.pages.insertAfter}
-            disabled={!can.insertBlank}
+            disabled={!can.insertBlank || assembleBlocked !== null}
+            title={assembleBlocked ?? undefined}
             onSelect={() => {
               const last = shownMenu.pages.at(-1)!;
               insertBlank(last + 1, last);
@@ -416,7 +430,8 @@ export function PagesPanel() {
           />
           <ContextMenuItem
             label={t.pages.insertFile}
-            disabled={!can.insertFile}
+            disabled={!can.insertFile || assembleBlocked !== null}
+            title={assembleBlocked ?? undefined}
             onSelect={() => insertFile(shownMenu.pages.at(-1)! + 1)}
           />
           <ContextMenuItem
@@ -484,6 +499,7 @@ function PageRow({
   recognizing,
   drop,
   dragProps,
+  title,
   onClick,
   onContextMenu,
 }: {
@@ -498,6 +514,8 @@ function PageRow({
   /** 拖页时放在这一行的上面（下面）：画一条线 */
   readonly drop: 'above' | 'below' | null;
   readonly dragProps: HTMLAttributes<HTMLDivElement>;
+  /** 悬停时说的话：作者不许调整页面时的原因 */
+  readonly title: string | undefined;
   readonly onClick: (event: MouseEvent) => void;
   readonly onContextMenu: (event: MouseEvent) => void;
 }) {
@@ -519,6 +537,7 @@ function PageRow({
         drop ? ` mg-drop-${drop}` : ''
       }`}
       style={{ top: page.index * ROW_HEIGHT, height: ROW_HEIGHT }}
+      title={title}
       {...dragProps}
       onClick={onClick}
       onContextMenu={onContextMenu}

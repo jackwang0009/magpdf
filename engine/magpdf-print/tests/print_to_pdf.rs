@@ -146,10 +146,22 @@ struct PrintedPage {
     bitmap: Bitmap,
     images: usize,
     paths: usize,
+    /// 页面上位图里分辨率最高的那个：像素数除以摆放的大小（dpi）。没有位图是 0。
+    image_dpi: f32,
 }
 
 /// 用 `settings` 把 `source` 打到 PDF 打印机，等文件写完，再打开检查。
 fn print(lib: &Library, source: Vec<u8>, settings: &PrintSettings) -> Printed {
+    print_capped(lib, source, settings, None)
+}
+
+/// 同上，位图最高按 `max_dpi` 渲染（[`PrintRun::max_dpi`]）。
+fn print_capped(
+    lib: &Library,
+    source: Vec<u8>,
+    settings: &PrintSettings,
+    max_dpi: Option<u32>,
+) -> Printed {
     let out = temp_output();
     let doc = Document::load_bytes(lib, source, None).expect("打开样张");
     let prepared = prepare(&settings.printer, settings).expect("备好驱动设置");
@@ -162,6 +174,7 @@ fn print(lib: &Library, source: Vec<u8>, settings: &PrintSettings) -> Printed {
         offset_mm: settings.offset_mm,
         style: RenderStyle::new(settings.color, settings.annotations, settings.label),
         as_image: settings.as_image,
+        max_dpi,
         copies: prepared.software_copies,
         collate: settings.collate,
         hidden: &[],
@@ -186,6 +199,15 @@ fn print(lib: &Library, source: Vec<u8>, settings: &PrintSettings) -> Printed {
                 bitmap,
                 images: kinds.iter().filter(|k| **k == ObjectKind::Image).count(),
                 paths: kinds.iter().filter(|k| **k == ObjectKind::Path).count(),
+                image_dpi: page
+                    .objects()
+                    .filter_map(|object| {
+                        let (width, _) = object.image_pixel_size()?;
+                        let matrix = object.matrix()?;
+                        let placed = matrix.a.hypot(matrix.b);
+                        (placed > 0.0).then(|| width as f32 / placed * 72.0)
+                    })
+                    .fold(0.0, f32::max),
             }
         })
         .collect();
@@ -282,6 +304,32 @@ fn as_image_print_sends_bitmaps_at_the_same_place() {
         printed.pages.iter().all(|p| p.images >= 1),
         "作为图像打印每页都该是位图"
     );
+}
+
+#[test]
+fn low_quality_print_sends_bitmaps_of_at_most_150_dpi() {
+    if !installed() {
+        return;
+    }
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let lib = Library::init().expect("PDFium");
+    // 没让按图像打印、标签模式要按设备分辨率：有上限时都按它来
+    for label in [false, true] {
+        let settings = settings(|s| s.label = label);
+        let printed = print_capped(&lib, two_page_sample(), &settings, Some(150));
+        assert_eq!(printed.pages.len(), 2);
+        assert_page_one(&printed.pages[0]);
+        assert_page_two(&printed.pages[1]);
+        for page in &printed.pages {
+            eprintln!("标签模式 {label}：位图 {:.1} dpi", page.image_dpi);
+            assert!(page.images >= 1, "要作为图像打印");
+            assert!(
+                page.image_dpi > 0.0 && page.image_dpi <= 151.0,
+                "位图 {} dpi",
+                page.image_dpi
+            );
+        }
+    }
 }
 
 #[test]
@@ -453,6 +501,7 @@ fn printing_to_a_missing_folder_fails_without_leaving_a_job() {
         offset_mm: [0.0, 0.0],
         style: RenderStyle::new(PrintColor::Color, PrintAnnotations::DocAndAnnots, false),
         as_image: false,
+        max_dpi: None,
         copies: 1,
         collate: false,
         hidden: &[],

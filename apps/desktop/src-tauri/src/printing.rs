@@ -14,6 +14,9 @@
 //!   批注，打的是请引擎 `print.calibration` 按纸张大小做的一页；
 //! - `printer_remember_offset`：只记下这台打印机的打印偏移（量过校准页之后界面算出来的），不动记着的纸张。
 //!
+//! 作者给的权限（《接口协议》12.1）：不许打印的，`print_start` 报 2006；只许低质量打印的，不管界面传什么都按图像、
+//! 位图不超过 [`LOW_QUALITY_DPI`]，预览和条码检查按打出来的样子算。
+//!
 //! 打印机的事（枚举、驱动设置、能力、对话框）都是同步的 Win32 调用，有的会阻塞（属性对话框、慢的网络打印机），
 //! 一律放在阻塞线程里，不占 Tauri 的异步运行时。界面交回来的驱动设置（Base64）不可信，`magpdf-print` 让驱动校验
 //! 过才用。日志里不记文档的内容、路径和文件名。
@@ -25,17 +28,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use magpdf_ipc::messages::{
-    ErrorCode, JobKind, JobSpec, PageExtractParams, PageExtractResult, PrintAnnotations,
-    PrintCalibrateParams, PrintCheck, PrintCheckParams, PrintDuplex, PrintLayoutCalibrationParams,
-    PrintLayoutCheckParams, PrintLayoutPreviewParams, PrintPreview, PrintPreviewParams, PrintScale,
-    PrintSettings, PrintSheet, PrintStartParams, PrinterCapabilities, PrinterCapabilitiesParams,
-    PrinterInfo, PrinterOffsetParams, PrinterPropertiesParams, RpcError, method,
+    DocInfo, ErrorCode, ExtractPurpose, JobKind, JobSpec, PageExtractParams, PageExtractResult,
+    PermissionNeed, PrintAnnotations, PrintCalibrateParams, PrintCheck, PrintCheckParams,
+    PrintDuplex, PrintLayoutCalibrationParams, PrintLayoutCheckParams, PrintLayoutPreviewParams,
+    PrintPermission, PrintPreview, PrintPreviewParams, PrintScale, PrintSettings, PrintSheet,
+    PrintStartParams, PrinterCapabilities, PrinterCapabilitiesParams, PrinterInfo,
+    PrinterOffsetParams, PrinterPropertiesParams, RpcError, method,
 };
 use magpdf_print::PrintError;
 use magpdf_print::check::{
     check_calibration_paper, check_offset, check_printer_name, check_settings,
 };
-use magpdf_print::geometry::DeviceGeometry;
+use magpdf_print::geometry::{DeviceGeometry, render_divisor};
 use serde_json::Value;
 use tauri::{AppHandle, Manager, WebviewWindow};
 
@@ -53,6 +57,9 @@ const CALIBRATION_NAME: &str = "打印校准页";
 
 /// 一次最多打印多少页（含重复的）：界面按范围换算出来的页号不会比这多，再多一定是传错了。
 const MAX_PAGES: usize = 100_000;
+
+/// 作者只许低质量打印时，位图最高按这个分辨率渲染（dpi）。
+const LOW_QUALITY_DPI: u32 = 150;
 
 /// 快照目录至少放多久才算是上次没清走的（启动时清理）。
 const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
@@ -75,6 +82,25 @@ fn rpc(error: PrintError) -> RpcError {
 /// 打印设置里数值不合法：参数不合法，说明原样给用户。
 fn invalid_settings(error: PrintError) -> RpcError {
     invalid(error.to_string())
+}
+
+/// 这份文档打印时位图最高按多少 dpi 渲染：作者只许低质量打印的是 [`LOW_QUALITY_DPI`]，别的不限。
+fn dpi_cap(doc: &DocInfo) -> Option<u32> {
+    doc.permissions
+        .is_some_and(|permissions| permissions.print == PrintPermission::Low)
+        .then_some(LOW_QUALITY_DPI)
+}
+
+/// 打出来实际是多少 dpi：有上限时按图像打印，网格是设备点的整数分之一（和任务进程里打印时一样，见
+/// [`magpdf_print::render::PrintRun::max_dpi`]）。
+fn printed_dpi(dpi: [u32; 2], cap: Option<u32>) -> [u32; 2] {
+    match cap {
+        Some(cap) => {
+            let divisor = render_divisor(dpi, cap);
+            dpi.map(|d| d / divisor)
+        }
+        None => dpi,
+    }
 }
 
 /// 在阻塞线程上做打印机的事，出的错换成 [`RpcError`]。
@@ -123,7 +149,7 @@ pub(crate) async fn print_preview(
 ) -> Result<PrintPreview, RpcError> {
     check_settings(&params.settings).map_err(invalid_settings)?;
     // 问打印机可能要等一阵，之后才请引擎画：认住文档（[`crate::doc_pin`]）
-    let (pin, _) = shell.pin(params.doc_id)?;
+    let (pin, doc) = shell.pin(params.doc_id)?;
     let settings = params.settings.clone();
     let geometry = blocking(move || os::geometry(&settings)).await?;
     let settings = params.settings;
@@ -132,7 +158,7 @@ pub(crate) async fn print_preview(
         page_id: params.page_id,
         paper: geometry.paper_pt(),
         printable: geometry.printable_pt(),
-        dpi: geometry.dpi,
+        dpi: printed_dpi(geometry.dpi, dpi_cap(&doc)),
         scale: settings.scale,
         color: settings.color,
         annotations: settings.annotations,
@@ -159,12 +185,13 @@ const UNSELECTED_DPI: u32 = 203;
 
 /// 请引擎 `print.check` 的参数。有打印设置时（`printer` 是设置和向打印机问好的纸张、可打印区域、分辨率）：排版、
 /// 批注、标签模式按设置；没有时纸张就是页面本身、实际大小，按 [`UNSELECTED_DPI`] 的标签打印机算（标签模式，连批注
-/// 一起画）。`hidden`（界面上隐藏着的对象）原样带过去。
+/// 一起画）。`hidden`（界面上隐藏着的对象）原样带过去。分辨率按打出来实际的算（`dpi_cap` 见 [`dpi_cap`]）。
 fn check_request(
     doc_id: u32,
     page_id: u32,
     printer: Option<(&PrintSettings, &DeviceGeometry)>,
     hidden: Vec<u64>,
+    dpi_cap: Option<u32>,
 ) -> PrintLayoutCheckParams {
     match printer {
         Some((settings, geometry)) => PrintLayoutCheckParams {
@@ -176,7 +203,7 @@ fn check_request(
                 scale: settings.scale,
                 offset_mm: settings.offset_mm,
             }),
-            dpi: geometry.dpi,
+            dpi: printed_dpi(geometry.dpi, dpi_cap),
             annotations: settings.annotations,
             label: settings.label,
             hidden,
@@ -185,7 +212,7 @@ fn check_request(
             doc_id,
             page_id,
             sheet: None,
-            dpi: [UNSELECTED_DPI; 2],
+            dpi: printed_dpi([UNSELECTED_DPI; 2], dpi_cap),
             annotations: PrintAnnotations::DocAndAnnots,
             label: true,
             hidden,
@@ -201,7 +228,7 @@ pub(crate) async fn print_check(
     params: PrintCheckParams,
 ) -> Result<PrintCheck, RpcError> {
     // 有打印设置时要先问打印机，之后才请引擎查
-    let (pin, _) = shell.pin(params.doc_id)?;
+    let (pin, doc) = shell.pin(params.doc_id)?;
     let geometry = match &params.settings {
         Some(settings) => {
             check_settings(settings).map_err(invalid_settings)?;
@@ -215,6 +242,7 @@ pub(crate) async fn print_check(
         params.page_id,
         params.settings.as_ref().zip(geometry.as_ref()),
         params.hidden,
+        dpi_cap(&doc),
     );
     shell.still(&pin)?;
     let value = shell
@@ -256,8 +284,13 @@ pub(crate) async fn print_start(
     check_start(&params)?;
     let shell = app.state::<Shell>();
     // 要问打印机、打印到文件的还要问存到哪里，之后才请引擎写快照：认住文档（[`crate::doc_pin`]）
-    let (pin, _) = shell.pin(params.doc_id)?;
-    let settings = params.settings.clone();
+    let (pin, doc) = shell.pin(params.doc_id)?;
+    // 作者不许打印的现在就报，不问打印机、不弹框
+    doc.require(&[PermissionNeed::Print])?;
+    let max_dpi = dpi_cap(&doc);
+    let mut settings = params.settings.clone();
+    // 只许低质量打印的不管界面传什么都按图像打
+    settings.as_image |= max_dpi.is_some();
     let checked = {
         let settings = settings.clone();
         blocking(move || os::check_start(&settings)).await?
@@ -275,6 +308,7 @@ pub(crate) async fn print_start(
             page_ids: params.page_ids,
             path: path.to_owned(),
             hidden: params.hidden,
+            purpose: ExtractPurpose::Print,
         };
         let request = serde_json::to_value(request)
             .map_err(|_| ErrorCode::Internal.error_with("打印快照的参数编不出来"))?;
@@ -284,6 +318,7 @@ pub(crate) async fn print_start(
         &app,
         &engine,
         settings.clone(),
+        max_dpi,
         output,
         extract,
         snapshot_hidden,
@@ -340,8 +375,8 @@ pub(crate) async fn print_calibrate(
             .map_err(|_| ErrorCode::Internal.error_with("校准页的参数编不出来"))?;
         Ok((method::PRINT_CALIBRATION, request))
     };
-    // 校准页是现做的一页，没有隐藏的对象
-    let job_id = launch_print(&app, &engine, settings, output, calibration, |_| {
+    // 校准页是现做的一页，没有隐藏的对象，也不是文档的内容
+    let job_id = launch_print(&app, &engine, settings, None, output, calibration, |_| {
         Ok(Vec::new())
     })
     .await?;
@@ -402,11 +437,12 @@ pub(crate) async fn snapshot(
 }
 
 /// 起打印任务：请引擎把要打的内容写成快照（[`snapshot`]，`request` 同它的），再起任务进程按 `settings` 打它，做完发
-/// `job.done`。`hidden` 从引擎的返回值里取出每一页要跳过的对象。返回任务编号。
+/// `job.done`。`hidden` 从引擎的返回值里取出每一页要跳过的对象；`max_dpi` 见 [`JobSpec::Print`]。返回任务编号。
 async fn launch_print(
     app: &AppHandle,
     engine: &Path,
     settings: PrintSettings,
+    max_dpi: Option<u32>,
     output: Option<PathBuf>,
     request: impl FnOnce(&str) -> Result<(&'static str, Value), RpcError>,
     hidden: impl FnOnce(Value) -> Result<Vec<Vec<u32>>, RpcError>,
@@ -421,6 +457,7 @@ async fn launch_print(
             .as_ref()
             .map(|path| path.to_string_lossy().into_owned()),
         hidden: hidden(value)?,
+        max_dpi,
     };
     let result = JobResult::Pages {
         scratch: scratch.release(),
@@ -692,7 +729,7 @@ mod tests {
 
     use std::ffi::OsString;
 
-    use magpdf_ipc::messages::{PrintColor, PrinterStatus};
+    use magpdf_ipc::messages::{DocPermissions, PrintColor, PrinterStatus};
     use serde_json::json;
 
     use super::*;
@@ -866,7 +903,7 @@ mod tests {
         chosen.annotations = PrintAnnotations::DocOnly;
         chosen.label = true;
         let geometry = label_geometry();
-        let request = check_request(7, 3, Some((&chosen, &geometry)), vec![12, 4]);
+        let request = check_request(7, 3, Some((&chosen, &geometry)), vec![12, 4], None);
         assert_eq!((request.doc_id, request.page_id), (7, 3));
         assert_eq!(request.hidden, [12, 4]);
         assert_eq!(request.dpi, [203, 203]);
@@ -888,14 +925,14 @@ mod tests {
         // 不是标签模式、带批注：照设置
         chosen.label = false;
         chosen.annotations = PrintAnnotations::DocAndAnnots;
-        let request = check_request(7, 3, Some((&chosen, &geometry)), Vec::new());
+        let request = check_request(7, 3, Some((&chosen, &geometry)), Vec::new(), None);
         assert!(!request.label);
         assert_eq!(request.annotations, PrintAnnotations::DocAndAnnots);
     }
 
     #[test]
     fn a_check_without_settings_takes_the_page_as_it_is_on_a_203_dpi_label_printer() {
-        let request = check_request(7, 3, None, vec![5]);
+        let request = check_request(7, 3, None, vec![5], None);
         assert_eq!(request.hidden, [5]);
         assert_eq!(request.sheet, None);
         assert_eq!(request.dpi, [203, 203]);
@@ -906,7 +943,7 @@ mod tests {
 
     #[test]
     fn the_check_request_has_the_shape_the_engine_expects() {
-        let json = serde_json::to_value(check_request(1, 2, None, Vec::new())).unwrap();
+        let json = serde_json::to_value(check_request(1, 2, None, Vec::new(), None)).unwrap();
         assert_eq!(
             json,
             json!({
@@ -914,10 +951,10 @@ mod tests {
                 "annotations": "docAndAnnots", "label": true,
             })
         );
-        let json = serde_json::to_value(check_request(1, 2, None, vec![3, 9])).unwrap();
+        let json = serde_json::to_value(check_request(1, 2, None, vec![3, 9], None)).unwrap();
         assert_eq!(json["hidden"], json!([3, 9]), "隐藏的对象带给引擎");
         let geometry = label_geometry();
-        let request = check_request(1, 2, Some((&settings("P"), &geometry)), Vec::new());
+        let request = check_request(1, 2, Some((&settings("P"), &geometry)), Vec::new(), None);
         let json = serde_json::to_value(request).unwrap();
         assert_eq!(json["sheet"]["scale"], json!({ "mode": "actual" }));
         assert_eq!(json["sheet"]["offsetMm"], json!([0.0, 0.0]));
@@ -933,6 +970,57 @@ mod tests {
         });
         let parsed: PrintCheck = serde_json::from_value(result).unwrap();
         assert_eq!(parsed.barcodes.len(), 1);
+    }
+
+    #[test]
+    fn low_quality_only_documents_print_and_check_at_no_more_than_150_dpi() {
+        let mut doc = DocInfo {
+            doc_id: 1,
+            path: "a.pdf".to_owned(),
+            title: "a.pdf".to_owned(),
+            version: 1,
+            page_count: 1,
+            page_width: 1.0,
+            page_height: 1.0,
+            unsaved: false,
+            draft: None,
+            signed: None,
+            encrypted: Some(true),
+            permissions: None,
+        };
+        assert_eq!(dpi_cap(&doc), None);
+        let only = |print| {
+            Some(DocPermissions {
+                print,
+                ..DocPermissions::ALL
+            })
+        };
+        doc.permissions = only(PrintPermission::Low);
+        assert_eq!(dpi_cap(&doc), Some(150));
+        for print in [PrintPermission::None, PrintPermission::Full] {
+            doc.permissions = only(print);
+            assert_eq!(dpi_cap(&doc), None);
+        }
+
+        // 设备点的整数分之一，不超过 150
+        let cap = Some(150);
+        for (device, printed) in [
+            (72, 72),
+            (150, 150),
+            (203, 101),
+            (300, 150),
+            (360, 120),
+            (600, 150),
+            (1200, 150),
+            (2400, 150),
+        ] {
+            assert_eq!(printed_dpi([device; 2], cap), [printed; 2], "{device}");
+            assert_eq!(printed_dpi([device; 2], None), [device; 2]);
+        }
+        let geometry = label_geometry();
+        let chosen = check_request(1, 2, Some((&settings("P"), &geometry)), Vec::new(), cap);
+        assert_eq!(chosen.dpi, [101, 101]);
+        assert_eq!(check_request(1, 2, None, Vec::new(), cap).dpi, [101, 101]);
     }
 
     #[test]

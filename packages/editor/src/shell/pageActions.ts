@@ -1,6 +1,7 @@
 import { t } from '../i18n';
 import { editorStore } from '../store/editorStore';
 import type { DocumentState } from '../store/editorStore';
+import { permitted } from '../store/pageAccess';
 import type { EditorHost } from './editorHost';
 
 /**
@@ -94,6 +95,9 @@ export async function deletePages(target: PageTarget, chosen: readonly number[])
     editorStore.getState().setStatusMessage(t.pages.cannotDeleteAll);
     return false;
   }
+  // 整份文档不许调整页面：弹权限密码框，输对了接着删这几页
+  const again = () => void deletePages(target, chosen);
+  if (!permitted(editorStore, documentId, 'assemble', again, { pages: chosen })) return false;
   const first = Math.min(...chosen);
   await host.deletePages(documentId, chosen);
   const left = editorStore.getState().documents[documentId]?.snapshot.pages.length ?? 0;
@@ -121,8 +125,12 @@ export async function movePages(
   return moved;
 }
 
-/** 把这几页存成一份新的 PDF（主进程弹对话框）。 */
+/** 把这几页存成一份新的 PDF（主进程弹对话框）。不许复制的文档先要权限密码。 */
 export function extractPages(target: PageTarget, chosen: readonly number[]): Promise<boolean> {
+  const again = () => void extractPages(target, chosen);
+  if (!permitted(editorStore, target.documentId, 'copy', again, { pages: chosen })) {
+    return Promise.resolve(false);
+  }
   return target.host?.extractPages?.(target.documentId, chosen) ?? Promise.resolve(false);
 }
 

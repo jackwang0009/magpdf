@@ -1,10 +1,11 @@
-//! 有打开密码的文档（《交互设计》6.9“密码”，《用户手册》第 4 节）。
+//! 有打开密码的文档（《交互设计》6.9“密码”，《用户手册》第 4 节），和解开过作者限制的文档记着的权限密码（方案 9.4，
+//! `unlock_document`）。
 //!
 //! 引擎打开这样的文档要在 `doc.open` 里带上密码：没带回 `E_PASSWORD_REQUIRED`，带错回 `E_PASSWORD_WRONG`。不管从哪条
 //! 路打开（“打开”对话框、拖进窗口、命令行、崩溃恢复、从模板新建），碰到要密码的，主进程把它记进“等着输密码”的
 //! 队列，发事件请界面问；界面拿编号回话（`open_with_password`、`cancel_password`），路径一直在主进程手里。
 //!
-//! 密码只在内存里：按文档号记着，引擎崩溃、自动重启时用它把文档重新打开，文档关了就丢掉。不写进日志、恢复文件、
+//! 密码只在内存里：按文档号记着，引擎崩溃、自动重启时用它把文档重新打开（权限密码用来再解一次限制），文档关了就丢掉。不写进日志、恢复文件、
 //! 设置和诊断包；放在丢掉时清零的内存里，`Debug` 打不出来。发给引擎时要拷进请求的 JSON，那一份和别的请求一样走
 //! 管道，不清零。
 
@@ -97,6 +98,8 @@ struct State {
     waiting: Vec<Waiting>,
     /// 按引擎里的文档号。
     known: HashMap<u32, Known>,
+    /// 用权限密码解开过作者限制的文档的权限密码，按引擎里的文档号。
+    owners: HashMap<u32, Secret>,
     next_token: u32,
 }
 
@@ -186,9 +189,21 @@ impl Passwords {
         );
     }
 
+    /// 记下解开了 `doc_id` 这份文档限制的权限密码。
+    pub(crate) fn remember_owner(&self, doc_id: u32, secret: Secret) {
+        self.state().owners.insert(doc_id, secret);
+    }
+
+    /// 这份文档解开过限制的话，当时的权限密码。
+    pub(crate) fn owner(&self, doc_id: u32) -> Option<Secret> {
+        self.state().owners.get(&doc_id).cloned()
+    }
+
     /// 文档关了：密码丢掉。
     pub(crate) fn forget(&self, doc_id: u32) {
-        self.state().known.remove(&doc_id);
+        let mut state = self.state();
+        state.known.remove(&doc_id);
+        state.owners.remove(&doc_id);
     }
 
     /// 引擎重启之后要补开这一份：拿出它的密码，记一次，返回这是第几次试。没记着密码返回 `None`。
@@ -211,11 +226,16 @@ impl Passwords {
     /// 新引擎的号从头排，可能和别的文档的旧号撞上，所以整张表一次换掉。
     pub(crate) fn renumber(&self, moved: &[(u32, u32)]) {
         let mut state = self.state();
-        let mut old = std::mem::take(&mut state.known);
-        state.known = moved
-            .iter()
-            .filter_map(|&(from, to)| Some((to, old.remove(&from)?)))
-            .collect();
+        let mut known = std::mem::take(&mut state.known);
+        let mut owners = std::mem::take(&mut state.owners);
+        for &(from, to) in moved {
+            if let Some(entry) = known.remove(&from) {
+                state.known.insert(to, entry);
+            }
+            if let Some(secret) = owners.remove(&from) {
+                state.owners.insert(to, secret);
+            }
+        }
     }
 }
 
@@ -337,5 +357,28 @@ mod tests {
 
         passwords.forget(3);
         assert_eq!(remembered(&passwords, 3), None, "文档关了就丢掉");
+    }
+
+    #[test]
+    fn permission_passwords_follow_documents_and_go_with_them() {
+        let passwords = Passwords::default();
+        let owner = |id| passwords.owner(id).map(|secret| secret.expose().to_owned());
+        passwords.remember_owner(1, secret("一"));
+        passwords.remember_owner(2, secret("二"));
+        passwords.remember(2, secret("打开"));
+        assert_eq!(owner(1).as_deref(), Some("一"));
+        assert!(passwords.retry(1).is_none(), "权限密码不当打开密码用");
+
+        // 1 → 2、2 → 1 对调；没列出来的丢掉
+        passwords.remember_owner(3, secret("三"));
+        passwords.renumber(&[(1, 2), (2, 1)]);
+        assert_eq!(owner(2).as_deref(), Some("一"));
+        assert_eq!(owner(1).as_deref(), Some("二"));
+        assert_eq!(remembered(&passwords, 1).as_deref(), Some("打开"));
+        assert_eq!(owner(3), None);
+
+        passwords.forget(1);
+        assert_eq!(owner(1), None, "文档关了就丢掉");
+        assert_eq!(remembered(&passwords, 1), None);
     }
 }

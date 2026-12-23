@@ -132,6 +132,7 @@ mod tests {
             draft: None,
             signed: None,
             encrypted: None,
+            permissions: None,
         }
     }
 

@@ -17,7 +17,7 @@ import { exportableSelection } from '../store/exportSelection';
 import { explodableSelection } from '../store/formExplode';
 import { groupBlocked, hasLockedObject, ungroupBlocked } from '../store/grouping';
 import { editableImageSelection, selectedImage } from '../store/imageEdit';
-import { addBlockedReason } from '../store/pageAccess';
+import { addBlockedByPage, documentRestriction } from '../store/pageAccess';
 import { moveReason } from '../store/transformLimits';
 import { viewAidChecked } from '../store/viewAidCommands';
 import type { CommandId } from '../tools/shortcuts';
@@ -124,6 +124,14 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
     optimizeBlockedReason(activeDocumentId ? s.documents[activeDocumentId] : undefined),
   );
   const pages = pageAbilities(host, activeDocumentId);
+  // 作者用权限密码限制的（方案 9.4）：层级、拆开内容组、裁剪替换图片、插入旋转页面这些灰着、悬停说原因；复制剪切粘贴、
+  // 删除、导出、提取、拆分、打印这些明确的动作不灰，点了弹密码框
+  const modifyBlocked = useEditorStore((s) =>
+    documentRestriction(activeDocumentId ? s.documents[activeDocumentId] : undefined, 'modify'),
+  );
+  const assembleBlocked = useEditorStore((s) =>
+    documentRestriction(activeDocumentId ? s.documents[activeDocumentId] : undefined, 'assemble'),
+  );
   // 调整层级：有选中的对象，没有锁定的，并且都不在只能叠加内容的页上（新加的组件也不行，见 reorderSelection）
   const canReorder = useEditorStore((s) => {
     const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
@@ -165,7 +173,7 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
   const canPaste = Boolean(editor?.pasteObjects);
   const pasteReason = useEditorStore((s) => {
     const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
-    return addBlockedReason(doc, doc?.currentPage ?? 0);
+    return addBlockedByPage(doc, doc?.currentPage ?? 0);
   });
   // 剪切路径：不能做时灰着，悬停写原因（见 store/clipEdit）。选出来的是一句话或 null，没变时不重画
   const clipBlocked = useEditorStore((s) => {
@@ -434,31 +442,36 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
           label: t.menuItems.explodeForm,
           command: 'object.explodeForm',
           disabled: !canExplode,
+          ...(modifyBlocked !== null ? { title: modifyBlocked } : {}),
         },
         { id: 'sep2', label: '', separator: true },
         {
           id: 'bringToFront',
           label: t.menuItems.bringToFront,
           command: 'object.bringToFront',
-          disabled: !canReorder,
+          disabled: !canReorder || modifyBlocked !== null,
+          ...(modifyBlocked !== null ? { title: modifyBlocked } : {}),
         },
         {
           id: 'bringForward',
           label: t.menuItems.bringForward,
           command: 'object.bringForward',
-          disabled: !canReorder,
+          disabled: !canReorder || modifyBlocked !== null,
+          ...(modifyBlocked !== null ? { title: modifyBlocked } : {}),
         },
         {
           id: 'sendBackward',
           label: t.menuItems.sendBackward,
           command: 'object.sendBackward',
-          disabled: !canReorder,
+          disabled: !canReorder || modifyBlocked !== null,
+          ...(modifyBlocked !== null ? { title: modifyBlocked } : {}),
         },
         {
           id: 'sendToBack',
           label: t.menuItems.sendToBack,
           command: 'object.sendToBack',
-          disabled: !canReorder,
+          disabled: !canReorder || modifyBlocked !== null,
+          ...(modifyBlocked !== null ? { title: modifyBlocked } : {}),
         },
         { id: 'sep3', label: '', separator: true },
         {
@@ -481,12 +494,14 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
           label: t.menuItems.cropImage,
           command: 'object.cropImage',
           disabled: !canEditSelectedImage,
+          ...(modifyBlocked !== null ? { title: modifyBlocked } : {}),
         },
         {
           id: 'replaceImage',
           label: t.menuItems.replaceImage,
           command: 'object.replaceImage',
           disabled: !canEditSelectedImage,
+          ...(modifyBlocked !== null ? { title: modifyBlocked } : {}),
         },
         {
           id: 'exportOriginal',
@@ -532,13 +547,15 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
           id: 'insertBlankPage',
           label: t.menuItems.insertBlankPage,
           command: 'page.insertBlank',
-          disabled: !pages.insertBlank,
+          disabled: !pages.insertBlank || assembleBlocked !== null,
+          ...(assembleBlocked !== null ? { title: assembleBlocked } : {}),
         },
         {
           id: 'insertPagesFromFile',
           label: t.menuItems.insertPagesFromFile,
           command: 'page.insertFile',
-          disabled: !pages.insertFile,
+          disabled: !pages.insertFile || assembleBlocked !== null,
+          ...(assembleBlocked !== null ? { title: assembleBlocked } : {}),
         },
         {
           id: 'deletePages',
@@ -551,25 +568,29 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
           id: 'rotatePageRight',
           label: t.menuItems.rotatePageRight,
           command: 'page.rotateRight',
-          disabled: !pages.rotate,
+          disabled: !pages.rotate || assembleBlocked !== null,
+          ...(assembleBlocked !== null ? { title: assembleBlocked } : {}),
         },
         {
           id: 'rotatePageLeft',
           label: t.menuItems.rotatePageLeft,
           command: 'page.rotateLeft',
-          disabled: !pages.rotate,
+          disabled: !pages.rotate || assembleBlocked !== null,
+          ...(assembleBlocked !== null ? { title: assembleBlocked } : {}),
         },
         {
           id: 'rotatePageHalf',
           label: t.menuItems.rotatePageHalf,
           command: 'page.rotateHalf',
-          disabled: !pages.rotate,
+          disabled: !pages.rotate || assembleBlocked !== null,
+          ...(assembleBlocked !== null ? { title: assembleBlocked } : {}),
         },
         {
           id: 'resetCrop',
           label: t.menuItems.resetCrop,
           command: 'page.resetCrop',
-          disabled: !pages.resetCrop,
+          disabled: !pages.resetCrop || assembleBlocked !== null,
+          ...(assembleBlocked !== null ? { title: assembleBlocked } : {}),
         },
         { id: 'pageSep2', label: '', separator: true },
         {

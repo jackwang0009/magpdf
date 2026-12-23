@@ -15,9 +15,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use magpdf_ipc::messages::{
-    DocInfo, ErrorCode, ExportFormat, ExportImagesParams, ExportImagesStarted, JobKind, JobSpec,
-    PageExtractParams, PageExtractResult, RENDER_REGION_DPI_MAX, RENDER_REGION_DPI_MIN, RpcError,
-    method,
+    DocInfo, ErrorCode, ExportFormat, ExportImagesParams, ExportImagesStarted, ExtractPurpose,
+    JobKind, JobSpec, PageExtractParams, PageExtractResult, PermissionNeed, RENDER_REGION_DPI_MAX,
+    RENDER_REGION_DPI_MIN, RpcError, method,
 };
 use tauri::{AppHandle, Manager, WebviewWindow};
 
@@ -57,6 +57,8 @@ pub(crate) async fn export_images(
     let shell = app.state::<Shell>();
     // 等用户选完位置才请引擎写快照：认住文档（[`crate::doc_pin`]）
     let (pin, doc) = shell.pin(params.doc_id)?;
+    // 作者不许复制内容的现在就报，不弹框
+    doc.require(&[PermissionNeed::Copy])?;
     let docs = shell.docs();
     let Some(target) = choose_target(&window, &shell, &docs, &doc, &params).await? else {
         return Ok(None);
@@ -71,6 +73,7 @@ pub(crate) async fn export_images(
             page_ids: params.page_ids.clone(),
             path: path.to_owned(),
             hidden: ids,
+            purpose: ExtractPurpose::Copy,
         };
         let request = serde_json::to_value(request)
             .map_err(|_| ErrorCode::Internal.error_with("导出快照的参数编不出来"))?;
@@ -454,6 +457,7 @@ mod tests {
             draft: None,
             signed: None,
             encrypted: None,
+            permissions: None,
         };
         assert_eq!(default_name(&doc(1), &params(&[1])), "标签.png");
         assert_eq!(default_name(&doc(5), &params(&[3])), "标签-3.png");

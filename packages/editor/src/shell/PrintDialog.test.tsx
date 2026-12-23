@@ -145,6 +145,8 @@ interface Setup {
   readonly overflowing?: readonly string[];
   /** 套打文档 */
   readonly overlay?: boolean;
+  /** 作者只许低质量打印 */
+  readonly lowQuality?: boolean;
   /** 每一页藏着几个对象 */
   readonly hiddenPerPage?: readonly number[];
   /** 给了宿主才能打校准页、记偏移；两个各怎么回答 */
@@ -240,6 +242,7 @@ function setup(options: Setup = {}) {
         {...(options.overflowing ? { overflowing: options.overflowing } : {})}
         {...(options.overlay === undefined ? {} : { overlay: options.overlay })}
         {...(options.hiddenPerPage ? { hiddenPerPage: options.hiddenPerPage } : {})}
+        {...(options.lowQuality === undefined ? {} : { lowQuality: options.lowQuality })}
         onPrinterUsed={(printer) => used.push(printer)}
         onClose={() => closed++}
       />,
@@ -746,6 +749,21 @@ describe('打印对话框：范围、份数、缩放的填写', () => {
     await settle(300);
     expect(found.previews.at(-1)?.settings.scale).toEqual({ mode: 'custom', percent: 80 });
     expect(found.sheetImage()).toBe('data:image/png;base64,AAAA');
+  });
+
+  it('只许低质量打印：写明一句，不按标签模式，“作为图像打印”勾着、不能取消', async () => {
+    const found = setup({ initialPrinter: 'Label', lowQuality: true });
+    await settle();
+    expect(found.view.querySelector('.mg-print-restricted')?.textContent).toBe(
+      t.permission.lowPrintNote,
+    );
+    expect(found.text()).not.toContain(format(t.print.labelMode, { dpi: '203' }));
+    act(() => found.button(format(t.print.advanced, { x: '0', y: '0' })).click());
+    const image = found.check(t.print.asImage);
+    expect([image.checked, image.disabled]).toEqual([true, true]);
+    act(() => found.button(t.print.start).click());
+    await settle();
+    expect(found.starts[0]?.settings).toMatchObject({ asImage: true });
   });
 
   it('打印偏移和作为图像打印在高级里；偏移填错了说明原因不能打印', async () => {

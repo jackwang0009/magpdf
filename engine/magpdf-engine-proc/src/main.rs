@@ -23,6 +23,7 @@
 mod bench;
 mod export;
 mod job;
+mod method_permissions;
 mod ocr;
 mod ocr_cache;
 mod optimize;

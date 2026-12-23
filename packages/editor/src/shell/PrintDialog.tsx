@@ -73,6 +73,8 @@ export interface PrintDialogProps {
   readonly overlay?: boolean;
   /** 每一页藏着几个对象（图层面板里隐藏的），按页序号：要打的页上有时，预览下面说一声它们不会打印 */
   readonly hiddenPerPage?: readonly number[];
+  /** 作者只许低质量打印（方案 9.4）：按图像打印（主进程把分辨率限到 150 dpi），写明一句 */
+  readonly lowQuality?: boolean;
   /** 上次用的打印机：还在列表里就先选它，没有就选默认打印机 */
   readonly initialPrinter?: string | null;
   /** 开始打印了：用的是哪台打印机 */
@@ -108,6 +110,7 @@ export function PrintDialog({
   overflowing = [],
   overlay = false,
   hiddenPerPage = [],
+  lowQuality = false,
   initialPrinter = null,
   onPrinterUsed,
   onClose,
@@ -251,14 +254,21 @@ export function PrintDialog({
   );
   const shown = count > 0 ? Math.min(previewIndex, count - 1) : 0;
   const previewPage = pages?.[shown] ?? null;
-  const check = printer !== null && caps !== null ? checkPrint(printer, caps, fields, range) : null;
+  // 只许低质量打印：一律按图像打；条码检查、预览照打出来的样子算（分辨率主进程限到 150 dpi）
+  const effective = lowQuality ? { ...fields, asImage: true } : fields;
+  const check =
+    printer !== null && caps !== null ? checkPrint(printer, caps, effective, range) : null;
   const copies = copiesOf(fields.copies);
 
   // 预览：设置变了停一会儿再按最后的设置画；旧的应答晚到不能盖掉新的（换了设置时旧请求作废）
   const settings =
-    printer !== null && caps !== null ? previewSettings(printer, caps, fields) : null;
+    printer !== null && caps !== null ? previewSettings(printer, caps, effective) : null;
+  // 解开限制后分辨率不同：预览、条码检查都要重来
+  const quality = lowQuality ? 'low|' : '';
   const previewKey =
-    settings !== null && previewPage !== null ? `${previewPage}|${JSON.stringify(settings)}` : null;
+    settings !== null && previewPage !== null
+      ? `${quality}${previewPage}|${JSON.stringify(settings)}`
+      : null;
   useEffect(() => {
     if (previewKey === null || settings === null || previewPage === null) return undefined;
     let cancelled = false;
@@ -302,7 +312,7 @@ export function PrintDialog({
   // 条码检查：能力问到了、设置和范围都填对了才查；只有改变“打出来什么样”的设置才重查（份数、逐份、双面、颜色不算）
   const checkKey =
     print.check !== undefined && settings !== null && pages !== null && count > 0
-      ? checkSignature(settings, pages)
+      ? quality + checkSignature(settings, pages)
       : null;
   const checkPage =
     print.check !== undefined && settings !== null
@@ -566,7 +576,11 @@ export function PrintDialog({
                 <p className="mg-print-note">{t.print.loadingSettings}</p>
               ) : null}
             </div>
-            {caps?.label ? (
+            {lowQuality ? (
+              <p className="mg-print-info mg-print-restricted">{t.permission.lowPrintNote}</p>
+            ) : null}
+            {/* 标签模式说的是按打印机分辨率输出，只许低质量时不成立，不显示（渲染上照打印机的默认） */}
+            {caps?.label && !lowQuality ? (
               <label className="mg-print-info">
                 <input
                   type="checkbox"
@@ -778,7 +792,7 @@ export function PrintDialog({
               </button>
               {advancedOpen ? (
                 <div id={advancedId} className="mg-print-advanced-body">
-                  {caps && !caps.label ? (
+                  {caps && !caps.label && !lowQuality ? (
                     <label className="mg-print-option">
                       <input
                         type="checkbox"
@@ -792,8 +806,8 @@ export function PrintDialog({
                   <label className="mg-print-option">
                     <input
                       type="checkbox"
-                      checked={fields.asImage}
-                      disabled={locked}
+                      checked={effective.asImage}
+                      disabled={locked || lowQuality}
                       onChange={(event) => change({ asImage: event.currentTarget.checked })}
                     />
                     <span>{t.print.asImage}</span>

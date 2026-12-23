@@ -3,7 +3,7 @@ import type { PageObject, PageSnapshot } from '../../document/types';
 import { activeDocument, useEditorStore } from '../../store/editorStore';
 import type { DocumentState } from '../../store/editorStore';
 import { hasLockedObject } from '../../store/grouping';
-import { isFrozenObject } from '../../store/pageAccess';
+import { isFrozenObject, unmodifiableReason } from '../../store/pageAccess';
 import type { ToolId } from '../../tools/tools';
 
 /** 选中的对象所在的文档、页，和能不能改。 */
@@ -13,8 +13,10 @@ interface Located {
   readonly version: number;
   readonly page: PageSnapshot;
   readonly object: PageObject;
-  /** 这一页只能叠加内容而对象是原有的，或者这一页连添加都不行：不能改 */
+  /** 这一页只能叠加内容而对象是原有的、这一页连添加都不行，或者作者不许修改：不能改 */
   readonly frozen: boolean;
+  /** 不能改时直接说的原因（连添加都不行、作者不许修改）；只能添加内容的页上是 null，面板说“属性只能查看” */
+  readonly blockedReason: string | null;
   /** 对象锁定着：原有文字不能改；组件参数照常能改 */
   readonly locked: boolean;
 }
@@ -51,7 +53,8 @@ export function resolveTextTarget(doc: DocumentState | undefined, tool: ToolId):
     version: doc.snapshot.version,
     page,
     object,
-    frozen: isFrozenObject(page, object),
+    frozen: isFrozenObject(doc, page, object),
+    blockedReason: unmodifiableReason(doc, page),
     locked: hasLockedObject(doc, [object.id]),
   };
   if (object.type === 'component' && object.component?.kind === 'text') {

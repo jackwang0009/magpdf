@@ -1,3 +1,4 @@
+import type { DocPermissions, PermissionNeed } from '@magpdf/protocol';
 import { createStore } from 'zustand/vanilla';
 import type { StoreApi } from 'zustand/vanilla';
 import { useStore } from 'zustand';
@@ -105,6 +106,11 @@ export interface DocumentState {
    */
   readonly signed?: boolean;
   readonly encrypted?: boolean;
+  /**
+   * 作者的权限限制（`DocInfo.permissions`，方案 9.4）：至少有一项不许时才有。输过权限密码以后，这次打开期间
+   * 就没有了。什么能做、什么不能做见 `store/pageAccess`。
+   */
+  readonly permissions?: DocPermissions;
   /** 识别文字的结果，按页序号（方案 6.2）。只在本次会话有效，不写进文件。 */
   readonly ocr?: Readonly<Record<number, OcrPageState>>;
   /** 识别面板里的查找高亮；没有在查找时没有这一项 */
@@ -139,6 +145,15 @@ export interface SeamDeleteQuestion {
   readonly parts: number;
   /** 是剪切：回答之后先复制再删 */
   readonly cut?: boolean;
+}
+
+/** 做一件事之前要先输权限密码（见 `store/pageAccess` 的 `permitted`）。一次只问一个。 */
+export interface PermissionRequest {
+  readonly documentId: string;
+  /** 缺的是哪一种权限：密码框上的话按它写 */
+  readonly need: PermissionNeed;
+  /** 输对了接着做的那一步；没有时只解开限制 */
+  readonly resume?: (() => void) | undefined;
 }
 
 /** 状态栏上结果提示的色调：不写是平常的结果（绿字），`'warning'` 是要注意的结果（黄字）。 */
@@ -290,6 +305,8 @@ export interface EditorState {
    * 没有要问的事时为 null。
    */
   readonly seamDeleteQuestion: SeamDeleteQuestion | null;
+  /** 要输权限密码才能做的事（外壳弹密码框）；没有时为 null */
+  readonly permissionRequest: PermissionRequest | null;
   /** 画布上开着的右键菜单；没开时为 null */
   readonly canvasMenu: CanvasMenu | null;
   /** 正在做的自由变换；不在变换状态时为 null（进出、预览由画布控制器管） */
@@ -374,14 +391,23 @@ export interface EditorState {
   setLocked(id: string, objectIds: readonly string[], locked: boolean): void;
   /** 记下现在藏着的对象：保存时问过，用户选了“照常保存”（见 `DocumentState.hiddenKept`）。 */
   keepHidden(id: string): void;
-  /** 记下文件是不是已签名、加了密（见 `DocumentState.signed`、`encrypted`），按这次给的换掉。 */
+  /**
+   * 记下文件是不是已签名、加了密、有权限限制（见 `DocumentState` 的同名字段），按这次给的换掉。
+   */
   setProtection(
     id: string,
     protection: {
       readonly signed?: boolean | undefined;
       readonly encrypted?: boolean | undefined;
+      readonly permissions?: DocPermissions | undefined;
     },
   ): void;
+  /** 弹密码框要权限密码；已经开着一个时不理（连着点不会弹两个）。 */
+  requestPermission(request: PermissionRequest): void;
+  /** 密码框关了（输对了、取消了）。 */
+  clearPermissionRequest(): void;
+  /** 不再接着做记着的那一步（引擎重启了：对象编号换了，会做到别的对象上）。密码框照常开着。 */
+  dropPermissionResume(): void;
   /** 清掉隐藏、锁定的记录（引擎重启之后对象编号换了，旧的编号会对到别的对象上）。 */
   clearHiddenAndLocked(id: string): void;
   /** 模拟文档：调整层级，每页各排各的。 */
@@ -574,6 +600,7 @@ export function createEditorStore(): EditorStore {
       statusMessage: null,
       runningJob: null,
       seamDeleteQuestion: null,
+      permissionRequest: null,
       canvasMenu: null,
       transform: null,
       alignTo: 'selection',
@@ -643,6 +670,8 @@ export function createEditorStore(): EditorStore {
           // 问的是这份文档里的删除：文档关了就不问了
           seamDeleteQuestion:
             state.seamDeleteQuestion?.documentId === id ? null : state.seamDeleteQuestion,
+          permissionRequest:
+            state.permissionRequest?.documentId === id ? null : state.permissionRequest,
           // 右键菜单、导出和裁剪图片的对话框对着的文档关了也收掉
           canvasMenu: state.canvasMenu?.documentId === id ? null : state.canvasMenu,
           transform: state.transform?.documentId === id ? null : state.transform,
@@ -921,12 +950,35 @@ export function createEditorStore(): EditorStore {
 
       setProtection(id, protection) {
         updateDocument(id, (doc) => {
-          const { signed: _signed, encrypted: _encrypted, ...rest } = doc;
+          const {
+            signed: _signed,
+            encrypted: _encrypted,
+            permissions: _permissions,
+            ...rest
+          } = doc;
           return {
             ...rest,
             ...(protection.signed ? { signed: true } : {}),
             ...(protection.encrypted ? { encrypted: true } : {}),
+            ...(protection.permissions ? { permissions: protection.permissions } : {}),
           };
+        });
+      },
+
+      requestPermission(request) {
+        set((state) => (state.permissionRequest ? {} : { permissionRequest: request }));
+      },
+
+      clearPermissionRequest() {
+        set({ permissionRequest: null });
+      },
+
+      dropPermissionResume() {
+        set((state) => {
+          const request = state.permissionRequest;
+          return request?.resume
+            ? { permissionRequest: { documentId: request.documentId, need: request.need } }
+            : {};
         });
       },
 

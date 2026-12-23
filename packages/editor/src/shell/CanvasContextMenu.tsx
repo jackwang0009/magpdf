@@ -24,7 +24,7 @@ import {
   ungroupBlocked,
 } from '../store/grouping';
 import { canEditImage, selectedImage } from '../store/imageEdit';
-import { addBlockedReason, isFrozenObject } from '../store/pageAccess';
+import { addBlockedByPage, documentRestriction, isFrozenByPage } from '../store/pageAccess';
 import { moveReason } from '../store/transformLimits';
 import type { CommandId } from '../tools/shortcuts';
 import { ContextMenu, ContextMenuItem } from './panels/ContextMenu';
@@ -107,6 +107,8 @@ export function CanvasContextMenu({
     store.getState().setSelection(documentId, next);
   };
 
+  /** 作者用权限密码不许修改时的原因：层级、裁剪图片、替换图片这些灰着、悬停说它（删除、粘贴点了弹密码框） */
+  const modifyBlocked = documentRestriction(doc, 'modify');
   /**
    * 删除和图层面板同一套条件：每个都没锁定、没单独隐藏（整组删时组里藏着的跟着删），只能添加内容的页上只有新加的
    * 能删
@@ -117,10 +119,11 @@ export function CanvasContextMenu({
     selection.every((id) => {
       const found = findObject(doc, id);
       if (!found || (hidden.has(id) && !carried(id)) || isLocked(found.object)) return false;
-      return !isFrozenObject(doc.snapshot.pages[found.page], found.object);
+      return !isFrozenByPage(doc.snapshot.pages[found.page], found.object);
     });
   const arrangeable =
     selection.length > 0 &&
+    modifyBlocked === null &&
     !hasLockedObject(doc, selection) &&
     !doc.snapshot.pages.some(
       (page) => page.overlayOnly && page.objects.some((object) => selected.has(object.id)),
@@ -189,8 +192,8 @@ export function CanvasContextMenu({
     );
   };
 
-  /** 粘到点的那一页（点在页面外面时是当前页）：那一页连添加都不行时灰着 */
-  const pasteBlocked = addBlockedReason(doc, menu.at?.page ?? doc.currentPage);
+  /** 粘到点的那一页（点在页面外面时是当前页）：那一页连添加都不行时灰着；整份不许修改时点了弹密码框 */
+  const pasteBlocked = addBlockedByPage(doc, menu.at?.page ?? doc.currentPage);
   const pasteItem = (
     <ContextMenuItem
       label={t.menuItems.paste}
@@ -249,11 +252,13 @@ export function CanvasContextMenu({
             <ContextMenuItem
               label={t.menuItems.cropImage}
               disabled={!editable}
+              title={modifyBlocked ?? undefined}
               onSelect={command('object.cropImage')}
             />
             <ContextMenuItem
               label={t.menuItems.replaceImage}
               disabled={!editable}
+              title={modifyBlocked ?? undefined}
               onSelect={command('object.replaceImage')}
             />
             <ContextMenuItem
@@ -353,6 +358,7 @@ export function CanvasContextMenu({
               key={id}
               label={label}
               disabled={!arrangeable}
+              title={modifyBlocked ?? undefined}
               onSelect={command(id)}
             />
           ))}

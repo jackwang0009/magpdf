@@ -5,6 +5,7 @@ import { alignmentLines, snapPoint, snapSquare } from '../document/snapping';
 import type { SnapContext, SnapTargets } from '../document/snapping';
 import { distance, rectFromPoints } from '../geometry';
 import type { Point } from '../geometry';
+import { documentRestriction } from '../store/pageAccess';
 import { addBlockedUnder, transition } from './machine';
 import type { ToolContext, ToolEffect, ToolMachine, Transition } from './machine';
 import { selectTool } from './selectTool';
@@ -116,6 +117,10 @@ export const shapeTool: ToolMachine<ShapeState> = {
         // 这一页连添加都不行：不开始画，说原因
         const blocked = ctx.addBlocked?.(hit.index);
         if (blocked) return transition(state, { type: 'status', message: blocked });
+        // 整份文档不许修改：弹权限密码框。按一下还没画出东西，输对了只解开限制
+        if (documentRestriction(ctx, 'modify') !== null) {
+          return transition(state, { type: 'askPermission', need: 'modify', page: hit.index });
+        }
         return transition<ShapeState>({
           kind: 'pressed',
           page: hit.index,

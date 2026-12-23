@@ -14,7 +14,7 @@ import {
   exportOriginalNote,
   originalsAvailable,
 } from '../../store/exportOriginal';
-import { exportableSelection } from '../../store/exportSelection';
+import { exportableSelection, openExportImages } from '../../store/exportSelection';
 import { canExplodeForm, explodeForm } from '../../store/formExplode';
 import {
   groupBlocked,
@@ -30,7 +30,7 @@ import {
   ungroupSelection,
 } from '../../store/grouping';
 import { canEditImage, isImageObject } from '../../store/imageEdit';
-import { addBlockedReason, isFrozenObject } from '../../store/pageAccess';
+import { addBlockedByPage, documentRestriction, isFrozenByPage } from '../../store/pageAccess';
 import type { MetaTarget } from '../../document/documentEditor';
 import { expandToUnits, groupCarried } from '../../document/groups';
 import { groupLabel, layerLabel } from '../../document/objectLabel';
@@ -423,6 +423,7 @@ export function LayersPanel() {
     );
   }, [tree, open, documentId, query]);
   const sessionLocks = doc?.locked;
+  const permissions = doc?.permissions;
   /**
    * 每一行里跟选区、隐藏无关的部分，和 `rows` 一一对应。一页五千个对象时逐行的名字、锁定要算好几毫秒，选区变一次
    * 不该重算。
@@ -435,7 +436,7 @@ export function LayersPanel() {
         const { object } = node;
         return {
           label: layerLabel(object),
-          lock: objectLockState({ page, object }, session, engine),
+          lock: objectLockState({ permissions }, { page, object }, session, engine),
           problem: object.component?.box?.overflow ? overflowText(object) : '',
           stuck: false,
         };
@@ -443,19 +444,21 @@ export function LayersPanel() {
       const members = node.members.map((object) => ({ page, object }));
       return {
         label: groupLabel(node.info),
-        lock: groupLockState(members, node.info.id, session, engine),
+        lock: groupLockState({ permissions }, members, node.info.id, session, engine),
         problem: '',
         // 组里有锁定的就不能拖着整组换层次
         stuck: node.members.some((object) => object.locked || session.has(object.id)),
       };
     });
-  }, [rows, page, sessionLocks, engine]);
+  }, [rows, page, sessionLocks, engine, permissions]);
   /** 做事的时候要查的树 */
   const latestNodes = useRef(nodes);
   useLayoutEffect(() => {
     latestNodes.current = nodes;
   });
-  const draggable = Boolean(page && !page.overlayOnly && !query);
+  // 作者用权限密码不许修改时：拖不动，几项菜单灰着、悬停写原因（删除、剪切、复制、粘贴、导出点了弹密码框）
+  const modifyBlocked = documentRestriction(doc, 'modify');
+  const draggable = Boolean(page && !page.overlayOnly && !query && modifyBlocked === null);
   const selection = new Set(doc?.selection ?? []);
   const hidden = new Set(doc?.hidden ?? []);
   const locked = new Set(doc?.locked ?? []);
@@ -469,7 +472,7 @@ export function LayersPanel() {
       ids.every((id) => {
         const found = doc ? findObject(doc, id) : undefined;
         if (!found || (hidden.has(id) && !carried(id)) || isLocked(found.object)) return false;
-        return !isFrozenObject(doc?.snapshot.pages[found.page], found.object);
+        return !isFrozenByPage(doc?.snapshot.pages[found.page], found.object);
       })
     );
   };
@@ -514,7 +517,7 @@ export function LayersPanel() {
   const cutReason = menuNode ? cutBlocked(doc, target, editor) : null;
   const copyReason = menuNode ? copyBlocked(doc, target, editor) : null;
   // 粘贴粘到当前页：那一页连添加都不行时灰着
-  const pasteReason = menuNode && doc ? addBlockedReason(doc, doc.currentPage) : null;
+  const pasteReason = menuNode && doc ? addBlockedByPage(doc, doc.currentPage) : null;
   const canExplode = target.length === 1 && canExplodeForm(doc, target[0]!, editor);
   // 只对着一张图时多三项：裁剪图片、替换图片、导出原图（套打底图没有）。交给外壳做，选文件框和裁剪对话框在那儿
   const commands = useContext(ShellContext);
@@ -799,7 +802,7 @@ export function LayersPanel() {
     setMenu(null);
     if (!documentId || !exportable) return;
     const { page, ids } = exportable;
-    editorStore.getState().setExportTarget({ documentId, kind: 'objects', page, ids });
+    openExportImages(editorStore, { documentId, kind: 'objects', page, ids });
   };
 
   /** 对菜单对着的对象做一件事。 */
@@ -1062,6 +1065,7 @@ export function LayersPanel() {
           <ContextMenuItem
             label={t.menuItems.explodeForm}
             disabled={!canExplode}
+            title={modifyBlocked ?? undefined}
             onSelect={() => explodeLayer(target[0]!)}
           />
           {menuImage ? (
@@ -1069,11 +1073,13 @@ export function LayersPanel() {
               <ContextMenuItem
                 label={t.menuItems.cropImage}
                 disabled={!canEditMenuImage}
+                title={modifyBlocked ?? undefined}
                 onSelect={() => editImage(menuImage.id, 'object.cropImage')}
               />
               <ContextMenuItem
                 label={t.menuItems.replaceImage}
                 disabled={!canEditMenuImage}
+                title={modifyBlocked ?? undefined}
                 onSelect={() => editImage(menuImage.id, 'object.replaceImage')}
               />
               <ContextMenuItem

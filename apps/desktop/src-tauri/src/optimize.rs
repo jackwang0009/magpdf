@@ -173,6 +173,7 @@ mod tests {
             draft: draft.then_some(true),
             signed: None,
             encrypted: None,
+            permissions: None,
         }
     }
 

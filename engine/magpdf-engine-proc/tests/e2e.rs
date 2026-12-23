@@ -3,10 +3,13 @@
 // 测试代码允许 unwrap/expect（《工程规范》4）；集成测试不在 #[cfg(test)] 下，需显式放开。
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod encrypted_pdf;
+
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use encrypted_pdf::{ALL_HANDLERS, Encrypted, Handler};
 use magpdf_ipc::messages::{ErrorCode, PROTOCOL_VERSION, event, method};
 use magpdf_ipc::{frame, pipe, shm};
 use serde_json::{Value, json};
@@ -11016,4 +11019,700 @@ async fn objects_are_copied_pasted_and_duplicated_over_the_pipe() {
     assert_eq!(gone["code"], ErrorCode::ObjectNotFound.code(), "{gone}");
     let (version, _) = engine.edit(method::EDIT_PASTE, paste(4, token)).await;
     assert_eq!(version, 5);
+}
+
+// ---- 加密文档的权限（《接口协议》12.1）----
+
+/// `/P`（有符号 32 位）：全许可是 -4，第 3、4、5、11、12 位分别是打印、修改、复制、组装、高质量打印。
+const ALLOW_ALL: i32 = -4;
+const NO_PRINT: i32 = -4 & !0x4;
+const NO_MODIFY: i32 = -4 & !0x8;
+const NO_COPY: i32 = -4 & !0x10;
+const NO_ASSEMBLE_ONLY: i32 = -4 & !0x400;
+const NO_MODIFY_OR_ASSEMBLE: i32 = -4 & !0x408;
+const LOW_QUALITY: i32 = -4 & !0x800;
+const ALLOW_NOTHING: i32 = -4 & !0xc1c;
+
+/// 一个放样本的临时目录。
+fn permission_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "magpdf-permission-{name}-{}-{}",
+        std::process::id(),
+        pipe::random_token(6).unwrap()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn write_encrypted(path: &std::path::Path, sample: Encrypted<'_>) {
+    std::fs::write(path, sample.build()).unwrap();
+}
+
+fn permissions_json(modify: bool, assemble: bool, copy: bool, print: &str) -> Value {
+    json!({ "modify": modify, "assemble": assemble, "copy": copy, "print": print })
+}
+
+/// `DocInfo.permissions`，没有时是 null。
+fn permissions_of(doc: &Value) -> Value {
+    doc.get("permissions").cloned().unwrap_or(Value::Null)
+}
+
+/// 画一个矩形的 `edit.insertShape`。
+fn draw(doc_id: u64, version: u64) -> Value {
+    json!({
+        "docId": doc_id, "baseVersion": version, "pageId": 0, "shape": "rect",
+        "from": [10, 10], "to": [40, 40],
+        "style": {
+            "fill": { "space": "rgb", "components": [1.0, 0.0, 0.0] },
+            "lineWidth": 1, "dash": "solid", "opacity": 1,
+        },
+    })
+}
+
+impl Engine {
+    /// 发请求等响应：失败时返回错误。
+    async fn failure(&mut self, method: &str, params: Value) -> Option<Value> {
+        let id = self.send(method, params).await;
+        self.response(id).await.1.err()
+    }
+
+    /// 打开一份加密的样本，给了密码就带上。
+    async fn open_encrypted(&mut self, path: &std::path::Path, password: Option<&str>) -> Value {
+        let mut params = json!({ "path": path });
+        if let Some(password) = password {
+            params["password"] = json!(password);
+        }
+        self.call(method::DOC_OPEN, params).await
+    }
+
+    async fn unlock(&mut self, doc_id: u64, password: &str) -> Result<Value, Value> {
+        let params = json!({ "docId": doc_id, "ownerPassword": password });
+        let id = self.send(method::DOC_UNLOCK, params).await;
+        self.response(id).await.1
+    }
+
+    async fn close(&mut self, doc_id: u64) {
+        self.call(method::DOC_CLOSE, json!({ "docId": doc_id }))
+            .await;
+    }
+}
+
+/// 加了密的文件打开时带着作者不许的事（`DocInfo.permissions`），页面内容解得开；不许的操作报 2006，许可的照做。
+/// R2（40 位 RC4）没有第 9–12 位：组装看第 4 位，能打印就是高质量。
+#[tokio::test]
+async fn encrypted_documents_report_and_enforce_what_the_author_forbids() {
+    let dir = permission_dir("report");
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    for handler in ALL_HANDLERS {
+        let r2 = handler == Handler::Rc4_40;
+        let low = if r2 {
+            Value::Null
+        } else {
+            permissions_json(true, true, true, "low")
+        };
+        let cases = [
+            (ALLOW_ALL, Value::Null),
+            (NO_PRINT, permissions_json(true, true, true, "none")),
+            (NO_COPY, permissions_json(true, true, false, "full")),
+            (NO_MODIFY, permissions_json(false, !r2, true, "full")),
+            (
+                NO_MODIFY_OR_ASSEMBLE,
+                permissions_json(false, false, true, "full"),
+            ),
+            (NO_ASSEMBLE_ONLY, Value::Null),
+            (LOW_QUALITY, low),
+            (ALLOW_NOTHING, permissions_json(false, false, false, "none")),
+        ];
+        for (index, (bits, expected)) in cases.into_iter().enumerate() {
+            let what = format!("{handler:?} /P {bits}");
+            let file = dir.join(format!("{handler:?}-{index}.pdf"));
+            write_encrypted(&file, Encrypted::new(handler, "", "owner", bits));
+            let doc = engine.open_encrypted(&file, None).await;
+            assert_eq!(permissions_of(&doc), expected, "{what}: {doc}");
+            assert_eq!(doc["encrypted"], true, "{what}");
+            let doc_id = doc["docId"].as_u64().unwrap();
+            // 内容解对了：矩形、图片、文字
+            let objects = engine.objects(doc_id).await;
+            let mut kinds: Vec<&str> = objects.iter().filter_map(|o| o["kind"].as_str()).collect();
+            kinds.sort_unstable();
+            assert_eq!(kinds, ["image", "path", "text"], "{what}");
+
+            let allowed = |need: &str| match need {
+                "print" => expected["print"] != "none",
+                need => expected[need] != false,
+            };
+            let ids = json!([objects[0]["id"]]);
+            let extracted = dir.join(format!("{handler:?}-{index}-print.pdf"));
+            let actions = [
+                (
+                    method::CLIPBOARD_COPY,
+                    "copy",
+                    json!({ "docId": doc_id, "ids": ids }),
+                ),
+                (
+                    method::PAGE_EXTRACT,
+                    "print",
+                    json!({ "docId": doc_id, "pageIds": [0], "path": extracted, "purpose": "print" }),
+                ),
+                (
+                    method::PAGE_ROTATE,
+                    "assemble",
+                    json!({ "docId": doc_id, "baseVersion": 0, "pageIds": [0], "angle": 90 }),
+                ),
+            ];
+            for (name, need, params) in actions {
+                let refused = engine.failure(name, params).await;
+                match refused {
+                    None => assert!(allowed(need), "{what}: {name} 应该被拒"),
+                    Some(error) => {
+                        assert!(!allowed(need), "{what}: {name} 不该被拒：{error}");
+                        assert_eq!(error["code"], ErrorCode::PermissionDenied.code(), "{error}");
+                        assert_eq!(error["data"]["need"], need, "{what}: {error}");
+                    }
+                }
+            }
+            // 改对象另开一份试：上面旋转成功的话版本号变了
+            let second = engine.open_encrypted(&file, None).await;
+            let second_id = second["docId"].as_u64().unwrap();
+            let refused = engine
+                .failure(method::EDIT_INSERT_SHAPE, draw(second_id, 0))
+                .await;
+            assert_eq!(refused.is_none(), allowed("modify"), "{what}: {refused:?}");
+            if let Some(error) = refused {
+                assert_eq!(error["message"], "作者不允许修改这份文档", "{error}");
+            }
+            engine.close(doc_id).await;
+            engine.close(second_id).await;
+        }
+    }
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `doc.unlock` 只认权限密码：打开密码、空的、错的都是 2003。解开以后不再拦；解锁不动文档：版本号、撤销记录、
+/// 对象编号不变，之前的修改还能撤销。
+#[tokio::test]
+async fn doc_unlock_accepts_only_the_owner_password_and_leaves_the_document_alone() {
+    let dir = permission_dir("unlock");
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    for handler in ALL_HANDLERS {
+        let what = format!("{handler:?}");
+        let file = dir.join(format!("{what}.pdf"));
+        write_encrypted(
+            &file,
+            Encrypted::new(handler, "打开", "权限", ALLOW_NOTHING),
+        );
+        let required = engine
+            .call_err(method::DOC_OPEN, json!({ "path": file }))
+            .await;
+        assert_eq!(required["code"], ErrorCode::PasswordRequired.code());
+        let doc = engine.open_encrypted(&file, Some("打开")).await;
+        let doc_id = doc["docId"].as_u64().unwrap();
+        for wrong in ["打开", "", "错的", "权限\0"] {
+            let error = engine.unlock(doc_id, wrong).await.unwrap_err();
+            assert_eq!(
+                error["code"],
+                ErrorCode::PasswordWrong.code(),
+                "{what} {wrong:?}: {error}"
+            );
+        }
+        let before = engine.objects(doc_id).await;
+        let unlocked = engine.unlock(doc_id, "权限").await.unwrap();
+        assert_eq!(permissions_of(&unlocked), Value::Null, "{what}: {unlocked}");
+        assert_eq!(unlocked["version"], doc["version"], "{what}");
+        assert_eq!(engine.objects(doc_id).await, before, "{what}");
+        let (version, _) = engine
+            .edit(method::EDIT_INSERT_SHAPE, draw(doc_id, 0))
+            .await;
+        assert_eq!(version, 1, "{what}");
+        // 解开过的不再核对
+        assert!(engine.unlock(doc_id, "随便").await.is_ok());
+        engine.close(doc_id).await;
+
+        // 许可修改、不许复制：解开之前改过的，解开之后撤销记录照旧
+        let file = dir.join(format!("{what}-copy.pdf"));
+        write_encrypted(&file, Encrypted::new(handler, "", "权限", NO_COPY));
+        let doc = engine.open_encrypted(&file, None).await;
+        let doc_id = doc["docId"].as_u64().unwrap();
+        engine
+            .edit(method::EDIT_INSERT_SHAPE, draw(doc_id, 0))
+            .await;
+        let params = json!({ "docId": doc_id });
+        let history = engine.call(method::HISTORY_LIST, params.clone()).await;
+        let objects = engine.objects(doc_id).await;
+        let unlocked = engine.unlock(doc_id, "权限").await.unwrap();
+        assert_eq!(unlocked["version"], 1, "{what}: {unlocked}");
+        assert_eq!(
+            engine.call(method::HISTORY_LIST, params.clone()).await,
+            history
+        );
+        assert_eq!(engine.objects(doc_id).await, objects);
+        let (version, _) = engine.edit(method::HISTORY_UNDO, params).await;
+        assert_eq!(version, 2);
+        engine.close(doc_id).await;
+    }
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 改过再存（解开以后改的、本来就许可改的），存回原文件和另存为都照旧加密：打开密码、权限密码、权限逐项不变。
+#[tokio::test]
+async fn saving_keeps_both_passwords_and_the_permissions() {
+    let dir = permission_dir("save");
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    for handler in ALL_HANDLERS {
+        for (bits, unlock) in [(ALLOW_NOTHING, true), (NO_COPY, false)] {
+            let what = format!("{handler:?} /P {bits}");
+            let file = dir.join(format!("{handler:?}-{unlock}.pdf"));
+            let other = dir.join(format!("{handler:?}-{unlock}-另存.pdf"));
+            write_encrypted(&file, Encrypted::new(handler, "打开", "权限", bits));
+            let doc = engine.open_encrypted(&file, Some("打开")).await;
+            let restricted = permissions_of(&doc);
+            assert_ne!(restricted, Value::Null, "{what}");
+            let doc_id = doc["docId"].as_u64().unwrap();
+            if unlock {
+                engine.unlock(doc_id, "权限").await.unwrap();
+            }
+            engine
+                .edit(method::EDIT_INSERT_SHAPE, draw(doc_id, 0))
+                .await;
+            engine
+                .call(method::DOC_SAVE, json!({ "docId": doc_id }))
+                .await;
+            engine
+                .call(method::DOC_SAVE, json!({ "docId": doc_id, "path": other }))
+                .await;
+            engine.close(doc_id).await;
+
+            for path in [&file, &other] {
+                let bytes = std::fs::read(path).unwrap();
+                assert!(
+                    bytes.windows(8).any(|w| w == b"/Encrypt"),
+                    "{what}: 存出来的应该还是加密的"
+                );
+                let required = engine
+                    .call_err(method::DOC_OPEN, json!({ "path": path }))
+                    .await;
+                assert_eq!(
+                    required["code"],
+                    ErrorCode::PasswordRequired.code(),
+                    "{what}"
+                );
+
+                let doc = engine.open_encrypted(path, Some("打开")).await;
+                assert_eq!(permissions_of(&doc), restricted, "{what}: {doc}");
+                let doc_id = doc["docId"].as_u64().unwrap();
+                assert_eq!(engine.objects(doc_id).await.len(), 4, "{what}");
+                let wrong = engine.unlock(doc_id, "打开").await.unwrap_err();
+                assert_eq!(wrong["code"], ErrorCode::PasswordWrong.code(), "{what}");
+                engine.unlock(doc_id, "权限").await.unwrap();
+                engine.close(doc_id).await;
+
+                let doc = engine.open_encrypted(path, Some("权限")).await;
+                assert_eq!(permissions_of(&doc), Value::Null, "{what}: {doc}");
+                engine.close(doc["docId"].as_u64().unwrap()).await;
+            }
+        }
+    }
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `method::ALL` 里的每个方法发到一份什么都不许的文档上：正好这些报 2006（`data.need` 是缺的那一样），别的都不是
+/// 因为权限被拒。
+#[tokio::test]
+async fn every_method_that_needs_a_permission_is_refused_at_the_door() {
+    let dir = permission_dir("methods");
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let file = dir.join("锁住.pdf");
+    write_encrypted(
+        &file,
+        Encrypted::new(Handler::Aes256, "", "owner", ALLOW_NOTHING),
+    );
+    let doc_id = engine.open_encrypted(&file, None).await["docId"]
+        .as_u64()
+        .unwrap();
+
+    let copy = [
+        method::CLIPBOARD_COPY,
+        method::OBJ_IMAGE_SOURCE,
+        method::OBJ_EXPORT_IMAGE,
+        method::RENDER_REGION,
+        method::PAGE_EXTRACT,
+    ];
+    let modify = [
+        method::EDIT_TRANSFORM,
+        method::EDIT_TRANSFORM_EACH,
+        method::EDIT_SET_TEXT,
+        method::EDIT_SET_TEXT_FONT,
+        method::EDIT_SET_STYLE,
+        method::EDIT_Z_ORDER,
+        method::EDIT_DELETE,
+        method::EDIT_PASTE,
+        method::EDIT_DUPLICATE,
+        method::EDIT_GROUP,
+        method::EDIT_UNGROUP,
+        method::EDIT_SET_META,
+        method::EDIT_EXPLODE_FORM,
+        method::EDIT_CROP_IMAGE,
+        method::EDIT_SET_CLIP,
+        method::EDIT_REPLACE_IMAGE,
+        method::EDIT_INSERT_SHAPE,
+        method::COMP_PLACE,
+        method::COMP_PLACE_IMAGE,
+        method::COMP_PLACE_SEAM_SEAL,
+        method::COMP_UPDATE,
+        method::COMP_SET_FIELD,
+        method::COMP_SET_TAB_ORDER,
+        method::OCR_APPLY_LAYER,
+        method::OCR_APPLY_LAYERS,
+        // 批量生成要改也要复制，先说缺修改
+        method::BATCH_PREPARE,
+    ];
+    let assemble = [
+        method::PAGE_ROTATE,
+        method::PAGE_SET_CROP_BOX,
+        method::PAGE_DELETE,
+        method::PAGE_INSERT,
+        method::PAGE_MOVE,
+    ];
+    for (_, name) in method::ALL {
+        // 这几个不对着文档，或者会把引擎停住、关掉文档
+        if name.starts_with("bench.")
+            || [
+                method::SESSION_HELLO,
+                method::SESSION_SHUTDOWN,
+                method::DOC_CLOSE,
+            ]
+            .contains(name)
+        {
+            continue;
+        }
+        let need = [
+            ("copy", &copy[..]),
+            ("modify", &modify),
+            ("assemble", &assemble),
+        ]
+        .into_iter()
+        .find(|(_, methods)| methods.contains(name))
+        .map(|(need, _)| need);
+        let error = engine.failure(name, json!({ "docId": doc_id })).await;
+        match need {
+            Some(need) => {
+                let error = error.unwrap_or_else(|| panic!("{name} 应该被拒"));
+                assert_eq!(
+                    error["code"],
+                    ErrorCode::PermissionDenied.code(),
+                    "{name}: {error}"
+                );
+                assert_eq!(error["data"], json!({ "need": need }), "{name}: {error}");
+            }
+            None => assert!(
+                error.is_none_or(|e| e["code"] != ErrorCode::PermissionDenied.code()),
+                "{name} 不该因为权限被拒"
+            ),
+        }
+    }
+    let print = engine
+        .failure(
+            method::PAGE_EXTRACT,
+            json!({ "docId": doc_id, "purpose": "print" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(print["data"], json!({ "need": "print" }), "{print}");
+    assert_eq!(print["message"], "作者不允许打印这份文档");
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 两个密码一样、权限密码没设、打开密码是空的：PDFium 把非空的密码先当权限密码试，对了就什么都许可。
+#[tokio::test]
+async fn pdfium_tells_the_two_passwords_apart() {
+    let dir = permission_dir("passwords");
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let full = Value::Null;
+    let locked = permissions_json(false, false, false, "none");
+    for handler in ALL_HANDLERS {
+        let what = format!("{handler:?}");
+        // 一样：拿它打开就是用权限密码打开的
+        let file = dir.join(format!("{what}-一样.pdf"));
+        write_encrypted(
+            &file,
+            Encrypted::new(handler, "一样", "一样", ALLOW_NOTHING),
+        );
+        let doc = engine.open_encrypted(&file, Some("一样")).await;
+        assert_eq!(permissions_of(&doc), full, "{what}: {doc}");
+
+        // 权限密码没设，按规范拿打开密码算 O：R2–R4 输打开密码就解开了；R6 的 O 照空串算，解不开
+        let file = dir.join(format!("{what}-没设.pdf"));
+        let unset = Encrypted {
+            owner: None,
+            ..Encrypted::new(handler, "打开", "", ALLOW_NOTHING)
+        };
+        write_encrypted(&file, unset);
+        let doc = engine.open_encrypted(&file, Some("打开")).await;
+        if handler == Handler::Aes256 {
+            assert_eq!(permissions_of(&doc), locked, "{what}: {doc}");
+        } else {
+            assert_eq!(permissions_of(&doc), full, "{what}: {doc}");
+        }
+
+        // 权限密码照空串算：哪个密码都解不开（空密码从不当权限密码试）
+        let file = dir.join(format!("{what}-空.pdf"));
+        write_encrypted(&file, Encrypted::new(handler, "打开", "", ALLOW_NOTHING));
+        let doc = engine.open_encrypted(&file, Some("打开")).await;
+        assert_eq!(permissions_of(&doc), locked, "{what}: {doc}");
+        let doc_id = doc["docId"].as_u64().unwrap();
+        for password in ["打开", ""] {
+            let error = engine.unlock(doc_id, password).await.unwrap_err();
+            assert_eq!(error["code"], ErrorCode::PasswordWrong.code(), "{what}");
+        }
+
+        // 打开密码是空的：不问密码就打开，权限密码能解开，也能直接拿它打开
+        let file = dir.join(format!("{what}-不问.pdf"));
+        write_encrypted(&file, Encrypted::new(handler, "", "权限", ALLOW_NOTHING));
+        let doc = engine.open_encrypted(&file, None).await;
+        assert_eq!(permissions_of(&doc), locked, "{what}: {doc}");
+        let doc_id = doc["docId"].as_u64().unwrap();
+        let error = engine.unlock(doc_id, "").await.unwrap_err();
+        assert_eq!(error["code"], ErrorCode::PasswordWrong.code(), "{what}");
+        assert!(engine.unlock(doc_id, "权限").await.is_ok(), "{what}");
+        let doc = engine.open_encrypted(&file, Some("权限")).await;
+        assert_eq!(permissions_of(&doc), full, "{what}: {doc}");
+    }
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 崩溃恢复（方案 9.3）：解开过、改过的文档恢复出来还是有限制的（备份照样加密），修改还在；要再解一次。
+#[tokio::test]
+async fn restored_documents_are_restricted_again() {
+    let dir = permission_dir("restore");
+    let file = dir.join("锁住.pdf");
+    write_encrypted(
+        &file,
+        Encrypted::new(Handler::Aes128, "", "权限", ALLOW_NOTHING),
+    );
+    let recovery = dir.join("session.json");
+    let mut first = Engine::start_with(
+        Some(recovery.clone()),
+        &[("MAGPDF_RECOVERY_INTERVAL_MS", "200")],
+    )
+    .await;
+    first.hello().await;
+    let doc_id = first.open_encrypted(&file, None).await["docId"]
+        .as_u64()
+        .unwrap();
+    first.unlock(doc_id, "权限").await.unwrap();
+    first.edit(method::EDIT_INSERT_SHAPE, draw(doc_id, 0)).await;
+    let started = Instant::now();
+    let snapshot = loop {
+        let state = first.recovery_state();
+        if let Some(path) = state["docs"][0]["snapshot"].as_str()
+            && std::path::Path::new(path).is_file()
+        {
+            break path.to_owned();
+        }
+        assert!(started.elapsed() < STEP_TIMEOUT, "没有备份：{state}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let bytes = std::fs::read(&snapshot).unwrap();
+    assert!(bytes.windows(8).any(|w| w == b"/Encrypt"), "备份要加密");
+    first.child.kill().unwrap();
+    first.child.wait().unwrap();
+    first.recovery = PathBuf::new();
+    drop(first);
+
+    let mut second = Engine::start(Some(recovery)).await;
+    let hello = second.hello().await;
+    let restored = &hello["restored"][0];
+    assert_eq!(restored["unsaved"], true, "{hello}");
+    assert_eq!(
+        permissions_of(restored),
+        permissions_json(false, false, false, "none"),
+        "{hello}"
+    );
+    let doc_id = restored["docId"].as_u64().unwrap();
+    assert_eq!(second.objects(doc_id).await.len(), 4, "修改还在");
+    let refused = second
+        .call_err(method::EDIT_INSERT_SHAPE, draw(doc_id, 0))
+        .await;
+    assert_eq!(refused["code"], ErrorCode::PermissionDenied.code());
+    second.unlock(doc_id, "权限").await.unwrap();
+    second
+        .call(method::DOC_SAVE, json!({ "docId": doc_id }))
+        .await;
+    second.close(doc_id).await;
+    let doc = second.open_encrypted(&file, None).await;
+    assert_eq!(
+        permissions_of(&doc),
+        permissions_json(false, false, false, "none")
+    );
+    drop(second);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 别的文件的权限：不许复制的不能插进来、不能当套打底图（只看一眼底图可以），不许修改但许可复制的可以。
+/// 另存为模板写出来的照旧加密、权限不变。
+#[tokio::test]
+async fn pages_are_only_taken_from_documents_that_may_be_copied() {
+    let dir = permission_dir("sources");
+    let locked = dir.join("不许复制.pdf");
+    write_encrypted(
+        &locked,
+        Encrypted::new(Handler::Rc4_128, "", "owner", NO_COPY),
+    );
+    let readonly = dir.join("不许修改.pdf");
+    write_encrypted(
+        &readonly,
+        Encrypted::new(Handler::Aes256, "", "owner", NO_MODIFY_OR_ASSEMBLE),
+    );
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let blank = dir.join("空白.pdf");
+    engine
+        .call(
+            method::DOC_CREATE_BLANK,
+            json!({ "path": blank, "width": 200, "height": 200 }),
+        )
+        .await;
+    let target = engine.open_encrypted(&blank, None).await["docId"]
+        .as_u64()
+        .unwrap();
+    let insert = |source: &std::path::Path, version: u64| {
+        json!({
+            "docId": target, "baseVersion": version, "at": 1,
+            "source": { "file": { "path": source } },
+        })
+    };
+    let refused = engine
+        .call_err(method::PAGE_INSERT, insert(&locked, 0))
+        .await;
+    assert_eq!(
+        refused["code"],
+        ErrorCode::PermissionDenied.code(),
+        "{refused}"
+    );
+    engine.edit(method::PAGE_INSERT, insert(&readonly, 0)).await;
+
+    // 底图看得到，做不成新文档
+    engine
+        .call(
+            method::OVERLAY_BASE_PAGE,
+            json!({ "path": locked, "page": 0, "maxSide": 200 }),
+        )
+        .await;
+    let made = dir.join("套打.pdf");
+    let overlay = |source: &std::path::Path| {
+        json!({
+            "path": made, "source": source, "page": 0, "crop": [0, 0, 200, 200], "scale": 1,
+        })
+    };
+    let refused = engine
+        .call_err(method::DOC_CREATE_OVERLAY, overlay(&locked))
+        .await;
+    assert_eq!(
+        refused["code"],
+        ErrorCode::PermissionDenied.code(),
+        "{refused}"
+    );
+    assert!(!made.exists());
+    engine
+        .call(method::DOC_CREATE_OVERLAY, overlay(&readonly))
+        .await;
+    let doc = engine.open_encrypted(&made, None).await;
+    assert_eq!(permissions_of(&doc), Value::Null, "套打文档是新的：{doc}");
+
+    let restricted = engine.open_encrypted(&readonly, None).await;
+    let template = dir.join("模板.pdf");
+    engine
+        .call(
+            method::DOC_EXPORT_TEMPLATE,
+            json!({ "docId": restricted["docId"], "path": template }),
+        )
+        .await;
+    let bytes = std::fs::read(&template).unwrap();
+    assert!(bytes.windows(8).any(|w| w == b"/Encrypt"), "模板照样加密");
+    let doc = engine.open_encrypted(&template, None).await;
+    assert_eq!(permissions_of(&doc), permissions_of(&restricted), "{doc}");
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 插页的源文件不许复制时话里说清是哪一份；不带 `data.need`：界面看到它会给当前文档弹权限密码框。
+#[tokio::test]
+async fn a_protected_insert_source_is_named_and_asks_for_no_password() {
+    let dir = permission_dir("named-source");
+    let locked = dir.join("托书.pdf");
+    write_encrypted(
+        &locked,
+        Encrypted::new(Handler::Aes128, "", "owner", NO_COPY),
+    );
+    let blank = dir.join("空白.pdf");
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    engine
+        .call(
+            method::DOC_CREATE_BLANK,
+            json!({ "path": blank, "width": 200, "height": 200 }),
+        )
+        .await;
+    let target = engine.open_encrypted(&blank, None).await["docId"].clone();
+    let refused = engine
+        .call_err(
+            method::PAGE_INSERT,
+            json!({
+                "docId": target, "baseVersion": 0, "at": 1,
+                "source": { "file": { "path": locked } },
+            }),
+        )
+        .await;
+    assert_eq!(
+        refused["code"],
+        ErrorCode::PermissionDenied.code(),
+        "{refused}"
+    );
+    assert_eq!(refused["message"], "作者不允许复制“托书.pdf”的内容");
+    assert!(refused.get("data").is_none(), "{refused}");
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 套打底图不许复制时同样说是哪一份、不带 `data.need`。
+#[tokio::test]
+async fn a_protected_overlay_base_is_named_and_asks_for_no_password() {
+    let dir = permission_dir("named-base");
+    let locked = dir.join("提单.pdf");
+    write_encrypted(
+        &locked,
+        Encrypted::new(Handler::Rc4_40, "", "owner", NO_COPY),
+    );
+    let made = dir.join("套打.pdf");
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let refused = engine
+        .call_err(
+            method::DOC_CREATE_OVERLAY,
+            json!({
+                "path": made, "source": locked,
+                "page": 0, "crop": [0, 0, 200, 200], "scale": 1,
+            }),
+        )
+        .await;
+    assert_eq!(
+        refused["code"],
+        ErrorCode::PermissionDenied.code(),
+        "{refused}"
+    );
+    assert_eq!(refused["message"], "作者不允许复制“提单.pdf”的内容");
+    assert!(refused.get("data").is_none(), "{refused}");
+    assert!(!made.exists());
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
 }

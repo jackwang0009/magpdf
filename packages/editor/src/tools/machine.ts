@@ -1,11 +1,11 @@
-import type { ShapeKind } from '@magpdf/protocol';
+import type { DocPermissions, PermissionNeed, ShapeKind } from '@magpdf/protocol';
 import type { HitTester } from '../document/hitTest';
 import type { PageLayout } from '../document/pageLayout';
 import type { Matrix } from '../document/pageSpace';
 import type { SnapContext, SnapFeedback } from '../document/snapping';
 import type { PageObject, PageSnapshot } from '../document/types';
 import type { Point, Rect, Size } from '../geometry';
-import { isFrozenObject } from '../store/pageAccess';
+import { documentRestriction, isFrozenObject } from '../store/pageAccess';
 import type { ViewState } from '../view/viewState';
 import type { CommandId } from './shortcuts';
 import type { ToolId } from './tools';
@@ -73,9 +73,12 @@ export interface ToolContext {
   /** 吸附：拖动时能吸的东西和阈值；没开“吸附”时不给 */
   readonly snap?: SnapContext;
   /**
-   * 这一页为什么不能往上加东西（给用户看的一句话，见 `store/pageAccess`）；能加是 null。不给就都能加。
+   * 这一页本身为什么不能往上加东西（给用户看的一句话，见 `store/pageAccess`）；能加是 null。不给就都能加。整份文档的
+   * 权限限制另看 `permissions`：不许修改时画、放的工具不直接说原因，弹密码框。
    */
   readonly addBlocked?: (page: number) => string | null;
+  /** 整份文档的权限限制（`DocumentState.permissions`）；没有限制时不给 */
+  readonly permissions?: DocPermissions | undefined;
   /**
    * 这些对象做不了翻转、斜切（`distort`）或旋转（`rotate`）时的原因，能做是 null；`uniform` 有原因时宽、高只能一起
    * 按比例改（边中点也一样）。不给就都能做。
@@ -172,6 +175,14 @@ export type ToolEffect =
     }
   /** 做不了的动作，告诉用户原因 */
   | { readonly type: 'status'; readonly message: string }
+  | {
+      /** 整份文档不许做这件事：弹权限密码框，输对了接着做 `resume` */
+      readonly type: 'askPermission';
+      readonly need: PermissionNeed;
+      /** 动的是哪一页：输密码期间这一页没了、挪了就不接着做 */
+      readonly page: number;
+      readonly resume?: ToolEffect;
+    }
   | { readonly type: 'deleteObjects'; readonly ids: readonly string[] }
   /** 点到了进到的编组外面：全出来 */
   | { readonly type: 'leaveGroup' }
@@ -247,17 +258,17 @@ export function transition<S>(state: S, ...effects: ToolEffect[]): Transition<S>
 }
 
 /**
- * 这些对象里有没有不能修改的：它所在的页没有通过保真校验，只能在上面添加内容（方案 2.3），它又是
- * 页面原有的对象；或者那一页连添加都不行，哪个对象都改不了。这样的对象可以选中、查看，不能移动、缩放、
- * 删除；只要选区里有一个，整个选区都不动。
+ * 这些对象里有没有不能修改的：整份文档不许修改；或者它所在的页没有通过保真校验，只能在上面添加内容（方案 2.3），它
+ * 又是页面原有的对象；或者那一页连添加都不行，哪个对象都改不了。这样的对象可以选中、查看，不能移动、缩放、删除；
+ * 只要选区里有一个，整个选区都不动。
  */
 export function hasFrozenObject(
-  ctx: Pick<ToolContext, 'pages' | 'objectById'>,
+  ctx: Pick<ToolContext, 'pages' | 'objectById' | 'permissions'>,
   ids: readonly string[],
 ): boolean {
   return ids.some((id) => {
     const ref = ctx.objectById(id);
-    return ref !== undefined && isFrozenObject(ctx.pages[ref.page], ref.object);
+    return ref !== undefined && isFrozenObject(ctx, ctx.pages[ref.page], ref.object);
   });
 }
 
@@ -276,9 +287,10 @@ export function addBlockedForObjects(
 
 /** 指针（屏幕坐标）下面这一页能不能往上加东西：不能时画、放的工具用禁止的光标。 */
 export function addBlockedUnder(ctx: ToolContext, hover: Point | null): boolean {
-  if (!hover || !ctx.addBlocked) return false;
+  if (!hover) return false;
   const hit = ctx.layout.pageAtPoint(ctx.screenToDoc(hover));
-  return Boolean(hit) && ctx.addBlocked(hit!.index) !== null;
+  if (!hit) return false;
+  return documentRestriction(ctx, 'modify') !== null || Boolean(ctx.addBlocked?.(hit.index));
 }
 
 /**
@@ -296,7 +308,7 @@ export function hasLockedObject(
 
 /** 整个选区能不能移动、缩放、旋转、删除：有一个不能修改或锁定的就都不动。 */
 export function isImmovable(
-  ctx: Pick<ToolContext, 'pages' | 'objectById' | 'uiLocked'>,
+  ctx: Pick<ToolContext, 'pages' | 'objectById' | 'uiLocked' | 'permissions'>,
   ids: readonly string[],
 ): boolean {
   return hasFrozenObject(ctx, ids) || hasLockedObject(ctx, ids);

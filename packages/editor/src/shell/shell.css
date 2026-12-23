@@ -1594,6 +1594,14 @@ button.mg-history-step:not(:disabled):hover {
   flex: none;
   color: var(--mg-accent);
 }
+/* 提示条的底色和按钮边框一样深，边框看不出来：填上底色，免得按钮像一句话 */
+.mg-doc-banner .mg-option-button {
+  margin-left: 4px;
+  background: var(--mg-control-active);
+}
+.mg-doc-banner .mg-option-button:hover:not(:disabled) {
+  border-color: var(--mg-accent);
+}
 .mg-canvas {
   position: relative;
   width: 100%;
@@ -3344,6 +3352,10 @@ button.mg-history-step:not(:disabled):hover {
   border: 1px solid var(--mg-line);
   border-radius: 3px;
   background: var(--mg-cell-background);
+}
+/* 作者只许低质量打印的那一句 */
+.mg-print-restricted {
+  margin: 0;
 }
 .mg-print-choices {
   display: grid;
