@@ -28,6 +28,7 @@ export {
   RENDER_REGION_DPI_MIN,
   RENDER_REGION_MAX_PIXELS,
   SEAM_SEAL_MAX_PAGES,
+  TRANSFORM_ITEMS_MAX,
   TAB_ORDER_MAX,
 } from './generated/constants';
 export type * from './messages';

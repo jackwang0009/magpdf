@@ -547,15 +547,18 @@ impl Session<'_> {
     }
 
     /// 缩放时要重新生成的画的图形（带 `/MagShape`、没有剪切、状态照搬得了的路径）：编号到换上去的新路径。
-    /// 画的颜色逐个看内容流：RGB 以外的照原样写回去。页面解释不下去时，只有本次画的、本次没写过别的颜色的
-    /// 还能重新生成。
+    /// `moves` 是每个对象要乘的矩阵，长度不变的（平移、旋转、镜像）直接乘，不在这里管。画的颜色逐个看内容流：
+    /// RGB 以外的照原样写回去。页面解释不下去时，只有本次画的、本次没写过别的颜色的还能重新生成。同一页只解析
+    /// 一次。
     pub(super) fn rebuilt_shapes(
         &mut self,
-        ids: &[ObjectId],
-        matrix: Matrix,
+        moves: &[(ObjectId, Matrix)],
     ) -> Result<HashMap<ObjectId, DetachedObject>> {
-        let mut candidates: BTreeMap<usize, Vec<(usize, ObjectId)>> = BTreeMap::new();
-        for &id in ids {
+        let mut candidates: BTreeMap<usize, Vec<(usize, ObjectId, Matrix)>> = BTreeMap::new();
+        for &(id, matrix) in moves {
+            if keeps_lengths(matrix) {
+                continue;
+            }
             let (page, z) = self.locate(id)?;
             let page_obj = self.doc.keep_page(page)?;
             let object = page_obj.object(z).ok_or(EditError::NoObject(id))?;
@@ -563,21 +566,21 @@ impl Session<'_> {
                 && object.has_mark(SHAPE_MARK)
                 && object.clip_path_count() == 0
             {
-                candidates.entry(page).or_default().push((z, id));
+                candidates.entry(page).or_default().push((z, id, matrix));
             }
         }
         let mut shapes = HashMap::new();
         for (page, list) in candidates {
             // 本次画的、本次又没写过别的颜色的一定是 RGB，不用解析整页
             let parsed = if !self.colors.wrote_other
-                && list.iter().all(|(_, id)| self.created.contains(id))
+                && list.iter().all(|(_, id, _)| self.created.contains(id))
             {
                 None
             } else {
                 self.parse_page(page)?
             };
             let mut repainted = Vec::new();
-            for (z, id) in list {
+            for (z, id, matrix) in list {
                 let before = parsed.as_ref().and_then(|(_, _, map)| map.objects.get(z));
                 let copies = match before {
                     Some(before) => copyable(before),

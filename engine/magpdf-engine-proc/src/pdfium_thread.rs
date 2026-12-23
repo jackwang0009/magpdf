@@ -38,7 +38,7 @@ use magpdf_ipc::messages::{
     BuiltinTemplate, CheckboxParams, Color, ComponentParamValue, ComponentParams, DocInfo,
     MAX_BLANK_PAGES, MAX_BLANK_SIDE_PT, ObjectColors, OverlayBasePage, PickedColor, PrintCheck,
     PrintLayoutCalibrationParams, PrintLayoutCheckParams, PrintLayoutPreviewParams, PrintPreview,
-    SaveMode, TemplatePreview, UsedColor,
+    SaveMode, TemplatePreview, TransformLabel, UsedColor,
 };
 use magpdf_print::barcode::{CheckError, check_page};
 use magpdf_print::layout::{Layout, LayoutError, LayoutInput, layout};
@@ -118,6 +118,11 @@ pub enum EditOp {
     Transform {
         ids: Vec<ObjectId>,
         matrix: Matrix,
+    },
+    /// 几组对象各乘各的矩阵，算一步撤销（见 `Session::transform_each`）。
+    TransformEach {
+        items: Vec<(Vec<ObjectId>, Matrix)>,
+        label: TransformLabel,
     },
     /// 只换填充的颜色，不动不透明度（见 `Session::set_fill_paint`）。
     Fill {
@@ -2525,6 +2530,7 @@ impl PdfiumState {
         let mut extras = EditExtras::default();
         let change = match op {
             EditOp::Transform { ids, matrix } => session.transform(&ids, matrix)?,
+            EditOp::TransformEach { items, label } => session.transform_each(&items, label)?,
             EditOp::Fill { ids, paint } => session.set_fill_paint(&ids, paint)?,
             EditOp::Opacity { ids, opacity } => session.set_opacity(&ids, opacity)?,
             EditOp::PathStyle { ids, style } => session.set_path_style(&ids, style)?,

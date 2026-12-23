@@ -52,6 +52,7 @@ mod seam;
 mod set_clip;
 mod shape;
 mod streams;
+mod transforms;
 
 use grouping::{Groups, Meta, page_metas};
 
@@ -407,12 +408,14 @@ enum Atom {
     Transform {
         id: ObjectId,
         forward: Matrix,
+        /// `forward` 的逆。对象的矩阵读不出来（渐变）时，撤销乘它；剪切路径只能乘它撤回。
         inverse: Matrix,
+        /// 变换之前对象的矩阵，往前执行时记下：撤销把它原样写回去，浮点数逐位还原（乘逆矩阵会差最后几位）。
+        before: Option<Matrix>,
         /// 剪切路径一起变换（见 [`Session::clip_stays`]）。
         clip: bool,
     },
-    /// 把文字对象的矩阵整个换掉（改字时平移后面没碰到的对象）。和 `Transform` 不同，撤销是写回原来的矩阵，
-    /// 不是乘逆矩阵，浮点数逐位还原。
+    /// 把文字对象的矩阵整个换掉（改字时平移后面没碰到的对象）。撤销写回原来的矩阵，浮点数逐位还原。
     SetMatrix {
         id: ObjectId,
         before: Matrix,
@@ -1037,49 +1040,34 @@ impl<'lib> Session<'lib> {
         std::mem::take(&mut self.new_verdicts)
     }
 
-    /// 把矩阵左乘到每个对象上，剪切路径跟着走（方案 4.1）：露出来的还是原来那一块。撤销时用逆矩阵再变一次。
-    /// 缩放画的图形不乘矩阵，按变换后的点重新生成（[`shape`]），线的粗细不变；撤销换回原来那个。
+    /// 把矩阵左乘到每个对象上，剪切路径跟着走（方案 4.1）：露出来的还是原来那一块。撤销时写回原来的矩阵。
+    /// 缩放画的图形不乘矩阵，按变换后的点重新生成（[`shape`]），线的粗细不变；撤销换回原来那个。条码翻转、
+    /// 斜切拒绝（[`transforms`]）。
     pub fn transform(&mut self, ids: &[ObjectId], matrix: Matrix) -> Result<Change> {
-        let inverse = matrix.inverse().ok_or(EditError::SingularMatrix)?;
+        transforms::check_matrix(matrix)?;
         let stays = self.clip_stays(ids)?;
-        let moved_only = (matrix.a, matrix.b, matrix.c, matrix.d) == (1.0, 0.0, 0.0, 1.0);
-        let label = if moved_only {
-            "移动 {n} 个对象"
-        } else {
-            "变换 {n} 个对象"
-        };
+        let label = transforms::move_label([matrix]);
         let targets = self.targets(ids)?;
-        let mut shapes = if shape::keeps_lengths(matrix) {
-            HashMap::new()
-        } else {
-            self.rebuilt_shapes(&targets, matrix)?
-        };
-        let atoms = targets
-            .into_iter()
-            .map(|id| match shapes.remove(&id) {
-                Some(rebuilt) => Atom::Reshape {
-                    id,
-                    spare: Some(rebuilt),
-                },
-                None => Atom::Transform {
-                    id,
-                    forward: matrix,
-                    inverse,
-                    clip: !stays.contains(&id),
-                },
-            })
-            .collect();
+        let moves: Vec<(ObjectId, Matrix)> = targets.into_iter().map(|id| (id, matrix)).collect();
+        let atoms = self.transform_atoms(&moves, &stays)?;
         self.commit(label, atoms)
     }
 
-    /// `ids` 里剪切路径不能跟着变换的那些：下面有当剪切用的文字（`Tr` 4–7），而且那行文字没有一起变换。它们的剪切里
-    /// 可能有这行文字，PDFium 写内容流时要拿剪切里的文字去和页面上的对，只挪一边就对不上，整个剪切会丢掉；这时
-    /// 剪切留在原地，对象在里面挪。公开接口读不出剪切里有没有文字，所以只看下面有没有这样的文字对象。
+    /// `ids` 一起变换时剪切路径不能跟着走的那些（[`Self::clip_stays_each`]，几个对象用同一个矩阵）。
     fn clip_stays(&mut self, ids: &[ObjectId]) -> Result<BTreeSet<ObjectId>> {
+        let moves: Vec<(ObjectId, Matrix)> = ids.iter().map(|&id| (id, Matrix::IDENTITY)).collect();
+        self.clip_stays_each(&moves)
+    }
+
+    /// `moves` 里剪切路径不能跟着变换的对象：下面有当剪切用的文字（`Tr` 4–7），而且那行文字没有和它用同一个矩阵
+    /// 一起变换。它们的剪切里可能有这行文字，PDFium 写内容流时要拿剪切里的文字去和页面上的对，只挪一边就对不上，
+    /// 整个剪切会丢掉；这时剪切留在原地，对象在里面挪。公开接口读不出剪切里有没有文字，所以只看下面有没有这样的
+    /// 文字对象。
+    fn clip_stays_each(&mut self, moves: &[(ObjectId, Matrix)]) -> Result<BTreeSet<ObjectId>> {
         self.doc.release_pages(KEPT_PAGES);
-        let moving: BTreeSet<ObjectId> = ids.iter().copied().collect();
+        let moving: HashMap<ObjectId, Matrix> = moves.iter().copied().collect();
         let mut pages = BTreeSet::new();
-        for &id in &moving {
+        for &id in moving.keys() {
             pages.insert(self.locate(id)?.0);
         }
         let mut stays = BTreeSet::new();
@@ -1087,14 +1075,21 @@ impl<'lib> Session<'lib> {
             let page_obj = self.doc.keep_page(page)?;
             let count = page_obj.object_count();
             let ids = page_ids(&mut self.ids, &mut self.next_id, page, count);
-            let lowest = page_obj.objects().zip(ids).position(|(object, id)| {
-                object
-                    .text_render_mode()
-                    .is_some_and(pdfium_sys::TextRenderMode::is_clip)
-                    && !moving.contains(id)
-            });
-            if let Some(lowest) = lowest {
-                stays.extend(ids[lowest..].iter().filter(|id| moving.contains(id)));
+            // 下面的剪切文字是怎么动的（`None` 是没动）；只要知道有没有和上面的对象不一样的，记两种就够了
+            let mut below: Vec<Option<Matrix>> = Vec::with_capacity(2);
+            for (object, id) in page_obj.objects().zip(ids) {
+                let own = moving.get(id).copied();
+                if own.is_some() && below.iter().any(|&other| other != own) {
+                    stays.insert(*id);
+                }
+                if below.len() < 2
+                    && !below.contains(&own)
+                    && object
+                        .text_render_mode()
+                        .is_some_and(pdfium_sys::TextRenderMode::is_clip)
+                {
+                    below.push(own);
+                }
             }
         }
         Ok(stays)
@@ -2620,16 +2615,29 @@ impl<'lib> Session<'lib> {
                 id,
                 forward: matrix,
                 inverse,
+                before,
                 clip,
             } => {
                 let (page, z) = self.locate(*id)?;
                 let clip = *clip;
-                let matrix = if forward { *matrix } else { *inverse };
+                let step = if forward { *matrix } else { *inverse };
                 let (was, now) = self.with_object(page, z, *id, |object| {
                     let was = object.bounds();
-                    object.transform(matrix)?;
+                    match *before {
+                        Some(original) if !forward => {
+                            object.set_matrix(original)?;
+                            // 图像设回解析时的矩阵时 PDFium 不记“改过”，照样要重写这条内容流
+                            object.mark_modified()?;
+                        }
+                        _ => {
+                            if forward {
+                                *before = object.matrix();
+                            }
+                            object.transform(step)?;
+                        }
+                    }
                     if clip {
-                        object.transform_clip_path(matrix);
+                        object.transform_clip_path(step);
                     }
                     Ok((was, object.bounds()))
                 })?;
@@ -3738,6 +3746,7 @@ mod tests {
                 id,
                 forward: shift(30.0),
                 inverse: shift(-30.0),
+                before: None,
                 clip: true,
             }];
             atoms.extend((1..=pages).map(|page| super::Atom::Rotate {

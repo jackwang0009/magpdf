@@ -26,6 +26,7 @@ export const METHOD = {
   OBJ_IMAGE_CROP: 'obj.imageCrop',
   TEXT_LINE: 'text.line',
   EDIT_TRANSFORM: 'edit.transform',
+  EDIT_TRANSFORM_EACH: 'edit.transformEach',
   EDIT_SET_TEXT: 'edit.setText',
   EDIT_SET_TEXT_FONT: 'edit.setTextFont',
   EDIT_SET_STYLE: 'edit.setStyle',
@@ -139,6 +140,7 @@ export const OBJ_LIST_MAX = 2000 as const;
 export const SEAM_SEAL_MAX_PAGES = 200 as const;
 export const FIELD_NAME_MAX_CHARS = 40 as const;
 export const OBJECT_NAME_MAX_CHARS = 200 as const;
+export const TRANSFORM_ITEMS_MAX = 5000 as const;
 export const IMAGE_CROP_MIN_MM = 1 as const;
 export const LINE_WIDTH_MIN_PT = 0.1 as const;
 export const LINE_WIDTH_MAX_PT = 50 as const;

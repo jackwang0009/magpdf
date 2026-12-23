@@ -106,6 +106,16 @@ impl ComponentKind {
         }
     }
 
+    /// 条码（含二维码）。翻了、斜了扫不出来，不许翻转、斜切（`edit.transform`、`edit.transformEach`）。
+    pub fn is_barcode(self) -> bool {
+        matches!(self, Self::Code128 | Self::Qr) || self.symbology().is_some()
+    }
+
+    /// 对象是组件时的种类：只读标记内容里的 `type`，比 [`ComponentSpec::read`] 便宜。
+    pub(crate) fn of(object: &PageObject<'_>) -> Option<Self> {
+        Self::parse(&object.mark_string(MARK, "type")?)
+    }
+
     /// 是不是字段（套打时页面上可以填写的组件，方案 10.6）：序号和文字章以外的都是。
     pub fn is_field(self) -> bool {
         !matches!(self, Self::Serial | Self::TextStamp)

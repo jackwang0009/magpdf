@@ -1306,6 +1306,7 @@ impl Interp<'_> {
                 size: (f64::from(self.state.font_size) * 10_000.0).round() / 10_000.0,
                 data,
                 render_mode: self.state.render_mode,
+                object: None,
             });
         }
         let at_line_start = self.state.at_line_start;
@@ -1339,6 +1340,12 @@ impl Interp<'_> {
         });
         let index = self.push_object(ObjKind::Text, operands..op.end, op, detail);
         self.state.last_show = Some(index);
+        // 剪切模式的：上面刚记进这个文字块的那一项就是这次显示
+        if (4..=7).contains(&self.state.render_mode)
+            && let Some(clip_text) = self.bt_clip_texts.last_mut()
+        {
+            clip_text.object = Some(index);
+        }
         if !type3 && self.state.render_mode >= 4 {
             self.clip_texts = true;
         }

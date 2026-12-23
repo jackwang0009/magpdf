@@ -251,6 +251,8 @@ names! {
         /// 不在《接口协议》第 6 节里：点到的文字对象所在的一行（按整行改字用）。只读，参数见 [`TextLineParams`]。
         TEXT_LINE = "text.line";
         EDIT_TRANSFORM = "edit.transform";
+        /// 几组对象各乘各的矩阵，可以在不同的页上，算一步撤销，参数见 [`EditTransformEachParams`]，返回 [`EditResult`]。
+        EDIT_TRANSFORM_EACH = "edit.transformEach";
         /// 不在《接口协议》里：原型用一条命令代替 `text.beginEdit`、`text.preview`、`text.commit`。
         EDIT_SET_TEXT = "edit.setText";
         /// 不在《接口协议》里：改一个文字对象的字体、字号（方案 4.1，字符面板用）。
@@ -1853,6 +1855,50 @@ pub struct EditTransformParams {
     /// 剪切路径是否一起变换。原型里还不起作用。
     #[serde(default)]
     pub clip_follows: bool,
+}
+
+/// `edit.transformEach` 一次最多几项。
+pub const TRANSFORM_ITEMS_MAX: u32 = 5000;
+
+/// `edit.transformEach` 的一项：同一页上的几个对象，左乘同一个矩阵。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct TransformItem {
+    pub ids: Vec<u64>,
+    /// `[a, b, c, d, e, f]`，左乘到对象上，按对象所在页的 PDF 用户空间。
+    pub matrix: [f32; 6],
+}
+
+/// `edit.transformEach` 在做什么，历史记录里照它写。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum TransformLabel {
+    /// 移动、缩放、旋转、斜切
+    #[default]
+    Transform,
+    /// 对齐
+    Align,
+    /// 等间距分布
+    Distribute,
+    /// 翻转
+    Flip,
+}
+
+/// `edit.transformEach` 的参数。要么全做，要么全不做。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct EditTransformEachParams {
+    pub doc_id: u32,
+    pub base_version: u32,
+    /// 1 到 [`TRANSFORM_ITEMS_MAX`] 项，一个对象只能出现一次。单位矩阵的项跳过。
+    pub items: Vec<TransformItem>,
+    /// 省略是 [`TransformLabel::Transform`]。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub label: Option<TransformLabel>,
 }
 
 /// 颜色所在的色彩空间。
@@ -3696,6 +3742,11 @@ mod tests {
         writeln!(
             out,
             "export const OBJECT_NAME_MAX_CHARS = {OBJECT_NAME_MAX_CHARS} as const;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "export const TRANSFORM_ITEMS_MAX = {TRANSFORM_ITEMS_MAX} as const;"
         )
         .unwrap();
         writeln!(

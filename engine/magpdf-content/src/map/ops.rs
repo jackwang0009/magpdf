@@ -75,6 +75,9 @@ pub struct ClipText {
     pub size: f64,
     pub data: Vec<u8>,
     pub render_mode: i32,
+    /// 这次显示产生的页面对象的下标（[`super::PageMap::objects`] 里的），没产生对象（没设字体）时是 `None`。
+    /// 逐项比对时不看它。
+    pub object: Option<usize>,
 }
 
 impl Default for OpParams {

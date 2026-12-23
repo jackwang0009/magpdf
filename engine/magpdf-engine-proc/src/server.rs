@@ -35,13 +35,13 @@ use magpdf_ipc::messages::{
     DocChanged, DocCloseParams, DocInfo, DocOpenParams, DocSaveParams, DocSaveResult, DocSaved,
     DocSnapshot, DocSnapshotParams, EchoParams, EditDeleteParams, EditExplodeFormParams,
     EditExplodeFormResult, EditInsertShapeParams, EditResult, EditSetStyleParams,
-    EditSetTextParams, EditSetTextResult, EditTransformParams, EditZOrderParams, ErrorCode,
-    Fidelity, FidelityCheckParams, FidelityResult, HelloParams, HelloResult, HistoryJumpParams,
-    HistoryList, HistoryParams, JsonValue, LayerMode, OBJ_LIST_MAX, ObjDetail, ObjDetailKind,
-    ObjGetParams, ObjHitTestParams, ObjListParams, PageChange, PageColors, PageInfo, PingParams,
-    RenderTilesParams, RenderTilesResult, Request, RequestId, Response, RoundtripParams,
-    RoundtripResult, RpcError, SaveMode, StallParams, StyleDetail, TextDetail, TileCoord,
-    TileFetchParams, TileFetchResult, ZOrderOp, method,
+    EditSetTextParams, EditSetTextResult, EditTransformEachParams, EditTransformParams,
+    EditZOrderParams, ErrorCode, Fidelity, FidelityCheckParams, FidelityResult, HelloParams,
+    HelloResult, HistoryJumpParams, HistoryList, HistoryParams, JsonValue, LayerMode, OBJ_LIST_MAX,
+    ObjDetail, ObjDetailKind, ObjGetParams, ObjHitTestParams, ObjListParams, PageChange,
+    PageColors, PageInfo, PingParams, RenderTilesParams, RenderTilesResult, Request, RequestId,
+    Response, RoundtripParams, RoundtripResult, RpcError, SaveMode, StallParams, StyleDetail,
+    TextDetail, TileCoord, TileFetchParams, TileFetchResult, ZOrderOp, method,
 };
 use magpdf_ipc::shm::{self, Layout, MappedRegion};
 use magpdf_ipc::{PROTOCOL_VERSION, pipe, pump};
@@ -982,6 +982,22 @@ async fn handle_request(
             let op = EditOp::Transform {
                 ids: object_ids(&p.ids),
                 matrix: Matrix { a, b, c, d, e, f },
+            };
+            apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
+        }
+        method::EDIT_TRANSFORM_EACH => {
+            let p: EditTransformEachParams = decode(params)?;
+            let items = p
+                .items
+                .iter()
+                .map(|item| {
+                    let [a, b, c, d, e, f] = item.matrix;
+                    (object_ids(&item.ids), Matrix { a, b, c, d, e, f })
+                })
+                .collect();
+            let op = EditOp::TransformEach {
+                items,
+                label: p.label.unwrap_or_default(),
             };
             apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
         }
