@@ -951,9 +951,15 @@ pub struct PageInfo {
     pub height: f32,
     /// 现在知道的保真校验状态。查快照不会触发校验。
     pub fidelity: Fidelity,
-    /// `fidelity` 为 `overlayOnly` 时的原因，给技术支持看的；给用户看的说法由界面统一写。
+    /// `fidelity` 为 `overlayOnly` 时的原因，给技术支持看的；给用户看的说法由界面统一写。`read_only` 时是写给用户
+    /// 看的一句话，可以直接显示。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fidelity_reason: Option<String>,
+    /// 为 `true` 时这一页连添加内容都不行（`fidelity` 仍是 `overlayOnly`），转页面、裁剪、改页序照样能做。
+    /// 可以的省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub read_only: Option<bool>,
     /// 页面的 `/Rotate`：0、90、180、270。只有按 `pageIds` 请求时才有。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotate: Option<u16>,
@@ -2686,9 +2692,13 @@ pub struct FidelityResult {
     pub page_id: u32,
     /// `ok` 或 `overlayOnly`，不会是 `pending`。
     pub status: Fidelity,
-    /// `overlayOnly` 时的原因。
+    /// `overlayOnly` 时的原因。`read_only` 时是写给用户看的一句话，可以直接显示。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// 为 `true` 时这一页连添加内容都不行，同 [`PageInfo::read_only`]。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub read_only: Option<bool>,
 }
 
 // ---- 瓦片 ----

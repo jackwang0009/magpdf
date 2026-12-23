@@ -565,6 +565,11 @@ export interface FakePage {
   /** 为真时这一页通不过保真校验：修改命令被拒绝，校验的结论是“只能叠加内容” */
   overlayOnly?: boolean;
   /**
+   * 为真时这一页连添加内容都不行（内容组借用页面资源又补不了、有坏页）：往它上面写的命令一律报 3004，
+   * `data.readOnly`；校验结论是“只能叠加内容”加 `readOnly`。整页操作、复制照常。
+   */
+  readOnly?: boolean;
+  /**
    * 保真校验做过没有。和真引擎一样，校验是晚一步的事：页面显示之后引擎空闲时做
    * （测试里调 `finishBackgroundCheck`），或者修改命令、`fidelity.check` 顺带做。
    */
@@ -579,6 +584,23 @@ export const FAKE_THUMBNAIL =
 
 /** 假引擎给“只能叠加内容”的页报的原因。 */
 export const FAKE_OVERLAY_REASON = '重新生成内容流后页面的画面变了';
+
+/** 假引擎给连添加都不行的页（{@link FakePage.readOnly}）报的原因，同真引擎内容组借字体时那一句。 */
+export const FAKE_READ_ONLY_REASON = '这一页的内容组借用页面的字体，改了会变样，暂时改不了';
+
+/** 保真校验的结论、原因、是不是连添加都不行。 */
+function fakeFidelity(page: FakePage): {
+  status: 'ok' | 'overlayOnly';
+  reason?: string;
+  readOnly?: true;
+} {
+  if (page.readOnly) {
+    return { status: 'overlayOnly', reason: FAKE_READ_ONLY_REASON, readOnly: true };
+  }
+  return page.overlayOnly
+    ? { status: 'overlayOnly', reason: FAKE_OVERLAY_REASON }
+    : { status: 'ok' };
+}
 
 interface FakeDocument {
   readonly docId: number;
@@ -713,12 +735,7 @@ export class FakeEngine {
   /** 校验一页并推送结论。 */
   private check(docId: number, page: FakePage): void {
     page.checked = true;
-    const result: FidelityResult = {
-      docId,
-      pageId: page.pageId,
-      status: page.overlayOnly ? 'overlayOnly' : 'ok',
-      ...(page.overlayOnly ? { reason: FAKE_OVERLAY_REASON } : {}),
-    };
+    const result: FidelityResult = { docId, pageId: page.pageId, ...fakeFidelity(page) };
     // 结论和请求的应答走的是两条路，没有先后保证
     if (this.eventFirst) this.transport.emit(EVENT.FIDELITY_RESULT, result);
     else setTimeout(() => this.transport.emit(EVENT.FIDELITY_RESULT, result), 0);
@@ -907,14 +924,18 @@ export class FakeEngine {
 
   private snapshot(params: DocSnapshotParams): DocSnapshot {
     const document = this.document(params.docId);
-    const brief = (page: FakePage, index: number): PageInfo => ({
-      pageId: page.pageId,
-      index,
-      width: page.width,
-      height: page.height,
-      fidelity: !page.checked ? 'pending' : page.overlayOnly ? 'overlayOnly' : 'ok',
-      ...(page.checked && page.overlayOnly ? { fidelityReason: FAKE_OVERLAY_REASON } : {}),
-    });
+    const brief = (page: FakePage, index: number): PageInfo => {
+      const { status, reason, readOnly } = fakeFidelity(page);
+      return {
+        pageId: page.pageId,
+        index,
+        width: page.width,
+        height: page.height,
+        fidelity: page.checked ? status : 'pending',
+        ...(page.checked && reason ? { fidelityReason: reason } : {}),
+        ...(page.checked && readOnly ? { readOnly } : {}),
+      };
+    };
     if (!params.pageIds) {
       return { version: document.version, pages: document.pages.map(brief) };
     }
@@ -1001,11 +1022,12 @@ export class FakeEngine {
     if (all.some((o) => o.backdrop)) throw lockedError('底图是锁定的，不能修改');
     if (!keepLocked && all.some(isLocked)) throw lockedError('对象已锁定，先解锁再改');
     // 动手之前先校验碰到的页（还没校验过的现在做，结论照样推送）；有一页通不过，整条命令都不做。
-    // 只动了新加的组件的页不用校验
+    // 只动了新加的组件的页不用校验（连添加都不行的页除外）
     for (const [index, objects] of found) {
-      if (objects.every(isAdded)) continue;
       const page = document.pages[index]!;
+      if (!page.readOnly && objects.every(isAdded)) continue;
       if (!page.checked) this.check(document.docId, page);
+      this.writable(document, page);
       if (page.overlayOnly) {
         throw {
           code: ERROR_CODE.E_PAGE_OVERLAY_ONLY,
@@ -1014,6 +1036,20 @@ export class FakeEngine {
       }
     }
     return found;
+  }
+
+  /**
+   * 往一页上写的命令先过这一关（同真引擎的 `writable`）：连添加都不行的页整条不做，原因写在 `message` 里。
+   */
+  private writable(document: FakeDocument, page: FakePage): void {
+    if (!page.readOnly) return;
+    const n = document.pages.indexOf(page) + 1;
+    const refused: RpcError = {
+      code: ERROR_CODE.E_PAGE_OVERLAY_ONLY,
+      message: FAKE_READ_ONLY_REASON,
+      data: { detail: `第 ${n} 页不能修改原有对象：${FAKE_READ_ONLY_REASON}`, readOnly: true },
+    };
+    throw refused;
   }
 
   private transform(params: EditTransformParams): EditResult {
@@ -1316,6 +1352,7 @@ export class FakeEngine {
     const document = this.document(params.docId);
     this.checkVersion(document, params.baseVersion);
     const page = this.page(params.docId, params.pageId);
+    this.writable(document, page);
     const { shape, style, from, to } = params;
     const line = shape === 'line';
     if (!style.fill && !style.stroke) throw invalid('填充、描边至少要有一样');
@@ -1580,6 +1617,7 @@ export class FakeEngine {
       throw pasteInvalid('剪贴板里的内容已经没有了，请重新复制');
     }
     const page = this.page(params.docId, params.pageId);
+    this.writable(document, page);
     const display = displayMatrix({ cropBox: page.cropBox, rotate: page.rotate });
     const [left, bottom, right, top] = clipboard.bounds;
     const shown = transformRect(clipboard.display, {
@@ -1606,6 +1644,7 @@ export class FakeEngine {
     const document = this.document(params.docId);
     this.checkVersion(document, params.baseVersion);
     const { page, objects } = this.copyable(document, params.ids);
+    this.writable(document, page);
     const [dx, dy] = params.offset;
     const copies = wholeGroupsOnly(page, objects).map(copyOf);
     return this.insertCopies(document, page, copies, [1, 0, 0, 1, dx, dy], '复制');
@@ -1919,6 +1958,7 @@ export class FakeEngine {
     const document = this.document(params.docId);
     this.checkVersion(document, params.baseVersion);
     const page = this.page(params.docId, params.pageId);
+    this.writable(document, page);
     const kind = params.kind ?? 'image';
     if (kind !== 'image' && kind !== 'seal' && kind !== 'signature') {
       throw invalid(`不认识的图片类型 ${kind}`);
@@ -2128,6 +2168,7 @@ export class FakeEngine {
       throw invalid(`pageIds 要有 2–${SEAM_SEAL_MAX_PAGES} 个，不许重复`);
     }
     const pages = params.pageIds.map((pageId) => this.page(params.docId, pageId));
+    for (const page of pages) this.writable(document, page);
     const width = params.width;
     if (
       !Number.isFinite(width) ||
@@ -2217,6 +2258,7 @@ export class FakeEngine {
     const document = this.document(params.docId);
     this.checkVersion(document, params.baseVersion);
     const page = this.page(params.docId, params.pageId);
+    this.writable(document, page);
     if (!isPlaceable(params.type)) throw invalid(`不认识组件类型 ${params.type}`);
     const defaults =
       params.type === 'text' ? COMPONENT_DEFAULTS.code128 : componentDefaults(params.type);
@@ -2301,6 +2343,7 @@ export class FakeEngine {
     const index = document.pages.findIndex((p) => p.objects.some((o) => o.id === params.compId));
     const object = document.pages[index]?.objects.find((o) => o.id === params.compId);
     if (!object) throw { code: ERROR_CODE.E_OBJECT_NOT_FOUND, message: '对象不存在' };
+    this.writable(document, document.pages[index]!);
     const before = object.comp;
     if (!before) throw invalid(`对象 ${params.compId} 不是组件`);
     const after = {

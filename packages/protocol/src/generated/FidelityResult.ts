@@ -11,6 +11,10 @@ export type FidelityResult = { docId: number, pageId: number,
  */
 status: Fidelity, 
 /**
- * `overlayOnly` 时的原因。
+ * `overlayOnly` 时的原因。`read_only` 时是写给用户看的一句话，可以直接显示。
  */
-reason?: string | null, };
+reason?: string | null, 
+/**
+ * 为 `true` 时这一页连添加内容都不行，同 [`PageInfo::read_only`]。
+ */
+readOnly?: boolean, };

@@ -5,7 +5,7 @@ import type { PageObject } from '../document/types';
 import { distance, rectFromPoints, translateRect } from '../geometry';
 import type { Point, Rect } from '../geometry';
 import { cssPxPerPt } from '../view/viewState';
-import { transition } from './machine';
+import { addBlockedUnder, transition } from './machine';
 import type { ToolContext, ToolEffect, ToolMachine, ToolPointerEvent } from './machine';
 
 /**
@@ -116,13 +116,18 @@ export const textTool: ToolMachine<TextToolState> = {
   initial: () => idle,
   transition(state, event, ctx) {
     switch (event.type) {
-      case 'pointerdown':
+      case 'pointerdown': {
         if (state.kind !== 'idle' || event.button !== 0) return transition(state);
+        const action = actionAt(ctx, event);
+        // 要在连添加都不行的页上新建文字：点也好、拖框也好都不开始，说原因
+        const blocked = action?.type === 'newText' ? ctx.addBlocked?.(action.page) : null;
+        if (blocked) return transition(state, { type: 'status', message: blocked });
         return transition<TextToolState>({
           kind: 'pressed',
           startScreen: event.screen,
-          action: actionAt(ctx, event),
+          action,
         });
+      }
       case 'pointermove': {
         if (state.kind === 'dragging') {
           const next = { ...state, current: event.doc, noSnap: event.ctrl };
@@ -183,7 +188,10 @@ export const textTool: ToolMachine<TextToolState> = {
     const next = { ...state, noSnap: keys.ctrl ?? state.noSnap };
     return transition<TextToolState>(next, preview(ctx, next));
   },
-  cursor: (state) => (state.kind === 'dragging' ? 'crosshair' : 'text'),
+  cursor: (state, ctx, hover) => {
+    if (state.kind === 'dragging') return 'crosshair';
+    return addBlockedUnder(ctx, hover) ? 'not-allowed' : 'text';
+  },
 };
 
 function cancel(state: TextToolState) {

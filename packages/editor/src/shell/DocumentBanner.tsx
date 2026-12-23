@@ -3,20 +3,23 @@ import { Icon } from '@magpdf/ui';
 import type { PageSnapshot } from '../document/types';
 import { format, t } from '../i18n';
 import { useEditorStore } from '../store/editorStore';
+import { pageReason, readOnlyReason } from '../store/pageAccess';
 
 /** 提示条里最多列出几个页码，再多就写“等 N 页” */
 const LISTED_PAGES = 3;
 
 /**
- * 文档面板顶部的提示条（《交互设计》9.1）：说的是整份文档的状态，不是某一次操作的结果。有三种，可能同时出现：
- * 文档已签名，说明保存以后签名怎么显示（方案 9.2）；有的页没有通过保真校验，只能在上面添加内容（方案 2.3）；文档里
- * 有套打底图（方案 10.6），提醒底图不打印、打印前校准偏移。对象还没取来的页不算。
+ * 文档面板顶部的提示条（《交互设计》9.1）：说的是整份文档的状态，不是某一次操作的结果。有四种，可能同时出现：
+ * 文档已签名，说明保存以后签名怎么显示（方案 9.2）；有的页没有通过保真校验，只能在上面添加内容（方案 2.3）；有的页
+ * 连添加内容都不行，只能查看，说引擎给的原因；文档里有套打底图（方案 10.6），提醒底图不打印、打印前校准偏移。
+ * 对象还没取来的页不算。
  */
 export function DocumentBanner({ documentId }: { readonly documentId: string }) {
   const pages = useEditorStore((state) => state.documents[documentId]?.snapshot.pages);
   const signed = useEditorStore((state) => state.documents[documentId]?.signed);
   const encrypted = useEditorStore((state) => state.documents[documentId]?.encrypted);
-  const frozen = (pages ?? []).filter((page) => page.overlayOnly);
+  const frozen = (pages ?? []).filter((page) => page.overlayOnly && !page.overlayOnly.readOnly);
+  const readOnly = readOnlyMessage(pages ?? []);
   const backdrop = useMemo(
     () => (pages ?? []).some((page) => page.objects.some((object) => object.backdrop)),
     [pages],
@@ -33,6 +36,12 @@ export function DocumentBanner({ documentId }: { readonly documentId: string }) 
         <div className="mg-doc-banner" role="status" title={overlayOnlyDetail(frozen)}>
           <Icon name="info" size={14} />
           <span>{overlayOnlyMessage(frozen.map((page) => page.index))}</span>
+        </div>
+      ) : null}
+      {readOnly !== null ? (
+        <div className="mg-doc-banner" role="status">
+          <Icon name="info" size={14} />
+          <span>{readOnly}</span>
         </div>
       ) : null}
       {backdrop ? (
@@ -54,6 +63,20 @@ export function overlayOnlyMessage(pages: readonly number[]): string {
   if (pages.length === 1) return format(t.overlayOnly.onePage, { pages: listed });
   if (pages.length <= LISTED_PAGES) return format(t.overlayOnly.somePages, { pages: listed });
   return format(t.overlayOnly.manyPages, { pages: listed, n: pages.length });
+}
+
+/**
+ * 连添加内容都不行的页的那一条：引擎给的原因，页码在前；整份文档都这样时不列页码。没有这种页时是 null。
+ */
+export function readOnlyMessage(pages: readonly PageSnapshot[]): string | null {
+  const blocked = pages.filter((page) => readOnlyReason(page) !== null);
+  if (blocked.length === 0) return null;
+  const reasons = [...new Set(blocked.map((page) => readOnlyReason(page)!))].join('；');
+  if (blocked.length === pages.length) return reasons;
+  return pageReason(
+    blocked.map((page) => page.index),
+    reasons,
+  );
 }
 
 /** 悬停时显示的详细信息：引擎给的具体原因，相同的只写一次。没有原因时不显示。 */

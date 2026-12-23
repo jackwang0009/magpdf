@@ -13,6 +13,7 @@ import { mmToPt } from '../geometry';
 import type { Point, Rect, Size } from '../geometry';
 import { format, t } from '../i18n';
 import type { ClipboardRecord, DocumentState, EditorStore } from './editorStore';
+import { addBlockedReason, isFrozenObject, readOnlyReason } from './pageAccess';
 
 /** 在复制的那一页上接着粘：每次往右下多挪这么多。 */
 export const PASTE_STEP_PT = mmToPt(5);
@@ -89,10 +90,24 @@ export function cutBlocked(
   if (found.some(({ object }) => object.locked || locked.has(object.id))) {
     return t.clipboard.cutLocked;
   }
-  const frozen = found.some(
-    ({ object, page }) => doc.snapshot.pages[page]?.overlayOnly !== undefined && !object.added,
-  );
-  return frozen ? t.clipboard.cutFrozen : null;
+  const frozen = found.find(({ object, page }) => isFrozenObject(doc.snapshot.pages[page], object));
+  return frozen ? (readOnlyReason(doc.snapshot.pages[frozen.page]) ?? t.clipboard.cutFrozen) : null;
+}
+
+/**
+ * 这几个对象能不能“复制对象”（复制一份到同一页）：能复制，并且这一页能往上加东西。能时是 null，什么也没选时
+ * 是空串（同 {@link copyBlocked}）。
+ */
+export function duplicateBlocked(
+  doc: DocumentState | undefined,
+  ids: readonly string[],
+  editor: DocumentEditor | null | undefined,
+): string | null {
+  const blocked = copyBlocked(doc, ids, editor);
+  if (blocked !== null || !doc) return blocked;
+  // 能复制的都在同一页上
+  const [first] = findAll(doc, ids);
+  return first ? addBlockedReason(doc, first.page) : null;
 }
 
 /** 状态栏上说一个不能做的原因（什么也没选时不说）。 */
@@ -200,7 +215,7 @@ export function duplicateObjects(
   failed?: () => void,
 ): void {
   const doc = store.getState().documents[documentId];
-  const blocked = copyBlocked(doc, ids, editor);
+  const blocked = duplicateBlocked(doc, ids, editor);
   if (blocked !== null || !editor?.duplicateObjects) {
     warn(store, blocked ?? t.clipboard.unsupported);
     failed?.();
@@ -259,8 +274,15 @@ export function pasteClipboard(
   mode: PasteMode,
 ): void {
   const state = store.getState();
-  const page = state.documents[documentId]?.snapshot.pages[target.page];
+  const doc = state.documents[documentId];
+  const page = doc?.snapshot.pages[target.page];
   if (!page) return;
+  // 这一页连添加都不行：引擎剪贴板里的、系统剪贴板里的图片都不粘
+  const blocked = addBlockedReason(doc, target.page);
+  if (blocked !== null) {
+    warn(store, blocked);
+    return;
+  }
   const record = state.clipboard;
   if (record && content.token === record.token) {
     if (!editor?.pasteObjects) {

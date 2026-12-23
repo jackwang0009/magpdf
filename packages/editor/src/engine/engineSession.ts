@@ -224,6 +224,7 @@ import type {
 } from '../shell/editorHost';
 import type { SettingsHost } from '../settings';
 import type { EditorStore, StatusAction, StatusTone } from '../store/editorStore';
+import { addBlockedOnPages, isFrozenObject, pageReason, readOnlyReason } from '../store/pageAccess';
 import { EngineTileProvider } from './engineTileProvider';
 import { jobWords } from './jobWords';
 import { engineIds, objectId, pageOfObject } from './objectIds';
@@ -430,10 +431,11 @@ type JobEnd =
   | { readonly kind: 'cancelled' }
   | { readonly kind: 'failed'; readonly message: string };
 
-/** 起了的优化保存任务：做完时要说的文件名，和这次顺带写了识别文字层的页数。 */
+/** 起了的优化保存任务：做完时要说的文件名，和这次顺带写了识别文字层的页数、没写成的那一句。 */
 interface Optimization {
   readonly name: string;
   readonly layers: number;
+  readonly skipped: string | null;
 }
 
 /** 在打的一张校准页：任务结束时告诉打印对话框。 */
@@ -880,8 +882,9 @@ export class EngineSession implements EditorHost {
           }
           // 保存时自动写入文字层（方案 6.2 第 5 步）：另存为时等用户选好了地方再写，取消了就不写
           let layers = 0;
+          let skipped: string | null = null;
           const prepare = async () => {
-            layers = await this.writeOcrLayersOnSave(document);
+            ({ layers, skipped } = await this.writeOcrLayersOnSave(document));
           };
           let result: DocSaveResult | null;
           if (saveAs || document.draft) {
@@ -894,13 +897,18 @@ export class EngineSession implements EditorHost {
           // 另存为时用户取消了
           if (!result) return;
           saved = true;
-          this.store
-            .getState()
-            .setStatusMessage(
-              layers > 0
-                ? format(t.host.savedWithLayers, { name: result.title, n: layers })
-                : format(t.host.saved, { name: result.title }),
+          const done =
+            layers > 0
+              ? format(t.host.savedWithLayers, { name: result.title, n: layers })
+              : format(t.host.saved, { name: result.title });
+          const { setStatusMessage } = this.store.getState();
+          if (skipped === null) setStatusMessage(done);
+          else {
+            setStatusMessage(
+              format(t.host.savedLayersSkipped, { saved: done, skipped }),
+              'warning',
             );
+          }
         } catch (error) {
           const reason =
             isRpcError(error) && error.code === ERROR_CODE.E_SIGNED_FULL_SAVE
@@ -917,21 +925,33 @@ export class EngineSession implements EditorHost {
   /**
    * 保存时自动写入文字层（方案 6.2 第 5 步，偏好设置 `ocrWriteOnSave`）：后台认出的扫描页里，识别完了、识别出了字、
    * 识别之后没改过的，还没有按这次的结果写过文字层的，一起写成一步修改（`ocr.applyLayers`，可以撤销）。
-   * 手动识别的普通页面和本来就有文字层的页不写（要写的话点「写入文字层」）。在保存的那个排队任务里调，
-   * 前面的修改都已经有了结果。返回写了几页；写不成提示原因，照样保存。
+   * 手动识别的普通页面和本来就有文字层的页不写（要写的话点「写入文字层」）。连添加都不行的页不写（写了整批都被
+   * 拒绝）。在保存的那个排队任务里调，前面的修改都已经有了结果。返回写了几页（`layers`）、连添加都不行而没写的
+   * 是哪几页、为什么（`skipped`）；写不成提示原因，照样保存。
    */
-  private async writeOcrLayersOnSave(document: EngineDocument): Promise<number> {
+  private async writeOcrLayersOnSave(
+    document: EngineDocument,
+  ): Promise<{ layers: number; skipped: string | null }> {
+    const none = { layers: 0, skipped: null };
     const state = this.store.getState();
     const doc = state.documents[document.id];
-    if (!state.settings.ocrWriteOnSave || !doc) return 0;
+    if (!state.settings.ocrWriteOnSave || !doc) return none;
+    const skipped: number[] = [];
     const pending = (doc.ocrAuto?.scanPages ?? []).flatMap((index) => {
       const page = document.pages[index];
       const result = doc.ocr?.[index];
       if (!page || result?.status !== 'done' || result.lines.length === 0 || result.stale)
         return [];
-      return page.ocrLayerFrom === result ? [] : [{ page, result }];
+      if (page.ocrLayerFrom === result) return [];
+      if (readOnlyReason(doc.snapshot.pages[index]) !== null) {
+        skipped.push(index);
+        return [];
+      }
+      return [{ page, result }];
     });
-    if (pending.length === 0) return 0;
+    const blocked = addBlockedOnPages(doc, skipped);
+    const note = blocked === null ? null : format(t.ocr.layerSkipped, { blocked });
+    if (pending.length === 0) return { layers: 0, skipped: note };
     const previous = pending.map(({ page }) => page.ocrLayerVersion);
     try {
       await this.command(document, METHOD.OCR_APPLY_LAYERS, (docId, baseVersion) => {
@@ -954,11 +974,18 @@ export class EngineSession implements EditorHost {
         else page.ocrLayerVersion = version;
       });
       if (isEngineRestarted(error)) throw error;
+      // 有页连添加都不行、界面还不知道（没校验完）：请引擎校验，下次保存就绕开它
+      if (isReadOnlyRefusal(error)) {
+        this.askFidelity(
+          document,
+          pending.map(({ page }) => page),
+        );
+      }
       this.notify('error', format(t.ocr.layerFailedOnSave, { reason: describeError(error) }));
-      return 0;
+      return { layers: 0, skipped: note };
     }
     for (const { page, result } of pending) page.ocrLayerFrom = result;
-    return pending.length;
+    return { layers: pending.length, skipped: note };
   }
 
   /**
@@ -1724,13 +1751,14 @@ export class EngineSession implements EditorHost {
           if (docId === null) throw new Error(t.optimize.unavailable);
           // 和另存为一样：用户选好了地方才写文字层，取消了就什么都不改
           let layers = 0;
+          let skipped: string | null = null;
           const job = await start(docId, async () => {
-            layers = await this.writeOcrLayersOnSave(document);
+            ({ layers, skipped } = await this.writeOcrLayersOnSave(document));
           });
           // 用户在选位置那一步取消了
           if (!job) return;
           started = true;
-          this.trackOptimize(job, layers, document.pages.length);
+          this.trackOptimize(job, { layers, skipped }, document.pages.length);
         } catch (error) {
           this.notify('error', optimizeFailure(error));
         } finally {
@@ -1744,8 +1772,12 @@ export class EngineSession implements EditorHost {
    * 优化保存的任务起来了：记下做完时要说的话，状态栏显示进度。任务在命令返回之前就做完了的话这就说（取消、失败
    * 已经由事件说过了）。
    */
-  private trackOptimize(job: OptimizeStarted, layers: number, pages: number): void {
-    const optimization = { name: job.name, layers };
+  private trackOptimize(
+    job: OptimizeStarted,
+    written: Pick<Optimization, 'layers' | 'skipped'>,
+    pages: number,
+  ): void {
+    const optimization = { name: job.name, ...written };
     const ended = this.finishedJobs.get(job.jobId);
     if (!ended) this.optimizations.set(job.jobId, optimization);
     else if (ended.kind === 'done') this.reportOptimized(optimization, ended.optimized);
@@ -1753,10 +1785,11 @@ export class EngineSession implements EditorHost {
   }
 
   /**
-   * 优化保存做完了：状态栏说存成了什么、多大、比原来小了没有。自检没过、存的是没优化的那一份时用“要注意”的色调。
+   * 优化保存做完了：状态栏说存成了什么、多大、比原来小了没有。自检没过、存的是没优化的那一份时，有页的识别文字层
+   * 没写进去时，用“要注意”的色调。
    */
   private reportOptimized(
-    { name, layers }: Optimization,
+    { name, layers, skipped }: Optimization,
     outcome: OptimizeOutcome | undefined,
   ): void {
     let text: string;
@@ -1772,7 +1805,9 @@ export class EngineSession implements EditorHost {
     if (layers > 0) text += format(t.optimize.layers, { n: layers });
     const fallback = outcome?.fallback === true;
     if (fallback) text += t.optimize.fallback;
-    this.store.getState().setStatusMessage(text, fallback ? 'warning' : undefined);
+    if (skipped !== null) text = format(t.host.savedLayersSkipped, { saved: text, skipped });
+    const warning = fallback || skipped !== null;
+    this.store.getState().setStatusMessage(text, warning ? 'warning' : undefined);
   }
 
   /**
@@ -1983,29 +2018,35 @@ export class EngineSession implements EditorHost {
     };
     if (!document || !page || !recognized()) return Promise.resolve();
     return new Promise((resolve) => {
-      this.enqueue(document, [], async () => {
-        try {
-          // 排队期间可能重新识别过：按发出去时的结果写
-          const state = recognized();
-          if (!state) return;
-          await this.command(document, METHOD.OCR_APPLY_LAYER, (docId, baseVersion) => {
-            page.ocrLayerVersion = baseVersion + 1;
-            const params: OcrApplyLayerParams = {
-              docId,
-              baseVersion,
-              pageId: page.pageId,
-              language: state.language,
-              lines: layerLines(state.lines),
-            };
-            return params;
-          });
-          page.ocrLayerFrom = state;
-          if (this.documents.get(documentId) !== document) return;
-          this.store.getState().setStatusMessage(format(t.ocr.layerWritten, { n: index + 1 }));
-        } finally {
-          resolve();
-        }
-      });
+      this.enqueue(
+        document,
+        [],
+        async () => {
+          try {
+            // 排队期间可能重新识别过：按发出去时的结果写
+            const state = recognized();
+            if (!state) return;
+            await this.command(document, METHOD.OCR_APPLY_LAYER, (docId, baseVersion) => {
+              page.ocrLayerVersion = baseVersion + 1;
+              const params: OcrApplyLayerParams = {
+                docId,
+                baseVersion,
+                pageId: page.pageId,
+                language: state.language,
+                lines: layerLines(state.lines),
+              };
+              return params;
+            });
+            page.ocrLayerFrom = state;
+            if (this.documents.get(documentId) !== document) return;
+            this.store.getState().setStatusMessage(format(t.ocr.layerWritten, { n: index + 1 }));
+          } finally {
+            resolve();
+          }
+        },
+        undefined,
+        [index],
+      );
     });
   }
 
@@ -2179,28 +2220,51 @@ export class EngineSession implements EditorHost {
     if (next !== current) this.store.getState().updateSnapshot(document.id, next);
   }
 
-  /** 记下一页保真校验的结论：`reason` 有值表示只能叠加内容，null 表示可以修改原有对象。 */
-  private setOverlayOnly(document: EngineDocument, index: number, reason: string | null): void {
+  /** 记下一页保真校验的结论：有值表示改不了原有对象（还分连添加行不行），null 表示可以修改。 */
+  private setOverlayOnly(
+    document: EngineDocument,
+    index: number,
+    overlay: NonNullable<PageSnapshot['overlayOnly']> | null,
+  ): void {
     this.mutate(document, (snapshot) => {
       const page = snapshot.pages[index];
-      if (!page || (page.overlayOnly?.reason ?? null) === reason) return snapshot;
+      const before = page?.overlayOnly ?? null;
+      if (!page || (before?.reason === overlay?.reason && before?.readOnly === overlay?.readOnly)) {
+        return snapshot;
+      }
       const { overlayOnly: _before, ...rest } = page;
-      const next = reason === null ? rest : { ...rest, overlayOnly: { reason } };
+      const next = overlay === null ? rest : { ...rest, overlayOnly: overlay };
       return { ...snapshot, pages: snapshot.pages.map((p, i) => (i === index ? next : p)) };
     });
   }
 
-  /** 这一页是不是只能叠加内容（按界面现在知道的）。 */
-  private isOverlayOnly(document: EngineDocument, index: number): boolean {
-    const snapshot = this.store.getState().documents[document.id]?.snapshot;
-    return snapshot?.pages[index]?.overlayOnly !== undefined;
+  private pageSnapshot(document: EngineDocument, index: number): PageSnapshot | undefined {
+    return this.store.getState().documents[document.id]?.snapshot.pages[index];
   }
 
-  /** 这几个对象里有没有这一页原有的、又因为这一页只能叠加内容而不能改的。新加的对象（组件）可以改。 */
+  /** 这一页是不是只能叠加内容（按界面现在知道的）。 */
+  private isOverlayOnly(document: EngineDocument, index: number): boolean {
+    return this.pageSnapshot(document, index)?.overlayOnly !== undefined;
+  }
+
+  /**
+   * 这几个对象里有没有因为这一页而改不了的：只能叠加内容的页上原有的（新加的对象可以改），连添加都不行的页上
+   * 哪一个都是。
+   */
   private touchesFrozen(document: EngineDocument, index: number, ids: readonly string[]): boolean {
-    if (!this.isOverlayOnly(document, index)) return false;
-    const objects = this.store.getState().documents[document.id]?.snapshot.pages[index]?.objects;
-    return ids.some((id) => !objects?.find((object) => object.id === id)?.added);
+    const page = this.pageSnapshot(document, index);
+    if (!page?.overlayOnly) return false;
+    return ids.some((id) =>
+      isFrozenObject(
+        page,
+        page.objects.find((object) => object.id === id),
+      ),
+    );
+  }
+
+  /** 改不了原有对象时说的话：连添加都不行的页说引擎给的原因。 */
+  private frozenMessage(document: EngineDocument, index: number, otherwise: string): string {
+    return readOnlyReason(this.pageSnapshot(document, index)) ?? otherwise;
   }
 
   /** 换掉几页上的对象列表（页序号 → 新列表的算法），画面的修订号不动。 */
@@ -2303,7 +2367,7 @@ export class EngineSession implements EditorHost {
         this.followPage(document, page, display);
         if (info.fidelity !== 'pending') {
           const at = document.pages.indexOf(page);
-          this.setOverlayOnly(document, at, overlayOnlyOf(info).overlayOnly?.reason ?? null);
+          this.setOverlayOnly(document, at, overlayOnlyOf(info).overlayOnly ?? null);
         }
       }
       const summaries = await this.listObjects(docId, page.pageId);
@@ -2640,8 +2704,9 @@ export class EngineSession implements EditorHost {
       const page = pageOfObject(id);
       if (page !== null) patches.set(page, (objects) => objects.filter((o) => !gone.has(o.id)));
     }
-    if ([...patches.keys()].some((page) => this.touchesFrozen(document, page, ids))) {
-      feedback?.failed(t.host.cannotEdit);
+    const frozenPage = [...patches.keys()].find((page) => this.touchesFrozen(document, page, ids));
+    if (frozenPage !== undefined) {
+      feedback?.failed(this.frozenMessage(document, frozenPage, t.host.cannotEdit));
       return;
     }
     this.patchObjects(document, patches);
@@ -2651,6 +2716,8 @@ export class EngineSession implements EditorHost {
       [...patches.keys()],
       () => this.sendDelete(document, targets, withSeamGroup).then(() => feedback?.done?.()),
       feedback,
+      // 整枚章一起删时，引擎拒绝的可能是别的页
+      withSeamGroup ? [] : [...patches.keys()],
     );
   }
 
@@ -2674,7 +2741,9 @@ export class EngineSession implements EditorHost {
       // 整枚章有分片在只能添加内容的页上（存盘重开之后）：引擎整条命令都不做。这种拒绝平常不弹框
       // （对象回到原处，提示条在那一页上），可那一页用户多半没在看，要说一声为什么一条也没删。
       if (withSeamGroup && isRpcError(error) && error.code === ERROR_CODE.E_PAGE_OVERLAY_ONLY) {
-        this.store.getState().setStatusMessage(t.seam.deleteAllRefused, 'warning');
+        // 连添加都不行的页引擎说了原因，照它说
+        const message = isReadOnlyRefusal(error) ? error.message : t.seam.deleteAllRefused;
+        this.store.getState().setStatusMessage(message, 'warning');
       }
       throw error;
     }
@@ -2722,6 +2791,7 @@ export class EngineSession implements EditorHost {
         feedback?.done?.();
       },
       feedback,
+      [index],
     );
   }
 
@@ -2734,26 +2804,32 @@ export class EngineSession implements EditorHost {
   ): void {
     const page = document.pages[index];
     if (!page) return;
-    this.enqueue(document, [], async () => {
-      const data = await imageFileData(file);
-      const result = await this.command<CompPlaceResult>(
-        document,
-        METHOD.COMP_PLACE_IMAGE,
-        (docId, baseVersion) => {
-          const params: CompPlaceImageParams = {
-            docId,
-            baseVersion,
-            pageId: page.pageId,
-            at: [at.x, at.y],
-            name: file.name,
-            data,
-            ...(kind === 'image' ? {} : { kind }),
-          };
-          return params;
-        },
-      );
-      this.selectPlacedObject(document, document.pages.indexOf(page), result.compId);
-    });
+    this.enqueue(
+      document,
+      [],
+      async () => {
+        const data = await imageFileData(file);
+        const result = await this.command<CompPlaceResult>(
+          document,
+          METHOD.COMP_PLACE_IMAGE,
+          (docId, baseVersion) => {
+            const params: CompPlaceImageParams = {
+              docId,
+              baseVersion,
+              pageId: page.pageId,
+              at: [at.x, at.y],
+              name: file.name,
+              data,
+              ...(kind === 'image' ? {} : { kind }),
+            };
+            return params;
+          },
+        );
+        this.selectPlacedObject(document, document.pages.indexOf(page), result.compId);
+      },
+      undefined,
+      [index],
+    );
   }
 
   /**
@@ -2807,6 +2883,7 @@ export class EngineSession implements EditorHost {
         feedback?.done?.();
       },
       feedback,
+      [index],
     );
   }
 
@@ -2855,6 +2932,7 @@ export class EngineSession implements EditorHost {
         feedback?.done?.({ pages: pages.length });
       },
       feedback,
+      request.pages,
     );
   }
 
@@ -2925,6 +3003,7 @@ export class EngineSession implements EditorHost {
         feedback?.done?.();
       },
       feedback,
+      pagesOfObjects([id]),
     );
   }
 
@@ -2951,6 +3030,7 @@ export class EngineSession implements EditorHost {
         feedback?.done?.();
       },
       feedback,
+      pagesOfObjects([id]),
     );
   }
 
@@ -2983,6 +3063,7 @@ export class EngineSession implements EditorHost {
         feedback?.done?.();
       },
       feedback,
+      [index],
     );
   }
 
@@ -3180,8 +3261,12 @@ export class EngineSession implements EditorHost {
   ): void {
     const [target] = engineIds([id]);
     const page = pageOfObject(id);
-    if (target === undefined || page === null || this.touchesFrozen(document, page, [id])) {
+    if (target === undefined || page === null) {
       feedback?.failed(t.host.cannotEdit);
+      return;
+    }
+    if (this.touchesFrozen(document, page, [id])) {
+      feedback?.failed(this.frozenMessage(document, page, t.host.cannotEdit));
       return;
     }
     this.enqueue(
@@ -3205,6 +3290,7 @@ export class EngineSession implements EditorHost {
         feedback?.done?.({ font: result.font, size: result.size });
       },
       feedback,
+      [page],
     );
   }
 
@@ -3212,7 +3298,7 @@ export class EngineSession implements EditorHost {
    * 拆开内容组（`edit.explodeForm`）。界面上不先改：拆出来的对象随 `doc.changed` 回来，列出来之后选中它们。
    * 页序号在这里换成页本身，排队等着的时候页挪了位置，选中的还是原来那一页上的。引擎拒绝（拆开后外观会变、是
    * 组件或识别出来的文字层、里面是空的或太多……，4004）时说的原因已经是写给用户看的话，原样交给
-   * `feedback.failed`；只有“这一页只能添加内容”（3004）换成界面别处用的那一句。
+   * `feedback.failed`；只有“这一页只能添加内容”（3004）换成界面别处用的那一句（连添加都不行的页照引擎说的）。
    */
   private explodeForm(
     document: EngineDocument,
@@ -3227,7 +3313,7 @@ export class EngineSession implements EditorHost {
       return;
     }
     if (this.touchesFrozen(document, index, [id])) {
-      feedback?.failed(t.form.overlayOnly);
+      feedback?.failed(this.frozenMessage(document, index, t.form.overlayOnly));
       return;
     }
     this.enqueue(
@@ -3243,6 +3329,8 @@ export class EngineSession implements EditorHost {
           },
         ).catch((error: unknown) => {
           if (!isRpcError(error) || error.code !== ERROR_CODE.E_PAGE_OVERLAY_ONLY) throw error;
+          // 连添加都不行的页原样交给 `reportEditFailure`：记下这一页，说引擎的原因
+          if (isReadOnlyRefusal(error)) throw error;
           // 用户赶在后台的保真校验做完之前动了手：界面还不知道这一页只能添加内容的话，请引擎马上校验，提示条随结论出现
           const now = document.pages.indexOf(page);
           if (now >= 0 && !this.isOverlayOnly(document, now)) this.askFidelity(document, [page]);
@@ -3259,6 +3347,7 @@ export class EngineSession implements EditorHost {
         feedback?.done?.({ count: result.ids.length });
       },
       feedback,
+      [index],
     );
   }
 
@@ -3290,7 +3379,7 @@ export class EngineSession implements EditorHost {
       return;
     }
     if (this.touchesFrozen(document, index, all)) {
-      feedback?.failed(t.clip.overlayOnly);
+      feedback?.failed(this.frozenMessage(document, index, t.clip.overlayOnly));
       return;
     }
     this.enqueue(
@@ -3307,6 +3396,7 @@ export class EngineSession implements EditorHost {
           return params;
         }).catch((error: unknown) => {
           if (!isRpcError(error) || error.code !== ERROR_CODE.E_PAGE_OVERLAY_ONLY) throw error;
+          if (isReadOnlyRefusal(error)) throw error;
           const now = document.pages.indexOf(page);
           if (now >= 0 && !this.isOverlayOnly(document, now)) this.askFidelity(document, [page]);
           throw { ...error, message: t.clip.overlayOnly };
@@ -3323,6 +3413,7 @@ export class EngineSession implements EditorHost {
         feedback?.done?.({ count: targets.length });
       },
       feedback,
+      [index],
     );
   }
 
@@ -3356,6 +3447,7 @@ export class EngineSession implements EditorHost {
         feedback.done?.({ group: result.group });
       },
       feedback,
+      [found.index],
     );
   }
 
@@ -3388,6 +3480,7 @@ export class EngineSession implements EditorHost {
         feedback.done?.();
       },
       feedback,
+      [...pages.keys()],
     );
   }
 
@@ -3547,8 +3640,12 @@ export class EngineSession implements EditorHost {
     feedback: CutFeedback,
   ): void {
     const found = this.onOnePage(document, ids);
-    if (!found || this.touchesFrozen(document, found.index, ids)) {
+    if (!found) {
       feedback.failed(t.host.cannotEdit);
+      return;
+    }
+    if (this.touchesFrozen(document, found.index, ids)) {
+      feedback.failed(this.frozenMessage(document, found.index, t.host.cannotEdit));
       return;
     }
     const { index, page, targets } = found;
@@ -3568,8 +3665,13 @@ export class EngineSession implements EditorHost {
           ]),
         );
         await this.sendDelete(document, targets, withSeamGroup).catch((error: unknown) => {
-          // 整枚章删不掉的那一句：调用的人拿 `failed` 写状态栏，别换回引擎那一句
-          if (withSeamGroup && isRpcError(error) && error.code === ERROR_CODE.E_PAGE_OVERLAY_ONLY) {
+          // 整枚章删不掉的那一句：调用的人拿 `failed` 写状态栏，别换回引擎那一句（连添加都不行的页除外）
+          if (
+            withSeamGroup &&
+            isRpcError(error) &&
+            error.code === ERROR_CODE.E_PAGE_OVERLAY_ONLY &&
+            !isReadOnlyRefusal(error)
+          ) {
             throw { ...error, message: t.seam.deleteAllRefused };
           }
           throw error;
@@ -3577,6 +3679,7 @@ export class EngineSession implements EditorHost {
         feedback.done();
       },
       feedback,
+      withSeamGroup ? [] : [index],
     );
   }
 
@@ -3617,6 +3720,7 @@ export class EngineSession implements EditorHost {
         feedback.done?.({ count: result.ids.length });
       },
       feedback,
+      [index],
     );
   }
 
@@ -3632,7 +3736,7 @@ export class EngineSession implements EditorHost {
       feedback.failed(t.host.cannotEdit);
       return;
     }
-    const { page, targets } = found;
+    const { index, page, targets } = found;
     this.enqueue(
       document,
       [],
@@ -3657,6 +3761,7 @@ export class EngineSession implements EditorHost {
         feedback.done?.({ count: result.ids.length });
       },
       feedback,
+      [index],
     );
   }
 
@@ -3710,6 +3815,7 @@ export class EngineSession implements EditorHost {
         feedback.done?.();
       },
       feedback,
+      [index],
     );
   }
 
@@ -3798,7 +3904,7 @@ export class EngineSession implements EditorHost {
       return;
     }
     if (this.touchesFrozen(document, index, [id])) {
-      feedback?.failed(t.imageEdit.overlayOnly);
+      feedback?.failed(this.frozenMessage(document, index, t.imageEdit.overlayOnly));
       return;
     }
     this.enqueue(
@@ -3807,6 +3913,7 @@ export class EngineSession implements EditorHost {
       async () => {
         await this.command(document, method, await prepare(target)).catch((error: unknown) => {
           if (!isRpcError(error) || error.code !== ERROR_CODE.E_PAGE_OVERLAY_ONLY) throw error;
+          if (isReadOnlyRefusal(error)) throw error;
           const now = document.pages.indexOf(page);
           if (now >= 0 && !this.isOverlayOnly(document, now)) this.askFidelity(document, [page]);
           throw { ...error, message: t.imageEdit.overlayOnly };
@@ -3814,6 +3921,7 @@ export class EngineSession implements EditorHost {
         feedback?.done?.();
       },
       feedback,
+      [index],
     );
   }
 
@@ -3922,9 +4030,10 @@ export class EngineSession implements EditorHost {
     feedback?: EditFeedback,
   ): void {
     const targets = engineIds(ids);
-    const pages = [...new Set(ids.map(pageOfObject).filter((page) => page !== null))];
-    if (targets.length === 0 || pages.some((page) => this.touchesFrozen(document, page, ids))) {
-      feedback?.failed(t.host.cannotEdit);
+    const pages = pagesOfObjects(ids);
+    const frozenPage = pages.find((page) => this.touchesFrozen(document, page, ids));
+    if (targets.length === 0 || frozenPage !== undefined) {
+      feedback?.failed(this.frozenMessage(document, frozenPage ?? -1, t.host.cannotEdit));
       return;
     }
     this.enqueue(
@@ -3938,6 +4047,7 @@ export class EngineSession implements EditorHost {
         feedback?.done?.();
       },
       feedback,
+      pages,
     );
   }
 
@@ -3946,11 +4056,16 @@ export class EngineSession implements EditorHost {
     const targets = engineIds([id]);
     const page = pageOfObject(id);
     if (targets.length === 0 || page === null || this.touchesFrozen(document, page, [id])) return;
-    this.enqueue(document, [], () =>
-      this.command(document, METHOD.EDIT_SET_STYLE, (docId, baseVersion) => {
-        const params: EditSetStyleParams = { docId, baseVersion, ids: targets, opacity };
-        return params;
-      }),
+    this.enqueue(
+      document,
+      [],
+      () =>
+        this.command(document, METHOD.EDIT_SET_STYLE, (docId, baseVersion) => {
+          const params: EditSetStyleParams = { docId, baseVersion, ids: targets, opacity };
+          return params;
+        }),
+      undefined,
+      [page],
     );
   }
 
@@ -3961,16 +4076,21 @@ export class EngineSession implements EditorHost {
   private reorder(document: EngineDocument, ids: readonly string[], target: ZOrderTarget): void {
     const targets = engineIds(ids);
     if (targets.length === 0) return;
-    const pages = new Set(ids.flatMap((id) => pageOfObject(id) ?? []));
-    if ([...pages].some((page) => this.isOverlayOnly(document, page))) return;
-    this.enqueue(document, [], () =>
-      this.command(document, METHOD.EDIT_Z_ORDER, (docId, baseVersion) => {
-        const params: EditZOrderParams =
-          typeof target === 'string'
-            ? { docId, baseVersion, ids: targets, op: target }
-            : { docId, baseVersion, ids: targets, op: 'index', index: target.index };
-        return params;
-      }),
+    const pages = pagesOfObjects(ids);
+    if (pages.some((page) => this.isOverlayOnly(document, page))) return;
+    this.enqueue(
+      document,
+      [],
+      () =>
+        this.command(document, METHOD.EDIT_Z_ORDER, (docId, baseVersion) => {
+          const params: EditZOrderParams =
+            typeof target === 'string'
+              ? { docId, baseVersion, ids: targets, op: target }
+              : { docId, baseVersion, ids: targets, op: 'index', index: target.index };
+          return params;
+        }),
+      undefined,
+      pages,
     );
   }
 
@@ -3984,27 +4104,33 @@ export class EngineSession implements EditorHost {
     const index = pageOfObject(id);
     if (target === undefined || index === null || this.touchesFrozen(document, index, [id])) return;
     const page = document.pages[index];
-    this.enqueue(document, [], async () => {
-      const result = await this.command<EditSetTextResult>(
-        document,
-        METHOD.EDIT_SET_TEXT,
-        (docId, baseVersion) => {
-          const params: EditSetTextParams = {
-            docId,
-            baseVersion,
-            id: target,
-            text,
-            ...(scope === 'line' ? { scope } : {}),
-          };
-          return params;
-        },
-      );
-      // 等的时候页可能挪了位置、被删了
-      const now = page ? document.pages.indexOf(page) : -1;
-      if (scope === 'line') this.selectPlacedObjects(document, now, result.ids);
-      const notice = await this.fontNotice(result);
-      if (notice) this.store.getState().setStatusMessage(notice);
-    });
+    this.enqueue(
+      document,
+      [],
+      async () => {
+        const result = await this.command<EditSetTextResult>(
+          document,
+          METHOD.EDIT_SET_TEXT,
+          (docId, baseVersion) => {
+            const params: EditSetTextParams = {
+              docId,
+              baseVersion,
+              id: target,
+              text,
+              ...(scope === 'line' ? { scope } : {}),
+            };
+            return params;
+          },
+        );
+        // 等的时候页可能挪了位置、被删了
+        const now = page ? document.pages.indexOf(page) : -1;
+        if (scope === 'line') this.selectPlacedObjects(document, now, result.ids);
+        const notice = await this.fontNotice(result);
+        if (notice) this.store.getState().setStatusMessage(notice);
+      },
+      undefined,
+      [index],
+    );
   }
 
   /**
@@ -4046,15 +4172,18 @@ export class EngineSession implements EditorHost {
   /**
    * 把一条修改排进这份文档的队列。`touched` 是界面上已经先改了的页：
    * 命令有结果之前，这几页晚到的对象列表先不用。`feedback` 是调用的人自己说明失败原因的回调：
-   * 给了的话失败时交给它，不弹框。
+   * 给了的话失败时交给它，不弹框。`writes` 是这条命令往上写的页：引擎说它连添加都不行时记下来（只有一页才记，
+   * 几页时说不准是哪一页，请引擎逐页校验）。
    */
   private enqueue(
     document: EngineDocument,
     touched: readonly number[],
     task: () => Promise<unknown>,
     feedback?: Pick<EditFeedback, 'failed'>,
+    writes: readonly number[] = touched,
   ): void {
     const pages = touched.flatMap((index) => document.pages[index] ?? []);
+    const targets = writes.flatMap((index) => document.pages[index] ?? []);
     for (const page of pages) page.pendingEdits++;
     document.queue = document.queue.then(async () => {
       try {
@@ -4062,7 +4191,7 @@ export class EngineSession implements EditorHost {
       } catch (error) {
         // 界面上先改的要撤回来：等会儿按引擎的对象列表重新取
         for (const page of pages) page.reloadAfterEdits = true;
-        this.reportEditFailure(document, pages, error, feedback);
+        this.reportEditFailure(document, pages, error, feedback, targets);
       } finally {
         for (const page of pages) {
           page.pendingEdits--;
@@ -4111,10 +4240,15 @@ export class EngineSession implements EditorHost {
     touched: readonly EnginePage[],
     error: unknown,
     feedback?: Pick<EditFeedback, 'failed'>,
+    writes: readonly EnginePage[] = touched,
   ): void {
     // 引擎重启另有提示，文档恢复后整份重新载入；调用的人要知道这一步没做成，好让控件退回原来的值
     if (isEngineRestarted(error)) {
       feedback?.failed(describeError(error));
+      return;
+    }
+    if (isReadOnlyRefusal(error)) {
+      this.reportReadOnly(document, writes, error, feedback);
       return;
     }
     if (isRpcError(error) && error.code === ERROR_CODE.E_PAGE_OVERLAY_ONLY) {
@@ -4135,6 +4269,32 @@ export class EngineSession implements EditorHost {
     }
     console.error('修改命令失败', error);
     this.notify('error', format(t.host.editFailed, { reason: describeError(error) }));
+  }
+
+  /**
+   * 引擎说连添加内容都不行（3004、`data.readOnly`）：入口本该先拦住，没拦住是这一页还没校验完就动了手。
+   * 要让用户看到原因，并把这一页记成只能查看。几页里说不准是哪一页时请引擎都校验一遍。
+   */
+  private reportReadOnly(
+    document: EngineDocument,
+    writes: readonly EnginePage[],
+    error: RpcError,
+    feedback?: Pick<EditFeedback, 'failed'>,
+  ): void {
+    const [only] = writes;
+    const index = writes.length === 1 && only ? document.pages.indexOf(only) : -1;
+    let message = error.message;
+    if (index >= 0) {
+      this.setOverlayOnly(document, index, { reason: error.message, readOnly: true });
+      message = pageReason([index], error.message);
+    } else if (writes.length > 1) {
+      this.askFidelity(
+        document,
+        writes.filter((page) => document.pages.includes(page)),
+      );
+    }
+    if (feedback) feedback.failed(message);
+    else this.store.getState().setStatusMessage(message, 'warning');
   }
 
   /** 请引擎马上校验这几页；结论走 `fidelity.result`。 */
@@ -4413,7 +4573,7 @@ export class EngineSession implements EditorHost {
     if (!document || result.status === 'pending') return;
     const index = document.pages.findIndex((page) => page.pageId === result.pageId);
     if (index < 0) return;
-    this.setOverlayOnly(document, index, overlayOnlyOf(result).overlayOnly?.reason ?? null);
+    this.setOverlayOnly(document, index, overlayOnlyOf(result).overlayOnly ?? null);
   }
 
   /** 新引擎就绪了：按路径把手里的文档和新的 `docId` 对上，重新载入；对不上的关掉。 */
@@ -4503,11 +4663,32 @@ function emptyPage(pageId: number): EnginePage {
  * 快照里的页面信息和 `fidelity.result` 事件字段名不同，都认。
  */
 function overlayOnlyOf(
-  page: Pick<PageInfo, 'fidelity' | 'fidelityReason'> | Pick<FidelityResult, 'status' | 'reason'>,
-): { overlayOnly?: { reason: string } } {
+  page:
+    | Pick<PageInfo, 'fidelity' | 'fidelityReason' | 'readOnly'>
+    | Pick<FidelityResult, 'status' | 'reason' | 'readOnly'>,
+): { overlayOnly?: NonNullable<PageSnapshot['overlayOnly']> } {
   const [status, reason] =
     'status' in page ? [page.status, page.reason] : [page.fidelity, page.fidelityReason];
-  return status === 'overlayOnly' ? { overlayOnly: { reason: reason ?? '' } } : {};
+  if (status !== 'overlayOnly') return {};
+  return {
+    overlayOnly: { reason: reason ?? '', ...(page.readOnly ? { readOnly: true as const } : {}) },
+  };
+}
+
+/** 这几个对象在哪几页上（页序号，不重复）。 */
+function pagesOfObjects(ids: readonly string[]): number[] {
+  return [...new Set(ids.flatMap((id) => pageOfObject(id) ?? []))];
+}
+
+/** 3004 带着 `data.readOnly`：这一页连添加内容都不行，`message` 是写给用户看的原因（《接口协议》12.3）。 */
+type ReadOnlyRefusal = RpcError & { readonly data: { readonly readOnly: true } };
+
+function isReadOnlyRefusal(error: unknown): error is ReadOnlyRefusal {
+  if (!isRpcError(error) || error.code !== ERROR_CODE.E_PAGE_OVERLAY_ONLY) return false;
+  const data = error.data;
+  return (
+    typeof data === 'object' && data !== null && !Array.isArray(data) && data.readOnly === true
+  );
 }
 
 const OBJECT_TYPES: Record<ObjectKind, ObjectType> = {

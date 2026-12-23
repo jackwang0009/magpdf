@@ -120,7 +120,8 @@ export function useHiddenSave(
       const name = doc.snapshot.name;
       const blocked = undeletableHidden(doc);
       if (blocked) {
-        notify(format(t.hiddenSave[blocked.reason], { name, n: blocked.count }));
+        const params = { name, n: blocked.count, detail: blocked.detail };
+        notify(format(t.hiddenSave[blocked.reason], params));
         return false;
       }
       const ids = hiddenObjects(doc).map((object) => object.id);

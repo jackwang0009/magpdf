@@ -9,6 +9,7 @@ import type { PageObject } from '../document/types';
 import { format, t } from '../i18n';
 import { findObject } from './editorStore';
 import type { DocumentState, EditorStore } from './editorStore';
+import { isFrozenObject } from './pageAccess';
 
 /** 这两项只对图片出现。套打底图虽然也是图，当别的对象看。 */
 export function isImageObject(object: Pick<PageObject, 'type' | 'backdrop'>): boolean {
@@ -29,13 +30,12 @@ export function canEditImage(
   const found = findObject(doc, objectId);
   if (!found || !isImageObject(found.object)) return false;
   const { object } = found;
-  const frozen = doc.snapshot.pages[found.page]?.overlayOnly !== undefined && !object.added;
   return (
     !object.locked &&
     !doc.locked?.includes(objectId) &&
     !doc.hidden?.includes(objectId) &&
     !isSeamPart(object) &&
-    !frozen
+    !isFrozenObject(doc.snapshot.pages[found.page], object)
   );
 }
 

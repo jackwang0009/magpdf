@@ -12,12 +12,11 @@ import type { FoundObject } from '../document/groups';
 import type { PageObject } from '../document/types';
 import { format, t } from '../i18n';
 import type { DocumentState, EditorStore, StatusTone } from './editorStore';
+import { isFrozenObject, readOnlyReason } from './pageAccess';
 
 /** 引擎打开的文档里，这个对象的名字、锁定、编组存不存得进文件。 */
 export function storable({ page, object }: FoundObject): boolean {
-  return (
-    !object.backdrop && !object.ocrText && (page.overlayOnly === undefined || object.added === true)
-  );
+  return !object.backdrop && !object.ocrText && !isFrozenObject(page, object);
 }
 
 /**
@@ -67,7 +66,7 @@ export function groupBlocked(
   if (doc.groupScope) return t.grouping.inGroup;
   if (found.some(({ object }) => object.backdrop)) return t.grouping.backdrop;
   if (found.some(({ object }) => object.ocrText)) return t.grouping.ocrText;
-  if (editor && !found.every(storable)) return t.grouping.overlayOnly;
+  if (editor && !found.every(storable)) return readOnlyReason(page) ?? t.grouping.overlayOnly;
   if (hasLockedObject(doc, ids)) return t.grouping.locked;
   // 碰到已有的组要整组带上；一个组、一个单独的对象各算一个
   const wanted = new Set(ids);
@@ -111,7 +110,7 @@ export function ungroupBlocked(
   for (const { page, object } of groups) {
     const members = pageIndex(page.objects).members.get(object.groups![0]!.id) ?? [];
     if (editor && !members.every((member) => storable({ page, object: member }))) {
-      return t.grouping.ungroupOverlayOnly;
+      return readOnlyReason(page) ?? t.grouping.ungroupOverlayOnly;
     }
     if (members.some((member) => member.locked || session.has(member.id))) {
       return t.grouping.ungroupLocked;
@@ -215,7 +214,12 @@ export function objectLockState(
   }
   const locked = Boolean(object.locked) || session.has(object.id);
   const stuck = object.locked && engine && sessionOnly;
-  return { locked, sessionOnly, ...(stuck ? { blocked: t.grouping.unlockOverlayOnly } : {}) };
+  return { locked, sessionOnly, ...(stuck ? { blocked: unlockRefusal(found) } : {}) };
+}
+
+/** 文件里锁着、又存不回去的解不开的原因（连添加都不行的页说引擎的那一句）。 */
+function unlockRefusal(found: FoundObject | undefined): string {
+  return readOnlyReason(found?.page) ?? t.grouping.unlockOverlayOnly;
 }
 
 /** 编组的锁：组自己锁着，或者组里每个都只在这次打开锁了。`members` 是组里的全部对象。 */
@@ -235,7 +239,7 @@ export function groupLockState(
   const locked =
     own || (members.length > 0 && members.every(({ object }) => session.has(object.id)));
   const stuck = own && engine && sessionOnly;
-  return { locked, sessionOnly, ...(stuck ? { blocked: t.grouping.unlockOverlayOnly } : {}) };
+  return { locked, sessionOnly, ...(stuck ? { blocked: unlockRefusal(members[0]) } : {}) };
 }
 
 /** 一个目标的锁。 */
@@ -360,7 +364,8 @@ export function renameBlocked(
   if (has((object) => object.ocrText === true)) return t.grouping.renameOcr;
   if (!editor) return null;
   if (!editor.setMeta) return t.grouping.renameUnsupported;
-  return found.every(storable) ? null : t.grouping.renameOverlayOnly;
+  if (found.every(storable)) return null;
+  return readOnlyReason(found[0]!.page) ?? t.grouping.renameOverlayOnly;
 }
 
 /** 名字去掉控制字符和首尾空白（引擎也这样做）。 */

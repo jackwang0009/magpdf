@@ -28,6 +28,7 @@ import {
   originalsAvailable,
 } from '../../store/exportOriginal';
 import { canEditImage, isImageObject } from '../../store/imageEdit';
+import { isFrozenObject, readOnlyReason } from '../../store/pageAccess';
 import { overlayOnlyDetail } from '../DocumentBanner';
 import { useEditorHost } from '../editorHost';
 import { MmField } from '../MmField';
@@ -65,10 +66,10 @@ export function PropertiesPanel() {
       </PanelFrame>
     );
   }
-  // 只能叠加内容的页上，原有对象的属性只读，面板顶部说明原因（《交互设计》5.3）；新加的组件照样能改
-  const frozen = objects
-    .filter(({ page, o }) => page.overlayOnly && !o.added)
-    .map(({ page }) => page);
+  // 只能叠加内容的页上，原有对象的属性只读，面板顶部说明原因（《交互设计》5.3）；新加的组件照样能改。
+  // 连添加都不行的页上全部只读，说引擎给的原因
+  const frozen = objects.filter(({ page, o }) => isFrozenObject(page, o)).map(({ page }) => page);
+  const blockedReason = frozen.map(readOnlyReason).find((reason) => reason !== null);
   // 锁定的（组里单独锁了一个、撤销又锁上了的）位置、大小、外观改不了；组件参数、字段名称照常能改
   const locked = hasLockedObject(
     doc,
@@ -76,8 +77,11 @@ export function PropertiesPanel() {
   );
   const readOnly =
     frozen.length > 0 ? (
-      <p className="mg-props-readonly" title={overlayOnlyDetail(frozen)}>
-        <Icon name="lock" size={12} /> {t.overlayOnly.properties}
+      <p
+        className="mg-props-readonly"
+        title={blockedReason ? undefined : overlayOnlyDetail(frozen)}
+      >
+        <Icon name="lock" size={12} /> {blockedReason ?? t.overlayOnly.properties}
       </p>
     ) : locked ? (
       <p className="mg-props-readonly">
@@ -131,8 +135,8 @@ export function PropertiesPanel() {
   const setImageOpacity = imageEditor?.setImageOpacity
     ? (opacity: number) => imageEditor.setImageOpacity?.(object.id, opacity)
     : undefined;
-  // 只能叠加内容的页上原有的对象不能动
-  const frozenHere = Boolean(entry.page.overlayOnly && !object.added);
+  // 只能叠加内容的页上原有的对象不能动，连添加都不行的页上哪个都不能动
+  const frozenHere = isFrozenObject(entry.page, object);
   const stuck = frozenHere || locked;
   return (
     <PanelFrame key={`${documentId}:${object.id}`} className="mg-properties-panel">

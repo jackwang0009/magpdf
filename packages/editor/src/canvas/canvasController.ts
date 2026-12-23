@@ -97,6 +97,7 @@ import { findObject, newTextStyle } from '../store/editorStore';
 import type { DocumentState, EditorState, EditorStore, Placement } from '../store/editorStore';
 import { explodableSelection, explodeForm } from '../store/formExplode';
 import { groupSelection, ungroupSelection } from '../store/grouping';
+import { addBlockedReason, isFrozenObject, readOnlyReason } from '../store/pageAccess';
 import { applyColor, pickedMessage, pickRefusedMessage } from '../store/paint';
 import { distortReason, moveReason, rotateReason, uniformReason } from '../store/transformLimits';
 import type {
@@ -375,6 +376,8 @@ export class CanvasController {
   private committingDown: Event | null = null;
   /** “显示填写顺序”开着时最后写在状态栏上的提示；关掉时一起撤 */
   private orderHint: string | null = null;
+  /** 从组件面板拖着的东西现在停在哪种不让放的页上（说过的原因）：同一个原因不重复说 */
+  private dragRefused: string | null = null;
   /** 识别文字的查找结果：识别结果和查找词都没变就不重新找（每一帧都要画高亮） */
   private ocrMatchCache: {
     readonly pages: DocumentState['ocr'];
@@ -1436,7 +1439,7 @@ export class CanvasController {
       doc.snapshot.version !== edit.version ||
       doc.selection.length !== 1 ||
       doc.selection[0] !== target.object.id ||
-      (doc.snapshot.pages[target.page]?.overlayOnly !== undefined && !target.object.added)
+      isFrozenObject(doc.snapshot.pages[target.page], target.object)
     );
   }
 
@@ -1925,6 +1928,12 @@ export class CanvasController {
       this.sayOrder(t.field.orderNone);
       return;
     }
+    // 连添加都不行的页什么也改不了（编号要写进页面）
+    const blocked = addBlockedReason(doc, index!);
+    if (blocked !== null) {
+      this.sayOrder(blocked, 'warning');
+      return;
+    }
     // 只能叠加内容的页上原有的组件改不了：不给它们编号；它们要是带着编号，这一页的顺序就整个动不了
     const originals = page.overlayOnly ? page.objects.filter((o) => isField(o) && !o.added) : [];
     const frozen = new Set(originals.map((o) => o.id));
@@ -2104,6 +2113,7 @@ export class CanvasController {
     el.addEventListener('contextmenu', this.onContextMenu);
     el.addEventListener('dblclick', this.onDoubleClick);
     el.addEventListener('dragover', this.onDragOver);
+    el.addEventListener('dragleave', this.onDragLeave);
     el.addEventListener('drop', this.onDrop);
   }
 
@@ -2118,6 +2128,7 @@ export class CanvasController {
     el.removeEventListener('contextmenu', this.onContextMenu);
     el.removeEventListener('dblclick', this.onDoubleClick);
     el.removeEventListener('dragover', this.onDragOver);
+    el.removeEventListener('dragleave', this.onDragLeave);
     el.removeEventListener('drop', this.onDrop);
   }
 
@@ -2402,13 +2413,16 @@ export class CanvasController {
 
   /**
    * 双击内容组：拆开它（引擎改不了内容组里面的对象，只能拆开）。只能添加内容的页上原有的内容组不能拆，状态栏
-   * 说一声，和双击文字一样；别的拆不了的（识别出来的文字层、没有修改入口的模拟文档）什么也不做。
+   * 说一声，和双击文字一样（连添加都不行的页说引擎的原因）；别的拆不了的（识别出来的文字层、没有修改入口的
+   * 模拟文档）什么也不做。
    */
   private explodeAt(target: ObjectRef): void {
     const doc = this.document;
     if (!doc || !this.editor?.explodeForm || target.object.ocrText) return;
-    if (doc.snapshot.pages[target.page]?.overlayOnly && !target.object.added) {
-      this.store.getState().setStatusMessage(t.form.overlayOnly, 'warning');
+    const page = doc.snapshot.pages[target.page];
+    if (isFrozenObject(page, target.object)) {
+      const reason = readOnlyReason(page) ?? t.form.overlayOnly;
+      this.store.getState().setStatusMessage(reason, 'warning');
       return;
     }
     this.commitTextEdit();
@@ -2461,8 +2475,9 @@ export class CanvasController {
     if (!doc) return;
     this.closeTextEdit();
     const state = this.store.getState();
-    if (doc.snapshot.pages[target.page]?.overlayOnly && !target.object.added) {
-      state.setStatusMessage(t.canvas.textOverlayOnly, 'warning');
+    const page = doc.snapshot.pages[target.page];
+    if (isFrozenObject(page, target.object)) {
+      state.setStatusMessage(readOnlyReason(page) ?? t.canvas.textOverlayOnly, 'warning');
       return;
     }
 
@@ -2683,8 +2698,9 @@ export class CanvasController {
     if (!doc || component?.kind !== 'text') return;
     this.closeTextEdit();
     const state = this.store.getState();
-    if (doc.snapshot.pages[target.page]?.overlayOnly && !target.object.added) {
-      state.setStatusMessage(t.canvas.textOverlayOnly, 'warning');
+    const page = doc.snapshot.pages[target.page];
+    if (isFrozenObject(page, target.object)) {
+      state.setStatusMessage(readOnlyReason(page) ?? t.canvas.textOverlayOnly, 'warning');
       return;
     }
     this.enterAllGroups(target);
@@ -2876,6 +2892,9 @@ export class CanvasController {
         : written;
       const problem = checkComponent('text', { ...componentDefaults('text'), ...values });
       if (problem) return this.rejectBox(edit, problem.message, leaving);
+      // 写的时候这一页才查出连添加都不行
+      const blocked = addBlockedReason(this.document, edit.page);
+      if (blocked !== null) return this.rejectBox(edit, blocked, leaving);
       const at = this.boxPlacement(edit, content);
       this.closeTextEdit();
       if (this.editor) {
@@ -2919,14 +2938,31 @@ export class CanvasController {
     return false;
   }
 
-  /** 从组件面板拖过来的才接，别的（文件、文字）不接。 */
+  /** 从组件面板拖过来的才接，别的（文件、文字）不接。拖到连添加都不行的页上时不让放，说原因。 */
   private readonly onDragOver = (event: DragEvent): void => {
     if (!this.document || !event.dataTransfer?.types.includes(COMPONENT_DRAG_TYPE)) return;
     event.preventDefault();
-    event.dataTransfer.dropEffect = 'copy';
+    const blocked = this.addBlockedAt(this.screenPoint(event));
+    event.dataTransfer.dropEffect = blocked === null ? 'copy' : 'none';
+    // 不让放就不会有 drop：拖到这样的页上时说一次
+    if (blocked !== null && blocked !== this.dragRefused) {
+      this.store.getState().setStatusMessage(blocked, 'warning');
+    }
+    this.dragRefused = blocked;
   };
 
+  private readonly onDragLeave = (): void => {
+    this.dragRefused = null;
+  };
+
+  /** 屏幕上这一点落在的页为什么不能往上加东西；能加、不在页上是 null。 */
+  private addBlockedAt(screen: Point): string | null {
+    const hit = this.layout.pageAtPoint(screenToDoc(this.view, screen));
+    return hit ? addBlockedReason(this.document, hit.index) : null;
+  }
+
   private readonly onDrop = (event: DragEvent): void => {
+    this.dragRefused = null;
     const kind = event.dataTransfer?.getData(COMPONENT_DRAG_TYPE);
     const shape = SHAPE_KINDS.find((item) => item === kind);
     if (!this.document || !kind || (!shape && !isPlaceable(kind))) return;
@@ -2946,7 +2982,7 @@ export class CanvasController {
    */
   private placeShape(shape: ShapeKind, screen: Point, noSnap: boolean): void {
     const hit = this.layout.pageAtPoint(screenToDoc(this.view, screen));
-    if (!hit) return;
+    if (!hit || this.refuseAdd(hit.index)) return;
     let { from, to } = defaultShapeGeometry(shape, hit.local, this.layout.pageSize(hit.index));
     const snap = this.dropSnap(noSnap);
     if (snap) {
@@ -2966,7 +3002,8 @@ export class CanvasController {
    */
   private placeComponent(placement: Placement, screen: Point, noSnap: boolean): boolean {
     const hit = this.layout.pageAtPoint(screenToDoc(this.view, screen));
-    if (!hit) return false;
+    // 这一页连添加都不行时不放，放置状态留着，可以点别的页
+    if (!hit || this.refuseAdd(hit.index)) return false;
     let at = hit.local;
     const snap = this.dropSnap(noSnap);
     if (snap) {
@@ -2983,6 +3020,14 @@ export class CanvasController {
       this.editor.placeImage(hit.index, placement.file, at, placement.kind);
     }
     this.invalidate();
+    return true;
+  }
+
+  /** 这一页连添加都不行时在状态栏说原因，返回 true（调用的人不做）。 */
+  private refuseAdd(page: number): boolean {
+    const blocked = addBlockedReason(this.document, page);
+    if (blocked === null) return false;
+    this.store.getState().setStatusMessage(blocked, 'warning');
     return true;
   }
 
@@ -3602,6 +3647,7 @@ export class CanvasController {
       options: this.store.getState().toolOptions,
       shapeKind: this.store.getState().shapeSettings.shape,
       expand: (ids) => this.units(ids),
+      addBlocked: (page) => addBlockedReason(this.document, page),
       ...(doc
         ? {
             limits: {
@@ -3866,7 +3912,10 @@ export class CanvasController {
     const hover = this.pointerDown ? null : this.hoverScreen;
     const ruler = hover ? rulerAxis(hover) : null;
     if (ruler) return guideCursor(ruler);
-    if (this.store.getState().placing) return 'copy';
+    if (this.store.getState().placing) {
+      const hovered = this.hoverScreen ? this.addBlockedAt(this.hoverScreen) : null;
+      return hovered === null ? 'copy' : 'not-allowed';
+    }
     if (this.ordering) {
       return this.hoverScreen && this.fieldAt(this.hoverScreen) ? 'pointer' : 'default';
     }

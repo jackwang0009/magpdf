@@ -5,7 +5,7 @@ import { alignmentLines, snapPoint, snapSquare } from '../document/snapping';
 import type { SnapContext, SnapTargets } from '../document/snapping';
 import { distance, rectFromPoints } from '../geometry';
 import type { Point } from '../geometry';
-import { transition } from './machine';
+import { addBlockedUnder, transition } from './machine';
 import type { ToolContext, ToolEffect, ToolMachine, Transition } from './machine';
 import { selectTool } from './selectTool';
 
@@ -113,6 +113,9 @@ export const shapeTool: ToolMachine<ShapeState> = {
         if (state.kind !== 'idle' || event.button !== 0) return transition(state);
         const hit = ctx.layout.pageAtPoint(event.doc);
         if (!hit) return transition(state);
+        // 这一页连添加都不行：不开始画，说原因
+        const blocked = ctx.addBlocked?.(hit.index);
+        if (blocked) return transition(state, { type: 'status', message: blocked });
         return transition<ShapeState>({
           kind: 'pressed',
           page: hit.index,
@@ -188,5 +191,6 @@ export const shapeTool: ToolMachine<ShapeState> = {
       ? transition<ShapeState>(next, preview(ctx, next))
       : transition<ShapeState>(next);
   },
-  cursor: () => 'crosshair',
+  cursor: (state, ctx, hover) =>
+    state.kind === 'idle' && addBlockedUnder(ctx, hover) ? 'not-allowed' : 'crosshair',
 };

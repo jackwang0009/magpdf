@@ -22,9 +22,15 @@ height: number,
  */
 fidelity: Fidelity, 
 /**
- * `fidelity` 为 `overlayOnly` 时的原因，给技术支持看的；给用户看的说法由界面统一写。
+ * `fidelity` 为 `overlayOnly` 时的原因，给技术支持看的；给用户看的说法由界面统一写。`read_only` 时是写给用户
+ * 看的一句话，可以直接显示。
  */
 fidelityReason?: string | null, 
+/**
+ * 为 `true` 时这一页连添加内容都不行（`fidelity` 仍是 `overlayOnly`），转页面、裁剪、改页序照样能做。
+ * 可以的省略。
+ */
+readOnly?: boolean, 
 /**
  * 页面的 `/Rotate`：0、90、180、270。只有按 `pageIds` 请求时才有。
  */

@@ -13,6 +13,7 @@ import type {
 import { describeError } from '../../engine/transport';
 import { format, t } from '../../i18n';
 import { activeDocument, editorStore, useEditorStore } from '../../store/editorStore';
+import { addBlockedReason } from '../../store/pageAccess';
 import { useEditorHost } from '../editorHost';
 import { PanelFrame, PanelSearch } from './PanelFrame';
 
@@ -69,6 +70,8 @@ export function RecognitionPanel() {
   const page = doc.currentPage;
   const state = doc.ocr?.[page];
   const hasLayer = doc.snapshot.pages[page]?.objects.some((object) => object.ocrText) ?? false;
+  // 这一页连添加都不行时文字写不进文件：按钮灰着，下面说原因
+  const layerBlocked = addBlockedReason(doc, page);
   const writingKey = `${id}:${page}`;
   const focus = doc.ocrHighlight?.focus ?? null;
   const focusAt = matches.findIndex((ref) => sameLineRef(ref, focus));
@@ -265,7 +268,8 @@ export function RecognitionPanel() {
               <button
                 type="button"
                 className="mg-ocr-button"
-                disabled={writing !== null}
+                disabled={writing !== null || layerBlocked !== null}
+                title={layerBlocked ?? undefined}
                 onClick={writeLayer}
               >
                 {writing === writingKey
@@ -274,7 +278,9 @@ export function RecognitionPanel() {
                     ? t.ocr.updateLayer
                     : t.ocr.writeLayer}
               </button>
-              <p className="mg-ocr-hint">{hasLayer ? t.ocr.layerPresent : t.ocr.layerHint}</p>
+              <p className="mg-ocr-hint">
+                {layerBlocked ?? (hasLayer ? t.ocr.layerPresent : t.ocr.layerHint)}
+              </p>
             </div>
           ) : null}
         </>

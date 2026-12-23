@@ -6,7 +6,7 @@ import { guideKey } from '../document/guides';
 import { t } from '../i18n';
 import { alignReason, distributeReason, flipReason, turnReason } from '../store/arrange';
 import { planClip, planRelease } from '../store/clipEdit';
-import { copyBlocked, cutBlocked } from '../store/clipboard';
+import { copyBlocked, cutBlocked, duplicateBlocked } from '../store/clipboard';
 import { optimizeBlockedReason, transformActive, useEditorStore } from '../store/editorStore';
 import {
   exportOriginalBlocked,
@@ -17,6 +17,7 @@ import { exportableSelection } from '../store/exportSelection';
 import { explodableSelection } from '../store/formExplode';
 import { groupBlocked, hasLockedObject, ungroupBlocked } from '../store/grouping';
 import { editableImageSelection, selectedImage } from '../store/imageEdit';
+import { addBlockedReason } from '../store/pageAccess';
 import { moveReason } from '../store/transformLimits';
 import { viewAidChecked } from '../store/viewAidCommands';
 import type { CommandId } from '../tools/shortcuts';
@@ -156,8 +157,16 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
     const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
     return cutBlocked(doc, doc?.selection ?? [], editor);
   });
-  // 粘贴什么在读系统剪贴板时才知道：这份文档能往里贴就能点
+  const duplicateReason = useEditorStore((s) => {
+    const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
+    return duplicateBlocked(doc, doc?.selection ?? [], editor);
+  });
+  // 粘贴什么在读系统剪贴板时才知道：这份文档能往里贴就能点。粘的是当前页，那一页连添加都不行时灰着
   const canPaste = Boolean(editor?.pasteObjects);
+  const pasteReason = useEditorStore((s) => {
+    const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
+    return addBlockedReason(doc, doc?.currentPage ?? 0);
+  });
   // 剪切路径：不能做时灰着，悬停写原因（见 store/clipEdit）。选出来的是一句话或 null，没变时不重画
   const clipBlocked = useEditorStore((s) => {
     const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
@@ -373,13 +382,15 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
           id: 'paste',
           label: t.menuItems.paste,
           command: 'edit.paste',
-          disabled: !canPaste,
+          disabled: !canPaste || pasteReason !== null,
+          ...(pasteReason ? { title: pasteReason } : {}),
         },
         {
           id: 'pasteInPlace',
           label: t.menuItems.pasteInPlace,
           command: 'edit.pasteInPlace',
-          disabled: !canPaste,
+          disabled: !canPaste || pasteReason !== null,
+          ...(pasteReason ? { title: pasteReason } : {}),
         },
         { id: 'delete', label: t.menuItems.delete, command: 'edit.delete' },
         { id: 'sep2', label: '', separator: true },
@@ -400,8 +411,8 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
           id: 'duplicate',
           label: t.menuItems.duplicate,
           command: 'object.duplicate',
-          disabled: copyReason !== null,
-          ...(copyReason ? { title: copyReason } : {}),
+          disabled: duplicateReason !== null,
+          ...(duplicateReason ? { title: duplicateReason } : {}),
         },
         { id: 'sep1', label: '', separator: true },
         {

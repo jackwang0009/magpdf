@@ -4,7 +4,7 @@
 //! `bench.*`、`tile.fetch`）在通信线程上直接应答；渲染请求立即应答 `requestIds`，瓦片在后台渲染完成后
 //! 以 `render.tileReady` 事件送达。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -452,12 +452,13 @@ fn notice_event(notice: Notice) -> Option<Outgoing> {
             page_id,
             fidelity,
         } => {
-            let (status, reason) = wire_fidelity(fidelity);
+            let (status, reason, read_only) = wire_fidelity(fidelity);
             let result = FidelityResult {
                 doc_id,
                 page_id,
                 status,
                 reason,
+                read_only,
             };
             frame::json_value(&result)
                 .map(|value| Outgoing::Event(messages::event::FIDELITY_RESULT.to_owned(), value))
@@ -467,12 +468,16 @@ fn notice_event(notice: Notice) -> Option<Outgoing> {
     }
 }
 
-/// 保真校验状态在协议里的写法：状态和原因分开两个字段。
-fn wire_fidelity(fidelity: PageFidelity) -> (Fidelity, Option<String>) {
+/// 保真校验状态在协议里的写法：状态、原因、是不是连添加都不行，分开三个字段。
+fn wire_fidelity(fidelity: PageFidelity) -> (Fidelity, Option<String>, Option<bool>) {
     match fidelity {
-        PageFidelity::Pending => (Fidelity::Pending, None),
-        PageFidelity::Ok => (Fidelity::Ok, None),
-        PageFidelity::OverlayOnly(reason) => (Fidelity::OverlayOnly, Some(reason.to_owned())),
+        PageFidelity::Pending => (Fidelity::Pending, None, None),
+        PageFidelity::Ok => (Fidelity::Ok, None, None),
+        PageFidelity::OverlayOnly(reason) => (
+            Fidelity::OverlayOnly,
+            Some(reason.to_owned()),
+            prepare::read_only(reason).then_some(true),
+        ),
     }
 }
 
@@ -2180,7 +2185,7 @@ fn announce(
 
 /// `doc.snapshot`、`doc.changed` 里的一页。
 fn wire_page(shape: &PageShape) -> PageInfo {
-    let (fidelity, fidelity_reason) = wire_fidelity(shape.fidelity);
+    let (fidelity, fidelity_reason, read_only) = wire_fidelity(shape.fidelity);
     PageInfo {
         page_id: u32::try_from(shape.page_id).unwrap_or(u32::MAX),
         index: u32::try_from(shape.index).unwrap_or(u32::MAX),
@@ -2188,6 +2193,7 @@ fn wire_page(shape: &PageShape) -> PageInfo {
         height: shape.height,
         fidelity,
         fidelity_reason,
+        read_only,
         // PDFium 给的是 90° 的倍数（0–3），协议里写度数。
         rotate: shape
             .detail
@@ -2408,7 +2414,7 @@ fn wire_document_font(font: magpdf_engine::fonts::DocumentFont) -> messages::Doc
 /// 组件全部特有参数现在的值；没有特有参数的组件省略。
 fn wire_extra(
     spec: &magpdf_engine::component::ComponentSpec,
-) -> Option<std::collections::BTreeMap<String, messages::ComponentParamValue>> {
+) -> Option<BTreeMap<String, messages::ComponentParamValue>> {
     use magpdf_engine::component::OwnedValue;
     let all = spec.resolved_extras();
     (!all.is_empty()).then(|| {
@@ -2534,10 +2540,13 @@ fn map_engine_error(e: EngineError) -> RpcError {
     }
     // 打开时补不了的页连添加都不行，不能说“只能叠加内容”
     if let EngineError::Edit(edit @ EditError::PageNotEditable { reason, .. }) = &e
-        && (*reason == prepare::BORROWED || *reason == prepare::BROKEN)
+        && prepare::read_only(reason)
     {
         let mut error = RpcError::new(ErrorCode::PageOverlayOnly, *reason);
-        error.data = ErrorCode::PageOverlayOnly.error_with(edit.to_string()).data;
+        error.data = Some(JsonValue::Object(BTreeMap::from([
+            ("detail".to_owned(), JsonValue::String(edit.to_string())),
+            ("readOnly".to_owned(), JsonValue::Bool(true)),
+        ])));
         return error;
     }
     // 原因是写给用户看的（界面直接显示 message）：放在 message 里，不放 data.detail
@@ -2823,6 +2832,13 @@ mod tests {
             let mapped = map_engine_error(EngineError::Edit(error));
             assert_eq!(mapped.code, ErrorCode::PageOverlayOnly.code());
             assert_eq!(mapped.message, reason);
+            let Some(JsonValue::Object(data)) = &mapped.data else {
+                panic!("data 里要写明连添加都不行：{mapped:?}");
+            };
+            assert_eq!(data.get("readOnly"), Some(&JsonValue::Bool(true)));
+            let (status, text, read_only) = wire_fidelity(PageFidelity::OverlayOnly(reason));
+            assert_eq!((status, read_only), (Fidelity::OverlayOnly, Some(true)));
+            assert_eq!(text.as_deref(), Some(reason));
         }
         // 别的只能叠加内容的页照旧
         let error = EditError::PageNotEditable {
@@ -2833,6 +2849,13 @@ mod tests {
             map_engine_error(EngineError::Edit(error)).message,
             ErrorCode::PageOverlayOnly.error().message
         );
+        for fidelity in [
+            PageFidelity::Pending,
+            PageFidelity::Ok,
+            PageFidelity::OverlayOnly("这一页的内容流与别处共用"),
+        ] {
+            assert_eq!(wire_fidelity(fidelity).2, None);
+        }
     }
 
     /// 内容组拆不开：4004，原因（写给用户看的）放在 `message` 里；不是内容组、对象不在、这一页不能改各用各的码。

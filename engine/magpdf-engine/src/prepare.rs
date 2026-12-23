@@ -17,6 +17,11 @@ pub const BORROWED: &str = "这一页的内容组借用页面的字体，改了�
 /// 有坏页、又补不了时的说法。
 pub const BROKEN: &str = "这份文件里有坏的页，只能查看";
 
+/// 页面不能改的这个原因，是不是连往上添加内容都不行。
+pub fn read_only(reason: &str) -> bool {
+    reason == BORROWED || reason == BROKEN
+}
+
 /// 打开的文件里补过什么、哪些地方不能改。
 #[derive(Debug, Default)]
 pub(crate) struct Source {

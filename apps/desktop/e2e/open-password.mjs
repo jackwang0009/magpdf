@@ -19,7 +19,6 @@
  * 结果打印成一行 JSON，截图存到 tests/out/e2e/open-password-*.png。测试窗口不抢焦点，不动真实的鼠标键盘。
  */
 import assert from 'node:assert/strict';
-import { createCipheriv, createHash, randomBytes } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -45,174 +44,21 @@ import {
   tilesSettled,
   waitFor,
 } from './harness.mjs';
+import { buildPdf, streamObject } from './pdf-builder.mjs';
 
-// ---- 生成带打开密码的 PDF（标准安全处理器） ----
-
-/** 不限制任何权限。 */
-const PERMISSIONS = -4;
-const PADDING = Buffer.from(
-  '28BF4E5E4E758A4164004E56FFFA01082E2E00B6D0683E802F0CA9FE6453697A',
-  'hex',
-);
-
-function digest(algorithm, ...parts) {
-  const hash = createHash(algorithm);
-  for (const part of parts) hash.update(part);
-  return hash.digest();
-}
-
-const md5 = (...parts) => digest('md5', ...parts);
-const xor = (key, value) => Buffer.from(Array.from(key, (byte) => byte ^ value));
-
-function le32(number) {
-  const bytes = Buffer.alloc(4);
-  bytes.writeInt32LE(number);
-  return bytes;
-}
-
-function rc4(key, data) {
-  const s = Array.from({ length: 256 }, (_, i) => i);
-  for (let i = 0, j = 0; i < 256; i++) {
-    j = (j + s[i] + key[i % key.length]) & 255;
-    [s[i], s[j]] = [s[j], s[i]];
-  }
-  const out = Buffer.alloc(data.length);
-  for (let n = 0, i = 0, j = 0; n < data.length; n++) {
-    i = (i + 1) & 255;
-    j = (j + s[i]) & 255;
-    [s[i], s[j]] = [s[j], s[i]];
-    out[n] = data[n] ^ s[(s[i] + s[j]) & 255];
-  }
-  return out;
-}
-
-function aesCbc(key, iv, data, padding) {
-  const cipher = createCipheriv(`aes-${key.length * 8}-cbc`, key, iv);
-  cipher.setAutoPadding(padding);
-  return Buffer.concat([cipher.update(data), cipher.final()]);
-}
-
-/** RC4-128（修订 3）：ISO 32000-1 算法 2、3、5。 */
-function rc4Keys(user, owner, id) {
-  const pad = (password) => Buffer.concat([password, PADDING]).subarray(0, 32);
-  const repeat = (hashed) => {
-    for (let i = 0; i < 50; i++) hashed = md5(hashed);
-    return hashed;
-  };
-  const rounds = (key, data) => {
-    for (let i = 0; i < 20; i++) data = rc4(xor(key, i), data);
-    return data;
-  };
-  const o = rounds(repeat(md5(pad(owner))), pad(user));
-  const key = repeat(md5(pad(user), o, le32(PERMISSIONS), id));
-  const u = Buffer.concat([rounds(key, md5(PADDING, id)), Buffer.alloc(16)]);
-  return { key, o, u };
-}
-
-/** AES-256（修订 6）的口令散列：ISO 32000-2 算法 2.B。 */
-function hardenedHash(password, salt, extra) {
-  let k = digest('sha256', password, salt, extra);
-  for (let round = 1; ; round++) {
-    const block = Buffer.concat([password, k, extra]);
-    const e = aesCbc(
-      k.subarray(0, 16),
-      k.subarray(16, 32),
-      Buffer.concat(Array(64).fill(block)),
-      false,
-    );
-    const sum = e.subarray(0, 16).reduce((total, byte) => total + byte, 0);
-    k = digest(['sha256', 'sha384', 'sha512'][sum % 3], e);
-    if (round >= 64 && e[e.length - 1] <= round - 32) return k.subarray(0, 32);
-  }
-}
-
-function aes256Keys(user, owner) {
-  const key = randomBytes(32);
-  const zero = Buffer.alloc(16);
-  const none = Buffer.alloc(0);
-  const [uv, uk, ov, ok] = [randomBytes(8), randomBytes(8), randomBytes(8), randomBytes(8)];
-  const u = Buffer.concat([hardenedHash(user, uv, none), uv, uk]);
-  const ue = aesCbc(hardenedHash(user, uk, none), zero, key, false);
-  const o = Buffer.concat([hardenedHash(owner, ov, u), ov, ok]);
-  const oe = aesCbc(hardenedHash(owner, ok, u), zero, key, false);
-  const block = Buffer.concat([
-    le32(PERMISSIONS),
-    Buffer.from([255, 255, 255, 255]),
-    Buffer.from('Tadb'),
-    randomBytes(4),
-  ]);
-  const ecb = createCipheriv('aes-256-ecb', key, null);
-  ecb.setAutoPadding(false);
-  const perms = Buffer.concat([ecb.update(block), ecb.final()]);
-  return { key, u, ue, o, oe, perms };
-}
-
-/**
- * 一页的 PDF，写着 `marker`。给了 `handler`（`rc4-128` 或 `aes-256`）和 `password`（字节）就加打开密码；AES-256
- * 按规范只用前 127 个字节。
- */
+/** 一页的 PDF，写着 `marker`。给了 `handler`（`rc4-128` 或 `aes-256`）和 `password`（字节）就加打开密码。 */
 function pdf({ marker, handler, password }) {
-  const hex = (bytes) => `<${bytes.toString('hex')}>`;
-  const id = randomBytes(16);
-  const owner = Buffer.from('owner-secret');
-  let dictionary = null;
-  /** 第 `number` 号对象里的数据加密 */
-  let encrypt = (_number, data) => data;
-  if (handler === 'rc4-128') {
-    const { key, o, u } = rc4Keys(password, owner, id);
-    dictionary = `<< /Filter /Standard /V 2 /R 3 /Length 128 /P ${PERMISSIONS} /O ${hex(o)} /U ${hex(u)} >>`;
-    encrypt = (number, data) => rc4(md5(key, Buffer.from([number, 0, 0, 0, 0])), data);
-  } else if (handler === 'aes-256') {
-    const { key, u, ue, o, oe, perms } = aes256Keys(password.subarray(0, 127), owner);
-    dictionary =
-      '<< /Filter /Standard /V 5 /R 6 /Length 256 /CF << /StdCF << /CFM /AESV3 /Length 32 >> >> ' +
-      `/StmF /StdCF /StrF /StdCF /P ${PERMISSIONS} /U ${hex(u)} /O ${hex(o)} /UE ${hex(ue)} ` +
-      `/OE ${hex(oe)} /Perms ${hex(perms)} >>`;
-    encrypt = (_number, data) => {
-      const iv = randomBytes(16);
-      return Buffer.concat([iv, aesCbc(key, iv, data, true)]);
-    };
-  }
-  const content = encrypt(
-    4,
-    Buffer.from(`0.2 0.4 0.8 rg 40 320 80 40 re f BT /F1 24 Tf 40 260 Td (${marker}) Tj ET`),
+  return buildPdf(
+    [
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Resources << /Font << /F1 5 0 R >> >> ' +
+        '/Contents 4 0 R >>',
+      streamObject('', `0.2 0.4 0.8 rg 40 320 80 40 re f BT /F1 24 Tf 40 260 Td (${marker}) Tj ET`),
+      '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    ],
+    handler && { handler, user: password },
   );
-  const objects = [
-    '<< /Type /Catalog /Pages 2 0 R >>',
-    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
-    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Resources << /Font << /F1 5 0 R >> >> ' +
-      '/Contents 4 0 R >>',
-    Buffer.concat([
-      Buffer.from(`<< /Length ${content.length} >>\nstream\n`),
-      content,
-      Buffer.from('\nendstream'),
-    ]),
-    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
-    ...(dictionary ? [dictionary] : []),
-  ];
-  const parts = [Buffer.from('%PDF-1.7\n%\xe2\xe3\xcf\xd3\n', 'latin1')];
-  let offset = parts[0].length;
-  const offsets = objects.map((body, index) => {
-    const object = Buffer.concat([
-      Buffer.from(`${index + 1} 0 obj\n`),
-      Buffer.from(body),
-      Buffer.from('\nendobj\n'),
-    ]);
-    parts.push(object);
-    const start = offset;
-    offset += object.length;
-    return start;
-  });
-  const encryption = dictionary ? ` /Encrypt 6 0 R /ID [${hex(id)} ${hex(id)}]` : '';
-  parts.push(
-    Buffer.from(
-      `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n` +
-        offsets.map((start) => `${String(start).padStart(10, '0')} 00000 n \n`).join('') +
-        `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R${encryption} >>\n` +
-        `startxref\n${offset}\n%%EOF\n`,
-    ),
-  );
-  return Buffer.concat(parts);
 }
 
 // ---- 测试 ----

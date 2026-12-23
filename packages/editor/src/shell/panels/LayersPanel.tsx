@@ -30,6 +30,7 @@ import {
   ungroupSelection,
 } from '../../store/grouping';
 import { canEditImage, isImageObject } from '../../store/imageEdit';
+import { addBlockedReason, isFrozenObject } from '../../store/pageAccess';
 import type { MetaTarget } from '../../document/documentEditor';
 import { expandToUnits, groupCarried } from '../../document/groups';
 import { groupLabel, layerLabel } from '../../document/objectLabel';
@@ -468,7 +469,7 @@ export function LayersPanel() {
       ids.every((id) => {
         const found = doc ? findObject(doc, id) : undefined;
         if (!found || (hidden.has(id) && !carried(id)) || isLocked(found.object)) return false;
-        return !doc?.snapshot.pages[found.page]?.overlayOnly || Boolean(found.object.added);
+        return !isFrozenObject(doc?.snapshot.pages[found.page], found.object);
       })
     );
   };
@@ -512,6 +513,8 @@ export function LayersPanel() {
   const canDelete = canDeleteIds(target);
   const cutReason = menuNode ? cutBlocked(doc, target, editor) : null;
   const copyReason = menuNode ? copyBlocked(doc, target, editor) : null;
+  // 粘贴粘到当前页：那一页连添加都不行时灰着
+  const pasteReason = menuNode && doc ? addBlockedReason(doc, doc.currentPage) : null;
   const canExplode = target.length === 1 && canExplodeForm(doc, target[0]!, editor);
   // 只对着一张图时多三项：裁剪图片、替换图片、导出原图（套打底图没有）。交给外壳做，选文件框和裁剪对话框在那儿
   const commands = useContext(ShellContext);
@@ -1042,7 +1045,8 @@ export function LayersPanel() {
           />
           <ContextMenuItem
             label={t.menuItems.paste}
-            disabled={!commands || !editor?.pasteObjects}
+            disabled={!commands || !editor?.pasteObjects || pasteReason !== null}
+            title={pasteReason ?? undefined}
             onSelect={() => {
               setMenu(null);
               commands?.run('edit.paste');

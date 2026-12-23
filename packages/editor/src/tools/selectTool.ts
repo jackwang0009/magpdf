@@ -32,7 +32,7 @@ import {
   resizeRectByHandle,
 } from './handles';
 import type { HandleId } from './handles';
-import { isImmovable, transition } from './machine';
+import { addBlockedForObjects, isImmovable, transition } from './machine';
 import type {
   InteractionOverlay,
   ToolContext,
@@ -87,6 +87,8 @@ export type SelectState =
       readonly constrain: boolean;
       /** 里面有不能修改、锁定的对象：只能复制，不按 Alt 时什么都不动，光标提示“不行” */
       readonly frozen: boolean;
+      /** 所在的页连添加都不行、复制不了时的原因：按着 Alt 也什么都不画、不做，光标提示“不行” */
+      readonly noCopy?: string;
       /** 按着 Ctrl：暂时不吸 */
       readonly noSnap: boolean;
       /** 开始拖时算好的吸附用的东西；没开吸附时没有 */
@@ -200,8 +202,8 @@ export const selectTool: ToolMachine<SelectState> = {
   cursor(state, ctx, hover) {
     switch (state.kind) {
       case 'moving':
-        if (state.copy) return 'copy';
-        return state.frozen ? 'not-allowed' : 'move';
+        if (goesNowhere(state)) return 'not-allowed';
+        return state.copy ? 'copy' : 'move';
       case 'marquee':
         return 'crosshair';
       case 'scaling':
@@ -330,6 +332,7 @@ function onPointerMove(
         const ids = dragTargets(ctx, state.hitId);
         const startRects = rectsFor(ctx, ids);
         const snapping = moveSnapping(ctx, state.hitId, ids, startRects, event.alt);
+        const noCopy = addBlockedForObjects(ctx, ids);
         return dragStep(ctx, null, {
           kind: 'moving',
           startDoc: state.startDoc,
@@ -339,6 +342,7 @@ function onPointerMove(
           copy: event.alt,
           constrain: event.shift,
           frozen: isImmovable(ctx, ids),
+          ...(noCopy !== null ? { noCopy } : {}),
           noSnap: event.ctrl,
           ...(snapping ? { snapping } : {}),
         });
@@ -448,6 +452,14 @@ function onPointerUp(
     case 'moving': {
       // 不能修改、又没按 Alt：什么也没画，什么也不做
       if (state.frozen && !state.copy && !event.alt) return transition(idle);
+      // 要复制而这一页连添加都不行：什么也不做，说原因
+      if (event.alt && state.noCopy !== undefined) {
+        return transition(
+          idle,
+          { type: 'overlay', overlay: null },
+          { type: 'status', message: state.noCopy },
+        );
+      }
       const last = updateMove(ctx, state, {
         currentDoc: event.doc,
         copy: event.alt,
@@ -751,19 +763,27 @@ export function constrainDelta(dx: number, dy: number): Point {
   return { x: Math.sign(dx) * half, y: Math.sign(dy) * half };
 }
 
+/** 这样拖什么也不会发生：要复制而复制不了，或者要移动而动不了。 */
+function goesNowhere(state: MovingState): boolean {
+  return state.copy ? state.noCopy !== undefined : state.frozen;
+}
+
 /**
- * 拖动中的一步：画出拖到的地方、挪了多少、对上了什么。复制时原来的对象也留着；不能修改、又不是在复制时什么也不画
- * （刚放开 Alt 的话把画着的撤掉）。
+ * 拖动中的一步：画出拖到的地方、挪了多少、对上了什么。复制时原来的对象也留着；什么也不会发生时什么也不画
+ * （刚按下、放开 Alt 变成这样的话把画着的撤掉），复制不了的说一声原因。
  */
 function dragStep(
   ctx: ToolContext,
   previous: MovingState | null,
   next: MovingState,
 ): Transition<SelectState> {
-  if (next.frozen && !next.copy) {
-    return previous?.copy
-      ? transition<SelectState>(next, { type: 'overlay', overlay: null })
-      : transition<SelectState>(next);
+  if (goesNowhere(next)) {
+    const effects: ToolEffect[] =
+      previous && !goesNowhere(previous) ? [{ type: 'overlay', overlay: null }] : [];
+    if (next.copy && next.noCopy !== undefined && !previous?.copy) {
+      effects.push({ type: 'status', message: next.noCopy });
+    }
+    return transition<SelectState>(next, ...effects);
   }
   const { x, y } = dragDelta(ctx, next);
   const preview = movePreview(next, x, y);

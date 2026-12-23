@@ -9,7 +9,7 @@ import type { PageObject } from '../document/types';
 import { t } from '../i18n';
 import { flipReason } from '../store/arrange';
 import { planClip, planRelease } from '../store/clipEdit';
-import { copyBlocked, cutBlocked } from '../store/clipboard';
+import { copyBlocked, cutBlocked, duplicateBlocked } from '../store/clipboard';
 import type { PasteTarget } from '../store/clipboard';
 import { findObject } from '../store/editorStore';
 import type { CanvasMenu, DocumentState, EditorStore } from '../store/editorStore';
@@ -24,6 +24,7 @@ import {
   ungroupBlocked,
 } from '../store/grouping';
 import { canEditImage, selectedImage } from '../store/imageEdit';
+import { addBlockedReason, isFrozenObject } from '../store/pageAccess';
 import { moveReason } from '../store/transformLimits';
 import type { CommandId } from '../tools/shortcuts';
 import { ContextMenu, ContextMenuItem } from './panels/ContextMenu';
@@ -116,7 +117,7 @@ export function CanvasContextMenu({
     selection.every((id) => {
       const found = findObject(doc, id);
       if (!found || (hidden.has(id) && !carried(id)) || isLocked(found.object)) return false;
-      return !doc.snapshot.pages[found.page]?.overlayOnly || Boolean(found.object.added);
+      return !isFrozenObject(doc.snapshot.pages[found.page], found.object);
     });
   const arrangeable =
     selection.length > 0 &&
@@ -188,10 +189,13 @@ export function CanvasContextMenu({
     );
   };
 
+  /** 粘到点的那一页（点在页面外面时是当前页）：那一页连添加都不行时灰着 */
+  const pasteBlocked = addBlockedReason(doc, menu.at?.page ?? doc.currentPage);
   const pasteItem = (
     <ContextMenuItem
       label={t.menuItems.paste}
-      disabled={!editor?.pasteObjects}
+      disabled={!editor?.pasteObjects || pasteBlocked !== null}
+      title={pasteBlocked ?? undefined}
       onSelect={act(() => paste(menu.at))}
     />
   );
@@ -199,6 +203,7 @@ export function CanvasContextMenu({
   const clipboardItems = () => {
     const cut = cutBlocked(doc, selection, editor);
     const copy = copyBlocked(doc, selection, editor);
+    const duplicate = duplicateBlocked(doc, selection, editor);
     return (
       <>
         <ContextMenuItem
@@ -216,8 +221,8 @@ export function CanvasContextMenu({
         {pasteItem}
         <ContextMenuItem
           label={t.menuItems.duplicate}
-          disabled={copy !== null}
-          title={copy || undefined}
+          disabled={duplicate !== null}
+          title={duplicate || undefined}
           onSelect={command('object.duplicate')}
         />
         <ContextMenuItem

@@ -1,4 +1,3 @@
-import { Icon } from '@magpdf/ui';
 import { useContext, useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import { TEXT_SIZE_MAX, TEXT_SIZE_MIN, checkComponent } from '../../document/components';
@@ -12,13 +11,14 @@ import {
 import { mockStyle } from '../../document/mockStyle';
 import { format, t } from '../../i18n';
 import { editorStore, useEditorStore } from '../../store/editorStore';
-import { overlayOnlyDetail } from '../DocumentBanner';
+import { readOnlyReason } from '../../store/pageAccess';
 import { useEditorHost } from '../editorHost';
 import { FontPicker } from '../FontPicker';
 import { keepsTextEditProps } from '../keepsTextEdit';
 import { ShellContext } from '../shellContext';
 import { useSystemFonts } from '../useSystemFonts';
 import type { SystemFonts } from '../useSystemFonts';
+import { FrozenLine } from './FrozenLine';
 import { PanelFrame } from './PanelFrame';
 import { ColorInput, StyleNumberField, StyleToggle } from './StyleFields';
 import { useTextTarget } from './textTarget';
@@ -58,15 +58,6 @@ function Hint({ children }: { readonly children: ReactNode }) {
     <PanelFrame className="mg-character-panel">
       <p className="mg-empty">{children}</p>
     </PanelFrame>
-  );
-}
-
-/** 只能叠加内容的页上原有的对象不能改：面板顶上说一句（和属性面板一样）。 */
-function FrozenLine({ page }: { readonly page: ComponentTarget['page'] }) {
-  return (
-    <p className="mg-props-readonly" title={overlayOnlyDetail([page])}>
-      <Icon name="lock" size={12} /> {t.overlayOnly.properties}
-    </p>
   );
 }
 
@@ -233,7 +224,7 @@ function ComponentCharacter({ target }: { readonly target: ComponentTarget }) {
         }
         color={shown.color}
         disabled={frozen}
-        disabledReason={frozen ? t.overlayOnly.properties : undefined}
+        disabledReason={frozen ? (readOnlyReason(page) ?? t.overlayOnly.properties) : undefined}
         forNewText={false}
         fontNote={
           substituted ? (
@@ -355,9 +346,9 @@ function TextObjectCharacter({ target }: { readonly target: TextObjectTarget }) 
 
   const locked =
     frozen || target.locked || !info.editable || (editor !== null && !editor.setTextFont);
-  /** 不能改的原因：这一页只能叠加内容、对象锁定着，或者引擎说这段文字不能编辑 */
+  /** 不能改的原因：这一页只能叠加内容（或连添加都不行）、对象锁定着，或者引擎说这段文字不能编辑 */
   const reason = frozen
-    ? t.overlayOnly.properties
+    ? (readOnlyReason(page) ?? t.overlayOnly.properties)
     : target.locked
       ? t.grouping.lockedProperties
       : info.reason;

@@ -2,6 +2,7 @@ import type { DocumentEditor } from '../document/documentEditor';
 import { format, t } from '../i18n';
 import { findObject } from './editorStore';
 import type { DocumentState, EditorStore } from './editorStore';
+import { isFrozenObject } from './pageAccess';
 
 /**
  * 拆开内容组（Form XObject）的统一入口：选择工具双击、“对象”菜单、图层面板的右键菜单和属性面板的按钮
@@ -24,14 +25,13 @@ export function canExplodeForm(
   const found = findObject(doc, objectId);
   if (!found) return false;
   const { object } = found;
-  const frozen = doc.snapshot.pages[found.page]?.overlayOnly !== undefined && !object.added;
   return (
     object.type === 'form' &&
     !object.ocrText &&
     !object.locked &&
     !doc.locked?.includes(objectId) &&
     !doc.hidden?.includes(objectId) &&
-    !frozen
+    !isFrozenObject(doc.snapshot.pages[found.page], object)
   );
 }
 

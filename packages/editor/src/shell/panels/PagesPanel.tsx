@@ -541,12 +541,18 @@ function PageRow({
           </span>
         ) : null}
         {page.overlayOnly ? (
-          // 保真校验角标，悬停说明原因（方案 8.6）
+          // 保真校验角标，悬停说明原因（方案 8.6）。连添加都不行的页写“只能查看”和引擎的原因
           <span
             className="mg-page-flag"
             role="img"
-            aria-label={t.overlayOnly.badge}
-            title={[t.overlayOnly.badge, overlayOnlyDetail([page])].filter(Boolean).join('\n')}
+            aria-label={
+              page.overlayOnly.readOnly ? t.overlayOnly.readOnlyBadge : t.overlayOnly.badge
+            }
+            title={
+              page.overlayOnly.readOnly
+                ? `${t.overlayOnly.readOnlyBadge}\n${page.overlayOnly.reason}`
+                : [t.overlayOnly.badge, overlayOnlyDetail([page])].filter(Boolean).join('\n')
+            }
           >
             <Icon name="lock" size={11} />
           </span>

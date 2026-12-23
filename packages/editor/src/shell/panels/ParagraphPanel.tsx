@@ -11,9 +11,10 @@ import {
 import type { TextAlign } from '../../document/textStyle';
 import { format, t } from '../../i18n';
 import { useEditorStore } from '../../store/editorStore';
-import { overlayOnlyDetail } from '../DocumentBanner';
+import { readOnlyReason } from '../../store/pageAccess';
 import { keepsTextEditProps } from '../keepsTextEdit';
 import { ShellContext } from '../shellContext';
+import { FrozenLine } from './FrozenLine';
 import { PanelFrame } from './PanelFrame';
 import { StyleNumberField, StyleToggle } from './StyleFields';
 import { useTextTarget } from './textTarget';
@@ -154,17 +155,13 @@ function ComponentParagraph({ target }: { readonly target: ComponentTarget }) {
   const { shown, apply, failures } = useComponentStyle(target);
   return (
     <Frame caption={t.paragraph.caption.component}>
-      {frozen ? (
-        <p className="mg-props-readonly" title={overlayOnlyDetail([page])}>
-          <Icon name="lock" size={12} /> {t.overlayOnly.properties}
-        </p>
-      ) : null}
+      {frozen ? <FrozenLine page={page} /> : null}
       <ParagraphForm
         key={failures}
         align={shown.align}
         lineHeight={shown.lineHeight}
         disabled={frozen}
-        disabledReason={frozen ? t.overlayOnly.properties : undefined}
+        disabledReason={frozen ? (readOnlyReason(page) ?? t.overlayOnly.properties) : undefined}
         forNewText={false}
         validateLineHeight={(lineHeight) =>
           checkComponent('text', {

@@ -718,6 +718,8 @@ export const zhCN = {
     layerPresent: '这一页已经有识别文字层，更新会用现在的识别结果换掉它。',
     layerWritten: '第 {n} 页已写入文字层，保存后生效',
     layerFailedOnSave: '保存时没能写入识别文字层：{reason}。文档照样保存了。',
+    /** 保存时有扫描页连添加内容都不行，没写文字层：`blocked` 是哪几页、为什么 */
+    layerSkipped: '{blocked}（识别文字层没有写进去）',
     layerName: '识别文字层',
     autoRunning: '正在后台识别扫描页：{done}/{total} 页',
     autoPaused: '后台识别已暂停：{done}/{total} 页',
@@ -1308,6 +1310,14 @@ export const zhCN = {
     badge: '只能添加内容',
     /** 属性面板顶部 */
     properties: '所在的页无法安全修改原有内容，属性只能查看。',
+    /**
+     * 连添加内容都不行的页（`readOnly`）：原因是引擎给的那一句。状态栏、提示条、灰掉的菜单项，原因前面带页码，
+     * 页多时只列前几个
+     */
+    onPages: '第 {pages} 页：{reason}',
+    onManyPages: '第 {pages} 等 {n} 页：{reason}',
+    /** 连添加内容都不行的页在页面面板里的角标 */
+    readOnlyBadge: '只能查看',
   },
   /** 套打模板（方案 10.6、《交互设计》6.7） */
   overlay: {
@@ -1739,6 +1749,8 @@ export const zhCN = {
     pageUnavailable: '这一页现在读不了，可能文档已经关闭或页面被删了',
     saved: '已保存“{name}”',
     savedWithLayers: '已保存“{name}”，{n} 页扫描页写入了识别文字层',
+    /** 保存时有扫描页连添加都不行、文字层没写进去：`saved` 是上面两句之一，`skipped` 是下面识别那组里的一句 */
+    savedLayersSkipped: '{saved}。{skipped}',
     saveFailed: '无法保存“{name}”：{reason}',
     extracted: '已把 {n} 页提取到“{name}”',
     extractFailed: '提取页面失败：{reason}',
@@ -1783,6 +1795,9 @@ export const zhCN = {
       '没有保存“{name}”：有 {n} 个隐藏的对象是锁定的，删不掉。请先在图层面板解除锁定，或者改选“恢复显示”“照常保存”。',
     frozen:
       '没有保存“{name}”：有 {n} 个隐藏的对象在只能添加内容的页上，删不掉。请改选“恢复显示”或“照常保存”。',
+    /** 删不掉的里面有在连添加都不行的页上的：`detail` 是引擎给的原因 */
+    readOnly:
+      '没有保存“{name}”：有 {n} 个隐藏的对象删不掉（{detail}）。请改选“恢复显示”或“照常保存”。',
     deleteFailed: '没有保存“{name}”：隐藏的对象没有删掉。{reason}',
     /** 问着的时候文档重新载入过（引擎重启），刚才隐藏的对不上了 */
     changed: '没有保存“{name}”：文档刚刚重新载入过，隐藏的对象没有删。请看一下文档再保存。',

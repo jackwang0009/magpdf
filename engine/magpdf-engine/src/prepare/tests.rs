@@ -698,6 +698,8 @@ fn an_encrypted_file_with_a_mistyped_page_is_read_only() {
         let mut session = open(lib, encrypted_bad_page());
         assert_eq!(session.page_count(), 2);
         for page in 0..2 {
+            // 打开就知道，不用等校验
+            assert_eq!(session.known_fidelity(page), Some(Some(BROKEN)));
             assert_eq!(session.check_fidelity(page).unwrap(), Some(BROKEN));
             refused(
                 session.insert_shape(page, &square((5.0, 5.0), (25.0, 25.0))),

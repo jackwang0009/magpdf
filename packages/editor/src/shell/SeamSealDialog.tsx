@@ -9,6 +9,7 @@ import { describeError } from '../engine/transport';
 import { mmToPt } from '../geometry';
 import { format, t } from '../i18n';
 import { editorStore, useEditorStore } from '../store/editorStore';
+import { addBlockedOnPages } from '../store/pageAccess';
 import { useEditorHost } from './editorHost';
 import type { StampEntry, StampSource } from './editorHost';
 import { StampPasswordDialog } from './panels/StampPasswordDialog';
@@ -202,6 +203,14 @@ export function SeamSealDialog({
     if (!ready || !stamp || !editor?.placeSeamSeal) return;
     const request = buildSeamRequest(fields, plan, stamp);
     if (!request) return;
+    // 要盖的页里有连添加都不行的：一页也不盖（缺一页就对不上缝），说是哪几页
+    const state = editorStore.getState();
+    const blocked = addBlockedOnPages(state.documents[documentId], request.pages);
+    if (blocked !== null) {
+      state.setStatusMessage(blocked, 'warning');
+      setProblem(blocked);
+      return;
+    }
     setBusy(true);
     setProblem(null);
     editor.placeSeamSeal(request, {

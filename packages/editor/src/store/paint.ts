@@ -9,6 +9,7 @@ import type { DocumentSnapshot, PageObject, PageSnapshot } from '../document/typ
 import { describeError } from '../engine/transport';
 import { format, t } from '../i18n';
 import type { EditorStore } from './editorStore';
+import { isFrozenObject, readOnlyReason } from './pageAccess';
 
 /*
  * 把一个颜色用到选中的对象上；没有选中对象时成为形状工具下一次用的颜色。颜色面板和吸管都走这里。
@@ -68,9 +69,14 @@ function refusal(object: PageObject): string | null {
   return t.colors.refused.other;
 }
 
-/** 只能叠加内容的页上原有的对象不动。 */
+/** 只能叠加内容的页上原有的对象不动，连添加都不行的页上哪个都不动。 */
 function frozen({ object, page }: Selected): boolean {
-  return page.overlayOnly !== undefined && object.added !== true;
+  return isFrozenObject(page, object);
+}
+
+/** 改不了颜色的原因（连添加都不行的页说引擎的那一句）。 */
+function frozenReason({ page }: Selected): string {
+  return readOnlyReason(page) ?? t.colors.refused.frozen;
 }
 
 /** 按现在的选区决定颜色用到哪里。`locked` 是只在这次打开锁着的对象（`DocumentState.locked`）。 */
@@ -84,14 +90,15 @@ export function paintTarget(
   const [only] = objects;
   if (objects.length === 1 && only!.object.component?.kind === 'text') {
     return frozen(only!)
-      ? { kind: 'refused', reason: t.colors.refused.frozen }
+      ? { kind: 'refused', reason: frozenReason(only!) }
       : { kind: 'component', id: only!.object.id };
   }
   for (const { object } of objects) {
     const reason = refusal(object);
     if (reason) return { kind: 'refused', reason };
   }
-  if (objects.some(frozen)) return { kind: 'refused', reason: t.colors.refused.frozen };
+  const stuck = objects.find(frozen);
+  if (stuck) return { kind: 'refused', reason: frozenReason(stuck) };
   // 锁定的对象引擎不让改颜色（组件参数照常能改，上面已经走了组件那条）
   const session = new Set(locked);
   if (objects.some(({ object }) => object.locked || session.has(object.id))) {

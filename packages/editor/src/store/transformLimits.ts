@@ -7,6 +7,7 @@ import { lookupObject } from '../document/groups';
 import type { PageObject } from '../document/types';
 import { t } from '../i18n';
 import type { DocumentState } from './editorStore';
+import { isFrozenObject, readOnlyReason } from './pageAccess';
 
 function isBarcode(object: PageObject): boolean {
   const kind = object.component?.kind;
@@ -46,7 +47,9 @@ function reasons(doc: DocumentState, ids: readonly string[]): Reasons {
     if (!found) continue;
     const { object, page } = found;
     if (object.locked || session.has(id)) move ??= t.transform.locked;
-    else if (page.overlayOnly && !object.added) move ??= t.transform.overlayOnly;
+    else if (isFrozenObject(page, object)) {
+      move ??= readOnlyReason(page) ?? t.transform.overlayOnly;
+    }
     if (isBarcode(object)) {
       distort ??= t.transform.barcodeNoDistort;
       if (object.tilted) uniform ??= t.transform.tiltedBarcode;

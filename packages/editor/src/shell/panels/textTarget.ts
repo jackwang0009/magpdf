@@ -3,6 +3,7 @@ import type { PageObject, PageSnapshot } from '../../document/types';
 import { activeDocument, useEditorStore } from '../../store/editorStore';
 import type { DocumentState } from '../../store/editorStore';
 import { hasLockedObject } from '../../store/grouping';
+import { isFrozenObject } from '../../store/pageAccess';
 import type { ToolId } from '../../tools/tools';
 
 /** 选中的对象所在的文档、页，和能不能改。 */
@@ -12,7 +13,7 @@ interface Located {
   readonly version: number;
   readonly page: PageSnapshot;
   readonly object: PageObject;
-  /** 这一页只能叠加内容，而对象是原有的：不能改 */
+  /** 这一页只能叠加内容而对象是原有的，或者这一页连添加都不行：不能改 */
   readonly frozen: boolean;
   /** 对象锁定着：原有文字不能改；组件参数照常能改 */
   readonly locked: boolean;
@@ -50,7 +51,7 @@ export function resolveTextTarget(doc: DocumentState | undefined, tool: ToolId):
     version: doc.snapshot.version,
     page,
     object,
-    frozen: Boolean(page.overlayOnly && !object.added),
+    frozen: isFrozenObject(page, object),
     locked: hasLockedObject(doc, [object.id]),
   };
   if (object.type === 'component' && object.component?.kind === 'text') {

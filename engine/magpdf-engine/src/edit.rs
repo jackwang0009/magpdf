@@ -1072,8 +1072,12 @@ impl<'lib> Session<'lib> {
             .then_some(crate::prepare::BORROWED))
     }
 
-    /// 这一页已经有的校验结论，不做校验。外层的 `None` 表示还没有校验过。
+    /// 这一页已经有的校验结论，不做校验。外层的 `None` 表示还没有校验过。整份文件都不能写的，打开就有结论：
+    /// 坏页画不出来，等不到“显示过了再校验”。
     pub fn known_fidelity(&self, page: usize) -> Option<Option<&'static str>> {
+        if self.source.read_only {
+            return Some(Some(crate::prepare::BROKEN));
+        }
         self.fidelity.get(&page).copied()
     }
 

@@ -21,10 +21,10 @@ import {
 } from '../../document/fillFields';
 import type { FillField } from '../../document/fillFields';
 import { boxSettings, overflowText } from '../../document/textBox';
-import type { PageObject, PageSnapshot } from '../../document/types';
 import { engineIds } from '../../engine/objectIds';
 import { format, t } from '../../i18n';
 import { activeDocument, editorStore, useEditorStore } from '../../store/editorStore';
+import { isFrozenObject, readOnlyReason } from '../../store/pageAccess';
 import { defaultShortcutMap } from '../../tools/shortcuts';
 import { overlayOnlyDetail } from '../DocumentBanner';
 import { useEditorHost } from '../editorHost';
@@ -69,11 +69,6 @@ function locate(documentId: string, key: string) {
     }
   }
   return null;
-}
-
-/** 只能添加内容的页上原有的组件改不了。 */
-function isFrozen(page: PageSnapshot, object: PageObject): boolean {
-  return page.overlayOnly !== undefined && !object.added;
 }
 
 /**
@@ -159,7 +154,7 @@ export function FillPanel({ api }: { readonly api?: PanelVisibility }) {
       const edit = editsRef.current[key];
       if (!edit) return;
       const found = locate(documentId, key);
-      if (!found || isFrozen(found.page, found.object)) {
+      if (!found || isFrozenObject(found.page, found.object)) {
         setEdit(key, null);
         return;
       }
@@ -409,7 +404,9 @@ export function FillPanel({ api }: { readonly api?: PanelVisibility }) {
     const inputId = `${ids}-${key}`;
     const messageId = `${inputId}-message`;
     const page = doc.snapshot.pages[field.page]!;
-    const frozen = isFrozen(page, object);
+    // 只能添加内容的页上原有的组件改不了，连添加都不行的页上哪个都改不了
+    const frozen = isFrozenObject(page, object);
+    const blockedReason = readOnlyReason(page);
     const edit = edits[key];
     const value = mainValue(kind, values);
     const text = frozen ? value : (edit?.text ?? value);
@@ -477,8 +474,11 @@ export function FillPanel({ api }: { readonly api?: PanelVisibility }) {
                 </p>
               ))}
               {frozen ? (
-                <p className="mg-props-readonly" title={overlayOnlyDetail([page])}>
-                  <Icon name="lock" size={12} /> {t.fill.frozen}
+                <p
+                  className="mg-props-readonly"
+                  title={blockedReason === null ? overlayOnlyDetail([page]) : undefined}
+                >
+                  <Icon name="lock" size={12} /> {blockedReason ?? t.fill.frozen}
                 </p>
               ) : null}
             </div>

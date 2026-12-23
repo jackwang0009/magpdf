@@ -5,6 +5,7 @@ import type { Matrix } from '../document/pageSpace';
 import type { SnapContext, SnapFeedback } from '../document/snapping';
 import type { PageObject, PageSnapshot } from '../document/types';
 import type { Point, Rect, Size } from '../geometry';
+import { isFrozenObject } from '../store/pageAccess';
 import type { ViewState } from '../view/viewState';
 import type { CommandId } from './shortcuts';
 import type { ToolId } from './tools';
@@ -71,6 +72,10 @@ export interface ToolContext {
   readonly uiLocked?: ReadonlySet<string>;
   /** 吸附：拖动时能吸的东西和阈值；没开“吸附”时不给 */
   readonly snap?: SnapContext;
+  /**
+   * 这一页为什么不能往上加东西（给用户看的一句话，见 `store/pageAccess`）；能加是 null。不给就都能加。
+   */
+  readonly addBlocked?: (page: number) => string | null;
   /**
    * 这些对象做不了翻转、斜切（`distort`）或旋转（`rotate`）时的原因，能做是 null；`uniform` 有原因时宽、高只能一起
    * 按比例改（边中点也一样）。不给就都能做。
@@ -243,8 +248,8 @@ export function transition<S>(state: S, ...effects: ToolEffect[]): Transition<S>
 
 /**
  * 这些对象里有没有不能修改的：它所在的页没有通过保真校验，只能在上面添加内容（方案 2.3），它又是
- * 页面原有的对象。这样的对象可以选中、查看，不能移动、缩放、删除；只要选区里有一个，整个选区都不动。
- * 新加的对象（置入的组件）不受限制。
+ * 页面原有的对象；或者那一页连添加都不行，哪个对象都改不了。这样的对象可以选中、查看，不能移动、缩放、
+ * 删除；只要选区里有一个，整个选区都不动。
  */
 export function hasFrozenObject(
   ctx: Pick<ToolContext, 'pages' | 'objectById'>,
@@ -252,8 +257,28 @@ export function hasFrozenObject(
 ): boolean {
   return ids.some((id) => {
     const ref = ctx.objectById(id);
-    return ref !== undefined && !ref.object.added && ctx.pages[ref.page]?.overlayOnly !== undefined;
+    return ref !== undefined && isFrozenObject(ctx.pages[ref.page], ref.object);
   });
+}
+
+/** 这些对象里所在的页不能往上加东西（复制不了）时的原因；都能加是 null。 */
+export function addBlockedForObjects(
+  ctx: Pick<ToolContext, 'addBlocked' | 'objectById'>,
+  ids: readonly string[],
+): string | null {
+  for (const id of ids) {
+    const page = ctx.objectById(id)?.page;
+    const reason = page === undefined ? null : (ctx.addBlocked?.(page) ?? null);
+    if (reason !== null) return reason;
+  }
+  return null;
+}
+
+/** 指针（屏幕坐标）下面这一页能不能往上加东西：不能时画、放的工具用禁止的光标。 */
+export function addBlockedUnder(ctx: ToolContext, hover: Point | null): boolean {
+  if (!hover || !ctx.addBlocked) return false;
+  const hit = ctx.layout.pageAtPoint(ctx.screenToDoc(hover));
+  return Boolean(hit) && ctx.addBlocked(hit!.index) !== null;
 }
 
 /**

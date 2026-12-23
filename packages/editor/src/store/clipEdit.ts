@@ -9,6 +9,7 @@ import type { DocumentEditor } from '../document/documentEditor';
 import type { PageObject } from '../document/types';
 import { format, t } from '../i18n';
 import type { DocumentState, EditorStore } from './editorStore';
+import { isFrozenObject, readOnlyReason } from './pageAccess';
 
 /** 能不能用形状剪切：能时是拿哪个对象当形状、剪哪几个，不能时是给用户看的原因。 */
 export type ClipPlan =
@@ -50,10 +51,8 @@ function editBlocked(doc: DocumentState, found: readonly Found[]): string | null
   if (found.some(({ object }) => object.locked || object.backdrop || locked.has(object.id))) {
     return t.clip.locked;
   }
-  const frozen = found.some(
-    ({ object, page }) => doc.snapshot.pages[page]?.overlayOnly !== undefined && !object.added,
-  );
-  return frozen ? t.clip.overlayOnly : null;
+  const frozen = found.find(({ object, page }) => isFrozenObject(doc.snapshot.pages[page], object));
+  return frozen ? (readOnlyReason(doc.snapshot.pages[frozen.page]) ?? t.clip.overlayOnly) : null;
 }
 
 /**
