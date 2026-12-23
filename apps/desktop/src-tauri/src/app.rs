@@ -39,6 +39,7 @@
 //! - 命令 `about_info`、`third_party_licenses`、`diagnostics_preview`、`diagnostics_export`、`reveal_diagnostics`、
 //!   `log_ui_error`：“关于”对话框、导出诊断包、界面脚本错误进日志（[`crate::diagnostics`]）。诊断包的保存位置由主进程弹
 //!   系统对话框拿，附上文档用文档编号，界面给不了任何路径。
+//! - 命令 `open_manual`：帮助 >「用户手册」，用系统默认浏览器打开程序旁边的手册（[`crate::manual`]），界面不传路径。
 //! - 命令 `open_documents`：主进程知道的、已经开着的文档（启动时命令行给的，或者界面重新加载之前打开的）。
 //! - 命令 `recoverable_documents`、`recover_documents`：上次没有正常退出时开着的文档，界面问过用户之后重新打开
 //!   （[`crate::leftover`]）。
@@ -92,6 +93,7 @@ use crate::doc_pin::{ChosenPaths, DocPin, Generation};
 use crate::dropped_files;
 use crate::export;
 use crate::leftover::{self, Held, HeldList, Leftover, RecoverableDocument};
+use crate::manual;
 use crate::optimize;
 use crate::original_image;
 use crate::password::{PasswordRequest, Passwords, Secret};
@@ -1768,7 +1770,8 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
             diagnostics::diagnostics_preview,
             diagnostics::diagnostics_export,
             diagnostics::reveal_diagnostics,
-            diagnostics::log_ui_error
+            diagnostics::log_ui_error,
+            manual::open_manual
         ])
         .setup(move |app| {
             // 之后打开碰到要密码的，发事件告诉界面

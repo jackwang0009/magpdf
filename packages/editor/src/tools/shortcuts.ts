@@ -103,6 +103,7 @@ export type CommandId =
   | 'window.benchmark'
   | 'window.resetWorkspace'
   | 'help.about'
+  | 'help.manual'
   | 'help.diagnostics';
 
 export interface Shortcut {

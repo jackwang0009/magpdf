@@ -305,6 +305,8 @@ export class CanvasController {
   private lastFrameAt = 0;
   private lastStatsPush = 0;
   private lastPointerPush = 0;
+  /** 指针位置写得太密、这一帧没写时，过一会儿补一次 */
+  private pointerTimer: ReturnType<typeof setTimeout> | null = null;
   private cursor = '';
   /** 上一次从 store 同步过来的选区，用来判断是否要丢掉工具内部的选区覆盖值 */
   private knownSelection: readonly string[] | null = null;
@@ -457,6 +459,7 @@ export class CanvasController {
     if (this.transformSession) this.store.getState().setTransform(null);
     canvasRegistry.delete(this.documentId);
     if (this.frameHandle !== null) cancelAnimationFrame(this.frameHandle);
+    if (this.pointerTimer !== null) clearTimeout(this.pointerTimer);
     this.detachEvents();
     this.closeTextEdit();
     this.resizeObserver?.disconnect();
@@ -1298,8 +1301,14 @@ export class CanvasController {
         this.store.getState().setView(this.documentId, view);
       }
     }
+    this.publishViewport();
     this.positionTextEdit();
     this.invalidate();
+  }
+
+  /** 画布（不含标尺）的大小写进 store，导航器按它画视口框。画布没有尺寸时（切到别的标签页）留着上一次的。 */
+  private publishViewport(): void {
+    if (this.shown) this.store.getState().setViewportSize(this.documentId, this.viewport);
   }
 
   private layoutGlCanvas(): void {
@@ -1368,6 +1377,7 @@ export class CanvasController {
     }
     if (state.showRulers !== previous.showRulers) {
       this.layoutGlCanvas();
+      this.publishViewport();
       if (this.shown) this.setView(this.view);
     }
     if (state.activeTool !== previous.activeTool) {
@@ -2036,7 +2046,22 @@ export class CanvasController {
   }
 
   private pushPointer(now: number): void {
-    if (now - this.lastPointerPush < 33) return;
+    const wait = 33 - (now - this.lastPointerPush);
+    if (wait <= 0) {
+      this.writePointer(now);
+      return;
+    }
+    // 停下来以后可能再没有下一帧：过一会儿补一次，状态栏和信息面板才不会停在上一个位置
+    this.pointerTimer ??= setTimeout(
+      () => {
+        this.pointerTimer = null;
+        this.writePointer(performance.now());
+      },
+      Math.min(wait, 33),
+    );
+  }
+
+  private writePointer(now: number): void {
     this.lastPointerPush = now;
     const state = this.store.getState();
     if (state.activeDocumentId !== this.documentId) return;

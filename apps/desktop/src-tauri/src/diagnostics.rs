@@ -61,7 +61,7 @@ pub(crate) fn log_webview_version() {
 // 程序旁边的文件
 
 /// 本程序所在的目录。
-fn exe_dir() -> Option<PathBuf> {
+pub(crate) fn exe_dir() -> Option<PathBuf> {
     std::env::current_exe()
         .ok()?
         .parent()

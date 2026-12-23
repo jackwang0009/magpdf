@@ -109,6 +109,15 @@ import { useHiddenSave } from './useHiddenSave';
 import type { HiddenPlan } from './useHiddenSave';
 import { RIGHT_GROUP, captureWorkspace } from './workbenchState';
 
+/** 打开时放进右侧上面那一组（和属性面板一起）的面板；别的放下面那一组。 */
+const TOP_GROUP_PANELS: ReadonlySet<PanelId> = new Set([
+  'fill',
+  'properties',
+  'character',
+  'paragraph',
+  'swatches',
+]);
+
 /** 翻到另一份文档的某一页时，等它的画布挂上：隔多久看一次（ms）、最多看几次。 */
 const CANVAS_RETRY_MS = 50;
 const CANVAS_RETRIES = 20;
@@ -125,6 +134,11 @@ export interface EditorShellProps {
    * 不给的话「打开」开的是模拟文档。
    */
   readonly host?: EditorHost;
+  /**
+   * 开发版：菜单和状态栏上多出“帧时间统计”“运行性能基准”。由装外壳的应用按自己的构建方式给
+   * （打包出来的程序不给）；和下面 `window.__magpdf` 用的 `isDevBuild()` 是两回事。
+   */
+  readonly devTools?: boolean;
 }
 
 function browserStorage(): WorkspaceStorage | null {
@@ -150,6 +164,7 @@ export function EditorShell({
   initialWorkspace,
   demoDocuments = true,
   host,
+  devTools = false,
 }: EditorShellProps) {
   const persist = storage === undefined ? browserStorage() : storage;
   const rootRef = useRef<HTMLDivElement>(null);
@@ -867,7 +882,7 @@ export function EditorShell({
           return true;
         case 'text.character':
         case 'text.paragraph':
-          showTextPanel(command === 'text.character' ? 'character' : 'paragraph');
+          openPanel(command === 'text.character' ? 'character' : 'paragraph');
           return true;
         case 'file.close':
           closeActiveDocument();
@@ -877,6 +892,9 @@ export function EditorShell({
           return true;
         case 'help.about':
           setAboutOpen(true);
+          return true;
+        case 'help.manual':
+          host?.openManual?.().catch((error: unknown) => notifyError(describeError(error)));
           return true;
         case 'help.diagnostics': {
           if (host?.diagnostics) {
@@ -1013,10 +1031,18 @@ export function EditorShell({
       });
     };
 
-    /** 识别、字体、颜色面板做成右侧停靠区里的标签页。颜色面板要高一些，放进上面那一组（和属性面板一起）。 */
-    const showInRightDock = (id: 'recognition' | 'fonts' | 'swatches') => {
+    /**
+     * 面板打开成右侧停靠区里的标签页。改对象用的（颜色、字符、段落）放进上面那一组，和属性面板一起；别的放下面，
+     * 能和属性面板同时看见。
+     */
+    const showInRightDock = (id: PanelId) => {
       const api = apiRef.current;
       if (!api) return;
+      // 图标条里不再列它
+      const collapsed = store.getState().collapsedPanels;
+      if (collapsed.includes(id)) {
+        store.getState().setCollapsedPanels(collapsed.filter((panel) => panel !== id));
+      }
       const existing = api.getPanel(id);
       if (existing) {
         existing.api.setActive();
@@ -1024,7 +1050,7 @@ export function EditorShell({
         return;
       }
       const group =
-        api.getGroup(id === 'swatches' ? RIGHT_TOP_GROUP_ID : RIGHT_BOTTOM_GROUP_ID) ??
+        api.getGroup(TOP_GROUP_PANELS.has(id) ? RIGHT_TOP_GROUP_ID : RIGHT_BOTTOM_GROUP_ID) ??
         api.getGroup(RIGHT_GROUP) ??
         api.groups.find((g) => g.id.startsWith('right'));
       if (!group) {
@@ -1038,10 +1064,6 @@ export function EditorShell({
         position: { referenceGroup: group.id, direction: 'within' },
       });
       revealTab(added);
-      const collapsed = store.getState().collapsedPanels;
-      if (collapsed.includes(id)) {
-        store.getState().setCollapsedPanels(collapsed.filter((panel) => panel !== id));
-      }
     };
 
     const showRecognitionPanel = () => showInRightDock('recognition');
@@ -1077,16 +1099,7 @@ export function EditorShell({
       }
     };
 
-    /** 菜单“文字 > 字符… / 段落…”：打开面板并切过去；已经开着只是切过去。图标条里不再列它。 */
-    const showTextPanel = (id: 'character' | 'paragraph') => {
-      openPanel(id);
-      const collapsed = store.getState().collapsedPanels;
-      if (collapsed.includes(id)) {
-        store.getState().setCollapsedPanels(collapsed.filter((panel) => panel !== id));
-      }
-    };
-
-    /** 在右侧新开一列放面板；已经开着就切过去 */
+    /** 右侧停靠区整个关掉了：在右边新开一列放面板；已经开着就切过去 */
     const addPanelAtRight = (id: PanelId) => {
       const api = apiRef.current;
       if (!api || api.getPanel(id)) {
@@ -1104,14 +1117,8 @@ export function EditorShell({
       });
     };
 
-    /**
-     * 图标条里点了一个面板、点了工具栏的色块，或者菜单里要打开它。字体面板、颜色面板做成右侧停靠区里的标签，
-     * 别的面板在右边另开一列。
-     */
-    const openPanel = (id: PanelId) => {
-      if (id === 'fonts' || id === 'swatches') showInRightDock(id);
-      else addPanelAtRight(id);
-    };
+    /** 图标条里点了一个面板、点了工具栏的色块，或者菜单里要打开它。 */
+    const openPanel = (id: PanelId) => showInRightDock(id);
 
     return {
       controller: activeController,
@@ -1303,6 +1310,7 @@ export function EditorShell({
             workspace={workspaceId}
             showRulers={showRulers}
             showFrameStats={showFrameStats}
+            devTools={devTools}
           />
           <div className="mg-topbar">
             <Toolbar />
@@ -1319,7 +1327,7 @@ export function EditorShell({
               }}
             />
           </div>
-          <StatusBar />
+          <StatusBar devTools={devTools} />
           {fileDropActive ? <FileDropOverlay /> : null}
           {host?.templates && templateDialog?.mode === 'new' ? (
             <NewPdfDialog

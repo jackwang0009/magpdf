@@ -44,7 +44,7 @@ import type { ViewAids } from '../document/viewAids';
 import { arrangeZOrderAbove } from '../document/zOrder';
 import type { ZOrderTarget } from '../document/zOrder';
 import { mmToPt, translateRect } from '../geometry';
-import type { Point, Rect } from '../geometry';
+import type { Point, Rect, Size } from '../geometry';
 import { format, t } from '../i18n';
 import { DEFAULT_SETTINGS } from '../settings';
 import type { AppSettings } from '../settings';
@@ -64,6 +64,8 @@ import { STARTER_PANELS } from '../workspace/workspaceTypes';
 export interface DocumentState {
   readonly snapshot: DocumentSnapshot;
   readonly view: ViewState;
+  /** 画布（不含标尺）现在的大小（CSS 像素），画布控制器量到了写进来：导航器按它画视口框。 */
+  readonly viewportSize?: Size;
   readonly selection: readonly string[];
   /** 视口中占比最大的页（状态栏、页面面板高亮） */
   readonly currentPage: number;
@@ -322,6 +324,7 @@ export interface EditorState {
   closeDocument(id: string): void;
   activateDocument(id: string): void;
   setView(id: string, view: ViewState): void;
+  setViewportSize(id: string, size: Size): void;
   setCurrentPage(id: string, page: number): void;
   setSelection(id: string, ids: readonly string[]): void;
   /** 进到编组里面（null 是全部出来）。选到范围外面、换页、换文档、组没了时自己出来。 */
@@ -659,6 +662,14 @@ export function createEditorStore(): EditorStore {
             ...(documents === state.documents ? {} : { documents }),
           });
         }
+      },
+
+      setViewportSize(id, size) {
+        updateDocument(id, (doc) =>
+          doc.viewportSize?.width === size.width && doc.viewportSize.height === size.height
+            ? doc
+            : { ...doc, viewportSize: size },
+        );
       },
 
       setView(id, view) {

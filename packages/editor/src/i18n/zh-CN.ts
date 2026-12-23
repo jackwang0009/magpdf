@@ -144,7 +144,7 @@ export const zhCN = {
     zoomIn: '放大',
     zoomOut: '缩小',
     zoomHint: '按住 Alt 缩小；拖出矩形放大到该区域',
-    pendingToolHint: '（P0 外壳占位：该工具的编辑交互在后续里程碑实现）',
+    cropHint: '在页面上拖一个框，松开就裁好；Esc 放弃',
     /** 文字工具的字号框 */
     textSize: '字号',
     textSizeRange: '字号要在 {min}–{max} pt 之间',
@@ -1536,9 +1536,46 @@ export const zhCN = {
     /** 历史记录面板：悬停在一条上的说明 */
     jumpTo: '回到“{label}”之后的样子',
   },
-  placeholder: {
-    /** 还没做的面板（导航器、信息） */
-    panel: '{name}面板还没有做',
+  /** 导航器面板（方案 8.5） */
+  navigator: {
+    empty: '没有打开的文档',
+    thumbnail: '第 {n} 页的缩略图，框出的是画布上现在看到的部分',
+    slider: '缩放滑块',
+    percent: '导航器缩放比例',
+  },
+  /** 信息面板（方案 8.5） */
+  info: {
+    noDocument: '没有打开的文档',
+    cursor: '光标',
+    page: '页',
+    color: '颜色',
+    /** 光标下的颜色是从哪儿取的（`color.pick`） */
+    sources: { fill: '填充色', stroke: '描边色', pixel: '看到的颜色' },
+    unreadable: '读不出来',
+    rgb: 'RGB {values}（{hex}）',
+    length: '{mm} mm · {pt} pt',
+    object: '选中的对象',
+    noSelection: '没有选中对象',
+    count: '个数',
+    acrossPages: '选中的对象在几页上，不给总外框。',
+    kind: '种类',
+    id: '编号',
+    width: '宽',
+    height: '高',
+    font: '字体',
+    size: '字号',
+    points: '{n} pt',
+    autoFont: '自动',
+    embedded: '嵌入',
+    noPaint: '无或图案',
+    pixels: '像素',
+    pixelSize: '{w} × {h}',
+    resolution: '分辨率',
+    dpi: '{n} dpi',
+    group: '编组',
+    layerName: '所在图层',
+    layer: '第 {page} 页，从上往下第 {n} 个（共 {count} 个）',
+    backdropLayer: '第 {page} 页的不打印图层（套打底图）',
   },
   documents: {
     none: '没有打开的文档',
@@ -1694,6 +1731,8 @@ export const zhCN = {
     editFailed: '修改没有成功：{reason}',
     /** 调用的人自己说原因时（字符面板、新建文字）：这一页的内容还没读完、改不了 */
     pageNotReady: '这一页还没有读完，稍等一下再试',
+    /** 点“取消裁剪”，引擎说这几页本来就没有裁过 */
+    notCropped: '没有可以取消的裁剪',
     /** 要改的对象找不到、在只能叠加内容的页上不能改（原因由调用的人自己说） */
     cannotEdit: '这个对象现在改不了',
     /** 取页面图像（提取印章）时，文档或这一页已经不在引擎里（关了、删了、引擎重启了） */

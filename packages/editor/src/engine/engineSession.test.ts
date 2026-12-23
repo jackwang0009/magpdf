@@ -1776,6 +1776,34 @@ describe('EngineSession：裁剪页面', () => {
     expect(await session.resetCropBox('engine-1', [99])).toBe(false);
     expect(snapshot().version).toBe(2);
   });
+
+  it('取消过裁剪、本来就没裁过的页记成没有裁剪；页面以后再变就重新认', async () => {
+    const { editor, session, snapshot, store } = await attached();
+    const uncropped = () => snapshot().pages.map((page) => page.uncropped === true);
+    // 打开时不知道
+    expect(uncropped()).toEqual([false, false, false, false]);
+    // 本来没裁过：引擎什么也不做，记下来、状态栏说一声
+    expect(await session.resetCropBox('engine-1', [2])).toBe(false);
+    expect(uncropped()).toEqual([false, false, true, false]);
+    expect(store.getState().statusMessage?.text).toBe(t.host.notCropped);
+
+    editor.cropPage!(0, { x: 10, y: 20, width: 200, height: 300 });
+    await session.waitForEdits('engine-1');
+    await flush();
+    expect(uncropped()).toEqual([false, false, true, false]);
+    expect(await session.resetCropBox('engine-1', [0])).toBe(true);
+    expect(uncropped()).toEqual([true, false, true, false]);
+
+    // 撤销取消裁剪：第 1 页又裁上了，不能再记成没裁
+    editor.undo();
+    await flush();
+    expect(uncropped()).toEqual([false, false, true, false]);
+    // 裁第 3 页
+    editor.cropPage!(2, { x: 0, y: 0, width: 100, height: 100 });
+    await session.waitForEdits('engine-1');
+    await flush();
+    expect(uncropped()).toEqual([false, false, false, false]);
+  });
 });
 
 describe('EngineSession：旋转页面', () => {

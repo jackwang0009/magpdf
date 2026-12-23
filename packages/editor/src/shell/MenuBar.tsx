@@ -53,10 +53,12 @@ export interface MenuBarProps {
   readonly workspace: WorkspaceId;
   readonly showRulers: boolean;
   readonly showFrameStats: boolean;
+  /** 开发版：视图菜单里多出“帧时间统计”“运行性能基准”两项 */
+  readonly devTools?: boolean;
 }
 
 /** 应用菜单栏。窗口控制由 Windows 系统标题栏提供。 */
-export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps) {
+export function MenuBar({ workspace, showRulers, showFrameStats, devTools = false }: MenuBarProps) {
   const commands = useShellCommands();
   const [open, setOpen] = useState<string | null>(null);
   const [openSub, setOpenSub] = useState<string | null>(null);
@@ -605,9 +607,21 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
           // 开着的时候底图被删了也得能关掉
           disabled: !overlayDocument && !showTabOrder,
         },
-        { id: 'sep2', label: '', separator: true },
-        { id: 'frameStats', label: t.menuItems.frameStats, command: 'window.toggleFrameStats' },
-        { id: 'benchmark', label: t.menuItems.benchmark, command: 'window.benchmark' },
+        ...(devTools
+          ? [
+              { id: 'sep2', label: '', separator: true },
+              {
+                id: 'frameStats',
+                label: t.menuItems.frameStats,
+                command: 'window.toggleFrameStats' as const,
+              },
+              {
+                id: 'benchmark',
+                label: t.menuItems.benchmark,
+                command: 'window.benchmark' as const,
+              },
+            ]
+          : []),
       ],
     },
     {
@@ -630,7 +644,13 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
       id: 'help',
       label: t.menu.help,
       items: [
-        { id: 'manual', label: t.menuItems.manual, disabled: true },
+        // 手册在安装目录里，由主进程打开；没有主进程时灰着
+        {
+          id: 'manual',
+          label: t.menuItems.manual,
+          command: 'help.manual',
+          disabled: !host?.openManual,
+        },
         // 导出诊断包要主进程写文件：没有宿主（浏览器里、测试）时灰着；“关于”用替身也能看
         {
           id: 'diagnostics',

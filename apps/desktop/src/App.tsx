@@ -17,5 +17,11 @@ export function App({ host }: AppProps) {
     const root = document.documentElement;
     return applyTheme(root);
   }, []);
-  return host ? <EditorShell host={host} demoDocuments={false} /> : <EditorShell />;
+  // Vite 打包时把它换成 false：帧时间统计、性能基准那几个开发用的入口只在开发服务器里出现
+  const devTools = import.meta.env.DEV;
+  return host ? (
+    <EditorShell host={host} demoDocuments={false} devTools={devTools} />
+  ) : (
+    <EditorShell devTools={devTools} />
+  );
 }

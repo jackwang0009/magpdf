@@ -401,6 +401,8 @@ export interface EngineSessionOptions {
   readonly diagnosticsPreview?: (docId: number | null) => Promise<DiagnosticsPreview>;
   readonly diagnosticsExport?: (attachDocId: number | null) => Promise<DiagnosticsExportResult>;
   readonly revealDiagnostics?: () => Promise<void>;
+  /** 打开用户手册（`open_manual`，见 {@link EditorHost.openManual}）。 */
+  readonly openManual?: NonNullable<EditorHost['openManual']>;
   /** 订阅“用户要关掉程序”（主进程拦下了关窗）。返回取消订阅的函数。不给就没有关窗前的询问。 */
   readonly exitRequests?: (listener: () => void) => () => void;
   /** 问过之后让主进程真的关掉程序。 */
@@ -585,6 +587,8 @@ export class EngineSession implements EditorHost {
   readonly exportImages?: NonNullable<EditorHost['exportImages']>;
   /** 在资源管理器里选中导出的图（见 {@link EditorHost.revealExport}）。 */
   readonly revealExport?: NonNullable<EditorHost['revealExport']>;
+  /** 打开用户手册（见 {@link EditorHost.openManual}）。 */
+  readonly openManual?: NonNullable<EditorHost['openManual']>;
   /** 导出原图（见 {@link EditorHost.exportOriginal}）。主进程没有这条命令时没有。 */
   readonly exportOriginal?: NonNullable<EditorHost['exportOriginal']>;
   /** 在资源管理器里选中导出的原图（见 {@link EditorHost.revealOriginal}）。 */
@@ -652,6 +656,7 @@ export class EngineSession implements EditorHost {
         this.startExport(documentId, request, exportImages);
     }
     if (revealExport) this.revealExport = revealExport;
+    if (options.openManual) this.openManual = options.openManual;
     const { exportOriginal, revealOriginal } = options;
     if (exportOriginal) {
       this.exportOriginal = (documentId, objectId) =>
@@ -1291,9 +1296,31 @@ export class EngineSession implements EditorHost {
       const params: PageSetCropBoxParams = { docId, baseVersion, pageIds, rect };
       return params;
     });
-    if (result.version === base) return false;
+    if (result.version === base) {
+      if (rect === null) {
+        this.markUncropped(document, pageIds);
+        this.store.getState().setStatusMessage(t.host.notCropped);
+      }
+      return false;
+    }
     await this.pagesAt(document, result.version);
-    return this.documents.get(document.id) === document && document.pagesVersion >= result.version;
+    const done =
+      this.documents.get(document.id) === document && document.pagesVersion >= result.version;
+    if (done && rect === null) this.markUncropped(document, pageIds);
+    return done;
+  }
+
+  /** 这几页现在没有裁剪：记进快照，选项栏的“取消裁剪”在这些页上灰着。页面以后再变时去掉。 */
+  private markUncropped(document: EngineDocument, pageIds: readonly number[]): void {
+    if (this.documents.get(document.id) !== document) return;
+    const wanted = new Set(pageIds);
+    this.mutate(document, (snapshot) => ({
+      ...snapshot,
+      pages: snapshot.pages.map((page) => {
+        const pageId = document.pages[page.index]?.pageId;
+        return pageId !== undefined && wanted.has(pageId) ? { ...page, uncropped: true } : page;
+      }),
+    }));
   }
 
   /** 插入一页空白页（见 {@link EditorHost.insertBlankPage}）。和删页一样等新的页面列表到了才完成。 */
@@ -4251,10 +4278,12 @@ export class EngineSession implements EditorHost {
       pages: snapshot.pages.map((page) => {
         const next = repainted.get(page.index);
         if (!next) return page;
-        const { damage: _previous, ...kept } = page;
+        const { damage: _previous, uncropped, ...kept } = page;
+        // 页面本身变过（裁剪、撤销、转页）的话，裁没裁过要重新认
+        const same = change.pagesChanged || !uncropped ? kept : { ...kept, uncropped };
         const rest = page.objects.some((object) => gone.has(object.id))
-          ? { ...kept, objects: page.objects.filter((object) => !gone.has(object.id)) }
-          : kept;
+          ? { ...same, objects: page.objects.filter((object) => !gone.has(object.id)) }
+          : same;
         return next.rect && page.revision !== undefined
           ? { ...rest, revision: next.revision, damage: { since: page.revision, rect: next.rect } }
           : { ...rest, revision: next.revision };

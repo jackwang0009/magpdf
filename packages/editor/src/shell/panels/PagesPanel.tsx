@@ -1,13 +1,5 @@
 import { Icon } from '@magpdf/ui';
-import {
-  useEffect,
-  useId,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  useSyncExternalStore,
-} from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { DragEvent, HTMLAttributes, KeyboardEvent, MouseEvent } from 'react';
 import { ptToMm } from '../../geometry';
 import { format, t } from '../../i18n';
@@ -15,7 +7,6 @@ import { activeDocument, editorStore, useEditorStore } from '../../store/editorS
 import type { PageSnapshot } from '../../document/types';
 import { overlayOnlyDetail } from '../DocumentBanner';
 import { useEditorHost } from '../editorHost';
-import type { EditorHost } from '../editorHost';
 import {
   deletePages,
   extractPages,
@@ -32,30 +23,15 @@ import type { PageTarget } from '../pageActions';
 import { useShellCommands } from '../shellContext';
 import { ContextMenu, ContextMenuItem } from './ContextMenu';
 import { PanelFrame, PanelMenuButton } from './PanelFrame';
-import { ThumbnailLoader } from './thumbnails';
-import type { ThumbnailKey } from './thumbnails';
+import { loaderFor, thumbnailFrame, useThumbnail } from './thumbnails';
+import type { ThumbnailLoader } from './thumbnails';
 
-/** 缩略图框（CSS 像素）和一行的高度。行高固定，虚拟列表按它算哪些行在眼前。 */
-const THUMB_WIDTH = 96;
-const THUMB_HEIGHT = 128;
+/** 一行的高度（缩略图框加页号那一行）。行高固定，虚拟列表按它算哪些行在眼前。 */
 const ROW_HEIGHT = 168;
 /** 眼前之外上下各多画几行，滚动时不露白 */
 const OVERSCAN = 3;
 /** 量不出高度（测试环境）时画多少行 */
 const FALLBACK_ROWS = 20;
-
-const loaders = new WeakMap<EditorHost, ThumbnailLoader>();
-
-function loaderFor(host: EditorHost | null): ThumbnailLoader | null {
-  const fetch = host?.pageThumbnail?.bind(host);
-  if (!host || !fetch) return null;
-  let loader = loaders.get(host);
-  if (!loader) {
-    loader = new ThumbnailLoader(fetch);
-    loaders.set(host, loader);
-  }
-  return loader;
-}
 
 interface PageMenu {
   readonly documentId: string;
@@ -526,25 +502,8 @@ function PageRow({
   readonly onContextMenu: (event: MouseEvent) => void;
 }) {
   const label = format(t.pages.row, { n: page.index + 1 });
-  const fits = page.width > 0 && page.height > 0;
-  const scale = fits ? Math.min(THUMB_WIDTH / page.width, THUMB_HEIGHT / page.height) : 1;
-  const frame = fits
-    ? { width: Math.max(4, page.width * scale), height: Math.max(4, page.height * scale) }
-    : { width: THUMB_WIDTH, height: THUMB_HEIGHT };
-  const ratio = typeof window === 'undefined' ? 1 : window.devicePixelRatio || 1;
-  const key: ThumbnailKey = {
-    documentId,
-    page: page.index,
-    revision: page.revision ?? 0,
-    width: Math.round(frame.width * ratio),
-    height: Math.round(frame.height * ratio),
-  };
-  const { documentId: keyDoc, page: keyPage, revision, width, height } = key;
-  const url = useSyncExternalStore(loader?.subscribe ?? noSubscribe, () => loader?.get(key));
-  useEffect(() => {
-    if (!loader) return undefined;
-    return loader.want({ documentId: keyDoc, page: keyPage, revision, width, height });
-  }, [loader, keyDoc, keyPage, revision, width, height]);
+  const frame = thumbnailFrame(page);
+  const url = useThumbnail(loader, documentId, page);
 
   const flags: string[] = [];
   if (scan) flags.push(recognizing ? t.pages.scanRecognizing : t.pages.scan);
@@ -609,8 +568,4 @@ const PAGE_DRAG_TYPE = 'application/x-magpdf-pages';
 /** 这几页挪到第 `to` 页跟没挪一样：本来就挨着、从第 `to` 页开始。 */
 function isInPlace(chosen: readonly number[], to: number): boolean {
   return chosen.every((page, i) => page === to + i);
-}
-
-function noSubscribe(): () => void {
-  return () => undefined;
 }

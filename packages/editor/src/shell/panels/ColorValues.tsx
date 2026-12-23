@@ -9,6 +9,7 @@ import {
 } from '../../document/colors';
 import type { AppColor, Channel, ColorMode } from '../../document/colors';
 import { format, t } from '../../i18n';
+import { keepSliderKeys } from '../sliderKeys';
 import { ColorInput, StyleNumberField } from './StyleFields';
 
 export interface ColorValuesProps {
@@ -118,20 +119,6 @@ export function ColorValues({ scope, color, blank, onPreview, onCommit }: ColorV
   );
 }
 
-/** 拖滑块时这些键是滑块自己的，不能让外壳当成挪对象、切换面板 */
-const SLIDER_KEYS = [
-  'ArrowLeft',
-  'ArrowRight',
-  'ArrowUp',
-  'ArrowDown',
-  'Home',
-  'End',
-  'PageUp',
-  'PageDown',
-  'Tab',
-  ' ',
-];
-
 function ChannelRow({
   channel,
   unit,
@@ -171,9 +158,7 @@ function ChannelRow({
         step={1}
         value={value ?? 0}
         onChange={(event) => onDrag(Number(event.target.value))}
-        onKeyDown={(event) => {
-          if (SLIDER_KEYS.includes(event.key)) event.stopPropagation();
-        }}
+        onKeyDown={keepSliderKeys}
       />
       <StyleNumberField
         label={channel.label}

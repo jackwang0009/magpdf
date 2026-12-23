@@ -1,3 +1,12 @@
+import { useEffect, useSyncExternalStore } from 'react';
+import type { PageSnapshot } from '../../document/types';
+import type { Size } from '../../geometry';
+import type { EditorHost } from '../editorHost';
+
+/** 缩略图框（CSS 像素）。页面面板和导航器要同样大小的图，同一张只要一次。 */
+export const THUMB_WIDTH = 96;
+export const THUMB_HEIGHT = 128;
+
 /** 宿主画缩略图的方法（{@link EditorHost.pageThumbnail}）。 */
 export type ThumbnailFetch = (
   documentId: string,
@@ -24,7 +33,7 @@ function keyOf(key: ThumbnailKey): string {
 }
 
 /**
- * 页面面板的缩略图：取回来的按 {@link ThumbnailKey} 缓存，最多留 `capacity` 张，最久没用的先丢。
+ * 页面面板和导航器的缩略图：取回来的按 {@link ThumbnailKey} 缓存，最多留 `capacity` 张，最久没用的先丢。
  * 同时最多 `limit` 个请求在路上；排着的后要的先取，滚动的时候眼前这几页先出来；行滚出去了就不要了。
  *
  * 页面改了（修订号变了）、新的那张还没取回来的时候，{@link get} 先给这一页上一张：缩略图不闪一下空白。
@@ -118,4 +127,51 @@ export class ThumbnailLoader {
       if (this.latest.get(entry.page) === oldest) this.latest.delete(entry.page);
     }
   }
+}
+
+const loaders = new WeakMap<EditorHost, ThumbnailLoader>();
+
+/** 这个宿主的缩略图加载器（页面面板和导航器共用）；没有宿主、宿主画不了缩略图时是 null。 */
+export function loaderFor(host: EditorHost | null): ThumbnailLoader | null {
+  const fetch = host?.pageThumbnail?.bind(host);
+  if (!host || !fetch) return null;
+  let loader = loaders.get(host);
+  if (!loader) {
+    loader = new ThumbnailLoader(fetch);
+    loaders.set(host, loader);
+  }
+  return loader;
+}
+
+/** 页面按比例放进缩略图框有多大（CSS 像素）；页面大小还不知道时是整个框。 */
+export function thumbnailFrame(page: Size): Size {
+  if (!(page.width > 0 && page.height > 0)) return { width: THUMB_WIDTH, height: THUMB_HEIGHT };
+  const scale = Math.min(THUMB_WIDTH / page.width, THUMB_HEIGHT / page.height);
+  return { width: Math.max(4, page.width * scale), height: Math.max(4, page.height * scale) };
+}
+
+function noSubscribe(): () => void {
+  return () => undefined;
+}
+
+/** 一页的缩略图（data URL），还没有时是 undefined。`wanted` 为 false（面板看不见）时不去要。 */
+export function useThumbnail(
+  loader: ThumbnailLoader | null,
+  documentId: string,
+  page: PageSnapshot,
+  wanted = true,
+): string | undefined {
+  const frame = thumbnailFrame(page);
+  const ratio = typeof window === 'undefined' ? 1 : window.devicePixelRatio || 1;
+  const index = page.index;
+  const revision = page.revision ?? 0;
+  const width = Math.round(frame.width * ratio);
+  const height = Math.round(frame.height * ratio);
+  const key: ThumbnailKey = { documentId, page: index, revision, width, height };
+  const url = useSyncExternalStore(loader?.subscribe ?? noSubscribe, () => loader?.get(key));
+  useEffect(() => {
+    if (!loader || !wanted) return undefined;
+    return loader.want({ documentId, page: index, revision, width, height });
+  }, [loader, wanted, documentId, index, revision, width, height]);
+  return url;
 }

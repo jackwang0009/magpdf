@@ -2014,3 +2014,75 @@ describe('切换标签页', () => {
     }
   });
 });
+
+describe('画布告诉面板的事', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('画布（不含标尺）的大小记在文档状态里，变了跟着改；藏起来时留着上一次的', () => {
+    const observers: (() => void)[] = [];
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        constructor(callback: () => void) {
+          observers.push(callback);
+        }
+        observe(): void {}
+        disconnect(): void {}
+      },
+    );
+    let size = { width: 900, height: 800 };
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(
+      () => ({ x: 0, y: 0, ...size }) as DOMRect,
+    );
+    const { store, controller } = mount();
+    const resized = () => observers.forEach((notify) => notify());
+    const published = () => store.getState().documents.doc!.viewportSize;
+    try {
+      expect(published()).toEqual(controller.viewport);
+      size = { width: 600, height: 500 };
+      resized();
+      expect(published()).toEqual(controller.viewport);
+      const withRulers = published()!;
+      store.setState({ showRulers: !store.getState().showRulers });
+      expect(published()).toEqual(controller.viewport);
+      expect(published()).not.toEqual(withRulers);
+      const shown = published();
+      size = { width: 0, height: 0 };
+      resized();
+      expect(published()).toEqual(shown);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it('指针挪得太密、这一帧没写上的位置，停下来以后补写一次', () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) =>
+      frames.push(callback),
+    );
+    vi.stubGlobal('cancelAnimationFrame', () => undefined);
+    const { store, container, controller } = mount();
+    const overlay = container.querySelector('.mg-canvas-overlay')!;
+    /** 指针挪到 `clientX`，然后在时间 `at` 画一帧 */
+    const move = (clientX: number, at: number) => {
+      overlay.dispatchEvent(new MouseEvent('pointermove', { clientX, clientY: 100 }));
+      for (const callback of frames.splice(0)) callback(at);
+    };
+    const x = () => store.getState().pointer!.x;
+    try {
+      move(100, 1000);
+      const first = x();
+      move(140, 1010);
+      expect(x()).toBe(first);
+      vi.advanceTimersByTime(33);
+      // 100% 时 40 个 CSS 像素是 30 pt
+      expect(x()).toBeCloseTo(first + 30, 6);
+    } finally {
+      controller.dispose();
+    }
+  });
+});

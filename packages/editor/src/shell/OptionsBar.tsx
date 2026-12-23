@@ -1,15 +1,17 @@
 import { Checkbox, Icon, IconButton, VerticalSeparator } from '@magpdf/ui';
 import type { ReactNode } from 'react';
-import { t } from '../i18n';
+import { format, t } from '../i18n';
 import { alignReason, distributeReason } from '../store/arrange';
 import { activeDocument, useEditorStore } from '../store/editorStore';
 import type { DocumentState } from '../store/editorStore';
 import type { CommandId } from '../tools/shortcuts';
 import { toolLabel } from '../tools/tools';
+import { useEditorHost } from './editorHost';
 import { EyedropperOptions } from './EyedropperOptions';
 import { MmField } from './MmField';
 import { NewTextFontPicker } from './NewTextFontPicker';
 import { NumberField } from './NumberField';
+import { pageAbilities, selectedPages } from './pageActions';
 import { RatioLock } from './RatioLock';
 import { ShapeOptions } from './ShapeOptions';
 import { useShellCommands } from './shellContext';
@@ -22,7 +24,7 @@ import type { BoxAxis } from './useSelectionBox';
  * 选项栏：与工具栏同一行（36px，方案 8.2），内容随工具变化。
  * 选择工具显示框选方式、对齐和分布、选区的 X、Y、W、H（mm，能改）；抓手、缩放显示缩放命令和比例；文字工具显示
  * 新建文字的字体和字号（和字符面板里新建文字的样式是同一份）；形状工具显示下一次画出来的样子；吸管显示吸到的颜色
- * 用到哪一样、上次吸到什么；其余工具给占位控件。自由变换中换成变换的那一套（《交互设计》2.2）。
+ * 用到哪一样、上次吸到什么；裁剪工具显示怎么用和“取消裁剪”。自由变换中换成变换的那一套（《交互设计》2.2）。
  */
 export function OptionsBar() {
   const commands = useShellCommands();
@@ -114,19 +116,41 @@ export function OptionsBar() {
           <SelectionFields doc={doc} />
         </>
       ) : null}
-      {tool !== 'select' &&
-      tool !== 'direct-select' &&
-      tool !== 'hand' &&
-      tool !== 'zoom' &&
-      tool !== 'text' &&
-      tool !== 'shape' &&
-      tool !== 'eyedropper' ? (
+      {tool === 'crop' ? (
         <>
-          <span className="mg-hint">{t.options.pendingToolHint}</span>
+          <CropOptions doc={doc} />
+          <VerticalSeparator />
           <SelectionFields doc={doc} />
         </>
       ) : null}
     </div>
+  );
+}
+
+/**
+ * 裁剪工具：“取消裁剪”（和“页面”菜单里的是同一条命令：页面面板里选中的页，没选过就是当前页）和一句怎么用。
+ * 知道没有裁过的页上按钮是灰的；别的页引擎没说裁没裁过，点了才知道。
+ */
+function CropOptions({ doc }: { readonly doc: DocumentState | undefined }) {
+  const commands = useShellCommands();
+  const host = useEditorHost();
+  const pages = doc ? selectedPages(doc) : [];
+  const uncropped = pages.every((index) => doc?.snapshot.pages[index]?.uncropped);
+  const blocked = !pageAbilities(host, doc?.snapshot.id).resetCrop || uncropped;
+  return (
+    <>
+      <button
+        type="button"
+        className="mg-option-button"
+        disabled={blocked}
+        onClick={() => commands.run('page.resetCrop')}
+      >
+        {pages.length > 1
+          ? format(t.pages.resetCropSome, { n: pages.length })
+          : t.menuItems.resetCrop}
+      </button>
+      <span className="mg-hint">{t.options.cropHint}</span>
+    </>
   );
 }
 

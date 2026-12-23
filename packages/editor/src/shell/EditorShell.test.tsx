@@ -1357,6 +1357,25 @@ describe('外壳：编辑文字时的按键', () => {
       }
     });
 
+    it('点图标条里的信息图标：同样做成右下组里的标签，不在右边另开一列', async () => {
+      const { store, restore } = await mountTextTool('doc', fontsHost());
+      try {
+        const groups = document.querySelectorAll('.dv-groupview').length;
+        const name = format(t.panelActions.openPanel, { name: t.panels.info });
+        const icon = document.querySelector<HTMLButtonElement>(
+          `.mg-strip-btn[aria-label="${name}"]`,
+        );
+        act(() => icon!.click());
+        await settle();
+        const panel = document.querySelector('.mg-info');
+        expect(panel!.closest('.dv-groupview')!.textContent).toContain(t.panels.layers);
+        expect(document.querySelectorAll('.dv-groupview')).toHaveLength(groups);
+        expect(store.getState().collapsedPanels).not.toContain('info');
+      } finally {
+        restore();
+      }
+    });
+
     it('模拟文档（宿主不认得）：打开字体面板说看不到字体', async () => {
       const { restore } = await mountTextTool('doc', undefined);
       try {

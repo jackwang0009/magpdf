@@ -1,0 +1,333 @@
+import { Fragment, useEffect, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
+import { colorName, hexToRgb } from '../../document/colors';
+import type { AppColor, PickedColorInfo } from '../../document/colors';
+import { componentName } from '../../document/components';
+import type { DocumentEditor } from '../../document/documentEditor';
+import { groupLabel } from '../../document/objectLabel';
+import { textStyleOf } from '../../document/textStyle';
+import type { PageObject, PageSnapshot } from '../../document/types';
+import { engineIds } from '../../engine/objectIds';
+import { ptToMm } from '../../geometry';
+import type { Rect } from '../../geometry';
+import { format, t } from '../../i18n';
+import { selectionFrame } from '../../store/arrange';
+import { activeDocument, useEditorStore } from '../../store/editorStore';
+import type { DocumentState } from '../../store/editorStore';
+import { selectedObjects } from '../../store/paint';
+import { cssPxPerPt } from '../../view/viewState';
+import { useEditorHost } from '../editorHost';
+import { PanelFrame } from './PanelFrame';
+import { useSelectionColors } from './useColorQueries';
+import { usePanelVisible } from './usePanelVisible';
+import type { PanelVisibility } from './usePanelVisible';
+
+/** 指针停住这么久（ms）才取它下面的颜色。 */
+export const CURSOR_COLOR_DELAY_MS = 200;
+
+/**
+ * 信息面板（方案 8.5）：光标坐标和光标下的颜色，选中对象的底层信息。只读，不改文档；面板看不见时什么也不查。
+ */
+export function InfoPanel({ api }: { readonly api?: PanelVisibility }) {
+  const visible = usePanelVisible(api);
+  return <PanelFrame className="mg-info">{visible ? <Info /> : null}</PanelFrame>;
+}
+
+function Info() {
+  const doc = useEditorStore(activeDocument);
+  const host = useEditorHost();
+  if (!doc) return <p className="mg-empty">{t.info.noDocument}</p>;
+  const editor = host?.documentEditor(doc.snapshot.id);
+  return (
+    <>
+      <CursorSection doc={doc} editor={editor} />
+      <ObjectSection doc={doc} editor={editor} />
+    </>
+  );
+}
+
+/** 一个键要取的东西：取到了、没取成。 */
+type Loaded<T> = { readonly value: T } | { readonly failed: true };
+
+/**
+ * `key` 变了重新 `load`，停 `delay` ms 才开始（这期间又变了就不取了）；只认现在这个键的结果。`key` 为 null 时不取。
+ * 还没有结果时是 null。
+ */
+function useLoaded<T>(key: string | null, load: () => Promise<T>, delay = 0): Loaded<T> | null {
+  const [state, setState] = useState<{ readonly key: string; readonly result: Loaded<T> } | null>(
+    null,
+  );
+  const latest = useRef(load);
+  latest.current = load;
+  useEffect(() => {
+    if (key === null) return undefined;
+    let live = true;
+    const run = () => {
+      latest.current().then(
+        (value) => {
+          if (live) setState({ key, result: { value } });
+        },
+        (error: unknown) => {
+          console.error('信息面板读取失败', error);
+          if (live) setState({ key, result: { failed: true } });
+        },
+      );
+    };
+    const timer = delay > 0 ? setTimeout(run, delay) : null;
+    if (timer === null) run();
+    return () => {
+      live = false;
+      if (timer !== null) clearTimeout(timer);
+    };
+  }, [key, delay]);
+  return state !== null && state.key === key ? state.result : null;
+}
+
+/** 一组“名字 值”。 */
+function Rows({ rows }: { readonly rows: readonly (readonly [string, ReactNode])[] }) {
+  return (
+    <dl className="mg-info-grid">
+      {rows.map(([name, value]) => (
+        <Fragment key={name}>
+          <dt>{name}</dt>
+          <dd>{value}</dd>
+        </Fragment>
+      ))}
+    </dl>
+  );
+}
+
+function Section({ title, children }: { readonly title: string; readonly children: ReactNode }) {
+  return (
+    <section className="mg-info-section" aria-label={title}>
+      <h3 className="mg-panel-caption">{title}</h3>
+      {children}
+    </section>
+  );
+}
+
+/** 一个长度（pt）写成“12.30 mm · 34.87 pt”。 */
+export function lengthText(pt: number): string {
+  return format(t.info.length, { mm: ptToMm(pt).toFixed(2), pt: pt.toFixed(2) });
+}
+
+/** 颜色的色彩空间和数值：RGB 写 0–255 和色值，别的照 {@link colorName}。 */
+function colorText(color: AppColor): string {
+  const rgb = color.original ? null : hexToRgb(color.hex);
+  return rgb
+    ? format(t.info.rgb, { values: rgb.join('/'), hex: color.hex.toUpperCase() })
+    : colorName(color);
+}
+
+function Swatch({ color, note }: { readonly color: AppColor; readonly note?: string }) {
+  return (
+    <span className="mg-info-color">
+      <span className="mg-colors-swatch" style={{ background: color.hex }} aria-hidden />
+      <span>{note ? `${colorText(color)}（${note}）` : colorText(color)}</span>
+    </span>
+  );
+}
+
+/** 光标在页面上的位置（相对所在页左上角，页外相对当前页）和它下面的颜色。 */
+function CursorSection({
+  doc,
+  editor,
+}: {
+  readonly doc: DocumentState;
+  readonly editor: DocumentEditor | undefined;
+}) {
+  const pointer = useEditorStore((s) => s.pointer);
+  const page = pointer ? doc.snapshot.pages[pointer.page] : undefined;
+  const inside =
+    pointer !== null &&
+    page !== undefined &&
+    pointer.x >= 0 &&
+    pointer.y >= 0 &&
+    pointer.x <= page.width &&
+    pointer.y <= page.height;
+  const scale = cssPxPerPt(doc.view.zoom) * (window.devicePixelRatio || 1);
+  const key =
+    inside && editor?.pickColor
+      ? `${doc.snapshot.id}|${doc.snapshot.version}|${pointer.page}|${pointer.x}|${pointer.y}|${scale}`
+      : null;
+  const picked = useLoaded<PickedColorInfo>(
+    key,
+    () => editor!.pickColor!(pointer!.page, { x: pointer!.x, y: pointer!.y }, scale),
+    CURSOR_COLOR_DELAY_MS,
+  );
+  let color: ReactNode = '—';
+  if (picked && 'value' in picked) {
+    const { color: seen, source } = picked.value;
+    color = <Swatch color={seen} note={t.info.sources[source]} />;
+  } else if (picked) {
+    color = t.info.unreadable;
+  }
+  return (
+    <Section title={t.info.cursor}>
+      <Rows
+        rows={[
+          [t.info.page, pointer ? format(t.pages.row, { n: pointer.page + 1 }) : '—'],
+          ['X', pointer ? lengthText(pointer.x) : '—'],
+          ['Y', pointer ? lengthText(pointer.y) : '—'],
+          [t.info.color, color],
+        ]}
+      />
+    </Section>
+  );
+}
+
+function frameRows(rect: Rect): (readonly [string, ReactNode])[] {
+  return [
+    ['X', lengthText(rect.x)],
+    ['Y', lengthText(rect.y)],
+    [t.info.width, lengthText(rect.width)],
+    [t.info.height, lengthText(rect.height)],
+  ];
+}
+
+function ObjectSection({
+  doc,
+  editor,
+}: {
+  readonly doc: DocumentState;
+  readonly editor: DocumentEditor | undefined;
+}) {
+  const objects = selectedObjects(doc.snapshot, doc.selection);
+  const [first] = objects;
+  if (!first) {
+    return (
+      <Section title={t.info.object}>
+        <p className="mg-empty">{t.info.noSelection}</p>
+      </Section>
+    );
+  }
+  if (objects.length > 1) {
+    const frame = selectionFrame(doc);
+    return (
+      <Section title={t.info.object}>
+        <Rows
+          rows={[
+            [t.info.count, format(t.properties.multiSelection, { n: objects.length })],
+            ...(frame && frame !== 'across' ? frameRows(frame.rect) : []),
+          ]}
+        />
+        {frame === 'across' ? <p className="mg-info-note">{t.info.acrossPages}</p> : null}
+      </Section>
+    );
+  }
+  return (
+    <Section title={t.info.object}>
+      <ObjectDetails
+        key={`${doc.snapshot.id}|${first.object.id}`}
+        doc={doc}
+        editor={editor}
+        page={first.page}
+        object={first.object}
+      />
+    </Section>
+  );
+}
+
+/** 种类；组件写是哪种组件。 */
+function kindText(object: PageObject): string {
+  const type = t.objectTypes[object.type];
+  if (object.component) return `${type} · ${componentName(object.component.kind)}`;
+  return object.componentKind ? `${type} · ${t.componentKinds[object.componentKind]}` : type;
+}
+
+/** 在页面上的层次：图层面板从上往下数的第几个（套打底图在不打印图层上）。 */
+function layerText(page: PageSnapshot, object: PageObject): string {
+  const n = page.index + 1;
+  if (object.backdrop) return format(t.info.backdropLayer, { page: n });
+  const at = page.objects.findIndex((entry) => entry.id === object.id);
+  return format(t.info.layer, {
+    page: n,
+    n: page.objects.length - at,
+    count: page.objects.length,
+  });
+}
+
+function ObjectDetails({
+  doc,
+  editor,
+  page,
+  object,
+}: {
+  readonly doc: DocumentState;
+  readonly editor: DocumentEditor | undefined;
+  readonly page: PageSnapshot;
+  readonly object: PageObject;
+}) {
+  const version = doc.snapshot.version;
+  const key = `${version}`;
+  /** 原有的文字、路径才有得读：组件由参数决定，别的对象没有填充描边 */
+  const plain = !object.component && (object.type === 'text' || object.type === 'path');
+  const text = plain && object.type === 'text';
+  const { colors } = useSelectionColors(
+    doc.snapshot.id,
+    editor,
+    plain ? [object.id] : [],
+    version,
+    doc.colorEpoch ?? 0,
+    true,
+  );
+  const detail = useLoaded(text && editor ? key : null, () => editor!.readText(object.id));
+  const fontName = detail && 'value' in detail ? detail.value?.font : undefined;
+  // 嵌入没嵌入在这一页的字体列表里按名字找
+  const fonts = useLoaded(
+    fontName !== undefined && editor?.documentFonts ? `${key}|${page.index}|${fontName}` : null,
+    () => editor!.documentFonts!([page.index]),
+  );
+
+  const [engineId] = engineIds([object.id]);
+  const rows: (readonly [string, ReactNode])[] = [
+    [t.info.kind, kindText(object)],
+    [t.info.id, engineId ?? object.id],
+    ...frameRows(object.bbox),
+  ];
+
+  if (text && detail) {
+    if ('failed' in detail || !detail.value) {
+      rows.push([t.info.font, t.info.unreadable]);
+    } else {
+      const { font, size } = detail.value;
+      rows.push([t.info.font, font || t.fonts.unnamed]);
+      rows.push([t.info.size, format(t.info.points, { n: Number(size.toFixed(2)) })]);
+      if (fonts) {
+        const states =
+          'value' in fonts
+            ? fonts.value
+                .flatMap((entry) => entry.fonts)
+                .filter((entry) => entry.name === font)
+                .map((entry) => t.fonts.state[entry.state])
+            : [];
+        rows.push([
+          t.info.embedded,
+          states.length ? [...new Set(states)].join('、') : t.info.unreadable,
+        ]);
+      }
+    }
+  }
+  if (object.component?.kind === 'text') {
+    const style = textStyleOf(object.component.values);
+    rows.push([t.info.font, style.font || t.info.autoFont]);
+    rows.push([t.info.size, format(t.info.points, { n: style.size })]);
+  }
+  const info = colors?.[0];
+  if (info) {
+    const paint = (color: AppColor | null) => (color ? <Swatch color={color} /> : t.info.noPaint);
+    rows.push([t.properties.fill, paint(info.fill)]);
+    rows.push([t.properties.stroke, paint(info.stroke)]);
+  }
+  // 像素和分辨率只有置入的图片有；文件里原有的图片现有接口读不到
+  if (object.image) {
+    const { pixelWidth, pixelHeight, dpi } = object.image;
+    rows.push([t.info.pixels, format(t.info.pixelSize, { w: pixelWidth, h: pixelHeight })]);
+    rows.push([t.info.resolution, format(t.info.dpi, { n: Math.round(dpi) })]);
+  }
+  if (object.groups?.length) {
+    rows.push([t.info.group, object.groups.map(groupLabel).join(' › ')]);
+  }
+  rows.push([t.info.layerName, layerText(page, object)]);
+  return <Rows rows={rows} />;
+}

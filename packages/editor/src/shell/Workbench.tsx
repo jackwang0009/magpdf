@@ -3,7 +3,6 @@ import { DockviewReact } from 'dockview-react';
 import type { DockviewApi, DockviewReadyEvent, IDockviewPanelProps } from 'dockview-react';
 import 'dockview-react/dist/styles/dockview.css';
 import './shell.css';
-import { t } from '../i18n';
 import { editorStore } from '../store/editorStore';
 import type { EditorStore } from '../store/editorStore';
 import { TileCanvas } from '../canvas/TileCanvas';
@@ -15,10 +14,12 @@ import { ColorPanel } from './panels/ColorPanel';
 import { ComponentsPanel, ComponentStrip } from './panels/ComponentsPanel';
 import { FillPanel } from './panels/FillPanel';
 import { FontsPanel } from './panels/FontsPanel';
+import { InfoPanel } from './panels/InfoPanel';
 import { LayersPanel } from './panels/LayersPanel';
+import { NavigatorPanel } from './panels/NavigatorPanel';
 import { PagesPanel } from './panels/PagesPanel';
 import { ParagraphPanel } from './panels/ParagraphPanel';
-import { CollapsedStrip, HistoryPanel, PlaceholderPanel } from './panels/PlaceholderPanels';
+import { CollapsedStrip, HistoryPanel } from './panels/PlaceholderPanels';
 import { useShellCommands } from './shellContext';
 import { PropertiesPanel } from './panels/PropertiesPanel';
 import { RecognitionPanel } from './panels/RecognitionPanel';
@@ -72,9 +73,9 @@ const COMPONENTS: Record<string, React.FunctionComponent<IDockviewPanelProps>> =
   layers: LayersPanel,
   pages: PagesPanel,
   history: HistoryPanel,
-  navigator: () => <PlaceholderPanel name={t.panels.navigator} />,
+  navigator: NavigatorPanel,
   swatches: ColorPanel,
-  info: () => <PlaceholderPanel name={t.panels.info} />,
+  info: InfoPanel,
   recognition: RecognitionPanel,
   fonts: FontsPanel,
   strip: ComponentStrip,

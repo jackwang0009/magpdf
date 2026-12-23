@@ -9,7 +9,8 @@
 #      models/ 里清单 default 集的模型和字典齐全且 SHA-256 对得上、ONNX Runtime 文件齐全、
 #      找得到 VC++ 运行库（随编译工具装的可再分发文件，放在程序旁边，用户不用另外装）；
 #   2. 编界面（vite）、引擎（magpdf-engine.exe）、桌面程序（magpdf-desktop.exe，带 tauri/custom-protocol）；
-#   3. 生成第三方许可声明 THIRD-PARTY-NOTICES.txt（scripts/generate-notices.mjs）；
+#   3. 生成第三方许可声明 THIRD-PARTY-NOTICES.txt（scripts/generate-notices.mjs）和用户手册 user-manual.html
+#      （scripts/generate-manual.mjs，由 docs/用户手册.md 生成，帮助 >「用户手册」打开它）；
 #   4. 把要装进去的文件摆进暂存目录 target\installer\staging\，核对 pdfium.dll 和 third_party/pdfium-prebuilt 的是同一份；
 #   5. 用 Tauri 打包（tauri bundle，只出 NSIS），安装包复制到 target\installer\MagPDF-<版本>-setup.exe；
 #   6. 打印安装包的路径、大小、SHA-256，和装进去的每个文件的大小。
@@ -222,6 +223,10 @@ Write-Step '生成第三方许可声明'
 $notices = Join-Path $installerDir 'THIRD-PARTY-NOTICES.txt'
 Invoke-Native 'node' @('scripts\generate-notices.mjs', '--out', $notices) 'build-notices.log'
 
+Write-Step '生成用户手册'
+$manual = Join-Path $installerDir 'user-manual.html'
+Invoke-Native 'node' @('scripts\generate-manual.mjs', '--out', $manual) 'build-manual.log'
+
 # --- 第 3 部分：摆暂存目录 -------------------------------------------------------------------------------------
 Write-Step '摆暂存目录 target\installer\staging'
 if (Test-Path -LiteralPath $staging) {
@@ -244,6 +249,7 @@ Add-Staged $engineExe 'magpdf-engine.exe'
 Add-Staged $builtDll 'pdfium.dll'
 foreach ($name in $vcRuntimeNames) { Add-Staged (Join-Path $VcRedistDir $name) $name }
 Add-Staged $notices 'THIRD-PARTY-NOTICES.txt'
+Add-Staged $manual 'user-manual.html'
 Add-Staged $manifestPath 'models\manifest.json'
 foreach ($relative in $wanted.Keys) {
     $local = 'models\' + ($relative -replace '/', '\')
@@ -285,6 +291,7 @@ $resources[(Join-Path $staging 'magpdf-engine.exe')] = 'magpdf-engine.exe'
 $resources[(Join-Path $staging 'pdfium.dll')] = 'pdfium.dll'
 foreach ($name in $vcRuntimeNames) { $resources[(Join-Path $staging $name)] = $name }
 $resources[(Join-Path $staging 'THIRD-PARTY-NOTICES.txt')] = 'THIRD-PARTY-NOTICES.txt'
+$resources[(Join-Path $staging 'user-manual.html')] = 'user-manual.html'
 $resources[(Join-Path $staging 'models')] = 'models'
 $bundleSection = [ordered]@{ resources = $resources }
 if ($SignCommand) { $bundleSection['windows'] = [ordered]@{ signCommand = $SignCommand } }

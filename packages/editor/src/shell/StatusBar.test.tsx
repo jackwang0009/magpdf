@@ -32,16 +32,15 @@ afterEach(() => {
   act(() => editorStore.getState().setStatusMessage(null));
 });
 
-function render() {
+// 状态栏只在点按钮时才用到命令，多数用例只看画出来的样子
+function render(commands: Partial<ShellCommands> = {}, devTools?: boolean) {
   container = document.createElement('div');
   document.body.append(container);
   root = createRoot(container);
-  // 状态栏只在点按钮时才用到命令，这里只看画出来的样子
-  const commands = {} as ShellCommands;
   act(() =>
     root!.render(
-      <ShellContext.Provider value={commands}>
-        <StatusBar />
+      <ShellContext.Provider value={commands as ShellCommands}>
+        <StatusBar {...(devTools === undefined ? {} : { devTools })} />
       </ShellContext.Provider>,
     ),
   );
@@ -238,5 +237,33 @@ describe('状态栏：任务进度', () => {
     expect(progress()?.textContent).toBe(`正在优化 3/12…${t.batch.stop}`);
     act(() => progress()!.querySelector('button')!.click());
     expect(cancelled).toEqual([7]);
+  });
+});
+
+describe('状态栏：开发用的按钮', () => {
+  const buttons = () => [...container!.querySelectorAll<HTMLButtonElement>('button')];
+
+  it('打包出来的程序里没有帧时间和性能基准两个按钮', () => {
+    render();
+    expect(buttons()).toHaveLength(0);
+    expect(container!.textContent).not.toContain(t.status.frameStatsOff);
+    expect(container!.textContent).not.toContain(t.menuItems.benchmark);
+  });
+
+  it('开发版里有，点了分别开帧时间统计、跑基准', () => {
+    const calls: string[] = [];
+    render(
+      {
+        toggleFrameStats: () => calls.push('stats'),
+        runBenchmark: () => calls.push('benchmark'),
+      },
+      true,
+    );
+    const [stats, benchmark] = buttons();
+    expect(stats!.textContent).toBe(t.status.frameStatsOff);
+    expect(benchmark!.textContent).toBe(t.menuItems.benchmark);
+    act(() => stats!.click());
+    act(() => benchmark!.click());
+    expect(calls).toEqual(['stats', 'benchmark']);
   });
 });

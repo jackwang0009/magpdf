@@ -183,6 +183,11 @@ export interface PageSnapshot {
    * 不能移动、缩放、删除。`reason` 是引擎给的具体原因，供排查用；给用户看的说法由界面统一写。
    */
   readonly overlayOnly?: { readonly reason: string };
+  /**
+   * 为 true 表示知道这一页现在没有裁剪（这次打开里取消过裁剪，或者引擎说没什么可取消的）。引擎给的页面信息里
+   * 没有整页多大（MediaBox），别的时候裁没裁过不知道。
+   */
+  readonly uncropped?: boolean;
 }
 
 export interface DocumentSnapshot {

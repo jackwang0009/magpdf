@@ -16,6 +16,7 @@ mod dropped_files;
 mod export;
 mod host;
 mod leftover;
+mod manual;
 mod optimize;
 mod original_image;
 mod password;

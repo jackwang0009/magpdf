@@ -57,15 +57,6 @@ export function HistoryPanel() {
   );
 }
 
-/** 还没做的面板（导航器、信息）的占位。 */
-export function PlaceholderPanel({ name }: { readonly name: string }) {
-  return (
-    <PanelFrame>
-      <p className="mg-empty">{format(t.placeholder.panel, { name })}</p>
-    </PanelFrame>
-  );
-}
-
 /**
  * 右侧 32px 图标条：显示折叠到条里的面板，点击把面板浮到右侧。
  * 作为 dockview 面板挂在固定宽度的组里。

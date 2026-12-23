@@ -61,6 +61,7 @@ fn main() {
             "diagnostics_export",
             "reveal_diagnostics",
             "log_ui_error",
+            "open_manual",
         ]));
     if let Err(error) = tauri_build::try_build(attributes) {
         panic!("tauri-build 失败：{error:#}");

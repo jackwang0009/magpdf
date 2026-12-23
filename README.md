@@ -77,7 +77,7 @@ Windows 安装包（NSIS，装给当前用户，不要管理员权限；Windows 
 `SOURCE.txt` 里是 `flavor=mag`）和 `models/` 里的默认识别模型（`models/fetch-models.ps1`）：
 
 ```powershell
-# 检查前提 → 编界面、引擎、桌面程序 → 生成 THIRD-PARTY-NOTICES.txt → 把要装的文件摆进 target\installer\staging\ → 打 NSIS 包。
+# 检查前提 → 编界面、引擎、桌面程序 → 生成 THIRD-PARTY-NOTICES.txt 和 user-manual.html → 把要装的文件摆进 target\installer\staging\ → 打 NSIS 包。
 # 输出 target\installer\MagPDF-<版本>-setup.exe，最后打印大小、SHA-256 和每个装进去的文件的大小。约 2–3 分钟；
 # 第一次要联网，Tauri 会把 NSIS 下载到 %LOCALAPPDATA%\tauri\NSIS。没有签名时会警告（SmartScreen 会拦未签名的安装包）。
 powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1

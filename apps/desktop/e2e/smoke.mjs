@@ -263,6 +263,50 @@ async function dragPreviewReady(page) {
 }
 
 /**
+ * 导航器（右下组的标签）和信息面板（右侧图标条）：缩略图和视口框画出来；滑块推到底画布放大，点缩略图的右下角画布跟着
+ * 挪，再回到原处；点一个对象，信息面板写出它的种类。开发用的“运行性能基准”在打包出来的程序里看不见。
+ */
+async function checkNavigatorAndInfo(page) {
+  await page.locator('.dv-tab', { hasText: '导航器' }).click();
+  const thumbnail = page.locator('.mg-navigator-page');
+  await thumbnail.locator('img').waitFor({ timeout: 10_000 });
+  await page.locator('.mg-navigator-box').waitFor({ timeout: 5_000 });
+  const view = () =>
+    page.evaluate(() => {
+      const { store } = window.__magpdf;
+      const state = store.getState();
+      return state.documents[state.activeDocumentId].view;
+    });
+  // 整页都看得见时点哪里都不用挪：先放大
+  const original = await view();
+  await page.locator('.mg-navigator-slider').fill('1000');
+  const before = await view();
+  assert.ok(before.zoom > original.zoom, `推导航器的滑块，画布没有放大：${JSON.stringify(before)}`);
+  const box = await thumbnail.boundingBox();
+  await page.mouse.click(box.x + box.width - 4, box.y + box.height - 4);
+  const moved = await view();
+  assert.ok(
+    moved.x > before.x && moved.y > before.y && moved.zoom === before.zoom,
+    `点导航器的右下角，画布没有往右下挪：${JSON.stringify({ before, moved })}`,
+  );
+  await page.evaluate((to) => window.__magpdf.controller().setView(to), original);
+
+  await page.getByRole('button', { name: '打开信息面板' }).click();
+  const info = page.locator('.mg-info');
+  await info.waitFor({ timeout: 5_000 });
+  const target = await pickTarget(page);
+  await page.mouse.click(target.x, target.y);
+  await info.getByText('种类', { exact: true }).waitFor({ timeout: 5_000 });
+  const lines = (await info.locator('dt').allTextContents()).length;
+  const width = (await info.boundingBox()).width;
+  assert.ok(width >= 200, `信息面板太窄，看不清：${width}`);
+  await page.screenshot({ path: join(outDir, 'smoke-panels.png') });
+  await page.keyboard.press('Escape');
+  assert.equal(await page.getByRole('button', { name: '运行性能基准' }).count(), 0);
+  return { infoLines: lines };
+}
+
+/**
  * 量拖动时的帧间隔（《P0 技术验证计划》V04）：按住对象不停地挪 DRAG_MS 毫秒，页面里每一帧记一个时间。
  * 最后回到原处松手，没有位移，文档不变。
  */
@@ -678,6 +722,7 @@ async function main() {
     result.edit = await checkEditing(page);
     // 文档已经撤销回原样：再按住同一个对象拖一阵（默认两秒），量帧间隔
     result.drag = await measureDrag(page);
+    result.panels = await checkNavigatorAndInfo(page);
 
     // 6. 关掉标签页，文档从界面上消失。改过的那一份先问要不要保存（《交互设计》9.1），选“不保存”
     for (let left = 2; left > 0; left--) {

@@ -607,6 +607,18 @@ describe('菜单栏：帮助', () => {
     expect(run).toEqual(['help.diagnostics', 'help.about']);
   });
 
+  it('“用户手册”：主进程打得开时能点，没有时灰着', () => {
+    const run: string[] = [];
+    const view = openHelpMenu({ ...engineHost, openManual: () => Promise.resolve() }, run);
+    expect(item(view, t.menuItems.manual).disabled).toBe(false);
+    act(() => item(view, t.menuItems.manual).click());
+    expect(run).toEqual(['help.manual']);
+    act(() => root?.unmount());
+    container?.remove();
+    const without = openHelpMenu(engineHost, run);
+    expect(item(without, t.menuItems.manual).disabled).toBe(true);
+  });
+
   it('宿主没有诊断包、没有宿主：导出灰着点了没反应；“关于”用替身，照样能点', () => {
     for (const host of [engineHost, null]) {
       const run: string[] = [];
@@ -1181,5 +1193,50 @@ describe('菜单栏：对象 → 变换、对齐', () => {
     );
     expect(item(view, t.menuItems.undo).disabled).toBe(false);
     expect(item(view, t.menuItems.redo).disabled).toBe(true);
+  });
+});
+
+describe('菜单栏：开发用的两项', () => {
+  function openViewMenu(devTools: boolean, run: string[]): HTMLDivElement {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    const commands = {
+      run: (command: string) => {
+        run.push(command);
+        return true;
+      },
+    } as unknown as ShellCommands;
+    act(() =>
+      root!.render(
+        <ShellContext.Provider value={commands}>
+          <EditorHostContext.Provider value={engineHost}>
+            <MenuBar workspace="freight" showRulers showFrameStats devTools={devTools} />
+          </EditorHostContext.Provider>
+        </ShellContext.Provider>,
+      ),
+    );
+    const menu = [...container.querySelectorAll<HTMLButtonElement>('.mg-menu')].find(
+      (button) => button.textContent === t.menu.view,
+    )!;
+    act(() => menu.click());
+    return container;
+  }
+
+  it('打包出来的程序里视图菜单没有帧时间统计和性能基准', () => {
+    const view = openViewMenu(false, []);
+    expect(item(view, t.menuItems.frameStats)).toBeUndefined();
+    expect(item(view, t.menuItems.benchmark)).toBeUndefined();
+    // 别的项照旧
+    expect(item(view, t.menuItems.grid)).toBeDefined();
+  });
+
+  it('开发版里两项都在，点了交给外壳', () => {
+    const run: string[] = [];
+    const view = openViewMenu(true, run);
+    // showFrameStats 开着：打着勾
+    expect(item(view, t.menuItems.frameStats).querySelector('.mg-menu-check svg')).not.toBeNull();
+    act(() => item(view, t.menuItems.benchmark).click());
+    expect(run).toEqual(['window.benchmark']);
   });
 });

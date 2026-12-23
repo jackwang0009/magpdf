@@ -27,8 +27,10 @@ export function statusMessageMs(text: string, withAction = false): number {
   return Math.min(STATUS_MESSAGE_MAX_MS, Math.max(STATUS_MESSAGE_MS, byLength));
 }
 
-/** 状态栏 22px：页码、页面尺寸、光标坐标（mm）、选区数量、帧时间（开发开关）。 */
-export function StatusBar() {
+/**
+ * 状态栏 22px：页码、页面尺寸、光标坐标（mm）、选区数量。开发版（`devTools`）另有帧时间开关和性能基准两个按钮。
+ */
+export function StatusBar({ devTools = false }: { readonly devTools?: boolean }) {
   const commands = useShellCommands();
   const doc = useEditorStore(activeDocument);
   const pointer = useEditorStore((s) => s.pointer);
@@ -166,26 +168,30 @@ export function StatusBar() {
           })}
         </span>
       ) : null}
-      <button
-        type="button"
-        className={`mg-status-btn${showFrameStats ? ' mg-on' : ''}`}
-        onClick={() => commands.toggleFrameStats()}
-        title={t.menuItems.frameStats}
-      >
-        {running
-          ? t.status.benchmarkRunning
-          : stats
-            ? format(t.status.frameStats, {
-                p50: formatMs(stats.intervalP50),
-                p95: formatMs(stats.intervalP95),
-                work95: formatMs(stats.workP95),
-                n: stats.samples,
-              })
-            : t.status.frameStatsOff}
-      </button>
-      <button type="button" className="mg-status-btn" onClick={() => commands.runBenchmark()}>
-        {t.menuItems.benchmark}
-      </button>
+      {devTools ? (
+        <>
+          <button
+            type="button"
+            className={`mg-status-btn${showFrameStats ? ' mg-on' : ''}`}
+            onClick={() => commands.toggleFrameStats()}
+            title={t.menuItems.frameStats}
+          >
+            {running
+              ? t.status.benchmarkRunning
+              : stats
+                ? format(t.status.frameStats, {
+                    p50: formatMs(stats.intervalP50),
+                    p95: formatMs(stats.intervalP95),
+                    work95: formatMs(stats.workP95),
+                    n: stats.samples,
+                  })
+                : t.status.frameStatsOff}
+          </button>
+          <button type="button" className="mg-status-btn" onClick={() => commands.runBenchmark()}>
+            {t.menuItems.benchmark}
+          </button>
+        </>
+      ) : null}
     </footer>
   );
 }

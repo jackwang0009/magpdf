@@ -144,6 +144,8 @@ export function createEngineHost(): EngineSession | null {
     diagnosticsExport: (attachDocId) =>
       invoke<DiagnosticsExportResult>('diagnostics_export', { attachDocId }),
     revealDiagnostics: () => invoke('reveal_diagnostics'),
+    // 用户手册装在程序旁边，主进程自己找，界面不传路径
+    openManual: () => invoke('open_manual'),
     // 用户点了窗口的关闭按钮：主进程先不关，等外壳问过要不要保存。先回一声“收到了”，不然主进程过几秒就直接关
     exitRequests: (listener) => {
       const unlisten = listen('close-requested', () => {

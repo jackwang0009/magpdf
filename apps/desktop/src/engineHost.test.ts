@@ -55,6 +55,21 @@ describe('优化保存的两个主进程命令', () => {
   });
 });
 
+describe('打开用户手册的主进程命令', () => {
+  it('命令名照接口约定，不带参数', async () => {
+    const calls: unknown[] = [];
+    bridge.invoke.mockImplementation((command, args) => {
+      calls.push([command, args]);
+      return Promise.resolve(null);
+    });
+    createEngineHost();
+    calls.length = 0;
+
+    await bridge.options!.openManual!();
+    expect(calls).toEqual([['open_manual', undefined]]);
+  });
+});
+
 describe('导出原图的两个主进程命令', () => {
   it('命令名和参数照接口约定', async () => {
     const calls: unknown[] = [];

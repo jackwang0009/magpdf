@@ -10,6 +10,8 @@ import type { PageObject } from '../document/types';
 import { mmToPt } from '../geometry';
 import { format, t } from '../i18n';
 import { editorStore } from '../store/editorStore';
+import { EditorHostContext } from './editorHost';
+import type { EditorHost } from './editorHost';
 import { OptionsBar } from './OptionsBar';
 import { ShellContext } from './shellContext';
 import type { ShellCommands } from './shellContext';
@@ -345,7 +347,7 @@ describe('选项栏：吸管', () => {
     render();
     selectTool('eyedropper');
     expect(container!.textContent).toContain(t.colors.eyedropperHint);
-    expect(container!.textContent).not.toContain(t.options.pendingToolHint);
+    expect(container!.textContent).not.toContain(t.options.cropHint);
     expect(roleButton(t.properties.fill).getAttribute('aria-pressed')).toBe('true');
     act(() => roleButton(t.properties.stroke).click());
     expect(editorStore.getState().paintRole).toBe('stroke');
@@ -374,15 +376,15 @@ describe('选项栏：文字工具', () => {
     selectTool('text');
     expect(sizeBox()!.value).toBe('12');
     expect(container!.textContent).toContain(t.options.textToolHint);
-    expect(container!.textContent).not.toContain(t.options.pendingToolHint);
+    expect(container!.textContent).not.toContain(t.options.cropHint);
     expect(container!.textContent).toContain('pt');
 
     selectTool('select');
     expect(sizeBox()).toBeNull();
-    // 还没做的工具（裁剪）照旧是占位提示
     selectTool('crop');
     expect(sizeBox()).toBeNull();
-    expect(container!.textContent).toContain(t.options.pendingToolHint);
+    expect(container!.textContent).toContain(t.options.cropHint);
+    expect(container!.textContent).not.toContain(t.options.textToolHint);
   });
 
   it('写一个范围里的数：立刻存进 store，新建文字用它；换了工具再回来还记着', () => {
@@ -564,5 +566,73 @@ describe('选项栏：文字工具的字体', () => {
       fontBox()!.dispatchEvent(event);
     });
     expect(event.defaultPrevented).toBe(true);
+  });
+});
+
+describe('选项栏：裁剪', () => {
+  afterEach(() => act(() => editorStore.getState().closeDocument('crop-doc')));
+
+  /** 引擎打开的两页文档；`uncropped` 是知道没有裁过的页。 */
+  function renderCrop(uncropped: readonly number[] = [], host: Partial<EditorHost> = {}) {
+    act(() => {
+      editorStore.getState().openDocument({
+        id: 'crop-doc',
+        name: '测试.pdf',
+        dirty: false,
+        version: 0,
+        pages: [0, 1].map((index) => ({
+          index,
+          width: 600,
+          height: 800,
+          objects: [],
+          ...(uncropped.includes(index) ? { uncropped: true } : {}),
+        })),
+      });
+    });
+    const run = vi.fn(() => true);
+    const value = {
+      openDocument: () => Promise.resolve(),
+      tileProvider: () => undefined,
+      documentEditor: () => ({}),
+      onNotice: () => () => undefined,
+      resetCropBox: () => Promise.resolve(true),
+      ...host,
+    } as unknown as EditorHost;
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    act(() =>
+      root!.render(
+        <ShellContext.Provider value={{ run } as unknown as ShellCommands}>
+          <EditorHostContext.Provider value={value}>
+            <OptionsBar />
+          </EditorHostContext.Provider>
+        </ShellContext.Provider>,
+      ),
+    );
+    selectTool('crop');
+    return { run };
+  }
+
+  it('一句怎么用，“取消裁剪”交给“页面”菜单里的同一条命令', () => {
+    const { run } = renderCrop();
+    expect(container!.textContent).toContain(t.options.cropHint);
+    const reset = textButton(t.menuItems.resetCrop);
+    expect(reset.disabled).toBe(false);
+    act(() => reset.click());
+    expect(run).toHaveBeenCalledWith('page.resetCrop');
+  });
+
+  it('当前页知道没裁过时灰着；页面面板里还选了别的页就又能点，写着几页', () => {
+    renderCrop([0]);
+    expect(textButton(t.menuItems.resetCrop).disabled).toBe(true);
+    act(() => editorStore.getState().setPageSelection('crop-doc', [0, 1]));
+    const several = textButton(format(t.pages.resetCropSome, { n: 2 }));
+    expect(several.disabled).toBe(false);
+  });
+
+  it('宿主不能取消裁剪、没有宿主打开的修改入口时灰着', () => {
+    renderCrop([], { documentEditor: () => undefined });
+    expect(textButton(t.menuItems.resetCrop).disabled).toBe(true);
   });
 });
