@@ -24,7 +24,7 @@ use tauri::WebviewWindow;
 
 use crate::app::Shell;
 use crate::export;
-use crate::save_location::{document_stem, invalid, open_document};
+use crate::save_location::{document_stem, invalid};
 
 /// “打开文件夹”最多记最近几次写出的文件。
 const MAX_WRITTEN: usize = 50;
@@ -72,27 +72,21 @@ pub(crate) async fn export_original(
     shell: &Shell,
     params: ExportOriginalParams,
 ) -> Result<Option<OriginalExported>, RpcError> {
-    let docs = shell.docs();
-    let doc = open_document(&docs, params.doc_id)?;
-    // 引擎重启之后文档编号重新分配：记下现在是哪个引擎进程，对话框关掉时对一下
-    let engine = shell.supervisor.engine_pid();
+    // 问引擎、等用户选位置之后还要再请引擎动手：认住文档（[`crate::doc_pin`]）
+    let (pin, doc) = shell.pin(params.doc_id)?;
     let question = ObjImageSourceParams {
         doc_id: params.doc_id,
         id: params.id,
     };
     let source = ask_engine(shell, method::OBJ_IMAGE_SOURCE, &question).await?;
-    let name = default_name(doc, source.format);
-    let chosen = export::ask_image_file(&window, doc, "导出原图", name, source.format).await?;
+    let name = default_name(&doc, source.format);
+    let chosen = export::ask_image_file(&window, &doc, "导出原图", name, source.format).await?;
     let Some(chosen) = chosen else {
         return Ok(None);
     };
-    // 对话框开着的工夫里，文档可能关了，引擎可能重启过（文档编号重新分配，同一个号可能成了别的文档；进程号也可能
-    // 被系统再用，所以连路径一起对），也可能又打开了别的文件（下面查位置要用现在的清单）
+    // 对话框开着的工夫里，文档可能关了、引擎可能重启过；也可能又打开了别的文件，下面查位置要用现在的清单
+    shell.still(&pin)?;
     let docs = shell.docs();
-    let still = open_document(&docs, params.doc_id)?;
-    if shell.supervisor.engine_pid() != engine || still.path != doc.path {
-        return Err(ErrorCode::EngineRestarted.error());
-    }
     let path = export::image_file(&shell.templates, &docs, chosen, source.format)?;
     let order = ObjExportImageParams {
         doc_id: params.doc_id,

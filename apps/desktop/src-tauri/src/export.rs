@@ -23,9 +23,7 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 
 use crate::app::Shell;
 use crate::batch_job::{self, JobResult};
-use crate::save_location::{
-    check_location, document_stem, invalid, open_document, single_file, start_beside,
-};
+use crate::save_location::{check_location, document_stem, invalid, single_file, start_beside};
 use crate::template_library::TemplateLibrary;
 use crate::{printing, reveal};
 
@@ -57,11 +55,13 @@ pub(crate) async fn export_images(
     check_params(&params)?;
     let only = visible_only(&params)?;
     let shell = app.state::<Shell>();
+    // 等用户选完位置才请引擎写快照：认住文档（[`crate::doc_pin`]）
+    let (pin, doc) = shell.pin(params.doc_id)?;
     let docs = shell.docs();
-    let doc = open_document(&docs, params.doc_id)?;
-    let Some(target) = choose_target(&window, &shell, &docs, doc, &params).await? else {
+    let Some(target) = choose_target(&window, &shell, &docs, &doc, &params).await? else {
         return Ok(None);
     };
+    shell.still(&pin)?;
 
     // 只导出几个对象时，它们在快照里排第几也靠 `page.extract` 的 `hidden` 问
     let ids = only.clone().unwrap_or_else(|| params.hidden.clone());
@@ -92,7 +92,7 @@ pub(crate) async fn export_images(
     };
 
     // 文件名到起任务前才定：离写文件越近，中间冒出同名文件的机会越小
-    let (files, name) = output_files(target, doc, &params)?;
+    let (files, name) = output_files(target, &doc, &params)?;
     let source = scratch.source();
     let spec = JobSpec::ExportImages {
         source: source.to_string_lossy().into_owned(),

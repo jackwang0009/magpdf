@@ -5,6 +5,7 @@
  *   保存：进度按页报，`job.done` 带原来和优化后的大小，优化后小得多；选一次只能用一次；开着的文档和原文件不变，放
  *   快照的临时目录删掉了 → 界面直接调 `doc.writeCopy` 被拒 → 另起一次打开优化出来的那一份：两页，导出的图和原来那份
  *   （带着没存的修改）逐字节一样 → 选到正开着的文档上报错；已签名、加密的文档 `doc.open` 带着标记，选地方时就报错。
+ *   另外：选好地方以后引擎重启了（文档编号重新分配），`optimize_save` 报 1002、不写文件，重新选一次能存。
  *
  * 先构建发布版（步骤见 smoke.mjs 开头），再运行：
  *   node apps/desktop/e2e/optimize-save.mjs
@@ -31,6 +32,7 @@ import {
   connect,
   engineRequest,
   engineTry,
+  enginePid,
   invokeTry,
   launchApp,
   repo,
@@ -345,7 +347,58 @@ async function openTheResult(expected) {
   }
 }
 
+/** 选好地方之后、存之前引擎重启：旧编号可能是别的文档了，不能照着存。 */
+async function restartBetweenTheSteps() {
+  const folder = join(scratch, '重启');
+  mkdirSync(folder);
+  const files = ['甲.pdf', '乙.pdf'].map((name) => join(folder, name));
+  for (const file of files) writeFileSync(file, original);
+  const target = join(folder, '乙-优化.pdf');
+  const { app, port } = await launchApp(appBin, files, {
+    scratch,
+    env: { MAGPDF_OPTIMIZE_OUTPUT: target },
+  });
+  let browser;
+  try {
+    let page;
+    ({ browser, page } = await connect(port));
+    await tilesSettled(page, 1);
+    await watchJobs(page);
+    const { docId } = await docOf(page, '乙.pdf');
+    const chosen = await invokeTry(page, 'choose_optimize_path', { docId });
+    assert.equal(chosen.ok, true, JSON.stringify(chosen));
+
+    const pid = enginePid(app.pid);
+    assert.ok(pid, '找到引擎进程');
+    process.kill(pid);
+    await page.waitForSelector('.mg-notice', { timeout: 15_000 });
+    await tilesSettled(page, 1);
+
+    const stale = await invokeTry(page, 'optimize_save', { docId });
+    assert.equal(stale.err?.code, 1002, JSON.stringify(stale));
+    const forgotten = await invokeTry(page, 'optimize_save', { docId });
+    assert.match(forgotten.err?.message ?? '', /还没有选好/, JSON.stringify(forgotten));
+    assert.ok(!existsSync(target), '没有写出文件');
+
+    const fresh = await docOf(page, '乙.pdf');
+    const again = await invokeTry(page, 'choose_optimize_path', { docId: fresh.docId });
+    assert.equal(again.ok, true, JSON.stringify(again));
+    const started = await invokeTry(page, 'optimize_save', { docId: fresh.docId });
+    assert.ok(started.ok, `optimize_save：${JSON.stringify(started.err)}`);
+    const events = await jobEnd(page, started.ok.jobId);
+    assert.equal(events.at(-1).method, 'job.done', JSON.stringify(events));
+    assert.ok(statSync(target).size < original.length / 2);
+    for (const file of files) assert.ok(readFileSync(file).equals(original), '原文件没有动');
+    summary.restart = stale.err.code;
+  } finally {
+    await browser?.close().catch(() => undefined);
+    app.kill();
+    await sleep(500);
+  }
+}
+
 const expected = await optimizeWithUnsavedChanges();
+await restartBetweenTheSteps();
 await openTheResult(expected);
 console.log(JSON.stringify(summary));
 await cleanUp(scratch);

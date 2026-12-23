@@ -1957,6 +1957,24 @@ describe('EngineSession：删除页面', () => {
     expect(notices.at(-1)?.message).toBe(format(t.host.extractFailed, { reason: '磁盘满了' }));
   });
 
+  it('插入、提取时选文件的工夫里引擎重启过：说一声没有做成，不是什么反应也没有', async () => {
+    const restarted = () =>
+      Promise.reject({ code: ERROR_CODE.E_ENGINE_RESTARTED, message: '处理过程中引擎重启' });
+    const { engine, session, notices } = await attached({
+      insertPagesFromFile: restarted,
+      extractPages: restarted,
+    });
+    expect(await session.insertPagesFromFile!('engine-1', 4)).toBe(false);
+    expect(await session.extractPages!('engine-1', [0])).toBe(false);
+    const said = [t.host.insertRestarted, t.host.extractRestarted];
+    expect(notices.map((notice) => notice.message)).toEqual(said);
+    // 正在重启时点的（还没弹对话框）也说
+    engine.transport.emit(EVENT.ENGINE_RESTARTING, {});
+    expect(await session.insertPagesFromFile!('engine-1', 4)).toBe(false);
+    expect(await session.extractPages!('engine-1', [0])).toBe(false);
+    expect(notices.map((notice) => notice.message)).toEqual([...said, ...said]);
+  });
+
   it('doc.changed 没带页面列表时自己问一遍', async () => {
     const { engine, session, snapshot } = await attached();
     const whole = () =>
@@ -2580,6 +2598,50 @@ describe('EngineSession：打印', () => {
       t.print.unavailable,
     );
     expect(calls.preview).toHaveLength(1);
+  });
+
+  it('预览、条码检查碰上引擎重启：等文档重新载入了用新的编号再问一次；载不回来照常报错', async () => {
+    const lost = { code: ERROR_CODE.E_ENGINE_RESTARTED, message: '处理过程中引擎重启' };
+    const asked: number[] = [];
+    let broken = true;
+    const answer = <T>(docId: number, value: T): Promise<T> => {
+      asked.push(docId);
+      return broken ? Promise.reject(lost) : Promise.resolve(value);
+    };
+    const checked = { barcodes: [] } as unknown as PrintCheck;
+    const { options } = printOptions();
+    const { engine, session } = await attached({
+      ...options,
+      printPreview: ({ docId }) => answer(docId, preview),
+      printCheck: ({ docId }) => answer(docId, checked),
+    });
+    const print = session.print!;
+    // 引擎先报了错，重启的事件后到
+    const first = Promise.all([
+      print.preview('engine-1', 0, settings, 340),
+      print.check!('engine-1', 0, settings),
+    ]);
+    await flush();
+    engine.transport.emit(EVENT.ENGINE_RESTARTING, {});
+    // 重启途中问的
+    const second = print.preview('engine-1', 1, settings, 340);
+    await flush();
+    expect(asked).toEqual([1, 1]);
+    broken = false;
+    const [restored] = engine.restart([{ name: '提单.pdf', pages: fourPages() }]);
+    engine.transport.emit(EVENT.ENGINE_RESTORED, { docIds: [restored!.docId], docs: [restored!] });
+    expect(await first).toEqual([preview, checked]);
+    expect(await second).toEqual(preview);
+    expect(asked).toEqual([1, 1, restored!.docId, restored!.docId, restored!.docId]);
+
+    // 引擎起不来：不会一直等着
+    engine.transport.emit(EVENT.ENGINE_RESTARTING, {});
+    const third = expect(print.preview('engine-1', 0, settings, 340)).rejects.toThrow(
+      t.print.unavailable,
+    );
+    await flush();
+    engine.transport.emit(EVENT.ENGINE_FAILED, { message: '起不来' });
+    await third;
   });
 
   it('开始打印：页序号换成 pageId（顺序和重复照给的），状态栏先按页数记进度，引擎报了份数之后换成它报的', async () => {

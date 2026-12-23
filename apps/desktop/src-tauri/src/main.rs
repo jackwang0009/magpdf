@@ -11,6 +11,7 @@ mod app;
 mod batch_job;
 mod console;
 mod diagnostics;
+mod doc_pin;
 mod dropped_files;
 mod export;
 mod host;

@@ -1668,6 +1668,9 @@ export const zhCN = {
     saveFailed: '无法保存“{name}”：{reason}',
     extracted: '已把 {n} 页提取到“{name}”',
     extractFailed: '提取页面失败：{reason}',
+    /** 选文件的工夫里引擎重启过：没有做，要用户再来一次 */
+    extractRestarted: '提取页面没有做成：引擎刚刚重启过，请再提取一次',
+    insertRestarted: '插入页面没有做成：引擎刚刚重启过，请再插入一次',
     signedNoSave:
       '本文档已签名。为了不让签名失效，修改只能追加在文件末尾，这份文档做不到（例如加了密），所以没有保存。',
     engineRestored: '引擎出了问题，已经自动重新启动，文档也重新载入了。撤销记录已清空。',

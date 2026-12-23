@@ -8,9 +8,7 @@
 //!
 //! [`OUTPUT_ENV`] 有值时不弹对话框（测试用）。不能存到开着的文档上、模板库和草稿目录。日志里不记路径和文件名。
 
-use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
 
 use magpdf_ipc::messages::{
     DocInfo, DocWriteCopyParams, DocWriteCopyResult, ErrorCode, JobKind, JobSpec, OptimizeStarted,
@@ -21,34 +19,10 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 use crate::app::Shell;
 use crate::batch_job::{self, JobResult};
 use crate::printing;
-use crate::save_location::{
-    check_location, document_stem, invalid, open_document, single_file, start_beside,
-};
+use crate::save_location::{check_location, document_stem, invalid, single_file, start_beside};
 
 /// 测试用：设了这个环境变量就不弹对话框，直接写到它指的文件。平时不用设。
 pub(crate) const OUTPUT_ENV: &str = "MAGPDF_OPTIMIZE_OUTPUT";
-
-/// 优化保存选好了还没存的地方（docId → 路径）。再选一次换掉上一次的；存的时候取走。
-#[derive(Debug, Default)]
-pub(crate) struct ChosenPaths(Mutex<HashMap<u32, PathBuf>>);
-
-impl ChosenPaths {
-    fn choose(&self, doc_id: u32, path: PathBuf) -> Result<(), RpcError> {
-        self.0
-            .lock()
-            .map_err(|_| ErrorCode::Internal.error())?
-            .insert(doc_id, path);
-        Ok(())
-    }
-
-    fn take(&self, doc_id: u32) -> Result<PathBuf, RpcError> {
-        self.0
-            .lock()
-            .map_err(|_| ErrorCode::Internal.error())?
-            .remove(&doc_id)
-            .ok_or_else(|| invalid("还没有选好优化保存的地方"))
-    }
-}
 
 /// 命令 `choose_optimize_path`：先看文档能不能优化保存，再弹“另存为”，选好的地方记下来给 [`optimize_save`] 用，
 /// 返回 `true`；用户取消返回 `false`。路径不交给界面。
@@ -58,13 +32,15 @@ pub(crate) async fn choose_optimize_path(
     doc_id: u32,
 ) -> Result<bool, RpcError> {
     let shell = app.state::<Shell>();
+    let (pin, doc) = shell.pin(doc_id)?;
+    check_document(&doc)?;
     let docs = shell.docs();
-    let doc = open_document(&docs, doc_id)?;
-    check_document(doc)?;
-    let Some(file) = choose_target(&window, &shell, &docs, doc).await? else {
+    let Some(file) = choose_target(&window, &shell, &docs, &doc).await? else {
         return Ok(false);
     };
-    shell.optimize_paths.choose(doc_id, file)?;
+    // 对话框开着的工夫里引擎重启过就现在报错，界面不用接着写文字层
+    shell.still(&pin)?;
+    shell.optimize_paths.choose(pin, file)?;
     Ok(true)
 }
 
@@ -76,9 +52,13 @@ pub(crate) async fn optimize_save(
     doc_id: u32,
 ) -> Result<OptimizeStarted, RpcError> {
     let shell = app.state::<Shell>();
-    let file = shell.optimize_paths.take(doc_id)?;
+    let (file, doc) =
+        shell
+            .optimize_paths
+            .take(doc_id, "还没有选好优化保存的地方", |pin| {
+                shell.still(pin)
+            })?;
     let docs = shell.docs();
-    let doc = open_document(&docs, doc_id)?;
     // 选完到这里之间可能又打开了别的文件（拖进窗口），不能把它换掉
     check_location(&shell.templates, &docs, &file, true)?;
 
@@ -95,7 +75,7 @@ pub(crate) async fn optimize_save(
     let copy: DocWriteCopyResult = serde_json::from_value(value).map_err(|e| {
         ErrorCode::Internal.error_with(format!("doc.writeCopy 的返回值看不懂：{e}"))
     })?;
-    let before = size_before(doc, copy.bytes);
+    let before = size_before(&doc, copy.bytes);
     let source = scratch.source();
     let spec = JobSpec::Optimize {
         source: source.to_string_lossy().into_owned(),
@@ -214,18 +194,6 @@ mod tests {
         let error = check_document(&info).unwrap_err();
         assert_eq!(error.code, ErrorCode::Unsupported.code());
         assert_eq!(error.message, "加密的文档不能优化保存");
-    }
-
-    #[test]
-    fn a_chosen_place_is_used_once_and_the_last_choice_wins() {
-        let chosen = ChosenPaths::default();
-        assert!(chosen.take(1).is_err());
-        chosen.choose(1, PathBuf::from("a.pdf")).unwrap();
-        chosen.choose(2, PathBuf::from("b.pdf")).unwrap();
-        chosen.choose(1, PathBuf::from("c.pdf")).unwrap();
-        assert_eq!(chosen.take(1).unwrap(), PathBuf::from("c.pdf"));
-        assert!(chosen.take(1).unwrap_err().message.contains("还没有选好"));
-        assert_eq!(chosen.take(2).unwrap(), PathBuf::from("b.pdf"));
     }
 
     #[test]

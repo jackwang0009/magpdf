@@ -50,13 +50,15 @@
 //! - 网页消息（字符串，内容是 `{"magpdfDroppedFiles": token}`，不是命令）：用户把 PDF 拖进窗口，页面把文件连同这条
 //!   消息一起发给主进程，主进程取出文件的真实路径、交给引擎打开（[`crate::dropped_files`]）。
 //!
+//! 引擎重启以后文档编号重新分配：上面这些命令里，中间要等别的事（对话框、问打印机、界面写文字层）的，先认住文档、
+//! 请引擎动手前核对，记着用户选好的地方时连文档一起记（[`crate::doc_pin`]），免得对着另一份文档做。
+//!
 //! 主进程到界面有三个 Tauri 事件。[`ENGINE_EVENT`]，载荷是 `{ method, params }`：引擎推送的事件原样转发
 //! （打开了共享缓冲区时 `render.tileReady` 多带一个 `sharedBuffer`，见 [`push_tile`]）；
 //! 引擎重启时主进程自己发 `engine.restarting`、`engine.restored`、`engine.failed`；任务进程的进度和结果也走它
 //!（`job.progress`、`job.done`、`job.failed`）。`files-dropped`（[`crate::dropped_files`]）：拖进窗口的那些 PDF
 //! 打开的结果。[`PASSWORD_EVENT`]，载荷是 `{ token, name }`：有一份文档等着输密码。
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -86,6 +88,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::batch_job::{self, Jobs};
 use crate::diagnostics;
+use crate::doc_pin::{ChosenPaths, DocPin, Generation};
 use crate::dropped_files;
 use crate::export;
 use crate::leftover::{self, Held, HeldList, Leftover, RecoverableDocument};
@@ -139,10 +142,12 @@ pub(crate) struct Shell {
     exit_confirmed: AtomicBool,
     /// 界面收到了这一次的关窗请求。
     close_acknowledged: AtomicBool,
-    /// 另存为时用户选好的地方（docId → 路径），存的时候取走（[`choose_save_path`]）。
-    chosen_paths: Mutex<HashMap<u32, PathBuf>>,
+    /// 另存为时用户选好的地方，存的时候取走（[`choose_save_path`]）。
+    chosen_paths: ChosenPaths,
     /// 优化保存选好的地方（[`choose_optimize_path`]），和另存为的分开记。
-    pub(crate) optimize_paths: optimize::ChosenPaths,
+    pub(crate) optimize_paths: ChosenPaths,
+    /// 引擎换过几回，认住文档用（[`Shell::pin`]）。
+    generation: Generation,
     /// 导出原图写出过的文件（“打开文件夹”用），路径一直在主进程手里。
     pub(crate) originals: original_image::Written,
     /// 用户选的套打底图文件（[`overlay_pick_base`]），读得出来才记下。
@@ -394,6 +399,24 @@ impl Shell {
             .lock()
             .map(|docs| docs.clone())
             .unwrap_or_default()
+    }
+
+    /// 认住开着的这份文档（[`crate::doc_pin`]）：要等别的事才请引擎动手的命令开头调一次，返回认住的东西和这份文档
+    /// 现在的样子。没开着报 3005，引擎正在重启报 1002。
+    pub(crate) fn pin(&self, doc_id: u32) -> Result<(DocPin, DocInfo), RpcError> {
+        let docs = self.docs();
+        let (pin, doc) = self
+            .generation
+            .pin(doc_id, self.supervisor.engine_pid(), &docs)?;
+        Ok((pin, doc.clone()))
+    }
+
+    /// 认住的还是那份文档时返回它现在的样子，动手前调。引擎换过报 1002，文档关掉了报 3005。
+    pub(crate) fn still(&self, pin: &DocPin) -> Result<DocInfo, RpcError> {
+        let docs = self.docs();
+        self.generation
+            .still(pin, self.supervisor.engine_pid(), &docs)
+            .cloned()
     }
 
     /// 用户选过的套打底图文件。
@@ -926,18 +949,16 @@ async fn choose_save_path(
     shell: State<'_, Shell>,
     doc_id: u32,
 ) -> Result<bool, RpcError> {
-    let current = shell.docs().into_iter().find(|doc| doc.doc_id == doc_id);
+    let (pin, current) = shell.pin(doc_id)?;
     let mut dialog = rfd::AsyncFileDialog::new()
         .set_title("另存为")
         .add_filter("PDF 文档", &["pdf"])
+        .set_file_name(&current.title)
         .set_parent(&window);
-    if let Some(current) = &current {
-        dialog = dialog.set_file_name(&current.title);
-        if current.draft != Some(true)
-            && let Some(dir) = Path::new(&current.path).parent()
-        {
-            dialog = dialog.set_directory(dir);
-        }
+    if current.draft != Some(true)
+        && let Some(dir) = Path::new(&current.path).parent()
+    {
+        dialog = dialog.set_directory(dir);
     }
     let Some(file) = dialog.save_file().await else {
         return Ok(false);
@@ -950,11 +971,9 @@ async fn choose_save_path(
         return Err(ErrorCode::InvalidArgument.error_with("请在模板库和草稿目录之外保存"));
     }
     magpdf_diag::scrub::note_private_path(&path);
-    shell
-        .chosen_paths
-        .lock()
-        .map_err(|_| ErrorCode::Internal.error())?
-        .insert(doc_id, path);
+    // 对话框开着的工夫里引擎重启过就现在报错，界面不用接着写文字层
+    shell.still(&pin)?;
+    shell.chosen_paths.choose(pin, path)?;
     Ok(true)
 }
 
@@ -965,12 +984,11 @@ async fn save_to_chosen_path(
     shell: State<'_, Shell>,
     doc_id: u32,
 ) -> Result<DocSaveResult, RpcError> {
-    let path = shell
+    let (path, _) = shell
         .chosen_paths
-        .lock()
-        .map_err(|_| ErrorCode::Internal.error())?
-        .remove(&doc_id)
-        .ok_or_else(|| ErrorCode::InvalidArgument.error_with("还没有选好另存为的地方"))?;
+        .take(doc_id, "还没有选好另存为的地方", |pin| {
+            shell.still(pin)
+        })?;
     let value = shell
         .supervisor
         .request(
@@ -1011,15 +1029,13 @@ async fn insert_pages_dialog(
     base_version: u32,
     at: u32,
 ) -> Result<Option<Value>, RpcError> {
+    let (pin, current) = shell.pin(doc_id)?;
     let mut dialog = rfd::AsyncFileDialog::new()
         .set_title("插入页面")
         .add_filter("PDF 文档", &["pdf"])
         .set_parent(&window);
-    if let Some(dir) = shell
-        .docs()
-        .into_iter()
-        .find(|doc| doc.doc_id == doc_id && doc.draft != Some(true))
-        .and_then(|doc| Path::new(&doc.path).parent().map(Path::to_path_buf))
+    if current.draft != Some(true)
+        && let Some(dir) = Path::new(&current.path).parent()
     {
         dialog = dialog.set_directory(dir);
     }
@@ -1027,6 +1043,8 @@ async fn insert_pages_dialog(
         return Ok(None);
     };
     magpdf_diag::scrub::note_private_path(file.path());
+    // 选文件的工夫里引擎可能重启过
+    shell.still(&pin)?;
     let params = json!({
         "docId": doc_id,
         "baseVersion": base_version,
@@ -1051,23 +1069,20 @@ async fn extract_pages_dialog(
     doc_id: u32,
     page_ids: Vec<u32>,
 ) -> Result<Option<PageExtractResult>, RpcError> {
-    let docs = shell.docs();
-    let current = docs.iter().find(|doc| doc.doc_id == doc_id);
+    let (pin, current) = shell.pin(doc_id)?;
+    let stem = Path::new(&current.title).file_stem().map_or_else(
+        || current.title.clone(),
+        |s| s.to_string_lossy().into_owned(),
+    );
     let mut dialog = rfd::AsyncFileDialog::new()
         .set_title("提取页面")
         .add_filter("PDF 文档", &["pdf"])
+        .set_file_name(format!("{stem}-提取.pdf"))
         .set_parent(&window);
-    if let Some(current) = current {
-        let stem = Path::new(&current.title).file_stem().map_or_else(
-            || current.title.clone(),
-            |s| s.to_string_lossy().into_owned(),
-        );
-        dialog = dialog.set_file_name(format!("{stem}-提取.pdf"));
-        if current.draft != Some(true)
-            && let Some(dir) = Path::new(&current.path).parent()
-        {
-            dialog = dialog.set_directory(dir);
-        }
+    if current.draft != Some(true)
+        && let Some(dir) = Path::new(&current.path).parent()
+    {
+        dialog = dialog.set_directory(dir);
     }
     let Some(file) = dialog.save_file().await else {
         return Ok(None);
@@ -1079,10 +1094,13 @@ async fn extract_pages_dialog(
     if shell.templates.protects(&path) {
         return Err(ErrorCode::InvalidArgument.error_with("请在模板库和草稿目录之外保存"));
     }
-    if docs.iter().any(|doc| Path::new(&doc.path) == path) {
+    // 查现在的清单：对话框开着的工夫里可能又打开了别的文件
+    if shell.docs().iter().any(|doc| Path::new(&doc.path) == path) {
         return Err(ErrorCode::InvalidArgument.error_with("这份文件正开着，请换一个文件名"));
     }
     magpdf_diag::scrub::note_private_path(&path);
+    // 选位置的工夫里引擎可能重启过
+    shell.still(&pin)?;
     let value = shell
         .supervisor
         .request(
@@ -1463,13 +1481,18 @@ async fn forward_events(app: AppHandle, mut events: UnboundedReceiver<HostEvent>
                 }
                 (method, params)
             }
-            HostEvent::Restarting => (event::ENGINE_RESTARTING.to_owned(), json!({})),
+            HostEvent::Restarting => {
+                // 旧的文档编号从这时起作废（[`crate::doc_pin`]）
+                app.state::<Shell>().generation.restarting();
+                (event::ENGINE_RESTARTING.to_owned(), json!({}))
+            }
             HostEvent::Restored { restored } => {
                 // 有打开密码的引擎开不出来，用记着的密码补开；补开时引擎又没了就等下一次
                 let Some(restored) = app.state::<Shell>().reopen_protected(restored).await else {
                     continue;
                 };
                 app.state::<Shell>().replace_docs(restored.clone());
+                app.state::<Shell>().generation.restored();
                 let payload = EngineRestored {
                     doc_ids: restored.iter().map(|doc| doc.doc_id).collect(),
                     docs: restored,
@@ -1667,8 +1690,9 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
         leftover: Mutex::new(leftover),
         exit_confirmed: AtomicBool::new(false),
         close_acknowledged: AtomicBool::new(false),
-        chosen_paths: Mutex::new(HashMap::new()),
-        optimize_paths: optimize::ChosenPaths::default(),
+        chosen_paths: ChosenPaths::default(),
+        optimize_paths: ChosenPaths::default(),
+        generation: Generation::default(),
         originals: original_image::Written::default(),
         overlay_base: Mutex::new(None),
         log_dir: Some(log_dir),

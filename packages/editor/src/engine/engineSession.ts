@@ -495,6 +495,8 @@ interface EngineDocument {
   pagesVersion: number;
   /** 等页面列表排到某一版的（删页之后的应答可能比 `doc.changed` 先到） */
   pageWaiters: { readonly version: number; readonly resolve: () => void }[];
+  /** 引擎重启后重新载入过几回 */
+  restores: number;
   /** 修改命令排着队一条一条发：后一条要带上前一条之后的版本号 */
   queue: Promise<void>;
   /**
@@ -1320,7 +1322,8 @@ export class EngineSession implements EditorHost {
 
   /**
    * 从文件插入页面：排在这份文档的修改命令后面（对话框开着时别的修改等着），主进程弹对话框、让引擎插入，等新的
-   * 页面列表到了才完成。用户取消、失败时得到 false；失败照常提示。
+   * 页面列表到了才完成。用户取消、失败时得到 false；失败照常提示，碰上引擎重启也说一声没有做成（文件已经选了，
+   * 只看见“引擎重启”的提示不知道要再来一次）。
    */
   private insertFromFile(
     documentId: string,
@@ -1335,11 +1338,8 @@ export class EngineSession implements EditorHost {
         try {
           const docId = document.docId;
           if (docId === null) {
-            const restarting: RpcError = {
-              code: ERROR_CODE.E_ENGINE_RESTARTED,
-              message: '处理过程中引擎重启',
-            };
-            throw restarting;
+            this.notify('error', t.host.insertRestarted);
+            return;
           }
           const result = await pick(docId, document.version, at);
           if (!result) return;
@@ -1347,6 +1347,9 @@ export class EngineSession implements EditorHost {
           await this.pagesAt(document, result.version);
           inserted =
             this.documents.get(document.id) === document && document.pagesVersion >= result.version;
+        } catch (error) {
+          if (!isEngineRestarted(error)) throw error;
+          this.notify('error', t.host.insertRestarted);
         } finally {
           done(inserted);
         }
@@ -1356,7 +1359,7 @@ export class EngineSession implements EditorHost {
 
   /**
    * 提取页面：排在这份文档的修改命令后面（存的是改完的样子），主进程弹对话框、让引擎存成新文件。成功了状态栏
-   * 说一声，失败弹提示；用户取消、失败时得到 false。
+   * 说一声，失败（包括碰上引擎重启）弹提示；用户取消、失败时得到 false。
    */
   /**
    * 排在这份文档已经提交的修改后面问引擎，问的是改完的样子（批量生成的模板、拆分和打印的页面）。文档不在了、
@@ -1460,13 +1463,33 @@ export class EngineSession implements EditorHost {
     width: number,
     preview: NonNullable<EngineSessionOptions['printPreview']>,
   ): Promise<PrintPreview> {
-    const [pageId] = this.pageIdsOf(documentId, [page]) ?? [];
-    if (pageId === undefined) return Promise.reject(new Error(t.print.unavailable));
-    return this.afterEdits(
-      documentId,
-      (docId) => preview({ docId, pageId, settings, width, ...this.hiddenParam(documentId) }),
-      t.print.unavailable,
-    );
+    return this.askAgainAfterRestart(documentId, () => {
+      const [pageId] = this.pageIdsOf(documentId, [page]) ?? [];
+      if (pageId === undefined) return Promise.reject(new Error(t.print.unavailable));
+      return this.afterEdits(
+        documentId,
+        (docId) => preview({ docId, pageId, settings, width, ...this.hiddenParam(documentId) }),
+        t.print.unavailable,
+      );
+    });
+  }
+
+  /**
+   * 只读的询问（打印预览、打印前的条码检查）碰上引擎重启时，等文档重新载入了再问一次，免得对话框停在错误上。
+   * `ask` 里现取页编号：重启后编号是新的。文档没载回来（关掉了、引擎起不来）时照常报错。
+   */
+  private async askAgainAfterRestart<T>(documentId: string, ask: () => Promise<T>): Promise<T> {
+    const document = this.documents.get(documentId);
+    const restores = document?.restores;
+    try {
+      return await ask();
+    } catch (error) {
+      if (!document) throw error;
+      const restored = document.restores !== restores;
+      if (!restored && document.docId !== null && !isEngineRestarted(error)) throw error;
+      if (!restored) await this.pagesAt(document, Infinity);
+      return ask();
+    }
   }
 
   /**
@@ -1479,9 +1502,11 @@ export class EngineSession implements EditorHost {
     settings: PrintSettings | null,
     check: NonNullable<EngineSessionOptions['printCheck']>,
   ): Promise<PrintCheck> {
-    const [pageId] = this.pageIdsOf(documentId, [page]) ?? [];
-    if (pageId === undefined) return Promise.reject(new Error(t.print.unavailable));
-    return this.askCheck(documentId, pageId, settings, check);
+    return this.askAgainAfterRestart(documentId, () => {
+      const [pageId] = this.pageIdsOf(documentId, [page]) ?? [];
+      if (pageId === undefined) return Promise.reject(new Error(t.print.unavailable));
+      return this.askCheck(documentId, pageId, settings, check);
+    });
   }
 
   private askCheck(
@@ -1806,7 +1831,10 @@ export class EngineSession implements EditorHost {
       this.enqueue(document, [], async () => {
         try {
           const docId = document.docId;
-          if (docId === null) return;
+          if (docId === null) {
+            this.notify('error', t.host.extractRestarted);
+            return;
+          }
           const result = await save(
             docId,
             chosen.map((page) => page.pageId),
@@ -1817,8 +1845,12 @@ export class EngineSession implements EditorHost {
             .getState()
             .setStatusMessage(format(t.host.extracted, { n: chosen.length, name: result.title }));
         } catch (error) {
-          if (isEngineRestarted(error)) return;
-          this.notify('error', format(t.host.extractFailed, { reason: describeError(error) }));
+          this.notify(
+            'error',
+            isEngineRestarted(error)
+              ? t.host.extractRestarted
+              : format(t.host.extractFailed, { reason: describeError(error) }),
+          );
         } finally {
           done(extracted);
         }
@@ -2023,6 +2055,7 @@ export class EngineSession implements EditorHost {
       pages: pagesOf(snapshot),
       pagesVersion: snapshot.version,
       pageWaiters: [],
+      restores: 0,
       queue: Promise.resolve(),
       selectWhenListed: null,
       history: 'idle',
@@ -4081,6 +4114,8 @@ export class EngineSession implements EditorHost {
         void this.onRestored(event.params as EngineRestored);
         break;
       case EVENT.ENGINE_FAILED:
+        // 不会再有 engine.restored 了：等着它的不用再等
+        for (const document of this.documents.values()) this.releasePageWaiters(document, true);
         this.notify(
           'error',
           format(t.host.engineFailed, { reason: (event.params as EngineFailed).message }),
@@ -4341,6 +4376,7 @@ export class EngineSession implements EditorHost {
         document.version = snapshot.version;
         document.pages = pagesOf(snapshot);
         document.pagesVersion = snapshot.version;
+        document.restores++;
         this.releasePageWaiters(document, true);
         fromBackup ||= match.unsaved;
         this.store

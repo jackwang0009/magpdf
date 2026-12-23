@@ -122,6 +122,8 @@ pub(crate) async fn print_preview(
     params: PrintPreviewParams,
 ) -> Result<PrintPreview, RpcError> {
     check_settings(&params.settings).map_err(invalid_settings)?;
+    // 问打印机可能要等一阵，之后才请引擎画：认住文档（[`crate::doc_pin`]）
+    let (pin, _) = shell.pin(params.doc_id)?;
     let settings = params.settings.clone();
     let geometry = blocking(move || os::geometry(&settings)).await?;
     let settings = params.settings;
@@ -139,6 +141,7 @@ pub(crate) async fn print_preview(
         width: params.width,
         hidden: params.hidden,
     };
+    shell.still(&pin)?;
     let value = shell
         .supervisor
         .request(
@@ -197,6 +200,8 @@ pub(crate) async fn print_check(
     shell: &Shell,
     params: PrintCheckParams,
 ) -> Result<PrintCheck, RpcError> {
+    // 有打印设置时要先问打印机，之后才请引擎查
+    let (pin, _) = shell.pin(params.doc_id)?;
     let geometry = match &params.settings {
         Some(settings) => {
             check_settings(settings).map_err(invalid_settings)?;
@@ -211,6 +216,7 @@ pub(crate) async fn print_check(
         params.settings.as_ref().zip(geometry.as_ref()),
         params.hidden,
     );
+    shell.still(&pin)?;
     let value = shell
         .supervisor
         .request(
@@ -249,15 +255,20 @@ pub(crate) async fn print_start(
 ) -> Result<Option<u32>, RpcError> {
     check_start(&params)?;
     let shell = app.state::<Shell>();
+    // 要问打印机、打印到文件的还要问存到哪里，之后才请引擎写快照：认住文档（[`crate::doc_pin`]）
+    let (pin, _) = shell.pin(params.doc_id)?;
     let settings = params.settings.clone();
     let checked = {
         let settings = settings.clone();
         blocking(move || os::check_start(&settings)).await?
     };
+    // 问打印机的工夫里引擎重启过的话，别再按那个号填“另存为”的默认名
+    shell.still(&pin)?;
     let save_as = SaveAs::Document(params.doc_id);
     let Some(output) = choose_output(&window, &shell, &checked.info, save_as).await? else {
         return Ok(None);
     };
+    shell.still(&pin)?;
     let extract = |path: &str| {
         let request = PageExtractParams {
             doc_id: params.doc_id,
