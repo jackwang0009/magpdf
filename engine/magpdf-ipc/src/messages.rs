@@ -248,6 +248,10 @@ names! {
         /// 不在《接口协议》第 6 节里：一张图整个的样子和现在露出来的是哪一块（裁剪对话框用）。只读，参数见
         /// [`ObjImageCropParams`]。
         OBJ_IMAGE_CROP = "obj.imageCrop";
+        /// 主进程用：一张图的原图导出来是什么格式、多大，参数见 [`ObjImageSourceParams`]，返回 [`ImageSource`]。只读。
+        OBJ_IMAGE_SOURCE = "obj.imageSource";
+        /// 主进程用：把一张图的原图写成文件，参数见 [`ObjExportImageParams`]，返回 [`ImageSource`]。不改文档。
+        OBJ_EXPORT_IMAGE = "obj.exportImage";
         /// 不在《接口协议》第 6 节里：点到的文字对象所在的一行（按整行改字用）。只读，参数见 [`TextLineParams`]。
         TEXT_LINE = "text.line";
         EDIT_TRANSFORM = "edit.transform";
@@ -1110,6 +1114,74 @@ pub struct ImageCropInfo {
     /// 露出来的部分 `[左, 上, 右, 下]`：占整张图宽、高的比例（0–1），左上角是原点，y 向下。没裁过是
     /// `[0, 0, 1, 1]`。
     pub rect: [f32; 4],
+}
+
+/// `obj.imageSource` 的参数。只有主进程能发。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct ObjImageSourceParams {
+    pub doc_id: u32,
+    /// 那张图的编号。
+    pub id: u64,
+}
+
+/// `obj.exportImage` 的参数。只有主进程能发。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct ObjExportImageParams {
+    pub doc_id: u32,
+    /// 那张图的编号。
+    pub id: u64,
+    /// 写到哪里（完整路径）。不能是正开着的文档。
+    pub path: String,
+    /// 选位置之前 `obj.imageSource` 说的格式。现在不是这个格式了（图换过）就不写，报 `INVALID_ARGUMENT`。
+    pub format: ExportFormat,
+}
+
+/// 文件里一张图的原图：像素不缩放，朝向是文件里存的，裁掉、剪掉的部分也在里面。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ImageSource {
+    /// `jpeg` 是文件里的 JPEG 字节原样取出来；别的图重新编码成 PNG，透明的地方透明。
+    pub format: ExportFormat,
+    /// 原图的宽、高（像素）。
+    pub width: u32,
+    pub height: u32,
+    /// 页面上只露出一部分（裁过、被剪切着）时为真；没有时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cropped: Option<bool>,
+}
+
+/// 主进程命令 `export_original` 的参数。用户取消了选位置时命令返回 null。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct ExportOriginalParams {
+    pub doc_id: u32,
+    /// 那张图的编号。
+    pub id: u64,
+}
+
+/// 主进程命令 `export_original` 的返回值：写好了。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct OriginalExported {
+    /// 命令 `export_original_reveal {exportId}` 用：在资源管理器里选中这个文件。路径只留在主进程里。
+    pub export_id: u32,
+    /// 写出的文件名，不带路径。
+    pub name: String,
+    /// 原图的宽、高（像素）。
+    pub width: u32,
+    pub height: u32,
+    /// 同 [`ImageSource::cropped`]。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cropped: Option<bool>,
 }
 
 /// `edit.cropImage` 的参数。裁剪不删图里的像素，以后可以改、可以恢复。

@@ -23,6 +23,11 @@ import {
 import type { EditorStore, ImageCropTarget } from '../store/editorStore';
 import { exportableSelection } from '../store/exportSelection';
 import { hiddenPerPage } from '../store/hiddenObjects';
+import {
+  exportOriginalBlocked,
+  exportOriginalImage,
+  originalsAvailable,
+} from '../store/exportOriginal';
 import { editableImageSelection, replaceImage } from '../store/imageEdit';
 import type { CommandId } from '../tools/shortcuts';
 import {
@@ -757,6 +762,20 @@ export function EditorShell({
           }
           return true;
         }
+        case 'object.exportOriginal': {
+          const id = store.getState().activeDocumentId;
+          if (!id || !host?.exportOriginal) return true;
+          canvasRegistry.get(id)?.commitTextEdit();
+          // 交掉写的字之后再读：对象可能变了
+          const document = store.getState().documents[id];
+          const selection = document?.selection ?? [];
+          const available = originalsAvailable(host, host.documentEditor(id));
+          const [only] = selection;
+          if (only && exportOriginalBlocked(document, selection, available) === null) {
+            void exportOriginalImage(store, host, id, only, notifyError);
+          }
+          return true;
+        }
         case 'page.split': {
           // 对页面面板里选中的页（没选过就是当前页）
           const state = store.getState();
@@ -1109,6 +1128,7 @@ export function EditorShell({
     saveDocument,
     optimizeSave,
     settingsHost,
+    notifyError,
   ]);
 
   // 全局键盘：工具快捷键、视图命令、Space 临时抓手
@@ -1382,6 +1402,7 @@ export function EditorShell({
               doc={doc}
               editor={host?.documentEditor(canvasMenu.documentId)}
               canExport={Boolean(host?.exportImages)}
+              canExportOriginal={Boolean(host?.exportOriginal)}
               run={commands.run}
               paste={(at) => paste('auto', at)}
             />

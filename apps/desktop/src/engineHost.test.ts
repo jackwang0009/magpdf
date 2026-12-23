@@ -54,3 +54,22 @@ describe('优化保存的两个主进程命令', () => {
     ]);
   });
 });
+
+describe('导出原图的两个主进程命令', () => {
+  it('命令名和参数照接口约定', async () => {
+    const calls: unknown[] = [];
+    bridge.invoke.mockImplementation((command, args) => {
+      calls.push([command, args]);
+      return Promise.resolve(null);
+    });
+    createEngineHost();
+    calls.length = 0;
+
+    await bridge.options!.exportOriginal!({ docId: 7, id: 12 });
+    await bridge.options!.revealOriginal!(3);
+    expect(calls).toEqual([
+      ['export_original', { params: { docId: 7, id: 12 } }],
+      ['export_original_reveal', { exportId: 3 }],
+    ]);
+  });
+});

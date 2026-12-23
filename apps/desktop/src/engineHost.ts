@@ -11,6 +11,7 @@ import type {
   EditResult,
   ExportImagesStarted,
   OptimizeStarted,
+  OriginalExported,
   OverlayBase,
   OverlayBasePage,
   PageExtractResult,
@@ -123,6 +124,10 @@ export function createEngineHost(): EngineSession | null {
     // 任务编号，路径一直在主进程里
     exportImages: (params) => invoke<ExportImagesStarted | null>('export_images', { params }),
     revealExport: (jobId) => invoke('export_reveal', { jobId }),
+    // 导出原图：主进程先问引擎这张图是什么格式、弹“另存为”（取消返回 null），再让引擎写出去。路径只在主进程里，
+    // “打开文件夹”给它发的号
+    exportOriginal: (params) => invoke<OriginalExported | null>('export_original', { params }),
+    revealOriginal: (exportId) => invoke('export_original_reveal', { exportId }),
     // 优化保存和另存为一样分两步：主进程看过文档能不能做、弹对话框记下选的地方（取消是 false）；界面写完要写的
     // 文字层，再让它起任务进程存到那里
     optimizeSave: async (docId, prepare) => {

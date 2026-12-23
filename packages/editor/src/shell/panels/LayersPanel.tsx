@@ -9,6 +9,11 @@ import { clipWithShape, planClip, planRelease, releaseClip } from '../../store/c
 import { copyBlocked, copyObjects, cutBlocked, cutObjects } from '../../store/clipboard';
 import { activeDocument, editorStore, findObject, useEditorStore } from '../../store/editorStore';
 import { requestDelete } from '../../store/deleteRequest';
+import {
+  exportOriginalBlocked,
+  exportOriginalNote,
+  originalsAvailable,
+} from '../../store/exportOriginal';
 import { exportableSelection } from '../../store/exportSelection';
 import { canExplodeForm, explodeForm } from '../../store/formExplode';
 import {
@@ -508,12 +513,16 @@ export function LayersPanel() {
   const cutReason = menuNode ? cutBlocked(doc, target, editor) : null;
   const copyReason = menuNode ? copyBlocked(doc, target, editor) : null;
   const canExplode = target.length === 1 && canExplodeForm(doc, target[0]!, editor);
-  // 只对着一张图时多两项：裁剪图片、替换图片（套打底图没有）。交给外壳做，选文件框和裁剪对话框在那儿
+  // 只对着一张图时多三项：裁剪图片、替换图片、导出原图（套打底图没有）。交给外壳做，选文件框和裁剪对话框在那儿
   const commands = useContext(ShellContext);
   const menuImage =
     menuObject && target.length === 1 && isImageObject(menuObject) ? menuObject : null;
   const canEditMenuImage =
     menuImage !== null && commands !== null && canEditImage(doc, menuImage.id, editor);
+  // 导出原图是只读的：锁定的、藏起来的图照样能导出
+  const originalBlocked = menuImage
+    ? exportOriginalBlocked(doc, [menuImage.id], originalsAvailable(host, editor))
+    : null;
   // 套打底图选不中，单独导出它只能从这里
   const exportable =
     menuNode && editor && host?.exportImages ? exportableSelection(doc, target) : null;
@@ -1062,6 +1071,12 @@ export function LayersPanel() {
                 label={t.menuItems.replaceImage}
                 disabled={!canEditMenuImage}
                 onSelect={() => editImage(menuImage.id, 'object.replaceImage')}
+              />
+              <ContextMenuItem
+                label={t.menuItems.exportOriginal}
+                disabled={originalBlocked !== null || commands === null}
+                title={originalBlocked ?? exportOriginalNote(menuImage)}
+                onSelect={() => editImage(menuImage.id, 'object.exportOriginal')}
               />
             </>
           ) : null}

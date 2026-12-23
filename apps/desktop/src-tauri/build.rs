@@ -34,6 +34,8 @@ fn main() {
             "printer_remember_offset",
             "export_images",
             "export_reveal",
+            "export_original",
+            "export_original_reveal",
             "choose_optimize_path",
             "optimize_save",
             "cancel_job",

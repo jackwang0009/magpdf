@@ -52,6 +52,7 @@ export const zhCN = {
     releaseClip: '去掉剪切',
     cropImage: '裁剪图片…',
     replaceImage: '替换图片…',
+    exportOriginal: '导出原图…',
     bringForward: '上移一层',
     sendBackward: '下移一层',
     bringToFront: '置顶',
@@ -1356,6 +1357,23 @@ export const zhCN = {
     replaced: '已把图片换成“{name}”',
     overlayOnly: '这一页只能添加内容，不能裁剪、替换原有的图片',
     engineRestarting: '引擎正在重启，稍后再试',
+  },
+  /** “导出原图”（《交互设计》6.16）：灰着的原因、菜单和按钮上的提示、状态栏和提示框上的话 */
+  exportOriginal: {
+    unavailable: '当前文档暂时不能导出原图',
+    nothingSelected: '先选中一张图片',
+    several: '一次只能导出一张图片的原图',
+    notImage: '选中的不是图片',
+    insideForm: '这是内容组，里面的图片要先拆开内容组才能导出',
+    seamPart: '这是骑缝章切开的一条，不是原图，不能导出',
+    /** 裁过、剪切过的图：菜单项和按钮的提示 */
+    wholeImage: '裁掉的部分也在里面',
+    running: '正在导出原图…',
+    done: '已导出原图：{name}（{w} × {h} 像素）',
+    doneWhole: '已导出原图：{name}（{w} × {h} 像素），裁掉的部分也在里面',
+    failed: '没能导出原图：{reason}',
+    reveal: '打开文件夹',
+    revealFailed: '没能打开文件夹：{reason}',
   },
   /** 图上的裁剪框（套打底图、裁剪图片共用） */
   cropBox: {

@@ -24,6 +24,8 @@ export const METHOD = {
   OBJ_HIT_TEST: 'obj.hitTest',
   OBJ_GET: 'obj.get',
   OBJ_IMAGE_CROP: 'obj.imageCrop',
+  OBJ_IMAGE_SOURCE: 'obj.imageSource',
+  OBJ_EXPORT_IMAGE: 'obj.exportImage',
   TEXT_LINE: 'text.line',
   EDIT_TRANSFORM: 'edit.transform',
   EDIT_TRANSFORM_EACH: 'edit.transformEach',

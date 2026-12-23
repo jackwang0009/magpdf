@@ -61,6 +61,7 @@ export type CommandId =
   | 'object.exportImages'
   | 'object.cropImage'
   | 'object.replaceImage'
+  | 'object.exportOriginal'
   | 'text.character'
   | 'text.paragraph'
   | 'text.recognizePage'

@@ -233,7 +233,7 @@ fn preview_is_limited_and_never_denser_than_the_picture() {
 
 /// 一份单页 PDF：页面 200×200 pt，`page` 是页面字典里另外的条目（比如 `/Rotate 90`），`resources` 是资源字典
 /// 里面的内容，`objects` 从 4 号起编号（资源里按这个号引用），`contents` 是几条内容流。
-fn pdf(page: &str, resources: &str, objects: &[Vec<u8>], contents: &[&str]) -> Vec<u8> {
+pub(super) fn pdf(page: &str, resources: &str, objects: &[Vec<u8>], contents: &[&str]) -> Vec<u8> {
     let first_stream = 4 + objects.len();
     let streams: Vec<String> = (0..contents.len())
         .map(|i| format!("{} 0 R", first_stream + i))
@@ -258,7 +258,7 @@ fn pdf(page: &str, resources: &str, objects: &[Vec<u8>], contents: &[&str]) -> V
 }
 
 /// 对象依次编号 1、2……，第一个是目录。
-fn build_pdf(all: &[Vec<u8>]) -> Vec<u8> {
+pub(super) fn build_pdf(all: &[Vec<u8>]) -> Vec<u8> {
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut offsets = Vec::new();
     for (index, object) in all.iter().enumerate() {
@@ -282,19 +282,19 @@ fn build_pdf(all: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
+pub(super) fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
     let mut object = format!("<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes();
     object.extend_from_slice(data);
     object.extend_from_slice(b"\nendstream");
     object
 }
 
-fn hex(data: &[u8]) -> String {
+pub(super) fn hex(data: &[u8]) -> String {
     data.iter().map(|byte| format!("{byte:02X}")).collect()
 }
 
 /// 图像 XObject，像素按 ASCIIHex 写：存盘时 PDFium 原样带着，在字节里找得到。
-fn image(dict: &str, data: &[u8]) -> Vec<u8> {
+pub(super) fn image(dict: &str, data: &[u8]) -> Vec<u8> {
     stream(
         &format!("/Type /XObject /Subtype /Image {dict} /Filter /ASCIIHexDecode"),
         format!("{}>", hex(data)).as_bytes(),
@@ -307,7 +307,7 @@ const BLUE: [u8; 3] = [20, 20, 230];
 const BLACK: [u8; 3] = [10, 10, 10];
 
 /// 100×100 的图：左上红、右上绿、左下蓝、右下黑，每一格里带一点变化（裁错、翻错都看得出来）。
-fn quadrant_pixels() -> Vec<u8> {
+pub(super) fn quadrant_pixels() -> Vec<u8> {
     (0..100u8)
         .flat_map(|y| {
             (0..100u8).flat_map(move |x| {
@@ -325,7 +325,7 @@ fn quadrant_pixels() -> Vec<u8> {
         .collect()
 }
 
-fn quadrants() -> Vec<u8> {
+pub(super) fn quadrants() -> Vec<u8> {
     image(
         "/Width 100 /Height 100 /ColorSpace /DeviceRGB /BitsPerComponent 8",
         &quadrant_pixels(),
@@ -333,14 +333,14 @@ fn quadrants() -> Vec<u8> {
 }
 
 /// 左下角在 (50, 50)、100 pt 见方的图，一个像素 1 pt。
-const PLACED: &str = "q 100 0 0 100 50 50 cm /Im0 Do Q";
-const XOBJECT: &str = "/XObject << /Im0 4 0 R >>";
+pub(super) const PLACED: &str = "q 100 0 0 100 50 50 cm /Im0 Do Q";
+pub(super) const XOBJECT: &str = "/XObject << /Im0 4 0 R >>";
 
 fn simple() -> Vec<u8> {
     pdf("", XOBJECT, &[quadrants()], &[PLACED])
 }
 
-fn with_session(bytes: Vec<u8>, f: impl FnOnce(&Library, &mut Session<'_>)) {
+pub(super) fn with_session(bytes: Vec<u8>, f: impl FnOnce(&Library, &mut Session<'_>)) {
     let _guard = crate::pdfium_lock::lock();
     let lib = Library::init().unwrap();
     let doc = Document::load_bytes(&lib, bytes, None).unwrap();
@@ -353,7 +353,7 @@ fn render(page: &pdfium_sys::Page<'_>) -> Bitmap {
 }
 
 /// 编辑器里看到的画面。
-fn live(session: &mut Session<'_>) -> Bitmap {
+pub(super) fn live(session: &mut Session<'_>) -> Bitmap {
     render(&session.page(0).unwrap())
 }
 
@@ -364,7 +364,7 @@ fn reopened(lib: &Library, session: &Session<'_>) -> Bitmap {
     render(&doc.page(0).unwrap())
 }
 
-fn summary(session: &mut Session<'_>, z: usize) -> ObjectSummary {
+pub(super) fn summary(session: &mut Session<'_>, z: usize) -> ObjectSummary {
     session.objects(0).unwrap().swap_remove(z)
 }
 
@@ -1212,7 +1212,7 @@ fn reading_the_preview_changes_nothing() {
 }
 
 /// 去掉文件尾里每次存盘随机生成的 `/ID`。
-fn without_id(bytes: &[u8]) -> Vec<u8> {
+pub(super) fn without_id(bytes: &[u8]) -> Vec<u8> {
     let start = bytes
         .windows(3)
         .position(|window| window == b"/ID")

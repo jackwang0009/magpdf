@@ -1,11 +1,11 @@
-//! 存到用户选的地方之前的公共处理（导出图片、优化保存、打印到文件）：默认文件名、扩展名、对话框从哪个目录开始、能
+//! 存到用户选的地方之前的公共处理（导出图片和原图、优化保存、打印到文件）：默认文件名、扩展名、对话框从哪个目录开始、能
 //! 不能存到那里。保存位置一直在主进程手里，界面给不了任何路径。
 
 use std::path::{Path, PathBuf};
 
 use magpdf_ipc::messages::{DocInfo, ErrorCode, RpcError};
 
-use crate::app::Shell;
+use crate::template_library::TemplateLibrary;
 
 /// 默认文件名里文档名最多留多长（UTF-16 单位，Windows 的文件名最长 255 个）。
 const MAX_STEM_UNITS: usize = 120;
@@ -13,6 +13,13 @@ const MAX_STEM_UNITS: usize = 120;
 /// 参数不对，说明原样给用户看。
 pub(crate) fn invalid(message: impl Into<String>) -> RpcError {
     RpcError::new(ErrorCode::InvalidArgument, message)
+}
+
+/// 主进程记着的这份开着的文档；没有开着就报错。
+pub(crate) fn open_document(docs: &[DocInfo], doc_id: u32) -> Result<&DocInfo, RpcError> {
+    docs.iter()
+        .find(|doc| doc.doc_id == doc_id)
+        .ok_or_else(|| invalid("这份文档没有打开"))
 }
 
 /// 文档名（去掉扩展名）当默认文件名的开头：去掉 Windows 文件名里不能用的字符和头尾的空格、结尾的点，太长的截短；
@@ -90,12 +97,12 @@ pub(crate) fn start_beside(dialog: rfd::AsyncFileDialog, doc: &DocInfo) -> rfd::
 /// 能不能存到 `path`：不能存进模板库和草稿目录；写单个文件（`is_file`）时也不能是正开着的文档。可以的话登记成
 /// 私密串：以后日志里出现这个路径、文件名都会被换掉（方案 13.4）。
 pub(crate) fn check_location(
-    shell: &Shell,
+    templates: &TemplateLibrary,
     docs: &[DocInfo],
     path: &Path,
     is_file: bool,
 ) -> Result<(), RpcError> {
-    if shell.templates.protects(path) {
+    if templates.protects(path) {
         return Err(invalid("请在模板库和草稿目录之外保存"));
     }
     let wanted = path.to_string_lossy().to_lowercase();

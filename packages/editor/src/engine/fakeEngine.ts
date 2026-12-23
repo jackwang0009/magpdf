@@ -77,12 +77,15 @@ import type {
   HistoryParams,
   ImageCropInfo,
   ImageInfo,
+  ImageSource,
   LineDash,
   NamedSpaceKind,
   ObjDetail,
   ObjectColors,
+  ObjExportImageParams,
   ObjGetParams,
   ObjImageCropParams,
+  ObjImageSourceParams,
   ObjListParams,
   ObjectKind,
   ObjectSummary,
@@ -621,6 +624,8 @@ export class FakeEngine {
   /** 和真引擎一样：记号在进程里不重复、每次随机起头 */
   private readonly tokenBase = Math.random().toString(36).slice(2, 8);
   private copies = 0;
+  /** `obj.exportImage` 写过的原图，测试里看写到了哪里 */
+  readonly exportedImages: { readonly id: number; readonly path: string }[] = [];
 
   constructor() {
     this.transport.handle = (method, params) => this.handle(method, params);
@@ -790,6 +795,10 @@ export class FakeEngine {
         return this.details(params as ObjGetParams);
       case METHOD.OBJ_IMAGE_CROP:
         return this.imageCrop(params as ObjImageCropParams);
+      case METHOD.OBJ_IMAGE_SOURCE:
+        return this.imageSource(params as ObjImageSourceParams);
+      case METHOD.OBJ_EXPORT_IMAGE:
+        return this.exportImage(params as ObjExportImageParams);
       case METHOD.EDIT_CROP_IMAGE:
         return this.cropImage(params as EditCropImageParams);
       case METHOD.EDIT_REPLACE_IMAGE:
@@ -1979,6 +1988,40 @@ export class FakeEngine {
       sizePt,
       rect: [...rect] as ImageCropInfo['rect'],
     };
+  }
+
+  /**
+   * 原图是什么（`obj.imageSource`，只有主进程能发）：假引擎按图片信息里的文件名定格式（.jpg、.jpeg 是 JPEG，别的是
+   * PNG），像素数用图片信息里的，文件里原有的图（没有信息）当成 150 dpi 的整张图。裁过、剪切过的带 `cropped`。
+   */
+  private imageSource(params: ObjImageSourceParams): ImageSource {
+    const document = this.document(params.docId);
+    const object = document.pages.flatMap((p) => p.objects).find((o) => o.id === params.id);
+    if (!object) throw { code: ERROR_CODE.E_OBJECT_NOT_FOUND, message: '对象不存在' };
+    if (object.kind !== 'image' || object.backdrop || !object.bbox) {
+      throw imageInvalid('请选择一张图片');
+    }
+    const [left, bottom, right, top] = object.bbox;
+    const rect = object.crop ?? [0, 0, 1, 1];
+    const [width, height] = object.image
+      ? [object.image.pixelWidth, object.image.pixelHeight]
+      : [(right - left) / (rect[2] - rect[0]), (top - bottom) / (rect[3] - rect[1])].map((pt) =>
+          Math.max(1, Math.round((pt * 150) / 72)),
+        );
+    return {
+      format: /\.jpe?g$/i.test(object.image?.name ?? '') ? 'jpeg' : 'png',
+      width: width!,
+      height: height!,
+      ...(object.crop || object.clip ? { cropped: true } : {}),
+    };
+  }
+
+  /** 写原图（`obj.exportImage`）：格式和选位置之前说的不一样（图换过）就不写；假引擎只记下写到哪里。 */
+  private exportImage(params: ObjExportImageParams): ImageSource {
+    const source = this.imageSource(params);
+    if (source.format !== params.format) throw imageInvalid('图片已经换过，请重新导出');
+    this.exportedImages.push({ id: params.id, path: params.path });
+    return source;
   }
 
   /** 裁剪：`rect` 夹到 0–1；和现在一样时什么也不做；null 是恢复整张图。 */

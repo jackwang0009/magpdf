@@ -28,6 +28,7 @@ mod ocr_cache;
 mod optimize;
 mod output_file;
 mod pdfium_thread;
+mod picture_out;
 mod recovery;
 mod region;
 mod server;

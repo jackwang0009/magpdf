@@ -222,7 +222,7 @@ describe('外壳里的裁剪图片、替换图片', () => {
     expect(await disabled()).toEqual([true, true]);
   });
 
-  it('画布的右键菜单：只选中一张图时多两项，排在“导出为图片…”上面', async () => {
+  it('画布的右键菜单：只选中一张图时多三项，排在“导出为图片…”上面', async () => {
     const { select } = await mount();
     await select('p0-2');
     await openCanvasMenu();
@@ -256,17 +256,18 @@ describe('外壳里的裁剪图片、替换图片', () => {
     expect(rest()).toEqual([
       t.menuItems.cropImage,
       t.menuItems.replaceImage,
+      t.menuItems.exportOriginal,
       t.menuItems.exportImages,
       ...clipItems,
     ]);
-    expect(restDisabled()).toEqual([false, false, true, true, true]);
+    expect(restDisabled()).toEqual([false, false, true, true, true, true]);
     for (const ids of [['p0-1'], ['p0-2', 'p0-3']]) {
       await select(...ids);
       expect(rest()).toEqual([t.menuItems.exportImages, ...clipItems]);
     }
-    // 骑缝章的分片：有这两项，灰着
+    // 骑缝章的分片：有这三项，灰着
     await select('p0-5');
-    expect(restDisabled()).toEqual([true, true, true, true, true]);
+    expect(restDisabled()).toEqual([true, true, true, true, true, true]);
   });
 
   it('图层面板的右键菜单：图片行多两项，套打底图没有', async () => {
@@ -288,23 +289,25 @@ describe('外壳里的裁剪图片、替换图片', () => {
     expect(store.getState().imageCropTarget).toEqual({ documentId: 'engine-1', objectId: 'p0-2' });
   });
 
-  it('属性面板：文件名、像素、分辨率和两个按钮；裁过的写“已裁剪”', async () => {
+  it('属性面板：文件名、像素、分辨率和三个按钮；裁过的写“已裁剪”', async () => {
     const { select } = await mount();
     await select('p0-2');
     const panel = () => document.querySelector('.mg-properties-panel')!;
     expect(panel().textContent).toContain('照片.png');
     expect(panel().textContent).toContain('400 × 200');
     expect(panel().textContent).not.toContain(t.imageEdit.cropped);
+    // 第三个是导出原图：这里没有主进程的命令，一直灰着
     expect(actions().map((button) => button.textContent)).toEqual([
       t.menuItems.cropImage,
       t.menuItems.replaceImage,
+      t.menuItems.exportOriginal,
     ]);
     // 文件里原有的图没有文件名、像素，也能裁剪、替换
     await select('p0-3');
     expect(panel().textContent).not.toContain(t.properties.imagePixels);
-    expect(actions().map((button) => button.disabled)).toEqual([false, false]);
+    expect(actions().map((button) => button.disabled)).toEqual([false, false, true]);
     await select('p0-5');
-    expect(actions().map((button) => button.disabled)).toEqual([true, true]);
+    expect(actions().map((button) => button.disabled)).toEqual([true, true, true]);
     expect(panel().textContent).toContain(t.imageEdit.seamPart);
     await select('p0-1');
     expect(actions()).toEqual([]);

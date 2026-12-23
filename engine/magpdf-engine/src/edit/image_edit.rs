@@ -40,6 +40,9 @@ use crate::component::PT_PER_MM;
 use crate::image_component::{self, ImageAsset, ImageInfo, ImageKind, SeamPart, rename_mark};
 use crate::scan_page::{concat, transform_rect};
 
+mod original;
+pub use original::OriginalData;
+
 /// 认剪切时各点允许的偏差（pt）：坐标写成十进制小数再读回有舍入。
 const CLIP_TOLERANCE: f32 = 0.05;
 /// 恢复整张图时，剪切放到图外面多远（pt）。

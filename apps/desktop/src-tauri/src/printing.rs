@@ -479,7 +479,7 @@ async fn choose_output(
         }
         path
     };
-    check_location(shell, &docs, &path, true)?;
+    check_location(&shell.templates, &docs, &path, true)?;
     Ok(Some(Some(path)))
 }
 

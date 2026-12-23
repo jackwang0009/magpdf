@@ -7,6 +7,8 @@
 //!
 //! 几张图时文件名是 `文档名-页号.png`（页号按这一批最大的补齐位数），绝不覆盖：有一个重名就整批加 ` (2)`、
 //! ` (3)`……单张时“另存为”自己问过要不要覆盖。不能存进模板库和草稿目录。日志里不记路径和文件名。
+//!
+//! 问单张图存到哪里、查能不能存、在资源管理器里选中，导出原图（[`crate::original_image`]）也用这里的。
 
 use std::collections::{BTreeSet, HashSet};
 use std::io;
@@ -21,7 +23,10 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 
 use crate::app::Shell;
 use crate::batch_job::{self, JobResult};
-use crate::save_location::{check_location, document_stem, invalid, single_file, start_beside};
+use crate::save_location::{
+    check_location, document_stem, invalid, open_document, single_file, start_beside,
+};
+use crate::template_library::TemplateLibrary;
 use crate::{printing, reveal};
 
 /// 测试用：设了这个环境变量就不弹对话框，一张图直接写到它指的文件，几张图写进它指的文件夹。平时不用设。
@@ -53,10 +58,7 @@ pub(crate) async fn export_images(
     let only = visible_only(&params)?;
     let shell = app.state::<Shell>();
     let docs = shell.docs();
-    let doc = docs
-        .iter()
-        .find(|doc| doc.doc_id == params.doc_id)
-        .ok_or_else(|| invalid("这份文档没有打开"))?;
+    let doc = open_document(&docs, params.doc_id)?;
     let Some(target) = choose_target(&window, &shell, &docs, doc, &params).await? else {
         return Ok(None);
     };
@@ -131,13 +133,18 @@ pub(crate) fn export_reveal(shell: &Shell, job_id: u32) -> Result<(), RpcError> 
         .jobs
         .exported_image(job_id)
         .ok_or_else(|| invalid("这个导出任务还没做完，或者没有这个任务"))?;
+    reveal_image(&image)
+}
+
+/// 在资源管理器里选中导出的图（导出为图片、导出原图的“打开文件夹”）；它已经不在了报 `E_FILE_NOT_FOUND`。
+pub(crate) fn reveal_image(image: &Path) -> Result<(), RpcError> {
     if !image.is_file() {
         return Err(RpcError::new(
             ErrorCode::FileNotFound,
             "图片已经不在原来的地方了",
         ));
     }
-    reveal::in_explorer(&image)
+    reveal::in_explorer(image)
         .map_err(|error| ErrorCode::Internal.error_with(format!("打不开资源管理器：{error}")))
 }
 
@@ -188,8 +195,8 @@ fn visible_only(params: &ExportImagesParams) -> Result<Option<Vec<u64>>, RpcErro
     Ok(Some(visible.into_iter().collect()))
 }
 
-/// 问存到哪里：只出一张弹“另存为”（系统对话框自己会问要不要覆盖），几张选文件夹；设了 [`OUTPUT_ENV`] 直接用它
-///（测试用）。用户取消返回 `None`。不能存进模板库和草稿目录，单张也不能存到正开着的文档上。
+/// 问存到哪里：只出一张弹“另存为”（[`ask_image_file`]），几张选文件夹；设了 [`OUTPUT_ENV`] 直接用它（测试用）。
+/// 用户取消返回 `None`。不能存进模板库和草稿目录，单张也不能存到正开着的文档上。
 async fn choose_target(
     window: &WebviewWindow,
     shell: &Shell,
@@ -197,41 +204,81 @@ async fn choose_target(
     doc: &DocInfo,
     params: &ExportImagesParams,
 ) -> Result<Option<Target>, RpcError> {
-    let single = params.page_ids.len() == 1;
-    let chosen = printing::output_override(std::env::var_os(OUTPUT_ENV));
-    let chosen = if let Some(path) = chosen {
-        std::path::absolute(&path).map_err(|_| invalid("导出的位置不对"))?
+    if params.page_ids.len() == 1 {
+        let name = default_name(doc, params);
+        let chosen = ask_image_file(window, doc, "导出为图片", name, params.format).await?;
+        return chosen
+            .map(|chosen| {
+                image_file(&shell.templates, docs, chosen, params.format).map(Target::File)
+            })
+            .transpose();
+    }
+    let folder = if let Some(path) = output_override()? {
+        path
     } else {
-        let mut dialog = start_beside(rfd::AsyncFileDialog::new().set_parent(window), doc);
-        let file = if single {
-            let (kind, extensions) = file_type(params.format);
-            dialog = dialog
-                .set_title("导出为图片")
-                .set_file_name(default_name(doc, params))
-                .add_filter(kind, extensions);
-            dialog.save_file().await
-        } else {
-            dialog.set_title("导出到哪个文件夹").pick_folder().await
-        };
-        let Some(file) = file else {
+        let dialog = start_beside(rfd::AsyncFileDialog::new().set_parent(window), doc)
+            .set_title("导出到哪个文件夹");
+        let Some(folder) = dialog.pick_folder().await else {
             return Ok(None);
         };
-        file.path().to_path_buf()
+        folder.path().to_path_buf()
     };
-
-    let target = if single {
-        Target::File(single_file(chosen, file_type(params.format).1)?)
-    } else {
-        if !chosen.is_dir() {
-            return Err(invalid("要存进去的文件夹不在了"));
-        }
-        Target::Folder(chosen)
-    };
-    match &target {
-        Target::File(path) => check_location(shell, docs, path, true)?,
-        Target::Folder(path) => check_location(shell, docs, path, false)?,
+    if !folder.is_dir() {
+        return Err(invalid("要存进去的文件夹不在了"));
     }
-    Ok(Some(target))
+    check_location(&shell.templates, docs, &folder, false)?;
+    Ok(Some(Target::Folder(folder)))
+}
+
+/// [`OUTPUT_ENV`] 指的位置（绝对路径）；没设是 `None`。
+fn output_override() -> Result<Option<PathBuf>, RpcError> {
+    printing::output_override(std::env::var_os(OUTPUT_ENV))
+        .map(|path| std::path::absolute(&path).map_err(|_| invalid("导出的位置不对")))
+        .transpose()
+}
+
+/// 问一张图存成哪个文件：弹“另存为”（系统对话框自己会问要不要覆盖），默认名是 `name`，只列这一种格式，从文档所在
+/// 的目录开始；设了 [`OUTPUT_ENV`] 不弹，它就是那个文件（测试用）。用户取消返回 `None`。拿到的要过 [`image_file`]。
+pub(crate) async fn ask_image_file(
+    window: &WebviewWindow,
+    doc: &DocInfo,
+    title: &str,
+    name: String,
+    format: ExportFormat,
+) -> Result<Option<PathBuf>, RpcError> {
+    if let Some(path) = output_override()? {
+        return Ok(Some(path));
+    }
+    let (kind, extensions) = file_type(format);
+    let dialog = start_beside(rfd::AsyncFileDialog::new().set_parent(window), doc)
+        .set_title(title)
+        .set_file_name(name)
+        .add_filter(kind, extensions);
+    Ok(dialog
+        .save_file()
+        .await
+        .map(|file| file.path().to_path_buf()))
+}
+
+/// 选好的图片文件能不能写：扩展名和格式对不上时补上（补完成了已有的文件时报错），不能存进模板库和草稿目录，不能
+/// 盖掉正开着的文档。
+pub(crate) fn image_file(
+    templates: &TemplateLibrary,
+    docs: &[DocInfo],
+    chosen: PathBuf,
+    format: ExportFormat,
+) -> Result<PathBuf, RpcError> {
+    let path = single_file(chosen, file_type(format).1)?;
+    check_location(templates, docs, &path, true)?;
+    Ok(path)
+}
+
+/// 给用户看的名字：最后一段。
+pub(crate) fn name_of(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.to_string_lossy().into_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 /// 要写的文件（和 `params.page_ids` 一一对应）和给用户看的名字。
@@ -240,12 +287,6 @@ fn output_files(
     doc: &DocInfo,
     params: &ExportImagesParams,
 ) -> Result<(Vec<PathBuf>, String), RpcError> {
-    let name_of = |path: &Path| {
-        path.file_name().map_or_else(
-            || path.to_string_lossy().into_owned(),
-            |name| name.to_string_lossy().into_owned(),
-        )
-    };
     match target {
         Target::File(path) => {
             let name = name_of(&path);
@@ -310,7 +351,7 @@ fn file_type(format: ExportFormat) -> (&'static str, &'static [&'static str]) {
     }
 }
 
-fn extension(format: ExportFormat) -> &'static str {
+pub(crate) fn extension(format: ExportFormat) -> &'static str {
     file_type(format).1[0]
 }
 

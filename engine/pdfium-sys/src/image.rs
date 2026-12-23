@@ -113,6 +113,23 @@ impl PageObject<'_> {
         Ok(())
     }
 
+    /// 图像数据解得开（`FPDFImageObj_GetBitmap` 给得出位图）：解不开的图画出来是空的，要和本来就全透明的分开。
+    /// 这个接口不带页面资源，颜色空间写成页面资源里的名字的图也会算作解不开。
+    pub fn image_decodes(&self) -> bool {
+        if self.kind() != ObjectKind::Image {
+            return false;
+        }
+        // SAFETY: self 是有效的图像句柄；返回的位图归调用方，这里只看有没有，马上销毁。
+        unsafe {
+            let bitmap = raw::FPDFImageObj_GetBitmap(self.raw_handle());
+            if bitmap.is_null() {
+                return false;
+            }
+            raw::FPDFBitmap_Destroy(bitmap);
+        }
+        true
+    }
+
     /// 图像对象按现在的矩阵画出来的样子（`FPDFImageObj_GetRenderedBitmap`）：图像、软蒙版、颜色键、单色蒙版都算上，
     /// 透明处透明。`page` 是对象所在的页（找资源用），不改任何东西。
     ///

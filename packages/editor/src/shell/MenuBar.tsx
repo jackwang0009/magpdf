@@ -7,10 +7,15 @@ import { alignReason, distributeReason, flipReason, turnReason } from '../store/
 import { planClip, planRelease } from '../store/clipEdit';
 import { copyBlocked, cutBlocked } from '../store/clipboard';
 import { optimizeBlockedReason, transformActive, useEditorStore } from '../store/editorStore';
+import {
+  exportOriginalBlocked,
+  exportOriginalNote,
+  originalsAvailable,
+} from '../store/exportOriginal';
 import { exportableSelection } from '../store/exportSelection';
 import { explodableSelection } from '../store/formExplode';
 import { groupBlocked, hasLockedObject, ungroupBlocked } from '../store/grouping';
-import { editableImageSelection } from '../store/imageEdit';
+import { editableImageSelection, selectedImage } from '../store/imageEdit';
 import { moveReason } from '../store/transformLimits';
 import type { CommandId } from '../tools/shortcuts';
 import { allowedWhileTransforming, defaultShortcutMap } from '../tools/shortcuts';
@@ -161,6 +166,15 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
         editor,
       ) !== null,
   );
+  // 导出原图：做不了时灰着、悬停写原因；裁过、剪切过的图提示导出的是整张
+  const originalBlocked = useEditorStore((s) => {
+    const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
+    return exportOriginalBlocked(doc, doc?.selection ?? [], originalsAvailable(host, editor));
+  });
+  const originalNote = useEditorStore((s) =>
+    exportOriginalNote(selectedImage(activeDocumentId ? s.documents[activeDocumentId] : undefined)),
+  );
+  const originalTitle = originalBlocked ?? originalNote;
   // 选中的对象导出为图片：选中的在同一页上，宿主能导出（只能导出引擎打开的文档）
   const canExportSelection = useEditorStore((s) => {
     const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
@@ -443,6 +457,13 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
           label: t.menuItems.replaceImage,
           command: 'object.replaceImage',
           disabled: !canEditSelectedImage,
+        },
+        {
+          id: 'exportOriginal',
+          label: t.menuItems.exportOriginal,
+          command: 'object.exportOriginal',
+          disabled: originalBlocked !== null,
+          ...(originalTitle !== undefined ? { title: originalTitle } : {}),
         },
         {
           id: 'exportImages',

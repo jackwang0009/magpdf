@@ -26,6 +26,9 @@
 //!   `print.preview`、`print.check`、`print.calibration` 要的纸张（和可打印区域）是主进程问好的，界面不能直接调。
 //! - 命令 `export_images`、`export_reveal`：导出为图片（[`crate::export`]）。存到哪里由主进程弹对话框问，画和写在
 //!   任务进程里做；“打开所在文件夹”界面只给任务编号，路径一直在主进程手里。
+//! - 命令 `export_original`、`export_original_reveal`：导出原图（[`crate::original_image`]）。取文件里那张图本身，不改
+//!   文档；存到哪里由主进程弹对话框问，读图、写文件请引擎做（`obj.imageSource`、`obj.exportImage`，这两个方法只有
+//!   主进程能调）；“打开文件夹”界面只给主进程发的号。
 //! - 命令 `choose_optimize_path`、`optimize_save`：优化保存（[`crate::optimize`]）。和另存为一样先选好地方、界面
 //!   做完存盘前要做的（写识别文字层）再开始；请引擎写副本（`doc.writeCopy`，界面不能直接调），优化、自检在任务进程
 //!   里做。
@@ -64,11 +67,12 @@ use magpdf_ipc::host::{EngineLaunch, HostError, HostEvent, Supervisor};
 use magpdf_ipc::messages::{
     DocCreateBlankParams, DocCreateBuiltinParams, DocCreateOverlayParams, DocExportTemplateParams,
     DocInfo, DocSaveResult, DocSaved, EngineFailed, EngineRestored, ErrorCode, ExportImagesParams,
-    ExportImagesStarted, MAX_BLANK_PAGES, OptimizeStarted, OverlayBase, OverlayBaseCut,
-    OverlayBasePage, OverlayBasePageParams, PageExtractResult, PrintCalibrateParams, PrintCheck,
-    PrintCheckParams, PrintPreview, PrintPreviewParams, PrintStartParams, PrinterCapabilities,
-    PrinterCapabilitiesParams, PrinterInfo, PrinterOffsetParams, PrinterPropertiesParams, RpcError,
-    SplitGridParams, TemplatePreview, event, method,
+    ExportImagesStarted, ExportOriginalParams, MAX_BLANK_PAGES, OptimizeStarted, OriginalExported,
+    OverlayBase, OverlayBaseCut, OverlayBasePage, OverlayBasePageParams, PageExtractResult,
+    PrintCalibrateParams, PrintCheck, PrintCheckParams, PrintPreview, PrintPreviewParams,
+    PrintStartParams, PrinterCapabilities, PrinterCapabilitiesParams, PrinterInfo,
+    PrinterOffsetParams, PrinterPropertiesParams, RpcError, SplitGridParams, TemplatePreview,
+    event, method,
 };
 use magpdf_ipc::shm::ShmError;
 use serde::Deserialize;
@@ -86,6 +90,7 @@ use crate::dropped_files;
 use crate::export;
 use crate::leftover::{self, Held, HeldList, Leftover, RecoverableDocument};
 use crate::optimize;
+use crate::original_image;
 use crate::password::{PasswordRequest, Passwords, Secret};
 use crate::printing::{self, PrintSpool};
 use crate::settings::{Settings, SettingsFile, SettingsPatch};
@@ -138,6 +143,8 @@ pub(crate) struct Shell {
     chosen_paths: Mutex<HashMap<u32, PathBuf>>,
     /// 优化保存选好的地方（[`choose_optimize_path`]），和另存为的分开记。
     pub(crate) optimize_paths: optimize::ChosenPaths,
+    /// 导出原图写出过的文件（“打开文件夹”用），路径一直在主进程手里。
+    pub(crate) originals: original_image::Written,
     /// 用户选的套打底图文件（[`overlay_pick_base`]），读得出来才记下。
     overlay_base: Mutex<Option<PathBuf>>,
     pub(crate) settings: SettingsFile,
@@ -471,6 +478,8 @@ fn forwardable(name: &str) -> bool {
         || name == method::DOC_CREATE_BLANK
         || name == method::DOC_EXPORT_TEMPLATE
         || name == method::DOC_WRITE_COPY
+        || name == method::OBJ_IMAGE_SOURCE
+        || name == method::OBJ_EXPORT_IMAGE
         || name == method::DOC_CREATE_BUILTIN
         || name == method::DOC_CREATE_OVERLAY
         || name == method::OVERLAY_BASE_PAGE
@@ -710,6 +719,23 @@ async fn export_images(
 #[tauri::command]
 fn export_reveal(shell: State<'_, Shell>, job_id: u32) -> Result<(), RpcError> {
     export::export_reveal(&shell, job_id)
+}
+
+/// 导出原图：问引擎这张图导出来是什么格式、弹“另存为”、请引擎写出去（[`original_image`]）。用户取消了选位置返回
+/// `null`。
+#[tauri::command]
+async fn export_original(
+    window: WebviewWindow,
+    shell: State<'_, Shell>,
+    params: ExportOriginalParams,
+) -> Result<Option<OriginalExported>, RpcError> {
+    original_image::export_original(window, &shell, params).await
+}
+
+/// 在资源管理器里选中某次导出原图写出的文件。没有这个号、文件已经不在了时报错。
+#[tauri::command]
+fn export_original_reveal(shell: State<'_, Shell>, export_id: u32) -> Result<(), RpcError> {
+    original_image::reveal(&shell.originals, export_id)
 }
 
 /// 优化保存第一步：弹“另存为”问存到哪里，用户取消返回 `false`。已签名、加密的文档在弹框之前就报错。
@@ -1643,6 +1669,7 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
         close_acknowledged: AtomicBool::new(false),
         chosen_paths: Mutex::new(HashMap::new()),
         optimize_paths: optimize::ChosenPaths::default(),
+        originals: original_image::Written::default(),
         overlay_base: Mutex::new(None),
         log_dir: Some(log_dir),
         last_diagnostics: Mutex::new(None),
@@ -1691,6 +1718,8 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
             printer_remember_offset,
             export_images,
             export_reveal,
+            export_original,
+            export_original_reveal,
             choose_optimize_path,
             optimize_save,
             cancel_job,
@@ -1801,10 +1830,13 @@ mod tests {
             "doc.createBlank",
             "doc.exportTemplate",
             "doc.writeCopy",
+            "obj.imageSource",
+            "obj.exportImage",
             "doc.createBuiltin",
             "doc.createOverlay",
             "overlay.basePage",
             "template.builtins",
+            "page.extract",
             "batch.prepare",
             "print.preview",
             "print.check",

@@ -13,6 +13,7 @@ import { copyBlocked, cutBlocked } from '../store/clipboard';
 import type { PasteTarget } from '../store/clipboard';
 import { findObject } from '../store/editorStore';
 import type { CanvasMenu, DocumentState, EditorStore } from '../store/editorStore';
+import { exportOriginalBlocked, exportOriginalNote } from '../store/exportOriginal';
 import { exportableSelection } from '../store/exportSelection';
 import {
   groupBlocked,
@@ -36,6 +37,8 @@ export interface CanvasContextMenuProps {
   readonly editor: DocumentEditor | undefined;
   /** 宿主能导出图片 */
   readonly canExport: boolean;
+  /** 宿主能导出原图 */
+  readonly canExportOriginal: boolean;
   readonly run: (command: CommandId) => void;
   readonly paste: (at: PasteTarget | undefined) => void;
 }
@@ -57,6 +60,7 @@ export function CanvasContextMenu({
   doc,
   editor,
   canExport,
+  canExportOriginal,
   run,
   paste,
 }: CanvasContextMenuProps) {
@@ -229,6 +233,10 @@ export function CanvasContextMenu({
     const clip = selection.length > 0 ? planClip(doc, selection, editor) : null;
     const release = selection.length > 0 ? planRelease(doc, selection, editor) : null;
     const editable = image !== null && canEditImage(doc, image.id, editor);
+    // 导出原图是只读的：锁定的图照样能导出，只有骑缝章的分片、没有这条路时灰着
+    const originalBlocked = image
+      ? exportOriginalBlocked(doc, [image.id], canExportOriginal && editor !== undefined)
+      : null;
     return (
       <>
         {image ? (
@@ -242,6 +250,12 @@ export function CanvasContextMenu({
               label={t.menuItems.replaceImage}
               disabled={!editable}
               onSelect={command('object.replaceImage')}
+            />
+            <ContextMenuItem
+              label={t.menuItems.exportOriginal}
+              disabled={originalBlocked !== null}
+              title={originalBlocked ?? exportOriginalNote(image)}
+              onSelect={command('object.exportOriginal')}
             />
           </>
         ) : null}

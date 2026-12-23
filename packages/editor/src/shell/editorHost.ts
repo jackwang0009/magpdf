@@ -7,6 +7,7 @@ import type {
   ExportFormat,
   ExportImagesStarted,
   JobKind,
+  OriginalExported,
   OverlayBase,
   OverlayBaseCut,
   OverlayBasePage,
@@ -199,6 +200,14 @@ export interface EditorHost {
   ): Promise<ExportImagesStarted | null>;
   /** 在资源管理器里选中某次导出（任务编号）的第一张图。打不开时拒绝，原因可以直接显示。 */
   revealExport?(jobId: number): Promise<void>;
+  /**
+   * 导出原图（《交互设计》6.16）：把 `objectId` 这张图本身（不是画一遍页面）导出来。排在这份文档已经提交的修改后面，
+   * 让主进程弹“另存为”、写文件；只读，开着的文档不变。用户取消了选位置时得到 null；做不成时拒绝，原因可以直接显示。
+   * 宿主没有这一项时各处的“导出原图…”灰着。
+   */
+  exportOriginal?(documentId: string, objectId: string): Promise<OriginalExported | null>;
+  /** 在资源管理器里选中某次导出原图（`exportId`）写出的文件。打不开时拒绝，原因可以直接显示。 */
+  revealOriginal?(exportId: number): Promise<void>;
   /**
    * 优化保存（方案 9.1、《交互设计》6.13）：排在这份文档已经提交的修改后面，照另存为的顺序：主进程弹“另存为”，选好了
    * 地方才写识别文字层（取消时开着的文档什么都不变），再起任务进程把现在的样子优化着存成另一份文件。进度在 store 的

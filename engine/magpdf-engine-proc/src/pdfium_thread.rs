@@ -24,8 +24,8 @@ use magpdf_engine::calibration::{self, CalibrationError, CalibrationPage};
 use magpdf_engine::component::{CheckboxOptions, ComponentKind, ComponentSpec, OwnedValue};
 use magpdf_engine::edit::{
     Change, Clipboard, EditError, FontRequest, History, HitMode, ImageCropView, LineText, ObjectId,
-    ObjectStyle, ObjectSummary, ObjectText, Paint, PathStyle, SeamPlaced, Session, ShapeSpec,
-    TextFontOutcome, TextOutcome, TextScope, ZOrder,
+    ObjectStyle, ObjectSummary, ObjectText, OriginalData, Paint, PathStyle, SeamPlaced, Session,
+    ShapeSpec, TextFontOutcome, TextOutcome, TextScope, ZOrder,
 };
 use magpdf_engine::fonts::{FontCache, PageFont};
 use magpdf_engine::image_component::{ImageAsset, ImageKind, SealPicture, SeamEdge};
@@ -36,9 +36,9 @@ use magpdf_engine::scan_page::PageKind;
 use magpdf_engine::split::{self, Detected};
 use magpdf_ipc::messages::{
     BuiltinTemplate, CheckboxParams, Color, ComponentParamValue, ComponentParams, DocInfo,
-    MAX_BLANK_PAGES, MAX_BLANK_SIDE_PT, ObjectColors, OverlayBasePage, PickedColor, PrintCheck,
-    PrintLayoutCalibrationParams, PrintLayoutCheckParams, PrintLayoutPreviewParams, PrintPreview,
-    SaveMode, TemplatePreview, TransformLabel, UsedColor,
+    ExportFormat, ImageSource, MAX_BLANK_PAGES, MAX_BLANK_SIDE_PT, ObjectColors, OverlayBasePage,
+    PickedColor, PrintCheck, PrintLayoutCalibrationParams, PrintLayoutCheckParams,
+    PrintLayoutPreviewParams, PrintPreview, SaveMode, TemplatePreview, TransformLabel, UsedColor,
 };
 use magpdf_print::barcode::{CheckError, check_page};
 use magpdf_print::layout::{Layout, LayoutError, LayoutInput, layout};
@@ -647,6 +647,20 @@ pub enum Job {
         id: ObjectId,
         reply: Reply<ImageCropView>,
     },
+    /// 导出原图会写成什么（`obj.imageSource`），只读。
+    ImageSource {
+        doc_id: u32,
+        id: ObjectId,
+        reply: Reply<ImageSource>,
+    },
+    /// 导出原图要写的内容（`obj.exportImage`），只读；写文件不在这个线程上。`path` 不能是正开着的文档。
+    OriginalImage {
+        doc_id: u32,
+        id: ObjectId,
+        format: ExportFormat,
+        path: String,
+        reply: Reply<(ImageSource, OriginalData)>,
+    },
     /// 改字。`base_version` 先核对文档版本。
     SetText {
         doc_id: u32,
@@ -1128,6 +1142,34 @@ impl EngineHandle {
         id: ObjectId,
     ) -> std::result::Result<ImageCropView, EngineError> {
         self.ask(|reply| Job::ImageCrop { doc_id, id, reply }).await
+    }
+
+    /// 导出原图会写成什么（`obj.imageSource`）。
+    pub async fn image_source(
+        &self,
+        doc_id: u32,
+        id: ObjectId,
+    ) -> std::result::Result<ImageSource, EngineError> {
+        self.ask(|reply| Job::ImageSource { doc_id, id, reply })
+            .await
+    }
+
+    /// 导出原图要写的内容（`obj.exportImage`），写到哪儿由调用方做。
+    pub async fn original_image(
+        &self,
+        doc_id: u32,
+        id: ObjectId,
+        format: ExportFormat,
+        path: String,
+    ) -> std::result::Result<(ImageSource, OriginalData), EngineError> {
+        self.ask(|reply| Job::OriginalImage {
+            doc_id,
+            id,
+            format,
+            path,
+            reply,
+        })
+        .await
     }
 
     /// 文字对象所在的一行。
@@ -1996,6 +2038,21 @@ impl PdfiumState {
                     self.find_mut(doc_id)
                         .and_then(|d| Ok(d.session.image_crop(id)?)),
                 );
+            }
+            Job::ImageSource { doc_id, id, reply } => {
+                let _ = reply.send(
+                    self.find_mut(doc_id)
+                        .and_then(|d| Ok(d.session.image_source(id)?)),
+                );
+            }
+            Job::OriginalImage {
+                doc_id,
+                id,
+                format,
+                path,
+                reply,
+            } => {
+                let _ = reply.send(self.original_image(doc_id, id, format, &path));
             }
             Job::SetText {
                 doc_id,
@@ -3248,6 +3305,18 @@ impl PdfiumState {
         let target = std::path::Path::new(path);
         self.refuse_open_document(target)?;
         Ok(self.find(doc_id)?.session.write_copy(target)?)
+    }
+
+    /// 导出原图要写的内容（见 `Session::original_image`），写到的地方同样不能是正开着的文档。
+    fn original_image(
+        &mut self,
+        doc_id: u32,
+        id: ObjectId,
+        format: ExportFormat,
+        path: &str,
+    ) -> std::result::Result<(ImageSource, OriginalData), EngineError> {
+        self.refuse_open_document(std::path::Path::new(path))?;
+        Ok(self.find_mut(doc_id)?.session.original_image(id, format)?)
     }
 
     /// 写别的文件时不能写到正开着的文档上：会把它的文件换掉，引擎这边却不知道。

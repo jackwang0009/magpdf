@@ -55,6 +55,7 @@ import type {
   EngineRestored,
   ExportImagesParams,
   ExportImagesStarted,
+  ExportOriginalParams,
   FidelityCheckParams,
   FidelityResult,
   FontDocumentParams,
@@ -85,6 +86,7 @@ import type {
   OcrPageResult,
   OptimizeOutcome,
   OptimizeStarted,
+  OriginalExported,
   OverlayBase,
   OverlayBaseCut,
   OverlayBasePage,
@@ -365,6 +367,14 @@ export interface EngineSessionOptions {
   readonly exportImages?: (params: ExportImagesParams) => Promise<ExportImagesStarted | null>;
   readonly revealExport?: (jobId: number) => Promise<void>;
   /**
+   * 导出原图（《交互设计》6.16）。`exportOriginal`（`export_original`）让主进程问引擎这张图是什么格式、弹“另存为”、
+   * 让引擎写出去，返回写出的文件名、原图的像素大小和“打开文件夹”用的号，用户取消了选位置时是 null。只读，不改文档。
+   * `revealOriginal`（`export_original_reveal`）在资源管理器里选中某次导出的文件。没有 `exportOriginal` 时各处的
+   * “导出原图…”灰着；没有 `revealOriginal` 时做完了的提示上没有“打开文件夹”。出错时以可以直接显示的原因拒绝。
+   */
+  readonly exportOriginal?: (params: ExportOriginalParams) => Promise<OriginalExported | null>;
+  readonly revealOriginal?: (exportId: number) => Promise<void>;
+  /**
    * 优化保存（方案 9.1、《接口协议》12.3），和另存为一样分两步：主进程先看文档能不能做（已签名、加密的拒绝），弹
    * “另存为”记下选的地方（`choose_optimize_path`）；用户选好了先调 `prepare`（识别文字层在这里写），再
    * `optimize_save`：请引擎把现在的样子写成快照、起任务进程优化着存成另一份文件，返回任务编号和存成的文件名。用户
@@ -570,6 +580,10 @@ export class EngineSession implements EditorHost {
   readonly exportImages?: NonNullable<EditorHost['exportImages']>;
   /** 在资源管理器里选中导出的图（见 {@link EditorHost.revealExport}）。 */
   readonly revealExport?: NonNullable<EditorHost['revealExport']>;
+  /** 导出原图（见 {@link EditorHost.exportOriginal}）。主进程没有这条命令时没有。 */
+  readonly exportOriginal?: NonNullable<EditorHost['exportOriginal']>;
+  /** 在资源管理器里选中导出的原图（见 {@link EditorHost.revealOriginal}）。 */
+  readonly revealOriginal?: NonNullable<EditorHost['revealOriginal']>;
   /** 优化保存（见 {@link EditorHost.optimizeSave}）。主进程起不了任务进程时没有。 */
   readonly optimizeSave?: NonNullable<EditorHost['optimizeSave']>;
   /** 取消任务（见 {@link EditorHost.cancelJob}）。 */
@@ -633,6 +647,12 @@ export class EngineSession implements EditorHost {
         this.startExport(documentId, request, exportImages);
     }
     if (revealExport) this.revealExport = revealExport;
+    const { exportOriginal, revealOriginal } = options;
+    if (exportOriginal) {
+      this.exportOriginal = (documentId, objectId) =>
+        this.startOriginalExport(documentId, objectId, exportOriginal);
+    }
+    if (revealOriginal) this.revealOriginal = revealOriginal;
     if (optimizeSave && cancelJob) {
       this.optimizeSave = (documentId) => this.startOptimize(documentId, optimizeSave);
     }
@@ -1605,6 +1625,29 @@ export class EngineSession implements EditorHost {
     );
     if (started) this.track(started.jobId, 'exportImages', started.files);
     return started;
+  }
+
+  /**
+   * 导出原图：对象换成引擎编号，等调用时已经排着的修改都有了结果（导出的是改完的样子），再请主进程弹“另存为”、让
+   * 引擎写出去。只读，和 `readImageCrop` 一样不排进修改的队列，弹着对话框时不挡着后面的修改；这期间图被换掉、删掉了
+   * 由引擎说。
+   */
+  private async startOriginalExport(
+    documentId: string,
+    id: string,
+    start: NonNullable<EngineSessionOptions['exportOriginal']>,
+  ): Promise<OriginalExported | null> {
+    const document = this.documents.get(documentId);
+    const [target] = engineIds([id]);
+    if (!document || target === undefined) throw new Error(t.exportOriginal.unavailable);
+    await document.queue;
+    // 等的时候文档关掉了
+    if (this.documents.get(documentId) !== document) {
+      throw new Error(t.exportOriginal.unavailable);
+    }
+    const docId = document.docId;
+    if (docId === null) throw new Error(t.imageEdit.engineRestarting);
+    return start({ docId, id: target });
   }
 
   /**

@@ -10613,6 +10613,139 @@ async fn an_image_is_cropped_and_replaced_over_the_pipe() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ---- 导出原图（`obj.imageSource`、`obj.exportImage`，《接口协议》12.3）----
+
+/// 置入一张 JPEG、一张半透明的 PNG，导出来和放进去的一样（JPEG 逐字节、PNG 逐像素）；格式对不上、写不了、写到
+/// 开着的文档上、编号没有时报错。导出不算修改。
+#[tokio::test]
+async fn original_pictures_are_exported_over_the_pipe() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let dir = std::env::temp_dir().join(format!("magpdf-original-e2e-{}", engine.session));
+    std::fs::create_dir(&dir).unwrap();
+    let doc_id = open_blank(&mut engine, &dir, "原图.pdf", (200.0, 200.0), 1).await;
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80)
+        .encode_image(&image::RgbImage::from_fn(40, 30, |x, y| {
+            image::Rgb([(x * 6) as u8, (y * 8) as u8, 90])
+        }))
+        .unwrap();
+    let mut ids = Vec::new();
+    for (version, at, name, data) in [
+        (0, [20, 20], "照片.jpg", STANDARD.encode(&jpeg)),
+        (
+            1,
+            [20, 100],
+            "图.png",
+            png_base64(60, 30, [200, 30, 10, 128]),
+        ),
+    ] {
+        let placed = engine
+            .call(
+                method::COMP_PLACE_IMAGE,
+                json!({
+                    "docId": doc_id, "baseVersion": version, "pageId": 0, "at": at,
+                    "name": name, "data": data,
+                }),
+            )
+            .await;
+        ids.push(placed["compId"].as_u64().expect("compId"));
+        engine.event(event::DOC_CHANGED).await;
+    }
+    let [photo, logo] = ids[..] else {
+        unreachable!()
+    };
+
+    let source = engine
+        .call(
+            method::OBJ_IMAGE_SOURCE,
+            json!({ "docId": doc_id, "id": photo }),
+        )
+        .await;
+    assert_eq!(
+        source,
+        json!({ "format": "jpeg", "width": 40, "height": 30 })
+    );
+    let target = dir.join("照片-原图.jpg");
+    let written = engine
+        .call(
+            method::OBJ_EXPORT_IMAGE,
+            json!({ "docId": doc_id, "id": photo, "path": target, "format": "jpeg" }),
+        )
+        .await;
+    assert_eq!(written, source);
+    assert!(std::fs::read(&target).unwrap() == jpeg);
+
+    let target = dir.join("图-原图.png");
+    // 同名的文件换掉
+    std::fs::write(&target, b"old").unwrap();
+    let written = engine
+        .call(
+            method::OBJ_EXPORT_IMAGE,
+            json!({ "docId": doc_id, "id": logo, "path": target, "format": "png" }),
+        )
+        .await;
+    assert_eq!(
+        written,
+        json!({ "format": "png", "width": 60, "height": 30 })
+    );
+    let picture = image::open(&target).unwrap().to_rgba8();
+    assert_eq!(picture.dimensions(), (60, 30));
+    assert!(picture.pixels().all(|p| p.0 == [200, 30, 10, 128]));
+
+    let export = |id: u64, path: PathBuf, format: &str| json!({ "docId": doc_id, "id": id, "path": path, "format": format });
+    for (params, code, message) in [
+        (
+            export(photo, dir.join("换过.png"), "png"),
+            ErrorCode::InvalidArgument,
+            "图片已经换过，请重新导出",
+        ),
+        (
+            export(photo, dir.join("没有这个目录").join("图.jpg"), "jpeg"),
+            ErrorCode::WriteFailed,
+            "保存的位置不存在",
+        ),
+        (
+            export(photo, dir.join("原图.pdf"), "jpeg"),
+            ErrorCode::InvalidArgument,
+            "不能存到正开着的文档上",
+        ),
+    ] {
+        let error = engine.call_err(method::OBJ_EXPORT_IMAGE, params).await;
+        assert_eq!(error["code"], code.code(), "{error}");
+        assert_eq!(error["message"], message, "{error}");
+    }
+    let missing = engine
+        .call_err(
+            method::OBJ_IMAGE_SOURCE,
+            json!({ "docId": doc_id, "id": 999 }),
+        )
+        .await;
+    assert_eq!(
+        missing["code"],
+        ErrorCode::ObjectNotFound.code(),
+        "{missing}"
+    );
+
+    // 写出的只有那两个文件，没有留下临时文件
+    let mut left: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["原图.pdf", "图-原图.png", "照片-原图.jpg"]);
+    // 撤销的还是置入第二张图那一步
+    let (version, _) = engine
+        .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(version, 3);
+    let objects = engine.objects(doc_id).await;
+    assert_eq!(objects.len(), 1, "{objects:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `color.document` 第一页里第一个 `space` 色彩空间的色板。
 fn swatch_of(pages: &Value, space: &str) -> Value {
     pages[0]["colors"]

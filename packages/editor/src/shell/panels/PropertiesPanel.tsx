@@ -22,6 +22,11 @@ import { activeDocument, editorStore, useEditorStore } from '../../store/editorS
 import type { DocumentState } from '../../store/editorStore';
 import { canExplodeForm, explodeForm } from '../../store/formExplode';
 import { hasLockedObject } from '../../store/grouping';
+import {
+  exportOriginalBlocked,
+  exportOriginalNote,
+  originalsAvailable,
+} from '../../store/exportOriginal';
 import { canEditImage, isImageObject } from '../../store/imageEdit';
 import { overlayOnlyDetail } from '../DocumentBanner';
 import { useEditorHost } from '../editorHost';
@@ -187,6 +192,11 @@ export function PropertiesPanel() {
           readOnly={stuck}
           setOpacity={setImageOpacity}
           editable={canEditImage(doc, object.id, imageEditor)}
+          originalBlocked={exportOriginalBlocked(
+            doc,
+            [object.id],
+            originalsAvailable(host, imageEditor),
+          )}
         />
       ) : null}
       {clip}
@@ -426,19 +436,22 @@ function ClipSection({
 
 /**
  * 图片这一组。置入的图片有文件名、原始像素和置入后的分辨率（印章和签名多一项不透明度，30%–100%，回车或离开输入框后
- * 生效）；文件里原有的图片没有这些。下面是“裁剪图片…”“替换图片…”（套打底图没有），裁过的写“已裁剪”。
+ * 生效）；文件里原有的图片没有这些。下面是“裁剪图片…”“替换图片…”“导出原图…”（套打底图没有），裁过的写“已裁剪”。
  */
 function ImageSection({
   object,
   readOnly,
   setOpacity,
   editable,
+  originalBlocked,
 }: {
   readonly object: PageObject;
   readonly readOnly: boolean;
   readonly setOpacity: ((opacity: number) => void) | undefined;
   /** 这张图现在能不能裁剪、替换 */
   readonly editable: boolean;
+  /** 现在不能导出原图的原因；能导出时是 null */
+  readonly originalBlocked: string | null;
 }) {
   // 测试里单独画属性面板时没有外壳，按钮是灰的
   const commands = useContext(ShellContext);
@@ -528,6 +541,18 @@ function ImageSection({
               onClick={() => commands?.run('object.replaceImage')}
             >
               {t.menuItems.replaceImage}
+            </button>
+          </div>
+          {/* 另起一行：面板窄时三个按钮排不下 */}
+          <div className="mg-props-actions">
+            <button
+              type="button"
+              className="mg-props-action"
+              disabled={originalBlocked !== null || !commands}
+              title={originalBlocked ?? exportOriginalNote(object)}
+              onClick={() => commands?.run('object.exportOriginal')}
+            >
+              {t.menuItems.exportOriginal}
             </button>
           </div>
           {isSeamPart(object) ? <p className="mg-props-hint">{t.imageEdit.seamPart}</p> : null}

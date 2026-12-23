@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use crate::ocr::Recognizer;
 use crate::ocr_cache::OcrCache;
+use crate::picture_out;
 use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use magpdf_engine::batch::{BatchError, BatchReport, SerialBatch};
@@ -1095,6 +1096,41 @@ async fn handle_request(
                 .await
                 .map_err(|_| ErrorCode::Internal.error_with("预览图编码失败"))??;
             Ok(Some(frame::response_ok(id, &result)))
+        }
+        method::OBJ_IMAGE_SOURCE => {
+            let p: messages::ObjImageSourceParams = decode(params)?;
+            let source = engine
+                .engine
+                .image_source(p.doc_id, ObjectId(p.id))
+                .await
+                .map_err(map_engine_error)?;
+            Ok(Some(frame::response_ok(id, &source)))
+        }
+        method::OBJ_EXPORT_IMAGE => {
+            let p: messages::ObjExportImageParams = decode(params)?;
+            let target = PathBuf::from(&p.path);
+            let (source, data) = engine
+                .engine
+                .original_image(p.doc_id, ObjectId(p.id), p.format, p.path)
+                .await
+                .map_err(map_engine_error)?;
+            // 图在 PDFium 线程上画好了；编码、写盘另起任务做，大图不挡后面的请求
+            respond_later(out, async move {
+                let written =
+                    tokio::task::spawn_blocking(move || picture_out::write_original(&target, data))
+                        .await;
+                match written {
+                    Ok(Ok(())) => frame::response_ok(id, &source),
+                    Ok(Err(error)) => {
+                        let error = EngineError::Save(SaveError::Io(error));
+                        frame::response_err(id, map_engine_error(error))
+                    }
+                    Err(_) => {
+                        frame::response_err(id, ErrorCode::Internal.error_with("导出原图失败"))
+                    }
+                }
+            });
+            Ok(None)
         }
         method::EDIT_CROP_IMAGE => {
             let p: messages::EditCropImageParams = decode(params)?;
@@ -2833,6 +2869,16 @@ mod tests {
             mapped.data.is_none(),
             "原因在 message 里，不放 data：{mapped:?}"
         );
+    }
+
+    /// 写结果文件时磁盘满了（导出原图、保存）：`E_WRITE_FAILED`，原因照实说。临时文件删掉、原有的文件不动见
+    /// [`crate::output_file`] 的测试。
+    #[test]
+    fn a_full_disk_is_a_write_failure_with_the_reason_in_the_message() {
+        let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        let mapped = map_engine_error(EngineError::Save(SaveError::Io(full)));
+        assert_eq!(mapped.code, ErrorCode::WriteFailed.code());
+        assert_eq!(mapped.message, "磁盘空间不足");
     }
 
     /// `render.region` 的错误都是参数不合法（3005）：参数的毛病把说法（写给用户看的）放在 `message` 里，

@@ -21,7 +21,9 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 use crate::app::Shell;
 use crate::batch_job::{self, JobResult};
 use crate::printing;
-use crate::save_location::{check_location, document_stem, invalid, single_file, start_beside};
+use crate::save_location::{
+    check_location, document_stem, invalid, open_document, single_file, start_beside,
+};
 
 /// 测试用：设了这个环境变量就不弹对话框，直接写到它指的文件。平时不用设。
 pub(crate) const OUTPUT_ENV: &str = "MAGPDF_OPTIMIZE_OUTPUT";
@@ -78,7 +80,7 @@ pub(crate) async fn optimize_save(
     let docs = shell.docs();
     let doc = open_document(&docs, doc_id)?;
     // 选完到这里之间可能又打开了别的文件（拖进窗口），不能把它换掉
-    check_location(&shell, &docs, &file, true)?;
+    check_location(&shell.templates, &docs, &file, true)?;
 
     let (scratch, value) = printing::snapshot(&shell, |path| {
         let request = DocWriteCopyParams {
@@ -119,12 +121,6 @@ pub(crate) async fn optimize_save(
     Ok(OptimizeStarted { job_id, name })
 }
 
-fn open_document(docs: &[DocInfo], doc_id: u32) -> Result<&DocInfo, RpcError> {
-    docs.iter()
-        .find(|doc| doc.doc_id == doc_id)
-        .ok_or_else(|| invalid("这份文档没有打开"))
-}
-
 /// 已签名的（完整重写会让签名失效）、加密的（读写层不解密）不做。引擎写副本时也会拦（`doc.writeCopy`）。
 fn check_document(doc: &DocInfo) -> Result<(), RpcError> {
     if doc.signed == Some(true) {
@@ -163,7 +159,7 @@ async fn choose_target(
         file.path().to_path_buf()
     };
     let path = single_file(chosen, &["pdf"])?;
-    check_location(shell, docs, &path, true)?;
+    check_location(&shell.templates, docs, &path, true)?;
     Ok(Some(path))
 }
 

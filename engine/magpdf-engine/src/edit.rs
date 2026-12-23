@@ -61,7 +61,7 @@ pub use clipboard::Clipboard;
 pub use colors::Paint;
 pub use form_explode::FORM_EXPLODE_MAX_OBJECTS;
 pub(crate) use grouping::LayerCopy;
-pub use image_edit::{ImageCropView, visible_bounds};
+pub use image_edit::{ImageCropView, OriginalData, visible_bounds};
 pub use line_edit::{LineSegment, LineText, TextScope};
 pub use seam::{
     SEAM_MAX_PAGES, SEAM_STRIP_MIN_MM, SEAM_WIDTH_MAX_MM, SEAM_WIDTH_MIN_MM, SeamPlaced,
