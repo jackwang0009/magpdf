@@ -380,7 +380,12 @@ async function restartBetweenTheSteps() {
     assert.match(forgotten.err?.message ?? '', /还没有选好/, JSON.stringify(forgotten));
     assert.ok(!existsSync(target), '没有写出文件');
 
-    const fresh = await docOf(page, '乙.pdf');
+    // 旧画面一直是齐的，上面等瓦片看不出引擎补开好了没有：等它答得上来
+    const fresh = await waitFor(
+      '引擎重启后补开了文档',
+      () => docOf(page, '乙.pdf').catch(() => null),
+      15_000,
+    );
     const again = await invokeTry(page, 'choose_optimize_path', { docId: fresh.docId });
     assert.equal(again.ok, true, JSON.stringify(again));
     const started = await invokeTry(page, 'optimize_save', { docId: fresh.docId });
