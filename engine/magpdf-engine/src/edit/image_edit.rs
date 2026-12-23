@@ -617,6 +617,46 @@ impl Session<'_> {
         let size = target.view.size(target.matrix);
         let rect = target.view.view_rect(target.clip.visible()).map(snap);
 
+        let (width, height) = preview_size(size, target.pixels, target.view.swap);
+        // 画面 (s, t) 到位图：矩阵里 y 向上
+        let to_bitmap = Matrix {
+            a: width as f32,
+            b: 0.0,
+            c: 0.0,
+            d: -(height as f32),
+            e: 0.0,
+            f: height as f32,
+        };
+        let matrix = concat(to_bitmap, target.view.to_view());
+        let bitmap = self.preview(&target, (width, height), matrix)?;
+        Ok(ImageCropView {
+            bitmap,
+            size_pt: size,
+            rect,
+        })
+    }
+
+    /// 预览图：整张图按 `matrix`（图单位方块到位图，y 向上）画在 `size` 大的位图上，不带剪切和不透明度。优先画在
+    /// 单独拼的一页上（页面资源里按名字写的颜色空间认得到），拼不出来时在原对象的第二份解析上画。
+    fn preview(&self, target: &Target, size: (u32, u32), matrix: Matrix) -> Result<Bitmap> {
+        if let Ok(Some((pdf, info, map))) = self.parse_page(target.page) {
+            let fill = self
+                .doc
+                .keep_page(target.page)?
+                .object(target.z)
+                .and_then(|object| object.fill_color());
+            if let Some(bytes) =
+                original::page_of_its_own(pdf, &info, &map, target.z, size, matrix, fill)
+                && let Ok(Some(bitmap)) = self.render_alone(bytes, size, target.pixels)
+            {
+                return Ok(bitmap);
+            }
+        }
+        self.preview_in_place(target, matrix)
+    }
+
+    /// 在第二份解析的原对象上画预览。`GetRenderedBitmap` 不带页面资源，按名字写的颜色空间画成全透明。
+    fn preview_in_place(&self, target: &Target, matrix: Matrix) -> Result<Bitmap> {
         let fresh = self.doc.load_page(target.page)?;
         let object = fresh
             .object(target.z)
@@ -637,23 +677,8 @@ impl Session<'_> {
             a: 255,
         });
         object.set_fill_color(Rgba { a: 255, ..fill })?;
-        let (width, height) = preview_size(size, target.pixels, target.view.swap);
-        // 画面 (s, t) 到位图：矩阵里 y 向上
-        let to_bitmap = Matrix {
-            a: width as f32,
-            b: 0.0,
-            c: 0.0,
-            d: -(height as f32),
-            e: 0.0,
-            f: height as f32,
-        };
-        object.set_matrix(concat(to_bitmap, target.view.to_view()))?;
-        let bitmap = object.rendered_image(&fresh)?;
-        Ok(ImageCropView {
-            bitmap,
-            size_pt: size,
-            rect,
-        })
+        object.set_matrix(matrix)?;
+        Ok(object.rendered_image(&fresh)?)
     }
 
     /// 裁剪（`edit.cropImage`）：`rect` 是画面坐标里要露出的那一块，`None` 恢复整张图。和现在露出的一样时什么也

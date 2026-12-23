@@ -1161,6 +1161,33 @@ fn previews_of_masks_and_other_color_spaces_are_right() {
     assert_eq!(at(&keyed, 0.75, 0.5), [255, 0, 0, 255]);
 }
 
+/// 图的颜色空间按名字写在页面资源里：预览照页面上的颜色画，不带裁剪和不透明度。（`GetRenderedBitmap` 不带页面资源，
+/// 画出来全透明。）
+#[test]
+fn previews_of_named_color_spaces_show_the_picture() {
+    // 两个像素：红、蓝
+    for (space, data) in [
+        ("/DeviceRGB", &[255, 0, 0, 0, 0, 255][..]),
+        ("[/Indexed /DeviceRGB 1 <FF0000 0000FF>]", &[0, 1][..]),
+    ] {
+        let dict = "/Width 2 /Height 1 /ColorSpace /CS0 /BitsPerComponent 8";
+        let resources = format!(
+            "/XObject << /Im0 4 0 R >> /ColorSpace << /CS0 {space} >> \
+             /ExtGState << /G0 << /ca 0.5 >> >>"
+        );
+        let content = "q 60 60 30 30 re W n /G0 gs 100 0 0 100 50 50 cm /Im0 Do Q";
+        with_session(
+            pdf("", &resources, &[image(dict, data)], &[content]),
+            |_, session| {
+                let id = summary(session, 0).id;
+                let view = session.image_crop(id).unwrap();
+                assert_eq!(at(&view, 0.25, 0.5), [0, 0, 255, 255], "{space}");
+                assert_eq!(at(&view, 0.75, 0.5), [255, 0, 0, 255], "{space}");
+            },
+        );
+    }
+}
+
 #[test]
 fn the_preview_keeps_transparency_and_ignores_the_opacity() {
     let mask = stream(

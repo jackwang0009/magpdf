@@ -7,6 +7,8 @@
 //! - 其余的画成位图（写 PNG 的是调用方）：在导出的那一页上另写一份内容流，页面和图的像素一样大，只画这张图，剪切、
 //!   不透明度、混合模式都不带，按 1:1 画出来（[`page_of_its_own`]）。
 //! - 页面内容解释不下去的（比如有定不了界的内联图像），改在第二份解析的原对象上画（[`Session::draw_in_place`]）。
+//!
+//! 裁剪对话框的预览图（`obj.imageCrop`）也画在这样单独拼的一页上，按预览要的大小画。
 
 use magpdf_content::PdfDocument;
 use magpdf_content::content::parser::name_decode;
@@ -153,8 +155,18 @@ impl Session<'_> {
                 .keep_page(picture.page)?
                 .object(picture.z)
                 .and_then(|object| object.fill_color());
-            if let Some(bytes) = page_of_its_own(pdf, &info, &map, picture, fill)
-                && let Some(bitmap) = self.render_alone(bytes, picture.pixels)?
+            let (width, height) = picture.pixels;
+            let whole = Matrix {
+                a: width as f32,
+                b: 0.0,
+                c: 0.0,
+                d: height as f32,
+                e: 0.0,
+                f: 0.0,
+            };
+            if let Some(bytes) =
+                page_of_its_own(pdf, &info, &map, picture.z, picture.pixels, whole, fill)
+                && let Some(bitmap) = self.render_alone(bytes, picture.pixels, picture.pixels)?
             {
                 return Ok(bitmap);
             }
@@ -162,17 +174,24 @@ impl Session<'_> {
         self.draw_in_place(picture)
     }
 
-    /// 画 [`page_of_its_own`] 做的那一页。打开以后对不上（不是恰好一张这么大的图）时返回 `None`。
-    fn render_alone(&self, bytes: Vec<u8>, (width, height): (u32, u32)) -> Result<Option<Bitmap>> {
+    /// 画 [`page_of_its_own`] 做的那一页，页面 `width`×`height`。打开以后对不上（不是恰好一张 `pixels` 这么大的图、
+    /// 页面大小不对）时返回 `None`。
+    pub(super) fn render_alone(
+        &self,
+        bytes: Vec<u8>,
+        (width, height): (u32, u32),
+        pixels: (u32, u32),
+    ) -> Result<Option<Bitmap>> {
         let Ok(alone) = Document::load_bytes(self.lib, bytes, None) else {
             return Ok(None);
         };
         let Ok(page) = alone.load_page(0) else {
             return Ok(None);
         };
-        let Some(object) = page.object(0).filter(|object| {
-            page.object_count() == 1 && object.image_pixel_size() == Some((width, height))
-        }) else {
+        let Some(object) = page
+            .object(0)
+            .filter(|object| page.object_count() == 1 && object.image_pixel_size() == Some(pixels))
+        else {
             return Ok(None);
         };
         if (page.width(), page.height()) != (width as f32, height as f32) {
@@ -577,16 +596,18 @@ impl JpegHeader {
     }
 }
 
-/// 在 `pdf`（单独导出的这一页）上另写一页：页面和图的像素一样大，只画这张图。内联图像、`/名字 Do` 照原来的字节
-/// 写，单色蒙版先按原来的次序设好填充色。对不上号时返回 `None`。
-fn page_of_its_own(
+/// 在 `pdf`（单独导出的这一页）上另写一页：页面 `size` 大，只画第 `z` 个对象那张图，图的单位方块按 `matrix` 放到
+/// 页面上。内联图像、`/名字 Do` 照原来的字节写，单色蒙版先按原来的次序设好填充色。对不上号时返回 `None`。
+pub(super) fn page_of_its_own(
     pdf: PdfDocument,
     info: &PageInfo,
     map: &PageMap,
-    picture: &Picture,
+    z: usize,
+    (width, height): (u32, u32),
+    matrix: Matrix,
     fill: Option<Rgba>,
 ) -> Option<Vec<u8>> {
-    let object = image_at(map, picture.z)?;
+    let object = image_at(map, z)?;
     let Detail::Image(image) = &object.detail else {
         return None;
     };
@@ -595,7 +616,6 @@ fn page_of_its_own(
         return None;
     }
     let data = &map.content.data;
-    let (width, height) = picture.pixels;
     let mut content = b"q\n".to_vec();
     if image.mask {
         if object.fill.overflow {
@@ -612,7 +632,9 @@ fn page_of_its_own(
             }
         }
     }
-    content.extend_from_slice(format!("{width} 0 0 {height} 0 0 cm\n").as_bytes());
+    let Matrix { a, b, c, d, e, f } = matrix;
+    let cm = [a, b, c, d, e, f].map(|value| format_real(f64::from(value)));
+    content.extend_from_slice(format!("{} cm\n", cm.join(" ")).as_bytes());
     let drawn = if image.inline {
         object.op.clone()
     } else {
