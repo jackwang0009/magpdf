@@ -293,6 +293,8 @@ export class CanvasController {
     readonly query: string;
     readonly matches: readonly OcrLineRef[];
   } | null = null;
+  /** 第一次有尺寸时已经“适合页面”过了 */
+  private fitted = false;
   private disposed = false;
   /** 吸管点到第几下：引擎回来得晚的让后点的盖过 */
   private pickSequence = 0;
@@ -800,6 +802,11 @@ export class CanvasController {
     return this.document?.currentPage ?? 0;
   }
 
+  /** 画布有没有尺寸。标签页切到别的文档时没有：这时不动视图，切回来还是原来的缩放和位置。 */
+  private get shown(): boolean {
+    return this.containerSize.width > 0 && this.containerSize.height > 0;
+  }
+
   private measure(): void {
     const rect = this.container.getBoundingClientRect();
     const size = { width: Math.round(rect.width), height: Math.round(rect.height) };
@@ -811,7 +818,6 @@ export class CanvasController {
     ) {
       return;
     }
-    const first = this.containerSize.width === 0 && this.containerSize.height === 0;
     this.containerSize = size;
     this.dpr = dpr;
     this.overlayCanvas.width = Math.round(size.width * dpr);
@@ -819,10 +825,13 @@ export class CanvasController {
     this.overlayCanvas.style.width = `${size.width}px`;
     this.overlayCanvas.style.height = `${size.height}px`;
     this.layoutGlCanvas();
-    if (first && size.width > 0 && size.height > 0) {
-      // 首次有尺寸：适合页面
+    if (this.shown) {
       const page = this.currentPage;
-      if (page !== null && this.document) {
+      if (this.fitted) {
+        this.setView(this.view);
+      } else if (page !== null && this.document) {
+        // 首次有尺寸：适合页面
+        this.fitted = true;
         const zoom = fitPageZoom(this.layout.pageSize(page), this.viewport);
         const view = clampView(
           centerOnPage(this.layout, page, zoom, this.viewport),
@@ -831,8 +840,6 @@ export class CanvasController {
         );
         this.store.getState().setView(this.documentId, view);
       }
-    } else {
-      this.setView(this.view);
     }
     this.positionTextEdit();
     this.invalidate();
@@ -898,7 +905,7 @@ export class CanvasController {
     }
     if (state.showRulers !== previous.showRulers) {
       this.layoutGlCanvas();
-      this.setView(this.view);
+      if (this.shown) this.setView(this.view);
     }
     if (state.activeTool !== previous.activeTool) {
       this.syncTool(state.activeTool);

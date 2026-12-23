@@ -1659,3 +1659,51 @@ describe('置入组件（P0 原型）', () => {
     }
   });
 });
+
+describe('切换标签页', () => {
+  it('第一次适合页面；藏起来再切回来，缩放和位置不变，窗口变小了也只收回边界里', () => {
+    const observers: (() => void)[] = [];
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        constructor(callback: () => void) {
+          observers.push(callback);
+        }
+        observe(): void {}
+        disconnect(): void {}
+      },
+    );
+    let size = { width: 0, height: 0 };
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(
+      () => ({ x: 0, y: 0, ...size }) as DOMRect,
+    );
+    const { store, controller } = mount({ pages: 3 });
+    const resize = (width: number, height: number) => {
+      size = { width, height };
+      observers.forEach((notify) => notify());
+    };
+    try {
+      resize(900, 800);
+      const fitted = controller.view;
+      expect(fitted.zoom).not.toBe(1);
+
+      controller.setView({ zoom: 2, x: 60, y: 300 });
+      const view = controller.view;
+      expect(view).toEqual({ zoom: 2, x: 60, y: 300 });
+
+      resize(0, 0);
+      expect(controller.view).toEqual(view);
+      store.setState({ showRulers: !store.getState().showRulers });
+      expect(controller.view).toEqual(view);
+      resize(900, 800);
+      expect(controller.view).toEqual(view);
+
+      resize(0, 0);
+      resize(600, 500);
+      expect(controller.view.zoom).toBe(2);
+    } finally {
+      controller.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+});
