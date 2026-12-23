@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { linearHitTester } from '../document/hitTest';
 import { PageLayout } from '../document/pageLayout';
+import { snapContext } from '../document/snapContext';
+import type { SnapToggles } from '../document/snapContext';
 import type { PageObject, PageSnapshot } from '../document/types';
 import { A4 } from '../document/types';
 import { mmToPt } from '../geometry';
@@ -614,7 +616,10 @@ describe('选择工具：有框的文本拖控制点改框（方案 10.6）', ()
     const effects = drag(contextWith(boxed(1)), east, 30, 10);
     const to = { ...rect, width: rect.width + 30 };
     expect(effects).toEqual([
-      { type: 'overlay', overlay: { box: to } },
+      {
+        type: 'overlay',
+        overlay: { box: to, measure: { kind: 'size', width: to.width, height: to.height } },
+      },
       { type: 'overlay', overlay: null },
       { type: 'resizeBox', id: 't', from: rect, to, vertical: false },
     ]);
@@ -820,5 +825,160 @@ describe('选择工具：框外一圈旋转（《交互设计》2.2）', () => {
     const result = run({ kind: 'idle' }, [pointer('pointerdown', below)], ctx);
     expect(result.state.kind).toBe('pressed');
     expect(selectTool.cursor({ kind: 'idle' }, ctx, ctx.docToScreen(below))).toBe('default');
+  });
+});
+
+describe('选择工具：吸附（《交互设计》2.2）', () => {
+  /** 带吸附的上下文：页面、对象都能吸；`to` 改开关。 */
+  const snapping = (
+    selection: readonly string[] = [],
+    to: Partial<SnapToggles> = {},
+    pages: readonly PageSnapshot[] = [page],
+  ): ToolContext => ({
+    ...context(selection, pages),
+    snap: snapContext({
+      layout,
+      pages,
+      zoom: view.zoom,
+      to: { page: true, objects: true, guides: true, grid: true, ...to },
+    }),
+  });
+  const a = { x: pageOrigin.x + 20, y: pageOrigin.y + 20, width: 40, height: 20 };
+  const from = center('a');
+  const at = (dx: number, dy: number) => ({ x: from.x + dx, y: from.y + dy });
+  const moveOf = (effects: readonly ToolEffect[]) =>
+    effects.find((e) => e.type === 'moveObjects' || e.type === 'duplicateObjects');
+  /** 拖着走 (dx, dy) 再松开，返回挪了多少 */
+  const drag = (ctx: ToolContext, dx: number, dy: number, extra: Partial<ToolPointerEvent> = {}) =>
+    moveOf(
+      run(
+        { kind: 'idle' },
+        [
+          pointer('pointerdown', from),
+          pointer('pointermove', at(dx, dy), extra),
+          pointer('pointerup', at(dx, dy), extra),
+        ],
+        ctx,
+      ).effects,
+    );
+
+  it('靠近页边差几个像素就对上页边，画对齐线、标挪了多少；按住 Ctrl 不吸', () => {
+    // 左边在 20，往左拖 17：差 3 pt（4 px），吸到页面左边
+    expect(drag(snapping(), -17, 0)).toMatchObject({ dx: -20, dy: 0 });
+    expect(drag(snapping(), -17, 0, { ctrl: true })).toMatchObject({ dx: -17, dy: 0 });
+    // 不开吸附时和以前一样
+    expect(drag(context(), -17, 0)).toMatchObject({ dx: -17, dy: 0 });
+
+    const moved = run(
+      { kind: 'idle' },
+      [pointer('pointerdown', from), pointer('pointermove', at(-17, 0))],
+      snapping(),
+    ).effects.at(-1);
+    expect(moved).toMatchObject({
+      type: 'overlay',
+      overlay: { measure: { kind: 'move', dx: -20, dy: 0 } },
+    });
+    const overlay = moved?.type === 'overlay' ? moved.overlay : null;
+    expect(overlay?.snap?.lines).toContainEqual({
+      axis: 'x',
+      at: pageOrigin.x,
+      from: pageOrigin.y,
+      to: pageOrigin.y + A4.height,
+    });
+  });
+
+  it('对齐别的对象的边和中线', () => {
+    // b 的左边在 200：a 的右边 60 往右拖 137，差 3
+    expect(drag(snapping(), 137, 0)).toMatchObject({ dx: 140, dy: 0 });
+    // 关掉“对象”就不吸
+    expect(drag(snapping([], { objects: false }), 137, 0)).toMatchObject({ dx: 137 });
+  });
+
+  it('拖动中按下、放开 Ctrl 马上生效，松手时按当时的算', () => {
+    const ctx = snapping(['a']);
+    const dragging = run(
+      { kind: 'idle' },
+      [pointer('pointerdown', from), pointer('pointermove', at(-17, 0))],
+      ctx,
+    );
+    const rect = (effects: readonly ToolEffect[]) => {
+      const effect = effects.at(-1);
+      return effect?.type === 'overlay' ? effect.overlay?.preview?.get('a') : undefined;
+    };
+    expect(rect(dragging.effects)?.x).toBeCloseTo(a.x - 20, 9);
+    const held = selectTool.modifiers!(
+      dragging.state,
+      { shift: false, alt: false, ctrl: true },
+      ctx,
+    );
+    expect(rect(held.effects)?.x).toBeCloseTo(a.x - 17, 9);
+    const released = selectTool.modifiers!(
+      held.state,
+      { shift: false, alt: false, ctrl: false },
+      ctx,
+    );
+    expect(rect(released.effects)?.x).toBeCloseTo(a.x - 20, 9);
+    const up = run(held.state, [pointer('pointerup', at(-17, 0))], ctx);
+    expect(moveOf(up.effects)).toMatchObject({ dx: -20 });
+  });
+
+  it('Alt 复制也吸，还能对上原来的那个', () => {
+    // 往右拖 43：复制出来的左边离原来的右边 3 pt
+    expect(drag(snapping(['a']), 43, 3, { alt: true })).toMatchObject({
+      type: 'duplicateObjects',
+      dx: 40,
+      dy: 0,
+    });
+    // 移动时原来的位置不算
+    expect(drag(snapping(['a']), 43, 3)).toMatchObject({ type: 'moveObjects', dx: 43, dy: 0 });
+    // 拖着按下 Alt：重新算能吸的东西
+    const ctx = snapping(['a']);
+    const dragging = run(
+      { kind: 'idle' },
+      [pointer('pointerdown', from), pointer('pointermove', at(43, 3))],
+      ctx,
+    );
+    const copy = selectTool.modifiers!(dragging.state, { shift: false, alt: true }, ctx);
+    const effect = copy.effects.at(-1);
+    expect(effect?.type === 'overlay' && effect.overlay?.measure).toEqual({
+      kind: 'move',
+      dx: 40,
+      dy: 0,
+    });
+  });
+
+  it('Shift 限定了方向时只在那个方向上吸，走 45° 时不吸', () => {
+    expect(drag(snapping(), -17, 2, { shift: true })).toMatchObject({ dx: -20, dy: 0 });
+    expect(drag(snapping(), -17, -17, { shift: true })).toMatchObject({ dx: -17, dy: -17 });
+  });
+
+  it('缩放只吸拖着的边，标现在多大', () => {
+    const east = { x: a.x + a.width, y: a.y + a.height / 2 };
+    const effects = run(
+      { kind: 'idle' },
+      [
+        pointer('pointerdown', east),
+        pointer('pointermove', { x: east.x + 137, y: east.y }),
+        pointer('pointerup', { x: east.x + 137, y: east.y }),
+      ],
+      snapping(['a']),
+    ).effects;
+    expect(effects[0]).toMatchObject({
+      type: 'overlay',
+      overlay: { measure: { kind: 'size', width: 180, height: 20 } },
+    });
+    expect(effects.at(-1)).toMatchObject({ type: 'resizeObjects', to: { x: a.x, width: 180 } });
+    // 角上按着 Ctrl 拖不吸（边中点按着 Ctrl 是斜切）
+    const corner = { x: a.x + a.width, y: a.y + a.height };
+    const free = run(
+      { kind: 'idle' },
+      [
+        pointer('pointerdown', corner),
+        pointer('pointermove', { x: corner.x + 137, y: corner.y }, { ctrl: true }),
+        pointer('pointerup', { x: corner.x + 137, y: corner.y }, { ctrl: true }),
+      ],
+      snapping(['a']),
+    ).effects;
+    expect(free.at(-1)).toMatchObject({ type: 'resizeObjects', to: { width: 177 } });
   });
 });

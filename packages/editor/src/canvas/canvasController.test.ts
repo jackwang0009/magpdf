@@ -807,6 +807,8 @@ describe('拖动预览（方案 3.2）', () => {
         },
       ],
     });
+    // 这一组看的是分层预览和松手后的处理，拖多少就挪多少：吸附关掉（吸附另有测试）
+    store.getState().setViewAids({ snap: false });
     const snapshot = () => store.getState().documents.doc!.snapshot;
 
     const edits: PageTransform[][] = [];

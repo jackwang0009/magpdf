@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { linearHitTester } from '../document/hitTest';
 import { PageLayout } from '../document/pageLayout';
+import { snapContext } from '../document/snapContext';
 import type { PageObject } from '../document/types';
 import type { Point } from '../geometry';
 import type { ToolContext, ToolEffect, ToolEvent, ToolPointerEvent } from './machine';
@@ -82,7 +83,10 @@ describe('形状工具', () => {
     ]);
     expect(state.kind).toBe('idle');
     expect(overlays(effects)).toEqual([
-      { shape: { kind: 'rect', from: { x: 44, y: 34 }, to: { x: 100, y: 80 } } },
+      {
+        shape: { kind: 'rect', from: { x: 44, y: 34 }, to: { x: 100, y: 80 } },
+        measure: { kind: 'size', width: 56, height: 46 },
+      },
       null,
     ]);
     expect(inserted(effects)).toEqual([
@@ -171,12 +175,18 @@ describe('形状工具', () => {
     expect(shift.effects).toEqual([
       {
         type: 'overlay',
-        overlay: { shape: { kind: 'rect', from: { x: 100, y: 60 }, to: { x: 130, y: 90 } } },
+        overlay: {
+          shape: { kind: 'rect', from: { x: 100, y: 60 }, to: { x: 130, y: 90 } },
+          measure: { kind: 'size', width: 30, height: 30 },
+        },
       },
     ]);
     const alt = shapeTool.modifiers!(state, { shift: false, alt: true }, ctx);
     expect(overlays(alt.effects)).toEqual([
-      { shape: { kind: 'rect', from: { x: 70, y: 50 }, to: { x: 130, y: 70 } } },
+      {
+        shape: { kind: 'rect', from: { x: 70, y: 50 }, to: { x: 130, y: 70 } },
+        measure: { kind: 'size', width: 60, height: 20 },
+      },
     ]);
     // 闲着时按键不产生任何东西
     expect(
@@ -230,5 +240,74 @@ describe('形状工具', () => {
       pointer('pointerdown', { x: 90, y: 90 }),
     ]);
     expect(state).toMatchObject({ kind: 'pressed', start: { x: 44, y: 34 } });
+  });
+});
+
+describe('形状工具：吸附', () => {
+  const snapping = (extra: Partial<ToolContext> = {}) => {
+    const ctx = context(extra);
+    return {
+      ...ctx,
+      snap: snapContext({
+        layout,
+        pages: ctx.pages,
+        zoom: 1,
+        to: { page: true, objects: true, guides: true, grid: true },
+      }),
+    };
+  };
+  const drawn = (from: Point, to: Point, keys: Partial<ToolPointerEvent> = {}, ctx = snapping()) =>
+    inserted(
+      run(
+        [
+          pointer('pointerdown', from, keys),
+          pointer('pointermove', to, keys),
+          pointer('pointerup', to, keys),
+        ],
+        ctx,
+      ).effects,
+    )[0];
+
+  it('按下的点、拖到的点都吸到页面和对象上；按住 Ctrl 不吸', () => {
+    // 第 1 页从 (24, 24) 起；线的外框是 (34, 34) 宽 50、高 0
+    expect(drawn({ x: 36, y: 26 }, { x: 222, y: 122 })).toMatchObject({
+      from: { x: 10, y: 0 },
+      to: { x: 200, y: 100 },
+    });
+    expect(drawn({ x: 36, y: 26 }, { x: 222, y: 122 }, { ctrl: true })).toMatchObject({
+      from: { x: 12, y: 2 },
+      to: { x: 198, y: 98 },
+    });
+  });
+
+  it('画正方形时吸一条边，另一条照边长', () => {
+    // 竖着拖了 37，下边离页面中线 74 差 3：吸住以后边长是 34
+    expect(drawn({ x: 100, y: 40 }, { x: 119, y: 77 }, { shift: true })).toMatchObject({
+      from: { x: 76, y: 16 },
+      to: { x: 110, y: 50 },
+    });
+  });
+
+  it('画水平线时只沿线的方向吸', () => {
+    const ctx = snapping({ shapeKind: 'line' });
+    expect(drawn({ x: 100, y: 60 }, { x: 222, y: 62 }, { shift: true }, ctx)).toMatchObject({
+      from: { x: 76, y: 36 },
+      to: { x: 200, y: 36 },
+    });
+  });
+
+  it('拖到一半按下 Ctrl 马上不吸', () => {
+    const ctx = snapping();
+    const dragging = run(
+      [pointer('pointerdown', { x: 100, y: 60 }), pointer('pointermove', { x: 222, y: 80 })],
+      ctx,
+    );
+    expect(overlays(dragging.effects).at(-1)?.shape?.to.x).toBe(224);
+    const held = shapeTool.modifiers!(
+      dragging.state,
+      { shift: false, alt: false, ctrl: true },
+      ctx,
+    );
+    expect(overlays(held.effects).at(-1)?.shape?.to.x).toBe(222);
   });
 });

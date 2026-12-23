@@ -175,6 +175,14 @@ export async function connect(port) {
   return { browser, page };
 }
 
+/**
+ * 关掉吸附（默认开着）：按准确的坐标拖动、点放，再查位置的脚本用，免得被旁边的对象吸过去。吸附本身由 guides.mjs 查。
+ */
+export async function snapOff(page) {
+  await page.waitForFunction(() => window.__magpdf?.store);
+  await page.evaluate(() => window.__magpdf.store.getState().setViewAids({ snap: false }));
+}
+
 /** 等画布要的瓦片都到齐：完成数至少 `min`，没有在途和排队的，画面是最新的。返回完成数。 */
 export async function tilesSettled(page, min) {
   const handle = await page.waitForFunction(

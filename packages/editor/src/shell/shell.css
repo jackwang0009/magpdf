@@ -2493,6 +2493,19 @@ button.mg-history-step:not(:disabled):hover {
 .mg-preferences-problem {
   color: var(--mg-danger);
 }
+/* 双击参考线弹的小框 */
+.mg-guide-dialog {
+  width: 300px;
+}
+.mg-guide-dialog-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 10px 0;
+}
+.mg-guide-dialog-row .mg-mm-field {
+  width: 110px;
+}
 /* 关于 MagPDF、导出诊断包（方案 13.4） */
 .mg-about-dialog {
   width: 480px;

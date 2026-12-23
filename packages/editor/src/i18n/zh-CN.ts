@@ -76,7 +76,13 @@ export const zhCN = {
     actualSize: '实际大小',
     rulers: '标尺',
     guides: '参考线',
+    lockGuides: '锁定参考线',
+    clearGuides: '清除参考线',
+    /** 画布空白处右键菜单里的那一项 */
+    showGuides: '显示参考线',
     grid: '网格',
+    snap: '吸附',
+    snapTo: '吸附到',
     showTabOrder: '显示填写顺序',
     frameStats: '帧时间统计（开发）',
     benchmark: '运行性能基准（开发）',
@@ -239,6 +245,9 @@ export const zhCN = {
     seconds: '{n} 秒',
     minutes: '{n} 分钟',
     nudge: '方向键微移',
+    gridSpacing: '网格间距',
+    gridSubdivisions: '网格细分',
+    gridParts: '格',
     editHint:
       '恢复文件：有没保存的修改时，每隔这么久备份一次，程序意外退出后可以找回。按住 Shift 微移 10 倍。',
     autoStart: '打开扫描件时自动识别',
@@ -252,6 +261,8 @@ export const zhCN = {
       historyLimit: '历史记录步数要是 {min} 到 {max} 之间的整数',
       recoveryIntervalSec: '恢复文件间隔要在 {min} 到 {max} 秒之间',
       nudgeMm: '微移步长要在 {min} 到 {max} mm 之间',
+      gridSpacing: '网格间距要在 {min} 到 {max} mm 之间',
+      gridSubdivisions: '网格细分要是 {min} 到 {max} 之间的整数',
     },
     saveFailed: '设置没能保存：{reason}',
   },
@@ -1374,6 +1385,30 @@ export const zhCN = {
     failed: '没能导出原图：{reason}',
     reveal: '打开文件夹',
     revealFailed: '没能打开文件夹：{reason}',
+  },
+  /** 「视图」>「吸附到」里的几项（《交互设计》2.2） */
+  snapTo: {
+    page: '页面',
+    objects: '对象',
+    guides: '参考线',
+    grid: '网格',
+  },
+  /** 拖动时光标旁的数（mm，两位小数） */
+  measure: {
+    move: 'ΔX {x} mm  ΔY {y} mm',
+    size: 'W {w} mm  H {h} mm',
+    guideX: 'X {v} mm',
+    guideY: 'Y {v} mm',
+  },
+  /** 双击参考线弹的框（《交互设计》8） */
+  guideDialog: {
+    title: '参考线位置',
+    x: '离页面左边',
+    y: '离页面上边',
+    range: '位置要在 0 到 {max} mm 之间',
+    invalid: '看不懂这个数，写数字或算式，比如 100 或 210/2',
+    ok: '确定',
+    cancel: '取消',
   },
   /** 图上的裁剪框（套打底图、裁剪图片共用） */
   cropBox: {

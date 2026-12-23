@@ -33,6 +33,7 @@ import {
   parkMouse,
   repo,
   sleep,
+  snapOff,
   tilesSettled,
   waitFor,
 } from './harness.mjs';
@@ -103,6 +104,7 @@ let browser;
 try {
   let page;
   ({ browser, page } = await connect(port));
+  await snapOff(page);
   await tilesSettled(page, 1);
   await parkMouse(page);
   const before = await documentState(page);

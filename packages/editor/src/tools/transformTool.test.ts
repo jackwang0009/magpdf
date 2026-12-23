@@ -7,6 +7,7 @@ import {
   startPose,
 } from '../document/freeTransform';
 import type { Pose, TransformSession } from '../document/freeTransform';
+import { buildSnapTargets } from '../document/snapping';
 import type { Point, Rect } from '../geometry';
 import { ROTATE_CURSOR } from './cursors';
 import type { ToolPointerEvent } from './machine';
@@ -233,5 +234,113 @@ describe('光标', () => {
     expect(transformCursor(transformIdle, ctx(current), { x: 340, y: 250 })).toBe(ROTATE_CURSOR);
     const turned = session({ pose: rotatePose(startPose(start), 90) });
     expect(transformCursor(transformIdle, ctx(turned), { x: 200, y: 350 })).toBe('ns-resize');
+  });
+});
+
+describe('变换框：吸附（《交互设计》2.2）', () => {
+  const page: Rect = { x: 0, y: 0, width: 600, height: 800 };
+  /** 在 600×800 的页上拖，能吸页面、`objects` 和参考线。返回记下的那一步和拖动中最后一次的提示。 */
+  function snapDrag(
+    from: Point,
+    to: Point,
+    {
+      objects = [],
+      x = [],
+      keys = {},
+      current = session(),
+    }: {
+      readonly objects?: readonly Rect[];
+      readonly x?: readonly number[];
+      readonly keys?: Partial<ToolPointerEvent>;
+      readonly current?: TransformSession;
+    } = {},
+  ) {
+    const ctx = {
+      session: current,
+      docToScreen: same,
+      dragThreshold: 4,
+      page: 0,
+      snap: {
+        threshold: 4.5,
+        targets: () => buildSnapTargets({ page, pageEdges: true, objects, guides: { x, y: [] } }),
+      },
+    };
+    let state: TransformState = transformIdle;
+    const effects: TransformEffect[] = [];
+    for (const event of [
+      pointer('pointerdown', from, keys),
+      pointer('pointermove', to, keys),
+      pointer('pointerup', to, keys),
+    ]) {
+      const result = transformTransition(state, event, ctx);
+      state = result.state;
+      effects.push(...result.effects);
+    }
+    const record = effects.find((e) => e.type === 'record');
+    const shown = effects.find((e) => e.type === 'pose');
+    return {
+      pose: record?.type === 'record' ? record.pose : undefined,
+      snap: shown?.type === 'pose' ? shown.snap : undefined,
+      measure: shown?.type === 'pose' ? shown.measure : undefined,
+    };
+  }
+
+  it('框里拖着移动：外框吸页面，标挪了多少、画对齐线；按住 Ctrl 不吸', () => {
+    const from = { x: 150, y: 220 };
+    const moved = snapDrag(from, { x: 53, y: 220 });
+    expect(moved.pose!.matrix.slice(4)).toEqual([-100, 0]);
+    expect(moved.measure).toEqual({ kind: 'move', dx: -100, dy: 0 });
+    expect(moved.snap?.lines).toContainEqual({ axis: 'x', at: 0, from: 0, to: 800 });
+    const free = snapDrag(from, { x: 53, y: 220 }, { keys: { ctrl: true } });
+    expect(free.pose!.matrix.slice(4)).toEqual([-97, 0]);
+    expect(free.snap).toBeUndefined();
+  });
+
+  it('拖右边的控制点吸对象的边，标现在多大', () => {
+    const dragged = snapDrag(
+      { x: 300, y: 250 },
+      { x: 347, y: 250 },
+      { objects: [{ x: 350, y: 210, width: 10, height: 10 }] },
+    );
+    expect(handlePosition(start, dragged.pose!.matrix, 'e').x).toBeCloseTo(350, 9);
+    expect(dragged.measure).toEqual({
+      kind: 'size',
+      width: expect.closeTo(250, 9),
+      height: expect.closeTo(100, 9),
+    });
+    expect(dragged.snap?.lines).toEqual([{ axis: 'x', at: 350, from: 200, to: 300 }]);
+  });
+
+  it('转了 90° 的框，控制点往下拖时吸横线', () => {
+    const current = session({ pose: rotatePose(startPose(start), 90) });
+    const dragged = snapDrag(
+      { x: 200, y: 350 },
+      { x: 200, y: 397 },
+      { current, objects: [{ x: 500, y: 400, width: 10, height: 10 }] },
+    );
+    expect(handlePosition(start, dragged.pose!.matrix, 'e').y).toBeCloseTo(400, 9);
+  });
+
+  it('等比拖角：吸近的那条边，另一条按比例', () => {
+    const current = session({ lockRatio: true });
+    const dragged = snapDrag({ x: 300, y: 300 }, { x: 397, y: 310 }, { current, x: [400] });
+    const corner = handlePosition(start, dragged.pose!.matrix, 'se');
+    expect(corner.x).toBeCloseTo(400, 9);
+    expect(corner.y).toBeCloseTo(350, 9);
+  });
+
+  it('转过 30° 的框不等比地拖角：角点吸过去', () => {
+    const current = session({ pose: rotatePose(startPose(start), 30) });
+    const corner = handlePosition(start, current.pose.matrix, 'se');
+    const dragged = snapDrag(corner, { x: corner.x + 6, y: corner.y }, { current, x: [270] });
+    const after = handlePosition(start, dragged.pose!.matrix, 'se');
+    expect(after.x).toBeCloseTo(270, 9);
+    expect(after.y).toBeCloseTo(corner.y, 9);
+  });
+
+  it('旋转不吸', () => {
+    const rotated = snapDrag({ x: 340, y: 250 }, { x: 340, y: 300 });
+    expect(rotated.snap).toBeUndefined();
+    expect(rotated.measure).toBeUndefined();
   });
 });

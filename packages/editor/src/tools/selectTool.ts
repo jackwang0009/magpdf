@@ -3,6 +3,15 @@ import { selectable } from '../document/hitTest';
 import { pageIndex } from '../document/groups';
 import { rotationMatrix } from '../document/pageSpace';
 import type { Matrix } from '../document/pageSpace';
+import {
+  BOTH_AXES,
+  NO_AXES,
+  moveFeedback,
+  resizeFeedback,
+  snapMove,
+  snapResize,
+} from '../document/snapping';
+import type { SnapAxes, SnapFeedback, SnapTargets } from '../document/snapping';
 import { MIN_BOX_PT } from '../document/textBox';
 import {
   distance,
@@ -24,7 +33,14 @@ import {
 } from './handles';
 import type { HandleId } from './handles';
 import { isImmovable, transition } from './machine';
-import type { ToolContext, ToolEffect, ToolMachine, ToolPointerEvent, Transition } from './machine';
+import type {
+  InteractionOverlay,
+  ToolContext,
+  ToolEffect,
+  ToolMachine,
+  ToolPointerEvent,
+  Transition,
+} from './machine';
 import { ROTATE_CURSOR } from './cursors';
 
 /**
@@ -37,6 +53,9 @@ import { ROTATE_CURSOR } from './cursors';
  * 只能叠加内容的页（方案 2.3）上，原有的对象照常可以点选、框选，但不能修改：选区里只要有一个这样的
  * 对象（锁定的对象也一样），就没有控制点和旋转热区，拖动、微移、删除都不起作用；按着 Alt 拖动是复制，原来的不动，
  * 照样可以。
+ *
+ * 开着吸附（`ctx.snap`）时拖动移动、拖控制点缩放会吸过去（见 `document/snapping`）：修正的是指针走了多少，按住
+ * Ctrl 暂时不吸。旋转、斜切、方向键微移不吸。
  */
 export type SelectState =
   | { readonly kind: 'idle' }
@@ -68,6 +87,10 @@ export type SelectState =
       readonly constrain: boolean;
       /** 里面有不能修改、锁定的对象：只能复制，不按 Alt 时什么都不动，光标提示“不行” */
       readonly frozen: boolean;
+      /** 按着 Ctrl：暂时不吸 */
+      readonly noSnap: boolean;
+      /** 开始拖时算好的吸附用的东西；没开吸附时没有 */
+      readonly snapping?: MoveSnapping;
     }
   | {
       readonly kind: 'pressedHandle';
@@ -96,6 +119,10 @@ export type SelectState =
       readonly aboutCenter: boolean;
       /** 按着 Ctrl 拖边中点：斜切，不缩放 */
       readonly skew: boolean;
+      /** 按着 Ctrl：暂时不吸 */
+      readonly noSnap: boolean;
+      /** 开始缩放时算好的能吸的东西；没开吸附、选区在几页上时没有 */
+      readonly snapping?: SnapTargets;
     }
   | {
       readonly kind: 'rotating';
@@ -111,6 +138,17 @@ export type SelectState =
       readonly blank: boolean;
       readonly moved: boolean;
     };
+
+/** 移动时的吸附。 */
+interface MoveSnapping {
+  /** 按住拖的那个对象在哪一页 */
+  readonly page: number;
+  /** 拿去对的框：这一页上拖着的对象合起来的外框（开始时的位置） */
+  readonly box: Rect;
+  readonly targets: SnapTargets;
+  /** `targets` 是按复制算的：原来的对象也能对 */
+  readonly copy: boolean;
+}
 
 type MovingState = Extract<SelectState, { kind: 'moving' }>;
 type ScalingState = Extract<SelectState, { kind: 'scaling' }>;
@@ -142,9 +180,10 @@ export const selectTool: ToolMachine<SelectState> = {
     }
   },
   modifiers(state, keys, ctx) {
-    // 拖动中按下、放开 Alt（复制、以中心为准）、Shift（限定方向、等比、吸附）、Ctrl（斜切）立刻生效
+    // 拖动中按下、放开 Alt（复制、以中心为准）、Shift（限定方向、等比、吸附）、Ctrl（斜切、不吸）立刻生效
     if (state.kind === 'moving') {
-      return dragStep(state, { ...state, copy: keys.alt, constrain: keys.shift });
+      const patch = { copy: keys.alt, constrain: keys.shift, noSnap: keys.ctrl ?? state.noSnap };
+      return dragStep(ctx, state, updateMove(ctx, state, patch));
     }
     if (state.kind === 'scaling') {
       return scaleStep(ctx, state, {
@@ -152,6 +191,7 @@ export const selectTool: ToolMachine<SelectState> = {
         keepRatio: keepAspectRatio(ctx, state.ids, keys.shift),
         aboutCenter: keys.alt,
         skew: (keys.ctrl ?? state.skew) && state.handle.length === 1,
+        noSnap: keys.ctrl ?? state.noSnap,
       });
     }
     if (state.kind === 'rotating') return rotateStep({ ...state, snap: keys.shift });
@@ -288,15 +328,19 @@ function onPointerMove(
       }
       if (state.hitId) {
         const ids = dragTargets(ctx, state.hitId);
-        return dragStep(null, {
+        const startRects = rectsFor(ctx, ids);
+        const snapping = moveSnapping(ctx, state.hitId, ids, startRects, event.alt);
+        return dragStep(ctx, null, {
           kind: 'moving',
           startDoc: state.startDoc,
           currentDoc: event.doc,
           ids,
-          startRects: rectsFor(ctx, ids),
+          startRects,
           copy: event.alt,
           constrain: event.shift,
           frozen: isImmovable(ctx, ids),
+          noSnap: event.ctrl,
+          ...(snapping ? { snapping } : {}),
         });
       }
       const base = state.shift ? ctx.selection : [];
@@ -322,16 +366,22 @@ function onPointerMove(
       });
     }
     case 'moving':
-      return dragStep(state, {
-        ...state,
-        currentDoc: event.doc,
-        copy: event.alt,
-        constrain: event.shift,
-      });
+      return dragStep(
+        ctx,
+        state,
+        updateMove(ctx, state, {
+          currentDoc: event.doc,
+          copy: event.alt,
+          constrain: event.shift,
+          noSnap: event.ctrl,
+        }),
+      );
     case 'pressedHandle': {
       if (distance(state.startScreen, event.screen) < ctx.options.dragThreshold) {
         return transition(state);
       }
+      const page = singlePage(ctx, state.ids);
+      const snapping = page === null ? undefined : ctx.snap?.targets(page, state.ids);
       return scaleStep(ctx, null, {
         kind: 'scaling',
         handle: state.handle,
@@ -345,6 +395,8 @@ function onPointerMove(
         resizesBox: state.resizesBox,
         aboutCenter: event.alt,
         skew: event.ctrl && state.handle.length === 1,
+        noSnap: event.ctrl,
+        ...(snapping ? { snapping } : {}),
       });
     }
     case 'scaling':
@@ -354,6 +406,7 @@ function onPointerMove(
         keepRatio: keepAspectRatio(ctx, state.ids, event.shift),
         aboutCenter: event.alt,
         skew: event.ctrl && state.handle.length === 1,
+        noSnap: event.ctrl,
       });
     case 'rotating':
       return rotateStep({
@@ -395,11 +448,13 @@ function onPointerUp(
     case 'moving': {
       // 不能修改、又没按 Alt：什么也没画，什么也不做
       if (state.frozen && !state.copy && !event.alt) return transition(idle);
-      const { x: dx, y: dy } = dragDelta({
-        ...state,
+      const last = updateMove(ctx, state, {
         currentDoc: event.doc,
+        copy: event.alt,
         constrain: event.shift,
+        noSnap: event.ctrl,
       });
+      const { x: dx, y: dy } = dragDelta(ctx, last);
       const effects: ToolEffect[] = [{ type: 'overlay', overlay: null }];
       if (dx !== 0 || dy !== 0) {
         if (event.alt) effects.push({ type: 'duplicateObjects', ids: state.ids, dx, dy });
@@ -410,7 +465,7 @@ function onPointerUp(
     case 'pressedHandle':
       return transition(idle);
     case 'scaling': {
-      const final = { ...state, currentDoc: event.doc };
+      const final = { ...state, currentDoc: event.doc, noSnap: event.ctrl };
       const effects: ToolEffect[] = [{ type: 'overlay', overlay: null }];
       if (final.skew) {
         const matrix = skewMatrix(final);
@@ -419,9 +474,10 @@ function onPointerUp(
         }
         return transition(idle, ...effects);
       }
-      const to = scaleTarget(final);
+      const to = scaleTarget(ctx, final);
       if (!state.resizesBox) {
-        effects.push({ type: 'resizeObjects', rects: scalePreview(final), from: state.bbox, to });
+        const rects = scalePreview(final, to);
+        effects.push({ type: 'resizeObjects', rects, from: state.bbox, to });
       } else if (!sameRect(state.bbox, to)) {
         effects.push({
           type: 'resizeBox',
@@ -618,15 +674,69 @@ export function selectionScreenRect(ctx: ToolContext): Rect | null {
   return rectFromPoints(a, b);
 }
 
+/** 这一点是不是在当前选区的缩放控制点上（参考线让着控制点）。 */
+export function onSelectionHandle(ctx: ToolContext, screen: Point): boolean {
+  if (ctx.selection.length === 0 || isImmovable(ctx, ctx.selection)) return false;
+  const bbox = selectionScreenRect(ctx);
+  return bbox !== null && hitHandle(bbox, screen) !== null;
+}
+
 function marqueeScreenRect(ctx: ToolContext, a: Point, b: Point): Rect {
   return rectFromPoints(ctx.docToScreen(a), ctx.docToScreen(b));
 }
 
-/** 拖到当前位置挪了多少；按着 Shift 时只留水平、竖直、45° 方向上的那一部分。 */
-function dragDelta(state: MovingState): Point {
+/** 拖到当前位置挪了多少；按着 Shift 时只留水平、竖直、45° 方向上的那一部分，再按吸附修正。 */
+function dragDelta(ctx: ToolContext, state: MovingState): Point {
   const dx = state.currentDoc.x - state.startDoc.x;
   const dy = state.currentDoc.y - state.startDoc.y;
-  return state.constrain ? constrainDelta(dx, dy) : { x: dx, y: dy };
+  const raw = state.constrain ? constrainDelta(dx, dy) : { x: dx, y: dy };
+  if (!ctx.snap || !state.snapping || state.noSnap) return raw;
+  const { targets, box } = state.snapping;
+  const axes = state.constrain ? constrainedAxes(raw) : BOTH_AXES;
+  return snapMove(targets, box, raw.x, raw.y, ctx.snap, axes);
+}
+
+/** 移动时拿去对的框和能吸的东西：按住拖的那个对象所在的页。复制时原来的对象也能对。 */
+function moveSnapping(
+  ctx: ToolContext,
+  hitId: string,
+  ids: readonly string[],
+  startRects: ReadonlyMap<string, Rect>,
+  copy: boolean,
+): MoveSnapping | undefined {
+  const page = ctx.objectById(hitId)?.page;
+  if (!ctx.snap || page === undefined) return undefined;
+  const box = unionRects(
+    ids.flatMap((id) => (ctx.objectById(id)?.page === page ? (startRects.get(id) ?? []) : [])),
+  );
+  if (!box) return undefined;
+  return { page, box, copy, targets: ctx.snap.targets(page, copy ? [] : ids) };
+}
+
+/** 换上拖动中的新情况；在“复制”和“移动”之间换了的话，能吸的东西重算一次。 */
+function updateMove(
+  ctx: ToolContext,
+  state: MovingState,
+  patch: Partial<Pick<MovingState, 'currentDoc' | 'copy' | 'constrain' | 'noSnap'>>,
+): MovingState {
+  const next = { ...state, ...patch };
+  const { snapping } = next;
+  if (!ctx.snap || !snapping || snapping.copy === next.copy) return next;
+  const targets = ctx.snap.targets(snapping.page, next.copy ? [] : next.ids);
+  return { ...next, snapping: { ...snapping, copy: next.copy, targets } };
+}
+
+/** 选区都在同一页时是那一页，否则 null。 */
+function singlePage(ctx: ToolContext, ids: readonly string[]): number | null {
+  const pages = new Set(ids.flatMap((id) => ctx.objectById(id)?.page ?? []));
+  return pages.size === 1 ? [...pages][0]! : null;
+}
+
+/** 按着 Shift 限定了方向时能吸的方向：只走水平、竖直的吸那一个方向，走 45° 的不吸。 */
+export function constrainedAxes(delta: Point): SnapAxes {
+  if (delta.y === 0) return { x: true, y: false };
+  if (delta.x === 0) return { x: false, y: true };
+  return NO_AXES;
 }
 
 const TAN_22_5 = Math.tan(Math.PI / 8);
@@ -642,24 +752,45 @@ export function constrainDelta(dx: number, dy: number): Point {
 }
 
 /**
- * 拖动中的一步：画出拖到的地方。复制时原来的对象也留着；不能修改、又不是在复制时什么也不画（刚放开 Alt 的话把画着
- * 的撤掉）。
+ * 拖动中的一步：画出拖到的地方、挪了多少、对上了什么。复制时原来的对象也留着；不能修改、又不是在复制时什么也不画
+ * （刚放开 Alt 的话把画着的撤掉）。
  */
-function dragStep(previous: MovingState | null, next: MovingState): Transition<SelectState> {
+function dragStep(
+  ctx: ToolContext,
+  previous: MovingState | null,
+  next: MovingState,
+): Transition<SelectState> {
   if (next.frozen && !next.copy) {
     return previous?.copy
       ? transition<SelectState>(next, { type: 'overlay', overlay: null })
       : transition<SelectState>(next);
   }
-  const preview = movePreview(next);
+  const { x, y } = dragDelta(ctx, next);
+  const preview = movePreview(next, x, y);
+  const { snapping } = next;
+  const feedback =
+    ctx.snap && snapping && !next.noSnap
+      ? moveFeedback(snapping.targets, translateRect(snapping.box, x, y))
+      : null;
   return transition<SelectState>(next, {
     type: 'overlay',
-    overlay: next.copy ? { preview, copy: true } : { preview },
+    overlay: {
+      preview,
+      ...(next.copy ? { copy: true } : {}),
+      measure: { kind: 'move', dx: x, dy: y },
+      ...shown(feedback),
+    },
   });
 }
 
-function movePreview(state: MovingState): Map<string, Rect> {
-  const { x, y } = dragDelta(state);
+/** 有线、有空隙时才带上。 */
+function shown(feedback: SnapFeedback | null): Pick<InteractionOverlay, 'snap'> {
+  return feedback && (feedback.lines.length > 0 || feedback.gaps.length > 0)
+    ? { snap: feedback }
+    : {};
+}
+
+function movePreview(state: MovingState, x: number, y: number): Map<string, Rect> {
   const out = new Map<string, Rect>();
   for (const [id, rect] of state.startRects) out.set(id, translateRect(rect, x, y));
   return out;
@@ -673,10 +804,18 @@ function isBoxResize(ctx: ToolContext): boolean {
   return ctx.objectById(ctx.selection[0]!)?.object.component?.box?.scale !== undefined;
 }
 
-/** 拖到当前位置时，选区的包围盒变成什么样 */
-function scaleTarget(state: ScalingState): Rect {
+/** 拖控制点时指针走了多少，按吸附修正过（只吸拖着的边）。 */
+function scaleDelta(ctx: ToolContext, state: ScalingState): Point {
   const dx = state.currentDoc.x - state.startDoc.x;
   const dy = state.currentDoc.y - state.startDoc.y;
+  if (!ctx.snap || !state.snapping || state.noSnap) return { x: dx, y: dy };
+  const { snapping, bbox, handle, keepRatio, aboutCenter } = state;
+  return snapResize(snapping, bbox, handle, dx, dy, { keepRatio, aboutCenter }, ctx.snap);
+}
+
+/** 拖到当前位置时，选区的包围盒变成什么样 */
+function scaleTarget(ctx: ToolContext, state: ScalingState): Rect {
+  const { x: dx, y: dy } = scaleDelta(ctx, state);
   const resize = state.aboutCenter ? resizeRectAboutCenter : resizeRectByHandle;
   if (!state.resizesBox) {
     const to = resize(state.bbox, state.handle, dx, dy, state.keepRatio);
@@ -701,7 +840,7 @@ function scaleStep(
   previous: ScalingState | null,
   next: ScalingState,
 ): Transition<SelectState> {
-  if (!next.skew) return transition<SelectState>(next, scaleOverlay(next));
+  if (!next.skew) return transition<SelectState>(next, scaleOverlay(ctx, next));
   const blocked = distortBlocked(ctx, next.ids);
   if (blocked === null) {
     const transform = { ids: next.ids, matrix: skewMatrix(next) };
@@ -726,11 +865,22 @@ function rotateStep(state: RotatingState): Transition<SelectState> {
   });
 }
 
-/** 拖控制点时画什么：整体缩放画各个对象的虚线框，改框只画新的框（框里的字不跟着拉伸）。 */
-function scaleOverlay(state: ScalingState): ToolEffect {
+/**
+ * 拖控制点时画什么：整体缩放画各个对象的虚线框，改框只画新的框（框里的字不跟着拉伸）；标上现在多大、对上了什么。
+ */
+function scaleOverlay(ctx: ToolContext, state: ScalingState): ToolEffect {
+  const to = scaleTarget(ctx, state);
+  const feedback =
+    ctx.snap && state.snapping && !state.noSnap
+      ? resizeFeedback(state.snapping, to, state.handle)
+      : null;
   return {
     type: 'overlay',
-    overlay: state.resizesBox ? { box: scaleTarget(state) } : { preview: scalePreview(state) },
+    overlay: {
+      ...(state.resizesBox ? { box: to } : { preview: scalePreview(state, to) }),
+      measure: { kind: 'size', width: to.width, height: to.height },
+      ...shown(feedback),
+    },
   };
 }
 
@@ -764,8 +914,7 @@ function sameRect(a: Rect, b: Rect): boolean {
   return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
 }
 
-function scalePreview(state: ScalingState): Map<string, Rect> {
-  const target = scaleTarget(state);
+function scalePreview(state: ScalingState, target: Rect): Map<string, Rect> {
   const out = new Map<string, Rect>();
   for (const [id, rect] of state.startRects) out.set(id, mapRectBetween(rect, state.bbox, target));
   return out;

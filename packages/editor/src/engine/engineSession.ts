@@ -168,6 +168,7 @@ import { isIdentity } from '../document/freeTransform';
 import { metaPatcher } from '../document/groups';
 import {
   applyMatrix,
+  composeMatrix,
   displayMatrix,
   invertMatrix,
   pageTransformToUser,
@@ -459,6 +460,8 @@ interface EnginePage {
   readonly pageId: number;
   /** PDF 用户空间到页面坐标的矩阵。要等这一页的旋转和可见区域取到之后才有。 */
   display: Matrix | null;
+  /** 上一次取到的矩阵（`display` 作废时不清）：页面转了、裁了，参考线要跟着换算 */
+  lastDisplay?: Matrix;
   /** 对象列表取到过没有 */
   loaded: boolean;
   /** 正在取对象列表的那一次的序号；0 表示没有在取。又发起一次时，前一次的结果作废。 */
@@ -2104,6 +2107,7 @@ export class EngineSession implements EditorHost {
         .sort((a, b) => a.index - b.index)
         .map((page, index) => ({
           index,
+          key: page.pageId,
           width: page.width,
           height: page.height,
           objects: [],
@@ -2220,6 +2224,31 @@ export class EngineSession implements EditorHost {
   }
 
   /**
+   * 页面的摆法和上次取到的不一样了（旋转、裁剪）：这一页的参考线按新旧矩阵换算，跟着页面内容走。
+   */
+  private followPage(document: EngineDocument, page: EnginePage, display: Matrix): void {
+    const before = page.lastDisplay;
+    page.lastDisplay = display;
+    const back = before && invertMatrix(before);
+    if (!before || !back || before.every((value, i) => Math.abs(value - display[i]!) < 1e-9)) {
+      return;
+    }
+    this.store.getState().transformGuides(document.id, page.pageId, composeMatrix(back, display));
+  }
+
+  /** 引擎重启以后页面编号是新的：参考线按页的先后换到新编号上。 */
+  private carryGuides(document: EngineDocument, before: readonly EnginePage[]): void {
+    before.forEach((page, index) => {
+      const next = document.pages[index];
+      if (next && page.lastDisplay) next.lastDisplay = page.lastDisplay;
+    });
+    this.store.getState().rekeyGuides(document.id, (key) => {
+      const index = before.findIndex((page) => page.pageId === key);
+      return document.pages[index]?.pageId ?? null;
+    });
+  }
+
+  /**
    * 取一页的对象列表放进 store（第一次还要先取这一页的旋转和可见区域）。
    * 已经取过的页再调就是重新取：文档变了之后以引擎的对象为准。
    */
@@ -2244,6 +2273,7 @@ export class EngineSession implements EditorHost {
         if (!current()) return;
         display = displayMatrix({ cropBox: info.cropBox, rotate: info.rotate });
         page.display = display;
+        this.followPage(document, page, display);
         if (info.fidelity !== 'pending') {
           const at = document.pages.indexOf(page);
           this.setOverlayOnly(document, at, overlayOnlyOf(info).overlayOnly?.reason ?? null);
@@ -4291,6 +4321,7 @@ export class EngineSession implements EditorHost {
       if (!old) {
         return {
           index,
+          key: info.pageId,
           width: info.width,
           height: info.height,
           objects: [],
@@ -4374,7 +4405,9 @@ export class EngineSession implements EditorHost {
         document.docId = match.docId;
         document.draft = match.draft === true;
         document.version = snapshot.version;
+        const before = document.pages;
         document.pages = pagesOf(snapshot);
+        this.carryGuides(document, before);
         document.pagesVersion = snapshot.version;
         document.restores++;
         this.releasePageWaiters(document, true);

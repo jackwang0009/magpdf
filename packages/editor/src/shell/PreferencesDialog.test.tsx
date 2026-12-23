@@ -3,6 +3,8 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { DEFAULT_GRID } from '../document/grid';
+import type { GridSettings } from '../document/grid';
 import { format, t } from '../i18n';
 import { DEFAULT_SETTINGS } from '../settings';
 import type { AppSettings, SettingsHost } from '../settings';
@@ -37,6 +39,7 @@ afterEach(() => {
 function setup(settings: AppSettings = DEFAULT_SETTINGS, failWith?: string) {
   const patches: Partial<AppSettings>[] = [];
   const saved: AppSettings[] = [];
+  const grids: GridSettings[] = [];
   let closed = 0;
   let cleared = 0;
   const host: SettingsHost = {
@@ -62,6 +65,8 @@ function setup(settings: AppSettings = DEFAULT_SETTINGS, failWith?: string) {
           cleared++;
           return Promise.resolve();
         }}
+        grid={DEFAULT_GRID}
+        onGridSaved={(grid) => grids.push(grid)}
       />,
     ),
   );
@@ -82,6 +87,7 @@ function setup(settings: AppSettings = DEFAULT_SETTINGS, failWith?: string) {
     field,
     patches,
     saved,
+    grids,
     closed: () => closed,
     cleared: () => cleared,
   };
@@ -160,6 +166,23 @@ describe('偏好设置对话框', () => {
       format(t.preferences.saveFailed, { reason: '拒绝访问' }),
     );
     expect(closed()).toBe(0);
+  });
+
+  it('网格间距和细分：不在范围里说范围；只改了网格时不存别的设置', async () => {
+    const { button, field, view, patches, grids, closed } = setup();
+    type(field(t.preferences.gridSpacing) as HTMLInputElement, '0');
+    act(() => button(t.preferences.ok).click());
+    await settle();
+    expect(view.querySelector('[role="alert"]')?.textContent).toBe(
+      format(t.preferences.invalid.gridSpacing, { min: 1, max: 100 }),
+    );
+    type(field(t.preferences.gridSpacing) as HTMLInputElement, '10');
+    type(field(t.preferences.gridSubdivisions) as HTMLInputElement, '4');
+    act(() => button(t.preferences.ok).click());
+    await settle();
+    expect(grids).toEqual([{ spacing: 10, subdivisions: 4 }]);
+    expect(patches).toEqual([]);
+    expect(closed()).toBe(1);
   });
 
   it('文件里的恢复间隔不在选项里时也列出来', () => {

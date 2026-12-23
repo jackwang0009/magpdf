@@ -2,6 +2,7 @@ import type { ShapeKind } from '@magpdf/protocol';
 import type { HitTester } from '../document/hitTest';
 import type { PageLayout } from '../document/pageLayout';
 import type { Matrix } from '../document/pageSpace';
+import type { SnapContext, SnapFeedback } from '../document/snapping';
 import type { PageObject, PageSnapshot } from '../document/types';
 import type { Point, Rect, Size } from '../geometry';
 import type { ViewState } from '../view/viewState';
@@ -68,6 +69,8 @@ export interface ToolContext {
   };
   /** 图层面板里只在这次打开锁定的对象：`pages` 里标了 `locked`，`objectById` 给的没标 */
   readonly uiLocked?: ReadonlySet<string>;
+  /** 吸附：拖动时能吸的东西和阈值；没开“吸附”时不给 */
+  readonly snap?: SnapContext;
   /**
    * 这些对象做不了翻转、斜切（`distort`）或旋转（`rotate`）时的原因，能做是 null；`uniform` 有原因时宽、高只能一起
    * 按比例改（边中点也一样）。不给就都能做。
@@ -87,6 +90,11 @@ export interface ToolOptions {
   /** 拖动判定阈值（px） */
   readonly dragThreshold: number;
 }
+
+/** 拖动时光标旁边的数（pt）：移动了多少，或者现在多大。 */
+export type Measure =
+  | { readonly kind: 'move'; readonly dx: number; readonly dy: number }
+  | { readonly kind: 'size'; readonly width: number; readonly height: number };
 
 /** 交互过程中的临时图形，由叠加层绘制（不进 store） */
 export interface InteractionOverlay {
@@ -110,6 +118,10 @@ export interface InteractionOverlay {
    * 形状工具拖着画的形状：直线是两头，别的是外框的两个对角（文档坐标）。按形状设置里的颜色、线宽、线型画出来
    */
   readonly shape?: { readonly kind: ShapeKind; readonly from: Point; readonly to: Point };
+  /** 吸住时画的对齐线、相等的空隙（文档坐标） */
+  readonly snap?: SnapFeedback;
+  /** 光标旁边标的数 */
+  readonly measure?: Measure;
 }
 
 export type ToolEffect =

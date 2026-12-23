@@ -33,8 +33,11 @@ import {
   undoPose,
 } from '../document/freeTransform';
 import type { TransformSession } from '../document/freeTransform';
+import { gridLines, gridSteps } from '../document/grid';
 import { expandToUnits, pageIndex, scopeMembers, unitGroup, unitIds } from '../document/groups';
 import type { GroupScope } from '../document/groups';
+import { guideKey, guidesOnPage } from '../document/guides';
+import type { Guide, GuideAxis } from '../document/guides';
 import { linearHitTester } from '../document/hitTest';
 import { mockStyle } from '../document/mockStyle';
 import { findOcrMatches, sameLineRef } from '../document/ocr';
@@ -57,6 +60,10 @@ import {
   shapePaint,
   shapeRequest,
 } from '../document/shapes';
+import { snapContext } from '../document/snapContext';
+import type { SnapToggles } from '../document/snapContext';
+import { snapMove, snapPoint } from '../document/snapping';
+import type { SnapContext } from '../document/snapping';
 import { boxSettings, roundBoxLength } from '../document/textBox';
 import { newTextValues, sameTextStyle, textStyleOf } from '../document/textStyle';
 import type { TextStyle } from '../document/textStyle';
@@ -65,9 +72,12 @@ import type { ZOrderOp } from '../document/zOrder';
 import {
   MM_PER_INCH,
   PT_PER_INCH,
+  distance,
   inflateRect,
   intersectRect,
+  ptToMm,
   rectContainsPoint,
+  rectFromPoints,
   translateRect,
   unionRects,
 } from '../geometry';
@@ -98,7 +108,7 @@ import type {
 } from '../tools/machine';
 import { mapRectBetween } from '../tools/handles';
 import { hasLockedObject, isImmovable } from '../tools/machine';
-import { hitObjectAtScreen } from '../tools/selectTool';
+import { hitObjectAtScreen, onSelectionHandle } from '../tools/selectTool';
 import type { SelectState } from '../tools/selectTool';
 import type { CommandId } from '../tools/shortcuts';
 import { isActionTarget, isTextInputTarget } from '../tools/shortcuts';
@@ -130,12 +140,23 @@ import {
 import type { ViewState } from '../view/viewState';
 import { DragLayers, layerTileSpecs } from './dragLayers';
 import { FrameStats, formatMs } from './frameStats';
+import { findGuide, guideCursor, onRuler, placeGuide, rulerAxis } from './guideDrag';
+import type { GuideDrag } from './guideDrag';
 import { GlTileRenderer, parseCssColor } from './glRenderer';
 import { MockTileProvider } from './mockTileProvider';
 import { badgeRect, drawOverlay } from './overlay';
-import type { FieldBadge, FieldMark, OverlayScene, ShapePreview, TransformFrame } from './overlay';
+import type {
+  FieldBadge,
+  FieldMark,
+  GapMark,
+  GridMarks,
+  OverlayScene,
+  ScreenLine,
+  ShapePreview,
+  TransformFrame,
+} from './overlay';
 import { computeRenderPlan } from './renderPlan';
-import type { RenderPlan, TileRequestSpec } from './renderPlan';
+import type { PagePlacement, RenderPlan, TileRequestSpec } from './renderPlan';
 import { TextBoxField, TEXT_BOX_BORDER, TEXT_BOX_INSET, engineAscentEm } from './textBoxEdit';
 import { caretOffset, lineIsEditable } from './textLine';
 import { TileCache } from './tileCache';
@@ -209,6 +230,10 @@ const WHEEL_ZOOM_SENSITIVITY = 1 / 400;
 const STATS_PUSH_INTERVAL = 500;
 const FRAME_GAP_RESET = 100;
 const SCROLLBAR_THICKNESS = 6;
+/** 离参考线多远（屏幕 px）能抓住它 */
+const GUIDE_GRAB_PX = 4;
+/** 参考线的光标（标题里不写“宽高只能一起改”这类话） */
+const GUIDE_CURSORS: ReadonlySet<string> = new Set([guideCursor('x'), guideCursor('y')]);
 
 // ---- 拖动预览（方案 3.2）----
 /** 对象层四周多渲染的一圈（设备像素）：描边和抗锯齿会略微超出包围盒 */
@@ -325,6 +350,12 @@ export class CanvasController {
   private dragMatrix: Matrix | null = null;
   /** 自由变换状态下指针的状态机（变换会话本身在 store 里） */
   private transformState: TransformState = transformIdle;
+  /** 自由变换拖动中对上了什么、光标旁标的数 */
+  private transformHint: Pick<InteractionOverlay, 'snap' | 'measure'> | null = null;
+  /** 正在拖参考线（从标尺拖新的，或者挪已有的） */
+  private guideDrag: GuideDrag | null = null;
+  /** 画布上正按着鼠标键（这时停在标尺、参考线上不换光标） */
+  private pointerDown = false;
   /** Ctrl 按着：变换框的边中点上显示斜切光标 */
   private ctrlHeld = false;
   /** 这一次拖动试过分层预览而用不了（对象跨页、瓦片渲染失败），拖动结束前不再试 */
@@ -737,6 +768,7 @@ export class CanvasController {
 
   private endTransform(): void {
     this.transformState = transformIdle;
+    this.transformHint = null;
     this.store.getState().setTransform(null);
     this.updateCursor();
     this.invalidate();
@@ -792,10 +824,14 @@ export class CanvasController {
 
   private transformContext(session: TransformSession): TransformContext {
     const view = this.view;
+    const { viewAids, toolOptions } = this.store.getState();
+    // 对象都在一页上时才吸（`pageOrigin` 只在这时有）
+    const page = session.pageOrigin ? this.objectById(session.ids[0]!)?.page : undefined;
     return {
       session,
       docToScreen: (p) => docToScreen(view, p),
-      dragThreshold: this.store.getState().toolOptions.dragThreshold,
+      dragThreshold: toolOptions.dragThreshold,
+      ...(viewAids.snap && page !== undefined ? { snap: this.snapFor(viewAids.snapTo), page } : {}),
     };
   }
 
@@ -813,6 +849,10 @@ export class CanvasController {
       const state = this.store.getState();
       switch (effect.type) {
         case 'pose':
+          this.transformHint = {
+            ...(effect.snap ? { snap: effect.snap } : {}),
+            ...(effect.measure ? { measure: effect.measure } : {}),
+          };
           state.setTransform({ ...current, pose: effect.pose });
           break;
         case 'record':
@@ -823,6 +863,7 @@ export class CanvasController {
           break;
       }
     }
+    if (this.transformState.kind === 'idle') this.transformHint = null;
     this.updateCursor();
     this.invalidate();
   }
@@ -1046,6 +1087,10 @@ export class CanvasController {
    * Esc：变换中是取消变换；否则先结束填写顺序；进到编组里面时退一层，选中刚出来的那一组；否则取消选择。
    */
   escape(): void {
+    if (this.guideDrag) {
+      this.cancelGuideDrag();
+      return;
+    }
     if (this.transformSession) {
       this.cancelTransform();
       return;
@@ -1122,8 +1167,8 @@ export class CanvasController {
   }
 
   /**
-   * Shift、Alt、Ctrl 按下或放开：拖着画形状、拖着对象和控制点时立刻生效。返回 true 表示这个键归画布用了（拦下默认
-   * 行为，别让 Alt 去开菜单）。
+   * Shift、Alt、Ctrl 按下或放开：拖着画形状、拖着对象和控制点、拖参考线时立刻生效（拖文字框、裁剪框时只有 Ctrl
+   * 有用）。返回 true 表示这个键归画布用了（拦下默认行为，别让 Alt 去开菜单）。
    */
   handleModifiers(event: KeyboardEvent): boolean {
     const control = event.key === 'Control' || event.key === 'Meta';
@@ -1137,14 +1182,20 @@ export class CanvasController {
       ctrl: event.ctrlKey || event.metaKey,
     };
     this.ctrlHeld = keys.ctrl;
+    if (this.guideDrag) {
+      if (control && this.hoverScreen) this.updateGuideDrag(this.hoverScreen, keys.ctrl);
+      return event.key === 'Alt';
+    }
     if (this.transformSession) {
       this.dispatchTransform({ type: 'keys', keys });
       return event.key === 'Alt';
     }
-    const kind =
-      this.tools.effective === 'select' ? this.tools.stateOf<SelectState>('select').kind : null;
+    const tool = this.tools.effective;
+    const kind = tool === 'select' ? this.tools.stateOf<SelectState>('select').kind : null;
     const dragging = kind === 'moving' || kind === 'scaling' || kind === 'rotating';
-    if (this.tools.effective === 'shape' ? control : !dragging) return released;
+    // 拖文字框、裁剪框时只管 Ctrl（暂时不吸）
+    const boxing = (tool === 'text' || tool === 'crop') && control;
+    if (tool !== 'shape' && !dragging && !boxing) return released;
     this.applyEffects(this.tools.modifiers(keys, this.toolContext()));
     this.updateCursor();
     this.invalidate();
@@ -1153,6 +1204,7 @@ export class CanvasController {
 
   /** 工具切换由 store 驱动；这里同步状态机并取消进行中的交互 */
   syncTool(tool: ToolId): void {
+    this.cancelGuideDrag();
     this.applyEffects(this.tools.setActiveTool(tool, this.toolContext()));
     this.updateCursor();
     this.invalidate();
@@ -1322,6 +1374,13 @@ export class CanvasController {
       this.syncTool(state.activeTool);
     }
     if (state.placing !== previous.placing) this.updateCursor();
+    // 参考线、网格、吸附的开关变了：换了文档、藏起、锁上参考线时手上拖着的参考线放弃
+    if (state.viewAids !== previous.viewAids || state.guidesLocked !== previous.guidesLocked) {
+      if (!state.viewAids.showGuides || state.guidesLocked) this.cancelGuideDrag();
+      this.updateCursor();
+      this.invalidate();
+    }
+    if (state.activeDocumentId !== this.documentId) this.cancelGuideDrag();
     // 右键菜单开了、关了、停到了别的一项上：描的框跟着变
     if (state.canvasMenu !== previous.canvasMenu) this.invalidate();
     // 拖着画的时候改了形状的样子：预览跟着变
@@ -1473,10 +1532,7 @@ export class CanvasController {
     // 松手之后预览还留着：每一帧都要看新瓦片到齐了没有
     if (this.dragHeld) this.invalidate();
 
-    this.drawOverlayLayer(
-      doc.selection,
-      plan.pages.map((p) => p.docRect),
-    );
+    this.drawOverlayLayer(doc.selection, plan.pages);
     this.pushPointer(now);
     this.updateCurrentPage();
 
@@ -1489,7 +1545,8 @@ export class CanvasController {
     }
   };
 
-  private drawOverlayLayer(selection: readonly string[], pageRects: readonly Rect[]): void {
+  private drawOverlayLayer(selection: readonly string[], placed: readonly PagePlacement[]): void {
+    const pageRects = placed.map((p) => p.docRect);
     const ctx = this.overlayCtx;
     if (!ctx) return;
     const view = this.view;
@@ -1535,6 +1592,7 @@ export class CanvasController {
     const summary = state.showFrameStats ? state.frameStats : null;
     const ocr = this.ocrHighlightQuads(view);
     const marks = this.fieldMarks(view);
+    const snapped = this.snapMarks(view);
     const scene: OverlayScene = {
       viewport: this.containerSize,
       devicePixelRatio: this.dpr,
@@ -1579,6 +1637,11 @@ export class CanvasController {
       shape: this.overlay?.shape ? this.shapePreview(this.overlay.shape) : null,
       rotation: this.overlay?.rotation ?? null,
       scrollbars: this.scrollbars(view, vp),
+      grid: this.gridMarks(view, placed),
+      guides: this.guideLines(view, placed),
+      snapLines: snapped.lines,
+      gaps: snapped.gaps,
+      measure: this.measureMark(),
       statsText: summary
         ? format(t.status.frameStats, {
             p50: formatMs(summary.intervalP50),
@@ -1925,7 +1988,9 @@ export class CanvasController {
     if (!this.hoverScreen || this.overlay || this.tools.effective !== 'select' || this.ordering) {
       return null;
     }
-    if (this.transforming) return null;
+    // 停在标尺、参考线上时抓到的是参考线，不描下面的对象
+    if (this.transforming || this.guideDrag || onRuler(this.hoverScreen)) return null;
+    if (this.guideAt(this.hoverScreen)) return null;
     const id = this.hitAt(this.hoverScreen);
     if (!id || selection.includes(id)) return null;
     // 编组里的对象描整个单位的外框，藏起来的成员不算
@@ -2065,12 +2130,18 @@ export class CanvasController {
     // 别处（状态栏、面板里）拖选着的字也取消：接着按 Ctrl+C 复制的该是画布上的对象
     window.getSelection()?.removeAllRanges();
     const screen = this.screenPoint(event);
-    if (screen.x < 0 || screen.y < 0) return; // 标尺区域
+    if (onRuler(screen)) {
+      // 标尺区域：左键往页面里拖是新建一条参考线
+      const axis = event.button === 0 ? rulerAxis(screen) : null;
+      if (axis) this.beginGuideDrag(event, screen, axis, null);
+      return;
+    }
     // 变换中左键是抓变换框，不交给选择工具；中键、空格临时换成抓手照常
     if (this.transformSession && this.tools.effective === 'select' && event.button === 0) {
       this.overlayCanvas.setPointerCapture(event.pointerId);
       this.hoverScreen = screen;
       this.ctrlHeld = event.ctrlKey || event.metaKey;
+      this.pointerDown = true;
       this.dispatchTransform(this.toolEvent('pointerdown', event));
       event.preventDefault();
       return;
@@ -2078,7 +2149,8 @@ export class CanvasController {
     const placing = this.store.getState().placing;
     if (placing && event.button === 0) {
       // 在组件面板里点过组件：这一下是放组件，不交给工具
-      if (this.placeComponent(placing, screen)) this.store.getState().setPlacing(null);
+      const noSnap = event.ctrlKey || event.metaKey;
+      if (this.placeComponent(placing, screen, noSnap)) this.store.getState().setPlacing(null);
       event.preventDefault();
       return;
     }
@@ -2088,8 +2160,13 @@ export class CanvasController {
       event.preventDefault();
       return;
     }
+    // 选择工具按在参考线上：拖着挪（点在选区的控制点上时先算控制点）
+    if (event.button === 0 && this.tools.effective === 'select' && this.grabGuide(event, screen)) {
+      return;
+    }
     this.overlayCanvas.setPointerCapture(event.pointerId);
     this.hoverScreen = screen;
+    this.pointerDown = true;
     const modified = event.shiftKey || event.altKey || event.ctrlKey || event.metaKey;
     if (event.button === 0 && !modified && this.tools.effective === 'select') {
       this.fieldPress = screen;
@@ -2106,6 +2183,10 @@ export class CanvasController {
     if (!this.document) return;
     this.hoverScreen = this.screenPoint(event);
     this.ctrlHeld = event.ctrlKey || event.metaKey;
+    if (this.guideDrag) {
+      this.updateGuideDrag(this.hoverScreen, this.ctrlHeld);
+      return;
+    }
     if (this.transformSession && this.tools.effective === 'select') {
       this.dispatchTransform(this.toolEvent('pointermove', event));
       return;
@@ -2121,6 +2202,12 @@ export class CanvasController {
     if (!this.document) return;
     if (this.overlayCanvas.hasPointerCapture(event.pointerId)) {
       this.overlayCanvas.releasePointerCapture(event.pointerId);
+    }
+    this.pointerDown = false;
+    if (this.guideDrag) {
+      this.endGuideDrag(event);
+      this.stats.breakSequence();
+      return;
     }
     const type = event.type === 'pointercancel' ? 'pointercancel' : 'pointerup';
     if (this.transformState.kind !== 'idle') {
@@ -2173,7 +2260,7 @@ export class CanvasController {
     const doc = this.document;
     // 变换中不开右键菜单：里面的命令这时都做不了
     if (!doc || this.tools.effective !== 'select' || this.ordering || this.textEdit) return;
-    if (this.transforming) return;
+    if (this.transforming || this.guideDrag) return;
     const state = this.store.getState();
     if (state.placing) return;
     const screen = this.screenPoint(event);
@@ -2231,6 +2318,17 @@ export class CanvasController {
     }
     const screen = this.screenPoint(event);
     if (screen.x < 0 || screen.y < 0) return;
+    // 双击参考线：输入位置
+    const guide = this.guideAt(screen);
+    if (guide) {
+      const page = this.document!.snapshot.pages[guide.page]!;
+      this.store.getState().setGuideDialog({
+        documentId: this.documentId,
+        pageKey: guideKey(page),
+        guideId: guide.guide.id,
+      });
+      return;
+    }
     const id = this.hitAt(screen);
     const target = id ? this.objectById(id) : undefined;
     // 编组：一层一层进去，到最里面才是改字、拆内容组
@@ -2811,33 +2909,276 @@ export class CanvasController {
     this.store.getState().activateDocument(this.documentId);
     const screen = this.screenPoint(event);
     if (screen.x < 0 || screen.y < 0) return;
-    if (shape) this.placeShape(shape, screen);
-    else if (isPlaceable(kind)) this.placeComponent(kind, screen);
+    const noSnap = event.ctrlKey || event.metaKey;
+    if (shape) this.placeShape(shape, screen, noSnap);
+    else if (isPlaceable(kind)) this.placeComponent(kind, screen, noSnap);
     this.store.getState().setPlacing(null);
   };
 
-  /** 从组件面板拖过来的形状：默认尺寸，左上角（线的左端）放在这一点。点在页面外面时什么也不做。 */
-  private placeShape(shape: ShapeKind, screen: Point): void {
+  /**
+   * 从组件面板拖过来的形状：默认尺寸，左上角（线的左端）放在这一点，开着吸附时整个外框吸过去。点在页面外面时什么
+   * 也不做。
+   */
+  private placeShape(shape: ShapeKind, screen: Point, noSnap: boolean): void {
     const hit = this.layout.pageAtPoint(screenToDoc(this.view, screen));
     if (!hit) return;
-    const { from, to } = defaultShapeGeometry(shape, hit.local, this.layout.pageSize(hit.index));
+    let { from, to } = defaultShapeGeometry(shape, hit.local, this.layout.pageSize(hit.index));
+    const snap = this.dropSnap(noSnap);
+    if (snap) {
+      const page = this.layout.pageRect(hit.index);
+      const box = translateRect(rectFromPoints(from, to), page.x, page.y);
+      const moved = snapMove(snap.targets(hit.index, []), box, 0, 0, snap);
+      from = { x: from.x + moved.x, y: from.y + moved.y };
+      to = { x: to.x + moved.x, y: to.y + moved.y };
+    }
     this.insertShape(hit.index, shape, from, to);
     this.invalidate();
   }
 
-  /** 把组件的左上角放在屏幕上这一点。点在页面外面时什么也不做，返回 false。 */
-  private placeComponent(placement: Placement, screen: Point): boolean {
+  /**
+   * 把组件的左上角放在屏幕上这一点。组件多大界面事先不知道，开着吸附时只吸落点。点在页面外面时什么也不做，返回
+   * false。
+   */
+  private placeComponent(placement: Placement, screen: Point, noSnap: boolean): boolean {
     const hit = this.layout.pageAtPoint(screenToDoc(this.view, screen));
     if (!hit) return false;
+    let at = hit.local;
+    const snap = this.dropSnap(noSnap);
+    if (snap) {
+      const page = this.layout.pageRect(hit.index);
+      const point = { x: page.x + at.x, y: page.y + at.y };
+      const snapped = snapPoint(snap.targets(hit.index, []), point, snap);
+      at = { x: snapped.x - page.x, y: snapped.y - page.y };
+    }
     if (typeof placement === 'string') {
-      if (this.editor) this.editor.placeComponent(hit.index, placement, hit.local);
-      else this.store.getState().placeComponent(this.documentId, hit.index, placement, hit.local);
+      if (this.editor) this.editor.placeComponent(hit.index, placement, at);
+      else this.store.getState().placeComponent(this.documentId, hit.index, placement, at);
     } else {
       if (placement.documentId !== this.documentId || !this.editor?.placeImage) return false;
-      this.editor.placeImage(hit.index, placement.file, hit.local, placement.kind);
+      this.editor.placeImage(hit.index, placement.file, at, placement.kind);
     }
     this.invalidate();
     return true;
+  }
+
+  private dropSnap(noSnap: boolean): SnapContext | null {
+    const { viewAids } = this.store.getState();
+    return viewAids.snap && !noSnap ? this.snapFor(viewAids.snapTo) : null;
+  }
+
+  // ---------- 吸附、参考线（《交互设计》2.2、8） ----------
+
+  /** 按“吸附到”的几项组出吸附；参考线、网格没显示时不吸它们。能吸的东西到用的时候才算。 */
+  private snapFor(to: SnapToggles): SnapContext {
+    const doc = this.document;
+    const { showGuides, showGrid, grid } = this.store.getState().viewAids;
+    return snapContext({
+      layout: this.layout,
+      pages: this.toolPages(),
+      zoom: this.view.zoom,
+      to,
+      ...(showGuides && doc?.guides ? { guides: doc.guides } : {}),
+      ...(showGrid ? { grid } : {}),
+      ...(doc?.groupScope ? { scope: doc.groupScope } : {}),
+    });
+  }
+
+  /** 这一点抓得住哪一条参考线：看得见、没锁定，不在选区的控制点上。 */
+  private guideAt(screen: Point): { readonly page: number; readonly guide: Guide } | null {
+    const { viewAids, guidesLocked } = this.store.getState();
+    const doc = this.document;
+    if (!doc?.guides?.size || !viewAids.showGuides || guidesLocked) return null;
+    const tolerance = GUIDE_GRAB_PX / cssPxPerPt(this.view.zoom);
+    const point = screenToDoc(this.view, screen);
+    const found = findGuide(this.layout, doc.snapshot.pages, doc.guides, point, tolerance);
+    return found && !onSelectionHandle(this.toolContext(), screen) ? found : null;
+  }
+
+  private grabGuide(event: PointerEvent, screen: Point): boolean {
+    const found = this.guideAt(screen);
+    if (!found) return false;
+    const page = this.document!.snapshot.pages[found.page]!;
+    const from = { pageKey: guideKey(page), id: found.guide.id };
+    this.beginGuideDrag(event, screen, found.guide.axis, from);
+    return true;
+  }
+
+  private beginGuideDrag(
+    event: PointerEvent,
+    screen: Point,
+    axis: GuideAxis,
+    from: GuideDrag['from'],
+  ): void {
+    this.overlayCanvas.setPointerCapture(event.pointerId);
+    this.hoverScreen = screen;
+    this.pointerDown = true;
+    this.guideDrag = {
+      axis,
+      from,
+      startScreen: screen,
+      moved: false,
+      at: null,
+      targets: new Map(),
+    };
+    this.updateCursor();
+    this.invalidate();
+    event.preventDefault();
+  }
+
+  /** 拖着的参考线挪到指针这里；`noSnap` 是按着 Ctrl。在标尺上、页外时没有落点。 */
+  private updateGuideDrag(screen: Point, noSnap: boolean): void {
+    const drag = this.guideDrag;
+    if (!drag) return;
+    const { viewAids, toolOptions } = this.store.getState();
+    if (!drag.moved && distance(drag.startScreen, screen) < toolOptions.dragThreshold) return;
+    drag.moved = true;
+    const snap =
+      viewAids.snap && !noSnap
+        ? this.snapFor({ ...viewAids.snapTo, guides: false, grid: false })
+        : null;
+    drag.at = onRuler(screen)
+      ? null
+      : placeGuide(this.layout, drag.axis, screenToDoc(this.view, screen), snap, drag.targets);
+    this.updateCursor();
+    this.invalidate();
+  }
+
+  private endGuideDrag(event: PointerEvent): void {
+    const screen = this.screenPoint(event);
+    const cancelled = event.type === 'pointercancel';
+    if (!cancelled) this.updateGuideDrag(screen, event.ctrlKey || event.metaKey);
+    const drag = this.guideDrag;
+    this.guideDrag = null;
+    if (drag?.moved && !cancelled) this.dropGuide(drag, screen);
+    this.updateCursor();
+    this.invalidate();
+  }
+
+  /** 放下：标尺上是删掉（从标尺拖出来又拖回去就是不建），页上是挪过去、新建，页外的空白处什么也不变。 */
+  private dropGuide(drag: GuideDrag, screen: Point): void {
+    const state = this.store.getState();
+    const target = drag.at ? this.document?.snapshot.pages[drag.at.page] : undefined;
+    if (drag.from && onRuler(screen)) {
+      state.removeGuide(this.documentId, drag.from.pageKey, drag.from.id);
+    } else if (drag.at && target) {
+      const key = guideKey(target);
+      if (drag.from) {
+        const { pageKey, id } = drag.from;
+        state.moveGuide(this.documentId, pageKey, id, key, drag.at.position);
+      } else {
+        state.addGuide(this.documentId, key, drag.axis, drag.at.position);
+      }
+    }
+  }
+
+  private cancelGuideDrag(): void {
+    if (!this.guideDrag) return;
+    this.guideDrag = null;
+    this.updateCursor();
+    this.invalidate();
+  }
+
+  /** 看得见的各页上的网格线（屏幕坐标）。 */
+  private gridMarks(view: ViewState, pages: readonly PagePlacement[]): GridMarks[] {
+    const { viewAids } = this.store.getState();
+    const steps = viewAids.showGrid ? gridSteps(viewAids.grid, cssPxPerPt(view.zoom)) : null;
+    if (!steps) return [];
+    const visible = visibleDocRect(view, this.viewport);
+    return pages.flatMap(({ docRect }) => {
+      const shown = intersectRect(docRect, visible);
+      if (!shown) return [];
+      const left = shown.x - docRect.x;
+      const top = shown.y - docRect.y;
+      const xs = gridLines(docRect.width, steps, left, left + shown.width);
+      const ys = gridLines(docRect.height, steps, top, top + shown.height);
+      return [
+        {
+          page: docRectToScreen(view, docRect),
+          x: xs.map((line) => ({
+            ...line,
+            at: docToScreen(view, { x: docRect.x + line.at, y: docRect.y }).x,
+          })),
+          y: ys.map((line) => ({
+            ...line,
+            at: docToScreen(view, { x: docRect.x, y: docRect.y + line.at }).y,
+          })),
+        },
+      ];
+    });
+  }
+
+  /** 看得见的各页上的参考线；拖着的那条画在现在的位置（拖到标尺上时不画）。 */
+  private guideLines(view: ViewState, pages: readonly PagePlacement[]): ScreenLine[] {
+    const doc = this.document;
+    if (!doc || !this.store.getState().viewAids.showGuides) return [];
+    const drag = this.guideDrag?.moved ? this.guideDrag : null;
+    const moving = drag?.from;
+    const hidden = moving && (drag.at || (this.hoverScreen && onRuler(this.hoverScreen)));
+    const line = (rect: Rect, axis: GuideAxis, position: number): ScreenLine =>
+      axis === 'x'
+        ? {
+            from: docToScreen(view, { x: rect.x + position, y: rect.y }),
+            to: docToScreen(view, { x: rect.x + position, y: rect.y + rect.height }),
+          }
+        : {
+            from: docToScreen(view, { x: rect.x, y: rect.y + position }),
+            to: docToScreen(view, { x: rect.x + rect.width, y: rect.y + position }),
+          };
+    return pages.flatMap(({ page, docRect }) => {
+      const snapshot = doc.snapshot.pages[page];
+      const guides = snapshot ? guidesOnPage(doc.guides, snapshot) : [];
+      const lines = guides
+        .filter((guide) => !(hidden && guide.id === moving.id))
+        .map((guide) => line(docRect, guide.axis, guide.position));
+      if (drag?.at?.page === page) lines.push(line(docRect, drag.axis, drag.at.position));
+      return lines;
+    });
+  }
+
+  /** 吸住时的对齐线、等距标注（屏幕坐标）。 */
+  private snapMarks(view: ViewState): { lines: ScreenLine[]; gaps: GapMark[] } {
+    const feedback = this.overlay?.snap ?? this.transformHint?.snap;
+    if (!feedback) return { lines: [], gaps: [] };
+    const lines = feedback.lines.map(({ axis, at, from, to }) =>
+      axis === 'x'
+        ? { from: docToScreen(view, { x: at, y: from }), to: docToScreen(view, { x: at, y: to }) }
+        : { from: docToScreen(view, { x: from, y: at }), to: docToScreen(view, { x: to, y: at }) },
+    );
+    const gaps = feedback.gaps.map(({ axis, from, to, cross }) => {
+      const at = (v: number) => (axis === 'x' ? { x: v, y: cross } : { x: cross, y: v });
+      const start = docToScreen(view, at(from));
+      const end = docToScreen(view, at(to));
+      return {
+        axis,
+        from: axis === 'x' ? start.x : start.y,
+        to: axis === 'x' ? end.x : end.y,
+        cross: axis === 'x' ? start.y : start.x,
+        label: `${millimeters(to - from)} mm`,
+      };
+    });
+    return { lines, gaps };
+  }
+
+  /** 光标旁的数：拖对象时的 ΔX/ΔY、W/H，拖参考线时的位置。 */
+  private measureMark(): { at: Point; text: string } | null {
+    const at = this.hoverScreen;
+    if (!at) return null;
+    const drag = this.guideDrag;
+    if (drag) {
+      if (!drag.moved || !drag.at) return null;
+      const label = drag.axis === 'x' ? t.measure.guideX : t.measure.guideY;
+      return { at, text: format(label, { v: millimeters(drag.at.position) }) };
+    }
+    const measure = this.overlay?.measure ?? this.transformHint?.measure;
+    if (!measure) return null;
+    const text =
+      measure.kind === 'move'
+        ? format(t.measure.move, { x: millimeters(measure.dx), y: millimeters(measure.dy) })
+        : format(t.measure.size, {
+            w: millimeters(measure.width),
+            h: millimeters(measure.height),
+          });
+    return { at, text };
   }
 
   // ---------- 拖动预览（方案 3.2） ----------
@@ -3222,6 +3563,7 @@ export class CanvasController {
     const pages = this.toolPages();
     const scope = this.toolScope();
     const uiLocked = this.toolPagesCache?.uiLocked;
+    const { viewAids } = this.store.getState();
     return {
       view,
       viewport: this.viewport,
@@ -3246,6 +3588,7 @@ export class CanvasController {
         : {}),
       ...(scope ? { scope } : {}),
       ...(uiLocked?.size ? { uiLocked } : {}),
+      ...(viewAids.snap ? { snap: this.snapFor(viewAids.snapTo) } : {}),
     };
   }
 
@@ -3480,7 +3823,8 @@ export class CanvasController {
     const cursor = this.currentCursor();
     this.setCursor(cursor);
     // 悬在缩放控制点上、宽高只能一起改时说为什么
-    const hint = cursor.endsWith('-resize') ? this.uniformHint() : '';
+    const resizing = cursor.endsWith('-resize') && !GUIDE_CURSORS.has(cursor);
+    const hint = resizing ? this.uniformHint() : '';
     if (this.overlayCanvas.title !== hint) this.overlayCanvas.title = hint;
   }
 
@@ -3493,6 +3837,10 @@ export class CanvasController {
   }
 
   private currentCursor(): string {
+    if (this.guideDrag) return guideCursor(this.guideDrag.axis);
+    const hover = this.pointerDown ? null : this.hoverScreen;
+    const ruler = hover ? rulerAxis(hover) : null;
+    if (ruler) return guideCursor(ruler);
     if (this.store.getState().placing) return 'copy';
     if (this.ordering) {
       return this.hoverScreen && this.fieldAt(this.hoverScreen) ? 'pointer' : 'default';
@@ -3501,6 +3849,10 @@ export class CanvasController {
     if (session && this.tools.effective === 'select') {
       const context = this.transformContext(session);
       return transformCursor(this.transformState, context, this.hoverScreen, this.ctrlHeld);
+    }
+    if (hover && this.tools.effective === 'select') {
+      const guide = this.guideAt(hover);
+      if (guide) return guideCursor(guide.guide.axis);
     }
     return this.tools.cursor(this.toolContext(), this.hoverScreen);
   }
@@ -3534,6 +3886,12 @@ export class CanvasController {
     this.cursor = cursor;
     this.overlayCanvas.style.cursor = cursor;
   }
+}
+
+/** 标注里的长度：mm，两位小数；舍到零的极小负数不写成“-0.00”。 */
+function millimeters(pt: number): string {
+  const text = ptToMm(pt).toFixed(2);
+  return text === '-0.00' ? '0.00' : text;
 }
 
 /** 引擎拒绝的原因（可以直接显示）。 */

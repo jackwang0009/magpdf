@@ -29,6 +29,7 @@ import {
   originalsAvailable,
 } from '../store/exportOriginal';
 import { editableImageSelection, replaceImage } from '../store/imageEdit';
+import { runViewAidCommand } from '../store/viewAidCommands';
 import type { CommandId } from '../tools/shortcuts';
 import {
   allowedWhileTransforming,
@@ -69,6 +70,7 @@ import { ExportImagesDialog } from './ExportImagesDialog';
 import { loadExportPrefs, saveExportPrefs } from './exportPrefs';
 import { loadShapeSettings, saveShapeSettings } from './shapePrefs';
 import { loadTransformPrefs, saveTransformPrefs } from './transformPrefs';
+import { loadViewAidPrefs, saveViewAidPrefs } from './viewAidPrefs';
 import type { ExportPrefs } from './exportPrefs';
 import { FileDropOverlay } from './FileDropOverlay';
 import { ImageCropDialog } from './ImageCropDialog';
@@ -97,6 +99,7 @@ import { NewPdfDialog, StoreTemplateDialog } from './TemplateDialogs';
 import { Toolbar, ToolbarSwatches } from './Toolbar';
 import { Workbench } from './Workbench';
 import { builtinCounts, documentPreset } from './presets';
+import { GuidePositionDialog } from './GuideDialog';
 import { PreferencesDialog } from './PreferencesDialog';
 import { loadSettings, localSettingsHost } from './settings';
 import { writeSystemClipboard } from './systemClipboard';
@@ -199,6 +202,14 @@ export function EditorShell({
       }
     });
   }, [store, persist]);
+  // 吸附、参考线、网格的开关和网格间距也记着
+  useEffect(() => {
+    if (!persist) return undefined;
+    store.getState().setViewAids(loadViewAidPrefs(persist));
+    return store.subscribe((next, previous) => {
+      if (next.viewAids !== previous.viewAids) saveViewAidPrefs(persist, next.viewAids);
+    });
+  }, [store, persist]);
   const [preferencesOpen, setPreferencesOpen] = useState(false);
   /** 关于对话框开着没有 */
   const [aboutOpen, setAboutOpen] = useState(false);
@@ -286,6 +297,7 @@ export function EditorShell({
   // `exportPrefs` 和本地存储里。
   const exportTarget = useStoreValue(store, (s) => s.exportTarget);
   const canvasMenu = useStoreValue(store, (s) => s.canvasMenu);
+  const guideDialog = useStoreValue(store, (s) => s.guideDialog);
   const exportPrefs = useRef<ExportPrefs | null>(null);
   // 裁剪图片对话框对着哪张图（记在 store 里：属性面板、图层面板也能开）
   const imageCropTarget = useStoreValue(store, (s) => s.imageCropTarget);
@@ -606,6 +618,8 @@ export function EditorShell({
     const run = (command: CommandId): boolean => {
       // 自由变换中，改文档的命令不做（《交互设计》2.2）
       if (transformActive(store.getState()) && !allowedWhileTransforming(command)) return true;
+      // 参考线、网格、吸附的开关
+      if (runViewAidCommand(store, command)) return true;
       switch (command) {
         case 'view.toggleRulers':
           store.getState().toggleRulers();
@@ -1460,12 +1474,15 @@ export function EditorShell({
               onClose={() => setDiagnosticsTarget(null)}
             />
           ) : null}
+          {guideDialog ? <GuidePositionDialog store={store} target={guideDialog} /> : null}
           {settingsHost && preferencesOpen ? (
             <PreferencesDialog
               settings={settings}
               host={settingsHost}
               onSaved={(next) => store.getState().setSettings(next)}
               onClose={() => setPreferencesOpen(false)}
+              grid={store.getState().viewAids.grid}
+              onGridSaved={(grid) => store.getState().setViewAids({ grid })}
               {...(host?.clearOcrCache ? { clearOcrCache: () => host.clearOcrCache!() } : {})}
             />
           ) : null}

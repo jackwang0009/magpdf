@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
+import { GRID_RANGES } from '../document/grid';
+import type { GridSettings } from '../document/grid';
 import { describeError } from '../engine/transport';
 import { format, t } from '../i18n';
 import { SETTING_RANGES, invalidSetting } from '../settings';
 import type { AppSettings, SettingsHost } from '../settings';
+import { checkGrid } from './viewAidPrefs';
 
 type Tab = 'edit' | 'ocr';
 const TABS: readonly Tab[] = ['edit', 'ocr'];
@@ -10,9 +13,10 @@ const TABS: readonly Tab[] = ['edit', 'ocr'];
 const INTERVALS = [30, 60, 120, 300, 600, 1800, 3600];
 
 /**
- * 偏好设置（《交互设计》6.8，Ctrl+K）。先做有功能撑着的两页：「编辑」（历史记录步数、恢复文件间隔、微移步长）
- * 和「识别」（打开扫描件时自动识别、保存时写入文字层、清空识别缓存）。改完点「确定」一起存，「取消」或 Esc
- * 什么也不改；「清空识别缓存」是马上做的动作。
+ * 偏好设置（《交互设计》6.8，Ctrl+K）。先做有功能撑着的两页：「编辑」（历史记录步数、恢复文件间隔、微移步长、
+ * 网格间距和细分）和「识别」（打开扫描件时自动识别、保存时写入文字层、清空识别缓存）。改完点「确定」一起存，
+ * 「取消」或 Esc 什么也不改；「清空识别缓存」是马上做的动作。网格的两项和「视图」里的开关一样记在本机
+ * （`shell/viewAidPrefs`），不在 `AppSettings` 里。
  */
 export function PreferencesDialog({
   settings,
@@ -20,12 +24,16 @@ export function PreferencesDialog({
   onSaved,
   onClose,
   clearOcrCache,
+  grid,
+  onGridSaved,
 }: {
   readonly settings: AppSettings;
   readonly host: SettingsHost;
   readonly onSaved: (settings: AppSettings) => void;
   readonly onClose: () => void;
   readonly clearOcrCache?: () => Promise<void>;
+  readonly grid: GridSettings;
+  readonly onGridSaved: (grid: GridSettings) => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [tab, setTab] = useState<Tab>('edit');
@@ -34,6 +42,8 @@ export function PreferencesDialog({
   const [nudgeMm, setNudgeMm] = useState(String(settings.nudgeMm));
   const [autoStart, setAutoStart] = useState(settings.ocrAutoStart);
   const [writeOnSave, setWriteOnSave] = useState(settings.ocrWriteOnSave);
+  const [spacing, setSpacing] = useState(String(grid.spacing));
+  const [subdivisions, setSubdivisions] = useState(String(grid.subdivisions));
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
 
@@ -63,7 +73,17 @@ export function PreferencesDialog({
       setProblem(format(t.preferences.invalid[wrong], SETTING_RANGES[wrong]));
       return;
     }
+    const nextGrid = checkGrid(spacing, subdivisions);
+    if (typeof nextGrid === 'string') {
+      setTab('edit');
+      const key = nextGrid === 'spacing' ? 'gridSpacing' : 'gridSubdivisions';
+      setProblem(format(t.preferences.invalid[key], GRID_RANGES[nextGrid]));
+      return;
+    }
+    const gridChanged =
+      nextGrid.spacing !== grid.spacing || nextGrid.subdivisions !== grid.subdivisions;
     if (Object.keys(patch).length === 0) {
+      if (gridChanged) onGridSaved(nextGrid);
       onClose();
       return;
     }
@@ -71,6 +91,7 @@ export function PreferencesDialog({
     setProblem(null);
     try {
       onSaved(await host.set(patch));
+      if (gridChanged) onGridSaved(nextGrid);
       onClose();
     } catch (error) {
       setProblem(format(t.preferences.saveFailed, { reason: describeError(error) }));
@@ -159,6 +180,32 @@ export function PreferencesDialog({
                     onChange={(event) => setNudgeMm(event.currentTarget.value)}
                   />
                   <span className="mg-preferences-unit">mm</span>
+                </label>
+                <label className="mg-preferences-row">
+                  <span>{t.preferences.gridSpacing}</span>
+                  <input
+                    type="number"
+                    min={GRID_RANGES.spacing.min}
+                    max={GRID_RANGES.spacing.max}
+                    step={0.5}
+                    value={spacing}
+                    disabled={busy}
+                    onChange={(event) => setSpacing(event.currentTarget.value)}
+                  />
+                  <span className="mg-preferences-unit">mm</span>
+                </label>
+                <label className="mg-preferences-row">
+                  <span>{t.preferences.gridSubdivisions}</span>
+                  <input
+                    type="number"
+                    min={GRID_RANGES.subdivisions.min}
+                    max={GRID_RANGES.subdivisions.max}
+                    step={1}
+                    value={subdivisions}
+                    disabled={busy}
+                    onChange={(event) => setSubdivisions(event.currentTarget.value)}
+                  />
+                  <span className="mg-preferences-unit">{t.preferences.gridParts}</span>
                 </label>
                 <p className="mg-preferences-hint">{t.preferences.editHint}</p>
               </>

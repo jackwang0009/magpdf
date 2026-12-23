@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { Icon } from '@magpdf/ui';
 import { hasBackdrop } from '../document/fieldOrder';
+import { guideKey } from '../document/guides';
 import { t } from '../i18n';
 import { alignReason, distributeReason, flipReason, turnReason } from '../store/arrange';
 import { planClip, planRelease } from '../store/clipEdit';
@@ -17,6 +18,7 @@ import { explodableSelection } from '../store/formExplode';
 import { groupBlocked, hasLockedObject, ungroupBlocked } from '../store/grouping';
 import { editableImageSelection, selectedImage } from '../store/imageEdit';
 import { moveReason } from '../store/transformLimits';
+import { viewAidChecked } from '../store/viewAidCommands';
 import type { CommandId } from '../tools/shortcuts';
 import { allowedWhileTransforming, defaultShortcutMap } from '../tools/shortcuts';
 import type { WorkspaceId } from '../workspace/workspaceTypes';
@@ -100,6 +102,13 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
   const flipBlocked = sessionDistort === undefined ? storeFlipReason : sessionDistort;
   const turnBlocked = sessionRotate === undefined ? storeTurnReason : sessionRotate;
   const alignTo = useEditorStore((s) => s.alignTo);
+  // 参考线、网格、吸附的开关打不打勾；现在的文档里一条参考线也没有时“清除参考线”灰着
+  const viewAids = useEditorStore((s) => s.viewAids);
+  const guidesLocked = useEditorStore((s) => s.guidesLocked);
+  const hasGuides = useEditorStore((s) => {
+    const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
+    return doc?.snapshot.pages.some((page) => doc.guides?.has(guideKey(page))) ?? false;
+  });
   const alignBlocked = useEditorStore((s) =>
     alignReason(activeDocumentId ? s.documents[activeDocumentId] : undefined, s.alignTo),
   );
@@ -215,6 +224,14 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
     blockable('rotateLeft', t.transform.rotateLeft, 'object.rotateLeft', turnBlocked),
     blockable('rotateHalf', t.transform.rotateHalf, 'object.rotateHalf', turnBlocked),
   ];
+  const snapItems: MenuItem[] = (
+    [
+      ['view.snapToPage', t.snapTo.page],
+      ['view.snapToObjects', t.snapTo.objects],
+      ['view.snapToGuides', t.snapTo.guides],
+      ['view.snapToGrid', t.snapTo.grid],
+    ] as const
+  ).map(([command, label]) => ({ id: command, label, command }));
   const alignItems: MenuItem[] = [
     ...(
       [
@@ -570,8 +587,17 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
         { id: 'actualSize', label: t.menuItems.actualSize, command: 'view.actualSize' },
         { id: 'sep1', label: '', separator: true },
         { id: 'rulers', label: t.menuItems.rulers, command: 'view.toggleRulers' },
-        { id: 'guides', label: t.menuItems.guides, disabled: true },
-        { id: 'grid', label: t.menuItems.grid, disabled: true },
+        { id: 'guides', label: t.menuItems.guides, command: 'view.toggleGuides' },
+        { id: 'lockGuides', label: t.menuItems.lockGuides, command: 'view.lockGuides' },
+        {
+          id: 'clearGuides',
+          label: t.menuItems.clearGuides,
+          command: 'view.clearGuides',
+          disabled: !hasGuides,
+        },
+        { id: 'grid', label: t.menuItems.grid, command: 'view.toggleGrid' },
+        { id: 'snap', label: t.menuItems.snap, command: 'view.toggleSnap' },
+        { id: 'snapTo', label: t.menuItems.snapTo, submenu: snapItems },
         {
           id: 'tabOrder',
           label: t.menuItems.showTabOrder,
@@ -691,6 +717,8 @@ export function MenuBar({ workspace, showRulers, showFrameStats }: MenuBarProps)
     if (item.checked !== undefined) return item.checked;
     if (item.workspace) return item.workspace === workspace;
     if (item.command === 'view.toggleRulers') return showRulers;
+    const aid = item.command && viewAidChecked({ viewAids, guidesLocked }, item.command);
+    if (aid !== undefined) return aid;
     if (item.command === 'window.toggleFrameStats') return showFrameStats;
     if (item.command === 'view.tabOrder') return showTabOrder;
     return false;

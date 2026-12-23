@@ -159,6 +159,8 @@ export interface PageObject {
 
 export interface PageSnapshot {
   readonly index: number;
+  /** 引擎的页面编号：调页面顺序、删页时跟着页走（参考线按它记）。模拟文档没有 */
+  readonly key?: number;
   /** pt */
   readonly width: number;
   /** pt */

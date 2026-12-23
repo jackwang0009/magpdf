@@ -12,6 +12,7 @@ import {
 } from '../document/components';
 import type { AlignTo } from '../document/align';
 import type { AppColor, PaintRole } from '../document/colors';
+import type { Matrix } from '../document/pageSpace';
 import type { ComponentValues, PlaceableComponent } from '../document/components';
 import { normalizeHex } from '../document/componentParams';
 import type { MetaTarget, TextFontChange } from '../document/documentEditor';
@@ -19,6 +20,13 @@ import { isField } from '../document/fieldOrder';
 import type { TransformSession } from '../document/freeTransform';
 import { inScope, metaPatcher, pageIndex, trimScope } from '../document/groups';
 import type { GroupScope } from '../document/groups';
+import {
+  rekeyGuides as rekeyGuideMap,
+  transformPageGuides,
+  withGuide,
+  withoutGuide,
+} from '../document/guides';
+import type { GuideAxis, GuideMap } from '../document/guides';
 import type { OcrAutoState, OcrHighlight, OcrLanguage, OcrPageState } from '../document/ocr';
 import { DEFAULT_SHAPE_SETTINGS, mergeShapeSettings } from '../document/shapes';
 import type { ShapeSettings } from '../document/shapes';
@@ -31,6 +39,8 @@ import {
 } from '../document/textStyle';
 import type { TextStyle } from '../document/textStyle';
 import type { DocumentSnapshot, ImageKind, PageObject, PageSnapshot } from '../document/types';
+import { DEFAULT_VIEW_AIDS } from '../document/viewAids';
+import type { ViewAids } from '../document/viewAids';
 import { arrangeZOrderAbove } from '../document/zOrder';
 import type { ZOrderTarget } from '../document/zOrder';
 import { mmToPt, translateRect } from '../geometry';
@@ -106,6 +116,8 @@ export interface DocumentState {
    * 没有这一项。
    */
   readonly colorEpoch?: number;
+  /** 参考线，按页的编号记（`document/guides`）：只在这次打开有效，不写进文件、不进撤销、不算修改 */
+  readonly guides?: GuideMap;
 }
 
 /** 这份文档为什么做不了优化保存（已签名、加了密），可以直接显示；做得了是 undefined。 */
@@ -134,6 +146,13 @@ export type StatusTone = 'warning';
 export interface StatusAction {
   readonly label: string;
   readonly run: () => void;
+}
+
+/** “参考线位置”对话框（双击参考线）对着哪一条。 */
+export interface GuideTarget {
+  readonly documentId: string;
+  readonly pageKey: number;
+  readonly guideId: number;
 }
 
 /** 画布上的右键菜单（《交互设计》7）开在哪里（视口坐标）。菜单里的项对着这份文档现在选中的对象。 */
@@ -234,6 +253,12 @@ export interface EditorState {
   readonly textLineHeight: number;
   readonly pointer: PointerInfo | null;
   readonly showRulers: boolean;
+  /** 吸附、参考线、网格的开关和网格间距，记住（存在本机） */
+  readonly viewAids: ViewAids;
+  /** 锁定参考线：点不到、拖不动。只管这次运行 */
+  readonly guidesLocked: boolean;
+  /** 开着的“参考线位置”对话框；没开时为 null */
+  readonly guideDialog: GuideTarget | null;
   readonly showFrameStats: boolean;
   readonly frameStats: FrameStatsSummary | null;
   readonly benchmarkRunning: boolean;
@@ -425,6 +450,19 @@ export interface EditorState {
   setTextStyle(patch: Partial<Omit<TextStyle, 'size'>>): void;
   setPointer(pointer: PointerInfo | null): void;
   toggleRulers(): void;
+  setViewAids(patch: Partial<ViewAids>): void;
+  setGuidesLocked(locked: boolean): void;
+  /** 加一条参考线（参考线藏着的话一起显示出来）。返回它的编号；文档没开着时返回 null */
+  addGuide(id: string, pageKey: number, axis: GuideAxis, position: number): number | null;
+  /** 挪一条参考线，`to` 可以是另一页 */
+  moveGuide(id: string, from: number, guideId: number, to: number, position: number): void;
+  removeGuide(id: string, pageKey: number, guideId: number): void;
+  clearGuides(id: string): void;
+  /** 页面的摆法变了（旋转、裁剪）：这一页的参考线跟着内容走，`matrix` 是原来的页面坐标到现在的 */
+  transformGuides(id: string, pageKey: number, matrix: Matrix): void;
+  /** 页编号换了（引擎重启）：`rekey` 给旧编号对应的新编号，null 是丢掉 */
+  rekeyGuides(id: string, rekey: (key: number) => number | null): void;
+  setGuideDialog(target: GuideTarget | null): void;
   toggleFrameStats(): void;
   setFrameStats(summary: FrameStatsSummary | null): void;
   setBenchmarkRunning(running: boolean): void;
@@ -450,6 +488,8 @@ export function createEditorStore(): EditorStore {
   let placedCount = 0;
   /** 模拟文档里新编的组的编号 */
   let groupCount = 0;
+  /** 参考线的编号 */
+  let guideCounter = 0;
   return createStore<EditorState>()((set, get) => {
     const updateDocument = (id: string, update: (doc: DocumentState) => DocumentState) => {
       const doc = get().documents[id];
@@ -516,6 +556,9 @@ export function createEditorStore(): EditorStore {
       textLineHeight: TEXT_STYLE_DEFAULT.lineHeight,
       pointer: null,
       showRulers: true,
+      viewAids: DEFAULT_VIEW_AIDS,
+      guidesLocked: false,
+      guideDialog: null,
       showFrameStats: false,
       frameStats: null,
       benchmarkRunning: false,
@@ -602,6 +645,7 @@ export function createEditorStore(): EditorStore {
           transform: state.transform?.documentId === id ? null : state.transform,
           exportTarget: state.exportTarget?.documentId === id ? null : state.exportTarget,
           imageCropTarget: state.imageCropTarget?.documentId === id ? null : state.imageCropTarget,
+          guideDialog: state.guideDialog?.documentId === id ? null : state.guideDialog,
         });
       },
 
@@ -1228,6 +1272,64 @@ export function createEditorStore(): EditorStore {
 
       toggleRulers() {
         set({ showRulers: !get().showRulers });
+      },
+
+      setViewAids(patch) {
+        set({ viewAids: { ...get().viewAids, ...patch } });
+      },
+
+      setGuidesLocked(locked) {
+        set({ guidesLocked: locked });
+      },
+
+      addGuide(id, pageKey, axis, position) {
+        if (!get().documents[id]) return null;
+        const guide = { id: ++guideCounter, axis, position };
+        updateDocument(id, (doc) => ({ ...doc, guides: withGuide(doc.guides, pageKey, guide) }));
+        const { viewAids } = get();
+        if (!viewAids.showGuides) set({ viewAids: { ...viewAids, showGuides: true } });
+        return guide.id;
+      },
+
+      moveGuide(id, from, guideId, to, position) {
+        updateDocument(id, (doc) => {
+          const guide = doc.guides?.get(from)?.find((each) => each.id === guideId);
+          if (!guide || (from === to && guide.position === position)) return doc;
+          const guides = from === to ? doc.guides : withoutGuide(doc.guides, from, guideId);
+          return { ...doc, guides: withGuide(guides, to, { ...guide, position }) };
+        });
+      },
+
+      removeGuide(id, pageKey, guideId) {
+        updateDocument(id, (doc) => {
+          if (!doc.guides?.get(pageKey)?.some((guide) => guide.id === guideId)) return doc;
+          return { ...doc, guides: withoutGuide(doc.guides, pageKey, guideId) };
+        });
+      },
+
+      clearGuides(id) {
+        updateDocument(id, (doc) => {
+          if (!doc.guides?.size) return doc;
+          const { guides: _guides, ...rest } = doc;
+          return rest;
+        });
+      },
+
+      transformGuides(id, pageKey, matrix) {
+        updateDocument(id, (doc) => {
+          if (!doc.guides?.has(pageKey)) return doc;
+          return { ...doc, guides: transformPageGuides(doc.guides, pageKey, matrix) };
+        });
+      },
+
+      rekeyGuides(id, rekey) {
+        updateDocument(id, (doc) =>
+          doc.guides ? { ...doc, guides: rekeyGuideMap(doc.guides, rekey) } : doc,
+        );
+      },
+
+      setGuideDialog(target) {
+        set({ guideDialog: target });
       },
 
       toggleFrameStats() {

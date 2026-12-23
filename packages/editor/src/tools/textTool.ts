@@ -1,3 +1,5 @@
+import { alignmentLines, snapPoint } from '../document/snapping';
+import type { SnapContext, SnapTargets } from '../document/snapping';
 import { MIN_BOX_PT } from '../document/textBox';
 import type { PageObject } from '../document/types';
 import { distance, rectFromPoints, translateRect } from '../geometry';
@@ -14,6 +16,8 @@ import type { ToolContext, ToolEffect, ToolMachine, ToolPointerEvent } from './m
  * 按下的那一刻定下做什么，抬起时才做：按下和抬起相差不到 `dragThreshold` 算点。在已有的文字上按下拖出去的
  * 什么也不做（拖着平移、手滑拖了一下，不该冒出一个编辑框）。框太小（不到 2 mm）的当作点了一下。点在页面外面
  * 什么也不做。
+ *
+ * 开着吸附时拖框的两个角都吸过去（按住 Ctrl 暂时不吸）；点一下不吸。
  */
 export type TextToolState =
   | { readonly kind: 'idle' }
@@ -29,7 +33,15 @@ export type TextToolState =
       readonly page: number;
       /** 按下的地方（页面坐标） */
       readonly start: Point;
+      /** 指针现在的地方（文档坐标） */
+      readonly current: Point;
+      /** 按着 Ctrl：暂时不吸 */
+      readonly noSnap: boolean;
+      /** 开始拖时算好的能吸的东西；没开吸附时没有 */
+      readonly snapping?: SnapTargets;
     };
+
+type Dragging = Extract<TextToolState, { kind: 'dragging' }>;
 
 type TextAction =
   | { readonly type: 'editText'; readonly id: string }
@@ -57,30 +69,45 @@ function actionAt(ctx: ToolContext, event: ToolPointerEvent): TextAction | null 
   return { type: 'newText', page: hit.index, at: hit.local };
 }
 
-/** 从按下的地方到现在的框（页面坐标），不出这一页。 */
-function draggedBox(
+/** 这一步能不能吸：开着吸附、开始拖时算过、没按 Ctrl。 */
+function snapping(
   ctx: ToolContext,
-  state: Extract<TextToolState, { kind: 'dragging' }>,
-  doc: Point,
-): Rect {
-  const page = ctx.layout.pageRect(state.page);
-  const end = {
-    x: Math.min(page.width, Math.max(0, doc.x - page.x)),
-    y: Math.min(page.height, Math.max(0, doc.y - page.y)),
-  };
-  return rectFromPoints(state.start, end);
+  state: Dragging,
+): { readonly targets: SnapTargets; readonly options: SnapContext } | null {
+  return ctx.snap && state.snapping && !state.noSnap
+    ? { targets: state.snapping, options: ctx.snap }
+    : null;
 }
 
-/** 拖框的虚线预览（文档坐标）。 */
-function preview(
-  ctx: ToolContext,
-  state: Extract<TextToolState, { kind: 'dragging' }>,
-  doc: Point,
-): ToolEffect {
+/** 从按下的地方到现在的框（页面坐标），不出这一页。 */
+function draggedBox(ctx: ToolContext, state: Dragging): Rect {
   const page = ctx.layout.pageRect(state.page);
+  const snap = snapping(ctx, state);
+  const snapped = (p: Point) => (snap ? snapPoint(snap.targets, p, snap.options) : p);
+  const start = snapped({ x: page.x + state.start.x, y: page.y + state.start.y });
+  const current = snapped(state.current);
+  const inPage = (p: Point) => ({
+    x: Math.min(page.width, Math.max(0, p.x - page.x)),
+    y: Math.min(page.height, Math.max(0, p.y - page.y)),
+  });
+  return rectFromPoints(inPage(start), inPage(current));
+}
+
+/** 拖框的虚线预览（文档坐标），标框的大小。 */
+function preview(ctx: ToolContext, state: Dragging): ToolEffect {
+  const page = ctx.layout.pageRect(state.page);
+  const box = translateRect(draggedBox(ctx, state), page.x, page.y);
+  const snap = snapping(ctx, state);
+  const lines = snap
+    ? alignmentLines(snap.targets, box, [box.x, box.x + box.width], [box.y, box.y + box.height])
+    : [];
   return {
     type: 'overlay',
-    overlay: { box: translateRect(draggedBox(ctx, state, doc), page.x, page.y) },
+    overlay: {
+      box,
+      measure: { kind: 'size', width: box.width, height: box.height },
+      ...(lines.length > 0 ? { snap: { lines, gaps: [] } } : {}),
+    },
   };
 }
 
@@ -97,7 +124,10 @@ export const textTool: ToolMachine<TextToolState> = {
           action: actionAt(ctx, event),
         });
       case 'pointermove': {
-        if (state.kind === 'dragging') return transition(state, preview(ctx, state, event.doc));
+        if (state.kind === 'dragging') {
+          const next = { ...state, current: event.doc, noSnap: event.ctrl };
+          return transition<TextToolState>(next, preview(ctx, next));
+        }
         if (
           state.kind !== 'pressed' ||
           distance(state.startScreen, event.screen) < ctx.options.dragThreshold
@@ -106,12 +136,20 @@ export const textTool: ToolMachine<TextToolState> = {
         }
         const { action } = state;
         if (action?.type !== 'newText') return transition(idle);
-        const next: TextToolState = { kind: 'dragging', page: action.page, start: action.at };
-        return transition(next, preview(ctx, next, event.doc));
+        const targets = ctx.snap?.targets(action.page, []);
+        const next: Dragging = {
+          kind: 'dragging',
+          page: action.page,
+          start: action.at,
+          current: event.doc,
+          noSnap: event.ctrl,
+          ...(targets ? { snapping: targets } : {}),
+        };
+        return transition<TextToolState>(next, preview(ctx, next));
       }
       case 'pointerup': {
         if (state.kind === 'dragging') {
-          const box = draggedBox(ctx, state, event.doc);
+          const box = draggedBox(ctx, { ...state, current: event.doc, noSnap: event.ctrl });
           const effect: ToolEffect =
             box.width < MIN_BOX_PT || box.height < MIN_BOX_PT
               ? { type: 'newText', page: state.page, at: state.start }
@@ -139,6 +177,11 @@ export const textTool: ToolMachine<TextToolState> = {
       case 'cancel':
         return cancel(state);
     }
+  },
+  modifiers(state, keys, ctx) {
+    if (state.kind !== 'dragging') return transition(state);
+    const next = { ...state, noSnap: keys.ctrl ?? state.noSnap };
+    return transition<TextToolState>(next, preview(ctx, next));
   },
   cursor: (state) => (state.kind === 'dragging' ? 'crosshair' : 'text'),
 };

@@ -37,6 +37,7 @@ import {
   parkMouse,
   repo,
   sleep,
+  snapOff,
   tilesSettled,
   viewPageAt,
   waitFor,
@@ -163,6 +164,7 @@ const selected = (page, count) =>
 async function start(files) {
   const launched = await launchApp(appBin, files);
   const { browser, page } = await connect(launched.port);
+  await snapOff(page);
   await tilesSettled(page, 1);
   await viewPageAt(page, ZOOM, VIEW);
   await parkMouse(page);

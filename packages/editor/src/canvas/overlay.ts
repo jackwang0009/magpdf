@@ -1,5 +1,6 @@
 import type { ShapeKind } from '@magpdf/protocol';
 import { fontFamily, metrics, palette } from '@magpdf/ui';
+import type { GridLine } from '../document/grid';
 import { inflateRect } from '../geometry';
 import type { Point, Rect, Size } from '../geometry';
 import { visibleHandles } from '../tools/handles';
@@ -8,7 +9,8 @@ import { rulerTicks } from './rulers';
 
 /**
  * 叠加层（Canvas 2D）：选择框、控制点、框选矩形、拖动预览、标尺、识别文字的查找高亮、套打字段的框和填写顺序
- * 徽章。全部按屏幕像素绘制，不随文档缩放改变线宽和控制点大小。
+ * 徽章，网格、参考线、吸住时的对齐线和等距标注、拖动时光标旁的数。全部按屏幕像素绘制，不随文档缩放改变线宽和
+ * 控制点大小。
  * 这里只画，不算：场景由 CanvasController 组装。
  */
 export interface OverlayScene {
@@ -59,6 +61,38 @@ export interface OverlayScene {
   readonly scrollbars: { readonly vertical: Rect | null; readonly horizontal: Rect | null };
   /** 右下角的帧时间文字（可选） */
   readonly statsText: string | null;
+  /** 看得见的各页上的网格线；网格没显示、画不出来时没有 */
+  readonly grid?: readonly GridMarks[];
+  /** 参考线（屏幕上的线段，横平竖直） */
+  readonly guides?: readonly ScreenLine[];
+  /** 吸住时的对齐线 */
+  readonly snapLines?: readonly ScreenLine[];
+  /** 两段相等的空隙和它们的 mm 数 */
+  readonly gaps?: readonly GapMark[];
+  /** 拖动时光标旁的数：`at` 是光标的位置 */
+  readonly measure?: { readonly at: Point; readonly text: string } | null;
+}
+
+/** 一条横平竖直的线段（屏幕坐标）。 */
+export interface ScreenLine {
+  readonly from: Point;
+  readonly to: Point;
+}
+
+/** 一页上的网格线：`page` 是这一页的屏幕矩形，`x`、`y` 里的 `at` 是屏幕坐标。 */
+export interface GridMarks {
+  readonly page: Rect;
+  readonly x: readonly GridLine[];
+  readonly y: readonly GridLine[];
+}
+
+/** 一段空隙的标注：`axis` 是量的方向，`from`、`to` 是这个方向上的两端，`cross` 是标在另一个方向的什么位置。 */
+export interface GapMark {
+  readonly axis: 'x' | 'y';
+  readonly from: number;
+  readonly to: number;
+  readonly cross: number;
+  readonly label: string;
 }
 
 /** 变换框（屏幕坐标）：四个角按原来的左上、右上、右下、左下排，可能转过、斜过、翻过去。 */
@@ -114,6 +148,14 @@ export function badgeRect(corner: Point, number: number): Rect {
   return { x: Math.round(corner.x), y: Math.round(corner.y), width, height: BADGE_SIZE };
 }
 
+/** 参考线（青）、对齐线和等距标注（品红）、网格线：《交互设计》8。调色板里没有这几种颜色，先写在这里 */
+const GUIDE_COLOR = '#00b8d9';
+const SNAP_COLOR = '#e6007e';
+const GRID_MINOR = 'rgba(0, 0, 0, 0.09)';
+const GRID_MAJOR = 'rgba(0, 0, 0, 0.2)';
+/** 标注两端小竖线的半长（px） */
+const GAP_TICK = 4;
+
 const RULER = metrics.rulerSize;
 /** 进到的编组外框离对象多远（px） */
 const SCOPE_MARGIN = 4;
@@ -143,6 +185,9 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, scene: OverlayScene):
       Math.round(page.height) + 1,
     );
   }
+
+  if (scene.grid?.length) drawGrid(ctx, scene.grid);
+  if (scene.guides?.length) strokeLines(ctx, scene.guides, GUIDE_COLOR);
 
   // 识别文字的查找高亮：命中的行半透明填充，当前那一处再描一圈
   if (scene.ocrMatches.length > 0) {
@@ -304,6 +349,13 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, scene: OverlayScene):
     strokeCrisp(ctx, rect);
   }
 
+  // 吸住时：对齐线、等距标注；光标旁的数
+  if (scene.snapLines?.length) strokeLines(ctx, scene.snapLines, SNAP_COLOR);
+  for (const gap of scene.gaps ?? []) drawGap(ctx, gap);
+  if (scene.measure) {
+    drawMeasure(ctx, scene.measure, viewport.width - offset, viewport.height - offset);
+  }
+
   // 滚动条
   ctx.fillStyle = palette.textMuted;
   ctx.globalAlpha = 0.45;
@@ -463,16 +515,113 @@ function drawAngleLabel(
   top: number,
 ): void {
   const label = `${formatDegrees(degrees)}°`;
+  const width = labelWidth(ctx, label);
+  drawLabel(ctx, label, Math.round(center - width / 2), Math.round(top - 24), palette.accent);
+}
+
+/** 小标牌的宽度（高 16 px）。 */
+function labelWidth(ctx: CanvasRenderingContext2D, label: string): number {
   ctx.font = `${metrics.fontSizeSmall}px ${fontFamily}`;
-  const width = ctx.measureText(label).width + 8;
-  const x = Math.round(center - width / 2);
-  const y = Math.round(top - 24);
-  ctx.fillStyle = palette.accent;
+  return ctx.measureText(label).width + 8;
+}
+
+/** 一块小标牌：左上角在 `(x, y)`，底色 `background`、白字。 */
+function drawLabel(
+  ctx: CanvasRenderingContext2D,
+  label: string,
+  x: number,
+  y: number,
+  background: string,
+): void {
+  const width = labelWidth(ctx, label);
+  ctx.fillStyle = background;
   ctx.fillRect(x, y, width, 16);
   ctx.fillStyle = palette.handleFill;
   ctx.textBaseline = 'middle';
   ctx.textAlign = 'center';
   ctx.fillText(label, x + width / 2, y + 8);
+}
+
+/** 光标右下方的数；靠近画布右边、下边时换到左边、上面，免得看不全。 */
+function drawMeasure(
+  ctx: CanvasRenderingContext2D,
+  { at, text }: { readonly at: Point; readonly text: string },
+  width: number,
+  height: number,
+): void {
+  const size = labelWidth(ctx, text);
+  const x = at.x + 14 + size > width ? at.x - 10 - size : at.x + 14;
+  const y = at.y + 34 > height ? at.y - 24 : at.y + 18;
+  drawLabel(ctx, text, Math.round(x), Math.round(y), palette.accent);
+}
+
+/** 网格：细线一遍、主线一遍，各攒成一条路径。 */
+function drawGrid(ctx: CanvasRenderingContext2D, grids: readonly GridMarks[]): void {
+  ctx.lineWidth = 1;
+  for (const major of [false, true]) {
+    ctx.strokeStyle = major ? GRID_MAJOR : GRID_MINOR;
+    ctx.beginPath();
+    for (const { page, x, y } of grids) {
+      for (const line of x) {
+        if (line.major !== major) continue;
+        const at = crisp(line.at);
+        ctx.moveTo(at, page.y);
+        ctx.lineTo(at, page.y + page.height);
+      }
+      for (const line of y) {
+        if (line.major !== major) continue;
+        const at = crisp(line.at);
+        ctx.moveTo(page.x, at);
+        ctx.lineTo(page.x + page.width, at);
+      }
+    }
+    ctx.stroke();
+  }
+}
+
+/** 一组横平竖直的线段，1 px，对齐到像素上。 */
+function strokeLines(
+  ctx: CanvasRenderingContext2D,
+  lines: readonly ScreenLine[],
+  color: string,
+): void {
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (const { from, to } of lines) {
+    if (Math.abs(from.x - to.x) < 1e-6) {
+      const x = crisp(from.x);
+      ctx.moveTo(x, from.y);
+      ctx.lineTo(x, to.y);
+    } else {
+      const y = crisp(from.y);
+      ctx.moveTo(from.x, y);
+      ctx.lineTo(to.x, y);
+    }
+  }
+  ctx.stroke();
+}
+
+/** 一段空隙：两端带小竖线的线段，中间标 mm。 */
+function drawGap(ctx: CanvasRenderingContext2D, gap: GapMark): void {
+  const { axis, from, to, cross, label } = gap;
+  const along = (v: number, off: number): Point =>
+    axis === 'x' ? { x: v, y: cross + off } : { x: cross + off, y: v };
+  strokeLines(
+    ctx,
+    [
+      { from: along(from, 0), to: along(to, 0) },
+      { from: along(from, -GAP_TICK), to: along(from, GAP_TICK) },
+      { from: along(to, -GAP_TICK), to: along(to, GAP_TICK) },
+    ],
+    SNAP_COLOR,
+  );
+  const middle = along((from + to) / 2, 0);
+  const width = labelWidth(ctx, label);
+  // 横着量时标在线上面，竖着量时标在线右边
+  const x = axis === 'x' ? middle.x - width / 2 : middle.x + 6;
+  const y = axis === 'x' ? middle.y - 20 : middle.y - 8;
+  drawLabel(ctx, label, Math.round(x), Math.round(y), SNAP_COLOR);
 }
 
 /** 角度：整数照写，否则留一位小数 */

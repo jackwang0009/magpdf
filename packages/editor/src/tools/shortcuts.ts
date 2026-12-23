@@ -13,6 +13,15 @@ export type CommandId =
   | 'view.fitPage'
   | 'view.actualSize'
   | 'view.toggleRulers'
+  | 'view.toggleGuides'
+  | 'view.lockGuides'
+  | 'view.clearGuides'
+  | 'view.toggleGrid'
+  | 'view.toggleSnap'
+  | 'view.snapToPage'
+  | 'view.snapToObjects'
+  | 'view.snapToGuides'
+  | 'view.snapToGrid'
   | 'view.tabOrder'
   | 'edit.undo'
   | 'edit.redo'
@@ -108,6 +117,10 @@ export const defaultShortcuts: readonly Shortcut[] = [
   { combo: 'Ctrl+=', command: 'view.zoomIn' },
   { combo: 'Ctrl+-', command: 'view.zoomOut' },
   { combo: 'Ctrl+R', command: 'view.toggleRulers' },
+  // 参考线、网格：和 Photoshop 一样
+  { combo: 'Ctrl+;', command: 'view.toggleGuides' },
+  { combo: 'Ctrl+Alt+;', command: 'view.lockGuides' },
+  { combo: "Ctrl+'", command: 'view.toggleGrid' },
   { combo: 'Ctrl+Z', command: 'edit.undo' },
   { combo: 'Ctrl+Shift+Z', command: 'edit.redo' },
   { combo: 'Ctrl+A', command: 'edit.selectAll' },
@@ -157,6 +170,8 @@ export const defaultShortcuts: readonly Shortcut[] = [
 /** KeyboardEvent 里本模块用到的字段，便于测试时构造。 */
 export interface KeyLike {
   readonly key: string;
+  /** 物理键位（`Semicolon`、`Quote` 这些），中文输入法下标点键要靠它认 */
+  readonly code?: string;
   readonly ctrlKey: boolean;
   readonly shiftKey: boolean;
   readonly altKey: boolean;
@@ -178,6 +193,10 @@ export function comboFromEvent(event: KeyLike): string {
     key = key === '{' ? '[' : ']';
   } else if (key === ' ') {
     key = 'Space';
+  } else if ((event.code === 'Semicolon' || event.code === 'Quote') && !/^[a-z0-9]$/i.test(key)) {
+    // 中文输入法下分号、引号键给的 `key` 是全角标点（`；`、`‘`）甚至 `Process`，按着 Shift 是 `:`、`"`：按键位认。
+    // 别的键盘布局上这两个键位是字母的照字母算
+    key = event.code === 'Semicolon' ? ';' : "'";
   } else if (key.length === 1) {
     // 单个字母或数字的大小写由 Shift 决定，组合键里仍把 Shift 单列
     key = key.toUpperCase();

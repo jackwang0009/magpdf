@@ -49,6 +49,7 @@ import {
   repo,
   resizeWindow,
   sleep,
+  snapOff,
   summarize,
   tilesSettled,
   waitFor,
@@ -570,6 +571,7 @@ async function main() {
     const session = await connect(port);
     browser = session.browser;
     page = session.page;
+    await snapOff(page);
     page.on('pageerror', (error) => problems.push(`页面里抛了异常：${error.message}`));
     page.on('console', (message) => {
       if (message.type() !== 'error') return;

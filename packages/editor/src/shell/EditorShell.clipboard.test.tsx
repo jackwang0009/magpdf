@@ -431,12 +431,14 @@ describe('画布右键菜单', () => {
     expect(store.getState().documents['engine-1']!.hidden).toEqual(chosen);
   });
 
-  it('空白处只有粘贴、全选', async () => {
+  it('空白处只有粘贴、全选和参考线的两项', async () => {
     const { selection } = await mount();
     await openCanvasMenu([], true);
     expect(menuItems().map((item) => item.textContent)).toEqual([
       t.menuItems.paste,
       t.menuItems.selectAll,
+      t.menuItems.showGuides,
+      t.menuItems.lockGuides,
     ]);
     await act(async () => menuItem(t.menuItems.selectAll).click());
     await settle();

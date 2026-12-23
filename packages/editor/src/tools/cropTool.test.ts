@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { linearHitTester } from '../document/hitTest';
 import { PageLayout } from '../document/pageLayout';
+import { snapContext } from '../document/snapContext';
 import type { Point } from '../geometry';
 import { cropTool } from './cropTool';
 import type { CropState } from './cropTool';
@@ -61,6 +62,7 @@ describe('裁剪工具', () => {
           page: { x: 24, y: 24, width: 200, height: 100 },
           rect: { x: 44, y: 34, width: 56, height: 46 },
         },
+        measure: { kind: 'size', width: 56, height: 46 },
       },
     });
     expect(effects.at(-2)).toEqual({ type: 'overlay', overlay: null });
@@ -123,5 +125,39 @@ describe('裁剪工具', () => {
       expect(crops(effects)).toEqual([]);
       expect(effects.at(-1)).toEqual({ type: 'overlay', overlay: null });
     }
+  });
+});
+
+describe('裁剪工具：吸附', () => {
+  it('框的两个角吸到页边，拖到一半按下 Ctrl 马上不吸', () => {
+    const snapping: ToolContext = {
+      ...ctx,
+      snap: snapContext({
+        layout,
+        pages: ctx.pages,
+        zoom: 1,
+        to: { page: true, objects: true, guides: true, grid: true },
+      }),
+    };
+    const step = (state: CropState, event: ToolEvent) =>
+      cropTool.transition(state, event, snapping);
+    const pressed = step(cropTool.initial(), pointer('pointerdown', { x: 26, y: 28 }));
+    const dragged = step(pressed.state, pointer('pointermove', { x: 221, y: 90 }));
+    expect(dragged.effects[0]).toMatchObject({
+      overlay: { crop: { rect: { x: 24, y: 24, width: 200, height: 66 } } },
+    });
+    const held = cropTool.modifiers!(
+      dragged.state,
+      { shift: false, alt: false, ctrl: true },
+      snapping,
+    );
+    expect(held.effects[0]).toMatchObject({
+      overlay: { crop: { rect: { x: 26, y: 28, width: 195, height: 62 } } },
+    });
+    const up = step(dragged.state, pointer('pointerup', { x: 221, y: 90 }));
+    expect(up.effects.at(-1)).toMatchObject({
+      type: 'cropPage',
+      rect: { x: 0, y: 0, width: 200, height: 66 },
+    });
   });
 });

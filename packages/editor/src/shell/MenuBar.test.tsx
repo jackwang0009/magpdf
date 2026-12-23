@@ -5,6 +5,7 @@ import type { Root } from 'react-dom/client';
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { DocumentEditor } from '../document/documentEditor';
 import { startPose } from '../document/freeTransform';
+import { DEFAULT_VIEW_AIDS } from '../document/viewAids';
 import type { PageObject } from '../document/types';
 import { t } from '../i18n';
 import { editorStore } from '../store/editorStore';
@@ -737,6 +738,84 @@ describe('菜单栏：显示填写顺序', () => {
     act(() => editorStore.getState().setTabOrderMode('menu-doc', true));
     view = openViewMenu();
     expect(item(view, t.menuItems.showTabOrder).querySelector('.mg-menu-check svg')).not.toBeNull();
+  });
+});
+
+describe('菜单栏：视图里的参考线、网格、吸附', () => {
+  function openViewMenu(run: string[] = []): HTMLDivElement {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    const commands = {
+      run: (command: string) => {
+        run.push(command);
+        return true;
+      },
+    } as unknown as ShellCommands;
+    act(() =>
+      root!.render(
+        <ShellContext.Provider value={commands}>
+          <EditorHostContext.Provider value={null}>
+            <MenuBar workspace="freight" showRulers showFrameStats={false} />
+          </EditorHostContext.Provider>
+        </ShellContext.Provider>,
+      ),
+    );
+    const menu = [...container.querySelectorAll<HTMLButtonElement>('.mg-menu')].find(
+      (button) => button.textContent === t.menu.view,
+    )!;
+    act(() => menu.click());
+    return container;
+  }
+  const ticked = (view: HTMLElement, label: string) =>
+    item(view, label).querySelector('.mg-menu-check svg') !== null;
+  const close = () => {
+    act(() => root?.unmount());
+    container?.remove();
+  };
+
+  afterEach(() => {
+    act(() => {
+      const state = editorStore.getState();
+      state.setViewAids(DEFAULT_VIEW_AIDS);
+      state.setGuidesLocked(false);
+    });
+  });
+
+  it('默认参考线、吸附打勾，网格不打勾；点一下交给外壳；没有参考线时“清除参考线”灰着', () => {
+    const run: string[] = [];
+    let view = openViewMenu(run);
+    expect(ticked(view, t.menuItems.guides)).toBe(true);
+    expect(ticked(view, t.menuItems.grid)).toBe(false);
+    expect(ticked(view, t.menuItems.snap)).toBe(true);
+    expect(ticked(view, t.menuItems.lockGuides)).toBe(false);
+    expect(item(view, t.menuItems.clearGuides).disabled).toBe(true);
+    expect(item(view, t.menuItems.guides).querySelector('.mg-menu-key')?.textContent).toBe(
+      'Ctrl+;',
+    );
+    expect(item(view, t.menuItems.grid).querySelector('.mg-menu-key')?.textContent).toBe("Ctrl+'");
+    act(() => item(view, t.menuItems.grid).click());
+    expect(run).toEqual(['view.toggleGrid']);
+    close();
+
+    act(() => {
+      const state = editorStore.getState();
+      state.addGuide('menu-doc', 0, 'x', 100);
+      state.setViewAids({
+        showGrid: true,
+        snapTo: { ...DEFAULT_VIEW_AIDS.snapTo, objects: false },
+      });
+      state.setGuidesLocked(true);
+    });
+    view = openViewMenu(run);
+    expect(ticked(view, t.menuItems.grid)).toBe(true);
+    expect(ticked(view, t.menuItems.lockGuides)).toBe(true);
+    expect(item(view, t.menuItems.clearGuides).disabled).toBe(false);
+    act(() => item(view, t.menuItems.snapTo).click());
+    expect(ticked(view, t.snapTo.page)).toBe(true);
+    expect(ticked(view, t.snapTo.objects)).toBe(false);
+    act(() => item(view, t.snapTo.objects).click());
+    expect(run.at(-1)).toBe('view.snapToObjects');
   });
 });
 

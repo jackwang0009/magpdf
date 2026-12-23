@@ -1,6 +1,6 @@
 /**
  * 画布的右键菜单（《交互设计》7）。最上面是光标下的全部对象（从上到下，点一个就选中它，按着 Shift 加选、减选），
- * 下面是对选中对象能做的事；点在空白处只有“粘贴”“全选”。
+ * 下面是对选中对象能做的事；点在空白处是“粘贴”“全选”和参考线的两个开关。
  */
 import { layerLabel } from '../document/objectLabel';
 import type { DocumentEditor } from '../document/documentEditor';
@@ -316,6 +316,17 @@ export function CanvasContextMenu({
         <>
           {pasteItem}
           <ContextMenuItem label={t.menuItems.selectAll} onSelect={command('edit.selectAll')} />
+          <Separator />
+          <ContextMenuItem
+            label={t.menuItems.showGuides}
+            checked={store.getState().viewAids.showGuides}
+            onSelect={command('view.toggleGuides')}
+          />
+          <ContextMenuItem
+            label={t.menuItems.lockGuides}
+            checked={store.getState().guidesLocked}
+            onSelect={command('view.lockGuides')}
+          />
         </>
       ) : (
         <>

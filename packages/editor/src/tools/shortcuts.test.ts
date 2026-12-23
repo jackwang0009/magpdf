@@ -48,6 +48,22 @@ describe('快捷键映射', () => {
     expect(defaultShortcutMap.resolve(key('7'))).toBeUndefined();
   });
 
+  it("参考线、网格：Ctrl+;、Ctrl+Alt+;、Ctrl+'，中文输入法下的全角标点按键位认", () => {
+    const resolve = (value: string, code: string, altKey = false) =>
+      defaultShortcutMap.resolve(key(value, { ctrlKey: true, altKey, code }));
+    expect(resolve(';', 'Semicolon')).toBe('view.toggleGuides');
+    expect(resolve('；', 'Semicolon')).toBe('view.toggleGuides');
+    expect(resolve('Process', 'Semicolon')).toBe('view.toggleGuides');
+    expect(resolve(';', 'Semicolon', true)).toBe('view.lockGuides');
+    expect(resolve('‘', 'Quote')).toBe('view.toggleGrid');
+    expect(resolve("'", 'Quote')).toBe('view.toggleGrid');
+    // 别的布局上这个键位是字母的按字母算
+    expect(comboFromEvent(key('m', { ctrlKey: true, code: 'Semicolon' }))).toBe('Ctrl+M');
+    expect(defaultShortcutMap.comboFor('view.toggleGuides')).toBe('Ctrl+;');
+    expect(allowedWhileTransforming('view.toggleGuides')).toBe(true);
+    expect(allowedWhileTransforming('view.toggleSnap')).toBe(true);
+  });
+
   it('方案 8.4 的视图命令与微移命令', () => {
     expect(defaultShortcutMap.resolve(key('0', { ctrlKey: true }))).toBe('view.fitPage');
     expect(defaultShortcutMap.resolve(key('1', { ctrlKey: true }))).toBe('view.actualSize');

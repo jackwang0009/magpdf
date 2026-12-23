@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { linearHitTester } from '../document/hitTest';
 import { PageLayout } from '../document/pageLayout';
+import { snapContext } from '../document/snapContext';
 import { COMPONENT_DEFAULTS } from '../document/components';
 import type { PageObject, PageSnapshot } from '../document/types';
 import type { Point } from '../geometry';
@@ -230,10 +231,14 @@ describe('文字工具：拖框', () => {
       pointer('pointermove', onFirst(100, 55)),
     ]);
     expect(moving.state.kind).toBe('dragging');
-    // 预览是文档坐标
-    expect(moving.effects).toEqual([{ type: 'overlay', overlay: { box: box(64, 54, 60, 25) } }]);
+    // 预览是文档坐标，标框的大小
+    const drawn = {
+      type: 'overlay',
+      overlay: { box: box(64, 54, 60, 25), measure: { kind: 'size', width: 60, height: 25 } },
+    };
+    expect(moving.effects).toEqual([drawn]);
     expect(drag(onFirst(40, 30), onFirst(100, 55)).effects).toEqual([
-      { type: 'overlay', overlay: { box: box(64, 54, 60, 25) } },
+      drawn,
       { type: 'overlay', overlay: null },
       { type: 'newText', page: 0, at: { x: 40, y: 30 }, box: { width: 60, height: 25 } },
     ]);
@@ -296,5 +301,45 @@ describe('文字工具：光标', () => {
     const ctx = contextAt();
     expect(textTool.cursor(textTool.initial(), ctx, null)).toBe('text');
     expect(textTool.cursor(textTool.initial(), ctx, onFirst(30, 16))).toBe('text');
+  });
+});
+
+describe('文字工具：拖框时吸附', () => {
+  const snapping = (): ToolContext => {
+    const ctx = contextAt();
+    return {
+      ...ctx,
+      snap: snapContext({
+        layout,
+        pages: ctx.pages,
+        zoom: 1,
+        to: { page: true, objects: true, guides: true, grid: true },
+      }),
+    };
+  };
+
+  it('框的两个角吸过去，按住 Ctrl 不吸，点一下不吸', () => {
+    // 第 1 页从 (24, 24) 起，文字对象占页面坐标 (10, 10) 宽 60、高 12
+    const drag = (ctrl = false) =>
+      run(
+        [
+          { ...pointer('pointerdown', onFirst(72, 40)), ctrl },
+          { ...pointer('pointermove', onFirst(197, 70)), ctrl },
+          { ...pointer('pointerup', onFirst(197, 70)), ctrl },
+        ],
+        snapping(),
+      ).effects.at(-1);
+    expect(drag()).toEqual({
+      type: 'newText',
+      page: 0,
+      at: { x: 70, y: 40 },
+      box: { width: 130, height: 30 },
+    });
+    expect(drag(true)).toMatchObject({ at: { x: 72, y: 40 }, box: { width: 125 } });
+    const click = run(
+      [pointer('pointerdown', onFirst(72, 40)), pointer('pointerup', onFirst(72, 40))],
+      snapping(),
+    );
+    expect(click.effects.at(-1)).toMatchObject({ type: 'newText', at: { x: 72, y: 40 } });
   });
 });

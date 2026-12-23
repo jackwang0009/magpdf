@@ -34,6 +34,7 @@ import {
   parkMouse,
   repo,
   sleep,
+  snapOff,
   tilesSettled,
   viewPageAt,
   waitFor,
@@ -207,6 +208,7 @@ async function activate(page, part) {
 async function start(files, first) {
   const launched = await launchApp(appBin, files);
   const { browser, page } = await connect(launched.port);
+  await snapOff(page);
   await waitFor(
     '文档都打开了',
     () =>

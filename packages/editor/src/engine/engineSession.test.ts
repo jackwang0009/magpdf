@@ -4192,3 +4192,50 @@ describe('EngineSession：删除的结果（保存前删隐藏对象要知道删
     expect(engine.transport.sent(METHOD.EDIT_DELETE)).toEqual([]);
   });
 });
+
+describe('EngineSession：参考线跟着页走', () => {
+  const guides = (store: ReturnType<typeof createEditorStore>, key: number) =>
+    store.getState().documents['engine-1']!.guides?.get(key);
+
+  it('页面记着引擎的页面编号；旋转、裁剪时参考线跟着内容走，撤销转回来', async () => {
+    const { engine, store, session, editor, snapshot } = await attached();
+    expect(snapshot().pages.map((page) => page.key)).toEqual([20, 21, 22, 23]);
+    store.getState().addGuide('engine-1', 20, 'x', 30);
+
+    await session.rotatePages('engine-1', [0], 90);
+    await flush();
+    // 页面坐标顺时针转 90°：竖线 x = 30 成了横线 y = 30
+    expect(guides(store, 20)).toMatchObject([{ axis: 'y', position: 30 }]);
+    editor.undo();
+    await flush();
+    expect(guides(store, 20)).toMatchObject([{ axis: 'x', position: 30 }]);
+
+    editor.cropPage!(0, { x: 10, y: 20, width: 200, height: 300 });
+    await session.waitForEdits('engine-1');
+    await flush();
+    expect(guides(store, 20)).toMatchObject([{ axis: 'x', position: 20 }]);
+    // 不算改文档
+    expect(engine.version(1)).toBe(3);
+  });
+
+  it('调页面顺序时参考线跟着页走；引擎重启以后按页的先后换到新编号上', async () => {
+    const { engine, store, session, snapshot } = await attached();
+    store.getState().addGuide('engine-1', 21, 'y', 12);
+    expect(await session.movePages('engine-1', [1], 3)).toBe(true);
+    expect(snapshot().pages[3]!.key).toBe(21);
+    expect(guides(store, 21)).toHaveLength(1);
+
+    const pages = fourPages().map((page, i) => ({ ...page, pageId: 40 + i }));
+    engine.transport.emit(EVENT.ENGINE_RESTARTING, {});
+    const restored = engine.restart([{ name: '提单.pdf', pages }]);
+    engine.transport.emit(EVENT.ENGINE_RESTORED, {
+      docIds: restored.map((d) => d.docId),
+      docs: restored,
+    });
+    await flush();
+    // 挪过以后它在最后一页：新引擎的第 4 页编号是 43
+    expect(guides(store, 43)).toMatchObject([{ axis: 'y', position: 12 }]);
+    expect(guides(store, 21)).toBeUndefined();
+    expect(snapshot().pages.map((page) => page.key)).toEqual([40, 41, 42, 43]);
+  });
+});

@@ -31,6 +31,7 @@ import {
   parkMouse,
   repo,
   sleep,
+  snapOff,
   tilesSettled,
   viewPageAt,
   waitFor,
@@ -203,6 +204,7 @@ const layerRow = (page, name) =>
 async function start() {
   const launched = await launchApp(appBin, [file]);
   const { browser, page } = await connect(launched.port);
+  await snapOff(page);
   await waitFor(
     '文档打开了',
     () => page.evaluate(() => window.__magpdf?.store.getState().documentOrder.length === 1),
