@@ -814,6 +814,72 @@
 .mg-check-line.mg-bad {
   color: var(--mg-danger);
 }
+.mg-check-line.mg-warn {
+  color: var(--mg-search-highlight);
+}
+.mg-check-line.mg-pending {
+  color: var(--mg-text-muted);
+}
+/* 条码组件的检查结果：一开始就按全过时的两行占位，结果出来下面的内容不跳 */
+.mg-barcode-checks {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-height: calc(2lh + 4px);
+  margin: 4px 0;
+  font-size: var(--mg-font-size-small);
+}
+.mg-barcode-checks .mg-check-line {
+  margin: 0;
+}
+/* 读出的条码：码制、内容两列，长内容最多三行 */
+.mg-barcode-read {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: var(--mg-font-size-small);
+}
+.mg-barcode-read + .mg-barcode-read {
+  margin-top: 8px;
+}
+.mg-barcode-read .mg-check-line {
+  margin: 0;
+}
+.mg-barcode-fields {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr);
+  align-items: baseline;
+  gap: 4px 6px;
+}
+.mg-barcode-fields > span:nth-child(odd) {
+  color: var(--mg-text-muted);
+}
+.mg-barcode-content-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+}
+.mg-barcode-content {
+  max-width: 100%;
+  font-family: var(--mg-mono-font-family);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.mg-barcode-content.mg-clamped {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+.mg-barcode-expand {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--mg-accent);
+  cursor: pointer;
+}
 .mg-props-hint {
   margin: 4px 0 0;
   color: var(--mg-text-muted);
@@ -1322,6 +1388,19 @@
 /* 框里的字放不下的字段 */
 .mg-layer-name.mg-bad {
   color: var(--mg-danger);
+}
+/* 回读查出问题的行：红圆点或者黄色三角 */
+.mg-layer-mark {
+  flex: none;
+}
+.mg-layer-mark.mg-bad {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--mg-danger);
+}
+.mg-layer-mark.mg-warn {
+  color: var(--mg-search-highlight);
 }
 /* 套打底图那一行的“不打印” */
 .mg-layer-badge {
@@ -4865,4 +4944,37 @@ button.mg-history-step:not(:disabled):hover {
   margin: 4px 0 0;
   color: var(--mg-text-muted);
   font-size: var(--mg-font-size-small);
+}
+/* 编号检查：标题后面跟着“在页面上标出”开关，下面是一条一个能点的结果 */
+.mg-number-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.mg-number-head label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--mg-font-size-small);
+}
+.mg-number-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.mg-number-list button {
+  width: 100%;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 3px;
+  background: none;
+  color: var(--mg-text);
+  font-size: var(--mg-font-size-small);
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.mg-number-list button:hover {
+  background: var(--mg-control-active);
 }

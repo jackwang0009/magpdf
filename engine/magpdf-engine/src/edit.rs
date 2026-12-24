@@ -41,8 +41,10 @@ use crate::overlay::is_backdrop;
 use crate::serial_component;
 use magpdf_components::template::Vars;
 
+mod barcode_subject;
 mod clipboard;
 mod colors;
+mod dissolve;
 mod form_explode;
 mod grouping;
 mod image_edit;
@@ -59,6 +61,7 @@ use grouping::{Groups, Meta, page_metas};
 
 pub use clipboard::Clipboard;
 pub use colors::Paint;
+pub use dissolve::Dissolved;
 pub use form_explode::FORM_EXPLODE_MAX_OBJECTS;
 pub(crate) use grouping::LayerCopy;
 pub use image_edit::{ImageCropView, OriginalData, visible_bounds};

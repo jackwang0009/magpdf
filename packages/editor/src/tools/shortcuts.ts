@@ -47,6 +47,7 @@ export type CommandId =
   | 'object.bringToFront'
   | 'object.sendToBack'
   | 'object.explodeForm'
+  | 'object.dissolve'
   | 'object.clipWithShape'
   | 'object.releaseClip'
   | 'object.group'

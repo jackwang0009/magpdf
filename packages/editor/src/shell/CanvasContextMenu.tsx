@@ -11,6 +11,7 @@ import { flipReason } from '../store/arrange';
 import { planClip, planRelease } from '../store/clipEdit';
 import { copyBlocked, cutBlocked, duplicateBlocked } from '../store/clipboard';
 import type { PasteTarget } from '../store/clipboard';
+import { dissolveOffer } from '../store/dissolve';
 import { findObject } from '../store/editorStore';
 import type { CanvasMenu, DocumentState, EditorStore } from '../store/editorStore';
 import { exportOriginalBlocked, exportOriginalNote } from '../store/exportOriginal';
@@ -148,6 +149,20 @@ export function CanvasContextMenu({
           onSelect={command('object.ungroup')}
         />
       </>
+    );
+  };
+
+  /** 解散组件：选中的里面有组件才有这一项（见 `store/dissolve`） */
+  const dissolveItem = () => {
+    const reason = dissolveOffer(doc, selection, editor);
+    if (reason === null) return null;
+    return (
+      <ContextMenuItem
+        label={t.menuItems.dissolve}
+        disabled={reason !== ''}
+        title={reason || undefined}
+        onSelect={command('object.dissolve')}
+      />
     );
   };
 
@@ -350,6 +365,7 @@ export function CanvasContextMenu({
           {lockItem()}
           <Separator />
           {groupItems()}
+          {dissolveItem()}
           <Separator />
           {transformItems()}
           <Separator />

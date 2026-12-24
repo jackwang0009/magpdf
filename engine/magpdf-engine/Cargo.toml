@@ -24,5 +24,9 @@ serde.workspace = true
 # 内置标签模板的定义是 JSON（builtin.rs）
 serde_json.workspace = true
 
+[dev-dependencies]
+# 回读条码的测试要真画、真读：读码（ZXing）那部分只有引擎进程开着，测试时也开
+magpdf-print = { workspace = true, features = ["check"] }
+
 [lints]
 workspace = true

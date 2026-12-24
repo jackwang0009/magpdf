@@ -1244,6 +1244,23 @@ async fn handle_request(
             };
             paste_edit(engine, id, p.doc_id, p.base_version, op, out).await
         }
+        method::COMP_DISSOLVE => {
+            let p: messages::CompDissolveParams = decode(params)?;
+            let op = EditOp::Dissolve {
+                ids: object_ids(&p.ids),
+            };
+            let edited = run_edit_full(engine, p.doc_id, Some(p.base_version), op, out).await?;
+            let done = edited
+                .dissolved
+                .ok_or_else(|| ErrorCode::Internal.error_with("解散之后找不到结果"))?;
+            let result = messages::CompDissolveResult {
+                version: wire_version(edited.change.version),
+                dissolved: done.dissolved,
+                kept_whole: done.kept_whole,
+                ids: done.ids.iter().map(|id| id.0).collect(),
+            };
+            Ok(Some(frame::response_ok(id, &result)))
+        }
         method::EDIT_EXPLODE_FORM => {
             let p: EditExplodeFormParams = decode(params)?;
             let op = EditOp::ExplodeForm { id: ObjectId(p.id) };
@@ -1418,6 +1435,43 @@ async fn handle_request(
                 .await
                 .map_err(map_engine_error)?;
             Ok(Some(frame::response_ok(id, &result)))
+        }
+        method::BARCODE_READ => {
+            // 整页大小的图读码要几百毫秒：另起任务等，不挡后面的请求
+            let p: messages::BarcodeReadParams = decode(params)?;
+            let engine = engine.clone();
+            respond_later(out, async move {
+                match engine.engine.barcode_read(p).await {
+                    Ok((version, inspection)) => frame::response_ok(
+                        id,
+                        &messages::BarcodeRead {
+                            version: wire_version(version),
+                            barcodes: inspection.barcodes,
+                            checks: inspection.checks,
+                        },
+                    ),
+                    Err(error) => frame::response_err(id, map_engine_error(error)),
+                }
+            });
+            Ok(None)
+        }
+        method::TEXT_CHECK_NUMBERS => {
+            // 和缩略图一样：PDFium 线程空闲时才查，另起任务等，不挡后面的请求
+            let p: messages::TextCheckNumbersParams = decode(params)?;
+            let engine = engine.clone();
+            respond_later(out, async move {
+                match engine.engine.check_numbers(p).await {
+                    Ok((version, numbers)) => frame::response_ok(
+                        id,
+                        &messages::WrongNumbers {
+                            version: wire_version(version),
+                            numbers,
+                        },
+                    ),
+                    Err(error) => frame::response_err(id, map_engine_error(error)),
+                }
+            });
+            Ok(None)
         }
         method::PRINT_CHECK => {
             // 和 print.preview 一样：有打印设置时纸张和可打印区域是主进程向打印机问好的，界面不能直接调；

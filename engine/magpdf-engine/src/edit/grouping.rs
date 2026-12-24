@@ -639,7 +639,7 @@ impl LayerCopy {
 }
 
 /// 8 位小写十六进制，和这一页上已有的组都不一样。
-fn new_group_id(metas: &[Meta]) -> String {
+pub(super) fn new_group_id(metas: &[Meta]) -> String {
     let random = RandomState::new();
     let mut salt = 0_u64;
     loop {
@@ -1326,6 +1326,97 @@ fn take_relabelled(
         .into_iter()
         .collect::<Option<Vec<_>>>()
         .ok_or_else(broken)
+}
+
+// ---- 解散组件（[`super::dissolve`]）----
+
+/// 给拆开组件拆出来的对象补标记（在插进页面之前）。`group` 给了就把它们编成一组，套在它们原有的组里面、自己的标记
+/// 外面，名称、锁定记在组上；没给（只有一个对象）时记在对象自己身上。
+pub(super) fn dress_dissolved(
+    doc: &Document<'_>,
+    children: &[DetachedObject],
+    group: Option<&str>,
+    name: Option<&str>,
+    locked: bool,
+) -> Result<()> {
+    let mut spares = Spares::new()?;
+    if let Some(group) = group {
+        let mut params = vec![("ID".to_owned(), Param::Text(group.to_owned()))];
+        params.extend(own_params(name, locked));
+        let at = spares.item(doc, GROUP_MARK, params)?;
+        let holder = spares.holder.as_object();
+        let added = holder.mark_at(at).ok_or_else(broken)?;
+        for child in children {
+            let object = child.as_object();
+            let mut marks: Vec<ContentMark<'_>> = object.marks().collect();
+            // 几个子对象共用一份标记清单时，前一个套上以后这里就有了
+            if marks.iter().any(|mark| mark.id() == added.id()) {
+                continue;
+            }
+            let inside = marks
+                .iter()
+                .rposition(|mark| mark.name_among(&[GROUP_MARK]).is_some())
+                .map_or(0, |at| at + 1);
+            marks.insert(inside, added);
+            set_layers(&object, &marks)?;
+        }
+    } else if name.is_some() || locked {
+        for child in children {
+            let object = child.as_object();
+            let items = own_layers(doc, &object, name, locked, &mut spares)?;
+            let holder = spares.holder.as_object();
+            let marks = items
+                .iter()
+                .map(|&item| {
+                    match item {
+                        Item::Keep(at) => object.mark_at(at),
+                        Item::Spare(at) => holder.mark_at(at),
+                    }
+                    .ok_or_else(broken)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            set_layers(&object, &marks)?;
+        }
+    }
+    Ok(())
+}
+
+impl Session<'_> {
+    /// 去掉对象身上的 `/MagComponent`（字段名、填写顺序也记在里面），别的标记照旧，对象本身不变。换上去的几步接在
+    /// `atoms` 后面，变化记进 `log`。换完按内容流重新解析核对（见本模块的说明），对不上就撤回、报错。
+    pub(super) fn strip_component(
+        &mut self,
+        id: ObjectId,
+        atoms: &mut Vec<Atom>,
+        log: &mut ChangeLog,
+    ) -> Result<()> {
+        let (page, _) = self.locate(id)?;
+        self.prepare_marking(page, &[id])?;
+        let (z, items) = {
+            let (_, z) = self.locate(id)?;
+            let page_obj = self.doc.keep_page(page)?;
+            let object = page_obj.object(z).ok_or(EditError::NoObject(id))?;
+            let items = (0..object.mark_count())
+                .filter(|&at| {
+                    object
+                        .mark_at(at)
+                        .is_none_or(|mark| mark.name_among(&[component::MARK]).is_none())
+                })
+                .map(Item::Keep)
+                .collect();
+            (z, items)
+        };
+        let spares = Spares::new()?;
+        let mut swapped = Vec::new();
+        let check = self.swap_in(page, &[Relabel { id, z, items }], &spares, &mut swapped)?;
+        self.apply_all(&mut swapped, log)?;
+        if !matches!(self.verify_relabel(&check), Ok(true)) {
+            self.run(&mut swapped, false, &mut ChangeLog::default())?;
+            return Err(argument(UNKEPT));
+        }
+        atoms.append(&mut swapped);
+        Ok(())
+    }
 }
 
 #[cfg(test)]

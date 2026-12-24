@@ -1,6 +1,8 @@
 import { ERROR_CODE, EVENT, METHOD, OBJ_LIST_MAX, TRANSFORM_ITEMS_MAX } from '@magpdf/protocol';
 import type {
   AboutInfo,
+  BarcodeRead,
+  BarcodeReadParams,
   BatchCheckResult,
   ClipboardCopyParams,
   ClipboardInfo,
@@ -10,6 +12,8 @@ import type {
   ColorPickParams,
   ColorShowParams,
   ColorShown,
+  CompDissolveParams,
+  CompDissolveResult,
   CompPlaceImageParams,
   CompPlaceParams,
   CompPlaceResult,
@@ -122,10 +126,12 @@ import type {
   SplitGridParams,
   SplitGuess,
   SystemFont,
+  TextCheckNumbersParams,
   TextLineParams,
   TextLineResult,
   TransformItem,
   TransformLabel,
+  WrongNumbers,
 } from '@magpdf/protocol';
 import type { TileProvider } from '../canvas/tileProvider';
 import { hasBackdrop } from '../document/fieldOrder';
@@ -148,6 +154,7 @@ import type {
 import type {
   CopiedObjects,
   CutFeedback,
+  DissolveResult,
   DocumentEditor,
   EditFeedback,
   MetaPatch,
@@ -224,6 +231,7 @@ import type {
   TemplateHost,
 } from '../shell/editorHost';
 import type { SettingsHost } from '../settings';
+import { findObject } from '../store/editorStore';
 import type { EditorStore, StatusAction, StatusTone } from '../store/editorStore';
 import {
   addBlockedOnPages,
@@ -519,8 +527,8 @@ interface EngineDocument {
   /** 修改命令排着队一条一条发：后一条要带上前一条之后的版本号 */
   queue: Promise<void>;
   /**
-   * 刚做出来的对象（置入的组件、骑缝章的第一条、拆开内容组拆出来的对象）：它们都出现在对象列表里的时候选中。
-   * 都在同一页上，所以一次对象列表里要么都有，要么都没有。
+   * 刚做出来的对象（置入的组件、骑缝章的第一条、拆开内容组和解散组件拆出来的对象）：它们都出现在对象列表里的时候
+   * 选中。解散几页上的组件时分在几页上，几页都列出来了才选。
    */
   selectWhenListed: readonly string[] | null;
   /** 历史记录：`loading` 在取，`stale` 在取的那份回来之后还要再取一次 */
@@ -621,6 +629,8 @@ export class EngineSession implements EditorHost {
   private readonly calibrations = new Map<number, PendingCalibration>();
   /** 起了、还没做完的优化保存，按任务编号。 */
   private readonly optimizations = new Map<number, Optimization>();
+  /** 引擎回过“未知方法”的只读方法（还没实现的新功能） */
+  private readonly missingMethods = new Set<string>();
 
   constructor(options: EngineSessionOptions) {
     this.options = options;
@@ -2440,7 +2450,7 @@ export class EngineSession implements EditorHost {
         this.store.getState().setStatusMessage(overflowStatus(overflowing), 'warning');
       }
       const wanted = document.selectWhenListed;
-      if (wanted && wanted.every((id) => objects.some((object) => object.id === id))) {
+      if (wanted && this.shownNow(document, wanted)) {
         document.selectWhenListed = null;
         this.store.getState().setSelection(document.id, wanted);
       }
@@ -2542,6 +2552,13 @@ export class EngineSession implements EditorHost {
         on((document) => this.setTextFont(document, objectId, change, feedback)),
       explodeForm: (objectId, feedback) =>
         on((document) => this.explodeForm(document, objectId, feedback)),
+      dissolveComponents: (objectIds, feedback) => {
+        const document = this.documents.get(id);
+        if (!document) feedback.failed(t.host.cannotEdit);
+        else this.dissolveComponents(document, objectIds, feedback);
+      },
+      readBarcode: (objectId) => this.readBarcode(id, objectId),
+      checkNumbers: (page) => this.checkNumbers(id, page),
       setClip: (objectIds, shape, feedback) => {
         const document = this.documents.get(id);
         if (!document) feedback?.failed(t.host.cannotEdit);
@@ -2996,18 +3013,37 @@ export class EngineSession implements EditorHost {
     index: number,
     created: readonly number[],
   ): void {
-    // 页在等的时候删掉了，或者什么也没做出来
-    if (index < 0 || created.length === 0) return;
-    const ids = created.map((engineId) => objectId(index, engineId));
-    const state = this.store.getState();
-    const objects = state.documents[document.id]?.snapshot.pages[index]?.objects;
-    const listed =
-      objects !== undefined && ids.every((id) => objects.some((object) => object.id === id));
-    // 这一页的对象列表正在重新取（改字之后 `doc.changed` 带起来的）：现在列表里的位置已经过时。等新列表回来和它
-    // 一起换：先选的话选框先画在旧位置上再跳，选区一变，对象很多的页上图层面板还要多渲染一遍
-    const reloading = (document.pages[index]?.loading ?? 0) !== 0;
-    if (listed && !reloading) state.setSelection(document.id, ids);
+    // 页在等的时候删掉了
+    if (index < 0) return;
+    this.selectWhenShown(
+      document,
+      created.map((engineId) => objectId(index, engineId)),
+    );
+  }
+
+  /** 选中这几个对象（可以在几页上）：见 {@link shownNow}，还看不到的记下来，`loadPage` 列出来再选。 */
+  private selectWhenShown(document: EngineDocument, ids: readonly string[]): void {
+    // 什么也没做出来
+    if (ids.length === 0) return;
+    if (this.shownNow(document, ids)) this.store.getState().setSelection(document.id, ids);
     else document.selectWhenListed = ids;
+  }
+
+  /**
+   * 这几个对象是不是都在对象列表里了，所在的页也没有在重新取。正在重新取的话（改字之后 `doc.changed` 带起来的）
+   * 现在列表里的位置已经过时，等新列表回来和它一起换：先选的话选框先画在旧位置上再跳，选区一变，对象很多的页上
+   * 图层面板还要多渲染一遍。
+   */
+  private shownNow(document: EngineDocument, ids: readonly string[]): boolean {
+    const doc = this.store.getState().documents[document.id];
+    return (
+      doc !== undefined &&
+      ids.every(
+        (id) =>
+          (document.pages[pageOfObject(id) ?? -1]?.loading ?? 0) === 0 &&
+          findObject(doc, id) !== undefined,
+      )
+    );
   }
 
   private updateComponent(
@@ -3178,6 +3214,50 @@ export class EngineSession implements EditorHost {
       throw restarting;
     }
     return document.docId;
+  }
+
+  // ---------- 条码回读、编号检查（只读） ----------
+
+  /**
+   * 问一个引擎可能还没有的只读方法：引擎回“未知方法”时给 null（界面什么也不显示、不报错），这一次运行里不再问。
+   */
+  private async askOptional<T>(method: string, params: unknown): Promise<T | null> {
+    if (this.missingMethods.has(method)) return null;
+    try {
+      return await this.transport.request<T>(method, params);
+    } catch (error) {
+      if (!isUnknownMethod(error, method)) throw error;
+      this.missingMethods.add(method);
+      return null;
+    }
+  }
+
+  /** 读一个对象里的条码（`barcode.read`）。隐藏的对象画的时候去掉。 */
+  private async readBarcode(documentId: string, id: string): Promise<BarcodeRead | null> {
+    const document = this.documents.get(documentId);
+    if (!document) throw new Error(t.fonts.documentGone);
+    const [target] = engineIds([id]);
+    if (target === undefined || this.missingMethods.has(METHOD.BARCODE_READ)) return null;
+    const docId = await this.idleDocId(documentId, document);
+    const params: BarcodeReadParams = { docId, id: target, ...this.hiddenParam(documentId) };
+    return this.askOptional<BarcodeRead>(METHOD.BARCODE_READ, params);
+  }
+
+  /** 查一页原有文字里的箱号、空运单号（`text.checkNumbers`）。页序号换成页本身，排队等着时页挪了位置不会查错页。 */
+  private async checkNumbers(documentId: string, index: number): Promise<WrongNumbers | null> {
+    const document = this.documents.get(documentId);
+    if (!document) throw new Error(t.fonts.documentGone);
+    if (this.missingMethods.has(METHOD.TEXT_CHECK_NUMBERS)) return null;
+    const page = document.pages[index];
+    if (!page) throw new Error(t.fonts.pagesGone);
+    const docId = await this.idleDocId(documentId, document);
+    if (!document.pages.includes(page)) throw new Error(t.fonts.pagesGone);
+    const params: TextCheckNumbersParams = {
+      docId,
+      pageId: page.pageId,
+      ...this.hiddenParam(documentId),
+    };
+    return this.askOptional<WrongNumbers>(METHOD.TEXT_CHECK_NUMBERS, params);
   }
 
   // ---------- 颜色（颜色面板、吸管） ----------
@@ -3396,6 +3476,109 @@ export class EngineSession implements EditorHost {
       feedback,
       [index],
     );
+  }
+
+  /**
+   * 解散组件（`comp.dissolve`）。和拆开内容组一样界面上不先改：拆出来的对象随 `doc.changed` 回来，列出来之后选中
+   * 它们。选中的组件可能在几页上，结果只给对象编号，几页的时候问一下这几页现在的对象来认是哪一页的。引擎拒绝
+   * （锁定、页面不能改……）时说的原因是写给用户看的话，原样交给 `feedback.failed`；只有“这一页只能添加内容”
+   * （3004）换成界面别处用的那一句。
+   */
+  private dissolveComponents(
+    document: EngineDocument,
+    ids: readonly string[],
+    feedback: EditFeedback<DissolveResult>,
+  ): void {
+    const targets = engineIds(ids);
+    const indices = [...new Set(ids.flatMap((id) => pageOfObject(id) ?? []))];
+    const pages = indices.flatMap((index) => document.pages[index] ?? []);
+    if (targets.length === 0 || pages.length !== indices.length) {
+      feedback.failed(t.host.cannotEdit);
+      return;
+    }
+    for (const index of indices) {
+      const here = ids.filter((id) => pageOfObject(id) === index);
+      if (this.touchesFrozen(document, index, here)) {
+        feedback.failed(this.frozenMessage(document, index, t.dissolve.overlayOnly));
+        return;
+      }
+    }
+    this.enqueue(
+      document,
+      [],
+      async () => {
+        const result = await this.command<CompDissolveResult>(
+          document,
+          METHOD.COMP_DISSOLVE,
+          (docId, baseVersion) => {
+            const params: CompDissolveParams = { docId, baseVersion, ids: targets };
+            return params;
+          },
+        ).catch((error: unknown) => {
+          if (!isRpcError(error) || error.code !== ERROR_CODE.E_PAGE_OVERLAY_ONLY) throw error;
+          if (isReadOnlyRefusal(error)) throw error;
+          const unknown = pages.filter((page) => {
+            const now = document.pages.indexOf(page);
+            return now >= 0 && !this.isOverlayOnly(document, now);
+          });
+          if (unknown.length > 0) this.askFidelity(document, unknown);
+          throw { ...error, message: t.dissolve.overlayOnly };
+        });
+        const placed = await this.placedIds(document, pages, result.ids);
+        // 应答可能比 `doc.changed` 先到：解散掉的组件已经不在了，别让人在它身上再做别的
+        const asked = new Set(targets);
+        const kept = new Set(placed);
+        const gone = (object: PageObject) =>
+          object.component !== undefined &&
+          asked.has(engineIds([object.id])[0] ?? -1) &&
+          !kept.has(object.id);
+        this.patchObjects(
+          document,
+          new Map(
+            pages.map((page) => [
+              document.pages.indexOf(page),
+              (objects: readonly PageObject[]) => objects.filter((object) => !gone(object)),
+            ]),
+          ),
+        );
+        this.selectWhenShown(document, placed);
+        feedback.done?.({ dissolved: result.dissolved, keptWhole: result.keptWhole });
+      },
+      feedback,
+      indices,
+    );
+  }
+
+  /**
+   * 结果里的对象编号换成界面 id：只动了一页时就是那一页上的；几页时问这几页现在的对象来认。问不到（引擎重启）时
+   * 不认，做成的照样算做成了。
+   */
+  private async placedIds(
+    document: EngineDocument,
+    pages: readonly EnginePage[],
+    created: readonly number[],
+  ): Promise<readonly string[]> {
+    const [only] = pages;
+    if (pages.length === 1 && only) {
+      const index = document.pages.indexOf(only);
+      return index < 0 ? [] : created.map((engineId) => objectId(index, engineId));
+    }
+    const docId = document.docId;
+    if (docId === null) return [];
+    const wanted = new Set(created);
+    const placed: string[] = [];
+    try {
+      for (const page of pages) {
+        const summaries = await this.listObjects(docId, page.pageId);
+        const index = document.pages.indexOf(page);
+        if (index < 0) continue;
+        for (const { id } of summaries) if (wanted.has(id)) placed.push(objectId(index, id));
+      }
+    } catch (error) {
+      if (!isEngineRestarted(error)) console.error('取页面对象失败', error);
+      return [];
+    }
+    return placed;
   }
 
   /**
@@ -4609,7 +4792,7 @@ export class EngineSession implements EditorHost {
       (info) => records.get(info.pageId)?.page ?? emptyPage(info.pageId),
     );
     if (document.selectWhenListed) {
-      // 都在同一页上：这一页删掉了就一个也不选
+      // 要选的对象所在的页删掉了一页，就一个也不选
       const moved = document.selectWhenListed.map(renamed);
       document.selectWhenListed = moved.every((id) => id !== null) ? moved : null;
     }
@@ -4780,6 +4963,18 @@ function isReadOnlyRefusal(error: unknown): error is ReadOnlyRefusal {
   const data = error.data;
   return (
     typeof data === 'object' && data !== null && !Array.isArray(data) && data.readOnly === true
+  );
+}
+
+/** 引擎不认识这个方法（界面有了、引擎还没做）：`E_PROTOCOL`，`data.detail` 是“未知方法 X”。 */
+function isUnknownMethod(error: unknown, method: string): boolean {
+  if (!isRpcError(error) || error.code !== ERROR_CODE.E_PROTOCOL) return false;
+  const data = error.data;
+  return (
+    typeof data === 'object' &&
+    data !== null &&
+    !Array.isArray(data) &&
+    data.detail === `未知方法 ${method}`
   );
 }
 

@@ -1,4 +1,5 @@
 import type {
+  BarcodeRead,
   DocumentFont,
   FontChoice,
   ImageCropInfo,
@@ -7,6 +8,7 @@ import type {
   ShapeKind,
   SystemFont,
   TransformLabel,
+  WrongNumbers,
 } from '@magpdf/protocol';
 import type { Point, Rect } from '../geometry';
 import type {
@@ -193,6 +195,14 @@ export interface MetaPatch {
   readonly locked?: boolean;
 }
 
+/** 解散组件（`comp.dissolve`）的结果。 */
+export interface DissolveResult {
+  /** 解散了几个组件 */
+  readonly dissolved: number;
+  /** 其中拆不开、只去掉组件标记、留成一个内容组的有几个 */
+  readonly keptWhole: number;
+}
+
 /**
  * 调用的人想自己说明结果时给的回调（字符面板把原因写进状态栏、让控件退回原来的值）。给了它：做成了调 `done`，
  * 做不成调 `failed`（`message` 是引擎写给用户看的原因，可以直接显示），宿主不再弹框；没给的话做不成时由
@@ -362,6 +372,21 @@ export interface DocumentEditor {
    * 做成了 `feedback.done` 得到拆出来几个对象。
    */
   explodeForm?(id: string, feedback?: EditFeedback<{ count: number }>): void;
+  /**
+   * 解散组件（`comp.dissolve`）：`ids` 里的组件去掉组件标记，内容拆成普通对象（单个文字对象的只去掉标记），几个
+   * 一起也是一步撤销。页面不先改，拆出来的对象随对象列表回来，回来之后选中它们。引擎拒绝（锁定、页面不能改……）
+   * 由 `feedback.failed` 说明原因（可以直接显示）。
+   */
+  dissolveComponents?(ids: readonly string[], feedback: EditFeedback<DissolveResult>): void;
+  /**
+   * 读对象里的条码（`barcode.read`）。只读：不进编辑队列、不产生历史记录，但会等这份文档排着的修改都有了结果再
+   * 问。引擎还没有这个功能时给 null（界面什么也不显示）；别的原因读不出来时拒绝。
+   */
+  readBarcode?(id: string): Promise<BarcodeRead | null>;
+  /**
+   * 查第 `page` 页原有文字里校验位不对的箱号、空运单号（`text.checkNumbers`）。只读，规矩同 {@link readBarcode}。
+   */
+  checkNumbers?(page: number): Promise<WrongNumbers | null>;
   /**
    * 剪切路径（`edit.setClip`）。`shape` 是和 `ids` 同一页上的一个形状：用它剪切 `ids`，它本身从页面上拿走，`ids`
    * 只露出它里面的部分；null 是去掉 `ids` 的剪切（没有剪切的跳过，裁剪过的图恢复整张）。一条命令、撤销一步。

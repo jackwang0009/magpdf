@@ -54,6 +54,7 @@ use magpdf_content::pdf::object::{PdfDict, PdfObject, PdfStreamRef};
 use magpdf_content::pdf::pages::{PageInfo, walk_pages};
 use pdfium_sys::{Bitmap, DetachedObject, Document, ObjectKind, PageObject, Rect, SaveFlags};
 
+use super::set_clip::stream_of;
 use super::{
     Atom, Change, ChangeLog, EditError, KEPT_PAGES, ObjectId, Result, Session, Shape,
     fidelity_render, page_shape, same_shape, same_shapes,
@@ -473,20 +474,59 @@ fn shape_of(object: &PageObject<'_>) -> Shape {
     (object.kind(), object.bounds())
 }
 
+/// 子对象原来在 Form 自己的内容里，记着的是第 0 条内容流；Form 在页面内容的第 `stream` 条里时要换过去（见
+/// [`Document::reparse_in_stream`]），不然写回去上下的先后就乱了。标记内容重新解析时带不过来，从另解析一份第
+/// `page` 页取出的同样几个子对象上接回来。
+fn into_stream(
+    doc: &Document<'_>,
+    page: usize,
+    z: usize,
+    mut children: Vec<DetachedObject>,
+    stream: usize,
+) -> Result<Vec<DetachedObject>> {
+    if stream == 0 {
+        return Ok(children);
+    }
+    let marked = children
+        .iter()
+        .any(|child| !child.as_object().mark_names().is_empty());
+    let fresh = doc.load_page(page)?;
+    let donors = if marked {
+        let form = fresh.object(z).ok_or_else(|| unsure())?;
+        take_children(&form).map_err(|_| unsure())?
+    } else {
+        Vec::new()
+    };
+    let media = fresh.media_box();
+    let crop = fresh.bounding_box().unwrap_or(media);
+    children = doc
+        .reparse_in_stream(children, stream, media, crop, None)
+        .map_err(|_| unsure())?;
+    for (child, donor) in children.iter().zip(&donors) {
+        child
+            .as_object()
+            .copy_marks_from(&donor.as_object())
+            .map_err(|_| unsure())?;
+    }
+    Ok(children)
+}
+
 /// 副本上试拆的结果。
 struct Trial {
     /// 拆出来的各个子对象在页面上的种类和包围盒，从下到上。
     shapes: Vec<Shape>,
     /// 拆之前这一页（副本）的渲染。做完正文之后，正文这一页要和它再比一次。
     picture: Bitmap,
+    /// Form 在页面内容的第几条流里。
+    stream: usize,
 }
 
 /// 静态预筛的结果。
-struct Screened {
+pub(super) struct Screened {
     /// 这一页现在每个对象的种类和包围盒（主解析里的）。
     shape: Vec<Shape>,
     /// Form 里每个子对象的种类，从下到上。
-    kinds: Vec<ObjectKind>,
+    pub(super) kinds: Vec<ObjectKind>,
 }
 
 impl Session<'_> {
@@ -508,12 +548,34 @@ impl Session<'_> {
             return Err(EditError::PageNotEditable { page, reason });
         }
         self.doc.release_pages(KEPT_PAGES);
-        let screened = self.screen_form(id, page, z)?;
+        let screened = self.screen_form(id, page, z, false)?;
+        let mut log = ChangeLog::default();
+        let (new_ids, atom) = self.explode_step(id, page, z, &screened, &mut log, |_, _| Ok(()))?;
+        self.record("拆开内容组".to_owned(), vec![atom]);
+        Ok((new_ids, log.finish(self.version)))
+    }
 
+    /// [`Self::screen_form`] 查过能拆以后的部分：副本上试拆、换上去、核对，不记历史。返回子对象的新编号（从下到上）
+    /// 和做过的这一步，记进哪条命令由调用方定（解散组件把几步记在一起）。`dress` 在子对象插进页面之前给它们补标记。
+    ///
+    /// 核对不过时换回去、报错，这时 `log` 里记下的变化作废。
+    pub(super) fn explode_step(
+        &mut self,
+        id: ObjectId,
+        page: usize,
+        z: usize,
+        screened: &Screened,
+        log: &mut ChangeLog,
+        dress: impl FnOnce(&Document<'_>, &[DetachedObject]) -> Result<()>,
+    ) -> Result<(Vec<ObjectId>, Atom)> {
+        // Form 不在第 0 条内容流里、又是原有对象时，这一页要先理顺（换上去时本来也要做），流的序号这之后才定
+        if !self.created.contains(&id) && self.form_stream(page, z)? > 0 {
+            self.untangle(page)?;
+        }
         // 在副本上试拆，全部校验过了才动正文。
         let started = Instant::now();
         let before_bytes = self.export_page(page).map_err(|_| unsure())?;
-        let trial = self.try_explode(&before_bytes, z, &screened)?;
+        let trial = self.try_explode(&before_bytes, z, screened)?;
         tracing::debug!(
             page,
             children = screened.kinds.len(),
@@ -536,7 +598,7 @@ impl Session<'_> {
         tests::MEMORY_MS.with(|ms| ms.set((started.elapsed().as_millis(), 0)));
 
         // 正文：从第二份解析里取子对象。
-        let children = self.take_second_parse(page, z, &screened, &trial.shapes)?;
+        let children = self.take_second_parse(page, z, screened, &trial)?;
         {
             // 原来的内容组在编组里：拆出来的对象接着在原来的组里
             let page_obj = self.doc.keep_page(page)?;
@@ -545,6 +607,7 @@ impl Session<'_> {
                 super::grouping::wrap_in_groups(&form, &child.as_object())?;
             }
         }
+        dress(&self.doc, &children)?;
         let count = children.len();
         let before_next_id = self.next_id;
         let new_ids: Vec<ObjectId> = (1..=count as u64)
@@ -557,8 +620,7 @@ impl Session<'_> {
             children: new_ids.clone(),
             held: Held::Children(children),
         };
-        let mut log = ChangeLog::default();
-        if let Err(error) = self.apply(&mut atom, true, &mut log) {
+        if let Err(error) = self.apply(&mut atom, true, log) {
             self.next_id = before_next_id;
             return Err(error);
         }
@@ -579,17 +641,24 @@ impl Session<'_> {
             self.next_id = before_next_id;
             return Err(unsure());
         }
-        self.record("拆开内容组".to_owned(), vec![atom]);
-        Ok((new_ids, log.finish(self.version)))
+        Ok((new_ids, atom))
     }
 
-    /// 静态预筛：不用导出、不用渲染就能说出来的拒绝理由。
-    fn screen_form(&self, id: ObjectId, page: usize, z: usize) -> Result<Screened> {
+    /// 静态预筛：不用导出、不用渲染就能说出来的拒绝理由。组件不让拆开（`edit.explodeForm`），解散组件时
+    /// （`component_ok`）才放行。
+    pub(super) fn screen_form(
+        &self,
+        id: ObjectId,
+        page: usize,
+        z: usize,
+        component_ok: bool,
+    ) -> Result<Screened> {
         let page_obj = self.doc.keep_page(page)?;
         let object = page_obj.object(z).ok_or(EditError::NoObject(id))?;
         // 组件先查：Code 128 这样画成路径的组件不是 Form，用户也该听到“这是一个组件”，不是“不是内容组”。
-        if ComponentSpec::read(&object).is_some()
-            || object.mark_string(COMPONENT_MARK, "type").is_some()
+        if !component_ok
+            && (ComponentSpec::read(&object).is_some()
+                || object.mark_string(COMPONENT_MARK, "type").is_some())
         {
             return Err(refuse("这是一个组件，请在属性面板里改它的参数"));
         }
@@ -636,6 +705,12 @@ impl Session<'_> {
         })
     }
 
+    /// 第 `z` 个对象写在页面内容的第几条流里。
+    fn form_stream(&self, page: usize, z: usize) -> Result<usize> {
+        let (_, _, map) = self.parse_page(page)?.ok_or_else(|| unsure())?;
+        stream_of(&map, z).map_err(|_| unsure())
+    }
+
     /// 在导出的副本上把第 `z` 个对象（Form）真拆一遍，再校验。通过时返回拆出来的各个子对象在页面上的种类和
     /// 包围盒、拆之前的画面（做完正文之后核对用，见 [`Trial`]）；不通过报 [`EditError::FormNotExplodable`]。
     ///
@@ -657,6 +732,7 @@ impl Session<'_> {
             return Err(unsure());
         }
         let scan = scan_form(&pdf, &info, &map, z, &screened.kinds)?;
+        let stream = stream_of(&map, z).map_err(|_| unsure())?;
 
         let scratch =
             Document::load_bytes(self.lib, before_bytes.to_vec(), None).map_err(|_| unsure())?;
@@ -670,11 +746,12 @@ impl Session<'_> {
         if form.kind() != ObjectKind::Form || kinds != screened.kinds {
             return Err(unsure());
         }
-        let mut children = take_children(&form).map_err(|_| unsure())?;
+        let children = take_children(&form).map_err(|_| unsure())?;
         let child_shapes: Vec<Shape> = children
             .iter()
             .map(|child| shape_of(&child.as_object()))
             .collect();
+        let mut children = into_stream(&scratch, 0, z, children, stream)?;
         let backup = page.detach_at(z).map_err(|_| unsure())?;
         for (at, child) in children.iter_mut().enumerate() {
             page.attach(child, z + at).map_err(|_| unsure())?;
@@ -743,6 +820,7 @@ impl Session<'_> {
         Ok(Trial {
             shapes: child_shapes,
             picture: picture_before,
+            stream,
         })
     }
 
@@ -838,7 +916,7 @@ impl Session<'_> {
         page: usize,
         z: usize,
         screened: &Screened,
-        trial_shapes: &[Shape],
+        trial: &Trial,
     ) -> Result<Vec<DetachedObject>> {
         let fresh = self.doc.load_page(page)?;
         if !same_shapes(&page_shape(&fresh), &screened.shape) {
@@ -855,10 +933,10 @@ impl Session<'_> {
             .map(|child| shape_of(&child.as_object()))
             .collect();
         // 和试拆时摘出来的是同样的东西。
-        if !same_shapes(&shapes, trial_shapes) {
+        if !same_shapes(&shapes, &trial.shapes) {
             return Err(unsure());
         }
-        Ok(children)
+        into_stream(&self.doc, page, z, children, trial.stream)
     }
 
     /// 拆开之后核对正文这一页：每个对象的种类和包围盒是 `前面的 + 试拆摘出来的 + 后面的`，内容流里写下来的

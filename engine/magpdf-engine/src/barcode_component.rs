@@ -5,7 +5,8 @@
 //! Helvetica（不嵌入），位置按 Zint 给的，宽度按 Helvetica 量过再对齐。模块尺寸按打印机分辨率取整到整数个点。
 //!
 //! 原型的限制：可读文字不是 OCR-B（《组件参数定义》第 7 节 C1 还没定）；静区固定是码制要求的最小值；条是黑色，
-//! 没有颜色参数；没有回读验证（方案 11.5 的 ZXing-C++ 还没接），用 `tests/prototypes/components/` 里的脚本核对。
+//! 没有颜色参数；生成时不回读（选中时由 `barcode.read` 回读），生成结果另用 `tests/prototypes/components/` 里的脚本
+//! 核对。
 
 use magpdf_components::barcode::{self, Align, Drawing, Symbology};
 use pdfium_sys::{DetachedObject, Matrix, Page, PageObject, Rgba};

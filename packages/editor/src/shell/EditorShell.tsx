@@ -13,6 +13,7 @@ import { overflowingNames } from '../document/fillFields';
 import { nextShape } from '../document/shapes';
 import { describeError } from '../engine/transport';
 import { format, t } from '../i18n';
+import { watchSelectedBarcode } from '../store/barcodeReads';
 import { cutNow } from '../store/clipboard';
 import { deleteNow } from '../store/deleteRequest';
 import {
@@ -30,6 +31,7 @@ import {
   originalsAvailable,
 } from '../store/exportOriginal';
 import { editableImageSelection, replaceImage } from '../store/imageEdit';
+import { scanNumbers } from '../store/numberCheck';
 import { lowQualityPrint, permitted } from '../store/pageAccess';
 import { runViewAidCommand } from '../store/viewAidCommands';
 import type { CommandId } from '../tools/shortcuts';
@@ -227,6 +229,22 @@ export function EditorShell({
       if (next.viewAids !== previous.viewAids) saveViewAidPrefs(persist, next.viewAids);
     });
   }, [store, persist]);
+  // 选中对象时读它的条码，属性面板和图层面板显示（《交互设计》4.2、4.3）
+  useEffect(
+    () => (host ? watchSelectedBarcode(store, (id) => host.documentEditor(id)) : undefined),
+    [store, host],
+  );
+  // 空闲时按页查原有文字里的箱号、空运单号，先查看得见的页；画面还没画完时让路
+  useEffect(
+    () =>
+      host
+        ? scanNumbers(store, (id) => host.documentEditor(id), {
+            busy: (id) => canvasRegistry.get(id)?.upToDate === false,
+            visiblePages: (id) => canvasRegistry.get(id)?.visiblePageIndexes ?? [],
+          })
+        : undefined,
+    [store, host],
+  );
   const [preferencesOpen, setPreferencesOpen] = useState(false);
   /** 关于对话框开着没有 */
   const [aboutOpen, setAboutOpen] = useState(false);

@@ -20,15 +20,23 @@
 //! - [`pairing`]：建议值、`cut`、`smallModule` 的判定，两遍结果的配对，排序和截断文本；
 //! - `scan`（要开 `check` 特性）：用 PDFium 渲染两遍、用 ZXing 读码，把上面几块串起来（[`check_page`]）。
 //!
-//! 前三块是纯计算，哪个平台都能编译、能测；只有 `scan` 链接 PDFium 和 ZXing，主进程不开 `check` 特性，所以不会
-//! 链接它们。
+//! 页面上选中一个对象时的回读（`barcode.read`）另有两块：[`readback`]（纯计算：画哪一块、读出来的和组件参数对
+//! 不对得上、静区干不干净）和 `inspect`（要开 `check` 特性：渲染、读码、逐项核对）。
+//!
+//! 纯计算的几块哪个平台都能编译、能测；只有 `scan`、`inspect` 链接 PDFium 和 ZXing，主进程不开 `check` 特性，
+//! 所以不会链接它们。
 
 pub mod grid;
+#[cfg(feature = "check")]
+mod inspect;
 pub mod measure;
 pub mod pairing;
+pub mod readback;
 #[cfg(feature = "check")]
 mod scan;
 
+#[cfg(feature = "check")]
+pub use inspect::{Capture, Inspection, capture, inspect};
 #[cfg(feature = "check")]
 pub use scan::{check_page, symbology_of};
 

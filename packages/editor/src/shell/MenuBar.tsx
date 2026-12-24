@@ -14,6 +14,7 @@ import {
   originalsAvailable,
 } from '../store/exportOriginal';
 import { exportableSelection } from '../store/exportSelection';
+import { dissolveOffer } from '../store/dissolve';
 import { explodableSelection } from '../store/formExplode';
 import { groupBlocked, hasLockedObject, ungroupBlocked } from '../store/grouping';
 import { editableImageSelection, selectedImage } from '../store/imageEdit';
@@ -156,6 +157,11 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
       explodableSelection(activeDocumentId ? s.documents[activeDocumentId] : undefined, editor) !==
       null,
   );
+  // 解散组件：选中的里面有组件才有这一项；做不了时灰着、悬停写原因（见 store/dissolve）
+  const dissolve = useEditorStore((s) => {
+    const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
+    return dissolveOffer(doc, doc?.selection ?? [], editor);
+  });
   // 复制、剪切：同样不能做时灰着，原因见 store/clipboard（什么也没选时是空串，不写悬停说明）
   const copyReason = useEditorStore((s) => {
     const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
@@ -401,6 +407,9 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
           ...(pasteReason ? { title: pasteReason } : {}),
         },
         { id: 'delete', label: t.menuItems.delete, command: 'edit.delete' },
+        ...(dissolve === null
+          ? []
+          : [blockable('dissolve', t.menuItems.dissolve, 'object.dissolve', dissolve || null)]),
         { id: 'sep2', label: '', separator: true },
         { id: 'selectAll', label: t.menuItems.selectAll, command: 'edit.selectAll' },
         { id: 'deselect', label: t.menuItems.deselect, command: 'edit.deselect' },

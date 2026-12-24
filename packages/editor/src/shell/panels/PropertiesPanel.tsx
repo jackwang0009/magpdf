@@ -18,6 +18,7 @@ import { ptToMm } from '../../geometry';
 import { format, t } from '../../i18n';
 import { turnReason, turnSelection } from '../../store/arrange';
 import { planRelease, releaseClip } from '../../store/clipEdit';
+import { canReadBarcode } from '../../store/barcodeReads';
 import { activeDocument, editorStore, useEditorStore } from '../../store/editorStore';
 import type { DocumentState } from '../../store/editorStore';
 import { canExplodeForm, explodeForm } from '../../store/formExplode';
@@ -39,6 +40,7 @@ import { useEditorHost } from '../editorHost';
 import { MmField } from '../MmField';
 import { RatioLock } from '../RatioLock';
 import { useSelectionBox } from '../useSelectionBox';
+import { BarcodeChecks, FoundBarcodes } from './BarcodeSection';
 import { ComponentParamsForm } from './ComponentParamsForm';
 import { objectTypeIcons } from './objectTypeIcons';
 import { PathStyleSection } from './PathStyleSection';
@@ -189,6 +191,9 @@ export function PropertiesPanel() {
           apply={applyComponent}
         />
       ) : null}
+      {object.component && canReadBarcode(object) && imageEditor?.readBarcode ? (
+        <BarcodeChecks doc={doc} objectId={object.id} />
+      ) : null}
       {object.type === 'text' ? (
         <TextFields
           // 文档版本变了（改了字、撤销了）重新读一遍
@@ -215,6 +220,7 @@ export function PropertiesPanel() {
       ) : null}
       {clip}
       {transform}
+      {object.component ? null : <FoundBarcodes doc={doc} objectId={object.id} />}
       {appearance}
       {object.component || object.type === 'component' || object.type === 'path' ? null : (
         <ColorFields
@@ -239,12 +245,6 @@ export function PropertiesPanel() {
             <label>{t.properties.quietZone}</label>
             <span className="mg-props-note">{t.properties.quietZoneAuto}</span>
           </div>
-          <p className="mg-check-line">
-            <Icon name="check" size={12} /> {t.properties.readbackPassed}
-          </p>
-          <p className="mg-check-line">
-            <Icon name="check" size={12} /> {t.properties.sizeChecksPassed}
-          </p>
         </PropertySection>
       ) : null}
       {object.appearance?.kind === 'stamp' && !object.component ? (

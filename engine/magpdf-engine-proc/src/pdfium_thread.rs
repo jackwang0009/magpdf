@@ -23,12 +23,13 @@ use magpdf_engine::builtin::{self, BuiltinError};
 use magpdf_engine::calibration::{self, CalibrationError, CalibrationPage};
 use magpdf_engine::component::{CheckboxOptions, ComponentKind, ComponentSpec, OwnedValue};
 use magpdf_engine::edit::{
-    Change, Clipboard, EditError, FontRequest, History, HitMode, ImageCropView, LineText, ObjectId,
-    ObjectStyle, ObjectSummary, ObjectText, OriginalData, Paint, PathStyle, SeamPlaced, Session,
-    ShapeSpec, TextFontOutcome, TextOutcome, TextScope, ZOrder,
+    Change, Clipboard, Dissolved, EditError, FontRequest, History, HitMode, ImageCropView,
+    LineText, ObjectId, ObjectStyle, ObjectSummary, ObjectText, OriginalData, Paint, PathStyle,
+    SeamPlaced, Session, ShapeSpec, TextFontOutcome, TextOutcome, TextScope, ZOrder,
 };
 use magpdf_engine::fonts::{FontCache, PageFont};
 use magpdf_engine::image_component::{ImageAsset, ImageKind, SealPicture, SeamEdge};
+use magpdf_engine::number_check;
 use magpdf_engine::ocr_layer::OcrLayer;
 use magpdf_engine::overlay::{self, Base, BaseCut, BasePreview, OverlayError};
 use magpdf_engine::permissions;
@@ -37,12 +38,13 @@ use magpdf_engine::save::{SaveError, write_replacing};
 use magpdf_engine::scan_page::PageKind;
 use magpdf_engine::split::{self, Detected};
 use magpdf_ipc::messages::{
-    BuiltinTemplate, CheckboxParams, Color, ComponentParamValue, ComponentParams, DocInfo,
-    DocPermissions, ExportFormat, ImageSource, MAX_BLANK_PAGES, MAX_BLANK_SIDE_PT, ObjectColors,
-    OverlayBasePage, PickedColor, PrintCheck, PrintLayoutCalibrationParams, PrintLayoutCheckParams,
-    PrintLayoutPreviewParams, PrintPreview, SaveMode, TemplatePreview, TransformLabel, UsedColor,
+    BarcodeReadParams, BuiltinTemplate, CheckboxParams, Color, ComponentParamValue,
+    ComponentParams, DocInfo, DocPermissions, ExportFormat, ImageSource, MAX_BLANK_PAGES,
+    MAX_BLANK_SIDE_PT, ObjectColors, OverlayBasePage, PickedColor, PrintCheck,
+    PrintLayoutCalibrationParams, PrintLayoutCheckParams, PrintLayoutPreviewParams, PrintPreview,
+    SaveMode, TemplatePreview, TextCheckNumbersParams, TransformLabel, UsedColor, WrongNumber,
 };
-use magpdf_print::barcode::{CheckError, check_page};
+use magpdf_print::barcode::{Capture, CheckError, Inspection, capture, check_page};
 use magpdf_print::layout::{Layout, LayoutError, LayoutInput, layout};
 use magpdf_print::render::{PreviewPlan, RenderStyle, content_outside_printable, render_preview};
 use pdfium_sys::{
@@ -50,6 +52,15 @@ use pdfium_sys::{
     PixelRect, RenderFlags, render_rect, render_rect_filtered,
 };
 use tokio::sync::{mpsc, oneshot};
+
+/// 条码检查、回读失败时给界面的错误。
+fn check_error(error: CheckError) -> EngineError {
+    match error {
+        CheckError::Layout(error) => layout_error(error),
+        CheckError::Device => EngineError::InvalidArgument("纸张尺寸或打印机分辨率不合法"),
+        CheckError::Failed(message) => EngineError::Render(message),
+    }
+}
 
 fn patch_checkbox(
     current: Option<CheckboxOptions>,
@@ -160,6 +171,10 @@ pub enum EditOp {
     /// 拆开内容组（Form XObject）：里面的对象变成页面上单独的对象（见 `Session::explode_form`）。
     ExplodeForm {
         id: ObjectId,
+    },
+    /// 解散组件：去掉组件身份，拆成普通对象（见 `Session::dissolve`）。
+    Dissolve {
+        ids: Vec<ObjectId>,
     },
     /// 把剪贴板里的对象粘到一页上（见 `Session::paste`）。
     Paste {
@@ -425,6 +440,8 @@ pub struct Edited {
     pub seam: Option<SeamPlaced>,
     /// 拆开内容组：拆出来的各个对象的编号，从下到上。别的命令是 `None`。
     pub exploded: Option<Vec<ObjectId>>,
+    /// 解散组件的结果。别的命令是 `None`。
+    pub dissolved: Option<Dissolved>,
     /// 粘贴、复制对象：新对象的编号，从下到上。别的命令是 `None`。
     pub pasted: Option<Vec<ObjectId>>,
     /// 编组：新组的 `/ID`。别的命令是 `None`。
@@ -452,6 +469,7 @@ const NO_CLIPBOARD: &str = "剪贴板里的内容已经没有了，请重新复�
 struct EditExtras {
     seam: Option<SeamPlaced>,
     exploded: Option<Vec<ObjectId>>,
+    dissolved: Option<Dissolved>,
     pasted: Option<Vec<ObjectId>>,
     group: Option<String>,
 }
@@ -734,6 +752,16 @@ pub enum Job {
         params: PrintLayoutCheckParams,
         reply: Reply<PrintCheck>,
     },
+    /// 读一个对象上的条码（`barcode.read`）要画的那一块，返回画的时候文档的版本和画好的图。
+    BarcodeRead {
+        params: BarcodeReadParams,
+        reply: Reply<(u64, Capture)>,
+    },
+    /// 找一页上校验位不对的编号（`text.checkNumbers`），同上。
+    CheckNumbers {
+        params: TextCheckNumbersParams,
+        reply: Reply<(u64, Vec<WrongNumber>)>,
+    },
     /// 打印校准页（`print.calibration`）：按纸张大小做一页，写到 `params.path`。和打开的文档无关。
     PrintCalibration {
         params: PrintLayoutCalibrationParams,
@@ -827,6 +855,7 @@ impl EngineHandle {
                     fonts: VecDeque::new(),
                     regions: VecDeque::new(),
                     thumbnails: VecDeque::new(),
+                    checks: VecDeque::new(),
                     snapshots,
                     history_limit: None,
                     builtins: None,
@@ -845,6 +874,7 @@ impl EngineHandle {
                                 || state.thumbnail_step()
                                 || state.kinds_step()
                                 || state.fonts_step()
+                                || state.check_step()
                                 || state.background_step()
                             {
                                 continue;
@@ -1370,6 +1400,27 @@ impl EngineHandle {
         self.ask(|reply| Job::PrintCheck { params, reply }).await
     }
 
+    /// 读一个对象上的条码：PDFium 线程上只画图，读码、核对放到别的线程上。返回画的时候文档的版本和结果。
+    pub async fn barcode_read(
+        &self,
+        params: BarcodeReadParams,
+    ) -> std::result::Result<(u64, Inspection), EngineError> {
+        let (version, capture) = self.ask(|reply| Job::BarcodeRead { params, reply }).await?;
+        let inspection = tokio::task::spawn_blocking(move || capture.read())
+            .await
+            .map_err(|error| EngineError::Render(error.to_string()))?
+            .map_err(check_error)?;
+        Ok((version, inspection))
+    }
+
+    /// 一页上校验位不对的编号。和缩略图一样等 PDFium 线程空闲时才查。
+    pub async fn check_numbers(
+        &self,
+        params: TextCheckNumbersParams,
+    ) -> std::result::Result<(u64, Vec<WrongNumber>), EngineError> {
+        self.ask(|reply| Job::CheckNumbers { params, reply }).await
+    }
+
     /// 按纸张做一页打印校准页，写到 `params.path`（见 [`magpdf_engine::calibration`]）。
     pub async fn print_calibration(
         &self,
@@ -1624,6 +1675,8 @@ struct PdfiumState {
     regions: VecDeque<PendingRegion>,
     /// 排着的缩略图，空闲时一张一张画。
     thumbnails: VecDeque<PendingThumbnail>,
+    /// 排着的 `text.checkNumbers`（界面在后台一页一页地问），空闲时一页一页查。
+    checks: VecDeque<PendingCheck>,
     /// 自动备份；`None` 时不做。
     snapshots: Option<SnapshotConfig>,
     /// 撤销步数上限（`session.configure`）；`None` 时用编辑会话的默认值。
@@ -1657,6 +1710,12 @@ struct PendingFonts {
 pub struct FontScan {
     pub version: u64,
     pub pages: Vec<(u32, Vec<PageFont>)>,
+}
+
+/// 排着队的 `text.checkNumbers`。
+struct PendingCheck {
+    params: TextCheckNumbersParams,
+    reply: Reply<(u64, Vec<WrongNumber>)>,
 }
 
 struct PendingThumbnail {
@@ -1937,6 +1996,7 @@ impl PdfiumState {
                         pages,
                         seam: extras.seam,
                         exploded: extras.exploded,
+                        dissolved: extras.dissolved,
                         pasted: extras.pasted,
                         group: extras.group,
                     }
@@ -2023,6 +2083,12 @@ impl PdfiumState {
             }
             Job::PrintCheck { params, reply } => {
                 let _ = reply.send(self.print_check(&params));
+            }
+            Job::BarcodeRead { params, reply } => {
+                let _ = reply.send(self.barcode_read(&params));
+            }
+            Job::CheckNumbers { params, reply } => {
+                self.queue_check(PendingCheck { params, reply });
             }
             Job::PrintCalibration { params, reply } => {
                 let _ = reply.send(self.print_calibration(&params));
@@ -2711,6 +2777,11 @@ impl PdfiumState {
                 extras.exploded = Some(ids);
                 change
             }
+            EditOp::Dissolve { ids } => {
+                let (dissolved, change) = session.dissolve(&ids)?;
+                extras.dissolved = Some(dissolved);
+                change
+            }
             EditOp::Paste { page_id, token, at } => {
                 if !session.has_page(page_id as usize) {
                     return Err(EngineError::NoPage { doc_id, page_id });
@@ -3365,12 +3436,74 @@ impl PdfiumState {
             return Err(EngineError::InvalidArgument("纸张尺寸不合法"));
         }
         self.with_printed_page(params.doc_id, params.page_id, &params.hidden, |page| {
-            check_page(page, params).map_err(|error| match error {
-                CheckError::Layout(error) => layout_error(error),
-                CheckError::Device => EngineError::InvalidArgument("纸张尺寸或打印机分辨率不合法"),
-                CheckError::Failed(message) => EngineError::Render(message),
-            })
+            check_page(page, params).map_err(check_error)
         })
+    }
+
+    /// `barcode.read`（《接口协议》）：照页面现在的样子画下要读的对象，连盖在上面的东西一起；`hidden` 里的
+    /// 对象（要读的这一个除外）当它们不在。不是修改。
+    fn barcode_read(
+        &mut self,
+        params: &BarcodeReadParams,
+    ) -> std::result::Result<(u64, Capture), EngineError> {
+        let id = ObjectId(params.id);
+        let session = &mut self.find_mut(params.doc_id)?.session;
+        let (page, subject) = session.barcode_subject(id)?;
+        let version = session.version();
+        let matrix = session
+            .document()
+            .page_geometry(page)
+            .ok()
+            .and_then(|geometry| geometry.display_matrix())
+            .ok_or_else(|| EngineError::Render("页面尺寸不合法".to_owned()))?;
+        let display = [matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f].map(f64::from);
+        let hidden: Vec<u64> = params
+            .hidden
+            .iter()
+            .copied()
+            .filter(|&other| other != params.id)
+            .collect();
+        let page_id = u32::try_from(page).unwrap_or(u32::MAX);
+        let capture = self.with_printed_page(params.doc_id, page_id, &hidden, |page| {
+            capture(page, display, &subject).map_err(check_error)
+        })?;
+        Ok((version, capture))
+    }
+
+    /// 页不在的马上回错误；在的排进 `checks`，空闲时查（[`Self::check_step`]），不挡瓦片和修改。
+    fn queue_check(&mut self, pending: PendingCheck) {
+        if let Err(error) = self.page_of(pending.params.doc_id, pending.params.page_id) {
+            let _ = pending.reply.send(Err(error));
+            return;
+        }
+        self.checks.push_back(pending);
+    }
+
+    /// 查排在最前面的那一页。没有排着的返回 false。排队期间文档关了、页删了的照样报错。
+    fn check_step(&mut self) -> bool {
+        let Some(pending) = self.checks.pop_front() else {
+            return false;
+        };
+        let result = self.check_numbers(&pending.params);
+        let _ = pending.reply.send(result);
+        true
+    }
+
+    /// `text.checkNumbers`（《接口协议》）：一页上校验位不对的箱号、空运单号。不是修改。
+    fn check_numbers(
+        &mut self,
+        params: &TextCheckNumbersParams,
+    ) -> std::result::Result<(u64, Vec<WrongNumber>), EngineError> {
+        let (document, index) = self.page_of(params.doc_id, params.page_id)?;
+        let hidden: BTreeSet<ObjectId> = params.hidden.iter().copied().map(ObjectId).collect();
+        let skip = document.session.present_z_indices(index, &hidden);
+        let version = document.session.version();
+        let numbers =
+            self.with_printed_page(params.doc_id, params.page_id, &params.hidden, |page| {
+                number_check::check_numbers(page, &skip)
+                    .map_err(|error| EngineError::Render(error.to_string()))
+            })?;
+        Ok((version, numbers))
     }
 }
 

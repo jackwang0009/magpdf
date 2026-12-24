@@ -17,6 +17,10 @@ import {
   TRANSFORM_ITEMS_MAX,
 } from '@magpdf/protocol';
 import type {
+  BarcodeRead,
+  BarcodeReadParams,
+  BarcodeReadProblem,
+  BarcodeSymbology,
   ClipboardCopyParams,
   ClipboardInfo,
   Color,
@@ -25,6 +29,8 @@ import type {
   ColorPickParams,
   ColorShowParams,
   ColorShown,
+  CompDissolveParams,
+  CompDissolveResult,
   CompPlaceImageParams,
   CompPlaceParams,
   CompPlaceResult,
@@ -102,6 +108,7 @@ import type {
   PageRotateParams,
   PageSetCropBoxParams,
   PickedColor,
+  ReadBarcode,
   RenderRegionParams,
   RenderRegionResult,
   RenderThumbnailParams,
@@ -111,23 +118,28 @@ import type {
   Swatch,
   SystemFont,
   TextBox,
+  TextCheckNumbersParams,
   TextLineParams,
   TextLineResult,
   UsedColor,
+  WrongNumber,
+  WrongNumbers,
 } from '@magpdf/protocol';
 import {
   checkComponent as validateComponent,
   COMPONENT_DEFAULTS,
   componentDefaults,
   FREIGHT_COMPONENTS,
+  hasBarcode,
   isPlaceable,
   mockComponentObject,
   resolveCheckbox,
 } from '../document/components';
-import type { ComponentValues } from '../document/components';
+import type { ComponentValues, PlaceableComponent } from '../document/components';
 import { isZintBarcode } from '../document/barcodes';
 import { isFieldKind } from '../document/fieldOrder';
 import { isIdentity, isTranslation } from '../document/freeTransform';
+import { awbValid, containerValid, parseAwbNo, parseContainerNo } from '../document/freight';
 import { boxSettings, estimateTextBox } from '../document/textBox';
 import { imageSizeOfBase64 } from '../document/imageSize';
 import {
@@ -136,6 +148,7 @@ import {
   displayMatrix,
   invertMatrix,
   transformRect,
+  userBoxToPageRect,
 } from '../document/pageSpace';
 import type { Matrix } from '../document/pageSpace';
 import {
@@ -206,6 +219,16 @@ export interface FakeObject {
   drawn?: boolean;
   /** 内容组（`kind` 为 `form`）里面的东西；没有这一项的内容组是空的。 */
   readonly form?: FakeForm;
+  /**
+   * `barcode.read` 读出来的：`found` 是读到的条码（不给时条码组件按参数给一个、别的对象一个也没有），`checks` 是
+   * 条码组件的检查结果（不给是全过）。
+   */
+  barcode?: {
+    readonly found?: readonly ReadBarcode[];
+    readonly checks?: readonly BarcodeReadProblem[];
+  };
+  /** 解散这个组件时拆不开：只去掉组件标记，留成内容组（`comp.dissolve` 的 `keptWhole`） */
+  readonly keptWhole?: boolean;
   /** MagPDF 写的 OCR 文字层：`obj.list` 报 `ocrText`，不能拆开 */
   readonly ocrText?: boolean;
   /**
@@ -632,6 +655,7 @@ const NEEDS = new Map<string, PermissionNeed>([
     METHOD.COMP_UPDATE,
     METHOD.COMP_SET_FIELD,
     METHOD.COMP_SET_TAB_ORDER,
+    METHOD.COMP_DISSOLVE,
     METHOD.EDIT_CROP_IMAGE,
     METHOD.EDIT_REPLACE_IMAGE,
     METHOD.EDIT_SET_TEXT,
@@ -913,6 +937,12 @@ export class FakeEngine {
         return this.updateComponent(params as CompUpdateParams);
       case METHOD.COMP_SET_FIELD:
         return this.setField(params as CompSetFieldParams);
+      case METHOD.BARCODE_READ:
+        return this.barcodeRead(params as BarcodeReadParams);
+      case METHOD.TEXT_CHECK_NUMBERS:
+        return this.checkNumbers(params as TextCheckNumbersParams);
+      case METHOD.COMP_DISSOLVE:
+        return this.dissolve(params as CompDissolveParams);
       case METHOD.COMP_SET_TAB_ORDER:
         return this.setTabOrder(params as CompSetTabOrderParams);
       case METHOD.OBJ_GET:
@@ -1838,6 +1868,129 @@ export class FakeEngine {
         page.objects.splice(page.objects.indexOf(exploded[0]!), exploded.length, object),
     });
     return { version: result.version, ids: exploded.map((o) => o.id) };
+  }
+
+  /**
+   * `comp.dissolve`：去掉组件标记。单个文字对象的组件（日期等）只去掉标记，编号不变；别的拆成两个对象（条和字）
+   * 编成一组，组带上原来的名字；`keptWhole` 的留成内容组。不是组件的不动；一个组件都没有报 3005。一步撤销。
+   */
+  private dissolve({ docId, baseVersion, ids }: CompDissolveParams): CompDissolveResult {
+    const document = this.document(docId);
+    const found = this.locate(document, baseVersion, ids);
+    // 从下到上
+    const targets = [...found.keys()]
+      .sort((a, b) => a - b)
+      .flatMap((index) =>
+        document.pages[index]!.objects.filter((o) => o.comp && ids.includes(o.id)).map(
+          (object) => ({ index, object }),
+        ),
+      );
+    if (targets.length === 0) throw argumentInvalid('选中的对象里没有组件');
+    let last = Math.max(
+      document.lastObjectId,
+      ...document.pages.flatMap((p) => p.objects.map((o) => o.id)),
+    );
+    let keptWhole = 0;
+    const replaced = targets.map(({ index, object }) => {
+      const { comp, name, ...rest } = object;
+      let parts: FakeObject[];
+      if (object.kind === 'text' || object.keptWhole) {
+        if (object.keptWhole) keptWhole++;
+        const text = object.kind === 'text' && {
+          content: comp!.params.content,
+          font: 'Helvetica',
+          size: comp!.params.size,
+        };
+        parts = [{ ...rest, ...(name ? { name } : {}), ...(text ? { text } : {}), pasted: true }];
+      } else {
+        const [left, bottom, right, top] = object.bbox ?? [0, 0, 0, 0];
+        const groups = [
+          ...(object.groups ?? []),
+          { id: this.nextGroupId(), ...(name ? { name } : {}) },
+        ];
+        const split = bottom + (top - bottom) / 4;
+        const bars: FakeObject = {
+          id: ++last,
+          kind: 'path',
+          bbox: [left, split, right, top],
+          fill: [0, 0, 0],
+          groups,
+          pasted: true,
+        };
+        const words: FakeObject = {
+          id: ++last,
+          kind: 'text',
+          bbox: [left, bottom, right, split],
+          text: { content: comp!.params.content, font: 'Helvetica', size: 10 },
+          groups,
+          pasted: true,
+        };
+        parts = [bars, words];
+      }
+      return { index, object, parts };
+    });
+    const result = this.commit(document, {
+      label: '解散组件',
+      pages: [...new Set(targets.map((target) => target.index))],
+      forward: () => {
+        for (const { index, object, parts } of replaced) {
+          const objects = document.pages[index]!.objects;
+          objects.splice(objects.indexOf(object), 1, ...parts);
+        }
+      },
+      backward: () => {
+        for (const { index, object, parts } of replaced) {
+          const objects = document.pages[index]!.objects;
+          objects.splice(objects.indexOf(parts[0]!), parts.length, object);
+        }
+      },
+    });
+    document.lastObjectId = last;
+    return {
+      version: result.version,
+      dissolved: targets.length,
+      keptWhole,
+      ids: replaced.flatMap(({ parts }) => parts.map((part) => part.id)),
+    };
+  }
+
+  /** `barcode.read`：和真引擎一样，条码组件给出读到的和检查结果，别的对象只给读到的。只读。 */
+  private barcodeRead({ docId, id, hidden }: BarcodeReadParams): BarcodeRead {
+    const document = this.document(docId);
+    const object = document.pages.flatMap((page) => page.objects).find((o) => o.id === id);
+    if (!object) throw { code: ERROR_CODE.E_OBJECT_NOT_FOUND, message: '对象不存在' };
+    // 隐藏的对象画的时候去掉了，什么也读不出来
+    const shown = !hidden?.includes(id);
+    const comp = object.comp;
+    if (comp && isPlaceable(comp.type) && hasBarcode(comp.type, comp.params)) {
+      const found = object.barcode?.found ?? (shown ? [fakeBarcode(comp.type, comp.params)] : []);
+      const checks = object.barcode?.checks ?? (shown ? [] : [{ kind: 'unreadable' as const }]);
+      return { version: document.version, barcodes: [...found], checks: [...checks] };
+    }
+    return { version: document.version, barcodes: shown ? [...(object.barcode?.found ?? [])] : [] };
+  }
+
+  /**
+   * `text.checkNumbers`：认页上普通文字对象里校验位不对的箱号、空运单号（组件、识别出的文字层、隐藏的不查）。认法
+   * 是真引擎的简化版：只在一个对象的文字里找，空运单号只认前面带 AWB、运单字样的；框是整个对象的。
+   */
+  private checkNumbers({ docId, pageId, hidden }: TextCheckNumbersParams): WrongNumbers {
+    const document = this.document(docId);
+    const page = this.page(docId, pageId);
+    const display = displayMatrix({ cropBox: page.cropBox, rotate: page.rotate });
+    const numbers = page.objects.flatMap((object): WrongNumber[] => {
+      const skipped = object.comp || object.ocrText || hidden?.includes(object.id);
+      if (skipped || !object.text || !object.bbox) return [];
+      const { x, y, width, height } = userBoxToPageRect(display, object.bbox);
+      const quad: WrongNumber['quad'] = [
+        [x, y],
+        [x + width, y],
+        [x + width, y + height],
+        [x, y + height],
+      ];
+      return wrongNumbers(object.text.content).map((found) => ({ ...found, quad }));
+    });
+    return { version: document.version, numbers };
   }
 
   /** 旋转页面：显示宽高按转的圈数对调，`rotate` 跟着变；转整圈什么也不做（和真引擎一样）。 */
@@ -3256,6 +3409,40 @@ function argumentInvalid(message: string): RpcError {
 }
 
 const isBarcodeType = (type: string) => type === 'code128' || type === 'qr' || isZintBarcode(type);
+
+/** 条码组件读出来的码制；没列的（Code 128、GS1-128）是 `code128`。 */
+const FAKE_SYMBOLOGIES: Readonly<Record<string, BarcodeSymbology>> = {
+  qr: 'qrCode',
+  code39: 'code39',
+  ean13: 'ean13',
+  upca: 'upcA',
+  itf14: 'itf',
+  datamatrix: 'dataMatrix',
+  pdf417: 'pdf417',
+};
+
+/** 条码组件读出来的样子：码制照组件种类（货代组件照下面带的那一种），内容照参数。 */
+function fakeBarcode(type: PlaceableComponent, params: ComponentValues): ReadBarcode {
+  const kind = FREIGHT_COMPONENTS.includes(type) ? String(params.extra?.barcode) : type;
+  return { symbology: FAKE_SYMBOLOGIES[kind] ?? 'code128', text: params.content, problems: [] };
+}
+
+/** 一段文字里校验位不对的箱号、空运单号；改正的写法只换校验位，空格、横线照原样。 */
+function wrongNumbers(text: string): Omit<WrongNumber, 'quad'>[] {
+  const found: Omit<WrongNumber, 'quad'>[] = [];
+  const wrong = (kind: WrongNumber['kind'], written: string, digit: number) =>
+    found.push({ kind, text: written, corrected: `${written.slice(0, -1)}${digit}` });
+  const containers = /(?<![A-Z0-9])[A-Z]{3}[UJZ][ -]?\d{6}[ -]?\d(?![A-Z0-9])/g;
+  for (const [match] of text.matchAll(containers)) {
+    const number = parseContainerNo(match);
+    if (number && !containerValid(number)) wrong('container', match, number.expected);
+  }
+  for (const [, match = ''] of text.matchAll(/(?:AWB|运单)\D*?(\d{3}[- ]?\d{4} ?\d{4})(?!\d)/gi)) {
+    const number = parseAwbNo(match);
+    if (number && !awbValid(number)) wrong('awb', match, number.expected);
+  }
+  return found;
+}
 
 type Linear = readonly [number, number, number, number];
 

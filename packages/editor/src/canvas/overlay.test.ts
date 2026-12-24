@@ -190,6 +190,24 @@ describe('叠加层：套打字段', () => {
   });
 });
 
+describe('叠加层：编号检查', () => {
+  it('每个框一条虚线描边，画完线型复原；没有时什么也不多画', () => {
+    const quad = [
+      { x: 10, y: 10 },
+      { x: 60, y: 14 },
+      { x: 59, y: 26 },
+      { x: 9, y: 22 },
+    ];
+    const none = recordingContext();
+    drawOverlay(none.ctx, scene({}));
+    const marked = recordingContext();
+    drawOverlay(marked.ctx, scene({ numberMarks: [quad, quad] }));
+    expect(marked.count('stroke') - none.count('stroke')).toBe(2);
+    expect(marked.count('setLineDash') - none.count('setLineDash')).toBe(2);
+    expect(marked.count('fill')).toBe(none.count('fill'));
+  });
+});
+
 describe('叠加层：裁剪框', () => {
   it('页面上框外的部分压暗（一次奇偶填充），框描一圈边', () => {
     const { ctx, count } = recordingContext();

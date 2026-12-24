@@ -14,7 +14,7 @@ use crate::component::{BuildError, ComponentKind, ComponentSpec, PT_PER_MM};
 use crate::text_block::{self, Barcode, Layout};
 
 /// 按参数排出要写的内容。参数已经通过检查。
-fn layout(spec: &ComponentSpec) -> Layout {
+pub(crate) fn layout(spec: &ComponentSpec) -> Layout {
     let text = |key: &str| spec.extra_text(key).unwrap_or_default();
     let with_label = |number: &str| {
         let label = text("label");

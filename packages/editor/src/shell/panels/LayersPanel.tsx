@@ -15,6 +15,7 @@ import {
   originalsAvailable,
 } from '../../store/exportOriginal';
 import { exportableSelection, openExportImages } from '../../store/exportSelection';
+import { dissolveComponents, dissolveOffer } from '../../store/dissolve';
 import { canExplodeForm, explodeForm } from '../../store/formExplode';
 import {
   groupBlocked,
@@ -36,6 +37,7 @@ import { expandToUnits, groupCarried } from '../../document/groups';
 import { groupLabel, layerLabel } from '../../document/objectLabel';
 import { overflowText } from '../../document/textBox';
 import type { ObjectType, PageObject } from '../../document/types';
+import { barcodeMarks } from '../barcodeCheck';
 import { useEditorHost } from '../editorHost';
 import { ShellContext } from '../shellContext';
 import { writeSystemClipboard } from '../systemClipboard';
@@ -133,6 +135,10 @@ interface ObjectRowProps extends RowProps {
   readonly backdrop: boolean;
   /** 框里的字放不下时说的话（名字标红），没有就是空串 */
   readonly problem: string;
+  /** 回读查出问题时的说明（《交互设计》4.3），没查过、查过没问题是空串 */
+  readonly checkNote: string;
+  /** 问题里有读不出来、读出来不一样的：红圆点；别的是黄色三角 */
+  readonly checkError: boolean;
 }
 
 interface GroupRowProps extends RowProps {
@@ -308,9 +314,9 @@ function RowItem({
  * 没变，这一行就不重画。一页五千个对象时，整个列表重画一遍要 40 ms 以上，每次选区变化、每次修改都要付一遍。
  */
 const ObjectRow = memo(function ObjectRow(props: ObjectRowProps) {
-  const { type, label, spacer, hidden, backdrop, problem } = props;
-  // 名字占满了整行，悬停看到的是它的提示：字段放不下、藏着的在这里写明
-  const notes = [problem, hidden ? t.layers.hidden : null].filter(Boolean).join('；');
+  const { type, label, spacer, hidden, backdrop, problem, checkNote, checkError } = props;
+  // 名字占满了整行，悬停看到的是它的提示：字段放不下、条码有问题、藏着的在这里写明
+  const notes = [problem, checkNote, hidden ? t.layers.hidden : null].filter(Boolean).join('；');
   return (
     <RowItem row={props}>
       <Switches {...props} />
@@ -323,10 +329,20 @@ const ObjectRow = memo(function ObjectRow(props: ObjectRowProps) {
           {label}
         </span>
         {backdrop ? <span className="mg-layer-badge">{t.overlay.noPrint}</span> : null}
+        {checkNote ? <CheckMark error={checkError} note={checkNote} /> : null}
       </RowMain>
     </RowItem>
   );
 });
+
+/** 行末尾的回读标记：读屏软件读 `note`。 */
+function CheckMark({ error, note }: { readonly error: boolean; readonly note: string }) {
+  return error ? (
+    <span className="mg-layer-mark mg-bad" role="img" aria-label={note} title={note} />
+  ) : (
+    <Icon name="warning" size={12} title={note} className="mg-layer-mark mg-warn" />
+  );
+}
 
 /** 一个编组的行：开关对整组；折叠箭头、组名、里面几个对象。 */
 const GroupRow = memo(function GroupRow(props: GroupRowProps) {
@@ -424,6 +440,8 @@ export function LayersPanel() {
   }, [tree, open, documentId, query]);
   const sessionLocks = doc?.locked;
   const permissions = doc?.permissions;
+  /** 查过回读、有问题的对象（只标查过的）。和下面的 `facts` 分开算：结果一回来不用把每一行重算一遍 */
+  const checkMarks = useMemo(() => barcodeMarks(doc), [doc]);
   /**
    * 每一行里跟选区、隐藏无关的部分，和 `rows` 一一对应。一页五千个对象时逐行的名字、锁定要算好几毫秒，选区变一次
    * 不该重算。
@@ -519,6 +537,8 @@ export function LayersPanel() {
   // 粘贴粘到当前页：那一页连添加都不行时灰着
   const pasteReason = menuNode && doc ? addBlockedByPage(doc, doc.currentPage) : null;
   const canExplode = target.length === 1 && canExplodeForm(doc, target[0]!, editor);
+  // 解散组件：对着的里面有组件才有这一项
+  const dissolve = menuNode ? dissolveOffer(doc, target, editor) : null;
   // 只对着一张图时多三项：裁剪图片、替换图片、导出原图（套打底图没有）。交给外壳做，选文件框和裁剪对话框在那儿
   const commands = useContext(ShellContext);
   const menuImage =
@@ -996,6 +1016,8 @@ export function LayersPanel() {
                     spacer={spacer}
                     backdrop={object.backdrop === true}
                     problem={fact.problem}
+                    checkNote={checkMarks.get(object.id)?.note ?? ''}
+                    checkError={checkMarks.get(object.id)?.error ?? false}
                   />
                 );
               }
@@ -1068,6 +1090,14 @@ export function LayersPanel() {
             title={modifyBlocked ?? undefined}
             onSelect={() => explodeLayer(target[0]!)}
           />
+          {dissolve === null ? null : (
+            <ContextMenuItem
+              label={t.menuItems.dissolve}
+              disabled={dissolve !== ''}
+              title={dissolve || undefined}
+              onSelect={() => onTarget((id) => dissolveComponents(editorStore, id, target, editor))}
+            />
+          )}
           {menuImage ? (
             <>
               <ContextMenuItem

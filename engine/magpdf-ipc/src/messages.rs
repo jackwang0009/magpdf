@@ -258,6 +258,9 @@ names! {
         OBJ_EXPORT_IMAGE = "obj.exportImage";
         /// 不在《接口协议》第 6 节里：点到的文字对象所在的一行（按整行改字用）。只读，参数见 [`TextLineParams`]。
         TEXT_LINE = "text.line";
+        /// 一页原有文字里校验位不对的箱号、空运单号（方案 11.3），参数见 [`TextCheckNumbersParams`]，返回
+        /// [`WrongNumbers`]。只读。
+        TEXT_CHECK_NUMBERS = "text.checkNumbers";
         EDIT_TRANSFORM = "edit.transform";
         /// 几组对象各乘各的矩阵，可以在不同的页上，算一步撤销，参数见 [`EditTransformEachParams`]，返回 [`EditResult`]。
         EDIT_TRANSFORM_EACH = "edit.transformEach";
@@ -321,6 +324,11 @@ names! {
         COMP_SET_FIELD = "comp.setField";
         /// 设置一页上字段的填写顺序（套打，方案 10.6），参数见 [`CompSetTabOrderParams`]，返回 [`EditResult`]。
         COMP_SET_TAB_ORDER = "comp.setTabOrder";
+        /// 解散组件：不再是组件，拆成页面上单独的对象，参数见 [`CompDissolveParams`]，返回 [`CompDissolveResult`]。
+        COMP_DISSOLVE = "comp.dissolve";
+        /// 读一个对象里的条码；是条码组件的连检查结果（方案 11.4、11.5），参数见 [`BarcodeReadParams`]，返回
+        /// [`BarcodeRead`]。只读。
+        BARCODE_READ = "barcode.read";
         FIDELITY_CHECK = "fidelity.check";
         /// 按序号批量生成前的检查和预览（《接口协议》6.12）。只读。
         BATCH_CHECK = "batch.check";
@@ -1687,6 +1695,31 @@ pub struct CompSetTabOrderParams {
     /// 依次编成 1、2、3……，1–[`TAB_ORDER_MAX`] 个，不许重复，都要是这一页上的字段。这一页上没有列出来的字段
     /// 去掉编号。
     pub comp_ids: Vec<u64>,
+}
+
+/// `comp.dissolve` 的参数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct CompDissolveParams {
+    pub doc_id: u32,
+    pub base_version: u32,
+    /// 里面不是组件的不动；一个组件都没有报 3005。
+    pub ids: Vec<u64>,
+}
+
+/// `comp.dissolve` 的返回值。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CompDissolveResult {
+    pub version: u32,
+    /// 解散了几个组件。
+    pub dissolved: u32,
+    /// 其中拆不开、只去掉组件标记、留成一个内容组的有几个。
+    pub kept_whole: u32,
+    /// 解散出来的对象（留成内容组的就是那个内容组），从下到上。
+    pub ids: Vec<u64>,
 }
 
 /// `obj.list` 一次最多返回的条数（《接口协议》5.3）。
@@ -3712,6 +3745,115 @@ pub struct PrintCheck {
     pub paper: [f32; 2],
     /// 页面落在纸上的位置（和 [`PrintPreview::placement`] 一样）。
     pub placement: [f32; 4],
+}
+
+// ---- 选中条码的检查结果、原有编号的检查（方案 11.3–11.5）----
+
+/// `barcode.read` 的参数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct BarcodeReadParams {
+    pub doc_id: u32,
+    pub id: u64,
+    /// 见 [`PrintPreviewParams::hidden`]。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<u64>>", optional)]
+    pub hidden: Vec<u64>,
+}
+
+/// 页面上一个条码的一处问题（`barcode.read`）。打印前的检查按打印机算，另有 [`BarcodeProblem`]。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+#[ts(export)]
+pub enum BarcodeReadProblem {
+    /// 读不出来（组件才有：别的对象读不出来就当里面没有条码）。
+    Unreadable,
+    /// 读出来的和组件的参数不一样（组件才有）。
+    Mismatch,
+    /// 模块宽度低于建议值，同 [`BarcodeProblem::SmallModule`]。
+    #[serde(rename_all = "camelCase")]
+    SmallModule { module_mm: f32, recommended_mm: f32 },
+    /// 四周的留白被别的东西压住（组件才有）。
+    QuietZone,
+    /// 只看红光时读不出来：红光扫描枪扫不了这种颜色。
+    Color,
+}
+
+/// `barcode.read` 读出来的一个条码。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ReadBarcode {
+    pub symbology: BarcodeSymbology,
+    /// 完整的内容，不截断。
+    pub text: String,
+    /// 不是条码组件时，这个条码的问题；组件的在 [`BarcodeRead::checks`] 里。
+    pub problems: Vec<BarcodeReadProblem>,
+}
+
+/// `barcode.read` 的返回值。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BarcodeRead {
+    /// 读的时候文档的版本。
+    pub version: u32,
+    /// 从上到下、从左到右。
+    pub barcodes: Vec<ReadBarcode>,
+    /// 对象是条码组件时才有：检查出来的问题，空的就是全过。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub checks: Option<Vec<BarcodeReadProblem>>,
+}
+
+/// `text.checkNumbers` 的参数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct TextCheckNumbersParams {
+    pub doc_id: u32,
+    pub page_id: u32,
+    /// 见 [`PrintPreviewParams::hidden`]。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<u64>>", optional)]
+    pub hidden: Vec<u64>,
+}
+
+/// 带校验位的编号是哪一种。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum NumberKind {
+    /// 集装箱箱号（ISO 6346）。
+    Container,
+    /// 空运单号。
+    Awb,
+}
+
+/// 页面上一个校验位不对的编号。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WrongNumber {
+    pub kind: NumberKind,
+    /// 页面上的写法。
+    pub text: String,
+    /// 只改校验位的正确写法，空格、横线照原样。
+    pub corrected: String,
+    /// 以可见页面左上角为原点的四点框（pt，y 向下）：文字的左上、右上、右下、左下。
+    pub quad: [[f32; 2]; 4],
+}
+
+/// `text.checkNumbers` 的返回值。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WrongNumbers {
+    /// 读的时候文档的版本。
+    pub version: u32,
+    /// 从上到下。
+    pub numbers: Vec<WrongNumber>,
 }
 
 // ---- 诊断与关于（方案 13.4，《接口协议》12 节的主进程命令）----

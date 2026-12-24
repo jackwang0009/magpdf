@@ -53,7 +53,7 @@ pub fn symbology_of(format: Format) -> BarcodeSymbology {
 }
 
 /// 这种码制怎么量模块宽度；`None` 是不量（MaxiCode）。
-fn shape_of(format: Format) -> Option<Shape> {
+pub(super) fn shape_of(format: Format) -> Option<Shape> {
     match format {
         Format::MAXICODE => None,
         Format::PDF417
@@ -77,7 +77,7 @@ fn shape_of(format: Format) -> Option<Shape> {
 
 /// ZXing 的选项：更仔细地找、也找转了 90° 的（标签常常横着放）、大图先缩小再找；不找反色的（打印机只打黑，
 /// 反色的码多数扫描枪也读不了，还要多花一遍时间）；带错误的结果不要。
-fn read_options() -> ReadOptions {
+pub(super) fn read_options() -> ReadOptions {
     ReadOptions {
         try_harder: true,
         try_rotate: true,
@@ -93,14 +93,14 @@ fn failed(error: impl std::fmt::Display) -> CheckError {
 }
 
 /// ZXing 的角点（整数像素）换成量模块用的四边形。
-fn quad_of(barcode: &Barcode) -> Quad {
+pub(super) fn quad_of(barcode: &Barcode) -> Quad {
     barcode
         .position
         .map(|point| [f64::from(point.x), f64::from(point.y)])
 }
 
 /// 8 位亮度，系数和 ZXing 自己转灰度时一样。
-fn luma_of(blue: u8, green: u8, red: u8) -> u8 {
+pub(super) fn luma_of(blue: u8, green: u8, red: u8) -> u8 {
     ((306 * u32::from(red) + 601 * u32::from(green) + 117 * u32::from(blue) + 512) >> 10) as u8
 }
 
@@ -212,7 +212,7 @@ fn render_sheet(
 }
 
 /// ZXing 找一维码时相邻两条扫描线的间隔（像素）：量条的高度时，量模块的小块上下多留这么多。
-fn row_step_of(width: u32, height: u32) -> f64 {
+pub(super) fn row_step_of(width: u32, height: u32) -> f64 {
     (f64::from(width.max(height)) / 512.0).floor().max(1.0)
 }
 

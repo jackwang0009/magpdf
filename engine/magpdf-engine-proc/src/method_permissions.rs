@@ -43,6 +43,8 @@ pub(crate) fn needs(
         | method::OBJ_GET
         | method::OBJ_IMAGE_CROP
         | method::TEXT_LINE
+        | method::TEXT_CHECK_NUMBERS
+        | method::BARCODE_READ
         | method::FONT_DOCUMENT
         | method::COLOR_DOCUMENT
         | method::COLOR_OBJECTS
@@ -101,6 +103,7 @@ pub(crate) fn needs(
         | method::COMP_UPDATE
         | method::COMP_SET_FIELD
         | method::COMP_SET_TAB_ORDER
+        | method::COMP_DISSOLVE
         | method::OCR_APPLY_LAYER
         | method::OCR_APPLY_LAYERS => &[Modify],
         // 动页面
@@ -185,6 +188,7 @@ mod tests {
             "comp.update",
             "comp.setField",
             "comp.setTabOrder",
+            "comp.dissolve",
             "batch.prepare",
             "ocr.applyLayer",
             "ocr.applyLayers",

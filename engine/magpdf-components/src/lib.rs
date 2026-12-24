@@ -6,6 +6,7 @@
 pub mod amount_words;
 pub mod barcode;
 pub mod freight;
+pub mod number_scan;
 pub mod params;
 pub mod qr;
 pub mod template;

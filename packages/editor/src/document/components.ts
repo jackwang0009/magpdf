@@ -201,6 +201,12 @@ function extraValue(kind: PlaceableComponent, values: ComponentValues, key: stri
   return (param && paramDefault(param)) ?? '';
 }
 
+/** 带条码的组件：条码组件本身，和下面带条码的箱号、提单号、空运单号。选中时回读验证它们。 */
+export function hasBarcode(kind: PlaceableComponent, values: ComponentValues): boolean {
+  if (kind === 'code128' || kind === 'qr' || isZintBarcode(kind)) return true;
+  return FREIGHT_COMPONENTS.includes(kind) && extraValue(kind, values, 'barcode') !== 'none';
+}
+
 /**
  * 序号编辑时显示的文字，和引擎一样：占位符换成预览序号（按补零位数写）和总数（《组件参数定义》4.5）。
  */

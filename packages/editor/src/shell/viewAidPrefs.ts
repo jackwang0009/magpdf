@@ -8,7 +8,7 @@ import type { WorkspaceStorage } from '../workspace/workspaces';
 /** 本地存储里的键。 */
 export const VIEW_AID_PREFS_KEY = 'magpdf.viewAids';
 
-/** 上次「视图」里吸附、参考线、网格的开关和网格间距；没记过、看不懂、写错的那几项用默认值。 */
+/** 上次「视图」里那几个开关（见 `document/viewAids`）和网格间距；没记过、看不懂、写错的那几项用默认值。 */
 export function loadViewAidPrefs(storage: WorkspaceStorage | null): ViewAids {
   let parsed: unknown = null;
   try {
@@ -41,6 +41,7 @@ export function loadViewAidPrefs(storage: WorkspaceStorage | null): ViewAids {
           ? subdivisions
           : DEFAULT_VIEW_AIDS.grid.subdivisions,
     },
+    markNumbers: flag(saved.markNumbers, DEFAULT_VIEW_AIDS.markNumbers),
   };
 }
 

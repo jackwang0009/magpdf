@@ -48,6 +48,7 @@ export const zhCN = {
     group: '编组',
     ungroup: '取消编组',
     explodeForm: '拆开内容组',
+    dissolve: '解散组件',
     clipWithShape: '用最上面的形状剪切',
     releaseClip: '去掉剪切',
     cropImage: '裁剪图片…',
@@ -621,6 +622,54 @@ export const zhCN = {
     /** 拆分之后弹出的结果对话框 */
     dialogNote: '按 203 dpi 的标签打印机、实际大小检查。打印时会按选的打印机再检查一遍。',
     close: '关闭',
+  },
+  /** 选中对象里读出的条码和检查结果（`barcode.read`，《交互设计》4.2、4.3） */
+  barcodeRead: {
+    /** 没有参数的对象在“变换”下面单独的一节 */
+    section: '条码',
+    checking: '正在检查…',
+    failed: '没能检查：{reason}',
+    symbology: '码制',
+    content: '内容',
+    expand: '展开',
+    collapse: '收起',
+    copy: '复制',
+    copied: '已复制条码内容',
+    copyFailed: '没能复制：{reason}',
+    /** 绿勾、黄色三角、红色三角的替代文字 */
+    passed: '通过',
+    warning: '警告',
+    error: '错误',
+    /** 模块太小的说明和打印前的检查用同一句（`barcodeCheck.problems.smallModule`） */
+    problems: {
+      unreadable: '读不出来',
+      mismatch: '读出来的内容和参数里的不一样',
+      quietZone: '两侧的留白被别的东西压住了',
+      color: '红光扫描枪读不出来',
+    },
+    problemSeparator: '；',
+    /** 图层面板那一行的标记（悬停和读屏） */
+    mark: '条码有问题：{problems}',
+  },
+  /** 原有文字里校验位不对的箱号、空运单号（`text.checkNumbers`） */
+  numberCheck: {
+    section: '编号检查',
+    show: '在页面上标出',
+    scanning: '已查 {done} / {total} 页…',
+    none: '没有发现校验位不对的编号',
+    failedPages: '有 {n} 页没有查成',
+    kinds: { container: '箱号', awb: '空运单号' },
+    /** 页面上虚线框的悬停说明 */
+    hint: '{kind} {text} 的校验位应为 {digit}。',
+    item: '第 {page} 页：{kind} {text}，校验位应为 {digit}',
+  },
+  /** 解散组件（`comp.dissolve`） */
+  dissolve: {
+    done: '已解散 {n} 个组件，Ctrl+Z 撤销',
+    keptWhole: '已解散 {n} 个组件，其中 {kept} 个拆不开、留成了内容组，Ctrl+Z 撤销',
+    locked: '组件锁定着，先解锁再解散',
+    hidden: '先把藏起来的组件显示出来再解散',
+    overlayOnly: '这一页只能添加内容，无法解散原有的组件',
   },
   templates: {
     newTitle: '新建 PDF',

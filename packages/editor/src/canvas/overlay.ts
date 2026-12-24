@@ -8,9 +8,9 @@ import { TRANSFORM_HANDLE_SIZE } from '../tools/transformTool';
 import { rulerTicks } from './rulers';
 
 /**
- * 叠加层（Canvas 2D）：选择框、控制点、框选矩形、拖动预览、标尺、识别文字的查找高亮、套打字段的框和填写顺序
- * 徽章，网格、参考线、吸住时的对齐线和等距标注、拖动时光标旁的数。全部按屏幕像素绘制，不随文档缩放改变线宽和
- * 控制点大小。
+ * 叠加层（Canvas 2D）：选择框、控制点、框选矩形、拖动预览、标尺、识别文字的查找高亮、编号检查的虚线框、套打
+ * 字段的框和填写顺序徽章，网格、参考线、吸住时的对齐线和等距标注、拖动时光标旁的数。全部按屏幕像素绘制，不随
+ * 文档缩放改变线宽和控制点大小。
  * 这里只画，不算：场景由 CanvasController 组装。
  */
 export interface OverlayScene {
@@ -28,6 +28,8 @@ export interface OverlayScene {
   readonly ocrMatches: readonly (readonly Point[])[];
   /** 其中当前的那一处（另外描边）；没有时为 null */
   readonly ocrFocus: readonly Point[] | null;
+  /** 校验位不对的箱号、空运单号：屏幕坐标的四点框（虚线框）。没有时可以不给 */
+  readonly numberMarks?: readonly (readonly Point[])[];
   /** 悬停对象 */
   readonly hover: Rect | null;
   /** 选中对象各自的矩形（多选时画细线） */
@@ -150,6 +152,8 @@ export function badgeRect(corner: Point, number: number): Rect {
 
 /** 参考线（青）、对齐线和等距标注（品红）、网格线：《交互设计》8。调色板里没有这几种颜色，先写在这里 */
 const GUIDE_COLOR = '#00b8d9';
+/** 编号检查的虚线框（橙）。调色板里没有，先写在这里 */
+const NUMBER_COLOR = '#ff8c00';
 const SNAP_COLOR = '#e6007e';
 const GRID_MINOR = 'rgba(0, 0, 0, 0.09)';
 const GRID_MAJOR = 'rgba(0, 0, 0, 0.2)';
@@ -206,6 +210,8 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, scene: OverlayScene):
     ctx.stroke();
     ctx.lineWidth = 1;
   }
+
+  if (scene.numberMarks?.length) drawNumberMarks(ctx, scene.numberMarks);
 
   // 套打字段的框
   for (const field of scene.fields) {
@@ -628,6 +634,22 @@ function drawGap(ctx: CanvasRenderingContext2D, gap: GapMark): void {
 function tracePolygon(ctx: CanvasRenderingContext2D, points: readonly Point[]): void {
   ctx.beginPath();
   addPolygon(ctx, points);
+}
+
+/** 校验位不对的编号：橙色虚线框，斜着的字照着斜。 */
+function drawNumberMarks(
+  ctx: CanvasRenderingContext2D,
+  quads: readonly (readonly Point[])[],
+): void {
+  ctx.strokeStyle = NUMBER_COLOR;
+  ctx.lineWidth = 1.5;
+  ctx.setLineDash([4, 3]);
+  for (const quad of quads) {
+    tracePolygon(ctx, quad);
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  ctx.lineWidth = 1;
 }
 
 /** 往现在的路径里加一个闭合的多边形。 */

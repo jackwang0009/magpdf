@@ -459,7 +459,7 @@ impl ComponentSpec {
 
     /// 画出来的内容：可以写占位符的，占位符换成 `vars`（`None` 时按页面上的序号组件），`{{`、`}}` 换成单个花括号；
     /// 别的原样。参数已经通过检查。
-    fn drawn_content(
+    pub(crate) fn drawn_content(
         &self,
         page: &Page<'_>,
         vars: Option<&Vars>,

@@ -96,7 +96,9 @@ import { requestDelete } from '../store/deleteRequest';
 import { findObject, newTextStyle } from '../store/editorStore';
 import type { DocumentState, EditorState, EditorStore, Placement } from '../store/editorStore';
 import { explodableSelection, explodeForm } from '../store/formExplode';
+import { dissolveComponents } from '../store/dissolve';
 import { groupSelection, ungroupSelection } from '../store/grouping';
+import { currentNumberPage, numberAt, numberHint } from '../store/numberCheck';
 import {
   addBlockedByPage,
   addBlockedReason,
@@ -510,6 +512,15 @@ export class CanvasController {
     return this.frameHandle === null && this.pendingVisibleTiles === 0;
   }
 
+  /** 现在看得见的页（页序号，从小到大）：后台按页查的先查它们。画布没有尺寸时是空的。 */
+  get visiblePageIndexes(): readonly number[] {
+    const view = this.document?.view;
+    if (!view || !this.shown) return [];
+    const height = this.viewport.height / cssPxPerPt(view.zoom);
+    const [first, last] = this.layout.visiblePages(view.y, view.y + height);
+    return Array.from({ length: last - first }, (_, index) => first + index);
+  }
+
   /** 正在进行的拖动预览（方案 3.2）；没有时是 null。 */
   get dragPreview(): DragPreviewInfo | null {
     return this.dragLayers ? this.describeDrag(this.dragLayers) : null;
@@ -594,6 +605,14 @@ export class CanvasController {
     if (id === null || this.transforming) return;
     this.commitTextEdit();
     explodeForm(this.store, this.documentId, id, this.editor);
+  }
+
+  /** 解散选中的组件（编辑菜单、画布右键菜单）。写着的字先交掉；做不了时菜单上本来是灰的。 */
+  dissolveSelection(): void {
+    if (this.transforming) return;
+    this.commitTextEdit();
+    const selection = this.document?.selection ?? [];
+    dissolveComponents(this.store, this.documentId, selection, this.editor);
   }
 
   /**
@@ -1065,6 +1084,9 @@ export class CanvasController {
         return true;
       case 'object.explodeForm':
         this.explodeSelection();
+        return true;
+      case 'object.dissolve':
+        this.dissolveSelection();
         return true;
       case 'object.clipWithShape':
         this.clipSelection();
@@ -1642,6 +1664,7 @@ export class CanvasController {
       pages: pageRects.map((r) => docRectToScreen(view, r)),
       ocrMatches: ocr.matches,
       ocrFocus: ocr.focus,
+      numberMarks: this.numberMarkQuads(view, placed),
       hover: hoverRect,
       // 自由变换、斜切时画跟着变的框，平时的选框不画
       selected: transform.frame ? [] : outlined,
@@ -2005,6 +2028,17 @@ export class CanvasController {
     else if (done >= open.length) this.sayOrder(format(t.field.orderDone, { count: open.length }));
     else this.sayOrder(format(t.field.orderNext, { n: done + 1 }));
     this.invalidate();
+  }
+
+  /** 看得见的各页上要用虚线框标出的编号（校验位不对的箱号、空运单号），屏幕坐标的四点框。 */
+  private numberMarkQuads(view: ViewState, placed: readonly PagePlacement[]): Point[][] {
+    const doc = this.document;
+    if (!doc || !this.store.getState().viewAids.markNumbers) return [];
+    return placed.flatMap(({ page, docRect }) =>
+      (currentNumberPage(doc, page)?.numbers ?? []).map((number) =>
+        number.quad.map(([x, y]) => docToScreen(view, { x: docRect.x + x, y: docRect.y + y })),
+      ),
+    );
   }
 
   /** 识别面板里查找命中的行，换成屏幕坐标的四点框。 */
@@ -3972,10 +4006,19 @@ export class CanvasController {
   private updateCursor(): void {
     const cursor = this.currentCursor();
     this.setCursor(cursor);
-    // 悬在缩放控制点上、宽高只能一起改时说为什么
+    // 悬在缩放控制点上、宽高只能一起改时说为什么；停在编号检查的虚线框上时说校验位应为几
     const resizing = cursor.endsWith('-resize') && !GUIDE_CURSORS.has(cursor);
-    const hint = resizing ? this.uniformHint() : '';
+    const hint = resizing ? this.uniformHint() : this.numberHover();
     if (this.overlayCanvas.title !== hint) this.overlayCanvas.title = hint;
+  }
+
+  /** 光标停在编号检查的虚线框上时的说明（框只画在叠加层上，不挡点击）；没停在上面、按着鼠标时是空的。 */
+  private numberHover(): string {
+    const screen = this.pointerDown ? null : this.hoverScreen;
+    if (!screen || !this.store.getState().viewAids.markNumbers) return '';
+    const hit = this.layout.pageAtPoint(screenToDoc(this.view, screen));
+    const number = hit ? numberAt(this.document, hit.index, hit.local) : undefined;
+    return number ? numberHint(number) : '';
   }
 
   private uniformHint(): string {

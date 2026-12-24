@@ -6,6 +6,9 @@
  */
 export type { AboutInfo } from './generated/AboutInfo';
 export type { BarcodeProblem } from './generated/BarcodeProblem';
+export type { BarcodeRead } from './generated/BarcodeRead';
+export type { BarcodeReadParams } from './generated/BarcodeReadParams';
+export type { BarcodeReadProblem } from './generated/BarcodeReadProblem';
 export type { BarcodeSymbology } from './generated/BarcodeSymbology';
 export type { BatchCheckParams } from './generated/BatchCheckParams';
 export type { BatchCheckResult } from './generated/BatchCheckResult';
@@ -29,6 +32,8 @@ export type { CompPlaceResult } from './generated/CompPlaceResult';
 export type { CompSetFieldParams } from './generated/CompSetFieldParams';
 export type { CompSetTabOrderParams } from './generated/CompSetTabOrderParams';
 export type { CompUpdateParams } from './generated/CompUpdateParams';
+export type { CompDissolveParams } from './generated/CompDissolveParams';
+export type { CompDissolveResult } from './generated/CompDissolveResult';
 export type { ComponentInfo } from './generated/ComponentInfo';
 export type { ConfigureParams } from './generated/ConfigureParams';
 export type { ComponentParamValue } from './generated/ComponentParamValue';
@@ -231,3 +236,8 @@ export type { TileFetchResult } from './generated/TileFetchResult';
 export type { TileLayer } from './generated/TileLayer';
 export type { TileReady } from './generated/TileReady';
 export type { ZOrderOp } from './generated/ZOrderOp';
+export type { NumberKind } from './generated/NumberKind';
+export type { ReadBarcode } from './generated/ReadBarcode';
+export type { TextCheckNumbersParams } from './generated/TextCheckNumbersParams';
+export type { WrongNumber } from './generated/WrongNumber';
+export type { WrongNumbers } from './generated/WrongNumbers';

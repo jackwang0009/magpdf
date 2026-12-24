@@ -56,6 +56,8 @@ import type { ToolId } from '../tools/tools';
 import { DEFAULT_VIEW } from '../view/viewState';
 import type { ViewState } from '../view/viewState';
 import type { ComponentPanelMode, PanelId, WorkspaceId } from '../workspace/workspaceTypes';
+import type { BarcodeReadEntry } from './barcodeReads';
+import type { NumberPageEntry } from './numberCheck';
 import { STARTER_PANELS } from '../workspace/workspaceTypes';
 
 /**
@@ -126,6 +128,14 @@ export interface DocumentState {
   readonly colorEpoch?: number;
   /** 参考线，按页的编号记（`document/guides`）：只在这次打开有效，不写进文件、不进撤销、不算修改 */
   readonly guides?: GuideMap;
+  /** 选中过的对象里读出的条码（`barcode.read`，按对象 id）。对得上现在版本的才算数，见 `store/barcodeReads` */
+  readonly barcodeReads?: ReadonlyMap<string, BarcodeReadEntry>;
+  /** 按页查原有文字里编号的结果（`text.checkNumbers`，按页的身份），见 `store/numberCheck` */
+  readonly numberPages?: ReadonlyMap<number, NumberPageEntry>;
+  /** 引擎还没有编号检查这个功能：不查，信息面板也不出这一节 */
+  readonly numberCheckOff?: boolean;
+  /** 引擎还没有读条码这个功能：属性面板里不出检查结果 */
+  readonly barcodeReadOff?: boolean;
 }
 
 /** 这份文档为什么做不了优化保存（已签名、加了密），可以直接显示；做得了是 undefined。 */
@@ -428,6 +438,14 @@ export interface EditorState {
   setOcrAutoPaused(id: string, paused: boolean): void;
   /** 页面面板里选中这几页（去掉重复和不存在的页，排好序）。 */
   setPageSelection(id: string, pages: readonly number[]): void;
+  /** 记下一个对象读条码的结果。 */
+  setBarcodeRead(id: string, objectId: string, entry: BarcodeReadEntry): void;
+  /** 记下一页查编号的结果；`page` 是页的身份（`store/numberCheck` 的 `numberPageKey`）。 */
+  setNumberPage(id: string, page: number, entry: NumberPageEntry): void;
+  /** 引擎没有编号检查：这份文档不再查。 */
+  setNumberCheckOff(id: string): void;
+  /** 引擎没有读条码：这份文档不再读。 */
+  setBarcodeReadOff(id: string): void;
   /**
    * 页面的先后变了（删页）：换上新的页面列表 `pages`，按页序号记的状态跟着换过来。`page` 给出原来的第几页
    * 现在是第几页（删掉的为 null），`object` 给出对象 id 换成什么（删掉的页上的为 null）：选中、隐藏、锁定的
@@ -1105,6 +1123,28 @@ export function createEditorStore(): EditorStore {
             next.every((page, i) => doc.pageSelection?.[i] === page);
           return same ? doc : { ...doc, pageSelection: next };
         });
+      },
+
+      setBarcodeRead(id, objectId, entry) {
+        updateDocument(id, (doc) => ({
+          ...doc,
+          barcodeReads: new Map(doc.barcodeReads).set(objectId, entry),
+        }));
+      },
+
+      setNumberPage(id, page, entry) {
+        updateDocument(id, (doc) => ({
+          ...doc,
+          numberPages: new Map(doc.numberPages).set(page, entry),
+        }));
+      },
+
+      setNumberCheckOff(id) {
+        updateDocument(id, (doc) => (doc.numberCheckOff ? doc : { ...doc, numberCheckOff: true }));
+      },
+
+      setBarcodeReadOff(id) {
+        updateDocument(id, (doc) => (doc.barcodeReadOff ? doc : { ...doc, barcodeReadOff: true }));
       },
 
       remapPages(id, pages, page, object) {

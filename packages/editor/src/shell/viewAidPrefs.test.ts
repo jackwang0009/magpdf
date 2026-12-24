@@ -29,6 +29,7 @@ describe('记住的视图开关', () => {
       snap: false,
       snapTo: { page: false, objects: true, guides: false, grid: true },
       grid: { spacing: 2.5, subdivisions: 1 },
+      markNumbers: false,
     };
     saveViewAidPrefs(storage, aids);
     expect(loadViewAidPrefs(storage)).toEqual(aids);
