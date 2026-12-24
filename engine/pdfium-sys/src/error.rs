@@ -9,8 +9,10 @@ pub enum Error {
     Load(LoadError),
     #[error("页码越界：请求第 {index} 页，文档共 {count} 页")]
     PageIndex { index: usize, count: usize },
-    #[error("加载页面失败：{0:?}")]
-    LoadPage(LoadError),
+    /// 不带错误码：PDFium 只在打开文档时设错误码，加载页面失败时 `FPDF_GetLastError()` 给的是这个线程上一次别的
+    /// 系统调用剩下的数。
+    #[error("加载页面失败")]
+    LoadPage,
     #[error("创建 {width}x{height} 位图失败")]
     Bitmap { width: u32, height: u32 },
     #[error("渲染尺寸无效：{width}x{height}")]
@@ -33,7 +35,7 @@ pub enum Error {
     Io(#[from] std::io::Error),
 }
 
-/// `FPDF_GetLastError()` 的取值。
+/// 打开文档失败时 `FPDF_GetLastError()` 的取值。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoadError {
     Unknown,

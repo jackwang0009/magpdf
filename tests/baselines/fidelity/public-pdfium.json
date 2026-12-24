@@ -2,9 +2,9 @@
  "format": 1,
  "kind": "magpdf-fidelity-baseline",
  "meta": {
-  "cli_sha256": "a5b9585b0d67cb43f02c21959335048380b1ba98ae4a6e7d10c6452ccc4282f4",
-  "commit": "03da4568aa5a66096bf85addc11428c9c2739b91",
-  "generated": "2026-12-21T10:22:00+08:00",
+  "cli_sha256": "8bd833c3fbe8a5f5145e22ed6923f8b784c5397fb94d6e1d7b2fa74249b531db",
+  "commit": "db4160a27b60a970efa5fa86d700fe5fe8a0262a",
+  "generated": "2026-12-24T13:22:05+08:00",
   "machine": "JACK",
   "pdfium_dll_sha256": "28b9152a377f9ee33ac91bf29d086030e37e3b99884c8b4bceaa5753719a75a8",
   "pdfium_version": "159.0.8138.0"
@@ -75,7 +75,10 @@
   {"path": "bad_dict_keys.pdf", "status": "ok", "pages": [
    {"page": 1, "editable": true}
   ]},
-  {"path": "bad_page_type.pdf", "status": "crashed", "error": "子进程异常退出（0x80000003）", "pages": []},
+  {"path": "bad_page_type.pdf", "status": "ok", "pages": [
+   {"page": 1, "editable": true},
+   {"page": 2, "editable": true}
+  ]},
   {"path": "bigtable_mini.pdf", "status": "ok", "pages": [
    {"page": 1, "editable": true}
   ]},
@@ -212,7 +215,7 @@
   {"path": "bug_2132.pdf", "status": "ok", "pages": [
    {"page": 1, "editable": true}
   ]},
-  {"path": "bug_216.pdf", "status": "error", "error": "第 1 页：加载页面失败：Other(0)", "pages": []},
+  {"path": "bug_216.pdf", "status": "error", "error": "第 1 页：加载页面失败", "pages": []},
   {"path": "bug_298.pdf", "status": "error", "error": "打开文档失败：Format", "pages": []},
   {"path": "bug_306123.pdf", "status": "ok", "pages": [
    {"page": 1, "editable": true}
@@ -318,7 +321,7 @@
   {"path": "bug_517126568.pdf", "status": "ok", "pages": [
    {"page": 1, "editable": true}
   ]},
-  {"path": "bug_544880.pdf", "status": "error", "error": "第 1 页：加载页面失败：Other(0)", "pages": []},
+  {"path": "bug_544880.pdf", "status": "error", "error": "第 1 页：加载页面失败", "pages": []},
   {"path": "bug_547706.pdf", "status": "ok", "pages": [
    {"page": 1, "editable": true}
   ]},
@@ -498,7 +501,7 @@
   {"path": "docmdp.pdf", "status": "ok", "pages": [
    {"page": 1, "editable": true}
   ]},
-  {"path": "document_aactions.pdf", "status": "error", "error": "第 2 页：加载页面失败：Other(0)", "pages": [
+  {"path": "document_aactions.pdf", "status": "error", "error": "第 2 页：加载页面失败", "pages": [
    {"page": 1, "editable": true}
   ]},
   {"path": "embedded_attachments.pdf", "status": "ok", "pages": [
@@ -652,9 +655,9 @@
    {"page": 1, "editable": true}
   ]},
   {"path": "linearized.pdf", "status": "ok", "pages": [
-   {"page": 1, "editable": false, "reason": "这一页的内容流没能完整解码"},
-   {"page": 2, "editable": false, "reason": "这一页的内容流没能完整解码"},
-   {"page": 3, "editable": false, "reason": "这一页的内容流没能完整解码"}
+   {"page": 1, "editable": true},
+   {"page": 2, "editable": true},
+   {"page": 3, "editable": true}
   ]},
   {"path": "linearized_bug_1055.pdf", "status": "ok", "pages": [
    {"page": 1, "editable": true},
@@ -692,7 +695,7 @@
    {"page": 1, "editable": true},
    {"page": 2, "editable": true}
   ]},
-  {"path": "named_dests_old_style.pdf", "status": "error", "error": "第 2 页：加载页面失败：Other(0)", "pages": [
+  {"path": "named_dests_old_style.pdf", "status": "error", "error": "第 2 页：加载页面失败", "pages": [
    {"page": 1, "editable": true}
   ]},
   {"path": "named_dests_old_style_indirect.pdf", "status": "ok", "pages": [
@@ -995,7 +998,7 @@
   {"path": "two_signatures.pdf", "status": "ok", "pages": [
    {"page": 1, "editable": true}
   ]},
-  {"path": "unsupported_feature.pdf", "status": "error", "error": "第 2 页：加载页面失败：Other(0)", "pages": [
+  {"path": "unsupported_feature.pdf", "status": "error", "error": "第 2 页：加载页面失败", "pages": [
    {"page": 1, "editable": true}
   ]},
   {"path": "uri_action.pdf", "status": "ok", "pages": [

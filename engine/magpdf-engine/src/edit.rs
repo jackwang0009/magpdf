@@ -4774,7 +4774,7 @@ mod tests {
         let mut session = Session::from_document(&lib, doc);
         assert!(matches!(
             session.check_fidelity(1),
-            Err(EditError::Pdfium(pdfium_sys::Error::LoadPage(_)))
+            Err(EditError::Pdfium(pdfium_sys::Error::LoadPage))
         ));
     }
 

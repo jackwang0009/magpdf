@@ -313,7 +313,7 @@ impl<'lib> Document<'lib> {
         let handle =
             unsafe { raw::FPDFPage_New(self.handle, idx, f64::from(width), f64::from(height)) };
         if handle.is_null() {
-            return Err(Error::LoadPage(LoadError::last()));
+            return Err(Error::LoadPage);
         }
         for page in self.kept.borrow_mut().iter_mut() {
             if page.index >= index {
@@ -428,7 +428,7 @@ impl<'lib> Document<'lib> {
         // SAFETY: handle 有效，idx 已检查在范围内，size 是有效的输出位置。
         let ok = unsafe { raw::FPDF_GetPageSizeByIndexF(self.handle, idx, &mut size) };
         if ok == 0 {
-            return Err(Error::LoadPage(LoadError::last()));
+            return Err(Error::LoadPage);
         }
         Ok((size.width, size.height))
     }
@@ -527,7 +527,7 @@ impl<'lib> Document<'lib> {
         // SAFETY: handle 有效，index 已检查在范围内。
         let handle = unsafe { raw::FPDF_LoadPage(self.handle, idx) };
         if handle.is_null() {
-            return Err(Error::LoadPage(LoadError::last()));
+            return Err(Error::LoadPage);
         }
         // SAFETY: handle 是刚由 FPDF_LoadPage 返回的有效页面句柄，归 Page 所有。
         Ok(unsafe { Page::from_raw(handle, self) })
@@ -551,7 +551,7 @@ impl<'lib> Document<'lib> {
         unsafe {
             let handle = raw::FPDF_LoadPage(self.handle, idx);
             if handle.is_null() {
-                return Err(Error::LoadPage(LoadError::last()));
+                return Err(Error::LoadPage);
             }
             let mut box_ = raw::FS_RECTF {
                 left: 0.0,

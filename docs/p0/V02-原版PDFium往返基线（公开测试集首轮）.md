@@ -169,7 +169,7 @@ JSON、表格、差异图和保存后的 PDF 都在 `tests/out/`（`public-calib
 
 ### 6.2 工具问题
 
-- 页加载失败的错误码显示为 `Other(0)`：`FPDF_LoadPage` 失败后 `FPDF_GetLastError` 返回 0，信息量为零，后续可在 `pdfium-sys` 里为"页加载失败"单独定义错误。
+- 页加载失败的错误码显示为 `Other(0)`：`FPDF_LoadPage` 失败后 `FPDF_GetLastError` 返回 0，信息量为零，后续可在 `pdfium-sys` 里为"页加载失败"单独定义错误。（2026-12-24 做了：不再带错误码，只写“加载页面失败”。）
 - `image_pattern_colorspace.pdf`（仅在 PDFium main 分支存在）在 main 版本上渲染即崩溃；8138 没有该文件，本轮未计入。升级 PDFium 时要重新跑。
 - 隔离模式每个文件起一个子进程并各自初始化 PDFium，小文件场景下进程开销大于处理本身（346 个文件 4 jobs 仍只要 4 s，暂可接受）。
 - 自动归因只看对象统计、字符位置和填充/描边颜色，分不清 CMYK/ICC/Pattern 三种颜色丢失，也看不出软蒙版、叠印；这些要靠 `--save-dir` 的内容流人工看。

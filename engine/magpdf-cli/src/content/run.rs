@@ -489,7 +489,7 @@ fn probe_page(doc: &Document<'_>, index: usize) -> PageWork {
                 .collect();
             w.objects = page.object_count();
         }
-        Err(e) => w.error = Some(format!("PDFium 加载页面失败：{e}")),
+        Err(e) => w.error = Some(format!("PDFium：{e}")),
     }
     w
 }
