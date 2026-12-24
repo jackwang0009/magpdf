@@ -12,6 +12,8 @@
 //!   交给界面的 `DocInfo` 带 `template`，我的模板的标题换成“名称.pdf”（[`crate::template_docs`]）；编辑模板时界面发的
 //!   `doc.save` 由主进程经手。
 //! - 命令 `open_document_dialog`：主进程弹“打开”对话框，用户选了文件就交给引擎打开。界面拿不到任意路径。
+//! - 命令 `recent_documents`、`open_recent`、`recent_document_remove`、`recent_templates`：最近打开的文档、最近用过的
+//!   模板（[`crate::recent`]）。打开、另存为成功、从模板新建成功时主进程记下来；界面只拿到编号、文件名和所在文件夹。
 //! - 命令 `overlay_pick_base`、`overlay_base_page`、`overlay_create`：套打模板的底图（方案 10.6）。主进程弹对话框选底图
 //!   文件（PDF 或图片），路径一直记在主进程手里；看别的页、做成套打草稿都是请引擎读这个文件（`overlay.basePage`、
 //!   `doc.createOverlay`，这两个方法界面不能直接调）。
@@ -104,6 +106,7 @@ use crate::optimize;
 use crate::original_image;
 use crate::password::{PasswordRequest, Passwords, Secret};
 use crate::printing::{self, PrintSpool};
+use crate::recent::{self, Recent};
 use crate::save_location::{document_file_name, document_stem, start_beside};
 use crate::settings::{Settings, SettingsFile, SettingsPatch};
 use crate::shared_templates;
@@ -182,6 +185,8 @@ pub(crate) struct Shell {
     pub(crate) previews: PreviewCache,
     /// 开着的共享模板打开时的大小、修改时间。
     pub(crate) stamps: Stamps,
+    /// 最近打开的文档、最近用过的模板（[`crate::recent`]）。
+    pub(crate) recent: Recent,
     /// 改模板库、共享文件夹的事一次只做一件。
     pub(crate) template_changes: tokio::sync::Mutex<()>,
     /// 发事件用，窗口建好（`setup`）时记下。
@@ -241,6 +246,8 @@ impl Shell {
     ) -> Result<DocInfo, RpcError> {
         self.note_path(path);
         if let Some(open) = self.find_open(path) {
+            // 已经开着又打开一次，也提到最近打开的最前
+            self.recent.add_document(&open);
             return Ok(open);
         }
         // 共享模板：读之前记下大小和修改时间。从自动备份打开的照原来记的（备份是按那时的内容改的）
@@ -260,6 +267,8 @@ impl Shell {
         if let Some(stamp) = stamp {
             self.stamps.set(path, stamp);
         }
+        // 打开成功记进最近打开的文档（草稿、模板不记）。引擎重启后接回来的走 `request_open`，不经过这里
+        self.recent.add_document(&info);
         Ok(info)
     }
 
@@ -278,7 +287,7 @@ impl Shell {
 
     /// 登记成私密串：以后日志里出现这个路径、文件名都会被换掉（方案 13.4）。我的模板的文件都叫 `template.pdf`：只登记
     /// 整条路径和模板名，不然日志里凡是“template”都被换掉。
-    fn note_path(&self, path: &Path) {
+    pub(crate) fn note_path(&self, path: &Path) {
         match self.templates.template_at(path) {
             Some((_, name)) => {
                 let scrubber = magpdf_diag::scrub::global();
@@ -412,6 +421,7 @@ impl Shell {
         // 别的路已经打开了它（比如另存到了这个文件上）：切过去就行，这个密码没验过，不记
         if let Some(open) = self.find_open(&waiting.path) {
             self.passwords.remove(token);
+            self.recent.add_document(&open);
             return Ok(open);
         }
         // C 字符串里不能有 NUL，这样的密码一定不对
@@ -695,7 +705,7 @@ async fn read_stamp(path: &Path) -> Option<Stamp> {
 }
 
 /// 现在的 Unix 毫秒数。
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
@@ -1055,6 +1065,10 @@ async fn create_document(
     let opened = shell.open(&draft.path).await?;
     // 要密码的草稿也留着：问到密码再打开它，用户不开了才删
     draft.keep();
+    // 记下最近用过的模板（要密码、先开密码框的也算）
+    if let Some(id) = &template_id {
+        shell.recent.add_template(id);
+    }
     Ok(opened.document())
 }
 
@@ -1148,6 +1162,9 @@ fn check_new_document(
     })
 }
 
+/// 测试时由这个环境变量指定另存到哪里，不弹系统对话框。
+const SAVE_AS_ENV: &str = "MAGPDF_SAVE_AS";
+
 /// 弹“另存为”对话框（系统对话框自己会问要不要覆盖已有的文件）；用户选好了记下那个地方，返回 `true`，
 /// 界面准备好了（保存时要写的识别文字层写好了）再调 [`save_to_chosen_path`] 存；取消返回 `false`。
 /// 没写扩展名时补上 `.pdf`。路径不交给界面。
@@ -1158,15 +1175,21 @@ async fn choose_save_path(
     doc_id: u32,
 ) -> Result<bool, RpcError> {
     let (pin, current) = shell.pin(doc_id)?;
-    let dialog = rfd::AsyncFileDialog::new()
-        .set_title("另存为")
-        .add_filter("PDF 文档", &["pdf"])
-        .set_file_name(document_file_name(&current))
-        .set_parent(&window);
-    let Some(file) = start_beside(dialog, &current).save_file().await else {
+    let chosen = match std::env::var_os(SAVE_AS_ENV).filter(|path| !path.is_empty()) {
+        Some(path) => Some(PathBuf::from(path)),
+        None => {
+            let dialog = rfd::AsyncFileDialog::new()
+                .set_title("另存为")
+                .add_filter("PDF 文档", &["pdf"])
+                .set_file_name(document_file_name(&current))
+                .set_parent(&window);
+            let file = start_beside(dialog, &current).save_file().await;
+            file.map(|file| file.path().to_path_buf())
+        }
+    };
+    let Some(mut path) = chosen else {
         return Ok(false);
     };
-    let mut path = file.path().to_path_buf();
     if path.extension().is_none() {
         path.set_extension("pdf");
     }
@@ -1208,6 +1231,10 @@ async fn save_to_chosen_path(
         .map_err(|e| ErrorCode::Internal.error_with(format!("doc.save 的返回值看不懂：{e}")))?;
     // 记着的文档马上指向新地方（`doc.saved` 事件可能还没处理到），界面这时去问 `open_documents` 也对得上
     shell.moved(doc_id, &saved.path, &saved.title);
+    // 另存为成功：新地方记进最近打开的文档（存进共享模板文件夹的算模板，不记）
+    if let Some(doc) = shell.docs().into_iter().find(|doc| doc.doc_id == doc_id) {
+        shell.recent.add_document(&doc);
+    }
     let target = PathBuf::from(&saved.path);
     if let Some(previous) = previous.filter(|previous| path_key(previous) != path_key(&target)) {
         shell.stamps.remove(&previous);
@@ -1962,6 +1989,7 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
         held: HeldList::new(&recovery_dir),
         previews: PreviewCache::new(&dirs.local),
         stamps,
+        recent: Recent::new(&dirs.local),
         template_changes: tokio::sync::Mutex::new(()),
         app: OnceLock::new(),
     };
@@ -1980,6 +2008,10 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
         .invoke_handler(tauri::generate_handler![
             engine_request,
             open_document_dialog,
+            recent::recent_documents,
+            recent::open_recent,
+            recent::recent_document_remove,
+            recent::recent_templates,
             choose_save_path,
             save_to_chosen_path,
             settings_get,
@@ -2060,6 +2092,8 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
             let shell = app.state::<Shell>();
             shell.jobs.cancel_all();
             tauri::async_runtime::block_on(shell.supervisor.shutdown());
+            // 排着队还没写的最近使用记录写完
+            shell.recent.flush();
             // 还没输密码的新草稿（从有密码的模板新建、没答就退出了）删掉；崩溃恢复来的记在恢复清单里，留着
             let mut held_paths = Vec::new();
             for waiting in shell.passwords.drain() {

@@ -216,6 +216,7 @@ export function SeamSealDialog({
     editor.placeSeamSeal(request, {
       done: ({ pages }) => {
         const state = editorStore.getState();
+        state.noteComponentUsed('seamseal');
         state.setStatusMessage(format(t.seam.done, { n: pages }));
         // 画布翻到（已经在的话就停在）第一个盖的页，那一页上的那一条由修改入口选中
         const first = request.pages[0];

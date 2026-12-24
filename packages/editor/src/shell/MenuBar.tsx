@@ -27,7 +27,14 @@ import { allowedWhileTransforming, defaultShortcutMap } from '../tools/shortcuts
 import type { WorkspaceId } from '../workspace/workspaceTypes';
 import { WORKSPACE_IDS, workspaceLabel } from '../workspace/workspaces';
 import { useEditorHost } from './editorHost';
+import type { RecentDocument } from './editorHost';
 import { pageAbilities, selectedPages } from './pageActions';
+import {
+  RECENT_MENU_LIMIT,
+  recentFullPath,
+  recentMenuLabels,
+  useRecentDocuments,
+} from './recentDocuments';
 import { useShellCommands } from './shellContext';
 
 interface MenuItem {
@@ -42,8 +49,10 @@ interface MenuItem {
   /** 悬停时说的话，比如灰着的原因 */
   readonly title?: string;
   readonly separator?: boolean;
-  /** 子菜单（对象 → 变换、对齐） */
+  /** 子菜单（对象 → 变换、对齐；文件 → 最近打开的文档） */
   readonly submenu?: readonly MenuItem[];
+  /** 不是命令的项目（最近打开的文档）：点了做什么 */
+  readonly onRun?: () => void;
 }
 
 interface Menu {
@@ -66,6 +75,20 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
   const [open, setOpen] = useState<string | null>(null);
   const [openSub, setOpenSub] = useState<string | null>(null);
   const barRef = useRef<HTMLElement>(null);
+  // 最近打开的文档：文件菜单展开时读，读到之前是 null
+  const recents = useRecentDocuments();
+  const [recentList, setRecentList] = useState<readonly RecentDocument[] | null>(null);
+  useEffect(() => {
+    if (open !== 'file' || !recents) return undefined;
+    let alive = true;
+    const show = (list: readonly RecentDocument[]) => {
+      if (alive) setRecentList(list);
+    };
+    recents.list().then(show, () => show([]));
+    return () => {
+      alive = false;
+    };
+  }, [open, recents]);
   // 撤销记录在引擎里：只有引擎打开的文档能撤销、能保存，模拟文档不能
   const host = useEditorHost();
   const activeDocumentId = useEditorStore((s) => s.activeDocumentId);
@@ -302,6 +325,30 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
     },
   ];
 
+  /** 文件 → 最近打开的文档：一条都没有（或还没读到）时整项灰着。 */
+  const recentMenu = (): MenuItem[] => {
+    if (!recents) return [];
+    const entries = (recentList ?? []).slice(0, RECENT_MENU_LIMIT);
+    const labels = recentMenuLabels(entries);
+    return [
+      {
+        id: 'openRecent',
+        label: t.menuItems.openRecent,
+        disabled: entries.length === 0,
+        submenu: [
+          ...entries.map((entry, index): MenuItem => ({
+            id: `recent-${entry.id}`,
+            label: labels[index] ?? entry.name,
+            title: recentFullPath(entry),
+            onRun: () => void recents.open(entry.id),
+          })),
+          { id: 'recentSep', label: '', separator: true },
+          { id: 'clearRecent', label: t.start.clear, onRun: () => void recents.remove() },
+        ],
+      },
+    ];
+  };
+
   const menus: Menu[] = [
     {
       id: 'file',
@@ -317,6 +364,7 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
             ] satisfies MenuItem[])),
         { id: 'sep1', label: '', separator: true },
         { id: 'open', label: t.menuItems.open, command: 'file.open' },
+        ...recentMenu(),
         { id: 'close', label: t.menuItems.close, action: 'closeDocument', command: 'file.close' },
         { id: 'sep2', label: '', separator: true },
         { id: 'save', label: t.menuItems.save, command: 'file.save', disabled: !canSave },
@@ -762,6 +810,8 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
   const show = (id: string | null) => {
     setOpen(id);
     setOpenSub(null);
+    // 文件菜单每次展开都重新读最近打开的文档
+    if (id === 'file') setRecentList(null);
   };
 
   /** 变换中不能做的命令灰着。 */
@@ -772,6 +822,10 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
   const run = (item: MenuItem) => {
     setOpen(null);
     if (isDisabled(item)) return;
+    if (item.onRun) {
+      item.onRun();
+      return;
+    }
     if (item.workspace) {
       if (item.workspace !== workspace) commands.applyWorkspace(item.workspace);
       return;
@@ -849,8 +903,9 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
 
   /** 子菜单：指针移上去、点一下、按右方向键打开；左方向键、Esc 收起，焦点回到父项。 */
   const submenu = (item: MenuItem, items: readonly MenuItem[]) => {
-    const opened = openSub === item.id;
+    const opened = openSub === item.id && !item.disabled;
     const expand = (focus: boolean, wrap: HTMLElement) => {
+      if (item.disabled) return;
       flushSync(() => setOpenSub(item.id));
       if (focus) wrap.querySelector<HTMLButtonElement>('.mg-submenu button:enabled')?.focus();
     };
@@ -858,7 +913,7 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
       <div
         key={item.id}
         className="mg-submenu-wrap"
-        onPointerEnter={() => setOpenSub(item.id)}
+        onPointerEnter={() => setOpenSub(item.disabled ? null : item.id)}
         onKeyDown={(event) => {
           const wrap = event.currentTarget;
           if (event.key === 'ArrowRight') expand(true, wrap);
@@ -877,6 +932,7 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
           aria-haspopup="menu"
           aria-expanded={opened}
           className="mg-menu-item"
+          disabled={item.disabled}
           onClick={(event) => expand(event.detail === 0, event.currentTarget.parentElement!)}
         >
           <span className="mg-menu-check" />
@@ -886,7 +942,11 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
           </span>
         </button>
         {opened ? (
-          <div className="mg-menu-popup mg-submenu" role="menu" aria-label={item.label}>
+          <div
+            className={`mg-menu-popup mg-submenu${item.id === 'openRecent' ? ' mg-recent-menu' : ''}`}
+            role="menu"
+            aria-label={item.label}
+          >
             {items.map((child) => entry(child))}
           </div>
         ) : null}

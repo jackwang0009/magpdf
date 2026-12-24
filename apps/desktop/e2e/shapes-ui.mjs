@@ -304,6 +304,8 @@ try {
   const dropAt = await pageToScreen(page, 40, 300);
   await page
     .locator('.mg-comp-item', { has: page.locator('.mg-comp-name', { hasText: /^线条$/ }) })
+    // 前面画过线条，“最近使用”里也有一个
+    .first()
     .dragTo(overlay, { targetPosition: { x: dropAt.x - box.x, y: dropAt.y - box.y } });
   await editSettled(page, 9, '拖进线条');
   const card = await newObject(page, '拖进来的线被选中', rect.id);

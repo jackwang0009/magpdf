@@ -328,7 +328,7 @@ try {
     await library.waitFor({ state: 'hidden' });
 
     // 盖骑缝章
-    await page.locator('button.mg-comp-item[aria-haspopup="dialog"]').click();
+    await page.locator('button.mg-comp-item[aria-haspopup="dialog"]').first().click();
     const seam = page.getByRole('dialog', { name: '骑缝章', exact: true });
     await button(seam, lockedName).click();
     const unlock = passwordDialog(page, `输入「${sealName}」的密码`);

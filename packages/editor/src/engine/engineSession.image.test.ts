@@ -137,4 +137,15 @@ describe('EngineSession：图片、印章、签名', () => {
       format(t.components.imageTooLarge, { n: MAX_IMAGE_FILE_BYTES / (1024 * 1024) }),
     );
   });
+
+  it('放成了才调 placed：读不了的文件没放成，不调', async () => {
+    const { editor, placedImages } = await attached();
+    const placed = vi.fn<() => void>();
+    const huge = new File(['x'], 'huge.png');
+    Object.defineProperty(huge, 'size', { value: MAX_IMAGE_FILE_BYTES + 1 });
+    editor.placeImage!(0, huge, { x: 30, y: 40 }, 'seal', placed);
+    editor.placeImage!(0, new File(['seal'], 'seal.png'), { x: 50, y: 60 }, 'seal', placed);
+    await placedImages(1);
+    expect(placed).toHaveBeenCalledTimes(1);
+  });
 });

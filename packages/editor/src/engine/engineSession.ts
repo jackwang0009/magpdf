@@ -222,6 +222,8 @@ import type {
   PasswordHost,
   PasswordRequest,
   PrintHost,
+  RecentDocument,
+  RecentHost,
   RecoverableDocument,
   RecoveryHost,
   RegionImage,
@@ -324,6 +326,16 @@ export interface TemplateLibraryCommands {
   readonly importDropped?: (files: readonly File[]) => Promise<HostTemplateImport>;
 }
 
+/** “最近打开的文档”的主进程命令。给了它，启动页上才有列表，“文件”菜单里才有“最近打开的文档”。 */
+export interface RecentCommands {
+  /** `recent_documents` */
+  readonly documents: () => Promise<RecentDocument[]>;
+  /** `open_recent`：和“打开”对话框一样，有打开密码的返回 null，主进程另发要密码的事件 */
+  readonly open: (id: string) => Promise<DocInfo | null>;
+  /** `recent_document_remove`：不给编号是全部清空；返回剩下的列表 */
+  readonly remove: (id?: string) => Promise<RecentDocument[]>;
+}
+
 /** 主进程处理完一批拖进窗口的文件的结果（{@link EngineSessionOptions.openDroppedFiles}）。 */
 export interface DroppedFilesOutcome {
   /** 打开了的文档，按拖进来的先后；本来就开着的也在里面 */
@@ -351,6 +363,10 @@ export interface EngineSessionOptions {
   ) => Promise<HostTemplateEntry>;
   /** 管理模板的主进程命令，见 {@link TemplateLibraryCommands} */
   readonly templateLibrary?: TemplateLibraryCommands;
+  /** `recent_templates`：最近从它们新建过文档的模板编号，新的在前 */
+  readonly recentTemplates?: () => Promise<readonly string[]>;
+  /** “最近打开的文档”的主进程命令，见 {@link RecentCommands} */
+  readonly recent?: RecentCommands;
   /**
    * 套打模板（方案 10.6）的三个主进程命令，三个都给了才有“新建套打模板…”。`pickOverlayBase`
    * （`overlay_pick_base`）：主进程弹对话框选空白单据的扫描件或 PDF，返回文件名和第一页的样子，用户取消时是
@@ -685,6 +701,8 @@ export class EngineSession implements EditorHost {
   readonly stampLibrary?: StampLibrary;
   readonly settings?: SettingsHost;
   readonly templates?: TemplateHost;
+  /** 最近打开过的文档（见 {@link EditorHost.recent}）。主进程没有这几条命令时没有。 */
+  readonly recent?: RecentHost;
   /** 套打模板（见 {@link EditorHost.overlay}）。三个主进程命令没有给全时没有。 */
   readonly overlay?: OverlayHost;
   readonly onExitRequest?: (listener: () => void) => () => void;
@@ -750,6 +768,19 @@ export class EngineSession implements EditorHost {
         ...(options.templateLibrary
           ? { library: this.templateLibrary(options.templateLibrary) }
           : {}),
+        ...(options.recentTemplates ? { recentTemplates: options.recentTemplates } : {}),
+      };
+    }
+    const { recent } = options;
+    if (recent) {
+      this.recent = {
+        documents: recent.documents,
+        open: async (id) => {
+          const info = await recent.open(id);
+          // 要密码的：问到密码再打开
+          if (info) await this.adopt(info);
+        },
+        remove: recent.remove,
       };
     }
     const { pickOverlayBase, overlayBasePage, createOverlay } = options;
@@ -2967,14 +2998,14 @@ export class EngineSession implements EditorHost {
         if (!document) feedback?.failed(t.host.cannotEdit);
         else this.deleteObjects(document, ids, options?.withSeamGroup === true, feedback);
       },
-      placeComponent: (page, kind, at, values, feedback) =>
-        on((document) => this.placeComponent(document, page, kind, at, values, feedback)),
-      placeImage: (page, file, at, kind) =>
-        on((document) => this.placeImage(document, page, file, at, kind ?? 'image')),
-      insertShape: (page, request, feedback) => {
+      placeComponent: (page, kind, at, values, feedback, placed) =>
+        on((document) => this.placeComponent(document, page, kind, at, values, feedback, placed)),
+      placeImage: (page, file, at, kind, placed) =>
+        on((document) => this.placeImage(document, page, file, at, kind ?? 'image', placed)),
+      insertShape: (page, request, feedback, placed) => {
         const document = this.documents.get(id);
         if (!document) feedback?.failed(t.host.cannotEdit);
-        else this.insertShape(document, page, request, feedback);
+        else this.insertShape(document, page, request, feedback, placed);
       },
       placeSeamSeal: (request, feedback) =>
         on((document) => this.placeSeamSeal(document, request, feedback)),
@@ -3306,6 +3337,7 @@ export class EngineSession implements EditorHost {
     at: Point,
     values?: Partial<ComponentValues>,
     feedback?: EditFeedback,
+    placed?: () => void,
   ): void {
     const page = document.pages[index];
     const back = page?.display && invertMatrix(page.display);
@@ -3335,6 +3367,7 @@ export class EngineSession implements EditorHost {
         );
         this.selectPlacedObject(document, document.pages.indexOf(page), result.compId);
         feedback?.done?.();
+        placed?.();
       }),
       feedback,
       [index],
@@ -3347,6 +3380,7 @@ export class EngineSession implements EditorHost {
     file: File,
     at: Point,
     kind: ImageKind,
+    placed?: () => void,
   ): void {
     const page = document.pages[index];
     if (!page) return;
@@ -3372,6 +3406,7 @@ export class EngineSession implements EditorHost {
           },
         );
         this.selectPlacedObject(document, document.pages.indexOf(page), result.compId);
+        placed?.();
       }),
       undefined,
       [index],
@@ -3387,6 +3422,7 @@ export class EngineSession implements EditorHost {
     index: number,
     request: ShapeRequest,
     feedback?: EditFeedback,
+    placed?: () => void,
   ): void {
     const page = document.pages[index];
     const paint = (hex: string | null, original: OriginalColor | undefined) =>
@@ -3427,6 +3463,7 @@ export class EngineSession implements EditorHost {
         );
         this.selectPlacedObject(document, document.pages.indexOf(page), result.compId);
         feedback?.done?.();
+        placed?.();
       }),
       feedback,
       [index],

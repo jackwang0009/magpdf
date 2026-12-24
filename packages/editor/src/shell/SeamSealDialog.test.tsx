@@ -41,6 +41,7 @@ afterEach(() => {
   const state = editorStore.getState();
   if (state.documents['seam-doc']) state.closeDocument('seam-doc');
   state.setStatusMessage(null);
+  state.restoreComponentPrefs([], {});
   canvasRegistry.delete('seam-doc');
 });
 
@@ -872,6 +873,8 @@ describe('骑缝章对话框：盖', () => {
     expect(closed()).toBe(1);
     expect(scrollToPage).not.toHaveBeenCalled();
     expect(editorStore.getState().documents['seam-doc']!.currentPage).toBe(0);
+    // 盖好了记进组件面板的“最近使用”
+    expect(editorStore.getState().recentComponents[0]).toBe('seamseal');
   });
 
   it('盖成了而当前页不是第一个盖的页：翻到那一页，画布也滚过去', async () => {
@@ -892,6 +895,7 @@ describe('骑缝章对话框：盖', () => {
     const { confirm, button, requests, closed, failure, width } = await withStamp();
     act(() => confirm().click());
     act(() => requests[0]!.feedback.failed('印章图片太小，切不成 5 条'));
+    expect(editorStore.getState().recentComponents).toEqual([]);
     expect(failure()?.textContent).toBe('印章图片太小，切不成 5 条');
     expect(failure()?.getAttribute('role')).toBe('alert');
     expect(closed()).toBe(0);

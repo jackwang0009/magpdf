@@ -191,6 +191,11 @@ export interface EditorHost {
   readonly settings?: SettingsHost;
   /** 本机模板库和真实 PDF 草稿。 */
   readonly templates?: TemplateHost;
+  /**
+   * 最近打开过的文档（启动页和“文件”菜单里的那份列表）。宿主没有这一项时启动页只有两个按钮，菜单里没有
+   * “最近打开的文档”。
+   */
+  readonly recent?: RecentHost;
   /** 套打：用空白单据做带底图的文档（方案 10.6）。宿主没有这一项时菜单里没有“新建套打模板…”。 */
   readonly overlay?: OverlayHost;
   /**
@@ -538,6 +543,36 @@ export interface TemplateHost {
   ): Promise<TemplateEntry>;
   /** 管理模板。宿主没有这一项时，管理的菜单项、卡片的右键菜单、“共享模板”分组都不出现。 */
   readonly library?: TemplateLibraryHost;
+  /**
+   * 最近从它们新建过文档的模板编号，新的在前。模板还在不在由界面和列表对。宿主没有这一项时“新建”对话框里
+   * 没有“最近使用”这一组。
+   */
+  readonly recentTemplates?: () => Promise<readonly string[]>;
+}
+
+/** “最近打开的文档”里的一条（{@link RecentHost.documents}）。 */
+export interface RecentDocument {
+  /** 主进程给的编号，打开、从列表里去掉都认它 */
+  readonly id: string;
+  /** 文件名 */
+  readonly name: string;
+  /** 所在文件夹的完整路径，只给界面显示 */
+  readonly folder: string;
+  /** 打开（或另存为成这个路径）的时间，Unix 毫秒 */
+  readonly at: number;
+}
+
+/** 最近打开过的文档。 */
+export interface RecentHost {
+  /** 新的在前，最多 10 条。不去看文件还在不在（可能在断开的网络盘上） */
+  documents(): Promise<RecentDocument[]>;
+  /**
+   * 打开列表里的一份。和 {@link EditorHost.openDocument} 一样：打不开时拒绝，原因由外壳告诉用户；
+   * 有打开密码的也正常结束，接着经 `passwords` 问密码。
+   */
+  open(id: string): Promise<void>;
+  /** 从列表里去掉一条；不给编号就是全部清空。返回剩下的列表 */
+  remove(id?: string): Promise<RecentDocument[]>;
 }
 
 /** 存储为模板时的另外两样（{@link TemplateHost.store}）。 */

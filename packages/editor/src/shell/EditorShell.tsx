@@ -57,6 +57,8 @@ import type { WorkspaceStorage } from '../workspace/workspaces';
 import { BarcodeCheckDialog } from './BarcodeCheckDialog';
 import { CanvasContextMenu } from './CanvasContextMenu';
 import { BenchmarkDialog, NoticeDialog, RecoveryDialog, UnsavedDialog } from './Dialogs';
+import type { ShellNotice } from './Dialogs';
+import { RecentDocumentsContext, useRecentDocumentsModel } from './recentDocuments';
 import { AboutDialog } from './AboutDialog';
 import { DiagnosticsDialog } from './DiagnosticsDialog';
 import { DocumentPasswordDialog } from './DocumentPasswordDialog';
@@ -66,12 +68,17 @@ import { EditorHostContext } from './editorHost';
 import type {
   BarcodeIssueReport,
   EditorHost,
-  HostNotice,
   PasswordRequest,
   RecoverableDocument,
   TemplateImportResult,
 } from './editorHost';
 import { ExportImagesDialog } from './ExportImagesDialog';
+import {
+  loadComponentGroups,
+  loadRecentComponents,
+  saveComponentGroups,
+  saveRecentComponents,
+} from './componentPrefs';
 import { loadExportPrefs, saveExportPrefs } from './exportPrefs';
 import { loadShapeSettings, saveShapeSettings } from './shapePrefs';
 import { loadTransformPrefs, saveTransformPrefs } from './transformPrefs';
@@ -232,6 +239,21 @@ export function EditorShell({
       if (next.viewAids !== previous.viewAids) saveViewAidPrefs(persist, next.viewAids);
     });
   }, [store, persist]);
+  // 组件面板的“最近使用”和分类开合。放在外壳里记：面板关着、折叠成图标条时用过的也要记上
+  useEffect(() => {
+    if (!persist) return undefined;
+    store
+      .getState()
+      .restoreComponentPrefs(loadRecentComponents(persist), loadComponentGroups(persist));
+    return store.subscribe((next, previous) => {
+      if (next.recentComponents !== previous.recentComponents) {
+        saveRecentComponents(persist, next.recentComponents);
+      }
+      if (next.componentGroupsOpen !== previous.componentGroupsOpen) {
+        saveComponentGroups(persist, next.componentGroupsOpen);
+      }
+    });
+  }, [store, persist]);
   // 选中对象时读它的条码，属性面板和图层面板显示（《交互设计》4.2、4.3）
   useEffect(
     () => (host ? watchSelectedBarcode(store, (id) => host.documentEditor(id)) : undefined),
@@ -283,15 +305,21 @@ export function EditorShell({
     else deleteNow(store, documentId, ids, editor, withSeamGroup);
   };
   /** 等着给用户看的提示，一次显示一条 */
-  const [notices, setNotices] = useState<readonly HostNotice[]>([]);
+  const [notices, setNotices] = useState<readonly ShellNotice[]>([]);
   useEffect(() => {
     if (!host) return undefined;
     return host.onNotice((notice) => setNotices((pending) => [...pending, notice]));
   }, [host]);
-  const notifyError = useCallback(
-    (message: string) => setNotices((pending) => [...pending, { kind: 'error', message }]),
+  const notify = useCallback(
+    (notice: ShellNotice) => setNotices((pending) => [...pending, notice]),
     [],
   );
+  const notifyError = useCallback(
+    (message: string) => notify({ kind: 'error', message }),
+    [notify],
+  );
+  // 启动页和文件菜单里的最近打开的文档
+  const recentDocuments = useRecentDocumentsModel(host?.recent, notify);
   // 保存时还有隐藏的对象要先问（《交互设计》2.3）
   const { guard: hiddenSave, dialog: hiddenSaveDialog } = useHiddenSave(store, host, notifyError);
   // 把 PDF 拖进窗口打开（《用户手册》第 4 节）：整个窗口收文件的拖动，没打开的文件合成一条提示
@@ -1385,26 +1413,30 @@ export function EditorShell({
           className={`mg-shell mg-root${workspaceId === 'freight' ? ' mg-ws-freight' : ' mg-ws-basic'}`}
           ref={rootRef}
         >
-          <MenuBar
-            workspace={workspaceId}
-            showRulers={showRulers}
-            showFrameStats={showFrameStats}
-            devTools={devTools}
-          />
+          <RecentDocumentsContext.Provider value={recentDocuments}>
+            <MenuBar
+              workspace={workspaceId}
+              showRulers={showRulers}
+              showFrameStats={showFrameStats}
+              devTools={devTools}
+            />
+          </RecentDocumentsContext.Provider>
           <div className="mg-topbar">
             <Toolbar />
             <OptionsBar />
             <ToolbarSwatches />
           </div>
           <div className={`mg-body${componentMode === 'hidden' ? ' mg-hide-components' : ''}`}>
-            <Workbench
-              store={store}
-              workspace={layout}
-              onLayoutChange={onLayoutChange}
-              onReady={(api) => {
-                apiRef.current = api;
-              }}
-            />
+            <RecentDocumentsContext.Provider value={recentDocuments}>
+              <Workbench
+                store={store}
+                workspace={layout}
+                onLayoutChange={onLayoutChange}
+                onReady={(api) => {
+                  apiRef.current = api;
+                }}
+              />
+            </RecentDocumentsContext.Provider>
           </div>
           <StatusBar devTools={devTools} />
           {fileDropActive ? <FileDropOverlay /> : null}

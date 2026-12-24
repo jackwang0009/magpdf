@@ -16,6 +16,8 @@ import type { AppColor, PaintRole } from '../document/colors';
 import type { Matrix } from '../document/pageSpace';
 import type { ComponentValues, PlaceableComponent } from '../document/components';
 import { normalizeHex } from '../document/componentParams';
+import { withRecentComponent } from '../document/componentUse';
+import type { ComponentCategory, RecentComponentId } from '../document/componentUse';
 import type { MetaTarget, TextFontChange } from '../document/documentEditor';
 import { isField } from '../document/fieldOrder';
 import type { TransformSession } from '../document/freeTransform';
@@ -303,6 +305,10 @@ export interface EditorState {
   readonly workspace: WorkspaceId;
   readonly componentPanelMode: ComponentPanelMode;
   readonly componentView: ComponentView;
+  /** 组件面板“最近使用”：真的放到页面上用过的，新的在前（存在本机） */
+  readonly recentComponents: readonly RecentComponentId[];
+  /** 组件面板各分类开没开着；没记过的不在里面，照默认显示（存在本机） */
+  readonly componentGroupsOpen: Readonly<Partial<Record<ComponentCategory, boolean>>>;
   readonly panelsHidden: boolean;
   /** 折叠到右侧图标条里的面板 */
   readonly collapsedPanels: readonly PanelId[];
@@ -531,6 +537,17 @@ export interface EditorState {
   setWorkspace(id: WorkspaceId): void;
   setComponentPanelMode(mode: ComponentPanelMode): void;
   setComponentView(view: ComponentView): void;
+  /**
+   * 面板上的这一项真的放到页面上了（点着放、拖进去、画出来、骑缝章盖好）：排到“最近使用”最前面。只点了一下、
+   * 没放成的不报。
+   */
+  noteComponentUsed(id: RecentComponentId): void;
+  /** 启动时读进记在本机的“最近使用”和分类开合 */
+  restoreComponentPrefs(
+    recent: readonly RecentComponentId[],
+    groups: Readonly<Partial<Record<ComponentCategory, boolean>>>,
+  ): void;
+  setComponentGroupOpen(category: ComponentCategory, open: boolean): void;
   togglePanelsHidden(): void;
   setCollapsedPanels(panels: readonly PanelId[]): void;
 }
@@ -627,6 +644,8 @@ export function createEditorStore(): EditorStore {
       workspace: 'freight',
       componentPanelMode: 'expanded',
       componentView: 'grid',
+      recentComponents: [],
+      componentGroupsOpen: {},
       panelsHidden: false,
       collapsedPanels: STARTER_PANELS,
       placing: null,
@@ -1489,6 +1508,21 @@ export function createEditorStore(): EditorStore {
 
       setComponentView(view) {
         set({ componentView: view });
+      },
+
+      noteComponentUsed(id) {
+        const next = withRecentComponent(get().recentComponents, id);
+        if (next !== get().recentComponents) set({ recentComponents: next });
+      },
+
+      restoreComponentPrefs(recent, groups) {
+        set({ recentComponents: recent, componentGroupsOpen: groups });
+      },
+
+      setComponentGroupOpen(category, open) {
+        const groups = get().componentGroupsOpen;
+        if (groups[category] !== open)
+          set({ componentGroupsOpen: { ...groups, [category]: open } });
       },
 
       togglePanelsHidden() {

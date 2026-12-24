@@ -40,8 +40,13 @@ function mount(options: { readonly editable?: boolean } = {}) {
     pages: [{ index: 0, width: 600, height: 800, objects: [] }],
   });
   const shapes: [number, ShapeRequest][] = [];
+  /** 每次画收到的“画成了”回调，和 `shapes` 一一对应；不记“最近使用”的形状是 undefined */
+  const placed: ((() => void) | undefined)[] = [];
   const editor = {
-    insertShape: (page: number, request: ShapeRequest) => shapes.push([page, request]),
+    insertShape: (page: number, request: ShapeRequest, _feedback?: unknown, done?: () => void) => {
+      shapes.push([page, request]);
+      placed.push(done);
+    },
     transformObjects: () => undefined,
     readText: () => Promise.resolve(null),
   } as unknown as DocumentEditor;
@@ -83,7 +88,7 @@ function mount(options: { readonly editable?: boolean } = {}) {
     });
     overlay.dispatchEvent(event);
   };
-  return { controller, store, shapes, drag, pointer, drop };
+  return { controller, store, shapes, placed, drag, pointer, drop };
 }
 
 /** 页面坐标换算经过屏幕像素，差在浮点误差里。 */
@@ -155,6 +160,28 @@ describe('画布上的形状工具', () => {
       // 页面外面放下的什么也不做
       drop('rect', -50, -50);
       expect(shapes).toHaveLength(2);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it('画成了的线条、矩形记进组件面板的“最近使用”；没画成、圆角矩形、椭圆不记', () => {
+    const { controller, store, placed, drag, drop } = mount();
+    try {
+      store.getState().setTool('shape');
+      for (const shape of ['roundRect', 'ellipse'] as const) {
+        store.getState().setShapeSettings({ shape });
+        drag([100, 100], [200, 160]);
+      }
+      expect(placed).toEqual([undefined, undefined]);
+      store.getState().setShapeSettings({ shape: 'rect' });
+      drag([100, 100], [200, 160]);
+      drop('line', 100, 300);
+      // 引擎还没说画成：先不记
+      expect(store.getState().recentComponents).toEqual([]);
+      placed[2]!();
+      placed[3]!();
+      expect(store.getState().recentComponents).toEqual(['line', 'rect']);
     } finally {
       controller.dispose();
     }

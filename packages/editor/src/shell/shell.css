@@ -105,6 +105,13 @@
   top: -5px;
   left: 100%;
 }
+/* 最近打开的文档：文件名长了截掉末尾，菜单别跟着拉得很宽 */
+.mg-recent-menu .mg-menu-label {
+  max-width: 360px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
 .mg-submenu-wrap > .mg-menu-item[aria-expanded='true'] {
   background: var(--mg-control-active);
 }
@@ -1652,6 +1659,141 @@ button.mg-history-step:not(:disabled):hover {
   color: var(--mg-text-muted);
 }
 
+/* ---- 启动页：没开文档时的文档区（《交互设计》6.1） ---- */
+.mg-start {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: auto;
+  color: var(--mg-text);
+}
+/* 放得下时居中；放不下时从上往下排，能滚到头 */
+.mg-start-column {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 560px;
+  margin: auto;
+  padding: 24px 16px;
+}
+.mg-start-actions {
+  display: flex;
+  justify-content: center;
+  gap: 12px;
+}
+.mg-start-actions .mg-option-button {
+  min-width: 120px;
+  height: 32px;
+}
+.mg-start-hint {
+  margin: 8px 0 24px;
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
+  text-align: center;
+}
+.mg-start-recent h2 {
+  margin: 0 0 6px;
+  font-size: var(--mg-font-size);
+  font-weight: 600;
+}
+.mg-start-recent ul {
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--mg-line);
+  list-style: none;
+}
+.mg-start-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-bottom: 1px solid var(--mg-line);
+}
+.mg-start-open {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  height: 32px;
+  padding: 0 8px;
+  border: none;
+  background: transparent;
+  color: var(--mg-text);
+  font: inherit;
+  text-align: left;
+  cursor: default;
+}
+.mg-start-open:hover:not(:disabled) {
+  background: var(--mg-control-active);
+}
+.mg-start-open:disabled {
+  opacity: 0.4;
+}
+.mg-start-name {
+  flex: 0 1 auto;
+  max-width: 50%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+/* 文件夹中间截短：前一段放不下就截掉末尾，最后一层照样看得见 */
+.mg-start-folder {
+  display: flex;
+  flex: 1 1 0;
+  min-width: 0;
+  color: var(--mg-text-muted);
+  white-space: nowrap;
+}
+.mg-start-folder-head,
+.mg-start-folder-tail {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mg-start-folder-head {
+  min-width: 0;
+}
+.mg-start-folder-tail {
+  flex: none;
+  max-width: 100%;
+}
+.mg-start-time {
+  flex: none;
+  color: var(--mg-text-muted);
+}
+.mg-start-remove {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--mg-text-muted);
+  cursor: default;
+}
+.mg-start-remove:hover {
+  background: var(--mg-control-active);
+  color: var(--mg-text);
+}
+.mg-start-clear {
+  margin-top: 8px;
+  padding: 2px 8px;
+  border: none;
+  background: transparent;
+  color: var(--mg-text-muted);
+  font: inherit;
+  cursor: default;
+}
+.mg-start-clear:hover {
+  color: var(--mg-text);
+  text-decoration: underline;
+}
+.mg-start button:focus-visible {
+  outline: 2px solid var(--mg-accent);
+  outline-offset: -2px;
+}
+
 /* ---- 画布 ---- */
 /* 文档面板：提示条（有才显示）在上，画布占满剩下的地方 */
 .mg-doc-panel {
@@ -2017,6 +2159,10 @@ button.mg-history-step:not(:disabled):hover {
   max-height: none;
   min-height: 0;
   overflow: visible;
+}
+/* “最近使用”上面没有说明和搜索框：卡片别贴着对话框的上边线 */
+.mg-new-pane .mg-template-choices:first-child {
+  padding-top: 10px;
 }
 .mg-template-search {
   display: flex;

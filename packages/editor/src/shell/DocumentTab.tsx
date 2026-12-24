@@ -1,9 +1,12 @@
 import { useEffect, useState } from 'react';
 import { Icon } from '@magpdf/ui';
-import type { IDockviewPanelHeaderProps } from 'dockview-react';
+import type { IDockviewPanelHeaderProps, IWatermarkPanelProps } from 'dockview-react';
 import { t } from '../i18n';
 import { useEditorStore } from '../store/editorStore';
+import { DOCUMENTS_GROUP_ID } from '../workspace/workspaceTypes';
+import { useEditorHost } from './editorHost';
 import { useShellCommands } from './shellContext';
+import { StartPage } from './StartPage';
 
 export interface DocumentTabParams {
   readonly documentId: string;
@@ -53,7 +56,12 @@ export function DocumentTab(props: IDockviewPanelHeaderProps<DocumentTabParams>)
   );
 }
 
-/** 文档区没有打开文档时的水印 */
-export function DocumentsWatermark() {
+/**
+ * 分组里没有面板时显示的东西。文档区一份文档也没开时是启动页（接着宿主时）；别的空分组、网页原型还是一句话。
+ */
+export function DocumentsWatermark(props: IWatermarkPanelProps) {
+  const host = useEditorHost();
+  const noDocuments = useEditorStore((s) => s.documentOrder.length === 0);
+  if (host && noDocuments && props.group?.id === DOCUMENTS_GROUP_ID) return <StartPage />;
   return <div className="mg-watermark">{t.documents.none}</div>;
 }

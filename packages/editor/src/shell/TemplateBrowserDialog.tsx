@@ -2,7 +2,8 @@
  * 新建对话框（Ctrl+N）和模板库对话框（文件 > 管理模板…）是同一个组件的两种样子（方案 10.4，《交互设计》6.1）。左边是
  * 分组，右边是这一组的内容：
  *
- * - 新建：“空白文档”选纸张（`BlankPageSettings`）、“内置模板”“我的模板”，有共享文件夹时多一组“共享模板”。下面是
+ * - 新建：“空白文档”选纸张（`BlankPageSettings`）、“内置模板”“我的模板”，有共享文件夹时多一组“共享模板”；宿主记得
+ *   最近用过的模板（`TemplateHost.recentTemplates`）、里面至少有一个还在时，最上面多一组“最近使用”。下面是
  *   “取消”“新建”。
  * - 模板库：只有“我的模板”“共享模板”（没有共享文件夹时也在，里面写一句说明和“添加共享文件夹…”）。下面一排按钮对着
  *   选中的那张，左边是“导入…”。
@@ -10,7 +11,7 @@
  * 宿主能管理模板（`TemplateHost.library`）时，卡片有右键菜单（Shift+F10、菜单键也行），“我的模板”能把 PDF 拖进来
  * 导入。模板库里 F2 改名称和分类、Delete 删除。
  */
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
 import { describeError } from '../engine/transport';
 import { format, t } from '../i18n';
@@ -32,14 +33,17 @@ import type { MenuPoint, TemplateCardActions } from './TemplateGrid';
 import { TemplateDeleteDialog, TemplateNameDialog } from './TemplateSubDialogs';
 import { useTemplateDrop } from './useTemplateDrop';
 
-export type TemplateGroup = 'blank' | 'builtin' | 'mine' | 'shared';
+export type TemplateGroup = 'recent' | 'blank' | 'builtin' | 'mine' | 'shared';
 
 /**
- * 新建对话框左边的分组，从上到下就是这里的顺序：新建的文档从哪里来。“最近使用”还没有；加一组就是在这里加一项、在
- * `i18n` 的 `templates.groups` 里加名字。“共享模板”有共享文件夹才显示。
+ * 新建对话框左边的分组，从上到下就是这里的顺序：新建的文档从哪里来。加一组就是在这里加一项、在 `i18n` 的
+ * `templates.groups` 里加名字。“最近使用”里有还在的模板才显示，“共享模板”有共享文件夹才显示。
  */
-const NEW_GROUPS: readonly TemplateGroup[] = ['blank', 'builtin', 'mine', 'shared'];
+const NEW_GROUPS: readonly TemplateGroup[] = ['recent', 'blank', 'builtin', 'mine', 'shared'];
 const LIBRARY_GROUPS: readonly TemplateGroup[] = ['mine', 'shared'];
+
+/** 单按这几个键不算在对话框里动过手。 */
+const MODIFIER_KEYS: ReadonlySet<string> = new Set(['Shift', 'Control', 'Alt', 'Meta']);
 
 /** 开着的右键菜单：对着哪一张、在哪、关掉以后焦点回谁。 */
 interface CardMenu {
@@ -69,7 +73,7 @@ export interface TemplateBrowserProps {
   readonly onClose: () => void;
   /** 从套打模板新建好了（对话框已经关掉）：切到“填写” */
   readonly onOverlayCreated?: (() => void) | undefined;
-  /** 打开时选在哪一组；默认新建是“空白文档”，模板库是“我的模板” */
+  /** 打开时选在哪一组；默认新建是“最近使用”（没有时是“空白文档”），模板库是“我的模板” */
   readonly initialGroup?: TemplateGroup | undefined;
   /** 模板库：刚从菜单导入的结果，打开时照导入完的样子处理 */
   readonly initialImport?: TemplateImportResult | undefined;
@@ -91,15 +95,46 @@ export function TemplateBrowserDialog({
   const { library } = templates;
   const catalog = useTemplateCatalog(templates);
   const { entries, folders } = catalog;
+  const builtinEntries = entries?.filter((entry) => entry.builtin) ?? [];
+  const myEntries = entries?.filter((entry) => !entry.builtin) ?? [];
+  const sharedEntries = folders?.flatMap((list) => list.templates ?? []) ?? [];
+  const allEntries = [...(entries ?? []), ...sharedEntries];
+  const find = (id: string) => allEntries.find((entry) => entry.id === id);
+
+  /** 最近用过的模板编号（只有新建对话框用）；null 是还在读，宿主没有这一项时一直是 null */
+  const [recentIds, setRecentIds] = useState<readonly string[] | null>(null);
+  useEffect(() => {
+    if (variant !== 'new' || !templates.recentTemplates) return undefined;
+    let current = true;
+    void templates.recentTemplates().then(
+      (ids) => current && setRecentIds(ids),
+      // 读不出来就当没有：别的组照常用
+      () => current && setRecentIds([]),
+    );
+    return () => {
+      current = false;
+    };
+  }, [templates, variant]);
+  const recentSet = useMemo(() => new Set(recentIds ?? []), [recentIds]);
+  /** “最近使用”里的模板，按用过的先后；还没读到的（比如共享文件夹的）等读到了插进来 */
+  const recentEntries = [...recentSet].flatMap((id) => find(id) ?? []);
 
   const groups =
     variant === 'library'
       ? LIBRARY_GROUPS
-      : NEW_GROUPS.filter((id) => id !== 'shared' || (folders?.length ?? 0) > 0);
+      : NEW_GROUPS.filter(
+          (id) =>
+            (id !== 'shared' || (folders?.length ?? 0) > 0) &&
+            (id !== 'recent' || recentEntries.length > 0),
+        );
   const [chosenGroup, setGroup] = useState<TemplateGroup>(
     initialGroup ?? (variant === 'library' ? 'mine' : 'blank'),
   );
-  const group = groups.includes(chosenGroup) ? chosenGroup : groups[0]!;
+  const group = groups.includes(chosenGroup)
+    ? chosenGroup
+    : variant === 'library'
+      ? 'mine'
+      : 'blank';
   const [fields, setFields] = useState<BlankFields>(DEFAULT_BLANK_FIELDS);
   const [query, setQuery] = useState('');
   /** 各组里选的分类筛选（空串是全部），来回切也留着 */
@@ -116,14 +151,9 @@ export function TemplateBrowserDialog({
   const [sub, setSub] = useState<SubDialog | null>(null);
   const returnTo = useRef<FocusTarget | null>(null);
 
-  const builtinEntries = entries?.filter((entry) => entry.builtin) ?? [];
-  const myEntries = entries?.filter((entry) => !entry.builtin) ?? [];
-  const sharedEntries = folders?.flatMap((list) => list.templates ?? []) ?? [];
-  const allEntries = [...(entries ?? []), ...sharedEntries];
-  const find = (id: string) => allEntries.find((entry) => entry.id === id);
-
   let groupEntries: readonly TemplateEntry[] = [];
-  if (group === 'builtin') groupEntries = builtinEntries;
+  if (group === 'recent') groupEntries = recentEntries;
+  else if (group === 'builtin') groupEntries = builtinEntries;
   else if (group === 'mine') groupEntries = myEntries;
   else if (group === 'shared') groupEntries = sharedEntries;
   /** 有搜索框和分类下拉的两组；内置模板一共就几张，不用搜 */
@@ -138,9 +168,13 @@ export function TemplateBrowserDialog({
     filterable ? list.filter((entry) => matches(entry, search, category)) : list;
   const visible = shown(groupEntries);
   const picked = picks[group] ?? null;
-  // 选中的模板：点中的那张；内置模板进来时还没点过就是第一张，这样直接按 Enter 就能新建
+  // 选中的模板：点中的那张；内置模板、最近使用进来时还没点过就是第一张，这样直接按 Enter 就能新建
   let selected: string | null = null;
-  if (picked !== null && visible.some((entry) => entry.id === picked)) selected = picked;
+  if (group === 'recent') {
+    // “最近使用”里打不开的不能选
+    const usable = visible.filter((entry) => !entry.problem);
+    selected = (usable.find((entry) => entry.id === picked) ?? usable[0])?.id ?? null;
+  } else if (picked !== null && visible.some((entry) => entry.id === picked)) selected = picked;
   else if (group === 'builtin') selected = visible[0]?.id ?? null;
   const selectedEntry = selected === null ? undefined : find(selected);
   /** 能改名、删除、导出的那一张（内置的不行） */
@@ -155,7 +189,40 @@ export function TemplateBrowserDialog({
     source = { kind: 'template', id: selectedEntry.id };
   }
 
-  useSharedPreviews(templates, catalog, group === 'shared', pane);
+  // “最近使用”里只取列着的那几张的预览
+  useSharedPreviews(
+    templates,
+    catalog,
+    group === 'shared' || group === 'recent',
+    pane,
+    group === 'recent' ? recentSet : undefined,
+  );
+
+  // “最近使用”里选中的那张钉住：共享文件夹的列表晚到、有几张插在它前面时，选中的不跟着换
+  useEffect(() => {
+    if (group === 'recent' && selected !== null && picks.recent !== selected) {
+      setPicks((all) => ({ ...all, recent: selected }));
+    }
+  }, [group, selected, picks.recent]);
+
+  /** 用户在对话框里动过了（点过、按过键、填过字）：默认的分组不再跳过去 */
+  const touched = useRef(false);
+  const touch = () => {
+    touched.current = true;
+  };
+  /** 默认选哪一组定过了没有。指定了打开哪一组、没有“最近使用”可选时不用定 */
+  const decided = useRef(
+    variant !== 'new' || initialGroup !== undefined || !templates.recentTemplates,
+  );
+  // 最近用过的和模板列表都读到了才定默认组；共享文件夹的不等
+  useLayoutEffect(() => {
+    if (decided.current || recentIds === null || entries === null) return;
+    decided.current = true;
+    if (touched.current || recentEntries.length === 0) return;
+    setGroup('recent');
+    // 焦点跟过去：这时按 Enter 就从选中的那张新建
+    dialog.current?.querySelector<HTMLInputElement>('input[value="recent"]')?.focus();
+  }, [recentIds, entries, recentEntries.length]);
 
   // 小对话框关了、忙完了：焦点回到原来的地方
   useEffect(() => {
@@ -225,6 +292,8 @@ export function TemplateBrowserDialog({
 
   function renamed(before: TemplateEntry, updated: TemplateEntry) {
     catalog.replace(before.id, () => updated);
+    // 共享模板改名后编号会变，主进程记的“最近使用”跟着换，这里也跟着换
+    setRecentIds((ids) => ids?.map((id) => (id === before.id ? updated.id : id)) ?? ids);
     // 改完的这一张要看得见、选着：筛掉它的搜索、分类撤掉
     if (category !== '' && updated.category !== category) {
       setCategories((all) => ({ ...all, [group]: '' }));
@@ -293,7 +362,11 @@ export function TemplateBrowserDialog({
     busy || sub !== null,
   );
 
-  const select = (entry: TemplateEntry) => setPicks((all) => ({ ...all, [group]: entry.id }));
+  const select = (entry: TemplateEntry) => {
+    // “最近使用”里打不开的不能选
+    if (group === 'recent' && entry.problem) return;
+    setPicks((all) => ({ ...all, [group]: entry.id }));
+  };
 
   function openMenu(entry: TemplateEntry, card: HTMLElement, at?: MenuPoint) {
     if (entry.builtin) return;
@@ -332,7 +405,7 @@ export function TemplateBrowserDialog({
   const cardActions: TemplateCardActions = {
     onSelect: select,
     onCreate: createFrom,
-    onMenu: library && filterable ? openMenu : undefined,
+    onMenu: library && (filterable || group === 'recent') ? openMenu : undefined,
   };
   const shownProblem =
     problem ?? catalog.listProblem ?? (group === 'shared' ? catalog.foldersProblem : null);
@@ -405,6 +478,11 @@ export function TemplateBrowserDialog({
     >
       <form
         noValidate
+        onPointerDownCapture={touch}
+        onChangeCapture={touch}
+        onKeyDownCapture={(event) => {
+          if (!event.repeat && !MODIFIER_KEYS.has(event.key)) touch();
+        }}
         onSubmit={(event) => {
           event.preventDefault();
           if (variant === 'new' && source) create(source);
@@ -421,6 +499,7 @@ export function TemplateBrowserDialog({
                 <input
                   type="radio"
                   name={`${ids}-group`}
+                  value={id}
                   checked={group === id}
                   disabled={busy}
                   onChange={() => {
@@ -446,7 +525,7 @@ export function TemplateBrowserDialog({
               />
             ) : (
               <>
-                {group === 'builtin' ? (
+                {group === 'recent' ? null : group === 'builtin' ? (
                   <p className="mg-dialog-meta">{t.templates.builtinNote}</p>
                 ) : (
                   <div className="mg-template-search">

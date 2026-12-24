@@ -92,6 +92,7 @@ export type {
   EngineSessionOptions,
   HostTemplateImport,
   PasswordCommands,
+  RecentCommands,
   TemplateLibraryCommands,
 } from './engine/engineSession';
 
@@ -106,6 +107,8 @@ export type {
   HostNotice,
   PasswordHost,
   PasswordRequest,
+  RecentDocument,
+  RecentHost,
   RecoverableDocument,
   RecoveryHost,
   RegionImage,

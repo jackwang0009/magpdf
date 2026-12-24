@@ -1965,6 +1965,54 @@ describe('置入组件（P0 原型）', () => {
       controller.dispose();
     }
   });
+
+  it('引擎说放成了才记进组件面板的“最近使用”：点着放、拖进去、图片印章签名都算', () => {
+    const placed: (() => void)[] = [];
+    const editor = {
+      transformObjects: () => undefined,
+      readText: () => Promise.resolve(null),
+      placeComponent: (...args: Parameters<DocumentEditor['placeComponent']>) => {
+        if (args[5]) placed.push(args[5]);
+      },
+      placeImage: (...args: Parameters<NonNullable<DocumentEditor['placeImage']>>) => {
+        if (args[4]) placed.push(args[4]);
+      },
+    } as unknown as DocumentEditor;
+    const { store, controller, press, drag } = mount(editor);
+    const recent = () => store.getState().recentComponents;
+    try {
+      store.getState().setPlacing('code128');
+      press(30, 40);
+      drag('drop', 50, 60, 'qr', COMPONENT_DRAG_TYPE);
+      store
+        .getState()
+        .setPlacing({ documentId: 'doc', file: new File(['png'], '章.png'), kind: 'seal' });
+      press(80, 90);
+      expect(placed).toHaveLength(3);
+      // 引擎还没回话：什么也没记
+      expect(recent()).toEqual([]);
+      placed[0]!();
+      expect(recent()).toEqual(['code128']);
+      // 第二个没放成（引擎拒绝了）：不记
+      placed[2]!();
+      expect(recent()).toEqual(['seal', 'code128']);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it('模拟文档：放下就记；点在页面外面没放成的不记', () => {
+    const { store, controller, press } = mount();
+    try {
+      store.getState().setPlacing('textstamp');
+      press(-40, 40);
+      expect(store.getState().recentComponents).toEqual([]);
+      press(30, 40);
+      expect(store.getState().recentComponents).toEqual(['textstamp']);
+    } finally {
+      controller.dispose();
+    }
+  });
 });
 
 describe('切换标签页', () => {

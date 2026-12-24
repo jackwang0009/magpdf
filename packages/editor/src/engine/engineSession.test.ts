@@ -946,6 +946,33 @@ describe('EngineSession：组件（P0 原型）', () => {
     expect(objects(0).map((o) => o.id)).toEqual(['p0-1', 'p0-2', 'p0-3']);
     expect(store.getState().documents['engine-1']!.selection).toEqual([]);
   });
+
+  it('放成了才调 placed：置入组件、画形状；引擎不收的不调（图片的见 engineSession.image.test.ts）', async () => {
+    const { engine, editor, notices } = await attached();
+    const placed = vi.fn<() => void>();
+    const at = { x: 30, y: 40 };
+    editor.placeComponent(0, 'code128', at, { content: '提单号' }, undefined, placed);
+    await flush();
+    expect(placed).not.toHaveBeenCalled();
+    expect(notices).toHaveLength(1);
+
+    editor.placeComponent(0, 'code128', at, undefined, undefined, placed);
+    await flush();
+    expect(placed).toHaveBeenCalledTimes(1);
+    const line = {
+      shape: 'line',
+      from: at,
+      to: { x: 100, y: 40 },
+      fill: null,
+      stroke: '#000000',
+      lineWidth: 1,
+      dash: 'solid',
+    } as const;
+    editor.insertShape!(0, line, undefined, placed);
+    await flush();
+    expect(placed).toHaveBeenCalledTimes(2);
+    expect(engine.transport.sent(METHOD.EDIT_INSERT_SHAPE)).toHaveLength(1);
+  });
 });
 
 describe('EngineSession：改原有文字（方案 5.2）', () => {
@@ -3886,6 +3913,69 @@ describe('EngineSession：打印前条码检查', () => {
   });
 });
 
+describe('EngineSession：最近打开的文档', () => {
+  const entry = { id: '0123456789abcdef', name: '提单.pdf', folder: 'D:\\单证', at: 1 };
+
+  it('主进程没给这几条命令时没有这一项', () => {
+    expect(setup().session.recent).toBeUndefined();
+  });
+
+  it('列表和去掉交给主进程；打开的文档接进来，已经开着的切过去，要密码时（返回 null）什么也不开', async () => {
+    const answers: (DocInfo | null)[] = [];
+    const calls: unknown[] = [];
+    const context = setup({
+      recent: {
+        documents: () => Promise.resolve([entry]),
+        open: (id) => {
+          calls.push(['open', id]);
+          return Promise.resolve(answers.shift() ?? null);
+        },
+        remove: (id) => {
+          calls.push(['remove', id]);
+          return Promise.resolve([]);
+        },
+      },
+    });
+    const recent = context.session.recent!;
+    expect(await recent.documents()).toEqual([entry]);
+    expect(await recent.remove(entry.id)).toEqual([]);
+    await recent.open(entry.id);
+    await flush();
+    expect(context.store.getState().documentOrder).toEqual([]);
+
+    const first = context.engine.open('提单.pdf', [plainPage(30)]);
+    answers.push(first);
+    await recent.open(entry.id);
+    const second = context.engine.open('发票.pdf', [plainPage(31)]);
+    answers.push(second, first);
+    await recent.open('fedcba9876543210');
+    await recent.open(entry.id);
+    await flush();
+    expect(context.store.getState().documentOrder).toEqual(['engine-1', 'engine-2']);
+    expect(context.store.getState().activeDocumentId).toBe('engine-1');
+    expect(calls).toEqual([
+      ['remove', entry.id],
+      ['open', entry.id],
+      ['open', entry.id],
+      ['open', 'fedcba9876543210'],
+      ['open', entry.id],
+    ]);
+  });
+
+  it('打不开时照主进程说的原因拒绝，什么也不开', async () => {
+    const error = { code: ERROR_CODE.E_FILE_NOT_FOUND, message: '找不到这个文件' };
+    const context = setup({
+      recent: {
+        documents: () => Promise.resolve([entry]),
+        open: () => Promise.reject(error),
+        remove: () => Promise.resolve([]),
+      },
+    });
+    await expect(context.session.recent!.open(entry.id)).rejects.toBe(error);
+    expect(context.store.getState().documentOrder).toEqual([]);
+  });
+});
+
 describe('EngineSession：模板库', () => {
   /** 老版本的主进程给的一项：没有 `builtin`、`overlay` */
   const legacy = {
@@ -4023,6 +4113,17 @@ describe('EngineSession：模板库', () => {
       storeTemplate: unused,
     });
     expect(session.templates!.library).toBeUndefined();
+    expect(session.templates!.recentTemplates).toBeUndefined();
+  });
+
+  it('最近使用的模板编号原样交给界面', async () => {
+    const { session } = setup({
+      listTemplates: () => Promise.resolve([]),
+      createDocument: unused,
+      storeTemplate: unused,
+      recentTemplates: () => Promise.resolve(['builtin:carton-mark', 'box']),
+    });
+    expect(await session.templates!.recentTemplates!()).toEqual(['builtin:carton-mark', 'box']);
   });
 
   it('从内置模板新建：编号原样交给主进程，新建出来的文档接进来打开', async () => {

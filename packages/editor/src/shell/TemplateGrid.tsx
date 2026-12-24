@@ -36,7 +36,7 @@ function TemplateCard({
   readonly item: TemplateEntry;
   readonly selected: boolean;
   readonly busy: boolean;
-  /** 内置模板的分类都是“标签”，卡片上不再写 */
+  /** 卡片上写不写分类那一行 */
   readonly showCategory: boolean;
 }) {
   let details: string | null = null;
@@ -136,7 +136,8 @@ export function TemplateGrid({
             item={item}
             selected={selected === item.id}
             busy={busy}
-            showCategory={showCategory}
+            // 内置模板的分类都是“标签”，和别的混在一起（最近使用）时也不写
+            showCategory={showCategory && !item.builtin}
             {...actions}
           />
         </li>

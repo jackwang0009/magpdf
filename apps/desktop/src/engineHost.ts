@@ -1,7 +1,12 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { EngineSession, editorStore } from '@magpdf/editor';
-import type { AppSettings, PasswordRequest, RecoverableDocument } from '@magpdf/editor';
+import type {
+  AppSettings,
+  PasswordRequest,
+  RecentDocument,
+  RecoverableDocument,
+} from '@magpdf/editor';
 import type {
   AboutInfo,
   DiagnosticsExportResult,
@@ -81,6 +86,16 @@ export function createEngineHost(): EngineSession | null {
           listen<TemplatesDropped>(TEMPLATES_DROPPED_EVENT, (event) => handler(event.payload)),
         webview: pageWebview,
       }),
+    },
+    // 最近使用：记在主进程的 recent.json 里（src-tauri/src/recent.rs）。文档只给编号、文件名和所在文件夹，
+    // 打开、从列表里去掉都按编号；模板只给编号，还在不在由界面和模板列表对
+    recentTemplates: () => invoke<string[]>('recent_templates'),
+    recent: {
+      documents: () => invoke<RecentDocument[]>('recent_documents'),
+      open: (id) => invoke<DocInfo | null>('open_recent', { id }),
+      // 不给编号是清空整个列表
+      remove: (id) =>
+        invoke<RecentDocument[]>('recent_document_remove', id === undefined ? {} : { id }),
     },
     // 套打模板：底图文件是主进程弹对话框选的，记着路径，界面只说要看第几页、怎么裁、缩放多少
     pickOverlayBase: () => invoke<OverlayBase | null>('overlay_pick_base'),

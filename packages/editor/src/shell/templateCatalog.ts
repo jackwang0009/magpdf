@@ -196,14 +196,16 @@ export function pickPreview(
 }
 
 /**
- * 给 `pending` 的共享模板一张一张补预览。`active` 是“共享模板”这一组现在开着：换走了就不再发，在途的那一张回来以后
- * 丢掉。`scroller` 是卡片所在的滚动区域（看得见的先取）。取不到的记在 `problem` 里，不会一直重试。
+ * 给 `pending` 的共享模板一张一张补预览。`active` 是列着共享模板的那一组现在开着（“共享模板”“最近使用”）：换走了就
+ * 不再发，在途的那一张回来以后丢掉。`scroller` 是卡片所在的滚动区域（看得见的先取）。给了 `only` 只取这几份的
+ * （“最近使用”里列着的）。取不到的记在 `problem` 里，不会一直重试。
  */
 export function useSharedPreviews(
   templates: TemplateHost,
   catalog: TemplateCatalog,
   active: boolean,
   scroller: RefObject<HTMLElement | null>,
+  only?: ReadonlySet<string>,
 ): void {
   const { library } = templates;
   const { folders, generation, replace } = catalog;
@@ -229,7 +231,9 @@ export function useSharedPreviews(
   useEffect(() => {
     if (!active || !library || busy.current) return;
     const pending = (folders ?? []).flatMap((list) =>
-      (list.templates ?? []).filter((entry) => entry.pending).map((entry) => entry.id),
+      (list.templates ?? [])
+        .filter((entry) => entry.pending && (only?.has(entry.id) ?? true))
+        .map((entry) => entry.id),
     );
     const id = pickPreview(pending, scroller.current);
     if (id === undefined) return;
@@ -247,5 +251,5 @@ export function useSharedPreviews(
       (error: unknown) =>
         finish((before) => ({ ...before, pending: false, problem: describeError(error) })),
     );
-  }, [active, library, folders, generation, settled, replace, scroller]);
+  }, [active, library, folders, generation, settled, replace, scroller, only]);
 }

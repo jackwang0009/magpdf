@@ -7,11 +7,14 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { canvasRegistry } from '../../canvas/canvasController';
 import type { CanvasController } from '../../canvas/canvasController';
 import { COMPONENT_DRAG_TYPE } from '../../document/components';
+import type { RecentComponentId } from '../../document/componentUse';
 import type { DocumentEditor } from '../../document/documentEditor';
 import { format, t } from '../../i18n';
 import { editorStore } from '../../store/editorStore';
 import { EditorHostContext } from '../editorHost';
 import type { EditorHost } from '../editorHost';
+import { ShellContext } from '../shellContext';
+import type { ShellCommands } from '../shellContext';
 import { ComponentsPanel } from './ComponentsPanel';
 
 declare global {
@@ -41,6 +44,8 @@ afterEach(() => {
   editorStore.getState().setPlacing(null);
   editorStore.getState().setStatusMessage(null);
   editorStore.getState().setComponentView('grid');
+  editorStore.getState().restoreComponentPrefs([], {});
+  editorStore.getState().setComponentPanelMode('expanded');
   if (editorStore.getState().documents['comp-doc'])
     editorStore.getState().closeDocument('comp-doc');
 });
@@ -224,6 +229,110 @@ describe('组件面板', () => {
   });
 });
 
+describe('组件面板：最近使用', () => {
+  const groups = (view: HTMLElement) => [
+    ...view.querySelectorAll<HTMLDetailsElement>('.mg-comp-group'),
+  ];
+  const title = (group: Element) => group.querySelector('summary')?.textContent ?? '';
+  /** “最近使用”这一组里的组件名字；没有这一组时是 null */
+  const recent = (view: HTMLElement) => {
+    const group = groups(view).find((item) =>
+      title(item).startsWith(t.components.categories.recent),
+    );
+    if (!group) return null;
+    return [...group.querySelectorAll('.mg-comp-name')].map((n) => n.textContent);
+  };
+  const used = (...ids: RecentComponentId[]) =>
+    act(() => {
+      for (const id of ids) editorStore.getState().noteComponentUsed(id);
+    });
+  const names = t.components.items;
+
+  it('一个都没用过时没有这一组；用过的排在最前面那一组，新的在前', () => {
+    const view = render();
+    expect(recent(view)).toBeNull();
+    expect(groups(view).map(title)[0]).toContain(t.components.categories.basic);
+
+    used('code128', 'seal');
+    expect(title(groups(view)[0]!)).toBe(`${t.components.categories.recent}2`);
+    expect(recent(view)).toEqual([names.seal, names.code128]);
+    // 同一个又用一次：挪到最前面，不重复
+    used('code128');
+    expect(recent(view)).toEqual([names.code128, names.seal]);
+  });
+
+  it('最多 6 个，挤掉最早用的', () => {
+    const view = render();
+    used('text', 'date', 'qr', 'line', 'rect', 'seamseal', 'signature');
+    expect(recent(view)).toEqual([
+      names.signature,
+      names.seamseal,
+      names.rect,
+      names.line,
+      names.qr,
+      names.date,
+    ]);
+  });
+
+  it('手里拿着组件时不重排，放下以后再排', () => {
+    const view = render();
+    used('text', 'date');
+    act(() => editorStore.getState().setPlacing('qr'));
+    used('qr');
+    expect(recent(view)).toEqual([names.date, names.text]);
+    act(() => editorStore.getState().setPlacing(null));
+    expect(recent(view)).toEqual([names.qr, names.date, names.text]);
+  });
+
+  it('正从面板往外拖时不重排，拖完再排', () => {
+    const view = render();
+    used('text', 'date');
+    const [button] = items(view, names.code128);
+    const data = new Map<string, string>();
+    const drag = (type: 'dragstart' | 'dragend') => {
+      const event = new Event(type, { bubbles: true });
+      Object.defineProperty(event, 'dataTransfer', {
+        value: { setData: (k: string, v: string) => data.set(k, v), effectAllowed: '' },
+      });
+      act(() => button!.dispatchEvent(event));
+    };
+    drag('dragstart');
+    used('code128');
+    expect(recent(view)).toEqual([names.date, names.text]);
+    drag('dragend');
+    expect(recent(view)).toEqual([names.code128, names.date, names.text]);
+  });
+
+  it('折叠成图标条时用过的，展开以后也在', () => {
+    // 图标条上的按钮要外壳的命令
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    act(() =>
+      root!.render(
+        <ShellContext.Provider value={{} as ShellCommands}>
+          <ComponentsPanel />
+        </ShellContext.Provider>,
+      ),
+    );
+    const view = container;
+    act(() => editorStore.getState().setComponentPanelMode('collapsed'));
+    used('qr');
+    act(() => editorStore.getState().setComponentPanelMode('expanded'));
+    expect(recent(view)).toEqual([names.qr]);
+  });
+
+  it('各分类开没开着记在 store 里：第一次“标志”收着、别的开着，点过的照记下的', () => {
+    const view = render();
+    used('qr');
+    expect(groups(view).map((group) => group.open)).toEqual([true, true, true, true, true, false]);
+    act(() => groups(view)[0]!.querySelector('summary')!.click());
+    act(() => groups(view).at(-1)!.querySelector('summary')!.click());
+    expect(editorStore.getState().componentGroupsOpen).toEqual({ recent: false, marks: true });
+    expect(groups(view).map((group) => group.open)).toEqual([false, true, true, true, true, true]);
+  });
+});
+
 /** 开着一份 `pages` 页的文档，修改入口会（或者不会）盖骑缝章时的组件面板。 */
 function renderWithSeamDocument(options: { pages?: number; seam?: boolean } = {}): HTMLDivElement {
   const { pages = 5, seam = true } = options;
@@ -346,7 +455,7 @@ describe('组件面板：搜索', () => {
 
   it('写了字就不分类，平铺显示名字对得上的组件；同一个组件只出现一次', () => {
     const view = render();
-    expect(view.querySelectorAll('.mg-comp-group')).toHaveLength(6);
+    expect(view.querySelectorAll('.mg-comp-group')).toHaveLength(5);
     type(view, '印章');
     expect(view.querySelectorAll('.mg-comp-group')).toHaveLength(0);
     expect(view.querySelectorAll('.mg-comp-results')).toHaveLength(1);
@@ -377,7 +486,7 @@ describe('组件面板：搜索', () => {
         .dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     });
     expect(view.querySelector<HTMLInputElement>('.mg-panel-search-input')!.value).toBe('');
-    expect(view.querySelectorAll('.mg-comp-group')).toHaveLength(6);
+    expect(view.querySelectorAll('.mg-comp-group')).toHaveLength(5);
     expect(view.querySelector('.mg-empty')).toBeNull();
   });
 

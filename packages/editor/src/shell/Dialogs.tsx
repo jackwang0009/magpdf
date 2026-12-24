@@ -134,9 +134,14 @@ export function UnsavedDialog({ names, busy, onSave, onDiscard, onCancel }: Unsa
   );
 }
 
+/** 提示框里的一条提示。除了“知道了”，还可以多给一个动作（最近打开的文档打不开时的“从列表里去掉”）。 */
+export interface ShellNotice extends HostNotice {
+  readonly action?: { readonly label: string; readonly run: () => void };
+}
+
 export interface NoticeDialogProps {
   /** 要告诉用户的事；一次显示一条，点“知道了”再显示下一条 */
-  readonly notice: HostNotice | null;
+  readonly notice: ShellNotice | null;
   readonly onDismiss: () => void;
 }
 
@@ -144,12 +149,24 @@ export interface NoticeDialogProps {
 export function NoticeDialog({ notice, onDismiss }: NoticeDialogProps) {
   if (!notice) return null;
   const title = notice.kind === 'error' ? t.host.errorTitle : t.host.noticeTitle;
+  const action = notice.action;
   return (
     <div className="mg-dialog-backdrop" role="alertdialog" aria-modal="true" aria-label={title}>
       <div className="mg-dialog mg-notice" data-kind={notice.kind}>
         <header className="mg-dialog-title">{title}</header>
         <p className="mg-notice-message">{notice.message}</p>
         <div className="mg-dialog-actions">
+          {action ? (
+            <button
+              type="button"
+              onClick={() => {
+                action.run();
+                onDismiss();
+              }}
+            >
+              {action.label}
+            </button>
+          ) : null}
           <button type="button" onClick={onDismiss} autoFocus>
             {t.host.ok}
           </button>

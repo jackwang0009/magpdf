@@ -3045,7 +3045,7 @@ async function sessionA() {
     });
 
     await step('A8 骑缝章对话框的印章库列表里有它', page, async () => {
-      await page.locator('button.mg-comp-item[aria-haspopup="dialog"]').click();
+      await page.locator('button.mg-comp-item[aria-haspopup="dialog"]').first().click();
       const dialog = page.locator('dialog.mg-seam-dialog[aria-label="骑缝章"]');
       await dialog.waitFor();
       await waitFor(

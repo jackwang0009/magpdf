@@ -1164,7 +1164,7 @@ const dialogOf = (page) => page.locator(DIALOG);
 
 /** 点组件面板里的骑缝章，等对话框出来、印章库读完。 */
 async function openDialog(page) {
-  await page.locator(ITEM).click();
+  await page.locator(ITEM).first().click();
   await dialogOf(page).waitFor({ state: 'visible', timeout: 10_000 });
   await waitFor(
     '印章库读完',
@@ -1442,8 +1442,8 @@ async function sessionA() {
         info.popup,
       );
       expectThat('A1', info.hasIcon, '有图标', info.hasIcon);
-      await page.locator(ITEM).scrollIntoViewIfNeeded();
-      const box = await page.locator(ITEM).boundingBox();
+      await page.locator(ITEM).first().scrollIntoViewIfNeeded();
+      const box = await page.locator(ITEM).first().boundingBox();
       await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
       await sleep(300);
       expectThat(
@@ -1480,8 +1480,8 @@ async function sessionA() {
         `提示是“${TEXT.onePageTitle}”`,
         info.title,
       );
-      await page.locator(ITEM).scrollIntoViewIfNeeded();
-      const box = await page.locator(ITEM).boundingBox();
+      await page.locator(ITEM).first().scrollIntoViewIfNeeded();
+      const box = await page.locator(ITEM).first().boundingBox();
       await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
       await sleep(300);
       expectThat(
@@ -1514,7 +1514,7 @@ async function sessionA() {
         info.title,
       );
       expectThat('A3', info.disabled === false, '五页的文档里可点', info.disabled);
-      await page.locator(ITEM).scrollIntoViewIfNeeded();
+      await page.locator(ITEM).first().scrollIntoViewIfNeeded();
       await page
         .locator('.mg-components-panel')
         .screenshot({ path: join(shots, 'seam-seal-a-enabled.png') });

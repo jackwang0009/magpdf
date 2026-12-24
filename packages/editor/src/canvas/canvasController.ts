@@ -3112,11 +3112,19 @@ export class CanvasController {
   /** 在第 `page` 页的 `at`（页面坐标）放下：组件，或者置入的图片（只放在选它时的那份文档里）。放了返回 true。 */
   private putComponent(placement: Placement, page: number, at: Point): boolean {
     if (typeof placement === 'string') {
-      if (this.editor) this.editor.placeComponent(page, placement, at);
-      else this.store.getState().placeComponent(this.documentId, page, placement, at);
+      const placed = () => this.store.getState().noteComponentUsed(placement);
+      if (this.editor) {
+        this.editor.placeComponent(page, placement, at, undefined, undefined, placed);
+      } else {
+        this.store.getState().placeComponent(this.documentId, page, placement, at);
+        placed();
+      }
     } else {
       if (placement.documentId !== this.documentId || !this.editor?.placeImage) return false;
-      this.editor.placeImage(page, placement.file, at, placement.kind);
+      const { file, kind } = placement;
+      this.editor.placeImage(page, file, at, kind, () =>
+        this.store.getState().noteComponentUsed(kind),
+      );
     }
     this.invalidate();
     return true;
@@ -3947,7 +3955,13 @@ export class CanvasController {
       state.setStatusMessage(t.status.shapeUnavailable);
       return;
     }
-    this.editor.insertShape(page, shapeRequest({ ...state.shapeSettings, shape }, from, to));
+    const request = shapeRequest({ ...state.shapeSettings, shape }, from, to);
+    // 组件面板上的形状只有线条和矩形，画成了记进“最近使用”（圆角矩形、椭圆不记）
+    const placed =
+      shape === 'line' || shape === 'rect'
+        ? () => this.store.getState().noteComponentUsed(shape)
+        : undefined;
+    this.editor.insertShape(page, request, undefined, placed);
   }
 
   /**

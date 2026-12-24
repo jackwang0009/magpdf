@@ -22,6 +22,7 @@ export const zhCN = {
   menuItems: {
     new: '新建…',
     open: '打开…',
+    openRecent: '最近打开的文档',
     close: '关闭',
     save: '保存',
     saveAs: '另存为…',
@@ -681,7 +682,13 @@ export const zhCN = {
     newTitle: '新建 PDF',
     /** 新建对话框左边的分组（单选列表）：新建的文档从哪里来 */
     sources: '新建方式',
-    groups: { blank: '空白文档', builtin: '内置模板', mine: '我的模板', shared: '共享模板' },
+    groups: {
+      recent: '最近使用',
+      blank: '空白文档',
+      builtin: '内置模板',
+      mine: '我的模板',
+      shared: '共享模板',
+    },
     search: '搜索模板名称或分类',
     categoryFilter: '分类',
     /** 没填分类的模板归到这一类（和主进程存的一样） */
@@ -1769,6 +1776,19 @@ export const zhCN = {
     none: '没有打开的文档',
     dirtyMark: '*',
     closeTab: '关闭',
+  },
+  /** 启动页和最近打开的文档（《交互设计》6.1） */
+  start: {
+    dropHint: '也可以把 PDF 拖进来',
+    recentTitle: '最近打开的文档',
+    clear: '清空列表',
+    remove: '从列表里去掉',
+    removeNamed: '从列表里去掉 {name}',
+    yesterday: '昨天 {time}',
+    monthDay: '{month} 月 {day} 日',
+    yearMonthDay: '{year} 年 {month} 月 {day} 日',
+    /** 菜单里同名的文档带上所在文件夹 */
+    menuSameName: '{name}（{folder}）',
   },
   /** 形状工具（U）和路径的外观；“填充”“描边”用 properties 里的 */
   shapes: {

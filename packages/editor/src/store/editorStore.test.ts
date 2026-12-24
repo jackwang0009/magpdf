@@ -445,3 +445,31 @@ describe('编辑器状态：模拟文档里的套打字段', () => {
     expect(store.getState().documents.doc!.history).toEqual(history);
   });
 });
+
+describe('编辑器状态：最近使用的组件和分类开合', () => {
+  it('用过的排到最前面、不重复，最多 6 个；本来就在最前面时列表不换', () => {
+    const store = createEditorStore();
+    const used = () => store.getState().recentComponents;
+    for (const id of ['text', 'qr', 'line', 'seal', 'date', 'awb'] as const) {
+      store.getState().noteComponentUsed(id);
+    }
+    store.getState().noteComponentUsed('qr');
+    expect(used()).toEqual(['qr', 'awb', 'date', 'seal', 'line', 'text']);
+    const before = used();
+    store.getState().noteComponentUsed('qr');
+    expect(used()).toBe(before);
+    store.getState().noteComponentUsed('image');
+    expect(used()).toEqual(['image', 'qr', 'awb', 'date', 'seal', 'line']);
+  });
+
+  it('启动时读进来的整个换掉现在的；点开合只改那一类', () => {
+    const store = createEditorStore();
+    store.getState().restoreComponentPrefs(['seal'], { marks: true });
+    expect(store.getState().recentComponents).toEqual(['seal']);
+    store.getState().setComponentGroupOpen('basic', false);
+    expect(store.getState().componentGroupsOpen).toEqual({ marks: true, basic: false });
+    const groups = store.getState().componentGroupsOpen;
+    store.getState().setComponentGroupOpen('basic', false);
+    expect(store.getState().componentGroupsOpen).toBe(groups);
+  });
+});

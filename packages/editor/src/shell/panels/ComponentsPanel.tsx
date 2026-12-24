@@ -4,6 +4,7 @@ import { useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { canvasRegistry } from '../../canvas/canvasController';
 import { COMPONENT_DRAG_TYPE, isPlaceable } from '../../document/components';
+import type { ComponentCategory, RecentComponentId } from '../../document/componentUse';
 import { IMAGE_FILE_ACCEPT } from '../../document/imageFile';
 import type { ImageKind } from '../../document/types';
 import { format, t } from '../../i18n';
@@ -18,10 +19,11 @@ import { componentMatches } from './componentSearch';
 import { PanelFrame, PanelMenuButton, PanelSearch } from './PanelFrame';
 import { StampLibraryDialog } from './StampLibraryDialog';
 
-type Category = keyof typeof t.components.categories;
-
-const CATEGORIES: readonly { id: Category; items: readonly ComponentId[] }[] = [
-  { id: 'recent', items: ['code128', 'text', 'date', 'seal'] },
+/** 固定的分类。“最近使用”排在它们前面，是真的用过的那几个（store 里记着），一个都没用过时不显示。 */
+const CATEGORIES: readonly {
+  id: Exclude<ComponentCategory, 'recent'>;
+  items: readonly ComponentId[];
+}[] = [
   { id: 'basic', items: ['text', 'date', 'serial', 'checkbox', 'image', 'line', 'rect'] },
   {
     id: 'barcode',
@@ -38,6 +40,20 @@ const ALL_COMPONENTS: readonly ComponentId[] = [
 ];
 
 /**
+ * “最近使用”现在画哪几个。手里拿着组件（等着点页面放下）、或者正从面板往外拖的时候不重排，免得按钮在鼠标底下
+ * 换了位置；放下以后照新的顺序排。
+ */
+function useShownRecent(dragging: boolean): readonly RecentComponentId[] {
+  const recent = useEditorStore((s) => s.recentComponents);
+  const holding = useEditorStore((s) => s.placing !== null);
+  const [shown, setShown] = useState(recent);
+  const frozen = holding || dragging;
+  // 渲染时直接改状态：React 马上拿新的重画一遍，不会先把旧顺序画出来
+  if (!frozen && shown !== recent) setShown(recent);
+  return frozen ? shown : recent;
+}
+
+/**
  * 组件面板：分类可展开成缩略图网格或列表。整个面板折叠时显示 32px 图标条。
  * 搜索框里写了字（名称或拼音首字母）时不分类，平铺显示对得上的组件。
  */
@@ -47,9 +63,16 @@ export function ComponentsPanel() {
   const mode = useEditorStore((s) => s.componentPanelMode);
   const setMode = useEditorStore((s) => s.setComponentPanelMode);
   const [query, setQuery] = useState('');
+  const groupsOpen = useEditorStore((s) => s.componentGroupsOpen);
+  const setGroupOpen = useEditorStore((s) => s.setComponentGroupOpen);
+  /** 正从面板往外拖着一个组件（拖放的开始、结束事件冒泡到这里） */
+  const [dragging, setDragging] = useState(false);
+  const recent = useShownRecent(dragging);
   if (mode === 'collapsed') return <ComponentStrip />;
   const searching = query.trim() !== '';
   const found = searching ? ALL_COMPONENTS.filter((id) => componentMatches(id, query)) : [];
+  const categories: readonly { id: ComponentCategory; items: readonly ComponentId[] }[] =
+    recent.length > 0 ? [{ id: 'recent', items: recent }, ...CATEGORIES] : CATEGORIES;
   return (
     <PanelFrame
       className="mg-components-panel"
@@ -89,37 +112,50 @@ export function ComponentsPanel() {
       }
     >
       {mode !== 'expanded' ? <CollapsedHint /> : null}
-      {searching ? (
-        found.length === 0 ? (
-          <p className="mg-empty">{t.components.noMatch}</p>
-        ) : (
-          <ul className="mg-comp-items mg-comp-results" data-view={view}>
-            {found.map((item) => (
-              <li key={item}>
-                <ComponentItem id={item} />
-              </li>
-            ))}
-          </ul>
-        )
-      ) : (
-        CATEGORIES.map(({ id, items }) => (
-          <details key={id} className="mg-comp-group" open={id !== 'marks'}>
-            <summary className="mg-comp-heading">
-              <Icon name="caret" size={10} />
-              {t.components.categories[id]}
-              <span className="mg-panel-count mg-comp-count">{items.length}</span>
-            </summary>
-            <ul className="mg-comp-items" data-view={view}>
-              {items.map((item) => (
+      <div onDragStart={() => setDragging(true)} onDragEnd={() => setDragging(false)}>
+        {searching ? (
+          found.length === 0 ? (
+            <p className="mg-empty">{t.components.noMatch}</p>
+          ) : (
+            <ul className="mg-comp-items mg-comp-results" data-view={view}>
+              {found.map((item) => (
                 <li key={item}>
                   <ComponentItem id={item} />
                 </li>
               ))}
             </ul>
-            {id === 'stamp' ? <StampLibraryButton /> : null}
-          </details>
-        ))
-      )}
+          )
+        ) : (
+          categories.map(({ id, items }) => {
+            // 第一次照默认：“标志”收着，别的开着；点过的记着
+            const open = groupsOpen[id] ?? id !== 'marks';
+            return (
+              <details key={id} className="mg-comp-group" open={open}>
+                <summary
+                  className="mg-comp-heading"
+                  onClick={(event) => {
+                    // 开合由 store 说了算（要记到本机），不让 details 自己切
+                    event.preventDefault();
+                    setGroupOpen(id, !open);
+                  }}
+                >
+                  <Icon name="caret" size={10} />
+                  {t.components.categories[id]}
+                  <span className="mg-panel-count mg-comp-count">{items.length}</span>
+                </summary>
+                <ul className="mg-comp-items" data-view={view}>
+                  {items.map((item) => (
+                    <li key={item}>
+                      <ComponentItem id={item} />
+                    </li>
+                  ))}
+                </ul>
+                {id === 'stamp' ? <StampLibraryButton /> : null}
+              </details>
+            );
+          })
+        )}
+      </div>
     </PanelFrame>
   );
 }

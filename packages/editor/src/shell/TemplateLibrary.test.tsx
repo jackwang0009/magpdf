@@ -139,8 +139,12 @@ function previewed(item: TemplateEntry, pageCount = 1): TemplateEntry {
   };
 }
 
-/** 一套假的模板库宿主：`calls` 记下调过什么；`override` 换掉某一个方法。 */
-function fakeHost(state: World, override: Partial<TemplateLibraryHost> = {}) {
+/** 一套假的模板库宿主：`calls` 记下调过什么；`override` 换掉某一个方法，`recent` 是“最近使用”的模板编号。 */
+function fakeHost(
+  state: World,
+  override: Partial<TemplateLibraryHost> = {},
+  recent?: NonNullable<TemplateHost['recentTemplates']>,
+) {
   const calls: string[] = [];
   const creates: NewDocumentSource[] = [];
   const everyShared = () => Object.values(state.shared).flat();
@@ -203,6 +207,7 @@ function fakeHost(state: World, override: Partial<TemplateLibraryHost> = {}) {
     },
     store: () => Promise.reject(new Error('这个对话框用不到')),
     library,
+    ...(recent ? { recentTemplates: recent } : {}),
   };
   return { templates, calls, creates };
 }
@@ -222,6 +227,8 @@ function open(
   options: {
     readonly variant?: 'new' | 'library';
     readonly initialImport?: TemplateImportResult;
+    /** 新建对话框打开时指定的分组（“从模板新建…”） */
+    readonly initialGroup?: 'mine';
   } = {},
 ) {
   const statuses: string[] = [];
@@ -233,7 +240,7 @@ function open(
   };
   const view = render(
     options.variant === 'new' ? (
-      <NewPdfDialog {...props} />
+      <NewPdfDialog {...props} initialGroup={options.initialGroup} />
     ) : (
       <TemplateLibraryDialog {...props} initialImport={options.initialImport} />
     ),
@@ -580,6 +587,174 @@ describe('新建 PDF 对话框：迟到的预览和列表', () => {
     await settle();
     click(view.radio('共享模板'));
     expect(view.cardNames()).toEqual(['新的']);
+  });
+});
+
+describe('新建 PDF 对话框：最近使用', () => {
+  const recent =
+    (...ids: string[]) =>
+    () =>
+      Promise.resolve(ids);
+  const checked = (view: HTMLElement) =>
+    view.querySelector('.mg-new-group input:checked')?.parentElement?.textContent;
+  const pressed = (card: HTMLButtonElement) => card.getAttribute('aria-pressed') === 'true';
+  const submit = async (view: HTMLElement) => {
+    act(() => {
+      view
+        .querySelector('form')!
+        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await settle();
+  };
+
+  it('最上面多一组“最近使用”：打开就选在这一组、选中第一张，焦点在这一组上，直接新建就是它', async () => {
+    const host = fakeHost(world(), {}, recent('bl', 'builtin:carton-mark', '没有了'));
+    const ui = open(host, { variant: 'new' });
+    // 读到之前照旧是空白文档
+    expect(checked(ui.view)).toBe('空白文档');
+    await settle();
+    expect(ui.groups()).toEqual(['最近使用', '空白文档', '内置模板', '我的模板', '共享模板']);
+    expect(checked(ui.view)).toBe('最近使用');
+    expect(ui.cardNames()).toEqual(['提单', '进仓标签']);
+    expect(pressed(ui.card('提单'))).toBe(true);
+    expect(document.activeElement).toBe(ui.radio('最近使用'));
+    expect(ui.view.querySelector('input[type="search"]')).toBeNull();
+    // 我的模板的卡片写分类，内置的不写
+    expect(ui.card('提单').querySelectorAll('.mg-template-card-details')).toHaveLength(2);
+    expect(ui.card('进仓标签').querySelectorAll('.mg-template-card-details')).toHaveLength(1);
+    await submit(ui.view);
+    expect(host.creates).toEqual([{ kind: 'template', id: 'bl' }]);
+  });
+
+  it('记的模板都不在了、一个也没记过、读不出来：没有这一组，照旧选空白文档', async () => {
+    for (const ids of [recent('没有了'), recent(), () => Promise.reject(new Error('读不出来'))]) {
+      const ui = open(fakeHost(world(), {}, ids), { variant: 'new' });
+      await settle();
+      expect(ui.groups()).not.toContain('最近使用');
+      expect(checked(ui.view)).toBe('空白文档');
+      expect(ui.alerts()).toEqual([]);
+    }
+  });
+
+  it('读到之前已经点过别的组：不跳过去，这一组照样出现', async () => {
+    const slow = deferred<readonly string[]>();
+    const ui = open(
+      fakeHost(world(), {}, () => slow.promise),
+      { variant: 'new' },
+    );
+    await settle();
+    click(ui.radio('内置模板'));
+    await act(async () => slow.resolve(['bl']));
+    await settle();
+    expect(ui.groups()).toContain('最近使用');
+    expect(checked(ui.view)).toBe('内置模板');
+  });
+
+  it('读到之前在空白文档里填过字、或者用鼠标点过对话框里的地方：不跳过去', async () => {
+    for (const touch of [
+      (view: HTMLElement) =>
+        type(view.querySelector<HTMLInputElement>('input[id$="-pages"]')!, '3'),
+      (view: HTMLElement) =>
+        act(() => {
+          view.querySelector('form')!.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+        }),
+    ]) {
+      const slow = deferred<readonly string[]>();
+      const ui = open(
+        fakeHost(world(), {}, () => slow.promise),
+        { variant: 'new' },
+      );
+      await settle();
+      touch(ui.view);
+      await act(async () => slow.resolve(['bl']));
+      await settle();
+      expect(ui.groups()).toContain('最近使用');
+      expect(checked(ui.view)).toBe('空白文档');
+    }
+  });
+
+  it('从“从模板新建…”进来选的是“我的模板”，不跳到“最近使用”', async () => {
+    const ui = open(fakeHost(world(), {}, recent('bl')), { variant: 'new', initialGroup: 'mine' });
+    await settle();
+    expect(ui.groups()).toContain('最近使用');
+    expect(checked(ui.view)).toBe('我的模板');
+  });
+
+  it('共享文件夹的列表晚到：按用过的先后插进来，选中的那张不换；只取列着的那几张的预览', async () => {
+    const shared = deferred<{ templates: TemplateEntry[]; truncated: boolean }>();
+    const state = world();
+    const host = fakeHost(
+      state,
+      { folders: async () => [COMPANY], sharedList: () => shared.promise },
+      recent('shared:1', 'box'),
+    );
+    const ui = open(host, { variant: 'new' });
+    await settle();
+    expect(checked(ui.view)).toBe('最近使用');
+    expect(ui.cardNames()).toEqual(['箱唛']);
+    await act(async () =>
+      shared.resolve({ templates: state.shared['shared-a']!, truncated: false }),
+    );
+    await settle();
+    expect(ui.cardNames()).toEqual(['订舱单', '箱唛']);
+    expect(pressed(ui.card('箱唛'))).toBe(true);
+    expect(pressed(ui.card('订舱单'))).toBe(false);
+    expect(host.calls).toEqual(['preview:shared:1']);
+  });
+
+  it('只记着共享模板的：默认组在读共享文件夹之前就定了，列表到了这一组才出现，不跳过去', async () => {
+    const shared = deferred<{ templates: TemplateEntry[]; truncated: boolean }>();
+    const state = world();
+    const host = fakeHost(
+      state,
+      { folders: async () => [COMPANY], sharedList: () => shared.promise },
+      recent('shared:2'),
+    );
+    const ui = open(host, { variant: 'new' });
+    await settle();
+    expect(ui.groups()).not.toContain('最近使用');
+    await act(async () =>
+      shared.resolve({ templates: state.shared['shared-a']!, truncated: false }),
+    );
+    await settle();
+    expect(ui.groups()[0]).toBe('最近使用');
+    expect(checked(ui.view)).toBe('空白文档');
+    click(ui.radio('最近使用'));
+    expect(ui.cardNames()).toEqual(['发票']);
+    expect(pressed(ui.card('发票'))).toBe(true);
+  });
+
+  it('打不开的照样列着，不能选；右键菜单里“从模板新建”灰着', async () => {
+    const state = world();
+    state.mine.push(entry('bad', '坏的', { problem: '这个文件不是 PDF' }));
+    const host = fakeHost(state, {}, recent('bad', 'box'));
+    const ui = open(host, { variant: 'new' });
+    await settle();
+    expect(ui.cardNames()).toEqual(['坏的', '箱唛']);
+    expect(pressed(ui.card('箱唛'))).toBe(true);
+    click(ui.card('坏的'));
+    expect(pressed(ui.card('坏的'))).toBe(false);
+    expect(pressed(ui.card('箱唛'))).toBe(true);
+    press(ui.card('坏的'), 'F10', { shiftKey: true });
+    expect(ui.menuItem('从模板新建').disabled).toBe(true);
+    cancel(ui.dialogs()[0]!);
+    await submit(ui.view);
+    expect(host.creates).toEqual([{ kind: 'template', id: 'box' }]);
+  });
+
+  it('改名以后编号变了的共享模板还在这一组里', async () => {
+    const host = fakeHost(world(), {}, recent('shared:2'));
+    const ui = open(host, { variant: 'new' });
+    await settle();
+    click(ui.radio('最近使用'));
+    press(ui.card('发票'), 'F10', { shiftKey: true });
+    click(ui.menuItem('名称和分类…'));
+    type(ui.input('名称'), '商业发票');
+    click(ui.button('确定'));
+    await settle();
+    expect(checked(ui.view)).toBe('最近使用');
+    expect(ui.cardNames()).toEqual(['商业发票']);
+    expect(pressed(ui.card('商业发票'))).toBe(true);
   });
 });
 

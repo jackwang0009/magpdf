@@ -131,3 +131,29 @@ describe('模板的主进程命令', () => {
     expect(library.importDropped).toBeDefined();
   });
 });
+
+describe('最近使用的主进程命令', () => {
+  it('命令名和参数照接口约定：清空整个列表时不带编号', async () => {
+    const calls: unknown[] = [];
+    bridge.invoke.mockImplementation((command, args) => {
+      calls.push([command, args]);
+      return Promise.resolve(null);
+    });
+    createEngineHost();
+    const options = bridge.options!;
+    calls.length = 0;
+
+    await options.recentTemplates!();
+    await options.recent!.documents();
+    await options.recent!.open('0123456789abcdef');
+    await options.recent!.remove('0123456789abcdef');
+    await options.recent!.remove();
+    expect(calls).toEqual([
+      ['recent_templates', undefined],
+      ['recent_documents', undefined],
+      ['open_recent', { id: '0123456789abcdef' }],
+      ['recent_document_remove', { id: '0123456789abcdef' }],
+      ['recent_document_remove', {}],
+    ]);
+  });
+});

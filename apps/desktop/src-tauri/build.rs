@@ -10,6 +10,10 @@ fn main() {
         tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(&[
             "engine_request",
             "open_document_dialog",
+            "recent_documents",
+            "open_recent",
+            "recent_document_remove",
+            "recent_templates",
             "choose_save_path",
             "save_to_chosen_path",
             "settings_get",

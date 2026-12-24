@@ -533,10 +533,11 @@ pub(crate) async fn template_update(
     name: String,
     category: String,
 ) -> Result<TemplateEntry, RpcError> {
+    let old = id.clone();
     let target = target(id)?;
     let (name, category) = checked_names(&name, &category)?;
     let _one = shell.template_changes.lock().await;
-    match target {
+    let updated = match target {
         Target::Mine(id) => {
             ensure_closed(&shell, &shell.templates.template_path(&id)?)?;
             let templates = shell.templates.clone();
@@ -557,7 +558,10 @@ pub(crate) async fn template_update(
             let cache = shell.previews.clone();
             blocking(move || move_shared(&cache, &folder, &file, name, &category)).await
         }
-    }
+    }?;
+    // 共享模板改名、换分类，编号跟着变：最近用过的记录也跟着换
+    shell.recent.rename_template(&old, updated.id());
+    Ok(updated)
 }
 
 /// 共享模板改名、换分类。分类没变（不分大小写）就还在原来的目录里。
@@ -606,6 +610,7 @@ fn move_shared(
 /// 删掉模板。共享的删的是文件夹里的文件。
 #[tauri::command]
 pub(crate) async fn template_remove(shell: State<'_, Shell>, id: String) -> Result<(), RpcError> {
+    let old = id.clone();
     let target = target(id)?;
     let _one = shell.template_changes.lock().await;
     match target {
@@ -626,7 +631,9 @@ pub(crate) async fn template_remove(shell: State<'_, Shell>, id: String) -> Resu
             })
             .await
         }
-    }
+    }?;
+    shell.recent.remove_template(&old);
+    Ok(())
 }
 
 /// 打开模板本身来编辑；已经开着就切过去。有打开密码的返回 `null`（界面另外收到要密码的事件）。
