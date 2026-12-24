@@ -233,6 +233,9 @@ names! {
         DOC_CREATE_BUILTIN = "doc.createBuiltin";
         /// 主进程用：列出内置模板，没有参数，返回 [`BuiltinTemplate`] 的数组，顺序固定。
         TEMPLATE_BUILTINS = "template.builtins";
+        /// 主进程用：看一份 PDF 当模板是什么样（页数、首页尺寸、缩略图、是不是套打），参数见
+        /// [`TemplateInspectParams`]，返回 [`TemplatePreview`]。不打开成文档，不改文件。
+        TEMPLATE_INSPECT = "template.inspect";
         /// 主进程用：读一份要当套打底图的文件（PDF 或者图片），给出这一页的尺寸和预览图，参数见
         /// [`OverlayBasePageParams`]。不打开成文档。
         OVERLAY_BASE_PAGE = "overlay.basePage";
@@ -507,6 +510,21 @@ pub struct DocInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub permissions: Option<DocPermissions>,
+    /// 开着的是模板本身（“编辑模板”）：主进程按路径认出来填上，引擎从不填。不是模板时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub template: Option<DocTemplate>,
+}
+
+/// 开着的这份文档是哪个模板（[`DocInfo::template`]）：存盘就是改模板。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DocTemplate {
+    /// 模板的名称。
+    pub name: String,
+    /// 在共享文件夹里：改了别的同事用到的也变。
+    pub shared: bool,
 }
 
 /// 作者许可的操作（ISO 32000-1 表 22，照 PDFium 说的），`true` 是许可。至少有一项不许可时才有这个结构。
@@ -645,6 +663,18 @@ fn default_blank_pages() -> u32 {
 pub struct DocExportTemplateParams {
     pub doc_id: u32,
     pub path: String,
+}
+
+/// 看一份 PDF 当模板是什么样（`template.inspect`）。`path`、`docId` 只给一个：`path` 是磁盘上的一份 PDF（导入的文件、
+/// 共享文件夹里的模板），有打开密码的报 `E_PASSWORD_REQUIRED`；`docId` 是开着的文档现在的样子（编辑模板存盘之后
+/// 更新模板库里记的页数和缩略图）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TemplateInspectParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_id: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -16,6 +16,7 @@ import type {
   OverlayHost,
   PrintHost,
   TemplateHost,
+  TemplateLibraryHost,
 } from './editorHost';
 import { MenuBar } from './MenuBar';
 import { ShellContext } from './shellContext';
@@ -553,6 +554,31 @@ describe('菜单栏：新建套打模板', () => {
       act(() => root?.unmount());
       container?.remove();
     }
+  });
+
+  it('宿主能管理模板：有“从模板新建…”“导入模板…”“管理模板…”，没开着文档也能点', () => {
+    act(() => editorStore.getState().closeDocument('menu-doc'));
+    const run: string[] = [];
+    const managed = { ...templates, library: {} as TemplateLibraryHost };
+    for (const label of ['从模板新建…', '导入模板…', '管理模板…']) {
+      const view = openFileMenu({ ...engineHost, templates: managed }, run);
+      expect(item(view, label).disabled).toBe(false);
+      act(() => item(view, label).click());
+      act(() => root?.unmount());
+      container?.remove();
+    }
+    expect(run).toEqual(['file.newFromTemplate', 'file.importTemplate', 'file.manageTemplates']);
+  });
+
+  it('宿主不能管理模板：只有“从模板新建…”；没有模板库时三项都没有', () => {
+    const view = openFileMenu({ ...engineHost, templates }, []);
+    expect(item(view, '从模板新建…')).toBeDefined();
+    expect(item(view, '导入模板…')).toBeUndefined();
+    expect(item(view, '管理模板…')).toBeUndefined();
+    act(() => root?.unmount());
+    container?.remove();
+    const none = openFileMenu(engineHost, []);
+    expect(item(none, '从模板新建…')).toBeUndefined();
   });
 });
 

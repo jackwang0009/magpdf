@@ -26,6 +26,7 @@ pub(crate) fn needs(
         | method::DOC_CREATE_BUILTIN
         | method::DOC_CREATE_OVERLAY
         | method::TEMPLATE_BUILTINS
+        | method::TEMPLATE_INSPECT
         | method::OVERLAY_BASE_PAGE
         | method::PRINT_CALIBRATION
         | method::FONT_SYSTEM

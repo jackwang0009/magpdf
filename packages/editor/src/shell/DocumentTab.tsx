@@ -10,7 +10,7 @@ export interface DocumentTabParams {
 }
 
 /**
- * 文档标签页 28px：标题、未保存标记 `*`、关闭按钮（方案 8.2）。
+ * 文档标签页 28px：标题、未保存标记 `*`、关闭按钮（方案 8.2）；开着的是模板本身时名字前标“模板”（《交互设计》6.1）。
  * dockview 默认标签太宽，这里自己画；高度由主题变量控制。
  */
 export function DocumentTab(props: IDockviewPanelHeaderProps<DocumentTabParams>) {
@@ -28,6 +28,7 @@ export function DocumentTab(props: IDockviewPanelHeaderProps<DocumentTabParams>)
       <span className="mg-doc-tab-icon">
         <Icon name="pages" size={12} />
       </span>
+      {doc?.template ? <span className="mg-doc-tab-tag">{t.templates.tag}</span> : null}
       <span className="mg-doc-tab-title">
         {title}
         {doc?.snapshot.dirty ? (

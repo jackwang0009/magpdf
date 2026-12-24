@@ -29,6 +29,9 @@ export const zhCN = {
     saveTemplate: '存储为模板…',
     saveAsTemplate: '存储为模板…',
     newOverlay: '新建套打模板…',
+    newFromTemplate: '从模板新建…',
+    importTemplate: '导入模板…',
+    manageTemplates: '管理模板…',
     batch: '批量生成…',
     exportImages: '导出为图片…',
     print: '打印…',
@@ -240,7 +243,7 @@ export const zhCN = {
   /** 偏好设置（《交互设计》6.8） */
   preferences: {
     title: '偏好设置',
-    tabs: { edit: '编辑', ocr: '识别' },
+    tabs: { edit: '编辑', ocr: '识别', templates: '模板' },
     historyLimit: '历史记录步数',
     steps: '步',
     recoveryInterval: '恢复文件间隔',
@@ -678,8 +681,12 @@ export const zhCN = {
     newTitle: '新建 PDF',
     /** 新建对话框左边的分组（单选列表）：新建的文档从哪里来 */
     sources: '新建方式',
-    groups: { blank: '空白文档', builtin: '内置模板', mine: '我的模板' },
+    groups: { blank: '空白文档', builtin: '内置模板', mine: '我的模板', shared: '共享模板' },
     search: '搜索模板名称或分类',
+    categoryFilter: '分类',
+    /** 没填分类的模板归到这一类（和主进程存的一样） */
+    uncategorized: '未分类',
+    allCategories: '全部分类',
     loading: '正在读取模板…',
     noMatches: '没有匹配的模板',
     noTemplates: '还没有模板。可以用 文件 > 存储为模板… 把当前文档存进来。',
@@ -730,6 +737,61 @@ export const zhCN = {
     cancel: '取消',
     documentUnavailable: '当前文档暂时不可用',
     pageCount: '{n} 页',
+    /** 存储为模板：分类、名称在那个地方已经有了 */
+    exists: '已经有「{name}」了',
+    replace: '换掉原来的',
+    destination: '存到',
+    destinationMine: '我的模板',
+    /** 共享模板的卡片 */
+    locked: '有打开密码',
+    broken: '打不开',
+    readingShared: '正在读取共享文件夹…',
+    sharedEmpty: '这个文件夹里还没有模板。',
+    sharedTruncated: '这个文件夹里的 PDF 太多，只列出了一部分。',
+    sharedIntro:
+      '把同步盘或网络共享里的一个文件夹加进来，里面的 PDF 就能当模板用，用同一个文件夹的同事都看得到。',
+    addSharedFolder: '添加共享文件夹…',
+    /** 模板库对话框（文件 > 管理模板…） */
+    libraryTitle: '模板库',
+    close: '关闭',
+    /** 卡片的右键菜单和模板库下面的按钮 */
+    menuLabel: '模板“{name}”',
+    createFromTemplate: '从模板新建',
+    edit: '编辑模板',
+    rename: '名称和分类…',
+    exportTemplate: '导出…',
+    remove: '删除…',
+    importTemplates: '导入…',
+    exported: '已导出模板“{file}”',
+    /** 名称和分类 */
+    nameTitle: '名称和分类',
+    confirmName: '确定',
+    /** 删除前确认 */
+    deleteTitle: '删除模板',
+    deleteQuestion: '删除模板“{name}”？',
+    deleteMine: '删掉之后找不回来。已经从它新建的文档不受影响。',
+    deleteShared: '共享文件夹里的文件会一起删掉，别的同事也用不到它了。',
+    confirmDelete: '删除',
+    /** 导入 */
+    imported: '已导入 {n} 份模板',
+    importFailed: '有 {n} 个文件没能导入：',
+    importFailedLine: '“{name}”：{reason}',
+    dropHint: '松开鼠标，导入为模板',
+    webviewTooOld: '这台电脑上的 WebView2 太旧，不能拖进来导入，请点“导入…”',
+    notOnDisk:
+      '拖进来的不全是磁盘上的文件（比如还在压缩包里或者是网页上的），请先保存到电脑里再导入',
+    /** 编辑模板时：标签页上的小标签、页面顶部的提示条、保存成功 */
+    tag: '模板',
+    editingBanner: '正在编辑模板「{name}」。保存后，以后从它新建的文档就是改过的样子。',
+    editingShared: '用这个共享文件夹的同事也一样。',
+    updated: '模板「{name}」已更新',
+    updatedWithLayers: '模板「{name}」已更新，{n} 页扫描页写入了识别文字层',
+    /** 偏好设置「模板」页 */
+    folderRemoveHint: '移除只是不再列出，不会删掉文件夹里的文件。',
+    addFolder: '添加文件夹…',
+    removeFolder: '移除',
+    removeFolderName: '移除“{name}”',
+    noFolders: '还没有添加共享文件夹。',
   },
   /** 识别文字（OCR，方案 6.2） */
   ocr: {

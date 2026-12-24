@@ -14,6 +14,7 @@ export const METHOD = {
   DOC_EXPORT_TEMPLATE: 'doc.exportTemplate',
   DOC_CREATE_BUILTIN: 'doc.createBuiltin',
   TEMPLATE_BUILTINS: 'template.builtins',
+  TEMPLATE_INSPECT: 'template.inspect',
   OVERLAY_BASE_PAGE: 'overlay.basePage',
   DOC_CREATE_OVERLAY: 'doc.createOverlay',
   DOC_CLOSE: 'doc.close',

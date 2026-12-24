@@ -86,11 +86,29 @@ pub(crate) fn single_file(chosen: PathBuf, accepted: &[&str]) -> Result<PathBuf,
     Ok(path)
 }
 
-/// 对话框从文档所在的目录开始（草稿除外）。
+/// 对话框从文档所在的目录开始（草稿、我的模板除外：它们在本程序自己的目录里，用户不该往那里存东西）。
 pub(crate) fn start_beside(dialog: rfd::AsyncFileDialog, doc: &DocInfo) -> rfd::AsyncFileDialog {
-    match Path::new(&doc.path).parent() {
-        Some(dir) if doc.draft != Some(true) => dialog.set_directory(dir),
-        _ => dialog,
+    match start_directory(doc) {
+        Some(dir) => dialog.set_directory(dir),
+        None => dialog,
+    }
+}
+
+fn start_directory(doc: &DocInfo) -> Option<&Path> {
+    let own = doc.draft == Some(true) || doc.template.as_ref().is_some_and(|t| !t.shared);
+    Path::new(&doc.path).parent().filter(|_| !own)
+}
+
+/// 默认文件名是这份文档的名字时用的：我的模板的标题是“名称.pdf”，名称里可以有 `/`、`:` 这些文件名里不能用的字符。
+pub(crate) fn document_file_name(doc: &DocInfo) -> String {
+    if doc
+        .template
+        .as_ref()
+        .is_some_and(|template| !template.shared)
+    {
+        format!("{}.pdf", document_stem(&doc.title))
+    } else {
+        doc.title.clone()
     }
 }
 
@@ -176,5 +194,47 @@ mod tests {
             dir.join("b.pdf")
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn doc(path: &str, title: &str, draft: bool, template: Option<bool>) -> DocInfo {
+        DocInfo {
+            doc_id: 1,
+            path: path.to_owned(),
+            title: title.to_owned(),
+            page_count: 1,
+            page_width: 0.0,
+            page_height: 0.0,
+            unsaved: false,
+            version: 0,
+            draft: draft.then_some(true),
+            signed: None,
+            encrypted: None,
+            permissions: None,
+            template: template.map(|shared| magpdf_ipc::messages::DocTemplate {
+                name: title.trim_end_matches(".pdf").to_owned(),
+                shared,
+            }),
+        }
+    }
+
+    /// 我的模板：对话框不从模板库开始，默认文件名里不能用的字符去掉；共享模板、普通文档照旧。
+    #[test]
+    fn dialogs_neither_start_in_the_library_nor_use_illegal_names() {
+        let mine = doc(
+            r"C:\lib\1-2-3\template.pdf",
+            "箱唛/A:1.pdf",
+            false,
+            Some(false),
+        );
+        assert_eq!(start_directory(&mine), None);
+        assert_eq!(document_file_name(&mine), "箱唛A1.pdf");
+        let shared = doc(r"D:\s\提单.pdf", "提单.pdf", false, Some(true));
+        assert_eq!(start_directory(&shared), Some(Path::new(r"D:\s")));
+        assert_eq!(document_file_name(&shared), "提单.pdf");
+        let plain = doc(r"D:\a\b.PDF", "b.PDF", false, None);
+        assert_eq!(start_directory(&plain), Some(Path::new(r"D:\a")));
+        assert_eq!(document_file_name(&plain), "b.PDF");
+        let draft = doc(r"C:\drafts\x\未命名-1.pdf", "未命名-1.pdf", true, None);
+        assert_eq!(start_directory(&draft), None);
     }
 }

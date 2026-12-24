@@ -69,6 +69,7 @@ import type {
   HostNotice,
   PasswordRequest,
   RecoverableDocument,
+  TemplateImportResult,
 } from './editorHost';
 import { ExportImagesDialog } from './ExportImagesDialog';
 import { loadExportPrefs, saveExportPrefs } from './exportPrefs';
@@ -100,7 +101,8 @@ import { PrintDialog } from './PrintDialog';
 import { SeamDeleteDialog } from './SeamDeleteDialog';
 import { SplitDialog } from './SplitDialog';
 import type { PageSize } from './splitGrid';
-import { NewPdfDialog, StoreTemplateDialog } from './TemplateDialogs';
+import { NewPdfDialog, StoreTemplateDialog, TemplateLibraryDialog } from './TemplateDialogs';
+import type { TemplateGroup } from './TemplateBrowserDialog';
 import { Toolbar, ToolbarSwatches } from './Toolbar';
 import { Workbench } from './Workbench';
 import { builtinCounts, documentPreset } from './presets';
@@ -365,10 +367,15 @@ export function EditorShell({
   const replaceInput = useRef<HTMLInputElement>(null);
   const replaceTarget = useRef<ImageCropTarget | null>(null);
   const [templateDialog, setTemplateDialog] = useState<
-    | { readonly mode: 'new' }
+    | { readonly mode: 'new'; readonly group?: TemplateGroup }
+    | { readonly mode: 'library'; readonly imported?: TemplateImportResult }
     | { readonly mode: 'store'; readonly id: string; readonly name: string }
     | null
   >(null);
+  /** “存储为模板”上次存到哪里（共享文件夹编号；null 是“我的模板”），这次运行里记着 */
+  const lastTemplateFolder = useRef<string | null>(null);
+  /** “导入模板…”的系统对话框还开着时，不再弹第二个 */
+  const importingTemplates = useRef(false);
   // 套打模板：系统对话框里选好底图之后，才弹出裁剪、校正的对话框。`pickingBase` 防止系统对话框还没返回时
   // 又点一次菜单
   const [overlayBase, setOverlayBase] = useState<OverlayBase | null>(null);
@@ -706,6 +713,28 @@ export function EditorShell({
           if (host?.templates) setTemplateDialog({ mode: 'new' });
           else openDocument('blank');
           return true;
+        case 'file.newFromTemplate':
+          if (host?.templates) setTemplateDialog({ mode: 'new', group: 'mine' });
+          return true;
+        case 'file.manageTemplates':
+          if (host?.templates?.library) setTemplateDialog({ mode: 'library' });
+          return true;
+        case 'file.importTemplate': {
+          const library = host?.templates?.library;
+          if (!library || importingTemplates.current) return true;
+          importingTemplates.current = true;
+          library
+            .importTemplates()
+            .then((imported) => {
+              // 导进来了（或者有没导进来的）：打开模板库看结果；取消了什么也不做
+              if (imported) setTemplateDialog({ mode: 'library', imported });
+            })
+            .catch((error: unknown) => notifyError(describeError(error)))
+            .finally(() => {
+              importingTemplates.current = false;
+            });
+          return true;
+        }
         case 'file.saveTemplate': {
           const state = store.getState();
           const id = state.activeDocumentId;
@@ -1195,6 +1224,13 @@ export function EditorShell({
     notifyError,
   ]);
 
+  /** 从套打模板新建好了：直接到“填写”，光标在第一项 */
+  const startFilling = () => {
+    commands.run('window.fillPanel');
+    const id = store.getState().activeDocumentId;
+    if (id) store.getState().requestFill(id, null);
+  };
+
   // 全局键盘：工具快捷键、视图命令、Space 临时抓手
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -1377,12 +1413,17 @@ export function EditorShell({
               templates={host.templates}
               setStatusMessage={(text) => store.getState().setStatusMessage(text)}
               onClose={() => setTemplateDialog(null)}
-              onOverlayCreated={() => {
-                // 从套打模板新建：直接到“填写”，光标在第一项
-                commands.run('window.fillPanel');
-                const id = store.getState().activeDocumentId;
-                if (id) store.getState().requestFill(id, null);
-              }}
+              onOverlayCreated={startFilling}
+              initialGroup={templateDialog.group}
+            />
+          ) : null}
+          {host?.templates?.library && templateDialog?.mode === 'library' ? (
+            <TemplateLibraryDialog
+              templates={host.templates}
+              setStatusMessage={(text) => store.getState().setStatusMessage(text)}
+              onClose={() => setTemplateDialog(null)}
+              onOverlayCreated={startFilling}
+              initialImport={templateDialog.imported}
             />
           ) : null}
           {host?.templates && templateDialog?.mode === 'store' ? (
@@ -1390,8 +1431,10 @@ export function EditorShell({
               templates={host.templates}
               documentId={templateDialog.id}
               suggestedName={templateDialog.name}
+              initialFolder={lastTemplateFolder.current}
               onClose={() => setTemplateDialog(null)}
-              onStored={(entry) => {
+              onStored={(entry, folder) => {
+                lastTemplateFolder.current = folder;
                 store.getState().setStatusMessage(format(t.templates.saved, { name: entry.name }));
                 setTemplateDialog(null);
               }}
@@ -1536,6 +1579,7 @@ export function EditorShell({
               grid={store.getState().viewAids.grid}
               onGridSaved={(grid) => store.getState().setViewAids({ grid })}
               {...(host?.clearOcrCache ? { clearOcrCache: () => host.clearOcrCache!() } : {})}
+              {...(host?.templates?.library ? { templateLibrary: host.templates.library } : {})}
             />
           ) : null}
           <BenchmarkDialog

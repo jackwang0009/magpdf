@@ -5,18 +5,19 @@ import { describeError } from '../engine/transport';
 import { format, t } from '../i18n';
 import { SETTING_RANGES, invalidSetting } from '../settings';
 import type { AppSettings, SettingsHost } from '../settings';
+import type { TemplateLibraryHost } from './editorHost';
+import { TemplateFolderSettings } from './TemplateFolderSettings';
 import { checkGrid } from './viewAidPrefs';
 
-type Tab = 'edit' | 'ocr';
-const TABS: readonly Tab[] = ['edit', 'ocr'];
+type Tab = 'edit' | 'ocr' | 'templates';
 /** 恢复文件间隔的几个选项（秒）。文件里是别的值时把它也列上。 */
 const INTERVALS = [30, 60, 120, 300, 600, 1800, 3600];
 
 /**
- * 偏好设置（《交互设计》6.8，Ctrl+K）。先做有功能撑着的两页：「编辑」（历史记录步数、恢复文件间隔、微移步长、
- * 网格间距和细分）和「识别」（打开扫描件时自动识别、保存时写入文字层、清空识别缓存）。改完点「确定」一起存，
- * 「取消」或 Esc 什么也不改；「清空识别缓存」是马上做的动作。网格的两项和「视图」里的开关一样记在本机
- * （`shell/viewAidPrefs`），不在 `AppSettings` 里。
+ * 偏好设置（《交互设计》6.8，Ctrl+K）。做有功能撑着的几页：「编辑」（历史记录步数、恢复文件间隔、微移步长、
+ * 网格间距和细分）、「识别」（打开扫描件时自动识别、保存时写入文字层、清空识别缓存）和「模板」（共享模板文件夹，
+ * 宿主能管理模板时才有）。改完点「确定」一起存，「取消」或 Esc 什么也不改；「清空识别缓存」、添加和移除共享
+ * 文件夹是马上做的动作。网格的两项和「视图」里的开关一样记在本机（`shell/viewAidPrefs`），不在 `AppSettings` 里。
  */
 export function PreferencesDialog({
   settings,
@@ -26,6 +27,7 @@ export function PreferencesDialog({
   clearOcrCache,
   grid,
   onGridSaved,
+  templateLibrary,
 }: {
   readonly settings: AppSettings;
   readonly host: SettingsHost;
@@ -34,6 +36,7 @@ export function PreferencesDialog({
   readonly clearOcrCache?: () => Promise<void>;
   readonly grid: GridSettings;
   readonly onGridSaved: (grid: GridSettings) => void;
+  readonly templateLibrary?: TemplateLibraryHost;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [tab, setTab] = useState<Tab>('edit');
@@ -46,6 +49,7 @@ export function PreferencesDialog({
   const [subdivisions, setSubdivisions] = useState(String(grid.subdivisions));
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
+  const tabs: readonly Tab[] = templateLibrary ? ['edit', 'ocr', 'templates'] : ['edit', 'ocr'];
 
   useEffect(() => {
     const node = dialog.current;
@@ -126,7 +130,7 @@ export function PreferencesDialog({
       >
         <div className="mg-preferences-body">
           <div className="mg-preferences-tabs" role="tablist">
-            {TABS.map((id) => (
+            {tabs.map((id) => (
               <button
                 key={id}
                 type="button"
@@ -209,6 +213,8 @@ export function PreferencesDialog({
                 </label>
                 <p className="mg-preferences-hint">{t.preferences.editHint}</p>
               </>
+            ) : tab === 'templates' && templateLibrary ? (
+              <TemplateFolderSettings library={templateLibrary} />
             ) : (
               <>
                 <label className="mg-preferences-check">

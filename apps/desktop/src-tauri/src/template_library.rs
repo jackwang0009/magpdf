@@ -1,7 +1,8 @@
-//! 本机模板及从模板新建的草稿。模板 PDF 和目录信息一起提交，草稿有自己的文件。
+//! 本机模板（“我的模板”）及从模板新建的草稿。模板 PDF 和目录信息一起提交，草稿有自己的文件。改目录信息先写临时
+//! 文件、落盘再改名，删模板先把目录改名再删：断在中间时要么是老的要么是新的，列表照样读得出来。
 
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -10,8 +11,17 @@ use std::future::Future;
 
 use magpdf_ipc::messages::{BuiltinTemplate, ErrorCode, RpcError, TemplatePreview};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::sync::OnceCell;
+
+use crate::shared_templates::UNCATEGORIZED;
+use crate::template_cache::Preview;
+use crate::template_docs::{nested, path_key};
+
+/// 名称最长几个字。
+pub(crate) const MAX_NAME_CHARS: usize = 100;
+/// 分类最长几个字。
+const MAX_CATEGORY_CHARS: usize = 60;
 
 const PDF: &str = "template.pdf";
 const ENTRY: &str = "entry.json";
@@ -37,9 +47,21 @@ pub(crate) struct TemplateEntry {
     name: String,
     category: String,
     /// 内置模板（随程序带的，由引擎现做，不在模板库里）。从 `entry.json` 读出来的一律是用户模板，文件里写了
-    /// 也不算。
+    /// 也不算。下面几项同样是现算的，不从 `entry.json` 读，也不写进去。
     #[serde(default, skip_deserializing)]
     builtin: bool,
+    /// 在哪个共享文件夹里（文件夹编号）；我的模板、内置的是 `None`。
+    #[serde(default, skip_deserializing)]
+    folder: Option<String>,
+    /// 共享模板的页数、尺寸、缩略图还没读过（`template_preview` 补上）。
+    #[serde(default, skip_deserializing)]
+    pending: bool,
+    /// 这份 PDF 当不了模板的原因，可以直接给用户看。
+    #[serde(default, skip_deserializing)]
+    problem: Option<String>,
+    /// 有打开密码：看不到页数和缩略图，新建时会问密码。
+    #[serde(default, skip_deserializing)]
+    locked: bool,
     #[serde(flatten)]
     preview: TemplatePreview,
 }
@@ -48,13 +70,172 @@ impl TemplateEntry {
     /// 引擎列出的内置模板：编号前加 [`BUILTIN_PREFIX`]。
     fn from_builtin(template: BuiltinTemplate) -> Self {
         Self {
-            id: format!("{BUILTIN_PREFIX}{}", template.id),
-            name: template.name,
-            category: template.category,
             builtin: true,
-            preview: template.preview,
+            ..Self::mine(
+                format!("{BUILTIN_PREFIX}{}", template.id),
+                template.name,
+                template.category,
+                template.preview,
+            )
         }
     }
+
+    fn mine(id: String, name: String, category: String, preview: TemplatePreview) -> Self {
+        Self {
+            id,
+            name,
+            category,
+            builtin: false,
+            folder: None,
+            pending: false,
+            problem: None,
+            locked: false,
+            preview,
+        }
+    }
+
+    /// 共享文件夹里的一份。`preview` 是 `None` 时还没读过（`pending`）。
+    pub(crate) fn shared(
+        id: String,
+        name: String,
+        category: String,
+        folder: String,
+        preview: Option<Preview>,
+    ) -> Self {
+        let nothing = TemplatePreview {
+            page_count: 0,
+            page_width: 0.0,
+            page_height: 0.0,
+            thumbnail: None,
+            overlay: false,
+        };
+        let (preview, pending, problem, locked) = match preview {
+            None => (nothing, true, None, false),
+            Some(Preview::Ready(preview)) => (preview, false, None, false),
+            Some(Preview::Locked) => (nothing, false, None, true),
+            Some(Preview::Problem(problem)) => (nothing, false, Some(problem), false),
+        };
+        Self {
+            folder: Some(folder),
+            pending,
+            problem,
+            locked,
+            ..Self::mine(id, name, category, preview)
+        }
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// 同一分类里同名（都不分大小写）的模板；`except` 是正在改的那一份的编号。
+pub(crate) fn same_name<'a>(
+    entries: &'a [TemplateEntry],
+    category: &str,
+    name: &str,
+    except: Option<&str>,
+) -> Option<&'a TemplateEntry> {
+    let category = category.to_lowercase();
+    let name = name.to_lowercase();
+    entries.iter().find(|entry| {
+        entry.category.to_lowercase() == category
+            && entry.name.to_lowercase() == name
+            && Some(entry.id.as_str()) != except
+    })
+}
+
+/// 导入时用的名称：同一分类里已经有了就叫“名称 (2)”“名称 (3)”……，长度照样不超过 [`MAX_NAME_CHARS`]。
+pub(crate) fn free_name(entries: &[TemplateEntry], category: &str, name: &str) -> String {
+    if same_name(entries, category, name, None).is_none() {
+        return name.to_owned();
+    }
+    (2_u32..)
+        .map(|number| {
+            let suffix = format!(" ({number})");
+            let base: String = name
+                .chars()
+                .take(MAX_NAME_CHARS - suffix.chars().count())
+                .collect();
+            format!("{}{suffix}", base.trim_end())
+        })
+        .find(|candidate| same_name(entries, category, candidate, None).is_none())
+        .unwrap_or_else(|| name.to_owned())
+}
+
+/// 导入时从文件名起名称：控制字符去掉，头尾空格去掉，超过 [`MAX_NAME_CHARS`] 的截短；什么都不剩就叫“模板”。
+pub(crate) fn name_from_file(file: &Path) -> String {
+    let stem = file
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let cleaned: String = stem.chars().filter(|c| !c.is_control()).collect();
+    let cut: String = cleaned.trim().chars().take(MAX_NAME_CHARS).collect();
+    let cut = cut.trim_end();
+    if cut.is_empty() {
+        "模板".to_owned()
+    } else {
+        cut.to_owned()
+    }
+}
+
+/// 名称、分类：去掉头尾空格；名称不能空、不超过 100 字，分类不超过 60 字、空的算“未分类”，都不能有控制字符。
+pub(crate) fn checked_names(name: &str, category: &str) -> Result<(String, String), RpcError> {
+    let name = template_text(name, MAX_NAME_CHARS)?;
+    if name.is_empty() {
+        return Err(invalid("请填写模板名称"));
+    }
+    let category = template_text(category, MAX_CATEGORY_CHARS)?;
+    let category = if category.is_empty() {
+        UNCATEGORIZED.to_owned()
+    } else {
+        category
+    };
+    Ok((name, category))
+}
+
+/// `entry.json` 的内容，格式和以前一样。
+fn entry_json(
+    id: &str,
+    name: &str,
+    category: &str,
+    preview: &TemplatePreview,
+) -> Map<String, Value> {
+    let mut entry = Map::new();
+    entry.insert("id".to_owned(), id.into());
+    entry.insert("name".to_owned(), name.into());
+    entry.insert("category".to_owned(), category.into());
+    entry.insert("builtin".to_owned(), false.into());
+    insert_preview(&mut entry, preview);
+    entry
+}
+
+fn insert_preview(entry: &mut Map<String, Value>, preview: &TemplatePreview) {
+    if let Ok(Value::Object(fields)) = serde_json::to_value(preview) {
+        entry.extend(fields);
+    }
+}
+
+/// 先写临时文件、落盘，再改名换上去。
+fn write_atomically(file: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = file.with_extension("json.tmp");
+    let mut out = File::create(&tmp)?;
+    out.write_all(bytes)?;
+    out.sync_all()?;
+    drop(out);
+    fs::rename(&tmp, file)
+}
+
+/// 只拷内容、落盘：`fs::copy` 会把只读之类的属性一起带过来。
+pub(crate) fn copy_contents(source: &Path, target: &Path) -> io::Result<()> {
+    let mut from = File::open(source)?;
+    let mut to = File::create(target)?;
+    io::copy(&mut from, &mut to)?;
+    to.sync_all()
 }
 
 /// 内置模板自己的编号（不带前缀）：小写字母、数字和连字符，不能是空的。
@@ -143,16 +324,7 @@ impl TemplateLibrary {
         name: &str,
         category: &str,
     ) -> Result<PendingTemplate, RpcError> {
-        let name = template_text(name, 100)?;
-        if name.is_empty() {
-            return Err(invalid("请填写模板名称"));
-        }
-        let category = template_text(category, 60)?;
-        let category = if category.is_empty() {
-            "未分类".to_owned()
-        } else {
-            category
-        };
+        let (name, category) = checked_names(name, category)?;
         let (dir, id, _) = reserve_directory(&self.library, ".saving-").map_err(library_io)?;
         Ok(PendingTemplate {
             dir,
@@ -173,6 +345,117 @@ impl TemplateLibrary {
         let dir = self.library.join(id);
         Self::read_entry(&dir, id)?;
         Ok(dir.join(PDF))
+    }
+
+    /// 编号是 `id` 的我的模板。
+    pub(crate) fn entry(&self, id: &str) -> Result<TemplateEntry, RpcError> {
+        self.template_path(id)?;
+        Self::read_entry(&self.library.join(id), id)
+    }
+
+    /// 改名称、分类（名称、分类先过 [`checked_names`]）。
+    pub(crate) fn rename(
+        &self,
+        id: &str,
+        name: &str,
+        category: &str,
+    ) -> Result<TemplateEntry, RpcError> {
+        self.rewrite(id, |entry| {
+            entry.insert("name".to_owned(), name.into());
+            entry.insert("category".to_owned(), category.into());
+        })
+    }
+
+    /// 模板的内容换过了：页数、尺寸、缩略图、套打标记照新的记。
+    pub(crate) fn set_preview(
+        &self,
+        id: &str,
+        preview: &TemplatePreview,
+    ) -> Result<TemplateEntry, RpcError> {
+        self.rewrite(id, |entry| insert_preview(entry, preview))
+    }
+
+    /// 读出 `entry.json`，改了再原子地写回去；不认识的键原样留着。
+    fn rewrite(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut Map<String, Value>),
+    ) -> Result<TemplateEntry, RpcError> {
+        self.template_path(id)?;
+        let dir = self.library.join(id);
+        let bytes = fs::read(dir.join(ENTRY)).map_err(library_io)?;
+        let mut entry: Map<String, Value> =
+            serde_json::from_slice(&bytes).map_err(|_| invalid("模板目录信息已损坏"))?;
+        change(&mut entry);
+        let bytes = serde_json::to_vec(&entry).map_err(|_| invalid("模板目录信息写入失败"))?;
+        write_atomically(&dir.join(ENTRY), &bytes).map_err(library_io)?;
+        Self::read_entry(&dir, id)
+    }
+
+    /// 删掉一个模板。先把目录改名（列表里立刻就没有了），再删；删到一半断了的下次启动时清掉。
+    pub(crate) fn remove(&self, id: &str) -> Result<(), RpcError> {
+        self.template_path(id)?;
+        let doomed = self.library.join(format!(".removing-{id}"));
+        fs::rename(self.library.join(id), &doomed).map_err(library_io)?;
+        if let Err(error) = fs::remove_dir_all(&doomed) {
+            tracing::warn!("删掉的模板没清干净，下次启动时再清：{error}");
+        }
+        Ok(())
+    }
+
+    /// `path` 是不是我的模板的文件（`<模板库>/<编号>/template.pdf`），是的话返回编号和名称（读不到名称就用“模板”）。
+    /// 认的时候只比路径；名称从 `entry.json` 读，就在本机。
+    pub(crate) fn template_at(&self, path: &Path) -> Option<(String, String)> {
+        let key = path_key(path);
+        let id = key
+            .strip_prefix(&path_key(&self.library))?
+            .strip_prefix('\\')?
+            .strip_suffix(PDF)?
+            .strip_suffix('\\')?;
+        if !valid_id(id) {
+            return None;
+        }
+        let name = Self::read_entry(&self.library.join(id), id)
+            .map_or_else(|_| "模板".to_owned(), |entry| entry.name);
+        Some((id.to_owned(), name))
+    }
+
+    /// `folder` 在模板库、草稿目录里，或者包着它们：这样的文件夹不能当共享文件夹。
+    pub(crate) fn overlaps(&self, folder: &Path) -> bool {
+        nested(folder, &self.library) || nested(folder, &self.drafts)
+    }
+
+    /// 清掉存模板、导入做到一半留下的 `.saving-*`（只清放了一天以上的：同时开着的另一个 MagPDF 可能正在用）和删到
+    /// 一半的 `.removing-*`。只认自己起的名字。启动时调一次。
+    pub(crate) fn sweep_pending(&self) {
+        self.sweep_pending_older_than(Duration::from_secs(24 * 60 * 60));
+    }
+
+    fn sweep_pending_older_than(&self, age: Duration) {
+        let Ok(entries) = fs::read_dir(&self.library) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            let ours = |prefix: &str| name.strip_prefix(prefix).is_some_and(valid_id);
+            let stale = || {
+                entry
+                    .metadata()
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+                    .is_some_and(|elapsed| elapsed >= age)
+            };
+            if ours(".removing-") || (ours(".saving-") && stale()) {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
     }
 
     pub(crate) fn prepare_draft(&self) -> Result<DraftFile, RpcError> {
@@ -288,17 +571,16 @@ impl PendingTemplate {
     }
 
     pub(crate) fn save(self, preview: TemplatePreview) -> Result<TemplateEntry, RpcError> {
-        let entry = TemplateEntry {
-            id: self.id.clone(),
-            name: self.name.clone(),
-            category: self.category.clone(),
-            builtin: false,
-            preview,
-        };
+        let entry = entry_json(&self.id, &self.name, &self.category, &preview);
         let bytes = serde_json::to_vec(&entry).map_err(|_| invalid("模板目录信息写入失败"))?;
-        fs::write(self.dir.join(ENTRY), bytes).map_err(library_io)?;
+        write_atomically(&self.dir.join(ENTRY), &bytes).map_err(library_io)?;
         fs::rename(&self.dir, &self.target).map_err(library_io)?;
-        Ok(entry)
+        Ok(TemplateEntry::mine(
+            self.id.clone(),
+            self.name.clone(),
+            self.category.clone(),
+            preview,
+        ))
     }
 }
 
@@ -306,6 +588,7 @@ impl Drop for PendingTemplate {
     fn drop(&mut self) {
         let _ = fs::remove_file(self.dir.join(PDF));
         let _ = fs::remove_file(self.dir.join(ENTRY));
+        let _ = fs::remove_file(self.dir.join(ENTRY).with_extension("json.tmp"));
         let _ = fs::remove_dir(&self.dir);
     }
 }
@@ -473,26 +756,235 @@ mod tests {
             shown,
             json!({
                 "id": "builtin:carton-mark", "name": "箱唛（主唛、侧唛）", "category": "标签",
-                "builtin": true,
+                "builtin": true, "folder": null, "pending": false, "problem": null, "locked": false,
                 "pageCount": 2, "pageWidth": 283.5, "pageHeight": 283.5,
                 "thumbnail": "iVBORw0KGgo=",
                 "overlay": false,
             })
         );
-        let user = TemplateEntry {
-            id: "1a-2b-3c".to_owned(),
-            name: "我的模板".to_owned(),
-            category: "未分类".to_owned(),
-            builtin: false,
-            preview: TemplatePreview {
-                page_count: 1,
-                page_width: 100.0,
-                page_height: 150.0,
-                thumbnail: None,
-                overlay: false,
-            },
-        };
+        let user = TemplateEntry::mine(
+            "1a-2b-3c".to_owned(),
+            "我的模板".to_owned(),
+            "未分类".to_owned(),
+            page_one(),
+        );
         assert_eq!(serde_json::to_value(&user).unwrap()["builtin"], false);
+        let shared = TemplateEntry::shared(
+            "shared:00".to_owned(),
+            "提单".to_owned(),
+            "未分类".to_owned(),
+            "shared-00".to_owned(),
+            None,
+        );
+        let shown = serde_json::to_value(&shared).unwrap();
+        assert_eq!(
+            (
+                &shown["folder"],
+                &shown["pending"],
+                &shown["pageCount"],
+                &shown["thumbnail"]
+            ),
+            (&json!("shared-00"), &json!(true), &json!(0), &json!(null))
+        );
+        let broken = TemplateEntry::shared(
+            "shared:00".to_owned(),
+            "坏的".to_owned(),
+            "未分类".to_owned(),
+            "shared-00".to_owned(),
+            Some(Preview::Problem("文件损坏".to_owned())),
+        );
+        let shown = serde_json::to_value(&broken).unwrap();
+        assert_eq!(
+            (&shown["problem"], &shown["pending"], &shown["locked"]),
+            (&json!("文件损坏"), &json!(false), &json!(false))
+        );
+    }
+
+    fn page_one() -> TemplatePreview {
+        TemplatePreview {
+            page_count: 1,
+            page_width: 100.0,
+            page_height: 150.0,
+            thumbnail: None,
+            overlay: false,
+        }
+    }
+
+    fn scratch(name: &str) -> (PathBuf, TemplateLibrary) {
+        let root = std::env::temp_dir().join(format!("magpdf-tpl-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let library = TemplateLibrary::new(&root.join("roaming"), &root.join("local"));
+        (root, library)
+    }
+
+    fn stored(library: &TemplateLibrary, name: &str, category: &str) -> TemplateEntry {
+        let pending = library.prepare_template(name, category).unwrap();
+        fs::write(pending.path(), b"%PDF").unwrap();
+        pending.save(page_one()).unwrap()
+    }
+
+    #[test]
+    fn entry_files_keep_the_old_format_and_unknown_keys() {
+        let (root, library) = scratch("entry");
+        let entry = stored(&library, " 箱唛 ", "");
+        assert_eq!((entry.name(), entry.category.as_str()), ("箱唛", "未分类"));
+        let file = library.library.join(entry.id()).join(ENTRY);
+        let written: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(
+            written,
+            json!({
+                "id": entry.id(), "name": "箱唛", "category": "未分类", "builtin": false,
+                "pageCount": 1, "pageWidth": 100.0, "pageHeight": 150.0, "thumbnail": null,
+                "overlay": false,
+            })
+        );
+        // 以后的版本写的键，改名、换内容时原样留着
+        let mut written = written;
+        written["note"] = json!("保留");
+        fs::write(&file, serde_json::to_vec(&written).unwrap()).unwrap();
+        let renamed = library.rename(entry.id(), "提单", "出口").unwrap();
+        assert_eq!(
+            (renamed.name(), renamed.category.as_str()),
+            ("提单", "出口")
+        );
+        let changed = library
+            .set_preview(
+                entry.id(),
+                &TemplatePreview {
+                    page_count: 3,
+                    overlay: true,
+                    ..page_one()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            (changed.preview.page_count, changed.preview.overlay),
+            (3, true)
+        );
+        let written: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(
+            (&written["name"], &written["note"], &written["pageCount"]),
+            (&json!("提单"), &json!("保留"), &json!(3))
+        );
+        // 写到一半留下的临时文件不影响列表
+        fs::write(file.with_extension("json.tmp"), b"{half").unwrap();
+        assert_eq!(library.list().unwrap().len(), 1);
+
+        let (id, name) = library
+            .template_at(&library.library.join(entry.id()).join("TEMPLATE.PDF"))
+            .unwrap();
+        assert_eq!((id.as_str(), name.as_str()), (entry.id(), "提单"));
+        let slashed = format!(
+            "{}/{}/template.pdf",
+            library.library.to_string_lossy().to_uppercase(),
+            entry.id()
+        );
+        assert!(
+            library.template_at(Path::new(&slashed)).is_some(),
+            "{slashed}"
+        );
+        for elsewhere in [
+            library.library.join(entry.id()).join("别的.pdf"),
+            library.library.join("template.pdf"),
+            library.library.join("abc").join("template.pdf"),
+            root.join("template.pdf"),
+        ] {
+            assert_eq!(
+                library.template_at(&elsewhere),
+                None,
+                "{}",
+                elsewhere.display()
+            );
+        }
+
+        library.remove(entry.id()).unwrap();
+        assert!(library.list().unwrap().is_empty());
+        assert!(library.entry(entry.id()).is_err());
+        assert!(library.remove("builtin:sorting").is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn names_are_checked_and_imports_get_a_free_one() {
+        let (root, library) = scratch("names");
+        stored(&library, "提单", "未分类");
+        stored(&library, "提单 (2)", "未分类");
+        stored(&library, "Box", "标签");
+        let entries = library.list().unwrap();
+        assert!(same_name(&entries, "标签", "BOX", None).is_some());
+        assert!(same_name(&entries, "未分类", "box", None).is_none());
+        let own = same_name(&entries, "标签", "box", None)
+            .unwrap()
+            .id()
+            .to_owned();
+        assert!(same_name(&entries, "标签", "box", Some(&own)).is_none());
+        assert_eq!(free_name(&entries, "未分类", "提单"), "提单 (3)");
+        assert_eq!(free_name(&entries, "未分类", "箱唛"), "箱唛");
+        let long = "长".repeat(100);
+        stored(&library, &long, "未分类");
+        let free = free_name(&library.list().unwrap(), "未分类", &long);
+        assert_eq!(free.chars().count(), 100);
+        assert!(free.ends_with(" (2)"), "{free}");
+        for (file, name) in [
+            (r"D:\a\箱唛 .pdf", "箱唛"),
+            (r"D:\a\.pdf", ".pdf"),
+            (r"D:\a\   .pdf", "模板"),
+        ] {
+            assert_eq!(name_from_file(Path::new(file)), name, "{file}");
+        }
+        assert!(checked_names("  ", "x").is_err());
+        assert!(checked_names("a\nb", "").is_err());
+        assert!(checked_names(&"长".repeat(101), "").is_err());
+        assert!(checked_names("a", &"长".repeat(61)).is_err());
+        assert_eq!(
+            checked_names(" a/b:c ", " ").unwrap(),
+            ("a/b:c".to_owned(), "未分类".to_owned())
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn half_finished_and_half_removed_templates_are_swept() {
+        let (root, library) = scratch("sweep-pending");
+        library.sweep_pending();
+        let kept = stored(&library, "留着", "");
+        let saving = library.prepare_template("一半", "").unwrap();
+        fs::write(saving.path(), b"%PDF").unwrap();
+        let saving_dir = saving.dir.clone();
+        // 进程被结束时不会清理
+        std::mem::forget(saving);
+        let removing = library.library.join(".removing-1-2-3");
+        fs::create_dir_all(&removing).unwrap();
+        let foreign = library.library.join(".saving-别人的");
+        fs::create_dir_all(&foreign).unwrap();
+
+        library.sweep_pending();
+        assert!(saving_dir.exists(), "新的不能清");
+        assert!(!removing.exists());
+        library.sweep_pending_older_than(Duration::ZERO);
+        assert!(!saving_dir.exists());
+        assert!(foreign.exists(), "不是自己起的名字不碰");
+        assert_eq!(library.list().unwrap().len(), 1);
+        assert!(library.entry(kept.id()).is_ok());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn folders_around_the_library_or_drafts_are_refused() {
+        let (root, library) = scratch("overlap");
+        stored(&library, "x", "");
+        for (folder, inside) in [
+            (root.join("roaming"), true),
+            (root.join("roaming").join("templates"), true),
+            (root.join("roaming").join("templates").join("子"), true),
+            (root.join("local"), true),
+            (root.clone(), true),
+            (root.join("roaming").join("templates-备份"), false),
+            (root.join("shared"), false),
+        ] {
+            assert_eq!(library.overlaps(&folder), inside, "{}", folder.display());
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -14,6 +14,11 @@ export interface ContextMenuProps {
   readonly opener: HTMLElement | null;
   readonly onClose: () => void;
   readonly className?: string;
+  /**
+   * 菜单挂在哪个元素里，默认 body。对话框（`showModal`）里弹的菜单要挂在那个 `<dialog>` 里面：挂在 body 上的
+   * 点不到。
+   */
+  readonly container?: HTMLElement | null;
   readonly children: ReactNode;
 }
 
@@ -48,7 +53,7 @@ function moveFocus(event: KeyboardEvent<HTMLDivElement>): void {
 }
 
 /**
- * 面板里的右键菜单：挂在 body 上，打开时焦点在第一个能点的项上，上下键在项之间走。点菜单外面、窗口缩放、
+ * 面板里的右键菜单：默认挂在 body 上，打开时焦点在第一个能点的项上，上下键在项之间走。点菜单外面、窗口缩放、
  * 菜单以外的地方滚动、按 Tab 都关掉；按 Esc 关掉并把焦点还给打开它的元素。
  */
 export function ContextMenu({
@@ -58,6 +63,7 @@ export function ContextMenu({
   opener,
   onClose,
   className,
+  container,
   children,
 }: ContextMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null);
@@ -106,6 +112,8 @@ export function ContextMenu({
       role="menu"
       aria-label={label}
       tabIndex={-1}
+      // 按菜单键打开时随后来的右键事件落在菜单上：不弹浏览器自己的菜单
+      onContextMenu={(event) => event.preventDefault()}
       onKeyDown={(event) => {
         event.stopPropagation();
         if (event.key === 'Escape') {
@@ -119,7 +127,7 @@ export function ContextMenu({
     >
       {children}
     </div>,
-    document.body,
+    container ?? document.body,
   );
 }
 

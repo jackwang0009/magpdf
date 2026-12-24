@@ -22,6 +22,7 @@ use tauri::{State, WebviewWindow};
 
 use crate::app::{DataDirs, Shell, UI_LOCALE, engine_bin};
 use crate::reveal;
+use crate::save_location::document_stem;
 
 /// 软件名。
 const PRODUCT_NAME: &str = "MagPDF";
@@ -368,10 +369,18 @@ fn attachment(shell: &Shell, doc_id: u32) -> Result<BundleDocument, String> {
     if !path.is_file() {
         return Err("磁盘上找不到这份文档了（可能被移动或删除），附不了。".to_owned());
     }
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .map_or_else(|| "文档.pdf".to_owned(), str::to_owned);
+    // 我的模板的文件都叫 template.pdf：用模板的名字
+    let file_name = if doc
+        .template
+        .as_ref()
+        .is_some_and(|template| !template.shared)
+    {
+        format!("{}.pdf", document_stem(&doc.title))
+    } else {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .map_or_else(|| "文档.pdf".to_owned(), str::to_owned)
+    };
     Ok(BundleDocument {
         source: path,
         file_name,
@@ -729,6 +738,7 @@ mod tests {
             signed: None,
             encrypted: None,
             permissions: None,
+            template: None,
         }];
         assert!(is_open_document(&docs, Path::new(r"d:\单证\bill.pdf")));
         assert!(!is_open_document(&docs, Path::new(r"d:\单证\bill.zip")));

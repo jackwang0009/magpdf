@@ -8,6 +8,7 @@ import type { GridSettings } from '../document/grid';
 import { format, t } from '../i18n';
 import { DEFAULT_SETTINGS } from '../settings';
 import type { AppSettings, SettingsHost } from '../settings';
+import type { TemplateFolder, TemplateLibraryHost } from './editorHost';
 import { PreferencesDialog } from './PreferencesDialog';
 
 declare global {
@@ -36,7 +37,11 @@ afterEach(() => {
   container = null;
 });
 
-function setup(settings: AppSettings = DEFAULT_SETTINGS, failWith?: string) {
+function setup(
+  settings: AppSettings = DEFAULT_SETTINGS,
+  failWith?: string,
+  templateLibrary?: TemplateLibraryHost,
+) {
   const patches: Partial<AppSettings>[] = [];
   const saved: AppSettings[] = [];
   const grids: GridSettings[] = [];
@@ -67,6 +72,7 @@ function setup(settings: AppSettings = DEFAULT_SETTINGS, failWith?: string) {
         }}
         grid={DEFAULT_GRID}
         onGridSaved={(grid) => grids.push(grid)}
+        {...(templateLibrary ? { templateLibrary } : {})}
       />,
     ),
   );
@@ -192,5 +198,123 @@ describe('偏好设置对话框', () => {
     expect([...select.options].map((o) => o.textContent)).toContain(
       format(t.preferences.minutes, { n: 1.5 }),
     );
+  });
+});
+
+describe('偏好设置对话框：模板', () => {
+  const COMPANY: TemplateFolder = { id: 'shared-a', name: '公司', path: 'D:\\同步盘\\公司' };
+  const TEAM: TemplateFolder = { id: 'shared-b', name: '部门', path: 'D:\\同步盘\\部门' };
+
+  /** 只给偏好设置用得上的几个方法；`calls` 记下调过什么 */
+  function library(extra: Partial<TemplateLibraryHost> = {}) {
+    let folders: TemplateFolder[] = [COMPANY];
+    const calls: string[] = [];
+    const unused = () => Promise.reject(new Error('这个用例用不到'));
+    const host: TemplateLibraryHost = {
+      folders: () => Promise.resolve(folders),
+      addFolder: () => {
+        calls.push('add');
+        folders = [...folders, TEAM];
+        return Promise.resolve(folders);
+      },
+      removeFolder: (id) => {
+        calls.push(`remove:${id}`);
+        folders = folders.filter((folder) => folder.id !== id);
+        return Promise.resolve(folders);
+      },
+      sharedList: unused,
+      preview: unused,
+      update: unused,
+      remove: unused,
+      edit: unused,
+      exportTemplate: unused,
+      importTemplates: unused,
+      ...extra,
+    };
+    return { host, calls };
+  }
+
+  const rows = (view: HTMLElement) =>
+    [...view.querySelectorAll('.mg-preferences-folders li')].map((li) => [
+      li.querySelector('.mg-preferences-folder-name')?.textContent,
+      li.querySelector('.mg-preferences-folder-path')?.textContent,
+    ]);
+
+  it('宿主能管理模板时才有“模板”页', () => {
+    const { view } = setup();
+    const tabs = () => [...view.querySelectorAll('[role="tab"]')].map((b) => b.textContent);
+    expect(tabs()).toEqual(['编辑', '识别']);
+    act(() => root?.unmount());
+    container?.remove();
+    const { view: again } = setup(DEFAULT_SETTINGS, undefined, library().host);
+    expect([...again.querySelectorAll('[role="tab"]')].map((b) => b.textContent)).toEqual([
+      '编辑',
+      '识别',
+      '模板',
+    ]);
+  });
+
+  it('列出共享文件夹；添加、移除马上生效，不用点“确定”', async () => {
+    const { host, calls } = library();
+    const { view, button, patches, closed } = setup(DEFAULT_SETTINGS, undefined, host);
+    act(() => button('模板').click());
+    await settle();
+    expect(rows(view)).toEqual([['公司', COMPANY.path]]);
+    expect(view.textContent).toContain('移除只是不再列出，不会删掉文件夹里的文件。');
+    act(() => button('添加文件夹…').click());
+    await settle();
+    expect(rows(view)).toEqual([
+      ['公司', COMPANY.path],
+      ['部门', TEAM.path],
+    ]);
+    const remove = view.querySelector<HTMLButtonElement>('button[aria-label="移除“公司”"]')!;
+    act(() => remove.click());
+    await settle();
+    expect(rows(view)).toEqual([['部门', TEAM.path]]);
+    expect(calls).toEqual(['add', 'remove:shared-a']);
+    expect(patches).toEqual([]);
+    expect(closed()).toBe(0);
+  });
+
+  it('加不进去时说原因；在系统对话框里取消了什么也不变', async () => {
+    const refused = library({
+      addFolder: () => Promise.reject(new Error('这个文件夹已经加过了')),
+    });
+    const first = setup(DEFAULT_SETTINGS, undefined, refused.host);
+    act(() => first.button('模板').click());
+    await settle();
+    act(() => first.button('添加文件夹…').click());
+    await settle();
+    expect(first.view.querySelector('[role="alert"]')?.textContent).toBe('这个文件夹已经加过了');
+    expect(rows(first.view)).toEqual([['公司', COMPANY.path]]);
+    act(() => root?.unmount());
+    container?.remove();
+    const cancelled = library({ addFolder: () => Promise.resolve(null) });
+    const second = setup(DEFAULT_SETTINGS, undefined, cancelled.host);
+    act(() => second.button('模板').click());
+    await settle();
+    act(() => second.button('添加文件夹…').click());
+    await settle();
+    expect(rows(second.view)).toEqual([['公司', COMPANY.path]]);
+    expect(second.view.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it('换了页以后才回来的清单不理，切回来重新读', async () => {
+    const answers: ((folders: TemplateFolder[]) => void)[] = [];
+    const { host } = library({
+      folders: () => new Promise<TemplateFolder[]>((resolve) => answers.push(resolve)),
+    });
+    const { view, button } = setup(DEFAULT_SETTINGS, undefined, host);
+    act(() => button('模板').click());
+    act(() => button('编辑').click());
+    act(() => button('模板').click());
+    expect(answers).toHaveLength(2);
+    await act(async () => {
+      answers[1]!([TEAM]);
+      await Promise.resolve();
+      answers[0]!([COMPANY]);
+    });
+    await settle();
+    expect(rows(view)).toEqual([['部门', TEAM.path]]);
   });
 });

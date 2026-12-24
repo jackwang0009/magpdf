@@ -47,6 +47,7 @@ export type { DocChanged } from './generated/DocChanged';
 export type { DocCloseParams } from './generated/DocCloseParams';
 export type { DocInfo } from './generated/DocInfo';
 export type { DocPermissions } from './generated/DocPermissions';
+export type { DocTemplate } from './generated/DocTemplate';
 export type { DocOpenParams } from './generated/DocOpenParams';
 export type { DocSaveParams } from './generated/DocSaveParams';
 export type { DocSaveResult } from './generated/DocSaveResult';

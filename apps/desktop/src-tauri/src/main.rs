@@ -24,8 +24,12 @@ mod printing;
 mod reveal;
 mod save_location;
 mod settings;
+mod shared_templates;
 mod shared_tiles;
 mod stamp_library;
+mod template_cache;
+mod template_commands;
+mod template_docs;
 mod template_library;
 mod webview_env;
 
@@ -52,6 +56,9 @@ const USAGE: &str = "\
                         界面端到端测试用
   MAGPDF_OPTIMIZE_OUTPUT  优化保存不弹“另存为”，直接写到这个文件，界面端到端测试用
   MAGPDF_OVERLAY_BASE  新建套打模板时不弹“选择底图”，直接用这个文件，界面端到端测试用
+  MAGPDF_TEMPLATE_EXPORT  导出模板不弹对话框，直接写到这个文件，界面端到端测试用
+  MAGPDF_TEMPLATE_IMPORT  导入模板不弹对话框，直接导入这些文件（`|` 隔开），界面端到端测试用
+  MAGPDF_TEMPLATE_FOLDER  添加共享文件夹不弹对话框，直接用这个文件夹，界面端到端测试用
   PDFIUM_PREBUILT_DIR、MAGPDF_BENCH_PDF   只有 --bench 用";
 
 /// 命令行的意思。

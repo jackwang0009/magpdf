@@ -45,7 +45,7 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 
 use crate::app::Shell;
 use crate::batch_job::{self, JobResult};
-use crate::save_location::check_location;
+use crate::save_location::{check_location, document_stem, start_beside};
 use crate::settings::SettingsFile;
 
 /// 测试用：设了这个环境变量，打印到文件的打印机（Microsoft Print to PDF）不弹“另存为”，直接把输出写到它指的
@@ -505,16 +505,9 @@ async fn choose_output(
             SaveAs::Named(stem) => dialog = dialog.set_file_name(format!("{stem}.{extension}")),
             SaveAs::Document(doc_id) => {
                 if let Some(current) = docs.iter().find(|doc| doc.doc_id == doc_id) {
-                    let stem = Path::new(&current.title).file_stem().map_or_else(
-                        || current.title.clone(),
-                        |s| s.to_string_lossy().into_owned(),
-                    );
+                    let stem = document_stem(&current.title);
                     dialog = dialog.set_file_name(format!("{stem}.{extension}"));
-                    if current.draft != Some(true)
-                        && let Some(dir) = Path::new(&current.path).parent()
-                    {
-                        dialog = dialog.set_directory(dir);
-                    }
+                    dialog = start_beside(dialog, current);
                 }
             }
         }
@@ -987,6 +980,7 @@ mod tests {
             signed: None,
             encrypted: Some(true),
             permissions: None,
+            template: None,
         };
         assert_eq!(dpi_cap(&doc), None);
         let only = |print| {

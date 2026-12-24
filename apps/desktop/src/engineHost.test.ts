@@ -88,3 +88,46 @@ describe('导出原图的两个主进程命令', () => {
     ]);
   });
 });
+
+describe('模板的主进程命令', () => {
+  it('命令名和参数照接口约定', async () => {
+    const calls: unknown[] = [];
+    bridge.invoke.mockImplementation((command, args) => {
+      calls.push([command, args]);
+      return Promise.resolve(null);
+    });
+    createEngineHost();
+    const options = bridge.options!;
+    const library = options.templateLibrary!;
+    calls.length = 0;
+
+    await options.storeTemplate!(7, '提单', '货代', 'shared-0123', true);
+    await library.folders();
+    await library.addFolder();
+    await library.removeFolder('shared-0123');
+    await library.sharedList('shared-0123');
+    await library.preview('shared:ab');
+    await library.update('shared:ab', '新名', '新类');
+    await library.remove('box');
+    await library.edit('box');
+    await library.exportTemplate('box');
+    await library.importTemplates();
+    expect(calls).toEqual([
+      [
+        'store_template',
+        { docId: 7, name: '提单', category: '货代', folder: 'shared-0123', replace: true },
+      ],
+      ['template_folders', undefined],
+      ['template_folder_add', undefined],
+      ['template_folder_remove', { id: 'shared-0123' }],
+      ['template_shared_list', { folder: 'shared-0123' }],
+      ['template_preview', { id: 'shared:ab' }],
+      ['template_update', { id: 'shared:ab', name: '新名', category: '新类' }],
+      ['template_remove', { id: 'box' }],
+      ['template_edit', { id: 'box' }],
+      ['template_export', { id: 'box' }],
+      ['template_import', undefined],
+    ]);
+    expect(library.importDropped).toBeDefined();
+  });
+});

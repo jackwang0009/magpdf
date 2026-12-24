@@ -693,6 +693,15 @@ async fn handle_request(
                 .map_err(map_engine_error)?;
             Ok(Some(frame::response_ok(id, &())))
         }
+        method::TEMPLATE_INSPECT => {
+            let p: messages::TemplateInspectParams = decode(params)?;
+            let preview = engine
+                .engine
+                .inspect_template(p)
+                .await
+                .map_err(map_engine_error)?;
+            Ok(Some(frame::response_ok(id, &preview)))
+        }
         method::OVERLAY_BASE_PAGE => {
             let p: messages::OverlayBasePageParams = decode(params)?;
             let page = engine

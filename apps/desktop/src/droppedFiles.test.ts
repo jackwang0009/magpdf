@@ -1,8 +1,12 @@
 import type { DocInfo } from '@magpdf/protocol';
 import { t } from '@magpdf/editor';
 import { describe, expect, it } from 'vitest';
-import { createDroppedFilesOpener, pageWebview } from './droppedFiles';
-import type { FilesDropped, WebView2Messaging } from './droppedFiles';
+import {
+  createDroppedFilesOpener,
+  createDroppedTemplatesImporter,
+  pageWebview,
+} from './droppedFiles';
+import type { FilesDropped, TemplatesDropped, WebView2Messaging } from './droppedFiles';
 
 function info(docId: number, title: string): DocInfo {
   return {
@@ -195,5 +199,43 @@ describe('把拖进窗口的文件交给主进程', () => {
     } finally {
       delete (window as unknown as { chrome?: unknown }).chrome;
     }
+  });
+});
+
+describe('拖到模板对话框上导入', () => {
+  it('消息的字段是 magpdfDroppedTemplates，结果按编号从 templates-dropped 回来', async () => {
+    const posted: string[] = [];
+    let handler: ((dropped: TemplatesDropped) => void) | null = null;
+    const importer = createDroppedTemplatesImporter({
+      listen: (next) => {
+        handler = next;
+        return Promise.resolve();
+      },
+      webview: () => ({ postMessageWithAdditionalObjects: (message) => posted.push(message) }),
+    });
+    const importing = importer([pdf('a.pdf')]);
+    await settle();
+    expect(posted).toEqual(['{"magpdfDroppedTemplates":1}']);
+    const result = { imported: [], failures: [{ name: 'a.pdf', message: '有打开密码' }] };
+    handler!({ token: 1, ...result });
+    expect(await importing).toEqual(result);
+    expect(await importer([])).toEqual({ imported: [], failures: [] });
+  });
+
+  it('WebView2 太旧、文件不在磁盘上时，说法是导入的', async () => {
+    const old = createDroppedTemplatesImporter({
+      listen: () => Promise.resolve(),
+      webview: () => undefined,
+    });
+    await expect(old([pdf('a.pdf')])).rejects.toThrow(t.templates.webviewTooOld);
+    const refused = createDroppedTemplatesImporter({
+      listen: () => Promise.resolve(),
+      webview: () => ({
+        postMessageWithAdditionalObjects: () => {
+          throw new TypeError('not on disk');
+        },
+      }),
+    });
+    await expect(refused([pdf('a.pdf')])).rejects.toThrow(t.templates.notOnDisk);
   });
 });

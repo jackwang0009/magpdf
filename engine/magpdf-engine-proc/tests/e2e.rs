@@ -11787,3 +11787,146 @@ async fn a_protected_overlay_base_is_named_and_asks_for_no_password() {
     drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `template.inspect`：磁盘上的文件看到的和存模板返回的、真打开的一样；`docId` 看的是现在的样子（没存的也算）；
+/// 不记进开着的文档，不改文件。
+#[tokio::test]
+async fn template_inspect_describes_files_and_open_documents() {
+    let dir = permission_dir("inspect");
+    let file = dir.join("单证.pdf");
+    std::fs::copy(sample("struct-page-rotate.pdf"), &file).unwrap();
+    let path = file.to_string_lossy().into_owned();
+    let before = std::fs::read(&file).unwrap();
+
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let inspected = engine
+        .call(method::TEMPLATE_INSPECT, json!({ "path": path }))
+        .await;
+    assert_eq!(inspected["pageCount"], 3, "{inspected}");
+    assert_eq!(inspected["overlay"], false);
+    assert!(inspected["thumbnail"].is_string(), "{inspected}");
+
+    // 看过不算打开：接着打开的是第一份
+    let doc_id = open_path(&mut engine, &path).await;
+    assert_eq!(doc_id, 1);
+    let exported = engine
+        .call(
+            method::DOC_EXPORT_TEMPLATE,
+            json!({ "docId": doc_id, "path": dir.join("模板.pdf") }),
+        )
+        .await;
+    assert_eq!(inspected, exported, "和存成模板时看到的不一样");
+
+    // 插一页空白页在最前面、不存盘：按文档看是四页，按文件看还是三页
+    engine
+        .edit(
+            method::PAGE_INSERT,
+            json!({
+                "docId": doc_id, "baseVersion": 0, "at": 0,
+                "source": { "blank": { "width": 400, "height": 300 } },
+            }),
+        )
+        .await;
+    let current = engine
+        .call(method::TEMPLATE_INSPECT, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(
+        (
+            &current["pageCount"],
+            &current["pageWidth"],
+            &current["pageHeight"]
+        ),
+        (&json!(4), &json!(400.0), &json!(300.0)),
+        "{current}"
+    );
+    assert_ne!(current["thumbnail"], inspected["thumbnail"]);
+    let on_disk = engine
+        .call(method::TEMPLATE_INSPECT, json!({ "path": path }))
+        .await;
+    assert_eq!(on_disk, inspected);
+    assert_eq!(std::fs::read(&file).unwrap(), before, "看一下不能改文件");
+
+    // 套打文档：两种看法都认得底图
+    let overlay = dir.join("套打.pdf");
+    engine
+        .call(
+            method::DOC_CREATE_OVERLAY,
+            json!({
+                "path": overlay, "source": sample("struct-page-rotate.pdf"), "page": 0,
+                "crop": [0, 0, 100, 100], "scale": 1,
+            }),
+        )
+        .await;
+    let seen = engine
+        .call(method::TEMPLATE_INSPECT, json!({ "path": overlay }))
+        .await;
+    assert_eq!(seen["overlay"], true, "{seen}");
+    let overlay_id = open_path(&mut engine, &overlay.to_string_lossy()).await;
+    let seen = engine
+        .call(method::TEMPLATE_INSPECT, json!({ "docId": overlay_id }))
+        .await;
+    assert_eq!(seen["overlay"], true, "{seen}");
+
+    // 签了名的不能完整重写，按文档看照样行
+    let signed = dir.join("合同.pdf");
+    std::fs::write(&signed, signed_pdf()).unwrap();
+    let signed_id = open_path(&mut engine, &signed.to_string_lossy()).await;
+    let seen = engine
+        .call(method::TEMPLATE_INSPECT, json!({ "docId": signed_id }))
+        .await;
+    assert_eq!(
+        (&seen["pageCount"], &seen["overlay"]),
+        (&json!(1), &json!(false)),
+        "{seen}"
+    );
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `template.inspect` 的报错和 `doc.open` 一样；`path`、`docId` 要给一个、只能给一个。只限制了权限、打开不要密码的
+/// 照常看得到。
+#[tokio::test]
+async fn template_inspect_reports_the_same_errors_as_opening() {
+    let dir = permission_dir("inspect-errors");
+    let locked = dir.join("加密.pdf");
+    write_encrypted(
+        &locked,
+        Encrypted::new(Handler::Rc4_128, "open", "owner", -4),
+    );
+    let restricted = dir.join("限制.pdf");
+    write_encrypted(
+        &restricted,
+        Encrypted::new(Handler::Rc4_128, "", "owner", NO_COPY),
+    );
+    let broken = dir.join("坏的.pdf");
+    std::fs::write(&broken, b"not a pdf at all").unwrap();
+
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    for (params, code) in [
+        (json!({}), ErrorCode::InvalidArgument),
+        (
+            json!({ "path": broken, "docId": 1 }),
+            ErrorCode::InvalidArgument,
+        ),
+        (json!({ "docId": 9 }), ErrorCode::InvalidArgument),
+        (
+            json!({ "path": dir.join("没有.pdf") }),
+            ErrorCode::FileNotFound,
+        ),
+        (json!({ "path": broken }), ErrorCode::FileDamaged),
+        (json!({ "path": locked }), ErrorCode::PasswordRequired),
+    ] {
+        let refused = engine
+            .call_err(method::TEMPLATE_INSPECT, params.clone())
+            .await;
+        assert_eq!(refused["code"], code.code(), "{params}: {refused}");
+    }
+    let seen = engine
+        .call(method::TEMPLATE_INSPECT, json!({ "path": restricted }))
+        .await;
+    assert_eq!(seen["pageCount"], 1, "{seen}");
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}

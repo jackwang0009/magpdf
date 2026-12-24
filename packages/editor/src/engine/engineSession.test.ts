@@ -37,7 +37,7 @@ import { format, t } from '../i18n';
 import type { BarcodeIssueReport, HostNotice, NewDocumentSource } from '../shell/editorHost';
 import { createEditorStore } from '../store/editorStore';
 import { EngineSession } from './engineSession';
-import type { EngineSessionOptions } from './engineSession';
+import type { EngineSessionOptions, TemplateLibraryCommands } from './engineSession';
 import {
   FAKE_FONTS,
   FAKE_OVERLAY_REASON,
@@ -3908,6 +3908,24 @@ describe('EngineSession：模板库', () => {
     thumbnail: 'AAAA',
   };
   const unused = () => Promise.reject(new Error('这个用例用不到'));
+  /** 老主进程不带的字段在会话里补的默认值 */
+  const newFields = { folder: null, pending: false, problem: null, locked: false };
+  /** 只有“编辑模板”用得上的管理命令 */
+  const libraryCommands = (
+    extra: Partial<TemplateLibraryCommands> = {},
+  ): TemplateLibraryCommands => ({
+    folders: () => Promise.resolve([]),
+    addFolder: () => Promise.resolve(null),
+    removeFolder: () => Promise.resolve([]),
+    sharedList: unused,
+    preview: unused,
+    update: unused,
+    remove: unused,
+    edit: unused,
+    exportTemplate: unused,
+    importTemplates: () => Promise.resolve(null),
+    ...extra,
+  });
 
   it('list 的结果每一项都带 builtin、overlay：主进程给了就照用，老数据没有就是 false，顺序不变', async () => {
     const { session } = setup({
@@ -3927,8 +3945,33 @@ describe('EngineSession：模板库', () => {
       ['old', false, false],
     ]);
     // 别的字段原样交给界面
-    expect(entries[0]).toEqual({ ...carton, overlay: false });
-    expect(entries[2]).toEqual({ ...legacy, id: 'old', builtin: false, overlay: false });
+    expect(entries[0]).toEqual({ ...carton, overlay: false, ...newFields });
+    expect(entries[2]).toEqual({
+      ...legacy,
+      id: 'old',
+      builtin: false,
+      overlay: false,
+      ...newFields,
+    });
+  });
+
+  it('主进程给了 folder、pending、problem、locked 就照用', async () => {
+    const shared = {
+      ...legacy,
+      id: 'shared:0123',
+      folder: 'shared-01',
+      pending: true,
+      problem: '打不开这个文件',
+      locked: true,
+    };
+    const { session } = setup({
+      listTemplates: () => Promise.resolve([shared]),
+      createDocument: unused,
+      storeTemplate: unused,
+    });
+    expect(await session.templates!.list()).toEqual([
+      { ...shared, builtin: false, overlay: false },
+    ]);
   });
 
   it('主进程给的 builtin 不是真的布尔（null 之类）：按 false 算，不会把用户的模板当成内置的', async () => {
@@ -3951,7 +3994,35 @@ describe('EngineSession：模板库', () => {
       ...legacy,
       builtin: false,
       overlay: false,
+      ...newFields,
     });
+  });
+
+  it('存储为模板：存到哪个共享文件夹、换不换掉原来的交给主进程，没给就是“我的模板”、不换', async () => {
+    const calls: unknown[][] = [];
+    const { session } = await attached({
+      listTemplates: () => Promise.resolve([]),
+      createDocument: unused,
+      storeTemplate: (...args) => {
+        calls.push(args);
+        return Promise.resolve(legacy);
+      },
+    });
+    await session.templates!.store('engine-1', '提单', '货代');
+    await session.templates!.store('engine-1', '提单', '', { folder: 'shared-01', replace: true });
+    expect(calls).toEqual([
+      [1, '提单', '货代', null, false],
+      [1, '提单', '', 'shared-01', true],
+    ]);
+  });
+
+  it('主进程没给管理模板的命令时，模板库只能列、新建、存', () => {
+    const { session } = setup({
+      listTemplates: () => Promise.resolve([]),
+      createDocument: unused,
+      storeTemplate: unused,
+    });
+    expect(session.templates!.library).toBeUndefined();
   });
 
   it('从内置模板新建：编号原样交给主进程，新建出来的文档接进来打开', async () => {
@@ -3969,6 +4040,145 @@ describe('EngineSession：模板库', () => {
     expect(sources).toEqual([{ kind: 'template', id: 'builtin:carton-mark' }]);
     expect(context.store.getState().documentOrder).toEqual(['engine-1']);
     expect(context.snapshot().pages).toHaveLength(2);
+  });
+
+  it('管理模板的结果每一项也补上默认值', async () => {
+    const entry = { ...legacy, id: 'shared:1' };
+    const filled = { ...entry, builtin: false, overlay: false, ...newFields };
+    const result = { imported: [entry], failures: [{ name: '坏.pdf', message: '不是 PDF' }] };
+    const { session } = setup({
+      listTemplates: () => Promise.resolve([]),
+      createDocument: unused,
+      storeTemplate: unused,
+      templateLibrary: libraryCommands({
+        sharedList: () => Promise.resolve({ templates: [entry], truncated: true }),
+        preview: () => Promise.resolve(entry),
+        update: () => Promise.resolve(entry),
+        importTemplates: () => Promise.resolve(result),
+        importDropped: () => Promise.resolve(result),
+      }),
+    });
+    const library = session.templates!.library!;
+    expect(await library.sharedList('shared-01')).toEqual({
+      templates: [filled],
+      truncated: true,
+    });
+    expect(await library.preview('shared:1')).toEqual(filled);
+    expect(await library.update('shared:1', '名', '类')).toEqual(filled);
+    const imported = { imported: [filled], failures: result.failures };
+    expect(await library.importTemplates()).toEqual(imported);
+    expect(await library.importDropped!([new File([], 'a.pdf')])).toEqual(imported);
+  });
+
+  it('编辑模板：打开的文档接进来，带着“这是模板”；要密码时（返回 null）什么也不开', async () => {
+    const answers: (DocInfo | null)[] = [null];
+    const context = await attached({
+      listTemplates: () => Promise.resolve([]),
+      createDocument: unused,
+      storeTemplate: unused,
+      templateLibrary: libraryCommands({ edit: () => Promise.resolve(answers.shift() ?? null) }),
+    });
+    const library = context.session.templates!.library!;
+    await library.edit('shared:1');
+    await flush();
+    expect(context.store.getState().documentOrder).toEqual(['engine-1']);
+
+    const info = context.engine.open('箱唛.pdf', [plainPage(30)]);
+    answers.push({ ...info, template: { name: '箱唛', shared: true } });
+    await library.edit('shared:1');
+    await flush();
+    expect(context.store.getState().documentOrder).toEqual(['engine-1', 'engine-2']);
+    expect(context.store.getState().documents['engine-2']!.template).toEqual({
+      name: '箱唛',
+      shared: true,
+    });
+    expect(context.store.getState().documents['engine-1']!.template).toBeUndefined();
+  });
+
+  it('开着的是模板：打开时记下，引擎重启接回来照新的，另存为以后是普通文档', async () => {
+    const answer: { path: string | null } = { path: null };
+    const context = setup({
+      saveDocumentAs: (docId) =>
+        Promise.resolve(context.engine.save({ docId, path: answer.path! })),
+    });
+    const template = { name: '箱唛', shared: false };
+    context.open.push({ ...context.engine.open('template.pdf', fourPages()), template });
+    await context.session.attach();
+    await flush();
+    const flag = (id = 'engine-1') => context.store.getState().documents[id]!.template;
+    expect(flag()).toEqual(template);
+
+    const [restored] = context.engine.restart([{ name: 'template.pdf', pages: fourPages() }]);
+    context.engine.transport.emit(EVENT.ENGINE_RESTORED, {
+      docIds: [restored!.docId],
+      docs: [{ ...restored!, template: { name: '箱唛', shared: true } }],
+    });
+    await flush();
+    expect(flag()).toEqual({ name: '箱唛', shared: true });
+
+    answer.path = 'C:\\docs\\另存.pdf';
+    expect(await context.session.saveDocument('engine-1', true)).toBe(true);
+    await flush();
+    expect(flag()).toBeUndefined();
+    expect(context.store.getState().statusMessage?.text).toBe(
+      format(t.host.saved, { name: '另存.pdf' }),
+    );
+  });
+
+  it('共享文件夹增减了、另存进共享文件夹：开着的文档是不是模板照主进程现在说的', async () => {
+    const folder = { id: 'shared-01', path: 'C:\\docs', name: 'docs' };
+    const picked: (typeof folder)[][] = [[folder]];
+    const context = setup({
+      listTemplates: () => Promise.resolve([]),
+      createDocument: unused,
+      storeTemplate: unused,
+      templateLibrary: libraryCommands({
+        addFolder: () => Promise.resolve(picked.shift() ?? null),
+        removeFolder: () => Promise.resolve([]),
+      }),
+      saveDocumentAs: (docId) =>
+        Promise.resolve(context.engine.save({ docId, path: 'C:\\docs\\另存.pdf' })),
+    });
+    const info = context.engine.open('箱唛.pdf', fourPages());
+    context.open.push(info);
+    await context.session.attach();
+    await flush();
+    const library = context.session.templates!.library!;
+    const flag = () => context.store.getState().documents['engine-1']!.template;
+    const template = { name: '箱唛', shared: true };
+
+    context.open[0] = { ...info, template };
+    expect(await library.addFolder()).toEqual([folder]);
+    expect(flag()).toEqual(template);
+    context.open[0] = info;
+    // 取消了选文件夹：什么也没变，不用再问
+    expect(await library.addFolder()).toBeNull();
+    expect(flag()).toEqual(template);
+    expect(await library.removeFolder('shared-01')).toEqual([]);
+    expect(flag()).toBeUndefined();
+
+    const moved = { name: '另存', shared: true };
+    context.open[0] = { ...info, path: 'C:\\docs\\另存.pdf', template: moved };
+    expect(await context.session.saveDocument('engine-1', true)).toBe(true);
+    await flush();
+    expect(flag()).toEqual(moved);
+  });
+
+  it('保存模板：状态栏说“模板「名称」已更新”', async () => {
+    const context = setup();
+    context.open.push({
+      ...context.engine.open('箱唛.pdf', fourPages()),
+      template: { name: '箱唛', shared: false },
+    });
+    await context.session.attach();
+    await flush();
+    expect(await context.session.saveDocument('engine-1', false)).toBe(true);
+    await flush();
+    expect(context.store.getState().statusMessage?.text).toBe('模板「箱唛」已更新');
+    expect(context.store.getState().documents['engine-1']!.template).toEqual({
+      name: '箱唛',
+      shared: false,
+    });
   });
 });
 

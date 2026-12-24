@@ -1623,6 +1623,16 @@ button.mg-history-step:not(:disabled):hover {
 .mg-doc-tab-dirty {
   margin-left: 2px;
 }
+/* 开着的是模板本身：名字前的小标记 */
+.mg-doc-tab-tag {
+  flex: none;
+  padding: 0 4px;
+  border: 1px solid var(--mg-accent);
+  border-radius: 3px;
+  color: var(--mg-accent);
+  font-size: var(--mg-font-size-small);
+  line-height: 14px;
+}
 .mg-doc-tab-close {
   width: 16px;
   height: 16px;
@@ -1936,26 +1946,26 @@ button.mg-history-step:not(:disabled):hover {
   background: var(--mg-accent);
   color: #fff;
 }
-/* 新建（《交互设计》6.1）：左边分组，右边是这一组的内容 */
-.mg-new-dialog {
+/* 新建、模板库（《交互设计》6.1）：左边分组，右边是这一组的内容 */
+.mg-template-browser {
   width: 780px;
   max-width: 94vw;
 }
-/* 窗口矮的时候只有右边那一块滚动，“取消”“新建”一排始终看得见 */
-.mg-new-dialog[open] {
+/* 窗口矮的时候只有右边那一块滚动，下面的按钮一排始终看得见 */
+.mg-template-browser[open] {
   display: flex;
   flex-direction: column;
 }
-.mg-new-dialog > .mg-dialog-title {
+.mg-template-browser > .mg-dialog-title {
   flex: none;
 }
-.mg-new-dialog > form {
+.mg-template-browser > form {
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
   min-height: 0;
 }
-.mg-new-dialog > form > :not(.mg-new-body) {
+.mg-template-browser > form > :not(.mg-new-body) {
   flex: none;
 }
 .mg-new-body {
@@ -2007,6 +2017,120 @@ button.mg-history-step:not(:disabled):hover {
   max-height: none;
   min-height: 0;
   overflow: visible;
+}
+.mg-template-search {
+  display: flex;
+  gap: 8px;
+}
+.mg-template-search input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.mg-template-search select,
+.mg-template-fields select {
+  box-sizing: border-box;
+  height: var(--mg-row-height);
+  padding: 0 4px;
+  border: 1px solid var(--mg-line);
+  border-radius: 3px;
+  background: var(--mg-cell-background);
+  color: var(--mg-text);
+  font: inherit;
+}
+.mg-template-search select {
+  flex: none;
+  max-width: 45%;
+}
+/* 打不开的模板卡片上的字 */
+.mg-template-card-broken {
+  color: var(--mg-danger);
+}
+/* 共享模板按文件夹分段 */
+.mg-template-folder > h3 {
+  margin: 4px 10px 6px;
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
+  font-weight: 600;
+}
+.mg-template-folder > .mg-template-error {
+  margin-top: 0;
+}
+/* 还没有共享文件夹时的说明 */
+.mg-template-intro {
+  padding: 0 0 10px;
+}
+.mg-template-intro button {
+  height: var(--mg-row-height);
+  margin: 0 10px;
+}
+/* 导入时没导进来的文件 */
+.mg-template-failures {
+  max-height: 80px;
+  margin: 6px 10px;
+  overflow-y: auto;
+  color: var(--mg-danger);
+}
+.mg-template-failures p,
+.mg-template-failures ul {
+  margin: 0;
+}
+/* 模板库下面的按钮：左边“导入…”，右边对着选中的那张 */
+.mg-library-actions {
+  justify-content: space-between;
+}
+.mg-library-actions-group {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+/* 拖文件到对话框上：盖一层提示，不接鼠标 */
+.mg-template-drop {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  display: grid;
+  place-items: center;
+  border: 2px dashed var(--mg-accent);
+  background: var(--mg-page-outline);
+  pointer-events: none;
+}
+.mg-template-drop > div {
+  padding: 14px 28px;
+  border: 1px solid var(--mg-accent);
+  border-radius: 6px;
+  background: var(--mg-panel);
+  font-size: 16px;
+}
+/* 卡片的右键菜单：挂在对话框里面，位置按窗口算 */
+.mg-template-menu {
+  position: fixed;
+  inset: auto;
+  min-width: 160px;
+}
+/* 删除前确认 */
+.mg-template-confirm p {
+  margin: 10px;
+}
+/* 存储为模板时同一处已经有同名的 */
+.mg-template-exists {
+  display: grid;
+  gap: 4px;
+  padding-left: 50px;
+}
+.mg-template-exists p {
+  margin: 0;
+  color: var(--mg-danger);
+}
+.mg-template-fields label.mg-template-replace {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.mg-template-fields input[type='checkbox'] {
+  width: auto;
+  height: auto;
+  padding: 0;
 }
 /* 空白文档的纸张设置：左上是尺寸预设，右上是页面示意图，下面是宽、高、方向、页数 */
 .mg-paper {
@@ -2540,6 +2664,7 @@ button.mg-history-step:not(:disabled):hover {
 }
 .mg-preferences-tabs {
   display: flex;
+  flex: none;
   flex-direction: column;
   width: 110px;
   padding: 6px 0;
@@ -2561,6 +2686,8 @@ button.mg-history-step:not(:disabled):hover {
 .mg-preferences-page {
   display: flex;
   flex: 1;
+  /* 长路径在里面截短，不把页签挤窄 */
+  min-width: 0;
   flex-direction: column;
   gap: 10px;
   padding: 12px;
@@ -2596,6 +2723,39 @@ button.mg-history-step:not(:disabled):hover {
 }
 .mg-preferences-problem {
   color: var(--mg-danger);
+}
+/* “模板”页：共享文件夹一行一个 */
+.mg-preferences-folders {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.mg-preferences-folders li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.mg-preferences-folders button {
+  flex: none;
+}
+.mg-preferences-folder-name,
+.mg-preferences-folder-path {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.mg-preferences-folder-name {
+  flex: none;
+  max-width: 120px;
+}
+.mg-preferences-folder-path {
+  flex: 1;
+  min-width: 0;
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
 }
 /* 双击参考线弹的小框 */
 .mg-guide-dialog {

@@ -6,6 +6,11 @@
 //! - 命令 `template_list`、`store_template`、`create_document`：模板库和新建文档。内置模板（《货代业务规则》第 2 节）
 //!   是编进引擎的定义，列表向引擎问（`template.builtins`），新建请引擎做到草稿路径（`doc.createBuiltin`），这两个
 //!   方法只有主进程能调。
+//! - 命令 `template_folders`、`template_folder_add`、`template_folder_remove`、`template_shared_list`、
+//!   `template_preview`、`template_update`、`template_remove`、`template_edit`、`template_export`、
+//!   `template_import`：模板管理和共享文件夹（[`crate::template_commands`]）。界面只给编号。凡是路径是模板的文档，
+//!   交给界面的 `DocInfo` 带 `template`，我的模板的标题换成“名称.pdf”（[`crate::template_docs`]）；编辑模板时界面发的
+//!   `doc.save` 由主进程经手。
 //! - 命令 `open_document_dialog`：主进程弹“打开”对话框，用户选了文件就交给引擎打开。界面拿不到任意路径。
 //! - 命令 `overlay_pick_base`、`overlay_base_page`、`overlay_create`：套打模板的底图（方案 10.6）。主进程弹对话框选底图
 //!   文件（PDF 或图片），路径一直记在主进程手里；看别的页、做成套打草稿都是请引擎读这个文件（`overlay.basePage`、
@@ -49,16 +54,18 @@
 //!   `http://magpdf.localhost/tile/<槽位>/<代数>`）。打开了 [`crate::shared_tiles`] 时改走命令
 //!   `fetch_tile_shared`，像素放在 WebView2 的共享缓冲区里。
 //! - 网页消息（字符串，内容是 `{"magpdfDroppedFiles": token}`，不是命令）：用户把 PDF 拖进窗口，页面把文件连同这条
-//!   消息一起发给主进程，主进程取出文件的真实路径、交给引擎打开（[`crate::dropped_files`]）。
+//!   消息一起发给主进程，主进程取出文件的真实路径、交给引擎打开（[`crate::dropped_files`]）。拖到模板库对话框上的
+//!   发 `{"magpdfDroppedTemplates": token}`，导进“我的模板”。
 //!
 //! 引擎重启以后文档编号重新分配：上面这些命令里，中间要等别的事（对话框、问打印机、界面写文字层）的，先认住文档、
 //! 请引擎动手前核对，记着用户选好的地方时连文档一起记（[`crate::doc_pin`]），免得对着另一份文档做。
 //!
-//! 主进程到界面有三个 Tauri 事件。[`ENGINE_EVENT`]，载荷是 `{ method, params }`：引擎推送的事件原样转发
+//! 主进程到界面有四个 Tauri 事件。[`ENGINE_EVENT`]，载荷是 `{ method, params }`：引擎推送的事件原样转发
 //! （打开了共享缓冲区时 `render.tileReady` 多带一个 `sharedBuffer`，见 [`push_tile`]）；
 //! 引擎重启时主进程自己发 `engine.restarting`、`engine.restored`、`engine.failed`；任务进程的进度和结果也走它
 //!（`job.progress`、`job.done`、`job.failed`）。`files-dropped`（[`crate::dropped_files`]）：拖进窗口的那些 PDF
-//! 打开的结果。[`PASSWORD_EVENT`]，载荷是 `{ token, name }`：有一份文档等着输密码。
+//! 打开的结果。`templates-dropped`：拖到模板库对话框上的那些导入的结果。[`PASSWORD_EVENT`]，载荷是
+//! `{ token, name }`：有一份文档等着输密码。
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -68,14 +75,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use magpdf_ipc::host::{EngineLaunch, HostError, HostEvent, Supervisor};
 use magpdf_ipc::messages::{
-    DocCreateBlankParams, DocCreateBuiltinParams, DocCreateOverlayParams, DocExportTemplateParams,
-    DocInfo, DocSaveResult, DocSaved, EngineFailed, EngineRestored, ErrorCode, ExportImagesParams,
-    ExportImagesStarted, ExportOriginalParams, MAX_BLANK_PAGES, OptimizeStarted, OriginalExported,
-    OverlayBase, OverlayBaseCut, OverlayBasePage, OverlayBasePageParams, PageExtractResult,
-    PermissionNeed, PrintCalibrateParams, PrintCheck, PrintCheckParams, PrintPreview,
-    PrintPreviewParams, PrintStartParams, PrinterCapabilities, PrinterCapabilitiesParams,
-    PrinterInfo, PrinterOffsetParams, PrinterPropertiesParams, RpcError, SplitGridParams,
-    TemplatePreview, event, method,
+    DocCreateBlankParams, DocCreateBuiltinParams, DocCreateOverlayParams, DocInfo, DocSaveResult,
+    DocSaved, EngineFailed, EngineRestored, ErrorCode, ExportImagesParams, ExportImagesStarted,
+    ExportOriginalParams, MAX_BLANK_PAGES, OptimizeStarted, OriginalExported, OverlayBase,
+    OverlayBaseCut, OverlayBasePage, OverlayBasePageParams, PageExtractResult, PermissionNeed,
+    PrintCalibrateParams, PrintCheck, PrintCheckParams, PrintPreview, PrintPreviewParams,
+    PrintStartParams, PrinterCapabilities, PrinterCapabilitiesParams, PrinterInfo,
+    PrinterOffsetParams, PrinterPropertiesParams, RpcError, SplitGridParams, event, method,
 };
 use magpdf_ipc::shm::ShmError;
 use serde::Deserialize;
@@ -98,9 +104,14 @@ use crate::optimize;
 use crate::original_image;
 use crate::password::{PasswordRequest, Passwords, Secret};
 use crate::printing::{self, PrintSpool};
+use crate::save_location::{document_file_name, document_stem, start_beside};
 use crate::settings::{Settings, SettingsFile, SettingsPatch};
+use crate::shared_templates;
 use crate::shared_tiles::{self, FillError, SharedTile, SharedTiles};
 use crate::stamp_library::{self, StampLibrary};
+use crate::template_cache::PreviewCache;
+use crate::template_commands;
+use crate::template_docs::{self, Stamp, Stamps, TemplateDoc, path_key};
 use crate::template_library::{
     self, BUILTIN_PREFIX, BuiltinCache, TemplateEntry, TemplateLibrary, valid_builtin_id,
 };
@@ -167,6 +178,12 @@ pub(crate) struct Shell {
     passwords: Passwords,
     /// 崩溃恢复里要密码、还没打开的文档（[`crate::leftover`]）。
     held: HeldList,
+    /// 共享模板的预览缓存。
+    pub(crate) previews: PreviewCache,
+    /// 开着的共享模板打开时的大小、修改时间。
+    pub(crate) stamps: Stamps,
+    /// 改模板库、共享文件夹的事一次只做一件。
+    pub(crate) template_changes: tokio::sync::Mutex<()>,
     /// 发事件用，窗口建好（`setup`）时记下。
     app: OnceLock<AppHandle>,
 }
@@ -222,25 +239,96 @@ impl Shell {
         snapshot: Option<&Path>,
         password: Option<&Secret>,
     ) -> Result<DocInfo, RpcError> {
-        // 登记成私密串：以后日志里出现这个路径、文件名都会被换掉（方案 13.4）
-        magpdf_diag::scrub::note_private_path(path);
+        self.note_path(path);
         if let Some(open) = self.find_open(path) {
             return Ok(open);
         }
+        // 共享模板：读之前记下大小和修改时间。从自动备份打开的照原来记的（备份是按那时的内容改的）
+        let stamp = match self.template_doc(path) {
+            Some(TemplateDoc::Shared { .. })
+                if snapshot.is_none() || self.stamps.get(path).is_none() =>
+            {
+                read_stamp(path).await
+            }
+            _ => None,
+        };
         let draft = self.templates.is_draft_path(path);
         let info = self.request_open(path, snapshot, draft, password).await?;
         if let Ok(mut docs) = self.docs.lock() {
             docs.push(info.clone());
         }
+        if let Some(stamp) = stamp {
+            self.stamps.set(path, stamp);
+        }
         Ok(info)
     }
 
-    /// 已经开着的那一份（Windows 的路径不分大小写）。
+    /// 已经开着的那一份（Windows 的路径不分大小写，写法不同的也算同一个）。
     fn find_open(&self, path: &Path) -> Option<DocInfo> {
-        let path = path.to_string_lossy();
+        let key = path_key(path);
         self.docs()
             .into_iter()
-            .find(|doc| doc.path.eq_ignore_ascii_case(&path))
+            .find(|doc| path_key(Path::new(&doc.path)) == key)
+    }
+
+    /// 这份文件是不是开着。
+    pub(crate) fn is_open(&self, path: &Path) -> bool {
+        self.find_open(path).is_some()
+    }
+
+    /// 登记成私密串：以后日志里出现这个路径、文件名都会被换掉（方案 13.4）。我的模板的文件都叫 `template.pdf`：只登记
+    /// 整条路径和模板名，不然日志里凡是“template”都被换掉。
+    fn note_path(&self, path: &Path) {
+        match self.templates.template_at(path) {
+            Some((_, name)) => {
+                let scrubber = magpdf_diag::scrub::global();
+                scrubber.add_secret(&path.to_string_lossy());
+                scrubber.add_secret(&name);
+            }
+            None => magpdf_diag::scrub::note_private_path(path),
+        }
+    }
+
+    /// 设置里的共享模板文件夹。
+    pub(crate) fn template_folders(&self) -> Vec<PathBuf> {
+        self.settings.template_folders()
+    }
+
+    /// `path` 这份文件是哪种模板（只比路径）。
+    pub(crate) fn template_doc(&self, path: &Path) -> Option<TemplateDoc> {
+        template_docs::recognize(&self.templates, &self.template_folders(), path)
+    }
+
+    /// 交给界面的每一份 `DocInfo` 都经过这里：是模板的填上 `template`，我的模板换掉标题（[`crate::template_docs`]）。
+    fn label(&self, doc: &mut DocInfo) {
+        let template = self.template_doc(Path::new(&doc.path));
+        template_docs::label(doc, template);
+    }
+
+    /// 共享文件夹改过了：开着的文档是不是模板重新认一遍。
+    pub(crate) fn relabel_all(&self) {
+        let folders = self.template_folders();
+        if let Ok(mut docs) = self.docs.lock() {
+            for doc in docs.iter_mut() {
+                let path = Path::new(&doc.path);
+                let template = template_docs::recognize(&self.templates, &folders, path);
+                template_docs::label(doc, template);
+            }
+        }
+    }
+
+    /// 我的模板在密码框、崩溃恢复清单里显示的名字；别的文件是 `None`。
+    fn template_file_name(&self, path: &Path) -> Option<String> {
+        self.templates
+            .template_at(path)
+            .map(|(_, name)| template_docs::file_title(&name))
+    }
+
+    /// 打开、存过的共享模板记下现在的大小、修改时间。
+    pub(crate) async fn record_stamp(&self, path: &Path) {
+        if let Some(stamp) = read_stamp(path).await {
+            self.stamps.set(path, stamp);
+        }
     }
 
     /// 只发 `doc.open`。
@@ -262,14 +350,19 @@ impl Shell {
             params["password"] = json!(password.expose());
         }
         let value = self.supervisor.request(method::DOC_OPEN, params).await?;
-        serde_json::from_value(value)
-            .map_err(|e| ErrorCode::Internal.error_with(format!("doc.open 的返回值看不懂：{e}")))
+        let mut info: DocInfo = serde_json::from_value(value)
+            .map_err(|e| ErrorCode::Internal.error_with(format!("doc.open 的返回值看不懂：{e}")))?;
+        self.label(&mut info);
+        Ok(info)
     }
 
     /// 有打开密码：记进队列、告诉界面。崩溃恢复来的、有备份或者是草稿的，另记进恢复清单，取消、退出也不删。
     fn ask_password(&self, path: &Path, snapshot: Option<&Path>, recovered: Option<u64>) -> Opened {
         let draft = self.templates.is_draft_path(path);
-        let (waiting, request) = self.passwords.wait(path, snapshot, draft, recovered);
+        let (waiting, mut request) = self.passwords.wait(path, snapshot, draft, recovered);
+        if let Some(name) = self.template_file_name(path) {
+            request.name = name;
+        }
         let held = match waiting.recovered {
             Some(modified_ms) if waiting.snapshot.is_some() || waiting.draft => {
                 self.hold(&waiting.path, waiting.snapshot.as_deref(), modified_ms)
@@ -413,6 +506,18 @@ impl Shell {
             }
         }
         self.passwords.renumber(&moved);
+        for doc in &mut restored {
+            self.label(doc);
+        }
+        // 没有没保存的修改的共享模板，引擎重新读的是磁盘上现在的内容：记录跟着改
+        let reread: Vec<PathBuf> = restored
+            .iter()
+            .filter(|doc| !doc.unsaved && doc.template.as_ref().is_some_and(|t| t.shared))
+            .map(|doc| PathBuf::from(&doc.path))
+            .collect();
+        for path in reread {
+            self.record_stamp(&path).await;
+        }
         Some(restored)
     }
 
@@ -420,8 +525,11 @@ impl Shell {
     async fn request_unlock(&self, doc_id: u32, password: &Secret) -> Result<DocInfo, RpcError> {
         let params = json!({ "docId": doc_id, "ownerPassword": password.expose() });
         let value = self.supervisor.request(method::DOC_UNLOCK, params).await?;
-        serde_json::from_value(value)
-            .map_err(|e| ErrorCode::Internal.error_with(format!("doc.unlock 的返回值看不懂：{e}")))
+        let mut info: DocInfo = serde_json::from_value(value).map_err(|e| {
+            ErrorCode::Internal.error_with(format!("doc.unlock 的返回值看不懂：{e}"))
+        })?;
+        self.label(&mut info);
+        Ok(info)
     }
 
     /// 用权限密码解开作者的限制（[`unlock_document`]）：请引擎核对（`doc.unlock`），改记着的那份文档，记住密码
@@ -530,6 +638,7 @@ impl Shell {
         });
         if let Some(doc) = &closed {
             self.passwords.forget(doc.doc_id);
+            self.stamps.remove(Path::new(&doc.path));
         }
         if let Some(doc) = closed.filter(|doc| doc.draft == Some(true)) {
             self.templates.discard_draft(Path::new(&doc.path));
@@ -542,21 +651,47 @@ impl Shell {
         }
     }
 
-    /// 文档存好了：另存为之后路径和文件名是新的，界面重新加载时要按新的接回来。
-    fn saved(&self, saved: &DocSaved) {
-        magpdf_diag::scrub::note_private_path(Path::new(&saved.path));
-        let draft = self.docs.lock().ok().and_then(|mut docs| {
-            let doc = docs.iter_mut().find(|doc| doc.doc_id == saved.doc_id)?;
-            let previous = std::mem::replace(&mut doc.path, saved.path.clone());
-            doc.title.clone_from(&saved.title);
+    /// 文档存好了：另存为之后路径和文件名是新的，界面重新加载时要按新的接回来。返回交给界面的标题。
+    fn saved(&self, saved: &DocSaved) -> String {
+        self.note_path(Path::new(&saved.path));
+        let title = self.moved(saved.doc_id, &saved.path, &saved.title);
+        if let Ok(mut docs) = self.docs.lock()
+            && let Some(doc) = docs.iter_mut().find(|doc| doc.doc_id == saved.doc_id)
+        {
             doc.unsaved = false;
             doc.version = saved.version;
+        }
+        title
+    }
+
+    /// 文档现在存在 `path`：改记着的路径和标题（是不是模板重新认），草稿的原文件删掉。返回交给界面的标题。
+    fn moved(&self, doc_id: u32, path: &str, title: &str) -> String {
+        let template = self.template_doc(Path::new(path));
+        let shown = match &template {
+            Some(TemplateDoc::Mine { name, .. }) => template_docs::file_title(name),
+            _ => title.to_owned(),
+        };
+        let draft = self.docs.lock().ok().and_then(|mut docs| {
+            let doc = docs.iter_mut().find(|doc| doc.doc_id == doc_id)?;
+            let previous = std::mem::replace(&mut doc.path, path.to_owned());
+            title.clone_into(&mut doc.title);
+            template_docs::label(doc, template);
             doc.draft.take().filter(|draft| *draft).map(|_| previous)
         });
         if let Some(draft) = draft {
             self.templates.discard_draft(Path::new(&draft));
         }
+        shown
     }
+}
+
+/// 读文件现在的大小和修改时间（可能在网络盘上，不占异步运行时的线程）；读不到是 `None`。
+async fn read_stamp(path: &Path) -> Option<Stamp> {
+    let path = path.to_owned();
+    tauri::async_runtime::spawn_blocking(move || Stamp::read(&path).ok())
+        .await
+        .ok()
+        .flatten()
 }
 
 /// 现在的 Unix 毫秒数。
@@ -581,6 +716,7 @@ fn forwardable(name: &str) -> bool {
         || name == method::DOC_CREATE_OVERLAY
         || name == method::OVERLAY_BASE_PAGE
         || name == method::TEMPLATE_BUILTINS
+        || name == method::TEMPLATE_INSPECT
         || name == method::PAGE_EXTRACT
         || name == method::BATCH_PREPARE
         || name == method::PRINT_PREVIEW
@@ -621,11 +757,19 @@ async fn engine_request(
     check_params(&method, &params)?;
     if method == method::DOC_SAVE
         && let Some(doc_id) = params.get("docId").and_then(Value::as_u64)
-        && shell.docs().iter().any(|doc| {
-            u64::from(doc.doc_id) == doc_id && shell.templates.protects(Path::new(&doc.path))
-        })
+        && let Some(doc) = shell
+            .docs()
+            .into_iter()
+            .find(|doc| u64::from(doc.doc_id) == doc_id)
     {
-        return Err(ErrorCode::InvalidArgument.error_with("请使用另存为选择 PDF 的保存位置"));
+        // 模板（含模板库里的）由主进程经手；模板库、草稿目录里别的文件不能直接存
+        let path = Path::new(&doc.path);
+        if shell.template_doc(path).is_some() {
+            return template_commands::save_document(&shell, &doc, params).await;
+        }
+        if shell.templates.protects(path) {
+            return Err(ErrorCode::InvalidArgument.error_with("请使用另存为选择 PDF 的保存位置"));
+        }
     }
     // 只为了记账看一眼 doc.close 的 docId，别的字段不碰。
     let closing = (method == method::DOC_CLOSE)
@@ -675,32 +819,6 @@ async fn template_list(shell: State<'_, Shell>) -> Result<Vec<TemplateEntry>, Rp
         .await;
     all.extend(user);
     Ok(all)
-}
-
-#[tauri::command]
-async fn store_template(
-    shell: State<'_, Shell>,
-    doc_id: u32,
-    name: String,
-    category: String,
-) -> Result<TemplateEntry, RpcError> {
-    let pending = shell.templates.prepare_template(&name, &category)?;
-    let target = pending.path();
-    let request = DocExportTemplateParams {
-        doc_id,
-        path: target.to_string_lossy().into_owned(),
-    };
-    let value = shell
-        .supervisor
-        .request(
-            method::DOC_EXPORT_TEMPLATE,
-            serde_json::to_value(request)
-                .map_err(|_| ErrorCode::Internal.error_with("无法保存模板"))?,
-        )
-        .await?;
-    let preview: TemplatePreview = serde_json::from_value(value)
-        .map_err(|_| ErrorCode::Internal.error_with("无法读取模板信息"))?;
-    pending.save(preview)
 }
 
 /// 按序号批量生成：检查不通过时报错；通过了起任务进程，返回任务编号，进度和结果走 `job.*` 事件。
@@ -864,8 +982,8 @@ async fn printer_remember_offset(
 
 /// 新建文档：`template_id` 有值时从模板新建（这时 `blank` 必须是空）；否则按 `blank` 建空白文档，`blank` 也没有
 /// 时是一页 A4。都是在草稿目录里生成一份“未命名-n.pdf”，打开之后返回文档信息。`template_id` 以 `builtin:` 开头
-/// 的是内置模板，请引擎现做到草稿路径；别的是用户存的模板，复制模板文件。从有打开密码的模板新建时返回 `null`，
-/// 草稿等界面问到密码再打开。
+/// 的是内置模板，请引擎现做到草稿路径；别的是用户存的模板（`shared:` 开头的在共享文件夹里），复制模板文件。从有
+/// 打开密码的模板新建时返回 `null`，草稿等界面问到密码再打开。
 #[tauri::command]
 async fn create_document(
     shell: State<'_, Shell>,
@@ -890,12 +1008,28 @@ async fn create_document(
                 .await?;
         }
         NewDocument::Template(id) => {
-            let source = shell.templates.template_path(id)?;
+            let shared = id.starts_with(shared_templates::TEMPLATE_PREFIX);
+            let source = if shared {
+                template_commands::find_shared(&shell, id.to_owned())
+                    .await?
+                    .1
+                    .path
+            } else {
+                shell.templates.template_path(id)?
+            };
             let target = draft.path.clone();
-            tauri::async_runtime::spawn_blocking(move || std::fs::copy(source, target))
-                .await
-                .map_err(|_| ErrorCode::Internal.error_with("复制模板失败"))?
-                .map_err(template_library::library_io)?;
+            // 只拷内容：共享文件夹里只读的文件拷成草稿不能还是只读的
+            tauri::async_runtime::spawn_blocking(move || {
+                template_library::copy_contents(&source, &target).map_err(|error| {
+                    if shared {
+                        shared_templates::file_error(&source, &error)
+                    } else {
+                        template_library::library_io(error)
+                    }
+                })
+            })
+            .await
+            .map_err(|_| ErrorCode::Internal.error_with("复制模板失败"))??;
         }
         NewDocument::Blank {
             width,
@@ -1024,17 +1158,12 @@ async fn choose_save_path(
     doc_id: u32,
 ) -> Result<bool, RpcError> {
     let (pin, current) = shell.pin(doc_id)?;
-    let mut dialog = rfd::AsyncFileDialog::new()
+    let dialog = rfd::AsyncFileDialog::new()
         .set_title("另存为")
         .add_filter("PDF 文档", &["pdf"])
-        .set_file_name(&current.title)
+        .set_file_name(document_file_name(&current))
         .set_parent(&window);
-    if current.draft != Some(true)
-        && let Some(dir) = Path::new(&current.path).parent()
-    {
-        dialog = dialog.set_directory(dir);
-    }
-    let Some(file) = dialog.save_file().await else {
+    let Some(file) = start_beside(dialog, &current).save_file().await else {
         return Ok(false);
     };
     let mut path = file.path().to_path_buf();
@@ -1063,6 +1192,11 @@ async fn save_to_chosen_path(
         .take(doc_id, "还没有选好另存为的地方", |pin| {
             shell.still(pin)
         })?;
+    let previous = shell
+        .docs()
+        .into_iter()
+        .find(|doc| doc.doc_id == doc_id)
+        .map(|doc| PathBuf::from(doc.path));
     let value = shell
         .supervisor
         .request(
@@ -1070,8 +1204,21 @@ async fn save_to_chosen_path(
             json!({ "docId": doc_id, "path": path.to_string_lossy() }),
         )
         .await?;
-    serde_json::from_value(value)
-        .map_err(|e| ErrorCode::Internal.error_with(format!("doc.save 的返回值看不懂：{e}")))
+    let saved: DocSaveResult = serde_json::from_value(value)
+        .map_err(|e| ErrorCode::Internal.error_with(format!("doc.save 的返回值看不懂：{e}")))?;
+    // 记着的文档马上指向新地方（`doc.saved` 事件可能还没处理到），界面这时去问 `open_documents` 也对得上
+    shell.moved(doc_id, &saved.path, &saved.title);
+    let target = PathBuf::from(&saved.path);
+    if let Some(previous) = previous.filter(|previous| path_key(previous) != path_key(&target)) {
+        shell.stamps.remove(&previous);
+    }
+    if matches!(
+        shell.template_doc(&target),
+        Some(TemplateDoc::Shared { .. })
+    ) {
+        shell.record_stamp(&target).await;
+    }
+    Ok(saved)
 }
 
 /// 现在的偏好设置。
@@ -1105,16 +1252,11 @@ async fn insert_pages_dialog(
 ) -> Result<Option<Value>, RpcError> {
     let (pin, current) = shell.pin(doc_id)?;
     current.require(&[PermissionNeed::Assemble])?;
-    let mut dialog = rfd::AsyncFileDialog::new()
+    let dialog = rfd::AsyncFileDialog::new()
         .set_title("插入页面")
         .add_filter("PDF 文档", &["pdf"])
         .set_parent(&window);
-    if current.draft != Some(true)
-        && let Some(dir) = Path::new(&current.path).parent()
-    {
-        dialog = dialog.set_directory(dir);
-    }
-    let Some(file) = dialog.pick_file().await else {
+    let Some(file) = start_beside(dialog, &current).pick_file().await else {
         return Ok(None);
     };
     magpdf_diag::scrub::note_private_path(file.path());
@@ -1146,21 +1288,12 @@ async fn extract_pages_dialog(
 ) -> Result<Option<PageExtractResult>, RpcError> {
     let (pin, current) = shell.pin(doc_id)?;
     current.require(&[PermissionNeed::Copy])?;
-    let stem = Path::new(&current.title).file_stem().map_or_else(
-        || current.title.clone(),
-        |s| s.to_string_lossy().into_owned(),
-    );
-    let mut dialog = rfd::AsyncFileDialog::new()
+    let dialog = rfd::AsyncFileDialog::new()
         .set_title("提取页面")
         .add_filter("PDF 文档", &["pdf"])
-        .set_file_name(format!("{stem}-提取.pdf"))
+        .set_file_name(format!("{}-提取.pdf", document_stem(&current.title)))
         .set_parent(&window);
-    if current.draft != Some(true)
-        && let Some(dir) = Path::new(&current.path).parent()
-    {
-        dialog = dialog.set_directory(dir);
-    }
-    let Some(file) = dialog.save_file().await else {
+    let Some(file) = start_beside(dialog, &current).save_file().await else {
         return Ok(None);
     };
     let mut path = file.path().to_path_buf();
@@ -1324,6 +1457,9 @@ fn recoverable_documents(shell: State<'_, Shell>) -> Vec<RecoverableDocument> {
         .unwrap_or_default();
     for doc in &mut documents {
         doc.unsaved |= shell.templates.is_draft_path(&doc.path);
+        if let Some(name) = shell.template_file_name(&doc.path) {
+            doc.name = name;
+        }
     }
     documents
 }
@@ -1379,13 +1515,38 @@ async fn recover_documents(
         let _ = std::fs::remove_file(file);
         let _ = std::fs::remove_file(file.with_extension("json.tmp"));
     }
+    // 打开了的、等着密码的照原来记的大小、修改时间；别的不要了
+    let waiting: Vec<PathBuf> = shell
+        .passwords
+        .requests()
+        .iter()
+        .filter_map(|request| shell.passwords.get(request.token))
+        .map(|waiting| waiting.path)
+        .collect();
+    let docs = shell.docs();
+    shell.stamps.retain(
+        docs.iter()
+            .map(|doc| Path::new(&doc.path))
+            .chain(waiting.iter().map(PathBuf::as_path)),
+    );
+    if recorded {
+        shell.stamps.discard_previous();
+    }
     Ok(opened)
 }
 
 /// 还在等打开密码的文档。界面启动（或重新加载）时问一次：命令行给的文档在窗口建好之前就打开过了。
 #[tauri::command]
 fn pending_passwords(shell: State<'_, Shell>) -> Vec<PasswordRequest> {
-    shell.passwords.requests()
+    let mut requests = shell.passwords.requests();
+    for request in &mut requests {
+        if let Some(waiting) = shell.passwords.get(request.token)
+            && let Some(name) = shell.template_file_name(&waiting.path)
+        {
+            request.name = name;
+        }
+    }
+    requests
 }
 
 /// 用用户输的密码打开号是 `token` 的那一份。密码不对时报 `E_PASSWORD_WRONG`，它接着等。
@@ -1564,7 +1725,10 @@ async fn forward_events(app: AppHandle, mut events: UnboundedReceiver<HostEvent>
                 if method == event::DOC_SAVED
                     && let Ok(saved) = serde_json::from_value::<DocSaved>(params.clone())
                 {
-                    app.state::<Shell>().saved(&saved);
+                    let title = app.state::<Shell>().saved(&saved);
+                    if let Some(params) = params.as_object_mut() {
+                        params.insert("title".to_owned(), json!(title));
+                    }
                 }
                 (method, params)
             }
@@ -1765,6 +1929,14 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
     print_spool.sweep();
     let templates = TemplateLibrary::new(&dirs.roaming, &dirs.local);
     templates.sweep_job_sources();
+    templates.sweep_pending();
+    // 要在打开命令行给的文档之前读好：打开共享模板时记大小、修改时间
+    let stamps = Stamps::load(&recovery_dir, leftover::is_running_magpdf);
+    // 没有要恢复的文档：以前记的用不上了
+    if leftover.documents.is_empty() {
+        stamps.retain(std::iter::empty());
+        stamps.discard_previous();
+    }
     let shell = Shell {
         supervisor,
         settings,
@@ -1788,6 +1960,9 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
         print_spool,
         passwords: Passwords::default(),
         held: HeldList::new(&recovery_dir),
+        previews: PreviewCache::new(&dirs.local),
+        stamps,
+        template_changes: tokio::sync::Mutex::new(()),
         app: OnceLock::new(),
     };
     for path in &open_paths {
@@ -1812,7 +1987,17 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
             insert_pages_dialog,
             extract_pages_dialog,
             template_list,
-            store_template,
+            template_commands::store_template,
+            template_commands::template_folders,
+            template_commands::template_folder_add,
+            template_commands::template_folder_remove,
+            template_commands::template_shared_list,
+            template_commands::template_preview,
+            template_commands::template_update,
+            template_commands::template_remove,
+            template_commands::template_edit,
+            template_commands::template_export,
+            template_commands::template_import,
             create_document,
             overlay_pick_base,
             overlay_base_page,
@@ -1876,11 +2061,17 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
             shell.jobs.cancel_all();
             tauri::async_runtime::block_on(shell.supervisor.shutdown());
             // 还没输密码的新草稿（从有密码的模板新建、没答就退出了）删掉；崩溃恢复来的记在恢复清单里，留着
+            let mut held_paths = Vec::new();
             for waiting in shell.passwords.drain() {
                 if waiting.draft && waiting.recovered.is_none() {
                     shell.templates.discard_draft(&waiting.path);
                 }
+                if waiting.recovered.is_some() {
+                    held_paths.push(waiting.path);
+                }
             }
+            // 共享模板的打开记录：只有记进恢复清单、下次还要恢复的那几份留着
+            shell.stamps.retain(held_paths.iter().map(PathBuf::as_path));
             for doc in shell
                 .docs()
                 .into_iter()
@@ -1953,6 +2144,7 @@ mod tests {
             "doc.createOverlay",
             "overlay.basePage",
             "template.builtins",
+            "template.inspect",
             "page.extract",
             "batch.prepare",
             "print.preview",

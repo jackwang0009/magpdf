@@ -174,6 +174,7 @@ mod tests {
             signed: None,
             encrypted: None,
             permissions: None,
+            template: None,
         }
     }
 

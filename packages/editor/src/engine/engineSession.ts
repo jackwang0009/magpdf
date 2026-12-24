@@ -228,8 +228,13 @@ import type {
   SplitGrid,
   SplitHost,
   StampLibrary,
+  StoreTemplateOptions,
   TemplateEntry,
+  TemplateFolder,
   TemplateHost,
+  TemplateImportFailure,
+  TemplateImportResult,
+  TemplateLibraryHost,
 } from '../shell/editorHost';
 import type { SettingsHost } from '../settings';
 import { findObject } from '../store/editorStore';
@@ -249,16 +254,74 @@ import { describeError, isEngineRestarted, isRpcError } from './transport';
 import type { EngineEvent, EngineTransport } from './transport';
 
 /**
- * 主进程（`template_list`、`store_template`）给的模板条目。老版本的数据没有 `builtin`、`overlay`：交给外壳之前由
- * 会话补成 false（用户自己存的、不带底图的模板），外壳里的 {@link TemplateEntry} 一定有这两个字段。
+ * 主进程（`template_list`、`store_template`、管理模板的几个命令）给的模板条目。老版本的数据没有后面这几个字段：交给
+ * 外壳之前由会话补上默认值（用户自己存的、不带底图、不在共享文件夹里、已经读过预览、能用的模板），外壳里的
+ * {@link TemplateEntry} 一定有这些字段。
  */
-export type HostTemplateEntry = Omit<TemplateEntry, 'builtin' | 'overlay'> & {
+export type HostTemplateEntry = Omit<
+  TemplateEntry,
+  'builtin' | 'overlay' | 'folder' | 'pending' | 'problem' | 'locked'
+> & {
   readonly builtin?: boolean;
   readonly overlay?: boolean;
+  readonly folder?: string | null;
+  readonly pending?: boolean;
+  readonly problem?: string | null;
+  readonly locked?: boolean;
 };
 
 function templateEntry(entry: HostTemplateEntry): TemplateEntry {
-  return { ...entry, builtin: entry.builtin === true, overlay: entry.overlay === true };
+  return {
+    ...entry,
+    builtin: entry.builtin === true,
+    overlay: entry.overlay === true,
+    folder: typeof entry.folder === 'string' ? entry.folder : null,
+    pending: entry.pending === true,
+    problem: typeof entry.problem === 'string' ? entry.problem : null,
+    locked: entry.locked === true,
+  };
+}
+
+/** 主进程回的导入结果（`template_import` 的返回值、`templates-dropped` 事件）。 */
+export interface HostTemplateImport {
+  readonly imported: readonly HostTemplateEntry[];
+  readonly failures: readonly TemplateImportFailure[];
+}
+
+function templateImport(result: HostTemplateImport): TemplateImportResult {
+  return { imported: result.imported.map(templateEntry), failures: result.failures };
+}
+
+/**
+ * 管理模板的主进程命令（见《接口协议》和模板管理的约定）。共享文件夹、模板都按编号找，路径由主进程经手。
+ * 给了它，界面上才有“管理模板”、卡片的右键菜单和“共享模板”。
+ */
+export interface TemplateLibraryCommands {
+  /** `template_folders` */
+  readonly folders: () => Promise<readonly TemplateFolder[]>;
+  /** `template_folder_add`：主进程弹选文件夹的对话框，取消是 null */
+  readonly addFolder: () => Promise<readonly TemplateFolder[] | null>;
+  /** `template_folder_remove` */
+  readonly removeFolder: (id: string) => Promise<readonly TemplateFolder[]>;
+  /** `template_shared_list` */
+  readonly sharedList: (folder: string) => Promise<{
+    readonly templates: readonly HostTemplateEntry[];
+    readonly truncated: boolean;
+  }>;
+  /** `template_preview` */
+  readonly preview: (id: string) => Promise<HostTemplateEntry>;
+  /** `template_update` */
+  readonly update: (id: string, name: string, category: string) => Promise<HostTemplateEntry>;
+  /** `template_remove` */
+  readonly remove: (id: string) => Promise<void>;
+  /** `template_edit`：有打开密码的返回 null，主进程另发要密码的事件 */
+  readonly edit: (id: string) => Promise<DocInfo | null>;
+  /** `template_export`：返回导出的文件名，取消是 null */
+  readonly exportTemplate: (id: string) => Promise<string | null>;
+  /** `template_import`：主进程弹打开对话框，取消是 null */
+  readonly importTemplates: () => Promise<HostTemplateImport | null>;
+  /** 拖进来的文件交给主进程导入，结果走 `templates-dropped` 事件。没有时拖到对话框上什么也不做 */
+  readonly importDropped?: (files: readonly File[]) => Promise<HostTemplateImport>;
 }
 
 /** 主进程处理完一批拖进窗口的文件的结果（{@link EngineSessionOptions.openDroppedFiles}）。 */
@@ -278,11 +341,16 @@ export interface EngineSessionOptions {
   readonly listTemplates?: () => Promise<readonly HostTemplateEntry[]>;
   /** 新建一份草稿并打开。有打开密码的模板返回 null，草稿等问到密码再打开（见 `passwords`）。 */
   readonly createDocument?: (source: NewDocumentSource) => Promise<DocInfo | null>;
+  /** `store_template`：`folder` 是 null 存进“我的模板”；`replace` 为真时换掉那个地方同分类同名的 */
   readonly storeTemplate?: (
     docId: number,
     name: string,
     category: string,
+    folder: string | null,
+    replace: boolean,
   ) => Promise<HostTemplateEntry>;
+  /** 管理模板的主进程命令，见 {@link TemplateLibraryCommands} */
+  readonly templateLibrary?: TemplateLibraryCommands;
   /**
    * 套打模板（方案 10.6）的三个主进程命令，三个都给了才有“新建套打模板…”。`pickOverlayBase`
    * （`overlay_pick_base`）：主进程弹对话框选空白单据的扫描件或 PDF，返回文件名和第一页的样子，用户取消时是
@@ -673,10 +741,15 @@ export class EngineSession implements EditorHost {
           // 有打开密码的模板：草稿建好了，问到密码再打开
           if (info) await this.adopt(info);
         },
-        store: async (documentId, name, category) =>
+        store: async (documentId, name, category, to: StoreTemplateOptions = {}) =>
           templateEntry(
-            await this.storeAsTemplate(documentId, (docId) => storeTemplate(docId, name, category)),
+            await this.storeAsTemplate(documentId, (docId) =>
+              storeTemplate(docId, name, category, to.folder ?? null, to.replace === true),
+            ),
           ),
+        ...(options.templateLibrary
+          ? { library: this.templateLibrary(options.templateLibrary) }
+          : {}),
       };
     }
     const { pickOverlayBase, overlayBasePage, createOverlay } = options;
@@ -849,9 +922,65 @@ export class EngineSession implements EditorHost {
     });
   }
 
+  /** 管理模板（见 {@link TemplateLibraryHost}）：主进程给的条目补上默认值，编辑模板时把打开的文档接进来。 */
+  private templateLibrary(commands: TemplateLibraryCommands): TemplateLibraryHost {
+    const { importDropped } = commands;
+    return {
+      folders: () => commands.folders(),
+      addFolder: async () => {
+        const folders = await commands.addFolder();
+        if (folders) await this.refreshTemplates();
+        return folders;
+      },
+      removeFolder: async (id) => {
+        const folders = await commands.removeFolder(id);
+        await this.refreshTemplates();
+        return folders;
+      },
+      sharedList: async (folder) => {
+        const list = await commands.sharedList(folder);
+        return { templates: list.templates.map(templateEntry), truncated: list.truncated };
+      },
+      preview: async (id) => templateEntry(await commands.preview(id)),
+      update: async (id, name, category) =>
+        templateEntry(await commands.update(id, name, category)),
+      remove: (id) => commands.remove(id),
+      edit: async (id) => {
+        const info = await commands.edit(id);
+        // 有打开密码的模板：问到密码再打开
+        if (info) await this.adopt(info);
+      },
+      exportTemplate: (id) => commands.exportTemplate(id),
+      importTemplates: async () => {
+        const result = await commands.importTemplates();
+        return result === null ? null : templateImport(result);
+      },
+      ...(importDropped
+        ? { importDropped: async (files) => templateImport(await importDropped(files)) }
+        : {}),
+    };
+  }
+
   /** 把已经开着的文档接进来，还在等密码的接着问。界面启动时调一次。 */
   async attach(): Promise<void> {
     await Promise.all([this.adoptOpen(), this.askPendingPasswords()]);
+  }
+
+  /** 开着的文档是不是模板，照主进程现在说的重新标一遍（共享文件夹增减了、另存到了别处）。问不到就保持原样。 */
+  private async refreshTemplates(): Promise<void> {
+    let open: readonly DocInfo[];
+    try {
+      open = await this.options.listDocuments();
+    } catch {
+      return;
+    }
+    for (const info of open) {
+      const document = this.find(info.docId);
+      // 问的时候又存到别处去了：这一条已经旧了
+      if (document && samePath(info.path, document.path)) {
+        this.store.getState().setTemplate(document.id, info.template);
+      }
+    }
   }
 
   private async adoptOpen(): Promise<void> {
@@ -935,6 +1064,9 @@ export class EngineSession implements EditorHost {
             };
             throw restarting;
           }
+          // 存的是模板本身（路径没变）：说“模板已更新”
+          const template = this.store.getState().documents[documentId]?.template;
+          const pathBefore = document.path;
           // 保存时自动写入文字层（方案 6.2 第 5 步）：另存为时等用户选好了地方再写，取消了就不写
           let layers = 0;
           let skipped: string | null = null;
@@ -953,9 +1085,13 @@ export class EngineSession implements EditorHost {
           if (!result) return;
           saved = true;
           const done =
-            layers > 0
-              ? format(t.host.savedWithLayers, { name: result.title, n: layers })
-              : format(t.host.saved, { name: result.title });
+            template && samePath(result.path, pathBefore)
+              ? layers > 0
+                ? format(t.templates.updatedWithLayers, { name: template.name, n: layers })
+                : format(t.templates.updated, { name: template.name })
+              : layers > 0
+                ? format(t.host.savedWithLayers, { name: result.title, n: layers })
+                : format(t.host.saved, { name: result.title });
           const { setStatusMessage } = this.store.getState();
           if (skipped === null) setStatusMessage(done);
           else {
@@ -2491,6 +2627,8 @@ export class EngineSession implements EditorHost {
     const known = this.find(info.docId);
     if (known) {
       this.store.getState().activateDocument(known.id);
+      // 开着的时候路径才成了模板（比如刚把它所在的文件夹加进共享文件夹）：标记照主进程这次说的
+      this.store.getState().setTemplate(known.id, info.template);
       return Promise.resolve();
     }
     const pending = this.adopting.get(info.docId);
@@ -2540,6 +2678,7 @@ export class EngineSession implements EditorHost {
     this.documents.set(id, document);
     this.store.getState().openDocument(this.blankSnapshot(id, info.title, snapshot, info.unsaved));
     this.store.getState().setProtection(id, info);
+    this.store.getState().setTemplate(id, info.template);
     this.ensureAround(document, 0);
     // 界面重新加载时，引擎里的文档可能已经改过几步
     if (snapshot.version > 0) this.refreshHistory(document);
@@ -5181,7 +5320,13 @@ export class EngineSession implements EditorHost {
   private onDocumentSaved(saved: DocSaved): void {
     const document = this.find(saved.docId);
     if (!document) return;
+    // 另存到了别处：现在开着的是那一份，原来的模板没有变。那里也可能是共享文件夹，再问一下主进程
+    const moved = !samePath(saved.path, document.path);
     document.path = saved.path;
+    if (moved) {
+      this.store.getState().setTemplate(document.id, undefined);
+      void this.refreshTemplates();
+    }
     document.title = saved.title;
     document.draft = false;
     this.mutate(document, (snapshot) => ({
@@ -5236,6 +5381,7 @@ export class EngineSession implements EditorHost {
             this.blankSnapshot(document.id, document.title, snapshot, match.unsaved),
           );
         this.store.getState().setProtection(document.id, match);
+        this.store.getState().setTemplate(document.id, match.template);
         // 新引擎的撤销栈是空的：旧的几步撤销不了了
         document.history = 'idle';
         this.store.getState().setHistory(document.id, [t.history.opened], 0);

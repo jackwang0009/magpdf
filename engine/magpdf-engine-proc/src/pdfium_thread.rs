@@ -42,7 +42,8 @@ use magpdf_ipc::messages::{
     ComponentParams, DocInfo, DocPermissions, ExportFormat, ImageSource, MAX_BLANK_PAGES,
     MAX_BLANK_SIDE_PT, ObjectColors, OverlayBasePage, PickedColor, PrintCheck,
     PrintLayoutCalibrationParams, PrintLayoutCheckParams, PrintLayoutPreviewParams, PrintPreview,
-    SaveMode, TemplatePreview, TextCheckNumbersParams, TransformLabel, UsedColor, WrongNumber,
+    SaveMode, TemplateInspectParams, TemplatePreview, TextCheckNumbersParams, TransformLabel,
+    UsedColor, WrongNumber,
 };
 use magpdf_print::barcode::{Capture, CheckError, Inspection, capture, check_page};
 use magpdf_print::layout::{Layout, LayoutError, LayoutInput, layout};
@@ -478,6 +479,14 @@ struct EditExtras {
     group: Option<String>,
 }
 
+/// 看哪一份当模板是什么样（[`Job::InspectTemplate`]）。
+pub enum TemplateSubject {
+    /// 磁盘上一份 PDF 的内容。
+    File(Vec<u8>),
+    /// 开着的文档。
+    Document(u32),
+}
+
 /// 对 PDFium 线程的请求。
 pub enum Job {
     /// 打开文档。`snapshot` 有值时读的是那份自动备份，文档的路径仍记作 `path`（保存时存回 `path`）。
@@ -498,6 +507,11 @@ pub enum Job {
     ExportTemplate {
         doc_id: u32,
         path: String,
+        reply: Reply<TemplatePreview>,
+    },
+    /// 看一份 PDF 当模板是什么样（`template.inspect`）。
+    InspectTemplate {
+        subject: TemplateSubject,
         reply: Reply<TemplatePreview>,
     },
     /// 读要当套打底图的文件的一页，画出预览图（[`Base::preview`]）。
@@ -1465,6 +1479,33 @@ impl EngineHandle {
         .await
     }
 
+    /// 看一份 PDF 当模板是什么样：磁盘上的文件，或者开着的文档现在的样子，只能给一个。文件可能在慢的网络盘上，在别的
+    /// 线程上读好再交给 PDFium 线程：开着的文档这时照样能画、能改。
+    pub async fn inspect_template(
+        &self,
+        params: TemplateInspectParams,
+    ) -> std::result::Result<TemplatePreview, EngineError> {
+        let subject = match (params.path, params.doc_id) {
+            (Some(path), None) => {
+                let read = tokio::task::spawn_blocking(move || std::fs::read(path))
+                    .await
+                    .map_err(|error| EngineError::Render(error.to_string()))?;
+                TemplateSubject::File(read.map_err(|error| EngineError::Open {
+                    error: error.into(),
+                    with_password: false,
+                })?)
+            }
+            (None, Some(doc_id)) => TemplateSubject::Document(doc_id),
+            _ => {
+                return Err(EngineError::InvalidArgument(
+                    "path、docId 要给一个，也只能给一个",
+                ));
+            }
+        };
+        self.ask(|reply| Job::InspectTemplate { subject, reply })
+            .await
+    }
+
     /// 要当套打底图的文件的第 `page` 页：尺寸和长边 `max_side` 像素的预览图。编码不占 PDFium 线程。
     pub async fn overlay_base_page(
         &self,
@@ -1827,6 +1868,9 @@ impl PdfiumState {
                 reply,
             } => {
                 let _ = reply.send(self.export_template(doc_id, &path));
+            }
+            Job::InspectTemplate { subject, reply } => {
+                let _ = reply.send(self.inspect_template(subject));
             }
             Job::OverlayBasePage {
                 path,
@@ -2393,16 +2437,10 @@ impl PdfiumState {
         draft: bool,
     ) -> std::result::Result<DocInfo, EngineError> {
         let source = snapshot.unwrap_or(&path);
-        let doc = prepare::open_file(self.lib, std::path::Path::new(source), password).map_err(
-            |error| EngineError::Open {
-                error,
-                with_password: password.is_some(),
-            },
-        )?;
+        let mut session = open_session(self.lib, source, password)?;
         let doc_id = self.next_doc_id;
         self.next_doc_id += 1;
         let title = title_of(&path);
-        let mut session = Session::from_document(self.lib, doc);
         if let Some(limit) = self.history_limit {
             session.set_history_limit(limit);
         }
@@ -2534,16 +2572,40 @@ impl PdfiumState {
     ) -> std::result::Result<TemplatePreview, EngineError> {
         let document = self.find(doc_id)?;
         let saved = document.session.save_full()?;
-        let info = info(document);
-        let thumbnail = template_thumbnail(&document.session);
+        let preview = template_preview(&document.session, overlay::has_backdrop(&saved.bytes));
         write_replacing(std::path::Path::new(path), &saved.bytes).map_err(SaveError::Io)?;
-        Ok(TemplatePreview {
-            page_count: info.page_count,
-            page_width: info.page_width,
-            page_height: info.page_height,
-            thumbnail,
-            overlay: overlay::has_backdrop(&saved.bytes),
-        })
+        Ok(preview)
+    }
+
+    /// `template.inspect`：磁盘上一份 PDF 的内容，或者开着的文档现在的样子（没存的也算）。磁盘上的文件和 `doc.open` 走
+    /// 同样的准备，看到的和真打开的一样；不记进开着的文档，什么也不改。
+    fn inspect_template(
+        &self,
+        subject: TemplateSubject,
+    ) -> std::result::Result<TemplatePreview, EngineError> {
+        match subject {
+            TemplateSubject::File(bytes) => {
+                let doc = prepare::open_bytes(self.lib, bytes, None).map_err(|error| {
+                    EngineError::Open {
+                        error,
+                        with_password: false,
+                    }
+                })?;
+                let session = Session::from_document(self.lib, doc);
+                let overlay = opened_with_backdrop(&session);
+                Ok(template_preview(&session, overlay))
+            }
+            TemplateSubject::Document(doc_id) => {
+                let session = &self.find(doc_id)?.session;
+                // 有没有套打底图按现在存盘会写出去的字节看。签了名的不能完整重写，看打开时读进来的那份
+                let overlay = match session.save_full() {
+                    Ok(saved) => overlay::has_backdrop(&saved.bytes),
+                    Err(SaveError::Signed) => opened_with_backdrop(session),
+                    Err(error) => return Err(error.into()),
+                };
+                Ok(template_preview(session, overlay))
+            }
+        }
     }
 
     fn overlay_base_page(
@@ -3610,13 +3672,36 @@ fn title_of(path: &str) -> String {
         .map_or_else(|| path.to_owned(), |n| n.to_string_lossy().into_owned())
 }
 
+/// 打开磁盘上的一份文件做成编辑会话：内容组借页面资源、坏页这些都在这里补（见 [`prepare`]）。
+fn open_session(
+    lib: &'static Library,
+    path: &str,
+    password: Option<&str>,
+) -> std::result::Result<Session<'static>, EngineError> {
+    let doc = prepare::open_file(lib, std::path::Path::new(path), password).map_err(|error| {
+        EngineError::Open {
+            error,
+            with_password: password.is_some(),
+        }
+    })?;
+    Ok(Session::from_document(lib, doc))
+}
+
+/// 现在第一页的宽、高（pt）；取不到是 0。
+fn first_page_size(session: &Session<'_>) -> (f32, f32) {
+    match session
+        .pages()
+        .first()
+        .map(|&first| session.document().page(first))
+    {
+        Some(Ok(page)) => (page.width(), page.height()),
+        _ => (0.0, 0.0),
+    }
+}
+
 fn info(d: &OpenDoc) -> DocInfo {
     let doc = d.session.document();
-    let (mut page_width, mut page_height) = (0.0, 0.0);
-    if let Some(Ok(page)) = d.session.pages().first().map(|&first| doc.page(first)) {
-        page_width = page.width();
-        page_height = page.height();
-    }
+    let (page_width, page_height) = first_page_size(&d.session);
     DocInfo {
         doc_id: d.doc_id,
         path: d.path.clone(),
@@ -3630,7 +3715,28 @@ fn info(d: &OpenDoc) -> DocInfo {
         signed: (doc.signature_count() > 0).then_some(true),
         encrypted: doc.is_encrypted().then_some(true),
         permissions: (d.permissions != DocPermissions::ALL).then_some(d.permissions),
+        template: None,
     }
+}
+
+/// 模板的样子：现在的页数、第一页的尺寸和缩略图，是不是套打。
+fn template_preview(session: &Session<'_>, overlay: bool) -> TemplatePreview {
+    let (page_width, page_height) = first_page_size(session);
+    TemplatePreview {
+        page_count: u32::try_from(session.page_count()).unwrap_or(0),
+        page_width,
+        page_height,
+        thumbnail: template_thumbnail(session),
+        overlay,
+    }
+}
+
+/// 打开时读进来的那份字节里有没有套打底图。
+fn opened_with_backdrop(session: &Session<'_>) -> bool {
+    session
+        .document()
+        .shared_bytes()
+        .is_some_and(|bytes| overlay::has_backdrop(&bytes))
 }
 
 /// 模板的缩略图：第一页（删过页的话是现在的第一页）。

@@ -46,6 +46,10 @@ const BUILTIN_ENTRIES: readonly TemplateEntry[] = [
     pageWidth: mmToPt(100),
     pageHeight: mmToPt(100),
     thumbnail: null,
+    folder: null,
+    pending: false,
+    problem: null,
+    locked: false,
   },
   {
     id: 'builtin:warehouse-receipt',
@@ -57,6 +61,10 @@ const BUILTIN_ENTRIES: readonly TemplateEntry[] = [
     pageWidth: mmToPt(100),
     pageHeight: mmToPt(100),
     thumbnail: null,
+    folder: null,
+    pending: false,
+    problem: null,
+    locked: false,
   },
   {
     id: 'builtin:air-cargo',
@@ -68,6 +76,10 @@ const BUILTIN_ENTRIES: readonly TemplateEntry[] = [
     pageWidth: mmToPt(100),
     pageHeight: mmToPt(150),
     thumbnail: null,
+    folder: null,
+    pending: false,
+    problem: null,
+    locked: false,
   },
   {
     id: 'builtin:sorting',
@@ -79,6 +91,10 @@ const BUILTIN_ENTRIES: readonly TemplateEntry[] = [
     pageWidth: mmToPt(100),
     pageHeight: mmToPt(150),
     thumbnail: null,
+    folder: null,
+    pending: false,
+    problem: null,
+    locked: false,
   },
 ];
 
@@ -94,6 +110,10 @@ const MY_ENTRIES: readonly TemplateEntry[] = [
     pageWidth: mmToPt(100),
     pageHeight: mmToPt(100),
     thumbnail: null,
+    folder: null,
+    pending: false,
+    problem: null,
+    locked: false,
   },
   {
     id: 'bl',
@@ -105,6 +125,10 @@ const MY_ENTRIES: readonly TemplateEntry[] = [
     pageWidth: mmToPt(210),
     pageHeight: mmToPt(297),
     thumbnail: null,
+    folder: null,
+    pending: false,
+    problem: null,
+    locked: false,
   },
 ];
 

@@ -53,7 +53,16 @@ pub fn open_file<'lib>(
     path: &Path,
     password: Option<&str>,
 ) -> pdfium_sys::Result<Document<'lib>> {
-    let doc = Document::load_file(lib, path, password)?;
+    open_bytes(lib, std::fs::read(path)?, password)
+}
+
+/// 同 [`open_file`]，文件的内容已经读进来了。
+pub fn open_bytes<'lib>(
+    lib: &'lib Library,
+    bytes: Vec<u8>,
+    password: Option<&str>,
+) -> pdfium_sys::Result<Document<'lib>> {
+    let doc = Document::load_bytes(lib, bytes, password)?;
     Ok(with_file_id(lib, doc, password))
 }
 

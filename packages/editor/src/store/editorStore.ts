@@ -1,4 +1,4 @@
-import type { DocPermissions, PermissionNeed } from '@magpdf/protocol';
+import type { DocPermissions, DocTemplate, PermissionNeed } from '@magpdf/protocol';
 import { createStore } from 'zustand/vanilla';
 import type { StoreApi } from 'zustand/vanilla';
 import { useStore } from 'zustand';
@@ -114,6 +114,11 @@ export interface DocumentState {
    * 就没有了。什么能做、什么不能做见 `store/pageAccess`。
    */
   readonly permissions?: DocPermissions;
+  /**
+   * 开着的就是模板本身（“编辑模板”，`DocInfo.template`，主进程按路径认出来的）：标签页带“模板”小标签、页面顶部有提示、
+   * 保存写“模板已更新”。另存为到别处之后就没有了。
+   */
+  readonly template?: DocTemplate;
   /** 识别文字的结果，按页序号（方案 6.2）。只在本次会话有效，不写进文件。 */
   readonly ocr?: Readonly<Record<number, OcrPageState>>;
   /** 识别面板里的查找高亮；没有在查找时没有这一项 */
@@ -418,6 +423,8 @@ export interface EditorState {
       readonly permissions?: DocPermissions | undefined;
     },
   ): void;
+  /** 记下开着的是不是模板本身（见 `DocumentState.template`）；不是给 undefined。 */
+  setTemplate(id: string, template: DocTemplate | undefined): void;
   /** 弹密码框要权限密码；已经开着一个时不理（连着点不会弹两个）。 */
   requestPermission(request: PermissionRequest): void;
   /** 密码框关了（输对了、取消了）。 */
@@ -988,6 +995,16 @@ export function createEditorStore(): EditorStore {
             ...(protection.encrypted ? { encrypted: true } : {}),
             ...(protection.permissions ? { permissions: protection.permissions } : {}),
           };
+        });
+      },
+
+      setTemplate(id, template) {
+        const current = get().documents[id]?.template;
+        // 没变就什么也不做，订阅的人不用重画
+        if (current?.name === template?.name && current?.shared === template?.shared) return;
+        updateDocument(id, (doc) => {
+          const { template: _template, ...rest } = doc;
+          return template ? { ...rest, template } : rest;
         });
       },
 

@@ -20,8 +20,14 @@ import type {
   PrinterCapabilities,
   PrinterInfo,
 } from '@magpdf/protocol';
-import { DROPPED_EVENT, createDroppedFilesOpener, pageWebview } from './droppedFiles';
-import type { FilesDropped } from './droppedFiles';
+import {
+  DROPPED_EVENT,
+  TEMPLATES_DROPPED_EVENT,
+  createDroppedFilesOpener,
+  createDroppedTemplatesImporter,
+  pageWebview,
+} from './droppedFiles';
+import type { FilesDropped, TemplatesDropped } from './droppedFiles';
 import { TauriTransport } from './tauriTransport';
 
 /**
@@ -53,7 +59,29 @@ export function createEngineHost(): EngineSession | null {
               blank: { width: source.width, height: source.height, pages: source.pages },
             },
       ),
-    storeTemplate: (docId, name, category) => invoke('store_template', { docId, name, category }),
+    // folder 是共享文件夹编号，null 是“我的模板”；replace 是换掉那里同名同分类的那一份
+    storeTemplate: (docId, name, category, folder, replace) =>
+      invoke('store_template', { docId, name, category, folder, replace }),
+    // 模板库的管理。路径都在主进程里（选文件夹、导出、导入的对话框是它弹的），界面只给编号。拖到模板对话框上的
+    // PDF 和拖进窗口打开的一样发给主进程，结果走 templates-dropped 事件
+    templateLibrary: {
+      folders: () => invoke('template_folders'),
+      addFolder: () => invoke('template_folder_add'),
+      removeFolder: (id) => invoke('template_folder_remove', { id }),
+      sharedList: (folder) => invoke('template_shared_list', { folder }),
+      preview: (id) => invoke('template_preview', { id }),
+      update: (id, name, category) => invoke('template_update', { id, name, category }),
+      remove: (id) => invoke('template_remove', { id }),
+      // 有打开密码的返回 null，主进程另发要密码的事件
+      edit: (id) => invoke<DocInfo | null>('template_edit', { id }),
+      exportTemplate: (id) => invoke('template_export', { id }),
+      importTemplates: () => invoke('template_import'),
+      importDropped: createDroppedTemplatesImporter({
+        listen: (handler) =>
+          listen<TemplatesDropped>(TEMPLATES_DROPPED_EVENT, (event) => handler(event.payload)),
+        webview: pageWebview,
+      }),
+    },
     // 套打模板：底图文件是主进程弹对话框选的，记着路径，界面只说要看第几页、怎么裁、缩放多少
     pickOverlayBase: () => invoke<OverlayBase | null>('overlay_pick_base'),
     overlayBasePage: (page) => invoke<OverlayBasePage>('overlay_base_page', { page }),

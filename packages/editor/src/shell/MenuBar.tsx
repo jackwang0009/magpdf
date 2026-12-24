@@ -349,6 +349,30 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
               },
             ] satisfies MenuItem[])
           : []),
+        // 用模板的几项不用开着文档。管理、导入要宿主能管理模板
+        ...(host?.templates
+          ? ([
+              {
+                id: 'newFromTemplate',
+                label: t.menuItems.newFromTemplate,
+                command: 'file.newFromTemplate',
+              },
+            ] satisfies MenuItem[])
+          : []),
+        ...(host?.templates?.library
+          ? ([
+              {
+                id: 'importTemplate',
+                label: t.menuItems.importTemplate,
+                command: 'file.importTemplate',
+              },
+              {
+                id: 'manageTemplates',
+                label: t.menuItems.manageTemplates,
+                command: 'file.manageTemplates',
+              },
+            ] satisfies MenuItem[])
+          : []),
         ...(host?.batch
           ? ([
               {

@@ -90,7 +90,9 @@ export { EngineSession } from './engine/engineSession';
 export type {
   DroppedFilesOutcome,
   EngineSessionOptions,
+  HostTemplateImport,
   PasswordCommands,
+  TemplateLibraryCommands,
 } from './engine/engineSession';
 
 // 界面外壳

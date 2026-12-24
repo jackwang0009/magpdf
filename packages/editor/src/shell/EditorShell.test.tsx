@@ -563,6 +563,10 @@ describe('外壳：新建对话框', () => {
     pageWidth: 283.46,
     pageHeight: 283.46,
     thumbnail: null,
+    folder: null,
+    pending: false,
+    problem: null,
+    locked: false,
   };
 
   /** 宿主的模板库：一个内置模板；`created` 记下新建的来源 */

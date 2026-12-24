@@ -14,6 +14,9 @@ use magpdf_print::check::MAX_OFFSET_MM;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::shared_templates::MAX_FOLDERS;
+use crate::template_docs::path_key;
+
 /// 文件格式的版本。
 const FMT: u64 = 1;
 
@@ -164,6 +167,60 @@ impl SettingsFile {
         write_atomically(&self.path, &next)?;
         *raw = next;
         Ok(read(&raw))
+    }
+
+    /// 共享模板文件夹（`templates.extraFolders`，《文件私有数据格式规范》9.6）：不是字符串、空的、重复的当没有，最多
+    /// 读 [`MAX_FOLDERS`] 个。
+    pub fn template_folders(&self) -> Vec<PathBuf> {
+        let Ok(raw) = self.raw.lock() else {
+            return Vec::new();
+        };
+        let mut seen = Vec::new();
+        raw.get("templates")
+            .and_then(|templates| templates.get("extraFolders"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|folder| !folder.trim().is_empty())
+            .map(PathBuf::from)
+            .filter(|folder| {
+                let key = path_key(folder);
+                let new = !seen.contains(&key);
+                seen.push(key);
+                new
+            })
+            .take(MAX_FOLDERS)
+            .collect()
+    }
+
+    /// 记下共享模板文件夹，`templates` 里别的键原样保留；和原来一样时不写文件。
+    pub fn set_template_folders(&self, folders: &[PathBuf]) -> Result<(), SettingsError> {
+        if self.template_folders() == folders {
+            return Ok(());
+        }
+        let mut raw = self
+            .raw
+            .lock()
+            .map_err(|_| SettingsError::Invalid("设置正被别的操作占用".to_owned()))?;
+        let mut next = raw.clone();
+        let templates = next
+            .entry("templates".to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !templates.is_object() {
+            *templates = Value::Object(Map::new());
+        }
+        if let Value::Object(templates) = templates {
+            let list = folders
+                .iter()
+                .map(|folder| Value::String(folder.to_string_lossy().into_owned()))
+                .collect();
+            templates.insert("extraFolders".to_owned(), Value::Array(list));
+        }
+        next.entry("fmt".to_owned()).or_insert(json!(FMT));
+        write_atomically(&self.path, &next)?;
+        *raw = next;
+        Ok(())
     }
 
     /// 这台打印机上次用的偏移和纸张（`printers[名字]`）。键没有、值不合法（偏移不是两个有限的数、超出 ±100 mm，
@@ -550,6 +607,33 @@ mod tests {
         let file = SettingsFile::load(&dir);
         assert_eq!(file.get(), Settings::default());
         assert!(dir.join("settings.json.bak").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn template_folders_are_kept_next_to_other_keys() {
+        let dir = scratch("folders");
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"templates":{"other":1,"extraFolders":["D:\\a",3,"","d:/A","E:\\b"]}}"#,
+        )
+        .unwrap();
+        let file = SettingsFile::load(&dir);
+        let folders = file.template_folders();
+        assert_eq!(folders, [PathBuf::from(r"D:\a"), PathBuf::from(r"E:\b")]);
+        file.set_template_folders(&[PathBuf::from(r"F:\c")])
+            .unwrap();
+        let written: Value =
+            serde_json::from_slice(&fs::read(dir.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(written["templates"]["extraFolders"], json!([r"F:\c"]));
+        assert_eq!(written["templates"]["other"], 1);
+        assert_eq!(
+            SettingsFile::load(&dir).template_folders(),
+            [PathBuf::from(r"F:\c")]
+        );
+        let many: Vec<PathBuf> = (0..8).map(|i| PathBuf::from(format!(r"G:\{i}"))).collect();
+        file.set_template_folders(&many).unwrap();
+        assert_eq!(file.template_folders().len(), MAX_FOLDERS);
         let _ = fs::remove_dir_all(&dir);
     }
 }

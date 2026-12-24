@@ -184,3 +184,40 @@ describe('文档面板顶部的提示条', () => {
     });
   });
 });
+
+describe('开着的是模板本身', () => {
+  const id = 'template-banner';
+
+  it('提示条说保存以后会怎样，共享模板多一句；不是模板了就去掉', async () => {
+    editorStore
+      .getState()
+      .openDocument(createMockDocument({ id, name: '箱唛.pdf', pageCount: 1, template: 'report' }));
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<DocumentBanner documentId={id} />);
+    });
+    const text = () => container.querySelector('.mg-template-banner')?.textContent ?? null;
+    expect(text()).toBeNull();
+    await act(async () => {
+      editorStore.getState().setTemplate(id, { name: '箱唛', shared: false });
+    });
+    expect(text()).toBe('正在编辑模板「箱唛」。保存后，以后从它新建的文档就是改过的样子。');
+    await act(async () => {
+      editorStore.getState().setTemplate(id, { name: '箱唛', shared: true });
+    });
+    expect(text()).toBe(
+      '正在编辑模板「箱唛」。保存后，以后从它新建的文档就是改过的样子。用这个共享文件夹的同事也一样。',
+    );
+    await act(async () => {
+      editorStore.getState().setTemplate(id, undefined);
+    });
+    expect(text()).toBeNull();
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    editorStore.getState().closeDocument(id);
+  });
+});

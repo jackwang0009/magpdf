@@ -418,6 +418,80 @@ export interface TemplateEntry {
   readonly pageWidth: number;
   readonly pageHeight: number;
   readonly thumbnail: string | null;
+  /** 在哪个共享文件夹里（文件夹编号）；我的模板、内置模板是 null。老数据没有时会话补成 null。 */
+  readonly folder: string | null;
+  /**
+   * 共享模板的页数、尺寸、缩略图还没读过：这时页数、尺寸是 0，缩略图是 null，要请宿主看一眼
+   * （{@link TemplateLibraryHost.preview}）。老数据没有时会话补成 false。
+   */
+  readonly pending: boolean;
+  /**
+   * 这份 PDF 当不了模板的原因（坏了、不是 PDF），可以直接给用户看；能用时是 null。有打开密码的不算，见
+   * `locked`。老数据没有时会话补成 null。
+   */
+  readonly problem: string | null;
+  /** 有打开密码：看不到页数和缩略图，从它新建时会问密码。老数据没有时会话补成 false。 */
+  readonly locked: boolean;
+}
+
+/** 一个共享文件夹（偏好设置里添加的，同步盘、网络共享里的普通文件夹）。 */
+export interface TemplateFolder {
+  readonly id: string;
+  /** 完整路径：只用来给用户看，界面从不拿路径做事 */
+  readonly path: string;
+  /** 文件夹自己的名字 */
+  readonly name: string;
+}
+
+/** 一个共享文件夹里的模板。 */
+export interface SharedTemplates {
+  readonly templates: readonly TemplateEntry[];
+  /** PDF 太多，只列出了前一部分 */
+  readonly truncated: boolean;
+}
+
+/** 导入时没导入的一个文件。 */
+export interface TemplateImportFailure {
+  /** 文件名；没有取到路径的文件没有名字，是空串 */
+  readonly name: string;
+  /** 没导入的原因，能直接给用户看 */
+  readonly message: string;
+}
+
+/** 导入一批文件的结果。 */
+export interface TemplateImportResult {
+  /** 导入进“我的模板”的，按文件的先后 */
+  readonly imported: readonly TemplateEntry[];
+  readonly failures: readonly TemplateImportFailure[];
+}
+
+/**
+ * 管理模板（方案 10.1、10.2、10.4，《交互设计》6.1）。界面从不给路径，只给编号；改名、删除、导出之类的文件操作都在
+ * 主进程里做。出错时以可以直接显示的原因拒绝。
+ */
+export interface TemplateLibraryHost {
+  /** 偏好设置里添加的共享文件夹。只看设置，不碰磁盘。 */
+  folders(): Promise<readonly TemplateFolder[]>;
+  /** 弹系统的选文件夹对话框添加一个共享文件夹；取消是 null，返回添加以后的全部。 */
+  addFolder(): Promise<readonly TemplateFolder[] | null>;
+  /** 不再列出这个文件夹（文件不删），返回剩下的。 */
+  removeFolder(id: string): Promise<readonly TemplateFolder[]>;
+  /** 列一个共享文件夹里的模板。缓存里有预览的带上，没有的是 `pending`。 */
+  sharedList(folder: string): Promise<SharedTemplates>;
+  /** 读一份共享模板的页数、尺寸、缩略图（打不开的写在 `problem`，有打开密码的 `locked`，都不拒绝）。 */
+  preview(id: string): Promise<TemplateEntry>;
+  /** 改名称、分类。共享模板是改文件名、挪子文件夹，编号跟着变。 */
+  update(id: string, name: string, category: string): Promise<TemplateEntry>;
+  /** 删掉。共享模板删的是文件夹里的文件。 */
+  remove(id: string): Promise<void>;
+  /** 打开模板本身来编辑（已经开着就切过去）；有打开密码的经 `passwords` 问密码。 */
+  edit(id: string): Promise<void>;
+  /** 把模板导出成单个 PDF：主进程弹对话框。返回存成的文件名，用户取消是 null。 */
+  exportTemplate(id: string): Promise<string | null>;
+  /** 主进程弹对话框（可多选 PDF）导入进“我的模板”；用户取消是 null。 */
+  importTemplates(): Promise<TemplateImportResult | null>;
+  /** 把拖进来的 PDF 导入进“我的模板”。宿主没有这一项时拖到对话框上什么也不做。 */
+  importDropped?(files: readonly File[]): Promise<TemplateImportResult>;
 }
 
 /**
@@ -449,11 +523,29 @@ export interface TemplateHost {
   /** 内置模板在前、用户自己的模板在后。 */
   list(): Promise<readonly TemplateEntry[]>;
   /**
-   * 新建一份未命名的草稿并打开。内置模板的编号原样传回来，由主进程认出。有打开密码的模板建好草稿之后经
+   * 新建一份未命名的草稿并打开。内置模板、共享模板的编号原样传回来，由主进程认出。有打开密码的模板建好草稿之后经
    * `passwords` 问密码。
    */
   create(source: NewDocumentSource): Promise<void>;
-  store(documentId: string, name: string, category: string): Promise<TemplateEntry>;
+  /**
+   * 把这份文档存成模板。分类和名称在那个地方已经有了时，`options.replace` 为真就换掉它，否则拒绝。
+   */
+  store(
+    documentId: string,
+    name: string,
+    category: string,
+    options?: StoreTemplateOptions,
+  ): Promise<TemplateEntry>;
+  /** 管理模板。宿主没有这一项时，管理的菜单项、卡片的右键菜单、“共享模板”分组都不出现。 */
+  readonly library?: TemplateLibraryHost;
+}
+
+/** 存储为模板时的另外两样（{@link TemplateHost.store}）。 */
+export interface StoreTemplateOptions {
+  /** 存到哪个共享文件夹（文件夹编号）；null、省略是“我的模板” */
+  readonly folder?: string | null;
+  /** 那个地方已经有同分类同名的：换掉它 */
+  readonly replace?: boolean;
 }
 
 export type StampKind = Exclude<ImageKind, 'image'>;

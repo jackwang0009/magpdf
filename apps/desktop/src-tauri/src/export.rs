@@ -458,6 +458,7 @@ mod tests {
             signed: None,
             encrypted: None,
             permissions: None,
+            template: None,
         };
         assert_eq!(default_name(&doc(1), &params(&[1])), "标签.png");
         assert_eq!(default_name(&doc(5), &params(&[3])), "标签-3.png");
