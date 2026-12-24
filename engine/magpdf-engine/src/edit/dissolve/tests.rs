@@ -56,7 +56,7 @@ fn assert_same_pixels(after: &Bitmap, before: &Bitmap, what: &str) {
     assert_eq!(differing, 0, "{what}：有 {differing} 个像素不一样");
 }
 
-/// 只有贴着组件原来外框 `frame` 的那一圈像素可以不一样（200 dpi、页高 842 pt）。
+/// 只有组件原来外框 `frame` 边上的那一圈像素可以不一样：露出框外、又离框边不到 2 个像素（200 dpi、页高 842 pt）。
 #[track_caller]
 fn assert_only_edges_differ(after: &Bitmap, before: &Bitmap, frame: Rect, what: &str) {
     assert_eq!(
@@ -72,9 +72,14 @@ fn assert_only_edges_differ(after: &Bitmap, before: &Bitmap, frame: Rect, what: 
     for (index, (a, b)) in pixels.enumerate() {
         if a != b {
             let (x, y) = ((index % width) as f32, (index / width) as f32);
+            // 这个像素最远伸到框外多少；整个在框里的是负数
+            let outside = (left - x)
+                .max(x + 1.0 - right)
+                .max(top - y)
+                .max(y + 1.0 - bottom);
             assert!(
-                x < left + 1.0 || x + 1.0 > right - 1.0 || y < top + 1.0 || y + 1.0 > bottom - 1.0,
-                "{what}：框里的像素 ({x}, {y}) 不一样，框是 {frame:?}"
+                outside > 0.0 && outside < 2.0,
+                "{what}：像素 ({x}, {y}) 不一样，它不在框边上（{outside}），框是 {frame:?}"
             );
         }
     }
@@ -191,6 +196,20 @@ const KINDS: [ComponentKind; 18] = [
     ComponentKind::Pdf417,
 ];
 
+/// 外框贴着字排的组件：框有多大由字体决定。
+fn hugs_its_text(kind: ComponentKind) -> bool {
+    matches!(
+        kind,
+        ComponentKind::Text
+            | ComponentKind::Checkbox
+            | ComponentKind::Container
+            | ComponentKind::BlNo
+            | ComponentKind::Awb
+            | ComponentKind::AmountWords
+            | ComponentKind::Serial
+    )
+}
+
 fn rectangle(x: f32, y: f32) -> ShapeSpec {
     ShapeSpec {
         kind: ShapeKind::Rect,
@@ -267,10 +286,11 @@ fn every_kind_of_component_dissolves_into_the_same_picture_and_comes_back_with_u
                 assert!(made[0].groups.is_empty(), "{what}");
                 assert_eq!(made[0].name.as_deref(), Some("甲组件"), "{what}");
             }
-            // 逐像素一样。空运单号、序号例外：组件的外框是贴着字排的，画字时边上的一列、底下的一行像素超出了框，
-            // 做成组件时被裁掉了；拆出来以后没有这层框，这几十个像素就露出来。字的位置一点没动
+            // 逐像素一样。外框贴着字排的几种例外：画字时边上的一列、底下的一行像素可能超出了框，做成组件时被裁掉了；
+            // 拆出来以后没有这层框，这几十个像素就露出来。字的位置一点没动。超不超出看字体：本机的黑体只有空运单号、
+            // 序号这样，没有黑体的机器换成微软雅黑，文本也这样
             let same = |after: &Bitmap, what: &str| {
-                if matches!(kind, ComponentKind::Awb | ComponentKind::Serial) {
+                if hugs_its_text(kind) {
                     assert_only_edges_differ(after, &before, frame, what);
                 } else {
                     assert_same_pixels(after, &before, what);
