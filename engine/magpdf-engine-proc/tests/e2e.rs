@@ -7186,14 +7186,21 @@ async fn print_check_timing() {
 /// 真打印的测试用的打印机：到文件的 Microsoft Print to PDF，Windows 10 以后默认都装着。
 const PRINT_TO_PDF: &str = "Microsoft Print to PDF";
 
-/// 这台机器上有没有 Microsoft Print to PDF；没有的话真打印的测试跳过。
-fn print_to_pdf_installed() -> bool {
+/// 真打印的测试一个一个来，见 [`print_to_pdf`]。
+static PRINTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// 占住 Microsoft Print to PDF，拿到的东西丢掉之前别的测试打不了；这台机器没有它时是 `None`，真打印的测试跳过。
+///
+/// 要排队，是因为 Windows 的转换服务刚启动时同时来两个任务，会丢掉其中一个：任务进程这边一切正常，输出文件却
+/// 一直没有内容，系统的打印日志（PrintService/Admin，事件 372）里记着 0x88985006。
+async fn print_to_pdf() -> Option<tokio::sync::MutexGuard<'static, ()>> {
     let installed = magpdf_print::win::list_printers()
         .is_ok_and(|printers| printers.iter().any(|p| p.name == PRINT_TO_PDF));
     if !installed {
         eprintln!("这台机器没有 {PRINT_TO_PDF}，跳过真打印的测试");
+        return None;
     }
-    installed
+    Some(PRINTING.lock().await)
 }
 
 /// 打印设置：A4 纸（纸张编号 9）、实际大小、彩色、一份。
@@ -7243,7 +7250,8 @@ async fn wait_for_printed_pdf(engine: &mut Engine, path: &std::path::Path, pages
         }
         assert!(
             started.elapsed() < Duration::from_secs(60),
-            "等不到打印出来的 PDF（{pages} 页）"
+            "等不到打印出来的 PDF（{pages} 页），文件大小：{:?}",
+            std::fs::metadata(path).map(|meta| meta.len())
         );
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
@@ -7253,9 +7261,9 @@ async fn wait_for_printed_pdf(engine: &mut Engine, path: &std::path::Path, pages
 /// 的页数；打出来的页数、纸张都对。
 #[tokio::test]
 async fn print_job_sends_every_page_and_reports_progress() {
-    if !print_to_pdf_installed() {
+    let Some(_printing) = print_to_pdf().await else {
         return;
-    }
+    };
     let dir = std::env::temp_dir().join(format!("magpdf-printjob-e2e-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let source = write_pages_pdf(
@@ -7333,7 +7341,7 @@ async fn print_job_failures_are_explained_in_chinese() {
         None,
     );
     let output = dir.join("never.pdf");
-    let installed = print_to_pdf_installed();
+    let printing = print_to_pdf().await;
     // 一个用例：改一处打印设置（或者别的），期望的报错里该有哪句话
     let case = |what: &'static str, change: &dyn Fn(&mut Value), expected: &'static str| {
         let mut spec = json!({
@@ -7365,7 +7373,7 @@ async fn print_job_failures_are_explained_in_chinese() {
             "读不到要打印的页",
         ),
     ];
-    if installed {
+    if printing.is_some() {
         cases.push(case(
             "驱动设置是乱填的",
             &|spec| spec["settings"]["devmode"] = json!("AAAA"),
@@ -7403,9 +7411,9 @@ async fn print_job_failures_are_explained_in_chinese() {
 #[tokio::test]
 async fn print_job_killed_midway_prints_nothing_and_leaves_only_an_empty_file() {
     use std::io::{BufRead, BufReader};
-    if !print_to_pdf_installed() {
+    let Some(_printing) = print_to_pdf().await else {
         return;
-    }
+    };
     let dir = std::env::temp_dir().join(format!("magpdf-printjob-kill-e2e-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     // 60 页，作为图像打印（600 dpi 的位图，一页要好一会儿），够在中间结束它
@@ -9590,11 +9598,11 @@ async fn printing_an_overlay_document_leaves_the_backdrop_out() {
     assert_eq!(colored_pixels(&preview), 0, "打印预览里没有底图");
     assert!(dark_pixels(&preview) > 100);
 
-    if !print_to_pdf_installed() {
+    let Some(_printing) = print_to_pdf().await else {
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
         return;
-    }
+    };
     // 和主进程一样：用 page.extract 写一份要打的快照，任务进程打印它
     let snapshot = dir.join("快照.pdf");
     engine
@@ -10319,9 +10327,9 @@ async fn page_extract_reports_where_the_hidden_objects_are() {
 /// 序号来自 `page.extract`，打的是它写出来的快照。序号对不上时整个任务不做。
 #[tokio::test]
 async fn print_job_leaves_hidden_objects_out() {
-    if !print_to_pdf_installed() {
+    let Some(_printing) = print_to_pdf().await else {
         return;
-    }
+    };
     let mut engine = Engine::start(None).await;
     engine.hello().await;
     let dir = std::env::temp_dir().join(format!("magpdf-hidden-print-e2e-{}", engine.session));
