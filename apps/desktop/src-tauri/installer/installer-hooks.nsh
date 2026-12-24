@@ -16,7 +16,6 @@
 ; 卸载时只删上面这些：应用登记和 ProgID 要 command 还指着自己的程序（或者已经没有）才删；
 ; .pdf\OpenWithProgids 和 .pdf 两个键删掉自己那一项后，里面还有别的东西就留着。别的程序写在 .pdf 下面的东西一个不动。
 ; 升级时（旧卸载程序带 /UPDATE 运行）不删，新版本装完会再写。
-; .maglic 还没有授权功能，不登记。
 
 !macro NSIS_HOOK_POSTINSTALL
   ; 应用登记：出现在“打开方式 → 选择其他应用”里
