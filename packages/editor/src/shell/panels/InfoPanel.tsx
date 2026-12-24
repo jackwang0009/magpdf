@@ -27,8 +27,8 @@ import type { PanelVisibility } from './usePanelVisible';
 export const CURSOR_COLOR_DELAY_MS = 200;
 
 /**
- * 信息面板（方案 8.5）：光标坐标和光标下的颜色，选中对象的底层信息，原有文字的编号检查（{@link NumberSection}，
- * 后台查的结果）。只读，不改文档；面板看不见时什么也不查。
+ * 信息面板（方案 8.5）：光标坐标和光标下的颜色，原有文字的编号检查（{@link NumberSection}，后台查的结果），
+ * 选中对象的底层信息。只读，不改文档；面板看不见时什么也不查。
  */
 export function InfoPanel({ api }: { readonly api?: PanelVisibility }) {
   const visible = usePanelVisible(api);
@@ -43,8 +43,8 @@ function Info() {
   return (
     <>
       <CursorSection doc={doc} editor={editor} />
-      <ObjectSection doc={doc} editor={editor} />
       <NumberSection doc={doc} editor={editor} />
+      <ObjectSection doc={doc} editor={editor} />
     </>
   );
 }

@@ -98,7 +98,7 @@ import type { DocumentState, EditorState, EditorStore, Placement } from '../stor
 import { explodableSelection, explodeForm } from '../store/formExplode';
 import { dissolveComponents } from '../store/dissolve';
 import { groupSelection, ungroupSelection } from '../store/grouping';
-import { currentNumberPage, numberAt, numberHint } from '../store/numberCheck';
+import { numberAt, numberHint, shownNumbers } from '../store/numberCheck';
 import {
   addBlockedByPage,
   addBlockedReason,
@@ -2035,7 +2035,7 @@ export class CanvasController {
     const doc = this.document;
     if (!doc || !this.store.getState().viewAids.markNumbers) return [];
     return placed.flatMap(({ page, docRect }) =>
-      (currentNumberPage(doc, page)?.numbers ?? []).map((number) =>
+      shownNumbers(doc, page).map((number) =>
         number.quad.map(([x, y]) => docToScreen(view, { x: docRect.x + x, y: docRect.y + y })),
       ),
     );

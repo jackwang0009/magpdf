@@ -54,6 +54,9 @@ function offerFor(doc: DocumentState, ids: readonly string[]): string | null {
   return '';
 }
 
+/** 一次解散这么多个以上要等一会儿（每个几十毫秒），状态栏先说一声 */
+const SLOW_COUNT = 10;
+
 /** 正在解散的文档（按修改入口）：引擎做完之前不重复发 */
 const running = new WeakSet<DocumentEditor>();
 
@@ -68,7 +71,11 @@ export function dissolveComponents(
   if (!editor?.dissolveComponents || dissolveOffer(doc, ids, editor) !== '') return;
   if (running.has(editor)) return;
   running.add(editor);
-  editor.dissolveComponents(componentIds(doc, ids), {
+  const targets = componentIds(doc, ids);
+  if (targets.length >= SLOW_COUNT) {
+    store.getState().setStatusMessage(format(t.dissolve.running, { n: targets.length }));
+  }
+  editor.dissolveComponents(targets, {
     done: ({ dissolved, keptWhole }) => {
       running.delete(editor);
       const message =

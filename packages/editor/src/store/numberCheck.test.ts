@@ -96,10 +96,44 @@ describe('后台查原有文字里的编号', () => {
     editor.deleteObjects(['p0-4']);
     await wait(NUMBER_RESCAN_DELAY_MS - 100);
     expect(sent()).toEqual([20, 21, 22]);
-    expect(found()).toEqual([]);
+    // 删掉的那个马上没了，没动过的那个一直标着
+    expect(found()).toEqual([[0, '160-12345670']]);
     await wait();
     expect(sent()).toEqual([20, 21, 22, 20]);
     expect(found()).toEqual([[0, '160-12345670']]);
+  });
+
+  it('改了页面上别的东西：编号一直标着，重查完还是那些', async () => {
+    const { store, editor, wait, sent, document } = await scanning();
+    await wait();
+    const seen = new Set<string>();
+    const unsubscribe = store.subscribe(() => {
+      seen.add(
+        foundNumbers(document())
+          .map(({ number }) => number.text)
+          .join(),
+      );
+    });
+    editor.deleteObjects(['p0-3']);
+    await wait(10);
+    expect(numberProgress(document()).done).toBe(2);
+    await wait();
+    unsubscribe();
+    expect(sent()).toEqual([20, 21, 22, 20]);
+    expect([...seen]).toEqual(['CSQU3054380,160-12345670']);
+  });
+
+  it('写着编号的字挪了位置：老地方的框马上去掉，重查后标在新地方', async () => {
+    const { editor, wait, found, document } = await scanning();
+    await wait();
+    const [before] = foundNumbers(document());
+    editor.transformObjects([{ page: 0, ids: ['p0-4'], matrix: [1, 0, 0, 1, 0, -100] }]);
+    await wait(10);
+    expect(found()).toEqual([[0, '160-12345670']]);
+    await wait();
+    expect(found().map(([, text]) => text)).toEqual(['CSQU3054380', '160-12345670']);
+    const [after] = foundNumbers(document());
+    expect(after!.number.quad[0]![1]).toBeCloseTo(before!.number.quad[0]![1] - 100);
   });
 
   it('查的时候改了那一页：旧结果不记，按改过的样子再查', async () => {
@@ -136,6 +170,7 @@ describe('后台查原有文字里的编号', () => {
     const { store, documentId, wait, sent, found } = await scanning();
     await wait();
     store.getState().setHidden(documentId, ['p0-4'], true);
+    expect(found()).toEqual([[0, '160-12345670']]);
     await wait();
     expect(sent()).toEqual([20, 21, 22, 20]);
     expect(found()).toEqual([[0, '160-12345670']]);

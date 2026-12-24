@@ -47,12 +47,12 @@ pub fn wrong_numbers(line: &str, before: &str, row: &str) -> Vec<Found> {
         }
         let checked = container_at(&chars, at).or_else(|| {
             let awb = awb_at(&chars, at)?;
-            // 没有 AWB、运单字样时，只认带横线的两种写法，航司代码要认得，13–19 开头的像手机号
+            // 没有 AWB、运单字样时，只认带横线的两种写法，航司代码要认得，开头不能像手机号、国内座机
             let labelled = || {
                 let prefix: String = chars[at..at + 3].iter().collect();
                 awb.dashed
                     && airline(&prefix).is_some()
-                    && !mobile_like(&prefix)
+                    && !phone_like(&prefix)
                     && !has_phone_word(row)
             };
             let context = || {
@@ -196,9 +196,13 @@ fn awb_at(chars: &[char], at: usize) -> Option<Awb> {
     })
 }
 
-/// 手机号那样开头的：13–19。
-fn mobile_like(prefix: &str) -> bool {
-    matches!(prefix.as_bytes(), [b'1', b'3'..=b'9', _])
+/// 像电话号码的开头：手机号的 13–19，座机三位的区号 010、02x（后面正好 8 位，`020-12345678` 是广州的电话，020
+/// 又是汉莎的航司代码）。
+fn phone_like(prefix: &str) -> bool {
+    matches!(
+        prefix.as_bytes(),
+        [b'1', b'3'..=b'9', _] | [b'0', b'1', b'0'] | [b'0', b'2', _]
+    )
 }
 
 /// 有没有 AWB、AIR WAYBILL、运单字样。`AWB` 前面紧挨着字母的只认 `MAWB`、`HAWB`（`DRAWBACK` 不算）。

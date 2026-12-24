@@ -666,6 +666,8 @@ export const zhCN = {
   },
   /** 解散组件（`comp.dissolve`） */
   dissolve: {
+    /** 一次解散很多个要等几秒，先说一声 */
+    running: '正在解散 {n} 个组件…',
     done: '已解散 {n} 个组件，Ctrl+Z 撤销',
     keptWhole: '已解散 {n} 个组件，其中 {kept} 个拆不开、留成了内容组，Ctrl+Z 撤销',
     locked: '组件锁定着，先解锁再解散',

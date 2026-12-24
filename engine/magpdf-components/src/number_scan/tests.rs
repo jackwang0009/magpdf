@@ -118,6 +118,7 @@ fn after_awb_every_way_of_writing_it_counts() {
         ("空运单号：99912345670", "99912345670", "99912345675"),
         ("主运单 123-12345670", "123-12345670", "123-12345675"),
         ("AWB 160-87654320", "160-87654320", "160-87654324"),
+        ("AWB 020-12345670", "020-12345670", "020-12345675"),
     ] {
         assert_eq!(found(line), pair(text, corrected), "{line}");
         assert_eq!(wrong_numbers(line, "", line)[0].kind, Kind::Awb);
@@ -141,6 +142,9 @@ fn without_awb_only_the_dashed_ways_with_a_known_airline_count() {
         // 像手机号的开头
         "160-87654320",
         "138-1234 5670",
+        // 像国内座机的区号（020 是广州，也是汉莎）
+        "020-12345670",
+        "020-1234 5670",
         // 前面不是 AWB
         "DRAWBACK 99912345670",
         "99912345670 AWB",

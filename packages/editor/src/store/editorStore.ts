@@ -57,6 +57,7 @@ import { DEFAULT_VIEW } from '../view/viewState';
 import type { ViewState } from '../view/viewState';
 import type { ComponentPanelMode, PanelId, WorkspaceId } from '../workspace/workspaceTypes';
 import type { BarcodeReadEntry } from './barcodeReads';
+import { carryNumbers } from './numberCheck';
 import type { NumberPageEntry } from './numberCheck';
 import { STARTER_PANELS } from '../workspace/workspaceTypes';
 
@@ -548,7 +549,7 @@ export function createEditorStore(): EditorStore {
     const updateDocument = (id: string, update: (doc: DocumentState) => DocumentState) => {
       const doc = get().documents[id];
       if (!doc) return;
-      set({ documents: { ...get().documents, [id]: update(doc) } });
+      set({ documents: { ...get().documents, [id]: carryNumbers(doc, update(doc)) } });
     };
 
     const editObjects = (

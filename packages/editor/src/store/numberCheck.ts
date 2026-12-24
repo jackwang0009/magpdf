@@ -1,16 +1,17 @@
 import type { WrongNumber } from '@magpdf/protocol';
 import type { DocumentEditor } from '../document/documentEditor';
-import type { PageSnapshot } from '../document/types';
+import { quadBounds } from '../document/ocr';
+import type { PageObject, PageSnapshot } from '../document/types';
 import { engineIds, pageOfObject } from '../engine/objectIds';
 import { isEngineRestarted } from '../engine/transport';
-import type { Point } from '../geometry';
+import type { Point, Rect } from '../geometry';
 import { format, t } from '../i18n';
 import type { DocumentState, EditorStore } from './editorStore';
 
 /**
  * 按页查原有文字里校验位不对的箱号、空运单号（`text.checkNumbers`）：打开以后空闲时查，看得见的页先查，一次只有
- * 一页在查，画面还没画完时让路。页面内容（或者藏起来的对象）变了只重查那一页。页面上画虚线框、信息面板列出来
- * 都用这里的结果。
+ * 一页在查，画面还没画完时让路。页面内容（或者藏起来的对象）变了只重查那一页；重查完之前，字没动过的那几个照样
+ * 标着（{@link carryNumbers}）。页面上画虚线框、信息面板列出来都用这里的结果。
  */
 
 /** 改过的页等这么久没再变才重查（连着改字时不是每改一下就查一遍） */
@@ -24,9 +25,9 @@ const BUSY_WAIT_MS = 100;
 const BUSY_LIMIT_MS = 3000;
 
 export interface NumberPageEntry {
-  /** 查的时候这一页的样子，见 {@link numberStamp} */
+  /** 查的时候这一页的样子，见 {@link numberStamp}；和现在的对不上就要重查 */
   readonly stamp: string;
-  /** 查出来的（从上到下）；没查成是 null */
+  /** 查出来的（从上到下），页面改了以后只留字没动过的（{@link carryNumbers}）；没查成是 null */
   readonly numbers: readonly WrongNumber[] | null;
 }
 
@@ -79,11 +80,88 @@ export function currentNumberPage(
   return entry && entry.stamp === numberStamp(doc, page) ? entry : undefined;
 }
 
+/** 这一页上现在要标出来的编号。页面刚改过、还没重查完时，是字没动过的那几个。 */
+export function shownNumbers(doc: DocumentState | undefined, page: number): readonly WrongNumber[] {
+  const snapshot = doc?.snapshot.pages[page];
+  return (snapshot && doc?.numberPages?.get(numberPageKey(snapshot))?.numbers) ?? [];
+}
+
 /** 整份文档现在查到的编号，按页、页里从上到下。 */
 export function foundNumbers(doc: DocumentState | undefined): readonly FoundNumber[] {
   return (doc?.snapshot.pages ?? []).flatMap((_, page) =>
-    (currentNumberPage(doc, page)?.numbers ?? []).map((number) => ({ page, number })),
+    shownNumbers(doc, page).map((number) => ({ page, number })),
   );
+}
+
+/**
+ * 文档从 `before` 变成 `after`（对象列表换了、藏了对象）：写着编号的字还在原处的留着，挪了、改了、删了、藏了的马上
+ * 去掉，这一页等着重查。这样改页面上别的东西时框和清单不会先消失、过一会儿又回来。
+ */
+export function carryNumbers(before: DocumentState, after: DocumentState): DocumentState {
+  const entries = after.numberPages;
+  if (!entries) return after;
+  if (before.snapshot.pages === after.snapshot.pages && before.hidden === after.hidden)
+    return after;
+  let kept: Map<number, NumberPageEntry> | null = null;
+  let earlier: Map<number, PageSnapshot> | null = null;
+  for (const page of after.snapshot.pages) {
+    const key = numberPageKey(page);
+    const numbers = entries.get(key)?.numbers;
+    if (!numbers?.length) continue;
+    earlier ??= new Map(before.snapshot.pages.map((old) => [numberPageKey(old), old]));
+    const old = earlier.get(key)?.objects ?? [];
+    // 原来还没有对象列表的（刚列出来），没什么可比
+    if (old.length === 0 || (old === page.objects && before.hidden === after.hidden)) continue;
+    const still = numbers.filter((number) => isUntouched(number, old, page.objects, after.hidden));
+    if (still.length === numbers.length) continue;
+    kept ??= new Map(entries);
+    // 样子写成空的：修改没做成、页面又回到原样时也要重查
+    kept.set(key, { stamp: '', numbers: still });
+  }
+  return kept ? { ...after, numberPages: kept } : after;
+}
+
+/** 写着这个编号的对象（一行字、几段拼成的一行，或者装着它的内容组）是不是都原样在原处、没藏起来。 */
+function isUntouched(
+  number: WrongNumber,
+  before: readonly PageObject[],
+  after: readonly PageObject[],
+  hidden: readonly string[] | undefined,
+): boolean {
+  const bounds = quadBounds(number.quad.map(([x, y]) => ({ x, y })));
+  const carriers = before.filter(
+    (object) =>
+      object.type !== 'path' &&
+      object.type !== 'image' &&
+      object.type !== 'shading' &&
+      !object.component &&
+      !object.ocrText &&
+      overlaps(object.bbox, bounds),
+  );
+  return (
+    carriers.length > 0 &&
+    carriers.every((old) =>
+      after.some(
+        (now) =>
+          now.type === old.type &&
+          now.name === old.name &&
+          sameRect(now.bbox, old.bbox) &&
+          !hidden?.includes(now.id),
+      ),
+    )
+  );
+}
+
+/** 两个框在同一行上、左右有重叠（挨着的上一行、下一行不算）。 */
+function overlaps(a: Rect, b: Rect): boolean {
+  const width = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
+  const height = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
+  return width > 0.5 && height > Math.min(a.height, b.height) / 2;
+}
+
+function sameRect(a: Rect, b: Rect): boolean {
+  const near = (x: number, y: number) => Math.abs(x - y) < 0.05;
+  return near(a.x, b.x) && near(a.y, b.y) && near(a.width, b.width) && near(a.height, b.height);
 }
 
 /** 查到哪了：一共几页、查过几页（没查成的也算）、几页没查成。 */
@@ -106,7 +184,7 @@ export function numberAt(
   page: number,
   point: Point,
 ): WrongNumber | undefined {
-  return currentNumberPage(doc, page)?.numbers?.find(({ quad }) => {
+  return shownNumbers(doc, page).find(({ quad }) => {
     const sides = quad.map(([ax, ay], index) => {
       const [bx, by] = quad[(index + 1) % quad.length] ?? [ax, ay];
       return Math.sign((bx - ax) * (point.y - ay) - (by - ay) * (point.x - ax));

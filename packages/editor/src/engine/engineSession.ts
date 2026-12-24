@@ -2966,10 +2966,12 @@ export class EngineSession implements EditorHost {
   private jumpHistory(document: EngineDocument, index: number): void {
     this.enqueue(document, [], () =>
       this.thenReread(document, () =>
-        this.command(document, METHOD.HISTORY_JUMP, (docId) => {
-          const params: HistoryJumpParams = { docId, index };
-          return params;
-        }),
+        this.dropSaid(() =>
+          this.command(document, METHOD.HISTORY_JUMP, (docId) => {
+            const params: HistoryJumpParams = { docId, index };
+            return params;
+          }),
+        ),
       ),
     );
   }
@@ -4727,14 +4729,28 @@ export class EngineSession implements EditorHost {
     return text;
   }
 
+  /**
+   * 撤销、重做、跳到某一步：做成以后，状态栏上还留着的上一条（“已解散…Ctrl+Z 撤销”）已经不是现在的样子，收掉。
+   * 带按钮的（“打开文件夹”）和修改无关，留着；等结果的时候换上来的新话也留着。
+   */
+  private async dropSaid(step: () => Promise<EditResult>): Promise<EditResult> {
+    const said = this.store.getState().statusMessage;
+    const result = await step();
+    const { statusMessage, setStatusMessage } = this.store.getState();
+    if (said && !said.action && statusMessage === said) setStatusMessage(null);
+    return result;
+  }
+
   private stepHistory(document: EngineDocument, method: string): void {
     this.enqueue(document, [], async () => {
       try {
         await this.thenReread(document, () =>
-          this.command(document, method, (docId) => {
-            const params: HistoryParams = { docId };
-            return params;
-          }),
+          this.dropSaid(() =>
+            this.command(document, method, (docId) => {
+              const params: HistoryParams = { docId };
+              return params;
+            }),
+          ),
         );
       } catch (error) {
         // 没有可撤销（或可重做）的操作：引擎借用“参数不合法”来报，这不算出错

@@ -4983,8 +4983,11 @@ button.mg-history-step:not(:disabled):hover {
   font-size: var(--mg-font-size-small);
 }
 .mg-number-list {
+  /* 下面还有选中对象的信息，条数多时自己滚 */
+  max-height: 160px;
   margin: 0;
   padding: 0;
+  overflow-y: auto;
   list-style: none;
 }
 .mg-number-list button {

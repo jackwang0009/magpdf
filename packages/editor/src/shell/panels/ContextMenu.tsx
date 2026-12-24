@@ -3,9 +3,10 @@ import type { IconName } from '@magpdf/ui';
 import { useEffect, useLayoutEffect, useRef } from 'react';
 import type { KeyboardEvent, MouseEvent, ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { menuPosition } from './menuPosition';
 
 export interface ContextMenuProps {
-  /** 弹出的位置（视口坐标）；放不下时往里挪 */
+  /** 弹出的位置（视口坐标）；放不下时放到另一边，见 {@link menuPosition} */
   readonly x: number;
   readonly y: number;
   readonly label: string;
@@ -69,8 +70,10 @@ export function ContextMenu({
     const popup = menuRef.current;
     if (!popup) return;
     const { width, height } = popup.getBoundingClientRect();
-    popup.style.left = Math.max(0, Math.min(x, window.innerWidth - width)) + 'px';
-    popup.style.top = Math.max(0, Math.min(y, window.innerHeight - height)) + 'px';
+    const view = { width: window.innerWidth, height: window.innerHeight };
+    const place = menuPosition({ x, y }, { width, height }, view);
+    popup.style.left = `${place.x}px`;
+    popup.style.top = `${place.y}px`;
     const firstItem = popup.querySelector<HTMLButtonElement>('button:not(:disabled)') ?? popup;
     firstItem.focus({ preventScroll: true });
   }, [x, y]);

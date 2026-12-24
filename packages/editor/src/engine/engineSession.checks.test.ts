@@ -107,6 +107,48 @@ describe('EngineSession：解散组件 comp.dissolve', () => {
     expect(ids(0)).toEqual(['p0-1', 'p0-2', 'p0-3', 'p0-4', 'p0-5']);
   });
 
+  it('撤销以后，状态栏上还说着“已解散…”的那一条收掉；带按钮的、等结果时换上来的留着', async () => {
+    const { engine, editor, store } = await attachChecks();
+    const say = store.getState().setStatusMessage;
+    const status = () => store.getState().statusMessage?.text;
+    const remove = async (id: string) => {
+      editor.deleteObjects([id]);
+      await flush();
+    };
+    await remove('p0-1');
+    say('已解散 1 个组件，Ctrl+Z 撤销');
+    editor.undo();
+    await flush();
+    expect(status()).toBeUndefined();
+
+    say('已撤销过的话');
+    editor.jumpHistory(1);
+    await flush();
+    expect(status()).toBeUndefined();
+
+    say('已导出', undefined, { label: '打开文件夹', run: vi.fn() });
+    editor.undo();
+    await flush();
+    expect(status()).toBe('已导出');
+
+    say('旧的');
+    const release = engine.transport.hold(METHOD.HISTORY_REDO);
+    editor.redo();
+    await flush();
+    say('新的');
+    release();
+    await flush();
+    expect(status()).toBe('新的');
+  });
+
+  it('没有可撤销的：状态栏上的话不动', async () => {
+    const { editor, store } = await attachChecks();
+    store.getState().setStatusMessage('已保存');
+    editor.undo();
+    await flush();
+    expect(store.getState().statusMessage?.text).toBe('已保存');
+  });
+
   it('几页上的组件一起解散：几页都列出来了才全部选中', async () => {
     const { editor, document, ids } = await attachChecks();
     const done = vi.fn();

@@ -62,4 +62,25 @@ describe('解散组件：什么时候出现、能不能做', () => {
     await flush();
     expect(status()?.text).toBe(format(t.dissolve.keptWhole, { n: 1, kept: 1 }));
   });
+
+  it('一次很多个：先说正在做，做完换成结果；几个的不说', async () => {
+    const pages = checkPages();
+    const barcode = pages[0]!.objects[0]!;
+    pages[0]!.objects = Array.from({ length: 10 }, (_, i) => ({ ...barcode, id: 100 + i }));
+    const { editor, store, documentId, ids } = await attachChecks({ pages });
+    const status = () => store.getState().statusMessage?.text;
+    const all = ids(0);
+    expect(all).toHaveLength(10);
+    dissolveComponents(store, documentId, all.slice(0, 9), editor);
+    expect(status()).toBeUndefined();
+    await flush();
+    expect(status()).toBe(format(t.dissolve.done, { n: 9 }));
+    editor.undo();
+    await flush();
+    expect(ids(0)).toEqual(all);
+    dissolveComponents(store, documentId, all, editor);
+    expect(status()).toBe(format(t.dissolve.running, { n: 10 }));
+    await flush();
+    expect(status()).toBe(format(t.dissolve.done, { n: 10 }));
+  });
 });

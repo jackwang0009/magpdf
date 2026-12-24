@@ -4,8 +4,11 @@
  *
  * 一次起程序，打开脚本自己拼的一页单证（正文里一个错的箱号、一个对的箱号、一个错的空运单号、一行电话）：
  *   1 编号检查：引擎报出那两个错号；信息面板列出来、点一条选中那行字；页面上虚线框的悬停说明
- *   2 回读：放一个 Code 128，属性面板两行绿勾；盖上白块以后变成“读不出来”，图层面板有标记；撤销
- *   3 解散：放一个带条码的箱号组件，引擎解散前后画面一样；界面右键“解散组件”，再 Ctrl+Z
+ *   2 回读：放一个 Code 128，属性面板两行绿勾；盖上白块以后变成“读不出来”，图层面板有标记；撤销。放东西、撤销时
+ *     没动过的编号一直标着，不闪
+ *   3 解散：放一个带条码的箱号组件，引擎解散前后画面一样；界面右键“解散组件”，再 Ctrl+Z，状态栏上
+ *     “已解散…”跟着收掉
+ *   4 右键菜单：靠着窗口底边打开，整个在窗口里，不压着指针
  *
  * 先构建发布版（步骤见 smoke.mjs 开头），再运行：
  *   node apps/desktop/e2e/checks.mjs
@@ -162,6 +165,16 @@ try {
   await parkMouse(page);
 
   // ---------- 2 回读 ----------
+  // 从这里起记下标着的编号最少时有几个
+  await page.evaluate(() => {
+    const { store } = window.__magpdf;
+    window.__fewestNumbers = Infinity;
+    store.subscribe((state) => {
+      const { numberPages } = state.documents[state.activeDocumentId];
+      const shown = [...numberPages.values()].flatMap((entry) => entry.numbers ?? []).length;
+      window.__fewestNumbers = Math.min(window.__fewestNumbers, shown);
+    });
+  });
   let doc = await current();
   const placed = await engineRequest(page, 'comp.place', {
     docId: doc.docId,
@@ -191,8 +204,12 @@ try {
     TEXT.passed.every((text, index) => observed.passed[index]?.includes(text)),
     JSON.stringify(observed.passed),
   );
-  // 放了条码，那一页要重查编号：查完虚线框和列表又出来
-  await waitFor('重查完编号', async () => (await items.count()) === 2, 10_000);
+  // 放了条码，那一页要重查编号
+  await waitFor(
+    '重查完编号',
+    async () => (await items.count()) === 2 && !(await section.textContent()).includes('已查'),
+    10_000,
+  );
   await shot('3-barcode-ok');
 
   doc = await current();
@@ -237,6 +254,8 @@ try {
   doc = await current();
   const undone = await engineRequest(page, 'history.undo', { docId: doc.docId });
   await reached(undone.version);
+  observed.fewestNumbers = await page.evaluate(() => window.__fewestNumbers);
+  assert.equal(observed.fewestNumbers, 2, '改页面上别的东西时编号的标记闪了');
 
   // ---------- 3 解散 ----------
   doc = await current();
@@ -298,7 +317,37 @@ try {
   await page.keyboard.press('Control+z');
   await reached(version + 1);
   await waitFor('撤销以后组件回来了', () => component('container'), 5_000);
+  await waitFor(
+    '撤销以后状态栏不再说“已解散”',
+    () =>
+      page.evaluate(
+        (text) => !window.__magpdf.store.getState().statusMessage?.text.startsWith(text),
+        TEXT.dissolved,
+      ),
+    1_000,
+  );
   await shot('8-undone');
+
+  // ---------- 4 右键菜单的位置 ----------
+  const canvas = await page.locator('canvas.mg-canvas-overlay').boundingBox();
+  const pointer = { x: canvas.x + canvas.width / 2, y: canvas.y + canvas.height - 30 };
+  await page.mouse.click(pointer.x, pointer.y, { button: 'right' });
+  const popup = page.locator('.mg-menu-popup[role="menu"]');
+  await popup.waitFor({ timeout: 5_000 });
+  const place = await popup.boundingBox();
+  const view = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
+  observed.menu = { pointer, place, view };
+  assert.ok(place.x >= 0 && place.x + place.width <= view.width + 0.5, '菜单横着出了窗口');
+  assert.ok(place.y >= 0 && place.y + place.height <= view.height + 0.5, '菜单竖着出了窗口');
+  assert.ok(
+    pointer.x <= place.x + 0.5 ||
+      pointer.x >= place.x + place.width - 0.5 ||
+      pointer.y <= place.y + 0.5 ||
+      pointer.y >= place.y + place.height - 0.5,
+    '指针压在菜单上',
+  );
+  await page.screenshot({ path: join(shots, 'checks-9-menu.png') });
+  await page.keyboard.press('Escape');
 
   observed.problems = problems;
   assert.deepEqual(problems, []);
