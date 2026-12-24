@@ -23,7 +23,8 @@ import { deskewBlocked } from '../store/tilt';
 import { moveReason } from '../store/transformLimits';
 import { viewAidChecked } from '../store/viewAidCommands';
 import type { CommandId } from '../tools/shortcuts';
-import { allowedWhileTransforming, defaultShortcutMap } from '../tools/shortcuts';
+import { allowedWhileTransforming } from '../tools/shortcuts';
+import { comboLabel } from '../tools/userShortcuts';
 import type { WorkspaceId } from '../workspace/workspaceTypes';
 import { WORKSPACE_IDS, workspaceLabel } from '../workspace/workspaces';
 import { useEditorHost } from './editorHost';
@@ -72,6 +73,7 @@ export interface MenuBarProps {
 /** 应用菜单栏。窗口控制由 Windows 系统标题栏提供。 */
 export function MenuBar({ workspace, showRulers, showFrameStats, devTools = false }: MenuBarProps) {
   const commands = useShellCommands();
+  const shortcutMap = useEditorStore((s) => s.shortcutMap);
   const [open, setOpen] = useState<string | null>(null);
   const [openSub, setOpenSub] = useState<string | null>(null);
   const barRef = useRef<HTMLElement>(null);
@@ -853,16 +855,8 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
   };
 
   const shortcut = (item: MenuItem): string | null => {
-    if (!item.command) return null;
-    const combo = defaultShortcutMap.comboFor(item.command);
-    if (!combo) return null;
-    return combo
-      .replace('Ctrl+', 'Ctrl+')
-      .replace('Arrow', '↑')
-      .replace('Left', '←')
-      .replace('Right', '→')
-      .replace('Up', '↑')
-      .replace('Down', '↓');
+    const combo = item.command && shortcutMap.comboFor(item.command);
+    return combo ? comboLabel(combo) : null;
   };
 
   const checked = (item: MenuItem): boolean => {

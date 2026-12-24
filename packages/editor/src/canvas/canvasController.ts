@@ -1,6 +1,6 @@
 import { TAB_ORDER_MAX } from '@magpdf/protocol';
 import type { ShapeKind } from '@magpdf/protocol';
-import { metrics, palette } from '@magpdf/ui';
+import { metrics, themes } from '@magpdf/ui';
 import { otherRole } from '../document/colors';
 import type { AppColor, PaintRole } from '../document/colors';
 import {
@@ -93,7 +93,7 @@ import { clipWithShape, releaseClip } from '../store/clipEdit';
 import { copyObjects, cutObjects, duplicateObjects, pasteClipboard } from '../store/clipboard';
 import type { ClipboardWriter, PasteMode, PasteTarget } from '../store/clipboard';
 import { requestDelete } from '../store/deleteRequest';
-import { findObject, newTextStyle } from '../store/editorStore';
+import { findObject, newTextStyle, shownTheme } from '../store/editorStore';
 import type { DocumentState, EditorState, EditorStore, Placement } from '../store/editorStore';
 import { explodableSelection, explodeForm } from '../store/formExplode';
 import { dissolveComponents } from '../store/dissolve';
@@ -1446,6 +1446,8 @@ export class CanvasController {
     if (state.canvasMenu !== previous.canvasMenu) this.invalidate();
     // 拖着画的时候改了形状的样子：预览跟着变
     if (state.shapeSettings !== previous.shapeSettings) this.invalidate();
+    // 界面灰度换了（偏好设置里试看的也算）：画布外的底色、标尺按新的画
+    if (shownTheme(state) !== shownTheme(previous)) this.invalidate();
     if (state.showFrameStats !== previous.showFrameStats) {
       this.stats.reset();
       this.lastStatsPush = 0;
@@ -1561,7 +1563,7 @@ export class CanvasController {
 
     if (this.renderer && !this.renderer.isLost) {
       const r = this.renderer;
-      r.beginFrame(parseCssColor(palette.canvasBackdrop));
+      r.beginFrame(parseCssColor(themes[shownTheme(this.store.getState())].canvasBackdrop));
       const scale = cssPxPerPt(view.zoom) * dpr;
       for (const page of plan.pages) {
         r.drawQuad(deviceRect(page.docRect, view, scale), null, [1, 1, 1, 1]);
@@ -1655,6 +1657,7 @@ export class CanvasController {
     const marks = this.fieldMarks(view);
     const snapped = this.snapMarks(view);
     const scene: OverlayScene = {
+      colors: themes[shownTheme(state)],
       viewport: this.containerSize,
       devicePixelRatio: this.dpr,
       rulers: state.showRulers,

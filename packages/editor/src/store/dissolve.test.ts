@@ -57,10 +57,12 @@ describe('解散组件：什么时候出现、能不能做', () => {
     // 做完之前不重复发
     dissolveComponents(store, documentId, ['p0-1', 'p0-2'], editor);
     await flush();
-    expect(status()?.text).toBe(format(t.dissolve.done, { n: 2 }));
+    expect(status()?.text).toBe(format(t.dissolve.done, { n: 2, undo: '，Ctrl+Z 撤销' }));
     dissolveComponents(store, documentId, ['p1-6'], editor);
     await flush();
-    expect(status()?.text).toBe(format(t.dissolve.keptWhole, { n: 1, kept: 1 }));
+    expect(status()?.text).toBe(
+      format(t.dissolve.keptWhole, { n: 1, kept: 1, undo: '，Ctrl+Z 撤销' }),
+    );
   });
 
   it('一次很多个：先说正在做，做完换成结果；几个的不说', async () => {
@@ -74,13 +76,13 @@ describe('解散组件：什么时候出现、能不能做', () => {
     dissolveComponents(store, documentId, all.slice(0, 9), editor);
     expect(status()).toBeUndefined();
     await flush();
-    expect(status()).toBe(format(t.dissolve.done, { n: 9 }));
+    expect(status()).toBe(format(t.dissolve.done, { n: 9, undo: '，Ctrl+Z 撤销' }));
     editor.undo();
     await flush();
     expect(ids(0)).toEqual(all);
     dissolveComponents(store, documentId, all, editor);
     expect(status()).toBe(format(t.dissolve.running, { n: 10 }));
     await flush();
-    expect(status()).toBe(format(t.dissolve.done, { n: 10 }));
+    expect(status()).toBe(format(t.dissolve.done, { n: 10, undo: '，Ctrl+Z 撤销' }));
   });
 });

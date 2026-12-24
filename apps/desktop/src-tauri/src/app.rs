@@ -28,9 +28,10 @@
 //!   （[`crate::batch_job`]），结果作为新的草稿文档打开。`batch.prepare`、`page.extract` 要写文件，界面不能直接调；
 //!   检查和预览用的 `batch.check`、`split.detect` 照常转发。
 //! - 命令 `printers_list`、`printer_capabilities`、`printer_properties`、`print_preview`、`print_check`、
-//!   `print_start`、`print_calibrate`、`printer_remember_offset`：打印（[`crate::printing`]）。打印机、驱动设置和
-//!   “属性”对话框都是主进程问的，预览和打印前的条码检查请引擎做，打印在任务进程里做（进度、取消和别的任务一样）。
-//!   `print.preview`、`print.check`、`print.calibration` 要的纸张（和可打印区域）是主进程问好的，界面不能直接调。
+//!   `print_start`、`print_calibrate`、`printer_remember_offset`、`printer_memories`、`printer_forget`：打印
+//!   （[`crate::printing`]）。打印机、驱动设置和“属性”对话框都是主进程问的，预览和打印前的条码检查请引擎做，打印在
+//!   任务进程里做（进度、取消和别的任务一样）。`print.preview`、`print.check`、`print.calibration` 要的纸张（和可打印
+//!   区域）是主进程问好的，界面不能直接调。后三个命令是记在 settings.json 里的每台打印机的偏移、纸张。
 //! - 命令 `export_images`、`export_reveal`：导出为图片（[`crate::export`]）。存到哪里由主进程弹对话框问，画和写在
 //!   任务进程里做；“打开所在文件夹”界面只给任务编号，路径一直在主进程手里。
 //! - 命令 `export_original`、`export_original_reveal`：导出原图（[`crate::original_image`]）。取文件里那张图本身，不改
@@ -108,7 +109,7 @@ use crate::password::{PasswordRequest, Passwords, Secret};
 use crate::printing::{self, PrintSpool};
 use crate::recent::{self, Recent};
 use crate::save_location::{document_file_name, document_stem, start_beside};
-use crate::settings::{Settings, SettingsFile, SettingsPatch};
+use crate::settings::{PrinterRecord, Settings, SettingsFile, SettingsPatch};
 use crate::shared_templates;
 use crate::shared_tiles::{self, FillError, SharedTile, SharedTiles};
 use crate::stamp_library::{self, StampLibrary};
@@ -989,6 +990,21 @@ async fn printer_remember_offset(
     params: PrinterOffsetParams,
 ) -> Result<(), RpcError> {
     printing::printer_remember_offset(&shell, &params)
+}
+
+/// 记着打印偏移或纸张的打印机，按名字排。
+#[tauri::command]
+fn printer_memories(shell: State<'_, Shell>) -> Vec<PrinterRecord> {
+    printing::printer_memories(&shell)
+}
+
+/// 删掉一台打印机的记录，返回剩下的。
+#[tauri::command]
+async fn printer_forget(
+    shell: State<'_, Shell>,
+    printer: String,
+) -> Result<Vec<PrinterRecord>, RpcError> {
+    printing::printer_forget(&shell, &printer)
 }
 
 /// 新建文档：`template_id` 有值时从模板新建（这时 `blank` 必须是空）；否则按 `blank` 建空白文档，`blank` 也没有
@@ -2046,6 +2062,8 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
             print_start,
             print_calibrate,
             printer_remember_offset,
+            printer_memories,
+            printer_forget,
             export_images,
             export_reveal,
             export_original,

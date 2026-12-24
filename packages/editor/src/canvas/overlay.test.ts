@@ -1,4 +1,4 @@
-import { metrics } from '@magpdf/ui';
+import { metrics, palette, themes } from '@magpdf/ui';
 import { describe, expect, it } from 'vitest';
 import { badgeRect, drawOverlay } from './overlay';
 import type { OverlayScene } from './overlay';
@@ -205,6 +205,59 @@ describe('叠加层：编号检查', () => {
     expect(marked.count('stroke') - none.count('stroke')).toBe(2);
     expect(marked.count('setLineDash') - none.count('setLineDash')).toBe(2);
     expect(marked.count('fill')).toBe(none.count('fill'));
+  });
+});
+
+describe('叠加层：界面灰度', () => {
+  /** 记下填过、描过哪些颜色。 */
+  function colorsUsed(overrides: Partial<OverlayScene>) {
+    const fill = new Set<string>();
+    const stroke = new Set<string>();
+    const ctx = new Proxy(
+      {},
+      {
+        get: (_target, name: string) => () => (name === 'measureText' ? { width: 30 } : undefined),
+        set: (_target, name: string, value: unknown) => {
+          if (name === 'fillStyle') fill.add(String(value));
+          if (name === 'strokeStyle') stroke.add(String(value));
+          return true;
+        },
+      },
+    ) as unknown as CanvasRenderingContext2D;
+    drawOverlay(ctx, scene(overrides));
+    return { fill, stroke, all: new Set([...fill, ...stroke]) };
+  }
+
+  const chrome = {
+    rulers: true,
+    scrollbars: { vertical: { x: 790, y: 0, width: 6, height: 100 }, horizontal: null },
+    statsText: '帧时间',
+  };
+
+  it('标尺、帧时间、滚动条照现在这一档的颜色画', () => {
+    const light = themes['dark-4'];
+    const { all } = colorsUsed({ ...chrome, colors: light });
+    for (const key of ['panel', 'separator', 'textMuted', 'rulerTick', 'shell', 'text'] as const) {
+      expect(all, key).toContain(light[key]);
+    }
+    expect(all).not.toContain(palette.panel);
+    // 不给时按默认那套
+    expect(colorsUsed(chrome).all).toContain(palette.panel);
+  });
+
+  it('画在纸面上的字段框不跟灰度走', () => {
+    const rect = { x: 100, y: 100, width: 200, height: 80 };
+    const { stroke } = colorsUsed({
+      colors: themes['dark-4'],
+      fields: [
+        { rect, kind: 'box' },
+        { rect, kind: 'overflow' },
+      ],
+    });
+    expect([...stroke].filter((color) => color.startsWith('#'))).toEqual([
+      palette.textMuted,
+      palette.danger,
+    ]);
   });
 });
 

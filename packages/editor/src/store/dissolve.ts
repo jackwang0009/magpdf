@@ -1,5 +1,6 @@
 import type { DocumentEditor } from '../document/documentEditor';
 import { format, t } from '../i18n';
+import { keyHint } from '../tools/userShortcuts';
 import { findObject } from './editorStore';
 import type { DocumentState, EditorStore } from './editorStore';
 import { documentRestriction, isFrozenByPage, readOnlyReason } from './pageAccess';
@@ -78,10 +79,11 @@ export function dissolveComponents(
   editor.dissolveComponents(targets, {
     done: ({ dissolved, keptWhole }) => {
       running.delete(editor);
+      const undo = keyHint(store.getState().shortcutMap, 'edit.undo', t.shortcuts.undoAfterComma);
       const message =
         keptWhole > 0
-          ? format(t.dissolve.keptWhole, { n: dissolved, kept: keptWhole })
-          : format(t.dissolve.done, { n: dissolved });
+          ? format(t.dissolve.keptWhole, { n: dissolved, kept: keptWhole, undo })
+          : format(t.dissolve.done, { n: dissolved, undo });
       store.getState().setStatusMessage(message);
     },
     failed: (message) => {

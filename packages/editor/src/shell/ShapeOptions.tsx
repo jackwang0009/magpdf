@@ -5,6 +5,7 @@ import type { PlainDash } from '../document/shapes';
 import { mmToPt, ptToMm } from '../geometry';
 import { format, t } from '../i18n';
 import { useEditorStore } from '../store/editorStore';
+import { shapeCycleKey } from '../tools/userShortcuts';
 import { PaintField, StyleNumberField } from './panels/StyleFields';
 
 /**
@@ -14,6 +15,7 @@ import { PaintField, StyleNumberField } from './panels/StyleFields';
 export function ShapeOptions() {
   const settings = useEditorStore((s) => s.shapeSettings);
   const set = useEditorStore((s) => s.setShapeSettings);
+  const cycleKey = useEditorStore((s) => shapeCycleKey(s.shortcutMap));
   const paint = shapePaint(settings);
   const line = settings.shape === 'line';
   return (
@@ -21,7 +23,7 @@ export function ShapeOptions() {
       <select
         className="mg-input mg-shape-select"
         aria-label={t.shapes.kind}
-        title={t.shapes.kindHint}
+        title={cycleKey ? format(t.shapes.kindHint, { key: cycleKey }) : undefined}
         value={settings.shape}
         onChange={(event) => set({ shape: event.target.value as ShapeKind })}
       >

@@ -2937,6 +2937,28 @@ describe('EngineSession：打印', () => {
     expect(both.session.print!.rememberOffset).toBeDefined();
   });
 
+  it('偏好设置的打印机记录：列出、删除和记偏移三个命令都给了才有', async () => {
+    const { options, remember } = calibrationOptions();
+    const records = [{ printer: 'Office', offsetMm: [1, 2] as [number, number], paper: 'A4' }];
+    const forgotten: string[] = [];
+    const memory = {
+      printerMemories: () => Promise.resolve(records),
+      forgetPrinter: (printer: string) => {
+        forgotten.push(printer);
+        return Promise.resolve([]);
+      },
+    };
+    expect((await attached(options)).session.printerMemory).toBeUndefined();
+    const { rememberPrinterOffset: _remember, ...noRemember } = options;
+    expect((await attached({ ...noRemember, ...memory })).session.printerMemory).toBeUndefined();
+    const all = (await attached({ ...options, ...memory })).session.printerMemory!;
+    expect(await all.list()).toEqual(records);
+    await all.setOffset('Office', [0.5, -1]);
+    expect(remember).toEqual([{ printer: 'Office', offsetMm: [0.5, -1] }]);
+    expect(await all.forget('Office')).toEqual([]);
+    expect(forgotten).toEqual(['Office']);
+  });
+
   it('打校准页：设置原样交给主进程，状态栏记一页的进度；做完说校准页已送到打印机', async () => {
     const { calibrate, options } = calibrationOptions(51);
     const { engine, store, session } = await attached(options);

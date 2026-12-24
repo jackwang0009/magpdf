@@ -238,6 +238,7 @@ describe('参考线、网格的快捷键和记住的开关', () => {
   it('偏好设置里改网格间距和细分', async () => {
     const { storage } = await mount();
     await press('k', { ctrlKey: true });
+    await click('.mg-preferences-dialog', t.preferences.tabs.edit);
     const field = (label: string) =>
       [...document.querySelectorAll('.mg-preferences-dialog label')]
         .find((row) => row.textContent?.startsWith(label))!

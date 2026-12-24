@@ -145,7 +145,8 @@ export function percentOf(text: string): number | null {
   return percent >= MIN_PERCENT && percent <= MAX_PERCENT ? percent : null;
 }
 
-function offsetValue(text: string): number | null {
+/** 打印偏移框里的数（mm，±{@link MAX_OFFSET_MM}）；填得不对是 null。 */
+export function offsetValue(text: string): number | null {
   if (!/^\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*$/.test(text)) return null;
   const value = Number(text);
   return Math.abs(value) <= MAX_OFFSET_MM ? value : null;

@@ -1,5 +1,6 @@
 import type { DocumentEditor } from '../document/documentEditor';
 import { format, t } from '../i18n';
+import { keyHint } from '../tools/userShortcuts';
 import { findObject } from './editorStore';
 import type { DocumentState, EditorStore } from './editorStore';
 import { isFrozenObject } from './pageAccess';
@@ -72,7 +73,8 @@ export function explodeForm(
   editor.explodeForm(objectId, {
     done: ({ count }) => {
       running.delete(objectId);
-      store.getState().setStatusMessage(format(t.form.exploded, { n: count }));
+      const undo = keyHint(store.getState().shortcutMap, 'edit.undo', t.shortcuts.undoInBrackets);
+      store.getState().setStatusMessage(format(t.form.exploded, { n: count, undo }));
     },
     failed: (message) => {
       running.delete(objectId);

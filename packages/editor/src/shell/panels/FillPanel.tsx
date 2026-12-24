@@ -25,7 +25,7 @@ import { engineIds } from '../../engine/objectIds';
 import { format, t } from '../../i18n';
 import { activeDocument, editorStore, useEditorStore } from '../../store/editorStore';
 import { guardNativeCopy, isFrozenObject, unmodifiableReason } from '../../store/pageAccess';
-import { defaultShortcutMap } from '../../tools/shortcuts';
+import { isTypingKey } from '../../tools/userShortcuts';
 import { overlayOnlyDetail } from '../DocumentBanner';
 import { useEditorHost } from '../editorHost';
 import { useShellCommands } from '../shellContext';
@@ -347,7 +347,9 @@ export function FillPanel({ api }: { readonly api?: PanelVisibility }) {
     if (event.nativeEvent.isComposing) return;
     const target = event.target as HTMLElement;
     const key = target.dataset.fillKey;
-    const command = defaultShortcutMap.resolve(event.nativeEvent);
+    const command = isTypingKey(event.nativeEvent)
+      ? undefined
+      : editorStore.getState().shortcutMap.resolve(event.nativeEvent);
     // 保存、打印之前先交掉正在写的。打印仍由外壳处理；保存在这里做，免得外壳让输入框失焦
     if (key && command === 'file.print') commit(documentId, key);
     if (key && (command === 'file.save' || command === 'file.saveAs')) {

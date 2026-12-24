@@ -7,7 +7,7 @@ import {
   defaultShortcuts,
 } from './shortcuts';
 import type { KeyLike } from './shortcuts';
-import { toolForKey, v1Tools } from './tools';
+import { v1Tools } from './tools';
 
 function key(value: string, mods: Partial<KeyLike> = {}): KeyLike {
   return { key: value, ctrlKey: false, shiftKey: false, altKey: false, ...mods };
@@ -128,7 +128,6 @@ describe('快捷键映射', () => {
   it('v1.0 的 7 个工具键都能映射到工具命令', () => {
     for (const tool of v1Tools) {
       expect(defaultShortcutMap.resolve(key(tool.key.toLowerCase()))).toBe(`tool.${tool.id}`);
-      expect(toolForKey(tool.key.toLowerCase())?.id).toBe(tool.id);
     }
   });
 

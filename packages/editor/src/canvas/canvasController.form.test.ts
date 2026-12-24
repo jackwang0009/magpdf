@@ -182,7 +182,7 @@ describe('选择工具双击内容组', () => {
     try {
       mouse('dblclick', 150, 130);
       explodes[0]!.feedback!.done!({ count: 5 });
-      expect(status()?.text).toBe(format(t.form.exploded, { n: 5 }));
+      expect(status()?.text).toBe(format(t.form.exploded, { n: 5, undo: '（Ctrl+Z 撤销）' }));
       expect(status()?.tone).toBeUndefined();
     } finally {
       controller.dispose();

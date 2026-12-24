@@ -1,4 +1,4 @@
-import { DEFAULT_SETTINGS, invalidSetting, sanitizeSettings } from '../settings';
+import { DEFAULT_SETTINGS, invalidSetting, invalidShortcuts, sanitizeSettings } from '../settings';
 import type { AppSettings, SettingsHost } from '../settings';
 import type { EditorStore } from '../store/editorStore';
 import type { WorkspaceStorage } from '../workspace/workspaces';
@@ -22,7 +22,9 @@ export function localSettingsHost(storage: WorkspaceStorage): SettingsHost {
   return {
     get: () => Promise.resolve(read()),
     set(patch) {
-      const wrong = invalidSetting(patch);
+      const wrong =
+        invalidSetting(patch) ??
+        (patch.shortcuts && invalidShortcuts(patch.shortcuts) ? 'shortcuts' : null);
       if (wrong) return Promise.reject(new Error(`${wrong} 不合法`));
       const next = { ...read(), ...patch };
       storage.setItem(SETTINGS_KEY, JSON.stringify(next));

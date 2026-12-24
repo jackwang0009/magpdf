@@ -10,6 +10,7 @@ import { describeError } from '../engine/transport';
 import { format, t } from '../i18n';
 import { BarcodeIssueList } from './BarcodeIssueList';
 import { checkHeadline, checkSignature, confirmMessage } from './barcodeCheck';
+import { holdsBrowserShortcut } from './browserShortcuts';
 import type { BarcodeIssue } from './barcodeCheck';
 import type { PrintHost } from './editorHost';
 import { PrintCalibration } from './PrintCalibration';
@@ -496,10 +497,8 @@ export function PrintDialog({
       className="mg-dialog mg-template-dialog mg-print-dialog"
       aria-label={t.print.title}
       onKeyDown={(event) => {
-        // 对话框开着时再按 Ctrl+P：不再开一个，也不让浏览器自己的“打印网页”冒出来
-        if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'p') {
-          event.preventDefault();
-        }
+        // 对话框开着时再按打印的键：不再开一个，也不让浏览器自己的“打印网页”冒出来
+        if (holdsBrowserShortcut(event)) event.preventDefault();
         event.stopPropagation();
       }}
       onCancel={(event) => {

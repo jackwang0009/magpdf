@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useStore } from 'zustand';
 import type { DockviewApi, IDockviewPanel } from 'dockview-react';
 import type { OverlayBase } from '@magpdf/protocol';
-import { cssVar } from '@magpdf/ui';
+import { applyTheme, cssVar } from '@magpdf/ui';
 import { runBenchmark } from '../canvas/benchmark';
 import type { BenchmarkResult } from '../canvas/benchmark';
 import { canvasRegistry } from '../canvas/canvasController';
@@ -20,6 +20,7 @@ import {
   editorStore,
   findObject,
   optimizeBlockedReason,
+  shownTheme,
   transformActive,
 } from '../store/editorStore';
 import type { EditorStore, ImageCropTarget } from '../store/editorStore';
@@ -35,13 +36,9 @@ import { scanNumbers } from '../store/numberCheck';
 import { lowQualityPrint, permitted } from '../store/pageAccess';
 import { runViewAidCommand } from '../store/viewAidCommands';
 import type { CommandId } from '../tools/shortcuts';
-import {
-  allowedWhileTransforming,
-  defaultShortcutMap,
-  isTextInputTarget,
-} from '../tools/shortcuts';
-import { toolForKey } from '../tools/tools';
+import { allowedWhileTransforming, isTextInputTarget } from '../tools/shortcuts';
 import type { ToolId } from '../tools/tools';
+import { isBrowserCombo, isTypingKey, resolveKey } from '../tools/userShortcuts';
 import type { PanelId, WorkspaceId, WorkspaceLayout } from '../workspace/workspaceTypes';
 import { RIGHT_BOTTOM_GROUP_ID, RIGHT_TOP_GROUP_ID } from '../workspace/workspaceTypes';
 import {
@@ -55,6 +52,7 @@ import {
 } from '../workspace/workspaces';
 import type { WorkspaceStorage } from '../workspace/workspaces';
 import { BarcodeCheckDialog } from './BarcodeCheckDialog';
+import { holdsBrowserShortcut } from './browserShortcuts';
 import { CanvasContextMenu } from './CanvasContextMenu';
 import { BenchmarkDialog, NoticeDialog, RecoveryDialog, UnsavedDialog } from './Dialogs';
 import type { ShellNotice } from './Dialogs';
@@ -202,6 +200,10 @@ export function EditorShell({
     () => (settingsHost ? loadSettings(store, settingsHost, persist) : undefined),
     [store, settingsHost, persist],
   );
+  // 界面灰度（方案 8.3）：现在用的那一档（含偏好设置里试看的）写成根节点上的 CSS 变量，弹在外壳外面的
+  // 菜单、对话框一样跟着变；画布自己从 store 取颜色
+  const theme = useStoreValue(store, shownTheme);
+  useLayoutEffect(() => applyTheme(document.documentElement, theme), [theme]);
   // 形状工具上次用的样子：启动时读进来，改了就记下
   useEffect(() => {
     if (!persist) return undefined;
@@ -1263,23 +1265,29 @@ export function EditorShell({
   // 全局键盘：工具快捷键、视图命令、Space 临时抓手
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      // 现在用的快捷键（默认的加用户改的）
+      const shortcuts = store.getState().shortcutMap;
       if (isTextInputTarget(event.target)) {
-        // 输入框里别的快捷键都留给输入框，只有打印和保存要管。
-        // Ctrl+P：不拦的话 WebView 会弹出自带的“打印网页”，和在画布上按一样打开打印对话框（正在编辑的文字先提交）
-        const inField = defaultShortcutMap.resolve(event);
+        // 输入框里别的快捷键都留给输入框，只有打印和保存要管（打字的键照常打字）。
+        // 打印：不拦的话 WebView 会弹出自带的“打印网页”，和在画布上按一样打开打印对话框（正在编辑的文字先提交）
+        const inField = isTypingKey(event) ? undefined : shortcuts.resolve(event);
+        const saving = inField === 'file.save' || inField === 'file.saveAs';
         if (inField === 'file.print') {
           commands.run('file.print');
           event.preventDefault();
         } else if (
-          (inField === 'file.save' || inField === 'file.saveAs') &&
+          saving &&
           !event.isComposing &&
           event.target instanceof HTMLElement &&
           !event.target.closest('[role="dialog"], dialog')
         ) {
-          // Ctrl+S：写了一半的也要存进去。画布上的编辑框由保存命令先提交；面板里的输入框失焦时才生效，
+          // 保存：写了一半的也要存进去。画布上的编辑框由保存命令先提交；面板里的输入框失焦时才生效，
           // 先让它失焦。对话框里的输入框不管（对话框开着时不存后面的文档）
           if (!event.target.classList.contains('mg-canvas-text-edit')) event.target.blur();
           commands.run(inField);
+          event.preventDefault();
+        } else if (!saving && holdsBrowserShortcut(event, shortcuts)) {
+          // Ctrl+P、Ctrl+S 改给了别的命令时也别让浏览器接着
           event.preventDefault();
         }
         return;
@@ -1319,19 +1327,6 @@ export function EditorShell({
         if (activeController()?.handleModifiers(event)) event.preventDefault();
         return;
       }
-      const toolSpec =
-        !event.ctrlKey && !event.metaKey && !event.altKey ? toolForKey(event.key) : undefined;
-      if (toolSpec) {
-        const state = store.getState();
-        // 已经在形状工具上时按 Shift+U：换下一种形状
-        if (toolSpec.id === 'shape' && event.shiftKey && state.activeTool === 'shape') {
-          state.setShapeSettings({ shape: nextShape(state.shapeSettings.shape) });
-        } else {
-          state.setTool(toolSpec.id);
-        }
-        event.preventDefault();
-        return;
-      }
       if (event.key === 'Escape') {
         // 正在放组件的话，Esc 只取消放置
         if (store.getState().placing) {
@@ -1343,12 +1338,23 @@ export function EditorShell({
         return;
       }
       if (event.ctrlKey && (event.key === '=' || event.key === '+')) event.preventDefault();
-      const command = defaultShortcutMap.resolve(event);
-      if (!command) return;
+      const hit = resolveKey(shortcuts, event);
+      if (!hit) {
+        if (isBrowserCombo(event)) event.preventDefault();
+        return;
+      }
+      const { command, shifted } = hit;
       // Ctrl+X/C/V 不拦：让浏览器发 cut、copy、paste 事件，见 useClipboard
       if (command === 'edit.cut' || command === 'edit.copy' || command === 'edit.paste') return;
       if (command.startsWith('tool.')) {
-        store.getState().setTool(command.slice(5) as ToolId);
+        const tool = command.slice(5) as ToolId;
+        const state = store.getState();
+        // 已经在形状工具上时按 Shift + 它的键：换下一种形状
+        if (shifted && tool === 'shape' && state.activeTool === 'shape') {
+          state.setShapeSettings({ shape: nextShape(state.shapeSettings.shape) });
+        } else {
+          state.setTool(tool);
+        }
         event.preventDefault();
         return;
       }
@@ -1614,6 +1620,8 @@ export function EditorShell({
               onGridSaved={(grid) => store.getState().setViewAids({ grid })}
               {...(host?.clearOcrCache ? { clearOcrCache: () => host.clearOcrCache!() } : {})}
               {...(host?.templates?.library ? { templateLibrary: host.templates.library } : {})}
+              {...(host?.printerMemory ? { printerMemory: host.printerMemory } : {})}
+              onPreviewTheme={(theme) => store.getState().previewTheme(theme)}
             />
           ) : null}
           <BenchmarkDialog

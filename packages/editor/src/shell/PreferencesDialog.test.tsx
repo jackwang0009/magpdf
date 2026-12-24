@@ -2,13 +2,14 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
+import type { ThemeName } from '@magpdf/ui';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { DEFAULT_GRID } from '../document/grid';
 import type { GridSettings } from '../document/grid';
 import { format, t } from '../i18n';
 import { DEFAULT_SETTINGS } from '../settings';
 import type { AppSettings, SettingsHost } from '../settings';
-import type { TemplateFolder, TemplateLibraryHost } from './editorHost';
+import type { PrinterMemoryHost, TemplateFolder, TemplateLibraryHost } from './editorHost';
 import { PreferencesDialog } from './PreferencesDialog';
 
 declare global {
@@ -41,10 +42,13 @@ function setup(
   settings: AppSettings = DEFAULT_SETTINGS,
   failWith?: string,
   templateLibrary?: TemplateLibraryHost,
+  printerMemory?: PrinterMemoryHost,
 ) {
   const patches: Partial<AppSettings>[] = [];
   const saved: AppSettings[] = [];
   const grids: GridSettings[] = [];
+  /** 试看灰度：依次换成过哪一档，null 是换回存着的 */
+  const previews: (ThemeName | null)[] = [];
   let closed = 0;
   let cleared = 0;
   const host: SettingsHost = {
@@ -73,6 +77,8 @@ function setup(
         grid={DEFAULT_GRID}
         onGridSaved={(grid) => grids.push(grid)}
         {...(templateLibrary ? { templateLibrary } : {})}
+        {...(printerMemory ? { printerMemory } : {})}
+        onPreviewTheme={(theme) => previews.push(theme)}
       />,
     ),
   );
@@ -87,13 +93,17 @@ function setup(
     if (!row) throw new Error(`没有 ${label}`);
     return row.querySelector<HTMLInputElement | HTMLSelectElement>('input, select')!;
   };
+  /** 点到某一页（打开时在“常规”） */
+  const open = (label: string) => act(() => button(label).click());
   return {
     view,
     button,
     field,
+    open,
     patches,
     saved,
     grids,
+    previews,
     closed: () => closed,
     cleared: () => cleared,
   };
@@ -123,7 +133,8 @@ async function settle() {
 
 describe('偏好设置对话框', () => {
   it('改了的几项点「确定」一起存，存好关掉；「识别」页的勾选框和清空缓存', async () => {
-    const { button, field, patches, saved, closed, cleared } = setup();
+    const { button, field, open, patches, saved, closed, cleared } = setup();
+    open(t.preferences.tabs.edit);
     expect((field(t.preferences.historyLimit) as HTMLInputElement).value).toBe('50');
     type(field(t.preferences.historyLimit) as HTMLInputElement, '20');
     choose(field(t.preferences.recoveryInterval) as HTMLSelectElement, '300');
@@ -144,6 +155,7 @@ describe('偏好设置对话框', () => {
 
   it('不合法的值不存，说明范围；什么也没改时「确定」直接关；「取消」不存', async () => {
     const first = setup();
+    first.open(t.preferences.tabs.edit);
     type(first.field(t.preferences.nudge) as HTMLInputElement, '50');
     act(() => first.button(t.preferences.ok).click());
     await settle();
@@ -164,7 +176,8 @@ describe('偏好设置对话框', () => {
   });
 
   it('存不进去：说原因，不关', async () => {
-    const { button, field, view, closed } = setup(DEFAULT_SETTINGS, '拒绝访问');
+    const { button, field, open, view, closed } = setup(DEFAULT_SETTINGS, '拒绝访问');
+    open(t.preferences.tabs.edit);
     type(field(t.preferences.historyLimit) as HTMLInputElement, '10');
     act(() => button(t.preferences.ok).click());
     await settle();
@@ -175,7 +188,8 @@ describe('偏好设置对话框', () => {
   });
 
   it('网格间距和细分：不在范围里说范围；只改了网格时不存别的设置', async () => {
-    const { button, field, view, patches, grids, closed } = setup();
+    const { button, field, open, view, patches, grids, closed } = setup();
+    open(t.preferences.tabs.edit);
     type(field(t.preferences.gridSpacing) as HTMLInputElement, '0');
     act(() => button(t.preferences.ok).click());
     await settle();
@@ -192,12 +206,151 @@ describe('偏好设置对话框', () => {
   });
 
   it('文件里的恢复间隔不在选项里时也列出来', () => {
-    const { field } = setup({ ...DEFAULT_SETTINGS, recoveryIntervalSec: 90 });
+    const { field, open } = setup({ ...DEFAULT_SETTINGS, recoveryIntervalSec: 90 });
+    open(t.preferences.tabs.edit);
     const select = field(t.preferences.recoveryInterval) as HTMLSelectElement;
     expect(select.value).toBe('90');
     expect([...select.options].map((o) => o.textContent)).toContain(
       format(t.preferences.minutes, { n: 1.5 }),
     );
+  });
+});
+
+describe('偏好设置对话框：常规', () => {
+  const radios = (view: HTMLElement) => [
+    ...view.querySelectorAll<HTMLInputElement>('.mg-preferences-themes input[type="radio"]'),
+  ];
+  const radio = (view: HTMLElement, name: string) =>
+    radios(view).find((input) => input.parentElement?.textContent === name)!;
+
+  it('打开时在“常规”页：四档灰度单选，默认是“深（默认）”', () => {
+    const { view } = setup();
+    expect(view.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe('常规');
+    expect(radios(view).map((input) => input.parentElement?.textContent)).toEqual([
+      '最深',
+      '深（默认）',
+      '中',
+      '浅',
+    ]);
+    expect(radio(view, '深（默认）').checked).toBe(true);
+    expect(view.querySelectorAll('.mg-preferences-swatch')).toHaveLength(4);
+  });
+
+  it('点一档马上试看；“取消”换回去，什么也不存', async () => {
+    const { view, button, previews, patches, closed } = setup();
+    act(() => radio(view, '浅').click());
+    act(() => radio(view, '最深').click());
+    expect(previews).toEqual(['dark-4', 'dark-1']);
+    act(() => button(t.preferences.cancel).click());
+    expect(previews.at(-1)).toBeNull();
+    expect(patches).toEqual([]);
+    expect(closed()).toBe(1);
+  });
+
+  it('按 Esc（浏览器的 cancel 事件）和“取消”一样换回去', () => {
+    const { view, previews, closed } = setup();
+    act(() => radio(view, '中').click());
+    act(() => {
+      view.querySelector('dialog')!.dispatchEvent(new Event('cancel', { cancelable: true }));
+    });
+    expect(previews).toEqual(['dark-3', null]);
+    expect(closed()).toBe(1);
+  });
+
+  it('“确定”才存；切到别的页再回来，选的还在', async () => {
+    const { view, button, open, patches, saved, previews, closed } = setup();
+    act(() => radio(view, '浅').click());
+    open(t.preferences.tabs.edit);
+    open(t.preferences.tabs.general);
+    expect(radio(view, '浅').checked).toBe(true);
+    act(() => button(t.preferences.ok).click());
+    await settle();
+    expect(patches).toEqual([{ theme: 'dark-4' }]);
+    expect(saved.map((settings) => settings.theme)).toEqual(['dark-4']);
+    expect(previews).toEqual(['dark-4', null]);
+    expect(closed()).toBe(1);
+  });
+});
+
+describe('偏好设置对话框：快捷键', () => {
+  const capture = (view: HTMLElement) =>
+    view.querySelector<HTMLInputElement>('.mg-shortcut-capture');
+  const add = (view: HTMLElement, name: string) =>
+    view.querySelector<HTMLButtonElement>(`button[aria-label="给“${name}”添加快捷键"]`)!;
+  const press = (view: HTMLElement, key: string, init: KeyboardEventInit = {}) => {
+    const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init });
+    act(() => {
+      capture(view)!.dispatchEvent(event);
+    });
+    return event;
+  };
+  const cancel = (view: HTMLElement) => {
+    act(() => {
+      view.querySelector('dialog')!.dispatchEvent(new Event('cancel', { cancelable: true }));
+    });
+  };
+
+  it('“确定”才存，只在改过时放进 patch；切到别的页再回来改的还在', async () => {
+    const { view, button, open, patches, saved } = setup();
+    open(t.preferences.tabs.shortcuts);
+    act(() => add(view, '编组').click());
+    press(view, 'g', { ctrlKey: true, altKey: true });
+    open(t.preferences.tabs.general);
+    open(t.preferences.tabs.shortcuts);
+    expect(view.textContent).toContain('Ctrl+Alt+G');
+    act(() => button(t.preferences.ok).click());
+    await settle();
+    expect(patches).toEqual([{ shortcuts: { 'object.group': ['Ctrl+G', 'Ctrl+Alt+G'] } }]);
+    expect(saved[0]!.shortcuts).toEqual({ 'object.group': ['Ctrl+G', 'Ctrl+Alt+G'] });
+  });
+
+  it('改回原样就不放进 patch', async () => {
+    const stored: AppSettings = {
+      ...DEFAULT_SETTINGS,
+      shortcuts: { 'object.group': ['F2'], 'file.save': ['F3'] },
+    };
+    const { view, button, open, patches, closed } = setup(stored);
+    open(t.preferences.tabs.shortcuts);
+    act(() =>
+      view.querySelector<HTMLButtonElement>('button[aria-label="去掉“编组”的 F2"]')!.click(),
+    );
+    act(() => add(view, '编组').click());
+    press(view, 'F2');
+    act(() => button(t.preferences.ok).click());
+    await settle();
+    expect(patches).toEqual([]);
+    expect(closed()).toBe(1);
+  });
+
+  it('等按键时 Esc 只取消那一下，不关对话框；再按一次才关', () => {
+    const { view, open, closed } = setup();
+    open(t.preferences.tabs.shortcuts);
+    act(() => add(view, '编组').click());
+    const down = press(view, 'Escape');
+    expect(down.defaultPrevented).toBe(true);
+    expect(capture(view)).toBeNull();
+    expect(closed()).toBe(0);
+    // 浏览器没把按键的默认动作当回事、照样发来 cancel 时也一样
+    act(() => add(view, '编组').click());
+    cancel(view);
+    expect(capture(view)).toBeNull();
+    expect(closed()).toBe(0);
+    cancel(view);
+    expect(closed()).toBe(1);
+  });
+
+  it('对话框里按 Ctrl+S 不落到浏览器的“保存网页”上', () => {
+    const { view } = setup();
+    const event = new KeyboardEvent('keydown', {
+      key: 's',
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      view.querySelector('dialog')!.dispatchEvent(event);
+    });
+    expect(event.defaultPrevented).toBe(true);
   });
 });
 
@@ -243,14 +396,16 @@ describe('偏好设置对话框：模板', () => {
   it('宿主能管理模板时才有“模板”页', () => {
     const { view } = setup();
     const tabs = () => [...view.querySelectorAll('[role="tab"]')].map((b) => b.textContent);
-    expect(tabs()).toEqual(['编辑', '识别']);
+    expect(tabs()).toEqual(['常规', '编辑', '识别', '快捷键']);
     act(() => root?.unmount());
     container?.remove();
     const { view: again } = setup(DEFAULT_SETTINGS, undefined, library().host);
     expect([...again.querySelectorAll('[role="tab"]')].map((b) => b.textContent)).toEqual([
+      '常规',
       '编辑',
       '识别',
       '模板',
+      '快捷键',
     ]);
   });
 

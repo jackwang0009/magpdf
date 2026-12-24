@@ -115,6 +115,59 @@ export const zhCN = {
     zoom: '缩放',
   },
   toolTip: '{label}（{key}）',
+  /** 快捷键：偏好设置里的“快捷键”页，和界面文字里提到快捷键的地方 */
+  shortcuts: {
+    /** 跟在一句话后面、括号里提一下现在的键；没有快捷键时整段不写 */
+    inBrackets: '（{key}）',
+    undoInBrackets: '（{key} 撤销）',
+    undoAfterComma: '，{key} 撤销',
+    toolGroup: '工具',
+    /** 子菜单里的、和别的组同名的命令：“吸附到：网格”“页面：顺时针旋转 90°” */
+    submenu: '{menu}：{item}',
+    /** 菜单里没有的微移命令 */
+    nudge: {
+      left: '向左微移',
+      right: '向右微移',
+      up: '向上微移',
+      down: '向下微移',
+      leftLarge: '向左大步微移',
+      rightLarge: '向右大步微移',
+      upLarge: '向上大步微移',
+      downLarge: '向下大步微移',
+    },
+    search: '搜索命令或按键',
+    resetAll: '全部恢复默认',
+    add: '添加',
+    addName: '给“{name}”添加快捷键',
+    remove: '去掉',
+    removeName: '去掉“{name}”的 {combo}',
+    restore: '恢复默认',
+    restoreName: '“{name}”恢复默认',
+    fixed: '固定',
+    none: '无',
+    nothing: '没有找到',
+    capture: '按下新的快捷键，Esc 取消',
+    captureName: '“{name}”的新快捷键',
+    conflict: '{combo} 现在是“{other}”',
+    replace: '换过来',
+    cancel: '取消',
+    already: '{combo} 已经是它的快捷键',
+    full: '一条命令最多 {max} 个快捷键',
+    fixedKey: '{combo} 固定是“{name}”',
+    /** 按了不能分出去的键时说为什么 */
+    problems: {
+      unknown: '认不出这个键',
+      modifier: '单独的 Ctrl、Shift、Alt 不能当快捷键',
+      meta: '带 Win 键的组合留给 Windows',
+      space: '空格是临时抓手',
+      enter: '回车用来确定',
+      reserved: '这个键固定给别的操作',
+      clipboard: 'Ctrl+X、C、V 固定是剪切、复制、粘贴',
+      alt: 'Alt 加字母、数字留给 Windows',
+      system: 'Windows 占用了这个组合',
+      bare: '单个字母、数字只能给工具',
+    },
+  },
   toolbar: {
     label: '工具栏',
     /** 工具栏行尾两个色块的提示：形状工具现在用的颜色 */
@@ -244,7 +297,36 @@ export const zhCN = {
   /** 偏好设置（《交互设计》6.8） */
   preferences: {
     title: '偏好设置',
-    tabs: { edit: '编辑', ocr: '识别', templates: '模板' },
+    tabs: {
+      general: '常规',
+      edit: '编辑',
+      ocr: '识别',
+      templates: '模板',
+      print: '打印',
+      shortcuts: '快捷键',
+    },
+    shortcutsTooMany: '自定义快捷键的记录太多或格式不对',
+    /** “常规”页 */
+    theme: '界面灰度',
+    themes: { 'dark-1': '最深', 'dark-2': '深（默认）', 'dark-3': '中', 'dark-4': '浅' },
+    themeHint: '点一下整个界面马上换过来看；点“确定”保存，点“取消”换回去。',
+    /** “打印”页：记着偏移、纸张的打印机，改动马上生效 */
+    printers: {
+      name: '打印机',
+      paper: '纸张',
+      offsetX: '偏移 X',
+      offsetY: '偏移 Y',
+      offsetName: '“{name}”的{axis}（mm）',
+      remove: '删除',
+      removeName: '删除“{name}”的记录',
+      loading: '正在读取…',
+      none: '打印过、或者校准过的打印机会记在这里',
+      hint: '偏移单位是 mm：打印时整页往右（X）、往下（Y）挪这么多，负数往左、往上。改完离开输入框或按回车就存。删除只是忘掉这台记着的偏移和纸张。',
+      invalid: '偏移要是 -{max} 到 {max} 之间的数',
+      loadFailed: '没能读出打印机记录：{reason}',
+      saveFailed: '没能保存：{reason}',
+      removeFailed: '没能删除：{reason}',
+    },
     historyLimit: '历史记录步数',
     steps: '步',
     recoveryInterval: '恢复文件间隔',
@@ -672,8 +754,8 @@ export const zhCN = {
   dissolve: {
     /** 一次解散很多个要等几秒，先说一声 */
     running: '正在解散 {n} 个组件…',
-    done: '已解散 {n} 个组件，Ctrl+Z 撤销',
-    keptWhole: '已解散 {n} 个组件，其中 {kept} 个拆不开、留成了内容组，Ctrl+Z 撤销',
+    done: '已解散 {n} 个组件{undo}',
+    keptWhole: '已解散 {n} 个组件，其中 {kept} 个拆不开、留成了内容组{undo}',
     locked: '组件锁定着，先解锁再解散',
     hidden: '先把藏起来的组件显示出来再解散',
     overlayOnly: '这一页只能添加内容，无法解散原有的组件',
@@ -1139,7 +1221,7 @@ export const zhCN = {
     explodeHint: '拆开后，里面的对象可以单独选中和修改。拆开后不再合回去，可以撤销。',
     /** 引擎要把拆开后的页面重新生成、渲染、比对，可能要一两秒 */
     exploding: '正在拆开内容组…',
-    exploded: '已拆开内容组：{n} 个对象可以单独修改（Ctrl+Z 撤销）',
+    exploded: '已拆开内容组：{n} 个对象可以单独修改{undo}',
     /** 和 `canvas.textOverlayOnly` 一个说法：这一页的原有内容不能动 */
     overlayOnly: '这一页只能添加内容，无法拆开原有的内容组',
   },
@@ -1157,9 +1239,9 @@ export const zhCN = {
     notClipped: '选中的对象没有剪切',
     /** 引擎要把改完的页面重新生成、渲染、比对，可能要一两秒 */
     clipping: '正在剪切…',
-    clipped: '用形状剪切了 {n} 个对象，Ctrl+Z 撤销',
+    clipped: '用形状剪切了 {n} 个对象{undo}',
     releasing: '正在去掉剪切…',
-    released: '去掉了 {n} 个对象的剪切，Ctrl+Z 撤销',
+    released: '去掉了 {n} 个对象的剪切{undo}',
     /** 属性面板里的一行 */
     row: '剪切',
     partial: '只露出一部分',
@@ -1490,7 +1572,7 @@ export const zhCN = {
     bar: '自由变换',
     /** 变换中属性面板的数值框灰着 */
     inSession: '正在自由变换，数字在上方的选项栏里改',
-    imageRatio: '图片按原来的比例缩放；要拉伸用自由变换（Ctrl+T）',
+    imageRatio: '图片按原来的比例缩放；要拉伸用自由变换{key}',
   },
   pages: {
     row: '第 {n} 页',
@@ -1834,7 +1916,7 @@ export const zhCN = {
     kind: '形状',
     kinds: { rect: '矩形', roundRect: '圆角矩形', ellipse: '椭圆', line: '直线' },
     /** 形状下拉框的提示 */
-    kindHint: 'Shift+U 依次切换',
+    kindHint: 'Shift+{key} 依次切换',
     /** 不填充、不描边 */
     none: '无',
     noFill: '无填充',

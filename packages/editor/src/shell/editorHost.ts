@@ -16,6 +16,7 @@ import type {
   PrintSettings,
   PrinterCapabilities,
   PrinterInfo,
+  PrinterMemory,
   SplitGuess,
   SplitMargins,
 } from '@magpdf/protocol';
@@ -209,6 +210,8 @@ export interface EditorHost {
   readonly split?: SplitHost;
   /** 打印（方案 9.4）。宿主没有这一项时文件菜单里的“打印…”不能用。 */
   readonly print?: PrintHost;
+  /** 记着打印偏移、纸张的打印机（偏好设置“打印”页）。宿主没有这一项时偏好设置里没有这一页。 */
+  readonly printerMemory?: PrinterMemoryHost;
   /**
    * 导出为图片（方案 9.1、《交互设计》6.12）：排在这份文档已经提交的修改后面，让主进程问存到哪里、起任务进程
    * （导出的是改完的样子）。用户在选位置那一步取消了得到 null；开始不了时拒绝，原因可以直接显示。进度在 store 的
@@ -387,6 +390,19 @@ export interface PrintHost {
   calibrate?(settings: PrintSettings, options: CalibrationOptions): Promise<CalibrationRun | null>;
   /** 记下这台打印机的打印偏移（X、Y，mm，向右、向下为正），记着的纸张不动。记不下时拒绝。 */
   rememberOffset?(printer: string, offsetMm: [number, number]): Promise<void>;
+}
+
+/** 记着偏移或纸张的一台打印机（settings.json 的 `printers`）。 */
+export type PrinterRecord = PrinterMemory & { readonly printer: string };
+
+/** 偏好设置“打印”页要的（《交互设计》6.8）。每一项马上生效；出错时以可以直接显示的原因拒绝。 */
+export interface PrinterMemoryHost {
+  /** 记着的打印机，按名字排。 */
+  list(): Promise<readonly PrinterRecord[]>;
+  /** 改这台打印机的打印偏移（X、Y，mm），记着的纸张不动。 */
+  setOffset(printer: string, offsetMm: [number, number]): Promise<void>;
+  /** 忘掉这台打印机记着的偏移和纸张（没有这一台也算成功），返回剩下的。 */
+  forget(printer: string): Promise<readonly PrinterRecord[]>;
 }
 
 /** 打校准页时要告诉宿主的（{@link PrintHost.calibrate}）。 */

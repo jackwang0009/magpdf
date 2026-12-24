@@ -46,6 +46,38 @@ describe('偏好设置', () => {
     ).toEqual({ ...DEFAULT_SETTINGS, nudgeMm: 0.5 });
   });
 
+  it('界面灰度只认四档；快捷键只留样子对的条目', () => {
+    expect(sanitizeSettings({ theme: 'dark-4' }).theme).toBe('dark-4');
+    expect(sanitizeSettings({ theme: 'light' }).theme).toBe('dark-2');
+    expect(
+      sanitizeSettings({
+        shortcuts: {
+          'object.group': ['Ctrl+Alt+G'],
+          'edit.undo': [],
+          'edit redo': ['Ctrl+Y'],
+          'file.open': ['Ctrl+1', 'Ctrl+2', 'Ctrl+3', 'Ctrl+4', 'Ctrl+5'],
+          'file.save': 'Ctrl+S',
+        },
+      }).shortcuts,
+    ).toEqual({ 'object.group': ['Ctrl+Alt+G'], 'edit.undo': [] });
+    expect(sanitizeSettings({ shortcuts: null }).shortcuts).toEqual({});
+  });
+
+  it('本地存储：快捷键样子不对的整个拒绝', async () => {
+    const host = localSettingsHost(memory());
+    const next = await host.set({ theme: 'dark-1', shortcuts: { 'tool.hand': ['H'] } });
+    expect(next).toEqual({
+      ...DEFAULT_SETTINGS,
+      theme: 'dark-1',
+      shortcuts: { 'tool.hand': ['H'] },
+    });
+    await expect(host.set({ shortcuts: { 'tool.hand': [''] } })).rejects.toThrow();
+    await expect(host.set({ shortcuts: { 工具: ['H'] } })).rejects.toThrow();
+    const many = Object.fromEntries(Array.from({ length: 201 }, (_, i) => [`x.${i}`, []]));
+    await expect(host.set({ shortcuts: many })).rejects.toThrow();
+    expect(await host.get()).toEqual(next);
+  });
+
   it('启动时读进 store，微移步长换成 pt 进工具选项；旧的“保存时写入文字层”搬进设置后删掉', async () => {
     const store = createEditorStore();
     const saved: AppSettings = { ...DEFAULT_SETTINGS, nudgeMm: 0.5 };

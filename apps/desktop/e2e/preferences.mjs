@@ -113,6 +113,8 @@ try {
   await page.keyboard.press('Control+k');
   const dialog = page.locator('.mg-preferences-dialog');
   await dialog.waitFor();
+  // 打开时在“常规”页
+  await dialog.getByRole('tab', { name: '编辑', exact: true }).click();
   await dialog.getByLabel('历史记录步数').fill('2');
   await dialog.getByLabel('方向键微移').fill('1');
   await dialog.getByRole('button', { name: '确定', exact: true }).click();

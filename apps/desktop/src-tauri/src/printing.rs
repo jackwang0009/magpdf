@@ -1,4 +1,4 @@
-//! 打印（方案 9.4，《交互设计》6.3、6.4）：主进程这边的八个命令。
+//! 打印（方案 9.4，《交互设计》6.3、6.4）：主进程这边的十个命令。
 //!
 //! - `printers_list`：系统里的打印机，默认的排最前；
 //! - `printer_capabilities`：纸张、分辨率、双面、彩色、逐份、最多几份，加上驱动校验过的驱动设置（`devmode`）和这台
@@ -12,7 +12,9 @@
 //!   进程（[`crate::batch_job`]）。打印本身在任务进程里做，进度、取消和别的任务一样；
 //! - `print_calibrate`：打一张打印校准页。和 `print_start` 一样起任务进程，只是设置改成实际大小、一份、单面、没有
 //!   批注，打的是请引擎 `print.calibration` 按纸张大小做的一页；
-//! - `printer_remember_offset`：只记下这台打印机的打印偏移（量过校准页之后界面算出来的），不动记着的纸张。
+//! - `printer_remember_offset`：只记下这台打印机的打印偏移（量过校准页之后界面算出来的），不动记着的纸张。偏好设置的
+//!   “打印”页改偏移也用它；
+//! - `printer_memories`、`printer_forget`：记着偏移或纸张的打印机列一遍、删掉一台（偏好设置的“打印”页）。
 //!
 //! 作者给的权限（《接口协议》12.1）：不许打印的，`print_start` 报 2006；只许低质量打印的，不管界面传什么都按图像、
 //! 位图不超过 [`LOW_QUALITY_DPI`]，预览和条码检查按打出来的样子算。
@@ -46,7 +48,7 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 use crate::app::Shell;
 use crate::batch_job::{self, JobResult};
 use crate::save_location::{check_location, document_stem, start_beside};
-use crate::settings::SettingsFile;
+use crate::settings::{PrinterRecord, SettingsFile};
 
 /// 测试用：设了这个环境变量，打印到文件的打印机（Microsoft Print to PDF）不弹“另存为”，直接把输出写到它指的
 /// 那个文件。界面端到端测试靠它绕开系统对话框；平时不用设。
@@ -418,6 +420,16 @@ fn remember_offset(settings: &SettingsFile, params: &PrinterOffsetParams) -> Res
     check_offset(params.offset_mm).map_err(invalid_settings)?;
     settings.remember_printer(&params.printer, params.offset_mm, None)?;
     Ok(())
+}
+
+/// 命令 `printer_memories`：记着打印偏移或纸张的打印机，按名字排。
+pub(crate) fn printer_memories(shell: &Shell) -> Vec<PrinterRecord> {
+    shell.settings.printer_memories()
+}
+
+/// 命令 `printer_forget`：删掉这台打印机的记录（名字不分大小写，没有这一台也算成功），返回剩下的。
+pub(crate) fn printer_forget(shell: &Shell, printer: &str) -> Result<Vec<PrinterRecord>, RpcError> {
+    Ok(shell.settings.forget_printer(printer)?)
 }
 
 /// 请引擎把任务进程要读的内容写成快照，放在应用数据目录下的临时目录里，不占草稿的编号（打印、导出图片用）。

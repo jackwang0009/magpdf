@@ -1,11 +1,12 @@
 import { canvasRegistry } from '../canvas/canvasController';
 import { lookupObject } from '../document/groups';
 import type { Rect } from '../geometry';
-import { t } from '../i18n';
+import { format, t } from '../i18n';
 import { reframeSelection, selectionFrame } from '../store/arrange';
 import { editorStore, useEditorStore } from '../store/editorStore';
 import type { DocumentState } from '../store/editorStore';
 import { moveReason, uniformReason } from '../store/transformLimits';
+import { keyHint } from '../tools/userShortcuts';
 import { useEditorHost } from './editorHost';
 
 export type BoxAxis = 'x' | 'y' | 'width' | 'height';
@@ -54,6 +55,9 @@ export function useSelectionBox(doc: DocumentState | undefined): SelectionBox {
   const host = useEditorHost();
   const lockRatio = useEditorStore((s) => s.lockRatio);
   const setRatio = useEditorStore((s) => s.setLockRatio);
+  const freeKey = useEditorStore((s) =>
+    keyHint(s.shortcutMap, 'object.freeTransform', t.shortcuts.inBrackets),
+  );
   const documentId = doc?.snapshot.id;
   // 只订阅“是不是在变换”：变换拖动时会话每动一下都换，这里不跟着重画
   const inSession = useEditorStore(
@@ -90,7 +94,8 @@ export function useSelectionBox(doc: DocumentState | undefined): SelectionBox {
     moveReason: reason,
     sizeReason,
     ratio,
-    ratioFixed: uniform ?? (kinds.image ? t.transform.imageRatio : undefined),
+    ratioFixed:
+      uniform ?? (kinds.image ? format(t.transform.imageRatio, { key: freeKey }) : undefined),
     setRatio,
     change,
   };

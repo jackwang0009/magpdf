@@ -224,6 +224,8 @@ import type {
   PasswordHost,
   PasswordRequest,
   PrintHost,
+  PrinterMemoryHost,
+  PrinterRecord,
   RecentDocument,
   RecentHost,
   RecoverableDocument,
@@ -458,6 +460,12 @@ export interface EngineSessionOptions {
    */
   readonly calibratePrint?: (params: PrintCalibrateParams) => Promise<number | null>;
   readonly rememberPrinterOffset?: (params: PrinterOffsetParams) => Promise<void>;
+  /**
+   * 偏好设置“打印”页（《交互设计》6.8）：`printerMemories`（`printer_memories`）列出记着偏移或纸张的打印机，
+   * `forgetPrinter`（`printer_forget`）忘掉一台、返回剩下的；改偏移用 `rememberPrinterOffset`。三个都给了才有这一页。
+   */
+  readonly printerMemories?: () => Promise<readonly PrinterRecord[]>;
+  readonly forgetPrinter?: (printer: string) => Promise<readonly PrinterRecord[]>;
   /**
    * 打印前条码检查（`print_check`，方案 11.5）：引擎把一页按设置排在纸上、渲染成打出来的样子，再读一遍上面的
    * 条码。给了它，打印对话框里就有条码检查（要五个打印命令都给了），按网格拆分完成之后也会自动查一遍新文档。
@@ -722,6 +730,8 @@ export class EngineSession implements EditorHost {
   readonly split?: SplitHost;
   /** 打印（见 {@link EditorHost.print}）。五个打印命令没有给全时没有。 */
   readonly print?: PrintHost;
+  /** 记着的打印机（见 {@link EditorHost.printerMemory}）。 */
+  readonly printerMemory?: PrinterMemoryHost;
   /** 导出为图片（见 {@link EditorHost.exportImages}）。主进程起不了任务进程时没有。 */
   readonly exportImages?: NonNullable<EditorHost['exportImages']>;
   /** 在资源管理器里选中导出的图（见 {@link EditorHost.revealExport}）。 */
@@ -870,6 +880,14 @@ export class EngineSession implements EditorHost {
                 rememberPrinterOffset({ printer, offsetMm }),
             }
           : {}),
+      };
+    }
+    const { printerMemories, forgetPrinter } = options;
+    if (printerMemories && forgetPrinter && rememberPrinterOffset) {
+      this.printerMemory = {
+        list: printerMemories,
+        setOffset: (printer, offsetMm) => rememberPrinterOffset({ printer, offsetMm }),
+        forget: forgetPrinter,
       };
     }
     const { aboutInfo, thirdPartyLicenses, diagnosticsPreview, diagnosticsExport } = options;

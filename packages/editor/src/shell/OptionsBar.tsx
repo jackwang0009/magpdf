@@ -7,6 +7,7 @@ import type { DocumentState } from '../store/editorStore';
 import { documentRestriction } from '../store/pageAccess';
 import type { CommandId } from '../tools/shortcuts';
 import { toolLabel } from '../tools/tools';
+import { keyHint } from '../tools/userShortcuts';
 import { useEditorHost } from './editorHost';
 import { EyedropperOptions } from './EyedropperOptions';
 import { MmField } from './MmField';
@@ -34,6 +35,7 @@ export function OptionsBar() {
   const options = useEditorStore((s) => s.toolOptions);
   const setToolOptions = useEditorStore((s) => s.setToolOptions);
   const session = useEditorStore((s) => s.transform);
+  const shortcutMap = useEditorStore((s) => s.shortcutMap);
 
   if (session && session.documentId === doc?.snapshot.id) {
     return (
@@ -67,12 +69,12 @@ export function OptionsBar() {
         <>
           <IconButton
             icon="zoom"
-            label={`${t.options.zoomIn}（Ctrl+=）`}
+            label={`${t.options.zoomIn}${keyHint(shortcutMap, 'view.zoomIn', t.shortcuts.inBrackets)}`}
             onClick={() => commands.run('view.zoomIn')}
           />
           <IconButton
             icon="navigator"
-            label={`${t.options.zoomOut}（Ctrl+-）`}
+            label={`${t.options.zoomOut}${keyHint(shortcutMap, 'view.zoomOut', t.shortcuts.inBrackets)}`}
             onClick={() => commands.run('view.zoomOut')}
           />
           <span className="mg-option-field mg-option-number">

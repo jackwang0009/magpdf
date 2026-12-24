@@ -1,4 +1,6 @@
 import type { DocPermissions, DocTemplate, PermissionNeed } from '@magpdf/protocol';
+import { DEFAULT_THEME, themeNames } from '@magpdf/ui';
+import type { ThemeName } from '@magpdf/ui';
 import { createStore } from 'zustand/vanilla';
 import type { StoreApi } from 'zustand/vanilla';
 import { useStore } from 'zustand';
@@ -55,6 +57,8 @@ import type { RunningJob } from '../shell/editorHost';
 import { NUDGE_STEP_PT } from '../tools/selectTool';
 import type { ToolOptions } from '../tools/machine';
 import type { ToolId } from '../tools/tools';
+import type { ShortcutMap } from '../tools/shortcuts';
+import { userShortcutMap } from '../tools/userShortcuts';
 import { DEFAULT_VIEW } from '../view/viewState';
 import type { ViewState } from '../view/viewState';
 import type { ComponentPanelMode, PanelId, WorkspaceId } from '../workspace/workspaceTypes';
@@ -352,6 +356,10 @@ export interface EditorState {
   readonly ocrLanguage: OcrLanguage;
   /** 偏好设置（《交互设计》6.8）。微移步长同时进 `toolOptions.nudgeStep` */
   readonly settings: AppSettings;
+  /** 偏好设置里正在试看的界面灰度（还没点“确定”）；没在试看时为 null。现在用的那档见 `shownTheme` */
+  readonly themePreview: ThemeName | null;
+  /** 现在用的快捷键：默认表加 `settings.shortcuts` 里用户改的。按键、菜单和提示都看它 */
+  readonly shortcutMap: ShortcutMap;
   /** 每要一次“把光标放进识别面板的查找框”（Ctrl+F）加 1，面板看到它变了就聚焦查找框 */
   readonly ocrFindRequest: number;
   /** “填写”页开着（看得见，当前文档有可填的格子）：画布上点字段、按 Tab 都转到它的输入框 */
@@ -481,6 +489,7 @@ export interface EditorState {
   ): void;
   setOcrLanguage(language: OcrLanguage): void;
   setSettings(settings: AppSettings): void;
+  previewTheme(theme: ThemeName | null): void;
   requestOcrFind(): void;
   setPlacing(placement: Placement | null): void;
   setStatusMessage(text: string | null, tone?: StatusTone, action?: StatusAction): void;
@@ -662,6 +671,8 @@ export function createEditorStore(): EditorStore {
       imageCropTarget: null,
       ocrLanguage: 'mixed',
       settings: DEFAULT_SETTINGS,
+      themePreview: null,
+      shortcutMap: userShortcutMap(DEFAULT_SETTINGS.shortcuts),
       ocrFindRequest: 0,
       fillViewOpen: false,
       fillRequest: null,
@@ -1246,10 +1257,17 @@ export function createEditorStore(): EditorStore {
       },
 
       setSettings(settings) {
+        const state = get();
         set({
           settings,
-          toolOptions: { ...get().toolOptions, nudgeStep: mmToPt(settings.nudgeMm) },
+          toolOptions: { ...state.toolOptions, nudgeStep: mmToPt(settings.nudgeMm) },
+          ...(settings.shortcuts === state.settings.shortcuts
+            ? {}
+            : { shortcutMap: userShortcutMap(settings.shortcuts) }),
         });
+      },
+      previewTheme(theme) {
+        set({ themePreview: theme });
       },
       setOcrLanguage(language) {
         set({ ocrLanguage: language });
@@ -1618,6 +1636,12 @@ export function useEditorStore<T>(selector: (state: EditorState) => T): T {
 
 export function activeDocument(state: EditorState): DocumentState | undefined {
   return state.activeDocumentId ? state.documents[state.activeDocumentId] : undefined;
+}
+
+/** 现在界面用哪一档灰度：偏好设置里正在试看的，不然是存着的那个（认不出的按默认）。 */
+export function shownTheme(state: EditorState): ThemeName {
+  const theme = state.themePreview ?? state.settings.theme;
+  return themeNames.includes(theme) ? theme : DEFAULT_THEME;
 }
 
 /** 当前文档是不是在自由变换中（《交互设计》2.2）。 */

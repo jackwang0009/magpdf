@@ -6,6 +6,7 @@ import { format, t } from '../i18n';
 import { editorStore, useEditorStore } from '../store/editorStore';
 import { toolTooltip, v1Tools } from '../tools/tools';
 import type { ToolId } from '../tools/tools';
+import { comboLabel } from '../tools/userShortcuts';
 import { useShellCommands } from './shellContext';
 
 /**
@@ -17,9 +18,14 @@ import { useShellCommands } from './shellContext';
 export function Toolbar({ onPick }: { readonly onPick?: (tool: ToolId) => void }) {
   const activeTool = useEditorStore((s) => s.activeTool);
   const setTool = useEditorStore((s) => s.setTool);
+  const shortcutMap = useEditorStore((s) => s.shortcutMap);
   const pick = (tool: ToolId) => {
     setTool(tool);
     onPick?.(tool);
+  };
+  const tooltip = (tool: ToolId) => {
+    const combo = shortcutMap.comboFor(`tool.${tool}`);
+    return toolTooltip(tool, combo && comboLabel(combo));
   };
   return (
     <div className="mg-toolbar" role="toolbar" aria-label={t.toolbar.label}>
@@ -28,8 +34,8 @@ export function Toolbar({ onPick }: { readonly onPick?: (tool: ToolId) => void }
           <button
             type="button"
             className={`mg-tool${activeTool === spec.id ? ' mg-on' : ''}`}
-            title={toolTooltip(spec.id)}
-            aria-label={toolTooltip(spec.id)}
+            title={tooltip(spec.id)}
+            aria-label={tooltip(spec.id)}
             aria-pressed={activeTool === spec.id}
             onClick={() => pick(spec.id)}
           >

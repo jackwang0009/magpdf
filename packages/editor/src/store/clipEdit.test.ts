@@ -155,7 +155,7 @@ describe('剪切、去掉剪切', () => {
     expect(calls).toHaveLength(1);
     expect(calls[0]).toMatchObject({ ids: ['r', 't'], shape: 's' });
     calls[0]!.feedback!.done!({ count: 2 });
-    expect(status(store)?.text).toBe(format(t.clip.clipped, { n: 2 }));
+    expect(status(store)?.text).toBe(format(t.clip.clipped, { n: 2, undo: '，Ctrl+Z 撤销' }));
     expect(status(store)?.tone).not.toBe('warning');
     // 有了回话，同一件事能再做
     clipWithShape(store, 'doc', ['r', 't', 's'], editor);

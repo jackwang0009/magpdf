@@ -2,6 +2,15 @@
  * 偏好设置（《交互设计》6.8）。桌面应用里存在 `%APPDATA%\MagPDF\settings.json`（《文件私有数据格式规范》9.6），
  * 由主进程读写；在普通浏览器里调界面时存在本地存储（`shell/settings.ts`）。
  */
+import { DEFAULT_THEME, themeNames } from '@magpdf/ui';
+import type { ThemeName } from '@magpdf/ui';
+
+/**
+ * 用户改过的快捷键：命令编号 → 组合键（写法同 `comboFromEvent`），空数组是去掉了全部。没记的命令用默认的；界面不
+ * 认识的命令、写错的组合键原样带着、原样存回去（怎么算见 `tools/userShortcuts`）。
+ */
+export type ShortcutSettings = Readonly<Record<string, readonly string[]>>;
+
 export interface AppSettings {
   /** 每份文档最多记几步撤销（`editor.historyLimit`），1–500 */
   readonly historyLimit: number;
@@ -13,6 +22,10 @@ export interface AppSettings {
   readonly ocrAutoStart: boolean;
   /** 保存时写入文字层（`ocr.writeOnSave`，方案 6.2 第 5 步） */
   readonly ocrWriteOnSave: boolean;
+  /** 界面灰度（`ui.theme`，偏好设置「常规」页） */
+  readonly theme: ThemeName;
+  /** 改过的快捷键（`shortcuts`，偏好设置「快捷键」页） */
+  readonly shortcuts: ShortcutSettings;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -21,7 +34,37 @@ export const DEFAULT_SETTINGS: AppSettings = {
   nudgeMm: 0.1,
   ocrAutoStart: true,
   ocrWriteOnSave: true,
+  theme: DEFAULT_THEME,
+  shortcuts: {},
 };
+
+/** 快捷键表的样子（和主进程查的一样）：最多记 200 条命令，每条最多 4 个组合键。 */
+export const SHORTCUT_LIMITS = { entries: 200, combos: 4 } as const;
+
+/** 一条记录的样子对不对：命令编号 1–64 个字母、数字、点、减号；最多 4 个 1–32 个字符、没有控制字符的组合键。 */
+function isShortcutEntry(command: string, combos: unknown): combos is string[] {
+  return (
+    /^[A-Za-z0-9.-]{1,64}$/.test(command) &&
+    Array.isArray(combos) &&
+    combos.length <= SHORTCUT_LIMITS.combos &&
+    combos.every(
+      (combo) =>
+        typeof combo === 'string' &&
+        combo.length > 0 &&
+        [...combo].length <= 32 &&
+        !/\p{Cc}/u.test(combo),
+    )
+  );
+}
+
+/** 整份快捷键表能不能交给主进程存：每条样子都对、条数不超。 */
+export function invalidShortcuts(shortcuts: ShortcutSettings): boolean {
+  const entries = Object.entries(shortcuts);
+  return (
+    entries.length > SHORTCUT_LIMITS.entries ||
+    !entries.every(([command, combos]) => isShortcutEntry(command, combos))
+  );
+}
 
 /** 各项的取值范围（和主进程查的一样）。 */
 export const SETTING_RANGES = {
@@ -49,12 +92,21 @@ export function sanitizeSettings(value: unknown): AppSettings {
   };
   const flag = (key: 'ocrAutoStart' | 'ocrWriteOnSave') =>
     typeof record[key] === 'boolean' ? (record[key] as boolean) : DEFAULT_SETTINGS[key];
+  const theme = themeNames.find((name) => name === record['theme']) ?? DEFAULT_SETTINGS.theme;
+  const shortcuts =
+    typeof record['shortcuts'] === 'object' && record['shortcuts'] !== null
+      ? Object.entries(record['shortcuts'])
+          .filter(([command, combos]) => isShortcutEntry(command, combos))
+          .slice(0, SHORTCUT_LIMITS.entries)
+      : [];
   return {
     historyLimit: Math.round(number('historyLimit')),
     recoveryIntervalSec: Math.round(number('recoveryIntervalSec')),
     nudgeMm: number('nudgeMm'),
     ocrAutoStart: flag('ocrAutoStart'),
     ocrWriteOnSave: flag('ocrWriteOnSave'),
+    theme,
+    shortcuts: Object.fromEntries(shortcuts) as ShortcutSettings,
   };
 }
 

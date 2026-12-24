@@ -132,6 +132,32 @@ describe('模板的主进程命令', () => {
   });
 });
 
+describe('偏好设置用的主进程命令', () => {
+  it('读写设置、打印机记录的命令名和参数照接口约定', async () => {
+    const calls: unknown[] = [];
+    bridge.invoke.mockImplementation((command, args) => {
+      calls.push([command, args]);
+      return Promise.resolve(null);
+    });
+    createEngineHost();
+    const options = bridge.options!;
+    calls.length = 0;
+
+    await options.settings!.get();
+    await options.settings!.set({ theme: 'dark-4', shortcuts: { 'object.group': [] } });
+    await options.printerMemories!();
+    await options.forgetPrinter!('Office');
+    await options.rememberPrinterOffset!({ printer: 'Office', offsetMm: [1, -2] });
+    expect(calls).toEqual([
+      ['settings_get', undefined],
+      ['settings_set', { patch: { theme: 'dark-4', shortcuts: { 'object.group': [] } } }],
+      ['printer_memories', undefined],
+      ['printer_forget', { printer: 'Office' }],
+      ['printer_remember_offset', { params: { printer: 'Office', offsetMm: [1, -2] } }],
+    ]);
+  });
+});
+
 describe('最近使用的主进程命令', () => {
   it('命令名和参数照接口约定：清空整个列表时不带编号', async () => {
     const calls: unknown[] = [];

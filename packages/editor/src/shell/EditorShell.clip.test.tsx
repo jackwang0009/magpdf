@@ -158,14 +158,14 @@ describe('外壳里的剪切路径', () => {
     expect(engine.transport.sent(METHOD.EDIT_SET_CLIP)).toMatchObject([{ ids: [1], shape: 3 }]);
     expect(ids()).toEqual(['p0-1', 'p0-2']);
     expect(selection()).toEqual(['p0-1']);
-    expect(status()?.text).toBe(format(t.clip.clipped, { n: 1 }));
+    expect(status()?.text).toBe(format(t.clip.clipped, { n: 1, undo: '，Ctrl+Z 撤销' }));
 
     expect(await press('7', { ctrlKey: true, altKey: true })).toBe(true);
     expect(engine.transport.sent(METHOD.EDIT_SET_CLIP).at(-1)).toMatchObject({
       ids: [1],
       shape: null,
     });
-    expect(status()?.text).toBe(format(t.clip.released, { n: 1 }));
+    expect(status()?.text).toBe(format(t.clip.released, { n: 1, undo: '，Ctrl+Z 撤销' }));
   });
 
   it('做不了时快捷键也有回话：状态栏说原因，不发命令', async () => {
@@ -194,7 +194,7 @@ describe('外壳里的剪切路径', () => {
     expect(menuItem(t.menuItems.releaseClip).disabled).toBe(false);
     await act(async () => menuItem(t.menuItems.releaseClip).click());
     await settle();
-    expect(status()?.text).toBe(format(t.clip.released, { n: 1 }));
+    expect(status()?.text).toBe(format(t.clip.released, { n: 1, undo: '，Ctrl+Z 撤销' }));
   });
 
   it('被形状剪切的图打开裁剪对话框：引擎说不能裁剪，接着说先去掉剪切', async () => {

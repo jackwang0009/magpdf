@@ -46,6 +46,8 @@ fn main() {
             "print_start",
             "print_calibrate",
             "printer_remember_offset",
+            "printer_memories",
+            "printer_forget",
             "export_images",
             "export_reveal",
             "export_original",

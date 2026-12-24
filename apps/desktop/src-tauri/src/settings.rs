@@ -1,13 +1,15 @@
 //! 偏好设置（《交互设计》6.8）存在 `%APPDATA%\MagPDF\settings.json`（《文件私有数据格式规范》9.6）。
 //!
 //! 文件按 JSON 对象读进来原样留着，界面改哪一项就只改那一个键，不认识的键（新版本软件写的）原样保留。
-//! 值不合法、缺了，按默认值算，不改文件。先写临时文件再改名，写到一半不会留下坏文件；文件本身坏了（不是
-//! JSON 对象）时改名成 `settings.json.bak` 留着，从默认值重新开始。
+//! 快捷键是整份换的，读的时候没给界面的条目照样留着。值不合法、缺了，按默认值算，不改文件。改完和原来一样就不写；
+//! 写的时候先写临时文件再改名，写到一半不会留下坏文件；文件本身坏了（不是 JSON 对象）时改名成
+//! `settings.json.bak` 留着，从默认值重新开始。
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use magpdf_ipc::messages::{ErrorCode, PrinterMemory, RpcError};
 use magpdf_print::check::MAX_OFFSET_MM;
@@ -19,6 +21,22 @@ use crate::template_docs::path_key;
 
 /// 文件格式的版本。
 const FMT: u64 = 1;
+
+/// 界面灰度的四档（`ui.theme`）。
+const THEMES: [&str; 4] = ["dark-1", "dark-2", "dark-3", "dark-4"];
+/// 没设过界面灰度时是这一档。
+const DEFAULT_THEME: &str = "dark-2";
+
+/// 用户改过的快捷键（`shortcuts`）：命令编号到组合键。主进程不懂命令，只管样子。
+pub(crate) type Shortcuts = BTreeMap<String, Vec<String>>;
+/// 快捷键最多记多少条命令。
+const MAX_SHORTCUTS: usize = 200;
+/// 命令编号最长多少个字符（只能是字母、数字、`.`、`-`）。
+const MAX_COMMAND_CHARS: usize = 64;
+/// 一条命令最多几个组合键。
+const MAX_COMBOS: usize = 4;
+/// 一个组合键最长多少个字符。
+const MAX_COMBO_CHARS: usize = 32;
 
 /// 界面用的设置（一项一项摊平，键名见各字段）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -34,6 +52,10 @@ pub(crate) struct Settings {
     pub ocr_auto_start: bool,
     /// `ocr.writeOnSave`：保存时写入文字层，默认开
     pub ocr_write_on_save: bool,
+    /// `ui.theme`：界面灰度，`dark-1` 到 `dark-4`，默认 `dark-2`
+    pub theme: String,
+    /// 顶层的 `shortcuts`：用户改过的快捷键，默认没有
+    pub shortcuts: Shortcuts,
 }
 
 impl Default for Settings {
@@ -44,6 +66,8 @@ impl Default for Settings {
             nudge_mm: 0.1,
             ocr_auto_start: true,
             ocr_write_on_save: true,
+            theme: DEFAULT_THEME.to_owned(),
+            shortcuts: Shortcuts::new(),
         }
     }
 }
@@ -57,6 +81,9 @@ pub(crate) struct SettingsPatch {
     pub nudge_mm: Option<f64>,
     pub ocr_auto_start: Option<bool>,
     pub ocr_write_on_save: Option<bool>,
+    pub theme: Option<String>,
+    /// 完整的一份：这一份里没有的条目删掉（见 [`put_shortcuts`]）
+    pub shortcuts: Option<Shortcuts>,
 }
 
 impl SettingsPatch {
@@ -89,6 +116,18 @@ const PRINTERS: &str = "printers";
 /// 纸张名最长多少个字符：再长的不是驱动给的纸张名，读到了当没有。
 const MAX_PAPER_NAME_CHARS: usize = 200;
 
+/// 记着的一台打印机（命令 `printer_memories`、`printer_forget` 返回值里的一项）：`{printer, offsetMm, paper}`。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct PrinterRecord {
+    pub printer: String,
+    #[serde(flatten)]
+    pub memory: PrinterMemory,
+}
+
+/// `shortcuts` 在文件的顶层。
+const SHORTCUTS: &str = "shortcuts";
+
+const THEME: (&str, &str) = ("ui", "theme");
 const HISTORY: (&str, &str) = ("editor", "historyLimit");
 const RECOVERY: (&str, &str) = ("editor", "recoveryIntervalSec");
 const NUDGE: (&str, &str) = ("editor", "nudgeMm");
@@ -129,44 +168,63 @@ impl SettingsFile {
         read(&raw)
     }
 
+    fn lock(&self) -> Result<MutexGuard<'_, Map<String, Value>>, SettingsError> {
+        self.raw
+            .lock()
+            .map_err(|_| SettingsError::Invalid("设置正被别的操作占用".to_owned()))
+    }
+
+    /// 改一处、写回去：在内容的副本上改（没有 `fmt` 时补上），和原来一样就不写；写不成时内存里的设置也不变。
+    fn update(&self, change: impl FnOnce(&mut Map<String, Value>)) -> Result<(), SettingsError> {
+        let mut raw = self.lock()?;
+        let mut next = raw.clone();
+        change(&mut next);
+        next.entry("fmt".to_owned()).or_insert(json!(FMT));
+        if next != *raw {
+            write_atomically(&self.path, &next)?;
+            *raw = next;
+        }
+        Ok(())
+    }
+
     /// 改几项，写回文件，返回改完的设置。值不合法时什么也不改。
     pub fn set(&self, patch: &SettingsPatch) -> Result<Settings, SettingsError> {
         validate(patch)?;
-        let mut raw = self
-            .raw
-            .lock()
-            .map_err(|_| SettingsError::Invalid("设置正被别的操作占用".to_owned()))?;
-        let mut next = raw.clone();
-        let mut put = |(section, key): (&str, &str), value: Value| {
-            let entry = next
-                .entry(section.to_owned())
-                .or_insert_with(|| Value::Object(Map::new()));
-            if !entry.is_object() {
-                *entry = Value::Object(Map::new());
+        self.update(|next| {
+            let mut put = |(section, key): (&str, &str), value: Value| {
+                let entry = next
+                    .entry(section.to_owned())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if !entry.is_object() {
+                    *entry = Value::Object(Map::new());
+                }
+                if let Value::Object(map) = entry {
+                    map.insert(key.to_owned(), value);
+                }
+            };
+            if let Some(v) = patch.history_limit {
+                put(HISTORY, json!(v));
             }
-            if let Value::Object(map) = entry {
-                map.insert(key.to_owned(), value);
+            if let Some(v) = patch.recovery_interval_sec {
+                put(RECOVERY, json!(v));
             }
-        };
-        if let Some(v) = patch.history_limit {
-            put(HISTORY, json!(v));
-        }
-        if let Some(v) = patch.recovery_interval_sec {
-            put(RECOVERY, json!(v));
-        }
-        if let Some(v) = patch.nudge_mm {
-            put(NUDGE, json!(v));
-        }
-        if let Some(v) = patch.ocr_auto_start {
-            put(AUTO_START, json!(v));
-        }
-        if let Some(v) = patch.ocr_write_on_save {
-            put(WRITE_ON_SAVE, json!(v));
-        }
-        next.entry("fmt".to_owned()).or_insert(json!(FMT));
-        write_atomically(&self.path, &next)?;
-        *raw = next;
-        Ok(read(&raw))
+            if let Some(v) = patch.nudge_mm {
+                put(NUDGE, json!(v));
+            }
+            if let Some(v) = patch.ocr_auto_start {
+                put(AUTO_START, json!(v));
+            }
+            if let Some(v) = patch.ocr_write_on_save {
+                put(WRITE_ON_SAVE, json!(v));
+            }
+            if let Some(v) = &patch.theme {
+                put(THEME, json!(v));
+            }
+            if let Some(shortcuts) = &patch.shortcuts {
+                put_shortcuts(next, shortcuts);
+            }
+        })?;
+        Ok(self.get())
     }
 
     /// 共享模板文件夹（`templates.extraFolders`，《文件私有数据格式规范》9.6）：不是字符串、空的、重复的当没有，最多
@@ -199,28 +257,21 @@ impl SettingsFile {
         if self.template_folders() == folders {
             return Ok(());
         }
-        let mut raw = self
-            .raw
-            .lock()
-            .map_err(|_| SettingsError::Invalid("设置正被别的操作占用".to_owned()))?;
-        let mut next = raw.clone();
-        let templates = next
-            .entry("templates".to_owned())
-            .or_insert_with(|| Value::Object(Map::new()));
-        if !templates.is_object() {
-            *templates = Value::Object(Map::new());
-        }
-        if let Value::Object(templates) = templates {
-            let list = folders
-                .iter()
-                .map(|folder| Value::String(folder.to_string_lossy().into_owned()))
-                .collect();
-            templates.insert("extraFolders".to_owned(), Value::Array(list));
-        }
-        next.entry("fmt".to_owned()).or_insert(json!(FMT));
-        write_atomically(&self.path, &next)?;
-        *raw = next;
-        Ok(())
+        self.update(|next| {
+            let templates = next
+                .entry("templates".to_owned())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if !templates.is_object() {
+                *templates = Value::Object(Map::new());
+            }
+            if let Value::Object(templates) = templates {
+                let list = folders
+                    .iter()
+                    .map(|folder| Value::String(folder.to_string_lossy().into_owned()))
+                    .collect();
+                templates.insert("extraFolders".to_owned(), Value::Array(list));
+            }
+        })
     }
 
     /// 这台打印机上次用的偏移和纸张（`printers[名字]`）。键没有、值不合法（偏移不是两个有限的数、超出 ±100 mm，
@@ -229,19 +280,43 @@ impl SettingsFile {
         let Ok(raw) = self.raw.lock() else {
             return PrinterMemory::default();
         };
-        let Some(entry) = printer_entry(&raw, printer).and_then(|(_, entry)| entry.as_object())
-        else {
-            return PrinterMemory::default();
+        printer_entry(&raw, printer)
+            .map_or_else(PrinterMemory::default, |(_, entry)| read_memory(entry))
+    }
+
+    /// 记着打印偏移或纸张的打印机，按名字排（不分大小写）。两样都读不出来的不给。
+    pub fn printer_memories(&self) -> Vec<PrinterRecord> {
+        let Ok(raw) = self.raw.lock() else {
+            return Vec::new();
         };
-        PrinterMemory {
-            offset_mm: entry.get("offsetMm").and_then(read_offset),
-            paper: entry
-                .get("paper")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|paper| !paper.is_empty() && paper.chars().count() <= MAX_PAPER_NAME_CHARS)
-                .map(str::to_owned),
+        let mut records: Vec<PrinterRecord> = raw
+            .get(PRINTERS)
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .map(|(printer, entry)| PrinterRecord {
+                printer: printer.clone(),
+                memory: read_memory(entry),
+            })
+            .filter(|record| record.memory != PrinterMemory::default())
+            .collect();
+        records.sort_by_cached_key(|record| record.printer.to_lowercase());
+        records
+    }
+
+    /// 删掉这台打印机的记录（名字不分大小写），返回剩下的（同 [`Self::printer_memories`]）。没有这一台也算成功，不写
+    /// 文件；别的打印机的记录原样；写不成时设置不变。
+    pub fn forget_printer(&self, printer: &str) -> Result<Vec<PrinterRecord>, SettingsError> {
+        let known = printer_entry(&*self.lock()?, printer).is_some();
+        if known {
+            let wanted = printer.to_lowercase();
+            self.update(|next| {
+                if let Some(Value::Object(printers)) = next.get_mut(PRINTERS) {
+                    printers.retain(|name, _| name.to_lowercase() != wanted);
+                }
+            })?;
         }
+        Ok(self.printer_memories())
     }
 
     /// 记下用这台打印机打印时的偏移和纸张。`paper` 是 `None` 时不动原来记的纸张。别的打印机的记录、这台打印机记录里
@@ -253,45 +328,35 @@ impl SettingsFile {
         offset_mm: [f32; 2],
         paper: Option<&str>,
     ) -> Result<(), SettingsError> {
-        let mut raw = self
-            .raw
-            .lock()
-            .map_err(|_| SettingsError::Invalid("设置正被别的操作占用".to_owned()))?;
-        let mut next = raw.clone();
-        let printers = next
-            .entry(PRINTERS.to_owned())
-            .or_insert_with(|| Value::Object(Map::new()));
-        if !printers.is_object() {
-            *printers = Value::Object(Map::new());
-        }
-        if let Value::Object(printers) = printers {
-            // 已经有同名（不分大小写）的记录就改它，不另起一条
-            let key = printers
-                .keys()
-                .find(|key| key.to_lowercase() == printer.to_lowercase())
-                .cloned()
-                .unwrap_or_else(|| printer.to_owned());
-            let entry = printers
-                .entry(key)
+        self.update(|next| {
+            let printers = next
+                .entry(PRINTERS.to_owned())
                 .or_insert_with(|| Value::Object(Map::new()));
-            if !entry.is_object() {
-                *entry = Value::Object(Map::new());
+            if !printers.is_object() {
+                *printers = Value::Object(Map::new());
             }
-            if let Value::Object(entry) = entry {
-                let [x, y] = offset_mm.map(round_to_hundredth);
-                entry.insert("offsetMm".to_owned(), json!([x, y]));
-                if let Some(paper) = paper {
-                    entry.insert("paper".to_owned(), json!(paper));
+            if let Value::Object(printers) = printers {
+                // 已经有同名（不分大小写）的记录就改它，不另起一条
+                let key = printers
+                    .keys()
+                    .find(|key| key.to_lowercase() == printer.to_lowercase())
+                    .cloned()
+                    .unwrap_or_else(|| printer.to_owned());
+                let entry = printers
+                    .entry(key)
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if !entry.is_object() {
+                    *entry = Value::Object(Map::new());
+                }
+                if let Value::Object(entry) = entry {
+                    let [x, y] = offset_mm.map(round_to_hundredth);
+                    entry.insert("offsetMm".to_owned(), json!([x, y]));
+                    if let Some(paper) = paper {
+                        entry.insert("paper".to_owned(), json!(paper));
+                    }
                 }
             }
-        }
-        next.entry("fmt".to_owned()).or_insert(json!(FMT));
-        if next == *raw {
-            return Ok(());
-        }
-        write_atomically(&self.path, &next)?;
-        *raw = next;
-        Ok(())
+        })
     }
 
     /// 引擎要知道的几项，`session.configure` 的参数。
@@ -319,6 +384,20 @@ fn printer_entry<'a>(
                 .iter()
                 .find(|(key, _)| key.to_lowercase() == wanted)
         })
+}
+
+/// 一台打印机的记录里的偏移和纸张。键没有、值不合法（偏移不是两个有限的数、超出 ±100 mm，纸张名不是非空的文字）的
+/// 都当没有。
+fn read_memory(entry: &Value) -> PrinterMemory {
+    PrinterMemory {
+        offset_mm: entry.get("offsetMm").and_then(read_offset),
+        paper: entry
+            .get("paper")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|paper| !paper.is_empty() && paper.chars().count() <= MAX_PAPER_NAME_CHARS)
+            .map(str::to_owned),
+    }
 }
 
 /// `offsetMm`：两个有限的数，各在 ±100 mm 之内。
@@ -357,7 +436,94 @@ fn validate(patch: &SettingsPatch) -> Result<(), SettingsError> {
     {
         return invalid("微移步长要在 0.01 到 10 mm 之间");
     }
+    if patch
+        .theme
+        .as_deref()
+        .is_some_and(|theme| !THEMES.contains(&theme))
+    {
+        return invalid("界面灰度只能是 dark-1、dark-2、dark-3、dark-4 里的一个");
+    }
+    if let Some(shortcuts) = &patch.shortcuts {
+        if shortcuts.len() > MAX_SHORTCUTS {
+            return invalid("快捷键最多记 200 条命令");
+        }
+        for (command, combos) in shortcuts {
+            if !valid_command(command) {
+                return invalid("快捷键里的命令编号不对");
+            }
+            if combos.len() > MAX_COMBOS {
+                return invalid("一条命令最多记 4 个快捷键");
+            }
+            if !combos.iter().all(|combo| valid_combo(combo)) {
+                return invalid("快捷键要是 1 到 32 个字符，不能有控制字符");
+            }
+        }
+    }
     Ok(())
+}
+
+/// 命令编号的样子：1 到 64 个字母、数字、`.`、`-`。
+fn valid_command(command: &str) -> bool {
+    (1..=MAX_COMMAND_CHARS).contains(&command.len())
+        && command
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-')
+}
+
+/// 组合键的样子：1 到 32 个字符，没有控制字符。
+fn valid_combo(combo: &str) -> bool {
+    !combo.is_empty()
+        && combo.chars().count() <= MAX_COMBO_CHARS
+        && !combo.chars().any(char::is_control)
+}
+
+/// 一条命令的组合键：最多 4 个样子对的字符串；空数组是这条命令没有快捷键。有一项不对就整条不算。
+fn read_combos(value: &Value) -> Option<Vec<String>> {
+    let combos = value.as_array()?;
+    if combos.len() > MAX_COMBOS {
+        return None;
+    }
+    combos
+        .iter()
+        .map(|combo| {
+            combo
+                .as_str()
+                .filter(|combo| valid_combo(combo))
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+/// `shortcuts` 里样子对的条目，最多 [`MAX_SHORTCUTS`] 条：不合样子的和超出条数的不给界面。
+fn read_shortcuts(raw: &Map<String, Value>) -> Shortcuts {
+    raw.get(SHORTCUTS)
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(command, _)| valid_command(command))
+        .filter_map(|(command, combos)| Some((command.clone(), read_combos(combos)?)))
+        .take(MAX_SHORTCUTS)
+        .collect()
+}
+
+/// 把界面给的整份快捷键写进 `shortcuts`。读的时候给了界面的那些条目换成这一份（这一份里没有的就删掉），没给界面的
+/// （不合样子的、超出条数的）原样留着。本来没有 `shortcuts`、给的又是空的就不添。
+fn put_shortcuts(raw: &mut Map<String, Value>, shortcuts: &Shortcuts) {
+    let shown = read_shortcuts(raw);
+    let mut next = raw
+        .get(SHORTCUTS)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    next.retain(|command, _| !shown.contains_key(command));
+    next.extend(
+        shortcuts
+            .iter()
+            .map(|(command, combos)| (command.clone(), json!(combos))),
+    );
+    if !next.is_empty() || raw.contains_key(SHORTCUTS) {
+        raw.insert(SHORTCUTS.to_owned(), Value::Object(next));
+    }
 }
 
 fn read(raw: &Map<String, Value>) -> Settings {
@@ -380,6 +546,11 @@ fn read(raw: &Map<String, Value>) -> Settings {
             .unwrap_or(defaults.nudge_mm),
         ocr_auto_start: flag(AUTO_START, defaults.ocr_auto_start),
         ocr_write_on_save: flag(WRITE_ON_SAVE, defaults.ocr_write_on_save),
+        theme: value(THEME)
+            .and_then(Value::as_str)
+            .filter(|theme| THEMES.contains(theme))
+            .map_or(defaults.theme, str::to_owned),
+        shortcuts: read_shortcuts(raw),
     }
 }
 
@@ -634,6 +805,339 @@ mod tests {
         let many: Vec<PathBuf> = (0..8).map(|i| PathBuf::from(format!(r"G:\{i}"))).collect();
         file.set_template_folders(&many).unwrap();
         assert_eq!(file.template_folders().len(), MAX_FOLDERS);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn saved_json(dir: &Path) -> Value {
+        serde_json::from_slice(&fs::read(dir.join("settings.json")).unwrap()).unwrap()
+    }
+
+    fn shortcuts(entries: &[(&str, &[&str])]) -> Shortcuts {
+        entries
+            .iter()
+            .map(|(command, combos)| {
+                let combos = combos.iter().map(|combo| (*combo).to_owned()).collect();
+                ((*command).to_owned(), combos)
+            })
+            .collect()
+    }
+
+    fn theme_patch(theme: &str) -> SettingsPatch {
+        SettingsPatch {
+            theme: Some(theme.to_owned()),
+            ..SettingsPatch::default()
+        }
+    }
+
+    fn shortcut_patch(shortcuts: Shortcuts) -> SettingsPatch {
+        SettingsPatch {
+            shortcuts: Some(shortcuts),
+            ..SettingsPatch::default()
+        }
+    }
+
+    /// 文件里的 `shortcuts`：四条样子对的（其中一条的编号、组合键正好到上限），别的各有一处不对。
+    fn mixed_shortcuts() -> Value {
+        json!({
+            "edit.undo": ["Ctrl+Z", "F4"],
+            "object.group": [],
+            "future.command-2": ["Ctrl+Alt+G"],
+            ("a".repeat(64)): ["界".repeat(32)],
+            "bad key": ["Ctrl+B"],
+            "中文": ["Ctrl+B"],
+            "": ["Ctrl+B"],
+            ("a".repeat(65)): ["Ctrl+B"],
+            "edit.redo": "Ctrl+Y",
+            "edit.delete": ["1", "2", "3", "4", "5"],
+            "view.zoomIn": [""],
+            "view.zoomOut": ["a\nb"],
+            "view.fitPage": ["1".repeat(33)],
+            "view.actualSize": [1],
+        })
+    }
+
+    #[test]
+    fn theme_comes_from_ui_and_an_unknown_value_reads_as_dark_2() {
+        let dir = scratch("theme-read");
+        for (text, theme) in [
+            ("{}", "dark-2"),
+            (r#"{"ui":{"theme":"dark-4"}}"#, "dark-4"),
+            (r#"{"ui":{"theme":"light"}}"#, "dark-2"),
+            (r#"{"ui":{"theme":3}}"#, "dark-2"),
+            (r#"{"ui":"dark-1"}"#, "dark-2"),
+        ] {
+            fs::write(dir.join("settings.json"), text).unwrap();
+            assert_eq!(SettingsFile::load(&dir).get().theme, theme, "{text}");
+        }
+        let json = serde_json::to_value(Settings::default()).unwrap();
+        assert_eq!(
+            (&json["theme"], &json["shortcuts"]),
+            (&json!("dark-2"), &json!({}))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn theme_is_saved_next_to_other_ui_keys_and_other_values_are_refused() {
+        let dir = scratch("theme-write");
+        let original = r#"{"fmt":1,"ui":{"theme":"dark-2","workspace":"货代单证","unit":"mm"}}"#;
+        fs::write(dir.join("settings.json"), original).unwrap();
+        let file = SettingsFile::load(&dir);
+        for bad in ["light", "", "Dark-1", "dark-5"] {
+            assert!(
+                matches!(file.set(&theme_patch(bad)), Err(SettingsError::Invalid(_))),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(dir.join("settings.json")).unwrap(),
+            original
+        );
+        assert_eq!(file.set(&theme_patch("dark-1")).unwrap().theme, "dark-1");
+        assert_eq!(
+            saved_json(&dir)["ui"],
+            json!({ "theme": "dark-1", "workspace": "货代单证", "unit": "mm" })
+        );
+        assert_eq!(SettingsFile::load(&dir).get().theme, "dark-1");
+        // 灰度、快捷键和引擎无关
+        assert!(!theme_patch("dark-1").touches_engine());
+        assert!(!shortcut_patch(Shortcuts::new()).touches_engine());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_well_shaped_shortcuts_are_shown_and_the_rest_stay_in_the_file() {
+        let dir = scratch("shortcuts-read");
+        assert!(SettingsFile::load(&dir).get().shortcuts.is_empty());
+        let text = json!({ "shortcuts": mixed_shortcuts() }).to_string();
+        fs::write(dir.join("settings.json"), text).unwrap();
+        let file = SettingsFile::load(&dir);
+        let mut shown = shortcuts(&[
+            ("edit.undo", &["Ctrl+Z", "F4"]),
+            ("object.group", &[]),
+            ("future.command-2", &["Ctrl+Alt+G"]),
+        ]);
+        shown.insert("a".repeat(64), vec!["界".repeat(32)]);
+        assert_eq!(file.get().shortcuts, shown);
+        // 改别的设置，不合样子的条目一条不动
+        file.set(&theme_patch("dark-3")).unwrap();
+        assert_eq!(saved_json(&dir)["shortcuts"], mixed_shortcuts());
+        // `shortcuts` 不是对象时当没有
+        fs::write(dir.join("settings.json"), r#"{"shortcuts":["Ctrl+Z"]}"#).unwrap();
+        assert!(SettingsFile::load(&dir).get().shortcuts.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_shortcut_patch_is_the_whole_set_but_keeps_what_was_not_shown() {
+        let dir = scratch("shortcuts-write");
+        let printers = json!({ "P": { "offsetMm": [1.0, 2.0] } });
+        let original = json!({ "shortcuts": mixed_shortcuts(), "printers": printers });
+        fs::write(dir.join("settings.json"), original.to_string()).unwrap();
+        let file = SettingsFile::load(&dir);
+        // edit.redo 原来写错了值，给了就换掉；object.group 和 64 个字符的那条这次没给
+        let given = shortcuts(&[
+            ("edit.undo", &["Ctrl+Y"]),
+            ("edit.redo", &["Ctrl+Shift+Z"]),
+            ("future.command-2", &["Ctrl+Alt+G"]),
+        ]);
+        let settings = file.set(&shortcut_patch(given.clone())).unwrap();
+        assert_eq!(settings.shortcuts, given);
+        let mut expected = mixed_shortcuts().as_object().unwrap().clone();
+        expected.insert("edit.undo".to_owned(), json!(["Ctrl+Y"]));
+        expected.insert("edit.redo".to_owned(), json!(["Ctrl+Shift+Z"]));
+        expected.remove("object.group");
+        expected.remove(&"a".repeat(64));
+        assert_eq!(
+            saved_json(&dir)["shortcuts"],
+            Value::Object(expected.clone())
+        );
+        assert_eq!(saved_json(&dir)["printers"], printers);
+        assert_eq!(SettingsFile::load(&dir).get().shortcuts, given);
+        // 全部恢复默认：给过界面的都删掉，不合样子的还在
+        let settings = file.set(&shortcut_patch(Shortcuts::new())).unwrap();
+        assert!(settings.shortcuts.is_empty());
+        for command in given.keys() {
+            expected.remove(command);
+        }
+        assert_eq!(saved_json(&dir)["shortcuts"], Value::Object(expected));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_badly_shaped_shortcut_patch_is_refused_as_a_whole() {
+        let dir = scratch("shortcuts-bad");
+        let file = SettingsFile::load(&dir);
+        let long_command = "a".repeat(65);
+        let long_combo = "1".repeat(33);
+        let too_many: Shortcuts = (0..201).map(|i| (format!("c{i:03}"), Vec::new())).collect();
+        for bad in [
+            shortcuts(&[("bad key", &["Ctrl+B"])]),
+            shortcuts(&[("", &["Ctrl+B"])]),
+            shortcuts(&[(&long_command, &["Ctrl+B"])]),
+            shortcuts(&[("edit.undo", &["1", "2", "3", "4", "5"])]),
+            shortcuts(&[("edit.undo", &[""])]),
+            shortcuts(&[("edit.undo", &[&long_combo])]),
+            shortcuts(&[("edit.undo", &["a\u{7}"])]),
+            // 一条对、一条不对：对的那条也不写
+            shortcuts(&[("edit.undo", &["Ctrl+Y"]), ("view.zoomIn", &["\n"])]),
+            too_many,
+        ] {
+            let patch = SettingsPatch {
+                history_limit: Some(9),
+                ..shortcut_patch(bad)
+            };
+            let result = file.set(&patch);
+            assert!(
+                matches!(result, Err(SettingsError::Invalid(_))),
+                "{result:?}"
+            );
+        }
+        assert_eq!(file.get(), Settings::default(), "一起给的别的项也不改");
+        assert!(!dir.join("settings.json").exists());
+        // 类型不对的，读参数时就拒绝
+        for bad in [
+            json!({ "shortcuts": { "edit.undo": "Ctrl+Z" } }),
+            json!({ "shortcuts": { "edit.undo": [1] } }),
+            json!({ "shortcuts": ["Ctrl+Z"] }),
+            json!({ "theme": 2 }),
+        ] {
+            assert!(
+                serde_json::from_value::<SettingsPatch>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+        // 正好到上限：200 条、编号 64 个字符、组合键 32 个字符、一条 4 个
+        let mut full: Shortcuts = (0..199).map(|i| (format!("c{i:03}"), Vec::new())).collect();
+        let combos = vec!["界".repeat(32), "F1".into(), "F2".into(), "F3".into()];
+        full.insert("a".repeat(64), combos);
+        assert_eq!(full.len(), 200);
+        let settings = file.set(&shortcut_patch(full.clone())).unwrap();
+        assert_eq!(settings.shortcuts, full);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_200_shortcuts_are_shown_and_the_others_stay() {
+        let dir = scratch("shortcuts-many");
+        let entries: Map<String, Value> = (0..201)
+            .map(|i| (format!("c{i:03}"), json!(["F1"])))
+            .collect();
+        let text = json!({ "shortcuts": entries }).to_string();
+        fs::write(dir.join("settings.json"), text).unwrap();
+        let file = SettingsFile::load(&dir);
+        let shown = file.get().shortcuts;
+        assert_eq!(shown.len(), 200);
+        assert!(!shown.contains_key("c200"));
+        file.set(&shortcut_patch(shown)).unwrap();
+        assert_eq!(saved_json(&dir)["shortcuts"]["c200"], json!(["F1"]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_the_same_values_does_not_rewrite_the_file() {
+        let dir = scratch("same");
+        let file = SettingsFile::load(&dir);
+        let patch = SettingsPatch {
+            shortcuts: Some(shortcuts(&[("edit.undo", &["Ctrl+Y"])])),
+            ..theme_patch("dark-3")
+        };
+        file.set(&patch).unwrap();
+        fs::remove_file(dir.join("settings.json")).unwrap();
+        file.set(&patch).unwrap();
+        assert!(!dir.join("settings.json").exists(), "和原来一样不写");
+        // 本来没有快捷键，给一份空的不算改；删没记过的打印机也不算
+        let compact = r#"{"fmt":1,"printers":{"P":{"offsetMm":[1,2]}}}"#;
+        fs::write(dir.join("settings.json"), compact).unwrap();
+        let file = SettingsFile::load(&dir);
+        file.set(&shortcut_patch(Shortcuts::new())).unwrap();
+        file.forget_printer("没有这台").unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("settings.json")).unwrap(),
+            compact
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_are_unchanged_when_the_file_cannot_be_written() {
+        let dir = scratch("unwritable");
+        let path = dir.join("settings.json");
+        let text = r#"{"ui":{"theme":"dark-3"},"printers":{"P":{"offsetMm":[1,2]}}}"#;
+        fs::write(&path, text).unwrap();
+        let file = SettingsFile::load(&dir);
+        // 换成同名的文件夹：临时文件改名换不上去
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let patch = SettingsPatch {
+            shortcuts: Some(shortcuts(&[("edit.undo", &["F2"])])),
+            ..theme_patch("dark-1")
+        };
+        assert!(matches!(file.set(&patch), Err(SettingsError::Io(_))));
+        assert!(matches!(
+            file.forget_printer("P"),
+            Err(SettingsError::Io(_))
+        ));
+        assert_eq!(file.get().theme, "dark-3");
+        assert!(file.get().shortcuts.is_empty());
+        assert_eq!(file.printer_memories().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn printers_are_listed_by_name_with_the_values_that_can_be_read() {
+        let dir = scratch("printer-list");
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"printers":{
+                "zebra":{"offsetMm":[0.5,-1]},
+                "Brother":{"paper":"A4","future":true},
+                "apple":{"offsetMm":[1,2],"paper":" Letter "},
+                "标签机":{"offsetMm":[500,0],"paper":"4×6 英寸"},
+                "Empty":{},
+                "Broken":{"offsetMm":[1],"paper":3},
+                "Text":"x"}}"#,
+        )
+        .unwrap();
+        let list = SettingsFile::load(&dir).printer_memories();
+        assert_eq!(
+            serde_json::to_value(&list).unwrap(),
+            json!([
+                { "printer": "apple", "offsetMm": [1.0, 2.0], "paper": "Letter" },
+                { "printer": "Brother", "offsetMm": null, "paper": "A4" },
+                { "printer": "zebra", "offsetMm": [0.5, -1.0], "paper": null },
+                { "printer": "标签机", "offsetMm": null, "paper": "4×6 英寸" },
+            ])
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forgetting_a_printer_ignores_case_and_keeps_the_others() {
+        let dir = scratch("printer-forget");
+        let file = SettingsFile::load(&dir);
+        assert!(file.forget_printer("P").unwrap().is_empty());
+        assert!(!dir.join("settings.json").exists());
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"fmt":1,"ui":{"theme":"dark-4"},"printers":{
+                "EPSON LQ-630KII":{"offsetMm":[1,2],"paper":"A4"},
+                "epson lq-630kii":{"offsetMm":[3,4]},
+                "Zebra":{"offsetMm":[5,6],"future":"keep"},
+                "Empty":{}}}"#,
+        )
+        .unwrap();
+        let file = SettingsFile::load(&dir);
+        let left = file.forget_printer("Epson LQ-630kii").unwrap();
+        let names: Vec<&str> = left.iter().map(|record| record.printer.as_str()).collect();
+        assert_eq!(names, ["Zebra"]);
+        let saved = saved_json(&dir);
+        assert_eq!(
+            saved["printers"],
+            json!({ "Zebra": { "offsetMm": [5, 6], "future": "keep" }, "Empty": {} })
+        );
+        assert_eq!(saved["ui"]["theme"], "dark-4");
+        assert_eq!(file.forget_printer("EPSON LQ-630KII").unwrap(), left);
         let _ = fs::remove_dir_all(&dir);
     }
 }

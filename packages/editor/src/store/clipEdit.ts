@@ -8,6 +8,7 @@
 import type { DocumentEditor } from '../document/documentEditor';
 import type { PageObject } from '../document/types';
 import { format, t } from '../i18n';
+import { keyHint } from '../tools/userShortcuts';
 import type { DocumentState, EditorStore } from './editorStore';
 import { isFrozenObject, unmodifiableReason } from './pageAccess';
 
@@ -124,7 +125,8 @@ function send(
     done: ({ count }) => {
       sent.delete(key);
       const said = shape === null ? t.clip.released : t.clip.clipped;
-      store.getState().setStatusMessage(format(said, { n: count }));
+      const undo = keyHint(store.getState().shortcutMap, 'edit.undo', t.shortcuts.undoAfterComma);
+      store.getState().setStatusMessage(format(said, { n: count, undo }));
     },
     failed: (message) => {
       sent.delete(key);

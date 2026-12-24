@@ -2,7 +2,8 @@ import type { ToolId } from './tools';
 import { tools } from './tools';
 
 /**
- * 快捷键 → 命令（方案 8.4、《交互设计》第 8 节）。可自定义在 P1 做，这里先把默认表写成数据。
+ * 快捷键 → 命令（方案 8.4、《交互设计》第 8 节）。这里是默认表；现在实际用的是默认表加用户改的（`userShortcuts`），放在
+ * store 的 `shortcutMap` 里。
  * 组合键写法：修饰键按 Ctrl、Shift、Alt 的顺序，用 `+` 连接，最后是 KeyboardEvent.key 的规范形式
  * （字母大写，如 `Ctrl+Shift+Z`、`Shift+ArrowLeft`、`Ctrl+0`）。
  */
@@ -231,12 +232,23 @@ export class ShortcutMap {
     return this.byCombo.get(comboFromEvent(event));
   }
 
+  /** 这个组合键给了哪条命令。 */
+  commandFor(combo: string): CommandId | undefined {
+    return this.byCombo.get(combo);
+  }
+
   /** 某命令的快捷键（用于菜单右侧的提示），没有时返回 undefined。 */
   comboFor(command: CommandId): string | undefined {
+    return this.combosFor(command)[0];
+  }
+
+  /** 某命令的全部快捷键，照记的先后（菜单上写第一个）。 */
+  combosFor(command: CommandId): string[] {
+    const combos: string[] = [];
     for (const [combo, cmd] of this.byCombo) {
-      if (cmd === command) return combo;
+      if (cmd === command) combos.push(combo);
     }
-    return undefined;
+    return combos;
   }
 }
 

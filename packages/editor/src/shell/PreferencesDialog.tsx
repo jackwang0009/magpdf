@@ -1,23 +1,30 @@
 import { useEffect, useRef, useState } from 'react';
+import type { ThemeName } from '@magpdf/ui';
 import { GRID_RANGES } from '../document/grid';
 import type { GridSettings } from '../document/grid';
 import { describeError } from '../engine/transport';
 import { format, t } from '../i18n';
-import { SETTING_RANGES, invalidSetting } from '../settings';
-import type { AppSettings, SettingsHost } from '../settings';
-import type { TemplateLibraryHost } from './editorHost';
+import { SETTING_RANGES, invalidSetting, invalidShortcuts } from '../settings';
+import type { AppSettings, SettingsHost, ShortcutSettings } from '../settings';
+import { holdsBrowserShortcut } from './browserShortcuts';
+import type { PrinterMemoryHost, TemplateLibraryHost } from './editorHost';
+import { GeneralSettings } from './GeneralSettings';
+import { PrinterSettings } from './PrinterSettings';
+import { ShortcutEditor } from './ShortcutEditor';
 import { TemplateFolderSettings } from './TemplateFolderSettings';
 import { checkGrid } from './viewAidPrefs';
 
-type Tab = 'edit' | 'ocr' | 'templates';
+type Tab = 'general' | 'edit' | 'ocr' | 'templates' | 'print' | 'shortcuts';
 /** 恢复文件间隔的几个选项（秒）。文件里是别的值时把它也列上。 */
 const INTERVALS = [30, 60, 120, 300, 600, 1800, 3600];
 
 /**
- * 偏好设置（《交互设计》6.8，Ctrl+K）。做有功能撑着的几页：「编辑」（历史记录步数、恢复文件间隔、微移步长、
- * 网格间距和细分）、「识别」（打开扫描件时自动识别、保存时写入文字层、清空识别缓存）和「模板」（共享模板文件夹，
- * 宿主能管理模板时才有）。改完点「确定」一起存，「取消」或 Esc 什么也不改；「清空识别缓存」、添加和移除共享
- * 文件夹是马上做的动作。网格的两项和「视图」里的开关一样记在本机（`shell/viewAidPrefs`），不在 `AppSettings` 里。
+ * 偏好设置（《交互设计》6.8，Ctrl+K）。做有功能撑着的几页：「常规」（界面灰度，打开时在这页）、「编辑」（历史记录
+ * 步数、恢复文件间隔、微移步长、网格间距和细分）、「识别」（打开扫描件时自动识别、保存时写入文字层、清空识别缓存）、
+ * 「模板」（共享模板文件夹，宿主能管理模板时才有）、「打印」（各台打印机的偏移，宿主给得出记录时才有）和「快捷键」。
+ * 改完点「确定」一起存，「取消」或 Esc 什么也不改（试看的灰度换回去；快捷键页正在等按键时 Esc 只取消那一下）；
+ * 「清空识别缓存」、添加和移除共享文件夹、打印页的改动是马上做的动作。网格的两项和「视图」里的开关一样记在本机
+ * （`shell/viewAidPrefs`），不在 `AppSettings` 里。
  */
 export function PreferencesDialog({
   settings,
@@ -28,6 +35,8 @@ export function PreferencesDialog({
   grid,
   onGridSaved,
   templateLibrary,
+  printerMemory,
+  onPreviewTheme,
 }: {
   readonly settings: AppSettings;
   readonly host: SettingsHost;
@@ -37,9 +46,16 @@ export function PreferencesDialog({
   readonly grid: GridSettings;
   readonly onGridSaved: (grid: GridSettings) => void;
   readonly templateLibrary?: TemplateLibraryHost;
+  readonly printerMemory?: PrinterMemoryHost;
+  /** 整个界面换成这一档试看；null 是换回存着的那一档 */
+  readonly onPreviewTheme?: (theme: ThemeName | null) => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const [tab, setTab] = useState<Tab>('edit');
+  const [tab, setTab] = useState<Tab>('general');
+  const [theme, setTheme] = useState(settings.theme);
+  const [shortcuts, setShortcuts] = useState<ShortcutSettings>(settings.shortcuts);
+  // 快捷键页正在等按键时放着“取消它”的函数
+  const cancelCapture = useRef<(() => void) | null>(null);
   const [historyLimit, setHistoryLimit] = useState(String(settings.historyLimit));
   const [intervalSec, setIntervalSec] = useState(settings.recoveryIntervalSec);
   const [nudgeMm, setNudgeMm] = useState(String(settings.nudgeMm));
@@ -49,13 +65,26 @@ export function PreferencesDialog({
   const [subdivisions, setSubdivisions] = useState(String(grid.subdivisions));
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
-  const tabs: readonly Tab[] = templateLibrary ? ['edit', 'ocr', 'templates'] : ['edit', 'ocr'];
+  const tabs: readonly Tab[] = [
+    'general',
+    'edit',
+    'ocr',
+    ...(templateLibrary ? (['templates'] as const) : []),
+    ...(printerMemory ? (['print'] as const) : []),
+    'shortcuts',
+  ];
 
   useEffect(() => {
     const node = dialog.current;
     node?.showModal();
     return () => node?.close();
   }, []);
+
+  /** 关掉对话框：试看的灰度结束（点了“确定”的话，这时显示的就是刚存的那一档） */
+  function close() {
+    onPreviewTheme?.(null);
+    onClose();
+  }
 
   async function save() {
     if (busy) return;
@@ -65,6 +94,9 @@ export function PreferencesDialog({
       nudgeMm: Number(nudgeMm),
       ocrAutoStart: autoStart,
       ocrWriteOnSave: writeOnSave,
+      theme,
+      // 没改过的用原来那一份（下面按是不是同一个值挑出改过的）
+      shortcuts: sameShortcuts(shortcuts, settings.shortcuts) ? settings.shortcuts : shortcuts,
     };
     const patch = Object.fromEntries(
       (Object.keys(next) as (keyof AppSettings)[])
@@ -75,6 +107,12 @@ export function PreferencesDialog({
     if (wrong) {
       setTab('edit');
       setProblem(format(t.preferences.invalid[wrong], SETTING_RANGES[wrong]));
+      return;
+    }
+    // 主进程不认的样子会让整个 patch 都存不进去，先在这儿查
+    if (patch.shortcuts && invalidShortcuts(patch.shortcuts)) {
+      setTab('shortcuts');
+      setProblem(format(t.preferences.saveFailed, { reason: t.preferences.shortcutsTooMany }));
       return;
     }
     const nextGrid = checkGrid(spacing, subdivisions);
@@ -88,7 +126,7 @@ export function PreferencesDialog({
       nextGrid.spacing !== grid.spacing || nextGrid.subdivisions !== grid.subdivisions;
     if (Object.keys(patch).length === 0) {
       if (gridChanged) onGridSaved(nextGrid);
-      onClose();
+      close();
       return;
     }
     setBusy(true);
@@ -96,7 +134,7 @@ export function PreferencesDialog({
     try {
       onSaved(await host.set(patch));
       if (gridChanged) onGridSaved(nextGrid);
-      onClose();
+      close();
     } catch (error) {
       setProblem(format(t.preferences.saveFailed, { reason: describeError(error) }));
     } finally {
@@ -113,10 +151,14 @@ export function PreferencesDialog({
       ref={dialog}
       className="mg-dialog mg-template-dialog mg-preferences-dialog"
       aria-label={t.preferences.title}
-      onKeyDown={(event) => event.stopPropagation()}
+      onKeyDown={(event) => {
+        if (holdsBrowserShortcut(event)) event.preventDefault();
+        event.stopPropagation();
+      }}
       onCancel={(event) => {
         event.preventDefault();
-        if (!busy) onClose();
+        if (cancelCapture.current) cancelCapture.current();
+        else if (!busy) close();
       }}
     >
       <header className="mg-dialog-title">{t.preferences.title}</header>
@@ -143,7 +185,18 @@ export function PreferencesDialog({
             ))}
           </div>
           <div className="mg-preferences-page" role="tabpanel">
-            {tab === 'edit' ? (
+            {tab === 'general' ? (
+              <GeneralSettings
+                theme={theme}
+                disabled={busy}
+                onChange={(next) => {
+                  setTheme(next);
+                  onPreviewTheme?.(next);
+                }}
+              />
+            ) : tab === 'print' && printerMemory ? (
+              <PrinterSettings host={printerMemory} />
+            ) : tab === 'edit' ? (
               <>
                 <label className="mg-preferences-row">
                   <span>{t.preferences.historyLimit}</span>
@@ -215,6 +268,13 @@ export function PreferencesDialog({
               </>
             ) : tab === 'templates' && templateLibrary ? (
               <TemplateFolderSettings library={templateLibrary} />
+            ) : tab === 'shortcuts' ? (
+              <ShortcutEditor
+                value={shortcuts}
+                onChange={setShortcuts}
+                disabled={busy}
+                cancelRef={cancelCapture}
+              />
             ) : (
               <>
                 <label className="mg-preferences-check">
@@ -254,7 +314,7 @@ export function PreferencesDialog({
           </p>
         ) : null}
         <footer className="mg-dialog-actions">
-          <button type="button" disabled={busy} onClick={onClose}>
+          <button type="button" disabled={busy} onClick={close}>
             {t.preferences.cancel}
           </button>
           <button type="submit" disabled={busy}>
@@ -263,6 +323,22 @@ export function PreferencesDialog({
         </footer>
       </form>
     </dialog>
+  );
+}
+
+/** 两份快捷键记录一样不一样（键的先后不算）。 */
+function sameShortcuts(a: ShortcutSettings, b: ShortcutSettings): boolean {
+  const commands = Object.keys(a);
+  return (
+    commands.length === Object.keys(b).length &&
+    commands.every((command) => {
+      const combos = b[command];
+      return (
+        combos !== undefined &&
+        combos.length === a[command]!.length &&
+        combos.every((combo, index) => combo === a[command]![index])
+      );
+    })
   );
 }
 

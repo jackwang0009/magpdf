@@ -107,6 +107,8 @@ export type {
   HostNotice,
   PasswordHost,
   PasswordRequest,
+  PrinterMemoryHost,
+  PrinterRecord,
   RecentDocument,
   RecentHost,
   RecoverableDocument,
@@ -114,4 +116,4 @@ export type {
   RegionImage,
 } from './shell/editorHost';
 export { DEFAULT_SETTINGS } from './settings';
-export type { AppSettings, SettingsHost } from './settings';
+export type { AppSettings, SettingsHost, ShortcutSettings } from './settings';

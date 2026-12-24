@@ -1071,7 +1071,9 @@ describe('属性面板：内容组', () => {
     act(() => button(view)!.click());
     expect(calls).toHaveLength(2);
     act(() => calls[1]!.feedback!.done!({ count: 5 }));
-    expect(editorStore.getState().statusMessage?.text).toBe(format(t.form.exploded, { n: 5 }));
+    expect(editorStore.getState().statusMessage?.text).toBe(
+      format(t.form.exploded, { n: 5, undo: '（Ctrl+Z 撤销）' }),
+    );
   });
 
   it('只能叠加内容的页上的内容组：按钮是灰的，点了没反应', async () => {

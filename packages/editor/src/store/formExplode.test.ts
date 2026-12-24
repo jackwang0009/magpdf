@@ -143,7 +143,9 @@ describe('拆开内容组：进度和结果', () => {
     expect(store.getState().statusMessage?.text).toBe(
       '已拆开内容组：5 个对象可以单独修改（Ctrl+Z 撤销）',
     );
-    expect(store.getState().statusMessage?.text).toBe(format(t.form.exploded, { n: 5 }));
+    expect(store.getState().statusMessage?.text).toBe(
+      format(t.form.exploded, { n: 5, undo: '（Ctrl+Z 撤销）' }),
+    );
     expect(store.getState().statusMessage?.tone).toBeUndefined();
   });
 

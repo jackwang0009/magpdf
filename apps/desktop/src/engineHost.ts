@@ -4,6 +4,7 @@ import { EngineSession, editorStore } from '@magpdf/editor';
 import type {
   AppSettings,
   PasswordRequest,
+  PrinterRecord,
   RecentDocument,
   RecoverableDocument,
 } from '@magpdf/editor';
@@ -165,6 +166,9 @@ export function createEngineHost(): EngineSession | null {
     // 打印校准页也是任务进程里的任务；量过之后只记打印偏移（记着的纸张不动）
     calibratePrint: (params) => invoke<number | null>('print_calibrate', { params }),
     rememberPrinterOffset: (params) => invoke('printer_remember_offset', { params }),
+    // 偏好设置“打印”页：记着偏移、纸张的打印机列一遍、删掉一台（改偏移用上面那条）
+    printerMemories: () => invoke<PrinterRecord[]>('printer_memories'),
+    forgetPrinter: (printer) => invoke<PrinterRecord[]>('printer_forget', { printer }),
     // 导出为图片也是任务进程里的任务；存到哪里由主进程弹对话框问，返回 null 是用户取消了。“打开文件夹”同样只给
     // 任务编号，路径一直在主进程里
     exportImages: (params) => invoke<ExportImagesStarted | null>('export_images', { params }),

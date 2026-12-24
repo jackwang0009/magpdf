@@ -3,8 +3,16 @@
  * 控件由 V12 起逐步加入；颜色与尺寸的唯一出处是 tokens.ts。
  */
 
-export { palette, metrics, fontFamily, monoFontFamily } from './tokens';
-export type { PaletteKey, MetricKey } from './tokens';
+export {
+  palette,
+  themes,
+  themeNames,
+  DEFAULT_THEME,
+  metrics,
+  fontFamily,
+  monoFontFamily,
+} from './tokens';
+export type { Palette, PaletteKey, MetricKey, ThemeName } from './tokens';
 export { themeCssVariables, applyTheme, cssVar } from './theme';
 export { Icon, iconNames } from './icons';
 export type { IconName, IconProps } from './icons';

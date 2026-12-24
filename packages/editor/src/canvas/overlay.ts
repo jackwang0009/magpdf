@@ -1,5 +1,6 @@
 import type { ShapeKind } from '@magpdf/protocol';
 import { fontFamily, metrics, palette } from '@magpdf/ui';
+import type { Palette } from '@magpdf/ui';
 import type { GridLine } from '../document/grid';
 import { inflateRect } from '../geometry';
 import type { Point, Rect, Size } from '../geometry';
@@ -14,6 +15,11 @@ import { rulerTicks } from './rulers';
  * 这里只画，不算：场景由 CanvasController 组装。
  */
 export interface OverlayScene {
+  /**
+   * 界面现在这一档灰度的颜色（不给时按默认）：标尺、帧时间、滚动条用它。画在纸面上的标记（字段框、编组外框、
+   * 缩放框、选框这些）固定用默认那套，跟着灰度变浅在白纸上会看不清。
+   */
+  readonly colors?: Palette;
   readonly viewport: Size;
   readonly devicePixelRatio: number;
   readonly rulers: boolean;
@@ -363,7 +369,8 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, scene: OverlayScene):
   }
 
   // 滚动条
-  ctx.fillStyle = palette.textMuted;
+  const colors = scene.colors ?? palette;
+  ctx.fillStyle = colors.textMuted;
   ctx.globalAlpha = 0.45;
   if (scene.scrollbars.vertical) roundRect(ctx, scene.scrollbars.vertical, 3);
   if (scene.scrollbars.horizontal) roundRect(ctx, scene.scrollbars.horizontal, 3);
@@ -377,11 +384,11 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, scene: OverlayScene):
     const width = ctx.measureText(scene.statsText).width + 12;
     const x = viewport.width - offset - 8;
     const y = viewport.height - offset - 8;
-    ctx.fillStyle = palette.shell;
+    ctx.fillStyle = colors.shell;
     ctx.globalAlpha = 0.85;
     ctx.fillRect(x - width, y - 18, width, 18);
     ctx.globalAlpha = 1;
-    ctx.fillStyle = palette.text;
+    ctx.fillStyle = colors.text;
     ctx.fillText(scene.statsText, x - 6, y - 3);
   }
   ctx.restore();
@@ -391,16 +398,17 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, scene: OverlayScene):
 
 function drawRulers(ctx: CanvasRenderingContext2D, scene: OverlayScene): void {
   const { viewport } = scene;
-  ctx.fillStyle = palette.panel;
+  const colors = scene.colors ?? palette;
+  ctx.fillStyle = colors.panel;
   ctx.fillRect(0, 0, viewport.width, RULER);
   ctx.fillRect(0, 0, RULER, viewport.height);
-  ctx.fillStyle = palette.separator;
+  ctx.fillStyle = colors.separator;
   ctx.fillRect(0, RULER - 1, viewport.width, 1);
   ctx.fillRect(RULER - 1, 0, 1, viewport.height);
 
   ctx.font = `${metrics.fontSizeSmall - 2}px ${fontFamily}`;
-  ctx.fillStyle = palette.textMuted;
-  ctx.strokeStyle = palette.rulerTick;
+  ctx.fillStyle = colors.textMuted;
+  ctx.strokeStyle = colors.rulerTick;
   ctx.lineWidth = 1;
 
   // 水平标尺
@@ -431,7 +439,7 @@ function drawRulers(ctx: CanvasRenderingContext2D, scene: OverlayScene): void {
     ctx.moveTo(x, 0);
     ctx.lineTo(x, RULER);
     ctx.stroke();
-    ctx.strokeStyle = palette.rulerTick;
+    ctx.strokeStyle = colors.rulerTick;
   }
   ctx.restore();
 
@@ -473,7 +481,7 @@ function drawRulers(ctx: CanvasRenderingContext2D, scene: OverlayScene): void {
   ctx.restore();
 
   // 左上角
-  ctx.fillStyle = palette.panel;
+  ctx.fillStyle = colors.panel;
   ctx.fillRect(0, 0, RULER, RULER);
 }
 

@@ -341,6 +341,8 @@ describe('“解散组件”的入口', () => {
     expect(engine.transport.sent(METHOD.COMP_DISSOLVE)).toEqual([
       { docId: 1, baseVersion: 0, ids: [2] },
     ]);
-    expect(editorStore.getState().statusMessage?.text).toBe(format(t.dissolve.done, { n: 1 }));
+    expect(editorStore.getState().statusMessage?.text).toBe(
+      format(t.dissolve.done, { n: 1, undo: '，Ctrl+Z 撤销' }),
+    );
   });
 });

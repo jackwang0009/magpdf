@@ -45,12 +45,6 @@ export const tools: readonly ToolSpec[] = [
 /** v1.0 工具栏显示的工具 */
 export const v1Tools: readonly ToolSpec[] = tools.filter((tool) => tool.v1_0);
 
-/** 按快捷键查工具（不区分大小写）。 */
-export function toolForKey(key: string): ToolSpec | undefined {
-  const upper = key.toUpperCase();
-  return tools.find((tool) => tool.key === upper);
-}
-
 export function toolSpec(id: ToolId): ToolSpec {
   const spec = tools.find((tool) => tool.id === id);
   if (!spec) throw new Error(`未知工具 ${id}`);
@@ -62,7 +56,7 @@ export function toolLabel(id: ToolId): string {
   return t.tools[id];
 }
 
-/** 工具提示：`选择（V）` */
-export function toolTooltip(id: ToolId): string {
-  return format(t.toolTip, { label: toolLabel(id), key: toolSpec(id).key });
+/** 工具提示：`选择（V）`；`key` 是现在的快捷键（默认的见 `tools`），没有时只写名字。 */
+export function toolTooltip(id: ToolId, key: string | undefined): string {
+  return key ? format(t.toolTip, { label: toolLabel(id), key }) : toolLabel(id);
 }

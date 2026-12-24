@@ -1,8 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Icon } from '@magpdf/ui';
 import { format, t } from '../i18n';
+import { useEditorStore } from '../store/editorStore';
 import type { CommandId } from '../tools/shortcuts';
-import { defaultShortcutMap } from '../tools/shortcuts';
+import { keyHint } from '../tools/userShortcuts';
 import type { RecentDocument } from './editorHost';
 import { recentFullPath, splitFolder, useRecentDocuments } from './recentDocuments';
 import { formatRecentTime } from './recentTime';
@@ -21,6 +22,7 @@ interface Loaded {
 export function StartPage() {
   const commands = useShellCommands();
   const recents = useRecentDocuments();
+  const shortcutMap = useEditorStore((s) => s.shortcutMap);
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [opening, setOpening] = useState<ReadonlySet<string>>(() => new Set());
   // 只认最后一次发出去的：去掉、重读以后，先前的旧结果不能盖回来
@@ -85,7 +87,7 @@ export function StartPage() {
       type="button"
       ref={primary ? openButton : null}
       className={`mg-option-button${primary ? ' mg-primary' : ''}`}
-      title={`${label}（${defaultShortcutMap.comboFor(command)}）`}
+      title={`${label}${keyHint(shortcutMap, command, t.shortcuts.inBrackets)}`}
       disabled={opening.size > 0}
       onClick={() => commands.run(command)}
     >

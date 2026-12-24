@@ -706,7 +706,7 @@
 .mg-props-readonly > svg {
   flex: none;
   margin-top: 2px;
-  color: var(--mg-accent);
+  color: var(--mg-accent-text);
 }
 .mg-props-head {
   display: flex;
@@ -722,7 +722,7 @@
   height: 30px;
   border-radius: 5px;
   background: color-mix(in srgb, var(--mg-accent) 18%, var(--mg-panel));
-  color: color-mix(in srgb, var(--mg-accent) 75%, var(--mg-text));
+  color: color-mix(in srgb, var(--mg-accent-text) 75%, var(--mg-text));
 }
 .mg-props-identity {
   min-width: 0;
@@ -884,7 +884,7 @@
   padding: 0;
   border: 0;
   background: none;
-  color: var(--mg-accent);
+  color: var(--mg-accent-text);
   cursor: pointer;
 }
 .mg-props-hint {
@@ -1117,7 +1117,7 @@
   background: var(--mg-control-active);
 }
 .mg-font-option.mg-selected {
-  color: var(--mg-accent);
+  color: var(--mg-accent-text);
   font-weight: 600;
 }
 /* 许可不允许嵌入的字体：置灰，不能选 */
@@ -1377,7 +1377,7 @@
 }
 .mg-layer-toggle.mg-locked,
 .mg-layer.mg-on .mg-layer-type {
-  color: var(--mg-accent);
+  color: var(--mg-accent-text);
 }
 .mg-layer-locked,
 .mg-layer-hidden {
@@ -1541,7 +1541,7 @@ button.mg-layer-fold:hover {
 .mg-page-flag {
   display: inline-flex;
   align-items: center;
-  color: var(--mg-accent);
+  color: var(--mg-accent-text);
 }
 .mg-page-flag.mg-busy {
   animation: mg-page-busy 1.2s ease-in-out infinite;
@@ -1636,7 +1636,7 @@ button.mg-history-step:not(:disabled):hover {
   padding: 0 4px;
   border: 1px solid var(--mg-accent);
   border-radius: 3px;
-  color: var(--mg-accent);
+  color: var(--mg-accent-text);
   font-size: var(--mg-font-size-small);
   line-height: 14px;
 }
@@ -1823,7 +1823,7 @@ button.mg-history-step:not(:disabled):hover {
 }
 .mg-doc-banner > svg {
   flex: none;
-  color: var(--mg-accent);
+  color: var(--mg-accent-text);
 }
 /* 提示条的底色和按钮边框一样深，边框看不出来：填上底色，免得按钮像一句话 */
 .mg-doc-banner .mg-option-button {
@@ -2209,7 +2209,7 @@ button.mg-history-step:not(:disabled):hover {
 }
 .mg-new-group:has(input:checked) {
   background: var(--mg-cell-background);
-  color: var(--mg-accent);
+  color: var(--mg-accent-text);
 }
 .mg-new-group:has(input:focus-visible) {
   outline: 2px solid var(--mg-accent);
@@ -2903,7 +2903,7 @@ button.mg-history-step:not(:disabled):hover {
 }
 .mg-preferences-tabs button[aria-selected='true'] {
   background: var(--mg-cell-background);
-  color: var(--mg-accent);
+  color: var(--mg-accent-text);
 }
 .mg-preferences-page {
   display: flex;
@@ -2978,6 +2978,173 @@ button.mg-history-step:not(:disabled):hover {
   min-width: 0;
   color: var(--mg-text-muted);
   font-size: var(--mg-font-size-small);
+}
+/* “常规”页：界面灰度四个小色块 */
+.mg-preferences-themes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  margin: 0;
+  padding: 0;
+  border: none;
+}
+.mg-preferences-themes legend {
+  margin-bottom: 8px;
+  padding: 0;
+}
+.mg-preferences-themes label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.mg-preferences-themes input {
+  margin: 0;
+  accent-color: var(--mg-accent);
+}
+.mg-preferences-swatch {
+  width: 28px;
+  height: 18px;
+  border: 1px solid var(--mg-text-muted);
+  border-radius: 3px;
+}
+/* “打印”页：记着的打印机一行一台 */
+.mg-preferences-printers {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+}
+.mg-preferences-printers th {
+  padding: 0 6px 4px 0;
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
+  font-weight: normal;
+  text-align: left;
+}
+.mg-preferences-printers td {
+  overflow: hidden;
+  padding: 3px 6px 3px 0;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+/* “删除”那一格放得下整个按钮，不出省略号 */
+.mg-preferences-printers td:last-child {
+  overflow: visible;
+  padding-right: 0;
+}
+.mg-preferences-printers input {
+  box-sizing: border-box;
+  width: 100%;
+  height: var(--mg-row-height);
+  padding: 0 4px;
+  border: 1px solid var(--mg-line);
+  border-radius: 3px;
+  background: var(--mg-cell-background);
+  color: var(--mg-text);
+  font: inherit;
+  color-scheme: dark;
+}
+.mg-preferences-printers col.mg-preferences-printer-paper {
+  width: 80px;
+}
+.mg-preferences-printers col.mg-preferences-printer-offset {
+  width: 68px;
+}
+.mg-preferences-printers col.mg-preferences-printer-remove {
+  width: 48px;
+}
+/* “快捷键”页：上面搜索和全部恢复默认，下面按菜单分组的命令表，自己滚动 */
+.mg-shortcut-toolbar input {
+  flex: 1;
+  width: auto;
+}
+.mg-shortcut-list {
+  max-height: 50vh;
+  overflow-y: auto;
+}
+.mg-shortcut-list h3 {
+  margin: 8px 0 4px;
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
+  font-weight: 600;
+}
+.mg-shortcut-list section:first-of-type h3 {
+  margin-top: 0;
+}
+.mg-shortcut-list ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.mg-shortcut-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-height: var(--mg-row-height);
+  padding: 2px 4px 2px 0;
+}
+.mg-shortcut-name {
+  width: 140px;
+}
+.mg-shortcut-keys {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+.mg-shortcut-key {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 4px;
+  border: 1px solid var(--mg-line);
+  border-radius: 3px;
+  background: var(--mg-cell-background);
+}
+.mg-shortcut-key kbd {
+  font: inherit;
+}
+.mg-shortcut-remove {
+  display: inline-flex;
+  padding: 2px;
+  border: none;
+  background: transparent;
+  color: var(--mg-text-muted);
+}
+.mg-shortcut-none,
+.mg-shortcut-fixed {
+  color: var(--mg-text-muted);
+}
+.mg-shortcut-row.mg-fixed .mg-shortcut-name,
+.mg-shortcut-row.mg-fixed kbd {
+  color: var(--mg-text-muted);
+}
+.mg-shortcut-actions {
+  display: flex;
+  gap: 4px;
+}
+.mg-shortcut-capture {
+  box-sizing: border-box;
+  width: 170px;
+  height: var(--mg-row-height);
+  padding: 0 6px;
+  border: 1px solid var(--mg-accent);
+  border-radius: 3px;
+  background: var(--mg-cell-background);
+  color: var(--mg-text);
+  font: inherit;
+  font-size: var(--mg-font-size-small);
+}
+.mg-shortcut-message {
+  display: flex;
+  flex-basis: 100%;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--mg-font-size-small);
+}
+.mg-shortcut-problem {
+  color: var(--mg-danger);
 }
 /* 双击参考线弹的小框 */
 .mg-guide-dialog {
