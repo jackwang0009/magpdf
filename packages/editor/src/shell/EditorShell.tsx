@@ -108,6 +108,7 @@ import { PrintDialog } from './PrintDialog';
 import { SeamDeleteDialog } from './SeamDeleteDialog';
 import { SplitDialog } from './SplitDialog';
 import type { PageSize } from './splitGrid';
+import { storedStatus } from './templateCheckRows';
 import { NewPdfDialog, StoreTemplateDialog, TemplateLibraryDialog } from './TemplateDialogs';
 import type { TemplateGroup } from './TemplateBrowserDialog';
 import { Toolbar, ToolbarSwatches } from './Toolbar';
@@ -1467,7 +1468,8 @@ export function EditorShell({
               onClose={() => setTemplateDialog(null)}
               onStored={(entry, folder) => {
                 lastTemplateFolder.current = folder;
-                store.getState().setStatusMessage(format(t.templates.saved, { name: entry.name }));
+                const { text, tone } = storedStatus(entry);
+                store.getState().setStatusMessage(text, tone);
                 setTemplateDialog(null);
               }}
             />

@@ -2088,6 +2088,82 @@ button.mg-history-step:not(:disabled):hover {
   background: var(--mg-accent);
   color: #fff;
 }
+/* “存储为模板”字段下面的检查（《交互设计》6.2）：一行一项，前面是记号 */
+.mg-template-checks {
+  margin: 0 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--mg-line);
+}
+.mg-template-checks h3 {
+  margin: 0 0 6px;
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
+  font-weight: normal;
+}
+.mg-template-checks ul {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.mg-template-checks li {
+  display: grid;
+  grid-template-columns: 16px 1fr;
+  align-items: start;
+  gap: 6px;
+}
+.mg-template-checks p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.mg-template-checks p + p,
+.mg-template-checks button {
+  margin-top: 2px;
+}
+.mg-template-checks button {
+  height: var(--mg-row-height);
+}
+.mg-check-mark {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  margin-top: 1px;
+}
+[data-state='ok'] > .mg-check-mark {
+  color: var(--mg-success);
+}
+[data-state='warn'] > .mg-check-mark {
+  color: var(--mg-search-highlight);
+}
+[data-state='info'] > .mg-check-mark::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--mg-text-muted);
+}
+[data-state='busy'] > .mg-check-mark::before {
+  content: '';
+  box-sizing: border-box;
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--mg-line);
+  border-top-color: var(--mg-accent);
+  border-radius: 50%;
+  animation: mg-check-spin 0.8s linear infinite;
+}
+@keyframes mg-check-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-state='busy'] > .mg-check-mark::before {
+    animation: none;
+  }
+}
 /* 新建、模板库（《交互设计》6.1）：左边分组，右边是这一组的内容 */
 .mg-template-browser {
   width: 780px;

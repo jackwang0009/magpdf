@@ -749,6 +749,45 @@ export const zhCN = {
     replace: '换掉原来的',
     destination: '存到',
     destinationMine: '我的模板',
+    /** 存储为模板以后状态栏上的话：存之前写了识别文字层时；写不成时另外弹提示 */
+    savedWithLayers: '已存储模板「{name}」，写入了 {n} 页的文字层',
+    layersFailed: '存模板时没能写入识别文字层：{reason}。模板照样存了。',
+    /** “存储为模板”对话框下面的检查（《交互设计》6.2）：只提示，不拦着存 */
+    check: {
+      title: '检查',
+      /** 每一行前面记号的说法（读屏、悬停） */
+      states: { busy: '在查', ok: '没问题', warn: '要注意', info: '说明' },
+      /** 页码；多于 8 页时只写前 3 页和总数，悬停说明里是全部 */
+      pages: '第 {pages} 页',
+      manyPages: '第 {pages}…等 {n} 页',
+      /** 字体名；多于 6 款时只写前 6 款和总数，悬停说明里是全部 */
+      manyFonts: '{fonts} 等 {n} 款',
+      listSeparator: '、',
+      checkingPages: '正在检查页面…（{done} / {total}）',
+      pagesEditable: '每一页都能修改',
+      pagesAddOnly: '{pages}原有的内容不能改，只能往上添加',
+      pagesViewOnly: '{pages}只能查看',
+      checkingScans: '正在看有没有扫描页…',
+      scansDone: '扫描页的文字已经识别，会一起存进模板',
+      scansNotWritten: '扫描页的文字识别好了，但偏好设置里关掉了“保存时写入文字层”，不会存进模板',
+      /** 只能查看的页、不许修改的文档写不进文字层：`blocked` 是哪几页、为什么 */
+      scansBlocked: '{blocked}（识别出的文字写不进模板）',
+      scansMissing: '{pages}是扫描页，文字还没有识别，存成模板后搜不到、复制不了',
+      recognize: '识别这几页',
+      recognizing: '正在识别…（{done} / {total}）',
+      recognizeFailed: '{pages}识别失败：{reason}',
+      checkingFonts: '正在检查字体…',
+      fontsMissing: '这台电脑上没有、文档里也没带的字体：{fonts}。显示用的是替代字体',
+      fontsSubsetElsewhere:
+        '只带了用到的字：{fonts}。这台电脑上也没有这些字体，改字时会换成别的字体',
+      fontsSubsetLocal:
+        '只带了用到的字：{fonts}。这台电脑上有，改字没问题；别的电脑上没装的话，改字时会换成别的字体',
+      fontsFine: '字体没有问题',
+      checkingLocks: '正在检查锁定的对象…',
+      locked: '锁定了 {n} 个对象，从模板新建后它们不能被选中、修改',
+      nothingLocked: '没有锁定的对象。抬头、Logo 这类固定内容可以在图层面板里锁定',
+      failed: '没查成：{reason}',
+    },
     /** 共享模板的卡片 */
     locked: '有打开密码',
     broken: '打不开',

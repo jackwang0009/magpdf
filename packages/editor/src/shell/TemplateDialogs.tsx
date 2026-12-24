@@ -6,6 +6,7 @@ import { useEffect, useId, useState } from 'react';
 import { describeError } from '../engine/transport';
 import { format, t } from '../i18n';
 import type {
+  StoredTemplate,
   TemplateEntry,
   TemplateFolder,
   TemplateHost,
@@ -14,6 +15,7 @@ import type {
 import { TemplateBrowserDialog } from './TemplateBrowserDialog';
 import type { TemplateGroup } from './TemplateBrowserDialog';
 import { categoriesOf } from './templateCatalog';
+import { TemplateChecks } from './TemplateChecks';
 import { TemplateDialog } from './TemplateDialog';
 
 /**
@@ -67,7 +69,7 @@ function findSame(
 
 /**
  * 存储为模板：名称、分类（能挑已有的，也能填新的）；有共享文件夹时多一项“存到”。同一处已经有同名同分类的，写一句
- * “已经有「X」了”，勾上“换掉原来的”才能存。
+ * “已经有「X」了”，勾上“换掉原来的”才能存。字段下面的检查见 {@link TemplateChecks}。
  */
 export function StoreTemplateDialog({
   templates,
@@ -83,7 +85,7 @@ export function StoreTemplateDialog({
   /** 默认存到哪里：上次选的共享文件夹编号；null 是“我的模板” */
   readonly initialFolder?: string | null | undefined;
   /** `folder` 是存到了哪里（下次默认还是它） */
-  readonly onStored: (entry: TemplateEntry, folder: string | null) => void;
+  readonly onStored: (entry: StoredTemplate, folder: string | null) => void;
   readonly onClose: () => void;
 }) {
   const ids = useId();
@@ -239,6 +241,7 @@ export function StoreTemplateDialog({
             </label>
           ) : null}
         </div>
+        <TemplateChecks documentId={documentId} />
         {problem ? (
           <p className="mg-template-error" role="alert">
             {problem}

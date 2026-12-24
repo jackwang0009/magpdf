@@ -533,14 +533,15 @@ export interface TemplateHost {
    */
   create(source: NewDocumentSource): Promise<void>;
   /**
-   * 把这份文档存成模板。分类和名称在那个地方已经有了时，`options.replace` 为真就换掉它，否则拒绝。
+   * 把这份文档存成模板。分类和名称在那个地方已经有了时，`options.replace` 为真就换掉它，否则拒绝。偏好设置
+   * “保存时写入文字层”开着时，存之前照保存那样把认好的识别文字写进文档。
    */
   store(
     documentId: string,
     name: string,
     category: string,
     options?: StoreTemplateOptions,
-  ): Promise<TemplateEntry>;
+  ): Promise<StoredTemplate>;
   /** 管理模板。宿主没有这一项时，管理的菜单项、卡片的右键菜单、“共享模板”分组都不出现。 */
   readonly library?: TemplateLibraryHost;
   /**
@@ -581,6 +582,14 @@ export interface StoreTemplateOptions {
   readonly folder?: string | null;
   /** 那个地方已经有同分类同名的：换掉它 */
   readonly replace?: boolean;
+}
+
+/** 存进模板库的那一个模板，外加存之前写识别文字层的结果（没有要写的时两项都没有）。 */
+export interface StoredTemplate extends TemplateEntry {
+  /** 写了几页识别文字层 */
+  readonly writtenLayers?: number;
+  /** 有页写不进去（只能查看的页、不许修改的文档）：哪几页、为什么，可以直接显示 */
+  readonly skippedLayers?: string;
 }
 
 export type StampKind = Exclude<ImageKind, 'image'>;

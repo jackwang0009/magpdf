@@ -126,6 +126,26 @@ export interface PageFontList {
   readonly fonts: readonly DocumentFont[];
 }
 
+/**
+ * 一页原有的内容能不能改（保真校验的结论，方案 2.3）：`full` 能改；`addOnly` 不能改、只能往上添加；`viewOnly` 连添加
+ * 都不行。
+ */
+export interface PageEditability {
+  /** 页序号 */
+  readonly page: number;
+  readonly editable: 'full' | 'addOnly' | 'viewOnly';
+}
+
+/** 一页的对象上记着的事（存为模板时的检查用）。 */
+export interface PageObjectMarks {
+  /** 页序号 */
+  readonly page: number;
+  /** 锁定了几个对象：只数存得进文件的锁定，套打底图不算，锁着的组按里面的对象数 */
+  readonly locked: number;
+  /** 有没有识别文字层 */
+  readonly textLayer: boolean;
+}
+
 /** 改普通文字对象的字体、字号：至少给一样，两样都给时算一步。 */
 export interface TextFontChange {
   readonly font?: FontChoice;
@@ -367,6 +387,16 @@ export interface DocumentEditor {
    * 样子。等的时候被删掉的页不问，也不在结果里；文档关了、引擎在重启、问的页一页都不在了时拒绝。
    */
   documentFonts?(pages: readonly number[]): Promise<readonly PageFontList[]>;
+  /**
+   * 这几页（页序号）原有的内容能不能改（`fidelity.check`，没校验过的现在校验）：每页一项。只读，规矩同
+   * {@link documentFonts}。
+   */
+  checkFidelity?(pages: readonly number[]): Promise<readonly PageEditability[]>;
+  /**
+   * 这几页（页序号）锁定了几个对象、有没有识别文字层（`obj.list`）：每页一项。只读，规矩同 {@link documentFonts}。
+   * 读到的对象不放进界面，几百页的文档也不用都留在内存里。
+   */
+  objectMarks?(pages: readonly number[]): Promise<readonly PageObjectMarks[]>;
   /**
    * 改普通文字对象的字体、字号（`edit.setTextFont`，文字内容、位置、颜色不变）。文本组件的字体在组件参数里，
    * 用 {@link updateComponent}。不能改的（文字不能编辑、字体不许嵌入、字体里缺字）由 `feedback.failed` 说明原因；

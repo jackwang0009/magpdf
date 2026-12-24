@@ -236,4 +236,77 @@ describe('外壳：模板', () => {
     expect(fake.stored).toEqual(['shared-a', 'shared-a']);
     expect(store.getState().statusMessage?.text).toBe('已存储模板「提单」');
   });
+
+  it('存模板之前写了文字层：状态栏说写了几页，有页没写进去时用警告的样子', async () => {
+    const fake = host([], ['engine-1']);
+    const templates = fake.editorHost.templates!;
+    const editorHost: EditorHost = {
+      ...fake.editorHost,
+      templates: {
+        ...templates,
+        store: async (documentId, name, category) => ({
+          ...(await templates.store(documentId, name, category)),
+          writtenLayers: 2,
+          skippedLayers: '第 3 页：改不了（识别文字层没有写进去）',
+        }),
+      },
+    };
+    const store = editorStore;
+    store.getState().openDocument({
+      id: 'engine-1',
+      name: '提单.pdf',
+      dirty: false,
+      version: 0,
+      pages: [{ index: 0, width: 600, height: 800, objects: [] }],
+    });
+    await mount(editorHost, store);
+    chooseFileMenu('存储为模板…');
+    await settle();
+    const button = [...document.querySelectorAll<HTMLButtonElement>('dialog button')].find(
+      (b) => b.textContent === '存入模板库',
+    )!;
+    await act(async () => button.click());
+    await settle();
+    expect(store.getState().statusMessage).toMatchObject({
+      tone: 'warning',
+      text: '已存储模板「提单」，写入了 2 页的文字层。第 3 页：改不了（识别文字层没有写进去）',
+    });
+  });
+
+  it('编辑模板时按 Ctrl+S 直接存回模板：不开“存储为模板”对话框，不做检查', async () => {
+    const check = vi.fn(() => Promise.resolve([]));
+    const saved: [string, boolean][] = [];
+    const editorHost: EditorHost = {
+      ...host().editorHost,
+      documentEditor: () =>
+        ({
+          checkFidelity: check,
+          documentFonts: check,
+          objectMarks: check,
+        }) as unknown as DocumentEditor,
+      saveDocument: (id, saveAs) => {
+        saved.push([id, saveAs]);
+        return Promise.resolve(true);
+      },
+    };
+    const store = editorStore;
+    store.getState().openDocument({
+      id: 'engine-1',
+      name: '提单.pdf',
+      dirty: true,
+      version: 1,
+      pages: [{ index: 0, width: 600, height: 800, objects: [] }],
+    });
+    store.getState().setTemplate('engine-1', { name: '提单', shared: false });
+    await mount(editorHost, store);
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+    await settle();
+    expect(saved).toEqual([['engine-1', false]]);
+    expect(document.querySelector('dialog')).toBeNull();
+    expect(check).not.toHaveBeenCalled();
+  });
 });

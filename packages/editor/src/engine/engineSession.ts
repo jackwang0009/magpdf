@@ -160,7 +160,9 @@ import type {
   EditFeedback,
   MetaPatch,
   MetaTarget,
+  PageEditability,
   PageFontList,
+  PageObjectMarks,
   PageTransform,
   PathStylePatch,
   ShapeRequest,
@@ -230,6 +232,7 @@ import type {
   SplitGrid,
   SplitHost,
   StampLibrary,
+  StoredTemplate,
   StoreTemplateOptions,
   TemplateEntry,
   TemplateFolder,
@@ -759,11 +762,9 @@ export class EngineSession implements EditorHost {
           // 有打开密码的模板：草稿建好了，问到密码再打开
           if (info) await this.adopt(info);
         },
-        store: async (documentId, name, category, to: StoreTemplateOptions = {}) =>
-          templateEntry(
-            await this.storeAsTemplate(documentId, (docId) =>
-              storeTemplate(docId, name, category, to.folder ?? null, to.replace === true),
-            ),
+        store: (documentId, name, category, to: StoreTemplateOptions = {}) =>
+          this.storeAsTemplate(documentId, (docId) =>
+            storeTemplate(docId, name, category, to.folder ?? null, to.replace === true),
           ),
         ...(options.templateLibrary
           ? { library: this.templateLibrary(options.templateLibrary) }
@@ -1148,11 +1149,14 @@ export class EngineSession implements EditorHost {
    * 保存时自动写入文字层（方案 6.2 第 5 步，偏好设置 `ocrWriteOnSave`）：后台认出的扫描页里，识别完了、识别出了字、
    * 识别之后没改过的，还没有按这次的结果写过文字层的，一起写成一步修改（`ocr.applyLayers`，可以撤销）。
    * 手动识别的普通页面和本来就有文字层的页不写（要写的话点「写入文字层」）。连添加都不行的页不写（写了整批都被
-   * 拒绝）。在保存的那个排队任务里调，前面的修改都已经有了结果。返回写了几页（`layers`）、连添加都不行而没写的
-   * 是哪几页、为什么（`skipped`）；写不成提示原因，照样保存。
+   * 拒绝）。在保存（或者存为模板）的那个排队任务里调，前面的修改都已经有了结果。返回写了几页（`layers`）、连添加都
+   * 不行而没写的是哪几页、为什么（`skipped`）；写不成交给 `failed` 说原因（缺省弹保存时的那一句），照样保存。
    */
   private async writeOcrLayersOnSave(
     document: EngineDocument,
+    failed = (reason: string) => {
+      this.notify('error', format(t.ocr.layerFailedOnSave, { reason }));
+    },
   ): Promise<{ layers: number; skipped: string | null }> {
     const none = { layers: 0, skipped: null };
     const state = this.store.getState();
@@ -1208,7 +1212,7 @@ export class EngineSession implements EditorHost {
           pending.map(({ page }) => page),
         );
       }
-      this.notify('error', format(t.ocr.layerFailedOnSave, { reason: describeError(error) }));
+      failed(describeError(error));
       return { layers: 0, skipped: note };
     }
     for (const { page, result } of pending) page.ocrLayerFrom = result;
@@ -2607,23 +2611,43 @@ export class EngineSession implements EditorHost {
     });
   }
 
-  private storeAsTemplate(
+  /**
+   * 存为模板：排在已经提交的修改后面。存之前照保存那样把认好的识别文字层写进去（`writeOcrLayersOnSave`，一步撤销），
+   * 写不成照样存，存好以后提示原因。
+   */
+  private async storeAsTemplate(
     id: string,
     save: (docId: number) => Promise<HostTemplateEntry>,
-  ): Promise<HostTemplateEntry> {
+  ): Promise<StoredTemplate> {
     const document = this.documents.get(id);
-    if (!document) return Promise.reject(new Error(t.templates.documentUnavailable));
-    const task = document.queue.then(() => {
-      if (document.docId === null || this.documents.get(id) !== document) {
+    if (!document) throw new Error(t.templates.documentUnavailable);
+    let written = { layers: 0, skipped: null as string | null };
+    let failure: string | null = null;
+    const task = document.queue.then(async () => {
+      const docId = document.docId;
+      if (docId === null || this.documents.get(id) !== document) {
         throw new Error(t.templates.documentUnavailable);
       }
-      return save(document.docId);
+      written = await this.writeOcrLayersOnSave(document, (reason) => {
+        failure = reason;
+      });
+      // 写的时候引擎换了的话，手里的编号对不上了
+      if (document.docId !== docId) throw new Error(t.templates.documentUnavailable);
+      return save(docId);
     });
     document.queue = task.then(
       () => undefined,
       () => undefined,
     );
-    return task;
+    const entry = templateEntry(await task);
+    if (failure !== null) {
+      this.notify('error', format(t.templates.layersFailed, { reason: failure }));
+    }
+    return {
+      ...entry,
+      ...(written.layers > 0 ? { writtenLayers: written.layers } : {}),
+      ...(written.skipped !== null ? { skippedLayers: written.skipped } : {}),
+    };
   }
 
   onNotice(listener: (notice: HostNotice) => void): () => void {
@@ -3057,6 +3081,8 @@ export class EngineSession implements EditorHost {
       },
       listFonts: () => this.systemFonts(),
       documentFonts: (pages) => this.documentFonts(id, pages),
+      checkFidelity: (pages) => this.checkFidelity(id, pages),
+      objectMarks: (pages) => this.objectMarks(id, pages),
       setTextFont: (objectId, change, feedback) =>
         on((document) => this.setTextFont(document, objectId, change, feedback)),
       explodeForm: (objectId, feedback) =>
@@ -3696,22 +3722,80 @@ export class EngineSession implements EditorHost {
     documentId: string,
     indexes: readonly number[],
   ): Promise<readonly PageFontList[]> {
-    const document = this.documents.get(documentId);
-    if (!document) throw new Error(t.fonts.documentGone);
-    const wanted = [...new Set(indexes.flatMap((index) => document.pages[index] ?? []))];
-    if (wanted.length === 0) return [];
-    const docId = await this.idleDocId(documentId, document);
-    // 排队期间删掉了的页不问
-    const pages = wanted.filter((page) => document.pages.includes(page));
-    if (pages.length === 0) throw new Error(t.fonts.pagesGone);
+    const query = await this.pagesToQuery(documentId, indexes);
+    if (!query) return [];
+    const { document, docId, pages } = query;
     const params: FontDocumentParams = { docId, pageIds: pages.map((page) => page.pageId) };
     const result = await this.transport.request<FontDocumentResult>(METHOD.FONT_DOCUMENT, params);
     // 问的时候页又挪了位置、删了：页序号按现在的算，删掉了的页不报
     return result.pages.flatMap((entry) => {
-      const page = pages.find((candidate) => candidate.pageId === entry.pageId);
-      const index = page ? document.pages.indexOf(page) : -1;
+      const index = indexNow(document, pages, entry.pageId);
       return index < 0 ? [] : [{ page: index, fonts: entry.fonts }];
     });
+  }
+
+  /**
+   * 这几页原有的内容能不能改（见 {@link DocumentEditor.checkFidelity}）：请引擎校验（校验过的引擎直接用缓存的结论），
+   * 回话以后从快照里读结论。结论另外随 `fidelity.result` 事件记进界面，和后台校验一样。
+   */
+  private async checkFidelity(
+    documentId: string,
+    indexes: readonly number[],
+  ): Promise<readonly PageEditability[]> {
+    const query = await this.pagesToQuery(documentId, indexes);
+    if (!query) return [];
+    const { document, docId, pages } = query;
+    const pageIds = pages.map((page) => page.pageId);
+    const check: FidelityCheckParams = { docId, pageIds };
+    await this.transport.request(METHOD.FIDELITY_CHECK, check);
+    const params: DocSnapshotParams = { docId, pageIds };
+    const snapshot = await this.transport.request<DocSnapshot>(METHOD.DOC_SNAPSHOT, params);
+    return snapshot.pages.flatMap((info) => {
+      const index = indexNow(document, pages, info.pageId);
+      if (index < 0 || info.fidelity === 'pending') return [];
+      const editable = info.fidelity === 'ok' ? 'full' : info.readOnly ? 'viewOnly' : 'addOnly';
+      return [{ page: index, editable }];
+    });
+  }
+
+  /** 这几页锁定了几个对象、有没有识别文字层（见 {@link DocumentEditor.objectMarks}）。一页一页取对象列表。 */
+  private async objectMarks(
+    documentId: string,
+    indexes: readonly number[],
+  ): Promise<readonly PageObjectMarks[]> {
+    const query = await this.pagesToQuery(documentId, indexes);
+    if (!query) return [];
+    const { document, docId, pages } = query;
+    const listed: { page: EnginePage; objects: ObjectSummary[] }[] = [];
+    for (const page of pages) {
+      listed.push({ page, objects: await this.listObjects(docId, page.pageId) });
+    }
+    return listed.flatMap(({ page, objects }) => {
+      const index = document.pages.indexOf(page);
+      if (index < 0) return [];
+      const locked = objects.filter((object) => object.locked && !object.backdrop).length;
+      const textLayer = objects.some((object) => object.ocrText);
+      return [{ page: index, locked, textLayer }];
+    });
+  }
+
+  /**
+   * 按页的只读查询（字体、保真、对象上记着的事）开问之前：页序号在调用时就换成页本身，等这份文档排着的修改都有了
+   * 结果，删掉了的页去掉。一页也没要时返回 null；文档关了、引擎正在重启、要的页一页都不在了时拒绝。
+   */
+  private async pagesToQuery(
+    documentId: string,
+    indexes: readonly number[],
+  ): Promise<{ document: EngineDocument; docId: number; pages: EnginePage[] } | null> {
+    const document = this.documents.get(documentId);
+    if (!document) throw new Error(t.fonts.documentGone);
+    const wanted = [...new Set(indexes.flatMap((index) => document.pages[index] ?? []))];
+    if (wanted.length === 0) return null;
+    const docId = await this.idleDocId(documentId, document);
+    // 排队期间删掉了的页不问
+    const pages = wanted.filter((page) => document.pages.includes(page));
+    if (pages.length === 0) throw new Error(t.fonts.pagesGone);
+    return { document, docId, pages };
   }
 
   /**
@@ -5484,6 +5568,12 @@ function overlayOnlyOf(
   return {
     overlayOnly: { reason: reason ?? '', ...(page.readOnly ? { readOnly: true as const } : {}) },
   };
+}
+
+/** 查询的应答里这个页编号现在是第几页；不是这次问的页、或者问的时候删掉了的是 -1。 */
+function indexNow(document: EngineDocument, asked: readonly EnginePage[], pageId: number): number {
+  const page = asked.find((candidate) => candidate.pageId === pageId);
+  return page ? document.pages.indexOf(page) : -1;
 }
 
 /** 这几个对象在哪几页上（页序号，不重复）。 */
