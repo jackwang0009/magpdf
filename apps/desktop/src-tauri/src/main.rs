@@ -33,6 +33,7 @@ mod template_commands;
 mod template_docs;
 mod template_library;
 mod webview_env;
+mod webview_keys;
 
 use std::fs;
 use std::path::{Path, PathBuf};

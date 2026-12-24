@@ -3,6 +3,7 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 
 import { App } from './App';
+import { blockBrowserMenu } from './browserMenu';
 import { createEngineHost } from './engineHost';
 import { installUiErrorLog } from './uiErrors';
 import './styles.css';
@@ -13,6 +14,8 @@ if (isTauri()) {
     void invoke('log_ui_error', { ...report }).catch(() => undefined);
   });
 }
+
+blockBrowserMenu(window);
 
 const container = document.getElementById('root');
 if (!container) {

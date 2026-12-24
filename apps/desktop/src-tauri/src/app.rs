@@ -119,6 +119,7 @@ use crate::template_library::{
     self, BUILTIN_PREFIX, BuiltinCache, TemplateEntry, TemplateLibrary, valid_builtin_id,
 };
 use crate::webview_env;
+use crate::webview_keys;
 
 /// 界面收引擎事件用的 Tauri 事件名。Tauri 的事件名里不能有点号，所以协议里的事件名放在载荷的 `method` 里。
 pub(crate) const ENGINE_EVENT: &str = "engine-event";
@@ -1893,6 +1894,7 @@ fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
         builder = builder.focused(false);
     }
     let window = builder.build()?;
+    webview_keys::disable_browser_keys(&window);
     // 拖进窗口的 PDF（《用户手册》第 4 节）：只收应用自己的页面发来的，来源和读瓦片的一样。
     dropped_files::attach(&window, origins);
     Ok(())
