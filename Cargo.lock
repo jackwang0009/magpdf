@@ -2175,6 +2175,7 @@ dependencies = [
 name = "magpdf-content"
 version = "0.1.0"
 dependencies = [
+ "brotli-decompressor",
  "flate2",
  "pdfium-sys",
  "serde",

@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use super::filter::{decode_like_pdfium, decode_like_pdfium_checked};
+use super::filter::{content_is_garbled, decode_like_pdfium, decode_like_pdfium_checked};
 use super::lexer::{Lexer, atoi64, atoui, direct_length};
 use super::object::{PdfDict, PdfObject, PdfStreamRef};
 use super::{Error, Result};
@@ -1102,6 +1102,17 @@ impl PdfDocument {
     /// [`crate::pdf::decode_like_pdfium_checked`]）。
     pub fn decode_stream_checked(&self, stream: &PdfStreamRef) -> (Vec<u8>, bool) {
         decode_like_pdfium_checked(
+            &stream.data,
+            self.resolve(stream.dict.get(b"Filter")).as_ref(),
+            self.resolve(stream.dict.get(b"DecodeParms")).as_ref(),
+            &|v| self.resolve(Some(v)),
+        )
+    }
+
+    /// 这条内容流解出来是不是乱码：是的话它所在的页连往上添加内容都不行（加的东西会丢，见
+    /// `filter::content_is_garbled`）。
+    pub fn content_is_garbled(&self, stream: &PdfStreamRef) -> bool {
+        content_is_garbled(
             &stream.data,
             self.resolve(stream.dict.get(b"Filter")).as_ref(),
             self.resolve(stream.dict.get(b"DecodeParms")).as_ref(),

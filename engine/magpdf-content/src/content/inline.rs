@@ -13,6 +13,7 @@
 use super::parser::{
     Element, Obj, StreamParser, dict_get, dict_set, is_line_ending, is_whitespace,
 };
+use crate::pdf::filter::{DecodeParams, brotli_decode_pdfium};
 
 /// 内联图像用了这里定不了界的过滤器。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -307,7 +308,7 @@ fn read_inline_stream(
         return Ok(true);
     }
 
-    let consumed = consumed_by_decoder(&buf[data_start..], &decoder, params)?;
+    let consumed = consumed_by_decoder(&buf[data_start..], &decoder, params, size)?;
     let Some(mut actual) = consumed
         .filter(|n| *n <= i32::MAX as u32)
         .map(|n| n as usize)
@@ -331,11 +332,13 @@ fn read_inline_stream(
     Ok(true)
 }
 
-/// `DecodeInlineStream`：第一个过滤器的解码器用掉了多少字节。`None` 对应 PDFium 的无效偏移。
+/// `DecodeInlineStream`：第一个过滤器的解码器用掉了多少字节。`None` 对应 PDFium 的无效偏移。`size` 是按宽高位深
+/// 算出来的图像数据长度，Brotli 按它预估解出多长。
 fn consumed_by_decoder(
     src: &[u8],
     decoder: &[u8],
     params: Option<&[(Vec<u8>, Obj)]>,
+    size: u32,
 ) -> Result<Option<u32>, InlineUnsupported> {
     let clamp = |n: usize| u32::try_from(n).ok();
     Ok(match decoder {
@@ -357,6 +360,8 @@ fn consumed_by_decoder(
         b"ASCII85Decode" => clamp(a85_consumed(src)),
         b"ASCIIHexDecode" => clamp(hex_consumed(src)),
         b"RunLengthDecode" => run_length_consumed(src).and_then(clamp),
+        // 没有缩写；解不开、预测器失败时没有结果
+        b"BrotliDecode" => brotli_consumed(src, params, size).and_then(clamp),
         b"DCTDecode" | b"CCITTFaxDecode" => {
             return Err(InlineUnsupported {
                 filter: String::from_utf8_lossy(decoder).into_owned(),
@@ -364,6 +369,18 @@ fn consumed_by_decoder(
         }
         _ => None,
     })
+}
+
+/// `BrotliDecode` 用掉的字节数：整条解得开、预测器也反解得了才有。
+fn brotli_consumed(src: &[u8], params: Option<&[(Vec<u8>, Obj)]>, size: u32) -> Option<usize> {
+    let params = DecodeParams::check(|key, default| match params.and_then(|p| dict_get(p, key)) {
+        None => default,
+        Some(Obj::Bool(value)) => i32::from(*value),
+        Some(value) => value.get_integer(),
+    })?;
+    let (decoded, used) = brotli_decode_pdfium(src, size as usize)?;
+    params.apply_predictor(decoded)?;
+    Some(used)
 }
 
 /// `GetAndCheckDecodeParams`。
@@ -686,6 +703,20 @@ mod tests {
         let (object, pos) = run(&data);
         assert_eq!(object, Some(true));
         assert_eq!(&data[pos..], b"\nS");
+    }
+
+    #[test]
+    fn brotli_data_ends_where_the_stream_does() {
+        // 数据里有 "EI "：按 Brotli 流的结尾定界
+        let mut data = b"BI /W 8 /H 1 /BPC 8 /CS /G /F /BrotliDecode ID ".to_vec();
+        data.extend_from_slice(&crate::pdf::filter::brotli_stored(b" EI EI E"));
+        data.extend_from_slice(b"\nEI\nS");
+        let (object, pos) = run(&data);
+        assert_eq!(object, Some(true));
+        assert_eq!(&data[pos..], b"\nS");
+        // 解不开：没有对象
+        let data = b"BI /W 8 /H 1 /BPC 8 /CS /G /F /BrotliDecode ID \x1b\x51 EI S";
+        assert_eq!(run(data).0, Some(false));
     }
 
     #[test]

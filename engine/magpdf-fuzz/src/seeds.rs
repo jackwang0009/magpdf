@@ -139,8 +139,22 @@ pub fn filter_data() -> Vec<Vec<u8>> {
         vec![0x80, 0x0b, 0x60, 0x50, 0x22, 0x0c, 0x0c, 0x85, 0x01],
         text.clone(),
         Vec::new(),
+        // PDFium 测试集 hello_world_brotli 的内容流（BSD-3-Clause），过滤器是 [/ASCII85Decode /BrotliDecode]
+        b")c6U.*/CeGjP!eUoW?7+QLZtts4^Yb+d<AVStLHH+JAcF3W0^A\"r7abEOe*FhG.`aHC8C'9p_mb75CJ9\n\
+          C3rDErhg/+~>"
+            .to_vec(),
     ];
-    let specs: [[u8; 2]; 7] = [[0, 0], [4, 0], [6, 0], [8, 0], [2, 0], [0x80, 4], [0, 1]];
+    // 前两个字节 137、50 选出 [ASCII85, Brotli]，预测器参数取 1（不做预测）
+    let specs: [[u8; 2]; 8] = [
+        [0, 0],
+        [4, 0],
+        [6, 0],
+        [8, 0],
+        [2, 0],
+        [0x80, 4],
+        [0, 1],
+        [137, 50],
+    ];
     specs
         .iter()
         .zip(bodies)

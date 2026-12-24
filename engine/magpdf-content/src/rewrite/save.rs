@@ -945,9 +945,14 @@ mod tests {
 
     #[test]
     fn a_stream_that_was_not_fully_decoded_is_not_rewritten() {
-        // /Filter 里有这边不认得的过滤器（PDFium 没编进 Brotli 时的情况）：手里的“内容”是没解开的数据，
-        // 不能配上 /FlateDecode 写回去。
-        for filter in ["/BrotliDecode", "[/ASCIIHexDecode /BrotliDecode]", "/Crypt"] {
+        // /Filter 里有解不开（这几个字节不是 Brotli 流）、不认得的过滤器：手里的“内容”是没解开的数据，不能配上
+        // /FlateDecode 写回去。
+        for filter in [
+            "/BrotliDecode",
+            "[/ASCIIHexDecode /BrotliDecode]",
+            "[/ASCIIHexDecode /JBIG2Decode]",
+            "/Crypt",
+        ] {
             let stream = format!("<< /Length 4 /Filter {filter} >>\nstream\n7120\nendstream");
             let raw = build(&[(1, CATALOG), (2, PAGES), (3, PAGE), (4, &stream)], "");
             let doc = PdfDocument::load(raw.clone()).unwrap();

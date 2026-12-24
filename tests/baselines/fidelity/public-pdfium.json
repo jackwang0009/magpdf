@@ -590,10 +590,10 @@
    {"page": 2, "editable": false, "reason": "这一页的内容流与别处共用"}
   ]},
   {"path": "hello_world_brotli.pdf", "status": "ok", "pages": [
-   {"page": 1, "editable": false, "reason": "这一页的内容流没能完整解码"}
+   {"page": 1, "editable": true}
   ]},
   {"path": "hello_world_brotli_with_length1.pdf", "status": "ok", "pages": [
-   {"page": 1, "editable": false, "reason": "这一页的内容流没能完整解码"}
+   {"page": 1, "editable": true}
   ]},
   {"path": "hello_world_compressed_stream.pdf", "status": "ok", "pages": [
    {"page": 1, "editable": true}
@@ -671,7 +671,7 @@
    {"page": 1, "editable": true}
   ]},
   {"path": "many_rectangles_brotli.pdf", "status": "ok", "pages": [
-   {"page": 1, "editable": false, "reason": "这一页的内容流没能完整解码"}
+   {"page": 1, "editable": true}
   ]},
   {"path": "marked_content_id.pdf", "status": "ok", "pages": [
    {"page": 1, "editable": true}
@@ -857,7 +857,7 @@
    {"page": 1, "editable": true}
   ]},
   {"path": "rectangles_brotli.pdf", "status": "ok", "pages": [
-   {"page": 1, "editable": false, "reason": "这一页的内容流没能完整解码"}
+   {"page": 1, "editable": true}
   ]},
   {"path": "rectangles_double_flipped.pdf", "status": "ok", "pages": [
    {"page": 1, "editable": true}

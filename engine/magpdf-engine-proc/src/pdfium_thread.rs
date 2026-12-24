@@ -32,6 +32,7 @@ use magpdf_engine::image_component::{ImageAsset, ImageKind, SealPicture, SeamEdg
 use magpdf_engine::ocr_layer::OcrLayer;
 use magpdf_engine::overlay::{self, Base, BaseCut, BasePreview, OverlayError};
 use magpdf_engine::permissions;
+use magpdf_engine::prepare;
 use magpdf_engine::save::{SaveError, write_replacing};
 use magpdf_engine::scan_page::PageKind;
 use magpdf_engine::split::{self, Detected};
@@ -45,7 +46,7 @@ use magpdf_print::barcode::{CheckError, check_page};
 use magpdf_print::layout::{Layout, LayoutError, LayoutInput, layout};
 use magpdf_print::render::{PreviewPlan, RenderStyle, content_outside_printable, render_preview};
 use pdfium_sys::{
-    Bitmap, Document, HiddenObjects, LayerFilter, Library, Matrix, Page, PageGeometry, PageSurface,
+    Bitmap, HiddenObjects, LayerFilter, Library, Matrix, Page, PageGeometry, PageSurface,
     PixelRect, RenderFlags, render_rect, render_rect_filtered,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -2322,7 +2323,7 @@ impl PdfiumState {
         draft: bool,
     ) -> std::result::Result<DocInfo, EngineError> {
         let source = snapshot.unwrap_or(&path);
-        let doc = Document::load_file(self.lib, std::path::Path::new(source), password).map_err(
+        let doc = prepare::open_file(self.lib, std::path::Path::new(source), password).map_err(
             |error| EngineError::Open {
                 error,
                 with_password: password.is_some(),

@@ -8,6 +8,9 @@
  *   引擎在这里中止）→ 往第 2 页也画一个 → 增量保存 → 重开：两页都画得出来。
  * - 三页：第 1、2 页内容末尾悬着没画的矩形（第 2 页还带着 `W`），第 3 页的内容组自己的资源只有字体、借页面的图形状态
  *   和图像。每页画一个小方块 → 前两页只多出这一块、第 3 页内容组那一块不变 → 增量保存 → 重开：和画完时一样。
+ * - Brotli 压缩的两页（`/BrotliDecode`，PDF 2.0 扩展）：第 1 页打开就画得出来（以前整页空白，加的东西重开就没了）；
+ *   第 2 页的数据被截断，解不开，添加被拒绝（3004 带 `readOnly`，说清原因）→ 第 1 页画一个小方块 → 增量保存 → 重开：
+ *   和画完时一样。
  *
  * 先构建发布版（步骤见 smoke.mjs 开头），再运行：
  *   node apps/desktop/e2e/page-guard.mjs
@@ -21,10 +24,12 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { brotliCompressSync } from 'node:zlib';
 import {
   cleanUp,
   connect,
   engineRequest,
+  engineTry,
   invokeTry,
   launchApp,
   parkMouse,
@@ -42,6 +47,7 @@ const work = mkdtempSync(join(tmpdir(), 'magpdf-page-guard-e2e-'));
 const form = join(work, '老单证.pdf');
 const broken = join(work, '坏页.pdf');
 const partial = join(work, '缺类和悬着.pdf');
+const squeezed = join(work, 'brotli.pdf');
 
 /** 按对象（从 1 号起，1 号是目录）拼一份经典交叉引用表的 PDF。 */
 function pdf(objects) {
@@ -121,9 +127,24 @@ const partialBytes = pdf([
   ),
   formStream('Part', '/Resources << /Font << /F1 9 0 R >> >>'),
 ]);
+const squeezedContent = brotliCompressSync(
+  // 引擎命令的坐标从页面左上角起，文字让开后面画方块的左上角
+  Buffer.from('0 0 1 rg 25 50 50 100 re f 0 g BT /F1 30 Tf 40 170 Td (Brotli) Tj ET', 'latin1'),
+).toString('latin1');
+const fontPage = (contents) => page(contents, '/Resources << /Font << /F1 7 0 R >> >>');
+const squeezedBytes = pdf([
+  '<< /Type /Catalog /Pages 2 0 R >>',
+  '<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>',
+  fontPage(4),
+  stream('/Filter /BrotliDecode', squeezedContent),
+  fontPage(6),
+  stream('/Filter /BrotliDecode', squeezedContent.slice(0, 20)),
+  '<< /Type /Font /Subtype /Type1 /BaseFont /Courier-Bold >>',
+]);
 writeFileSync(form, formBytes);
 writeFileSync(broken, brokenBytes);
 writeFileSync(partial, partialBytes);
+writeFileSync(squeezed, squeezedBytes);
 
 /** 内容组那一块（PDF 用户空间）。 */
 const BLOCK = [0, 0, 200, 150];
@@ -186,7 +207,7 @@ async function same(page, a, b, what) {
 }
 
 async function withApp(body) {
-  const { app, port, scratch } = await launchApp(appBin, [broken, partial, form]);
+  const { app, port, scratch } = await launchApp(appBin, [squeezed, broken, partial, form]);
   let browser;
   try {
     let page;
@@ -265,7 +286,7 @@ async function editAndSave(page) {
   ];
   await parkMouse(page);
   await page.screenshot({ path: join(shots, 'page-guard-edited.png') });
-  return { blocks, pages, added: await addToPartial(page) };
+  return { blocks, pages, added: await addToPartial(page), squeezed: await addToSqueezed(page) };
 }
 
 const FULL = [0, 0, 200, 200];
@@ -289,6 +310,30 @@ async function addToPartial(page) {
   return after;
 }
 
+const UNDECODED = '这一页的内容解不开，往上加东西会弄丢内容，只能查看';
+
+/** Brotli 的两页：第 1 页画得出来、能添加；第 2 页截断了，拒绝。返回第 1 页画完的画面。 */
+async function addToSqueezed(page) {
+  const before = await picture(page, 'brotli', 0, FULL);
+  const { ink } = await differing(page, before, before);
+  assert.ok(ink > 1000, 'Brotli 页打开是空白的');
+  const { docId, version, pageIds } = await docNamed(page, 'brotli');
+  const refused = await engineTry(page, 'edit.insertShape', {
+    docId,
+    baseVersion: version,
+    ...square(pageIds[1]),
+  });
+  assert.equal(refused.err?.code, 3004, JSON.stringify(refused));
+  assert.equal(refused.err.message, UNDECODED);
+  assert.equal(refused.err.data?.readOnly, true, JSON.stringify(refused.err));
+  await edit(page, 'brotli', 'edit.insertShape', square(pageIds[0]));
+  const after = await picture(page, 'brotli', 0, FULL);
+  const { count } = await differing(page, before, after);
+  assert.ok(count > 1500 && count < 1700, `Brotli 页多出 ${count} 个像素`);
+  await save(page, 'brotli', squeezed, squeezedBytes);
+  return after;
+}
+
 /** 第二次打开：画面一样。 */
 async function reopen(page, first) {
   for (const [index, block] of first.blocks.entries()) {
@@ -308,13 +353,20 @@ async function reopen(page, first) {
   for (const [index, after] of first.added.entries()) {
     await same(page, after, await picture(page, '缺类', index, FULL), `缺类第 ${index + 1} 页`);
   }
+  await same(page, first.squeezed, await picture(page, 'brotli', 0, FULL), 'Brotli 页');
 }
 
 try {
   const first = await withApp(editAndSave);
   await withApp((page) => reopen(page, first));
   console.log(
-    JSON.stringify({ forms: 'unchanged', brokenPages: 2, partialPages: 3, reopened: true }),
+    JSON.stringify({
+      forms: 'unchanged',
+      brokenPages: 2,
+      partialPages: 3,
+      brotliPages: 2,
+      reopened: true,
+    }),
   );
 } finally {
   rmSync(work, { recursive: true, force: true });

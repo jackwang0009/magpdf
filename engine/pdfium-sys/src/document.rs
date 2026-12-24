@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::ffi::{CString, c_int, c_void};
+use std::ffi::{CString, c_int, c_ulong, c_void};
 use std::marker::PhantomData;
 use std::path::Path;
 use std::ptr;
@@ -335,6 +335,40 @@ impl<'lib> Document<'lib> {
         usize::try_from(n).unwrap_or(0)
     }
 
+    /// 附件（`/Names /EmbeddedFiles`）解码后的数据，按附件名的先后，取不到的那一项是空的。走的是和内容流一样的
+    /// 解码（PDFium 的 `LoadAllDataFiltered`，解不开时给原始字节），读写层解出来的东西拿它来对。
+    pub fn attachment_data(&self) -> Vec<Vec<u8>> {
+        // SAFETY: handle 有效。
+        let count = unsafe { raw::FPDFDoc_GetAttachmentCount(self.handle) };
+        (0..count)
+            .map(|index| {
+                // SAFETY: handle 有效，index 在 0..count 里；返回的附件句柄归文档。
+                let attachment = unsafe { raw::FPDFDoc_GetAttachment(self.handle, index) };
+                let mut size: c_ulong = 0;
+                // SAFETY: 缓冲区给空指针、长度 0，只取长度；attachment 为空指针时函数返回假。
+                let found = unsafe {
+                    raw::FPDFAttachment_GetFile(attachment, ptr::null_mut(), 0, &mut size)
+                };
+                let mut data = vec![0u8; if found == 0 { 0 } else { size as usize }];
+                if !data.is_empty() {
+                    // SAFETY: data 有 size 字节可写，attachment 同上。
+                    let copied = unsafe {
+                        raw::FPDFAttachment_GetFile(
+                            attachment,
+                            data.as_mut_ptr().cast(),
+                            size,
+                            &mut size,
+                        )
+                    };
+                    if copied == 0 {
+                        data.clear();
+                    }
+                }
+                data
+            })
+            .collect()
+    }
+
     /// 文件是不是加了密（带安全处理器；口令是空的、打开时不用输的也算）。
     pub fn is_encrypted(&self) -> bool {
         // SAFETY: handle 有效。
@@ -350,6 +384,26 @@ impl<'lib> Document<'lib> {
             // SAFETY: handle 有效。
             permissions: unsafe { raw::FPDF_GetDocPermissions(self.handle) } as u32,
         })
+    }
+
+    /// trailer 里 `/ID` 的第一项（建立文件时的标识，`FPDF_GetFileIdentifier`）。没有 `/ID` 或者第一项不是字符串的
+    /// 是 `None`，写着空串的是空的。旧式加密的密钥和口令都按它算。
+    pub fn file_identifier(&self) -> Option<Vec<u8>> {
+        let read = |buffer: *mut c_void, len: c_ulong| {
+            // SAFETY: handle 有效；buffer 要么是 NULL（只返回长度），要么指向 len 个字节的可写缓冲。
+            unsafe {
+                raw::FPDF_GetFileIdentifier(self.handle, raw::FILEIDTYPE_PERMANENT, buffer, len)
+            }
+        };
+        // 长度含结尾的 NUL；0 是没有
+        let len = read(ptr::null_mut(), 0);
+        if len == 0 {
+            return None;
+        }
+        let mut buffer = vec![0u8; len as usize];
+        read(buffer.as_mut_ptr().cast::<c_void>(), len);
+        buffer.pop();
+        Some(buffer)
     }
 
     /// 文档里的数字签名个数（`FPDF_GetSignatureCount`：表单里值为签名字典的签名域）。完整重写会让签名失效（方案 9.2）。
@@ -529,7 +583,7 @@ impl<'lib> Document<'lib> {
         unsafe extern "C" fn write_block(
             this: *mut raw::FPDF_FILEWRITE,
             data: *const c_void,
-            size: std::ffi::c_ulong,
+            size: c_ulong,
         ) -> c_int {
             // SAFETY: PDFium 回传的 this 正是我们传入的 Writer 的首字段地址（repr(C)，base 在最前），
             // data/size 描述一段由 PDFium 持有的有效内存。
@@ -579,7 +633,7 @@ impl<'lib> Document<'lib> {
         if pages.is_empty() {
             return Ok(());
         }
-        let length = std::ffi::c_ulong::try_from(pages.len()).map_err(|_| Error::ImportPages)?;
+        let length = c_ulong::try_from(pages.len()).map_err(|_| Error::ImportPages)?;
         let at = c_int::try_from(self.page_count()).map_err(|_| Error::ImportPages)?;
         // SAFETY: 两份文档的句柄都有效；页号数组在调用期间有效，长度是 `length`，页号都已检查。
         let ok = unsafe {

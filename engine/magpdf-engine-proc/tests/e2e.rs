@@ -11321,6 +11321,67 @@ async fn saving_keeps_both_passwords_and_the_permissions() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 缺 `/ID` 的旧式加密文件（修订 2–4）：不管拿哪个密码打开，存回原文件、另存为、另存为模板以后，两个密码照旧能开、
+/// 权限不变。原样交给 PDFium 的话会补一个随机的 `/ID`：修订 2、3 的按手上的口令另做密钥（拿权限密码打开的，打开密码
+/// 就不认了），修订 4 的怎么也存不对。打开时只在内存里补，磁盘上的文件不动。
+#[tokio::test]
+async fn encrypted_files_without_an_id_keep_both_passwords_after_saving() {
+    let dir = permission_dir("no-id");
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    for handler in [Handler::Rc4_40, Handler::Rc4_128, Handler::Aes128] {
+        for opened_with in ["打开", "权限"] {
+            let what = format!("{handler:?} 用{opened_with}密码打开");
+            let file = dir.join(format!("{handler:?}-{opened_with}.pdf"));
+            let other = dir.join(format!("{handler:?}-{opened_with}-另存.pdf"));
+            let template = dir.join(format!("{handler:?}-{opened_with}-模板.pdf"));
+            let sample = Encrypted {
+                no_id: true,
+                ..Encrypted::new(handler, "打开", "权限", NO_COPY)
+            };
+            write_encrypted(&file, sample);
+            let doc = engine.open_encrypted(&file, Some(opened_with)).await;
+            assert_eq!(std::fs::read(&file).unwrap(), sample.build(), "{what}");
+            let doc_id = doc["docId"].as_u64().unwrap();
+            engine
+                .edit(method::EDIT_INSERT_SHAPE, draw(doc_id, 0))
+                .await;
+            engine
+                .call(method::DOC_SAVE, json!({ "docId": doc_id }))
+                .await;
+            engine
+                .call(method::DOC_SAVE, json!({ "docId": doc_id, "path": other }))
+                .await;
+            let mut saved = vec![&file, &other];
+            // 另存为模板要许可复制
+            if opened_with == "权限" {
+                let params = json!({ "docId": doc_id, "path": template });
+                engine.call(method::DOC_EXPORT_TEMPLATE, params).await;
+                saved.push(&template);
+            }
+            engine.close(doc_id).await;
+
+            for path in saved {
+                let what = format!("{what}，{}", path.display());
+                let doc = engine.open_encrypted(path, Some("打开")).await;
+                assert_eq!(
+                    permissions_of(&doc),
+                    permissions_json(true, true, false, "full"),
+                    "{what}: {doc}"
+                );
+                let doc_id = doc["docId"].as_u64().unwrap();
+                assert_eq!(engine.objects(doc_id).await.len(), 4, "{what}");
+                engine.close(doc_id).await;
+                let doc = engine.open_encrypted(path, Some("权限")).await;
+                assert_eq!(permissions_of(&doc), Value::Null, "{what}: {doc}");
+                engine.close(doc["docId"].as_u64().unwrap()).await;
+            }
+        }
+    }
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `method::ALL` 里的每个方法发到一份什么都不许的文档上：正好这些报 2006（`data.need` 是缺的那一样），别的都不是
 /// 因为权限被拒。
 #[tokio::test]

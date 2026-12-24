@@ -35,6 +35,8 @@ pub struct Encrypted<'a> {
     pub owner: Option<&'a str>,
     /// `/P`，有符号 32 位；-4 是全许可。
     pub permissions: i32,
+    /// trailer 里不写 `/ID`，密钥按空的 ID 算（有的生成器写出过这样的文件）。
+    pub no_id: bool,
 }
 
 impl<'a> Encrypted<'a> {
@@ -44,13 +46,15 @@ impl<'a> Encrypted<'a> {
             user,
             owner: Some(owner),
             permissions,
+            no_id: false,
         }
     }
 
     /// 整份文件。
     pub fn build(&self) -> Vec<u8> {
-        let id: [u8; 16] = *b"magpdf-test-id!!";
-        let (key, dict) = self.security(&id);
+        let fixed: [u8; 16] = *b"magpdf-test-id!!";
+        let id: &[u8] = if self.no_id { &[] } else { &fixed };
+        let (key, dict) = self.security(id);
         let content = b"q 0.2 0.4 0.8 rg 20 20 60 40 re f Q \
             q 50 0 0 50 100 100 cm /Im Do Q \
             BT /F1 14 Tf 20 170 Td (Locked) Tj ET";
@@ -108,10 +112,14 @@ impl<'a> Encrypted<'a> {
         for offset in offsets {
             pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
         }
-        let id = hex(&id);
+        let id_entry = if self.no_id {
+            String::new()
+        } else {
+            format!("/ID [<{0}> <{0}>] ", hex(id))
+        };
         pdf.extend_from_slice(
             format!(
-                "trailer\n<< /Size {size} /Root 1 0 R /Encrypt {encrypt} 0 R /ID [<{id}> <{id}>] \
+                "trailer\n<< /Size {size} /Root 1 0 R /Encrypt {encrypt} 0 R {id_entry}\
                  >>\nstartxref\n{xref}\n%%EOF\n"
             )
             .as_bytes(),

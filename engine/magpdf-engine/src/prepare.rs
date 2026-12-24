@@ -5,21 +5,26 @@
 //! 读写层解不开）记下哪些地方不能往内容流里写。
 
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::Arc;
 
 use magpdf_content::PdfDocument;
-use magpdf_content::pdf::pages::mistyped_pages;
+use magpdf_content::pdf::pages::{PageInfo, mistyped_pages, walk_pages};
 use magpdf_content::pdf::repair::{self, Record};
+use magpdf_content::pdf::{IncrementalWriter, PdfObject};
 use pdfium_sys::{Document, Library, SaveFlags};
 
 /// 内容组借页面资源、又补不了时的说法。
 pub const BORROWED: &str = "这一页的内容组借用页面的资源，改了会变样，暂时改不了";
 /// 有坏页、又补不了时的说法。
 pub const BROKEN: &str = "这份文件里有坏的页，只能查看";
+/// 内容流解不开时的说法：往上加的东西接在一串没解开的字节后面，存盘重开就没了（见
+/// [`PdfDocument::content_is_garbled`]）。
+pub const UNDECODED: &str = "这一页的内容解不开，往上加东西会弄丢内容，只能查看";
 
 /// 页面不能改的这个原因，是不是连往上添加内容都不行。
 pub fn read_only(reason: &str) -> bool {
-    reason == BORROWED || reason == BROKEN
+    reason == BORROWED || reason == BROKEN || reason == UNDECODED
 }
 
 /// 打开的文件里补过什么、哪些地方不能改。
@@ -36,6 +41,56 @@ pub(crate) struct Source {
     pub(crate) check_each: bool,
     /// 已经导出来看过的页。
     pub(crate) checked: BTreeSet<usize>,
+}
+
+/// 打开磁盘上要编辑的文件：同 [`Document::load_file`]，加了密又缺 `/ID` 的先在内存里补上（磁盘上的文件不动）。
+///
+/// 原样交给 PDFium 的话，存盘时它补一个随机的 `/ID`：修订 2、3 的还拿手上这个口令另做一套密钥（拿权限密码打开的，
+/// 存出来原来的打开密码就不认了），修订 4 的密钥对不上、怎么也存不了。补的是 `/ID [<> <>]`：第一项是空串时密钥和
+/// 没有 `/ID` 一样，PDFium 见有 `/ID` 也就不另做密钥。补不上的照原样打开，会改坏密钥的存法由存盘自检拦下。
+pub fn open_file<'lib>(
+    lib: &'lib Library,
+    path: &Path,
+    password: Option<&str>,
+) -> pdfium_sys::Result<Document<'lib>> {
+    let doc = Document::load_file(lib, path, password)?;
+    Ok(with_file_id(lib, doc, password))
+}
+
+fn with_file_id<'lib>(
+    lib: &'lib Library,
+    doc: Document<'lib>,
+    password: Option<&str>,
+) -> Document<'lib> {
+    if !doc.is_encrypted() || doc.file_identifier().is_some() {
+        return doc;
+    }
+    let patched = doc.shared_bytes().and_then(|bytes| with_empty_id(&bytes));
+    let reopened = patched.and_then(|bytes| Document::load_bytes(lib, bytes, password).ok());
+    match reopened {
+        Some(reopened)
+            if reopened.file_identifier().is_some_and(|id| id.is_empty())
+                && reopened.page_count() == doc.page_count() =>
+        {
+            reopened
+        }
+        _ => {
+            tracing::warn!("加了密、缺 /ID 的文件没能补上 /ID");
+            doc
+        }
+    }
+}
+
+/// 在末尾追加一节只写 `/ID` 的交叉引用。交叉引用读不了、靠扫描认出来的不追加：对象流解不了密，认出来的对象会缺。
+fn with_empty_id(bytes: &Arc<Vec<u8>>) -> Option<Vec<u8>> {
+    let pdf = PdfDocument::load_shared(Arc::clone(bytes)).ok()?;
+    if pdf.rebuilt {
+        return None;
+    }
+    let mut writer = IncrementalWriter::new(&pdf);
+    let empty = PdfObject::Str(Vec::new());
+    writer.set_id(PdfObject::Array(vec![empty.clone(), empty]));
+    writer.finish().ok()
 }
 
 /// 打开一份要改内容的文档：补好再交出来。批量、拼版、套打底图这些用。
@@ -147,6 +202,24 @@ pub(crate) fn breaks(page: Vec<u8>) -> bool {
         return true;
     };
     repair::breaks_when_generated(&pdf)
+}
+
+/// 这一页有没有解出来是乱码的内容流（[`UNDECODED`]）。
+pub(crate) fn garbled(pdf: &PdfDocument, page: &PageInfo) -> bool {
+    page.contents.stream_numbers().into_iter().any(|number| {
+        matches!(pdf.object(number), Some(PdfObject::Stream(stream)) if pdf.content_is_garbled(&stream))
+    })
+}
+
+/// 同 [`garbled`]，看导出来的这一页（读写层读不了原来的字节时，比如加了密）。读不了的当作有。
+pub(crate) fn exported_garbled(page: Vec<u8>) -> bool {
+    let Ok(pdf) = PdfDocument::load(page) else {
+        return true;
+    };
+    match walk_pages(&pdf).first() {
+        Some(Some(info)) => garbled(&pdf, info),
+        _ => true,
+    }
 }
 
 #[cfg(test)]

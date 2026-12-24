@@ -45,7 +45,9 @@ impl Library {
         ptrs.push(ptr::null());
 
         let config = raw::FPDF_LIBRARY_CONFIG {
-            version: 2,
+            // 版本 6 起才认得 m_BrotliEnabled（`/Filter /BrotliDecode` 的页，不开就整页空白）。版本 7 的
+            // m_IsolatePerDocument 不用。
+            version: 6,
             m_pUserFontPaths: if owned.is_empty() {
                 ptr::null_mut()
             } else {
@@ -54,13 +56,16 @@ impl Library {
             m_pIsolate: ptr::null_mut(),
             m_v8EmbedderSlot: 0,
             m_pPlatform: ptr::null_mut(),
+            // 版本 4、5 起读下面两项，和编进去的不一样 PDFium 当场中止。修补版和 pdfium-binaries 原版都只编了
+            // AGG 和 FreeType（`build_overrides/pdfium.gni` 的默认值，两边的 args.gn 都没改）。
             m_RendererType: raw::FPDF_RENDERERTYPE_AGG,
             m_FontLibraryType: raw::FPDF_FONTBACKENDTYPE_FREETYPE,
-            m_BrotliEnabled: 0,
+            m_BrotliEnabled: 1,
             m_IsolatePerDocument: 0,
         };
-        // SAFETY: config 的 version 为 2，只有前三个字段会被读取；m_pUserFontPaths 指向以 NULL 结尾的
-        // 有效 C 字符串数组，PDFium 在初始化期间复制这些路径，调用返回后不再引用 `owned`。
+        // SAFETY: config 的 version 为 6，读到 m_BrotliEnabled 为止，这些字段都有值；m_pIsolate、m_pPlatform
+        // 没用 V8，空指针即可；m_RendererType、m_FontLibraryType 是编进去的那一种（见上）。m_pUserFontPaths
+        // 指向以 NULL 结尾的有效 C 字符串数组，PDFium 在初始化期间复制这些路径，调用返回后不再引用 `owned`。
         unsafe { raw::FPDF_InitLibraryWithConfig(&config) };
 
         Ok(Self {

@@ -778,6 +778,8 @@ pub struct Session<'lib> {
     instance: u64,
     /// 打开时补过什么、哪些地方不能改（见 [`crate::prepare`]）。
     source: crate::prepare::Source,
+    /// 看过内容流解不解得开的页：PDFium 的页序号 → 是不是乱码。
+    garbled: BTreeMap<usize, bool>,
 }
 
 impl std::fmt::Debug for Session<'_> {
@@ -811,7 +813,7 @@ fn page_ids<'a>(
 impl<'lib> Session<'lib> {
     /// 打开磁盘上的文档。版本号从 0 开始，每条成功的命令、每次撤销或重做加 1。
     pub fn open(lib: &'lib Library, path: &Path, password: Option<&str>) -> Result<Self> {
-        let doc = Document::load_file(lib, path, password)?;
+        let doc = crate::prepare::open_file(lib, path, password)?;
         let mut session = Self::from_document(lib, doc);
         session.password = password.map(str::to_owned);
         Ok(session)
@@ -858,6 +860,7 @@ impl<'lib> Session<'lib> {
             fenced: BTreeSet::new(),
             instance: INSTANCES.fetch_add(1, Ordering::Relaxed),
             source,
+            garbled: BTreeMap::new(),
         }
     }
 
@@ -1068,11 +1071,38 @@ impl<'lib> Session<'lib> {
             }
             self.source.checked.insert(page);
         }
-        Ok(self
-            .source
-            .blocked
-            .contains(&page)
-            .then_some(crate::prepare::BORROWED))
+        if self.source.blocked.contains(&page) {
+            return Ok(Some(crate::prepare::BORROWED));
+        }
+        Ok(self.garbled(page)?.then_some(crate::prepare::UNDECODED))
+    }
+
+    /// 这一页原来的内容流有没有解出来是乱码的。第一次往这一页写之前才看，只看这一页，看过的记着。
+    fn garbled(&mut self, page: usize) -> Result<bool> {
+        if let Some(&known) = self.garbled.get(&page) {
+            return Ok(known);
+        }
+        // 页号越界的不记
+        if page >= self.doc.page_count() {
+            return Ok(false);
+        }
+        let known = match self.imported.get(&page) {
+            Some(&(source, at)) => self.imports[source].garbled(at, None),
+            None => self.original.garbled(page, Some(&self.doc)),
+        };
+        let garbled = match known {
+            Some(garbled) => garbled,
+            // 读写层读不了原来的字节（加了密之类）：单独导出这一页来看。还没写过的页，导出来的就是原来的样子
+            None => {
+                // 打不开的页也导不出来。这里不下结论，让后面加载它的地方照常报加载失败
+                if self.doc.load_page(page).is_err() {
+                    return Ok(false);
+                }
+                crate::prepare::exported_garbled(self.export_page(page)?)
+            }
+        };
+        self.garbled.insert(page, garbled);
+        Ok(garbled)
     }
 
     /// 这一页已经有的校验结论，不做校验。外层的 `None` 表示还没有校验过。整份文件都不能写的，打开就有结论：
@@ -3173,6 +3203,25 @@ impl<'lib> Original<'lib> {
         }
     }
 
+    /// 文件里第 `page` 页有没有解出来是乱码的内容流（见 [`crate::prepare::UNDECODED`]）。不是文件里的页（会话里
+    /// 插的空白页）没有；读写层读不了这份文件时是 `None`。
+    fn garbled(&mut self, page: usize, live: Option<&Document<'lib>>) -> Option<bool> {
+        if page >= self.pages {
+            return Some(false);
+        }
+        let bytes = self
+            .bytes
+            .clone()
+            .or_else(|| live.and_then(Document::shared_bytes));
+        let pages = self.pages;
+        let guard = self
+            .stream_guard
+            .get_or_insert_with(|| StreamGuard::from_doc(bytes, pages))
+            .as_ref()?;
+        let info = guard.pages.get(page)?.as_ref()?;
+        Some(crate::prepare::garbled(&guard.pdf, info))
+    }
+
     /// 文件里第 `page` 页能不能修改原有对象（做法见 [`Session::check_fidelity`]）。`live` 是打开的那份文档：
     /// 文件字节用它的，新建的文档没有字节时把它现在的样子存一份出来比。
     fn verdict(
@@ -4084,15 +4133,22 @@ mod tests {
             "<< >>",
             &[],
         );
-        let payload = b"unrecognized compressed payload";
+        // 第一页的内容流解出来是乱码；第二页只是写了 /Crypt（PDFium 跳过它，读到的是正常内容）
+        let payload = "unrecognized compressed payload";
+        let content = "0 0 200 100 re f";
         let undecodable = build_minimal_pdf(&[
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
-            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>".to_vec(),
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R >>".to_vec(),
             format!(
-                "<< /Filter /BrotliDecode /Length {} >>\nstream\n{}\nendstream",
-                payload.len(),
-                std::str::from_utf8(payload).unwrap()
+                "<< /Filter /BrotliDecode /Length {} >>\nstream\n{payload}\nendstream",
+                payload.len()
+            )
+            .into_bytes(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 6 0 R >>".to_vec(),
+            format!(
+                "<< /Filter /Crypt /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
             )
             .into_bytes(),
         ]);
@@ -4111,16 +4167,21 @@ mod tests {
                 .unwrap();
 
             session
-                .insert_document_pages(2, Arc::new(undecodable.clone()), Some(&[0, 0]))
+                .insert_document_pages(2, Arc::new(undecodable.clone()), Some(&[0, 1]))
                 .unwrap();
             assert_eq!(session.pages(), &[1, 0, 2, 3]);
             assert_eq!(session.history().entries.last().unwrap().label, "插入 2 页");
+            // 按那份文件的字节看
+            assert_eq!(
+                session.check_fidelity(2).unwrap(),
+                Some(crate::prepare::UNDECODED)
+            );
             assert_eq!(
                 session.check_fidelity(3).unwrap(),
                 Some("这一页的内容流没能完整解码")
             );
             assert!(matches!(
-                session.insert_document_pages(0, Arc::new(undecodable), Some(&[1])),
+                session.insert_document_pages(0, Arc::new(undecodable), Some(&[2])),
                 Err(EditError::Pages(_))
             ));
             assert!(matches!(
@@ -4652,32 +4713,65 @@ mod tests {
         out
     }
 
-    /// 方案 2.3 / V17 9.8：内容流用了 PDFium 不认得的过滤器时，PDFium 看到空页、重写前后画面一样，
-    /// 光靠对象比对和像素比对会放行并把原流覆盖掉；流级检查必须在重写前拦下来。
+    /// 方案 2.3 / V17 9.8：内容流解不开时 PDFium 拿原始字节当内容，看到空页、重写前后画面一样，光靠对象比对和
+    /// 像素比对会放行并把原流覆盖掉，所以重写前要拦下来。解出来是乱码的连添加也不行（往上加的东西接在乱码后面，
+    /// 存盘重开就没了）；PDFium 照样读到正常内容的（这里是 `/Crypt`），流级检查只挡住改原有对象。
     #[test]
     fn undecodable_content_stream_is_rejected_by_fidelity_check() {
         use pdfium_sys::Document;
 
         let _guard = crate::pdfium_lock::lock();
         let lib = Library::init().expect("PDFium");
-        let stream_data = b"unrecognized compressed payload";
+        let page = |filter: &str, data: &str| {
+            build_minimal_pdf(&[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R >>".to_vec(),
+                format!(
+                    "<< /Filter /{filter} /Length {} >>\nstream\n{data}\nendstream",
+                    data.len()
+                )
+                .into_bytes(),
+            ])
+        };
+        for (filter, data, verdict) in [
+            (
+                "BrotliDecode",
+                "unrecognized compressed payload",
+                crate::prepare::UNDECODED,
+            ),
+            ("Crypt", "0 0 200 100 re f", "这一页的内容流没能完整解码"),
+        ] {
+            let pdf = page(filter, data);
+            let doc = Document::load_bytes(&lib, pdf, None).expect("PDFium 能打开");
+            let mut session = Session::from_document(&lib, doc);
+            assert_eq!(
+                session.check_fidelity(0).unwrap(),
+                Some(verdict),
+                "{filter}"
+            );
+        }
+    }
+
+    /// 打不开的页不因为查内容流换一个说法：校验照常报加载失败。
+    #[test]
+    fn pages_that_cannot_be_loaded_still_report_the_load_error() {
+        use pdfium_sys::Document;
+
+        let _guard = crate::pdfium_lock::lock();
+        let lib = Library::init().expect("PDFium");
         let pdf = build_minimal_pdf(&[
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
-            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
-            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R >>".to_vec(),
-            format!(
-                "<< /Filter /BrotliDecode /Length {} >>\nstream\n{}\nendstream",
-                stream_data.len(),
-                std::str::from_utf8(stream_data).unwrap()
-            )
-            .into_bytes(),
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] >>".to_vec(),
+            b"17".to_vec(),
         ]);
         let doc = Document::load_bytes(&lib, pdf, None).expect("PDFium 能打开");
         let mut session = Session::from_document(&lib, doc);
-        assert_eq!(
-            session.check_fidelity(0).unwrap(),
-            Some("这一页的内容流没能完整解码")
-        );
+        assert!(matches!(
+            session.check_fidelity(1),
+            Err(EditError::Pdfium(pdfium_sys::Error::LoadPage(_)))
+        ));
     }
 
     /// 重写之后只是写法不同的两种，页面照常能改：压缩过的空内容流（PDFium 整份重写空白页就写成这样），和用 `h`

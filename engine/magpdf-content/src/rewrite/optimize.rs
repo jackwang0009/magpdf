@@ -16,7 +16,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use super::save::{is_container, named_by_trailer, push_refs, reachable_from};
 use crate::pdf::encode_flate;
-use crate::pdf::filter::{predictor_of, reflate};
+use crate::pdf::filter::{DecodeParams, reflate};
 use crate::pdf::object::{PdfDict, PdfObject, PdfStreamRef};
 use crate::pdf::reader::{EntryLocation, MAX_OBJECT_NUMBER, PdfDocument};
 use crate::pdf::writer::{WriteError, write_object, write_packed};
@@ -398,7 +398,7 @@ fn smaller(current: &PdfStreamRef, objects: &Objects) -> Option<(Vec<u8>, bool)>
                 (_, parms) => parms,
             };
             // 参数无效时 PDFium 用原始字节，重压就变了
-            predictor_of(parms)?;
+            DecodeParams::read(parms, &|value| value_of(objects, Some(value)).cloned())?;
             let data = reflate(&current.data, MAX_INFLATED)?;
             (data.len() < current.data.len()).then_some((data, false))
         }
@@ -808,6 +808,28 @@ mod tests {
         assert_eq!(stream_of(&doc, 4).data, b"not zlib at all");
         assert_eq!(stream_of(&doc, 5).data, truncated);
         assert_eq!(stream_of(&doc, 6).data, good);
+    }
+
+    /// Brotli 的流比 Flate 紧，不解开重压。
+    #[test]
+    fn brotli_streams_are_left_alone() {
+        let packed = crate::pdf::filter::brotli_stored(&pixels(0));
+        let raw = document(
+            "<< /XObject << /A 4 0 R >> >>",
+            vec![stream_object(
+                &format!("{GRAY} /Filter /BrotliDecode"),
+                &packed,
+            )],
+            "",
+        );
+        let (result, doc) = run(raw);
+        assert_eq!(result.stats.recompressed, 0);
+        let kept = stream_of(&doc, 4);
+        assert_eq!(kept.data, packed);
+        assert_eq!(
+            kept.dict.get(b"Filter"),
+            Some(&PdfObject::Name(b"BrotliDecode".to_vec()))
+        );
     }
 
     /// 别的过滤器、几层过滤器一律不动。

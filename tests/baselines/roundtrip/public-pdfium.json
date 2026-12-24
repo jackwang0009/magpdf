@@ -726,10 +726,10 @@
    {"page": 2, "pixel": "pass", "objects": 2, "ops": {}}
   ]},
   {"path": "hello_world_brotli.pdf", "source": "public/pdfium/resources", "status": "ok", "pages": [
-   {"page": 1, "pixel": "pass", "objects": 0}
+   {"page": 1, "pixel": "pass", "objects": 2}
   ]},
   {"path": "hello_world_brotli_with_length1.pdf", "source": "public/pdfium/resources", "status": "ok", "pages": [
-   {"page": 1, "pixel": "pass", "objects": 0}
+   {"page": 1, "pixel": "pass", "objects": 2}
   ]},
   {"path": "hello_world_compressed_stream.pdf", "source": "public/pdfium/resources", "status": "ok", "pages": [
    {"page": 1, "pixel": "pass", "objects": 2, "ops": {}}
@@ -793,7 +793,7 @@
    {"page": 1, "pixel": "pass", "objects": 600, "ops": {}}
   ]},
   {"path": "many_rectangles_brotli.pdf", "source": "public/pdfium/resources", "status": "ok", "pages": [
-   {"page": 1, "pixel": "pass", "objects": 0}
+   {"page": 1, "pixel": "pass", "objects": 600}
   ]},
   {"path": "marked_content_id.pdf", "source": "public/pdfium/resources", "status": "ok", "pages": [
    {"page": 1, "pixel": "pass", "objects": 2, "ops": {"clip": 2}}
@@ -879,7 +879,7 @@
    {"page": 1, "pixel": "pass", "objects": 8, "ops": {}}
   ]},
   {"path": "rectangles_brotli.pdf", "source": "public/pdfium/resources", "status": "ok", "pages": [
-   {"page": 1, "pixel": "pass", "objects": 0}
+   {"page": 1, "pixel": "pass", "objects": 8}
   ]},
   {"path": "rectangles_double_flipped.pdf", "source": "public/pdfium/resources", "status": "ok", "pages": [
    {"page": 1, "pixel": "pass", "objects": 8, "ops": {}}

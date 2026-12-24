@@ -2616,9 +2616,9 @@ fn map_engine_error(e: EngineError) -> RpcError {
     {
         return RpcError::new(edit_error_code(edit), edit.to_string());
     }
-    // 优化保存不做加了密的文件：说法是写给用户看的
-    if let EngineError::Save(encrypted @ SaveError::Encrypted) = &e {
-        return RpcError::new(ErrorCode::Unsupported, encrypted.to_string());
+    // 优化保存不做加了密的文件、缺 /ID 的加密文件存了会改坏密码：说法是写给用户看的
+    if let EngineError::Save(refused @ (SaveError::Encrypted | SaveError::KeyChanged)) = &e {
+        return RpcError::new(ErrorCode::Unsupported, refused.to_string());
     }
     if let EngineError::Save(SaveError::Io(io)) = &e {
         // 给用户看的说法放在 message 里（界面直接显示），原始的系统错误放在 detail 里
@@ -2648,7 +2648,7 @@ fn map_engine_error(e: EngineError) -> RpcError {
         EngineError::VersionConflict { .. } => ErrorCode::VersionConflict,
         EngineError::Edit(edit) => edit_error_code(edit),
         EngineError::Save(SaveError::Signed) => ErrorCode::SignedFullSave,
-        EngineError::Save(SaveError::Encrypted) => ErrorCode::Unsupported,
+        EngineError::Save(SaveError::Encrypted | SaveError::KeyChanged) => ErrorCode::Unsupported,
         EngineError::Save(SaveError::Io(_)) => ErrorCode::WriteFailed,
         // 写不了增量时 PDFium 线程已经退回完整重写或者换成 Signed，到不了这里
         EngineError::Save(
@@ -2896,7 +2896,7 @@ mod tests {
 
     #[test]
     fn pages_that_cannot_be_written_say_so_in_the_message() {
-        for reason in [prepare::BORROWED, prepare::BROKEN] {
+        for reason in [prepare::BORROWED, prepare::BROKEN, prepare::UNDECODED] {
             let error = EditError::PageNotEditable { page: 0, reason };
             let mapped = map_engine_error(EngineError::Edit(error));
             assert_eq!(mapped.code, ErrorCode::PageOverlayOnly.code());

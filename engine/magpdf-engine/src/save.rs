@@ -93,6 +93,10 @@ pub enum SaveError {
     /// 写出来的字节 PDFium 打不开，或者页数不对。
     #[error("写出来的文件重新打开不对")]
     SelfCheck,
+    /// 旧式加密（修订 2–4）的密钥按 `/ID` 第一项算，写出来的和打开时不一样：PDFium 另做了一套密钥，原来的密码开不了
+    /// 了。打开时能补 `/ID` 的不会走到这里（[`crate::prepare::open_file`]）。说法是写给用户看的。
+    #[error("这份加了密的文件缺少文件标识（/ID），照现在的存法会把密码改坏，没有保存")]
+    KeyChanged,
     /// 这份文档写不了增量保存，说明是给开发看的。
     #[error("不能增量保存：{0}")]
     NotIncremental(String),
@@ -137,9 +141,18 @@ pub fn full_save(
     }
     let written = written_in_order(doc, edits, merge)?;
     let order = edits.order;
+    // 旧式加密的密钥按 /ID 第一项算（修订 5、6 不用它）
+    let identifier = doc
+        .security()
+        .is_some_and(|security| security.revision <= 4)
+        .then(|| doc.file_identifier());
     let opens = |bytes: &Arc<Vec<u8>>| {
-        Document::load_shared(lib, Arc::clone(bytes), password)
-            .is_ok_and(|reopened| pages_match(doc, order, &reopened))
+        Document::load_shared(lib, Arc::clone(bytes), password).is_ok_and(|reopened| {
+            pages_match(doc, order, &reopened)
+                && identifier
+                    .as_ref()
+                    .is_none_or(|identifier| *identifier == reopened.file_identifier())
+        })
     };
     if let Ok(parsed) = PdfDocument::load_shared(Arc::clone(&written)) {
         let compacted = save_reachable(&parsed);
@@ -163,7 +176,11 @@ pub fn full_save(
             numbering: None,
         });
     }
-    Err(SaveError::SelfCheck)
+    Err(if identifier == Some(None) {
+        SaveError::KeyChanged
+    } else {
+        SaveError::SelfCheck
+    })
 }
 
 /// 打开时补过的文件（[`crate::prepare`]）：增量保存时，补的对象只有改过内容的页用得到时才写。

@@ -54,6 +54,8 @@ pub struct IncrementalWriter<'a> {
     objects: BTreeMap<u32, (u16, PdfObject)>,
     /// 要放进新对象流的：对象号 → 对象。
     packed: BTreeMap<u32, PdfObject>,
+    /// 追加的一节里另外写上的 `/ID`。
+    id: Option<PdfObject>,
 }
 
 impl<'a> IncrementalWriter<'a> {
@@ -68,7 +70,13 @@ impl<'a> IncrementalWriter<'a> {
             next_object: doc.max_object_number().max(size.saturating_sub(1)) + 1,
             objects: BTreeMap::new(),
             packed: BTreeMap::new(),
+            id: None,
         }
+    }
+
+    /// 追加的一节在 trailer（或交叉引用流的字典）里写上这个 `/ID`。一个对象也没登记时也写得出这一节。
+    pub fn set_id(&mut self, id: PdfObject) {
+        self.id = Some(id);
     }
 
     /// 新的一节交叉引用能不能登记“在对象流里”的条目。
@@ -151,7 +159,7 @@ impl<'a> IncrementalWriter<'a> {
     pub fn finish_reporting(mut self) -> Result<(Vec<u8>, Vec<u32>), WriteError> {
         let doc = self.doc;
         let mut out = doc.bytes().to_vec();
-        if self.is_empty() {
+        if self.is_empty() && self.id.is_none() {
             return Ok((out, Vec::new()));
         }
         let mut allocated = Vec::new();
@@ -224,6 +232,10 @@ impl<'a> IncrementalWriter<'a> {
             .map_or(0, PdfObject::get_integer)
             .max(0) as u32;
 
+        let mut trailer = doc.trailer_dict().clone();
+        if let Some(id) = self.id.take() {
+            trailer.set(b"ID", id);
+        }
         let xref_offset = out.len() - base;
         if use_stream {
             let number = self.next_object;
@@ -236,19 +248,15 @@ impl<'a> IncrementalWriter<'a> {
                 },
             );
             let size = old_size.max(number + 1);
-            write_xref_stream(
-                &mut out,
-                doc.trailer_dict(),
-                number,
-                size,
-                prev,
-                &entries,
-                false,
-            )?;
+            write_xref_stream(&mut out, &trailer, number, size, prev, &entries, false)?;
         } else {
+            // 只改 `/ID` 时一个对象也没有，表里也要有一段
+            if entries.is_empty() {
+                entries.insert(0, XrefEntry::Free);
+            }
             let last = entries.keys().next_back().copied().unwrap_or(0);
             let size = old_size.max(last + 1);
-            write_xref_table(&mut out, doc.trailer_dict(), size, prev, &entries)?;
+            write_xref_table(&mut out, &trailer, size, prev, &entries)?;
         }
         out.extend_from_slice(format!("startxref\n{xref_offset}\n%%EOF\n").as_bytes());
         Ok((out, allocated))

@@ -14,6 +14,8 @@ tracing.workspace = true
 serde.workspace = true
 # 解开内容流的 FlateDecode（PNG 预测器）；写回时按原过滤器原样保留压缩数据，只在需要时重新压缩
 flate2.workspace = true
+# 解开内容流的 BrotliDecode
+brotli-decompressor.workspace = true
 
 [lints]
 workspace = true

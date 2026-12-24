@@ -1,16 +1,20 @@
-//! 打开时补的内容组资源、坏页（内容组借页面的字体、图像、图形状态；页的类型写错），和补不了（加了密）时的拒绝。
+//! 打开时补的内容组资源、坏页（内容组借页面的字体、图像、图形状态；页的类型写错），补不了（加了密）时的拒绝，
+//! 和内容流解不开的页。
 
 use std::sync::Arc;
 
 use magpdf_content::PdfDocument;
+use magpdf_content::pdf::encode_flate;
 use magpdf_content::pdf::object::PdfObject;
+use magpdf_content::pdf::pages::walk_pages;
 use magpdf_content::pdf::repair;
 use magpdf_ipc::messages::{LineDash, ShapeKind};
-use pdfium_sys::{Bitmap, Document, Library, ObjectKind, RenderOptions};
+use pdfium_sys::{Bitmap, Document, Library, Matrix, ObjectKind, RenderOptions};
 
-use super::{BORROWED, BROKEN};
+use super::{BORROWED, BROKEN, UNDECODED};
 use crate::component::{ComponentKind, ComponentSpec};
 use crate::edit::{EditError, ObjectId, Paint, Session, ShapeSpec};
+use crate::save::SaveError;
 
 // ---- 样本 ----
 
@@ -678,7 +682,7 @@ fn encrypted_borrowing_pages_cannot_be_written() {
         let form = session.objects(0).unwrap()[0].id;
         refused(session.delete(&[form]), BORROWED);
         refused(
-            session.transform(&[form], pdfium_sys::Matrix::translation(1.0, 0.0)),
+            session.transform(&[form], Matrix::translation(1.0, 0.0)),
             BORROWED,
         );
         let clip = {
@@ -783,5 +787,286 @@ fn an_encrypted_file_with_a_mistyped_page_is_read_only() {
         }
         session.rotate_pages(&[0], 1).unwrap();
         assert!(session.save_full().is_ok());
+    });
+}
+
+// ---- 内容流解不开的页 ----
+
+const BLUE: &[u8] = b"0 0 1 rg 20 20 60 60 re f";
+
+/// hello_world_brotli 的内容流（`[/ASCII85Decode /BrotliDecode]`，PDFium 测试资源，BSD-3-Clause）。
+const HELLO_BROTLI: &[u8] =
+    b")c6U.*/CeGjP!eUoW?7+QLZtts4^Yb+d<AVStLHH+JAcF3W0^A\"r7abEOe*FhG.`aHC8C'9p_mb75CJ9\n\
+C3rDErhg/+~>";
+
+/// 一页的内容流：每条是（流字典里的过滤器那几项, 原始数据）。
+type Streams<'a> = &'a [(&'a str, &'a [u8])];
+
+/// 每页按给的内容流拼一份文档，页面 200×200，`/F1`、`/F2` 是 Courier-Bold。
+fn pages_with(pages: &[Streams<'_>]) -> Vec<u8> {
+    let mut objects = vec![
+        dict("<< /Type /Catalog /Pages 2 0 R >>"),
+        Vec::new(),
+        dict(FONT),
+    ];
+    let mut kids = Vec::new();
+    for streams in pages {
+        let page = objects.len() + 1;
+        kids.push(format!("{page} 0 R"));
+        let contents: Vec<String> = (0..streams.len())
+            .map(|i| format!("{} 0 R", page + 1 + i))
+            .collect();
+        objects.push(dict(&format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 3 0 R \
+             /F2 3 0 R >> >> /Contents [{}] >>",
+            contents.join(" ")
+        )));
+        objects.extend(streams.iter().map(|(filter, data)| stream(filter, data)));
+    }
+    objects[1] = dict(&format!(
+        "<< /Type /Pages /Kids [{}] /Count {} >>",
+        kids.join(" "),
+        pages.len()
+    ));
+    assemble(&objects, "")
+}
+
+/// 第 `page` 页每条内容流的过滤器和原始数据。
+fn raw_streams(bytes: &[u8], page: usize) -> Vec<(String, Vec<u8>)> {
+    let pdf = PdfDocument::load(bytes.to_vec()).unwrap();
+    let info = walk_pages(&pdf)[page].clone().unwrap();
+    info.contents
+        .stream_numbers()
+        .into_iter()
+        .map(|number| {
+            let Some(PdfObject::Stream(stream)) = pdf.object(number) else {
+                panic!("对象 {number} 不是流");
+            };
+            (format!("{:?}", stream.dict.get(b"Filter")), stream.data)
+        })
+        .collect()
+}
+
+/// `original` 里画得出东西的像素，`got` 里也不是白的。
+#[track_caller]
+fn assert_nothing_lost(got: &Bitmap, original: &Bitmap, what: &str) {
+    let white = |p: &[u8]| p[..3] == [255; 3];
+    let lost = (0..original.height())
+        .flat_map(|y| original.row(y).chunks(4).zip(got.row(y).chunks(4)))
+        .filter(|(before, after)| !white(before) && white(after))
+        .count();
+    assert_eq!(lost, 0, "{what}");
+}
+
+#[test]
+fn pages_whose_content_cannot_be_decoded_take_nothing() {
+    let broken_predictor = encode_flate(BLUE);
+    let original = pages_with(&[
+        &[("", BLUE)],
+        // 坏的 Brotli
+        &[("/Filter /BrotliDecode", b"unrecognized compressed payload")],
+        // 几条里只有一条解不开
+        &[("", BLUE), ("/Filter /Foo", b"\x8f\x01\x02\x93junk")],
+        // LZW 一上来就是码表里没有的码
+        &[("/Filter /LZWDecode", b"\x96\x00 binary")],
+        // 预测器参数不对
+        &[(
+            "/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns -1 >>",
+            &broken_predictor,
+        )],
+        // 不认得的过滤器，原始字节里有个没收口的字符串：往后接什么都算在字符串里
+        &[("/Filter /Foo", b"0 g (")],
+    ]);
+    with_lib(|lib| {
+        let mut session = open(lib, original.clone());
+        for page in 1..6 {
+            assert_eq!(
+                session.check_fidelity(page).unwrap(),
+                Some(UNDECODED),
+                "第 {page} 页"
+            );
+            refused(
+                session.insert_shape(page, &square((150.0, 150.0), (180.0, 180.0))),
+                UNDECODED,
+            );
+            refused(
+                session.place_component(page, &stamp(), (10.0, 50.0)),
+                UNDECODED,
+            );
+        }
+        assert_eq!(session.version(), 0);
+        // 别的页照常
+        assert_eq!(session.check_fidelity(0).unwrap(), None);
+        session
+            .insert_shape(0, &square((150.0, 150.0), (180.0, 180.0)))
+            .unwrap();
+        let want = render(session.document(), 0);
+        for saved in [
+            session.save_full().unwrap().bytes,
+            session.save_incremental().unwrap().bytes,
+        ] {
+            assert_eq!(plain(lib, &saved, 0), want);
+            for page in 1..6 {
+                // 解不开的那条原样留着（同一页上没压缩的好流，完整保存会压一遍，画面不变）
+                let (kept, before) = (raw_streams(&saved, page), raw_streams(&original, page));
+                assert_eq!(kept.len(), before.len(), "第 {page} 页");
+                for bad in before.iter().filter(|(filter, _)| filter != "None") {
+                    assert!(kept.contains(bad), "第 {page} 页：{kept:?}");
+                }
+                assert_eq!(plain(lib, &saved, page), plain(lib, &original, page));
+            }
+        }
+    });
+}
+
+/// 解不开、但 PDFium 读到的照样是正常内容的页：加的东西存盘重开还在，原来的画面也在。
+#[test]
+fn pages_pdfium_still_reads_can_be_added_to() {
+    let empty = encode_flate(b"");
+    let text = b"0 0 1 rg 20 20 60 60 re f BT /F1 12 Tf 30 150 Td (Hello) Tj ET";
+    let cut = encode_flate(text);
+    let cut = &cut[..cut.len() - 4];
+    let original = pages_with(&[
+        &[("/Filter /Crypt", BLUE)],
+        &[("/Filter /FlateDecode", &empty)],
+        &[("/Filter /FlateDecode", cut)],
+        &[("/Filter /Foo", BLUE)],
+        &[("/Filter /FlateDecode", BLUE)],
+    ]);
+    with_lib(|lib| {
+        let mut session = open(lib, original.clone());
+        for page in 0..5 {
+            session
+                .insert_shape(page, &square((150.0, 150.0), (180.0, 180.0)))
+                .unwrap();
+        }
+        let saved = session.save_full().unwrap().bytes;
+        for page in 0..5 {
+            let got = plain(lib, &saved, page);
+            assert_eq!(got, render(session.document(), page), "第 {page} 页");
+            let before = plain(lib, &original, page);
+            assert_ne!(got, before, "第 {page} 页加上了方块");
+            assert_nothing_lost(&got, &before, &format!("第 {page} 页原来的画面还在"));
+        }
+    });
+}
+
+#[test]
+fn brotli_pages_can_be_changed_and_added_to() {
+    let brotli = "/Filter [/ASCII85Decode /BrotliDecode]";
+    let original = pages_with(&[&[(brotli, HELLO_BROTLI)], &[(brotli, HELLO_BROTLI)]]);
+    with_lib(|lib| {
+        let before = plain(lib, &original, 0);
+        let mut session = open(lib, original.clone());
+        assert_eq!(&render(session.document(), 0), &before);
+        assert_eq!(session.check_fidelity(0).unwrap(), None);
+        let text = text_object(&mut session, 0);
+        session
+            .transform(&[text], Matrix::translation(20.0, 10.0))
+            .unwrap();
+        session
+            .insert_shape(0, &square((150.0, 150.0), (180.0, 180.0)))
+            .unwrap();
+        let want = render(session.document(), 0);
+        assert_ne!(want, before);
+        for saved in [
+            session.save_full().unwrap().bytes,
+            session.save_incremental().unwrap().bytes,
+        ] {
+            assert_eq!(plain(lib, &saved, 0), want);
+            // 没改的页原样留着
+            assert_eq!(raw_streams(&saved, 1), raw_streams(&original, 1));
+            assert_eq!(plain(lib, &saved, 1), before);
+        }
+    });
+}
+
+/// 加了密、trailer 里没有 `/ID`（40 位 RC4，空口令）。绕过打开时补 `/ID` 的那一步直接交给 PDFium 的话，存盘时它
+/// 另做一套密钥，自检拦下不写出去；[`super::open_file`] 打开的照常存，磁盘上的文件打开时不动。
+#[test]
+fn encrypted_files_without_an_id_are_saved_only_with_the_same_keys() {
+    let original = assemble(
+        &[
+            dict("<< /Type /Catalog /Pages 2 0 R >>"),
+            dict("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+            dict("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>"),
+            // 0 0 1 rg 20 20 60 60 re f（按空口令、空的 /ID 加好密）
+            stream(
+                "",
+                b"\x6a\xf8\x3c\xe5\x4d\xbd\x3c\x01\x70\xb0\xda\x2b\xfe\xac\x61\x5b\xfc\x3a\xae\x38\x23\x43\x01\
+                  \x7f\x6a",
+            ),
+            dict(
+                "<< /Filter /Standard /V 1 /R 2 /P -4 \
+                 /O <2055C756C72E1AD702608E8196ACAD447AD32D17CFF583235F6DD15FED7DAB67> \
+                 /U <F010714C0A1C95252D8ABCDEF4B77CBC571110A620CC602B4B5086A257160465> >>",
+            ),
+        ],
+        "/Encrypt 5 0 R",
+    );
+    let file = std::env::temp_dir().join(format!("magpdf-no-id-{}.pdf", std::process::id()));
+    std::fs::write(&file, &original).unwrap();
+    with_lib(|lib| {
+        let mut session = open(lib, original.clone());
+        session
+            .insert_shape(0, &square((150.0, 150.0), (180.0, 180.0)))
+            .unwrap();
+        assert!(matches!(session.save_full(), Err(SaveError::KeyChanged)));
+
+        let mut session = Session::open(lib, &file, None).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        session
+            .insert_shape(0, &square((150.0, 150.0), (180.0, 180.0)))
+            .unwrap();
+        let want = render(session.document(), 0);
+        let saved = session.save_full().unwrap().bytes;
+        assert_eq!(plain(lib, &saved, 0), want);
+        assert_ne!(want, plain(lib, &original, 0));
+    });
+    std::fs::remove_file(&file).unwrap();
+}
+
+/// 加了密（空口令）、第二页的内容流解密以后还解不开：这种文件读写层读不了原来的字节，导出这一页来看。
+#[test]
+fn undecodable_pages_of_encrypted_files_take_nothing() {
+    let page = |contents: usize| {
+        dict(&format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents {contents} 0 R >>"
+        ))
+    };
+    let original = assemble(
+        &[
+            dict("<< /Type /Catalog /Pages 2 0 R >>"),
+            dict("<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>"),
+            page(4),
+            // 0 0 1 rg 20 20 60 60 re f（按那个口令加好密）
+            stream(
+                "",
+                b"\x47\x63\x1e\x9a\x28\x83\x2b\x57\x8c\xbd\x29\xb2\xf2\x78\xbd\x9d\x15\x57\x10\x7f\x16\xff\xb2\
+                  \xc6\x49",
+            ),
+            page(6),
+            stream("/Filter /BrotliDecode", b"arbitrary bytes, decrypted to junk"),
+            dict(ENCRYPT),
+        ],
+        &format!("/Encrypt 7 0 R {ID}"),
+    );
+    with_lib(|lib| {
+        let mut session = open(lib, original.clone());
+        assert_eq!(session.check_fidelity(1).unwrap(), Some(UNDECODED));
+        refused(
+            session.insert_shape(1, &square((150.0, 150.0), (180.0, 180.0))),
+            UNDECODED,
+        );
+        assert_eq!(session.check_fidelity(0).unwrap(), None);
+        session
+            .insert_shape(0, &square((150.0, 150.0), (180.0, 180.0)))
+            .unwrap();
+        let want = render(session.document(), 0);
+        // 加了密的不能增量保存
+        let saved = session.save_full().unwrap().bytes;
+        assert_eq!(plain(lib, &saved, 0), want);
+        assert_ne!(want, plain(lib, &original, 0));
+        assert_eq!(plain(lib, &saved, 1), plain(lib, &original, 1));
     });
 }

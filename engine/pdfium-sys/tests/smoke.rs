@@ -22,25 +22,38 @@ fn with_library(f: impl FnOnce(&Library)) {
 
 /// 手工拼一个单页 PDF（200×100 点），交叉引用表偏移按实际字节计算。
 fn minimal_pdf(content: &str, resources: &str, extra_objects: &[&str]) -> Vec<u8> {
-    let mut objects: Vec<String> = vec![
-        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
-        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+    pdf_with_content("", content.as_bytes(), resources, extra_objects)
+}
+
+/// 同 [`minimal_pdf`]，内容流的字典里另加 `entries`，数据原样放进去（可以是二进制）。
+fn pdf_with_content(
+    entries: &str,
+    content: &[u8],
+    resources: &str,
+    extra_objects: &[&str],
+) -> Vec<u8> {
+    let mut stream = format!("<< /Length {} {entries}>>\nstream\n", content.len()).into_bytes();
+    stream.extend_from_slice(content);
+    stream.extend_from_slice(b"\nendstream");
+    let mut objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
         format!(
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources {resources} >>"
-        ),
-        format!(
-            "<< /Length {} >>\nstream\n{content}\nendstream",
-            content.len()
-        ),
+        )
+        .into_bytes(),
+        stream,
     ];
-    objects.extend(extra_objects.iter().map(|s| (*s).to_owned()));
+    objects.extend(extra_objects.iter().map(|s| s.as_bytes().to_vec()));
 
     let mut out = Vec::new();
     out.extend_from_slice(b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n");
     let mut offsets = Vec::new();
     for (i, body) in objects.iter().enumerate() {
         offsets.push(out.len());
-        out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
     }
     let xref = out.len();
     out.extend_from_slice(
@@ -129,6 +142,33 @@ fn render_and_inspect_objects() {
         let fill = obj.fill_color().expect("fill color");
         assert_eq!((fill.r, fill.g, fill.b), (0, 0, 255));
         assert_eq!(page.text().expect("text page").char_count(), 0);
+    });
+}
+
+/// `/Filter /BrotliDecode`（PDF 2.0 扩展）的内容流要解得开：PDFium 默认关着，库初始化时打开（配置版本 6）。
+/// 不开的话这一页整页空白。
+#[test]
+fn brotli_content_streams_are_decoded() {
+    // 不压缩的 Brotli 流（测试不用带编码器）：一个字节一个原样照抄的元数据块，最后一个空的结束块。不解码直接
+    // 读的话，内容被块头拆得支离破碎，画不出方块：测试能过只能是解开了。
+    let mut brotli = Vec::new();
+    for (i, &byte) in BLUE_SQUARE.as_bytes().iter().enumerate() {
+        // 第一块的头里多一位窗口大小（WBITS=16）
+        brotli.extend_from_slice(if i == 0 {
+            &[0x00, 0x00, 0x10]
+        } else {
+            &[0x00, 0x00, 0x08]
+        });
+        brotli.push(byte);
+    }
+    brotli.push(0x03);
+    with_library(|lib| {
+        let pdf = pdf_with_content("/Filter /BrotliDecode", &brotli, "<< >>", &[]);
+        let doc = Document::load_bytes(lib, pdf, None).expect("load");
+        let page = doc.page(0).expect("page");
+        assert_eq!(page.object_count(), 1);
+        let bmp = page.render(RenderOptions::default()).expect("render");
+        assert_eq!(bmp.pixel(50, 50), [255, 0, 0, 255], "蓝色方块");
     });
 }
 

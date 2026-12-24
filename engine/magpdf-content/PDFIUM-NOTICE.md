@@ -9,7 +9,7 @@
 | --- | --- |
 | `src/pdf/lexer.rs` | `core/fpdfapi/parser/cpdf_syntax_parser.cpp` |
 | `src/pdf/reader.rs` | `core/fpdfapi/parser/cpdf_parser.cpp`、`cpdf_cross_ref_table.cpp`、`cpdf_object_stream.cpp` |
-| `src/pdf/filter.rs` | `core/fpdfapi/parser/fpdf_parser_decode.cpp`、`cpdf_stream_acc.cpp`、`core/fxcodec/flate/flatemodule.cpp` |
+| `src/pdf/filter.rs` | `core/fpdfapi/parser/fpdf_parser_decode.cpp`、`cpdf_stream_acc.cpp`、`core/fxcodec/flate/flatemodule.cpp`、`core/fxcodec/image_predictors.cpp`、`core/fxcodec/brotli/brotli_decoder.cpp`（解压本身用 `brotli-decompressor`） |
 | `src/pdf/pages.rs`、`src/pdf/pairs.rs` | `core/fpdfapi/parser/cpdf_document.cpp`、`core/fpdfapi/page/cpdf_page.cpp`、`cpdf_pageobjectholder.cpp` |
 | `src/content/mod.rs` | `core/fpdfapi/page/cpdf_contentparser.cpp` |
 | `src/content/parser.rs`、`src/content/inline.rs` | `core/fpdfapi/page/cpdf_streamparser.cpp` |

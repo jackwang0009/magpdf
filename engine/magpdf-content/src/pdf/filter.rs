@@ -5,7 +5,16 @@
 
 use std::io::{Read, Write};
 
+use brotli_decompressor::{BrotliDecompressStream, BrotliResult, BrotliState, StandardAlloc};
+
 use super::object::{PdfObject, hex_value, is_whitespace};
+use crate::content::parser::{Element, StreamParser};
+
+/// 解一层引用的函数。
+type Resolve<'a> = &'a dyn Fn(&PdfObject) -> Option<PdfObject>;
+
+/// Brotli 解出来的上限，和 PDFium 一样（`kMaxDecodeBytes`）。
+const BROTLI_LIMIT: usize = 1 << 30;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FilterError {
@@ -19,6 +28,8 @@ pub enum FilterError {
     Ascii85,
     #[error("LZW 数据损坏")]
     Lzw,
+    #[error("预测器的参数无效")]
+    Predictor,
 }
 
 fn name_of(obj: &PdfObject) -> Option<String> {
@@ -51,12 +62,137 @@ pub fn apply_filter_chain(
     Ok(out)
 }
 
-fn parm_int(parms: Option<&PdfObject>, key: &[u8], default: i64) -> i64 {
-    parms
-        .and_then(PdfObject::as_dict)
-        .and_then(|d| d.get(key))
-        .and_then(PdfObject::as_int)
-        .unwrap_or(default)
+/// `/DecodeParms` 里的解码参数（PDFium 的 `GetAndCheckDecodeParams`）。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DecodeParams {
+    predictor: i32,
+    early_change: bool,
+    colors: i32,
+    bits: i32,
+    columns: i32,
+}
+
+impl DecodeParams {
+    /// 参数无效、或者要反解预测器而一行的长度是 0 时是 `None`：PDFium 这时不解码，整条流按原始字节用。
+    pub(crate) fn read(parms: Option<&PdfObject>, resolve: Resolve<'_>) -> Option<Self> {
+        let dict = parms.and_then(PdfObject::as_dict);
+        // `GetIntegerFor`：键不在时用默认值；在但不是数的当 0，引用解一层
+        Self::check(|key, default| {
+            let Some(value) = dict.and_then(|d| d.get(key)) else {
+                return default;
+            };
+            let resolved = match value {
+                PdfObject::Ref(..) => resolve(value),
+                _ => None,
+            };
+            match resolved.as_ref().unwrap_or(value) {
+                PdfObject::Bool(b) => i32::from(*b),
+                other => other.get_integer(),
+            }
+        })
+    }
+
+    /// 同 [`Self::read`]，参数由 `int` 取（键、默认值）：内联图像的参数不是 [`PdfObject`]。
+    pub(crate) fn check(int: impl Fn(&[u8], i32) -> i32) -> Option<Self> {
+        let params = Self {
+            predictor: int(b"Predictor", 0),
+            early_change: int(b"EarlyChange", 1) != 0,
+            colors: int(b"Colors", 1),
+            bits: int(b"BitsPerComponent", 8),
+            columns: int(b"Columns", 1),
+        };
+        if params.colors < 0 || params.bits < 0 || params.columns < 0 {
+            return None;
+        }
+        let bits = params
+            .columns
+            .checked_mul(params.colors)?
+            .checked_mul(params.bits)?;
+        if bits > i32::MAX - 7 {
+            return None;
+        }
+        if (params.predictor >= 10 || params.predictor == 2) && bits == 0 {
+            return None;
+        }
+        Some(params)
+    }
+
+    /// 一行有几个字节（`CalculatePitch8`）。参数在 [`Self::read`] 里查过，乘不出界。
+    fn row_size(&self) -> usize {
+        (self.bits as usize * self.colors as usize * self.columns as usize).div_ceil(8)
+    }
+
+    /// 照 PDFium 的 `ApplyPredictor` 反解预测器（10 以上是 PNG，2 是 TIFF，别的不动）；PNG 一行都凑不出时是
+    /// `None`。
+    pub(crate) fn apply_predictor(&self, mut data: Vec<u8>) -> Option<Vec<u8>> {
+        if self.predictor >= 10 {
+            return self.png(&data);
+        }
+        if self.predictor == 2 {
+            for row in data.chunks_mut(self.row_size()) {
+                self.tiff_row(row);
+            }
+        }
+        Some(data)
+    }
+
+    /// `PngPredictor`：每行开头是这一行的滤波方式。最后一行不完整时照样处理已有的部分。
+    fn png(&self, data: &[u8]) -> Option<Vec<u8>> {
+        let row_size = self.row_size();
+        if (data.len() + row_size) / (row_size + 1) == 0 {
+            return None;
+        }
+        let bpp = (self.colors as usize * self.bits as usize).div_ceil(8);
+        let mut out = Vec::with_capacity(data.len());
+        // 上一行在 `out` 里的起点；第一行没有
+        let mut above: Option<usize> = None;
+        for chunk in data.chunks(row_size + 1) {
+            let (tag, line) = (chunk[0], &chunk[1..]);
+            let start = out.len();
+            for (i, &byte) in line.iter().enumerate() {
+                let left = if i >= bpp { out[start + i - bpp] } else { 0 };
+                let up = above.map_or(0, |at| out[at + i]);
+                let up_left = above.filter(|_| i >= bpp).map_or(0, |at| out[at + i - bpp]);
+                let predicted = match tag {
+                    1 => left,
+                    2 => up,
+                    3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
+                    4 => paeth(left, up, up_left),
+                    _ => 0,
+                };
+                out.push(byte.wrapping_add(predicted));
+            }
+            above = Some(start);
+        }
+        Some(out)
+    }
+
+    /// `TiffPredictLine`。位数乘颜色数不足 8（每个分量 2、4 位的单色）时它把每个字节翻倍，照做。
+    fn tiff_row(&self, row: &mut [u8]) {
+        if self.bits == 1 {
+            // 一位一位地和前一位（已经改好的）异或
+            let row_bits = (self.colors as usize * self.columns as usize).min(row.len() * 8);
+            for i in 1..row_bits {
+                let previous = (row[(i - 1) / 8] >> (7 - (i - 1) % 8)) & 1;
+                row[i / 8] ^= previous << (7 - i % 8);
+            }
+            return;
+        }
+        let bpp = (self.bits as usize * self.colors as usize) / 8;
+        if self.bits == 16 {
+            let mut i = bpp;
+            while i + 1 < row.len() {
+                let left = u16::from_be_bytes([row[i - bpp], row[i - bpp + 1]]);
+                let value = left.wrapping_add(u16::from_be_bytes([row[i], row[i + 1]]));
+                row[i..i + 2].copy_from_slice(&value.to_be_bytes());
+                i += 2;
+            }
+        } else {
+            for i in bpp..row.len() {
+                row[i] = row[i].wrapping_add(row[i - bpp]);
+            }
+        }
+    }
 }
 
 pub(crate) fn apply_one(
@@ -67,15 +203,18 @@ pub(crate) fn apply_one(
     let Some(name) = name_of(filter) else {
         return Err(FilterError::Unsupported(format!("{filter:?}")));
     };
+    let params =
+        || DecodeParams::read(parms, &|value| Some(value.clone())).ok_or(FilterError::Predictor);
     match name.as_str() {
         "FlateDecode" | "Fl" => {
+            let params = params()?;
             let raw = inflate(data)?;
-            Ok(unpredict(&raw, parm_int(parms, b"Predictor", 1), parms))
+            params.apply_predictor(raw).ok_or(FilterError::Predictor)
         }
         "LZWDecode" | "LZW" => {
-            let early = parm_int(parms, b"EarlyChange", 1);
-            let raw = lzw_decode(data, early == 1)?;
-            Ok(unpredict(&raw, parm_int(parms, b"Predictor", 1), parms))
+            let params = params()?;
+            let raw = lzw_decode(data, params.early_change)?;
+            params.apply_predictor(raw).ok_or(FilterError::Predictor)
         }
         "ASCIIHexDecode" | "AHx" => Ok(ascii_hex(data)),
         "ASCII85Decode" | "A85" => ascii85(data),
@@ -109,16 +248,16 @@ pub fn encode_flate(data: &[u8]) -> Vec<u8> {
 ///
 /// 内容流的字节必须和 PDFium 解释的那一串完全相同，所以解不开时怎么办也得照它的来：
 ///
-/// - `/Filter` 既不是名字也不是数组、数组里有不是名字的项、除最后一个以外有不属于文本类的过滤器：
-///   整条流按原始字节用；
+/// - `/Filter` 既不是名字也不是数组、数组里有不是名字的项、除最后一个以外有不属于文本类的过滤器（Brotli、
+///   Crypt 也不算文本类）：整条流按原始字节用；
 /// - Flate 解到哪儿算哪儿，数据损坏时保留已经解出来的部分；
-/// - LZW 解码失败、预测器的参数无效：整条流按原始字节用；
-/// - 遇到不认识的过滤器（图像类的，或者这一版 PDFium 没编进去的，比如 Brotli）就停下，
-///   用到此为止解出来的数据；
+/// - Brotli（只认全名 `BrotliDecode`）要整条解完，空的、坏的、被截断的、解出来超过 1 GiB 的都算失败；
+/// - LZW、Brotli 解码失败，预测器的参数无效或者反解失败：整条流按原始字节用；
+/// - 遇到不认识的过滤器（图像类的）就停下，用到此为止解出来的数据；
 /// - 最后一个字节都没解出来时，用原始字节（只有一种例外：完好的、压缩过的空流按空的算，PDFium 读那几个字节也
 ///   什么都不画）。
 ///
-/// `filter`、`parms` 是已经解过一层引用的 `/Filter` 和 `/DecodeParms`；`resolve` 用来解数组里的引用。
+/// `filter`、`parms` 是已经解过一层引用的 `/Filter` 和 `/DecodeParms`；`resolve` 用来解数组里、参数字典里的引用。
 pub fn decode_like_pdfium(
     data: &[u8],
     filter: Option<&PdfObject>,
@@ -132,7 +271,7 @@ pub fn decode_like_pdfium(
 /// 都解成功了（没有过滤器也算）。
 ///
 /// 不完整时，PDFium 用的那一串字节（返回的第一项）只是它自己的看法：停在不认得的过滤器前面、解码失败后
-/// 退回原始字节……别的阅读器（比如支持 Brotli 的）读同一条流，得到的可以是另一串。写回层不能拿这样的
+/// 退回原始字节……别的阅读器（比如认得那种过滤器的）读同一条流，得到的可以是另一串。写回层不能拿这样的
 /// 字节配上一个新的 `/Filter` 把原来的流换掉，见 `rewrite::save`。
 ///
 /// 没有管的一种情况：Flate 数据损坏时 PDFium 用已经解出来的那一部分，这里照样算完整。
@@ -142,24 +281,72 @@ pub fn decode_like_pdfium_checked(
     parms: Option<&PdfObject>,
     resolve: &dyn Fn(&PdfObject) -> Option<PdfObject>,
 ) -> (Vec<u8>, bool) {
-    if data.is_empty() {
-        return (Vec::new(), true);
+    let (decoded, outcome) = decode(data, filter, parms, resolve);
+    (decoded, outcome == Outcome::Whole)
+}
+
+/// 这条内容流解出来是不是乱码。是的话这一页连往上添加内容都不行：PDFium 读的是没解开的原始字节（停在不认得的
+/// 过滤器前面时是半截解出来的数据），新加的内容接在这串字节后面，可能被它吞掉，存盘重开就没了；生成内容流时
+/// PDFium 还会删掉它没看到用上的页面资源，能解开这条流的别的阅读器读这一页就缺东西了。
+///
+/// 解不开却照样读到正常内容的不算：只跳过了 `/Crypt`、压缩过的空流、`/Filter` 写错了而数据本来就是明文。
+pub(crate) fn content_is_garbled(
+    data: &[u8],
+    filter: Option<&PdfObject>,
+    parms: Option<&PdfObject>,
+    resolve: Resolve<'_>,
+) -> bool {
+    let (decoded, outcome) = decode(data, filter, parms, resolve);
+    match outcome {
+        Outcome::Whole | Outcome::Decrypted => false,
+        Outcome::Stopped | Outcome::Raw => {
+            !is_deflated_nothing(data) && !looks_like_content(&decoded)
+        }
     }
-    let raw = |complete: bool| (data.to_vec(), complete);
+}
+
+/// 一次解码走到哪一步。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    /// 每个过滤器都认得、都解成了。
+    Whole,
+    /// 跳过了 `/Crypt`，别的都解成了：PDFium 读到的就是正常内容；数据要是真的另外加过密，这里看到的不是明文
+    /// （加了密的文档读写层本来就解不开）。
+    Decrypted,
+    /// 停在不认得的过滤器前面：读到的是半截解出来的数据。
+    Stopped,
+    /// 解不开：读原始字节。
+    Raw,
+}
+
+fn decode(
+    data: &[u8],
+    filter: Option<&PdfObject>,
+    parms: Option<&PdfObject>,
+    resolve: Resolve<'_>,
+) -> (Vec<u8>, Outcome) {
+    if data.is_empty() {
+        return (Vec::new(), Outcome::Whole);
+    }
+    let raw = || (data.to_vec(), Outcome::Raw);
     let mut decoders: Vec<(Vec<u8>, Option<PdfObject>)> = Vec::new();
     match filter {
-        None | Some(PdfObject::Null) => return raw(true),
+        None | Some(PdfObject::Null) => return (data.to_vec(), Outcome::Whole),
         Some(PdfObject::Array(items)) => {
+            // 空数组：PDFium 直接用原始字节，那就是内容
+            if items.is_empty() {
+                return (data.to_vec(), Outcome::Whole);
+            }
             let mut names = Vec::with_capacity(items.len());
             for item in items {
                 match resolve(item) {
                     Some(PdfObject::Name(name)) => names.push(name),
-                    _ => return raw(false),
+                    _ => return raw(),
                 }
             }
-            let text_only = names.len().saturating_sub(1);
+            let text_only = names.len() - 1;
             if names[..text_only].iter().any(|n| !is_text_decoder(n)) {
-                return raw(false);
+                return raw();
             }
             let parm_items = match parms {
                 Some(PdfObject::Array(a)) => Some(a),
@@ -179,44 +366,135 @@ pub fn decode_like_pdfium_checked(
                 parms.filter(|p| p.as_dict().is_some()).cloned(),
             ));
         }
-        Some(_) => return raw(false),
+        Some(_) => return raw(),
     }
 
-    let mut complete = true;
+    let (mut crypt, mut stopped) = (false, false);
     let mut decoded: Option<Vec<u8>> = None;
     for (name, parm) in &decoders {
         let src: &[u8] = decoded.as_deref().unwrap_or(data);
+        let parm = parm.as_ref();
         let out = match name.as_slice() {
-            // PDFium 跳过它；数据要是真的另外加过密，这里看到的就不是明文。
+            // PDFium 跳过它。
             b"Crypt" => {
-                complete = false;
+                crypt = true;
                 continue;
             }
-            b"FlateDecode" | b"Fl" => flate_or_lzw(false, src, parm.as_ref()),
-            b"LZWDecode" | b"LZW" => flate_or_lzw(true, src, parm.as_ref()),
+            b"FlateDecode" | b"Fl" => flate_or_lzw(false, src, parm, resolve),
+            b"LZWDecode" | b"LZW" => flate_or_lzw(true, src, parm, resolve),
             b"ASCII85Decode" | b"A85" => Some(a85_decode_pdfium(src).0),
             b"ASCIIHexDecode" | b"AHx" => Some(hex_decode_pdfium(src).0),
             b"RunLengthDecode" | b"RL" => run_length_decode_pdfium(src).map(|r| r.0),
+            b"BrotliDecode" => DecodeParams::read(parm, resolve).and_then(|params| {
+                brotli_decode_pdfium(src, 0).and_then(|(out, _)| params.apply_predictor(out))
+            }),
             // 当作图像解码器：到此为止。
             _ => {
-                complete = false;
+                stopped = true;
                 break;
             }
         };
         match out {
             Some(out) => decoded = Some(out),
-            None => return raw(false),
+            None => return raw(),
         }
     }
+    let outcome = match (stopped, crypt) {
+        (true, _) => Outcome::Stopped,
+        (false, true) => Outcome::Decrypted,
+        (false, false) => Outcome::Whole,
+    };
     match decoded {
-        Some(out) if !out.is_empty() => (out, complete),
+        Some(out) if !out.is_empty() => (out, outcome),
         // 压缩过的空流（PDFium 整份重写时会把空的内容流写成这样）：真正的内容就是空的。
-        Some(_) if complete && decoders.len() == 1 && is_deflated_nothing(data) => {
-            (Vec::new(), true)
+        Some(_)
+            if outcome == Outcome::Whole && decoders.len() == 1 && is_deflated_nothing(data) =>
+        {
+            (Vec::new(), Outcome::Whole)
         }
+        // 只有 /Crypt：原始字节就是内容。
+        None if outcome == Outcome::Decrypted => (data.to_vec(), outcome),
         // 有过滤器而一个字节都没解出来：PDFium 退回去用原始字节，那不是这条流真正的内容。
-        _ => raw(false),
+        _ => raw(),
     }
+}
+
+/// PDFium 的 `BrotliDecoder::Decode`：整条解完才算数。空输入、数据坏了或者被截断、解出来超过 [`BROTLI_LIMIT`]
+/// 都是失败（`None`）。`expected` 是预计解出多长（内联图像按图像大小给，别的给 0，按输入长度算）。返回（解出来
+/// 的数据，用掉的输入字节数）：流结束以后多出来的字节不算用掉。
+pub(crate) fn brotli_decode_pdfium(src: &[u8], expected: usize) -> Option<(Vec<u8>, usize)> {
+    brotli_decode_within(src, expected, BROTLI_LIMIT)
+}
+
+fn brotli_decode_within(src: &[u8], expected: usize, limit: usize) -> Option<(Vec<u8>, usize)> {
+    if src.is_empty() {
+        return None;
+    }
+    let expected = if expected == 0 { src.len() } else { expected };
+    if expected > limit {
+        return None;
+    }
+    let mut state = BrotliState::new(
+        StandardAlloc::default(),
+        StandardAlloc::default(),
+        StandardAlloc::default(),
+    );
+    let mut out = vec![0u8; expected];
+    let (mut available_in, mut consumed, mut written, mut total) = (src.len(), 0, 0, 0);
+    loop {
+        let mut available_out = out.len() - written;
+        let result = BrotliDecompressStream(
+            &mut available_in,
+            &mut consumed,
+            src,
+            &mut available_out,
+            &mut written,
+            &mut out,
+            &mut total,
+            &mut state,
+        );
+        match result {
+            BrotliResult::NeedsMoreOutput if out.len() < limit => {
+                let size = out.len().saturating_mul(2).min(limit);
+                out.resize(size, 0);
+            }
+            BrotliResult::ResultSuccess => {
+                out.truncate(written);
+                return Some((out, consumed));
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// 这串字节像不像一段正常的内容流（`/Filter` 写错了、数据其实是明文时就是这样）：只有可打印的字符和空白，
+/// 关键字都是认得的操作符，字符串、数组、字典都有结束（后面接的内容不会被它吞进去）。内联图像不认：它的数据
+/// 不是明文。
+fn looks_like_content(data: &[u8]) -> bool {
+    // 接一个记号在后面：前面有没结束的字符串、字典这些，它就读不出来
+    const END: &[u8] = b"magpdf-end";
+    let printable = |b: &u8| matches!(*b, b' '..=b'~' | b'\t' | b'\n' | b'\r' | 0x0C);
+    if !data.iter().all(printable) {
+        return false;
+    }
+    let probe = [data, b"\n", END].concat();
+    let mut parser = StreamParser::new(&probe);
+    loop {
+        match parser.next_element() {
+            Element::EndOfData => return false,
+            Element::Keyword if parser.word() == END => return true,
+            Element::Keyword if !is_operator(parser.word()) => return false,
+            _ => {}
+        }
+    }
+}
+
+/// 是不是内容流里的操作符（PDF 规范附录 A，内联图像的三个除外）。
+fn is_operator(word: &[u8]) -> bool {
+    const OPERATORS: &str = "b B b* B* BDC BMC BT BX c cm CS cs d d0 d1 Do DP EMC ET EX f F f* G g gs h i j J \
+                             K k l m M MP n q Q re RG rg ri s S SC sc SCN scn sh T* Tc Td TD Tf Tj TJ TL Tm \
+                             Tr Ts Tw Tz v w W W* y ' \"";
+    OPERATORS.split(' ').any(|op| op.as_bytes() == word)
 }
 
 /// 是不是完好的、什么都没压的 zlib 数据（`78 9c 03 00 00 00 00 01` 这样的十来个字节）。
@@ -249,37 +527,19 @@ fn is_text_decoder(name: &[u8]) -> bool {
 }
 
 /// `FlateOrLZWDecode`：参数无效、LZW 失败、预测器失败时返回 `None`。
-fn flate_or_lzw(lzw: bool, src: &[u8], parms: Option<&PdfObject>) -> Option<Vec<u8>> {
-    let predictor = predictor_of(parms)?;
+fn flate_or_lzw(
+    lzw: bool,
+    src: &[u8],
+    parms: Option<&PdfObject>,
+    resolve: Resolve<'_>,
+) -> Option<Vec<u8>> {
+    let params = DecodeParams::read(parms, resolve)?;
     let raw = if lzw {
-        lzw_decode_pdfium(src, parm_int(parms, b"EarlyChange", 1) != 0)?.0
+        lzw_decode_pdfium(src, params.early_change)?.0
     } else {
         inflate_lenient(src).0
     };
-    if predictor >= 10 || predictor == 2 {
-        return Some(unpredict(&raw, predictor, parms));
-    }
-    Some(raw)
-}
-
-/// Flate、LZW 的 `/DecodeParms` 里的预测器。参数无效时是 `None`：PDFium 这时不解码，整条流按原始字节用。
-pub(crate) fn predictor_of(parms: Option<&PdfObject>) -> Option<i64> {
-    let int = |key: &[u8], default: i64| parm_int(parms, key, default);
-    let predictor = int(b"Predictor", 0);
-    let colors = int(b"Colors", 1);
-    let bpc = int(b"BitsPerComponent", 8);
-    let columns = int(b"Columns", 1);
-    if colors < 0 || bpc < 0 || columns < 0 {
-        return None;
-    }
-    let bits = columns.checked_mul(colors)?.checked_mul(bpc)?;
-    if bits > i64::from(i32::MAX) - 7 {
-        return None;
-    }
-    if (predictor >= 10 || predictor == 2) && (bits + 7) / 8 <= 0 {
-        return None;
-    }
-    Some(predictor)
+    params.apply_predictor(raw)
 }
 
 /// 解开一层 zlib 数据，用最高级别重新压一遍；边解边压，内存里不放解出来的那一份。数据坏了或者没有结尾、解出来
@@ -593,61 +853,6 @@ pub(crate) fn run_length_decode_pdfium(src: &[u8]) -> Option<(Vec<u8>, usize)> {
     Some((out, (i + 1).min(src.len())))
 }
 
-/// PNG / TIFF 预测器反解（预测器 10–15）。预览器 2 只在图像流里出现，这里也一并处理。
-fn unpredict(data: &[u8], predictor: i64, parms: Option<&PdfObject>) -> Vec<u8> {
-    if predictor <= 1 {
-        return data.to_vec();
-    }
-    let colors = parm_int(parms, b"Colors", 1).clamp(1, 32) as usize;
-    let bpc = parm_int(parms, b"BitsPerComponent", 8).clamp(1, 16) as usize;
-    let columns = parm_int(parms, b"Columns", 1).max(1) as usize;
-    let row_bytes = columns
-        .saturating_mul(colors)
-        .saturating_mul(bpc)
-        .div_ceil(8);
-    let bpp = colors.saturating_mul(bpc).div_ceil(8).max(1);
-    if predictor == 2 {
-        if bpc != 8 {
-            return data.to_vec();
-        }
-        let mut out = data.to_vec();
-        for row in out.chunks_mut(row_bytes) {
-            for i in bpp..row.len() {
-                row[i] = row[i].wrapping_add(row[i - bpp]);
-            }
-        }
-        return out;
-    }
-    let row_len = row_bytes + 1;
-    if row_len == 0 {
-        return data.to_vec();
-    }
-    let mut out = Vec::with_capacity(data.len());
-    let mut prev = vec![0u8; row_bytes];
-    for chunk in data.chunks(row_len) {
-        // 最后一行不完整时照样处理已有的部分（PDFium 的 `PNG_Predictor` 也是这样）。
-        let ft = chunk[0];
-        let mut row = chunk[1..].to_vec();
-        for i in 0..row.len() {
-            let left = if i >= bpp { row[i - bpp] } else { 0 };
-            let up = prev[i];
-            let up_left = if i >= bpp { prev[i - bpp] } else { 0 };
-            let v = match ft {
-                0 => 0,
-                1 => left,
-                2 => up,
-                3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
-                4 => paeth(left, up, up_left),
-                _ => 0,
-            };
-            row[i] = row[i].wrapping_add(v);
-        }
-        prev.clone_from(&row);
-        out.extend_from_slice(&row);
-    }
-    out
-}
-
 fn paeth(a: u8, b: u8, c: u8) -> u8 {
     let p = i32::from(a) + i32::from(b) - i32::from(c);
     let pa = (p - i32::from(a)).abs();
@@ -825,6 +1030,21 @@ fn lzw_decode(data: &[u8], early_change: bool) -> Result<Vec<u8>, FilterError> {
     Ok(out)
 }
 
+/// 不压缩的 Brotli 流（测试用，不用带编码器）：一个原样照抄的元数据块（WBITS=16）加一个空的结束块。
+/// `data` 是 1 到 65536 字节。
+#[cfg(test)]
+pub(crate) fn brotli_stored(data: &[u8]) -> Vec<u8> {
+    let last = data.len() - 1;
+    let mut out = vec![
+        ((last & 0x0F) << 4) as u8,
+        ((last >> 4) & 0xFF) as u8,
+        (((last >> 12) & 0x0F) | 0x10) as u8,
+    ];
+    out.extend_from_slice(data);
+    out.push(0x03);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -858,8 +1078,186 @@ mod tests {
             PdfObject::Int(3),
         )]));
         let raw = [2u8, 1, 2, 3, 2, 1, 2, 3];
-        let out = unpredict(&raw, 12, Some(&parms));
-        assert_eq!(out, [1, 2, 3, 2, 4, 6]);
+        let out = predicted(&parms, 12, &raw);
+        assert_eq!(out, Some(vec![1, 2, 3, 2, 4, 6]));
+    }
+
+    /// `parms` 加上 `/Predictor`，反解 `data`。
+    fn predicted(parms: &PdfObject, predictor: i64, data: &[u8]) -> Option<Vec<u8>> {
+        let mut dict = parms.as_dict().unwrap().clone();
+        dict.set(b"Predictor", PdfObject::Int(predictor));
+        DecodeParams::read(Some(&PdfObject::Dict(dict)), &|o| Some(o.clone()))?
+            .apply_predictor(data.to_vec())
+    }
+
+    #[test]
+    fn predictors_behave_like_pdfium_on_odd_parameters() {
+        let parms = |entries: &[(&[u8], i64)]| {
+            PdfObject::Dict(PdfDict::from_entries(
+                entries
+                    .iter()
+                    .map(|&(k, v)| (k.to_vec(), PdfObject::Int(v))),
+            ))
+        };
+        // PNG：最后一行不完整照样处理；只有滤波字节的行什么也不出；一行都凑不出时失败
+        let three = parms(&[(b"Columns", 3)]);
+        assert_eq!(predicted(&three, 10, &[1, 5, 5]), Some(vec![5, 10]));
+        assert_eq!(predicted(&three, 10, &[0, 1, 2, 3, 2]), Some(vec![1, 2, 3]));
+        assert_eq!(predicted(&three, 10, &[]), None);
+        // TIFF：1 位按位异或（只到这一行用到的位数），8 位按像素，16 位按大端整数
+        assert_eq!(
+            predicted(
+                &parms(&[(b"Columns", 6), (b"BitsPerComponent", 1)]),
+                2,
+                &[0x80]
+            ),
+            Some(vec![0xFC])
+        );
+        assert_eq!(
+            predicted(&parms(&[(b"Columns", 2), (b"Colors", 2)]), 2, &[1, 2, 3, 4]),
+            Some(vec![1, 2, 4, 6])
+        );
+        assert_eq!(
+            predicted(
+                &parms(&[(b"Columns", 2), (b"BitsPerComponent", 16)]),
+                2,
+                &[0, 250, 0, 10]
+            ),
+            Some(vec![0, 250, 1, 4])
+        );
+        // 不足 8 位一个像素：PDFium 把每个字节翻倍
+        assert_eq!(
+            predicted(
+                &parms(&[(b"Columns", 2), (b"BitsPerComponent", 4)]),
+                2,
+                &[0x21]
+            ),
+            Some(vec![0x42])
+        );
+        // 别的值什么也不做；参数无效时整个失败
+        assert_eq!(predicted(&three, 1, &[9, 9]), Some(vec![9, 9]));
+        assert_eq!(predicted(&parms(&[(b"Colors", -1)]), 1, &[9]), None);
+        assert_eq!(predicted(&parms(&[(b"Columns", 0)]), 12, &[9]), None);
+        assert_eq!(
+            predicted(&parms(&[(b"Columns", 1 << 30), (b"Colors", 4)]), 1, &[9]),
+            None
+        );
+        // 参数里的引用解一层
+        let resolve = |o: &PdfObject| match o {
+            PdfObject::Ref(7, _) => Some(PdfObject::Int(12)),
+            other => Some(other.clone()),
+        };
+        let indirect = PdfObject::Dict(PdfDict::from_entries([(
+            b"Predictor".to_vec(),
+            PdfObject::Ref(7, 0),
+        )]));
+        let params = DecodeParams::read(Some(&indirect), &resolve).unwrap();
+        assert_eq!(params.apply_predictor(vec![1, 5]), Some(vec![5]));
+    }
+
+    #[test]
+    fn brotli_streams_are_decoded_as_a_whole_or_not_at_all() {
+        let data = b"q 1 0 0 RG 0 0 10 10 re S Q".to_vec();
+        let packed = brotli_stored(&data);
+        assert_eq!(
+            brotli_decode_pdfium(&packed, 0),
+            Some((data.clone(), packed.len()))
+        );
+        // 后面多出来的字节不算用掉
+        let padded = [&packed[..], b"\r\nEI"].concat();
+        assert_eq!(
+            brotli_decode_pdfium(&padded, 0),
+            Some((data.clone(), packed.len()))
+        );
+        // 空的 Brotli 流
+        assert_eq!(brotli_decode_pdfium(&[0x06], 0), Some((Vec::new(), 1)));
+        // 空输入、截断、坏数据、超过上限（给出的预计长度超过也算）：失败
+        assert_eq!(brotli_decode_pdfium(b"", 0), None);
+        assert_eq!(brotli_decode_pdfium(&packed[..packed.len() - 1], 0), None);
+        assert_eq!(brotli_decode_pdfium(b"not brotli at all", 0), None);
+        assert_eq!(brotli_decode_within(&packed, 0, data.len()), None);
+        assert_eq!(brotli_decode_within(&packed, 100, 99), None);
+        let expanded = brotli_decode_within(&packed, 1, 1 << 20);
+        assert_eq!(expanded, Some((data, packed.len())));
+    }
+
+    #[test]
+    fn brotli_fails_over_to_the_raw_bytes_like_pdfium() {
+        let name = |n: &[u8]| PdfObject::Name(n.to_vec());
+        let resolve = |o: &PdfObject| Some(o.clone());
+        let brotli = name(b"BrotliDecode");
+        let check = |data: &[u8], filter: &PdfObject, parms: Option<&PdfObject>| {
+            decode_like_pdfium_checked(data, Some(filter), parms, &resolve)
+        };
+        let content = b"0 g 0 0 5 5 re f".to_vec();
+        let packed = brotli_stored(&content);
+        assert_eq!(check(&packed, &brotli, None), (content.clone(), true));
+        // 文本类过滤器后面接 Brotli 可以；Brotli 放前面整条按原始字节用
+        let hex: Vec<u8> = packed
+            .iter()
+            .flat_map(|b| format!("{b:02x}").into_bytes())
+            .collect();
+        let after = PdfObject::Array(vec![name(b"ASCIIHexDecode"), brotli.clone()]);
+        assert_eq!(check(&hex, &after, None), (content.clone(), true));
+        let before = PdfObject::Array(vec![brotli.clone(), name(b"ASCIIHexDecode")]);
+        assert_eq!(check(&packed, &before, None), (packed.clone(), false));
+        // 参数无效、预测器失败、解出来什么也没有：原始字节
+        let bad = PdfObject::Dict(PdfDict::from_entries([(
+            b"Colors".to_vec(),
+            PdfObject::Int(-1),
+        )]));
+        assert_eq!(check(&packed, &brotli, Some(&bad)), (packed.clone(), false));
+        assert_eq!(check(&[0x06], &brotli, None), (vec![0x06], false));
+        // 只认全名
+        assert_eq!(check(&packed, &name(b"Br"), None), (packed.clone(), false));
+    }
+
+    #[test]
+    fn content_is_garbled_only_when_pdfium_reads_something_else() {
+        let name = |n: &[u8]| PdfObject::Name(n.to_vec());
+        let resolve = |o: &PdfObject| Some(o.clone());
+        let garbled = |data: &[u8], filter: Option<&PdfObject>| {
+            content_is_garbled(data, filter, None, &resolve)
+        };
+        let brotli = name(b"BrotliDecode");
+        let flate = name(b"FlateDecode");
+        // 解得开的、只跳过 /Crypt 的、空的、完好的空流、截断但解出一部分的 Flate：不算
+        assert!(!garbled(&brotli_stored(b"q Q"), Some(&brotli)));
+        assert!(!garbled(b"q Q", Some(&name(b"Crypt"))));
+        assert!(!garbled(b"", Some(&brotli)));
+        assert!(!garbled(&encode_flate(b""), Some(&flate)));
+        let varied: String = (0..200).map(|i| format!("{i} {i} m {i} 0 l S ")).collect();
+        let long = encode_flate(varied.as_bytes());
+        assert!(!garbled(&long[..long.len() * 3 / 4], Some(&flate)));
+        assert!(!garbled(b"q Q", Some(&PdfObject::Array(Vec::new()))));
+        // /Filter 写错了、数据是明文：PDFium 读到的就是正常内容
+        let text = b"q 0 0 1 rg BT /F1 9 Tf (a \\) b) Tj ET [2] 0 d Q";
+        for filter in [flate.clone(), name(b"Foo"), PdfObject::Int(5)] {
+            assert!(!garbled(text, Some(&filter)), "{filter:?}");
+        }
+        // 解不开：不认得的过滤器、坏的 Brotli、Flate，一开头就是码表里没有的码的 LZW
+        for filter in [brotli, flate, name(b"Foo")] {
+            assert!(
+                garbled(b"\x1b\x51\x80\x02 binary", Some(&filter)),
+                "{filter:?}"
+            );
+        }
+        assert!(garbled(b"\x96\x00 binary", Some(&name(b"LZWDecode"))));
+        // 明文但会把后面的内容吞进去、或者关键字不认得：照样算
+        for text in [
+            &b"q (unterminated"[..],
+            b"q <6869",
+            b"q << /A 1",
+            b"q [1 2",
+            b"q BI /W 1 /H 1 ID x",
+            b"unrecognized compressed payload",
+        ] {
+            assert!(
+                garbled(text, Some(&name(b"Foo"))),
+                "{}",
+                String::from_utf8_lossy(text)
+            );
+        }
     }
 
     #[test]
@@ -939,12 +1337,13 @@ mod tests {
             check(&packed, Some(&name(b"FlateDecode"))),
             (b"0 g".to_vec(), true)
         );
-        // 不认得的过滤器：PDFium 停在它前面，用到此为止解出来的数据（一步都没解时是原始字节）。
+        // Brotli 解不开（这两个字节不是一条完整的 Brotli 流）：整条按原始字节用。
         assert_eq!(
             check(b"\x1b\x51", Some(&name(b"BrotliDecode"))),
             (b"\x1b\x51".to_vec(), false)
         );
-        let chain = PdfObject::Array(vec![name(b"ASCIIHexDecode"), name(b"BrotliDecode")]);
+        // 不认得的过滤器：PDFium 停在它前面，用到此为止解出来的数据（一步都没解时是原始字节）。
+        let chain = PdfObject::Array(vec![name(b"ASCIIHexDecode"), name(b"JBIG2Decode")]);
         assert_eq!(check(b"1b51>", Some(&chain)), (b"\x1b\x51".to_vec(), false));
         // /Crypt 被跳过；/Filter 的写法不对、图像过滤器不在最后：整条按原始字节用。都不算完整。
         assert_eq!(
