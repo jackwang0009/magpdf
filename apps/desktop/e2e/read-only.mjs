@@ -251,8 +251,12 @@ async function borrowedForm() {
   // 点到第 2 页就放下了
   await clickOn(page, 1, 100, 60);
   await reaches(page, 1, '组件放到第 2 页');
-  const [placed] = (await state(page)).selection;
-  assert.match(placed, /^p1-/, '放好的在第 2 页、选中着');
+  // 对象列表回来之后才选中，比版本号晚一点
+  await waitFor(
+    '放好的在第 2 页、选中着',
+    async () => (await state(page)).selection[0]?.startsWith('p1-'),
+    5_000,
+  );
 
   // 复制它，粘到第 1 页不行、粘到第 2 页行
   await clipboard(page, 'copy');

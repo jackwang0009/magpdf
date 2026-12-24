@@ -4,6 +4,7 @@
  */
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
+import { randomInt } from 'node:crypto';
 import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -14,23 +15,22 @@ import { chromium } from 'playwright-core';
 export const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 
 /**
- * 向系统要一个空闲的端口。系统的套接字缓冲区一时用光（ENOBUFS，机器上别的程序占着大量端口时会碰到）
- * 就等一会儿再要，不让它算成测试失败。
+ * 挑一个空闲的端口，给被测程序的 WebView2 调试用。从 20000–44999 里随机挑，不让系统分配：系统给往外连的连接也从
+ * 同一段（Windows 是 49152 起）里拿端口，程序过一秒才绑上去，几个脚本并行时中间会被别的连接占走。挑到有人用的就
+ * 换一个；系统的套接字缓冲区一时用光（ENOBUFS，机器上别的程序占着大量端口时会碰到）就等一会儿再挑。
  */
 export async function freePort() {
   for (let attempt = 0; ; attempt++) {
+    const port = randomInt(20_000, 45_000);
     try {
       return await new Promise((done, fail) => {
         const server = createServer();
         server.once('error', fail);
-        server.listen(0, '127.0.0.1', () => {
-          const { port } = server.address();
-          server.close(() => done(port));
-        });
+        server.listen(port, '127.0.0.1', () => server.close(() => done(port)));
       });
     } catch (error) {
-      if (error.code !== 'ENOBUFS' || attempt >= 5) throw error;
-      await sleep(500);
+      if (!['EADDRINUSE', 'EACCES', 'ENOBUFS'].includes(error.code) || attempt >= 20) throw error;
+      if (error.code === 'ENOBUFS') await sleep(500);
     }
   }
 }
