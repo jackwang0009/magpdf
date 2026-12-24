@@ -8,7 +8,10 @@ import type { Point, Rect } from '../geometry';
 /** 识别语言：中英文混排用多语言模型，纯英文单证用英文专用模型（方案 6.5、V09 的建议）。 */
 export type OcrLanguage = 'mixed' | 'english';
 
-/** 识别出的一行。`quad` 是页面坐标（pt，左上角为原点，y 向下）的四点框：左上、右上、右下、左下。 */
+/**
+ * 识别出的一行。`quad` 是页面坐标（pt，左上角为原点，y 向下）的四点框，按文字的读法排：第一个点是这一行字的左上角，
+ * 然后顺着字的右上、右下、左下。字是倒的、竖着的，第一个点就不在图像的左上。
+ */
 export interface OcrLine {
   readonly text: string;
   readonly quad: readonly [Point, Point, Point, Point];
@@ -30,8 +33,15 @@ export type OcrPageState =
       readonly cached?: boolean;
       /** 识别之后这一页又改过：行框可能对不上了 */
       readonly stale: boolean;
+      /** 这一页看起来放倒了：照现在显示的样子再顺时针转这么多度就正了。正着的、定不下来的没有 */
+      readonly turn?: PageTurn;
+      /** 转正以后还歪多少度，顺时针歪是正的。歪得不到 0.3°、超过 15°、定不下来的没有 */
+      readonly skew?: number;
     }
   | { readonly status: 'failed'; readonly language: OcrLanguage; readonly message: string };
+
+/** 扫描页照现在显示的样子要顺时针再转几度才正。 */
+export type PageTurn = 90 | 180 | 270;
 
 /**
  * 后台自动识别（方案 6.2 第 5 步）：文档打开后，引擎认出的扫描页（没有文字层的）一页一页识别，

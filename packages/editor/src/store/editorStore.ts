@@ -119,6 +119,11 @@ export interface DocumentState {
   readonly ocrHighlight?: OcrHighlight;
   /** 后台自动识别扫描页（方案 6.2 第 5 步）。开始问引擎哪些页是扫描页之前没有这一项 */
   readonly ocrAuto?: OcrAutoState;
+  /**
+   * 认出放倒页的提示条（《交互设计》9.1）：`shown` 出过了（读屏只在第一次念），`dismissed` 点过「不用」，这次打开
+   * 期间不再出。没出过没有这一项。
+   */
+  readonly turnHint?: 'shown' | 'dismissed';
   /** 页面面板里选中的页（页序号，从小到大）。没有选过时没有这一项，当作只选了当前页 */
   readonly pageSelection?: readonly number[];
   /**
@@ -428,6 +433,8 @@ export interface EditorState {
   setHistory(id: string, entries: readonly string[], at: number): void;
   /** 记下一页的识别状态；`state` 为 null 时去掉这一页的记录。 */
   setOcrPage(id: string, page: number, state: OcrPageState | null): void;
+  /** 放倒页的提示条：念过一次了，或者用户点了「不用」（见 {@link DocumentState.turnHint}）。 */
+  setTurnHint(id: string, hint: NonNullable<DocumentState['turnHint']>): void;
   /** 这几页改过了：已经识别出的结果标成“可能过时”。 */
   markOcrStale(id: string, pages: readonly number[]): void;
   /** 识别面板里的查找高亮；null 清掉。 */
@@ -1063,6 +1070,12 @@ export function createEditorStore(): EditorStore {
           else delete pages[page];
           return { ...doc, ocr: pages };
         });
+      },
+
+      setTurnHint(id, hint) {
+        updateDocument(id, (doc) =>
+          doc.turnHint === hint || doc.turnHint === 'dismissed' ? doc : { ...doc, turnHint: hint },
+        );
       },
 
       markOcrStale(id, pages) {

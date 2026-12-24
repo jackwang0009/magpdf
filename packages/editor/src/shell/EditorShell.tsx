@@ -81,6 +81,7 @@ import { ImageCropDialog } from './ImageCropDialog';
 import { MenuBar } from './MenuBar';
 import {
   deletePages,
+  deskewPages,
   extractPages,
   insertBlankPage,
   insertPagesFromFile,
@@ -888,6 +889,7 @@ export function EditorShell({
         case 'page.rotateLeft':
         case 'page.rotateHalf':
         case 'page.resetCrop':
+        case 'page.deskew':
         case 'page.extract': {
           // 对页面面板里选中的页（没选过就是当前页）；插入的页放在选中的最后一页后面
           const state = store.getState();
@@ -906,6 +908,7 @@ export function EditorShell({
           else if (command === 'page.delete') void deletePages(target, chosen);
           else if (command === 'page.extract') void extractPages(target, chosen);
           else if (command === 'page.resetCrop') void resetCropBox(target, chosen);
+          else if (command === 'page.deskew') deskewPages(target, chosen);
           else {
             const angle = {
               'page.rotateRight': 90,

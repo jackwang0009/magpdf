@@ -54,6 +54,7 @@ export const METHOD = {
   EDIT_REPLACE_IMAGE: 'edit.replaceImage',
   EDIT_INSERT_SHAPE: 'edit.insertShape',
   PAGE_ROTATE: 'page.rotate',
+  PAGE_DESKEW: 'page.deskew',
   PAGE_SET_CROP_BOX: 'page.setCropBox',
   PAGE_DELETE: 'page.delete',
   PAGE_INSERT: 'page.insert',

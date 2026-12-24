@@ -11430,6 +11430,7 @@ async fn every_method_that_needs_a_permission_is_refused_at_the_door() {
         method::COMP_SET_FIELD,
         method::COMP_SET_TAB_ORDER,
         method::COMP_DISSOLVE,
+        method::PAGE_DESKEW,
         method::OCR_APPLY_LAYER,
         method::OCR_APPLY_LAYERS,
         // 批量生成要改也要复制，先说缺修改

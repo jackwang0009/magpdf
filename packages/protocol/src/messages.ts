@@ -175,6 +175,8 @@ export type { PageExtractResult } from './generated/PageExtractResult';
 export type { PageMoveParams } from './generated/PageMoveParams';
 export type { PageInsertParams } from './generated/PageInsertParams';
 export type { PageSource } from './generated/PageSource';
+export type { PageDeskew } from './generated/PageDeskew';
+export type { PageDeskewParams } from './generated/PageDeskewParams';
 export type { PageRotateParams } from './generated/PageRotateParams';
 export type { PageSetCropBoxParams } from './generated/PageSetCropBoxParams';
 export type { PermissionNeed } from './generated/PermissionNeed';

@@ -1681,6 +1681,23 @@ button.mg-history-step:not(:disabled):hover {
 .mg-doc-banner .mg-option-button:hover:not(:disabled) {
   border-color: var(--mg-accent);
 }
+/* 放倒页的提示：认出一页字就变一次，条保持一行高，放不下的字省略 */
+.mg-tilt-banner-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 只念给读屏的字：看不见、不占位置 */
+.mg-visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
 .mg-canvas {
   position: relative;
   width: 100%;
@@ -2676,6 +2693,13 @@ button.mg-history-step:not(:disabled):hover {
 }
 .mg-ocr-stale {
   color: var(--mg-search-highlight);
+}
+/* 当前页放倒了、放歪了的提示，右边是「转正」「纠偏」 */
+.mg-ocr-tilt {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 .mg-ocr-find {
   display: flex;

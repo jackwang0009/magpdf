@@ -285,6 +285,10 @@ pub enum EditOp {
         page_ids: Vec<u32>,
         quarter_turns: i32,
     },
+    /// 纠偏这几页：(页面编号, 要转的度数，正的顺时针)（见 `Session::deskew_pages`）。
+    Deskew {
+        pages: Vec<(u32, f32)>,
+    },
     /// 裁剪这几页（`rect` 为 `None` 时取消裁剪，见 `Session::crop_pages`）。
     CropPages {
         page_ids: Vec<u32>,
@@ -2915,6 +2919,11 @@ impl PdfiumState {
             } => {
                 let pages = live_pages(session, doc_id, &page_ids)?;
                 session.rotate_pages(&pages, quarter_turns)?
+            }
+            EditOp::Deskew { pages } => {
+                let (page_ids, angles): (Vec<u32>, Vec<f32>) = pages.into_iter().unzip();
+                let pages = live_pages(session, doc_id, &page_ids)?;
+                session.deskew_pages(&pages.into_iter().zip(angles).collect::<Vec<_>>())?
             }
             EditOp::CropPages { page_ids, rect } => {
                 let pages = live_pages(session, doc_id, &page_ids)?;

@@ -19,6 +19,7 @@ import { explodableSelection } from '../store/formExplode';
 import { groupBlocked, hasLockedObject, ungroupBlocked } from '../store/grouping';
 import { editableImageSelection, selectedImage } from '../store/imageEdit';
 import { addBlockedByPage, documentRestriction } from '../store/pageAccess';
+import { deskewBlocked } from '../store/tilt';
 import { moveReason } from '../store/transformLimits';
 import { viewAidChecked } from '../store/viewAidCommands';
 import type { CommandId } from '../tools/shortcuts';
@@ -26,7 +27,7 @@ import { allowedWhileTransforming, defaultShortcutMap } from '../tools/shortcuts
 import type { WorkspaceId } from '../workspace/workspaceTypes';
 import { WORKSPACE_IDS, workspaceLabel } from '../workspace/workspaces';
 import { useEditorHost } from './editorHost';
-import { pageAbilities } from './pageActions';
+import { pageAbilities, selectedPages } from './pageActions';
 import { useShellCommands } from './shellContext';
 
 interface MenuItem {
@@ -133,6 +134,11 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
   const assembleBlocked = useEditorStore((s) =>
     documentRestriction(activeDocumentId ? s.documents[activeDocumentId] : undefined, 'assemble'),
   );
+  // 纠偏对页面面板里选中的页（没选过就是当前页）：不是扫描页、只能添加内容、不许修改时灰着、悬停写原因
+  const deskewReason = useEditorStore((s) => {
+    const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
+    return doc ? deskewBlocked(doc, selectedPages(doc)) : null;
+  });
   // 调整层级：有选中的对象，没有锁定的，并且都不在只能叠加内容的页上（新加的组件也不行，见 reorderSelection）
   const canReorder = useEditorStore((s) => {
     const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
@@ -600,6 +606,13 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
           command: 'page.resetCrop',
           disabled: !pages.resetCrop || assembleBlocked !== null,
           ...(assembleBlocked !== null ? { title: assembleBlocked } : {}),
+        },
+        {
+          id: 'deskewPages',
+          label: t.menuItems.deskewPages,
+          command: 'page.deskew',
+          disabled: !pages.deskew || deskewReason !== null,
+          ...(deskewReason !== null ? { title: deskewReason } : {}),
         },
         { id: 'pageSep2', label: '', separator: true },
         {

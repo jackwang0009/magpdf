@@ -69,6 +69,7 @@ export const zhCN = {
     rotatePageLeft: '逆时针旋转 90°',
     rotatePageHalf: '旋转 180°',
     resetCrop: '取消裁剪',
+    deskewPages: '纠偏',
     extractPages: '提取页面…',
     splitPages: '按网格拆分…',
     zoomIn: '放大',
@@ -779,6 +780,37 @@ export const zhCN = {
     statusPaused: '识别已暂停 {done}/{total}',
     engineRestarting: '引擎正在重启，请稍后再试',
   },
+  /** 扫描页放倒、放歪的提示和纠偏（《交互设计》5.6） */
+  tilt: {
+    /** 识别面板里当前页的提示 */
+    sideways: '这一页看起来放倒了。',
+    upsideDown: '这一页看起来放反了。',
+    skewed: '这一页歪了 {angle}°。',
+    turn: '转正',
+    deskew: '纠偏',
+    /** `pages`、`manyPages` 嵌进下面几句里，说是哪几页（多了只说几页） */
+    pages: '第 {pages} 页',
+    manyPages: '有 {n} 页',
+    /** 文档顶部的提示条 */
+    banner: '{pages}看起来放倒了。',
+    turnAll: '全部转正',
+    dismiss: '不用',
+    /** 状态栏 */
+    recognizing: '正在识别第 {page} 页…',
+    recognizingMany: '正在识别 {n} 页…',
+    notSkewed: '{pages}没有看出歪斜',
+    done: '已纠偏第 {page} 页',
+    doneMany: '已纠偏 {n} 页',
+    doneAndStraight: '{done}；{straight}',
+    recognizeFailed: '没能识别第 {page} 页，没有纠偏：{reason}',
+    changed: '页面又改过了，没有纠偏',
+    turnChanged: '页面又改过了，没有转正',
+    unavailable: '这个版本还做不了纠偏',
+    turnSteps: '这几页要转的角度不一样，分 {n} 步做的，撤销要撤 {n} 次',
+    /** 菜单、按钮灰着时的说明 */
+    onlyAddContent: '{pages}只能添加内容，不能纠偏',
+    notScan: '{pages}不是扫描页，不能纠偏',
+  },
   stampLibrary: {
     title: '印章库',
     import: '导入图片…',
@@ -1374,6 +1406,8 @@ export const zhCN = {
     recognizeSome: '重新识别文字（{n} 页）',
     resetCrop: '取消裁剪',
     resetCropSome: '取消裁剪（{n} 页）',
+    deskew: '纠偏',
+    deskewSome: '纠偏（{n} 页）',
   },
   /** 保真校验没有通过、只能叠加内容的页（方案 2.3）。提示条的说法照《交互设计》9.3。 */
   overlayOnly: {

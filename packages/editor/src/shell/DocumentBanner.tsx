@@ -4,15 +4,17 @@ import type { PageSnapshot } from '../document/types';
 import { format, t } from '../i18n';
 import { editorStore, useEditorStore } from '../store/editorStore';
 import { pageReason, readOnlyReason, restrictedItems, restrictedNeed } from '../store/pageAccess';
+import { TiltBanner } from './TiltBanner';
 
 /** 提示条里最多列出几个页码，再多就写“等 N 页” */
 const LISTED_PAGES = 3;
 
 /**
- * 文档面板顶部的提示条（《交互设计》9.1）：说的是整份文档的状态，不是某一次操作的结果。有五种，可能同时出现，从上到下：
+ * 文档面板顶部的提示条（《交互设计》9.1）：说的是整份文档的状态，不是某一次操作的结果。有六种，可能同时出现，从上到下：
  * 文档已签名，说明保存以后签名怎么显示（方案 9.2）；作者用权限密码限制了文档，只列不许的，后面是“输入权限密码…”
  * （方案 9.4）；有的页没有通过保真校验，只能在上面添加内容（方案 2.3）；有的页连添加内容都不行，只能查看，说引擎给的
- * 原因；文档里有套打底图（方案 10.6），提醒底图不打印、打印前校准偏移。对象还没取来的页不算。
+ * 原因；文档里有套打底图（方案 10.6），提醒底图不打印、打印前校准偏移；认出有放倒的扫描页（{@link TiltBanner}）。
+ * 对象还没取来的页不算。
  */
 export function DocumentBanner({ documentId }: { readonly documentId: string }) {
   const pages = useEditorStore((state) => state.documents[documentId]?.snapshot.pages);
@@ -72,6 +74,7 @@ export function DocumentBanner({ documentId }: { readonly documentId: string }) 
           <span>{t.overlay.banner}</span>
         </div>
       ) : null}
+      <TiltBanner documentId={documentId} />
     </>
   );
 }

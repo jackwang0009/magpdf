@@ -21,8 +21,9 @@ use sha2::{Digest, Sha256};
 pub const LIMIT: u64 = 1 << 30;
 /// 多久没用过的删掉。
 pub const MAX_AGE: Duration = Duration::from_secs(90 * 24 * 60 * 60);
-/// 文件格式的版本。
-const FMT: u32 = 1;
+/// 文件格式的版本。2：行框改成按读的方向排（左上、右上、右下、左下指这行字的角），加上整页的方向、倾斜。旧版本
+/// 的文件当没有。
+const FMT: u32 = 2;
 
 /// 一个缓存文件。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -36,6 +37,11 @@ pub struct Entry {
     pub width: f32,
     pub height: f32,
     pub lines: Vec<OcrResultLine>,
+    /// 整页的方向和倾斜（`ocr.page` 的 `turn`、`skew`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skew: Option<f32>,
 }
 
 impl Entry {
@@ -53,7 +59,14 @@ impl Entry {
             width,
             height,
             lines,
+            turn: None,
+            skew: None,
         }
+    }
+
+    /// 带上整页的方向、倾斜。
+    pub fn oriented(self, turn: Option<u16>, skew: Option<f32>) -> Self {
+        Self { turn, skew, ..self }
     }
 
     /// 行框换算到现在的页面尺寸（图像一样时尺寸几乎一样，差在取整）。
@@ -325,6 +338,28 @@ mod tests {
             "坏文件当没有"
         );
         assert_eq!(cache.clear().unwrap().0, 2);
+        assert_eq!(cache.get("abc", "m1", OcrLanguage::Mixed), None);
+        let _ = fs::remove_dir_all(&cache.dir);
+    }
+
+    #[test]
+    fn the_page_orientation_is_kept_and_old_formats_are_ignored() {
+        let cache = scratch("orientation");
+        let entry = Entry::new(
+            "m1",
+            OcrLanguage::Mixed,
+            200.0,
+            100.0,
+            vec![line("SHIPPER", 10.0)],
+        )
+        .oriented(Some(270), Some(-1.25));
+        cache.put("abc", &entry).unwrap();
+        let back = cache.get("abc", "m1", OcrLanguage::Mixed).unwrap();
+        assert_eq!((back.turn, back.skew), (Some(270), Some(-1.25)));
+        // 上一版的文件：行框的顺序不一样，不能用
+        let mut old = serde_json::to_value(&entry).unwrap();
+        old["fmt"] = serde_json::json!(1);
+        fs::write(cache.path("abc"), serde_json::to_vec(&old).unwrap()).unwrap();
         assert_eq!(cache.get("abc", "m1", OcrLanguage::Mixed), None);
         let _ = fs::remove_dir_all(&cache.dir);
     }

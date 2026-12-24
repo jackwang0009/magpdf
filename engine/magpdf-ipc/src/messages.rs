@@ -306,6 +306,8 @@ names! {
         /// 画一个形状（方案 8.4 的形状工具），参数见 [`EditInsertShapeParams`]，返回 [`CompPlaceResult`]。
         EDIT_INSERT_SHAPE = "edit.insertShape";
         PAGE_ROTATE = "page.rotate";
+        /// 把歪着的扫描页转正（方案 6.2 第 1 步），参数见 [`PageDeskewParams`]，返回 [`EditResult`]。
+        PAGE_DESKEW = "page.deskew";
         PAGE_SET_CROP_BOX = "page.setCropBox";
         PAGE_DELETE = "page.delete";
         PAGE_INSERT = "page.insert";
@@ -893,6 +895,14 @@ pub struct OcrPageResult {
     pub lines: Vec<OcrResultLine>,
     /// 结果取自识别缓存（这一页的图像以前用同样的模型识别过），没有重新识别。
     pub cached: bool,
+    /// 这一页看起来放倒了：照现在显示的样子再顺时针转这么多度（90、180、270）就正了。正着的、定不下来的没有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub turn: Option<u16>,
+    /// 转正以后还歪多少度，顺时针歪是正的，两位小数。不到 0.3°、超过 15°、定不下来的没有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub skew: Option<f32>,
 }
 
 /// `ocr.clearCache` 的结果：删掉了几个缓存文件、多少字节。
@@ -2738,6 +2748,26 @@ pub struct PageRotateParams {
     pub page_ids: Vec<u32>,
     /// 90 的倍数，正的顺时针。转整圈什么也不做（不推送 `doc.changed`，版本号不变）。
     pub angle: i32,
+}
+
+/// `page.deskew` 的参数：几页一起转是一步撤销，有一页做不了就一页也不转。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct PageDeskewParams {
+    pub doc_id: u32,
+    pub base_version: u32,
+    pub pages: Vec<PageDeskew>,
+}
+
+/// 一页扫描图要转多少度。绕可见页面的中心转页上的扫描图和看不见的文字，后来放上去的东西不动，页面大小不变。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct PageDeskew {
+    pub page_id: u32,
+    /// 度，正的顺时针（照显示的样子），-15 到 15，不能是 0。要转正就给 [`OcrPageResult::skew`] 的相反数。
+    pub angle: f32,
 }
 
 /// `page.setCropBox` 的参数（《接口协议》6.2）。只改页面字典的 `/CropBox`，内容不动；只能叠加内容的页也能裁。

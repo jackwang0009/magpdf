@@ -104,6 +104,7 @@ pub(crate) fn needs(
         | method::COMP_SET_FIELD
         | method::COMP_SET_TAB_ORDER
         | method::COMP_DISSOLVE
+        | method::PAGE_DESKEW
         | method::OCR_APPLY_LAYER
         | method::OCR_APPLY_LAYERS => &[Modify],
         // 动页面
@@ -189,6 +190,7 @@ mod tests {
             "comp.setField",
             "comp.setTabOrder",
             "comp.dissolve",
+            "page.deskew",
             "batch.prepare",
             "ocr.applyLayer",
             "ocr.applyLayers",

@@ -38,6 +38,8 @@ export function pageAbilities(host: EditorHost | null, documentId: string | null
     // 拆分也不改这份文档，结果是一份新文档
     split: editable && Boolean(host?.split),
     recognize: editable && Boolean(host?.recognizePage),
+    turn: editable && Boolean(host?.turnPages),
+    deskew: editable && Boolean(host?.deskewPages),
   };
 }
 
@@ -132,6 +134,20 @@ export function extractPages(target: PageTarget, chosen: readonly number[]): Pro
     return Promise.resolve(false);
   }
   return target.host?.extractPages?.(target.documentId, chosen) ?? Promise.resolve(false);
+}
+
+/** 把这几页里认出放倒了的转正。不许调整页面的文档先要权限密码。 */
+export function turnPages(target: PageTarget, chosen: readonly number[]): void {
+  const again = () => turnPages(target, chosen);
+  if (!permitted(editorStore, target.documentId, 'assemble', again, { pages: chosen })) return;
+  void target.host?.turnPages?.(target.documentId, chosen);
+}
+
+/** 给这几页纠偏。不许修改的文档先要权限密码。 */
+export function deskewPages(target: PageTarget, chosen: readonly number[]): void {
+  const again = () => deskewPages(target, chosen);
+  if (!permitted(editorStore, target.documentId, 'modify', again, { pages: chosen })) return;
+  void target.host?.deskewPages?.(target.documentId, chosen);
 }
 
 /** 重新识别这几页的文字（排队，一次一页）。 */

@@ -37,6 +37,14 @@ pub struct Recognizer {
     model: Option<(OcrLanguage, OcrEngine)>,
 }
 
+/// 一页认出来的东西（坐标是页面 pt）。
+struct Read {
+    lines: Vec<OcrResultLine>,
+    turn: Option<u16>,
+    skew: Option<f32>,
+    recheck: RecheckSummary,
+}
+
 /// 模型的身份：这种语言用到的检测、识别、方向分类模型的 id 和 SHA-256（清单里写的）。识别缓存按它区分。
 ///
 /// 「混合」还要按行复核（`Lang::Auto`，见 `magpdf_scan::ocr::line_lang`）：身份末尾再带上英文识别模型的
@@ -110,23 +118,28 @@ impl Recognizer {
             );
             Some((cache, models, key))
         });
-        let result = |lines, cached| OcrPageResult {
+        let result = |lines, turn, skew, cached| OcrPageResult {
             doc_id: params.doc_id,
             page_id: params.page_id,
             version: u32::try_from(frame.version).unwrap_or(u32::MAX),
             language: params.language,
             lines,
             cached,
+            turn,
+            skew,
         };
         if let Some((cache, models, key)) = &keyed
             && let Some(entry) = cache.get(key, models, params.language)
         {
-            return Ok(result(
-                entry.lines_for(frame.width_pt, frame.height_pt),
-                true,
-            ));
+            let lines = entry.lines_for(frame.width_pt, frame.height_pt);
+            return Ok(result(lines, entry.turn, entry.skew, true));
         }
-        let (lines, recheck) = self.run(params.language, &frame)?;
+        let Read {
+            lines,
+            turn,
+            skew,
+            recheck,
+        } = self.run(params.language, &frame)?;
         if let Some((cache, models, key)) = &keyed
             && worth_caching(models, &recheck)
         {
@@ -136,19 +149,16 @@ impl Recognizer {
                 frame.width_pt,
                 frame.height_pt,
                 lines.clone(),
-            );
+            )
+            .oriented(turn, skew);
             if let Err(error) = cache.put(key, &entry) {
                 tracing::warn!("识别结果没能写进缓存：{error}");
             }
         }
-        Ok(result(lines, false))
+        Ok(result(lines, turn, skew, false))
     }
 
-    fn run(
-        &mut self,
-        language: OcrLanguage,
-        frame: &OcrBitmap,
-    ) -> Result<(Vec<OcrResultLine>, RecheckSummary), RpcError> {
+    fn run(&mut self, language: OcrLanguage, frame: &OcrBitmap) -> Result<Read, RpcError> {
         let model = self.model(language)?;
         let pixels = &frame.pixels;
         let input = ImageView::bgra(
@@ -176,7 +186,13 @@ impl Recognizer {
                 low_confidence: line.low_confidence,
             })
             .collect();
-        Ok((lines, result.recheck))
+        // 位图横竖按同一个比例画的，角度不用换算
+        Ok(Read {
+            lines,
+            turn: result.turn,
+            skew: result.skew,
+            recheck: result.recheck,
+        })
     }
 
     fn model(&mut self, language: OcrLanguage) -> Result<&mut OcrEngine, RpcError> {

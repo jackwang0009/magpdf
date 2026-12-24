@@ -83,6 +83,7 @@ export type CommandId =
   | 'page.rotateLeft'
   | 'page.rotateHalf'
   | 'page.resetCrop'
+  | 'page.deskew'
   | 'page.extract'
   | 'page.split'
   | 'file.new'

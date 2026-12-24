@@ -99,8 +99,11 @@ import type {
   OcrPageKind,
   OcrPageKindsParams,
   OcrPageKindsResult,
+  OcrPageParams,
+  OcrPageResult,
   PageColors,
   PageDeleteParams,
+  PageDeskewParams,
   PermissionNeed,
   PageInfo,
   PageInsertParams,
@@ -601,6 +604,15 @@ export interface FakePage {
   checked?: boolean;
   /** `ocr.pageKinds` 报的扫描页类型；没有就是普通页面 */
   kind?: OcrPageKind;
+  /**
+   * 扫描页的内容照哪个旋转角度看是正的：和现在的 `rotate` 不一样时 `ocr.page` 报 `turn`。和 {@link skew} 都没有
+   * 的页 `ocr.page` 不认得（照没实现的方法回）
+   */
+  upright?: number;
+  /** 扫描图歪的角度（度，顺时针歪是正的）：`page.deskew` 转过之后跟着变 */
+  skew?: number;
+  /** `ocr.page` 识别过的样子，再识别同一个样子算取缓存 */
+  recognized?: Set<string>;
 }
 
 /** 假引擎的缩略图：不管哪一页都是这张 1×1 的白色 PNG（Base64）。 */
@@ -674,6 +686,7 @@ const NEEDS = new Map<string, PermissionNeed>([
     METHOD.OBJ_EXPORT_IMAGE,
     METHOD.RENDER_REGION,
   ].map((method) => [method, 'copy'] as const),
+  [METHOD.PAGE_DESKEW, 'modify'] as const,
 ]);
 
 /** 引擎拒绝时写给用户看的话（《接口协议》2006）。 */
@@ -1016,6 +1029,10 @@ export class FakeEngine {
         };
         return result;
       }
+      case METHOD.OCR_PAGE:
+        return this.ocrPage(params as OcrPageParams);
+      case METHOD.PAGE_DESKEW:
+        return this.deskewPages(params as PageDeskewParams);
       default:
         throw { code: ERROR_CODE.E_PROTOCOL, message: `假引擎没有实现 ${method}` };
     }
@@ -2020,6 +2037,88 @@ export class FakeEngine {
       pagesChanged: true,
       forward: () => turn(turns),
       backward: () => turn(-turns),
+    });
+  }
+
+  /**
+   * `ocr.page`：只认得摆了方向（{@link FakePage.upright}、{@link FakePage.skew}）的扫描页，认出一行字，照现在的
+   * 样子说要转多少度、还歪多少。
+   */
+  private ocrPage({ docId, pageId, language }: OcrPageParams): OcrPageResult {
+    const document = this.document(docId);
+    const page = this.page(docId, pageId);
+    if (page.upright === undefined && page.skew === undefined) {
+      throw { code: ERROR_CODE.E_PROTOCOL, message: `假引擎没有实现 ${METHOD.OCR_PAGE}` };
+    }
+    const turn = ((((page.upright ?? page.rotate) - page.rotate) % 360) + 360) % 360;
+    const skew = page.skew ?? 0;
+    const shape = `${page.rotate}:${skew}`;
+    page.recognized ??= new Set();
+    const cached = page.recognized.has(shape);
+    page.recognized.add(shape);
+    return {
+      docId,
+      pageId,
+      version: document.version,
+      language,
+      lines: [
+        {
+          text: '扫描件',
+          quad: [
+            [10, 10],
+            [100, 10],
+            [100, 24],
+            [10, 24],
+          ],
+          confidence: 0.99,
+          lowConfidence: false,
+        },
+      ],
+      cached,
+      ...(turn !== 0 ? { turn } : {}),
+      ...(Math.abs(skew) >= 0.3 && Math.abs(skew) <= 15 ? { skew } : {}),
+    };
+  }
+
+  /**
+   * `page.deskew`：扫描页上的图转 `angle` 度（歪的角度跟着变），几页一步撤销，页面大小不变。参数不对、不是扫描页、
+   * 只能叠加内容的页整条不做（和真引擎一样）。
+   */
+  private deskewPages(params: PageDeskewParams): EditResult {
+    const document = this.document(params.docId);
+    this.checkVersion(document, params.baseVersion);
+    if (params.pages.length === 0) throw invalid('pages 不能是空的');
+    const seen = new Set<number>();
+    const targets = params.pages.map(({ pageId, angle }) => {
+      if (angle === 0 || !(Math.abs(angle) <= 15)) {
+        throw invalid('angle 要在 -15 到 15 度之间，不能是 0');
+      }
+      if (seen.has(pageId)) throw invalid('同一页不能写两次');
+      seen.add(pageId);
+      const index = document.pages.findIndex((page) => page.pageId === pageId);
+      const page = document.pages[index];
+      if (!page) throw invalid(`页面 ${pageId} 不存在`);
+      this.writable(document, page);
+      if (!page.checked) this.check(document.docId, page);
+      if (page.overlayOnly) {
+        throw { code: ERROR_CODE.E_PAGE_OVERLAY_ONLY, message: '页面保真校验未通过，只能叠加内容' };
+      }
+      const scanned = page.kind === 'scan' || page.kind === 'scanWithText';
+      if (!scanned && page.skew === undefined) {
+        throw invalid(`第 ${index + 1} 页不是扫描页，不能纠偏`);
+      }
+      return { page, index, angle };
+    });
+    const turn = (sign: 1 | -1) => {
+      for (const { page, angle } of targets) {
+        page.skew = Math.round(((page.skew ?? 0) + sign * angle) * 100) / 100;
+      }
+    };
+    return this.commit(document, {
+      label: '纠偏',
+      pages: targets.map(({ index }) => index),
+      forward: () => turn(1),
+      backward: () => turn(-1),
     });
   }
 

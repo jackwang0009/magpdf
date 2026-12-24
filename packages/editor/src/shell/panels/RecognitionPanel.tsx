@@ -13,8 +13,17 @@ import type {
 import { describeError } from '../../engine/transport';
 import { format, t } from '../../i18n';
 import { activeDocument, editorStore, useEditorStore } from '../../store/editorStore';
-import { addBlockedReason, guardNativeCopy, permitted } from '../../store/pageAccess';
+import type { DocumentState } from '../../store/editorStore';
+import {
+  addBlockedReason,
+  documentRestriction,
+  guardNativeCopy,
+  permitted,
+} from '../../store/pageAccess';
+import { deskewBlocked, pageTilt } from '../../store/tilt';
 import { useEditorHost } from '../editorHost';
+import { deskewPages, pageAbilities, turnPages } from '../pageActions';
+import type { PageTarget } from '../pageActions';
 import { PanelFrame, PanelSearch } from './PanelFrame';
 
 const LANGUAGES: readonly OcrLanguage[] = ['mixed', 'english'];
@@ -183,6 +192,7 @@ export function RecognitionPanel() {
       {state?.status === 'done' && state.stale ? (
         <p className="mg-ocr-stale">{t.ocr.stale}</p>
       ) : null}
+      <TiltBar doc={doc} page={page} />
       {canRecognize && doc.ocrAuto && doc.ocrAuto.scanPages.length > 0 ? (
         <AutoProgress id={id} auto={doc.ocrAuto} pages={doc.ocr} />
       ) : null}
@@ -298,6 +308,43 @@ export function RecognitionPanel() {
         </button>
       ) : null}
     </PanelFrame>
+  );
+}
+
+/** 当前页认出放倒了、放歪了：说一句，给「转正」或「纠偏」（《交互设计》5.6）。放倒了只说放倒 */
+function TiltBar({ doc, page }: { doc: DocumentState; page: number }) {
+  const host = useEditorHost();
+  const id = doc.snapshot.id;
+  const tilt = pageTilt(doc.ocr?.[page]);
+  if (!tilt) return null;
+  const can = pageAbilities(host, id);
+  const target: PageTarget = {
+    host,
+    documentId: id,
+    scrollToPage: (index) => canvasRegistry.get(id)?.scrollToPage(index),
+  };
+  const turned = 'turn' in tilt;
+  if (!(turned ? can.turn : can.deskew)) return null;
+  const blocked = turned ? documentRestriction(doc, 'assemble') : deskewBlocked(doc, [page]);
+  return (
+    <div className="mg-ocr-tilt">
+      <span>
+        {turned
+          ? tilt.turn === 180
+            ? t.tilt.upsideDown
+            : t.tilt.sideways
+          : format(t.tilt.skewed, { angle: Math.abs(tilt.skew).toFixed(1) })}
+      </span>
+      <button
+        type="button"
+        className="mg-option-button"
+        disabled={blocked !== null}
+        title={blocked ?? undefined}
+        onClick={() => (turned ? turnPages(target, [page]) : deskewPages(target, [page]))}
+      >
+        {turned ? t.tilt.turn : t.tilt.deskew}
+      </button>
+    </div>
   );
 }
 

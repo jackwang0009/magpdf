@@ -62,6 +62,11 @@ pub struct PageResultFile {
     /// 按行复核的汇总（`OcrResult` 的同名字段）。
     #[serde(default, skip_serializing_if = "RecheckSummary::is_empty")]
     pub recheck: RecheckSummary,
+    /// 整页的方向和倾斜（`OcrResult` 的同名字段）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skew: Option<f32>,
     #[serde(default)]
     pub timings: StageTimings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -107,6 +112,8 @@ impl PageResultFile {
             orientation_checked: result.orientation_checked,
             orientation_overruled: result.orientation_overruled,
             recheck: result.recheck,
+            turn: result.turn,
+            skew: result.skew,
             timings: result.timings,
             load_timings: None,
             acquire: None,

@@ -9,4 +9,12 @@ export type OcrPageResult = { docId: number, pageId: number, version: number, la
 /**
  * 结果取自识别缓存（这一页的图像以前用同样的模型识别过），没有重新识别。
  */
-cached: boolean, };
+cached: boolean, 
+/**
+ * 这一页看起来放倒了：照现在显示的样子再顺时针转这么多度（90、180、270）就正了。正着的、定不下来的没有。
+ */
+turn?: number, 
+/**
+ * 转正以后还歪多少度，顺时针歪是正的，两位小数。不到 0.3°、超过 15°、定不下来的没有。
+ */
+skew?: number, };

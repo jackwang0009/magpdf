@@ -14,6 +14,7 @@ pub mod geometry;
 pub mod image;
 pub mod line_lang;
 pub mod models;
+mod orientation;
 pub mod rec;
 pub mod runtime;
 
@@ -39,6 +40,7 @@ use self::det::Detector;
 use self::geometry::quad_sides;
 use self::image::RgbImage;
 use self::line_lang::EnglishState;
+use self::orientation::{GlyphRows, LineSample, Orientation};
 use self::rec::Recognizer;
 
 /// OCR 模块的错误。
@@ -201,7 +203,7 @@ impl OcrConfig {
 /// 一行识别结果。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OcrLine {
-    /// 原图坐标的四点框：左上、右上、右下、左下。
+    /// 原图坐标的四点框，按文字读的方向排：这行字的左上、右上、右下、左下（竖排的行第一点在图上右上角）。
     pub quad: Quad,
     pub text: String,
     /// 行置信度（字符概率平均）。
@@ -238,6 +240,9 @@ pub struct StageTimings {
     /// 按行复核：这一页里加载英文模型花的时间（只有第一次用到它的那一页不是 0）。已含在 `total` 里，不含在 `rec_en` 里。
     #[serde(default, skip_serializing_if = "Millis::is_zero")]
     pub rec_en_load: Millis,
+    /// 多数行不是正着读时看字形定方向（切字、转四种方向各认一遍）。
+    #[serde(default, skip_serializing_if = "Millis::is_zero")]
+    pub orient: Millis,
     pub total: Millis,
 }
 
@@ -268,6 +273,12 @@ pub struct OcrResult {
     /// 按行复核的汇总（没有按行复核时全是 0）。
     #[serde(default, skip_serializing_if = "RecheckSummary::is_empty")]
     pub recheck: RecheckSummary,
+    /// 照图现在的样子，整页再顺时针转这么多度（90、180、270）就正了。正着的、定不下来的是 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<u16>,
+    /// 转正以后还歪多少度，顺时针为正（-15 到 15，两位小数）。不到 0.3°、定不下来的是 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skew: Option<f32>,
     pub timings: StageTimings,
     pub models: ModelIdentity,
 }
@@ -476,7 +487,7 @@ impl OcrEngine {
                 continue;
             }
             lines.push(OcrLine {
-                quad: b.quad,
+                quad: orientation::reading_quad(b.quad, vertical[i], rotated[i]),
                 low_confidence: r.confidence < self.config.low_confidence,
                 text: r.text,
                 confidence: r.confidence,
@@ -485,6 +496,38 @@ impl OcrEngine {
                 rotated_180: rotated[i],
                 vertical: vertical[i],
                 recheck: rechecks[i].take(),
+            });
+        }
+
+        // 整页的方向和倾斜（见 [`orientation`]）
+        let samples: Vec<LineSample> = lines
+            .iter()
+            .map(|line| LineSample {
+                quad: line.quad,
+                chars: line.text.chars().filter(|c| !c.is_whitespace()).count(),
+                confidence: line.confidence,
+            })
+            .collect();
+        let Orientation { direction, skew } = orientation::judge(&samples);
+        let mut turn = None;
+        if let Some(direction) = direction.filter(|&d| d != 0) {
+            let t = Instant::now();
+            let glyphs = self.glyph_turn(&img, &samples, direction)?;
+            timings.orient = Millis::since(t);
+            turn = orientation::settle(direction, glyphs);
+        }
+        // 一两个字的行认不准自己的方向（单个字常常横竖都读得出来），跟着整页的行摆
+        if let Some(page) = direction.filter(|&d| d == 0 || turn == Some(d)) {
+            for (line, sample) in lines.iter_mut().zip(&samples) {
+                if sample.chars < orientation::MIN_CHARS {
+                    line.quad = orientation::oriented(line.quad, page);
+                }
+            }
+        }
+        // 放倒的页：行的先后照扶正以后的样子排（检测框是照图上从上到下排的）
+        if let Some(turn) = turn {
+            det::sort_by_top_left(&mut lines, |line| {
+                orientation::turned_point(line.quad[0], turn)
             });
         }
         timings.total = Millis::since(total);
@@ -512,9 +555,44 @@ impl OcrEngine {
             orientation_checked: to_check.len(),
             orientation_overruled: overruled,
             recheck: recheck_summary,
+            turn,
+            skew,
             timings,
             models: self.config.identity.clone(),
         })
+    }
+
+    /// 看字形定整页要转多少度（[`orientation::glyph_turn`]）：挑几条读的方向是 `direction` 的行，切成字、转四种
+    /// 方向各认一遍。没有切得开的行、或者分不清是 `None`。
+    fn glyph_turn(
+        &mut self,
+        image: &RgbImage,
+        samples: &[LineSample],
+        direction: u16,
+    ) -> Result<Option<u16>, OcrError> {
+        let mut cells = Vec::new();
+        let mut images = Vec::new();
+        for i in orientation::candidates(samples, direction) {
+            if let Some(GlyphRows { cells: n, rows }) =
+                orientation::glyph_rows(image, samples[i].quad)
+            {
+                cells.push(n);
+                images.extend(rows);
+            }
+        }
+        if images.is_empty() {
+            return Ok(None);
+        }
+        let (results, _) = self.recognizer.recognize(&images)?;
+        let mut scores = [0.0f32; 4];
+        for (&n, reads) in cells.iter().zip(results.as_chunks::<4>().0) {
+            for (score, read) in scores.iter_mut().zip(reads) {
+                *score += orientation::row_score(n, &read.char_confidences) / cells.len() as f32;
+            }
+        }
+        let turn = orientation::glyph_turn(scores);
+        tracing::debug!(direction, ?scores, ?turn, "看字形定方向");
+        Ok(turn)
     }
 }
 

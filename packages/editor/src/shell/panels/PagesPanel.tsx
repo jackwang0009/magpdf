@@ -6,10 +6,12 @@ import { format, t } from '../../i18n';
 import { activeDocument, editorStore, useEditorStore } from '../../store/editorStore';
 import type { PageSnapshot } from '../../document/types';
 import { documentRestriction } from '../../store/pageAccess';
+import { deskewBlocked } from '../../store/tilt';
 import { overlayOnlyDetail } from '../DocumentBanner';
 import { useEditorHost } from '../editorHost';
 import {
   deletePages,
+  deskewPages,
   extractPages,
   insertBlankPage,
   insertPagesFromFile,
@@ -46,8 +48,8 @@ interface PageMenu {
  * Ctrl 点加选、减选，Shift 点选一段；上下键换页，Shift 加上下键选一段，Ctrl+A 全选。
  * 拖动缩略图调整页面的先后（Alt 加上下键把选中的页往上、往下挪一页）。右键可以在前面、后面插入空白页，或者从别的
  * 文件插入页面（插在后面）；选中的页可以提取成新文件。
- * 缩略图上标扫描页和只能叠加内容的页（方案 8.6）。右键菜单：旋转（顺、逆时针 90°，180°）、取消裁剪、删除页面（Delete 键也行，
- * 不能删掉全部页面）、重新识别文字。
+ * 缩略图上标扫描页和只能叠加内容的页（方案 8.6）。右键菜单：旋转（顺、逆时针 90°，180°）、取消裁剪、纠偏、删除页面
+ * （Delete 键也行，不能删掉全部页面）、重新识别文字。
  */
 export function PagesPanel() {
   const commands = useShellCommands();
@@ -300,11 +302,18 @@ export function PagesPanel() {
     if (pageTarget) recognizePages(pageTarget, chosen);
   };
 
+  const deskew = (chosen: readonly number[]) => {
+    setMenu(null);
+    if (pageTarget) deskewPages(pageTarget, chosen);
+  };
+
   const visibleRows = viewport > 0 ? Math.ceil(viewport / ROW_HEIGHT) : FALLBACK_ROWS;
   const firstRow = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
   const lastRow = Math.min(count, Math.floor(scrollTop / ROW_HEIGHT) + visibleRows + OVERSCAN);
   const rowId = (index: number) => `${baseId}-page-${index}`;
   const shownMenu = menu && menu.documentId === documentId ? menu : null;
+  // 右键的这几页能不能纠偏
+  const deskewReason = shownMenu ? deskewBlocked(doc, shownMenu.pages) : null;
 
   return (
     <PanelFrame
@@ -411,6 +420,16 @@ export function PagesPanel() {
               setMenu(null);
               if (pageTarget) void resetCropBox(pageTarget, shownMenu.pages);
             }}
+          />
+          <ContextMenuItem
+            label={
+              shownMenu.pages.length > 1
+                ? format(t.pages.deskewSome, { n: shownMenu.pages.length })
+                : t.pages.deskew
+            }
+            disabled={!can.deskew || deskewReason !== null}
+            title={deskewReason ?? undefined}
+            onSelect={() => deskew(shownMenu.pages)}
           />
           <div className="mg-menu-sep" role="separator" />
           <ContextMenuItem

@@ -355,24 +355,23 @@ fn box_score(prob: &[f32], w: usize, h: usize, quad: &Quad) -> f32 {
 
 /// 阅读顺序：先按上边 y 再按 x；上边相差不到 10 像素的相邻框按 x 调整（PaddleOCR `sorted_boxes`）。
 pub(crate) fn sort_reading_order(boxes: &mut [DetBox]) {
-    boxes.sort_by(|a, b| {
-        a.quad[0]
-            .y
-            .partial_cmp(&b.quad[0].y)
+    sort_by_top_left(boxes, |b| b.quad[0]);
+}
+
+/// 按 [`sort_reading_order`] 的规则排，每一项的左上角由 `at` 给。
+pub(crate) fn sort_by_top_left<T>(items: &mut [T], at: impl Fn(&T) -> Point) {
+    items.sort_by(|a, b| {
+        let (a, b) = (at(a), at(b));
+        a.y.partial_cmp(&b.y)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then(
-                a.quad[0]
-                    .x
-                    .partial_cmp(&b.quad[0].x)
-                    .unwrap_or(std::cmp::Ordering::Equal),
-            )
+            .then(a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
     });
-    for i in 0..boxes.len().saturating_sub(1) {
+    for i in 0..items.len().saturating_sub(1) {
         let mut j = i;
-        while j < boxes.len() - 1 {
-            let (a, b) = (&boxes[j], &boxes[j + 1]);
-            if (b.quad[0].y - a.quad[0].y).abs() < 10.0 && b.quad[0].x < a.quad[0].x {
-                boxes.swap(j, j + 1);
+        while j < items.len() - 1 {
+            let (a, b) = (at(&items[j]), at(&items[j + 1]));
+            if (b.y - a.y).abs() < 10.0 && b.x < a.x {
+                items.swap(j, j + 1);
                 j += 1;
             } else {
                 break;

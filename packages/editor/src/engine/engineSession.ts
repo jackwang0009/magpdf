@@ -96,6 +96,7 @@ import type {
   OverlayBasePage,
   PageColors,
   PageDeleteParams,
+  PageDeskewParams,
   PageExtractResult,
   PageInfo,
   PageInsertParams,
@@ -240,6 +241,7 @@ import {
   pageReason,
   readOnlyReason,
 } from '../store/pageAccess';
+import { pageList, tiltOf } from '../store/tilt';
 import { EngineTileProvider } from './engineTileProvider';
 import { jobWords } from './jobWords';
 import { engineIds, objectId, pageOfObject } from './objectIds';
@@ -537,6 +539,26 @@ interface EngineDocument {
   loadingRest?: boolean;
   readonly provider: EngineTileProvider;
   readonly editor: DocumentEditor;
+  /** 处理过的最新一条 `doc.changed` 的版本号 */
+  changedVersion: number;
+  /** 等某一版的 `doc.changed` 处理完的（见 `changedAt`） */
+  changeWaiters: { readonly version: number; readonly resolve: () => void }[];
+  /** 排着队、正在做转正或纠偏的页：做完之前同样的请求不再接 */
+  readonly tilting: Set<EnginePage>;
+  /** 这次打开期间转正、纠偏过的页：撤销、重做让它变了要重新识别 */
+  readonly tilted: Set<EnginePage>;
+  /** 撤销、重做进行中时，收集画面变了的页 */
+  repaintWatch: Set<EnginePage> | null;
+}
+
+/** 识别完了、之后没改过的结果 */
+type FreshOcr = Extract<OcrPageState, { status: 'done' }>;
+
+/** 转正、纠偏要做的一页：照这次识别的结果转这么多度（正的顺时针；纠偏时没歪是 0） */
+interface TiltTarget {
+  readonly page: EnginePage;
+  readonly result: FreshOcr;
+  readonly angle: number;
 }
 
 /**
@@ -575,6 +597,10 @@ export class EngineSession implements EditorHost {
   private ocrBusy = false;
   /** 用户要求识别的页，排在后台自动识别的前面 */
   private readonly ocrRequests: OcrJob[] = [];
+  /** 纠偏在等这一页识别完的 */
+  private readonly ocrWaiters = new Map<EnginePage, (() => void)[]>();
+  /** 正在识别的那一页 */
+  private ocrCurrent: EnginePage | null = null;
   /** 系统字体列表（`font.system`）：整个会话只问一次；问失败了就清掉，下一次再问 */
   private fontList: Promise<readonly SystemFont[]> | null = null;
 
@@ -1049,6 +1075,7 @@ export class EngineSession implements EditorHost {
     const job = this.ocrRequests.shift() ?? this.nextAutoJob();
     if (!job) return;
     this.ocrBusy = true;
+    this.ocrCurrent = job.page;
     void this.runOcr(job.document, job.page, job.language)
       .then((code) => {
         // 模型或运行时不可用：一页一页试下去都是同样的结果，先把这份文档的自动识别停下
@@ -1058,7 +1085,11 @@ export class EngineSession implements EditorHost {
       })
       .finally(() => {
         this.ocrBusy = false;
+        this.ocrCurrent = null;
         job.done?.();
+        const waiting = this.ocrWaiters.get(job.page);
+        this.ocrWaiters.delete(job.page);
+        for (const resolve of waiting ?? []) resolve();
         this.pumpOcr();
       });
   }
@@ -1127,6 +1158,7 @@ export class EngineSession implements EditorHost {
         elapsedMs: Math.round(performance.now() - started),
         cached: result.cached,
         stale: revision() !== before,
+        ...tiltOf(result),
       });
       return null;
     } catch (error) {
@@ -1225,6 +1257,307 @@ export class EngineSession implements EditorHost {
         }
       });
     });
+  }
+
+  // ---------- 扫描页转正、纠偏（《交互设计》5.6） ----------
+  // 点的时候记下页本身和当时看到的识别结果，轮到做时两样都对得上才做：页挪了位置照样对得上，删了、改过、重新识别过、
+  // 引擎重启过的不做。
+
+  /** 见 {@link EditorHost.turnPages} */
+  turnPages(documentId: string, pages: readonly number[]): Promise<void> {
+    const document = this.documents.get(documentId);
+    if (!document) return Promise.resolve();
+    const targets = this.idlePages(document, pages).flatMap((page): TiltTarget[] => {
+      const result = this.freshOcr(document, page);
+      return result?.turn === undefined ? [] : [{ page, result, angle: result.turn }];
+    });
+    if (targets.length === 0) return Promise.resolve();
+    return this.tiltStep(
+      document,
+      targets.map(({ page }) => page),
+      async () => {
+        const current = targets.filter(
+          ({ page, result }) => this.freshOcr(document, page) === result,
+        );
+        if (current.length === 0) {
+          this.say(t.tilt.turnChanged, 'warning');
+          return;
+        }
+        // 角度一样的几页一起转；角度不一样的分几次，各是一步撤销
+        const angles = [...new Set(current.map(({ angle }) => angle))];
+        for (const angle of angles) {
+          // 中途关掉了：剩下的不用做
+          if (this.documents.get(document.id) !== document) return;
+          const group = current.filter((target) => target.angle === angle).map(({ page }) => page);
+          const pageIds = group.map((page) => page.pageId);
+          const result = await this.command(document, METHOD.PAGE_ROTATE, (docId, baseVersion) => {
+            const params: PageRotateParams = { docId, baseVersion, pageIds, angle };
+            return params;
+          });
+          await this.pagesAt(document, result.version);
+          await this.afterTilt(document, result.version, group);
+        }
+        if (angles.length > 1) this.say(format(t.tilt.turnSteps, { n: angles.length }));
+      },
+    );
+  }
+
+  /** 见 {@link EditorHost.deskewPages} */
+  async deskewPages(documentId: string, pages: readonly number[]): Promise<void> {
+    const document = this.documents.get(documentId);
+    if (!document) return;
+    if (this.missingMethods.has(METHOD.PAGE_DESKEW)) {
+      this.say(t.tilt.unavailable, 'warning');
+      return;
+    }
+    const chosen = this.idlePages(document, pages);
+    if (chosen.length === 0) return;
+    for (const page of chosen) document.tilting.add(page);
+    try {
+      const targets = await this.recognizeToDeskew(document, chosen);
+      if (!targets) return;
+      const skewed = targets.filter(({ angle }) => angle !== 0);
+      const straight = this.indicesOf(
+        document,
+        targets.filter(({ angle }) => angle === 0).map(({ page }) => page),
+      );
+      const straightNote =
+        straight.length > 0 ? format(t.tilt.notSkewed, { pages: pageList(straight) }) : null;
+      if (skewed.length === 0) {
+        if (straightNote) this.say(straightNote);
+        return;
+      }
+      await this.tiltStep(
+        document,
+        skewed.map(({ page }) => page),
+        () => this.deskewNow(document, skewed, straightNote),
+      );
+    } finally {
+      for (const page of chosen) document.tilting.delete(page);
+    }
+  }
+
+  /**
+   * 纠偏要先认出歪了多少：没识别过、上次没识别出来、识别之后改过的页先识别（正在识别、排着队的等它识别完）。返回每页
+   * 要转的角度（歪的相反数，没歪是 0）。有一页拿不到结果就一页也不纠偏，状态栏说是哪一页、为什么，返回 null。
+   */
+  private async recognizeToDeskew(
+    document: EngineDocument,
+    pages: readonly EnginePage[],
+  ): Promise<TiltTarget[] | null> {
+    const unread = pages.filter((page) => !this.freshOcr(document, page));
+    if (unread.length > 0) {
+      const [first, ...more] = this.indicesOf(document, unread);
+      this.say(
+        first !== undefined && more.length === 0
+          ? format(t.tilt.recognizing, { page: first + 1 })
+          : format(t.tilt.recognizingMany, { n: unread.length }),
+      );
+      const language = this.store.getState().ocrLanguage;
+      await Promise.all(unread.map((page) => this.recognizeFor(document, page, language)));
+    }
+    // 识别期间关掉了：什么也不说
+    if (this.documents.get(document.id) !== document) return null;
+    const targets: TiltTarget[] = [];
+    for (const page of pages) {
+      const result = this.freshOcr(document, page);
+      if (!result) {
+        const index = document.pages.indexOf(page);
+        const state = this.store.getState().documents[document.id]?.ocr?.[index];
+        this.say(
+          state?.status === 'failed'
+            ? format(t.tilt.recognizeFailed, { page: index + 1, reason: state.message })
+            : t.tilt.changed,
+          'warning',
+        );
+        return null;
+      }
+      targets.push({ page, result, angle: result.skew === undefined ? 0 : -result.skew });
+    }
+    return targets;
+  }
+
+  /** 队列里轮到纠偏这一步：几页一起发 `page.deskew`（一步撤销） */
+  private async deskewNow(
+    document: EngineDocument,
+    targets: readonly TiltTarget[],
+    straightNote: string | null,
+  ): Promise<void> {
+    if (targets.some(({ page, result }) => this.freshOcr(document, page) !== result)) {
+      this.say(t.tilt.changed, 'warning');
+      return;
+    }
+    let result: EditResult;
+    try {
+      result = await this.command(document, METHOD.PAGE_DESKEW, (docId, baseVersion) => {
+        const params: PageDeskewParams = {
+          docId,
+          baseVersion,
+          pages: targets.map(({ page, angle }) => ({ pageId: page.pageId, angle })),
+        };
+        return params;
+      });
+    } catch (error) {
+      if (!isUnknownMethod(error, METHOD.PAGE_DESKEW)) throw error;
+      this.missingMethods.add(METHOD.PAGE_DESKEW);
+      this.say(t.tilt.unavailable, 'warning');
+      return;
+    }
+    const pages = targets.map(({ page }) => page);
+    const [first, ...more] = this.indicesOf(document, pages);
+    await this.afterTilt(document, result.version, pages);
+    const done =
+      first !== undefined && more.length === 0
+        ? format(t.tilt.done, { page: first + 1 })
+        : format(t.tilt.doneMany, { n: pages.length });
+    this.say(
+      straightNote ? format(t.tilt.doneAndStraight, { done, straight: straightNote }) : done,
+    );
+  }
+
+  /**
+   * 转正、纠偏的那一步排进这份文档的队列。做完之前这几页不接同样的请求；按权限拒绝时弹密码框，失败了在状态栏说原因。
+   */
+  private tiltStep(
+    document: EngineDocument,
+    pages: readonly EnginePage[],
+    task: () => Promise<void>,
+  ): Promise<void> {
+    for (const page of pages) document.tilting.add(page);
+    const run = this.explicitly(document, async () => {
+      // 排队期间关掉了：什么也不做
+      if (this.documents.get(document.id) === document) await task();
+    });
+    return new Promise((done) => {
+      this.enqueue(
+        document,
+        this.indicesOf(document, pages),
+        () =>
+          run().finally(() => {
+            for (const page of pages) document.tilting.delete(page);
+            done();
+          }),
+        { failed: (message) => this.say(message, 'warning') },
+      );
+    });
+  }
+
+  /** 转正、纠偏做完：等 `doc.changed` 处理完，这几页旧的识别结果作废、重新识别 */
+  private async afterTilt(
+    document: EngineDocument,
+    version: number,
+    pages: readonly EnginePage[],
+  ): Promise<void> {
+    for (const page of pages) document.tilted.add(page);
+    await this.changedAt(document, version);
+    this.recognizeAgain(document, pages);
+  }
+
+  /**
+   * 撤销、重做、在历史记录里跳：转正、纠偏过的页画面变了的话重新识别（撤销掉了的，提示照样出来）。识别缓存里有的
+   * 直接拿到。
+   */
+  private async thenReread(
+    document: EngineDocument,
+    step: () => Promise<EditResult>,
+  ): Promise<void> {
+    if (document.tilted.size === 0) {
+      await step();
+      return;
+    }
+    const repainted = new Set<EnginePage>();
+    document.repaintWatch = repainted;
+    try {
+      const before = document.version;
+      const { version } = await step();
+      // 原地没动的（跳到现在这一步）引擎不发 `doc.changed`，不用等
+      if (version > before) await this.changedAt(document, version);
+    } finally {
+      document.repaintWatch = null;
+    }
+    this.recognizeAgain(
+      document,
+      [...repainted].filter((page) => document.tilted.has(page)),
+    );
+  }
+
+  /** 这几页原来的识别结果作废，重新识别。没识别过的不用。 */
+  private recognizeAgain(document: EngineDocument, pages: readonly EnginePage[]): void {
+    if (this.documents.get(document.id) !== document) return;
+    for (const page of pages) {
+      const index = document.pages.indexOf(page);
+      const state = this.store.getState().documents[document.id]?.ocr?.[index];
+      if (!state) continue;
+      this.store
+        .getState()
+        .setOcrPage(document.id, index, { status: 'running', language: state.language });
+      // 排着队还没发出去的，发的时候识别的就是现在的样子
+      if (!this.ocrRequests.some((job) => job.document === document && job.page === page)) {
+        this.ocrRequests.push({ document, page, language: state.language });
+      }
+    }
+    this.pumpOcr();
+  }
+
+  /** 识别这一页，等它识别完；已经排着队、正在识别的搭它的车 */
+  private recognizeFor(
+    document: EngineDocument,
+    page: EnginePage,
+    language: OcrLanguage,
+  ): Promise<void> {
+    const index = document.pages.indexOf(page);
+    if (index < 0) return Promise.resolve();
+    if (this.ocrCurrent !== page && !this.ocrRequests.some((job) => job.page === page)) {
+      // 状态停在“正在识别”、其实没有任务了（引擎重启丢了的）也重新识别
+      this.store.getState().setOcrPage(document.id, index, null);
+      return this.recognizePage(document.id, index, language);
+    }
+    return new Promise((resolve) => {
+      this.ocrWaiters.set(page, [...(this.ocrWaiters.get(page) ?? []), resolve]);
+    });
+  }
+
+  /** 这一页现在可以照着做的识别结果：识别完了、之后没改过 */
+  private freshOcr(document: EngineDocument, page: EnginePage): FreshOcr | null {
+    const index = document.pages.indexOf(page);
+    const state = this.store.getState().documents[document.id]?.ocr?.[index];
+    return state?.status === 'done' && !state.stale ? state : null;
+  }
+
+  /** 这几个页序号上的页本身（去掉重复的、不存在的、正在转正或纠偏的），按页序 */
+  private idlePages(document: EngineDocument, pages: readonly number[]): EnginePage[] {
+    return [...new Set(pages)]
+      .sort((a, b) => a - b)
+      .flatMap((index) => {
+        const page = document.pages[index];
+        return page && !document.tilting.has(page) ? [page] : [];
+      });
+  }
+
+  /** 这几页现在在第几页（删掉了的不算） */
+  private indicesOf(document: EngineDocument, pages: readonly EnginePage[]): number[] {
+    return pages.map((page) => document.pages.indexOf(page)).filter((index) => index >= 0);
+  }
+
+  private say(text: string, tone?: StatusTone): void {
+    this.store.getState().setStatusMessage(text, tone);
+  }
+
+  /** 等第 `version` 版的 `doc.changed` 处理完（它可能比应答晚到）。引擎重启、文档关了也算等到了。 */
+  private changedAt(document: EngineDocument, version: number): Promise<void> {
+    if (document.changedVersion >= version || this.documents.get(document.id) !== document) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => document.changeWaiters.push({ version, resolve }));
+  }
+
+  /** 处理到了的不用再等；`all` 时全部放行（引擎重启、文档关了）。 */
+  private releaseChangeWaiters(document: EngineDocument, all = false): void {
+    const ready = document.changeWaiters.filter(
+      (waiter) => all || waiter.version <= document.changedVersion,
+    );
+    document.changeWaiters = document.changeWaiters.filter((waiter) => !ready.includes(waiter));
+    for (const waiter of ready) waiter.resolve();
   }
 
   /**
@@ -1994,6 +2327,7 @@ export class EngineSession implements EditorHost {
     );
     document.pageWaiters = document.pageWaiters.filter((waiter) => !ready.includes(waiter));
     for (const waiter of ready) waiter.resolve();
+    if (all) this.releaseChangeWaiters(document, true);
   }
 
   /** 页面面板的缩略图（见 {@link EditorHost.pageThumbnail}）。引擎重启、文档关了、出错都给 null。 */
@@ -2196,6 +2530,11 @@ export class EngineSession implements EditorHost {
         },
       }),
       editor: this.editorOf(id),
+      changedVersion: snapshot.version,
+      changeWaiters: [],
+      tilting: new Set(),
+      tilted: new Set(),
+      repaintWatch: null,
     };
     // 先登记再放进 store：画布一挂载就会来要瓦片来源和修改入口
     this.documents.set(id, document);
@@ -2626,10 +2965,12 @@ export class EngineSession implements EditorHost {
 
   private jumpHistory(document: EngineDocument, index: number): void {
     this.enqueue(document, [], () =>
-      this.command(document, METHOD.HISTORY_JUMP, (docId) => {
-        const params: HistoryJumpParams = { docId, index };
-        return params;
-      }),
+      this.thenReread(document, () =>
+        this.command(document, METHOD.HISTORY_JUMP, (docId) => {
+          const params: HistoryJumpParams = { docId, index };
+          return params;
+        }),
+      ),
     );
   }
 
@@ -4389,10 +4730,12 @@ export class EngineSession implements EditorHost {
   private stepHistory(document: EngineDocument, method: string): void {
     this.enqueue(document, [], async () => {
       try {
-        await this.command(document, method, (docId) => {
-          const params: HistoryParams = { docId };
-          return params;
-        });
+        await this.thenReread(document, () =>
+          this.command(document, method, (docId) => {
+            const params: HistoryParams = { docId };
+            return params;
+          }),
+        );
       } catch (error) {
         // 没有可撤销（或可重做）的操作：引擎借用“参数不合法”来报，这不算出错
         if (isRpcError(error) && error.code === ERROR_CODE.E_INVALID_ARGUMENT) return;
@@ -4717,6 +5060,12 @@ export class EngineSession implements EditorHost {
     );
     this.store.getState().markOcrStale(document.id, stale);
     this.refreshHistory(document);
+    for (const index of repainted.keys()) {
+      const page = document.pages[index];
+      if (page) document.repaintWatch?.add(page);
+    }
+    document.changedVersion = Math.max(document.changedVersion, change.version);
+    this.releaseChangeWaiters(document);
   }
 
   /** `doc.changed` 说页面变了却没带页面列表（引擎取不出来）：自己问一遍。 */
@@ -4861,6 +5210,8 @@ export class EngineSession implements EditorHost {
         document.pagesVersion = snapshot.version;
         document.restores++;
         this.releasePageWaiters(document, true);
+        document.changedVersion = snapshot.version;
+        document.tilted.clear();
         fromBackup ||= match.unsaved;
         this.store
           .getState()

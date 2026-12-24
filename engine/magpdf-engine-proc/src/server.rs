@@ -1519,6 +1519,13 @@ async fn handle_request(
             };
             apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
         }
+        method::PAGE_DESKEW => {
+            let p: messages::PageDeskewParams = decode(params)?;
+            let op = EditOp::Deskew {
+                pages: p.pages.iter().map(|p| (p.page_id, p.angle)).collect(),
+            };
+            apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
+        }
         method::PAGE_SET_CROP_BOX => {
             let p: messages::PageSetCropBoxParams = decode(params)?;
             if p.page_ids.is_empty() {

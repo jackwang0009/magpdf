@@ -44,6 +44,7 @@ use magpdf_components::template::Vars;
 mod barcode_subject;
 mod clipboard;
 mod colors;
+mod deskew;
 mod dissolve;
 mod form_explode;
 mod grouping;

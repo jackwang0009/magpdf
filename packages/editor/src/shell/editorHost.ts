@@ -121,6 +121,17 @@ export interface EditorHost {
    */
   rotatePages?(documentId: string, pages: readonly number[], angle: number): Promise<void>;
   /**
+   * 把认出放倒了的这几页转正（《交互设计》5.6）：照各页识别结果里的角度转（`page.rotate`），角度一样的几页一起转、
+   * 角度不一样的分几次（撤销也要撤几次）。没认出放倒的、点了以后识别结果对不上了的页不动。转过的页重新识别。
+   * 返回的 Promise 在做完（或失败）时完成，不会拒绝。
+   */
+  turnPages?(documentId: string, pages: readonly number[]): Promise<void>;
+  /**
+   * 给这几页纠偏（`page.deskew`，几页一步撤销）：没识别过的先识别出歪了多少，没歪的在状态栏说一声，歪了的转过来。
+   * 有一页识别不出来、纠偏不了就一页也不做。做完重新识别。返回的 Promise 在做完（或失败）时完成，不会拒绝。
+   */
+  deskewPages?(documentId: string, pages: readonly number[]): Promise<void>;
+  /**
    * 删掉这几页（《接口协议》6.2 `page.delete`）。是一步可以撤销的修改，撤销时页面放回原处。不能删掉全部页面
    * （全选时什么也不做）。返回的 Promise 在页面列表换成删过之后的样子（或者失败）时完成，不会拒绝。
    */

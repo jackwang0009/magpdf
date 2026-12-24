@@ -9,7 +9,7 @@ use crate::overlay::is_backdrop;
 
 /// 图像加起来盖住可见区域的这么大比例以上，才算“盖住大部分面积”。分条扫描的页（一页由几张横条图像
 /// 拼成）按面积加起来算。
-const COVERAGE: f32 = 0.6;
+pub(crate) const COVERAGE: f32 = 0.6;
 /// Form XObject 嵌套超过这么多层就不再往里看。
 const MAX_DEPTH: usize = 8;
 
@@ -98,7 +98,7 @@ fn visit(
 }
 
 /// `Tr 3`（或 `Tr 7`）的文字，或者填充、描边都完全透明的文字：OCR 软件的文字层就是这两种写法。
-fn text_is_invisible(object: &PageObject<'_>) -> bool {
+pub(crate) fn text_is_invisible(object: &PageObject<'_>) -> bool {
     if object
         .text_render_mode()
         .is_some_and(TextRenderMode::is_invisible)
@@ -142,7 +142,7 @@ pub(crate) fn transform_rect(matrix: Matrix, rect: Rect) -> Rect {
     }
 }
 
-fn overlap(a: Rect, b: Rect) -> f32 {
+pub(crate) fn overlap(a: Rect, b: Rect) -> f32 {
     let width = a.right.min(b.right) - a.left.max(b.left);
     let height = a.top.min(b.top) - a.bottom.max(b.bottom);
     if width > 0.0 && height > 0.0 {
