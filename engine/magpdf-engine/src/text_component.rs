@@ -22,6 +22,14 @@
 //! - 整个组件一种颜色（`color`）。
 //! - 制表符换成 4 个空格；`\r\n`、`\r` 当成换行。
 //!
+//! 字距和首行缩进：
+//! - 字距（`extra.tracking`，千分之一 em）做进嵌入子集的字宽（[`magpdf_text::subset::space_out`]），不在内容流里逐字
+//!   移位：移开超过约七分之一个字号，PDFium 读文字时会在两个字之间补空格，编号就认不出了。一行最后一个字后面的字距
+//!   不算进行宽。字距不是 0 时，自动字体的 ASCII 行改用进距一样的 Arial（没嵌入的 Helvetica 改不了字宽）。
+//! - 首行缩进（`extra.indent`，pt）：每个手动换行分出来的段的第一行右移。没有框时一行就是一段，缩进算进最长的一行；
+//!   有框时缩进占这一行的可用宽，见 [`crate::text_box`]。
+//! - 两项都是 0 时生成的内容和没有这两项时一个字节不差。
+//!
 //! 有框时：
 //! - 换行、缩小字号见 [`crate::text_box`]。锚点是框的左上角，对齐相对框宽，第一行从框顶往下排；框外的墨迹照样画，
 //!   不裁（Form 包住框和全部字形）。没有看得见的字时是一个空的 Form。
@@ -31,7 +39,8 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
 use magpdf_text::compose::{
-    ComposeError, ComposedRuns, compose_runs, plan_auto_cjk, plan_runs, shared_font_for_lines,
+    ComposeError, ComposedRuns, RunPlan, compose_runs, compose_runs_spaced, plan_auto_cjk,
+    plan_runs, shared_font_for_lines,
 };
 use magpdf_text::fontfile::FontFace;
 use magpdf_text::fontmatch::{Family, FontLibrary, FontProblem};
@@ -50,6 +59,9 @@ const DEFAULT_MIN_SIZE: f32 = 6.0;
 
 /// 量字形用的字号：大一些，量出来的小数位够用。
 const PROBE_SIZE: f32 = 1000.0;
+
+/// 自动字体要字距时写 ASCII 行的字体：进距和 Helvetica 一样，能嵌进去改字宽。
+const SPACED_LATIN: &str = "Arial";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Align {
@@ -102,6 +114,17 @@ struct Style {
     bold: bool,
     italic: bool,
     fill: Rgba,
+    /// 字距，千分之一 em。
+    tracking: i32,
+    /// 首行缩进，pt。
+    indent: f32,
+}
+
+impl Style {
+    /// 字距是几个字号。
+    fn tracking_em(&self) -> f32 {
+        self.tracking as f32 / 1000.0
+    }
 }
 
 /// 选了字体的话是哪个族：空的、只有空白的都当没选。
@@ -122,6 +145,8 @@ impl Style {
             bold: spec.extra_bool("bold"),
             italic: spec.extra_bool("italic"),
             fill,
+            tracking: spec.extra_number("tracking").unwrap_or(0.0).round() as i32,
+            indent: spec.extra_number("indent").unwrap_or(0.0).max(0.0),
         })
     }
 }
@@ -214,6 +239,8 @@ fn build_boxed(
         size: spec.size,
         min_size: spec.extra_number("minSize").unwrap_or(DEFAULT_MIN_SIZE),
         overflow: Overflow::parse(spec.extra_text("overflow").as_deref()),
+        tracking: style.tracking_em(),
+        indent: style.indent,
     };
     let lines = split_lines(content);
     let mut made = None;
@@ -265,10 +292,11 @@ impl<'doc> BoxGlyphs<'doc> {
     }
 }
 
-/// 一个字形按字号 1 的进距。
-fn em_advance(face: &FontFace, c: char) -> f32 {
-    face.glyph_for_char(c)
-        .map_or(0.0, |gid| f32::from(face.advance_1000(gid)) / 1000.0)
+/// 一个字形按字号 1 的进距（加上字距）。
+fn em_advance(face: &FontFace, c: char, tracking: i32) -> f32 {
+    face.glyph_for_char(c).map_or(0.0, |gid| {
+        f32::from(face.spaced_advance_1000(gid, tracking)) / 1000.0
+    })
 }
 
 /// 自动字体：纯 ASCII 的段用标准字体 Helvetica，别的段共用一份系统字体的子集（挑法同没有框时）。
@@ -323,7 +351,7 @@ fn auto_glyphs<'doc>(
                     .map(|(c, &code)| Cell {
                         font: index,
                         code,
-                        advance: Some(em_advance(face, c)),
+                        advance: Some(em_advance(face, c, 0)),
                     })
                     .collect()
             })
@@ -352,22 +380,77 @@ fn auto_glyphs<'doc>(
     Ok(BoxGlyphs { fonts, paragraphs })
 }
 
-/// 选了字体：和没有框时一样，每个字用这款字体，它没有的换一款。
-fn chosen_glyphs<'doc>(
-    doc: &'doc Document<'_>,
-    lines: &[String],
-    name: &str,
-    style: &Style,
-) -> Result<(BoxGlyphs<'doc>, Option<Substitution>), BuildError> {
+/// 选了字体时怎么用字体：每个字用这款字体，它没有的换一款。
+fn chosen_plan(lines: &[String], name: &str, style: &Style) -> Result<RunPlan, BuildError> {
     let lib = FontLibrary::shared();
     let resolved = lib
         .resolve(name, style.bold, style.italic)
         .map_err(|problem| BuildError::Parameter(font_problem(&problem)))?;
-    let plan = plan_runs(lib, &resolved, style.bold, style.italic, lines).map_err(font_error)?;
+    plan_runs(lib, &resolved, style.bold, style.italic, lines).map_err(font_error)
+}
+
+/// 自动字体、要字距时怎么用字体：ASCII 行用 [`SPACED_LATIN`]，别的行和没有字距时一样用黑体一类（没有 Arial 时全用
+/// 黑体一类）。字体计划和选了字体时是一样的东西，后面走同一条路。
+fn spaced_auto_plan(lines: &[String], style: &Style) -> Result<RunPlan, BuildError> {
+    let lib = FontLibrary::shared();
+    let latin = lib.resolve(SPACED_LATIN, style.bold, style.italic).ok();
+    let by_latin = |line: &String| latin.is_some() && line.is_ascii();
+    let ascii: Vec<String> = lines
+        .iter()
+        .map(|line| {
+            if by_latin(line) {
+                line.clone()
+            } else {
+                String::new()
+            }
+        })
+        .collect();
+    let mut plan = match &latin {
+        Some(resolved) => {
+            plan_runs(lib, resolved, style.bold, style.italic, &ascii).map_err(font_error)?
+        }
+        None => RunPlan {
+            fonts: Vec::new(),
+            lines: vec![Vec::new(); lines.len()],
+            substituted: Vec::new(),
+            first_substitute: None,
+        },
+    };
+    let others: Vec<(usize, &str)> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| !by_latin(line) && !blank(line))
+        .map(|(index, line)| (index, line.as_str()))
+        .collect();
+    if !others.is_empty() {
+        let texts: Vec<&str> = others.iter().map(|&(_, line)| line).collect();
+        let other = plan_auto_cjk(&texts, style.bold, style.italic).map_err(font_error)?;
+        let base = plan.fonts.len();
+        plan.fonts.extend(other.fonts);
+        for ((index, _), runs) in others.into_iter().zip(other.lines) {
+            let slot = plan
+                .lines
+                .get_mut(index)
+                .ok_or(pdfium_sys::Error::PageObject)?;
+            *slot = runs;
+            for run in slot {
+                run.font += base;
+            }
+        }
+    }
+    Ok(plan)
+}
+
+/// 按字体计划排好每个字（有框时用）。
+fn planned_glyphs<'doc>(
+    doc: &'doc Document<'_>,
+    plan: &RunPlan,
+    style: &Style,
+) -> Result<BoxGlyphs<'doc>, BuildError> {
     let ComposedRuns {
         fonts,
         lines: composed,
-    } = compose_runs(doc, &plan).map_err(font_error)?;
+    } = compose_runs_spaced(doc, plan, style.tracking).map_err(font_error)?;
     let paragraphs = plan
         .lines
         .iter()
@@ -383,7 +466,7 @@ fn chosen_glyphs<'doc>(
                         .map(move |(c, &code)| Cell {
                             font: run.font,
                             code,
-                            advance: Some(em_advance(face, c)),
+                            advance: Some(em_advance(face, c, style.tracking)),
                         })
                 })
                 .collect()
@@ -398,7 +481,7 @@ fn chosen_glyphs<'doc>(
             })
         })
         .collect();
-    Ok((BoxGlyphs { fonts, paragraphs }, Substitution::of(&plan)))
+    Ok(BoxGlyphs { fonts, paragraphs })
 }
 
 /// 给有框的文字对象写字：标准字体按文字写，嵌入的子集按字符码写（Identity-H 下 `SetText` 用不了）。
@@ -472,7 +555,15 @@ fn draw_boxed(
     style: &Style,
 ) -> Result<Drawn, BuildError> {
     let (glyphs, substituted) = match style.font.as_deref() {
-        Some(name) => chosen_glyphs(page.document(), lines, name, style)?,
+        Some(name) => {
+            let plan = chosen_plan(lines, name, style)?;
+            let glyphs = planned_glyphs(page.document(), &plan, style)?;
+            (glyphs, Substitution::of(&plan))
+        }
+        None if style.tracking != 0 => {
+            let plan = spaced_auto_plan(lines, style)?;
+            (planned_glyphs(page.document(), &plan, style)?, None)
+        }
         None => (auto_glyphs(page.document(), lines, style)?, None),
     };
     // 每种字形（哪份字体的哪个字符码）量一次
@@ -508,7 +599,8 @@ fn draw_boxed(
         let paragraph = &paragraphs[line.paragraph];
         let chars = &paragraph.chars[line.chars.clone()];
         let advances = &paragraph.advances[line.chars.clone()];
-        let mut x = align.offset(line.width * size, rule.width);
+        let indent = line.indent * size;
+        let mut x = align.offset((line.width + line.indent) * size, rule.width) + indent;
         let y = -(fitted.ascent + row as f32 * rule.line_height) * size;
         // 一行按字体切成几段，每段一个文字对象
         let mut start = 0;
@@ -612,7 +704,13 @@ fn draw(
     style: &Style,
 ) -> Result<((f32, f32), Option<Substitution>), BuildError> {
     let (made, substituted) = make_lines(page, lines, size, style)?;
-    let widest = made.iter().map(|line| line.advance).fold(0.0, f32::max);
+    // 没有框时一行就是一段，有字的行都缩进，最长的一行按缩进后算
+    let indent = style.indent;
+    let widest = made
+        .iter()
+        .filter(|line| !line.runs.is_empty())
+        .map(|line| line.advance + indent)
+        .fold(0.0, f32::max);
 
     // 第一行的基线在 y = 0，往下每行低一个行距；量出全部字形的范围（字形是在原点量的，平移过去）
     let mut ink: Option<Rect> = None;
@@ -621,7 +719,7 @@ fn draw(
         if line.runs.is_empty() {
             continue;
         }
-        let x = align.offset(line.advance, widest);
+        let x = align.offset(line.advance + indent, widest) + indent;
         let y = -(index as f32) * line_height;
         for run in &line.runs {
             if let Some(bounds) = run.text.as_object().bounds() {
@@ -673,7 +771,15 @@ fn make_lines(
     style: &Style,
 ) -> Result<(Vec<Line>, Option<Substitution>), BuildError> {
     match style.font.as_deref() {
-        Some(name) => make_chosen_lines(page, lines, size, name, style),
+        Some(name) => {
+            let plan = chosen_plan(lines, name, style)?;
+            let made = make_planned_lines(page, &plan, size, style)?;
+            Ok((made, Substitution::of(&plan)))
+        }
+        None if style.tracking != 0 => {
+            let plan = spaced_auto_plan(lines, style)?;
+            Ok((make_planned_lines(page, &plan, size, style)?, None))
+        }
         None => Ok((make_auto_lines(page, lines, size, style)?, None)),
     }
 }
@@ -800,21 +906,16 @@ fn make_auto_lines(
     Ok(made)
 }
 
-/// 选了字体：每个字用这款字体，它没有的字换一款，一行按字体切成几段排在同一条基线上。
-fn make_chosen_lines(
+/// 按字体计划生成：一行按字体切成几段，每段一个文字对象，排在同一条基线上。
+fn make_planned_lines(
     page: &Page<'_>,
-    lines: &[String],
+    plan: &RunPlan,
     size: f32,
-    name: &str,
     style: &Style,
-) -> Result<(Vec<Line>, Option<Substitution>), BuildError> {
-    let lib = FontLibrary::shared();
-    let resolved = lib
-        .resolve(name, style.bold, style.italic)
-        .map_err(|problem| BuildError::Parameter(font_problem(&problem)))?;
-    let plan = plan_runs(lib, &resolved, style.bold, style.italic, lines).map_err(font_error)?;
-    let composed = compose_runs(page.document(), &plan).map_err(font_error)?;
-    let mut made = Vec::with_capacity(lines.len());
+) -> Result<Vec<Line>, BuildError> {
+    let composed =
+        compose_runs_spaced(page.document(), plan, style.tracking).map_err(font_error)?;
+    let mut made = Vec::with_capacity(composed.lines.len());
     for runs in &composed.lines {
         let mut placed = Vec::with_capacity(runs.len());
         let mut x = 0.0;
@@ -836,12 +937,18 @@ fn make_chosen_lines(
             placed.push(Run { text, x });
             x += run.em_width * size;
         }
+        // 最后一个字后面的字距不算进行宽；没字的行宽还是 0
+        let advance = if placed.is_empty() {
+            0.0
+        } else {
+            (x - style.tracking_em() * size).max(0.0)
+        };
         made.push(Line {
             runs: placed,
-            advance: x,
+            advance,
         });
     }
-    Ok((made, Substitution::of(&plan)))
+    Ok(made)
 }
 
 fn font_error(error: ComposeError) -> BuildError {

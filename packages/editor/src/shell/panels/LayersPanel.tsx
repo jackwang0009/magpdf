@@ -16,6 +16,7 @@ import {
 } from '../../store/exportOriginal';
 import { exportableSelection, openExportImages } from '../../store/exportSelection';
 import { dissolveComponents, dissolveOffer } from '../../store/dissolve';
+import { regenerateComponent, regenerateOffer } from '../../store/regenerate';
 import { canExplodeForm, explodeForm } from '../../store/formExplode';
 import {
   groupBlocked,
@@ -139,6 +140,8 @@ interface ObjectRowProps extends RowProps {
   readonly checkNote: string;
   /** 问题里有读不出来、读出来不一样的：红圆点；别的是黄色三角 */
   readonly checkError: boolean;
+  /** 组件的内容被别的软件改过：没有回读记号时行末尾画灰色感叹号 */
+  readonly modified: boolean;
 }
 
 interface GroupRowProps extends RowProps {
@@ -314,9 +317,18 @@ function RowItem({
  * 没变，这一行就不重画。一页五千个对象时，整个列表重画一遍要 40 ms 以上，每次选区变化、每次修改都要付一遍。
  */
 const ObjectRow = memo(function ObjectRow(props: ObjectRowProps) {
-  const { type, label, spacer, hidden, backdrop, problem, checkNote, checkError } = props;
-  // 名字占满了整行，悬停看到的是它的提示：字段放不下、条码有问题、藏着的在这里写明
-  const notes = [problem, checkNote, hidden ? t.layers.hidden : null].filter(Boolean).join('；');
+  const { type, label, spacer, hidden, backdrop, problem, checkNote, checkError, modified } = props;
+  const modifiedNote = modified ? t.layers.modified : '';
+  // 名字占满了整行，悬停看到的是它的提示：字段放不下、条码有问题、组件被改过、藏着的在这里写明
+  const notes = [problem, checkNote, modifiedNote, hidden ? t.layers.hidden : null]
+    .filter(Boolean)
+    .join('；');
+  // 行末尾只画一个记号：回读查出的问题优先，组件又被改过时悬停两句都写
+  const mark = checkNote ? (
+    <CheckMark error={checkError} note={[checkNote, modifiedNote].filter(Boolean).join('；')} />
+  ) : modified ? (
+    <Icon name="exclamation" size={12} title={modifiedNote} className="mg-layer-mark mg-modified" />
+  ) : null;
   return (
     <RowItem row={props}>
       <Switches {...props} />
@@ -329,7 +341,7 @@ const ObjectRow = memo(function ObjectRow(props: ObjectRowProps) {
           {label}
         </span>
         {backdrop ? <span className="mg-layer-badge">{t.overlay.noPrint}</span> : null}
-        {checkNote ? <CheckMark error={checkError} note={checkNote} /> : null}
+        {mark}
       </RowMain>
     </RowItem>
   );
@@ -539,6 +551,8 @@ export function LayersPanel() {
   const canExplode = target.length === 1 && canExplodeForm(doc, target[0]!, editor);
   // 解散组件：对着的里面有组件才有这一项
   const dissolve = menuNode ? dissolveOffer(doc, target, editor) : null;
+  // 按参数重新生成：正好对着一个被别的软件改过的组件时才有
+  const regenerate = menuNode ? regenerateOffer(doc, target) : null;
   // 只对着一张图时多三项：裁剪图片、替换图片、导出原图（套打底图没有）。交给外壳做，选文件框和裁剪对话框在那儿
   const commands = useContext(ShellContext);
   const menuImage =
@@ -1018,6 +1032,7 @@ export function LayersPanel() {
                     problem={fact.problem}
                     checkNote={checkMarks.get(object.id)?.note ?? ''}
                     checkError={checkMarks.get(object.id)?.error ?? false}
+                    modified={object.component?.modified === true}
                   />
                 );
               }
@@ -1090,6 +1105,16 @@ export function LayersPanel() {
             title={modifyBlocked ?? undefined}
             onSelect={() => explodeLayer(target[0]!)}
           />
+          {regenerate === null ? null : (
+            <ContextMenuItem
+              label={t.menuItems.regenerateComponent}
+              disabled={regenerate !== ''}
+              title={regenerate || undefined}
+              onSelect={() =>
+                onTarget((id) => regenerateComponent(editorStore, id, target[0]!, editor))
+              }
+            />
+          )}
           {dissolve === null ? null : (
             <ContextMenuItem
               label={t.menuItems.dissolve}

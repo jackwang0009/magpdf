@@ -609,6 +609,8 @@ describe('属性面板：组件参数', () => {
         italic: false,
         align: 'center',
         lineHeight: 1.5,
+        tracking: 0,
+        indent: 0,
         boxWidth: 0,
         boxHeight: 0,
         overflow: 'none',
@@ -1438,5 +1440,60 @@ describe('属性面板：锁定的对象', () => {
     const view = render();
     expect(field(view, t.options.x).disabled).toBe(true);
     expect(view.querySelector<HTMLInputElement>('#mg-comp-content')!.disabled).toBe(false);
+  });
+});
+
+describe('属性面板：组件被别的软件改过', () => {
+  const modified = (): PageObject => {
+    const component = mockComponentObject('c1', 'text', COMPONENT_DEFAULTS.text, { x: 30, y: 40 });
+    return { ...component, component: { ...component.component!, modified: true } };
+  };
+  const note = (view: HTMLElement) => view.querySelector<HTMLElement>('.mg-comp-modified');
+  const button = (view: HTMLElement) => note(view)!.querySelector('button')!;
+
+  it('组件参数上面一行说明加“重新生成”按钮；点了发一个什么参数都不改的 comp.update', async () => {
+    addObject(modified());
+    const updates: [string, unknown][] = [];
+    const { host } = withEditor(null);
+    host.documentEditor('props-doc')!.updateComponent = (id, values) => updates.push([id, values]);
+    const view = await renderWith(host);
+    expect(note(view)!.querySelector('p')!.textContent).toBe(t.properties.modifiedNote);
+    expect(note(view)!.nextElementSibling!.querySelector('.mg-params-form')).not.toBeNull();
+    expect(button(view).textContent).toBe(t.properties.regenerate);
+    expect(button(view).disabled).toBe(false);
+    act(() => button(view).click());
+    expect(updates).toEqual([['c1', {}]]);
+  });
+
+  it('模拟文档：重新生成以后说明没有了', () => {
+    addObject(modified());
+    const view = render();
+    act(() => button(view).click());
+    expect(note(view)).toBeNull();
+    expect(placed().component!.modified).toBeUndefined();
+  });
+
+  it('改不了参数的页上按钮灰着写原因；只是锁定的能按', () => {
+    // 文件里原有的组件（不是这次新加的）
+    addObject({ ...modified(), added: false });
+    act(() => editorStore.getState().setLocked('props-doc', ['c1'], true));
+    act(() => editorStore.getState().setSelection('props-doc', ['c1']));
+    const view = render();
+    expect(button(view).disabled).toBe(false);
+    act(() => {
+      const state = editorStore.getState();
+      const snapshot = state.documents['props-doc']!.snapshot;
+      state.updateSnapshot('props-doc', {
+        ...snapshot,
+        pages: [{ ...snapshot.pages[0]!, overlayOnly: { reason: '测试' } }],
+      });
+    });
+    expect(button(view).disabled).toBe(true);
+    expect(button(view).title).toBe(t.overlayOnly.properties);
+  });
+
+  it('没改过的组件没有这一行', () => {
+    addObject(mockComponentObject('c1', 'text', COMPONENT_DEFAULTS.text, { x: 30, y: 40 }));
+    expect(note(render())).toBeNull();
   });
 });

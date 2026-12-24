@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use subsetter::GlyphRemapper;
 
 use crate::error::{EditError, Result};
-use crate::fontfile::FontFace;
+use crate::fontfile::{FontFace, spaced_units, tracking_units, units_to_1000};
 
 /// 子集化的结果。
 #[derive(Debug, Clone)]
@@ -88,6 +88,116 @@ pub fn subset_face(
         units_per_em: face.units_per_em(),
         cff: face.is_cff(),
     })
+}
+
+/// 把子集字体里每个字形的进距加上字距（`tracking`，千分之一 em，负数是挤紧；进距最小到 0），
+/// [`Subset::advance`] 跟着改。
+///
+/// 字距直接做进字体，内容流里不用逐字移位：两个字之间移开超过大约七分之一个字号，PDFium 读文字时会在中间补一个
+/// 空格，编号会被拆开。PDF 里的字宽（W 数组）由 PDFium 按这里的 hmtx 生成，画的、量的、读的是同一套。
+pub fn space_out(subset: &mut Subset, tracking: i32) -> Result<()> {
+    if tracking == 0 {
+        return Ok(());
+    }
+    let upem = subset.units_per_em;
+    let delta = tracking_units(tracking, upem);
+    let data = &mut subset.data;
+    let hhea = table_record(data, *b"hhea")?;
+    let hmtx = table_record(data, *b"hmtx")?;
+    let head = table_record(data, *b"head")?;
+    let long_metrics = read_u16(data, hhea.offset + 34)?;
+    let last = long_metrics
+        .checked_sub(1)
+        .ok_or_else(|| broken("hhea 里没有进距"))?;
+    // 每条长记录的进距加上字距；排在后面只有 lsb 的字形沿用最后一条，跟着就变了
+    let mut widest = 0;
+    for index in 0..long_metrics {
+        let at = hmtx.offset + 4 * usize::from(index);
+        let spaced = spaced_units(read_u16(data, at)?, delta);
+        write_bytes(data, at, &spaced.to_be_bytes())?;
+        widest = widest.max(spaced);
+    }
+    // hhea 的 advanceWidthMax
+    write_bytes(data, hhea.offset + 10, &widest.to_be_bytes())?;
+    for (gid, advance) in &mut subset.advance {
+        let at = hmtx.offset + 4 * usize::from((*gid).min(last));
+        *advance = units_to_1000(read_u16(data, at)?, upem);
+    }
+    // 改过的两张表和整个文件的校验和重算（`head` 的表校验和按 checkSumAdjustment 为 0 算，没变）
+    write_bytes(data, head.offset + 8, &[0; 4])?;
+    for table in [hhea, hmtx] {
+        let sum = data
+            .get(table.offset..table.offset + table.length)
+            .map(checksum)
+            .ok_or_else(|| broken("表超出了文件"))?;
+        write_bytes(data, table.record + 4, &sum.to_be_bytes())?;
+    }
+    let adjustment = 0xB1B0_AFBA_u32.wrapping_sub(checksum(data));
+    write_bytes(data, head.offset + 8, &adjustment.to_be_bytes())
+}
+
+/// sfnt 表目录里的一条。
+#[derive(Clone, Copy)]
+struct TableRecord {
+    /// 这条目录项在文件里的位置。
+    record: usize,
+    /// 表在文件里的位置和长度。
+    offset: usize,
+    length: usize,
+}
+
+fn table_record(data: &[u8], tag: [u8; 4]) -> Result<TableRecord> {
+    let count = read_u16(data, 4)?;
+    for index in 0..usize::from(count) {
+        let record = 12 + 16 * index;
+        if data.get(record..record + 4) == Some(&tag[..]) {
+            let offset = read_u32(data, record + 8)? as usize;
+            let length = read_u32(data, record + 12)? as usize;
+            return Ok(TableRecord {
+                record,
+                offset,
+                length,
+            });
+        }
+    }
+    Err(broken(&format!(
+        "没有 {} 表",
+        String::from_utf8_lossy(&tag)
+    )))
+}
+
+/// sfnt 的校验和：按大端 32 位字相加，末尾不足的补零。
+fn checksum(data: &[u8]) -> u32 {
+    data.chunks(4).fold(0_u32, |sum, chunk| {
+        let mut word = [0; 4];
+        word[..chunk.len()].copy_from_slice(chunk);
+        sum.wrapping_add(u32::from_be_bytes(word))
+    })
+}
+
+fn broken(what: &str) -> EditError {
+    EditError::Subset(format!("子集字体的结构不对：{what}"))
+}
+
+fn read_u16(data: &[u8], at: usize) -> Result<u16> {
+    data.get(at..at + 2)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(u16::from_be_bytes)
+        .ok_or_else(|| broken("读到了文件外面"))
+}
+
+fn read_u32(data: &[u8], at: usize) -> Result<u32> {
+    data.get(at..at + 4)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(u32::from_be_bytes)
+        .ok_or_else(|| broken("读到了文件外面"))
+}
+
+fn write_bytes(data: &mut [u8], at: usize, bytes: &[u8]) -> Result<()> {
+    data.get_mut(at..at + bytes.len())
+        .ok_or_else(|| broken("写到了文件外面"))?
+        .copy_from_slice(bytes);
+    Ok(())
 }
 
 /// 把一个码点写成 PDF 的 UTF-16BE 十六进制串（ToUnicode 的 `<...>`、补充平面用代理对）。
@@ -247,6 +357,44 @@ mod tests {
         for code in news {
             assert!(subset_face.has_outline(code));
         }
+    }
+
+    #[test]
+    fn spacing_is_built_into_the_glyph_advances() {
+        let Some(face) = font("arial.ttf") else {
+            return;
+        };
+        let mut glyphs = BTreeSet::new();
+        let mut cps = BTreeMap::new();
+        for ch in "MSKU 1234565".chars() {
+            let gid = face.glyph_for_char(ch).expect("应有字形");
+            glyphs.insert(gid);
+            cps.insert(gid, ch);
+        }
+        let plain = subset_face(&face, &glyphs, &cps).expect("子集化应成功");
+        for tracking in [200, -150] {
+            let mut spaced = plain.clone();
+            space_out(&mut spaced, tracking).expect("改得了");
+            let read_back = FontFace::from_bytes(spaced.data.clone(), 0, "subset").unwrap();
+            for gid in &glyphs {
+                let code = u16::try_from(spaced.charcode(*gid).unwrap()).unwrap();
+                let expected = face.spaced_advance_1000(*gid, tracking);
+                assert_eq!(spaced.advance.get(&code), Some(&expected), "{tracking}");
+                assert_eq!(read_back.advance_1000(code), expected, "{tracking}");
+                // Arial 一个 em 是 2048，和要的字距差不到千分之一
+                let added = i32::from(expected) - i32::from(face.advance_1000(*gid));
+                assert!((added - tracking).abs() <= 1, "{tracking}：{added}");
+            }
+            // 改完的文件校验和照样对得上（sfnt 整个文件加起来是这个数）
+            assert_eq!(checksum(&plain.data), 0xB1B0_AFBA);
+            assert_eq!(checksum(&spaced.data), 0xB1B0_AFBA);
+        }
+        let mut same = plain.clone();
+        space_out(&mut same, 0).unwrap();
+        assert_eq!(same.data, plain.data);
+        let mut squeezed = plain.clone();
+        space_out(&mut squeezed, -5000).unwrap();
+        assert!(squeezed.advance.values().all(|&advance| advance == 0));
     }
 
     #[test]

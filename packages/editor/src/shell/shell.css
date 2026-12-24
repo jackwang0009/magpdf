@@ -551,6 +551,10 @@
 .mg-comp-items[data-view='grid'] {
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
+/* 格子里给读屏的说明是绝对定位的：不圈在格子里会把面板外层撑出第二条滚动条 */
+.mg-comp-items > li {
+  position: relative;
+}
 .mg-stamp-library-button {
   width: 100%;
   margin: 4px 0 2px;
@@ -609,6 +613,8 @@
 }
 .mg-comp-item:disabled {
   color: var(--mg-text-muted);
+  /* 指针事件落到外面的列表项上：灰着的组件停上去照样出大图写为什么 */
+  pointer-events: none;
 }
 .mg-comp-item:disabled .mg-comp-preview {
   color: var(--mg-text);
@@ -634,6 +640,43 @@
 }
 .mg-comp-items[data-view='grid'] .mg-comp-name {
   font-size: clamp(calc(var(--mg-font-size-small) - 1px), 4.8cqi, var(--mg-font-size-small));
+}
+/* 组件面板悬停大图（《交互设计》5.1）：挂在 body 上，盖在面板旁边，不接鼠标 */
+.mg-comp-card {
+  position: fixed;
+  z-index: 1500;
+  box-sizing: border-box;
+  width: 186px;
+  max-height: calc(100vh - 8px);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px;
+  background: var(--mg-panel);
+  border: 1px solid var(--mg-line);
+  border-radius: 4px;
+  box-shadow: 0 6px 18px var(--mg-page-outline);
+  color: var(--mg-text);
+  font-family: var(--mg-font-family);
+  font-size: var(--mg-font-size-small);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}
+.mg-comp-card .mg-comp-preview {
+  width: 160px;
+  height: 112px;
+  border-radius: 3px;
+  background: var(--mg-cell-background);
+}
+.mg-comp-card-name {
+  margin-top: 2px;
+  font-size: var(--mg-font-size);
+  font-weight: 600;
+}
+.mg-comp-card-size {
+  color: var(--mg-text-muted);
 }
 .mg-comp-expand {
   width: 100%;
@@ -908,6 +951,16 @@
 }
 .mg-props-action:disabled {
   opacity: 0.5;
+}
+/* 组件被别的软件改过：一行说明和“重新生成”按钮，放在组件参数上面 */
+.mg-comp-modified {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 4px 0 6px;
+}
+.mg-comp-modified .mg-props-hint {
+  margin: 0;
 }
 /* 图片的两个操作按钮并排 */
 .mg-props-actions {
@@ -1406,6 +1459,10 @@
   border-radius: 50%;
   background: var(--mg-danger);
 }
+/* 组件被别的软件改过：灰色感叹号 */
+.mg-layer-mark.mg-modified {
+  color: var(--mg-text-muted);
+}
 .mg-layer-mark.mg-warn {
   color: var(--mg-search-highlight);
 }
@@ -1896,6 +1953,8 @@ button.mg-history-step:not(:disabled):hover {
   overflow: hidden;
   white-space: pre;
   scrollbar-width: none;
+  /* 有框又有首行缩进时编辑框是可编辑的 div：照样能选字 */
+  user-select: text;
 }
 /* 文字是深色的（默认的黑色）：编辑框换成白底，和打出来的纸一样，深色的字在界面的深色输入框底上看不清 */
 .mg-canvas-text-paper {

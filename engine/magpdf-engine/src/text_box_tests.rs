@@ -520,6 +520,29 @@ fn without_numbers(stream: &str) -> String {
         .join(" ")
 }
 
+/// 记校验值（《私有数据格式》4.5）以后有两处和基准不一样，比之前两边都去掉：组件标记里多了 `hash`；记完要再生成
+/// 一次内容流，PDFium 每生成一次给内容组换一个资源名。别的一个字节都要一样。
+fn without_hash_and_form_names(stream: &str) -> String {
+    let mut text = stream.to_owned();
+    if let Some(at) = text.find("/hash(") {
+        // `/hash(`、32 位十六进制、`)`
+        let value = &text[at + 6..at + 38];
+        assert!(value.bytes().all(|b| b.is_ascii_hexdigit()), "{value}");
+        assert_eq!(&text[at + 38..at + 39], ")");
+        text.replace_range(at..at + 39, "");
+    }
+    text.split(' ')
+        .map(|token| {
+            if token.starts_with("/FXX") {
+                "/FXX"
+            } else {
+                token
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// 加框的几个参数之前，同样三个组件生成的内容流（量基准的机器上的 arial.ttf 是 1047208 字节）。
 const BEFORE_BOXES: [&str; 6] = [
     "q\n0 0 0 RG 0 0 0 rg 1 w 0 J 0 j\n/FXE1 gs q 0 0 0 rg 0 G BT 1 0 0 1 0 .132 Tm /FXF1 12 Tf 0 Tr [<48656C6C6F20576F726C64>] TJ ET Q\nQ\n",
@@ -572,14 +595,23 @@ fn text_without_a_box_writes_the_same_content_as_before_boxes_existed() {
         .save_to_vec(SaveFlags::NO_INCREMENTAL)
         .unwrap();
     let made = content_streams(bytes);
+    // 三个组件都记了校验值
+    let stamped: usize = made.iter().map(|s| s.matches("/hash(").count()).sum();
+    assert_eq!(stamped, 3);
+    let comparable = |list: &[String]| -> Vec<String> {
+        list.iter()
+            .map(|s| without_hash_and_form_names(s))
+            .collect()
+    };
+    let made = comparable(&made);
+    let before = comparable(&BEFORE_BOXES.map(str::to_owned));
     let same_fonts = std::fs::metadata(r"C:\Windows\Fonts\arial.ttf")
         .is_ok_and(|metadata| metadata.len() == 1_047_208);
     if same_fonts {
-        assert_eq!(made, BEFORE_BOXES);
+        assert_eq!(made, before);
     } else {
         let numbers_hidden =
             |list: &[String]| -> Vec<String> { list.iter().map(|s| without_numbers(s)).collect() };
-        let before: Vec<String> = BEFORE_BOXES.iter().map(|&s| s.to_owned()).collect();
         assert_eq!(numbers_hidden(&made), numbers_hidden(&before));
     }
 }

@@ -1375,6 +1375,58 @@ describe('文字工具：字体、颜色、对齐、行距跟着字符面板、�
   });
 });
 
+describe('文字工具：字距和首行缩进', () => {
+  const MM10 = (10 * 72) / 25.4;
+
+  it('新建文字的框照字距、缩进显示，改了样式马上跟着变；建出来的组件带着这两项', () => {
+    const { controller, store, tap, field, places } = mountText();
+    try {
+      store.getState().setTextStyle({ tracking: 200 });
+      tap(100, 100);
+      const box = field()!;
+      const scale = cssPxPerPt(controller.view.zoom);
+      expect(parseFloat(box.style.letterSpacing)).toBeCloseTo(0.2 * 12 * scale, 6);
+      expect(box.style.paddingLeft).toBe('');
+
+      store.getState().setTextStyle({ indent: MM10 });
+      expect(parseFloat(box.style.paddingLeft)).toBeCloseTo(3 + MM10 * scale, 3);
+      write(box, '提单号');
+      ctrlEnter(box);
+      expect(places[0]!.values).toEqual({
+        content: '提单号',
+        size: 12,
+        extra: { tracking: 200, indent: MM10 },
+      });
+      // 组件框的左缘还在点下去的地方：缩进在组件里面
+      expect(places[0]!.at.x).toBeCloseTo(100, 6);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it('改没框的“文本”组件：字距照组件的；框往左让出缩进，字还落在原来的地方', () => {
+    // 引擎给的外框是字的墨迹：缩进 10 mm 的组件，墨迹从放置点往右 10 mm 开始
+    const object = mockComponentObject(
+      'c1',
+      'text',
+      { ...MULTILINE, extra: { indent: MM10, tracking: -100 } },
+      { x: 100 + MM10, y: 200 },
+    );
+    const { controller, tap, field, client } = mountText({ objects: [object] });
+    try {
+      tap(100 + MM10 + 5, 210);
+      const box = field()!;
+      const scale = cssPxPerPt(controller.view.zoom);
+      expect(parseFloat(box.style.letterSpacing)).toBeCloseTo(-0.1 * 20 * scale, 3);
+      expect(parseFloat(box.style.paddingLeft)).toBeCloseTo(3 + MM10 * scale, 3);
+      // 文字区左缘在放置点上，缩进让在左内边距里
+      expect(firstLine(box).x).toBeCloseTo(client(100, 200).clientX, 6);
+    } finally {
+      controller.dispose();
+    }
+  });
+});
+
 describe('切工具、换文档、关文档时写着的字', () => {
   it('从文字工具换到别的工具：新建文字交掉，不是丢掉', () => {
     const { controller, store, tap, field, places } = mountText();

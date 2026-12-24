@@ -6,7 +6,8 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { DocumentEditor } from '../../document/documentEditor';
 import type { PageObject } from '../../document/types';
 import type { ZOrderTarget } from '../../document/zOrder';
-import { t } from '../../i18n';
+import { format, t } from '../../i18n';
+import { readStamp } from '../../store/barcodeReads';
 import { editorStore } from '../../store/editorStore';
 import { EditorHostContext } from '../editorHost';
 import type { EditorHost } from '../editorHost';
@@ -786,5 +787,123 @@ describe('图层面板：套打底图', () => {
       page: 0,
       ids: ['bg'],
     });
+  });
+});
+
+describe('图层面板：组件被别的软件改过', () => {
+  const component = (id: string, name: string, modified: boolean): PageObject => ({
+    id,
+    type: 'component',
+    name,
+    bbox: box,
+    component: {
+      kind: 'qr',
+      values: { content: 'A1', size: 60 },
+      ...(modified ? { modified: true } : {}),
+    },
+  });
+  /** 从下到上：没改过的、改过的两个 */
+  const withComponents = (overlayOnly = false) =>
+    act(() => {
+      const state = editorStore.getState();
+      const snapshot = state.documents['layers-doc']!.snapshot;
+      const { overlayOnly: _before, ...page } = snapshot.pages[0]!;
+      state.updateSnapshot('layers-doc', {
+        ...snapshot,
+        pages: [
+          {
+            ...page,
+            ...(overlayOnly ? { overlayOnly: { reason: '测试' } } : {}),
+            objects: [
+              component('p0-1', '二维码甲', false),
+              component('p0-2', '二维码乙', true),
+              component('p0-3', '二维码丙', true),
+            ],
+          },
+        ],
+      });
+    });
+  /** 宿主：记下 comp.update 发了什么 */
+  function updatingHost() {
+    const updates: [string, unknown][] = [];
+    const { host } = recordingHost();
+    host.documentEditor('layers-doc')!.updateComponent = (id, values) => updates.push([id, values]);
+    return { host, updates };
+  }
+  const mark = (view: HTMLElement, name: string) =>
+    row(view, name).querySelector<HTMLElement>('.mg-layer-mark');
+  const regenerate = () => menuItem(t.menuItems.regenerateComponent);
+
+  it('改过的那一行末尾有灰色感叹号，悬停和读屏都说原因；没改过的没有', () => {
+    withComponents();
+    const view = render();
+    expect(mark(view, '二维码甲')).toBeNull();
+    const icon = mark(view, '二维码乙')!;
+    expect(icon.classList.contains('mg-modified')).toBe(true);
+    expect(icon.getAttribute('role')).toBe('img');
+    expect(icon.querySelector('title')!.textContent).toBe(t.layers.modified);
+    expect(row(view, '二维码乙').querySelector<HTMLElement>('.mg-layer-name')!.title).toBe(
+      `二维码乙（${t.layers.modified}）`,
+    );
+  });
+
+  it('回读查出问题的记号优先：只画条码的，悬停两句都写', () => {
+    withComponents();
+    act(() => {
+      const state = editorStore.getState();
+      const stamp = readStamp(state.documents['layers-doc']!, 'p0-2')!;
+      state.setBarcodeRead('layers-doc', 'p0-2', {
+        stamp,
+        result: { version: 0, barcodes: [], checks: [{ kind: 'unreadable' }] },
+      });
+    });
+    const view = render();
+    const marks = row(view, '二维码乙').querySelectorAll<HTMLElement>('.mg-layer-mark');
+    expect(marks).toHaveLength(1);
+    expect(marks[0]!.classList.contains('mg-bad')).toBe(true);
+    const both = `${format(t.barcodeRead.mark, { problems: t.barcodeRead.problems.unreadable })}；${t.layers.modified}`;
+    expect(marks[0]!.title).toBe(both);
+    expect(marks[0]!.getAttribute('aria-label')).toBe(both);
+  });
+
+  it('右键一个改过的组件：多一项“按参数重新生成”，点了发一个什么参数都不改的 comp.update', () => {
+    withComponents();
+    const { host, updates } = updatingHost();
+    const view = render(host);
+    fire(row(view, '二维码乙'), 'contextmenu');
+    expect(regenerate()!.disabled).toBe(false);
+    act(() => regenerate()!.click());
+    expect(updates).toEqual([['p0-2', {}]]);
+    expect(regenerate()).toBeUndefined();
+  });
+
+  it('没改过的组件、一次对着几个时没有这一项', () => {
+    withComponents();
+    const { host } = updatingHost();
+    const view = render(host);
+    fire(row(view, '二维码甲'), 'contextmenu');
+    expect(regenerate()).toBeUndefined();
+    act(() => editorStore.getState().setSelection('layers-doc', ['p0-2', 'p0-3']));
+    fire(row(view, '二维码乙'), 'contextmenu');
+    expect(regenerate()).toBeUndefined();
+  });
+
+  it('所在的页改不了参数时灰着写原因；锁定的照样能重新生成', () => {
+    withComponents(true);
+    const { host, updates } = updatingHost();
+    let view = render(host);
+    fire(row(view, '二维码乙'), 'contextmenu');
+    expect(regenerate()!.disabled).toBe(true);
+    expect(regenerate()!.title).toBe(t.overlayOnly.properties);
+    act(() => regenerate()!.click());
+    expect(updates).toEqual([]);
+    act(() => root?.unmount());
+    container?.remove();
+
+    withComponents();
+    act(() => editorStore.getState().setLocked('layers-doc', ['p0-2'], true));
+    view = render(host);
+    fire(row(view, '二维码乙'), 'contextmenu');
+    expect(regenerate()!.disabled).toBe(false);
   });
 });

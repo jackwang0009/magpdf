@@ -486,6 +486,28 @@ pub const TEXT: ComponentDef = ComponentDef {
             ..BASE
         },
         ParamDef {
+            key: "extra.tracking",
+            label: "字距",
+            kind: ParamType::Number,
+            default: Some(DefaultValue::Number(0.0)),
+            min: Some(-200.0),
+            max: Some(500.0),
+            integer: true,
+            help: Some("字与字之间多空出多少，单位是字号的千分之一；负数是挤紧"),
+            ..BASE
+        },
+        ParamDef {
+            key: "extra.indent",
+            label: "首行缩进",
+            kind: ParamType::Length,
+            default: Some(DefaultValue::Number(0.0)),
+            unit: Some(Unit::Mm),
+            min: Some(0.0),
+            max: Some(100.0 * MM),
+            help: Some("每一段的第一行往右缩进多少，按 Enter 分段；自动换行的下一行不缩进"),
+            ..BASE
+        },
+        ParamDef {
             key: "extra.boxWidth",
             label: "框宽",
             kind: ParamType::Length,

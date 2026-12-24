@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
-import type { ReactNode } from 'react';
+import type { ReactNode, Ref } from 'react';
 import { colorName, hexToRgb } from '../../document/colors';
 import type { AppColor, PickedColorInfo } from '../../document/colors';
 import { componentName } from '../../document/components';
@@ -14,11 +14,14 @@ import { format, t } from '../../i18n';
 import { selectionFrame } from '../../store/arrange';
 import { activeDocument, useEditorStore } from '../../store/editorStore';
 import type { DocumentState } from '../../store/editorStore';
+import { documentRestriction, readOnlyReason } from '../../store/pageAccess';
 import { selectedObjects } from '../../store/paint';
 import { cssPxPerPt } from '../../view/viewState';
+import { overlayOnlyDetail } from '../DocumentBanner';
 import { useEditorHost } from '../editorHost';
 import { NumberSection } from './NumberSection';
 import { PanelFrame } from './PanelFrame';
+import { paperName } from './paperName';
 import { useSelectionColors } from './useColorQueries';
 import { usePanelVisible } from './usePanelVisible';
 import type { PanelVisibility } from './usePanelVisible';
@@ -28,7 +31,7 @@ export const CURSOR_COLOR_DELAY_MS = 200;
 
 /**
  * 信息面板（方案 8.5）：光标坐标和光标下的颜色，原有文字的编号检查（{@link NumberSection}，后台查的结果），
- * 选中对象的底层信息。只读，不改文档；面板看不见时什么也不查。
+ * 当前页的属性（{@link PageSection}），选中对象的底层信息。只读，不改文档；面板看不见时什么也不查。
  */
 export function InfoPanel({ api }: { readonly api?: PanelVisibility }) {
   const visible = usePanelVisible(api);
@@ -44,6 +47,7 @@ function Info() {
     <>
       <CursorSection doc={doc} editor={editor} />
       <NumberSection doc={doc} editor={editor} />
+      <PageSection doc={doc} />
       <ObjectSection doc={doc} editor={editor} />
     </>
   );
@@ -100,9 +104,17 @@ function Rows({ rows }: { readonly rows: readonly (readonly [string, ReactNode])
   );
 }
 
-function Section({ title, children }: { readonly title: string; readonly children: ReactNode }) {
+function Section({
+  title,
+  children,
+  sectionRef,
+}: {
+  readonly title: string;
+  readonly children: ReactNode;
+  readonly sectionRef?: Ref<HTMLElement>;
+}) {
   return (
-    <section className="mg-info-section" aria-label={title}>
+    <section ref={sectionRef} className="mg-info-section" aria-label={title}>
       <h3 className="mg-panel-caption">{title}</h3>
       {children}
     </section>
@@ -175,6 +187,94 @@ function CursorSection({
           [t.info.color, color],
         ]}
       />
+    </Section>
+  );
+}
+
+/** 页面尺寸（显示出来的宽 × 高）：mm 和 pt；对得上常用纸张时写名字。 */
+function pageSizeText(page: PageSnapshot): string {
+  const size = format(t.info.pageSizeValue, {
+    w: ptToMm(page.width).toFixed(2),
+    h: ptToMm(page.height).toFixed(2),
+    wpt: page.width.toFixed(2),
+    hpt: page.height.toFixed(2),
+  });
+  const paper = paperName(page.width, page.height);
+  return paper === null ? size : format(t.info.pagePaper, { size, paper });
+}
+
+/** 可见区域（PDF 用户空间）：`[左, 下, 右, 上]`，mm。 */
+function cropBoxText(box: readonly [number, number, number, number]): string {
+  const [left, bottom, right, top] = box.map((value) => ptToMm(value).toFixed(2));
+  return format(t.info.cropBoxValue, { left, bottom, right, top });
+}
+
+/** 已经滚过去的“页面属性”请求：面板重新挂载（切换工作区）时不再滚 */
+let handledPageInfoRequest = 0;
+
+/**
+ * 当前页：第几页、多大、转了多少、可见区域、几个对象、能不能改（不能时写原因）。拿不到的行不写。画布右键的
+ * “页面属性”滚到这里。
+ */
+function PageSection({ doc }: { readonly doc: DocumentState }) {
+  const request = useEditorStore((s) => s.pageInfoRequest);
+  const section = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (request <= handledPageInfoRequest) return;
+    const element = section.current;
+    const body = element?.closest('.mg-panel-body');
+    if (!element || !body) return;
+    handledPageInfoRequest = request;
+    // 只滚面板自己（scrollIntoView 会连外面裁掉溢出的容器一起挪）
+    body.scrollTop += element.getBoundingClientRect().top - body.getBoundingClientRect().top;
+  }, [request]);
+
+  const page = doc.snapshot.pages[doc.currentPage];
+  if (!page) return null;
+
+  const states = t.info.editableStates;
+  // 页本身连添加都不行、整份文档不许修改的只能查看；只是改不了原有内容的能往上添加
+  const blocked = readOnlyReason(page) ?? documentRestriction(doc, 'modify');
+  // 引擎打开的页（有页面编号）没有结论时不能说可以修改
+  const unchecked = page.key !== undefined && !doc.checkedPages?.has(page.key);
+  const [editable, reason] =
+    blocked !== null
+      ? [states.viewOnly, blocked]
+      : page.overlayOnly
+        ? [states.addOnly, format(t.overlayOnly.onePage, { pages: page.index + 1 })]
+        : [unchecked ? states.unchecked : states.full, null];
+  // 识别文字层写上之后，扫描页就有文字层了
+  const scan =
+    page.scan === 'scan' && page.objects.some((object) => object.ocrText)
+      ? 'scanWithText'
+      : page.scan;
+
+  const rows: (readonly [string, ReactNode])[] = [
+    [
+      t.info.pageNumber,
+      format(t.info.pageOf, { n: page.index + 1, total: doc.snapshot.pages.length }),
+    ],
+    [t.info.pageSize, pageSizeText(page)],
+  ];
+  if (page.rotate !== undefined) {
+    rows.push([t.info.rotation, format(t.info.degrees, { n: page.rotate })]);
+  }
+  if (page.cropBox) rows.push([t.info.cropBox, cropBoxText(page.cropBox)]);
+  rows.push([
+    t.info.objects,
+    page.unlisted ? t.info.objectsListing : format(t.info.objectCount, { n: page.objects.length }),
+  ]);
+  if (scan) rows.push([t.info.scanKind, t.info.scanKinds[scan]]);
+  rows.push([t.info.editable, editable]);
+
+  return (
+    <Section title={t.info.pageSection} sectionRef={section}>
+      <Rows rows={rows} />
+      {reason !== null ? (
+        <p className="mg-info-note" title={overlayOnlyDetail([page])}>
+          {reason}
+        </p>
+      ) : null}
     </Section>
   );
 }

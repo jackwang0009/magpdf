@@ -287,7 +287,7 @@ export function isActionTarget(target: EventTarget | null): boolean {
   return (
     target instanceof Element &&
     target.closest(
-      'button, a[href], input, select, textarea, summary, [role="button"], [role="menuitem"], [role="menuitemradio"], [role="radio"], [role="checkbox"]',
+      'button, a[href], input, select, textarea, summary, [contenteditable]:not([contenteditable="false"]), [role="button"], [role="menuitem"], [role="menuitemradio"], [role="radio"], [role="checkbox"]',
     ) !== null
   );
 }

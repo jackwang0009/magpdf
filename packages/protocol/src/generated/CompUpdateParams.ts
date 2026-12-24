@@ -3,7 +3,8 @@ import type { ComponentParams } from "./ComponentParams";
 
 /**
  * `comp.update` 的参数：按新参数重新生成，左上角留在原处（给了 `at` 时挪到那里），编号不变。返回 [`EditResult`]。
- * 参数、位置都没变时什么也不做，不产生历史记录。
+ * 参数、位置都没变时什么也不做，不产生历史记录；组件被别的软件改过（[`ComponentInfo::modified`]）时例外，照样按参数
+ * 重新生成。
  */
 export type CompUpdateParams = { docId: number, baseVersion: number, compId: number, params: ComponentParams, 
 /**

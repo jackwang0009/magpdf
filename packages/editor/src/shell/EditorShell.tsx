@@ -1554,6 +1554,7 @@ export function EditorShell({
               canExportOriginal={Boolean(host?.exportOriginal)}
               run={commands.run}
               paste={(at) => paste('auto', at)}
+              openPanel={commands.openPanel}
             />
           ) : null}
           {imageCropTarget && cropEditor ? (

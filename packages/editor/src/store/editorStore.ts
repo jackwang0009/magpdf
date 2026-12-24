@@ -38,9 +38,12 @@ import type { ShapeSettings } from '../document/shapes';
 import { newlyOverflowing, overflowStatus } from '../document/textBox';
 import {
   TEXT_FONT_MAX_CHARS,
+  TEXT_INDENT_MAX,
   TEXT_LINE_HEIGHT_MAX,
   TEXT_LINE_HEIGHT_MIN,
   TEXT_STYLE_DEFAULT,
+  TEXT_TRACKING_MAX,
+  TEXT_TRACKING_MIN,
 } from '../document/textStyle';
 import type { TextStyle } from '../document/textStyle';
 import type { DocumentSnapshot, ImageKind, PageObject, PageSnapshot } from '../document/types';
@@ -131,6 +134,8 @@ export interface DocumentState {
   readonly ocrHighlight?: OcrHighlight;
   /** 后台自动识别扫描页（方案 6.2 第 5 步）。开始问引擎哪些页是扫描页之前没有这一项 */
   readonly ocrAuto?: OcrAutoState;
+  /** 保真校验有了结论的页（按页面编号 `PageSnapshot.key`）。没有 `key` 的页（模拟文档）都当查过 */
+  readonly checkedPages?: ReadonlySet<number>;
   /**
    * 认出放倒页的提示条（《交互设计》9.1）：`shown` 出过了（读屏只在第一次念），`dismissed` 点过「不用」，这次打开
    * 期间不再出。没出过没有这一项。
@@ -295,6 +300,10 @@ export interface EditorState {
   readonly textColor: string;
   readonly textAlign: TextStyle['align'];
   readonly textLineHeight: number;
+  /** 字距，字号的千分之一 */
+  readonly textTracking: number;
+  /** 首行缩进（pt） */
+  readonly textIndent: number;
   readonly pointer: PointerInfo | null;
   readonly showRulers: boolean;
   /** 吸附、参考线、网格的开关和网格间距，记住（存在本机） */
@@ -362,6 +371,8 @@ export interface EditorState {
   readonly shortcutMap: ShortcutMap;
   /** 每要一次“把光标放进识别面板的查找框”（Ctrl+F）加 1，面板看到它变了就聚焦查找框 */
   readonly ocrFindRequest: number;
+  /** 每要一次“页面属性”（画布右键）加 1，信息面板看到它变了就滚到“页面”那一节 */
+  readonly pageInfoRequest: number;
   /** “填写”页开着（看得见，当前文档有可填的格子）：画布上点字段、按 Tab 都转到它的输入框 */
   readonly fillViewOpen: boolean;
   /** 还没办成的“把光标放进某个格子”；没有时为 null */
@@ -465,6 +476,8 @@ export interface EditorState {
   setOcrScanPages(id: string, scanPages: readonly number[], checked: boolean): void;
   /** 暂停、继续后台自动识别。 */
   setOcrAutoPaused(id: string, paused: boolean): void;
+  /** 记下这几页（页面编号）的保真校验有结论了；null 是全部忘掉（引擎重启以后编号重新来过）。 */
+  notePagesChecked(id: string, keys: readonly number[] | null): void;
   /** 页面面板里选中这几页（去掉重复和不存在的页，排好序）。 */
   setPageSelection(id: string, pages: readonly number[]): void;
   /** 记下一个对象读条码的结果。 */
@@ -491,6 +504,7 @@ export interface EditorState {
   setSettings(settings: AppSettings): void;
   previewTheme(theme: ThemeName | null): void;
   requestOcrFind(): void;
+  requestPageInfo(): void;
   setPlacing(placement: Placement | null): void;
   setStatusMessage(text: string | null, tone?: StatusTone, action?: StatusAction): void;
   setRunningJob(job: RunningJob | null): void;
@@ -521,8 +535,8 @@ export interface EditorState {
   /** 改文字工具新建文字的字号；不是数、不在 4–200 pt 里的不收（选项栏不让输进来，这里再挡一道）。 */
   setTextSize(size: number): void;
   /**
-   * 改文字工具新建文字的字体、粗体、斜体、颜色、对齐、行距，给了哪项改哪项；写得不对的项不收
-   * （字体名太长、颜色不是 `#RRGGBB`、行距不在 0.8–3 里）。
+   * 改文字工具新建文字的字体、粗体、斜体、颜色、对齐、行距、字距、首行缩进，给了哪项改哪项；写得不对的项不收
+   * （字体名太长、颜色不是 `#RRGGBB`、行距不在 0.8–3 里、字距不是 -200–500 的整数、缩进不在 0–100 mm 里）。
    */
   setTextStyle(patch: Partial<Omit<TextStyle, 'size'>>): void;
   setPointer(pointer: PointerInfo | null): void;
@@ -642,6 +656,8 @@ export function createEditorStore(): EditorStore {
       textColor: TEXT_STYLE_DEFAULT.color,
       textAlign: TEXT_STYLE_DEFAULT.align,
       textLineHeight: TEXT_STYLE_DEFAULT.lineHeight,
+      textTracking: TEXT_STYLE_DEFAULT.tracking,
+      textIndent: TEXT_STYLE_DEFAULT.indent,
       pointer: null,
       showRulers: true,
       viewAids: DEFAULT_VIEW_AIDS,
@@ -674,6 +690,7 @@ export function createEditorStore(): EditorStore {
       themePreview: null,
       shortcutMap: userShortcutMap(DEFAULT_SETTINGS.shortcuts),
       ocrFindRequest: 0,
+      pageInfoRequest: 0,
       fillViewOpen: false,
       fillRequest: null,
 
@@ -1165,6 +1182,17 @@ export function createEditorStore(): EditorStore {
         }));
       },
 
+      notePagesChecked(id, keys) {
+        updateDocument(id, (doc) => {
+          if (keys === null) {
+            const { checkedPages: _forgotten, ...rest } = doc;
+            return rest;
+          }
+          if (keys.every((key) => doc.checkedPages?.has(key))) return doc;
+          return { ...doc, checkedPages: new Set([...(doc.checkedPages ?? []), ...keys]) };
+        });
+      },
+
       setOcrAutoPaused(id, paused) {
         updateDocument(id, (doc) =>
           !doc.ocrAuto || doc.ocrAuto.paused === paused
@@ -1275,6 +1303,10 @@ export function createEditorStore(): EditorStore {
 
       requestOcrFind() {
         set({ ocrFindRequest: get().ocrFindRequest + 1 });
+      },
+
+      requestPageInfo() {
+        set({ pageInfoRequest: get().pageInfoRequest + 1 });
       },
 
       setText(id, objectId, text) {
@@ -1399,6 +1431,7 @@ export function createEditorStore(): EditorStore {
           const font = patch.font?.trim();
           const color = patch.color === undefined ? null : normalizeHex(patch.color);
           const lineHeight = patch.lineHeight;
+          const { tracking, indent } = patch;
           const next = {
             textFont:
               font !== undefined && font.length <= TEXT_FONT_MAX_CHARS ? font : state.textFont,
@@ -1413,6 +1446,19 @@ export function createEditorStore(): EditorStore {
               lineHeight <= TEXT_LINE_HEIGHT_MAX
                 ? lineHeight
                 : state.textLineHeight,
+            textTracking:
+              tracking !== undefined &&
+              Number.isInteger(tracking) &&
+              tracking >= TEXT_TRACKING_MIN &&
+              tracking <= TEXT_TRACKING_MAX
+                ? tracking
+                : state.textTracking,
+            textIndent:
+              indent !== undefined &&
+              indent >= 0 &&
+              Math.fround(indent) <= Math.fround(TEXT_INDENT_MAX)
+                ? indent
+                : state.textIndent,
           };
           const unchanged =
             next.textFont === state.textFont &&
@@ -1420,7 +1466,9 @@ export function createEditorStore(): EditorStore {
             next.textItalic === state.textItalic &&
             next.textColor === state.textColor &&
             next.textAlign === state.textAlign &&
-            next.textLineHeight === state.textLineHeight;
+            next.textLineHeight === state.textLineHeight &&
+            next.textTracking === state.textTracking &&
+            next.textIndent === state.textIndent;
           // 一项也没变：原样返回，订阅的人不会被叫醒
           return unchanged ? state : next;
         });
@@ -1659,6 +1707,8 @@ export function newTextStyle(state: EditorState): TextStyle {
     color: state.textColor,
     align: state.textAlign,
     lineHeight: state.textLineHeight,
+    tracking: state.textTracking,
+    indent: state.textIndent,
   };
 }
 

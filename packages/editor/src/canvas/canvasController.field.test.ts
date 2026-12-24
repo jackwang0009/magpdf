@@ -327,6 +327,86 @@ describe('套打字段：改有框的文本', () => {
   });
 });
 
+describe('套打字段：有框的文本带首行缩进', () => {
+  const MM10 = (10 * 72) / 25.4;
+  const richBox = () => document.querySelector<HTMLElement>('div.mg-canvas-text-box');
+
+  it('拖框新建：编辑框换成每一段都缩进的可编辑框，Ctrl+Enter 照样提交', () => {
+    const view = mount({ tool: 'text' });
+    try {
+      view.store.getState().setTextStyle({ indent: MM10 });
+      view.drag({ x: 100, y: 600 }, { x: 250, y: 650 });
+      const box = richBox()!;
+      expect(view.field()).toBeNull();
+      expect(parseFloat(box.style.textIndent)).toBeCloseTo(MM10 * view.scale(), 3);
+      expect(box.style.textIndent.endsWith('each-line')).toBe(true);
+      expect(parseFloat(box.style.width)).toBeCloseTo(150 * view.scale() + 2 * TEXT_BOX_INSET, 3);
+      expect(document.activeElement).toBe(box);
+      box.textContent = '第一段\n第二段';
+      box.dispatchEvent(new Event('input', { bubbles: true }));
+      box.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'Enter',
+          ctrlKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      expect(richBox()).toBeNull();
+      expect(view.places[0]!.values).toMatchObject({
+        content: '第一段\n第二段',
+        extra: { indent: MM10, boxWidth: near(150) },
+      });
+    } finally {
+      view.controller.dispose();
+    }
+  });
+
+  it('编辑中改缩进：换成可编辑框、去掉缩进换回来，写着的字不丢；缩放时跟着缩', () => {
+    const view = mount({ tool: 'text' });
+    try {
+      view.drag({ x: 100, y: 600 }, { x: 250, y: 650 });
+      view.write('收货人');
+      view.store.getState().setTextStyle({ indent: MM10 });
+      expect(richBox()!.textContent).toBe('收货人');
+      view.controller.zoomAtPoint({ x: 0, y: 0 }, view.controller.view.zoom * 2);
+      expect(parseFloat(richBox()!.style.textIndent)).toBeCloseTo(MM10 * view.scale(), 3);
+      view.store.getState().setTextStyle({ indent: 0 });
+      expect(richBox()).toBeNull();
+      expect(view.field()!.value).toBe('收货人');
+      view.submit();
+      expect(view.places[0]!.values).toMatchObject({ content: '收货人' });
+    } finally {
+      view.controller.dispose();
+    }
+  });
+
+  it('改放大过的框：缩进跟着放大，缩小字号时不缩；框比缩进窄时缩进按框宽减一个字', () => {
+    const object = boxed('f1', 100, 100, '收货人', { indent: MM10 });
+    // 引擎给的：框里的字实际用 8 pt（缩小过的），整个组件放大 2 倍
+    const scaled: PageObject = {
+      ...object,
+      component: { ...object.component!, box: { size: 8, overflow: false, scale: 2 } },
+    };
+    const wide = boxed('f2', 100, 300, '收货人', { indent: (100 * 72) / 25.4 });
+    const view = mount({ objects: [backdrop, scaled, wide] });
+    try {
+      view.mouse('dblclick', 110, 110);
+      expect(parseFloat(richBox()!.style.fontSize)).toBeCloseTo(16 * view.scale(), 3);
+      expect(parseFloat(richBox()!.style.textIndent)).toBeCloseTo(2 * MM10 * view.scale(), 3);
+      richBox()!.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+      );
+      expect(richBox()).toBeNull();
+
+      view.mouse('dblclick', 110, 310);
+      expect(parseFloat(richBox()!.style.textIndent)).toBeCloseTo((150 - 12) * view.scale(), 3);
+    } finally {
+      view.controller.dispose();
+    }
+  });
+});
+
 describe('套打字段：拖控制点改框', () => {
   it('拖左边改框宽，左上角一起挪；拖下边改框高', () => {
     const view = mount();

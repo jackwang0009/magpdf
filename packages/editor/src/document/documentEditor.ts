@@ -312,6 +312,7 @@ export interface DocumentEditor {
   /**
    * 改组件参数，只给要改的项。按新参数重新生成，左上角不动；给了 `at`（页面坐标，pt）时左上角挪到那里，
    * 和改参数算一步。给了 `feedback` 时引擎拒绝由它说明（字符面板、段落面板改文本组件的样式时用）。
+   * 一项都不给时，只有被别的软件改过的组件（`component.modified`）会照现在的参数重新生成。
    */
   updateComponent(
     id: string,

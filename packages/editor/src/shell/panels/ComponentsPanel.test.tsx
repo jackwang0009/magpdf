@@ -101,6 +101,12 @@ function items(view: HTMLElement, name: string): HTMLButtonElement[] {
   );
 }
 
+/** 按钮用 `aria-describedby` 指着的那段说明。 */
+function description(button: HTMLButtonElement): string {
+  const id = button.getAttribute('aria-describedby') ?? '';
+  return document.getElementById(id)?.textContent ?? '';
+}
+
 describe('组件面板', () => {
   it('分类显示实际组件数量，收起后切换列表视图仍保持收起', () => {
     const view = render();
@@ -127,7 +133,11 @@ describe('组件面板', () => {
     const view = render();
     const [code128] = items(view, t.components.items.code128);
     expect(code128!.disabled).toBe(false);
-    expect(code128!.title).toBe(format(t.components.placeHint, { name: 'Code 128' }));
+    // 说明不放在 title 里（停上去出大图），读屏用 aria-describedby 念
+    expect(code128!.title).toBe('');
+    expect(description(code128!)).toBe(
+      `${format(t.components.placeHint, { name: 'Code 128' })}；默认尺寸：条高 36 pt`,
+    );
     act(() => code128!.click());
     expect(editorStore.getState().placing).toBe('code128');
     // 同一个组件出现在几个分类里，都亮起来
@@ -178,7 +188,7 @@ describe('组件面板', () => {
       const name = t.components.items[kind];
       for (const button of items(view, name)) {
         expect(button.disabled).toBe(true);
-        expect(button.title).toBe(format(t.components.imageNeedsPdf, { name }));
+        expect(description(button)).toBe(format(t.components.imageNeedsPdf, { name }));
       }
     }
   });
@@ -190,7 +200,7 @@ describe('组件面板', () => {
       const name = t.components.items[kind];
       const [button] = items(view, name);
       expect(button!.disabled).toBe(false);
-      expect(button!.title).toBe(format(t.components.imageHint, { name }));
+      expect(description(button!)).toBe(format(t.components.imageHint, { name }));
       choose(button!, file);
       expect(editorStore.getState().placing).toEqual({ documentId: 'comp-doc', file, kind });
       // 同一个组件出现在几个分类里，都亮起来；别的图片类按钮不亮
@@ -397,21 +407,21 @@ describe('组件面板：骑缝章', () => {
     const view = render();
     const [none] = items(view, name);
     expect(none!.disabled).toBe(true);
-    expect(none!.title).toBe(format(t.components.imageNeedsPdf, { name }));
+    expect(description(none!)).toBe(format(t.components.imageNeedsPdf, { name }));
   });
 
   it('模拟文档：修改入口不会盖骑缝章，不能点', () => {
     const view = renderWithSeamDocument({ seam: false });
     const [button] = items(view, name);
     expect(button!.disabled).toBe(true);
-    expect(button!.title).toBe(format(t.components.imageNeedsPdf, { name }));
+    expect(description(button!)).toBe(format(t.components.imageNeedsPdf, { name }));
   });
 
   it('文档只有一页：不能点，提示至少要两页', () => {
     const view = renderWithSeamDocument({ pages: 1 });
     const [button] = items(view, name);
     expect(button!.disabled).toBe(true);
-    expect(button!.title).toBe(t.components.seamNeedsTwoPages);
+    expect(description(button!)).toBe(t.components.seamNeedsTwoPages);
   });
 
   it('点一下：先把正在编辑的文字交掉，再开“骑缝章”对话框（挂在页面最外层）；对话框里取消就关掉', () => {
@@ -421,7 +431,7 @@ describe('组件面板：骑缝章', () => {
       const view = renderWithSeamDocument();
       const [button] = items(view, name);
       expect(button!.disabled).toBe(false);
-      expect(button!.title).toBe(format(t.components.seamHint, { name }));
+      expect(description(button!)).toBe(format(t.components.seamHint, { name }));
       expect(seamDialog()).toBeNull();
       act(() => button!.click());
       expect(commitTextEdit).toHaveBeenCalledTimes(1);

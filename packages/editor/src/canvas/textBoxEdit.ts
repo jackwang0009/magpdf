@@ -2,6 +2,10 @@
  * 多行原位编辑框（文字工具新建文字、改“文本”组件）的 DOM 部分：一个盖在页面上的 `<textarea>`，
  * 按内容长大、不出滚动条；平常不换行，有框的文本和框一样宽、自动换行。再配一个看不见的同字体的量具，量字宽、
  * 换行后的高和第一行的基线。放在哪里、什么时候提交是控制器的事（`canvasController.ts`）。
+ *
+ * 有框又有首行缩进时换成只收纯文字的可编辑 `<div>`：`<textarea>` 里 `text-indent` 只缩进最前面一行
+ * （Chromium 不把 `each-line` 传到它里面排字的那一层），缩进不了每一段。没有框时一行就是一段，整个文字区往右
+ * 让出缩进那么宽，`<textarea>` 就够。
  */
 
 /** 编辑框的字体：英文走 Arial（和引擎里的 Helvetica 字宽一样），中文落到后面的黑体、雅黑。 */
@@ -57,6 +61,27 @@ function estimateWidth(line: string, fontPx: number): number {
   return em * fontPx;
 }
 
+/**
+ * 可编辑 `<div>` 里写的字。结尾的换行浏览器画不出空行，会补一个占位的换行（或者 `<br>`），读的时候去掉一个。
+ * jsdom 没有 `innerText`。
+ */
+function richText(element: HTMLElement): string {
+  const rendered = (element as { innerText?: string }).innerText ?? element.textContent ?? '';
+  return rendered.replace(/\n$/, '');
+}
+
+/** 文字里第 `offset` 个字在 `element` 的哪个文字节点的哪个位置。 */
+function textPosition(element: HTMLElement, offset: number): [Node, number] {
+  const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+  let before = 0;
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const length = node.textContent?.length ?? 0;
+    if (offset <= before + length) return [node, offset - before];
+    before += length;
+  }
+  return [element, element.childNodes.length];
+}
+
 export interface TextBoxFormat {
   /** 字号（CSS px） */
   readonly fontPx: number;
@@ -69,6 +94,10 @@ export interface TextBoxFormat {
   readonly italic?: boolean;
   /** 文字的颜色，`#rrggbb`；不给用界面的文字颜色 */
   readonly color?: string;
+  /** 字距（CSS px）：浏览器加在每个字后面，一行最后一个字后面也加 */
+  readonly trackingPx?: number;
+  /** 首行缩进（CSS px）：手动换行分出来的每一段的第一行右移 */
+  readonly indentPx?: number;
 }
 
 /** 编辑框里 `font-family` 怎么写：选了字体的话它排第一，后面是现在的后备字体（那款字体没有的字落到后备上）。 */
@@ -84,51 +113,74 @@ export function isDarkColor(color: string): boolean {
   return (0.2126 * channel(1) + 0.7152 * channel(2) + 0.0722 * channel(3)) / 255 < 0.5;
 }
 
+type BoxElement = HTMLTextAreaElement | HTMLDivElement;
+
 export class TextBoxField {
-  readonly element: HTMLTextAreaElement;
+  private current: BoxElement;
   private readonly probe: HTMLDivElement;
   private format: TextBoxFormat = { fontPx: 16, linePx: 19.2, align: 'left' };
   /** 量过的基线偏移，按字体、字号和行高记着；每次移动编辑框都量一遍太费事 */
   private readonly baselines = new Map<string, number>();
   /** 有框的文本：文字区固定这么宽（CSS px），自动换行；null 是不换行、按内容定宽 */
   private readonly wrapped: boolean;
+  private readonly label: string;
+  /** 挂在编辑框上的监听：换成另一种元素时跟着挂过去 */
+  private readonly listeners: { readonly type: string; readonly listener: EventListener }[] = [];
+  /** 换元素时编辑框没有焦点：光标记在这里，下次拿回焦点时放回去 */
+  private pendingSelection: readonly [number, number] | null = null;
 
   constructor(container: HTMLElement, label: string, value: string, wrapped = false) {
     this.wrapped = wrapped;
-    this.element = document.createElement('textarea');
-    this.element.className = `mg-canvas-text-edit mg-canvas-text-box${wrapped ? ' mg-canvas-text-wrap' : ''}`;
-    this.element.setAttribute('aria-label', label);
-    this.element.setAttribute('wrap', wrapped ? 'soft' : 'off');
-    this.element.spellcheck = false;
-    this.element.rows = 1;
-    this.element.value = value;
-    this.element.style.fontFamily = TEXT_BOX_FONT;
+    this.label = label;
+    this.current = this.createArea(value);
     this.probe = document.createElement('div');
     this.probe.className = 'mg-canvas-text-probe';
     this.probe.setAttribute('aria-hidden', 'true');
     this.probe.style.fontFamily = TEXT_BOX_FONT;
-    container.append(this.element, this.probe);
+    container.append(this.current, this.probe);
+  }
+
+  /** 现在用来写字的元素。 */
+  get element(): HTMLElement {
+    return this.current;
+  }
+
+  /** 给编辑框挂监听（换成另一种元素时跟着挂过去）。 */
+  listen<K extends keyof HTMLElementEventMap>(
+    type: K,
+    listener: (event: HTMLElementEventMap[K]) => void,
+  ): void {
+    const handler = listener as EventListener;
+    this.current.addEventListener(type, handler);
+    this.listeners.push({ type, listener: handler });
   }
 
   /** 框里现在的文字，换行统一成 `\n`。 */
   get value(): string {
-    return this.element.value.replace(/\r\n?/g, '\n');
+    const element = this.current;
+    const text = element instanceof HTMLTextAreaElement ? element.value : richText(element);
+    return text.replace(/\r\n?/g, '\n');
   }
 
-  /** 字体、粗体斜体、字号、行高、对齐、颜色。换了之后要再 `fit`。 */
+  /** 字体、粗体斜体、字号、行高、对齐、颜色、字距、缩进。换了之后要再 `fit`。 */
   setFormat(format: TextBoxFormat): void {
     this.format = format;
+    const rich = this.wrapped && (format.indentPx ?? 0) > 0;
+    if (rich === this.current instanceof HTMLTextAreaElement) this.swap(rich);
     const family = boxFontFamily(format.family);
-    for (const target of [this.element, this.probe]) {
+    for (const target of [this.current, this.probe]) {
       target.style.fontFamily = family;
       target.style.fontWeight = format.bold ? 'bold' : 'normal';
       target.style.fontStyle = format.italic ? 'italic' : 'normal';
       target.style.fontSize = `${format.fontPx}px`;
       target.style.lineHeight = `${format.linePx}px`;
+      target.style.letterSpacing = format.trackingPx ? `${format.trackingPx}px` : '';
+      // 有框的缩进每一段的第一行；没有框的靠左内边距让出来（见 `fit`）
+      target.style.textIndent = rich ? `${format.indentPx}px each-line` : '';
     }
-    this.element.style.textAlign = format.align;
-    this.element.style.color = format.color ?? '';
-    this.element.classList.toggle(
+    this.current.style.textAlign = format.align;
+    this.current.style.color = format.color ?? '';
+    this.current.classList.toggle(
       'mg-canvas-text-paper',
       format.color !== undefined && isDarkColor(format.color),
     );
@@ -156,54 +208,173 @@ export class TextBoxField {
   }
 
   /**
-   * 有框的文本：文字区正好和框一样宽（`width`，CSS px），换行由浏览器做；高是换行后的高，至少盖住框
-   * （`minHeight`，限高的框、原来的字）。
+   * 有框的文本：换行由浏览器做，换行、对齐和框一样宽（`width`，CSS px）时引擎排出来的一样；高是换行后的高，至少
+   * 盖住框（`minHeight`，限高的框、原来的字）。浏览器给每个字后面都加字距（一行最后一个字后面也加），引擎最后
+   * 一个字后面不加：文字区宽出一个字距。
    */
   fitWrapped(width: number, minHeight: number): void {
-    const style = this.element.style;
-    style.width = `${width + 2 * TEXT_BOX_INSET}px`;
-    style.height = `${Math.max(this.wrappedHeight(width), minHeight) + 2 * TEXT_BOX_BORDER}px`;
-    this.element.scrollTop = 0;
-    this.element.scrollLeft = 0;
+    const tracking = this.format.trackingPx ?? 0;
+    const content = Math.max(1, width + tracking);
+    const right = Math.max(0, PADDING - tracking);
+    const style = this.current.style;
+    style.paddingRight = tracking === 0 ? '' : `${right}px`;
+    style.width = `${content + PADDING + right + 2 * TEXT_BOX_BORDER}px`;
+    style.height = `${Math.max(this.wrappedHeight(content), minHeight) + 2 * TEXT_BOX_BORDER}px`;
+    this.current.scrollTop = 0;
+    this.current.scrollLeft = 0;
   }
 
   /**
    * 按内容调框的大小：高是行数乘行高，宽是最长一行的宽（空的时候也留一点），最宽到 `maxWidth`。
    * `cover` 是文字区（边框和内边距之内）至少要有多大：改已有的组件时原来的字还画在下面，框缩得比它小，
    * 内容删短以后原来的字就会从框边上露出来。
-   * 内边距靠左留 3 px，靠右多留一点给光标；这样居中、靠右对齐时，字在最长一行的宽度里对齐，和引擎生成的一样。
+   * 内边距靠左留 3 px（首行缩进时再加缩进：没有框时一行就是一段，每一行都缩进），靠右多留一点给光标；这样
+   * 居中、靠右对齐时，字在最长一行的宽度里对齐，和引擎生成的一样。负字距时最后一个字伸出去一点，右边多留出来。
    */
   fit(maxWidth: number, cover?: { readonly width: number; readonly height: number }): void {
     const { fontPx, linePx } = this.format;
+    const tracking = this.format.trackingPx ?? 0;
+    const indent = this.format.indentPx ?? 0;
     const lines = this.value.split('\n');
-    const content = Math.max(this.widest(lines), fontPx * MIN_CONTENT_EM, cover?.width ?? 0);
-    const chrome = 2 * TEXT_BOX_BORDER + 2 * PADDING + CARET_ROOM;
+    // 原来外框的宽是引擎按最后一个字后面没有字距、缩进算在里面量的
+    const content = Math.max(
+      this.widest(lines),
+      fontPx * MIN_CONTENT_EM,
+      cover ? cover.width - indent + tracking : 0,
+    );
+    const overhang = Math.max(0, -tracking);
+    const chrome = 2 * TEXT_BOX_BORDER + 2 * PADDING + CARET_ROOM + indent + overhang;
     const width = Math.max(chrome + fontPx, Math.min(content + chrome, maxWidth));
-    const style = this.element.style;
-    style.paddingRight = `${PADDING + CARET_ROOM}px`;
+    const style = this.current.style;
+    style.paddingLeft = indent > 0 ? `${PADDING + indent}px` : '';
+    style.paddingRight = `${PADDING + CARET_ROOM + overhang}px`;
     style.width = `${width}px`;
     style.height = `${Math.max(lines.length * linePx, cover?.height ?? 0) + 2 * TEXT_BOX_BORDER}px`;
     // 框撑大之前浏览器为了让光标露出来，可能已经把里面的字滚走了；撑大之后滚回去
-    this.element.scrollTop = 0;
-    if (content + chrome <= maxWidth) this.element.scrollLeft = 0;
+    this.current.scrollTop = 0;
+    if (content + chrome <= maxWidth) this.current.scrollLeft = 0;
   }
 
   moveTo(left: number, top: number): void {
-    this.element.style.left = `${left}px`;
-    this.element.style.top = `${top}px`;
+    this.current.style.left = `${left}px`;
+    this.current.style.top = `${top}px`;
   }
 
   /** 聚焦。`atEnd` 为真时光标放在最后（刚打开时）；否则光标留在原来的地方。 */
   focus(atEnd = true): void {
-    this.element.focus({ preventScroll: true });
-    if (!atEnd) return;
-    const end = this.element.value.length;
-    this.element.setSelectionRange(end, end);
+    const pending = this.pendingSelection;
+    this.current.focus({ preventScroll: true });
+    if (atEnd) {
+      const end =
+        this.current instanceof HTMLTextAreaElement ? this.current.value.length : this.value.length;
+      this.select([end, end]);
+    } else if (pending) {
+      this.select(pending);
+    }
+    this.pendingSelection = null;
   }
 
   destroy(): void {
-    this.element.remove();
+    this.current.remove();
     this.probe.remove();
+  }
+
+  private className(): string {
+    return `mg-canvas-text-edit mg-canvas-text-box${this.wrapped ? ' mg-canvas-text-wrap' : ''}`;
+  }
+
+  private createArea(value: string): HTMLTextAreaElement {
+    const area = document.createElement('textarea');
+    area.className = this.className();
+    area.setAttribute('aria-label', this.label);
+    area.setAttribute('wrap', this.wrapped ? 'soft' : 'off');
+    area.spellcheck = false;
+    area.rows = 1;
+    area.value = value;
+    area.style.fontFamily = TEXT_BOX_FONT;
+    return area;
+  }
+
+  private createRich(value: string): HTMLDivElement {
+    const rich = document.createElement('div');
+    rich.className = this.className();
+    rich.setAttribute('role', 'textbox');
+    rich.setAttribute('aria-multiline', 'true');
+    rich.setAttribute('aria-label', this.label);
+    rich.setAttribute('contenteditable', 'plaintext-only');
+    rich.setAttribute('spellcheck', 'false');
+    rich.tabIndex = 0;
+    // 结尾是换行时补一个占位的换行，空的那一行才画得出来（读的时候去掉）
+    rich.textContent = value.endsWith('\n') ? `${value}\n` : value;
+    rich.style.fontFamily = TEXT_BOX_FONT;
+    // 用户自己点进来、放了光标：记着的光标不要了
+    rich.addEventListener('focus', () => (this.pendingSelection = null));
+    return rich;
+  }
+
+  /** 换一种编辑元素：字、光标、出错标记和监听都带过去。 */
+  private swap(rich: boolean): void {
+    const old = this.current;
+    const value = this.value;
+    const selection = this.selection();
+    const focused = document.activeElement === old;
+    // 先摘监听再拿走：拿走有焦点的元素会失焦，不能当成“点到外面”交掉
+    for (const { type, listener } of this.listeners) old.removeEventListener(type, listener);
+    const next = rich ? this.createRich(value) : this.createArea(value);
+    for (const name of ['aria-invalid', 'title']) {
+      const attribute = old.getAttribute(name);
+      if (attribute !== null) next.setAttribute(name, attribute);
+    }
+    old.replaceWith(next);
+    this.current = next;
+    for (const { type, listener } of this.listeners) next.addEventListener(type, listener);
+    if (focused) {
+      next.focus({ preventScroll: true });
+      this.select(selection);
+    } else if (next instanceof HTMLTextAreaElement) {
+      this.select(selection);
+    } else {
+      // 在没有焦点的可编辑元素里放光标，浏览器会把焦点抢过去（正在面板里写缩进）：等拿回焦点时再放
+      this.pendingSelection = selection;
+    }
+  }
+
+  /** 现在的光标（选区）从第几个字到第几个字。 */
+  private selection(): readonly [number, number] {
+    const element = this.current;
+    if (element instanceof HTMLTextAreaElement) {
+      return [element.selectionStart, element.selectionEnd];
+    }
+    if (this.pendingSelection) return this.pendingSelection;
+    const length = this.value.length;
+    const selection = window.getSelection();
+    const { anchorNode, focusNode } = selection ?? {};
+    if (!selection || !anchorNode || !focusNode) return [length, length];
+    if (!element.contains(anchorNode) || !element.contains(focusNode)) return [length, length];
+    const offset = (node: Node, at: number) => {
+      const range = document.createRange();
+      range.setStart(element, 0);
+      range.setEnd(node, at);
+      return range.toString().length;
+    };
+    const anchor = offset(anchorNode, selection.anchorOffset);
+    const focus = offset(focusNode, selection.focusOffset);
+    return [Math.min(anchor, focus), Math.max(anchor, focus)];
+  }
+
+  private select([start, end]: readonly [number, number]): void {
+    const element = this.current;
+    if (element instanceof HTMLTextAreaElement) {
+      element.setSelectionRange(start, end);
+      return;
+    }
+    const selection = window.getSelection();
+    if (!selection) return;
+    const range = document.createRange();
+    range.setStart(...textPosition(element, start));
+    range.setEnd(...textPosition(element, end));
+    selection.removeAllRanges();
+    selection.addRange(range);
   }
 
   /** 按 `width` 换行之后有多高（CSS px）。 */
@@ -222,13 +393,15 @@ export class TextBoxField {
     this.probe.textContent = '';
     // 量得出才用（jsdom 里量出来是 0）
     if (height >= linePx - 1) return height;
+    const indent = this.format.indentPx ?? 0;
     return lines.reduce(
-      (sum, line) => sum + Math.max(1, Math.ceil(estimateWidth(line, fontPx) / width)) * linePx,
+      (sum, line) =>
+        sum + Math.max(1, Math.ceil((this.estimateLine(line, fontPx) + indent) / width)) * linePx,
       0,
     );
   }
 
-  /** 最长一行的宽（CSS px）。 */
+  /** 最长一行的宽（CSS px），不含缩进。 */
   private widest(lines: readonly string[]): number {
     const { fontPx, linePx } = this.format;
     this.probe.textContent = lines
@@ -237,6 +410,11 @@ export class TextBoxField {
     const box = this.probe.getBoundingClientRect();
     // 行数乘行高对得上才说明真的排过版
     if (Math.abs(box.height - lines.length * linePx) <= 1 && box.width > 0) return box.width;
-    return lines.reduce((widest, line) => Math.max(widest, estimateWidth(line, fontPx)), 0);
+    return lines.reduce((widest, line) => Math.max(widest, this.estimateLine(line, fontPx)), 0);
+  }
+
+  /** 没有版面时估一行的宽，每个字后面加字距。 */
+  private estimateLine(line: string, fontPx: number): number {
+    return estimateWidth(line, fontPx) + [...line].length * (this.format.trackingPx ?? 0);
   }
 }

@@ -41,6 +41,8 @@ const DEFAULT_STYLE = {
   color: '#000000',
   align: 'left',
   lineHeight: 1.2,
+  tracking: 0,
+  indent: 0,
 } as const;
 
 beforeEach(() => {
@@ -877,6 +879,69 @@ describe('字符面板：选中原有文字', () => {
     await act(async () => undefined);
     expect(fontButton().textContent).toContain('Times New Roman');
     expect(pressed(t.character.bold)).toBe('false');
+  });
+});
+
+describe('字符面板：字距', () => {
+  const tracking = () => input(t.character.tracking);
+  const rangeMessage = format(t.character.trackingRange, { min: -200, max: 500 });
+
+  it('新建文字：默认 0，写的整数在 -200–500 里立刻生效，上下键一次 10；超出或不是整数的标红', async () => {
+    act(() => editorStore.getState().setTool('text'));
+    await render();
+    expect(tracking().value).toBe('0');
+    type(tracking(), '-50');
+    expect(editorStore.getState().textTracking).toBe(-50);
+    press(tracking(), 'ArrowUp');
+    expect(editorStore.getState().textTracking).toBe(-40);
+    type(tracking(), '501');
+    expect(editorStore.getState().textTracking).toBe(-40);
+    expect(alerts()).toEqual([rangeMessage]);
+    press(tracking(), 'Escape');
+    type(tracking(), '1.5');
+    expect(editorStore.getState().textTracking).toBe(-40);
+    expect(alerts()).toEqual([rangeMessage]);
+    expect(container!.textContent).toContain(t.character.trackingUnit);
+  });
+
+  it('文本组件：按参数显示；回车发 { extra: { tracking } }；超出的标红，原因照参数定义，不发', async () => {
+    const { host, updates } = engine();
+    put([textComponent({ extra: { tracking: 100 } })]);
+    await render(host);
+    expect(tracking().value).toBe('100');
+    enter(tracking(), '600');
+    const problem = checkComponent('text', {
+      ...textComponent().component!.values,
+      extra: { tracking: 600 },
+    });
+    expect(alerts()).toEqual([problem!.message]);
+    expect(updates).toEqual([]);
+    press(tracking(), 'Escape');
+    enter(tracking(), '200');
+    expect(updates.map((entry) => entry.values)).toEqual([{ extra: { tracking: 200 } }]);
+    expect(tracking().value).toBe('200');
+  });
+
+  it('原有文字：字距框灰着、是空的，写一句暂时不能改；整段都不能改时只写原因', async () => {
+    const { host } = engine({
+      text: { content: 'BL', font: 'ArialMT', size: 12, editable: true },
+    });
+    put([textObject()]);
+    await render(host);
+    expect([tracking().disabled, tracking().value]).toEqual([true, '']);
+    expect(container!.querySelector('.mg-tracking-note')?.textContent).toBe(
+      t.character.trackingTextObject,
+    );
+    act(() => root?.unmount());
+    container?.remove();
+
+    await render(
+      engine({
+        text: { content: 'BL', font: 'ArialMT', size: 12, editable: false, reason: '不能改' },
+      }).host,
+    );
+    expect(tracking().disabled).toBe(true);
+    expect(container!.querySelector('.mg-tracking-note')).toBeNull();
   });
 });
 

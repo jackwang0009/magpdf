@@ -1469,6 +1469,10 @@ pub struct ComponentInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub field: Option<FieldInfo>,
+    /// 组件里的内容和生成时对不上（被别的软件改过，方案 11.4）为 true。对得上的、没记校验值的（旧文件里的）省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub modified: Option<bool>,
 }
 
 /// 有框的文本现在排成什么样（[`ComponentInfo::text_box`]）。这时 [`ObjectSummary::bbox`] 是框，不是字的墨迹。
@@ -1691,7 +1695,8 @@ pub struct CompPlaceResult {
 }
 
 /// `comp.update` 的参数：按新参数重新生成，左上角留在原处（给了 `at` 时挪到那里），编号不变。返回 [`EditResult`]。
-/// 参数、位置都没变时什么也不做，不产生历史记录。
+/// 参数、位置都没变时什么也不做，不产生历史记录；组件被别的软件改过（[`ComponentInfo::modified`]）时例外，照样按参数
+/// 重新生成。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]

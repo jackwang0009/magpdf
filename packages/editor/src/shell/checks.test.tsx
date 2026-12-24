@@ -310,6 +310,7 @@ describe('“解散组件”的入口', () => {
           canExportOriginal={false}
           run={run}
           paste={() => undefined}
+          openPanel={() => undefined}
         />
       );
     };

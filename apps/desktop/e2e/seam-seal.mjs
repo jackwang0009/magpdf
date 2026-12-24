@@ -1146,7 +1146,8 @@ function itemInfo(page) {
       count: items.length,
       name: item.querySelector('.mg-comp-name')?.textContent ?? null,
       disabled: item.disabled,
-      title: item.title,
+      // 说明写在看不见的地方，按钮用 aria-describedby 指过去（悬停出大图，没有 title）
+      title: document.getElementById(item.getAttribute('aria-describedby'))?.textContent ?? null,
       popup: item.getAttribute('aria-haspopup'),
       inGroup:
         item

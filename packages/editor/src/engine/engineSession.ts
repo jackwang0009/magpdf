@@ -1407,7 +1407,14 @@ export class EngineSession implements EditorHost {
       }
       if (docId !== document.docId || this.documents.get(document.id) !== document) return;
       result.pages.forEach((entry, offset) => {
-        if (entry.kind === 'scan') scans.push(pages[offset]!);
+        const page = pages[offset]!;
+        if (entry.kind === 'scan') scans.push(page);
+        // 信息面板的“页面”要写扫描页
+        const at = document.pages.indexOf(page);
+        const { kind } = entry;
+        if (kind !== 'regular' && at >= 0) {
+          this.patchPage(document, at, (p) => ({ ...p, scan: kind }));
+        }
       });
       const scanPages = scans
         .map((page) => document.pages.indexOf(page))
@@ -2750,6 +2757,7 @@ export class EngineSession implements EditorHost {
     // 先登记再放进 store：画布一挂载就会来要瓦片来源和修改入口
     this.documents.set(id, document);
     this.store.getState().openDocument(this.blankSnapshot(id, info.title, snapshot, info.unsaved));
+    this.noteChecked(document, snapshot.pages);
     this.store.getState().setProtection(id, info);
     this.store.getState().setTemplate(id, info.template);
     this.ensureAround(document, 0);
@@ -2787,6 +2795,7 @@ export class EngineSession implements EditorHost {
           height: page.height,
           objects: [],
           revision: ++this.revision,
+          unlisted: true,
           // 界面重新加载之后接回来的文档，引擎那边可能早就校验过了
           ...overlayOnlyOf(page),
         })),
@@ -2843,6 +2852,30 @@ export class EngineSession implements EditorHost {
       const next = overlay === null ? rest : { ...rest, overlayOnly: overlay };
       return { ...snapshot, pages: snapshot.pages.map((p, i) => (i === index ? next : p)) };
     });
+  }
+
+  /**
+   * 记下引擎给过保真校验结论的页（按页面编号）：信息面板的“页面”那一节，没有结论的页写“还没有检查”。页面快照
+   * 不因此换对象。
+   */
+  private noteChecked(
+    document: EngineDocument,
+    pages: readonly Pick<PageInfo, 'pageId' | 'fidelity'>[],
+  ): void {
+    const keys = pages.filter((page) => page.fidelity !== 'pending').map((page) => page.pageId);
+    if (keys.length > 0) this.store.getState().notePagesChecked(document.id, keys);
+  }
+
+  /** 换掉一页的快照。 */
+  private patchPage(
+    document: EngineDocument,
+    index: number,
+    patch: (page: PageSnapshot) => PageSnapshot,
+  ): void {
+    this.mutate(document, (snapshot) => ({
+      ...snapshot,
+      pages: snapshot.pages.map((page, i) => (i === index ? patch(page) : page)),
+    }));
   }
 
   private pageSnapshot(document: EngineDocument, index: number): PageSnapshot | undefined {
@@ -2972,10 +3005,14 @@ export class EngineSession implements EditorHost {
         display = displayMatrix({ cropBox: info.cropBox, rotate: info.rotate });
         page.display = display;
         this.followPage(document, page, display);
+        // 信息面板的“页面”要写
+        const { rotate, cropBox } = info;
+        this.patchPage(document, document.pages.indexOf(page), (p) => ({ ...p, rotate, cropBox }));
         if (info.fidelity !== 'pending') {
           const at = document.pages.indexOf(page);
           this.setOverlayOnly(document, at, overlayOnlyOf(info).overlayOnly ?? null);
         }
+        this.noteChecked(document, [info]);
       }
       const summaries = await this.listObjects(docId, page.pageId);
       if (!current()) return;
@@ -2993,7 +3030,7 @@ export class EngineSession implements EditorHost {
       const at = document.pages.indexOf(page);
       const objects = summaries.map((summary) => toPageObject(at, summary, matrix));
       const before = this.store.getState().documents[document.id]?.snapshot.pages[at]?.objects;
-      this.patchObjects(document, new Map([[at, () => objects]]));
+      this.patchPage(document, at, ({ unlisted: _unlisted, ...rest }) => ({ ...rest, objects }));
       if (objects.some((object) => object.backdrop)) void this.loadRemaining(document);
       // 改完之后框里的字放不下了：状态栏说一次（方案 10.6）
       const overflowing = reloaded && before && newlyOverflowing(before, objects);
@@ -5334,9 +5371,16 @@ export class EngineSession implements EditorHost {
       pages: snapshot.pages.map((page) => {
         const next = repainted.get(page.index);
         if (!next) return page;
-        const { damage: _previous, uncropped, ...kept } = page;
-        // 页面本身变过（裁剪、撤销、转页）的话，裁没裁过要重新认
-        const same = change.pagesChanged || !uncropped ? kept : { ...kept, uncropped };
+        const { damage: _previous, uncropped, rotate, cropBox, ...kept } = page;
+        // 页面本身变过（裁剪、撤销、转页）的话，裁没裁过要重新认，旋转和可见区域下面重新取
+        const same = change.pagesChanged
+          ? kept
+          : {
+              ...kept,
+              ...(uncropped ? { uncropped } : {}),
+              ...(rotate === undefined ? {} : { rotate }),
+              ...(cropBox === undefined ? {} : { cropBox }),
+            };
         const rest = page.objects.some((object) => gone.has(object.id))
           ? { ...same, objects: page.objects.filter((object) => !gone.has(object.id)) }
           : same;
@@ -5417,6 +5461,7 @@ export class EngineSession implements EditorHost {
           height: info.height,
           objects: [],
           revision: ++this.revision,
+          unlisted: true,
           ...fidelity,
         };
       }
@@ -5442,6 +5487,7 @@ export class EngineSession implements EditorHost {
     this.store
       .getState()
       .remapPages(document.id, pages, (index) => moves.get(index) ?? null, renamed);
+    this.noteChecked(document, ordered);
     document.pagesVersion = version;
     this.releasePageWaiters(document);
     const currentPage = this.store.getState().documents[document.id]?.currentPage ?? 0;
@@ -5482,6 +5528,7 @@ export class EngineSession implements EditorHost {
     const index = document.pages.findIndex((page) => page.pageId === result.pageId);
     if (index < 0) return;
     this.setOverlayOnly(document, index, overlayOnlyOf(result).overlayOnly ?? null);
+    this.store.getState().notePagesChecked(document.id, [result.pageId]);
   }
 
   /** 新引擎就绪了：按路径把手里的文档和新的 `docId` 对上，重新载入；对不上的关掉。 */
@@ -5513,14 +5560,21 @@ export class EngineSession implements EditorHost {
         document.changedVersion = snapshot.version;
         document.tilted.clear();
         fromBackup ||= match.unsaved;
-        this.store
-          .getState()
-          .updateSnapshot(
-            document.id,
-            this.blankSnapshot(document.id, document.title, snapshot, match.unsaved),
-          );
+        const known = this.store.getState().documents[document.id]?.snapshot.pages ?? [];
+        const blank = this.blankSnapshot(document.id, document.title, snapshot, match.unsaved);
+        this.store.getState().updateSnapshot(document.id, {
+          ...blank,
+          // 问过的扫描页不再问（页序号没变）
+          pages: blank.pages.map((page, i) => {
+            const scan = known[i]?.scan;
+            return scan ? { ...page, scan } : page;
+          }),
+        });
         this.store.getState().setProtection(document.id, match);
         this.store.getState().setTemplate(document.id, match.template);
+        // 新引擎的页面编号重新来过，结论也重新记
+        this.store.getState().notePagesChecked(document.id, null);
+        this.noteChecked(document, snapshot.pages);
         // 新引擎的撤销栈是空的：旧的几步撤销不了了
         document.history = 'idle';
         this.store.getState().setHistory(document.id, [t.history.opened], 0);
@@ -5722,6 +5776,7 @@ function toPageObject(page: number, summary: ObjectSummary, display: Matrix): Pa
             ...(comp.substituted ? { substituted: { ...comp.substituted } } : {}),
             ...(comp.box ? { box: { ...comp.box } } : {}),
             ...(comp.field ? { field: { ...comp.field } } : {}),
+            ...(comp.modified ? { modified: true } : {}),
           },
         }
       : {}),

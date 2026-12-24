@@ -44,7 +44,7 @@ afterEach(() => {
   const state = editorStore.getState();
   state.closeDocument(DOC);
   state.setTool('select');
-  state.setTextStyle({ align: 'left', lineHeight: 1.2 });
+  state.setTextStyle({ align: 'left', lineHeight: 1.2, indent: 0 });
   state.setStatusMessage(null);
 });
 
@@ -126,6 +126,7 @@ async function render(host: EditorHost | null = null): Promise<HTMLDivElement> {
 const byLabel = (label: string) =>
   container!.querySelector<HTMLElement>(`[aria-label="${label}"]`)!;
 const lineHeight = () => byLabel(t.paragraph.lineHeight) as HTMLInputElement;
+const indent = () => byLabel(t.paragraph.indent) as HTMLInputElement;
 const align = (label: string) => byLabel(label) as HTMLButtonElement;
 const pressed = (label: string) => align(label).getAttribute('aria-pressed');
 /** 提示行是“图标 + 空格 + 文字”，只比文字。 */
@@ -177,6 +178,13 @@ describe('段落面板：现在对着什么', () => {
     act(() => editorStore.getState().setSelection(DOC, []));
     act(() => editorStore.getState().setTool('text'));
     expect(container!.textContent).toContain(t.paragraph.caption.newText);
+  });
+
+  it('选中原有文字：首行缩进框也灰着、是空的', async () => {
+    put([textObject]);
+    await render(engine().host);
+    expect([indent().disabled, indent().value]).toEqual([true, '']);
+    expect(t.paragraph.textObject).toContain('首行缩进');
   });
 
   it('选中原有文字：控件置灰，三个对齐都不亮，行距框是空的，说明暂时不能改', async () => {
@@ -262,6 +270,49 @@ describe('段落面板：新建文字的对齐和行距（文字工具、什么�
       align(t.paragraph.alignCenter).dispatchEvent(down);
     });
     expect(down.defaultPrevented).toBe(true);
+  });
+});
+
+describe('段落面板：首行缩进', () => {
+  const mm = (value: number) => (value * 72) / 25.4;
+
+  it('新建文字：框里是 mm，写的数在 0–100 里立刻生效，上下键一次 1 mm；超出的标红写原因', async () => {
+    act(() => editorStore.getState().setTool('text'));
+    await render();
+    expect(indent().value).toBe('0');
+    type(indent(), '10');
+    expect(editorStore.getState().textIndent).toBeCloseTo(mm(10), 9);
+    press(indent(), 'ArrowUp');
+    expect(indent().value).toBe('11');
+    expect(editorStore.getState().textIndent).toBeCloseTo(mm(11), 9);
+    type(indent(), '101');
+    expect(editorStore.getState().textIndent).toBeCloseTo(mm(11), 9);
+    expect(alerts()).toEqual([format(t.paragraph.indentRange, { max: 100 })]);
+    press(indent(), 'Escape');
+    type(indent(), '100');
+    expect(editorStore.getState().textIndent).toBeCloseTo(mm(100), 9);
+  });
+
+  it('文本组件：pt 换成 mm 显示；回车发 { extra: { indent } }（pt）；没改不发，超出标红', async () => {
+    const { host, updates } = engine();
+    // 引擎读回来的 f32：10 mm
+    put([textComponent({ extra: { indent: Math.fround(mm(10)) } })]);
+    await render(host);
+    expect(indent().value).toBe('10');
+    type(indent(), '10');
+    press(indent(), 'Enter');
+    expect(updates).toEqual([]);
+    type(indent(), '101');
+    const problem = checkComponent('text', {
+      ...textComponent().component!.values,
+      extra: { ...textComponent().component!.values.extra, indent: mm(101) },
+    });
+    expect(alerts()).toEqual([problem!.message]);
+    press(indent(), 'Escape');
+    type(indent(), '7.5');
+    press(indent(), 'Enter');
+    expect(updates[0]!.values).toEqual({ extra: { indent: mm(7.5) } });
+    expect(indent().value).toBe('7.5');
   });
 });
 

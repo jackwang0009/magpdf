@@ -404,6 +404,8 @@ impl Session<'_> {
         checks: &[PageCheck],
     ) -> Result<Change> {
         let mut log = ChangeLog::default();
+        // 同 [`Self::commit`]：改色的组件跟着重记校验值
+        let restamp = self.restampable(&atoms);
         self.apply_all(&mut atoms, &mut log)?;
         let checked = checks.iter().try_fold(true, |ok, check| {
             Ok::<_, EditError>(ok && self.verify(check)?)
@@ -415,6 +417,7 @@ impl Session<'_> {
                 "改完对不上原来的样子，外观会变，没有改".to_owned(),
             ));
         }
+        self.restamp(&restamp, &mut atoms);
         self.record(label, atoms);
         Ok(log.finish(self.version))
     }

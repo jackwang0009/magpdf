@@ -35,6 +35,7 @@ import {
   isFrozenObject,
   unmodifiableReason,
 } from '../../store/pageAccess';
+import { regenerateComponent } from '../../store/regenerate';
 import { overlayOnlyDetail } from '../DocumentBanner';
 import { useEditorHost } from '../editorHost';
 import { MmField } from '../MmField';
@@ -181,6 +182,21 @@ export function PropertiesPanel() {
           documentId={documentId}
           readOnly={frozenHere}
         />
+      ) : null}
+      {object.component?.modified ? (
+        <div className="mg-comp-modified">
+          <p className="mg-props-hint">{t.properties.modifiedNote}</p>
+          <button
+            type="button"
+            className="mg-props-action"
+            // 改不了参数的（整份不许修改、所在的页不让改）也重新生成不了，原因和面板顶上写的一样
+            disabled={frozenHere}
+            title={frozenHere ? (blockedReason ?? t.overlayOnly.properties) : undefined}
+            onClick={() => regenerateComponent(editorStore, documentId, object.id, imageEditor)}
+          >
+            {t.properties.regenerate}
+          </button>
+        </div>
       ) : null}
       {object.component ? (
         <ComponentParamsForm

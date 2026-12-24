@@ -14,6 +14,26 @@ use skrifa::{GlyphId, MetadataProvider, OutlineGlyphCollection};
 
 use crate::error::{EditError, Result};
 
+/// 字距（千分之一 em，负数是挤紧）换成字体单位，取最近的整数。
+pub(crate) fn tracking_units(tracking: i32, units_per_em: u16) -> i32 {
+    let units = i64::from(tracking) * i64::from(units_per_em.max(1));
+    // 按绝对值四舍五入，正负对称
+    let rounded = (units.abs() + 500) / 1000 * units.signum();
+    i32::try_from(rounded).unwrap_or(0)
+}
+
+/// 进距（字体单位）加上字距，最小到 0。
+pub(crate) fn spaced_units(advance: u16, tracking: i32) -> u16 {
+    let spaced = i64::from(advance) + i64::from(tracking);
+    u16::try_from(spaced.clamp(0, i64::from(u16::MAX))).unwrap_or(0)
+}
+
+/// 字体单位换成 1000 分之一 em。
+pub(crate) fn units_to_1000(units: u16, units_per_em: u16) -> u16 {
+    let value = (f32::from(units) * 1000.0 / f32::from(units_per_em.max(1))).round();
+    u16::try_from(value.clamp(0.0, 65535.0) as u32).unwrap_or(0)
+}
+
 /// OS/2 fsType 的"禁止嵌入"位。
 pub const FS_TYPE_RESTRICTED: u16 = 0x0002;
 /// OS/2 fsType 的"仅允许位图嵌入"位（可打印预览，但矢量字形不能嵌入）。
@@ -194,7 +214,20 @@ impl FontFace {
 
     /// 字形的横向进距，单位是 1000 分之一 em（PDF 的 W 数组单位）。
     pub fn advance_1000(&self, gid: u16) -> u16 {
-        let upem = u32::from(self.units_per_em.max(1));
+        units_to_1000(self.advance_units(gid), self.units_per_em)
+    }
+
+    /// 加了字距以后的进距，单位同 [`Self::advance_1000`]：和 [`crate::subset::space_out`] 做进子集字体的是同一个数。
+    pub fn spaced_advance_1000(&self, gid: u16, tracking: i32) -> u16 {
+        let units = spaced_units(
+            self.advance_units(gid),
+            tracking_units(tracking, self.units_per_em),
+        );
+        units_to_1000(units, self.units_per_em)
+    }
+
+    /// 字形的横向进距，字体单位。
+    fn advance_units(&self, gid: u16) -> u16 {
         let advance = self
             .font_ref()
             .ok()
@@ -203,8 +236,7 @@ impl FontFace {
                     .advance_width(GlyphId::new(u32::from(gid)))
             })
             .unwrap_or(0.0);
-        let v = (advance * 1000.0 / upem as f32).round();
-        u16::try_from(v.clamp(0.0, 65535.0) as u32).unwrap_or(0)
+        u16::try_from(advance.round().clamp(0.0, 65535.0) as u32).unwrap_or(0)
     }
 
     /// 字形是否有轮廓（空字形如空格返回 `false`）。

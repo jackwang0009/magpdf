@@ -113,7 +113,7 @@ export interface PageObject {
   readonly appearance?: MockAppearance;
   /**
    * 置入组件的种类和参数，属性面板据此显示、修改参数。`substituted` 是文本组件选的字体里缺字、这些字换了别的字体
-   * 画时引擎给的说明（字符面板在字体下面提示）。`box`、`field` 见《接口协议》的 `ComponentInfo`。
+   * 画时引擎给的说明（字符面板在字体下面提示）。`box`、`field`、`modified` 见《接口协议》的 `ComponentInfo`。
    */
   readonly component?: {
     readonly kind: PlaceableComponent;
@@ -123,6 +123,8 @@ export interface PageObject {
     readonly box?: TextBox;
     /** 字段设过的名字和填写顺序（套打，方案 10.6）；都没设过时没有这一项 */
     readonly field?: FieldInfo;
+    /** 内容被别的软件改过、和记下的参数对不上了；按参数重新生成以后就没有这一项 */
+    readonly modified?: boolean;
   };
   readonly image?: ImageInfo;
   /**
@@ -191,6 +193,16 @@ export interface PageSnapshot {
    * 没有整页多大（MediaBox），别的时候裁没裁过不知道。
    */
   readonly uncropped?: boolean;
+  /** 页面的旋转（`/Rotate`，度）。引擎打开的文档取到这一页的摆法以后才有；模拟文档没有 */
+  readonly rotate?: number;
+  /** 页面的可见区域 `[左, 下, 右, 上]`（PDF 用户空间，pt，没有旋转过），和 `rotate` 一起取到 */
+  readonly cropBox?: readonly [number, number, number, number];
+  /** 为 true 表示对象列表还没取到过（引擎打开的文档一页一页取） */
+  readonly unlisted?: boolean;
+  /**
+   * 打开时问引擎认出的扫描页（`ocr.pageKinds`）：没有文字层的、有文字层的。普通页、没问过的（后来插进来的）没有
+   */
+  readonly scan?: 'scan' | 'scanWithText';
 }
 
 export interface DocumentSnapshot {

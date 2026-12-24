@@ -45,6 +45,8 @@ export const zhCN = {
     pasteInPlace: '原位粘贴',
     delete: '删除',
     selectAll: '全选',
+    /** 画布空白处右键（打开信息面板的“页面”那一节） */
+    pageProperties: '页面属性',
     deselect: '取消选择',
     preferences: '偏好设置…',
     freeTransform: '自由变换',
@@ -53,6 +55,8 @@ export const zhCN = {
     ungroup: '取消编组',
     explodeForm: '拆开内容组',
     dissolve: '解散组件',
+    /** 组件被别的软件改过时右键菜单多出的一项 */
+    regenerateComponent: '按参数重新生成',
     clipWithShape: '用最上面的形状剪切',
     releaseClip: '去掉剪切',
     cropImage: '裁剪图片…',
@@ -289,6 +293,11 @@ export const zhCN = {
     seamNeedsTwoPages: '骑缝章至少要两页',
     /** 线条、矩形：换到形状工具 */
     shapeHint: '{name}：点一下换到形状工具在页面上拖着画，或者直接拖到页面上按默认尺寸放',
+    /** 悬停大图上默认尺寸那一行（`{size}` 是下面几种写法之一，生成的组件前面带参数名） */
+    defaultSize: '默认尺寸：{size}',
+    sizeMm: '{n} mm',
+    sizeBox: '{w}×{h} mm',
+    sizePt: '{n} pt',
     /** 搜索框里写了字，一个组件也对不上 */
     noMatch: '没有对得上的组件',
     /** 正在放置时状态栏的提示 */
@@ -1311,6 +1320,9 @@ export const zhCN = {
     custom: '自定义',
     paramsApplyHint: '回车或离开组件参数区后生效',
     paramsMultilineApplyHint: 'Ctrl+Enter 或离开组件参数区后生效',
+    /** 组件的内容被别的软件改过时，组件参数上面的说明和按钮 */
+    modifiedNote: '内容被别的软件改过。改参数会按参数重新生成，那些改动就没有了。',
+    regenerate: '重新生成',
     quietZone: '静区',
     quietZoneAuto: '自动（10 倍模块宽度）',
     showReadableText: '显示可读文字',
@@ -1356,7 +1368,7 @@ export const zhCN = {
     /** 当前的字体不在系统字体里（PDF 里原有的字体名、卸载了的字体） */
     notInstalled: '这款字体不在系统字体里',
   },
-  /** 字符面板（方案 8.5）。字距引擎没有，这次不做 */
+  /** 字符面板（方案 8.5） */
   character: {
     caption: {
       component: '选中的文本组件',
@@ -1376,19 +1388,24 @@ export const zhCN = {
     styleUnknown: '这款字体不在系统字体里，不能改粗体、斜体',
     size: '字号',
     sizeRange: '字号要在 {min}–{max} pt 之间',
+    tracking: '字距',
+    /** 字距的单位：字号的千分之一 */
+    trackingUnit: '‰',
+    trackingRange: '字距要是 {min} 到 {max} 之间的整数',
+    trackingTextObject: '原有文字的字距暂时不能改',
     color: '颜色',
     newTextNote: '点空白处新建文字时用这个样式',
     /** 选的字体里缺字，这些字换了别的字体画 */
     substituted: '字体已替换：「{chosen}」里没有“{chars}”，这些字用了「{font}」',
   },
-  /** 段落面板（缩进引擎没有，这次不做） */
+  /** 段落面板 */
   paragraph: {
     caption: {
       component: '选中的文本组件',
       text: '选中的原有文字',
       newText: '新建文字的样式',
     },
-    hint: '选中文本组件，在这里改对齐和行距；或者选文字工具，先定好新文字的样式',
+    hint: '选中文本组件，在这里改对齐、行距和首行缩进；或者选文字工具，先定好新文字的样式',
     multiple: '选中一个文本组件',
     align: '对齐',
     alignLeft: '靠左',
@@ -1398,7 +1415,9 @@ export const zhCN = {
     lineHeight: '行距',
     lineHeightRange: '行距要在 {min}–{max} 之间',
     lineHeightUnit: '倍',
-    textObject: '原有文字的对齐和行距暂时不能改',
+    indent: '首行缩进',
+    indentRange: '首行缩进要在 0–{max} mm 之间',
+    textObject: '原有文字的对齐和行距暂时不能改，首行缩进也一样',
   },
   /** 字体面板（方案 8.5）：文档页面内容里用到的字体，一款一行 */
   fonts: {
@@ -1470,6 +1489,8 @@ export const zhCN = {
     collapse: '收起',
     rename: '重命名',
     nameField: '名字',
+    /** 组件那一行末尾灰色感叹号的提示 */
+    modified: '内容被别的软件改过，和参数对不上了',
     pageRow: '第 {n} 页',
     filterText: '文字',
     filterPath: '路径',
@@ -1892,6 +1913,30 @@ export const zhCN = {
     layerName: '所在图层',
     layer: '第 {page} 页，从上往下第 {n} 个（共 {count} 个）',
     backdropLayer: '第 {page} 页的不打印图层（套打底图）',
+    /** “页面”那一节（当前页） */
+    pageSection: '页面',
+    pageNumber: '页码',
+    pageOf: '第 {n} 页，共 {total} 页',
+    pageSize: '尺寸',
+    pageSizeValue: '{w} × {h} mm · {wpt} × {hpt} pt',
+    pagePaper: '{size}（{paper}）',
+    rotation: '旋转',
+    degrees: '{n}°',
+    cropBox: '可见区域',
+    cropBoxValue: '[{left}, {bottom}, {right}, {top}] mm',
+    objects: '对象',
+    objectCount: '{n} 个',
+    objectsListing: '正在读取…',
+    /** 不叫“种类”：下面选中对象的那一节已经有一行“种类” */
+    scanKind: '页面种类',
+    scanKinds: { scan: '扫描页', scanWithText: '有文字层的扫描页' },
+    editable: '修改',
+    editableStates: {
+      full: '可以修改',
+      addOnly: '只能往上添加',
+      viewOnly: '只能查看',
+      unchecked: '还没有检查',
+    },
   },
   documents: {
     none: '没有打开的文档',
@@ -2027,9 +2072,21 @@ export const zhCN = {
     /** 接在上面那句后面 */
     fillOverflow: '，{n} 项超出格子',
   },
+  /** 常用纸张的名字（信息面板写页面尺寸时用） */
   paperNames: {
+    a3: 'A3',
     a4: 'A4',
+    a5: 'A5',
     letter: 'Letter',
+    legal: 'Legal',
+    '100x150': '100×150 mm',
+    '100x100': '100×100 mm',
+    '4x6': '4×6 英寸',
+    '60x40': '60×40 mm',
+    '50x30': '50×30 mm',
+    /** 页面和这种纸平常的方向不一样 */
+    landscape: '{name} 横向',
+    portrait: '{name} 纵向',
   },
   workspaces: {
     basic: '基础',

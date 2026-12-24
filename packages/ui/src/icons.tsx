@@ -249,6 +249,13 @@ const glyphs = {
       <path d="M13.7 8.9V13" stroke="currentColor" strokeWidth="1.1" fill="none" />
     </>
   ),
+  /** 感叹号（图层面板里组件被别的软件改过用） */
+  exclamation: (
+    <>
+      <path d="M8 3v6.4" stroke="currentColor" strokeWidth="2" strokeLinecap="round" fill="none" />
+      <circle cx="8" cy="12.6" r="1.2" fill="currentColor" />
+    </>
+  ),
   /** 警告：三角里一个感叹号（字体面板里“缺失”用） */
   warning: (
     <>

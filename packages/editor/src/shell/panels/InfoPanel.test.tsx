@@ -6,13 +6,15 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import type { PickedColorInfo } from '../../document/colors';
 import { COMPONENT_DEFAULTS } from '../../document/components';
 import type { DocumentEditor } from '../../document/documentEditor';
-import type { PageObject } from '../../document/types';
+import type { PageObject, PageSnapshot } from '../../document/types';
+import { mmToPt } from '../../geometry';
 import { format, t } from '../../i18n';
 import { editorStore } from '../../store/editorStore';
 import { cssPxPerPt } from '../../view/viewState';
 import { EditorHostContext } from '../editorHost';
 import type { EditorHost } from '../editorHost';
 import { CURSOR_COLOR_DELAY_MS, InfoPanel, lengthText } from './InfoPanel';
+import { paperName } from './paperName';
 import type { PanelVisibility } from './usePanelVisible';
 
 declare global {
@@ -309,5 +311,112 @@ describe('信息面板：选中的对象', () => {
     await select('p0-1', 'p1-9');
     expect(object()).toEqual({ [t.info.count]: format(t.properties.multiSelection, { n: 2 }) });
     expect(container!.textContent).toContain(t.info.acrossPages);
+  });
+});
+
+describe('信息面板：页面', () => {
+  const page = () => rows(t.info.pageSection);
+  const section = () =>
+    container!.querySelector<HTMLElement>(`section[aria-label="${t.info.pageSection}"]`)!;
+  const note = () => section().querySelector('.mg-info-note')?.textContent;
+
+  /** 换掉第一页快照里的几项 */
+  async function patchPage(patch: Partial<PageSnapshot>) {
+    await act(async () => {
+      const { snapshot } = editorStore.getState().documents[ID]!;
+      editorStore.getState().updateSnapshot(ID, {
+        ...snapshot,
+        pages: snapshot.pages.map((p, i) => (i === 0 ? { ...p, ...patch } : p)),
+      });
+    });
+  }
+
+  it('当前页：第几页、尺寸、对象个数、能不能改；拿不到的行不写', async () => {
+    await render();
+    expect(page()).toEqual({
+      [t.info.pageNumber]: '第 1 页，共 2 页',
+      [t.info.pageSize]: '105.83 × 141.11 mm · 300.00 × 400.00 pt',
+      [t.info.objects]: '6 个',
+      [t.info.editable]: '可以修改',
+    });
+    expect(note()).toBeUndefined();
+    await act(async () => editorStore.getState().setCurrentPage(ID, 1));
+    expect(page()[t.info.pageNumber]).toBe('第 2 页，共 2 页');
+    expect(page()[t.info.objects]).toBe('1 个');
+  });
+
+  it('旋转、可见区域、常用纸张的名字；对象没取到、还没校验时照实写', async () => {
+    await render();
+    // 引擎打开的页有页面编号，没记下结论时不能说可以修改
+    await patchPage({
+      key: 7,
+      width: 841.89,
+      height: 595.28,
+      rotate: 90,
+      cropBox: [0, 0, 595.28, 841.89],
+      unlisted: true,
+    });
+    expect(page()).toMatchObject({
+      [t.info.pageSize]: '297.00 × 210.00 mm · 841.89 × 595.28 pt（A4 横向）',
+      [t.info.rotation]: '90°',
+      [t.info.cropBox]: '[0.00, 0.00, 210.00, 297.00] mm',
+      [t.info.objects]: t.info.objectsListing,
+      [t.info.editable]: t.info.editableStates.unchecked,
+    });
+    await act(async () => editorStore.getState().notePagesChecked(ID, [7]));
+    expect(page()[t.info.editable]).toBe(t.info.editableStates.full);
+  });
+
+  it('只能往上添加、只能查看带原因；作者不许修改的只能查看', async () => {
+    await render();
+    await patchPage({ overlayOnly: { reason: '混合模式' } });
+    expect(page()[t.info.editable]).toBe('只能往上添加');
+    expect(note()).toBe(format(t.overlayOnly.onePage, { pages: 1 }));
+    await act(async () =>
+      editorStore.getState().setProtection(ID, {
+        permissions: { modify: false, assemble: false, copy: true, print: 'full' },
+      }),
+    );
+    expect(page()[t.info.editable]).toBe('只能查看');
+    expect(note()).toBe(t.permission.modify);
+    await patchPage({ overlayOnly: { reason: '这一页里有坏的内容', readOnly: true } });
+    expect(page()[t.info.editable]).toBe('只能查看');
+    expect(note()).toBe('这一页里有坏的内容');
+  });
+
+  it('扫描页问过的才写；写上了识别文字层算有文字层', async () => {
+    await render();
+    expect(page()[t.info.scanKind]).toBeUndefined();
+    await patchPage({ scan: 'scan' });
+    expect(page()[t.info.scanKind]).toBe('扫描页');
+    await patchPage({ objects: [{ ...objects[0]!, ocrText: true }] });
+    expect(page()[t.info.scanKind]).toBe('有文字层的扫描页');
+    await patchPage({ scan: 'scanWithText', objects: [] });
+    expect(page()[t.info.scanKind]).toBe('有文字层的扫描页');
+  });
+
+  it('“页面属性”的请求让面板滚到这一节', async () => {
+    await render();
+    const body = section().closest<HTMLElement>('.mg-panel-body')!;
+    Object.defineProperty(body, 'scrollTop', { value: 0, writable: true });
+    vi.spyOn(section(), 'getBoundingClientRect').mockReturnValue({ top: 300 } as DOMRect);
+    vi.spyOn(body, 'getBoundingClientRect').mockReturnValue({ top: 100 } as DOMRect);
+    await act(async () => editorStore.getState().requestPageInfo());
+    expect(body.scrollTop).toBe(200);
+  });
+
+  it('常用纸张两个方向都认，差 1 mm 以内算', () => {
+    const name = (w: number, h: number) => paperName(mmToPt(w), mmToPt(h));
+    expect(name(210, 297)).toBe('A4');
+    expect(name(210.9, 296.1)).toBe('A4');
+    expect(name(212, 297)).toBeNull();
+    expect(name(297, 210)).toBe('A4 横向');
+    expect(name(297, 420)).toBe('A3');
+    expect(name(148, 210)).toBe('A5');
+    expect(name(215.9, 279.4)).toBe('Letter');
+    expect(name(215.9, 355.6)).toBe('Legal');
+    expect(name(100, 150)).toBe('100×150 mm');
+    expect(name(60, 40)).toBe('60×40 mm');
+    expect(name(40, 60)).toBe('60×40 mm 纵向');
   });
 });

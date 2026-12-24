@@ -162,6 +162,26 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
         "help": "上下两行基线的距离是字号的几倍，多行时才起作用"
       },
       {
+        "key": "extra.tracking",
+        "label": "字距",
+        "type": "number",
+        "default": 0.0,
+        "min": -200.0,
+        "max": 500.0,
+        "integer": true,
+        "help": "字与字之间多空出多少，单位是字号的千分之一；负数是挤紧"
+      },
+      {
+        "key": "extra.indent",
+        "label": "首行缩进",
+        "type": "length",
+        "default": 0.0,
+        "unit": "mm",
+        "min": 0.0,
+        "max": 283.46456692913387,
+        "help": "每一段的第一行往右缩进多少，按 Enter 分段；自动换行的下一行不缩进"
+      },
+      {
         "key": "extra.boxWidth",
         "label": "框宽",
         "type": "length",

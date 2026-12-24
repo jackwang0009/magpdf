@@ -2412,6 +2412,7 @@ fn wire_object(object: &ObjectSummary) -> messages::ObjectSummary {
                     chars: substituted.chars.clone(),
                 }
             }),
+            modified: object.modified.then_some(true),
             kind: spec.kind.name().to_owned(),
             params: ComponentValues {
                 content: spec.content.clone(),

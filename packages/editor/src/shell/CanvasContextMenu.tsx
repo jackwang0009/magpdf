@@ -26,8 +26,10 @@ import {
 } from '../store/grouping';
 import { canEditImage, selectedImage } from '../store/imageEdit';
 import { addBlockedByPage, documentRestriction, isFrozenByPage } from '../store/pageAccess';
+import { regenerateComponent, regenerateOffer } from '../store/regenerate';
 import { moveReason } from '../store/transformLimits';
 import type { CommandId } from '../tools/shortcuts';
+import type { PanelId } from '../workspace/workspaceTypes';
 import { ContextMenu, ContextMenuItem } from './panels/ContextMenu';
 import { objectTypeIcons } from './panels/objectTypeIcons';
 
@@ -43,6 +45,8 @@ export interface CanvasContextMenuProps {
   readonly canExportOriginal: boolean;
   readonly run: (command: CommandId) => void;
   readonly paste: (at: PasteTarget | undefined) => void;
+  /** 打开一个停靠面板（开着就切过去） */
+  readonly openPanel: (id: PanelId) => void;
 }
 
 const ARRANGE = [
@@ -65,6 +69,7 @@ export function CanvasContextMenu({
   canExportOriginal,
   run,
   paste,
+  openPanel,
 }: CanvasContextMenuProps) {
   const documentId = doc.snapshot.id;
   const selection = doc.selection;
@@ -149,6 +154,20 @@ export function CanvasContextMenu({
           onSelect={command('object.ungroup')}
         />
       </>
+    );
+  };
+
+  /** 按参数重新生成：只选中一个被别的软件改过的组件时才有这一项（见 `store/regenerate`） */
+  const regenerateItem = () => {
+    const reason = regenerateOffer(doc, selection);
+    if (reason === null) return null;
+    return (
+      <ContextMenuItem
+        label={t.menuItems.regenerateComponent}
+        disabled={reason !== ''}
+        title={reason || undefined}
+        onSelect={act(() => regenerateComponent(store, documentId, selection[0]!, editor))}
+      />
     );
   };
 
@@ -309,6 +328,13 @@ export function CanvasContextMenu({
     );
   };
 
+  /** “页面属性”：信息面板打开到“页面”那一节。点在某一页上时说的就是那一页。 */
+  const pageProperties = () => {
+    if (menu.at) store.getState().setCurrentPage(documentId, menu.at.page);
+    openPanel('info');
+    store.getState().requestPageInfo();
+  };
+
   return (
     <ContextMenu
       x={menu.x}
@@ -352,6 +378,8 @@ export function CanvasContextMenu({
             checked={store.getState().guidesLocked}
             onSelect={command('view.lockGuides')}
           />
+          <Separator />
+          <ContextMenuItem label={t.menuItems.pageProperties} onSelect={act(pageProperties)} />
         </>
       ) : (
         <>
@@ -365,6 +393,7 @@ export function CanvasContextMenu({
           {lockItem()}
           <Separator />
           {groupItems()}
+          {regenerateItem()}
           {dissolveItem()}
           <Separator />
           {transformItems()}

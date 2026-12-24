@@ -5,16 +5,21 @@ import {
   sameTextStyle,
   shownSubstitutedChars,
   SUBSTITUTED_CHARS_SHOWN,
+  TEXT_INDENT_MAX,
+  TEXT_INDENT_STEP_MM,
   TEXT_LINE_HEIGHT_MAX,
   TEXT_LINE_HEIGHT_MIN,
   TEXT_LINE_HEIGHT_STEP,
   TEXT_STYLE_DEFAULT,
+  TEXT_TRACKING_MAX,
+  TEXT_TRACKING_MIN,
+  TEXT_TRACKING_STEP,
   textStyleOf,
   textStyleValues,
 } from './textStyle';
 
 describe('文本组件的样式', () => {
-  it('默认样式就是参数定义里的默认值：自动字体、不加粗不倾斜、黑色、靠左、行距 1.2', () => {
+  it('默认样式就是参数定义里的默认值：自动字体、不加粗不倾斜、黑色、靠左、行距 1.2、不加字距不缩进', () => {
     expect(TEXT_STYLE_DEFAULT).toEqual({
       font: '',
       bold: false,
@@ -23,6 +28,8 @@ describe('文本组件的样式', () => {
       color: '#000000',
       align: 'left',
       lineHeight: 1.2,
+      tracking: 0,
+      indent: 0,
     });
     expect(textStyleOf(componentDefaults('text'))).toEqual(TEXT_STYLE_DEFAULT);
   });
@@ -43,15 +50,26 @@ describe('文本组件的样式', () => {
       color: '#aa3300',
       align: 'right',
       lineHeight: 1.5,
+      tracking: 0,
+      indent: 0,
     });
     expect(
       textStyleOf({
         content: 'x',
         size: 12,
         color: '红色',
-        extra: { font: 5, bold: 'yes', align: 'justify', lineHeight: -1 },
+        extra: {
+          font: 5,
+          bold: 'yes',
+          align: 'justify',
+          lineHeight: -1,
+          tracking: 'x',
+          indent: -3,
+        },
       }),
     ).toEqual(TEXT_STYLE_DEFAULT);
+    const spaced = textStyleOf({ content: 'x', size: 12, extra: { tracking: -50, indent: 28.35 } });
+    expect([spaced.tracking, spaced.indent]).toEqual([-50, 28.35]);
   });
 
   it('行距的范围照参数定义，上下键一次走 0.1', () => {
@@ -59,7 +77,13 @@ describe('文本组件的样式', () => {
     expect(TEXT_LINE_HEIGHT_STEP).toBe(0.1);
   });
 
-  it('两份样式一样不一样：七项都比', () => {
+  it('字距、缩进的范围照参数定义：-200–500 千分之一字号、0–100 mm；上下键走 10 和 1 mm', () => {
+    expect([TEXT_TRACKING_MIN, TEXT_TRACKING_MAX, TEXT_TRACKING_STEP]).toEqual([-200, 500, 10]);
+    expect(TEXT_INDENT_MAX).toBeCloseTo((100 * 72) / 25.4, 9);
+    expect(TEXT_INDENT_STEP_MM).toBe(1);
+  });
+
+  it('两份样式一样不一样：九项都比', () => {
     expect(sameTextStyle(TEXT_STYLE_DEFAULT, { ...TEXT_STYLE_DEFAULT })).toBe(true);
     for (const change of [
       { font: 'Arial' },
@@ -69,6 +93,8 @@ describe('文本组件的样式', () => {
       { color: '#ff0000' },
       { align: 'center' as const },
       { lineHeight: 1.3 },
+      { tracking: 10 },
+      { indent: 10 },
     ]) {
       expect(sameTextStyle(TEXT_STYLE_DEFAULT, { ...TEXT_STYLE_DEFAULT, ...change })).toBe(false);
     }
@@ -76,7 +102,7 @@ describe('文本组件的样式', () => {
 });
 
 describe('样式换成组件参数', () => {
-  it('只放给了的项：字号、颜色在外面，字体、粗斜体、对齐、行距在 extra 里', () => {
+  it('只放给了的项：字号、颜色在外面，字体、粗斜体、对齐、行距、字距、缩进在 extra 里', () => {
     expect(textStyleValues({ size: 20 })).toEqual({ size: 20 });
     expect(textStyleValues({ color: '#ff0000' })).toEqual({ color: '#ff0000' });
     expect(textStyleValues({ font: 'Arial', bold: false })).toEqual({
@@ -85,6 +111,8 @@ describe('样式换成组件参数', () => {
     expect(textStyleValues({ align: 'center', lineHeight: 1.5 })).toEqual({
       extra: { align: 'center', lineHeight: 1.5 },
     });
+    expect(textStyleValues({ tracking: 100 })).toEqual({ extra: { tracking: 100 } });
+    expect(textStyleValues({ indent: 0 })).toEqual({ extra: { indent: 0 } });
     expect(textStyleValues({})).toEqual({});
   });
 
@@ -102,7 +130,7 @@ describe('新建文字的参数', () => {
     ]);
   });
 
-  it('不是默认值的项带上：颜色在外面，字体、粗斜体、对齐、行距在 extra 里', () => {
+  it('不是默认值的项带上：颜色在外面，字体、粗斜体、对齐、行距、字距、缩进在 extra 里', () => {
     expect(
       newTextValues('x', {
         font: '黑体',
@@ -112,12 +140,21 @@ describe('新建文字的参数', () => {
         color: '#ff0000',
         align: 'center',
         lineHeight: 1.5,
+        tracking: 200,
+        indent: 28.35,
       }),
     ).toEqual({
       content: 'x',
       size: 18,
       color: '#ff0000',
-      extra: { font: '黑体', bold: true, align: 'center', lineHeight: 1.5 },
+      extra: {
+        font: '黑体',
+        bold: true,
+        align: 'center',
+        lineHeight: 1.5,
+        tracking: 200,
+        indent: 28.35,
+      },
     });
   });
 });

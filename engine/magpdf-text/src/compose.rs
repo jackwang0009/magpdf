@@ -12,7 +12,7 @@ use crate::edit::{covering_match, covering_match_styled, load_subset_font, subse
 use crate::fontfile::{FontFace, coverage};
 use crate::fontmatch::{Candidate, Family, FontLibrary, ResolvedFont};
 use crate::shaping;
-use crate::subset::subset_face;
+use crate::subset::{space_out, subset_face};
 
 /// 生成好的文字对象，还没插进页面。
 #[derive(Debug)]
@@ -459,6 +459,16 @@ pub fn compose_runs<'doc>(
     doc: &'doc Document<'_>,
     plan: &RunPlan,
 ) -> Result<ComposedRuns<'doc>, ComposeError> {
+    compose_runs_spaced(doc, plan, 0)
+}
+
+/// 同 [`compose_runs`]，字距 `tracking`（千分之一 em）做进子集字体的字宽（[`space_out`]），`em_width` 是加过字距的
+/// （每个字都加，一行最后一个字后面那份由调用方扣掉）。
+pub fn compose_runs_spaced<'doc>(
+    doc: &'doc Document<'_>,
+    plan: &RunPlan,
+    tracking: i32,
+) -> Result<ComposedRuns<'doc>, ComposeError> {
     let glyph_of = |font: usize, c: char| {
         plan.fonts[font]
             .face
@@ -484,8 +494,9 @@ pub fn compose_runs<'doc>(
             fonts.push(None);
             continue;
         }
-        let subset = subset_face(&font.face, &glyphs, &codepoints)
+        let mut subset = subset_face(&font.face, &glyphs, &codepoints)
             .map_err(|e| ComposeError::Failed(e.to_string()))?;
+        space_out(&mut subset, tracking).map_err(|e| ComposeError::Failed(e.to_string()))?;
         fonts.push(Some(
             load_subset_font(doc, &subset).map_err(ComposeError::Failed)?,
         ));

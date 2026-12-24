@@ -54,6 +54,10 @@ pub(crate) const TAB_MARK: &str = "tab";
 /// 只在有框时起作用的文本参数（键不带 `extra.`）：没有框时不记进标记内容，改参数时也不算数。
 const BOX_PARAMS: [&str; 4] = ["boxWidth", "boxHeight", "overflow", "minSize"];
 
+/// 是 0 就等于没有的文本参数（字距、首行缩进）：是 0 时同样不记进标记内容。不用它们的组件生成的内容和加这两项之前
+/// 一个字节不差。
+const NOTHING_AT_ZERO: [&str; 2] = ["tracking", "indent"];
+
 pub(crate) const PT_PER_MM: f32 = 72.0 / 25.4;
 
 /// 生成组件失败。
@@ -577,11 +581,17 @@ impl ComponentSpec {
         self.extra_number("boxWidth").filter(|width| *width > 0.0)
     }
 
-    /// 写进标记内容的特有参数（起作用的那些）现在的值：没有框时框的几项不算，不写。
+    /// 写进标记内容的特有参数（起作用的那些）现在的值：没有框时框的几项不算，字距、首行缩进是 0 时也不算，不写。
     pub(crate) fn marked_extras(&self) -> BTreeMap<String, OwnedValue> {
         let mut extras = self.resolved_extras();
-        if self.kind == ComponentKind::Text && self.box_width().is_none() {
-            extras.retain(|key, _| !BOX_PARAMS.contains(&key.as_str()));
+        if self.kind == ComponentKind::Text {
+            if self.box_width().is_none() {
+                extras.retain(|key, _| !BOX_PARAMS.contains(&key.as_str()));
+            }
+            extras.retain(|key, value| {
+                !(NOTHING_AT_ZERO.contains(&key.as_str())
+                    && matches!(value, OwnedValue::Number(number) if *number == 0.0))
+            });
         }
         extras
     }

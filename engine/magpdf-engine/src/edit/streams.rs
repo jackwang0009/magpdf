@@ -178,6 +178,10 @@ impl Session<'_> {
     pub(super) fn reload(&mut self, page: usize) {
         self.colors.touch(page);
         self.doc.release_page(page);
+        // 重新解析以后编号按层级位置认对象，记着的“有没有被改过”下次重查
+        for id in self.ids.get(&page).into_iter().flatten() {
+            self.checked.remove(id);
+        }
     }
 }
 

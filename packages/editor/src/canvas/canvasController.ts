@@ -2643,7 +2643,7 @@ export class CanvasController {
     input.addEventListener('compositionstart', () => (composing = true));
     input.addEventListener('compositionend', () => (composing = false));
     input.addEventListener('input', () => input.removeAttribute('aria-invalid'));
-    this.guardTextCopy(input);
+    this.guardTextCopy((type, guard) => input.addEventListener(type, guard));
     input.addEventListener('keydown', (event) => {
       if (composing || event.isComposing) return;
       if (event.key === 'Escape' || event.key === 'Enter') {
@@ -2788,10 +2788,12 @@ export class CanvasController {
     const { values } = component;
     const settings = boxSettings(values);
     const written = textStyleOf(values);
+    // 有框的：字号用框里实际用的（缩小过的、放大过的）；缩进是长度，缩小字号时不缩，整个放大时跟着放大
     const style = settings
       ? {
           ...written,
           size: (component.box?.size ?? written.size) * (component.box?.scale ?? 1),
+          indent: written.indent * (component.box?.scale ?? 1),
         }
       : written;
     const original = values.content.replace(/\r\n?/g, '\n');
@@ -2801,10 +2803,11 @@ export class CanvasController {
       version: doc.snapshot.version,
       target,
       page: target.page,
-      // 有框的：框的左上角；没框的：框盖在原来的字上，第一行的基线在组件框顶往下“框顶到基线”那么远
+      // 有框的：框的左上角；没框的：框盖在原来的字上，第一行的基线在组件框顶往下“框顶到基线”那么远。没框的
+      // 外框是字的墨迹，首行缩进时每一行都缩进了，往左让回去
       anchor: settings
         ? { x: bbox.x, y: bbox.y }
-        : { x: bbox.x, y: bbox.y + engineAscentEm(original) * style.size },
+        : { x: bbox.x - style.indent, y: bbox.y + engineAscentEm(original) * style.size },
       anchorAt: settings ? 'box' : 'baseline',
       box: settings ? { width: bbox.width, height: settings.height > 0 ? bbox.height : 0 } : null,
       style,
@@ -2823,18 +2826,21 @@ export class CanvasController {
   private startBoxEdit(edit: BoxTextEdit): void {
     this.textEdit = edit;
     document.addEventListener('pointerdown', this.onTextEditOutside, true);
-    const input = edit.field.element;
+    // 监听都挂在 `field` 上：有框又有首行缩进时编辑框换成另一种元素，监听跟着挂过去
+    const { field } = edit;
     // 新建的字是用户自己写的，随便复制；改已有的组件时照文档的权限
-    if (edit.kind === 'component') this.guardTextCopy(input);
+    if (edit.kind === 'component') {
+      this.guardTextCopy((type, guard) => field.listen(type, guard));
+    }
     let composing = false;
-    input.addEventListener('compositionstart', () => (composing = true));
-    input.addEventListener('compositionend', () => (composing = false));
-    input.addEventListener('input', () => {
-      input.removeAttribute('aria-invalid');
-      input.removeAttribute('title');
+    field.listen('compositionstart', () => (composing = true));
+    field.listen('compositionend', () => (composing = false));
+    field.listen('input', () => {
+      field.element.removeAttribute('aria-invalid');
+      field.element.removeAttribute('title');
       this.layoutBox(edit);
     });
-    input.addEventListener('keydown', (event) => {
+    field.listen('keydown', (event) => {
       // 输入法选字时的回车、Esc 是输入法的：不提交，也不放弃
       if (composing || event.isComposing) return;
       if (event.key === 'Escape') {
@@ -2845,21 +2851,23 @@ export class CanvasController {
         this.submitBox(edit, false);
       }
     });
-    input.addEventListener('blur', (event) => {
+    field.listen('blur', (event) => {
       // 焦点去了选项栏的字号框：编辑框留着
       const to = event.relatedTarget;
       if (to instanceof Element && to.closest('[data-keeps-text-edit]')) return;
       this.submitBox(edit, false);
     });
     this.layoutBox(edit);
-    edit.field.focus();
+    field.focus();
   }
 
-  /** 编辑框里是页面上原有的字：文档不许复制时，在框里复制、剪切也拦下。 */
-  private guardTextCopy(input: HTMLElement): void {
+  /** 编辑框里是页面上原有的字：文档不许复制时，在框里复制、剪切也拦下。`listen` 给编辑框挂监听。 */
+  private guardTextCopy(
+    listen: (type: 'copy' | 'cut', guard: (event: Event) => void) => void,
+  ): void {
     const guard = (event: Event) => guardNativeCopy(this.store, this.documentId, event);
-    input.addEventListener('copy', guard);
-    input.addEventListener('cut', guard);
+    listen('copy', guard);
+    listen('cut', guard);
   }
 
   /** 第一行的锚点现在在屏幕上哪里（画布内的 CSS 像素）。 */
@@ -2890,8 +2898,12 @@ export class CanvasController {
   private layoutBox(edit: BoxTextEdit): void {
     if (edit.page >= this.layout.pageCount) return;
     const scale = cssPxPerPt(this.view.zoom);
-    const { font, bold, italic, size, color, align, lineHeight } = edit.style;
+    const { font, bold, italic, size, color, align, lineHeight, tracking, indent } = edit.style;
     const fontPx = size * scale;
+    // 框比缩进窄时缩进按框宽减一个字算（和引擎一样）
+    const indentPx = edit.box
+      ? Math.min(indent * scale, Math.max(0, edit.box.width * scale - fontPx))
+      : indent * scale;
     edit.field.setFormat({
       fontPx,
       linePx: fontPx * lineHeight,
@@ -2900,6 +2912,8 @@ export class CanvasController {
       bold,
       italic,
       color,
+      trackingPx: (tracking / 1000) * fontPx,
+      indentPx,
     });
     const left = this.boxAnchorScreen(edit).x + this.rulerOffset - TEXT_BOX_INSET;
     const top = this.boxContentTop(edit);

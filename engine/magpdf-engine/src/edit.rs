@@ -35,6 +35,7 @@ use crate::component::{
     BoxMarks, BuildError, ComponentKind, ComponentProblem, ComponentSpec, FIELD_NAME_MARK,
     FieldMarks, MARK, Placement, Substitution, TAB_MARK, upright_turn,
 };
+use crate::component_digest::HASH;
 use crate::image_component::{ImageAsset, ImageInfo, ImageKind, check_opacity};
 use crate::ocr_layer::{self, LayerError, OcrLayer, is_ocr_layer};
 use crate::overlay::is_backdrop;
@@ -49,6 +50,7 @@ mod dissolve;
 mod form_explode;
 mod grouping;
 mod image_edit;
+mod integrity;
 mod line_edit;
 mod repaint;
 mod seam;
@@ -137,6 +139,8 @@ pub struct ObjectSummary {
     pub locked: bool,
     /// 斜着放的条码：按页面方向单向拉长会斜（[`transforms`] 里拒绝）。
     pub tilted: bool,
+    /// 组件里的内容和生成时对不上：被别的软件改过（《私有数据格式》4.5）。
+    pub modified: bool,
 }
 
 /// 有框的文本现在排成什么样（对象摘要里，协议的 `comp.box`）。
@@ -784,6 +788,8 @@ pub struct Session<'lib> {
     source: crate::prepare::Source,
     /// 看过内容流解不解得开的页：PDFium 的页序号 → 是不是乱码。
     garbled: BTreeMap<usize, bool>,
+    /// 组件有没有被别的软件改过（见 [`integrity`]），查过的按对象编号记着。
+    checked: BTreeMap<ObjectId, integrity::Checked>,
 }
 
 impl std::fmt::Debug for Session<'_> {
@@ -865,6 +871,7 @@ impl<'lib> Session<'lib> {
             instance: INSTANCES.fetch_add(1, Ordering::Relaxed),
             source,
             garbled: BTreeMap::new(),
+            checked: BTreeMap::new(),
         }
     }
 
@@ -944,7 +951,7 @@ impl<'lib> Session<'lib> {
         // 编组的名字、锁定要看整页才知道，先把每个对象身上记的东西读出来
         let metas = page_metas(&page_obj);
         let groups = Groups::of(&metas);
-        Ok((0..count)
+        let mut summaries: Vec<ObjectSummary> = (0..count)
             .filter_map(|z| {
                 let object = page_obj.object(z)?;
                 let id = *ids.get(z)?;
@@ -955,7 +962,10 @@ impl<'lib> Session<'lib> {
                 };
                 Some(summary(id, z, &object, &view, added, &mut clips, labels))
             })
-            .collect())
+            .collect();
+        drop(page_obj);
+        self.find_modified(page, &mut summaries);
+        Ok(summaries)
     }
 
     /// 点选。`Top` 只返回最上面一个可见对象；`All` 自上而下返回光标下的全部对象。
@@ -1005,7 +1015,10 @@ impl<'lib> Session<'lib> {
                 hit.locked = groups.locks(meta);
             }
         }
-        Ok(hits.into_iter().map(|(hit, _)| hit).collect())
+        let mut hits: Vec<ObjectSummary> = hits.into_iter().map(|(hit, _)| hit).collect();
+        drop(page_obj);
+        self.find_modified(page, &mut hits);
+        Ok(hits)
     }
 
     /// 一页能不能修改原有对象（方案 2.3 的保真校验）。返回 `None` 表示可以，`Some` 是原因。
@@ -1543,10 +1556,19 @@ impl<'lib> Session<'lib> {
             slot: (page, count),
             object: Some(object),
         }];
+        // 刚生成的组件：放上去以后记校验值
+        let mut made = vec![id];
+        made.extend(
+            follow
+                .iter()
+                .flat_map(|atom| atom.changed_objects(true))
+                .copied(),
+        );
         atoms.extend(follow);
         let mut log = ChangeLog::default();
         self.apply_all(&mut atoms, &mut log)?;
         self.created.insert(id);
+        self.stamp(&made);
         self.record(label, atoms);
         Ok((id, log.finish(self.version)))
     }
@@ -2370,7 +2392,7 @@ impl<'lib> Session<'lib> {
     }
 
     /// 改组件参数：按新参数重新生成，放在原来放置的位置（锚点），编号不变。参数实际起作用的部分和现在一样时
-    /// 什么也不做。
+    /// 什么也不做；组件被别的软件改过（[`ObjectSummary::modified`]）时例外，照样重新生成。
     pub fn update_component(&mut self, id: ObjectId, spec: &ComponentSpec) -> Result<Change> {
         self.update_component_at(id, spec, None)
     }
@@ -2390,21 +2412,22 @@ impl<'lib> Session<'lib> {
         self.doc.release_pages(KEPT_PAGES);
         self.ensure_unlocked(id)?;
         let (page, z) = self.locate(id)?;
-        {
+        let same = {
             let page_obj = self.doc.keep_page(page)?;
             let object = page_obj.object(z).ok_or(EditError::NoObject(id))?;
             let current = ComponentSpec::read(&object).ok_or(EditError::NotComponent(id))?;
-            let same = current.same_effect(spec)
+            current.same_effect(spec)
                 && match at {
                     None => true,
                     Some((x, y)) => {
                         let (now_x, now_y) = Placement::of(&page_obj, &object, &current)?.anchor();
                         (now_x - x).abs() <= SAME_PLACE && (now_y - y).abs() <= SAME_PLACE
                     }
-                };
-            if same {
-                return Ok(self.unchanged());
-            }
+                }
+        };
+        // 参数、位置都没变：只有被别的软件改过的要照样重新生成
+        if same && !self.is_modified(id)? {
+            return Ok(self.unchanged());
         }
         if !self.created.contains(&id)
             && let Some(reason) = self.check_fidelity(page)?
@@ -2432,9 +2455,21 @@ impl<'lib> Session<'lib> {
         if let Some(vars) = spec.serial_vars() {
             atoms.extend(self.follow_serial(page, Some(z), &vars)?);
         }
+        let made: Vec<ObjectId> = atoms
+            .iter()
+            .flat_map(|atom| atom.changed_objects(true))
+            .copied()
+            .collect();
         let mut log = ChangeLog::default();
         self.apply_all(&mut atoms, &mut log)?;
-        self.record(format!("改{}参数", spec.kind.display_name()), atoms);
+        self.stamp(&made);
+        let name = spec.kind.display_name();
+        let label = if same {
+            format!("重新生成{name}")
+        } else {
+            format!("改{name}参数")
+        };
+        self.record(label, atoms);
         Ok(log.finish(self.version))
     }
 
@@ -2640,6 +2675,8 @@ impl<'lib> Session<'lib> {
         check: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<Change> {
         let mut log = ChangeLog::default();
+        // 改色会让直接画在页面上的组件对不上校验值，原来对得上的改完跟着重记
+        let restamp = self.restampable(&atoms);
         // 命令是原子的：有一步失败就把已经做了的几步撤回去。
         self.apply_all(&mut atoms, &mut log)?;
         if let Err(err) = check(self) {
@@ -2647,6 +2684,7 @@ impl<'lib> Session<'lib> {
             return Err(err);
         }
         let label = label.replace("{n}", &atoms.len().to_string());
+        self.restamp(&restamp, &mut atoms);
         self.record(label, atoms);
         Ok(log.finish(self.version))
     }
@@ -2751,6 +2789,14 @@ impl<'lib> Session<'lib> {
             self.ensure_writable(atom)?;
         }
         self.prepare_streams(atom, forward)?;
+        // 对象换掉、改色、改了校验值：查过有没有被改过的结果作废
+        if let Atom::Replace { id, .. }
+        | Atom::Reshape { id, .. }
+        | Atom::Fill { id, .. }
+        | Atom::Mark { id, key: HASH, .. } = atom
+        {
+            self.checked.remove(id);
+        }
         match atom {
             Atom::Transform {
                 id,
@@ -2927,8 +2973,11 @@ impl<'lib> Session<'lib> {
                     object.mark_modified()?;
                     Ok(object.bounds())
                 })?;
-                log.page(page).modified.push(*id);
-                log.painted(page, bounds);
+                // 只换校验值画面不变，和它记在一步里的改色已经报过这个对象
+                if *key != HASH {
+                    log.page(page).modified.push(*id);
+                    log.painted(page, bounds);
+                }
             }
             Atom::Reorder {
                 page,
@@ -3659,6 +3708,7 @@ fn summary(
         groups: groups.info(meta),
         locked: groups.locks(meta),
         tilted,
+        modified: false,
     }
 }
 

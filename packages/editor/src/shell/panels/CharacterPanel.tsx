@@ -9,6 +9,7 @@ import {
   styleAfterFontChange,
 } from '../../document/fontMatch';
 import { mockStyle } from '../../document/mockStyle';
+import { TEXT_TRACKING_MAX, TEXT_TRACKING_MIN, TEXT_TRACKING_STEP } from '../../document/textStyle';
 import { format, t } from '../../i18n';
 import { editorStore, useEditorStore } from '../../store/editorStore';
 import { useEditorHost } from '../editorHost';
@@ -29,7 +30,7 @@ type TextObjectTarget = Extract<TextTarget, { kind: 'text' }>;
 
 /**
  * 字符面板（方案 8.5）：选中一个“文本”组件或一个原有文字时，改它的字体、粗体斜体、字号、颜色；
- * 文字工具开着、什么也没选时，改的是新建文字用的样式。字距引擎没有，这次不做。
+ * 文字工具开着、什么也没选时，改的是新建文字用的样式。字距只有文本组件和新建文字能改，原有文字的灰着。
  * 每改一样发一次命令（一步撤销）；引擎不收时控件退回原来的值，原因写在状态栏上。
  */
 export function CharacterPanel() {
@@ -76,6 +77,11 @@ interface CharacterFormProps {
   readonly styleLocked?: string | undefined;
   readonly size: number;
   readonly validateSize: (size: number) => string | null;
+  /** 字距（字号的千分之一）；原有文字读不出来，框是空的 */
+  readonly tracking: number | null;
+  /** 字距不能改的原因（原有文字）：框灰着，下面写这句话 */
+  readonly trackingNote?: string | undefined;
+  readonly validateTracking: (tracking: number) => string | null;
   /** `#rrggbb`；没有填充色时是空字符串 */
   readonly color: string;
   readonly colorDisabled?: boolean | undefined;
@@ -91,6 +97,7 @@ interface CharacterFormProps {
   readonly onBold: () => void;
   readonly onItalic: () => void;
   readonly onSize: (size: number) => void;
+  readonly onTracking: (tracking: number) => void;
   readonly onColor: (color: string) => void;
 }
 
@@ -167,6 +174,27 @@ function CharacterForm(props: CharacterFormProps) {
         onCommit={props.onSize}
         {...(onFinish ? { onFinish } : {})}
       />
+      <span className="mg-props-label">{t.character.tracking}</span>
+      <StyleNumberField
+        label={t.character.tracking}
+        value={props.tracking}
+        min={TEXT_TRACKING_MIN}
+        max={TEXT_TRACKING_MAX}
+        step={TEXT_TRACKING_STEP}
+        unit={t.character.trackingUnit}
+        disabled={disabled || props.trackingNote !== undefined}
+        live={forNewText}
+        keepsTextEdit={forNewText}
+        validate={props.validateTracking}
+        onCommit={props.onTracking}
+        {...(onFinish ? { onFinish } : {})}
+      />
+      {props.trackingNote ? (
+        <>
+          <span />
+          <p className="mg-props-hint mg-tracking-note">{props.trackingNote}</p>
+        </>
+      ) : null}
       <span className="mg-props-label">{t.character.color}</span>
       <ColorInput
         label={t.character.color}
@@ -185,6 +213,15 @@ function checkSizeRange(size: number): string | null {
   return Number.isFinite(size) && size >= TEXT_SIZE_MIN && size <= TEXT_SIZE_MAX
     ? null
     : format(t.character.sizeRange, { min: TEXT_SIZE_MIN, max: TEXT_SIZE_MAX });
+}
+
+/** 字距的范围说明（新建文字的样式用；文本组件用参数定义里的检查）。 */
+function checkTrackingRange(tracking: number): string | null {
+  return Number.isInteger(tracking) &&
+    tracking >= TEXT_TRACKING_MIN &&
+    tracking <= TEXT_TRACKING_MAX
+    ? null
+    : format(t.character.trackingRange, { min: TEXT_TRACKING_MIN, max: TEXT_TRACKING_MAX });
 }
 
 // ---- (a) 选中一个“文本”组件 ----
@@ -221,6 +258,13 @@ function ComponentCharacter({ target }: { readonly target: ComponentTarget }) {
         validateSize={(size) =>
           checkComponent('text', { ...component.values, size })?.message ?? null
         }
+        tracking={shown.tracking}
+        validateTracking={(tracking) =>
+          checkComponent('text', {
+            ...component.values,
+            extra: { ...component.values.extra, tracking },
+          })?.message ?? null
+        }
         color={shown.color}
         disabled={frozen}
         disabledReason={frozen ? (blockedReason ?? t.overlayOnly.properties) : undefined}
@@ -236,6 +280,7 @@ function ComponentCharacter({ target }: { readonly target: ComponentTarget }) {
         onBold={() => apply({ bold: !shown.bold })}
         onItalic={() => apply({ italic: !shown.italic })}
         onSize={(size) => apply({ size })}
+        onTracking={(tracking) => apply({ tracking })}
         onColor={(color) => apply({ color })}
       />
     </PanelFrame>
@@ -418,6 +463,10 @@ function TextObjectCharacter({ target }: { readonly target: TextObjectTarget }) 
         styleLocked={current.font || locked ? undefined : t.character.styleUnknown}
         size={size}
         validateSize={checkSizeRange}
+        tracking={null}
+        // 整块都改不了时（锁定、引擎说不能编辑），下面已经写了原因，不用再单说字距
+        trackingNote={locked ? undefined : t.character.trackingTextObject}
+        validateTracking={checkTrackingRange}
         color={color}
         colorDisabled={fillNow === null && alive?.color === undefined}
         disabled={locked}
@@ -427,6 +476,7 @@ function TextObjectCharacter({ target }: { readonly target: TextObjectTarget }) 
         onBold={() => toggle('bold')}
         onItalic={() => toggle('italic')}
         onSize={(next) => changeFont({ size: next })}
+        onTracking={() => undefined}
         onColor={changeColor}
       />
       {reason && locked && !frozen ? <p className="mg-props-hint">{reason}</p> : null}
@@ -442,6 +492,7 @@ function NewTextCharacter() {
   const italic = useEditorStore((state) => state.textItalic);
   const size = useEditorStore((state) => state.textSize);
   const color = useEditorStore((state) => state.textColor);
+  const tracking = useEditorStore((state) => state.textTracking);
   const setTextStyle = useEditorStore((state) => state.setTextStyle);
   const setTextSize = useEditorStore((state) => state.setTextSize);
   const fonts = useSystemFonts();
@@ -460,6 +511,8 @@ function NewTextCharacter() {
         canItalic={!known || known.italic}
         size={size}
         validateSize={checkSizeRange}
+        tracking={tracking}
+        validateTracking={checkTrackingRange}
         color={color}
         disabled={false}
         forNewText
@@ -473,6 +526,7 @@ function NewTextCharacter() {
         onBold={() => setTextStyle({ bold: !bold })}
         onItalic={() => setTextStyle({ italic: !italic })}
         onSize={setTextSize}
+        onTracking={(next) => setTextStyle({ tracking: next })}
         onColor={(next) => setTextStyle({ color: next })}
       />
       <p className="mg-props-hint">{t.character.newTextNote}</p>

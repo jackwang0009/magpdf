@@ -311,11 +311,38 @@ describe('编辑器状态：文字工具', () => {
       color: '#c00000',
       align: 'right',
       lineHeight: 1.5,
+      tracking: 0,
+      indent: 0,
     });
     // 只改一项，别的不动；字体改回“自动”
     store.getState().setTextStyle({ font: '' });
     expect(store.getState().textFont).toBe('');
     expect(store.getState().textBold).toBe(true);
+  });
+
+  it('字距、首行缩进：记着改过的；字距不是 -200–500 的整数、缩进不在 0–100 mm 里的不收', () => {
+    const store = createEditorStore();
+    const mm100 = (100 * 72) / 25.4;
+    store.getState().setTextStyle({ tracking: -200, indent: mm100 });
+    expect([store.getState().textTracking, store.getState().textIndent]).toEqual([-200, mm100]);
+    store.getState().setTextStyle({ tracking: 500, indent: 0 });
+    expect([store.getState().textTracking, store.getState().textIndent]).toEqual([500, 0]);
+    for (const bad of [
+      { tracking: -201 },
+      { tracking: 501 },
+      { tracking: 1.5 },
+      { tracking: Number.NaN },
+      { indent: -1 },
+      { indent: mm100 + 1 },
+      { indent: Number.NaN },
+    ]) {
+      store.getState().setTextStyle(bad);
+      expect([store.getState().textTracking, store.getState().textIndent]).toEqual([500, 0]);
+    }
+    let notified = 0;
+    store.subscribe(() => notified++);
+    store.getState().setTextStyle({ tracking: 500, indent: 0 });
+    expect(notified).toBe(0);
   });
 
   it('新建文字的样式不合法的不收：颜色不是 #RRGGBB、行距超出 0.8–3、字体名太长', () => {

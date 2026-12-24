@@ -1395,6 +1395,25 @@ describe('EngineSession：字体和字号（字符面板）', () => {
     expect(object(id).component?.substituted).toBeUndefined();
   });
 
+  it('组件被别的软件改过：对象列表带 modified；comp.update 什么都不改也重新生成，之后没有了', async () => {
+    const { engine, session, open, object } = setup();
+    open.push(engine.open('提单.pdf', fourPages()));
+    engine.page(1, 20).objects.push({
+      id: 90,
+      kind: 'form',
+      bbox: [30, 396, 130, 416],
+      comp: { type: 'text', params: { content: '收货人', size: 12 }, modified: true },
+    });
+    await session.attach();
+    await flush();
+    expect(object('p0-90').component?.modified).toBe(true);
+
+    session.documentEditor('engine-1')!.updateComponent('p0-90', {});
+    await flush();
+    expect(object('p0-90').component?.modified).toBeUndefined();
+    expect(object('p0-90').component?.values).toEqual({ content: '收货人', size: 12 });
+  });
+
   it('置入文字时引擎不收字体：原因交给 feedback，不弹框，页上没有多出对象', async () => {
     const { editor, objects, notices } = await attached();
     const failures: string[] = [];

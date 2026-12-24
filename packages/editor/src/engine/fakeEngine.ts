@@ -179,8 +179,16 @@ export interface FakeObject {
   /** `[left, bottom, right, top]`；null 表示引擎给不出包围盒 */
   bbox: UserBox | null;
   readonly pickable?: boolean;
-  /** 置入的组件。假引擎里组件都是这次会话新加的。`field` 是字段名和填写顺序 */
-  comp?: { readonly type: string; params: ComponentValues; readonly field?: FieldInfo };
+  /**
+   * 置入的组件。假引擎里组件都是这次会话新加的。`field` 是字段名和填写顺序，`modified` 是内容被别的软件改过
+   * （`comp.update` 重新生成以后没有了）
+   */
+  comp?: {
+    readonly type: string;
+    params: ComponentValues;
+    readonly field?: FieldInfo;
+    readonly modified?: boolean;
+  };
   /** 置入的图片、图片印章、签名。和组件一样算这次会话新加的 */
   image?: ImageInfo;
   /**
@@ -1131,6 +1139,7 @@ export class FakeEngine {
               ...substitutionOf(object.comp),
               ...textBoxOf(object),
               ...(object.comp.field ? { field: { ...object.comp.field } } : {}),
+              ...(object.comp.modified ? { modified: true } : {}),
             },
           }
         : {}),
@@ -2732,15 +2741,13 @@ export class FakeEngine {
     checkComponent(after.type, after.params);
     const bbox = object.bbox;
     const moved = movedBox(bbox, before, after.params, params.at);
-    // 参数、位置都没变：什么也不做，不产生历史记录
-    if (
+    const same =
       JSON.stringify(after.params) === JSON.stringify(before.params) &&
-      JSON.stringify(moved) === JSON.stringify(bbox)
-    ) {
-      return { version: document.version };
-    }
+      JSON.stringify(moved) === JSON.stringify(bbox);
+    // 参数、位置都没变：什么也不做，不产生历史记录；被别的软件改过的照样重新生成
+    if (same && !before.modified) return { version: document.version };
     return this.commit(document, {
-      label: '改组件参数',
+      label: same ? '重新生成组件' : '改组件参数',
       pages: [index],
       forward: () => {
         object.comp = after;

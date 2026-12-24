@@ -9,6 +9,7 @@ pub mod builtin;
 pub mod calibration;
 mod checkbox;
 pub mod component;
+mod component_digest;
 mod date_component;
 mod deleted_refs;
 pub mod edit;
@@ -39,6 +40,8 @@ mod text_component;
 mod text_font_tests;
 #[cfg(test)]
 mod text_line_tests;
+#[cfg(test)]
+mod text_spacing_tests;
 mod text_stamp;
 
 /// 同一进程只能有一个 PDFium `Library`。所有用到它的测试都先拿这把锁。

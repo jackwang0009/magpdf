@@ -14,12 +14,20 @@
 //!   的最下面，带底图的标记，还是锁定的底图，打印不出来。
 //! - 结果是一份新文档，模板不动。
 
+use std::collections::BTreeMap;
+
 use magpdf_components::params::{self, MAX_BATCH};
 use magpdf_components::template::{self, Vars};
+use magpdf_content::PdfDocument;
+use magpdf_content::pdf::encode_flate;
+use magpdf_content::pdf::object::{PdfObject, PdfStreamRef};
 use magpdf_content::pdf::overlay::{MARK, OverlayLayerError, ROLE, register};
+use magpdf_content::pdf::pages::{Contents, walk_pages};
+use magpdf_content::pdf::writer::IncrementalWriter;
 use pdfium_sys::{Document, Library, Matrix, Page, Rect, SaveFlags};
 
-use crate::component::{BuildError, ComponentKind, ComponentSpec, OwnedValue, Placement};
+use crate::component::{self, BuildError, ComponentKind, ComponentSpec, OwnedValue, Placement};
+use crate::component_digest::{Digester, HASH};
 use crate::edit::LayerCopy;
 use crate::overlay::is_backdrop;
 
@@ -406,11 +414,13 @@ pub fn generate(
                 _ => Ok(None),
             })
             .collect::<Result<Vec<_>, _>>()?;
+        // 随序号重新生成的组件：(这一批里的页序号, 层级序号)。校验值先记占位值，整批做完换成算出来的
+        let mut made = Vec::new();
         for k in first..last {
             let n = batch.number(k);
             for ((template, fixed), beneath) in prepared.iter().zip(&fixed).zip(&beneath) {
-                let page =
-                    chunk.add_blank_page(chunk.page_count(), template.width, template.height)?;
+                let index = chunk.page_count();
+                let page = chunk.add_blank_page(index, template.width, template.height)?;
                 if let Some(beneath) = beneath {
                     let mut form = beneath.new_form()?;
                     form.as_object()
@@ -430,7 +440,15 @@ pub fn generate(
                         object.as_object().transform(template.matrix)?;
                     }
                     layers.apply(&chunk, &object.as_object())?;
-                    page.attach(&mut object, page.object_count())?;
+                    object.as_object().set_mark_string(
+                        &chunk,
+                        component::MARK,
+                        HASH,
+                        &placeholder(made.len()),
+                    )?;
+                    let z = page.object_count();
+                    page.attach(&mut object, z)?;
+                    made.push((index, z));
                 }
                 page.generate_content()?;
             }
@@ -438,9 +456,10 @@ pub fn generate(
                 return Err(BatchError::Cancelled);
             }
         }
+        let stamped = stamp(lib, &chunk, &made)?;
         // 整批一次导入：这一批共用的字体、固定内容只复制一份
         let pages: Vec<usize> = (0..chunk.page_count()).collect();
-        out.import_pages(&chunk, &pages)?;
+        out.import_pages(stamped.as_ref().unwrap_or(&chunk), &pages)?;
         first = last;
     }
     let bytes = out.save_to_vec(SaveFlags::NO_INCREMENTAL)?;
@@ -449,6 +468,116 @@ pub fn generate(
         bytes: register(&bytes)?.unwrap_or(bytes),
         pages: out.page_count(),
     })
+}
+
+/// 第 `slot` 个组件的占位校验值：和真的一样长（32 个字节），以 `?` 开头，不会和真的混。
+fn placeholder(slot: usize) -> String {
+    format!("?{slot:031}")
+}
+
+/// 给这一批里随序号重新生成的组件记校验值（《私有数据格式》4.5）。`made` 按占位值的序号排：(页序号, 层级序号)。
+///
+/// 这些组件生成内容流之前记的是占位值。整批存一次，按存出来的内容算，再把内容流里的占位值换成算出来的，返回
+/// 换好以后重新打开的这一批；没有要记的（或者写不进去、已经在原来的文档上去掉了占位值）是 `None`。不在原来的
+/// 文档上改完让 PDFium 重写：重写一页要花的时间和这一批的页数成正比（见 [`PAGES_PER_CHUNK`]），比生成本身还慢
+/// 几倍。
+fn stamp<'lib>(
+    lib: &'lib Library,
+    chunk: &Document<'lib>,
+    made: &[(usize, usize)],
+) -> Result<Option<Document<'lib>>, BatchError> {
+    if made.is_empty() {
+        return Ok(None);
+    }
+    let bytes = chunk.save_to_vec(SaveFlags::NO_INCREMENTAL)?;
+    // 页序号 → (占位值的序号, 层级序号)
+    let mut pages: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+    for (slot, &(page, z)) in made.iter().enumerate() {
+        pages.entry(page).or_default().push((slot, z));
+    }
+    let mut digests = vec![None; made.len()];
+    if let Some(digester) = Digester::new(bytes.clone()) {
+        for (&index, list) in &pages {
+            let count = chunk.page(index)?.object_count();
+            let zs: Vec<usize> = list.iter().map(|&(_, z)| z).collect();
+            for (&(slot, _), digest) in list.iter().zip(digester.page(index, count, &zs)) {
+                if let Some(entry) = digests.get_mut(slot) {
+                    *entry = digest;
+                }
+            }
+        }
+    }
+    if let Some(filled) = fill_hashes(bytes, &digests) {
+        return Ok(Some(Document::load_bytes(lib, filled, None)?));
+    }
+    // 自己存出来的读不了（不应当发生）：去掉占位值，这一批的组件不记校验值
+    tracing::warn!("批量生成的组件校验值写不进去");
+    for (&index, list) in &pages {
+        let page = chunk.page(index)?;
+        for &(_, z) in list {
+            if let Some(object) = page.object(z) {
+                object.remove_mark_param(component::MARK, HASH)?;
+                object.mark_modified()?;
+            }
+        }
+        page.generate_content()?;
+    }
+    Ok(None)
+}
+
+/// 把内容流里的占位值（[`placeholder`]）换成 `digests` 里按序号对应的；算不出来的把 `/hash(…)` 整项换成空格。
+/// 读不了、占位值没找全时是 `None`。
+fn fill_hashes(bytes: Vec<u8>, digests: &[Option<String>]) -> Option<Vec<u8>> {
+    const KEY: &[u8] = b"/hash(?";
+    let doc = PdfDocument::load(bytes).ok()?;
+    let mut writer = IncrementalWriter::new(&doc);
+    let mut found = 0;
+    for page in walk_pages(&doc).into_iter().flatten() {
+        let streams = match page.contents {
+            Contents::Single(number) => vec![number],
+            Contents::Array(items) => items.into_iter().flatten().collect(),
+            Contents::None => Vec::new(),
+        };
+        for number in streams {
+            let PdfObject::Stream(stream) = doc.object(number)? else {
+                continue;
+            };
+            let mut content = doc.decode_stream(&stream);
+            let at: Vec<usize> = content
+                .windows(KEY.len())
+                .enumerate()
+                .filter_map(|(at, window)| (window == KEY).then_some(at))
+                .collect();
+            if at.is_empty() {
+                continue;
+            }
+            for start in at {
+                // `/hash(` 后面是 32 个字节的占位值和 `)`
+                let value = start + 6..start + 38;
+                let slot: usize = std::str::from_utf8(content.get(value.start + 1..value.end)?)
+                    .ok()?
+                    .parse()
+                    .ok()?;
+                match digests.get(slot)? {
+                    Some(digest) => content.get_mut(value)?.copy_from_slice(digest.as_bytes()),
+                    None => content.get_mut(start..value.end + 1)?.fill(b' '),
+                }
+                found += 1;
+            }
+            let mut dict = stream.dict.clone();
+            dict.remove(b"DecodeParms");
+            dict.set(b"Filter", PdfObject::Name(b"FlateDecode".to_vec()));
+            let data = encode_flate(&content);
+            dict.set(b"Length", PdfObject::Int(i64::try_from(data.len()).ok()?));
+            let stream = PdfStreamRef {
+                dict,
+                data,
+                span: (0, 0),
+            };
+            writer.replace(number, PdfObject::Stream(stream)).ok()?;
+        }
+    }
+    (found == digests.len()).then(|| writer.finish().ok())?
 }
 
 fn build_error(error: BuildError) -> BatchError {

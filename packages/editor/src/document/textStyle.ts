@@ -4,8 +4,8 @@ import { TEXT_SIZE_DEFAULT } from './components';
 import type { ComponentValues } from './components';
 
 /**
- * 文本组件的样式：字体、粗体、斜体、字号、颜色、对齐、行距。字符面板、段落面板、选项栏改的是这几项；
- * 文字工具新建文字的样式也是这几项（放在 store 里）。没给的项用参数定义里的默认值，和引擎一样。
+ * 文本组件的样式：字体、粗体、斜体、字号、颜色、对齐、行距、字距、首行缩进。字符面板、段落面板、选项栏改的是
+ * 这几项；文字工具新建文字的样式也是这几项（放在 store 里）。没给的项用参数定义里的默认值，和引擎一样。
  */
 export type TextAlign = 'left' | 'center' | 'right';
 
@@ -21,6 +21,10 @@ export interface TextStyle {
   readonly align: TextAlign;
   /** 行距，字号的倍数 */
   readonly lineHeight: number;
+  /** 字距，字号的千分之一（整数），负数是挤紧 */
+  readonly tracking: number;
+  /** 首行缩进（pt）：手动换行分出来的每一段的第一行右移 */
+  readonly indent: number;
 }
 
 function defaultOf(key: string): ParamValue | undefined {
@@ -51,6 +55,19 @@ export const TEXT_LINE_HEIGHT_MAX = lineHeightParam?.max ?? 3;
 /** 段落面板里行距框按上下键一次走多少。 */
 export const TEXT_LINE_HEIGHT_STEP = 0.1;
 
+const trackingParam = componentDef('text')?.params.find((param) => param.key === 'extra.tracking');
+/** 字距的范围（字号的千分之一）。 */
+export const TEXT_TRACKING_MIN = trackingParam?.min ?? -200;
+export const TEXT_TRACKING_MAX = trackingParam?.max ?? 500;
+/** 字符面板里字距框按上下键一次走多少。 */
+export const TEXT_TRACKING_STEP = 10;
+
+const indentParam = componentDef('text')?.params.find((param) => param.key === 'extra.indent');
+/** 首行缩进最大多少（pt），最小是 0。 */
+export const TEXT_INDENT_MAX = indentParam?.max ?? (100 * 72) / 25.4;
+/** 段落面板里首行缩进框按上下键一次走多少（mm）。 */
+export const TEXT_INDENT_STEP_MM = 1;
+
 /** 字体名最长多少个字（参数定义里 `extra.font` 的上限）。 */
 export const TEXT_FONT_MAX_CHARS =
   componentDef('text')?.params.find((param) => param.key === 'extra.font')?.maxChars ?? 100;
@@ -64,6 +81,8 @@ export const TEXT_STYLE_DEFAULT: TextStyle = {
   color: colorDefault(),
   align: 'left',
   lineHeight: numberDefault('extra.lineHeight', 1.2),
+  tracking: numberDefault('extra.tracking', 0),
+  indent: numberDefault('extra.indent', 0),
 };
 
 /** 文本组件现在的样式：参数里给了的用给了的，没给的（或者写得不对的）用默认值。 */
@@ -73,6 +92,8 @@ export function textStyleOf(values: ComponentValues): TextStyle {
   const italic = readParam(values, 'extra.italic');
   const align = readParam(values, 'extra.align');
   const lineHeight = readParam(values, 'extra.lineHeight');
+  const tracking = readParam(values, 'extra.tracking');
+  const indent = readParam(values, 'extra.indent');
   return {
     font: typeof font === 'string' ? font.trim() : TEXT_STYLE_DEFAULT.font,
     bold: typeof bold === 'boolean' ? bold : TEXT_STYLE_DEFAULT.bold,
@@ -84,6 +105,14 @@ export function textStyleOf(values: ComponentValues): TextStyle {
       typeof lineHeight === 'number' && Number.isFinite(lineHeight) && lineHeight > 0
         ? lineHeight
         : TEXT_STYLE_DEFAULT.lineHeight,
+    tracking:
+      typeof tracking === 'number' && Number.isFinite(tracking)
+        ? Math.round(tracking)
+        : TEXT_STYLE_DEFAULT.tracking,
+    indent:
+      typeof indent === 'number' && Number.isFinite(indent) && indent > 0
+        ? indent
+        : TEXT_STYLE_DEFAULT.indent,
   };
 }
 
@@ -96,13 +125,15 @@ export function sameTextStyle(a: TextStyle, b: TextStyle): boolean {
     a.size === b.size &&
     a.color === b.color &&
     a.align === b.align &&
-    a.lineHeight === b.lineHeight
+    a.lineHeight === b.lineHeight &&
+    a.tracking === b.tracking &&
+    a.indent === b.indent
   );
 }
 
 /**
- * 样式里要改的几项换成 `comp.update` 的参数（只放给了的项）。`font`、`bold`、`italic`、`align`、`lineHeight`
- * 在 `extra` 里，`size`、`color` 在外面。
+ * 样式里要改的几项换成 `comp.update` 的参数（只放给了的项）。`font`、`bold`、`italic`、`align`、`lineHeight`、
+ * `tracking`、`indent` 在 `extra` 里，`size`、`color` 在外面。
  */
 export function textStyleValues(patch: Partial<TextStyle>): Partial<ComponentValues> {
   const extra: Record<string, ParamValue> = {};
@@ -111,6 +142,8 @@ export function textStyleValues(patch: Partial<TextStyle>): Partial<ComponentVal
   if (patch.italic !== undefined) extra.italic = patch.italic;
   if (patch.align !== undefined) extra.align = patch.align;
   if (patch.lineHeight !== undefined) extra.lineHeight = patch.lineHeight;
+  if (patch.tracking !== undefined) extra.tracking = patch.tracking;
+  if (patch.indent !== undefined) extra.indent = patch.indent;
   return {
     ...(patch.size !== undefined ? { size: patch.size } : {}),
     ...(patch.color !== undefined ? { color: patch.color } : {}),
@@ -129,6 +162,8 @@ export function newTextValues(content: string, style: TextStyle): ComponentValue
   if (style.italic !== TEXT_STYLE_DEFAULT.italic) extra.italic = style.italic;
   if (style.align !== TEXT_STYLE_DEFAULT.align) extra.align = style.align;
   if (style.lineHeight !== TEXT_STYLE_DEFAULT.lineHeight) extra.lineHeight = style.lineHeight;
+  if (style.tracking !== TEXT_STYLE_DEFAULT.tracking) extra.tracking = style.tracking;
+  if (style.indent !== TEXT_STYLE_DEFAULT.indent) extra.indent = style.indent;
   return {
     content,
     size: style.size,

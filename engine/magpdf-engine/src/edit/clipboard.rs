@@ -377,6 +377,12 @@ impl Session<'_> {
                 object: Some(object),
             });
         }
+        // 跟着序号重新生成的组件要重记校验值；粘过来的照原样带着原来的
+        let regenerated: Vec<ObjectId> = follow
+            .iter()
+            .flat_map(|atom| atom.changed_objects(true))
+            .copied()
+            .collect();
         // 先记成新加的：撤回时就不会把页面当成改原有内容来理顺（见 `Session::prepare_streams`）
         self.created.extend(ids.iter().copied());
         let mut log = ChangeLog::default();
@@ -402,6 +408,7 @@ impl Session<'_> {
             return done.map(|_| None);
         }
         self.reload(page);
+        self.stamp(&regenerated);
         // 资源是按份复制过来的，存盘时把内容相同的并起来
         self.copied_resources = true;
         self.record(format!("{label} {} 个对象", clip.count), atoms);
