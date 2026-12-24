@@ -527,6 +527,9 @@ export async function canvasIdle(page, timeout = 15_000) {
     () => {
       const controller = window.__magpdf?.controller();
       if (!controller) return false;
+      // 刚切过来的标签页有一两帧画布还是 0×0（机器忙时碰得到），这时点下去会落空
+      const canvas = controller.container.querySelector('.mg-canvas-gl');
+      if (!canvas || canvas.getBoundingClientRect().width === 0) return false;
       const { inFlight, queued } = controller.scheduler;
       return controller.upToDate && inFlight === 0 && queued === 0;
     },
