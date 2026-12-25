@@ -272,6 +272,8 @@ impl Session<'_> {
     /// 把样式改到对象上，记成一步撤销：路径换上从第二份解析里取出来改好的副本（撤销换回原来那个）；
     /// 改填充色时别的对象（文字、组件……）照原来的办法改颜色（只能记 RGB，别的颜色换成看到的颜色）。
     pub(super) fn restyle(&mut self, ids: &[ObjectId], what: Restyle) -> Result<Change> {
+        // 太新的组件不能改样子（《私有数据格式》第 8 节）
+        self.ensure_not_too_new(ids)?;
         let targets = self.targets(ids)?;
         // 颜色先核对、算出看起来的样子，再动手
         let dye = match what.other() {

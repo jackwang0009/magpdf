@@ -187,6 +187,8 @@ error_codes! {
     /// 《接口协议》第 8 节里还没有这个码：内容组（Form XObject）不能拆开，`message` 是给用户看的原因。
     FormNotExplodable = 4004, "E_FORM_NOT_EXPLODABLE", "内容组不能拆开";
     CompInvalid = 5001, "E_COMP_INVALID", "组件参数不合法";
+    /// 组件是更新版本的 MagPDF 做的（[`ComponentInfo::too_new`]），这一版改不了它的参数。
+    CompTooNew = 5002, "E_COMP_TOO_NEW", "这个组件是用更新版本的 MagPDF 做的，需要更新软件才能修改";
     /// 主进程的印章库命令用：设了密码的印章没给密码，或者密码不对。
     SealPassword = 5003, "E_SEAL_PASSWORD", "印章密码错误";
     // 6xxx 是打印（《接口协议》第 8 节）：主进程的打印命令用，任务进程里的失败走 `job.failed`
@@ -261,6 +263,9 @@ names! {
         OBJ_EXPORT_IMAGE = "obj.exportImage";
         /// 不在《接口协议》第 6 节里：点到的文字对象所在的一行（按整行改字用）。只读，参数见 [`TextLineParams`]。
         TEXT_LINE = "text.line";
+        /// 把文字改成这样会有哪些字换字体（《交互设计》3.2，编辑框旁边的提示用），参数见 [`TextCheckTextParams`]，
+        /// 返回 [`TextCheckTextResult`]。只读：不改文档，不往文档里加字体。
+        TEXT_CHECK_TEXT = "text.checkText";
         /// 一页原有文字里校验位不对的箱号、空运单号（方案 11.3），参数见 [`TextCheckNumbersParams`]，返回
         /// [`WrongNumbers`]。只读。
         TEXT_CHECK_NUMBERS = "text.checkNumbers";
@@ -296,6 +301,8 @@ names! {
         EDIT_GROUP = "edit.group";
         /// 去掉几个对象最外层的编组，参数见 [`EditUngroupParams`]，返回 [`EditResult`]。
         EDIT_UNGROUP = "edit.ungroup";
+        /// 把几个对象拖进、拖出编组，同时放到指定的层级，算一步撤销，参数见 [`EditRegroupParams`]，返回 [`EditResult`]。
+        EDIT_REGROUP = "edit.regroup";
         /// 给对象或者编组起名字、锁定，参数见 [`EditSetMetaParams`]，返回 [`EditResult`]。
         EDIT_SET_META = "edit.setMeta";
         /// 不在《接口协议》第 6 节里：原型用它代替 `edit.enterForm`。
@@ -1490,6 +1497,12 @@ pub struct ComponentInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub modified: Option<bool>,
+    /// 组件是更新版本的 MagPDF 做的（《文件私有数据格式规范》第 8 节）为 true，否则省略：能整体移动、删除、复制，
+    /// 参数只读（`comp.update` 报 `E_COMP_TOO_NEW`），`params` 是按这一版认得的键读出来的，只供显示；这时不给
+    /// `modified`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub too_new: Option<bool>,
 }
 
 /// 有框的文本现在排成什么样（[`ComponentInfo::text_box`]）。这时 [`ObjectSummary::bbox`] 是框，不是字的墨迹。
@@ -2036,6 +2049,39 @@ pub struct EditSetTextResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub substitute_font: Option<String>,
+}
+
+/// `text.checkText` 的参数，含义和 `edit.setText` 的一样。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct TextCheckTextParams {
+    pub doc_id: u32,
+    pub id: u64,
+    pub text: String,
+    /// 改的范围，不给就是 `object`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub scope: Option<TextScope>,
+}
+
+/// `text.checkText` 的返回值：照 `edit.setText` 的规矩算出来的，但是什么也没改。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct TextCheckTextResult {
+    /// 会换字体的字（不含空白），不重复，按出现的先后；没有时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub substituted: Option<String>,
+    /// 第一个换了字体的字用的字体（给用户看的名字，像“宋体”）；没有字换字体时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub substitute_font: Option<String>,
+    /// 这样改会被拒绝时的原因，可以直接显示；这时上面两项省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub blocked: Option<String>,
 }
 
 /// 选定的一款字体：族名加粗细、斜体。族名是 [`SystemFont::family`] 或它的别名，不分大小写。
@@ -2683,6 +2729,23 @@ pub struct EditUngroupParams {
     pub base_version: u32,
     /// 去掉这些对象各自最外层的编组。整组都去掉，不用把一组里的对象写全。
     pub ids: Vec<u64>,
+}
+
+/// `edit.regroup` 的参数：图层面板里把几行从一组（或最外层）拖到另一组（或最外层）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct EditRegroupParams {
+    pub doc_id: u32,
+    pub base_version: u32,
+    /// 要挪的对象，都在同一页上。`from` 里面的小组整个跟着走，要把那一组在这一页上的对象都带上。
+    pub ids: Vec<u64>,
+    /// 从哪一组里拿出来（[`GroupInfo::id`]），这些对象都要在里面；`null` 是它们在最外层。
+    pub from: Option<String>,
+    /// 放进哪一组（可以是组里的小组）；`null` 是放到最外层。不能是跟着走的那些小组。
+    pub into: Option<String>,
+    /// 放到哪一层，和 `edit.zOrder` 的 `index` 一样：没挪的对象从下往上数，放在第几个的位置。
+    pub index: u32,
 }
 
 /// 一页上的一个编组。

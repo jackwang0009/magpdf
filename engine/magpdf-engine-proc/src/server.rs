@@ -940,12 +940,28 @@ async fn handle_request(
             };
             Ok(Some(frame::response_ok(id, &result)))
         }
+        method::TEXT_CHECK_TEXT => {
+            let p: messages::TextCheckTextParams = decode(params)?;
+            let scope = text_scope(p.scope);
+            let check = engine
+                .engine
+                .check_text(p.doc_id, ObjectId(p.id), p.text, scope)
+                .await
+                .map_err(map_engine_error)?;
+            let result = messages::TextCheckTextResult {
+                substituted: (!check.substituted.is_empty())
+                    .then(|| check.substituted.iter().collect()),
+                substitute_font: check.substitute_font,
+                // 和改字被拒绝时给的说法一样
+                blocked: check
+                    .blocked
+                    .map(|error| map_engine_error(EngineError::Edit(error)).message),
+            };
+            Ok(Some(frame::response_ok(id, &result)))
+        }
         method::EDIT_SET_TEXT => {
             let p: EditSetTextParams = decode(params)?;
-            let scope = match p.scope.unwrap_or_default() {
-                messages::TextScope::Object => magpdf_engine::edit::TextScope::Object,
-                messages::TextScope::Line => magpdf_engine::edit::TextScope::Line,
-            };
+            let scope = text_scope(p.scope);
             let (change, outcome) = engine
                 .engine
                 .set_text(
@@ -1303,6 +1319,16 @@ async fn handle_request(
             let p: messages::EditUngroupParams = decode(params)?;
             let op = EditOp::Ungroup {
                 ids: object_ids(&p.ids),
+            };
+            apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
+        }
+        method::EDIT_REGROUP => {
+            let p: messages::EditRegroupParams = decode(params)?;
+            let op = EditOp::Regroup {
+                ids: object_ids(&p.ids),
+                from: p.from,
+                into: p.into,
+                index: p.index as usize,
             };
             apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
         }
@@ -2426,6 +2452,7 @@ fn wire_object(object: &ObjectSummary) -> messages::ObjectSummary {
                 }
             }),
             modified: object.modified.then_some(true),
+            too_new: object.too_new.then_some(true),
             kind: spec.kind.name().to_owned(),
             params: ComponentValues {
                 content: spec.content.clone(),
@@ -2625,6 +2652,14 @@ fn batch_result(report: BatchReport) -> messages::BatchCheckResult {
     }
 }
 
+/// 协议里的改字范围换成引擎的，没给是只改点到的对象。
+fn text_scope(scope: Option<messages::TextScope>) -> magpdf_engine::edit::TextScope {
+    match scope.unwrap_or_default() {
+        messages::TextScope::Object => magpdf_engine::edit::TextScope::Object,
+        messages::TextScope::Line => magpdf_engine::edit::TextScope::Line,
+    }
+}
+
 fn map_engine_error(e: EngineError) -> RpcError {
     if let EngineError::InvalidArgument(message) = e {
         return RpcError::new(ErrorCode::InvalidArgument, message);
@@ -2781,6 +2816,7 @@ fn edit_error_code(error: &EditError) -> ErrorCode {
         | EditError::NoHistoryStep { .. }
         | EditError::OrderNotWritten { .. } => ErrorCode::InvalidArgument,
         EditError::Component(_) => ErrorCode::CompInvalid,
+        EditError::ComponentTooNew => ErrorCode::CompTooNew,
         EditError::Text(_) => ErrorCode::TextNotEditable,
         EditError::Argument(_) => ErrorCode::InvalidArgument,
         EditError::FontUnusable(_) => ErrorCode::FontUnusable,

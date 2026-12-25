@@ -1615,3 +1615,459 @@ fn a_freshly_placed_seal_does_not_block_exploding_a_group() {
         assert_eq!(children.len(), 2);
     });
 }
+
+// ---- 图层面板拖进、拖出编组（`edit.regroup`） ----
+
+/// 六个依次压着前一个的方块，颜色各不一样：层级一变，画面就变。
+const STAIRS: &str = "q 1 0 0 rg 10 150 40 40 re f Q q 0 1 0 rg 30 135 40 40 re f Q \
+    q 0 0 1 rg 50 120 40 40 re f Q q 1 1 0 rg 70 105 40 40 re f Q \
+    q 1 0 1 rg 90 90 40 40 re f Q q 0 1 1 rg 110 75 40 40 re f Q";
+
+/// 同一份文件开两个：一个做 `edit.regroup`，另一个只照 `edit.zOrder` 挪层级，两边的先后和画面应该一直一样（编组
+/// 不改画面）。
+struct Pair<'lib> {
+    session: Session<'lib>,
+    plain: Session<'lib>,
+}
+
+impl<'lib> Pair<'lib> {
+    fn open(lib: &'lib Library, bytes: Vec<u8>) -> (Self, Vec<ObjectId>) {
+        let mut session = open(lib, bytes.clone());
+        let mut plain = open(lib, bytes);
+        let o = ids(&mut session, 0);
+        assert_eq!(ids(&mut plain, 0), o);
+        (Self { session, plain }, o)
+    }
+
+    #[track_caller]
+    fn regroup(
+        &mut self,
+        moved: &[ObjectId],
+        from: Option<&str>,
+        into: Option<&str>,
+        index: usize,
+    ) {
+        self.session.regroup(moved, from, into, index).unwrap();
+        self.plain.reorder(moved, ZOrder::Index(index)).unwrap();
+        assert_eq!(ids(&mut self.session, 0), ids(&mut self.plain, 0));
+        assert_eq!(shown(&self.session, 0).bgra(), shown(&self.plain, 0).bgra());
+    }
+
+    /// 各个对象（按 `of` 的先后）所在的组。
+    fn chains_of(&mut self, of: &[ObjectId]) -> Vec<Vec<String>> {
+        of.iter()
+            .map(|&id| {
+                let summary = object(&mut self.session, 0, id);
+                summary.groups.into_iter().map(|g| g.id).collect()
+            })
+            .collect()
+    }
+}
+
+fn chain(groups: &[&String]) -> Vec<String> {
+    groups.iter().map(|&g| g.clone()).collect()
+}
+
+/// 页上的样子：先后、各个对象的标记、画面。
+type Look = (Vec<ObjectId>, Vec<Vec<String>>, Vec<u8>);
+
+fn look(session: &mut Session<'_>) -> Look {
+    (
+        ids(session, 0),
+        marks(session, 0),
+        shown(session, 0).bgra().to_vec(),
+    )
+}
+
+/// 撤销 `steps` 步回到 `before`，重做回到现在；存盘重开（完整、增量）归属、层级、画面都对。
+#[track_caller]
+fn assert_round_trip(lib: &Library, session: &mut Session<'_>, before: &Look, steps: usize) {
+    let after = look(session);
+    let chains_now = chains(session, 0);
+    for mut again in reopened(lib, session) {
+        assert_eq!(chains(&mut again, 0), chains_now);
+        assert_eq!(marks(&again, 0), after.1);
+        assert_eq!(shown(&again, 0).bgra(), after.2);
+    }
+    for _ in 0..steps {
+        session.undo().unwrap();
+    }
+    assert_eq!(&look(session), before);
+    for _ in 0..steps {
+        session.redo().unwrap();
+    }
+    assert_eq!(look(session), after);
+}
+
+#[test]
+fn regroup_moves_objects_between_levels_and_puts_them_in_place() {
+    with_lib(|lib| {
+        let (mut pair, o) = Pair::open(lib, document(&[&[STAIRS]]));
+        let (a, _) = pair.session.group(&o[..2]).unwrap();
+        let (b, _) = pair.session.group(&o[3..5]).unwrap();
+        pair.session
+            .set_group_meta(0, &a, Some("甲组"), None)
+            .unwrap();
+        let start = look(&mut pair.session);
+        let at = |ids: &[usize]| ids.iter().map(|&i| o[i]).collect::<Vec<_>>();
+        let named = |pair: &mut Pair<'_>, members: &[usize]| {
+            for &member in members {
+                let summary = object(&mut pair.session, 0, o[member]);
+                assert_eq!(summary.groups[0].name.as_deref(), Some("甲组"), "{member}");
+            }
+        };
+
+        // 最外层 → 组
+        pair.regroup(&[o[2]], None, Some(&a), 1);
+        assert_eq!(last_label(&pair.session), "移进编组");
+        assert_eq!(ids(&mut pair.session, 0), at(&[0, 2, 1, 3, 4, 5]));
+        named(&mut pair, &[0, 1, 2]);
+        // 组 → 最外层
+        pair.regroup(&[o[0]], Some(&a), None, 5);
+        assert_eq!(last_label(&pair.session), "移出编组");
+        assert_eq!(ids(&mut pair.session, 0), at(&[2, 1, 3, 4, 5, 0]));
+        // 组 → 另一组
+        pair.regroup(&[o[3]], Some(&b), Some(&a), 0);
+        assert_eq!(last_label(&pair.session), "移进编组");
+        assert_eq!(ids(&mut pair.session, 0), at(&[3, 2, 1, 4, 5, 0]));
+        named(&mut pair, &[1, 2, 3]);
+        // 组里最后一个拿走，层级不动：组就没有了
+        pair.regroup(&[o[4]], Some(&b), None, 3);
+        assert_eq!(ids(&mut pair.session, 0), at(&[3, 2, 1, 4, 5, 0]));
+        assert!(!content(&pair.session, 0).contains(b.as_str()));
+        // `from`、`into` 一样：只调层级
+        pair.regroup(&[o[1]], Some(&a), Some(&a), 5);
+        assert_eq!(last_label(&pair.session), "调整层级");
+        assert_eq!(ids(&mut pair.session, 0), at(&[3, 2, 4, 5, 0, 1]));
+        // 几个一起，挨着放
+        pair.regroup(&[o[2], o[3]], Some(&a), None, 2);
+        assert_eq!(last_label(&pair.session), "移出编组");
+        assert_eq!(ids(&mut pair.session, 0), at(&[4, 5, 3, 2, 0, 1]));
+        // 放到最上面的那个，组的名字照旧
+        pair.regroup(&[o[5]], None, Some(&a), 5);
+        assert_eq!(ids(&mut pair.session, 0), at(&[4, 3, 2, 0, 1, 5]));
+        named(&mut pair, &[1, 5]);
+        let want = [vec![], chain(&[&a]), vec![], vec![], vec![], chain(&[&a])];
+        assert_eq!(pair.chains_of(&o), want);
+        assert_round_trip(lib, &mut pair.session, &start, 7);
+    });
+}
+
+#[test]
+fn regroup_takes_whole_subgroups_along() {
+    with_lib(|lib| {
+        let (mut pair, o) = Pair::open(lib, document(&[&[STAIRS]]));
+        let (inner, _) = pair.session.group(&o[..2]).unwrap();
+        let (outer, _) = pair.session.group(&o[..3]).unwrap();
+        let (other, _) = pair.session.group(&o[3..5]).unwrap();
+        let start = look(&mut pair.session);
+        let sub = [o[0], o[1], o[5]];
+
+        // 放进组里的小组：外面的组跟着一起
+        pair.regroup(&[o[5]], None, Some(&inner), 3);
+        assert_eq!(pair.chains_of(&[o[5]]), [chain(&[&outer, &inner])]);
+        // 小组整个搬进别的组
+        pair.regroup(&sub, Some(&outer), Some(&other), 0);
+        let moved = chain(&[&other, &inner]);
+        assert_eq!(pair.chains_of(&sub), [moved.clone(), moved.clone(), moved]);
+        assert_eq!(pair.chains_of(&[o[2]]), [chain(&[&outer])]);
+        // 搬到最外层
+        pair.regroup(&sub, Some(&other), None, 6);
+        let alone = chain(&[&inner]);
+        assert_eq!(pair.chains_of(&sub), [alone.clone(), alone.clone(), alone]);
+        // 父组的最后一个放进原来的小组，父组就没有了；再从小组里拿出来
+        pair.regroup(&[o[2]], Some(&outer), Some(&inner), 1);
+        assert_eq!(pair.chains_of(&[o[2]]), [chain(&[&inner])]);
+        assert!(!content(&pair.session, 0).contains(outer.as_str()));
+        pair.regroup(&[o[2]], Some(&inner), None, 1);
+        assert_eq!(pair.chains_of(&[o[2]]), [Vec::<String>::new()]);
+        // 从最外层整组放进别的组
+        pair.regroup(&sub, None, Some(&other), 2);
+        let inside = chain(&[&other, &inner]);
+        assert_eq!(
+            pair.chains_of(&sub),
+            [inside.clone(), inside.clone(), inside]
+        );
+        // 从小组挪到它的父组
+        pair.regroup(&[o[0]], Some(&inner), Some(&other), 0);
+        assert_eq!(pair.chains_of(&[o[0]]), [chain(&[&other])]);
+        assert_eq!(pair.chains_of(&[o[1]]), [chain(&[&other, &inner])]);
+        assert_round_trip(lib, &mut pair.session, &start, 7);
+    });
+}
+
+#[test]
+fn regroup_changes_only_the_chosen_object_of_a_shared_mark_list() {
+    with_lib(|lib| {
+        let (mut pair, o) = Pair::open(lib, document(&[&[SHARED]]));
+        let original = marks(&pair.session, 0);
+        let (group, _) = pair.session.group(&[o[0], o[3]]).unwrap();
+        let start = look(&mut pair.session);
+        // o1 和 o0、o2 共用一份清单，o6 和 o5 共用一份
+        pair.regroup(&[o[1], o[6]], None, Some(&group), 4);
+        let mut want: Vec<Vec<String>> = ids(&mut pair.session, 0)
+            .iter()
+            .map(|id| original[o.iter().position(|other| other == id).unwrap()].clone())
+            .collect();
+        let now = ids(&mut pair.session, 0);
+        for member in [o[0], o[3], o[1], o[6]] {
+            let z = now.iter().position(|&id| id == member).unwrap();
+            want[z].push(group_mark(&group));
+        }
+        assert_eq!(marks(&pair.session, 0), want);
+        assert_round_trip(lib, &mut pair.session, &start, 1);
+    });
+}
+
+#[test]
+fn regroup_refuses_what_the_rules_forbid() {
+    with_lib(|lib| {
+        let mut session = open(lib, document(&[&[STAIRS], &[STAIRS]]));
+        let a = ids(&mut session, 0);
+        let b = ids(&mut session, 1);
+        let (inner, _) = session.group(&a[..2]).unwrap();
+        let (outer, _) = session.group(&a[..3]).unwrap();
+        let (other, _) = session.group(&a[3..5]).unwrap();
+        let (far, _) = session.group(&b[..2]).unwrap();
+
+        // 每条错误之后版本号、标记都没动
+        let refused = |session: &mut Session<'_>,
+                       moved: &[ObjectId],
+                       from: Option<&str>,
+                       into: Option<&str>|
+         -> EditError {
+            let before = (session.version(), marks(session, 0), ids(session, 0));
+            let error = session.regroup(moved, from, into, 0).unwrap_err();
+            let after = (session.version(), marks(session, 0), ids(session, 0));
+            assert_eq!(after, before, "{error}");
+            error
+        };
+        let message = |error: EditError| match error {
+            EditError::Argument(message) => message,
+            other => panic!("{other:?}"),
+        };
+
+        assert!(matches!(
+            refused(&mut session, &[], None, None),
+            EditError::NoTarget
+        ));
+        assert!(matches!(
+            refused(&mut session, &[a[5], ObjectId(999_999)], None, None),
+            EditError::NoObject(_)
+        ));
+        let error = refused(&mut session, &[a[5], b[5]], None, Some(&outer));
+        assert_eq!(message(error), "只能挪同一页上的对象");
+        for (moved, from) in [
+            (vec![a[5]], outer.as_str()),
+            (vec![a[0], a[3]], inner.as_str()),
+            (vec![a[0]], "ffffffff"),
+        ] {
+            let error = refused(&mut session, &moved, Some(from), None);
+            assert_eq!(message(error), "这些对象不在这一组里");
+        }
+        for (moved, from) in [
+            (vec![a[0]], Some(outer.as_str())),
+            (vec![a[0]], None),
+            (vec![a[0], a[1]], None),
+            (vec![a[3]], None),
+        ] {
+            let error = refused(&mut session, &moved, from, Some(&other));
+            assert_eq!(message(error), "编组里的对象要一起选上", "{from:?}");
+        }
+        for into in ["ffffffff", far.as_str()] {
+            let error = refused(&mut session, &[a[5]], None, Some(into));
+            assert_eq!(message(error), "没有这个编组");
+        }
+        for (moved, from, into) in [
+            (vec![a[0], a[1]], Some(outer.as_str()), inner.as_str()),
+            (a[..3].to_vec(), None, inner.as_str()),
+            (a[..3].to_vec(), None, outer.as_str()),
+            (a[3..5].to_vec(), None, other.as_str()),
+        ] {
+            let error = refused(&mut session, &moved, from, Some(into));
+            assert_eq!(message(error), "不能把编组放进它自己里面", "{into}");
+        }
+
+        // 锁定：对象自己锁着、从锁着的组里拿、放进锁着的组、放进外面锁着的组里的小组
+        session.set_meta(&a[5..6], None, Some(true)).unwrap();
+        assert_locked(
+            Err::<(), _>(refused(&mut session, &[a[5]], None, Some(&other))),
+            "对象锁着",
+        );
+        session.set_meta(&a[5..6], None, Some(false)).unwrap();
+        session.set_group_meta(0, &other, None, Some(true)).unwrap();
+        assert_locked(
+            Err::<(), _>(refused(&mut session, &[a[5]], None, Some(&other))),
+            "放进锁着的组",
+        );
+        assert_locked(
+            Err::<(), _>(refused(&mut session, &[a[3]], Some(&other), None)),
+            "从锁着的组里拿",
+        );
+        session
+            .set_group_meta(0, &other, None, Some(false))
+            .unwrap();
+        session.set_group_meta(0, &outer, None, Some(true)).unwrap();
+        assert_locked(
+            Err::<(), _>(refused(&mut session, &[a[5]], None, Some(&inner))),
+            "外面的组锁着",
+        );
+        assert_locked(
+            Err::<(), _>(refused(&mut session, &a[..2], Some(&outer), None)),
+            "里面的小组在锁着的组里",
+        );
+    });
+}
+
+#[test]
+fn regroup_leaves_the_backdrop_and_recognized_text_alone() {
+    with_lib(|lib| {
+        let base = crate::overlay::Base::open(lib, document(&[&[FOUR]])).unwrap();
+        let preview = base.preview(0, 100).unwrap();
+        let cut = crate::overlay::BaseCut {
+            page: 0,
+            crop: [0.0, 0.0, preview.page_width, preview.page_height],
+            scale: 1.0,
+        };
+        let mut session = open(lib, crate::overlay::create(lib, &base, &cut).unwrap());
+        let backdrop = ids(&mut session, 0)[0];
+        let (first, _) = session.insert_shape(0, &rectangle(20.0, 40.0)).unwrap();
+        let (second, _) = session.insert_shape(0, &rectangle(30.0, 40.0)).unwrap();
+        assert!(matches!(
+            session.regroup(&[backdrop, first], None, None, 2),
+            Err(EditError::Locked)
+        ));
+        // 放到底图下面：和 `edit.zOrder` 一样，最低到紧挨着底图上面
+        session.regroup(&[second], None, None, 0).unwrap();
+        assert_eq!(ids(&mut session, 0), [backdrop, second, first]);
+
+        let line = crate::ocr_layer::OcrLayerLine {
+            text: "abc".to_owned(),
+            quad: [(10.0, 10.0), (60.0, 10.0), (60.0, 22.0), (10.0, 22.0)],
+        };
+        let layer = crate::ocr_layer::OcrLayer {
+            engine: "PP-OCRv5_mobile".to_owned(),
+            lang: "en".to_owned(),
+            lines: vec![line],
+        };
+        let (layer, _) = session.set_ocr_layer(0, &layer).unwrap();
+        assert_eq!(
+            refusal(session.regroup(&[layer], None, None, 0)),
+            "识别出来的文字层不能编组"
+        );
+    });
+}
+
+#[test]
+fn regroup_on_a_page_that_only_takes_new_content() {
+    with_lib(|lib| {
+        let mut session = open(lib, shared_stream());
+        let old = ids(&mut session, 0);
+        let new: Vec<ObjectId> = [(20.0, 40.0), (80.0, 40.0), (140.0, 40.0)]
+            .map(|at| session.insert_shape(0, &rectangle(at.0, at.1)).unwrap().0)
+            .to_vec();
+        let (group, _) = session.group(&new[..2]).unwrap();
+        let overlay_only = |result: Result<(), EditError>| {
+            assert!(
+                matches!(result, Err(EditError::PageNotEditable { page: 0, .. })),
+                "{result:?}"
+            );
+        };
+        overlay_only(session.regroup(&old[..1], None, Some(&group), 0).map(drop));
+        // 只换归属：新加的对象照常
+        session.regroup(&new[2..], None, Some(&group), 4).unwrap();
+        assert_eq!(chains(&mut session, 0)[4], std::slice::from_ref(&group));
+        // 挪层级和 `edit.zOrder` 一样，这一页写不了原有内容就不行
+        overlay_only(
+            session
+                .regroup(&new[2..], Some(&group), Some(&group), 0)
+                .map(drop),
+        );
+    });
+}
+
+#[test]
+fn a_regroup_that_changes_nothing_records_nothing() {
+    with_lib(|lib| {
+        let mut session = open(lib, document(&[&[STAIRS]]));
+        let o = ids(&mut session, 0);
+        let (group, _) = session.group(&o[..2]).unwrap();
+        let version = session.version();
+        for (moved, from, into, index) in [
+            (vec![o[2]], None, None, 2),
+            (vec![o[0]], Some(group.as_str()), Some(group.as_str()), 0),
+            (o[..2].to_vec(), None, None, 0),
+        ] {
+            let change = session.regroup(&moved, from, into, index).unwrap();
+            assert!(change.pages.is_empty(), "{index}");
+            assert_eq!(session.version(), version);
+        }
+        assert_eq!(last_label(&session), "编组 2 个对象");
+    });
+}
+
+#[test]
+fn regroup_never_breaks_a_text_clip() {
+    // 上下两个词各剪一块颜色，再加一个灰方块、一行字
+    let page = "q BT /F1 60 Tf 7 Tr 20 20 Td (XX) Tj ET 1 0 0 rg 0 0 200 90 re f Q \
+                q BT /F1 60 Tf 7 Tr 20 130 Td (XX) Tj ET 0 0 1 rg 0 110 200 90 re f Q \
+                0.5 g 150 150 20 20 re f BT /F1 10 Tf 0 g 150 100 Td (ab) Tj ET";
+    with_lib(|lib| {
+        let mut session = open(lib, document(&[&[page]]));
+        let o = ids(&mut session, 0);
+        let (lower, red, upper, blue, grey, plain) = (o[0], o[1], o[2], o[3], o[4], o[5]);
+        let (group, _) = session.group(&[grey, plain]).unwrap();
+        let layout = session.clip_layout(0).unwrap().unwrap();
+        assert_eq!(layout[&red], [[Some(lower)]]);
+        assert_eq!(layout[&blue], [[Some(upper)]]);
+        let start = look(&mut session);
+        let version = session.version();
+
+        // 拿出组、同时插到词和它剪的中间：归属、层级都不改
+        assert_eq!(
+            refusal(session.regroup(&[grey], Some(&group), None, 3)),
+            "这样调整层级会丢掉文字剪切，没有改"
+        );
+        assert_eq!(session.version(), version);
+        assert_eq!(look(&mut session), start);
+        // 不拆开词和它剪的：照做
+        session.regroup(&[grey], Some(&group), None, 0).unwrap();
+        session.regroup(&[grey], None, Some(&group), 5).unwrap();
+        let layout = session.clip_layout(0).unwrap().unwrap();
+        assert_eq!(layout[&red], [[Some(lower)]]);
+        assert_eq!(layout[&blue], [[Some(upper)]]);
+        assert_round_trip(lib, &mut session, &start, 2);
+    });
+}
+
+/// 转了 90° 的页，200×200。
+fn rotated(content: &str) -> Vec<u8> {
+    assemble(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Rotate 90 /Contents 4 0 R >>"
+            .to_owned(),
+        stream("", content),
+    ])
+}
+
+#[test]
+fn regroup_on_rotated_pages_and_across_content_streams() {
+    let across = [
+        "q 1 0 0 rg 10 150 40 40 re f q 0 1 0 rg 30 135 40 40 re f",
+        "Q q 0 0 1 rg 50 120 40 40 re f Q Q q 1 1 0 rg 70 105 40 40 re f",
+        "Q q 1 0 1 rg 90 90 40 40 re f Q q 0 1 1 rg 110 75 40 40 re f Q",
+    ];
+    with_lib(|lib| {
+        for bytes in [rotated(STAIRS), document(&[&across])] {
+            let (mut pair, o) = Pair::open(lib, bytes);
+            assert_eq!(o.len(), 6);
+            let (group, _) = pair.session.group(&o[1..3]).unwrap();
+            let start = look(&mut pair.session);
+            pair.regroup(&[o[5]], None, Some(&group), 1);
+            pair.regroup(&[o[1]], Some(&group), None, 5);
+            pair.regroup(&[o[0], o[4]], None, Some(&group), 3);
+            assert_round_trip(lib, &mut pair.session, &start, 3);
+        }
+    });
+}

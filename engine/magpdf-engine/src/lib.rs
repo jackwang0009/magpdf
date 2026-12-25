@@ -46,6 +46,8 @@ mod text_line_tests;
 #[cfg(test)]
 mod text_spacing_tests;
 mod text_stamp;
+#[cfg(test)]
+mod too_new_tests;
 
 /// 同一进程只能有一个 PDFium `Library`。所有用到它的测试都先拿这把锁。
 #[cfg(test)]

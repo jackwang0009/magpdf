@@ -414,7 +414,7 @@ pub(super) fn assert_saved_line_like(
 // ---- 文档现在的样子 ----
 
 /// 把文件尾上的 `/ID [<…><…>]` 抹掉：PDFium 每次存都随机生成一个新的文件标识，别的字节完全一样。
-fn without_file_id(bytes: &[u8]) -> Vec<u8> {
+pub(super) fn without_file_id(bytes: &[u8]) -> Vec<u8> {
     let mut out = bytes.to_vec();
     if let Some(at) = bytes.windows(3).rposition(|w| w == b"/ID")
         && let Some(len) = bytes[at..].iter().position(|&b| b == b']')

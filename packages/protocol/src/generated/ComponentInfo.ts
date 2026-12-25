@@ -27,4 +27,10 @@ field?: FieldInfo,
 /**
  * 组件里的内容和生成时对不上（被别的软件改过，方案 11.4）为 true。对得上的、没记校验值的（旧文件里的）省略。
  */
-modified?: boolean, };
+modified?: boolean, 
+/**
+ * 组件是更新版本的 MagPDF 做的（《文件私有数据格式规范》第 8 节）为 true，否则省略：能整体移动、删除、复制，
+ * 参数只读（`comp.update` 报 `E_COMP_TOO_NEW`），`params` 是按这一版认得的键读出来的，只供显示；这时不给
+ * `modified`。
+ */
+tooNew?: boolean, };

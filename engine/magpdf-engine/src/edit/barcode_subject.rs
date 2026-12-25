@@ -33,7 +33,9 @@ impl Session<'_> {
         let (page, z) = self.locate(id)?;
         let page_obj = self.doc.keep_page(page)?;
         let object = page_obj.object(z).ok_or(EditError::NoObject(id))?;
+        // 太新的组件参数的含义可能变了：只认画出来的，不和参数比对
         let subject = ComponentSpec::read(&object)
+            .filter(|_| !crate::component::too_new(&object))
             .and_then(|spec| component_subject(&page_obj, &object, &spec))
             .unwrap_or_else(|| object_subject(&object));
         Ok((page, subject))

@@ -142,3 +142,73 @@ fn a_same_width_edit_on_a_crowded_row_leaves_the_tail_alone() {
         }
     });
 }
+
+/// 100 个字的中文一行。
+const HUNDRED: &str = "提单号收货人发货人通知方启运港目的港卸货港交货地船名航次集装箱号铅封号件数包装种类毛重体积品名\
+                       唛头运费预付到付签发地点签发日期正本份数运输条款装运日期信用证号合同号发票号海关编码原产国目的国中转\
+                       运单号";
+
+/// 问一次要几毫秒：第一次，和之后 21 次（每次问的字都不一样）的中位数。
+fn ask(
+    session: &mut crate::edit::Session<'_>,
+    id: ObjectId,
+    text: impl Fn(usize) -> String,
+) -> (f64, f64) {
+    let mut one = |i: usize| {
+        let text = text(i);
+        let start = Instant::now();
+        let check = session
+            .check_text(id, &text, crate::edit::TextScope::Line)
+            .expect("问得了");
+        assert!(check.blocked.is_none(), "{:?}", check.blocked);
+        start.elapsed().as_secs_f64() * 1000.0
+    };
+    let first = one(0);
+    let mut rest: Vec<f64> = (1..22).map(&mut one).collect();
+    rest.sort_by(f64::total_cmp);
+    (first, rest[rest.len() / 2])
+}
+
+/// `from` 里从第 `at` 个字起的 `count` 个字。
+fn window(from: &str, at: usize, count: usize) -> String {
+    from.chars().cycle().skip(at).take(count).collect()
+}
+
+/// `text.checkText` 问一行 100 个字（《交互设计》3.2：停手 200 ms 后问一次）。
+#[test]
+#[ignore = "量时间用，release 下跑"]
+fn checking_a_hundred_characters() {
+    let line = "abcde fghij ".repeat(8) + "klmn";
+    let stream = format!("BT /F1 8 Tf 1 0 0 1 20 50 Tm ({line}) Tj ET");
+    for round in ["进程里第一份文档", "同一进程里再开一份"] {
+        eprintln!("--- {round}");
+        with_pdf(
+            raw_pdf(600.0, 100.0, 0, &stream, &[COURIER]),
+            |_, session| {
+                let id = text_ids(session)[0];
+                let (first, median) =
+                    ask(session, id, |i| line.replace("klmn", &format!("k{i:03}")));
+                eprintln!("Courier 100 字，不换字体：第一次 {first:.1} ms，之后 {median:.1} ms");
+                let (first, median) = ask(session, id, |i| {
+                    line.replace("klmn", &window("提单号码收货人发货通知方启运港目的", i, 4))
+                });
+                eprintln!(
+                    "Courier 100 字里 4 个中文字（换字体）：第一次 {first:.1} ms，之后 {median:.1} ms"
+                );
+            },
+        );
+    }
+    let run = Run::new(HUNDRED, Face::Hei, 6.0, (10.0, 50.0));
+    with_runs(640.0, 100.0, &[run], |_, session| {
+        let id = text_ids(session)[0];
+        let (first, median) = ask(session, id, |i| window(HUNDRED, i + 1, 100));
+        eprintln!("黑体子集 100 字，子集里都有：第一次 {first:.1} ms，之后 {median:.1} ms");
+        let rest: String = HUNDRED.chars().skip(3).collect();
+        let (first, median) = ask(session, id, |i| {
+            window("柒拾捌玖佰仟万亿圆整角", i, 3) + &rest
+        });
+        eprintln!(
+            "黑体子集 100 字里 3 个子集里没有的字：第一次 {first:.1} ms，之后 {median:.1} ms"
+        );
+    });
+}

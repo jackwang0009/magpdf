@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use pdfium_sys::{Document, Library};
 
-use crate::edit::Session;
+use crate::edit::{Session, ZOrder};
 
 /// 页上几个对象。
 const OBJECTS: usize = 5000;
@@ -129,5 +129,43 @@ fn grouping_perf_locking_a_thousand_objects() {
     println!(
         "{OBJECTS} 个对象的页上改 1000 个：保真校验 {fidelity:.0} ms，锁定 {lock:.0} ms，撤销 {undo:.0} ms，\
          编组 {group:.0} ms，取消编组 {ungroup:.0} ms"
+    );
+}
+
+#[test]
+#[ignore = "只记数，不当断言"]
+fn grouping_perf_regrouping_on_a_crowded_page() {
+    let _guard = crate::pdfium_lock::lock();
+    let lib = Library::init().expect("PDFium");
+    let doc = Document::load_bytes(&lib, crowded_page(), None).expect("打开");
+    let mut session = Session::from_document(&lib, doc);
+    let all = session.objects(0).expect("列对象");
+    let ids: Vec<_> = all.iter().step_by(5).map(|object| object.id).collect();
+    assert!(session.check_fidelity(0).expect("校验").is_none());
+    let (group, _) = session.group(&ids[..100]).expect("编组");
+    let group = group.as_str();
+    let relabel = timed(|| {
+        let change = session.regroup(&ids[100..200], None, Some(group), 4900);
+        change.expect("归属、层级一起改");
+    });
+    let single = timed(|| {
+        let change = session.regroup(&ids[200..201], None, Some(group), 4999);
+        change.expect("拖进一个");
+    });
+    let order = timed(|| {
+        let change = session.regroup(&ids[..1], Some(group), Some(group), 2500);
+        assert!(!change.expect("只调层级").pages.is_empty());
+    });
+    let undo = timed(|| {
+        session.undo().expect("撤销");
+    });
+    // 对照：同一页上 `edit.zOrder` 挪一个
+    let z_order = timed(|| {
+        let change = session.reorder(&ids[300..301], ZOrder::Index(2500));
+        change.expect("调层级");
+    });
+    println!(
+        "{OBJECTS} 个对象的页上 edit.regroup：100 个拖进组并挪层级 {relabel:.0} ms，一个拖进组 {single:.0} ms，\
+         只调层级 {order:.0} ms，撤销 {undo:.0} ms；对照 edit.zOrder 挪一个 {z_order:.0} ms"
     );
 }

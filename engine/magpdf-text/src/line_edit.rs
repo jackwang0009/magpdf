@@ -640,6 +640,14 @@ fn skip_error(error: SkipOrErr) -> EditError {
     }
 }
 
+/// 换字体时子集字体嵌到哪里、这样的新字对象用哪一页建。改字时就是正在改的文档和页面（[`rewrite_line`]）；只是问
+/// 一声会换哪些字的字体时给一份用完就扔的草稿（[`rewrite_line_into`]），正在改的文档一点不多。
+#[derive(Debug, Clone, Copy)]
+pub struct Embed<'a> {
+    pub doc: &'a Document<'a>,
+    pub page: &'a Page<'a>,
+}
+
 /// 一轮试写的结果。
 enum Round {
     /// 生成好的对象，读回来都和要写的字一样
@@ -653,12 +661,13 @@ enum Round {
 fn attempt(
     doc: &Document<'_>,
     page: &Page<'_>,
+    embed: Embed<'_>,
     writers: &LineWriters<'_>,
     planned: &Plan,
 ) -> Result<Round> {
     let mut slots: Vec<Option<PageObject<'static>>> =
         (0..planned.segments.len()).map(|_| None).collect();
-    if let Err(error) = build_objects(doc, page, writers, planned, &mut slots) {
+    if let Err(error) = build_objects(embed, page, writers, planned, &mut slots) {
         for object in slots.into_iter().flatten() {
             page.destroy_object(object);
         }
@@ -713,6 +722,18 @@ pub fn rewrite_line(
     view: &LineView,
     new_text: &str,
 ) -> Result<Rewritten> {
+    rewrite_line_into(doc, page, view, new_text, Embed { doc, page })
+}
+
+/// 同 [`rewrite_line`]，换字体要嵌的子集字体嵌进 `embed`。嵌进别的文档时，生成的对象里有那份文档的字体：要在那份
+/// 文档关掉之前销毁。
+pub fn rewrite_line_into(
+    doc: &Document<'_>,
+    page: &Page<'_>,
+    view: &LineView,
+    new_text: &str,
+    embed: Embed<'_>,
+) -> Result<Rewritten> {
     if let Some(reason) = &view.read.blocked {
         return Err(EditError::NoTier(reason.clone()));
     }
@@ -730,7 +751,7 @@ pub fn rewrite_line(
                 EditError::MissingGlyphs(missing)
             }
         })?;
-        match attempt(doc, page, &writers, &planned) {
+        match attempt(doc, page, embed, &writers, &planned) {
             Ok(Round::Good(objects)) => break (planned, objects),
             Ok(Round::Bad(bad)) => {
                 round += 1;
@@ -829,7 +850,7 @@ fn keep_positions(writers: &LineWriters<'_>, segment: &Segment, object: &PageObj
 }
 
 fn build_objects(
-    doc: &Document<'_>,
+    embed: Embed<'_>,
     page: &Page<'_>,
     writers: &LineWriters<'_>,
     planned: &Plan,
@@ -899,7 +920,7 @@ fn build_objects(
         substituted: Vec::new(),
         first_substitute: None,
     };
-    let composed = compose_runs(doc, &run_plan).map_err(compose_error)?;
+    let composed = compose_runs(embed.doc, &run_plan).map_err(compose_error)?;
     for (line, &i) in face_segments.iter().enumerate() {
         let segment = &planned.segments[i];
         let Some(run) = composed.lines.get(line).and_then(|runs| runs.first()) else {
@@ -909,7 +930,7 @@ fn build_objects(
             return Err(EditError::NotEditable);
         };
         let (matrix, size) = pose(segment.style, segment.starts[0])?;
-        let object = PageObject::new_text(page, font, size, matrix)?;
+        let object = PageObject::new_text(embed.page, font, size, matrix)?;
         // 复合字体走 Identity-H：字符码是子集里的新 GID，不能用 SetText
         if !object.set_charcodes(&run.charcodes) {
             page.destroy_object(object);

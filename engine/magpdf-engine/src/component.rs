@@ -36,7 +36,9 @@ use magpdf_components::template::{self, Vars};
 use magpdf_components::{params, qr};
 use magpdf_text::compose::{ComposeError, new_text_object};
 use magpdf_text::fontmatch::Family;
-use pdfium_sys::{DetachedObject, Document, LoadedFont, Matrix, Page, PageObject, Rect, Rgba};
+use pdfium_sys::{
+    DetachedObject, Document, LoadedFont, MarkValue, Matrix, Page, PageObject, Rect, Rgba,
+};
 
 use crate::{
     amount_component, barcode_component, checkbox, date_component, freight_component,
@@ -50,6 +52,10 @@ pub const MARK: &str = "MagComponent";
 /// 字段名、填写顺序在标记内容里的键（套打，方案 10.6）。
 pub(crate) const FIELD_NAME_MARK: &str = "fieldName";
 pub(crate) const TAB_MARK: &str = "tab";
+
+/// 组件参数结构的版本在标记内容里的键，值是十进制整数的字符串（《文件私有数据格式规范》4.3）。没有就是 1。版本是 1
+/// 时不写：生成的内容和没有这一项时一个字节不差，校验值也照旧。
+pub(crate) const VERSION_MARK: &str = "ver";
 
 /// 只在有框时起作用的文本参数（键不带 `extra.`）：没有框时不记进标记内容，改参数时也不算数。
 const BOX_PARAMS: [&str; 4] = ["boxWidth", "boxHeight", "overflow", "minSize"];
@@ -118,6 +124,11 @@ impl ComponentKind {
     /// 对象是组件时的种类：只读标记内容里的 `type`，比 [`ComponentSpec::read`] 便宜。
     pub(crate) fn of(object: &PageObject<'_>) -> Option<Self> {
         Self::parse(&object.mark_string(MARK, "type")?)
+    }
+
+    /// 这一版软件认得的这种组件参数的版本；比它高的是太新（[`too_new`]）。现在都是 1。
+    pub(crate) fn supported_version(self) -> u32 {
+        1
     }
 
     /// 是不是字段（套打时页面上可以填写的组件，方案 10.6）：序号和文字章以外的都是。
@@ -911,6 +922,32 @@ impl ComponentSpec {
                 .collect(),
         })
     }
+}
+
+/// 标记内容里记的组件参数版本。没记、记坏了（不是正整数）的当 1。
+fn version(object: &PageObject<'_>) -> u32 {
+    if let Some(text) = object.mark_string(MARK, VERSION_MARK) {
+        if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return 1;
+        }
+        // 全是数字、大得装不下的，肯定比认得的新
+        return text.parse::<u32>().map_or(u32::MAX, |number| number.max(1));
+    }
+    // 我们写的是字符串；写成数字的正整数也认，宁可当太新，不要照旧规矩重画
+    let number = object
+        .marks()
+        .find(|mark| mark.name() == MARK)
+        .and_then(|mark| mark.value(VERSION_MARK));
+    match number {
+        Some(MarkValue::Number(number)) if number.fract() == 0.0 && number >= 1.0 => number as u32,
+        _ => 1,
+    }
+}
+
+/// 是不是用更新版本的软件做的组件（《文件私有数据格式规范》第 8 节）：参数的含义可能变了，只能整体挪、删、复制，
+/// 不能按参数重新生成（`comp.update`、改色、跟着序号换、批量生成），也不查校验值。
+pub(crate) fn too_new(object: &PageObject<'_>) -> bool {
+    ComponentKind::of(object).is_some_and(|kind| version(object) > kind.supported_version())
 }
 
 pub(crate) fn build_text(

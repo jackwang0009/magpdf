@@ -1,5 +1,5 @@
-//! 编组、对象的名字和锁定（《接口协议》6.5 `edit.group`、`edit.ungroup`、`edit.setMeta`，《文件私有数据格式规范》
-//! 第 4.2、5 节）。
+//! 编组、对象的名字和锁定（《接口协议》6.5 `edit.group`、`edit.ungroup`、`edit.regroup`、`edit.setMeta`，
+//! 《文件私有数据格式规范》第 4.2、5 节）。
 //!
 //! 都记在对象身上的标记内容里，跟着文件走：
 //! - 组里每个对象外面套一层 `/MagGroup << /ID /Name /Lock >>`，最外层的组写在最外面。同一页上 `/ID` 一样的就是
@@ -21,6 +21,7 @@
 //! 在 [`Session::apply`] 里查。撤销、重做不查。
 
 use std::cmp::Reverse;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 
@@ -34,8 +35,9 @@ use pdfium_sys::{Bitmap, ContentMark, DetachedObject, Document, MarkValue, Page,
 use super::layers::MarkLayer;
 use super::set_clip::Look;
 use super::shape::SHAPE_MARK;
+use super::text_clips::ClipLayout;
 use super::{
-    Atom, Change, ChangeLog, EditError, KEPT_PAGES, ObjectId, Result, Session, page_shape,
+    Atom, Change, ChangeLog, EditError, KEPT_PAGES, ObjectId, Result, Session, ZOrder, page_shape,
     same_shapes,
 };
 use crate::compare::{Thresholds, compare};
@@ -377,6 +379,8 @@ enum Item {
     Keep(u32),
     /// [`Spares`] 里的第几项。
     Spare(u32),
+    /// 页面上第 `z` 个对象身上的第 `at` 层：挪进它那一组时接组里现有的那一项，挨着的照旧写成一段。
+    Shared { z: usize, at: u32 },
 }
 
 /// 一个要换清单的对象。
@@ -384,6 +388,15 @@ struct Relabel {
     id: ObjectId,
     z: usize,
     items: Vec<Item>,
+}
+
+/// `edit.regroup` 里归属要变的一个对象。
+struct Moved {
+    z: usize,
+    /// 身上要去掉的组（`from` 和它外面的各层）。
+    dropped: Vec<String>,
+    /// 换上的 `into` 外面各层和 `into`，从外到内。
+    into: Vec<Item>,
 }
 
 /// 身上的层原样留着。
@@ -719,10 +732,145 @@ fn checked_meta(
     .transpose()
 }
 
+/// 对象所在的组，从最外层到最里层；同一个 `/ID` 套着几层的只算一次。
+fn chain(meta: &Meta) -> Vec<&str> {
+    let mut chain: Vec<&str> = Vec::with_capacity(meta.groups.len());
+    for layer in &meta.groups {
+        if !chain.contains(&layer.id.as_str()) {
+            chain.push(&layer.id);
+        }
+    }
+    chain
+}
+
+/// 身上的清单里把 `from` 和它外面的各层去掉（`dropped` 是这些组的标识），在原来最外面那一层的位置换上 `into`。
+fn moved_layers(
+    object: &PageObject<'_>,
+    meta: &Meta,
+    dropped: &[String],
+    into: &[Item],
+) -> Vec<Item> {
+    let outer = outer_position(object, meta);
+    let gone: Vec<u32> = meta
+        .groups
+        .iter()
+        .filter(|layer| dropped.contains(&layer.id))
+        .map(|layer| layer.at)
+        .collect();
+    let kept: Vec<u32> = (0..object.mark_count())
+        .filter(|at| !gone.contains(at))
+        .collect();
+    let split = kept.partition_point(|&at| (at as usize) < outer);
+    let mut items: Vec<Item> = kept.into_iter().map(Item::Keep).collect();
+    items.splice(split..split, into.iter().copied());
+    items
+}
+
 /// 去掉重复的编号，先后照旧。
 fn distinct(ids: &[ObjectId]) -> Vec<ObjectId> {
     let mut seen = BTreeSet::new();
     ids.iter().copied().filter(|id| seen.insert(*id)).collect()
+}
+
+/// `edit.regroup` 的各项检查，过了给出归属要变的对象。
+fn plan_regroup(
+    metas: &[Meta],
+    chosen: &BTreeSet<usize>,
+    from: Option<&str>,
+    into: Option<&str>,
+) -> Result<Vec<Moved>> {
+    let at = |z: usize| metas.get(z).ok_or_else(broken);
+    for &z in chosen {
+        let meta = at(z)?;
+        if meta.is_backdrop() {
+            return Err(EditError::Locked);
+        }
+        if meta.is_ocr_text() {
+            return Err(argument("识别出来的文字层不能编组"));
+        }
+    }
+    // 各个对象要去掉的几层（到 `from` 为止），和跟着它走的里面的小组
+    let mut dropped = Vec::with_capacity(chosen.len());
+    let mut moving: BTreeSet<&str> = BTreeSet::new();
+    for &z in chosen {
+        let groups = chain(at(z)?);
+        let depth = match from {
+            Some(from) => match groups.iter().position(|&id| id == from) {
+                Some(depth) => depth + 1,
+                None => return Err(argument("这些对象不在这一组里")),
+            },
+            None => 0,
+        };
+        moving.extend(&groups[depth..]);
+        dropped.push((z, groups[..depth].to_vec()));
+    }
+    let left_out = metas
+        .iter()
+        .enumerate()
+        .any(|(z, meta)| !chosen.contains(&z) && chain(meta).iter().any(|id| moving.contains(id)));
+    if left_out {
+        return Err(argument("编组里的对象要一起选上"));
+    }
+    // `into` 和它外面各层，取组里最上面那个对象身上的
+    let path: Vec<&str> = match into {
+        Some(into) => {
+            let Some(top) = metas
+                .iter()
+                .rev()
+                .map(chain)
+                .find(|chain| chain.contains(&into))
+            else {
+                return Err(argument("没有这个编组"));
+            };
+            let depth = top.iter().position(|&id| id == into).ok_or_else(broken)?;
+            top[..=depth].to_vec()
+        }
+        None => Vec::new(),
+    };
+    if from != into && path.iter().any(|id| moving.contains(id)) {
+        return Err(argument("不能把编组放进它自己里面"));
+    }
+    let groups = Groups::of(metas);
+    for &z in chosen {
+        if groups.locks(at(z)?) {
+            return Err(EditError::UserLocked);
+        }
+    }
+    let locked = metas
+        .iter()
+        .flat_map(|meta| &meta.groups)
+        .any(|layer| path.contains(&layer.id.as_str()) && groups.top(layer).locked);
+    if locked {
+        return Err(EditError::UserLocked);
+    }
+    // `into` 各层接组里现有的那一项：每一组取最上面那个对象身上的（名字、锁定以它为准）
+    let shared = path
+        .iter()
+        .map(|&id| {
+            metas
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(z, meta)| {
+                    let layer = meta.groups.iter().rev().find(|layer| layer.id == id)?;
+                    Some(Item::Shared { z, at: layer.at })
+                })
+                .ok_or_else(broken)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(dropped
+        .into_iter()
+        .filter(|(z, gone)| {
+            let old = metas.get(*z).map(chain).unwrap_or_default();
+            let new: Vec<&str> = path.iter().chain(&old[gone.len()..]).copied().collect();
+            new != old
+        })
+        .map(|(z, gone)| Moved {
+            z,
+            dropped: gone.into_iter().map(str::to_owned).collect(),
+            into: shared.clone(),
+        })
+        .collect())
 }
 
 // ---- 核对 ----
@@ -1180,13 +1328,25 @@ impl Session<'_> {
         plans: Vec<(usize, Vec<Relabel>)>,
         spares: &Spares,
     ) -> Result<Change> {
+        let mut log = ChangeLog::default();
+        let atoms = self.relabel_atoms(plans, spares, &mut log)?;
+        self.record(label, atoms);
+        Ok(log.finish(self.version))
+    }
+
+    /// [`Self::relabel`] 换上去、核对过的那几步，还没记进撤销栈；核对不过全部撤回。
+    fn relabel_atoms(
+        &mut self,
+        plans: Vec<(usize, Vec<Relabel>)>,
+        spares: &Spares,
+        log: &mut ChangeLog,
+    ) -> Result<Vec<Atom>> {
         let mut atoms = Vec::new();
         let mut checks = Vec::with_capacity(plans.len());
         for (page, list) in plans {
             checks.push(self.swap_in(page, &list, spares, &mut atoms)?);
         }
-        let mut log = ChangeLog::default();
-        self.apply_all(&mut atoms, &mut log)?;
+        self.apply_all(&mut atoms, log)?;
         let checked = checks.iter().try_fold(true, |ok, check| {
             Ok::<_, EditError>(ok && self.verify_relabel(check)?)
         });
@@ -1195,8 +1355,169 @@ impl Session<'_> {
             checked?;
             return Err(argument(UNKEPT));
         }
-        self.record(label, atoms);
+        Ok(atoms)
+    }
+
+    /// 图层面板拖进、拖出编组（《接口协议》6.5 `edit.regroup`）：`ids`（同一页上）里每个对象的组层是“外层 … →
+    /// `from` → 更里面的小组”，把 `from` 和它外面的各层换成“`into` 外面的各层 → `into`”，更里面的小组原样跟着走；同时
+    /// 照 [`ZOrder::Index`] 放到第 `index` 层。一步撤销。归属不变（`from`、`into` 一样）时就是调层级，同
+    /// [`Self::reorder`]；归属、顺序都没变时什么也不做。组里最后一个对象拿走以后组就没有了（标记跟着对象走）。
+    pub fn regroup(
+        &mut self,
+        ids: &[ObjectId],
+        from: Option<&str>,
+        into: Option<&str>,
+        index: usize,
+    ) -> Result<Change> {
+        let ids = distinct(ids);
+        if ids.is_empty() {
+            return Err(EditError::NoTarget);
+        }
+        self.doc.release_pages(KEPT_PAGES);
+        let mut pages = BTreeSet::new();
+        let mut chosen = BTreeSet::new();
+        for &id in &ids {
+            let (page, z) = self.locate(id)?;
+            pages.insert(page);
+            chosen.insert(z);
+        }
+        let (Some(&page), 1) = (pages.first(), pages.len()) else {
+            return Err(argument("只能挪同一页上的对象"));
+        };
+        let plan = {
+            let page_obj = self.doc.keep_page(page)?;
+            let metas = page_metas(&page_obj);
+            plan_regroup(&metas, &chosen, from, into)?
+        };
+        if from == into || plan.is_empty() {
+            return self.reorder(&ids, ZOrder::Index(index));
+        }
+        let before = self.ids.get(&page).cloned().ok_or_else(broken)?;
+        let selected: BTreeSet<ObjectId> = ids.iter().copied().collect();
+        let after = self.arrange_above_backdrop(page, ZOrder::Index(index), &before, &selected)?;
+        let reordering = after != before;
+        // 挪层级和 `edit.zOrder` 一样：这一页要过保真校验（新加的对象也一样），内容分成几条流的页先理顺——要赶在
+        // 换标记之前，摘下来等着撤销的对象记着老的流序号
+        let mut clips: Option<ClipLayout> = None;
+        if reordering {
+            if let Some(reason) = self.check_fidelity(page)? {
+                return Err(EditError::PageNotEditable { page, reason });
+            }
+            self.untangle(page)?;
+            clips = self.clip_layout(page)?.filter(|layout| !layout.is_empty());
+        } else {
+            self.prepare_marking(page, &ids)?;
+        }
+        let list = {
+            let page_obj = self.doc.keep_page(page)?;
+            let metas = page_metas(&page_obj);
+            let mut list = Vec::with_capacity(plan.len());
+            for moved in &plan {
+                let z = moved.z;
+                let object = page_obj.object(z).ok_or_else(broken)?;
+                let meta = metas.get(z).ok_or_else(broken)?;
+                let items = moved_layers(&object, meta, &moved.dropped, &moved.into);
+                let id = *before.get(z).ok_or_else(broken)?;
+                list.push(Relabel { id, z, items });
+            }
+            list
+        };
+        let mut log = ChangeLog::default();
+        let mut atoms = self.relabel_atoms(vec![(page, list)], &Spares::new()?, &mut log)?;
+        if reordering {
+            let moved: Vec<ObjectId> = before
+                .iter()
+                .copied()
+                .filter(|id| selected.contains(id))
+                .collect();
+            let order = Atom::Reorder {
+                page,
+                moved,
+                before,
+                after,
+            };
+            if let Err(error) = self.reorder_checked(order, clips.as_ref(), &mut log, &mut atoms) {
+                self.run(&mut atoms, false, &mut ChangeLog::default())?;
+                return Err(error);
+            }
+        }
+        let label = if into.is_some() {
+            "移进编组"
+        } else {
+            "移出编组"
+        };
+        self.record(label.to_owned(), atoms);
         Ok(log.finish(self.version))
+    }
+
+    /// `edit.regroup` 换过归属以后挪层级的那一步（[`Atom::Reorder`]）：做完照 `edit.zOrder` 核对层级写对了、文字剪切
+    /// 没丢，另核对各个对象身上的标记原样跟着走；过了记进 `atoms`，不过撤回这一步（前面的几步由调用方撤）。
+    fn reorder_checked(
+        &mut self,
+        mut order: Atom,
+        clips: Option<&ClipLayout>,
+        log: &mut ChangeLog,
+        atoms: &mut Vec<Atom>,
+    ) -> Result<()> {
+        let Atom::Reorder {
+            page,
+            ref before,
+            ref after,
+            ..
+        } = order
+        else {
+            return Err(broken());
+        };
+        // 挪之前各个对象身上的标记，挪完按新的先后应该一样
+        let kept: HashMap<ObjectId, Vec<Layer>> = before
+            .iter()
+            .copied()
+            .zip(self.page_layers(page)?)
+            .collect();
+        let after = after.clone();
+        self.apply(&mut order, true, log)?;
+        if let Err(error) = self.check_reordered(page, &after, &kept, clips) {
+            self.apply(&mut order, false, &mut ChangeLog::default())?;
+            return Err(error);
+        }
+        atoms.push(order);
+        Ok(())
+    }
+
+    /// 按内容流重新解析这一页，各个对象身上的清单，下标是层级。
+    fn page_layers(&self, page: usize) -> Result<Vec<Vec<Layer>>> {
+        let fresh = self.doc.load_page(page)?;
+        Ok(fresh
+            .objects()
+            .map(|object| object.marks().map(dump).collect())
+            .collect())
+    }
+
+    fn check_reordered(
+        &mut self,
+        page: usize,
+        after: &[ObjectId],
+        kept: &HashMap<ObjectId, Vec<Layer>>,
+        clips: Option<&ClipLayout>,
+    ) -> Result<()> {
+        if !self.order_written(page)? {
+            return Err(EditError::OrderNotWritten { page });
+        }
+        if let Some(clips) = clips
+            && self.clip_layout(page)?.as_ref() != Some(clips)
+        {
+            return Err(argument("这样调整层级会丢掉文字剪切，没有改"));
+        }
+        let now = self.page_layers(page)?;
+        let same = now.len() == after.len()
+            && after
+                .iter()
+                .zip(&now)
+                .all(|(id, now)| kept.get(id).is_some_and(|was| same_layers(was, now)));
+        if !same {
+            return Err(argument(UNKEPT));
+        }
+        Ok(())
     }
 
     /// 从另一份解析里取出换好清单的对象，排成换上去的几步；返回换完要核对的东西。
@@ -1222,6 +1543,15 @@ impl Session<'_> {
                     .ok_or(EditError::NoObject(relabel.id))
             })
             .collect::<Result<Vec<_>>>()?;
+        // 借别的对象身上的项时，那个对象要活到换完
+        let mut lenders: BTreeMap<usize, PageObject<'_>> = BTreeMap::new();
+        for item in list.iter().flat_map(|relabel| &relabel.items) {
+            if let Item::Shared { z, .. } = *item
+                && let Entry::Vacant(slot) = lenders.entry(z)
+            {
+                slot.insert(live.object(z).ok_or_else(broken)?);
+            }
+        }
         let wanted = list
             .iter()
             .zip(&objects)
@@ -1233,6 +1563,9 @@ impl Session<'_> {
                         match item {
                             Item::Keep(at) => object.mark_at(at),
                             Item::Spare(at) => holder.mark_at(at),
+                            Item::Shared { z, at } => {
+                                lenders.get(&z).and_then(|lender| lender.mark_at(at))
+                            }
                         }
                         .ok_or_else(broken)
                     })
@@ -1518,6 +1851,8 @@ fn set_own(
             match item {
                 Item::Keep(at) => object.mark_at(at),
                 Item::Spare(at) => holder.mark_at(at),
+                // 自己那一层不从别的对象身上接
+                Item::Shared { .. } => None,
             }
             .ok_or_else(broken)
         })

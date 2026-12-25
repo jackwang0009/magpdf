@@ -2515,6 +2515,165 @@ async fn a_line_of_text_is_read_and_changed_as_one_over_the_pipe() {
     drop(engine);
 }
 
+/// 版本比软件新的组件（`comp.tooNew`、5002）、改字前问一声（`text.checkText`）、图层面板拖进拖出编组
+/// （`edit.regroup`）：参数、返回值、错误码经管道走一遍。
+#[tokio::test]
+async fn too_new_components_text_check_and_regroup_travel_over_the_pipe() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let dir = TempDir::new("left-e2e");
+    let path = dir.join("三个词和一个新版本的日期.pdf");
+    let stream = "BT /F1 10 Tf 1 0 0 1 20 50 Tm (Hello) Tj ET \
+                  BT /F1 10 Tf 1 0 0 1 56 50 Tm (World) Tj ET \
+                  BT /F1 10 Tf 1 0 0 1 92 50 Tm (Foo) Tj ET \
+                  /MagComponent << /type (date) /content (2026-12-25) /size (10) /ver (2) >> BDC \
+                  BT /F1 10 Tf 1 0 0 1 150 50 Tm (2026-12-25) Tj ET EMC";
+    let content = format!(
+        "<< /Length {} >>\nstream\n{stream}\nendstream",
+        stream.len()
+    );
+    let pdf = classic_pdf(
+        &[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 100] \
+              /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+            content.as_bytes(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>",
+        ],
+        "",
+    );
+    std::fs::write(&path, pdf).unwrap();
+    let doc_id = open_path(&mut engine, &path.to_string_lossy()).await;
+    let ids = |objects: &[Value]| -> Vec<u64> {
+        objects.iter().map(|o| o["id"].as_u64().unwrap()).collect()
+    };
+    let objects = engine.objects(doc_id).await;
+    let [hello, world, foo, date] = ids(&objects)[..] else {
+        panic!("四个对象：{objects:?}")
+    };
+
+    // 太新的组件：列得出来，参数、颜色改不了
+    assert_eq!(objects[3]["comp"]["tooNew"], true, "{objects:?}");
+    assert!(objects[3]["comp"].get("modified").is_none());
+    for (method, params) in [
+        (
+            method::COMP_UPDATE,
+            json!({ "docId": doc_id, "baseVersion": 0, "compId": date, "params": { "content": "2027-01-01" } }),
+        ),
+        (
+            method::EDIT_SET_STYLE,
+            json!({
+                "docId": doc_id, "baseVersion": 0, "ids": [date],
+                "fill": { "space": "rgb", "components": [1.0, 0.0, 0.0] },
+            }),
+        ),
+    ] {
+        let refused = engine.call_err(method, params).await;
+        assert_eq!(refused["code"], ErrorCode::CompTooNew.code(), "{refused}");
+    }
+
+    // 改字前问一声：和随后真改返回的一样，改不了的原因和改字报的一样，问过版本号不动
+    let text = json!({ "docId": doc_id, "id": world, "text": "Hello Héllo Foo", "scope": "line" });
+    let check = engine.call(method::TEXT_CHECK_TEXT, text.clone()).await;
+    assert!(check.get("blocked").is_none(), "{check}");
+    assert!(
+        check["substituted"]
+            .as_str()
+            .is_some_and(|s| s.contains('é')),
+        "{check}"
+    );
+    assert!(check["substituteFont"].is_string(), "{check}");
+    let newline = json!({ "docId": doc_id, "id": world, "text": "a\nb" });
+    let blocked = engine.call(method::TEXT_CHECK_TEXT, newline).await;
+    let refused = engine
+        .call_err(
+            method::EDIT_SET_TEXT,
+            json!({ "docId": doc_id, "baseVersion": 0, "id": world, "text": "a\nb" }),
+        )
+        .await;
+    assert_eq!(blocked, json!({ "blocked": refused["message"] }));
+    for (id, code) in [
+        (9999, ErrorCode::ObjectNotFound),
+        (date, ErrorCode::InvalidArgument),
+    ] {
+        let refused = engine
+            .call_err(
+                method::TEXT_CHECK_TEXT,
+                json!({ "docId": doc_id, "id": id, "text": "x" }),
+            )
+            .await;
+        assert_eq!(refused["code"], code.code(), "{refused}");
+    }
+    let mut edit = text;
+    edit["baseVersion"] = json!(0);
+    let (_, _) = engine.edit(method::EDIT_SET_TEXT, edit).await;
+    let history = engine
+        .call(method::HISTORY_LIST, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(history["entries"].as_array().map(Vec::len), Some(1));
+    engine
+        .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+        .await;
+
+    // 拖进编组、再拖出来
+    let grouped = engine
+        .call(
+            method::EDIT_GROUP,
+            json!({ "docId": doc_id, "baseVersion": 2, "ids": [hello, world] }),
+        )
+        .await;
+    engine.event(event::DOC_CHANGED).await;
+    let group = grouped["group"].as_str().expect("组的标识").to_owned();
+    engine
+        .edit(
+            method::EDIT_REGROUP,
+            json!({
+                "docId": doc_id, "baseVersion": 3, "ids": [date], "from": null, "into": group,
+                "index": 0,
+            }),
+        )
+        .await;
+    let objects = engine.objects(doc_id).await;
+    assert_eq!(ids(&objects), [date, hello, world, foo]);
+    assert_eq!(objects[0]["groups"][0]["id"], group.as_str(), "{objects:?}");
+    assert_eq!(objects[0]["comp"]["tooNew"], true);
+    engine
+        .edit(
+            method::EDIT_REGROUP,
+            json!({
+                "docId": doc_id, "baseVersion": 4, "ids": [date], "from": group, "into": null,
+                "index": 3,
+            }),
+        )
+        .await;
+    let objects = engine.objects(doc_id).await;
+    assert_eq!(ids(&objects), [hello, world, foo, date]);
+    assert!(objects[3].get("groups").is_none(), "{objects:?}");
+    let history = engine
+        .call(method::HISTORY_LIST, json!({ "docId": doc_id }))
+        .await;
+    let labels: Vec<&str> = history["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["label"].as_str().unwrap())
+        .collect();
+    assert!(labels.ends_with(&["移进编组", "移出编组"]), "{labels:?}");
+    let refused = engine
+        .call_err(
+            method::EDIT_REGROUP,
+            json!({
+                "docId": doc_id, "baseVersion": 5, "ids": [foo], "from": group, "into": null,
+                "index": 0,
+            }),
+        )
+        .await;
+    assert_eq!(refused["message"], "这些对象不在这一组里", "{refused}");
+    // 引擎还开着这份文件时 Windows 删不掉目录：先让引擎退出
+    drop(engine);
+}
+
 /// 颜色（《接口协议》6.4 `obj.get` 的 `style`、6.5 `edit.setStyle`）：读出填充色和描边色，改了填充色读到新的。
 #[tokio::test]
 async fn styles_are_read_and_changed_over_the_pipe() {
@@ -11484,6 +11643,7 @@ async fn every_method_that_needs_a_permission_is_refused_at_the_door() {
         method::EDIT_DUPLICATE,
         method::EDIT_GROUP,
         method::EDIT_UNGROUP,
+        method::EDIT_REGROUP,
         method::EDIT_SET_META,
         method::EDIT_EXPLODE_FORM,
         method::EDIT_CROP_IMAGE,
@@ -12148,10 +12308,11 @@ const WRITING_METHODS: [&str; 6] = [
 const OTHER_METHODS: &str = "session.hello session.ping session.shutdown session.configure doc.open \
     doc.createBlank doc.createBuiltin template.builtins template.inspect overlay.basePage \
     doc.createOverlay doc.close doc.unlock doc.snapshot obj.list obj.hitTest obj.get obj.imageCrop \
-    obj.imageSource obj.exportImage text.line text.checkNumbers edit.transform edit.transformEach \
+    obj.imageSource obj.exportImage text.line text.checkText text.checkNumbers edit.transform \
+    edit.transformEach \
     edit.setText edit.setTextFont edit.setStyle font.system font.document color.document \
     color.objects color.pick color.show edit.zOrder edit.delete clipboard.copy edit.paste \
-    edit.duplicate edit.group edit.ungroup edit.setMeta edit.explodeForm edit.cropImage \
+    edit.duplicate edit.group edit.ungroup edit.regroup edit.setMeta edit.explodeForm edit.cropImage \
     edit.setClip edit.replaceImage edit.insertShape page.rotate page.deskew page.setCropBox \
     page.delete page.move history.undo history.redo history.list history.jump comp.place \
     comp.placeImage comp.placeSeamSeal comp.update comp.setField comp.setTabOrder comp.dissolve \

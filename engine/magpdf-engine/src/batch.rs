@@ -4,7 +4,8 @@
 //!   第 k 张（k 从 0 起）的序号是 起始值 + k × 步长；`{n}` 按这一页序号组件的补零位数写，页面上没有序号组件时
 //!   不补零。
 //! - 生成前逐张检查（[`check`]）：每一张的每个随序号变的组件都按参数定义检查一遍（[`ComponentSpec::check_drawable`]），
-//!   列出序号、第几页哪个组件、哪个参数、原因；顺带给出前几张和最后一张的预览。
+//!   列出序号、第几页哪个组件、哪个参数、原因；顺带给出前几张和最后一张的预览。随序号变的组件里有用更新版本的软件
+//!   做的（[`component::too_new`]），一张都不生成：参数读不准，照这一版的规矩画会悄悄印出不对的标签。
 //! - 生成（[`generate`]）在任务进程里跑（方案 3.3），读的是编辑进程写出来的当前文档（连同没保存的修改），不占
 //!   编辑进程的 PDFium 线程。模板页上随序号变的组件拿掉之后，剩下的固定内容（边框、固定文字、Logo）做成一个
 //!   Form XObject，每张都引用它，每一批只存一份（一批最多 [`PAGES_PER_CHUNK`] 页，原因见那个常量）；随序号
@@ -135,6 +136,8 @@ struct Variable {
     /// 在那一页上的层级序号。
     z: usize,
     spec: ComponentSpec,
+    /// 用更新版本的软件做的：生成不了。
+    too_new: bool,
 }
 
 /// 一页模板。
@@ -160,6 +163,7 @@ fn read_page(page: &Page<'_>, index: usize) -> TemplatePage {
             page: index,
             z,
             spec,
+            too_new: component::too_new(&object),
         });
     }
     TemplatePage { pad, variables }
@@ -203,6 +207,16 @@ fn column_name(variable: &Variable, pages: usize) -> String {
     }
 }
 
+/// 太新的组件给用户看的说明：带上内容的开头，一页上几个同类组件也认得出是哪个。
+fn too_new_message(spec: &ComponentSpec) -> String {
+    const SHOWN: usize = 20;
+    let mut content: String = spec.content.chars().take(SHOWN).collect();
+    if spec.content.chars().count() > SHOWN {
+        content.push('…');
+    }
+    format!("内容是“{content}”的这个组件是用更新版本的 MagPDF 做的，更新软件以后才能批量生成")
+}
+
 /// 生成前逐张检查（见本模块开头）。`pages` 是模板的页（PDFium 的页序号，按显示的先后）；`batch` 没给时按模板里
 /// 第一个序号组件的参数。只读。
 pub fn check(
@@ -219,7 +233,8 @@ pub fn check(
         template
             .iter()
             .flat_map(|page| &page.variables)
-            .find(|variable| variable.spec.kind == ComponentKind::Serial)
+            // 太新的序号组件参数读不准，不照它定总数
+            .find(|variable| variable.spec.kind == ComponentKind::Serial && !variable.too_new)
             .map_or(
                 SerialBatch {
                     total: 1,
@@ -249,13 +264,31 @@ pub fn check(
     let mut preview = Vec::new();
     let mut problems = Vec::new();
     let mut problem_count = 0;
+    // 太新的组件每个报一次（不按张数重复），排在最前面
+    for variable in template.iter().flat_map(|page| &page.variables) {
+        if !variable.too_new {
+            continue;
+        }
+        problem_count += 1;
+        if problems.len() < MAX_LISTED {
+            problems.push(BatchProblem {
+                n: batch.number(0),
+                page: variable.page,
+                component: column_name(variable, pages.len()),
+                key: component::VERSION_MARK,
+                message: too_new_message(&variable.spec),
+            });
+        }
+    }
     for k in 0..batch.total {
         let n = batch.number(k);
         let mut values = Vec::new();
         for page in &template {
             for variable in &page.variables {
                 let (label, text) = label_spec(&variable.spec, n, &batch, page.pad);
-                if let Err(problem) = label.check_drawable() {
+                if !variable.too_new
+                    && let Err(problem) = label.check_drawable()
+                {
                     problem_count += 1;
                     if problems.len() < MAX_LISTED {
                         problems.push(BatchProblem {
@@ -347,6 +380,10 @@ pub fn generate(
     for index in 0..src.page_count() {
         let page = src.page(index)?;
         let template = read_page(&page, index);
+        // 检查时就拦下了（见 [`check`]），这里再守一道：宁可不生成
+        if let Some(variable) = template.variables.iter().find(|variable| variable.too_new) {
+            return Err(BatchError::Invalid(too_new_message(&variable.spec)));
+        }
         let mut variables = Vec::new();
         for variable in &template.variables {
             let object = page

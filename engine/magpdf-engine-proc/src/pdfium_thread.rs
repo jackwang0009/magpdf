@@ -25,7 +25,7 @@ use magpdf_engine::component::{CheckboxOptions, ComponentKind, ComponentSpec, Ow
 use magpdf_engine::edit::{
     Change, Clipboard, Dissolved, EditError, FontRequest, History, HitMode, ImageCropView,
     LineText, ObjectId, ObjectStyle, ObjectSummary, ObjectText, OriginalData, Paint, PathStyle,
-    SeamPlaced, Session, ShapeSpec, TextFontOutcome, TextOutcome, TextScope, ZOrder,
+    SeamPlaced, Session, ShapeSpec, TextCheck, TextFontOutcome, TextOutcome, TextScope, ZOrder,
 };
 use magpdf_engine::fonts::{FontCache, PageFont};
 use magpdf_engine::image_component::{ImageAsset, ImageKind, SealPicture, SeamEdge};
@@ -264,6 +264,13 @@ pub enum EditOp {
     /// 去掉对象最外层的编组（见 `Session::ungroup`）。
     Ungroup {
         ids: Vec<ObjectId>,
+    },
+    /// 图层面板拖进、拖出编组，同时挪层级（见 `Session::regroup`）。
+    Regroup {
+        ids: Vec<ObjectId>,
+        from: Option<String>,
+        into: Option<String>,
+        index: usize,
     },
     /// 改对象自己的名字、锁定（见 `Session::set_meta`）。
     SetMeta {
@@ -704,6 +711,14 @@ pub enum Job {
         doc_id: u32,
         id: ObjectId,
         reply: Reply<LineText>,
+    },
+    /// 改字前问一声会换哪些字的字体（`text.checkText`），不改文档。
+    CheckText {
+        doc_id: u32,
+        id: ObjectId,
+        text: String,
+        scope: TextScope,
+        reply: Reply<TextCheck>,
     },
     /// 裁剪对话框要的整张图和现在露出的部分，只读。
     ImageCrop {
@@ -1268,6 +1283,24 @@ impl EngineHandle {
             id,
             format,
             path,
+            reply,
+        })
+        .await
+    }
+
+    /// 改字前问一声（见 `Session::check_text`）。
+    pub async fn check_text(
+        &self,
+        doc_id: u32,
+        id: ObjectId,
+        text: String,
+        scope: TextScope,
+    ) -> std::result::Result<TextCheck, EngineError> {
+        self.ask(|reply| Job::CheckText {
+            doc_id,
+            id,
+            text,
+            scope,
             reply,
         })
         .await
@@ -2210,6 +2243,20 @@ impl PdfiumState {
                         .and_then(|d| Ok(d.session.text_line(id)?)),
                 );
             }
+            Job::CheckText {
+                doc_id,
+                id,
+                text,
+                scope,
+                reply,
+            } => {
+                let outcome = self
+                    .find_mut(doc_id)
+                    .and_then(|d| Ok(d.session.check_text(id, &text, scope)?));
+                // 保真校验可能刚做出结论
+                self.report_new_verdicts(doc_id);
+                let _ = reply.send(outcome);
+            }
             Job::ImageCrop { doc_id, id, reply } => {
                 let _ = reply.send(
                     self.find_mut(doc_id)
@@ -2989,6 +3036,12 @@ impl PdfiumState {
                 change
             }
             EditOp::Ungroup { ids } => session.ungroup(&ids)?,
+            EditOp::Regroup {
+                ids,
+                from,
+                into,
+                index,
+            } => session.regroup(&ids, from.as_deref(), into.as_deref(), index)?,
             EditOp::SetMeta {
                 ids,
                 name,

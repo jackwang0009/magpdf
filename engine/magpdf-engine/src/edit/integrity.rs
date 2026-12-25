@@ -46,12 +46,15 @@ fn tag(object: &PageObject<'_>) -> Option<String> {
 }
 
 impl Session<'_> {
-    /// 给摘要里的组件填上有没有被别的软件改过。没查过的一起查，这一页只导出一次。
+    /// 给摘要里的组件填上有没有被别的软件改过。没查过的一起查，这一页只导出一次。太新的组件不查：新版本的校验值
+    /// 怎么算这里不知道。
     pub(super) fn find_modified(&mut self, page: usize, summaries: &mut [ObjectSummary]) {
         let unchecked: Vec<(ObjectId, usize)> = summaries
             .iter()
             .filter(|summary| {
-                summary.component.is_some() && !self.checked.contains_key(&summary.id)
+                summary.component.is_some()
+                    && !summary.too_new
+                    && !self.checked.contains_key(&summary.id)
             })
             .map(|summary| (summary.id, summary.z))
             .collect();
@@ -61,7 +64,8 @@ impl Session<'_> {
             tracing::warn!(page, %error, "组件有没有被改过查不了");
         }
         for summary in summaries {
-            summary.modified = self.checked.get(&summary.id) == Some(&Checked::Changed);
+            summary.modified =
+                !summary.too_new && self.checked.get(&summary.id) == Some(&Checked::Changed);
         }
     }
 

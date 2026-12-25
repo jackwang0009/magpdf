@@ -44,6 +44,7 @@ pub(crate) fn needs(
         | method::OBJ_GET
         | method::OBJ_IMAGE_CROP
         | method::TEXT_LINE
+        | method::TEXT_CHECK_TEXT
         | method::TEXT_CHECK_NUMBERS
         | method::BARCODE_READ
         | method::FONT_DOCUMENT
@@ -92,6 +93,7 @@ pub(crate) fn needs(
         | method::EDIT_DUPLICATE
         | method::EDIT_GROUP
         | method::EDIT_UNGROUP
+        | method::EDIT_REGROUP
         | method::EDIT_SET_META
         | method::EDIT_EXPLODE_FORM
         | method::EDIT_CROP_IMAGE
@@ -178,6 +180,7 @@ mod tests {
             "edit.duplicate",
             "edit.group",
             "edit.ungroup",
+            "edit.regroup",
             "edit.setMeta",
             "edit.explodeForm",
             "edit.cropImage",

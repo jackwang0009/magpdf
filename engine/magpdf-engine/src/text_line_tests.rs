@@ -9,6 +9,7 @@
 //! 对象、层级、编号、画面、保存出来的文件都回到原样。
 
 mod basic;
+mod check;
 mod corpus;
 mod geometry;
 mod limits;

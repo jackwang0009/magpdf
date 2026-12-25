@@ -73,7 +73,7 @@ pub use dissolve::Dissolved;
 pub use form_explode::FORM_EXPLODE_MAX_OBJECTS;
 pub(crate) use grouping::LayerCopy;
 pub use image_edit::{ImageCropView, OriginalData, visible_bounds};
-pub use line_edit::{LineSegment, LineText, TextScope};
+pub use line_edit::{LineSegment, LineText, TextCheck, TextScope};
 pub use seam::{
     SEAM_MAX_PAGES, SEAM_STRIP_MIN_MM, SEAM_WIDTH_MAX_MM, SEAM_WIDTH_MIN_MM, SeamPlaced,
     check_seam_numbers,
@@ -148,6 +148,9 @@ pub struct ObjectSummary {
     pub tilted: bool,
     /// 组件里的内容和生成时对不上：被别的软件改过（《私有数据格式》4.5）。
     pub modified: bool,
+    /// 组件是用更新版本的软件做的（《私有数据格式》第 8 节，协议的 `comp.tooNew`）：只能整体挪、删、复制，参数和
+    /// 颜色改不了，不查校验值（`modified` 一定是 `false`）。
+    pub too_new: bool,
     /// 所在的 PDF 图层的名字（[`layers`]），几层套着时是最里面那一层；套打底图不给。
     pub layer: Option<String>,
 }
@@ -223,6 +226,9 @@ pub enum EditError {
     Component(ComponentProblem),
     #[error("对象 {} 不是组件", .0.0)]
     NotComponent(ObjectId),
+    /// 组件是用更新版本的软件做的（《私有数据格式》第 8 节）：参数读不准，不能按它重新生成，也不能改颜色。
+    #[error("这个组件是用更新版本的 MagPDF 做的，需要更新软件才能修改")]
+    ComponentTooNew,
     /// 不是普通的文字对象（不是文字，或者是文本组件：组件改参数）。
     #[error("对象 {} 不是能直接改字的文字对象", .0.0)]
     NotText(ObjectId),
@@ -320,6 +326,11 @@ const TEXT_SIZE_RANGE: std::ops::RangeInclusive<f32> = 4.0..=200.0;
 
 /// 换字体时缺字的说明里最多列几个字。
 const LISTED_MISSING: usize = 10;
+
+/// 新的文字对象带不过原来的剪切时的说法。
+fn clip_refused() -> EditError {
+    EditError::Text("这段文字的剪切带不过去（剪切里有文字或者内容流解释不了），没有改".to_owned())
+}
 
 /// 改字失败时给用户看的说法。
 fn text_problem(error: &magpdf_text::EditError) -> String {
@@ -1212,6 +1223,7 @@ impl<'lib> Session<'lib> {
 
     /// 改填充色，颜色和不透明度都按 `color` 设。撤销恢复改之前的颜色。
     pub fn set_fill(&mut self, ids: &[ObjectId], color: Rgba) -> Result<Change> {
+        self.ensure_not_too_new(ids)?;
         self.execute("改 {n} 个对象的填充色", ids, |id| Atom::Fill {
             id,
             before: None,
@@ -1671,7 +1683,7 @@ impl<'lib> Session<'lib> {
 
     /// 序号组件变了（置入、改参数）：这一页上引用了 `{n}`、`{N}` 的组件按新的 `vars` 重新生成（《组件参数定义》
     /// 2.3），返回换掉它们的几步，和序号组件的那一步记在一起。`skip` 是序号组件自己的层级序号。
-    /// 只能叠加内容的页上，打开时就有的组件不动（改不了），显示的还是原来的序号。
+    /// 只能叠加内容的页上，打开时就有的组件不动（改不了），显示的还是原来的序号；被文字剪着的、太新的组件同样不动。
     fn follow_serial(
         &mut self,
         page: usize,
@@ -1685,8 +1697,10 @@ impl<'lib> Session<'lib> {
             page_obj
                 .objects()
                 .enumerate()
+                // 太新的组件照旧留着原来的样子：按这一版的规矩重新生成会把内容改错
                 .filter(|(z, object)| {
                     Some(*z) != skip
+                        && !crate::component::too_new(object)
                         && ComponentSpec::read(object).is_some_and(|spec| spec.uses_placeholders())
                 })
                 .filter_map(|(z, _)| Some((z, *ids.get(z)?)))
@@ -2454,6 +2468,41 @@ impl<'lib> Session<'lib> {
         Ok(made)
     }
 
+    /// [`Self::inherit`] 会不会因为剪切带不过去而拒绝：只做不动文档的那几样检查（`text.checkText` 用）。
+    fn ensure_inheritable(&mut self, id: ObjectId, page: usize, z: usize) -> Result<()> {
+        let clipped = {
+            let page_obj = self.doc.keep_page(page)?;
+            let object = page_obj.object(z).ok_or(EditError::NoObject(id))?;
+            object.clip_path_count() > 0
+        };
+        if clipped {
+            self.ensure_clip_not_stuck(id)?;
+            self.clip_stream(page, z)?;
+        }
+        Ok(())
+    }
+
+    /// 第 `id` 个对象的剪切要跟着新对象走：被文字剪着、跟不了的拒绝。
+    fn ensure_clip_not_stuck(&mut self, id: ObjectId) -> Result<()> {
+        if self.clip_stays(&[id])?.contains(&id) {
+            return Err(clip_refused());
+        }
+        Ok(())
+    }
+
+    /// 第 `z` 个对象的剪切写在第几条内容流里；剪切里有文字、内容解释不了的拒绝。
+    fn clip_stream(&mut self, page: usize, z: usize) -> Result<usize> {
+        let (_, _, map) = self.parse_page(page)?.ok_or_else(clip_refused)?;
+        if map
+            .objects
+            .get(z)
+            .is_none_or(|object| !object.params.clip_texts.is_empty())
+        {
+            return Err(clip_refused());
+        }
+        set_clip::stream_of(&map, z)
+    }
+
     /// 给 `made` 套上第 `z` 个对象的剪切，写进那个对象所在的内容流（经临时页重新解析，见
     /// [`Document::reparse_in_stream`]）。带不过去（剪切里有文字）就拒绝。
     fn clip_like(
@@ -2463,27 +2512,13 @@ impl<'lib> Session<'lib> {
         z: usize,
         made: DetachedObject,
     ) -> Result<DetachedObject> {
-        let refuse = || {
-            EditError::Text(
-                "这段文字的剪切带不过去（剪切里有文字或者内容流解释不了），没有改".to_owned(),
-            )
-        };
-        if self.clip_stays(&[id])?.contains(&id) {
-            return Err(refuse());
-        }
+        let refuse = clip_refused;
+        self.ensure_clip_not_stuck(id)?;
         // 内容分成几条流的原有页先理顺（本来写进页面时也要做），流的序号才对得上
         if !self.created.contains(&id) {
             self.untangle(page)?;
         }
-        let (_, _, map) = self.parse_page(page)?.ok_or_else(refuse)?;
-        if map
-            .objects
-            .get(z)
-            .is_none_or(|object| !object.params.clip_texts.is_empty())
-        {
-            return Err(refuse());
-        }
-        let stream = set_clip::stream_of(&map, z)?;
+        let stream = self.clip_stream(page, z)?;
         let before = {
             let object = made.as_object();
             (object.matrix(), (object.kind(), object.bounds()))
@@ -2547,6 +2582,25 @@ impl<'lib> Session<'lib> {
         })
     }
 
+    /// `ids` 里有用更新版本的软件做的组件时报 [`EditError::ComponentTooNew`]。找不到的对象不管，由后面照原来的
+    /// 办法报。
+    fn ensure_not_too_new(&mut self, ids: &[ObjectId]) -> Result<()> {
+        self.doc.release_pages(KEPT_PAGES);
+        for &id in ids {
+            let Ok((page, z)) = self.locate(id) else {
+                continue;
+            };
+            let page_obj = self.doc.keep_page(page)?;
+            if page_obj
+                .object(z)
+                .is_some_and(|object| crate::component::too_new(&object))
+            {
+                return Err(EditError::ComponentTooNew);
+            }
+        }
+        Ok(())
+    }
+
     /// 组件现在的参数。
     pub fn component(&mut self, id: ObjectId) -> Result<ComponentSpec> {
         self.doc.release_pages(KEPT_PAGES);
@@ -2570,6 +2624,8 @@ impl<'lib> Session<'lib> {
         spec: &ComponentSpec,
         at: Option<(f32, f32)>,
     ) -> Result<Change> {
+        // 太新的组件先拦下：新版本的参数照这一版的规矩可能通不过检查，不该报成参数错误
+        self.ensure_not_too_new(&[id])?;
         spec.validate().map_err(EditError::Component)?;
         if at.is_some_and(|(x, y)| !x.is_finite() || !y.is_finite()) {
             return Err(EditError::Argument("at 要是页面上的一个点".to_owned()));
@@ -3846,6 +3902,7 @@ fn summary(
         .as_ref()
         .filter(|spec| spec.kind == ComponentKind::Text)
         .and_then(|_| BoxMarks::read(object));
+    let too_new = component.is_some() && crate::component::too_new(object);
     let matrix = object.matrix();
     let tilted = component
         .as_ref()
@@ -3906,6 +3963,7 @@ fn summary(
         locked: groups.locks(meta),
         tilted,
         modified: false,
+        too_new,
         layer: layers::name_of(meta, z, layers),
     }
 }
