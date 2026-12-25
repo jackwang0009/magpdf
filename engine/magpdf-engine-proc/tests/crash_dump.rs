@@ -171,6 +171,7 @@ fn a_crashing_engine_leaves_a_minidump_and_exits_with_the_access_violation_code(
     let secret = "机密货主张三-合同ABC-998877-SECRET";
     let dir = temp_dir("dump");
     let reports_before = wer_reports();
+    let started = std::time::Instant::now();
     let child = engine()
         .arg("--crash-for-test")
         .arg(secret)
@@ -183,6 +184,7 @@ fn a_crashing_engine_leaves_a_minidump_and_exits_with_the_access_violation_code(
         .unwrap();
     let pid = child.id();
     let output = child.wait_with_output().unwrap();
+    let took = started.elapsed();
     // 退出码和没装崩溃处理时一样：过滤器用异常代码结束进程
     assert_eq!(output.status.code(), Some(ACCESS_VIOLATION), "{output:?}");
     // 没有交给 Windows 错误报告
@@ -193,7 +195,9 @@ fn a_crashing_engine_leaves_a_minidump_and_exits_with_the_access_violation_code(
     );
 
     let dumps = dumps_in(&dir);
-    assert_eq!(dumps.len(), 1, "{dumps:?}");
+    // 没有 `.dmp`、留着 `.part`，是没等到写完就结束了
+    let files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+    assert_eq!(dumps.len(), 1, "进程 {took:?} 后退出，留下 {files:?}");
     let name = dumps[0].file_name().unwrap().to_string_lossy().into_owned();
     assert!(
         name.starts_with("magpdf-engine-") && name.ends_with(&format!("-{pid}.dmp")),

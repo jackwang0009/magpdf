@@ -64,7 +64,10 @@ use crate::{dumpscrub, logfile, scrub};
 /// 最多留几份转储。
 pub const KEEP_DUMPS: usize = 5;
 /// 异常过滤器最多等多久写转储（毫秒）。写不出来也照样结束进程。
-pub const DUMP_WAIT_MS: u32 = 2000;
+///
+/// 平时不到 0.1 秒就写完，这只是上限。原来是 2 秒，刚开机、正忙的机器上不够（2026-12-25 GitHub 的机器上有一次没等到），
+/// 转储就丢了。引擎卡在这里时用户不用干等 10 秒：写转储时别的线程都停着，心跳 5 秒没有应答，主进程就把它换掉。
+pub const DUMP_WAIT_MS: u32 = 10_000;
 /// 转储文件的路径最多多少个 UTF-16 字符（含结尾的 0）。
 const PATH_CAP: usize = 1024;
 /// 拿不到异常记录时进程的退出码（`STATUS_UNSUCCESSFUL`）。

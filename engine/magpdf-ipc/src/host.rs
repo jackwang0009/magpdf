@@ -255,8 +255,8 @@ enum Gone {
     Shutdown,
 }
 
-/// 崩溃的引擎写转储最多要等的时间（崩溃转储那一头最多等 2 秒，再留点余量）。
-const EXIT_GRACE: Duration = Duration::from_secs(4);
+/// 崩溃的引擎写转储最多要等的时间（崩溃转储那一头最多等 10 秒，再留点余量）。
+const EXIT_GRACE: Duration = Duration::from_secs(12);
 
 impl Running {
     /// 这个引擎不用了：交给另一个线程收尾，不耽误换新引擎。

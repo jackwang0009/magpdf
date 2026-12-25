@@ -62,9 +62,13 @@ jobs:
           $code = $LASTEXITCODE
           Get-Content cargo-test.log -Encoding utf8
           if ($code -ne 0) {
-            Select-String -Path cargo-test.log -Encoding utf8 -Pattern ' \.\.\. FAILED$|^failures:$|panicked at|test result: FAILED' |
+            # panicked 的下一行是断言的说明，一起带上
+            Select-String -Path cargo-test.log -Encoding utf8 -Context 0, 1 -Pattern ' \.\.\. FAILED$|^failures:$|panicked at|test result: FAILED' |
               Select-Object -First 8 |
-              ForEach-Object { "::error::$($_.Line.Trim())" }
+              ForEach-Object {
+                $more = if ($_.Line -match 'panicked at') { " $($_.Context.PostContext)" }
+                "::error::$($_.Line.Trim())$more"
+              }
             Get-Content cargo-test.log -Encoding utf8 -Tail 30 |
               ForEach-Object { "::error::tail: $($_.TrimEnd())" }
           }
