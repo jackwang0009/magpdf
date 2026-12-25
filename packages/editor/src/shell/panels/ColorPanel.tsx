@@ -8,6 +8,7 @@ import { textStyleOf } from '../../document/textStyle';
 import type { PageObject } from '../../document/types';
 import { format, t } from '../../i18n';
 import { editorStore, useEditorStore } from '../../store/editorStore';
+import { tooNewReason } from '../../store/pageAccess';
 import { applyColor, paintTarget, selectedObjects } from '../../store/paint';
 import { useEditorHost } from '../editorHost';
 import { ColorValues } from './ColorValues';
@@ -121,6 +122,8 @@ export function ColorPanel({ api }: { readonly api?: PanelVisibility }) {
     objects.length === 1 && objects[0]!.object.component?.kind === 'text'
       ? objects[0]!.object
       : null;
+  /** 更新版本的软件做的“文本”组件：改颜色的控件灰着、悬停写原因 */
+  const outdated = component !== null && tooNewReason(component) !== null;
   const paintable = component
     ? []
     : objects.flatMap(({ object }) =>
@@ -285,7 +288,7 @@ export function ColorPanel({ api }: { readonly api?: PanelVisibility }) {
         className={`mg-colors-chip mg-colors-chip-${side}`}
         aria-pressed={side === role}
         aria-label={label}
-        title={label}
+        title={outdated && blocked ? blocked : label}
         disabled={disabled}
         onClick={() => editorStore.getState().setPaintRole(side)}
       >
@@ -360,6 +363,7 @@ export function ColorPanel({ api }: { readonly api?: PanelVisibility }) {
         documentId={documentId}
         editor={editor}
         active={visible}
+        disabledReason={outdated ? (blocked ?? undefined) : undefined}
         onPick={commit}
       />
     </PanelFrame>

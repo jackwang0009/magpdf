@@ -1,3 +1,4 @@
+import { format, t } from '../i18n';
 import { componentDef, normalizeHex, paramDefault, readParam } from './componentParams';
 import type { ParamValue } from './componentParams';
 import { TEXT_SIZE_DEFAULT } from './components';
@@ -174,6 +175,17 @@ export function newTextValues(content: string, style: TextStyle): ComponentValue
 
 /** “字体已替换”提示里最多写出几个被换的字，多的用“等”。 */
 export const SUBSTITUTED_CHARS_SHOWN = 10;
+
+/**
+ * “字体已替换：原字体缺少“柒”字，这个字用了黑体”（《交互设计》3.2）：改字以后状态栏上说的、编辑框旁边提示的是
+ * 同一句。`chars` 是换了字体的字，`font` 是换上去的字体的名字。
+ */
+export function substitutedSentence(chars: string, font: string): string {
+  return format(
+    Array.from(chars).length === 1 ? t.properties.fontSubstitutedOne : t.properties.fontSubstituted,
+    { chars: shownSubstitutedChars(chars), font },
+  );
+}
 
 /** 被换的字，太多时只留前 {@link SUBSTITUTED_CHARS_SHOWN} 个，后面加“等”。按字（码点）数，不拆开代理对。 */
 export function shownSubstitutedChars(chars: string): string {

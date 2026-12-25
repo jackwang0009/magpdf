@@ -1277,6 +1277,13 @@
   margin: 0;
 }
 
+/* 可以按住左右拖改值的名称（《交互设计》第 1 节） */
+[data-scrub] {
+  cursor: ew-resize;
+  user-select: none;
+  touch-action: none;
+}
+
 /* 带单位的数值框：输入框占满，单位跟在后面 */
 .mg-mm-field {
   display: flex;
@@ -1338,6 +1345,10 @@
 .mg-layers li.mg-drop-below {
   box-shadow: inset 0 -2px 0 var(--mg-accent);
 }
+/* 放进这一组：组行整行描边 */
+.mg-layers li.mg-drop-into {
+  box-shadow: inset 0 0 0 2px var(--mg-accent);
+}
 .mg-layer-context-menu {
   position: fixed;
   inset: auto;
@@ -1346,6 +1357,7 @@
 .mg-canvas-menu {
   position: fixed;
   inset: auto;
+  box-sizing: border-box;
   min-width: 180px;
   max-height: calc(100vh - 8px);
   overflow-y: auto;
@@ -1494,6 +1506,10 @@
 /* 组件被别的软件改过：灰色感叹号 */
 .mg-layer-mark.mg-modified {
   color: var(--mg-text-muted);
+}
+/* 组件是更新版本的软件做的：小锁，用提醒色，和行前面“锁定”开关的锁分得开 */
+.mg-layer-mark.mg-too-new {
+  color: var(--mg-search-highlight);
 }
 .mg-layer-mark.mg-warn {
   color: var(--mg-search-highlight);
@@ -1985,6 +2001,48 @@ button.mg-history-step:not(:disabled):hover {
 }
 .mg-canvas-text-edit[aria-invalid='true'] {
   border-color: var(--mg-danger);
+}
+/* 停手时问引擎改上去会怎样：换字体的字下面的点状下划线画在输入框后面同字体的一层上，输入框底色透明 */
+.mg-canvas-text-edit.mg-canvas-text-checked {
+  background: transparent;
+}
+.mg-canvas-text-mirror {
+  position: absolute;
+  z-index: 1;
+  box-sizing: border-box;
+  padding: 0 3px;
+  border: 1px solid transparent;
+  overflow: hidden;
+  white-space: pre;
+  background: var(--mg-input);
+  color: transparent;
+  font: inherit;
+  pointer-events: none;
+}
+.mg-canvas-text-missing {
+  text-decoration: underline dotted var(--mg-substitution) 2px;
+  text-underline-offset: 2px;
+}
+.mg-canvas-text-hint {
+  position: absolute;
+  z-index: 2;
+  box-sizing: border-box;
+  max-width: calc(100% - 8px);
+  padding: 2px 6px;
+  border: 1px solid var(--mg-line);
+  border-radius: 3px;
+  background: var(--mg-panel);
+  color: var(--mg-text);
+  font-size: var(--mg-font-size-small);
+  pointer-events: none;
+}
+.mg-canvas-text-hint.is-blocked {
+  color: var(--mg-search-highlight);
+}
+.mg-canvas-text-hint:empty {
+  padding: 0;
+  border: 0;
+  background: none;
 }
 /* 多行编辑框（文字工具新建文字、改“文本”组件）：不出滚动条，大小由控制器按内容算；有框的文本自动换行（见下） */
 .mg-canvas-text-box {
@@ -3808,6 +3866,16 @@ button.mg-history-step:not(:disabled):hover {
 }
 .mg-colors-cell:hover {
   border-color: var(--mg-text-muted);
+}
+.mg-colors-spot:disabled,
+.mg-colors-cell:disabled {
+  opacity: 0.4;
+}
+.mg-colors-spot:disabled:hover {
+  background: transparent;
+}
+.mg-colors-cell:disabled:hover {
+  border-color: transparent;
 }
 .mg-colors-spot:focus-visible,
 .mg-colors-cell:focus-visible,

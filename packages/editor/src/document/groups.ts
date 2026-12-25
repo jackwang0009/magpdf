@@ -62,6 +62,38 @@ export function inScope(object: PageObject, page: number, scope: GroupScope): bo
   return page === scope.page && scope.ids.every((id, depth) => object.groups?.[depth]?.id === id);
 }
 
+/** 从最外层到组 `id` 的编号（按页上任一成员认）；`null`（最外层）和这一页上没有的组是空的。 */
+export function groupPath(objects: readonly PageObject[], id: string | null): readonly string[] {
+  if (id === null) return [];
+  for (const object of objects) {
+    const chain = object.groups ?? [];
+    const at = chain.findIndex((group) => group.id === id);
+    if (at >= 0) return chain.slice(0, at + 1).map((group) => group.id);
+  }
+  return [];
+}
+
+/**
+ * 拖进、拖出编组（`edit.regroup`）以后要换到哪一层：进到的组里选中的对象被拿出了那一组，是它们现在在的那一层（从
+ * 最外层到 `into` 的编号，空的是出组）；别的时候是 null。按挪之前第 `page` 页的对象算。
+ */
+export function scopeAfterRegroup(
+  doc: {
+    readonly groupScope?: GroupScope;
+    readonly selection: readonly string[];
+    readonly snapshot: { readonly pages: readonly PageSnapshot[] };
+  },
+  page: number,
+  move: { readonly ids: readonly string[]; readonly into: string | null },
+): readonly string[] | null {
+  const scope = doc.groupScope;
+  if (!scope || scope.page !== page) return null;
+  const path = groupPath(doc.snapshot.pages[page]?.objects ?? [], move.into);
+  if (scope.ids.every((id, depth) => path[depth] === id)) return null;
+  const moved = new Set(move.ids);
+  return doc.selection.some((id) => moved.has(id)) ? path : null;
+}
+
 /**
  * 点到这个对象时要一起选中的是哪一组：进到的组里面是当前这一层里它所在的小组，在外面是它最外层的组；对象自己就是
  * 一个单位时是 undefined。

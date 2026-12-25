@@ -6,7 +6,9 @@ import { inflateRect } from '../geometry';
 import type { Point, Rect, Size } from '../geometry';
 import { visibleHandles } from '../tools/handles';
 import { TRANSFORM_HANDLE_SIZE } from '../tools/transformTool';
+import type { MarkKind } from '../store/objectMarks';
 import { rulerTicks } from './rulers';
+import type { DimScene } from './scopeDim';
 
 /**
  * 叠加层（Canvas 2D）：选择框、控制点、框选矩形、拖动预览、标尺、识别文字的查找高亮、编号检查的虚线框、套打
@@ -44,6 +46,10 @@ export interface OverlayScene {
   readonly selectionBox: Rect | null;
   /** 进到了编组里面时这一层的外框（画灰色虚线） */
   readonly scope: Rect | null;
+  /** 进到了编组里面时盖在这一页别的对象上的半透明白（画在最底下） */
+  readonly dim?: DimScene | null;
+  /** 选中的对象上要提醒的记号（选框右上角外侧，《交互设计》4.3） */
+  readonly marks?: readonly CanvasMark[];
   /** 选框上画不画 8 个控制点。选区不能修改时不画（方案 2.3：只能叠加内容的页上的原有对象） */
   readonly handles: boolean;
   readonly marquee: Rect | null;
@@ -148,6 +154,14 @@ export interface FieldBadge {
   readonly clicked: boolean;
 }
 
+/** 画布上的对象记号：`center` 是记号中心（屏幕坐标），一个记号 {@link MARK_SIZE} 见方。 */
+export interface CanvasMark {
+  readonly center: Point;
+  readonly kind: MarkKind;
+}
+
+export const MARK_SIZE = 14;
+
 const BADGE_SIZE = 18;
 
 /** 序号徽章占的地方：在字段左上角里面；三位数时宽一点。 */
@@ -183,6 +197,8 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, scene: OverlayScene):
   ctx.beginPath();
   ctx.rect(0, 0, viewport.width - offset, viewport.height - offset);
   ctx.clip();
+
+  if (scene.dim) drawDim(ctx, scene.dim);
 
   // 页面描边
   ctx.strokeStyle = palette.pageOutline;
@@ -308,6 +324,8 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, scene: OverlayScene):
       drawAngleLabel(ctx, scene.rotation, box.x + box.width / 2, box.y);
     }
   }
+
+  if (scene.marks?.length) drawObjectMarks(ctx, scene.marks);
 
   // 填写顺序的序号徽章：点过的实心，没点过的空心
   if (scene.badges.length > 0) {
@@ -642,6 +660,85 @@ function drawGap(ctx: CanvasRenderingContext2D, gap: GapMark): void {
 function tracePolygon(ctx: CanvasRenderingContext2D, points: readonly Point[]): void {
   ctx.beginPath();
   addPolygon(ctx, points);
+}
+
+/** 进到编组里面时别的对象变淡的不透明度。 */
+const DIM_ALPHA = 0.5;
+
+/**
+ * 盖在进到的组所在的页上，成员处挖空。矩形直接 `clearRect`（往外取整，免得留下细边），几百个也很快；转过、斜过的
+ * 四边形用 `destination-out` 一个个抠掉。画在最底下，别的标记照样画在上面。
+ */
+function drawDim(ctx: CanvasRenderingContext2D, dim: DimScene): void {
+  const { page, holes, quads } = dim;
+  ctx.globalAlpha = DIM_ALPHA;
+  ctx.fillStyle = palette.handleFill;
+  ctx.fillRect(page.x, page.y, page.width, page.height);
+  ctx.globalAlpha = 1;
+  for (const hole of holes) {
+    const x = Math.floor(hole.x);
+    const y = Math.floor(hole.y);
+    ctx.clearRect(x, y, Math.ceil(hole.x + hole.width) - x, Math.ceil(hole.y + hole.height) - y);
+  }
+  if (quads.length === 0) return;
+  ctx.globalCompositeOperation = 'destination-out';
+  // 抠掉时只看不透明度
+  ctx.fillStyle = '#000000';
+  for (const quad of quads) {
+    tracePolygon(ctx, quad);
+    ctx.fill();
+  }
+  ctx.globalCompositeOperation = 'source-over';
+}
+
+/**
+ * 对象记号：红圆点（条码读不出、对不上）、黄三角（别的条码问题、放不下）、深底黄锁（版本太新）、灰圆白叹号（被别的
+ * 软件改过），和图层面板里的颜色一样，描一圈浅边，白纸和深色内容上都看得清。
+ */
+function drawObjectMarks(ctx: CanvasRenderingContext2D, marks: readonly CanvasMark[]): void {
+  const radius = MARK_SIZE / 2;
+  ctx.save();
+  ctx.lineWidth = 1.5;
+  for (const { center, kind } of marks) {
+    const x = Math.round(center.x);
+    const y = Math.round(center.y);
+    ctx.strokeStyle = palette.handleFill;
+    if (kind === 'warning') {
+      const triangle = [
+        { x, y: y - radius },
+        { x: x + radius, y: y + radius - 1 },
+        { x: x - radius, y: y + radius - 1 },
+      ];
+      ctx.fillStyle = palette.searchHighlight;
+      tracePolygon(ctx, triangle);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = palette.tabActive;
+      ctx.fillRect(x - 1, y - 2, 2, 4);
+      ctx.fillRect(x - 1, y + 3, 2, 2);
+      continue;
+    }
+    ctx.fillStyle =
+      kind === 'error' ? palette.danger : kind === 'tooNew' ? palette.tabActive : palette.textMuted;
+    ctx.beginPath();
+    ctx.arc(x, y, kind === 'error' ? radius - 1 : radius, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    if (kind === 'modified') {
+      ctx.fillStyle = palette.handleFill;
+      ctx.fillRect(x - 1, y - 4, 2, 5);
+      ctx.fillRect(x - 1, y + 2, 2, 2);
+    } else if (kind === 'tooNew') {
+      // 锁：锁身和锁梁
+      ctx.fillStyle = palette.searchHighlight;
+      ctx.fillRect(x - 4, y - 1, 8, 5);
+      ctx.strokeStyle = palette.searchHighlight;
+      ctx.beginPath();
+      ctx.arc(x, y - 1, 2.5, Math.PI, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
 }
 
 /** 校验位不对的编号：橙色虚线框，斜着的字照着斜。 */

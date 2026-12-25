@@ -835,11 +835,13 @@ function movePreview(state: MovingState, x: number, y: number): Map<string, Rect
 }
 
 /**
- * 拖控制点是不是改框：只选中一个有框的文本，并且它没转过、没拉变形（引擎给了放大倍数 `box.scale`）。
+ * 拖控制点是不是改框：只选中一个有框的文本，并且它没转过、没拉变形（引擎给了放大倍数 `box.scale`）。太新的组件
+ * 改不了参数（框的大小是参数），按普通对象缩放。
  */
 function isBoxResize(ctx: ToolContext): boolean {
   if (ctx.selection.length !== 1) return false;
-  return ctx.objectById(ctx.selection[0]!)?.object.component?.box?.scale !== undefined;
+  const component = ctx.objectById(ctx.selection[0]!)?.object.component;
+  return component?.box?.scale !== undefined && !component.tooNew;
 }
 
 /** 拖控制点时指针走了多少，按吸附修正过（只吸拖着的边）。 */

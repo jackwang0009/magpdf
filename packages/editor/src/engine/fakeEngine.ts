@@ -55,6 +55,7 @@ import type {
   EditExplodeFormParams,
   EditExplodeFormResult,
   EditGroupParams,
+  EditRegroupParams,
   EditGroupResult,
   EditSetMetaParams,
   EditUngroupParams,
@@ -123,6 +124,8 @@ import type {
   SystemFont,
   TextBox,
   TextCheckNumbersParams,
+  TextCheckTextParams,
+  TextCheckTextResult,
   TextLineParams,
   TextLineResult,
   UsedColor,
@@ -182,13 +185,14 @@ export interface FakeObject {
   readonly pickable?: boolean;
   /**
    * 置入的组件。假引擎里组件都是这次会话新加的。`field` 是字段名和填写顺序，`modified` 是内容被别的软件改过
-   * （`comp.update` 重新生成以后没有了）
+   * （`comp.update` 重新生成以后没有了），`tooNew` 是更新版本的软件做的（参数改不了）
    */
   comp?: {
     readonly type: string;
     params: ComponentValues;
     readonly field?: FieldInfo;
     readonly modified?: boolean;
+    readonly tooNew?: boolean;
   };
   /** 置入的图片、图片印章、签名。和组件一样算这次会话新加的 */
   image?: ImageInfo;
@@ -442,6 +446,23 @@ function missingChars(font: SystemFont, content: string): string {
   return [...seen].slice(0, 20).join('');
 }
 
+/** 新旧两行字不一样的那一段：前面相同 `head` 个字、后面相同 `tail` 个字，中间新写进去的是 `inserted`。 */
+function changedPart(oldText: string, text: string) {
+  const previous = Array.from(oldText);
+  const next = Array.from(text);
+  let head = 0;
+  while (head < previous.length && head < next.length && previous[head] === next[head]) head++;
+  let tail = 0;
+  while (
+    tail < previous.length - head &&
+    tail < next.length - head &&
+    previous[previous.length - 1 - tail] === next[next.length - 1 - tail]
+  ) {
+    tail++;
+  }
+  return { head, tail, inserted: next.slice(head, next.length - tail) };
+}
+
 /** 改字换了字体的字（非 ASCII 的，空白除外，不重复）和换成的字体，和真引擎的 `substituted`、`substituteFont` 一样；没换时是空对象。 */
 function replacedChars(
   text: string,
@@ -675,6 +696,7 @@ const NEEDS = new Map<string, PermissionNeed>([
     METHOD.EDIT_SET_CLIP,
     METHOD.EDIT_SET_STYLE,
     METHOD.EDIT_Z_ORDER,
+    METHOD.EDIT_REGROUP,
     METHOD.EDIT_INSERT_SHAPE,
     METHOD.COMP_PLACE,
     METHOD.COMP_PLACE_IMAGE,
@@ -951,6 +973,8 @@ export class FakeEngine {
         return this.setStyle(params as EditSetStyleParams);
       case METHOD.EDIT_Z_ORDER:
         return this.reorder(params as EditZOrderParams);
+      case METHOD.EDIT_REGROUP:
+        return this.regroup(params as EditRegroupParams);
       case METHOD.DOC_SAVE:
         return this.save(params as DocSaveParams);
       case METHOD.EDIT_INSERT_SHAPE:
@@ -987,6 +1011,8 @@ export class FakeEngine {
         return this.replaceImage(params as EditReplaceImageParams);
       case METHOD.TEXT_LINE:
         return this.textLine(params as TextLineParams);
+      case METHOD.TEXT_CHECK_TEXT:
+        return this.checkText(params as TextCheckTextParams);
       case METHOD.EDIT_SET_TEXT:
         return this.setText(params as EditSetTextParams);
       case METHOD.EDIT_SET_TEXT_FONT:
@@ -1146,7 +1172,9 @@ export class FakeEngine {
               ...substitutionOf(object.comp),
               ...textBoxOf(object),
               ...(object.comp.field ? { field: { ...object.comp.field } } : {}),
-              ...(object.comp.modified ? { modified: true } : {}),
+              // 和引擎一样：太新的不查校验值
+              ...(object.comp.modified && !object.comp.tooNew ? { modified: true } : {}),
+              ...(object.comp.tooNew ? { tooNew: true } : {}),
             },
           }
         : {}),
@@ -1444,6 +1472,7 @@ export class FakeEngine {
     }
     const found = this.locate(document, params.baseVersion, params.ids);
     const objects = [...found.values()].flat();
+    if (objects.some((object) => object.comp?.tooNew)) throw tooNew();
     if (params.fill == null && !objects.every(isPath)) throw styleInvalid('只能改路径的样式');
     const change = this.styleChange(document, params, objects);
     const before = objects.map(
@@ -1727,6 +1756,79 @@ export class FakeEngine {
         }
       },
       backward: () => members.forEach((object, i) => (object.groups = before[i])),
+    });
+  }
+
+  /**
+   * `edit.regroup`：把 `ids` 从组 `from` 里拿出来、放进组 `into`，同时放到第 `index` 层（《接口协议》6.5）。顺序、归属
+   * 都没变时什么也不做。
+   */
+  private regroup(params: EditRegroupParams): EditResult {
+    const document = this.document(params.docId);
+    const { ids, from, into } = params;
+    if (ids.length === 0 || new Set(ids).size !== ids.length) {
+      throw groupInvalid('要挪的对象不能是空的，也不能重复');
+    }
+    const found = this.locate(document, params.baseVersion, ids);
+    if (found.size !== 1) throw groupInvalid('只能挪同一页上的对象');
+    const [index, objects] = [...found][0]!;
+    const page = document.pages[index]!;
+    const wanted = new Set(ids);
+    if (objects.some((object) => object.ocrText)) throw groupInvalid('识别出来的文字层不能编组');
+    const chain = (object: FakeObject) => object.groups ?? [];
+    const depth = (object: FakeObject) =>
+      from === null ? -1 : chain(object).findIndex((group) => group.id === from);
+    if (from !== null && objects.some((object) => depth(object) < 0)) {
+      throw groupInvalid('这些对象不在这一组里');
+    }
+    // `from` 里面的小组（`from` 是 null 时是最外层的组）整个跟着走
+    const inner = new Set(
+      objects.flatMap((object) => chain(object).slice(depth(object) + 1)).map((g) => g.id),
+    );
+    const rest = page.objects.filter((object) => !wanted.has(object.id));
+    if (rest.some((object) => chain(object).some((group) => inner.has(group.id)))) {
+      throw groupInvalid('编组里的对象要一起选上');
+    }
+    let path: NonNullable<FakeObject['groups']> = [];
+    if (into !== null) {
+      if (inner.has(into)) throw groupInvalid('不能把编组放进它自己里面');
+      const member = page.objects.find((object) =>
+        chain(object).some((group) => group.id === into),
+      );
+      if (!member) throw groupInvalid(`编组 ${into} 不存在`);
+      path = chain(member).slice(0, chain(member).findIndex((group) => group.id === into) + 1);
+    }
+    const source = from === null ? [] : chain(objects[0]!).slice(0, depth(objects[0]!) + 1);
+    if ([...source, ...path].some((group) => group.locked))
+      throw lockedError('编组锁着，先解锁再改');
+    const before = [...page.objects];
+    const groupsBefore = objects.map((object) => object.groups);
+    const after = objects.map((object) => {
+      const next = [...path, ...chain(object).slice(depth(object) + 1)];
+      return next.length > 0 ? next : undefined;
+    });
+    const order = arrangeZOrderAbove(
+      before,
+      new Set(objects),
+      { index: params.index },
+      (object) => object.backdrop === true,
+    );
+    const key = (groups: FakeObject['groups']) => (groups ?? []).map((group) => group.id).join('/');
+    const same =
+      order.every((object, i) => object === before[i]) &&
+      after.every((groups, i) => key(groups) === key(groupsBefore[i]));
+    if (same) return { version: document.version };
+    return this.commit(document, {
+      label: into === null && from !== null ? '移出编组' : into === from ? '调整层级' : '移进编组',
+      pages: [index],
+      forward: () => {
+        objects.forEach((object, i) => (object.groups = after[i]));
+        page.objects = [...order];
+      },
+      backward: () => {
+        objects.forEach((object, i) => (object.groups = groupsBefore[i]));
+        page.objects = [...before];
+      },
     });
   }
 
@@ -2771,6 +2873,7 @@ export class FakeEngine {
     this.writable(document, document.pages[index]!);
     const before = object.comp;
     if (!before) throw invalid(`对象 ${params.compId} 不是组件`);
+    if (before.tooNew) throw tooNew();
     const after = {
       type: before.type,
       params: {
@@ -2907,6 +3010,27 @@ export class FakeEngine {
   }
 
   /** `text.line`：点到的文字所在的一行（怎么认见 {@link lineAround}）。点的对象不能改时只有它自己，带原因。 */
+  /** `text.checkText`：照改字的规矩算会换哪些字的字体，什么也不改。 */
+  private checkText(params: TextCheckTextParams): TextCheckTextResult {
+    const document = this.document(params.docId);
+    const page = document.pages.find((p) => p.objects.some((o) => o.id === params.id));
+    const object = page?.objects.find((o) => o.id === params.id);
+    if (!page || !object) throw { code: ERROR_CODE.E_OBJECT_NOT_FOUND, message: '对象不存在' };
+    if (object.kind !== 'text' || object.comp || !object.text) {
+      throw invalid(`对象 ${params.id} 不是文字`);
+    }
+    if (params.text === '') return {};
+    if (object.text.reason) return { blocked: object.text.reason };
+    // 整行改时只有新写进去的那一段会换字体
+    const written =
+      params.scope === 'line'
+        ? changedPart(lineLayout(lineAround(page.objects, object)).text, params.text).inserted.join(
+            '',
+          )
+        : params.text;
+    return replacedChars(written, /^[\x20-\x7e]*$/.test(written));
+  }
+
   private textLine(params: TextLineParams): TextLineResult {
     const document = this.document(params.docId);
     const page = document.pages.find((p) => p.objects.some((o) => o.id === params.id));
@@ -2997,19 +3121,8 @@ export class FakeEngine {
     const line = lineAround(page.objects, clicked);
     const { text: oldText, spans } = lineLayout(line);
     const previous = Array.from(oldText);
-    const next = Array.from(text);
-    let head = 0;
-    while (head < previous.length && head < next.length && previous[head] === next[head]) head++;
-    let tail = 0;
-    while (
-      tail < previous.length - head &&
-      tail < next.length - head &&
-      previous[previous.length - 1 - tail] === next[next.length - 1 - tail]
-    ) {
-      tail++;
-    }
+    const { head, tail, inserted } = changedPart(oldText, text);
     const end = previous.length - tail;
-    const inserted = next.slice(head, next.length - tail);
     // 碰到的对象：和被改掉的那一段有重叠的；纯插入时是插入点前面的那个（行首插入是第一个）
     let touched = spans.filter((span) => span.end > head && span.start < end);
     if (touched.length === 0) {
@@ -3562,6 +3675,14 @@ function checkLineWidth(width: number): void {
 }
 
 /** 改样式被拒绝：和真引擎一样 `message` 是给用户看的原因。 */
+/** 太新的组件不能改参数（《接口协议》的 `E_COMP_TOO_NEW`），话和引擎的一样。 */
+function tooNew(): RpcError {
+  return {
+    code: ERROR_CODE.E_COMP_TOO_NEW,
+    message: '这个组件是用更新版本的 MagPDF 做的，需要更新软件才能修改',
+  };
+}
+
 function styleInvalid(message: string): RpcError {
   return { code: ERROR_CODE.E_INVALID_ARGUMENT, message };
 }

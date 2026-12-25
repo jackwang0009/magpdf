@@ -24,7 +24,12 @@ import { boxSettings, overflowText } from '../../document/textBox';
 import { engineIds } from '../../engine/objectIds';
 import { format, t } from '../../i18n';
 import { activeDocument, editorStore, useEditorStore } from '../../store/editorStore';
-import { guardNativeCopy, isFrozenObject, unmodifiableReason } from '../../store/pageAccess';
+import {
+  guardNativeCopy,
+  isFrozenObject,
+  tooNewReason,
+  unmodifiableReason,
+} from '../../store/pageAccess';
 import { isTypingKey } from '../../tools/userShortcuts';
 import { overlayOnlyDetail } from '../DocumentBanner';
 import { useEditorHost } from '../editorHost';
@@ -155,7 +160,7 @@ export function FillPanel({ api }: { readonly api?: PanelVisibility }) {
       if (!edit) return;
       const found = locate(documentId, key);
       const doc = editorStore.getState().documents[documentId];
-      if (!found || isFrozenObject(doc, found.page, found.object)) {
+      if (!found || isFrozenObject(doc, found.page, found.object) || tooNewReason(found.object)) {
         setEdit(key, null);
         return;
       }
@@ -407,9 +412,12 @@ export function FillPanel({ api }: { readonly api?: PanelVisibility }) {
     const inputId = `${ids}-${key}`;
     const messageId = `${inputId}-message`;
     const page = doc.snapshot.pages[field.page]!;
-    // 只能添加内容的页上原有的组件改不了，连添加都不行的页上、作者不许修改的文档里哪个都改不了
-    const frozen = isFrozenObject(doc, page, object);
-    const blockedReason = unmodifiableReason(doc, page);
+    // 只能添加内容的页上原有的组件改不了，连添加都不行的页上、作者不许修改的文档里哪个都改不了；更新版本的软件做的
+    // 组件也改不了
+    const frozenByAccess = isFrozenObject(doc, page, object);
+    const outdated = frozenByAccess ? null : tooNewReason(object);
+    const frozen = frozenByAccess || outdated !== null;
+    const blockedReason = unmodifiableReason(doc, page) ?? outdated;
     const edit = edits[key];
     const value = mainValue(kind, values);
     const text = frozen ? value : (edit?.text ?? value);

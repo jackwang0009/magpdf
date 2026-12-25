@@ -1,7 +1,8 @@
 import { VerticalSeparator } from '@magpdf/ui';
+import { useRef } from 'react';
 import type { KeyboardEvent, MouseEvent } from 'react';
 import { localHandle, poseParams, recordPose, withParams } from '../document/freeTransform';
-import type { TransformParams, TransformSession } from '../document/freeTransform';
+import type { Pose, TransformParams, TransformSession } from '../document/freeTransform';
 import { rectCenter } from '../geometry';
 import type { Point } from '../geometry';
 import { t } from '../i18n';
@@ -9,6 +10,7 @@ import { editorStore, useEditorStore } from '../store/editorStore';
 import type { HandleId } from '../tools/handles';
 import { LengthField } from './LengthField';
 import { NumberField } from './NumberField';
+import type { ScrubPreview } from './NumberField';
 import { RatioLock } from './RatioLock';
 import { useShellCommands } from './shellContext';
 
@@ -68,21 +70,54 @@ export function TransformBar({ session }: { readonly session: TransformSession }
   };
   const ratio = session.uniform !== null || session.lockRatio;
 
-  /** 宽、高的百分数；锁着时另一边按同样的倍数跟着改（翻过去的那一边保持翻着）。 */
-  const scale = (axis: 'scaleX' | 'scaleY', percent: number) => {
+  /** 宽、高的百分数；锁着时另一边按同样的倍数跟着改（翻过去的那一边保持翻着）。改不了时是 null */
+  const scaled = (
+    axis: 'scaleX' | 'scaleY',
+    percent: number,
+    base: TransformParams,
+  ): Partial<TransformParams> | null => {
     const next = percent / 100;
     if (next < 0 && session.distort !== null) {
       complain(session.distort);
-      return;
+      return null;
     }
     const other = axis === 'scaleX' ? 'scaleY' : 'scaleX';
-    const old = params[axis];
-    apply(
-      ratio && Math.abs(old) > 1e-9
-        ? { [axis]: next, [other]: params[other] * Math.abs(next / old) }
-        : { [axis]: next },
-    );
+    const old = base[axis];
+    return ratio && Math.abs(old) > 1e-9
+      ? { [axis]: next, [other]: base[other] * Math.abs(next / old) }
+      : { [axis]: next };
   };
+  const scale = (axis: 'scaleX' | 'scaleY', percent: number) => {
+    const patch = scaled(axis, percent, params);
+    if (patch) apply(patch);
+  };
+
+  /** 按住名称拖之前的样子 */
+  const scrubbedFrom = useRef<Pose | null>(null);
+  /**
+   * 按住名称拖改值：拖着实时改预览（都从拖之前的样子算），松开记成一步（自由变换里能 Ctrl+Z），Esc 回到拖之前。
+   */
+  const preview = (
+    patch: (value: number, base: TransformParams) => Partial<TransformParams> | null,
+  ): ScrubPreview => ({
+    move: (value) => {
+      const { transform, setTransform } = editorStore.getState();
+      if (!transform) return;
+      const from = (scrubbedFrom.current ??= transform.pose);
+      const change = patch(value, poseParams(from));
+      if (change) setTransform({ ...transform, pose: withParams(transform.start, from, change) });
+    },
+    end: () => {
+      const from = scrubbedFrom.current;
+      scrubbedFrom.current = null;
+      if (from) update((now) => recordPose(now, now.pose, from));
+    },
+    cancel: () => {
+      const from = scrubbedFrom.current;
+      scrubbedFrom.current = null;
+      if (from) update((now) => ({ ...now, pose: from }));
+    },
+  });
 
   const pivotLocal = (at: HandleId | 'center'): Point =>
     at === 'center' ? rectCenter(session.start) : localHandle(session.start, at);
@@ -143,8 +178,11 @@ export function TransformBar({ session }: { readonly session: TransformSession }
       </div>
       {(['x', 'y'] as const).map((axis) => (
         <span key={axis} className="mg-option-field mg-option-number">
-          <span aria-hidden>{t.transform[axis]}</span>
           <LengthField
+            caption={t.transform[axis]}
+            preview={preview((pt, base) =>
+              origin ? { position: { ...base.position, [axis]: origin[axis] + pt } } : null,
+            )}
             label={t.transform[axis === 'x' ? 'pivotX' : 'pivotY']}
             value={origin ? params.position[axis] - origin[axis] : null}
             disabled={!origin}
@@ -155,8 +193,10 @@ export function TransformBar({ session }: { readonly session: TransformSession }
         </span>
       ))}
       <span className="mg-option-field mg-option-number">
-        <span aria-hidden>{t.transform.width}</span>
         <NumberField
+          caption={t.transform.width}
+          // 拖过 0 时跳过（缩成没有了）
+          preview={preview((value, base) => (value ? scaled('scaleX', value, base) : null))}
           label={t.transform.width}
           value={params.scaleX * 100}
           unit="%"
@@ -174,8 +214,9 @@ export function TransformBar({ session }: { readonly session: TransformSession }
         }}
       />
       <span className="mg-option-field mg-option-number">
-        <span aria-hidden>{t.transform.height}</span>
         <NumberField
+          caption={t.transform.height}
+          preview={preview((value, base) => (value ? scaled('scaleY', value, base) : null))}
           label={t.transform.height}
           value={params.scaleY * 100}
           unit="%"
@@ -184,8 +225,9 @@ export function TransformBar({ session }: { readonly session: TransformSession }
         />
       </span>
       <span className="mg-option-field mg-option-number">
-        <span aria-hidden>{t.transform.angle}</span>
         <NumberField
+          caption={t.transform.angle}
+          preview={preview((angle) => ({ angle }))}
           label={t.transform.angle}
           value={params.angle}
           unit="°"
@@ -196,8 +238,9 @@ export function TransformBar({ session }: { readonly session: TransformSession }
         />
       </span>
       <span className="mg-option-field mg-option-number">
-        <span aria-hidden>{t.transform.skew}</span>
         <NumberField
+          caption={t.transform.skew}
+          preview={preview((skew) => ({ skew }))}
           label={t.transform.skew}
           value={params.skew}
           unit="°"

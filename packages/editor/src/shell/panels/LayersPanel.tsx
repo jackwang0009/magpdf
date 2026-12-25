@@ -34,13 +34,14 @@ import {
 } from '../../store/grouping';
 import { canEditImage, isImageObject } from '../../store/imageEdit';
 import { noPrintOffer, toggleNoPrint } from '../../store/noPrint';
+import { barcodeMarks, objectMark } from '../../store/objectMarks';
+import type { MarkKind } from '../../store/objectMarks';
 import { addBlockedByPage, documentRestriction } from '../../store/pageAccess';
 import type { MetaTarget } from '../../document/documentEditor';
 import { expandToUnits } from '../../document/groups';
 import { groupLabel, layerLabel } from '../../document/objectLabel';
 import { overflowText } from '../../document/textBox';
 import type { ObjectType, PageObject } from '../../document/types';
-import { barcodeMarks } from '../barcodeCheck';
 import { useEditorHost } from '../editorHost';
 import { ShellContext } from '../shellContext';
 import { writeSystemClipboard } from '../systemClipboard';
@@ -59,6 +60,8 @@ import {
   treeRows,
 } from './layerTree';
 import type { BundleNode, ContainerNode, LayerNode } from './layerTree';
+import { dropPlan, dropPosition } from './layerDrop';
+import type { DragPayload, DropPlan, DropPosition } from './layerDrop';
 import { objectTypeIcons } from './objectTypeIcons';
 import { PanelFrame, PanelSearch } from './PanelFrame';
 import { boxSignature, useParagraphNames } from './paragraphNames';
@@ -66,16 +69,10 @@ import { boxSignature, useParagraphNames } from './paragraphNames';
 /** 拖动图层时 dataTransfer 里的类型：只认自己拖出来的，别的东西拖进来不理。 */
 const LAYER_DRAG_TYPE = 'application/x-magpdf-layers';
 
-/** 拖到哪一行的上面（下面）。 */
+/** 拖到哪一行的哪个位置。 */
 interface DropTarget {
   readonly key: string;
-  readonly above: boolean;
-}
-
-/** 拖着的对象，和拖起来的那一行在哪一组里（只能放在同一组的行旁边）。 */
-interface DragPayload {
-  readonly ids: ReadonlySet<string>;
-  readonly parent: string;
+  readonly at: DropPosition;
 }
 
 interface LayerMenu {
@@ -132,7 +129,7 @@ interface RowProps {
   readonly draggable: boolean;
   /** 自动收起来的行（图层、段落）：拖不动，悬停说为什么；别的行是空串 */
   readonly autoNote: string;
-  /** 拖着的东西要放在这一行的上面（下面）时的提示线的类名，没有就是空串 */
+  /** 拖着的东西要放在这一行的上面、下面、里面时的提示线的类名，没有就是空串 */
   readonly marker: string;
   readonly editing: boolean;
   readonly actions: RowActions;
@@ -146,12 +143,10 @@ interface ObjectRowProps extends RowProps {
   readonly noPrint: boolean;
   /** 框里的字放不下时说的话（名字标红），没有就是空串 */
   readonly problem: string;
-  /** 回读查出问题时的说明（《交互设计》4.3），没查过、查过没问题是空串 */
-  readonly checkNote: string;
-  /** 问题里有读不出来、读出来不一样的：红圆点；别的是黄色三角 */
-  readonly checkError: boolean;
-  /** 组件的内容被别的软件改过：没有回读记号时行末尾画灰色感叹号 */
-  readonly modified: boolean;
+  /** 行末尾画哪个记号（《交互设计》4.3），不用画是空串；说明见 `markNote` */
+  readonly markKind: MarkKind | '';
+  /** 要提醒的几样事的说明（悬停和读屏），没有是空串 */
+  readonly markNote: string;
 }
 
 interface ContainerRowProps extends RowProps {
@@ -336,18 +331,9 @@ function RowItem({
  * 没变，这一行就不重画。一页五千个对象时，整个列表重画一遍要 40 ms 以上，每次选区变化、每次修改都要付一遍。
  */
 const ObjectRow = memo(function ObjectRow(props: ObjectRowProps) {
-  const { type, label, spacer, hidden, noPrint, problem, checkNote, checkError, modified } = props;
-  const modifiedNote = modified ? t.layers.modified : '';
-  // 名字占满了整行，悬停看到的是它的提示：字段放不下、条码有问题、组件被改过、藏着的在这里写明
-  const notes = [problem, checkNote, modifiedNote, hidden ? t.layers.hidden : null]
-    .filter(Boolean)
-    .join('；');
-  // 行末尾只画一个记号：回读查出的问题优先，组件又被改过时悬停两句都写
-  const mark = checkNote ? (
-    <CheckMark error={checkError} note={[checkNote, modifiedNote].filter(Boolean).join('；')} />
-  ) : modified ? (
-    <Icon name="exclamation" size={12} title={modifiedNote} className="mg-layer-mark mg-modified" />
-  ) : null;
+  const { type, label, spacer, hidden, noPrint, problem, markKind, markNote } = props;
+  // 名字占满了整行，悬停看到的是它的提示：字段放不下、条码有问题、组件太新或被改过、藏着的在这里写明
+  const notes = [markNote, hidden ? t.layers.hidden : null].filter(Boolean).join('；');
   return (
     <RowItem row={props}>
       <Switches {...props} />
@@ -360,19 +346,28 @@ const ObjectRow = memo(function ObjectRow(props: ObjectRowProps) {
           {label}
         </span>
         {noPrint ? <span className="mg-layer-badge">{t.overlay.noPrint}</span> : null}
-        {mark}
+        {markKind !== '' ? <RowMark kind={markKind} note={markNote} /> : null}
       </RowMain>
     </RowItem>
   );
 });
 
-/** 行末尾的回读标记：读屏软件读 `note`。 */
-function CheckMark({ error, note }: { readonly error: boolean; readonly note: string }) {
-  return error ? (
-    <span className="mg-layer-mark mg-bad" role="img" aria-label={note} title={note} />
-  ) : (
-    <Icon name="warning" size={12} title={note} className="mg-layer-mark mg-warn" />
-  );
+/**
+ * 行末尾的记号（只画最重的一个），读屏软件读 `note`。太新的组件画小锁，用提醒色，和行前面“锁定”开关的锁分得开。
+ */
+function RowMark({ kind, note }: { readonly kind: MarkKind; readonly note: string }) {
+  switch (kind) {
+    case 'error':
+      return <span className="mg-layer-mark mg-bad" role="img" aria-label={note} title={note} />;
+    case 'warning':
+      return <Icon name="warning" size={12} title={note} className="mg-layer-mark mg-warn" />;
+    case 'tooNew':
+      return <Icon name="lock" size={12} title={note} className="mg-layer-mark mg-too-new" />;
+    case 'modified':
+      return (
+        <Icon name="exclamation" size={12} title={note} className="mg-layer-mark mg-modified" />
+      );
+  }
 }
 
 /**
@@ -745,39 +740,48 @@ export function LayersPanel() {
           : [...new Set([...now.selection, ...unit])],
       );
     };
-    /** 套打底图垫在最下面：别的图层放不到它下面 */
-    const belowBackdrop = (id: string, above: boolean) =>
-      !above && latest().page?.objects.find((object) => object.id === id)?.backdrop === true;
-    /** 放在一行旁边时实际挨着的对象：组是上半边挨最上面的成员、下半边挨最下面的。 */
-    const anchor = (item: LayerNode, above: boolean) =>
-      item.kind === 'object'
-        ? item.object.id
-        : item.members[above ? 0 : item.members.length - 1]!.id;
-    const dropOn = (moving: ReadonlySet<string>, item: LayerNode, above: boolean) => {
-      const { page } = latest();
-      const id = anchor(item, above);
-      if (!documentId || !page || moving.has(id) || belowBackdrop(id, above)) return;
-      // 没被拖的对象从下往上数，目标在第几个；放在它上面就是它后面那个位置
-      const others = page.objects.filter((object) => !moving.has(object.id));
-      const at = others.findIndex((object) => object.id === id);
-      if (at < 0) return;
-      const index = above ? at + 1 : at;
-      const ids = page.objects.filter((object) => moving.has(object.id)).map((o) => o.id);
-      const editor = host?.documentEditor(documentId);
-      if (editor) editor.reorder(ids, { index });
-      else editorStore.getState().reorderObjects(documentId, ids, { index });
+    /** 引擎能不能拖进、拖出编组：老引擎不能，只给同一层里拖；模拟文档由 store 做 */
+    const canRegroup = () => {
+      const editor = documentId ? host?.documentEditor(documentId) : undefined;
+      if (!editor) return true;
+      return editor.regroup !== undefined && (editor.canRegroup?.() ?? true);
     };
-    const above = (event: DragEvent<HTMLLIElement>) => {
-      const rect = event.currentTarget.getBoundingClientRect();
-      return event.clientY < rect.top + rect.height / 2;
-    };
-    /** 这一行能不能放下拖着的东西：同一层、不是拖着的、不在底图下面 */
-    const accepts = (key: string, over: boolean) => {
+    /** 拖到这一行的这个位置会做什么；做不了是 null */
+    const planFor = (event: DragEvent<HTMLLIElement>, key: string) => {
       const moving = dragging.current;
       const item = node(key);
-      if (!moving || !item || parentKey(item) !== moving.parent) return false;
-      if (nodeIds(item).some((id) => moving.ids.has(id))) return false;
-      return !belowBackdrop(anchor(item, over), over);
+      const { now, page } = latest();
+      if (!moving || !item || !now || !page) return null;
+      const rect = event.currentTarget.getBoundingClientRect();
+      const regroup = canRegroup();
+      const at = dropPosition(item, (event.clientY - rect.top) / rect.height, regroup);
+      const plan = dropPlan(moving, item, at, {
+        objects: page.objects,
+        regroup,
+        sessionLocked: now.locked,
+      });
+      return plan ? { at, plan, moving } : null;
+    };
+    const dropOn = (moving: ReadonlySet<string>, plan: DropPlan) => {
+      const { page } = latest();
+      if (!documentId || !page) return;
+      const ids = page.objects.filter((object) => moving.has(object.id)).map((o) => o.id);
+      const editor = host?.documentEditor(documentId);
+      if (plan.kind === 'order') {
+        const { index } = plan;
+        if (editor) editor.reorder(ids, { index });
+        else editorStore.getState().reorderObjects(documentId, ids, { index });
+        return;
+      }
+      const { from, into, index } = plan;
+      const move = { ids, from, into, index };
+      if (editor) {
+        editor.regroup?.(move, {
+          failed: (message) => editorStore.getState().setStatusMessage(message, 'warning'),
+        });
+      } else {
+        editorStore.getState().regroupObjects(documentId, move);
+      }
     };
     return {
       setHidden: (key, hide) => {
@@ -862,11 +866,15 @@ export function LayersPanel() {
         const together =
           picked && (parent === '' || parent === `group:${now.groupScope?.ids.join('/') ?? ''}`);
         const ids = new Set(own);
+        /** 拖着的组行的路径 */
+        const groups = item.kind === 'group' ? [item.path] : [];
         if (together) {
           for (const other of latestNodes.current.values()) {
             if (parentKey(other) !== parent) continue;
             const members = nodeIds(other);
-            if (members.every((id) => current.has(id))) for (const id of members) ids.add(id);
+            if (!members.every((id) => current.has(id))) continue;
+            for (const id of members) ids.add(id);
+            if (other.kind === 'group' && other !== item) groups.push(other.path);
           }
         } else if (!picked && parent === '') {
           choose([...own]);
@@ -880,27 +888,28 @@ export function LayersPanel() {
         }
         event.dataTransfer?.setData(LAYER_DRAG_TYPE, [...ids].join(' '));
         if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move';
-        dragging.current = { ids, parent };
+        const level = item.kind === 'group' ? item.path.slice(0, -1) : item.path;
+        dragging.current = { ids, level, groups };
       },
       dragEnd: finishDrag,
       dragOver: (event, key) => {
         if (!dragging.current) return;
-        const over = above(event);
-        if (!accepts(key, over)) {
+        const found = planFor(event, key);
+        if (!found) {
+          // 不拦默认行为：光标是“不能放”
           setDrop(null);
           return;
         }
         event.preventDefault();
         if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
-        setDrop((now) => (now?.key === key && now.above === over ? now : { key, above: over }));
+        const { at } = found;
+        setDrop((now) => (now?.key === key && now.at === at ? now : { key, at }));
       },
       drop: (event, key) => {
-        const moving = dragging.current;
-        const item = node(key);
-        if (!moving || !item) return;
+        if (!dragging.current) return;
         event.preventDefault();
-        const over = above(event);
-        if (accepts(key, over)) dropOn(moving.ids, item, over);
+        const found = planFor(event, key);
+        if (found) dropOn(found.moving.ids, found.plan);
         finishDrag();
       },
     };
@@ -1061,8 +1070,7 @@ export function LayersPanel() {
     if (next !== at) items[next]?.querySelector<HTMLElement>('.mg-layer')?.focus();
   };
 
-  const marker = (key: string) =>
-    drop?.key === key ? (drop.above ? 'mg-drop-above' : 'mg-drop-below') : '';
+  const marker = (key: string) => (drop?.key === key ? `mg-drop-${drop.at}` : '');
   const editing = (key: string) => renaming?.documentId === documentId && renaming?.key === key;
 
   return (
@@ -1123,6 +1131,7 @@ export function LayersPanel() {
               };
               if (node.kind === 'object') {
                 const { object } = node;
+                const found = objectMark(object, checkMarks.get(object.id));
                 return (
                   <ObjectRow
                     key={node.key}
@@ -1137,9 +1146,8 @@ export function LayersPanel() {
                     spacer={spacer}
                     noPrint={printsNot(object)}
                     problem={fact.problem}
-                    checkNote={checkMarks.get(object.id)?.note ?? ''}
-                    checkError={checkMarks.get(object.id)?.error ?? false}
-                    modified={object.component?.modified === true}
+                    markKind={found?.kind ?? ''}
+                    markNote={found?.note ?? ''}
                   />
                 );
               }

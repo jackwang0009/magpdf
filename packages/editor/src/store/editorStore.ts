@@ -20,10 +20,17 @@ import type { ComponentValues, PlaceableComponent } from '../document/components
 import { normalizeHex } from '../document/componentParams';
 import { withRecentComponent } from '../document/componentUse';
 import type { ComponentCategory, RecentComponentId } from '../document/componentUse';
-import type { MetaTarget, TextFontChange } from '../document/documentEditor';
+import type { MetaTarget, RegroupMove, TextFontChange } from '../document/documentEditor';
 import { isField } from '../document/fieldOrder';
 import type { TransformSession } from '../document/freeTransform';
-import { inScope, metaPatcher, pageIndex, trimScope } from '../document/groups';
+import {
+  groupPath,
+  inScope,
+  metaPatcher,
+  pageIndex,
+  scopeAfterRegroup,
+  trimScope,
+} from '../document/groups';
 import type { GroupScope } from '../document/groups';
 import {
   rekeyGuides as rekeyGuideMap,
@@ -377,6 +384,8 @@ export interface EditorState {
   readonly ocrFindRequest: number;
   /** 每要一次“页面属性”（画布右键）加 1，信息面板看到它变了就滚到“页面”那一节 */
   readonly pageInfoRequest: number;
+  /** 画布右键“编辑参数…”的请求次数：属性面板滚到「组件参数」、焦点进第一个能改的参数 */
+  readonly componentParamsRequest: number;
   /** “填写”页开着（看得见，当前文档有可填的格子）：画布上点字段、按 Tab 都转到它的输入框 */
   readonly fillViewOpen: boolean;
   /** 还没办成的“把光标放进某个格子”；没有时为 null */
@@ -468,6 +477,8 @@ export interface EditorState {
   clearHiddenAndLocked(id: string): void;
   /** 模拟文档：调整层级，每页各排各的。 */
   reorderObjects(id: string, objectIds: readonly string[], op: ZOrderTarget): void;
+  /** 模拟文档：图层面板里拖进、拖出编组，一步（`edit.regroup` 的规矩）。 */
+  regroupObjects(id: string, move: RegroupMove): void;
   /** 模拟文档：改填充色（`#rrggbb`）。方块改填充，文字和文字条改颜色。 */
   setFill(id: string, objectIds: readonly string[], color: string): void;
   /** 换掉历史记录（引擎的撤销栈变了）：`entries` 从打开时的样子数起，`at` 是现在在哪一条之后。 */
@@ -513,6 +524,8 @@ export interface EditorState {
   previewTheme(theme: ThemeName | null): void;
   requestOcrFind(): void;
   requestPageInfo(): void;
+  /** 见 {@link componentParamsRequest} */
+  requestComponentParams(): void;
   setPlacing(placement: Placement | null): void;
   setStatusMessage(text: string | null, tone?: StatusTone, action?: StatusAction): void;
   setRunningJob(job: RunningJob | null): void;
@@ -701,6 +714,7 @@ export function createEditorStore(): EditorStore {
       shortcutMap: userShortcutMap(DEFAULT_SETTINGS.shortcuts),
       ocrFindRequest: 0,
       pageInfoRequest: 0,
+      componentParamsRequest: 0,
       fillViewOpen: false,
       fillRequest: null,
 
@@ -1103,6 +1117,66 @@ export function createEditorStore(): EditorStore {
         });
       },
 
+      regroupObjects(id, { ids, from, into, index }) {
+        const moved = new Set(ids);
+        updateDocument(id, (doc) => {
+          let changed = false;
+          let scope: readonly string[] | null = null;
+          let scopePage = 0;
+          const pages = doc.snapshot.pages.map((page, at) => {
+            if (!page.objects.some((object) => moved.has(object.id))) return page;
+            // `into` 外面的各层连 `into` 自己（组的名字、锁定照原来的）
+            const member = page.objects.find((o) => o.groups?.some((group) => group.id === into));
+            const chain = member?.groups?.slice(0, groupPath(page.objects, into).length) ?? [];
+            const regrouped = page.objects.map((object) => {
+              if (!moved.has(object.id)) return object;
+              const groups = object.groups ?? [];
+              const depth = from === null ? -1 : groups.findIndex((group) => group.id === from);
+              const next = [...chain, ...groups.slice(depth + 1)];
+              const same =
+                next.length === groups.length && next.every((g, i) => g.id === groups[i]!.id);
+              if (same) return object;
+              const { groups: _old, ...rest } = object;
+              return next.length > 0 ? { ...rest, groups: next } : rest;
+            });
+            const objects = arrangeZOrderAbove(
+              regrouped,
+              new Set(regrouped.filter((object) => moved.has(object.id))),
+              { index },
+              (object) => object.backdrop === true,
+            );
+            if (objects.every((object, i) => object === page.objects[i])) return page;
+            changed = true;
+            const follow = scopeAfterRegroup(doc, at, { ids, into });
+            if (follow !== null) {
+              scope = follow;
+              scopePage = at;
+            }
+            return { ...page, objects };
+          });
+          if (!changed) return doc;
+          const label =
+            into === from
+              ? t.history.reorder.index
+              : into === null
+                ? t.history.regroupOut
+                : t.history.regroupInto;
+          let next: DocumentState = {
+            ...doc,
+            snapshot: { ...doc.snapshot, pages, version: doc.snapshot.version + 1, dirty: true },
+            history: [...doc.history, label].slice(-MAX_HISTORY),
+          };
+          const follow = scope as readonly string[] | null;
+          if (follow !== null) {
+            next = withoutScope(next);
+            if (follow.length > 0) {
+              next = { ...next, groupScope: { page: scopePage, ids: follow } };
+            }
+          }
+          return settleScope(next);
+        });
+      },
+
       reorderObjects(id, objectIds, op) {
         const selected = new Set(objectIds);
         updateDocument(id, (doc) => {
@@ -1326,6 +1400,10 @@ export function createEditorStore(): EditorStore {
 
       requestOcrFind() {
         set({ ocrFindRequest: get().ocrFindRequest + 1 });
+      },
+
+      requestComponentParams() {
+        set({ componentParamsRequest: get().componentParamsRequest + 1 });
       },
 
       requestPageInfo() {

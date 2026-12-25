@@ -21,7 +21,8 @@ export function regenerateOffer(
   const [id, ...rest] = ids;
   if (!doc || id === undefined || rest.length > 0) return null;
   const found = findObject(doc, id);
-  if (!found?.object.component?.modified) return null;
+  // 太新的组件不能重新生成（引擎也不给 `modified`）
+  if (!found?.object.component?.modified || found.object.component.tooNew) return null;
   const page = doc.snapshot.pages[found.page];
   if (!isFrozenObject(doc, page, found.object)) return '';
   return unmodifiableReason(doc, page) ?? t.overlayOnly.properties;

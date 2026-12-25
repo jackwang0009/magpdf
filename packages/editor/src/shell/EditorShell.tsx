@@ -1617,7 +1617,7 @@ export function EditorShell({
               canExport={Boolean(host?.exportImages)}
               canExportOriginal={Boolean(host?.exportOriginal)}
               run={commands.run}
-              paste={(at) => paste('auto', at)}
+              paste={(at, mode) => paste(mode, at)}
               openPanel={commands.openPanel}
             />
           ) : null}

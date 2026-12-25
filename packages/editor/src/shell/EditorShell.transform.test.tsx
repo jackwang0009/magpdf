@@ -194,6 +194,41 @@ describe('外壳里的自由变换', () => {
     expect(store.getState().statusMessage?.text).toBe(t.transform.cancelled);
   });
 
+  it('选项栏的名称上拖：预览跟着变，松开记一步，拖着按 Esc 只放弃这一次拖动、变换照旧开着', async () => {
+    const { engine, select } = await mount();
+    await select('p0-1');
+    await press('t', { ctrlKey: true });
+    const name = () =>
+      [...bar()!.querySelectorAll<HTMLElement>('[data-scrub]')].find(
+        (element) => element.textContent === t.transform.angle,
+      )!;
+    const pointer = async (type: string, clientX: number) => {
+      const event = new MouseEvent(type, { bubbles: true, cancelable: true, clientX, button: 0 });
+      Object.defineProperty(event, 'pointerId', { value: 1 });
+      await act(async () => {
+        name().dispatchEvent(event);
+      });
+    };
+    const angle = () => Number(input(t.transform.angle).value);
+    await pointer('pointerdown', 100);
+    await pointer('pointermove', 120);
+    await pointer('pointermove', 130);
+    expect(angle()).toBe(30);
+    expect(store.getState().transform!.past).toHaveLength(0);
+    await pointer('pointerup', 130);
+    expect(angle()).toBe(30);
+    expect(store.getState().transform!.past).toHaveLength(1);
+    await pointer('pointerdown', 100);
+    await pointer('pointermove', 150);
+    expect(angle()).toBe(80);
+    await press('Escape', {}, document.body);
+    expect(angle()).toBe(30);
+    expect(bar()).not.toBeNull();
+    expect(store.getState().transform!.past).toHaveLength(1);
+    await pointer('pointerup', 150);
+    expect(engine.transport.sent(METHOD.EDIT_TRANSFORM)).toHaveLength(0);
+  });
+
   it('画布右键：自由变换、水平翻转', async () => {
     const { engine, select } = await mount();
     await select('p0-1', 'p0-2');

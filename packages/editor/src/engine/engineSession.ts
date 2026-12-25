@@ -36,6 +36,7 @@ import type {
   EditDuplicateParams,
   EditExplodeFormParams,
   EditGroupParams,
+  EditRegroupParams,
   EditGroupResult,
   EditSetMetaParams,
   EditUngroupParams,
@@ -128,6 +129,8 @@ import type {
   SplitGuess,
   SystemFont,
   TextCheckNumbersParams,
+  TextCheckTextParams,
+  TextCheckTextResult,
   TextLineParams,
   TextLineResult,
   TransformItem,
@@ -138,7 +141,7 @@ import type { TileProvider } from '../canvas/tileProvider';
 import { hasBackdrop } from '../document/fieldOrder';
 import { matchPdfFont, stripSubsetPrefix } from '../document/fontMatch';
 import { newlyOverflowing, overflowStatus } from '../document/textBox';
-import { shownSubstitutedChars } from '../document/textStyle';
+import { substitutedSentence } from '../document/textStyle';
 import { imageFileData } from '../document/imageFile';
 import { imageSizeOfBase64 } from '../document/imageSize';
 import { componentTitle, isPlaceable } from '../document/components';
@@ -160,6 +163,7 @@ import type {
   EditFeedback,
   MetaPatch,
   MetaTarget,
+  RegroupMove,
   PageEditability,
   PageFontList,
   PageObjectMarks,
@@ -173,10 +177,11 @@ import type {
   TextFontResult,
   TextInfo,
   TextLineInfo,
+  TextCheck,
   TextScope,
 } from '../document/documentEditor';
 import { isIdentity } from '../document/freeTransform';
-import { metaPatcher } from '../document/groups';
+import { metaPatcher, scopeAfterRegroup } from '../document/groups';
 import {
   applyMatrix,
   composeMatrix,
@@ -635,6 +640,15 @@ interface EngineDocument {
    * 选中。解散几页上的组件时分在几页上，几页都列出来了才选。
    */
   selectWhenListed: readonly string[] | null;
+  /**
+   * 图层面板里把进到的组里的对象拖出去了：第 `version` 版的对象列表回来后，进到第 `page` 页的 `path` 这一层
+   * （空的是出组）
+   */
+  scopeWhenListed: {
+    readonly version: number;
+    readonly page: number;
+    readonly path: readonly string[];
+  } | null;
   /** 历史记录：`loading` 在取，`stale` 在取的那份回来之后还要再取一次 */
   history: 'idle' | 'loading' | 'stale';
   /** 套打文档：正在把没取过对象的页一页一页取完（见 `loadRemaining`） */
@@ -2761,6 +2775,7 @@ export class EngineSession implements EditorHost {
       restores: 0,
       queue: Promise.resolve(),
       selectWhenListed: null,
+      scopeWhenListed: null,
       history: 'idle',
       provider: new EngineTileProvider({
         transport: this.transport,
@@ -3080,6 +3095,7 @@ export class EngineSession implements EditorHost {
         document.selectWhenListed = null;
         this.store.getState().setSelection(document.id, wanted);
       }
+      this.followMovedScope(document);
     } catch (error) {
       if (page.loading === turn) page.loading = 0;
       // 引擎重启时请求会失败；文档恢复之后会重新取
@@ -3142,6 +3158,10 @@ export class EngineSession implements EditorHost {
       readTextLine: async (objectId) => {
         const document = this.documents.get(id);
         return document ? this.readTextLine(document, objectId) : null;
+      },
+      checkText: async (objectId, text, scope) => {
+        const document = this.documents.get(id);
+        return document ? this.checkText(id, document, objectId, text, scope) : null;
       },
       setText: (objectId, text, options?: SetTextOptions) =>
         on((document) => this.setText(document, objectId, text, options?.scope ?? 'object')),
@@ -3210,6 +3230,12 @@ export class EngineSession implements EditorHost {
         else this.replaceImage(document, objectId, file, feedback);
       },
       reorder: (objectIds, op) => on((document) => this.reorder(document, objectIds, op)),
+      regroup: (move, feedback) => {
+        const document = this.documents.get(id);
+        if (!document) feedback.failed(t.host.cannotEdit);
+        else this.regroup(document, move, feedback);
+      },
+      canRegroup: () => !this.missingMethods.has(METHOD.EDIT_REGROUP),
       groupObjects: (objectIds, feedback) => {
         const document = this.documents.get(id);
         if (!document) feedback.failed(t.host.cannotEdit);
@@ -5040,6 +5066,63 @@ export class EngineSession implements EditorHost {
   }
 
   /**
+   * 图层面板里拖进、拖出编组（`edit.regroup`）。页面不先改，组和层次随对象列表回来。进到组里时把选中的对象拿出了
+   * 那一组，新的列表回来后进到它们现在在的那一层（不然选区在组外面，整个就出组了）。
+   */
+  private regroup(document: EngineDocument, move: RegroupMove, feedback: EditFeedback): void {
+    const found = this.onOnePage(document, move.ids);
+    if (!found) {
+      feedback.failed(t.host.cannotEdit);
+      return;
+    }
+    const before = this.store.getState().documents[document.id];
+    const path = before ? scopeAfterRegroup(before, found.index, move) : null;
+    this.enqueue(
+      document,
+      [],
+      async () => {
+        let result: EditResult;
+        try {
+          result = await this.command(document, METHOD.EDIT_REGROUP, (docId, baseVersion) => {
+            const { from, into, index } = move;
+            const params: EditRegroupParams = {
+              docId,
+              baseVersion,
+              ids: found.targets,
+              from,
+              into,
+              index,
+            };
+            return params;
+          });
+        } catch (error) {
+          if (!isUnknownMethod(error, METHOD.EDIT_REGROUP)) throw error;
+          this.missingMethods.add(METHOD.EDIT_REGROUP);
+          this.say(t.grouping.regroupUnavailable, 'warning');
+          return;
+        }
+        if (path !== null) {
+          document.scopeWhenListed = { version: result.version, page: found.index, path };
+          this.followMovedScope(document);
+        }
+        feedback.done?.();
+      },
+      feedback,
+      [found.index],
+    );
+  }
+
+  /** {@link EngineDocument.scopeWhenListed}：新的对象列表回来了就进到那一层。 */
+  private followMovedScope(document: EngineDocument): void {
+    const wanted = document.scopeWhenListed;
+    if (!wanted || document.changedVersion < wanted.version) return;
+    if (document.pages[wanted.page]?.loading !== 0) return;
+    document.scopeWhenListed = null;
+    const scope = wanted.path.length > 0 ? { page: wanted.page, ids: wanted.path } : null;
+    this.store.getState().setGroupScope(document.id, scope);
+  }
+
+  /**
    * 改字。界面上不先改：新文字的样子（字体、宽度）要引擎生成之后才知道，`doc.changed` 到了重画、重新取对象。
    * `scope` 是 `line` 时改的是整行，做完选中这一行里的全部对象（有新加的，等它们都列出来再选）。
    * 有字换了字体时在状态栏上说一声，说是哪几个字、换成了什么（方案 5.2：字体替换要提示）。
@@ -5085,18 +5168,46 @@ export class EngineSession implements EditorHost {
    */
   private async fontNotice(result: EditSetTextResult): Promise<string | null> {
     if (!result.fontReplaced && !result.substituted) return null;
-    const fonts = await this.systemFonts().catch((): readonly SystemFont[] => []);
-    const name = result.substituteFont ?? result.font;
-    const font = matchPdfFont(name, fonts)?.font.family ?? stripSubsetPrefix(name);
+    const font = await this.fontDisplayName(result.substituteFont ?? result.font);
     const chars = result.substituted ?? '';
-    if (chars === '') return format(t.properties.fontReplaced, { font });
-    const text = format(
-      Array.from(chars).length === 1
-        ? t.properties.fontSubstitutedOne
-        : t.properties.fontSubstituted,
-      { chars: shownSubstitutedChars(chars), font },
-    );
-    return text;
+    return chars === ''
+      ? format(t.properties.fontReplaced, { font })
+      : substitutedSentence(chars, font);
+  }
+
+  /** 字体写给用户看的名字：对得上系统字体的写系统里的名字，对不上、或者字体列表问不到，写 PDF 里的名字。 */
+  private async fontDisplayName(name: string): Promise<string> {
+    const fonts = await this.systemFonts().catch((): readonly SystemFont[] => []);
+    return matchPdfFont(name, fonts)?.font.family ?? stripSubsetPrefix(name);
+  }
+
+  /**
+   * 单行编辑框停手时问一次改上去会怎样（`text.checkText`）。排着的修改做完再问；引擎没有这个方法（老引擎）时是
+   * null，这一次运行里不再问。
+   */
+  private async checkText(
+    documentId: string,
+    document: EngineDocument,
+    id: string,
+    text: string,
+    scope: TextScope,
+  ): Promise<TextCheck | null> {
+    const [target] = engineIds([id]);
+    if (target === undefined || this.missingMethods.has(METHOD.TEXT_CHECK_TEXT)) return null;
+    const docId = await this.idleDocId(documentId, document);
+    const params: TextCheckTextParams = {
+      docId,
+      id: target,
+      text,
+      ...(scope === 'line' ? { scope } : {}),
+    };
+    const result = await this.askOptional<TextCheckTextResult>(METHOD.TEXT_CHECK_TEXT, params);
+    if (!result) return null;
+    return {
+      substituted: result.substituted ?? '',
+      font: result.substituteFont ? await this.fontDisplayName(result.substituteFont) : '',
+      ...(result.blocked ? { blocked: result.blocked } : {}),
+    };
   }
 
   /**
@@ -5847,6 +5958,7 @@ function toPageObject(page: number, summary: ObjectSummary, display: Matrix): Pa
             ...(comp.box ? { box: { ...comp.box } } : {}),
             ...(comp.field ? { field: { ...comp.field } } : {}),
             ...(comp.modified ? { modified: true } : {}),
+            ...(comp.tooNew ? { tooNew: true } : {}),
           },
         }
       : {}),

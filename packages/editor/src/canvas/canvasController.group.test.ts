@@ -212,3 +212,29 @@ describe('画布上的编组', () => {
     }
   });
 });
+
+describe('画布上的编组：进到组里时别的对象变淡', () => {
+  it('挖空是这一层里看得见的成员；出组以后不盖', () => {
+    const { controller, store, doubleClick } = mount();
+    const dim = () =>
+      (
+        controller as unknown as {
+          scopeDim(view: unknown, placed: unknown): { holes: unknown[] } | null;
+        }
+      ).scopeDim(controller.view, [{ page: 0, docRect: controller.pageLayout.pageRect(0) }]);
+    try {
+      expect(dim()).toBeNull();
+      doubleClick('g1');
+      expect(dim()!.holes).toHaveLength(3);
+      doubleClick('g2');
+      expect(dim()!.holes).toHaveLength(2);
+      store.getState().setHidden('doc', ['g3'], true);
+      expect(dim()!.holes).toHaveLength(1);
+      controller.escape();
+      controller.escape();
+      expect(dim()).toBeNull();
+    } finally {
+      controller.dispose();
+    }
+  });
+});

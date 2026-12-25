@@ -97,6 +97,14 @@ export function unmodifiableReason(
   return readOnlyReason(page) ?? documentRestriction(doc, 'modify');
 }
 
+/**
+ * 更新版本的 MagPDF 做的组件（《文件私有数据格式规范》第 8 节）参数改不了，只能整体挪动、缩放、删除。改参数、改外观
+ * 的入口为什么不行；别的对象是 null。所在的页本身不让改的先说页的原因（更新了软件也改不了）。
+ */
+export function tooNewReason(object: Pick<PageObject, 'component'> | undefined): string | null {
+  return object?.component?.tooNew ? t.properties.tooNew : null;
+}
+
 /** 几页（页序号，从 0 开始）连添加都不行的原因，写给用户看：页码在前。 */
 export function pageReason(pages: readonly number[], reason: string): string {
   const listed = pages

@@ -35,6 +35,16 @@ export interface PageTransform {
   readonly matrix: Matrix;
 }
 
+/** 单行编辑框里打的字改上去会怎样（`text.checkText`，什么也不改）。 */
+export interface TextCheck {
+  /** 会换字体的字（不含空白），不重复；没有时是空串 */
+  readonly substituted: string;
+  /** 换上去的字体的名字（系统里的名字，对不上就是 PDF 里的）；没有字换字体时是空串 */
+  readonly font: string;
+  /** 这样改会被拒绝的原因，能直接显示；能改时没有 */
+  readonly blocked?: string;
+}
+
 /** 文字对象现在的文字（属性面板显示、修改）。 */
 export interface TextInfo {
   readonly content: string;
@@ -207,6 +217,18 @@ export interface CutFeedback {
   readonly failed: (message: string) => void;
 }
 
+/** 图层面板里拖进、拖出编组（`edit.regroup`）：同一页上的几个对象换到另一组（或最外层），同时放到指定的层次。 */
+export interface RegroupMove {
+  /** 要挪的对象。`from` 里面的小组整个跟着走，要带全 */
+  readonly ids: readonly string[];
+  /** 从哪一组里拿出来（组编号）；null 是它们在最外层 */
+  readonly from: string | null;
+  /** 放进哪一组；null 是放到最外层 */
+  readonly into: string | null;
+  /** 和调层级的 `{ index }` 一样：没挪的对象从下往上数，放在第几个的位置 */
+  readonly index: number;
+}
+
 /** 改名、锁定改的是谁：几个对象自己（同一页上），或者第 `page` 页上的一个编组。 */
 export type MetaTarget =
   | { readonly ids: readonly string[] }
@@ -339,6 +361,11 @@ export interface DocumentEditor {
    */
   readTextLine?(id: string): Promise<TextLineInfo | null>;
   /**
+   * 问一问把文字对象改成 `text`（`scope` 和 `setText` 的一样）会换哪些字的字体、改不改得了，什么也不改。这一个
+   * 要等引擎。没有这个方法的（模拟文档、老引擎）是 null，界面上什么也不出。
+   */
+  checkText?(id: string, text: string, scope: 'object' | 'line'): Promise<TextCheck | null>;
+  /**
    * 把文字对象的文字换掉（方案 5.2 三级回退）。`scope` 是 `line`（默认 `object`）时 `text` 是整行的新文字：
    * 没改的对象不动，后面的对象跟着平移，缺的字只换缺的那几个字的字体；做完选中这一行里的全部对象。
    * 换了字体时由宿主在状态栏上说一声，说是哪几个字、换成了什么。
@@ -454,6 +481,14 @@ export interface DocumentEditor {
    * 新的顺序随对象列表回来。
    */
   reorder(ids: readonly string[], op: ZOrderTarget): void;
+  /**
+   * 拖进、拖出编组（`edit.regroup`）。页面不先改，组和层次随对象列表回来；进到组里时把对象拿出了那一组，新的列表
+   * 回来后进到它们现在在的那一层。引擎拒绝由 `feedback.failed` 说明原因。引擎没有这个方法时状态栏说一声，之后
+   * {@link canRegroup} 是假。
+   */
+  regroup?(move: RegroupMove, feedback: EditFeedback): void;
+  /** 引擎能不能拖进、拖出编组（老引擎不能，图层面板只给同一层里拖） */
+  canRegroup?(): boolean;
   /**
    * 把同一页上的几个对象编成一组（`edit.group`）。里面有编组里的对象时那一组要整组带上。页面不先改，组的编号随
    * 对象列表回来。做成了 `feedback.done` 得到新组的编号；引擎拒绝由 `feedback.failed` 说明原因。

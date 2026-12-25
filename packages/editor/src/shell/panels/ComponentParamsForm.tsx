@@ -1,6 +1,6 @@
 import type { ComponentDef, ParamDef, SystemFont } from '@magpdf/protocol';
 import { Icon } from '@magpdf/ui';
-import { Fragment, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent, ReactNode } from 'react';
 import {
   componentDef,
@@ -19,7 +19,9 @@ import type { ComponentProblem, ComponentValues } from '../../document/component
 import { findSystemFont, styleAfterFontChange } from '../../document/fontMatch';
 import type { PageObject } from '../../document/types';
 import { t } from '../../i18n';
+import { useEditorStore } from '../../store/editorStore';
 import { FontPicker } from '../FontPicker';
+import { useScrub } from '../useScrub';
 import { useSystemFonts } from '../useSystemFonts';
 import { ParamControl, ParamPresets } from './ParamControl';
 import { PropertySection } from './PropertySection';
@@ -73,6 +75,67 @@ function parse(param: ParamDef, text: string, before: string, value: ParamValue 
   return text;
 }
 
+/**
+ * 按住名称拖改值时每 1 px 改多少（界面上的单位）：整数和 pt 是 1；行距这类倍数 0.1；毫米是 0.5，默认才几毫米的
+ * （条码模块、线宽、勾选框）0.05。
+ */
+function dragStep(param: ParamDef): number {
+  if (param.integer || param.unit === 'pt') return 1;
+  if (param.unit !== 'mm') return 0.1;
+  const size = typeof param.default === 'number' ? toDisplayUnit(param, param.default) : 0;
+  return size > 0 && size < 5 ? 0.05 : 0.5;
+}
+
+/** 数值、长度参数的名称：按住左右拖改值（《交互设计》第 1 节）。松开生效，Esc 回到拖之前。 */
+function ScrubLabel({
+  param,
+  text,
+  disabled,
+  onDraft,
+  onDone,
+}: {
+  readonly param: ParamDef;
+  /** 框里现在的字 */
+  readonly text: string;
+  readonly disabled: boolean;
+  /** 只改框里的字 */
+  readonly onDraft: (text: string) => void;
+  /** 改好了 */
+  readonly onDone: (text: string) => void;
+}) {
+  const before = useRef<string | null>(null);
+  const number = text.trim() === '' ? Number.NaN : Number(text);
+  const shown = (stored: number | undefined) =>
+    stored === undefined ? undefined : toDisplayUnit(param, stored);
+  const min = shown(param.min);
+  const scrub = useScrub({
+    value: Number.isFinite(number) ? number : null,
+    step: dragStep(param),
+    decimals: param.integer ? 0 : 3,
+    min: min !== undefined && param.exclusiveMin ? min + 0.001 : min,
+    max: shown(param.max),
+    disabled,
+    onScrub: (value) => {
+      before.current ??= text;
+      onDraft(formatParamNumber(value));
+    },
+    onRelease: (value) => {
+      before.current = null;
+      onDone(formatParamNumber(value));
+    },
+    onCancel: () => {
+      const old = before.current;
+      before.current = null;
+      if (old !== null) onDraft(old);
+    },
+  });
+  return (
+    <label htmlFor={fieldId(param.key)} title={param.help} {...scrub}>
+      {param.label}
+    </label>
+  );
+}
+
 /** 文本组件的“字体”参数：字体下拉，空字符串是“自动”。系统字体列表只有有这个参数的组件才去要。 */
 function FontParam({
   id,
@@ -101,6 +164,36 @@ function FontParam({
   );
 }
 
+/** 已经照办了的“编辑参数…”请求：面板重新挂载、参数换了新的框时不再抢焦点 */
+let handledParamsRequest = 0;
+
+/** 能改的参数控件（预设下拉不算）。 */
+const EDITABLE_PARAM = '[id^="mg-comp-"]:not([id$="-preset"]):not(:disabled):not([readonly])';
+
+/** 画布右键“编辑参数…”：滚到这一节，焦点放在第一个能改的参数上。 */
+function useRevealRequest() {
+  const form = useRef<HTMLDivElement>(null);
+  const request = useEditorStore((s) => s.componentParamsRequest);
+  useEffect(() => {
+    if (request <= handledParamsRequest) return undefined;
+    // 等面板排好（刚打开的面板、菜单刚关掉时焦点还没落定）
+    const frame = requestAnimationFrame(() => {
+      const element = form.current;
+      if (!element) return;
+      handledParamsRequest = request;
+      const section = element.closest('.mg-property-section') ?? element;
+      const body = element.closest('.mg-panel-body');
+      // 只滚面板自己（scrollIntoView 会连外面裁掉溢出的容器一起挪）
+      if (body) {
+        body.scrollTop += section.getBoundingClientRect().top - body.getBoundingClientRect().top;
+      }
+      element.querySelector<HTMLElement>(EDITABLE_PARAM)?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [request]);
+  return form;
+}
+
 /**
  * 组件参数区：按参数定义（`COMPONENT_DEFS`，《组件参数定义》第 2 节）生成，新增组件不用另写界面。
  * 回车（多行文字是 Ctrl+Enter）或焦点离开参数区时，先按定义检查，再把改了的几项交给引擎重新生成；
@@ -113,6 +206,7 @@ export function ComponentParamsForm({ component, readOnly, apply }: ComponentPar
   const [initial] = useState(() => (def ? draftOf(def, values) : {}));
   const [draft, setDraft] = useState<Draft>(initial);
   const [problem, setProblem] = useState<ComponentProblem | null>(null);
+  const form = useRevealRequest();
   if (!def) return null;
 
   const commit = (next: Draft = draft) => {
@@ -295,6 +389,7 @@ export function ComponentParamsForm({ component, readOnly, apply }: ComponentPar
   return (
     <PropertySection title={t.properties.componentParams}>
       <div
+        ref={form}
         className="mg-props-form mg-params-form"
         onBlur={(event) => {
           if (!event.currentTarget.contains(event.relatedTarget)) commit();
@@ -315,9 +410,19 @@ export function ComponentParamsForm({ component, readOnly, apply }: ComponentPar
                 />
               </>
             ) : null}
-            <label htmlFor={fieldId(param.key)} title={param.help}>
-              {param.label}
-            </label>
+            {isNumeric(param) ? (
+              <ScrubLabel
+                param={param}
+                text={draft[param.key] ?? ''}
+                disabled={readOnly}
+                onDraft={(value) => update(param.key, value)}
+                onDone={(value) => update(param.key, value, true)}
+              />
+            ) : (
+              <label htmlFor={fieldId(param.key)} title={param.help}>
+                {param.label}
+              </label>
+            )}
             {withInsert(param, control(param))}
           </Fragment>
         ))}

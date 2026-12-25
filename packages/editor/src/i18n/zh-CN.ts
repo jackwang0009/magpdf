@@ -61,6 +61,8 @@ export const zhCN = {
     dissolve: '解散组件',
     /** 组件被别的软件改过时右键菜单多出的一项 */
     regenerateComponent: '按参数重新生成',
+    /** 画布右键：打开属性面板、到「组件参数」 */
+    editComponentParams: '编辑参数…',
     clipWithShape: '用最上面的形状剪切',
     releaseClip: '去掉剪切',
     cropImage: '裁剪图片…',
@@ -1353,6 +1355,8 @@ export const zhCN = {
     /** 组件的内容被别的软件改过时，组件参数上面的说明和按钮 */
     modifiedNote: '内容被别的软件改过。改参数会按参数重新生成，那些改动就没有了。',
     regenerate: '重新生成',
+    /** 组件是更新版本的软件做的：参数改不了，组件参数上面、各个面板的灰色控件上写这一句 */
+    tooNew: '这个组件是用更新版本的 MagPDF 做的，更新软件以后才能修改参数。',
     quietZone: '静区',
     quietZoneAuto: '自动（10 倍模块宽度）',
     showReadableText: '显示可读文字',
@@ -1524,6 +1528,8 @@ export const zhCN = {
     nameField: '名字',
     /** 组件那一行末尾灰色感叹号的提示 */
     modified: '内容被别的软件改过，和参数对不上了',
+    /** 更新版本的软件做的组件：图层面板行末尾的小锁、画布选框角上的记号 */
+    tooNew: '需要更新软件才能修改',
     pageRow: '第 {n} 页',
     filterText: '文字',
     filterPath: '路径',
@@ -1571,6 +1577,8 @@ export const zhCN = {
     unlockOverlayOnly: '这一页只能添加内容，文件里锁着的解不开',
     lockedSelection: '选中的对象里有锁定的，不能移动、删除',
     lockedProperties: '对象锁定着：位置、大小、外观改不了，先解锁',
+    /** 引擎还没有拖进、拖出编组时，拖到另一层上松手说一句 */
+    regroupUnavailable: '这个版本还不能把对象拖进、拖出编组',
   },
   /** “删除”灰着时的原因（锁定的另用 `grouping.lockedSelection`） */
   deleteBlocked: {
@@ -1907,6 +1915,9 @@ export const zhCN = {
     setFill: '改 {n} 个对象的填充色',
     group: '编组 {n} 个对象',
     ungroup: '取消编组',
+    /** 图层面板里拖进、拖出编组，和引擎记的一样 */
+    regroupInto: '移进编组',
+    regroupOut: '移出编组',
     rename: '改名',
     /** 和引擎记的一样 */
     noPrint: '设为不打印',

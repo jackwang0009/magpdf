@@ -62,6 +62,8 @@ export const palette = {
   pageOutline: 'rgba(0, 0, 0, 0.4)',
   /** 查找命中的文字（画布上的高亮、识别面板里的标记） */
   searchHighlight: '#f2c94c',
+  /** 画布上的单行编辑框里换字体的字下面的点状下划线（橙） */
+  substitution: '#ff8c00',
 } as const;
 
 export type PaletteKey = keyof typeof palette;

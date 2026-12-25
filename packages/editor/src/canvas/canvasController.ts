@@ -44,6 +44,7 @@ import { findOcrMatches, sameLineRef } from '../document/ocr';
 import type { OcrLineRef } from '../document/ocr';
 import { PageLayout } from '../document/pageLayout';
 import {
+  IDENTITY_MATRIX,
   applyMatrix,
   documentTransformToPage,
   rectToRectMatrix,
@@ -102,10 +103,12 @@ import {
   addBlockedReason,
   documentRestriction,
   guardNativeCopy,
+  isFrozenByPage,
   isFrozenObject,
   mayAddOnPage,
   mayEditObject,
   permitted,
+  tooNewReason,
 } from '../store/pageAccess';
 import { applyColor, pickedMessage, pickRefusedMessage } from '../store/paint';
 import { distortReason, moveReason, rotateReason, uniformReason } from '../store/transformLimits';
@@ -155,8 +158,9 @@ import { findGuide, guideCursor, onRuler, placeGuide, rulerAxis } from './guideD
 import type { GuideDrag } from './guideDrag';
 import { GlTileRenderer, parseCssColor } from './glRenderer';
 import { MockTileProvider } from './mockTileProvider';
-import { badgeRect, drawOverlay } from './overlay';
+import { MARK_SIZE, badgeRect, drawOverlay } from './overlay';
 import type {
+  CanvasMark,
   FieldBadge,
   FieldMark,
   GapMark,
@@ -169,7 +173,11 @@ import type {
 import { computeRenderPlan } from './renderPlan';
 import type { PagePlacement, RenderPlan, TileRequestSpec } from './renderPlan';
 import { TextBoxField, TEXT_BOX_BORDER, TEXT_BOX_INSET, engineAscentEm } from './textBoxEdit';
+import { TextCheckHint } from './textCheckHint';
 import { caretOffset, lineIsEditable } from './textLine';
+import { barcodeMarks, objectMark } from '../store/objectMarks';
+import { scopeHoles } from './scopeDim';
+import type { DimScene } from './scopeDim';
 import { TileCache } from './tileCache';
 import type { TileEntry } from './tileCache';
 import type { TileLayer, TileProvider } from './tileProvider';
@@ -204,6 +212,8 @@ interface LineTextEdit {
   /** 编辑框盖住的地方（文档坐标）：整行改字时是整行的包围盒，只改一个对象时是这个对象的 */
   rect: Rect;
   field?: { readonly input: HTMLInputElement; readonly fontSize: number };
+  /** 停手时问引擎改上去会怎样的提示（模拟文档、老引擎没有） */
+  check?: TextCheckHint;
 }
 
 /**
@@ -260,6 +270,10 @@ const MAX_LAYER_OBJECTS = 500;
 const HOLD_LIMIT_MS = 1500;
 /** 松手之后对象应该在的位置和快照里的差多少算对不上（pt） */
 const HOLD_TOLERANCE_PT = 0.5;
+/** 选中超过这么多个时不画对象记号 */
+const MAX_CANVAS_MARKS = 200;
+/** 记号中心离选框角多远（横、竖各这么多 px）：在右上角控制点外面 */
+const MARK_OFFSET = 12;
 
 /** 这一帧分层预览要画什么（文档坐标）。 */
 interface PreviewSource {
@@ -663,7 +677,9 @@ export class CanvasController {
     this.commitTextEdit();
     const target = at ?? this.viewCenter();
     if (!target) return;
-    pasteClipboard(this.store, this.documentId, this.editor, content, target, at ? 'at' : mode);
+    // 右键菜单带着点的地方来：“粘贴”放在那一点，“原位粘贴”只用它定是哪一页
+    const placed = at && mode === 'auto' ? 'at' : mode;
+    pasteClipboard(this.store, this.documentId, this.editor, content, target, placed);
   }
 
   /** 现在的选区（交掉写的字之后再读：对象可能变了）。 */
@@ -1693,6 +1709,8 @@ export class CanvasController {
       selected: transform.frame ? [] : outlined,
       selectionBox: transform.frame ? null : selectionBox,
       scope: scopeBounds ? docRectToScreen(view, scopeBounds) : null,
+      dim: this.scopeDim(view, placed),
+      marks: this.selectionMarks(view),
       frame: transform.frame,
       quads: transform.quads,
       // 形状工具在用时不画控制点：按在上面是画下一个，不是缩放
@@ -1737,6 +1755,101 @@ export class CanvasController {
         : null,
     };
     drawOverlay(ctx, scene);
+  }
+
+  /**
+   * 选中对象上要提醒的记号（和图层面板同一套判断），画在各自选框右上角外侧；自由变换中跟着转过的角走。拖着、
+   * 缩放着、松手等新瓦片时不画；选中超过 {@link MAX_CANVAS_MARKS} 个不画。
+   */
+  private selectionMarks(view: ViewState): readonly (CanvasMark & { readonly note: string })[] {
+    const doc = this.document;
+    const selection = doc?.selection ?? [];
+    if (!doc || selection.length === 0 || selection.length > MAX_CANVAS_MARKS) return [];
+    const overlay = this.overlay;
+    const dragging =
+      overlay?.preview ||
+      overlay?.transform ||
+      overlay?.box ||
+      this.dragHeld ||
+      this.transformState.kind === 'dragging';
+    if (dragging) return [];
+    const reads = barcodeMarks(doc);
+    const hidden = new Set(doc.hidden ?? []);
+    const editing = this.textEdit?.target?.object.id;
+    const session = this.transformSession;
+    const marks: (CanvasMark & { note: string })[] = [];
+    for (const id of selection) {
+      if (hidden.has(id) || id === editing) continue;
+      const ref = this.objectById(id);
+      const mark = ref && objectMark(ref.object, reads.get(id));
+      if (!ref || !mark) continue;
+      // 右上角和它朝外的方向
+      const corners = frameCorners(ref.docRect, session?.pose.matrix ?? IDENTITY_MATRIX).map((p) =>
+        docToScreen(view, p),
+      );
+      const corner = corners[1]!;
+      const middle = corners.reduce((sum, p) => ({ x: sum.x + p.x / 4, y: sum.y + p.y / 4 }), {
+        x: 0,
+        y: 0,
+      });
+      const offset = (delta: number, fallback: number) =>
+        (Math.abs(delta) < 0.5 ? fallback : Math.sign(delta)) * MARK_OFFSET;
+      marks.push({
+        center: {
+          x: corner.x + offset(corner.x - middle.x, 1),
+          y: corner.y + offset(corner.y - middle.y, -1),
+        },
+        kind: mark.kind,
+        note: mark.note,
+      });
+    }
+    return marks;
+  }
+
+  /** 光标停在对象记号上时的说明（记号只画在叠加层上，不挡点击和控制点）；没停在上面、按着鼠标时是空的。 */
+  private markHover(): string {
+    const screen = this.pointerDown ? null : this.hoverScreen;
+    if (!screen) return '';
+    const half = MARK_SIZE / 2 + 1;
+    const found = this.selectionMarks(this.view).find(
+      ({ center }) =>
+        Math.abs(center.x - screen.x) <= half && Math.abs(center.y - screen.y) <= half,
+    );
+    return found?.note ?? '';
+  }
+
+  /**
+   * 进到编组里面时盖在这一页别的对象上的那一层（见 `scopeDim.ts`）：组所在的页看不见时是 null。挖空跟着拖动、
+   * 缩放、旋转和自由变换的预览走；松手以后等新瓦片的那一会儿挖在改好的位置上。
+   */
+  private scopeDim(view: ViewState, placed: readonly PagePlacement[]): DimScene | null {
+    const scope = this.toolScope();
+    const page = scope && placed.find((each) => each.page === scope.page);
+    if (!scope || !page) return null;
+    const held = this.dragHeld;
+    const layered = this.dragLayers?.ready === true && !held;
+    const session = this.transformSession;
+    const changing = session
+      ? { ids: session.ids, matrix: session.pose.matrix }
+      : (this.overlay?.transform ?? null);
+    const preview = this.overlay?.preview;
+    return {
+      page: docRectToScreen(view, page.docRect),
+      ...scopeHoles({
+        members: scope.members,
+        hidden: new Set(this.document?.hidden ?? []),
+        rectOf: (id) => this.objectById(id)?.docRect,
+        moved: held ? held.expected : (preview ?? null),
+        transform:
+          !held && changing && !isIdentity(changing.matrix)
+            ? { ids: new Set(changing.ids), matrix: changing.matrix }
+            : null,
+        // 分层预览起来之前对象还画在原处；拖的是复制品时原来的一直在
+        keepOriginal: !held && (!layered || this.overlay?.copy === true),
+        toScreenRect: (rect) => docRectToScreen(view, rect),
+        toScreen: (point) => docToScreen(view, point),
+      }),
+    };
   }
 
   /**
@@ -2534,6 +2647,12 @@ export class CanvasController {
     const { object } = target;
     const plain = object.type === 'text';
     if (!plain && !(object.type === 'component' && object.component?.kind === 'text')) return;
+    // 更新版本的软件做的“文本”组件改不了内容；所在的页本身不让改的下面说页的原因
+    const outdated = tooNewReason(object);
+    if (outdated !== null && !isFrozenByPage(this.document?.snapshot.pages[target.page], object)) {
+      this.store.getState().setStatusMessage(outdated, 'warning');
+      return;
+    }
     // 改不了的页上原有的：说原因。整份文档不许修改：弹权限密码框，输对了接着改这一个
     const again = () => {
       const now = this.objectById(object.id);
@@ -2698,6 +2817,13 @@ export class CanvasController {
     });
     input.addEventListener('blur', () => submit(true));
     this.container.append(input);
+    const editor = this.editor;
+    if (editor?.checkText) {
+      const scope = whole ? 'line' : 'object';
+      edit.check = new TextCheckHint(this.container, input, original, (text) =>
+        editor.checkText!(object.id, text, scope),
+      );
+    }
     this.positionTextEdit();
     input.focus({ preventScroll: true });
     if (whole) {
@@ -2748,6 +2874,7 @@ export class CanvasController {
     input.style.width = Math.max(0, width) + 'px';
     input.style.height = height + 'px';
     input.style.fontSize = font + 'px';
+    edit.check?.place(this.containerSize);
   }
 
   private closeTextEdit(): void {
@@ -2755,8 +2882,10 @@ export class CanvasController {
     if (!edit) return;
     this.textEdit = null;
     document.removeEventListener('pointerdown', this.onTextEditOutside, true);
-    if (edit.kind === 'line') edit.field?.input.remove();
-    else edit.field.destroy();
+    if (edit.kind === 'line') {
+      edit.check?.destroy();
+      edit.field?.input.remove();
+    } else edit.field.destroy();
   }
 
   // ---------- 多行编辑框：文字工具新建文字、改“文本”组件 ----------
@@ -4083,7 +4212,7 @@ export class CanvasController {
     this.setCursor(cursor);
     // 悬在缩放控制点上、宽高只能一起改时说为什么；停在编号检查的虚线框上时说校验位应为几
     const resizing = cursor.endsWith('-resize') && !GUIDE_CURSORS.has(cursor);
-    const hint = resizing ? this.uniformHint() : this.numberHover();
+    const hint = resizing ? this.uniformHint() : this.markHover() || this.numberHover();
     if (this.overlayCanvas.title !== hint) this.overlayCanvas.title = hint;
   }
 

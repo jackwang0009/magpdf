@@ -33,12 +33,14 @@ import {
   documentRestriction,
   guardNativeCopy,
   isFrozenObject,
+  tooNewReason,
   unmodifiableReason,
 } from '../../store/pageAccess';
 import { regenerateComponent } from '../../store/regenerate';
 import { overlayOnlyDetail } from '../DocumentBanner';
 import { useEditorHost } from '../editorHost';
 import { LengthField } from '../LengthField';
+import { useScrub } from '../useScrub';
 import { RatioLock } from '../RatioLock';
 import { useSelectionBox } from '../useSelectionBox';
 import { BarcodeChecks, FoundBarcodes } from './BarcodeSection';
@@ -166,6 +168,8 @@ export function PropertiesPanel() {
   // 只能叠加内容的页上原有的对象不能动，连添加都不行的页上哪个都不能动
   const frozenHere = isFrozenObject(doc, entry.page, object);
   const stuck = frozenHere || locked;
+  // 更新版本的软件做的组件：参数全部只读，别的（变换、字段名称、顺序）照常
+  const outdated = tooNewReason(object);
   return (
     <PanelFrame key={`${documentId}:${object.id}`} className="mg-properties-panel">
       <div className="mg-props-head">
@@ -199,7 +203,12 @@ export function PropertiesPanel() {
           readOnly={frozenHere}
         />
       ) : null}
-      {object.component?.modified ? (
+      {outdated !== null ? (
+        <p className="mg-props-readonly mg-comp-outdated">
+          <Icon name="lock" size={12} /> {outdated}
+        </p>
+      ) : null}
+      {object.component?.modified && outdated === null ? (
         <div className="mg-comp-modified">
           <p className="mg-props-hint">{t.properties.modifiedNote}</p>
           <button
@@ -219,7 +228,7 @@ export function PropertiesPanel() {
           // 参数变了（引擎重新生成之后、撤销之后）输入框跟着换成新的值
           key={JSON.stringify(object.component.values)}
           component={object.component}
-          readOnly={frozenHere}
+          readOnly={frozenHere || outdated !== null}
           apply={applyComponent}
         />
       ) : null}
@@ -327,8 +336,8 @@ function TransformSection({
           return (
             <Fragment key={axis}>
               <label className="mg-transform-field">
-                <span aria-hidden>{label}</span>
                 <LengthField
+                  caption={label}
                   label={label}
                   value={box.rect ? box.rect[axis] : null}
                   positive={size}
@@ -343,8 +352,8 @@ function TransformSection({
         })}
         <RatioLock locked={box.ratio} fixed={box.ratioFixed} onChange={box.setRatio} />
         <label className="mg-transform-field mg-transform-angle">
-          <span aria-hidden>{t.properties.rotation}</span>
           <RotateField
+            caption={t.properties.rotation}
             disabled={turn !== null}
             title={turn ?? t.properties.rotateHint}
             onCommit={(degrees) => {
@@ -735,22 +744,33 @@ function TextFields({
  * 绕对象中心转过去（顺时针为正，和画布上旋转时标的一样），然后清空。写得不对的、0 度的不发。
  */
 function RotateField({
+  caption,
   disabled,
   title,
   onCommit,
 }: {
+  readonly caption: string;
   readonly disabled: boolean;
   readonly title: string;
   readonly onCommit: (degrees: number) => void;
 }) {
   const [text, setText] = useState('');
-  const commit = () => {
-    const degrees = evaluate(text);
+  const turn = (degrees: number | null) => {
     setText('');
     if (degrees === null || degrees % 360 === 0) return;
     onCommit(degrees);
   };
-  return (
+  const commit = () => turn(evaluate(text));
+  const scrub = useScrub({
+    value: evaluate(text) ?? 0,
+    step: 1,
+    decimals: 2,
+    disabled,
+    onScrub: (degrees) => setText(String(degrees)),
+    onRelease: turn,
+    onCancel: () => setText(''),
+  });
+  const field = (
     <span className="mg-mm-field" title={title}>
       <input
         className="mg-input"
@@ -769,6 +789,14 @@ function RotateField({
       />
       <span className="mg-field-unit">°</span>
     </span>
+  );
+  return (
+    <>
+      <span aria-hidden {...scrub}>
+        {caption}
+      </span>
+      {field}
+    </>
   );
 }
 

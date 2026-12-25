@@ -182,3 +182,83 @@ describe('画布右键菜单：设为不打印', () => {
     expect(entry.title).toBe(t.noPrint.backdrop);
   });
 });
+
+describe('画布右键菜单：原位粘贴、旋转、拆开内容组、编辑参数', () => {
+  const box = { x: 0, y: 0, width: 60, height: 60 };
+  const qr = (
+    id: string,
+    extra: Partial<NonNullable<PageObject['component']>> = {},
+  ): PageObject => ({
+    id,
+    type: 'component',
+    name: '二维码',
+    bbox: box,
+    component: { kind: 'qr', values: { content: 'A1', size: 60 }, ...extra },
+  });
+  const form: PageObject = { id: 'p0-3', type: 'form', name: '内容组', bbox: box };
+  const editor = {
+    pasteObjects: () => undefined,
+    explodeForm: () => undefined,
+    transformObjects: () => undefined,
+  } as unknown as DocumentEditor;
+  const button = (label: string) => item(label) as HTMLButtonElement | undefined;
+  const labels = () => items().map((entry) => entry.textContent);
+
+  it('粘贴后面是原位粘贴（灰不灰一样）；翻转后面是三个旋转，点了走对象菜单的命令', () => {
+    const run: string[] = [];
+    open(
+      { blank: false },
+      { objects: [qr('p0-1')], selection: ['p0-1'], editor, run: (id) => run.push(id) },
+    );
+    const all = labels();
+    expect(all[all.indexOf(t.menuItems.paste) + 1]).toBe(t.menuItems.pasteInPlace);
+    expect(button(t.menuItems.pasteInPlace)!.disabled).toBe(button(t.menuItems.paste)!.disabled);
+    const flip = all.indexOf(t.transform.flipVertical);
+    expect(all.slice(flip + 1, flip + 4)).toEqual([
+      t.transform.rotateRight,
+      t.transform.rotateLeft,
+      t.transform.rotateHalf,
+    ]);
+    act(() => button(t.transform.rotateLeft)!.click());
+    expect(run).toEqual(['object.rotateLeft']);
+  });
+
+  it('空白处的菜单也有原位粘贴，没有别的几项', () => {
+    open({ blank: true }, { editor });
+    expect(button(t.menuItems.pasteInPlace)!.disabled).toBe(false);
+    expect(item(t.transform.rotateRight)).toBeUndefined();
+    expect(item(t.menuItems.editComponentParams)).toBeUndefined();
+  });
+
+  it('正好选中一个内容组才有“拆开内容组”', () => {
+    const run: string[] = [];
+    open(
+      { blank: false },
+      { objects: [form], selection: ['p0-3'], editor, run: (id) => run.push(id) },
+    );
+    act(() => button(t.menuItems.explodeForm)!.click());
+    expect(run).toEqual(['object.explodeForm']);
+    act(() => root?.unmount());
+    container?.remove();
+    open({ blank: false }, { objects: [form, qr('p0-1')], selection: ['p0-1', 'p0-3'], editor });
+    expect(item(t.menuItems.explodeForm)).toBeUndefined();
+  });
+
+  it('正好选中一个组件时“编辑参数…”：打开属性面板、请它滚过去；太新的灰着写原因', () => {
+    const { store, openPanel } = open(
+      { blank: false },
+      { objects: [qr('p0-1')], selection: ['p0-1'], editor },
+    );
+    act(() => button(t.menuItems.editComponentParams)!.click());
+    expect(openPanel).toHaveBeenCalledWith('properties');
+    expect(store.getState().componentParamsRequest).toBe(1);
+    act(() => root?.unmount());
+    container?.remove();
+    open(
+      { blank: false },
+      { objects: [qr('p0-2', { tooNew: true })], selection: ['p0-2'], editor },
+    );
+    expect(button(t.menuItems.editComponentParams)!.disabled).toBe(true);
+    expect(button(t.menuItems.editComponentParams)!.title).toBe(t.properties.tooNew);
+  });
+});

@@ -125,6 +125,8 @@ export interface PageObject {
     readonly field?: FieldInfo;
     /** 内容被别的软件改过、和记下的参数对不上了；按参数重新生成以后就没有这一项 */
     readonly modified?: boolean;
+    /** 更新版本的 MagPDF 做的：参数改不了（能整体挪动、缩放、删除），见 `store/pageAccess` 的 `tooNewReason` */
+    readonly tooNew?: boolean;
   };
   readonly image?: ImageInfo;
   /**

@@ -4,6 +4,8 @@ import type { WrongNumber } from '@magpdf/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { COMPONENT_DEFAULTS, mockComponentObject } from '../document/components';
 import type { DocumentEditor } from '../document/documentEditor';
+import type { PageObject } from '../document/types';
+import { t } from '../i18n';
 import { createEditorStore } from '../store/editorStore';
 import { numberStamp } from '../store/numberCheck';
 import { cssPxPerPt } from '../view/viewState';
@@ -37,8 +39,8 @@ const wrong: WrongNumber = {
   ],
 };
 
-/** 一页 600×800 pt，上面有一个条码组件，查出一个箱号。 */
-function mount() {
+/** 一页 600×800 pt，上面有一个条码组件（`extra` 是另外放的对象），查出一个箱号。 */
+function mount(extra: readonly PageObject[] = []) {
   const frames: FrameRequestCallback[] = [];
   vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
     frames.push(callback);
@@ -75,7 +77,7 @@ function mount() {
     name: '订舱单.pdf',
     dirty: false,
     version: 0,
-    pages: [{ index: 0, width: 600, height: 800, objects: [barcode] }],
+    pages: [{ index: 0, width: 600, height: 800, objects: [barcode, ...extra] }],
   });
   const dissolved: (readonly string[])[] = [];
   const editor: DocumentEditor = {
@@ -198,6 +200,92 @@ describe('命令“解散组件”', () => {
       store.getState().setSelection('doc', ['b1']);
       controller.runCommand('object.dissolve');
       expect(dissolved).toEqual([['b1']]);
+    } finally {
+      controller.dispose();
+    }
+  });
+});
+
+describe('选框角上的对象记号', () => {
+  /** 被别的软件改过、又是更新版本做的组件（两样都有），和一个没事的框。 */
+  const marked = (id: string): PageObject => {
+    const object = mockComponentObject(id, 'code128', COMPONENT_DEFAULTS.code128, {
+      x: 100,
+      y: 450,
+    });
+    return { ...object, component: { ...object.component!, modified: true, tooNew: true } };
+  };
+  const plain: PageObject = {
+    id: 'r1',
+    type: 'path',
+    name: '框',
+    bbox: { x: 300, y: 500, width: 50, height: 40 },
+  };
+
+  it('选中的对象有问题时在右上角外侧画最重的那一个，停在上面说全部', () => {
+    const { store, controller, overlay, scene, move } = mount([marked('m'), plain]);
+    try {
+      expect(scene().marks).toEqual([]);
+      store.getState().setSelection('doc', ['m', 'r1']);
+      const [mark, ...rest] = scene().marks!;
+      expect(rest).toEqual([]);
+      expect(mark!.kind).toBe('tooNew');
+      const view = controller.view;
+      const pageRect = controller.pageLayout.pageRect(0);
+      const scale = cssPxPerPt(view.zoom);
+      const box = marked('m').bbox;
+      expect(mark!.center.x).toBeCloseTo((pageRect.x + box.x + box.width - view.x) * scale + 12);
+      expect(mark!.center.y).toBeCloseTo((pageRect.y + box.y - view.y) * scale - 12);
+      move(box.x + box.width + 12 / scale, box.y - 12 / scale);
+      expect(overlay.title).toBe(`${t.layers.tooNew}；${t.layers.modified}`);
+      move(box.x + 5, box.y + 5);
+      expect(overlay.title).toBe('');
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it('藏起来的不画；选中超过 200 个不画', () => {
+    const many = Array.from({ length: 201 }, (_, i) => ({ ...marked(`m${i}`) }));
+    const { store, controller, scene } = mount(many);
+    try {
+      store.getState().setSelection('doc', ['m0', 'm1']);
+      expect(scene().marks).toHaveLength(2);
+      store.getState().setHidden('doc', ['m1'], true);
+      store.getState().setSelection('doc', ['m0', 'm1']);
+      expect(scene().marks).toHaveLength(1);
+      store.getState().setHidden('doc', ['m1'], false);
+      store.getState().setSelection(
+        'doc',
+        many.map((each) => each.id),
+      );
+      expect(scene().marks).toEqual([]);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it('拖着的时候不画', () => {
+    const { store, controller, overlay, scene } = mount([marked('m')]);
+    try {
+      store.getState().setTool('select');
+      store.getState().setSelection('doc', ['m']);
+      const view = controller.view;
+      const pageRect = controller.pageLayout.pageRect(0);
+      const scale = cssPxPerPt(view.zoom);
+      const box = marked('m').bbox;
+      const fire = (type: string, dx: number) =>
+        overlay.dispatchEvent(
+          new MouseEvent(type, {
+            clientX: (pageRect.x + box.x + 5 - view.x) * scale + 20 + dx,
+            clientY: (pageRect.y + box.y + 5 - view.y) * scale + 20,
+            bubbles: true,
+          }),
+        );
+      fire('pointerdown', 0);
+      fire('pointermove', 40);
+      expect(scene().marks).toEqual([]);
+      fire('pointerup', 40);
     } finally {
       controller.dispose();
     }

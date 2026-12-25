@@ -258,8 +258,8 @@ function SelectionFields({ doc }: { readonly doc: DocumentState | undefined }) {
     const reason = size ? box.sizeReason : box.moveReason;
     return (
       <span key={axis} className="mg-option-field mg-option-number">
-        <span aria-hidden>{text}</span>
         <LengthField
+          caption={text}
           label={label}
           value={box.rect ? box.rect[axis] : null}
           positive={size}

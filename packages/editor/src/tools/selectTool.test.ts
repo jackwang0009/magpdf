@@ -654,6 +654,13 @@ describe('选择工具：有框的文本拖控制点改框（方案 10.6）', ()
     }
   });
 
+  it('太新的组件改不了参数：有框也按普通对象缩放', () => {
+    const outdated = boxed(1);
+    const object = { ...outdated, component: { ...outdated.component!, tooNew: true } };
+    const effects = drag(contextWith(object), east, 30, 0);
+    expect(effects.map((e) => e.type)).toEqual(['overlay', 'overlay', 'resizeObjects']);
+  });
+
   it('按着 Alt 拖右边：框的两边一起动，改框时中心不动', () => {
     const to = { x: east.x + 20, y: east.y };
     const effects = run(

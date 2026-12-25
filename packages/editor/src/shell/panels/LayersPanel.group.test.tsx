@@ -4,9 +4,13 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import type { DocumentEditor, RegroupMove } from '../../document/documentEditor';
+import type { ZOrderTarget } from '../../document/zOrder';
 import type { PageObject } from '../../document/types';
 import { format, t } from '../../i18n';
 import { editorStore } from '../../store/editorStore';
+import { EditorHostContext } from '../editorHost';
+import type { EditorHost } from '../editorHost';
 import { LayersPanel } from './LayersPanel';
 
 declare global {
@@ -281,5 +285,127 @@ describe('图层面板：组行的开关和右键菜单', () => {
       input.dispatchEvent(new Event('input', { bubbles: true }));
     });
     expect(names(view)).toEqual([t.layers.group, '标题 b']);
+  });
+});
+
+/** 拖 `from` 那一行到 `to` 那一行的 `y` 处（行高 20），返回放下之前 `to` 那一行的类名。 */
+function drag(view: HTMLElement, from: string, to: string, y: number): string {
+  const target = item(view, to);
+  target.getBoundingClientRect = () => ({ top: 100, height: 20 }) as DOMRect;
+  const handle = main(view, from);
+  const fire = (element: Element, type: string) => {
+    const event = new Event(type, { bubbles: true, cancelable: true });
+    Object.defineProperty(event, 'clientY', { value: 100 + y });
+    act(() => {
+      element.dispatchEvent(event);
+    });
+    return event;
+  };
+  fire(handle, 'dragstart');
+  const over = fire(target, 'dragover');
+  const marked = target.className;
+  // 不能放时不拦默认行为（光标是“不能放”）
+  expect(over.defaultPrevented).toBe(/mg-drop-/.test(marked));
+  fire(target, 'drop');
+  fire(handle, 'dragend');
+  return marked;
+}
+
+const groupsOf = (id: string) =>
+  doc()
+    .snapshot.pages[0]!.objects.find((each) => each.id === id)!
+    .groups?.map((group) => group.id) ?? [];
+const order = () => doc().snapshot.pages[0]!.objects.map((each) => each.id);
+
+describe('图层面板：拖进、拖出编组', () => {
+  it('模拟文档：拖到组行中间放进组里最上面，整行描边；收着的组不展开，选中还是那个对象', () => {
+    const view = render();
+    expect(drag(view, '框 a', t.layers.group, 10)).toContain('mg-drop-into');
+    expect(groupsOf('a')).toEqual([A.id]);
+    expect(order()).toEqual(['b', 'c', 'd', 'a', 'e']);
+    expect(doc().history.at(-1)).toBe(t.history.regroupInto);
+    expect(selection()).toEqual(['a']);
+    expect(item(view, t.layers.group).getAttribute('aria-expanded')).toBe('false');
+    expect(names(view)).toEqual(['框 e', t.layers.group, '框 c']);
+  });
+
+  it('模拟文档：组里的行拖到外层的行旁边就拿出来了；组行上下四分之一是放在组旁边', () => {
+    const view = render();
+    expand(view);
+    expect(drag(view, '框 d', '框 e', 4)).toContain('mg-drop-above');
+    expect(groupsOf('d')).toEqual([]);
+    expect(order()).toEqual(['a', 'b', 'c', 'e', 'd']);
+    expect(doc().history.at(-1)).toBe(t.history.regroupOut);
+    // 组行的下四分之一：同一层，只调层次
+    expect(drag(view, '框 e', t.layers.group, 18)).toContain('mg-drop-below');
+    expect(groupsOf('e')).toEqual([]);
+    expect(order()).toEqual(['a', 'e', 'b', 'c', 'd']);
+    expect(doc().history.at(-1)).toBe(t.history.reorder.index);
+  });
+
+  it('组不能拖进它自己里面，不给落点', () => {
+    const view = render();
+    expand(view);
+    const before = doc().history;
+    expect(drag(view, t.layers.group, '框 d', 4)).not.toContain('mg-drop');
+    expect(doc().history).toEqual(before);
+    expect(order()).toEqual(['a', 'b', 'c', 'd', 'e']);
+  });
+
+  it('进到组里时把选中的对象拖出去，退到它现在在的那一层', () => {
+    const view = render();
+    expand(view);
+    act(() => {
+      editorStore.getState().setGroupScope(DOC, { page: 0, ids: [A.id] });
+      editorStore.getState().setSelection(DOC, ['d']);
+    });
+    drag(view, '框 d', '框 e', 4);
+    expect(groupsOf('d')).toEqual([]);
+    expect(doc().groupScope).toBeUndefined();
+    expect(selection()).toEqual(['d']);
+  });
+
+  /** 引擎打开的文档：记下发给修改入口的命令；`regroup` 为假时像老引擎 */
+  function hosted(canRegroup = true) {
+    const moves: RegroupMove[] = [];
+    const orders: [readonly string[], ZOrderTarget][] = [];
+    const editor = {
+      reorder: (ids: readonly string[], op: ZOrderTarget) => orders.push([ids, op]),
+      regroup: (move: RegroupMove) => moves.push(move),
+      canRegroup: () => canRegroup,
+      setMeta: () => undefined,
+    } as unknown as DocumentEditor;
+    const host = {
+      documentEditor: () => editor,
+      onNotice: () => () => undefined,
+    } as unknown as EditorHost;
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    act(() =>
+      root!.render(
+        <EditorHostContext.Provider value={host}>
+          <LayersPanel />
+        </EditorHostContext.Provider>,
+      ),
+    );
+    return { view: container, moves, orders };
+  }
+
+  it('引擎打开的文档：换层交给 regroup，界面上不先改', () => {
+    const { view, moves, orders } = hosted();
+    drag(view, '框 a', t.layers.group, 10);
+    expect(moves).toEqual([{ ids: ['a'], from: null, into: A.id, index: 3 }]);
+    expect(orders).toEqual([]);
+    expect(groupsOf('a')).toEqual([]);
+  });
+
+  it('老引擎：组行照上下两半放，换层的地方不给落点', () => {
+    const { view, moves, orders } = hosted(false);
+    expand(view);
+    expect(drag(view, '框 d', '框 e', 4)).not.toContain('mg-drop');
+    expect(drag(view, '框 a', t.layers.group, 9)).toContain('mg-drop-above');
+    expect(moves).toEqual([]);
+    expect(orders).toEqual([[['a'], { index: 3 }]]);
   });
 });

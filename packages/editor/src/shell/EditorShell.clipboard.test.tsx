@@ -431,11 +431,27 @@ describe('画布右键菜单', () => {
     expect(store.getState().documents['engine-1']!.hidden).toEqual(chosen);
   });
 
-  it('空白处只有粘贴、全选、参考线的两项和页面属性', async () => {
+  it('右键的原位粘贴不带点的地方：和复制时的位置一样', async () => {
+    const { engine, select } = await mount();
+    stubCopyCommand();
+    await select('p0-1');
+    await openCanvasMenu(['p0-1']);
+    await act(async () => menuItem(t.menuItems.copy).click());
+    await settle();
+    await openCanvasMenu([], true);
+    await act(async () => menuItem(t.menuItems.pasteInPlace).click());
+    await settle();
+    const sent = engine.transport.sent(METHOD.EDIT_PASTE) as object[];
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).not.toHaveProperty('at');
+  });
+
+  it('空白处只有粘贴、原位粘贴、全选、参考线的两项和页面属性', async () => {
     const { selection } = await mount();
     await openCanvasMenu([], true);
     expect(menuItems().map((item) => item.textContent)).toEqual([
       t.menuItems.paste,
+      t.menuItems.pasteInPlace,
       t.menuItems.selectAll,
       t.menuItems.showGuides,
       t.menuItems.lockGuides,

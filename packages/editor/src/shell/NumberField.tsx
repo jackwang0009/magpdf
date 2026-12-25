@@ -1,8 +1,18 @@
 import { useState } from 'react';
-import type { KeyboardEvent } from 'react';
+import type { KeyboardEvent, ReactNode } from 'react';
 import { evaluate } from '../document/expression';
 import { fixed } from '../units';
 import type { LengthUnit } from '../units';
+import { useScrub } from './useScrub';
+
+/** 拖着名称改值时不在松开才生效、而是跟着实时变（自由变换里只改预览）。 */
+export interface ScrubPreview {
+  readonly move: (value: number) => void;
+  /** 松开：这一次拖动定下来 */
+  readonly end: () => void;
+  /** Esc：回到拖之前 */
+  readonly cancel: () => void;
+}
 
 export interface NumberFieldProps {
   readonly label: string;
@@ -27,6 +37,15 @@ export interface NumberFieldProps {
   /** 框里没有改过时按回车、Esc（自由变换里是确定、取消） */
   readonly onEnter?: () => void;
   readonly onEscape?: () => void;
+  /** 写在框前面的名称，在它上面按住左右拖能改值（《交互设计》第 1 节） */
+  readonly caption?: ReactNode;
+  /** 拖的时候每 1 px 改多少（框里的单位）；缺省 1 */
+  readonly step?: number;
+  /** 拖的时候限制在这个范围里（写的值照旧由 `onCommit` 那边检查） */
+  readonly min?: number | undefined;
+  readonly max?: number | undefined;
+  /** 给了时拖的时候实时改（不再调 `onCommit`） */
+  readonly preview?: ScrubPreview | undefined;
 }
 
 /**
@@ -47,9 +66,40 @@ export function NumberField({
   onInvalid,
   onEnter,
   onEscape,
+  caption,
+  step = 1,
+  min,
+  max,
+  preview,
 }: NumberFieldProps) {
   const [draft, setDraft] = useState<string | null>(null);
+  /** 拖着名称时框里跟着显示的值 */
+  const [scrubbed, setScrubbed] = useState<number | null>(null);
   const shown = value === null ? '' : format(value);
+  const scrub = useScrub({
+    value,
+    step,
+    decimals,
+    disabled,
+    positive,
+    min,
+    max,
+    onScrub: (next) => {
+      setDraft(null);
+      setScrubbed(next);
+      preview?.move(next);
+    },
+    onRelease: (next, from) => {
+      setScrubbed(null);
+      if (preview) preview.end();
+      // 和拖之前差不到半个最小单位算没改
+      else if (Math.abs(next - from) >= 0.5 * 10 ** -decimals) onCommit(next);
+    },
+    onCancel: () => {
+      setScrubbed(null);
+      preview?.cancel();
+    },
+  });
 
   const commit = () => {
     if (draft === null) return;
@@ -84,14 +134,14 @@ export function NumberField({
     }
   };
 
-  return (
+  const field = (
     <span className="mg-mm-field" title={title}>
       <input
         className="mg-input"
         aria-label={label}
         // 读屏念的是输入框自己的说明
         title={title}
-        value={draft ?? shown}
+        value={draft ?? (scrubbed === null ? shown : format(scrubbed))}
         disabled={disabled}
         inputMode="decimal"
         onChange={(event) => setDraft(event.target.value)}
@@ -100,5 +150,14 @@ export function NumberField({
       />
       <span className="mg-field-unit">{unit}</span>
     </span>
+  );
+  if (caption === undefined) return field;
+  return (
+    <>
+      <span aria-hidden {...scrub}>
+        {caption}
+      </span>
+      {field}
+    </>
   );
 }

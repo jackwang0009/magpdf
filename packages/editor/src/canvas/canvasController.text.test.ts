@@ -47,6 +47,7 @@ function stubRenderer(): GlTileRenderer {
 function recordingEditor(
   texts: Readonly<Record<string, TextInfo>> = {},
   lines?: Readonly<Record<string, TextLineInfo | 'reject' | Promise<TextLineInfo>>>,
+  check?: DocumentEditor['checkText'],
 ) {
   const places: { page: number; kind: string; at: Point; values: unknown }[] = [];
   /** 每次置入收到的“失败了说一声”的回调（和 `places` 一一对应） */
@@ -73,6 +74,7 @@ function recordingEditor(
           },
         }
       : {}),
+    ...(check ? { checkText: check } : {}),
     setText: (id, text, options) => {
       setTexts.push([id, text]);
       setTextOptions.push(options);
@@ -114,6 +116,7 @@ function mountText(
     tool?: ToolId;
     texts?: Record<string, TextInfo>;
     lines?: Record<string, TextLineInfo | 'reject' | Promise<TextLineInfo>>;
+    check?: DocumentEditor['checkText'];
   } = {},
 ) {
   vi.stubGlobal('requestAnimationFrame', () => 1);
@@ -136,7 +139,7 @@ function mountText(
   const container = document.createElement('div');
   container.getBoundingClientRect = () => new DOMRect(0, 0, 800, 600);
   document.body.append(container);
-  const recorder = recordingEditor(options.texts, options.lines);
+  const recorder = recordingEditor(options.texts, options.lines, options.check);
   const controller = new CanvasController({
     store,
     documentId: 'doc',
@@ -671,6 +674,28 @@ describe('文字工具：点已有的文字', () => {
     }
   });
 
+  it('太新的“文本”组件：文字工具点、选择工具双击都不开编辑框，状态栏用黄字说原因', () => {
+    const made = textComponent();
+    const outdated = { ...made, component: { ...made.component!, tooNew: true } };
+    const { controller, store, tap, mouse, field, updates } = mountText({ objects: [outdated] });
+    try {
+      tap(110, 210);
+      expect(field()).toBeNull();
+      expect(store.getState().statusMessage).toMatchObject({
+        text: t.properties.tooNew,
+        tone: 'warning',
+      });
+      store.getState().setStatusMessage(null);
+      store.getState().setTool('select');
+      mouse('dblclick', 110, 210);
+      expect(field()).toBeNull();
+      expect(store.getState().statusMessage?.text).toBe(t.properties.tooNew);
+      expect(updates).toEqual([]);
+    } finally {
+      controller.dispose();
+    }
+  });
+
   it('文字工具点其他组件：在那里新建文字，不改它', () => {
     const { controller, tap, field, places } = mountText({ objects: [barcode()] });
     try {
@@ -888,6 +913,52 @@ describe('文字工具：普通文字的单行编辑', () => {
       expect(setTexts).toEqual([['t1', '改了']]);
       expect(input()).toBeNull();
       expect(field()).toBeNull();
+    } finally {
+      controller.dispose();
+    }
+  });
+});
+
+describe('文字工具：单行编辑框旁的字体提示', () => {
+  const info: TextInfo = { content: 'BL NO. 0042', font: 'Helvetica', size: 12, editable: true };
+
+  it('按改字一样的范围问；提示跟着编辑框，提交后收掉', async () => {
+    const asked: [string, string, string][] = [];
+    const { controller, tap, input, container } = mountText({
+      objects: [plainText()],
+      texts: { t1: info },
+      check: (id, text, scope) => {
+        asked.push([id, text, scope]);
+        return Promise.resolve({ substituted: '柒', font: '黑体' });
+      },
+    });
+    try {
+      tap(110, 305);
+      await vi.waitFor(() => expect(input()).not.toBeNull());
+      const note = () => container.querySelector<HTMLElement>('.mg-canvas-text-hint');
+      write(input()!, 'BL NO. 柒');
+      await vi.waitFor(() => expect(note()!.textContent).toContain('“柒”'));
+      expect(asked).toEqual([['t1', 'BL NO. 柒', 'object']]);
+      const mirror = container.querySelector<HTMLElement>('.mg-canvas-text-mirror')!;
+      expect(mirror.style.left).toBe(input()!.style.left);
+      expect(mirror.style.fontSize).toBe(input()!.style.fontSize);
+      press(input()!, 'Enter');
+      expect(container.querySelector('.mg-canvas-text-hint, .mg-canvas-text-mirror')).toBeNull();
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it('老引擎没有这个方法：什么都不加', async () => {
+    const { controller, tap, input, container } = mountText({
+      objects: [plainText()],
+      texts: { t1: info },
+    });
+    try {
+      tap(110, 305);
+      await vi.waitFor(() => expect(input()).not.toBeNull());
+      expect(container.querySelector('.mg-canvas-text-hint, .mg-canvas-text-mirror')).toBeNull();
+      expect(input()!.classList.contains('mg-canvas-text-checked')).toBe(false);
     } finally {
       controller.dispose();
     }

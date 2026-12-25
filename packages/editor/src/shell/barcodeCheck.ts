@@ -1,6 +1,5 @@
 import type {
   BarcodeProblem,
-  BarcodeRead,
   BarcodeReadProblem,
   BarcodeSymbology,
   CheckedBarcode,
@@ -9,8 +8,6 @@ import type {
 } from '@magpdf/protocol';
 import { describeError } from '../engine/transport';
 import { format, t } from '../i18n';
-import { currentRead, readProblems } from '../store/barcodeReads';
-import type { DocumentState } from '../store/editorStore';
 
 /**
  * 打印前条码检查的界面逻辑（方案 11.5、《交互设计》6.3、6.6）：一页一页地问宿主（`PrintHost.check`），把结果整理成
@@ -231,34 +228,6 @@ export function readProblemText(problem: BarcodeReadProblem): string {
 /** 读不出来、读出来和填的不一样算错误（红色），别的是提醒（黄色）。 */
 export function isReadError(problem: BarcodeReadProblem): boolean {
   return problem.kind === 'unreadable' || problem.kind === 'mismatch';
-}
-
-/** 图层面板那一行的标记：`note` 是悬停和读屏的说明。 */
-export interface ReadMark {
-  readonly error: boolean;
-  readonly note: string;
-}
-
-/** 读出来的结果里有问题才有标记。 */
-export function readMark(result: BarcodeRead): ReadMark | null {
-  const problems = readProblems(result);
-  if (problems.length === 0) return null;
-  const listed = [...new Set(problems.map(readProblemText))].join(t.barcodeRead.problemSeparator);
-  return {
-    error: problems.some(isReadError),
-    note: format(t.barcodeRead.mark, { problems: listed }),
-  };
-}
-
-/** 图层面板里要带标记的对象（按对象 id）：查过回读、结果现在还算数、有问题的。 */
-export function barcodeMarks(doc: DocumentState | undefined): ReadonlyMap<string, ReadMark> {
-  const marks = new Map<string, ReadMark>();
-  for (const id of doc?.barcodeReads?.keys() ?? []) {
-    const result = currentRead(doc, id)?.result;
-    const mark = result ? readMark(result) : null;
-    if (mark) marks.set(id, mark);
-  }
-  return marks;
 }
 
 /** 清单里一行的各部分之间的空隙：全角空格 */

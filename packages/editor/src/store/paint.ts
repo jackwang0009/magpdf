@@ -10,7 +10,7 @@ import type { DocumentSnapshot, PageObject, PageSnapshot } from '../document/typ
 import { describeError } from '../engine/transport';
 import { format, t } from '../i18n';
 import type { EditorStore } from './editorStore';
-import { isFrozenObject, unmodifiableReason } from './pageAccess';
+import { isFrozenObject, tooNewReason, unmodifiableReason } from './pageAccess';
 import type { Restricted } from './pageAccess';
 
 /*
@@ -96,7 +96,8 @@ export function paintTarget(
   if (objects.length === 0) return { kind: 'shapeTool' };
   const [only] = objects;
   if (objects.length === 1 && only!.object.component?.kind === 'text') {
-    const reason = frozenReason(doc, only!);
+    // 太新的组件改颜色也是改参数
+    const reason = frozenReason(doc, only!) ?? tooNewReason(only!.object);
     return reason !== null
       ? { kind: 'refused', reason }
       : { kind: 'component', id: only!.object.id };

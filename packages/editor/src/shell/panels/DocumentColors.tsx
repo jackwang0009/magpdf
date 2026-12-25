@@ -21,11 +21,14 @@ export function DocumentColorsSection({
   documentId,
   editor,
   active,
+  disabledReason,
   onPick,
 }: {
   readonly documentId: string | null;
   readonly editor: DocumentEditor | undefined;
   readonly active: boolean;
+  /** 选中的对象改不了颜色、色块要灰着时的原因（悬停写它） */
+  readonly disabledReason?: string | undefined;
   readonly onPick: (color: AppColor) => void;
 }) {
   const colors = useDocumentColors(documentId, editor, active);
@@ -73,7 +76,8 @@ export function DocumentColorsSection({
                 type="button"
                 className="mg-colors-spot"
                 aria-label={title(used)}
-                title={title(used)}
+                title={disabledReason ?? title(used)}
+                disabled={disabledReason !== undefined}
                 onClick={() => onPick(used.color)}
               >
                 {swatch(used.color)}
@@ -93,7 +97,8 @@ export function DocumentColorsSection({
               type="button"
               className="mg-colors-cell"
               aria-label={title(used)}
-              title={title(used)}
+              title={disabledReason ?? title(used)}
+              disabled={disabledReason !== undefined}
               onClick={() => onPick(used.color)}
             >
               {swatch(used.color)}

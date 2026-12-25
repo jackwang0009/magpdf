@@ -84,9 +84,13 @@ export function GuideDialog({
     >
       <header className="mg-dialog-title">{t.guideDialog.title}</header>
       <label className="mg-guide-dialog-row">
-        <span>{label}</span>
         <NumberField
+          caption={label}
           label={label}
+          step={unit === 'mm' ? 0.5 : 1}
+          min={0}
+          // 按框里显示的位数舍一下：页面宽高换过来常带零头
+          max={Number(limit.toFixed(decimals))}
           value={value}
           unit={unit}
           lengthUnit={unit}

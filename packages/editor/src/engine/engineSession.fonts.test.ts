@@ -415,3 +415,41 @@ describe('假引擎：font.document 的参数检查和状态规则', () => {
     ]);
   });
 });
+
+describe('EngineSession：改字之前问会换哪些字的字体（text.checkText）', () => {
+  it('对象编号换成引擎的；字体名写系统里的名字；文档不改', async () => {
+    const { engine, editor, store } = await attached();
+    const before = store.getState().documents['engine-1']!.snapshot.version;
+    const result = await editor.checkText!('p0-1', '柒 AB', 'object');
+    expect(engine.transport.sent(METHOD.TEXT_CHECK_TEXT)).toEqual([
+      { docId: 1, id: 1, text: '柒 AB' },
+    ]);
+    expect(result).toEqual({ substituted: '柒', font: '黑体' });
+    expect(await editor.checkText!('p0-1', 'ABC', 'line')).toEqual({ substituted: '', font: '' });
+    expect(engine.transport.sent(METHOD.TEXT_CHECK_TEXT)).toHaveLength(2);
+    expect(store.getState().documents['engine-1']!.snapshot.version).toBe(before);
+  });
+
+  it('改不了时带回原因；老引擎没有这个方法：null，之后不再问', async () => {
+    const { engine, editor } = await attached();
+    const handle = engine.transport.handle;
+    engine.transport.handle = (method, params) => {
+      if (method === METHOD.TEXT_CHECK_TEXT) return { blocked: '这段文字从右往左排，改不了' };
+      return handle(method, params);
+    };
+    expect(await editor.checkText!('p0-1', '甲', 'object')).toEqual({
+      substituted: '',
+      font: '',
+      blocked: '这段文字从右往左排，改不了',
+    });
+    engine.transport.handle = (method, params) => {
+      if (method === METHOD.TEXT_CHECK_TEXT) {
+        throw { code: 1001, message: '消息格式错误', data: { detail: `未知方法 ${method}` } };
+      }
+      return handle(method, params);
+    };
+    expect(await editor.checkText!('p0-1', '甲', 'object')).toBeNull();
+    expect(await editor.checkText!('p0-1', '甲', 'object')).toBeNull();
+    expect(engine.transport.sent(METHOD.TEXT_CHECK_TEXT)).toHaveLength(2);
+  });
+});

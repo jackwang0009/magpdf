@@ -317,3 +317,57 @@ describe('叠加层：形状工具拖着画的形状', () => {
     expect(noStroke.count('fill')).toBe(1);
   });
 });
+
+describe('叠加层：进到编组里面时别的对象变淡', () => {
+  it('这一页盖一层，成员处挖空（往外取整）；画在页面描边前面', () => {
+    const calls: [string, readonly unknown[]][] = [];
+    const ctx = new Proxy(
+      {},
+      {
+        get:
+          (_target, name: string) =>
+          (...args: unknown[]) => {
+            calls.push([name, args]);
+          },
+        set: () => true,
+      },
+    ) as unknown as CanvasRenderingContext2D;
+    const page = { x: 50, y: 40, width: 600, height: 500 };
+    drawOverlay(
+      ctx,
+      scene({
+        pages: [page],
+        dim: { page, holes: [{ x: 100.4, y: 80.6, width: 30, height: 10 }], quads: [] },
+      }),
+    );
+    const names = calls.map(([name]) => name);
+    expect(calls.filter(([name]) => name === 'fillRect')).toEqual([
+      ['fillRect', [50, 40, 600, 500]],
+    ]);
+    expect(calls.filter(([name]) => name === 'clearRect').at(-1)).toEqual([
+      'clearRect',
+      [100, 80, 31, 11],
+    ]);
+    expect(names.indexOf('fillRect')).toBeLessThan(names.indexOf('strokeRect'));
+  });
+});
+
+describe('叠加层：对象记号', () => {
+  it('红圆点画圆、黄三角画三角、锁和叹号画圆底加图形', () => {
+    const { ctx, count } = recordingContext();
+    const center = { x: 100, y: 100 };
+    drawOverlay(
+      ctx,
+      scene({
+        marks: (['error', 'warning', 'tooNew', 'modified'] as const).map((kind) => ({
+          center,
+          kind,
+        })),
+      }),
+    );
+    // 红点、锁底、叹号底各一个圆，锁梁一段弧
+    expect(count('arc')).toBe(4);
+    // 三角里的叹号两块、叹号两块、锁身一块
+    expect(count('fillRect')).toBe(5);
+  });
+});

@@ -1,16 +1,16 @@
 /**
  * 画布的右键菜单（《交互设计》7）。最上面是光标下的全部对象（从上到下，点一个就选中它，按着 Shift 加选、减选），
- * 下面是对选中对象能做的事；点在空白处是“粘贴”“全选”和参考线的两个开关。
+ * 下面是对选中对象能做的事；点在空白处是“粘贴”“原位粘贴”“全选”和参考线的两个开关。菜单长，窗口矮时自己滚。
  */
 import { layerLabel } from '../document/objectLabel';
 import type { DocumentEditor } from '../document/documentEditor';
 import { expandToUnits } from '../document/groups';
 import type { PageObject } from '../document/types';
 import { t } from '../i18n';
-import { flipReason } from '../store/arrange';
+import { flipReason, turnReason } from '../store/arrange';
 import { planClip, planRelease } from '../store/clipEdit';
 import { copyBlocked, cutBlocked, duplicateBlocked } from '../store/clipboard';
-import type { PasteTarget } from '../store/clipboard';
+import type { PasteMode, PasteTarget } from '../store/clipboard';
 import { deleteBlocked } from '../store/deleteRequest';
 import { dissolveOffer } from '../store/dissolve';
 import { findObject } from '../store/editorStore';
@@ -25,9 +25,16 @@ import {
   setLocked,
   ungroupBlocked,
 } from '../store/grouping';
+import { canExplodeForm } from '../store/formExplode';
 import { canEditImage, selectedImage } from '../store/imageEdit';
 import { noPrintOffer } from '../store/noPrint';
-import { addBlockedByPage, documentRestriction } from '../store/pageAccess';
+import {
+  addBlockedByPage,
+  documentRestriction,
+  isFrozenObject,
+  tooNewReason,
+  unmodifiableReason,
+} from '../store/pageAccess';
 import { regenerateComponent, regenerateOffer } from '../store/regenerate';
 import { moveReason } from '../store/transformLimits';
 import type { CommandId } from '../tools/shortcuts';
@@ -46,7 +53,7 @@ export interface CanvasContextMenuProps {
   /** 宿主能导出原图 */
   readonly canExportOriginal: boolean;
   readonly run: (command: CommandId) => void;
-  readonly paste: (at: PasteTarget | undefined) => void;
+  readonly paste: (at: PasteTarget | undefined, mode: PasteMode) => void;
   /** 打开一个停靠面板（开着就切过去） */
   readonly openPanel: (id: PanelId) => void;
 }
@@ -177,6 +184,42 @@ export function CanvasContextMenu({
     );
   };
 
+  /** 拆开内容组：正好选中一个内容组时才有，能不能拆和图层面板一样（见 `store/formExplode`） */
+  const explodeItem = () => {
+    const only = selection.length === 1 ? findObject(doc, selection[0]!)?.object : undefined;
+    if (only?.type !== 'form' || only.ocrText) return null;
+    return (
+      <ContextMenuItem
+        label={t.menuItems.explodeForm}
+        disabled={!canExplodeForm(doc, only.id, editor)}
+        title={modifyBlocked ?? undefined}
+        onSelect={command('object.explodeForm')}
+      />
+    );
+  };
+
+  /** 编辑参数：正好选中一个组件时才有；参数只读时灰着，原因和属性面板说的一样 */
+  const paramsItem = () => {
+    const found = selection.length === 1 ? findObject(doc, selection[0]!) : undefined;
+    const object = found?.object;
+    if (!found || !object?.component) return null;
+    const page = doc.snapshot.pages[found.page];
+    const reason = isFrozenObject(doc, page, object)
+      ? (unmodifiableReason(doc, page) ?? t.overlayOnly.properties)
+      : tooNewReason(object);
+    return (
+      <ContextMenuItem
+        label={t.menuItems.editComponentParams}
+        disabled={reason !== null}
+        title={reason ?? undefined}
+        onSelect={act(() => {
+          openPanel('properties');
+          store.getState().requestComponentParams();
+        })}
+      />
+    );
+  };
+
   const lockItem = () => {
     const targets = selectionTargets(doc, selection);
     const states = targets.map((target) => lockState(doc, target, editor));
@@ -207,6 +250,13 @@ export function CanvasContextMenu({
   const transformItems = () => {
     const free = selection.length > 0 ? moveReason(doc, selection) : t.transform.nothingSelected;
     const flip = flipReason(doc, editor !== undefined);
+    // 旋转和对象菜单同一套原因（自由变换中这个菜单不弹）
+    const turn = turnReason(doc, editor !== undefined);
+    const turns = [
+      ['object.rotateRight', t.transform.rotateRight],
+      ['object.rotateLeft', t.transform.rotateLeft],
+      ['object.rotateHalf', t.transform.rotateHalf],
+    ] as const;
     return (
       <>
         <ContextMenuItem
@@ -227,6 +277,15 @@ export function CanvasContextMenu({
           title={flip ?? undefined}
           onSelect={command('object.flipVertical')}
         />
+        {turns.map(([id, label]) => (
+          <ContextMenuItem
+            key={id}
+            label={label}
+            disabled={turn !== null}
+            title={turn ?? undefined}
+            onSelect={command(id)}
+          />
+        ))}
       </>
     );
   };
@@ -234,12 +293,20 @@ export function CanvasContextMenu({
   /** 粘到点的那一页（点在页面外面时是当前页）：那一页连添加都不行时灰着；整份不许修改时点了弹密码框 */
   const pasteBlocked = addBlockedByPage(doc, menu.at?.page ?? doc.currentPage);
   const pasteItem = (
-    <ContextMenuItem
-      label={t.menuItems.paste}
-      disabled={!editor?.pasteObjects || pasteBlocked !== null}
-      title={pasteBlocked ?? undefined}
-      onSelect={act(() => paste(menu.at))}
-    />
+    <>
+      <ContextMenuItem
+        label={t.menuItems.paste}
+        disabled={!editor?.pasteObjects || pasteBlocked !== null}
+        title={pasteBlocked ?? undefined}
+        onSelect={act(() => paste(menu.at, 'auto'))}
+      />
+      <ContextMenuItem
+        label={t.menuItems.pasteInPlace}
+        disabled={!editor?.pasteObjects || pasteBlocked !== null}
+        title={pasteBlocked ?? undefined}
+        onSelect={act(() => paste(menu.at, 'inPlace'))}
+      />
+    </>
   );
 
   const clipboardItems = () => {
@@ -400,6 +467,8 @@ export function CanvasContextMenu({
           {printItem()}
           <Separator />
           {groupItems()}
+          {explodeItem()}
+          {paramsItem()}
           {regenerateItem()}
           {dissolveItem()}
           <Separator />
