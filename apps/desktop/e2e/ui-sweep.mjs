@@ -1,0 +1,1029 @@
+/**
+ * 端到端：把界面上能点的都点一遍，看每一个有没有反应、有没有报错。
+ *
+ *   node apps/desktop/e2e/ui-sweep.mjs                              跑下面 SUITE 那一套
+ *   node apps/desktop/e2e/ui-sweep.mjs <部分> [只看名字里带这几个字的]
+ *
+ * 部分：menu:<状态>、buttons:<状态>、fields:<状态>、context:<状态>、dialogs、preferences（偏好设置的每一页）。状态见
+ * STATES。fields 是选项栏、状态栏、各面板里的输入框和下拉框：数字加一、文字后面加一个字、下拉框换一项，再按回车。
+ * 点了没反应（本来就选着的除外）、报错、中心点被别的东西盖住的都算毛病。
+ *
+ * 会弹系统对话框、会真的打印、会打开别的程序的命令在页面里截住，当作用户点了取消，只记下“发过这条命令”。系统剪贴板
+ * 也换成页面里的一个假的。
+ * 结果写到 target/sweep/<部分>.json。
+ *
+ *   MAGPDF_SWEEP_SIZE    窗口多大，如 960x600（最小的窗口）；默认不改
+ */
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  cleanUp,
+  connect,
+  engineDoc,
+  engineRequest,
+  fakeClipboard,
+  interceptCommands,
+  launchApp,
+  pageToScreen,
+  repo,
+  runMenu,
+  samplePdf,
+  sleep,
+  tilesSettled,
+  waitFor,
+} from './harness.mjs';
+
+const appBin = resolve(
+  process.env.MAGPDF_DESKTOP_BIN ?? join(repo, 'target/release/magpdf-desktop.exe'),
+);
+/** 不带参数时跑这一套，四个一起跑，有一个没过就算没过。 */
+const SUITE = [
+  'dialogs',
+  'preferences',
+  'buttons:comp',
+  'buttons:path',
+  'menu:comp',
+  'menu:none',
+  'fields:comp',
+  'fields:path',
+  'context:comp',
+  'menu:empty',
+];
+if (process.argv.length < 3) process.exit((await runSuite(SUITE, 4)) ? 0 : 1);
+
+const [part, only] = process.argv.slice(2);
+const [mode, stateName = 'none'] = part.split(':');
+const out = join(repo, 'target/sweep');
+mkdirSync(out, { recursive: true });
+const work = mkdtempSync(join(tmpdir(), 'magpdf-e2e-sweep-'));
+
+/** 每一部分起一个自己，同时跑 `width` 个；都过了返回 true。 */
+async function runSuite(parts, width) {
+  const waiting = [...parts];
+  let passed = true;
+  const worker = async () => {
+    for (let name = waiting.shift(); name; name = waiting.shift()) {
+      const child = spawn(process.execPath, [fileURLToPath(import.meta.url), name], {
+        stdio: ['ignore', 'pipe', 'inherit'],
+      });
+      let text = '';
+      child.stdout.setEncoding('utf8').on('data', (chunk) => (text += chunk));
+      const [code] = await once(child, 'close');
+      if (code !== 0) passed = false;
+      process.stdout.write(text);
+    }
+  };
+  await Promise.all(Array.from({ length: width }, worker));
+  return passed;
+}
+
+/** 各种状态下选中什么：按页面坐标（左上角为原点，pt）点。null 是没开文档。 */
+const STATES = {
+  empty: null,
+  none: [],
+  path: [[120, 112]],
+  two: [
+    [120, 112],
+    [280, 112],
+  ],
+  text: [[120, 198]],
+  image: [[140, 342]],
+  form: [[380, 392]],
+  comp: 'text',
+  barcode: 'code128',
+  number: 'container',
+  group: 'group',
+};
+/** 菜单里能打开的对话框：[菜单栏, 菜单项, 打开以后再点的那一页]。 */
+const DIALOGS = [
+  ['文件', '新建…'],
+  ['文件', '存储为模板…'],
+  ['文件', '管理模板…'],
+  ['文件', '批量生成…'],
+  ['文件', '导出为图片…'],
+  ['文件', '打印…'],
+  ['页面', '按网格拆分…'],
+  ['帮助', '导出诊断包…'],
+  ['帮助', '关于 MagPDF'],
+];
+const PREFERENCES = ['常规', '编辑', '识别', '模板', '打印', '快捷键'].map((tab) => [
+  '编辑',
+  '偏好设置…',
+  tab,
+]);
+if (!(stateName in STATES)) throw new Error(`没有“${stateName}”这种状态`);
+
+const file = join(work, '提单.pdf');
+writeFileSync(file, samplePdf());
+const running = await launchApp(appBin, STATES[stateName] === null ? [] : [file]);
+const { browser, page } = await connect(running.port);
+const size = /^(\d+)x(\d+)$/.exec(process.env.MAGPDF_SWEEP_SIZE ?? '');
+if (size) await page.setViewportSize({ width: Number(size[1]), height: Number(size[2]) });
+const problems = [];
+page.on('pageerror', (error) => problems.push(`异常：${error.message}`));
+page.on('console', (message) => {
+  if (message.type() === 'error') problems.push(`console.error：${message.text().slice(0, 300)}`);
+});
+
+const rows = [];
+let covered = null;
+let already = false;
+let failed = null;
+try {
+  await waitFor('界面起来了', () => page.evaluate(() => Boolean(window.__magpdf?.store)), 30_000);
+  if (STATES[stateName] !== null) await tilesSettled(page, 1);
+  await interceptCommands(page);
+  await fakeClipboard(page);
+  await page.evaluate(() => {
+    const calls = window.__calls;
+    const QUIET =
+      /^(engine:(render|session|stats|fidelity|ocr\.pageKinds|obj\.|doc\.snapshot|page\.|text\.check|barcode\.read|font\.document|color\.)|fetch_tile|plugin:event)/;
+    window.__calls_from = (at) => calls.slice(at).filter((name) => !QUIET.test(name));
+    window.__snap = () => {
+      const s = window.__magpdf.store.getState();
+      const doc = s.activeDocumentId ? s.documents[s.activeDocumentId] : null;
+      const pick = (keys) => Object.fromEntries(keys.map((key) => [key, s[key]]));
+      const all = {
+        ...pick([
+          'documentOrder',
+          'activeDocumentId',
+          'activeTool',
+          'toolOptions',
+          'shapeSettings',
+          'paintRole',
+          'textSize',
+          'textFont',
+          'textBold',
+          'textItalic',
+          'textColor',
+          'textAlign',
+          'textLineHeight',
+          'showRulers',
+          'viewAids',
+          'guidesLocked',
+          'guideDialog',
+          'showFrameStats',
+          'workspace',
+          'componentPanelMode',
+          'componentView',
+          'componentGroupsOpen',
+          'panelsHidden',
+          'collapsedPanels',
+          'placing',
+          'statusMessage',
+          'runningJob',
+          'canvasMenu',
+          'alignTo',
+          'lockRatio',
+          'clipboard',
+          'exportTarget',
+          'imageCropTarget',
+          'ocrLanguage',
+          'settings',
+          'ocrFindRequest',
+          'pageInfoRequest',
+          'fillViewOpen',
+          'permissionRequest',
+        ]),
+        transform: s.transform ? (s.transform.past?.length ?? 0) + 1 : 0,
+        doc: doc && {
+          version: doc.snapshot.version,
+          at: doc.historyAt,
+          history: doc.history,
+          selection: doc.selection,
+          scope: doc.groupScope ?? null,
+          view: doc.view,
+          page: doc.currentPage,
+          pages: doc.snapshot.pages.length,
+          pageSelection: doc.pageSelection ?? null,
+          hidden: doc.hidden ? [...doc.hidden] : null,
+          locked: doc.locked ? [...doc.locked] : null,
+          tabOrder: doc.tabOrder ?? null,
+          guides: doc.guides ? doc.guides.size : 0,
+        },
+        dialogs: [...document.querySelectorAll('dialog[open], [role=dialog]')].map(
+          (d) => `${d.className}|${d.querySelector('h1,h2,h3')?.textContent ?? ''}`,
+        ),
+        popups: [...document.querySelectorAll('[role=menu], [role=listbox]')].length,
+        editing: Boolean(
+          document.querySelector('.mg-canvas textarea, .mg-canvas [contenteditable]'),
+        ),
+        focus: `${document.activeElement?.tagName}.${document.activeElement?.className}`,
+        // 面板、对话框里看得见的字和各控件的状态
+        dom: [...document.querySelectorAll('.dv-dockview, dialog[open]')]
+          .map((root) => root.innerText)
+          .join('\n'),
+        controls: [
+          ...document.querySelectorAll(
+            'button, input, select, textarea, [aria-expanded], [aria-selected], [aria-checked], [aria-current], details',
+          ),
+        ].map((n) =>
+          [
+            n.getAttribute('aria-pressed'),
+            n.getAttribute('aria-expanded'),
+            n.getAttribute('aria-selected'),
+            n.getAttribute('aria-checked'),
+            n.getAttribute('aria-current'),
+            n.disabled,
+            n.checked,
+            n.type === 'password' ? '' : n.value,
+            n.open,
+          ].join(),
+        ),
+        scroll: [...document.querySelectorAll('.dv-dockview *, dialog[open] *')]
+          .filter((n) => n.scrollTop > 0)
+          .map((n) => n.scrollTop),
+      };
+      return Object.fromEntries(
+        Object.entries(all).map(([key, value]) => [key, JSON.stringify(value) ?? 'undefined']),
+      );
+    };
+  });
+
+  await prepare();
+  const baseline = await page.evaluate(() => {
+    const s = window.__magpdf.store.getState();
+    const doc = s.activeDocumentId ? s.documents[s.activeDocumentId] : null;
+    const keep = [
+      'toolOptions',
+      'shapeSettings',
+      'viewAids',
+      'guidesLocked',
+      'alignTo',
+      'lockRatio',
+    ];
+    keep.push(
+      'showRulers',
+      'componentPanelMode',
+      'panelsHidden',
+      'collapsedPanels',
+      'componentView',
+    );
+    keep.push('componentGroupsOpen');
+    window.__keep = Object.fromEntries(keep.map((key) => [key, s[key]]));
+    return (
+      doc && {
+        selection: doc.selection,
+        at: doc.historyAt ?? doc.history.length - 1,
+        view: doc.view,
+      }
+    );
+  });
+
+  if (mode === 'menu') await sweepMenus();
+  else if (mode === 'context') await sweepContext();
+  else if (mode === 'buttons') await sweepButtons();
+  else if (mode === 'fields') await sweepFields();
+  else if (mode === 'dialogs') await sweepDialogs(DIALOGS);
+  else if (mode === 'preferences') await sweepDialogs(PREFERENCES);
+  else throw new Error(`没有“${mode}”这一部分`);
+
+  // ---- 各部分 ----
+
+  async function prepare() {
+    const wanted = STATES[stateName];
+    if (wanted === null) return;
+    if (typeof wanted === 'string') {
+      const doc = await engineDoc(page);
+      const place = (type, content, at, extra = {}) =>
+        page.evaluate(
+          async ([method, params]) =>
+            window.__TAURI_INTERNALS__.invoke('engine_request', { method, params }),
+          [
+            'comp.place',
+            {
+              docId: doc.docId,
+              baseVersion: doc.version++,
+              pageId: doc.pageIds[0],
+              type,
+              params: { content, ...extra },
+              at,
+            },
+          ],
+        );
+      if (wanted === 'group') {
+        const list = await engineRequest(page, 'obj.list', {
+          docId: doc.docId,
+          pageId: doc.pageIds[0],
+        });
+        const paths = (list.objects ?? list).filter((o) => o.kind === 'path').map((o) => o.id);
+        await engineRequest(page, 'edit.group', {
+          docId: doc.docId,
+          baseVersion: doc.version,
+          ids: paths.slice(0, 2),
+        });
+      } else if (wanted === 'text') await place('text', 'HELLO 你好', [300, 300], { size: 18 });
+      else if (wanted === 'container')
+        await place('container', 'CSQU3054383', [300, 300], { size: 12 });
+      else await place(wanted, 'ABC-12345', [300, 300], { size: 36 });
+      await sleep(800);
+      await tilesSettled(page, 1);
+      const id = await waitFor(
+        '界面上有了新对象',
+        () =>
+          page.evaluate((wanted) => {
+            const s = window.__magpdf.store.getState();
+            const objects = s.documents[s.activeDocumentId].snapshot.pages[0].objects;
+            const found =
+              wanted === 'group'
+                ? objects.filter((o) => o.group ?? o.groups?.length)
+                : objects.filter((o) => o.component);
+            return found.length ? found.map((o) => o.id) : null;
+          }, wanted),
+        10_000,
+      );
+      await page.evaluate((ids) => {
+        const s = window.__magpdf.store.getState();
+        s.setSelection(s.activeDocumentId, ids);
+      }, id);
+      await sleep(300);
+      return;
+    }
+    let first = true;
+    for (const [x, y] of wanted) {
+      const at = await pageToScreen(page, x, y);
+      if (!first) await page.keyboard.down('Shift');
+      await page.mouse.click(at.x, at.y);
+      if (!first) await page.keyboard.up('Shift');
+      first = false;
+      await sleep(200);
+    }
+    const count = await page.evaluate(() => {
+      const s = window.__magpdf.store.getState();
+      return s.documents[s.activeDocumentId].selection.length;
+    });
+    if (count !== wanted.length) throw new Error(`选中了 ${count} 个，要 ${wanted.length} 个`);
+  }
+
+  /** 回到开始的样子：关掉对话框、退出变换、撤销做过的修改、恢复选区和各开关。 */
+  async function reset() {
+    for (let i = 0; i < 4; i++) {
+      const open = await page.evaluate(() => {
+        const s = window.__magpdf.store.getState();
+        return (
+          document.querySelectorAll('dialog[open]').length +
+          (s.transform ? 1 : 0) +
+          (s.canvasMenu ? 1 : 0) +
+          document.querySelectorAll('.mg-menubar [role=menu], .mg-context-menu').length
+        );
+      });
+      if (!open) break;
+      await page.keyboard.press('Escape');
+      await sleep(80);
+    }
+    const stuck = await page.evaluate(() => {
+      const dialog =
+        document.querySelector('[role=alertdialog]') ?? document.querySelector('dialog[open]');
+      if (!dialog) return null;
+      const name = dialog.className;
+      const button = [...dialog.querySelectorAll('button')].find((b) =>
+        /^(取消|关闭|不保存|完成|知道了)$/.test(b.textContent.trim()),
+      );
+      button?.click();
+      return button ? null : name;
+    });
+    if (stuck) problems.push(`Esc 关不掉、也没有“取消”：${stuck}`);
+    if (!baseline) return;
+    for (let i = 0; i < 12; i++) {
+      const off = await page.evaluate((at) => {
+        const s = window.__magpdf.store.getState();
+        const doc = s.documents[s.activeDocumentId];
+        return doc ? (doc.historyAt ?? doc.history.length - 1) - at : 0;
+      }, baseline.at);
+      if (off === 0) break;
+      await page.evaluate(() => document.activeElement?.blur?.());
+      await page.keyboard.press(off > 0 ? 'Control+z' : 'Control+Shift+z');
+      await sleep(150);
+    }
+    await page.evaluate((baseline) => {
+      const s = window.__magpdf.store.getState();
+      const id = s.activeDocumentId;
+      const keep = window.__keep;
+      if (s.showRulers !== keep.showRulers) s.toggleRulers();
+      if (s.panelsHidden !== keep.panelsHidden) s.togglePanelsHidden();
+      s.setTool('select');
+      s.setToolOptions(keep.toolOptions);
+      s.setShapeSettings(keep.shapeSettings);
+      s.setViewAids(keep.viewAids);
+      s.setGuidesLocked(keep.guidesLocked);
+      s.setAlignTo(keep.alignTo);
+      s.setLockRatio(keep.lockRatio);
+      s.setPlacing(null);
+      s.setStatusMessage(null);
+      s.setComponentPanelMode(keep.componentPanelMode);
+      s.setComponentView(keep.componentView);
+      s.setCollapsedPanels(keep.collapsedPanels);
+      for (const category of Object.keys(s.componentGroupsOpen)) {
+        s.setComponentGroupOpen(
+          category,
+          keep.componentGroupsOpen[category] ?? category !== 'marks',
+        );
+      }
+      if (id) s.clearHiddenAndLocked(id);
+      if (id) {
+        s.setSelection(id, []);
+        s.setView(id, baseline.view);
+        s.setTabOrderMode(id, false);
+      }
+    }, baseline);
+    await sleep(60);
+    // 先都不选再选回来：各面板里填了一半的东西也清掉
+    await page.evaluate((selection) => {
+      const s = window.__magpdf.store.getState();
+      if (s.activeDocumentId) s.setSelection(s.activeDocumentId, selection);
+    }, baseline.selection);
+    await sleep(60);
+  }
+
+  /** 做一下 `act`，记下界面变了哪些、发了哪些命令。 */
+  async function probe(where, label, act, extra = {}) {
+    if (only && !`${where} ${label}`.includes(only)) return null;
+    const errorsAt = problems.length;
+    const before = await page.evaluate(() => ({
+      snap: window.__snap(),
+      calls: window.__calls.length,
+    }));
+    let clicked = null;
+    covered = null;
+    already = false;
+    try {
+      await act();
+    } catch (error) {
+      clicked = String(error.message).split('\n')[0];
+    }
+    let changed = [];
+    let calls = [];
+    const read = async () => {
+      const after = await page.evaluate(
+        (at) => ({ snap: window.__snap(), calls: window.__calls_from(at) }),
+        before.calls,
+      );
+      changed = Object.keys(after.snap).filter((key) => after.snap[key] !== before.snap[key]);
+      calls = after.calls;
+      return after;
+    };
+    await read();
+    const until = Date.now() + 1200;
+    while (Date.now() < until && !changed.some((key) => key !== 'focus') && calls.length === 0) {
+      await sleep(60);
+      await read();
+    }
+    await sleep(250);
+    const after = await read();
+    const row = {
+      where,
+      label,
+      ...extra,
+      changed: changed.filter((key) => key !== 'controls' && key !== 'scroll'),
+      calls: [...new Set(calls)],
+      status:
+        after.snap.statusMessage === before.snap.statusMessage
+          ? null
+          : JSON.parse(after.snap.statusMessage)?.text,
+      dialogs: JSON.parse(after.snap.dialogs),
+      notices: await page.evaluate(() =>
+        [...document.querySelectorAll('[role=alertdialog]')].map((n) =>
+          n.textContent.slice(0, 160),
+        ),
+      ),
+      dead: changed.filter((key) => key !== 'focus').length === 0 && calls.length === 0,
+      ...(clicked ? { clicked } : {}),
+      ...(covered ? { covered } : {}),
+      ...(already ? { already } : {}),
+      ...(problems.length > errorsAt ? { errors: problems.slice(errorsAt) } : {}),
+    };
+    rows.push(row);
+    return row;
+  }
+
+  /** 菜单栏：每一栏、每一项（带子菜单）。 */
+  async function sweepMenus() {
+    const bar = page.locator('.mg-menubar');
+    const titles = await bar.locator('.mg-menu').allTextContents();
+    for (const title of titles) {
+      const openMenu = async () => {
+        await bar.locator('.mg-menu', { hasText: title }).first().click();
+        await bar.locator('.mg-menu-popup').first().waitFor({ timeout: 2000 });
+      };
+      await openMenu();
+      const items = await bar.evaluate((root) =>
+        [
+          ...root.querySelectorAll(
+            '.mg-menu-popup > .mg-menu-item, .mg-menu-popup > .mg-submenu-wrap > .mg-menu-item',
+          ),
+        ].map((b) => ({
+          label: b.querySelector('.mg-menu-label').textContent,
+          sub: b.getAttribute('aria-haspopup') === 'menu',
+          disabled: b.disabled,
+          title: b.title,
+        })),
+      );
+      await page.keyboard.press('Escape');
+      const lost = await page.evaluate((baseline) => {
+        const s = window.__magpdf.store.getState();
+        const doc = s.documents[s.activeDocumentId];
+        return Boolean(baseline && doc && baseline.selection.length && !doc.selection.length);
+      }, baseline);
+      if (lost) problems.push(`菜单 ${title}：按 Esc 收菜单，选中的东西也没了`);
+      await reset();
+      for (const item of items) {
+        const where = `菜单 ${title}`;
+        if (item.disabled) {
+          rows.push({ where, label: item.label, disabled: true, title: item.title });
+          continue;
+        }
+        if (item.label === '退出' || item.label === '关闭') continue;
+        const pick = (label) =>
+          bar.locator('.mg-menu-item', {
+            has: page.locator('.mg-menu-label', {
+              hasText: new RegExp(`^${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`),
+            }),
+          });
+        if (item.sub) {
+          await openMenu();
+          await pick(item.label).hover();
+          await sleep(80);
+          const children = await bar.evaluate((root) =>
+            [...root.querySelectorAll('.mg-submenu .mg-menu-item')].map((b) => ({
+              label: b.querySelector('.mg-menu-label').textContent,
+              disabled: b.disabled,
+              title: b.title,
+              on: b.getAttribute('aria-checked') === 'true',
+            })),
+          );
+          await page.keyboard.press('Escape');
+          await sleep(50);
+          await page.evaluate(() => document.body.click());
+          await reset();
+          for (const child of children) {
+            const at = `${where} > ${item.label}`;
+            if (child.disabled) {
+              rows.push({ where: at, label: child.label, disabled: true, title: child.title });
+              continue;
+            }
+            await probe(at, child.label, async () => {
+              already = child.on;
+              await openMenu();
+              await pick(item.label).hover();
+              await bar
+                .locator('.mg-submenu .mg-menu-item', { hasText: child.label })
+                .first()
+                .click({ timeout: 2000 });
+            });
+            await reset();
+          }
+          continue;
+        }
+        await probe(where, item.label, async () => {
+          await openMenu();
+          await pick(item.label).first().click({ timeout: 2000 });
+        });
+        await reset();
+      }
+    }
+  }
+
+  /** 右键菜单：画布上选中的东西、图层面板的行、页面缩略图。 */
+  async function sweepContext() {
+    const wanted = STATES[stateName];
+    const canvasPoint = async () => {
+      const box = await page.evaluate(() => {
+        const s = window.__magpdf.store.getState();
+        const doc = s.documents[s.activeDocumentId];
+        const found = doc.snapshot.pages[0].objects.find((o) => o.id === doc.selection[0]);
+        const r = found?.bounds ?? found?.rect;
+        return r ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : { x: 500, y: 780 };
+      });
+      return pageToScreen(page, box.x, box.y);
+    };
+    const openers = {
+      画布右键: async () => {
+        const at = await canvasPoint();
+        await page.mouse.click(at.x, at.y, { button: 'right' });
+      },
+      页面右键: async () => {
+        await showPanel('pages');
+        await page.locator('.mg-page-row').first().click({ button: 'right', timeout: 2000 });
+      },
+      ...(wanted?.length
+        ? {
+            图层右键: async () => {
+              await showPanel('layers');
+              await page
+                .locator('.mg-layers-panel .mg-sel, .mg-layers-panel [aria-selected=true]')
+                .first()
+                .click({ button: 'right', timeout: 2000 });
+            },
+          }
+        : {}),
+    };
+    for (const [where, open] of Object.entries(openers)) {
+      await open();
+      await sleep(200);
+      const items = await page.evaluate(() =>
+        [...document.querySelectorAll('[role=menu] [role^=menuitem]')].map((b, i) => ({
+          i,
+          label: b.textContent,
+          disabled: b.disabled || b.getAttribute('aria-disabled') === 'true',
+          title: b.title,
+        })),
+      );
+      if (!items.length) problems.push(`${where}：没有出菜单`);
+      await reset();
+      for (const item of items) {
+        if (item.disabled) {
+          rows.push({ where, label: item.label, disabled: true, title: item.title });
+          continue;
+        }
+        await probe(where, item.label, async () => {
+          await open();
+          await sleep(150);
+          await page.locator('[role=menu] [role^=menuitem]').nth(item.i).click({ timeout: 2000 });
+        });
+        await reset();
+      }
+    }
+  }
+
+  async function showPanel(id) {
+    await page.evaluate(
+      (id) => {
+        const tab = [...document.querySelectorAll('.dv-tab')].find((n) =>
+          n.textContent.includes(id),
+        );
+        tab?.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+        tab?.click();
+      },
+      { pages: '页面', layers: '图层', properties: '属性' }[id] ?? id,
+    );
+    await sleep(120);
+  }
+
+  /** 工具栏、选项栏、各面板、状态栏里的每个按钮。每个工具、每个面板标签各看一遍。 */
+  async function sweepButtons() {
+    const list = (root) =>
+      page.evaluate((root) => {
+        const seen = new Map();
+        return [
+          ...document.querySelectorAll(
+            `${root} button, ${root} summary, ${root} input[type=checkbox], ${root} input[type=radio]`,
+          ),
+        ]
+          .filter((b) => b.offsetParent !== null && !b.closest('.mg-menubar'))
+          .map((b) => {
+            const label = (
+              b.getAttribute('aria-label') ||
+              b.textContent ||
+              b.title ||
+              b.closest('label')?.textContent ||
+              b.className
+            ).trim();
+            const n = seen.get(label) ?? 0;
+            seen.set(label, n + 1);
+            return { label, n, disabled: b.disabled, title: b.title };
+          });
+      }, root);
+    const click = (root, item) =>
+      page
+        .evaluate(
+          ([root, item]) => {
+            const same = [
+              ...document.querySelectorAll(
+                `${root} button, ${root} summary, ${root} input[type=checkbox], ${root} input[type=radio]`,
+              ),
+            ].filter(
+              (b) =>
+                b.offsetParent !== null &&
+                !b.closest('.mg-menubar') &&
+                (
+                  b.getAttribute('aria-label') ||
+                  b.textContent ||
+                  b.title ||
+                  b.closest('label')?.textContent ||
+                  b.className
+                ).trim() === item.label,
+            );
+            const b = same[item.n];
+            if (!b) throw new Error('按钮不在了');
+            b.scrollIntoView({ block: 'nearest' });
+            const r = b.getBoundingClientRect();
+            const at = { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+            const top = document.elementFromPoint(at.x, at.y);
+            // 中心点上是别的东西：用户也点不到
+            const over =
+              top && !b.contains(top) && !top.contains(b) && !b.closest('label')?.contains(top);
+            // 本来就选着的那一个：再点一次没变化是对的
+            const on =
+              ['aria-pressed', 'aria-checked', 'aria-selected'].some(
+                (name) => b.getAttribute(name) === 'true',
+              ) ||
+              (b.type === 'radio' && b.checked) ||
+              Boolean(b.closest('[aria-selected=true]'));
+            return { ...at, on, over: over ? `${top.tagName}.${top.className}` : null };
+          },
+          [root, item],
+        )
+        .then((at) => {
+          if (at.over) covered = at.over;
+          already = at.on;
+          return page.mouse.click(at.x, at.y);
+        });
+    const sweep = async (where, root, before) => {
+      for (const item of await list(root)) {
+        if (item.disabled) {
+          rows.push({ where, label: item.label, disabled: true, title: item.title });
+          continue;
+        }
+        if (/^关闭/.test(item.label) && where.startsWith('标签')) continue;
+        await probe(where, item.label + (item.n ? `#${item.n + 1}` : ''), async () => {
+          await click(root, item);
+        });
+        await reset();
+        await before?.();
+      }
+    };
+    await sweep('工具栏', '.mg-toolbar');
+    await sweep('色块', '.mg-swatches');
+    for (const tool of ['select', 'text', 'shape', 'eyedropper', 'crop', 'hand', 'zoom']) {
+      const pick = () =>
+        page.evaluate((tool) => window.__magpdf.store.getState().setTool(tool), tool);
+      await pick();
+      await sleep(100);
+      await sweep(`选项栏 ${tool}`, '.mg-options', pick);
+    }
+    await sweep('状态栏', '.mg-status');
+    await eachPanel((name, mark) => sweep(`面板 ${name}`, '[data-sweep]', mark));
+  }
+
+  /** 挨个翻到每个面板，把它的内容标成 `[data-sweep]`，再做 `act(面板名, 重新标一遍)`。 */
+  async function eachPanel(act) {
+    // 平时收着的几个（信息、字体、颜色、识别）也打开，摆在右边那一组里
+    for (const name of ['打开信息面板', '打开字体面板', '打开颜色面板']) {
+      await page
+        .getByRole('button', { name, exact: true })
+        .click({ timeout: 2000 })
+        .catch(() => undefined);
+      await sleep(150);
+    }
+    await runMenu(page, '文字', '查找识别出的文字…');
+    await sleep(300);
+    await page.evaluate(() => {
+      window.__keep.collapsedPanels = window.__magpdf.store.getState().collapsedPanels;
+    });
+    const tabs = await page.evaluate(() =>
+      [...document.querySelectorAll('.dv-tab')].map((n) => n.textContent.trim()),
+    );
+    for (const tab of tabs) {
+      if (tab.endsWith('.pdf')) continue;
+      const mark = async () => {
+        await showPanel(tab);
+        await page.evaluate((tab) => {
+          for (const n of document.querySelectorAll('[data-sweep]'))
+            n.removeAttribute('data-sweep');
+          const node = [...document.querySelectorAll('.dv-tab')].find(
+            (n) => n.textContent.trim() === tab,
+          );
+          node
+            ?.closest('.dv-groupview')
+            ?.querySelector('.dv-content-container')
+            ?.setAttribute('data-sweep', '1');
+        }, tab);
+      };
+      await mark();
+      await act(tab, mark);
+    }
+  }
+
+  /** 选项栏、状态栏、各面板里的输入框和下拉框，每个改一次。 */
+  async function sweepFields() {
+    const FIELDS =
+      'input:not([type=checkbox], [type=radio], [type=file], [type=hidden]), select, textarea';
+    const sweep = async (where, root, before) => {
+      const list = await page.evaluate(
+        ([root, query]) =>
+          [...document.querySelectorAll(root)]
+            .flatMap((node) => [...node.querySelectorAll(query)])
+            .filter((n) => n.offsetParent !== null)
+            .map((n, i) => ({
+              i,
+              tag: n.tagName,
+              type: n.type,
+              value: n.value,
+              disabled: n.disabled || n.readOnly,
+              title: n.title || n.closest('[title]')?.title || '',
+              label: (
+                n.getAttribute('aria-label') ||
+                n.labels?.[0]?.textContent ||
+                n.title ||
+                n.placeholder ||
+                n.className
+              ).trim(),
+            })),
+        [root, FIELDS],
+      );
+      // 下拉框放最后：换了模式，别的格子就换一批
+      list.sort((a, b) => Number(a.tag === 'SELECT') - Number(b.tag === 'SELECT'));
+      list.forEach((item, i) => {
+        item.nth = list
+          .slice(0, i)
+          .filter((other) => other.label === item.label && other.type === item.type).length;
+      });
+      for (const item of list) {
+        if (item.disabled) {
+          rows.push({ where, label: item.label, disabled: true, title: item.title });
+          continue;
+        }
+        // 按名字找：改了一项以后别的项可能多出来、少掉，序号就变了
+        const handle = await page.evaluateHandle(
+          ([root, query, item]) => {
+            const name = (n) =>
+              (
+                n.getAttribute('aria-label') ||
+                n.labels?.[0]?.textContent ||
+                n.title ||
+                n.placeholder ||
+                n.className
+              ).trim();
+            return (
+              [...document.querySelectorAll(root)]
+                .flatMap((node) => [...node.querySelectorAll(query)])
+                .filter(
+                  (n) => n.offsetParent !== null && name(n) === item.label && n.type === item.type,
+                )[item.nth] ?? null
+            );
+          },
+          [root, FIELDS, item],
+        );
+        const field = handle.asElement();
+        if (!field) {
+          rows.push({ where, label: item.label, dead: true, clicked: '控件不在了' });
+          continue;
+        }
+        const now = await field.evaluate((n) => n.value);
+        let typed = null;
+        await probe(where, item.label, async () => {
+          if (item.tag === 'SELECT') {
+            typed = await field.evaluate(
+              (n) => [...n.options].find((o) => !o.disabled && o.value !== n.value)?.value ?? null,
+            );
+            if (typed === null) throw new Error('下拉框只有一项');
+            await field.selectOption(typed);
+            return;
+          }
+          if (item.type === 'range') {
+            await field.focus();
+            await page.keyboard.press('ArrowRight');
+            return;
+          }
+          const number = /^-?[\d.]+/.exec(now);
+          if (/^(填充|描边|颜色)$/.test(item.label)) typed = '#112233';
+          else if (item.label === '旋转') typed = '30';
+          else if (item.label === '不透明度') typed = '60';
+          else if (/^[A-Z]{4}\d{7}$/.test(now)) typed = 'MSKU6011672';
+          else if (number) typed = now.replace(number[0], String(Number(number[0]) + 1));
+          else typed = `${now}${stateName === 'barcode' ? '7' : '甲'}`;
+          await field.fill(typed);
+          // 多行的框里回车是换行：离开这个框才算改完
+          if (item.tag === 'TEXTAREA') await field.evaluate((n) => n.blur());
+          else await field.press('Enter');
+        });
+        const row = rows.at(-1);
+        if (row?.label === item.label) {
+          row.from = now;
+          row.typed = typed;
+          row.to = await field.evaluate((n) => (n.isConnected ? n.value : null)).catch(() => null);
+        }
+        await reset();
+        await before?.();
+      }
+    };
+    for (const tool of ['select', 'text', 'shape', 'eyedropper', 'crop', 'hand', 'zoom']) {
+      const pick = () =>
+        page.evaluate((tool) => window.__magpdf.store.getState().setTool(tool), tool);
+      await pick();
+      await sleep(100);
+      await sweep(`选项栏 ${tool}`, '.mg-options', pick);
+    }
+    await sweep('状态栏', '.mg-status');
+    await eachPanel((name, mark) => sweep(`面板 ${name}`, '[data-sweep]', mark));
+  }
+
+  /** 每个对话框里的每个按钮、勾选框。openers 里第三项是打开以后再点的那一页。 */
+  async function sweepDialogs(openers) {
+    for (const [menu, label, tab] of openers) {
+      const where = `对话框 ${label}${tab ? ` ${tab}` : ''}`;
+      const open = async () => {
+        await runMenu(page, menu, label);
+        await sleep(500);
+        if (tab) await page.locator('dialog[open]').getByRole('tab', { name: tab }).click();
+      };
+      try {
+        await open();
+      } catch (error) {
+        rows.push({
+          where,
+          label: '打开',
+          clicked: String(error.message).split('\n')[0],
+        });
+        await reset();
+        continue;
+      }
+      const query =
+        'dialog[open] button, dialog[open] summary, dialog[open] input[type=checkbox], dialog[open] input[type=radio]';
+      const items = await page.evaluate(
+        (query) =>
+          [...document.querySelectorAll(query)]
+            .filter((b) => b.offsetParent !== null)
+            .map((b, i) => ({
+              i,
+              label: (
+                b.getAttribute('aria-label') ||
+                b.textContent ||
+                b.closest('label')?.textContent ||
+                b.title ||
+                b.className
+              )
+                .trim()
+                .slice(0, 40),
+              disabled: b.disabled,
+              title: b.title,
+            })),
+        query,
+      );
+      if (!items.length) rows.push({ where, label: '打开', dead: true });
+      await reset();
+      // 快捷键那一页一条命令一行，几百个按钮都一样：看前面的
+      for (const item of items.slice(0, 40)) {
+        if (item.disabled) {
+          rows.push({
+            where,
+            label: item.label,
+            disabled: true,
+            title: item.title,
+          });
+          continue;
+        }
+        await open();
+        await probe(where, item.label, async () => {
+          const at = await page.evaluate(
+            ([query, i]) => {
+              const b = [...document.querySelectorAll(query)].filter(
+                (n) => n.offsetParent !== null,
+              )[i];
+              if (!b) throw new Error('按钮不在了');
+              b.scrollIntoView({ block: 'nearest' });
+              const r = b.getBoundingClientRect();
+              const on =
+                ['aria-pressed', 'aria-checked', 'aria-selected'].some(
+                  (name) => b.getAttribute(name) === 'true',
+                ) ||
+                (b.type === 'radio' && b.checked);
+              return { x: r.x + r.width / 2, y: r.y + r.height / 2, on };
+            },
+            [query, item.i],
+          );
+          already = at.on;
+          await page.mouse.click(at.x, at.y);
+        });
+        await reset();
+      }
+    }
+  }
+} catch (error) {
+  failed = error;
+} finally {
+  writeFileSync(
+    join(out, `${part.replace(':', '-')}.json`),
+    JSON.stringify({ part, rows, problems, failed: failed && String(failed.stack) }, null, 1),
+  );
+  await browser.close().catch(() => undefined);
+  running.app.kill();
+  await sleep(500);
+  await cleanUp(running.scratch);
+  await cleanUp(work);
+}
+/** 再点一次没变化是对的，又不在按下、选中状态里的。 */
+const SAME = [
+  // 打开时就是适合页面
+  '适合页面',
+];
+const bad = rows.filter(
+  (row) =>
+    row.errors ||
+    row.clicked ||
+    row.covered ||
+    (row.dead && !row.already && !SAME.includes(row.label)),
+);
+for (const row of bad) {
+  const why = row.errors?.join('；') ?? row.clicked ?? (row.covered && `被 ${row.covered} 盖住`);
+  console.log(`  ${row.where} | ${row.label}：${why ?? '点了没反应'}`);
+}
+for (const problem of problems) console.log(`  ${problem}`);
+console.log(
+  `${part}：${rows.length} 项，${bad.length + problems.length} 个毛病${failed ? `，中断：${failed.stack}` : ''}`,
+);
+process.exit(failed || bad.length || problems.length ? 1 : 0);
