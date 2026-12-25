@@ -343,6 +343,32 @@ describe('PagesPanel', () => {
     });
   }
 
+  it('面板标题上的“面板菜单”：对选中的页（没选过就是当前页）开右键菜单那几项，开着时再点收起', async () => {
+    const host = fakeHost();
+    await render(host);
+    const button = () =>
+      container!.querySelector<HTMLButtonElement>(`[aria-label="${t.panelActions.menu}"]`)!;
+    const menu = () => document.querySelector('.mg-page-context-menu');
+    expect(button().disabled).toBe(false);
+    click(button());
+    expect(button().getAttribute('aria-expanded')).toBe('true');
+    click(menuItem(t.pages.rotateRight));
+    expect(host.rotated).toEqual([[ID, [0], 90]]);
+    expect(menu()).toBeNull();
+    click(rows()[1]!);
+    click(rows()[2]!, { ctrlKey: true });
+    click(button());
+    expect(menu()!.getAttribute('aria-label')).toBe(format(t.pages.menu, { n: 2 }));
+    // 按下时菜单不先自己关掉（不然这一下点完又开了）
+    act(() => {
+      button().dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+    });
+    expect(menu()).not.toBeNull();
+    click(button());
+    expect(menu()).toBeNull();
+    expect(button().getAttribute('aria-expanded')).toBe('false');
+  });
+
   it('右键菜单：选中的几页重新识别文字；右键没选中的页只对那一页', async () => {
     const host = fakeHost();
     await render(host);

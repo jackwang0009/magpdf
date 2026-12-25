@@ -1,13 +1,19 @@
 import { useState } from 'react';
 import type { KeyboardEvent } from 'react';
 import { evaluate } from '../document/expression';
+import { fixed } from '../units';
+import type { LengthUnit } from '../units';
 
 export interface NumberFieldProps {
   readonly label: string;
   /** 现在的值，按框里的单位；没有值（没选中对象）时框是空的 */
   readonly value: number | null;
   readonly unit: string;
-  /** 值怎么写；缺省两位小数 */
+  /** 长度框：算式里的数可以带别的长度单位，换成这个单位（见 `evaluate`） */
+  readonly lengthUnit?: LengthUnit;
+  /** 几位小数；缺省两位 */
+  readonly decimals?: number;
+  /** 值怎么写；缺省按 `decimals` */
   readonly format?: (value: number) => string;
   readonly disabled?: boolean;
   /** 值必须大于 0（宽、高） */
@@ -23,12 +29,6 @@ export interface NumberFieldProps {
   readonly onEscape?: () => void;
 }
 
-/** 两位小数；舍到零的极小负数不写成“-0.00”。 */
-const twoDecimals = (value: number) => {
-  const text = value.toFixed(2);
-  return text === '-0.00' ? '0.00' : text;
-};
-
 /**
  * 数值输入框（选项栏和属性面板同一个）：可以写算式（`120+10`），回车或离开输入框时生效，Esc 恢复原值；上下方向键
  * 加减 1（按着 Shift 是 10）。没在改的时候显示现在的值。
@@ -37,7 +37,9 @@ export function NumberField({
   label,
   value,
   unit,
-  format = twoDecimals,
+  lengthUnit,
+  decimals = 2,
+  format = (number) => fixed(number, decimals),
   disabled = false,
   positive = false,
   title,
@@ -52,13 +54,13 @@ export function NumberField({
   const commit = () => {
     if (draft === null) return;
     setDraft(null);
-    const next = evaluate(draft);
+    const next = evaluate(draft, lengthUnit);
     if (next === null || (positive && next <= 0)) {
       onInvalid?.();
       return;
     }
     // 和显示的差不到半个最小单位算没改
-    if (value !== null && Math.abs(next - Number(shown)) < 0.005) return;
+    if (value !== null && Math.abs(next - Number(shown)) < 0.5 * 10 ** -decimals) return;
     onCommit(next);
   };
 
@@ -73,7 +75,7 @@ export function NumberField({
       else setDraft(null);
     } else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
       event.preventDefault();
-      const from = (draft === null ? null : evaluate(draft)) ?? value;
+      const from = (draft === null ? null : evaluate(draft, lengthUnit)) ?? value;
       if (from === null) return;
       const step = (event.shiftKey ? 10 : 1) * (event.key === 'ArrowUp' ? 1 : -1);
       if (positive && from + step <= 0) return;
@@ -87,6 +89,8 @@ export function NumberField({
       <input
         className="mg-input"
         aria-label={label}
+        // 读屏念的是输入框自己的说明
+        title={title}
         value={draft ?? shown}
         disabled={disabled}
         inputMode="decimal"

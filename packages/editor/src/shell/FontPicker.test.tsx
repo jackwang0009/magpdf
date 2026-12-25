@@ -271,6 +271,25 @@ describe('字体下拉：键盘', () => {
     expect(document.activeElement).toBe(trigger());
   });
 
+  it('点过下拉里的空白处（焦点落在下拉上）再按 Esc：照样关掉下拉，这一下不往外传', () => {
+    const outside = vi.fn();
+    window.addEventListener('keydown', outside);
+    try {
+      render({ value: 'Arial' });
+      open();
+      // 浏览器里点下拉里不能聚焦的地方（边上、提示字），焦点落到能聚焦的上一层：下拉本身
+      const popup = document.body.querySelector<HTMLElement>('.mg-font-popup')!;
+      act(() => popup.focus());
+      expect(document.activeElement).toBe(popup);
+      press(popup, 'Escape');
+      expect(options()).toHaveLength(0);
+      expect(document.activeElement).toBe(trigger());
+      expect(outside).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener('keydown', outside);
+    }
+  });
+
   it('下拉里的按键不传给外面的表单（表单里回车会把没写完的也提交，Esc 会关掉别的东西）', () => {
     const outside = vi.fn();
     render({ value: 'Arial' }, { around: (picker) => <div onKeyDown={outside}>{picker}</div> });

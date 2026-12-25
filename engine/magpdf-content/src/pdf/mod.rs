@@ -1,7 +1,8 @@
 //! 最小 PDF 对象层（V17 任务书 2 的选项 (b)）。
 //!
 //! 只做内容流读写需要的那部分：交叉引用表与交叉引用流、对象流、常用过滤器、
-//! 间接引用解析、页面树、增量更新写出。不做加密、线性化、对象改写以外的结构编辑。
+//! 间接引用解析、页面树、增量更新写出。不做线性化、对象改写以外的结构编辑；加密只在写不打印的图层时用到
+//!（[`noprint`]），别处读写都不解密。
 //!
 //! 第二轮起这一层**照 PDFium 的读法移植**（`CPDF_Parser`、`CPDF_SyntaxParser`、`CPDF_Document`
 //! 的页树部分、`CPDF_Page` 的继承属性与尺寸；BSD-3-Clause，版权声明见本 crate 的
@@ -10,8 +11,11 @@
 //! 第一轮按规范自己写的读法在损坏文件上和 PDFium 对不上，是当时“不可对应”的主要来源之一。
 
 pub mod closure;
+mod crypt;
+pub mod facts;
 pub(crate) mod filter;
 pub mod lexer;
+pub mod noprint;
 pub mod object;
 pub mod ocg;
 pub mod overlay;

@@ -95,7 +95,7 @@ impl TextClips {
     }
 
     /// 解释得了的各页上 `gone` 以外的对象被哪些文字剪着；一个也没有的页不在里面。
-    fn layouts_without(&self, gone: &HashSet<ObjectId>) -> ClipLayouts {
+    pub(super) fn layouts_without(&self, gone: &HashSet<ObjectId>) -> ClipLayouts {
         self.pages
             .iter()
             .filter_map(|(&page, found)| {

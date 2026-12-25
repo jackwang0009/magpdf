@@ -7,6 +7,7 @@ import type {
   PrinterRecord,
   RecentDocument,
   RecoverableDocument,
+  ShortcutSettings,
 } from '@magpdf/editor';
 import type {
   AboutInfo,
@@ -106,6 +107,9 @@ export function createEngineHost(): EngineSession | null {
     settings: {
       get: () => invoke<AppSettings>('settings_get'),
       set: (patch) => invoke<AppSettings>('settings_set', { patch }),
+      // 快捷键导出、导入：存到哪里、读哪个文件主进程弹对话框问，用户取消返回 null；导入只读出来，不改设置
+      exportShortcuts: (shortcuts) => invoke<string | null>('shortcuts_export', { shortcuts }),
+      importShortcuts: () => invoke<{ shortcuts: ShortcutSettings } | null>('shortcuts_import'),
     },
     stampLibrary: {
       list: () => invoke('stamp_library_list'),

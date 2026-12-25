@@ -85,6 +85,8 @@ interface CharacterFormProps {
   /** `#rrggbb`；没有填充色时是空字符串 */
   readonly color: string;
   readonly colorDisabled?: boolean | undefined;
+  /** 颜色单独灰着时的原因 */
+  readonly colorNoteTitle?: string | undefined;
   /** 整块置灰（不能改） */
   readonly disabled: boolean;
   readonly disabledReason?: string | undefined;
@@ -168,6 +170,7 @@ function CharacterForm(props: CharacterFormProps) {
         step={1}
         unit="pt"
         disabled={disabled}
+        disabledReason={disabledReason}
         live={forNewText}
         keepsTextEdit={forNewText}
         validate={props.validateSize}
@@ -183,6 +186,7 @@ function CharacterForm(props: CharacterFormProps) {
         step={TEXT_TRACKING_STEP}
         unit={t.character.trackingUnit}
         disabled={disabled || props.trackingNote !== undefined}
+        disabledReason={disabled ? disabledReason : props.trackingNote}
         live={forNewText}
         keepsTextEdit={forNewText}
         validate={props.validateTracking}
@@ -200,6 +204,7 @@ function CharacterForm(props: CharacterFormProps) {
         label={t.character.color}
         value={props.color}
         disabled={disabled || props.colorDisabled === true}
+        disabledReason={disabled ? disabledReason : props.colorNoteTitle}
         keepsTextEdit={forNewText}
         onCommit={props.onColor}
         {...(onFinish ? { onFinish } : {})}
@@ -469,6 +474,7 @@ function TextObjectCharacter({ target }: { readonly target: TextObjectTarget }) 
         validateTracking={checkTrackingRange}
         color={color}
         colorDisabled={fillNow === null && alive?.color === undefined}
+        colorNoteTitle={t.character.noFillColor}
         disabled={locked}
         disabledReason={reason}
         forNewText={false}

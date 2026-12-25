@@ -26,11 +26,15 @@ import { RecognitionPanel } from './panels/RecognitionPanel';
 import {
   applyWorkspace,
   captureWorkspace,
+  COMPONENTS_PANEL,
   DOC_PANEL_PREFIX,
   MAGPDF_THEME,
   resizeWorkspace,
+  setPanelsHidden,
   sizeComponentsPanel,
+  tidyEmptyGroups,
 } from './workbenchState';
+import { PANEL_IDS, RIGHT_BOTTOM_GROUP_ID, RIGHT_TOP_GROUP_ID } from '../workspace/workspaceTypes';
 import type { PanelId, WorkspaceLayout } from '../workspace/workspaceTypes';
 import { rightDockTopShare } from '../workspace/workspaces';
 
@@ -78,9 +82,14 @@ const COMPONENTS: Record<string, React.FunctionComponent<IDockviewPanelProps>> =
   info: InfoPanel,
   recognition: RecognitionPanel,
   fonts: FontsPanel,
-  strip: ComponentStrip,
+  strip: LeftStrip,
   'right-strip': RightStrip,
 };
+
+/** 组件图标条单独作为一个面板（`ComponentStrip` 在组件面板里也直接用，带点了哪个分类的回调） */
+function LeftStrip() {
+  return <ComponentStrip />;
+}
 
 /** 右侧图标条：点图标把面板浮到右侧（命令由 EditorShell 提供） */
 function RightStrip() {
@@ -89,6 +98,11 @@ function RightStrip() {
 }
 
 const TAB_COMPONENTS = { 'doc-tab': DocumentTab };
+
+/** “窗口”菜单打勾用：现在停靠着哪些工具面板。 */
+function publishPanels(api: DockviewApi, store: EditorStore): void {
+  store.getState().setOpenPanels(PANEL_IDS.filter((id) => api.getPanel(id) !== undefined));
+}
 
 /**
  * 工作台：dockview 外壳 + 文档面板同步。
@@ -156,8 +170,9 @@ export function Workbench({ store, workspace, onLayoutChange, onReady }: Workben
         rebuilding.current = false;
       }
       syncDocuments(api);
+      publishPanels(api, store);
     },
-    [syncDocuments],
+    [store, syncDocuments],
   );
 
   const handleReady = useCallback(
@@ -173,8 +188,15 @@ export function Workbench({ store, workspace, onLayoutChange, onReady }: Workben
         if (id?.startsWith(DOC_PANEL_PREFIX))
           store.getState().activateDocument(id.slice(DOC_PANEL_PREFIX.length));
       });
+      api.onDidAddPanel(() => {
+        if (!rebuilding.current) publishPanels(api, store);
+      });
       api.onDidRemovePanel((panel) => {
-        if (rebuilding.current || !panel.id.startsWith(DOC_PANEL_PREFIX)) return;
+        if (rebuilding.current) return;
+        publishPanels(api, store);
+        // 组件面板关掉了就记成藏起来：“窗口 > 组件”、图标条、新建套打要展开它时放回左边
+        if (panel.id === COMPONENTS_PANEL) store.getState().setComponentPanelMode('hidden');
+        if (!panel.id.startsWith(DOC_PANEL_PREFIX)) return;
         const documentId = panel.id.slice(DOC_PANEL_PREFIX.length);
         if (store.getState().documents[documentId]) store.getState().closeDocument(documentId);
       });
@@ -188,7 +210,10 @@ export function Workbench({ store, workspace, onLayoutChange, onReady }: Workben
     let scheduled = false;
     const unsubscribe = store.subscribe((state, prev) => {
       const api = apiRef.current;
+      if (api && state.panelsHidden !== prev.panelsHidden) setPanelsHidden(api, state.panelsHidden);
       if (api && state.componentPanelMode !== prev.componentPanelMode) {
+        // 收着全部面板时要改组件面板（比如新建套打后展开它）：先放出来
+        if (state.panelsHidden) store.getState().togglePanelsHidden();
         sizeComponentsPanel(
           api,
           state.componentPanelMode,
@@ -251,8 +276,9 @@ export function Workbench({ store, workspace, onLayoutChange, onReady }: Workben
   // 布局变化（拖分隔条、拖面板）后保存工作区
   const save = useCallback(() => {
     const api = apiRef.current;
-    if (!api) return;
     const state = store.getState();
+    // 全部面板收着时不记：记下来的是收着的样子
+    if (!api || state.panelsHidden) return;
     onLayoutChange?.(
       captureWorkspace(
         api,
@@ -268,7 +294,16 @@ export function Workbench({ store, workspace, onLayoutChange, onReady }: Workben
     if (!api || !ready) return undefined;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const sub = api.onDidLayoutChange(({ reasons }) => {
+      // 收起全部面板引起的变化不记（取布局还会让收起的组闪一下）
+      if (store.getState().panelsHidden) return;
+      // 面板关光了、拖走了的组：两侧的藏起来，另开的拆掉
+      tidyEmptyGroups(api);
+      // 右侧藏着一组时看不出上下的比例，留着原来记的
+      const rightHidden = [RIGHT_TOP_GROUP_ID, RIGHT_BOTTOM_GROUP_ID].some(
+        (id) => api.getGroup(id)?.api.isVisible === false,
+      );
       if (
+        !rightHidden &&
         api.height === rightDock.current.height &&
         (reasons.has('geometry') || reasons.has('structure'))
       ) {
@@ -281,7 +316,7 @@ export function Workbench({ store, workspace, onLayoutChange, onReady }: Workben
       sub.dispose();
       if (timer) clearTimeout(timer);
     };
-  }, [ready, save]);
+  }, [ready, save, store]);
 
   return (
     <div className="mg-workbench" ref={containerRef}>

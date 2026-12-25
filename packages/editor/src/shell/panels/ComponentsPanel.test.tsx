@@ -114,9 +114,11 @@ describe('组件面板', () => {
     const barcode = groups.find((group) =>
       group.querySelector('summary')?.textContent?.startsWith(t.components.categories.barcode),
     )!;
-    const marks = groups.at(-1)!;
     expect(barcode.open).toBe(true);
-    expect(marks.open).toBe(false);
+    // “标志”还没有素材，不留空分类
+    expect(groups.map((group) => group.querySelector('summary')!.textContent)).not.toContainEqual(
+      expect.stringContaining(t.components.categories.marks),
+    );
     expect(barcode.querySelector('.mg-comp-count')?.textContent).toBe(
       String(barcode.querySelectorAll('.mg-comp-item').length),
     );
@@ -239,6 +241,68 @@ describe('组件面板', () => {
   });
 });
 
+describe('组件面板：图标条', () => {
+  it('点分类图标：展开面板、打开那个分类、滚到它那里，别的分类开合不变', () => {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    const commands = {
+      setComponentsPanel: (mode: 'expanded' | 'collapsed' | 'hidden') =>
+        editorStore.getState().setComponentPanelMode(mode),
+    } as unknown as ShellCommands;
+    act(() =>
+      root!.render(
+        <ShellContext.Provider value={commands}>
+          <ComponentsPanel />
+        </ShellContext.Provider>,
+      ),
+    );
+    const view = container;
+    act(() => {
+      editorStore.getState().setComponentGroupOpen('stamp', false);
+      editorStore.getState().setComponentGroupOpen('freight', false);
+      editorStore.getState().setComponentPanelMode('collapsed');
+    });
+
+    // jsdom 不排版：给分类和面板正文假的位置，记下滚到哪
+    const scrolled = new WeakMap<Element, number>();
+    Object.defineProperty(HTMLElement.prototype, 'scrollTop', {
+      configurable: true,
+      get(this: Element) {
+        return scrolled.get(this) ?? 0;
+      },
+      set(this: Element, value: number) {
+        scrolled.set(this, value);
+      },
+    });
+    const rect = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (
+      this: Element,
+    ) {
+      const top = this.getAttribute('data-category') === 'freight' ? 300 : 100;
+      return { top } as DOMRect;
+    });
+    try {
+      act(() =>
+        view
+          .querySelector<HTMLButtonElement>(
+            `.mg-strip-btn[aria-label="${t.components.categories.freight}"]`,
+          )!
+          .click(),
+      );
+      expect(editorStore.getState().componentPanelMode).toBe('expanded');
+      const group = (id: string) =>
+        view.querySelector<HTMLDetailsElement>(`.mg-comp-group[data-category="${id}"]`)!;
+      expect(group('freight').open).toBe(true);
+      expect(group('stamp').open).toBe(false);
+      expect(group('barcode').open).toBe(true);
+      expect(view.querySelector<HTMLElement>('.mg-panel-body')!.scrollTop).toBe(200);
+    } finally {
+      rect.mockRestore();
+      delete (HTMLElement.prototype as { scrollTop?: number }).scrollTop;
+    }
+  });
+});
+
 describe('组件面板：最近使用', () => {
   const groups = (view: HTMLElement) => [
     ...view.querySelectorAll<HTMLDetailsElement>('.mg-comp-group'),
@@ -332,14 +396,14 @@ describe('组件面板：最近使用', () => {
     expect(recent(view)).toEqual([names.qr]);
   });
 
-  it('各分类开没开着记在 store 里：第一次“标志”收着、别的开着，点过的照记下的', () => {
+  it('各分类开没开着记在 store 里：第一次都开着，点过的照记下的', () => {
     const view = render();
     used('qr');
-    expect(groups(view).map((group) => group.open)).toEqual([true, true, true, true, true, false]);
+    expect(groups(view).map((group) => group.open)).toEqual([true, true, true, true, true]);
     act(() => groups(view)[0]!.querySelector('summary')!.click());
     act(() => groups(view).at(-1)!.querySelector('summary')!.click());
-    expect(editorStore.getState().componentGroupsOpen).toEqual({ recent: false, marks: true });
-    expect(groups(view).map((group) => group.open)).toEqual([false, true, true, true, true, true]);
+    expect(editorStore.getState().componentGroupsOpen).toEqual({ recent: false, freight: false });
+    expect(groups(view).map((group) => group.open)).toEqual([false, true, true, true, false]);
   });
 });
 
@@ -465,7 +529,7 @@ describe('组件面板：搜索', () => {
 
   it('写了字就不分类，平铺显示名字对得上的组件；同一个组件只出现一次', () => {
     const view = render();
-    expect(view.querySelectorAll('.mg-comp-group')).toHaveLength(5);
+    expect(view.querySelectorAll('.mg-comp-group')).toHaveLength(4);
     type(view, '印章');
     expect(view.querySelectorAll('.mg-comp-group')).toHaveLength(0);
     expect(view.querySelectorAll('.mg-comp-results')).toHaveLength(1);
@@ -496,7 +560,7 @@ describe('组件面板：搜索', () => {
         .dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     });
     expect(view.querySelector<HTMLInputElement>('.mg-panel-search-input')!.value).toBe('');
-    expect(view.querySelectorAll('.mg-comp-group')).toHaveLength(5);
+    expect(view.querySelectorAll('.mg-comp-group')).toHaveLength(4);
     expect(view.querySelector('.mg-empty')).toBeNull();
   });
 

@@ -8,9 +8,10 @@ import { documentRestriction } from '../store/pageAccess';
 import type { CommandId } from '../tools/shortcuts';
 import { toolLabel } from '../tools/tools';
 import { keyHint } from '../tools/userShortcuts';
+import { canZoom } from '../view/viewState';
 import { useEditorHost } from './editorHost';
 import { EyedropperOptions } from './EyedropperOptions';
-import { MmField } from './MmField';
+import { LengthField } from './LengthField';
 import { NewTextFontPicker } from './NewTextFontPicker';
 import { NumberField } from './NumberField';
 import { pageAbilities, selectedPages } from './pageActions';
@@ -24,7 +25,7 @@ import type { BoxAxis } from './useSelectionBox';
 
 /**
  * 选项栏：与工具栏同一行（36px，方案 8.2），内容随工具变化。
- * 选择工具显示框选方式、对齐和分布、选区的 X、Y、W、H（mm，能改）；抓手、缩放显示缩放命令和比例；文字工具显示
+ * 选择工具显示框选方式、对齐和分布、选区的 X、Y、W、H（按偏好设置的单位，能改）；抓手、缩放显示缩放命令和比例；文字工具显示
  * 新建文字的字体和字号（和字符面板里新建文字的样式是同一份）；形状工具显示下一次画出来的样子；吸管显示吸到的颜色
  * 用到哪一样、上次吸到什么；裁剪工具显示怎么用和“取消裁剪”。自由变换中换成变换的那一套（《交互设计》2.2）。
  */
@@ -68,13 +69,15 @@ export function OptionsBar() {
       {tool === 'hand' || tool === 'zoom' ? (
         <>
           <IconButton
-            icon="zoom"
+            icon="zoomIn"
             label={`${t.options.zoomIn}${keyHint(shortcutMap, 'view.zoomIn', t.shortcuts.inBrackets)}`}
+            disabled={!doc || !canZoom(doc.view.zoom, 1)}
             onClick={() => commands.run('view.zoomIn')}
           />
           <IconButton
-            icon="navigator"
+            icon="zoomOut"
             label={`${t.options.zoomOut}${keyHint(shortcutMap, 'view.zoomOut', t.shortcuts.inBrackets)}`}
+            disabled={!doc || !canZoom(doc.view.zoom, -1)}
             onClick={() => commands.run('view.zoomOut')}
           />
           <span className="mg-option-field mg-option-number">
@@ -85,12 +88,14 @@ export function OptionsBar() {
               format={(value) => String(Math.round(value))}
               positive
               disabled={!doc}
+              title={doc ? undefined : t.options.openFirst}
               onCommit={(percent) => commands.controller()?.zoomTo(percent / 100)}
             />
           </span>
           <IconButton
-            icon="pages"
+            icon="fitPage"
             label={t.options.fitPage}
+            disabled={!doc}
             onClick={() => commands.run('view.fitPage')}
           />
           <span className="mg-hint">{t.options.zoomHint}</span>
@@ -245,7 +250,7 @@ const BOX_FIELDS = [
   ['height', t.options.h, t.options.selectionH],
 ] as const;
 
-/** 选区的 X、Y、W、H（mm，相对所在页的左上角），和属性面板同一套输入框；W、H 中间是等比的锁。 */
+/** 选区的 X、Y、W、H（按偏好设置的单位，相对所在页的左上角），和属性面板同一套输入框；W、H 中间是等比的锁。 */
 function SelectionFields({ doc }: { readonly doc: DocumentState | undefined }) {
   const box = useSelectionBox(doc);
   const field = ([axis, text, label]: readonly [BoxAxis, string, string]) => {
@@ -254,7 +259,7 @@ function SelectionFields({ doc }: { readonly doc: DocumentState | undefined }) {
     return (
       <span key={axis} className="mg-option-field mg-option-number">
         <span aria-hidden>{text}</span>
-        <MmField
+        <LengthField
           label={label}
           value={box.rect ? box.rect[axis] : null}
           positive={size}

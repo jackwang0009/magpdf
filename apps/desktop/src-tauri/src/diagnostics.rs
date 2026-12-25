@@ -739,6 +739,8 @@ mod tests {
             encrypted: None,
             permissions: None,
             template: None,
+            tagged: None,
+            form_fields: None,
         }];
         assert!(is_open_document(&docs, Path::new(r"d:\单证\bill.pdf")));
         assert!(!is_open_document(&docs, Path::new(r"d:\单证\bill.zip")));

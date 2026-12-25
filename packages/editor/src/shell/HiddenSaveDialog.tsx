@@ -35,6 +35,8 @@ export function HiddenSaveDialog({
       role="alertdialog"
       aria-modal="true"
       aria-label={title}
+      // 点了空白处焦点落在背景上，按键还是归对话框
+      tabIndex={-1}
       onKeyDown={(event) => {
         event.stopPropagation();
         if (holdsBrowserShortcut(event)) event.preventDefault();

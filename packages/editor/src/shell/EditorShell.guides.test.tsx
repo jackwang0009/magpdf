@@ -293,7 +293,7 @@ describe('参考线位置对话框', () => {
     type(input(), '200');
     await enter(input());
     expect(dialog()?.querySelector('[role="alert"]')?.textContent).toBe(
-      format(t.guideDialog.range, { max: ptToMm(288).toFixed(2) }),
+      format(t.guideDialog.range, { max: ptToMm(288).toFixed(2), unit: 'mm' }),
     );
     type(input(), '二十');
     await enter(input());

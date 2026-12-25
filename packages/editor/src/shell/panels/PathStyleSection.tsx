@@ -1,26 +1,16 @@
 import { LINE_WIDTH_MAX_PT, LINE_WIDTH_MIN_PT } from '@magpdf/protocol';
 import { useEffect, useState } from 'react';
-import type { DocumentEditor, PathStylePatch, StyleInfo } from '../../document/documentEditor';
+import type { PathStylePatch, StyleInfo } from '../../document/documentEditor';
 import { PLAIN_DASHES } from '../../document/shapes';
 import type { PlainDash } from '../../document/shapes';
 import { t } from '../../i18n';
 import { editorStore, useEditorStore } from '../../store/editorStore';
 import { useEditorHost } from '../editorHost';
 import { lineWidthProblem } from '../ShapeOptions';
+import { BlendModeRow, blendValues } from './BlendMode';
 import { PropertySection } from './PropertySection';
 import { PaintField, StyleNumberField } from './StyleFields';
-
-/** 读几个对象的样子；修改入口不会一次问几个时一个一个问。 */
-function readStylesOf(editor: DocumentEditor, ids: readonly string[]) {
-  return editor.readStyles
-    ? editor.readStyles(ids)
-    : Promise.all(ids.map((id) => editor.readStyle(id)));
-}
-
-/** 这些值都一样时返回它，不一样（或者一个也没有）时返回 undefined。 */
-function common<T>(values: readonly T[]): T | undefined {
-  return values.every((value) => value === values[0]) ? values[0] : undefined;
-}
+import { common, readStylesOf } from './styleReads';
 
 /**
  * 路径的外观：填充、描边（都可以换成“无”，不能两样都无）、线宽、线型、不透明度。选中几个路径时一起改，值不一样的
@@ -33,6 +23,7 @@ export function PathStyleSection({
   documentId,
   version,
   readOnly,
+  readOnlyReason,
 }: {
   /** 选中的路径 */
   readonly ids: readonly string[];
@@ -42,6 +33,8 @@ export function PathStyleSection({
   /** 文档版本：变了（改过、撤销了）重新读 */
   readonly version: number;
   readonly readOnly: boolean;
+  /** 只读的原因（悬停和读屏） */
+  readonly readOnlyReason?: string | undefined;
 }) {
   const host = useEditorHost();
   const editor = host?.documentEditor(documentId) ?? null;
@@ -72,6 +65,7 @@ export function PathStyleSection({
   }
 
   const canPatch = !readOnly && Boolean(editor?.setPathStyle);
+  const fixedReason = readOnly ? readOnlyReason : undefined;
   const failed = (message: string) => {
     editorStore.getState().setStatusMessage(message, 'warning');
     setReload((n) => n + 1);
@@ -116,10 +110,14 @@ export function PathStyleSection({
   const dash = common(strokedStyles.map((style) => style.dash));
   const opacity = common(styles.map((style) => style.opacity));
   const percent = opacity === undefined ? null : Math.round(opacity * 100);
+  const blends = blendValues(styles, ids.length);
+  /** 线宽、线型灰着的原因：只读的说只读的原因；一个描边也没有的先给描边选颜色 */
+  const strokeDisabled = !canPatch || stroked.length === 0;
+  const strokeReason = fixedReason ?? (stroked.length === 0 ? t.shapes.strokeFirst : undefined);
 
   return (
     <PropertySection title={t.properties.appearance}>
-      <div className="mg-props-form">
+      <div className="mg-props-form mg-appearance-form">
         <label htmlFor="mg-fill">{t.properties.fill}</label>
         <PaintField
           id="mg-fill"
@@ -130,6 +128,7 @@ export function PathStyleSection({
           noneDisabled={stroked.length < ids.length}
           // 模拟文档只能改本来就有的填充色
           disabled={readOnly || (!editor && filled.length < ids.length)}
+          disabledReason={fixedReason}
           onColor={setFill}
           {...(canPatch
             ? {
@@ -148,6 +147,7 @@ export function PathStyleSection({
           none={stroke === null}
           noneDisabled={filled.length < ids.length}
           disabled={!canPatch}
+          disabledReason={fixedReason}
           onColor={setStroke}
           {...(canPatch
             ? {
@@ -165,7 +165,8 @@ export function PathStyleSection({
           max={LINE_WIDTH_MAX_PT}
           step={0.5}
           unit="pt"
-          disabled={!canPatch || stroked.length === 0}
+          disabled={strokeDisabled}
+          disabledReason={strokeReason}
           validate={lineWidthProblem}
           onCommit={(value) =>
             patch(stroked, { lineWidth: value }, (style) => ({ ...style, lineWidth: value }))
@@ -176,7 +177,8 @@ export function PathStyleSection({
           className="mg-input"
           aria-label={t.shapes.dash}
           value={dash ?? ''}
-          disabled={!canPatch || stroked.length === 0}
+          disabled={strokeDisabled}
+          title={strokeDisabled ? strokeReason : undefined}
           onChange={(event) => {
             const next = event.target.value as PlainDash;
             patch(stroked, { dash: next }, (style) => ({ ...style, dash: next }));
@@ -204,11 +206,23 @@ export function PathStyleSection({
           step={5}
           unit="%"
           disabled={!canPatch}
+          disabledReason={fixedReason}
           validate={opacityProblem}
           onCommit={(value) =>
             patch(ids, { opacity: value / 100 }, (style) => ({ ...style, opacity: value / 100 }))
           }
         />
+        {blends ? (
+          <BlendModeRow
+            values={blends}
+            disabled={readOnly || !editor?.setBlendMode}
+            disabledReason={fixedReason}
+            onChange={(blendMode) => {
+              show(ids, (style) => ({ ...style, blendMode }));
+              editor?.setBlendMode?.(ids, blendMode, { failed });
+            }}
+          />
+        ) : null}
       </div>
       {readOnly ? null : <p className="mg-props-hint">{t.properties.colorNote}</p>}
     </PropertySection>

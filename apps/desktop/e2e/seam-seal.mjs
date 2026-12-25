@@ -6135,25 +6135,19 @@ async function sessionM() {
         '这一页没法改，页面顶上的提示条一直在说',
         banner,
       );
-      // 编辑菜单里的“删除”也一样（只记现象）
+      // 编辑菜单里的“删除”灰着，悬停写着为什么
       await selectObjects(page, [parts[0].parts[0].id]);
-      const said1 = (await statuses()).length;
-      await menuItem(page, '编辑', '删除');
-      const askedMenu = await page
-        .locator(CONFIRM)
-        .waitFor({ state: 'visible', timeout: 3_000 })
-        .then(
-          () => true,
-          () => false,
-        );
-      observe('M8-编辑菜单删除出了确认框吗', askedMenu);
-      if (askedMenu) {
-        await page.keyboard.press('Escape');
-        await confirmGone(page);
-      }
-      observe(
-        'M8-编辑菜单删除之后的状态栏',
-        (await statuses()).slice(said1).map((entry) => entry.text),
+      await page.locator('.mg-menubar .mg-menu', { hasText: '编辑' }).click();
+      const entry = page.locator('.mg-menubar .mg-menu-item', {
+        has: page.locator('.mg-menu-label', { hasText: /^删除$/ }),
+      });
+      const menu = { disabled: await entry.isDisabled(), title: await entry.getAttribute('title') };
+      await page.keyboard.press('Escape');
+      expectThat(
+        'M8',
+        menu.disabled && menu.title === '这一页只能添加内容，原有的对象不能删除',
+        '编辑菜单里的“删除”灰着，写着为什么',
+        menu,
       );
     });
   } finally {

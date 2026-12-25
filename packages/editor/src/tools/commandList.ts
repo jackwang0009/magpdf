@@ -1,6 +1,7 @@
 // 命令表：快捷键页列哪些命令、归哪一组、叫什么名字（约定第 3 节）。名字取菜单里现有的文字；先后同时决定两条用户记
 // 的快捷键撞了时谁算数（排后面的那条不要，见 `userShortcuts`）。菜单里加了新命令要在这里补上（有测试盯着）。
 import { format, t } from '../i18n';
+import { panelCommand, WINDOW_PANELS } from '../workspace/workspaceTypes';
 import type { CommandId } from './shortcuts';
 import { tools } from './tools';
 
@@ -106,6 +107,7 @@ export const commandList: readonly CommandEntry[] = [
     ['object.duplicate', items.duplicate],
     ['object.group', items.group],
     ['object.ungroup', items.ungroup],
+    ['object.togglePrint', items.togglePrint],
     ['object.explodeForm', items.explodeForm],
     ['object.bringToFront', items.bringToFront],
     ['object.bringForward', items.bringForward],
@@ -155,9 +157,8 @@ export const commandList: readonly CommandEntry[] = [
   ]),
   ...group('window', [
     ['window.resetWorkspace', items.resetWorkspace],
-    ['window.togglePanels', items.componentsPanel],
-    ['window.fontsPanel', items.fontsPanel],
-    ['window.fillPanel', items.fillPanel],
+    ['window.togglePanels', items.togglePanels],
+    ...WINDOW_PANELS.map((id) => [panelCommand(id), t.panels[id]] as const),
   ]),
   ...group('help', [
     ['help.manual', items.manual],

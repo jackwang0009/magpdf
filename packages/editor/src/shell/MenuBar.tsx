@@ -7,6 +7,7 @@ import { t } from '../i18n';
 import { alignReason, distributeReason, flipReason, turnReason } from '../store/arrange';
 import { planClip, planRelease } from '../store/clipEdit';
 import { copyBlocked, cutBlocked, duplicateBlocked } from '../store/clipboard';
+import { deleteBlocked } from '../store/deleteRequest';
 import { optimizeBlockedReason, transformActive, useEditorStore } from '../store/editorStore';
 import {
   exportOriginalBlocked,
@@ -18,15 +19,19 @@ import { dissolveOffer } from '../store/dissolve';
 import { explodableSelection } from '../store/formExplode';
 import { groupBlocked, hasLockedObject, ungroupBlocked } from '../store/grouping';
 import { editableImageSelection, selectedImage } from '../store/imageEdit';
+import { noPrintOffer } from '../store/noPrint';
 import { addBlockedByPage, documentRestriction } from '../store/pageAccess';
+import { canDeselect, canSelectAll } from '../store/selectionCommands';
 import { deskewBlocked } from '../store/tilt';
 import { moveReason } from '../store/transformLimits';
 import { viewAidChecked } from '../store/viewAidCommands';
 import type { CommandId } from '../tools/shortcuts';
 import { allowedWhileTransforming } from '../tools/shortcuts';
 import { comboLabel } from '../tools/userShortcuts';
+import { canZoom } from '../view/viewState';
 import type { WorkspaceId } from '../workspace/workspaceTypes';
 import { WORKSPACE_IDS, workspaceLabel } from '../workspace/workspaces';
+import { panelCommand, WINDOW_PANELS } from '../workspace/workspaceTypes';
 import { useEditorHost } from './editorHost';
 import type { RecentDocument } from './editorHost';
 import { pageAbilities, selectedPages } from './pageActions';
@@ -46,6 +51,8 @@ interface MenuItem {
   readonly workspace?: WorkspaceId;
   /** 单选的一项（对齐到选区、对齐到页面）是不是选着的 */
   readonly checked?: boolean;
+  /** 能打勾的开关项：现在开着没有 */
+  readonly toggled?: boolean;
   readonly disabled?: boolean;
   /** 悬停时说的话，比如灰着的原因 */
   readonly title?: string;
@@ -182,6 +189,15 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
     const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
     return ungroupBlocked(doc, doc?.selection ?? [], editor);
   });
+  // 设为不打印、恢复打印：选中的全是不打印的时写后一句（见 store/noPrint）
+  const noPrintReason = useEditorStore((s) => {
+    const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
+    return noPrintOffer(doc, doc?.selection ?? [], editor).blocked;
+  });
+  const restorePrint = useEditorStore((s) => {
+    const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
+    return noPrintOffer(doc, doc?.selection ?? [], editor).restore;
+  });
   // 拆开内容组：选中的正好是一个内容组，并且它能拆（不是组件，没锁定，所在的页不是只能叠加内容）
   const canExplode = useEditorStore(
     (s) =>
@@ -211,6 +227,30 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
   const pasteReason = useEditorStore((s) => {
     const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
     return addBlockedByPage(doc, doc?.currentPage ?? 0);
+  });
+  const panelsHidden = useEditorStore((s) => s.panelsHidden);
+  const componentMode = useEditorStore((s) => s.componentPanelMode);
+  const openPanels = useEditorStore((s) => s.openPanels);
+  // 删除、全选、取消选择：做不了时灰着（删除锁定的、只能查看的照别的命令写原因，要权限密码的不灰）
+  const deleteReason = useEditorStore((s) => {
+    const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
+    return deleteBlocked(doc, doc?.selection ?? []);
+  });
+  const selectAllAble = useEditorStore((s) =>
+    canSelectAll(activeDocumentId ? s.documents[activeDocumentId] : undefined),
+  );
+  const deselectAble = useEditorStore((s) =>
+    canDeselect(activeDocumentId ? s.documents[activeDocumentId] : undefined),
+  );
+  // 缩放那几项、关闭：没开文档时灰着；放到最大、缩到最小以后放大、缩小也灰着
+  const noDocument = activeDocumentId === null;
+  const zoomInAble = useEditorStore((s) => {
+    const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
+    return doc !== undefined && canZoom(doc.view.zoom, 1);
+  });
+  const zoomOutAble = useEditorStore((s) => {
+    const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
+    return doc !== undefined && canZoom(doc.view.zoom, -1);
   });
   // 剪切路径：不能做时灰着，悬停写原因（见 store/clipEdit）。选出来的是一句话或 null，没变时不重画
   const clipBlocked = useEditorStore((s) => {
@@ -367,7 +407,13 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
         { id: 'sep1', label: '', separator: true },
         { id: 'open', label: t.menuItems.open, command: 'file.open' },
         ...recentMenu(),
-        { id: 'close', label: t.menuItems.close, action: 'closeDocument', command: 'file.close' },
+        {
+          id: 'close',
+          label: t.menuItems.close,
+          action: 'closeDocument',
+          command: 'file.close',
+          disabled: noDocument,
+        },
         { id: 'sep2', label: '', separator: true },
         { id: 'save', label: t.menuItems.save, command: 'file.save', disabled: !canSave },
         { id: 'saveAs', label: t.menuItems.saveAs, command: 'file.saveAs', disabled: !canSave },
@@ -486,13 +532,29 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
           disabled: !canPaste || pasteReason !== null,
           ...(pasteReason ? { title: pasteReason } : {}),
         },
-        { id: 'delete', label: t.menuItems.delete, command: 'edit.delete' },
+        {
+          id: 'delete',
+          label: t.menuItems.delete,
+          command: 'edit.delete',
+          disabled: deleteReason !== null,
+          ...(deleteReason ? { title: deleteReason } : {}),
+        },
         ...(dissolve === null
           ? []
           : [blockable('dissolve', t.menuItems.dissolve, 'object.dissolve', dissolve || null)]),
         { id: 'sep2', label: '', separator: true },
-        { id: 'selectAll', label: t.menuItems.selectAll, command: 'edit.selectAll' },
-        { id: 'deselect', label: t.menuItems.deselect, command: 'edit.deselect' },
+        {
+          id: 'selectAll',
+          label: t.menuItems.selectAll,
+          command: 'edit.selectAll',
+          disabled: !selectAllAble,
+        },
+        {
+          id: 'deselect',
+          label: t.menuItems.deselect,
+          command: 'edit.deselect',
+          disabled: !deselectAble,
+        },
         { id: 'sep3', label: '', separator: true },
         { id: 'preferences', label: t.menuItems.preferences, command: 'edit.preferences' },
       ],
@@ -510,6 +572,13 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
           command: 'object.duplicate',
           disabled: duplicateReason !== null,
           ...(duplicateReason ? { title: duplicateReason } : {}),
+        },
+        {
+          id: 'togglePrint',
+          label: restorePrint ? t.menuItems.restorePrint : t.menuItems.setNoPrint,
+          command: 'object.togglePrint',
+          disabled: noPrintReason !== null,
+          ...(noPrintReason !== null ? { title: noPrintReason } : {}),
         },
         { id: 'sep1', label: '', separator: true },
         {
@@ -711,10 +780,30 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
       id: 'view',
       label: t.menu.view,
       items: [
-        { id: 'zoomIn', label: t.menuItems.zoomIn, command: 'view.zoomIn' },
-        { id: 'zoomOut', label: t.menuItems.zoomOut, command: 'view.zoomOut' },
-        { id: 'fitPage', label: t.menuItems.fitPage, command: 'view.fitPage' },
-        { id: 'actualSize', label: t.menuItems.actualSize, command: 'view.actualSize' },
+        {
+          id: 'zoomIn',
+          label: t.menuItems.zoomIn,
+          command: 'view.zoomIn',
+          disabled: !zoomInAble,
+        },
+        {
+          id: 'zoomOut',
+          label: t.menuItems.zoomOut,
+          command: 'view.zoomOut',
+          disabled: !zoomOutAble,
+        },
+        {
+          id: 'fitPage',
+          label: t.menuItems.fitPage,
+          command: 'view.fitPage',
+          disabled: noDocument,
+        },
+        {
+          id: 'actualSize',
+          label: t.menuItems.actualSize,
+          command: 'view.actualSize',
+          disabled: noDocument,
+        },
         { id: 'sep1', label: '', separator: true },
         { id: 'rulers', label: t.menuItems.rulers, command: 'view.toggleRulers' },
         { id: 'guides', label: t.menuItems.guides, command: 'view.toggleGuides' },
@@ -763,9 +852,21 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
           label: t.menuItems.resetWorkspace,
           command: 'window.resetWorkspace',
         },
-        { id: 'togglePanels', label: t.menuItems.componentsPanel, command: 'window.togglePanels' },
-        { id: 'fontsPanel', label: t.menuItems.fontsPanel, command: 'window.fontsPanel' },
-        { id: 'fillPanel', label: t.menuItems.fillPanel, command: 'window.fillPanel' },
+        {
+          id: 'togglePanels',
+          label: panelsHidden ? t.menuItems.showPanels : t.menuItems.hidePanels,
+          command: 'window.togglePanels',
+        },
+        { id: 'sep2', label: '', separator: true },
+        ...WINDOW_PANELS.map((id) => ({
+          id: `${id}Panel`,
+          label: t.panels[id],
+          command: panelCommand(id),
+          // 开着的打勾；组件面板只在展开着的时候打勾（藏着、折叠成图标条时点它是展开）
+          toggled:
+            !panelsHidden &&
+            (id === 'components' ? componentMode === 'expanded' : openPanels.includes(id)),
+        })),
       ],
     },
     {
@@ -797,14 +898,23 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
     const onDown = (event: PointerEvent) => {
       if (barRef.current && !barRef.current.contains(event.target as Node)) setOpen(null);
     };
+    // Esc 只收菜单。挂在捕获阶段，抢在外壳的全局监听之前拦住：不然同一下 Esc 还会取消画布上的选择、
+    // 退出编组、取消自由变换。
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setOpen(null);
+      if (event.key !== 'Escape') return;
+      // 焦点在开着的子菜单那一块里：让子菜单自己收（见 submenu 的 onKeyDown，它也拦着不往外传）
+      const wrap =
+        event.target instanceof Element ? event.target.closest('.mg-submenu-wrap') : null;
+      if (wrap?.querySelector('.mg-submenu')) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setOpen(null);
     };
     window.addEventListener('pointerdown', onDown);
-    window.addEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
     return () => {
       window.removeEventListener('pointerdown', onDown);
-      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keydown', onKey, true);
     };
   }, [open]);
 
@@ -861,6 +971,7 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
 
   const checked = (item: MenuItem): boolean => {
     if (item.checked !== undefined) return item.checked;
+    if (item.toggled !== undefined) return item.toggled;
     if (item.workspace) return item.workspace === workspace;
     if (item.command === 'view.toggleRulers') return showRulers;
     const aid = item.command && viewAidChecked({ viewAids, guidesLocked }, item.command);
@@ -871,6 +982,10 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
   };
 
   const radio = (item: MenuItem) => item.workspace !== undefined || item.checked !== undefined;
+  const role = (item: MenuItem) => {
+    if (radio(item)) return 'menuitemradio';
+    return item.toggled === undefined ? 'menuitem' : 'menuitemcheckbox';
+  };
 
   const entry = (item: MenuItem, onPointerEnter?: () => void) =>
     item.separator ? (
@@ -879,8 +994,8 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
       <button
         key={item.id}
         type="button"
-        role={radio(item) ? 'menuitemradio' : 'menuitem'}
-        aria-checked={radio(item) ? checked(item) : undefined}
+        role={role(item)}
+        aria-checked={role(item) === 'menuitem' ? undefined : checked(item)}
         className="mg-menu-item"
         disabled={isDisabled(item)}
         title={item.title}

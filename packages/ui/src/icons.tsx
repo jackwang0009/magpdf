@@ -47,6 +47,33 @@ const glyphs = {
       <path d="M10 10l3.8 3.8" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
     </>
   ),
+  /** 选项栏的“放大”“缩小”：放大镜里带加号、减号 */
+  zoomIn: (
+    <>
+      <circle cx="6.8" cy="6.8" r="4.3" stroke="currentColor" strokeWidth="1.4" fill="none" />
+      <path d="M10 10l3.8 3.8" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+      <path d="M4.8 6.8h4M6.8 4.8v4" stroke="currentColor" strokeWidth="1.2" />
+    </>
+  ),
+  zoomOut: (
+    <>
+      <circle cx="6.8" cy="6.8" r="4.3" stroke="currentColor" strokeWidth="1.4" fill="none" />
+      <path d="M10 10l3.8 3.8" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+      <path d="M4.8 6.8h4" stroke="currentColor" strokeWidth="1.2" />
+    </>
+  ),
+  /** “适合页面”：四角框里一页 */
+  fitPage: (
+    <>
+      <path
+        d="M2 5V2h3M11 2h3v3M14 11v3h-3M5 14H2v-3"
+        stroke="currentColor"
+        strokeWidth="1.3"
+        fill="none"
+      />
+      <path d="M5.5 4.5h5v7h-5z" stroke="currentColor" strokeWidth="1.1" fill="none" />
+    </>
+  ),
   search: (
     <>
       <circle cx="7" cy="7" r="4" stroke="currentColor" strokeWidth="1.3" fill="none" />
@@ -339,6 +366,19 @@ const glyphs = {
       <circle cx="6" cy="4.5" r="1.5" fill="currentColor" />
       <circle cx="10.5" cy="8" r="1.5" fill="currentColor" />
       <circle cx="5" cy="11.5" r="1.5" fill="currentColor" />
+    </>
+  ),
+  // 图层面板里 PDF 图层收成的那一行（和编组的“layers”分开）
+  pdfLayer: (
+    <>
+      <path d="M8 2.5l6 3.2-6 3.2-6-3.2z" fill="currentColor" />
+      <path
+        d="M2 10l6 3.2 6-3.2"
+        stroke="currentColor"
+        strokeWidth="1.2"
+        fill="none"
+        strokeLinejoin="round"
+      />
     </>
   ),
   layers: (

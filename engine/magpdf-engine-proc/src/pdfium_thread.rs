@@ -34,13 +34,14 @@ use magpdf_engine::ocr_layer::OcrLayer;
 use magpdf_engine::overlay::{self, Base, BaseCut, BasePreview, OverlayError};
 use magpdf_engine::permissions;
 use magpdf_engine::prepare;
+use magpdf_engine::print_forms;
 use magpdf_engine::save::{SaveError, write_replacing};
 use magpdf_engine::scan_page::PageKind;
 use magpdf_engine::split::{self, Detected};
 use magpdf_ipc::messages::{
-    BarcodeReadParams, BuiltinTemplate, CheckboxParams, Color, ComponentParamValue,
+    BarcodeReadParams, BlendMode, BuiltinTemplate, CheckboxParams, Color, ComponentParamValue,
     ComponentParams, DocInfo, DocPermissions, ExportFormat, ImageSource, MAX_BLANK_PAGES,
-    MAX_BLANK_SIDE_PT, ObjectColors, OverlayBasePage, PickedColor, PrintCheck,
+    MAX_BLANK_SIDE_PT, ObjectColors, OverlayBasePage, PickedColor, PrintAnnotations, PrintCheck,
     PrintLayoutCalibrationParams, PrintLayoutCheckParams, PrintLayoutPreviewParams, PrintPreview,
     SaveMode, TemplateInspectParams, TemplatePreview, TextCheckNumbersParams, TransformLabel,
     UsedColor, WrongNumber,
@@ -49,10 +50,12 @@ use magpdf_print::barcode::{Capture, CheckError, Inspection, capture, check_page
 use magpdf_print::layout::{Layout, LayoutError, LayoutInput, layout};
 use magpdf_print::render::{PreviewPlan, RenderStyle, content_outside_printable, render_preview};
 use pdfium_sys::{
-    Bitmap, HiddenObjects, LayerFilter, Library, Matrix, Page, PageGeometry, PageSurface,
-    PixelRect, RenderFlags, render_rect, render_rect_filtered,
+    Annotation, Bitmap, Document, HiddenObjects, LayerFilter, Library, Matrix, Page, PageGeometry,
+    PageSurface, PixelRect, RenderFlags, draw_over, render_rect, render_rect_filtered,
 };
 use tokio::sync::{mpsc, oneshot};
+
+use crate::form_layers::{self, FormLayers};
 
 /// 条码检查、回读失败时给界面的错误。
 fn check_error(error: CheckError) -> EngineError {
@@ -159,6 +162,11 @@ pub enum EditOp {
         ids: Vec<ObjectId>,
         style: PathStyle,
     },
+    /// 改混合模式（见 `Session::set_blend_mode`）。
+    Blend {
+        ids: Vec<ObjectId>,
+        mode: BlendMode,
+    },
     /// 画一个形状（见 `Session::insert_shape`）。
     InsertShape {
         page_id: u32,
@@ -262,6 +270,7 @@ pub enum EditOp {
         ids: Vec<ObjectId>,
         name: Option<String>,
         locked: Option<bool>,
+        no_print: Option<bool>,
     },
     /// 改一个编组的名字、锁定（见 `Session::set_group_meta`）。
     SetGroupMeta {
@@ -879,6 +888,7 @@ impl EngineHandle {
                     builtins: None,
                     clipboard: None,
                     copies: 0,
+                    forms: FormLayers::default(),
                 };
                 // 专用线程里同步取任务；通信线程不依赖这条线程的响应速度来处理心跳。
                 loop {
@@ -897,8 +907,10 @@ impl EngineHandle {
                             {
                                 continue;
                             }
-                            // 没事可做：等新任务，有自动备份要做的话最多等到那个时刻
-                            let next = match state.next_snapshot_due() {
+                            // 没事可做：先放掉好久没用的表单域层，等新任务；有自动备份要做、有层要过期的话最多等到那个时刻
+                            state.forms.expire(Instant::now());
+                            let due = [state.next_snapshot_due(), state.forms.next_expiry()];
+                            let next = match due.into_iter().flatten().min() {
                                 Some(due) => {
                                     let wait = due.saturating_duration_since(Instant::now());
                                     match rx.recv_timeout(wait) {
@@ -1732,6 +1744,8 @@ struct PdfiumState {
     clipboard: Held,
     /// 复制过几次，做记号用。
     copies: u64,
+    /// 屏幕上画表单域用的层。
+    forms: FormLayers,
 }
 
 /// 排着队的 `ocr.pageKinds`：`kinds` 是已经判断完的前几页。
@@ -1991,6 +2005,7 @@ impl PdfiumState {
                 self.docs.retain(|d| d.doc_id != doc_id);
                 self.background.retain(|(doc, _)| *doc != doc_id);
                 self.queued.retain(|(doc, _)| *doc != doc_id);
+                self.forms.forget_doc(doc_id);
                 let _ = reply.send(self.docs.len() != before);
             }
             Job::Snapshot {
@@ -2168,10 +2183,7 @@ impl PdfiumState {
                 hidden,
                 reply,
             } => {
-                let _ = reply.send(self.page_of(doc_id, page_id).and_then(|(d, page)| {
-                    let hidden = hidden.into_iter().collect();
-                    Ok(d.session.pick_color(page, point, scale, &hidden)?)
-                }));
+                let _ = reply.send(self.pick_color(doc_id, page_id, point, scale, hidden));
             }
             Job::ShowColor {
                 doc_id,
@@ -2533,7 +2545,7 @@ impl PdfiumState {
         let mut listed = Vec::new();
         for template in builtin::templates()? {
             let thumbnail = match template.create(self.lib) {
-                Ok(session) => template_thumbnail(&session),
+                Ok(session) => template_thumbnail(self.lib, &session),
                 Err(error) => {
                     tracing::warn!("内置模板 {} 做不出来：{error}", template.id);
                     None
@@ -2572,7 +2584,11 @@ impl PdfiumState {
     ) -> std::result::Result<TemplatePreview, EngineError> {
         let document = self.find(doc_id)?;
         let saved = document.session.save_full()?;
-        let preview = template_preview(&document.session, overlay::has_backdrop(&saved.bytes));
+        let preview = template_preview(
+            self.lib,
+            &document.session,
+            overlay::has_backdrop(&saved.bytes),
+        );
         write_replacing(std::path::Path::new(path), &saved.bytes).map_err(SaveError::Io)?;
         Ok(preview)
     }
@@ -2593,7 +2609,7 @@ impl PdfiumState {
                 })?;
                 let session = Session::from_document(self.lib, doc);
                 let overlay = opened_with_backdrop(&session);
-                Ok(template_preview(&session, overlay))
+                Ok(template_preview(self.lib, &session, overlay))
             }
             TemplateSubject::Document(doc_id) => {
                 let session = &self.find(doc_id)?.session;
@@ -2603,7 +2619,7 @@ impl PdfiumState {
                     Err(SaveError::Signed) => opened_with_backdrop(session),
                     Err(error) => return Err(error.into()),
                 };
-                Ok(template_preview(session, overlay))
+                Ok(template_preview(self.lib, session, overlay))
             }
         }
     }
@@ -2771,11 +2787,26 @@ impl PdfiumState {
         doc_id: u32,
         page_id: u32,
     ) -> std::result::Result<(&mut OpenDoc, usize), EngineError> {
-        let d = self.find_mut(doc_id)?;
-        if !d.session.has_page(page_id as usize) {
-            return Err(EngineError::NoPage { doc_id, page_id });
-        }
-        Ok((d, page_id as usize))
+        page_in(&mut self.docs, doc_id, page_id)
+    }
+
+    /// `color.pick`：表单域画在页面上面，吸到的颜色也一样。
+    fn pick_color(
+        &mut self,
+        doc_id: u32,
+        page_id: u32,
+        point: (f32, f32),
+        scale: f32,
+        hidden: Vec<ObjectId>,
+    ) -> std::result::Result<PickedColor, EngineError> {
+        let (d, page) = page_in(&mut self.docs, doc_id, page_id)?;
+        let forms = self
+            .forms
+            .of_page(self.lib, doc_id, &mut d.session, page)
+            .and_then(|doc| doc.keep_page(0).ok());
+        let hidden = hidden.into_iter().collect();
+        Ok(d.session
+            .pick_color_with_forms(page, point, scale, &hidden, forms.as_ref())?)
     }
 
     /// 把几个对象复制到剪贴板；复制不了时剪贴板不动。
@@ -2822,6 +2853,7 @@ impl PdfiumState {
             EditOp::Fill { ids, paint } => session.set_fill_paint(&ids, paint)?,
             EditOp::Opacity { ids, opacity } => session.set_opacity(&ids, opacity)?,
             EditOp::PathStyle { ids, style } => session.set_path_style(&ids, style)?,
+            EditOp::Blend { ids, mode } => session.set_blend_mode(&ids, mode)?,
             EditOp::InsertShape { page_id, spec } => {
                 if !session.has_page(page_id as usize) {
                     return Err(EngineError::NoPage { doc_id, page_id });
@@ -2957,9 +2989,12 @@ impl PdfiumState {
                 change
             }
             EditOp::Ungroup { ids } => session.ungroup(&ids)?,
-            EditOp::SetMeta { ids, name, locked } => {
-                session.set_meta(&ids, name.as_deref(), locked)?
-            }
+            EditOp::SetMeta {
+                ids,
+                name,
+                locked,
+                no_print,
+            } => session.set_meta_with_print(&ids, name.as_deref(), locked, no_print)?,
             EditOp::SetGroupMeta {
                 page_id,
                 group,
@@ -3024,8 +3059,13 @@ impl PdfiumState {
         (x, y): (u32, u32),
         layer: Option<&Layer>,
     ) -> std::result::Result<(Bitmap, u64), EngineError> {
-        let (d, page) = self.page_of(doc_id, page_id)?;
+        let (d, page) = page_in(&mut self.docs, doc_id, page_id)?;
         let version = d.session.version();
+        // 表单域画在页面内容上面；单独画几个对象的层（拖动预览用）里没有它们
+        let forms = match layer {
+            Some(Layer::Only(_)) => None,
+            _ => self.forms.of_page(self.lib, doc_id, &mut d.session, page),
+        };
         // 层里的对象换成页内序号。对不上的（不在这一页、已经删掉）整块瓦片不画。
         let filter = match layer {
             None => None,
@@ -3046,7 +3086,7 @@ impl PdfiumState {
         };
         let surface = PageSurface::new(&page, scale);
         let rect = PixelRect::tile(x, y);
-        let bitmap = match &filter {
+        let mut bitmap = match &filter {
             None => render_rect(&page, surface, rect, RenderFlags::NONE, PAPER),
             Some((false, indices)) => render_rect_filtered(
                 &page,
@@ -3066,6 +3106,9 @@ impl PdfiumState {
             ),
         }
         .map_err(|e| EngineError::Render(e.to_string()))?;
+        if let Some(forms) = forms {
+            draw_forms(&mut bitmap, forms, surface, (x, y));
+        }
         Ok((bitmap, version))
     }
 
@@ -3187,16 +3230,19 @@ impl PdfiumState {
         let Some(pending) = self.thumbnails.pop_front() else {
             return false;
         };
-        let result = self
-            .page_of(pending.doc_id, pending.page_id)
-            .and_then(|(document, index)| {
+        let result = page_in(&mut self.docs, pending.doc_id, pending.page_id).and_then(
+            |(document, index)| {
+                let forms =
+                    self.forms
+                        .of_page(self.lib, pending.doc_id, &mut document.session, index);
                 let page = document
                     .session
                     .page(index)
                     .map_err(|error| EngineError::Render(error.to_string()))?;
-                page_png(&page, pending.width, pending.height)
+                page_png(&page, forms, pending.width, pending.height)
                     .ok_or_else(|| EngineError::Render("缩略图没有画出来".to_owned()))
-            });
+            },
+        );
         let _ = pending.reply.send(result);
         true
     }
@@ -3375,27 +3421,59 @@ fn layout_error(error: LayoutError) -> EngineError {
 }
 
 impl PdfiumState {
-    /// 打印预览、条码检查看的那一页：界面上隐藏着的对象（`hidden`，别的页的、对不上的编号不算）当它们不在。这一页
-    /// 上没有隐藏的就用一直开着的那一份页面；有的话和分层渲染一样另开一份句柄（见 [`Self::render_tile`]），让它们
-    /// 不参与渲染，看完随句柄一起丢掉，一直开着的那一份和文档都没有变。
+    /// 打印预览、条码检查看的那一页：界面上隐藏着的对象（`hidden`，别的页的、对不上的编号不算）当它们不在；
+    /// `for_print` 时设为不打印的也当不在。这一页上没有要跳过的就用一直开着的那一份页面；有的话和分层渲染一样另开
+    /// 一份句柄（见 [`Self::render_tile`]），让它们不参与渲染，看完随句柄一起丢掉，一直开着的那一份和文档都没有变。
+    /// 要打表单域时（见 [`print_forms::needs_copy`]）看的是和打印任务一样做出来的副本。
     fn with_printed_page<T>(
         &mut self,
         doc_id: u32,
         page_id: u32,
         hidden: &[u64],
+        for_print: bool,
+        annotations: PrintAnnotations,
         look: impl FnOnce(&Page<'_>) -> std::result::Result<T, EngineError>,
     ) -> std::result::Result<T, EngineError> {
+        let lib = self.lib;
         let (document, index) = self.page_of(doc_id, page_id)?;
         let hidden: BTreeSet<ObjectId> = hidden.iter().copied().map(ObjectId).collect();
-        let skip = document.session.present_z_indices(index, &hidden);
-        if skip.is_empty() {
-            let page = document
-                .session
-                .page(index)
-                .map_err(|error| EngineError::Render(error.to_string()))?;
-            return look(&page);
+        let mut skip = document.session.present_z_indices(index, &hidden);
+        if for_print {
+            skip.extend(document.session.no_print_z_indices(index)?);
+            skip.sort_unstable();
+            skip.dedup();
         }
         let failed = |error: pdfium_sys::Error| EngineError::Render(error.to_string());
+        let live = document
+            .session
+            .page(index)
+            .map_err(|error| EngineError::Render(error.to_string()))?;
+        if print_forms::needs_copy(&live, annotations) {
+            drop(live);
+            let load = |bytes| {
+                Document::load_bytes(lib, bytes, None)
+                    .map_err(|error| EngineError::Render(error.to_string()))
+            };
+            let copy = load(document.session.extract_pages_for_print(&[index])?)?;
+            let copy = match print_forms::flatten(&copy, annotations).map_err(failed)? {
+                Some(flattened) => load(flattened)?,
+                None => copy,
+            };
+            let page = copy.load_page(0).map_err(failed)?;
+            // 只打表单域时页面内容已经去掉了，没有要跳过的
+            let skip = if annotations == PrintAnnotations::FormsOnly {
+                Vec::new()
+            } else {
+                skip
+            };
+            let _hidden =
+                HiddenObjects::apply(&page, LayerFilter::Without(&skip)).map_err(failed)?;
+            return look(&page);
+        }
+        if skip.is_empty() {
+            return look(&live);
+        }
+        drop(live);
         let page = document
             .session
             .document()
@@ -3422,8 +3500,13 @@ impl PdfiumState {
         }
         let style = RenderStyle::new(params.color, params.annotations, params.label);
         let render_error = |error: magpdf_print::PrintError| EngineError::Render(error.to_string());
-        let (placed, bitmap, clipped) =
-            self.with_printed_page(params.doc_id, params.page_id, &params.hidden, |page| {
+        let (placed, bitmap, clipped) = self.with_printed_page(
+            params.doc_id,
+            params.page_id,
+            &params.hidden,
+            true,
+            params.annotations,
+            |page| {
                 let placed: Layout = layout(&LayoutInput {
                     page: [page.width(), page.height()],
                     paper: params.paper,
@@ -3446,7 +3529,8 @@ impl PdfiumState {
                 let clipped = content_outside_printable(page, &placed, params.printable, style)
                     .map_err(render_error)?;
                 Ok((placed, bitmap, clipped))
-            })?;
+            },
+        )?;
         let png =
             encode_png(&bitmap).ok_or_else(|| EngineError::Render("预览图编码失败".to_owned()))?;
         Ok(PrintPreview {
@@ -3506,9 +3590,19 @@ impl PdfiumState {
         {
             return Err(EngineError::InvalidArgument("纸张尺寸不合法"));
         }
-        self.with_printed_page(params.doc_id, params.page_id, &params.hidden, |page| {
-            check_page(page, params).map_err(check_error)
-        })
+        let mut check = self.with_printed_page(
+            params.doc_id,
+            params.page_id,
+            &params.hidden,
+            true,
+            params.annotations,
+            |page| check_page(page, params).map_err(check_error),
+        )?;
+        // 只打表单域时页面上的条码不打，没有可查的
+        if params.annotations == PrintAnnotations::FormsOnly {
+            check.barcodes.clear();
+        }
+        Ok(check)
     }
 
     /// `barcode.read`（《接口协议》）：照页面现在的样子画下要读的对象，连盖在上面的东西一起；`hidden` 里的
@@ -3535,9 +3629,15 @@ impl PdfiumState {
             .filter(|&other| other != params.id)
             .collect();
         let page_id = u32::try_from(page).unwrap_or(u32::MAX);
-        let capture = self.with_printed_page(params.doc_id, page_id, &hidden, |page| {
-            capture(page, display, &subject).map_err(check_error)
-        })?;
+        // 看的是屏幕上的样子，不为打印另画表单域，设为不打印的也在
+        let capture = self.with_printed_page(
+            params.doc_id,
+            page_id,
+            &hidden,
+            false,
+            PrintAnnotations::DocOnly,
+            |page| capture(page, display, &subject).map_err(check_error),
+        )?;
         Ok((version, capture))
     }
 
@@ -3569,18 +3669,25 @@ impl PdfiumState {
         let hidden: BTreeSet<ObjectId> = params.hidden.iter().copied().map(ObjectId).collect();
         let skip = document.session.present_z_indices(index, &hidden);
         let version = document.session.version();
-        let numbers =
-            self.with_printed_page(params.doc_id, params.page_id, &params.hidden, |page| {
+        let numbers = self.with_printed_page(
+            params.doc_id,
+            params.page_id,
+            &params.hidden,
+            false,
+            PrintAnnotations::DocOnly,
+            |page| {
                 number_check::check_numbers(page, &skip)
                     .map_err(|error| EngineError::Render(error.to_string()))
-            })?;
+            },
+        )?;
         Ok((version, numbers))
     }
 }
 
 impl PdfiumState {
     /// 提取页面：存到别的文件，不能是正开着的文档（会把它的文件换掉，引擎这边却不知道）。`hidden` 里的对象照样
-    /// 写进文件，只在结果里说它们在每一页里排第几（打印时跳过）。
+    /// 写进文件，只在结果里说它们在每一页里排第几（打印时跳过）。缺外观的表单域都照值生成好（见
+    /// `Session::extract_pages_for_print`）：打印要，导出图片要，提取出的文件不带表单字典，别的软件也靠它显示。
     fn extract_pages(
         &mut self,
         doc_id: u32,
@@ -3592,7 +3699,7 @@ impl PdfiumState {
         self.refuse_open_document(target)?;
         let d = self.find_mut(doc_id)?;
         let pages = live_pages(&d.session, doc_id, page_ids)?;
-        let bytes = d.session.extract_pages(&pages)?;
+        let bytes = d.session.extract_pages_for_print(&pages)?;
         write_replacing(target, &bytes).map_err(SaveError::Io)?;
         Ok(Extracted {
             bytes: bytes.len() as u64,
@@ -3716,17 +3823,19 @@ fn info(d: &OpenDoc) -> DocInfo {
         encrypted: doc.is_encrypted().then_some(true),
         permissions: (d.permissions != DocPermissions::ALL).then_some(d.permissions),
         template: None,
+        tagged: d.session.tagged().then_some(true),
+        form_fields: d.session.has_form_fields().then_some(true),
     }
 }
 
 /// 模板的样子：现在的页数、第一页的尺寸和缩略图，是不是套打。
-fn template_preview(session: &Session<'_>, overlay: bool) -> TemplatePreview {
+fn template_preview(lib: &Library, session: &Session<'_>, overlay: bool) -> TemplatePreview {
     let (page_width, page_height) = first_page_size(session);
     TemplatePreview {
         page_count: u32::try_from(session.page_count()).unwrap_or(0),
         page_width,
         page_height,
-        thumbnail: template_thumbnail(session),
+        thumbnail: template_thumbnail(lib, session),
         overlay,
     }
 }
@@ -3739,15 +3848,53 @@ fn opened_with_backdrop(session: &Session<'_>) -> bool {
         .is_some_and(|bytes| overlay::has_backdrop(&bytes))
 }
 
-/// 模板的缩略图：第一页（删过页的话是现在的第一页）。
-fn template_thumbnail(session: &Session<'_>) -> Option<String> {
-    let first = *session.pages().first()?;
-    let page = session.document().page(first).ok()?;
-    page_png(&page, 192, 192).map(|thumbnail| thumbnail.png)
+/// 在 `docs` 里找到文档并确认这一页在文档里（[`PdfiumState::page_of`]；另外单开一个，是为了同时能用别的状态）。
+fn page_in(
+    docs: &mut [OpenDoc],
+    doc_id: u32,
+    page_id: u32,
+) -> std::result::Result<(&mut OpenDoc, usize), EngineError> {
+    let d = docs
+        .iter_mut()
+        .find(|d| d.doc_id == doc_id)
+        .ok_or(EngineError::NoDocument { doc_id })?;
+    if !d.session.has_page(page_id as usize) {
+        return Err(EngineError::NoPage { doc_id, page_id });
+    }
+    Ok((d, page_id as usize))
 }
 
-/// 把页面画进 `max_width` × `max_height` 像素的框里（保持比例），编成 PNG。
-fn page_png(page: &Page<'_>, max_width: u32, max_height: u32) -> Option<Thumbnail> {
+/// 表单域层叠到画好的页面上（取景和整页渲染一样）。画不上只记一笔：页面照样显示。
+fn draw_forms(bitmap: &mut Bitmap, forms: &Document<'_>, surface: PageSurface, origin: (u32, u32)) {
+    let drawn = forms
+        .keep_page(0)
+        .and_then(|page| draw_over(bitmap, &page, surface, origin, RenderFlags::NONE));
+    if let Err(error) = drawn {
+        tracing::warn!("表单域画不上去：{error}");
+    }
+}
+
+/// 模板的缩略图：第一页（删过页的话是现在的第一页）。
+fn template_thumbnail(lib: &Library, session: &Session<'_>) -> Option<String> {
+    let first = *session.pages().first()?;
+    let page = session.document().page(first).ok()?;
+    // 预览不常看，表单域层现做现用，不记
+    let forms = page
+        .annotations()
+        .iter()
+        .any(Annotation::shown_on_screen)
+        .then(|| form_layers::build(lib, session, first))
+        .flatten();
+    page_png(&page, forms.as_ref().map(|(doc, _)| doc), 192, 192).map(|thumbnail| thumbnail.png)
+}
+
+/// 把页面画进 `max_width` × `max_height` 像素的框里（保持比例），上面叠表单域层 `forms`，编成 PNG。
+fn page_png(
+    page: &Page<'_>,
+    forms: Option<&Document<'_>>,
+    max_width: u32,
+    max_height: u32,
+) -> Option<Thumbnail> {
     let width = page.width();
     let height = page.height();
     if ![width, height]
@@ -3760,9 +3907,12 @@ fn page_png(page: &Page<'_>, max_width: u32, max_height: u32) -> Option<Thumbnai
     let scale = (box_width / width).min(box_height / height);
     let width = (width * scale).round().clamp(1.0, box_width) as u32;
     let height = (height * scale).round().clamp(1.0, box_height) as u32;
-    let bitmap = page
+    let mut bitmap = page
         .render_to_size(width, height, RenderFlags::NONE, PAPER)
         .ok()?;
+    if let Some(forms) = forms {
+        draw_forms(&mut bitmap, forms, PageSurface { width, height }, (0, 0));
+    }
     Some(Thumbnail {
         width,
         height,

@@ -725,6 +725,9 @@
 }
 
 /* 属性面板 */
+.mg-properties-panel {
+  container-type: inline-size;
+}
 .mg-properties-panel > .mg-panel-body {
   padding: 8px 10px 6px;
 }
@@ -830,6 +833,10 @@
 .mg-transform-field .mg-mm-field {
   padding-inline-end: 6px;
 }
+/* 长度的单位写在这一节的标题里（“变换（mm）”），框里的地方都留给数 */
+.mg-transform-field:not(.mg-transform-angle) .mg-field-unit {
+  display: none;
+}
 .mg-transform-field .mg-input {
   height: var(--mg-row-height);
   padding: 0 2px;
@@ -846,6 +853,29 @@
 }
 .mg-props-grid label {
   color: var(--mg-text-muted);
+}
+/*
+ * 属性面板窄的时候（右侧最窄 200px）两个数值框排一行放不下，数只露出前两三个字：一行一个。268px 以上两个一行
+ * 放得下“-1234.56”连单位。
+ */
+@container (max-width: 267px) {
+  .mg-transform-grid {
+    grid-template-columns: minmax(0, 1fr) 22px;
+  }
+  .mg-transform-grid > .mg-transform-field {
+    grid-column: 1;
+  }
+  /* 原来 Y 后面空着的那一格不要了；等比的锁放在宽、高两行旁边 */
+  .mg-transform-grid > span {
+    display: none;
+  }
+  .mg-transform-grid > .mg-ibtn {
+    grid-column: 2;
+    grid-row: 3 / span 2;
+  }
+  .mg-props-grid {
+    grid-template-columns: 34px minmax(0, 1fr);
+  }
 }
 .mg-props-note {
   color: var(--mg-text);
@@ -993,7 +1023,8 @@
 .mg-props-form.mg-params-form {
   grid-template-columns: max-content minmax(0, 1fr);
 }
-/* 图片信息：标签有四五个字，标签列按内容定宽 */
+/* 图片信息、外观（“不透明度”“混合模式”）：标签有四五个字，标签列按内容定宽 */
+.mg-props-form.mg-appearance-form,
 .mg-props-form.mg-image-form {
   grid-template-columns: max-content minmax(0, 1fr);
 }
@@ -1121,6 +1152,7 @@
   font-size: var(--mg-font-size-small);
 }
 .mg-font-popup {
+  outline: none;
   position: fixed;
   z-index: 1500;
   display: flex;
@@ -1715,6 +1747,14 @@ button.mg-history-step:not(:disabled):hover {
 .mg-watermark {
   color: var(--mg-text-muted);
 }
+/* 关掉启动页时文档区中间的那一行 */
+.mg-watermark-hint {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  font-size: var(--mg-font-size-small);
+}
 
 /* ---- 启动页：没开文档时的文档区（《交互设计》6.1） ---- */
 .mg-start {
@@ -1982,6 +2022,7 @@ button.mg-history-step:not(:disabled):hover {
 
 /* ---- 对话框（性能基准、提示框共用） ---- */
 .mg-dialog-backdrop {
+  outline: none;
   position: fixed;
   inset: 0;
   z-index: 2000;
@@ -2981,6 +3022,11 @@ button.mg-history-step:not(:disabled):hover {
 }
 .mg-preferences-row > span:first-child {
   width: 110px;
+}
+/* 选项字长的下拉框（单位） */
+.mg-preferences-row select.mg-preferences-wide {
+  width: auto;
+  min-width: 190px;
 }
 .mg-preferences-row input,
 .mg-preferences-row select {

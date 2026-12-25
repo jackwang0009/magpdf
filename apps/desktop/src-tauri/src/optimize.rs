@@ -175,6 +175,8 @@ mod tests {
             encrypted: None,
             permissions: None,
             template: None,
+            tagged: None,
+            form_fields: None,
         }
     }
 

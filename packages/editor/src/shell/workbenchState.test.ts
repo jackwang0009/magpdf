@@ -1,7 +1,7 @@
 import type { DockviewApi } from 'dockview-react';
 import { describe, expect, it, vi } from 'vitest';
 import { RIGHT_BOTTOM_GROUP_ID, RIGHT_TOP_GROUP_ID } from '../workspace/workspaceTypes';
-import { resizeWorkspace } from './workbenchState';
+import { resizeWorkspace, sizeComponentsPanel } from './workbenchState';
 
 /**
  * 只实现 resizeWorkspace 用到的几样：layout、getGroup、组的高度和 setSize。
@@ -43,5 +43,41 @@ describe('resizeWorkspace', () => {
     resizeWorkspace(dock.api, 1440, 1000, undefined);
     expect(dock.layout).toHaveBeenCalledWith(1440, 1000);
     expect(dock.top.api.setSize).not.toHaveBeenCalled();
+  });
+});
+
+describe('sizeComponentsPanel', () => {
+  /** 组件面板那一组：藏着没有、现在多宽、被设成多宽 */
+  function componentsDock(visible: boolean, width: number) {
+    const api = {
+      isVisible: visible,
+      width,
+      setVisible: vi.fn(),
+      setSize: vi.fn(),
+      setConstraints: vi.fn(),
+    };
+    const group = { id: 'components', api, header: { hidden: false } };
+    const dock = { getPanel: () => ({ group }) } as unknown as DockviewApi;
+    return { dock, api };
+  }
+
+  it('藏着的放出来：照藏之前拖成的宽度', () => {
+    const { dock, api } = componentsDock(false, 290);
+    sizeComponentsPanel(dock, 'expanded', 248);
+    expect(api.setVisible).toHaveBeenCalledWith(true);
+    expect(api.setSize).toHaveBeenCalledWith({ width: 290 });
+  });
+
+  it('藏之前是图标条的：放出来用记下的宽度', () => {
+    const { dock, api } = componentsDock(false, 32);
+    sizeComponentsPanel(dock, 'expanded', 248);
+    expect(api.setSize).toHaveBeenCalledWith({ width: 248 });
+  });
+
+  it('藏起来只藏，不改大小', () => {
+    const { dock, api } = componentsDock(true, 248);
+    sizeComponentsPanel(dock, 'hidden', 248);
+    expect(api.setVisible).toHaveBeenCalledWith(false);
+    expect(api.setSize).not.toHaveBeenCalled();
   });
 });

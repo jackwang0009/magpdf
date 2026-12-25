@@ -143,6 +143,7 @@ function expected(fill, stroke, lineWidth, dash, opacity = 1) {
     ...(fill ? { fill: COLORS[fill] } : {}),
     ...(stroke ? { stroke: COLORS[stroke], lineWidth, dash } : {}),
     opacity,
+    blendMode: 'normal',
   };
 }
 

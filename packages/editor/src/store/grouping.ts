@@ -260,13 +260,16 @@ export function lockState(
   const engine = Boolean(editor?.setMeta);
   const objects = targetObjects(doc, target);
   if ('group' in target) return groupLockState(doc, objects, target.group.id, session, engine);
-  const states = objects.map((each) => objectLockState(doc, each, session, engine));
+  return combinedLockState(objects.map((each) => objectLockState(doc, each, session, engine)));
+}
+
+/** 几个对象合起来的一把锁：都锁着才算锁着，有一个点不了就点不了。 */
+export function combinedLockState(states: readonly LockState[]): LockState {
+  const blocked = states.find((state) => state.blocked)?.blocked;
   return {
     locked: states.length > 0 && states.every((state) => state.locked),
     sessionOnly: states.some((state) => state.sessionOnly),
-    ...(states.find((state) => state.blocked)?.blocked
-      ? { blocked: states.find((state) => state.blocked)!.blocked! }
-      : {}),
+    ...(blocked ? { blocked } : {}),
   };
 }
 

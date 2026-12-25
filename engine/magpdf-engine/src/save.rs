@@ -31,6 +31,8 @@
 //!
 //! PDFium 生成内容流时把没有对象记着的图形状态从页面资源里删掉，以前生成的流开头设默认状态的那一句可能还写着它的
 //! 名字。这次会话里改过内容的页缺的补回去（[`restore_states`]）。
+//!
+//! 设为不打印的对象，最后包进打印时关闭的图层（[`hide_from_print`]）：PDFium 的接口写不了这种标记内容。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
@@ -41,6 +43,7 @@ use magpdf_content::PdfDocument;
 use magpdf_content::content::Content;
 use magpdf_content::content::inline::handle_begin_image;
 use magpdf_content::content::parser::{Element, StreamParser, name_decode};
+use magpdf_content::pdf::noprint::{self, NoPrintError};
 use magpdf_content::pdf::object::{PdfDict, PdfObject};
 use magpdf_content::pdf::overlay::{OverlayLayerError, register};
 use magpdf_content::pdf::pages::walk_pages;
@@ -106,6 +109,9 @@ pub enum SaveError {
     /// 套打底图的图层没能登记进文件（[`register`]），说明是给开发看的。
     #[error("套打图层写不进文件：{0}")]
     Layers(#[from] OverlayLayerError),
+    /// 设为不打印的对象没能包进图层（[`hide_from_print`]）。
+    #[error("不打印的设置写不进文件：{0}")]
+    NoPrint(#[from] NoPrintError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -126,6 +132,8 @@ pub struct PageEdits<'a> {
     pub order: Option<&'a [usize]>,
     /// 改过内容的页。
     pub touched: &'a BTreeSet<usize>,
+    /// 可能带着不打印标记的页。
+    pub no_print: &'a BTreeSet<usize>,
 }
 
 /// 把文档完整重写成一份新文件的字节（见本模块开头）。`merge`：并起定义副本（`None` 不并）。
@@ -139,7 +147,7 @@ pub fn full_save(
     if doc.signature_count() > 0 {
         return Err(SaveError::Signed);
     }
-    let written = written_in_order(doc, edits, merge)?;
+    let written = written_in_order(doc, edits, merge, password)?;
     let order = edits.order;
     // 旧式加密的密钥按 /ID 第一项算（修订 5、6 不用它）
     let identifier = doc
@@ -288,7 +296,7 @@ pub fn incremental_save(
     password: Option<&str>,
     repaired: Option<Repaired<'_>>,
 ) -> Result<Saved, SaveError> {
-    let written = written_in_order(doc, edits, merge)?;
+    let written = written_in_order(doc, edits, merge, password)?;
     let (bytes, appended, numbering) =
         append_changes(base, &written, numbering, repaired.as_ref(), edits)?;
     let opens = Document::load_shared(lib, Arc::clone(&bytes), password)
@@ -305,12 +313,13 @@ pub fn incremental_save(
     })
 }
 
-/// PDFium 完整存一份，补回删掉的默认图形状态；改过页序时按页序重写页树，再补登记套打底图的图层、并起定义的副本。
-/// 两种保存都从这里走。
+/// PDFium 完整存一份，补回删掉的默认图形状态；改过页序时按页序重写页树，再补登记套打底图的图层、并起定义的副本、
+/// 给不打印的内容套图层。两种保存都从这里走。
 fn written_in_order(
     doc: &Document<'_>,
     edits: PageEdits<'_>,
     merge: Option<Merge>,
+    password: Option<&str>,
 ) -> Result<Arc<Vec<u8>>, SaveError> {
     let written = Arc::new(doc.save_to_vec(SaveFlags::NO_INCREMENTAL)?);
     // 页序号是 PDFium 原来的，要赶在按页序重写页树之前
@@ -334,7 +343,55 @@ fn written_in_order(
             merge_color_spaces(&written, merge.first_new)
         }
     });
-    Ok(merged.map_or(written, Arc::new))
+    let written = merged.map_or(written, Arc::new);
+    // 页的序号换成写出的文件里的
+    let may_hide = |page: &usize| edits.touched.contains(page) || edits.no_print.contains(page);
+    let candidates = match edits.order {
+        Some(order) => (0..order.len())
+            .filter(|&at| may_hide(&order[at]))
+            .collect(),
+        None => edits.touched.union(edits.no_print).copied().collect(),
+    };
+    let hidden = hide_from_print(
+        &written,
+        &candidates,
+        !edits.no_print.is_empty(),
+        password.unwrap_or_default(),
+    )?;
+    Ok(hidden.map_or(written, Arc::new))
+}
+
+/// 带不打印标记的内容在写出来的字节里包进打印时关闭的图层（[`noprint`]），要改时返回新字节。`candidates` 是可能有
+/// 新记号的页（字节里的页序号）。会话里没有不打印的对象（`used` 为假）、字节里也没提到过我们的组时什么都不做：
+/// 一个字节不差，也不多花解析的时间。`password`：打开文件的口令。
+pub(crate) fn hide_from_print(
+    bytes: &Arc<Vec<u8>>,
+    candidates: &BTreeSet<usize>,
+    used: bool,
+    password: &str,
+) -> Result<Option<Vec<u8>>, NoPrintError> {
+    if !used && !noprint::mentioned(bytes) {
+        return Ok(None);
+    }
+    noprint::apply(bytes, candidates, password)
+}
+
+/// 任务进程拼出来的新文件（批量生成、拆分），`pages` 页：里面带不打印标记的内容和存盘一样套上图层。`used`：原来的
+/// 文件里有没有我们的组。
+pub(crate) fn hide_in_new(
+    bytes: Vec<u8>,
+    pages: usize,
+    used: bool,
+) -> Result<Vec<u8>, NoPrintError> {
+    let bytes = Arc::new(bytes);
+    let hidden = hide_from_print(&bytes, &(0..pages).collect(), used, "")?;
+    Ok(hidden.unwrap_or_else(|| Arc::unwrap_or_clone(bytes)))
+}
+
+/// 导出图片画页面快照之前用：不打印的内容按打印用途渲染时也画出来（屏幕上看到什么就导出什么）。没有这样的内容时
+/// 是 `None`。
+pub fn shown_in_print(bytes: &[u8]) -> Option<Vec<u8>> {
+    noprint::shown_in_print(bytes)
 }
 
 /// `pages` 里的页，内容里 `gs` 用到而页面资源里没有的图形状态补一个空字典。画出来和原来一样（阅读器遇到没有的

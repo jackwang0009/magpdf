@@ -15,12 +15,13 @@ use std::path::Path;
 use image::codecs::jpeg::{JpegEncoder, PixelDensity, PixelDensityUnit};
 use image::{ExtendedColorType, ImageError};
 use magpdf_engine::edit::visible_bounds;
+use magpdf_engine::print_forms;
 use magpdf_ipc::messages::{
     EXPORT_MAX_PIXELS, ExportFormat, RENDER_REGION_DPI_MAX, RENDER_REGION_DPI_MIN,
 };
 use pdfium_sys::{
-    Bitmap, Document, HiddenObjects, LayerFilter, Library, Page, PageSurface, PixelRect,
-    RenderFlags, render_rect_in_strips,
+    Annotation, Bitmap, Document, HiddenObjects, LayerFilter, Library, Page, PageSurface,
+    PixelRect, RenderFlags, draw_over_in_strips_view, render_rect_in_strips,
 };
 
 use crate::output_file::{explain, write_file};
@@ -79,6 +80,11 @@ type Area = [f32; 4];
 pub fn run(job: &Export<'_>, mut progress: impl FnMut(u32, u32)) -> Result<u32, String> {
     check(job)?;
     let bytes = std::fs::read(job.source).map_err(|error| format!("读不到要导出的页：{error}"))?;
+    // 设为不打印的对象照常导出：不画底图时按打印用途渲染，快照里那个图层改成打印时也显示
+    let bytes = match magpdf_engine::save::shown_in_print(&bytes) {
+        Some(shown) if !job.backdrop => shown,
+        _ => bytes,
+    };
     let lib = Library::init().map_err(|error| format!("PDFium 没能启动：{error}"))?;
     let doc = Document::load_bytes(&lib, bytes, None)
         .map_err(|error| format!("要导出的页打不开：{error}"))?;
@@ -104,7 +110,7 @@ pub fn run(job: &Export<'_>, mut progress: impl FnMut(u32, u32)) -> Result<u32, 
     let replace = count == 1;
     for (index, (plan, file)) in plans.iter().zip(job.files).enumerate() {
         let target = Path::new(file);
-        let mut bitmap = draw(job, &doc, index, plan)?;
+        let mut bitmap = draw(job, &lib, &doc, index, plan)?;
         write_file(target, replace, |out| encode(job, &mut bitmap, out)).map_err(|error| {
             let name = target.file_name().unwrap_or_default().to_string_lossy();
             let written = if index > 0 {
@@ -351,6 +357,7 @@ fn too_big(label: &str, format: ExportFormat, rect: PixelRect, best: Option<u32>
 /// 画第 `index` 页。
 fn draw(
     job: &Export<'_>,
+    lib: &Library,
     doc: &Document<'_>,
     index: usize,
     plan: &PagePlan,
@@ -380,7 +387,7 @@ fn draw(
     } else {
         WHITE
     };
-    let bitmap = render_rect_in_strips(
+    let mut bitmap = render_rect_in_strips(
         &page,
         plan.surface,
         plan.rect,
@@ -388,9 +395,39 @@ fn draw(
         background,
         STRIP_PIXELS,
     )
-    .map_err(failed);
+    .map_err(failed)?;
     drop(hidden);
-    bitmap
+    // 表单域画在页面上面，和画布一样按屏幕的规矩（隐藏的不画，不看“打印”标志）；只导出选中的对象时和别的批注
+    // 一样不画
+    if job.only.is_none() && page.annotations().iter().any(Annotation::shown_on_screen) {
+        draw_forms(lib, doc, index, &mut bitmap, plan, flags)
+            .map_err(|error| format!("第 {} 页的表单域画不出来：{error}", index + 1))?;
+    }
+    Ok(bitmap)
+}
+
+/// 把第 `index` 页的表单域叠到画好的这一张上。图层的取舍跟页面内容一样（`flags`）。
+fn draw_forms(
+    lib: &Library,
+    doc: &Document<'_>,
+    index: usize,
+    bitmap: &mut Bitmap,
+    plan: &PagePlan,
+    flags: RenderFlags,
+) -> magpdf_engine::edit::Result<()> {
+    let Some(bytes) = print_forms::screen_layer(lib, doc, index)? else {
+        return Ok(());
+    };
+    let layer =
+        Document::load_bytes(lib, bytes, None).map_err(magpdf_engine::edit::EditError::Source)?;
+    let page = layer.load_page(0)?;
+    Ok(draw_over_in_strips_view(
+        bitmap,
+        &page,
+        plan.surface,
+        (plan.rect.x, plan.rect.y),
+        flags,
+    )?)
 }
 
 /// 位图（BGRA）按格式编码写出去。像素就地换成要写的排列，不另开一大块内存。

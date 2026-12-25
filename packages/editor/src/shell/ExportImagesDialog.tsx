@@ -280,6 +280,13 @@ export function ExportImagesDialog({
                               scope.kind === 'pages' &&
                               scope.selected.length < 2)
                           }
+                          title={
+                            choice === 'selected' &&
+                            scope.kind === 'pages' &&
+                            scope.selected.length < 2
+                              ? t.print.selectedNeedsTwo
+                              : undefined
+                          }
                           onChange={() => {
                             change(() => setRange(choice));
                             if (choice === 'custom') rangeInput.current?.focus();

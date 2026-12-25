@@ -168,9 +168,13 @@ impl Session<'_> {
                 group.as_deref(),
                 meta.name.as_deref(),
                 meta.locked,
+                meta.no_print,
             )
         })?;
         log.absorb(local);
+        if meta.no_print {
+            self.hides_on(page);
+        }
         Ok(done)
     }
 }

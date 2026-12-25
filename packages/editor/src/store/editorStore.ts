@@ -123,6 +123,8 @@ export interface DocumentState {
    * 就没有了。什么能做、什么不能做见 `store/pageAccess`。
    */
   readonly permissions?: DocPermissions;
+  /** 文件里有能填的表单域（`DocInfo.formFields`）：打印对话框的“仅表单域内容”照它亮 */
+  readonly formFields?: boolean;
   /**
    * 开着的就是模板本身（“编辑模板”，`DocInfo.template`，主进程按路径认出来的）：标签页带“模板”小标签、页面顶部有提示、
    * 保存写“模板已更新”。另存为到别处之后就没有了。
@@ -325,6 +327,8 @@ export interface EditorState {
   readonly panelsHidden: boolean;
   /** 折叠到右侧图标条里的面板 */
   readonly collapsedPanels: readonly PanelId[];
+  /** 现在停靠着的工具面板（含藏着的组件面板）：“窗口”菜单里打勾用，工作台跟着停靠布局写 */
+  readonly openPanels: readonly PanelId[];
   /** 在组件面板里点了、等着在页面上点一下放下去的组件；没有时为 null */
   readonly placing: Placement | null;
   /**
@@ -396,6 +400,8 @@ export interface EditorState {
   groupObjects(id: string, objectIds: readonly string[]): void;
   ungroupObjects(id: string, objectIds: readonly string[]): void;
   setObjectName(id: string, target: MetaTarget, name: string): void;
+  /** 模拟文档的设为不打印、恢复打印（见 `store/noPrint`） */
+  setNoPrint(id: string, objectIds: readonly string[], noPrint: boolean): void;
   moveObjects(id: string, ids: readonly string[], dx: number, dy: number): void;
   resizeObjects(id: string, rects: ReadonlyMap<string, Rect>): void;
   /** 对齐、分布（模拟文档）：各个对象挪各自的量，记一条历史 */
@@ -450,6 +456,8 @@ export interface EditorState {
   ): void;
   /** 记下开着的是不是模板本身（见 `DocumentState.template`）；不是给 undefined。 */
   setTemplate(id: string, template: DocTemplate | undefined): void;
+  /** 记下文件里有没有能填的表单域（打开、引擎重启后重新载入时照 `DocInfo` 写） */
+  setFormFields(id: string, formFields: boolean): void;
   /** 弹密码框要权限密码；已经开着一个时不理（连着点不会弹两个）。 */
   requestPermission(request: PermissionRequest): void;
   /** 密码框关了（输对了、取消了）。 */
@@ -573,6 +581,7 @@ export interface EditorState {
   setComponentGroupOpen(category: ComponentCategory, open: boolean): void;
   togglePanelsHidden(): void;
   setCollapsedPanels(panels: readonly PanelId[]): void;
+  setOpenPanels(panels: readonly PanelId[]): void;
 }
 
 export const DEFAULT_TOOL_OPTIONS: ToolOptions = {
@@ -673,6 +682,7 @@ export function createEditorStore(): EditorStore {
       componentGroupsOpen: {},
       panelsHidden: false,
       collapsedPanels: STARTER_PANELS,
+      openPanels: [],
       placing: null,
       statusMessage: null,
       runningJob: null,
@@ -865,6 +875,11 @@ export function createEditorStore(): EditorStore {
         );
       },
 
+      setNoPrint(id, objectIds, noPrint) {
+        const label = noPrint ? t.history.noPrint : t.history.restorePrint;
+        editObjects(id, objectIds, label, metaPatcher({ ids: objectIds }, { noPrint }));
+      },
+
       moveObjects(id, ids, dx, dy) {
         if (ids.length === 0 || (dx === 0 && dy === 0)) return;
         editObjects(id, ids, format(t.history.move, { n: ids.length }), (object) => ({
@@ -1042,6 +1057,14 @@ export function createEditorStore(): EditorStore {
             ...(protection.encrypted ? { encrypted: true } : {}),
             ...(protection.permissions ? { permissions: protection.permissions } : {}),
           };
+        });
+      },
+
+      setFormFields(id, formFields) {
+        if ((get().documents[id]?.formFields === true) === formFields) return;
+        updateDocument(id, (doc) => {
+          const { formFields: _formFields, ...rest } = doc;
+          return formFields ? { ...rest, formFields: true } : rest;
         });
       },
 
@@ -1597,6 +1620,10 @@ export function createEditorStore(): EditorStore {
 
       setCollapsedPanels(panels) {
         if (!sameIds(get().collapsedPanels, panels)) set({ collapsedPanels: [...panels] });
+      },
+
+      setOpenPanels(panels) {
+        if (!sameIds(get().openPanels, panels)) set({ openPanels: [...panels] });
       },
     };
   });

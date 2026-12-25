@@ -196,6 +196,127 @@ pub fn render_with_matrix(
     Ok(Bitmap::new(width, height, data.0, data.1))
 }
 
+/// 把 `page` 照 [`render_rect`] 的取景叠画到画好的 `bitmap` 上，不填底色：`bitmap` 是整页上左上角在 `origin` 的那一块
+/// （BGRA、自顶向下），尺寸就是位图的尺寸。给画好的页面上叠表单域用（另一份页面，尺寸和旋转要和原页一样）。
+pub fn draw_over(
+    bitmap: &mut Bitmap,
+    page: &Page<'_>,
+    surface: PageSurface,
+    origin: (u32, u32),
+    flags: RenderFlags,
+) -> Result<()> {
+    let (x, y) = negated(origin)?;
+    let (sw, sh) = c_size(surface.width, surface.height)?;
+    with_bitmap_over(bitmap, |target| {
+        // SAFETY: target 盖在位图的缓冲区上，page 有效；整页画在 (x, y)–(x+sw, y+sh) 上，出了位图的部分裁掉；
+        // flags 为 PDFium 定义的位组合。
+        unsafe {
+            raw::FPDF_RenderPageBitmap(
+                target,
+                page.raw_handle(),
+                x,
+                y,
+                sw,
+                sh,
+                0,
+                flags.0 as c_int,
+            );
+        }
+    })
+}
+
+/// 同 [`draw_over`]，取景照 [`render_rect_in_strips`]（按矩阵画），导出图片叠表单域用。
+pub fn draw_over_in_strips_view(
+    bitmap: &mut Bitmap,
+    page: &Page<'_>,
+    surface: PageSurface,
+    origin: (u32, u32),
+    flags: RenderFlags,
+) -> Result<()> {
+    let matrix = strips_matrix(page, surface, origin)?;
+    let clip = raw::FS_RECTF {
+        left: 0.0,
+        top: 0.0,
+        right: bitmap.width() as f32,
+        bottom: bitmap.height() as f32,
+    };
+    with_bitmap_over(bitmap, |target| {
+        // SAFETY: target 盖在位图的缓冲区上，page 有效；matrix、clip 在调用期间有效，clip 是整张位图；
+        // flags 为 PDFium 定义的位组合。
+        unsafe {
+            raw::FPDF_RenderPageBitmapWithMatrix(
+                target,
+                page.raw_handle(),
+                &raw const matrix,
+                &raw const clip,
+                flags.0 as c_int,
+            );
+        }
+    })
+}
+
+/// 在位图自己的缓冲区上开一张 PDFium 位图给 `draw` 画，画完销毁（缓冲区不受影响）。
+fn with_bitmap_over(bitmap: &mut Bitmap, draw: impl FnOnce(raw::FPDF_BITMAP)) -> Result<()> {
+    let (width, height) = (bitmap.width(), bitmap.height());
+    let (w, h) = c_size(width, height)?;
+    let stride =
+        c_int::try_from(bitmap.stride()).map_err(|_| Error::InvalidSize { width, height })?;
+    let format = c_int::try_from(raw::FPDFBitmap_BGRA).unwrap_or(4);
+    let data = bitmap.bgra_mut();
+    // SAFETY: Bitmap 保证缓冲区至少 stride * height 字节；在 PDFium 位图销毁之前只经由它访问，也不会移动。
+    let target =
+        unsafe { raw::FPDFBitmap_CreateEx(w, h, format, data.as_mut_ptr().cast(), stride) };
+    if target.is_null() {
+        return Err(Error::Bitmap { width, height });
+    }
+    draw(target);
+    // SAFETY: target 是上面建的，只销毁一次；外部缓冲区不会被释放。
+    unsafe { raw::FPDFBitmap_Destroy(target) };
+    Ok(())
+}
+
+/// 正的尺寸换成 PDFium 要的整数。
+fn c_size(width: u32, height: u32) -> Result<(c_int, c_int)> {
+    match (c_int::try_from(width), c_int::try_from(height)) {
+        (Ok(w), Ok(h)) if w > 0 && h > 0 => Ok((w, h)),
+        _ => Err(Error::InvalidSize { width, height }),
+    }
+}
+
+/// 整页左上角在位图里的位置：瓦片从整页的 (x, y) 开始，整页就往左上方挪 (x, y)。
+fn negated((x, y): (u32, u32)) -> Result<(c_int, c_int)> {
+    match (c_int::try_from(x), c_int::try_from(y)) {
+        (Ok(x), Ok(y)) => Ok((-x, -y)),
+        _ => Err(Error::InvalidSize {
+            width: x,
+            height: y,
+        }),
+    }
+}
+
+/// 分条画（和叠画）用的矩阵：整页铺满 `surface` 那么大的像素网格（和瓦片一样），再把 `origin` 挪到位图的左上角。
+fn strips_matrix(
+    page: &Page<'_>,
+    surface: PageSurface,
+    (x, y): (u32, u32),
+) -> Result<raw::FS_MATRIX> {
+    let (page_width, page_height) = (page.width(), page.height());
+    if !(page_width > 0.0 && page_height > 0.0 && surface.width > 0 && surface.height > 0) {
+        return Err(Error::InvalidSize {
+            width: surface.width,
+            height: surface.height,
+        });
+    }
+    Ok(raw::FS_MATRIX {
+        a: surface.width as f32 / page_width,
+        b: 0.0,
+        c: 0.0,
+        d: surface.height as f32 / page_height,
+        e: -(x as f32),
+        f: -(y as f32),
+    })
+}
+
 /// 分条画时每一条上下最多多画的行数，见 [`render_rect_in_strips`]。
 const STRIP_MARGIN: u32 = 64;
 
@@ -239,22 +360,7 @@ pub fn render_rect_in_strips(
     let len = stride
         .checked_mul(usize::try_from(height).map_err(|_| invalid())?)
         .ok_or_else(too_big)?;
-    let (page_width, page_height) = (page.width(), page.height());
-    if !(page_width > 0.0 && page_height > 0.0 && surface.width > 0 && surface.height > 0) {
-        return Err(Error::InvalidSize {
-            width: surface.width,
-            height: surface.height,
-        });
-    }
-    // 整页铺满 surface 那么大的像素网格（和瓦片一样），再把要的这一块挪到位图的左上角
-    let matrix = raw::FS_MATRIX {
-        a: surface.width as f32 / page_width,
-        b: 0.0,
-        c: 0.0,
-        d: surface.height as f32 / page_height,
-        e: -(x as f32),
-        f: -(y as f32),
-    };
+    let matrix = strips_matrix(page, surface, (x, y))?;
 
     // 位图的内存自己分配：PDFium 直接画在里面，画完原样交出去，不用再拷一份。分不出来要报错，不能让进程崩掉。
     let mut data: Vec<u8> = Vec::new();

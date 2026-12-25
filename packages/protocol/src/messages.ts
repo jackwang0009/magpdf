@@ -16,6 +16,7 @@ export type { BatchPreviewRow } from './generated/BatchPreviewRow';
 export type { BatchProblem } from './generated/BatchProblem';
 export type { BenchEngineParams } from './generated/BenchEngineParams';
 export type { BenchEngineResult } from './generated/BenchEngineResult';
+export type { BlendMode } from './generated/BlendMode';
 export type { Check } from './generated/Check';
 export type { CheckedBarcode } from './generated/CheckedBarcode';
 export type { CheckboxParams } from './generated/CheckboxParams';

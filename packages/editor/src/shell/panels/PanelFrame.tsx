@@ -1,5 +1,5 @@
-import type { KeyboardEventHandler, ReactNode } from 'react';
-import { Icon, IconButton } from '@magpdf/ui';
+import type { KeyboardEventHandler, MouseEventHandler, ReactNode, Ref } from 'react';
+import { Icon } from '@magpdf/ui';
 import type { IconName } from '@magpdf/ui';
 import { t } from '../../i18n';
 
@@ -76,6 +76,31 @@ export function PanelSearch({
   );
 }
 
-export function PanelMenuButton() {
-  return <IconButton icon="menu" small label={t.panelActions.menu} disabled />;
+/** 面板标题上的“面板菜单”按钮：点开面板的菜单。 */
+export function PanelMenuButton({
+  ref,
+  open,
+  disabled,
+  onClick,
+}: {
+  readonly ref?: Ref<HTMLButtonElement>;
+  readonly open: boolean;
+  readonly disabled?: boolean;
+  readonly onClick: MouseEventHandler<HTMLButtonElement>;
+}) {
+  return (
+    <button
+      ref={ref}
+      type="button"
+      className="mg-ibtn mg-ibtn-sm"
+      title={t.panelActions.menu}
+      aria-label={t.panelActions.menu}
+      aria-haspopup="menu"
+      aria-expanded={open}
+      disabled={disabled}
+      onClick={onClick}
+    >
+      <Icon name="menu" />
+    </button>
+  );
 }

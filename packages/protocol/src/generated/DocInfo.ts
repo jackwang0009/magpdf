@@ -29,4 +29,12 @@ permissions?: DocPermissions,
 /**
  * 开着的是模板本身（“编辑模板”）：主进程按路径认出来填上，引擎从不填。不是模板时省略。
  */
-template?: DocTemplate, };
+template?: DocTemplate, 
+/**
+ * 文件带着无障碍标签（目录里有 `/StructTreeRoot`）：改了对象以后标签可能对不上，存盘时界面说一声。没有时省略。
+ */
+tagged?: boolean, 
+/**
+ * 文件里有能填的表单域（打印对话框的“仅表单域内容”照它亮）。没有时省略。
+ */
+formFields?: boolean, };

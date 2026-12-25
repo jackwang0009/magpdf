@@ -12,6 +12,8 @@ export interface ContextMenuProps {
   readonly label: string;
   /** 打开菜单的那个元素：按 Esc 关菜单时焦点回到它 */
   readonly opener: HTMLElement | null;
+  /** 开关菜单的按钮：点它不在这里关（按钮自己管开、合），其余同 {@link opener} */
+  readonly toggle?: HTMLElement | null;
   readonly onClose: () => void;
   readonly className?: string;
   /**
@@ -61,6 +63,7 @@ export function ContextMenu({
   y,
   label,
   opener,
+  toggle,
   onClose,
   className,
   container,
@@ -68,8 +71,10 @@ export function ContextMenu({
 }: ContextMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null);
   const close = useRef(onClose);
+  const toggleRef = useRef(toggle);
   useLayoutEffect(() => {
     close.current = onClose;
+    toggleRef.current = toggle;
   });
 
   useLayoutEffect(() => {
@@ -87,7 +92,10 @@ export function ContextMenu({
   useEffect(() => {
     const dismiss = () => close.current();
     const onPointerDown = (event: PointerEvent) => {
-      if (event.target instanceof Node && menuRef.current?.contains(event.target)) return;
+      if (event.target instanceof Node) {
+        if (menuRef.current?.contains(event.target)) return;
+        if (toggleRef.current?.contains(event.target)) return;
+      }
       dismiss();
     };
     // 菜单自己里面能滚（光标下的对象多的时候），那不算

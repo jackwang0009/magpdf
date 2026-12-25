@@ -19,7 +19,7 @@ type Tab = 'general' | 'edit' | 'ocr' | 'templates' | 'print' | 'shortcuts';
 const INTERVALS = [30, 60, 120, 300, 600, 1800, 3600];
 
 /**
- * 偏好设置（《交互设计》6.8，Ctrl+K）。做有功能撑着的几页：「常规」（界面灰度，打开时在这页）、「编辑」（历史记录
+ * 偏好设置（《交互设计》6.8，Ctrl+K）。做有功能撑着的几页：「常规」（单位、启动页开关、界面灰度，打开时在这页）、「编辑」（历史记录
  * 步数、恢复文件间隔、微移步长、网格间距和细分）、「识别」（打开扫描件时自动识别、保存时写入文字层、清空识别缓存）、
  * 「模板」（共享模板文件夹，宿主能管理模板时才有）、「打印」（各台打印机的偏移，宿主给得出记录时才有）和「快捷键」。
  * 改完点「确定」一起存，「取消」或 Esc 什么也不改（试看的灰度换回去；快捷键页正在等按键时 Esc 只取消那一下）；
@@ -53,6 +53,8 @@ export function PreferencesDialog({
   const dialog = useRef<HTMLDialogElement>(null);
   const [tab, setTab] = useState<Tab>('general');
   const [theme, setTheme] = useState(settings.theme);
+  const [unit, setUnit] = useState(settings.unit);
+  const [startPage, setStartPage] = useState(settings.startPage);
   const [shortcuts, setShortcuts] = useState<ShortcutSettings>(settings.shortcuts);
   // 快捷键页正在等按键时放着“取消它”的函数
   const cancelCapture = useRef<(() => void) | null>(null);
@@ -95,6 +97,8 @@ export function PreferencesDialog({
       ocrAutoStart: autoStart,
       ocrWriteOnSave: writeOnSave,
       theme,
+      unit,
+      startPage,
       // 没改过的用原来那一份（下面按是不是同一个值挑出改过的）
       shortcuts: sameShortcuts(shortcuts, settings.shortcuts) ? settings.shortcuts : shortcuts,
     };
@@ -188,11 +192,15 @@ export function PreferencesDialog({
             {tab === 'general' ? (
               <GeneralSettings
                 theme={theme}
+                unit={unit}
+                startPage={startPage}
                 disabled={busy}
                 onChange={(next) => {
                   setTheme(next);
                   onPreviewTheme?.(next);
                 }}
+                onUnitChange={setUnit}
+                onStartPageChange={setStartPage}
               />
             ) : tab === 'print' && printerMemory ? (
               <PrinterSettings host={printerMemory} />
@@ -274,6 +282,7 @@ export function PreferencesDialog({
                 onChange={setShortcuts}
                 disabled={busy}
                 cancelRef={cancelCapture}
+                files={shortcutFiles(host)}
               />
             ) : (
               <>
@@ -324,6 +333,12 @@ export function PreferencesDialog({
       </form>
     </dialog>
   );
+}
+
+/** 宿主能导入、导出快捷键时（桌面应用）给“快捷键”页。 */
+function shortcutFiles(host: SettingsHost) {
+  const { exportShortcuts, importShortcuts } = host;
+  return exportShortcuts && importShortcuts ? { exportShortcuts, importShortcuts } : undefined;
 }
 
 /** 两份快捷键记录一样不一样（键的先后不算）。 */

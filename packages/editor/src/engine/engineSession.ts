@@ -544,12 +544,15 @@ export interface PasswordCommands {
 
 /** 任务是怎么结束的：做完了、取消了、没做成（原因可以直接显示）。 */
 type JobEnd =
-  | { readonly kind: 'done'; readonly optimized?: OptimizeOutcome }
+  | { readonly kind: 'done'; readonly optimized?: OptimizeOutcome; readonly file?: string }
   | { readonly kind: 'cancelled' }
   | { readonly kind: 'failed'; readonly message: string };
 
 /** 起了的优化保存任务：做完时要说的文件名，和这次顺带写了识别文字层的页数、没写成的那一句。 */
 interface Optimization {
+  readonly documentId: string;
+  /** 开始优化保存时文档改过没有（带无障碍标签的要说一声） */
+  readonly changed: boolean;
   readonly name: string;
   readonly layers: number;
   readonly skipped: string | null;
@@ -609,6 +612,10 @@ interface EngineDocument {
   title: string;
   /** 新建草稿第一次保存要选位置。 */
   draft: boolean;
+  /** 文件带着无障碍标签（`DocInfo.tagged`） */
+  tagged: boolean;
+  /** 存盘时“标签可能不完整”说过了（每次打开只说一次） */
+  taggedNoted: boolean;
   /** 引擎里的文档编号；引擎重启期间是 null */
   docId: number | null;
   /** 引擎里这份文档的版本号（界面知道的最新值），修改命令的 `baseVersion` 用它 */
@@ -1116,6 +1123,8 @@ export class EngineSession implements EditorHost {
           }
           // 存的是模板本身（路径没变）：说“模板已更新”
           const template = this.store.getState().documents[documentId]?.template;
+          // 打开以来改过对象或页面（从自动备份恢复、还没保存的也算）：带无障碍标签的要说一声
+          const unsaved = this.store.getState().documents[documentId]?.snapshot.dirty === true;
           const pathBefore = document.path;
           // 保存时自动写入文字层（方案 6.2 第 5 步）：另存为时等用户选好了地方再写，取消了就不写
           let layers = 0;
@@ -1143,13 +1152,11 @@ export class EngineSession implements EditorHost {
                 ? format(t.host.savedWithLayers, { name: result.title, n: layers })
                 : format(t.host.saved, { name: result.title });
           const { setStatusMessage } = this.store.getState();
-          if (skipped === null) setStatusMessage(done);
-          else {
-            setStatusMessage(
-              format(t.host.savedLayersSkipped, { saved: done, skipped }),
-              'warning',
-            );
-          }
+          const text =
+            skipped === null ? done : format(t.host.savedLayersSkipped, { saved: done, skipped });
+          const message = this.withTaggedNote(document, text, unsaved || document.version > 0);
+          if (skipped === null) setStatusMessage(message);
+          else setStatusMessage(message, 'warning');
         } catch (error) {
           const reason =
             isRpcError(error) && error.code === ERROR_CODE.E_SIGNED_FULL_SAVE
@@ -1161,6 +1168,15 @@ export class EngineSession implements EditorHost {
         }
       });
     });
+  }
+
+  /**
+   * 带无障碍标签的文档改过对象或页面以后第一次存成了：状态栏那句后面接“标签可能不完整”（每次打开只说一次）。
+   */
+  private withTaggedNote(document: EngineDocument, message: string, changed: boolean): string {
+    if (!document.tagged || document.taggedNoted || !changed) return message;
+    document.taggedNoted = true;
+    return format(t.host.savedTagged, { saved: message });
   }
 
   /**
@@ -2329,6 +2345,7 @@ export class EngineSession implements EditorHost {
         try {
           const docId = document.docId;
           if (docId === null) throw new Error(t.optimize.unavailable);
+          const unsaved = this.store.getState().documents[documentId]?.snapshot.dirty === true;
           // 和另存为一样：用户选好了地方才写文字层，取消了就什么都不改
           let layers = 0;
           let skipped: string | null = null;
@@ -2338,7 +2355,9 @@ export class EngineSession implements EditorHost {
           // 用户在选位置那一步取消了
           if (!job) return;
           started = true;
-          this.trackOptimize(job, { layers, skipped }, document.pages.length);
+          const changed = unsaved || document.version > 0;
+          const written = { documentId, changed, layers, skipped };
+          this.trackOptimize(job, written, document.pages.length);
         } catch (error) {
           this.notify('error', optimizeFailure(error));
         } finally {
@@ -2354,7 +2373,7 @@ export class EngineSession implements EditorHost {
    */
   private trackOptimize(
     job: OptimizeStarted,
-    written: Pick<Optimization, 'layers' | 'skipped'>,
+    written: Omit<Optimization, 'name'>,
     pages: number,
   ): void {
     const optimization = { name: job.name, ...written };
@@ -2369,7 +2388,7 @@ export class EngineSession implements EditorHost {
    * 没写进去时，用“要注意”的色调。
    */
   private reportOptimized(
-    { name, layers, skipped }: Optimization,
+    { documentId, changed, name, layers, skipped }: Optimization,
     outcome: OptimizeOutcome | undefined,
   ): void {
     let text: string;
@@ -2386,6 +2405,8 @@ export class EngineSession implements EditorHost {
     const fallback = outcome?.fallback === true;
     if (fallback) text += t.optimize.fallback;
     if (skipped !== null) text = format(t.host.savedLayersSkipped, { saved: text, skipped });
+    const document = this.documents.get(documentId);
+    if (document) text = this.withTaggedNote(document, text, changed);
     const warning = fallback || skipped !== null;
     this.store.getState().setStatusMessage(text, warning ? 'warning' : undefined);
   }
@@ -2409,8 +2430,9 @@ export class EngineSession implements EditorHost {
           return;
         }
         if (end.kind === 'done') {
+          // 打到文件的：名字照实际写出来的说（用户可能另起了名字）
           const message = toFile
-            ? format(t.host.saved, { name: t.print.calibration.fileName })
+            ? format(t.host.saved, { name: end.file ?? t.print.calibration.fileName })
             : t.print.calibration.sent;
           this.store.getState().setStatusMessage(message);
         }
@@ -2438,7 +2460,7 @@ export class EngineSession implements EditorHost {
     this.store.getState().setRunningJob({ ...job, done: progress.done, total: progress.total });
   }
 
-  /** 导出做完的提示旁边的“打开文件夹”；主进程没有这条路时没有。 */
+  /** 导出、打到文件做完的提示旁边的“打开文件夹”；主进程没有这条路时没有。 */
   private revealAction(jobId: number): StatusAction | undefined {
     const reveal = this.revealExport;
     if (!reveal) return undefined;
@@ -2729,6 +2751,8 @@ export class EngineSession implements EditorHost {
       path: info.path,
       title: info.title,
       draft: info.draft === true,
+      tagged: info.tagged === true,
+      taggedNoted: false,
       docId: info.docId,
       version: snapshot.version,
       pages: pagesOf(snapshot),
@@ -2760,6 +2784,7 @@ export class EngineSession implements EditorHost {
     this.noteChecked(document, snapshot.pages);
     this.store.getState().setProtection(id, info);
     this.store.getState().setTemplate(id, info.template);
+    this.store.getState().setFormFields(id, info.formFields === true);
     this.ensureAround(document, 0);
     // 界面重新加载时，引擎里的文档可能已经改过几步
     if (snapshot.version > 0) this.refreshHistory(document);
@@ -2954,6 +2979,19 @@ export class EngineSession implements EditorHost {
     }
   }
 
+  /** 第 `index` 页有几个设为不打印的对象：列过对象的页直接数快照，没列过的问引擎一次（不放进快照）。 */
+  private async countNoPrint(document: EngineDocument, index: number): Promise<number> {
+    const page = document.pages[index];
+    const docId = document.docId;
+    if (!page || docId === null) return 0;
+    if (page.loaded) {
+      const listed = this.store.getState().documents[document.id]?.snapshot.pages[index];
+      return listed?.objects.filter((object) => object.noPrint).length ?? 0;
+    }
+    const summaries = await this.listObjects(docId, page.pageId);
+    return summaries.filter((summary) => summary.noPrint).length;
+  }
+
   /**
    * 页面的摆法和上次取到的不一样了（旋转、裁剪）：这一页的参考线按新旧矩阵换算，跟着页面内容走。
    */
@@ -3134,6 +3172,11 @@ export class EngineSession implements EditorHost {
         if (!document) feedback?.failed(t.host.cannotEdit);
         else this.setPathStyle(document, objectIds, patch, feedback);
       },
+      setBlendMode: (objectIds, blendMode, feedback) => {
+        const document = this.documents.get(id);
+        if (!document) feedback?.failed(t.host.cannotEdit);
+        else this.setStyle(document, objectIds, { blendMode }, feedback);
+      },
       listFonts: () => this.systemFonts(),
       documentFonts: (pages) => this.documentFonts(id, pages),
       checkFidelity: (pages) => this.checkFidelity(id, pages),
@@ -3181,6 +3224,10 @@ export class EngineSession implements EditorHost {
         const document = this.documents.get(id);
         if (!document) feedback?.failed(t.host.cannotEdit);
         else this.setMeta(document, target, patch, feedback);
+      },
+      countNoPrint: async (page) => {
+        const document = this.documents.get(id);
+        return document ? this.countNoPrint(document, page) : 0;
       },
       copyObjects: (objectIds, feedback) => {
         const document = this.documents.get(id);
@@ -4373,8 +4420,8 @@ export class EngineSession implements EditorHost {
   }
 
   /**
-   * 改名、锁定（`edit.setMeta`）。界面上先改（锁先变、名字先换），引擎不收时这一页按引擎的对象列表重新取，改回原样。
-   * 编组按页编号和组编号给引擎。
+   * 改名、锁定、设不打印（`edit.setMeta`）。界面上先改（锁先变、名字先换），引擎不收时这一页按引擎的对象列表重新取，
+   * 改回原样。编组按页编号和组编号给引擎。
    */
   private setMeta(
     document: EngineDocument,
@@ -4880,6 +4927,7 @@ export class EngineSession implements EditorHost {
       ...(style?.lineWidth != null ? { lineWidth: style.lineWidth } : {}),
       ...(style?.dash != null ? { dash: style.dash } : {}),
       ...(style?.opacity != null ? { opacity: style.opacity } : {}),
+      ...(style?.blendMode != null ? { blendMode: style.blendMode } : {}),
     }));
   }
 
@@ -4962,6 +5010,7 @@ export class EngineSession implements EditorHost {
   /**
    * 调整层级。只能叠加内容的页上一个也不发，新加的组件也一样：挪到原有对象下面就要重写原有的内容流。
    * 界面上不先改，引擎改了之后 `doc.changed` 到了重新取对象，新顺序随列表回来。
+   * “上移一层”“置顶”这几条什么也没挪（引擎回的版本号没变）时状态栏说一句已经到头了。
    */
   private reorder(document: EngineDocument, ids: readonly string[], target: ZOrderTarget): void {
     const targets = engineIds(ids);
@@ -4971,14 +5020,20 @@ export class EngineSession implements EditorHost {
     this.enqueue(
       document,
       [],
-      () =>
-        this.command(document, METHOD.EDIT_Z_ORDER, (docId, baseVersion) => {
+      async () => {
+        let base: number | undefined;
+        const result = await this.command(document, METHOD.EDIT_Z_ORDER, (docId, baseVersion) => {
+          base = baseVersion;
           const params: EditZOrderParams =
             typeof target === 'string'
               ? { docId, baseVersion, ids: targets, op: target }
               : { docId, baseVersion, ids: targets, op: 'index', index: target.index };
           return params;
-        }),
+        });
+        if (result.version !== base || typeof target !== 'string') return;
+        const top = target === 'front' || target === 'forward';
+        this.store.getState().setStatusMessage(top ? t.zOrder.atTop : t.zOrder.atBottom);
+      },
       undefined,
       pages,
     );
@@ -5276,13 +5331,15 @@ export class EngineSession implements EditorHost {
         break;
       case EVENT.JOB_DONE: {
         const done = event.params as JobDone;
-        const calibration = this.onJobEnded(done.jobId, {
+        const end: JobEnd = {
           kind: 'done',
           ...(done.optimized ? { optimized: done.optimized } : {}),
-        });
+          ...(done.file === undefined ? {} : { file: done.file }),
+        };
+        const calibration = this.onJobEnded(done.jobId, end);
         // 校准页做完了说它自己的那一句
         if (calibration) {
-          calibration.settle({ kind: 'done' });
+          calibration.settle(end);
           break;
         }
         // 优化保存也说自己的：文件名在开始任务的返回里，还没返回的话由它接着说（`trackOptimize`）
@@ -5298,9 +5355,15 @@ export class EngineSession implements EditorHost {
         });
         const info = done.document;
         if (!info) {
-          // 打印、导出没有新文档：状态栏说一声就够了，导出的旁边带“打开文件夹”
-          const action = done.kind === 'exportImages' ? this.revealAction(done.jobId) : undefined;
-          this.store.getState().setStatusMessage(message, undefined, action);
+          // 打印、导出没有新文档：状态栏说一声就够了；写出了文件的（导出、打到文件）旁边带“打开文件夹”
+          const file = done.kind === 'print' ? done.file : undefined;
+          const text =
+            file === undefined ? message : format(t.print.printedToFile, { file, n: done.pages });
+          const action =
+            done.kind === 'exportImages' || file !== undefined
+              ? this.revealAction(done.jobId)
+              : undefined;
+          this.store.getState().setStatusMessage(text, undefined, action);
           break;
         }
         this.adopt(info).then(
@@ -5423,7 +5486,8 @@ export class EngineSession implements EditorHost {
   /**
    * 页面本身变了（`doc.changed` 带着新的页面列表）：按页面编号把界面的页对上新的先后，删掉的页去掉，显示尺寸和
    * 保真校验状态换成新的。挪了位置的页换一个修订号（画布按位置缓存瓦片），上面对象的 id 跟着页序号换
-   * （{@link objectId}）；按页序号记的别的状态由 store 换过来（`remapPages`）。之后等这一版页面列表的放行。
+   * （{@link objectId}）；按页序号记的别的状态由 store 换过来（`remapPages`）。多出来的页（撤销删页、重做插页）
+   * 页面面板里选中它们（插页做完另外按结果选）。之后等这一版页面列表的放行。
    */
   private applyPages(document: EngineDocument, infos: readonly PageInfo[], version: number): void {
     if (version < document.pagesVersion) return;
@@ -5484,9 +5548,12 @@ export class EngineSession implements EditorHost {
       const moved = document.selectWhenListed.map(renamed);
       document.selectWhenListed = moved.every((id) => id !== null) ? moved : null;
     }
+    const added = ordered.flatMap((info, index) => (records.has(info.pageId) ? [] : [index]));
     this.store
       .getState()
       .remapPages(document.id, pages, (index) => moves.get(index) ?? null, renamed);
+    // 撤销删页：原来选中的顺延到了下一页上，改成选中找回来的那几页
+    if (added.length > 0) this.store.getState().setPageSelection(document.id, added);
     this.noteChecked(document, ordered);
     document.pagesVersion = version;
     this.releasePageWaiters(document);
@@ -5572,6 +5639,9 @@ export class EngineSession implements EditorHost {
         });
         this.store.getState().setProtection(document.id, match);
         this.store.getState().setTemplate(document.id, match.template);
+        this.store.getState().setFormFields(document.id, match.formFields === true);
+        // 还是同一次打开：说过的“标签可能不完整”不再说
+        document.tagged = match.tagged === true;
         // 新引擎的页面编号重新来过，结论也重新记
         this.store.getState().notePagesChecked(document.id, null);
         this.noteChecked(document, snapshot.pages);
@@ -5787,6 +5857,8 @@ function toPageObject(page: number, summary: ObjectSummary, display: Matrix): Pa
     ...(summary.added ? { added: true } : {}),
     ...(summary.ocrText ? { ocrText: true } : {}),
     ...(summary.backdrop ? { backdrop: true } : {}),
+    ...(summary.layer ? { layer: summary.layer } : {}),
+    ...(summary.noPrint ? { noPrint: true } : {}),
   };
 }
 

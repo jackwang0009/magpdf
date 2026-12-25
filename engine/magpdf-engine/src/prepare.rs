@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use magpdf_content::PdfDocument;
+use magpdf_content::pdf::facts::{self, CatalogFacts};
 use magpdf_content::pdf::pages::{PageInfo, mistyped_pages, walk_pages};
 use magpdf_content::pdf::repair::{self, Record};
 use magpdf_content::pdf::{IncrementalWriter, PdfObject};
@@ -41,6 +42,10 @@ pub(crate) struct Source {
     pub(crate) check_each: bool,
     /// 已经导出来看过的页。
     pub(crate) checked: BTreeSet<usize>,
+    /// 目录里看出来的几件事。加了密的读写层看不准，是 `None`（打开编辑时另看，见 [`decrypted_catalog`]）。
+    pub(crate) catalog: Option<CatalogFacts>,
+    /// 有图像、内容组自己带着 `/OC`（取对象的图层名要解内容流，见 [`crate::edit`] 的 `layers`）。
+    pub(crate) layered_xobjects: bool,
 }
 
 /// 打开磁盘上要编辑的文件：同 [`Document::load_file`]，加了密又缺 `/ID` 的先在内存里补上（磁盘上的文件不动）。
@@ -126,11 +131,19 @@ pub(crate) fn prepare<'lib>(lib: &'lib Library, doc: Document<'lib>) -> (Documen
         let broken = (0..doc.page_count()).any(|page| doc.page_size(page).is_err());
         (broken, scanned.join().ok().flatten())
     });
-    let Some((encrypted, borrowing)) = scanned else {
+    let Some(Scanned {
+        encrypted,
+        borrowing,
+        catalog,
+        layered_xobjects,
+    }) = scanned
+    else {
         source.check_each = true;
         source.read_only = broken;
         return (doc, source);
     };
+    source.catalog = catalog.filter(|_| !encrypted);
+    source.layered_xobjects = layered_xobjects;
     if encrypted {
         source.check_each = borrowing;
         source.read_only = broken;
@@ -168,10 +181,30 @@ pub(crate) fn prepare<'lib>(lib: &'lib Library, doc: Document<'lib>) -> (Documen
     (patched, source)
 }
 
-/// 读写层看一遍：加没加密，有没有借页面资源的内容组。读不了的是 `None`。
-fn scan(bytes: &Arc<Vec<u8>>) -> Option<(bool, bool)> {
+/// 读写层看一遍看到的。
+struct Scanned {
+    encrypted: bool,
+    /// 有借页面资源的内容组。
+    borrowing: bool,
+    catalog: Option<CatalogFacts>,
+    layered_xobjects: bool,
+}
+
+/// 读写层看一遍。读不了的是 `None`。
+fn scan(bytes: &Arc<Vec<u8>>) -> Option<Scanned> {
     let pdf = PdfDocument::load_shared(Arc::clone(bytes)).ok()?;
-    Some((pdf.encrypt.is_some(), repair::may_borrow(&pdf)))
+    Some(Scanned {
+        encrypted: pdf.encrypt.is_some(),
+        borrowing: repair::may_borrow(&pdf),
+        catalog: facts::catalog_facts(&pdf),
+        layered_xobjects: facts::has_layered_xobjects(&pdf),
+    })
+}
+
+/// 加了密的读写层解不开：让 PDFium 去掉加密存一份（只在内存里）再看目录。
+pub(crate) fn decrypted_catalog(doc: &Document<'_>) -> Option<CatalogFacts> {
+    let bytes = doc.save_to_vec(SaveFlags::REMOVE_SECURITY).ok()?;
+    facts::catalog_facts(&PdfDocument::load(bytes).ok()?)
 }
 
 fn still_mistyped(patched: &Document<'_>) -> bool {
@@ -181,19 +214,14 @@ fn still_mistyped(patched: &Document<'_>) -> bool {
 }
 
 /// 别的文件要插页进来之前同样补好。加了密的（不用密码就能打开）先让 PDFium 去掉加密存一份。返回要用的文档和
-/// 插进来以后不能改内容的页（那份文件里的页序号）。
-pub(crate) fn imported<'lib>(
-    lib: &'lib Library,
-    doc: Document<'lib>,
-) -> (Document<'lib>, BTreeSet<usize>) {
+/// 记录；记录的 `blocked` 是插进来以后不能改内容的页（那份文件里的页序号）。
+pub(crate) fn imported<'lib>(lib: &'lib Library, doc: Document<'lib>) -> (Document<'lib>, Source) {
     let doc = decrypted(lib, doc);
-    let (doc, source) = prepare(lib, doc);
-    let blocked = if source.read_only || source.check_each {
-        (0..doc.page_count()).collect()
-    } else {
-        source.blocked
-    };
-    (doc, blocked)
+    let (doc, mut source) = prepare(lib, doc);
+    if source.read_only || source.check_each {
+        source.blocked = (0..doc.page_count()).collect();
+    }
+    (doc, source)
 }
 
 fn decrypted<'lib>(lib: &'lib Library, doc: Document<'lib>) -> Document<'lib> {

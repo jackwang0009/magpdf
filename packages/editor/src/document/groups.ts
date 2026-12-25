@@ -201,11 +201,16 @@ function lockedByFile(object: PageObject, groups: readonly GroupInfo[] | undefin
 }
 
 function withObjectMeta(object: PageObject, patch: MetaPatch): PageObject {
-  const { customName, locked, ...rest } = object;
+  const { customName, locked, noPrint, ...rest } = object;
   const name = patch.name ?? customName;
   const lock =
     patch.locked === undefined ? locked : patch.locked || lockedByFile(object, object.groups);
-  return { ...rest, ...(name ? { customName: name } : {}), ...(lock ? { locked: true } : {}) };
+  return {
+    ...rest,
+    ...(name ? { customName: name } : {}),
+    ...(lock ? { locked: true } : {}),
+    ...((patch.noPrint ?? noPrint) ? { noPrint: true } : {}),
+  };
 }
 
 function withGroupMeta(object: PageObject, id: string, patch: MetaPatch): PageObject {

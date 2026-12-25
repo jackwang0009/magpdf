@@ -1898,7 +1898,7 @@ fn set_text_font_only_works_on_ordinary_editable_text() {
             Err(EditError::NotText(got)) if got == id
         ));
     });
-    // Type3 字体：原型改不了
+    // Type3 字体：改不了
     let stream = "BT /F1 12 Tf 20 50 Td (a) Tj ET";
     let glyph = "1000 0 d0 0 0 500 500 re f";
     let pdf = minimal_pdf(&[

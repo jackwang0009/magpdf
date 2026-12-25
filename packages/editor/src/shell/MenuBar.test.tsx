@@ -6,9 +6,10 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { DocumentEditor } from '../document/documentEditor';
 import { startPose } from '../document/freeTransform';
 import { DEFAULT_VIEW_AIDS } from '../document/viewAids';
-import type { PageObject } from '../document/types';
+import type { PageObject, PageSnapshot } from '../document/types';
 import { t } from '../i18n';
 import { editorStore } from '../store/editorStore';
+import { MAX_ZOOM, MIN_ZOOM } from '../view/viewState';
 import { EditorHostContext } from './editorHost';
 import type {
   DiagnosticsHost,
@@ -1222,6 +1223,136 @@ describe('菜单栏：对象 → 变换、对齐', () => {
   });
 });
 
+describe('菜单栏：做不了的灰着', () => {
+  const object = (id: string, extra: Partial<PageObject> = {}): PageObject => ({
+    id,
+    type: 'path',
+    name: id,
+    bbox: { x: 0, y: 0, width: 9, height: 9 },
+    ...extra,
+  });
+
+  function showPage(page: Partial<PageSnapshot>): void {
+    act(() => {
+      const state = editorStore.getState();
+      const snapshot = state.documents['menu-doc']!.snapshot;
+      state.updateSnapshot('menu-doc', {
+        ...snapshot,
+        pages: [{ index: 0, width: 600, height: 800, objects: [], ...page }],
+      });
+    });
+  }
+
+  const select = (...ids: string[]) =>
+    act(() => editorStore.getState().setSelection('menu-doc', ids));
+
+  function openTitle(view: HTMLElement, title: string): HTMLElement {
+    const menu = [...view.querySelectorAll<HTMLButtonElement>('.mg-menu')].find(
+      (button) => button.textContent === title,
+    )!;
+    act(() => menu.click());
+    return view;
+  }
+
+  const disabled = (view: HTMLElement, labels: readonly string[]) =>
+    labels.map((label) => [label, item(view, label).disabled]);
+  const all = (labels: readonly string[], value: boolean) => labels.map((label) => [label, value]);
+
+  const editLabels = [t.menuItems.delete, t.menuItems.selectAll, t.menuItems.deselect];
+  const zoomLabels = [
+    t.menuItems.zoomIn,
+    t.menuItems.zoomOut,
+    t.menuItems.fitPage,
+    t.menuItems.actualSize,
+  ];
+
+  it('没开文档：删除、全选、取消选择、缩放、关闭都灰着；“对齐到…”两项能换', () => {
+    act(() => editorStore.getState().closeDocument('menu-doc'));
+    const view = openEditMenu(engineHost);
+    expect(disabled(view, editLabels)).toEqual(all(editLabels, true));
+    openTitle(view, t.menu.view);
+    expect(disabled(view, zoomLabels)).toEqual(all(zoomLabels, true));
+    openTitle(view, t.menu.file);
+    expect(item(view, t.menuItems.close).disabled).toBe(true);
+    openTitle(view, t.menu.object);
+    act(() => item(view, t.transform.alignMenu).click());
+    expect(item(view, t.transform.alignToSelection).disabled).toBe(false);
+    expect(item(view, t.transform.alignToPage).disabled).toBe(false);
+  });
+
+  it('什么也没选：删除、取消选择灰着；当前页上没有点得到的对象时全选灰着', () => {
+    const view = openEditMenu(engineHost);
+    expect(disabled(view, editLabels)).toEqual(all(editLabels, true));
+    showPage({ objects: [object('r1'), object('r2')] });
+    expect(item(view, t.menuItems.selectAll).disabled).toBe(false);
+    expect(item(view, t.menuItems.delete).disabled).toBe(true);
+    // 全锁住、全隐藏都点不到
+    act(() => editorStore.getState().setLocked('menu-doc', ['r1', 'r2'], true));
+    expect(item(view, t.menuItems.selectAll).disabled).toBe(true);
+    act(() => editorStore.getState().setLocked('menu-doc', ['r1', 'r2'], false));
+    act(() => editorStore.getState().setHidden('menu-doc', ['r1', 'r2'], true));
+    expect(item(view, t.menuItems.selectAll).disabled).toBe(true);
+  });
+
+  it('删除：锁定的、隐藏着的、只能查看或只能添加的页上原有的灰着写原因；要权限密码的不灰', () => {
+    showPage({ objects: [object('r1'), object('r2', { locked: true })] });
+    const view = openEditMenu(engineHost);
+    const state = () => [
+      item(view, t.menuItems.delete).disabled,
+      item(view, t.menuItems.delete).title,
+    ];
+    select('r1');
+    expect(state()).toEqual([false, '']);
+    expect(item(view, t.menuItems.deselect).disabled).toBe(false);
+    select('r1', 'r2');
+    expect(state()).toEqual([true, t.grouping.lockedSelection]);
+    // 隐藏时会从选区里拿掉，再从图层面板点回来选中
+    act(() => editorStore.getState().setHidden('menu-doc', ['r1'], true));
+    select('r1');
+    expect(state()).toEqual([true, t.deleteBlocked.hidden]);
+    act(() => editorStore.getState().setHidden('menu-doc', ['r1'], false));
+    showPage({
+      objects: [object('r1'), object('a1', { added: true })],
+      overlayOnly: { reason: '测试' },
+    });
+    expect(state()).toEqual([true, t.deleteBlocked.overlayOnly]);
+    select('a1');
+    expect(state()).toEqual([false, '']);
+    showPage({
+      objects: [object('r1')],
+      overlayOnly: { reason: '这一页打不开', readOnly: true },
+    });
+    select('r1');
+    expect(state()).toEqual([true, '这一页打不开']);
+    showPage({ objects: [object('r1')] });
+    act(() =>
+      editorStore.getState().setProtection('menu-doc', {
+        permissions: { modify: false, assemble: false, copy: true, print: 'full' },
+      }),
+    );
+    expect(state()).toEqual([false, '']);
+  });
+
+  it('放到最大了放大灰着，缩到最小了缩小灰着', () => {
+    const view = openTitle(openEditMenu(engineHost), t.menu.view);
+    const zoom = (value: number) =>
+      act(() => {
+        const state = editorStore.getState();
+        state.setView('menu-doc', { ...state.documents['menu-doc']!.view, zoom: value });
+      });
+    zoom(MAX_ZOOM);
+    expect(disabled(view, zoomLabels)).toEqual([
+      [t.menuItems.zoomIn, true],
+      [t.menuItems.zoomOut, false],
+      [t.menuItems.fitPage, false],
+      [t.menuItems.actualSize, false],
+    ]);
+    zoom(MIN_ZOOM);
+    expect(item(view, t.menuItems.zoomIn).disabled).toBe(false);
+    expect(item(view, t.menuItems.zoomOut).disabled).toBe(true);
+  });
+});
+
 describe('菜单栏：开发用的两项', () => {
   function openViewMenu(devTools: boolean, run: string[]): HTMLDivElement {
     container = document.createElement('div');
@@ -1264,5 +1395,46 @@ describe('菜单栏：开发用的两项', () => {
     expect(item(view, t.menuItems.frameStats).querySelector('.mg-menu-check svg')).not.toBeNull();
     act(() => item(view, t.menuItems.benchmark).click());
     expect(run).toEqual(['window.benchmark']);
+  });
+});
+
+describe('菜单栏：设为不打印', () => {
+  const object = (id: string, extra: Partial<PageObject> = {}): PageObject => ({
+    id,
+    type: 'path',
+    name: id,
+    bbox: { x: 0, y: 0, width: 9, height: 9 },
+    ...extra,
+  });
+
+  it('对象菜单按选中的写“设为不打印”或“恢复打印”；套打底图灰着写原因', () => {
+    act(() => {
+      const state = editorStore.getState();
+      const snapshot = state.documents['menu-doc']!.snapshot;
+      const objects = [
+        object('bg', { backdrop: true, locked: true }),
+        object('a'),
+        object('b', { noPrint: true }),
+      ];
+      state.updateSnapshot('menu-doc', {
+        ...snapshot,
+        pages: [{ index: 0, width: 600, height: 800, objects }],
+      });
+    });
+    const view = openEditMenu(null);
+    const open = [...view.querySelectorAll<HTMLButtonElement>('.mg-menu')].find(
+      (button) => button.textContent === t.menu.object,
+    )!;
+    act(() => open.click());
+    const select = (...ids: string[]) =>
+      act(() => editorStore.getState().setSelection('menu-doc', ids));
+    select('a', 'b');
+    expect(item(view, t.menuItems.setNoPrint).disabled).toBe(false);
+    expect(item(view, t.menuItems.restorePrint)).toBeUndefined();
+    select('b');
+    expect(item(view, t.menuItems.restorePrint).disabled).toBe(false);
+    select('bg');
+    expect(item(view, t.menuItems.setNoPrint).disabled).toBe(true);
+    expect(item(view, t.menuItems.setNoPrint).title).toBe(t.noPrint.backdrop);
   });
 });

@@ -2175,10 +2175,12 @@ dependencies = [
 name = "magpdf-content"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "brotli-decompressor",
  "flate2",
  "pdfium-sys",
  "serde",
+ "sha2",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -2251,6 +2253,7 @@ dependencies = [
  "anyhow",
  "base64 0.21.7",
  "image",
+ "magpdf-content",
  "magpdf-diag",
  "magpdf-engine",
  "magpdf-ipc",

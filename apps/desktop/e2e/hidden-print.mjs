@@ -221,7 +221,7 @@ await withApp(pdf, scratch, { MAGPDF_PRINT_OUTPUT: output }, async (page) => {
     }
     await waitFor(
       '状态栏说发出去了',
-      async () => (await saidTimes('已发送到打印机，共 1 页')) === printed.length + 1,
+      async () => (await saidTimes('已打印到“打印输出.pdf”，共 1 页')) === printed.length + 1,
       30_000,
       100,
     );

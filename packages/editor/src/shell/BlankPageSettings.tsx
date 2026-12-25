@@ -54,6 +54,7 @@ export function BlankPageSettings({
           step={0.1}
           value={fields[key]}
           disabled={disabled || !custom}
+          title={custom ? undefined : t.templates.paper.customOnly}
           aria-invalid={problem !== null}
           aria-describedby={problem !== null ? problemId : undefined}
           onChange={(event) => onChange(editSide(fields, key, event.currentTarget.value))}

@@ -54,10 +54,11 @@ use magpdf_content::pdf::object::{PdfDict, PdfObject, PdfStreamRef};
 use magpdf_content::pdf::pages::{PageInfo, walk_pages};
 use pdfium_sys::{Bitmap, DetachedObject, Document, ObjectKind, PageObject, Rect, SaveFlags};
 
+use super::grouping::{Meta, has_foreign_layer};
 use super::set_clip::stream_of;
 use super::{
     Atom, Change, ChangeLog, EditError, KEPT_PAGES, ObjectId, Result, Session, Shape,
-    fidelity_render, page_shape, same_shape, same_shapes,
+    fidelity_render, page_shape, same_paint, same_shape, same_shapes,
 };
 use crate::compare::{Thresholds, compare};
 use crate::component::{ComponentSpec, MARK as COMPONENT_MARK};
@@ -531,8 +532,8 @@ pub(super) struct Screened {
 
 impl Session<'_> {
     /// 拆开内容组：`id` 是页面上的一个 Form 对象。它里面的对象按原来的样子、位置、层级变成页面上单独的对象，
-    /// 放在 Form 原来的层级位置，Form 对象自己从页面上拿掉（它的名字、标记不带给子对象）。返回子对象的新编号，
-    /// 从下到上。一条命令，历史记录里叫“拆开内容组”；撤销时子对象拿走、原来的 Form 放回原位（编号还是原来的）。
+    /// 放在 Form 原来的层级位置，Form 对象自己从页面上拿掉（它的名字、标记不带给子对象；不打印除外，带给每个
+    /// 子对象）。返回子对象的新编号，从下到上。一条命令，历史记录里叫“拆开内容组”；撤销时子对象拿走、原来的 Form 放回原位（编号还是原来的）。
     ///
     /// 拆开会让画面走样的、组件、OCR 文字层、空的或太大的内容组，报 [`EditError::FormNotExplodable`]，
     /// 文档什么都没变（见本模块的说明）。对象不在是 [`EditError::NoObject`]，不是 Form 是 [`EditError::Argument`]，
@@ -549,8 +550,23 @@ impl Session<'_> {
         }
         self.doc.release_pages(KEPT_PAGES);
         let screened = self.screen_form(id, page, z, false)?;
+        let no_print = {
+            let page_obj = self.doc.keep_page(page)?;
+            page_obj
+                .object(z)
+                .is_some_and(|form| Meta::read(&form).no_print)
+        };
         let mut log = ChangeLog::default();
-        let (new_ids, atom) = self.explode_step(id, page, z, &screened, &mut log, |_, _| Ok(()))?;
+        let (new_ids, atom) =
+            self.explode_step(id, page, z, &screened, &mut log, |doc, children| {
+                if no_print {
+                    super::grouping::hide_children(doc, children)?;
+                }
+                Ok(())
+            })?;
+        if no_print {
+            self.hides_on(page);
+        }
         self.record("拆开内容组".to_owned(), vec![atom]);
         Ok((new_ids, log.finish(self.version)))
     }
@@ -599,6 +615,14 @@ impl Session<'_> {
 
         // 正文：从第二份解析里取子对象。
         let children = self.take_second_parse(page, z, screened, &trial)?;
+        // 内容组里按它自己的资源名字引用的不打印图层，摘到页面上就指不到了：去掉，私有记号照旧
+        let mut hidden = false;
+        for child in &children {
+            hidden |= super::grouping::drop_print_layer(&self.doc, &child.as_object())?;
+        }
+        if hidden {
+            self.hides_on(page);
+        }
         {
             // 原来的内容组在编组里：拆出来的对象接着在原来的组里
             let page_obj = self.doc.keep_page(page)?;
@@ -690,7 +714,8 @@ impl Session<'_> {
         // 页面自己的 Type3 文字字体一定在页面的资源里，不会。
         let hints = Hints {
             clip: object.clip_path_count() > 0,
-            layer: object.has_mark("OC") || object.form_objects().any(|child| child.has_mark("OC")),
+            layer: has_foreign_layer(&object)
+                || object.form_objects().any(|child| has_foreign_layer(&child)),
             type3: object
                 .form_objects()
                 .any(|child| child.font().is_some_and(|font| font.is_type3())),
@@ -942,8 +967,8 @@ impl Session<'_> {
     /// 拆开之后核对正文这一页：每个对象的种类和包围盒是 `前面的 + 试拆摘出来的 + 后面的`，内容流里写下来的
     /// 先后和页面上的一样。
     ///
-    /// 后一项同 `Session::order_written`：按现在的内容流重新解析一份这一页，逐个对象比。不同的是 Form 对象不比
-    /// 颜色：页面上用接口新建的 Form（组件）没有颜色，重新解析出来的有，比颜色的话这样的页永远对不上。
+    /// 后一项同 `Session::order_written`：按现在的内容流重新解析一份这一页，逐个对象比（颜色怎么比见
+    /// [`super::same_paint`]）。
     fn explode_matches(
         &self,
         page: usize,
@@ -967,10 +992,7 @@ impl Session<'_> {
         Ok(count == fresh.object_count()
             && (0..count).all(|at| match (kept.object(at), fresh.object(at)) {
                 (Some(now), Some(written)) => {
-                    same_shape(&shape_of(&now), &shape_of(&written))
-                        && (now.kind() == ObjectKind::Form
-                            || (now.fill_color() == written.fill_color()
-                                && now.stroke_color() == written.stroke_color()))
+                    same_shape(&shape_of(&now), &shape_of(&written)) && same_paint(&now, &written)
                 }
                 _ => false,
             }))

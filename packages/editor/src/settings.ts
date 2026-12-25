@@ -4,6 +4,8 @@
  */
 import { DEFAULT_THEME, themeNames } from '@magpdf/ui';
 import type { ThemeName } from '@magpdf/ui';
+import { LENGTH_UNITS } from './units';
+import type { LengthUnit } from './units';
 
 /**
  * 用户改过的快捷键：命令编号 → 组合键（写法同 `comboFromEvent`），空数组是去掉了全部。没记的命令用默认的；界面不
@@ -24,6 +26,10 @@ export interface AppSettings {
   readonly ocrWriteOnSave: boolean;
   /** 界面灰度（`ui.theme`，偏好设置「常规」页） */
   readonly theme: ThemeName;
+  /** 界面上长度按什么单位显示和输入（`ui.unit`，「常规」页）；存进文件的一律还是 pt */
+  readonly unit: LengthUnit;
+  /** 没有打开文档时显示启动页（`ui.startPage`，「常规」页） */
+  readonly startPage: boolean;
   /** 改过的快捷键（`shortcuts`，偏好设置「快捷键」页） */
   readonly shortcuts: ShortcutSettings;
 }
@@ -35,6 +41,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   ocrAutoStart: true,
   ocrWriteOnSave: true,
   theme: DEFAULT_THEME,
+  unit: 'mm',
+  startPage: true,
   shortcuts: {},
 };
 
@@ -77,6 +85,13 @@ export const SETTING_RANGES = {
 export interface SettingsHost {
   get(): Promise<AppSettings>;
   set(patch: Partial<AppSettings>): Promise<AppSettings>;
+  /**
+   * 快捷键导出成文件（`shortcuts_export`）：存到哪里主进程问，返回完整路径，用户取消是 null。没有主进程时没有
+   * 导入、导出。
+   */
+  exportShortcuts?(shortcuts: ShortcutSettings): Promise<string | null>;
+  /** 从文件读快捷键（`shortcuts_import`）：只读出来交给界面，不存；用户取消是 null */
+  importShortcuts?(): Promise<{ readonly shortcuts: ShortcutSettings } | null>;
 }
 
 /** 不合法的值换成默认值（读本地存储、看不懂的旧数据时用）。 */
@@ -90,9 +105,10 @@ export function sanitizeSettings(value: unknown): AppSettings {
       ? v
       : DEFAULT_SETTINGS[key];
   };
-  const flag = (key: 'ocrAutoStart' | 'ocrWriteOnSave') =>
+  const flag = (key: 'ocrAutoStart' | 'ocrWriteOnSave' | 'startPage') =>
     typeof record[key] === 'boolean' ? (record[key] as boolean) : DEFAULT_SETTINGS[key];
   const theme = themeNames.find((name) => name === record['theme']) ?? DEFAULT_SETTINGS.theme;
+  const unit = LENGTH_UNITS.find((name) => name === record['unit']) ?? DEFAULT_SETTINGS.unit;
   const shortcuts =
     typeof record['shortcuts'] === 'object' && record['shortcuts'] !== null
       ? Object.entries(record['shortcuts'])
@@ -106,6 +122,8 @@ export function sanitizeSettings(value: unknown): AppSettings {
     ocrAutoStart: flag('ocrAutoStart'),
     ocrWriteOnSave: flag('ocrWriteOnSave'),
     theme,
+    unit,
+    startPage: flag('startPage'),
     shortcuts: Object.fromEntries(shortcuts) as ShortcutSettings,
   };
 }

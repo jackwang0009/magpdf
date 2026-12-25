@@ -932,6 +932,7 @@ describe('字符面板：字距', () => {
     expect(container!.querySelector('.mg-tracking-note')?.textContent).toBe(
       t.character.trackingTextObject,
     );
+    expect(tracking().title).toBe(t.character.trackingTextObject);
     act(() => root?.unmount());
     container?.remove();
 

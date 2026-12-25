@@ -147,8 +147,12 @@ interface Setup {
   readonly overlay?: boolean;
   /** 作者只许低质量打印 */
   readonly lowQuality?: boolean;
+  /** 文件里有能填的表单域 */
+  readonly formFields?: boolean;
   /** 每一页藏着几个对象 */
   readonly hiddenPerPage?: readonly number[];
+  /** 数每一页上设为不打印的对象 */
+  readonly countNoPrint?: (page: number) => Promise<number>;
   /** 给了宿主才能打校准页、记偏移；两个各怎么回答 */
   readonly calibration?: {
     readonly calibrate?: () => Promise<CalibrationRun | null>;
@@ -242,7 +246,9 @@ function setup(options: Setup = {}) {
         {...(options.overflowing ? { overflowing: options.overflowing } : {})}
         {...(options.overlay === undefined ? {} : { overlay: options.overlay })}
         {...(options.hiddenPerPage ? { hiddenPerPage: options.hiddenPerPage } : {})}
+        {...(options.countNoPrint ? { countNoPrint: options.countNoPrint } : {})}
         {...(options.lowQuality === undefined ? {} : { lowQuality: options.lowQuality })}
+        {...(options.formFields === undefined ? {} : { formFields: options.formFields })}
         onPrinterUsed={(printer) => used.push(printer)}
         onClose={() => closed++}
       />,
@@ -287,6 +293,9 @@ function setup(options: Setup = {}) {
   const sheetMessage = () => view.querySelector('.mg-print-sheet-message')?.textContent ?? null;
   const warning = () => view.querySelector('.mg-print-warning')?.textContent ?? null;
   const hiddenNote = () => view.querySelector('.mg-print-hidden')?.textContent ?? null;
+  /** 预览下面“不会打印的”几行 */
+  const unprintedNotes = () =>
+    [...view.querySelectorAll('.mg-print-hidden')].map((note) => note.textContent);
   const checkBlock = () => view.querySelector('.mg-print-check');
   const checkHeadline = () => view.querySelector('.mg-print-check-headline')?.textContent ?? null;
   const issueRows = () => [
@@ -312,6 +321,7 @@ function setup(options: Setup = {}) {
     sheetMessage,
     warning,
     hiddenNote,
+    unprintedNotes,
     checkBlock,
     checkHeadline,
     issueRows,
@@ -385,7 +395,7 @@ describe('打印对话框：打印机和默认值', () => {
     expect(found.select(t.print.scale).value).toBe('actual');
     expect(found.select(t.print.duplex).value).toBe('none');
     expect(found.select(t.print.color).value).toBe('color');
-    expect(found.select(t.print.annotations).value).toBe('docAndAnnots');
+    expect(found.select(t.print.content).value).toBe('docAndAnnots');
     expect(found.text()).toContain(t.print.printerStatus.ready);
     // 状态词（“就绪”）有固定的类名，样式上不折行
     expect(found.view.querySelector('.mg-print-status.mg-print-status-ready')?.textContent).toBe(
@@ -399,6 +409,34 @@ describe('打印对话框：打印机和默认值', () => {
     expect(found.sheetImage()).toBe('data:image/png;base64,AAAA');
     expect(found.button(t.print.start).disabled).toBe(false);
     expect(found.text()).toContain(t.print.background);
+  });
+
+  it('“内容”三项；没有表单域时“仅表单域内容”灰着并写原因', async () => {
+    const found = setup();
+    await settle();
+    const content = found.select(t.print.content);
+    expect([...content.options].map((option) => option.textContent)).toEqual([
+      '文档和批注',
+      '仅文档',
+      '仅表单域内容',
+    ]);
+    const formsOnly = content.options[2]!;
+    expect(formsOnly.disabled).toBe(true);
+    expect(formsOnly.title).toBe(t.print.noFormFields);
+    expect(content.options[0]!.title).toBe('');
+  });
+
+  it('有表单域时可以只打表单域内容：预览和打印都照这个设置', async () => {
+    const found = setup({ formFields: true });
+    await settle();
+    const content = found.select(t.print.content);
+    expect(content.options[2]!.disabled).toBe(false);
+    choose(content, 'formsOnly');
+    await settle(300);
+    expect(found.previews.at(-1)!.settings.annotations).toBe('formsOnly');
+    act(() => found.button(t.print.start).click());
+    await settle();
+    expect(found.starts.at(-1)!.settings.annotations).toBe('formsOnly');
   });
 
   it('上次用的打印机还在就先选它', async () => {
@@ -465,6 +503,7 @@ describe('打印对话框：打印机和默认值', () => {
     const none = setup();
     await settle();
     expect(none.choice(t.print.rangeSelectedNone).disabled).toBe(true);
+    expect(none.choice(t.print.rangeSelectedNone).title).toBe(t.print.selectedNeedsTwo);
     expect(none.choice(format(t.print.rangeAll, { n: 5 })).checked).toBe(true);
   });
 
@@ -481,8 +520,13 @@ describe('打印对话框：打印机和默认值', () => {
     expect(found.select(t.print.duplex).value).toBe('none');
     expect(found.select(t.print.color).disabled).toBe(true);
     expect(found.select(t.print.color).value).toBe('gray');
+    expect([found.select(t.print.duplex).title, found.select(t.print.color).title]).toEqual([
+      t.print.noDuplex,
+      t.print.noColor,
+    ]);
     type(found.input(t.print.copies), '2');
     expect(found.check(t.print.collate).disabled).toBe(true);
+    expect(found.check(t.print.collate).title).toBe(t.print.noCollate);
   });
 });
 
@@ -787,7 +831,7 @@ describe('打印对话框：范围、份数、缩放的填写', () => {
   it('批注、双面、颜色选了什么就交给宿主什么', async () => {
     const found = setup();
     await settle();
-    choose(found.select(t.print.annotations), 'docOnly');
+    choose(found.select(t.print.content), 'docOnly');
     choose(found.select(t.print.duplex), 'short');
     choose(found.select(t.print.color), 'gray');
     choose(found.select(t.print.scale), 'fit');
@@ -827,6 +871,31 @@ describe('打印对话框：隐藏的对象', () => {
     const none = setup();
     await settle();
     expect(none.hiddenNote()).toBeNull();
+  });
+});
+
+describe('打印对话框：设为不打印的对象', () => {
+  const note = (n: number) => format(t.print.noPrintObjects, { n });
+
+  it('数所选范围里的页，一页问一次；和隐藏的那一行各一行', async () => {
+    const perPage = [2, 0, 1, 0, 0];
+    const countNoPrint = vi.fn((page: number) => Promise.resolve(perPage[page]!));
+    const found = setup({ countNoPrint, hiddenPerPage: [0, 1, 0, 0, 0] });
+    await settle();
+    expect(found.unprintedNotes()).toEqual([format(t.print.hiddenObjects, { n: 1 }), note(3)]);
+    act(() => found.choice(format(t.print.rangeCurrent, { n: 3 })).click());
+    await settle();
+    expect(found.unprintedNotes()).toEqual([note(1)]);
+    type(found.rangeInput(), '2,4-5');
+    await settle();
+    expect(found.unprintedNotes()).toEqual([format(t.print.hiddenObjects, { n: 1 })]);
+    expect(countNoPrint.mock.calls.map(([page]) => page)).toEqual([0, 1, 2, 3, 4]);
+  });
+
+  it('没有设为不打印的对象时不写这一行；数不出来的页不算', async () => {
+    const found = setup({ countNoPrint: () => Promise.reject(new Error('引擎重启')) });
+    await settle();
+    expect(found.unprintedNotes()).toEqual([]);
   });
 });
 
@@ -1384,7 +1453,7 @@ describe('打印对话框：条码检查', () => {
     });
     expect(found.marks()).toHaveLength(1);
     // 改了份数以外的设置：预览要重画，检查要重查；这中间框先撤掉
-    choose(found.select(t.print.annotations), 'docOnly');
+    choose(found.select(t.print.content), 'docOnly');
     expect(found.marks()).toEqual([]);
     await advance(BARCODE_CHECK_DELAY_MS + 300);
     expect(found.marks()).toHaveLength(1);
@@ -1402,7 +1471,7 @@ describe('打印对话框：条码检查', () => {
     expect(found.checkHeadline()).toBe('有 5 个条码可能扫不出：');
   });
 
-  it('打印机、纸张、范围、缩放、批注变了就重新查（清单先清掉，停 400 ms 没再变才开始）', async () => {
+  it('打印机、纸张、范围、缩放、内容变了就重新查（清单先清掉，停 400 ms 没再变才开始）', async () => {
     const found = await opened({
       check: () => Promise.resolve(resultOf(unreadable())),
       caps: { Office: OFFICE_CAPS, Label: LABEL_CAPS },
@@ -1414,7 +1483,7 @@ describe('打印对话框：条码检查', () => {
     const changes: [string, () => void][] = [
       ['缩放', () => choose(found.select(t.print.scale), 'fit')],
       ['纸张', () => choose(found.select(t.print.paper), '1')],
-      ['批注', () => choose(found.select(t.print.annotations), 'docOnly')],
+      ['内容', () => choose(found.select(t.print.content), 'docOnly')],
       ['范围', () => type(found.rangeInput(), '1-2')],
       ['打印机', () => choose(found.select(t.print.printer), 'Label')],
     ];

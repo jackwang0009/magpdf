@@ -138,6 +138,7 @@ function ParagraphForm(props: ParagraphFormProps) {
         step={TEXT_LINE_HEIGHT_STEP}
         unit={t.paragraph.lineHeightUnit}
         disabled={disabled}
+        disabledReason={disabledReason}
         live={forNewText}
         keepsTextEdit={forNewText}
         validate={props.validateLineHeight}
@@ -153,6 +154,7 @@ function ParagraphForm(props: ParagraphFormProps) {
         step={TEXT_INDENT_STEP_MM}
         unit="mm"
         disabled={disabled}
+        disabledReason={disabledReason}
         live={forNewText}
         keepsTextEdit={forNewText}
         validate={(mm) => props.validateIndent(mmToPt(mm))}

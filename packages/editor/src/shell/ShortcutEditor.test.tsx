@@ -249,6 +249,16 @@ describe('快捷键页', () => {
     expect(document.activeElement).toBe(button('去掉“适合页面”的 F4'));
   });
 
+  it('本来就都是默认的：“全部恢复默认”灰着；改了一个就能点，点完又灰着', () => {
+    const { view, textButton, button, click } = mount({ 'future.command': ['Ctrl+Alt+K'] });
+    const reset = () => textButton(view, '全部恢复默认');
+    expect([reset().disabled, reset().title]).toEqual([true, '现在都是默认的']);
+    click(button('去掉“适合页面”的 Ctrl+0'));
+    expect([reset().disabled, reset().title]).toEqual([false, '']);
+    click(reset());
+    expect(reset().disabled).toBe(true);
+  });
+
   it('全部恢复默认：认不得的命令的记录留着', () => {
     const { view, keys, textButton, click, saved } = mount({
       'object.group': ['F2'],

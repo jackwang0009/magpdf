@@ -1,3 +1,4 @@
+import type { PanelCommand } from '../workspace/workspaceTypes';
 import type { ToolId } from './tools';
 import { tools } from './tools';
 
@@ -53,6 +54,7 @@ export type CommandId =
   | 'object.releaseClip'
   | 'object.group'
   | 'object.ungroup'
+  | 'object.togglePrint'
   | 'object.freeTransform'
   | 'object.flipHorizontal'
   | 'object.flipVertical'
@@ -103,8 +105,7 @@ export type CommandId =
   | 'file.close'
   | 'file.exit'
   | 'window.togglePanels'
-  | 'window.fontsPanel'
-  | 'window.fillPanel'
+  | PanelCommand
   | 'window.toggleFrameStats'
   | 'window.benchmark'
   | 'window.resetWorkspace'

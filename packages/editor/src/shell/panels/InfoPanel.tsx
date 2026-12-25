@@ -16,6 +16,8 @@ import { activeDocument, useEditorStore } from '../../store/editorStore';
 import type { DocumentState } from '../../store/editorStore';
 import { documentRestriction, readOnlyReason } from '../../store/pageAccess';
 import { selectedObjects } from '../../store/paint';
+import { lengthNumber, lengthWithUnit } from '../../units';
+import type { LengthUnit } from '../../units';
 import { cssPxPerPt } from '../../view/viewState';
 import { overlayOnlyDetail } from '../DocumentBanner';
 import { useEditorHost } from '../editorHost';
@@ -121,9 +123,10 @@ function Section({
   );
 }
 
-/** 一个长度（pt）写成“12.30 mm · 34.87 pt”。 */
-export function lengthText(pt: number): string {
-  return format(t.info.length, { mm: ptToMm(pt).toFixed(2), pt: pt.toFixed(2) });
+/** 一个长度（pt）写成“12.30 mm · 34.87 pt”：第一个数按偏好设置的单位；单位就是 pt 时只写一个。 */
+export function lengthText(pt: number, unit: LengthUnit = 'mm'): string {
+  if (unit === 'pt') return lengthWithUnit(pt, unit);
+  return format(t.info.length, { value: lengthNumber(pt, unit), unit, pt: pt.toFixed(2) });
 }
 
 /** 颜色的色彩空间和数值：RGB 写 0–255 和色值，别的照 {@link colorName}。 */
@@ -152,6 +155,7 @@ function CursorSection({
   readonly editor: DocumentEditor | undefined;
 }) {
   const pointer = useEditorStore((s) => s.pointer);
+  const unit = useEditorStore((s) => s.settings.unit);
   const page = pointer ? doc.snapshot.pages[pointer.page] : undefined;
   const inside =
     pointer !== null &&
@@ -182,8 +186,8 @@ function CursorSection({
       <Rows
         rows={[
           [t.info.page, pointer ? format(t.pages.row, { n: pointer.page + 1 }) : '—'],
-          ['X', pointer ? lengthText(pointer.x) : '—'],
-          ['Y', pointer ? lengthText(pointer.y) : '—'],
+          ['X', pointer ? lengthText(pointer.x, unit) : '—'],
+          ['Y', pointer ? lengthText(pointer.y, unit) : '—'],
           [t.info.color, color],
         ]}
       />
@@ -191,14 +195,18 @@ function CursorSection({
   );
 }
 
-/** 页面尺寸（显示出来的宽 × 高）：mm 和 pt；对得上常用纸张时写名字。 */
-function pageSizeText(page: PageSnapshot): string {
-  const size = format(t.info.pageSizeValue, {
-    w: ptToMm(page.width).toFixed(2),
-    h: ptToMm(page.height).toFixed(2),
-    wpt: page.width.toFixed(2),
-    hpt: page.height.toFixed(2),
-  });
+/** 页面尺寸（显示出来的宽 × 高）：按偏好设置的单位和 pt（单位就是 pt 时只写一遍）；对得上常用纸张时写名字。 */
+function pageSizeText(page: PageSnapshot, unit: LengthUnit): string {
+  const size =
+    unit === 'pt'
+      ? `${lengthNumber(page.width, unit)} × ${lengthWithUnit(page.height, unit)}`
+      : format(t.info.pageSizeValue, {
+          w: lengthNumber(page.width, unit),
+          h: lengthNumber(page.height, unit),
+          unit,
+          wpt: page.width.toFixed(2),
+          hpt: page.height.toFixed(2),
+        });
   const paper = paperName(page.width, page.height);
   return paper === null ? size : format(t.info.pagePaper, { size, paper });
 }
@@ -218,6 +226,7 @@ let handledPageInfoRequest = 0;
  */
 function PageSection({ doc }: { readonly doc: DocumentState }) {
   const request = useEditorStore((s) => s.pageInfoRequest);
+  const unit = useEditorStore((s) => s.settings.unit);
   const section = useRef<HTMLElement>(null);
   useEffect(() => {
     if (request <= handledPageInfoRequest) return;
@@ -254,7 +263,7 @@ function PageSection({ doc }: { readonly doc: DocumentState }) {
       t.info.pageNumber,
       format(t.info.pageOf, { n: page.index + 1, total: doc.snapshot.pages.length }),
     ],
-    [t.info.pageSize, pageSizeText(page)],
+    [t.info.pageSize, pageSizeText(page, unit)],
   ];
   if (page.rotate !== undefined) {
     rows.push([t.info.rotation, format(t.info.degrees, { n: page.rotate })]);
@@ -279,12 +288,12 @@ function PageSection({ doc }: { readonly doc: DocumentState }) {
   );
 }
 
-function frameRows(rect: Rect): (readonly [string, ReactNode])[] {
+function frameRows(rect: Rect, unit: LengthUnit): (readonly [string, ReactNode])[] {
   return [
-    ['X', lengthText(rect.x)],
-    ['Y', lengthText(rect.y)],
-    [t.info.width, lengthText(rect.width)],
-    [t.info.height, lengthText(rect.height)],
+    ['X', lengthText(rect.x, unit)],
+    ['Y', lengthText(rect.y, unit)],
+    [t.info.width, lengthText(rect.width, unit)],
+    [t.info.height, lengthText(rect.height, unit)],
   ];
 }
 
@@ -295,6 +304,7 @@ function ObjectSection({
   readonly doc: DocumentState;
   readonly editor: DocumentEditor | undefined;
 }) {
+  const unit = useEditorStore((s) => s.settings.unit);
   const objects = selectedObjects(doc.snapshot, doc.selection);
   const [first] = objects;
   if (!first) {
@@ -311,7 +321,11 @@ function ObjectSection({
         <Rows
           rows={[
             [t.info.count, format(t.properties.multiSelection, { n: objects.length })],
-            ...(frame && frame !== 'across' ? frameRows(frame.rect) : []),
+            ...(frame && frame !== 'across' ? frameRows(frame.rect, unit) : []),
+            // 整个编组一起设了不打印时，这里也说一声
+            ...(objects.every(({ object }) => object.noPrint)
+              ? [[t.info.printing, t.info.notPrinted] as const]
+              : []),
           ]}
         />
         {frame === 'across' ? <p className="mg-info-note">{t.info.acrossPages}</p> : null}
@@ -338,16 +352,11 @@ function kindText(object: PageObject): string {
   return object.componentKind ? `${type} · ${t.componentKinds[object.componentKind]}` : type;
 }
 
-/** 在页面上的层次：图层面板从上往下数的第几个（套打底图在不打印图层上）。 */
-function layerText(page: PageSnapshot, object: PageObject): string {
-  const n = page.index + 1;
-  if (object.backdrop) return format(t.info.backdropLayer, { page: n });
+/** 在这一页上的叠放次序：从下往上数第几个；套打底图总在最下面，单说它不打印。 */
+function stackingText(page: PageSnapshot, object: PageObject): string {
+  if (object.backdrop) return t.info.stackingBackdrop;
   const at = page.objects.findIndex((entry) => entry.id === object.id);
-  return format(t.info.layer, {
-    page: n,
-    n: page.objects.length - at,
-    count: page.objects.length,
-  });
+  return format(t.info.stackingPosition, { n: at + 1, count: page.objects.length });
 }
 
 function ObjectDetails({
@@ -361,6 +370,7 @@ function ObjectDetails({
   readonly page: PageSnapshot;
   readonly object: PageObject;
 }) {
+  const unit = useEditorStore((s) => s.settings.unit);
   const version = doc.snapshot.version;
   const key = `${version}`;
   /** 原有的文字、路径才有得读：组件由参数决定，别的对象没有填充描边 */
@@ -386,7 +396,7 @@ function ObjectDetails({
   const rows: (readonly [string, ReactNode])[] = [
     [t.info.kind, kindText(object)],
     [t.info.id, engineId ?? object.id],
-    ...frameRows(object.bbox),
+    ...frameRows(object.bbox, unit),
   ];
 
   if (text && detail) {
@@ -431,6 +441,8 @@ function ObjectDetails({
   if (object.groups?.length) {
     rows.push([t.info.group, object.groups.map(groupLabel).join(' › ')]);
   }
-  rows.push([t.info.layerName, layerText(page, object)]);
+  if (object.layer) rows.push([t.info.pdfLayer, object.layer]);
+  rows.push([t.info.stacking, stackingText(page, object)]);
+  if (object.noPrint) rows.push([t.info.printing, t.info.notPrinted]);
   return <Rows rows={rows} />;
 }

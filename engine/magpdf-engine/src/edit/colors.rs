@@ -29,8 +29,8 @@ use magpdf_ipc::messages::{
     PickedColor, Swatch, UsedColor,
 };
 use pdfium_sys::{
-    Document, LayerFilter, Matrix, ObjectKind, Page, PageGeometry, PageObject, PageSurface,
-    PixelRect, RenderFlags, Rgba, TextRenderMode, render_rect, render_rect_filtered,
+    Bitmap, Document, LayerFilter, Matrix, ObjectKind, Page, PageGeometry, PageObject, PageSurface,
+    PixelRect, RenderFlags, Rgba, TextRenderMode, draw_over, render_rect, render_rect_filtered,
 };
 
 use super::{EditError, KEPT_PAGES, ObjectId, Result, Session, page_ids};
@@ -264,7 +264,8 @@ impl ColorState {
         *self.revisions.borrow_mut().entry(page).or_default() += 1;
     }
 
-    fn revision(&self, page: usize) -> u64 {
+    /// 这一页的内容改过几次，按页记的解析结果照它认旧的还能不能用。
+    pub(super) fn revision(&self, page: usize) -> u64 {
         self.revisions.borrow().get(&page).copied().unwrap_or(0)
     }
 
@@ -543,6 +544,19 @@ impl Session<'_> {
         scale: f32,
         hidden: &BTreeSet<ObjectId>,
     ) -> Result<PickedColor> {
+        self.pick_color_with_forms(page, point, scale, hidden, None)
+    }
+
+    /// 同 [`Self::pick_color`]，画布上在页面上面还画着 `forms`（表单域层，见 [`Self::screen_forms`]）：这一点上是表单域
+    /// 时给看到的像素。
+    pub fn pick_color_with_forms(
+        &mut self,
+        page: usize,
+        point: (f32, f32),
+        scale: f32,
+        hidden: &BTreeSet<ObjectId>,
+        forms: Option<&Page<'_>>,
+    ) -> Result<PickedColor> {
         if !(scale.is_finite() && scale > 0.0 && scale <= PICK_SCALE_MAX) {
             return Err(argument("缩放比例不对"));
         }
@@ -555,6 +569,24 @@ impl Session<'_> {
         let view = Loupe::new(page, &fresh, point, scale)?;
         let hidden = self.present_z_indices(page, hidden);
         let shown = (!hidden.is_empty()).then_some(LayerFilter::Without(&hidden));
+        if let Some(forms) = forms
+            && view.pixel(forms, None, CLEAR)?[3] > 0
+        {
+            let mut bitmap = view.bitmap(&fresh, shown, WHITE)?;
+            draw_over(
+                &mut bitmap,
+                forms,
+                view.surface,
+                (view.pixel.x, view.pixel.y),
+                RenderFlags::NONE,
+            )?;
+            let [b, g, r, _] = bitmap.pixel(0, 0);
+            return Ok(PickedColor {
+                swatch: rgb_swatch([r, g, b]),
+                source: PickSource::Pixel,
+                object: None,
+            });
+        }
         let seen = view.pixel(&fresh, shown, WHITE)?;
         let seen_rgb = [seen[2], seen[1], seen[0]];
 
@@ -721,6 +753,16 @@ impl Loupe {
         filter: Option<LayerFilter<'_>>,
         background: u32,
     ) -> Result<[u8; 4]> {
+        Ok(self.bitmap(page, filter, background)?.pixel(0, 0))
+    }
+
+    /// 只有这一个像素的位图。
+    fn bitmap(
+        &self,
+        page: &Page<'_>,
+        filter: Option<LayerFilter<'_>>,
+        background: u32,
+    ) -> Result<Bitmap> {
         let bitmap = match filter {
             None => render_rect(
                 page,
@@ -738,7 +780,7 @@ impl Loupe {
                 filter,
             )?,
         };
-        Ok(bitmap.pixel(0, 0))
+        Ok(bitmap)
     }
 }
 

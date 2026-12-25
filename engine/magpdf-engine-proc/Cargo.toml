@@ -42,6 +42,8 @@ windows.workspace = true
 [dev-dependencies]
 # 端到端测试按规范生成加密的 PDF（`tests/encrypted_pdf`）。版本和 aes-gcm 带进来的是同一个
 aes = { version = "0.9", default-features = false }
+# 端到端测试看写出来的文件的结构（可选内容组登记对没有）
+magpdf-content.workspace = true
 
 [lints]
 workspace = true

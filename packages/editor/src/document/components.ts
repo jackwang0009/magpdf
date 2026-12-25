@@ -132,6 +132,8 @@ function definedDefaults(kind: PlaceableComponent): ComponentValues {
   const def = componentDef(kind);
   const values: Record<string, unknown> = { content: '', size: 0 };
   for (const param of def?.params ?? []) {
+    // Code 128 的“显示可读文字”默认不勾时引擎不记（和没有这一项以前生成的一个字节不差），默认值里也不带
+    if (kind === 'code128' && param.key === 'extra.showText') continue;
     const value = paramDefault(param);
     const [outer, inner] = splitParamKey(param.key);
     if (outer) {
@@ -325,15 +327,17 @@ export function mockComponentObject(
   };
   if (kind === 'code128') {
     const width = code128Bars(values.content).modules;
+    const showText = values.extra?.showText === true;
     return {
       ...base,
-      bbox: { x: at.x, y: at.y, width, height: values.size },
+      // 可读文字在条码下面，高度多出一行（和 GS1-128 的估法一样）
+      bbox: { x: at.x, y: at.y, width, height: values.size + (showText ? 10 : 0) },
       appearance: {
         kind: 'barcode',
         content: values.content,
         moduleWidth: 1,
         barHeight: values.size,
-        showText: false,
+        showText,
       },
     };
   }

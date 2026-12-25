@@ -198,6 +198,11 @@ describe('段落面板：现在对着什么', () => {
     expect(lineHeight().value).toBe('');
     expect(container!.textContent).toContain(t.paragraph.textObject);
     expect(align(t.paragraph.alignLeft).title).toBe(t.paragraph.textObject);
+    // 灰着的框自己也说原因（悬停、读屏）
+    expect([lineHeight().title, indent().title]).toEqual([
+      t.paragraph.textObject,
+      t.paragraph.textObject,
+    ]);
   });
 });
 

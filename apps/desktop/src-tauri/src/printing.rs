@@ -1044,6 +1044,8 @@ mod tests {
             encrypted: Some(true),
             permissions: None,
             template: None,
+            tagged: None,
+            form_fields: None,
         };
         assert_eq!(dpi_cap(&doc), None);
         let only = |print| {

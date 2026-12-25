@@ -6,6 +6,7 @@ import type { ViewState } from '../view/viewState';
 import { ZOOM_IN_CURSOR, ZOOM_OUT_CURSOR } from './cursors';
 import { transition } from './machine';
 import type { ToolMachine } from './machine';
+import { selectionEffects } from './selectTool';
 
 /** 缩放工具（Z）：点击放大一档、Alt+点击缩小一档、拖出矩形放大到该区域。 */
 export type ZoomState =
@@ -75,7 +76,9 @@ export const zoomTool: ToolMachine<ZoomState> = {
           ? transition(idle, { type: 'overlay', overlay: null })
           : transition(idle);
       case 'command':
-        return transition(state);
+        return state.kind === 'idle'
+          ? { state, effects: selectionEffects(event, ctx) }
+          : transition(state);
     }
   },
   cursor(state) {

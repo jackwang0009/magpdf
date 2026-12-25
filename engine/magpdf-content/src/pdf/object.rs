@@ -121,6 +121,14 @@ impl PdfDict {
         self.entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
     }
 
+    /// 同 [`Self::get`]，可以改。
+    pub fn get_mut(&mut self, key: &[u8]) -> Option<&mut PdfObject> {
+        self.entries
+            .iter_mut()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v)
+    }
+
     /// 写入一个键：已有同名键则替换它的值（位置不变），否则追加到末尾。
     /// 解析时同名键后来的覆盖先前的，与 PDFium 的 `CPDF_Dictionary::SetFor` 一致。
     pub fn set(&mut self, key: &[u8], value: PdfObject) {

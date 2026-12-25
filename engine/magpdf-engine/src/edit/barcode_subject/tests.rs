@@ -599,3 +599,148 @@ fn a_serial_placeholder_that_moved_on_is_not_a_mismatch() {
         assert_eq!(checks(&session, id), []);
     });
 }
+
+fn readable(content: &str, on: bool) -> ComponentSpec {
+    spec(
+        ComponentKind::Code128,
+        content,
+        &[("showText", OwnedValue::Bool(on))],
+    )
+}
+
+/// 条（回读要读的那一块）的四个角在页面上的位置。
+fn symbol_corners(session: &Session<'_>, id: ObjectId) -> [(f32, f32); 4] {
+    let (_, subject) = session.barcode_subject(id).unwrap();
+    let [x0, y0, x1, y1] = subject.symbol;
+    let [a, b, c, d, e, f] = subject.to_page;
+    [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        .map(|(x, y)| ((a * x + c * y + e) as f32, (b * x + d * y + f) as f32))
+}
+
+fn assert_corners(a: [(f32, f32); 4], b: [(f32, f32); 4], what: &str) {
+    for (p, q) in a.into_iter().zip(b) {
+        assert!(
+            (p.0 - q.0).abs() < 0.01 && (p.1 - q.1).abs() < 0.01,
+            "{what}：{a:?} {b:?}"
+        );
+    }
+}
+
+#[test]
+fn code128_shows_the_text_centred_below_the_bars() {
+    with_lib(|lib| {
+        let mut session = blank(lib);
+        let plain = place(
+            &mut session,
+            &readable("MAG-2026-001", false),
+            (60.0, 760.0),
+        );
+        let shown = place(
+            &mut session,
+            &readable("MAG-2026-001", true),
+            (300.0, 760.0),
+        );
+        assert!(checks(&session, plain).is_empty());
+        assert!(checks(&session, shown).is_empty());
+        // 条的位置和大小一样（左上角都在放下的地方）
+        let size = ComponentKind::Code128.default_size();
+        assert_corners(
+            symbol_corners(&session, plain),
+            symbol_corners(&session, shown).map(|(x, y)| (x - 240.0, y)),
+            "条",
+        );
+        let top = bounds(&mut session, shown)[3];
+        assert!((top - 760.0).abs() < 0.01, "{top}");
+        assert!((bounds(&mut session, shown)[0] - 300.0).abs() < 0.01);
+        assert!(bounds(&mut session, shown)[1] < 760.0 - size - 1.0);
+
+        let z = z_of(&mut session, shown);
+        let page = session.document().load_page(0).unwrap();
+        let form = page.object(z).unwrap();
+        let children: Vec<_> = form.form_objects().collect();
+        assert_eq!(children.len(), 2);
+        let (bars, line) = (&children[0], &children[1]);
+        assert_eq!(
+            (bars.kind(), line.kind()),
+            (pdfium_sys::ObjectKind::Path, pdfium_sys::ObjectKind::Text)
+        );
+        assert_eq!(line.font_size(), Some(7.0));
+        let (bars, line) = (bars.bounds().unwrap(), line.bounds().unwrap());
+        let middle = |b: pdfium_sys::Rect| (b.left + b.right) / 2.0;
+        assert!(
+            (middle(bars) - middle(line)).abs() < 0.3,
+            "{bars:?} {line:?}"
+        );
+        assert!(
+            line.top < bars.bottom && line.bottom >= 0.0,
+            "{bars:?} {line:?}"
+        );
+        let text = page.text().unwrap();
+        let all: String = (0..text.char_count())
+            .filter_map(|i| text.unicode(i))
+            .filter_map(char::from_u32)
+            .collect();
+        assert!(all.contains("MAG-2026-001"), "{all}");
+
+        let saved = session.save_full().unwrap();
+        let document = pdfium_sys::Document::load_bytes(lib, saved.bytes.to_vec(), None).unwrap();
+        let mut reopened = Session::from_document(lib, document);
+        let ids: Vec<ObjectId> = reopened.objects(0).unwrap().iter().map(|o| o.id).collect();
+        assert_eq!(
+            reopened.component(ids[1]).unwrap(),
+            readable("MAG-2026-001", true)
+        );
+        assert!(checks(&reopened, ids[1]).is_empty());
+    });
+}
+
+#[test]
+fn turning_the_text_on_and_off_leaves_the_bars_where_they_were() {
+    with_lib(|lib| {
+        let mut session = blank(lib);
+        let id = place(
+            &mut session,
+            &spec(ComponentKind::Code128, "ABC-123", &[]),
+            (100.0, 600.0),
+        );
+        for turned in [false, true] {
+            if turned {
+                let rect = bounds(&mut session, id);
+                session.transform(&[id], turn(90.0, rect)).unwrap();
+            }
+            let before = symbol_corners(&session, id);
+            session
+                .update_component(id, &readable("ABC-123", true))
+                .unwrap();
+            assert_eq!(session.component(id).unwrap(), readable("ABC-123", true));
+            assert_corners(before, symbol_corners(&session, id), "带上字");
+            assert!(checks(&session, id).is_empty(), "turned={turned}");
+            session
+                .update_component(id, &readable("ABC-123", false))
+                .unwrap();
+            assert_corners(before, symbol_corners(&session, id), "去掉字");
+            let z = z_of(&mut session, id);
+            let page = session.document().load_page(0).unwrap();
+            assert_eq!(page.object(z).unwrap().kind(), pdfium_sys::ObjectKind::Path);
+        }
+    });
+}
+
+#[test]
+fn leaving_the_text_off_writes_the_same_component_as_before() {
+    with_lib(|lib| {
+        let marks = |spec: &ComponentSpec| {
+            let mut session = blank(lib);
+            let id = place(&mut session, spec, (50.0, 700.0));
+            let z = z_of(&mut session, id);
+            let page = session.document().load_page(0).unwrap();
+            let object = page.object(z).unwrap();
+            let mark = |key: &str| object.mark_string(crate::component::MARK, key);
+            (mark("hash"), mark("extra.showText"), object.path_segments())
+        };
+        let without = marks(&spec(ComponentKind::Code128, "ABC-123", &[]));
+        assert!(without.0.is_some());
+        assert_eq!(without.1, None);
+        assert_eq!(marks(&readable("ABC-123", false)), without);
+    });
+}

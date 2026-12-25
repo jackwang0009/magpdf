@@ -174,7 +174,8 @@ fn print(
     hidden: &[Vec<u32>],
     max_dpi: Option<u32>,
 ) -> Result<JobLine, String> {
-    use magpdf_ipc::messages::PrinterStatus;
+    use magpdf_engine::print_forms;
+    use magpdf_ipc::messages::{PrintAnnotations, PrinterStatus};
     use magpdf_print::PrintError;
     use magpdf_print::check::check_settings;
     use magpdf_print::render::{PrintRun, RenderStyle, print_document};
@@ -194,8 +195,24 @@ fn print(
     };
     let bytes = std::fs::read(source).map_err(|error| format!("读不到要打印的页：{error}"))?;
     let lib = Library::init().map_err(|error| format!("PDFium 没能启动：{error}"))?;
-    let doc = Document::load_bytes(&lib, bytes, None)
-        .map_err(|error| format!("要打印的页打不开：{error}"))?;
+    let load = |bytes| {
+        Document::load_bytes(&lib, bytes, None)
+            .map_err(|error| format!("要打印的页打不开：{error}"))
+    };
+    let doc = load(bytes)?;
+    // PDFium 打印时不画表单域，要先画进页面内容
+    let doc = match print_forms::flatten(&doc, settings.annotations)
+        .map_err(|error| format!("表单域没能画到页面上：{error}"))?
+    {
+        Some(flattened) => load(flattened)?,
+        None => doc,
+    };
+    // 只打表单域时页面原来的对象都去掉了，没有要跳过的
+    let hidden: &[Vec<u32>] = if settings.annotations == PrintAnnotations::FormsOnly {
+        &[]
+    } else {
+        hidden
+    };
     let page_count = doc.page_count();
     let prepared = prepare(&settings.printer, settings).map_err(|error| error.to_string())?;
     let run = PrintRun {

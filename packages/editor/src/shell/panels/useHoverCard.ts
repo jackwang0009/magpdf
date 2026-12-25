@@ -87,13 +87,20 @@ class HoverCardTimer<T> implements HoverTriggers<T> {
       const anchor = this.shown ?? this.waiting;
       if (anchor && event.target instanceof Node && event.target.contains(anchor)) this.dismiss();
     };
-    const events = ['pointerdown', 'keydown', 'wheel', 'dragstart'] as const;
+    const events = ['pointerdown', 'wheel', 'dragstart'] as const;
     for (const type of events) {
       target.addEventListener(type, this.dismiss, { capture: true, passive: true });
     }
+    // 大图出着时按 Esc 只收大图，不往外传：不然同一下 Esc 还会取消画布上的选择
+    const pressed = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && this.shown) event.stopPropagation();
+      this.dismiss();
+    };
+    target.addEventListener('keydown', pressed, { capture: true, passive: true });
     target.addEventListener('scroll', scrolled, true);
     return () => {
       for (const type of events) target.removeEventListener(type, this.dismiss, true);
+      target.removeEventListener('keydown', pressed, true);
       target.removeEventListener('scroll', scrolled, true);
       this.dismiss();
     };

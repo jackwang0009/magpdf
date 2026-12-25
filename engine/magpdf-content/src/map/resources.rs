@@ -106,6 +106,27 @@ pub trait Resources {
     }
 }
 
+/// 混合模式的名字（ISO 32000-1 表 136、137；`Compatible` 等于 `Normal`）。
+pub const BLEND_MODES: [&str; 17] = [
+    "Normal",
+    "Compatible",
+    "Multiply",
+    "Screen",
+    "Overlay",
+    "Darken",
+    "Lighten",
+    "ColorDodge",
+    "ColorBurn",
+    "HardLight",
+    "SoftLight",
+    "Difference",
+    "Exclusion",
+    "Hue",
+    "Saturation",
+    "Color",
+    "Luminosity",
+];
+
 /// ExtGState 一个条目按 [`GsParam`] 的读法取值。
 fn gs_param(doc: &PdfDocument, key: &[u8], value: &PdfObject) -> GsParam {
     let resolved = doc.resolve(Some(value)).unwrap_or(PdfObject::Null);
@@ -125,12 +146,25 @@ fn gs_param(doc: &PdfDocument, key: &[u8], value: &PdfObject) -> GsParam {
             PdfObject::Null => false,
             _ => true,
         }),
+        // 数组按先后试，取第一个认得的（ISO 32000-1 11.3.5）；一个都不认得时留第一个
         b"BM" => GsParam::Name(match &resolved {
-            PdfObject::Array(items) => items
-                .first()
-                .and_then(|b| doc.resolve(Some(b)))
-                .map(|b| name(&b))
-                .unwrap_or_default(),
+            PdfObject::Array(items) => {
+                let names: Vec<Vec<u8>> = items
+                    .iter()
+                    .filter_map(|b| doc.resolve(Some(b)))
+                    .map(|b| name(&b))
+                    .collect();
+                names
+                    .iter()
+                    .find(|n| {
+                        BLEND_MODES
+                            .iter()
+                            .any(|known| known.as_bytes() == n.as_slice())
+                    })
+                    .or_else(|| names.first())
+                    .cloned()
+                    .unwrap_or_default()
+            }
             other => name(other),
         }),
         b"RI" => GsParam::Name(name(&resolved)),

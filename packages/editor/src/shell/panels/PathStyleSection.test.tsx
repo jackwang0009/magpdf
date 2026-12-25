@@ -213,6 +213,11 @@ describe('属性面板：路径外观', () => {
     expect(toggle(view, t.shapes.noFill).title).toBe(t.shapes.needPaint);
     expect(input(view, t.shapes.lineWidth).disabled).toBe(true);
     expect(dash(view).disabled).toBe(true);
+    // 灰着说原因
+    expect([input(view, t.shapes.lineWidth).title, dash(view).title]).toEqual([
+      t.shapes.strokeFirst,
+      t.shapes.strokeFirst,
+    ]);
     await bumpVersion();
     act(() => toggle(view, t.shapes.noStroke).click());
     expect(patches.at(-1)).toEqual([['a'], { stroke: '#000000' }]);

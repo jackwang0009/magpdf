@@ -5,6 +5,7 @@ import type { Root } from 'react-dom/client';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { COMPONENT_DEFAULTS, mockComponentObject } from '../document/components';
 import { t } from '../i18n';
+import { DEFAULT_SETTINGS } from '../settings';
 import { editorStore } from '../store/editorStore';
 import { EditorHostContext } from './editorHost';
 import type { EditorHost } from './editorHost';
@@ -146,6 +147,38 @@ describe('状态栏：套打填了几项', () => {
     render();
     open(false, true);
     expect(text()).toBeNull();
+  });
+});
+
+describe('状态栏：长度单位', () => {
+  afterEach(() => {
+    act(() => {
+      editorStore.getState().setSettings(DEFAULT_SETTINGS);
+      editorStore.getState().setPointer(null);
+      editorStore.getState().closeDocument('units');
+    });
+  });
+
+  it('页面尺寸和光标坐标按偏好设置的单位写', () => {
+    act(() =>
+      editorStore.getState().openDocument({
+        id: 'units',
+        name: '单位.pdf',
+        dirty: false,
+        version: 0,
+        pages: [{ index: 0, width: 595.28, height: 841.89, objects: [] }],
+      }),
+    );
+    render();
+    act(() => editorStore.getState().setPointer({ page: 0, x: 72, y: 36 }));
+    expect(container!.textContent).toContain('210×297 mm');
+    expect(container!.querySelector('.mg-status-pointer')?.textContent).toBe('X 25.40  Y 12.70 mm');
+    act(() => editorStore.getState().setSettings({ ...DEFAULT_SETTINGS, unit: 'pt' }));
+    expect(container!.textContent).toContain('595×842 pt');
+    expect(container!.querySelector('.mg-status-pointer')?.textContent).toBe('X 72.0  Y 36.0 pt');
+    act(() => editorStore.getState().setSettings({ ...DEFAULT_SETTINGS, unit: 'px' }));
+    expect(container!.textContent).toContain('794×1123 px');
+    expect(container!.querySelector('.mg-status-pointer')?.textContent).toBe('X 96.0  Y 48.0 px');
   });
 });
 

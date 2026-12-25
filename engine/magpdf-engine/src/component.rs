@@ -379,7 +379,7 @@ pub struct ComponentSpec {
 }
 
 /// 条码一个模块的宽度（pt），约 0.35 mm。
-const MODULE: f32 = 1.0;
+pub(crate) const MODULE: f32 = 1.0;
 
 const QR_TOO_LONG: &str = "当前纠错等级下，QR 码装不下这些内容";
 
@@ -584,6 +584,12 @@ impl ComponentSpec {
     /// 写进标记内容的特有参数（起作用的那些）现在的值：没有框时框的几项不算，字距、首行缩进是 0 时也不算，不写。
     pub(crate) fn marked_extras(&self) -> BTreeMap<String, OwnedValue> {
         let mut extras = self.resolved_extras();
+        // Code 128 不带可读文字（默认）时不记，和加这个参数以前生成的一个字节不差
+        if self.kind == ComponentKind::Code128
+            && extras.get("showText") == Some(&OwnedValue::Bool(false))
+        {
+            extras.remove("showText");
+        }
         if self.kind == ComponentKind::Text {
             if self.box_width().is_none() {
                 extras.retain(|key, _| !BOX_PARAMS.contains(&key.as_str()));
@@ -713,36 +719,14 @@ impl ComponentSpec {
             ComponentKind::Code128 => {
                 let modules =
                     code128_modules(&content).map_err(|_| pdfium_sys::Error::PageObject)?;
-                let bottom = top - self.size;
-                let object =
-                    PageObject::new_path(left, bottom).ok_or(pdfium_sys::Error::PageObject)?;
-                let object = DetachedObject::adopt(object);
-                let live = object.as_object();
-                let mut x = left;
-                let mut first = true;
-                for (index, width) in modules.iter().enumerate() {
-                    let w = f32::from(*width) * MODULE;
-                    if index.is_multiple_of(2) {
-                        // 条（黑），一个矩形子路径
-                        if !first {
-                            live.move_to(x, bottom)?;
-                        }
-                        first = false;
-                        live.line_to(x + w, bottom)?;
-                        live.line_to(x + w, top)?;
-                        live.line_to(x, top)?;
-                        live.close_path()?;
-                    }
-                    x += w;
+                // 带可读文字时是一个 Form（条和字），不带时还是原来那一条路径，内容流一个字节不差
+                if self.extra_bool("showText") {
+                    barcode_component::build_code128(
+                        page, &modules, &content, self.size, left, top,
+                    )?
+                } else {
+                    code128_bars(&modules, left, top - self.size, top)?
                 }
-                live.set_path_fill(true, false)?;
-                live.set_fill_color(Rgba {
-                    r: 0,
-                    g: 0,
-                    b: 0,
-                    a: 255,
-                })?;
-                object
             }
             ComponentKind::Qr => self.build_qr(page, &content, left, top)?,
             ComponentKind::TextStamp => {
@@ -1243,6 +1227,43 @@ fn new_qr_path() -> pdfium_sys::Result<DetachedObject> {
     PageObject::new_path(0.0, 0.0)
         .map(DetachedObject::adopt)
         .ok_or(pdfium_sys::Error::PageObject)
+}
+
+/// Code 128 的条：一条填充路径，每根条一个矩形子路径，从 `(left, bottom)` 往右铺到 `top`。
+pub(crate) fn code128_bars(
+    modules: &[u8],
+    left: f32,
+    bottom: f32,
+    top: f32,
+) -> pdfium_sys::Result<DetachedObject> {
+    let object = PageObject::new_path(left, bottom).ok_or(pdfium_sys::Error::PageObject)?;
+    let object = DetachedObject::adopt(object);
+    let live = object.as_object();
+    let mut x = left;
+    let mut first = true;
+    for (index, width) in modules.iter().enumerate() {
+        let w = f32::from(*width) * MODULE;
+        if index.is_multiple_of(2) {
+            // 条（黑），一个矩形子路径
+            if !first {
+                live.move_to(x, bottom)?;
+            }
+            first = false;
+            live.line_to(x + w, bottom)?;
+            live.line_to(x + w, top)?;
+            live.line_to(x, top)?;
+            live.close_path()?;
+        }
+        x += w;
+    }
+    live.set_path_fill(true, false)?;
+    live.set_fill_color(Rgba {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: 255,
+    })?;
+    Ok(object)
 }
 
 pub(crate) fn rect_subpath(

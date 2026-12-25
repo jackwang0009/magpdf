@@ -534,3 +534,74 @@ fn a_batch_stops_at_a_file_that_is_already_there_and_keeps_what_it_wrote() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// 表单域和画布一样画进导出的图（`Hidden` 的不画、不看“打印”标志），要不要底图都一样；只导出选中的对象时不画。
+#[test]
+fn form_fields_are_drawn_like_on_the_canvas() {
+    let dir = temp_dir("forms");
+    let source = dir.join("source.pdf");
+    // 页面内容是左边的红块；域：中间没有“打印”标志的（照样画），右边隐藏的
+    let widget = |rect: &str, flags: u32| {
+        format!(
+            "<< /Type /Annot /Subtype /Widget /FT /Btn /Rect [{rect}] /F {flags} /AS /Yes \
+             /AP << /N << /Yes 7 0 R >> >> >>"
+        )
+    };
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 60] /Resources << >> /Contents 4 0 R \
+         /Annots [5 0 R 6 0 R] >>"
+            .to_owned(),
+        stream("", "1 0 0 rg 10 10 20 40 re f"),
+        widget("40 10 60 50", 0),
+        widget("70 10 90 50", 2),
+        stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 20 40]",
+            "0 g 0 0 20 40 re f",
+        ),
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, body) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", index + 1).as_bytes());
+    }
+    let xref = out.len();
+    let size = objects.len() + 1;
+    out.extend_from_slice(format!("xref\n0 {size}\n0000000000 65535 f \n").as_bytes());
+    for offset in offsets {
+        out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+    );
+    std::fs::write(&source, out).unwrap();
+
+    for backdrop in [true, false] {
+        let file = dir.join(format!("{backdrop}.png"));
+        let mut job = spec(&source, std::slice::from_ref(&file), "png", 72);
+        job["backdrop"] = json!(backdrop);
+        done(&job);
+        let image = Png::read(&file);
+        assert_eq!(image.pixel(20, 30), [255, 0, 0, 255], "{backdrop}");
+        assert_eq!(image.pixel(50, 30), [0, 0, 0, 255], "{backdrop}");
+        assert_eq!(image.pixel(80, 30), [255, 255, 255, 255], "{backdrop}");
+    }
+    let file = dir.join("只导出红块.png");
+    let mut job = spec(&source, std::slice::from_ref(&file), "png", 72);
+    job["only"] = json!([0]);
+    done(&job);
+    let image = Png::read(&file);
+    assert!(image.width < 30, "按选中对象的范围裁：{}", image.width);
+    assert!(
+        image
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == [255, 0, 0, 255] || p[3] < 255),
+        "只有红块，没有表单域"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

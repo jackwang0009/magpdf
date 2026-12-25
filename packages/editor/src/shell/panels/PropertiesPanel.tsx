@@ -38,12 +38,13 @@ import {
 import { regenerateComponent } from '../../store/regenerate';
 import { overlayOnlyDetail } from '../DocumentBanner';
 import { useEditorHost } from '../editorHost';
-import { MmField } from '../MmField';
+import { LengthField } from '../LengthField';
 import { RatioLock } from '../RatioLock';
 import { useSelectionBox } from '../useSelectionBox';
 import { BarcodeChecks, FoundBarcodes } from './BarcodeSection';
 import { ComponentParamsForm } from './ComponentParamsForm';
 import { objectTypeIcons } from './objectTypeIcons';
+import { BlendModeSection } from './BlendMode';
 import { PathStyleSection } from './PathStyleSection';
 import { ShellContext } from '../shellContext';
 import { isSeamPart } from '../../document/objectLabel';
@@ -87,19 +88,21 @@ export function PropertiesPanel() {
     doc,
     objects.map(({ o }) => o.id),
   );
-  const readOnly =
-    frozen.length > 0 ? (
-      <p
-        className="mg-props-readonly"
-        title={blockedReason ? undefined : overlayOnlyDetail(frozen)}
-      >
-        <Icon name="lock" size={12} /> {blockedReason ?? t.overlayOnly.properties}
-      </p>
-    ) : locked ? (
-      <p className="mg-props-readonly">
-        <Icon name="lock" size={12} /> {t.grouping.lockedProperties}
-      </p>
-    ) : null;
+  /** 面板顶上写的只读原因 */
+  const readOnlyText =
+    frozen.length > 0
+      ? (blockedReason ?? t.overlayOnly.properties)
+      : locked
+        ? t.grouping.lockedProperties
+        : undefined;
+  const readOnly = readOnlyText ? (
+    <p
+      className="mg-props-readonly"
+      title={frozen.length > 0 && !blockedReason ? overlayOnlyDetail(frozen) : undefined}
+    >
+      <Icon name="lock" size={12} /> {readOnlyText}
+    </p>
+  ) : null;
   // 选中的全是路径（不是组件）时能改外观；几个一起改，里面有别的对象时引擎整条不收，这里就不给改
   const appearance = objects.every(({ o }) => o.type === 'path' && !o.component) ? (
     <PathStyleSection
@@ -110,8 +113,20 @@ export function PropertiesPanel() {
       documentId={doc.snapshot.id}
       version={doc.snapshot.version}
       readOnly={frozen.length > 0 || locked}
+      readOnlyReason={readOnlyText}
     />
   ) : null;
+  // 不全是路径、又都能有混合模式的（文字、图像、内容组）：单独一节
+  const blend =
+    !appearance && objects.every(({ o }) => blendable(o)) ? (
+      <BlendModeSection
+        key={`blend|${doc.snapshot.id}|${objects.map(({ o }) => o.id).join(' ')}`}
+        ids={objects.map(({ o }) => o.id)}
+        documentId={doc.snapshot.id}
+        version={doc.snapshot.version}
+        readOnlyReason={readOnlyText}
+      />
+    ) : null;
   // 被别的形状剪切着的（裁剪过的图用裁剪那一套，不在这里说）：多一行“剪切”，能在这里去掉
   const shapeClipped = objects.filter(({ o }) => o.clipped && !o.cropped).map(({ o }) => o.id);
   const clip = shapeClipped.length > 0 ? <ClipSection doc={doc} ids={shapeClipped} /> : null;
@@ -132,6 +147,7 @@ export function PropertiesPanel() {
         {transform}
         {clip}
         {appearance}
+        {blend}
       </PanelFrame>
     );
   }
@@ -247,6 +263,7 @@ export function PropertiesPanel() {
           documentId={documentId}
         />
       )}
+      {blend}
       {object.appearance?.kind === 'barcode' && !object.component ? (
         <PropertySection title={t.properties.componentParams}>
           <div className="mg-props-grid">
@@ -295,13 +312,14 @@ function TransformSection({
   const inSession = useEditorStore((s) => s.transform?.documentId === doc.snapshot.id);
   const documentId = doc.snapshot.id;
   const editor = host?.documentEditor(documentId);
+  const unit = useEditorStore((s) => s.settings.unit);
   const turn = inSession ? t.transform.inSession : turnReason(doc, Boolean(editor));
   // 锁定、只读的原因面板顶上写过了，这里只写别的
   const note = explained
     ? undefined
     : (box.moveReason ?? (component ? t.properties.componentSizeHint : undefined));
   return (
-    <PropertySection title={t.properties.transform}>
+    <PropertySection title={format(t.properties.transform, { unit })}>
       <div className="mg-transform-grid">
         {transformFields.map(([axis, label]) => {
           const size = axis === 'width' || axis === 'height';
@@ -310,7 +328,7 @@ function TransformSection({
             <Fragment key={axis}>
               <label className="mg-transform-field">
                 <span aria-hidden>{label}</span>
-                <MmField
+                <LengthField
                   label={label}
                   value={box.rect ? box.rect[axis] : null}
                   positive={size}
@@ -752,6 +770,12 @@ function RotateField({
       <span className="mg-field-unit">°</span>
     </span>
   );
+}
+
+/** 可能有混合模式的对象：路径、文字、图像、内容组（组件、底图没有）。有没有最后看引擎给不给。 */
+function blendable(object: PageObject): boolean {
+  if (object.component || object.backdrop) return false;
+  return ['path', 'text', 'image', 'form'].includes(object.type);
 }
 
 /**

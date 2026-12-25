@@ -20,14 +20,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use magpdf_content::PdfDocument;
 use magpdf_content::map::map_page;
 use magpdf_content::map::ops::{OpParams, compare_pages};
+use magpdf_content::pdf::noprint::NoPrintError;
 use magpdf_content::pdf::object::{PdfObject, PdfStreamRef};
 use magpdf_content::pdf::ocg::reveal_view_layers;
 use magpdf_content::pdf::overlay::{OverlayLayerError, register};
 use magpdf_content::pdf::pages::{PageInfo, walk_pages};
-use magpdf_ipc::messages::{GroupInfo, LineDash, TransformLabel};
+use magpdf_ipc::messages::{BlendMode, GroupInfo, LineDash, TransformLabel};
 use pdfium_sys::{
-    Bitmap, ClipBoxes, DetachedObject, Document, Library, Matrix, ObjectKind, Page, PageGeometry,
-    PageObject, Rect, RenderOptions, Rgba, SaveFlags,
+    Bitmap, ClipBoxes, DetachedObject, Document, FormEnvironment, Library, Matrix, ObjectKind,
+    Page, PageGeometry, PageObject, Rect, RenderOptions, Rgba, SaveFlags,
 };
 
 use crate::compare::{Thresholds, compare};
@@ -39,10 +40,12 @@ use crate::component_digest::HASH;
 use crate::image_component::{ImageAsset, ImageInfo, ImageKind, check_opacity};
 use crate::ocr_layer::{self, LayerError, OcrLayer, is_ocr_layer};
 use crate::overlay::is_backdrop;
+use crate::print_forms;
 use crate::serial_component;
 use magpdf_components::template::Vars;
 
 mod barcode_subject;
+mod blend;
 mod clipboard;
 mod colors;
 mod deskew;
@@ -51,7 +54,9 @@ mod form_explode;
 mod grouping;
 mod image_edit;
 mod integrity;
+mod layers;
 mod line_edit;
+mod reading;
 mod repaint;
 mod seam;
 mod set_clip;
@@ -120,6 +125,8 @@ pub struct ObjectSummary {
     pub ocr_text: bool,
     /// 套打底图（[`crate::overlay`]）：打印不出来、锁定，点选、框选都跳过它。
     pub backdrop: bool,
+    /// 设为不打印（[`grouping`]）：画布照常画、能选能改，打印时跳过。
+    pub no_print: bool,
     /// 有框的文本现在排成什么样；这时 `bounds` 是框，不是字的墨迹。
     pub text_box: Option<BoxState>,
     /// 设过名字或者填写顺序的字段才有（套打，方案 10.6）。
@@ -141,6 +148,8 @@ pub struct ObjectSummary {
     pub tilted: bool,
     /// 组件里的内容和生成时对不上：被别的软件改过（《私有数据格式》4.5）。
     pub modified: bool,
+    /// 所在的 PDF 图层的名字（[`layers`]），几层套着时是最里面那一层；套打底图不给。
+    pub layer: Option<String>,
 }
 
 /// 有框的文本现在排成什么样（对象摘要里，协议的 `comp.box`）。
@@ -199,6 +208,9 @@ pub enum EditError {
     /// 套打底图的图层没能登记进提取出的文件（[`magpdf_content::pdf::overlay::register`]），说明是给开发看的。
     #[error("套打图层写不进文件：{0}")]
     Layers(#[from] OverlayLayerError),
+    /// 设为不打印的内容没能包进提取出的文件里的图层（[`magpdf_content::pdf::noprint`]），说明是给开发看的。
+    #[error("不打印的设置写不进文件：{0}")]
+    NoPrint(#[from] NoPrintError),
     /// 这一页重新生成内容流后对象会变，不能修改原有对象（方案 2.3 的降级）。
     #[error("第 {} 页不能修改原有对象：{reason}", .page + 1)]
     PageNotEditable { page: usize, reason: &'static str },
@@ -265,6 +277,8 @@ pub struct ObjectStyle {
     pub dash: Option<LineDash>,
     /// 路径的不透明度（0–1）；别的对象为 `None`
     pub opacity: Option<f32>,
+    /// 混合模式（[`blend`]）；不能改的对象（组件、印章、签名、套打底图、渐变）和查不出来时为 `None`
+    pub blend_mode: Option<BlendMode>,
 }
 
 /// 改字的结果（方案 5.2 的哪一级）。
@@ -313,7 +327,7 @@ fn text_problem(error: &magpdf_text::EditError) -> String {
         magpdf_text::EditError::NotEditable => {
             "这段文字没有 Unicode 映射，读不出原来的字，改不了".to_owned()
         }
-        magpdf_text::EditError::Type3Font => "这段文字用的是 Type3 字体，原型改不了".to_owned(),
+        magpdf_text::EditError::Type3Font => "这段文字用的是 Type3 字体，改不了".to_owned(),
         // 读回核对（magpdf_text::verify）：各种写字的办法都试过了，写进去的字还是会读成别的字，文档没动
         magpdf_text::EditError::Unreadable => error.to_string(),
         magpdf_text::EditError::NoTier(detail) => format!("找不到能显示这些字的字体（{detail}）"),
@@ -779,6 +793,9 @@ pub struct Session<'lib> {
     untangled: BTreeSet<usize>,
     /// 原来的内容影响不到后加的东西的页（见 [`streams`]）。
     fenced: BTreeSet<usize>,
+    /// 可能带着不打印标记的页：PDFium 的页序号。写出文件时这些页和改过的页里带标记的内容补上图层
+    /// （[`crate::save`]）。
+    no_print_pages: BTreeSet<usize>,
     /// 这份打开的文档的编号（进程里不重复）：剪贴板靠它认出是不是粘回了同一份文档（见 [`clipboard`]）。
     instance: u64,
     /// 打开时补过什么、哪些地方不能改（见 [`crate::prepare`]）。
@@ -787,6 +804,8 @@ pub struct Session<'lib> {
     garbled: BTreeMap<usize, bool>,
     /// 组件有没有被别的软件改过（见 [`integrity`]），查过的按对象编号记着。
     checked: BTreeMap<ObjectId, integrity::Checked>,
+    /// 解过内容流的页：图层名、混合模式（见 [`reading`]）。
+    readings: std::cell::RefCell<reading::ReadingCache>,
 }
 
 impl std::fmt::Debug for Session<'_> {
@@ -838,7 +857,10 @@ impl<'lib> Session<'lib> {
 
     /// 接管一份已经打开的文档。里面有改了会画坏的东西时换成补好的那一份（见 [`crate::prepare`]）。
     pub fn from_document(lib: &'lib Library, doc: Document<'lib>) -> Self {
-        let (doc, source) = crate::prepare::prepare(lib, doc);
+        let (doc, mut source) = crate::prepare::prepare(lib, doc);
+        if source.catalog.is_none() && doc.is_encrypted() {
+            source.catalog = crate::prepare::decrypted_catalog(&doc);
+        }
         let file_pages = doc.page_count();
         Self {
             lib,
@@ -865,11 +887,25 @@ impl<'lib> Session<'lib> {
             copied_resources: false,
             untangled: BTreeSet::new(),
             fenced: BTreeSet::new(),
+            no_print_pages: BTreeSet::new(),
             instance: INSTANCES.fetch_add(1, Ordering::Relaxed),
             source,
             garbled: BTreeMap::new(),
             checked: BTreeMap::new(),
+            readings: std::cell::RefCell::default(),
         }
+    }
+
+    /// 打开的文件带着无障碍标签（目录里有 `/StructTreeRoot`，《接口协议》的 `tagged`）。
+    pub fn tagged(&self) -> bool {
+        self.source.catalog.is_some_and(|catalog| catalog.tagged)
+    }
+
+    /// 打开的文件里有能填的表单域（《接口协议》的 `formFields`，打印“仅表单域内容”看它）。
+    pub fn has_form_fields(&self) -> bool {
+        self.source
+            .catalog
+            .is_some_and(|catalog| catalog.form_fields)
     }
 
     /// 底下的文档，查询页面尺寸、另开页面句柄做分层渲染时用。修改要走本类型的命令，否则撤销记录和编号表会
@@ -941,12 +977,24 @@ impl<'lib> Session<'lib> {
         self.doc.release_pages(KEPT_PAGES);
         let page_obj = self.doc.keep_page(page)?;
         let count = page_obj.object_count();
+        // 编组的名字、锁定要看整页才知道，先把每个对象身上记的东西读出来
+        let metas = page_metas(&page_obj);
+        if metas.iter().any(|meta| meta.no_print) {
+            self.no_print_pages.insert(page);
+        }
+        let xobjects = self.source.layered_xobjects;
+        let parse = metas.iter().enumerate().any(|(z, meta)| {
+            page_obj
+                .object(z)
+                .is_some_and(|object| layers::needs_parse(meta, object.kind(), xobjects))
+        });
+        drop(page_obj);
+        let reading = if parse { self.reading(page)? } else { None };
+        let page_obj = self.doc.keep_page(page)?;
         let view = PageView::of(page, &page_obj);
         let ids = page_ids(&mut self.ids, &mut self.next_id, page, count);
         let created = &self.created;
         let mut clips = ClipBoxes::default();
-        // 编组的名字、锁定要看整页才知道，先把每个对象身上记的东西读出来
-        let metas = page_metas(&page_obj);
         let groups = Groups::of(&metas);
         let mut summaries: Vec<ObjectSummary> = (0..count)
             .filter_map(|z| {
@@ -956,6 +1004,7 @@ impl<'lib> Session<'lib> {
                 let labels = Labels {
                     meta: &metas[z],
                     groups: &groups,
+                    layers: reading.as_ref().map(|reading| reading.layers.as_slice()),
                 };
                 Some(summary(id, z, &object, &view, added, &mut clips, labels))
             })
@@ -989,10 +1038,11 @@ impl<'lib> Session<'lib> {
             }
             let added = self.created.contains(id);
             let meta = Meta::read(&object);
-            // 组的名字、锁定要看整页，点中了组里的对象再去读
+            // 组的名字、锁定要看整页，点中了组里的对象再去读；要解内容流的图层名最后一起取
             let labels = Labels {
                 meta: &meta,
                 groups: &Groups::default(),
+                layers: None,
             };
             let hit = summary(*id, z, &object, &view, added, &mut clips, labels);
             if mode == HitMode::Top && !hit.pickable {
@@ -1012,8 +1062,18 @@ impl<'lib> Session<'lib> {
                 hit.locked = groups.locks(meta);
             }
         }
-        let mut hits: Vec<ObjectSummary> = hits.into_iter().map(|(hit, _)| hit).collect();
         drop(page_obj);
+        let xobjects = self.source.layered_xobjects;
+        if hits
+            .iter()
+            .any(|(hit, meta)| layers::needs_parse(meta, hit.kind, xobjects))
+            && let Some(reading) = self.reading(page)?
+        {
+            for (hit, meta) in &mut hits {
+                hit.layer = layers::name_of(meta, hit.z, Some(&reading.layers));
+            }
+        }
+        let mut hits: Vec<ObjectSummary> = hits.into_iter().map(|(hit, _)| hit).collect();
         self.find_modified(page, &mut hits);
         Ok(hits)
     }
@@ -1322,14 +1382,13 @@ impl<'lib> Session<'lib> {
     }
 
     /// 内容流里写下来的先后和页面上的一样吗：按现在的内容流重新解析一份这一页，逐个比对象的种类、包围盒和
-    /// 颜色（叠在一起的同样大小的方块只差颜色）。
+    /// 颜色（叠在一起的同样大小的方块只差颜色；哪些颜色能比见 [`same_paint`]）。
     ///
     /// PDFium 重新生成内容流时只重写改过的那几条流，每个对象写回它记着的那条，流和流在 `/Contents` 里的先后
     /// 不变。摘下再插回的对象，记着的流和新位置对不上时跟着旁边的对象走（分支上的补丁，原版不核对，跨流调
     /// 层级写下来的还是原来的先后）。按理不会对不上了，留着核对：存盘再打开就变回去的话，不如当场不改。
     ///
-    /// Form（置入的组件、内容组）自己不画颜色，不能比：刚置入的读不出颜色，重新解析出来的是图形状态里的默认黑色。
-    /// 换成比里面的东西，同样大小的两个章叠在一起也分得出来。
+    /// Form（置入的组件、内容组）换成比里面的东西，同样大小的两个章叠在一起也分得出来。
     fn order_written(&self, page: usize) -> Result<bool> {
         self.order_written_after(page, &[])
     }
@@ -1340,26 +1399,36 @@ impl<'lib> Session<'lib> {
     fn order_written_after(&self, page: usize, reclipped: &[usize]) -> Result<bool> {
         let rounded =
             |b: Rect| [b.left, b.bottom, b.right, b.top].map(|v| (v * 10.0).round() as i64);
-        let look = |o: &PageObject<'_>| {
-            let colors = (o.kind() != ObjectKind::Form).then(|| (o.fill_color(), o.stroke_color()));
-            (o.kind(), o.bounds().map(rounded), colors)
-        };
-        let signature = |z: usize, object: Option<PageObject<'_>>| {
-            object.map(|o| {
-                let inside: Vec<_> = o.form_objects().map(|child| look(&child)).collect();
-                let mut own = look(&o);
+        let shape = |o: &PageObject<'_>| (o.kind(), o.bounds().map(rounded));
+        let same = |z: usize, now: &PageObject<'_>, written: &PageObject<'_>| {
+            let own = |o: &PageObject<'_>| {
+                let mut shape = shape(o);
                 if o.kind() == ObjectKind::Shading && reclipped.contains(&z) {
-                    own.1 = o.clip_box(&mut ClipBoxes::default()).map(rounded);
+                    shape.1 = o.clip_box(&mut ClipBoxes::default()).map(rounded);
                 }
-                (own, inside)
-            })
+                shape
+            };
+            let (inside, written_inside): (Vec<_>, Vec<_>) = (
+                now.form_objects().collect(),
+                written.form_objects().collect(),
+            );
+            own(now) == own(written)
+                && same_paint(now, written)
+                && inside.len() == written_inside.len()
+                && inside
+                    .iter()
+                    .zip(&written_inside)
+                    .all(|(a, b)| shape(a) == shape(b) && same_paint(a, b))
         };
         let kept = self.doc.keep_page(page)?;
         // `page` 给的是一直开着的那一份；要另外加载一份才是按内容流重新解析的
         let fresh = self.doc.load_page(page)?;
         let count = kept.object_count();
         Ok(count == fresh.object_count()
-            && (0..count).all(|z| signature(z, kept.object(z)) == signature(z, fresh.object(z))))
+            && (0..count).all(|z| match (kept.object(z), fresh.object(z)) {
+                (Some(now), Some(written)) => same(z, &now, &written),
+                _ => false,
+            }))
     }
 
     /// 把一页上 `moved` 这几个对象摘下来，按 `target`（整页从下到上的顺序）插回去。
@@ -1945,7 +2014,7 @@ impl<'lib> Session<'lib> {
             return Err(EditError::SourceProtected);
         }
         // 那份文件里有改了会画坏的东西时用补好的那一份，保真校验也和它比
-        let (source, blocked) = crate::prepare::imported(self.lib, source);
+        let (source, record) = crate::prepare::imported(self.lib, source);
         let count = source.page_count();
         let chosen: Vec<usize> = match pages {
             Some(pages) => pages.to_vec(),
@@ -1964,11 +2033,12 @@ impl<'lib> Session<'lib> {
         self.imports
             .push(Original::new(source.shared_bytes(), count));
         let first = self.doc.page_count();
+        self.source.layered_xobjects |= record.layered_xobjects;
         for (i, &page) in chosen.iter().enumerate() {
             // 中途失败的话，已经复制进来的页没排进页序，和删掉的页一样留在 PDFium 的文档里
             self.doc.import_page(&source, page)?;
             self.imported.insert(first + i, (from, page));
-            if blocked.contains(&page) {
+            if record.blocked.contains(&page) {
                 self.source.blocked.insert(first + i);
             }
         }
@@ -1981,9 +2051,81 @@ impl<'lib> Session<'lib> {
     /// 不是修改：文档、撤销记录都不变。页面是现在的样子（改过的内容流随改随生成），连同继承来的属性一起复制。
     /// 页要都在文档里（调用方查过）。
     pub fn extract_pages(&self, pages: &[usize]) -> Result<Vec<u8>> {
+        self.pages_from(&self.doc, pages)
+    }
+
+    /// 同 [`Self::extract_pages`]，给打印用（打印副本里的表单域由 [`crate::print_forms`] 画进页面）。页面上有没有
+    /// 外观流的表单域，或者文档要求重画外观（`/NeedAppearances`）时，先在整份文档的一份副本上按域的值生成，再从
+    /// 副本里取页：取出来的页不带表单字典，在那上面生成的字号、字体和原来对不上。打开着的文档不动。
+    pub fn extract_pages_for_print(&self, pages: &[usize]) -> Result<Vec<u8>> {
+        let redraw = self.redraws_forms();
+        let mut wanted = false;
+        for &page in pages {
+            wanted |= self
+                .doc
+                .load_page(page)?
+                .annotations()
+                .iter()
+                .any(|a| a.widget && (redraw || !a.has_appearance));
+        }
+        if !wanted {
+            return self.extract_pages(pages);
+        }
+        let copy = self.with_appearances(pages)?;
+        self.pages_from(&copy, pages)
+    }
+
+    /// 屏幕上画表单域用的一层：第 `page` 页（PDFium 的页序号）上要显示的表单域画进一份只有这一页的文件里，页面尺寸、
+    /// 旋转和原页一样（见 [`crate::print_forms::screen_layer`]）；没有要画的时是 `None`。没有外观流的照值生成，和打印
+    /// 同一套。打开着的文档不动。调用方手里有这一页的句柄时，先看 [`pdfium_sys::Annotation::shown_on_screen`]，没有
+    /// 要画的就不用调这里（页面没一直开着时，这里要重新解析一遍）。
+    pub fn screen_forms(&self, page: usize) -> Result<Option<Vec<u8>>> {
+        let redraw = self.redraws_forms();
+        let shown: Vec<bool> = self
+            .doc
+            .page(page)?
+            .annotations()
+            .iter()
+            .filter(|a| a.shown_on_screen())
+            .map(|a| redraw || !a.has_appearance)
+            .collect();
+        if shown.is_empty() {
+            return Ok(None);
+        }
+        let regenerated = if shown.contains(&true) {
+            Some(self.with_appearances(&[page])?)
+        } else {
+            None
+        };
+        print_forms::screen_layer(self.lib, regenerated.as_ref().unwrap_or(&self.doc), page)
+    }
+
+    /// 文档要求打开时重画表单域的外观（`/NeedAppearances`）。
+    fn redraws_forms(&self) -> bool {
+        self.source
+            .catalog
+            .as_ref()
+            .is_some_and(|catalog| catalog.need_appearances)
+    }
+
+    /// 整份文档的一份副本，这几页上没有外观流的表单域按域的值生成好了（要求重画时全部重画）。打开着的文档不动。
+    fn with_appearances(&self, pages: &[usize]) -> Result<Document<'lib>> {
+        let bytes = self.doc.save_to_vec(SaveFlags::REMOVE_SECURITY)?;
+        let copy = Document::load_bytes(self.lib, bytes, None).map_err(EditError::Source)?;
+        {
+            let forms = FormEnvironment::new(&copy)?;
+            for &page in pages {
+                forms.generate_appearances(&copy.load_page(page)?);
+            }
+        }
+        Ok(copy)
+    }
+
+    /// 把 `source`（这份文档，或者它的一份副本）的这几页另存成新的一份。
+    fn pages_from(&self, source: &Document<'_>, pages: &[usize]) -> Result<Vec<u8>> {
         let out = Document::create(self.lib)?;
         for &page in pages {
-            out.import_page(&self.doc, page)?;
+            out.import_page(source, page)?;
         }
         let bytes = Arc::new(out.save_to_vec(SaveFlags::NO_INCREMENTAL)?);
         // 和存盘一样：改过内容的页里，生成器删掉的图形状态名字补回去
@@ -1993,8 +2135,15 @@ impl<'lib> Session<'lib> {
             .collect();
         let bytes = crate::save::restore_states(&bytes, &changed)
             .unwrap_or_else(|| Arc::unwrap_or_clone(bytes));
-        // 导入页面不带文档目录里的图层登记，套打底图要补上
-        Ok(register(&bytes)?.unwrap_or(bytes))
+        // 导入页面不带文档目录里的图层登记，套打底图、不打印的内容要补上
+        let bytes = Arc::new(register(&bytes)?.unwrap_or(bytes));
+        let marked = (0..pages.len())
+            .filter(|&at| touched.contains(&pages[at]) || self.no_print_pages.contains(&pages[at]))
+            .collect();
+        // 新的一份没有加密
+        let used = !self.no_print_pages.is_empty();
+        let hidden = crate::save::hide_from_print(&bytes, &marked, used, "")?;
+        Ok(hidden.unwrap_or_else(|| Arc::unwrap_or_clone(bytes)))
     }
 
     /// 删掉这几页（《接口协议》6.2 `page.delete`）：页面从页序里拿掉，还留在 PDFium 的文档里，撤销时放回原处
@@ -2097,7 +2246,13 @@ impl<'lib> Session<'lib> {
         crate::save::PageEdits {
             order: self.pages_reordered().then_some(self.order.as_slice()),
             touched,
+            no_print: &self.no_print_pages,
         }
+    }
+
+    /// 记下第 `page` 页上可能有不打印的对象。
+    fn hides_on(&mut self, page: usize) {
+        self.no_print_pages.insert(page);
     }
 
     /// 存盘时并不并定义的副本：写过文件里定义的颜色空间、改剪切时复制过字体和图像时，从打开的文件里最大的号
@@ -2370,12 +2525,25 @@ impl<'lib> Session<'lib> {
         let object = page_obj.object(z).ok_or(EditError::NoObject(id))?;
         let (filled, stroked) = colors::painted(&object);
         let (line_width, dash, opacity) = shape::path_appearance(&object);
-        Ok(ObjectStyle {
+        let blendable = blend::blendable(&object).is_ok();
+        let style = ObjectStyle {
             fill: filled.then(|| object.fill_color()).flatten(),
             stroke: stroked.then(|| object.stroke_color()).flatten(),
             line_width,
             dash,
             opacity,
+            blend_mode: None,
+        };
+        drop(page_obj);
+        let blend_mode = if blendable {
+            self.reading(page)?
+                .and_then(|reading| reading.blends.get(z).copied())
+        } else {
+            None
+        };
+        Ok(ObjectStyle {
+            blend_mode,
+            ..style
         })
     }
 
@@ -3104,6 +3272,17 @@ impl<'lib> Session<'lib> {
             .collect()
     }
 
+    /// 这一页上设为不打印的对象现在的层级（打印预览、打印检查照它跳过）。
+    pub fn no_print_z_indices(&self, page: usize) -> Result<Vec<usize>> {
+        let page_obj = self.doc.keep_page(page)?;
+        Ok(page_metas(&page_obj)
+            .iter()
+            .enumerate()
+            .filter(|(_, meta)| meta.no_print)
+            .map(|(z, _)| z)
+            .collect())
+    }
+
     /// 对象在哪一页（PDFium 的页序号）、第几层。删掉的页上的对象当作不存在：撤销记录里碰到它们的步骤，
     /// 总是在那一页放回来之后才会重做或撤销。
     fn locate(&self, id: ObjectId) -> Result<(usize, usize)> {
@@ -3454,6 +3633,20 @@ fn same_shape(a: &Shape, b: &Shape) -> bool {
         }
 }
 
+/// 内存里的对象和按内容流重新解析出来的那一个，颜色一样吗。
+///
+/// Form 自己不画颜色，不比：刚置入的读不出颜色，重新解析出来的是图形状态里的默认黑色。图片只在两边都读得出
+/// 颜色时比：重新解析出来的图片读不出颜色（蒙版除外），刚置入的印章、签名设不透明度时写过填充色。
+fn same_paint(now: &PageObject<'_>, written: &PageObject<'_>) -> bool {
+    match now.kind() {
+        ObjectKind::Form => true,
+        ObjectKind::Image if now.fill_color().is_none() || written.fill_color().is_none() => true,
+        _ => {
+            now.fill_color() == written.fill_color() && now.stroke_color() == written.stroke_color()
+        }
+    }
+}
+
 fn same_shapes(a: &[Shape], b: &[Shape]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_shape(x, y))
 }
@@ -3623,6 +3816,8 @@ impl PageView {
 struct Labels<'a> {
     meta: &'a Meta,
     groups: &'a Groups<'a>,
+    /// 这一页解内容流认出来的图层名（用不着解时是 `None`）。
+    layers: Option<&'a [Option<String>]>,
 }
 
 fn summary(
@@ -3634,7 +3829,11 @@ fn summary(
     clips: &mut ClipBoxes,
     labels: Labels<'_>,
 ) -> ObjectSummary {
-    let Labels { meta, groups } = labels;
+    let Labels {
+        meta,
+        groups,
+        layers,
+    } = labels;
     let ocr_text = meta.is_ocr_text();
     let backdrop = meta.is_backdrop();
     // 身上没有对应标记的对象不用一层层找
@@ -3694,6 +3893,7 @@ fn summary(
         added,
         ocr_text,
         backdrop,
+        no_print: meta.no_print,
         text_box,
         field,
         cropped,
@@ -3706,6 +3906,7 @@ fn summary(
         locked: groups.locks(meta),
         tilted,
         modified: false,
+        layer: layers::name_of(meta, z, layers),
     }
 }
 
@@ -7239,6 +7440,7 @@ mod tests {
                     line_width: None,
                     dash: None,
                     opacity: Some(1.0),
+                    blend_mode: Some(magpdf_ipc::messages::BlendMode::Normal),
                 }
             );
             session.set_fill_rgb(&[id], 200, 10, 20).unwrap();

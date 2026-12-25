@@ -13,6 +13,7 @@ import { editorStore } from '../../store/editorStore';
 import { cssPxPerPt } from '../../view/viewState';
 import { EditorHostContext } from '../editorHost';
 import type { EditorHost } from '../editorHost';
+import { DEFAULT_SETTINGS } from '../../settings';
 import { CURSOR_COLOR_DELAY_MS, InfoPanel, lengthText } from './InfoPanel';
 import { paperName } from './paperName';
 import type { PanelVisibility } from './usePanelVisible';
@@ -235,6 +236,20 @@ describe('信息面板：光标', () => {
   });
 });
 
+describe('信息面板：长度单位', () => {
+  afterEach(() => editorStore.getState().setSettings(DEFAULT_SETTINGS));
+
+  it('第一个数按偏好设置的单位；单位是 pt 时只写一个', async () => {
+    editorStore.getState().setSettings({ ...DEFAULT_SETTINGS, unit: 'px' });
+    await render();
+    await point(72, 36);
+    expect(cursor()['X']).toBe('96.0 px · 72.00 pt');
+    await act(async () => editorStore.getState().setSettings({ ...DEFAULT_SETTINGS, unit: 'pt' }));
+    expect(cursor()['X']).toBe('72.0 pt');
+    expect(rows(t.info.pageSection)[t.info.pageSize]).toMatch(/^[\d.]+ × [\d.]+ pt/);
+  });
+});
+
 describe('信息面板：选中的对象', () => {
   it('没选中时说一句', async () => {
     await render();
@@ -260,8 +275,10 @@ describe('信息面板：选中的对象', () => {
     });
     expect(documentFonts).toHaveBeenCalledWith([0]);
     expect(objectColors).toHaveBeenCalledWith(['p0-1']);
-    // 第 1 页 6 个对象，底图在最下面，文字是它上面那个
-    expect(object()[t.info.layerName]).toBe(format(t.info.layer, { page: 1, n: 5, count: 6 }));
+    // 第 1 页 6 个对象，底图在最下面，文字是它上面那个：从下往上数第 2 个
+    expect(object()[t.info.stacking]).toBe(format(t.info.stackingPosition, { n: 2, count: 6 }));
+    // 没设不打印的没有“打印”这一行
+    expect(object()[t.info.printing]).toBeUndefined();
   });
 
   it('路径：填充描边和编组，没有字体', async () => {
@@ -272,6 +289,29 @@ describe('信息面板：选中的对象', () => {
     expect(object()[t.properties.fill]).toBe('CMYK 0/0/0/100');
     expect(object()[t.info.font]).toBeUndefined();
     expect(readText).not.toHaveBeenCalled();
+    // 不在 PDF 图层里的没有“图层”这一行
+    expect(object()[t.info.pdfLayer]).toBeUndefined();
+  });
+
+  it('在 PDF 图层里的写图层名', async () => {
+    await render();
+    act(() => {
+      const snapshot = editorStore.getState().documents[ID]!.snapshot;
+      editorStore.getState().updateSnapshot(ID, {
+        ...snapshot,
+        pages: [
+          {
+            ...snapshot.pages[0]!,
+            objects: snapshot.pages[0]!.objects.map((object) =>
+              object.id === 'p0-2' ? { ...object, layer: '标注' } : object,
+            ),
+          },
+          snapshot.pages[1]!,
+        ],
+      });
+    });
+    await select('p0-2');
+    expect(object()[t.info.pdfLayer]).toBe('标注');
   });
 
   it('置入的图片有像素和分辨率，文件里原有的图片没有；图片不问颜色', async () => {
@@ -286,7 +326,7 @@ describe('信息面板：选中的对象', () => {
     expect(objectColors).not.toHaveBeenCalled();
   });
 
-  it('文本组件按参数写字体、字号；底图在不打印图层上', async () => {
+  it('文本组件按参数写字体、字号；底图在最下面、不打印', async () => {
     const { editor, readText } = fakeEditor();
     await render(editor);
     await select('p0-5');
@@ -295,7 +335,7 @@ describe('信息面板：选中的对象', () => {
     expect(object()[t.info.size]).toBe('14 pt');
     expect(readText).not.toHaveBeenCalled();
     await select('p0-6');
-    expect(object()[t.info.layerName]).toBe(format(t.info.backdropLayer, { page: 1 }));
+    expect(object()[t.info.stacking]).toBe(t.info.stackingBackdrop);
   });
 
   it('选了几个：个数和总外框；分在几页上时不给外框', async () => {
@@ -311,6 +351,17 @@ describe('信息面板：选中的对象', () => {
     await select('p0-1', 'p1-9');
     expect(object()).toEqual({ [t.info.count]: format(t.properties.multiSelection, { n: 2 }) });
     expect(container!.textContent).toContain(t.info.acrossPages);
+  });
+
+  it('设为不打印的对象写“打印：不打印”；选了几个时全是才写', async () => {
+    await render();
+    await act(async () => editorStore.getState().setNoPrint(ID, ['p0-1', 'p0-2'], true));
+    await select('p0-1');
+    expect(object()[t.info.printing]).toBe(t.info.notPrinted);
+    await select('p0-1', 'p0-2');
+    expect(object()[t.info.printing]).toBe(t.info.notPrinted);
+    await select('p0-1', 'p0-3');
+    expect(object()[t.info.printing]).toBeUndefined();
   });
 });
 

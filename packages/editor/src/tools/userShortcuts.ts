@@ -142,6 +142,44 @@ export function userShortcutMap(user: ShortcutSettings): ShortcutMap {
   return new ShortcutMap(shortcuts);
 }
 
+/**
+ * 导入的快捷键文件里能用的那些（《交互设计》6.8）：不认识的命令、固定的命令、不许用的键、一条命令超过 4 个的、互相
+ * 撞的键（照命令表的先后，后一条的不要）都不要。`imported`、`rejected` 按键数，“这条命令不设快捷键”的记录算一条。
+ */
+export function readImportedShortcuts(file: ShortcutSettings): {
+  readonly shortcuts: ShortcutSettings;
+  readonly imported: number;
+  readonly rejected: number;
+} {
+  const taken = new Set<string>();
+  let shortcuts: ShortcutSettings = {};
+  let imported = 0;
+  let rejected = 0;
+  for (const [command, combos] of Object.entries(file)) {
+    if (!KNOWN.has(command) || FIXED_COMMANDS.has(command as CommandId)) {
+      rejected += Math.max(1, combos.length);
+    }
+  }
+  for (const { id } of commandList) {
+    const combos = file[id];
+    if (!combos || FIXED_COMMANDS.has(id)) continue;
+    const kept: string[] = [];
+    for (const combo of combos) {
+      const full = kept.length >= SHORTCUT_LIMITS.combos;
+      if (full || taken.has(combo) || comboProblem(id, combo) !== null) {
+        rejected += 1;
+        continue;
+      }
+      taken.add(combo);
+      kept.push(combo);
+    }
+    // 原来就是不设快捷键的算一条；键全用不了的那条照默认，不记
+    imported += combos.length === 0 ? 1 : kept.length;
+    if (combos.length === 0 || kept.length > 0) shortcuts = record(shortcuts, id, kept);
+  }
+  return { shortcuts, imported, rejected };
+}
+
 export interface KeyCommand {
   readonly command: CommandId;
   /** 按着 Shift 打的工具单键：换到这个工具；已经在形状工具上时换下一种形状 */

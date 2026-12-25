@@ -393,8 +393,14 @@ impl PageObject<'_> {
 
     /// 将对象与下面的内容按正片叠底混合。
     pub fn set_multiply_blend(&self) {
-        // SAFETY: 页面对象有效，混合模式是静态的 NUL 结尾 PDF 名称。
-        unsafe { raw::FPDFPageObj_SetBlendMode(self.handle, c"Multiply".as_ptr()) };
+        self.set_blend_mode(c"Multiply");
+    }
+
+    /// 设混合模式，`name` 是 PDF 的混合模式名称（`Normal`、`Multiply` 等，ISO 32000-1 11.3.5），不认得的按正常。
+    /// PDFium 只有这一个写的接口，读要看内容流。
+    pub fn set_blend_mode(&self, name: &std::ffi::CStr) {
+        // SAFETY: 页面对象有效，name 是 NUL 结尾的字符串，调用期间一直有效。
+        unsafe { raw::FPDFPageObj_SetBlendMode(self.handle, name.as_ptr()) };
     }
 
     /// 在现有矩阵上叠加一个变换。

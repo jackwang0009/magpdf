@@ -1582,3 +1582,36 @@ fn the_sample_library_looks_the_same_grouped_and_ungrouped() {
     assert!(problems.is_empty(), "{problems:#?}");
     assert!(done > 20, "{done}");
 }
+
+#[test]
+fn a_freshly_placed_seal_does_not_block_relabelling_or_reordering() {
+    with_lib(|lib| {
+        let mut session = open(lib, document(&[&[FOUR]]));
+        let session = &mut session;
+        let (seal, _) = session
+            .place_image(0, ImageKind::Seal, picture("章.png"), (100.0, 100.0))
+            .unwrap();
+        let all = ids(session, 0);
+        // 置入时设过不透明度，内存里的章读得出填充色、按内容流重新解析的读不出，不能因此说改完对不上
+        session.set_meta(&[all[0]], None, Some(true)).unwrap();
+        session.set_meta(&[all[0]], None, Some(false)).unwrap();
+        session.group(&[all[0], all[1]]).unwrap();
+        session.reorder(&[all[2]], ZOrder::Front).unwrap();
+        session.set_meta(&[seal], Some("章"), None).unwrap();
+        assert_eq!(object(session, 0, seal).name.as_deref(), Some("章"));
+    });
+}
+
+#[test]
+fn a_freshly_placed_seal_does_not_block_exploding_a_group() {
+    with_lib(|lib| {
+        let page = "q 1 0 0 1 20 100 cm /Fm0 Do Q";
+        let mut session = open(lib, document(&[&[page]]));
+        session
+            .place_image(0, ImageKind::Seal, picture("章.png"), (100.0, 100.0))
+            .unwrap();
+        let form = ids(&mut session, 0)[0];
+        let (children, _) = session.explode_form(form).unwrap();
+        assert_eq!(children.len(), 2);
+    });
+}

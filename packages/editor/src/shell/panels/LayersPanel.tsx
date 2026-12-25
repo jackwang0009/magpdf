@@ -2,13 +2,13 @@ import { OBJECT_NAME_MAX_CHARS } from '@magpdf/protocol';
 import { Icon, IconButton } from '@magpdf/ui';
 import type { IconName } from '@magpdf/ui';
 import { memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { DragEvent, KeyboardEvent, MouseEvent, ReactNode } from 'react';
+import type { DragEvent, KeyboardEvent, MouseEvent, ReactNode, Ref } from 'react';
 import { canvasRegistry } from '../../canvas/canvasController';
 import { format, t } from '../../i18n';
 import { clipWithShape, planClip, planRelease, releaseClip } from '../../store/clipEdit';
 import { copyBlocked, copyObjects, cutBlocked, cutObjects } from '../../store/clipboard';
-import { activeDocument, editorStore, findObject, useEditorStore } from '../../store/editorStore';
-import { requestDelete } from '../../store/deleteRequest';
+import { activeDocument, editorStore, useEditorStore } from '../../store/editorStore';
+import { deleteBlocked, requestDelete } from '../../store/deleteRequest';
 import {
   exportOriginalBlocked,
   exportOriginalNote,
@@ -19,6 +19,7 @@ import { dissolveComponents, dissolveOffer } from '../../store/dissolve';
 import { regenerateComponent, regenerateOffer } from '../../store/regenerate';
 import { canExplodeForm, explodeForm } from '../../store/formExplode';
 import {
+  combinedLockState,
   groupBlocked,
   groupLockState,
   groupSelection,
@@ -32,9 +33,10 @@ import {
   ungroupSelection,
 } from '../../store/grouping';
 import { canEditImage, isImageObject } from '../../store/imageEdit';
-import { addBlockedByPage, documentRestriction, isFrozenByPage } from '../../store/pageAccess';
+import { noPrintOffer, toggleNoPrint } from '../../store/noPrint';
+import { addBlockedByPage, documentRestriction } from '../../store/pageAccess';
 import type { MetaTarget } from '../../document/documentEditor';
-import { expandToUnits, groupCarried } from '../../document/groups';
+import { expandToUnits } from '../../document/groups';
 import { groupLabel, layerLabel } from '../../document/objectLabel';
 import { overflowText } from '../../document/textBox';
 import type { ObjectType, PageObject } from '../../document/types';
@@ -45,17 +47,21 @@ import { writeSystemClipboard } from '../systemClipboard';
 import type { CommandId } from '../../tools/shortcuts';
 import { ContextMenu, ContextMenuItem } from './ContextMenu';
 import {
+  firstLine,
   indexTree,
   layerTree,
   nodeDepth,
   nodeIds,
+  openByDefault,
+  openId,
   parentKey,
   revealTarget,
   treeRows,
 } from './layerTree';
-import type { GroupNode, LayerNode } from './layerTree';
+import type { BundleNode, ContainerNode, LayerNode } from './layerTree';
 import { objectTypeIcons } from './objectTypeIcons';
 import { PanelFrame, PanelSearch } from './PanelFrame';
+import { boxSignature, useParagraphNames } from './paragraphNames';
 
 /** 拖动图层时 dataTransfer 里的类型：只认自己拖出来的，别的东西拖进来不理。 */
 const LAYER_DRAG_TYPE = 'application/x-magpdf-layers';
@@ -97,6 +103,8 @@ interface RowActions {
   /** 点这一行：`extend` 为真（按着 Shift）时在原来的选区上加上或去掉它，否则只选它（编组按单位选） */
   readonly select: (key: string, extend: boolean) => void;
   readonly toggle: (key: string, open: boolean) => void;
+  /** 段落行看得见了：去读第一行的字 */
+  readonly seen: (key: string) => void;
   readonly startRename: (key: string) => void;
   /** 改名框交回来：`value` 是 null 时不改；`refocus` 时焦点回到这一行 */
   readonly finishRename: (key: string, value: string | null, refocus: boolean) => void;
@@ -122,6 +130,8 @@ interface RowProps {
   /** 锁定只在这次打开有效（存不进文件） */
   readonly sessionOnly: boolean;
   readonly draggable: boolean;
+  /** 自动收起来的行（图层、段落）：拖不动，悬停说为什么；别的行是空串 */
+  readonly autoNote: string;
   /** 拖着的东西要放在这一行的上面（下面）时的提示线的类名，没有就是空串 */
   readonly marker: string;
   readonly editing: boolean;
@@ -132,8 +142,8 @@ interface ObjectRowProps extends RowProps {
   readonly type: ObjectType;
   /** 这一页有编组时名字前留出折叠箭头的位置，和组行对齐 */
   readonly spacer: boolean;
-  /** 套打底图：后面带“不打印”的小标签 */
-  readonly backdrop: boolean;
+  /** 打印时不输出（套打底图、设为不打印的）：后面带“不打印”的小标签 */
+  readonly noPrint: boolean;
   /** 框里的字放不下时说的话（名字标红），没有就是空串 */
   readonly problem: string;
   /** 回读查出问题时的说明（《交互设计》4.3），没查过、查过没问题是空串 */
@@ -144,10 +154,15 @@ interface ObjectRowProps extends RowProps {
   readonly modified: boolean;
 }
 
-interface GroupRowProps extends RowProps {
-  /** 组里几个对象 */
+interface ContainerRowProps extends RowProps {
+  /** 组里、图层里、段落里几个对象 */
   readonly count: number;
   readonly expanded: boolean;
+  readonly icon: IconName;
+  /** 段落行：第一行的字要读时给第一行的外框，变了重读；别的行是空串 */
+  readonly watch: string;
+  /** 里面的对象全是打印时不输出的 */
+  readonly noPrint: boolean;
 }
 
 /** 一行最前面的两个开关：显示、锁定。 */
@@ -235,7 +250,7 @@ function RowMain({
   readonly icon: IconName;
   readonly children: ReactNode;
 }) {
-  const { rowKey, label, selected, hidden, locked, draggable, editing, actions } = row;
+  const { rowKey, label, selected, hidden, locked, draggable, autoNote, editing, actions } = row;
   const picture = <Icon name={icon} size={15} className="mg-layer-type" />;
   if (editing) {
     return (
@@ -266,6 +281,7 @@ function RowMain({
       type="button"
       className={`mg-layer${selected ? ' mg-on' : ''}`}
       aria-pressed={selected}
+      title={autoNote || undefined}
       {...(draggable
         ? {
             draggable: true,
@@ -286,15 +302,18 @@ function RowMain({
 function RowItem({
   row,
   expanded,
+  itemRef,
   children,
 }: {
   readonly row: RowProps;
   readonly expanded?: boolean;
+  readonly itemRef?: Ref<HTMLLIElement>;
   readonly children: ReactNode;
 }) {
   const { rowKey, depth, selected, marker, actions } = row;
   return (
     <li
+      ref={itemRef}
       className={`mg-layer-row${selected ? ' mg-on' : ''}${marker ? ` ${marker}` : ''}`}
       role="treeitem"
       aria-level={depth + 1}
@@ -317,7 +336,7 @@ function RowItem({
  * 没变，这一行就不重画。一页五千个对象时，整个列表重画一遍要 40 ms 以上，每次选区变化、每次修改都要付一遍。
  */
 const ObjectRow = memo(function ObjectRow(props: ObjectRowProps) {
-  const { type, label, spacer, hidden, backdrop, problem, checkNote, checkError, modified } = props;
+  const { type, label, spacer, hidden, noPrint, problem, checkNote, checkError, modified } = props;
   const modifiedNote = modified ? t.layers.modified : '';
   // 名字占满了整行，悬停看到的是它的提示：字段放不下、条码有问题、组件被改过、藏着的在这里写明
   const notes = [problem, checkNote, modifiedNote, hidden ? t.layers.hidden : null]
@@ -340,7 +359,7 @@ const ObjectRow = memo(function ObjectRow(props: ObjectRowProps) {
         >
           {label}
         </span>
-        {backdrop ? <span className="mg-layer-badge">{t.overlay.noPrint}</span> : null}
+        {noPrint ? <span className="mg-layer-badge">{t.overlay.noPrint}</span> : null}
         {mark}
       </RowMain>
     </RowItem>
@@ -356,11 +375,31 @@ function CheckMark({ error, note }: { readonly error: boolean; readonly note: st
   );
 }
 
-/** 一个编组的行：开关对整组；折叠箭头、组名、里面几个对象。 */
-const GroupRow = memo(function GroupRow(props: GroupRowProps) {
-  const { rowKey, label, count, expanded, hidden, actions } = props;
+/**
+ * 能展开的行（编组、图层、段落）：开关对里面全部；折叠箭头、名字、里面几个对象。段落行第一次看得见时去读第一行的字。
+ */
+const ContainerRow = memo(function ContainerRow(props: ContainerRowProps) {
+  const { rowKey, label, count, expanded, hidden, noPrint, autoNote, icon, watch, actions } = props;
+  const item = useRef<HTMLLIElement>(null);
+  useEffect(() => {
+    const element = item.current;
+    if (!watch || !element) return undefined;
+    // 没有这个接口的环境（测试）当作都看得见
+    if (typeof IntersectionObserver === 'undefined') {
+      actions.seen(rowKey);
+      return undefined;
+    }
+    const observer = new IntersectionObserver((entries) => {
+      if (!entries.some((entry) => entry.isIntersecting)) return;
+      observer.disconnect();
+      actions.seen(rowKey);
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [watch, rowKey, actions]);
+  const notes = [hidden ? t.layers.hidden : null, autoNote || null].filter(Boolean).join('；');
   return (
-    <RowItem row={props} expanded={expanded}>
+    <RowItem row={props} expanded={expanded} itemRef={item}>
       <Switches {...props} />
       <button
         type="button"
@@ -370,28 +409,52 @@ const GroupRow = memo(function GroupRow(props: GroupRowProps) {
       >
         <Icon name={expanded ? 'caret' : 'caretRight'} size={12} />
       </button>
-      <RowMain row={props} icon="layers">
-        <span className="mg-layer-name" title={hidden ? `${label}（${t.layers.hidden}）` : label}>
+      <RowMain row={props} icon={icon}>
+        <span className="mg-layer-name" title={notes ? `${label}（${notes}）` : label}>
           {label}
         </span>
+        {noPrint ? <span className="mg-layer-badge">{t.overlay.noPrint}</span> : null}
         <span className="mg-layer-count">{format(t.layers.objectCount, { n: count })}</span>
       </RowMain>
     </RowItem>
   );
 });
 
-/** 一行在这份文档里指的目标：一个对象，或者一组。 */
+/** 打印时不输出的对象：套打底图，设为不打印的。名字后面带小标签，筛选“不打印”找得到。 */
+function printsNot(object: PageObject): boolean {
+  return object.backdrop === true || object.noPrint === true;
+}
+
+/** 一行在这份文档里指的目标：一个对象、一组，或者自动收起来的那几个对象。 */
 function metaTarget(node: LayerNode, page: number): MetaTarget {
-  return node.kind === 'object' ? { ids: [node.object.id] } : { group: { page, id: node.info.id } };
+  if (node.kind === 'object') return { ids: [node.object.id] };
+  if (node.kind === 'group') return { group: { page, id: node.info.id } };
+  return { ids: nodeIds(node) };
 }
 
-function rowLabel(node: LayerNode): string {
-  return node.kind === 'object' ? layerLabel(node.object) : groupLabel(node.info);
+/** 行上的名字。段落行的名字是第一行的字（`nameOf` 读到的），读不到时写“文字段落”。 */
+function rowLabel(node: LayerNode, nameOf: (object: PageObject) => string): string {
+  switch (node.kind) {
+    case 'object':
+      return layerLabel(node.object);
+    case 'group':
+      return groupLabel(node.info);
+    case 'layer':
+      return node.layer;
+    case 'paragraph':
+      return nameOf(firstLine(node)) || t.layers.paragraph;
+  }
 }
 
-/** 展开状态按文档和组记。 */
-function openKey(documentId: string | undefined, group: string): string {
-  return `${documentId}:${group}`;
+/** 自动收起来的行的图标：图层、几行字。 */
+const bundleIcons: Readonly<Record<BundleNode['kind'], IconName>> = {
+  layer: 'pdfLayer',
+  paragraph: 'textAlignLeft',
+};
+
+/** 展开状态按文档和行记。 */
+function openKey(documentId: string | undefined, row: string): string {
+  return `${documentId}:${row}`;
 }
 
 function sameIds(a: readonly string[], b: readonly string[]): boolean {
@@ -399,12 +462,13 @@ function sameIds(a: readonly string[], b: readonly string[]): boolean {
 }
 
 /**
- * 图层面板：按页列出对象（顶层在上），点选与画布选区同步；编组收成一行，可以展开。按名字或种类筛选；拖动一行（或
+ * 图层面板：按页列出对象（顶层在上），点选与画布选区同步；编组收成一行，可以展开；不在编组里的对象，同一个 PDF 图层的、
+ * 排成一段的文字也各收成一行（见 `layerTree`）。按名字、种类、图层名或“不打印”筛选；拖动一行（或
  * 选中的几行）放到同一层别的行的上面或下面，调整层级。只能叠加内容的页、筛选的时候不能拖。每一行前面是“显示”“锁定”
  * 两个开关：隐藏只在本次会话有效（方案 4.3），锁定尽量存进文件（见 `store/grouping`）。双击名字改名。
  *
- * 一页的对象可以有几千个，所以做了三件事：每一行是 `memo` 过的 [`ObjectRow`]、[`GroupRow`]，列表重画时没变的行不
- * 重画；收起的组里的行不生成；样式表里让屏外的行不排版、不绘制（`shell.css` 里的 `.mg-layers > li`）。
+ * 一页的对象可以有几千个，所以做了三件事：每一行是 `memo` 过的 [`ObjectRow`]、[`ContainerRow`]，列表重画时没变的行
+ * 不重画；收起的行里面的不生成；样式表里让屏外的行不排版、不绘制（`shell.css` 里的 `.mg-layers > li`）。
  */
 export function LayersPanel() {
   const doc = useEditorStore(activeDocument);
@@ -417,8 +481,8 @@ export function LayersPanel() {
   const dragging = useRef<DragPayload | null>(null);
   const [drop, setDrop] = useState<DropTarget | null>(null);
   const [menu, setMenu] = useState<LayerMenu | null>(null);
-  /** 展开着的组（默认都收着） */
-  const [open, setOpen] = useState<ReadonlySet<string>>(() => new Set());
+  /** 点过展开、收起的行（没点过的按默认：图层行展开，编组、段落收着） */
+  const [open, setOpen] = useState<ReadonlyMap<string, boolean>>(() => new Map());
   const [renaming, setRenaming] = useState<Renaming | null>(null);
   /** 画布上选中组里的对象时要滚到的那一行 */
   const [reveal, setReveal] = useState<{ readonly key: string } | null>(null);
@@ -438,18 +502,28 @@ export function LayersPanel() {
   const objects = page?.objects;
   const tree = useMemo(() => layerTree(objects ?? []), [objects]);
   const nodes = useMemo(() => indexTree(tree), [tree]);
+  const names = useParagraphNames(documentId, editor);
+  const nameOf = names.nameOf;
+  // 筛选时段落名读到了要重算列出哪些行；不筛选时读到名字只重画段落行
+  const searchNames = query ? names : null;
+  const isOpen = useMemo(
+    () => (node: ContainerNode) =>
+      open.get(openKey(documentId, openId(node))) ?? openByDefault(node),
+    [open, documentId],
+  );
+  // 筛选的字是“不打印”这个小标签里的一段
+  const wantsNoPrint = query !== '' && t.overlay.noPrint.includes(query);
   const rows = useMemo(() => {
-    const matches = (node: LayerNode) =>
-      node.kind === 'group'
-        ? groupLabel(node.info).toLowerCase().includes(query)
-        : layerLabel(node.object).toLowerCase().includes(query) ||
-          t.objectTypes[node.object.type].includes(query);
-    return treeRows(
-      tree,
-      (group: GroupNode) => open.has(openKey(documentId, group.info.id)),
-      query ? matches : null,
+    if (!searchNames) return treeRows(tree, isOpen, null);
+    return treeRows(tree, isOpen, (node) =>
+      node.kind === 'object'
+        ? layerLabel(node.object).toLowerCase().includes(query) ||
+          t.objectTypes[node.object.type].includes(query) ||
+          (wantsNoPrint && printsNot(node.object))
+        : rowLabel(node, searchNames.nameOf).toLowerCase().includes(query) ||
+          (wantsNoPrint && node.members.every(printsNot)),
     );
-  }, [tree, open, documentId, query]);
+  }, [tree, isOpen, query, searchNames, wantsNoPrint]);
   const sessionLocks = doc?.locked;
   const permissions = doc?.permissions;
   /** 查过回读、有问题的对象（只标查过的）。和下面的 `facts` 分开算：结果一回来不用把每一行重算一遍 */
@@ -472,6 +546,16 @@ export function LayersPanel() {
         };
       }
       const members = node.members.map((object) => ({ page, object }));
+      if (node.kind !== 'group') {
+        return {
+          label: node.layer,
+          lock: combinedLockState(
+            members.map((each) => objectLockState({ permissions }, each, session, engine)),
+          ),
+          problem: '',
+          stuck: true,
+        };
+      }
       return {
         label: groupLabel(node.info),
         lock: groupLockState({ permissions }, members, node.info.id, session, engine),
@@ -483,45 +567,46 @@ export function LayersPanel() {
   }, [rows, page, sessionLocks, engine, permissions]);
   /** 做事的时候要查的树 */
   const latestNodes = useRef(nodes);
+  const latestTree = useRef(tree);
+  const latestNames = useRef(names);
   useLayoutEffect(() => {
     latestNodes.current = nodes;
+    latestTree.current = tree;
+    latestNames.current = names;
   });
   // 作者用权限密码不许修改时：拖不动，几项菜单灰着、悬停写原因（删除、剪切、复制、粘贴、导出点了弹密码框）
   const modifyBlocked = documentRestriction(doc, 'modify');
   const draggable = Boolean(page && !page.overlayOnly && !query && modifyBlocked === null);
   const selection = new Set(doc?.selection ?? []);
+  const spacer = tree.some((node) => node.kind !== 'object');
   const hidden = new Set(doc?.hidden ?? []);
-  const locked = new Set(doc?.locked ?? []);
-  const spacer = tree.some((node) => node.kind === 'group');
-  const isLocked = (object: PageObject) => Boolean(object.locked) || locked.has(object.id);
-  /** 没锁定、没单独隐藏（整组删时组里藏着的跟着删）；只能添加内容的页上只有新加的能删 */
-  const canDeleteIds = (ids: readonly string[]) => {
-    const carried = groupCarried(doc?.snapshot.pages ?? [], ids, hidden);
-    return (
-      ids.length > 0 &&
-      ids.every((id) => {
-        const found = doc ? findObject(doc, id) : undefined;
-        if (!found || (hidden.has(id) && !carried(id)) || isLocked(found.object)) return false;
-        return !isFrozenByPage(doc?.snapshot.pages[found.page], found.object);
-      })
-    );
-  };
+  /** 和编辑菜单、画布右键菜单的“删除”同一套条件（见 `store/deleteRequest`） */
+  const canDeleteIds = (ids: readonly string[]) => deleteBlocked(doc, ids) === null;
 
-  /** 列表里列出的对象，从上到下（收起的组里的也算） */
-  const listed = useMemo(
-    () =>
-      [...(objects ?? [])]
-        .reverse()
-        .filter(
-          (object) =>
-            !query ||
-            layerLabel(object).toLowerCase().includes(query) ||
-            t.objectTypes[object.type].includes(query) ||
-            (object.groups?.some((group) => groupLabel(group).toLowerCase().includes(query)) ??
-              false),
-        ),
-    [objects, query],
-  );
+  /** 列表里列出的对象，从上到下（收起的行里的也算） */
+  const listed = useMemo(() => {
+    // 名字对得上的段落行里的对象也算
+    const inParagraph = new Set<string>();
+    if (searchNames) {
+      for (const node of nodes.values()) {
+        if (node.kind !== 'paragraph') continue;
+        if (!rowLabel(node, searchNames.nameOf).toLowerCase().includes(query)) continue;
+        for (const id of nodeIds(node)) inParagraph.add(id);
+      }
+    }
+    return [...(objects ?? [])]
+      .reverse()
+      .filter(
+        (object) =>
+          !query ||
+          inParagraph.has(object.id) ||
+          (wantsNoPrint && printsNot(object)) ||
+          layerLabel(object).toLowerCase().includes(query) ||
+          t.objectTypes[object.type].includes(query) ||
+          (object.groups?.some((group) => groupLabel(group).toLowerCase().includes(query)) ??
+            (object.layer?.toLowerCase().includes(query) || false)),
+      );
+  }, [objects, nodes, query, searchNames, wantsNoPrint]);
   // 工具栏的删除：列出来的选中对象，带上整个单位里选中的
   const selectedListed = listed.filter((object) => selection.has(object.id));
   const toDelete =
@@ -542,7 +627,13 @@ export function LayersPanel() {
     : nodeIds(menuNode).every((id) => selection.has(id))
       ? (doc?.selection ?? [])
       : nodeIds(menuNode);
-  const menuObject = menuNode?.kind === 'object' ? menuNode.object : undefined;
+  // 只对着一个对象时菜单里才有图片那几项：对象行，或者只收着一个对象的图层行
+  const menuObject =
+    menuNode?.kind === 'object'
+      ? menuNode.object
+      : menuNode && menuNode.kind !== 'group' && menuNode.members.length === 1
+        ? menuNode.members[0]
+        : undefined;
   const canDelete = canDeleteIds(target);
   const cutReason = menuNode ? cutBlocked(doc, target, editor) : null;
   const copyReason = menuNode ? copyBlocked(doc, target, editor) : null;
@@ -574,7 +665,7 @@ export function LayersPanel() {
     setRenaming(null);
   }, [documentId, pageNumber]);
 
-  // 画布上（不是面板里）选中了组里的对象：展开到它那一行，滚到看得见
+  // 画布上（不是面板里）选中了收起来的行里的对象：展开到它那一行，滚到看得见
   const latestPage = useRef(page);
   useLayoutEffect(() => {
     latestPage.current = page;
@@ -585,11 +676,13 @@ export function LayersPanel() {
     fromPanel.current = null;
     const current = latestPage.current;
     if (!current || !selected?.length || (own && sameIds(own, selected))) return;
-    const found = revealTarget(current.objects, selected);
+    const found = revealTarget(current.objects, latestTree.current, selected);
     if (!found) return;
     setOpen((now) => {
-      const keys = found.open.map((group) => openKey(documentId, group));
-      return keys.every((key) => now.has(key)) ? now : new Set([...now, ...keys]);
+      const keys = found.open.map((row) => openKey(documentId, row));
+      // 图层行默认就展开着：没记过的也要记成展开（收起过的要打开）
+      if (keys.every((key) => now.get(key) === true)) return now;
+      return new Map([...now, ...keys.map((key) => [key, true] as const)]);
     });
     setReveal({ key: found.key });
   }, [documentId, pageNumber, selected]);
@@ -701,19 +794,22 @@ export function LayersPanel() {
       select,
       toggle: (key, expand) => {
         const item = node(key);
-        if (item?.kind !== 'group') return;
-        const id = openKey(documentId, item.info.id);
-        setOpen((now) => {
-          const next = new Set(now);
-          if (expand) next.add(id);
-          else next.delete(id);
-          return next;
-        });
+        if (!item || item.kind === 'object') return;
+        const id = openKey(documentId, openId(item));
+        setOpen((now) => new Map(now).set(id, expand));
+      },
+      seen: (key) => {
+        const item = node(key);
+        if (item?.kind === 'paragraph') latestNames.current.want(firstLine(item));
       },
       startRename: (key) => {
         const item = node(key);
         const { now, page } = latest();
         if (!documentId || !item || !now || !page) return;
+        if (item.kind === 'layer' || item.kind === 'paragraph') {
+          editorStore.getState().setStatusMessage(t.layers.autoRow, 'warning');
+          return;
+        }
         const reason = renameBlocked(
           now,
           metaTarget(item, page.index),
@@ -731,7 +827,8 @@ export function LayersPanel() {
         const item = node(key);
         const { page } = latest();
         // 名字没动过：不把默认名当成起的名字记下来
-        if (value === null || !documentId || !item || !page || value === rowLabel(item)) return;
+        if (value === null || !documentId || !item || !page) return;
+        if (value === rowLabel(item, latestNames.current.nameOf)) return;
         const to = metaTarget(item, page.index);
         rename(editorStore, documentId, to, value, host?.documentEditor(documentId));
       },
@@ -856,9 +953,12 @@ export function LayersPanel() {
     const own = metaTarget(menuNode, page.index);
     const lock = lockState(doc, own, editor);
     const renameReason = renameBlocked(doc, own, editor);
+    const print = noPrintOffer(doc, target, editor);
     const picked = nodeIds(menuNode).every((id) => selection.has(id));
     // 锁定时对选中的全部（整组的锁组），解锁只对点的这一行
     const locks = !lock.locked && picked ? selectionTargets(doc, target) : [own];
+    // 图层行、段落行不是编组，改不了名
+    const auto = menuNode.kind === 'layer' || menuNode.kind === 'paragraph';
     return (
       <>
         <ContextMenuItem
@@ -880,9 +980,15 @@ export function LayersPanel() {
           onSelect={() => onTarget((id) => setLocked(editorStore, id, locks, !lock.locked, editor))}
         />
         <ContextMenuItem
+          label={print.restore ? t.menuItems.restorePrint : t.menuItems.setNoPrint}
+          disabled={print.blocked !== null}
+          title={print.blocked ?? undefined}
+          onSelect={() => onTarget((id) => toggleNoPrint(editorStore, id, target, editor))}
+        />
+        <ContextMenuItem
           label={t.layers.rename}
-          disabled={renameReason !== null}
-          title={renameReason ?? undefined}
+          disabled={auto || renameReason !== null}
+          title={(auto ? t.layers.autoRow : renameReason) ?? undefined}
           onSelect={() => {
             setMenu(null);
             rowActions.startRename(menuNode.key);
@@ -893,7 +999,7 @@ export function LayersPanel() {
   };
 
   /**
-   * 用键盘走到行上时：上下键在行之间走，左右键收起、展开编组或回到组行，F2 改名。鼠标点过的行不接方向键，树里没有
+   * 用键盘走到行上时：上下键在行之间走，左右键收起、展开或回到上一层的行，F2 改名。鼠标点过的行不接方向键，树里没有
    * 事可做的左右键也不接，这两样照旧微移选中的对象。
    */
   const onTreeKeyDown = (event: KeyboardEvent<HTMLUListElement>) => {
@@ -929,12 +1035,12 @@ export function LayersPanel() {
         next = rows.length - 1;
         break;
       case 'ArrowRight':
-        if (row.node.kind !== 'group') return;
+        if (row.node.kind === 'object') return;
         if (!row.expanded) rowActions.toggle(row.node.key, true);
         else next = Math.min(rows.length - 1, at + 1);
         break;
       case 'ArrowLeft':
-        if (row.node.kind === 'group' && row.expanded) {
+        if (row.node.kind !== 'object' && row.expanded) {
           rowActions.toggle(row.node.key, false);
           break;
         }
@@ -1010,6 +1116,7 @@ export function LayersPanel() {
                 rowKey: node.key,
                 depth: nodeDepth(node),
                 draggable,
+                autoNote: '',
                 marker: marker(node.key),
                 editing: editing(node.key),
                 actions: rowActions,
@@ -1028,7 +1135,7 @@ export function LayersPanel() {
                     lockBlocked={lock.blocked ?? ''}
                     sessionOnly={lock.sessionOnly}
                     spacer={spacer}
-                    backdrop={object.backdrop === true}
+                    noPrint={printsNot(object)}
                     problem={fact.problem}
                     checkNote={checkMarks.get(object.id)?.note ?? ''}
                     checkError={checkMarks.get(object.id)?.error ?? false}
@@ -1036,19 +1143,25 @@ export function LayersPanel() {
                   />
                 );
               }
+              const auto = node.kind !== 'group';
+              const first = node.kind === 'paragraph' ? firstLine(node) : null;
               return (
-                <GroupRow
+                <ContainerRow
                   key={node.key}
                   {...common}
-                  label={fact.label}
+                  label={node.kind === 'paragraph' ? rowLabel(node, nameOf) : fact.label}
                   selected={node.members.every((object) => selection.has(object.id))}
                   hidden={node.members.every((object) => hidden.has(object.id))}
                   locked={lock.locked}
                   lockBlocked={lock.blocked ?? ''}
                   sessionOnly={lock.sessionOnly}
                   draggable={draggable && !fact.stuck}
+                  autoNote={auto ? t.layers.autoRow : ''}
                   count={node.members.length}
                   expanded={expanded}
+                  icon={node.kind === 'group' ? 'layers' : bundleIcons[node.kind]}
+                  watch={first ? boxSignature(first) : ''}
+                  noPrint={node.members.every(printsNot)}
                 />
               );
             })}
@@ -1062,7 +1175,7 @@ export function LayersPanel() {
         <ContextMenu
           x={shownMenu.x}
           y={shownMenu.y}
-          label={rowLabel(menuNode)}
+          label={rowLabel(menuNode, nameOf)}
           opener={shownMenu.opener}
           className="mg-layer-context-menu"
           onClose={() => setMenu(null)}

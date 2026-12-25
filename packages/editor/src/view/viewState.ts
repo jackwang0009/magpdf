@@ -77,6 +77,11 @@ export function nextZoomStep(zoom: number, direction: 1 | -1): number {
   return MIN_ZOOM;
 }
 
+/** 还能不能往这个方向再缩放一档（放到最大了、缩到最小了是 false）。 */
+export function canZoom(zoom: number, direction: 1 | -1): boolean {
+  return Math.abs(nextZoomStep(zoom, direction) - zoom) > 1e-6;
+}
+
 /** 适合页面：整页放进视口（四周留 marginPx） */
 export function fitPageZoom(page: Size, viewport: Size, marginPx = 24): number {
   const availW = Math.max(1, viewport.width - marginPx * 2);

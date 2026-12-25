@@ -1,4 +1,5 @@
 import type {
+  BlendMode,
   BarcodeRead,
   DocumentFont,
   FontChoice,
@@ -89,6 +90,8 @@ export interface StyleInfo {
   readonly dash?: LineDash;
   /** 不透明度（0–1），填充和描边一起 */
   readonly opacity?: number;
+  /** 混合模式；组件、印章、签名、底图，或者文件里查不出来时没有 */
+  readonly blendMode?: BlendMode;
 }
 
 /** 改路径的样子（`edit.setStyle`），一次只改一样。颜色是 `#rrggbb`；改填充色用 {@link DocumentEditor.setFill}。 */
@@ -209,10 +212,12 @@ export type MetaTarget =
   | { readonly ids: readonly string[] }
   | { readonly group: { readonly page: number; readonly id: string } };
 
-/** 改名、锁定（`edit.setMeta`）：至少给一样。`name` 是空串时去掉名字，恢复默认。 */
+/** 改名、锁定、设不打印（`edit.setMeta`）：至少给一样。`name` 是空串时去掉名字，恢复默认。 */
 export interface MetaPatch {
   readonly name?: string;
   readonly locked?: boolean;
+  /** 设为不打印（真）、恢复打印（假）。只能和 `ids` 一起给：编组要给组里全部对象 */
+  readonly noPrint?: boolean;
 }
 
 /** 解散组件（`comp.dissolve`）的结果。 */
@@ -378,6 +383,11 @@ export interface DocumentEditor {
    */
   setPathStyle?(ids: readonly string[], patch: PathStylePatch, feedback?: EditFeedback): void;
   /**
+   * 改混合模式（路径、文字、图像、内容组，几个一起改是一步撤销）。里面有改不了的对象时引擎整条不做。
+   * 给了 `feedback` 时引擎拒绝由它说明。
+   */
+  setBlendMode?(ids: readonly string[], mode: BlendMode, feedback?: EditFeedback): void;
+  /**
    * 系统里装的字体（`font.system`，字体下拉用）：有汉字的排在前面，引擎排好的顺序不要再动。每个引擎会话只问
    * 一次，之后用缓存；问不到时拒绝，下一次再问。
    */
@@ -452,10 +462,15 @@ export interface DocumentEditor {
   /** 取消编组（`edit.ungroup`）：去掉 `ids` 各自最外层的组（整组去掉，不用把成员写全）。 */
   ungroupObjects?(ids: readonly string[], feedback: EditFeedback): void;
   /**
-   * 改名、锁定、解锁（`edit.setMeta`）。界面上先改，引擎不收时改回来。做不成由 `feedback.failed` 说明原因；
-   * 没给 `feedback` 时由宿主弹框。
+   * 改名、锁定、解锁、设不打印（`edit.setMeta`）。界面上先改，引擎不收时改回来。做不成由 `feedback.failed`
+   * 说明原因；没给 `feedback` 时由宿主弹框。
    */
   setMeta?(target: MetaTarget, patch: MetaPatch, feedback?: EditFeedback): void;
+  /**
+   * 第 `page` 页（从 0 数）有几个设为不打印的对象。对象列表没取过的页向引擎问一次（不放进快照），给打印对话框
+   * 数所选范围里的页用。
+   */
+  countNoPrint?(page: number): Promise<number>;
   /**
    * 复制到引擎的剪贴板（`clipboard.copy`，全程序一块，几份文档共用），不改文档。`ids` 是同一页上的对象。做成了
    * `feedback.done` 得到记号、外框和里面的字；引擎拒绝（识别出的文字层等）由 `feedback.failed` 说明原因。

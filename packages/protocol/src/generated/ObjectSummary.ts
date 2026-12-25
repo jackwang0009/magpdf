@@ -58,6 +58,11 @@ ocrText?: boolean,
  */
 backdrop?: boolean, 
 /**
+ * 用 `edit.setMeta` 设成不打印的对象为 true，否则省略：屏幕上照常显示、能改，打印（预览、打印前检查）时不输出，存成
+ * 文件后别的阅读器打印时也不输出。套打底图不给这一项（见 `backdrop`）。
+ */
+noPrint?: boolean, 
+/**
  * 裁剪过的图（`edit.cropImage`，或者别的软件裁的）为 true，否则省略。这时 `bbox` 是露出来的那一块。
  */
 cropped?: boolean, 
@@ -75,4 +80,8 @@ outset?: number,
  * 斜着放的条码（转过的角度不是 90° 的整数倍）为 true，否则省略：按页面方向单向拉长它就斜了、扫不出来，引擎不收，
  * 界面只让等比缩放。
  */
-tilted?: boolean, };
+tilted?: boolean, 
+/**
+ * 所在的 PDF 图层（可选内容组）的名字，不在图层里的省略。几层图层套着时是最里面那一层。
+ */
+layer?: string, };

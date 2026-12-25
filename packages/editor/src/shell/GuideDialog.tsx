@@ -1,19 +1,22 @@
 import { useRef, useState } from 'react';
 import type { GuideAxis } from '../document/guides';
 import { guideKey } from '../document/guides';
-import { mmToPt, ptToMm } from '../geometry';
 import { format, t } from '../i18n';
 import type { EditorStore, GuideTarget } from '../store/editorStore';
+import { UNIT_DECIMALS, fixed, fromPt, toPt } from '../units';
+import type { LengthUnit } from '../units';
 import { NumberField } from './NumberField';
 import { useModalDialog } from './useModalDialog';
 
 /**
- * 双击参考线弹的小框（《交互设计》8）：位置从页面左上角量（mm），能写算式。回车、“确定”生效，Esc、“取消”不改。
+ * 双击参考线弹的小框（《交互设计》8）：位置从页面左上角量，按偏好设置的单位，能写算式（可以带别的单位）。回车、
+ * “确定”生效，Esc、“取消”不改。
  */
 export function GuideDialog({
   axis,
   position,
   max,
+  unit,
   onSubmit,
   onCancel,
 }: {
@@ -22,31 +25,34 @@ export function GuideDialog({
   readonly position: number;
   /** 页面的宽或高（pt） */
   readonly max: number;
+  /** 偏好设置的单位 */
+  readonly unit: LengthUnit;
   readonly onSubmit: (position: number) => void;
   readonly onCancel: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   useModalDialog(dialog, false);
-  const [value, setValue] = useState(() => ptToMm(position));
+  const [value, setValue] = useState(() => fromPt(position, unit));
   const latest = useRef(value);
   /** 刚写的不对（看不懂、超出页面）：这一下回车、确定不生效 */
   const rejected = useRef(false);
   const [problem, setProblem] = useState<string | null>(null);
-  const limit = ptToMm(max);
+  const limit = fromPt(max, unit);
+  const decimals = UNIT_DECIMALS[unit];
   const label = axis === 'x' ? t.guideDialog.x : t.guideDialog.y;
 
   const reject = (message: string) => {
     rejected.current = true;
     setProblem(message);
   };
-  const commit = (mm: number) => {
-    // 显示两位小数，页面的宽高也舍到两位再比
-    if (mm < 0 || mm > limit + 0.005) {
-      reject(format(t.guideDialog.range, { max: limit.toFixed(2) }));
+  const commit = (number: number) => {
+    // 显示几位小数，页面的宽高也舍到几位再比
+    if (number < 0 || number > limit + 0.5 * 10 ** -decimals) {
+      reject(format(t.guideDialog.range, { max: fixed(limit, decimals), unit }));
       return;
     }
     rejected.current = false;
-    latest.current = Math.min(mm, limit);
+    latest.current = Math.min(number, limit);
     setValue(latest.current);
     setProblem(null);
   };
@@ -55,7 +61,7 @@ export function GuideDialog({
       rejected.current = false;
       return;
     }
-    onSubmit(mmToPt(latest.current));
+    onSubmit(toPt(latest.current, unit));
   };
 
   return (
@@ -82,7 +88,9 @@ export function GuideDialog({
         <NumberField
           label={label}
           value={value}
-          unit="mm"
+          unit={unit}
+          lengthUnit={unit}
+          decimals={decimals}
           onCommit={commit}
           onInvalid={() => reject(t.guideDialog.invalid)}
         />
@@ -124,6 +132,7 @@ export function GuidePositionDialog({
       axis={guide.axis}
       position={guide.position}
       max={guide.axis === 'x' ? page.width : page.height}
+      unit={store.getState().settings.unit}
       onSubmit={(position) => {
         store.getState().moveGuide(documentId, pageKey, guideId, pageKey, position);
         close();

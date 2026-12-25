@@ -22,6 +22,24 @@ describe('数值框的算式', () => {
     expect(evaluate('12。5')).toBe(12.5);
   });
 
+  it('长度框：每个数、括号后面可以带单位，换成框里的单位；不带的按框里的单位', () => {
+    expect(evaluate('10mm+3pt', 'mm')).toBeCloseTo(10 + (3 * 25.4) / 72, 9);
+    expect(evaluate('2px', 'mm')).toBeCloseTo((2 * 25.4) / 96, 9);
+    expect(evaluate('100+10', 'pt')).toBe(110);
+    expect(evaluate('10mm*2', 'pt')).toBeCloseTo((20 * 72) / 25.4, 9);
+    expect(evaluate('(10+5)mm', 'pt')).toBeCloseTo((15 * 72) / 25.4, 9);
+    expect(evaluate('10毫米', 'mm')).toBe(10);
+    expect(evaluate('１０ＭＭ', 'mm')).toBe(10);
+    expect(evaluate('72pt', 'px')).toBe(96);
+    expect(evaluate('50 %', 'mm')).toBe(50);
+    for (const bad of ['mm', '10 m', '10cm', '10mmm', 'pt10']) {
+      expect(evaluate(bad, 'mm'), bad).toBeNull();
+    }
+    // 别的框照旧：只认末尾的单位
+    expect(evaluate('10pt')).toBeNull();
+    expect(evaluate('10mm+3')).toBeNull();
+  });
+
   it('写得不对、除以零是 null', () => {
     for (const bad of ['', '  ', 'abc', '1+', '(1', '1)', '2 3', '1e9', '1/0', '1,5', '5**2']) {
       expect(evaluate(bad)).toBeNull();

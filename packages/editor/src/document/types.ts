@@ -153,10 +153,20 @@ export interface PageObject {
   /** MagPDF 写的 OCR 文字层（看不见的文字，方案 6.2 第 4 步）。 */
   readonly ocrText?: boolean;
   /**
+   * 所在的 PDF 图层（可选内容组）的名字，几层套着时是最里面那一层；不在图层里的、套打底图没有。图层面板最外层按它
+   * 收行（见 `shell/panels/layerTree`）。
+   */
+  readonly layer?: string;
+  /**
    * 套打底图（方案 10.6）：只在屏幕上显示、不打印的那个对象。它总是锁定的、画布上点不到，在图层面板里是最下面
    * 的一层，别的对象不能调到它下面。
    */
   readonly backdrop?: boolean;
+  /**
+   * 设成不打印的对象（`edit.setMeta`，存在文件里）：屏幕上照常显示、能改，打印时不输出。套打底图不记这一项
+   * （见 {@link backdrop}）。
+   */
+  readonly noPrint?: boolean;
 }
 
 export interface PageSnapshot {

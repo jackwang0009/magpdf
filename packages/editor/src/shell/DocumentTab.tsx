@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
 import { Icon } from '@magpdf/ui';
 import type { IDockviewPanelHeaderProps, IWatermarkPanelProps } from 'dockview-react';
-import { t } from '../i18n';
+import { format, t } from '../i18n';
 import { useEditorStore } from '../store/editorStore';
+import { comboLabel } from '../tools/userShortcuts';
 import { DOCUMENTS_GROUP_ID } from '../workspace/workspaceTypes';
 import { useEditorHost } from './editorHost';
 import { useShellCommands } from './shellContext';
@@ -57,11 +58,31 @@ export function DocumentTab(props: IDockviewPanelHeaderProps<DocumentTabParams>)
 }
 
 /**
- * 分组里没有面板时显示的东西。文档区一份文档也没开时是启动页（接着宿主时）；别的空分组、网页原型还是一句话。
+ * 分组里没有面板时显示的东西。文档区一份文档也没开时是启动页（接着宿主时），偏好设置里关掉了启动页的只有一行怎么打开
+ * 文档；别的空分组、网页原型还是一句话。
  */
 export function DocumentsWatermark(props: IWatermarkPanelProps) {
   const host = useEditorHost();
   const noDocuments = useEditorStore((s) => s.documentOrder.length === 0);
-  if (host && noDocuments && props.group?.id === DOCUMENTS_GROUP_ID) return <StartPage />;
+  const startPage = useEditorStore((s) => s.settings.startPage);
+  if (host && noDocuments && props.group?.id === DOCUMENTS_GROUP_ID) {
+    return startPage ? <StartPage /> : <OpenHint />;
+  }
   return <div className="mg-watermark">{t.documents.none}</div>;
+}
+
+/** 关掉启动页以后的那一行：拖进来，或者按打开的快捷键（没有快捷键时说菜单）。 */
+function OpenHint() {
+  const combo = useEditorStore((s) => s.shortcutMap.comboFor('file.open'));
+  return (
+    <div className="mg-watermark mg-watermark-hint">
+      {combo
+        ? format(t.start.hiddenHint, {
+            key: comboLabel(combo)
+              .split(/\+(?=.)/)
+              .join(' + '),
+          })
+        : t.start.hiddenHintNoKey}
+    </div>
+  );
 }

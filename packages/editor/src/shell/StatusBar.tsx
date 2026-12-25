@@ -6,7 +6,7 @@ import { autoOcrDone } from '../document/ocr';
 import { jobWords } from '../engine/jobWords';
 import { format, t } from '../i18n';
 import { activeDocument, useEditorStore } from '../store/editorStore';
-import { ptToMm } from '../geometry';
+import { fixed, fromPt, lengthNumber } from '../units';
 import { formatMs } from '../canvas/frameStats';
 import { useEditorHost } from './editorHost';
 import { useShellCommands } from './shellContext';
@@ -28,12 +28,13 @@ export function statusMessageMs(text: string, withAction = false): number {
 }
 
 /**
- * 状态栏 22px：页码、页面尺寸、光标坐标（mm）、选区数量。开发版（`devTools`）另有帧时间开关和性能基准两个按钮。
+ * 状态栏 22px：页码、页面尺寸、光标坐标（按偏好设置的单位）、选区数量。开发版（`devTools`）另有帧时间开关和性能基准两个按钮。
  */
 export function StatusBar({ devTools = false }: { readonly devTools?: boolean }) {
   const commands = useShellCommands();
   const doc = useEditorStore(activeDocument);
   const pointer = useEditorStore((s) => s.pointer);
+  const unit = useEditorStore((s) => s.settings.unit);
   const showFrameStats = useEditorStore((s) => s.showFrameStats);
   const stats = useEditorStore((s) => s.frameStats);
   const running = useEditorStore((s) => s.benchmarkRunning);
@@ -109,7 +110,11 @@ export function StatusBar({ devTools = false }: { readonly devTools?: boolean })
         {doc && page
           ? `${format(t.status.page, { n: pageIndex + 1, total: doc.snapshot.pages.length })}  ·  ${format(
               t.status.pageSize,
-              { w: ptToMm(page.width).toFixed(0), h: ptToMm(page.height).toFixed(0) },
+              {
+                w: fixed(fromPt(page.width, unit), 0),
+                h: fixed(fromPt(page.height, unit), 0),
+                unit,
+              },
             )}`
           : t.documents.none}
       </span>
@@ -163,8 +168,9 @@ export function StatusBar({ devTools = false }: { readonly devTools?: boolean })
       {pointer ? (
         <span className="mg-status-pointer">
           {format(t.status.pointer, {
-            x: ptToMm(pointer.x).toFixed(2),
-            y: ptToMm(pointer.y).toFixed(2),
+            x: lengthNumber(pointer.x, unit),
+            y: lengthNumber(pointer.y, unit),
+            unit,
           })}
         </span>
       ) : null}

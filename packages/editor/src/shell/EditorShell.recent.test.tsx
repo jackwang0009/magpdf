@@ -5,11 +5,13 @@ import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { t } from '../i18n';
+import { DEFAULT_SETTINGS } from '../settings';
 import { editorStore } from '../store/editorStore';
 import type { WorkspaceStorage } from '../workspace/workspaces';
 import { RECENT_COMPONENTS_KEY } from './componentPrefs';
 import { EditorShell } from './EditorShell';
 import type { EditorHost, RecentDocument, TemplateEntry, TemplateHost } from './editorHost';
+import { SETTINGS_KEY } from './settings';
 
 declare global {
   // React 要求测试环境显式声明支持 act()
@@ -421,5 +423,35 @@ describe('组件面板的最近使用记在本机', () => {
     expect(editorStore.getState().recentComponents).toEqual(['code128']);
     act(() => editorStore.getState().noteComponentUsed('qr'));
     expect(JSON.parse(data.get(RECENT_COMPONENTS_KEY)!)).toEqual(['qr', 'code128']);
+  });
+});
+
+describe('启动页开关（偏好设置）', () => {
+  afterEach(() => {
+    act(() => editorStore.getState().setSettings(DEFAULT_SETTINGS));
+  });
+
+  const hint = () => document.querySelector('.mg-watermark-hint')?.textContent;
+
+  it('关掉以后文档区只写怎么打开，键照现在的快捷键；没有键时说菜单；打开马上回来', async () => {
+    const saved = new Map([[SETTINGS_KEY, JSON.stringify({ startPage: false })]]);
+    const storage: WorkspaceStorage = {
+      getItem: (key) => saved.get(key) ?? null,
+      setItem: (key, value) => void saved.set(key, value),
+      removeItem: (key) => void saved.delete(key),
+    };
+    await mount(fakeHost({ entries: [A] }).host, storage);
+    expect(startPage()).toBeNull();
+    expect(hint()).toBe('把 PDF 拖进来，或者按 Ctrl + O 打开');
+    act(() =>
+      editorStore
+        .getState()
+        .setSettings({ ...DEFAULT_SETTINGS, startPage: false, shortcuts: { 'file.open': [] } }),
+    );
+    expect(hint()).toBe('把 PDF 拖进来，或者用「文件 → 打开…」打开');
+    act(() => editorStore.getState().setSettings(DEFAULT_SETTINGS));
+    await settle();
+    expect(startPage()).not.toBeNull();
+    expect(hint()).toBeUndefined();
   });
 });

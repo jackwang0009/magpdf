@@ -876,6 +876,36 @@ describe('EngineSession：组件（P0 原型）', () => {
     expect(store.getState().documents['engine-1']!.selection).toEqual(['p0-7']);
   });
 
+  it('Code 128 默认不带可读文字；勾上发给引擎，条码下面多一行；取消勾后参数里不再记这一项', async () => {
+    const { engine, editor, objects, object } = await attached();
+    editor.placeComponent(0, 'code128', { x: 30, y: 40 });
+    await flush();
+    const id = objects(0).at(-1)!.id;
+    expect(object(id).component?.values.extra).toBeUndefined();
+    editor.updateComponent(id, { extra: { showText: true } });
+    await flush();
+    expect(engine.transport.sent(METHOD.COMP_UPDATE).at(-1)).toMatchObject({
+      params: { extra: { showText: true } },
+    });
+    expect(object(id).component?.values.extra).toEqual({ showText: true });
+    editor.updateComponent(id, { extra: { showText: false } });
+    await flush();
+    expect(object(id).component?.values.extra).toBeUndefined();
+
+    editor.placeComponent(
+      0,
+      'code128',
+      { x: 30, y: 100 },
+      {
+        content: 'BL-42',
+        size: 36,
+        extra: { showText: true },
+      },
+    );
+    await flush();
+    expect(objects(0).at(-1)!.bbox).toMatchObject({ height: 46 });
+  });
+
   it('置入文字（文字工具新建）：内容和字号随请求发给引擎，别的参数不发；放好的组件带着这两项并选中', async () => {
     const { engine, editor, store, objects } = await attached();
     editor.placeComponent(0, 'text', { x: 30, y: 40 }, { content: '提单号\n第二行', size: 20 });
@@ -1482,6 +1512,28 @@ describe('EngineSession：调整层级', () => {
     expect(objects(0).map((o) => o.id)).toEqual(['p0-1', 'p0-2', 'p0-3']);
   });
 
+  it('已经在最上面、最下面时再挪：状态栏说一句；挪得动的不说', async () => {
+    const { editor, store } = await attached();
+    const message = () => store.getState().statusMessage?.text ?? null;
+    const move = async (id: string, op: 'front' | 'forward' | 'back' | 'backward') => {
+      store.getState().setStatusMessage(null);
+      editor.reorder([id], op);
+      await flush();
+      return message();
+    };
+    expect(await move('p0-2', 'forward')).toBeNull();
+    expect(await move('p0-2', 'forward')).toBe(t.zOrder.atTop);
+    expect(await move('p0-2', 'front')).toBe(t.zOrder.atTop);
+    expect(await move('p0-1', 'backward')).toBe(t.zOrder.atBottom);
+    expect(await move('p0-1', 'back')).toBe(t.zOrder.atBottom);
+    expect(await move('p0-3', 'back')).toBeNull();
+    // 图层面板里拖回原处不说话
+    store.getState().setStatusMessage(null);
+    editor.reorder(['p0-3'], { index: 0 });
+    await flush();
+    expect(message()).toBeNull();
+  });
+
   it('图层面板里拖动：发 op 为 index 和位置', async () => {
     const { engine, editor, objects } = await attached();
     editor.reorder(['p0-3'], { index: 1 });
@@ -1513,6 +1565,7 @@ describe('EngineSession：颜色', () => {
       fill: '#cc3333',
       stroke: null,
       opacity: 1,
+      blendMode: 'normal',
     });
     expect(engine.transport.sent(METHOD.OBJ_GET)).toEqual([
       { docId: 1, ids: [3], detail: 'style' },
@@ -1528,6 +1581,7 @@ describe('EngineSession：颜色', () => {
       fill: '#1a6fd0',
       stroke: null,
       opacity: 1,
+      blendMode: 'normal',
     });
 
     // 写得不对的、只能叠加内容的页上原有的对象，都不发
@@ -1541,6 +1595,49 @@ describe('EngineSession：颜色', () => {
     editor.setFill(['p0-3'], '#000000');
     await flush();
     expect(engine.transport.sent(METHOD.EDIT_SET_STYLE)).toHaveLength(1);
+  });
+});
+
+describe('EngineSession：混合模式', () => {
+  const version = (store: ReturnType<typeof createEditorStore>) =>
+    store.getState().documents['engine-1']!.snapshot.version;
+
+  it('发 edit.setStyle，一步撤销；本来就是这个值时不算一步', async () => {
+    const { engine, editor, store } = await attached();
+    editor.setBlendMode!(['p0-3', 'p0-2'], 'multiply');
+    await flush();
+    expect(engine.transport.sent(METHOD.EDIT_SET_STYLE)).toEqual([
+      { docId: 1, baseVersion: 0, ids: [3, 2], blendMode: 'multiply' },
+    ]);
+    const modes = async () =>
+      (await editor.readStyles!(['p0-2', 'p0-3'])).map((style) => style.blendMode);
+    await expect(modes()).resolves.toEqual(['multiply', 'multiply']);
+
+    editor.setBlendMode!(['p0-3'], 'multiply');
+    await flush();
+    expect(version(store)).toBe(1);
+
+    await engine.transport.request(METHOD.HISTORY_UNDO, { docId: 1 });
+    await flush();
+    await expect(modes()).resolves.toEqual(['normal', 'normal']);
+  });
+});
+
+describe('EngineSession：PDF 图层', () => {
+  it('对象在可选内容组里时带上图层名', async () => {
+    const { engine, session, open, object } = setup();
+    open.push(
+      engine.open('图层.pdf', [
+        plainPage(40, [
+          { id: 7, kind: 'path', bbox: [0, 0, 10, 10], layer: '标注' },
+          { id: 8, kind: 'path', bbox: [0, 0, 10, 10] },
+        ]),
+      ]),
+    );
+    await session.attach();
+    await flush();
+    expect(object('p0-7').layer).toBe('标注');
+    expect('layer' in object('p0-8')).toBe(false);
   });
 });
 
@@ -1951,6 +2048,23 @@ describe('EngineSession：删除页面', () => {
     });
   }
 
+  it('撤销删页以后页面面板里选中找回来的那几页，不是顺延下来的那一页', async () => {
+    const { editor, session, store, snapshot } = await attached();
+    const chosen = () => store.getState().documents['engine-1']!.pageSelection;
+    await session.deletePages('engine-1', [0]);
+    // 删完选中顶上那个位置的页（`pageActions.deletePages` 做的）
+    store.getState().setPageSelection('engine-1', [0]);
+    editor.undo();
+    await flush();
+    expect(snapshot().pages).toHaveLength(4);
+    expect(chosen()).toEqual([0]);
+    await session.deletePages('engine-1', [1, 2]);
+    store.getState().setPageSelection('engine-1', [1]);
+    editor.undo();
+    await flush();
+    expect(chosen()).toEqual([1, 2]);
+  });
+
   it('挪页：发 page.move，等新的页面列表到了才完成；位置没变得到 false', async () => {
     const { engine, session, snapshot } = await attached();
     const widths = () => snapshot().pages.map((p) => p.width);
@@ -2151,6 +2265,49 @@ describe('EngineSession：保存', () => {
     engine.saveError = { code: ERROR_CODE.E_SIGNED_FULL_SAVE, message: '已签名的文档不能完整重写' };
     await session.saveDocument('engine-1', false);
     expect(notices[1]!.message).toContain(t.host.signedNoSave);
+  });
+});
+
+describe('EngineSession：无障碍标签和表单域（文档信息里说的）', () => {
+  const nudge = { page: 0, ids: ['p0-2'], matrix: translationMatrix(10, 0) };
+
+  it('带标签的文档：改过以后第一次存成了才接一句标签可能不完整，每次打开只说一次', async () => {
+    const context = setup();
+    context.open.push({ ...context.engine.open('提单.pdf', fourPages()), tagged: true });
+    await context.session.attach();
+    await flush();
+    const { session, store } = context;
+    const editor = session.documentEditor('engine-1')!;
+    const status = () => store.getState().statusMessage?.text;
+    const saved = format(t.host.saved, { name: '提单.pdf' });
+    // 没改过就存：不说
+    expect(await session.saveDocument('engine-1', false)).toBe(true);
+    expect(status()).toBe(saved);
+    editor.transformObjects([nudge]);
+    expect(await session.saveDocument('engine-1', false)).toBe(true);
+    expect(status()).toBe(format(t.host.savedTagged, { saved }));
+    editor.transformObjects([nudge]);
+    expect(await session.saveDocument('engine-1', false)).toBe(true);
+    expect(status()).toBe(saved);
+  });
+
+  it('不带标签的文档改过再存：照旧只说已保存', async () => {
+    const { editor, session, store } = await attached();
+    editor.transformObjects([nudge]);
+    expect(await session.saveDocument('engine-1', false)).toBe(true);
+    expect(store.getState().statusMessage?.text).toBe(format(t.host.saved, { name: '提单.pdf' }));
+  });
+
+  it('打开时记下有没有能填的表单域', async () => {
+    const context = setup();
+    context.open.push(
+      { ...context.engine.open('表单.pdf', fourPages()), formFields: true },
+      context.engine.open('普通.pdf', fourPages()),
+    );
+    await context.session.attach();
+    await flush();
+    const { documents, documentOrder } = context.store.getState();
+    expect(documentOrder.map((id) => documents[id]!.formFields === true)).toEqual([true, false]);
   });
 });
 
@@ -2846,6 +3003,33 @@ describe('EngineSession：打印', () => {
     expect(store.getState().documentOrder).toEqual(['engine-1']);
   });
 
+  it('打到文件的做完了：写打到了哪个文件，旁边“打开文件夹”', async () => {
+    const revealed: number[] = [];
+    const { options } = printOptions(31);
+    const { engine, store, session } = await attached({
+      ...options,
+      revealExport: (jobId) => {
+        revealed.push(jobId);
+        return Promise.resolve();
+      },
+    });
+    await session.print!.start('engine-1', [0, 1, 2], settings);
+    engine.transport.emit(EVENT.JOB_DONE, {
+      jobId: 31,
+      kind: 'print',
+      document: null,
+      pages: 3,
+      file: '提单.pdf',
+    });
+    await flush();
+    const message = store.getState().statusMessage!;
+    expect(message.text).toBe(format(t.print.printedToFile, { file: '提单.pdf', n: 3 }));
+    expect(message.action?.label).toBe(t.exportImages.reveal);
+    message.action!.run();
+    await flush();
+    expect(revealed).toEqual([31]);
+  });
+
   it('取消：任务照 cancel_job 取消，状态栏写已取消打印，不弹错误', async () => {
     const { calls, options } = printOptions(31);
     const { engine, store, session, notices } = await attached(options);
@@ -2999,6 +3183,23 @@ describe('EngineSession：打印', () => {
     await run!.finished;
     expect(store.getState().statusMessage?.text).toBe(
       format(t.host.saved, { name: t.print.calibration.fileName }),
+    );
+  });
+
+  it('打到文件的校准页：说实际写出来的文件名', async () => {
+    const { options } = calibrationOptions(55);
+    const { engine, store, session } = await attached(options);
+    const run = await session.print!.calibrate!(settings, watching(true).options);
+    engine.transport.emit(EVENT.JOB_DONE, {
+      jobId: 55,
+      kind: 'print',
+      document: null,
+      pages: 1,
+      file: '校准-办公室.pdf',
+    });
+    await run!.finished;
+    expect(store.getState().statusMessage?.text).toBe(
+      format(t.host.saved, { name: '校准-办公室.pdf' }),
     );
   });
 

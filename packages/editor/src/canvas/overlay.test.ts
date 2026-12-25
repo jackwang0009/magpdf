@@ -28,7 +28,7 @@ function scene(overrides: Partial<OverlayScene>): OverlayScene {
     devicePixelRatio: 1,
     rulers: false,
     rulerOrigin: { x: 0, y: 0 },
-    pxPerMm: 4,
+    pxPerUnit: 4,
     pointer: null,
     pages: [],
     ocrMatches: [],

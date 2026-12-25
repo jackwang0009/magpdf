@@ -514,6 +514,14 @@ pub struct DocInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub template: Option<DocTemplate>,
+    /// 文件带着无障碍标签（目录里有 `/StructTreeRoot`）：改了对象以后标签可能对不上，存盘时界面说一声。没有时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub tagged: Option<bool>,
+    /// 文件里有能填的表单域（打印对话框的“仅表单域内容”照它亮）。没有时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub form_fields: Option<bool>,
 }
 
 /// 开着的这份文档是哪个模板（[`DocInfo::template`]）：存盘就是改模板。
@@ -1233,6 +1241,11 @@ pub struct ObjectSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub backdrop: Option<bool>,
+    /// 用 `edit.setMeta` 设成不打印的对象为 true，否则省略：屏幕上照常显示、能改，打印（预览、打印前检查）时不输出，存成
+    /// 文件后别的阅读器打印时也不输出。套打底图不给这一项（见 `backdrop`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub no_print: Option<bool>,
     /// 裁剪过的图（`edit.cropImage`，或者别的软件裁的）为 true，否则省略。这时 `bbox` 是露出来的那一块。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -1252,6 +1265,10 @@ pub struct ObjectSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub tilted: Option<bool>,
+    /// 所在的 PDF 图层（可选内容组）的名字，不在图层里的省略。几层图层套着时是最里面那一层。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub layer: Option<String>,
 }
 
 /// 裁剪之后露出来的部分，宽、高都不能小于这么多（mm）。
@@ -1816,6 +1833,46 @@ pub enum ObjDetailKind {
     Style,
 }
 
+/// 混合模式（ISO 32000-1 11.3.5）：对象的颜色和它下面的颜色怎么合起来。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum BlendMode {
+    /// 正常：直接盖在上面
+    #[default]
+    Normal,
+    /// 正片叠底
+    Multiply,
+    /// 滤色
+    Screen,
+    /// 叠加
+    Overlay,
+    /// 变暗
+    Darken,
+    /// 变亮
+    Lighten,
+    /// 颜色减淡
+    ColorDodge,
+    /// 颜色加深
+    ColorBurn,
+    /// 强光
+    HardLight,
+    /// 柔光
+    SoftLight,
+    /// 差值
+    Difference,
+    /// 排除
+    Exclusion,
+    /// 色相
+    Hue,
+    /// 饱和度
+    Saturation,
+    /// 颜色
+    Color,
+    /// 明度
+    Luminosity,
+}
+
 /// 对象画出来的样子（`obj.get` 的 `detail: "style"`）。颜色给的是看到的 RGB，原来的色彩空间另问 `color.objects`。
 /// 线宽、线型、不透明度只有路径有。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -1837,6 +1894,9 @@ pub struct StyleDetail {
     /// 路径的不透明度（0–1）；别的对象省略
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opacity: Option<f32>,
+    /// 混合模式。路径、文字、图像、内容组都有；组件、印章、签名、套打底图不能改，省略；从文件里查不出来时也省略
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blend_mode: Option<BlendMode>,
 }
 
 /// `obj.get` 的参数（《接口协议》6.4）。返回 `ObjDetail[]`，和 `ids` 一一对应。
@@ -2434,7 +2494,7 @@ pub struct EditInsertShapeParams {
 }
 
 /// `edit.setStyle` 的参数。一次只给一样；带了别的样式字段会被当作参数不合法拒绝，而不是悄悄忽略。
-/// 除了 `fill` 和印章、签名的 `opacity`，都只对路径有效。
+/// 除了 `fill`、`blend_mode` 和印章、签名的 `opacity`，都只对路径有效。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
@@ -2465,6 +2525,9 @@ pub struct EditSetStyleParams {
     /// 线型，不能是 `custom`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dash: Option<LineDash>,
+    /// 混合模式。路径、文字、图像、内容组能改；组件、印章、签名不能（印章、签名总是正片叠底，条码叠了别的颜色会扫不出来）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blend_mode: Option<BlendMode>,
 }
 
 /// 调整层级的方式（《接口协议》6.5 `edit.zOrder`）。
@@ -2632,7 +2695,7 @@ pub struct GroupRef {
     pub id: String,
 }
 
-/// `edit.setMeta` 的参数。`ids`、`group` 正好给一个，`name`、`locked` 至少给一个。
+/// `edit.setMeta` 的参数。`ids`、`group` 正好给一个，`name`、`locked`、`noPrint` 至少给一个。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
@@ -2655,6 +2718,11 @@ pub struct EditSetMetaParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub locked: Option<bool>,
+    /// 设成不打印（真），还是照常打印（假），见 [`ObjectSummary::no_print`]。只能和 `ids` 一起给；一个编组要给组里全部
+    /// 对象的编号。套打底图、OCR 文字层报错。省略是不改。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub no_print: Option<bool>,
 }
 
 /// `edit.delete` 的参数。
@@ -3529,13 +3597,17 @@ pub enum PrintColor {
     Gray,
 }
 
-/// 打印批注不打印（方案 9.4 的“仅表单域内容”原型没有做）。
+/// 打印文档的哪些内容（方案 9.4 的“批注和表单”）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub enum PrintAnnotations {
+    /// 文档、批注和表单域，默认
     DocAndAnnots,
+    /// 不打印批注和表单域
     DocOnly,
+    /// 只打印填在表单域里的内容：用打好的空白表格打印时用，页面本身和别的批注都不打
+    FormsOnly,
 }
 
 /// 打印设置（打印对话框里选的）。预览和打印用同一份，两边排出来的版一样。

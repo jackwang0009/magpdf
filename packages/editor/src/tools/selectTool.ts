@@ -36,6 +36,7 @@ import { documentRestriction } from '../store/pageAccess';
 import { addBlockedForObjects, isImmovable, transition } from './machine';
 import type {
   InteractionOverlay,
+  ToolCommandEvent,
   ToolContext,
   ToolEffect,
   ToolMachine,
@@ -567,6 +568,21 @@ function onCommand(state: SelectState, command: string, ctx: ToolContext): Trans
     }
     default:
       return transition(state);
+  }
+}
+
+/**
+ * “删除”“全选”“取消选择”是菜单和快捷键上的命令：换着抓手、缩放、文字、裁剪工具时（手上没有手势）也照样做，和形状、
+ * 吸管工具一样。别的命令（微移）它们不管。
+ */
+export function selectionEffects(event: ToolCommandEvent, ctx: ToolContext): readonly ToolEffect[] {
+  switch (event.command) {
+    case 'edit.delete':
+    case 'edit.selectAll':
+    case 'edit.deselect':
+      return selectTool.transition(selectTool.initial(), event, ctx).effects;
+    default:
+      return [];
   }
 }
 

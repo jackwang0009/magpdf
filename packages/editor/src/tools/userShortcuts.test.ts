@@ -12,6 +12,7 @@ import {
   keyHint,
   matchesQuery,
   parseCombo,
+  readImportedShortcuts,
   removeCombo,
   resetAll,
   resolveKey,
@@ -289,5 +290,33 @@ describe('显示和搜索', () => {
     expect(found('shift left', 'edit.nudgeLeftLarge', '向左大步微移')).toBe(true);
     expect(found('shift ←', 'edit.nudgeLeftLarge', '向左大步微移')).toBe(true);
     expect(found('重做', 'edit.undo', '撤销')).toBe(false);
+  });
+});
+
+describe('导入的快捷键', () => {
+  it('不认识的、固定的命令、不许用的键、超过 4 个的、撞的键都不要，按键数说几条', () => {
+    const read = readImportedShortcuts({
+      'edit.undo': ['Ctrl+Alt+Z', 'Space', 'Ctrl+Alt+Z'],
+      'edit.delete': ['F9'],
+      'tool.hand': ['H', 'F1', 'F2', 'F3', 'F4'],
+      'file.open': [],
+      'no.such': [],
+    });
+    expect(read.shortcuts).toEqual({
+      'edit.undo': ['Ctrl+Alt+Z'],
+      'tool.hand': ['H', 'F1', 'F2', 'F3'],
+      'file.open': [],
+    });
+    expect(read.imported).toBe(6);
+    expect(read.rejected).toBe(5);
+  });
+
+  it('和默认一样的不记；键全用不了的那条照默认', () => {
+    const read = readImportedShortcuts({
+      'file.open': ['Ctrl+O'],
+      'file.save': ['Space'],
+    });
+    expect(read).toEqual({ shortcuts: {}, imported: 1, rejected: 1 });
+    expect(userShortcutMap(read.shortcuts).combosFor('file.save')).toEqual(['Ctrl+S']);
   });
 });

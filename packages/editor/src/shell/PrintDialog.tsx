@@ -74,8 +74,12 @@ export interface PrintDialogProps {
   readonly overlay?: boolean;
   /** 每一页藏着几个对象（图层面板里隐藏的），按页序号：要打的页上有时，预览下面说一声它们不会打印 */
   readonly hiddenPerPage?: readonly number[];
+  /** 第几页（从 0 数）上有几个设为不打印的对象：要打的页上有时，预览下面说一声。没给时不说 */
+  readonly countNoPrint?: (page: number) => Promise<number>;
   /** 作者只许低质量打印（方案 9.4）：按图像打印（主进程把分辨率限到 150 dpi），写明一句 */
   readonly lowQuality?: boolean;
+  /** 文件里有能填的表单域：“内容”里的“仅表单域内容”才能选 */
+  readonly formFields?: boolean;
   /** 上次用的打印机：还在列表里就先选它，没有就选默认打印机 */
   readonly initialPrinter?: string | null;
   /** 开始打印了：用的是哪台打印机 */
@@ -94,7 +98,7 @@ function overflowMessage(names: readonly string[]): string {
 
 /**
  * 打印（《交互设计》6.3、方案 9.4）：左边是设置——打印机（带状态和驱动的“属性…”）、纸张、范围、份数、缩放、
- * 双面、颜色、批注，折叠的“高级”里是作为图像打印和打印偏移，偏移旁边的“打印校准页…”展开校准那一小节（6.4，
+ * 双面、颜色、内容，折叠的“高级”里是作为图像打印和打印偏移，偏移旁边的“打印校准页…”展开校准那一小节（6.4，
  * {@link PrintCalibration}）；右边是预览，按所选纸张和缩放把页面排在整张纸上，可以在要打的页之间翻页，页面超出
  * 打印机可打印区域的部分用红色斜线标出，页面和纸张不一样大时上面有黄色提示条。
  * 预览下面是打印前条码检查：把要打的每一页按这套设置检查一遍，有问题的条码列出来，点一行预览翻到那一页、框出
@@ -111,7 +115,9 @@ export function PrintDialog({
   overflowing = [],
   overlay = false,
   hiddenPerPage = [],
+  countNoPrint,
   lowQuality = false,
+  formFields = false,
   initialPrinter = null,
   onPrinterUsed,
   onClose,
@@ -162,6 +168,13 @@ export function PrintDialog({
   const applied = useRef<{ printer: string; caps: PrinterCapabilities } | null>(null);
   /** 发过预览请求没有：第一次不用等，之后设置变了才停一会儿 */
   const requested = useRef(false);
+  /** 数过的页上设为不打印的对象个数（对话框开着时文档改不了，一页数一次就够） */
+  const [noPrintByPage, setNoPrintByPage] = useState<ReadonlyMap<number, number>>(() => new Map());
+  const countedNoPrint = useRef(new Set<number>());
+  const counter = useRef(countNoPrint);
+  useEffect(() => {
+    counter.current = countNoPrint;
+  });
 
   useEffect(() => {
     const node = dialog.current;
@@ -249,10 +262,28 @@ export function PrintDialog({
   const pages = range.ok ? range.pages : null;
   const count = pages?.length ?? 0;
   // 范围里写了两次的页只算一次
-  const hiddenCount = [...new Set(pages ?? [])].reduce(
-    (sum, page) => sum + (hiddenPerPage[page] ?? 0),
-    0,
-  );
+  const distinct = [...new Set(pages ?? [])];
+  const hiddenCount = distinct.reduce((sum, page) => sum + (hiddenPerPage[page] ?? 0), 0);
+  const noPrintCount = distinct.reduce((sum, page) => sum + (noPrintByPage.get(page) ?? 0), 0);
+  const rangeKey = distinct.join(' ');
+  // 要打的页一页一页数设为不打印的对象（没看过的页要问引擎），数到有的页就先说出来
+  useEffect(() => {
+    let stopped = false;
+    void (async () => {
+      for (const page of rangeKey === '' ? [] : rangeKey.split(' ').map(Number)) {
+        if (countedNoPrint.current.has(page)) continue;
+        // 数不出来（引擎重启这类）的页下次换范围时再数
+        const found = await counter.current?.(page).catch(() => undefined);
+        if (stopped) return;
+        if (found === undefined) continue;
+        countedNoPrint.current.add(page);
+        if (found > 0) setNoPrintByPage((now) => new Map(now).set(page, found));
+      }
+    })();
+    return () => {
+      stopped = true;
+    };
+  }, [rangeKey]);
   const shown = count > 0 ? Math.min(previewIndex, count - 1) : 0;
   const previewPage = pages?.[shown] ?? null;
   // 只许低质量打印：一律按图像打；条码检查、预览照打出来的样子算（分辨率主进程限到 150 dpi）
@@ -625,6 +656,11 @@ export function PrintDialog({
                           name={`${ids}-range`}
                           checked={fields.range === choice}
                           disabled={locked || (choice === 'selected' && selectedPages.length < 2)}
+                          title={
+                            choice === 'selected' && selectedPages.length < 2
+                              ? t.print.selectedNeedsTwo
+                              : undefined
+                          }
                           onChange={() => {
                             change({ range: choice });
                             setPreviewIndex(0);
@@ -679,6 +715,13 @@ export function PrintDialog({
                     type="checkbox"
                     checked={fields.collate && (copies ?? 1) > 1}
                     disabled={locked || !caps?.collate || (copies ?? 1) < 2}
+                    title={
+                      caps && !caps.collate
+                        ? t.print.noCollate
+                        : (copies ?? 1) < 2
+                          ? t.print.collateNeedsCopies
+                          : undefined
+                    }
                     onChange={(event) => change({ collate: event.currentTarget.checked })}
                   />
                   <span>{t.print.collate}</span>
@@ -725,6 +768,7 @@ export function PrintDialog({
                   id={`${ids}-duplex`}
                   value={caps?.duplex ? fields.duplex : 'none'}
                   disabled={locked || !caps?.duplex}
+                  title={caps && !caps.duplex ? t.print.noDuplex : undefined}
                   onChange={(event) =>
                     change({ duplex: event.currentTarget.value as PrintFields['duplex'] })
                   }
@@ -744,6 +788,7 @@ export function PrintDialog({
                   id={`${ids}-color`}
                   value={caps?.color === false ? 'gray' : fields.color}
                   disabled={locked || caps?.color === false}
+                  title={caps?.color === false ? t.print.noColor : undefined}
                   onChange={(event) =>
                     change({ color: event.currentTarget.value as PrintFields['color'] })
                   }
@@ -757,7 +802,7 @@ export function PrintDialog({
               </div>
             </div>
             <div className="mg-print-row">
-              <label htmlFor={`${ids}-annotations`}>{t.print.annotations}</label>
+              <label htmlFor={`${ids}-annotations`}>{t.print.content}</label>
               <div className="mg-print-control">
                 <select
                   id={`${ids}-annotations`}
@@ -767,11 +812,19 @@ export function PrintDialog({
                     change({ annotations: event.currentTarget.value as PrintFields['annotations'] })
                   }
                 >
-                  {(['docAndAnnots', 'docOnly'] as const).map((mode) => (
-                    <option key={mode} value={mode}>
-                      {t.print.annotationModes[mode]}
-                    </option>
-                  ))}
+                  {(['docAndAnnots', 'docOnly', 'formsOnly'] as const).map((mode) => {
+                    const missing = mode === 'formsOnly' && !formFields;
+                    return (
+                      <option
+                        key={mode}
+                        value={mode}
+                        disabled={missing}
+                        title={missing ? t.print.noFormFields : undefined}
+                      >
+                        {t.print.contentModes[mode]}
+                      </option>
+                    );
+                  })}
                 </select>
               </div>
             </div>
@@ -807,6 +860,7 @@ export function PrintDialog({
                       type="checkbox"
                       checked={effective.asImage}
                       disabled={locked || lowQuality}
+                      title={lowQuality ? t.permission.lowPrintNote : undefined}
                       onChange={(event) => change({ asImage: event.currentTarget.checked })}
                     />
                     <span>{t.print.asImage}</span>
@@ -901,6 +955,11 @@ export function PrintDialog({
             />
             {hiddenCount > 0 ? (
               <p className="mg-print-hidden">{format(t.print.hiddenObjects, { n: hiddenCount })}</p>
+            ) : null}
+            {noPrintCount > 0 ? (
+              <p className="mg-print-hidden">
+                {format(t.print.noPrintObjects, { n: noPrintCount })}
+              </p>
             ) : null}
             {barcodes !== null ? (
               <div

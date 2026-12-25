@@ -43,6 +43,7 @@ function setup(
   failWith?: string,
   templateLibrary?: TemplateLibraryHost,
   printerMemory?: PrinterMemoryHost,
+  files?: Pick<SettingsHost, 'exportShortcuts' | 'importShortcuts'>,
 ) {
   const patches: Partial<AppSettings>[] = [];
   const saved: AppSettings[] = [];
@@ -52,6 +53,7 @@ function setup(
   let closed = 0;
   let cleared = 0;
   const host: SettingsHost = {
+    ...files,
     get: () => Promise.resolve(settings),
     set: (patch) => {
       patches.push(patch);
@@ -269,6 +271,112 @@ describe('偏好设置对话框：常规', () => {
     expect(saved.map((settings) => settings.theme)).toEqual(['dark-4']);
     expect(previews).toEqual(['dark-4', null]);
     expect(closed()).toBe(1);
+  });
+});
+
+describe('偏好设置对话框：单位和启动页', () => {
+  it('“常规”页选单位、关掉启动页，点“确定”一起存', async () => {
+    const { button, field, patches, saved, closed } = setup();
+    const unit = field(t.preferences.unit) as HTMLSelectElement;
+    expect(unit.value).toBe('mm');
+    expect([...unit.options].map((option) => option.textContent)).toEqual([
+      '毫米（mm）',
+      '点（pt）',
+      '像素（px，1/96 英寸）',
+    ]);
+    const startPage = field(t.preferences.startPage) as HTMLInputElement;
+    expect(startPage.checked).toBe(true);
+    choose(unit, 'px');
+    act(() => startPage.click());
+    // 还没点“确定”：不存
+    expect(patches).toEqual([]);
+    act(() => button(t.preferences.ok).click());
+    await settle();
+    expect(patches).toEqual([{ unit: 'px', startPage: false }]);
+    expect(saved[0]).toMatchObject({ unit: 'px', startPage: false });
+    expect(closed()).toBe(1);
+  });
+});
+
+describe('偏好设置对话框：快捷键导入导出', () => {
+  const imported = {
+    'tool.hand': ['H', 'Ctrl+O'],
+    'edit.undo': ['Ctrl+Alt+Z'],
+    'edit.redo': ['Ctrl+Alt+Z'],
+    'no.such.command': ['F2'],
+  };
+
+  it('导入换掉对话框里的，用不了的说几条；导出的是对话框里现在的样子；点“确定”才存', async () => {
+    const exported: unknown[] = [];
+    const { view, button, open, patches } = setup(
+      { ...DEFAULT_SETTINGS, shortcuts: { 'object.group': ['F4'] } },
+      undefined,
+      undefined,
+      undefined,
+      {
+        importShortcuts: () => Promise.resolve({ shortcuts: imported }),
+        exportShortcuts: (shortcuts) => {
+          exported.push(shortcuts);
+          return Promise.resolve('D:\\备份\\快捷键.json');
+        },
+      },
+    );
+    open(t.preferences.tabs.shortcuts);
+    const status = () => view.querySelector('[role="status"]')?.textContent;
+    await act(async () => button(t.shortcuts.import).click());
+    // 编辑里的撤销和重做撞了同一个键，不认识的命令：2 条用不了
+    expect(status()).toBe(format(t.shortcuts.importedSome, { n: 3, m: 2 }));
+    expect(view.textContent).toContain('Ctrl+Alt+Z');
+    await act(async () => button(t.shortcuts.export).click());
+    expect(exported).toEqual([{ 'tool.hand': ['H', 'Ctrl+O'], 'edit.undo': ['Ctrl+Alt+Z'] }]);
+    expect(status()).toBe(format(t.shortcuts.exported, { path: 'D:\\备份\\快捷键.json' }));
+    expect(patches).toEqual([]);
+    act(() => button(t.preferences.ok).click());
+    await settle();
+    expect(patches).toEqual([
+      { shortcuts: { 'tool.hand': ['H', 'Ctrl+O'], 'edit.undo': ['Ctrl+Alt+Z'] } },
+    ]);
+  });
+
+  it('全都能用时说点“确定”生效，“取消”就当没导入；用户取消选文件什么也不说，出错说原因', async () => {
+    const answers: (() => Promise<{ shortcuts: Record<string, string[]> } | null>)[] = [
+      () => Promise.resolve({ shortcuts: { 'edit.undo': ['Ctrl+Alt+Z'], 'edit.redo': [] } }),
+      () => Promise.resolve(null),
+      () => Promise.reject(new Error('这不是 MagPDF 的快捷键文件')),
+    ];
+    const { view, button, open, patches, closed } = setup(
+      DEFAULT_SETTINGS,
+      undefined,
+      undefined,
+      undefined,
+      {
+        importShortcuts: () => answers.shift()!(),
+        exportShortcuts: () => Promise.resolve(null),
+      },
+    );
+    open(t.preferences.tabs.shortcuts);
+    const status = () => view.querySelector('[role="status"]')?.textContent;
+    await act(async () => button(t.shortcuts.import).click());
+    expect(status()).toBe(format(t.shortcuts.imported, { n: 2 }));
+    await act(async () => button(t.shortcuts.import).click());
+    expect(status()).toBeUndefined();
+    await act(async () => button(t.shortcuts.export).click());
+    expect(status()).toBeUndefined();
+    await act(async () => button(t.shortcuts.import).click());
+    expect(status()).toBe(
+      format(t.shortcuts.importFailed, { reason: '这不是 MagPDF 的快捷键文件' }),
+    );
+    act(() => button(t.preferences.cancel).click());
+    expect(patches).toEqual([]);
+    expect(closed()).toBe(1);
+  });
+
+  it('没有主进程时没有导入、导出按钮', () => {
+    const { view, open } = setup();
+    open(t.preferences.tabs.shortcuts);
+    const labels = [...view.querySelectorAll('button')].map((b) => b.textContent);
+    expect(labels).not.toContain(t.shortcuts.import);
+    expect(labels).not.toContain(t.shortcuts.export);
   });
 });
 

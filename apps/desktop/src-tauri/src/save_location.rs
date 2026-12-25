@@ -214,6 +214,8 @@ mod tests {
                 name: title.trim_end_matches(".pdf").to_owned(),
                 shared,
             }),
+            tagged: None,
+            form_fields: None,
         }
     }
 

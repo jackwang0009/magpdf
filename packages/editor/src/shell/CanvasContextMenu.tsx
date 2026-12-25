@@ -4,13 +4,14 @@
  */
 import { layerLabel } from '../document/objectLabel';
 import type { DocumentEditor } from '../document/documentEditor';
-import { expandToUnits, groupCarried } from '../document/groups';
+import { expandToUnits } from '../document/groups';
 import type { PageObject } from '../document/types';
 import { t } from '../i18n';
 import { flipReason } from '../store/arrange';
 import { planClip, planRelease } from '../store/clipEdit';
 import { copyBlocked, cutBlocked, duplicateBlocked } from '../store/clipboard';
 import type { PasteTarget } from '../store/clipboard';
+import { deleteBlocked } from '../store/deleteRequest';
 import { dissolveOffer } from '../store/dissolve';
 import { findObject } from '../store/editorStore';
 import type { CanvasMenu, DocumentState, EditorStore } from '../store/editorStore';
@@ -25,7 +26,8 @@ import {
   ungroupBlocked,
 } from '../store/grouping';
 import { canEditImage, selectedImage } from '../store/imageEdit';
-import { addBlockedByPage, documentRestriction, isFrozenByPage } from '../store/pageAccess';
+import { noPrintOffer } from '../store/noPrint';
+import { addBlockedByPage, documentRestriction } from '../store/pageAccess';
 import { regenerateComponent, regenerateOffer } from '../store/regenerate';
 import { moveReason } from '../store/transformLimits';
 import type { CommandId } from '../tools/shortcuts';
@@ -115,18 +117,8 @@ export function CanvasContextMenu({
 
   /** 作者用权限密码不许修改时的原因：层级、裁剪图片、替换图片这些灰着、悬停说它（删除、粘贴点了弹密码框） */
   const modifyBlocked = documentRestriction(doc, 'modify');
-  /**
-   * 删除和图层面板同一套条件：每个都没锁定、没单独隐藏（整组删时组里藏着的跟着删），只能添加内容的页上只有新加的
-   * 能删
-   */
-  const carried = groupCarried(doc.snapshot.pages, selection, hidden);
-  const deletable =
-    selection.length > 0 &&
-    selection.every((id) => {
-      const found = findObject(doc, id);
-      if (!found || (hidden.has(id) && !carried(id)) || isLocked(found.object)) return false;
-      return !isFrozenByPage(doc.snapshot.pages[found.page], found.object);
-    });
+  /** 删除和编辑菜单、图层面板同一套条件（见 `store/deleteRequest`） */
+  const deleteReason = deleteBlocked(doc, selection);
   const arrangeable =
     selection.length > 0 &&
     modifyBlocked === null &&
@@ -198,6 +190,19 @@ export function CanvasContextMenu({
     );
   };
 
+  /** 设为不打印、恢复打印（和对象菜单一样，见 `store/noPrint`） */
+  const printItem = () => {
+    const offer = noPrintOffer(doc, selection, editor);
+    return (
+      <ContextMenuItem
+        label={offer.restore ? t.menuItems.restorePrint : t.menuItems.setNoPrint}
+        disabled={offer.blocked !== null}
+        title={offer.blocked ?? undefined}
+        onSelect={command('object.togglePrint')}
+      />
+    );
+  };
+
   /** 自由变换、翻转（和对象菜单一样，做不了时灰着写原因） */
   const transformItems = () => {
     const free = selection.length > 0 ? moveReason(doc, selection) : t.transform.nothingSelected;
@@ -264,7 +269,8 @@ export function CanvasContextMenu({
         />
         <ContextMenuItem
           label={t.menuItems.delete}
-          disabled={!deletable}
+          disabled={deleteReason !== null}
+          title={deleteReason || undefined}
           onSelect={command('edit.delete')}
         />
       </>
@@ -391,6 +397,7 @@ export function CanvasContextMenu({
             onSelect={act(() => store.getState().setHidden(documentId, selection, true))}
           />
           {lockItem()}
+          {printItem()}
           <Separator />
           {groupItems()}
           {regenerateItem()}

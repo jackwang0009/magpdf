@@ -145,12 +145,16 @@ describe('偏好设置用的主进程命令', () => {
 
     await options.settings!.get();
     await options.settings!.set({ theme: 'dark-4', shortcuts: { 'object.group': [] } });
+    await options.settings!.exportShortcuts!({ 'object.group': [] });
+    await options.settings!.importShortcuts!();
     await options.printerMemories!();
     await options.forgetPrinter!('Office');
     await options.rememberPrinterOffset!({ printer: 'Office', offsetMm: [1, -2] });
     expect(calls).toEqual([
       ['settings_get', undefined],
       ['settings_set', { patch: { theme: 'dark-4', shortcuts: { 'object.group': [] } } }],
+      ['shortcuts_export', { shortcuts: { 'object.group': [] } }],
+      ['shortcuts_import', undefined],
       ['printer_memories', undefined],
       ['printer_forget', { printer: 'Office' }],
       ['printer_remember_offset', { params: { printer: 'Office', offsetMm: [1, -2] } }],

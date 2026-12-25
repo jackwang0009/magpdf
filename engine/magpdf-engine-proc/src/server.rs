@@ -882,6 +882,7 @@ async fn handle_request(
                             line_width: style.line_width,
                             dash: style.dash,
                             opacity: style.opacity,
+                            blend_mode: style.blend_mode,
                         }),
                     });
                     continue;
@@ -1308,11 +1309,15 @@ async fn handle_request(
         method::EDIT_SET_META => {
             let p: messages::EditSetMetaParams = decode(params)?;
             let (name, locked) = (p.name, p.locked);
+            if p.group.is_some() && p.no_print.is_some() {
+                return Err(ErrorCode::InvalidArgument.error_with("noPrint 只能和 ids 一起给"));
+            }
             let op = match (p.ids, p.group) {
                 (Some(ids), None) => EditOp::SetMeta {
                     ids: object_ids(&ids),
                     name,
                     locked,
+                    no_print: p.no_print,
                 },
                 (None, Some(group)) => EditOp::SetGroupMeta {
                     page_id: group.page_id,
@@ -2184,6 +2189,12 @@ fn style_op(p: EditSetStyleParams) -> std::result::Result<EditOp, RpcError> {
         ids: ids.clone(),
         style,
     }));
+    if let Some(mode) = p.blend_mode {
+        ops.push(EditOp::Blend {
+            ids: ids.clone(),
+            mode,
+        });
+    }
     let mut ops = ops.into_iter();
     match (ops.next(), ops.next()) {
         (Some(op), None) => Ok(op),
@@ -2375,6 +2386,7 @@ fn wire_object(object: &ObjectSummary) -> messages::ObjectSummary {
         z: u32::try_from(object.z).unwrap_or(u32::MAX),
         // 套打底图、自己锁着、在锁着的组里
         locked: object.backdrop || object.locked,
+        no_print: object.no_print.then_some(true),
         name: object.name.clone(),
         groups: (!object.groups.is_empty()).then(|| object.groups.clone()),
         pickable: object.pickable,
@@ -2383,6 +2395,7 @@ fn wire_object(object: &ObjectSummary) -> messages::ObjectSummary {
         clipped: object.clipped.then_some(true),
         outset: object.outset,
         tilted: object.tilted.then_some(true),
+        layer: object.layer.clone(),
         image: object.image.as_ref().map(|image| messages::ImageInfo {
             kind: image.kind.name().to_owned(),
             name: image.name.clone(),
@@ -2714,7 +2727,9 @@ fn map_engine_error(e: EngineError) -> RpcError {
         EngineError::Batch(BatchError::Invalid(_) | BatchError::Build(_)) => {
             ErrorCode::InvalidArgument
         }
-        EngineError::Batch(BatchError::Pdfium(_) | BatchError::Layers(_)) => ErrorCode::Internal,
+        EngineError::Batch(
+            BatchError::Pdfium(_) | BatchError::Layers(_) | BatchError::NoPrint(_),
+        ) => ErrorCode::Internal,
         EngineError::Overlay(overlay) => overlay_error_code(overlay),
         EngineError::VersionConflict { .. } => ErrorCode::VersionConflict,
         EngineError::Edit(edit) => edit_error_code(edit),
@@ -2727,7 +2742,8 @@ fn map_engine_error(e: EngineError) -> RpcError {
             | SaveError::SelfCheck
             | SaveError::NotIncremental(_)
             | SaveError::PageTree(_)
-            | SaveError::Layers(_),
+            | SaveError::Layers(_)
+            | SaveError::NoPrint(_),
         ) => ErrorCode::Internal,
     };
     code.error_with(e.to_string())
@@ -2773,7 +2789,9 @@ fn edit_error_code(error: &EditError) -> ErrorCode {
         EditError::OcrLayer(_) | EditError::Pages(_) => ErrorCode::InvalidArgument,
         EditError::Source(source) => open_error_code(source, false),
         EditError::SourceProtected => ErrorCode::PermissionDenied,
-        EditError::Pdfium(_) | EditError::NoFill | EditError::Layers(_) => ErrorCode::Internal,
+        EditError::Pdfium(_) | EditError::NoFill | EditError::Layers(_) | EditError::NoPrint(_) => {
+            ErrorCode::Internal
+        }
     }
 }
 

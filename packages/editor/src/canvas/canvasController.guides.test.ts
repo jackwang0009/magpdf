@@ -5,6 +5,7 @@ import { metrics } from '@magpdf/ui';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { PageObject, PageSnapshot } from '../document/types';
 import { format, t } from '../i18n';
+import { DEFAULT_SETTINGS } from '../settings';
 import { createEditorStore } from '../store/editorStore';
 import { cssPxPerPt } from '../view/viewState';
 import { CanvasController } from './canvasController';
@@ -273,6 +274,40 @@ describe('选择工具拖参考线', () => {
   });
 });
 
+describe('长度单位', () => {
+  it('偏好设置换成 pt：标尺按 pt 画，拖参考线时光标旁写 pt', () => {
+    const { controller, store, client, fire, topRuler, scale, scene } = mount();
+    try {
+      store.getState().setSettings({ ...DEFAULT_SETTINGS, unit: 'pt' });
+      fire('pointerdown', topRuler(300));
+      fire('pointermove', client(300, 300));
+      const drawn = scene();
+      expect(drawn.measure?.text).toBe('Y 300.0 pt');
+      expect(drawn.pxPerUnit).toBeCloseTo(scale(), 9);
+      fire('pointerup', client(300, 300));
+    } finally {
+      controller.dispose();
+    }
+  });
+});
+
+describe('长度单位', () => {
+  it('偏好设置换成 pt：标尺按 pt 画，拖参考线时光标旁写 pt', () => {
+    const { controller, store, client, fire, topRuler, scale, scene } = mount();
+    try {
+      store.getState().setSettings({ ...DEFAULT_SETTINGS, unit: 'pt' });
+      fire('pointerdown', topRuler(300));
+      fire('pointermove', client(300, 300));
+      const drawn = scene();
+      expect(drawn.measure?.text).toBe('Y 300.0 pt');
+      expect(drawn.pxPerUnit).toBeCloseTo(scale(), 9);
+      fire('pointerup', client(300, 300));
+    } finally {
+      controller.dispose();
+    }
+  });
+});
+
 describe('拖对象时的吸附', () => {
   it('吸到参考线上，画对齐线、标 ΔX ΔY；按住 Ctrl 不吸', () => {
     const { controller, store, client, fire, object, scale, scene } = mount();
@@ -286,7 +321,9 @@ describe('拖对象时的吸附', () => {
       const drawn = scene();
       expect(drawn.guides).toHaveLength(1);
       expect(drawn.snapLines?.length).toBeGreaterThan(0);
-      expect(drawn.measure?.text).toBe(format(t.measure.move, { x: '105.83', y: '0.00' }));
+      expect(drawn.measure?.text).toBe(
+        format(t.measure.move, { x: '105.83', y: '0.00', unit: 'mm' }),
+      );
       fire('pointerup', to);
       expect(object().x).toBeCloseTo(400, 9);
       expect(scene().snapLines).toEqual([]);

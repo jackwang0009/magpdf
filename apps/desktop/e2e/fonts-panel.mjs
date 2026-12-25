@@ -1108,21 +1108,18 @@ async function sessionA() {
       await shot(page, 'a-1-freight-window');
     });
 
-    // 3. 再点一次菜单：不会多开
-    await step('A3 再点一次菜单不重复开', page, async () => {
+    // 3. 菜单里是开关：在最前面时再点关掉，又点打开，不会多开
+    await step('A3 再点菜单：关掉、又打开', page, async () => {
       await menuItem(page, '窗口', '字体');
-      await sleep(300);
-      const dock = await dockInfo(page);
+      await waitFor('面板关掉了', async () => (await panelCount(page)) === 0, 5_000);
+      await menuItem(page, '窗口', '字体');
+      await page.locator(FONTS).waitFor({ timeout: 5_000 });
+      const dock = await dockSettled(page);
+      expectThat('A3', (await panelCount(page)) === 1, '面板还是一个', await panelCount(page));
       expectThat(
         'A3',
-        (await panelCount(page)) === 1,
-        '再点“窗口 > 字体”，面板还是一个',
-        await panelCount(page),
-      );
-      expectThat(
-        'A3',
-        dock.tabs.filter((t) => t.text === '字体').length === 1,
-        '标签页里只有一个“字体”',
+        JSON.stringify(dock.tabs.map((t) => t.text)) === JSON.stringify(freightTabs),
+        '标签页里只有一个“字体”，还在原来的位置',
         dock.tabs,
       );
     });
@@ -1162,9 +1159,11 @@ async function sessionA() {
         '打开之后图标条里不再列字体',
         stripAfter,
       );
-      // 面板开着再点菜单：切过去，不多开
+      // 开着但不在最前面时点菜单：切过去，不多开
+      await page.locator('.dv-tab', { hasText: /^图层$/ }).click();
+      await waitFor('字体让到后面', async () => (await panelCount(page)) === 0, 5_000);
       await menuItem(page, '窗口', '字体');
-      await sleep(300);
+      await page.locator(FONTS).waitFor({ timeout: 5_000 });
       expectThat(
         'A4',
         (await panelCount(page)) === 1,

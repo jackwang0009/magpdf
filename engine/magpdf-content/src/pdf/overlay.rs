@@ -105,7 +105,7 @@ fn mentions_role(bytes: &[u8]) -> bool {
 
 /// 字节里有没有这一串（Boyer–Moore–Horspool：按窗口末尾的字节跳着找。发布版里 100 MB 的文件，[`mentions_role`]
 /// 的三种写法各找一遍一共约 30 毫秒）。
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+pub(super) fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     let length = needle.len();
     let mut skip = [length; 256];
     for (i, &byte) in needle.iter().enumerate().take(length.saturating_sub(1)) {
@@ -143,25 +143,25 @@ fn layer_group() -> PdfObject {
     ]))
 }
 
-fn name_object(name: &[u8]) -> PdfObject {
+pub(super) fn name_object(name: &[u8]) -> PdfObject {
     PdfObject::Name(name.to_vec())
 }
 
-fn catalog(doc: &PdfDocument) -> Option<(u32, PdfDict)> {
+pub(super) fn catalog(doc: &PdfDocument) -> Option<(u32, PdfDict)> {
     let (number, _) = doc.trailer_dict().get(b"Root")?.as_ref()?;
     let dict = doc.object(number)?.as_dict()?.clone();
     Some((number, dict))
 }
 
 /// `dict` 里 `key` 指着的字典（间接引用解开）；没有或者不是字典时给空的。
-fn dict_at(doc: &PdfDocument, dict: &PdfDict, key: &[u8]) -> PdfDict {
+pub(super) fn dict_at(doc: &PdfDocument, dict: &PdfDict, key: &[u8]) -> PdfDict {
     doc.resolve(dict.get(key))
         .and_then(|object| object.as_dict().cloned())
         .unwrap_or_default()
 }
 
 /// `dict` 里 `key` 指着的数组（间接引用解开）；没有或者不是数组时给空的。
-fn array_at(doc: &PdfDocument, dict: &PdfDict, key: &[u8]) -> Vec<PdfObject> {
+pub(super) fn array_at(doc: &PdfDocument, dict: &PdfDict, key: &[u8]) -> Vec<PdfObject> {
     match doc.resolve(dict.get(key)) {
         Some(PdfObject::Array(items)) => items,
         _ => Vec::new(),
@@ -169,7 +169,12 @@ fn array_at(doc: &PdfDocument, dict: &PdfDict, key: &[u8]) -> Vec<PdfObject> {
 }
 
 /// `value` 这个数组里（`/Order` 可以套子数组）有没有 `group`。
-fn lists(doc: &PdfDocument, value: Option<&PdfObject>, group: u32, depth: usize) -> bool {
+pub(super) fn lists(
+    doc: &PdfDocument,
+    value: Option<&PdfObject>,
+    group: u32,
+    depth: usize,
+) -> bool {
     if depth > 8 {
         return false;
     }
@@ -183,7 +188,7 @@ fn lists(doc: &PdfDocument, value: Option<&PdfObject>, group: u32, depth: usize)
 }
 
 /// 登记过：在 `/OCGs` 里，并且打印时照它的 `/Usage`（`/D` 的 `/AS` 里有一条打印的规则列着它）。
-fn registered(doc: &PdfDocument, properties: &PdfDict, group: u32) -> bool {
+pub(super) fn registered(doc: &PdfDocument, properties: &PdfDict, group: u32) -> bool {
     if !lists(doc, properties.get(b"OCGs"), group, 0) {
         return false;
     }

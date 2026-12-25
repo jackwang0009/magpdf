@@ -1,9 +1,10 @@
 import { Icon } from '@magpdf/ui';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { FocusEvent, KeyboardEvent, RefObject } from 'react';
+import { describeError } from '../engine/transport';
 import { format, t } from '../i18n';
 import { SHORTCUT_LIMITS } from '../settings';
-import type { ShortcutSettings } from '../settings';
+import type { SettingsHost, ShortcutSettings } from '../settings';
 import { COMMAND_GROUPS, commandGroupLabel, commandList, commandName } from '../tools/commandList';
 import type { CommandEntry } from '../tools/commandList';
 import { comboFromEvent, defaultShortcutMap } from '../tools/shortcuts';
@@ -16,6 +17,7 @@ import {
   conflictingCommand,
   isChanged,
   matchesQuery,
+  readImportedShortcuts,
   removeCombo,
   resetAll,
   restoreConflict,
@@ -34,24 +36,31 @@ type Pending =
       readonly combo?: string;
     };
 
+/** 导出成文件、从文件读进来（主进程弹对话框问存哪、读哪个） */
+export type ShortcutFiles = Required<Pick<SettingsHost, 'exportShortcuts' | 'importShortcuts'>>;
+
 /** 单独按下时不算一次快捷键的键 */
 const MODIFIER_KEYS = new Set(['Control', 'Shift', 'Alt', 'AltGraph', 'Meta']);
 
 /**
  * 偏好设置的“快捷键”页（《交互设计》6.8、约定第 3 节）：按菜单分组列命令和现在的键，能添加、去掉、恢复默认，能按名字或
- * 按键搜。改的只是对话框里的一份，点“确定”才存、才生效。键怎么算、能不能用都在 `tools/userShortcuts`，这里只管画。
+ * 按键搜，能导出成文件、从文件导入。改的只是对话框里的一份，点“确定”才存、才生效；导出的也是对话框里现在的样子。键
+ * 怎么算、能不能用都在 `tools/userShortcuts`，这里只管画。
  */
 export function ShortcutEditor({
   value,
   onChange,
   disabled,
   cancelRef,
+  files,
 }: {
   readonly value: ShortcutSettings;
   readonly onChange: (value: ShortcutSettings) => void;
   readonly disabled: boolean;
   /** 正在等按键、问要不要换过来时放进“取消它”：对话框收到 Esc 只做这个，不关 */
   readonly cancelRef: RefObject<(() => void) | null>;
+  /** 导入、导出；没有主进程时不给，两个按钮不出现 */
+  readonly files?: ShortcutFiles | undefined;
 }) {
   const [query, setQuery] = useState('');
   const [pending, setPendingState] = useState<Pending | null>(null);
@@ -60,17 +69,57 @@ export function ShortcutEditor({
   const [note, setNote] = useState<{ command: CommandId; text: string } | null>(null);
   // 刚操作过的一行：搜索结果里不再匹配也留着，不然焦点没了
   const [touched, setTouched] = useState<CommandId | null>(null);
+  /** 导入、导出的结果；之后改了快捷键就不再写 */
+  const [fileNote, setFileNote] = useState<{ text: string; problem?: boolean } | null>(null);
+  const [fileBusy, setFileBusy] = useState(false);
   const list = useRef<HTMLDivElement>(null);
   // 做完一步以后焦点回到哪一行（重画完再找）
   const focusRow = useRef<CommandId | null>(null);
   // 按下修饰键以后按过别的键没有：只按了修饰键就松开时说一声
   const pressedOther = useRef(false);
   const map = useMemo(() => userShortcutMap(value), [value]);
+  const allDefault = commandList.every(({ id }) => !isChanged(map, id));
 
   const setPending = (next: Pending | null) => {
     pendingRef.current = next;
     setPendingState(next);
   };
+
+  /** 改了对话框里的快捷键：上一次导入、导出的结果不再写 */
+  const change = (next: ShortcutSettings) => {
+    setFileNote(null);
+    onChange(next);
+  };
+
+  const runFile = async (action: () => Promise<void>, failed: string) => {
+    setPending(null);
+    setNote(null);
+    setFileNote(null);
+    setFileBusy(true);
+    try {
+      await action();
+    } catch (error) {
+      setFileNote({ text: format(failed, { reason: describeError(error) }), problem: true });
+    } finally {
+      setFileBusy(false);
+    }
+  };
+
+  const exportFile = () =>
+    runFile(async () => {
+      const path = await files!.exportShortcuts(value);
+      if (path !== null) setFileNote({ text: format(t.shortcuts.exported, { path }) });
+    }, t.shortcuts.exportFailed);
+
+  const importFile = () =>
+    runFile(async () => {
+      const read = await files!.importShortcuts();
+      if (read === null) return;
+      const { shortcuts, imported, rejected } = readImportedShortcuts(read.shortcuts);
+      onChange(shortcuts);
+      const words = rejected > 0 ? t.shortcuts.importedSome : t.shortcuts.imported;
+      setFileNote({ text: format(words, { n: imported, m: rejected }) });
+    }, t.shortcuts.importFailed);
 
   /** 结束这一行上的事，焦点回到它的“添加”（加满了就到最后一个“去掉”） */
   const finish = (command: CommandId) => {
@@ -121,7 +170,7 @@ export function ShortcutEditor({
       setPending({ kind: 'conflict', command, combo, message: conflictMessage(combo, owner) });
       return;
     }
-    onChange(addCombo(value, command, combo));
+    change(addCombo(value, command, combo));
     finish(command);
   };
 
@@ -166,7 +215,7 @@ export function ShortcutEditor({
 
   const remove = (command: CommandId, combo: string) => {
     setNote(null);
-    onChange(removeCombo(value, command, combo));
+    change(removeCombo(value, command, combo));
     finish(command);
   };
 
@@ -179,16 +228,14 @@ export function ShortcutEditor({
       setPending({ kind: 'conflict', command, message });
       return;
     }
-    onChange(restoreDefault(value, command));
+    change(restoreDefault(value, command));
     finish(command);
   };
 
   const replace = () => {
     if (pending?.kind !== 'conflict') return;
     const { command, combo } = pending;
-    onChange(
-      combo === undefined ? restoreDefault(value, command) : addCombo(value, command, combo),
-    );
+    change(combo === undefined ? restoreDefault(value, command) : addCombo(value, command, combo));
     finish(command);
   };
 
@@ -322,16 +369,35 @@ export function ShortcutEditor({
         />
         <button
           type="button"
-          disabled={disabled}
+          disabled={disabled || allDefault}
+          title={allDefault ? t.shortcuts.allDefault : undefined}
           onClick={() => {
             setPending(null);
             setNote(null);
-            onChange(resetAll(value));
+            change(resetAll(value));
           }}
         >
           {t.shortcuts.resetAll}
         </button>
+        {files ? (
+          <>
+            <button type="button" disabled={disabled || fileBusy} onClick={importFile}>
+              {t.shortcuts.import}
+            </button>
+            <button type="button" disabled={disabled || fileBusy} onClick={exportFile}>
+              {t.shortcuts.export}
+            </button>
+          </>
+        ) : null}
       </div>
+      {fileNote ? (
+        <p
+          className={`mg-preferences-hint${fileNote.problem ? ' mg-preferences-problem' : ''}`}
+          role="status"
+        >
+          {fileNote.text}
+        </p>
+      ) : null}
       <div className="mg-shortcut-list" ref={list}>
         {groups.length === 0 ? <p className="mg-preferences-hint">{t.shortcuts.nothing}</p> : null}
         {groups.map(({ group, entries }) => (

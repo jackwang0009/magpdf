@@ -2,7 +2,7 @@
 import type { GroupRef } from "./GroupRef";
 
 /**
- * `edit.setMeta` 的参数。`ids`、`group` 正好给一个，`name`、`locked` 至少给一个。
+ * `edit.setMeta` 的参数。`ids`、`group` 正好给一个，`name`、`locked`、`noPrint` 至少给一个。
  */
 export type EditSetMetaParams = { docId: number, baseVersion: number, 
 /**
@@ -20,4 +20,9 @@ name?: string,
 /**
  * 锁定还是解锁。省略是不改。
  */
-locked?: boolean, };
+locked?: boolean, 
+/**
+ * 设成不打印（真），还是照常打印（假），见 [`ObjectSummary::no_print`]。只能和 `ids` 一起给；一个编组要给组里全部
+ * 对象的编号。套打底图、OCR 文字层报错。省略是不改。
+ */
+noPrint?: boolean, };

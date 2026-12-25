@@ -175,8 +175,7 @@ impl Probe {
     }
 }
 
-const REASON_UNMAPPED: &str =
-    "这段文字没有 Unicode 映射，读不出原来的字，改不了（方案 5.1 第 2 条）";
+const REASON_UNMAPPED: &str = "这段文字没有 Unicode 映射，读不出原来的字，改不了";
 const REASON_SPANS_LINES: &str = "这段文字跨了几行，改不了整行";
 const REASON_ORDER: &str = "这段文字里字的先后和位置对不上，改不了";
 const REASON_OVERLAP: &str = "这段文字和旁边的字压在一起，改不了整行";

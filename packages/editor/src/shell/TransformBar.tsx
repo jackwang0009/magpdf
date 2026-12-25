@@ -7,7 +7,7 @@ import type { Point } from '../geometry';
 import { t } from '../i18n';
 import { editorStore, useEditorStore } from '../store/editorStore';
 import type { HandleId } from '../tools/handles';
-import { MmField } from './MmField';
+import { LengthField } from './LengthField';
 import { NumberField } from './NumberField';
 import { RatioLock } from './RatioLock';
 import { useShellCommands } from './shellContext';
@@ -144,7 +144,7 @@ export function TransformBar({ session }: { readonly session: TransformSession }
       {(['x', 'y'] as const).map((axis) => (
         <span key={axis} className="mg-option-field mg-option-number">
           <span aria-hidden>{t.transform[axis]}</span>
-          <MmField
+          <LengthField
             label={t.transform[axis === 'x' ? 'pivotX' : 'pivotY']}
             value={origin ? params.position[axis] - origin[axis] : null}
             disabled={!origin}

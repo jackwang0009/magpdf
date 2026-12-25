@@ -10,8 +10,11 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use encrypted_pdf::{ALL_HANDLERS, Encrypted, Handler};
-use magpdf_ipc::messages::{ErrorCode, PROTOCOL_VERSION, event, method};
+use magpdf_content::PdfDocument;
+use magpdf_content::pdf::object::PdfObject;
+use magpdf_ipc::messages::{ErrorCode, JobSpec, PROTOCOL_VERSION, event, method};
 use magpdf_ipc::{frame, pipe, shm};
+use pdfium_sys::{Document, Library, RenderFlags, RenderOptions};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::NamedPipeClient;
@@ -25,6 +28,50 @@ fn sample(name: &str) -> String {
         .join(name)
         .to_string_lossy()
         .into_owned()
+}
+
+/// 测试自己在系统临时目录里建的一个目录。测试结束时（断言失败、panic 时也一样）整个删掉，只删这一个。
+struct TempDir(PathBuf);
+
+impl TempDir {
+    /// 建 `magpdf-<name>-<进程号>-<随机串>`。
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "magpdf-{name}-{}-{}",
+            std::process::id(),
+            pipe::random_token(6).unwrap()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl std::ops::Deref for TempDir {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<std::path::Path> for TempDir {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        // 刚结束的进程可能还没放开里面的文件，试几次
+        for _ in 0..50 {
+            match std::fs::remove_dir_all(&self.0) {
+                Ok(()) => return,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+        eprintln!("临时目录没删掉：{}", self.0.display());
+    }
 }
 
 /// 一个被测的引擎进程，加上测试这一侧（扮演主进程）的连接。
@@ -45,8 +92,32 @@ impl Drop for Engine {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.recovery);
+        // 进程退出以后删它自己的缓存目录和恢复文件（恢复文件留给下一个引擎的测试先把 `recovery` 清空）
+        if self.recovery == default_recovery(&self.session) {
+            // 放在临时目录里的默认恢复文件，旁边可能有它记下的自动备份
+            let state: Option<Value> = std::fs::read(&self.recovery)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+            let docs = state.as_ref().and_then(|state| state["docs"].as_array());
+            for snapshot in docs
+                .into_iter()
+                .flatten()
+                .filter_map(|doc| doc["snapshot"].as_str())
+            {
+                let _ = std::fs::remove_file(snapshot);
+            }
+        }
+        if !self.recovery.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.recovery);
+            let _ = std::fs::remove_file(self.recovery.with_extension("json.tmp"));
+        }
+        let _ = std::fs::remove_dir_all(self.cache_dir());
     }
+}
+
+/// 没给恢复文件时每个引擎用的那一个。
+fn default_recovery(session: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("magpdf-{session}.json"))
 }
 
 impl Engine {
@@ -60,8 +131,7 @@ impl Engine {
         let token = pipe::random_token(8).unwrap();
         let pipe_name = pipe::pipe_name(std::process::id(), &token);
         let session = format!("e2e-{}-{token}", std::process::id());
-        let recovery =
-            recovery.unwrap_or_else(|| std::env::temp_dir().join(format!("magpdf-{session}.json")));
+        let recovery = recovery.unwrap_or_else(|| default_recovery(&session));
         let child = Command::new(env!("CARGO_BIN_EXE_magpdf-engine"))
             .args(["--pipe", &pipe_name, "--session", &session, "--slots", "16"])
             .arg("--recovery")
@@ -1019,8 +1089,7 @@ async fn open_blank(
 async fn seam_seals_are_placed_listed_deleted_as_a_group_and_undone_over_the_pipe() {
     let mut engine = Engine::start(None).await;
     engine.hello().await;
-    let dir = std::env::temp_dir().join(format!("magpdf-seam-e2e-{}", engine.session));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = TempDir::new("seam-e2e");
     let doc_id = open_blank(&mut engine, &dir, "五页.pdf", (200.0, 100.0), 5).await;
     let data = png_base64(60, 30, [200, 30, 10, 255]);
     let width = mm_to_pt(40.0);
@@ -1164,7 +1233,6 @@ async fn seam_seals_are_placed_listed_deleted_as_a_group_and_undone_over_the_pip
     assert_eq!(object_counts(&mut engine, doc_id, 5).await, [0; 5]);
 
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 存盘、重开：分片的 `seam` 还在；界面从没载入过别的页，整组删除也找得到那些页上的分片；撤销全回来；
@@ -1173,8 +1241,7 @@ async fn seam_seals_are_placed_listed_deleted_as_a_group_and_undone_over_the_pip
 async fn seam_strips_survive_saving_and_are_still_deleted_as_a_group_after_reopening() {
     let mut engine = Engine::start(None).await;
     engine.hello().await;
-    let dir = std::env::temp_dir().join(format!("magpdf-seam-save-e2e-{}", engine.session));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = TempDir::new("seam-save-e2e");
     let doc_id = open_blank(&mut engine, &dir, "六页.pdf", (200.0, 100.0), 6).await;
     let data = png_base64(60, 30, [200, 30, 10, 255]);
 
@@ -1267,7 +1334,6 @@ async fn seam_strips_survive_saving_and_are_still_deleted_as_a_group_after_reope
     assert_eq!(back[0]["image"]["seam"]["group"], group);
 
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 约定里的“报错”表：页数不对、页不存在、版本不对是协议层的错；宽、位置、图片不对是组件参数不合法
@@ -1276,8 +1342,7 @@ async fn seam_strips_survive_saving_and_are_still_deleted_as_a_group_after_reope
 async fn seam_seal_requests_that_cannot_be_done_are_refused_and_change_nothing() {
     let mut engine = Engine::start(None).await;
     engine.hello().await;
-    let dir = std::env::temp_dir().join(format!("magpdf-seam-bad-e2e-{}", engine.session));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = TempDir::new("seam-bad-e2e");
     let doc_id = open_blank(&mut engine, &dir, "六十页.pdf", (400.0, 300.0), 60).await;
     let data = png_base64(60, 30, [200, 30, 10, 255]);
     let params = |page_ids: Value, width: f64| {
@@ -1379,7 +1444,6 @@ async fn seam_seal_requests_that_cannot_be_done_are_refused_and_change_nothing()
     assert_eq!(object_counts(&mut engine, doc_id, 5).await, [1, 1, 1, 1, 0]);
 
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 一次最多盖的页数，引擎和协议里的常量是同一个数。
@@ -1540,8 +1604,7 @@ fn assert_pixel(tile: &[u8], at: (usize, usize), bgra: [u8; 4], what: &str) {
 async fn a_form_is_exploded_over_the_pipe_and_undone_redone_and_saved() {
     let mut engine = Engine::start(None).await;
     engine.hello().await;
-    let dir = std::env::temp_dir().join(format!("magpdf-explode-e2e-{}", engine.session));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = TempDir::new("explode-e2e");
     let file = write_form_pdf(&dir, "内容组.pdf", FORM_PAGE, FORM_BLOCKS);
     let doc_id = open_path(&mut engine, &file).await;
     let region = shm::open(&engine.session).unwrap();
@@ -1712,7 +1775,6 @@ async fn a_form_is_exploded_over_the_pipe_and_undone_redone_and_saved() {
     );
 
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 拆不开的内容组：拆开会让画面走样的（外面套着剪切）、空的、太大的、组件，还有对象不是内容组、不存在、版本过期、
@@ -1721,8 +1783,7 @@ async fn a_form_is_exploded_over_the_pipe_and_undone_redone_and_saved() {
 async fn a_form_that_cannot_be_exploded_is_refused_and_the_document_does_not_change() {
     let mut engine = Engine::start(None).await;
     engine.hello().await;
-    let dir = std::env::temp_dir().join(format!("magpdf-explode-bad-e2e-{}", engine.session));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = TempDir::new("explode-bad-e2e");
     let form_id = |objects: &[Value]| -> u64 {
         objects
             .iter()
@@ -1850,7 +1911,6 @@ async fn a_form_that_cannot_be_exploded_is_refused_and_the_document_does_not_cha
     assert_eq!(delete["code"], error["code"], "{delete}");
 
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 内容组里最多让拆多少个对象，引擎和协议里的常量是同一个数。
@@ -1873,8 +1933,7 @@ async fn seam_seal_timing_over_the_pipe() {
 
     let mut engine = Engine::start(None).await;
     engine.hello().await;
-    let dir = std::env::temp_dir().join(format!("magpdf-seam-perf-e2e-{}", engine.session));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = TempDir::new("seam-perf-e2e");
     let doc_id = open_blank(&mut engine, &dir, "五百页.pdf", (595.0, 842.0), 500).await;
     // 600×600 的透明印章，每个像素都不一样
     let mut seed = 12345_u32;
@@ -1943,7 +2002,6 @@ async fn seam_seal_timing_over_the_pipe() {
         .await;
     println!("撤销：{:.2?}", started.elapsed());
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -1984,7 +2042,9 @@ async fn components_are_placed_listed_updated_and_undone_over_the_pipe() {
     assert!(before.iter().all(|o| o["added"] == false));
     assert_eq!(
         component["comp"],
-        json!({ "type": "code128", "params": { "content": "SAMPLE-0001", "size": 36.0 } })
+        json!({ "type": "code128", "params": {
+            "content": "SAMPLE-0001", "size": 36.0, "extra": { "showText": false },
+        } })
     );
     let [left, _, _, top] = bbox(component);
     assert!(
@@ -2008,7 +2068,7 @@ async fn components_are_placed_listed_updated_and_undone_over_the_pipe() {
     let updated = engine.objects(doc_id).await;
     assert_eq!(
         by_id(&updated, comp_id)["comp"]["params"],
-        json!({ "content": "BL-0042", "size": 36.0 })
+        json!({ "content": "BL-0042", "size": 36.0, "extra": { "showText": false } })
     );
 
     let (version, _) = engine
@@ -2342,8 +2402,7 @@ fn three_words_pdf() -> Vec<u8> {
 async fn a_line_of_text_is_read_and_changed_as_one_over_the_pipe() {
     let mut engine = Engine::start(None).await;
     engine.hello().await;
-    let dir = std::env::temp_dir().join(format!("magpdf-line-e2e-{}", engine.session));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = TempDir::new("line-e2e");
     let path = dir.join("三个词.pdf");
     std::fs::write(&path, three_words_pdf()).unwrap();
     let doc_id = open_path(&mut engine, &path.to_string_lossy()).await;
@@ -2454,7 +2513,6 @@ async fn a_line_of_text_is_read_and_changed_as_one_over_the_pipe() {
     assert_eq!(line["text"], "Hello World Foo", "{line}");
     // 引擎还开着这份文件时 Windows 删不掉目录：先让引擎退出
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 颜色（《接口协议》6.4 `obj.get` 的 `style`、6.5 `edit.setStyle`）：读出填充色和描边色，改了填充色读到新的。
@@ -2517,7 +2575,10 @@ async fn styles_are_read_and_changed_over_the_pipe() {
         .await;
     assert_eq!(
         after[0]["style"],
-        json!({ "fill": { "space": "rgb", "components": [0.0, 0.0, 1.0] }, "opacity": 1.0 })
+        json!({
+            "fill": { "space": "rgb", "components": [0.0, 0.0, 1.0] }, "opacity": 1.0,
+            "blendMode": "normal",
+        })
     );
 }
 
@@ -2576,7 +2637,7 @@ async fn shapes_are_drawn_and_restyled_over_the_pipe() {
         got[0]["style"],
         json!({
             "fill": rgb(1.0, 0.0, 0.0), "stroke": rgb(0.0, 0.0, 0.0),
-            "lineWidth": 2.0, "dash": "dashed", "opacity": 0.5,
+            "lineWidth": 2.0, "dash": "dashed", "opacity": 0.5, "blendMode": "normal",
         })
     );
 
@@ -2606,8 +2667,23 @@ async fn shapes_are_drawn_and_restyled_over_the_pipe() {
         got[0]["style"],
         json!({
             "stroke": rgb(0.0, 0.0, 1.0), "lineWidth": 6.0, "dash": "dotted", "opacity": 0.25,
+            "blendMode": "normal",
         })
     );
+    // 混合模式：改成正片叠底，再改回正常
+    for (version, mode) in [(6, "multiply"), (7, "normal")] {
+        let (next, changed) = engine
+            .edit(
+                method::EDIT_SET_STYLE,
+                set(version, json!({ "blendMode": mode })),
+            )
+            .await;
+        assert_eq!(next, version + 1);
+        assert_eq!(changed["changes"][0]["modified"], json!([id]));
+        let read = json!({ "docId": doc_id, "ids": [id], "detail": "style" });
+        let got = engine.call(method::OBJ_GET, read).await;
+        assert_eq!(got[0]["style"]["blendMode"], mode, "{got}");
+    }
     // 没有填充了，描边去不掉；noFill、noStroke 不能是 false；线型不能写 custom；一次只能改一样
     for change in [
         json!({ "noStroke": true }),
@@ -2618,7 +2694,7 @@ async fn shapes_are_drawn_and_restyled_over_the_pipe() {
         json!({}),
     ] {
         let refused = engine
-            .call_err(method::EDIT_SET_STYLE, set(6, change))
+            .call_err(method::EDIT_SET_STYLE, set(8, change))
             .await;
         assert_eq!(
             refused["code"],
@@ -2627,7 +2703,7 @@ async fn shapes_are_drawn_and_restyled_over_the_pipe() {
         );
     }
 
-    for _ in 0..6 {
+    for _ in 0..8 {
         engine
             .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
             .await;
@@ -2875,8 +2951,7 @@ async fn history_is_listed_and_jumped_over_the_pipe() {
 async fn template_export_and_new_draft_use_independent_files() {
     let mut engine = Engine::start(None).await;
     engine.hello().await;
-    let dir = std::env::temp_dir().join(format!("magpdf-template-{}", engine.session));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = TempDir::new("template");
     let original = dir.join("原稿.pdf");
     let template = dir.join("模板.pdf");
     let draft = dir.join("未命名-1.pdf");
@@ -3020,8 +3095,7 @@ async fn page_sizes(engine: &mut Engine, doc_id: u64) -> Vec<(f64, f64)> {
 async fn blank_documents_have_the_requested_number_of_equal_pages() {
     let mut engine = Engine::start(None).await;
     engine.hello().await;
-    let dir = std::env::temp_dir().join(format!("magpdf-blank-e2e-{}", engine.session));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = TempDir::new("blank-e2e");
     let (width, height) = (283.4646, 425.1969); // 100×150 mm
 
     // 三页：每页一样大，上面什么也没有
@@ -3109,14 +3183,12 @@ async fn blank_documents_have_the_requested_number_of_equal_pages() {
     }
 
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 保存（《接口协议》6.1 `doc.save`）：存回原文件、另存为、增量保存、事件、恢复文件跟着换路径、出错。
 #[tokio::test]
 async fn documents_are_saved_in_place_and_saved_as_a_new_file() {
-    let dir = std::env::temp_dir().join(format!("magpdf-save-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("save-e2e");
     let original = dir.join("提单.pdf");
     std::fs::copy(sample("freight-bl-composite.pdf"), &original).unwrap();
     let before = std::fs::read(&original).unwrap();
@@ -3264,7 +3336,6 @@ async fn documents_are_saved_in_place_and_saved_as_a_new_file() {
     assert_eq!(failed["message"], "保存的位置不存在");
 
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 一页、带一个签名域的 PDF（签名本身是假的，PDFium 只看有没有签名域）。
@@ -3323,8 +3394,7 @@ fn classic_pdf(objects: &[&[u8]], trailer_extra: &str) -> Vec<u8> {
 /// `doc.open` 带着签名、加密的标记（界面据此灰掉优化保存），普通文档没有；这两种写不了副本。
 #[tokio::test]
 async fn signed_and_encrypted_documents_say_so_and_cannot_be_copied() {
-    let dir = std::env::temp_dir().join(format!("magpdf-flags-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("flags-e2e");
     let signed = dir.join("合同.pdf");
     std::fs::write(&signed, signed_pdf()).unwrap();
     let encrypted = dir.join("加密.pdf");
@@ -3374,14 +3444,12 @@ async fn signed_and_encrypted_documents_say_so_and_cannot_be_copied() {
     }
 
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 写副本（优化保存的快照）带着没存的修改，文档本身不变：版本号照旧，原文件不动，之后照样能存。
 #[tokio::test]
 async fn a_copy_carries_unsaved_changes_and_leaves_the_document_alone() {
-    let dir = std::env::temp_dir().join(format!("magpdf-copy-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("copy-e2e");
     let file = dir.join("提单.pdf");
     std::fs::copy(sample("freight-bl-composite.pdf"), &file).unwrap();
     let original = std::fs::read(&file).unwrap();
@@ -3433,14 +3501,12 @@ async fn a_copy_carries_unsaved_changes_and_leaves_the_document_alone() {
     assert_eq!(saved["mode"], "full");
 
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 已签名的文档（方案 9.2）：不指定方式时增量保存，签名签的那一版不动；指定完整重写报 E_SIGNED_FULL_SAVE。
 #[tokio::test]
 async fn signed_documents_are_saved_incrementally() {
-    let dir = std::env::temp_dir().join(format!("magpdf-signed-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("signed-e2e");
     let file = dir.join("合同.pdf");
     let signed = signed_pdf();
     std::fs::write(&file, &signed).unwrap();
@@ -3483,7 +3549,6 @@ async fn signed_documents_are_saved_incrementally() {
     );
 
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 impl Engine {
@@ -3746,8 +3811,7 @@ async fn a_page_is_recognized_in_the_background_while_other_requests_go_on() {
     let models = models.to_string_lossy().into_owned();
     let mut engine = Engine::start_with(None, &[("MAGPDF_MODELS_DIR", &models)]).await;
     engine.hello().await;
-    let dir = std::env::temp_dir().join(format!("magpdf-ocr-{}", engine.session));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = TempDir::new("ocr");
     let path = dir.join("扫描件.pdf");
     engine
         .call(
@@ -3847,7 +3911,6 @@ async fn a_page_is_recognized_in_the_background_while_other_requests_go_on() {
         ErrorCode::InvalidArgument.code(),
         "{missing}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 识别缓存（方案 6.2 第 5 步）：同一页再识别一次直接用缓存，结果一样；关掉重新打开、另存为之后也命中；页面改了
@@ -3861,8 +3924,7 @@ async fn recognized_pages_come_from_the_cache_next_time() {
     let models = models.to_string_lossy().into_owned();
     let mut engine = Engine::start_with(None, &[("MAGPDF_MODELS_DIR", &models)]).await;
     engine.hello().await;
-    let dir = std::env::temp_dir().join(format!("magpdf-ocr-cache-e2e-{}", engine.session));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = TempDir::new("ocr-cache-e2e");
     let path = dir.join("扫描件.pdf");
     engine
         .call(
@@ -3944,8 +4006,6 @@ async fn recognized_pages_come_from_the_cache_next_time() {
     assert!(cleared["bytes"].as_u64().unwrap() > 0);
     let after = engine.call(method::OCR_PAGE, request).await;
     assert_eq!(after["cached"], false, "清空之后重新识别");
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(engine.cache_dir());
 }
 
 /// OCR 文字层（方案 6.2 第 4 步）：`ocr.applyLayer` 是一步修改，写出来的对象标成 `ocrText`、点不中；
@@ -3954,8 +4014,7 @@ async fn recognized_pages_come_from_the_cache_next_time() {
 async fn an_ocr_text_layer_is_written_replaced_and_kept_across_save() {
     let mut engine = Engine::start(None).await;
     engine.hello().await;
-    let dir = std::env::temp_dir().join(format!("magpdf-ocr-layer-{}", engine.session));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = TempDir::new("ocr-layer");
     let path = dir.join("扫描件.pdf");
     engine
         .call(
@@ -4081,7 +4140,6 @@ async fn an_ocr_text_layer_is_written_replaced_and_kept_across_save() {
     let kept = engine.objects(reopened["docId"].as_u64().unwrap()).await;
     assert_eq!(kept.len(), 1, "{kept:?}");
     assert_eq!(kept[0]["ocrText"], true, "{kept:?}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 旋转页面（`page.rotate`）：显示宽高对调，`doc.changed` 的 `pagesChanged` 为真；撤销转回来；角度不是 90 的倍数、
@@ -4170,8 +4228,7 @@ async fn pages_are_rotated_and_rotation_is_undone() {
 /// 重新打开还是裁过的；撤销回去；`rect` 为 null 取消裁剪；和现在一样什么也不做；太小、页不存在、pageIds 空的拒绝。
 #[tokio::test]
 async fn pages_are_cropped_and_crop_is_undone() {
-    let dir = std::env::temp_dir().join(format!("magpdf-crop-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("crop-e2e");
     let mut engine = Engine::start(None).await;
     engine.hello().await;
     let opened = engine
@@ -4307,15 +4364,13 @@ async fn pages_are_cropped_and_crop_is_undone() {
             "{what}：{refused}"
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 删除页面（`page.delete`）：`doc.changed` 带着删过之后的页面列表，留下的页编号不变；删掉的页问不到、
 /// 上面的对象改不了；撤销放回原处；不能删掉全部页面。存盘之后重新打开只有留下的页。
 #[tokio::test]
 async fn pages_are_deleted_and_deletion_is_undone() {
-    let dir = std::env::temp_dir().join(format!("magpdf-pages-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("pages-e2e");
     let file = dir.join("rotate.pdf");
     std::fs::copy(sample("struct-page-rotate.pdf"), &file).unwrap();
     let path = file.to_string_lossy().into_owned();
@@ -4437,8 +4492,7 @@ async fn pages_are_deleted_and_deletion_is_undone() {
 /// 存盘之后重新打开是四页、第 2 页是空白的。
 #[tokio::test]
 async fn blank_pages_are_inserted() {
-    let dir = std::env::temp_dir().join(format!("magpdf-insert-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("insert-e2e");
     let file = dir.join("rotate.pdf");
     std::fs::copy(sample("struct-page-rotate.pdf"), &file).unwrap();
     let path = file.to_string_lossy().into_owned();
@@ -4524,7 +4578,6 @@ async fn blank_pages_are_inserted() {
         Some(0),
         "空白页上没有对象"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 点名校验一页，等这一页的结论：(`status`, `reason`)。
@@ -4595,8 +4648,7 @@ async fn pages_are_inserted_from_another_file() {
 /// 提取页面（`page.extract`）：按给的先后存成新文件，版本号不变；不能存到正开着的文档上；页不存在报 3005。
 #[tokio::test]
 async fn pages_are_extracted_to_a_new_file() {
-    let dir = std::env::temp_dir().join(format!("magpdf-extract-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("extract-e2e");
     let source = dir.join("rotate.pdf");
     std::fs::copy(sample("struct-page-rotate.pdf"), &source).unwrap();
     let source = source.to_string_lossy().into_owned();
@@ -4663,15 +4715,13 @@ async fn pages_are_extracted_to_a_new_file() {
         .call(method::DOC_SNAPSHOT, json!({ "docId": doc_id }))
         .await;
     assert_eq!(snapshot["version"], 0, "提取不是修改");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 打印用 `page.extract` 取要打的页：页号可以重复、可以倒着给（范围写成 `1-3, 2`、`5-3`），按给的先后一页一页取，
 /// 重复的页取两份。
 #[tokio::test]
 async fn duplicate_and_reversed_page_ids_are_extracted_in_the_given_order() {
-    let dir = std::env::temp_dir().join(format!("magpdf-extract-dup-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("extract-dup-e2e");
     let source = dir.join("rotate.pdf");
     std::fs::copy(sample("struct-page-rotate.pdf"), &source).unwrap();
     let source = source.to_string_lossy().into_owned();
@@ -4727,7 +4777,6 @@ async fn duplicate_and_reversed_page_ids_are_extracted_in_the_given_order() {
         .call(method::DOC_SNAPSHOT, json!({ "docId": doc_id }))
         .await;
     assert_eq!(snapshot["version"], 0, "提取不是修改");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 挪页（`page.move`）：`doc.changed` 带着新的先后，页面编号不变；位置没变不推送；挪不到页数之外；撤销回原来的先后。
@@ -4878,8 +4927,7 @@ async fn render_region_draws_one_block_of_the_page_and_leaves_the_document_alone
     const RED: [u8; 3] = [255, 0, 0];
     let mut engine = Engine::start(None).await;
     engine.hello().await;
-    let dir = std::env::temp_dir().join(format!("magpdf-region-e2e-{}", engine.session));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = TempDir::new("region-e2e");
     // A4：红块 (100..200, 100..160)、蓝块 (300..400, 300..400)；第一页上还有一个绿色的批注 [300 700 400 750]
     let path = write_pages_pdf(
         &dir,
@@ -5077,7 +5125,6 @@ async fn render_region_draws_one_block_of_the_page_and_leaves_the_document_alone
         (Some(1), Some(1))
     );
     assert_eq!(state(&mut engine, doc_id).await, after_edit);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 画区域排在瓦片后面：区域在 PDFium 线程空闲时才画，画大图（1600 万像素）和编 PNG 的时候，瓦片请求照样先得到应答、
@@ -5086,8 +5133,7 @@ async fn render_region_draws_one_block_of_the_page_and_leaves_the_document_alone
 async fn render_region_does_not_hold_up_tiles_and_a_closed_document_answers_the_waiting_ones() {
     let mut engine = Engine::start(None).await;
     engine.hello().await;
-    let dir = std::env::temp_dir().join(format!("magpdf-region-busy-e2e-{}", engine.session));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = TempDir::new("region-busy-e2e");
     let big = write_pages_pdf(
         &dir,
         "big.pdf",
@@ -5162,7 +5208,6 @@ async fn render_region_does_not_hold_up_tiles_and_a_closed_document_answers_the_
     // 引擎照常
     let pong = engine.call(method::SESSION_PING, json!({ "t": 9 })).await;
     assert_eq!(pong["t"], 9);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 像素上限经协议走一遍：正好 1600 万像素（4000 × 4000）画得出来，多一行、多一列、分辨率高一点都说“太大了”（3005），
@@ -5171,8 +5216,7 @@ async fn render_region_does_not_hold_up_tiles_and_a_closed_document_answers_the_
 async fn render_region_takes_exactly_the_pixel_limit_and_refuses_one_more_row() {
     let mut engine = Engine::start(None).await;
     engine.hello().await;
-    let dir = std::env::temp_dir().join(format!("magpdf-region-limit-e2e-{}", engine.session));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = TempDir::new("region-limit-e2e");
     let path = write_pages_pdf(
         &dir,
         "limit.pdf",
@@ -5231,7 +5275,6 @@ async fn render_region_takes_exactly_the_pixel_limit_and_refuses_one_more_row() 
     // 引擎照常
     let pong = engine.call(method::SESSION_PING, json!({ "t": 3 })).await;
     assert_eq!(pong["t"], 3);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 量时间（发布版才有意义）：
@@ -5243,8 +5286,7 @@ async fn render_region_takes_exactly_the_pixel_limit_and_refuses_one_more_row() 
 async fn render_region_timing() {
     let mut engine = Engine::start(None).await;
     engine.hello().await;
-    let dir = std::env::temp_dir().join(format!("magpdf-region-time-e2e-{}", engine.session));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = TempDir::new("region-time-e2e");
     // 一枚圆形的章（红圈、五角星、一圈字）压在一页有字有线的 A4 上
     let mut content = String::from("0.2 g 0.5 w\n");
     for row in 0..60 {
@@ -5312,15 +5354,13 @@ async fn render_region_timing() {
         started.elapsed().as_secs_f64() * 1000.0,
         page["png"].as_str().unwrap().len()
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
 async fn page_kinds_tell_scans_with_and_without_a_text_layer_from_regular_pages() {
     let mut engine = Engine::start(None).await;
     engine.hello().await;
-    let dir = std::env::temp_dir().join(format!("magpdf-page-kinds-{}", engine.session));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = TempDir::new("page-kinds");
     let path = dir.join("扫描件.pdf");
     engine
         .call(
@@ -5384,7 +5424,6 @@ async fn page_kinds_tell_scans_with_and_without_a_text_layer_from_regular_pages(
         ErrorCode::InvalidArgument.code(),
         "{missing}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -5400,7 +5439,8 @@ async fn doc_open_failures_use_the_protocol_error_codes() {
         .await;
     assert_eq!(missing["code"], ErrorCode::FileNotFound.code(), "{missing}");
 
-    let garbage = std::env::temp_dir().join(format!("magpdf-{}-garbage.pdf", engine.session));
+    let dir = TempDir::new("garbage-e2e");
+    let garbage = dir.join("garbage.pdf");
     std::fs::write(&garbage, b"this is not a pdf").unwrap();
     let damaged = engine
         .call_err(
@@ -5408,7 +5448,6 @@ async fn doc_open_failures_use_the_protocol_error_codes() {
             json!({ "path": garbage.to_string_lossy() }),
         )
         .await;
-    let _ = std::fs::remove_file(&garbage);
     assert_eq!(damaged["code"], ErrorCode::FileDamaged.code(), "{damaged}");
 
     assert_eq!(engine.recovery_docs(), 0, "打不开的文件不该记进恢复文件");
@@ -5417,11 +5456,8 @@ async fn doc_open_failures_use_the_protocol_error_codes() {
 /// 引擎被强制结束后，新引擎按恢复文件把文档重新打开，并在 `session.hello` 里报告（方案 9.3）。
 #[tokio::test]
 async fn a_new_engine_reopens_documents_from_the_recovery_file() {
-    let recovery = std::env::temp_dir().join(format!(
-        "magpdf-e2e-recovery-{}-{}.json",
-        std::process::id(),
-        pipe::random_token(6).unwrap()
-    ));
+    let dir = TempDir::new("e2e-recovery");
+    let recovery = dir.join("session.json");
     let mut first = Engine::start(Some(recovery.clone())).await;
     assert_eq!(first.hello().await["restored"], json!([]));
     first.open("freight-bl-composite.pdf").await;
@@ -5449,12 +5485,7 @@ async fn a_new_engine_reopens_documents_from_the_recovery_file() {
 /// 存好之后备份作废、文件删掉。
 #[tokio::test]
 async fn unsaved_changes_survive_an_engine_crash_through_the_automatic_backup() {
-    let dir = std::env::temp_dir().join(format!(
-        "magpdf-backup-e2e-{}-{}",
-        std::process::id(),
-        pipe::random_token(6).unwrap()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("backup-e2e");
     let original = dir.join("提单.pdf");
     std::fs::copy(sample("freight-bl-composite.pdf"), &original).unwrap();
     let before = std::fs::read(&original).unwrap();
@@ -5534,7 +5565,6 @@ async fn unsaved_changes_survive_an_engine_crash_through_the_automatic_backup() 
     );
 
     drop(second);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -5592,8 +5622,7 @@ async fn serial_batch_is_checked_prepared_and_generated_by_a_job_process() {
 
     let mut engine = Engine::start(None).await;
     engine.hello().await;
-    let dir = std::env::temp_dir().join(format!("magpdf-batch-{}", engine.session));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = TempDir::new("batch");
     let blank = dir.join("标签.pdf");
     engine
         .call(
@@ -5736,7 +5765,6 @@ async fn serial_batch_is_checked_prepared_and_generated_by_a_job_process() {
             .starts_with("读不到模板"),
         "{last}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 内容已知的单页 PDF（可以带一个有外观流的批注），写到 `dir` 下，返回路径。打印预览的测试靠它知道每个像素该是什么色。
@@ -5795,6 +5823,11 @@ fn write_pages_pdf(
             form.len()
         ));
     }
+    write_objects(dir, name, &objects)
+}
+
+/// 按先后编号（从 1 起，第一个是目录）的对象拼成一份 PDF 写到 `dir` 下，返回路径。
+fn write_objects(dir: &std::path::Path, name: &str, objects: &[String]) -> String {
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut offsets = Vec::new();
     for (index, body) in objects.iter().enumerate() {
@@ -5818,6 +5851,24 @@ fn write_pages_pdf(
     let path = dir.join(name);
     std::fs::write(&path, out).unwrap();
     path.to_string_lossy().into_owned()
+}
+
+/// 一页 A4：页面内容是左边的红方块，右边是一个有外观流的黑色表单域，都在离页面上边 92–142 pt 处。
+fn form_sample(dir: &std::path::Path) -> String {
+    let content = "1 0 0 rg 100 700 100 50 re f";
+    let appearance = "0 g 0 0 100 50 re f";
+    write_objects(
+        dir,
+        "表单.pdf",
+        &[
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] >> >>".to_owned(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595.28 841.89] /Contents 4 0 R /Resources << >> /Annots [5 0 R] >>".to_owned(),
+            format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+            "<< /Type /Annot /Subtype /Widget /FT /Btn /T (a) /Rect [300 700 400 750] /F 4 /V /Yes /AS /Yes /AP << /N << /Yes 6 0 R >> >> >>".to_owned(),
+            format!("<< /Type /XObject /Subtype /Form /BBox [0 0 100 50] /Length {} >>\nstream\n{appearance}\nendstream", appearance.len()),
+        ],
+    )
 }
 
 /// A4 纸、有 5 mm 不可打印边、实际大小、彩色的预览参数；要改的项自己改。
@@ -5877,6 +5928,91 @@ fn assert_close(value: &Value, expected: f64, what: &str) {
     );
 }
 
+/// 打印里的表单域：`docAndAnnots` 页面和域都画，`docOnly` 不画域，`formsOnly` 只画域、没有条码可查；
+/// 打开着的文档不动。
+#[tokio::test]
+async fn form_fields_are_previewed_and_checked_as_they_print() {
+    const WHITE: [u8; 3] = [255, 255, 255];
+    const RED: [u8; 3] = [255, 0, 0];
+    const BLACK: [u8; 3] = [0, 0, 0];
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let dir = TempDir::new("forms-e2e");
+    let opened = engine
+        .call(method::DOC_OPEN, json!({ "path": form_sample(&dir) }))
+        .await;
+    assert_eq!(opened["formFields"], true, "{opened}");
+    let doc_id = opened["docId"].as_u64().unwrap();
+    place(
+        &mut engine,
+        doc_id,
+        0,
+        0,
+        "code128",
+        json!({ "content": "FORMS-1" }),
+        [100.0, 560.0],
+    )
+    .await;
+    for (annotations, content, field, codes) in [
+        ("docAndAnnots", RED, BLACK, 1),
+        ("docOnly", RED, WHITE, 1),
+        ("formsOnly", WHITE, BLACK, 0),
+    ] {
+        let mut params = preview_params(doc_id);
+        params["annotations"] = json!(annotations);
+        let result = engine.call(method::PRINT_PREVIEW, params).await;
+        let image = preview_image(&result);
+        assert_eq!(
+            preview_rgb(&image, 595.28, 150.0, 117.0),
+            content,
+            "{annotations} 内容"
+        );
+        assert_eq!(
+            preview_rgb(&image, 595.28, 350.0, 117.0),
+            field,
+            "{annotations} 域"
+        );
+        let mut params = check_params(doc_id);
+        params["annotations"] = json!(annotations);
+        let checked = engine.call(method::PRINT_CHECK, params).await;
+        assert_eq!(
+            checked["barcodes"].as_array().unwrap().len(),
+            codes,
+            "{annotations}: {checked}"
+        );
+    }
+    let snapshot = dir.join("快照.pdf");
+    engine
+        .call(
+            method::PAGE_EXTRACT,
+            json!({ "docId": doc_id, "pageIds": [0], "path": snapshot, "purpose": "print" }),
+        )
+        .await;
+
+    // 真打印：只打表单域
+    if let Some(_printing) = print_to_pdf().await {
+        let mut settings = print_settings(PRINT_TO_PDF);
+        settings["annotations"] = json!("formsOnly");
+        let output = dir.join("表单域.pdf");
+        let (lines, success) = finish_job(start_job(&json!({
+            "kind": "print", "source": snapshot, "settings": settings, "output": output,
+        })));
+        assert!(success, "{lines:?}");
+        assert_eq!(printed_pages(lines.last().unwrap()), 1);
+        let printed = wait_for_printed_pdf(&mut engine, &output, 1).await;
+        let picture = picture_of_page(&mut engine, printed, 0).await;
+        let paper = [595.32, 841.92];
+        assert_eq!(colored_pixels(&picture), 0, "红方块不打");
+        assert_eq!(
+            dark_pixels_in(&picture, paper, [95.0, 555.0, 250.0, 600.0]),
+            0,
+            "条码不打"
+        );
+        assert!(dark_pixels_in(&picture, paper, [300.0, 700.0, 400.0, 750.0]) > 3000);
+    }
+    drop(engine);
+}
+
 /// 打印预览（`print.preview`）：页面按排版落在纸上，排版的结果原样带回；转 90°、适合纸张、偏移、灰度都对；
 /// 不动文档。
 #[tokio::test]
@@ -5884,8 +6020,7 @@ async fn print_preview_draws_the_page_where_the_layout_puts_it() {
     const WHITE: [u8; 3] = [255, 255, 255];
     const RED: [u8; 3] = [255, 0, 0];
     const BLUE: [u8; 3] = [0, 0, 255];
-    let dir = std::env::temp_dir().join(format!("magpdf-preview-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("preview-e2e");
     // 竖的 A4：红块在显示坐标 (100..200, 92..142)
     let portrait = write_plain_pdf(
         &dir,
@@ -6027,14 +6162,12 @@ async fn print_preview_draws_the_page_where_the_layout_puts_it() {
         .call(method::DOC_SNAPSHOT, json!({ "docId": portrait_id }))
         .await;
     assert_eq!(snapshot["version"], 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `clipped` 看内容：页边是空白时不算，内容贴着页边伸进不可打印的边里、或者放大后伸出纸张才算。
 #[tokio::test]
 async fn print_preview_reports_clipped_only_when_content_is_cut_off() {
-    let dir = std::env::temp_dir().join(format!("magpdf-clipped-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("clipped-e2e");
     let margins = write_plain_pdf(
         &dir,
         "margins.pdf",
@@ -6091,14 +6224,12 @@ async fn print_preview_reports_clipped_only_when_content_is_cut_off() {
     params["scale"] = json!({ "mode": "custom", "percent": 150 });
     let result = engine.call(method::PRINT_PREVIEW, params).await;
     assert_eq!(result["clipped"], false, "页面伸出了纸张，伸出去的是空白");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 批注按设置画：“文档和批注”画出来，“仅文档”不画；标签模式不做边缘平滑，别的模式平滑。
 #[tokio::test]
 async fn print_preview_follows_the_annotation_and_label_settings() {
-    let dir = std::env::temp_dir().join(format!("magpdf-preview-style-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("preview-style-e2e");
     let annotated = write_plain_pdf(
         &dir,
         "annotated.pdf",
@@ -6178,14 +6309,12 @@ async fn print_preview_follows_the_annotation_and_label_settings() {
         colors_in_row(&smooth).len() > 2,
         "不是标签模式时边缘是平滑的"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 预览的参数不对、页不存在：报已有的 3005，不动文档；宽度最多 2000。
 #[tokio::test]
 async fn print_preview_refuses_bad_arguments_and_caps_the_width() {
-    let dir = std::env::temp_dir().join(format!("magpdf-preview-bad-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("preview-bad-e2e");
     let path = write_plain_pdf(
         &dir,
         "plain.pdf",
@@ -6233,7 +6362,6 @@ async fn print_preview_refuses_bad_arguments_and_caps_the_width() {
         .call(method::DOC_SNAPSHOT, json!({ "docId": doc_id }))
         .await;
     assert_eq!(snapshot["version"], 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---- 打印前的条码检查（`print.check`）----
@@ -6378,8 +6506,7 @@ const MM_PER_PT: f64 = 25.4 / 72.0;
 /// 页面上的条码找得到，内容、位置、模块宽度都对，没有问题；结果从上到下、从左到右；不动文档。
 #[tokio::test]
 async fn print_check_finds_each_barcode_with_its_text_position_and_module_width() {
-    let dir = std::env::temp_dir().join(format!("magpdf-check-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("check-e2e");
     let mut engine = Engine::start(None).await;
     engine.hello().await;
     let doc_id = blank_with_components(
@@ -6436,14 +6563,12 @@ async fn print_check_finds_each_barcode_with_its_text_position_and_module_width(
         .call(method::DOC_SNAPSHOT, json!({ "docId": doc_id }))
         .await;
     assert_eq!(snapshot["version"], 3, "只读，版本号不变（放了三个组件）");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 缩得很小：模块宽度低于建议值是 `smallModule`（量出的宽度是缩放之后的），再小打印出来读不出来是 `unreadable`。
 #[tokio::test]
 async fn print_check_flags_small_modules_and_codes_that_no_longer_read() {
-    let dir = std::env::temp_dir().join(format!("magpdf-check-small-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("check-small-e2e");
     let mut engine = Engine::start(None).await;
     engine.hello().await;
     let doc_id = blank_with_components(
@@ -6518,14 +6643,12 @@ async fn print_check_flags_small_modules_and_codes_that_no_longer_read() {
         let barcode = barcode_with(&result, text);
         assert!(has_problem(barcode, "unreadable"), "{text}：{barcode}");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 偏移把条码推到纸外面或者可打印区域外面一半：`cut`；`cut` 的条码打印这一遍读不出来也不再算 `unreadable`。
 #[tokio::test]
 async fn print_check_flags_a_barcode_pushed_half_outside_the_printable_area() {
-    let dir = std::env::temp_dir().join(format!("magpdf-check-cut-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("check-cut-e2e");
     let mut engine = Engine::start(None).await;
     engine.hello().await;
     let doc_id = blank_with_components(
@@ -6572,14 +6695,12 @@ async fn print_check_flags_a_barcode_pushed_half_outside_the_printable_area() {
     let params = check_params_on(doc_id, [288.0, 432.0], [10.0, 10.0, 278.0, 422.0]);
     let result = engine.call(method::PRINT_CHECK, params).await;
     assert_eq!(barcode_with(&result, "MAG-QR-0001")["problems"], json!([]));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 页面带 `/Rotate`、页面和纸张一横一竖（排版转 90°）时，`rect` 还是条码在纸上的位置。
 #[tokio::test]
 async fn print_check_rects_follow_the_page_rotation_and_the_layout_turn() {
-    let dir = std::env::temp_dir().join(format!("magpdf-check-rot-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("check-rot-e2e");
     let mut engine = Engine::start(None).await;
     engine.hello().await;
     let components = label_components();
@@ -6684,14 +6805,12 @@ async fn print_check_rects_follow_the_page_rotation_and_the_layout_turn() {
         0.01,
         "placement",
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 没有条码的页（空白页、只有文字和图形的页）：`barcodes` 是空的。
 #[tokio::test]
 async fn print_check_finds_nothing_on_a_page_without_barcodes() {
-    let dir = std::env::temp_dir().join(format!("magpdf-check-none-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("check-none-e2e");
     let plain = write_plain_pdf(
         &dir,
         "plain.pdf",
@@ -6707,14 +6826,12 @@ async fn print_check_finds_nothing_on_a_page_without_barcodes() {
         let result = engine.call(method::PRINT_CHECK, check_params(doc_id)).await;
         assert_eq!(result["barcodes"], json!([]), "{result}");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 参数不对、页不存在：报已有的 3005，不动文档。
 #[tokio::test]
 async fn print_check_refuses_bad_arguments() {
-    let dir = std::env::temp_dir().join(format!("magpdf-check-bad-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("check-bad-e2e");
     let mut engine = Engine::start(None).await;
     engine.hello().await;
     let doc_id = blank_with_components(
@@ -6773,7 +6890,6 @@ async fn print_check_refuses_bad_arguments() {
         .call(method::DOC_SNAPSHOT, json!({ "docId": doc_id }))
         .await;
     assert_eq!(snapshot["version"], 3);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 按网格把 `doc_id` 的第 1 页拆开（`page.extract` 取出这一页、交给任务进程拆，和界面的“按网格拆分”一样）：
@@ -6817,8 +6933,7 @@ async fn split_into_labels(
 /// 界面说“没有找到条码”；现在小页面按 2400 dpi 渲染，模块有 4–7 个像素。
 #[tokio::test]
 async fn print_check_finds_the_barcodes_on_labels_shrunk_by_a_grid_split() {
-    let dir = std::env::temp_dir().join(format!("magpdf-check-shrunk-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("check-shrunk-e2e");
     let mut engine = Engine::start(None).await;
     engine.hello().await;
 
@@ -6924,7 +7039,6 @@ async fn print_check_finds_the_barcodes_on_labels_shrunk_by_a_grid_split() {
         }
     }
     assert_eq!(found, 30);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 量一量原页面那一遍找得到的下限（不断言，只打印；要发布版才跑得快）：默认大小的 Code 128（模块 1 pt）缩到各种
@@ -6934,8 +7048,7 @@ async fn print_check_finds_the_barcodes_on_labels_shrunk_by_a_grid_split() {
 #[tokio::test]
 #[ignore = "只量下限"]
 async fn print_check_detection_limits() {
-    let dir = std::env::temp_dir().join(format!("magpdf-check-limit-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("check-limit-e2e");
     let mut engine = Engine::start(None).await;
     engine.hello().await;
 
@@ -7021,7 +7134,6 @@ async fn print_check_detection_limits() {
             );
         }
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 量一页查多久（不断言快慢，要发布版才有意义）：
@@ -7029,8 +7141,7 @@ async fn print_check_detection_limits() {
 #[tokio::test]
 #[ignore = "只量时间"]
 async fn print_check_timing() {
-    let dir = std::env::temp_dir().join(format!("magpdf-check-time-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("check-time-e2e");
     let mut engine = Engine::start(None).await;
     engine.hello().await;
 
@@ -7175,7 +7286,6 @@ async fn print_check_timing() {
         started,
         &result,
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 真打印的测试用的打印机：到文件的 Microsoft Print to PDF，Windows 10 以后默认都装着。
@@ -7268,8 +7378,7 @@ async fn print_job_sends_every_page_and_reports_progress() {
     let Some(_printing) = print_to_pdf().await else {
         return;
     };
-    let dir = std::env::temp_dir().join(format!("magpdf-printjob-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("printjob-e2e");
     let source = write_pages_pdf(
         &dir,
         "source.pdf",
@@ -7329,14 +7438,12 @@ async fn print_job_sends_every_page_and_reports_progress() {
     assert_eq!(lines[3], json!({ "progress": { "done": 4, "total": 4 } }));
     assert_eq!(printed_pages(&lines[4]), 2, "{lines:?}");
     wait_for_printed_pdf(&mut engine, &double, 4).await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 任务进程做不成时，最后一行是 `failed`，说明是中文、能直接给用户看，退出码不是 0。
 #[tokio::test]
 async fn print_job_failures_are_explained_in_chinese() {
-    let dir = std::env::temp_dir().join(format!("magpdf-printjob-bad-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("printjob-bad-e2e");
     let source = write_plain_pdf(
         &dir,
         "source.pdf",
@@ -7404,7 +7511,6 @@ async fn print_job_failures_are_explained_in_chinese() {
         assert!(message.contains(expected), "{what}：{message}");
     }
     assert!(!output.exists(), "失败的任务不留文件");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 取消是主进程直接结束任务进程：打到一半被结束，系统的后台处理程序丢掉没有 `EndDoc` 的任务，不会打出半截的
@@ -7418,8 +7524,7 @@ async fn print_job_killed_midway_prints_nothing_and_leaves_only_an_empty_file() 
     let Some(_printing) = print_to_pdf().await else {
         return;
     };
-    let dir = std::env::temp_dir().join(format!("magpdf-printjob-kill-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("printjob-kill-e2e");
     // 60 页，作为图像打印（600 dpi 的位图，一页要好一会儿），够在中间结束它
     let pages: Vec<(&str, &str)> = (0..60)
         .map(|_| ("[0 0 595.28 841.89]", "1 0 0 rg 100 700 100 50 re f"))
@@ -7448,7 +7553,6 @@ async fn print_job_killed_midway_prints_nothing_and_leaves_only_an_empty_file() 
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(!output.exists(), "被结束的打印任务不该再冒出文件");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---------------------------------------------------------------- 内置标签模板（《货代业务规则》第 2 节）
@@ -7545,8 +7649,7 @@ async fn builtin_templates_are_listed_in_a_fixed_order_with_thumbnails() {
 /// 编号不认识时报参数不合法，不留文件。
 #[tokio::test]
 async fn builtin_templates_become_documents_whose_barcodes_read() {
-    let dir = std::env::temp_dir().join(format!("magpdf-builtin-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("builtin-e2e");
     let mut engine = Engine::start(None).await;
     engine.hello().await;
     for (id, _, pages, size) in BUILTIN_TEMPLATES {
@@ -7646,7 +7749,6 @@ async fn builtin_templates_become_documents_whose_barcodes_read() {
         );
         assert!(!missing.exists(), "{what}：出错不留文件");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 按序号批量生成 1000 张：检查通过，任务进程在 30 秒内做完，页数是 1000 乘模板的页数，抽第 1、500、1000 张看序号，
@@ -7654,8 +7756,7 @@ async fn builtin_templates_become_documents_whose_barcodes_read() {
 #[tokio::test]
 async fn builtin_templates_generate_a_thousand_labels_in_time() {
     const TOTAL: u64 = 1000;
-    let dir = std::env::temp_dir().join(format!("magpdf-builtin-batch-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("builtin-batch-e2e");
     let mut engine = Engine::start(None).await;
     engine.hello().await;
     for (id, _, pages, _) in BUILTIN_TEMPLATES {
@@ -7757,7 +7858,6 @@ async fn builtin_templates_generate_a_thousand_labels_in_time() {
             );
         }
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---- 字体：`font.system`、`edit.setTextFont`、文本组件的字体参数 ----
@@ -8340,8 +8440,7 @@ async fn a_batch_keeps_the_font_of_text_components_over_the_pipe() {
         println!("这台机器上没有 Arial，跳过");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("magpdf-batch-font-{}", engine.session));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = TempDir::new("batch-font");
     let blank = dir.join("标签.pdf");
     engine
         .call(
@@ -8400,7 +8499,6 @@ async fn a_batch_keeps_the_font_of_text_components_over_the_pipe() {
         assert_eq!(params["extra"]["bold"], true);
         assert_eq!(params["color"], "#1565C0");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 可见区域是 `[0 0 300 200]` 的页转了 `rotate` 度（0、90、180、270）之后，PDF 用户空间里的点显示在哪里
@@ -8452,8 +8550,7 @@ fn assert_shown_near(shown: [f64; 4], expected: [f64; 4], what: &str) {
 /// 左上角显示在这一点上，宽高和没转的页上同样参数的组件一样；改参数之后还是这样；撤销、重做和一般的置入一样。
 #[tokio::test]
 async fn components_placed_on_rotated_pages_stand_upright_over_the_pipe() {
-    let dir = std::env::temp_dir().join(format!("magpdf-rotated-place-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("rotated-place-e2e");
     let mut engine = Engine::start(None).await;
     engine.hello().await;
 
@@ -8584,7 +8681,6 @@ async fn components_placed_on_rotated_pages_stand_upright_over_the_pipe() {
             "重做置入",
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---- 字体面板：`font.document` ----
@@ -8788,8 +8884,7 @@ async fn document_fonts_are_listed_per_page_over_the_pipe() {
 async fn document_fonts_refuse_bad_requests_over_the_pipe() {
     let mut engine = Engine::start(None).await;
     engine.hello().await;
-    let dir = std::env::temp_dir().join(format!("magpdf-font-doc-args-{}", engine.session));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = TempDir::new("font-doc-args");
     let path = dir.join("一百零一页.pdf");
     engine
         .call(
@@ -8862,7 +8957,6 @@ async fn document_fonts_refuse_bad_requests_over_the_pipe() {
         .await;
     assert_eq!(closed["code"], invalid, "{closed}");
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 缓存跟着修改走：置入、改参数、撤销、重做之后，动过的页重新查，没动的页不受影响；插入空白页、删页、撤销删页之后
@@ -9037,8 +9131,7 @@ async fn invisible_ocr_text_is_listed_in_document_fonts_over_the_pipe() {
     let mut engine = Engine::start(None).await;
     engine.hello().await;
     let system = system_fonts(&mut engine).await;
-    let dir = std::env::temp_dir().join(format!("magpdf-font-doc-ocr-{}", engine.session));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = TempDir::new("font-doc-ocr");
     let path = dir.join("扫描件.pdf");
     engine
         .call(
@@ -9078,7 +9171,6 @@ async fn invisible_ocr_text_is_listed_in_document_fonts_over_the_pipe() {
     let undone = document_fonts(&mut engine, doc_id, &[0]).await;
     assert_eq!(undone["pages"][0]["fonts"], json!([]));
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 一遍问完 `total` 页，一批 `batch` 页；返回用时和每一页的结果（按页码）。
@@ -9103,8 +9195,7 @@ async fn query_every_page(
 #[tokio::test]
 async fn document_fonts_of_a_five_hundred_page_file_are_cached_after_the_first_pass() {
     const TOTAL: u64 = 500;
-    let dir = std::env::temp_dir().join(format!("magpdf-font-doc-perf-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("font-doc-perf");
     let mut engine = Engine::start(None).await;
     engine.hello().await;
 
@@ -9154,7 +9245,6 @@ async fn document_fonts_of_a_five_hundred_page_file_are_cached_after_the_first_p
         "第二遍用了 {second_time:?}"
     );
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---- 套打底图（方案 10.6）----
@@ -9219,8 +9309,7 @@ async fn an_overlay_document_is_made_from_a_base_page_and_its_backdrop_is_locked
 
     let mut engine = Engine::start(None).await;
     engine.hello().await;
-    let dir = std::env::temp_dir().join(format!("magpdf-overlay-e2e-{}", engine.session));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = TempDir::new("overlay-e2e");
     let source = write_blank_form(&dir);
 
     let page = engine
@@ -9401,7 +9490,6 @@ async fn an_overlay_document_is_made_from_a_base_page_and_its_backdrop_is_locked
         .await;
     assert_eq!(exported["overlay"], false, "{exported}");
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 两个底图方法的各种报错：错误码和给用户看的话；做不成时不写文件。
@@ -9409,8 +9497,7 @@ async fn an_overlay_document_is_made_from_a_base_page_and_its_backdrop_is_locked
 async fn overlay_methods_say_why_a_base_file_or_a_cut_is_refused() {
     let mut engine = Engine::start(None).await;
     engine.hello().await;
-    let dir = std::env::temp_dir().join(format!("magpdf-overlay-bad-e2e-{}", engine.session));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = TempDir::new("overlay-bad-e2e");
     let form = write_blank_form(&dir);
     let text = dir.join("说明.pdf");
     std::fs::write(&text, "这不是 PDF").unwrap();
@@ -9524,7 +9611,6 @@ async fn overlay_methods_say_why_a_base_file_or_a_cut_is_refused() {
         assert!(!made.exists(), "做不成时不写文件：{params}");
     }
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 套打文档打印出来没有底图：打印预览、打印前的条码检查、任务进程打印（矢量和按图片两条路）都一样。
@@ -9532,8 +9618,7 @@ async fn overlay_methods_say_why_a_base_file_or_a_cut_is_refused() {
 async fn printing_an_overlay_document_leaves_the_backdrop_out() {
     let mut engine = Engine::start(None).await;
     engine.hello().await;
-    let dir = std::env::temp_dir().join(format!("magpdf-overlay-print-e2e-{}", engine.session));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = TempDir::new("overlay-print-e2e");
     // 底图上除了红、蓝两块，还有一个条码
     let source = write_blank_form(&dir);
     let source_id = open_path(&mut engine, &source).await;
@@ -9604,7 +9689,6 @@ async fn printing_an_overlay_document_leaves_the_backdrop_out() {
 
     let Some(_printing) = print_to_pdf().await else {
         drop(engine);
-        let _ = std::fs::remove_dir_all(&dir);
         return;
     };
     // 和主进程一样：用 page.extract 写一份要打的快照，任务进程打印它
@@ -9638,7 +9722,6 @@ async fn printing_an_overlay_document_leaves_the_backdrop_out() {
         assert!(dark_pixels(&picture) > 100, "{name}：条码打出来了");
     }
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---- 套打字段：有框的文本、字段名、填写顺序（《接口协议》6.7、12.3）----
@@ -9709,8 +9792,7 @@ fn assert_bbox(object: &Value, expected: [f64; 4]) {
 async fn boxed_text_field_names_and_tab_order_over_the_pipe() {
     let mut engine = Engine::start(None).await;
     engine.hello().await;
-    let dir = std::env::temp_dir().join(format!("magpdf-field-e2e-{}", engine.session));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = TempDir::new("field-e2e");
     let doc_id = open_blank(&mut engine, &dir, "字段.pdf", (300.0, 200.0), 2).await;
 
     let boxed = json!({
@@ -9913,7 +9995,6 @@ async fn boxed_text_field_names_and_tab_order_over_the_pipe() {
     assert_eq!(objects[1]["comp"]["field"], json!({ "tab": 1 }));
 
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 打印校准页（《接口协议》12.3 `print.calibration`）：按给的纸张大小写出一页 PDF；纸太小、偏移超范围报参数
@@ -9922,8 +10003,7 @@ async fn boxed_text_field_names_and_tab_order_over_the_pipe() {
 async fn a_calibration_page_is_written_over_the_pipe() {
     let mut engine = Engine::start(None).await;
     engine.hello().await;
-    let dir = std::env::temp_dir().join(format!("magpdf-calibration-e2e-{}", engine.session));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("calibration-e2e");
     let path = dir.join("校准页.pdf");
     let (width, height) = (mm_to_pt(100.0), mm_to_pt(150.0));
     let request = |path: &std::path::Path, paper: [f64; 2], offset: [f64; 2]| {
@@ -9963,7 +10043,6 @@ async fn a_calibration_page_is_written_over_the_pipe() {
     }
 
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---- 界面上隐藏着的对象不打印（《接口协议》12.3）----
@@ -10045,8 +10124,7 @@ async fn picture_of_page(engine: &mut Engine, doc_id: u64, page: u64) -> image::
 async fn print_preview_and_check_leave_out_hidden_objects() {
     let mut engine = Engine::start(None).await;
     engine.hello().await;
-    let dir = std::env::temp_dir().join(format!("magpdf-hidden-e2e-{}", engine.session));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = TempDir::new("hidden-e2e");
     let doc_id = open_path(&mut engine, &hidden_sample(&dir)).await;
     let shown_code = place(
         &mut engine,
@@ -10157,7 +10235,6 @@ async fn print_preview_and_check_leave_out_hidden_objects() {
         .await;
     assert!(again["png"] == preview["png"]);
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 内容组整组藏起来，里面的都不打。套打文档的底图本来就不打，连底图一起藏也一样；藏起填上去的东西就什么都不打。
@@ -10165,8 +10242,7 @@ async fn print_preview_and_check_leave_out_hidden_objects() {
 async fn hidden_content_groups_and_overlay_documents_are_not_previewed() {
     let mut engine = Engine::start(None).await;
     engine.hello().await;
-    let dir = std::env::temp_dir().join(format!("magpdf-hidden-group-e2e-{}", engine.session));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = TempDir::new("hidden-group-e2e");
 
     // 内容组（100×100 的黑块，里面一个红块）放在 (10, 10)，组外另有一个黑块
     let source = write_form_pdf(
@@ -10251,7 +10327,6 @@ async fn hidden_content_groups_and_overlay_documents_are_not_previewed() {
     let preview = preview_image(&preview);
     assert_eq!((colored_pixels(&preview), dark_pixels(&preview)), (0, 0));
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `page.extract` 带着 `hidden`：写出来的还是全部内容，另外按写出来的每一页说藏着的对象在页内排第几（从下到上，
@@ -10260,8 +10335,7 @@ async fn hidden_content_groups_and_overlay_documents_are_not_previewed() {
 async fn page_extract_reports_where_the_hidden_objects_are() {
     let mut engine = Engine::start(None).await;
     engine.hello().await;
-    let dir = std::env::temp_dir().join(format!("magpdf-hidden-extract-e2e-{}", engine.session));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = TempDir::new("hidden-extract-e2e");
     let doc_id = open_path(&mut engine, &hidden_sample(&dir)).await;
     let [black, red, margin] = ids_of_page(&mut engine, doc_id, 0).await[..] else {
         panic!("第一页应该有三个对象");
@@ -10324,7 +10398,6 @@ async fn page_extract_reports_where_the_hidden_objects_are() {
         .await;
     assert_eq!(snapshot["version"], version + 1, "提取页面不改文档");
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 任务进程打印跳过 `hidden` 里的对象：矢量、作为图像、标签模式、自己重复份数都一样，内容组整组跳过。和主进程一样，
@@ -10336,8 +10409,7 @@ async fn print_job_leaves_hidden_objects_out() {
     };
     let mut engine = Engine::start(None).await;
     engine.hello().await;
-    let dir = std::env::temp_dir().join(format!("magpdf-hidden-print-e2e-{}", engine.session));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = TempDir::new("hidden-print-e2e");
     let doc_id = open_path(&mut engine, &hidden_sample(&dir)).await;
     let mut codes = Vec::new();
     for (version, (page, content, at)) in [
@@ -10466,7 +10538,6 @@ async fn print_job_leaves_hidden_objects_out() {
         assert!(!output.exists());
     }
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---- 图像裁剪、替换（`obj.imageCrop`、`edit.cropImage`、`edit.replaceImage`，《接口协议》6.4、6.5、12.3）----
@@ -10477,8 +10548,7 @@ async fn print_job_leaves_hidden_objects_out() {
 async fn an_image_is_cropped_and_replaced_over_the_pipe() {
     let mut engine = Engine::start(None).await;
     engine.hello().await;
-    let dir = std::env::temp_dir().join(format!("magpdf-crop-e2e-{}", engine.session));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = TempDir::new("crop-e2e");
     let doc_id = open_blank(&mut engine, &dir, "裁剪.pdf", (200.0, 200.0), 1).await;
     // 60×30 像素、没有分辨率信息：按 150 dpi，28.8 × 14.4 pt
     let placed = engine
@@ -10625,7 +10695,6 @@ async fn an_image_is_cropped_and_replaced_over_the_pipe() {
     let back = image(&mut engine).await;
     assert_eq!(bbox(&back), original);
     assert_eq!(back["image"]["name"], "原图.png", "{back}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---- 导出原图（`obj.imageSource`、`obj.exportImage`，《接口协议》12.3）----
@@ -10638,8 +10707,7 @@ async fn original_pictures_are_exported_over_the_pipe() {
 
     let mut engine = Engine::start(None).await;
     engine.hello().await;
-    let dir = std::env::temp_dir().join(format!("magpdf-original-e2e-{}", engine.session));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = TempDir::new("original-e2e");
     let doc_id = open_blank(&mut engine, &dir, "原图.pdf", (200.0, 200.0), 1).await;
     let mut jpeg = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80)
@@ -10758,7 +10826,6 @@ async fn original_pictures_are_exported_over_the_pipe() {
     assert_eq!(version, 3);
     let objects = engine.objects(doc_id).await;
     assert_eq!(objects.len(), 1, "{objects:?}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `color.document` 第一页里第一个 `space` 色彩空间的色板。
@@ -10777,8 +10844,7 @@ fn swatch_of(pages: &Value, space: &str) -> Value {
 /// 改文字颜色，吸管吸回原色；存盘重开还是专色；撤销。
 #[tokio::test]
 async fn spot_and_cmyk_colours_travel_over_the_pipe_and_survive_saving() {
-    let dir = std::env::temp_dir().join(format!("magpdf-colour-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("colour-e2e");
     let file = dir.join("提单.pdf");
     std::fs::copy(sample("freight-bl-composite.pdf"), &file).unwrap();
     let path = file.to_string_lossy().into_owned();
@@ -10939,7 +11005,6 @@ async fn spot_and_cmyk_colours_travel_over_the_pipe_and_survive_saving() {
             .await;
     }
     assert_eq!(engine.call(method::COLOR_DOCUMENT, query).await, pages);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 复制、粘贴、复制对象（《接口协议》`clipboard.copy`、`edit.paste`、`edit.duplicate`）：提单样本上复制两行字，粘到
@@ -11046,14 +11111,8 @@ const LOW_QUALITY: i32 = -4 & !0x800;
 const ALLOW_NOTHING: i32 = -4 & !0xc1c;
 
 /// 一个放样本的临时目录。
-fn permission_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "magpdf-permission-{name}-{}-{}",
-        std::process::id(),
-        pipe::random_token(6).unwrap()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn permission_dir(name: &str) -> TempDir {
+    TempDir::new(&format!("permission-{name}"))
 }
 
 fn write_encrypted(path: &std::path::Path, sample: Encrypted<'_>) {
@@ -11199,7 +11258,6 @@ async fn encrypted_documents_report_and_enforce_what_the_author_forbids() {
         }
     }
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `doc.unlock` 只认权限密码：打开密码、空的、错的都是 2003。解开以后不再拦；解锁不动文档：版本号、撤销记录、
@@ -11266,7 +11324,6 @@ async fn doc_unlock_accepts_only_the_owner_password_and_leaves_the_document_alon
         engine.close(doc_id).await;
     }
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 改过再存（解开以后改的、本来就许可改的），存回原文件和另存为都照旧加密：打开密码、权限密码、权限逐项不变。
@@ -11330,7 +11387,6 @@ async fn saving_keeps_both_passwords_and_the_permissions() {
         }
     }
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 缺 `/ID` 的旧式加密文件（修订 2–4）：不管拿哪个密码打开，存回原文件、另存为、另存为模板以后，两个密码照旧能开、
@@ -11391,7 +11447,6 @@ async fn encrypted_files_without_an_id_keep_both_passwords_after_saving() {
         }
     }
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `method::ALL` 里的每个方法发到一份什么都不许的文档上：正好这些报 2006（`data.need` 是缺的那一样），别的都不是
@@ -11502,7 +11557,6 @@ async fn every_method_that_needs_a_permission_is_refused_at_the_door() {
     assert_eq!(print["data"], json!({ "need": "print" }), "{print}");
     assert_eq!(print["message"], "作者不允许打印这份文档");
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 两个密码一样、权限密码没设、打开密码是空的：PDFium 把非空的密码先当权限密码试，对了就什么都许可。
@@ -11562,7 +11616,6 @@ async fn pdfium_tells_the_two_passwords_apart() {
         assert_eq!(permissions_of(&doc), full, "{what}: {doc}");
     }
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 崩溃恢复（方案 9.3）：解开过、改过的文档恢复出来还是有限制的（备份照样加密），修改还在；要再解一次。
@@ -11630,7 +11683,6 @@ async fn restored_documents_are_restricted_again() {
         permissions_json(false, false, false, "none")
     );
     drop(second);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 别的文件的权限：不许复制的不能插进来、不能当套打底图（只看一眼底图可以），不许修改但许可复制的可以。
@@ -11717,7 +11769,6 @@ async fn pages_are_only_taken_from_documents_that_may_be_copied() {
     let doc = engine.open_encrypted(&template, None).await;
     assert_eq!(permissions_of(&doc), permissions_of(&restricted), "{doc}");
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 插页的源文件不许复制时话里说清是哪一份；不带 `data.need`：界面看到它会给当前文档弹权限密码框。
@@ -11756,7 +11807,6 @@ async fn a_protected_insert_source_is_named_and_asks_for_no_password() {
     assert_eq!(refused["message"], "作者不允许复制“托书.pdf”的内容");
     assert!(refused.get("data").is_none(), "{refused}");
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 套打底图不许复制时同样说是哪一份、不带 `data.need`。
@@ -11789,7 +11839,6 @@ async fn a_protected_overlay_base_is_named_and_asks_for_no_password() {
     assert!(refused.get("data").is_none(), "{refused}");
     assert!(!made.exists());
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `template.inspect`：磁盘上的文件看到的和存模板返回的、真打开的一样；`docId` 看的是现在的样子（没存的也算）；
@@ -11885,7 +11934,6 @@ async fn template_inspect_describes_files_and_open_documents() {
         "{seen}"
     );
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `template.inspect` 的报错和 `doc.open` 一样；`path`、`docId` 要给一个、只能给一个。只限制了权限、打开不要密码的
@@ -11932,5 +11980,747 @@ async fn template_inspect_reports_the_same_errors_as_opening() {
         .await;
     assert_eq!(seen["pageCount"], 1, "{seen}");
     drop(engine);
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 一页 200 × 200、带表单域的 PDF：左上角红块是页面内容；域从左到右：有黑色外观的、隐藏的；下面是没有外观的文本域
+///（值 HELLO）。
+fn form_fields_pdf() -> Vec<u8> {
+    let stream = |dict: &str, data: &str| {
+        format!(
+            "<< {dict} /Length {} >>\nstream\n{data}\nendstream",
+            data.len()
+        )
+    };
+    let widget = |rect: &str, flags: u32, name: &str| {
+        format!(
+            "<< /Type /Annot /Subtype /Widget /FT /Btn /T ({name}) /Rect [{rect}] /F {flags} /V /Yes /AS /Yes \
+             /AP << /N << /Yes 8 0 R >> >> >>"
+        )
+    };
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R 6 0 R 7 0 R] /DA (/Helv 0 Tf 0 g) \
+         /DR << /Font << /Helv 9 0 R >> >> >> >>"
+            .to_owned(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Contents 4 0 R \
+         /Annots [5 0 R 6 0 R 7 0 R] >>"
+            .to_owned(),
+        stream("", "1 0 0 rg 10 150 30 30 re f"),
+        widget("50 150 80 180", 4, "a"),
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (b) /Rect [10 90 190 120] /F 4 /V (HELLO) \
+         /DA (/Helv 18 Tf 0 g) >>"
+            .to_owned(),
+        widget("130 150 160 180", 6, "c"),
+        stream("/Type /XObject /Subtype /Form /BBox [0 0 30 30]", "0 g 0 0 30 30 re f"),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_owned(),
+    ];
+    let objects: Vec<&[u8]> = objects.iter().map(String::as_bytes).collect();
+    classic_pdf(&objects, "")
+}
+
+const FIELD_BLACK: [u8; 4] = [0, 0, 0, 255];
+const PAPER_WHITE: [u8; 4] = [255, 255, 255, 255];
+/// [`form_fields_pdf`] 在 1 倍缩放下的几个点。
+const CONTENT_AT: (usize, usize) = (25, 35);
+const FIELD_AT: (usize, usize) = (65, 35);
+const HIDDEN_FIELD_AT: (usize, usize) = (145, 35);
+
+/// 瓦片里文本域那一块有多少个深色像素。
+fn text_field_ink(tile: &[u8]) -> usize {
+    (80..110)
+        .flat_map(|y| (10..190).map(move |x| (x, y)))
+        .filter(|&at| pixel_at(tile, at)[0] < 128)
+        .count()
+}
+
+/// Base64 的 PNG 读成 RGBA。
+fn decode_rgba_png(text: &str) -> (u32, u32, Vec<u8>) {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let bytes = STANDARD.decode(text).unwrap();
+    let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+        .read_info()
+        .unwrap();
+    let mut data = vec![0; reader.output_buffer_size()];
+    let frame = reader.next_frame(&mut data).unwrap();
+    data.truncate(frame.buffer_size());
+    assert_eq!(frame.color_type, png::ColorType::Rgba);
+    (frame.width, frame.height, data)
+}
+
+/// 屏幕上画表单域（《接口协议》12.3）：瓦片、缩略图、吸色、模板预览看得到填好的域，隐藏的看不到，单独画对象的层里没有；
+/// 版本号不变；提取出的页带着照值生成好的外观。
+#[tokio::test]
+async fn form_fields_are_shown_on_the_canvas_thumbnails_and_in_extracted_pages() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let dir = TempDir::new("forms-e2e");
+    let file = dir.join("表单.pdf");
+    std::fs::write(&file, form_fields_pdf()).unwrap();
+    let region = shm::open(&engine.session).unwrap();
+    let doc_id = open_path(&mut engine, &file.to_string_lossy()).await;
+
+    let tile = page_tile(&mut engine, &region, doc_id).await;
+    assert_pixel(&tile, FIELD_AT, FIELD_BLACK, "有外观的域");
+    assert_pixel(&tile, HIDDEN_FIELD_AT, PAPER_WHITE, "隐藏的域");
+    assert_pixel(&tile, CONTENT_AT, [0, 0, 255, 255], "页面内容");
+    assert!(text_field_ink(&tile) > 50, "没有外观的文本域照值画出来");
+
+    // 拖动预览用的分层：底图带表单域，单独的对象层不带
+    let content = engine.objects(doc_id).await[0]["id"].as_u64().unwrap();
+    for (mode, expected) in [("without", FIELD_BLACK), ("only", NOTHING)] {
+        let layer = json!({ "mode": mode, "objectIds": [content] });
+        let (_, ready) = engine
+            .render_tile_of(doc_id, 1.0, (0, 0), Some(layer))
+            .await;
+        let slot = u32::try_from(ready["slot"].as_u64().unwrap()).unwrap();
+        let generation = u32::try_from(ready["generation"].as_u64().unwrap()).unwrap();
+        let tile = region.read_tile(slot, generation).unwrap();
+        assert_pixel(&tile, FIELD_AT, expected, mode);
+    }
+
+    let thumbnail = engine
+        .call(
+            method::RENDER_THUMBNAIL,
+            json!({ "docId": doc_id, "pageId": 0, "width": 200, "height": 200 }),
+        )
+        .await;
+    let preview = engine
+        .call(method::TEMPLATE_INSPECT, json!({ "docId": doc_id }))
+        .await;
+    for (png, scale) in [
+        (&thumbnail["png"], 1.0),
+        (&preview["thumbnail"], 192.0 / 200.0),
+    ] {
+        let (width, _, rgba) = decode_rgba_png(png.as_str().unwrap());
+        let at = |(x, y): (usize, usize)| {
+            let (x, y) = ((x as f64 * scale) as usize, (y as f64 * scale) as usize);
+            let at = (y * width as usize + x) * 4;
+            [rgba[at], rgba[at + 1], rgba[at + 2], rgba[at + 3]]
+        };
+        assert_eq!(at(FIELD_AT), FIELD_BLACK);
+        assert_eq!(at(HIDDEN_FIELD_AT), PAPER_WHITE);
+    }
+
+    let picked = engine
+        .call(
+            method::COLOR_PICK,
+            json!({ "docId": doc_id, "pageId": 0, "point": [65, 165], "scale": 2 }),
+        )
+        .await;
+    assert_eq!(picked["source"], "pixel", "{picked}");
+    assert_eq!(picked["swatch"]["rgb"], json!([0, 0, 0]), "{picked}");
+
+    let snapshot = engine
+        .call(method::DOC_SNAPSHOT, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(snapshot["version"], 0);
+
+    // 提取（导出图片用的快照也是这样取的）：缺的外观生成好带出去
+    let extracted = dir.join("提取.pdf");
+    engine
+        .call(
+            method::PAGE_EXTRACT,
+            json!({ "docId": doc_id, "pageIds": [0], "path": extracted }),
+        )
+        .await;
+    let extracted_id = open_path(&mut engine, &extracted.to_string_lossy()).await;
+    let tile = page_tile(&mut engine, &region, extracted_id).await;
+    assert_pixel(&tile, FIELD_AT, FIELD_BLACK, "提取出来的有外观的域");
+    assert!(
+        text_field_ink(&tile) > 50,
+        "提取出来的文本域带着生成好的外观"
+    );
+}
+
+// ---- 设为不打印（方案 10.6）：每一条写文件的路 ----
+
+/// 会把打开着的文档写进文件的方法，下面一条不落地走一遍。
+const WRITING_METHODS: [&str; 6] = [
+    method::DOC_SAVE,
+    method::DOC_WRITE_COPY,
+    method::DOC_EXPORT_TEMPLATE,
+    method::PAGE_EXTRACT,
+    method::PAGE_INSERT,
+    method::BATCH_PREPARE,
+];
+
+/// 别的方法：不写文档内容；或者写的是和打开着的文档无关的新文件（新建、套打底图、校准页）、画面和原图。
+const OTHER_METHODS: &str = "session.hello session.ping session.shutdown session.configure doc.open \
+    doc.createBlank doc.createBuiltin template.builtins template.inspect overlay.basePage \
+    doc.createOverlay doc.close doc.unlock doc.snapshot obj.list obj.hitTest obj.get obj.imageCrop \
+    obj.imageSource obj.exportImage text.line text.checkNumbers edit.transform edit.transformEach \
+    edit.setText edit.setTextFont edit.setStyle font.system font.document color.document \
+    color.objects color.pick color.show edit.zOrder edit.delete clipboard.copy edit.paste \
+    edit.duplicate edit.group edit.ungroup edit.setMeta edit.explodeForm edit.cropImage \
+    edit.setClip edit.replaceImage edit.insertShape page.rotate page.deskew page.setCropBox \
+    page.delete page.move history.undo history.redo history.list history.jump comp.place \
+    comp.placeImage comp.placeSeamSeal comp.update comp.setField comp.setTabOrder comp.dissolve \
+    barcode.read fidelity.check batch.check split.detect print.preview print.check \
+    print.calibration ocr.page ocr.applyLayer ocr.pageKinds ocr.clearCache ocr.applyLayers \
+    render.tiles render.cancel render.thumbnail render.region tile.fetch bench.echo \
+    bench.roundtrip bench.engine bench.stall";
+
+/// 任务进程做的事，每一种读的都是引擎写出的文件，下面都要走到。加了新的种类这里编译不过。
+fn job_kind(spec: &Value) -> &'static str {
+    match serde_json::from_value::<JobSpec>(spec.clone()).unwrap() {
+        JobSpec::BatchSerial { .. } => "batchSerial",
+        JobSpec::SplitGrid { .. } => "splitGrid",
+        JobSpec::Print { .. } => "print",
+        JobSpec::ExportImages { .. } => "exportImages",
+        JobSpec::Optimize { .. } => "optimize",
+    }
+}
+
+/// 画面上出现过的颜色。
+type Inks = std::collections::BTreeSet<&'static str>;
+
+fn inks(list: &[&'static str]) -> Inks {
+    list.iter().copied().collect()
+}
+
+/// 各种颜色的像素要有几个以上才算（抗锯齿的边不算）。
+fn inks_of(pixels: impl Iterator<Item = [u8; 3]>) -> Inks {
+    let mut count = std::collections::BTreeMap::new();
+    for [r, g, b] in pixels {
+        let ink = match (r, g, b) {
+            (..70, ..70, ..70) => "black",
+            (181.., ..90, ..90) => "red",
+            (181.., ..90, 181..) => "magenta",
+            (..90, ..90, 181..) => "blue",
+            (..90, 90.., ..90) => "green",
+            _ => continue,
+        };
+        *count.entry(ink).or_insert(0) += 1;
+    }
+    count
+        .into_iter()
+        .filter(|&(_, n)| n > 4)
+        .map(|(ink, _)| ink)
+        .collect()
+}
+
+/// 这个测试进程里画 PDF 一次一个（PDFium 不能几个线程同时用）。
+static PDFIUM: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 用 PDFium 画一份写出来的文件的每一页：`(按屏幕画的颜色, 按打印画的颜色)`。还没写完、打不开时是 `None`。
+fn rendered(path: &std::path::Path, password: Option<&str>) -> Option<Vec<(Inks, Inks)>> {
+    let _guard = PDFIUM
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let lib = Library::init().unwrap();
+    let document = Document::load_file(&lib, path, password).ok()?;
+    let mut pages = Vec::new();
+    for index in 0..document.page_count() {
+        let page = document.load_page(index).ok()?;
+        let draw = |flags| {
+            let bitmap = page
+                .render(RenderOptions {
+                    flags,
+                    ..RenderOptions::dpi(72.0)
+                })
+                .unwrap();
+            inks_of((0..bitmap.height()).flat_map(|y| {
+                let bitmap = &bitmap;
+                (0..bitmap.width()).map(move |x| {
+                    let [b, g, r, _] = bitmap.pixel(x, y);
+                    [r, g, b]
+                })
+            }))
+        };
+        pages.push((draw(RenderFlags::NONE), draw(RenderFlags::PRINTING)));
+    }
+    Some(pages)
+}
+
+#[track_caller]
+fn assert_pages(
+    path: &std::path::Path,
+    expected: &[(&[&'static str], &[&'static str])],
+    what: &str,
+) {
+    let expected: Vec<(Inks, Inks)> = expected
+        .iter()
+        .map(|(shown, printed)| (inks(shown), inks(printed)))
+        .collect();
+    let actual = rendered(path, None).unwrap_or_else(|| panic!("{what}：打不开 {path:?}"));
+    assert_eq!(actual, expected, "{what}");
+}
+
+/// 别的阅读器也照样不打：不打印的图层在文档目录里登记了一次，打印事件里列着它。
+#[track_caller]
+fn assert_layer_registered(path: &std::path::Path, what: &str) {
+    let pdf = PdfDocument::load(std::fs::read(path).unwrap()).unwrap();
+    let dict = |value: Option<&PdfObject>| {
+        pdf.resolve(value)
+            .and_then(|object| object.as_dict().cloned())
+            .unwrap_or_default()
+    };
+    let array = |value: Option<&PdfObject>| match pdf.resolve(value) {
+        Some(PdfObject::Array(items)) => items,
+        _ => Vec::new(),
+    };
+    let properties = dict(pdf.root().unwrap().get(b"OCProperties"));
+    let ours: Vec<PdfObject> = array(properties.get(b"OCGs"))
+        .into_iter()
+        .filter(|group| dict(Some(group)).get(b"MagPDFNoPrint").is_some())
+        .collect();
+    assert_eq!(ours.len(), 1, "{what}：图层登记一次");
+    let listed = array(dict(properties.get(b"D")).get(b"AS"))
+        .iter()
+        .any(|rule| {
+            let rule = dict(Some(rule));
+            rule.get(b"Event").and_then(PdfObject::as_name) == Some(b"Print")
+                && array(rule.get(b"OCGs")).contains(&ours[0])
+        });
+    assert!(listed, "{what}：打印事件里要列着图层");
+}
+
+/// 第一页：屏幕上红、蓝、品红（序号组件），打印时只有蓝。
+const FIRST: (&[&str], &[&str]) = (&["blue", "magenta", "red"], &["blue"]);
+/// 第二页：屏幕上绿和条码的黑，打印时什么都没有。
+const SECOND: (&[&str], &[&str]) = (&["black", "green"], &[]);
+
+fn no_print_flags(objects: &Value) -> Vec<bool> {
+    objects
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["noPrint"] == true)
+        .collect()
+}
+
+/// 预览图上出现过的颜色。
+async fn preview_inks(engine: &mut Engine, doc_id: u64, page: u64) -> Inks {
+    let mut params = preview_params(doc_id);
+    params["pageId"] = json!(page);
+    params["paper"] = json!([200, 200]);
+    params["printable"] = json!([0, 0, 200, 200]);
+    params["width"] = json!(200);
+    let image = preview_image(&engine.call(method::PRINT_PREVIEW, params).await);
+    inks_of(image.pixels().map(|p| [p.0[0], p.0[1], p.0[2]]))
+}
+
+async fn barcodes_checked(engine: &mut Engine, doc_id: u64, page: u64) -> usize {
+    let mut params = check_params_on(doc_id, [595.28, 841.89], [14.17, 14.17, 581.11, 827.72]);
+    params["pageId"] = json!(page);
+    let checked = engine.call(method::PRINT_CHECK, params).await;
+    checked["barcodes"].as_array().unwrap().len()
+}
+
+/// 设为不打印的对象：画布照常；打印预览、打印检查跳过；每一条写文件的路写出来的东西，按打印画都没有它们、按屏幕画
+/// 都有（导出为图片照屏幕画）。重开以后认得出，不会套两层。
+#[tokio::test]
+async fn objects_set_not_to_print_are_left_off_paper_by_every_path_that_writes_a_file() {
+    // 每个方法要么在写文件的那一组、要么在别的那一组；新加的方法不归类，这里就过不了
+    let others: Vec<&str> = OTHER_METHODS.split_whitespace().collect();
+    for (_, name) in method::ALL {
+        assert!(
+            WRITING_METHODS.contains(name) != others.contains(name),
+            "{name}：新方法要归到写文件的或别的那一组，写文件的还要在这里验"
+        );
+    }
+    for name in WRITING_METHODS.iter().chain(&others) {
+        assert!(method::ALL.iter().any(|(_, known)| known == name), "{name}");
+    }
+    let mut verified = std::collections::BTreeSet::new();
+    let mut jobs = std::collections::BTreeSet::new();
+
+    let dir = TempDir::new("noprint-e2e");
+    let source = write_pages_pdf(
+        &dir,
+        "原稿.pdf",
+        &[
+            (
+                "[0 0 200 200]",
+                "1 0 0 rg 10 10 50 50 re f 0 0 1 rg 100 10 50 50 re f",
+            ),
+            ("[0 0 200 200]", "0 0.5 0 rg 10 10 50 50 re f"),
+        ],
+        None,
+    );
+    let recovery = dir.join("session.json");
+    let mut engine = Engine::start_with(
+        Some(recovery.clone()),
+        &[("MAGPDF_RECOVERY_INTERVAL_MS", "200")],
+    )
+    .await;
+    engine.hello().await;
+    let doc_id = open_path(&mut engine, &source).await;
+    let (mut version, _) = engine
+        .edit(
+            method::COMP_PLACE,
+            json!({
+                "docId": doc_id, "baseVersion": 0, "pageId": 0, "type": "serial",
+                "params": { "content": "{n}{n}{n}", "color": "#FF00FF" }, "at": [20, 20],
+            }),
+        )
+        .await;
+    (version, _) = engine
+        .edit(
+            method::COMP_PLACE,
+            json!({
+                "docId": doc_id, "baseVersion": version, "pageId": 1, "type": "code128",
+                "params": { "content": "NP1" }, "at": [20, 20],
+            }),
+        )
+        .await;
+    assert_eq!(barcodes_checked(&mut engine, doc_id, 1).await, 1);
+    assert_eq!(
+        preview_inks(&mut engine, doc_id, 0).await,
+        inks(&["blue", "magenta", "red"])
+    );
+
+    let ids = |objects: &Value| -> Vec<u64> {
+        objects
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["id"].as_u64().unwrap())
+            .collect()
+    };
+    let refused = engine
+        .call_err(
+            method::EDIT_SET_META,
+            json!({ "docId": doc_id, "baseVersion": version, "group": "g", "noPrint": true }),
+        )
+        .await;
+    assert_eq!(
+        refused["code"],
+        ErrorCode::InvalidArgument.code(),
+        "{refused}"
+    );
+    for (page, picked) in [(0, vec![0, 2]), (1, vec![0, 1])] {
+        let listed = engine
+            .call(method::OBJ_LIST, json!({ "docId": doc_id, "pageId": page }))
+            .await;
+        let all = ids(&listed);
+        let picked: Vec<u64> = picked.into_iter().map(|at| all[at]).collect();
+        (version, _) = engine
+            .edit(
+                method::EDIT_SET_META,
+                json!({ "docId": doc_id, "baseVersion": version, "ids": picked, "noPrint": true }),
+            )
+            .await;
+    }
+    let first = engine
+        .call(method::OBJ_LIST, json!({ "docId": doc_id, "pageId": 0 }))
+        .await;
+    assert_eq!(no_print_flags(&first), [true, false, true], "{first}");
+    assert!(
+        first
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|o| o.get("layer").is_none())
+    );
+
+    // 屏幕之外：预览、打印检查跳过
+    assert_eq!(preview_inks(&mut engine, doc_id, 0).await, inks(&["blue"]));
+    assert_eq!(preview_inks(&mut engine, doc_id, 1).await, inks(&[]));
+    assert_eq!(barcodes_checked(&mut engine, doc_id, 1).await, 0);
+
+    // 自动备份（恢复文件）
+    let expected: Vec<(Inks, Inks)> = [FIRST, SECOND]
+        .map(|(shown, printed)| (inks(shown), inks(printed)))
+        .into();
+    let started = Instant::now();
+    loop {
+        let state = engine.recovery_state();
+        if let Some(file) = state["docs"][0]["snapshot"].as_str()
+            && rendered(std::path::Path::new(file), None).as_ref() == Some(&expected)
+        {
+            break;
+        }
+        assert!(
+            started.elapsed() < STEP_TIMEOUT,
+            "自动备份里没带上：{state}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // 另存一份、优化保存
+    let copy = dir.join("副本.pdf");
+    engine
+        .call(
+            method::DOC_WRITE_COPY,
+            json!({ "docId": doc_id, "path": copy }),
+        )
+        .await;
+    assert_pages(&copy, &[FIRST, SECOND], "doc.writeCopy");
+    assert_layer_registered(&copy, "doc.writeCopy");
+    verified.insert(method::DOC_WRITE_COPY);
+    let optimized = dir.join("优化.pdf");
+    let spec = json!({ "kind": "optimize", "source": copy, "file": optimized });
+    jobs.insert(job_kind(&spec));
+    let (lines, success) = finish_job(start_job(&spec));
+    assert!(success, "{lines:?}");
+    assert_pages(&optimized, &[FIRST, SECOND], "优化保存");
+    let reopened = open_path(&mut engine, &optimized.to_string_lossy()).await;
+    let again = engine
+        .call(method::OBJ_LIST, json!({ "docId": reopened, "pageId": 0 }))
+        .await;
+    assert_eq!(no_print_flags(&again), [true, false, true], "{again}");
+    engine
+        .call(method::DOC_SAVE, json!({ "docId": reopened }))
+        .await;
+    assert_pages(&optimized, &[FIRST, SECOND], "优化过的重开再保存");
+    assert_layer_registered(&optimized, "优化过的重开再保存");
+    engine.close(reopened).await;
+
+    // 存储为模板
+    let template = dir.join("模板.pdf");
+    engine
+        .call(
+            method::DOC_EXPORT_TEMPLATE,
+            json!({ "docId": doc_id, "path": template }),
+        )
+        .await;
+    assert_pages(&template, &[FIRST, SECOND], "doc.exportTemplate");
+    assert_layer_registered(&template, "doc.exportTemplate");
+    verified.insert(method::DOC_EXPORT_TEMPLATE);
+
+    // 提取页面（打印、导出、拆分的快照也是它写的）
+    let extracted = dir.join("提取.pdf");
+    engine
+        .call(
+            method::PAGE_EXTRACT,
+            json!({ "docId": doc_id, "pageIds": [1, 0], "path": extracted }),
+        )
+        .await;
+    assert_pages(&extracted, &[SECOND, FIRST], "page.extract");
+    assert_layer_registered(&extracted, "page.extract");
+    verified.insert(method::PAGE_EXTRACT);
+
+    // 批量生成
+    let batch_source = dir.join("批量源.pdf");
+    let prepared = engine
+        .call(
+            method::BATCH_PREPARE,
+            json!({ "docId": doc_id, "path": batch_source, "total": 2, "start": 1, "step": 1 }),
+        )
+        .await;
+    assert_eq!(prepared["pages"], 2, "{prepared}");
+    assert_pages(&batch_source, &[FIRST, SECOND], "batch.prepare");
+    assert_layer_registered(&batch_source, "batch.prepare");
+    verified.insert(method::BATCH_PREPARE);
+    let generated = dir.join("批量.pdf");
+    let spec = json!({
+        "kind": "batchSerial", "source": batch_source, "output": generated,
+        "total": 2, "start": 1, "step": 1,
+    });
+    jobs.insert(job_kind(&spec));
+    let (lines, success) = finish_job(start_job(&spec));
+    assert!(success, "{lines:?}");
+    assert_pages(&generated, &[FIRST, SECOND, FIRST, SECOND], "批量生成");
+    assert_layer_registered(&generated, "批量生成");
+
+    // 拆分
+    let split = dir.join("拆分.pdf");
+    let spec = json!({
+        "kind": "splitGrid", "source": extracted, "output": split, "cols": 1, "rows": 1,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 }, "labelSize": null,
+    });
+    jobs.insert(job_kind(&spec));
+    let (lines, success) = finish_job(start_job(&spec));
+    assert!(success, "{lines:?}");
+    assert_pages(&split, &[SECOND, FIRST], "拆分");
+    assert_layer_registered(&split, "拆分");
+
+    // 打印：打到文件的 Microsoft Print to PDF，打出来的就是纸上的样子
+    let printed = dir.join("打印.pdf");
+    let spec = json!({
+        "kind": "print", "source": extracted, "settings": print_settings(PRINT_TO_PDF),
+        "output": printed,
+    });
+    jobs.insert(job_kind(&spec));
+    if let Some(_printing) = print_to_pdf().await {
+        let (lines, success) = finish_job(start_job(&spec));
+        assert!(success, "{lines:?}");
+        let paper = wait_for_printed_pdf(&mut engine, &printed, 2).await;
+        engine.close(paper).await;
+        assert_pages(&printed, &[(&[], &[]), (FIRST.1, FIRST.1)], "打印");
+    }
+
+    // 导出为图片：照屏幕画，不打印的也在
+    let files = [dir.join("第一张.png"), dir.join("第二张.png")];
+    let spec = json!({
+        "kind": "exportImages", "source": extracted, "files": files, "format": "png",
+        "dpi": 72, "quality": 90, "backdrop": false,
+    });
+    jobs.insert(job_kind(&spec));
+    let (lines, success) = finish_job(start_job(&spec));
+    assert!(success, "{lines:?}");
+    for (file, (shown, _)) in files.iter().zip([SECOND, FIRST]) {
+        let image = image::open(file).unwrap().to_rgba8();
+        let drawn = inks_of(image.pixels().map(|p| [p.0[0], p.0[1], p.0[2]]));
+        assert_eq!(drawn, inks(shown), "{file:?}");
+    }
+
+    // 保存（完整、增量）。增量保存之前先在重开的文档上再设一个
+    engine
+        .call(method::DOC_SAVE, json!({ "docId": doc_id }))
+        .await;
+    assert_pages(std::path::Path::new(&source), &[FIRST, SECOND], "doc.save");
+    assert_layer_registered(std::path::Path::new(&source), "doc.save");
+    verified.insert(method::DOC_SAVE);
+    engine.close(doc_id).await;
+    let doc_id = open_path(&mut engine, &source).await;
+    let listed = engine
+        .call(method::OBJ_LIST, json!({ "docId": doc_id, "pageId": 0 }))
+        .await;
+    assert_eq!(no_print_flags(&listed), [true, false, true], "{listed}");
+    let blue = ids(&listed)[1];
+    engine
+        .edit(
+            method::EDIT_SET_META,
+            json!({ "docId": doc_id, "baseVersion": 0, "ids": [blue], "noPrint": true }),
+        )
+        .await;
+    let saved = engine
+        .call(
+            method::DOC_SAVE,
+            json!({ "docId": doc_id, "mode": "incremental" }),
+        )
+        .await;
+    assert_eq!(saved["mode"], "incremental", "{saved}");
+    let hidden_first: (&[&str], &[&str]) = (FIRST.0, &[]);
+    assert_pages(
+        std::path::Path::new(&source),
+        &[hidden_first, SECOND],
+        "增量保存",
+    );
+    assert_layer_registered(std::path::Path::new(&source), "增量保存");
+
+    // 插进别的文档
+    let target = dir.join("目标.pdf");
+    engine
+        .call(
+            method::DOC_CREATE_BLANK,
+            json!({ "path": target, "width": 200.0, "height": 200.0 }),
+        )
+        .await;
+    let target_id = open_path(&mut engine, &target.to_string_lossy()).await;
+    engine
+        .edit(
+            method::PAGE_INSERT,
+            json!({
+                "docId": target_id, "baseVersion": 0, "at": 1,
+                "source": { "file": { "path": source } },
+            }),
+        )
+        .await;
+    engine
+        .call(method::DOC_SAVE, json!({ "docId": target_id }))
+        .await;
+    assert_pages(&target, &[(&[], &[]), hidden_first, SECOND], "page.insert");
+    assert_layer_registered(&target, "page.insert");
+    verified.insert(method::PAGE_INSERT);
+
+    assert_eq!(verified, WRITING_METHODS.into_iter().collect());
+    assert_eq!(
+        jobs,
+        std::collections::BTreeSet::from([
+            "batchSerial",
+            "splitGrid",
+            "print",
+            "exportImages",
+            "optimize"
+        ])
+    );
+}
+
+/// 加了密的文件设为不打印：写出来照样加密，四种加密都试；打开密码、权限密码打开的都能改。
+#[tokio::test]
+async fn encrypted_documents_can_keep_objects_off_paper() {
+    let dir = TempDir::new("noprint-encrypted-e2e");
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    for handler in ALL_HANDLERS {
+        let what = format!("{handler:?}");
+        let file = dir.join(format!("{what}.pdf"));
+        write_encrypted(&file, Encrypted::new(handler, "open", "owner", -4));
+        let doc_id = engine.open_encrypted(&file, Some("open")).await["docId"]
+            .as_u64()
+            .unwrap();
+        // 样本：蓝矩形、图片、一行字
+        let listed = engine
+            .call(method::OBJ_LIST, json!({ "docId": doc_id, "pageId": 0 }))
+            .await;
+        let rect = listed[0]["id"].as_u64().unwrap();
+        engine
+            .edit(
+                method::EDIT_SET_META,
+                json!({ "docId": doc_id, "baseVersion": 0, "ids": [rect], "noPrint": true }),
+            )
+            .await;
+        engine
+            .call(method::DOC_SAVE, json!({ "docId": doc_id }))
+            .await;
+        engine.close(doc_id).await;
+        assert_encrypted_page(&file, [true, false, false], &what);
+
+        // 用权限密码打开，再设文字，增量保存
+        let doc_id = engine.open_encrypted(&file, Some("owner")).await["docId"]
+            .as_u64()
+            .unwrap();
+        let listed = engine
+            .call(method::OBJ_LIST, json!({ "docId": doc_id, "pageId": 0 }))
+            .await;
+        assert_eq!(no_print_flags(&listed), [true, false, false], "{what}");
+        let text = listed[2]["id"].as_u64().unwrap();
+        engine
+            .edit(
+                method::EDIT_SET_META,
+                json!({ "docId": doc_id, "baseVersion": 0, "ids": [text], "noPrint": true }),
+            )
+            .await;
+        engine
+            .call(
+                method::DOC_SAVE,
+                json!({ "docId": doc_id, "mode": "incremental" }),
+            )
+            .await;
+        engine.close(doc_id).await;
+        assert_encrypted_page(&file, [true, false, true], &what);
+    }
+}
+
+/// 加密样本的矩形、图片、文字三处：屏幕上都在；打印时 `hidden` 里的那几处是白的，别的照样在。
+#[track_caller]
+fn assert_encrypted_page(path: &std::path::Path, hidden: [bool; 3], what: &str) {
+    let bytes = std::fs::read(path).unwrap();
+    assert!(
+        bytes.windows(8).any(|w| w == b"/Encrypt"),
+        "{what}：要照样加密"
+    );
+    let _guard = PDFIUM
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let lib = Library::init().unwrap();
+    assert!(Document::load_file(&lib, path, None).is_err(), "{what}");
+    let document = Document::load_file(&lib, path, Some("open")).unwrap();
+    let page = document.load_page(0).unwrap();
+    for (flags, printing) in [(RenderFlags::NONE, false), (RenderFlags::PRINTING, true)] {
+        let bitmap = page
+            .render(RenderOptions {
+                flags,
+                ..RenderOptions::dpi(72.0)
+            })
+            .unwrap();
+        // 矩形中心、图片中心、文字那一行
+        let rect = bitmap.pixel(50, 160);
+        let image = bitmap.pixel(125, 75);
+        let inked = (15..70)
+            .flat_map(|x| (15..35).map(move |y| (x, y)))
+            .filter(|&(x, y)| bitmap.pixel(x, y)[0] < 128)
+            .count();
+        let white = [255, 255, 255, 255];
+        for (at, shows) in [rect != white, image != white, inked > 10]
+            .into_iter()
+            .enumerate()
+        {
+            let expected = !(printing && hidden[at]);
+            assert_eq!(shows, expected, "{what} 第 {at} 处，打印 {printing}");
+        }
+    }
 }

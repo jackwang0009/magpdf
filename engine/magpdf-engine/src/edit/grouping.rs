@@ -5,7 +5,8 @@
 //! - 组里每个对象外面套一层 `/MagGroup << /ID /Name /Lock >>`，最外层的组写在最外面。同一页上 `/ID` 一样的就是
 //!   同一组，不管是不是同一段标记内容（PDFium 改过、换过的对象会自己成一段）；同一组几份属性不一样时，以最上面那个
 //!   对象身上的为准。没有 `/ID` 的 `/MagGroup` 不当编组。
-//! - 对象自己的名字、锁定是最里面一层 `/MagPDF << /Name /Lock >>`。
+//! - 对象自己的名字、锁定、不打印是最里面一层 `/MagPDF << /Name /Lock /NoPrint >>`。不打印的对象在写出的文件里
+//!   另外包着 `/OC /MagPDFNoPrint BDC … EMC`（[`noprint`]），读进来以后这一层也认作不打印，恢复打印时一起去掉。
 //!
 //! 改法：页面上的对象不原地改标记——解析时同一段 `BDC … EMC` 里的几个对象共用一份标记清单，从一个上面加、摘，
 //! 别的也跟着变（带标签 PDF 的 `/P MCID`、按页面资源名字写的 `/OC` 常常是几个对象一段）。要改的对象从同一页的
@@ -25,10 +26,12 @@ use std::hash::{BuildHasher, RandomState};
 
 use magpdf_content::map::PageMap;
 use magpdf_content::map::ops::{OpDiff, compare_pages};
+use magpdf_content::pdf::noprint;
 use magpdf_content::pdf::overlay::ROLE as BACKDROP_ROLE;
 use magpdf_ipc::messages::{GroupInfo, OBJECT_NAME_MAX_CHARS};
 use pdfium_sys::{Bitmap, ContentMark, DetachedObject, Document, MarkValue, Page, PageObject};
 
+use super::layers::MarkLayer;
 use super::set_clip::Look;
 use super::shape::SHAPE_MARK;
 use super::{
@@ -50,8 +53,19 @@ const NAMES: [&str; 5] = [
     image_component::MARK,
     SHAPE_MARK,
 ];
+/// [`Meta::read`] 认的标记名：上面那几个，再加可选内容的 `/OC`。
+const READ_NAMES: [&str; 6] = [
+    GROUP_MARK,
+    OWN_MARK,
+    component::MARK,
+    image_component::MARK,
+    SHAPE_MARK,
+    "OC",
+];
 /// 改完核对不过时给用户看的说明。
 const UNKEPT: &str = "改完对不上原来的样子，外观会变，没有改";
+/// 私有标记里记不打印的键（同 [`noprint::KEY`]）。
+const NO_PRINT: &std::ffi::CStr = c"NoPrint";
 
 fn argument(message: impl Into<String>) -> EditError {
     EditError::Argument(message.into())
@@ -82,12 +96,16 @@ pub(super) struct Meta {
     pub(super) name: Option<String>,
     /// 自己锁着。
     pub(super) locked: bool,
+    /// 不打印：`/MagPDF` 记着 `/NoPrint`，或者在本软件的不打印图层里。
+    pub(super) no_print: bool,
     /// 第一层 `/MagPDF` 的 `/Role`（OCR 文字层、套打底图）。
     role: Option<Vec<u8>>,
     /// 带着组件、图片组件、画的图形的标记。
     pub(super) component: bool,
     pub(super) image: bool,
     pub(super) drawn: bool,
+    /// 身上最里面一层 `/OC`（见 [`super::layers`]）。
+    pub(super) layer: Option<MarkLayer>,
 }
 
 impl Meta {
@@ -98,7 +116,7 @@ impl Meta {
             let Some(mark) = object.mark_at(at) else {
                 continue;
             };
-            match mark.name_among(&NAMES) {
+            match mark.name_among(&READ_NAMES) {
                 Some(0) => {
                     let Some(id) = mark.string(c"ID").filter(|id| !id.is_empty()) else {
                         continue;
@@ -107,7 +125,7 @@ impl Meta {
                         at,
                         id: decode_text(&id),
                         name: read_name(mark),
-                        locked: read_lock(mark),
+                        locked: read_flag(mark, c"Lock"),
                     });
                 }
                 Some(1) => {
@@ -118,11 +136,14 @@ impl Meta {
                     if let Some(name) = read_name(mark) {
                         meta.name = Some(name);
                     }
-                    meta.locked |= read_lock(mark);
+                    meta.locked |= read_flag(mark, c"Lock");
+                    meta.no_print |= read_flag(mark, NO_PRINT);
                 }
                 Some(2) => meta.component = true,
                 Some(3) => meta.image = true,
                 Some(4) => meta.drawn = true,
+                Some(5) if is_print_layer(mark) => meta.no_print = true,
+                Some(5) => meta.layer = MarkLayer::read(mark).or(meta.layer.take()),
                 _ => {}
             }
         }
@@ -146,12 +167,24 @@ fn read_name(mark: ContentMark<'_>) -> Option<String> {
         .filter(|name| !name.is_empty())
 }
 
-/// `/Lock` 写字符串 `(1)`；别的软件按整数 1 写的也认。
-fn read_lock(mark: ContentMark<'_>) -> bool {
-    match mark.string(c"Lock") {
+/// `/Lock`、`/NoPrint` 写字符串 `(1)`；别的软件按整数 1 写的也认。
+fn read_flag(mark: ContentMark<'_>, key: &std::ffi::CStr) -> bool {
+    match mark.string(key) {
         Some(value) => value == b"1",
-        None => mark.number(c"Lock").is_some_and(|value| value != 0.0),
+        None => mark.number(key).is_some_and(|value| value != 0.0),
     }
+}
+
+/// 身上有没有别的软件的图层标记（本软件的不打印图层不算）。
+pub(super) fn has_foreign_layer(object: &PageObject<'_>) -> bool {
+    object
+        .marks()
+        .any(|mark| mark.name_among(&["OC"]).is_some() && !is_print_layer(mark))
+}
+
+/// 这层标记是不是本软件的不打印图层（写文件时套上的）。
+fn is_print_layer(mark: ContentMark<'_>) -> bool {
+    mark.name_among(&["OC"]).is_some() && mark.value(noprint::GROUP).is_some()
 }
 
 /// 标记里的文本串：带 `FE FF` 的按 UTF-16BE，别的按 UTF-8（本软件只写 ASCII 和 UTF-16BE）。
@@ -255,8 +288,8 @@ fn name_param(name: &str) -> Param {
     Param::Bytes(bytes)
 }
 
-/// 名字、锁定两个键。锁定写 `(1)`。
-fn own_params(name: Option<&str>, locked: bool) -> Vec<(String, Param)> {
+/// 名字、锁定、不打印三个键。锁定、不打印写 `(1)`。
+fn own_params(name: Option<&str>, locked: bool, no_print: bool) -> Vec<(String, Param)> {
     let mut params = Vec::new();
     if let Some(name) = name {
         params.push(("Name".to_owned(), name_param(name)));
@@ -264,14 +297,20 @@ fn own_params(name: Option<&str>, locked: bool) -> Vec<(String, Param)> {
     if locked {
         params.push(("Lock".to_owned(), Param::Text("1".to_owned())));
     }
+    if no_print {
+        params.push((noprint::KEY.to_owned(), Param::Text("1".to_owned())));
+    }
     params
 }
 
-/// 这一项里名字、锁定以外的键，照抄到新的一项上。
+/// 对象自己那一层记的几样。
+const OWN_KEYS: [&str; 3] = ["Name", "Lock", noprint::KEY];
+
+/// 这一项里名字、锁定、不打印以外的键，照抄到新的一项上。
 fn other_params(mark: ContentMark<'_>) -> Result<Vec<(String, Param)>> {
     let mut params = Vec::new();
     for key in mark.keys() {
-        if key == "Name" || key == "Lock" {
+        if OWN_KEYS.contains(&key.as_str()) {
             continue;
         }
         let value = match mark.value(&key) {
@@ -369,13 +408,15 @@ fn outer_position(object: &PageObject<'_>, meta: &Meta) -> usize {
     at as usize
 }
 
-/// 对象自己的名字、锁定换成 `name`、`locked` 之后的清单。记着名字、锁定的 `/MagPDF`（最里面那一层）换成照样带着
-/// 别的键的新一项，两样都没有、也没有别的键时整层去掉；没有这样的层时在最里面加一层。
+/// 对象自己的名字、锁定、不打印换成 `name`、`locked`、`no_print` 之后的清单。记着这几样的 `/MagPDF`（最里面那
+/// 一层）换成照样带着别的键的新一项，什么都没有、也没有别的键时整层去掉；没有这样的层时在最里面加一层。恢复打印
+/// 时不打印图层的标记一起去掉（要打印的对象不能还留在里面）。
 fn own_layers(
     doc: &Document<'_>,
     object: &PageObject<'_>,
     name: Option<&str>,
     locked: bool,
+    no_print: bool,
     spares: &mut Spares,
 ) -> Result<Vec<Item>> {
     let marks: Vec<ContentMark<'_>> = object.marks().collect();
@@ -383,26 +424,29 @@ fn own_layers(
         .filter(|&at| {
             let mark = marks[at];
             mark.name_among(&[OWN_MARK]).is_some()
-                && (mark.value("Name").is_some() || mark.value("Lock").is_some())
+                && OWN_KEYS.iter().any(|key| mark.value(key).is_some())
         })
         .collect();
     let home = carrying.last().copied();
     let mut items = Vec::with_capacity(marks.len() + 1);
     for (at, &mark) in marks.iter().enumerate() {
+        if !no_print && is_print_layer(mark) {
+            continue;
+        }
         if !carrying.contains(&at) {
             items.push(Item::Keep(u32::try_from(at).map_err(|_| broken())?));
             continue;
         }
         let mut params = other_params(mark)?;
         if Some(at) == home {
-            params.extend(own_params(name, locked));
+            params.extend(own_params(name, locked, no_print));
         }
         if !params.is_empty() {
             items.push(Item::Spare(spares.item(doc, OWN_MARK, params)?));
         }
     }
     if home.is_none() {
-        let params = own_params(name, locked);
+        let params = own_params(name, locked, no_print);
         if !params.is_empty() {
             items.push(Item::Spare(spares.item(doc, OWN_MARK, params)?));
         }
@@ -575,7 +619,7 @@ pub(super) fn paste_marks(
 pub(crate) struct LayerCopy {
     /// `/MagGroup`，从外到内。
     groups: Vec<Vec<(String, Param)>>,
-    /// 带名字、锁定的 `/MagPDF`。
+    /// 带名字、锁定、不打印的 `/MagPDF`。
     own: Vec<Vec<(String, Param)>>,
 }
 
@@ -598,7 +642,7 @@ impl LayerCopy {
             };
             match mark.name_among(&[GROUP_MARK, OWN_MARK]) {
                 Some(0) if mark.string(c"ID").is_some() => copy.groups.push(params()),
-                Some(1) if mark.value("Name").is_some() || mark.value("Lock").is_some() => {
+                Some(1) if OWN_KEYS.iter().any(|key| mark.value(key).is_some()) => {
                     copy.own.push(params());
                 }
                 _ => {}
@@ -607,7 +651,7 @@ impl LayerCopy {
         copy
     }
 
-    /// 套到 `made` 身上：编组在它已有的标记外面，名字、锁定在最里面。
+    /// 套到 `made` 身上：编组在它已有的标记外面，名字、锁定、不打印在最里面。
     pub(crate) fn apply(
         &self,
         doc: &Document<'_>,
@@ -655,9 +699,13 @@ pub(super) fn new_group_id(metas: &[Meta]) -> String {
     }
 }
 
-/// `name`、`locked` 至少给一个。名称去掉控制字符和首尾空白，空的是去掉名字（`Some(None)`）。
-fn checked_meta(name: Option<&str>, locked: Option<bool>) -> Result<Option<Option<String>>> {
-    if name.is_none() && locked.is_none() {
+/// `name`、`locked`、`no_print` 至少给一个。名称去掉控制字符和首尾空白，空的是去掉名字（`Some(None)`）。
+fn checked_meta(
+    name: Option<&str>,
+    locked: Option<bool>,
+    no_print: Option<bool>,
+) -> Result<Option<Option<String>>> {
+    if name.is_none() && locked.is_none() && no_print.is_none() {
         return Err(argument("名称、锁定至少给一样"));
     }
     name.map(|name| {
@@ -928,7 +976,19 @@ impl Session<'_> {
         name: Option<&str>,
         locked: Option<bool>,
     ) -> Result<Change> {
-        let name = checked_meta(name, locked)?;
+        self.set_meta_with_print(ids, name, locked, None)
+    }
+
+    /// 同 [`Self::set_meta`]，还能设为不打印（`no_print` 为真）、恢复打印。锁着的对象照样能改（不改它的样子）。
+    pub fn set_meta_with_print(
+        &mut self,
+        ids: &[ObjectId],
+        name: Option<&str>,
+        locked: Option<bool>,
+        no_print: Option<bool>,
+    ) -> Result<Change> {
+        let name = checked_meta(name, locked, no_print)?;
+        let only_print = name.is_none() && locked.is_none();
         let ids = distinct(ids);
         if ids.is_empty() {
             return Err(EditError::NoTarget);
@@ -955,12 +1015,20 @@ impl Session<'_> {
                     return Err(EditError::Locked);
                 }
                 if meta.is_ocr_text() {
-                    return Err(argument("识别出来的文字层不能改名字、锁定"));
+                    return Err(argument(if only_print {
+                        "识别出来的文字层不能设为不打印"
+                    } else {
+                        "识别出来的文字层不能改名字、锁定"
+                    }));
                 }
                 let new_name = name.clone().unwrap_or_else(|| meta.name.clone());
                 let new_locked = locked.unwrap_or(meta.locked);
-                if new_name != meta.name || new_locked != meta.locked {
-                    changing.push((id, new_name, new_locked));
+                let new_no_print = no_print.unwrap_or(meta.no_print);
+                if new_name != meta.name
+                    || new_locked != meta.locked
+                    || new_no_print != meta.no_print
+                {
+                    changing.push((id, new_name, new_locked, new_no_print));
                 }
             }
         }
@@ -973,7 +1041,7 @@ impl Session<'_> {
         let mut list = Vec::with_capacity(changing.len());
         {
             let page_obj = self.doc.keep_page(page)?;
-            for (id, new_name, new_locked) in changing {
+            for (id, new_name, new_locked, new_no_print) in changing {
                 let (_, z) = self.locate(id)?;
                 let object = page_obj.object(z).ok_or(EditError::NoObject(id))?;
                 let items = own_layers(
@@ -981,6 +1049,7 @@ impl Session<'_> {
                     &object,
                     new_name.as_deref(),
                     new_locked,
+                    new_no_print,
                     &mut spares,
                 )?;
                 list.push(Relabel { id, z, items });
@@ -988,12 +1057,18 @@ impl Session<'_> {
         }
         let count = list.len();
         let label = match (&name, locked) {
+            (None, None) if no_print == Some(true) => "设为不打印".to_owned(),
+            (None, None) => "恢复打印".to_owned(),
             (None, Some(true)) => format!("锁定 {count} 个对象"),
             (None, _) => format!("解锁 {count} 个对象"),
             (Some(_), None) => "改对象名称".to_owned(),
             (Some(_), Some(_)) => "改对象名称和锁定".to_owned(),
         };
-        self.relabel(label, vec![(page, list)], &spares)
+        let change = self.relabel(label, vec![(page, list)], &spares)?;
+        if no_print == Some(true) {
+            self.hides_on(page);
+        }
+        Ok(change)
     }
 
     /// 改第 `page` 页上一个编组的名字、锁定，组里每个对象身上的那一层一起改。和现在（以最上面那个对象的为准）一样
@@ -1005,7 +1080,7 @@ impl Session<'_> {
         name: Option<&str>,
         locked: Option<bool>,
     ) -> Result<Change> {
-        let name = checked_meta(name, locked)?;
+        let name = checked_meta(name, locked, None)?;
         self.doc.release_pages(KEPT_PAGES);
         let (members, new_name, new_locked) = {
             let page_obj = self.doc.keep_page(page)?;
@@ -1054,7 +1129,7 @@ impl Session<'_> {
                 .at;
             let object = page_obj.object(top).ok_or_else(broken)?;
             let mut params = other_params(object.mark_at(at).ok_or_else(broken)?)?;
-            params.extend(own_params(new_name.as_deref(), new_locked));
+            params.extend(own_params(new_name.as_deref(), new_locked, false));
             let new = spares.item(&self.doc, GROUP_MARK, params)?;
             let mut list = Vec::with_capacity(members.len());
             for &id in &members {
@@ -1331,18 +1406,20 @@ fn take_relabelled(
 // ---- 解散组件（[`super::dissolve`]）----
 
 /// 给拆开组件拆出来的对象补标记（在插进页面之前）。`group` 给了就把它们编成一组，套在它们原有的组里面、自己的标记
-/// 外面，名称、锁定记在组上；没给（只有一个对象）时记在对象自己身上。
+/// 外面，名称、锁定记在组上；没给（只有一个对象）时记在对象自己身上。`no_print`：原来的组件不打印，每个对象自己
+/// 记上。
 pub(super) fn dress_dissolved(
     doc: &Document<'_>,
     children: &[DetachedObject],
     group: Option<&str>,
     name: Option<&str>,
     locked: bool,
+    no_print: bool,
 ) -> Result<()> {
     let mut spares = Spares::new()?;
     if let Some(group) = group {
         let mut params = vec![("ID".to_owned(), Param::Text(group.to_owned()))];
-        params.extend(own_params(name, locked));
+        params.extend(own_params(name, locked, false));
         let at = spares.item(doc, GROUP_MARK, params)?;
         let holder = spares.holder.as_object();
         let added = holder.mark_at(at).ok_or_else(broken)?;
@@ -1363,21 +1440,89 @@ pub(super) fn dress_dissolved(
     } else if name.is_some() || locked {
         for child in children {
             let object = child.as_object();
-            let items = own_layers(doc, &object, name, locked, &mut spares)?;
-            let holder = spares.holder.as_object();
-            let marks = items
-                .iter()
-                .map(|&item| {
-                    match item {
-                        Item::Keep(at) => object.mark_at(at),
-                        Item::Spare(at) => holder.mark_at(at),
-                    }
-                    .ok_or_else(broken)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            set_layers(&object, &marks)?;
+            let kept = no_print || Meta::read(&object).no_print;
+            set_own(doc, &object, name, locked, kept, &mut spares)?;
+        }
+        return Ok(());
+    }
+    if no_print {
+        hide_children(doc, children)?;
+    }
+    Ok(())
+}
+
+/// 把这几个还没插进页面的对象记上不打印，名字、锁定照旧。
+pub(super) fn hide_children(doc: &Document<'_>, children: &[DetachedObject]) -> Result<()> {
+    let mut spares = Spares::new()?;
+    for child in children {
+        let object = child.as_object();
+        let meta = Meta::read(&object);
+        // 几个对象共用一份标记清单时，前一个记上以后这里就有了
+        if !meta.no_print {
+            set_own(
+                doc,
+                &object,
+                meta.name.as_deref(),
+                meta.locked,
+                true,
+                &mut spares,
+            )?;
         }
     }
+    Ok(())
+}
+
+/// 去掉对象身上不打印图层的标记（写文件时照私有记号另套）；只有图层标记、没记号的先记上。返回这个对象是不是不
+/// 打印。用在标记要搬到别处的地方：按页面资源名字写的标记换了地方就指不到组了。
+pub(super) fn drop_print_layer(doc: &Document<'_>, object: &PageObject<'_>) -> Result<bool> {
+    let meta = Meta::read(object);
+    if !object.marks().any(is_print_layer) {
+        return Ok(meta.no_print);
+    }
+    let mut spares = Spares::new()?;
+    let recorded = object
+        .marks()
+        .any(|mark| mark.name_among(&[OWN_MARK]).is_some() && read_flag(mark, NO_PRINT));
+    if !recorded {
+        set_own(
+            doc,
+            object,
+            meta.name.as_deref(),
+            meta.locked,
+            true,
+            &mut spares,
+        )?;
+    }
+    let items: Vec<ContentMark<'_>> = object
+        .marks()
+        .filter(|&mark| !is_print_layer(mark))
+        .collect();
+    set_layers(object, &items)?;
+    Ok(true)
+}
+
+/// 对象自己那一层换成 `name`、`locked`、`no_print`（见 [`own_layers`]），直接改在这个对象上。
+fn set_own(
+    doc: &Document<'_>,
+    object: &PageObject<'_>,
+    name: Option<&str>,
+    locked: bool,
+    no_print: bool,
+    spares: &mut Spares,
+) -> Result<()> {
+    let items = own_layers(doc, object, name, locked, no_print, spares)?;
+    let holder = spares.holder.as_object();
+    let marks = items
+        .iter()
+        .map(|&item| {
+            match item {
+                Item::Keep(at) => object.mark_at(at),
+                Item::Spare(at) => holder.mark_at(at),
+            }
+            .ok_or_else(broken)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    set_layers(object, &marks)?;
     Ok(())
 }
 

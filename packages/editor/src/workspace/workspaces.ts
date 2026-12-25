@@ -34,6 +34,8 @@ export interface WorkspaceGridNode {
   readonly type: 'leaf' | 'branch';
   readonly data: WorkspaceGroupState | WorkspaceGridNode[];
   readonly size?: number;
+  /** 藏着的组、分支（`size` 是藏之前的大小） */
+  readonly visible?: boolean;
 }
 
 /**
@@ -47,7 +49,8 @@ export interface WorkspaceSize {
 
 export const WORKSPACE_IDS: readonly WorkspaceId[] = ['basic', 'freight'];
 export const DEFAULT_WORKSPACE: WorkspaceId = 'freight';
-const RIGHT_TOP_SHARE = 5 / 8;
+/** 右侧上面那一组默认占的高度 */
+export const RIGHT_TOP_SHARE = 5 / 8;
 
 export function workspaceLabel(id: WorkspaceId): string {
   return t.workspaces[id];
@@ -218,7 +221,10 @@ function rightDockSplit(layout: SerializedDockview) {
       top?.type !== 'leaf' ||
       bottom?.type !== 'leaf' ||
       (top.data as WorkspaceGroupState)?.id !== RIGHT_TOP_GROUP_ID ||
-      (bottom.data as WorkspaceGroupState)?.id !== RIGHT_BOTTOM_GROUP_ID
+      (bottom.data as WorkspaceGroupState)?.id !== RIGHT_BOTTOM_GROUP_ID ||
+      // 藏着一组时记的是它藏之前的大小，看不出比例
+      top.visible === false ||
+      bottom.visible === false
     )
       continue;
     const topHeight = top.size ?? 0;

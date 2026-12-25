@@ -130,11 +130,9 @@ pub fn object_text(page: &Page<'_>, object: &PageObject<'_>) -> Result<ObjectTex
         font: inspected.font_name,
         size: visible_size(object),
         blocked: inspected.blocked.map(|e| match e {
-            EditError::Type3Font => {
-                "这段文字用的是 Type3 字体，原型改不了（方案 5.5 放到 P4）".to_owned()
-            }
+            EditError::Type3Font => "这段文字用的是 Type3 字体，改不了".to_owned(),
             EditError::NotEditable => {
-                "这段文字没有 Unicode 映射，读不出原来的字，改不了（方案 5.1 第 2 条）".to_owned()
+                "这段文字没有 Unicode 映射，读不出原来的字，改不了".to_owned()
             }
             other => other.to_string(),
         }),

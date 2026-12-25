@@ -35,7 +35,7 @@ const KEEP_MIN: f32 = 0.02;
 /// 偏差不超过这么多个字号的才用 `SetPositions` 钉住原来的位置（字偶距那种量级）。
 const KEEP_EM: f32 = 0.1;
 
-const TYPE3_REASON: &str = "这段文字用的是 Type3 字体，原型改不了（方案 5.5 放到 P4）";
+const TYPE3_REASON: &str = "这段文字用的是 Type3 字体，改不了";
 const IN_FORM_REASON: &str = "这段文字在内容组（Form）里，改不了；先拆开内容组";
 
 /// 读好的一行：算法用的 [`LineRead`]，加上对象在页面上的位置。

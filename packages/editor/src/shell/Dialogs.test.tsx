@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 import { act } from 'react';
+import type { ReactElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { t } from '../i18n';
-import { RecoveryDialog } from './Dialogs';
+import { NoticeDialog, RecoveryDialog, UnsavedDialog } from './Dialogs';
 
 declare global {
   // React 要求测试环境显式声明支持 act()
@@ -78,5 +79,80 @@ describe('崩溃恢复对话框', () => {
     expect(button(view, t.recovery.reopen).disabled).toBe(true);
     act(() => button(view, t.recovery.discard).click());
     expect(answers).toEqual([[]]);
+  });
+});
+
+/** 对话框开着时的按键不能落到后面的界面上（Esc 取消选择、Delete 删对象）。 */
+describe('对话框里的按键', () => {
+  const outside = vi.fn();
+  beforeEach(() => {
+    outside.mockReset();
+    window.addEventListener('keydown', outside);
+  });
+  afterEach(() => window.removeEventListener('keydown', outside));
+
+  function mount(element: ReactElement): HTMLDivElement {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    act(() => root!.render(element));
+    return container;
+  }
+  const keydown = (target: Element, key: string) =>
+    act(() => void target.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true })));
+
+  it('提示框开着时按 Esc 等于“知道了”；按键不往外传', () => {
+    const dismiss = vi.fn();
+    const view = mount(
+      <NoticeDialog notice={{ kind: 'error', message: '打不开' }} onDismiss={dismiss} />,
+    );
+    const ok = button(view, t.host.ok);
+    expect(document.activeElement).toBe(ok);
+    keydown(ok, 'Delete');
+    expect(dismiss).not.toHaveBeenCalled();
+    keydown(ok, 'Escape');
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    expect(outside).not.toHaveBeenCalled();
+  });
+
+  it('点了对话框的空白处（焦点落在背景上）按键照样不往外传', () => {
+    const dismiss = vi.fn();
+    const view = mount(
+      <NoticeDialog notice={{ kind: 'info', message: '引擎重启过' }} onDismiss={dismiss} />,
+    );
+    const backdrop = view.querySelector<HTMLElement>('.mg-dialog-backdrop')!;
+    act(() => backdrop.focus());
+    expect(document.activeElement).toBe(backdrop);
+    keydown(backdrop, 'Escape');
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    expect(outside).not.toHaveBeenCalled();
+  });
+
+  it('崩溃恢复框：按键不往外传，Esc 也不当“都不要”', () => {
+    const answers: (readonly string[])[] = [];
+    const view = render((ids) => answers.push(ids));
+    keydown(button(view, t.recovery.reopen), 'Escape');
+    keydown(button(view, t.recovery.reopen), 'Delete');
+    expect(answers).toEqual([]);
+    expect(outside).not.toHaveBeenCalled();
+  });
+
+  it('关闭前问保存：点了空白处再按 Esc 一样是“取消”', () => {
+    const cancel = vi.fn();
+    const view = mount(
+      <UnsavedDialog
+        names={['提单.pdf']}
+        busy={false}
+        onSave={() => undefined}
+        onDiscard={() => undefined}
+        onCancel={cancel}
+      />,
+    );
+    const backdrop = view.querySelector<HTMLElement>('.mg-dialog-backdrop')!;
+    act(() => backdrop.focus());
+    expect(document.activeElement).toBe(backdrop);
+    keydown(backdrop, 'Escape');
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(outside).not.toHaveBeenCalled();
   });
 });

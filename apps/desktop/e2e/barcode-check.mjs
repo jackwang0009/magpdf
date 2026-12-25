@@ -7,7 +7,7 @@
  *     仍然打印吗？”，焦点在“返回”上 → 点“返回”：确认条收起，对话框还在，没有任务；确认条出来后按 Esc 也只收起确认条
  *   → 缩放改回实际大小：重新检查，通过，清单和框都没了
  *   → 打印偏移 X 设成 -40 mm，条码一部分推到纸外：“有一部分在可打印区域外面，打不全”，偏移改回 0，再次通过
- *   → 点“打印”：不出确认条，直接开始，状态栏“已发送到打印机，共 1 页”
+ *   → 点“打印”：不出确认条，直接开始，状态栏“已打印到“printed.pdf”，共 1 页”
  *   → 再开一次打印对话框缩到 20%：点“打印”出确认条，点“仍然打印”这才开始，状态栏又说发出去了。
  * 然后另起一个实例，一页空白的 140×50 mm 上放两个 Code 128，按 2 列 × 1 行拆成两页：
  *   标签尺寸选 20×20 mm（条码缩得太小）：状态栏先说“…正在检查条码 k/2…”，最后说“拆分完成，共 2 页，有 2 个条码可能
@@ -60,7 +60,7 @@ const TEXT = {
   problem: '有 1 个条码可能扫不出：',
   confirm: '有 1 个条码可能扫不出。仍然打印吗？',
   cut: '有一部分在可打印区域外面，打不全',
-  sent: '已发送到打印机，共 1 页',
+  sent: '已打印到“printed.pdf”，共 1 页',
   dialogNote: '按 203 dpi 的标签打印机、实际大小检查。打印时会按选的打印机再检查一遍。',
 };
 
@@ -252,7 +252,7 @@ async function checkInPrintDialog() {
       const barcode = await placeCode128(page, 60, 80, 1);
       assert.deepEqual(barcode.component, {
         kind: 'code128',
-        values: { content: 'SAMPLE-0001', size: 36 },
+        values: { content: 'SAMPLE-0001', size: 36, extra: { showText: false } },
       });
       await page.locator('.mg-menubar .mg-menu', { hasText: '文件' }).click();
       await page

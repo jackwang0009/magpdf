@@ -13,6 +13,7 @@
 //!   空白带（只有一格）时不算数。
 //! - 拆分在任务进程里跑（方案 3.3），读的是编辑进程写出来的这几页（`page.extract`），结果是一份新文档。
 
+use magpdf_content::pdf::noprint::NoPrintError;
 use magpdf_content::pdf::overlay::{OverlayLayerError, register};
 use pdfium_sys::{Document, Library, Matrix, Page, RenderOptions, SaveFlags};
 
@@ -66,6 +67,9 @@ pub enum SplitError {
     /// 套打底图的图层没能登记进结果（[`register`]），说明是给开发看的。
     #[error("套打图层写不进文件：{0}")]
     Layers(#[from] OverlayLayerError),
+    /// 设为不打印的内容没能包进结果的图层（[`magpdf_content::pdf::noprint`]），说明是给开发看的。
+    #[error("不打印的设置写不进文件：{0}")]
+    NoPrint(#[from] NoPrintError),
     #[error("已取消")]
     Cancelled,
 }
@@ -205,11 +209,11 @@ pub fn split(
         }
     };
     let bytes = out.save_to_vec(SaveFlags::NO_INCREMENTAL)?;
-    Ok(Split {
-        // 拼页、导入页面不带文档目录里的图层登记，套打底图要补上
-        bytes: register(&bytes)?.unwrap_or(bytes),
-        pages: out.page_count(),
-    })
+    let pages = out.page_count();
+    // 拼页、导入页面不带文档目录里的图层登记，套打底图、不打印的内容要补上
+    let bytes = register(&bytes)?.unwrap_or(bytes);
+    let bytes = crate::save::hide_in_new(bytes, pages, false)?;
+    Ok(Split { bytes, pages })
 }
 
 /// `cells` 的每一页做成一个小 Form（`/BBox` 是这一页），等比缩放到放得下、居中放在 `width` × `height` 的标签上，

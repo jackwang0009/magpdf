@@ -23,9 +23,9 @@ export interface OverlayScene {
   readonly viewport: Size;
   readonly devicePixelRatio: number;
   readonly rulers: boolean;
-  /** 标尺原点（当前页左上角）在视口中的位置与 1 mm 的像素数 */
+  /** 标尺原点（当前页左上角）在视口中的位置，和 1 个单位（偏好设置的长度单位）的像素数 */
   readonly rulerOrigin: { readonly x: number; readonly y: number };
-  readonly pxPerMm: number;
+  readonly pxPerUnit: number;
   /** 光标位置（标尺上画指示线） */
   readonly pointer: { readonly x: number; readonly y: number } | null;
   /** 可见页面的屏幕矩形（画描边） */
@@ -412,7 +412,7 @@ function drawRulers(ctx: CanvasRenderingContext2D, scene: OverlayScene): void {
   ctx.lineWidth = 1;
 
   // 水平标尺
-  const h = rulerTicks(scene.rulerOrigin.x + RULER, viewport.width, scene.pxPerMm);
+  const h = rulerTicks(scene.rulerOrigin.x + RULER, viewport.width, scene.pxPerUnit);
   ctx.save();
   ctx.beginPath();
   ctx.rect(RULER, 0, viewport.width - RULER, RULER);
@@ -444,7 +444,7 @@ function drawRulers(ctx: CanvasRenderingContext2D, scene: OverlayScene): void {
   ctx.restore();
 
   // 垂直标尺
-  const v = rulerTicks(scene.rulerOrigin.y + RULER, viewport.height, scene.pxPerMm);
+  const v = rulerTicks(scene.rulerOrigin.y + RULER, viewport.height, scene.pxPerUnit);
   ctx.save();
   ctx.beginPath();
   ctx.rect(0, RULER, RULER, viewport.height - RULER);

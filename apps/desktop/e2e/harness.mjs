@@ -10,6 +10,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { deflateSync } from 'node:zlib';
 import { chromium } from 'playwright-core';
 
 export const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -950,4 +951,194 @@ export async function printFromDialog(page, output, options = {}) {
     200,
   );
   return true;
+}
+
+// ---- 把界面整个点一遍的脚本（ui-sweep.mjs、commands.mjs）共用的几个函数 ----
+
+/** 两页 A4：第 1 页从下往上是红、蓝两个矩形，两行字，一张图片，一个内容组；第 2 页一行字。 */
+export function samplePdf() {
+  const pixels = Buffer.alloc(40 * 30 * 3);
+  for (let i = 0; i < 1200; i++) pixels.set([i % 255, 120, 200 - (i % 100)], i * 3);
+  const image = deflateSync(pixels).toString('latin1');
+  const one = [
+    '0.9 0.3 0.2 rg 60 700 120 60 re f',
+    '0.2 0.4 0.9 rg 220 700 120 60 re f',
+    'BT /F1 14 Tf 0 g 60 640 Td (SHIPPER: ACME TRADING CO LTD) Tj ET',
+    'BT /F1 14 Tf 0 g 60 610 Td (PORT OF LOADING: SHANGHAI) Tj ET',
+    'q 160 0 0 120 60 440 cm /Im1 Do Q',
+    'q 1 0 0 1 300 440 cm /Fm1 Do Q',
+  ].join('\n');
+  const two = 'BT /F1 14 Tf 0 g 60 700 Td (SECOND PAGE) Tj ET';
+  const form = '0.1 0.6 0.3 rg 0 0 100 40 re f BT /F1 10 Tf 1 g 8 14 Td (INSIDE FORM) Tj ET';
+  const res = '/Resources << /Font << /F1 7 0 R >> /XObject << /Im1 8 0 R /Fm1 9 0 R >> >>';
+  const bodies = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>',
+    `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R ${res} >>`,
+    `<< /Length ${one.length} >>\nstream\n${one}\nendstream`,
+    `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 6 0 R ${res} >>`,
+    `<< /Length ${two.length} >>\nstream\n${two}\nendstream`,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+    `<< /Type /XObject /Subtype /Image /Width 40 /Height 30 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length ${image.length} >>\nstream\n${image}\nendstream`,
+    `<< /Type /XObject /Subtype /Form /BBox [0 0 100 40] /Resources << /Font << /F1 7 0 R >> >> /Length ${form.length} >>\nstream\n${form}\nendstream`,
+  ];
+  let pdf = '%PDF-1.7\n';
+  const offsets = bodies.map((body, i) => {
+    const at = pdf.length;
+    pdf += `${i + 1} 0 obj\n${body}\nendobj\n`;
+    return at;
+  });
+  const xref = pdf.length;
+  pdf += `xref\n0 ${bodies.length + 1}\n0000000000 65535 f \n`;
+  for (const at of offsets) pdf += `${String(at).padStart(10, '0')} 00000 n \n`;
+  pdf += `trailer\n<< /Size ${bodies.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(pdf, 'latin1');
+}
+
+/** 会弹系统对话框、真的打印、打开别的程序的主进程命令。 */
+export const OUTSIDE_COMMANDS = [
+  'open_document_dialog',
+  'insert_pages_dialog',
+  'extract_pages_dialog',
+  'choose_save_path',
+  'choose_optimize_path',
+  'overlay_pick_base',
+  'template_import',
+  'template_export',
+  'template_folder_add',
+  'shortcuts_import',
+  'shortcuts_export',
+  'export_images',
+  'export_original',
+  'export_reveal',
+  'export_original_reveal',
+  'diagnostics_export',
+  'reveal_diagnostics',
+  'open_manual',
+  'printer_properties',
+  'print_start',
+  'print_calibrate',
+  'confirm_exit',
+];
+
+/**
+ * 在页面里截住 `blocked` 这些主进程命令：不发给主进程，当作用户点了取消（返回 null）。界面发过的命令按先后记在
+ * `window.__calls` 里，引擎方法写成 `engine:方法名`。点“选文件”的输入框也不弹窗口，记成“选文件”。
+ *
+ * Tauri 的 `invoke` 改不了，它底下走的是 `fetch('http://ipc.localhost/<命令>')`，在那里截。
+ */
+export function interceptCommands(page, blocked = OUTSIDE_COMMANDS) {
+  return page.evaluate((blocked) => {
+    const calls = (window.__calls = []);
+    const real = window.fetch;
+    window.fetch = function (input, init) {
+      const url = typeof input === 'string' ? input : (input?.url ?? String(input));
+      const found = /^(?:https?:\/\/ipc\.localhost|ipc:\/\/localhost)\/([^?]+)/.exec(url);
+      if (!found) return real.call(this, input, init);
+      const command = decodeURIComponent(found[1]);
+      if (command === 'engine_request') {
+        let method = '?';
+        try {
+          method = JSON.parse(init.body).method;
+        } catch {
+          // 正文不是 JSON 文本：照发，只是认不出方法
+        }
+        calls.push(`engine:${method}`);
+      } else {
+        calls.push(command);
+      }
+      if (!blocked.includes(command)) return real.call(this, input, init);
+      return Promise.resolve(
+        new Response('null', {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', 'Tauri-Response': 'ok' },
+        }),
+      );
+    };
+    document.addEventListener(
+      'click',
+      (event) => {
+        if (event.target instanceof HTMLInputElement && event.target.type === 'file') {
+          calls.push('选文件');
+          event.preventDefault();
+        }
+      },
+      true,
+    );
+  }, blocked);
+}
+
+/**
+ * 系统剪贴板换成页面里的一个假的：跑脚本的电脑上可能正复制着东西。程序有两条路会写真的剪贴板，都要换：
+ * `document.execCommand('copy')`（菜单里的复制、剪切先走它）和 `navigator.clipboard`。换完当场试一次，没换成就抛错，
+ * 不往下跑。
+ *
+ * 按键 Ctrl+C、Ctrl+X、Ctrl+V 由浏览器自己碰系统剪贴板，这里拦不住：脚本里不要按，用菜单，或者自己派发带
+ * `DataTransfer` 的事件（见 `copy-paste.mjs`）。
+ */
+export async function fakeClipboard(page) {
+  const faked = await page.evaluate(async () => {
+    let copied = [];
+    const keep = (data) => {
+      const parts = Object.entries(data).filter(([, text]) => text);
+      copied = parts.length
+        ? [
+            new ClipboardItem(
+              Object.fromEntries(parts.map(([type, text]) => [type, new Blob([text], { type })])),
+            ),
+          ]
+        : [];
+    };
+    Object.defineProperties(navigator.clipboard, {
+      write: { value: async (items) => void (copied = [...items]) },
+      read: { value: async () => copied },
+      writeText: { value: async (text) => keep({ 'text/plain': text }) },
+      readText: { value: async () => '' },
+    });
+    // 只派发事件，不真的复制：监听的人写进事件自带的数据里
+    const command = (name) => {
+      if (name !== 'copy' && name !== 'cut') return false;
+      const data = new DataTransfer();
+      const event = new ClipboardEvent(name, {
+        clipboardData: data,
+        bubbles: true,
+        cancelable: true,
+      });
+      (document.activeElement ?? document.body).dispatchEvent(event);
+      if (!event.defaultPrevented) return false;
+      keep({ 'text/html': data.getData('text/html'), 'text/plain': data.getData('text/plain') });
+      return true;
+    };
+    Object.defineProperty(document, 'execCommand', { value: command });
+    const listen = (event) => {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      event.clipboardData.setData('text/plain', '试');
+    };
+    document.addEventListener('copy', listen, true);
+    const ran = document.execCommand === command && document.execCommand('copy');
+    document.removeEventListener('copy', listen, true);
+    const [item] = await navigator.clipboard.read();
+    const text = item && (await (await item.getType('text/plain')).text());
+    copied = [];
+    return ran && text === '试';
+  });
+  assert.ok(faked, '系统剪贴板没换成假的，不往下跑');
+}
+
+/** 菜单里名字正好是 `label` 的那一项（`scope` 是菜单栏或者右键菜单）。 */
+export function menuItem(scope, label) {
+  const exact = new RegExp(`^${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`);
+  return scope.locator('.mg-menu-item', {
+    has: scope.page().locator('.mg-menu-label', { hasText: exact }),
+  });
+}
+
+/** 点菜单栏里的一项，`path` 从栏名写起，子菜单也写上：`['对象', '对齐', '左对齐']`。灰着时抛错。 */
+export async function runMenu(page, ...path) {
+  const bar = page.locator('.mg-menubar');
+  await bar.locator('.mg-menu', { hasText: path[0] }).first().click();
+  for (const label of path.slice(1, -1)) await menuItem(bar, label).first().hover();
+  const scope = path.length > 2 ? bar.locator('.mg-submenu') : bar;
+  await menuItem(scope, path.at(-1)).first().click({ timeout: 3000 });
 }

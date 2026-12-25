@@ -282,6 +282,7 @@ fn expected(
         line_width: line.map(|(width, _)| width),
         dash: line.map(|(_, dash)| dash),
         opacity: Some(opacity),
+        blend_mode: Some(magpdf_ipc::messages::BlendMode::Normal),
     }
 }
 

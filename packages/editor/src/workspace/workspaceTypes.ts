@@ -35,6 +35,36 @@ export const PANEL_IDS: readonly PanelId[] = [
   'fonts',
 ];
 
+/** “窗口”菜单里列面板的顺序（和 `PANEL_IDS` 是同一批） */
+export const WINDOW_PANELS: readonly PanelId[] = [
+  'components',
+  'properties',
+  'fill',
+  'character',
+  'paragraph',
+  'swatches',
+  'layers',
+  'pages',
+  'history',
+  'navigator',
+  'info',
+  'fonts',
+  'recognition',
+];
+
+/** “窗口”菜单里开关一个面板的命令名 */
+export type PanelCommand = `window.${PanelId}Panel`;
+
+export function panelCommand(id: PanelId): PanelCommand {
+  return `window.${id}Panel`;
+}
+
+/** 命令是开关哪个面板的；别的命令是 null。 */
+export function panelOfCommand(command: string): PanelId | null {
+  const match = /^window\.(\w+)Panel$/.exec(command);
+  return match && isPanelId(match[1]!) ? match[1] : null;
+}
+
 /** 内置工作区里没放、需要时打开的面板（图标条里显示的默认集合） */
 export const STARTER_PANELS: readonly PanelId[] = [
   'character',

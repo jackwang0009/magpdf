@@ -401,7 +401,7 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
   {
     "kind": "code128",
     "name": "Code 128",
-    "note": "模块宽度 1 pt（0.35 mm），不带可读文字",
+    "note": "模块宽度 1 pt（0.35 mm），可读文字默认不显示",
     "params": [
       {
         "key": "content",
@@ -421,6 +421,12 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
         "unit": "pt",
         "min": 10.0,
         "max": 300.0
+      },
+      {
+        "key": "extra.showText",
+        "label": "显示可读文字",
+        "type": "bool",
+        "default": false
       }
     ]
   },

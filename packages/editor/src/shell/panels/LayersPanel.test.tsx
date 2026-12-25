@@ -478,6 +478,7 @@ describe('图层面板：右键拆开内容组', () => {
       t.menuItems.group,
       t.menuItems.ungroup,
       t.layers.lockLayer,
+      t.menuItems.setNoPrint,
       t.layers.rename,
       t.menuItems.explodeForm,
       t.menuItems.exportImages,
@@ -766,8 +767,8 @@ describe('图层面板：套打底图', () => {
     const view = render(host);
     fire(backdropRow(view), 'contextmenu');
     const items = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
-    // 宿主不能导出时“导出为图片”也灰着；剪切、复制、粘贴、剪切路径两项、编组、锁定、改名同样灰着
-    expect(items.map((item) => item.disabled)).toEqual(Array(12).fill(true));
+    // 宿主不能导出时“导出为图片”也灰着；剪切、复制、粘贴、剪切路径两项、编组、锁定、不打印、改名同样灰着
+    expect(items.map((item) => item.disabled)).toEqual(Array(13).fill(true));
     act(() => menuItem(t.menuItems.delete)!.click());
     expect(deletions).toEqual([]);
   });
@@ -905,5 +906,72 @@ describe('图层面板：组件被别的软件改过', () => {
     view = render(host);
     fire(row(view, '二维码乙'), 'contextmenu');
     expect(regenerate()!.disabled).toBe(false);
+  });
+});
+
+describe('图层面板：设为不打印的', () => {
+  /** 换掉第一页的对象 */
+  function patch(patched: PageObject[]) {
+    act(() => {
+      const state = editorStore.getState();
+      const snapshot = state.documents['layers-doc']!.snapshot;
+      state.updateSnapshot('layers-doc', {
+        ...snapshot,
+        pages: [{ ...snapshot.pages[0]!, objects: patched }],
+      });
+    });
+  }
+  const group = { id: '000000a1' };
+  const [a, b, c] = objects as [PageObject, PageObject, PageObject];
+  const badge = (view: HTMLElement, name: string) =>
+    row(view, name).querySelector('.mg-layer-badge')?.textContent;
+  const menuItem = (label: string) =>
+    [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((item) =>
+      item.textContent?.startsWith(label),
+    );
+  const type = (view: HTMLElement, value: string) => {
+    const input = view.querySelector<HTMLInputElement>('.mg-panel-search-input')!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    act(() => {
+      setter.call(input, value);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  };
+
+  it('名字后面带“不打印”小标签，筛选“不打印”找得到', () => {
+    patch([a, { ...b, noPrint: true }, c]);
+    const view = render();
+    expect(badge(view, '标题 b')).toBe(t.overlay.noPrint);
+    expect(view.querySelectorAll('.mg-layer-badge')).toHaveLength(1);
+    type(view, t.overlay.noPrint);
+    expect(rows(view)).toEqual(['标题 b']);
+  });
+
+  it('编组里全是不打印的，组行也带；一部分是的不带', () => {
+    patch([a, { ...b, groups: [group], noPrint: true }, { ...c, groups: [group] }]);
+    const view = render();
+    expect(badge(view, t.layers.group)).toBeUndefined();
+    patch([a, { ...b, groups: [group], noPrint: true }, { ...c, groups: [group], noPrint: true }]);
+    expect(badge(view, t.layers.group)).toBe(t.overlay.noPrint);
+    type(view, t.overlay.noPrint);
+    expect(rows(view)).toContain(t.layers.group);
+    expect(rows(view)).not.toContain('框 a');
+  });
+
+  it('右键菜单：一部分是时写“设为不打印”、点了全设；全是时写“恢复打印”', () => {
+    patch([a, { ...b, noPrint: true }, c]);
+    act(() => editorStore.getState().setSelection('layers-doc', ['a', 'b']));
+    const view = render();
+    fire(row(view, '框 a'), 'contextmenu');
+    act(() => menuItem(t.menuItems.setNoPrint)!.click());
+    const flags = () =>
+      editorStore
+        .getState()
+        .documents['layers-doc']!.snapshot.pages[0]!.objects.map((o) => o.noPrint ?? false);
+    expect(flags()).toEqual([true, true, false]);
+    fire(row(view, '框 a'), 'contextmenu');
+    expect(menuItem(t.menuItems.setNoPrint)).toBeUndefined();
+    act(() => menuItem(t.menuItems.restorePrint)!.click());
+    expect(flags()).toEqual([false, false, false]);
   });
 });

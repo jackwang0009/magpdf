@@ -744,6 +744,25 @@ describe('外壳：新建对话框', () => {
       expect(editorStore.getState().panelsHidden).toBe(false);
     });
 
+    it('“填写”页已经在最前面时再从套打模板新建一份，不会把它关掉', async () => {
+      await createFrom('空运单');
+      await vi.waitFor(async () => {
+        await settle();
+        expect(document.activeElement).toBe(fields()[0]);
+      });
+      await pressNew();
+      await settle();
+      choose(t.templates.groups.mine);
+      const card = [...document.querySelectorAll<HTMLButtonElement>('.mg-template-card')].find(
+        (button) => button.querySelector('.mg-template-card-name')?.textContent === '空运单',
+      );
+      act(() => card!.click());
+      submit();
+      await settle();
+      await settle();
+      expect(fillPanel()).not.toBeNull();
+    });
+
     it('别的模板新建不切到“填写”', async () => {
       await createFrom('合同');
       expect(editorStore.getState().documentOrder).toEqual(['new-合同']);
@@ -1318,14 +1337,14 @@ describe('外壳：编辑文字时的按键', () => {
       );
     const panels = () => document.querySelectorAll<HTMLElement>('.mg-fonts-panel');
 
-    it('图标条里有字体面板；菜单“窗口 > 字体”把它做成右下组里的一个标签打开，图标条里不再列它；再点不会多开一个', async () => {
+    it('图标条里有字体面板；菜单“窗口 > 字体”把它做成右下组里的一个标签打开，图标条里不再列它；在最前面时再点就关掉', async () => {
       const { store, restore } = await mountTextTool('doc', fontsHost());
       try {
         expect(store.getState().collapsedPanels).toContain('fonts');
         expect(stripButton()).not.toBeNull();
         expect(panels()).toHaveLength(0);
 
-        chooseWindowMenu(t.menuItems.fontsPanel);
+        chooseWindowMenu(t.panels.fonts);
         await settle();
         expect(panels()).toHaveLength(1);
         expect(store.getState().collapsedPanels).not.toContain('fonts');
@@ -1340,7 +1359,10 @@ describe('外壳：编辑文字时的按键', () => {
           '共 1 款字体，1 款缺失',
         );
 
-        chooseWindowMenu(t.menuItems.fontsPanel);
+        chooseWindowMenu(t.panels.fonts);
+        await settle();
+        expect(panels()).toHaveLength(0);
+        chooseWindowMenu(t.panels.fonts);
         await settle();
         expect(panels()).toHaveLength(1);
       } finally {
@@ -1383,7 +1405,7 @@ describe('外壳：编辑文字时的按键', () => {
     it('模拟文档（宿主不认得）：打开字体面板说看不到字体', async () => {
       const { restore } = await mountTextTool('doc', undefined);
       try {
-        chooseWindowMenu(t.menuItems.fontsPanel);
+        chooseWindowMenu(t.panels.fonts);
         await settle();
         expect(panels()).toHaveLength(1);
         expect(panels()[0]!.querySelector('.mg-fonts-unavailable')?.textContent).toBe(

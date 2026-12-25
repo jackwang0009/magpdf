@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { format, t } from '../i18n';
 import type { BenchmarkResult } from '../canvas/benchmark';
 import { formatMs } from '../canvas/frameStats';
+import { holdsBrowserShortcut } from './browserShortcuts';
 import type { HostNotice, RecoverableDocument } from './editorHost';
 
 export interface RecoveryDialogProps {
@@ -28,6 +29,13 @@ export function RecoveryDialog({ documents, onResolve }: RecoveryDialogProps) {
       role="alertdialog"
       aria-modal="true"
       aria-label={t.recovery.title}
+      // 按键不往外传（不然 Delete 删掉后面的对象）。点了空白处焦点落在背景上，一样。Esc 不当“都不要”：
+      // 那会丢掉自动备份
+      tabIndex={-1}
+      onKeyDown={(event) => {
+        event.stopPropagation();
+        if (holdsBrowserShortcut(event)) event.preventDefault();
+      }}
     >
       <div className="mg-dialog mg-notice mg-recovery">
         <header className="mg-dialog-title">{t.recovery.title}</header>
@@ -103,8 +111,11 @@ export function UnsavedDialog({ names, busy, onSave, onDiscard, onCancel }: Unsa
       role="alertdialog"
       aria-modal="true"
       aria-label={title}
+      // 点了空白处焦点落在背景上，按键还是归对话框
+      tabIndex={-1}
       onKeyDown={(event) => {
         event.stopPropagation();
+        if (holdsBrowserShortcut(event)) event.preventDefault();
         if (event.key === 'Escape' && !busy) onCancel();
       }}
     >
@@ -151,7 +162,22 @@ export function NoticeDialog({ notice, onDismiss }: NoticeDialogProps) {
   const title = notice.kind === 'error' ? t.host.errorTitle : t.host.noticeTitle;
   const action = notice.action;
   return (
-    <div className="mg-dialog-backdrop" role="alertdialog" aria-modal="true" aria-label={title}>
+    <div
+      className="mg-dialog-backdrop"
+      role="alertdialog"
+      aria-modal="true"
+      aria-label={title}
+      // 按键不往外传（不然 Esc 取消后面的选择、Delete 删对象）；Esc 等于“知道了”，按住不放不连着关掉下一条
+      tabIndex={-1}
+      onKeyDown={(event) => {
+        event.stopPropagation();
+        if (holdsBrowserShortcut(event)) event.preventDefault();
+        if (event.key === 'Escape' && !event.repeat) {
+          event.preventDefault();
+          onDismiss();
+        }
+      }}
+    >
       <div className="mg-dialog mg-notice" data-kind={notice.kind}>
         <header className="mg-dialog-title">{title}</header>
         <p className="mg-notice-message">{notice.message}</p>
@@ -200,6 +226,11 @@ export function BenchmarkDialog({ result, running, onClose }: BenchmarkDialogPro
       role="dialog"
       aria-modal="true"
       aria-label={t.menuItems.benchmark}
+      tabIndex={-1}
+      onKeyDown={(event) => {
+        event.stopPropagation();
+        if (event.key === 'Escape') onClose();
+      }}
     >
       <div className="mg-dialog">
         <header className="mg-dialog-title">
@@ -209,6 +240,7 @@ export function BenchmarkDialog({ result, running, onClose }: BenchmarkDialogPro
             className="mg-dialog-close"
             onClick={onClose}
             aria-label={t.window.close}
+            autoFocus
           >
             ×
           </button>

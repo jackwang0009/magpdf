@@ -702,7 +702,7 @@ pub const CHECKBOX: ComponentDef = ComponentDef {
 pub const CODE128: ComponentDef = ComponentDef {
     kind: "code128",
     name: "Code 128",
-    note: Some("模块宽度 1 pt（0.35 mm），不带可读文字"),
+    note: Some("模块宽度 1 pt（0.35 mm），可读文字默认不显示"),
     params: &[
         ParamDef {
             key: "content",
@@ -723,6 +723,11 @@ pub const CODE128: ComponentDef = ComponentDef {
             min: Some(10.0),
             max: Some(300.0),
             ..BASE
+        },
+        // 默认不勾：旧文件里没有这一项，内置的标签模板也照旧
+        ParamDef {
+            default: Some(DefaultValue::Bool(false)),
+            ..SHOW_TEXT
         },
     ],
 };

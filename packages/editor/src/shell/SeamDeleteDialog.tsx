@@ -38,6 +38,8 @@ export function SeamDeleteDialog({
       role="alertdialog"
       aria-modal="true"
       aria-label={t.seam.delete.title}
+      // 点了空白处焦点落在背景上，按键还是归对话框
+      tabIndex={-1}
       onKeyDown={(event) => {
         event.stopPropagation();
         // 保存前删隐藏对象时弹的，这时再按 Ctrl+S 不能落到 WebView2 自己的“保存网页”上

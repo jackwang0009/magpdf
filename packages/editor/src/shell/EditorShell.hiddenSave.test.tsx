@@ -524,4 +524,14 @@ describe('打印对话框里隐藏对象的那行字', () => {
       format(t.print.hiddenObjects, { n: 2 }),
     );
   });
+
+  it('设为不打印的对象另起一行写明有几个', async () => {
+    const first = [shape('p0-1', { noPrint: true }), shape('p0-2', { noPrint: true })];
+    const { hide } = await mount([contract('engine-1', '合同.pdf', { first })], print);
+    hide('engine-1', 'p1-3');
+    await pressCtrl('p');
+    expect(
+      [...document.querySelectorAll('.mg-print-hidden')].map((note) => note.textContent),
+    ).toEqual([format(t.print.hiddenObjects, { n: 1 }), format(t.print.noPrintObjects, { n: 2 })]);
+  });
 });

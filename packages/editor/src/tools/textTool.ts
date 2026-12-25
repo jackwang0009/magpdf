@@ -8,6 +8,7 @@ import { cssPxPerPt } from '../view/viewState';
 import { documentRestriction } from '../store/pageAccess';
 import { addBlockedUnder, transition } from './machine';
 import type { ToolContext, ToolEffect, ToolMachine, ToolPointerEvent } from './machine';
+import { selectionEffects } from './selectTool';
 
 /**
  * 文字工具（T）：点一下已有的文字，就地修改它；点在别处（空白、图片、线条、别的组件），就在那里新建文字；
@@ -182,8 +183,8 @@ export const textTool: ToolMachine<TextToolState> = {
         return transition(idle, state.action);
       }
       case 'command':
-        if (event.command !== 'edit.deselect') return transition(state);
-        return cancel(state);
+        if (state.kind === 'idle') return { state, effects: selectionEffects(event, ctx) };
+        return event.command === 'edit.deselect' ? cancel(state) : transition(state);
       case 'pointercancel':
       case 'cancel':
         return cancel(state);

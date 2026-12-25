@@ -41,6 +41,8 @@ interface PageMenu {
   readonly pages: readonly number[];
   readonly x: number;
   readonly y: number;
+  /** 从面板标题上的“面板菜单”按钮点开的；没有就是缩略图上右键（或键盘） */
+  readonly button?: HTMLButtonElement;
 }
 
 /**
@@ -140,6 +142,18 @@ export function PagesPanel() {
       editorStore.getState().setPageSelection(documentId, [index]);
     }
     setMenu({ documentId, pages: chosen, x, y });
+  };
+
+  /** 面板标题上的菜单：和缩略图右键菜单同一套，对选中的页（没选过就是当前页）；开着时再点收起来。 */
+  const toggleMenu = (button: HTMLButtonElement) => {
+    if (menu?.button) {
+      setMenu(null);
+      return;
+    }
+    if (!documentId) return;
+    const rect = button.getBoundingClientRect();
+    const chosen = [...selection].sort((a, b) => a - b);
+    setMenu({ documentId, pages: chosen, x: rect.left, y: rect.bottom, button });
   };
 
   const onRowClick = (event: MouseEvent, index: number) => {
@@ -329,7 +343,11 @@ export function PagesPanel() {
               {format(t.pages.selected, { n: selection.size })}
             </span>
           ) : null}
-          <PanelMenuButton />
+          <PanelMenuButton
+            open={Boolean(shownMenu?.button)}
+            disabled={!doc}
+            onClick={(event) => toggleMenu(event.currentTarget)}
+          />
         </>
       }
     >
@@ -384,7 +402,8 @@ export function PagesPanel() {
           x={shownMenu.x}
           y={shownMenu.y}
           label={format(t.pages.menu, { n: shownMenu.pages.length })}
-          opener={scrollerRef.current}
+          opener={shownMenu.button ?? scrollerRef.current}
+          toggle={shownMenu.button ?? null}
           className="mg-page-context-menu"
           onClose={() => setMenu(null)}
         >

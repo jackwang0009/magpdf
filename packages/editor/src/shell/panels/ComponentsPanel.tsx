@@ -1,6 +1,6 @@
 import { MAX_IMAGE_FILE_BYTES } from '@magpdf/protocol';
 import { Icon, IconButton } from '@magpdf/ui';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { canvasRegistry } from '../../canvas/canvasController';
 import { COMPONENT_DRAG_TYPE, isPlaceable } from '../../document/components';
@@ -17,7 +17,7 @@ import { ComponentCell, ComponentHoverProvider } from './ComponentHoverCard';
 import { ComponentPreview } from './ComponentPreview';
 import type { ComponentId } from './ComponentPreview';
 import { componentMatches } from './componentSearch';
-import { PanelFrame, PanelMenuButton, PanelSearch } from './PanelFrame';
+import { PanelFrame, PanelSearch } from './PanelFrame';
 import { StampLibraryDialog } from './StampLibraryDialog';
 
 /** 固定的分类。“最近使用”排在它们前面，是真的用过的那几个（store 里记着），一个都没用过时不显示。 */
@@ -32,7 +32,7 @@ const CATEGORIES: readonly {
   },
   { id: 'stamp', items: ['seal', 'signature', 'textstamp', 'seamseal'] },
   { id: 'freight', items: ['container', 'blno', 'awb', 'amountwords'] },
-  { id: 'marks', items: ['seal', 'signature'] },
+  // “标志”分类（储运标志等）等有了素材再加在这里，名字是 `components.categories.marks`
 ];
 
 /** 搜索时平铺的结果列表里的组件：各个分类里的，同一个只出现一次，按分类里先出现的先后。 */
@@ -70,7 +70,28 @@ export function ComponentsPanel() {
   const [dragging, setDragging] = useState(false);
   const holding = useEditorStore((s) => s.placing !== null);
   const recent = useShownRecent(dragging);
-  if (mode === 'collapsed') return <ComponentStrip />;
+  /** 图标条上点了哪个分类：展开以后滚到它那里 */
+  const [reveal, setReveal] = useState<ComponentCategory | null>(null);
+  const list = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!reveal || mode !== 'expanded') return;
+    const group = list.current?.querySelector(`[data-category="${reveal}"]`);
+    const body = group?.closest('.mg-panel-body');
+    // 只滚面板自己（scrollIntoView 会连外面裁掉溢出的容器一起挪）
+    if (group && body)
+      body.scrollTop += group.getBoundingClientRect().top - body.getBoundingClientRect().top;
+    setReveal(null);
+  }, [reveal, mode]);
+  if (mode === 'collapsed') {
+    return (
+      <ComponentStrip
+        onPick={(category) => {
+          setQuery('');
+          setReveal(category);
+        }}
+      />
+    );
+  }
   const searching = query.trim() !== '';
   const found = searching ? ALL_COMPONENTS.filter((id) => componentMatches(id, query)) : [];
   const categories: readonly { id: ComponentCategory; items: readonly ComponentId[] }[] =
@@ -110,12 +131,11 @@ export function ComponentsPanel() {
               label={t.panelActions.collapseComponents}
               onClick={() => setMode('collapsed')}
             />
-            <PanelMenuButton />
           </>
         }
       >
         {mode !== 'expanded' ? <CollapsedHint /> : null}
-        <div onDragStart={() => setDragging(true)} onDragEnd={() => setDragging(false)}>
+        <div ref={list} onDragStart={() => setDragging(true)} onDragEnd={() => setDragging(false)}>
           {searching ? (
             found.length === 0 ? (
               <p className="mg-empty">{t.components.noMatch}</p>
@@ -128,10 +148,10 @@ export function ComponentsPanel() {
             )
           ) : (
             categories.map(({ id, items }) => {
-              // 第一次照默认：“标志”收着，别的开着；点过的记着
-              const open = groupsOpen[id] ?? id !== 'marks';
+              // 第一次都开着；点过的记着
+              const open = groupsOpen[id] ?? true;
               return (
-                <details key={id} className="mg-comp-group" open={open}>
+                <details key={id} className="mg-comp-group" data-category={id} open={open}>
                   <summary
                     className="mg-comp-heading"
                     onClick={(event) => {
@@ -407,12 +427,17 @@ function CollapsedHint() {
 }
 
 /**
- * 组件面板折叠成左上方的 32px 图标条：点图标把组件面板浮回左侧。
+ * 组件面板折叠成左上方的 32px 图标条：点图标把组件面板浮回左侧；点分类图标还打开那个分类、滚到它那里。
  * 作为 dockview 面板挂在组件组里（组宽锁定 32px、隐藏标签头）。
  */
-export function ComponentStrip() {
+export function ComponentStrip({
+  onPick,
+}: {
+  readonly onPick?: (category: ComponentCategory) => void;
+}) {
   const commands = useShellCommands();
   const mode = useEditorStore((s) => s.componentPanelMode);
+  const setGroupOpen = useEditorStore((s) => s.setComponentGroupOpen);
   return (
     <div className="mg-strip">
       <button
@@ -431,7 +456,11 @@ export function ComponentStrip() {
           className="mg-strip-btn"
           title={t.components.categories[category]}
           aria-label={t.components.categories[category]}
-          onClick={() => commands.setComponentsPanel('expanded')}
+          onClick={() => {
+            setGroupOpen(category, true);
+            onPick?.(category);
+            commands.setComponentsPanel('expanded');
+          }}
         >
           <Icon
             name={category === 'barcode' ? 'barcode' : category === 'stamp' ? 'shape' : 'listView'}

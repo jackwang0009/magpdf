@@ -34,6 +34,7 @@ interface Setup {
   readonly objects?: readonly PageObject[];
   readonly selection?: readonly string[];
   readonly editor?: DocumentEditor;
+  readonly run?: (command: string) => void;
 }
 
 /** 开一份两页的文档，在上面弹出画布右键菜单。 */
@@ -63,7 +64,7 @@ function open(menu: Omit<CanvasMenu, 'documentId' | 'x' | 'y'>, setup: Setup = {
         editor={setup.editor}
         canExport={false}
         canExportOriginal={false}
-        run={() => undefined}
+        run={setup.run ?? (() => undefined)}
         paste={() => undefined}
         openPanel={openPanel}
       />,
@@ -138,5 +139,46 @@ describe('画布右键菜单：按参数重新生成', () => {
     container?.remove();
     open({ blank: false }, { objects, selection: ['p0-1', 'p0-2'], editor: editorRecording([]) });
     expect(item(t.menuItems.regenerateComponent)).toBeUndefined();
+  });
+});
+
+describe('画布右键菜单：设为不打印', () => {
+  const box = { x: 0, y: 0, width: 60, height: 60 };
+  const shape = (id: string, extra: Partial<PageObject> = {}): PageObject => ({
+    id,
+    type: 'path',
+    name: id,
+    bbox: box,
+    ...extra,
+  });
+
+  it('选中的里有没设的写“设为不打印”，全是时写“恢复打印”；点了走对象菜单那条命令', () => {
+    const run = vi.fn();
+    open(
+      { blank: false },
+      {
+        objects: [shape('p0-1', { noPrint: true }), shape('p0-2')],
+        selection: ['p0-1', 'p0-2'],
+        run,
+      },
+    );
+    expect(item(t.menuItems.restorePrint)).toBeUndefined();
+    act(() => item(t.menuItems.setNoPrint)!.click());
+    expect(run).toHaveBeenCalledWith('object.togglePrint');
+    act(() => root?.unmount());
+    container?.remove();
+    open({ blank: false }, { objects: [shape('p0-1', { noPrint: true })], selection: ['p0-1'] });
+    expect(item(t.menuItems.restorePrint)).toBeDefined();
+    expect(item(t.menuItems.setNoPrint)).toBeUndefined();
+  });
+
+  it('套打底图灰着、悬停写原因', () => {
+    open(
+      { blank: false },
+      { objects: [shape('p0-1', { backdrop: true, locked: true })], selection: ['p0-1'] },
+    );
+    const entry = item(t.menuItems.setNoPrint) as HTMLButtonElement;
+    expect(entry.disabled).toBe(true);
+    expect(entry.title).toBe(t.noPrint.backdrop);
   });
 });

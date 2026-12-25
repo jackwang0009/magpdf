@@ -26,6 +26,7 @@ import {
 import type { EditorStore, ImageCropTarget } from '../store/editorStore';
 import { exportableSelection, openExportImages } from '../store/exportSelection';
 import { hiddenPerPage } from '../store/hiddenObjects';
+import { noPrintOnPage } from '../store/noPrint';
 import {
   exportOriginalBlocked,
   exportOriginalImage,
@@ -40,7 +41,11 @@ import { allowedWhileTransforming, isTextInputTarget } from '../tools/shortcuts'
 import type { ToolId } from '../tools/tools';
 import { isBrowserCombo, isTypingKey, resolveKey } from '../tools/userShortcuts';
 import type { PanelId, WorkspaceId, WorkspaceLayout } from '../workspace/workspaceTypes';
-import { RIGHT_BOTTOM_GROUP_ID, RIGHT_TOP_GROUP_ID } from '../workspace/workspaceTypes';
+import {
+  panelOfCommand,
+  RIGHT_BOTTOM_GROUP_ID,
+  RIGHT_TOP_GROUP_ID,
+} from '../workspace/workspaceTypes';
 import {
   builtinWorkspace,
   loadCurrentWorkspaceId,
@@ -120,7 +125,7 @@ import { useClipboard } from './useClipboard';
 import { useFileDrop } from './useFileDrop';
 import { useHiddenSave } from './useHiddenSave';
 import type { HiddenPlan } from './useHiddenSave';
-import { RIGHT_GROUP, captureWorkspace } from './workbenchState';
+import { RIGHT_GROUP, captureWorkspace, revealGroup } from './workbenchState';
 
 /** 打开时放进右侧上面那一组（和属性面板一起）的面板；别的放下面那一组。 */
 const TOP_GROUP_PANELS: ReadonlySet<PanelId> = new Set([
@@ -373,6 +378,7 @@ export function EditorShell({
     readonly currentPage: number;
     readonly selected: readonly number[];
     readonly sizes: readonly PageSize[];
+    readonly formFields: boolean;
   } | null>(null);
   const lastPrinter = useRef<string | null>(null);
   // 导出为图片对话框对着什么（记在 store 里：右键菜单、图层面板也能开）。上次用的格式、分辨率、质量记在
@@ -609,7 +615,6 @@ export function EditorShell({
   const doc = useStoreDoc(store);
   const showRulers = useStoreValue(store, (s) => s.showRulers);
   const showFrameStats = useStoreValue(store, (s) => s.showFrameStats);
-  const componentMode = useStoreValue(store, (s) => s.componentPanelMode);
 
   // 换了当前文档就收起画布上的右键菜单
   const activeId = doc?.snapshot.id;
@@ -707,6 +712,12 @@ export function EditorShell({
       if (transformActive(store.getState()) && !allowedWhileTransforming(command)) return true;
       // 参考线、网格、吸附的开关
       if (runViewAidCommand(store, command)) return true;
+      // “窗口”菜单里的各个面板
+      const panel = panelOfCommand(command);
+      if (panel) {
+        togglePanel(panel);
+        return true;
+      }
       switch (command) {
         case 'view.toggleRulers':
           store.getState().toggleRulers();
@@ -717,18 +728,17 @@ export function EditorShell({
         case 'window.togglePanels':
           store.getState().togglePanelsHidden();
           return true;
-        case 'window.fontsPanel':
-          showInRightDock('fonts');
-          return true;
-        case 'window.fillPanel':
-          showFillPanel();
-          return true;
         case 'window.resetWorkspace':
           if (persist) clearSavedWorkspace(persist, workspaceId);
           applyLayout(builtinWorkspace(workspaceId, sizeOf(rootRef.current)));
           return true;
         case 'window.benchmark':
           void startBenchmark();
+          return true;
+        // 对齐到哪是设置，没开着文档时也能换
+        case 'object.alignToSelection':
+        case 'object.alignToPage':
+          store.getState().setAlignTo(command === 'object.alignToPage' ? 'page' : 'selection');
           return true;
         case 'file.open':
           if (host) {
@@ -834,6 +844,7 @@ export function EditorShell({
                   currentPage: Math.min(current.currentPage, Math.max(0, pages.length - 1)),
                   selected,
                   sizes: pages.map((page) => ({ width: page.width, height: page.height })),
+                  formFields: current.formFields === true,
                 },
             );
           };
@@ -1056,8 +1067,17 @@ export function EditorShell({
       return false;
     };
 
+    /**
+     * 全部面板收着时先放出来：要打开、切到某个面板的命令先做这一步，不然打开了也看不见。
+     */
+    const revealPanels = () => {
+      if (store.getState().panelsHidden) store.getState().togglePanelsHidden();
+    };
+
     /** 把工作区的面板状态同步给外壳。 */
     const applyLayout = (next: WorkspaceLayout) => {
+      // 换工作区、重置布局都按整套布局摆出来
+      revealPanels();
       setLayout(next);
       const state = store.getState();
       state.setWorkspace(next.id);
@@ -1090,7 +1110,8 @@ export function EditorShell({
 
     const applyWorkspace = (id: WorkspaceId) => {
       const api = apiRef.current;
-      if (persist && api) {
+      // 全部面板收着时不记：记下来的是收着的样子
+      if (persist && api && !store.getState().panelsHidden) {
         const { componentPanelMode, collapsedPanels } = store.getState();
         // 切走前保存刚调整的布局，避免防抖计时结束时已经切到了另一个工作区。
         saveWorkspace(
@@ -1141,6 +1162,7 @@ export function EditorShell({
     const showInRightDock = (id: PanelId) => {
       const api = apiRef.current;
       if (!api) return;
+      revealPanels();
       // 图标条里不再列它
       const collapsed = store.getState().collapsedPanels;
       if (collapsed.includes(id)) {
@@ -1148,6 +1170,7 @@ export function EditorShell({
       }
       const existing = api.getPanel(id);
       if (existing) {
+        revealGroup(api, existing.group.id);
         existing.api.setActive();
         revealTab(existing);
         return;
@@ -1166,6 +1189,7 @@ export function EditorShell({
         title: panelTitle(id),
         position: { referenceGroup: group.id, direction: 'within' },
       });
+      revealGroup(api, group.id);
       revealTab(added);
     };
 
@@ -1175,6 +1199,7 @@ export function EditorShell({
     const showFillPanel = () => {
       const api = apiRef.current;
       if (!api) return;
+      revealPanels();
       let panel = api.getPanel('fill');
       if (!panel) {
         const properties = api.getPanel('properties');
@@ -1194,6 +1219,7 @@ export function EditorShell({
           },
         });
       }
+      revealGroup(api, panel.group.id);
       panel.api.setActive();
       revealTab(panel);
       const collapsed = store.getState().collapsedPanels;
@@ -1220,8 +1246,41 @@ export function EditorShell({
       });
     };
 
-    /** 图标条里点了一个面板、点了工具栏的色块，或者菜单里要打开它。 */
-    const openPanel = (id: PanelId) => showInRightDock(id);
+    /** 组件面板展开（收起的全部面板、藏着的、关掉了的都放出来）。 */
+    const showComponents = () => {
+      revealPanels();
+      // 关掉了的组件面板记的是藏起来，改成展开时工作台把它放回左边
+      setComponentsPanel('expanded');
+      apiRef.current?.getPanel('components')?.api.setActive();
+    };
+
+    /** 图标条里点了一个面板、点了工具栏的色块，或者别的命令要打开它。 */
+    const openPanel = (id: PanelId) => {
+      if (id === 'components') showComponents();
+      else if (id === 'fill') showFillPanel();
+      else showInRightDock(id);
+    };
+
+    /**
+     * “窗口”菜单里点一个面板（Photoshop 的规矩）：没开着的打开，开着但不在前面的切到前面，已经在最前面的关掉。
+     * 全部面板收着时只放出来。
+     */
+    const togglePanel = (id: PanelId) => {
+      const api = apiRef.current;
+      if (!api) return;
+      const { panelsHidden, componentPanelMode } = store.getState();
+      const existing = api.getPanel(id);
+      // 组件面板自己占左边一组：关掉是藏起来；藏着、折叠成图标条的点了展开
+      const alone =
+        !existing || (existing.group.id === 'components' && existing.group.panels.length === 1);
+      if (id === 'components' && alone) {
+        if (!panelsHidden && componentPanelMode === 'expanded') setComponentsPanel('hidden');
+        else showComponents();
+        return;
+      }
+      if (!panelsHidden && existing?.api.isVisible) api.removePanel(existing);
+      else openPanel(id);
+    };
 
     return {
       controller: activeController,
@@ -1257,7 +1316,7 @@ export function EditorShell({
 
   /** 从套打模板新建好了：直接到“填写”，光标在第一项 */
   const startFilling = () => {
-    commands.run('window.fillPanel');
+    commands.openPanel('fill');
     const id = store.getState().activeDocumentId;
     if (id) store.getState().requestFill(id, null);
   };
@@ -1433,7 +1492,7 @@ export function EditorShell({
             <OptionsBar />
             <ToolbarSwatches />
           </div>
-          <div className={`mg-body${componentMode === 'hidden' ? ' mg-hide-components' : ''}`}>
+          <div className="mg-body">
             <RecentDocumentsContext.Provider value={recentDocuments}>
               <Workbench
                 store={store}
@@ -1518,11 +1577,16 @@ export function EditorShell({
               currentPage={printTarget.currentPage}
               selectedPages={printTarget.selected}
               pageSizes={printTarget.sizes}
+              formFields={printTarget.formFields}
               overflowing={
                 doc?.snapshot.id === printTarget.id ? overflowingNames(doc.snapshot.pages) : []
               }
               overlay={doc?.snapshot.id === printTarget.id && doc.snapshot.pages.some(hasBackdrop)}
               hiddenPerPage={doc?.snapshot.id === printTarget.id ? hiddenPerPage(doc) : []}
+              countNoPrint={(page) =>
+                host.documentEditor(printTarget.id)?.countNoPrint?.(page) ??
+                Promise.resolve(noPrintOnPage(store.getState().documents[printTarget.id], page))
+              }
               lowQuality={doc?.snapshot.id === printTarget.id && lowQualityPrint(doc)}
               initialPrinter={lastPrinter.current}
               onPrinterUsed={(printer) => {

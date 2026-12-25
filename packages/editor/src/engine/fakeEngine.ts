@@ -21,6 +21,7 @@ import type {
   BarcodeReadParams,
   BarcodeReadProblem,
   BarcodeSymbology,
+  BlendMode,
   ClipboardCopyParams,
   ClipboardInfo,
   Color,
@@ -222,6 +223,8 @@ export interface FakeObject {
   /** 填充色、描边色写在哪个色彩空间里；RGB 没有这一项 */
   fillSpace?: FakeSpace | undefined;
   strokeSpace?: FakeSpace | undefined;
+  /** 混合模式，缺省 normal */
+  blendMode?: BlendMode | undefined;
   /** 路径的线宽（pt，缺省 1）、线型（缺省实线）、不透明度（缺省 1） */
   lineWidth?: number | undefined;
   dash?: LineDash | undefined;
@@ -242,6 +245,10 @@ export interface FakeObject {
   readonly keptWhole?: boolean;
   /** MagPDF 写的 OCR 文字层：`obj.list` 报 `ocrText`，不能拆开 */
   readonly ocrText?: boolean;
+  /** 所在的 PDF 图层（可选内容组）的名字：`obj.list` 报 `layer`（套打底图不给） */
+  readonly layer?: string;
+  /** 设为不打印（`edit.setMeta` 的 `noPrint`）：复制、拆开、解散出来的照样不打印 */
+  noPrint?: boolean | undefined;
   /**
    * 套打底图：`obj.list` 报 `backdrop`、锁定、点不到；改它的命令报 `E_OBJECT_LOCKED`，别的对象调层级时
    * 最低只能到它上面一层。和真引擎一样，底图放在页面的最下面。
@@ -1145,6 +1152,8 @@ export class FakeEngine {
         : {}),
       ...(object.image ? { image: { ...object.image } } : {}),
       ...(object.ocrText ? { ocrText: true } : {}),
+      ...(object.layer && !object.backdrop ? { layer: object.layer } : {}),
+      ...(object.noPrint && !object.backdrop ? { noPrint: true } : {}),
       ...(object.crop ? { cropped: true } : {}),
       // 和引擎一样：画的图形的 bbox 不含描边，另说描边伸出来多少
       ...(object.drawn && object.stroke ? { outset: object.lineWidth ?? 1 } : {}),
@@ -1418,9 +1427,13 @@ export class FakeEngine {
       params.noStroke || null,
       params.lineWidth,
       params.dash,
+      params.blendMode,
     ].filter((value) => value != null).length;
     if (given === 0) throw invalid('没有给出要改的样式');
     if (given > 1) throw invalid('一次只能改一种样式');
+    if (params.blendMode != null) {
+      return this.setBlendMode(document, params.baseVersion, params.ids, params.blendMode);
+    }
     if (params.opacity != null) {
       const targets = document.pages
         .flatMap((page) => page.objects)
@@ -1453,6 +1466,33 @@ export class FakeEngine {
       backward: () =>
         objects.forEach((object, i) => {
           Object.assign(object, before[i]);
+        }),
+    });
+  }
+
+  /** 混合模式：路径、文字、图像、内容组能改；本来就是这个值时什么也不做。 */
+  private setBlendMode(
+    document: FakeDocument,
+    baseVersion: number,
+    ids: readonly number[],
+    blendMode: BlendMode,
+  ): EditResult {
+    const found = this.locate(document, baseVersion, ids);
+    const objects = [...found.values()].flat();
+    if (!objects.every(canBlend)) throw styleInvalid('组件、印章、签名的混合模式不能改');
+    if (objects.every((object) => (object.blendMode ?? 'normal') === blendMode)) {
+      return { version: document.version };
+    }
+    const before = objects.map((object) => object.blendMode);
+    return this.commit(document, {
+      label: '混合模式',
+      pages: [...found.keys()],
+      forward: () => {
+        for (const object of objects) object.blendMode = blendMode;
+      },
+      backward: () =>
+        objects.forEach((object, i) => {
+          object.blendMode = before[i];
         }),
     });
   }
@@ -1690,16 +1730,17 @@ export class FakeEngine {
     });
   }
 
-  /** `edit.setMeta`：改对象自己的名字、锁定，或者一个组的。和现在一样时版本号不变。 */
+  /** `edit.setMeta`：改对象自己的名字、锁定、打不打印，或者一个组的名字、锁定。和现在一样时版本号不变。 */
   private setMeta(params: EditSetMetaParams): EditResult {
     const document = this.document(params.docId);
     const { group } = params;
     if ((params.ids === undefined) === (group === undefined)) {
       throw groupInvalid('ids、group 要正好给一个');
     }
-    if (params.name === undefined && params.locked === undefined) {
-      throw groupInvalid('name、locked 至少给一个');
+    if (params.name === undefined && params.locked === undefined && params.noPrint === undefined) {
+      throw groupInvalid('name、locked、noPrint 至少给一个');
     }
+    if (group && params.noPrint !== undefined) throw groupInvalid('noPrint 只能和 ids 一起给');
     const name = params.name?.replace(/\p{Cc}/gu, '').trim();
     if (name !== undefined && Array.from(name).length > OBJECT_NAME_MAX_CHARS) {
       throw groupInvalid(`名字最长 ${OBJECT_NAME_MAX_CHARS} 个字`);
@@ -1719,6 +1760,7 @@ export class FakeEngine {
     const read = (object: FakeObject) => ({
       name: object.name,
       locked: object.locked,
+      noPrint: object.noPrint,
       groups: object.groups,
     });
     const before = objects.map(read);
@@ -1727,6 +1769,7 @@ export class FakeEngine {
         return {
           name: name === undefined ? object.name : name || undefined,
           locked: params.locked ?? object.locked,
+          noPrint: params.noPrint ?? object.noPrint,
           groups: object.groups,
         };
       }
@@ -1743,13 +1786,19 @@ export class FakeEngine {
     const same = (a: ReturnType<typeof read>, b: ReturnType<typeof read>) =>
       (a.name ?? '') === (b.name ?? '') &&
       Boolean(a.locked) === Boolean(b.locked) &&
+      Boolean(a.noPrint) === Boolean(b.noPrint) &&
       JSON.stringify(a.groups ?? []) === JSON.stringify(b.groups ?? []);
     const changed = before.filter((state, i) => !same(state, after[i]!)).length;
     if (changed === 0) return { version: document.version };
     const apply = (states: readonly ReturnType<typeof read>[]) =>
       objects.forEach((object, i) => Object.assign(object, states[i]!));
+    const printOnly = name === undefined && params.locked === undefined;
     return this.commit(document, {
-      label: metaLabel(Boolean(group), name !== undefined, params.locked, changed),
+      label: printOnly
+        ? params.noPrint
+          ? '设为不打印'
+          : '恢复打印'
+        : metaLabel(Boolean(group), name !== undefined, params.locked, changed),
       pages: [index],
       forward: () => apply(after),
       backward: () => apply(before),
@@ -1884,6 +1933,7 @@ export class FakeEngine {
     const exploded = children.map((child, i): FakeObject => ({
       ...child,
       ...(object.groups ? { groups: [...object.groups, ...(child.groups ?? [])] } : {}),
+      ...(object.noPrint ? { noPrint: true } : {}),
       id: first + i,
     }));
     const result = this.commit(document, {
@@ -1935,6 +1985,7 @@ export class FakeEngine {
           { id: this.nextGroupId(), ...(name ? { name } : {}) },
         ];
         const split = bottom + (top - bottom) / 4;
+        const hiddenInPrint = object.noPrint ? { noPrint: true } : {};
         const bars: FakeObject = {
           id: ++last,
           kind: 'path',
@@ -1942,6 +1993,7 @@ export class FakeEngine {
           fill: [0, 0, 0],
           groups,
           pasted: true,
+          ...hiddenInPrint,
         };
         const words: FakeObject = {
           id: ++last,
@@ -1950,6 +2002,7 @@ export class FakeEngine {
           text: { content: comp!.params.content, font: 'Helvetica', size: 10 },
           groups,
           pasted: true,
+          ...hiddenInPrint,
         };
         parts = [bars, words];
       }
@@ -2628,6 +2681,7 @@ export class FakeEngine {
     const page = this.page(params.docId, params.pageId);
     this.writable(document, page);
     if (!isPlaceable(params.type)) throw invalid(`不认识组件类型 ${params.type}`);
+    // 文本组件不带对齐、行距这些默认值（用 Code 128 的基本参数顶上）
     const defaults =
       params.type === 'text' ? COMPONENT_DEFAULTS.code128 : componentDefaults(params.type);
     const ecLevel = params.params.ecLevel ?? defaults.ecLevel;
@@ -2656,6 +2710,7 @@ export class FakeEngine {
       },
     };
     checkComponent(comp.type, comp.params);
+    comp.params = recordedParams(comp.type, comp.params);
     const id = Math.max(0, ...document.pages.flatMap((p) => p.objects.map((o) => o.id))) + 1;
     const [x, y] = params.at;
     const qrSide = 29 * comp.params.size;
@@ -2681,6 +2736,8 @@ export class FakeEngine {
       }).bbox;
       bbox = [x, y - height, x + width, y];
     }
+    // Code 128 带可读文字时条码下面多一行
+    if (comp.type === 'code128' && comp.params.extra?.showText === true) bbox[1] -= 10;
     // 有框的文本：外框就是框（高是估的）
     const textBox = comp.type === 'text' ? estimateTextBox(comp.params) : null;
     if (textBox) {
@@ -2739,6 +2796,7 @@ export class FakeEngine {
       ...(before.field ? { field: before.field } : {}),
     };
     checkComponent(after.type, after.params);
+    after.params = recordedParams(after.type, after.params);
     const bbox = object.bbox;
     const moved = movedBox(bbox, before, after.params, params.at);
     const same =
@@ -3375,7 +3433,14 @@ function isPath(object: FakeObject): boolean {
   return object.kind === 'path' && !object.comp;
 }
 
-/** `obj.get` 的样子：颜色（看到的 RGB）；路径另外给线宽、线型（描边的才有）和不透明度。 */
+/** 能改混合模式的：路径、文字、图像、内容组；组件、印章、签名、底图不行。 */
+function canBlend(object: FakeObject): boolean {
+  if (object.comp || object.backdrop) return false;
+  if (object.image && object.image.kind !== 'image') return false;
+  return ['path', 'text', 'image', 'form'].includes(object.kind);
+}
+
+/** `obj.get` 的样子：颜色（看到的 RGB）、混合模式；路径另外给线宽、线型（描边的才有）和不透明度。 */
 function styleDetail(object: FakeObject, spaces: ReadonlyMap<number, FakeNamedSpace>): StyleDetail {
   const rgb = (color: Color): Color => ({
     space: 'rgb',
@@ -3393,6 +3458,7 @@ function styleDetail(object: FakeObject, spaces: ReadonlyMap<number, FakeNamedSp
       ? { lineWidth: object.lineWidth ?? 1, dash: object.dash ?? 'solid' }
       : {}),
     ...(isPath(object) ? { opacity: object.opacity ?? 1 } : {}),
+    ...(canBlend(object) ? { blendMode: object.blendMode ?? 'normal' } : {}),
   };
 }
 
@@ -3762,6 +3828,14 @@ function pageFonts(page: FakePage): DocumentFont[] {
   return [...fonts.values()].sort(
     (a, b) => byCodePoint(a.name, b.name) || byCodePoint(a.state, b.state),
   );
+}
+
+/** 和真引擎记下的一样：Code 128 没勾“显示可读文字”时不记这一项。 */
+function recordedParams<T extends ComponentValues>(type: string, params: T): T {
+  if (type !== 'code128' || params.extra?.showText !== false) return params;
+  const { showText: _off, ...rest } = params.extra;
+  const { extra: _extra, ...others } = params;
+  return (Object.keys(rest).length > 0 ? { ...others, extra: rest } : others) as T;
 }
 
 /** 和真引擎一样：条码只认 ASCII（文本什么字都行）；不合法时报 `E_COMP_INVALID`，`data.checks` 标出参数。 */

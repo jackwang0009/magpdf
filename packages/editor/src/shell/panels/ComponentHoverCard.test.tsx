@@ -166,6 +166,30 @@ describe('组件面板：悬停大图', () => {
     expect(cardName()).toBe(names.text);
   });
 
+  it('大图出着时按 Esc：只收大图，这一下不往外传（画布上选中的不动）', () => {
+    const outside = vi.fn();
+    window.addEventListener('keydown', outside);
+    try {
+      const view = render();
+      const escape = () =>
+        act(
+          () =>
+            void document.body.dispatchEvent(
+              new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+            ),
+        );
+      show(view, names.text);
+      escape();
+      expect(card()).toBeNull();
+      expect(outside).not.toHaveBeenCalled();
+      // 大图没出着时照常传出去
+      escape();
+      expect(outside).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener('keydown', outside);
+    }
+  });
+
   it('键盘焦点停在卡片上 600 ms 出，焦点走了就收；鼠标点出来的焦点不出', () => {
     const view = render();
     const text = button(view, names.text);

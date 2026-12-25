@@ -20,6 +20,7 @@ use magpdf_components::params::{self, MAX_BATCH};
 use magpdf_components::template::{self, Vars};
 use magpdf_content::PdfDocument;
 use magpdf_content::pdf::encode_flate;
+use magpdf_content::pdf::noprint::{self, NoPrintError};
 use magpdf_content::pdf::object::{PdfObject, PdfStreamRef};
 use magpdf_content::pdf::overlay::{MARK, OverlayLayerError, ROLE, register};
 use magpdf_content::pdf::pages::{Contents, walk_pages};
@@ -83,6 +84,9 @@ pub enum BatchError {
     /// 套打底图的图层没能登记进结果（[`register`]），说明是给开发看的。
     #[error("套打图层写不进文件：{0}")]
     Layers(#[from] OverlayLayerError),
+    /// 设为不打印的内容没能包进结果的图层（[`noprint`]），说明是给开发看的。
+    #[error("不打印的设置写不进文件：{0}")]
+    NoPrint(#[from] NoPrintError),
     #[error("已取消")]
     Cancelled,
 }
@@ -325,6 +329,8 @@ pub fn generate(
     // 内容组借页面资源、坏页要先补好（见 [`crate::prepare`]）；底图那一份用补好的同一份字节
     let src = crate::prepare::load(lib, std::sync::Arc::new(source), None)?;
     let source = src.shared_bytes().unwrap_or_default();
+    // 模板里有不打印的内容时，结果照样套上图层
+    let hides = noprint::mentioned(&source);
     let out = Document::create(lib)?;
     struct Prepared {
         width: f32,
@@ -463,11 +469,11 @@ pub fn generate(
         first = last;
     }
     let bytes = out.save_to_vec(SaveFlags::NO_INCREMENTAL)?;
-    Ok(Generated {
-        // 导入页面不带文档目录里的图层登记，套打底图要补上
-        bytes: register(&bytes)?.unwrap_or(bytes),
-        pages: out.page_count(),
-    })
+    let pages = out.page_count();
+    // 导入页面不带文档目录里的图层登记，套打底图、不打印的内容要补上
+    let bytes = register(&bytes)?.unwrap_or(bytes);
+    let bytes = crate::save::hide_in_new(bytes, pages, hides)?;
+    Ok(Generated { bytes, pages })
 }
 
 /// 第 `slot` 个组件的占位校验值：和真的一样长（32 个字节），以 `?` 开头，不会和真的混。

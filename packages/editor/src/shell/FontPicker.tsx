@@ -324,8 +324,17 @@ export function FontPicker({
               ref={popupRef}
               className="mg-font-popup"
               style={{ left: place.left, top: place.top, width: place.width }}
-              // 下拉里的按键只给下拉：不再传给外面的表单（回车会把表单里没写完的也提交了）
-              onKeyDown={(event) => event.stopPropagation()}
+              // 点下拉里不能聚焦的地方（边上、提示字），焦点落在下拉上，按键还归下拉管
+              tabIndex={-1}
+              // 下拉里的按键只给下拉：不再传给外面的表单（回车会把表单里没写完的也提交了）。搜索框里的 Esc
+              // 它自己处理；焦点落在下拉上时这里收
+              onKeyDown={(event) => {
+                event.stopPropagation();
+                if (event.key === 'Escape') {
+                  event.preventDefault();
+                  finish();
+                }
+              }}
               {...keep}
             >
               <input

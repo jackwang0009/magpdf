@@ -187,14 +187,28 @@ describe('EngineSession：改路径的样子', () => {
       params.map((p) => Object.keys(p).filter((k) => !['docId', 'baseVersion', 'ids'].includes(k))),
     ).toEqual([['stroke'], ['noFill'], ['lineWidth'], ['dash'], ['opacity']]);
     await expect(editor.readStyles!(['p0-1'])).resolves.toEqual([
-      { fill: null, stroke: '#1a6fd0', lineWidth: 2.5, dash: 'dotted', opacity: 0.4 },
+      {
+        fill: null,
+        stroke: '#1a6fd0',
+        lineWidth: 2.5,
+        dash: 'dotted',
+        opacity: 0.4,
+        blendMode: 'normal',
+      },
     ]);
     for (const _ of patches) {
       editor.undo();
       await flush();
     }
     await expect(editor.readStyles!(['p0-1'])).resolves.toEqual([
-      { fill: '#ff0000', stroke: '#000000', lineWidth: 1, dash: 'solid', opacity: 1 },
+      {
+        fill: '#ff0000',
+        stroke: '#000000',
+        lineWidth: 1,
+        dash: 'solid',
+        opacity: 1,
+        blendMode: 'normal',
+      },
     ]);
   });
 

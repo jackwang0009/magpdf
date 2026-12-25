@@ -128,7 +128,7 @@ try {
   const barcode = await waitFor('新放的条码被选中', () => selectedComponent(page), 5_000);
   assert.deepEqual(barcode.component, {
     kind: 'code128',
-    values: { content: 'SAMPLE-0001', size: 36 },
+    values: { content: 'SAMPLE-0001', size: 36, extra: { showText: false } },
   });
   assert.equal(barcode.added, true);
   assert.ok(

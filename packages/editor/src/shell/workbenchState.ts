@@ -18,7 +18,13 @@ import {
   STARTER_PANELS,
   isPanelId,
 } from '../workspace/workspaceTypes';
-import { clampSideWidths, cleanDockviewLayout, rightDockTopShare } from '../workspace/workspaces';
+import {
+  clampSideWidths,
+  cleanDockviewLayout,
+  panelTitle,
+  RIGHT_TOP_SHARE,
+  rightDockTopShare,
+} from '../workspace/workspaces';
 
 /**
  * 工作区布局在 dockview 上的操作：应用内置布局、取回当前布局。
@@ -77,15 +83,75 @@ export function applyWorkspace(
   // 空组在 closeEmptyGroups={false} 时不自动消失，只显示“没有打开的文档”水印
   const dockview = clampSideWidths(cleanDockviewLayout(layout.dockview));
   api.fromJSON(dockview);
+  preferDocuments(api);
   api.layout(width, height, true);
   ensureStrip(api);
   // 旧布局里可能还残留浮动工具栏面板（布局版本 2 之前）：丢弃它，工具栏现在在外壳顶部
   const legacyToolbar = api.getPanel(LEGACY_TOOLBAR_PANEL);
   if (legacyToolbar) api.removePanel(legacyToolbar);
   applySideWidths(api, layout, width, height);
+  // 旧的保存值里空着的侧边组藏起来（不然只显示“没有打开的文档”）
+  tidyEmptyGroups(api);
   const topShare = rightDockTopShare(dockview);
   sizeRightDock(api, topShare);
+  if (topShare === undefined) rightSplits.delete(api);
+  else rightSplits.set(api, topShare);
   return topShare;
+}
+
+/** 两侧的组：里面的面板关光了藏起来，组还留着，再打开时原地放回来。 */
+const SIDE_GROUPS: readonly string[] = [
+  COMPONENTS_GROUP,
+  RIGHT_TOP_GROUP_ID,
+  RIGHT_BOTTOM_GROUP_ID,
+  RIGHT_GROUP,
+];
+
+/** 右侧上下两组都开着时上面那组占的高度比例：藏起一组之前记下，再放出来时照它分。 */
+const rightSplits = new WeakMap<DockviewApi, number>();
+
+/**
+ * 面板关光了的组：两侧的组藏起来（地方让给文档区），拖出去另开的组拆掉。dockview 按 `closeEmptyGroups={false}`
+ * 留着空组，空着时只会显示“没有打开的文档”。全部面板收着时不动。
+ */
+export function tidyEmptyGroups(api: DockviewApi): void {
+  if (api.hasMaximizedGroup()) return;
+  const top = api.getGroup(RIGHT_TOP_GROUP_ID);
+  const bottom = api.getGroup(RIGHT_BOTTOM_GROUP_ID);
+  if (top && bottom && top.api.isVisible && bottom.api.isVisible && top.height > 0) {
+    if (top.panels.length === 0 || bottom.panels.length === 0) {
+      rightSplits.set(api, top.height / (top.height + bottom.height));
+    }
+  }
+  for (const group of [...api.groups]) {
+    if (group.id === DOCUMENTS_GROUP_ID || group.panels.length > 0) continue;
+    if (!SIDE_GROUPS.includes(group.id)) api.removeGroup(group);
+    else if (group.api.isVisible) group.api.setVisible(false);
+  }
+}
+
+/** 藏着的侧边组放出来；右侧上下两组都开着时按原来的比例分高度。 */
+export function revealGroup(api: DockviewApi, groupId: string): void {
+  const group = api.getGroup(groupId);
+  if (!group || group.api.isVisible) return;
+  group.api.setVisible(true);
+  if (groupId === RIGHT_TOP_GROUP_ID || groupId === RIGHT_BOTTOM_GROUP_ID) {
+    const top = api.getGroup(RIGHT_TOP_GROUP_ID);
+    if (top?.api.isVisible && api.getGroup(RIGHT_BOTTOM_GROUP_ID)?.api.isVisible) {
+      sizeRightDock(api, rightSplits.get(api) ?? RIGHT_TOP_SHARE);
+    }
+  }
+}
+
+/**
+ * 让文档区吸收宽度的变化：组件面板藏、放、折叠、展开，全部面板收起、放出来，窗口改大小时，两侧的宽度都不动。
+ * dockview 要分出去、收回来的地方按每个分组的 `priority` 决定先给谁（默认从最后一个起，右边那一列先变宽、变窄），
+ * 可它的分组没有设这一项的接口（`fromJSON` 不认叶子上的 `priority`），所以这里盖掉文档组这个只读属性。
+ */
+function preferDocuments(api: DockviewApi): void {
+  const documents = api.getGroup(DOCUMENTS_GROUP_ID);
+  if (!documents) return;
+  Object.defineProperty(documents, 'priority', { configurable: true, get: () => 'high' });
 }
 
 function sizeRightDock(api: DockviewApi, topShare: number | undefined): void {
@@ -112,19 +178,37 @@ function clampExpandedWidth(width: number): number {
   return Math.min(SIDE_PANEL_MAX_WIDTH, Math.max(SIDE_PANEL_MIN_WIDTH, width));
 }
 
-/** 组件面板展开时可拖动调整宽度，折叠时固定在图标条的宽度。 */
+/** 收起全部面板（Tab）：只留文档区；再放出来时各组回到原来的大小，本来藏着的照样藏着。 */
+export function setPanelsHidden(api: DockviewApi, hidden: boolean): void {
+  const documents = api.getGroup(DOCUMENTS_GROUP_ID);
+  if (!documents) return;
+  if (hidden) documents.api.maximize();
+  else if (api.hasMaximizedGroup()) api.exitMaximizedGroup();
+}
+
+/**
+ * 组件面板展开时可拖动调整宽度，折叠时固定在图标条的宽度；藏起来时整组不占地方。关掉了（点了标签上的“×”）
+ * 再要展开、折叠时放回左边那一组。
+ */
 export function sizeComponentsPanel(
   api: DockviewApi,
   mode: ComponentPanelMode,
   preferredWidth: number,
 ): void {
+  if (mode !== 'hidden' && !api.getPanel(COMPONENTS_PANEL)) addComponentsPanel(api);
   const group = api.getPanel(COMPONENTS_PANEL)?.group;
-  if (group?.id !== COMPONENTS_GROUP || mode === 'hidden') return;
+  if (group?.id !== COMPONENTS_GROUP) return;
+  const shown = mode !== 'hidden';
+  // 藏着的放出来时，dockview 按藏之前的宽度摆：还在展开的范围里就照它，不然用记下的
+  const revealed = shown && !group.api.isVisible;
+  if (group.api.isVisible !== shown) group.api.setVisible(shown);
+  if (!shown) return;
   const collapsed = mode === 'collapsed';
+  const kept = revealed && group.api.width >= SIDE_PANEL_MIN_WIDTH ? group.api.width : undefined;
   const width = collapsed
     ? ICON_STRIP_WIDTH
     : clampExpandedWidth(
-        preferredWidth <= ICON_STRIP_WIDTH ? COMPONENT_PANEL_WIDTH : preferredWidth,
+        kept ?? (preferredWidth <= ICON_STRIP_WIDTH ? COMPONENT_PANEL_WIDTH : preferredWidth),
       );
   group.header.hidden = collapsed;
   group.api.setConstraints({
@@ -166,19 +250,24 @@ function clampRecordedWidth(width: number | undefined, fallback: number): number
   return clampExpandedWidth(width);
 }
 
+/** 组件面板放回它那一组；那一组也没有了（存过又改坏了的布局）就在左边另开一组。 */
+function addComponentsPanel(api: DockviewApi): void {
+  const group = api.getGroup(COMPONENTS_GROUP);
+  const reference = group ?? api.groups[0];
+  if (!reference) return;
+  api.addPanel({
+    id: COMPONENTS_PANEL,
+    component: 'components',
+    title: panelTitle('components'),
+    position: group
+      ? { referenceGroup: group.id, direction: 'within' }
+      : { referenceGroup: reference.id, direction: 'left' as Direction },
+  });
+}
+
 function ensureStrip(api: DockviewApi): void {
-  // 内置布局自带组件面板组：没有的话说明是用户存过又改坏了的布局，补一个左侧停靠组
-  if (!api.getPanel(COMPONENTS_PANEL)) {
-    const reference = api.getGroup(COMPONENTS_GROUP) ?? api.groups[0];
-    if (reference) {
-      api.addPanel({
-        id: COMPONENTS_PANEL,
-        component: 'components',
-        title: '',
-        position: { referenceGroup: reference.id, direction: 'left' as Direction },
-      });
-    }
-  }
+  // 组件面板关掉了的、用户存过又改坏了的布局：补回来（藏没藏照记下的模式）
+  if (!api.getPanel(COMPONENTS_PANEL)) addComponentsPanel(api);
   if (api.getPanel(STRIP_PANEL)) return;
   // 图标条从文档区分出空间，避免新增面板时重新平均分配已保存的侧栏宽度。
   const documents = api.getGroup(DOCUMENTS_GROUP_ID);
@@ -216,7 +305,10 @@ export function captureWorkspace(
   }
   // 组的实际宽度：优先取实测包围盒；虚拟/测试环境里没有 DOM 时用工作区记录值兜底
   const widthOf = (group: string): number | undefined => {
-    const panel = api.getGroup(group) as { api?: { boundingBox?: Box } } | undefined;
+    const panel = api.getGroup(group) as
+      { api?: { boundingBox?: Box; isVisible?: boolean } } | undefined;
+    // 藏着的组（组件面板藏起来了、右侧面板关光了）包围盒宽 0：用布局里记的藏之前的宽度
+    if (panel?.api?.isVisible === false) return columnWidth(json, group);
     const box = panel?.api?.boundingBox;
     return box ? Math.round(box.width) : undefined;
   };
@@ -244,6 +336,16 @@ export function captureWorkspace(
     },
     collapsedPanels: [...collapsed],
   };
+}
+
+/** 序列化布局里某一组所在那一列的宽度（藏着的记的是藏之前的宽度）。只认根是横向分割的布局。 */
+function columnWidth(layout: SerializedDockview, groupId: string): number | undefined {
+  const root = layout.grid.root;
+  if (layout.grid.orientation === 'VERTICAL' || root.type !== 'branch') return undefined;
+  const column = (root.data as unknown as { size?: number }[]).find((node) =>
+    leafIds({ type: 'branch', data: [node] } as unknown as typeof root).includes(groupId),
+  );
+  return column?.size === undefined ? undefined : Math.round(column.size);
 }
 
 export function panelIdsOf(layout: SerializedDockview): PanelId[] {

@@ -51,6 +51,10 @@ export const zhCN = {
     preferences: '偏好设置…',
     freeTransform: '自由变换',
     duplicate: '复制对象',
+    /** 快捷键页的叫法；菜单上按选中的写后两句里的一句 */
+    togglePrint: '设为不打印 / 恢复打印',
+    setNoPrint: '设为不打印',
+    restorePrint: '恢复打印',
     group: '编组',
     ungroup: '取消编组',
     explodeForm: '拆开内容组',
@@ -99,9 +103,10 @@ export const zhCN = {
     workspace: '工作区',
     saveWorkspace: '存储工作区…',
     resetWorkspace: '重置工作区布局',
-    componentsPanel: '组件',
-    fontsPanel: '字体',
-    fillPanel: '填写',
+    hidePanels: '收起全部面板',
+    showPanels: '显示全部面板',
+    /** 偏好设置快捷键列表里“收起全部面板”这条命令的名字 */
+    togglePanels: '收起、显示全部面板',
     manual: '用户手册',
     diagnostics: '导出诊断包…',
     about: '关于 MagPDF',
@@ -141,6 +146,15 @@ export const zhCN = {
     },
     search: '搜索命令或按键',
     resetAll: '全部恢复默认',
+    allDefault: '现在都是默认的',
+    import: '导入…',
+    export: '导出…',
+    /** 导入：文件里能用的换掉对话框里的，点“确定”才生效 */
+    imported: '已导入 {n} 条，点“确定”生效',
+    importedSome: '已导入 {n} 条，{m} 条用不了，没有导入',
+    importFailed: '没能导入：{reason}',
+    exported: '已导出到 {path}',
+    exportFailed: '没能导出：{reason}',
     add: '添加',
     addName: '给“{name}”添加快捷键',
     remove: '去掉',
@@ -202,6 +216,7 @@ export const zhCN = {
     selectionW: '选区 W',
     selectionH: '选区 H',
     zoomLevel: '缩放比例',
+    openFirst: '先打开一份文档',
     actualSize: '100%',
     fitPage: '适合页面',
     zoomIn: '放大',
@@ -316,6 +331,9 @@ export const zhCN = {
     },
     shortcutsTooMany: '自定义快捷键的记录太多或格式不对',
     /** “常规”页 */
+    unit: '单位',
+    units: { mm: '毫米（mm）', pt: '点（pt）', px: '像素（px，1/96 英寸）' },
+    startPage: '没有打开文档时显示启动页',
     theme: '界面灰度',
     themes: { 'dark-1': '最深', 'dark-2': '深（默认）', 'dark-3': '中', 'dark-4': '浅' },
     themeHint: '点一下整个界面马上换过来看；点“确定”保存，点“取消”换回去。',
@@ -505,6 +523,7 @@ export const zhCN = {
     rangeSelected: '选中的页（{n} 页）',
     /** 页面面板里什么也没选：选项还在，灰着，不写页数 */
     rangeSelectedNone: '选中的页',
+    selectedNeedsTwo: '先在页面面板里选中两页以上',
     rangeCustom: '页码',
     rangeInput: '要打印的页码',
     rangePlaceholder: '如 1-3, 6',
@@ -512,6 +531,10 @@ export const zhCN = {
     rangeCountCopies: '共打印 {n} 页，{copies} 份',
     copies: '份数',
     collate: '逐份打印',
+    collateNeedsCopies: '打两份以上才用得着逐份',
+    noCollate: '这台打印机不支持逐份打印',
+    noDuplex: '这台打印机不支持双面打印',
+    noColor: '这台打印机只能打黑白',
     scale: '缩放',
     scaleModes: {
       actual: '实际大小',
@@ -526,8 +549,10 @@ export const zhCN = {
     duplexModes: { none: '单面', long: '长边翻转', short: '短边翻转' },
     color: '颜色',
     colorModes: { color: '彩色', gray: '灰度' },
-    annotations: '批注',
-    annotationModes: { docAndAnnots: '文档和批注', docOnly: '仅文档' },
+    content: '内容',
+    contentModes: { docAndAnnots: '文档和批注', docOnly: '仅文档', formsOnly: '仅表单域内容' },
+    /** 没有表单域的文档，“仅表单域内容”灰着时悬停写的 */
+    noFormFields: '这份文档里没有表单域',
     advanced: '高级：作为图像打印、打印偏移（当前 {x}, {y} mm）',
     asImage: '作为图像打印',
     asImageHint: '个别打印机驱动打出来的内容不对时再选，速度慢、数据量大。',
@@ -576,6 +601,8 @@ export const zhCN = {
     clippedOutsideNote: '有内容超出了纸张，会被裁掉。',
     /** 要打的页上有图层面板里隐藏的对象时，预览下面的一行 */
     hiddenObjects: '有 {n} 个隐藏的对象不会打印',
+    /** 要打的页上有设为不打印的对象时，预览下面的一行 */
+    noPrintObjects: '有 {n} 个设为不打印的对象',
     sizeMismatch: '页面为 {pw}×{ph} mm，纸张为 {w}×{h} mm。',
     needShrink: '需要缩小到 {percent}% 才能完整打印。',
     useShrink: '改为“缩小过大的页面”',
@@ -594,6 +621,8 @@ export const zhCN = {
     unavailable: '当前文档暂时不能打印',
     running: '打印 {done}/{total}',
     done: '已发送到打印机，共 {n} 页',
+    /** 打到文件的打印机（Microsoft Print to PDF 之类）做完了，`{file}` 是写出来的文件名；旁边有“打开文件夹” */
+    printedToFile: '已打印到“{file}”，共 {n} 页',
     cancelled: '已取消打印',
     failed: '打印没有完成：{reason}',
   },
@@ -816,6 +845,7 @@ export const zhCN = {
       heightName: '高度',
       unit: 'mm',
       orientation: '方向',
+      customOnly: '尺寸选“自定义”才能填',
       portrait: '纵向',
       landscape: '横向',
       pages: '页数',
@@ -1298,7 +1328,7 @@ export const zhCN = {
     imageOpacityRange: '不透明度要在 30%–100% 之间',
     noSelection: '未选中对象',
     multiSelection: '已选 {n} 个对象',
-    transform: '变换',
+    transform: '变换（{unit}）',
     rotation: '旋转',
     rotateHint: '输入角度回车，绕对象中心再转这么多（顺时针为正）',
     skew: '斜切',
@@ -1393,6 +1423,7 @@ export const zhCN = {
     trackingUnit: '‰',
     trackingRange: '字距要是 {min} 到 {max} 之间的整数',
     trackingTextObject: '原有文字的字距暂时不能改',
+    noFillColor: '这段文字没有填充颜色',
     color: '颜色',
     newTextNote: '点空白处新建文字时用这个样式',
     /** 选的字体里缺字，这些字换了别的字体画 */
@@ -1475,6 +1506,8 @@ export const zhCN = {
     filterPlaceholder: '筛选图层',
     noMatch: '这一页没有对得上的对象',
     objectCount: '{n} 个对象',
+    paragraph: '文字段落',
+    autoRow: '这一行是自动归在一起的，不是编组',
     deleteSelection: '删除列表中选中的图层',
     /** 图层面板每一行前面的两个开关 */
     hide: '隐藏',
@@ -1503,6 +1536,15 @@ export const zhCN = {
     delete: '删除',
   },
   /** 编组、改名、锁定（《交互设计》2.1、5.2）：做不了的原因、结果 */
+  /** 设为不打印、恢复打印（见 `store/noPrint`） */
+  noPrint: {
+    unsupported: '这份文档不能设为不打印',
+    backdrop: '套打底图本来就不打印',
+    ocrText: '识别出的文字层不能设为不打印',
+    overlayOnly: '这一页只能添加内容，原有的对象不能设为不打印',
+    done: '设为不打印 {n} 个对象，打印时不输出',
+    restored: '恢复打印 {n} 个对象',
+  },
   grouping: {
     nothingSelected: '先选中对象',
     unsupported: '这份文档不能编组',
@@ -1529,6 +1571,11 @@ export const zhCN = {
     unlockOverlayOnly: '这一页只能添加内容，文件里锁着的解不开',
     lockedSelection: '选中的对象里有锁定的，不能移动、删除',
     lockedProperties: '对象锁定着：位置、大小、外观改不了，先解锁',
+  },
+  /** “删除”灰着时的原因（锁定的另用 `grouping.lockedSelection`） */
+  deleteBlocked: {
+    overlayOnly: '这一页只能添加内容，原有的对象不能删除',
+    hidden: '选中的对象里有隐藏着的，先显示出来才能删',
   },
   /** 自由变换、翻转旋转、精确数值、对齐分布（《用户手册》5.2） */
   transform: {
@@ -1730,19 +1777,19 @@ export const zhCN = {
     guides: '参考线',
     grid: '网格',
   },
-  /** 拖动时光标旁的数（mm，两位小数） */
+  /** 拖动时光标旁的数（按偏好设置的单位 `{unit}`） */
   measure: {
-    move: 'ΔX {x} mm  ΔY {y} mm',
-    size: 'W {w} mm  H {h} mm',
-    guideX: 'X {v} mm',
-    guideY: 'Y {v} mm',
+    move: 'ΔX {x} {unit}  ΔY {y} {unit}',
+    size: 'W {w} {unit}  H {h} {unit}',
+    guideX: 'X {v} {unit}',
+    guideY: 'Y {v} {unit}',
   },
   /** 双击参考线弹的框（《交互设计》8） */
   guideDialog: {
     title: '参考线位置',
     x: '离页面左边',
     y: '离页面上边',
-    range: '位置要在 0 到 {max} mm 之间',
+    range: '位置要在 0 到 {max} {unit} 之间',
     invalid: '看不懂这个数，写数字或算式，比如 100 或 210/2',
     ok: '确定',
     cancel: '取消',
@@ -1861,6 +1908,9 @@ export const zhCN = {
     group: '编组 {n} 个对象',
     ungroup: '取消编组',
     rename: '改名',
+    /** 和引擎记的一样 */
+    noPrint: '设为不打印',
+    restorePrint: '恢复打印',
     /** 和“对象”菜单的叫法一样 */
     reorder: {
       forward: '上移一层',
@@ -1872,6 +1922,11 @@ export const zhCN = {
     },
     /** 历史记录面板：悬停在一条上的说明 */
     jumpTo: '回到“{label}”之后的样子',
+  },
+  /** 调整层级时已经到头了，什么也没挪 */
+  zOrder: {
+    atTop: '已经在最上面了',
+    atBottom: '已经在最下面了',
   },
   /** 导航器面板（方案 8.5） */
   navigator: {
@@ -1890,7 +1945,8 @@ export const zhCN = {
     sources: { fill: '填充色', stroke: '描边色', pixel: '看到的颜色' },
     unreadable: '读不出来',
     rgb: 'RGB {values}（{hex}）',
-    length: '{mm} mm · {pt} pt',
+    /** 第一个数按偏好设置的单位；单位就是 pt 时只写 pt 一个 */
+    length: '{value} {unit} · {pt} pt',
     object: '选中的对象',
     noSelection: '没有选中对象',
     count: '个数',
@@ -1910,15 +1966,20 @@ export const zhCN = {
     resolution: '分辨率',
     dpi: '{n} dpi',
     group: '编组',
-    layerName: '所在图层',
-    layer: '第 {page} 页，从上往下第 {n} 个（共 {count} 个）',
-    backdropLayer: '第 {page} 页的不打印图层（套打底图）',
+    /** 对象所在的 PDF 图层（可选内容组）的名字，在图层里才有这一行 */
+    pdfLayer: '图层',
+    /** 设为不打印的对象才有这一行 */
+    printing: '打印',
+    notPrinted: '不打印',
+    stacking: '叠放次序',
+    stackingPosition: '从下往上第 {n} 个，共 {count} 个',
+    stackingBackdrop: '最下面（套打底图，不打印）',
     /** “页面”那一节（当前页） */
     pageSection: '页面',
     pageNumber: '页码',
     pageOf: '第 {n} 页，共 {total} 页',
     pageSize: '尺寸',
-    pageSizeValue: '{w} × {h} mm · {wpt} × {hpt} pt',
+    pageSizeValue: '{w} × {h} {unit} · {wpt} × {hpt} pt',
     pagePaper: '{size}（{paper}）',
     rotation: '旋转',
     degrees: '{n}°',
@@ -1946,6 +2007,9 @@ export const zhCN = {
   /** 启动页和最近打开的文档（《交互设计》6.1） */
   start: {
     dropHint: '也可以把 PDF 拖进来',
+    /** 关掉了启动页时文档区的那一行；`{key}` 是“打开…”现在的快捷键 */
+    hiddenHint: '把 PDF 拖进来，或者按 {key} 打开',
+    hiddenHintNoKey: '把 PDF 拖进来，或者用「文件 → 打开…」打开',
     recentTitle: '最近打开的文档',
     clear: '清空列表',
     remove: '从列表里去掉',
@@ -1967,6 +2031,8 @@ export const zhCN = {
     noFill: '无填充',
     noStroke: '无描边',
     needPaint: '填充和描边至少要留一样',
+    /** 没有描边时线宽、线型灰着的原因 */
+    strokeFirst: '先给描边选一种颜色',
     /** 选项栏里的线宽 */
     thickness: '粗细',
     lineWidth: '线宽',
@@ -1978,6 +2044,36 @@ export const zhCN = {
     radiusRange: '圆角半径要在 0–{max} mm 之间',
     opacity: '不透明度',
     opacityRange: '不透明度要在 0%–100% 之间',
+  },
+  /** 属性面板的混合模式，分组和叫法照 Photoshop */
+  blendModes: {
+    label: '混合模式',
+    mixed: '（多种）',
+    groups: {
+      darken: '变暗组',
+      lighten: '变亮组',
+      contrast: '对比组',
+      difference: '差值组',
+      color: '颜色组',
+    },
+    names: {
+      normal: '正常',
+      multiply: '正片叠底',
+      screen: '滤色',
+      overlay: '叠加',
+      darken: '变暗',
+      lighten: '变亮',
+      colorDodge: '颜色减淡',
+      colorBurn: '颜色加深',
+      hardLight: '强光',
+      softLight: '柔光',
+      difference: '差值',
+      exclusion: '排除',
+      hue: '色相',
+      saturation: '饱和度',
+      color: '颜色',
+      luminosity: '明度',
+    },
   },
   /** 颜色面板（面板 id 是 swatches）和吸管 */
   colors: {
@@ -2054,9 +2150,9 @@ export const zhCN = {
   status: {
     largeDocument: '300 页测试文档',
     page: '第 {n}/{total} 页',
-    pageSize: '{w}×{h} mm',
-    pageSizeNamed: '{name} {w}×{h} mm',
-    pointer: 'X {x}  Y {y} mm',
+    pageSize: '{w}×{h} {unit}',
+    pageSizeNamed: '{name} {w}×{h} {unit}',
+    pointer: 'X {x}  Y {y} {unit}',
     selectionOne: '已选 1 个{type}',
     selectionOneComponent: '已选 1 个组件（{kind}）',
     selectionMany: '已选 {n} 个对象',
@@ -2125,6 +2221,8 @@ export const zhCN = {
     pageUnavailable: '这一页现在读不了，可能文档已经关闭或页面被删了',
     saved: '已保存“{name}”',
     savedWithLayers: '已保存“{name}”，{n} 页扫描页写入了识别文字层',
+    /** 带无障碍标签的文档改过以后第一次存成了，`{saved}` 是上面几句之一（优化保存是它的那一句） */
+    savedTagged: '{saved}。这份文档带无障碍标签，改动过的地方标签可能不完整',
     /** 保存时有扫描页连添加都不行、文字层没写进去：`saved` 是上面两句之一，`skipped` 是下面识别那组里的一句 */
     savedLayersSkipped: '{saved}。{skipped}',
     saveFailed: '无法保存“{name}”：{reason}',

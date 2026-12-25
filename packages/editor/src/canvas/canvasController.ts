@@ -70,12 +70,9 @@ import type { TextStyle } from '../document/textStyle';
 import type { DocumentSnapshot, PageObject, PageSnapshot } from '../document/types';
 import type { ZOrderOp } from '../document/zOrder';
 import {
-  MM_PER_INCH,
-  PT_PER_INCH,
   distance,
   inflateRect,
   intersectRect,
-  ptToMm,
   rectContainsPoint,
   rectFromPoints,
   translateRect,
@@ -98,6 +95,7 @@ import type { DocumentState, EditorState, EditorStore, Placement } from '../stor
 import { explodableSelection, explodeForm } from '../store/formExplode';
 import { dissolveComponents } from '../store/dissolve';
 import { groupSelection, ungroupSelection } from '../store/grouping';
+import { toggleNoPrint } from '../store/noPrint';
 import { numberAt, numberHint, shownNumbers } from '../store/numberCheck';
 import {
   addBlockedByPage,
@@ -126,6 +124,7 @@ import type { CommandId } from '../tools/shortcuts';
 import { isActionTarget, isTextInputTarget } from '../tools/shortcuts';
 import { ToolManager } from '../tools/toolManager';
 import type { ToolId } from '../tools/tools';
+import { PT_PER_UNIT, lengthNumber, lengthWithUnit } from '../units';
 import {
   hitFrame,
   screenHandles,
@@ -322,6 +321,10 @@ export class CanvasController {
   private cursor = '';
   /** 上一次从 store 同步过来的选区，用来判断是否要丢掉工具内部的选区覆盖值 */
   private knownSelection: readonly string[] | null = null;
+  /** 画布上一帧看到的当前页；和这一帧不一样就是翻页了 */
+  private seenPage: number | null = null;
+  /** 页数比上一帧多了（撤销删页、插页）：下一帧查一下页面面板里选着的那一页看不看得见 */
+  private pagesAdded = false;
   /** `toolPages` 的缓存 */
   private toolPagesCache: {
     readonly snapshot: DocumentSnapshot;
@@ -1104,6 +1107,9 @@ export class CanvasController {
       case 'object.ungroup':
         this.groupOrUngroup(command);
         return true;
+      case 'object.togglePrint':
+        this.toggleSelectionNoPrint();
+        return true;
       default: {
         // Esc 先结束填写顺序
         if (command === 'edit.deselect' && this.document?.tabOrder) {
@@ -1115,7 +1121,7 @@ export class CanvasController {
             this.sayLocked(command);
           }
           // 取消选择连进到的编组一起出来
-          if (command === 'edit.deselect' && this.selecting) {
+          if (command === 'edit.deselect' && this.idle) {
             this.store.getState().setGroupScope(this.documentId, null);
           }
           this.applyEffects(this.tools.command(command, this.toolContext()));
@@ -1165,6 +1171,17 @@ export class CanvasController {
     );
   }
 
+  /** 手上没有正在做的手势。删除、全选、取消选择换着别的工具时照样做（见各工具的 `command`）。 */
+  private get idle(): boolean {
+    return this.tools.stateOf<{ kind: string }>(this.tools.effective).kind === 'idle';
+  }
+
+  private toggleSelectionNoPrint(): void {
+    if (!this.document || this.transforming) return;
+    this.commitTextEdit();
+    toggleNoPrint(this.store, this.documentId, this.document?.selection ?? [], this.editor);
+  }
+
   private groupOrUngroup(command: 'object.group' | 'object.ungroup'): void {
     const doc = this.document;
     if (!doc || this.transforming) return;
@@ -1178,7 +1195,7 @@ export class CanvasController {
    */
   private sayLocked(command: CommandId): void {
     const doc = this.document;
-    if (!doc || !this.selecting || doc.selection.length === 0) return;
+    if (!doc || !this.idle || doc.selection.length === 0) return;
     const restricted = command === 'edit.delete' ? null : documentRestriction(doc, 'modify');
     if (restricted !== null) {
       this.store.getState().setStatusMessage(restricted, 'warning');
@@ -1448,6 +1465,8 @@ export class CanvasController {
     if (state.shapeSettings !== previous.shapeSettings) this.invalidate();
     // 界面灰度换了（偏好设置里试看的也算）：画布外的底色、标尺按新的画
     if (shownTheme(state) !== shownTheme(previous)) this.invalidate();
+    // 单位换了：标尺、标注按新的写
+    if (state.settings.unit !== previous.settings.unit) this.invalidate();
     if (state.showFrameStats !== previous.showFrameStats) {
       this.stats.reset();
       this.lastStatsPush = 0;
@@ -1496,6 +1515,7 @@ export class CanvasController {
   private onSnapshotChange(snapshot: DocumentSnapshot): void {
     const previous = this.snapshot;
     this.snapshot = snapshot;
+    if (previous && snapshot.pages.length > previous.pages.length) this.pagesAdded = true;
     if (
       !previous ||
       previous.pages.length !== snapshot.pages.length ||
@@ -1662,7 +1682,7 @@ export class CanvasController {
       devicePixelRatio: this.dpr,
       rulers: state.showRulers,
       rulerOrigin: origin,
-      pxPerMm: (cssPxPerPt(view.zoom) * PT_PER_INCH) / MM_PER_INCH,
+      pxPerUnit: cssPxPerPt(view.zoom) * PT_PER_UNIT[state.settings.unit],
       pointer: this.hoverScreen,
       pages: pageRects.map((r) => docRectToScreen(view, r)),
       ocrMatches: ocr.matches,
@@ -2178,8 +2198,32 @@ export class CanvasController {
     const yMax = view.y + this.viewport.height / cssPxPerPt(view.zoom);
     const page = this.layout.dominantPage(view.y, yMax);
     const doc = this.document;
-    if (doc && doc.currentPage !== page)
-      this.store.getState().setCurrentPage(this.documentId, page);
+    if (!doc) return;
+    // 和画布上一帧看到的比：缩略图、条码问题清单那样先改了当前页再滚过去的，也算翻页
+    const turned = page !== this.seenPage;
+    this.seenPage = page;
+    if (doc.currentPage !== page) this.store.getState().setCurrentPage(this.documentId, page);
+    if (turned || this.pagesAdded) this.dropUnseenPageSelection();
+    this.pagesAdded = false;
+  }
+
+  /**
+   * 页面面板里只选着一页、那一页在视口里已经一点都看不见了，就清掉（回到“没选过就是当前页”）：不然翻到别处以后
+   * “页面”菜单改的是看不见的页。选了两页以上的不动；只改选中、没翻页的（缩略图上右键、拖动）也不动。
+   */
+  private dropUnseenPageSelection(): void {
+    const selected = this.document?.pageSelection;
+    const viewport = this.viewport;
+    if (selected?.length !== 1 || viewport.width <= 0 || viewport.height <= 0) return;
+    const view = this.view;
+    const scale = cssPxPerPt(view.zoom);
+    const page = this.layout.pageRect(selected[0]!);
+    const seen =
+      page.x < view.x + viewport.width / scale &&
+      page.x + page.width > view.x &&
+      page.y < view.y + viewport.height / scale &&
+      page.y + page.height > view.y;
+    if (!seen) this.store.getState().setPageSelection(this.documentId, []);
   }
 
   // ---------- 事件 ----------
@@ -3331,6 +3375,7 @@ export class CanvasController {
 
   /** 吸住时的对齐线、等距标注（屏幕坐标）。 */
   private snapMarks(view: ViewState): { lines: ScreenLine[]; gaps: GapMark[] } {
+    const unit = this.store.getState().settings.unit;
     const feedback = this.overlay?.snap ?? this.transformHint?.snap;
     if (!feedback) return { lines: [], gaps: [] };
     const lines = feedback.lines.map(({ axis, at, from, to }) =>
@@ -3347,7 +3392,7 @@ export class CanvasController {
         from: axis === 'x' ? start.x : start.y,
         to: axis === 'x' ? end.x : end.y,
         cross: axis === 'x' ? start.y : start.x,
-        label: `${millimeters(to - from)} mm`,
+        label: lengthWithUnit(to - from, unit),
       };
     });
     return { lines, gaps };
@@ -3357,21 +3402,20 @@ export class CanvasController {
   private measureMark(): { at: Point; text: string } | null {
     const at = this.hoverScreen;
     if (!at) return null;
+    const unit = this.store.getState().settings.unit;
+    const number = (pt: number) => lengthNumber(pt, unit);
     const drag = this.guideDrag;
     if (drag) {
       if (!drag.moved || !drag.at) return null;
       const label = drag.axis === 'x' ? t.measure.guideX : t.measure.guideY;
-      return { at, text: format(label, { v: millimeters(drag.at.position) }) };
+      return { at, text: format(label, { v: number(drag.at.position), unit }) };
     }
     const measure = this.overlay?.measure ?? this.transformHint?.measure;
     if (!measure) return null;
     const text =
       measure.kind === 'move'
-        ? format(t.measure.move, { x: millimeters(measure.dx), y: millimeters(measure.dy) })
-        : format(t.measure.size, {
-            w: millimeters(measure.width),
-            h: millimeters(measure.height),
-          });
+        ? format(t.measure.move, { x: number(measure.dx), y: number(measure.dy), unit })
+        : format(t.measure.size, { w: number(measure.width), h: number(measure.height), unit });
     return { at, text };
   }
 
@@ -4130,12 +4174,6 @@ function orderState(page: PageSnapshot): {
     frozen: new Set(originals.map((o) => o.id)),
     numbered: originals.some((o) => o.component!.field?.tab !== undefined),
   };
-}
-
-/** 标注里的长度：mm，两位小数；舍到零的极小负数不写成“-0.00”。 */
-function millimeters(pt: number): string {
-  const text = ptToMm(pt).toFixed(2);
-  return text === '-0.00' ? '0.00' : text;
 }
 
 /** 引擎拒绝的原因（可以直接显示）。 */

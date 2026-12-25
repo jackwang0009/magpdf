@@ -194,6 +194,18 @@ describe('属性面板：位置和大小', () => {
     expect(field(view, t.options.h).value).toBe('25.40');
   });
 
+  it('长度的单位写在“变换”的标题里，换了单位跟着换（框里只放数，窄面板里才放得下）', () => {
+    addRect();
+    const view = render();
+    const title = () =>
+      view.querySelector('.mg-transform-grid')!.closest('section')!.querySelector('h3')!;
+    expect(title().textContent).toBe('变换（mm）');
+    const before = editorStore.getState().settings;
+    act(() => editorStore.getState().setSettings({ ...before, unit: 'pt' }));
+    expect(title().textContent).toBe('变换（pt）');
+    act(() => editorStore.getState().setSettings(before));
+  });
+
   it('组件的宽、高不能直接改；只能叠加内容的页上原有的对象什么都不能改', () => {
     act(() => editorStore.getState().placeComponent('props-doc', 0, 'code128', { x: 30, y: 40 }));
     let view = render();

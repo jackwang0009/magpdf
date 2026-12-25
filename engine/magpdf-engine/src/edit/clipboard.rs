@@ -30,6 +30,7 @@ use magpdf_content::content::parser::{Element, StreamParser, name_decode};
 use magpdf_content::map::ops::{OpDiff, compare_pages};
 use magpdf_content::map::{DocResources, MappedObject, PageMap, map_content, map_page};
 use magpdf_content::pdf::closure::{Closure, Limits};
+use magpdf_content::pdf::noprint;
 use magpdf_content::pdf::object::{PdfDict, PdfObject, PdfStreamRef, encode_name};
 use magpdf_content::pdf::pages::{PageInfo, walk_pages};
 use magpdf_content::pdf::writer::IncrementalWriter;
@@ -38,7 +39,7 @@ use pdfium_sys::{
     PageGeometry, PageObject, Rect, RenderOptions, SaveFlags, render_with_matrix,
 };
 
-use super::grouping::{GROUP_MARK, complete_groups, paste_marks};
+use super::grouping::{GROUP_MARK, complete_groups, drop_print_layer, paste_marks};
 use super::repaint::{painted_keys, same_color};
 use super::{
     Atom, Change, ChangeLog, EditError, Groups, KEPT_PAGES, Labels, Meta, ObjectId, PageView,
@@ -181,6 +182,7 @@ impl Session<'_> {
                 let labels = Labels {
                     meta: &Meta::read(&object),
                     groups: &Groups::default(),
+                    layers: None,
                 };
                 let shown = summary(id, z, &object, &view, false, &mut clips, labels)
                     .bounds
@@ -358,6 +360,9 @@ impl Session<'_> {
         // 名字带上，锁不带；整组复制的编成新的一组
         let target = page_metas(&self.doc.keep_page(page)?);
         paste_marks(&self.doc, &objects, &clip.groups, &target)?;
+        let hidden = objects
+            .iter()
+            .any(|object| Meta::read(&object.as_object()).no_print);
 
         let follow = match &clip.serial {
             Some(vars) => self.follow_serial(page, None, vars)?,
@@ -408,6 +413,9 @@ impl Session<'_> {
             return done.map(|_| None);
         }
         self.reload(page);
+        if hidden {
+            self.hides_on(page);
+        }
         self.stamp(&regenerated);
         // 资源是按份复制过来的，存盘时把内容相同的并起来
         self.copied_resources = true;
@@ -499,10 +507,12 @@ fn extract(lib: &Library, page: &[u8], keep: &[usize], total: usize) -> Result<V
         let mut removed = 0;
         for z in 0..total {
             if kept.next_if_eq(&z).is_some() {
-                page_obj
+                let object = page_obj
                     .object(z - removed)
-                    .ok_or(pdfium_sys::Error::PageObject)?
-                    .mark_modified()?;
+                    .ok_or(pdfium_sys::Error::PageObject)?;
+                // 不打印图层按页面资源名字引用，粘到别处就指不到了：去掉，私有记号照旧
+                drop_print_layer(&doc, &object)?;
+                object.mark_modified()?;
             } else {
                 drop(page_obj.detach_at(z - removed)?);
                 removed += 1;
@@ -1036,6 +1046,14 @@ fn is_layer(pdf: &PdfDocument, value: &PdfObject) -> bool {
         .is_some_and(|kind| kind == b"OCG" || kind == b"OCMD")
 }
 
+/// 是不是本软件的不打印图层：它跟着私有记号走，写文件时重新接上，不算对象自带的图层设置。
+fn is_print_group(pdf: &PdfDocument, value: &PdfObject) -> bool {
+    pdf.resolve(Some(value))
+        .as_ref()
+        .and_then(PdfObject::as_dict)
+        .is_some_and(|dict| dict.get(noprint::GROUP.as_bytes()).is_some())
+}
+
 /// 内容流里 `/OC /名字 BDC` 的名字：在流里的位置和解码后的名字。内联图像的数据跳过。
 fn layer_references(map: &PageMap) -> Vec<(Range<usize>, Vec<u8>)> {
     let mut parser = StreamParser::new(&map.content.data);
@@ -1100,8 +1118,11 @@ fn has_own_layers(pdf: &PdfDocument, resources: Option<&PdfDict>) -> bool {
     let mut on_page = true;
     while let Some(resources) = queue.pop() {
         if !on_page
-            && properties(pdf, Some(&resources))
-                .is_some_and(|entries| entries.iter().any(|(_, value)| is_layer(pdf, value)))
+            && properties(pdf, Some(&resources)).is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|(_, value)| is_layer(pdf, value) && !is_print_group(pdf, value))
+            })
         {
             return true;
         }
@@ -1307,7 +1328,7 @@ fn moved_patterns(
 }
 
 /// 去掉图层以后的单页文件：图像、表单字典上的 `/OC` 去掉，图层字典（`OCG`、`OCMD`）换成一个没有默认状态的组——
-/// 查看、打印都显示。
+/// 查看、打印都显示。本软件的不打印图层照旧（查看时本来就显示，打印时该不显示）。
 fn without_layers(data: &Arc<Vec<u8>>) -> Result<Arc<Vec<u8>>> {
     let pdf = PdfDocument::load_shared(Arc::clone(data)).map_err(|_| changed())?;
     let mut writer = IncrementalWriter::new(&pdf);
@@ -1348,7 +1369,7 @@ fn drop_layers(object: &mut PdfObject, depth: usize) -> bool {
         _ => return false,
     };
     let kind = dict.get(b"Type").and_then(PdfObject::as_name);
-    if matches!(kind, Some(b"OCG" | b"OCMD")) {
+    if matches!(kind, Some(b"OCG" | b"OCMD")) && dict.get(noprint::GROUP.as_bytes()).is_none() {
         *dict = PdfDict::from_entries([
             (b"Type".to_vec(), PdfObject::Name(b"OCG".to_vec())),
             (b"Name".to_vec(), PdfObject::Str(b"MagPDF".to_vec())),

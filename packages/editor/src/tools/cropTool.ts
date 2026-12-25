@@ -5,6 +5,7 @@ import type { Point, Rect } from '../geometry';
 import { documentRestriction } from '../store/pageAccess';
 import { transition } from './machine';
 import type { ToolContext, ToolEffect, ToolMachine } from './machine';
+import { selectionEffects } from './selectTool';
 
 /**
  * 裁剪工具（C）：在一页上拖出一个框，松开后这一页只留框里的部分（改页面的可见区域，内容不动，可以撤销）。
@@ -136,6 +137,8 @@ export const cropTool: ToolMachine<CropState> = {
         );
       }
       case 'command':
+        if (state.kind === 'idle') return { state, effects: selectionEffects(event, ctx) };
+        // 按着、拖着裁剪框时：Esc 放弃这个框
         if (event.command !== 'edit.deselect') return transition(state);
         return state.kind === 'dragging'
           ? transition(idle, { type: 'overlay', overlay: null })

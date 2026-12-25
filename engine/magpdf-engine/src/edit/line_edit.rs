@@ -149,7 +149,7 @@ impl Session<'_> {
         }
         if text.chars().any(char::is_control) {
             return Err(EditError::Text(
-                "原型只改一行字，不能有换行这类控制字符".to_owned(),
+                "一次只能改一行字，不能有换行这类控制字符".to_owned(),
             ));
         }
         self.doc.release_pages(KEPT_PAGES);

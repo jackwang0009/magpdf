@@ -33,6 +33,8 @@ export interface StyleNumberFieldProps {
   /** 输入框后面的单位 */
   readonly unit?: string;
   readonly disabled?: boolean;
+  /** 灰着的原因（悬停和读屏） */
+  readonly disabledReason?: string | undefined;
   /** 写的数在范围里就立刻生效（新建文字的样式）；否则回车或离开输入框时才生效 */
   readonly live?: boolean;
   readonly keepsTextEdit?: boolean;
@@ -54,6 +56,7 @@ export function StyleNumberField({
   step,
   unit,
   disabled = false,
+  disabledReason,
   live = false,
   keepsTextEdit = false,
   validate,
@@ -104,7 +107,7 @@ export function StyleNumberField({
           className={`mg-input${error ? ' mg-bad' : ''}`}
           aria-label={label}
           aria-invalid={error ? true : undefined}
-          title={error ?? undefined}
+          title={error ?? (disabled ? disabledReason : undefined)}
           value={shown}
           inputMode="decimal"
           spellCheck={false}
@@ -136,6 +139,8 @@ export interface ColorInputProps {
   /** `#rrggbb`；读不到（没有填充色）时是空字符串 */
   readonly value: string;
   readonly disabled?: boolean;
+  /** 灰着的原因（悬停和读屏） */
+  readonly disabledReason?: string | undefined;
   readonly keepsTextEdit?: boolean;
   readonly onCommit: (color: string) => void;
   readonly onFinish?: () => void;
@@ -147,6 +152,7 @@ export function ColorInput({
   id,
   value,
   disabled = false,
+  disabledReason,
   keepsTextEdit = false,
   onCommit,
   onFinish,
@@ -187,7 +193,7 @@ export function ColorInput({
           className={`mg-input mg-mono${bad ? ' mg-bad' : ''}`}
           aria-label={label}
           aria-invalid={bad ? true : undefined}
-          title={bad ? t.properties.colorInvalid : undefined}
+          title={bad ? t.properties.colorInvalid : disabled ? disabledReason : undefined}
           value={shown}
           spellCheck={false}
           disabled={disabled}
@@ -218,6 +224,7 @@ export interface PaintFieldProps {
   /** 再去掉这一样，填充、描边就都没了 */
   readonly noneDisabled: boolean;
   readonly disabled?: boolean;
+  readonly disabledReason?: string | undefined;
   /** 填了一个颜色（取消“无”时给的也走这里） */
   readonly onColor: (color: string) => void;
   /** 按下“无”；不给时没有“无”按钮 */
@@ -235,10 +242,12 @@ export function PaintField({
   none,
   noneDisabled,
   disabled = false,
+  disabledReason,
   onColor,
   onNone,
   onRestore,
 }: PaintFieldProps) {
+  const reason = disabled ? disabledReason : !none && noneDisabled ? t.shapes.needPaint : undefined;
   return (
     <div className="mg-paint">
       <ColorInput
@@ -246,6 +255,7 @@ export function PaintField({
         {...(id ? { id } : {})}
         value={value}
         disabled={disabled}
+        disabledReason={disabledReason}
         onCommit={onColor}
       />
       {onNone ? (
@@ -253,7 +263,7 @@ export function PaintField({
           label={noneLabel}
           pressed={none}
           disabled={disabled || (!none && noneDisabled)}
-          {...(!none && noneDisabled ? { title: t.shapes.needPaint } : {})}
+          {...(reason ? { title: reason } : {})}
           onToggle={none ? (onRestore ?? onNone) : onNone}
         >
           {t.shapes.none}

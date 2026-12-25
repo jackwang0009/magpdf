@@ -343,7 +343,7 @@ async function throughTheDialog() {
     'latin1',
   );
   const printed = join(scratch3, '界面打的.pdf');
-  const saved = '已保存“打印校准页”';
+  const saved = '已保存“界面打的.pdf”';
   const suggest = '套打前建议先打一张校准页';
   await withApp(
     { scratch: scratch3, env: { MAGPDF_OVERLAY_BASE: base, MAGPDF_PRINT_OUTPUT: printed } },

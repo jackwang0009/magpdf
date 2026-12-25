@@ -18,6 +18,8 @@ mod freight_component;
 #[cfg(test)]
 mod hidden_tests;
 pub mod image_component;
+#[cfg(test)]
+mod noprint_tests;
 pub mod number_check;
 pub mod ocr_layer;
 pub mod optimize;
@@ -26,6 +28,7 @@ pub mod overlay;
 mod overlay_tests;
 pub mod permissions;
 pub mod prepare;
+pub mod print_forms;
 pub mod roundtrip;
 pub mod save;
 pub mod scan_page;
