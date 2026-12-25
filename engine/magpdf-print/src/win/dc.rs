@@ -101,9 +101,9 @@ impl PrintDc {
         self.geometry
     }
 
-    /// 开始一个打印任务。`title` 是打印队列里显示的任务名；`output` 是打印到文件的打印机要写的文件，
-    /// 别的打印机传 `None`。
-    pub fn start_doc(&mut self, title: &str, output: Option<&Path>) -> Result<(), PrintError> {
+    /// 开始一个打印任务，返回它在系统打印队列里的任务编号。`title` 是打印队列里显示的任务名；`output` 是打印到
+    /// 文件的打印机要写的文件，别的打印机传 `None`。
+    pub fn start_doc(&mut self, title: &str, output: Option<&Path>) -> Result<u32, PrintError> {
         if self.state != State::Idle {
             return Err(PrintError::Other("打印任务已经开始了".to_owned()));
         }
@@ -130,7 +130,7 @@ impl PrintDc {
             return Err(PrintError::from_os("开始打印任务", last_error()));
         }
         self.state = State::InDocument;
-        Ok(())
+        Ok(job.unsigned_abs())
     }
 
     /// 开始新的一页。

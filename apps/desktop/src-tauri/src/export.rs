@@ -3,7 +3,8 @@
 //!
 //! - `export_images`：检查参数；一张图弹“另存为”，几张图选文件夹（[`OUTPUT_ENV`] 有值时不弹，测试用）；返回任务
 //!   编号、张数和给用户看的名字，进度和结果走 `job.*` 事件。
-//! - `export_reveal`：在资源管理器里选中某次导出的第一张图。路径一直在主进程手里，界面只给任务编号。
+//! - `export_reveal`：在资源管理器里选中某次导出的第一张图，打印到文件做完的任务选中打出来的文件。路径一直在
+//!   主进程手里，界面只给任务编号。
 //!
 //! 几张图时文件名是 `文档名-页号.png`（页号按这一批最大的补齐位数），绝不覆盖：有一个重名就整批加 ` (2)`、
 //! ` (3)`……单张时“另存为”自己问过要不要覆盖。不能存进模板库和草稿目录。日志里不记路径和文件名。
@@ -130,13 +131,20 @@ pub(crate) async fn export_images(
     }))
 }
 
-/// 命令 `export_reveal`：在资源管理器里选中这次导出的第一张图。任务还没做完、没做成、没有这个任务时报错。
+/// 命令 `export_reveal`：在资源管理器里选中这次导出的第一张图，或者打印到文件写出的那个文件。任务还没做完、没做成、
+/// 没有这个任务时报错。
 pub(crate) fn export_reveal(shell: &Shell, job_id: u32) -> Result<(), RpcError> {
-    let image = shell
+    let (kind, file) = shell
         .jobs
-        .exported_image(job_id)
-        .ok_or_else(|| invalid("这个导出任务还没做完，或者没有这个任务"))?;
-    reveal_image(&image)
+        .written_file(job_id)
+        .ok_or_else(|| invalid("这个任务还没做完，或者没有这个任务"))?;
+    if kind == JobKind::Print && !file.is_file() {
+        return Err(RpcError::new(
+            ErrorCode::FileNotFound,
+            "打印出来的文件已经不在原来的地方了",
+        ));
+    }
+    reveal_image(&file)
 }
 
 /// 在资源管理器里选中导出的图（导出为图片、导出原图的“打开文件夹”）；它已经不在了报 `E_FILE_NOT_FOUND`。

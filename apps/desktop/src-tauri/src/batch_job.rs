@@ -11,7 +11,8 @@
 //! 3. 起任务进程，从标准输入交给它一行任务；它按行报进度（[`JobLine`]），这里转成 `job.progress` 事件；
 //! 4. 做完了：批量生成、拆分打开结果，发 `job.done`（带 `document`）；打印、导出、优化保存只发 `job.done`
 //!    （`document` 是 null，`pages` 是送出去的页数、写出的张数、文档的页数；优化保存另带 `optimized`）。失败或取消发
-//!    `job.failed`。快照随后删掉。
+//!    `job.failed`。快照随后删掉。打印到文件的，任务进程报做完之后还要看到文件真的写出来了才发 `job.done`（带
+//!    `file`），打印服务把任务丢了的发 `job.failed`（[`crate::print_output`]）。
 //!
 //! 取消时直接结束任务进程（[`Jobs::cancel`]），没写完的结果在临时文件里，一并删掉（导出写完整的图留着）；打印到
 //! 文件的打印机，系统的后台处理程序在任务被结束之后才把输出文件建成（或清空）一个空文件，任务没做成时也要删掉它
@@ -33,6 +34,8 @@ use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::app::{ENGINE_EVENT, Shell};
+use crate::export::name_of;
+use crate::print_output::{Outcome, OutputFile};
 use crate::template_library::{DraftFile, JOB_SOURCE};
 
 /// 任务做完之后结果怎么处理。
@@ -43,9 +46,9 @@ pub(crate) enum JobResult {
     Pages {
         /// 放要打的页的快照的临时目录，任务结束之后连里面的快照一起删掉。
         scratch: PathBuf,
-        /// 打印到文件的打印机要写的文件。任务没做成时，系统的后台处理程序随后留下的那个空文件由
-        /// [`magpdf_print::output::remove_empty_output`] 删掉。
-        output: Option<PathBuf>,
+        /// 打印到文件的打印机要写的文件：任务进程做完后要看到它写出来了（[`crate::print_output`]）；任务没做成时，
+        /// 系统的后台处理程序随后留下的那个空文件由 [`magpdf_print::output::remove_empty_output`] 删掉。
+        output: Option<OutputFile>,
     },
     /// 导出为图片：做完只报写了几张，记下第一张给“打开所在文件夹”用；没做成时清掉写了一半的东西（写完整的图
     /// 留着，见 [`remove_partial_files`]）。
@@ -82,8 +85,8 @@ impl JobResult {
 pub(crate) struct Jobs {
     next: AtomicU32,
     running: Mutex<HashMap<u32, Running>>,
-    /// 做完的导出任务写出的第一张图（`export_reveal` 用）。
-    exported: Mutex<HashMap<u32, PathBuf>>,
+    /// 做完的任务写出的文件（`export_reveal` 用）：导出为图片的第一张图、打印到文件的那个文件。
+    written: Mutex<HashMap<u32, (JobKind, PathBuf)>>,
 }
 
 #[derive(Clone)]
@@ -95,12 +98,18 @@ struct Running {
 }
 
 impl Jobs {
-    /// 这个导出任务做完写出的第一张图；没做完、没做成、没有这个任务时返回 `None`。
-    pub(crate) fn exported_image(&self, job_id: u32) -> Option<PathBuf> {
-        self.exported
+    /// 这个任务做完写出的文件（导出是第一张图）和任务的种类；没做完、没做成、没有这个任务时返回 `None`。
+    pub(crate) fn written_file(&self, job_id: u32) -> Option<(JobKind, PathBuf)> {
+        self.written
             .lock()
             .ok()
-            .and_then(|exported| exported.get(&job_id).cloned())
+            .and_then(|written| written.get(&job_id).cloned())
+    }
+
+    fn remember_written(&self, job_id: u32, kind: JobKind, file: PathBuf) {
+        if let Ok(mut written) = self.written.lock() {
+            written.insert(job_id, (kind, file));
+        }
     }
 
     /// 取消：结束任务进程。已经做完或者没有这个任务时什么也不做。
@@ -383,7 +392,7 @@ fn emit(app: &AppHandle, name: &str, params: serde_json::Value) {
     }
 }
 
-/// 读任务进程的输出直到它结束，转成事件；做完了打开结果（打印、导出、优化保存没有新文档，只报页数、张数、大小）。
+/// 读任务进程的输出直到它结束，进度转成事件；结束之后照它最后说的收尾（[`settle`]）。
 async fn follow(
     app: AppHandle,
     job_id: u32,
@@ -426,24 +435,43 @@ async fn follow(
     })
     .await
     .unwrap_or((None, false));
-    let shell = app.state::<Shell>();
-    if let Ok(mut jobs) = shell.jobs.running.lock() {
+    discard_source(&source, &result);
+    settle(&app, job_id, kind, &running, ended, result).await;
+    // 打印到文件的到这里才算完：在等文件写出来的工夫里照样能取消
+    if let Ok(mut jobs) = app.state::<Shell>().jobs.running.lock() {
         jobs.remove(&job_id);
     }
-    discard_source(&source, &result);
-    // 打印到文件的输出文件：任务没做成时要清掉空文件，先记下路径（`result` 在做成的那一支里会被拿走）
+}
+
+/// 任务进程结束了：照它最后说的打开结果（批量生成、拆分），发 `job.done` 或 `job.failed`（打印、导出、优化保存没有
+/// 新文档，只报页数、张数、大小）。打印到文件的，看到文件写出来了才发 `job.done`。`ended` 是任务进程的最后一行和它
+/// 是不是正常退出。
+async fn settle(
+    app: &AppHandle,
+    job_id: u32,
+    kind: JobKind,
+    running: &Running,
+    ended: (Option<JobLine>, bool),
+    result: JobResult,
+) {
+    let shell = app.state::<Shell>();
+    // 打印到文件的输出文件：任务没做成时要清掉空文件。任务进程报了做完的话，内容已经送进打印队列，这时取消是“送出去
+    // 的不管”，不去动它
+    let sent = matches!(ended.0, Some(JobLine::Done { .. }));
     let print_output = match &result {
-        JobResult::Pages { output, .. } => output.clone(),
-        JobResult::Draft(_) | JobResult::Images { .. } | JobResult::Optimized { .. } => None,
+        JobResult::Pages { output, .. } if !sent => {
+            output.as_ref().map(|output| output.path().to_path_buf())
+        }
+        _ => None,
     };
     // 导出、优化保存写了一半的东西：任务没做成时也要清掉
     let partial = running
         .outputs
         .clone()
         .zip(running.child.lock().ok().map(|child| child.id()));
-    let finished = |pages: u32, optimized: Option<OptimizeOutcome>| {
+    let finished = |pages: u32, optimized: Option<OptimizeOutcome>, file: Option<String>| {
         emit(
-            &app,
+            app,
             event::JOB_DONE,
             json!(JobDone {
                 job_id,
@@ -451,12 +479,13 @@ async fn follow(
                 pages,
                 document: None,
                 optimized,
+                file,
             }),
         );
     };
     let failed = |message: String, cancelled: bool| {
         emit(
-            &app,
+            app,
             event::JOB_FAILED,
             json!(JobFailed {
                 job_id,
@@ -478,7 +507,7 @@ async fn follow(
                 Ok(document) => {
                     draft.keep();
                     emit(
-                        &app,
+                        app,
                         event::JOB_DONE,
                         json!(JobDone {
                             job_id,
@@ -486,21 +515,68 @@ async fn follow(
                             pages: document.page_count,
                             document: Some(document),
                             optimized: None,
+                            file: None,
                         }),
                     );
                 }
                 Err(error) => failed(format!("结果打不开：{}", error.message), false),
             }
         }
-        ((Some(JobLine::Done { pages }), true), JobResult::Pages { .. }) => finished(pages, None),
-        ((Some(JobLine::Done { pages }), true), JobResult::Images { files, .. }) => {
-            // 先记下第一张：界面收到 job.done 就可能来要“打开所在文件夹”
-            if let Some(first) = files.into_iter().next()
-                && let Ok(mut exported) = shell.jobs.exported.lock()
-            {
-                exported.insert(job_id, first);
+        (
+            (Some(JobLine::Done { pages, spool_job }), true),
+            JobResult::Pages {
+                output: Some(output),
+                ..
+            },
+        ) => {
+            let name = name_of(output.path());
+            let waiting = output.clone();
+            let cancelled = Arc::clone(&running.cancelled);
+            let outcome =
+                tauri::async_runtime::spawn_blocking(move || waiting.wait(spool_job, &cancelled))
+                    .await;
+            match outcome {
+                Ok(Outcome::Written) => {
+                    // 先记下文件：界面收到 job.done 就可能来要“打开所在文件夹”
+                    shell
+                        .jobs
+                        .remember_written(job_id, kind, output.path().to_path_buf());
+                    finished(pages, None, Some(name));
+                }
+                Ok(Outcome::Cancelled) => failed("已取消".to_owned(), true),
+                Ok(Outcome::Lost) => {
+                    tracing::warn!(
+                        "打印到文件没有写出来：打印队列里已经没有这个任务（任务 {job_id}）"
+                    );
+                    failed(
+                        format!(
+                            "“{name}”没有写出来：Windows 的打印服务把这次任务丢了。请再打印一次。"
+                        ),
+                        false,
+                    );
+                    output.remove_empty_leftover();
+                }
+                Ok(Outcome::TimedOut) => {
+                    tracing::warn!("打印到文件等了 10 分钟还没写出来（任务 {job_id}）");
+                    failed(
+                        format!(
+                            "“{name}”等了 10 分钟还没写出来。请看看 Windows 的打印队列，或者再打印一次。"
+                        ),
+                        false,
+                    );
+                }
+                Err(_) => failed(format!("{}意外中止", kind_name(kind)), false),
             }
-            finished(pages, None);
+        }
+        ((Some(JobLine::Done { pages, .. }), true), JobResult::Pages { .. }) => {
+            finished(pages, None, None);
+        }
+        ((Some(JobLine::Done { pages, .. }), true), JobResult::Images { files, .. }) => {
+            // 先记下第一张：界面收到 job.done 就可能来要“打开所在文件夹”
+            if let Some(first) = files.into_iter().next() {
+                shell.jobs.remember_written(job_id, kind, first);
+            }
+            finished(pages, None, None);
         }
         (
             (
@@ -519,6 +595,7 @@ async fn follow(
                 after: bytes,
                 fallback,
             }),
+            None,
         ),
         ((Some(JobLine::Failed { message }), _), _) => {
             failed(message, false);

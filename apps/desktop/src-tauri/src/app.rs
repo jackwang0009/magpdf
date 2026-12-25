@@ -33,7 +33,8 @@
 //!   任务进程里做（进度、取消和别的任务一样）。`print.preview`、`print.check`、`print.calibration` 要的纸张（和可打印
 //!   区域）是主进程问好的，界面不能直接调。后三个命令是记在 settings.json 里的每台打印机的偏移、纸张。
 //! - 命令 `export_images`、`export_reveal`：导出为图片（[`crate::export`]）。存到哪里由主进程弹对话框问，画和写在
-//!   任务进程里做；“打开所在文件夹”界面只给任务编号，路径一直在主进程手里。
+//!   任务进程里做；“打开所在文件夹”界面只给任务编号，路径一直在主进程手里（打印到文件做完的任务也用
+//!   `export_reveal`）。
 //! - 命令 `export_original`、`export_original_reveal`：导出原图（[`crate::original_image`]）。取文件里那张图本身，不改
 //!   文档；存到哪里由主进程弹对话框问，读图、写文件请引擎做（`obj.imageSource`、`obj.exportImage`，这两个方法只有
 //!   主进程能调）；“打开文件夹”界面只给主进程发的号。
@@ -44,6 +45,8 @@
 //!   [`CLOSE_REQUESTED_EVENT`] 让界面问要不要保存，界面同意了才关（[`on_window_event`]）。
 //! - 命令 `settings_get`、`settings_set`：偏好设置（`%APPDATA%\MagPDF\settings.json`，[`crate::settings`]）。
 //!   改了撤销步数、恢复文件间隔时主进程用 `session.configure` 告诉引擎；启动时也发一次。
+//! - 命令 `shortcuts_export`、`shortcuts_import`：快捷键导出成文件、从文件读进来（[`crate::shortcuts_file`]）。文件由
+//!   系统对话框选，界面给不了路径。
 //! - 命令 `about_info`、`third_party_licenses`、`diagnostics_preview`、`diagnostics_export`、`reveal_diagnostics`、
 //!   `log_ui_error`：“关于”对话框、导出诊断包、界面脚本错误进日志（[`crate::diagnostics`]）。诊断包的保存位置由主进程弹
 //!   系统对话框拿，附上文档用文档编号，界面给不了任何路径。
@@ -112,6 +115,7 @@ use crate::save_location::{document_file_name, document_stem, start_beside};
 use crate::settings::{PrinterRecord, Settings, SettingsFile, SettingsPatch};
 use crate::shared_templates;
 use crate::shared_tiles::{self, FillError, SharedTile, SharedTiles};
+use crate::shortcuts_file;
 use crate::stamp_library::{self, StampLibrary};
 use crate::template_cache::PreviewCache;
 use crate::template_commands;
@@ -942,7 +946,7 @@ async fn export_images(
     export::export_images(app, window, engine, params).await
 }
 
-/// 在资源管理器里选中这次导出的第一张图。任务没做完、没做成、没有这个任务时报错。
+/// 在资源管理器里选中这次导出的第一张图，或者打印到文件写出的那个文件。任务没做完、没做成、没有这个任务时报错。
 #[tauri::command]
 fn export_reveal(shell: State<'_, Shell>, job_id: u32) -> Result<(), RpcError> {
     export::export_reveal(&shell, job_id)
@@ -2034,6 +2038,8 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
             save_to_chosen_path,
             settings_get,
             settings_set,
+            shortcuts_file::shortcuts_export,
+            shortcuts_file::shortcuts_import,
             insert_pages_dialog,
             extract_pages_dialog,
             template_list,

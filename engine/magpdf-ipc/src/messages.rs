@@ -3256,8 +3256,14 @@ pub enum JobSpec {
 pub enum JobLine {
     /// 做完了几张。
     Progress { done: u32, total: u32 },
-    /// 做完了，结果已经写好；`pages` 是结果的页数。
-    Done { pages: u32 },
+    /// 做完了，结果已经写好；`pages` 是结果的页数。`spool_job` 只有打印任务有：在系统打印队列里的任务编号，主进程
+    /// 照它看打印到文件的那一份写完没有。
+    #[serde(rename_all = "camelCase")]
+    Done {
+        pages: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spool_job: Option<u32>,
+    },
     /// 优化保存做完了：`bytes` 是写出的字节数，`fallback` 为真是自检没过、写的是没优化的那一份。
     Optimized {
         pages: u32,
@@ -3307,6 +3313,11 @@ pub struct JobDone {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub optimized: Option<OptimizeOutcome>,
+    /// 打印到文件（Microsoft Print to PDF 这类打印机）时写出来的文件名，不带文件夹；这时文件已经核对过，写完了、不是空的。
+    /// 送进真打印机的、别的任务没有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub file: Option<String>,
 }
 
 /// 优化保存省了多少（`job.done` 的 `optimized`）。

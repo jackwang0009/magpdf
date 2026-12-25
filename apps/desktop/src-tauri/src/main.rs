@@ -20,6 +20,7 @@ mod manual;
 mod optimize;
 mod original_image;
 mod password;
+mod print_output;
 mod printing;
 mod recent;
 mod reveal;
@@ -27,6 +28,7 @@ mod save_location;
 mod settings;
 mod shared_templates;
 mod shared_tiles;
+mod shortcuts_file;
 mod stamp_library;
 mod template_cache;
 mod template_commands;
@@ -62,6 +64,7 @@ const USAGE: &str = "\
   MAGPDF_TEMPLATE_IMPORT  导入模板不弹对话框，直接导入这些文件（`|` 隔开），界面端到端测试用
   MAGPDF_TEMPLATE_FOLDER  添加共享文件夹不弹对话框，直接用这个文件夹，界面端到端测试用
   MAGPDF_SAVE_AS  另存为不弹对话框，直接存到这个文件，界面端到端测试用
+  MAGPDF_SHORTCUTS_FILE  导出、导入快捷键不弹对话框，直接用这个文件，界面端到端测试用
   PDFIUM_PREBUILT_DIR、MAGPDF_BENCH_PDF   只有 --bench 用";
 
 /// 命令行的意思。

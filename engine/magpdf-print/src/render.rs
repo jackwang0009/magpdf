@@ -402,7 +402,7 @@ pub fn resample(source: &Bitmap, width: u32, height: u32) -> Bitmap {
 }
 
 #[cfg(windows)]
-pub use job::{PrintRun, print_document};
+pub use job::{PrintRun, Sent, print_document};
 
 #[cfg(windows)]
 mod job {
@@ -444,6 +444,15 @@ mod job {
         pub hidden: &'a [Vec<u32>],
     }
 
+    /// 送完的一次打印。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Sent {
+        /// 送了几页（一遍；重复的份数不算）。
+        pub pages: u32,
+        /// 在系统打印队列里的任务编号（`StartDoc` 的返回值）。
+        pub spool_job: u32,
+    }
+
     fn read_failed(index: usize) -> PrintError {
         PrintError::Other(format!("读取第 {} 页失败", index + 1))
     }
@@ -479,7 +488,7 @@ mod job {
         Ok(())
     }
 
-    /// 把 `doc` 的前 `page_count` 页按顺序送进打印队列，返回送了几页（不算重复的份数）。
+    /// 把 `doc` 的前 `page_count` 页按顺序送进打印队列，返回送了几页（不算重复的份数）和队列里的任务编号。
     /// `progress(done, total)` 每送完一页调一次，`total` 是要送的总页数（含自己重复的）。
     ///
     /// 任何一步出错都会丢掉整个任务（设备上下文析构时 `AbortDoc`），不会留下打了一半的任务。
@@ -488,7 +497,7 @@ mod job {
         page_count: usize,
         run: &PrintRun<'_>,
         mut progress: impl FnMut(u32, u32),
-    ) -> Result<u32, PrintError> {
+    ) -> Result<Sent, PrintError> {
         if page_count == 0 {
             return Err(PrintError::Other("没有要打印的页面".to_owned()));
         }
@@ -505,7 +514,7 @@ mod job {
             None => render_divisor(geometry.dpi, IMAGE_DPI_CAP),
         };
 
-        dc.start_doc(run.title, run.output)?;
+        let spool_job = dc.start_doc(run.title, run.output)?;
         let sequence: Vec<usize> = if run.collate {
             (0..copies).flat_map(|_| 0..page_count).collect()
         } else {
@@ -566,7 +575,10 @@ mod job {
             progress(u32::try_from(sent + 1).unwrap_or(u32::MAX), total);
         }
         dc.end_doc()?;
-        Ok(u32::try_from(page_count).unwrap_or(u32::MAX))
+        Ok(Sent {
+            pages: u32::try_from(page_count).unwrap_or(u32::MAX),
+            spool_job,
+        })
     }
 }
 

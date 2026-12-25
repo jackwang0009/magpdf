@@ -18,6 +18,8 @@ fn main() {
             "save_to_chosen_path",
             "settings_get",
             "settings_set",
+            "shortcuts_export",
+            "shortcuts_import",
             "insert_pages_dialog",
             "extract_pages_dialog",
             "template_list",

@@ -7252,6 +7252,15 @@ async fn wait_for_printed_pdf(engine: &mut Engine, path: &std::path::Path, pages
     }
 }
 
+/// 打印任务最后一行 `done`：一遍送的页数；带着打印队列里的任务编号。
+fn printed_pages(line: &Value) -> u64 {
+    assert!(
+        line["done"]["spoolJob"].as_u64().is_some_and(|job| job > 0),
+        "{line}"
+    );
+    line["done"]["pages"].as_u64().unwrap()
+}
+
 /// 任务进程打印：一页一行进度，`total` 是要送的总页数（自己重复份数的话是页数乘份数），最后 `done.pages` 是一遍
 /// 的页数；打出来的页数、纸张都对。
 #[tokio::test]
@@ -7282,13 +7291,13 @@ async fn print_job_sends_every_page_and_reports_progress() {
     let (lines, success) = finish_job(start_job(&spec));
     assert!(success, "{lines:?}");
     assert_eq!(
-        lines,
-        vec![
+        lines[..2],
+        [
             json!({ "progress": { "done": 1, "total": 2 } }),
             json!({ "progress": { "done": 2, "total": 2 } }),
-            json!({ "done": { "pages": 2 } }),
         ]
     );
+    assert_eq!((lines.len(), printed_pages(&lines[2])), (3, 2), "{lines:?}");
     let doc_id = wait_for_printed_pdf(&mut engine, &single, 2).await;
     let pages = engine
         .call(
@@ -7318,7 +7327,7 @@ async fn print_job_sends_every_page_and_reports_progress() {
     assert!(success, "{lines:?}");
     assert_eq!(lines.len(), 5, "{lines:?}");
     assert_eq!(lines[3], json!({ "progress": { "done": 4, "total": 4 } }));
-    assert_eq!(lines[4], json!({ "done": { "pages": 2 } }));
+    assert_eq!(printed_pages(&lines[4]), 2, "{lines:?}");
     wait_for_printed_pdf(&mut engine, &double, 4).await;
     let _ = std::fs::remove_dir_all(&dir);
 }

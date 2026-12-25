@@ -27,9 +27,14 @@ const THEMES: [&str; 4] = ["dark-1", "dark-2", "dark-3", "dark-4"];
 /// 没设过界面灰度时是这一档。
 const DEFAULT_THEME: &str = "dark-2";
 
+/// 长度的单位（`ui.unit`）：毫米、点、像素（1/96 英寸）。
+const UNITS: [&str; 3] = ["mm", "pt", "px"];
+/// 没设过单位时是毫米。
+const DEFAULT_UNIT: &str = "mm";
+
 /// 用户改过的快捷键（`shortcuts`）：命令编号到组合键。主进程不懂命令，只管样子。
 pub(crate) type Shortcuts = BTreeMap<String, Vec<String>>;
-/// 快捷键最多记多少条命令。
+/// 快捷键最多记多少条命令。导入导出的文件（[`crate::shortcuts_file`]）也是这些限制。
 const MAX_SHORTCUTS: usize = 200;
 /// 命令编号最长多少个字符（只能是字母、数字、`.`、`-`）。
 const MAX_COMMAND_CHARS: usize = 64;
@@ -54,6 +59,10 @@ pub(crate) struct Settings {
     pub ocr_write_on_save: bool,
     /// `ui.theme`：界面灰度，`dark-1` 到 `dark-4`，默认 `dark-2`
     pub theme: String,
+    /// `ui.unit`：界面上长度按什么单位显示和输入，`mm`（默认）、`pt`、`px`。存进文件的长度一律还是 pt
+    pub unit: String,
+    /// `ui.startPage`：没有打开文档时显示启动页，默认开
+    pub start_page: bool,
     /// 顶层的 `shortcuts`：用户改过的快捷键，默认没有
     pub shortcuts: Shortcuts,
 }
@@ -67,6 +76,8 @@ impl Default for Settings {
             ocr_auto_start: true,
             ocr_write_on_save: true,
             theme: DEFAULT_THEME.to_owned(),
+            unit: DEFAULT_UNIT.to_owned(),
+            start_page: true,
             shortcuts: Shortcuts::new(),
         }
     }
@@ -82,6 +93,8 @@ pub(crate) struct SettingsPatch {
     pub ocr_auto_start: Option<bool>,
     pub ocr_write_on_save: Option<bool>,
     pub theme: Option<String>,
+    pub unit: Option<String>,
+    pub start_page: Option<bool>,
     /// 完整的一份：这一份里没有的条目删掉（见 [`put_shortcuts`]）
     pub shortcuts: Option<Shortcuts>,
 }
@@ -128,6 +141,8 @@ pub(crate) struct PrinterRecord {
 const SHORTCUTS: &str = "shortcuts";
 
 const THEME: (&str, &str) = ("ui", "theme");
+const UNIT: (&str, &str) = ("ui", "unit");
+const START_PAGE: (&str, &str) = ("ui", "startPage");
 const HISTORY: (&str, &str) = ("editor", "historyLimit");
 const RECOVERY: (&str, &str) = ("editor", "recoveryIntervalSec");
 const NUDGE: (&str, &str) = ("editor", "nudgeMm");
@@ -219,6 +234,12 @@ impl SettingsFile {
             }
             if let Some(v) = &patch.theme {
                 put(THEME, json!(v));
+            }
+            if let Some(v) = &patch.unit {
+                put(UNIT, json!(v));
+            }
+            if let Some(v) = patch.start_page {
+                put(START_PAGE, json!(v));
             }
             if let Some(shortcuts) = &patch.shortcuts {
                 put_shortcuts(next, shortcuts);
@@ -443,20 +464,33 @@ fn validate(patch: &SettingsPatch) -> Result<(), SettingsError> {
     {
         return invalid("界面灰度只能是 dark-1、dark-2、dark-3、dark-4 里的一个");
     }
+    if patch
+        .unit
+        .as_deref()
+        .is_some_and(|unit| !UNITS.contains(&unit))
+    {
+        return invalid("单位只能是 mm、pt、px 里的一个");
+    }
     if let Some(shortcuts) = &patch.shortcuts {
-        if shortcuts.len() > MAX_SHORTCUTS {
-            return invalid("快捷键最多记 200 条命令");
+        check_shortcuts(shortcuts).map_err(|message| SettingsError::Invalid(message.to_owned()))?;
+    }
+    Ok(())
+}
+
+/// 整份快捷键的样子和条数对不对；不对时说哪里不对。
+pub(crate) fn check_shortcuts(shortcuts: &Shortcuts) -> Result<(), &'static str> {
+    if shortcuts.len() > MAX_SHORTCUTS {
+        return Err("快捷键最多记 200 条命令");
+    }
+    for (command, combos) in shortcuts {
+        if !valid_command(command) {
+            return Err("快捷键里的命令编号不对");
         }
-        for (command, combos) in shortcuts {
-            if !valid_command(command) {
-                return invalid("快捷键里的命令编号不对");
-            }
-            if combos.len() > MAX_COMBOS {
-                return invalid("一条命令最多记 4 个快捷键");
-            }
-            if !combos.iter().all(|combo| valid_combo(combo)) {
-                return invalid("快捷键要是 1 到 32 个字符，不能有控制字符");
-            }
+        if combos.len() > MAX_COMBOS {
+            return Err("一条命令最多记 4 个快捷键");
+        }
+        if !combos.iter().all(|combo| valid_combo(combo)) {
+            return Err("快捷键要是 1 到 32 个字符，不能有控制字符");
         }
     }
     Ok(())
@@ -550,6 +584,11 @@ fn read(raw: &Map<String, Value>) -> Settings {
             .and_then(Value::as_str)
             .filter(|theme| THEMES.contains(theme))
             .map_or(defaults.theme, str::to_owned),
+        unit: value(UNIT)
+            .and_then(Value::as_str)
+            .filter(|unit| UNITS.contains(unit))
+            .map_or(defaults.unit, str::to_owned),
+        start_page: flag(START_PAGE, defaults.start_page),
         shortcuts: read_shortcuts(raw),
     }
 }
@@ -902,6 +941,68 @@ mod tests {
         // 灰度、快捷键和引擎无关
         assert!(!theme_patch("dark-1").touches_engine());
         assert!(!shortcut_patch(Shortcuts::new()).touches_engine());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unit_and_start_page_come_from_ui_and_bad_values_read_as_defaults() {
+        let dir = scratch("unit-read");
+        for (text, unit, start_page) in [
+            ("{}", "mm", true),
+            (r#"{"ui":{"unit":"pt","startPage":false}}"#, "pt", false),
+            (r#"{"ui":{"unit":"px","startPage":true}}"#, "px", true),
+            (r#"{"ui":{"unit":"cm","startPage":0}}"#, "mm", true),
+            (r#"{"ui":{"unit":"PT","startPage":"false"}}"#, "mm", true),
+            (r#"{"ui":"pt"}"#, "mm", true),
+        ] {
+            fs::write(dir.join("settings.json"), text).unwrap();
+            let settings = SettingsFile::load(&dir).get();
+            assert_eq!(
+                (settings.unit.as_str(), settings.start_page),
+                (unit, start_page),
+                "{text}"
+            );
+        }
+        let json = serde_json::to_value(Settings::default()).unwrap();
+        assert_eq!(
+            (&json["unit"], &json["startPage"]),
+            (&json!("mm"), &json!(true))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unit_and_start_page_are_saved_under_ui_and_other_units_are_refused() {
+        let dir = scratch("unit-write");
+        let original = r#"{"fmt":1,"ui":{"theme":"dark-3","workspace":"货代单证"}}"#;
+        fs::write(dir.join("settings.json"), original).unwrap();
+        let file = SettingsFile::load(&dir);
+        for bad in ["cm", "", "MM", "in"] {
+            let patch = SettingsPatch {
+                unit: Some(bad.to_owned()),
+                start_page: Some(false),
+                ..SettingsPatch::default()
+            };
+            assert!(
+                matches!(file.set(&patch), Err(SettingsError::Invalid(_))),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(dir.join("settings.json")).unwrap(),
+            original,
+            "不合法的整个不写"
+        );
+        let patch: SettingsPatch =
+            serde_json::from_value(json!({ "unit": "px", "startPage": false })).unwrap();
+        assert!(!patch.touches_engine());
+        let settings = file.set(&patch).unwrap();
+        assert_eq!((settings.unit.as_str(), settings.start_page), ("px", false));
+        assert_eq!(
+            saved_json(&dir)["ui"],
+            json!({ "theme": "dark-3", "workspace": "货代单证", "unit": "px", "startPage": false })
+        );
+        assert_eq!(SettingsFile::load(&dir).get(), settings);
         let _ = fs::remove_dir_all(&dir);
     }
 

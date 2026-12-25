@@ -63,7 +63,7 @@ pub fn run() -> Result<i32> {
             output,
             hidden,
             max_dpi,
-        } => print(&source, &settings, output.as_deref(), &hidden, max_dpi).map(done),
+        } => print(&source, &settings, output.as_deref(), &hidden, max_dpi),
         JobSpec::ExportImages {
             source,
             files,
@@ -105,7 +105,10 @@ pub fn run() -> Result<i32> {
 
 /// 做成了、只报页数的任务。
 fn done(pages: u32) -> JobLine {
-    JobLine::Done { pages }
+    JobLine::Done {
+        pages,
+        spool_job: None,
+    }
 }
 
 fn emit(line: &JobLine) {
@@ -152,7 +155,8 @@ fn split_grid(source: &str, output: &str, grid: Grid) -> Result<u32, String> {
 
 /// 打印：`source` 是主进程用 `page.extract` 写的要打的那几页（已经是打印的先后，重复的页取了几份就打几次），
 /// 一页一页送进打印机，每送完一页写一行进度；`output` 只有打印到文件的打印机（Microsoft Print to PDF 之类）才用，
-/// 别的打印机给了也不理（给了会把输出改到文件里，纸就打不出来了）。返回的是一遍送了几页（份数不算）。
+/// 别的打印机给了也不理（给了会把输出改到文件里，纸就打不出来了）。做成了报一遍送了几页（份数不算）和打印队列里
+/// 的任务编号。
 ///
 /// 取消是主进程直接结束这个进程：打印任务没有 `EndDoc` 就中断的话，系统的后台处理程序会丢掉它，不会留下
 /// 打了一半还继续出纸的任务。测试里拿 Print to PDF 验证了：被结束之后不会写出任何内容，但任务进程没了之后过
@@ -169,7 +173,7 @@ fn print(
     output: Option<&str>,
     hidden: &[Vec<u32>],
     max_dpi: Option<u32>,
-) -> Result<u32, String> {
+) -> Result<JobLine, String> {
     use magpdf_ipc::messages::PrinterStatus;
     use magpdf_print::PrintError;
     use magpdf_print::check::check_settings;
@@ -211,6 +215,10 @@ fn print(
     print_document(&doc, page_count, &run, |done, total| {
         emit(&JobLine::Progress { done, total });
     })
+    .map(|sent| JobLine::Done {
+        pages: sent.pages,
+        spool_job: Some(sent.spool_job),
+    })
     .map_err(|error| {
         // 脱机的打印机开不了任务时，系统只给一个看不懂的错误码，换成用户能照着办的说法
         let offline = matches!(error, PrintError::Os { .. })
@@ -231,7 +239,7 @@ fn print(
     _output: Option<&str>,
     _hidden: &[Vec<u32>],
     _max_dpi: Option<u32>,
-) -> Result<u32, String> {
+) -> Result<JobLine, String> {
     Err("打印只能在 Windows 上做".to_owned())
 }
 

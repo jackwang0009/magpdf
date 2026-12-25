@@ -185,6 +185,7 @@ fn print_capped(
     })
     .expect("打印");
     drop(doc);
+    assert!(sent.spool_job > 0, "打印队列给了任务编号");
 
     let bytes = wait_for_pdf(&out);
     let result = Document::load_bytes(lib, bytes, None).expect("打开打印结果");
@@ -215,7 +216,7 @@ fn print_capped(
     Printed {
         pages,
         progress,
-        sent,
+        sent: sent.pages,
     }
 }
 

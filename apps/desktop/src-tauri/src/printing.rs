@@ -9,7 +9,8 @@
 //!   （ZXing-C++ 在引擎进程里，主进程不链接它）；还没选打印机时（`settings` 是 null）不问打印机，按页面本身、
 //!   203 dpi 的标签打印机查；
 //! - `print_start`：检查参数，（打印到文件的打印机）问存到哪里，请引擎用 `page.extract` 把要打的页写成快照，起任务
-//!   进程（[`crate::batch_job`]）。打印本身在任务进程里做，进度、取消和别的任务一样；
+//!   进程（[`crate::batch_job`]）。打印本身在任务进程里做，进度、取消和别的任务一样；打印到文件的，任务进程做完后
+//!   还要看到文件写出来了才算完（[`crate::print_output`]）；
 //! - `print_calibrate`：打一张打印校准页。和 `print_start` 一样起任务进程，只是设置改成实际大小、一份、单面、没有
 //!   批注，打的是请引擎 `print.calibration` 按纸张大小做的一页；
 //! - `printer_remember_offset`：只记下这台打印机的打印偏移（量过校准页之后界面算出来的），不动记着的纸张。偏好设置的
@@ -47,6 +48,8 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 
 use crate::app::Shell;
 use crate::batch_job::{self, JobResult};
+use crate::export::name_of;
+use crate::print_output::{FileKind, OutputFile};
 use crate::save_location::{check_location, document_stem, start_beside};
 use crate::settings::{PrinterRecord, SettingsFile};
 
@@ -321,7 +324,7 @@ pub(crate) async fn print_start(
         &engine,
         settings.clone(),
         max_dpi,
-        output,
+        output.map(|path| (path, &checked.info)),
         extract,
         snapshot_hidden,
     )
@@ -369,7 +372,7 @@ pub(crate) async fn print_calibrate(
         let request = PrintLayoutCalibrationParams {
             path: path.to_owned(),
             paper,
-            printer: checked.info.name,
+            printer: checked.info.name.clone(),
             paper_name: checked.paper_name,
             offset_mm,
         };
@@ -378,6 +381,7 @@ pub(crate) async fn print_calibrate(
         Ok((method::PRINT_CALIBRATION, request))
     };
     // 校准页是现做的一页，没有隐藏的对象，也不是文档的内容
+    let output = output.map(|path| (path, &checked.info));
     let job_id = launch_print(&app, &engine, settings, None, output, calibration, |_| {
         Ok(Vec::new())
     })
@@ -449,13 +453,14 @@ pub(crate) async fn snapshot(
 }
 
 /// 起打印任务：请引擎把要打的内容写成快照（[`snapshot`]，`request` 同它的），再起任务进程按 `settings` 打它，做完发
-/// `job.done`。`hidden` 从引擎的返回值里取出每一页要跳过的对象；`max_dpi` 见 [`JobSpec::Print`]。返回任务编号。
+/// `job.done`。打印到文件的打印机 `output` 给要写的文件（[`choose_output`]）和这台打印机。`hidden` 从引擎的返回值里
+/// 取出每一页要跳过的对象；`max_dpi` 见 [`JobSpec::Print`]。返回任务编号。
 async fn launch_print(
     app: &AppHandle,
     engine: &Path,
     settings: PrintSettings,
     max_dpi: Option<u32>,
-    output: Option<PathBuf>,
+    output: Option<(PathBuf, &PrinterInfo)>,
     request: impl FnOnce(&str) -> Result<(&'static str, Value), RpcError>,
     hidden: impl FnOnce(Value) -> Result<Vec<Vec<u32>>, RpcError>,
 ) -> Result<u32, RpcError> {
@@ -467,10 +472,13 @@ async fn launch_print(
         settings,
         output: output
             .as_ref()
-            .map(|path| path.to_string_lossy().into_owned()),
+            .map(|(path, _)| path.to_string_lossy().into_owned()),
         hidden: hidden(value)?,
         max_dpi,
     };
+    // 打印到文件的：起任务进程之前记下那个位置现在的样子，做完要看到它真的写出来了
+    let output = output
+        .map(|(path, printer)| OutputFile::new(path, printer.name.clone(), file_kind(printer)));
     let result = JobResult::Pages {
         scratch: scratch.release(),
         output,
@@ -490,7 +498,7 @@ enum SaveAs {
 /// 打印到文件的打印机问输出存到哪里，别的打印机不用问（`Some(None)`）；用户取消返回 `None`。设了 [`OUTPUT_ENV`] 就
 /// 直接用它（测试用）；否则弹“另存为”（系统对话框自己会问要不要覆盖）。Microsoft Print to PDF 这类写 PDF 的默认
 /// 存成 `.pdf`，别的存成 `.prn`，用户没写扩展名时补上。不能存进模板库和草稿目录，也不能存到正开着的文档上（打印会把
-/// 它清空）。
+/// 它清空）。那里原来有文件、这时写不进去的现在就报（[`check_writable`]）。
 async fn choose_output(
     window: &WebviewWindow,
     shell: &Shell,
@@ -533,16 +541,59 @@ async fn choose_output(
         path
     };
     check_location(&shell.templates, &docs, &path, true)?;
+    check_writable(&path)?;
     Ok(Some(Some(path)))
 }
 
+/// 打印到文件选的位置原来有文件的话，先试着以写方式打开（不清空、让别的程序照样读写）再关掉。打不开的话任务进程开始
+/// 打印任务时会一直卡住（实测：旧文件被别的程序独占打开着时超过 5 分钟没返回），现在就报。没有文件的不管。
+fn check_writable(path: &Path) -> Result<(), RpcError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+    use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+    if !path.is_file() {
+        return Ok(());
+    }
+    let opened = fs::OpenOptions::new()
+        .write(true)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .open(path);
+    let Err(error) = opened else {
+        return Ok(());
+    };
+    let name = name_of(path);
+    let code = error
+        .raw_os_error()
+        .and_then(|code| u32::try_from(code).ok());
+    let held = [ERROR_SHARING_VIOLATION.0, ERROR_LOCK_VIOLATION.0];
+    let message = if code.is_some_and(|code| held.contains(&code)) {
+        format!("“{name}”正被别的程序打开着，写不进去。关掉它，或者换个文件名再打印。")
+    } else if fs::metadata(path).is_ok_and(|meta| meta.permissions().readonly()) {
+        format!("“{name}”是只读的，写不进去。去掉它的只读属性，或者换个文件名再打印。")
+    } else if error.kind() == io::ErrorKind::PermissionDenied {
+        format!("没有权限写“{name}”。换个文件名，或者换个文件夹再打印。")
+    } else {
+        format!("“{name}”写不进去：{error}。换个文件名再打印。")
+    };
+    Err(RpcError::new(ErrorCode::WriteFailed, message))
+}
+
 /// 打印到文件的打印机写的是什么：名字或驱动里有 PDF 的是 PDF，别的是打印机语言的 `.prn`。
-fn output_extension(printer: &PrinterInfo) -> &'static str {
+fn file_kind(printer: &PrinterInfo) -> FileKind {
     let is_pdf = |text: &str| text.to_lowercase().contains("pdf");
     if is_pdf(&printer.name) || is_pdf(&printer.driver) {
-        "pdf"
+        FileKind::Pdf
     } else {
-        "prn"
+        FileKind::Prn
+    }
+}
+
+/// “另存为”里默认的扩展名。
+fn output_extension(printer: &PrinterInfo) -> &'static str {
+    match file_kind(printer) {
+        FileKind::Pdf => "pdf",
+        FileKind::Prn => "prn",
     }
 }
 
@@ -1070,6 +1121,64 @@ mod tests {
             output_extension(&printer("Generic / Text Only", "Generic / Text Only")),
             "prn"
         );
+    }
+
+    #[test]
+    fn an_output_file_that_cannot_be_written_is_refused_and_left_alone() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = scratch_dir("writable");
+        let path = dir.join("提单.pdf");
+        // 没有文件：不管，也不建
+        check_writable(&path).unwrap();
+        assert!(!path.exists());
+
+        fs::write(&path, b"%PDF-1.7 old").unwrap();
+        // 改动时间拨到一小时前，写过没有看得出来
+        let hour_ago = SystemTime::now() - Duration::from_secs(3600);
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(hour_ago).unwrap();
+        drop(file);
+        let before = fs::metadata(&path).unwrap().modified().unwrap();
+        check_writable(&path).unwrap();
+        // 别的程序开着、让别人照样读写
+        let shared = fs::File::open(&path).unwrap();
+        check_writable(&path).unwrap();
+        drop(shared);
+
+        // 让别人读、不让写（不少阅读器这样锁着），和独占打开
+        for share in [1, 0] {
+            let held = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(share)
+                .open(&path)
+                .unwrap();
+            let error = check_writable(&path).unwrap_err();
+            assert_eq!(error.code, ErrorCode::WriteFailed.code(), "{share}");
+            assert_eq!(
+                error.message,
+                "“提单.pdf”正被别的程序打开着，写不进去。关掉它，或者换个文件名再打印。"
+            );
+            drop(held);
+        }
+
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions.clone()).unwrap();
+        let error = check_writable(&path).unwrap_err();
+        assert_eq!(error.code, ErrorCode::WriteFailed.code());
+        assert_eq!(
+            error.message,
+            "“提单.pdf”是只读的，写不进去。去掉它的只读属性，或者换个文件名再打印。"
+        );
+        // 这里只在 Windows 上跑，去掉只读属性不会让别人都能写
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(&path, permissions).unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), b"%PDF-1.7 old");
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), before);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

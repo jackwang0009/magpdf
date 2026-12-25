@@ -11,4 +11,9 @@ export type JobDone = { jobId: number, kind: JobKind, document: DocInfo | null, 
 /**
  * 优化保存的结果；别的任务没有。
  */
-optimized?: OptimizeOutcome, };
+optimized?: OptimizeOutcome, 
+/**
+ * 打印到文件（Microsoft Print to PDF 这类打印机）时写出来的文件名，不带文件夹；这时文件已经核对过，写完了、不是空的。
+ * 送进真打印机的、别的任务没有。
+ */
+file?: string, };
