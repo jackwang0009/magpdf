@@ -2679,7 +2679,7 @@ fn map_engine_error(e: EngineError) -> RpcError {
         | EditError::FontUnusable(_)
         | EditError::FontNotEmbeddable(_)
         | EditError::FormNotExplodable(_)
-        | EditError::ReorderAcrossStreams { .. }
+        | EditError::OrderNotWritten { .. }
         | EditError::Locked
         | EditError::UserLocked
         | EditError::Pages(_)),
@@ -2763,7 +2763,7 @@ fn edit_error_code(error: &EditError) -> ErrorCode {
         | EditError::NotComponent(_)
         | EditError::NotText(_)
         | EditError::NoHistoryStep { .. }
-        | EditError::ReorderAcrossStreams { .. } => ErrorCode::InvalidArgument,
+        | EditError::OrderNotWritten { .. } => ErrorCode::InvalidArgument,
         EditError::Component(_) => ErrorCode::CompInvalid,
         EditError::Text(_) => ErrorCode::TextNotEditable,
         EditError::Argument(_) => ErrorCode::InvalidArgument,

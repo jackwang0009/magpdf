@@ -1,12 +1,12 @@
 ﻿# 取 PDFium 预编译库，装到 third_party/ 下。两种风味（-Flavor）：
-#   mag    默认。我们自己的修补版（magpdf-pdfium 仓库的 mag/main：上游 chromium/8138 加 12 个补丁，补丁清单和本地构建方法见
+#   mag    默认。我们自己的修补版（magpdf-pdfium 仓库的 mag/main：上游 chromium/8138 加 14 个补丁，补丁清单和本地构建方法见
 #          third_party/pdfium/README.md），从它的 GitHub Release 取，装到 third_party/pdfium-prebuilt/；
 #          pdfium-sys 默认链接这里（方案 2.1、12：非引擎组成员不从源码构建 PDFium，靠它编译运行）。
 #   stock  pdfium-binaries 发布的原版（chromium/8138），装到 third_party/pdfium-prebuilt-stock/，
 #          只给往返对比的实验用（engine/magpdf-content/tools/run-experiments.ps1 的 -StockDir 默认指到这里）。
 # 版本、地址和校验和固定在下面，升级时一起改。
 #
-# 修补版的 Release 2026-12-21 发布（标签 v159.0.8138.0-mag.2）；换版本时标签、zip 名、$MagSha256 三样一起改，都要和 Release 一致。
+# 修补版现在用的 Release 2026-12-25 发布（标签 v159.0.8138.0-mag.3）；换版本时标签、zip 名、$MagSha256 三样一起改，都要和 Release 一致。
 #
 # 用法：
 #   pwsh scripts/fetch-pdfium-prebuilt.ps1 [-Force]                        # 修补版，从 Release 取
@@ -28,10 +28,10 @@ $ErrorActionPreference = 'Stop'
 
 # 修补版：magpdf-pdfium 的 Release（third_party/pdfium/ci/build-pdfium.yml 打 v* 标签时发，zip 的内容就是 build.ps1 的 dist/）。
 $MagRepo = 'jackwang0009/magpdf-pdfium'
-$MagTag = 'v159.0.8138.0-mag.2'
+$MagTag = 'v159.0.8138.0-mag.3'
 $MagAsset = 'pdfium-win-x64-159.0.8138.0.zip'
-# Release 里这个 zip 的 SHA-256（2026-12-21 发布时算的）。
-$MagSha256 = 'ED34EFAC7C4E4BEBA3A017862B9198AC49B251D1860465F7961D764016483CA4'
+# Release 里这个 zip 的 SHA-256（2026-12-25 发布时算的）。
+$MagSha256 = 'BF3390715DEB1BA6E84C2D2C4D37CB0CED2CE33B91E5893EF0D666961199DF3F'
 
 # 原版：pdfium-binaries 的 chromium/8138。
 $StockRepo = 'bblanchon/pdfium-binaries'

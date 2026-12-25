@@ -1,7 +1,7 @@
 /**
  * 调整层级：点选红方块，Ctrl+Shift+] 置于顶层，“对象 > 置底”放到最下面，图层面板跟着变；撤销两步回到原样；
  * 在图层面板里把它那一行拖到最上面；按名字筛选图层；隐藏、锁定它。
- * 新放的条码在 PDFium 追加的另一段内容流里，挪到原有对象下面写不下来：提示原因，文档不变。
+ * 新放的条码在 PDFium 追加的另一段内容流里，一样能挪到原有对象下面，撤销回到最上面。
  *
  * 用 color-devicergb.pdf（原有内容在一段内容流里）。
  *
@@ -207,7 +207,7 @@ try {
   await toggles.nth(1).click();
   await editSettled(page, 7, '解锁');
 
-  // 6. 新放的条码在另一段内容流里：挪到最下面写不下来，提示原因，文档不变
+  // 6. 新放的条码在另一段内容流里：一样能挪到最下面，撤销回到最上面
   await page.locator('.mg-comp-item:not([disabled])', { hasText: 'Code 128' }).first().click();
   // 页面只有 300×200 pt 左右，放在右下角的空处（点在页面外面不算放置）
   const spot = await onPage(page, 230, 150);
@@ -220,14 +220,12 @@ try {
   );
   const placedOrder = await order(page);
   await page.keyboard.press('Control+Shift+BracketLeft');
-  const notice = page.locator('.mg-notice[data-kind="error"] .mg-notice-message');
-  await notice.waitFor({ timeout: 5_000 });
-  const message = await notice.textContent();
-  assert.match(message, /调不了/);
-  await page.screenshot({ path: join(shots, 'layers-refused.png') });
-  await page.locator('.mg-notice[data-kind="error"] button').click();
-  await sleep(300);
-  assert.equal((await documentState(page)).version, 8, '拒绝了的命令不改文档');
+  await editSettled(page, 9, '条码置底');
+  const barcode = placedOrder.at(-1);
+  assert.deepEqual(await order(page), [barcode, ...placedOrder.slice(0, -1)]);
+  await page.screenshot({ path: join(shots, 'layers-across.png') });
+  await page.keyboard.press('Control+z');
+  await editSettled(page, 10, '撤销条码置底');
   assert.deepEqual(await order(page), placedOrder);
 
   // 7. 切到文字工具，从图层面板的右键菜单删条码，撤销后同一个对象回来。
@@ -238,18 +236,16 @@ try {
   await layerRow('Code 128').locator('button.mg-layer').click({ button: 'right' });
   const layerMenu = page.getByRole('menu', { name: /Code 128/ });
   await layerMenu.getByRole('menuitem', { name: '删除', exact: true }).click();
-  await editSettled(page, 9, '右键删除条码');
+  await editSettled(page, 11, '右键删除条码');
   assert.deepEqual(
     await order(page),
     placedOrder.filter((id) => id !== barcodeId),
   );
   await page.keyboard.press('Control+z');
-  await editSettled(page, 10, '撤销删除');
+  await editSettled(page, 12, '撤销删除');
   assert.deepEqual(await order(page), placedOrder);
 
-  console.log(
-    JSON.stringify({ object: square.id, objects: original.length, refused: message.trim() }),
-  );
+  console.log(JSON.stringify({ object: square.id, objects: original.length }));
 } finally {
   await browser?.close().catch(() => undefined);
   app.kill();

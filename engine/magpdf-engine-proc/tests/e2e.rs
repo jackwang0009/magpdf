@@ -2674,7 +2674,7 @@ async fn objects_are_reordered_over_the_pipe() {
             .any(|(_, name, _)| name == event::DOC_CHANGED)
     );
 
-    // 新放的组件在 PDFium 追加的另一段内容流里：挪到原有对象下面写不下来，拒绝
+    // 新放的组件在 PDFium 追加的另一段内容流里：一样能挪到原有对象下面
     let placed = engine
         .call(
             method::COMP_PLACE,
@@ -2685,31 +2685,26 @@ async fn objects_are_reordered_over_the_pipe() {
         )
         .await;
     engine.event(event::DOC_CHANGED).await;
-    let across = engine
-        .call_err(
+    let (version, _) = engine
+        .edit(
             method::EDIT_Z_ORDER,
             json!({ "docId": doc_id, "baseVersion": 2, "ids": [placed["compId"]], "op": "back" }),
         )
         .await;
-    assert_eq!(
-        across["code"],
-        ErrorCode::InvalidArgument.code(),
-        "{across}"
-    );
-    assert!(
-        across["message"].as_str().unwrap().contains("调不了"),
-        "{across}"
-    );
+    assert_eq!(version, 3);
+    let across = ids(&engine.objects(doc_id).await);
+    assert_eq!(across.first().copied(), placed["compId"].as_u64());
+    assert_eq!(across[1..], after);
     let missing = engine
         .call_err(
             method::EDIT_Z_ORDER,
-            json!({ "docId": doc_id, "baseVersion": 2, "ids": [first], "op": "index" }),
+            json!({ "docId": doc_id, "baseVersion": 3, "ids": [first], "op": "index" }),
         )
         .await;
     assert_eq!(missing["code"], ErrorCode::InvalidArgument.code());
 
-    // 撤销置入和置于顶层：回到原来的顺序
-    for _ in 0..2 {
+    // 撤销置于底层、置入和置于顶层：回到原来的顺序
+    for _ in 0..3 {
         engine
             .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
             .await;

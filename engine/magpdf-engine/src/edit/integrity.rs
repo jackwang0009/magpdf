@@ -125,9 +125,8 @@ impl Session<'_> {
 
     /// 按导出的页面 `bytes` 算层级序号是 `zs` 的几个组件的校验值。
     ///
-    /// 导出的页按内容流的先后排对象，可能和开着的页不一样：撤销删除以后，删掉时空了的内容流被丢掉、后面的往前挪，
-    /// 放回来的对象还记着原来的流号。所以按 [`tag`] 对号。样子一样的几个算出来又不一样、先后也对不上时认不出是
-    /// 哪个，是 `None`。
+    /// 导出的页按内容流的先后排对象，应该和开着的页一样。万一不一样（原版 PDFium 撤销删除以后就会），不能张冠李戴，
+    /// 所以按 [`tag`] 对号。样子一样的几个算出来又不一样、先后也对不上时认不出是哪个，是 `None`。
     fn matched(&self, page: usize, bytes: Vec<u8>, zs: &[usize]) -> Result<Vec<Option<String>>> {
         let exported = Document::load_bytes(self.lib, bytes.clone(), None)?;
         let copy = exported.page(0)?;

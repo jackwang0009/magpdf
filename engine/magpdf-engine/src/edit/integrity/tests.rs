@@ -15,7 +15,7 @@ use crate::checkbox::CheckboxOptions;
 use crate::component::{ComponentKind, ComponentSpec, MARK, OwnedValue};
 use crate::component_digest::HASH;
 use crate::edit::integrity::Checked;
-use crate::edit::{ObjectId, Session};
+use crate::edit::{ObjectId, Session, ZOrder};
 
 // ---- 组件样本 ----
 
@@ -526,7 +526,7 @@ fn a_foreign_rewrite_of_the_page_is_not_reported() {
     });
 }
 
-/// 撤销删除以后内容流的先后可能和开着的页不一样（删掉时空了的流被丢掉），按标记内容对号，不张冠李戴。
+/// 撤销删除以后（删掉时空了的内容流被丢掉）导出页上对象的先后和开着的页一样，组件不张冠李戴。
 #[test]
 fn components_are_not_mixed_up_after_undoing_a_delete() {
     with_library(|lib| {
@@ -557,7 +557,6 @@ fn components_are_not_mixed_up_after_undoing_a_delete() {
             .collect();
         session.delete(&ids[..2]).expect("删");
         session.undo().expect("撤销");
-        // 这时导出页上对象的先后和开着的页不一样（不然这个测试没测到东西）
         let live: Vec<String> = {
             let page = session.doc.keep_page(0).unwrap();
             (0..page.object_count())
@@ -571,8 +570,17 @@ fn components_are_not_mixed_up_after_undoing_a_delete() {
                 .filter_map(|z| page.object(z)?.mark_string(MARK, "type"))
                 .collect()
         };
-        assert_ne!(live, there);
+        assert_eq!(live, there);
         assert_eq!(assert_unmodified(&mut session, "撤销删除以后"), 4);
+        // 万一先后不一样，按样子对号：拿挪层级以前导出的页来认
+        let zs = [0, 1, 2, 3];
+        let earlier = session.export_page(0).expect("导出");
+        let mut found = session.digests(0, &zs).expect("校验值");
+        assert!(found.iter().all(Option::is_some), "{found:?}");
+        session.reorder(&ids[..1], ZOrder::Front).expect("置顶");
+        found.rotate_left(1);
+        assert_eq!(session.matched(0, earlier, &zs).expect("对号"), found);
+        session.undo().expect("撤销");
         // 再生成、改色也认得对
         let text = ids[2];
         let mut changed = session.component(text).expect("组件");

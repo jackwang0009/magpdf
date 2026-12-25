@@ -13,6 +13,8 @@ use crate::component::{ComponentKind, ComponentSpec};
 use crate::edit::{EditError, ObjectId, Paint, Session, ShapeSpec, ZOrder};
 use magpdf_ipc::messages::{LineDash, ShapeKind};
 
+mod order;
+
 const RED: [u8; 3] = [255, 0, 0];
 const GREEN: [u8; 3] = [0, 255, 0];
 const BLUE: [u8; 3] = [0, 0, 255];

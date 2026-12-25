@@ -3,7 +3,7 @@
 PDFium 分支本身在 `magpdf-pdfium` 仓库（分支 `mag/main`），挂在这个目录下的子模块 `src/` 上；**克隆主仓库时默认不取它**，
 `src/` 是个空目录。这里放构建它所需的脚本、参数、补丁与流水线文件。
 `pdfium-sys` 默认链接 `third_party/pdfium-prebuilt/`，里面是这个分支的预编译产物（2026-12-15 起默认就是修补版，不再是 pdfium-binaries 原版）：
-`scripts/fetch-pdfium-prebuilt.ps1` 默认从 `magpdf-pdfium` 的 Release（`v159.0.8138.0-mag.2`，2026-12-21 发布）取；
+`scripts/fetch-pdfium-prebuilt.ps1` 默认从 `magpdf-pdfium` 的 Release（`v159.0.8138.0-mag.3`，2026-12-25 发布）取；
 引擎组用这里的脚本构建出产物之后，用 `pwsh scripts/fetch-pdfium-prebuilt.ps1 -From <out>/dist` 装进去（或者把 `PDFIUM_PREBUILT_DIR`
 指向 `<out>/dist`，不用装），Rust 侧零改动（V01 报告：`docs/p0/V01-原生构建与预编译库.md`）。pdfium-binaries 的原版用 `-Flavor stock`
 装到 `third_party/pdfium-prebuilt-stock/`，只给两种 PDFium 对比的实验用。
@@ -31,8 +31,9 @@ third_party/pdfium/
 
 `chromium/8138`～`chromium/8141` 四个上游分支头指向同一个提交（`5f092b5299`），`build.ps1` 推导版本号时优先采用 `upstream-branch.txt` 里钉住的分支号。
 
-当前 `upstream..mag/main` 有 14 个提交（`mag/main` @ `6537e3b998`），导出成 `patches/pdfium/` 下的 12 个补丁，按顺序打完得到的树和 `mag/main` 相同
-（颜色空间那一项在分支上是三个提交，导出时并成了 0004 一个补丁；远程的 `mag/main` 另有一个只加流水线文件的提交 `636cfe4701`，补丁里没有它）：
+当前 `upstream..mag/main` 有 18 个提交（`mag/main` @ `c78e58a079`）：改 PDFium 的 16 个，导出成 `patches/pdfium/` 下的 14 个补丁
+（颜色空间那一项在分支上是三个提交，导出时并成了 0004 一个补丁），另外 2 个只动流水线文件（`636cfe4701`、`d063decaf0`，在 0012 和 0013 之间），
+没有导出。补丁按顺序打完得到的树，和 `mag/main` 只差 `.github/workflows/build-pdfium.yml`：
 
 ```
 0001  9503125169  [mag-local] build: 以共享库形式构建 pdfium.dll
@@ -49,11 +50,23 @@ third_party/pdfium/
 0010  0b8cb812a0  [upstream-candidate] Keep the rendering intent set by the ri operator
 0011  b29afa5e97  [upstream-candidate] Do not leak graphics state inside a text clip group
 0012  6537e3b998  [upstream-candidate] Write a text with the font resource it was parsed with
+0013  3dba322599  [upstream-candidate] Keep the order of objects that are put back on a page
+0014  c78e58a079  [upstream-candidate] Update the CTMs when content streams are deleted
 ```
 
 0002–0012 是 P0 的 V03 三轮对内容流生成器的修复，每个都带单元测试；做法、测量和各自能不能提交上游，见
 `docs/p0/V03-修复内容流生成器（第一轮）.md`（第三轮在第 11 节）。都还没有提交上游（要先签 Google 的企业贡献者许可协议）。
-在 `6537e3b998` 上，`pdfium_unittests` 1175 个用例里有 3 个本机环境造成的失败，`pdfium_embeddertests` 899 个里有 1 个，都不是这些补丁带来的。
+
+0013、0014 是 2026-12-25 加的，修页面有几条内容流时的两处错误（开着的页看着对，存出来的不对）：
+
+- 0013：摘下来的对象记着原来那条流的序号，流空了被删掉以后序号就过时了。几个对象一起删掉再撤销，先后会乱；再改其中一个，原来的位置上还会多画一份；
+  跨内容流调层级写不下来。现在插回时核对：序号在上下两个对象的流之间、那条流也还在，就留着；不然归到上面那个对象的流，它已经在最上面就在最后新开一条。
+- 0014：删掉空流以后，后面每条流末尾的变换矩阵没有跟着改序号。前面有一条流留下没还原的缩放时，再改后面的对象，大小位置会错。
+
+引擎这边的回归测试在 `engine/magpdf-engine/src/edit/streams/tests/order.rs`（换回 `mag.2` 的 DLL，五个都不过）。
+
+在 `c78e58a079` 上，`pdfium_unittests` 1175 个用例里有 3 个本机环境造成的失败，`pdfium_embeddertests` 904 个里有 1 个，都不是这些补丁带来的
+（清单在 `known-test-failures.txt`）。
 主仓库默认链接的是修补版预编译库（2026-12-15 定的，《P0 复盘材料》C2）：Release 发布之前，按第 3 节构建，再用
 `pwsh scripts/fetch-pdfium-prebuilt.ps1 -From <out>/dist` 装进 `third_party/pdfium-prebuilt/`，或者把 `PDFIUM_PREBUILT_DIR` 指向产物目录。
 
@@ -71,7 +84,7 @@ third_party/pdfium/
 2. 之后同步用 `sync.ps1 -MagRemote <url>`；`patches/pdfium/` 退役（保留到首个 tag 发布为止，作为可追溯记录）。
 3. （已做）把 `ci/build-pdfium.yml` 原样放进该仓库的 `.github/workflows/`（`mag/main` 上的 `[mag-local]` 提交 `636cfe4701`，
    用 GitHub 接口加的，本地检出里没有这个提交）。两边要保持一致。第一次运行无缓存 11 分 43 秒（V01 报告 4.5）。
-4. （已做）在主仓库挂成子模块 `third_party/pdfium/src`，记的是远程 `mag/main` 的 `636cfe4701`。子模块只含 PDFium 本体，
+4. （已做）在主仓库挂成子模块 `third_party/pdfium/src`，记的是远程 `mag/main` 的 `c78e58a079`（`mag.3`；原来是 `636cfe4701`）。子模块只含 PDFium 本体，
    DEPS 子仓库依然由 gclient 管理，所以 `.gclient` 放在子模块的父目录，也就是这个目录（已经在主仓库的 `.gitignore` 里）。
    - 克隆主仓库默认不取子模块，CI 也不取，都不受影响。要从子模块构建：
      `git -c core.autocrlf=false submodule update --init third_party/pdfium/src`（`.gitmodules` 里写了浅克隆，只取那一个提交；带 `-c core.autocrlf=false` 防止全局开着 `core.autocrlf` 的机器把测试 PDF 检出成 CRLF）。
@@ -142,11 +155,11 @@ dist/VERSION  args.gn  LICENSE  licenses/*  PDFiumConfig.cmake  BUILD-INFO.txt
 发布给其他组的预编译包命名为 `pdfium-win-x64-<MAJOR.MINOR.BUILD.PATCH>.zip`，在 `magpdf-pdfium` 仓库打 `v*` 标签发 Release；
 `scripts/fetch-pdfium-prebuilt.ps1` 的 `-Flavor mag|stock` 在分支预编译库（默认）与原版之间切换（《工程规范》第 7 节、V01 报告 8.5）：
 `mag` 从 `https://github.com/jackwang0009/magpdf-pdfium/releases/download/<标签>/pdfium-win-x64-<版本>.zip` 取（标签现在写的是
-`v159.0.8138.0-mag.2`），装到 `third_party/pdfium-prebuilt/`；`stock` 取 pdfium-binaries 的 `chromium/8138`，装到
+`v159.0.8138.0-mag.3`），装到 `third_party/pdfium-prebuilt/`；`stock` 取 pdfium-binaries 的 `chromium/8138`，装到
 `third_party/pdfium-prebuilt-stock/`；`-From <dist 目录或 zip>` 装本地构建，不下载、不查校验和，打印 DLL 的 SHA-256。
 装好的目录里有 `SOURCE.txt`（风味、来源、DLL 的 SHA-256），脚本靠它判断装没装好（两种的 `VERSION` 一样，分不出来）。
 
-2026-12-21 打标签 `v159.0.8138.0-mag.2` 发了第一个 Release（流水线在 GitHub 上从源码构建，附件 `pdfium-win-x64-159.0.8138.0.zip`），zip 的 SHA-256 填进了脚本的 `$MagSha256`。（2026-12-18 先打的 `v159.0.8138.0-mag.1` 构建和测试都过了，但流水线的令牌只读，建不了 Release；流水线加上 `permissions: contents: write` 之后在新提交上打了 `mag.2`，PDFium 代码没有变，`mag.1` 下面没有 Release。）以后发新版照这几步做：
+2026-12-21 打标签 `v159.0.8138.0-mag.2` 发了第一个 Release（流水线在 GitHub 上从源码构建，附件 `pdfium-win-x64-159.0.8138.0.zip`），zip 的 SHA-256 填进了脚本的 `$MagSha256`。（2026-12-18 先打的 `v159.0.8138.0-mag.1` 构建和测试都过了，但流水线的令牌只读，建不了 Release；流水线加上 `permissions: contents: write` 之后在新提交上打了 `mag.2`，PDFium 代码没有变，`mag.1` 下面没有 Release。）2026-12-25 打 `v159.0.8138.0-mag.3` 发了第二个，多了 0013、0014 两个补丁。以后发新版照这几步做：
 
 1. 在 `magpdf-pdfium` 打标签发 Release，确认附件名是 `pdfium-win-x64-159.0.8138.0.zip`（标签和脚本里的 `$MagTag` 要一致）。
 2. 对下载下来的 zip 算 SHA-256（`Get-FileHash <zip> -Algorithm SHA256`），填进脚本的 `$MagSha256`；标签变了同时改 `$MagTag`。

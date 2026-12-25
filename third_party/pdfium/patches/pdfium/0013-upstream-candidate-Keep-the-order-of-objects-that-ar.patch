@@ -1,0 +1,360 @@
+From 3dba322599a8a88df040f6d143edc09a0d6f26e4 Mon Sep 17 00:00:00 2001
+From: jackwang0009 <93422958+jackwang0009@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 09:09:32 +0800
+Subject: [PATCH 13/14] [upstream-candidate] Keep the order of objects that are
+ put back on a page
+
+An object that FPDFPage_RemoveObject() takes off a page keeps the index
+of the content stream it was in, and FPDFPage_InsertObjectAtIndex() only
+looked for a stream when the object had none. That index may be wrong by
+the time the object is inserted again:
+
+- When a removal leaves a stream empty, GenerateContent() deletes the
+  stream and moves the ones after it up, but only updates the objects
+  that are still on the page. With four objects in a stream each,
+  removing the first two and putting them back wrote the second one
+  above the third.
+- When the index is past the last stream, GenerateContent() adds a
+  stream but the object keeps the old index. The next edit of the object
+  added yet another stream, and the object was drawn twice.
+- When the object moves to another place in the page, or comes from a
+  form object, the order of the streams did not follow at all.
+
+The page in memory looked right, and the saved file did not.
+
+Check the index when an object gets inserted. It stays if it is in order
+between the neighbors and the stream exists. This way an object that is
+put back where it was does not cause any other stream to be rewritten.
+Otherwise the object adopts the stream of the neighbor above, or goes to
+a new stream at the end, as objects without a stream already do.
+FPDFPage_InsertObject() takes the same path.
+
+Tests: FPDFEditEmbedderTest.InsertRemovedObjectsBackKeepsOrder,
+InsertRemovedObjectsBackThenEdit, MoveObjectsAcrossContentStreams and
+InsertRemovedObjectBackStaysInItsStream. All but the last one, which is
+there to keep what already worked, fail without this change.
+pdfium_unittests and pdfium_embeddertests: no new failures.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ core/fpdfapi/page/cpdf_pageobjectholder.cpp |  52 ++++--
+ core/fpdfapi/page/cpdf_pageobjectholder.h   |   6 +
+ fpdfsdk/fpdf_edit_embeddertest.cpp          | 170 ++++++++++++++++++++
+ fpdfsdk/fpdf_editpage.cpp                   |   4 +-
+ 4 files changed, 220 insertions(+), 12 deletions(-)
+
+diff --git a/core/fpdfapi/page/cpdf_pageobjectholder.cpp b/core/fpdfapi/page/cpdf_pageobjectholder.cpp
+index a264d8ee77..1043ef5b74 100644
+--- a/core/fpdfapi/page/cpdf_pageobjectholder.cpp
++++ b/core/fpdfapi/page/cpdf_pageobjectholder.cpp
+@@ -17,6 +17,7 @@
+ #include "core/fpdfapi/parser/cpdf_document.h"
+ #include "core/fxcrt/check.h"
+ #include "core/fxcrt/check_op.h"
++#include "core/fxcrt/containers/contains.h"
+ #include "core/fxcrt/containers/unique_ptr_adapters.h"
+ #include "core/fxcrt/fx_extension.h"
+ #include "core/fxcrt/stl_util.h"
+@@ -197,16 +198,11 @@ bool CPDF_PageObjectHolder::InsertPageObjectAtIndex(
+     return false;
+   }
+ 
+-  // Adopt the neighbor's content stream so GenerateContent() rewrites it with
+-  // `page_obj` at the requested position. Otherwise a streamless object is
+-  // appended to /Contents in a new stream and `index` is lost on save.
+-  if (index < page_object_list_.size() &&
+-      page_obj->GetContentStream() == CPDF_PageObject::kNoContentStream) {
+-    int32_t stream = page_object_list_[index]->GetContentStream();
+-    if (stream != CPDF_PageObject::kNoContentStream) {
+-      page_obj->SetContentStream(stream);
+-      dirty_streams_.insert(stream);
+-    }
++  const int32_t stream =
++      GetContentStreamForInsertion(index, page_obj->GetContentStream());
++  page_obj->SetContentStream(stream);
++  if (stream != CPDF_PageObject::kNoContentStream) {
++    dirty_streams_.insert(stream);
+   }
+ 
+   // Unsafe, but the compiler will not complain, because
+@@ -216,6 +212,42 @@ bool CPDF_PageObjectHolder::InsertPageObjectAtIndex(
+   return true;
+ }
+ 
++int32_t CPDF_PageObjectHolder::GetContentStreamForInsertion(
++    size_t index,
++    int32_t stream) const {
++  // GenerateContent() writes an object into the content stream it is in. So for
++  // the order of the objects to survive a save, their stream indexes must never
++  // decrease from one object to the next. Objects without a stream are written
++  // to a new one after all the others, so they have to come last.
++  const bool has_stream = stream != CPDF_PageObject::kNoContentStream;
++  const int32_t previous =
++      index > 0 ? page_object_list_[index - 1]->GetContentStream()
++                : CPDF_PageObject::kNoContentStream;
++  const int32_t next = index < page_object_list_.size()
++                           ? page_object_list_[index]->GetContentStream()
++                           : CPDF_PageObject::kNoContentStream;
++  if (next != CPDF_PageObject::kNoContentStream) {
++    // An object that was removed earlier still has the index of the stream it
++    // was in. Go back there if that is in order. Otherwise, adopt the stream of
++    // the neighbor.
++    return has_stream && previous <= stream && stream <= next ? stream : next;
++  }
++
++  if (index > 0 && previous == CPDF_PageObject::kNoContentStream) {
++    return CPDF_PageObject::kNoContentStream;
++  }
++
++  // There is no stream to adopt. The stream the object was in may have been
++  // deleted since, along with other streams, so its index may be out of range.
++  // It is not if another object is in that stream, or if the stream is about to
++  // be regenerated.
++  const bool stream_exists =
++      has_stream &&
++      (stream == previous ||
++       (stream > previous && pdfium::Contains(dirty_streams_, stream)));
++  return stream_exists ? stream : CPDF_PageObject::kNoContentStream;
++}
++
+ std::unique_ptr<CPDF_PageObject> CPDF_PageObjectHolder::RemovePageObject(
+     CPDF_PageObject* pPageObj) {
+   auto it = std::ranges::find_if(page_object_list_,
+diff --git a/core/fpdfapi/page/cpdf_pageobjectholder.h b/core/fpdfapi/page/cpdf_pageobjectholder.h
+index 7ca2bbffc2..3b0afa4e8d 100644
+--- a/core/fpdfapi/page/cpdf_pageobjectholder.h
++++ b/core/fpdfapi/page/cpdf_pageobjectholder.h
+@@ -101,6 +101,7 @@ class CPDF_PageObjectHolder {
+   CPDF_PageObject* GetPageObjectByIndex(size_t index) const;
+   void AppendPageObject(std::unique_ptr<CPDF_PageObject> pPageObj);
+ 
++  // `page_obj` may have been removed from a page or a form before.
+   bool InsertPageObjectAtIndex(size_t index,
+                                std::unique_ptr<CPDF_PageObject> page_obj);
+ 
+@@ -157,6 +158,11 @@ class CPDF_PageObjectHolder {
+   CPDF_Transparency transparency_;
+ 
+  private:
++  // Returns the content stream to put an object into that gets inserted at
++  // `index`. `stream` is the one it is in so far. Either may be
++  // `CPDF_PageObject::kNoContentStream`.
++  int32_t GetContentStreamForInsertion(size_t index, int32_t stream) const;
++
+   bool background_alpha_needed_ = false;
+   ParseState parse_state_ = ParseState::kNotParsed;
+   RetainPtr<CPDF_Dictionary> const dict_;
+diff --git a/fpdfsdk/fpdf_edit_embeddertest.cpp b/fpdfsdk/fpdf_edit_embeddertest.cpp
+index ebd2eeac4c..4af6b817c3 100644
+--- a/fpdfsdk/fpdf_edit_embeddertest.cpp
++++ b/fpdfsdk/fpdf_edit_embeddertest.cpp
+@@ -52,6 +52,7 @@
+ 
+ using pdfium::kBlankPage200x200Png;
+ using pdfium::kHelloWorldPng;
++using testing::ElementsAre;
+ using testing::HasSubstr;
+ using testing::Not;
+ using testing::UnorderedElementsAreArray;
+@@ -140,6 +141,43 @@ RetainPtr<const CPDF_Array> GetWidthsArrayForCidFont(const CPDF_Font* font) {
+   return cidfont_dict->GetArrayFor("W");
+ }
+ 
++// Adds a 10x10 rectangle whose lower left corner is at (`x`, 10) on top of
++// everything else, in a content stream of its own.
++void AddRectInItsOwnStream(FPDF_PAGE page, float x) {
++  FPDF_PAGEOBJECT rect = FPDFPageObj_CreateNewRect(x, 10, 10, 10);
++  ASSERT_TRUE(rect);
++  ASSERT_TRUE(FPDFPath_SetDrawMode(rect, FPDF_FILLMODE_ALTERNATE, 0));
++  ASSERT_TRUE(
++      FPDFPage_InsertObjectAtIndex(page, rect, FPDFPage_CountObjects(page)));
++  ASSERT_TRUE(FPDFPage_GenerateContent(page));
++}
++
++// The left edges of the objects on `page`, from bottom to top.
++std::vector<int> GetLeftEdges(FPDF_PAGE page) {
++  std::vector<int> edges;
++  for (int i = 0; i < FPDFPage_CountObjects(page); ++i) {
++    float left;
++    float bottom;
++    float right;
++    float top;
++    if (!FPDFPageObj_GetBounds(FPDFPage_GetObject(page, i), &left, &bottom,
++                               &right, &top)) {
++      return {};
++    }
++    edges.push_back(FXSYS_roundf(left));
++  }
++  return edges;
++}
++
++// The content stream indexes of the objects on `page`, from bottom to top.
++std::vector<int> GetContentStreams(FPDF_PAGE page) {
++  std::vector<int> streams;
++  for (const auto& obj : *CPDFPageFromFPDFPage(page)) {
++    streams.push_back(obj->GetContentStream());
++  }
++  return streams;
++}
++
+ }  // namespace
+ 
+ class FPDFEditEmbedderTest : public EmbedderTest {
+@@ -2428,6 +2466,138 @@ TEST_F(FPDFEditEmbedderTest, InsertObjectAtIndexAcrossContentStreams) {
+   EXPECT_EQ(1, saved_cpdf_page->GetPageObjectByIndex(4)->GetContentStream());
+ }
+ 
++TEST_F(FPDFEditEmbedderTest, InsertRemovedObjectsBackKeepsOrder) {
++  ScopedFPDFDocument doc(FPDF_CreateNewDocument());
++  ScopedFPDFPage page(FPDFPage_New(doc.get(), 0, 200, 200));
++  ASSERT_TRUE(page);
++  for (int x : {10, 30, 50, 70}) {
++    AddRectInItsOwnStream(page.get(), x);
++  }
++  ASSERT_THAT(GetContentStreams(page.get()), ElementsAre(0, 1, 2, 3));
++
++  // Removing the first two objects removes their streams, and the other two
++  // streams move to index 0 and 1.
++  ScopedFPDFPageObject first(FPDFPage_GetObject(page.get(), 0));
++  ScopedFPDFPageObject second(FPDFPage_GetObject(page.get(), 1));
++  ASSERT_TRUE(FPDFPage_RemoveObject(page.get(), first.get()));
++  ASSERT_TRUE(FPDFPage_RemoveObject(page.get(), second.get()));
++  ASSERT_TRUE(FPDFPage_GenerateContent(page.get()));
++  ASSERT_THAT(GetContentStreams(page.get()), ElementsAre(0, 1));
++
++  // `second` still remembers index 1, which is now the stream of the topmost
++  // object.
++  ASSERT_TRUE(FPDFPage_InsertObjectAtIndex(page.get(), first.release(), 0));
++  ASSERT_TRUE(FPDFPage_InsertObjectAtIndex(page.get(), second.release(), 1));
++  ASSERT_TRUE(FPDFPage_GenerateContent(page.get()));
++  EXPECT_THAT(GetLeftEdges(page.get()), ElementsAre(10, 30, 50, 70));
++  EXPECT_THAT(GetContentStreams(page.get()), ElementsAre(0, 0, 0, 1));
++
++  ScopedFPDFPage reloaded(FPDF_LoadPage(doc.get(), 0));
++  EXPECT_THAT(GetLeftEdges(reloaded.get()), ElementsAre(10, 30, 50, 70));
++}
++
++TEST_F(FPDFEditEmbedderTest, InsertRemovedObjectsBackThenEdit) {
++  ScopedFPDFDocument doc(FPDF_CreateNewDocument());
++  ScopedFPDFPage page(FPDFPage_New(doc.get(), 0, 200, 200));
++  ASSERT_TRUE(page);
++  for (int x : {10, 30, 50}) {
++    AddRectInItsOwnStream(page.get(), x);
++  }
++
++  ScopedFPDFPageObject bottom(FPDFPage_GetObject(page.get(), 0));
++  ScopedFPDFPageObject top(FPDFPage_GetObject(page.get(), 2));
++  ASSERT_TRUE(FPDFPage_RemoveObject(page.get(), bottom.get()));
++  ASSERT_TRUE(FPDFPage_RemoveObject(page.get(), top.get()));
++  ASSERT_TRUE(FPDFPage_GenerateContent(page.get()));
++
++  // There is no stream with the index `top` remembers any more.
++  FPDF_PAGEOBJECT top_object = top.get();
++  ASSERT_TRUE(FPDFPage_InsertObjectAtIndex(page.get(), bottom.release(), 0));
++  ASSERT_TRUE(FPDFPage_InsertObjectAtIndex(page.get(), top.release(), 2));
++  ASSERT_TRUE(FPDFPage_GenerateContent(page.get()));
++  EXPECT_THAT(GetContentStreams(page.get()), ElementsAre(0, 0, 1));
++
++  // An edit has to rewrite the stream the object is in, not add another one.
++  FPDFPageObj_Transform(top_object, 1, 0, 0, 1, 20, 0);
++  ASSERT_TRUE(FPDFPage_GenerateContent(page.get()));
++
++  ScopedFPDFPage reloaded(FPDF_LoadPage(doc.get(), 0));
++  EXPECT_THAT(GetLeftEdges(reloaded.get()), ElementsAre(10, 30, 70));
++}
++
++TEST_F(FPDFEditEmbedderTest, MoveObjectsAcrossContentStreams) {
++  ScopedFPDFDocument doc(FPDF_CreateNewDocument());
++  ScopedFPDFPage page(FPDFPage_New(doc.get(), 0, 200, 200));
++  ASSERT_TRUE(page);
++  for (int x : {10, 30, 50}) {
++    AddRectInItsOwnStream(page.get(), x);
++  }
++
++  // The bottommost object to the top.
++  ScopedFPDFPageObject object(FPDFPage_GetObject(page.get(), 0));
++  ASSERT_TRUE(FPDFPage_RemoveObject(page.get(), object.get()));
++  ASSERT_TRUE(FPDFPage_InsertObjectAtIndex(page.get(), object.release(), 2));
++  ASSERT_TRUE(FPDFPage_GenerateContent(page.get()));
++  EXPECT_THAT(GetLeftEdges(page.get()), ElementsAre(30, 50, 10));
++  EXPECT_THAT(GetContentStreams(page.get()), ElementsAre(0, 1, 2));
++  {
++    ScopedFPDFPage reloaded(FPDF_LoadPage(doc.get(), 0));
++    EXPECT_THAT(GetLeftEdges(reloaded.get()), ElementsAre(30, 50, 10));
++  }
++
++  // The topmost object to the bottom.
++  object.reset(FPDFPage_GetObject(page.get(), 2));
++  ASSERT_TRUE(FPDFPage_RemoveObject(page.get(), object.get()));
++  ASSERT_TRUE(FPDFPage_InsertObjectAtIndex(page.get(), object.release(), 0));
++  ASSERT_TRUE(FPDFPage_GenerateContent(page.get()));
++  EXPECT_THAT(GetContentStreams(page.get()), ElementsAre(0, 0, 1));
++  {
++    ScopedFPDFPage reloaded(FPDF_LoadPage(doc.get(), 0));
++    EXPECT_THAT(GetLeftEdges(reloaded.get()), ElementsAre(10, 30, 50));
++  }
++
++  // FPDFPage_InsertObject() puts the object on top as well.
++  object.reset(FPDFPage_GetObject(page.get(), 0));
++  ASSERT_TRUE(FPDFPage_RemoveObject(page.get(), object.get()));
++  ASSERT_TRUE(FPDFPage_InsertObject(page.get(), object.release()));
++  ASSERT_TRUE(FPDFPage_GenerateContent(page.get()));
++  {
++    ScopedFPDFPage reloaded(FPDF_LoadPage(doc.get(), 0));
++    EXPECT_THAT(GetLeftEdges(reloaded.get()), ElementsAre(30, 50, 10));
++  }
++}
++
++TEST_F(FPDFEditEmbedderTest, InsertRemovedObjectBackStaysInItsStream) {
++  // Content stream 0: page objects 0-14.
++  // Content stream 1: page objects 15-17.
++  // Content stream 2: page object 18.
++  ASSERT_TRUE(OpenDocument("split_streams.pdf"));
++  ScopedPage page = LoadScopedPage(0);
++  ASSERT_TRUE(page);
++  const std::vector<int> streams = GetContentStreams(page.get());
++  ASSERT_EQ(19u, streams.size());
++
++  // The last object of a stream does not move on to the next stream, and an
++  // object that is alone in its stream goes back there as long as the stream is
++  // still around.
++  for (int index : {14, 15, 17, 18}) {
++    ScopedFPDFPageObject object(FPDFPage_GetObject(page.get(), index));
++    ASSERT_TRUE(FPDFPage_RemoveObject(page.get(), object.get()));
++    ASSERT_TRUE(
++        FPDFPage_InsertObjectAtIndex(page.get(), object.release(), index));
++    EXPECT_EQ(streams, GetContentStreams(page.get())) << index;
++  }
++  for (int index : {14, 15, 17}) {
++    ScopedFPDFPageObject object(FPDFPage_GetObject(page.get(), index));
++    ASSERT_TRUE(FPDFPage_RemoveObject(page.get(), object.get()));
++    ASSERT_TRUE(FPDFPage_GenerateContent(page.get()));
++    ASSERT_TRUE(
++        FPDFPage_InsertObjectAtIndex(page.get(), object.release(), index));
++    ASSERT_TRUE(FPDFPage_GenerateContent(page.get()));
++    EXPECT_EQ(streams, GetContentStreams(page.get())) << index;
++  }
++}
++
+ TEST_F(FPDFEditEmbedderTest, InsertAndRemoveLargeFile) {
+   const int kOriginalObjectCount = 600;
+ 
+diff --git a/fpdfsdk/fpdf_editpage.cpp b/fpdfsdk/fpdf_editpage.cpp
+index 0335720486..2df82b0703 100644
+--- a/fpdfsdk/fpdf_editpage.cpp
++++ b/fpdfsdk/fpdf_editpage.cpp
+@@ -407,9 +407,9 @@ FPDFPage_InsertObject(FPDF_PAGE page, FPDF_PAGEOBJECT page_object) {
+   }
+ 
+   pPageObj->SetDirty(true);
+-  pPage->AppendPageObject(std::move(pPageObjHolder));
+   CalcBoundingBox(pPageObj);
+-  return true;
++  return pPage->InsertPageObjectAtIndex(pPage->GetPageObjectCount(),
++                                        std::move(pPageObjHolder));
+ }
+ 
+ FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
+-- 
+2.51.2.windows.1
+

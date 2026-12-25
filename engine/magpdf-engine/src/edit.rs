@@ -235,12 +235,9 @@ pub enum EditError {
     SourceProtected,
     #[error("历史记录只有 {total} 步，跳不到第 {applied} 步")]
     NoHistoryStep { applied: usize, total: usize },
-    /// 要挪的对象和要越过的对象在页面的不同内容流里，PDFium 写不出新的先后（见 `Session::order_written`）。
-    #[error(
-        "第 {} 页的这几个对象和要越过的对象不在同一段页面内容里，原型还调不了它们的先后",
-        .page + 1
-    )]
-    ReorderAcrossStreams { page: usize },
+    /// 调完层级以后，写进内容流的先后和页面上的对不上（见 `Session::order_written`）。
+    #[error("第 {} 页上这几个对象调整层级以后，存下来的先后对不上，没有改", .page + 1)]
+    OrderNotWritten { page: usize },
     /// OCR 文字层写不成，内容是给用户看的说明。
     #[error("{0}")]
     OcrLayer(String),
@@ -471,7 +468,7 @@ enum Atom {
     },
     /// 同 `Replace`，换上去的是新建的对象（缩放画的图形时重新生成的路径），没有所在的内容流：先插在原对象前面
     /// 沿用它的内容流，再摘原来的。反过来（先摘后插）它会挪到上面对象的流或者新开的流里，原来那条流空了会被删掉，
-    /// 撤销记录里那个对象记的流序号就对不上了。
+    /// 撤销以后原来的对象也回不到自己那条流里。
     Reshape {
         id: ObjectId,
         spare: Option<DetachedObject>,
@@ -1265,7 +1262,7 @@ impl<'lib> Session<'lib> {
                 };
                 let page = *page;
                 if !self.order_written(page)? {
-                    return Err(EditError::ReorderAcrossStreams { page });
+                    return Err(EditError::OrderNotWritten { page });
                 }
                 if let Some(before) = layouts.get(&page)
                     && self.clip_layout(page)?.as_ref() != Some(before)
@@ -1327,9 +1324,9 @@ impl<'lib> Session<'lib> {
     /// 内容流里写下来的先后和页面上的一样吗：按现在的内容流重新解析一份这一页，逐个比对象的种类、包围盒和
     /// 颜色（叠在一起的同样大小的方块只差颜色）。
     ///
-    /// PDFium 重新生成内容流时只重写改过的那几条流，每个对象写回它原来所在的那条，流和流在 `/Contents`
-    /// 里的先后不变；摘下再插回的对象也还记着原来那条流（公开接口改不了）。所以对象分在几条流里时，
-    /// 跨流调层级页面上看着对，写下来的还是原来的先后，存盘再打开就变回去了。
+    /// PDFium 重新生成内容流时只重写改过的那几条流，每个对象写回它记着的那条，流和流在 `/Contents` 里的先后
+    /// 不变。摘下再插回的对象，记着的流和新位置对不上时跟着旁边的对象走（分支上的补丁，原版不核对，跨流调
+    /// 层级写下来的还是原来的先后）。按理不会对不上了，留着核对：存盘再打开就变回去的话，不如当场不改。
     ///
     /// Form（置入的组件、内容组）自己不画颜色，不能比：刚置入的读不出颜色，重新解析出来的是图形状态里的默认黑色。
     /// 换成比里面的东西，同样大小的两个章叠在一起也分得出来。
@@ -7081,7 +7078,7 @@ mod tests {
     }
 
     /// 叠在一起的方块调层级：最上面的是点得中的那个；撤销回到原来的顺序；顺序没变时什么也不做；存盘再打开
-    /// 顺序还在。深色方块在第一段内容流里，后加的三个在第二段里：跨段挪深色方块写不下来，原样拒绝。
+    /// 顺序还在。深色方块在第一段内容流里，后加的三个在第二段里：跨段挪深色方块一样行。
     #[test]
     fn reordering_changes_what_is_on_top() {
         use pdfium_sys::Document;
@@ -7150,14 +7147,13 @@ mod tests {
             assert_eq!((still.version, still.pages.len()), (2, 0));
             assert_eq!(session.history().entries.len(), 1, "不记撤销");
 
-            // 深色方块在另一段内容流里：挪到上面写不下来，拒绝，页面原样
-            assert!(matches!(
-                session.reorder(&[dark], ZOrder::Front),
-                Err(EditError::ReorderAcrossStreams { page: 0 })
-            ));
+            // 深色方块在另一段内容流里
+            session.reorder(&[dark], ZOrder::Front).unwrap();
+            assert_eq!(order(session), [red, blue, green, dark]);
+            assert_eq!(top(session), dark);
+            session.undo().unwrap();
             assert_eq!(order(session), ids);
             assert_eq!(top(session), green);
-            assert_eq!(session.version(), 2);
 
             session.reorder(&[red, blue], ZOrder::Forward).unwrap();
             assert_eq!(order(session), [dark, green, red, blue]);
@@ -7175,7 +7171,7 @@ mod tests {
     }
 
     /// 页上有刚置入的组件时调层级：原来的内容之间、同一段里的照样能调，不因为组件的颜色读法不同误报；两个同样大小、
-    /// 内容不同的组件分在两段里，挪不过去的仍然拒绝，不会看着换了、存下来没换。
+    /// 内容不同的组件分在两段里，换过来以后存下来的也是换过来的。
     #[test]
     fn placed_components_do_not_block_reordering() {
         use pdfium_sys::Document;
@@ -7210,13 +7206,9 @@ mod tests {
             session.reorder(&[first], ZOrder::Forward).unwrap();
             assert_eq!(order(session)[1..], [second, first, left, right]);
 
-            // 两个组件是先后放上去的，各在一段内容流里：现在还写不下来，原样拒绝
-            let before = order(session);
-            assert!(matches!(
-                session.reorder(&[left], ZOrder::Front),
-                Err(EditError::ReorderAcrossStreams { page: 0 })
-            ));
-            assert_eq!(order(session), before);
+            // 两个组件是先后放上去的，各在一段内容流里
+            session.reorder(&[left], ZOrder::Front).unwrap();
+            assert_eq!(order(session)[1..], [second, first, right, left]);
             // 两个组件左上角在一处，靠内容分出谁在上面
             let looks = |page: &pdfium_sys::Page<'_>| -> Vec<(i32, Option<String>)> {
                 (0..page.object_count())

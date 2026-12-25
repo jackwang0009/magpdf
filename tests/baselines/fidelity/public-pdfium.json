@@ -2,11 +2,11 @@
  "format": 1,
  "kind": "magpdf-fidelity-baseline",
  "meta": {
-  "cli_sha256": "8bd833c3fbe8a5f5145e22ed6923f8b784c5397fb94d6e1d7b2fa74249b531db",
-  "commit": "db4160a27b60a970efa5fa86d700fe5fe8a0262a",
-  "generated": "2026-12-24T13:22:05+08:00",
+  "cli_sha256": "af02c7ccf2f25ef39ce9fda5af3da34dd30ff57dc9721eecdeb38fb054a5af5e",
+  "commit": "2947a0737d757cb389a3a96bb87811bd7e9c16d6",
+  "generated": "2026-12-25T09:48:19+08:00",
   "machine": "JACK",
-  "pdfium_dll_sha256": "28b9152a377f9ee33ac91bf29d086030e37e3b99884c8b4bceaa5753719a75a8",
+  "pdfium_dll_sha256": "7337c9e9daa9a5d86ef5326f3efda08546fbdb06efd7282fe37374b6992f06c0",
   "pdfium_version": "159.0.8138.0"
  },
  "set": "public-pdfium",

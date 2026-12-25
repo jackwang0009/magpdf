@@ -37,7 +37,7 @@ if (-not $NoBuild) {
 
 # 登记的失败：每行“<测试程序> <用例名>  # 原因”
 $known = @{}
-foreach ($line in Get-Content (Join-Path $here 'known-test-failures.txt')) {
+foreach ($line in Get-Content (Join-Path $here 'known-test-failures.txt') -Encoding UTF8) {
     $text = ($line -replace '#.*$', '').Trim()
     if (-not $text) { continue }
     $exe, $name = $text -split '\s+', 2

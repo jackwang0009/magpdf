@@ -3,18 +3,18 @@
  "format": 1,
  "set": "public-pdfium",
  "meta": {
-  "cli_sha256": "a5b9585b0d67cb43f02c21959335048380b1ba98ae4a6e7d10c6452ccc4282f4",
+  "cli_sha256": "af02c7ccf2f25ef39ce9fda5af3da34dd30ff57dc9721eecdeb38fb054a5af5e",
   "cli_version": "0.1.0",
-  "commit": "03da4568aa5a66096bf85addc11428c9c2739b91",
+  "commit": "2947a0737d757cb389a3a96bb87811bd7e9c16d6",
   "corpus": {
    "bytes": 2848890,
    "files": 346,
    "sha256": "0cfbd442a229d5805df4739b77d0faad60f8c27e349fd96c8ad7e82a041b9657"
   },
-  "generated": "2026-12-21T10:22:13+08:00",
+  "generated": "2026-12-25T09:48:38+08:00",
   "has_ops": true,
   "machine": "JACK",
-  "pdfium_dll_sha256": "28b9152a377f9ee33ac91bf29d086030e37e3b99884c8b4bceaa5753719a75a8",
+  "pdfium_dll_sha256": "7337c9e9daa9a5d86ef5326f3efda08546fbdb06efd7282fe37374b6992f06c0",
   "pdfium_version": "159.0.8138.0",
   "root_source": "resources",
   "scale": 2.0,

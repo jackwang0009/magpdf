@@ -1,0 +1,167 @@
+From c78e58a07900fb2c6f6f3ca3d501f527780469b4 Mon Sep 17 00:00:00 2001
+From: jackwang0009 <93422958+jackwang0009@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 09:12:47 +0800
+Subject: [PATCH 14/14] [upstream-candidate] Update the CTMs when content
+ streams are deleted
+
+CPDF_PageObjectHolder remembers the CTM at the end of every content
+stream by stream index. GenerateContent() needs it to undo the CTM an
+earlier stream leaves behind, and to leave the right one behind for the
+next stream. When CPDF_PageContentManager deleted an empty stream, it
+updated the stream indexes of the page objects, but not the indexes of
+the CTMs. From then on the streams after the deleted one were written
+with the CTM of another stream: in a page where the second stream scales
+the third, removing the only object of the first stream and then moving
+an object in the third one wrote that object at twice the size.
+
+Renumber the CTMs together with the streams. Only streams that do not
+change the CTM get deleted, so the CTMs of the others stay the same.
+
+Test: FPDFEditEmbedderTest.RemoveStreamBeforeLeakyCTM.
+pdfium_unittests and pdfium_embeddertests: no new failures.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ core/fpdfapi/edit/cpdf_pagecontentmanager.cpp |  9 ++-
+ core/fpdfapi/page/cpdf_pageobjectholder.cpp   |  4 ++
+ core/fpdfapi/page/cpdf_pageobjectholder.h     |  3 +
+ fpdfsdk/fpdf_edit_embeddertest.cpp            | 57 +++++++++++++++++++
+ 4 files changed, 72 insertions(+), 1 deletion(-)
+
+diff --git a/core/fpdfapi/edit/cpdf_pagecontentmanager.cpp b/core/fpdfapi/edit/cpdf_pagecontentmanager.cpp
+index 82d93a82e9..0b808ce052 100644
+--- a/core/fpdfapi/edit/cpdf_pagecontentmanager.cpp
++++ b/core/fpdfapi/edit/cpdf_pagecontentmanager.cpp
+@@ -219,11 +219,18 @@ void CPDF_PageContentManager::ExecuteScheduledRemovals() {
+   }
+ 
+   // Create a mapping from the old to the new stream indexes, shifted due to the
+-  // deletion of the |streams_to_remove_|.
++  // deletion of the |streams_to_remove_|. The CTMs are stored by stream index,
++  // so they have to shift as well. The removed streams do not change the CTM,
++  // or else they would not be empty.
+   std::map<size_t, size_t> stream_index_mapping;
++  CPDF_PageObjectHolder::CTMMap all_ctms;
+   for (size_t i = 0; i < streams_left.size(); ++i) {
+     stream_index_mapping[streams_left[i]] = i;
++    all_ctms[pdfium::checked_cast<int32_t>(i)] =
++        page_obj_holder_->GetCTMAtEndOfStream(
++            pdfium::checked_cast<int32_t>(streams_left[i]));
+   }
++  page_obj_holder_->SetAllCTMs(std::move(all_ctms));
+ 
+   // Update the page objects' content stream indexes.
+   for (const auto& obj : *page_obj_holder_) {
+diff --git a/core/fpdfapi/page/cpdf_pageobjectholder.cpp b/core/fpdfapi/page/cpdf_pageobjectholder.cpp
+index 1043ef5b74..43cc35edf7 100644
+--- a/core/fpdfapi/page/cpdf_pageobjectholder.cpp
++++ b/core/fpdfapi/page/cpdf_pageobjectholder.cpp
+@@ -151,6 +151,10 @@ CFX_Matrix CPDF_PageObjectHolder::GetCTMAtEndOfStream(int32_t stream) {
+   return it != all_ctms_.end() ? it->second : all_ctms_.rbegin()->second;
+ }
+ 
++void CPDF_PageObjectHolder::SetAllCTMs(CTMMap all_ctms) {
++  all_ctms_ = std::move(all_ctms);
++}
++
+ void CPDF_PageObjectHolder::LoadTransparencyInfo() {
+   RetainPtr<const CPDF_Dictionary> pGroup = dict_->GetDictFor("Group");
+   if (!pGroup) {
+diff --git a/core/fpdfapi/page/cpdf_pageobjectholder.h b/core/fpdfapi/page/cpdf_pageobjectholder.h
+index 3b0afa4e8d..a5c8748d4b 100644
+--- a/core/fpdfapi/page/cpdf_pageobjectholder.h
++++ b/core/fpdfapi/page/cpdf_pageobjectholder.h
+@@ -143,6 +143,9 @@ class CPDF_PageObjectHolder {
+   // `stream` must be non-negative.
+   CFX_Matrix GetCTMAtEndOfStream(int32_t stream);
+ 
++  // For when the indexes of the content streams change.
++  void SetAllCTMs(CTMMap all_ctms);
++
+   AllRemovedResourcesMap& all_removed_resources_map() {
+     return all_removed_resources_map_;
+   }
+diff --git a/fpdfsdk/fpdf_edit_embeddertest.cpp b/fpdfsdk/fpdf_edit_embeddertest.cpp
+index 4af6b817c3..c8de765a3b 100644
+--- a/fpdfsdk/fpdf_edit_embeddertest.cpp
++++ b/fpdfsdk/fpdf_edit_embeddertest.cpp
+@@ -21,12 +21,15 @@
+ #include "core/fpdfapi/page/cpdf_pageobject.h"
+ #include "core/fpdfapi/parser/cpdf_array.h"
+ #include "core/fpdfapi/parser/cpdf_dictionary.h"
++#include "core/fpdfapi/parser/cpdf_document.h"
+ #include "core/fpdfapi/parser/cpdf_number.h"
++#include "core/fpdfapi/parser/cpdf_reference.h"
+ #include "core/fpdfapi/parser/cpdf_stream.h"
+ #include "core/fpdfapi/parser/cpdf_stream_acc.h"
+ #include "core/fxcrt/check.h"
+ #include "core/fxcrt/compiler_specific.h"
+ #include "core/fxcrt/fx_codepage.h"
++#include "core/fxcrt/fx_string_wrappers.h"
+ #include "core/fxcrt/fx_system.h"
+ #include "core/fxcrt/span.h"
+ #include "core/fxcrt/stl_util.h"
+@@ -2598,6 +2601,60 @@ TEST_F(FPDFEditEmbedderTest, InsertRemovedObjectBackStaysInItsStream) {
+   }
+ }
+ 
++TEST_F(FPDFEditEmbedderTest, RemoveStreamBeforeLeakyCTM) {
++  // Three content streams with a rectangle each. The second one leaves a scaled
++  // CTM behind for the third one.
++  ScopedFPDFDocument doc(FPDF_CreateNewDocument());
++  {
++    ScopedFPDFPage page(FPDFPage_New(doc.get(), 0, 200, 200));
++    ASSERT_TRUE(page);
++    CPDF_Document* cpdf_doc = CPDFDocumentFromFPDFDocument(doc.get());
++    auto contents = cpdf_doc->NewIndirect<CPDF_Array>();
++    for (const char* data :
++         {"10 10 10 10 re f\n", "2 0 0 2 0 0 cm 15 10 10 10 re f\n",
++          "25 10 10 10 re f\n"}) {
++      fxcrt::ostringstream buf;
++      buf << data;
++      contents->AppendNew<CPDF_Reference>(
++          cpdf_doc, cpdf_doc->NewIndirect<CPDF_Stream>(&buf)->GetObjNum());
++    }
++    CPDFPageFromFPDFPage(page.get())
++        ->GetMutableDict()
++        ->SetNewFor<CPDF_Reference>("Contents", cpdf_doc,
++                                    contents->GetObjNum());
++  }
++
++  ScopedFPDFPage page(FPDF_LoadPage(doc.get(), 0));
++  ASSERT_THAT(GetLeftEdges(page.get()), ElementsAre(10, 30, 50));
++  ASSERT_THAT(GetContentStreams(page.get()), ElementsAre(0, 1, 2));
++
++  // The streams move, and the CTMs at their beginnings and ends with them.
++  ScopedFPDFPageObject object(FPDFPage_GetObject(page.get(), 0));
++  ASSERT_TRUE(FPDFPage_RemoveObject(page.get(), object.get()));
++  ASSERT_TRUE(FPDFPage_GenerateContent(page.get()));
++  ASSERT_THAT(GetContentStreams(page.get()), ElementsAre(0, 1));
++  {
++    ScopedFPDFPage reloaded(FPDF_LoadPage(doc.get(), 0));
++    EXPECT_THAT(GetLeftEdges(reloaded.get()), ElementsAre(30, 50));
++  }
++
++  // Edit an object in the last stream.
++  FPDFPageObj_Transform(FPDFPage_GetObject(page.get(), 1), 1, 0, 0, 1, 20, 0);
++  ASSERT_TRUE(FPDFPage_GenerateContent(page.get()));
++  {
++    ScopedFPDFPage reloaded(FPDF_LoadPage(doc.get(), 0));
++    EXPECT_THAT(GetLeftEdges(reloaded.get()), ElementsAre(30, 70));
++  }
++
++  // Rewrite the stream with the leaky CTM.
++  ASSERT_TRUE(FPDFPage_InsertObjectAtIndex(page.get(), object.release(), 0));
++  ASSERT_TRUE(FPDFPage_GenerateContent(page.get()));
++  {
++    ScopedFPDFPage reloaded(FPDF_LoadPage(doc.get(), 0));
++    EXPECT_THAT(GetLeftEdges(reloaded.get()), ElementsAre(10, 30, 70));
++  }
++}
++
+ TEST_F(FPDFEditEmbedderTest, InsertAndRemoveLargeFile) {
+   const int kOriginalObjectCount = 600;
+ 
+-- 
+2.51.2.windows.1
+
