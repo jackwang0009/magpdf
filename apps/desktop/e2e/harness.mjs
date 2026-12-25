@@ -102,10 +102,14 @@ export function resizeWindow(appPid, { width, height }) {
   ]);
 }
 
+/** 脚本请它关过窗口的进程。 */
+const askedToClose = new Set();
+
 /**
  * 请主进程的窗口关掉：给它发 WM_CLOSE，和点右上角的关闭按钮一样。不激活窗口，不动真实的鼠标键盘。
  */
 export function requestWindowClose(appPid) {
+  askedToClose.add(appPid);
   const WM_CLOSE = 0x0010;
   execFileSync('powershell.exe', [
     '-NoProfile',
@@ -137,6 +141,16 @@ export async function launchApp(appBin, files, options = {}) {
       ...options.env,
     },
     stdio: ['ignore', 'ignore', 'inherit'],
+  });
+  // 脚本结束掉的（有 signal）、脚本请它关的不说；程序自己崩了、窗口被别人关了写一句，免得和测试失败分不清
+  app.on('exit', (code, signal) => {
+    if (signal || (code === 0 && askedToClose.has(app.pid))) return;
+    const seconds = ((Date.now() - launched) / 1000).toFixed(1);
+    console.error(
+      code === 0
+        ? `窗口关了，不是用 requestWindowClose 关的：启动后 ${seconds} 秒`
+        : `程序自己退出了：退出码 0x${(code >>> 0).toString(16)}，启动后 ${seconds} 秒`,
+    );
   });
   return { app, port, scratch, launched };
 }
