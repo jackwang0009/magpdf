@@ -12,9 +12,10 @@
  *
  * 会弹系统对话框、会真的打印、会打开别的程序的命令在页面里截住，当作用户点了取消，只记下“发过这条命令”。系统剪贴板
  * 也换成页面里的一个假的。
- * 结果写到 target/sweep/<部分>.json。
+ * 结果写到 target/sweep/<部分>.json（大字号的写到 target/sweep/large/）。
  *
  *   MAGPDF_SWEEP_SIZE    窗口多大，如 960x600（最小的窗口）；默认不改
+ *   MAGPDF_SWEEP_FONT    large：界面字号按“大”开（偏好设置 ui.fontSize）；默认是标准
  */
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -61,9 +62,12 @@ const SUITE = [
 ];
 if (process.argv.length < 3) process.exit((await runSuite(SUITE, 4)) ? 0 : 1);
 
+const fontSize = process.env.MAGPDF_SWEEP_FONT ?? '';
+if (fontSize !== '' && fontSize !== 'large') throw new Error('MAGPDF_SWEEP_FONT 只能是 large');
+
 const [part, only] = process.argv.slice(2);
 const [mode, stateName = 'none'] = part.split(':');
-const out = join(repo, 'target/sweep');
+const out = join(repo, 'target/sweep', fontSize);
 mkdirSync(out, { recursive: true });
 const work = mkdtempSync(join(tmpdir(), 'magpdf-e2e-sweep-'));
 
@@ -93,7 +97,7 @@ async function runSuite(parts, width) {
  */
 async function launchAfterCrash() {
   const env = { MAGPDF_OVERLAY_BASE: file };
-  const first = await launchApp(appBin, [file], { env });
+  const first = await launchApp(appBin, [file], { env, ...preparedData() });
   const session = join(first.scratch, 'data', 'local', 'recovery', `session-${first.app.pid}.json`);
   await waitFor(
     '恢复文件里记下开着的文档',
@@ -108,6 +112,16 @@ async function launchAfterCrash() {
     10_000,
   );
   return launchApp(appBin, [file], { scratch: first.scratch, env });
+}
+
+/** 按大字号跑时先在临时目录里写好设置，交给 {@link launchApp}；标准字号什么也不用给。 */
+function preparedData() {
+  if (!fontSize) return {};
+  const scratch = mkdtempSync(join(tmpdir(), 'magpdf-e2e-sweep-data-'));
+  const roaming = join(scratch, 'data', 'roaming');
+  mkdirSync(roaming, { recursive: true });
+  writeFileSync(join(roaming, 'settings.json'), JSON.stringify({ fmt: 1, ui: { fontSize } }));
+  return { scratch };
 }
 
 /** 各种状态下选中什么：按页面坐标（左上角为原点，pt）点。null 是没开文档。 */
@@ -151,7 +165,7 @@ writeFileSync(file, samplePdf());
 const running =
   mode === 'styles'
     ? await launchAfterCrash()
-    : await launchApp(appBin, STATES[stateName] === null ? [] : [file]);
+    : await launchApp(appBin, STATES[stateName] === null ? [] : [file], preparedData());
 const { browser, page } = await connect(running.port);
 const size = /^(\d+)x(\d+)$/.exec(process.env.MAGPDF_SWEEP_SIZE ?? '');
 if (size) await page.setViewportSize({ width: Number(size[1]), height: Number(size[2]) });
@@ -1159,7 +1173,10 @@ try {
   /** 最上面那个开着的对话框：按钮的样子、主按钮几个、按 Tab 走到的控件框的颜色。 */
   async function checkStyles(where) {
     await page.mouse.move(1, 1);
-    const found = await page.evaluate(() => {
+    // 按钮的字号、高度跟着界面字号走
+    const size =
+      fontSize === 'large' ? { font: '14px', row: '28px' } : { font: '12px', row: '24px' };
+    const found = await page.evaluate((size) => {
       const dialog = [
         ...document.querySelectorAll('dialog[open], .mg-dialog-backdrop > .mg-dialog'),
       ].at(-1);
@@ -1196,9 +1213,9 @@ try {
           borderTopStyle: 'solid',
           borderTopLeftRadius: '3px',
           fontFamily: base.fontFamily,
-          fontSize: '12px',
+          fontSize: size.font,
           fontWeight: '400',
-          height: '24px',
+          height: size.row,
           backgroundColor: primary ? want.accent : 'rgba(0, 0, 0, 0)',
           borderTopColor: primary || pressed ? want.accent : want.line,
           color: primary ? want.onAccent : want.text,
@@ -1220,7 +1237,7 @@ try {
         .map((b) => b.textContent.trim());
       if (primaries.length !== 1) wrong.push(`主按钮 ${primaries.length} 个：${primaries}`);
       return { count, wrong };
-    });
+    }, size);
     if (!found) {
       rows.push({ where, label: '样子', clicked: '对话框没出来' });
       return;

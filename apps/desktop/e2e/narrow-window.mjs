@@ -1,13 +1,13 @@
 /**
  * 端到端：小屏幕上界面放得下（《交互设计》5、5.1、5.3、5.7）。
  *
- * 开一次程序，按下面 CASES 表里的几种窗口依次调大小，每种都量：
+ * 界面字号“标准”“大”各开一次程序（偏好设置 ui.fontSize），按下面 CASES 表里的几种窗口依次调大小，每种都量：
  *   - 选项栏：每种工具（没选中、选中一个、选中几个）和自由变换，不出横向滚动条，最后一个控件离右边色块至少 6 px，
  *     数值框放得下“1234.56”、单位不被切掉
  *   - 右边栏：上下两组的高度比例；下面一组五个标签都看得见、不出“∨3”，“×”只在选中的标签上、名字是中文
  *   - 左边“组件”标签的文字和下面的搜索框对齐；组件名不截断（默认宽、拖到最窄）
  *   - 属性面板没选中对象时写当前页的情况
- *   - 识别面板只有一条滚动条（样张一页四十行字，结果列表放不下），上下两段的控件不跑出面板
+ *   - 识别面板只有一条滚动条（样张一页四十行字，结果列表放不下），上下两段的控件不跑出面板，查找框的提示字放得下
  * 不对的地方逐条打印（哪种窗口、哪个工具、超出多少），最后有不对的就失败。
  *
  * 先构建发布版（步骤见 smoke.mjs 开头），再运行：
@@ -15,9 +15,8 @@
  *
  * 环境变量：
  *   MAGPDF_DESKTOP_BIN   被测的可执行文件，默认 target/release/magpdf-desktop.exe；引擎要在同一个目录
- *   MAGPDF_E2E_FONT      “14,13”：界面字号和小字号改成这两个再量（大字号时用），不写是默认的
  *
- * 结果打印成一行 JSON，截图存到 tests/out/e2e/narrow-window-*.png（指定了字号的，名字里带上字号，不盖掉默认的）。
+ * 结果打印成一行 JSON，截图存到 tests/out/e2e/narrow-window-*.png（大字号的叫 narrow-window-large-*.png）。
  * 测试窗口不抢焦点，不动真实的鼠标键盘。
  */
 import assert from 'node:assert/strict';
@@ -74,10 +73,11 @@ const EXPECT = {
 const appBin = resolve(
   process.env.MAGPDF_DESKTOP_BIN ?? join(repo, 'target/release/magpdf-desktop.exe'),
 );
-const font = process.env.MAGPDF_E2E_FONT?.match(/^(\d+),(\d+)$/)?.slice(1) ?? null;
-assert.ok(!process.env.MAGPDF_E2E_FONT || font, 'MAGPDF_E2E_FONT 要写成 字号,小字号（比如 14,13）');
-// 截图名字的开头：指定了字号的带上字号
-const shotName = font ? `narrow-window-${font.join('-')}` : 'narrow-window';
+/** 界面字号的两档：量的时候写进设置，真的按那一档开 */
+const FONT_SIZES = [
+  { fontSize: 'standard', px: '12px', label: '', shotName: 'narrow-window' },
+  { fontSize: 'large', px: '14px', label: '大字 ', shotName: 'narrow-window-large' },
+];
 const shots = join(repo, 'tests/out/e2e');
 mkdirSync(shots, { recursive: true });
 const work = mkdtempSync(join(tmpdir(), 'magpdf-e2e-narrow-'));
@@ -85,63 +85,80 @@ const file = join(work, '装箱单.pdf');
 writeFileSync(file, packingList());
 
 const problems = [];
-const result = { font: font?.join('/') ?? '默认', cases: {} };
-let running;
-let browser;
+const result = { cases: {} };
 try {
-  running = await launchApp(appBin, [file]);
-  const connection = await connect(running.port);
-  browser = connection.browser;
-  const { page } = connection;
-  page.on('pageerror', (error) => problems.push(`页面里抛了异常：${error.message}`));
-  await waitFor('界面起来了', () => page.evaluate(() => Boolean(window.__magpdf?.store)), 30_000);
-  await tilesSettled(page, 1);
-  if (font) {
-    await page.addStyleTag({
-      content: `.mg-root { --mg-font-size: ${font[0]}px !important; --mg-font-size-small: ${font[1]}px !important; }`,
-    });
-  }
-  const ids = await page.evaluate(() => {
-    const state = window.__magpdf.store.getState();
-    const doc = state.documents[state.activeDocumentId];
-    return {
-      doc: doc.snapshot.id,
-      paths: doc.snapshot.pages[0].objects.filter((o) => o.type === 'path').map((o) => o.id),
-    };
-  });
-  assert.ok(ids.paths.length >= 2, '样张要有两个图形对象');
-  // 先识别一次：识别面板开在右下那一组，几种窗口沿用这次的结果
-  await runMenu(page, '文字', '识别当前页文字');
-  await waitFor('识别完', () => recognized(page), 90_000, 200);
-  await page.locator('.dv-tab', { hasText: /^图层$/ }).click();
-
-  for (const item of CASES) {
-    const name = `${item.window.width}x${item.window.height}`;
-    const check = (ok, what) => {
-      if (!ok) problems.push(`${name}：${what}`);
-    };
-    await resize(page, running.app.pid, item.window);
-    result.cases[name] = {
-      options: await checkOptions(page, ids, name, check),
-      dock: await checkDock(page, item.share, check),
-      components: await checkComponents(page, name, check),
-    };
-    await checkProperties(page, check);
-    result.cases[name].recognition = await checkRecognition(page, name, check);
-    await page.screenshot({ path: join(shots, `${shotName}-${name}.png`) });
-    // 下一种窗口从“图层”在前面量起
-    await page.locator('.dv-tab', { hasText: /^图层$/ }).click();
-  }
-  requestWindowClose(running.app.pid);
-  await waitFor('窗口退出', () => !isRunning(running.app.pid), 10_000).catch(() => undefined);
+  for (const size of FONT_SIZES) await measureAll(size);
 } finally {
-  await browser?.close().catch(() => undefined);
-  if (running && isRunning(running.app.pid)) running.app.kill();
-  if (running) await cleanUp(running.scratch);
   rmSync(work, { recursive: true, force: true });
 }
 console.log(JSON.stringify(result));
 assert.equal(problems.length, 0, `小窗口里有 ${problems.length} 处不对：\n${problems.join('\n')}`);
+
+/** 一档字号开一次程序，几种窗口都量一遍。 */
+async function measureAll({ fontSize, px, label, shotName }) {
+  const scratch = mkdtempSync(join(tmpdir(), 'magpdf-e2e-narrow-run-'));
+  const roaming = join(scratch, 'data', 'roaming');
+  mkdirSync(roaming, { recursive: true });
+  writeFileSync(join(roaming, 'settings.json'), JSON.stringify({ fmt: 1, ui: { fontSize } }));
+  let running;
+  let browser;
+  try {
+    running = await launchApp(appBin, [file], { scratch });
+    const connection = await connect(running.port);
+    browser = connection.browser;
+    const { page } = connection;
+    page.on('pageerror', (error) => problems.push(`${label}页面里抛了异常：${error.message}`));
+    await waitFor('界面起来了', () => page.evaluate(() => Boolean(window.__magpdf?.store)), 30_000);
+    await tilesSettled(page, 1);
+    assert.equal(
+      await page.evaluate(() =>
+        getComputedStyle(document.documentElement).getPropertyValue('--mg-font-size').trim(),
+      ),
+      px,
+    );
+    const ids = await page.evaluate(() => {
+      const state = window.__magpdf.store.getState();
+      const doc = state.documents[state.activeDocumentId];
+      return {
+        doc: doc.snapshot.id,
+        paths: doc.snapshot.pages[0].objects.filter((o) => o.type === 'path').map((o) => o.id),
+      };
+    });
+    assert.ok(ids.paths.length >= 2, '样张要有两个图形对象');
+    // 先识别一次：识别面板开在右下那一组，几种窗口沿用这次的结果
+    await runMenu(page, '文字', '识别当前页文字');
+    await waitFor('识别完', () => recognized(page), 90_000, 200);
+    await page.locator('.dv-tab', { hasText: /^图层$/ }).click();
+
+    for (const item of CASES) {
+      const name = `${item.window.width}x${item.window.height}`;
+      const check = (ok, what) => {
+        if (!ok) problems.push(`${label}${name}：${what}`);
+      };
+      await resize(page, running.app.pid, item.window);
+      result.cases[`${label}${name}`] = {
+        options: await checkOptions(page, ids, `${shotName}-${name}`, check),
+        dock: await checkDock(page, item.share, check),
+        components: await checkComponents(page, `${shotName}-${name}`, check),
+      };
+      await checkProperties(page, check);
+      result.cases[`${label}${name}`].recognition = await checkRecognition(
+        page,
+        `${shotName}-${name}`,
+        check,
+      );
+      await page.screenshot({ path: join(shots, `${shotName}-${name}.png`) });
+      // 下一种窗口从“图层”在前面量起
+      await page.locator('.dv-tab', { hasText: /^图层$/ }).click();
+    }
+    requestWindowClose(running.app.pid);
+    await waitFor('窗口退出', () => !isRunning(running.app.pid), 10_000).catch(() => undefined);
+  } finally {
+    await browser?.close().catch(() => undefined);
+    if (running && isRunning(running.app.pid)) running.app.kill();
+    await cleanUp(scratch);
+  }
+}
 
 /** 调窗口大小，等界面跟上。 */
 async function resize(page, pid, size) {
@@ -162,8 +179,16 @@ function frames(page) {
   );
 }
 
-/** 选项栏：各工具 × 选中几个对象，和自由变换。返回放不下的那些。 */
-async function checkOptions(page, ids, name, check) {
+/** 选项栏那一条在页面上的位置，截它用。 */
+function barClip(page) {
+  return page.evaluate(() => {
+    const box = document.querySelector('.mg-topbar').getBoundingClientRect();
+    return { x: 0, y: box.top, width: innerWidth, height: box.height };
+  });
+}
+
+/** 选项栏：各工具 × 选中几个对象，和自由变换。`shot` 是截图名字的开头。返回放不下的那些。 */
+async function checkOptions(page, ids, shot, check) {
   const select = (list) =>
     page.evaluate(
       ([doc, list]) => window.__magpdf.store.getState().setSelection(doc, list),
@@ -197,8 +222,8 @@ async function checkOptions(page, ids, name, check) {
       await verify(`${label} ${which}`);
       if (which === '选中一个') {
         await page.screenshot({
-          path: join(shots, `${shotName}-${name}-bar-${tool}${shape ? `-${shape}` : ''}.png`),
-          clip: { x: 0, y: 28, width: await page.evaluate(() => innerWidth), height: 40 },
+          path: join(shots, `${shot}-bar-${tool}${shape ? `-${shape}` : ''}.png`),
+          clip: await barClip(page),
         });
       }
     }
@@ -209,8 +234,8 @@ async function checkOptions(page, ids, name, check) {
   await page.locator('.mg-transform-bar').waitFor();
   await verify('自由变换');
   await page.screenshot({
-    path: join(shots, `${shotName}-${name}-bar-transform.png`),
-    clip: { x: 0, y: 28, width: await page.evaluate(() => innerWidth), height: 40 },
+    path: join(shots, `${shot}-bar-transform.png`),
+    clip: await barClip(page),
   });
   await page.keyboard.press('Escape');
   await select([]);
@@ -327,7 +352,7 @@ function checkTabs(group, check) {
 }
 
 /** 组件面板：标题和搜索框对齐，默认宽和拖到最窄时组件名都不截断。 */
-async function checkComponents(page, name, check) {
+async function checkComponents(page, shot, check) {
   const measure = () =>
     page.evaluate(() => {
       const panel = document.querySelector('.mg-components-panel');
@@ -388,7 +413,7 @@ async function checkComponents(page, name, check) {
     narrow.cut.length === 0,
     `组件面板 ${narrow.width} px 宽时截断了：${narrow.cut.join('、')}`,
   );
-  await page.screenshot({ path: join(shots, `${shotName}-${name}-components.png`) });
+  await page.screenshot({ path: join(shots, `${shot}-components.png`) });
   const now = await page.evaluate(
     () =>
       document
@@ -429,7 +454,7 @@ function recognized(page) {
 }
 
 /** 识别面板：查滚动条条数和上下两段；“识别”在前面时下面一组的标签也要放得下。 */
-async function checkRecognition(page, name, check) {
+async function checkRecognition(page, shot, check) {
   await page.locator('.dv-tab', { hasText: /^识别$/ }).click();
   await frames(page);
   await sleep(300);
@@ -452,7 +477,13 @@ async function checkRecognition(page, name, check) {
       const box = panel.querySelector(selector).getBoundingClientRect();
       return box.top < body.top - 0.5 || box.bottom > body.bottom + 0.5;
     });
+    // 查找框里的提示字整个看得见。框里的清除按钮空着时看不见、照样占地方，按字宽算不出来：把提示字当值填进去量
+    const search = panel.querySelector('.mg-panel-search-input');
+    search.value = search.placeholder;
+    const hintOver = search.scrollWidth - search.clientWidth;
+    search.value = '';
     return {
+      hintOver,
       lines: panel.querySelectorAll('.mg-ocr-line').length,
       whole: panel.classList.contains('mg-ocr-scroll-whole'),
       height: Math.round(body.height),
@@ -473,7 +504,8 @@ async function checkRecognition(page, name, check) {
   );
   check(measured.outside.length === 0, `识别面板的 ${measured.outside.join('、')} 跑出了面板`);
   check(measured.wide <= 0.5, `识别面板横向超出 ${measured.wide} px`);
-  await page.screenshot({ path: join(shots, `${shotName}-${name}-ocr.png`) });
+  check(measured.hintOver <= 0, `识别面板查找框的提示字放不下，差 ${measured.hintOver} px`);
+  await page.screenshot({ path: join(shots, `${shot}-ocr.png`) });
   // 这组的标签在“识别”选中时也要放得下
   const lower = await page.evaluate(() => {
     const group = document.querySelector('.mg-ocr-panel').closest('.dv-groupview');

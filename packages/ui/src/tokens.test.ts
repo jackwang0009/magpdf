@@ -1,6 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import { applyTheme, themeCssVariables } from './theme';
-import { DEFAULT_THEME, palette, themeNames, themes } from './tokens';
+import {
+  DEFAULT_FONT_SIZE,
+  DEFAULT_THEME,
+  fontSizeNames,
+  metrics,
+  metricsFor,
+  palette,
+  themeNames,
+  themes,
+} from './tokens';
 import type { PaletteKey } from './tokens';
 
 /** WCAG 的相对亮度。`color` 是 `#rrggbb`。 */
@@ -167,6 +176,79 @@ describe('界面颜色', () => {
     } as unknown as HTMLElement;
     const remove = applyTheme(element, 'dark-1');
     expect(written.get('--mg-canvas-backdrop')).toBe(themes['dark-1'].canvasBackdrop);
+    remove();
+    expect(written.size).toBe(0);
+  });
+});
+
+describe('界面字号', () => {
+  it('默认是标准，就是原来那一套尺寸', () => {
+    expect(DEFAULT_FONT_SIZE).toBe('standard');
+    expect(metricsFor('standard')).toBe(metrics);
+    expect(metrics).toEqual({
+      fontSize: 12,
+      fontSizeSmall: 11,
+      rowHeight: 24,
+      panelPadding: 8,
+      iconSize: 16,
+      menuBarHeight: 28,
+      optionsBarHeight: 36,
+      documentTabsHeight: 28,
+      rulerSize: 20,
+      statusBarHeight: 22,
+      dockPanelWidth: 280,
+      collapsedDockWidth: 32,
+      componentPanelWidth: 240,
+      componentPanelMinWidth: 200,
+      componentPanelMaxWidth: 400,
+      componentGridCell: 72,
+      handleCount: 8,
+      handleSize: 7,
+      selectionStroke: 1,
+    });
+  });
+
+  it('“大”只放大字和放一行字的高度，别的和标准一样', () => {
+    for (const size of fontSizeNames) {
+      expect(Object.keys(metricsFor(size)), size).toEqual(Object.keys(metrics));
+    }
+    expect(metricsFor('large')).toEqual({
+      ...metrics,
+      fontSize: 14,
+      fontSizeSmall: 13,
+      rowHeight: 28,
+      menuBarHeight: 32,
+      optionsBarHeight: 40,
+      documentTabsHeight: 32,
+      statusBarHeight: 26,
+    });
+  });
+
+  it('CSS 变量跟着字号走，标准字号下放大倍数是 1；颜色不受字号影响', () => {
+    expect(themeCssVariables()).toMatchObject({
+      '--mg-font-size': '12px',
+      '--mg-row-height': '24px',
+      '--mg-font-scale': '1',
+    });
+    const large = themeCssVariables('light', 'large');
+    expect(large).toMatchObject({
+      '--mg-font-size': '14px',
+      '--mg-font-size-small': '13px',
+      '--mg-row-height': '28px',
+      '--mg-menu-bar-height': '32px',
+      '--mg-ruler-size': '20px',
+      '--mg-panel': '#f3f3f3',
+    });
+    expect(Number(large['--mg-font-scale'])).toBeCloseTo(14 / 12, 12);
+    const written = new Map<string, string>();
+    const element = {
+      style: {
+        setProperty: (name: string, value: string) => void written.set(name, value),
+        removeProperty: (name: string) => void written.delete(name),
+      },
+    } as unknown as HTMLElement;
+    const remove = applyTheme(element, 'dark-2', 'large');
+    expect(written.get('--mg-row-height')).toBe('28px');
     remove();
     expect(written.size).toBe(0);
   });

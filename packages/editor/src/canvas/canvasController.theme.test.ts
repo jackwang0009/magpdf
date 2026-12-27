@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// 界面颜色换了（偏好设置里试看、确定、取消）：画布马上按新的颜色重画（方案 8.3）。
+// 界面颜色、字号换了（偏好设置里试看、确定、取消）：画布马上按新的重画（方案 8.3）。
 import { themes } from '@magpdf/ui';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createMockDocument } from '../document/mockDocument';
@@ -21,7 +21,7 @@ afterEach(() => {
   document.body.replaceChildren();
 });
 
-describe('界面颜色换了', () => {
+describe('界面颜色、字号换了', () => {
   it('画布外的底色和叠加层跟着换，马上画一帧', () => {
     const frames: FrameRequestCallback[] = [];
     vi.stubGlobal('requestAnimationFrame', (frame: FrameRequestCallback) => frames.push(frame));
@@ -88,6 +88,16 @@ describe('界面颜色换了', () => {
     store.getState().setSettings({ ...DEFAULT_SETTINGS, theme: 'dark-1' });
     expect(draw()).toBe(1);
     expect(drawn().colors).toBe(themes['dark-1']);
+
+    // 字号换了一样马上重画，叠加层的小字跟着走
+    const small = () => vi.mocked(drawOverlay).mock.lastCall![1].fontSizeSmall;
+    expect(small()).toBe(11);
+    store.getState().previewFontSize('large');
+    expect(draw()).toBe(1);
+    expect(small()).toBe(13);
+    store.getState().previewFontSize(null);
+    expect(draw()).toBe(1);
+    expect(small()).toBe(11);
     controller.dispose();
   });
 });

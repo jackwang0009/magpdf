@@ -6,7 +6,7 @@ import { createRoot } from 'react-dom/client';
 import { App } from './App';
 import { blockBrowserMenu } from './browserMenu';
 import { createEngineHost } from './engineHost';
-import { keepStartupColors } from './startupColors';
+import { keepStartupStyle } from './startupStyle';
 import { preloadSettings } from './startupSettings';
 import { installUiErrorLog } from './uiErrors';
 import './styles.css';
@@ -30,8 +30,8 @@ const host = createEngineHost();
 void preloadSettings(host?.settings, (settings) =>
   editorStore.getState().setSettings(settings),
 ).then(() => {
-  // 记下现在这一档的颜色，下次启动时在读到设置之前先用（public/theme-boot.js）
-  keepStartupColors(editorStore);
+  // 记下现在这一档的颜色、字号，下次启动时在读到设置之前先用（public/theme-boot.js）
+  keepStartupStyle(editorStore);
   // 外壳带 WebGL 画布和 dockview 拖放，StrictMode 下的双挂载会让画布控制器创建两次；
   // 开发模式仍保留 StrictMode，便于发现副作用问题，控制器在卸载时完整释放。
   createRoot(container).render(<StrictMode>{host ? <App host={host} /> : <App />}</StrictMode>);

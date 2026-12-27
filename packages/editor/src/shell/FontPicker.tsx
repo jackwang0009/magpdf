@@ -1,21 +1,19 @@
-import { Icon } from '@magpdf/ui';
+import { Icon, metrics } from '@magpdf/ui';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { findSystemFont, searchFonts } from '../document/fontMatch';
 import { t } from '../i18n';
 import { keepsTextEditProps } from './keepsTextEdit';
+import { useMetrics } from './useMetrics';
 import type { SystemFonts } from './useSystemFonts';
 
-/** 下拉里一行的高度（CSS 像素）和一屏看到几行。行高固定，虚拟列表按它算哪些行在眼前。 */
-const ROW_HEIGHT = 24;
+/** 下拉里一屏看到几行。一行的高度是现在这一档字号的行高，固定不变，虚拟列表按它算哪些行在眼前。 */
 const VISIBLE_ROWS = 10;
 /** 眼前之外上下各多画几行，滚动时不露白 */
 const OVERSCAN = 3;
-/** 列表至少这么宽（CSS 像素）：选项栏里的字体框窄，列表不跟着窄 */
+/** 列表至少这么宽（标准字号下的 CSS 像素）：选项栏里的字体框窄，列表不跟着窄 */
 const MIN_POPUP_WIDTH = 220;
-/** 下拉的最大高度：搜索框加一屏的行。下面放不下就放到按钮上面 */
-const POPUP_MAX_HEIGHT = VISIBLE_ROWS * ROW_HEIGHT + 40;
 
 /** 列表里的一行：“自动”、一款系统字体，或者读不到系统字体时的“现在的值”。 */
 interface Row {
@@ -82,6 +80,9 @@ export function FontPicker({
   label = t.fontPicker.label,
   onChange,
 }: FontPickerProps) {
+  const { rowHeight, fontSize } = useMetrics();
+  /** 下拉的最大高度：搜索框加一屏的行（标准字号下多出来的是 40 px）。下面放不下就放到按钮上面 */
+  const popupMaxHeight = VISIBLE_ROWS * rowHeight + rowHeight + 16;
   const baseId = useId();
   const listId = `${baseId}-list`;
   const optionId = (index: number) => `${baseId}-option-${index}`;
@@ -152,16 +153,13 @@ export function FontPicker({
   const keyedIndex = rows.findIndex((row) => row.key === activeKey);
   const active = keyedIndex >= 0 ? keyedIndex : firstEnabled;
 
-  const viewport = Math.min(rows.length, VISIBLE_ROWS) * ROW_HEIGHT;
+  const viewport = Math.min(rows.length, VISIBLE_ROWS) * rowHeight;
   /** 列表最多能往下滚到哪里（像素）：不满一屏时是 0 */
-  const maxScroll = Math.max(0, rows.length * ROW_HEIGHT - viewport);
+  const maxScroll = Math.max(0, rows.length * rowHeight - viewport);
   /** 眼前的第一行在哪（像素）。浏览器不会滚过头，记着的位置超过了就按能滚到的算，免得上面几行没画出来 */
   const shownTop = Math.min(scrollTop, maxScroll);
-  const firstRow = Math.max(0, Math.floor(shownTop / ROW_HEIGHT) - OVERSCAN);
-  const lastRow = Math.min(
-    rows.length,
-    Math.floor(shownTop / ROW_HEIGHT) + VISIBLE_ROWS + OVERSCAN,
-  );
+  const firstRow = Math.max(0, Math.floor(shownTop / rowHeight) - OVERSCAN);
+  const lastRow = Math.min(rows.length, Math.floor(shownTop / rowHeight) + VISIBLE_ROWS + OVERSCAN);
 
   // 内置字体的行用自己的字样显示：看得见时才装（文件要从主进程取）
   const previewed = open
@@ -195,9 +193,9 @@ export function FontPicker({
     const row = rows[index];
     if (!row) return;
     setActiveKey(row.key);
-    const top = index * ROW_HEIGHT;
+    const top = index * rowHeight;
     if (top < shownTop) scrollTo(top);
-    else if (top + ROW_HEIGHT > shownTop + viewport) scrollTo(top + ROW_HEIGHT - viewport);
+    else if (top + rowHeight > shownTop + viewport) scrollTo(top + rowHeight - viewport);
   };
 
   const dismiss = () => {
@@ -219,13 +217,12 @@ export function FontPicker({
     const trigger = triggerRef.current;
     if (trigger) {
       const rect = trigger.getBoundingClientRect();
-      const width = Math.max(rect.width, MIN_POPUP_WIDTH);
+      const width = Math.max(rect.width, (MIN_POPUP_WIDTH * fontSize) / metrics.fontSize);
       const below = rect.bottom + 2;
-      const fitsBelow =
-        below + POPUP_MAX_HEIGHT <= window.innerHeight || rect.top < POPUP_MAX_HEIGHT;
+      const fitsBelow = below + popupMaxHeight <= window.innerHeight || rect.top < popupMaxHeight;
       setPlace({
         left: Math.max(0, Math.min(rect.left, window.innerWidth - width)),
-        top: fitsBelow ? below : rect.top - POPUP_MAX_HEIGHT - 2,
+        top: fitsBelow ? below : rect.top - popupMaxHeight - 2,
         width,
       });
     }
@@ -234,9 +231,7 @@ export function FontPicker({
       selectedIndex >= 0 && !rows[selectedIndex]!.disabled ? selectedIndex : firstEnabled;
     setActiveKey(start >= 0 ? rows[start]!.key : null);
     openScroll.current =
-      start === selectedIndex
-        ? Math.min(Math.max(0, selectedIndex - 2) * ROW_HEIGHT, maxScroll)
-        : 0;
+      start === selectedIndex ? Math.min(Math.max(0, selectedIndex - 2) * rowHeight, maxScroll) : 0;
     setScrollTop(openScroll.current);
     setOpen(true);
   };
@@ -402,7 +397,7 @@ export function FontPicker({
                 // 点列表不让搜索框失焦
                 onMouseDown={(event) => event.preventDefault()}
               >
-                <div className="mg-font-track" style={{ height: rows.length * ROW_HEIGHT }}>
+                <div className="mg-font-track" style={{ height: rows.length * rowHeight }}>
                   {rows.slice(firstRow, lastRow).map((row, offset) => {
                     const index = firstRow + offset;
                     const classes = ['mg-font-option'];
@@ -423,7 +418,7 @@ export function FontPicker({
                           row.builtin ? `${row.label}，${t.fontPicker.builtin}` : undefined
                         }
                         title={row.title}
-                        style={{ top: index * ROW_HEIGHT, height: ROW_HEIGHT }}
+                        style={{ top: index * rowHeight, height: rowHeight }}
                         onMouseMove={() => {
                           if (!row.disabled && index !== active) setActiveKey(row.key);
                         }}

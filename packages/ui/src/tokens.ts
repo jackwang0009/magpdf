@@ -183,7 +183,14 @@ export const themes: Readonly<Record<ThemeName, Palette>> = {
   },
 };
 
-/** 密度与布局尺寸，单位 px（方案 8.3）。 */
+/** 界面字号（方案 8.3，偏好设置「常规」页的“界面字号”）：标准和大。 */
+export const fontSizeNames = ['standard', 'large'] as const;
+
+export type FontSizeName = (typeof fontSizeNames)[number];
+
+export const DEFAULT_FONT_SIZE: FontSizeName = 'standard';
+
+/** 密度与布局尺寸，单位 px（方案 8.3）。这一套是“标准”字号的。 */
 export const metrics = {
   fontSize: 12,
   /** 状态栏、角标等次要文字 */
@@ -212,6 +219,28 @@ export const metrics = {
 } as const;
 
 export type MetricKey = keyof typeof metrics;
+
+/** 一套尺寸。 */
+export type Metrics = Readonly<Record<MetricKey, number>>;
+
+/** 各档字号的尺寸。“大”只放大字和放一行字的高度；标尺、图标、控制点、各栏宽度不变。 */
+const fontMetrics: Readonly<Record<FontSizeName, Metrics>> = {
+  standard: metrics,
+  large: {
+    ...metrics,
+    fontSize: 14,
+    fontSizeSmall: 13,
+    rowHeight: 28,
+    menuBarHeight: 32,
+    optionsBarHeight: 40,
+    documentTabsHeight: 32,
+    statusBarHeight: 26,
+  },
+};
+
+export function metricsFor(size: FontSizeName): Metrics {
+  return fontMetrics[size];
+}
 
 /** 界面字体栈：系统 UI 字体 + 微软雅黑。 */
 export const fontFamily = 'system-ui, "Segoe UI", "Microsoft YaHei", sans-serif';

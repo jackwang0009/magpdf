@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
-import type { ThemeName } from '@magpdf/ui';
+import type { FontSizeName, ThemeName } from '@magpdf/ui';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { DEFAULT_GRID } from '../document/grid';
 import type { GridSettings } from '../document/grid';
@@ -50,6 +50,8 @@ function setup(
   const grids: GridSettings[] = [];
   /** 试看灰度：依次换成过哪一档，null 是换回存着的 */
   const previews: (ThemeName | null)[] = [];
+  /** 试看字号：同上 */
+  const sizePreviews: (FontSizeName | null)[] = [];
   let closed = 0;
   let cleared = 0;
   const host: SettingsHost = {
@@ -81,6 +83,7 @@ function setup(
         {...(templateLibrary ? { templateLibrary } : {})}
         {...(printerMemory ? { printerMemory } : {})}
         onPreviewTheme={(theme) => previews.push(theme)}
+        onPreviewFontSize={(size) => sizePreviews.push(size)}
       />,
     ),
   );
@@ -106,6 +109,7 @@ function setup(
     saved,
     grids,
     previews,
+    sizePreviews,
     closed: () => closed,
     cleared: () => cleared,
   };
@@ -274,6 +278,53 @@ describe('偏好设置对话框：常规', () => {
     expect(saved.map((settings) => settings.theme)).toEqual(['light']);
     expect(previews).toEqual(['light', null]);
     expect(closed()).toBe(1);
+  });
+
+  const sizes = (view: HTMLElement) => [
+    ...view.querySelectorAll<HTMLInputElement>('.mg-preferences-sizes input[type="radio"]'),
+  ];
+  const size = (view: HTMLElement, name: string) =>
+    sizes(view).find((input) => input.parentElement?.textContent === name)!;
+
+  it('界面字号两档，默认是“标准”', () => {
+    const { view } = setup();
+    expect(view.querySelector('.mg-preferences-sizes legend')?.textContent).toBe('界面字号');
+    expect(sizes(view).map((input) => input.parentElement?.textContent)).toEqual(['标准', '大']);
+    expect(size(view, '标准').checked).toBe(true);
+    expect(view.textContent).toContain(t.preferences.themeHint);
+  });
+
+  it('点“大”马上试看；“取消”换回去，什么也不存', () => {
+    const { view, button, sizePreviews, previews, patches } = setup();
+    act(() => size(view, '大').click());
+    expect(sizePreviews).toEqual(['large']);
+    expect(previews).toEqual([]);
+    act(() => button(t.preferences.cancel).click());
+    expect(sizePreviews).toEqual(['large', null]);
+    expect(patches).toEqual([]);
+  });
+
+  it('“确定”才存字号；按 Esc 一样换回去', async () => {
+    const saving = setup();
+    act(() => size(saving.view, '大').click());
+    act(() => saving.button(t.preferences.ok).click());
+    await settle();
+    expect(saving.patches).toEqual([{ fontSize: 'large' }]);
+    expect(saving.saved.map((settings) => settings.fontSize)).toEqual(['large']);
+    expect(saving.sizePreviews).toEqual(['large', null]);
+
+    act(() => root!.unmount());
+    container!.remove();
+    const leaving = setup({ ...DEFAULT_SETTINGS, fontSize: 'large' });
+    expect(size(leaving.view, '大').checked).toBe(true);
+    act(() => size(leaving.view, '标准').click());
+    act(() => {
+      leaving.view
+        .querySelector('dialog')!
+        .dispatchEvent(new Event('cancel', { cancelable: true }));
+    });
+    expect(leaving.sizePreviews).toEqual(['standard', null]);
+    expect(leaving.patches).toEqual([]);
   });
 });
 

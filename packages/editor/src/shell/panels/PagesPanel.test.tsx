@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CanvasController } from '../../canvas/canvasController';
 import type { DocumentEditor } from '../../document/documentEditor';
 import { format, t } from '../../i18n';
@@ -49,6 +49,8 @@ afterEach(() => {
   root = null;
   container = null;
   editorStore.getState().closeDocument(ID);
+  editorStore.getState().previewFontSize(null);
+  vi.unstubAllGlobals();
 });
 
 interface FakeHost extends EditorHost {
@@ -574,6 +576,57 @@ describe('PagesPanel', () => {
     click(rows()[0]!);
     key('ArrowUp', { altKey: true });
     expect(host.moved).toHaveLength(1);
+  });
+
+  it('换字号、调窗口：停在原来看的那一页上，看着别的页时不拽回当前页', async () => {
+    // jsdom 不排版：列表看得见多高、尺寸变了的通知都自己给
+    const notify: (() => void)[] = [];
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        constructor(callback: () => void) {
+          notify.push(callback);
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    await render(fakeHost());
+    const list = container!.querySelector<HTMLDivElement>('.mg-pages')!;
+    let height = 400;
+    Object.defineProperty(list, 'clientHeight', { get: () => height });
+    const resize = (to: number) => {
+      height = to;
+      act(() => notify.forEach((callback) => callback()));
+    };
+    const scroll = (top: number) => {
+      act(() => {
+        list.scrollTop = top;
+        list.dispatchEvent(new Event('scroll', { bubbles: true }));
+      });
+    };
+    const fontSize = (size: 'large' | null) => {
+      act(() => editorStore.getState().previewFontSize(size));
+    };
+    resize(400);
+    // 当前页是第 1 页，滚到第 3 页上看
+    scroll(2 * 168 + 40);
+    fontSize('large');
+    expect(list.scrollTop).toBeCloseTo(((2 * 168 + 40) / 168) * 172);
+    expect(rows()[0]!.style.height).toBe('172px');
+    // 换字号时面板可能分两步变高矮：都不往当前页拽
+    resize(392);
+    resize(386);
+    expect(list.scrollTop).toBeCloseTo(((2 * 168 + 40) / 168) * 172);
+    fontSize(null);
+    expect(list.scrollTop).toBeCloseTo(2 * 168 + 40);
+
+    // 当前页整行看得见时，面板变矮了还是让它看得见
+    scroll(0);
+    click(rows()[1]!);
+    expect(list.scrollTop).toBe(0);
+    resize(200);
+    expect(list.scrollTop).toBe(2 * 168 - 200);
   });
 
   it('不是宿主打开的文档时菜单项不能点；没有宿主时只画页框', async () => {

@@ -151,7 +151,7 @@ textarea:focus {
 }
 /* 最近打开的文档：文件名长了截掉末尾，菜单别跟着拉得很宽 */
 .mg-recent-menu .mg-menu-label {
-  max-width: 360px;
+  max-width: calc(360px * var(--mg-font-scale));
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -257,7 +257,7 @@ textarea:focus {
 /* 带字的小按钮：水平分布、翻转、确定、取消 */
 .mg-option-button {
   flex: none;
-  height: 22px;
+  height: calc(var(--mg-row-height) - 2px);
   padding: 0 8px;
   border: 1px solid var(--mg-line);
   border-radius: 3px;
@@ -318,7 +318,7 @@ textarea:focus {
   gap: 4px;
 }
 .mg-text-size-input {
-  width: 56px;
+  width: calc(56px * var(--mg-font-scale));
   text-align: right;
 }
 /* 形状工具：标签加控件一组，控件按栏高收窄 */
@@ -330,16 +330,16 @@ textarea:focus {
 }
 .mg-options .mg-color-field,
 .mg-options .mg-props-number {
-  width: 96px;
-  min-height: 22px;
+  width: calc(96px * var(--mg-font-scale));
+  min-height: calc(var(--mg-row-height) - 2px);
 }
 .mg-options .mg-shape-number .mg-props-number {
   /* 12 px 字时 76 px；按字号放大，大字时数照样放得下 */
   width: 6.34em;
 }
 .mg-options .mg-style-button {
-  width: 24px;
-  height: 22px;
+  width: var(--mg-row-height);
+  height: calc(var(--mg-row-height) - 2px);
 }
 /* 吸管的“用到填充 / 描边”：两个带字的开关 */
 .mg-options .mg-role-button {
@@ -418,7 +418,7 @@ textarea:focus {
     padding: 0 5px;
   }
   .mg-options .mg-style-button {
-    width: 22px;
+    width: calc(var(--mg-row-height) - 2px);
   }
   .mg-options .mg-role-button {
     width: auto;
@@ -445,7 +445,7 @@ textarea:focus {
     display: inline;
   }
   .mg-options .mg-paint-field .mg-style-button {
-    width: 20px;
+    width: calc(var(--mg-row-height) - 4px);
   }
 }
 /* 三档：窄于 83em（12 px 字时约 1330 px 以下的窗口，比如 1280 的屏幕）。形状工具整条用小字号；1366 不用 */
@@ -524,7 +524,7 @@ textarea:focus {
   color: var(--mg-text-muted);
   font: inherit;
   padding: 0 6px;
-  height: 18px;
+  height: calc(var(--mg-row-height) - 6px);
   cursor: default;
 }
 .mg-status-btn:hover,
@@ -663,7 +663,7 @@ textarea:focus {
   display: flex;
   align-items: center;
   gap: 4px;
-  height: 28px;
+  height: calc(var(--mg-row-height) + 4px);
   padding: 0 6px;
   border-bottom: 1px solid var(--mg-separator);
 }
@@ -673,7 +673,7 @@ textarea:focus {
   display: flex;
   align-items: center;
   gap: 4px;
-  height: 20px;
+  height: calc(var(--mg-row-height) - 4px);
   padding: 0 6px;
   background: var(--mg-input);
   border: 1px solid var(--mg-line);
@@ -723,7 +723,7 @@ textarea:focus {
   display: flex;
   align-items: center;
   gap: 3px;
-  min-height: 22px;
+  min-height: calc(var(--mg-row-height) - 2px);
   padding: 0 2px;
   list-style: none;
   border-radius: 2px;
@@ -767,7 +767,7 @@ textarea:focus {
 .mg-stamp-library-button {
   width: 100%;
   margin: 4px 0 2px;
-  min-height: 24px;
+  min-height: var(--mg-row-height);
   border: 1px solid var(--mg-line);
   border-radius: 3px;
   background: var(--mg-cell-background);
@@ -905,7 +905,7 @@ textarea:focus {
 }
 .mg-comp-expand {
   width: 100%;
-  height: 24px;
+  height: var(--mg-row-height);
   margin-bottom: 6px;
   border: 1px solid var(--mg-line);
   background: var(--mg-input);
@@ -1033,7 +1033,7 @@ textarea:focus {
 }
 .mg-transform-field {
   display: grid;
-  grid-template-columns: 20px minmax(0, 1fr);
+  grid-template-columns: calc(20px * var(--mg-font-scale)) minmax(0, 1fr);
   align-items: center;
   min-width: 0;
   border: 1px solid var(--mg-line);
@@ -1053,7 +1053,7 @@ textarea:focus {
 }
 .mg-transform-angle {
   grid-column: 1 / 3;
-  grid-template-columns: 40px minmax(0, 1fr);
+  grid-template-columns: calc(40px * var(--mg-font-scale)) minmax(0, 1fr);
 }
 .mg-transform-field .mg-mm-field {
   padding-inline-end: 6px;
@@ -1071,7 +1071,9 @@ textarea:focus {
 }
 .mg-props-grid {
   display: grid;
-  grid-template-columns: 34px minmax(0, 1fr) 34px minmax(0, 1fr);
+  grid-template-columns:
+    calc(34px * var(--mg-font-scale)) minmax(0, 1fr) calc(34px * var(--mg-font-scale))
+    minmax(0, 1fr);
   align-items: center;
   gap: 4px 6px;
   font-size: var(--mg-font-size-small);
@@ -1099,7 +1101,7 @@ textarea:focus {
     grid-row: 3 / span 2;
   }
   .mg-props-grid {
-    grid-template-columns: 34px minmax(0, 1fr);
+    grid-template-columns: calc(34px * var(--mg-font-scale)) minmax(0, 1fr);
   }
 }
 .mg-props-note {
@@ -1152,7 +1154,7 @@ textarea:focus {
 }
 .mg-barcode-fields {
   display: grid;
-  grid-template-columns: 34px minmax(0, 1fr);
+  grid-template-columns: calc(34px * var(--mg-font-scale)) minmax(0, 1fr);
   align-items: baseline;
   gap: 4px 6px;
 }
@@ -1194,7 +1196,7 @@ textarea:focus {
 /* 属性面板里的操作按钮（拆开内容组）：占满一行，说明文字在它下面 */
 .mg-props-action {
   width: 100%;
-  min-height: 24px;
+  min-height: var(--mg-row-height);
   border: 1px solid var(--mg-line);
   border-radius: 3px;
   background: var(--mg-cell-background);
@@ -1226,7 +1228,7 @@ textarea:focus {
 /* 组件参数：标签一列，输入框占满另一列 */
 .mg-props-form {
   display: grid;
-  grid-template-columns: 38px minmax(0, 1fr);
+  grid-template-columns: calc(38px * var(--mg-font-scale)) minmax(0, 1fr);
   align-items: center;
   gap: 4px 6px;
   font-size: var(--mg-font-size-small);
@@ -1259,7 +1261,7 @@ textarea:focus {
 }
 .mg-input {
   min-width: 0;
-  height: 22px;
+  height: calc(var(--mg-row-height) - 2px);
   padding: 0 6px;
   background: var(--mg-input);
   border: 1px solid var(--mg-line);
@@ -1338,10 +1340,10 @@ textarea:focus {
 /* 选项栏里的：窄，不跟着拉长 */
 .mg-font-picker.mg-compact {
   flex: none;
-  width: 132px;
+  width: calc(132px * var(--mg-font-scale));
 }
 .mg-font-picker.mg-compact .mg-font-trigger {
-  height: 22px;
+  height: calc(var(--mg-row-height) - 2px);
   border-radius: 2px;
 }
 .mg-font-trigger {
@@ -1543,7 +1545,7 @@ textarea:focus {
 /* 图层 */
 .mg-layers-panel > .mg-panel-toolbar {
   gap: 6px;
-  height: 34px;
+  height: calc(var(--mg-row-height) + 10px);
   padding: 0 9px;
 }
 .mg-layers-panel > .mg-panel-body {
@@ -1614,7 +1616,7 @@ textarea:focus {
   overflow-y: auto;
 }
 .mg-canvas-menu-objects .mg-menu-label {
-  max-width: 280px;
+  max-width: calc(280px * var(--mg-font-scale));
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -1624,7 +1626,7 @@ textarea:focus {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  min-height: 26px;
+  min-height: calc(var(--mg-row-height) + 2px);
   padding: 0 5px;
   margin-bottom: 3px;
   border-bottom: 1px solid var(--mg-line);
@@ -1769,7 +1771,7 @@ textarea:focus {
   color: var(--mg-text-muted);
   font-size: var(--mg-font-size-small);
   font-weight: 400;
-  line-height: 14px;
+  line-height: calc(var(--mg-row-height) - 10px);
 }
 /* 编组的折叠箭头；有编组的页上别的行留同样宽的空位，名字对齐 */
 .mg-layer-fold {
@@ -1797,7 +1799,7 @@ button.mg-layer-fold:hover {
 .mg-layer-rename {
   flex: 1;
   min-width: 0;
-  height: 20px;
+  height: calc(var(--mg-row-height) - 4px);
   padding: 0 3px;
   border: 1px solid var(--mg-line);
   border-radius: 3px;
@@ -1990,7 +1992,7 @@ button.mg-history-step:not(:disabled):hover {
   border-radius: 3px;
   color: var(--mg-accent-text);
   font-size: var(--mg-font-size-small);
-  line-height: 14px;
+  line-height: calc(var(--mg-row-height) - 10px);
 }
 .mg-doc-tab-close {
   width: 16px;
@@ -2031,7 +2033,7 @@ button.mg-history-step:not(:disabled):hover {
 .mg-start-column {
   box-sizing: border-box;
   width: 100%;
-  max-width: 560px;
+  max-width: calc(560px * var(--mg-font-scale));
   margin: auto;
   padding: 24px 16px;
 }
@@ -2042,7 +2044,7 @@ button.mg-history-step:not(:disabled):hover {
 }
 .mg-start-actions .mg-option-button {
   min-width: 120px;
-  height: 32px;
+  height: calc(var(--mg-row-height) + 8px);
 }
 .mg-start-hint {
   margin: 8px 0 24px;
@@ -2073,7 +2075,7 @@ button.mg-history-step:not(:disabled):hover {
   align-items: center;
   gap: 12px;
   min-width: 0;
-  height: 32px;
+  height: calc(var(--mg-row-height) + 8px);
   padding: 0 8px;
   border: none;
   background: transparent;
@@ -2172,7 +2174,7 @@ button.mg-history-step:not(:disabled):hover {
   display: flex;
   align-items: center;
   gap: 6px;
-  min-height: 26px;
+  min-height: calc(var(--mg-row-height) + 2px);
   padding: 3px 10px;
   border-left: 3px solid var(--mg-accent);
   border-bottom: 1px solid var(--mg-separator);
@@ -2341,7 +2343,7 @@ button.mg-history-step:not(:disabled):hover {
   background: var(--mg-page-outline);
 }
 .mg-dialog {
-  width: 560px;
+  width: calc(560px * var(--mg-font-scale));
   max-width: 90vw;
   background: var(--mg-panel);
   border: 1px solid var(--mg-line);
@@ -2350,7 +2352,7 @@ button.mg-history-step:not(:disabled):hover {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  height: 30px;
+  height: calc(var(--mg-row-height) + 6px);
   padding: 0 10px;
   border-bottom: 1px solid var(--mg-separator);
   font-weight: 600;
@@ -2359,7 +2361,7 @@ button.mg-history-step:not(:disabled):hover {
   border: none;
   background: transparent;
   color: var(--mg-text);
-  font-size: 16px;
+  font-size: calc(var(--mg-font-size) + 4px);
   cursor: default;
 }
 .mg-dialog-meta {
@@ -2432,7 +2434,7 @@ button.mg-history-step:not(:disabled):hover {
 .mg-print-pager button,
 .mg-extract-pager button,
 .mg-overlay-pager button {
-  width: 28px;
+  width: calc(var(--mg-row-height) + 4px);
   min-width: 0;
   padding: 0;
 }
@@ -2477,7 +2479,7 @@ button.mg-history-step:not(:disabled):hover {
 }
 .mg-template-dialog {
   box-sizing: border-box;
-  width: 610px;
+  width: calc(610px * var(--mg-font-scale));
   max-height: 85vh;
   padding: 0;
   font: inherit;
@@ -2501,7 +2503,7 @@ button.mg-history-step:not(:disabled):hover {
 }
 .mg-template-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(calc(150px * var(--mg-font-scale)), 1fr));
   gap: 8px;
   margin: 0;
   padding: 0 10px 10px;
@@ -2547,7 +2549,7 @@ button.mg-history-step:not(:disabled):hover {
   background: var(--mg-accent);
   color: var(--mg-handle-fill);
   font-size: var(--mg-font-size-small);
-  line-height: 16px;
+  line-height: calc(var(--mg-row-height) - 8px);
 }
 .mg-template-preview > img {
   max-width: 100%;
@@ -2577,7 +2579,7 @@ button.mg-history-step:not(:disabled):hover {
 .mg-template-fields label {
   display: grid;
   align-items: center;
-  grid-template-columns: 50px 1fr;
+  grid-template-columns: calc(50px * var(--mg-font-scale)) 1fr;
 }
 .mg-template-error {
   margin: 6px 10px;
@@ -2658,7 +2660,7 @@ button.mg-history-step:not(:disabled):hover {
 }
 /* 新建、模板库（《交互设计》6.1）：左边分组，右边是这一组的内容 */
 .mg-template-browser {
-  width: 780px;
+  width: calc(780px * var(--mg-font-scale));
   max-width: 94vw;
 }
 /* 窗口矮的时候只有右边那一块滚动，下面的按钮一排始终看得见 */
@@ -2680,10 +2682,10 @@ button.mg-history-step:not(:disabled):hover {
 }
 .mg-new-body {
   display: grid;
-  grid-template-columns: 150px minmax(0, 1fr);
+  grid-template-columns: calc(150px * var(--mg-font-scale)) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   /* 内容少的时候也留这么高，免得在两组之间切换时对话框忽高忽低；窗口矮了就缩 */
-  flex: 0 1 380px;
+  flex: 0 1 calc(380px * var(--mg-font-scale));
   min-height: 0;
 }
 .mg-new-groups {
@@ -2802,7 +2804,7 @@ button.mg-history-step:not(:disabled):hover {
   border: 1px solid var(--mg-accent);
   border-radius: 6px;
   background: var(--mg-panel);
-  font-size: 16px;
+  font-size: calc(var(--mg-font-size) + 4px);
 }
 /* 卡片的右键菜单：挂在对话框里面，位置按窗口算 */
 .mg-template-menu {
@@ -2818,7 +2820,7 @@ button.mg-history-step:not(:disabled):hover {
 .mg-template-exists {
   display: grid;
   gap: 4px;
-  padding-left: 50px;
+  padding-left: calc(50px * var(--mg-font-scale));
 }
 .mg-template-exists p {
   margin: 0;
@@ -2902,7 +2904,7 @@ button.mg-history-step:not(:disabled):hover {
 .mg-paper-field {
   display: grid;
   /* 标签一律占 2.6em，宽、高、页数的输入框才左对齐；单位贴在输入框后面 */
-  grid-template-columns: 2.6em 110px auto;
+  grid-template-columns: 2.6em calc(110px * var(--mg-font-scale)) auto;
   align-content: start;
   align-items: center;
   gap: 4px 8px;
@@ -2969,7 +2971,7 @@ button.mg-history-step:not(:disabled):hover {
 }
 .mg-stamp-library-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(calc(112px * var(--mg-font-scale)), 1fr));
   gap: 8px;
   padding: 0;
   margin: 0;
@@ -3061,7 +3063,7 @@ button.mg-history-step:not(:disabled):hover {
 .mg-stamp-password,
 .mg-document-password {
   box-sizing: border-box;
-  width: 360px;
+  width: calc(360px * var(--mg-font-scale));
   padding: 0;
   color: var(--mg-text);
   font: inherit;
@@ -3089,7 +3091,7 @@ button.mg-history-step:not(:disabled):hover {
 .mg-stamp-password-field,
 .mg-document-password-field {
   display: grid;
-  grid-template-columns: 80px minmax(0, 1fr);
+  grid-template-columns: calc(80px * var(--mg-font-scale)) minmax(0, 1fr);
   align-items: center;
   gap: 8px;
 }
@@ -3138,7 +3140,7 @@ button.mg-history-step:not(:disabled):hover {
 
 /* ---- 提示框 ---- */
 .mg-notice {
-  width: 420px;
+  width: calc(420px * var(--mg-font-scale));
 }
 .mg-notice-message {
   margin: 14px 10px 6px;
@@ -3157,7 +3159,7 @@ button.mg-history-step:not(:disabled):hover {
 
 /* ---- 崩溃恢复 ---- */
 .mg-recovery {
-  width: 480px;
+  width: calc(480px * var(--mg-font-scale));
 }
 .mg-recovery-table {
   width: calc(100% - 20px);
@@ -3314,7 +3316,7 @@ button.mg-history-step:not(:disabled):hover {
   align-items: center;
   justify-content: center;
   gap: 4px;
-  min-height: 24px;
+  min-height: var(--mg-row-height);
   padding: 0 10px;
   border: 1px solid var(--mg-line);
   border-radius: 3px;
@@ -3354,7 +3356,7 @@ button.mg-history-step:not(:disabled):hover {
   color: var(--mg-danger);
 }
 .mg-preferences-dialog {
-  width: 560px;
+  width: calc(560px * var(--mg-font-scale));
 }
 .mg-preferences-body {
   display: flex;
@@ -3364,7 +3366,7 @@ button.mg-history-step:not(:disabled):hover {
   display: flex;
   flex: none;
   flex-direction: column;
-  width: 110px;
+  width: calc(110px * var(--mg-font-scale));
   padding: 6px 0;
   border-right: 1px solid var(--mg-separator);
 }
@@ -3397,16 +3399,16 @@ button.mg-history-step:not(:disabled):hover {
   gap: 8px;
 }
 .mg-preferences-row > span:first-child {
-  width: 110px;
+  width: calc(110px * var(--mg-font-scale));
 }
 /* 选项字长的下拉框（单位） */
 .mg-preferences-row select.mg-preferences-wide {
   width: auto;
-  min-width: 190px;
+  min-width: calc(190px * var(--mg-font-scale));
 }
 .mg-preferences-row input,
 .mg-preferences-row select {
-  width: 110px;
+  width: calc(110px * var(--mg-font-scale));
 }
 .mg-preferences-unit,
 .mg-preferences-hint {
@@ -3441,7 +3443,7 @@ button.mg-history-step:not(:disabled):hover {
 }
 .mg-preferences-folder-name {
   flex: none;
-  max-width: 120px;
+  max-width: calc(120px * var(--mg-font-scale));
 }
 .mg-preferences-folder-path {
   flex: 1;
@@ -3449,8 +3451,9 @@ button.mg-history-step:not(:disabled):hover {
   color: var(--mg-text-muted);
   font-size: var(--mg-font-size-small);
 }
-/* “常规”页：界面颜色一档一个小色块 */
-.mg-preferences-themes {
+/* “常规”页：界面颜色一档一个小色块；下面是界面字号的两档，排法一样 */
+.mg-preferences-themes,
+.mg-preferences-sizes {
   display: flex;
   flex-wrap: wrap;
   gap: 8px 12px;
@@ -3458,11 +3461,13 @@ button.mg-history-step:not(:disabled):hover {
   padding: 0;
   border: none;
 }
-.mg-preferences-themes legend {
+.mg-preferences-themes legend,
+.mg-preferences-sizes legend {
   margin-bottom: 8px;
   padding: 0;
 }
-.mg-preferences-themes label {
+.mg-preferences-themes label,
+.mg-preferences-sizes label {
   display: flex;
   align-items: center;
   gap: 4px;
@@ -3503,13 +3508,13 @@ button.mg-history-step:not(:disabled):hover {
   color-scheme: var(--mg-color-scheme, dark);
 }
 .mg-preferences-printers col.mg-preferences-printer-paper {
-  width: 80px;
+  width: calc(80px * var(--mg-font-scale));
 }
 .mg-preferences-printers col.mg-preferences-printer-offset {
-  width: 68px;
+  width: calc(68px * var(--mg-font-scale));
 }
 .mg-preferences-printers col.mg-preferences-printer-remove {
-  width: 80px;
+  width: calc(80px * var(--mg-font-scale));
 }
 /* “快捷键”页：上面搜索和全部恢复默认，下面按菜单分组的命令表，自己滚动 */
 .mg-shortcut-toolbar input {
@@ -3543,7 +3548,7 @@ button.mg-history-step:not(:disabled):hover {
   padding: 2px 4px 2px 0;
 }
 .mg-shortcut-name {
-  width: 140px;
+  width: calc(140px * var(--mg-font-scale));
 }
 .mg-shortcut-keys {
   display: flex;
@@ -3588,7 +3593,7 @@ button.mg-history-step:not(:disabled):hover {
 }
 .mg-shortcut-capture {
   box-sizing: border-box;
-  width: 170px;
+  width: calc(170px * var(--mg-font-scale));
   height: var(--mg-row-height);
   padding: 0 6px;
   border: 1px solid var(--mg-accent);
@@ -3610,7 +3615,7 @@ button.mg-history-step:not(:disabled):hover {
 }
 /* 双击参考线弹的小框 */
 .mg-guide-dialog {
-  width: 300px;
+  width: calc(300px * var(--mg-font-scale));
 }
 .mg-guide-dialog-row {
   display: flex;
@@ -3619,11 +3624,11 @@ button.mg-history-step:not(:disabled):hover {
   padding: 12px 10px 0;
 }
 .mg-guide-dialog-row .mg-mm-field {
-  width: 110px;
+  width: calc(110px * var(--mg-font-scale));
 }
 /* 关于 MagPDF、导出诊断包（方案 13.4） */
 .mg-about-dialog {
-  width: 480px;
+  width: calc(480px * var(--mg-font-scale));
 }
 .mg-about-body {
   display: flex;
@@ -3633,7 +3638,7 @@ button.mg-history-step:not(:disabled):hover {
   padding: 14px 16px;
 }
 .mg-about-name {
-  font-size: 20px;
+  font-size: calc(var(--mg-font-size) + 8px);
   font-weight: 600;
 }
 .mg-about-copyright {
@@ -3665,7 +3670,7 @@ button.mg-history-step:not(:disabled):hover {
   color: var(--mg-danger);
 }
 .mg-diagnostics-dialog {
-  width: 560px;
+  width: calc(560px * var(--mg-font-scale));
 }
 .mg-diagnostics-body {
   display: flex;
@@ -3730,6 +3735,11 @@ button.mg-history-step:not(:disabled):hover {
   font-size: var(--mg-font-size-small);
   text-align: right;
   white-space: nowrap;
+}
+/* 大字号下处数空着时不占地方：识别面板整个滚起来、多出一条滚动条时，查找框的提示字也放得下 */
+.mg-root[data-font-size='large'] .mg-ocr-find-count:empty {
+  min-width: 0;
+  padding: 0;
 }
 .mg-ocr-previous svg {
   transform: rotate(-90deg);
@@ -3838,7 +3848,7 @@ button.mg-history-step:not(:disabled):hover {
 .mg-ocr-paragraph-copy,
 .mg-ocr-heading-action {
   flex: none;
-  height: 20px;
+  height: calc(var(--mg-row-height) - 4px);
   margin-right: 4px;
   padding: 0 6px;
   border: 1px solid var(--mg-line);
@@ -3919,7 +3929,7 @@ button.mg-history-step:not(:disabled):hover {
 }
 .mg-fonts-retry {
   flex: none;
-  min-height: 24px;
+  min-height: var(--mg-row-height);
   padding: 0 10px;
   border: 1px solid var(--mg-line);
   border-radius: 3px;
@@ -4122,7 +4132,7 @@ button.mg-history-step:not(:disabled):hover {
 .mg-colors-mode,
 .mg-colors-hex {
   display: grid;
-  grid-template-columns: 38px minmax(0, 1fr);
+  grid-template-columns: calc(38px * var(--mg-font-scale)) minmax(0, 1fr);
   align-items: center;
   gap: 6px;
 }
@@ -4133,7 +4143,9 @@ button.mg-history-step:not(:disabled):hover {
 }
 .mg-colors-channel {
   display: grid;
-  grid-template-columns: 38px minmax(0, 1fr) 64px;
+  grid-template-columns: calc(38px * var(--mg-font-scale)) minmax(0, 1fr) calc(
+      64px * var(--mg-font-scale)
+    );
   align-items: center;
   gap: 6px;
 }
@@ -4158,7 +4170,7 @@ button.mg-history-step:not(:disabled):hover {
 }
 .mg-colors-button {
   flex: none;
-  min-height: 24px;
+  min-height: var(--mg-row-height);
   padding: 0 10px;
   border: 1px solid var(--mg-line);
   border-radius: 3px;
@@ -4256,7 +4268,7 @@ button.mg-history-step:not(:disabled):hover {
 }
 /* 批量生成（《交互设计》6.5） */
 .mg-batch-dialog {
-  width: 560px;
+  width: calc(560px * var(--mg-font-scale));
 }
 .mg-batch-fields {
   grid-template-columns: repeat(3, 1fr);
@@ -4310,7 +4322,7 @@ button.mg-history-step:not(:disabled):hover {
 }
 /* 按网格拆分（《交互设计》6.6） */
 .mg-split-dialog {
-  width: 640px;
+  width: calc(640px * var(--mg-font-scale));
 }
 .mg-split-body {
   display: grid;
@@ -4400,7 +4412,7 @@ button.mg-history-step:not(:disabled):hover {
 }
 /* 打印（《交互设计》6.3）：左边设置，右边预览 */
 .mg-print-dialog {
-  width: 780px;
+  width: calc(780px * var(--mg-font-scale));
   max-width: 94vw;
 }
 /* 窗口矮的时候只有中间那一块滚动，“仍然打印吗”和按钮一排始终看得见 */
@@ -4437,7 +4449,7 @@ button.mg-history-step:not(:disabled):hover {
 }
 .mg-print-row {
   display: grid;
-  grid-template-columns: 64px minmax(0, 1fr);
+  grid-template-columns: calc(64px * var(--mg-font-scale)) minmax(0, 1fr);
   align-items: start;
   gap: 8px;
 }
@@ -4458,12 +4470,12 @@ button.mg-history-step:not(:disabled):hover {
 }
 .mg-print-settings .mg-print-number {
   flex: none;
-  width: 72px;
+  width: calc(72px * var(--mg-font-scale));
 }
 .mg-print-notes {
   display: grid;
   gap: 2px;
-  margin-left: 72px;
+  margin-left: calc(64px * var(--mg-font-scale) + 8px);
 }
 .mg-print-notes:empty {
   display: none;
@@ -4573,7 +4585,7 @@ button.mg-history-step:not(:disabled):hover {
   gap: 4px;
 }
 .mg-print-offset input {
-  width: 72px;
+  width: calc(72px * var(--mg-font-scale));
 }
 /* “套打前建议先打一张校准页”：比别的小字显眼一点 */
 .mg-print-hint.mg-print-suggest {
@@ -4611,7 +4623,7 @@ button.mg-history-step:not(:disabled):hover {
   justify-self: end;
 }
 .mg-print-calibration input {
-  width: 64px;
+  width: calc(64px * var(--mg-font-scale));
 }
 /* 盖过 .mg-print-hint 的淡色 */
 .mg-print-calibration .mg-print-error {
@@ -4846,7 +4858,7 @@ button.mg-history-step:not(:disabled):hover {
 }
 /* 拆分之后自动检查条码查出问题：结果对话框 */
 .mg-barcode-dialog {
-  width: 520px;
+  width: calc(520px * var(--mg-font-scale));
   max-width: 94vw;
 }
 .mg-barcode-heading {
@@ -4893,7 +4905,7 @@ button.mg-history-step:not(:disabled):hover {
 }
 /* 骑缝章（《交互设计》6.10）：左边设置，右边预览 */
 .mg-seam-dialog {
-  width: 690px;
+  width: calc(690px * var(--mg-font-scale));
   max-width: 94vw;
 }
 .mg-seam-body {
@@ -4910,7 +4922,7 @@ button.mg-history-step:not(:disabled):hover {
 }
 .mg-seam-row {
   display: grid;
-  grid-template-columns: 64px minmax(0, 1fr);
+  grid-template-columns: calc(64px * var(--mg-font-scale)) minmax(0, 1fr);
   align-items: start;
   gap: 8px;
 }
@@ -4927,7 +4939,7 @@ button.mg-history-step:not(:disabled):hover {
 }
 .mg-seam-settings .mg-seam-number {
   flex: none;
-  width: 84px;
+  width: calc(84px * var(--mg-font-scale));
 }
 .mg-seam-unit {
   color: var(--mg-text-muted);
@@ -4969,7 +4981,7 @@ button.mg-history-step:not(:disabled):hover {
 }
 .mg-seam-library {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(84px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(calc(84px * var(--mg-font-scale)), 1fr));
   gap: 6px;
   width: 100%;
   max-height: 148px;
@@ -5085,7 +5097,7 @@ button.mg-history-step:not(:disabled):hover {
    中间一段自己滚动，标题、底部的说明和按钮始终看得见 */
 .mg-extract-dialog {
   box-sizing: border-box;
-  width: 860px;
+  width: calc(860px * var(--mg-font-scale));
   max-width: 94vw;
   max-height: calc(100vh - 24px);
   padding: 0;
@@ -5108,7 +5120,7 @@ button.mg-history-step:not(:disabled):hover {
 .mg-extract-body {
   display: grid;
   flex: 1;
-  grid-template-columns: minmax(0, 1fr) 320px;
+  grid-template-columns: minmax(0, 1fr) calc(320px * var(--mg-font-scale));
   gap: 14px;
   min-height: 0;
   padding: 10px;
@@ -5134,7 +5146,7 @@ button.mg-history-step:not(:disabled):hover {
   gap: 6px;
 }
 .mg-extract-page {
-  width: 64px;
+  width: calc(64px * var(--mg-font-scale));
 }
 .mg-extract-field {
   display: grid;
@@ -5152,7 +5164,7 @@ button.mg-history-step:not(:disabled):hover {
   font-size: var(--mg-font-size-small);
 }
 .mg-extract-file-name {
-  max-width: 280px;
+  max-width: calc(280px * var(--mg-font-scale));
   overflow: hidden;
   color: var(--mg-text-muted);
   text-overflow: ellipsis;
@@ -5331,7 +5343,7 @@ button.mg-history-step:not(:disabled):hover {
 /* ---- 新建套打模板（《交互设计》6.7）：左边底图，右边尺寸校正；窗口矮时只有中间滚动 ---- */
 .mg-overlay-dialog {
   box-sizing: border-box;
-  width: 940px;
+  width: calc(940px * var(--mg-font-scale));
   max-width: 94vw;
   max-height: calc(100vh - 24px);
   padding: 0;
@@ -5354,7 +5366,7 @@ button.mg-history-step:not(:disabled):hover {
 .mg-overlay-body {
   display: grid;
   flex: 1;
-  grid-template-columns: minmax(0, 1fr) 300px;
+  grid-template-columns: minmax(0, 1fr) calc(300px * var(--mg-font-scale));
   align-items: start;
   gap: 14px;
   min-height: 0;
@@ -5386,7 +5398,7 @@ button.mg-history-step:not(:disabled):hover {
   gap: 6px;
 }
 .mg-overlay-page {
-  width: 64px;
+  width: calc(64px * var(--mg-font-scale));
 }
 .mg-overlay-view {
   position: relative;
@@ -5511,7 +5523,7 @@ button.mg-history-step:not(:disabled):hover {
   background: var(--mg-handle-fill);
   color: #1e1e1e;
   font-size: var(--mg-font-size-small);
-  line-height: 18px;
+  line-height: calc(var(--mg-row-height) - 6px);
   white-space: nowrap;
   pointer-events: none;
 }
@@ -5600,7 +5612,7 @@ button.mg-history-step:not(:disabled):hover {
   gap: 4px 6px;
 }
 .mg-overlay-dialog .mg-overlay-field input {
-  width: 80px;
+  width: calc(80px * var(--mg-font-scale));
 }
 .mg-overlay-result {
   display: grid;
@@ -5622,10 +5634,10 @@ button.mg-history-step:not(:disabled):hover {
 
 /* ---- 裁剪图片（《交互设计》6.14）：版式同新建套打模板，左边整张图和裁剪框，右边四格毫米 ---- */
 .mg-image-crop-dialog {
-  width: 860px;
+  width: calc(860px * var(--mg-font-scale));
 }
 .mg-image-crop-dialog .mg-overlay-body {
-  grid-template-columns: minmax(0, 1fr) 260px;
+  grid-template-columns: minmax(0, 1fr) calc(260px * var(--mg-font-scale));
 }
 /* 透明的地方垫浅灰棋盘格，不然白底上看不见 */
 .mg-image-crop-dialog .mg-overlay-image {
@@ -5694,7 +5706,7 @@ button.mg-history-step:not(:disabled):hover {
 }
 .mg-fill-item {
   display: grid;
-  grid-template-columns: 22px minmax(0, 1fr);
+  grid-template-columns: calc(var(--mg-row-height) - 2px) minmax(0, 1fr);
   gap: 8px;
   padding: 5px 6px 6px;
   border-radius: 4px;
@@ -5705,8 +5717,8 @@ button.mg-history-step:not(:disabled):hover {
 .mg-fill-number {
   display: grid;
   place-items: center;
-  width: 20px;
-  height: 20px;
+  width: calc(var(--mg-row-height) - 4px);
+  height: calc(var(--mg-row-height) - 4px);
   border-radius: 50%;
   background: var(--mg-control-active);
   font-size: var(--mg-font-size-small);
@@ -5724,7 +5736,7 @@ button.mg-history-step:not(:disabled):hover {
 .mg-fill-name {
   color: var(--mg-text-muted);
   font-size: var(--mg-font-size-small);
-  line-height: 20px;
+  line-height: calc(var(--mg-row-height) - 4px);
   overflow-wrap: anywhere;
 }
 .mg-fill-item .mg-input {
@@ -5791,7 +5803,7 @@ button.mg-history-step:not(:disabled):hover {
 
 /* ---- 导出为图片（《交互设计》6.12）：一栏设置，排法和打印的左边一样 ---- */
 .mg-export-dialog {
-  width: 460px;
+  width: calc(460px * var(--mg-font-scale));
   max-width: 94vw;
 }
 .mg-export-settings {
@@ -5808,7 +5820,7 @@ button.mg-history-step:not(:disabled):hover {
 .mg-export-size,
 .mg-export-hidden,
 .mg-export-backdrop {
-  margin-left: 72px;
+  margin-left: calc(64px * var(--mg-font-scale) + 8px);
 }
 .mg-export-backdrop > .mg-print-hint {
   margin-top: 2px;
@@ -5841,7 +5853,7 @@ button.mg-history-step:not(:disabled):hover {
   border-radius: 6px;
   background: var(--mg-panel);
   color: var(--mg-text);
-  font-size: 16px;
+  font-size: calc(var(--mg-font-size) + 4px);
   font-weight: 600;
 }
 
@@ -5892,7 +5904,7 @@ button.mg-history-step:not(:disabled):hover {
 }
 .mg-navigator-zoom .mg-mm-field {
   flex: none;
-  width: 72px;
+  width: calc(72px * var(--mg-font-scale));
 }
 
 /* ---- 信息面板 ---- */

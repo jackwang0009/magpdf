@@ -1,6 +1,6 @@
 import type { DocPermissions, DocTemplate, PermissionNeed } from '@magpdf/protocol';
-import { DEFAULT_THEME, themeNames } from '@magpdf/ui';
-import type { ThemeName } from '@magpdf/ui';
+import { DEFAULT_FONT_SIZE, DEFAULT_THEME, fontSizeNames, themeNames } from '@magpdf/ui';
+import type { FontSizeName, ThemeName } from '@magpdf/ui';
 import { createStore } from 'zustand/vanilla';
 import type { StoreApi } from 'zustand/vanilla';
 import { useStore } from 'zustand';
@@ -378,6 +378,8 @@ export interface EditorState {
   readonly settings: AppSettings;
   /** 偏好设置里正在试看的界面颜色（还没点“确定”）；没在试看时为 null。现在用的那档见 `shownTheme` */
   readonly themePreview: ThemeName | null;
+  /** 偏好设置里正在试看的界面字号；没在试看时为 null。现在用的那档见 `shownFontSize` */
+  readonly fontSizePreview: FontSizeName | null;
   /** 现在用的快捷键：默认表加 `settings.shortcuts` 里用户改的。按键、菜单和提示都看它 */
   readonly shortcutMap: ShortcutMap;
   /** 每要一次“把光标放进识别面板的查找框”（Ctrl+F）加 1，面板看到它变了就聚焦查找框 */
@@ -522,6 +524,7 @@ export interface EditorState {
   setOcrLanguage(language: OcrLanguage): void;
   setSettings(settings: AppSettings): void;
   previewTheme(theme: ThemeName | null): void;
+  previewFontSize(size: FontSizeName | null): void;
   requestOcrFind(): void;
   requestPageInfo(): void;
   /** 见 {@link componentParamsRequest} */
@@ -711,6 +714,7 @@ export function createEditorStore(): EditorStore {
       ocrLanguage: 'mixed',
       settings: DEFAULT_SETTINGS,
       themePreview: null,
+      fontSizePreview: null,
       shortcutMap: userShortcutMap(DEFAULT_SETTINGS.shortcuts),
       ocrFindRequest: 0,
       pageInfoRequest: 0,
@@ -1394,6 +1398,10 @@ export function createEditorStore(): EditorStore {
       previewTheme(theme) {
         set({ themePreview: theme });
       },
+
+      previewFontSize(size) {
+        set({ fontSizePreview: size });
+      },
       setOcrLanguage(language) {
         set({ ocrLanguage: language });
       },
@@ -1795,6 +1803,12 @@ export function activeDocument(state: EditorState): DocumentState | undefined {
 export function shownTheme(state: EditorState): ThemeName {
   const theme = state.themePreview ?? state.settings.theme;
   return themeNames.includes(theme) ? theme : DEFAULT_THEME;
+}
+
+/** 现在界面用哪一档字号：偏好设置里正在试看的，不然是存着的那个（认不出的按默认）。 */
+export function shownFontSize(state: EditorState): FontSizeName {
+  const size = state.fontSizePreview ?? state.settings.fontSize;
+  return fontSizeNames.includes(size) ? size : DEFAULT_FONT_SIZE;
 }
 
 /** 当前文档是不是在自由变换中（《交互设计》2.2）。 */

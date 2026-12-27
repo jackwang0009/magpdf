@@ -348,7 +348,12 @@ export const zhCN = {
       'dark-4': '浅灰',
       light: '白',
     },
-    themeHint: '点一下整个界面马上换过来看；点“确定”保存，点“取消”换回去。',
+    fontSize: '界面字号',
+    fontSizes: {
+      standard: '标准',
+      large: '大',
+    },
+    themeHint: '界面颜色、字号点一下整个界面马上换过来看；点“确定”保存，点“取消”换回去。',
     /** “打印”页：记着偏移、纸张的打印机，改动马上生效 */
     printers: {
       name: '打印机',

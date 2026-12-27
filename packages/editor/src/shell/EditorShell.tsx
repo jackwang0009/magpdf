@@ -20,6 +20,7 @@ import {
   editorStore,
   findObject,
   optimizeBlockedReason,
+  shownFontSize,
   shownTheme,
   transformActive,
 } from '../store/editorStore';
@@ -205,10 +206,11 @@ export function EditorShell({
     () => (settingsHost ? loadSettings(store, settingsHost, persist) : undefined),
     [store, settingsHost, persist],
   );
-  // 界面颜色（方案 8.3）：现在用的那一档（含偏好设置里试看的）写成根节点上的 CSS 变量，弹在外壳外面的
-  // 菜单、对话框一样跟着变；画布自己从 store 取颜色
+  // 界面颜色、字号（方案 8.3）：现在用的那一档（含偏好设置里试看的）写成根节点上的 CSS 变量，弹在外壳外面的
+  // 菜单、对话框一样跟着变；画布自己从 store 取
   const theme = useStoreValue(store, shownTheme);
-  useLayoutEffect(() => applyTheme(document.documentElement, theme), [theme]);
+  const fontSize = useStoreValue(store, shownFontSize);
+  useLayoutEffect(() => applyTheme(document.documentElement, theme, fontSize), [theme, fontSize]);
   // 形状工具上次用的样子：启动时读进来，改了就记下
   useEffect(() => {
     if (!persist) return undefined;
@@ -1477,6 +1479,8 @@ export function EditorShell({
       <ShellContext.Provider value={commands}>
         <div
           className={`mg-shell mg-root${workspaceId === 'freight' ? ' mg-ws-freight' : ' mg-ws-basic'}`}
+          // 个别地方大字号下要另排（样式表里按它选），尺寸本身走 CSS 变量
+          data-font-size={fontSize}
           ref={rootRef}
         >
           <RecentDocumentsContext.Provider value={recentDocuments}>
@@ -1687,6 +1691,7 @@ export function EditorShell({
               {...(host?.templates?.library ? { templateLibrary: host.templates.library } : {})}
               {...(host?.printerMemory ? { printerMemory: host.printerMemory } : {})}
               onPreviewTheme={(theme) => store.getState().previewTheme(theme)}
+              onPreviewFontSize={(size) => store.getState().previewFontSize(size)}
             />
           ) : null}
           <BenchmarkDialog

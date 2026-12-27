@@ -1,6 +1,6 @@
 import { TAB_ORDER_MAX } from '@magpdf/protocol';
 import type { ShapeKind } from '@magpdf/protocol';
-import { metrics, themes } from '@magpdf/ui';
+import { metrics, metricsFor, themes } from '@magpdf/ui';
 import { otherRole } from '../document/colors';
 import type { AppColor, PaintRole } from '../document/colors';
 import {
@@ -90,7 +90,7 @@ import { clipWithShape, releaseClip } from '../store/clipEdit';
 import { copyObjects, cutObjects, duplicateObjects, pasteClipboard } from '../store/clipboard';
 import type { ClipboardWriter, PasteMode, PasteTarget } from '../store/clipboard';
 import { requestDelete } from '../store/deleteRequest';
-import { findObject, newTextStyle, shownTheme } from '../store/editorStore';
+import { findObject, newTextStyle, shownFontSize, shownTheme } from '../store/editorStore';
 import type { DocumentState, EditorState, EditorStore, Placement } from '../store/editorStore';
 import { explodableSelection, explodeForm } from '../store/formExplode';
 import { dissolveComponents } from '../store/dissolve';
@@ -1478,6 +1478,8 @@ export class CanvasController {
     if (state.shapeSettings !== previous.shapeSettings) this.invalidate();
     // 界面颜色换了（偏好设置里试看的也算）：画布外的底色、标尺按新的画
     if (shownTheme(state) !== shownTheme(previous)) this.invalidate();
+    // 界面字号换了（同样算上试看的）：画布上的标牌、徽章按新的字号写
+    if (shownFontSize(state) !== shownFontSize(previous)) this.invalidate();
     // 单位换了：标尺、标注按新的写
     if (state.settings.unit !== previous.settings.unit) this.invalidate();
     if (state.showFrameStats !== previous.showFrameStats) {
@@ -1691,6 +1693,7 @@ export class CanvasController {
     const snapped = this.snapMarks(view);
     const scene: OverlayScene = {
       colors: themes[shownTheme(state)],
+      fontSizeSmall: metricsFor(shownFontSize(state)).fontSizeSmall,
       viewport: this.containerSize,
       devicePixelRatio: this.dpr,
       rulers: state.showRulers,

@@ -24,13 +24,17 @@ import {
 } from '../pageActions';
 import type { PageTarget } from '../pageActions';
 import { useShellCommands } from '../shellContext';
+import { useMetrics } from '../useMetrics';
 import { ContextMenu, ContextMenuItem } from './ContextMenu';
 import { PanelFrame, PanelMenuButton } from './PanelFrame';
 import { loaderFor, thumbnailFrame, useThumbnail } from './thumbnails';
 import type { ThumbnailLoader } from './thumbnails';
 
-/** 一行的高度（缩略图框加页号那一行）。行高固定，虚拟列表按它算哪些行在眼前。 */
-const ROW_HEIGHT = 168;
+/**
+ * 一行的高度是缩略图框加页号那一行：这个数加上现在这一档字号的行高，标准字号下是 168。行高固定，虚拟列表按它算
+ * 哪些行在眼前。
+ */
+const THUMB_PART = 144;
 /** 眼前之外上下各多画几行，滚动时不露白 */
 const OVERSCAN = 3;
 /** 量不出高度（测试环境）时画多少行 */
@@ -62,12 +66,17 @@ export function PagesPanel() {
   const scrollerRef = useRef<HTMLDivElement>(null);
   const anchor = useRef<number | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
+  const rowHeight = THUMB_PART + useMetrics().rowHeight;
+  /** 现在列表按多高一行画的；换字号时下面那一段更新它 */
+  const drawnRowHeight = useRef(rowHeight);
   const [viewport, setViewport] = useState(0);
   const [menu, setMenu] = useState<PageMenu | null>(null);
   const documentId = doc?.snapshot.id;
   const pages = doc?.snapshot.pages ?? [];
   const count = pages.length;
   const currentPage = doc?.currentPage ?? 0;
+  /** 上一回“当前页滚进来”时的当前页、文档和可见高度 */
+  const followed = useRef({ currentPage, documentId, height: 0 });
   const selection = useMemo(() => new Set(doc ? selectedPages(doc) : []), [doc]);
   const scanPages = useMemo(() => new Set(doc?.ocrAuto?.scanPages ?? []), [doc?.ocrAuto]);
   const can = pageAbilities(host, documentId);
@@ -80,6 +89,17 @@ export function PagesPanel() {
   const [dragging, setDragging] = useState<readonly number[] | null>(null);
   /** 放下去的缝：0 是第一页上面，`count` 是最后一页下面 */
   const [drop, setDrop] = useState<number | null>(null);
+
+  // 换字号（偏好设置里试看的也算）：行高变了，按原来最上面那一项换算滚动位置
+  useLayoutEffect(() => {
+    const before = drawnRowHeight.current;
+    if (before === rowHeight) return;
+    drawnRowHeight.current = rowHeight;
+    const scroller = scrollerRef.current;
+    if (!scroller || scroller.clientHeight === 0) return;
+    scroller.scrollTop = (scrollTop / before) * rowHeight;
+    setScrollTop(scroller.scrollTop);
+  }, [rowHeight, scrollTop]);
 
   useLayoutEffect(() => {
     const scroller = scrollerRef.current;
@@ -96,14 +116,22 @@ export function PagesPanel() {
     anchor.current = null;
   }, [documentId]);
 
-  // 当前页（画布滚动、上下键换的）滚出去了，把它滚进来
+  // 当前页（画布滚动、上下键换的）滚出去了，把它滚进来，面板刚露出来时也一样。只是高度变了（调窗口、换字号）时，
+  // 原来整行看得见的才接着让它看得见：在看别的页时不拽回去
   useEffect(() => {
+    const last = followed.current;
+    followed.current = { currentPage, documentId, height: viewport };
     const scroller = scrollerRef.current;
     if (!scroller || viewport <= 0) return;
-    const top = currentPage * ROW_HEIGHT;
+    const row = drawnRowHeight.current;
+    const top = currentPage * row;
+    const onlyResized =
+      last.height > 0 && last.currentPage === currentPage && last.documentId === documentId;
+    const inView =
+      top >= scroller.scrollTop - 1 && top + row <= scroller.scrollTop + last.height + 1;
+    if (onlyResized && !inView) return;
     if (top < scroller.scrollTop) scroller.scrollTop = top;
-    else if (top + ROW_HEIGHT > scroller.scrollTop + viewport)
-      scroller.scrollTop = top + ROW_HEIGHT - viewport;
+    else if (top + row > scroller.scrollTop + viewport) scroller.scrollTop = top + row - viewport;
   }, [currentPage, documentId, viewport]);
 
   const goTo = (index: number) => {
@@ -321,9 +349,9 @@ export function PagesPanel() {
     if (pageTarget) deskewPages(pageTarget, chosen);
   };
 
-  const visibleRows = viewport > 0 ? Math.ceil(viewport / ROW_HEIGHT) : FALLBACK_ROWS;
-  const firstRow = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
-  const lastRow = Math.min(count, Math.floor(scrollTop / ROW_HEIGHT) + visibleRows + OVERSCAN);
+  const visibleRows = viewport > 0 ? Math.ceil(viewport / rowHeight) : FALLBACK_ROWS;
+  const firstRow = Math.max(0, Math.floor(scrollTop / rowHeight) - OVERSCAN);
+  const lastRow = Math.min(count, Math.floor(scrollTop / rowHeight) + visibleRows + OVERSCAN);
   const rowId = (index: number) => `${baseId}-page-${index}`;
   const shownMenu = menu && menu.documentId === documentId ? menu : null;
   // 右键的这几页能不能纠偏
@@ -363,10 +391,11 @@ export function PagesPanel() {
           onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
           onKeyDown={onKeyDown}
         >
-          <div className="mg-pages-track" style={{ height: count * ROW_HEIGHT }}>
+          <div className="mg-pages-track" style={{ height: count * rowHeight }}>
             {pages.slice(firstRow, lastRow).map((page) => (
               <PageRow
                 key={page.index}
+                rowHeight={rowHeight}
                 id={rowId(page.index)}
                 documentId={doc.snapshot.id}
                 page={page}
@@ -530,6 +559,7 @@ function PageRow({
   id,
   documentId,
   page,
+  rowHeight,
   loader,
   current,
   selected,
@@ -544,6 +574,7 @@ function PageRow({
   readonly id: string;
   readonly documentId: string;
   readonly page: PageSnapshot;
+  readonly rowHeight: number;
   readonly loader: ThumbnailLoader | null;
   readonly current: boolean;
   readonly selected: boolean;
@@ -574,7 +605,7 @@ function PageRow({
       className={`mg-page-row${selected ? ' mg-on' : ''}${current ? ' mg-current' : ''}${
         drop ? ` mg-drop-${drop}` : ''
       }`}
-      style={{ top: page.index * ROW_HEIGHT, height: ROW_HEIGHT }}
+      style={{ top: page.index * rowHeight, height: rowHeight }}
       title={title}
       {...dragProps}
       onClick={onClick}

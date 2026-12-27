@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { ThemeName } from '@magpdf/ui';
+import type { FontSizeName, ThemeName } from '@magpdf/ui';
 import { GRID_RANGES } from '../document/grid';
 import type { GridSettings } from '../document/grid';
 import { describeError } from '../engine/transport';
@@ -37,6 +37,7 @@ export function PreferencesDialog({
   templateLibrary,
   printerMemory,
   onPreviewTheme,
+  onPreviewFontSize,
 }: {
   readonly settings: AppSettings;
   readonly host: SettingsHost;
@@ -49,10 +50,13 @@ export function PreferencesDialog({
   readonly printerMemory?: PrinterMemoryHost;
   /** 整个界面换成这一档试看；null 是换回存着的那一档 */
   readonly onPreviewTheme?: (theme: ThemeName | null) => void;
+  /** 整个界面换成这一档字号试看；null 是换回存着的那一档 */
+  readonly onPreviewFontSize?: (size: FontSizeName | null) => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [tab, setTab] = useState<Tab>('general');
   const [theme, setTheme] = useState(settings.theme);
+  const [fontSize, setFontSize] = useState(settings.fontSize);
   const [unit, setUnit] = useState(settings.unit);
   const [startPage, setStartPage] = useState(settings.startPage);
   const [shortcuts, setShortcuts] = useState<ShortcutSettings>(settings.shortcuts);
@@ -82,9 +86,10 @@ export function PreferencesDialog({
     return () => node?.close();
   }, []);
 
-  /** 关掉对话框：试看的灰度结束（点了“确定”的话，这时显示的就是刚存的那一档） */
+  /** 关掉对话框：试看的颜色、字号结束（点了“确定”的话，这时显示的就是刚存的那一档） */
   function close() {
     onPreviewTheme?.(null);
+    onPreviewFontSize?.(null);
     onClose();
   }
 
@@ -97,6 +102,7 @@ export function PreferencesDialog({
       ocrAutoStart: autoStart,
       ocrWriteOnSave: writeOnSave,
       theme,
+      fontSize,
       unit,
       startPage,
       // 没改过的用原来那一份（下面按是不是同一个值挑出改过的）
@@ -193,12 +199,17 @@ export function PreferencesDialog({
             {tab === 'general' ? (
               <GeneralSettings
                 theme={theme}
+                fontSize={fontSize}
                 unit={unit}
                 startPage={startPage}
                 disabled={busy}
                 onChange={(next) => {
                   setTheme(next);
                   onPreviewTheme?.(next);
+                }}
+                onFontSizeChange={(next) => {
+                  setFontSize(next);
+                  onPreviewFontSize?.(next);
                 }}
                 onUnitChange={setUnit}
                 onStartPageChange={setStartPage}

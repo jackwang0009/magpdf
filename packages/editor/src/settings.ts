@@ -2,8 +2,8 @@
  * 偏好设置（《交互设计》6.8）。桌面应用里存在 `%APPDATA%\MagPDF\settings.json`（《文件私有数据格式规范》9.6），
  * 由主进程读写；在普通浏览器里调界面时存在本地存储（`shell/settings.ts`）。
  */
-import { DEFAULT_THEME, themeNames } from '@magpdf/ui';
-import type { ThemeName } from '@magpdf/ui';
+import { DEFAULT_FONT_SIZE, DEFAULT_THEME, fontSizeNames, themeNames } from '@magpdf/ui';
+import type { FontSizeName, ThemeName } from '@magpdf/ui';
 import { LENGTH_UNITS } from './units';
 import type { LengthUnit } from './units';
 
@@ -26,6 +26,8 @@ export interface AppSettings {
   readonly ocrWriteOnSave: boolean;
   /** 界面颜色（`ui.theme`，偏好设置「常规」页） */
   readonly theme: ThemeName;
+  /** 界面字号（`ui.fontSize`，「常规」页） */
+  readonly fontSize: FontSizeName;
   /** 界面上长度按什么单位显示和输入（`ui.unit`，「常规」页）；存进文件的一律还是 pt */
   readonly unit: LengthUnit;
   /** 没有打开文档时显示启动页（`ui.startPage`，「常规」页） */
@@ -41,6 +43,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   ocrAutoStart: true,
   ocrWriteOnSave: true,
   theme: DEFAULT_THEME,
+  fontSize: DEFAULT_FONT_SIZE,
   unit: 'mm',
   startPage: true,
   shortcuts: {},
@@ -108,6 +111,8 @@ export function sanitizeSettings(value: unknown): AppSettings {
   const flag = (key: 'ocrAutoStart' | 'ocrWriteOnSave' | 'startPage') =>
     typeof record[key] === 'boolean' ? (record[key] as boolean) : DEFAULT_SETTINGS[key];
   const theme = themeNames.find((name) => name === record['theme']) ?? DEFAULT_SETTINGS.theme;
+  const fontSize =
+    fontSizeNames.find((name) => name === record['fontSize']) ?? DEFAULT_SETTINGS.fontSize;
   const unit = LENGTH_UNITS.find((name) => name === record['unit']) ?? DEFAULT_SETTINGS.unit;
   const shortcuts =
     typeof record['shortcuts'] === 'object' && record['shortcuts'] !== null
@@ -122,6 +127,7 @@ export function sanitizeSettings(value: unknown): AppSettings {
     ocrAutoStart: flag('ocrAutoStart'),
     ocrWriteOnSave: flag('ocrWriteOnSave'),
     theme,
+    fontSize,
     unit,
     startPage: flag('startPage'),
     shortcuts: Object.fromEntries(shortcuts) as ShortcutSettings,

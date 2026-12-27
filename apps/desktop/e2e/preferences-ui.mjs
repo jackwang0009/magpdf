@@ -4,10 +4,11 @@
  *
  *   界面颜色：点一档马上换（对话框后面的画布也跟着）→“取消”换回去 → 五档各“确定”一次，查画布、菜单栏、选项栏
  *   的颜色，各截一张图 → 最后停在“白”
+ *   → 界面字号：点“大”马上换（字号、菜单栏和状态栏的高度）→“取消”换回去 → 再点“大”“确定”，后面几步都按大字走
  *   → 快捷键：给“编组”加 Ctrl+Alt+G、把 Ctrl+G 换给“吸附”→ 菜单上的字变了，按键按新的做事
  *   → 打印机记录（先用命令记两台编的打印机）：改偏移、超范围退回、删掉一台
- *   → 关掉重开（同一个数据目录）：界面颜色、快捷键、打印机记录都还在，不让界面脚本跑起来时页面底色也已经是
- *   “白”的（启动不先闪深色）→ 快捷键全部恢复默认，界面颜色改回默认。
+ *   → 关掉重开（同一个数据目录）：界面颜色、字号、快捷键、打印机记录都还在，不让界面脚本跑起来时页面底色已经是
+ *   “白”的、字号已经是“大”的（启动不先闪深色、不先按小字排）→ 快捷键全部恢复默认，界面颜色、字号改回默认。
  *
  * 用 color-devicergb.pdf（原版 PDFium 下能修改）。打印机名是编的，不碰真打印机。
  *
@@ -59,6 +60,11 @@ const THEMES = [
   { label: '白', id: 'light', backdrop: 0xc9, shell: 0xe4, panel: 0xf3 },
 ];
 const theme = (id) => THEMES.find((found) => found.id === id);
+/** 界面字号两档下量得到的几样：字号、菜单栏高、状态栏高。见 packages/ui/src/tokens.ts。 */
+const FONT_SIZES = {
+  standard: { label: '标准', font: '12px', menubar: '28px', status: '22px' },
+  large: { label: '大', font: '14px', menubar: '32px', status: '26px' },
+};
 const gray = (value) => [value, value, value];
 const closeTo = (actual, expected) => actual.every((v, i) => Math.abs(v - expected[i]) <= 3);
 
@@ -139,11 +145,32 @@ async function looksLike(page, id) {
   assert.equal(await cssPanel(page), `#${expected.panel.toString(16).repeat(3)}`);
 }
 
+/** 字号、菜单栏和状态栏的高度是不是这一档的。 */
+async function sizedLike(page, id) {
+  const { label, ...expected } = FONT_SIZES[id];
+  await waitFor(
+    `界面字号换成“${label}”`,
+    async () => {
+      const got = await page.evaluate(() => {
+        const style = (selector) => getComputedStyle(document.querySelector(selector));
+        return {
+          font: style('.mg-menubar').fontSize,
+          menubar: style('.mg-menubar').height,
+          status: style('.mg-status').height,
+        };
+      });
+      return JSON.stringify(got) === JSON.stringify(expected);
+    },
+    10_000,
+    100,
+  );
+}
+
 /**
- * 界面脚本跑起来以前页面长什么样：不让它加载、重新载入，底色已经是“白”那一档的外壳色（public/theme-boot.js），
- * 不是默认的深色。看完照常载回来。
+ * 界面脚本跑起来以前页面长什么样：不让它加载、重新载入，底色已经是“白”那一档的外壳色、字号已经是“大”的
+ * （public/theme-boot.js），不是默认的深色小字。看完照常载回来。
  */
-async function startsLight(page) {
+async function startsAsLeft(page) {
   const scripts = /\/assets\/[^/]+\.js$/;
   await page.route(scripts, (route) => route.abort());
   await page.reload();
@@ -151,8 +178,14 @@ async function startsLight(page) {
     mounted: document.getElementById('root').childElementCount,
     background: getComputedStyle(document.documentElement).backgroundColor,
     scheme: getComputedStyle(document.documentElement).colorScheme,
+    font: getComputedStyle(document.documentElement).fontSize,
   }));
-  assert.deepEqual(before, { mounted: 0, background: 'rgb(228, 228, 228)', scheme: 'light' });
+  assert.deepEqual(before, {
+    mounted: 0,
+    background: 'rgb(228, 228, 228)',
+    scheme: 'light',
+    font: '14px',
+  });
   await page.unroute(scripts);
   await page.reload();
   await waitFor('界面起来了', () => page.evaluate(() => Boolean(window.__magpdf?.store)), 30_000);
@@ -313,6 +346,24 @@ try {
     await shot(page, id);
   }
 
+  // ---------- 界面字号 ----------
+  await sizedLike(page, 'standard');
+  dialog = await openPreferences(page);
+  assert.equal(await dialog.getByRole('radio', { name: '标准', exact: true }).isChecked(), true);
+  await dialog.getByRole('radio', { name: '大', exact: true }).check();
+  await sizedLike(page, 'large');
+  await shot(page, 'large-preview');
+  await dialog.getByRole('button', { name: '取消', exact: true }).click();
+  await dialog.waitFor({ state: 'detached' });
+  await sizedLike(page, 'standard');
+  dialog = await openPreferences(page);
+  await dialog.getByRole('radio', { name: '大', exact: true }).check();
+  await confirm(dialog);
+  await sizedLike(page, 'large');
+  assert.equal(settingsFile().ui.fontSize, 'large');
+  await looksLike(page, 'light');
+  await shot(page, 'large');
+
   // ---------- 快捷键 ----------
   assert.equal(await menuKey(page, '对象', '编组'), 'Ctrl+G');
   assert.equal(await menuKey(page, '视图', '吸附'), '');
@@ -378,7 +429,8 @@ try {
   run = await start();
   ({ page } = run);
   await looksLike(page, 'light');
-  await startsLight(page);
+  await sizedLike(page, 'large');
+  await startsAsLeft(page);
   assert.equal(await menuKey(page, '对象', '编组'), 'Ctrl+Alt+G');
   assert.equal(await menuKey(page, '视图', '吸附'), 'Ctrl+G');
   await selectAll(page);
@@ -399,9 +451,14 @@ try {
 
   dialog = await openPreferences(page);
   assert.equal(await dialog.getByRole('radio', { name: '白', exact: true }).isChecked(), true);
+  assert.equal(await dialog.getByRole('radio', { name: '大', exact: true }).isChecked(), true);
   await dialog.getByRole('radio', { name: '深（默认）', exact: true }).check();
+  await dialog.getByRole('radio', { name: '标准', exact: true }).check();
   await confirm(dialog);
   await looksLike(page, 'dark-2');
+  await sizedLike(page, 'standard');
+  const { ui } = settingsFile();
+  assert.deepEqual([ui.theme, ui.fontSize], ['dark-2', 'standard']);
 
   dialog = await openPreferences(page, '打印');
   const kept = dialog.getByLabel('“MagPDF 测试机 A”的偏移 X（mm）');

@@ -27,6 +27,11 @@ const THEMES: [&str; 5] = ["dark-1", "dark-2", "dark-3", "dark-4", "light"];
 /// 没设过界面颜色时是这一档。
 const DEFAULT_THEME: &str = "dark-2";
 
+/// 界面字号（`ui.fontSize`）：标准和大。
+const FONT_SIZES: [&str; 2] = ["standard", "large"];
+/// 没设过界面字号时是标准。
+const DEFAULT_FONT_SIZE: &str = "standard";
+
 /// 长度的单位（`ui.unit`）：毫米、点、像素（1/96 英寸）。
 const UNITS: [&str; 3] = ["mm", "pt", "px"];
 /// 没设过单位时是毫米。
@@ -59,6 +64,8 @@ pub(crate) struct Settings {
     pub ocr_write_on_save: bool,
     /// `ui.theme`：界面颜色，`dark-1` 到 `dark-4`、`light`，默认 `dark-2`
     pub theme: String,
+    /// `ui.fontSize`：界面字号，`standard`（默认）、`large`
+    pub font_size: String,
     /// `ui.unit`：界面上长度按什么单位显示和输入，`mm`（默认）、`pt`、`px`。存进文件的长度一律还是 pt
     pub unit: String,
     /// `ui.startPage`：没有打开文档时显示启动页，默认开
@@ -76,6 +83,7 @@ impl Default for Settings {
             ocr_auto_start: true,
             ocr_write_on_save: true,
             theme: DEFAULT_THEME.to_owned(),
+            font_size: DEFAULT_FONT_SIZE.to_owned(),
             unit: DEFAULT_UNIT.to_owned(),
             start_page: true,
             shortcuts: Shortcuts::new(),
@@ -93,6 +101,7 @@ pub(crate) struct SettingsPatch {
     pub ocr_auto_start: Option<bool>,
     pub ocr_write_on_save: Option<bool>,
     pub theme: Option<String>,
+    pub font_size: Option<String>,
     pub unit: Option<String>,
     pub start_page: Option<bool>,
     /// 完整的一份：这一份里没有的条目删掉（见 [`put_shortcuts`]）
@@ -141,6 +150,7 @@ pub(crate) struct PrinterRecord {
 const SHORTCUTS: &str = "shortcuts";
 
 const THEME: (&str, &str) = ("ui", "theme");
+const FONT_SIZE: (&str, &str) = ("ui", "fontSize");
 const UNIT: (&str, &str) = ("ui", "unit");
 const START_PAGE: (&str, &str) = ("ui", "startPage");
 const HISTORY: (&str, &str) = ("editor", "historyLimit");
@@ -234,6 +244,9 @@ impl SettingsFile {
             }
             if let Some(v) = &patch.theme {
                 put(THEME, json!(v));
+            }
+            if let Some(v) = &patch.font_size {
+                put(FONT_SIZE, json!(v));
             }
             if let Some(v) = &patch.unit {
                 put(UNIT, json!(v));
@@ -465,6 +478,13 @@ fn validate(patch: &SettingsPatch) -> Result<(), SettingsError> {
         return invalid("界面颜色只能是 dark-1、dark-2、dark-3、dark-4、light 里的一个");
     }
     if patch
+        .font_size
+        .as_deref()
+        .is_some_and(|size| !FONT_SIZES.contains(&size))
+    {
+        return invalid("界面字号只能是 standard、large 里的一个");
+    }
+    if patch
         .unit
         .as_deref()
         .is_some_and(|unit| !UNITS.contains(&unit))
@@ -584,6 +604,10 @@ fn read(raw: &Map<String, Value>) -> Settings {
             .and_then(Value::as_str)
             .filter(|theme| THEMES.contains(theme))
             .map_or(defaults.theme, str::to_owned),
+        font_size: value(FONT_SIZE)
+            .and_then(Value::as_str)
+            .filter(|size| FONT_SIZES.contains(size))
+            .map_or(defaults.font_size, str::to_owned),
         unit: value(UNIT)
             .and_then(Value::as_str)
             .filter(|unit| UNITS.contains(unit))
@@ -868,6 +892,13 @@ mod tests {
         }
     }
 
+    fn font_size_patch(size: &str) -> SettingsPatch {
+        SettingsPatch {
+            font_size: Some(size.to_owned()),
+            ..SettingsPatch::default()
+        }
+    }
+
     fn shortcut_patch(shortcuts: Shortcuts) -> SettingsPatch {
         SettingsPatch {
             shortcuts: Some(shortcuts),
@@ -944,6 +975,60 @@ mod tests {
         // 界面颜色、快捷键和引擎无关
         assert!(!theme_patch("dark-1").touches_engine());
         assert!(!shortcut_patch(Shortcuts::new()).touches_engine());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn font_size_comes_from_ui_and_an_unknown_value_reads_as_standard() {
+        let dir = scratch("font-size-read");
+        for (text, size) in [
+            ("{}", "standard"),
+            (r#"{"ui":{"fontSize":"large"}}"#, "large"),
+            (r#"{"ui":{"fontSize":"standard"}}"#, "standard"),
+            (r#"{"ui":{"fontSize":"Large"}}"#, "standard"),
+            (r#"{"ui":{"fontSize":14}}"#, "standard"),
+            (r#"{"ui":"large"}"#, "standard"),
+        ] {
+            fs::write(dir.join("settings.json"), text).unwrap();
+            assert_eq!(SettingsFile::load(&dir).get().font_size, size, "{text}");
+        }
+        let json = serde_json::to_value(Settings::default()).unwrap();
+        assert_eq!(&json["fontSize"], &json!("standard"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn font_size_is_saved_next_to_other_ui_keys_and_other_values_are_refused() {
+        let dir = scratch("font-size-write");
+        let original = r#"{"fmt":1,"ui":{"theme":"light","unit":"pt"}}"#;
+        fs::write(dir.join("settings.json"), original).unwrap();
+        let file = SettingsFile::load(&dir);
+        for bad in ["", "Large", "medium", "14"] {
+            assert!(
+                matches!(
+                    file.set(&font_size_patch(bad)),
+                    Err(SettingsError::Invalid(_))
+                ),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(dir.join("settings.json")).unwrap(),
+            original
+        );
+        let patch: SettingsPatch = serde_json::from_value(json!({ "fontSize": "large" })).unwrap();
+        assert_eq!(file.set(&patch).unwrap().font_size, "large");
+        assert_eq!(
+            saved_json(&dir)["ui"],
+            json!({ "theme": "light", "fontSize": "large", "unit": "pt" })
+        );
+        assert_eq!(SettingsFile::load(&dir).get().font_size, "large");
+        assert_eq!(
+            file.set(&font_size_patch("standard")).unwrap().font_size,
+            "standard"
+        );
+        assert!(!font_size_patch("large").touches_engine());
+        assert!(serde_json::from_value::<SettingsPatch>(json!({ "fontSize": 14 })).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

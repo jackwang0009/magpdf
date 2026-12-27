@@ -1,11 +1,11 @@
 /**
- * 端到端：偏好设置补齐（方案 8.3、8.4、9.4，《交互设计》6.8、8）的主进程这一半：界面颜色、自定义快捷键、打印机记录。
- * 直接调主进程的命令（界面另有测试）。
+ * 端到端：偏好设置补齐（方案 8.3、8.4、9.4，《交互设计》6.8、8）的主进程这一半：界面颜色、界面字号、自定义快捷键、
+ * 打印机记录。直接调主进程的命令（界面另有测试）。
  *
- *   数据目录里先放一份 settings.json（不认识的键、写错的快捷键、编的打印机记录）→ settings_get：不认识的灰度按
- *   dark-2，写错的快捷键不给 → settings_set 改灰度和快捷键，不认识的键、写错的条目还在 → 一样的再设一次不写文件
- *   → 不合样子的整个拒绝 → printer_memories、printer_remember_offset、printer_forget → 关窗口退出、重启，设置和
- *   打印机记录还在 → 快捷键全部恢复默认。
+ *   数据目录里先放一份 settings.json（不认识的键、写错的快捷键、编的打印机记录）→ settings_get：不认识的颜色按
+ *   dark-2、字号按 standard，写错的快捷键不给 → settings_set 改颜色、字号和快捷键，不认识的键、写错的条目还在 →
+ *   一样的再设一次不写文件 → 不合样子的整个拒绝 → printer_memories、printer_remember_offset、printer_forget →
+ *   关窗口退出、重启，设置和打印机记录还在 → 快捷键全部恢复默认。
  *
  * 打印机名是编的，这几个命令只读写 settings.json，不碰真打印机。
  *
@@ -39,7 +39,7 @@ const roaming = join(scratch, 'data', 'roaming');
 const file = join(roaming, 'settings.json');
 const initial = {
   fmt: 1,
-  ui: { theme: 'white', workspace: '货代单证' },
+  ui: { theme: 'white', fontSize: 'huge', workspace: '货代单证' },
   editor: { historyLimit: 80 },
   shortcuts: {
     'object.group': ['Ctrl+Alt+G'],
@@ -96,7 +96,8 @@ try {
 
   // ---------- 读 ----------
   const first = await call('settings_get');
-  assert.equal(first.theme, 'dark-2', '不认识的灰度按默认');
+  assert.equal(first.theme, 'dark-2', '不认识的颜色按默认');
+  assert.equal(first.fontSize, 'standard', '不认识的字号按默认');
   assert.equal(first.historyLimit, 80);
   assert.deepEqual(first.shortcuts, { 'object.group': ['Ctrl+Alt+G'] }, '写错的条目不给');
 
@@ -108,11 +109,14 @@ try {
     // 界面不认识、样子对的命令（新版本写的）：界面原样带回来
     'future.command': ['Ctrl+Alt+F1'],
   };
-  const changed = await set({ theme: 'dark-4', shortcuts });
-  assert.deepEqual([changed.theme, changed.shortcuts], ['dark-4', shortcuts]);
+  const changed = await set({ theme: 'dark-4', fontSize: 'large', shortcuts });
+  assert.deepEqual(
+    [changed.theme, changed.fontSize, changed.shortcuts],
+    ['dark-4', 'large', shortcuts],
+  );
   assert.deepEqual(await call('settings_get'), changed);
   const written = saved();
-  assert.deepEqual(written.ui, { theme: 'dark-4', workspace: '货代单证' });
+  assert.deepEqual(written.ui, { theme: 'dark-4', fontSize: 'large', workspace: '货代单证' });
   assert.deepEqual(written.future, { keep: 1 });
   assert.deepEqual(written.printers, initial.printers);
   assert.deepEqual(written.shortcuts, {
@@ -120,13 +124,17 @@ try {
     'edit.redo': 'Ctrl+Y',
     'bad key': ['Ctrl+B'],
   });
-  await untouched('和原来一样不写文件', () => set({ theme: 'dark-4', shortcuts }));
+  await untouched('和原来一样不写文件', () =>
+    set({ theme: 'dark-4', fontSize: 'large', shortcuts }),
+  );
 
   // ---------- 不合样子的整个拒绝 ----------
   const text = readFileSync(file, 'utf8');
   const tooMany = Object.fromEntries(Array.from({ length: 201 }, (_, i) => [`c${i}`, []]));
   for (const patch of [
     { theme: 'white' },
+    { fontSize: 'huge' },
+    { theme: 'dark-3', fontSize: 'Large' },
     { theme: 'dark-3', shortcuts: { 'bad key': ['Ctrl+B'] } },
     { shortcuts: { ['x'.repeat(65)]: ['F1'] } },
     { shortcuts: { 'edit.undo': ['F1', 'F2', 'F3', 'F5', 'F6'] } },
@@ -143,6 +151,8 @@ try {
     patch: { theme: 'dark-3', shortcuts: { 'edit.undo': 'Ctrl+Z' } },
   });
   assert.ok(wrongType.err, '值不是数组应该拒绝');
+  const numberSize = await invokeTry(page, 'settings_set', { patch: { fontSize: 14 } });
+  assert.ok(numberSize.err, '字号不是字符串应该拒绝');
   assert.equal(readFileSync(file, 'utf8'), text, '拒绝的什么也不改');
   assert.deepEqual(await call('settings_get'), changed);
 
@@ -190,8 +200,8 @@ try {
   assert.deepEqual(await call('printer_memories'), left);
 
   // ---------- 快捷键全部恢复默认 ----------
-  const reset = await set({ theme: 'dark-2', shortcuts: {} });
-  assert.deepEqual([reset.theme, reset.shortcuts], ['dark-2', {}]);
+  const reset = await set({ theme: 'dark-2', fontSize: 'standard', shortcuts: {} });
+  assert.deepEqual([reset.theme, reset.fontSize, reset.shortcuts], ['dark-2', 'standard', {}]);
   assert.deepEqual(saved().shortcuts, { 'edit.redo': 'Ctrl+Y', 'bad key': ['Ctrl+B'] });
 
   console.log(JSON.stringify({ ok: true, ms: Date.now() - started }));

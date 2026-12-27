@@ -8,11 +8,14 @@ export {
   themes,
   themeNames,
   DEFAULT_THEME,
+  fontSizeNames,
+  DEFAULT_FONT_SIZE,
   metrics,
+  metricsFor,
   fontFamily,
   monoFontFamily,
 } from './tokens';
-export type { Palette, PaletteKey, MetricKey, ThemeName } from './tokens';
+export type { Palette, PaletteKey, MetricKey, Metrics, ThemeName, FontSizeName } from './tokens';
 export { themeCssVariables, applyTheme, cssVar } from './theme';
 export { Icon, iconNames } from './icons';
 export type { IconName, IconProps } from './icons';

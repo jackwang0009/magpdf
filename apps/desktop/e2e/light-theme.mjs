@@ -1,16 +1,10 @@
 /**
- * 端到端：“白”这一档浅色界面逐屏看一遍（方案 8.3）。
- *
- *   主界面（选中对象、参考线、网格）→ 左右两边每个面板 → 每个菜单和右键菜单 → 二十来个对话框（打印预览、拆分预览、
- *   模板库、印章库……）→ 原位编辑（换字体的下划线和提示、浅色字配深底）→ 组件悬停大图、状态栏提醒、拖文件进来的提示
- *   → 关掉文档后的启动页。
+ * 端到端：“白”这一档浅色界面逐屏看一遍（方案 8.3）。走哪些画面见 screens.mjs。
  *
  * 每一屏把看得见的文字挨个量对比度（文字色和它底下实际的底色）：主文字、次文字不低于 4.5:1；按颜色写的字（强调色、
  * 红、绿、黄）和强调色底上的白字按方案 8.3 的 3:1；灰着的不算。不够的记下来，最后一起报。默认档（dark-2）和深色里
  * 最浅的一档（dark-4）照样走一遍（默认档也截图，看默认的样子有没有变）。默认档有两处原来就不到 4.5:1、没改默认样子的
  * （见 KNOWN），单独列出来。
- *
- * 会弹系统对话框、会打印的命令在页面里截住，当作点了取消；系统剪贴板换成页面里的假的。
  *
  * 先构建发布版（步骤见 smoke.mjs 开头），再运行：
  *   node apps/desktop/e2e/light-theme.mjs
@@ -24,35 +18,14 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import {
-  cleanUp,
-  connect,
-  dragTextBox,
-  fakeClipboard,
-  interceptCommands,
-  isRunning,
-  launchApp,
-  openOverlayDialog,
-  OUTSIDE_COMMANDS,
-  pageToScreen,
-  repo,
-  runMenu,
-  samplePdf,
-  sleep,
-  tilesSettled,
-  waitFor,
-} from './harness.mjs';
+import { cleanUp, isRunning, repo, sleep } from './harness.mjs';
+import { openSample, walkScreens } from './screens.mjs';
 
 const appBin = resolve(
   process.env.MAGPDF_DESKTOP_BIN ?? join(repo, 'target/release/magpdf-desktop.exe'),
 );
 const shots = join(repo, 'tests/out/e2e');
 mkdirSync(shots, { recursive: true });
-
-/** 样本第 1 页上的几个对象（页面坐标，pt，左上角为原点）。 */
-const PATH = [120, 112];
-const TEXT = [120, 198];
-const IMAGE = [140, 342];
 
 /**
  * 默认档原来就有、这次没改的两处（默认的样子不许变）：输入框的占位提示是浏览器的灰（3.1:1），页面面板选中那一行的
@@ -214,29 +187,14 @@ let failed = 0;
 /** 一档颜色走一遍全部画面。 */
 async function walkThrough(id) {
   const scratch = mkdtempSync(join(tmpdir(), 'magpdf-e2e-light-theme-'));
-  const roaming = join(scratch, 'data', 'roaming');
-  mkdirSync(roaming, { recursive: true });
-  writeFileSync(join(roaming, 'settings.json'), JSON.stringify({ fmt: 1, ui: { theme: id } }));
-  const file = join(scratch, '提单.pdf');
-  writeFileSync(file, samplePdf());
-  const running = await launchApp(appBin, [file], {
-    scratch,
-    env: { MAGPDF_OVERLAY_BASE: file },
-  });
   const result = { screens: [], failures: [], known: [], lower: [], pictures: [], problems: [] };
   results[id] = result;
+  let running;
   let browser;
   try {
     let page;
-    ({ browser, page } = await connect(running.port));
+    ({ running, browser, page } = await openSample(appBin, scratch, { theme: id }));
     page.on('pageerror', (error) => result.problems.push(`异常：${error.message}`));
-    await waitFor('界面起来了', () => page.evaluate(() => Boolean(window.__magpdf?.store)), 30_000);
-    await tilesSettled(page, 1);
-    await interceptCommands(
-      page,
-      OUTSIDE_COMMANDS.filter((name) => name !== 'overlay_pick_base'),
-    );
-    await fakeClipboard(page);
     assert.equal(
       await page.evaluate(() =>
         getComputedStyle(document.documentElement).getPropertyValue('--mg-color-scheme').trim(),
@@ -248,18 +206,21 @@ async function walkThrough(id) {
       () => getComputedStyle(document.querySelector('.mg-swatch')).borderTopStyle,
     );
     if (ring !== 'solid') result.problems.push('工具栏的两个色块没有边圈');
-    await screens(page, result, id);
+    await walkScreens(page, {
+      view: (name, hover) => look(page, result, id, name, hover),
+      problem: (message) => result.problems.push(message),
+    });
   } catch (error) {
     result.problems.push(`中断：${error.stack ?? error}`);
   } finally {
     await browser?.close().catch(() => undefined);
-    if (isRunning(running.app.pid)) running.app.kill();
+    if (running && isRunning(running.app.pid)) running.app.kill();
     await cleanUp(scratch);
   }
   failed += result.failures.length + result.problems.length;
 }
 
-/** 量现在这一屏；“白”和默认档顺手截图。`hover` 时指针停在原处（移开悬停大图就收了）。 */
+/** 量现在这一屏；“白”和默认档顺手截图。`hover` 时指针停在原处（移开悬停大图、子菜单就收了）。 */
 async function look(page, result, id, name, hover = false) {
   if (!hover) await page.mouse.move(2, 2);
   await sleep(150);
@@ -291,272 +252,6 @@ async function look(page, result, id, name, hover = false) {
     const file = `light-theme-${id}-${number}-${name.replace(/[\\/:*?"<>|]/g, '')}.png`;
     await page.screenshot({ path: join(shots, file) });
   }
-}
-
-async function screens(page, result, id) {
-  const state = (act, arg) => page.evaluate(act, arg);
-  const view = (name, hover) => look(page, result, id, name, hover);
-  /** 打开看一眼再关上；打不开记一条问题，接着走后面的。 */
-  const visit = async (name, open, close, hover) => {
-    try {
-      await open();
-      await sleep(600);
-      await view(name, hover);
-    } catch (error) {
-      result.problems.push(`${name}打不开：${error.message.split('\n')[0]}`);
-    }
-    await (close ?? dismiss)();
-  };
-  /** 关掉开着的菜单、对话框。 */
-  const dismiss = async () => {
-    for (let i = 0; i < 4; i++) {
-      const open = await state(
-        () =>
-          document.querySelectorAll(
-            'dialog[open], [role=alertdialog], .mg-menubar [role=menu], .mg-context-menu, .mg-canvas-menu',
-          ).length,
-      );
-      if (!open) return;
-      await page.keyboard.press('Escape');
-      await sleep(150);
-    }
-    await state(() => {
-      const dialog =
-        document.querySelector('[role=alertdialog]') ?? document.querySelector('dialog[open]');
-      [...(dialog?.querySelectorAll('button') ?? [])]
-        .find((b) => /^(取消|关闭|完成|知道了)$/.test(b.textContent.trim()))
-        ?.click();
-    });
-    await sleep(150);
-  };
-  const click = async (point, button = 'left') => {
-    const at = await pageToScreen(page, ...point);
-    await page.mouse.click(at.x, at.y, { button });
-    await sleep(300);
-  };
-  const showTab = async (name) => {
-    await state((name) => {
-      const tab = [...document.querySelectorAll('.dv-tab')].find(
-        (n) => n.textContent.trim() === name,
-      );
-      tab?.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
-      tab?.click();
-    }, name);
-    await sleep(300);
-  };
-
-  // ---------- 主界面 ----------
-  await state(() => {
-    const s = window.__magpdf.store.getState();
-    const documentId = s.activeDocumentId;
-    const sheet = s.documents[documentId].snapshot.pages[0];
-    s.setViewAids({ showGrid: true });
-    s.addGuide(documentId, sheet.key ?? sheet.index, 'x', 500);
-    s.addGuide(documentId, sheet.key ?? sheet.index, 'y', 500);
-  });
-  await click(TEXT);
-  await view('主界面');
-  await click(PATH);
-  await view('选中图形');
-  await state(() => window.__magpdf.store.getState().setViewAids({ showGrid: false }));
-
-  // ---------- 面板 ----------
-  for (const name of ['打开信息面板', '打开字体面板', '打开颜色面板']) {
-    await page
-      .getByRole('button', { name, exact: true })
-      .click({ timeout: 2000 })
-      .catch(() => undefined);
-    await sleep(200);
-  }
-  await runMenu(page, '文字', '查找识别出的文字…').catch(() => undefined);
-  await click(TEXT);
-  const tabs = await state(() =>
-    [...document.querySelectorAll('.dv-tab')]
-      .map((n) => n.textContent.trim())
-      .filter((n) => n && !n.endsWith('.pdf')),
-  );
-  for (const name of tabs) {
-    await showTab(name);
-    await view(`面板-${name}`);
-  }
-
-  // ---------- 菜单和右键菜单 ----------
-  for (const name of ['文件', '编辑', '对象', '文字', '页面', '视图', '窗口', '帮助']) {
-    await visit(`菜单-${name}`, () =>
-      page.locator('.mg-menubar .mg-menu', { hasText: name }).first().click(),
-    );
-  }
-  await visit('右键菜单-画布', () => click(TEXT, 'right'));
-  await visit('右键菜单-子菜单', async () => {
-    await click(TEXT, 'right');
-    await page.locator('.mg-canvas-menu [aria-haspopup]').first().click({ timeout: 3000 });
-  });
-  await showTab('图层');
-  await visit('右键菜单-图层', () =>
-    page.locator('.mg-layers-panel .mg-layer').first().click({ button: 'right', timeout: 3000 }),
-  );
-
-  // ---------- 对话框 ----------
-  for (const [bar, label] of [
-    ['文件', '新建…'],
-    ['文件', '存储为模板…'],
-    ['文件', '管理模板…'],
-    ['文件', '批量生成…'],
-    ['文件', '导出为图片…'],
-    ['页面', '按网格拆分…'],
-    ['帮助', '导出诊断包…'],
-    ['帮助', '关于 MagPDF'],
-  ]) {
-    await visit(label.replace('…', ''), () => runMenu(page, bar, label));
-  }
-  await visit('打印预览', async () => {
-    await runMenu(page, '文件', '打印…');
-    await sleep(2000);
-  });
-  for (const tab of ['常规', '编辑', '识别', '打印', '快捷键']) {
-    await visit(`偏好设置-${tab}`, async () => {
-      await runMenu(page, '编辑', '偏好设置…');
-      await page.locator('dialog[open]').getByRole('tab', { name: tab, exact: true }).click();
-    });
-  }
-  await visit('裁剪图片', async () => {
-    await click(IMAGE);
-    await runMenu(page, '对象', '裁剪图片…');
-  });
-  await visit('参考线位置', () =>
-    state(() => {
-      const s = window.__magpdf.store.getState();
-      const documentId = s.activeDocumentId;
-      const sheet = s.documents[documentId].snapshot.pages[0];
-      const pageKey = sheet.key ?? sheet.index;
-      const guideId = s.addGuide(documentId, pageKey, 'x', 100);
-      s.setGuideDialog({ documentId, pageKey, guideId });
-    }),
-  );
-  await visit('删除骑缝章', () =>
-    state(() => {
-      const s = window.__magpdf.store.getState();
-      s.setSeamDeleteQuestion({ documentId: s.activeDocumentId, ids: [], parts: 2 });
-    }),
-  );
-  await visit('权限密码', () =>
-    state(() => {
-      const s = window.__magpdf.store.getState();
-      s.requestPermission({ documentId: s.activeDocumentId, need: 'modify' });
-    }),
-  );
-  await visit('隐藏内容保存', async () => {
-    await state(() => {
-      const s = window.__magpdf.store.getState();
-      const id = s.activeDocumentId;
-      s.setHidden(id, [s.documents[id].snapshot.pages[0].objects[0].id], true);
-    });
-    await page.keyboard.press('Control+s');
-  });
-  await state(() => {
-    const s = window.__magpdf.store.getState();
-    const id = s.activeDocumentId;
-    s.setHidden(id, [s.documents[id].snapshot.pages[0].objects[0].id], false);
-  });
-  await visit('新建套打模板', async () => {
-    await openOverlayDialog(page);
-    await sleep(1000);
-  });
-  const library = async () => {
-    await showTab('组件');
-    await page.locator('.mg-stamp-library-button').click();
-    await page.locator('dialog.mg-stamp-library .mg-stamp-library-body[aria-busy=false]').waitFor();
-  };
-  await visit('印章库', library);
-  await visit('提取印章', async () => {
-    await library();
-    await page
-      .locator('dialog.mg-stamp-library')
-      .getByRole('button', { name: '提取印章…' })
-      .click();
-  });
-  // ---------- 原位编辑 ----------
-  await state(() => window.__magpdf.store.getState().setTool('select'));
-  await visit(
-    '原位编辑',
-    async () => {
-      const at = await pageToScreen(page, ...TEXT);
-      await page.mouse.dblclick(at.x, at.y);
-      const input = page.locator('input.mg-canvas-text-edit');
-      await input.waitFor({ timeout: 5000 });
-      await input.press('End');
-      await page.keyboard.type(' 中文');
-      await page.locator('.mg-canvas-text-hint:not(:empty)').waitFor({ timeout: 10_000 });
-    },
-    () => page.keyboard.press('Escape'),
-  );
-  await visit(
-    '原位编辑-浅色字',
-    async () => {
-      await state(() => {
-        const s = window.__magpdf.store.getState();
-        s.setTool('text');
-        s.setTextStyle({ color: '#ffffff' });
-      });
-      await dragTextBox(page, { x: 35, y: 195, width: 60, height: 10 });
-      await page.keyboard.type('深底上的白字');
-    },
-    async () => {
-      await page.keyboard.press('Escape');
-      await sleep(200);
-      await state(() => {
-        const s = window.__magpdf.store.getState();
-        s.setTextStyle({ color: '#000000' });
-        s.setTool('select');
-      });
-    },
-  );
-
-  // ---------- 悬停大图、状态栏、拖文件进来 ----------
-  await showTab('组件');
-  await visit(
-    '组件悬停大图',
-    async () => {
-      await page.locator('.mg-comp-item').first().hover();
-      await page.locator('.mg-comp-card').waitFor({ timeout: 5000 });
-    },
-    () => page.mouse.move(2, 2),
-    true,
-  );
-  await state(() =>
-    window.__magpdf.store.getState().setStatusMessage('这是一条提醒（看颜色用）', 'warning'),
-  );
-  await view('状态栏提醒');
-  await visit(
-    '拖文件进来',
-    () =>
-      state(() => {
-        const data = new DataTransfer();
-        data.items.add(new File(['%PDF-'], '单据.pdf', { type: 'application/pdf' }));
-        const init = { bubbles: true, cancelable: true, dataTransfer: data };
-        document.body.dispatchEvent(new DragEvent('dragenter', init));
-        document.body.dispatchEvent(new DragEvent('dragover', init));
-      }),
-    () =>
-      state(() => {
-        document.body.dispatchEvent(new DragEvent('dragleave', { bubbles: true }));
-      }),
-  );
-
-  // ---------- 关闭前保存、启动页 ----------
-  await runMenu(page, '页面', '插入空白页');
-  await sleep(800);
-  await visit(
-    '关闭前保存',
-    () => runMenu(page, '文件', '关闭'),
-    () =>
-      page
-        .locator('[role=alertdialog]')
-        .getByRole('button', { name: '不保存', exact: true })
-        .click({ timeout: 5000 }),
-  );
-  await page.locator('.mg-start').waitFor({ timeout: 10_000 });
-  await view('启动页');
 }
 
 // 上一次留下的截图先删掉，免得和这一次的混在一起。用 unlinkSync：这台机器的 Node 24.11 在 Windows 上

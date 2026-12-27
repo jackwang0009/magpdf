@@ -1,27 +1,31 @@
 /**
- * 偏好设置“常规”那一页（《交互设计》6.8）：单位、启动页开关，界面颜色 5 档（方案 8.3），一个色块一档。颜色点了马上
- * 整个界面换过来看，点“确定”才存；单位、启动页点“确定”才换。
+ * 偏好设置“常规”那一页（《交互设计》6.8）：单位、启动页开关，界面颜色 5 档（方案 8.3），一个色块一档；界面字号
+ * 两档。颜色、字号点了马上整个界面换过来看，点“确定”才存；单位、启动页点“确定”才换。
  */
-import { themeNames, themes } from '@magpdf/ui';
-import type { ThemeName } from '@magpdf/ui';
+import { fontSizeNames, themeNames, themes } from '@magpdf/ui';
+import type { FontSizeName, ThemeName } from '@magpdf/ui';
 import { t } from '../i18n';
 import { LENGTH_UNITS } from '../units';
 import type { LengthUnit } from '../units';
 
 export function GeneralSettings({
   theme,
+  fontSize,
   unit,
   startPage,
   disabled,
   onChange,
+  onFontSizeChange,
   onUnitChange,
   onStartPageChange,
 }: {
   readonly theme: ThemeName;
+  readonly fontSize: FontSizeName;
   readonly unit: LengthUnit;
   readonly startPage: boolean;
   readonly disabled: boolean;
   readonly onChange: (theme: ThemeName) => void;
+  readonly onFontSizeChange: (size: FontSizeName) => void;
   readonly onUnitChange: (unit: LengthUnit) => void;
   readonly onStartPageChange: (startPage: boolean) => void;
 }) {
@@ -68,6 +72,21 @@ export function GeneralSettings({
               aria-hidden
             />
             <span>{t.preferences.themes[name]}</span>
+          </label>
+        ))}
+      </fieldset>
+      <fieldset className="mg-preferences-sizes" disabled={disabled}>
+        <legend>{t.preferences.fontSize}</legend>
+        {fontSizeNames.map((name) => (
+          <label key={name}>
+            <input
+              type="radio"
+              name="mg-font-size"
+              value={name}
+              checked={fontSize === name}
+              onChange={() => onFontSizeChange(name)}
+            />
+            <span>{t.preferences.fontSizes[name]}</span>
           </label>
         ))}
       </fieldset>

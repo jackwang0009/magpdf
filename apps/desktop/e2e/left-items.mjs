@@ -834,7 +834,22 @@ async function contextItems(run, { qr }) {
 
   // 窗口矮时菜单不伸出去、能滚。窗口本身最矮 600，菜单收成两级以后放得下了，这里让页面按更矮的高度排
   await page.setViewportSize({ width: 1280, height: 420 });
-  await waitFor('页面变矮了', () => page.evaluate(() => window.innerHeight <= 420), 5_000);
+  // 等画布也收到了新的大小：早一步排页面，右键会点偏
+  await waitFor(
+    '页面变矮了，画布跟着变了',
+    () =>
+      page.evaluate(() => {
+        const { container, containerSize } = window.__magpdf.controller();
+        const rect = container.getBoundingClientRect();
+        return (
+          window.innerHeight <= 420 &&
+          rect.bottom <= window.innerHeight &&
+          Math.abs(rect.width - containerSize.width) < 1 &&
+          Math.abs(rect.height - containerSize.height) < 1
+        );
+      }),
+    5_000,
+  );
   await fitPage(page);
   await openMenu(page, center(await objectOf(page, qr)));
   const menu = await canvasMenu(page).evaluate((element) => {

@@ -274,6 +274,63 @@ describe('叠加层：界面颜色', () => {
   });
 });
 
+describe('叠加层：界面字号', () => {
+  /** 记下每次填字时用的字体和填的字、标牌底色块的高。 */
+  function drawn(overrides: Partial<OverlayScene>) {
+    let font = '';
+    const texts: [string, string][] = [];
+    const boxes: number[] = [];
+    const ctx = new Proxy(
+      {},
+      {
+        get:
+          (_target, name: string) =>
+          (...args: unknown[]) => {
+            if (name === 'fillText') texts.push([String(args[0]), font]);
+            if (name === 'fillRect') boxes.push(args[3] as number);
+            return name === 'measureText' ? { width: 30 } : undefined;
+          },
+        set: (_target, name: string, value: unknown) => {
+          if (name === 'font') font = String(value);
+          return true;
+        },
+      },
+    ) as unknown as CanvasRenderingContext2D;
+    drawOverlay(ctx, scene(overrides));
+    return { texts, boxes };
+  }
+
+  const labels: Partial<OverlayScene> = {
+    rulers: true,
+    selectionBox: { x: 100, y: 100, width: 200, height: 80 },
+    rotation: 30,
+    badges: [{ x: 10, y: 10, number: 3, clicked: true }],
+    measure: { at: { x: 300, y: 300 }, text: '12.0' },
+    statsText: '帧时间',
+  };
+  const fontOf = (result: ReturnType<typeof drawn>, text: string) =>
+    result.texts.find(([drawnText]) => drawnText === text)?.[1];
+
+  it('角度、尺寸、徽章、帧时间跟着字号变大，标尺上的数不变', () => {
+    const standard = drawn(labels);
+    const large = drawn({ ...labels, fontSizeSmall: 13 });
+    for (const text of ['30°', '12.0', '帧时间']) {
+      expect(fontOf(standard, text), text).toMatch(/^11px /);
+      expect(fontOf(large, text), text).toMatch(/^13px /);
+    }
+    expect(fontOf(standard, '3')).toMatch(/^600 11px /);
+    expect(fontOf(large, '3')).toMatch(/^600 13px /);
+    const rulerFonts = (result: ReturnType<typeof drawn>) =>
+      result.texts.filter(([, font]) => font.startsWith('9px ')).length;
+    expect(rulerFonts(standard)).toBeGreaterThan(0);
+    expect(rulerFonts(large)).toBe(rulerFonts(standard));
+    // 标牌的高跟着字走：标准是 16，大是 18
+    expect(standard.boxes).toContain(16);
+    expect(large.boxes).toContain(18);
+    expect(large.boxes).not.toContain(16);
+  });
+});
+
 describe('叠加层：裁剪框', () => {
   it('页面上框外的部分压暗（一次奇偶填充），框描一圈边', () => {
     const { ctx, count } = recordingContext();

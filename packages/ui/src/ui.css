@@ -99,7 +99,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  height: 22px;
+  height: calc(var(--mg-row-height) - 2px);
   padding: 0 6px;
   min-width: 72px;
   background: var(--mg-input);

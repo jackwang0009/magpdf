@@ -22,6 +22,11 @@ export interface OverlayScene {
    * 缩放框、选框这些）固定用默认那套，跟着灰度变浅在白纸上会看不清。
    */
   readonly colors?: Palette;
+  /**
+   * 界面现在这一档字号的小字（px，不给时按标准）：角度、尺寸、间距这些标牌，填写顺序徽章，帧时间按它写。标尺上的
+   * 数不跟着变（标尺高度不变）。
+   */
+  readonly fontSizeSmall?: number;
   readonly viewport: Size;
   readonly devicePixelRatio: number;
   readonly rulers: boolean;
@@ -191,6 +196,7 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, scene: OverlayScene):
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, viewport.width, viewport.height);
   const offset = scene.rulers ? RULER : 0;
+  const small = scene.fontSizeSmall ?? metrics.fontSizeSmall;
 
   ctx.save();
   ctx.translate(offset, offset);
@@ -298,7 +304,7 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, scene: OverlayScene):
     ctx.setLineDash([]);
   }
 
-  if (scene.frame) drawTransformFrame(ctx, scene.frame);
+  if (scene.frame) drawTransformFrame(ctx, scene.frame, small);
 
   // 选择框 + 8 个控制点（《方案》8.3：1px 强调色、白底方形）
   if (scene.selectionBox) {
@@ -323,7 +329,7 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, scene: OverlayScene):
     ctx.restore();
     // 旋转时选框上方标出转了多少度（顺时针为正）
     if (scene.rotation !== null) {
-      drawAngleLabel(ctx, scene.rotation, box.x + box.width / 2, box.y);
+      drawAngleLabel(ctx, small, scene.rotation, box.x + box.width / 2, box.y);
     }
   }
 
@@ -331,7 +337,7 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, scene: OverlayScene):
 
   // 填写顺序的序号徽章：点过的实心，没点过的空心
   if (scene.badges.length > 0) {
-    ctx.font = `600 ${metrics.fontSizeSmall}px ${fontFamily}`;
+    ctx.font = `600 ${small}px ${fontFamily}`;
     ctx.textBaseline = 'middle';
     ctx.textAlign = 'center';
     ctx.lineWidth = 1.5;
@@ -383,9 +389,9 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, scene: OverlayScene):
 
   // 吸住时：对齐线、等距标注；光标旁的数
   if (scene.snapLines?.length) strokeLines(ctx, scene.snapLines, SNAP_COLOR);
-  for (const gap of scene.gaps ?? []) drawGap(ctx, gap);
+  for (const gap of scene.gaps ?? []) drawGap(ctx, gap, small);
   if (scene.measure) {
-    drawMeasure(ctx, scene.measure, viewport.width - offset, viewport.height - offset);
+    drawMeasure(ctx, scene.measure, viewport.width - offset, viewport.height - offset, small);
   }
 
   // 滚动条
@@ -398,15 +404,16 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, scene: OverlayScene):
 
   // 帧时间统计
   if (scene.statsText) {
-    ctx.font = `${metrics.fontSizeSmall}px ${fontFamily}`;
+    ctx.font = `${small}px ${fontFamily}`;
     ctx.textBaseline = 'bottom';
     ctx.textAlign = 'right';
     const width = ctx.measureText(scene.statsText).width + 12;
     const x = viewport.width - offset - 8;
     const y = viewport.height - offset - 8;
+    const height = labelHeight(small) + 2;
     ctx.fillStyle = colors.shell;
     ctx.globalAlpha = 0.85;
-    ctx.fillRect(x - width, y - 18, width, 18);
+    ctx.fillRect(x - width, y - height, width, height);
     ctx.globalAlpha = 1;
     ctx.fillStyle = colors.text;
     ctx.fillText(scene.statsText, x - 6, y - 3);
@@ -506,7 +513,11 @@ function drawRulers(ctx: CanvasRenderingContext2D, scene: OverlayScene): void {
 }
 
 /** 变换框：实线、控制点比平时大，参考点画成带十字的小圆圈。 */
-function drawTransformFrame(ctx: CanvasRenderingContext2D, frame: TransformFrame): void {
+function drawTransformFrame(
+  ctx: CanvasRenderingContext2D,
+  frame: TransformFrame,
+  fontSize: number,
+): void {
   ctx.strokeStyle = palette.accent;
   ctx.lineWidth = metrics.selectionStroke;
   tracePolygon(ctx, frame.corners);
@@ -537,43 +548,58 @@ function drawTransformFrame(ctx: CanvasRenderingContext2D, frame: TransformFrame
   if (frame.angle !== null) {
     const xs = frame.corners.map((point) => point.x);
     const top = Math.min(...frame.corners.map((point) => point.y));
-    drawAngleLabel(ctx, frame.angle, (Math.min(...xs) + Math.max(...xs)) / 2, top);
+    drawAngleLabel(ctx, fontSize, frame.angle, (Math.min(...xs) + Math.max(...xs)) / 2, top);
   }
 }
 
 /** 框上方的角度牌：`center` 是中线，`top` 是框的上边。 */
 function drawAngleLabel(
   ctx: CanvasRenderingContext2D,
+  fontSize: number,
   degrees: number,
   center: number,
   top: number,
 ): void {
   const label = `${formatDegrees(degrees)}°`;
-  const width = labelWidth(ctx, label);
-  drawLabel(ctx, label, Math.round(center - width / 2), Math.round(top - 24), palette.accent);
+  const width = labelWidth(ctx, fontSize, label);
+  drawLabel(
+    ctx,
+    fontSize,
+    label,
+    Math.round(center - width / 2),
+    Math.round(top - labelHeight(fontSize) - 8),
+    palette.accent,
+  );
 }
 
-/** 小标牌的宽度（高 16 px）。 */
-function labelWidth(ctx: CanvasRenderingContext2D, label: string): number {
-  ctx.font = `${metrics.fontSizeSmall}px ${fontFamily}`;
+/** 小标牌的高：标准字号（11 px 的字）是 16 px。 */
+function labelHeight(fontSize: number): number {
+  return fontSize + 5;
+}
+
+/** 小标牌的宽度。 */
+function labelWidth(ctx: CanvasRenderingContext2D, fontSize: number, label: string): number {
+  ctx.font = `${fontSize}px ${fontFamily}`;
   return ctx.measureText(label).width + 8;
 }
 
 /** 一块小标牌：左上角在 `(x, y)`，底色 `background`、白字。 */
 function drawLabel(
   ctx: CanvasRenderingContext2D,
+  fontSize: number,
   label: string,
   x: number,
   y: number,
   background: string,
 ): void {
-  const width = labelWidth(ctx, label);
+  const width = labelWidth(ctx, fontSize, label);
+  const height = labelHeight(fontSize);
   ctx.fillStyle = background;
-  ctx.fillRect(x, y, width, 16);
+  ctx.fillRect(x, y, width, height);
   ctx.fillStyle = palette.handleFill;
   ctx.textBaseline = 'middle';
   ctx.textAlign = 'center';
-  ctx.fillText(label, x + width / 2, y + 8);
+  ctx.fillText(label, x + width / 2, y + height / 2);
 }
 
 /** 光标右下方的数；靠近画布右边、下边时换到左边、上面，免得看不全。 */
@@ -582,11 +608,13 @@ function drawMeasure(
   { at, text }: { readonly at: Point; readonly text: string },
   width: number,
   height: number,
+  fontSize: number,
 ): void {
-  const size = labelWidth(ctx, text);
+  const size = labelWidth(ctx, fontSize, text);
+  const tall = labelHeight(fontSize);
   const x = at.x + 14 + size > width ? at.x - 10 - size : at.x + 14;
-  const y = at.y + 34 > height ? at.y - 24 : at.y + 18;
-  drawLabel(ctx, text, Math.round(x), Math.round(y), palette.accent);
+  const y = at.y + 18 + tall > height ? at.y - tall - 8 : at.y + 18;
+  drawLabel(ctx, fontSize, text, Math.round(x), Math.round(y), palette.accent);
 }
 
 /** 网格：细线一遍、主线一遍，各攒成一条路径。 */
@@ -637,7 +665,7 @@ function strokeLines(
 }
 
 /** 一段空隙：两端带小竖线的线段，中间标 mm。 */
-function drawGap(ctx: CanvasRenderingContext2D, gap: GapMark): void {
+function drawGap(ctx: CanvasRenderingContext2D, gap: GapMark, fontSize: number): void {
   const { axis, from, to, cross, label } = gap;
   const along = (v: number, off: number): Point =>
     axis === 'x' ? { x: v, y: cross + off } : { x: cross + off, y: v };
@@ -651,11 +679,12 @@ function drawGap(ctx: CanvasRenderingContext2D, gap: GapMark): void {
     SNAP_COLOR,
   );
   const middle = along((from + to) / 2, 0);
-  const width = labelWidth(ctx, label);
+  const width = labelWidth(ctx, fontSize, label);
+  const tall = labelHeight(fontSize);
   // 横着量时标在线上面，竖着量时标在线右边
   const x = axis === 'x' ? middle.x - width / 2 : middle.x + 6;
-  const y = axis === 'x' ? middle.y - 20 : middle.y - 8;
-  drawLabel(ctx, label, Math.round(x), Math.round(y), SNAP_COLOR);
+  const y = axis === 'x' ? middle.y - tall - 4 : middle.y - tall / 2;
+  drawLabel(ctx, fontSize, label, Math.round(x), Math.round(y), SNAP_COLOR);
 }
 
 /** 角度：整数照写，否则留一位小数 */

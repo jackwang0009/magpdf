@@ -64,6 +64,13 @@ describe('偏好设置', () => {
     expect(sanitizeSettings({ shortcuts: null }).shortcuts).toEqual({});
   });
 
+  it('界面字号只认“标准”“大”', () => {
+    expect(sanitizeSettings({ fontSize: 'large' }).fontSize).toBe('large');
+    for (const bad of ['Large', 'medium', 14, null]) {
+      expect(sanitizeSettings({ fontSize: bad }).fontSize, String(bad)).toBe('standard');
+    }
+  });
+
   it('本地存储：快捷键样子不对的整个拒绝', async () => {
     const host = localSettingsHost(memory());
     const next = await host.set({ theme: 'dark-1', shortcuts: { 'tool.hand': ['H'] } });
