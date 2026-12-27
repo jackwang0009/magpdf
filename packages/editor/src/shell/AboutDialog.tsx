@@ -139,7 +139,7 @@ export function AboutDialog({
             {t.about.licenses}
           </button>
         )}
-        <button type="button" autoFocus onClick={onClose}>
+        <button type="button" className="mg-primary" autoFocus onClick={onClose}>
           {t.about.close}
         </button>
       </footer>

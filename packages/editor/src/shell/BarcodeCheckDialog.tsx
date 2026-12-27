@@ -46,7 +46,7 @@ export function BarcodeCheckDialog({
         <BarcodeIssueList issues={summary.issues} onSelect={onSelect} />
       </div>
       <footer className="mg-dialog-actions mg-template-actions">
-        <button type="button" onClick={onClose}>
+        <button type="button" className="mg-primary" onClick={onClose}>
           {t.barcodeCheck.close}
         </button>
       </footer>

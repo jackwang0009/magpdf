@@ -302,7 +302,7 @@ export function SeamSealDialog({
                 <div className="mg-seam-file">
                   <button
                     type="button"
-                    className="mg-seam-file-button"
+                    className="mg-seam-file-button mg-dialog-button"
                     disabled={busy}
                     onClick={() => fileInput.current?.click()}
                   >
@@ -496,6 +496,7 @@ export function SeamSealDialog({
           </button>
           <button
             type="submit"
+            className="mg-primary"
             disabled={!ready}
             title={stamp === null ? t.seam.needStamp : undefined}
           >

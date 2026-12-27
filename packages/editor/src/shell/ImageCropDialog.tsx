@@ -266,7 +266,7 @@ export function ImageCropDialog({
                 ) : null}
                 <button
                   type="button"
-                  className="mg-overlay-reset"
+                  className="mg-overlay-reset mg-dialog-button"
                   onClick={() => change(() => cropState())}
                 >
                   {t.imageCrop.restore}
@@ -286,7 +286,7 @@ export function ImageCropDialog({
           <button type="button" disabled={busy} onClick={onClose}>
             {t.imageCrop.cancel}
           </button>
-          <button type="submit" disabled={!canCrop}>
+          <button type="submit" className="mg-primary" disabled={!canCrop}>
             {busy ? t.imageCrop.cropping : t.imageCrop.crop}
           </button>
         </footer>

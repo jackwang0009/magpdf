@@ -322,7 +322,7 @@ export function OverlayDialog({
               </div>
               <button
                 type="button"
-                className="mg-overlay-reset"
+                className="mg-overlay-reset mg-dialog-button"
                 onClick={() => setCrop(cropState())}
               >
                 {t.overlayDialog.resetCrop}
@@ -424,7 +424,7 @@ export function OverlayDialog({
           <button type="button" disabled={busy} onClick={onClose}>
             {t.overlayDialog.cancel}
           </button>
-          <button type="submit" disabled={!ready}>
+          <button type="submit" className="mg-primary" disabled={!ready}>
             {busy ? t.overlayDialog.creating : t.overlayDialog.create}
           </button>
         </footer>

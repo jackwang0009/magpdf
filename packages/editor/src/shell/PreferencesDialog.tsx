@@ -180,6 +180,7 @@ export function PreferencesDialog({
               <button
                 key={id}
                 type="button"
+                className="mg-preferences-tab"
                 role="tab"
                 aria-selected={tab === id}
                 onClick={() => setTab(id)}
@@ -326,7 +327,7 @@ export function PreferencesDialog({
           <button type="button" disabled={busy} onClick={close}>
             {t.preferences.cancel}
           </button>
-          <button type="submit" disabled={busy}>
+          <button type="submit" className="mg-primary" disabled={busy}>
             {t.preferences.ok}
           </button>
         </footer>

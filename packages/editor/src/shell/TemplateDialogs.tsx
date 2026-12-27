@@ -251,7 +251,7 @@ export function StoreTemplateDialog({
           <button type="button" disabled={busy} onClick={onClose}>
             {t.templates.cancel}
           </button>
-          <button type="submit" disabled={blocked}>
+          <button type="submit" className="mg-primary" disabled={blocked}>
             {t.templates.save}
           </button>
         </footer>

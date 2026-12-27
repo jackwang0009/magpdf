@@ -577,7 +577,7 @@ export function StampExtractDialog({
               <div className="mg-extract-row">
                 <button
                   type="button"
-                  className="mg-extract-choose"
+                  className="mg-extract-choose mg-dialog-button"
                   disabled={busy}
                   onClick={() => fileInput.current?.click()}
                 >
@@ -832,7 +832,7 @@ export function StampExtractDialog({
           <button type="button" disabled={busy} onClick={onClose}>
             {t.stampExtract.cancel}
           </button>
-          <button type="submit" disabled={!ready} title={notReady}>
+          <button type="submit" className="mg-primary" disabled={!ready} title={notReady}>
             {busy ? t.stampExtract.saving : t.stampExtract.save}
           </button>
         </footer>

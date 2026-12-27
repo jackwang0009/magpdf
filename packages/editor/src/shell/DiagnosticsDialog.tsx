@@ -160,7 +160,7 @@ export function DiagnosticsDialog({
             <button type="button" onClick={() => void reveal()}>
               {t.diagnostics.reveal}
             </button>
-            <button type="button" autoFocus onClick={onClose}>
+            <button type="button" className="mg-primary" autoFocus onClick={onClose}>
               {t.diagnostics.finish}
             </button>
           </>
@@ -171,6 +171,7 @@ export function DiagnosticsDialog({
             </button>
             <button
               type="button"
+              className="mg-primary"
               autoFocus
               disabled={busy || preview === null}
               onClick={() => void exportBundle()}

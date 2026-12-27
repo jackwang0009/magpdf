@@ -231,7 +231,7 @@ export function BatchDialog({
           <button type="button" disabled={busy} onClick={onClose}>
             {t.batch.cancel}
           </button>
-          <button type="submit" disabled={!ready}>
+          <button type="submit" className="mg-primary" disabled={!ready}>
             {t.batch.generate}
           </button>
         </footer>

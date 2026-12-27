@@ -235,7 +235,7 @@ export function StampPasswordDialog({
           <button type="button" disabled={busy} onClick={onClose}>
             {t.stampPassword.cancel}
           </button>
-          <button type="submit" disabled={busy}>
+          <button type="submit" className="mg-primary" disabled={busy}>
             {busy ? t.stampPassword.working : t.stampPassword.confirm}
           </button>
         </footer>

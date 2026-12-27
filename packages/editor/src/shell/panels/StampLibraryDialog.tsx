@@ -237,6 +237,7 @@ export function StampLibraryDialog({
         {(['seal', 'signature'] as const).map((key) => (
           <button
             type="button"
+            className="mg-stamp-library-tab"
             key={key}
             aria-pressed={key === kind}
             disabled={busy || confirmRemoval}
@@ -292,7 +293,12 @@ export function StampLibraryDialog({
             <button type="button" disabled={busy} onClick={() => setConfirmRemoval(false)}>
               {t.stampLibrary.cancel}
             </button>
-            <button type="button" disabled={busy} onClick={() => remove(selected)}>
+            <button
+              type="button"
+              className="mg-primary"
+              disabled={busy}
+              onClick={() => remove(selected)}
+            >
               {t.stampLibrary.confirmRemove}
             </button>
           </footer>
@@ -336,7 +342,7 @@ export function StampLibraryDialog({
             </button>
             <button
               type="button"
-              className="mg-stamp-library-place"
+              className="mg-stamp-library-place mg-primary"
               title={canPlace ? undefined : t.stampLibrary.selectPdf}
               disabled={pending || !selected || !canPlace}
               onClick={(event) => selected && place(selected, event.currentTarget)}

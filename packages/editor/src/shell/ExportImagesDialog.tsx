@@ -437,7 +437,7 @@ export function ExportImagesDialog({
           <button type="button" disabled={busy} onClick={onClose}>
             {t.exportImages.cancel}
           </button>
-          <button type="submit" disabled={!canExport}>
+          <button type="submit" className="mg-primary" disabled={!canExport}>
             {t.exportImages.start}
           </button>
         </footer>

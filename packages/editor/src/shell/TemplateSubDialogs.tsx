@@ -94,7 +94,7 @@ export function TemplateNameDialog({
           <button type="button" disabled={busy} onClick={onClose}>
             {t.templates.cancel}
           </button>
-          <button type="submit" disabled={busy || !name.trim()}>
+          <button type="submit" className="mg-primary" disabled={busy || !name.trim()}>
             {t.templates.confirmName}
           </button>
         </footer>
@@ -152,7 +152,7 @@ export function TemplateDeleteDialog({
         <button ref={cancel} type="button" disabled={busy} onClick={onClose}>
           {t.templates.cancel}
         </button>
-        <button type="button" disabled={busy} onClick={() => void remove()}>
+        <button type="button" className="mg-primary" disabled={busy} onClick={() => void remove()}>
           {t.templates.confirmDelete}
         </button>
       </footer>

@@ -896,7 +896,7 @@ export function PrintDialog({
                     {calibrates ? (
                       <button
                         type="button"
-                        className="mg-print-calibrate"
+                        className="mg-print-calibrate mg-dialog-button"
                         aria-expanded={calibrationOpen}
                         aria-controls={calibrationId}
                         onClick={() => setCalibrationOpen((open) => !open)}
@@ -996,7 +996,7 @@ export function PrintDialog({
             <button type="button" disabled={busy} onClick={onClose}>
               {t.print.cancel}
             </button>
-            <button ref={startButton} type="submit" disabled={!canPrint}>
+            <button ref={startButton} type="submit" className="mg-primary" disabled={!canPrint}>
               {t.print.start}
             </button>
           </footer>
@@ -1011,7 +1011,13 @@ export function PrintDialog({
               <button type="button" disabled={busy} onClick={() => void startPrinting(true)}>
                 {t.barcodeCheck.printAnyway}
               </button>
-              <button type="button" ref={backButton} disabled={busy} onClick={backToSettings}>
+              <button
+                type="button"
+                className="mg-primary"
+                ref={backButton}
+                disabled={busy}
+                onClick={backToSettings}
+              >
                 {t.barcodeCheck.back}
               </button>
             </div>

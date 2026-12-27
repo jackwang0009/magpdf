@@ -70,6 +70,7 @@ export function RecoveryDialog({ documents, onResolve }: RecoveryDialogProps) {
         <div className="mg-dialog-actions">
           <button
             type="button"
+            className="mg-primary"
             onClick={() => onResolve(documents.filter((d) => chosen.has(d.id)).map((d) => d.id))}
             disabled={chosen.size === 0}
             autoFocus
@@ -130,7 +131,7 @@ export function UnsavedDialog({ names, busy, onSave, onDiscard, onCancel }: Unsa
           </ul>
         ) : null}
         <div className="mg-dialog-actions">
-          <button type="button" onClick={onSave} disabled={busy} autoFocus>
+          <button type="button" className="mg-primary" onClick={onSave} disabled={busy} autoFocus>
             {t.unsaved.save}
           </button>
           <button type="button" onClick={onDiscard} disabled={busy}>
@@ -193,7 +194,7 @@ export function NoticeDialog({ notice, onDismiss }: NoticeDialogProps) {
               {action.label}
             </button>
           ) : null}
-          <button type="button" onClick={onDismiss} autoFocus>
+          <button type="button" className="mg-primary" onClick={onDismiss} autoFocus>
             {t.host.ok}
           </button>
         </div>
@@ -284,7 +285,7 @@ export function BenchmarkDialog({ result, running, onClose }: BenchmarkDialogPro
               <button type="button" onClick={copy} disabled={copied}>
                 {copied ? t.benchmark.copied : t.benchmark.copy}
               </button>
-              <button type="button" onClick={onClose}>
+              <button type="button" className="mg-primary" onClick={onClose}>
                 {t.benchmark.close}
               </button>
             </div>

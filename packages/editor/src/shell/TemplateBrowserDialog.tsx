@@ -623,7 +623,7 @@ export function TemplateBrowserDialog({
             <button type="button" disabled={busy} onClick={onClose}>
               {t.templates.cancel}
             </button>
-            <button type="submit" disabled={busy || source === null}>
+            <button type="submit" className="mg-primary" disabled={busy || source === null}>
               {t.templates.create}
             </button>
           </footer>
@@ -635,6 +635,7 @@ export function TemplateBrowserDialog({
             <span className="mg-library-actions-group">
               <button
                 type="button"
+                className="mg-primary"
                 disabled={busy || !actionable || Boolean(actionable.problem)}
                 onClick={() => actionable && createFrom(actionable)}
               >

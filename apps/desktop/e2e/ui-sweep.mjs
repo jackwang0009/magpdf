@@ -4,9 +4,11 @@
  *   node apps/desktop/e2e/ui-sweep.mjs                              跑下面 SUITE 那一套
  *   node apps/desktop/e2e/ui-sweep.mjs <部分> [只看名字里带这几个字的]
  *
- * 部分：menu:<状态>、buttons:<状态>、fields:<状态>、context:<状态>、dialogs、preferences（偏好设置的每一页）。状态见
- * STATES。fields 是选项栏、状态栏、各面板里的输入框和下拉框：数字加一、文字后面加一个字、下拉框换一项，再按回车。
- * 点了没反应（本来就选着的除外）、报错、中心点被别的东西盖住的都算毛病。
+ * 部分：menu:<状态>、buttons:<状态>、fields:<状态>、context:<状态>、dialogs、preferences（偏好设置的每一页）、
+ * styles（对话框的样子）。状态见 STATES。fields 是选项栏、状态栏、各面板里的输入框和下拉框：数字加一、文字后面
+ * 加一个字、下拉框换一项，再按回车。点了没反应（本来就选着的除外）、报错、中心点被别的东西盖住的都算毛病。
+ * styles 把开得出来的对话框（启动时问恢复、打不开的提示、菜单里的、偏好设置、印章库、骑缝章、套打、密码框……）
+ * 挨个打开看：按钮是约定的描边小按钮、每个对话框恰好一个主按钮、按 Tab 走到的控件框是强调色（《交互设计》6、10）。
  *
  * 会弹系统对话框、会真的打印、会打开别的程序的命令在页面里截住，当作用户点了取消，只记下“发过这条命令”。系统剪贴板
  * 也换成页面里的一个假的。
@@ -16,7 +18,7 @@
  */
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -28,10 +30,13 @@ import {
   fakeClipboard,
   interceptCommands,
   launchApp,
+  openOverlayDialog,
+  OUTSIDE_COMMANDS,
   pageToScreen,
   repo,
   runMenu,
   samplePdf,
+  saveAsTemplate,
   sleep,
   tilesSettled,
   waitFor,
@@ -52,6 +57,7 @@ const SUITE = [
   'fields:path',
   'context:comp',
   'menu:empty',
+  'styles',
 ];
 if (process.argv.length < 3) process.exit((await runSuite(SUITE, 4)) ? 0 : 1);
 
@@ -79,6 +85,29 @@ async function runSuite(parts, width) {
   };
   await Promise.all(Array.from({ length: width }, worker));
   return passed;
+}
+
+/**
+ * 看对话框样子用：先开一次样本、等它记进恢复文件后强制结束；再用同一份数据目录打开样本，启动时会问要不要恢复。
+ * 套打选底图用的也是样本。
+ */
+async function launchAfterCrash() {
+  const env = { MAGPDF_OVERLAY_BASE: file };
+  const first = await launchApp(appBin, [file], { env });
+  const session = join(first.scratch, 'data', 'local', 'recovery', `session-${first.app.pid}.json`);
+  await waitFor(
+    '恢复文件里记下开着的文档',
+    () => existsSync(session) && JSON.parse(readFileSync(session, 'utf8')).docs?.length > 0,
+    30_000,
+    200,
+  );
+  first.app.kill();
+  await waitFor(
+    '先起的那一次退出',
+    () => first.app.exitCode !== null || first.app.signalCode !== null,
+    10_000,
+  );
+  return launchApp(appBin, [file], { scratch: first.scratch, env });
 }
 
 /** 各种状态下选中什么：按页面坐标（左上角为原点，pt）点。null 是没开文档。 */
@@ -119,7 +148,10 @@ if (!(stateName in STATES)) throw new Error(`没有“${stateName}”这种状�
 
 const file = join(work, '提单.pdf');
 writeFileSync(file, samplePdf());
-const running = await launchApp(appBin, STATES[stateName] === null ? [] : [file]);
+const running =
+  mode === 'styles'
+    ? await launchAfterCrash()
+    : await launchApp(appBin, STATES[stateName] === null ? [] : [file]);
 const { browser, page } = await connect(running.port);
 const size = /^(\d+)x(\d+)$/.exec(process.env.MAGPDF_SWEEP_SIZE ?? '');
 if (size) await page.setViewportSize({ width: Number(size[1]), height: Number(size[2]) });
@@ -135,8 +167,15 @@ let already = false;
 let failed = null;
 try {
   await waitFor('界面起来了', () => page.evaluate(() => Boolean(window.__magpdf?.store)), 30_000);
+  if (mode === 'styles') await checkRecoveryDialog();
   if (STATES[stateName] !== null) await tilesSettled(page, 1);
-  await interceptCommands(page);
+  // 新建套打模板要过选底图这一步（文件由 MAGPDF_OVERLAY_BASE 指定，不弹系统对话框）
+  await interceptCommands(
+    page,
+    mode === 'styles'
+      ? OUTSIDE_COMMANDS.filter((name) => name !== 'overlay_pick_base')
+      : OUTSIDE_COMMANDS,
+  );
   await fakeClipboard(page);
   await page.evaluate(() => {
     const calls = window.__calls;
@@ -280,6 +319,7 @@ try {
   else if (mode === 'fields') await sweepFields();
   else if (mode === 'dialogs') await sweepDialogs(DIALOGS);
   else if (mode === 'preferences') await sweepDialogs(PREFERENCES);
+  else if (mode === 'styles') await sweepStyles();
   else throw new Error(`没有“${mode}”这一部分`);
 
   // ---- 各部分 ----
@@ -910,6 +950,299 @@ try {
     }
     await sweep('状态栏', '.mg-status');
     await eachPanel((name, mark) => sweep(`面板 ${name}`, '[data-sweep]', mark));
+  }
+
+  /** 启动时的框：上次被强制结束后问要不要恢复。看完点“都不要”。 */
+  async function checkRecoveryDialog() {
+    const button = page.locator('[role=alertdialog]').getByRole('button', { name: '都不要' });
+    await button.waitFor({ timeout: 30_000 });
+    await checkStyles('崩溃恢复');
+    await button.click();
+  }
+
+  /** 看样子用的对话框：名字和打开办法。打开以后按 Esc 关得掉。 */
+  async function sweepStyles() {
+    const state = (act, arg) => page.evaluate(act, arg);
+    let template = false;
+    const manage = async (action) => {
+      if (!template) {
+        await saveAsTemplate(page, '看样子');
+        template = true;
+      }
+      await runMenu(page, '文件', '管理模板…');
+      const dialog = page.locator('dialog.mg-library-dialog');
+      await dialog.locator('label.mg-new-group', { hasText: '我的模板' }).click();
+      await dialog.locator('.mg-template-card', { hasText: '看样子' }).click();
+      await dialog.getByRole('button', { name: action, exact: true }).click();
+    };
+    const library = async () => {
+      await showPanel('组件');
+      await page.locator('.mg-stamp-library-button').click();
+      const dialog = page.locator('dialog.mg-stamp-library');
+      await dialog.locator('.mg-stamp-library-body[aria-busy=false]').waitFor({ timeout: 10_000 });
+      return dialog;
+    };
+    const withStamp = async () => {
+      const dialog = await library();
+      const items = dialog.locator('.mg-stamp-library-item');
+      if ((await items.count()) === 0) {
+        const picture = await page.screenshot({ clip: { x: 0, y: 0, width: 48, height: 48 } });
+        await dialog
+          .locator('input[type=file]')
+          .setInputFiles({ name: '章.png', mimeType: 'image/png', buffer: picture });
+        await items.first().waitFor({ timeout: 10_000 });
+      }
+      await items.first().click();
+      return dialog;
+    };
+    /** 让下一次“打开”失败，看提示框。 */
+    const failToOpen = async () => {
+      await state(() => {
+        const real = window.fetch;
+        window.fetch = function (input, init) {
+          const url = typeof input === 'string' ? input : (input?.url ?? String(input));
+          if (!url.endsWith('/open_document_dialog')) return real.call(this, input, init);
+          window.fetch = real;
+          return Promise.resolve(
+            new Response(JSON.stringify({ code: 2004, message: '文件损坏，自动修复也失败' }), {
+              headers: { 'Content-Type': 'application/json', 'Tauri-Response': 'error' },
+            }),
+          );
+        };
+      });
+      await runMenu(page, '文件', '打开…');
+    };
+    const openers = [
+      ['打不开的提示', failToOpen],
+      ...DIALOGS.map(([bar, label]) => [label, () => runMenu(page, bar, label)]),
+      ...PREFERENCES.map(([bar, label, tab]) => [
+        `偏好设置 ${tab}`,
+        async () => {
+          await runMenu(page, bar, label);
+          await page.locator('dialog[open]').getByRole('tab', { name: tab }).click();
+        },
+      ]),
+      [
+        '裁剪图片',
+        async () => {
+          const at = await pageToScreen(page, ...STATES.image[0]);
+          await page.mouse.click(at.x, at.y);
+          await sleep(300);
+          await runMenu(page, '对象', '裁剪图片…');
+        },
+      ],
+      [
+        '参考线位置',
+        () =>
+          state(() => {
+            const s = window.__magpdf.store.getState();
+            const id = s.activeDocumentId;
+            const sheet = s.documents[id].snapshot.pages[0];
+            const pageKey = sheet.key ?? sheet.index;
+            const guideId = s.addGuide(id, pageKey, 'x', 100);
+            s.setGuideDialog({ documentId: id, pageKey, guideId });
+          }),
+      ],
+      [
+        '删除骑缝章',
+        () =>
+          state(() => {
+            const s = window.__magpdf.store.getState();
+            s.setSeamDeleteQuestion({ documentId: s.activeDocumentId, ids: [], parts: 2 });
+          }),
+      ],
+      [
+        '权限密码',
+        () =>
+          state(() => {
+            const s = window.__magpdf.store.getState();
+            s.requestPermission({ documentId: s.activeDocumentId, need: 'modify' });
+          }),
+      ],
+      [
+        '关闭前保存',
+        async () => {
+          await runMenu(page, '页面', '插入空白页');
+          await sleep(800);
+          await runMenu(page, '文件', '关闭');
+        },
+      ],
+      [
+        '隐藏内容保存',
+        async () => {
+          await state(() => {
+            const s = window.__magpdf.store.getState();
+            const id = s.activeDocumentId;
+            s.setHidden(id, [s.documents[id].snapshot.pages[0].objects[0].id], true);
+          });
+          await page.keyboard.press('Control+s');
+        },
+      ],
+      ['新建套打模板', () => openOverlayDialog(page)],
+      ['印章库', library],
+      [
+        '提取印章',
+        async () => {
+          await (await library()).getByRole('button', { name: '提取印章…' }).click();
+        },
+      ],
+      [
+        '印章密码',
+        async () => {
+          await (await withStamp()).getByRole('button', { name: '密码…' }).click();
+        },
+      ],
+      [
+        '移除印章',
+        async () => {
+          await (await withStamp()).getByRole('button', { name: '移除…' }).click();
+        },
+      ],
+      [
+        '骑缝章',
+        async () => {
+          await showPanel('组件');
+          await page.locator('.mg-comp-item', { hasText: '骑缝章' }).click();
+        },
+      ],
+      ['模板改名', () => manage('名称和分类…')],
+      ['删除模板', () => manage('删除…')],
+    ];
+    for (const [where, open] of openers) {
+      if (only && !where.includes(only)) continue;
+      try {
+        await open();
+        await sleep(700);
+        await checkStyles(where);
+      } catch (error) {
+        rows.push({ where, label: '打开', clicked: String(error.message).split('\n')[0] });
+      }
+      // “关闭前保存”这些框要点“取消”：reset 里认的按钮有“不保存”，会把文档关掉
+      await page
+        .locator('[role=alertdialog]')
+        .getByRole('button', { name: '取消', exact: true })
+        .click({ timeout: 500 })
+        .catch(() => undefined);
+      await reset();
+    }
+  }
+
+  /** 最上面那个开着的对话框：按钮的样子、主按钮几个、按 Tab 走到的控件框的颜色。 */
+  async function checkStyles(where) {
+    await page.mouse.move(1, 1);
+    const found = await page.evaluate(() => {
+      const dialog = [
+        ...document.querySelectorAll('dialog[open], .mg-dialog-backdrop > .mg-dialog'),
+      ].at(-1);
+      if (!dialog) return null;
+      const probe = document.createElement('span');
+      dialog.append(probe);
+      const color = (value) => {
+        probe.style.color = value;
+        return getComputedStyle(probe).color;
+      };
+      const want = {
+        line: color('var(--mg-line)'),
+        text: color('var(--mg-text)'),
+        accent: color('var(--mg-accent)'),
+        onAccent: color('var(--mg-handle-fill)'),
+      };
+      probe.remove();
+      const base = getComputedStyle(dialog);
+      const shown = (n) => n.checkVisibility({ visibilityProperty: true });
+      const wrong = [];
+      let count = 0;
+      for (const button of dialog.querySelectorAll('button')) {
+        const standard =
+          button.matches(':not([class]), .mg-primary, .mg-dialog-button') ||
+          button.closest('.mg-dialog-actions, .mg-print-confirm');
+        if (!standard || !shown(button)) continue;
+        count++;
+        const s = getComputedStyle(button);
+        const primary = button.matches('.mg-primary') && !button.disabled;
+        // 按下去的状态（选中的拆分预设）边框是强调色
+        const pressed = button.matches('[aria-pressed=true]');
+        const expected = {
+          borderTopWidth: '1px',
+          borderTopStyle: 'solid',
+          borderTopLeftRadius: '3px',
+          fontFamily: base.fontFamily,
+          fontSize: '12px',
+          fontWeight: '400',
+          height: '24px',
+          backgroundColor: primary ? want.accent : 'rgba(0, 0, 0, 0)',
+          borderTopColor: primary || pressed ? want.accent : want.line,
+          color: primary ? want.onAccent : want.text,
+        };
+        const off = Object.entries(expected)
+          .filter(([key, value]) => s[key] !== value)
+          .map(([key]) => `${key}=${s[key]}`);
+        // 翻页的 ‹ ›、拆分的预设格子是紧凑的小按钮
+        const compact = button.closest(
+          '.mg-print-pager, .mg-extract-pager, .mg-overlay-pager, .mg-split-presets',
+        );
+        const { width } = button.getBoundingClientRect();
+        if (!compact && width < 80) off.push(`width=${width}`);
+        const name = button.textContent.trim() || button.getAttribute('aria-label');
+        if (off.length) wrong.push(`${name}：${off.join(' ')}`);
+      }
+      const primaries = [...dialog.querySelectorAll('.mg-primary')]
+        .filter(shown)
+        .map((b) => b.textContent.trim());
+      if (primaries.length !== 1) wrong.push(`主按钮 ${primaries.length} 个：${primaries}`);
+      return { count, wrong };
+    });
+    if (!found) {
+      rows.push({ where, label: '样子', clicked: '对话框没出来' });
+      return;
+    }
+    const wrong = [...found.wrong, ...(await focusRings())];
+    rows.push({
+      where,
+      label: '样子',
+      buttons: found.count,
+      ...(wrong.length ? { errors: wrong } : {}),
+    });
+  }
+
+  /** 在最上面那个对话框里按 Tab 走一圈，返回焦点框不对的控件。打字的框看边框颜色，别的看 2 px 的框。 */
+  async function focusRings() {
+    const wrong = [];
+    for (let i = 0; i < 40; i++) {
+      await page.keyboard.press('Tab');
+      const at = await page.evaluate(() => {
+        const dialog = [
+          ...document.querySelectorAll('dialog[open], .mg-dialog-backdrop > .mg-dialog'),
+        ].at(-1);
+        const n = document.activeElement;
+        // 盖在页面上的框（不是 <dialog>）Tab 会走到外面去
+        if (!dialog || !n || n === dialog || !dialog.contains(n)) return null;
+        if (n.dataset.swept) return { seen: true };
+        n.dataset.swept = '1';
+        const probe = document.createElement('span');
+        dialog.append(probe);
+        probe.style.color = 'var(--mg-accent)';
+        const accent = getComputedStyle(probe).color;
+        probe.remove();
+        const typing = n.matches(
+          'textarea, input:not([type=checkbox], [type=radio], [type=range], [type=file])',
+        );
+        // 新建里左边的分组：圆点看不见，框画在整行上
+        const s = getComputedStyle(n.matches('.mg-new-group input') ? n.closest('label') : n);
+        const ok = typing
+          ? s.borderTopColor === accent || n.getAttribute('aria-invalid') === 'true'
+          : s.outlineStyle === 'solid' && s.outlineWidth === '2px' && s.outlineColor === accent;
+        const name = (n.getAttribute('aria-label') || n.textContent || n.className).trim();
+        return {
+          wrong: ok
+            ? null
+            : `焦点 ${n.tagName} ${name.slice(0, 30)}：outline ${s.outlineStyle} ${s.outlineWidth} ${s.outlineColor}，border ${s.borderTopColor}`,
+        };
+      });
+      if (at?.seen) break;
+      if (at?.wrong) wrong.push(at.wrong);
+    }
+    return wrong;
   }
 
   /** 每个对话框里的每个按钮、勾选框。openers 里第三项是打开以后再点的那一页。 */

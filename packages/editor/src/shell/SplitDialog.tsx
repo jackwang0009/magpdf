@@ -164,7 +164,7 @@ export function SplitDialog({
                 ))}
                 <button
                   type="button"
-                  className="mg-split-detect"
+                  className="mg-split-detect mg-dialog-button"
                   disabled={busy || detecting}
                   onClick={() => void detect()}
                 >
@@ -234,7 +234,7 @@ export function SplitDialog({
           <button type="button" disabled={busy} onClick={onClose}>
             {t.split.cancel}
           </button>
-          <button type="submit" disabled={!check.ok || busy || detecting}>
+          <button type="submit" className="mg-primary" disabled={!check.ok || busy || detecting}>
             {t.split.start}
           </button>
         </footer>

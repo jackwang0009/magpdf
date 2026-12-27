@@ -150,7 +150,7 @@ export function DocumentPasswordDialog({
           <button type="button" disabled={busy} onClick={cancel}>
             {t.documentPassword.cancel}
           </button>
-          <button type="submit" disabled={busy}>
+          <button type="submit" className="mg-primary" disabled={busy}>
             {busy ? text.busy : text.submit}
           </button>
         </footer>

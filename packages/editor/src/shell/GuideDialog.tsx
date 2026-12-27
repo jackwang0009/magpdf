@@ -108,7 +108,7 @@ export function GuideDialog({
         <button type="button" onClick={onCancel}>
           {t.guideDialog.cancel}
         </button>
-        <button type="button" onClick={submit}>
+        <button type="button" className="mg-primary" onClick={submit}>
           {t.guideDialog.ok}
         </button>
       </footer>

@@ -293,7 +293,7 @@ export function ShortcutEditor({
               {isChanged(map, id) ? (
                 <button
                   type="button"
-                  className="mg-shortcut-restore"
+                  className="mg-shortcut-restore mg-dialog-button"
                   aria-label={format(t.shortcuts.restoreName, { name: label })}
                   disabled={disabled}
                   onClick={() => restore(id)}
@@ -303,7 +303,7 @@ export function ShortcutEditor({
               ) : null}
               <button
                 type="button"
-                className="mg-shortcut-add"
+                className="mg-shortcut-add mg-dialog-button"
                 aria-label={format(t.shortcuts.addName, { name: label })}
                 title={full ? format(t.shortcuts.full, { max: SHORTCUT_LIMITS.combos }) : undefined}
                 disabled={disabled || full}

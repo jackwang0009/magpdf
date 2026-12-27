@@ -53,7 +53,7 @@ export function SeamDeleteDialog({
           {others > 0 ? `${question}${hidden ? words.hiddenOthers : words.others}` : question}
         </p>
         <div className="mg-dialog-actions">
-          <button type="button" className="mg-seam-delete-all" onClick={onAll} autoFocus>
+          <button type="button" className="mg-seam-delete-all mg-primary" onClick={onAll} autoFocus>
             {t.seam.delete.all}
           </button>
           <button type="button" className="mg-seam-delete-only" onClick={onOnly}>

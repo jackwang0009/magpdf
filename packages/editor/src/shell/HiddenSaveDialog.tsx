@@ -53,7 +53,7 @@ export function HiddenSaveDialog({
           <button type="button" onClick={onDelete}>
             {t.hiddenSave.delete}
           </button>
-          <button type="button" onClick={onKeep} autoFocus>
+          <button type="button" className="mg-primary" onClick={onKeep} autoFocus>
             {t.hiddenSave.keep}
           </button>
           <button type="button" onClick={onCancel}>
