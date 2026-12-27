@@ -359,9 +359,9 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, scene: OverlayScene):
     ctx.setLineDash([]);
   }
 
-  // 缩放工具矩形
+  // 缩放工具矩形：跨着画布外的底色和纸，按现在这一档的文字色画，浅色界面上也看得见
   if (scene.zoomRect) {
-    ctx.strokeStyle = palette.text;
+    ctx.strokeStyle = (scene.colors ?? palette).text;
     ctx.setLineDash([3, 2]);
     strokeCrisp(ctx, scene.zoomRect);
     ctx.setLineDash([]);

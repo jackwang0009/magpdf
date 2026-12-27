@@ -1,9 +1,10 @@
 /*
  * 应用级样式：只做页面骨架。外壳内部的所有颜色与尺寸来自 @magpdf/ui 的 CSS 变量
- * （外壳挂上时用 applyTheme 写到 :root，灰度换了重写），这里的字面量只是写上之前的兜底（默认那一档）。
+ * （外壳挂上时用 applyTheme 写到 :root，界面颜色换了重写），这里的字面量只是写上之前的兜底（默认那一档；上次用的是
+ * 别的档时，public/theme-boot.js 在画第一帧之前先写上那一档的底色和文字色）。
  */
 :root {
-  color-scheme: dark;
+  color-scheme: var(--mg-color-scheme, dark);
   font-family: var(--mg-font-family, system-ui, 'Segoe UI', 'Microsoft YaHei', sans-serif);
   font-size: var(--mg-font-size, 12px);
   color: var(--mg-text, #d6d6d6);

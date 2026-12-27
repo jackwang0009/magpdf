@@ -201,18 +201,24 @@ describe('TextBoxField：多行编辑框的 DOM', () => {
     expect(field.element.style.color).toBe('');
   });
 
-  it('深色的字（默认的黑色）编辑框是白底，浅色的字留着界面的深色底', () => {
+  it('深色的字（默认的黑色）编辑框是白底；浅色的字另记一类，“白”那一档换深底', () => {
     const { field } = create('abc');
     const paper = () => field.element.classList.contains('mg-canvas-text-paper');
+    const light = () => field.element.classList.contains('mg-canvas-text-light-ink');
     expect(paper()).toBe(false);
+    expect(light()).toBe(false);
     field.setFormat({ fontPx: 16, linePx: 19.2, align: 'left', color: '#000000' });
     expect(paper()).toBe(true);
+    expect(light()).toBe(false);
     field.setFormat({ fontPx: 16, linePx: 19.2, align: 'left', color: '#ffcc00' });
     expect(paper()).toBe(false);
+    expect(light()).toBe(true);
     field.setFormat({ fontPx: 16, linePx: 19.2, align: 'left', color: '#2244aa' });
     expect(paper()).toBe(true);
+    expect(light()).toBe(false);
     field.setFormat({ fontPx: 16, linePx: 19.2, align: 'left' });
     expect(paper()).toBe(false);
+    expect(light()).toBe(false);
     expect(isDarkColor('#000000')).toBe(true);
     expect(isDarkColor('#ffffff')).toBe(false);
     expect(isDarkColor('黑色')).toBe(false);

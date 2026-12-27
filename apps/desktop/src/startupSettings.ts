@@ -1,7 +1,7 @@
 import type { AppSettings, SettingsHost } from '@magpdf/editor';
 
 /**
- * 画第一帧之前把偏好设置读一遍：界面灰度（方案 8.3）一上来就对，不会先按默认画一下再换。读得慢（超过
+ * 画第一帧之前把偏好设置读一遍：界面颜色（方案 8.3）一上来就对，不会先按默认画一下再换。读得慢（超过
  * `limitMs`）或者读不出来时照默认画；外壳挂上以后自己还会再读一次。
  */
 export async function preloadSettings(

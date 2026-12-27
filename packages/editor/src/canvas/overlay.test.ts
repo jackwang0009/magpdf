@@ -215,7 +215,7 @@ describe('叠加层：编号检查', () => {
   });
 });
 
-describe('叠加层：界面灰度', () => {
+describe('叠加层：界面颜色', () => {
   /** 记下填过、描过哪些颜色。 */
   function colorsUsed(overrides: Partial<OverlayScene>) {
     const fill = new Set<string>();
@@ -252,7 +252,13 @@ describe('叠加层：界面灰度', () => {
     expect(colorsUsed(chrome).all).toContain(palette.panel);
   });
 
-  it('画在纸面上的字段框不跟灰度走', () => {
+  it('缩放工具的框按现在这一档的文字色画', () => {
+    const zoomRect = { x: 10, y: 10, width: 80, height: 60 };
+    expect(colorsUsed({ zoomRect, colors: themes.light }).stroke).toContain(themes.light.text);
+    expect(colorsUsed({ zoomRect }).stroke).toContain(palette.text);
+  });
+
+  it('画在纸面上的字段框不跟着换档', () => {
     const rect = { x: 100, y: 100, width: 200, height: 80 };
     const { stroke } = colorsUsed({
       colors: themes['dark-4'],

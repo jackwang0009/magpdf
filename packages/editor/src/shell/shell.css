@@ -46,6 +46,10 @@ textarea:focus {
   border-color: var(--mg-accent);
   outline: none;
 }
+/* 占位提示的颜色按档取（默认档就是浏览器原来的灰）。图层、识别面板的搜索框自己另写了次文字色 */
+:where(input, textarea)::placeholder {
+  color: var(--mg-placeholder);
+}
 /* dockview 给页签画的是它自己的 1 px 框（带 !important） */
 .dockview-theme-magpdf .dv-tab:focus-visible::after {
   outline: 2px solid var(--mg-accent) !important;
@@ -544,7 +548,7 @@ textarea:focus {
 }
 /* 要注意的结果（如拆分之后查出条码有问题）：不用表示成功的绿色 */
 .mg-status-message.is-warning {
-  color: var(--mg-search-highlight);
+  color: var(--mg-warning);
 }
 /* 提示后面的按钮（“打开文件夹”）：像链接，不被挤窄 */
 .mg-status-action {
@@ -615,7 +619,8 @@ textarea:focus {
   height: 18px;
   padding: 0;
   border-radius: 2px;
-  border: 1px solid var(--mg-handle-fill);
+  /* 色块外面一圈：深色几档是白的，“白”上换灰的（不用 light-dark()：打包时会被改写成认不出深浅的写法） */
+  border: 1px solid var(--mg-swatch-ring);
   cursor: default;
 }
 .mg-swatch:focus-visible {
@@ -632,7 +637,7 @@ textarea:focus {
   bottom: 0;
   border-width: 4px;
   background: var(--mg-panel);
-  box-shadow: 0 0 0 1px var(--mg-handle-fill);
+  box-shadow: 0 0 0 1px var(--mg-swatch-ring);
 }
 /* “无”：白底上一道红斜线 */
 .mg-swatch.mg-none {
@@ -1115,7 +1120,7 @@ textarea:focus {
   color: var(--mg-danger);
 }
 .mg-check-line.mg-warn {
-  color: var(--mg-search-highlight);
+  color: var(--mg-warning);
 }
 .mg-check-line.mg-pending {
   color: var(--mg-text-muted);
@@ -1250,7 +1255,7 @@ textarea:focus {
 }
 .mg-props-form select.mg-input,
 .mg-props-form input.mg-input[type='date'] {
-  color-scheme: dark;
+  color-scheme: var(--mg-color-scheme, dark);
 }
 .mg-input {
   min-width: 0;
@@ -1750,10 +1755,10 @@ textarea:focus {
 }
 /* 组件是更新版本的软件做的：小锁，用提醒色，和行前面“锁定”开关的锁分得开 */
 .mg-layer-mark.mg-too-new {
-  color: var(--mg-search-highlight);
+  color: var(--mg-warning);
 }
 .mg-layer-mark.mg-warn {
-  color: var(--mg-search-highlight);
+  color: var(--mg-warning);
 }
 /* 套打底图那一行的“不打印” */
 .mg-layer-badge {
@@ -1902,6 +1907,10 @@ button.mg-layer-fold:hover {
 .mg-page-size {
   color: var(--mg-text-muted);
   font-size: var(--mg-font-size-small);
+}
+.mg-page-row:hover .mg-page-size,
+.mg-page-row.mg-on .mg-page-size {
+  color: var(--mg-text-muted-on-active);
 }
 
 /* 历史记录 */
@@ -2275,7 +2284,7 @@ button.mg-history-step:not(:disabled):hover {
   pointer-events: none;
 }
 .mg-canvas-text-hint.is-blocked {
-  color: var(--mg-search-highlight);
+  color: var(--mg-warning);
 }
 .mg-canvas-text-hint:empty {
   padding: 0;
@@ -2295,6 +2304,10 @@ button.mg-history-step:not(:disabled):hover {
 /* 文字是深色的（默认的黑色）：编辑框换成白底，和打出来的纸一样，深色的字在界面的深色输入框底上看不清 */
 .mg-canvas-text-paper {
   background: var(--mg-handle-fill);
+}
+/* 文字是浅色的（深底上的白字这类）：“白”这一档的输入框底是白的，换成深底才看得清。深色几档本来就是深底 */
+.mg-canvas-text-light-ink {
+  background: var(--mg-ink-backdrop);
 }
 /* 量字宽和基线用的看不见的一份（和编辑框同字体），不占地方、不接收鼠标 */
 .mg-canvas-text-probe {
@@ -2449,6 +2462,9 @@ button.mg-history-step:not(:disabled):hover {
   margin: 0;
   accent-color: var(--mg-accent);
 }
+:where(.mg-dialog) :where(input[type='range']) {
+  accent-color: var(--mg-range-accent);
+}
 /* 写得不对的框是红边，拿着焦点时也是 */
 .mg-dialog :where(input, select)[aria-invalid='true'] {
   border-color: var(--mg-danger);
@@ -2529,7 +2545,7 @@ button.mg-history-step:not(:disabled):hover {
   padding: 0 5px;
   border-radius: 3px;
   background: var(--mg-accent);
-  color: #fff;
+  color: var(--mg-handle-fill);
   font-size: var(--mg-font-size-small);
   line-height: 16px;
 }
@@ -2611,7 +2627,7 @@ button.mg-history-step:not(:disabled):hover {
   color: var(--mg-success);
 }
 [data-state='warn'] > .mg-check-mark {
-  color: var(--mg-search-highlight);
+  color: var(--mg-warning);
 }
 [data-state='info'] > .mg-check-mark::before {
   content: '';
@@ -3195,7 +3211,7 @@ button.mg-history-step:not(:disabled):hover {
   --dv-floating-titlebar-height: var(--mg-document-tabs-height);
   --dv-spacing-padding: 0px;
   --dv-tabs-container-scrollbar-color: var(--mg-line);
-  color-scheme: dark;
+  color-scheme: var(--mg-color-scheme, dark);
 }
 .dockview-theme-magpdf .dv-tabs-and-actions-container {
   border-bottom: 1px solid var(--mg-separator);
@@ -3291,7 +3307,7 @@ button.mg-history-step:not(:disabled):hover {
 .mg-ocr-language select {
   flex: 1;
   min-width: 0;
-  color-scheme: dark;
+  color-scheme: var(--mg-color-scheme, dark);
 }
 .mg-ocr-button {
   display: inline-flex;
@@ -3433,11 +3449,11 @@ button.mg-history-step:not(:disabled):hover {
   color: var(--mg-text-muted);
   font-size: var(--mg-font-size-small);
 }
-/* “常规”页：界面灰度四个小色块 */
+/* “常规”页：界面颜色一档一个小色块 */
 .mg-preferences-themes {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px 18px;
+  gap: 8px 12px;
   margin: 0;
   padding: 0;
   border: none;
@@ -3449,10 +3465,10 @@ button.mg-history-step:not(:disabled):hover {
 .mg-preferences-themes label {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
 }
 .mg-preferences-swatch {
-  width: 28px;
+  width: 20px;
   height: 18px;
   border: 1px solid var(--mg-text-muted);
   border-radius: 3px;
@@ -3484,7 +3500,7 @@ button.mg-history-step:not(:disabled):hover {
 .mg-preferences-printers input {
   width: 100%;
   padding: 0 4px;
-  color-scheme: dark;
+  color-scheme: var(--mg-color-scheme, dark);
 }
 .mg-preferences-printers col.mg-preferences-printer-paper {
   width: 80px;
@@ -3685,10 +3701,10 @@ button.mg-history-step:not(:disabled):hover {
   margin: 0;
 }
 .mg-diagnostics-warning {
-  color: var(--mg-search-highlight);
+  color: var(--mg-warning);
 }
 .mg-ocr-stale {
-  color: var(--mg-search-highlight);
+  color: var(--mg-warning);
 }
 /* 当前页放倒了、放歪了的提示，右边是「转正」「纠偏」 */
 .mg-ocr-tilt {
@@ -3773,11 +3789,11 @@ button.mg-history-step:not(:disabled):hover {
   background: var(--mg-control-active);
 }
 .mg-ocr-line.mg-hit .mg-ocr-line-label {
-  box-shadow: inset 0 -2px 0 var(--mg-search-highlight);
+  box-shadow: inset 0 -2px 0 var(--mg-warning);
 }
 .mg-ocr-line.mg-on .mg-ocr-line-text,
 .mg-ocr-heading.mg-on .mg-ocr-heading-title {
-  box-shadow: inset 2px 0 0 var(--mg-search-highlight);
+  box-shadow: inset 2px 0 0 var(--mg-warning);
 }
 /* 置信度低的行：前面一个小点，提示核对 */
 .mg-ocr-low {
@@ -3878,7 +3894,7 @@ button.mg-history-step:not(:disabled):hover {
   gap: 0;
 }
 .mg-fonts-summary-missing {
-  color: var(--mg-search-highlight);
+  color: var(--mg-warning);
 }
 .mg-fonts-progress {
   height: 3px;
@@ -3978,8 +3994,8 @@ button.mg-history-step:not(:disabled):hover {
   white-space: nowrap;
 }
 .mg-fonts-state.is-missing {
-  border-color: var(--mg-search-highlight);
-  color: var(--mg-search-highlight);
+  border-color: var(--mg-warning);
+  color: var(--mg-warning);
 }
 .mg-fonts-usage {
   color: var(--mg-text-muted);
@@ -3991,15 +4007,15 @@ button.mg-history-step:not(:disabled):hover {
   align-items: flex-start;
   gap: 6px;
   padding: 6px 8px;
-  border-left: 3px solid var(--mg-search-highlight);
-  background: color-mix(in srgb, var(--mg-search-highlight) 16%, transparent);
+  border-left: 3px solid var(--mg-warning);
+  background: color-mix(in srgb, var(--mg-warning) 16%, transparent);
   font-size: var(--mg-font-size-small);
   line-height: 1.5;
 }
 .mg-fonts-notice > svg {
   flex: none;
   margin-top: 2px;
-  color: var(--mg-search-highlight);
+  color: var(--mg-warning);
 }
 .mg-fonts-notice p {
   margin: 0;
@@ -4048,14 +4064,14 @@ button.mg-history-step:not(:disabled):hover {
   display: block;
   width: 26px;
   height: 26px;
-  border: 1px solid var(--mg-handle-fill);
+  border: 1px solid var(--mg-swatch-ring);
   border-radius: 2px;
 }
 /* 描边的色块是个空心框，框的颜色就是描边色 */
 .mg-colors-chip-stroke .mg-colors-paint {
   border-width: 6px;
   background: var(--mg-panel);
-  box-shadow: 0 0 0 1px var(--mg-handle-fill);
+  box-shadow: 0 0 0 1px var(--mg-swatch-ring);
 }
 /* 几种颜色、还没读到、没有颜色可看：虚框 */
 .mg-colors-chip .mg-colors-paint.mg-blank {
@@ -4113,7 +4129,7 @@ button.mg-history-step:not(:disabled):hover {
 .mg-colors-mode .mg-input {
   height: var(--mg-row-height);
   border-radius: 4px;
-  color-scheme: dark;
+  color-scheme: var(--mg-color-scheme, dark);
 }
 .mg-colors-channel {
   display: grid;
@@ -4125,7 +4141,7 @@ button.mg-history-step:not(:disabled):hover {
   min-width: 0;
   width: 100%;
   margin: 0;
-  accent-color: var(--mg-accent);
+  accent-color: var(--mg-range-accent);
 }
 .mg-colors-progress {
   margin: 0 0 4px;
@@ -4472,7 +4488,7 @@ button.mg-history-step:not(:disabled):hover {
 }
 .mg-print-status-offline,
 .mg-print-status-paused {
-  color: var(--mg-search-highlight);
+  color: var(--mg-warning);
 }
 .mg-print-status-error {
   color: var(--mg-danger);
@@ -4612,9 +4628,9 @@ button.mg-history-step:not(:disabled):hover {
   align-items: center;
   gap: 8px;
   padding: 6px 8px;
-  border: 1px solid var(--mg-search-highlight);
+  border: 1px solid var(--mg-warning);
   border-radius: 3px;
-  background: color-mix(in srgb, var(--mg-search-highlight) 16%, transparent);
+  background: color-mix(in srgb, var(--mg-warning) 16%, transparent);
   font-size: var(--mg-font-size-small);
 }
 .mg-print-warning p {
@@ -4820,9 +4836,9 @@ button.mg-history-step:not(:disabled):hover {
   gap: 8px;
   min-height: calc(100% - 10px);
   padding: 3px 8px;
-  border: 1px solid var(--mg-search-highlight);
+  border: 1px solid var(--mg-warning);
   border-radius: 3px;
-  background: color-mix(in srgb, var(--mg-search-highlight) 16%, var(--mg-panel));
+  background: color-mix(in srgb, var(--mg-warning) 16%, var(--mg-panel));
 }
 .mg-print-confirm p {
   flex: 1;
@@ -5054,7 +5070,7 @@ button.mg-history-step:not(:disabled):hover {
   text-align: center;
 }
 .mg-seam-warn {
-  color: var(--mg-search-highlight);
+  color: var(--mg-warning);
 }
 .mg-seam-bad,
 .mg-seam-problem {
@@ -5519,7 +5535,7 @@ button.mg-history-step:not(:disabled):hover {
   color: var(--mg-danger);
 }
 .mg-overlay-warning {
-  color: var(--mg-search-highlight);
+  color: var(--mg-warning);
 }
 .mg-overlay-file {
   display: flex;
@@ -5730,7 +5746,7 @@ button.mg-history-step:not(:disabled):hover {
 }
 .mg-fill-item select.mg-input,
 .mg-fill-item input.mg-input[type='date'] {
-  color-scheme: dark;
+  color-scheme: var(--mg-color-scheme, dark);
 }
 .mg-fill-item .mg-check-line {
   align-items: flex-start;

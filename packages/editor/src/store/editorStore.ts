@@ -376,7 +376,7 @@ export interface EditorState {
   readonly ocrLanguage: OcrLanguage;
   /** 偏好设置（《交互设计》6.8）。微移步长同时进 `toolOptions.nudgeStep` */
   readonly settings: AppSettings;
-  /** 偏好设置里正在试看的界面灰度（还没点“确定”）；没在试看时为 null。现在用的那档见 `shownTheme` */
+  /** 偏好设置里正在试看的界面颜色（还没点“确定”）；没在试看时为 null。现在用的那档见 `shownTheme` */
   readonly themePreview: ThemeName | null;
   /** 现在用的快捷键：默认表加 `settings.shortcuts` 里用户改的。按键、菜单和提示都看它 */
   readonly shortcutMap: ShortcutMap;

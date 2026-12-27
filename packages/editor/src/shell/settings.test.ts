@@ -46,9 +46,10 @@ describe('偏好设置', () => {
     ).toEqual({ ...DEFAULT_SETTINGS, nudgeMm: 0.5 });
   });
 
-  it('界面灰度只认四档；快捷键只留样子对的条目', () => {
+  it('界面颜色只认那五档；快捷键只留样子对的条目', () => {
     expect(sanitizeSettings({ theme: 'dark-4' }).theme).toBe('dark-4');
-    expect(sanitizeSettings({ theme: 'light' }).theme).toBe('dark-2');
+    expect(sanitizeSettings({ theme: 'light' }).theme).toBe('light');
+    expect(sanitizeSettings({ theme: 'white' }).theme).toBe('dark-2');
     expect(
       sanitizeSettings({
         shortcuts: {

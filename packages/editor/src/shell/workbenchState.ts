@@ -37,7 +37,7 @@ import {
 export const MAGPDF_THEME: DockviewTheme = {
   name: 'magpdf',
   className: 'dockview-theme-magpdf',
-  colorScheme: 'dark',
+  // 深浅不写在这里（`colorScheme` 是选填的，dockview 自己不读）：样式表里照 --mg-color-scheme 取
   gap: 0,
   dndOverlayMounting: 'absolute',
   dndPanelOverlay: 'group',

@@ -225,24 +225,27 @@ describe('偏好设置对话框：常规', () => {
   const radio = (view: HTMLElement, name: string) =>
     radios(view).find((input) => input.parentElement?.textContent === name)!;
 
-  it('打开时在“常规”页：四档灰度单选，默认是“深（默认）”', () => {
+  it('打开时在“常规”页：五档颜色单选，默认是“深（默认）”', () => {
     const { view } = setup();
     expect(view.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe('常规');
+    expect(view.querySelector('.mg-preferences-themes legend')?.textContent).toBe('界面颜色');
     expect(radios(view).map((input) => input.parentElement?.textContent)).toEqual([
       '最深',
       '深（默认）',
-      '中',
-      '浅',
+      '中灰',
+      '浅灰',
+      '白',
     ]);
     expect(radio(view, '深（默认）').checked).toBe(true);
-    expect(view.querySelectorAll('.mg-preferences-swatch')).toHaveLength(4);
+    expect(view.querySelectorAll('.mg-preferences-swatch')).toHaveLength(5);
   });
 
   it('点一档马上试看；“取消”换回去，什么也不存', async () => {
     const { view, button, previews, patches, closed } = setup();
-    act(() => radio(view, '浅').click());
+    act(() => radio(view, '浅灰').click());
+    act(() => radio(view, '白').click());
     act(() => radio(view, '最深').click());
-    expect(previews).toEqual(['dark-4', 'dark-1']);
+    expect(previews).toEqual(['dark-4', 'light', 'dark-1']);
     act(() => button(t.preferences.cancel).click());
     expect(previews.at(-1)).toBeNull();
     expect(patches).toEqual([]);
@@ -251,7 +254,7 @@ describe('偏好设置对话框：常规', () => {
 
   it('按 Esc（浏览器的 cancel 事件）和“取消”一样换回去', () => {
     const { view, previews, closed } = setup();
-    act(() => radio(view, '中').click());
+    act(() => radio(view, '中灰').click());
     act(() => {
       view.querySelector('dialog')!.dispatchEvent(new Event('cancel', { cancelable: true }));
     });
@@ -261,15 +264,15 @@ describe('偏好设置对话框：常规', () => {
 
   it('“确定”才存；切到别的页再回来，选的还在', async () => {
     const { view, button, open, patches, saved, previews, closed } = setup();
-    act(() => radio(view, '浅').click());
+    act(() => radio(view, '白').click());
     open(t.preferences.tabs.edit);
     open(t.preferences.tabs.general);
-    expect(radio(view, '浅').checked).toBe(true);
+    expect(radio(view, '白').checked).toBe(true);
     act(() => button(t.preferences.ok).click());
     await settle();
-    expect(patches).toEqual([{ theme: 'dark-4' }]);
-    expect(saved.map((settings) => settings.theme)).toEqual(['dark-4']);
-    expect(previews).toEqual(['dark-4', null]);
+    expect(patches).toEqual([{ theme: 'light' }]);
+    expect(saved.map((settings) => settings.theme)).toEqual(['light']);
+    expect(previews).toEqual(['light', null]);
     expect(closed()).toBe(1);
   });
 });

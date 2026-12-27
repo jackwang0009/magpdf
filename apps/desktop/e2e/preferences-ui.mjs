@@ -2,11 +2,12 @@
  * 端到端：偏好设置补齐的界面（方案 8.3、8.4，《交互设计》6.8、8）。主进程那一半另有 settings-shortcuts.mjs，历史记录
  * 步数、微移另有 preferences.mjs。
  *
- *   界面灰度：点一档马上换（对话框后面的画布也跟着）→“取消”换回去 → 四档各“确定”一次，查画布、菜单栏、选项栏
- *   的颜色，各截一张图 → 最后停在“浅”
+ *   界面颜色：点一档马上换（对话框后面的画布也跟着）→“取消”换回去 → 五档各“确定”一次，查画布、菜单栏、选项栏
+ *   的颜色，各截一张图 → 最后停在“白”
  *   → 快捷键：给“编组”加 Ctrl+Alt+G、把 Ctrl+G 换给“吸附”→ 菜单上的字变了，按键按新的做事
  *   → 打印机记录（先用命令记两台编的打印机）：改偏移、超范围退回、删掉一台
- *   → 关掉重开（同一个数据目录）：灰度、快捷键、打印机记录都还在 → 快捷键全部恢复默认，灰度改回默认。
+ *   → 关掉重开（同一个数据目录）：界面颜色、快捷键、打印机记录都还在，不让界面脚本跑起来时页面底色也已经是
+ *   “白”的（启动不先闪深色）→ 快捷键全部恢复默认，界面颜色改回默认。
  *
  * 用 color-devicergb.pdf（原版 PDFium 下能修改）。打印机名是编的，不碰真打印机。
  *
@@ -49,12 +50,13 @@ const scratch = mkdtempSync(join(tmpdir(), 'magpdf-e2e-preferences-ui-'));
 const settingsFile = () =>
   JSON.parse(readFileSync(join(scratch, 'data', 'roaming', 'settings.json'), 'utf8'));
 
-/** 四档灰度：选项名、设置里的值、画布底色、菜单栏（外壳）、选项栏（面板）。见 packages/ui/src/tokens.ts。 */
+/** 五档界面颜色：选项名、设置里的值、画布底色、菜单栏（外壳）、选项栏（面板）。见 packages/ui/src/tokens.ts。 */
 const THEMES = [
   { label: '最深', id: 'dark-1', backdrop: 0x14, shell: 0x1c, panel: 0x22 },
   { label: '深（默认）', id: 'dark-2', backdrop: 0x1f, shell: 0x2b, panel: 0x32 },
-  { label: '中', id: 'dark-3', backdrop: 0x2c, shell: 0x3a, panel: 0x42 },
-  { label: '浅', id: 'dark-4', backdrop: 0x3a, shell: 0x4a, panel: 0x53 },
+  { label: '中灰', id: 'dark-3', backdrop: 0x2c, shell: 0x3a, panel: 0x42 },
+  { label: '浅灰', id: 'dark-4', backdrop: 0x3a, shell: 0x4a, panel: 0x53 },
+  { label: '白', id: 'light', backdrop: 0xc9, shell: 0xe4, panel: 0xf3 },
 ];
 const theme = (id) => THEMES.find((found) => found.id === id);
 const gray = (value) => [value, value, value];
@@ -135,6 +137,27 @@ async function looksLike(page, id) {
     100,
   );
   assert.equal(await cssPanel(page), `#${expected.panel.toString(16).repeat(3)}`);
+}
+
+/**
+ * 界面脚本跑起来以前页面长什么样：不让它加载、重新载入，底色已经是“白”那一档的外壳色（public/theme-boot.js），
+ * 不是默认的深色。看完照常载回来。
+ */
+async function startsLight(page) {
+  const scripts = /\/assets\/[^/]+\.js$/;
+  await page.route(scripts, (route) => route.abort());
+  await page.reload();
+  const before = await page.evaluate(() => ({
+    mounted: document.getElementById('root').childElementCount,
+    background: getComputedStyle(document.documentElement).backgroundColor,
+    scheme: getComputedStyle(document.documentElement).colorScheme,
+  }));
+  assert.deepEqual(before, { mounted: 0, background: 'rgb(228, 228, 228)', scheme: 'light' });
+  await page.unroute(scripts);
+  await page.reload();
+  await waitFor('界面起来了', () => page.evaluate(() => Boolean(window.__magpdf?.store)), 30_000);
+  await tilesSettled(page, 1);
+  await parkMouse(page);
 }
 
 const cssPanel = (page) =>
@@ -254,7 +277,7 @@ try {
   run = await start();
   let { page } = run;
 
-  // ---------- 界面灰度 ----------
+  // ---------- 界面颜色 ----------
   await looksLike(page, 'dark-2');
   // 取色点要在对话框开着以前找
   const points = await samplePoints(page);
@@ -269,7 +292,7 @@ try {
   );
   // 对话框开着时后面的画布蒙着一层，也跟着变亮
   const dimmed = await colorAt(page, points.backdrop);
-  await dialog.getByRole('radio', { name: '浅', exact: true }).check();
+  await dialog.getByRole('radio', { name: '浅灰', exact: true }).check();
   await waitFor(
     '对话框后面的画布跟着换',
     async () => (await colorAt(page, points.backdrop))[0] > dimmed[0] + 8,
@@ -281,7 +304,7 @@ try {
   await dialog.waitFor({ state: 'detached' });
   await looksLike(page, 'dark-2');
 
-  for (const id of ['dark-1', 'dark-3', 'dark-2', 'dark-4']) {
+  for (const id of ['dark-1', 'dark-3', 'dark-2', 'dark-4', 'light']) {
     dialog = await openPreferences(page);
     await dialog.getByRole('radio', { name: theme(id).label, exact: true }).check();
     await confirm(dialog);
@@ -354,7 +377,8 @@ try {
   // ---------- 重启：都还在 ----------
   run = await start();
   ({ page } = run);
-  await looksLike(page, 'dark-4');
+  await looksLike(page, 'light');
+  await startsLight(page);
   assert.equal(await menuKey(page, '对象', '编组'), 'Ctrl+Alt+G');
   assert.equal(await menuKey(page, '视图', '吸附'), 'Ctrl+G');
   await selectAll(page);
@@ -374,7 +398,7 @@ try {
   assert.ok((await groupedCount(page)) >= 2);
 
   dialog = await openPreferences(page);
-  assert.equal(await dialog.getByRole('radio', { name: '浅', exact: true }).isChecked(), true);
+  assert.equal(await dialog.getByRole('radio', { name: '白', exact: true }).isChecked(), true);
   await dialog.getByRole('radio', { name: '深（默认）', exact: true }).check();
   await confirm(dialog);
   await looksLike(page, 'dark-2');

@@ -1476,7 +1476,7 @@ export class CanvasController {
     if (state.canvasMenu !== previous.canvasMenu) this.invalidate();
     // 拖着画的时候改了形状的样子：预览跟着变
     if (state.shapeSettings !== previous.shapeSettings) this.invalidate();
-    // 界面灰度换了（偏好设置里试看的也算）：画布外的底色、标尺按新的画
+    // 界面颜色换了（偏好设置里试看的也算）：画布外的底色、标尺按新的画
     if (shownTheme(state) !== shownTheme(previous)) this.invalidate();
     // 单位换了：标尺、标注按新的写
     if (state.settings.unit !== previous.settings.unit) this.invalidate();

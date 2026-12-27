@@ -1,4 +1,4 @@
-import { Icon } from '@magpdf/ui';
+import { Icon, palette } from '@magpdf/ui';
 import type { ReactNode } from 'react';
 import type { t } from '../../i18n';
 
@@ -31,11 +31,14 @@ const DATA_MATRIX_MODULES = [
   '1111111111',
 ];
 
+/** 白卡片上画条码的深色：固定用默认档的，换哪一档界面颜色都看得清。 */
+const INK = palette.input;
+
 function BarcodeCard({ children }: { readonly children: ReactNode }) {
   return (
     <>
       <rect x="5" y="2.5" width="30" height="23" rx="2" fill="var(--mg-handle-fill)" />
-      <g fill="var(--mg-input)">{children}</g>
+      <g fill={INK}>{children}</g>
     </>
   );
 }
@@ -133,7 +136,7 @@ const previews = {
       <path d="M10.4 5h.7v14.5h-.7z M11.8 5h.7v14.5h-.7z M13.2 5h1.2v14.5h-1.2z M15.5 5h1.2v14.5h-1.2z M17.4 5h.7v14.5h-.7z M18.8 5h1.2v14.5h-1.2z M20.7 5h1.2v14.5h-1.2z M23.5 5h1.8v14.5h-1.8z M26.4 5h1.8v14.5h-1.8z" />
       <path
         d="M7.6 5v17.5M9.2 5v17.5M19.2 5v17.5M20.8 5v17.5M30.8 5v17.5M32.4 5v17.5"
-        stroke="var(--mg-input)"
+        stroke={INK}
         strokeWidth=".8"
       />
     </BarcodeCard>
@@ -143,22 +146,14 @@ const previews = {
       <path d="M11.8 5h1.2v14.5h-1.2z M13.9 5h.7v14.5h-.7z M15.5 5h1.8v14.5h-1.8z M17.9 5h.7v14.5h-.7z M21.4 5h1.2v14.5h-1.2z M23.3 5h.7v14.5h-.7z M24.8 5h1.8v14.5h-1.8z M27.2 5h.7v14.5h-.7z" />
       <path
         d="M7.6 5v17.5M9.2 5v17.5M10.6 5v17.5M19.2 5v17.5M20.8 5v17.5M29.4 5v17.5M30.8 5v17.5M32.4 5v17.5"
-        stroke="var(--mg-input)"
+        stroke={INK}
         strokeWidth=".8"
       />
     </BarcodeCard>
   ),
   itf14: (
     <BarcodeCard>
-      <rect
-        x="8"
-        y="6"
-        width="24"
-        height="16"
-        fill="none"
-        stroke="var(--mg-input)"
-        strokeWidth="1.6"
-      />
+      <rect x="8" y="6" width="24" height="16" fill="none" stroke={INK} strokeWidth="1.6" />
       <path d="M10 7.6h1.8v12.8h-1.8z M12.9 7.6h1.2v12.8h-1.2z M15.2 7.6h1.8v12.8h-1.8z M18.1 7.6h1.8v12.8h-1.8z M21 7.6h.7v12.8h-.7z M23.3 7.6h1.8v12.8h-1.8z M25.8 7.6h1.2v12.8h-1.2z M28.6 7.6h1.2v12.8h-1.2z" />
     </BarcodeCard>
   ),

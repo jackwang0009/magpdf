@@ -1,5 +1,5 @@
 /**
- * 端到端：偏好设置补齐（方案 8.3、8.4、9.4，《交互设计》6.8、8）的主进程这一半：界面灰度、自定义快捷键、打印机记录。
+ * 端到端：偏好设置补齐（方案 8.3、8.4、9.4，《交互设计》6.8、8）的主进程这一半：界面颜色、自定义快捷键、打印机记录。
  * 直接调主进程的命令（界面另有测试）。
  *
  *   数据目录里先放一份 settings.json（不认识的键、写错的快捷键、编的打印机记录）→ settings_get：不认识的灰度按
@@ -39,7 +39,7 @@ const roaming = join(scratch, 'data', 'roaming');
 const file = join(roaming, 'settings.json');
 const initial = {
   fmt: 1,
-  ui: { theme: 'light', workspace: '货代单证' },
+  ui: { theme: 'white', workspace: '货代单证' },
   editor: { historyLimit: 80 },
   shortcuts: {
     'object.group': ['Ctrl+Alt+G'],
@@ -126,7 +126,7 @@ try {
   const text = readFileSync(file, 'utf8');
   const tooMany = Object.fromEntries(Array.from({ length: 201 }, (_, i) => [`c${i}`, []]));
   for (const patch of [
-    { theme: 'light' },
+    { theme: 'white' },
     { theme: 'dark-3', shortcuts: { 'bad key': ['Ctrl+B'] } },
     { shortcuts: { ['x'.repeat(65)]: ['F1'] } },
     { shortcuts: { 'edit.undo': ['F1', 'F2', 'F3', 'F5', 'F6'] } },

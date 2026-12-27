@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// 外壳和偏好设置接在一起：界面灰度写成 CSS 变量（试看、取消、确定、下次启动）；改过的快捷键管按键、菜单和提示。
+// 外壳和偏好设置接在一起：界面颜色写成 CSS 变量（试看、取消、确定、下次启动）；改过的快捷键管按键、菜单和提示。
 import { palette, themes } from '@magpdf/ui';
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -107,18 +107,24 @@ const radio = (label: string) =>
   )!;
 const panel = () => document.documentElement.style.getPropertyValue('--mg-panel');
 
-describe('界面灰度', () => {
+describe('界面颜色', () => {
   it('试看马上换整个界面，取消换回去；确定存下来，下次启动还是它', async () => {
     const storage = memoryStorage();
     await mount(storage);
     expect(panel()).toBe(palette.panel);
 
     await press('k', { ctrlKey: true });
-    await click(radio('浅'));
+    await click(radio('浅灰'));
     expect(panel()).toBe(themes['dark-4'].panel);
     expect(document.documentElement.style.getPropertyValue('--mg-accent-text')).toBe(
       themes['dark-4'].accentText,
     );
+    // “白”这一档连浏览器自带的部分也换成浅色
+    const scheme = () => document.documentElement.style.getPropertyValue('--mg-color-scheme');
+    expect(scheme()).toBe('dark');
+    await click(radio('白'));
+    expect(panel()).toBe(themes.light.panel);
+    expect(scheme()).toBe('light');
     expect(store.getState().settings.theme).toBe('dark-2');
     await click(button(t.preferences.cancel));
     expect(dialog()).toBeNull();

@@ -24,7 +24,7 @@ export interface AppSettings {
   readonly ocrAutoStart: boolean;
   /** 保存时写入文字层（`ocr.writeOnSave`，方案 6.2 第 5 步） */
   readonly ocrWriteOnSave: boolean;
-  /** 界面灰度（`ui.theme`，偏好设置「常规」页） */
+  /** 界面颜色（`ui.theme`，偏好设置「常规」页） */
   readonly theme: ThemeName;
   /** 界面上长度按什么单位显示和输入（`ui.unit`，「常规」页）；存进文件的一律还是 pt */
   readonly unit: LengthUnit;

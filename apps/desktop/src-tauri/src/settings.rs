@@ -22,9 +22,9 @@ use crate::template_docs::path_key;
 /// 文件格式的版本。
 const FMT: u64 = 1;
 
-/// 界面灰度的四档（`ui.theme`）。
-const THEMES: [&str; 4] = ["dark-1", "dark-2", "dark-3", "dark-4"];
-/// 没设过界面灰度时是这一档。
+/// 界面颜色的几档（`ui.theme`）：深色四档和白的一档。
+const THEMES: [&str; 5] = ["dark-1", "dark-2", "dark-3", "dark-4", "light"];
+/// 没设过界面颜色时是这一档。
 const DEFAULT_THEME: &str = "dark-2";
 
 /// 长度的单位（`ui.unit`）：毫米、点、像素（1/96 英寸）。
@@ -57,7 +57,7 @@ pub(crate) struct Settings {
     pub ocr_auto_start: bool,
     /// `ocr.writeOnSave`：保存时写入文字层，默认开
     pub ocr_write_on_save: bool,
-    /// `ui.theme`：界面灰度，`dark-1` 到 `dark-4`，默认 `dark-2`
+    /// `ui.theme`：界面颜色，`dark-1` 到 `dark-4`、`light`，默认 `dark-2`
     pub theme: String,
     /// `ui.unit`：界面上长度按什么单位显示和输入，`mm`（默认）、`pt`、`px`。存进文件的长度一律还是 pt
     pub unit: String,
@@ -462,7 +462,7 @@ fn validate(patch: &SettingsPatch) -> Result<(), SettingsError> {
         .as_deref()
         .is_some_and(|theme| !THEMES.contains(&theme))
     {
-        return invalid("界面灰度只能是 dark-1、dark-2、dark-3、dark-4 里的一个");
+        return invalid("界面颜色只能是 dark-1、dark-2、dark-3、dark-4、light 里的一个");
     }
     if patch
         .unit
@@ -901,7 +901,8 @@ mod tests {
         for (text, theme) in [
             ("{}", "dark-2"),
             (r#"{"ui":{"theme":"dark-4"}}"#, "dark-4"),
-            (r#"{"ui":{"theme":"light"}}"#, "dark-2"),
+            (r#"{"ui":{"theme":"light"}}"#, "light"),
+            (r#"{"ui":{"theme":"white"}}"#, "dark-2"),
             (r#"{"ui":{"theme":3}}"#, "dark-2"),
             (r#"{"ui":"dark-1"}"#, "dark-2"),
         ] {
@@ -922,7 +923,7 @@ mod tests {
         let original = r#"{"fmt":1,"ui":{"theme":"dark-2","workspace":"货代单证","unit":"mm"}}"#;
         fs::write(dir.join("settings.json"), original).unwrap();
         let file = SettingsFile::load(&dir);
-        for bad in ["light", "", "Dark-1", "dark-5"] {
+        for bad in ["white", "", "Dark-1", "Light", "dark-5"] {
             assert!(
                 matches!(file.set(&theme_patch(bad)), Err(SettingsError::Invalid(_))),
                 "{bad}"
@@ -932,13 +933,15 @@ mod tests {
             fs::read_to_string(dir.join("settings.json")).unwrap(),
             original
         );
+        assert_eq!(file.set(&theme_patch("light")).unwrap().theme, "light");
+        assert_eq!(saved_json(&dir)["ui"]["theme"], "light");
         assert_eq!(file.set(&theme_patch("dark-1")).unwrap().theme, "dark-1");
         assert_eq!(
             saved_json(&dir)["ui"],
             json!({ "theme": "dark-1", "workspace": "货代单证", "unit": "mm" })
         );
         assert_eq!(SettingsFile::load(&dir).get().theme, "dark-1");
-        // 灰度、快捷键和引擎无关
+        // 界面颜色、快捷键和引擎无关
         assert!(!theme_patch("dark-1").touches_engine());
         assert!(!shortcut_patch(Shortcuts::new()).touches_engine());
         let _ = fs::remove_dir_all(&dir);

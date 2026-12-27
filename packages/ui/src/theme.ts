@@ -15,10 +15,12 @@ export function themeCssVariables(theme: ThemeName = DEFAULT_THEME): Record<stri
   }
   vars['--mg-font-family'] = fontFamily;
   vars['--mg-mono-font-family'] = monoFontFamily;
+  // 浏览器自带的部分（下拉列表、滚动条、日期框）跟着分深浅：样式表里写 `color-scheme: var(--mg-color-scheme)`
+  vars['--mg-color-scheme'] = theme === 'light' ? 'light' : 'dark';
   return vars;
 }
 
-/** 在元素上写入某一档灰度的主题变量；通常用于应用根节点。返回清理函数。 */
+/** 在元素上写入某一档的主题变量；通常用于应用根节点。返回清理函数。 */
 export function applyTheme(element: HTMLElement, theme: ThemeName = DEFAULT_THEME): () => void {
   const vars = themeCssVariables(theme);
   for (const [name, value] of Object.entries(vars)) {

@@ -205,7 +205,7 @@ export function EditorShell({
     () => (settingsHost ? loadSettings(store, settingsHost, persist) : undefined),
     [store, settingsHost, persist],
   );
-  // 界面灰度（方案 8.3）：现在用的那一档（含偏好设置里试看的）写成根节点上的 CSS 变量，弹在外壳外面的
+  // 界面颜色（方案 8.3）：现在用的那一档（含偏好设置里试看的）写成根节点上的 CSS 变量，弹在外壳外面的
   // 菜单、对话框一样跟着变；画布自己从 store 取颜色
   const theme = useStoreValue(store, shownTheme);
   useLayoutEffect(() => applyTheme(document.documentElement, theme), [theme]);

@@ -293,7 +293,7 @@ function highlightOf(page) {
   });
 }
 
-/** 换一档界面灰度，等画布画完。 */
+/** 换一档界面颜色，等画布画完。 */
 async function useTheme(page, theme) {
   await page.evaluate((name) => window.__magpdf.store.getState().previewTheme(name), theme);
   await canvasIdle(page);
@@ -547,7 +547,7 @@ try {
     '提取印章不改文档',
   );
 
-  // 两档界面灰度的面板：悬停在段落第一行上露出「复制整段」，给一行标上把握不大的字看点线
+  // 两档界面颜色的面板：悬停在段落第一行上露出「复制整段」，给一行标上把握不大的字看点线
   await page.evaluate(() => {
     const store = window.__magpdf.store;
     const id = store.getState().activeDocumentId;

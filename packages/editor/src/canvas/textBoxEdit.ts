@@ -180,10 +180,10 @@ export class TextBoxField {
     }
     this.current.style.textAlign = format.align;
     this.current.style.color = format.color ?? '';
-    this.current.classList.toggle(
-      'mg-canvas-text-paper',
-      format.color !== undefined && isDarkColor(format.color),
-    );
+    // 深色的字配白底；浅色的字在“白”这一档的白底上看不见，另配深底（样式表按深浅取）
+    const dark = format.color !== undefined && isDarkColor(format.color);
+    this.current.classList.toggle('mg-canvas-text-paper', dark);
+    this.current.classList.toggle('mg-canvas-text-light-ink', format.color !== undefined && !dark);
   }
 
   /**

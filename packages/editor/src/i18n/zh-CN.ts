@@ -340,8 +340,14 @@ export const zhCN = {
     unit: '单位',
     units: { mm: '毫米（mm）', pt: '点（pt）', px: '像素（px，1/96 英寸）' },
     startPage: '没有打开文档时显示启动页',
-    theme: '界面灰度',
-    themes: { 'dark-1': '最深', 'dark-2': '深（默认）', 'dark-3': '中', 'dark-4': '浅' },
+    theme: '界面颜色',
+    themes: {
+      'dark-1': '最深',
+      'dark-2': '深（默认）',
+      'dark-3': '中灰',
+      'dark-4': '浅灰',
+      light: '白',
+    },
     themeHint: '点一下整个界面马上换过来看；点“确定”保存，点“取消”换回去。',
     /** “打印”页：记着偏移、纸张的打印机，改动马上生效 */
     printers: {
