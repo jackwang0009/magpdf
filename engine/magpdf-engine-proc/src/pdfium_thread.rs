@@ -635,6 +635,12 @@ pub enum Job {
         page_id: u32,
         reply: Reply<Vec<ObjectSummary>>,
     },
+    /// 一页上顶层文字对象的名字（`text.names`），连同读的时候的版本号。只读。
+    TextNames {
+        doc_id: u32,
+        page_id: u32,
+        reply: Reply<(u64, Vec<(ObjectId, String)>)>,
+    },
     HitTest {
         doc_id: u32,
         page_id: u32,
@@ -1124,6 +1130,20 @@ impl EngineHandle {
         page_id: u32,
     ) -> std::result::Result<Vec<ObjectSummary>, EngineError> {
         self.ask(|reply| Job::Objects {
+            doc_id,
+            page_id,
+            reply,
+        })
+        .await
+    }
+
+    /// 一页上顶层文字对象的名字：`(版本号, [(对象编号, 名字)])`，按层级从下到上。
+    pub async fn text_names(
+        &self,
+        doc_id: u32,
+        page_id: u32,
+    ) -> std::result::Result<(u64, Vec<(ObjectId, String)>), EngineError> {
+        self.ask(|reply| Job::TextNames {
             doc_id,
             page_id,
             reply,
@@ -2057,6 +2077,16 @@ impl PdfiumState {
                     self.page_of(doc_id, page_id)
                         .and_then(|(d, page)| Ok(d.session.objects(page)?)),
                 );
+            }
+            Job::TextNames {
+                doc_id,
+                page_id,
+                reply,
+            } => {
+                let _ = reply.send(self.page_of(doc_id, page_id).and_then(|(d, page)| {
+                    let names = d.session.text_names(page)?;
+                    Ok((d.session.version(), names))
+                }));
             }
             Job::HitTest {
                 doc_id,

@@ -275,7 +275,7 @@ describe('连添加都不行的页上画、放、拖', () => {
     }
   });
 
-  it('按住 Alt 拖着复制、“复制对象”、原有和新加的对象拖动都不做', () => {
+  it('按住 Alt 拖着复制、“创建副本”、原有和新加的对象拖动都不做', () => {
     const { controller, store, editor, pointer, status, clear, cursor } = mount();
     try {
       for (const [id, x] of [

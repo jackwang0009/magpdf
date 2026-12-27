@@ -285,7 +285,7 @@ async function borrowedForm() {
     async () => (await state(page)).selection[0]?.startsWith('p0-'),
     5_000,
   );
-  await refused(page, statuses, reason, '复制对象', () => page.keyboard.press('Control+j'));
+  await refused(page, statuses, reason, '创建副本', () => page.keyboard.press('Control+j'));
   await page.screenshot({ path: join(shots, 'read-only-page.png') });
 
   // 第 2 页照常画

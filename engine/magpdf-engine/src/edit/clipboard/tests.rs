@@ -504,7 +504,7 @@ fn duplicates_go_on_top_of_the_same_page_moved_by_the_offset() {
         assert_same(&shown(&session, 0), &want, "复制对象");
         let both: Vec<ObjectId> = originals.iter().chain(&new).copied().collect();
         assert_eq!(ids(&mut session, 0), both);
-        assert_eq!(last_label(&session), "复制 4 个对象");
+        assert_eq!(last_label(&session), "创建 4 个副本");
         assert_saved(lib, &session, 0, &want);
 
         session.undo().unwrap();

@@ -849,6 +849,22 @@ async fn handle_request(
                 .collect();
             Ok(Some(frame::response_ok(id, &page)))
         }
+        method::TEXT_NAMES => {
+            let p: messages::TextNamesParams = decode(params)?;
+            let (version, names) = engine
+                .engine
+                .text_names(p.doc_id, p.page_id)
+                .await
+                .map_err(map_engine_error)?;
+            let result = messages::TextNames {
+                version: wire_version(version),
+                names: names
+                    .into_iter()
+                    .map(|(object, text)| messages::TextName { id: object.0, text })
+                    .collect(),
+            };
+            Ok(Some(frame::response_ok(id, &result)))
+        }
         method::OBJ_HIT_TEST => {
             let p: ObjHitTestParams = decode(params)?;
             let mode = match p.mode {

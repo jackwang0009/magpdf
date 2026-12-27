@@ -2515,6 +2515,110 @@ async fn a_line_of_text_is_read_and_changed_as_one_over_the_pipe() {
     drop(engine);
 }
 
+/// 文字内容当名字（《接口协议》`text.names`）：提单样本上每个顶层文字对象一个名字、第一行的字；页脚内容组里的不给。
+/// 改字、撤销以后名字跟着变，版本号是读的时候的。页号、文档号不对时的错误码。
+#[tokio::test]
+async fn text_objects_are_named_by_their_first_line() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let doc_id = engine.open("freight-bl-composite.pdf").await;
+    let texts: Vec<u64> = engine
+        .objects(doc_id)
+        .await
+        .iter()
+        .filter(|o| o["kind"] == "text")
+        .map(|o| o["id"].as_u64().unwrap())
+        .collect();
+    let read = |names: &Value| -> Vec<(u64, String)> {
+        names["names"]
+            .as_array()
+            .expect("names")
+            .iter()
+            .map(|n| {
+                (
+                    n["id"].as_u64().unwrap(),
+                    n["text"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    let params = json!({ "docId": doc_id, "pageId": 0 });
+
+    let result = engine.call(method::TEXT_NAMES, params.clone()).await;
+    assert_eq!(result["version"], 0, "{result}");
+    let names = read(&result);
+    // 每个顶层文字对象一个名字，从下到上，和 obj.list 一样的编号
+    assert_eq!(
+        names.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        texts,
+        "{names:?}"
+    );
+    let has = |name: &str| names.iter().any(|(_, text)| text == name);
+    // TJ 调出来的字距算一个空格，往回调的不算；连着的空白收成一个，超过 40 个字的截断
+    for expected in [
+        "BILL OF LADING",
+        "BK SMP 000123",
+        "样本货物 测试用途",
+        "SHIPPER",
+        "SAMPLE Trading Co.",
+        "SAMPLE SHIPPING LINE - NOT NEGOTIABLE -",
+        "SAMPLE",
+    ] {
+        assert!(has(expected), "{expected}：{names:?}");
+    }
+    assert!(
+        !names.iter().any(|(_, text)| text.contains("page footer")),
+        "内容组里的字不给：{names:?}"
+    );
+
+    // 改字：名字跟着变，版本号是新的；撤销后回来
+    let (target, _) = names
+        .iter()
+        .find(|(_, text)| text == "SHIPPER")
+        .cloned()
+        .unwrap();
+    engine
+        .edit(
+            method::EDIT_SET_TEXT,
+            json!({ "docId": doc_id, "baseVersion": 0, "id": target, "text": "CONSIGNOR" }),
+        )
+        .await;
+    let result = engine.call(method::TEXT_NAMES, params.clone()).await;
+    assert_eq!(result["version"], 1, "{result}");
+    let names = read(&result);
+    assert_eq!(
+        names
+            .iter()
+            .find(|(id, _)| *id == target)
+            .map(|(_, t)| t.as_str()),
+        Some("CONSIGNOR"),
+        "{names:?}"
+    );
+    engine
+        .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+        .await;
+    let result = engine.call(method::TEXT_NAMES, params).await;
+    assert_eq!(result["version"], 2, "{result}");
+    assert!(read(&result).contains(&(target, "SHIPPER".to_owned())));
+
+    let missing = engine
+        .call_err(method::TEXT_NAMES, json!({ "docId": doc_id, "pageId": 5 }))
+        .await;
+    assert_eq!(
+        missing["code"],
+        ErrorCode::InvalidArgument.code(),
+        "{missing}"
+    );
+    let unknown = engine
+        .call_err(method::TEXT_NAMES, json!({ "docId": 999, "pageId": 0 }))
+        .await;
+    assert_eq!(
+        unknown["code"],
+        ErrorCode::InvalidArgument.code(),
+        "{unknown}"
+    );
+}
+
 /// 版本比软件新的组件（`comp.tooNew`、5002）、改字前问一声（`text.checkText`）、图层面板拖进拖出编组
 /// （`edit.regroup`）：参数、返回值、错误码经管道走一遍。
 #[tokio::test]
@@ -12340,7 +12444,8 @@ const WRITING_METHODS: [&str; 6] = [
 const OTHER_METHODS: &str = "session.hello session.ping session.shutdown session.configure doc.open \
     doc.createBlank doc.createBuiltin template.builtins template.inspect overlay.basePage \
     doc.createOverlay doc.close doc.unlock doc.snapshot obj.list obj.hitTest obj.get obj.imageCrop \
-    obj.imageSource obj.exportImage text.line text.checkText text.checkNumbers edit.transform \
+    obj.imageSource obj.exportImage text.line text.checkText text.checkNumbers text.names \
+    edit.transform \
     edit.transformEach \
     edit.setText edit.setTextFont edit.setStyle font.system font.document color.document \
     color.objects color.pick color.show edit.zOrder edit.delete clipboard.copy edit.paste \

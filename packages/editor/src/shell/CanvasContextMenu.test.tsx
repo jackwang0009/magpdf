@@ -78,7 +78,34 @@ const items = () => [
     '.mg-canvas-menu [role="menuitem"], .mg-canvas-menu [role="menuitemcheckbox"], .mg-canvas-menu [role="separator"]',
   ),
 ];
-const item = (label: string) => items().find((entry) => entry.textContent === label);
+/** 项上的字（不算右边的快捷键） */
+const labelOf = (entry: Element) =>
+  entry.querySelector('.mg-menu-label')?.textContent ?? entry.textContent;
+const item = (label: string) => items().find((entry) => labelOf(entry) === label);
+const openSubmenu = (label: string) => act(() => item(label)!.click());
+
+describe('画布右键菜单：光标下的对象', () => {
+  const box = { x: 0, y: 0, width: 60, height: 60 };
+  const long = '很长的名字'.repeat(10);
+  const shape = (id: string, extra: Partial<PageObject> = {}): PageObject => ({
+    id,
+    type: 'path',
+    name: id,
+    bbox: box,
+    ...extra,
+  });
+
+  it('悬停看得到完整的名字，锁着的再写“已锁定”', () => {
+    open(
+      { objects: ['p0-1', 'p0-2'] },
+      { objects: [shape('p0-1', { name: long }), shape('p0-2', { locked: true })] },
+    );
+    const rows = document.querySelectorAll<HTMLButtonElement>(
+      '.mg-canvas-menu-objects [role="menuitemcheckbox"]',
+    );
+    expect([...rows].map((row) => row.title)).toEqual([long, `p0-2（${t.layers.locked}）`]);
+  });
+});
 
 describe('画布右键菜单：页面属性', () => {
   it('点在空白处时排在最后、前面一条分隔线；点了打开信息面板、滚到“页面”，说点的那一页', () => {
@@ -202,9 +229,9 @@ describe('画布右键菜单：原位粘贴、旋转、拆开内容组、编辑�
     transformObjects: () => undefined,
   } as unknown as DocumentEditor;
   const button = (label: string) => item(label) as HTMLButtonElement | undefined;
-  const labels = () => items().map((entry) => entry.textContent);
+  const labels = () => items().map(labelOf);
 
-  it('粘贴后面是原位粘贴（灰不灰一样）；翻转后面是三个旋转，点了走对象菜单的命令', () => {
+  it('粘贴后面是原位粘贴（灰不灰一样）；“变换”里翻转后面是三个旋转，点了走对象菜单的命令', () => {
     const run: string[] = [];
     open(
       { blank: false },
@@ -213,8 +240,13 @@ describe('画布右键菜单：原位粘贴、旋转、拆开内容组、编辑�
     const all = labels();
     expect(all[all.indexOf(t.menuItems.paste) + 1]).toBe(t.menuItems.pasteInPlace);
     expect(button(t.menuItems.pasteInPlace)!.disabled).toBe(button(t.menuItems.paste)!.disabled);
-    const flip = all.indexOf(t.transform.flipVertical);
-    expect(all.slice(flip + 1, flip + 4)).toEqual([
+    expect(button(t.transform.rotateLeft)).toBeUndefined();
+    openSubmenu(t.transform.menu);
+    const sub = labels();
+    const flip = sub.indexOf(t.transform.flipVertical);
+    // 翻转和旋转之间隔一条分隔线
+    expect(sub.slice(flip + 1, flip + 5)).toEqual([
+      '',
       t.transform.rotateRight,
       t.transform.rotateLeft,
       t.transform.rotateHalf,
@@ -226,7 +258,7 @@ describe('画布右键菜单：原位粘贴、旋转、拆开内容组、编辑�
   it('空白处的菜单也有原位粘贴，没有别的几项', () => {
     open({ blank: true }, { editor });
     expect(button(t.menuItems.pasteInPlace)!.disabled).toBe(false);
-    expect(item(t.transform.rotateRight)).toBeUndefined();
+    expect(item(t.transform.menu)).toBeUndefined();
     expect(item(t.menuItems.editComponentParams)).toBeUndefined();
   });
 

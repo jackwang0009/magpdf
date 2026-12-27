@@ -201,7 +201,7 @@ async function openCanvasMenu(objects: readonly string[], pageIndex: number) {
 
 const canvasItem = (label: string) =>
   [...document.querySelectorAll<HTMLButtonElement>('.mg-canvas-menu [role="menuitem"]')].find(
-    (item) => item.textContent === label,
+    (item) => item.querySelector('.mg-menu-label')?.textContent === label,
   )!;
 
 const status = () => store.getState().statusMessage;
@@ -220,7 +220,7 @@ describe('外壳里连添加都不行的页', () => {
     expect(banners()).toEqual([FAKE_READ_ONLY_REASON]);
   });
 
-  it('当前页只能查看：编辑菜单的粘贴、对象菜单的复制对象灰着并写原因', async () => {
+  it('当前页只能查看：编辑菜单的粘贴、对象菜单的创建副本灰着并写原因', async () => {
     const { select } = await mount();
     await select('p0-4');
     for (const item of [t.menuItems.paste, t.menuItems.pasteInPlace]) {
@@ -242,7 +242,7 @@ describe('外壳里连添加都不行的页', () => {
     expect((await menuBarItem(t.menu.edit, t.menuItems.paste)).disabled).toBe(false);
   });
 
-  it('右键菜单：这一页的粘贴、复制对象灰着写原因，别的页照常', async () => {
+  it('右键菜单：这一页的粘贴、创建副本灰着写原因，别的页照常', async () => {
     const { select } = await mount();
     await select('p0-4');
     await openCanvasMenu(['p0-4'], 0);

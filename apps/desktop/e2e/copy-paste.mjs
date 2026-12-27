@@ -1,5 +1,5 @@
 /**
- * 复制、粘贴、剪切、复制对象、画布右键菜单（《交互设计》2.2、7）：从界面走一遍。
+ * 复制、粘贴、剪切、创建副本、画布右键菜单（《交互设计》2.2、7）：从界面走一遍。
  *
  * 打开提单样本的一份拷贝（300×440 pt）和另一份单证样本：
  *   点选发货人那一行字、按着 Shift 点右上角的蓝色标志块 → 复制 → 粘贴两次（一次比一次往右下多挪 5 mm）
@@ -325,7 +325,7 @@ try {
   // 6. Ctrl+J：再复制一份，往右下挪 3 mm
   await page.keyboard.press('Control+j');
   await placed(page, [dragged.id], 1);
-  await editSettled(page, 5, '复制对象');
+  await editSettled(page, 5, '创建副本');
   const [again] = await chosen(page);
   assert.ok(moved(again.bbox, dragged.bbox, 3 * MM, 3 * MM), `Ctrl+J：${JSON.stringify(again)}`);
 

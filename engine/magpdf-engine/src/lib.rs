@@ -43,6 +43,7 @@ mod text_component;
 mod text_font_tests;
 #[cfg(test)]
 mod text_line_tests;
+pub mod text_names;
 #[cfg(test)]
 mod text_spacing_tests;
 mod text_stamp;

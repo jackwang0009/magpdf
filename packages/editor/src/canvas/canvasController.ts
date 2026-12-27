@@ -655,7 +655,7 @@ export class CanvasController {
     cutObjects(this.store, this.documentId, this.selected(), this.editor, write);
   }
 
-  /** 在同一页上复制一份选中的对象（“复制对象”，Ctrl+J）。 */
+  /** 在同一页上复制一份选中的对象（“创建副本”，Ctrl+J）。 */
   duplicateSelection(): void {
     if (this.transforming) return;
     this.commitTextEdit();

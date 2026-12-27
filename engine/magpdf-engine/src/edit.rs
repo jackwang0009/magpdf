@@ -983,6 +983,23 @@ impl<'lib> Session<'lib> {
         Ok(())
     }
 
+    /// 一页上顶层文字对象的名字（[`crate::text_names`]），按层级从下到上；编号和 [`Self::objects`] 列的一样。
+    pub fn text_names(&mut self, page: usize) -> Result<Vec<(ObjectId, String)>> {
+        self.doc.release_pages(KEPT_PAGES);
+        let page_obj = self.doc.keep_page(page)?;
+        let names = crate::text_names::text_names(&page_obj)?;
+        let ids = page_ids(
+            &mut self.ids,
+            &mut self.next_id,
+            page,
+            page_obj.object_count(),
+        );
+        Ok(names
+            .into_iter()
+            .filter_map(|(z, name)| ids.get(z).map(|&id| (id, name)))
+            .collect())
+    }
+
     /// 一页上的全部对象，按层级从下到上。
     pub fn objects(&mut self, page: usize) -> Result<Vec<ObjectSummary>> {
         self.doc.release_pages(KEPT_PAGES);

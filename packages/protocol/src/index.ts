@@ -30,6 +30,7 @@ export {
   SEAM_SEAL_MAX_PAGES,
   TRANSFORM_ITEMS_MAX,
   TAB_ORDER_MAX,
+  TEXT_NAME_MAX_CHARS,
 } from './generated/constants';
 export type * from './messages';
 // 组件参数定义（《组件参数定义》），由 `cargo test -p magpdf-components` 生成

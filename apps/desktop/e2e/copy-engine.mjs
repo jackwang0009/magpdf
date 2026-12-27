@@ -223,7 +223,7 @@ async function copyAndSave(page) {
     page,
     'edit.duplicate',
     { ids: moved.ids, offset: OFFSET },
-    '复制对象',
+    '创建副本',
   );
   const there = boxAt(AT);
   const left = boxAt([AT[0] + OFFSET[0], AT[1] + OFFSET[1]]);

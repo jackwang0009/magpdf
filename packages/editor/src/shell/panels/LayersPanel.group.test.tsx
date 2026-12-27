@@ -268,7 +268,7 @@ describe('图层面板：组行的开关和右键菜单', () => {
     });
     const menuItem = (label: string) =>
       [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(
-        (each) => each.textContent === label,
+        (each) => each.querySelector('.mg-menu-label')?.textContent === label,
       )!;
     expect(menuItem(t.menuItems.group).disabled).toBe(true);
     expect(menuItem(t.menuItems.group).title).toBe(t.grouping.onlyOne);

@@ -237,7 +237,7 @@ export function duplicateObjects(
     return;
   }
   editor.duplicateObjects(ids, offset, {
-    done: ({ count }) => say(store, t.clipboard.copied, count),
+    done: ({ count }) => say(store, t.clipboard.duplicated, count),
     failed: (message) => {
       warn(store, message);
       failed?.();

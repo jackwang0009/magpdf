@@ -2178,6 +2178,7 @@ mod tests {
             "edit.setTextFont",
             "text.line",
             "text.checkNumbers",
+            "text.names",
             "barcode.read",
             "comp.dissolve",
             "comp.placeSeamSeal",

@@ -9,6 +9,9 @@
  * 标签页留在 React 树里（只摘掉它的 DOM），所以收起的图层面板每次也照样重画，只是不排版、不绘制。开着减收起量到的是排版、绘制那一份；
  * 重画（脚本）那一份两种状态里都有，要看总数就看“开着”那一栏。
  *
+ * 行上写的是文字内容（`text.names`），顺带量一次读五千个名字要多久（从界面发出到收到，含传过来），和列表从头滚到底
+ * 每一步花多久。改之前的程序没有这个方法，行上写“文字 N”，脚本照样能跑（前后对比用）。
+ *
  * 另外守一件事：屏外的行不排版（样式表里 `content-visibility: auto`），键盘照常能用。五千行的列表里把焦点放到屏外的最后一行，
  * 按 Shift+Tab 往回走到倒数第 41 行，那一行要被排版出来、滚进视野，按回车选中它。焦点环的截图存到 tests/out/e2e/layers-focus-ring.png，
  * 焦点环要完整（不被行的绘制范围裁掉），这一条要看图。
@@ -36,6 +39,8 @@ import {
   cleanUp,
   connect,
   editSettled,
+  engineDoc,
+  engineTry,
   installEditTimer,
   launchApp,
   parkMouse,
@@ -146,6 +151,30 @@ try {
   );
   const textIds = await textObjectIds();
   await installEditTimer(page, 'Arrow');
+
+  // 引擎认得 text.names 时行上写文字内容，读五次记时间
+  const engineInfo = await engineDoc(page);
+  const namesParams = { docId: engineInfo.docId, pageId: engineInfo.pageIds[0] };
+  const named = !(await engineTry(page, 'text.names', namesParams)).err;
+  let namesMs = null;
+  if (named) {
+    const samples = [];
+    for (let i = 0; i < 5; i++) {
+      const { ms, count } = await page.evaluate(async (params) => {
+        const started = performance.now();
+        const found = await window.__TAURI_INTERNALS__.invoke('engine_request', {
+          method: 'text.names',
+          params,
+        });
+        return { ms: performance.now() - started, count: found.names.length };
+      }, namesParams);
+      assert.equal(count, ROWS * WORDS, '每个词一个名字');
+      samples.push(ms);
+    }
+    namesMs = summarize(samples);
+  }
+  /** 从下往上第 `i` 个对象行上应当写的字 */
+  const expectedName = (i, object) => (named ? `w${String(i).padStart(4, '0')}` : object);
 
   /** 在页面里换选中的对象，等到下一帧画完（两个 requestAnimationFrame）；返回墙钟毫秒数。 */
   const select = (id) =>
@@ -310,6 +339,16 @@ try {
     const back = 40;
     await showTab('图层');
     await waitFor('图层面板画满五千行', async () => (await rows()) === ROWS * WORDS, 30_000);
+    if (named) {
+      // 最上面一行是最后画的那个词
+      await waitFor(
+        '名字读到了',
+        async () =>
+          (await page.locator('.mg-layer-row .mg-layer-name').first().textContent()) ===
+          expectedName(ROWS * WORDS - 1),
+        10_000,
+      );
+    }
     await page.locator('.mg-layer-row').last().locator('button.mg-layer').focus();
     // 沿途记下焦点在哪，出了错好看它是从哪一步偏的
     const trail = [];
@@ -362,22 +401,49 @@ try {
         height: height + 16,
       },
     });
+    // 从下往上第 `back` 个对象
+    const object = await page.evaluate((back) => {
+      const state = window.__magpdf.store.getState();
+      return state.documents[state.activeDocumentId].snapshot.pages[0].objects[back];
+    }, back);
+    assert.equal(focused.name, expectedName(back, object.name), '那一行写的字');
     await page.keyboard.press('Enter');
     await waitFor(
       '回车选中了那一行的对象',
       () =>
-        page.evaluate((name) => {
+        page.evaluate((id) => {
           const state = window.__magpdf.store.getState();
           const doc = state.documents[state.activeDocumentId];
-          const objects = doc.snapshot.pages[0].objects;
-          return (
-            doc.selection.length === 1 &&
-            objects.find((o) => o.id === doc.selection[0])?.name === name
-          );
-        }, focused.name),
+          return doc.selection.length === 1 && doc.selection[0] === id;
+        }, object.id),
       5_000,
     );
     return focused.name;
+  };
+
+  /** 图层列表从头滚到底分 `rounds` 步，每步等两帧画完：墙钟和主线程时间（毫秒） */
+  const scrollCost = async () => {
+    const samples = [];
+    for (let i = 0; i < rounds; i++) {
+      const before = await metrics();
+      const wall = await page.evaluate(
+        async ([i, rounds]) => {
+          const scroller = document.querySelector('.mg-layers').closest('.mg-panel-body');
+          const started = performance.now();
+          scroller.scrollTop = ((i + 1) / rounds) * (scroller.scrollHeight - scroller.clientHeight);
+          await new Promise((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(resolve)),
+          );
+          return performance.now() - started;
+        },
+        [i, rounds],
+      );
+      const after = await metrics();
+      samples.push({ wall, task: (after.task - before.task) * 1000 });
+      await sleep(30);
+    }
+    const column = (key) => summarize(samples.map((sample) => sample[key]));
+    return { wallMs: column('wall'), mainThreadMs: column('task') };
   };
 
   // 默认的版面：图层面板开着，五千个对象它列五千行
@@ -406,6 +472,7 @@ try {
     const warm = await selectionCost('预热');
     const selectionWith = await selectionCost('图层面板开着');
     const nudgeWith = await nudges(rounds);
+    const scroll = await scrollCost();
 
     // 收起：切到“页面”标签
     await showTab('页面');
@@ -428,6 +495,8 @@ try {
     const result = {
       objects: ROWS * WORDS,
       rounds,
+      namesMs,
+      scroll,
       selection: { with: selectionWith, without: selectionWithout, panelCost },
       nudge: { with: nudgeWith, without: nudgeWithout },
       warm: warm.mainThreadMs,

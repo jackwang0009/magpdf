@@ -190,7 +190,10 @@ const menuItems = () => [
     '[role="menuitem"], [role="menuitemcheckbox"]',
   ) ?? []),
 ];
-const menuItem = (label: string) => menuItems().find((item) => item.textContent === label)!;
+/** 项上的字（不算右边的快捷键） */
+const labelOf = (item: Element) =>
+  item.querySelector('.mg-menu-label')?.textContent ?? item.textContent;
+const menuItem = (label: string) => menuItems().find((item) => labelOf(item) === label)!;
 
 async function openCanvasMenu(objects: readonly string[], blank = false) {
   await act(async () =>
@@ -400,7 +403,7 @@ describe('画布右键菜单', () => {
     expect(canvasMenu()).toBeNull();
   });
 
-  it('对象上：剪切、复制、粘贴、复制对象、删除、隐藏、排列；粘贴放在点的地方', async () => {
+  it('对象上：剪切、复制、粘贴、创建副本、删除、隐藏、排列；粘贴放在点的地方', async () => {
     const { engine, select } = await mount();
     stubCopyCommand();
     await select('p0-1');
@@ -412,12 +415,14 @@ describe('画布右键菜单', () => {
       t.menuItems.duplicate,
       t.menuItems.delete,
       t.layers.hide,
-      t.menuItems.bringToFront,
-      t.menuItems.sendToBack,
+      t.menuItems.arrangeMenu,
       t.menuItems.exportImages,
     ]) {
       expect(menuItem(label), label).toBeDefined();
     }
+    await act(async () => menuItem(t.menuItems.arrangeMenu).click());
+    expect(menuItem(t.menuItems.bringToFront)).toBeDefined();
+    expect(menuItem(t.menuItems.sendToBack)).toBeDefined();
     await act(async () => menuItem(t.menuItems.copy).click());
     await settle();
     await openCanvasMenu(['p0-1']);
@@ -449,7 +454,7 @@ describe('画布右键菜单', () => {
   it('空白处只有粘贴、原位粘贴、全选、参考线的两项和页面属性', async () => {
     const { selection } = await mount();
     await openCanvasMenu([], true);
-    expect(menuItems().map((item) => item.textContent)).toEqual([
+    expect(menuItems().map(labelOf)).toEqual([
       t.menuItems.paste,
       t.menuItems.pasteInPlace,
       t.menuItems.selectAll,

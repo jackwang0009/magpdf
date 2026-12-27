@@ -661,30 +661,59 @@ try {
           }
         : {}),
     };
+    const MENU_ITEMS = '[role=menu] [role^=menuitem]';
+    const SUB_ITEMS = '.mg-submenu-flyout [role^=menuitem]';
+    const listItems = (selector) =>
+      page.evaluate(
+        (selector) =>
+          [...document.querySelectorAll(selector)].map((b, i) => ({
+            i,
+            label: b.querySelector('.mg-menu-label')?.textContent ?? b.textContent,
+            sub: b.getAttribute('aria-haspopup') === 'menu',
+            disabled: b.disabled || b.getAttribute('aria-disabled') === 'true',
+            title: b.title,
+          })),
+        selector,
+      );
     for (const [where, open] of Object.entries(openers)) {
       await open();
       await sleep(200);
-      const items = await page.evaluate(() =>
-        [...document.querySelectorAll('[role=menu] [role^=menuitem]')].map((b, i) => ({
-          i,
-          label: b.textContent,
-          disabled: b.disabled || b.getAttribute('aria-disabled') === 'true',
-          title: b.title,
-        })),
-      );
+      const items = await listItems(MENU_ITEMS);
       if (!items.length) problems.push(`${where}：没有出菜单`);
       await reset();
+      /** 开菜单，再点第 `i` 项 */
+      const click = async (i) => {
+        await open();
+        await sleep(150);
+        await page.locator(MENU_ITEMS).nth(i).click({ timeout: 2000 });
+      };
       for (const item of items) {
         if (item.disabled) {
           rows.push({ where, label: item.label, disabled: true, title: item.title });
           continue;
         }
-        await probe(where, item.label, async () => {
-          await open();
-          await sleep(150);
-          await page.locator('[role=menu] [role^=menuitem]').nth(item.i).click({ timeout: 2000 });
-        });
+        if (!item.sub) {
+          await probe(where, item.label, () => click(item.i));
+          await reset();
+          continue;
+        }
+        // 下一级：点开父项，里面的每一项都点一遍
+        await click(item.i);
+        const children = await listItems(SUB_ITEMS);
+        const at = `${where} > ${item.label}`;
+        if (!children.length) problems.push(`${at}：没有展开下一级`);
         await reset();
+        for (const child of children) {
+          if (child.disabled) {
+            rows.push({ where: at, label: child.label, disabled: true, title: child.title });
+            continue;
+          }
+          await probe(at, child.label, async () => {
+            await click(item.i);
+            await page.locator(SUB_ITEMS).nth(child.i).click({ timeout: 2000 });
+          });
+          await reset();
+        }
       }
     }
   }

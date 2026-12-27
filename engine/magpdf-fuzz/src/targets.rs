@@ -479,6 +479,7 @@ pub fn ipc_message(data: &[u8]) {
         m::ObjHitTestParams,
         m::EditSetTextParams,
         m::TextLineParams,
+        m::TextNamesParams,
         m::EditTransformParams,
         m::EditSetStyleParams,
         m::EditZOrderParams,

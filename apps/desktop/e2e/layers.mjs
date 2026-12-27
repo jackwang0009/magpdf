@@ -164,10 +164,14 @@ try {
   const search = page.locator('.mg-layers-panel .mg-panel-search-input');
   await search.fill('文字');
   const textRows = await page.locator('.mg-layer-name').allTextContents();
-  assert.ok(
-    textRows.length > 0 && textRows.every((name) => name.startsWith('文字')),
-    `只剩文字：${textRows}`,
-  );
+  // 按种类名也筛得到。文字对象这一行写的是内容、不再以“文字”开头，按个数对
+  const textCount = await page.evaluate(() => {
+    const state = window.__magpdf.store.getState();
+    const { objects } = state.documents[state.activeDocumentId].snapshot.pages[0];
+    return objects.filter((o) => o.type === 'text').length;
+  });
+  assert.ok(textCount > 0 && !textRows.includes(square.name), `方块要筛掉：${textRows}`);
+  assert.equal(textRows.length, textCount, `只剩文字：${textRows}`);
   await search.fill('');
 
   // 5. 显示、锁定：隐藏只在本次会话有效，文档版本号不变，那一块画的是白底、点不中；锁定存进文件，算一步修改，
@@ -235,7 +239,7 @@ try {
   await page.waitForFunction(() => window.__magpdf.store.getState().activeTool === 'text');
   await layerRow('Code 128').locator('button.mg-layer').click({ button: 'right' });
   const layerMenu = page.getByRole('menu', { name: /Code 128/ });
-  await layerMenu.getByRole('menuitem', { name: '删除', exact: true }).click();
+  await layerMenu.getByText('删除', { exact: true }).click();
   await editSettled(page, 11, '右键删除条码');
   assert.deepEqual(
     await order(page),

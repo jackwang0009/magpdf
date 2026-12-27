@@ -132,6 +132,8 @@ import type {
   TextCheckTextResult,
   TextLineParams,
   TextLineResult,
+  TextNames,
+  TextNamesParams,
   TransformItem,
   TransformLabel,
   WrongNumbers,
@@ -3213,6 +3215,7 @@ export class EngineSession implements EditorHost {
       },
       readBarcode: (objectId) => this.readBarcode(id, objectId),
       checkNumbers: (page) => this.checkNumbers(id, page),
+      textNames: (page) => this.textNames(id, page),
       setClip: (objectIds, shape, feedback) => {
         const document = this.documents.get(id);
         if (!document) feedback?.failed(t.host.cannotEdit);
@@ -4003,6 +4006,26 @@ export class EngineSession implements EditorHost {
       ...this.hiddenParam(documentId),
     };
     return this.askOptional<WrongNumbers>(METHOD.TEXT_CHECK_NUMBERS, params);
+  }
+
+  /** 一页文字对象的名字（`text.names`），对象编号换成界面里的 id。页序号的换法同 {@link checkNumbers}。 */
+  private async textNames(
+    documentId: string,
+    index: number,
+  ): Promise<ReadonlyMap<string, string> | null> {
+    const document = this.documents.get(documentId);
+    if (!document) throw new Error(t.fonts.documentGone);
+    if (this.missingMethods.has(METHOD.TEXT_NAMES)) return null;
+    const page = document.pages[index];
+    if (!page) throw new Error(t.fonts.pagesGone);
+    const docId = await this.idleDocId(documentId, document);
+    if (!document.pages.includes(page)) throw new Error(t.fonts.pagesGone);
+    const params: TextNamesParams = { docId, pageId: page.pageId };
+    const result = await this.askOptional<TextNames>(METHOD.TEXT_NAMES, params);
+    if (!result) return null;
+    // 问的时候页面可能挪过位置
+    const now = document.pages.indexOf(page);
+    return new Map(result.names.map(({ id, text }) => [objectId(now, id), text]));
   }
 
   // ---------- 颜色（颜色面板、吸管） ----------

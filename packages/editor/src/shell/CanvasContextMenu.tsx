@@ -1,6 +1,7 @@
 /**
  * 画布的右键菜单（《交互设计》7）。最上面是光标下的全部对象（从上到下，点一个就选中它，按着 Shift 加选、减选），
- * 下面是对选中对象能做的事；点在空白处是“粘贴”“原位粘贴”“全选”和参考线的两个开关。菜单长，窗口矮时自己滚。
+ * 下面是对选中对象能做的事，变换、排列、剪切路径收进下一级；点在空白处是“粘贴”“原位粘贴”“全选”和参考线的两个开关。
+ * 有快捷键的项右边写着现在的键。菜单长，窗口矮时自己滚。
  */
 import { layerLabel } from '../document/objectLabel';
 import type { DocumentEditor } from '../document/documentEditor';
@@ -38,9 +39,11 @@ import {
 import { regenerateComponent, regenerateOffer } from '../store/regenerate';
 import { moveReason } from '../store/transformLimits';
 import type { CommandId } from '../tools/shortcuts';
+import { keyHint } from '../tools/userShortcuts';
 import type { PanelId } from '../workspace/workspaceTypes';
-import { ContextMenu, ContextMenuItem } from './panels/ContextMenu';
+import { ContextMenu, ContextMenuItem, ContextSubmenu } from './panels/ContextMenu';
 import { objectTypeIcons } from './panels/objectTypeIcons';
+import { useTextNames } from './textNames';
 
 export interface CanvasContextMenuProps {
   readonly store: EditorStore;
@@ -91,6 +94,17 @@ export function CanvasContextMenu({
     return found ? [found.object] : [];
   });
   const image = menu.blank ? null : selectedImage(doc);
+  // 光标下的对象都在同一页上
+  const underPage = under.length > 0 ? findObject(doc, under[0]!.id)?.page : undefined;
+  const textOf = useTextNames(
+    doc,
+    underPage === undefined ? undefined : doc.snapshot.pages[underPage],
+    editor,
+    true,
+  );
+  const shortcuts = store.getState().shortcutMap;
+  /** 现在的快捷键，写在项的右边 */
+  const key = (id: CommandId) => keyHint(shortcuts, id, '{key}') || undefined;
 
   const close = () => store.getState().setCanvasMenu(null);
   const act = (action: () => void) => () => {
@@ -142,12 +156,14 @@ export function CanvasContextMenu({
       <>
         <ContextMenuItem
           label={t.menuItems.group}
+          shortcut={key('object.group')}
           disabled={group !== null}
           title={group ?? undefined}
           onSelect={command('object.group')}
         />
         <ContextMenuItem
           label={t.menuItems.ungroup}
+          shortcut={key('object.ungroup')}
           disabled={ungroup !== null}
           title={ungroup ?? undefined}
           onSelect={command('object.ungroup')}
@@ -177,6 +193,7 @@ export function CanvasContextMenu({
     return (
       <ContextMenuItem
         label={t.menuItems.dissolve}
+        shortcut={key('object.dissolve')}
         disabled={reason !== ''}
         title={reason || undefined}
         onSelect={command('object.dissolve')}
@@ -191,6 +208,7 @@ export function CanvasContextMenu({
     return (
       <ContextMenuItem
         label={t.menuItems.explodeForm}
+        shortcut={key('object.explodeForm')}
         disabled={!canExplodeForm(doc, only.id, editor)}
         title={modifyBlocked ?? undefined}
         onSelect={command('object.explodeForm')}
@@ -239,6 +257,7 @@ export function CanvasContextMenu({
     return (
       <ContextMenuItem
         label={offer.restore ? t.menuItems.restorePrint : t.menuItems.setNoPrint}
+        shortcut={key('object.togglePrint')}
         disabled={offer.blocked !== null}
         title={offer.blocked ?? undefined}
         onSelect={command('object.togglePrint')}
@@ -246,46 +265,45 @@ export function CanvasContextMenu({
     );
   };
 
-  /** 自由变换、翻转（和对象菜单一样，做不了时灰着写原因） */
+  /** 自由变换、翻转、旋转（和对象菜单一样，做不了时灰着写原因） */
   const transformItems = () => {
     const free = selection.length > 0 ? moveReason(doc, selection) : t.transform.nothingSelected;
     const flip = flipReason(doc, editor !== undefined);
     // 旋转和对象菜单同一套原因（自由变换中这个菜单不弹）
     const turn = turnReason(doc, editor !== undefined);
+    const flips = [
+      ['object.flipHorizontal', t.transform.flipHorizontal],
+      ['object.flipVertical', t.transform.flipVertical],
+    ] as const;
     const turns = [
       ['object.rotateRight', t.transform.rotateRight],
       ['object.rotateLeft', t.transform.rotateLeft],
       ['object.rotateHalf', t.transform.rotateHalf],
     ] as const;
+    const items = (list: typeof flips | typeof turns, reason: string | null) =>
+      list.map(([id, label]) => (
+        <ContextMenuItem
+          key={id}
+          label={label}
+          shortcut={key(id)}
+          disabled={reason !== null}
+          title={reason ?? undefined}
+          onSelect={command(id)}
+        />
+      ));
     return (
       <>
         <ContextMenuItem
           label={t.menuItems.freeTransform}
+          shortcut={key('object.freeTransform')}
           disabled={free !== null}
           title={free ?? undefined}
           onSelect={command('object.freeTransform')}
         />
-        <ContextMenuItem
-          label={t.transform.flipHorizontal}
-          disabled={flip !== null}
-          title={flip ?? undefined}
-          onSelect={command('object.flipHorizontal')}
-        />
-        <ContextMenuItem
-          label={t.transform.flipVertical}
-          disabled={flip !== null}
-          title={flip ?? undefined}
-          onSelect={command('object.flipVertical')}
-        />
-        {turns.map(([id, label]) => (
-          <ContextMenuItem
-            key={id}
-            label={label}
-            disabled={turn !== null}
-            title={turn ?? undefined}
-            onSelect={command(id)}
-          />
-        ))}
+        <Separator />
+        {items(flips, flip)}
+        <Separator />
+        {items(turns, turn)}
       </>
     );
   };
@@ -296,12 +314,14 @@ export function CanvasContextMenu({
     <>
       <ContextMenuItem
         label={t.menuItems.paste}
+        shortcut={key('edit.paste')}
         disabled={!editor?.pasteObjects || pasteBlocked !== null}
         title={pasteBlocked ?? undefined}
         onSelect={act(() => paste(menu.at, 'auto'))}
       />
       <ContextMenuItem
         label={t.menuItems.pasteInPlace}
+        shortcut={key('edit.pasteInPlace')}
         disabled={!editor?.pasteObjects || pasteBlocked !== null}
         title={pasteBlocked ?? undefined}
         onSelect={act(() => paste(menu.at, 'inPlace'))}
@@ -317,12 +337,14 @@ export function CanvasContextMenu({
       <>
         <ContextMenuItem
           label={t.menuItems.cut}
+          shortcut={key('edit.cut')}
           disabled={cut !== null}
           title={cut || undefined}
           onSelect={command('edit.cut')}
         />
         <ContextMenuItem
           label={t.menuItems.copy}
+          shortcut={key('edit.copy')}
           disabled={copy !== null}
           title={copy || undefined}
           onSelect={command('edit.copy')}
@@ -330,12 +352,14 @@ export function CanvasContextMenu({
         {pasteItem}
         <ContextMenuItem
           label={t.menuItems.duplicate}
+          shortcut={key('object.duplicate')}
           disabled={duplicate !== null}
           title={duplicate || undefined}
           onSelect={command('object.duplicate')}
         />
         <ContextMenuItem
           label={t.menuItems.delete}
+          shortcut={key('edit.delete')}
           disabled={deleteReason !== null}
           title={deleteReason || undefined}
           onSelect={command('edit.delete')}
@@ -344,9 +368,45 @@ export function CanvasContextMenu({
     );
   };
 
-  const objectItems = () => {
-    const clip = selection.length > 0 ? planClip(doc, selection, editor) : null;
-    const release = selection.length > 0 ? planRelease(doc, selection, editor) : null;
+  /** 排列：层级四项 */
+  const arrangeItems = () =>
+    ARRANGE.map(([id, label]) => (
+      <ContextMenuItem
+        key={id}
+        label={label}
+        shortcut={key(id)}
+        disabled={!arrangeable}
+        title={modifyBlocked ?? undefined}
+        onSelect={command(id)}
+      />
+    ));
+
+  /** 剪切路径：用最上面的形状剪切、去掉剪切 */
+  const clipItems = () => {
+    const clip = planClip(doc, selection, editor);
+    const release = planRelease(doc, selection, editor);
+    return (
+      <>
+        <ContextMenuItem
+          label={t.menuItems.clipWithShape}
+          shortcut={key('object.clipWithShape')}
+          disabled={!clip.ok}
+          title={clip.ok ? undefined : clip.reason}
+          onSelect={command('object.clipWithShape')}
+        />
+        <ContextMenuItem
+          label={t.menuItems.releaseClip}
+          shortcut={key('object.releaseClip')}
+          disabled={!release.ok}
+          title={release.ok ? undefined : release.reason}
+          onSelect={command('object.releaseClip')}
+        />
+      </>
+    );
+  };
+
+  /** 对着一张图时的裁剪、替换、导出原图，和导出为图片 */
+  const imageItems = () => {
     const editable = image !== null && canEditImage(doc, image.id, editor);
     // 导出原图是只读的：锁定的图照样能导出，只有骑缝章的分片、没有这条路时灰着
     const originalBlocked = image
@@ -358,18 +418,21 @@ export function CanvasContextMenu({
           <>
             <ContextMenuItem
               label={t.menuItems.cropImage}
+              shortcut={key('object.cropImage')}
               disabled={!editable}
               title={modifyBlocked ?? undefined}
               onSelect={command('object.cropImage')}
             />
             <ContextMenuItem
               label={t.menuItems.replaceImage}
+              shortcut={key('object.replaceImage')}
               disabled={!editable}
               title={modifyBlocked ?? undefined}
               onSelect={command('object.replaceImage')}
             />
             <ContextMenuItem
               label={t.menuItems.exportOriginal}
+              shortcut={key('object.exportOriginal')}
               disabled={originalBlocked !== null}
               title={originalBlocked ?? exportOriginalNote(image)}
               onSelect={command('object.exportOriginal')}
@@ -378,25 +441,10 @@ export function CanvasContextMenu({
         ) : null}
         <ContextMenuItem
           label={t.menuItems.exportImages}
+          shortcut={key('object.exportImages')}
           disabled={!canExport || !editor || !exportableSelection(doc, selection)}
           onSelect={command('object.exportImages')}
         />
-        {clip && release ? (
-          <>
-            <ContextMenuItem
-              label={t.menuItems.clipWithShape}
-              disabled={!clip.ok}
-              title={clip.ok ? undefined : clip.reason}
-              onSelect={command('object.clipWithShape')}
-            />
-            <ContextMenuItem
-              label={t.menuItems.releaseClip}
-              disabled={!release.ok}
-              title={release.ok ? undefined : release.reason}
-              onSelect={command('object.releaseClip')}
-            />
-          </>
-        ) : null}
       </>
     );
   };
@@ -420,18 +468,22 @@ export function CanvasContextMenu({
       {under.length > 0 ? (
         <>
           <div className="mg-canvas-menu-objects" role="group" aria-label={t.canvas.objectsHere}>
-            {under.map((object) => (
-              <ContextMenuItem
-                key={object.id}
-                icon={objectTypeIcons[object.type]}
-                label={layerLabel(object)}
-                checked={selected.has(object.id)}
-                disabled={isLocked(object)}
-                title={isLocked(object) ? t.layers.locked : undefined}
-                onSelect={(event) => select(object.id, event.shiftKey)}
-                onActive={(active) => highlight(object.id, active)}
-              />
-            ))}
+            {under.map((object) => {
+              const label = layerLabel(object, textOf(object));
+              return (
+                <ContextMenuItem
+                  key={object.id}
+                  icon={objectTypeIcons[object.type]}
+                  label={label}
+                  checked={selected.has(object.id)}
+                  disabled={isLocked(object)}
+                  // 名字放不下时末尾省略号，悬停看全部
+                  title={isLocked(object) ? `${label}（${t.layers.locked}）` : label}
+                  onSelect={(event) => select(object.id, event.shiftKey)}
+                  onActive={(active) => highlight(object.id, active)}
+                />
+              );
+            })}
           </div>
           <Separator />
         </>
@@ -439,15 +491,21 @@ export function CanvasContextMenu({
       {menu.blank ? (
         <>
           {pasteItem}
-          <ContextMenuItem label={t.menuItems.selectAll} onSelect={command('edit.selectAll')} />
+          <ContextMenuItem
+            label={t.menuItems.selectAll}
+            shortcut={key('edit.selectAll')}
+            onSelect={command('edit.selectAll')}
+          />
           <Separator />
           <ContextMenuItem
             label={t.menuItems.showGuides}
+            shortcut={key('view.toggleGuides')}
             checked={store.getState().viewAids.showGuides}
             onSelect={command('view.toggleGuides')}
           />
           <ContextMenuItem
             label={t.menuItems.lockGuides}
+            shortcut={key('view.lockGuides')}
             checked={store.getState().guidesLocked}
             onSelect={command('view.lockGuides')}
           />
@@ -472,19 +530,11 @@ export function CanvasContextMenu({
           {regenerateItem()}
           {dissolveItem()}
           <Separator />
-          {transformItems()}
+          <ContextSubmenu label={t.transform.menu}>{transformItems()}</ContextSubmenu>
+          <ContextSubmenu label={t.menuItems.arrangeMenu}>{arrangeItems()}</ContextSubmenu>
+          <ContextSubmenu label={t.menuItems.clipMenu}>{clipItems()}</ContextSubmenu>
           <Separator />
-          {ARRANGE.map(([id, label]) => (
-            <ContextMenuItem
-              key={id}
-              label={label}
-              disabled={!arrangeable}
-              title={modifyBlocked ?? undefined}
-              onSelect={command(id)}
-            />
-          ))}
-          <Separator />
-          {objectItems()}
+          {imageItems()}
         </>
       )}
     </ContextMenu>

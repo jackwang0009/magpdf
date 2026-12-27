@@ -142,13 +142,15 @@ async function mount() {
 
 const cropDialog = () => document.querySelector<HTMLDialogElement>('.mg-image-crop-dialog');
 const canvasMenu = () => document.querySelector<HTMLElement>('.mg-canvas-menu');
+/** 项上的字（不算右边的快捷键） */
+const labelOf = (item: Element) => item.querySelector('.mg-menu-label')?.textContent;
 const labels = (menu: Element | null) =>
-  [...(menu?.querySelectorAll('[role="menuitem"]') ?? [])].map((item) => item.textContent);
+  [...(menu?.querySelectorAll('[role="menuitem"]') ?? [])].map(labelOf);
 const items = (menu: Element | null) => [
   ...(menu?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? []),
 ];
 const itemByLabel = (menu: Element | null, label: string) =>
-  items(menu).find((item) => item.textContent === label)!;
+  items(menu).find((item) => labelOf(item) === label)!;
 
 /** 打开菜单栏的“对象”，返回裁剪、替换两项。 */
 async function objectMenu() {
@@ -226,7 +228,8 @@ describe('外壳里的裁剪图片、替换图片', () => {
     const { select } = await mount();
     await select('p0-2');
     await openCanvasMenu();
-    // 上面是每个对象都有的：剪切、复制、删除、隐藏、锁定、设为不打印、编组、变换、排列；下面是看对象是什么的几项
+    // 上面是每个对象都有的：剪切、复制、删除、隐藏、锁定、设为不打印、编组和收着下一级的变换、排列、剪切路径；
+    // 下面是看对象是什么的几项
     const common = [
       t.menuItems.cut,
       t.menuItems.copy,
@@ -239,40 +242,35 @@ describe('外壳里的裁剪图片、替换图片', () => {
       t.menuItems.setNoPrint,
       t.menuItems.group,
       t.menuItems.ungroup,
-      t.menuItems.freeTransform,
-      t.transform.flipHorizontal,
-      t.transform.flipVertical,
-      t.transform.rotateRight,
-      t.transform.rotateLeft,
-      t.transform.rotateHalf,
-      t.menuItems.bringToFront,
-      t.menuItems.bringForward,
-      t.menuItems.sendBackward,
-      t.menuItems.sendToBack,
+      t.transform.menu,
+      t.menuItems.arrangeMenu,
+      t.menuItems.clipMenu,
     ];
     const rest = () => labels(canvasMenu()).slice(common.length);
     const restDisabled = () =>
       items(canvasMenu())
         .slice(common.length)
         .map((item) => item.disabled);
-    // 最下面是剪切的两项：选中对象时总在，只选一个、没剪切时灰着
-    const clipItems = [t.menuItems.clipWithShape, t.menuItems.releaseClip];
     expect(labels(canvasMenu()).slice(0, common.length)).toEqual(common);
     expect(rest()).toEqual([
       t.menuItems.cropImage,
       t.menuItems.replaceImage,
       t.menuItems.exportOriginal,
       t.menuItems.exportImages,
-      ...clipItems,
     ]);
-    expect(restDisabled()).toEqual([false, false, true, true, true, true]);
+    expect(restDisabled()).toEqual([false, false, true, true]);
     for (const ids of [['p0-1'], ['p0-2', 'p0-3']]) {
       await select(...ids);
-      expect(rest()).toEqual([t.menuItems.exportImages, ...clipItems]);
+      expect(rest()).toEqual([t.menuItems.exportImages]);
     }
     // 骑缝章的分片：有这三项，灰着
     await select('p0-5');
-    expect(restDisabled()).toEqual([true, true, true, true, true, true]);
+    expect(restDisabled()).toEqual([true, true, true, true]);
+    // 剪切路径的两项总在下一级里，只选一个、没剪切时灰着
+    await act(async () => itemByLabel(canvasMenu(), t.menuItems.clipMenu).click());
+    const sub = canvasMenu()!.querySelector('.mg-submenu-flyout');
+    expect(labels(sub)).toEqual([t.menuItems.clipWithShape, t.menuItems.releaseClip]);
+    expect(items(sub).map((item) => item.disabled)).toEqual([true, true]);
   });
 
   it('图层面板的右键菜单：图片行多两项，套打底图没有', async () => {

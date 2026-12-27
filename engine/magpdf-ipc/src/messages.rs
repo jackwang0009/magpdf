@@ -269,6 +269,8 @@ names! {
         /// 一页原有文字里校验位不对的箱号、空运单号（方案 11.3），参数见 [`TextCheckNumbersParams`]，返回
         /// [`WrongNumbers`]。只读。
         TEXT_CHECK_NUMBERS = "text.checkNumbers";
+        /// 一页上每个文字对象开头的字（图层面板拿它当名字），参数见 [`TextNamesParams`]，返回 [`TextNames`]。只读。
+        TEXT_NAMES = "text.names";
         EDIT_TRANSFORM = "edit.transform";
         /// 几组对象各乘各的矩阵，可以在不同的页上，算一步撤销，参数见 [`EditTransformEachParams`]，返回 [`EditResult`]。
         EDIT_TRANSFORM_EACH = "edit.transformEach";
@@ -4174,6 +4176,39 @@ pub struct WrongNumbers {
     pub numbers: Vec<WrongNumber>,
 }
 
+/// `text.names` 里一个对象最多给多少个字符（Unicode 码点）。
+pub const TEXT_NAME_MAX_CHARS: usize = 40;
+
+/// `text.names` 的参数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct TextNamesParams {
+    pub doc_id: u32,
+    pub page_id: u32,
+}
+
+/// 一个文字对象开头的字。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct TextName {
+    pub id: u64,
+    /// 第一行的字：去掉首尾空白，中间连着的空白收成一个空格，最多 [`TEXT_NAME_MAX_CHARS`] 个字符。不会是空的。
+    pub text: String,
+}
+
+/// `text.names` 的返回值：一次给整页的，页上只有顶层的文字对象（不进内容组里面）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct TextNames {
+    /// 读的时候文档的版本。
+    pub version: u32,
+    /// 从下到上。组件、识别出的文字层、读不出字的（没有 Unicode 映射）、只有空白的不列。
+    pub names: Vec<TextName>,
+}
+
 // ---- 诊断与关于（方案 13.4，《接口协议》12 节的主进程命令）----
 
 /// “关于 MagPDF”要显示的内容（主进程命令 `about_info`）。
@@ -4424,6 +4459,11 @@ mod tests {
         writeln!(
             out,
             "export const OBJECT_NAME_MAX_CHARS = {OBJECT_NAME_MAX_CHARS} as const;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "export const TEXT_NAME_MAX_CHARS = {TEXT_NAME_MAX_CHARS} as const;"
         )
         .unwrap();
         writeln!(

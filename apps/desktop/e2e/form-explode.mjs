@@ -62,6 +62,7 @@ import {
   invokeTry,
   isRunning,
   launchApp,
+  menuItem,
   pageToScreen,
   parkMouse,
   repo,
@@ -1043,12 +1044,18 @@ async function openLayerMenu(page, name) {
   await row.click({ button: 'right' });
   const popup = page.locator('.mg-menu-popup.mg-layer-context-menu');
   await popup.waitFor({ timeout: 5_000 });
+  // 剪切路径的两项收在下一级里：点开它一起读，读完收起来（焦点在它上面，Esc 只收下一级）
+  await menuItem(popup, '剪切路径').click();
+  const flyout = popup.locator('.mg-submenu-flyout');
+  await flyout.waitFor({ timeout: 5_000 });
   const items = await popup.locator('button.mg-menu-item[role=menuitem]').evaluateAll((buttons) =>
     buttons.map((b) => ({
       label: b.querySelector('.mg-menu-label')?.textContent ?? '',
       disabled: b.disabled,
     })),
   );
+  await page.keyboard.press('Escape');
+  await flyout.waitFor({ state: 'detached', timeout: 5_000 });
   return { popup, items };
 }
 
@@ -1618,12 +1625,33 @@ async function checkSelectionAndLayers(label, page, index, ids, removedName) {
     `图层面板里的行数和对象数一样（${(await uiObjects(page, index)).length}）`,
     rows.length,
   );
-  const picked = rows.filter((row) => row.selected).map((row) => row.name);
+  // 文字对象这一行写它的内容（引擎的 text.names，稍等一下才到），别的写原来的名字
+  const doc = await engineDoc(page);
+  const { names } = await engineRequest(page, 'text.names', {
+    docId: doc.docId,
+    pageId: doc.pageIds[index],
+  });
+  const objects = await uiObjects(page, index);
+  const expected = ids
+    .map(
+      (id) =>
+        names.find((entry) => entry.id === id)?.text ??
+        objects.find((object) => object.id === `p${index}-${id}`)?.name,
+    )
+    .sort();
+  const selectedRows = async () =>
+    (await layerRows(page))
+      .filter((row) => row.selected)
+      .map((row) => row.name)
+      .sort();
+  await waitFor('图层里的名字到了', async () => same(await selectedRows(), expected), 5_000).catch(
+    () => {},
+  );
+  const picked = await selectedRows();
   expectThat(
     `${label} 图层选中行`,
-    picked.length === ids.length &&
-      ids.every((id) => picked.some((name) => name.endsWith(` ${id}`))),
-    `图层面板里选中的行正好是拆出来的 ${ids.length} 个（名字以编号结尾）`,
+    same(picked, expected),
+    `图层面板里选中的行正好是拆出来的 ${ids.length} 个 ${JSON.stringify(expected)}`,
     picked,
   );
   if (removedName) {
@@ -3127,11 +3155,12 @@ async function sessionG() {
         () => false,
       );
       const items = shown
-        ? await popup
-            .locator('button.mg-menu-item[role=menuitem]')
-            .evaluateAll((buttons) =>
-              buttons.map((b) => ({ label: b.textContent, disabled: b.disabled })),
-            )
+        ? await popup.locator('button.mg-menu-item[role=menuitem]').evaluateAll((buttons) =>
+            buttons.map((b) => ({
+              label: b.querySelector('.mg-menu-label')?.textContent,
+              disabled: b.disabled,
+            })),
+          )
         : [];
       observe('G1-图层右键菜单', items);
       expectThat(
@@ -3435,9 +3464,12 @@ async function sessionH() {
           () => false,
         );
         const items = shown
-          ? await popup
-              .locator('button.mg-menu-item[role=menuitem]')
-              .evaluateAll((bs) => bs.map((b) => ({ label: b.textContent, disabled: b.disabled })))
+          ? await popup.locator('button.mg-menu-item[role=menuitem]').evaluateAll((bs) =>
+              bs.map((b) => ({
+                label: b.querySelector('.mg-menu-label')?.textContent,
+                disabled: b.disabled,
+              })),
+            )
           : [];
         observe(`${label}-图层右键菜单`, items);
         expectThat(

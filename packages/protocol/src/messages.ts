@@ -255,3 +255,6 @@ export type { ReadBarcode } from './generated/ReadBarcode';
 export type { TextCheckNumbersParams } from './generated/TextCheckNumbersParams';
 export type { WrongNumber } from './generated/WrongNumber';
 export type { WrongNumbers } from './generated/WrongNumbers';
+export type { TextName } from './generated/TextName';
+export type { TextNames } from './generated/TextNames';
+export type { TextNamesParams } from './generated/TextNamesParams';

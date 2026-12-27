@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // 图层面板里自动收起来的行：PDF 图层、文字段落（《交互设计》5.2）。点选、开关、拖不动、右键菜单、改名、键盘、筛选、
-// 画布选中时展开、段落名读第一行的字。
+// 画布选中时展开、段落名是第一行的字。
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
@@ -160,7 +160,7 @@ describe('图层面板：PDF 图层', () => {
     expect(selection()).toEqual(['b', 'c']);
     const menuItem = (label: string) =>
       [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(
-        (button) => button.textContent === label,
+        (button) => button.querySelector('.mg-menu-label')?.textContent === label,
       )!;
     expect(menuItem(t.menuItems.group).disabled).toBe(false);
     expect(menuItem(t.layers.rename).disabled).toBe(true);
@@ -206,33 +206,75 @@ describe('图层面板：PDF 图层', () => {
 });
 
 describe('图层面板：文字段落', () => {
-  const editor = (content: string) => {
-    const readText = vi.fn(() =>
-      Promise.resolve({ content, font: 'SimSun', size: 10, editable: true }),
-    );
-    return { readText, editor: { readText } as unknown as DocumentEditor };
+  const editor = (texts: readonly (readonly [string, string])[]) => {
+    const textNames = vi.fn(() => Promise.resolve(new Map(texts)));
+    return { textNames, editor: { textNames } as unknown as DocumentEditor };
   };
 
-  it('默认收着，名字是第一行的字（最多 20 个），只读第一行', async () => {
-    const fake = editor('收货人：上海某某国际货运代理有限公司（虹口分公司）\n地址');
+  it('默认收着，名字是第一行的字，一页只问一次', async () => {
+    const line = '收货人：上海某某国际货运代理有限公司（虹口分公司）';
+    const fake = editor([
+      ['t0', line],
+      ['t1', '地址'],
+      ['t2', '电话'],
+    ]);
     await render(paragraph, fake.editor);
-    const name = '收货人：上海某某国际货运代理有限公司（虹';
-    expect(Array.from(name)).toHaveLength(20);
-    expect(names()[0]).toBe(name);
-    expect(fake.readText.mock.calls).toEqual([['t0']]);
+    expect(names()[0]).toBe(line);
+    expect(fake.textNames.mock.calls).toEqual([[0]]);
     const row = items()[0]!;
     expect(row.getAttribute('aria-expanded')).toBe('false');
     expect(row.textContent).toContain(format(t.layers.objectCount, { n: 3 }));
     expect(names()).not.toContain('文字 0');
-    await click(main(name));
+    await click(main(line));
     expect(selection()).toEqual(['t0', 't1', 't2']);
   });
 
   it('读不到字时写“文字段落”；画布上选中里面一行时展开', async () => {
-    await render(paragraph, editor('').editor);
+    await render(paragraph, editor([]).editor);
     expect(names()[0]).toBe(t.layers.paragraph);
     await act(async () => editorStore.getState().setSelection(DOC, ['t1']));
     expect(names().slice(0, 4)).toEqual([t.layers.paragraph, '文字 2', '文字 1', '文字 0']);
     expect(items()[2]!.getAttribute('aria-selected')).toBe('true');
+  });
+});
+
+describe('图层面板：文字对象的名字', () => {
+  const lines: PageObject[] = [
+    object('t0', '文字 1', { type: 'text' }),
+    object('t1', '文字 2', { type: 'text', customName: '发货人栏' }),
+    object('t2', '文字 3', { type: 'text' }),
+  ];
+  const editor = {
+    textNames: () =>
+      Promise.resolve(
+        new Map([
+          ['t0', 'BILL OF LADING'],
+          ['t1', 'SHIPPER'],
+        ]),
+      ),
+  } as unknown as DocumentEditor;
+  const search = (view: HTMLElement, value: string) => {
+    const input = view.querySelector<HTMLInputElement>('.mg-panel-search-input')!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    act(() => {
+      setter.call(input, value);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  };
+
+  it('起的名字在前，其次是文字内容，读不到的照原来的名字；悬停看得到全部', async () => {
+    await render(lines, editor);
+    expect(names()).toEqual(['文字 3', '发货人栏', 'BILL OF LADING']);
+    expect(main('BILL OF LADING').querySelector('.mg-layer-name')!.getAttribute('title')).toBe(
+      'BILL OF LADING',
+    );
+  });
+
+  it('按文字内容筛得出来，起了名字的也算', async () => {
+    const view = await render(lines, editor);
+    search(view, 'lading');
+    expect(names()).toEqual(['BILL OF LADING']);
+    search(view, 'shipper');
+    expect(names()).toEqual(['发货人栏']);
   });
 });

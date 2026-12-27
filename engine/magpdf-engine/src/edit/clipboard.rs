@@ -255,7 +255,7 @@ impl Session<'_> {
             );
             placement = concat(Matrix::translation(x - cx, y - cy), placement);
         }
-        self.put_clipboard(&geometry, clip, placement, "粘贴")
+        self.put_clipboard(&geometry, clip, placement, |n| format!("粘贴 {n} 个对象"))
     }
 
     /// 把这几个对象原样再来一份，挪 `offset`（PDF 用户空间），放在页面最上面。不动剪贴板。返回新对象的编号，
@@ -270,16 +270,18 @@ impl Session<'_> {
         }
         let clip = self.copy(ids)?;
         let placement = Matrix::translation(offset.0, offset.1);
-        self.put_clipboard(&clip.geometry, &clip, placement, "复制")
+        self.put_clipboard(&clip.geometry, &clip, placement, |n| {
+            format!("创建 {n} 个副本")
+        })
     }
 
-    /// 摆到 `geometry` 那一页上。`placement` 把复制时原页面上的点搬到这一页上。
+    /// 摆到 `geometry` 那一页上。`placement` 把复制时原页面上的点搬到这一页上。`label` 按对象数写撤销列表里的步骤名。
     fn put_clipboard(
         &mut self,
         geometry: &PageGeometry,
         clip: &Clipboard,
         placement: Matrix,
-        label: &str,
+        label: fn(usize) -> String,
     ) -> Result<(Vec<ObjectId>, Change)> {
         let page = geometry.index;
         let same_document = clip.source == self.instance;
@@ -325,7 +327,7 @@ impl Session<'_> {
         clip: &Clipboard,
         placement: Matrix,
         same_document: bool,
-        label: &str,
+        label: fn(usize) -> String,
     ) -> Result<Option<(Vec<ObjectId>, Change)>> {
         let page = geometry.index;
         // 按现在的内容流重新解析：内存里走样的状态不带进来
@@ -419,7 +421,7 @@ impl Session<'_> {
         self.stamp(&regenerated);
         // 资源是按份复制过来的，存盘时把内容相同的并起来
         self.copied_resources = true;
-        self.record(format!("{label} {} 个对象", clip.count), atoms);
+        self.record(label(clip.count), atoms);
         Ok(Some((ids, log.finish(self.version))))
     }
 

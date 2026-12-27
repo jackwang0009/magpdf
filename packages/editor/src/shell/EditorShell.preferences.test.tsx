@@ -179,7 +179,7 @@ describe('自定义快捷键', () => {
     await press('k', { ctrlKey: true });
     await click(button(t.preferences.tabs.shortcuts));
     await assign('编组', 'g', { ctrlKey: true, altKey: true });
-    await assign('复制对象', 'g', { ctrlKey: true });
+    await assign('创建副本', 'g', { ctrlKey: true });
     await assign('抓手', 'q', {});
     // 还没点“确定”，现在用的还是原来的
     expect(store.getState().shortcutMap.comboFor('object.group')).toBe('Ctrl+G');
@@ -191,7 +191,7 @@ describe('自定义快捷键', () => {
       'Ctrl+G',
     ]);
     expect(await menuKey('对象', '编组')).toBe('Ctrl+Alt+G');
-    expect(await menuKey('对象', '复制对象')).toBe('Ctrl+J');
+    expect(await menuKey('对象', '创建副本')).toBe('Ctrl+J');
     expect(tooltip('抓手')).toBe('抓手（H）');
     await press('q');
     expect(tool()).toBe('hand');

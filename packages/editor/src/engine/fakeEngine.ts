@@ -128,6 +128,8 @@ import type {
   TextCheckTextResult,
   TextLineParams,
   TextLineResult,
+  TextNames,
+  TextNamesParams,
   UsedColor,
   WrongNumber,
   WrongNumbers,
@@ -145,6 +147,7 @@ import {
 import type { ComponentValues, PlaceableComponent } from '../document/components';
 import { isZintBarcode } from '../document/barcodes';
 import { isFieldKind } from '../document/fieldOrder';
+import { firstLineName } from '../document/objectLabel';
 import { isIdentity, isTranslation } from '../document/freeTransform';
 import { awbValid, containerValid, parseAwbNo, parseContainerNo } from '../document/freight';
 import { boxSettings, estimateTextBox } from '../document/textBox';
@@ -1030,6 +1033,8 @@ export class FakeEngine {
         return this.barcodeRead(params as BarcodeReadParams);
       case METHOD.TEXT_CHECK_NUMBERS:
         return this.checkNumbers(params as TextCheckNumbersParams);
+      case METHOD.TEXT_NAMES:
+        return this.textNames(params as TextNamesParams);
       case METHOD.COMP_DISSOLVE:
         return this.dissolve(params as CompDissolveParams);
       case METHOD.COMP_SET_TAB_ORDER:
@@ -1987,7 +1992,7 @@ export class FakeEngine {
       composeMatrix(clipboard.display, [1, 0, 0, 1, shift.x, shift.y]),
       invertMatrix(display)!,
     );
-    return this.insertCopies(document, page, clipboard.objects, matrix, '粘贴');
+    return this.insertCopies(document, page, clipboard.objects, matrix, (n) => `粘贴 ${n} 个对象`);
   }
 
   /** `edit.duplicate`：同一页上复制一份、挪 `offset`，放在最上面，不动剪贴板。 */
@@ -1998,7 +2003,13 @@ export class FakeEngine {
     this.writable(document, page);
     const [dx, dy] = params.offset;
     const copies = wholeGroupsOnly(page, objects).map(copyOf);
-    return this.insertCopies(document, page, copies, [1, 0, 0, 1, dx, dy], '复制');
+    return this.insertCopies(
+      document,
+      page,
+      copies,
+      [1, 0, 0, 1, dx, dy],
+      (n) => `创建 ${n} 个副本`,
+    );
   }
 
   private insertCopies(
@@ -2006,7 +2017,7 @@ export class FakeEngine {
     page: FakePage,
     copies: readonly FakeChild[],
     matrix: Matrix,
-    verb: '粘贴' | '复制',
+    label: (count: number) => string,
   ): EditPasteResult {
     const live = document.pages.flatMap((p) => p.objects.map((o) => o.id));
     const first = Math.max(document.lastObjectId, ...live) + 1;
@@ -2026,7 +2037,7 @@ export class FakeEngine {
       ...(copy.clip ? { clip: transformBox(matrix, copy.clip) } : {}),
     }));
     const result = this.commit(document, {
-      label: `${verb} ${added.length} 个对象`,
+      label: label(added.length),
       pages: [document.pages.indexOf(page)],
       forward: () => page.objects.push(...added),
       backward: () => {
@@ -2209,6 +2220,17 @@ export class FakeEngine {
       return wrongNumbers(object.text.content).map((found) => ({ ...found, quad }));
     });
     return { version: document.version, numbers };
+  }
+
+  /** `text.names`：页上普通文字对象第一行的字（组件、识别出的文字层没有），取法同 {@link firstLineName}。 */
+  private textNames({ docId, pageId }: TextNamesParams): TextNames {
+    const document = this.document(docId);
+    const names = this.page(docId, pageId).objects.flatMap((object) => {
+      if (object.kind !== 'text' || object.comp || object.ocrText || !object.text) return [];
+      const text = firstLineName(object.text.content);
+      return text ? [{ id: object.id, text }] : [];
+    });
+    return { version: document.version, names };
   }
 
   /** 旋转页面：显示宽高按转的圈数对调，`rotate` 跟着变；转整圈什么也不做（和真引擎一样）。 */

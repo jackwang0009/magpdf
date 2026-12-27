@@ -1148,6 +1148,15 @@ export function menuItem(scope, label) {
   });
 }
 
+/**
+ * 右键菜单里下一级的一项：`parent` 还没展开的话点开它，返回下一级里名字正好是 `label` 的那一项。`menu` 是右键菜单。
+ */
+export async function subMenuItem(menu, parent, label) {
+  const button = menuItem(menu, parent);
+  if ((await button.getAttribute('aria-expanded')) !== 'true') await button.click();
+  return menuItem(menu.locator('.mg-submenu-flyout'), label);
+}
+
 /** 点菜单栏里的一项，`path` 从栏名写起，子菜单也写上：`['对象', '对齐', '左对齐']`。灰着时抛错。 */
 export async function runMenu(page, ...path) {
   const bar = page.locator('.mg-menubar');

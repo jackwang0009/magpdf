@@ -50,7 +50,7 @@ export const zhCN = {
     deselect: '取消选择',
     preferences: '偏好设置…',
     freeTransform: '自由变换',
-    duplicate: '复制对象',
+    duplicate: '创建副本',
     /** 快捷键页的叫法；菜单上按选中的写后两句里的一句 */
     togglePrint: '设为不打印 / 恢复打印',
     setNoPrint: '设为不打印',
@@ -65,6 +65,9 @@ export const zhCN = {
     editComponentParams: '编辑参数…',
     clipWithShape: '用最上面的形状剪切',
     releaseClip: '去掉剪切',
+    /** 右键菜单里收着几项的下一级 */
+    arrangeMenu: '排列',
+    clipMenu: '剪切路径',
     cropImage: '裁剪图片…',
     replaceImage: '替换图片…',
     exportOriginal: '导出原图…',
@@ -1306,13 +1309,14 @@ export const zhCN = {
     /** 图被别的形状剪切着、不能裁剪时，接在引擎说的原因后面 */
     cropFirst: '先「去掉剪切」，再裁剪。',
   },
-  /** 复制、剪切、粘贴、复制对象（《交互设计》2.2、7） */
+  /** 复制、剪切、粘贴、创建副本（《交互设计》2.2、7） */
   clipboard: {
     copied: '已复制 {n} 个对象',
+    duplicated: '已创建 {n} 个副本',
     cut: '已剪切 {n} 个对象',
     pasted: '已粘贴 {n} 个对象',
     nothing: '剪贴板里没有可以粘贴的内容',
-    /** 复制对象、复制、剪切：选中的跨了页 */
+    /** 创建副本、复制、剪切：选中的跨了页 */
     samePage: '选中的对象要在同一页上',
     noBackdrop: '套打底图不能复制',
     cutFrozen: '这一页只能添加内容，不能剪切原有的对象',

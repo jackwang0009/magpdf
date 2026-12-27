@@ -10,7 +10,7 @@ import type { StyleInfo, TextInfo } from '../../document/documentEditor';
 import { evaluate } from '../../document/expression';
 import { fieldsInOrder, hasBackdrop, isField } from '../../document/fieldOrder';
 import { mockStyle } from '../../document/mockStyle';
-import { objectLabel } from '../../document/objectLabel';
+import { layerLabel } from '../../document/objectLabel';
 import { overflowText } from '../../document/textBox';
 import { imageKindOf } from '../../document/types';
 import type { PageObject, PageSnapshot } from '../../document/types';
@@ -39,6 +39,7 @@ import {
 import { regenerateComponent } from '../../store/regenerate';
 import { overlayOnlyDetail } from '../DocumentBanner';
 import { useEditorHost } from '../editorHost';
+import { useTextNames } from '../textNames';
 import { LengthField } from '../LengthField';
 import { useScrub } from '../useScrub';
 import { RatioLock } from '../RatioLock';
@@ -52,6 +53,8 @@ import { ShellContext } from '../shellContext';
 import { isSeamPart } from '../../document/objectLabel';
 import { PanelFrame } from './PanelFrame';
 import { PropertySection } from './PropertySection';
+import { usePanelVisible } from './usePanelVisible';
+import type { PanelVisibility } from './usePanelVisible';
 
 const transformFields = [
   ['x', t.options.x],
@@ -61,7 +64,8 @@ const transformFields = [
 ] as const;
 
 /** 属性面板：单个对象显示变换与组件参数；多选显示数量；空选显示提示。 */
-export function PropertiesPanel() {
+export function PropertiesPanel({ api }: { readonly api?: PanelVisibility }) {
+  const visible = usePanelVisible(api);
   const doc = useEditorStore(activeDocument);
   const host = useEditorHost();
   if (!doc) return <Empty />;
@@ -172,19 +176,7 @@ export function PropertiesPanel() {
   const outdated = tooNewReason(object);
   return (
     <PanelFrame key={`${documentId}:${object.id}`} className="mg-properties-panel">
-      <div className="mg-props-head">
-        <span className="mg-props-object-icon">
-          <Icon name={objectTypeIcons[object.type]} size={16} />
-        </span>
-        <div className="mg-props-identity">
-          <h2 className="mg-props-name" title={objectLabel(object)}>
-            {objectLabel(object)}
-          </h2>
-          <p className="mg-props-meta">
-            {t.objectTypes[object.type]} · {format(t.layers.pageRow, { n: entry.page.index + 1 })}
-          </p>
-        </div>
-      </div>
+      <ObjectHead doc={doc} page={entry.page} object={object} visible={visible} />
       {readOnly}
       {object.component?.box?.overflow ? (
         <p className="mg-check-line mg-bad">{overflowText(object)}</p>
@@ -300,6 +292,38 @@ export function PropertiesPanel() {
         </PropertySection>
       ) : null}
     </PanelFrame>
+  );
+}
+
+/** 单个对象时面板最上面：种类图标、名字（和图层面板里一样，文字对象是它的内容）、种类和页码。 */
+function ObjectHead({
+  doc,
+  page,
+  object,
+  visible,
+}: {
+  readonly doc: DocumentState;
+  readonly page: PageSnapshot;
+  readonly object: PageObject;
+  readonly visible: boolean;
+}) {
+  const host = useEditorHost();
+  const textOf = useTextNames(doc, page, host?.documentEditor(doc.snapshot.id), visible);
+  const name = layerLabel(object, textOf(object));
+  return (
+    <div className="mg-props-head">
+      <span className="mg-props-object-icon">
+        <Icon name={objectTypeIcons[object.type]} size={16} />
+      </span>
+      <div className="mg-props-identity">
+        <h2 className="mg-props-name" title={name}>
+          {name}
+        </h2>
+        <p className="mg-props-meta">
+          {t.objectTypes[object.type]} · {format(t.layers.pageRow, { n: page.index + 1 })}
+        </p>
+      </div>
+    </div>
   );
 }
 

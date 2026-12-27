@@ -198,6 +198,7 @@ pub fn ipc_messages() -> Vec<Vec<u8>> {
         br#"{"jsonrpc":"2.0","method":"doc.changed","params":{"docId":1,"version":4}}"#,
         br#"{"jsonrpc":"2.0","id":5,"error":{"code":3005,"message":"x","data":null}}"#,
         br#"{"jsonrpc":"2.0","id":6,"result":true}"#,
+        br#"{"jsonrpc":"2.0","id":7,"method":"text.names","params":{"docId":1,"pageId":0}}"#,
     ]
     .iter()
     .map(|s| s.to_vec())

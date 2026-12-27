@@ -391,7 +391,7 @@ describe('不许修改、不许复制时的面板和对话框', () => {
       row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
     });
     const remove = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(
-      (button) => button.textContent === t.menuItems.delete,
+      (button) => button.querySelector('.mg-menu-label')?.textContent === t.menuItems.delete,
     )!;
     expect(remove.disabled).toBe(false);
     await click(remove);

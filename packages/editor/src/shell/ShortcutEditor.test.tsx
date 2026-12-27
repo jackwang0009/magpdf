@@ -188,7 +188,7 @@ describe('快捷键页', () => {
 
   it('撞了问“换过来”；换过来以后原来那条能恢复默认（再换回来）', () => {
     const { row, keys, button, textButton, click, press, message, saved } = mount();
-    click(button('给“复制对象”添加快捷键'));
+    click(button('给“创建副本”添加快捷键'));
     press('g', { ctrlKey: true });
     expect(message('object.duplicate')?.textContent).toContain('Ctrl+G 现在是“编组”');
     const replace = textButton(row('object.duplicate'), '换过来');
@@ -199,7 +199,7 @@ describe('快捷键页', () => {
     expect(row('object.group').textContent).toContain('无');
 
     click(button('“编组”恢复默认'));
-    expect(message('object.group')?.textContent).toContain('Ctrl+G 现在是“复制对象”');
+    expect(message('object.group')?.textContent).toContain('Ctrl+G 现在是“创建副本”');
     click(textButton(row('object.group'), '换过来'));
     expect(keys('object.group')).toEqual(['Ctrl+G']);
     expect(keys('object.duplicate')).toEqual(['Ctrl+J']);
@@ -208,12 +208,12 @@ describe('快捷键页', () => {
 
   it('撞了点“取消”什么也不改', () => {
     const { row, keys, button, textButton, click, press, saved } = mount();
-    click(button('给“复制对象”添加快捷键'));
+    click(button('给“创建副本”添加快捷键'));
     press('g', { ctrlKey: true });
     click(textButton(row('object.duplicate'), '取消'));
     expect(keys('object.group')).toEqual(['Ctrl+G']);
     expect(saved).toEqual([]);
-    expect(document.activeElement).toBe(button('给“复制对象”添加快捷键'));
+    expect(document.activeElement).toBe(button('给“创建副本”添加快捷键'));
   });
 
   it('已经是它的键时说一声', () => {

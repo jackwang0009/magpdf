@@ -145,8 +145,10 @@ const status = () => store.getState().statusMessage;
 const canvasMenu = () => document.querySelector<HTMLElement>('.mg-canvas-menu');
 const menuItem = (label: string) =>
   [...(canvasMenu()?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? [])].find(
-    (item) => item.textContent === label,
+    (item) => item.querySelector('.mg-menu-label')?.textContent === label,
   )!;
+/** 剪切路径的两项在下一级里：先展开它 */
+const openClipMenu = () => act(async () => menuItem(t.menuItems.clipMenu).click());
 const openCanvasMenu = () =>
   act(async () => store.getState().setCanvasMenu({ documentId: 'engine-1', x: 10, y: 10 }));
 
@@ -182,6 +184,7 @@ describe('外壳里的剪切路径', () => {
     const { ids, select } = await mount();
     await select('p0-1', 'p0-3');
     await openCanvasMenu();
+    await openClipMenu();
     expect(menuItem(t.menuItems.releaseClip).disabled).toBe(true);
     expect(menuItem(t.menuItems.releaseClip).title).toBe(t.clip.notClipped);
     expect(menuItem(t.menuItems.clipWithShape).disabled).toBe(false);
@@ -191,6 +194,7 @@ describe('外壳里的剪切路径', () => {
     expect(ids()).toEqual(['p0-1', 'p0-2']);
 
     await openCanvasMenu();
+    await openClipMenu();
     expect(menuItem(t.menuItems.releaseClip).disabled).toBe(false);
     await act(async () => menuItem(t.menuItems.releaseClip).click());
     await settle();

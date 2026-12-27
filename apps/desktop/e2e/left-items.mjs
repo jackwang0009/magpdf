@@ -47,8 +47,8 @@ import {
   parkMouse,
   repo,
   requestWindowClose,
-  resizeWindow,
   sleep,
+  subMenuItem,
   tilesSettled,
   vectorPdf,
   waitFor,
@@ -638,7 +638,8 @@ async function scrubbing(page) {
   // 自由变换栏：只改预览，跟着实时变
   purple = await objectNamed(page, '紫块');
   await openMenu(page, center(purple));
-  await pick(page, '自由变换');
+  await (await subMenuItem(canvasMenu(page), '变换', '自由变换')).click();
+  await canvasMenu(page).waitFor({ state: 'detached', timeout: 5_000 });
   const bar = page.locator('.mg-transform-bar');
   await bar.waitFor({ timeout: 5_000 });
   const pivot = bar.locator('input').first();
@@ -774,17 +775,19 @@ async function contextItems(run, { qr }) {
   await select(page, []);
   const yellow = await objectNamed(page, '黄块');
 
-  // 旋转；原位粘贴紧跟在粘贴后面
+  // 旋转收在“变换”里；原位粘贴紧跟在粘贴后面
   await openMenu(page, center(yellow));
   const labels = await canvasMenu(page).locator('.mg-menu-item .mg-menu-label').allTextContents();
   assert.equal(labels[labels.indexOf('粘贴') + 1], '原位粘贴', `${labels}`);
-  for (const label of ['顺时针旋转 90°', '逆时针旋转 90°', '旋转 180°']) {
-    assert.ok(labels.includes(label), `菜单里有${label}：${labels}`);
-    assert.equal(await item(page, label).isDisabled(), false);
-  }
   assert.ok(!labels.includes('编辑参数…') && !labels.includes('拆开内容组'), `${labels}`);
+  for (const label of ['顺时针旋转 90°', '逆时针旋转 90°', '旋转 180°']) {
+    assert.equal(await (await subMenuItem(canvasMenu(page), '变换', label)).isDisabled(), false);
+  }
   await shot(page, 'menu-object');
-  await changed(page, '右键旋转', () => pick(page, '顺时针旋转 90°'));
+  await changed(page, '右键旋转', async () => {
+    await (await subMenuItem(canvasMenu(page), '变换', '顺时针旋转 90°')).click();
+    await canvasMenu(page).waitFor({ state: 'detached', timeout: 5_000 });
+  });
   const turned = await objectNamed(page, '黄块');
   assert.ok(Math.abs(turned.bbox.width - yellow.bbox.height) < 0.1, '宽高换了');
   await undo(page, '撤销旋转');
@@ -829,9 +832,9 @@ async function contextItems(run, { qr }) {
   await shot(page, 'menu-params');
   await page.evaluate(() => document.activeElement?.blur());
 
-  // 窗口矮时菜单不伸出去、能滚
-  resizeWindow(run.app.pid, { width: 1280, height: 600 });
-  await waitFor('窗口变矮了', () => page.evaluate(() => window.innerHeight <= 620), 5_000);
+  // 窗口矮时菜单不伸出去、能滚。窗口本身最矮 600，菜单收成两级以后放得下了，这里让页面按更矮的高度排
+  await page.setViewportSize({ width: 1280, height: 420 });
+  await waitFor('页面变矮了', () => page.evaluate(() => window.innerHeight <= 420), 5_000);
   await fitPage(page);
   await openMenu(page, center(await objectOf(page, qr)));
   const menu = await canvasMenu(page).evaluate((element) => {

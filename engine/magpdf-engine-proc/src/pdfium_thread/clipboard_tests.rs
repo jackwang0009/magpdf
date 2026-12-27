@@ -84,7 +84,7 @@ async fn one_clipboard_for_the_whole_process_outlives_its_source_document() {
         [
             "粘贴 1 个对象",
             "粘贴 1 个对象",
-            "复制 1 个对象",
+            "创建 1 个副本",
             "粘贴 1 个对象"
         ]
     );

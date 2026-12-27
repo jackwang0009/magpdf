@@ -46,6 +46,7 @@ pub(crate) fn needs(
         | method::TEXT_LINE
         | method::TEXT_CHECK_TEXT
         | method::TEXT_CHECK_NUMBERS
+        | method::TEXT_NAMES
         | method::BARCODE_READ
         | method::FONT_DOCUMENT
         | method::COLOR_DOCUMENT

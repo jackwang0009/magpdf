@@ -247,15 +247,17 @@ describe('外壳里的自由变换', () => {
     };
     const entry = (label: string) =>
       [...document.querySelectorAll<HTMLButtonElement>('.mg-canvas-menu [role="menuitem"]')].find(
-        (item) => item.textContent === label,
+        (item) => item.querySelector('.mg-menu-label')?.textContent === label,
       )!;
     await openMenu();
+    await act(async () => entry(t.transform.menu).click());
     await act(async () => entry(t.transform.flipHorizontal).click());
     await settle();
     expect(engine.transport.sent(METHOD.EDIT_TRANSFORM_EACH)).toEqual([
       expect.objectContaining({ label: 'flip' }),
     ]);
     await openMenu();
+    await act(async () => entry(t.transform.menu).click());
     await act(async () => entry(t.menuItems.freeTransform).click());
     await settle();
     expect(bar()).not.toBeNull();

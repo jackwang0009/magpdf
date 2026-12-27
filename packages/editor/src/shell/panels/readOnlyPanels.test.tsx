@@ -302,7 +302,7 @@ describe('识别面板、页面面板、图层面板', () => {
     });
     const item = (label: string) =>
       [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(
-        (button) => button.textContent === label,
+        (button) => button.querySelector('.mg-menu-label')?.textContent === label,
       )!;
     expect(item(t.menuItems.paste).disabled).toBe(true);
     expect(item(t.menuItems.paste).title).toBe(BLOCKED);

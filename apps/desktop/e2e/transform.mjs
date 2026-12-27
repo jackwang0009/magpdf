@@ -37,6 +37,7 @@ import {
   parkMouse,
   repo,
   sleep,
+  subMenuItem,
   tilesSettled,
   vectorPdf,
   viewPageAt,
@@ -219,11 +220,13 @@ async function objectMenu(page, submenu, label) {
   await page.locator(`.mg-submenu button:has(.mg-menu-label:text-is("${label}"))`).click();
 }
 
-/** 在 `point` 上点右键，返回右键菜单里写着 `label` 的那一项。 */
+/** 在 `point` 上点右键，返回右键菜单“变换”下一级里写着 `label` 的那一项。 */
 async function contextItem(page, point, label) {
   const at = await pageToScreen(page, ...point);
   await page.mouse.click(at.x, at.y, { button: 'right' });
-  const item = page.locator('.mg-canvas-menu [role="menuitem"]', { hasText: label });
+  const menu = page.locator('.mg-canvas-menu');
+  await menu.waitFor({ timeout: 3_000 });
+  const item = await subMenuItem(menu, '变换', label);
   await item.waitFor({ timeout: 3_000 });
   return item;
 }
@@ -411,7 +414,10 @@ try {
   const flip = await contextItem(page, middle, '水平翻转');
   assert.ok(await flip.isDisabled(), '右键菜单里翻转灰着');
   assert.equal(await flip.getAttribute('title'), '条码翻转或斜切后扫不出来');
+  // 一下收起“变换”，再一下关掉右键菜单
   await page.keyboard.press('Escape');
+  await page.keyboard.press('Escape');
+  await page.locator('.mg-canvas-menu').waitFor({ state: 'detached', timeout: 3_000 });
   await page.keyboard.press('Control+t');
   await bar(page).waitFor({ timeout: 3_000 });
   assert.ok(await page.locator('.mg-transform-bar button', { hasText: '水平翻转' }).isDisabled());

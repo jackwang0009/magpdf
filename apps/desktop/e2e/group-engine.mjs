@@ -281,7 +281,7 @@ async function groupAndSave(page) {
     page,
     'edit.duplicate',
     { ids: [title, ...logo], offset: [0, -60] },
-    '复制对象',
+    '创建副本',
   );
   assert.equal(copy.ids.length, 4);
   const copies = await looks(page, copy.ids);

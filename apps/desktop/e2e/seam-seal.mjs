@@ -3335,9 +3335,10 @@ async function sessionG() {
       );
       await search.fill('2/5');
       const byNumber = await layerRows(page);
+      // 页面上原来写着“2/5”的那行字按内容也筛得到
       expectThat(
         'G1 筛选',
-        byNumber.length === 1,
+        byNumber[0]?.name === '骑缝章 2/5' && byNumber.every((row) => row.name?.includes('2/5')),
         '写“2/5”也能筛到',
         byNumber.map((row) => row.name),
       );

@@ -472,6 +472,11 @@ export interface DocumentEditor {
    */
   checkNumbers?(page: number): Promise<WrongNumbers | null>;
   /**
+   * 第 `page` 页文字对象拿来当名字的文字内容（`text.names`）：按界面里的对象 id，没有名字的（组件、识别出的文字层、
+   * 读不出字的）不在里面。只读，规矩同 {@link readBarcode}。
+   */
+  textNames?(page: number): Promise<ReadonlyMap<string, string> | null>;
+  /**
    * 剪切路径（`edit.setClip`）。`shape` 是和 `ids` 同一页上的一个形状：用它剪切 `ids`，它本身从页面上拿走，`ids`
    * 只露出它里面的部分；null 是去掉 `ids` 的剪切（没有剪切的跳过，裁剪过的图恢复整张）。一条命令、撤销一步。
    * 页面不先改（露出哪一块要引擎按页面内容算），剪完之后选中剪过的对象。引擎拒绝（形状围不出面、有对象剪完

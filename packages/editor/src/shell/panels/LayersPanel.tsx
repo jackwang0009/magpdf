@@ -2,7 +2,7 @@ import { OBJECT_NAME_MAX_CHARS } from '@magpdf/protocol';
 import { Icon, IconButton } from '@magpdf/ui';
 import type { IconName } from '@magpdf/ui';
 import { memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { DragEvent, KeyboardEvent, MouseEvent, ReactNode, Ref } from 'react';
+import type { DragEvent, KeyboardEvent, MouseEvent, ReactNode } from 'react';
 import { canvasRegistry } from '../../canvas/canvasController';
 import { format, t } from '../../i18n';
 import { clipWithShape, planClip, planRelease, releaseClip } from '../../store/clipEdit';
@@ -44,9 +44,12 @@ import { overflowText } from '../../document/textBox';
 import type { ObjectType, PageObject } from '../../document/types';
 import { useEditorHost } from '../editorHost';
 import { ShellContext } from '../shellContext';
+import { useTextNames } from '../textNames';
+import type { TextNameOf } from '../textNames';
 import { writeSystemClipboard } from '../systemClipboard';
 import type { CommandId } from '../../tools/shortcuts';
-import { ContextMenu, ContextMenuItem } from './ContextMenu';
+import { keyHint } from '../../tools/userShortcuts';
+import { ContextMenu, ContextMenuItem, ContextSubmenu } from './ContextMenu';
 import {
   firstLine,
   indexTree,
@@ -64,7 +67,8 @@ import { dropPlan, dropPosition } from './layerDrop';
 import type { DragPayload, DropPlan, DropPosition } from './layerDrop';
 import { objectTypeIcons } from './objectTypeIcons';
 import { PanelFrame, PanelSearch } from './PanelFrame';
-import { boxSignature, useParagraphNames } from './paragraphNames';
+import { usePanelVisible } from './usePanelVisible';
+import type { PanelVisibility } from './usePanelVisible';
 
 /** 拖动图层时 dataTransfer 里的类型：只认自己拖出来的，别的东西拖进来不理。 */
 const LAYER_DRAG_TYPE = 'application/x-magpdf-layers';
@@ -100,8 +104,6 @@ interface RowActions {
   /** 点这一行：`extend` 为真（按着 Shift）时在原来的选区上加上或去掉它，否则只选它（编组按单位选） */
   readonly select: (key: string, extend: boolean) => void;
   readonly toggle: (key: string, open: boolean) => void;
-  /** 段落行看得见了：去读第一行的字 */
-  readonly seen: (key: string) => void;
   readonly startRename: (key: string) => void;
   /** 改名框交回来：`value` 是 null 时不改；`refocus` 时焦点回到这一行 */
   readonly finishRename: (key: string, value: string | null, refocus: boolean) => void;
@@ -154,8 +156,6 @@ interface ContainerRowProps extends RowProps {
   readonly count: number;
   readonly expanded: boolean;
   readonly icon: IconName;
-  /** 段落行：第一行的字要读时给第一行的外框，变了重读；别的行是空串 */
-  readonly watch: string;
   /** 里面的对象全是打印时不输出的 */
   readonly noPrint: boolean;
 }
@@ -191,7 +191,8 @@ function Switches({ rowKey, label, hidden, locked, lockBlocked, sessionOnly, act
 }
 
 /**
- * 改名的输入框：回车或失焦提交，Esc 放弃。打开时全选。
+ * 改名的输入框：回车或失焦提交，Esc 放弃；没改过名字的也当放弃（打开以后行上的名字可能换了，比如文字内容刚读到）。
+ * 打开时全选。
  */
 function RenameInput({
   initial,
@@ -201,12 +202,14 @@ function RenameInput({
   readonly onDone: (value: string | null, refocus: boolean) => void;
 }) {
   const input = useRef<HTMLInputElement>(null);
+  /** 打开时的名字 */
+  const opened = useRef(initial);
   /** 回车、Esc 以后输入框撤掉时还会失焦一次，只交一次 */
   const done = useRef(false);
   const finish = (value: string | null, refocus: boolean) => {
     if (done.current) return;
     done.current = true;
-    onDone(value, refocus);
+    onDone(value === opened.current ? null : value, refocus);
   };
   useEffect(() => {
     input.current?.focus();
@@ -297,18 +300,15 @@ function RowMain({
 function RowItem({
   row,
   expanded,
-  itemRef,
   children,
 }: {
   readonly row: RowProps;
   readonly expanded?: boolean;
-  readonly itemRef?: Ref<HTMLLIElement>;
   readonly children: ReactNode;
 }) {
   const { rowKey, depth, selected, marker, actions } = row;
   return (
     <li
-      ref={itemRef}
       className={`mg-layer-row${selected ? ' mg-on' : ''}${marker ? ` ${marker}` : ''}`}
       role="treeitem"
       aria-level={depth + 1}
@@ -371,30 +371,13 @@ function RowMark({ kind, note }: { readonly kind: MarkKind; readonly note: strin
 }
 
 /**
- * 能展开的行（编组、图层、段落）：开关对里面全部；折叠箭头、名字、里面几个对象。段落行第一次看得见时去读第一行的字。
+ * 能展开的行（编组、图层、段落）：开关对里面全部；折叠箭头、名字、里面几个对象。
  */
 const ContainerRow = memo(function ContainerRow(props: ContainerRowProps) {
-  const { rowKey, label, count, expanded, hidden, noPrint, autoNote, icon, watch, actions } = props;
-  const item = useRef<HTMLLIElement>(null);
-  useEffect(() => {
-    const element = item.current;
-    if (!watch || !element) return undefined;
-    // 没有这个接口的环境（测试）当作都看得见
-    if (typeof IntersectionObserver === 'undefined') {
-      actions.seen(rowKey);
-      return undefined;
-    }
-    const observer = new IntersectionObserver((entries) => {
-      if (!entries.some((entry) => entry.isIntersecting)) return;
-      observer.disconnect();
-      actions.seen(rowKey);
-    });
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, [watch, rowKey, actions]);
+  const { rowKey, label, count, expanded, hidden, noPrint, autoNote, icon, actions } = props;
   const notes = [hidden ? t.layers.hidden : null, autoNote || null].filter(Boolean).join('；');
   return (
-    <RowItem row={props} expanded={expanded} itemRef={item}>
+    <RowItem row={props} expanded={expanded}>
       <Switches {...props} />
       <button
         type="button"
@@ -427,18 +410,36 @@ function metaTarget(node: LayerNode, page: number): MetaTarget {
   return { ids: nodeIds(node) };
 }
 
-/** 行上的名字。段落行的名字是第一行的字（`nameOf` 读到的），读不到时写“文字段落”。 */
-function rowLabel(node: LayerNode, nameOf: (object: PageObject) => string): string {
+/** 行上的名字。段落行的名字是第一行的字（`textOf` 读到的），读不到时写“文字段落”。 */
+function rowLabel(node: LayerNode, textOf: TextNameOf): string {
   switch (node.kind) {
     case 'object':
-      return layerLabel(node.object);
+      return layerLabel(node.object, textOf(node.object));
     case 'group':
       return groupLabel(node.info);
     case 'layer':
       return node.layer;
     case 'paragraph':
-      return nameOf(firstLine(node)) || t.layers.paragraph;
+      return textOf(firstLine(node)) || t.layers.paragraph;
   }
+}
+
+/**
+ * 筛选对不对得上一个对象：行上的名字、文字内容（起了别的名字的按内容也找得到）、种类，“不打印”（`noPrint` 为真时）。
+ */
+function objectMatches(
+  object: PageObject,
+  query: string,
+  textOf: TextNameOf | null,
+  noPrint: boolean,
+): boolean {
+  const text = textOf?.(object);
+  return (
+    layerLabel(object, text).toLowerCase().includes(query) ||
+    (text?.toLowerCase().includes(query) ?? false) ||
+    t.objectTypes[object.type].includes(query) ||
+    (noPrint && printsNot(object))
+  );
 }
 
 /** 自动收起来的行的图标：图层、几行字。 */
@@ -458,18 +459,22 @@ function sameIds(a: readonly string[], b: readonly string[]): boolean {
 
 /**
  * 图层面板：按页列出对象（顶层在上），点选与画布选区同步；编组收成一行，可以展开；不在编组里的对象，同一个 PDF 图层的、
- * 排成一段的文字也各收成一行（见 `layerTree`）。按名字、种类、图层名或“不打印”筛选；拖动一行（或
- * 选中的几行）放到同一层别的行的上面或下面，调整层级。只能叠加内容的页、筛选的时候不能拖。每一行前面是“显示”“锁定”
+ * 排成一段的文字也各收成一行（见 `layerTree`）。文字行的名字是它的文字内容（见 `shell/textNames`）。按名字、文字
+ * 内容、种类、图层名或“不打印”筛选；拖动一行（或选中的几行）放到同一层别的行的上面或下面，调整层级。只能叠加内容的页、筛选的时候不能拖。每一行前面是“显示”“锁定”
  * 两个开关：隐藏只在本次会话有效（方案 4.3），锁定尽量存进文件（见 `store/grouping`）。双击名字改名。
  *
  * 一页的对象可以有几千个，所以做了三件事：每一行是 `memo` 过的 [`ObjectRow`]、[`ContainerRow`]，列表重画时没变的行
  * 不重画；收起的行里面的不生成；样式表里让屏外的行不排版、不绘制（`shell.css` 里的 `.mg-layers > li`）。
  */
-export function LayersPanel() {
+export function LayersPanel({ api }: { readonly api?: PanelVisibility }) {
+  const visible = usePanelVisible(api);
   const doc = useEditorStore(activeDocument);
   const setSelection = useEditorStore((s) => s.setSelection);
   const setHidden = useEditorStore((s) => s.setHidden);
   const setGroupScope = useEditorStore((s) => s.setGroupScope);
+  const shortcuts = useEditorStore((s) => s.shortcutMap);
+  /** 现在的快捷键，写在右键菜单项的右边 */
+  const keyOf = (id: CommandId) => keyHint(shortcuts, id, '{key}') || undefined;
   const host = useEditorHost();
   const [filter, setFilter] = useState('');
   /** 拖着的对象；没在拖时为 null。行上没有东西要跟着它变，所以不放进 state，免得一开始拖就重画整个列表 */
@@ -497,10 +502,9 @@ export function LayersPanel() {
   const objects = page?.objects;
   const tree = useMemo(() => layerTree(objects ?? []), [objects]);
   const nodes = useMemo(() => indexTree(tree), [tree]);
-  const names = useParagraphNames(documentId, editor);
-  const nameOf = names.nameOf;
-  // 筛选时段落名读到了要重算列出哪些行；不筛选时读到名字只重画段落行
-  const searchNames = query ? names : null;
+  const textOf = useTextNames(doc, page, editor, visible);
+  // 筛选时名字读到了要重算列出哪些行；不筛选时只重画名字变了的行
+  const searchNames = query ? textOf : null;
   const isOpen = useMemo(
     () => (node: ContainerNode) =>
       open.get(openKey(documentId, openId(node))) ?? openByDefault(node),
@@ -512,10 +516,8 @@ export function LayersPanel() {
     if (!searchNames) return treeRows(tree, isOpen, null);
     return treeRows(tree, isOpen, (node) =>
       node.kind === 'object'
-        ? layerLabel(node.object).toLowerCase().includes(query) ||
-          t.objectTypes[node.object.type].includes(query) ||
-          (wantsNoPrint && printsNot(node.object))
-        : rowLabel(node, searchNames.nameOf).toLowerCase().includes(query) ||
+        ? objectMatches(node.object, query, searchNames, wantsNoPrint)
+        : rowLabel(node, searchNames).toLowerCase().includes(query) ||
           (wantsNoPrint && node.members.every(printsNot)),
     );
   }, [tree, isOpen, query, searchNames, wantsNoPrint]);
@@ -534,7 +536,7 @@ export function LayersPanel() {
       if (node.kind === 'object') {
         const { object } = node;
         return {
-          label: layerLabel(object),
+          label: layerLabel(object, textOf(object)),
           lock: objectLockState({ permissions }, { page, object }, session, engine),
           problem: object.component?.box?.overflow ? overflowText(object) : '',
           stuck: false,
@@ -559,15 +561,15 @@ export function LayersPanel() {
         stuck: node.members.some((object) => object.locked || session.has(object.id)),
       };
     });
-  }, [rows, page, sessionLocks, engine, permissions]);
+  }, [rows, page, sessionLocks, engine, permissions, textOf]);
   /** 做事的时候要查的树 */
   const latestNodes = useRef(nodes);
   const latestTree = useRef(tree);
-  const latestNames = useRef(names);
+  const latestText = useRef(textOf);
   useLayoutEffect(() => {
     latestNodes.current = nodes;
     latestTree.current = tree;
-    latestNames.current = names;
+    latestText.current = textOf;
   });
   // 作者用权限密码不许修改时：拖不动，几项菜单灰着、悬停写原因（删除、剪切、复制、粘贴、导出点了弹密码框）
   const modifyBlocked = documentRestriction(doc, 'modify');
@@ -585,7 +587,7 @@ export function LayersPanel() {
     if (searchNames) {
       for (const node of nodes.values()) {
         if (node.kind !== 'paragraph') continue;
-        if (!rowLabel(node, searchNames.nameOf).toLowerCase().includes(query)) continue;
+        if (!rowLabel(node, searchNames).toLowerCase().includes(query)) continue;
         for (const id of nodeIds(node)) inParagraph.add(id);
       }
     }
@@ -595,9 +597,7 @@ export function LayersPanel() {
         (object) =>
           !query ||
           inParagraph.has(object.id) ||
-          (wantsNoPrint && printsNot(object)) ||
-          layerLabel(object).toLowerCase().includes(query) ||
-          t.objectTypes[object.type].includes(query) ||
+          objectMatches(object, query, searchNames, wantsNoPrint) ||
           (object.groups?.some((group) => groupLabel(group).toLowerCase().includes(query)) ??
             (object.layer?.toLowerCase().includes(query) || false)),
       );
@@ -802,10 +802,6 @@ export function LayersPanel() {
         const id = openKey(documentId, openId(item));
         setOpen((now) => new Map(now).set(id, expand));
       },
-      seen: (key) => {
-        const item = node(key);
-        if (item?.kind === 'paragraph') latestNames.current.want(firstLine(item));
-      },
       startRename: (key) => {
         const item = node(key);
         const { now, page } = latest();
@@ -832,7 +828,7 @@ export function LayersPanel() {
         const { page } = latest();
         // 名字没动过：不把默认名当成起的名字记下来
         if (value === null || !documentId || !item || !page) return;
-        if (value === rowLabel(item, latestNames.current.nameOf)) return;
+        if (value === rowLabel(item, latestText.current)) return;
         const to = metaTarget(item, page.index);
         rename(editorStore, documentId, to, value, host?.documentEditor(documentId));
       },
@@ -954,11 +950,9 @@ export function LayersPanel() {
     action(documentId);
   };
 
-  /** 菜单里编组、取消编组、锁定、改名几项 */
-  const groupItems = () => {
+  /** 菜单里锁定、设为不打印、改名几项 */
+  const metaItems = () => {
     if (!doc || !page || !menuNode) return null;
-    const group = groupBlocked(doc, target, editor);
-    const ungroup = ungroupBlocked(doc, target, editor);
     const own = metaTarget(menuNode, page.index);
     const lock = lockState(doc, own, editor);
     const renameReason = renameBlocked(doc, own, editor);
@@ -971,18 +965,6 @@ export function LayersPanel() {
     return (
       <>
         <ContextMenuItem
-          label={t.menuItems.group}
-          disabled={group !== null}
-          title={group ?? undefined}
-          onSelect={() => onTarget((id) => groupSelection(editorStore, id, target, editor))}
-        />
-        <ContextMenuItem
-          label={t.menuItems.ungroup}
-          disabled={ungroup !== null}
-          title={ungroup ?? undefined}
-          onSelect={() => onTarget((id) => ungroupSelection(editorStore, id, target, editor))}
-        />
-        <ContextMenuItem
           label={lock.locked ? t.layers.unlock : t.layers.lockLayer}
           disabled={lock.blocked !== undefined}
           title={lock.blocked ?? (lock.sessionOnly ? t.layers.sessionOnly : undefined)}
@@ -990,6 +972,7 @@ export function LayersPanel() {
         />
         <ContextMenuItem
           label={print.restore ? t.menuItems.restorePrint : t.menuItems.setNoPrint}
+          shortcut={keyOf('object.togglePrint')}
           disabled={print.blocked !== null}
           title={print.blocked ?? undefined}
           onSelect={() => onTarget((id) => toggleNoPrint(editorStore, id, target, editor))}
@@ -1003,6 +986,57 @@ export function LayersPanel() {
             rowActions.startRename(menuNode.key);
           }}
         />
+      </>
+    );
+  };
+
+  /** 菜单里编组、取消编组、拆开内容组和组件的几项 */
+  const structureItems = () => {
+    if (!doc || !menuNode) return null;
+    const group = groupBlocked(doc, target, editor);
+    const ungroup = ungroupBlocked(doc, target, editor);
+    return (
+      <>
+        <ContextMenuItem
+          label={t.menuItems.group}
+          shortcut={keyOf('object.group')}
+          disabled={group !== null}
+          title={group ?? undefined}
+          onSelect={() => onTarget((id) => groupSelection(editorStore, id, target, editor))}
+        />
+        <ContextMenuItem
+          label={t.menuItems.ungroup}
+          shortcut={keyOf('object.ungroup')}
+          disabled={ungroup !== null}
+          title={ungroup ?? undefined}
+          onSelect={() => onTarget((id) => ungroupSelection(editorStore, id, target, editor))}
+        />
+        <ContextMenuItem
+          label={t.menuItems.explodeForm}
+          shortcut={keyOf('object.explodeForm')}
+          disabled={!canExplode}
+          title={modifyBlocked ?? undefined}
+          onSelect={() => explodeLayer(target[0]!)}
+        />
+        {regenerate === null ? null : (
+          <ContextMenuItem
+            label={t.menuItems.regenerateComponent}
+            disabled={regenerate !== ''}
+            title={regenerate || undefined}
+            onSelect={() =>
+              onTarget((id) => regenerateComponent(editorStore, id, target[0]!, editor))
+            }
+          />
+        )}
+        {dissolve === null ? null : (
+          <ContextMenuItem
+            label={t.menuItems.dissolve}
+            shortcut={keyOf('object.dissolve')}
+            disabled={dissolve !== ''}
+            title={dissolve || undefined}
+            onSelect={() => onTarget((id) => dissolveComponents(editorStore, id, target, editor))}
+          />
+        )}
       </>
     );
   };
@@ -1152,12 +1186,11 @@ export function LayersPanel() {
                 );
               }
               const auto = node.kind !== 'group';
-              const first = node.kind === 'paragraph' ? firstLine(node) : null;
               return (
                 <ContainerRow
                   key={node.key}
                   {...common}
-                  label={node.kind === 'paragraph' ? rowLabel(node, nameOf) : fact.label}
+                  label={node.kind === 'paragraph' ? rowLabel(node, textOf) : fact.label}
                   selected={node.members.every((object) => selection.has(object.id))}
                   hidden={node.members.every((object) => hidden.has(object.id))}
                   locked={lock.locked}
@@ -1168,7 +1201,6 @@ export function LayersPanel() {
                   count={node.members.length}
                   expanded={expanded}
                   icon={node.kind === 'group' ? 'layers' : bundleIcons[node.kind]}
-                  watch={first ? boxSignature(first) : ''}
                   noPrint={node.members.every(printsNot)}
                 />
               );
@@ -1183,13 +1215,14 @@ export function LayersPanel() {
         <ContextMenu
           x={shownMenu.x}
           y={shownMenu.y}
-          label={rowLabel(menuNode, nameOf)}
+          label={rowLabel(menuNode, textOf)}
           opener={shownMenu.opener}
           className="mg-layer-context-menu"
           onClose={() => setMenu(null)}
         >
           <ContextMenuItem
             label={t.menuItems.cut}
+            shortcut={keyOf('edit.cut')}
             disabled={cutReason !== null}
             title={cutReason || undefined}
             onSelect={() =>
@@ -1198,6 +1231,7 @@ export function LayersPanel() {
           />
           <ContextMenuItem
             label={t.menuItems.copy}
+            shortcut={keyOf('edit.copy')}
             disabled={copyReason !== null}
             title={copyReason || undefined}
             onSelect={() =>
@@ -1206,6 +1240,7 @@ export function LayersPanel() {
           />
           <ContextMenuItem
             label={t.menuItems.paste}
+            shortcut={keyOf('edit.paste')}
             disabled={!commands || !editor?.pasteObjects || pasteReason !== null}
             title={pasteReason ?? undefined}
             onSelect={() => {
@@ -1216,50 +1251,51 @@ export function LayersPanel() {
           <ContextMenuItem
             icon="trash"
             label={t.menuItems.delete}
+            shortcut={keyOf('edit.delete')}
             disabled={!canDelete}
             onSelect={() => deleteLayers(target)}
           />
-          {groupItems()}
-          <ContextMenuItem
-            label={t.menuItems.explodeForm}
-            disabled={!canExplode}
-            title={modifyBlocked ?? undefined}
-            onSelect={() => explodeLayer(target[0]!)}
-          />
-          {regenerate === null ? null : (
+          <div className="mg-menu-sep" role="separator" />
+          {metaItems()}
+          <div className="mg-menu-sep" role="separator" />
+          {structureItems()}
+          <div className="mg-menu-sep" role="separator" />
+          <ContextSubmenu label={t.menuItems.clipMenu}>
             <ContextMenuItem
-              label={t.menuItems.regenerateComponent}
-              disabled={regenerate !== ''}
-              title={regenerate || undefined}
-              onSelect={() =>
-                onTarget((id) => regenerateComponent(editorStore, id, target[0]!, editor))
-              }
+              label={t.menuItems.clipWithShape}
+              shortcut={keyOf('object.clipWithShape')}
+              disabled={!menuClip?.ok}
+              title={menuClip && !menuClip.ok ? menuClip.reason : undefined}
+              onSelect={() => onTarget((id) => clipWithShape(editorStore, id, target, editor))}
             />
-          )}
-          {dissolve === null ? null : (
             <ContextMenuItem
-              label={t.menuItems.dissolve}
-              disabled={dissolve !== ''}
-              title={dissolve || undefined}
-              onSelect={() => onTarget((id) => dissolveComponents(editorStore, id, target, editor))}
+              label={t.menuItems.releaseClip}
+              shortcut={keyOf('object.releaseClip')}
+              disabled={!menuRelease?.ok}
+              title={menuRelease && !menuRelease.ok ? menuRelease.reason : undefined}
+              onSelect={() => onTarget((id) => releaseClip(editorStore, id, target, editor))}
             />
-          )}
+          </ContextSubmenu>
+          <div className="mg-menu-sep" role="separator" />
           {menuImage ? (
             <>
               <ContextMenuItem
                 label={t.menuItems.cropImage}
+                shortcut={keyOf('object.cropImage')}
                 disabled={!canEditMenuImage}
                 title={modifyBlocked ?? undefined}
                 onSelect={() => editImage(menuImage.id, 'object.cropImage')}
               />
               <ContextMenuItem
                 label={t.menuItems.replaceImage}
+                shortcut={keyOf('object.replaceImage')}
                 disabled={!canEditMenuImage}
                 title={modifyBlocked ?? undefined}
                 onSelect={() => editImage(menuImage.id, 'object.replaceImage')}
               />
               <ContextMenuItem
                 label={t.menuItems.exportOriginal}
+                shortcut={keyOf('object.exportOriginal')}
                 disabled={originalBlocked !== null || commands === null}
                 title={originalBlocked ?? exportOriginalNote(menuImage)}
                 onSelect={() => editImage(menuImage.id, 'object.exportOriginal')}
@@ -1268,20 +1304,9 @@ export function LayersPanel() {
           ) : null}
           <ContextMenuItem
             label={t.menuItems.exportImages}
+            shortcut={keyOf('object.exportImages')}
             disabled={!exportable}
             onSelect={exportLayers}
-          />
-          <ContextMenuItem
-            label={t.menuItems.clipWithShape}
-            disabled={!menuClip?.ok}
-            title={menuClip && !menuClip.ok ? menuClip.reason : undefined}
-            onSelect={() => onTarget((id) => clipWithShape(editorStore, id, target, editor))}
-          />
-          <ContextMenuItem
-            label={t.menuItems.releaseClip}
-            disabled={!menuRelease?.ok}
-            title={menuRelease && !menuRelease.ok ? menuRelease.reason : undefined}
-            onSelect={() => onTarget((id) => releaseClip(editorStore, id, target, editor))}
           />
         </ContextMenu>
       ) : null}

@@ -228,10 +228,13 @@ describe('图层面板：拖动改层级', () => {
   });
 });
 
+/** 右键菜单项上的字（不算右边的快捷键） */
+const labelOf = (item: Element) => item.querySelector('.mg-menu-label')?.textContent;
+
 /** 右键菜单里叫这个名字的一项；没有这一项时是 undefined。 */
 const menuItem = (label: string) =>
   [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(
-    (item) => item.textContent === label,
+    (item) => labelOf(item) === label,
   );
 
 describe('图层面板：右键删除', () => {
@@ -463,27 +466,26 @@ describe('图层面板：右键拆开内容组', () => {
     return { host, explodes };
   }
   const items = () => [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
-  const explodeItem = () => items().find((i) => i.textContent === t.menuItems.explodeForm);
+  const explodeItem = () => items().find((i) => labelOf(i) === t.menuItems.explodeForm);
 
   it('右键内容组：菜单里除了删除还有“拆开内容组”，点了拆开这个内容组并收起菜单', () => {
     withForms();
     const { host, explodes } = explodingHost();
     const view = render(host);
     fire(row(view, '内容组 1'), 'contextmenu');
-    expect(items().map((item) => item.textContent)).toEqual([
+    expect(items().map(labelOf)).toEqual([
       t.menuItems.cut,
       t.menuItems.copy,
       t.menuItems.paste,
       t.menuItems.delete,
-      t.menuItems.group,
-      t.menuItems.ungroup,
       t.layers.lockLayer,
       t.menuItems.setNoPrint,
       t.layers.rename,
+      t.menuItems.group,
+      t.menuItems.ungroup,
       t.menuItems.explodeForm,
+      t.menuItems.clipMenu,
       t.menuItems.exportImages,
-      t.menuItems.clipWithShape,
-      t.menuItems.releaseClip,
     ]);
     expect(explodeItem()!.disabled).toBe(false);
     act(() => explodeItem()!.click());
@@ -542,7 +544,7 @@ describe('图层面板：右键拆开内容组', () => {
 describe('图层面板：右键导出为图片', () => {
   const exportItem = () =>
     [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(
-      (found) => found.textContent === t.menuItems.exportImages,
+      (found) => labelOf(found) === t.menuItems.exportImages,
     )!;
   const asked = () => editorStore.getState().exportTarget;
   function exportingHost() {
@@ -624,8 +626,10 @@ describe('图层面板：右键剪切路径', () => {
   }
   const item = (label: string) =>
     [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(
-      (found) => found.textContent === label,
+      (found) => labelOf(found) === label,
     )!;
+  /** 剪切的两项在“剪切路径”下一级里：先展开它 */
+  const openClip = () => act(() => item(t.menuItems.clipMenu).click());
   const clip = () => item(t.menuItems.clipWithShape);
   const release = () => item(t.menuItems.releaseClip);
   const selection = () => editorStore.getState().documents['layers-doc']!.selection;
@@ -636,6 +640,7 @@ describe('图层面板：右键剪切路径', () => {
     const view = render(host);
     fire(row(view, '色块'), 'contextmenu');
     expect(selection()).toEqual(['a', 's']);
+    openClip();
     expect([clip().disabled, clip().title]).toEqual([false, '']);
     act(() => clip().click());
     expect(calls).toEqual([[['a'], 's']]);
@@ -647,10 +652,12 @@ describe('图层面板：右键剪切路径', () => {
     const { host, calls } = clippingHost();
     const view = render(host);
     fire(row(view, '椭圆'), 'contextmenu');
+    openClip();
     expect([clip().disabled, clip().title]).toEqual([true, t.clip.selectTwo]);
     expect([release().disabled, release().title]).toEqual([true, t.clip.notClipped]);
     act(() => clip().click());
     fire(row(view, '收货人'), 'contextmenu');
+    openClip();
     expect(release().disabled).toBe(false);
     act(() => release().click());
     expect(calls).toEqual([[['t'], null]]);
@@ -660,6 +667,7 @@ describe('图层面板：右键剪切路径', () => {
     act(() => editorStore.getState().setSelection('layers-doc', ['a', 's']));
     const view = render();
     fire(row(view, '色块'), 'contextmenu');
+    openClip();
     expect([clip().disabled, release().disabled]).toEqual([true, true]);
   });
 });
@@ -767,8 +775,15 @@ describe('图层面板：套打底图', () => {
     const view = render(host);
     fire(backdropRow(view), 'contextmenu');
     const items = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
-    // 宿主不能导出时“导出为图片”也灰着；剪切、复制、粘贴、剪切路径两项、编组、锁定、不打印、改名同样灰着
-    expect(items.map((item) => item.disabled)).toEqual(Array(13).fill(true));
+    // 宿主不能导出时“导出为图片”也灰着；剪切、复制、粘贴、编组、锁定、不打印、改名同样灰着；
+    // “剪切路径”能展开，里面两项灰着
+    expect(items).toHaveLength(12);
+    expect(items.filter((item) => !item.disabled).map(labelOf)).toEqual([t.menuItems.clipMenu]);
+    act(() => menuItem(t.menuItems.clipMenu)!.click());
+    expect([
+      menuItem(t.menuItems.clipWithShape)!.disabled,
+      menuItem(t.menuItems.releaseClip)!.disabled,
+    ]).toEqual([true, true]);
     act(() => menuItem(t.menuItems.delete)!.click());
     expect(deletions).toEqual([]);
   });
@@ -778,7 +793,7 @@ describe('图层面板：套打底图', () => {
     const view = render({ ...host, exportImages: () => Promise.resolve(null) });
     fire(backdropRow(view), 'contextmenu');
     const item = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(
-      (found) => found.textContent === t.menuItems.exportImages,
+      (found) => labelOf(found) === t.menuItems.exportImages,
     )!;
     expect(item.disabled).toBe(false);
     act(() => item.click());
