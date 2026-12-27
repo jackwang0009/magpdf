@@ -51,6 +51,18 @@ export const WORKSPACE_IDS: readonly WorkspaceId[] = ['basic', 'freight'];
 export const DEFAULT_WORKSPACE: WorkspaceId = 'freight';
 /** 右侧上面那一组默认占的高度 */
 export const RIGHT_TOP_SHARE = 5 / 8;
+/** 工作台矮于这个高度时上下对半分：下面的图层、识别面板才放得下几行 */
+export const SHORT_WORKBENCH_HEIGHT = 760;
+
+/** 工作台这么高时右侧上面那一组默认占多少（《交互设计》5）。 */
+export function defaultRightTopShare(height: number): number {
+  return height < SHORT_WORKBENCH_HEIGHT ? 1 / 2 : RIGHT_TOP_SHARE;
+}
+
+/** 高 `height` 的两组按 `share` 分和按 `usual` 分差不到 1 px。 */
+export function isShare(share: number, usual: number, height: number): boolean {
+  return Math.abs(share - usual) * height <= 1;
+}
 
 export function workspaceLabel(id: WorkspaceId): string {
   return t.workspaces[id];
@@ -241,10 +253,17 @@ export function rightDockTopShare(layout: SerializedDockview): number | undefine
   return rightDockSplit(layout)?.share;
 }
 
-function upgradeRightDock(layout: SerializedDockview): SerializedDockview {
+/** 右侧的分隔条还在 5/8 上（差 1 px 以内）：用户没拖过，打开时按工作台现在的高度重算。 */
+export function rightDockUntouched(layout: SerializedDockview): boolean {
   const split = rightDockSplit(layout);
-  if (!split || split.share > 0.5) return layout;
-  const topHeight = Math.round(split.height * RIGHT_TOP_SHARE);
+  return split !== undefined && isShare(split.share, RIGHT_TOP_SHARE, split.height);
+}
+
+/** 右侧上下两组改按 `share` 分（藏着一组、没有这两组时原样返回）。输入不改动。 */
+export function withRightTopShare(layout: SerializedDockview, share: number): SerializedDockview {
+  const split = rightDockSplit(layout);
+  if (!split) return layout;
+  const topHeight = Math.round(split.height * share);
   const right = {
     ...split.branch,
     data: [
@@ -257,6 +276,12 @@ function upgradeRightDock(layout: SerializedDockview): SerializedDockview {
     data: split.children.map((node) => (node === split.branch ? right : node)),
   };
   return { ...layout, grid: { ...layout.grid, root: root as SerializedDockview['grid']['root'] } };
+}
+
+/** 版本 2 的布局里下面那组占一半以上（旧的默认比例）：改成现在的 5/8。 */
+function upgradeRightDock(layout: SerializedDockview): SerializedDockview {
+  const share = rightDockTopShare(layout);
+  return share === undefined || share > 0.5 ? layout : withRightTopShare(layout, RIGHT_TOP_SHARE);
 }
 
 /** 从 dockview 当前布局中去掉文档面板（文档随会话走，不属于工作区） */

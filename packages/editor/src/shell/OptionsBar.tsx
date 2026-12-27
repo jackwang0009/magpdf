@@ -1,5 +1,5 @@
 import { Checkbox, Icon, IconButton, VerticalSeparator } from '@magpdf/ui';
-import type { ReactNode } from 'react';
+import type { FocusEvent, ReactNode, WheelEvent } from 'react';
 import { format, t } from '../i18n';
 import { alignReason, distributeReason } from '../store/arrange';
 import { activeDocument, useEditorStore } from '../store/editorStore';
@@ -28,6 +28,7 @@ import type { BoxAxis } from './useSelectionBox';
  * 选择工具显示框选方式、对齐和分布、选区的 X、Y、W、H（按偏好设置的单位，能改）；抓手、缩放显示缩放命令和比例；文字工具显示
  * 新建文字的字体和字号（和字符面板里新建文字的样式是同一份）；形状工具显示下一次画出来的样子；吸管显示吸到的颜色
  * 用到哪一样、上次吸到什么；裁剪工具显示怎么用和“取消裁剪”。自由变换中换成变换的那一套（《交互设计》2.2）。
+ * 选择工具以外的工具，X、Y、W、H 选中了对象才在行尾出现；操作提示只在没选中时写。窄窗口里怎么放得下见 shell.css。
  */
 export function OptionsBar() {
   const commands = useShellCommands();
@@ -37,19 +38,28 @@ export function OptionsBar() {
   const setToolOptions = useEditorStore((s) => s.setToolOptions);
   const session = useEditorStore((s) => s.transform);
   const shortcutMap = useEditorStore((s) => s.shortcutMap);
+  const selected = (doc?.selection.length ?? 0) > 0;
+  // 这几个工具没选中对象时，X、Y、W、H 只能灰着：整组不占地方
+  const withBox = tool === 'text' || tool === 'shape' || tool === 'eyedropper' || tool === 'crop';
+  const hint = (text: string) =>
+    selected ? null : (
+      <span className="mg-hint" title={text}>
+        {text}
+      </span>
+    );
 
   if (session && session.documentId === doc?.snapshot.id) {
     return (
-      <div className="mg-options" role="toolbar" aria-label={t.options.label}>
+      <OptionsRow>
         <span className="mg-current-tool">{t.transform.bar}</span>
         <VerticalSeparator />
         <TransformBar session={session} />
-      </div>
+      </OptionsRow>
     );
   }
 
   return (
-    <div className="mg-options" role="toolbar" aria-label={t.options.label}>
+    <OptionsRow>
       <span className="mg-current-tool">{toolLabel(tool)}</span>
       <VerticalSeparator />
       {tool === 'select' || tool === 'direct-select' ? (
@@ -98,45 +108,70 @@ export function OptionsBar() {
             disabled={!doc}
             onClick={() => commands.run('view.fitPage')}
           />
-          <span className="mg-hint">{t.options.zoomHint}</span>
+          {hint(t.options.zoomHint)}
         </>
       ) : null}
       {tool === 'text' ? (
         <>
           <NewTextFontPicker compact />
           <TextSizeField />
-          <span className="mg-hint">{t.options.textToolHint}</span>
-          <VerticalSeparator />
-          <SelectionFields doc={doc} />
+          {hint(t.options.textToolHint)}
         </>
       ) : null}
-      {tool === 'shape' ? (
-        <>
-          <ShapeOptions />
-          <VerticalSeparator />
-          <SelectionFields doc={doc} />
-        </>
-      ) : null}
+      {tool === 'shape' ? <ShapeOptions /> : null}
       {tool === 'eyedropper' ? (
         <>
           <EyedropperOptions />
-          <VerticalSeparator />
-          <SelectionFields doc={doc} />
+          {hint(t.colors.eyedropperHint)}
         </>
       ) : null}
       {tool === 'crop' ? (
         <>
           <CropOptions doc={doc} />
+          {hint(t.options.cropHint)}
+        </>
+      ) : null}
+      {/* 放在行尾：选中、取消选中时前面的东西不跳 */}
+      {withBox && selected ? (
+        <>
           <VerticalSeparator />
           <SelectionFields doc={doc} />
         </>
       ) : null}
+    </OptionsRow>
+  );
+}
+
+/**
+ * 选项栏这一条。窗口窄到放不下时（1280 以下）可以横着滚：鼠标滚轮上下滚当横着滚；焦点移到看不见的框时滚过去。
+ */
+function OptionsRow({ children }: { readonly children: ReactNode }) {
+  const scrollSideways = (event: WheelEvent<HTMLDivElement>) => {
+    const bar = event.currentTarget;
+    // 按着 Ctrl 是缩放；横向滚轮、Shift + 滚轮浏览器自己就会横着滚
+    if (event.ctrlKey || event.deltaX !== 0 || bar.scrollWidth <= bar.clientWidth) return;
+    bar.scrollLeft += event.deltaY;
+  };
+  const reveal = (event: FocusEvent<HTMLDivElement>) => {
+    const bar = event.currentTarget;
+    if (bar.scrollWidth <= bar.clientWidth) return;
+    event.target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  };
+  return (
+    <div
+      className="mg-options"
+      role="toolbar"
+      aria-label={t.options.label}
+      onWheel={scrollSideways}
+      onFocus={reveal}
+    >
+      {children}
     </div>
   );
 }
 
 /**
- * 裁剪工具：“取消裁剪”（和“页面”菜单里的是同一条命令：页面面板里选中的页，没选过就是当前页）和一句怎么用。
+ * 裁剪工具：“取消裁剪”（和“页面”菜单里的是同一条命令：页面面板里选中的页，没选过就是当前页）。
  * 知道没有裁过的页上按钮是灰的；别的页引擎没说裁没裁过，点了才知道。
  */
 function CropOptions({ doc }: { readonly doc: DocumentState | undefined }) {
@@ -149,20 +184,17 @@ function CropOptions({ doc }: { readonly doc: DocumentState | undefined }) {
   const blocked =
     !pageAbilities(host, doc?.snapshot.id).resetCrop || uncropped || restricted !== null;
   return (
-    <>
-      <button
-        type="button"
-        className="mg-option-button"
-        disabled={blocked}
-        title={restricted ?? undefined}
-        onClick={() => commands.run('page.resetCrop')}
-      >
-        {pages.length > 1
-          ? format(t.pages.resetCropSome, { n: pages.length })
-          : t.menuItems.resetCrop}
-      </button>
-      <span className="mg-hint">{t.options.cropHint}</span>
-    </>
+    <button
+      type="button"
+      className="mg-option-button"
+      disabled={blocked}
+      title={restricted ?? undefined}
+      onClick={() => commands.run('page.resetCrop')}
+    >
+      {pages.length > 1
+        ? format(t.pages.resetCropSome, { n: pages.length })
+        : t.menuItems.resetCrop}
+    </button>
   );
 }
 

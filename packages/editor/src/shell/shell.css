@@ -197,18 +197,38 @@ textarea:focus {
   margin: 0;
 }
 
-/* ---- 选项栏 ---- */
+/* ---- 选项栏 ----
+ * 1280 宽起任何工具都不出横向滚动条：放不下时操作提示先让位（末尾省略），再按选项栏自己的宽度分档收紧（本节末尾的
+ * @container，断点用 em，字号大了跟着提前收紧）。更窄的窗口里可以横着滚。
+ */
 .mg-options {
   flex: 1;
   min-width: 0;
   height: 100%;
   display: flex;
   align-items: center;
-  gap: 6px;
   white-space: nowrap;
   overflow: auto hidden;
   scrollbar-width: thin;
   scrollbar-color: var(--mg-line) transparent;
+  container-type: inline-size;
+}
+/* 间距写成外边距、不用 gap：收紧时要在 @container 里改，而容器查询改不了容器自己 */
+.mg-options > * {
+  flex: none;
+}
+.mg-options > * + * {
+  margin-inline-start: 6px;
+}
+.mg-options > .mg-vsep {
+  margin-inline: 10px 4px;
+}
+.mg-options > .mg-hint {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-inline-start: 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .mg-current-tool {
   flex: none;
@@ -221,9 +241,11 @@ textarea:focus {
   align-items: center;
   gap: 4px;
 }
-/* 选项栏里的数值框：标签加输入框，宽度固定，不随栏宽挤 */
-.mg-options .mg-option-number .mg-mm-field {
-  width: 80px;
+/* 选项栏里的数值框：标签加输入框，输入框按字号定宽（放得下“1234.56”），不随栏宽挤 */
+.mg-options .mg-option-number .mg-mm-field .mg-input {
+  flex: none;
+  width: 3.9em;
+  padding: 0 3px;
 }
 .mg-options .mg-ibtn:disabled {
   opacity: 0.4;
@@ -284,7 +306,6 @@ textarea:focus {
 .mg-hint {
   color: var(--mg-text-muted);
   font-size: var(--mg-font-size-small);
-  margin-left: 8px;
 }
 /* 文字工具的字号框 */
 .mg-text-size {
@@ -309,7 +330,8 @@ textarea:focus {
   min-height: 22px;
 }
 .mg-options .mg-shape-number .mg-props-number {
-  width: 76px;
+  /* 12 px 字时 76 px；按字号放大，大字时数照样放得下 */
+  width: 6.34em;
 }
 .mg-options .mg-style-button {
   width: 24px;
@@ -340,6 +362,120 @@ textarea:focus {
 }
 .mg-paint > .mg-style-field {
   flex: 1;
+}
+/* 有长短两种写法的标签（圆角半径、圆角），平时写长的 */
+.mg-label-short {
+  display: none;
+}
+
+/* 一档：窄于 102em（12 px 字时约 1560 px 以下的窗口）收窄间距、数值框、颜色框。数值框仍放得下“1234.56”和单位 */
+@container (max-width: 102em) {
+  .mg-options > * + * {
+    margin-inline-start: 4px;
+  }
+  .mg-options > .mg-vsep {
+    margin-inline: 6px 2px;
+  }
+  .mg-options > .mg-hint {
+    margin-inline-start: 10px;
+  }
+  .mg-options .mg-fields,
+  .mg-options .mg-option-field,
+  .mg-options .mg-transform-bar,
+  .mg-options .mg-paint {
+    gap: 3px;
+  }
+  .mg-options .mg-option-number .mg-mm-field {
+    gap: 2px;
+  }
+  .mg-options .mg-option-number .mg-mm-field .mg-input {
+    padding: 0 2px;
+  }
+  .mg-options .mg-color-field {
+    width: auto;
+    gap: 4px;
+    padding: 0 4px;
+  }
+  .mg-options .mg-color-field .mg-input {
+    flex: none;
+    width: 7ch;
+  }
+  .mg-options .mg-props-number,
+  .mg-options .mg-shape-number .mg-props-number {
+    width: auto;
+    gap: 3px;
+    padding: 0 3px;
+  }
+  .mg-options .mg-props-number .mg-input {
+    flex: none;
+    width: 3.9em;
+  }
+  .mg-options .mg-option-button {
+    padding: 0 5px;
+  }
+  .mg-options .mg-style-button {
+    width: 22px;
+  }
+  .mg-options .mg-role-button {
+    width: auto;
+    padding: 0 5px;
+  }
+}
+/* 二档：窄于 96em（约 1490 px 以下）。形状工具的控件最多：工具名（形状下拉框里写着）和“粗细”“线型”两个看值就懂的
+   标签收起来（悬停能看到名称），“圆角半径”写“圆角” */
+@container (max-width: 96em) {
+  .mg-options:has(.mg-shape-select) > .mg-current-tool,
+  .mg-options:has(.mg-shape-select) > .mg-current-tool + .mg-vsep {
+    display: none;
+  }
+  .mg-options > .mg-shape-select {
+    margin-inline-start: 0;
+    padding: 0 2px;
+  }
+  .mg-options .mg-line-width-field > .mg-option-label,
+  .mg-options .mg-dash-field > .mg-option-label,
+  .mg-options .mg-radius-field .mg-label-full {
+    display: none;
+  }
+  .mg-options .mg-radius-field .mg-label-short {
+    display: inline;
+  }
+  .mg-options .mg-paint-field .mg-style-button {
+    width: 20px;
+  }
+}
+/* 三档：窄于 83em（12 px 字时约 1330 px 以下的窗口，比如 1280 的屏幕）。形状工具整条用小字号；1366 不用 */
+@container (max-width: 83em) {
+  .mg-options:has(.mg-shape-select) > * {
+    font-size: var(--mg-font-size-small);
+  }
+}
+/* 四档：窄于 75em。12 px 字时只在 1280 以下的窗口碰得到（那里可以横着滚），主要给大字号用：都不写工具名；“填充”
+   “描边”收起来、描边的色块画成空心框（和工具栏末尾的一样）；形状工具里 X、Y、W 的单位省掉，H 后面照写 */
+@container (max-width: 75em) {
+  .mg-options > .mg-current-tool,
+  .mg-options > .mg-current-tool + .mg-vsep {
+    display: none;
+  }
+  .mg-options > .mg-current-tool + .mg-vsep + * {
+    margin-inline-start: 0;
+  }
+  .mg-options .mg-paint-field > .mg-option-label {
+    display: none;
+  }
+  .mg-options .mg-stroke-field .mg-color-swatch {
+    width: 8px;
+    height: 8px;
+    padding: 3px;
+    /* 蒙版只看不透明度：挖掉中间，剩下一圈 */
+    mask:
+      linear-gradient(var(--mg-text) 0 0) content-box,
+      linear-gradient(var(--mg-text) 0 0);
+    mask-composite: exclude;
+  }
+  .mg-options:has(.mg-shape-select) .mg-fields > .mg-option-number:not(:last-child) .mg-field-unit {
+    display: none;
+  }
 }
 
 /* ---- 主体 ---- */
@@ -566,8 +702,12 @@ textarea:focus {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* 搜索框、列表的左边和上面标签的文字对齐；右边少留一点，抵掉左边多出的，格子大小照旧 */
+.mg-components-panel > .mg-panel-toolbar {
+  padding-inline-start: var(--mg-panel-padding);
+}
 .mg-components-panel > .mg-panel-body {
-  padding: 3px 6px var(--mg-panel-padding);
+  padding: 3px 4px var(--mg-panel-padding) var(--mg-panel-padding);
   scrollbar-width: thin;
   scrollbar-color: var(--mg-ruler-tick) transparent;
 }
@@ -704,6 +844,22 @@ textarea:focus {
 }
 .mg-comp-items[data-view='grid'] .mg-comp-name {
   font-size: clamp(calc(var(--mg-font-size-small) - 1px), 4.8cqi, var(--mg-font-size-small));
+  /* 放不下时折成两行，不截断；格子大小不变，图跟着往上挪 */
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: center;
+  text-wrap: balance;
+  line-height: 1.1;
+}
+/* 面板窄、格子小时图小一点，两行名字放得下 */
+@container (max-width: 18em) {
+  .mg-comp-items[data-view='grid'] .mg-comp-item {
+    gap: 2px;
+  }
+  .mg-comp-items[data-view='grid'] .mg-comp-preview {
+    width: 32px;
+    height: 22px;
+  }
 }
 /* 组件面板悬停大图（《交互设计》5.1）：挂在 body 上，盖在面板旁边，不接鼠标 */
 .mg-comp-card {
@@ -1298,6 +1454,10 @@ textarea:focus {
 .mg-character-form,
 .mg-paragraph-form {
   align-items: start;
+}
+/* “首行缩进”四个字放得下一行 */
+.mg-paragraph-form {
+  grid-template-columns: 4em minmax(0, 1fr);
 }
 /* 标签和第一行控件对齐（控件高一行，标签文字垂直居中在这一行里） */
 .mg-character-form > .mg-props-label,
@@ -3039,6 +3199,27 @@ button.mg-history-step:not(:disabled):hover {
 }
 .dockview-theme-magpdf .dv-tabs-and-actions-container {
   border-bottom: 1px solid var(--mg-separator);
+  container-type: inline-size;
+}
+/* 工具面板的标签（PanelTab）：只有选中的露出“×”，没选中的不给它留位置，280 px 的右栏里五个标签排得下 */
+.dockview-theme-magpdf .dv-tab.dv-inactive-tab .mg-panel-tab .dv-default-tab-action {
+  display: none;
+}
+.dockview-theme-magpdf .dv-tab.dv-inactive-tab .mg-panel-tab .dv-default-tab-content {
+  margin-right: 0;
+}
+/* 一组里只有一个工具面板时（左边的“组件”）标签占满整行，左边照样留 8 px，和下面的内容对齐 */
+.dockview-theme-magpdf
+  .dv-tabs-and-actions-container.dv-single-tab
+  .dv-tabs-container
+  .dv-tab:has(.mg-panel-tab) {
+  padding-left: 8px;
+}
+/* 栏窄、字又大时标签的左右边距收一点 */
+@container (max-width: 21em) {
+  .dockview-theme-magpdf .dv-tab:has(.mg-panel-tab) {
+    padding-inline: 6px;
+  }
 }
 .dockview-theme-magpdf .dv-groupview:has(.mg-properties-panel, .mg-layers-panel) .dv-active-tab {
   box-shadow: inset 0 -2px 0 var(--mg-accent);
@@ -3053,11 +3234,45 @@ button.mg-history-step:not(:disabled):hover {
   background: var(--mg-separator);
 }
 
-/* 识别面板（OCR）：识别当前页、查找、复制 */
-.mg-ocr-panel .mg-panel-body {
+/* 识别面板（OCR）：识别当前页、查找、复制。上面的控件和下面的按钮不动，中间的结果列表和说明滚；中间放不下
+   120 px 时（.mg-ocr-scroll-whole）整个面板滚、中间不自己滚，任何时候只有一条滚动条 */
+.mg-ocr-panel .mg-panel-body,
+.mg-ocr-top,
+.mg-ocr-middle {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
+}
+.mg-ocr-top,
+.mg-ocr-bottom {
+  flex: none;
+}
+.mg-ocr-middle {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+.mg-ocr-middle > * {
+  flex: none;
+}
+.mg-ocr-bottom {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.mg-ocr-scroll-whole .mg-ocr-middle {
+  flex: none;
+  overflow: visible;
+}
+/* 「写入文字层」：写不进去时下面写原因，单占一行 */
+.mg-ocr-layer {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+.mg-ocr-layer:has(.mg-ocr-hint) {
+  flex-basis: 100%;
 }
 .mg-ocr-controls {
   display: flex;
@@ -3096,15 +3311,6 @@ button.mg-history-step:not(:disabled):hover {
 }
 .mg-ocr-button:disabled {
   opacity: 0.5;
-}
-/* 写入文字层：按钮和说明在一起，和上面的复制按钮隔开一点 */
-.mg-ocr-layer {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 4px;
-  padding-top: 4px;
-  border-top: 1px solid var(--mg-line);
 }
 .mg-ocr-primary:not(:disabled) {
   border-color: var(--mg-accent);
@@ -3516,12 +3722,8 @@ button.mg-history-step:not(:disabled):hover {
   transform: rotate(90deg);
 }
 .mg-ocr-lines {
-  flex: 1;
-  /* 至少露出六行左右；面板放不下时整个面板滚动 */
-  min-height: 150px;
   margin: 0;
   padding: 0;
-  overflow: auto;
   list-style: none;
   border: 1px solid var(--mg-line);
   border-radius: 2px;
@@ -5708,6 +5910,25 @@ button.mg-history-step:not(:disabled):hover {
   margin: 4px 0 0;
   color: var(--mg-text-muted);
   font-size: var(--mg-font-size-small);
+}
+/* 属性面板没选中对象时的当前页：和上面的“未选中对象”隔一条线 */
+.mg-current-page {
+  padding-top: 8px;
+  border-top: 1px solid var(--mg-separator);
+}
+/* 链接样子的按钮（页面属性…） */
+.mg-link-button {
+  margin-top: 8px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--mg-accent-text);
+  font: inherit;
+  font-size: var(--mg-font-size-small);
+  cursor: pointer;
+}
+.mg-link-button:hover {
+  text-decoration: underline;
 }
 /* 编号检查：标题后面跟着“在页面上标出”开关，下面是一条一个能点的结果 */
 .mg-number-head {

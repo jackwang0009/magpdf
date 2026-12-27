@@ -257,6 +257,7 @@ export const zhCN = {
     float: '浮动',
     closeGroup: '关闭面板组',
     openPanel: '打开{name}面板',
+    closePanel: '关闭{name}面板',
     gridView: '网格视图',
     listView: '列表视图',
     collapseComponents: '折叠组件面板',
@@ -1350,6 +1351,11 @@ export const zhCN = {
     imageOpacity: '不透明度',
     imageOpacityRange: '不透明度要在 30%–100% 之间',
     noSelection: '未选中对象',
+    /** 没选中对象时写当前页的几样 */
+    pageTitle: '第 {n} 页（共 {total} 页）',
+    orientation: '方向',
+    orientations: { portrait: '纵向', landscape: '横向', square: '正方形' },
+    pageProperties: '页面属性…',
     multiSelection: '已选 {n} 个对象',
     transform: '变换（{unit}）',
     rotation: '旋转',
@@ -2076,6 +2082,8 @@ export const zhCN = {
     /** custom 是文件里别的虚线：只在选中的就是它时列出来 */
     dashes: { solid: '实线', dashed: '虚线', dotted: '点线', custom: '自定义' },
     radius: '圆角半径',
+    /** 选项栏窄时的圆角半径 */
+    radiusShort: '圆角',
     radiusRange: '圆角半径要在 0–{max} mm 之间',
     opacity: '不透明度',
     opacityRange: '不透明度要在 0%–100% 之间',

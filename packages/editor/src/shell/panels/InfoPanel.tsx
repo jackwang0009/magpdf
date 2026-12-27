@@ -14,7 +14,6 @@ import { format, t } from '../../i18n';
 import { selectionFrame } from '../../store/arrange';
 import { activeDocument, useEditorStore } from '../../store/editorStore';
 import type { DocumentState } from '../../store/editorStore';
-import { documentRestriction, readOnlyReason } from '../../store/pageAccess';
 import { selectedObjects } from '../../store/paint';
 import { lengthNumber, lengthWithUnit } from '../../units';
 import type { LengthUnit } from '../../units';
@@ -22,8 +21,8 @@ import { cssPxPerPt } from '../../view/viewState';
 import { overlayOnlyDetail } from '../DocumentBanner';
 import { useEditorHost } from '../editorHost';
 import { NumberSection } from './NumberSection';
+import { pageFacts, pageSizeText } from './pageFacts';
 import { PanelFrame } from './PanelFrame';
-import { paperName } from './paperName';
 import { useSelectionColors } from './useColorQueries';
 import { usePanelVisible } from './usePanelVisible';
 import type { PanelVisibility } from './usePanelVisible';
@@ -195,22 +194,6 @@ function CursorSection({
   );
 }
 
-/** 页面尺寸（显示出来的宽 × 高）：按偏好设置的单位和 pt（单位就是 pt 时只写一遍）；对得上常用纸张时写名字。 */
-function pageSizeText(page: PageSnapshot, unit: LengthUnit): string {
-  const size =
-    unit === 'pt'
-      ? `${lengthNumber(page.width, unit)} × ${lengthWithUnit(page.height, unit)}`
-      : format(t.info.pageSizeValue, {
-          w: lengthNumber(page.width, unit),
-          h: lengthNumber(page.height, unit),
-          unit,
-          wpt: page.width.toFixed(2),
-          hpt: page.height.toFixed(2),
-        });
-  const paper = paperName(page.width, page.height);
-  return paper === null ? size : format(t.info.pagePaper, { size, paper });
-}
-
 /** 可见区域（PDF 用户空间）：`[左, 下, 右, 上]`，mm。 */
 function cropBoxText(box: readonly [number, number, number, number]): string {
   const [left, bottom, right, top] = box.map((value) => ptToMm(value).toFixed(2));
@@ -240,30 +223,14 @@ function PageSection({ doc }: { readonly doc: DocumentState }) {
 
   const page = doc.snapshot.pages[doc.currentPage];
   if (!page) return null;
-
-  const states = t.info.editableStates;
-  // 页本身连添加都不行、整份文档不许修改的只能查看；只是改不了原有内容的能往上添加
-  const blocked = readOnlyReason(page) ?? documentRestriction(doc, 'modify');
-  // 引擎打开的页（有页面编号）没有结论时不能说可以修改
-  const unchecked = page.key !== undefined && !doc.checkedPages?.has(page.key);
-  const [editable, reason] =
-    blocked !== null
-      ? [states.viewOnly, blocked]
-      : page.overlayOnly
-        ? [states.addOnly, format(t.overlayOnly.onePage, { pages: page.index + 1 })]
-        : [unchecked ? states.unchecked : states.full, null];
-  // 识别文字层写上之后，扫描页就有文字层了
-  const scan =
-    page.scan === 'scan' && page.objects.some((object) => object.ocrText)
-      ? 'scanWithText'
-      : page.scan;
+  const { editable, reason, scan, objects } = pageFacts(doc, page);
 
   const rows: (readonly [string, ReactNode])[] = [
     [
       t.info.pageNumber,
       format(t.info.pageOf, { n: page.index + 1, total: doc.snapshot.pages.length }),
     ],
-    [t.info.pageSize, pageSizeText(page, unit)],
+    [t.info.pageSize, pageSizeText(page, unit, true)],
   ];
   if (page.rotate !== undefined) {
     rows.push([t.info.rotation, format(t.info.degrees, { n: page.rotate })]);
@@ -271,10 +238,10 @@ function PageSection({ doc }: { readonly doc: DocumentState }) {
   if (page.cropBox) rows.push([t.info.cropBox, cropBoxText(page.cropBox)]);
   rows.push([
     t.info.objects,
-    page.unlisted ? t.info.objectsListing : format(t.info.objectCount, { n: page.objects.length }),
+    objects === null ? t.info.objectsListing : format(t.info.objectCount, { n: objects }),
   ]);
   if (scan) rows.push([t.info.scanKind, t.info.scanKinds[scan]]);
-  rows.push([t.info.editable, editable]);
+  rows.push([t.info.editable, t.info.editableStates[editable]]);
 
   return (
     <Section title={t.info.pageSection} sectionRef={section}>

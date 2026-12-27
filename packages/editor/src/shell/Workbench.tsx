@@ -8,6 +8,7 @@ import type { EditorStore } from '../store/editorStore';
 import { TileCanvas } from '../canvas/TileCanvas';
 import { DocumentBanner } from './DocumentBanner';
 import { DocumentTab, DocumentsWatermark } from './DocumentTab';
+import { PanelTab } from './PanelTab';
 import { useEditorHost } from './editorHost';
 import { CharacterPanel } from './panels/CharacterPanel';
 import { ColorPanel } from './panels/ColorPanel';
@@ -29,14 +30,14 @@ import {
   COMPONENTS_PANEL,
   DOC_PANEL_PREFIX,
   MAGPDF_THEME,
+  noteRightDock,
   resizeWorkspace,
   setPanelsHidden,
   sizeComponentsPanel,
   tidyEmptyGroups,
 } from './workbenchState';
-import { PANEL_IDS, RIGHT_BOTTOM_GROUP_ID, RIGHT_TOP_GROUP_ID } from '../workspace/workspaceTypes';
+import { PANEL_IDS } from '../workspace/workspaceTypes';
 import type { PanelId, WorkspaceLayout } from '../workspace/workspaceTypes';
-import { rightDockTopShare } from '../workspace/workspaces';
 
 export interface WorkbenchProps {
   readonly store: EditorStore;
@@ -117,11 +118,8 @@ export function Workbench({ store, workspace, onLayoutChange, onReady }: Workben
   }));
   const workspaceRef = useRef(workspace);
   workspaceRef.current = workspace;
-  // Dockview 可能先缩放面板，再通知工作台容器尺寸变化。这里记住缩放前的分隔比例。
-  const rightDock = useRef<{ height: number; topShare: number | undefined }>({
-    height: 0,
-    topShare: undefined,
-  });
+  // Dockview 可能先缩放面板，再通知工作台容器尺寸变化：高度对不上时，布局变化不是用户拖的分隔条
+  const dockHeight = useRef(0);
   /** 正在重排布局。这期间文档面板被拿掉只是为了重建，不是用户关了文档。 */
   const rebuilding = useRef(false);
 
@@ -161,8 +159,8 @@ export function Workbench({ store, workspace, onLayoutChange, onReady }: Workben
       // 那是给“用户关了标签页”用的；不拦住的话，切换一次工作区，打开的文档就全被关掉了。
       rebuilding.current = true;
       try {
-        const topShare = applyWorkspace(api, workspaceRef.current, width, height);
-        rightDock.current = { height: api.height, topShare };
+        applyWorkspace(api, workspaceRef.current, width, height);
+        dockHeight.current = api.height;
         for (const panel of [...api.panels]) {
           if (panel.id.startsWith(DOC_PANEL_PREFIX)) api.removePanel(panel);
         }
@@ -257,13 +255,8 @@ export function Workbench({ store, workspace, onLayoutChange, onReady }: Workben
         frame = 0;
         const api = apiRef.current;
         if (!api) return;
-        resizeWorkspace(
-          api,
-          container.clientWidth,
-          container.clientHeight,
-          rightDock.current.topShare,
-        );
-        rightDock.current.height = api.height;
+        resizeWorkspace(api, container.clientWidth, container.clientHeight);
+        dockHeight.current = api.height;
       });
     });
     observer.observe(container);
@@ -298,17 +291,11 @@ export function Workbench({ store, workspace, onLayoutChange, onReady }: Workben
       if (store.getState().panelsHidden) return;
       // 面板关光了、拖走了的组：两侧的藏起来，另开的拆掉
       tidyEmptyGroups(api);
-      // 右侧藏着一组时看不出上下的比例，留着原来记的
-      const rightHidden = [RIGHT_TOP_GROUP_ID, RIGHT_BOTTOM_GROUP_ID].some(
-        (id) => api.getGroup(id)?.api.isVisible === false,
-      );
       if (
-        !rightHidden &&
-        api.height === rightDock.current.height &&
+        api.height === dockHeight.current &&
         (reasons.has('geometry') || reasons.has('structure'))
-      ) {
-        rightDock.current.topShare = rightDockTopShare(api.toJSON());
-      }
+      )
+        noteRightDock(api);
       if (timer) clearTimeout(timer);
       timer = setTimeout(save, 500);
     });
@@ -324,6 +311,7 @@ export function Workbench({ store, workspace, onLayoutChange, onReady }: Workben
         className="mg-dockview"
         components={COMPONENTS}
         tabComponents={TAB_COMPONENTS}
+        defaultTabComponent={PanelTab}
         watermarkComponent={DocumentsWatermark}
         onReady={handleReady}
         theme={MAGPDF_THEME}

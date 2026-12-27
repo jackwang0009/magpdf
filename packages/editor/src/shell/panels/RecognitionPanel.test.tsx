@@ -231,7 +231,7 @@ describe('识别面板', () => {
         return new Promise<void>((resolve) => (finish = resolve));
       },
     });
-    expect(view.querySelector('.mg-ocr-layer .mg-ocr-hint')?.textContent).toBe(t.ocr.layerHint);
+    expect(view.querySelector('.mg-ocr-layer-hint')?.textContent).toBe(t.ocr.layerHint);
     act(() => button(view, t.ocr.writeLayer).click());
     expect(written).toEqual([[ID, 0]]);
     expect(button(view, t.ocr.writingLayer).disabled).toBe(true);
@@ -264,15 +264,21 @@ describe('识别面板', () => {
       }),
     );
     expect(button(view, t.ocr.updateLayer).disabled).toBe(false);
-    expect(view.querySelector('.mg-ocr-layer .mg-ocr-hint')?.textContent).toBe(t.ocr.layerPresent);
+    expect(view.querySelector('.mg-ocr-layer-hint')?.textContent).toBe(t.ocr.layerPresent);
   });
 
   it('宿主不能写文字层、或者还没有识别出文字时，没有写入按钮', () => {
     recognized([line('INVOICE')]);
     const view = render(host([]));
-    expect(view.querySelector('.mg-ocr-layer')).toBeNull();
+    const noWriting = () => {
+      expect(view.querySelector('.mg-ocr-layer-hint')).toBeNull();
+      const texts = [...view.querySelectorAll('button')].map((b) => b.textContent);
+      expect(texts).not.toContain(t.ocr.writeLayer);
+      expect(texts).not.toContain(t.ocr.updateLayer);
+    };
+    noWriting();
     act(() => editorStore.getState().setOcrPage(ID, 0, null));
-    expect(view.querySelector('.mg-ocr-layer')).toBeNull();
+    noWriting();
   });
 
   it('这一页在识别时按钮不能点；别的页在识别时可以点（宿主排队）', () => {
@@ -586,5 +592,50 @@ describe('识别面板', () => {
     await press(stamps.querySelector('.mg-dialog-close')!);
     expect(document.querySelector('.mg-stamp-library')).toBeNull();
     expect(document.activeElement).toBe(opener);
+  });
+});
+
+describe('识别面板：只有一条滚动条', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('上下两段中间放得下时只有中间滚；放不下 120 px 时整个面板滚', () => {
+    const observed: (() => void)[] = [];
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        constructor(callback: () => void) {
+          observed.push(callback);
+        }
+        observe = () => undefined;
+        disconnect = () => undefined;
+      },
+    );
+    recognized([line('第一行')]);
+    const view = render(host([]));
+    const panel = view.querySelector('.mg-ocr-panel')!;
+    const body = panel.querySelector<HTMLElement>('.mg-panel-body')!;
+    // 列表和说明在中间那一段，下面只放按钮
+    expect([...body.children].map((child) => child.className)).toEqual([
+      'mg-ocr-top',
+      'mg-ocr-middle',
+      'mg-ocr-bottom',
+    ]);
+    expect(body.querySelector('.mg-ocr-middle > .mg-ocr-lines')).not.toBeNull();
+    expect(body.querySelector('.mg-ocr-bottom p')).toBeNull();
+    let height = 0;
+    Object.defineProperty(body, 'clientHeight', { get: () => height });
+    for (const part of body.querySelectorAll('.mg-ocr-top, .mg-ocr-bottom')) {
+      Object.defineProperty(part, 'offsetHeight', { get: () => 100 });
+    }
+    const resize = (next: number) => {
+      height = next;
+      act(() => observed.forEach((callback) => callback()));
+      return panel.classList.contains('mg-ocr-scroll-whole');
+    };
+    expect(resize(400)).toBe(false);
+    expect(resize(300)).toBe(true);
+    // 藏在别的标签后面时量不了，不改
+    expect(resize(0)).toBe(true);
+    expect(resize(320)).toBe(false);
   });
 });

@@ -636,3 +636,77 @@ describe('选项栏：裁剪', () => {
     expect(textButton(t.menuItems.resetCrop).disabled).toBe(true);
   });
 });
+
+describe('选项栏：窄窗口里放得下', () => {
+  afterEach(() => act(() => editorStore.getState().closeDocument('bar-doc')));
+
+  const tool = (name: 'select' | 'text' | 'shape' | 'eyedropper' | 'crop' | 'zoom' | 'hand') =>
+    act(() => editorStore.getState().setTool(name));
+  const bar = () => container!.querySelector<HTMLElement>('.mg-options')!;
+  const hint = () => container!.querySelector<HTMLElement>('.mg-hint');
+  const xBox = () => container!.querySelector(`input[aria-label="${t.options.selectionX}"]`);
+
+  it('别的工具没选中对象时不显示 X、Y、W、H，选中了才在行尾出现', () => {
+    openBoxes();
+    renderShell();
+    for (const name of ['text', 'shape', 'eyedropper', 'crop'] as const) {
+      tool(name);
+      expect(xBox(), name).toBeNull();
+      select('r1');
+      expect(xBox(), name).not.toBeNull();
+      expect(bar().lastElementChild!.className, name).toBe('mg-fields');
+      select();
+    }
+    // 选择工具里一直在（灰着）
+    tool('select');
+    expect(xBox()).not.toBeNull();
+  });
+
+  it('操作提示只在没选中对象时写，悬停能看全文', () => {
+    openBoxes();
+    renderShell();
+    const hints = [
+      ['text', t.options.textToolHint],
+      ['eyedropper', t.colors.eyedropperHint],
+      ['crop', t.options.cropHint],
+      ['zoom', t.options.zoomHint],
+      ['hand', t.options.zoomHint],
+    ] as const;
+    for (const [name, text] of hints) {
+      tool(name);
+      expect(hint()!.textContent, name).toBe(text);
+      expect(hint()!.title, name).toBe(text);
+      select('r1');
+      expect(hint(), name).toBeNull();
+      select();
+    }
+  });
+
+  it('放不下时鼠标滚轮上下滚当横着滚，焦点到看不见的框时滚过去', () => {
+    openBoxes();
+    renderShell();
+    select('r1');
+    let left = 0;
+    Object.defineProperties(bar(), {
+      scrollWidth: { value: 900, configurable: true },
+      clientWidth: { value: 600, configurable: true },
+      scrollLeft: { get: () => left, set: (value: number) => (left = value), configurable: true },
+    });
+    const wheel = (init: WheelEventInit) =>
+      act(() => {
+        bar().dispatchEvent(new WheelEvent('wheel', { bubbles: true, ...init }));
+      });
+    wheel({ deltaY: 120 });
+    expect(left).toBe(120);
+    // Ctrl + 滚轮是缩放；横向滚轮浏览器自己会滚
+    wheel({ deltaY: 120, ctrlKey: true });
+    wheel({ deltaX: 40, deltaY: 10 });
+    expect(left).toBe(120);
+
+    const field = input(t.options.selectionX);
+    const scrollIntoView = vi.fn();
+    field.scrollIntoView = scrollIntoView;
+    act(() => field.focus());
+    expect(scrollIntoView).toHaveBeenCalledWith({ block: 'nearest', inline: 'nearest' });
+  });
+});

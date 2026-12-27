@@ -9,6 +9,7 @@ import {
   applyWorkspace,
   captureWorkspace,
   MAGPDF_THEME,
+  noteRightDock,
   resizeWorkspace,
   revealGroup,
   setPanelsHidden,
@@ -170,10 +171,60 @@ describe('窗口改大小', () => {
   it('两侧宽度不动，多出来、少掉的都是文档区', () => {
     const api = opened();
     const before = widths(api);
-    resizeWorkspace(api, 1700, HEIGHT, 5 / 8);
+    resizeWorkspace(api, 1700, HEIGHT);
     expect(widths(api)).toEqual({ ...before, documents: before['documents']! + 260 });
-    resizeWorkspace(api, 1200, HEIGHT, 5 / 8);
+    resizeWorkspace(api, 1200, HEIGHT);
     expect(widths(api)).toEqual({ ...before, documents: before['documents']! - 240 });
+  });
+});
+
+describe('右侧上下两组的默认高度', () => {
+  const topOf = (api: DockviewApi) => api.getGroup('right-top')!.height;
+  /** 高 `height` 的窗口里打开一份布局（缺省是内置的货代单证）。 */
+  function openedAt(
+    height: number,
+    layout = builtinWorkspace('freight', { width: WIDTH, height }),
+  ) {
+    const api = dock();
+    applyWorkspace(api, layout, WIDTH, height);
+    return api;
+  }
+
+  it('工作台矮于 760 时对半分，够高时上面占 5/8', () => {
+    expect(topOf(openedAt(759))).toBe(Math.round(759 / 2));
+    expect(topOf(openedAt(760))).toBe(Math.round((760 * 5) / 8));
+  });
+
+  it('没拖过分隔条：改窗口高度、下次打开都按那时的高度分，存下来的记成 5/8', () => {
+    const api = opened();
+    expect(topOf(api)).toBe(Math.round((HEIGHT * 5) / 8));
+    resizeWorkspace(api, WIDTH, 600);
+    expect(topOf(api)).toBe(300);
+
+    const saved = captureWorkspace(api, 'freight', 'expanded', []);
+    expect(topOf(openedAt(900, saved))).toBe(Math.round((900 * 5) / 8));
+    expect(topOf(openedAt(600, saved))).toBe(300);
+
+    resizeWorkspace(api, WIDTH, HEIGHT);
+    expect(topOf(api)).toBe(Math.round((HEIGHT * 5) / 8));
+  });
+
+  it('5/8 存下来的旧布局在矮窗口里打开时按高度重算', () => {
+    const tall = builtinWorkspace('freight', { width: WIDTH, height: 900 });
+    expect(topOf(openedAt(640, tall))).toBe(320);
+  });
+
+  it('拖过的分隔条不动：改窗口高度按原比例，重新打开还是那个比例', () => {
+    const api = opened();
+    api.getGroup('right-top')!.api.setSize({ height: 360 });
+    noteRightDock(api);
+    resizeWorkspace(api, WIDTH, 600);
+    expect(topOf(api)).toBe(240);
+    const saved = captureWorkspace(api, 'freight', 'expanded', []);
+    expect(topOf(openedAt(600, saved))).toBe(240);
+    expect(topOf(openedAt(900, saved))).toBe(360);
+    resizeWorkspace(api, WIDTH, HEIGHT);
+    expect(topOf(api)).toBe(360);
   });
 });
 

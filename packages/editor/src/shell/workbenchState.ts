@@ -21,9 +21,13 @@ import {
 import {
   clampSideWidths,
   cleanDockviewLayout,
+  defaultRightTopShare,
+  isShare,
   panelTitle,
   RIGHT_TOP_SHARE,
   rightDockTopShare,
+  rightDockUntouched,
+  withRightTopShare,
 } from '../workspace/workspaces';
 
 /**
@@ -76,7 +80,7 @@ export function applyWorkspace(
   layout: WorkspaceLayout,
   width: number,
   height: number,
-): number | undefined {
+): void {
   // fromJSON 会跟着触发异步布局；显式按容器尺寸再排一次，避免在容器尺寸为 0 时套用保存的像素尺寸
   api.clear();
   // 先清掉保存值里残留的文档视图和空组再 fromJSON：dockview 会跳过面板表里没有的视图、把组留空，
@@ -92,11 +96,17 @@ export function applyWorkspace(
   applySideWidths(api, layout, width, height);
   // 旧的保存值里空着的侧边组藏起来（不然只显示“没有打开的文档”）
   tidyEmptyGroups(api);
-  const topShare = rightDockTopShare(dockview);
-  sizeRightDock(api, topShare);
-  if (topShare === undefined) rightSplits.delete(api);
-  else rightSplits.set(api, topShare);
-  return topShare;
+  const saved = rightDockTopShare(dockview);
+  if (saved === undefined) {
+    rightSplits.delete(api);
+    return;
+  }
+  // 没拖过分隔条的按工作台现在的高度分，拖过的照记下的
+  const split = rightDockUntouched(dockview)
+    ? { share: defaultRightTopShare(height), auto: true }
+    : { share: saved, auto: false };
+  rightSplits.set(api, split);
+  sizeRightDock(api, split.share);
 }
 
 /** 两侧的组：里面的面板关光了藏起来，组还留着，再打开时原地放回来。 */
@@ -107,8 +117,28 @@ const SIDE_GROUPS: readonly string[] = [
   RIGHT_GROUP,
 ];
 
-/** 右侧上下两组都开着时上面那组占的高度比例：藏起一组之前记下，再放出来时照它分。 */
-const rightSplits = new WeakMap<DockviewApi, number>();
+/**
+ * 右侧上下两组都开着时怎么分：上面那组占的比例；`auto` 是用户没拖过分隔条，比例跟着工作台高度走（见
+ * `defaultRightTopShare`）。藏起一组之前记下，再放出来时照它分。
+ */
+const rightSplits = new WeakMap<DockviewApi, { share: number; auto: boolean }>();
+
+/** 记下右侧现在的比例。和记着的差不到 1 px（没动过分隔条）时原样留着。 */
+function rememberSplit(api: DockviewApi, share: number): void {
+  const known = rightSplits.get(api);
+  if (known && isShare(share, known.share, api.height)) return;
+  const auto = isShare(share, defaultRightTopShare(api.height), api.height);
+  rightSplits.set(api, { share, auto });
+}
+
+/** 布局变了（拖过分隔条、拖过面板）：记下右侧现在上下怎么分。有一组藏着时看不出比例，不记。 */
+export function noteRightDock(api: DockviewApi): void {
+  const top = api.getGroup(RIGHT_TOP_GROUP_ID);
+  const bottom = api.getGroup(RIGHT_BOTTOM_GROUP_ID);
+  if (!top?.api.isVisible || !bottom?.api.isVisible || top.height <= 0 || bottom.height <= 0)
+    return;
+  rememberSplit(api, top.height / (top.height + bottom.height));
+}
 
 /**
  * 面板关光了的组：两侧的组藏起来（地方让给文档区），拖出去另开的组拆掉。dockview 按 `closeEmptyGroups={false}`
@@ -118,11 +148,7 @@ export function tidyEmptyGroups(api: DockviewApi): void {
   if (api.hasMaximizedGroup()) return;
   const top = api.getGroup(RIGHT_TOP_GROUP_ID);
   const bottom = api.getGroup(RIGHT_BOTTOM_GROUP_ID);
-  if (top && bottom && top.api.isVisible && bottom.api.isVisible && top.height > 0) {
-    if (top.panels.length === 0 || bottom.panels.length === 0) {
-      rightSplits.set(api, top.height / (top.height + bottom.height));
-    }
-  }
+  if (top && bottom && (top.panels.length === 0 || bottom.panels.length === 0)) noteRightDock(api);
   for (const group of [...api.groups]) {
     if (group.id === DOCUMENTS_GROUP_ID || group.panels.length > 0) continue;
     if (!SIDE_GROUPS.includes(group.id)) api.removeGroup(group);
@@ -138,7 +164,8 @@ export function revealGroup(api: DockviewApi, groupId: string): void {
   if (groupId === RIGHT_TOP_GROUP_ID || groupId === RIGHT_BOTTOM_GROUP_ID) {
     const top = api.getGroup(RIGHT_TOP_GROUP_ID);
     if (top?.api.isVisible && api.getGroup(RIGHT_BOTTOM_GROUP_ID)?.api.isVisible) {
-      sizeRightDock(api, rightSplits.get(api) ?? RIGHT_TOP_SHARE);
+      const split = rightSplits.get(api);
+      sizeRightDock(api, split && !split.auto ? split.share : defaultRightTopShare(api.height));
     }
   }
 }
@@ -154,8 +181,7 @@ function preferDocuments(api: DockviewApi): void {
   Object.defineProperty(documents, 'priority', { configurable: true, get: () => 'high' });
 }
 
-function sizeRightDock(api: DockviewApi, topShare: number | undefined): void {
-  if (topShare === undefined) return;
+function sizeRightDock(api: DockviewApi, topShare: number): void {
   const top = api.getGroup(RIGHT_TOP_GROUP_ID);
   const bottom = api.getGroup(RIGHT_BOTTOM_GROUP_ID);
   if (!top || !bottom || top.height <= 0 || bottom.height <= 0) return;
@@ -163,15 +189,15 @@ function sizeRightDock(api: DockviewApi, topShare: number | undefined): void {
   if (height !== top.height) top.api.setSize({ height });
 }
 
-/** 横向由文档区吸收尺寸变化，右侧上下组按当前比例缩放。 */
-export function resizeWorkspace(
-  api: DockviewApi,
-  width: number,
-  height: number,
-  topShare: number | undefined,
-): void {
+/**
+ * 横向由文档区吸收尺寸变化，右侧上下组按记下的比例分；没拖过分隔条的换成新高度下的默认比例。
+ */
+export function resizeWorkspace(api: DockviewApi, width: number, height: number): void {
   api.layout(width, height);
-  sizeRightDock(api, topShare);
+  const split = rightSplits.get(api);
+  if (!split) return;
+  if (split.auto) split.share = defaultRightTopShare(height);
+  sizeRightDock(api, split.share);
 }
 
 function clampExpandedWidth(width: number): number {
@@ -321,7 +347,10 @@ export function captureWorkspace(
   }
   // 保存前清掉网格里残留的文档视图和变空的非结构组，否则下次 fromJSON 会把组留空；
   // 两侧宽度也收进 200–320px（约束写进叶子节点，下次加载直接生效）
-  const dockview = clampSideWidths(cleanDockviewLayout(raw));
+  let dockview = clampSideWidths(cleanDockviewLayout(raw));
+  // 没拖过的分隔条记成 5/8 的样子（现在可能是矮窗口里对半分的），下次打开按当时的高度重算
+  noteRightDock(api);
+  if (rightSplits.get(api)?.auto) dockview = withRightTopShare(dockview, RIGHT_TOP_SHARE);
   return {
     version: 3,
     id,

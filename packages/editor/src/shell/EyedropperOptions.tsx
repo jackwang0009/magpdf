@@ -5,7 +5,7 @@ import { useEditorStore } from '../store/editorStore';
 import { StyleToggle } from './panels/StyleFields';
 
 /**
- * 吸管的选项栏：吸到的颜色用到填充还是描边（和颜色面板的两个色块是同一个开关），上次吸到的颜色，一句怎么用。
+ * 吸管的选项栏：吸到的颜色用到填充还是描边（和颜色面板的两个色块是同一个开关），上次吸到的颜色。
  */
 export function EyedropperOptions() {
   const role = useEditorStore((s) => s.paintRole);
@@ -42,7 +42,6 @@ export function EyedropperOptions() {
           <span className="mg-picked-name">{t.colors.notPicked}</span>
         )}
       </span>
-      <span className="mg-hint">{t.colors.eyedropperHint}</span>
     </>
   );
 }

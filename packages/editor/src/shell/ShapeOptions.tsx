@@ -34,8 +34,8 @@ export function ShapeOptions() {
         ))}
       </select>
       {line ? null : (
-        <span className="mg-option-field">
-          <span>{t.properties.fill}</span>
+        <span className="mg-option-field mg-paint-field" title={t.properties.fill}>
+          <span className="mg-option-label">{t.properties.fill}</span>
           <PaintField
             label={t.properties.fill}
             noneLabel={t.shapes.noFill}
@@ -48,8 +48,8 @@ export function ShapeOptions() {
           />
         </span>
       )}
-      <span className="mg-option-field">
-        <span>{t.properties.stroke}</span>
+      <span className="mg-option-field mg-paint-field mg-stroke-field" title={t.properties.stroke}>
+        <span className="mg-option-label">{t.properties.stroke}</span>
         <PaintField
           label={t.properties.stroke}
           noneLabel={t.shapes.noStroke}
@@ -61,8 +61,11 @@ export function ShapeOptions() {
           onRestore={() => set({ strokeNone: false })}
         />
       </span>
-      <span className="mg-option-field mg-shape-number">
-        <span>{t.shapes.thickness}</span>
+      <span
+        className="mg-option-field mg-shape-number mg-line-width-field"
+        title={t.shapes.thickness}
+      >
+        <span className="mg-option-label">{t.shapes.thickness}</span>
         <StyleNumberField
           label={t.shapes.thickness}
           value={settings.lineWidth}
@@ -75,8 +78,8 @@ export function ShapeOptions() {
           onCommit={(lineWidth) => set({ lineWidth })}
         />
       </span>
-      <span className="mg-option-field">
-        <span>{t.shapes.dash}</span>
+      <span className="mg-option-field mg-dash-field" title={t.shapes.dash}>
+        <span className="mg-option-label">{t.shapes.dash}</span>
         <select
           className="mg-input"
           aria-label={t.shapes.dash}
@@ -91,8 +94,13 @@ export function ShapeOptions() {
         </select>
       </span>
       {settings.shape === 'roundRect' ? (
-        <span className="mg-option-field mg-shape-number">
-          <span>{t.shapes.radius}</span>
+        <span className="mg-option-field mg-shape-number mg-radius-field" title={t.shapes.radius}>
+          <span className="mg-option-label">
+            <span className="mg-label-full">{t.shapes.radius}</span>
+            <span className="mg-label-short" aria-hidden="true">
+              {t.shapes.radiusShort}
+            </span>
+          </span>
           <StyleNumberField
             label={t.shapes.radius}
             value={Number(ptToMm(settings.radius).toFixed(2))}

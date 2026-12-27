@@ -45,6 +45,9 @@ import { StampLibraryDialog } from './StampLibraryDialog';
 
 const LANGUAGES: readonly OcrLanguage[] = ['mixed', 'english'];
 
+/** 结果列表能用的高度（面板里上下两段中间）不到这么多时，整个面板滚，中间那段不再自己滚。 */
+export const MIN_LIST_HEIGHT = 120;
+
 /** 已经处理过的 Ctrl+F：面板重新挂载（切换工作区）时不再抢焦点 */
 let handledFindRequest = 0;
 
@@ -65,6 +68,7 @@ const NO_ACTIONS: LineActions = {
  * 识别面板（方案 6.2、8.5）：识别当前页的文字，在识别出的文字里查找，复制。
  * 识别出的行按版面的先后列在下面（段落、表格，最后印章），点一行、一张表、一个印章在画布上标出它；查找命中的字在
  * 画布上高亮，Enter、Shift+Enter 换一处。文档里有扫描页时显示后台自动识别的进度，可以暂停、继续。
+ * 上面的控件和下面的按钮不动，中间的列表（和说明）滚；面板太矮时整个面板滚（任何时候都只有一条滚动条）。
  */
 export function RecognitionPanel() {
   const host = useEditorHost();
@@ -113,6 +117,7 @@ export function RecognitionPanel() {
   }, [extract]);
 
   const matches = useMemo(() => findOcrMatches(doc?.ocr, query), [doc?.ocr, query]);
+  const { top, bottom, scrollWhole } = useScrollWhole(documentId);
 
   if (!doc) {
     return (
@@ -132,6 +137,7 @@ export function RecognitionPanel() {
   // 这一页连添加都不行时文字写不进文件：按钮灰着，下面说原因
   const layerBlocked = addBlockedReason(doc, page);
   const writingKey = `${id}:${page}`;
+  const showWriteLayer = canWriteLayer && result !== null && result.lines.length > 0;
   const focus = doc.ocrHighlight?.focus ?? null;
   const focusAt = matchPosition(matches, focus);
   // 列表里标成选中的行：点过的那一行，或者查找当前那一处占的几行
@@ -341,97 +347,99 @@ export function RecognitionPanel() {
 
   return (
     <PanelFrame
-      className="mg-ocr-panel"
+      className={scrollWhole ? 'mg-ocr-panel mg-ocr-scroll-whole' : 'mg-ocr-panel'}
       // 焦点在面板里时 Tab、空格是控件自己的（不往外传，外壳就不会拿去切换面板、临时抓手），键盘才走得到行和按钮
       onKeyDown={(event) => {
         const plain = !event.ctrlKey && !event.metaKey;
         if (plain && (event.key === 'Tab' || event.key === ' ')) event.stopPropagation();
       }}
     >
-      <div className="mg-ocr-controls">
-        <label className="mg-ocr-language">
-          <span>{t.ocr.language}</span>
-          <select
-            className="mg-input"
-            value={language}
-            onChange={(event) =>
-              editorStore.getState().setOcrLanguage(event.target.value as OcrLanguage)
-            }
+      <div className="mg-ocr-top" ref={top}>
+        <div className="mg-ocr-controls">
+          <label className="mg-ocr-language">
+            <span>{t.ocr.language}</span>
+            <select
+              className="mg-input"
+              value={language}
+              onChange={(event) =>
+                editorStore.getState().setOcrLanguage(event.target.value as OcrLanguage)
+              }
+            >
+              {LANGUAGES.map((value) => (
+                <option key={value} value={value}>
+                  {t.ocr.languages[value]}
+                </option>
+              ))}
+            </select>
+          </label>
+          <button
+            type="button"
+            className="mg-ocr-button mg-ocr-primary"
+            disabled={!canRecognize || state?.status === 'running'}
+            onClick={recognize}
           >
-            {LANGUAGES.map((value) => (
-              <option key={value} value={value}>
-                {t.ocr.languages[value]}
-              </option>
-            ))}
-          </select>
-        </label>
-        <button
-          type="button"
-          className="mg-ocr-button mg-ocr-primary"
-          disabled={!canRecognize || state?.status === 'running'}
-          onClick={recognize}
+            <Icon name="scan" size={14} />
+            {state?.status === 'running' ? t.ocr.recognizing : t.ocr.recognize}
+          </button>
+        </div>
+        {canRecognize ? (
+          <p
+            className={`mg-ocr-status${state?.status === 'failed' ? ' mg-ocr-error' : ''}`}
+            role="status"
+          >
+            {statusText(page, state)}
+          </p>
+        ) : (
+          <p className="mg-empty">{t.ocr.unavailable}</p>
+        )}
+        {result?.stale ? <p className="mg-ocr-stale">{t.ocr.stale}</p> : null}
+        <TiltBar doc={doc} page={page} />
+        {canRecognize && doc.ocrAuto && doc.ocrAuto.scanPages.length > 0 ? (
+          <AutoProgress id={id} auto={doc.ocrAuto} pages={doc.ocr} />
+        ) : null}
+        <div
+          className="mg-ocr-find"
+          onKeyDown={(event) => {
+            // 查找框里 Enter 换下一处，Shift+Enter 换上一处
+            if (event.key === 'Enter' && event.target instanceof HTMLInputElement) {
+              event.preventDefault();
+              step(event.shiftKey ? -1 : 1);
+            }
+          }}
         >
-          <Icon name="scan" size={14} />
-          {state?.status === 'running' ? t.ocr.recognizing : t.ocr.recognize}
-        </button>
+          <span ref={findInput} className="mg-ocr-find-input">
+            <PanelSearch placeholder={t.ocr.find} value={query} onChange={search} />
+          </span>
+          <span className="mg-ocr-find-count" aria-live="polite">
+            {query
+              ? matches.length > 0
+                ? format(t.ocr.findCount, {
+                    at: focusAt < 0 ? 0 : focusAt + 1,
+                    total: matches.length,
+                  })
+                : t.ocr.noMatches
+              : null}
+          </span>
+          <IconButton
+            icon="caretRight"
+            small
+            className="mg-ocr-previous"
+            label={t.ocr.previous}
+            disabled={matches.length === 0}
+            onClick={() => step(-1)}
+          />
+          <IconButton
+            icon="caretRight"
+            small
+            className="mg-ocr-next"
+            label={t.ocr.next}
+            disabled={matches.length === 0}
+            onClick={() => step(1)}
+          />
+        </div>
       </div>
-      {canRecognize ? (
-        <p
-          className={`mg-ocr-status${state?.status === 'failed' ? ' mg-ocr-error' : ''}`}
-          role="status"
-        >
-          {statusText(page, state)}
-        </p>
-      ) : (
-        <p className="mg-empty">{t.ocr.unavailable}</p>
-      )}
-      {result?.stale ? <p className="mg-ocr-stale">{t.ocr.stale}</p> : null}
-      <TiltBar doc={doc} page={page} />
-      {canRecognize && doc.ocrAuto && doc.ocrAuto.scanPages.length > 0 ? (
-        <AutoProgress id={id} auto={doc.ocrAuto} pages={doc.ocr} />
-      ) : null}
-      <div
-        className="mg-ocr-find"
-        onKeyDown={(event) => {
-          // 查找框里 Enter 换下一处，Shift+Enter 换上一处
-          if (event.key === 'Enter' && event.target instanceof HTMLInputElement) {
-            event.preventDefault();
-            step(event.shiftKey ? -1 : 1);
-          }
-        }}
-      >
-        <span ref={findInput} className="mg-ocr-find-input">
-          <PanelSearch placeholder={t.ocr.find} value={query} onChange={search} />
-        </span>
-        <span className="mg-ocr-find-count" aria-live="polite">
-          {query
-            ? matches.length > 0
-              ? format(t.ocr.findCount, {
-                  at: focusAt < 0 ? 0 : focusAt + 1,
-                  total: matches.length,
-                })
-              : t.ocr.noMatches
-            : null}
-        </span>
-        <IconButton
-          icon="caretRight"
-          small
-          className="mg-ocr-previous"
-          label={t.ocr.previous}
-          disabled={matches.length === 0}
-          onClick={() => step(-1)}
-        />
-        <IconButton
-          icon="caretRight"
-          small
-          className="mg-ocr-next"
-          label={t.ocr.next}
-          disabled={matches.length === 0}
-          onClick={() => step(1)}
-        />
-      </div>
-      {result && sections.length > 0 ? (
-        <>
+      <div className="mg-ocr-middle">
+        {result && sections.length > 0 ? (
           <ol
             className="mg-ocr-lines"
             onKeyDown={onListKey}
@@ -439,43 +447,53 @@ export function RecognitionPanel() {
           >
             {sections.map(renderSection)}
           </ol>
-          {result.lines.length > 0 ? (
+        ) : null}
+        {showWriteLayer && !layerBlocked ? (
+          <p className="mg-ocr-hint mg-ocr-layer-hint">
+            {hasLayer ? t.ocr.layerPresent : t.ocr.layerHint}
+          </p>
+        ) : null}
+        <p className="mg-ocr-hint">{t.ocr.hint}</p>
+      </div>
+      <div className="mg-ocr-bottom" ref={bottom}>
+        {result && result.lines.length > 0 ? (
+          <button
+            type="button"
+            className="mg-ocr-button"
+            onClick={() => copy(ocrPageText(result), t.ocr.copiedPage)}
+          >
+            {t.ocr.copyPage}
+          </button>
+        ) : null}
+        {showWriteLayer ? (
+          <div className="mg-ocr-layer">
             <button
               type="button"
               className="mg-ocr-button"
-              onClick={() => copy(ocrPageText(result), t.ocr.copiedPage)}
+              disabled={writing !== null || layerBlocked !== null}
+              title={layerBlocked ?? undefined}
+              onClick={writeLayer}
             >
-              {t.ocr.copyPage}
+              {writing === writingKey
+                ? t.ocr.writingLayer
+                : hasLayer
+                  ? t.ocr.updateLayer
+                  : t.ocr.writeLayer}
             </button>
-          ) : null}
-          {canWriteLayer && result.lines.length > 0 ? (
-            <div className="mg-ocr-layer">
-              <button
-                type="button"
-                className="mg-ocr-button"
-                disabled={writing !== null || layerBlocked !== null}
-                title={layerBlocked ?? undefined}
-                onClick={writeLayer}
-              >
-                {writing === writingKey
-                  ? t.ocr.writingLayer
-                  : hasLayer
-                    ? t.ocr.updateLayer
-                    : t.ocr.writeLayer}
-              </button>
-              <p className="mg-ocr-hint">
-                {layerBlocked ?? (hasLayer ? t.ocr.layerPresent : t.ocr.layerHint)}
-              </p>
-            </div>
-          ) : null}
-        </>
-      ) : null}
-      <p className="mg-ocr-hint">{t.ocr.hint}</p>
-      {host?.clearOcrCache ? (
-        <button type="button" className="mg-ocr-button" onClick={() => void host.clearOcrCache?.()}>
-          {t.ocr.clearCache}
-        </button>
-      ) : null}
+            {/* 写不进去时原因紧跟在按钮下面 */}
+            {layerBlocked ? <p className="mg-ocr-hint">{layerBlocked}</p> : null}
+          </div>
+        ) : null}
+        {host?.clearOcrCache ? (
+          <button
+            type="button"
+            className="mg-ocr-button"
+            onClick={() => void host.clearOcrCache?.()}
+          >
+            {t.ocr.clearCache}
+          </button>
+        ) : null}
+      </div>
       {extract && library
         ? createPortal(
             <StampLibraryDialog
@@ -488,6 +506,41 @@ export function RecognitionPanel() {
         : null}
     </PanelFrame>
   );
+}
+
+/**
+ * 面板里上下两段（`top`、`bottom` 挂在它们上面）中间还剩多高；不到 {@link MIN_LIST_HEIGHT} 时 `scrollWhole`。
+ * 面板、两段的大小一变就重新量。
+ */
+function useScrollWhole(documentId: string | null) {
+  const top = useRef<HTMLDivElement>(null);
+  const bottom = useRef<HTMLDivElement>(null);
+  const [scrollWhole, setScrollWhole] = useState(false);
+  useEffect(() => {
+    const above = top.current;
+    const below = bottom.current;
+    const body = above?.parentElement;
+    if (!above || !below || !body || typeof ResizeObserver === 'undefined') return undefined;
+    const measure = () => {
+      // 面板藏着（在别的标签后面）时量不了
+      if (body.clientHeight === 0) return;
+      const style = getComputedStyle(body);
+      const px = (value: string) => Number.parseFloat(value) || 0;
+      const room =
+        body.clientHeight -
+        px(style.paddingTop) -
+        px(style.paddingBottom) -
+        2 * px(style.rowGap) -
+        above.offsetHeight -
+        below.offsetHeight;
+      setScrollWhole(room < MIN_LIST_HEIGHT);
+    };
+    const observer = new ResizeObserver(measure);
+    for (const element of [body, above, below]) observer.observe(element);
+    measure();
+    return () => observer.disconnect();
+  }, [documentId]);
+  return { top, bottom, scrollWhole };
 }
 
 /** 识别出的一行。把握不大的字下面加点线，读屏读一句说明。 */

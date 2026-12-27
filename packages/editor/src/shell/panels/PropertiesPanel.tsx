@@ -48,6 +48,7 @@ import { BarcodeChecks, FoundBarcodes } from './BarcodeSection';
 import { ComponentParamsForm } from './ComponentParamsForm';
 import { objectTypeIcons } from './objectTypeIcons';
 import { BlendModeSection } from './BlendMode';
+import { CurrentPage } from './CurrentPage';
 import { PathStyleSection } from './PathStyleSection';
 import { ShellContext } from '../shellContext';
 import { isSeamPart } from '../../document/objectLabel';
@@ -78,6 +79,7 @@ export function PropertiesPanel({ api }: { readonly api?: PanelVisibility }) {
     return (
       <PanelFrame className="mg-properties-panel">
         <p className="mg-empty">{t.properties.noSelection}</p>
+        <CurrentPage doc={doc} />
       </PanelFrame>
     );
   }

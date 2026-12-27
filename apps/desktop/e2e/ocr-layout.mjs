@@ -559,7 +559,7 @@ try {
     });
   });
   await panel.locator('.mg-ocr-low-char').first().waitFor();
-  await panel.locator('.mg-ocr-lines').evaluate((el) => (el.scrollTop = 0));
+  await panel.locator('.mg-ocr-middle').evaluate((el) => (el.scrollTop = 0));
   for (const theme of ['dark-4', 'dark-1']) {
     await useTheme(page, theme);
     // 焦点也放在这一行上：只靠鼠标悬停的话，实体鼠标一动按钮就藏起来了
