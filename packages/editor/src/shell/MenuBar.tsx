@@ -1,8 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { Icon } from '@magpdf/ui';
-import { hasBackdrop } from '../document/fieldOrder';
-import { guideKey } from '../document/guides';
 import { t } from '../i18n';
 import { alignReason, distributeReason, flipReason, turnReason } from '../store/arrange';
 import { planClip, planRelease } from '../store/clipEdit';
@@ -14,24 +12,32 @@ import {
   exportOriginalNote,
   originalsAvailable,
 } from '../store/exportOriginal';
-import { exportableSelection } from '../store/exportSelection';
+import { exportSelectionBlocked } from '../store/exportSelection';
 import { dissolveOffer } from '../store/dissolve';
-import { explodableSelection } from '../store/formExplode';
-import { groupBlocked, hasLockedObject, ungroupBlocked } from '../store/grouping';
-import { editableImageSelection, selectedImage } from '../store/imageEdit';
+import { explodeBlocked } from '../store/formExplode';
+import { groupBlocked, ungroupBlocked } from '../store/grouping';
+import { editImageBlocked, selectedImage } from '../store/imageEdit';
 import { noPrintOffer } from '../store/noPrint';
 import { addBlockedByPage, documentRestriction } from '../store/pageAccess';
-import { canDeselect, canSelectAll } from '../store/selectionCommands';
+import { deselectBlocked, selectAllBlocked } from '../store/selectionCommands';
 import { deskewBlocked } from '../store/tilt';
 import { moveReason } from '../store/transformLimits';
+import {
+  clearGuidesBlocked,
+  orSelectFirst,
+  reorderBlocked,
+  tabOrderBlocked,
+  unsupportedUnless,
+  zoomBlocked,
+} from '../store/unavailable';
 import { viewAidChecked } from '../store/viewAidCommands';
 import type { CommandId } from '../tools/shortcuts';
 import { allowedWhileTransforming } from '../tools/shortcuts';
 import { comboLabel } from '../tools/userShortcuts';
-import { canZoom } from '../view/viewState';
 import type { WorkspaceId } from '../workspace/workspaceTypes';
 import { WORKSPACE_IDS, workspaceLabel } from '../workspace/workspaces';
 import { panelCommand, WINDOW_PANELS } from '../workspace/workspaceTypes';
+import { commandTitle } from './commandHint';
 import { useEditorHost } from './editorHost';
 import type { RecentDocument } from './editorHost';
 import { pageAbilities, selectedPages } from './pageActions';
@@ -53,8 +59,13 @@ interface MenuItem {
   readonly checked?: boolean;
   /** 能打勾的开关项：现在开着没有 */
   readonly toggled?: boolean;
+  /** 灰着的原因；能点是 null 或不给 */
+  readonly blocked?: string | null;
+  /** 能点时停上去补的一句（导出原图“裁掉的部分也在里面”） */
+  readonly note?: string | undefined;
+  /** 只灰着、不说原因（最近打开的文档还没读到） */
   readonly disabled?: boolean;
-  /** 悬停时说的话，比如灰着的原因 */
+  /** 不是命令的项目停上去说的话；命令的话由 `commandTitle` 拼 */
   readonly title?: string;
   readonly separator?: boolean;
   /** 子菜单（对象 → 变换、对齐；文件 → 最近打开的文档） */
@@ -142,10 +153,9 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
   // 参考线、网格、吸附的开关打不打勾；现在的文档里一条参考线也没有时“清除参考线”灰着
   const viewAids = useEditorStore((s) => s.viewAids);
   const guidesLocked = useEditorStore((s) => s.guidesLocked);
-  const hasGuides = useEditorStore((s) => {
-    const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
-    return doc?.snapshot.pages.some((page) => doc.guides?.has(guideKey(page))) ?? false;
-  });
+  const clearGuidesReason = useEditorStore((s) =>
+    clearGuidesBlocked(activeDocumentId ? s.documents[activeDocumentId] : undefined),
+  );
   const alignBlocked = useEditorStore((s) =>
     alignReason(activeDocumentId ? s.documents[activeDocumentId] : undefined, s.alignTo),
   );
@@ -160,9 +170,6 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
   const pages = pageAbilities(host, activeDocumentId);
   // 作者用权限密码限制的（方案 9.4）：层级、拆开内容组、裁剪替换图片、插入旋转页面这些灰着、悬停说原因；复制剪切粘贴、
   // 删除、导出、提取、拆分、打印这些明确的动作不灰，点了弹密码框
-  const modifyBlocked = useEditorStore((s) =>
-    documentRestriction(activeDocumentId ? s.documents[activeDocumentId] : undefined, 'modify'),
-  );
   const assembleBlocked = useEditorStore((s) =>
     documentRestriction(activeDocumentId ? s.documents[activeDocumentId] : undefined, 'assemble'),
   );
@@ -171,14 +178,10 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
     const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
     return doc ? deskewBlocked(doc, selectedPages(doc)) : null;
   });
-  // 调整层级：有选中的对象，没有锁定的，并且都不在只能叠加内容的页上（新加的组件也不行，见 reorderSelection）
-  const canReorder = useEditorStore((s) => {
+  // 调整层级：有选中的对象，没有锁定的，都不在只能叠加内容的页上（见 store/unavailable）
+  const reorderReason = useEditorStore((s) => {
     const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
-    if (!doc || doc.selection.length === 0 || hasLockedObject(doc, doc.selection)) return false;
-    const selected = new Set(doc.selection);
-    return !doc.snapshot.pages.some(
-      (page) => page.overlayOnly && page.objects.some((object) => selected.has(object.id)),
-    );
+    return reorderBlocked(doc, doc?.selection ?? []);
   });
   // 编组、取消编组：不能做时灰着，悬停写原因（见 store/grouping）
   const groupReason = useEditorStore((s) => {
@@ -198,18 +201,17 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
     const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
     return noPrintOffer(doc, doc?.selection ?? [], editor).restore;
   });
-  // 拆开内容组：选中的正好是一个内容组，并且它能拆（不是组件，没锁定，所在的页不是只能叠加内容）
-  const canExplode = useEditorStore(
-    (s) =>
-      explodableSelection(activeDocumentId ? s.documents[activeDocumentId] : undefined, editor) !==
-      null,
-  );
+  // 拆开内容组：选中的正好是一个内容组，并且它能拆（见 store/formExplode）
+  const explodeReason = useEditorStore((s) => {
+    const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
+    return explodeBlocked(doc, doc?.selection ?? [], editor);
+  });
   // 解散组件：选中的里面有组件才有这一项；做不了时灰着、悬停写原因（见 store/dissolve）
   const dissolve = useEditorStore((s) => {
     const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
     return dissolveOffer(doc, doc?.selection ?? [], editor);
   });
-  // 复制、剪切：同样不能做时灰着，原因见 store/clipboard（什么也没选时是空串，不写悬停说明）
+  // 复制、剪切：同样不能做时灰着，原因见 store/clipboard（什么也没选时是空串，菜单上说“先选中对象”）
   const copyReason = useEditorStore((s) => {
     const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
     return copyBlocked(doc, doc?.selection ?? [], editor);
@@ -236,22 +238,19 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
     const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
     return deleteBlocked(doc, doc?.selection ?? []);
   });
-  const selectAllAble = useEditorStore((s) =>
-    canSelectAll(activeDocumentId ? s.documents[activeDocumentId] : undefined),
+  const selectAllReason = useEditorStore((s) =>
+    selectAllBlocked(activeDocumentId ? s.documents[activeDocumentId] : undefined),
   );
-  const deselectAble = useEditorStore((s) =>
-    canDeselect(activeDocumentId ? s.documents[activeDocumentId] : undefined),
+  const deselectReason = useEditorStore((s) =>
+    deselectBlocked(activeDocumentId ? s.documents[activeDocumentId] : undefined),
   );
-  // 缩放那几项、关闭：没开文档时灰着；放到最大、缩到最小以后放大、缩小也灰着
-  const noDocument = activeDocumentId === null;
-  const zoomInAble = useEditorStore((s) => {
-    const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
-    return doc !== undefined && canZoom(doc.view.zoom, 1);
-  });
-  const zoomOutAble = useEditorStore((s) => {
-    const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
-    return doc !== undefined && canZoom(doc.view.zoom, -1);
-  });
+  // 缩放：放到最大、缩到最小以后放大、缩小灰着
+  const zoomInReason = useEditorStore((s) =>
+    zoomBlocked(activeDocumentId ? s.documents[activeDocumentId] : undefined, 1),
+  );
+  const zoomOutReason = useEditorStore((s) =>
+    zoomBlocked(activeDocumentId ? s.documents[activeDocumentId] : undefined, -1),
+  );
   // 剪切路径：不能做时灰着，悬停写原因（见 store/clipEdit）。选出来的是一句话或 null，没变时不重画
   const clipBlocked = useEditorStore((s) => {
     const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
@@ -263,14 +262,11 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
     const plan = planRelease(doc, doc?.selection ?? [], editor);
     return plan.ok ? null : plan.reason;
   });
-  // 裁剪、替换图片：选中的正好是一张能做的图
-  const canEditSelectedImage = useEditorStore(
-    (s) =>
-      editableImageSelection(
-        activeDocumentId ? s.documents[activeDocumentId] : undefined,
-        editor,
-      ) !== null,
-  );
+  // 裁剪、替换图片：选中的正好是一张能做的图（见 store/imageEdit）
+  const imageReason = useEditorStore((s) => {
+    const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
+    return editImageBlocked(doc, doc?.selection ?? [], editor);
+  });
   // 导出原图：做不了时灰着、悬停写原因；裁过、剪切过的图提示导出的是整张
   const originalBlocked = useEditorStore((s) => {
     const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
@@ -279,46 +275,38 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
   const originalNote = useEditorStore((s) =>
     exportOriginalNote(selectedImage(activeDocumentId ? s.documents[activeDocumentId] : undefined)),
   );
-  const originalTitle = originalBlocked ?? originalNote;
   // 选中的对象导出为图片：选中的在同一页上，宿主能导出（只能导出引擎打开的文档）
-  const canExportSelection = useEditorStore((s) => {
+  const exportSelectionReason = useEditorStore((s) => {
     const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
-    return (
-      editable &&
-      Boolean(host?.exportImages) &&
-      exportableSelection(doc, doc?.selection ?? []) !== null
-    );
+    return exportSelectionBlocked(doc, doc?.selection ?? []);
   });
   // 填写顺序：只有套打的文档（有底图）能看；正开着时打勾
-  const overlayDocument = useEditorStore((s) => {
-    const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
-    return doc?.snapshot.pages.some(hasBackdrop) ?? false;
-  });
+  const tabOrderReason = useEditorStore((s) =>
+    tabOrderBlocked(activeDocumentId ? s.documents[activeDocumentId] : undefined),
+  );
   const showTabOrder = useEditorStore((s) =>
     Boolean(activeDocumentId && s.documents[activeDocumentId]?.tabOrder),
   );
 
-  /** 带灰的原因的一条命令。 */
-  const blockable = (
+  /** 要文档的命令：没开文档时只说这一句，别的原因都盖掉。 */
+  const needsDocument = (reason: string | null): string | null =>
+    activeDocumentId === null ? t.unavailable.noDocument : reason;
+  /** 要文档的一条命令：`reason` 不是 null 时灰着、悬停写原因。 */
+  const docItem = (
     id: string,
     label: string,
     command: CommandId,
     reason: string | null,
-  ): MenuItem => ({
-    id,
-    label,
-    command,
-    disabled: reason !== null,
-    ...(reason !== null ? { title: reason } : {}),
-  });
+    note?: string,
+  ): MenuItem => ({ id, label, command, blocked: needsDocument(reason), note });
   const transformItems: MenuItem[] = [
-    blockable('freeTransform', t.menuItems.freeTransform, 'object.freeTransform', freeReason),
+    docItem('freeTransform', t.menuItems.freeTransform, 'object.freeTransform', freeReason),
     { id: 'transformSep', label: '', separator: true },
-    blockable('flipHorizontal', t.transform.flipHorizontal, 'object.flipHorizontal', flipBlocked),
-    blockable('flipVertical', t.transform.flipVertical, 'object.flipVertical', flipBlocked),
-    blockable('rotateRight', t.transform.rotateRight, 'object.rotateRight', turnBlocked),
-    blockable('rotateLeft', t.transform.rotateLeft, 'object.rotateLeft', turnBlocked),
-    blockable('rotateHalf', t.transform.rotateHalf, 'object.rotateHalf', turnBlocked),
+    docItem('flipHorizontal', t.transform.flipHorizontal, 'object.flipHorizontal', flipBlocked),
+    docItem('flipVertical', t.transform.flipVertical, 'object.flipVertical', flipBlocked),
+    docItem('rotateRight', t.transform.rotateRight, 'object.rotateRight', turnBlocked),
+    docItem('rotateLeft', t.transform.rotateLeft, 'object.rotateLeft', turnBlocked),
+    docItem('rotateHalf', t.transform.rotateHalf, 'object.rotateHalf', turnBlocked),
   ];
   const snapItems: MenuItem[] = (
     [
@@ -338,15 +326,15 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
         ['object.alignMiddle', t.options.alignMiddle],
         ['object.alignBottom', t.options.alignBottom],
       ] as const
-    ).map(([command, label]) => blockable(command, label, command, alignBlocked)),
+    ).map(([command, label]) => docItem(command, label, command, alignBlocked)),
     { id: 'alignSep1', label: '', separator: true },
-    blockable(
+    docItem(
       'distributeHorizontal',
       t.transform.distributeHorizontal,
       'object.distributeHorizontal',
       distributeBlocked,
     ),
-    blockable(
+    docItem(
       'distributeVertical',
       t.transform.distributeVertical,
       'object.distributeVertical',
@@ -367,7 +355,7 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
     },
   ];
 
-  /** 文件 → 最近打开的文档：一条都没有（或还没读到）时整项灰着。 */
+  /** 文件 → 最近打开的文档：一条都没有时整项灰着、写原因；还没读到时只灰着。 */
   const recentMenu = (): MenuItem[] => {
     if (!recents) return [];
     const entries = (recentList ?? []).slice(0, RECENT_MENU_LIMIT);
@@ -377,6 +365,7 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
         id: 'openRecent',
         label: t.menuItems.openRecent,
         disabled: entries.length === 0,
+        ...(recentList !== null && entries.length === 0 ? { title: t.unavailable.noRecent } : {}),
         submenu: [
           ...entries.map((entry, index): MenuItem => ({
             id: `recent-${entry.id}`,
@@ -408,32 +397,28 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
         { id: 'open', label: t.menuItems.open, command: 'file.open' },
         ...recentMenu(),
         {
-          id: 'close',
-          label: t.menuItems.close,
+          ...docItem('close', t.menuItems.close, 'file.close', null),
           action: 'closeDocument',
-          command: 'file.close',
-          disabled: noDocument,
         },
         { id: 'sep2', label: '', separator: true },
-        { id: 'save', label: t.menuItems.save, command: 'file.save', disabled: !canSave },
-        { id: 'saveAs', label: t.menuItems.saveAs, command: 'file.saveAs', disabled: !canSave },
+        docItem('save', t.menuItems.save, 'file.save', unsupportedUnless(canSave)),
+        docItem('saveAs', t.menuItems.saveAs, 'file.saveAs', unsupportedUnless(canSave)),
         // 优化保存存的是另一份文件：宿主能做、引擎打开的文档才能用
-        {
-          id: 'optimizeSave',
-          label: t.menuItems.optimizeSave,
-          command: 'file.optimizeSave',
-          disabled: !editable || !host?.optimizeSave || optimizeBlocked !== undefined,
-          ...(optimizeBlocked ? { title: optimizeBlocked } : {}),
-        },
+        docItem(
+          'optimizeSave',
+          t.menuItems.optimizeSave,
+          'file.optimizeSave',
+          optimizeBlocked ?? unsupportedUnless(editable && Boolean(host?.optimizeSave)),
+        ),
         ...(host?.templates
-          ? ([
-              {
-                id: 'saveTemplate',
-                label: t.menuItems.saveTemplate,
-                command: 'file.saveTemplate',
-                disabled: !editable,
-              },
-            ] satisfies MenuItem[])
+          ? [
+              docItem(
+                'saveTemplate',
+                t.menuItems.saveTemplate,
+                'file.saveTemplate',
+                unsupportedUnless(editable),
+              ),
+            ]
           : []),
         // 新建套打模板不用先开着文档：底图是另选的文件
         ...(host?.overlay
@@ -470,91 +455,69 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
             ] satisfies MenuItem[])
           : []),
         ...(host?.batch
-          ? ([
-              {
-                id: 'batch',
-                label: t.menuItems.batch,
-                command: 'file.batch',
-                disabled: !editable,
-              },
-            ] satisfies MenuItem[])
+          ? [docItem('batch', t.menuItems.batch, 'file.batch', unsupportedUnless(editable))]
           : []),
         // 导出为图片和打印一样：宿主能导出、引擎打开的文档才能用
-        {
-          id: 'exportImages',
-          label: t.menuItems.exportImages,
-          command: 'file.exportImages',
-          disabled: !editable || !host?.exportImages,
-        },
+        docItem(
+          'exportImages',
+          t.menuItems.exportImages,
+          'file.exportImages',
+          unsupportedUnless(editable && Boolean(host?.exportImages)),
+        ),
         // 打印走宿主给的打印通道：没有（浏览器里、测试里）时和以前一样灰着；有了也要是引擎打开的文档
-        {
-          id: 'print',
-          label: t.menuItems.print,
-          command: 'file.print',
-          disabled: !editable || !host?.print,
-        },
+        docItem(
+          'print',
+          t.menuItems.print,
+          'file.print',
+          unsupportedUnless(editable && Boolean(host?.print)),
+        ),
         { id: 'sep3', label: '', separator: true },
-        { id: 'exit', label: t.menuItems.exit, command: 'file.exit', disabled: !host?.exit },
+        {
+          id: 'exit',
+          label: t.menuItems.exit,
+          command: 'file.exit',
+          blocked: host?.exit ? null : t.unavailable.app,
+        },
       ],
     },
     {
       id: 'edit',
       label: t.menu.edit,
       items: [
-        { id: 'undo', label: t.menuItems.undo, command: 'edit.undo', disabled: !canUndo },
-        { id: 'redo', label: t.menuItems.redo, command: 'edit.redo', disabled: !canRedo },
+        docItem(
+          'undo',
+          t.menuItems.undo,
+          'edit.undo',
+          canUndo ? null : t.unavailable.nothingToUndo,
+        ),
+        docItem(
+          'redo',
+          t.menuItems.redo,
+          'edit.redo',
+          canRedo ? null : t.unavailable.nothingToRedo,
+        ),
         { id: 'sep1', label: '', separator: true },
-        {
-          id: 'cut',
-          label: t.menuItems.cut,
-          command: 'edit.cut',
-          disabled: cutReason !== null,
-          ...(cutReason ? { title: cutReason } : {}),
-        },
-        {
-          id: 'copy',
-          label: t.menuItems.copy,
-          command: 'edit.copy',
-          disabled: copyReason !== null,
-          ...(copyReason ? { title: copyReason } : {}),
-        },
-        {
-          id: 'paste',
-          label: t.menuItems.paste,
-          command: 'edit.paste',
-          disabled: !canPaste || pasteReason !== null,
-          ...(pasteReason ? { title: pasteReason } : {}),
-        },
-        {
-          id: 'pasteInPlace',
-          label: t.menuItems.pasteInPlace,
-          command: 'edit.pasteInPlace',
-          disabled: !canPaste || pasteReason !== null,
-          ...(pasteReason ? { title: pasteReason } : {}),
-        },
-        {
-          id: 'delete',
-          label: t.menuItems.delete,
-          command: 'edit.delete',
-          disabled: deleteReason !== null,
-          ...(deleteReason ? { title: deleteReason } : {}),
-        },
+        docItem('cut', t.menuItems.cut, 'edit.cut', orSelectFirst(cutReason)),
+        docItem('copy', t.menuItems.copy, 'edit.copy', orSelectFirst(copyReason)),
+        docItem(
+          'paste',
+          t.menuItems.paste,
+          'edit.paste',
+          pasteReason ?? unsupportedUnless(canPaste),
+        ),
+        docItem(
+          'pasteInPlace',
+          t.menuItems.pasteInPlace,
+          'edit.pasteInPlace',
+          pasteReason ?? unsupportedUnless(canPaste),
+        ),
+        docItem('delete', t.menuItems.delete, 'edit.delete', orSelectFirst(deleteReason)),
         ...(dissolve === null
           ? []
-          : [blockable('dissolve', t.menuItems.dissolve, 'object.dissolve', dissolve || null)]),
+          : [docItem('dissolve', t.menuItems.dissolve, 'object.dissolve', dissolve || null)]),
         { id: 'sep2', label: '', separator: true },
-        {
-          id: 'selectAll',
-          label: t.menuItems.selectAll,
-          command: 'edit.selectAll',
-          disabled: !selectAllAble,
-        },
-        {
-          id: 'deselect',
-          label: t.menuItems.deselect,
-          command: 'edit.deselect',
-          disabled: !deselectAble,
-        },
+        docItem('selectAll', t.menuItems.selectAll, 'edit.selectAll', selectAllReason),
+        docItem('deselect', t.menuItems.deselect, 'edit.deselect', deselectReason),
         { id: 'sep3', label: '', separator: true },
         { id: 'preferences', label: t.menuItems.preferences, command: 'edit.preferences' },
       ],
@@ -566,114 +529,46 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
         { id: 'transform', label: t.transform.menu, submenu: transformItems },
         { id: 'align', label: t.transform.alignMenu, submenu: alignItems },
         { id: 'sep0', label: '', separator: true },
-        {
-          id: 'duplicate',
-          label: t.menuItems.duplicate,
-          command: 'object.duplicate',
-          disabled: duplicateReason !== null,
-          ...(duplicateReason ? { title: duplicateReason } : {}),
-        },
-        {
-          id: 'togglePrint',
-          label: restorePrint ? t.menuItems.restorePrint : t.menuItems.setNoPrint,
-          command: 'object.togglePrint',
-          disabled: noPrintReason !== null,
-          ...(noPrintReason !== null ? { title: noPrintReason } : {}),
-        },
+        docItem(
+          'duplicate',
+          t.menuItems.duplicate,
+          'object.duplicate',
+          orSelectFirst(duplicateReason),
+        ),
+        docItem(
+          'togglePrint',
+          restorePrint ? t.menuItems.restorePrint : t.menuItems.setNoPrint,
+          'object.togglePrint',
+          noPrintReason,
+        ),
         { id: 'sep1', label: '', separator: true },
-        {
-          id: 'group',
-          label: t.menuItems.group,
-          command: 'object.group',
-          disabled: groupReason !== null,
-          ...(groupReason !== null ? { title: groupReason } : {}),
-        },
-        {
-          id: 'ungroup',
-          label: t.menuItems.ungroup,
-          command: 'object.ungroup',
-          disabled: ungroupReason !== null,
-          ...(ungroupReason !== null ? { title: ungroupReason } : {}),
-        },
-        {
-          id: 'explodeForm',
-          label: t.menuItems.explodeForm,
-          command: 'object.explodeForm',
-          disabled: !canExplode,
-          ...(modifyBlocked !== null ? { title: modifyBlocked } : {}),
-        },
+        docItem('group', t.menuItems.group, 'object.group', groupReason),
+        docItem('ungroup', t.menuItems.ungroup, 'object.ungroup', ungroupReason),
+        docItem('explodeForm', t.menuItems.explodeForm, 'object.explodeForm', explodeReason),
         { id: 'sep2', label: '', separator: true },
-        {
-          id: 'bringToFront',
-          label: t.menuItems.bringToFront,
-          command: 'object.bringToFront',
-          disabled: !canReorder || modifyBlocked !== null,
-          ...(modifyBlocked !== null ? { title: modifyBlocked } : {}),
-        },
-        {
-          id: 'bringForward',
-          label: t.menuItems.bringForward,
-          command: 'object.bringForward',
-          disabled: !canReorder || modifyBlocked !== null,
-          ...(modifyBlocked !== null ? { title: modifyBlocked } : {}),
-        },
-        {
-          id: 'sendBackward',
-          label: t.menuItems.sendBackward,
-          command: 'object.sendBackward',
-          disabled: !canReorder || modifyBlocked !== null,
-          ...(modifyBlocked !== null ? { title: modifyBlocked } : {}),
-        },
-        {
-          id: 'sendToBack',
-          label: t.menuItems.sendToBack,
-          command: 'object.sendToBack',
-          disabled: !canReorder || modifyBlocked !== null,
-          ...(modifyBlocked !== null ? { title: modifyBlocked } : {}),
-        },
+        docItem('bringToFront', t.menuItems.bringToFront, 'object.bringToFront', reorderReason),
+        docItem('bringForward', t.menuItems.bringForward, 'object.bringForward', reorderReason),
+        docItem('sendBackward', t.menuItems.sendBackward, 'object.sendBackward', reorderReason),
+        docItem('sendToBack', t.menuItems.sendToBack, 'object.sendToBack', reorderReason),
         { id: 'sep3', label: '', separator: true },
-        {
-          id: 'clipWithShape',
-          label: t.menuItems.clipWithShape,
-          command: 'object.clipWithShape',
-          disabled: clipBlocked !== null,
-          ...(clipBlocked !== null ? { title: clipBlocked } : {}),
-        },
-        {
-          id: 'releaseClip',
-          label: t.menuItems.releaseClip,
-          command: 'object.releaseClip',
-          disabled: releaseBlocked !== null,
-          ...(releaseBlocked !== null ? { title: releaseBlocked } : {}),
-        },
+        docItem('clipWithShape', t.menuItems.clipWithShape, 'object.clipWithShape', clipBlocked),
+        docItem('releaseClip', t.menuItems.releaseClip, 'object.releaseClip', releaseBlocked),
         { id: 'sep4', label: '', separator: true },
-        {
-          id: 'cropImage',
-          label: t.menuItems.cropImage,
-          command: 'object.cropImage',
-          disabled: !canEditSelectedImage,
-          ...(modifyBlocked !== null ? { title: modifyBlocked } : {}),
-        },
-        {
-          id: 'replaceImage',
-          label: t.menuItems.replaceImage,
-          command: 'object.replaceImage',
-          disabled: !canEditSelectedImage,
-          ...(modifyBlocked !== null ? { title: modifyBlocked } : {}),
-        },
-        {
-          id: 'exportOriginal',
-          label: t.menuItems.exportOriginal,
-          command: 'object.exportOriginal',
-          disabled: originalBlocked !== null,
-          ...(originalTitle !== undefined ? { title: originalTitle } : {}),
-        },
-        {
-          id: 'exportImages',
-          label: t.menuItems.exportImages,
-          command: 'object.exportImages',
-          disabled: !canExportSelection,
-        },
+        docItem('cropImage', t.menuItems.cropImage, 'object.cropImage', imageReason),
+        docItem('replaceImage', t.menuItems.replaceImage, 'object.replaceImage', imageReason),
+        docItem(
+          'exportOriginal',
+          t.menuItems.exportOriginal,
+          'object.exportOriginal',
+          originalBlocked,
+          originalNote,
+        ),
+        docItem(
+          'exportImages',
+          t.menuItems.exportImages,
+          'object.exportImages',
+          unsupportedUnless(editable && Boolean(host?.exportImages)) ?? exportSelectionReason,
+        ),
       ],
     },
     {
@@ -683,12 +578,12 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
         { id: 'character', label: t.menuItems.character, command: 'text.character' },
         { id: 'paragraph', label: t.menuItems.paragraph, command: 'text.paragraph' },
         { id: 'sep1', label: '', separator: true },
-        {
-          id: 'recognizePage',
-          label: t.menuItems.recognizePage,
-          command: 'text.recognizePage',
-          disabled: !editable || !host?.recognizePage,
-        },
+        docItem(
+          'recognizePage',
+          t.menuItems.recognizePage,
+          'text.recognizePage',
+          unsupportedUnless(editable && Boolean(host?.recognizePage)),
+        ),
         {
           id: 'findRecognized',
           label: t.menuItems.findRecognized,
@@ -701,78 +596,71 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
       label: t.menu.page,
       items: [
         // 对页面面板里选中的页（没选过就是当前页）
-        {
-          id: 'insertBlankPage',
-          label: t.menuItems.insertBlankPage,
-          command: 'page.insertBlank',
-          disabled: !pages.insertBlank || assembleBlocked !== null,
-          ...(assembleBlocked !== null ? { title: assembleBlocked } : {}),
-        },
-        {
-          id: 'insertPagesFromFile',
-          label: t.menuItems.insertPagesFromFile,
-          command: 'page.insertFile',
-          disabled: !pages.insertFile || assembleBlocked !== null,
-          ...(assembleBlocked !== null ? { title: assembleBlocked } : {}),
-        },
-        {
-          id: 'deletePages',
-          label: t.menuItems.deletePages,
-          command: 'page.delete',
-          disabled: !pages.delete,
-        },
+        docItem(
+          'insertBlankPage',
+          t.menuItems.insertBlankPage,
+          'page.insertBlank',
+          assembleBlocked ?? unsupportedUnless(pages.insertBlank),
+        ),
+        docItem(
+          'insertPagesFromFile',
+          t.menuItems.insertPagesFromFile,
+          'page.insertFile',
+          assembleBlocked ?? unsupportedUnless(pages.insertFile),
+        ),
+        docItem(
+          'deletePages',
+          t.menuItems.deletePages,
+          'page.delete',
+          unsupportedUnless(pages.delete),
+        ),
         { id: 'pageSep1', label: '', separator: true },
-        {
-          id: 'rotatePageRight',
-          label: t.menuItems.rotatePageRight,
-          command: 'page.rotateRight',
-          disabled: !pages.rotate || assembleBlocked !== null,
-          ...(assembleBlocked !== null ? { title: assembleBlocked } : {}),
-        },
-        {
-          id: 'rotatePageLeft',
-          label: t.menuItems.rotatePageLeft,
-          command: 'page.rotateLeft',
-          disabled: !pages.rotate || assembleBlocked !== null,
-          ...(assembleBlocked !== null ? { title: assembleBlocked } : {}),
-        },
-        {
-          id: 'rotatePageHalf',
-          label: t.menuItems.rotatePageHalf,
-          command: 'page.rotateHalf',
-          disabled: !pages.rotate || assembleBlocked !== null,
-          ...(assembleBlocked !== null ? { title: assembleBlocked } : {}),
-        },
-        {
-          id: 'resetCrop',
-          label: t.menuItems.resetCrop,
-          command: 'page.resetCrop',
-          disabled: !pages.resetCrop || assembleBlocked !== null,
-          ...(assembleBlocked !== null ? { title: assembleBlocked } : {}),
-        },
-        {
-          id: 'deskewPages',
-          label: t.menuItems.deskewPages,
-          command: 'page.deskew',
-          disabled: !pages.deskew || deskewReason !== null,
-          ...(deskewReason !== null ? { title: deskewReason } : {}),
-        },
+        docItem(
+          'rotatePageRight',
+          t.menuItems.rotatePageRight,
+          'page.rotateRight',
+          assembleBlocked ?? unsupportedUnless(pages.rotate),
+        ),
+        docItem(
+          'rotatePageLeft',
+          t.menuItems.rotatePageLeft,
+          'page.rotateLeft',
+          assembleBlocked ?? unsupportedUnless(pages.rotate),
+        ),
+        docItem(
+          'rotatePageHalf',
+          t.menuItems.rotatePageHalf,
+          'page.rotateHalf',
+          assembleBlocked ?? unsupportedUnless(pages.rotate),
+        ),
+        docItem(
+          'resetCrop',
+          t.menuItems.resetCrop,
+          'page.resetCrop',
+          assembleBlocked ?? unsupportedUnless(pages.resetCrop),
+        ),
+        docItem(
+          'deskewPages',
+          t.menuItems.deskewPages,
+          'page.deskew',
+          deskewReason ?? unsupportedUnless(pages.deskew),
+        ),
         { id: 'pageSep2', label: '', separator: true },
-        {
-          id: 'extractPages',
-          label: t.menuItems.extractPages,
-          command: 'page.extract',
-          disabled: !pages.extract,
-        },
+        docItem(
+          'extractPages',
+          t.menuItems.extractPages,
+          'page.extract',
+          unsupportedUnless(pages.extract),
+        ),
         ...(host?.split
-          ? ([
-              {
-                id: 'splitPages',
-                label: t.menuItems.splitPages,
-                command: 'page.split',
-                disabled: !pages.split,
-              },
-            ] satisfies MenuItem[])
+          ? [
+              docItem(
+                'splitPages',
+                t.menuItems.splitPages,
+                'page.split',
+                unsupportedUnless(pages.split),
+              ),
+            ]
           : []),
       ],
     },
@@ -780,50 +668,19 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
       id: 'view',
       label: t.menu.view,
       items: [
-        {
-          id: 'zoomIn',
-          label: t.menuItems.zoomIn,
-          command: 'view.zoomIn',
-          disabled: !zoomInAble,
-        },
-        {
-          id: 'zoomOut',
-          label: t.menuItems.zoomOut,
-          command: 'view.zoomOut',
-          disabled: !zoomOutAble,
-        },
-        {
-          id: 'fitPage',
-          label: t.menuItems.fitPage,
-          command: 'view.fitPage',
-          disabled: noDocument,
-        },
-        {
-          id: 'actualSize',
-          label: t.menuItems.actualSize,
-          command: 'view.actualSize',
-          disabled: noDocument,
-        },
+        docItem('zoomIn', t.menuItems.zoomIn, 'view.zoomIn', zoomInReason),
+        docItem('zoomOut', t.menuItems.zoomOut, 'view.zoomOut', zoomOutReason),
+        docItem('fitPage', t.menuItems.fitPage, 'view.fitPage', null),
+        docItem('actualSize', t.menuItems.actualSize, 'view.actualSize', null),
         { id: 'sep1', label: '', separator: true },
         { id: 'rulers', label: t.menuItems.rulers, command: 'view.toggleRulers' },
         { id: 'guides', label: t.menuItems.guides, command: 'view.toggleGuides' },
         { id: 'lockGuides', label: t.menuItems.lockGuides, command: 'view.lockGuides' },
-        {
-          id: 'clearGuides',
-          label: t.menuItems.clearGuides,
-          command: 'view.clearGuides',
-          disabled: !hasGuides,
-        },
+        docItem('clearGuides', t.menuItems.clearGuides, 'view.clearGuides', clearGuidesReason),
         { id: 'grid', label: t.menuItems.grid, command: 'view.toggleGrid' },
         { id: 'snap', label: t.menuItems.snap, command: 'view.toggleSnap' },
         { id: 'snapTo', label: t.menuItems.snapTo, submenu: snapItems },
-        {
-          id: 'tabOrder',
-          label: t.menuItems.showTabOrder,
-          command: 'view.tabOrder',
-          // 开着的时候底图被删了也得能关掉
-          disabled: !overlayDocument && !showTabOrder,
-        },
+        docItem('tabOrder', t.menuItems.showTabOrder, 'view.tabOrder', tabOrderReason),
         ...(devTools
           ? [
               { id: 'sep2', label: '', separator: true },
@@ -878,14 +735,14 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
           id: 'manual',
           label: t.menuItems.manual,
           command: 'help.manual',
-          disabled: !host?.openManual,
+          blocked: host?.openManual ? null : t.unavailable.app,
         },
         // 导出诊断包要主进程写文件：没有宿主（浏览器里、测试）时灰着；“关于”用替身也能看
         {
           id: 'diagnostics',
           label: t.menuItems.diagnostics,
           command: 'help.diagnostics',
-          disabled: !host?.diagnostics,
+          blocked: host?.diagnostics ? null : t.unavailable.app,
         },
         { id: 'sep1', label: '', separator: true },
         { id: 'about', label: t.menuItems.about, command: 'help.about' },
@@ -926,10 +783,15 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
     if (id === 'file') setRecentList(null);
   };
 
-  /** 变换中不能做的命令灰着。 */
-  const isDisabled = (item: MenuItem) =>
-    Boolean(item.disabled) ||
-    (transforming && item.command !== undefined && !allowedWhileTransforming(item.command));
+  /** 这一项灰着的原因：变换中不能做的命令统一说先结束变换，别的照各自的；能点是 null。 */
+  const reasonOf = (item: MenuItem): string | null =>
+    transforming && item.command !== undefined && !allowedWhileTransforming(item.command)
+      ? t.unavailable.transforming
+      : (item.blocked ?? null);
+  const isDisabled = (item: MenuItem) => item.disabled === true || reasonOf(item) !== null;
+  /** 命令停上去说用处、灰着的原因（见 `commandTitle`） */
+  const titleOf = (item: MenuItem) =>
+    item.command ? commandTitle(item.command, reasonOf(item) ?? item.note) : item.title;
 
   const run = (item: MenuItem) => {
     setOpen(null);
@@ -998,7 +860,7 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
         aria-checked={role(item) === 'menuitem' ? undefined : checked(item)}
         className="mg-menu-item"
         disabled={isDisabled(item)}
-        title={item.title}
+        title={titleOf(item)}
         onClick={() => run(item)}
         onPointerEnter={onPointerEnter}
       >
@@ -1042,6 +904,7 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
           aria-expanded={opened}
           className="mg-menu-item"
           disabled={item.disabled}
+          title={item.title}
           onClick={(event) => expand(event.detail === 0, event.currentTarget.parentElement!)}
         >
           <span className="mg-menu-check" />

@@ -277,6 +277,8 @@ describe('文档顶部：认出放倒页的提示条', () => {
 describe('页面菜单和页面面板右键：纠偏', () => {
   const notScan = (list: string) =>
     format(t.tilt.notScan, { pages: format(t.tilt.pages, { pages: list }) });
+  /** 纠偏灰着时停上去两行：第一行是用处，第二行是原因 */
+  const withHint = (reason: string) => `${t.commandHints['page.deskew']}\n${reason}`;
 
   /** 打开“页面”菜单；返回重新打开它的函数（点过一项菜单就收起来了） */
   async function openPageMenu(): Promise<() => void> {
@@ -303,15 +305,15 @@ describe('页面菜单和页面面板右键：纠偏', () => {
     act(() => editorStore.getState().setPageSelection(ID, [0, 1]));
     reopen();
     expect(item().disabled).toBe(true);
-    expect(item().title).toBe(notScan('2'));
+    expect(item().title).toBe(withHint(notScan('2')));
 
     act(() => editorStore.getState().setPageSelection(ID, [0]));
     setPages(() => ({ overlayOnly: { reason: '画面变了' } }));
     expect(item().title).toBe(
-      format(t.tilt.onlyAddContent, { pages: format(t.tilt.pages, { pages: '1' }) }),
+      withHint(format(t.tilt.onlyAddContent, { pages: format(t.tilt.pages, { pages: '1' }) })),
     );
     protect({ modify: false, assemble: true });
-    expect(item().title).toBe(t.permission.modify);
+    expect(item().title).toBe(withHint(t.permission.modify));
   });
 
   it('引擎认出的扫描页按扫描页算：对象的框小也能点', async () => {
@@ -334,7 +336,7 @@ describe('页面菜单和页面面板右键：纠偏', () => {
 
     open(2);
     expect(button(t.pages.deskew, menu())!.disabled).toBe(true);
-    expect(button(t.pages.deskew, menu())!.title).toBe(notScan('3'));
+    expect(button(t.pages.deskew, menu())!.title).toBe(withHint(notScan('3')));
 
     act(() => editorStore.getState().setPageSelection(ID, [0, 1]));
     open(0);

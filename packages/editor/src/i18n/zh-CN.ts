@@ -2,6 +2,55 @@
  * 简体中文界面文字（《工程规范》第 4 节：界面文字集中放在资源文件里）。
  * 带 `{name}` 的条目用 `format()` 代入参数。v1.0 只有简体中文，新语言复制本文件并实现同一结构即可。
  */
+import type { CommandId } from '../tools/shortcuts';
+import type { ToolId } from '../tools/tools';
+
+/** 工具栏的工具停上去时第二行说的用处。 */
+const toolHints: Partial<Record<ToolId, string>> = {
+  select: '点选、拖动和缩放页面上的对象',
+  text: '点一下写字、改字，拖个框写一段',
+  shape: '拖出矩形、圆角矩形、椭圆或直线',
+  eyedropper: '吸取页面上的颜色来用',
+  crop: '框出页面要显示、打印的部分',
+  hand: '按住拖动页面，看别的地方',
+  zoom: '点击放大，按住 Alt 点击缩小',
+};
+
+/**
+ * 名字看不出用处的命令：菜单栏和右键菜单里停上去说一句做什么用（见 `shell/commandHint`）。对着外贸、货代单证的办公
+ * 人员说，不超过 30 个字，句末不用句号；名字看得懂的（保存、复制、放大……）不写。
+ */
+const commandHints: Partial<Record<CommandId, string>> = {
+  'file.optimizeSave': '另存一份更小的文件，原文件不动，适合发邮件',
+  'file.saveTemplate': '把现在的版式存成模板，以后照它新建',
+  'file.newOverlay': '给预印单据做模板，打印时只打填写的内容',
+  'file.newFromTemplate': '照已有模板新建一份，模板本身不变',
+  'file.batch': '按件数生成一批，每张的序号自动往下排',
+  'edit.pasteInPlace': '粘到和复制时一样的位置上',
+  'object.dissolve': '变成普通文字和图形单独改，之后不能改参数',
+  'object.togglePrint': '不打印的对象屏幕上看得见，打印时不出来',
+  'object.freeTransform': '一次调好位置、大小、角度，边调边看',
+  'object.explodeForm': '把内容组拆开，里面的对象才能单独改',
+  'object.clipWithShape': '让别的对象只露出最上面那个形状里的部分',
+  'object.releaseClip': '被剪掉看不见的部分重新全部露出来',
+  'object.exportOriginal': '把文件里的原图原样取出来，清晰度不变',
+  'object.alignToSelection': '对齐时让选中的几个对象互相对齐',
+  'object.alignToPage': '对齐时各自对到页面的边和中线',
+  'object.distributeHorizontal': '两头不动，中间的左右挪到间距一样大',
+  'object.distributeVertical': '两头不动，中间的上下挪到间距一样大',
+  'text.recognizePage': '认出页面上的字，扫描件也能查找和复制',
+  'text.findRecognized': '在识别出的文字里查找，页面上标黄',
+  'page.resetCrop': '去掉页面裁剪，回到原来的大小',
+  'page.deskew': '把扫歪的页面转正',
+  'page.split': '把一页多张标签拆成一页一张的新文档',
+  'page.extract': '把选中的页存成一份新 PDF，原文档不变',
+  'view.lockGuides': '锁住以后参考线拖不动、点不到',
+  'view.toggleSnap': '拖动时自动贴齐页边、中线和别的对象',
+  'view.tabOrder': '显示套打格子的填写顺序，依次点可重排',
+  'window.resetWorkspace': '面板都放回默认的位置和大小',
+  'help.diagnostics': '出问题时生成一个文件，发给客服排查',
+};
+
 export const zhCN = {
   app: {
     name: 'MagPDF',
@@ -129,6 +178,31 @@ export const zhCN = {
     zoom: '缩放',
   },
   toolTip: '{label}（{key}）',
+  toolHints,
+  commandHints,
+  /** 菜单、右键菜单里灰着的原因：别处没有现成说法的。说的是“要怎样才能用” */
+  unavailable: {
+    noDocument: '先打开一份文档',
+    selectFirst: '先选中对象',
+    nothingToUndo: '没有可以撤销的操作',
+    nothingToRedo: '没有可以重做的操作',
+    nothingToSelect: '这一页没有可以选中的对象',
+    nothingToDeselect: '现在没有选中对象',
+    transforming: '先完成或取消自由变换',
+    maxZoom: '已经放到最大了',
+    minZoom: '已经缩到最小了',
+    noGuides: '这份文档上没有参考线',
+    noTabOrder: '只有套打模板和用它填的单子有填写顺序',
+    noRecent: '还没有打开过文档',
+    keepOnePage: '至少要留一页',
+    alreadyLocked: '选中的对象已经锁定了',
+    alreadyHidden: '选中的对象已经隐藏了',
+    /** 和 `canvasController.reorderSelection` 一样：选中的有在这种页上的就不调 */
+    reorderOverlayOnly: '只能添加内容的页上不能调整层级',
+    /** 模拟文档、宿主没有这个本事（用户见不到） */
+    document: '这份文档暂时不能做这项操作',
+    app: '这里暂时用不了',
+  },
   /** 快捷键：偏好设置里的“快捷键”页，和界面文字里提到快捷键的地方 */
   shortcuts: {
     /** 跟在一句话后面、括号里提一下现在的键；没有快捷键时整段不写 */
@@ -221,7 +295,6 @@ export const zhCN = {
     selectionW: '选区 W',
     selectionH: '选区 H',
     zoomLevel: '缩放比例',
-    openFirst: '先打开一份文档',
     actualSize: '100%',
     fitPage: '适合页面',
     zoomIn: '放大',
@@ -672,6 +745,8 @@ export const zhCN = {
     backdrop: '包括底图',
     backdropHint: '底图只在屏幕上显示，打印时不输出',
     hiddenObjects: '有 {n} 个隐藏的对象不会导出',
+    /** “导出为图片”对着选中对象灰着的原因 */
+    hiddenObject: '隐藏的对象不能导出为图片',
     tooBig: '{what}导出来{size}，{advice}',
     tooBigPage: '第 {n} 页',
     tooBigSelection: '选中的内容',
@@ -945,6 +1020,10 @@ export const zhCN = {
     close: '关闭',
     /** 卡片的右键菜单和模板库下面的按钮 */
     menuLabel: '模板“{name}”',
+    /** 模板库下面的按钮灰着的原因 */
+    selectFirst: '先选中一份模板',
+    builtinReadOnly: '内置模板不能改',
+    builtinCreate: '内置模板在“新建”窗口里用',
     createFromTemplate: '从模板新建',
     edit: '编辑模板',
     rename: '名称和分类…',
@@ -999,6 +1078,8 @@ export const zhCN = {
     find: '在识别出的文字里查找',
     findCount: '{at}/{total}',
     noMatches: '没有找到',
+    /** 查找框旁边两个按钮灰着的原因 */
+    typeFirst: '先输入要查找的字',
     previous: '上一处（Shift+Enter）',
     next: '下一处（Enter）',
     copyPage: '复制本页文字',
@@ -1094,6 +1175,8 @@ export const zhCN = {
     loading: '正在读取印章库…',
     empty: '这里还没有{kind}，可以导入 PNG 或 JPEG。',
     selectPdf: '打开 PDF 后可从库中置入。',
+    /** 库里下面几个按钮灰着的原因 */
+    selectFirst: '先选中一枚',
     password: '密码…',
     /** 设了密码的一枚：悬停、读屏说的话 */
     protectedName: '{name}（设了密码）',
@@ -1302,6 +1385,12 @@ export const zhCN = {
     exploded: '已拆开内容组：{n} 个对象可以单独修改{undo}',
     /** 和 `canvas.textOverlayOnly` 一个说法：这一页的原有内容不能动 */
     overlayOnly: '这一页只能添加内容，无法拆开原有的内容组',
+    /** 菜单项灰着时的原因 */
+    selectOne: '先选中一个内容组',
+    several: '一次只能拆一个内容组',
+    locked: '内容组锁定着，先解锁再拆开',
+    hidden: '先把藏起来的内容组显示出来再拆开',
+    ocrText: '识别出的文字层不能拆开',
   },
   /** 剪切路径（《交互设计》6.15）：用形状剪切、去掉剪切 */
   clip: {
@@ -1309,7 +1398,7 @@ export const zhCN = {
     unsupported: '这份文档不能剪切对象',
     selectTwo: '至少选中两个对象：最上面的形状用来剪切其余的',
     samePage: '选中的对象要在同一页上',
-    locked: '选中的对象里有锁定或隐藏的',
+    locked: '选中的对象里有锁定或隐藏的，先解锁、显示出来',
     overlayOnly: '这一页只能添加内容，原有对象的剪切不能改',
     topNotShape: '最上面的对象要是形状（路径），才能用它剪切其余的',
     shapeClipped: '最上面的形状自己被剪切着，先去掉它的剪切',
@@ -1813,6 +1902,11 @@ export const zhCN = {
     replaced: '已把图片换成“{name}”',
     overlayOnly: '这一页只能添加内容，不能裁剪、替换原有的图片',
     engineRestarting: '引擎正在重启，稍后再试',
+    /** 菜单项灰着时的原因 */
+    selectOne: '先选中一张图片',
+    several: '一次只能选一张图片',
+    locked: '图片锁定着，先解锁再裁剪、替换',
+    hidden: '先把藏起来的图片显示出来再裁剪、替换',
   },
   /** “导出原图”（《交互设计》6.16）：灰着的原因、菜单和按钮上的提示、状态栏和提示框上的话 */
   exportOriginal: {

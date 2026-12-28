@@ -291,7 +291,7 @@ describe('“解散组件”的入口', () => {
     );
     select('p0-1', 'p0-4');
     expect(item()!.disabled).toBe(true);
-    expect(item()!.title).toBe(t.dissolve.locked);
+    expect(item()!.title).toBe(`${t.commandHints['object.dissolve']}\n${t.dissolve.locked}`);
   });
 
   it('画布右键：有组件才有这一项，点了执行命令', async () => {

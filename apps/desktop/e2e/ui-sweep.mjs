@@ -6,7 +6,8 @@
  *
  * 部分：menu:<状态>、buttons:<状态>、fields:<状态>、context:<状态>、dialogs、preferences（偏好设置的每一页）、
  * styles（对话框的样子）。状态见 STATES。fields 是选项栏、状态栏、各面板里的输入框和下拉框：数字加一、文字后面
- * 加一个字、下拉框换一项，再按回车。点了没反应（本来就选着的除外）、报错、中心点被别的东西盖住的都算毛病。
+ * 加一个字、下拉框换一项，再按回车。点了没反应（本来就选着的除外）、报错、中心点被别的东西盖住的都算毛病；menu、
+ * context、buttons 里灰着的没说为什么做不了也算。
  * styles 把开得出来的对话框（启动时问恢复、打不开的提示、菜单里的、偏好设置、印章库、骑缝章、套打、密码框……）
  * 挨个打开看：按钮是约定的描边小按钮、每个对话框恰好一个主按钮、按 Tab 走到的控件框是强调色（《交互设计》6、10）。
  *
@@ -564,6 +565,8 @@ try {
         await bar.locator('.mg-menu-popup').first().waitFor({ timeout: 2000 });
       };
       await openMenu();
+      // “最近打开的文档”展开“文件”时才读，读到之前只灰着、不写原因
+      await sleep(200);
       const items = await bar.evaluate((root) =>
         [
           ...root.querySelectorAll(
@@ -1390,16 +1393,27 @@ const SAME = [
   // 打开时就是适合页面
   '适合页面',
 ];
+/** 灰着的菜单项、按钮要说为什么（《交互设计》10“灰着的命令”）；历史记录里现在这一步本来就点不了，不算 */
+const unexplained = (row) =>
+  row.disabled &&
+  (mode === 'menu' || mode === 'context'
+    ? !row.title
+    : mode === 'buttons' &&
+      row.where !== '面板 历史记录' &&
+      (!row.title || row.title === row.label));
 const bad = rows.filter(
   (row) =>
     row.errors ||
     row.clicked ||
     row.covered ||
+    unexplained(row) ||
     (row.dead && !row.already && !SAME.includes(row.label)),
 );
 for (const row of bad) {
   const why = row.errors?.join('；') ?? row.clicked ?? (row.covered && `被 ${row.covered} 盖住`);
-  console.log(`  ${row.where} | ${row.label}：${why ?? '点了没反应'}`);
+  console.log(
+    `  ${row.where} | ${row.label}：${why ?? (unexplained(row) ? '灰着没写原因' : '点了没反应')}`,
+  );
 }
 for (const problem of problems) console.log(`  ${problem}`);
 console.log(

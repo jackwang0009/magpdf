@@ -9,6 +9,7 @@ import { DEFAULT_VIEW_AIDS } from '../document/viewAids';
 import type { PageObject, PageSnapshot } from '../document/types';
 import { t } from '../i18n';
 import { editorStore } from '../store/editorStore';
+import type { CommandId } from '../tools/shortcuts';
 import { MAX_ZOOM, MIN_ZOOM } from '../view/viewState';
 import { EditorHostContext } from './editorHost';
 import type {
@@ -52,6 +53,9 @@ afterEach(() => {
   container = null;
   editorStore.getState().closeDocument('menu-doc');
 });
+
+/** 灰着的命令停上去两行：第一行是用处，第二行是原因 */
+const withHint = (command: CommandId, reason: string) => `${t.commandHints[command]}\n${reason}`;
 
 /** 引擎打开的文档的宿主：只要有修改入口就行。 */
 const engineHost: EditorHost = {
@@ -444,7 +448,7 @@ describe('菜单栏：优化保存', () => {
     const run: string[] = [];
     const found = optimizeItem(optimizing, run);
     expect(found.disabled).toBe(false);
-    expect(found.title).toBe('');
+    expect(found.title).toBe(t.commandHints['file.optimizeSave']);
     const labels = [...container!.querySelectorAll('.mg-menu-label')].map((el) => el.textContent);
     expect(labels.indexOf(t.menuItems.optimizeSave)).toBe(labels.indexOf(t.menuItems.saveAs) + 1);
     act(() => found.click());
@@ -474,7 +478,7 @@ describe('菜单栏：优化保存', () => {
     ] as const) {
       act(() => editorStore.getState().setProtection('menu-doc', protection));
       expect(found.disabled).toBe(true);
-      expect(found.title).toBe(reason);
+      expect(found.title).toBe(withHint('file.optimizeSave', reason));
     }
     act(() => editorStore.getState().setProtection('menu-doc', {}));
     expect(found.disabled).toBe(false);
@@ -489,7 +493,7 @@ describe('菜单栏：优化保存', () => {
       });
     });
     expect(found.disabled).toBe(false);
-    expect(found.title).toBe('');
+    expect(found.title).toBe(t.commandHints['file.optimizeSave']);
     act(() => editorStore.getState().closeDocument('menu-doc-2'));
   });
 });
@@ -1053,16 +1057,24 @@ describe('菜单栏：剪切路径', () => {
     const view = openObjectMenu(clipping(), run);
     const clip = () => item(view, t.menuItems.clipWithShape);
     const release = () => item(view, t.menuItems.releaseClip);
-    expect([clip().disabled, clip().title]).toEqual([true, t.clip.selectTwo]);
-    expect([release().disabled, release().title]).toEqual([true, t.clip.notClipped]);
+    const clipLine = (reason: string) => withHint('object.clipWithShape', reason);
+    const releaseLine = (reason: string) => withHint('object.releaseClip', reason);
+    expect([clip().disabled, clip().title]).toEqual([true, clipLine(t.clip.selectTwo)]);
+    expect([release().disabled, release().title]).toEqual([
+      true,
+      releaseLine(t.unavailable.selectFirst),
+    ]);
 
     select('r1', 't1');
-    expect([clip().disabled, clip().title]).toEqual([true, t.clip.topNotShape]);
+    expect([clip().disabled, clip().title]).toEqual([true, clipLine(t.clip.topNotShape)]);
     expect(release().disabled).toBe(false);
 
     select('r1', 's1');
-    expect([clip().disabled, clip().title]).toEqual([false, '']);
-    expect([release().disabled, release().title]).toEqual([true, t.clip.notClipped]);
+    expect([clip().disabled, clip().title]).toEqual([
+      false,
+      t.commandHints['object.clipWithShape'],
+    ]);
+    expect([release().disabled, release().title]).toEqual([true, releaseLine(t.clip.notClipped)]);
 
     act(() => clip().click());
     expect(run).toEqual(['object.clipWithShape']);
@@ -1074,7 +1086,9 @@ describe('菜单栏：剪切路径', () => {
     expect(item(view, t.menuItems.clipWithShape).disabled).toBe(true);
     select('t1');
     expect(item(view, t.menuItems.releaseClip).disabled).toBe(true);
-    expect(item(view, t.menuItems.releaseClip).title).toBe(t.clip.unsupported);
+    expect(item(view, t.menuItems.releaseClip).title).toBe(
+      withHint('object.releaseClip', t.clip.unsupported),
+    );
   });
 });
 
@@ -1137,7 +1151,10 @@ describe('菜单栏：对象 → 变换、对齐', () => {
   it('变换：自由变换写着 Ctrl+T；没选中灰着；模拟文档不能翻转、旋转', () => {
     const run: string[] = [];
     const view = open(null, t.transform.menu, run);
-    expect(state(view, t.menuItems.freeTransform)).toEqual([true, t.transform.nothingSelected]);
+    expect(state(view, t.menuItems.freeTransform)).toEqual([
+      true,
+      withHint('object.freeTransform', t.transform.nothingSelected),
+    ]);
     select('r1');
     expect(item(view, t.menuItems.freeTransform).querySelector('.mg-menu-key')?.textContent).toBe(
       'Ctrl+T',
@@ -1158,7 +1175,10 @@ describe('菜单栏：对象 → 变换、对齐', () => {
     expect(item(view, t.options.alignLeft).disabled).toBe(false);
     select('r1', 'r2');
     expect(item(view, t.options.alignLeft).disabled).toBe(false);
-    expect(state(view, t.transform.distributeHorizontal)).toEqual([true, t.transform.needThree]);
+    expect(state(view, t.transform.distributeHorizontal)).toEqual([
+      true,
+      withHint('object.distributeHorizontal', t.transform.needThree),
+    ]);
     const radio = (label: string) => [
       item(view, label).getAttribute('role'),
       item(view, label).getAttribute('aria-checked'),
@@ -1437,6 +1457,8 @@ describe('菜单栏：设为不打印', () => {
     expect(item(view, t.menuItems.restorePrint).disabled).toBe(false);
     select('bg');
     expect(item(view, t.menuItems.setNoPrint).disabled).toBe(true);
-    expect(item(view, t.menuItems.setNoPrint).title).toBe(t.noPrint.backdrop);
+    expect(item(view, t.menuItems.setNoPrint).title).toBe(
+      withHint('object.togglePrint', t.noPrint.backdrop),
+    );
   });
 });

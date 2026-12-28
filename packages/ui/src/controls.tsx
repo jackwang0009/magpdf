@@ -13,6 +13,8 @@ export interface IconButtonProps {
   icon: IconName;
   /** 工具提示，同时作为无障碍名称 */
   label: string;
+  /** 灰着的原因：工具提示的第二行，不进无障碍名称 */
+  reason?: string | null;
   active?: boolean;
   disabled?: boolean;
   /** 22px 的小号按钮，用于面板标题栏 */
@@ -25,6 +27,7 @@ export interface IconButtonProps {
 export function IconButton({
   icon,
   label,
+  reason,
   active = false,
   disabled = false,
   small = false,
@@ -40,7 +43,7 @@ export function IconButton({
     <button
       type="button"
       className={classes.join(' ')}
-      title={label}
+      title={reason ? `${label}\n${reason}` : label}
       aria-label={label}
       aria-pressed={active}
       disabled={disabled}

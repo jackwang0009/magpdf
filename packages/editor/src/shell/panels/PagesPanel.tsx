@@ -7,6 +7,8 @@ import { activeDocument, editorStore, useEditorStore } from '../../store/editorS
 import type { PageSnapshot } from '../../document/types';
 import { documentRestriction } from '../../store/pageAccess';
 import { deskewBlocked } from '../../store/tilt';
+import { deletePagesBlocked, unsupportedUnless } from '../../store/unavailable';
+import { commandTitle } from '../commandHint';
 import { overlayOnlyDetail } from '../DocumentBanner';
 import { useEditorHost } from '../editorHost';
 import {
@@ -354,8 +356,20 @@ export function PagesPanel() {
   const lastRow = Math.min(count, Math.floor(scrollTop / rowHeight) + visibleRows + OVERSCAN);
   const rowId = (index: number) => `${baseId}-page-${index}`;
   const shownMenu = menu && menu.documentId === documentId ? menu : null;
-  // 右键的这几页能不能纠偏
-  const deskewReason = shownMenu ? deskewBlocked(doc, shownMenu.pages) : null;
+  // 右键菜单里各项灰着的原因，null 是能做
+  const rotateReason = assembleBlocked ?? unsupportedUnless(can.rotate);
+  const resetCropReason = assembleBlocked ?? unsupportedUnless(can.resetCrop);
+  const insertBlankReason = assembleBlocked ?? unsupportedUnless(can.insertBlank);
+  const insertFileReason = assembleBlocked ?? unsupportedUnless(can.insertFile);
+  const deskewReason = shownMenu
+    ? (deskewBlocked(doc, shownMenu.pages) ?? unsupportedUnless(can.deskew))
+    : null;
+  const deleteReason = shownMenu
+    ? deletePagesBlocked(can.delete, shownMenu.pages.length, count)
+    : null;
+  const extractReason = unsupportedUnless(can.extract);
+  const splitReason = unsupportedUnless(can.split);
+  const recognizeReason = unsupportedUnless(can.recognize);
 
   return (
     <PanelFrame
@@ -373,7 +387,7 @@ export function PagesPanel() {
           ) : null}
           <PanelMenuButton
             open={Boolean(shownMenu?.button)}
-            disabled={!doc}
+            blocked={doc ? null : t.unavailable.noDocument}
             onClick={(event) => toggleMenu(event.currentTarget)}
           />
         </>
@@ -439,21 +453,21 @@ export function PagesPanel() {
           <ContextMenuItem
             icon="rotateRight"
             label={t.pages.rotateRight}
-            disabled={!can.rotate || assembleBlocked !== null}
-            title={assembleBlocked ?? undefined}
+            disabled={rotateReason !== null}
+            title={commandTitle('page.rotateRight', rotateReason)}
             onSelect={() => rotate(shownMenu.pages, 90)}
           />
           <ContextMenuItem
             icon="rotateLeft"
             label={t.pages.rotateLeft}
-            disabled={!can.rotate || assembleBlocked !== null}
-            title={assembleBlocked ?? undefined}
+            disabled={rotateReason !== null}
+            title={commandTitle('page.rotateLeft', rotateReason)}
             onSelect={() => rotate(shownMenu.pages, -90)}
           />
           <ContextMenuItem
             label={t.pages.rotateHalf}
-            disabled={!can.rotate || assembleBlocked !== null}
-            title={assembleBlocked ?? undefined}
+            disabled={rotateReason !== null}
+            title={commandTitle('page.rotateHalf', rotateReason)}
             onSelect={() => rotate(shownMenu.pages, 180)}
           />
           <ContextMenuItem
@@ -462,8 +476,8 @@ export function PagesPanel() {
                 ? format(t.pages.resetCropSome, { n: shownMenu.pages.length })
                 : t.pages.resetCrop
             }
-            disabled={!can.resetCrop || assembleBlocked !== null}
-            title={assembleBlocked ?? undefined}
+            disabled={resetCropReason !== null}
+            title={commandTitle('page.resetCrop', resetCropReason)}
             onSelect={() => {
               setMenu(null);
               if (pageTarget) void resetCropBox(pageTarget, shownMenu.pages);
@@ -475,21 +489,21 @@ export function PagesPanel() {
                 ? format(t.pages.deskewSome, { n: shownMenu.pages.length })
                 : t.pages.deskew
             }
-            disabled={!can.deskew || deskewReason !== null}
-            title={deskewReason ?? undefined}
+            disabled={deskewReason !== null}
+            title={commandTitle('page.deskew', deskewReason)}
             onSelect={() => deskew(shownMenu.pages)}
           />
           <div className="mg-menu-sep" role="separator" />
           <ContextMenuItem
             label={t.pages.insertBefore}
-            disabled={!can.insertBlank || assembleBlocked !== null}
-            title={assembleBlocked ?? undefined}
+            disabled={insertBlankReason !== null}
+            title={commandTitle('page.insertBlank', insertBlankReason)}
             onSelect={() => insertBlank(shownMenu.pages[0]!, shownMenu.pages[0]!)}
           />
           <ContextMenuItem
             label={t.pages.insertAfter}
-            disabled={!can.insertBlank || assembleBlocked !== null}
-            title={assembleBlocked ?? undefined}
+            disabled={insertBlankReason !== null}
+            title={commandTitle('page.insertBlank', insertBlankReason)}
             onSelect={() => {
               const last = shownMenu.pages.at(-1)!;
               insertBlank(last + 1, last);
@@ -497,8 +511,8 @@ export function PagesPanel() {
           />
           <ContextMenuItem
             label={t.pages.insertFile}
-            disabled={!can.insertFile || assembleBlocked !== null}
-            title={assembleBlocked ?? undefined}
+            disabled={insertFileReason !== null}
+            title={commandTitle('page.insertFile', insertFileReason)}
             onSelect={() => insertFile(shownMenu.pages.at(-1)! + 1)}
           />
           <ContextMenuItem
@@ -508,7 +522,8 @@ export function PagesPanel() {
                 ? format(t.pages.deletePages, { n: shownMenu.pages.length })
                 : t.pages.deletePage
             }
-            disabled={!can.delete || shownMenu.pages.length >= count}
+            disabled={deleteReason !== null}
+            title={commandTitle('page.delete', deleteReason)}
             onSelect={() => remove(shownMenu.pages)}
           />
           <div className="mg-menu-sep" role="separator" />
@@ -518,7 +533,8 @@ export function PagesPanel() {
                 ? format(t.pages.extractPages, { n: shownMenu.pages.length })
                 : t.pages.extractPage
             }
-            disabled={!can.extract}
+            disabled={extractReason !== null}
+            title={commandTitle('page.extract', extractReason)}
             onSelect={() => {
               setMenu(null);
               if (pageTarget) void extractPages(pageTarget, shownMenu.pages);
@@ -531,7 +547,8 @@ export function PagesPanel() {
                   ? format(t.pages.splitSome, { n: shownMenu.pages.length })
                   : t.pages.split
               }
-              disabled={!can.split}
+              disabled={splitReason !== null}
+              title={commandTitle('page.split', splitReason)}
               onSelect={() => {
                 // 右键时选中的就是这几页，命令按选中的页打开对话框
                 setMenu(null);
@@ -546,7 +563,8 @@ export function PagesPanel() {
                 ? format(t.pages.recognizeSome, { n: shownMenu.pages.length })
                 : t.pages.recognize
             }
-            disabled={!can.recognize}
+            disabled={recognizeReason !== null}
+            title={commandTitle('text.recognizePage', recognizeReason)}
             onSelect={() => recognize(shownMenu.pages)}
           />
         </ContextMenu>

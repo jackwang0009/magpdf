@@ -21,22 +21,22 @@ import { planRelease, releaseClip } from '../../store/clipEdit';
 import { canReadBarcode } from '../../store/barcodeReads';
 import { activeDocument, editorStore, useEditorStore } from '../../store/editorStore';
 import type { DocumentState } from '../../store/editorStore';
-import { canExplodeForm, explodeForm } from '../../store/formExplode';
+import { explodeBlocked, explodeForm } from '../../store/formExplode';
 import { hasLockedObject } from '../../store/grouping';
 import {
   exportOriginalBlocked,
   exportOriginalNote,
   originalsAvailable,
 } from '../../store/exportOriginal';
-import { canEditImage, isImageObject } from '../../store/imageEdit';
+import { editImageBlocked, isImageObject } from '../../store/imageEdit';
 import {
-  documentRestriction,
   guardNativeCopy,
   isFrozenObject,
   tooNewReason,
   unmodifiableReason,
 } from '../../store/pageAccess';
 import { regenerateComponent } from '../../store/regenerate';
+import { commandTitle } from '../commandHint';
 import { overlayOnlyDetail } from '../DocumentBanner';
 import { useEditorHost } from '../editorHost';
 import { useTextNames } from '../textNames';
@@ -244,8 +244,7 @@ export function PropertiesPanel({ api }: { readonly api?: PanelVisibility }) {
           object={object}
           readOnly={stuck}
           setOpacity={setImageOpacity}
-          editable={canEditImage(doc, object.id, imageEditor)}
-          restricted={documentRestriction(doc, 'modify')}
+          editBlocked={editImageBlocked(doc, [object.id], imageEditor)}
           originalBlocked={exportOriginalBlocked(
             doc,
             [object.id],
@@ -461,13 +460,14 @@ function FormFields({ doc, objectId }: { readonly doc: DocumentState; readonly o
   const host = useEditorHost();
   const documentId = doc.snapshot.id;
   const editor = host?.documentEditor(documentId);
+  const reason = explodeBlocked(doc, [objectId], editor);
   return (
     <PropertySection title={t.objectTypes.form}>
       <button
         type="button"
         className="mg-props-action"
-        disabled={!canExplodeForm(doc, objectId, editor)}
-        title={documentRestriction(doc, 'modify') ?? undefined}
+        disabled={reason !== null}
+        title={commandTitle('object.explodeForm', reason)}
         onClick={() => {
           // 正在编辑的文字先交掉，和别的修改一样
           canvasRegistry.get(documentId)?.commitTextEdit();
@@ -504,7 +504,7 @@ function ClipSection({
           type="button"
           className="mg-props-action"
           disabled={!plan.ok}
-          title={plan.ok ? undefined : plan.reason}
+          title={commandTitle('object.releaseClip', plan.ok ? null : plan.reason)}
           onClick={() => {
             // 正在编辑的文字先交掉，和别的修改一样
             canvasRegistry.get(documentId)?.commitTextEdit();
@@ -526,17 +526,14 @@ function ImageSection({
   object,
   readOnly,
   setOpacity,
-  editable,
-  restricted,
+  editBlocked,
   originalBlocked,
 }: {
   readonly object: PageObject;
   readonly readOnly: boolean;
   readonly setOpacity: ((opacity: number) => void) | undefined;
-  /** 这张图现在能不能裁剪、替换 */
-  readonly editable: boolean;
-  /** 作者不许修改时的原因：裁剪、替换两个按钮悬停说它 */
-  readonly restricted: string | null;
+  /** 这张图现在不能裁剪、替换的原因；能做是 null */
+  readonly editBlocked: string | null;
   /** 现在不能导出原图的原因；能导出时是 null */
   readonly originalBlocked: string | null;
 }) {
@@ -616,8 +613,8 @@ function ImageSection({
             <button
               type="button"
               className="mg-props-action"
-              disabled={!editable || !commands}
-              title={restricted ?? undefined}
+              disabled={editBlocked !== null || !commands}
+              title={commandTitle('object.cropImage', editBlocked)}
               onClick={() => commands?.run('object.cropImage')}
             >
               {t.menuItems.cropImage}
@@ -625,8 +622,8 @@ function ImageSection({
             <button
               type="button"
               className="mg-props-action"
-              disabled={!editable || !commands}
-              title={restricted ?? undefined}
+              disabled={editBlocked !== null || !commands}
+              title={commandTitle('object.replaceImage', editBlocked)}
               onClick={() => commands?.run('object.replaceImage')}
             >
               {t.menuItems.replaceImage}
@@ -638,7 +635,10 @@ function ImageSection({
               type="button"
               className="mg-props-action"
               disabled={originalBlocked !== null || !commands}
-              title={originalBlocked ?? exportOriginalNote(object)}
+              title={commandTitle(
+                'object.exportOriginal',
+                originalBlocked ?? exportOriginalNote(object),
+              )}
               onClick={() => commands?.run('object.exportOriginal')}
             >
               {t.menuItems.exportOriginal}

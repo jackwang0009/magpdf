@@ -93,6 +93,7 @@ export function planRelease(
 ): ReleasePlan {
   const no = (reason: string): ReleasePlan => ({ ok: false, reason });
   if (!doc || !editor?.setClip) return no(t.clip.unsupported);
+  if (ids.length === 0) return no(t.unavailable.selectFirst);
   const clipped = findAll(doc, ids).filter(({ object }) => object.clipped);
   if (clipped.length === 0) return no(t.clip.notClipped);
   if (clipped.some((each) => each.page !== clipped[0]!.page)) return no(t.clip.samePage);

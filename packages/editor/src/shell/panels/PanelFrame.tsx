@@ -80,12 +80,13 @@ export function PanelSearch({
 export function PanelMenuButton({
   ref,
   open,
-  disabled,
+  blocked = null,
   onClick,
 }: {
   readonly ref?: Ref<HTMLButtonElement>;
   readonly open: boolean;
-  readonly disabled?: boolean;
+  /** 灰着的原因；能点是 null 或不给 */
+  readonly blocked?: string | null;
   readonly onClick: MouseEventHandler<HTMLButtonElement>;
 }) {
   return (
@@ -93,11 +94,11 @@ export function PanelMenuButton({
       ref={ref}
       type="button"
       className="mg-ibtn mg-ibtn-sm"
-      title={t.panelActions.menu}
+      title={[t.panelActions.menu, blocked].filter(Boolean).join('\n')}
       aria-label={t.panelActions.menu}
       aria-haspopup="menu"
       aria-expanded={open}
-      disabled={disabled}
+      disabled={blocked !== null}
       onClick={onClick}
     >
       <Icon name="menu" />

@@ -275,6 +275,10 @@ const noticeText = () => document.querySelector('.mg-notice-message')?.textConte
 
 const done = (name: string, w: number, h: number) => format(t.exportOriginal.done, { name, w, h });
 
+/** 菜单项、属性面板的按钮停上去：第一行是用处，第二行是原因或提示 */
+const HINT = t.commandHints['object.exportOriginal']!;
+const menuTitle = (line: string) => `${HINT}\n${line}`;
+
 describe('外壳里的导出原图：能不能点', () => {
   it('“对象”菜单：一直在，做不了时灰着、悬停写原因', async () => {
     const { select } = await mount();
@@ -282,7 +286,7 @@ describe('外壳里的导出原图：能不能点', () => {
       const entry = await menuEntry();
       return [entry.disabled, entry.getAttribute('title')];
     };
-    expect(await state()).toEqual([true, t.exportOriginal.nothingSelected]);
+    expect(await state()).toEqual([true, menuTitle(t.exportOriginal.nothingSelected)]);
     const reasons: [string[], string][] = [
       [['p0-1'], t.exportOriginal.notImage],
       [['p0-4'], t.exportOriginal.notImage],
@@ -293,7 +297,7 @@ describe('外壳里的导出原图：能不能点', () => {
     ];
     for (const [ids, reason] of reasons) {
       await select(...ids);
-      expect(await state(), ids.join()).toEqual([true, reason]);
+      expect(await state(), ids.join()).toEqual([true, menuTitle(reason)]);
     }
   });
 
@@ -305,15 +309,15 @@ describe('外壳里的导出原图：能不能点', () => {
     };
     for (const id of ['p0-2', 'p0-3', 'p0-10', 'p0-7', 'p1-11']) {
       await select(id);
-      expect(await state(), id).toEqual([false, null]);
+      expect(await state(), id).toEqual([false, HINT]);
     }
     // 这次打开里锁的、藏起来的也一样
     await act(async () => store.getState().setLocked('engine-1', ['p0-2'], true));
     await select('p0-2');
-    expect(await state()).toEqual([false, null]);
+    expect(await state()).toEqual([false, HINT]);
     await act(async () => store.getState().setHidden('engine-1', ['p0-3'], true));
     await select('p0-3');
-    expect(await state()).toEqual([false, null]);
+    expect(await state()).toEqual([false, HINT]);
   });
 
   it('画布右键菜单：只对着一张图时有，排在“替换图片…”后面；骑缝章的分片灰着', async () => {
@@ -331,7 +335,7 @@ describe('外壳里的导出原图：能不能点', () => {
     }
     await select('p0-5');
     expect(canvasEntry()!.disabled).toBe(true);
-    expect(canvasEntry()!.title).toBe(t.exportOriginal.seamPart);
+    expect(canvasEntry()!.title).toBe(menuTitle(t.exportOriginal.seamPart));
     await select('p0-7');
     expect(canvasEntry()!.disabled).toBe(false);
   });
@@ -353,7 +357,7 @@ describe('外壳里的导出原图：能不能点', () => {
     menu = await openLayerMenu(format(t.seam.partName, { index: 1, count: 2 }));
     entry = itemByLabel(menu, t.menuItems.exportOriginal)!;
     expect(entry.disabled).toBe(true);
-    expect(entry.title).toBe(t.exportOriginal.seamPart);
+    expect(entry.title).toBe(menuTitle(t.exportOriginal.seamPart));
   });
 
   it('属性面板“图片”一节：和裁剪、替换在一起；锁定的能导，骑缝章的分片灰着', async () => {
@@ -365,12 +369,13 @@ describe('外壳里的导出原图：能不能点', () => {
       t.menuItems.exportOriginal,
     ]);
     expect(panelEntry().disabled).toBe(false);
-    expect(panelEntry().title).toBe('');
+    expect(panelEntry().title).toBe(t.commandHints['object.exportOriginal']);
     await select('p0-7');
     expect(panelButtons().map((button) => button.disabled)).toEqual([true, true, false]);
+    expect(panelButtons()[0]!.title).toBe(t.imageEdit.locked);
     await select('p0-5');
     expect(panelEntry().disabled).toBe(true);
-    expect(panelEntry().title).toBe(t.exportOriginal.seamPart);
+    expect(panelEntry().title).toBe(menuTitle(t.exportOriginal.seamPart));
     await select('p0-1');
     expect(panelButtons()).toEqual([]);
   });
@@ -380,22 +385,22 @@ describe('外壳里的导出原图：能不能点', () => {
     const note = t.exportOriginal.wholeImage;
     for (const id of ['p0-8', 'p0-9']) {
       await select(id);
-      expect((await menuEntry()).title, id).toBe(note);
+      expect((await menuEntry()).title, id).toBe(menuTitle(note));
       await openCanvasMenu();
-      expect(canvasEntry()!.title, id).toBe(note);
+      expect(canvasEntry()!.title, id).toBe(menuTitle(note));
       await act(async () => store.getState().setCanvasMenu(null));
-      expect(panelEntry().title, id).toBe(note);
+      expect(panelEntry().title, id).toBe(menuTitle(note));
       expect(panelEntry().disabled, id).toBe(false);
     }
     const menu = await openLayerMenu('扫描.png');
-    expect(itemByLabel(menu, t.menuItems.exportOriginal)!.title).toBe(note);
+    expect(itemByLabel(menu, t.menuItems.exportOriginal)!.title).toBe(menuTitle(note));
   });
 
   it('浏览器里看界面（没有主进程的命令）时四处都灰着', async () => {
     const { select } = await mount({ desktop: false });
     await select('p0-2');
     const entry = await menuEntry();
-    expect([entry.disabled, entry.title]).toEqual([true, t.exportOriginal.unavailable]);
+    expect([entry.disabled, entry.title]).toEqual([true, menuTitle(t.exportOriginal.unavailable)]);
     await openCanvasMenu();
     expect(canvasEntry()!.disabled).toBe(true);
     await act(async () => store.getState().setCanvasMenu(null));
@@ -416,7 +421,8 @@ describe('外壳里的导出原图：能不能点', () => {
     });
     await settle();
     expect(document.querySelector('.mg-transform-bar')).not.toBeNull();
-    expect((await menuEntry()).disabled).toBe(true);
+    const entry = await menuEntry();
+    expect([entry.disabled, entry.title]).toEqual([true, menuTitle(t.unavailable.transforming)]);
     await act(async () => panelEntry().click());
     await settle();
     expect(main.exportOriginal).not.toHaveBeenCalled();

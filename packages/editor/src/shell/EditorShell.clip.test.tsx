@@ -186,7 +186,9 @@ describe('外壳里的剪切路径', () => {
     await openCanvasMenu();
     await openClipMenu();
     expect(menuItem(t.menuItems.releaseClip).disabled).toBe(true);
-    expect(menuItem(t.menuItems.releaseClip).title).toBe(t.clip.notClipped);
+    expect(menuItem(t.menuItems.releaseClip).title).toBe(
+      `${t.commandHints['object.releaseClip']}\n${t.clip.notClipped}`,
+    );
     expect(menuItem(t.menuItems.clipWithShape).disabled).toBe(false);
     await act(async () => menuItem(t.menuItems.clipWithShape).click());
     await settle();

@@ -57,6 +57,8 @@ export function StampLibraryDialog({
   const selected = visible.find((entry) => entry.id === selectedId);
   const pending = entries === null || busy;
   const canPlace = Boolean(documentId && host?.documentEditor(documentId)?.placeImage);
+  /** 密码、移除、置入因为没选而灰着的原因（正在忙的不写） */
+  const unpicked = pending || selected ? undefined : t.stampLibrary.selectFirst;
 
   useEffect(() => {
     const node = dialog.current;
@@ -325,6 +327,7 @@ export function StampLibraryDialog({
               type="button"
               className="mg-stamp-library-password"
               disabled={pending || !selected}
+              title={unpicked}
               onClick={(event) => {
                 if (!selected) return;
                 const mode = selected.protected ? 'change' : 'set';
@@ -336,6 +339,7 @@ export function StampLibraryDialog({
             <button
               type="button"
               disabled={pending || !selected}
+              title={unpicked}
               onClick={() => setConfirmRemoval(true)}
             >
               {t.stampLibrary.remove}
@@ -343,7 +347,7 @@ export function StampLibraryDialog({
             <button
               type="button"
               className="mg-stamp-library-place mg-primary"
-              title={canPlace ? undefined : t.stampLibrary.selectPdf}
+              title={canPlace ? unpicked : t.stampLibrary.selectPdf}
               disabled={pending || !selected || !canPlace}
               onClick={(event) => selected && place(selected, event.currentTarget)}
             >

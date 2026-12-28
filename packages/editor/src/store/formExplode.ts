@@ -3,7 +3,8 @@ import { format, t } from '../i18n';
 import { keyHint } from '../tools/userShortcuts';
 import { findObject } from './editorStore';
 import type { DocumentState, EditorStore } from './editorStore';
-import { isFrozenObject } from './pageAccess';
+import { documentRestriction, isFrozenByPage, readOnlyReason } from './pageAccess';
+import { unsupportedUnless } from './unavailable';
 
 /**
  * 拆开内容组（Form XObject）的统一入口：选择工具双击、“对象”菜单、图层面板的右键菜单和属性面板的按钮
@@ -14,26 +15,39 @@ import { isFrozenObject } from './pageAccess';
  */
 
 /**
- * 这个对象现在能不能拆开。只看界面上知道的：是内容组（不是组件，也不是识别出来的文字层）、没有隐藏也没有锁定、
- * 所在的页不是只能添加内容、这份文档有修改入口（模拟文档没有）。
+ * 这几个对象为什么拆不开（写在灰着的菜单项上）；能拆是 null。只看界面上知道的：正好一个内容组（不是组件，也不是识别
+ * 出来的文字层），没有隐藏也没有锁定，所在的页不是只能添加内容，作者没有不许修改，这份文档有修改入口（模拟文档没有）。
  */
+export function explodeBlocked(
+  doc: DocumentState | undefined,
+  ids: readonly string[],
+  editor: DocumentEditor | null | undefined,
+): string | null {
+  const restricted = documentRestriction(doc, 'modify');
+  if (restricted !== null) return restricted;
+  const [only] = ids;
+  if (!doc || only === undefined) return t.form.selectOne;
+  if (ids.length > 1) return t.form.several;
+  const found = findObject(doc, only);
+  if (!found) return t.host.cannotEdit;
+  const { object } = found;
+  if (object.type !== 'form') return t.form.selectOne;
+  if (object.ocrText) return t.form.ocrText;
+  // 页的原因先说：解了锁、显示出来也拆不开
+  const page = doc.snapshot.pages[found.page];
+  if (isFrozenByPage(page, object)) return readOnlyReason(page) ?? t.form.overlayOnly;
+  if (object.locked || doc.locked?.includes(only)) return t.form.locked;
+  if (doc.hidden?.includes(only)) return t.form.hidden;
+  return unsupportedUnless(Boolean(editor?.explodeForm));
+}
+
+/** 这个对象现在能不能拆开（见 {@link explodeBlocked}）。 */
 export function canExplodeForm(
   doc: DocumentState | undefined,
   objectId: string,
   editor: DocumentEditor | null | undefined,
 ): boolean {
-  if (!doc || !editor?.explodeForm) return false;
-  const found = findObject(doc, objectId);
-  if (!found) return false;
-  const { object } = found;
-  return (
-    object.type === 'form' &&
-    !object.ocrText &&
-    !object.locked &&
-    !doc.locked?.includes(objectId) &&
-    !doc.hidden?.includes(objectId) &&
-    !isFrozenObject(doc, doc.snapshot.pages[found.page], object)
-  );
+  return explodeBlocked(doc, [objectId], editor) === null;
 }
 
 /** 选中的正好是一个能拆开的内容组时给出它的 id，否则是 null。 */

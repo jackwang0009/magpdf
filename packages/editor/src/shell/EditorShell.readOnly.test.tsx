@@ -223,9 +223,14 @@ describe('外壳里连添加都不行的页', () => {
   it('当前页只能查看：编辑菜单的粘贴、对象菜单的创建副本灰着并写原因', async () => {
     const { select } = await mount();
     await select('p0-4');
-    for (const item of [t.menuItems.paste, t.menuItems.pasteInPlace]) {
-      expect(await menuBarItem(t.menu.edit, item)).toEqual({ disabled: true, title: BLOCKED });
-    }
+    expect(await menuBarItem(t.menu.edit, t.menuItems.paste)).toEqual({
+      disabled: true,
+      title: BLOCKED,
+    });
+    expect(await menuBarItem(t.menu.edit, t.menuItems.pasteInPlace)).toEqual({
+      disabled: true,
+      title: `${t.commandHints['edit.pasteInPlace']}\n${BLOCKED}`,
+    });
     expect(await menuBarItem(t.menu.object, t.menuItems.duplicate)).toEqual({
       disabled: true,
       title: BLOCKED,

@@ -179,6 +179,16 @@ export function TemplateBrowserDialog({
   const selectedEntry = selected === null ? undefined : find(selected);
   /** 能改名、删除、导出的那一张（内置的不行） */
   const actionable = selectedEntry && !selectedEntry.builtin ? selectedEntry : undefined;
+  // 模板库下面几个按钮灰着的原因（正在忙而灰着的不写）：没选、选着内置的、模板自己打不开
+  const unpicked = actionable
+    ? undefined
+    : selectedEntry
+      ? t.templates.builtinReadOnly
+      : t.templates.selectFirst;
+  const createReason = selectedEntry?.builtin
+    ? t.templates.builtinCreate
+    : (unpicked ?? actionable?.problem ?? undefined);
+  const editReason = unpicked ?? actionable?.problem ?? undefined;
   /** 右键菜单对着的那一张。刷新以后它没了（删了、换了编号），菜单就不画，也不能再占着 Esc、F2、Delete */
   const menuEntry = menu ? find(menu.id) : undefined;
   const check = checkBlank(fields);
@@ -637,6 +647,7 @@ export function TemplateBrowserDialog({
                 type="button"
                 className="mg-primary"
                 disabled={busy || !actionable || Boolean(actionable.problem)}
+                title={createReason}
                 onClick={() => actionable && createFrom(actionable)}
               >
                 {t.templates.createFromTemplate}
@@ -644,6 +655,7 @@ export function TemplateBrowserDialog({
               <button
                 type="button"
                 disabled={busy || !actionable || Boolean(actionable.problem)}
+                title={editReason}
                 onClick={() => actionable && edit(actionable)}
               >
                 {t.templates.edit}
@@ -651,6 +663,7 @@ export function TemplateBrowserDialog({
               <button
                 type="button"
                 disabled={busy || !actionable}
+                title={unpicked}
                 onClick={(event) => actionable && openSub('name', actionable, event.currentTarget)}
               >
                 {t.templates.rename}
@@ -658,6 +671,7 @@ export function TemplateBrowserDialog({
               <button
                 type="button"
                 disabled={busy || !actionable}
+                title={unpicked}
                 onClick={(event) => actionable && exportEntry(actionable, event.currentTarget)}
               >
                 {t.templates.exportTemplate}
@@ -665,6 +679,7 @@ export function TemplateBrowserDialog({
               <button
                 type="button"
                 disabled={busy || !actionable}
+                title={unpicked}
                 onClick={(event) =>
                   actionable && openSub('delete', actionable, event.currentTarget)
                 }

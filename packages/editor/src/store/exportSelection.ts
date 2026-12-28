@@ -1,5 +1,6 @@
 import { groupCarried } from '../document/groups';
 import type { PageObject } from '../document/types';
+import { t } from '../i18n';
 import { findObject } from './editorStore';
 import type { DocumentState, EditorStore, ExportTarget } from './editorStore';
 import { permitted } from './pageAccess';
@@ -13,14 +14,14 @@ export interface ExportableSelection {
 }
 
 /**
- * “导出为图片”能不能对着这几个对象（选区、右键点的那一个）：至少一个、都还在页面上、都在同一页（一张图只画一页）、
- * 没有隐藏的。整个选上的编组里藏着的成员不算，导出看得见的那些。不能时是 null，菜单里那一项灰着。
+ * “导出为图片”对着这几个对象（选区、右键点的那一个）：能导出时是它们，不能时是原因。要至少一个、都还在页面上、都在
+ * 同一页（一张图只画一页）、没有隐藏的（整个选上的编组里藏着的成员不算，导出看得见的那些）。
  */
-export function exportableSelection(
+function examine(
   doc: DocumentState | undefined,
   ids: readonly string[],
-): ExportableSelection | null {
-  if (!doc || ids.length === 0) return null;
+): ExportableSelection | string {
+  if (!doc || ids.length === 0) return t.unavailable.selectFirst;
   const hidden = new Set(doc.hidden ?? []);
   const carried = groupCarried(doc.snapshot.pages, ids, hidden);
   const kept: string[] = [];
@@ -28,16 +29,53 @@ export function exportableSelection(
   let page: number | undefined;
   for (const id of ids) {
     const found = findObject(doc, id);
-    if (!found || (page !== undefined && found.page !== page)) return null;
+    if (!found) return t.host.cannotEdit;
+    if (page !== undefined && found.page !== page) return t.clipboard.samePage;
     page = found.page;
     if (hidden.has(id)) {
-      if (!carried(id)) return null;
+      if (!carried(id)) return t.exportImages.hiddenObject;
       continue;
     }
     kept.push(id);
     objects.push(found.object);
   }
-  return page === undefined || kept.length === 0 ? null : { page, ids: kept, objects };
+  return page === undefined || kept.length === 0
+    ? t.exportImages.hiddenObject
+    : { page, ids: kept, objects };
+}
+
+/** 当前选区的结果按文档状态记着：菜单每次 store 变化都来问，选中几千个时不重算 */
+const selectionExports = new WeakMap<DocumentState, ExportableSelection | string>();
+
+function examined(
+  doc: DocumentState | undefined,
+  ids: readonly string[],
+): ExportableSelection | string {
+  if (!doc || ids !== doc.selection) return examine(doc, ids);
+  let result = selectionExports.get(doc);
+  if (result === undefined) {
+    result = examine(doc, ids);
+    selectionExports.set(doc, result);
+  }
+  return result;
+}
+
+/** 能一起导出时给出它们，不能时是 null。 */
+export function exportableSelection(
+  doc: DocumentState | undefined,
+  ids: readonly string[],
+): ExportableSelection | null {
+  const result = examined(doc, ids);
+  return typeof result === 'string' ? null : result;
+}
+
+/** “导出为图片”对着这几个对象为什么做不了（写在灰着的菜单项上）；能做是 null。 */
+export function exportSelectionBlocked(
+  doc: DocumentState | undefined,
+  ids: readonly string[],
+): string | null {
+  const result = examined(doc, ids);
+  return typeof result === 'string' ? result : null;
 }
 
 /**

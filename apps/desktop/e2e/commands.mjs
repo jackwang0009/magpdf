@@ -853,15 +853,20 @@ try {
 
   // ---- 工具的快捷键：工具栏上写的键都管用 ----
 
+  // 悬停两行：第一行是名字和键（读屏念的就是它），第二行是做什么用
   const tools = await page.evaluate(() =>
     [...document.querySelectorAll('.mg-toolbar button[aria-label], .mg-toolbar button[title]')]
       .map((node) => {
-        const text = node.title || node.getAttribute('aria-label');
-        return { text, key: /（([A-Z])）/.exec(text)?.[1], disabled: node.disabled };
+        const lines = node.title.split('\n');
+        const text = node.getAttribute('aria-label');
+        return { text, lines, key: /（([A-Z])）/.exec(text)?.[1], disabled: node.disabled };
       })
       .filter((tool) => tool.key && !tool.disabled),
   );
   assert.ok(tools.length >= 6, `工具栏上有键的工具：${JSON.stringify(tools)}`);
+  for (const { text, lines } of tools) {
+    assert.ok(lines.length === 2 && lines[0] === text && lines[1], `悬停提示：${lines}`);
+  }
   for (const { text, key } of tools) {
     await step(`工具 ${text}`, async () => {
       await page.evaluate(() => document.activeElement?.blur?.());
@@ -874,7 +879,7 @@ try {
             (text) =>
               [...document.querySelectorAll('.mg-toolbar button')].some(
                 (node) =>
-                  (node.title || node.getAttribute('aria-label')) === text &&
+                  node.getAttribute('aria-label') === text &&
                   (node.getAttribute('aria-pressed') === 'true' ||
                     node.getAttribute('aria-checked') === 'true' ||
                     node.classList.contains('mg-on')),

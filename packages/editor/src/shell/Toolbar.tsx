@@ -34,7 +34,8 @@ export function Toolbar({ onPick }: { readonly onPick?: (tool: ToolId) => void }
           <button
             type="button"
             className={`mg-tool${activeTool === spec.id ? ' mg-on' : ''}`}
-            title={tooltip(spec.id)}
+            // 第二行说做什么用；读屏只念名字和快捷键
+            title={[tooltip(spec.id), t.toolHints[spec.id]].filter(Boolean).join('\n')}
             aria-label={tooltip(spec.id)}
             aria-pressed={activeTool === spec.id}
             onClick={() => pick(spec.id)}

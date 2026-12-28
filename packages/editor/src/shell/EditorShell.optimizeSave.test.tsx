@@ -187,7 +187,7 @@ describe('外壳里的优化保存', () => {
       act(() => store.getState().setProtection('engine-1', protection));
       const item = menuItem();
       expect(item.disabled).toBe(true);
-      expect(item.title).toBe(reason);
+      expect(item.title).toBe(`${t.commandHints['file.optimizeSave']}\n${reason}`);
       await act(async () => item.click());
       await settle();
     }

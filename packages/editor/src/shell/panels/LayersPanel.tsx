@@ -14,10 +14,14 @@ import {
   exportOriginalNote,
   originalsAvailable,
 } from '../../store/exportOriginal';
-import { exportableSelection, openExportImages } from '../../store/exportSelection';
+import {
+  exportableSelection,
+  exportSelectionBlocked,
+  openExportImages,
+} from '../../store/exportSelection';
 import { dissolveComponents, dissolveOffer } from '../../store/dissolve';
 import { regenerateComponent, regenerateOffer } from '../../store/regenerate';
-import { canExplodeForm, explodeForm } from '../../store/formExplode';
+import { explodeBlocked, explodeForm } from '../../store/formExplode';
 import {
   combinedLockState,
   groupBlocked,
@@ -32,16 +36,18 @@ import {
   ungroupBlocked,
   ungroupSelection,
 } from '../../store/grouping';
-import { canEditImage, isImageObject } from '../../store/imageEdit';
+import { editImageBlocked, isImageObject } from '../../store/imageEdit';
 import { noPrintOffer, toggleNoPrint } from '../../store/noPrint';
 import { barcodeMarks, objectMark } from '../../store/objectMarks';
 import type { MarkKind } from '../../store/objectMarks';
 import { addBlockedByPage, documentRestriction } from '../../store/pageAccess';
+import { orSelectFirst, unsupportedUnless } from '../../store/unavailable';
 import type { MetaTarget } from '../../document/documentEditor';
 import { expandToUnits } from '../../document/groups';
 import { groupLabel, layerLabel } from '../../document/objectLabel';
 import { overflowText } from '../../document/textBox';
 import type { ObjectType, PageObject } from '../../document/types';
+import { commandTitle } from '../commandHint';
 import { useEditorHost } from '../editorHost';
 import { ShellContext } from '../shellContext';
 import { useTextNames } from '../textNames';
@@ -571,15 +577,13 @@ export function LayersPanel({ api }: { readonly api?: PanelVisibility }) {
     latestTree.current = tree;
     latestText.current = textOf;
   });
-  // 作者用权限密码不许修改时：拖不动，几项菜单灰着、悬停写原因（删除、剪切、复制、粘贴、导出点了弹密码框）
-  const modifyBlocked = documentRestriction(doc, 'modify');
-  const draggable = Boolean(page && !page.overlayOnly && !query && modifyBlocked === null);
+  // 作者用权限密码不许修改时拖不动（删除、剪切、复制、粘贴、导出点了弹密码框，别的菜单项灰着、写原因）
+  const draggable = Boolean(
+    page && !page.overlayOnly && !query && documentRestriction(doc, 'modify') === null,
+  );
   const selection = new Set(doc?.selection ?? []);
   const spacer = tree.some((node) => node.kind !== 'object');
   const hidden = new Set(doc?.hidden ?? []);
-  /** 和编辑菜单、画布右键菜单的“删除”同一套条件（见 `store/deleteRequest`） */
-  const canDeleteIds = (ids: readonly string[]) => deleteBlocked(doc, ids) === null;
-
   /** 列表里列出的对象，从上到下（收起的行里的也算） */
   const listed = useMemo(() => {
     // 名字对得上的段落行里的对象也算
@@ -612,7 +616,10 @@ export function LayersPanel({ api }: { readonly api?: PanelVisibility }) {
           doc.groupScope,
         ).filter((id) => selection.has(id))
       : [];
-  const canDeleteSelection = canDeleteIds(toDelete);
+  /** 和编辑菜单、画布右键菜单的“删除”同一套条件（见 `store/deleteRequest`） */
+  const deleteSelectionReason = doc
+    ? orSelectFirst(deleteBlocked(doc, toDelete))
+    : t.unavailable.noDocument;
 
   const menuNode = menu && menu.documentId === documentId ? nodes.get(menu.key) : undefined;
   const shownMenu = menuNode ? menu : null;
@@ -629,29 +636,40 @@ export function LayersPanel({ api }: { readonly api?: PanelVisibility }) {
       : menuNode && menuNode.kind !== 'group' && menuNode.members.length === 1
         ? menuNode.members[0]
         : undefined;
-  const canDelete = canDeleteIds(target);
-  const cutReason = menuNode ? cutBlocked(doc, target, editor) : null;
-  const copyReason = menuNode ? copyBlocked(doc, target, editor) : null;
+  // 右键菜单里几项灰着的原因（见 store 里各个 `*Blocked`），null 是能做
+  const commands = useContext(ShellContext);
+  const deleteReason = menuNode ? orSelectFirst(deleteBlocked(doc, target)) : null;
+  const cutReason = menuNode ? orSelectFirst(cutBlocked(doc, target, editor)) : null;
+  const copyReason = menuNode ? orSelectFirst(copyBlocked(doc, target, editor)) : null;
   // 粘贴粘到当前页：那一页连添加都不行时灰着
-  const pasteReason = menuNode && doc ? addBlockedByPage(doc, doc.currentPage) : null;
-  const canExplode = target.length === 1 && canExplodeForm(doc, target[0]!, editor);
+  const pasteReason =
+    menuNode && doc
+      ? (addBlockedByPage(doc, doc.currentPage) ??
+        unsupportedUnless(Boolean(commands && editor?.pasteObjects)))
+      : null;
+  const explodeReason = menuNode ? explodeBlocked(doc, target, editor) : null;
   // 解散组件：对着的里面有组件才有这一项
   const dissolve = menuNode ? dissolveOffer(doc, target, editor) : null;
   // 按参数重新生成：正好对着一个被别的软件改过的组件时才有
   const regenerate = menuNode ? regenerateOffer(doc, target) : null;
   // 只对着一张图时多三项：裁剪图片、替换图片、导出原图（套打底图没有）。交给外壳做，选文件框和裁剪对话框在那儿
-  const commands = useContext(ShellContext);
   const menuImage =
     menuObject && target.length === 1 && isImageObject(menuObject) ? menuObject : null;
-  const canEditMenuImage =
-    menuImage !== null && commands !== null && canEditImage(doc, menuImage.id, editor);
+  const editImageReason = menuImage
+    ? (editImageBlocked(doc, [menuImage.id], editor) ?? unsupportedUnless(commands !== null))
+    : null;
   // 导出原图是只读的：锁定的、藏起来的图照样能导出
-  const originalBlocked = menuImage
-    ? exportOriginalBlocked(doc, [menuImage.id], originalsAvailable(host, editor))
+  const originalReason = menuImage
+    ? (exportOriginalBlocked(doc, [menuImage.id], originalsAvailable(host, editor)) ??
+      unsupportedUnless(commands !== null))
     : null;
   // 套打底图选不中，单独导出它只能从这里
   const exportable =
     menuNode && editor && host?.exportImages ? exportableSelection(doc, target) : null;
+  const exportReason = menuNode
+    ? (unsupportedUnless(Boolean(editor && host?.exportImages)) ??
+      exportSelectionBlocked(doc, target))
+    : null;
   const menuClip = menuNode ? planClip(doc, target, editor) : null;
   const menuRelease = menuNode ? planRelease(doc, target, editor) : null;
 
@@ -967,20 +985,23 @@ export function LayersPanel({ api }: { readonly api?: PanelVisibility }) {
         <ContextMenuItem
           label={lock.locked ? t.layers.unlock : t.layers.lockLayer}
           disabled={lock.blocked !== undefined}
-          title={lock.blocked ?? (lock.sessionOnly ? t.layers.sessionOnly : undefined)}
+          title={commandTitle(
+            undefined,
+            lock.blocked ?? (lock.sessionOnly ? t.layers.sessionOnly : null),
+          )}
           onSelect={() => onTarget((id) => setLocked(editorStore, id, locks, !lock.locked, editor))}
         />
         <ContextMenuItem
           label={print.restore ? t.menuItems.restorePrint : t.menuItems.setNoPrint}
           shortcut={keyOf('object.togglePrint')}
           disabled={print.blocked !== null}
-          title={print.blocked ?? undefined}
+          title={commandTitle('object.togglePrint', print.blocked)}
           onSelect={() => onTarget((id) => toggleNoPrint(editorStore, id, target, editor))}
         />
         <ContextMenuItem
           label={t.layers.rename}
           disabled={auto || renameReason !== null}
-          title={(auto ? t.layers.autoRow : renameReason) ?? undefined}
+          title={commandTitle(undefined, auto ? t.layers.autoRow : renameReason)}
           onSelect={() => {
             setMenu(null);
             rowActions.startRename(menuNode.key);
@@ -1001,28 +1022,28 @@ export function LayersPanel({ api }: { readonly api?: PanelVisibility }) {
           label={t.menuItems.group}
           shortcut={keyOf('object.group')}
           disabled={group !== null}
-          title={group ?? undefined}
+          title={commandTitle('object.group', group)}
           onSelect={() => onTarget((id) => groupSelection(editorStore, id, target, editor))}
         />
         <ContextMenuItem
           label={t.menuItems.ungroup}
           shortcut={keyOf('object.ungroup')}
           disabled={ungroup !== null}
-          title={ungroup ?? undefined}
+          title={commandTitle('object.ungroup', ungroup)}
           onSelect={() => onTarget((id) => ungroupSelection(editorStore, id, target, editor))}
         />
         <ContextMenuItem
           label={t.menuItems.explodeForm}
           shortcut={keyOf('object.explodeForm')}
-          disabled={!canExplode}
-          title={modifyBlocked ?? undefined}
+          disabled={explodeReason !== null}
+          title={commandTitle('object.explodeForm', explodeReason)}
           onSelect={() => explodeLayer(target[0]!)}
         />
         {regenerate === null ? null : (
           <ContextMenuItem
             label={t.menuItems.regenerateComponent}
             disabled={regenerate !== ''}
-            title={regenerate || undefined}
+            title={commandTitle(undefined, regenerate)}
             onSelect={() =>
               onTarget((id) => regenerateComponent(editorStore, id, target[0]!, editor))
             }
@@ -1033,7 +1054,7 @@ export function LayersPanel({ api }: { readonly api?: PanelVisibility }) {
             label={t.menuItems.dissolve}
             shortcut={keyOf('object.dissolve')}
             disabled={dissolve !== ''}
-            title={dissolve || undefined}
+            title={commandTitle('object.dissolve', dissolve)}
             onSelect={() => onTarget((id) => dissolveComponents(editorStore, id, target, editor))}
           />
         )}
@@ -1121,9 +1142,10 @@ export function LayersPanel({ api }: { readonly api?: PanelVisibility }) {
             icon="trash"
             label={t.layers.deleteSelection}
             small
-            disabled={!canDeleteSelection}
+            disabled={deleteSelectionReason !== null}
+            reason={deleteSelectionReason}
             onClick={() => {
-              if (canDeleteSelection) deleteLayers(toDelete);
+              if (deleteSelectionReason === null) deleteLayers(toDelete);
             }}
           />
         </>
@@ -1224,7 +1246,7 @@ export function LayersPanel({ api }: { readonly api?: PanelVisibility }) {
             label={t.menuItems.cut}
             shortcut={keyOf('edit.cut')}
             disabled={cutReason !== null}
-            title={cutReason || undefined}
+            title={commandTitle('edit.cut', cutReason)}
             onSelect={() =>
               onTarget((id) => cutObjects(editorStore, id, target, editor, writeSystemClipboard))
             }
@@ -1233,7 +1255,7 @@ export function LayersPanel({ api }: { readonly api?: PanelVisibility }) {
             label={t.menuItems.copy}
             shortcut={keyOf('edit.copy')}
             disabled={copyReason !== null}
-            title={copyReason || undefined}
+            title={commandTitle('edit.copy', copyReason)}
             onSelect={() =>
               onTarget((id) => copyObjects(editorStore, id, target, editor, writeSystemClipboard))
             }
@@ -1241,8 +1263,8 @@ export function LayersPanel({ api }: { readonly api?: PanelVisibility }) {
           <ContextMenuItem
             label={t.menuItems.paste}
             shortcut={keyOf('edit.paste')}
-            disabled={!commands || !editor?.pasteObjects || pasteReason !== null}
-            title={pasteReason ?? undefined}
+            disabled={pasteReason !== null}
+            title={commandTitle('edit.paste', pasteReason)}
             onSelect={() => {
               setMenu(null);
               commands?.run('edit.paste');
@@ -1252,7 +1274,8 @@ export function LayersPanel({ api }: { readonly api?: PanelVisibility }) {
             icon="trash"
             label={t.menuItems.delete}
             shortcut={keyOf('edit.delete')}
-            disabled={!canDelete}
+            disabled={deleteReason !== null}
+            title={commandTitle('edit.delete', deleteReason)}
             onSelect={() => deleteLayers(target)}
           />
           <div className="mg-menu-sep" role="separator" />
@@ -1265,14 +1288,20 @@ export function LayersPanel({ api }: { readonly api?: PanelVisibility }) {
               label={t.menuItems.clipWithShape}
               shortcut={keyOf('object.clipWithShape')}
               disabled={!menuClip?.ok}
-              title={menuClip && !menuClip.ok ? menuClip.reason : undefined}
+              title={commandTitle(
+                'object.clipWithShape',
+                menuClip && !menuClip.ok ? menuClip.reason : null,
+              )}
               onSelect={() => onTarget((id) => clipWithShape(editorStore, id, target, editor))}
             />
             <ContextMenuItem
               label={t.menuItems.releaseClip}
               shortcut={keyOf('object.releaseClip')}
               disabled={!menuRelease?.ok}
-              title={menuRelease && !menuRelease.ok ? menuRelease.reason : undefined}
+              title={commandTitle(
+                'object.releaseClip',
+                menuRelease && !menuRelease.ok ? menuRelease.reason : null,
+              )}
               onSelect={() => onTarget((id) => releaseClip(editorStore, id, target, editor))}
             />
           </ContextSubmenu>
@@ -1282,22 +1311,25 @@ export function LayersPanel({ api }: { readonly api?: PanelVisibility }) {
               <ContextMenuItem
                 label={t.menuItems.cropImage}
                 shortcut={keyOf('object.cropImage')}
-                disabled={!canEditMenuImage}
-                title={modifyBlocked ?? undefined}
+                disabled={editImageReason !== null}
+                title={commandTitle('object.cropImage', editImageReason)}
                 onSelect={() => editImage(menuImage.id, 'object.cropImage')}
               />
               <ContextMenuItem
                 label={t.menuItems.replaceImage}
                 shortcut={keyOf('object.replaceImage')}
-                disabled={!canEditMenuImage}
-                title={modifyBlocked ?? undefined}
+                disabled={editImageReason !== null}
+                title={commandTitle('object.replaceImage', editImageReason)}
                 onSelect={() => editImage(menuImage.id, 'object.replaceImage')}
               />
               <ContextMenuItem
                 label={t.menuItems.exportOriginal}
                 shortcut={keyOf('object.exportOriginal')}
-                disabled={originalBlocked !== null || commands === null}
-                title={originalBlocked ?? exportOriginalNote(menuImage)}
+                disabled={originalReason !== null}
+                title={commandTitle(
+                  'object.exportOriginal',
+                  originalReason ?? exportOriginalNote(menuImage),
+                )}
                 onSelect={() => editImage(menuImage.id, 'object.exportOriginal')}
               />
             </>
@@ -1305,7 +1337,8 @@ export function LayersPanel({ api }: { readonly api?: PanelVisibility }) {
           <ContextMenuItem
             label={t.menuItems.exportImages}
             shortcut={keyOf('object.exportImages')}
-            disabled={!exportable}
+            disabled={exportReason !== null}
+            title={commandTitle('object.exportImages', exportReason)}
             onSelect={exportLayers}
           />
         </ContextMenu>

@@ -5,10 +5,10 @@ import { alignReason, alignTarget, distributeReason } from '../store/arrange';
 import { activeDocument, useEditorStore } from '../store/editorStore';
 import type { DocumentState } from '../store/editorStore';
 import { documentRestriction } from '../store/pageAccess';
+import { zoomBlocked } from '../store/unavailable';
 import type { CommandId } from '../tools/shortcuts';
 import { toolLabel } from '../tools/tools';
 import { keyHint } from '../tools/userShortcuts';
-import { canZoom } from '../view/viewState';
 import { useEditorHost } from './editorHost';
 import { EyedropperOptions } from './EyedropperOptions';
 import { LengthField } from './LengthField';
@@ -40,6 +40,8 @@ export function OptionsBar() {
   const setToolOptions = useEditorStore((s) => s.setToolOptions);
   const session = useEditorStore((s) => s.transform);
   const shortcutMap = useEditorStore((s) => s.shortcutMap);
+  const zoomInReason = zoomBlocked(doc, 1);
+  const zoomOutReason = zoomBlocked(doc, -1);
   const selected = (doc?.selection.length ?? 0) > 0;
   // 这几个工具没选中对象时，X、Y、W、H 只能灰着：整组不占地方
   const withBox = tool === 'text' || tool === 'shape' || tool === 'eyedropper' || tool === 'crop';
@@ -83,13 +85,15 @@ export function OptionsBar() {
           <IconButton
             icon="zoomIn"
             label={`${t.options.zoomIn}${keyHint(shortcutMap, 'view.zoomIn', t.shortcuts.inBrackets)}`}
-            disabled={!doc || !canZoom(doc.view.zoom, 1)}
+            disabled={zoomInReason !== null}
+            reason={zoomInReason}
             onClick={() => commands.run('view.zoomIn')}
           />
           <IconButton
             icon="zoomOut"
             label={`${t.options.zoomOut}${keyHint(shortcutMap, 'view.zoomOut', t.shortcuts.inBrackets)}`}
-            disabled={!doc || !canZoom(doc.view.zoom, -1)}
+            disabled={zoomOutReason !== null}
+            reason={zoomOutReason}
             onClick={() => commands.run('view.zoomOut')}
           />
           <span className="mg-option-field mg-option-number">
@@ -100,7 +104,7 @@ export function OptionsBar() {
               format={(value) => String(Math.round(value))}
               positive
               disabled={!doc}
-              title={doc ? undefined : t.options.openFirst}
+              title={doc ? undefined : t.unavailable.noDocument}
               onCommit={(percent) => commands.controller()?.zoomTo(percent / 100)}
             />
           </span>
@@ -108,6 +112,7 @@ export function OptionsBar() {
             icon="fitPage"
             label={t.options.fitPage}
             disabled={!doc}
+            reason={doc ? null : t.unavailable.noDocument}
             onClick={() => commands.run('view.fitPage')}
           />
           {hint(t.options.zoomHint)}

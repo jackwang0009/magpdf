@@ -117,6 +117,8 @@ export function RecognitionPanel() {
   }, [extract]);
 
   const matches = useMemo(() => findOcrMatches(doc?.ocr, query), [doc?.ocr, query]);
+  /** 上一处、下一处灰着的原因 */
+  const stepReason = matches.length > 0 ? null : query ? t.ocr.noMatches : t.ocr.typeFirst;
   const { top, bottom, scrollWhole } = useScrollWhole(documentId);
 
   if (!doc) {
@@ -426,6 +428,7 @@ export function RecognitionPanel() {
             className="mg-ocr-previous"
             label={t.ocr.previous}
             disabled={matches.length === 0}
+            reason={stepReason}
             onClick={() => step(-1)}
           />
           <IconButton
@@ -434,6 +437,7 @@ export function RecognitionPanel() {
             className="mg-ocr-next"
             label={t.ocr.next}
             disabled={matches.length === 0}
+            reason={stepReason}
             onClick={() => step(1)}
           />
         </div>

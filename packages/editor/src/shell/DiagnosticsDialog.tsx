@@ -57,6 +57,9 @@ export function DiagnosticsDialog({
   }, [host, documentId]);
 
   const attachable = preview?.document?.attachable === true;
+  // “附上当前文档”灰着的原因：下面那一行和悬停说的是同一句（清单还没读到时不写）
+  const attachReason =
+    preview && !attachable ? (preview.document?.reason ?? t.diagnostics.noDocument) : undefined;
 
   async function exportBundle() {
     if (busy) return;
@@ -124,11 +127,12 @@ export function DiagnosticsDialog({
           ) : problem ? null : (
             <p className="mg-dialog-meta">{t.diagnostics.loading}</p>
           )}
-          <label className="mg-diagnostics-attach">
+          <label className="mg-diagnostics-attach" title={attachReason}>
             <input
               type="checkbox"
               checked={attach && attachable}
               disabled={busy || !attachable}
+              title={attachReason}
               onChange={(event) => setAttach(event.currentTarget.checked)}
             />
             <span>{t.diagnostics.attach}</span>
@@ -138,9 +142,7 @@ export function DiagnosticsDialog({
               </span>
             ) : null}
           </label>
-          {preview && !attachable ? (
-            <p className="mg-dialog-meta">{preview.document?.reason ?? t.diagnostics.noDocument}</p>
-          ) : null}
+          {attachReason !== undefined ? <p className="mg-dialog-meta">{attachReason}</p> : null}
           {attach && attachable ? (
             <p className="mg-dialog-meta mg-diagnostics-warning">
               {t.diagnostics.attachWarning}

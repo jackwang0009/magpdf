@@ -206,7 +206,7 @@ describe('画布右键菜单：设为不打印', () => {
     );
     const entry = item(t.menuItems.setNoPrint) as HTMLButtonElement;
     expect(entry.disabled).toBe(true);
-    expect(entry.title).toBe(t.noPrint.backdrop);
+    expect(entry.title).toBe(`${t.commandHints['object.togglePrint']}\n${t.noPrint.backdrop}`);
   });
 });
 

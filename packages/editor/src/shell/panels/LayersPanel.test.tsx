@@ -641,7 +641,10 @@ describe('图层面板：右键剪切路径', () => {
     fire(row(view, '色块'), 'contextmenu');
     expect(selection()).toEqual(['a', 's']);
     openClip();
-    expect([clip().disabled, clip().title]).toEqual([false, '']);
+    expect([clip().disabled, clip().title]).toEqual([
+      false,
+      t.commandHints['object.clipWithShape'],
+    ]);
     act(() => clip().click());
     expect(calls).toEqual([[['a'], 's']]);
     expect(editorStore.getState().statusMessage?.text).toBe(t.clip.clipping);
@@ -653,8 +656,14 @@ describe('图层面板：右键剪切路径', () => {
     const view = render(host);
     fire(row(view, '椭圆'), 'contextmenu');
     openClip();
-    expect([clip().disabled, clip().title]).toEqual([true, t.clip.selectTwo]);
-    expect([release().disabled, release().title]).toEqual([true, t.clip.notClipped]);
+    expect([clip().disabled, clip().title]).toEqual([
+      true,
+      `${t.commandHints['object.clipWithShape']}\n${t.clip.selectTwo}`,
+    ]);
+    expect([release().disabled, release().title]).toEqual([
+      true,
+      `${t.commandHints['object.releaseClip']}\n${t.clip.notClipped}`,
+    ]);
     act(() => clip().click());
     fire(row(view, '收货人'), 'contextmenu');
     openClip();

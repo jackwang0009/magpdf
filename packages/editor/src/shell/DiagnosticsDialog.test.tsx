@@ -172,6 +172,8 @@ describe('导出诊断包对话框', () => {
     expect(checkbox().disabled).toBe(true);
     expect(checkbox().checked).toBe(false);
     expect(view.textContent).toContain(reason);
+    // 停在灰着的框上也说这一句
+    expect(checkbox().title).toBe(reason);
     act(() => button(t.diagnostics.export).click());
     await settle();
     expect(calls.exports).toEqual([null]);
@@ -186,6 +188,7 @@ describe('导出诊断包对话框', () => {
     expect(calls.previews).toEqual([null]);
     expect(checkbox().disabled).toBe(true);
     expect(view.textContent).toContain(t.diagnostics.noDocument);
+    expect(checkbox().title).toBe(t.diagnostics.noDocument);
   });
 
   it('导出成功：换成结果和「打开所在文件夹」，告诉外壳；「打开所在文件夹」交给宿主', async () => {

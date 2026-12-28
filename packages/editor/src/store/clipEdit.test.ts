@@ -128,7 +128,11 @@ describe('能不能去掉剪切', () => {
       ok: false,
       reason: t.clip.notClipped,
     });
-    expect(planRelease(doc(store), [], editor)).toEqual({ ok: false, reason: t.clip.notClipped });
+    // 什么也没选时和别的命令一样说先选中
+    expect(planRelease(doc(store), [], editor)).toEqual({
+      ok: false,
+      reason: t.unavailable.selectFirst,
+    });
   });
 
   it('锁定的、只能添加内容的页上原有的不能去掉；没剪切的锁着不碍事', () => {

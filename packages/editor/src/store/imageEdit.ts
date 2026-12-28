@@ -9,7 +9,8 @@ import type { PageObject } from '../document/types';
 import { format, t } from '../i18n';
 import { findObject } from './editorStore';
 import type { DocumentState, EditorStore } from './editorStore';
-import { isFrozenObject } from './pageAccess';
+import { documentRestriction, isFrozenByPage, readOnlyReason } from './pageAccess';
+import { unsupportedUnless } from './unavailable';
 
 /** 这两项只对图片出现。套打底图虽然也是图，当别的对象看。 */
 export function isImageObject(object: Pick<PageObject, 'type' | 'backdrop'>): boolean {
@@ -17,26 +18,42 @@ export function isImageObject(object: Pick<PageObject, 'type' | 'backdrop'>): bo
 }
 
 /**
- * 这张图现在能不能裁剪、替换。只看界面上知道的：没有锁定、没有隐藏，不是骑缝章的分片，所在的页不是只能添加内容
- * （本次新加的图可以），这份文档有修改入口（模拟文档没有）。引擎还会拒绝的（图已经被别的形状剪切、改完外观会变）
- * 由它说原因。
+ * 这几个对象为什么不能裁剪、替换（写在灰着的菜单项上）；能做是 null。只看界面上知道的：正好一张图，没有锁定、没有
+ * 隐藏，不是骑缝章的分片，所在的页不是只能添加内容（本次新加的图可以），作者没有不许修改，这份文档有修改入口
+ * （模拟文档没有）。引擎还会拒绝的（图已经被别的形状剪切、改完外观会变）由它说原因。
  */
+export function editImageBlocked(
+  doc: DocumentState | undefined,
+  ids: readonly string[],
+  editor: DocumentEditor | null | undefined,
+): string | null {
+  const restricted = documentRestriction(doc, 'modify');
+  if (restricted !== null) return restricted;
+  const [only] = ids;
+  if (!doc || only === undefined) return t.imageEdit.selectOne;
+  if (ids.length > 1) return t.imageEdit.several;
+  const found = findObject(doc, only);
+  if (!found) return t.host.cannotEdit;
+  const { object } = found;
+  if (!isImageObject(object)) return t.imageEdit.selectOne;
+  // 页的原因先说：解了锁、显示出来也换不了
+  const page = doc.snapshot.pages[found.page];
+  if (isFrozenByPage(page, object)) return readOnlyReason(page) ?? t.imageEdit.overlayOnly;
+  if (isSeamPart(object)) return t.imageEdit.seamPart;
+  if (object.locked || doc.locked?.includes(only)) return t.imageEdit.locked;
+  if (doc.hidden?.includes(only)) return t.imageEdit.hidden;
+  return unsupportedUnless(
+    Boolean(editor?.readImageCrop && editor.cropImage && editor.replaceImage),
+  );
+}
+
+/** 这张图现在能不能裁剪、替换（见 {@link editImageBlocked}）。 */
 export function canEditImage(
   doc: DocumentState | undefined,
   objectId: string,
   editor: DocumentEditor | null | undefined,
 ): boolean {
-  if (!doc || !editor?.readImageCrop || !editor.cropImage || !editor.replaceImage) return false;
-  const found = findObject(doc, objectId);
-  if (!found || !isImageObject(found.object)) return false;
-  const { object } = found;
-  return (
-    !object.locked &&
-    !doc.locked?.includes(objectId) &&
-    !doc.hidden?.includes(objectId) &&
-    !isSeamPart(object) &&
-    !isFrozenObject(doc, doc.snapshot.pages[found.page], object)
-  );
+  return editImageBlocked(doc, [objectId], editor) === null;
 }
 
 /** 选中的正好是一张图（只选了这一张）时给出它，否则是 null。能不能裁剪、替换另看 {@link canEditImage}。 */

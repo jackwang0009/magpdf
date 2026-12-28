@@ -272,7 +272,11 @@ try {
     has: page.locator('.mg-menu-label', { hasText: '用最上面的形状剪切' }),
   });
   assert.ok(await item.isDisabled(), '只选一个时灰着');
-  assert.match(await item.getAttribute('title'), /至少选中两个对象/);
+  // 停上去两行：做什么用、要怎样才能用
+  assert.equal(
+    await item.getAttribute('title'),
+    '让别的对象只露出最上面那个形状里的部分\n至少选中两个对象：最上面的形状用来剪切其余的',
+  );
   await page.locator('.mg-menubar .mg-menu', { hasText: '对象' }).click();
 
   // 7. 重做到剪好的样子，保存，关掉重开

@@ -17,30 +17,36 @@ import { dissolveOffer } from '../store/dissolve';
 import { findObject } from '../store/editorStore';
 import type { CanvasMenu, DocumentState, EditorStore } from '../store/editorStore';
 import { exportOriginalBlocked, exportOriginalNote } from '../store/exportOriginal';
-import { exportableSelection } from '../store/exportSelection';
+import { exportSelectionBlocked } from '../store/exportSelection';
 import {
   groupBlocked,
-  hasLockedObject,
   lockState,
   selectionTargets,
   setLocked,
   ungroupBlocked,
 } from '../store/grouping';
-import { canExplodeForm } from '../store/formExplode';
-import { canEditImage, selectedImage } from '../store/imageEdit';
+import { explodeBlocked } from '../store/formExplode';
+import { editImageBlocked, selectedImage } from '../store/imageEdit';
 import { noPrintOffer } from '../store/noPrint';
 import {
   addBlockedByPage,
-  documentRestriction,
   isFrozenObject,
   tooNewReason,
   unmodifiableReason,
 } from '../store/pageAccess';
 import { regenerateComponent, regenerateOffer } from '../store/regenerate';
 import { moveReason } from '../store/transformLimits';
+import {
+  hideBlocked,
+  lockBlocked,
+  orSelectFirst,
+  reorderBlocked,
+  unsupportedUnless,
+} from '../store/unavailable';
 import type { CommandId } from '../tools/shortcuts';
 import { keyHint } from '../tools/userShortcuts';
 import type { PanelId } from '../workspace/workspaceTypes';
+import { commandTitle } from './commandHint';
 import { ContextMenu, ContextMenuItem, ContextSubmenu } from './panels/ContextMenu';
 import { objectTypeIcons } from './panels/objectTypeIcons';
 import { useTextNames } from './textNames';
@@ -86,7 +92,6 @@ export function CanvasContextMenu({
   const documentId = doc.snapshot.id;
   const selection = doc.selection;
   const selected = new Set(selection);
-  const hidden = new Set(doc.hidden ?? []);
   const locked = new Set(doc.locked ?? []);
   const isLocked = (object: PageObject) => Boolean(object.locked) || locked.has(object.id);
   const under = (menu.objects ?? []).flatMap((id) => {
@@ -136,18 +141,6 @@ export function CanvasContextMenu({
     store.getState().setSelection(documentId, next);
   };
 
-  /** 作者用权限密码不许修改时的原因：层级、裁剪图片、替换图片这些灰着、悬停说它（删除、粘贴点了弹密码框） */
-  const modifyBlocked = documentRestriction(doc, 'modify');
-  /** 删除和编辑菜单、图层面板同一套条件（见 `store/deleteRequest`） */
-  const deleteReason = deleteBlocked(doc, selection);
-  const arrangeable =
-    selection.length > 0 &&
-    modifyBlocked === null &&
-    !hasLockedObject(doc, selection) &&
-    !doc.snapshot.pages.some(
-      (page) => page.overlayOnly && page.objects.some((object) => selected.has(object.id)),
-    );
-
   /** 编组、取消编组、锁定（和对象菜单、图层面板一样，见 `store/grouping`） */
   const groupItems = () => {
     const group = groupBlocked(doc, selection, editor);
@@ -158,14 +151,14 @@ export function CanvasContextMenu({
           label={t.menuItems.group}
           shortcut={key('object.group')}
           disabled={group !== null}
-          title={group ?? undefined}
+          title={commandTitle('object.group', group)}
           onSelect={command('object.group')}
         />
         <ContextMenuItem
           label={t.menuItems.ungroup}
           shortcut={key('object.ungroup')}
           disabled={ungroup !== null}
-          title={ungroup ?? undefined}
+          title={commandTitle('object.ungroup', ungroup)}
           onSelect={command('object.ungroup')}
         />
       </>
@@ -180,7 +173,7 @@ export function CanvasContextMenu({
       <ContextMenuItem
         label={t.menuItems.regenerateComponent}
         disabled={reason !== ''}
-        title={reason || undefined}
+        title={commandTitle(undefined, reason)}
         onSelect={act(() => regenerateComponent(store, documentId, selection[0]!, editor))}
       />
     );
@@ -195,7 +188,7 @@ export function CanvasContextMenu({
         label={t.menuItems.dissolve}
         shortcut={key('object.dissolve')}
         disabled={reason !== ''}
-        title={reason || undefined}
+        title={commandTitle('object.dissolve', reason)}
         onSelect={command('object.dissolve')}
       />
     );
@@ -205,12 +198,13 @@ export function CanvasContextMenu({
   const explodeItem = () => {
     const only = selection.length === 1 ? findObject(doc, selection[0]!)?.object : undefined;
     if (only?.type !== 'form' || only.ocrText) return null;
+    const reason = explodeBlocked(doc, selection, editor);
     return (
       <ContextMenuItem
         label={t.menuItems.explodeForm}
         shortcut={key('object.explodeForm')}
-        disabled={!canExplodeForm(doc, only.id, editor)}
-        title={modifyBlocked ?? undefined}
+        disabled={reason !== null}
+        title={commandTitle('object.explodeForm', reason)}
         onSelect={command('object.explodeForm')}
       />
     );
@@ -229,7 +223,7 @@ export function CanvasContextMenu({
       <ContextMenuItem
         label={t.menuItems.editComponentParams}
         disabled={reason !== null}
-        title={reason ?? undefined}
+        title={commandTitle(undefined, reason)}
         onSelect={act(() => {
           openPanel('properties');
           store.getState().requestComponentParams();
@@ -241,11 +235,13 @@ export function CanvasContextMenu({
   const lockItem = () => {
     const targets = selectionTargets(doc, selection);
     const states = targets.map((target) => lockState(doc, target, editor));
+    const reason = lockBlocked(states);
+    const note = states.some((state) => state.sessionOnly) ? t.layers.sessionOnly : null;
     return (
       <ContextMenuItem
         label={t.layers.lockLayer}
-        disabled={states.every((state) => state.locked)}
-        title={states.some((state) => state.sessionOnly) ? t.layers.sessionOnly : undefined}
+        disabled={reason !== null}
+        title={commandTitle(undefined, reason ?? note)}
         onSelect={act(() => setLocked(store, documentId, targets, true, editor))}
       />
     );
@@ -259,7 +255,7 @@ export function CanvasContextMenu({
         label={offer.restore ? t.menuItems.restorePrint : t.menuItems.setNoPrint}
         shortcut={key('object.togglePrint')}
         disabled={offer.blocked !== null}
-        title={offer.blocked ?? undefined}
+        title={commandTitle('object.togglePrint', offer.blocked)}
         onSelect={command('object.togglePrint')}
       />
     );
@@ -287,7 +283,7 @@ export function CanvasContextMenu({
           label={label}
           shortcut={key(id)}
           disabled={reason !== null}
-          title={reason ?? undefined}
+          title={commandTitle(id, reason)}
           onSelect={command(id)}
         />
       ));
@@ -297,7 +293,7 @@ export function CanvasContextMenu({
           label={t.menuItems.freeTransform}
           shortcut={key('object.freeTransform')}
           disabled={free !== null}
-          title={free ?? undefined}
+          title={commandTitle('object.freeTransform', free)}
           onSelect={command('object.freeTransform')}
         />
         <Separator />
@@ -309,44 +305,48 @@ export function CanvasContextMenu({
   };
 
   /** 粘到点的那一页（点在页面外面时是当前页）：那一页连添加都不行时灰着；整份不许修改时点了弹密码框 */
-  const pasteBlocked = addBlockedByPage(doc, menu.at?.page ?? doc.currentPage);
+  const pasteBlocked =
+    addBlockedByPage(doc, menu.at?.page ?? doc.currentPage) ??
+    unsupportedUnless(Boolean(editor?.pasteObjects));
   const pasteItem = (
     <>
       <ContextMenuItem
         label={t.menuItems.paste}
         shortcut={key('edit.paste')}
-        disabled={!editor?.pasteObjects || pasteBlocked !== null}
-        title={pasteBlocked ?? undefined}
+        disabled={pasteBlocked !== null}
+        title={commandTitle('edit.paste', pasteBlocked)}
         onSelect={act(() => paste(menu.at, 'auto'))}
       />
       <ContextMenuItem
         label={t.menuItems.pasteInPlace}
         shortcut={key('edit.pasteInPlace')}
-        disabled={!editor?.pasteObjects || pasteBlocked !== null}
-        title={pasteBlocked ?? undefined}
+        disabled={pasteBlocked !== null}
+        title={commandTitle('edit.pasteInPlace', pasteBlocked)}
         onSelect={act(() => paste(menu.at, 'inPlace'))}
       />
     </>
   );
 
   const clipboardItems = () => {
-    const cut = cutBlocked(doc, selection, editor);
-    const copy = copyBlocked(doc, selection, editor);
-    const duplicate = duplicateBlocked(doc, selection, editor);
+    const cut = orSelectFirst(cutBlocked(doc, selection, editor));
+    const copy = orSelectFirst(copyBlocked(doc, selection, editor));
+    const duplicate = orSelectFirst(duplicateBlocked(doc, selection, editor));
+    /** 删除和编辑菜单、图层面板同一套条件（见 `store/deleteRequest`） */
+    const remove = orSelectFirst(deleteBlocked(doc, selection));
     return (
       <>
         <ContextMenuItem
           label={t.menuItems.cut}
           shortcut={key('edit.cut')}
           disabled={cut !== null}
-          title={cut || undefined}
+          title={commandTitle('edit.cut', cut)}
           onSelect={command('edit.cut')}
         />
         <ContextMenuItem
           label={t.menuItems.copy}
           shortcut={key('edit.copy')}
           disabled={copy !== null}
-          title={copy || undefined}
+          title={commandTitle('edit.copy', copy)}
           onSelect={command('edit.copy')}
         />
         {pasteItem}
@@ -354,32 +354,34 @@ export function CanvasContextMenu({
           label={t.menuItems.duplicate}
           shortcut={key('object.duplicate')}
           disabled={duplicate !== null}
-          title={duplicate || undefined}
+          title={commandTitle('object.duplicate', duplicate)}
           onSelect={command('object.duplicate')}
         />
         <ContextMenuItem
           label={t.menuItems.delete}
           shortcut={key('edit.delete')}
-          disabled={deleteReason !== null}
-          title={deleteReason || undefined}
+          disabled={remove !== null}
+          title={commandTitle('edit.delete', remove)}
           onSelect={command('edit.delete')}
         />
       </>
     );
   };
 
-  /** 排列：层级四项 */
-  const arrangeItems = () =>
-    ARRANGE.map(([id, label]) => (
+  /** 排列：层级四项（和对象菜单同一份判断，见 `store/unavailable`） */
+  const arrangeItems = () => {
+    const reason = reorderBlocked(doc, selection);
+    return ARRANGE.map(([id, label]) => (
       <ContextMenuItem
         key={id}
         label={label}
         shortcut={key(id)}
-        disabled={!arrangeable}
-        title={modifyBlocked ?? undefined}
+        disabled={reason !== null}
+        title={commandTitle(id, reason)}
         onSelect={command(id)}
       />
     ));
+  };
 
   /** 剪切路径：用最上面的形状剪切、去掉剪切 */
   const clipItems = () => {
@@ -391,14 +393,14 @@ export function CanvasContextMenu({
           label={t.menuItems.clipWithShape}
           shortcut={key('object.clipWithShape')}
           disabled={!clip.ok}
-          title={clip.ok ? undefined : clip.reason}
+          title={commandTitle('object.clipWithShape', clip.ok ? null : clip.reason)}
           onSelect={command('object.clipWithShape')}
         />
         <ContextMenuItem
           label={t.menuItems.releaseClip}
           shortcut={key('object.releaseClip')}
           disabled={!release.ok}
-          title={release.ok ? undefined : release.reason}
+          title={commandTitle('object.releaseClip', release.ok ? null : release.reason)}
           onSelect={command('object.releaseClip')}
         />
       </>
@@ -407,11 +409,14 @@ export function CanvasContextMenu({
 
   /** 对着一张图时的裁剪、替换、导出原图，和导出为图片 */
   const imageItems = () => {
-    const editable = image !== null && canEditImage(doc, image.id, editor);
+    const edit = image ? editImageBlocked(doc, [image.id], editor) : null;
     // 导出原图是只读的：锁定的图照样能导出，只有骑缝章的分片、没有这条路时灰着
     const originalBlocked = image
       ? exportOriginalBlocked(doc, [image.id], canExportOriginal && editor !== undefined)
       : null;
+    const exportBlocked =
+      unsupportedUnless(canExport && editor !== undefined) ??
+      exportSelectionBlocked(doc, selection);
     return (
       <>
         {image ? (
@@ -419,22 +424,25 @@ export function CanvasContextMenu({
             <ContextMenuItem
               label={t.menuItems.cropImage}
               shortcut={key('object.cropImage')}
-              disabled={!editable}
-              title={modifyBlocked ?? undefined}
+              disabled={edit !== null}
+              title={commandTitle('object.cropImage', edit)}
               onSelect={command('object.cropImage')}
             />
             <ContextMenuItem
               label={t.menuItems.replaceImage}
               shortcut={key('object.replaceImage')}
-              disabled={!editable}
-              title={modifyBlocked ?? undefined}
+              disabled={edit !== null}
+              title={commandTitle('object.replaceImage', edit)}
               onSelect={command('object.replaceImage')}
             />
             <ContextMenuItem
               label={t.menuItems.exportOriginal}
               shortcut={key('object.exportOriginal')}
               disabled={originalBlocked !== null}
-              title={originalBlocked ?? exportOriginalNote(image)}
+              title={commandTitle(
+                'object.exportOriginal',
+                originalBlocked ?? exportOriginalNote(image),
+              )}
               onSelect={command('object.exportOriginal')}
             />
           </>
@@ -442,7 +450,8 @@ export function CanvasContextMenu({
         <ContextMenuItem
           label={t.menuItems.exportImages}
           shortcut={key('object.exportImages')}
-          disabled={!canExport || !editor || !exportableSelection(doc, selection)}
+          disabled={exportBlocked !== null}
+          title={commandTitle('object.exportImages', exportBlocked)}
           onSelect={command('object.exportImages')}
         />
       </>
@@ -455,6 +464,8 @@ export function CanvasContextMenu({
     openPanel('info');
     store.getState().requestPageInfo();
   };
+
+  const hideReason = hideBlocked(doc, selection);
 
   return (
     <ContextMenu
@@ -507,6 +518,7 @@ export function CanvasContextMenu({
             label={t.menuItems.lockGuides}
             shortcut={key('view.lockGuides')}
             checked={store.getState().guidesLocked}
+            title={commandTitle('view.lockGuides', null)}
             onSelect={command('view.lockGuides')}
           />
           <Separator />
@@ -518,7 +530,8 @@ export function CanvasContextMenu({
           <Separator />
           <ContextMenuItem
             label={t.layers.hide}
-            disabled={selection.every((id) => hidden.has(id))}
+            disabled={hideReason !== null}
+            title={commandTitle(undefined, hideReason)}
             onSelect={act(() => store.getState().setHidden(documentId, selection, true))}
           />
           {lockItem()}

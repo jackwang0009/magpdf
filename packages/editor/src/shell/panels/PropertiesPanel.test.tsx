@@ -1340,7 +1340,10 @@ describe('属性面板：剪切', () => {
   it('不能去掉时（模拟文档）按钮灰着，悬停写原因', () => {
     select([clipped('t1')]);
     const view = render();
-    expect([button(view).disabled, button(view).title]).toEqual([true, t.clip.unsupported]);
+    expect([button(view).disabled, button(view).title]).toEqual([
+      true,
+      `${t.commandHints['object.releaseClip']}\n${t.clip.unsupported}`,
+    ]);
   });
 });
 

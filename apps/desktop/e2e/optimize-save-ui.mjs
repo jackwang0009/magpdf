@@ -281,7 +281,11 @@ for (const [name, bytes, reason, banners] of [
       has: page.locator('.mg-menu-label', { hasText: '优化保存…' }),
     });
     assert.equal(await item.isDisabled(), true, `${name} 的菜单项该灰着`);
-    assert.equal(await item.getAttribute('title'), reason);
+    // 停上去两行：做什么用、为什么做不了
+    assert.equal(
+      await item.getAttribute('title'),
+      `另存一份更小的文件，原文件不动，适合发邮件\n${reason}`,
+    );
     assert.deepEqual(await page.locator('.mg-doc-banner').allTextContents(), banners, name);
     await page.keyboard.press('Escape');
     if (banners.length > 0) await page.screenshot({ path: join(shots, 'signed-banner.png') });

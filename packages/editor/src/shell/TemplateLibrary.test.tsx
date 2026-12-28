@@ -8,6 +8,7 @@ import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { mmToPt } from '../geometry';
+import { t } from '../i18n';
 import type {
   NewDocumentSource,
   TemplateEntry,
@@ -944,6 +945,19 @@ describe('模板库对话框', () => {
     }
     cancel(view.dialogs()[0]!);
     expect(view.closed()).toBe(1);
+  });
+
+  it('灰着的按钮悬停写原因：没选中时说先选中；打不开的模板说它自己的问题', async () => {
+    const view = open(fakeHost(world()));
+    await settle();
+    const names = ['从模板新建', '编辑模板', '名称和分类…', '导出…', '删除…'];
+    const titles = () => names.map((name) => view.button(name).title);
+    expect(titles()).toEqual(names.map(() => t.templates.selectFirst));
+    click(view.radio('共享模板'));
+    await settle();
+    click(view.card('坏文件'));
+    // 新建、编辑灰着；改名、导出、删除照样能做，没有提示
+    expect(titles()).toEqual(['这个文件不是 PDF', '这个文件不是 PDF', '', '', '']);
   });
 
   it('“从模板新建”新建并关掉；“编辑模板”打开并关掉', async () => {
