@@ -239,7 +239,7 @@ describe('外壳里的形状工具', () => {
       )!;
     const line = card(t.components.items.line);
     expect(line.disabled).toBe(false);
-    expect(line.draggable).toBe(true);
+    expect(line.classList.contains('mg-comp-draggable')).toBe(true);
     await act(async () => line.click());
     expect(store.getState().activeTool).toBe('shape');
     expect(shape().shape).toBe('line');

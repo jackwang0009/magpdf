@@ -832,6 +832,10 @@ textarea:focus {
 .mg-comp-item:not(:disabled) {
   cursor: pointer;
 }
+/* 能拖到页面上的卡片：张开的手（拖着时整个窗口是抓紧的手，见下面的 mg-carrying） */
+.mg-comp-item.mg-comp-draggable {
+  cursor: grab;
+}
 .mg-comp-item:hover:not(:disabled) {
   border-color: var(--mg-accent);
   background: var(--mg-tab-active);
@@ -932,6 +936,42 @@ textarea:focus {
   color: var(--mg-text);
   font: inherit;
   cursor: default;
+}
+
+/* 从组件面板往页面上拖（《交互设计》4.1）：整个窗口是抓紧的手，停在连添加都不行的页上换成禁止 */
+html.mg-carrying,
+html.mg-carrying * {
+  cursor: grabbing !important;
+  user-select: none !important;
+}
+html.mg-carrying-blocked,
+html.mg-carrying-blocked * {
+  cursor: not-allowed !important;
+}
+/* 指针不在页面上（或者预览还没回来）时跟着它的小牌：组件图加名字，手在正中间 */
+.mg-carry-tag {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 2000;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  background: var(--mg-panel);
+  border: 1px solid var(--mg-accent);
+  border-radius: 4px;
+  box-shadow: 0 4px 12px var(--mg-page-outline);
+  color: var(--mg-text);
+  font-family: var(--mg-font-family);
+  font-size: var(--mg-font-size-small);
+  line-height: 1.4;
+  white-space: nowrap;
+  opacity: 0.85;
+  pointer-events: none;
+}
+.mg-carry-tag[hidden] {
+  display: none;
 }
 
 /* 图标条 */
@@ -2255,6 +2295,23 @@ button.mg-history-step:not(:disabled):hover {
   align-items: center;
   justify-content: center;
   color: var(--mg-text-muted);
+}
+/* 拖图片、印章、签名拖得久了，浏览器不让直接弹选图框：松手处放的按钮，正中在松手处 */
+.mg-canvas-pick {
+  position: absolute;
+  z-index: 3;
+  transform: translate(-50%, -50%);
+  padding: 4px 10px;
+  background: var(--mg-panel);
+  border: 1px solid var(--mg-accent);
+  border-radius: 4px;
+  box-shadow: 0 4px 12px var(--mg-page-outline);
+  color: var(--mg-text);
+  font: inherit;
+  white-space: nowrap;
+}
+.mg-canvas-pick:hover {
+  background: var(--mg-control-active);
 }
 .mg-canvas-text-edit {
   position: absolute;

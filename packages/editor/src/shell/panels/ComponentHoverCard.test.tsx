@@ -219,19 +219,13 @@ describe('组件面板：悬停大图', () => {
     expect(card()).toBeNull();
     act(() => editorStore.getState().setPlacing(null));
 
-    const drag = (type: 'dragstart' | 'dragend') => {
-      const event = new Event(type, { bubbles: true });
-      Object.defineProperty(event, 'dataTransfer', {
-        value: { setData: () => undefined, effectAllowed: '' },
-      });
-      act(() => void button(view, names.text).dispatchEvent(event));
-    };
-    drag('dragstart');
+    // 从面板往外拖着（见 `componentCarry`）
+    act(() => editorStore.getState().setCarrying('text'));
     out(cell(view, names.date));
     over(cell(view, names.qr));
     wait(600);
     expect(card()).toBeNull();
-    drag('dragend');
+    act(() => editorStore.getState().setCarrying(null));
     out(cell(view, names.qr));
     show(view, names.date);
   });

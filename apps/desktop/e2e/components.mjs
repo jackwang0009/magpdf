@@ -183,7 +183,7 @@ try {
   const nudged = await selectedComponent(page);
   assert.ok(nudged.bbox.x > updated.bbox.x, '条码往右挪了');
 
-  // 4. 把“文本”拖到页面上
+  // 4. 把“文本”拖到页面上：拿着时中心在指针上，放在松手的地方
   const dropAt = await onPage(page, 60, 200);
   const overlay = page.locator('.mg-canvas-overlay');
   const box = await overlay.boundingBox();
@@ -219,7 +219,11 @@ try {
       tracking: 0,
     },
   });
-  assert.ok(Math.abs(text.bbox.x - 60) < 2, `文本放在松手的地方：${JSON.stringify(text.bbox)}`);
+  assert.ok(
+    Math.abs(text.bbox.x + text.bbox.width / 2 - 60) < 1 &&
+      Math.abs(text.bbox.y + text.bbox.height / 2 - 200) < 1,
+    `文本的中心在松手的地方：${JSON.stringify(text.bbox)}`,
+  );
 
   // 文本写两行中文：Enter 换行，Ctrl+Enter 生效；引擎嵌一份系统字体的子集，两行共用
   const twoLines = '收货人：上海\nSHANGHAI, CHINA';

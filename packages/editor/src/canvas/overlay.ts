@@ -90,6 +90,19 @@ export interface OverlayScene {
   readonly gaps?: readonly GapMark[];
   /** 拖动时光标旁的数：`at` 是光标的位置 */
   readonly measure?: { readonly at: Point; readonly text: string } | null;
+  /** 组件面板拿着往页上放的、放下还没画出来的东西 */
+  readonly carried?: readonly CarriedMark[];
+}
+
+/** 组件面板拿着往页上放的东西（屏幕坐标），见《交互设计》4.1。 */
+export interface CarriedMark {
+  readonly rect: Rect;
+  /** 照框画的图：组件的预览、选的图片 */
+  readonly image?: CanvasImageSource;
+  /** 照形状工具现在的样子画的线条、矩形 */
+  readonly shape?: ShapePreview;
+  /** 外面那一圈：`accent` 强调色细框；`dashed` 是还没有图的虚线框；`none` 是放下以后等新画面，不画 */
+  readonly frame: 'accent' | 'dashed' | 'none';
 }
 
 /** 一条横平竖直的线段（屏幕坐标）。 */
@@ -352,6 +365,8 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, scene: OverlayScene):
     }
     ctx.lineWidth = 1;
   }
+
+  if (scene.carried?.length) drawCarried(ctx, scene.carried);
 
   // 框选矩形
   if (scene.marquee) {
@@ -853,6 +868,33 @@ function drawShape(ctx: CanvasRenderingContext2D, shape: ShapePreview): void {
     ctx.stroke();
   }
   ctx.restore();
+}
+
+function drawCarried(ctx: CanvasRenderingContext2D, marks: readonly CarriedMark[]): void {
+  for (const { rect, image, shape, frame } of marks) {
+    ctx.save();
+    if (image) {
+      // 预览图每 pt 4 个像素，多半是缩小着画的
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(image, rect.x, rect.y, rect.width, rect.height);
+    }
+    if (shape) drawShape(ctx, shape);
+    ctx.strokeStyle = palette.accent;
+    ctx.lineWidth = 1;
+    if (frame === 'dashed') {
+      ctx.fillStyle = palette.accent;
+      ctx.globalAlpha = 0.08;
+      ctx.fillRect(rect.x, rect.y, rect.width, rect.height);
+      ctx.globalAlpha = 1;
+      ctx.setLineDash([4, 3]);
+      strokeCrisp(ctx, rect);
+    } else if (frame === 'accent') {
+      // 框画在东西外面一圈、隔开一个像素（文字贴着自己的框）；直线这样扁的多让开一点，不和线叠在一起
+      strokeCrisp(ctx, inflateRect(rect, Math.min(rect.width, rect.height) < 4 ? 4 : 2));
+    }
+    ctx.restore();
+  }
 }
 
 function strokeCrisp(ctx: CanvasRenderingContext2D, r: Rect): void {

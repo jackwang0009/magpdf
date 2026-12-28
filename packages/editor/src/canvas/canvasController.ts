@@ -4,13 +4,16 @@ import { metrics, metricsFor, themes } from '@magpdf/ui';
 import { otherRole } from '../document/colors';
 import type { AppColor, PaintRole } from '../document/colors';
 import {
-  COMPONENT_DRAG_TYPE,
-  checkComponent,
-  componentDefaults,
-  isPlaceable,
-} from '../document/components';
+  centeredImage,
+  imagePlaceholderBox,
+  placeCarried,
+  placedImageSize,
+} from '../document/carryPlacement';
+import type { CarryAnchor, CarryBox, CarryPlacement, CarrySnap } from '../document/carryPlacement';
+import { checkComponent, componentDefaults } from '../document/components';
 import type { ClipboardContent } from '../document/clipboardData';
-import type { ComponentValues } from '../document/components';
+import type { RecentComponentId } from '../document/componentUse';
+import type { ComponentValues, PlaceableComponent } from '../document/components';
 import type {
   DocumentEditor,
   PageTransform,
@@ -56,18 +59,17 @@ import {
   cornerRadius,
   dashPattern,
   defaultShapeGeometry,
-  SHAPE_KINDS,
   shapePaint,
   shapeRequest,
 } from '../document/shapes';
 import { snapContext } from '../document/snapContext';
 import type { SnapToggles } from '../document/snapContext';
-import { snapMove, snapPoint } from '../document/snapping';
-import type { SnapContext } from '../document/snapping';
+import { NO_FEEDBACK, moveFeedback, snapMove, snapPoint } from '../document/snapping';
+import type { SnapContext, SnapFeedback, SnapTargets } from '../document/snapping';
 import { boxSettings, roundBoxLength } from '../document/textBox';
 import { newTextValues, sameTextStyle, textStyleOf } from '../document/textStyle';
 import type { TextStyle } from '../document/textStyle';
-import type { DocumentSnapshot, PageObject, PageSnapshot } from '../document/types';
+import type { DocumentSnapshot, ImageKind, PageObject, PageSnapshot } from '../document/types';
 import type { ZOrderOp } from '../document/zOrder';
 import {
   distance,
@@ -151,6 +153,8 @@ import {
   zoomAt,
 } from '../view/viewState';
 import type { ViewState } from '../view/viewState';
+import { loadImageGraphic, mockPreviews } from './componentPreviews';
+import type { ComponentPreviews, ImageGraphic, PreviewGraphic } from './componentPreviews';
 import { DragLayers, layerTileSpecs } from './dragLayers';
 import { FrameStats, formatMs } from './frameStats';
 import { findGuide, guideCursor, onRuler, placeGuide, rulerAxis } from './guideDrag';
@@ -160,6 +164,7 @@ import { MockTileProvider } from './mockTileProvider';
 import { MARK_SIZE, badgeRect, drawOverlay } from './overlay';
 import type {
   CanvasMark,
+  CarriedMark,
   FieldBadge,
   FieldMark,
   GapMark,
@@ -199,6 +204,8 @@ export interface CanvasControllerOptions {
    * 没有的话（模拟文档）直接改 store 里的快照。
    */
   readonly editor?: DocumentEditor;
+  /** 组件的预览从哪要（见 `componentPreviews`）；不给时按模拟文档画空框 */
+  readonly previews?: ComponentPreviews;
   /** 瓦片缓存上限（字节），默认 96 MB */
   readonly cacheBytes?: number;
 }
@@ -273,6 +280,81 @@ const HOLD_TOLERANCE_PT = 0.5;
 const MAX_CANVAS_MARKS = 200;
 /** 记号中心离选框角多远（横、竖各这么多 px）：在右上角控制点外面 */
 const MARK_OFFSET = 12;
+
+// ---- 组件面板往页上放（《交互设计》4.1）----
+/** 松手时组件的预览还没回来，最多等这么久（ms） */
+const PREVIEW_WAIT_MS = 1000;
+/** 放下以后预览最多留多久（ms）：引擎一直没有结果的话 */
+const HELD_WAIT_MS = 30_000;
+/** 引擎做完以后最多再等这么久（ms）新画面出来 */
+const HELD_AFTER_MS = 5000;
+
+/** 组件面板拿着、往这个画布上放的东西。 */
+export type CarriedThing =
+  | {
+      readonly type: 'component';
+      readonly kind: PlaceableComponent;
+      /** 预览（引擎按默认参数生成的样子）；还没回来是 null */
+      readonly graphic: PreviewGraphic | null;
+      /** 预览回来时兑现（要不到是 null）：还没回来就松手时等它 */
+      readonly loading: Promise<PreviewGraphic | null>;
+    }
+  | { readonly type: 'shape'; readonly shape: 'line' | 'rect' }
+  | { readonly type: 'image'; readonly kind: ImageKind };
+
+/**
+ * 拖着的指针停在哪种地方：`preview` 画布画着实际大小的预览；`card` 不在页上、或者预览还没回来，仍用小牌；
+ * `blocked` 停在连添加都不行的页上。
+ */
+export type CarryOver = 'preview' | 'card' | 'blocked';
+
+/** 松手的结果：放了（或者正在弹密码框、等预览）、不在页上、停在不让放的页上。 */
+export type CarryDrop = 'placed' | 'outside' | 'blocked';
+
+/** 拖着的图片、印章、签名松在页上的地方：选好文件以后以这一点为中心放下。 */
+export interface ImageDropTarget {
+  readonly documentId: string;
+  readonly kind: ImageKind;
+  readonly page: number;
+  /** 当时是哪一页（`PageSnapshot.key`）：页挪了、删了就不放了 */
+  readonly pageKey: number | undefined;
+  /** 页内坐标（pt） */
+  readonly center: Point;
+}
+
+/** 拿着的东西画成什么样（文档坐标）：一张图、一个还没有图的虚线框、一个形状。 */
+type CarriedDrawing =
+  | { readonly type: 'image'; readonly rect: Rect; readonly image: CanvasImageSource }
+  | { readonly type: 'box'; readonly rect: Rect }
+  | { readonly type: 'shape'; readonly shape: ShapeKind; readonly from: Point; readonly to: Point };
+
+/** 放下以后留着的预览：新画面出来、或者引擎没做成就收掉。 */
+interface HeldDrop {
+  readonly page: number;
+  /** 放下时这一页的修订号 */
+  readonly revision: number | undefined;
+  readonly drawing: CarriedDrawing;
+  /** 做出来的对象的编号；还没做成是 null */
+  placedId: string | null;
+  /** 引擎那边排着的修改都有结果了 */
+  settled: boolean;
+  deadline: number;
+}
+
+/** 点了组件卡片、选好了图片等着点页面时的预览素材。 */
+interface PlacingPreview {
+  readonly placement: Placement;
+  graphic: PreviewGraphic | ImageGraphic | null;
+}
+
+/** 松手以后浏览器不让直接弹选图框时，放在松手处的“选择图片…”按钮。 */
+interface PickOffer {
+  readonly target: ImageDropTarget;
+  /** 虚线框（页内坐标） */
+  readonly box: Rect;
+  readonly button: HTMLButtonElement;
+  remove(): void;
+}
 
 /** 这一帧分层预览要画什么（文档坐标）。 */
 interface PreviewSource {
@@ -403,8 +485,21 @@ export class CanvasController {
   private committingDown: Event | null = null;
   /** “显示填写顺序”开着时最后写在状态栏上的提示；关掉时一起撤 */
   private orderHint: string | null = null;
-  /** 从组件面板拖着的东西现在停在哪种不让放的页上（说过的原因）：同一个原因不重复说 */
-  private dragRefused: string | null = null;
+  private readonly previews: ComponentPreviews;
+  /** 组件面板正拖着东西停在这个画布上：手在视口里的位置（CSS px，不含标尺） */
+  private carry: {
+    readonly thing: CarriedThing;
+    readonly screen: Point;
+    readonly noSnap: boolean;
+  } | null = null;
+  /** 拖着停在不让放的页上说过的原因：同一个原因不重复说，离开时收掉 */
+  private carryRefused: string | null = null;
+  private placingPreview: PlacingPreview | null = null;
+  private heldDrops: HeldDrop[] = [];
+  private pickOffer: PickOffer | null = null;
+  /** 拿着组件时这一页能吸的东西：对象多的页上每一帧重算太慢 */
+  private carryTargets: { readonly key: readonly unknown[]; readonly targets: SnapTargets } | null =
+    null;
   /** 第一次有尺寸时已经“适合页面”过了 */
   private fitted = false;
   private disposed = false;
@@ -416,6 +511,7 @@ export class CanvasController {
     this.documentId = options.documentId;
     this.container = options.container;
     this.editor = options.editor ?? null;
+    this.previews = options.previews ?? mockPreviews;
     this.snapshot = this.store.getState().documents[this.documentId]?.snapshot;
     this.layout = buildLayout(this.snapshot);
 
@@ -486,6 +582,9 @@ export class CanvasController {
     if (this.pointerTimer !== null) clearTimeout(this.pointerTimer);
     this.detachEvents();
     this.closeTextEdit();
+    this.dismissPickOffer();
+    this.heldDrops = [];
+    this.carry = null;
     this.resizeObserver?.disconnect();
     this.unsubscribe();
     this.dragLayers?.dispose();
@@ -1259,6 +1358,8 @@ export class CanvasController {
       ctrl: event.ctrlKey || event.metaKey,
     };
     this.ctrlHeld = keys.ctrl;
+    // 点了组件等着放：按下、放开 Ctrl 预览马上跟着吸、不吸
+    if (this.store.getState().placing) this.invalidate();
     if (this.guideDrag) {
       if (control && this.hoverScreen) this.updateGuideDrag(this.hoverScreen, keys.ctrl);
       return event.key === 'Alt';
@@ -1465,6 +1566,14 @@ export class CanvasController {
       // 放置状态变了、输过权限密码：光标跟着变
       this.updateCursor();
     }
+    if (state.placing !== previous.placing) {
+      // 点了组件、选好了图片：先把预览要来，移到页上时就有了
+      if (!state.placing) this.placingPreview = null;
+      else if (state.activeDocumentId === this.documentId) this.placingFor(state.placing);
+      this.invalidate();
+    }
+    const offer = this.pickOffer;
+    if (offer && !this.stillThere(offer.target.page, offer.target.pageKey)) this.dismissPickOffer();
     // 参考线、网格、吸附的开关变了：换了文档、藏起、锁上参考线时手上拖着的参考线放弃
     if (state.viewAids !== previous.viewAids || state.guidesLocked !== previous.guidesLocked) {
       if (!state.viewAids.showGuides || state.guidesLocked) this.cancelGuideDrag();
@@ -1629,6 +1738,9 @@ export class CanvasController {
     }
     // 松手之后预览还留着：每一帧都要看新瓦片到齐了没有
     if (this.dragHeld) this.invalidate();
+    this.releaseHeld(plan, now);
+    if (this.heldDrops.length > 0) this.invalidate();
+    this.positionPickOffer();
 
     this.drawOverlayLayer(doc.selection, plan.pages);
     this.pushPointer(now);
@@ -1690,7 +1802,8 @@ export class CanvasController {
     const summary = state.showFrameStats ? state.frameStats : null;
     const ocr = this.ocrHighlightQuads(view, placed);
     const marks = this.fieldMarks(view);
-    const snapped = this.snapMarks(view);
+    const carried = this.carriedScene(view);
+    const snapped = this.snapMarks(view, carried.snap);
     const scene: OverlayScene = {
       colors: themes[shownTheme(state)],
       fontSizeSmall: metricsFor(shownFontSize(state)).fontSizeSmall,
@@ -1744,6 +1857,7 @@ export class CanvasController {
       guides: this.guideLines(view, placed),
       snapLines: snapped.lines,
       gaps: snapped.gaps,
+      carried: carried.marks,
       measure: this.measureMark(),
       statsText: summary
         ? format(t.status.frameStats, {
@@ -2201,6 +2315,8 @@ export class CanvasController {
     if (!this.hoverScreen || this.overlay || this.tools.effective !== 'select' || this.ordering) {
       return null;
     }
+    // 拿着组件时指针底下画的是它的预览，不描下面的对象
+    if (this.carry || this.store.getState().placing) return null;
     // 停在标尺、参考线上时抓到的是参考线，不描下面的对象
     if (this.transforming || this.guideDrag || onRuler(this.hoverScreen)) return null;
     if (this.guideAt(this.hoverScreen)) return null;
@@ -2330,9 +2446,6 @@ export class CanvasController {
     el.addEventListener('wheel', this.onWheel, { passive: false });
     el.addEventListener('contextmenu', this.onContextMenu);
     el.addEventListener('dblclick', this.onDoubleClick);
-    el.addEventListener('dragover', this.onDragOver);
-    el.addEventListener('dragleave', this.onDragLeave);
-    el.addEventListener('drop', this.onDrop);
   }
 
   private detachEvents(): void {
@@ -2345,15 +2458,17 @@ export class CanvasController {
     el.removeEventListener('wheel', this.onWheel);
     el.removeEventListener('contextmenu', this.onContextMenu);
     el.removeEventListener('dblclick', this.onDoubleClick);
-    el.removeEventListener('dragover', this.onDragOver);
-    el.removeEventListener('dragleave', this.onDragLeave);
-    el.removeEventListener('drop', this.onDrop);
   }
 
   private screenPoint(event: MouseEvent): Point {
+    return this.clientPoint({ x: event.clientX, y: event.clientY });
+  }
+
+  /** 窗口坐标换成视口里的 CSS 像素（不含标尺）。 */
+  private clientPoint(client: Point): Point {
     const rect = this.overlayCanvas.getBoundingClientRect();
     const offset = this.rulerOffset;
-    return { x: event.clientX - rect.left - offset, y: event.clientY - rect.top - offset };
+    return { x: client.x - rect.left - offset, y: client.y - rect.top - offset };
   }
 
   private toolEvent(type: ToolPointerEvent['type'], event: PointerEvent): ToolPointerEvent {
@@ -2404,7 +2519,7 @@ export class CanvasController {
     if (placing && event.button === 0) {
       // 在组件面板里点过组件：这一下是放组件，不交给工具
       const noSnap = event.ctrlKey || event.metaKey;
-      if (this.placeComponent(placing, screen, noSnap)) this.store.getState().setPlacing(null);
+      if (this.placeClicked(placing, screen, noSnap)) this.store.getState().setPlacing(null);
       event.preventDefault();
       return;
     }
@@ -3226,22 +3341,169 @@ export class CanvasController {
     return false;
   }
 
-  /** 从组件面板拖过来的才接，别的（文件、文字）不接。拖到连添加都不行的页上时不让放，说原因。 */
-  private readonly onDragOver = (event: DragEvent): void => {
-    if (!this.document || !event.dataTransfer?.types.includes(COMPONENT_DRAG_TYPE)) return;
-    event.preventDefault();
-    const blocked = this.addBlockedAt(this.screenPoint(event));
-    event.dataTransfer.dropEffect = blocked === null ? 'copy' : 'none';
-    // 不让放就不会有 drop：拖到这样的页上时说一次
-    if (blocked !== null && blocked !== this.dragRefused) {
-      this.store.getState().setStatusMessage(blocked, 'warning');
-    }
-    this.dragRefused = blocked;
-  };
+  // ---------- 组件面板往页上放（《交互设计》4.1） ----------
+  //
+  // 拖着时（`shell/panels/componentCarry`）和点了卡片再点页面时，指针底下画着实际大小的预览；预览画在哪、最后放在
+  // 哪是同一个函数（`placeCarried`）算的。放下以后预览留着，等这一页重画出来再收。
 
-  private readonly onDragLeave = (): void => {
-    this.dragRefused = null;
-  };
+  /** 这个节点在这个画布里（拖着时判断指针底下是不是画布）。 */
+  contains(node: Node | null): boolean {
+    return node !== null && this.container.contains(node);
+  }
+
+  /**
+   * 拖着的指针到了窗口坐标的 `client` 这一点：记下来，每一帧按现在的视图算预览画在哪（滚轮翻页、缩放以后自然是对的）。
+   * 停在不让放的页上时状态栏说原因。返回指针停在哪种地方。
+   */
+  carryMove(thing: CarriedThing, client: Point, noSnap: boolean): CarryOver {
+    if (!this.document) return 'card';
+    const screen = this.clientPoint(client);
+    this.carry = { thing, screen, noSnap };
+    this.hoverScreen = screen;
+    this.ctrlHeld = noSnap;
+    const hit = this.pageAtScreen(screen);
+    const blocked = hit ? addBlockedByPage(this.document, hit.index) : null;
+    if (blocked !== this.carryRefused) {
+      this.withdrawRefusal();
+      if (blocked !== null) this.store.getState().setStatusMessage(blocked, 'warning');
+    }
+    this.carryRefused = blocked;
+    this.invalidate();
+    if (blocked !== null) return 'blocked';
+    return hit && (thing.type !== 'component' || thing.graphic) ? 'preview' : 'card';
+  }
+
+  /** 指针离开了不让放的那一页：状态栏上说的原因收掉，免得看着像在说别的页。 */
+  private withdrawRefusal(): void {
+    const state = this.store.getState();
+    if (this.carryRefused !== null && state.statusMessage?.text === this.carryRefused) {
+      state.setStatusMessage(null);
+    }
+    this.carryRefused = null;
+  }
+
+  /** 拖着的指针离开了画布，或者不拖了。 */
+  carryLeave(): void {
+    if (!this.carry) return;
+    this.carry = null;
+    this.withdrawRefusal();
+    this.carryTargets = null;
+    this.hoverScreen = null;
+    this.invalidate();
+  }
+
+  /**
+   * 在窗口坐标的 `client` 这一点松手：放在预览画着的地方。图片、印章、签名还没有图，`pick` 拿着松手的地方去弹选文件
+   * 的框。整份文档不许修改时弹权限密码框，输对了放在松手的地方。
+   */
+  carryDrop(
+    thing: CarriedThing,
+    client: Point,
+    noSnap: boolean,
+    pick?: (target: ImageDropTarget) => void,
+  ): CarryDrop {
+    this.carryLeave();
+    const doc = this.document;
+    const screen = this.clientPoint(client);
+    const hit = doc && this.pageAtScreen(screen);
+    if (!doc || !hit) return 'outside';
+    const blocked = addBlockedByPage(doc, hit.index);
+    if (blocked !== null) {
+      this.store.getState().setStatusMessage(blocked, 'warning');
+      return 'blocked';
+    }
+    const state = this.store.getState();
+    state.activateDocument(this.documentId);
+    state.clearFillRequest();
+    const point = screenToDoc(this.view, screen);
+    if (thing.type === 'shape') this.dropShape(thing.shape, hit.index, point, noSnap);
+    else if (thing.type === 'image') this.dropImage(thing.kind, hit.index, point, noSnap, pick);
+    else this.dropComponent(thing, hit.index, point, noSnap);
+    return 'placed';
+  }
+
+  /**
+   * 松手以后弹选图框。浏览器只在按下去之后几秒里许弹（拖得久了就不许了），这时在松手处放一个按钮，点它再弹。
+   */
+  pickImageAt(target: ImageDropTarget, open: () => void): void {
+    this.dismissPickOffer();
+    if (navigator.userActivation?.isActive !== false) {
+      open();
+      return;
+    }
+    const size = imagePlaceholderBox(target.kind, this.layout.pageSize(target.page));
+    const box = {
+      x: target.center.x - size.width / 2,
+      y: target.center.y - size.height / 2,
+      width: size.width,
+      height: size.height,
+    };
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'mg-canvas-pick';
+    button.textContent = t.components.chooseImage;
+    button.addEventListener('click', () => {
+      this.dismissPickOffer();
+      open();
+    });
+    // 点到别处、按 Esc：不放了
+    const outside = (event: Event) => {
+      if (event.target !== button) this.dismissPickOffer();
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      this.dismissPickOffer();
+    };
+    document.addEventListener('pointerdown', outside, true);
+    window.addEventListener('keydown', escape, true);
+    this.container.append(button);
+    this.pickOffer = {
+      target,
+      box,
+      button,
+      remove: () => {
+        document.removeEventListener('pointerdown', outside, true);
+        window.removeEventListener('keydown', escape, true);
+        button.remove();
+      },
+    };
+    this.positionPickOffer();
+    button.focus();
+    this.store.getState().setStatusMessage(t.components.chooseImageHint);
+    this.invalidate();
+  }
+
+  /** 拖到页上的图片类选好了文件：以松手的那一点为中心放下，不出页面。文档换了、页没了就算了。 */
+  async placeCarriedImage(target: ImageDropTarget, file: File): Promise<void> {
+    const graphic = await loadImageGraphic(file);
+    if (this.disposed || !this.stillThere(target.page, target.pageKey)) return;
+    const { documentId, kind, page, center } = target;
+    const size = this.layout.pageSize(page);
+    const box = graphic && centeredImage(graphic.header, kind, center, size);
+    const image = graphic?.image;
+    const drawing: CarriedDrawing | null =
+      box && image
+        ? { type: 'image', rect: translateRect(box, ...this.pageOrigin(page)), image }
+        : null;
+    this.putComponent({ documentId, file, kind }, page, box ?? center, drawing);
+  }
+
+  /** 画布上的这一点落在哪一页上；在标尺上、页面外是 null。 */
+  private pageAtScreen(screen: Point): ReturnType<PageLayout['pageAtPoint']> {
+    return onRuler(screen) ? null : this.layout.pageAtPoint(screenToDoc(this.view, screen));
+  }
+
+  /** 第 `page` 页还是当时那一页，文档还在前面。 */
+  private stillThere(page: number, pageKey: number | undefined): boolean {
+    const snapshot = this.document?.snapshot.pages[page];
+    return (
+      this.store.getState().activeDocumentId === this.documentId &&
+      snapshot !== undefined &&
+      snapshot.key === pageKey
+    );
+  }
 
   /** 屏幕上这一点落在的页为什么不能往上加东西；能加、不在页上是 null。 */
   private addBlockedAt(screen: Point): string | null {
@@ -3249,95 +3511,390 @@ export class CanvasController {
     return hit ? addBlockedReason(this.document, hit.index) : null;
   }
 
-  private readonly onDrop = (event: DragEvent): void => {
-    this.dragRefused = null;
-    const kind = event.dataTransfer?.getData(COMPONENT_DRAG_TYPE);
-    const shape = SHAPE_KINDS.find((item) => item === kind);
-    if (!this.document || !kind || (!shape && !isPlaceable(kind))) return;
-    event.preventDefault();
-    this.store.getState().activateDocument(this.documentId);
-    const screen = this.screenPoint(event);
-    if (screen.x < 0 || screen.y < 0) return;
-    const noSnap = event.ctrlKey || event.metaKey;
-    if (shape) this.placeShape(shape, screen, noSnap);
-    else if (isPlaceable(kind)) this.placeComponent(kind, screen, noSnap);
-    this.store.getState().setPlacing(null);
-  };
-
-  /**
-   * 从组件面板拖过来的形状：默认尺寸，左上角（线的左端）放在这一点，开着吸附时整个外框吸过去。点在页面外面时什么
-   * 也不做。
-   */
-  private placeShape(shape: ShapeKind, screen: Point, noSnap: boolean): void {
-    const hit = this.layout.pageAtPoint(screenToDoc(this.view, screen));
-    if (!hit || this.refuseAdd(hit.index)) return;
-    let { from, to } = defaultShapeGeometry(shape, hit.local, this.layout.pageSize(hit.index));
+  /** 这一页上拿着组件时的吸附：知道大小时整个框吸，不知道时吸点。吸附关着、按着 Ctrl 时是 null。 */
+  private carrySnap(page: number, noSnap: boolean): (CarrySnap & { targets: SnapTargets }) | null {
     const snap = this.dropSnap(noSnap);
-    if (snap) {
-      const page = this.layout.pageRect(hit.index);
-      const box = translateRect(rectFromPoints(from, to), page.x, page.y);
-      const moved = snapMove(snap.targets(hit.index, []), box, 0, 0, snap);
-      from = { x: from.x + moved.x, y: from.y + moved.y };
-      to = { x: to.x + moved.x, y: to.y + moved.y };
+    if (!snap) return null;
+    const doc = this.document;
+    const { viewAids } = this.store.getState();
+    const key = [this.toolPages(), this.layout, viewAids, doc?.guides, doc?.groupScope, page];
+    let cached = this.carryTargets;
+    if (!cached || cached.key.some((value, i) => value !== key[i])) {
+      cached = { key, targets: snap.targets(page, []) };
+      this.carryTargets = cached;
     }
-    this.insertShape(hit.index, shape, from, to);
-    this.invalidate();
+    const { targets } = cached;
+    return {
+      targets,
+      rect: (rect) => snapMove(targets, rect, 0, 0, snap),
+      point: (point) => snapPoint(targets, point, snap),
+    };
+  }
+
+  /** 拿着的东西在第 `page` 页上占哪；`point` 是鼠标指着的文档坐标。画预览、放下都用它。 */
+  private carriedPlacement(
+    page: number,
+    point: Point,
+    box: CarryBox | null,
+    anchor: CarryAnchor,
+    noSnap: boolean,
+  ): CarryPlacement {
+    return placeCarried({
+      point,
+      box,
+      anchor,
+      page: this.layout.pageRect(page),
+      snap: this.carrySnap(page, noSnap),
+      keepInPage: anchor === 'center',
+    });
+  }
+
+  /** 拖着的东西在第 `page` 页上占多大；组件的预览还没回来时是 null。 */
+  private carriedBox(thing: CarriedThing, page: number): CarryBox | null {
+    if (thing.type === 'component') return thing.graphic;
+    const size = this.layout.pageSize(page);
+    if (thing.type === 'image') return imagePlaceholderBox(thing.kind, size);
+    const { from, to } = defaultShapeGeometry(thing.shape, { x: 0, y: 0 }, size);
+    return { left: 0, top: 0, width: to.x - from.x, height: to.y - from.y };
+  }
+
+  private dropShape(shape: 'line' | 'rect', page: number, point: Point, noSnap: boolean): void {
+    const box = this.carriedBox({ type: 'shape', shape }, page);
+    const { rect } = this.carriedPlacement(page, point, box, 'center', noSnap);
+    const origin = this.layout.pageRect(page);
+    const from = { x: rect.x - origin.x, y: rect.y - origin.y };
+    const to = { x: from.x + rect.width, y: from.y + rect.height };
+    const put = () => {
+      if (this.disposed) return;
+      const now = this.layout.pageRect(page);
+      const held = this.hold(page, {
+        type: 'shape',
+        shape,
+        from: { x: now.x + from.x, y: now.y + from.y },
+        to: { x: now.x + to.x, y: now.y + to.y },
+      });
+      this.insertShape(page, shape, from, to, held);
+      this.settle(held);
+    };
+    if (mayAddOnPage(this.store, this.documentId, page, put)) put();
+  }
+
+  /** 放下组件。预览还没回来时等它回来按中间放（最多一秒），等不到就把左上角放在松手的点上。 */
+  private dropComponent(
+    thing: Extract<CarriedThing, { type: 'component' }>,
+    page: number,
+    point: Point,
+    noSnap: boolean,
+  ): void {
+    const pageKey = this.document?.snapshot.pages[page]?.key;
+    const place = (graphic: PreviewGraphic | null) => {
+      const at = graphic ? this.carriedPlacement(page, point, graphic, 'center', noSnap).at : point;
+      const origin = this.layout.pageRect(page);
+      const local = { x: at.x - origin.x, y: at.y - origin.y };
+      const put = () => {
+        if (this.disposed) return;
+        const now = this.layout.pageRect(page);
+        const drawing: CarriedDrawing | null = graphic?.image
+          ? {
+              type: 'image',
+              rect: {
+                x: now.x + local.x + graphic.left,
+                y: now.y + local.y + graphic.top,
+                width: graphic.width,
+                height: graphic.height,
+              },
+              image: graphic.image,
+            }
+          : null;
+        this.putComponent(thing.kind, page, local, drawing);
+      };
+      if (mayAddOnPage(this.store, this.documentId, page, put)) put();
+    };
+    if (thing.graphic) {
+      place(thing.graphic);
+      return;
+    }
+    const timeout = new Promise<null>((resolve) => setTimeout(resolve, PREVIEW_WAIT_MS, null));
+    void Promise.race([thing.loading, timeout]).then((graphic) => {
+      if (!this.disposed && this.stillThere(page, pageKey)) place(graphic);
+    });
+  }
+
+  private dropImage(
+    kind: ImageKind,
+    page: number,
+    point: Point,
+    noSnap: boolean,
+    pick: ((target: ImageDropTarget) => void) | undefined,
+  ): void {
+    const box = this.carriedBox({ type: 'image', kind }, page);
+    const { rect } = this.carriedPlacement(page, point, box, 'center', noSnap);
+    const origin = this.layout.pageRect(page);
+    const target: ImageDropTarget = {
+      documentId: this.documentId,
+      kind,
+      page,
+      pageKey: this.document?.snapshot.pages[page]?.key,
+      center: { x: rect.x + rect.width / 2 - origin.x, y: rect.y + rect.height / 2 - origin.y },
+    };
+    const choose = () => {
+      if (!this.disposed) pick?.(target);
+    };
+    if (mayAddOnPage(this.store, this.documentId, page, choose)) choose();
+  }
+
+  /** 点了组件卡片、选好了图片：预览素材（组件按引擎的样子，图片就是那张图）。 */
+  private placingFor(placement: Placement): PlacingPreview {
+    let entry = this.placingPreview;
+    if (entry?.placement === placement) return entry;
+    entry = { placement, graphic: null };
+    this.placingPreview = entry;
+    const loading: Promise<PreviewGraphic | ImageGraphic | null> =
+      typeof placement === 'string'
+        ? this.previews.load(placement)
+        : loadImageGraphic(placement.file);
+    const asked = entry;
+    void loading.then((graphic) => {
+      if (this.disposed || this.placingPreview !== asked) return;
+      asked.graphic = graphic;
+      this.invalidate();
+    });
+    return entry;
+  }
+
+  /** 点了等着放的东西放下来多大；预览还没回来是 null。 */
+  private placingBox({ placement, graphic }: PlacingPreview, page: number): CarryBox | null {
+    if (!graphic) return null;
+    if (!('header' in graphic)) return graphic;
+    if (typeof placement === 'string') return null;
+    const size = placedImageSize(graphic.header, placement.kind, this.layout.pageSize(page));
+    return { left: 0, top: 0, ...size };
   }
 
   /**
-   * 把组件的左上角放在屏幕上这一点。组件多大界面事先不知道，开着吸附时只吸落点。点在页面外面时什么也不做，返回
-   * false。这一页连添加都不行时不放、放置状态留着（可以点别的页）；整份文档不许修改时弹权限密码框，输对了放在点的
-   * 地方。
+   * 把点了卡片等着放的东西放在屏幕上这一点（左上角在这一点）。知道大小时整个框吸，不知道时只吸落点。点在页面外面时
+   * 什么也不做，返回 false。这一页连添加都不行时不放、放置状态留着（可以点别的页）；整份文档不许修改时弹权限密码框，
+   * 输对了放在点的地方。
    */
-  private placeComponent(placement: Placement, screen: Point, noSnap: boolean): boolean {
-    const hit = this.layout.pageAtPoint(screenToDoc(this.view, screen));
+  private placeClicked(placement: Placement, screen: Point, noSnap: boolean): boolean {
+    const point = screenToDoc(this.view, screen);
+    const hit = this.layout.pageAtPoint(point);
     if (!hit) return false;
-    let at = hit.local;
-    const snap = this.dropSnap(noSnap);
-    if (snap) {
-      const page = this.layout.pageRect(hit.index);
-      const point = { x: page.x + at.x, y: page.y + at.y };
-      const snapped = snapPoint(snap.targets(hit.index, []), point, snap);
-      at = { x: snapped.x - page.x, y: snapped.y - page.y };
-    }
+    const entry = this.placingFor(placement);
+    const box = this.placingBox(entry, hit.index);
+    const { rect, at } = this.carriedPlacement(hit.index, point, box, 'at', noSnap);
+    const origin = this.layout.pageRect(hit.index);
+    const local = { x: at.x - origin.x, y: at.y - origin.y };
+    const image = entry.graphic?.image;
+    const drawing: CarriedDrawing | null = box && image ? { type: 'image', rect, image } : null;
     const later = () => {
-      if (!this.disposed && this.putComponent(placement, hit.index, at)) {
+      if (!this.disposed && this.putComponent(placement, hit.index, local, drawing)) {
         this.store.getState().setPlacing(null);
       }
     };
     return (
       mayAddOnPage(this.store, this.documentId, hit.index, later) &&
-      this.putComponent(placement, hit.index, at)
+      this.putComponent(placement, hit.index, local, drawing)
     );
   }
 
   /** 在第 `page` 页的 `at`（页面坐标）放下：组件，或者置入的图片（只放在选它时的那份文档里）。放了返回 true。 */
-  private putComponent(placement: Placement, page: number, at: Point): boolean {
+  private putComponent(
+    placement: Placement,
+    page: number,
+    at: Point,
+    drawing: CarriedDrawing | null,
+  ): boolean {
     if (typeof placement === 'string') {
-      const placed = () => this.store.getState().noteComponentUsed(placement);
       if (this.editor) {
-        this.editor.placeComponent(page, placement, at, undefined, undefined, placed);
+        const held = this.hold(page, drawing);
+        this.editor.placeComponent(page, placement, at, undefined, undefined, (id) =>
+          this.placedOne(held, placement, id),
+        );
+        this.settle(held);
       } else {
         this.store.getState().placeComponent(this.documentId, page, placement, at);
-        placed();
+        this.store.getState().noteComponentUsed(placement);
       }
     } else {
       if (placement.documentId !== this.documentId || !this.editor?.placeImage) return false;
       const { file, kind } = placement;
-      this.editor.placeImage(page, file, at, kind, () =>
-        this.store.getState().noteComponentUsed(kind),
-      );
+      const held = this.hold(page, drawing);
+      this.editor.placeImage(page, file, at, kind, (id) => this.placedOne(held, kind, id));
+      this.settle(held);
     }
     this.invalidate();
     return true;
   }
 
-  /** 这一页连添加都不行时在状态栏说原因，返回 true（调用的人不做）。 */
-  private refuseAdd(page: number): boolean {
-    const blocked = addBlockedReason(this.document, page);
-    if (blocked === null) return false;
-    this.store.getState().setStatusMessage(blocked, 'warning');
-    return true;
+  private placedOne(held: HeldDrop | null, used: RecentComponentId, objectId: string): void {
+    this.store.getState().noteComponentUsed(used);
+    if (!held) return;
+    held.placedId = objectId;
+    this.invalidate();
+  }
+
+  /** 放下以后预览留着，等新画面出来（见 {@link releaseHeld}）。模拟文档马上就改好了，不用留。 */
+  private hold(page: number, drawing: CarriedDrawing | null): HeldDrop | null {
+    if (!drawing || !this.editor) return null;
+    const held: HeldDrop = {
+      page,
+      revision: this.document?.snapshot.pages[page]?.revision,
+      drawing,
+      placedId: null,
+      settled: false,
+      deadline: performance.now() + HELD_WAIT_MS,
+    };
+    this.heldDrops.push(held);
+    this.invalidate();
+    return held;
+  }
+
+  /** 引擎那边有了结果以后：没做成的收掉预览，做成的最多再等一会儿新画面。 */
+  private settle(held: HeldDrop | null): void {
+    if (!held) return;
+    void this.editor?.settled?.().then(() => {
+      held.settled = true;
+      held.deadline = Math.min(held.deadline, performance.now() + HELD_AFTER_MS);
+      this.invalidate();
+    });
+  }
+
+  /** 每一帧：新对象列出来了、它那一页的瓦片也都换成新的了，留着的预览就收掉；没做成的、等不到的也收。 */
+  private releaseHeld(plan: RenderPlan, now: number): void {
+    const doc = this.document;
+    this.heldDrops = this.heldDrops.filter((held) => {
+      const page = doc?.snapshot.pages[held.page];
+      if (!doc || !page || now > held.deadline) return false;
+      if (held.placedId === null) return !held.settled;
+      const shown = page.revision !== held.revision && findObject(doc, held.placedId) !== undefined;
+      return !shown || plan.missing.some((spec) => spec.key.page === held.page);
+    });
+  }
+
+  /** 指针底下现在画着的预览在哪一页的哪（页面坐标）；没有是 null。端到端和单元测试查它。 */
+  get carriedPreview(): { readonly page: number; readonly rect: Rect } | null {
+    const now = this.carriedNow();
+    if (!now) return null;
+    const [x, y] = this.pageOrigin(now.page);
+    return { page: now.page, rect: translateRect(now.rect, -x, -y) };
+  }
+
+  /** 指针底下现在要画的预览（拖着的，或者点了组件等着点页面放的）和它吸着的东西。 */
+  private carriedNow(): {
+    readonly page: number;
+    readonly drawing: CarriedDrawing;
+    readonly rect: Rect;
+    readonly targets: SnapTargets | null;
+  } | null {
+    const carry = this.carry;
+    const placing = carry ? null : this.store.getState().placing;
+    const screen = carry ? carry.screen : this.hoverScreen;
+    if (!screen || (!carry && (!placing || this.pointerDown || this.guideDrag))) return null;
+    const hit = this.pageAtScreen(screen);
+    if (!hit) return null;
+    const point = screenToDoc(this.view, screen);
+    const noSnap = carry ? carry.noSnap : this.ctrlHeld;
+    let box: CarryBox | null;
+    let image: CanvasImageSource | null | undefined;
+    let anchor: CarryAnchor;
+    if (carry) {
+      if (addBlockedByPage(this.document, hit.index) !== null) return null;
+      box = this.carriedBox(carry.thing, hit.index);
+      image = carry.thing.type === 'component' ? carry.thing.graphic?.image : null;
+      anchor = 'center';
+    } else {
+      if (addBlockedReason(this.document, hit.index) !== null) return null;
+      const entry = this.placingFor(placing!);
+      box = this.placingBox(entry, hit.index);
+      image = entry.graphic?.image;
+      anchor = 'at';
+    }
+    if (!box) return null;
+    const { rect } = this.carriedPlacement(hit.index, point, box, anchor, noSnap);
+    const targets = this.carrySnap(hit.index, noSnap)?.targets ?? null;
+    let drawing: CarriedDrawing;
+    if (carry?.thing.type === 'shape') {
+      const to = { x: rect.x + rect.width, y: rect.y + rect.height };
+      drawing = { type: 'shape', shape: carry.thing.shape, from: { x: rect.x, y: rect.y }, to };
+    } else {
+      drawing = image ? { type: 'image', rect, image } : { type: 'box', rect };
+    }
+    return { page: hit.index, drawing, rect, targets };
+  }
+
+  /** 画成什么样（屏幕坐标）；`page` 是它在的页。 */
+  private carriedMark(
+    view: ViewState,
+    page: number,
+    drawing: CarriedDrawing,
+    frame: CarriedMark['frame'],
+  ): CarriedMark {
+    if (drawing.type === 'shape') {
+      const { shape: kind, from, to } = drawing;
+      const rect = this.screenOnPage(view, page, rectFromPoints(from, to));
+      return { rect, shape: this.shapePreview({ kind, from, to }), frame };
+    }
+    const rect = this.screenOnPage(view, page, drawing.rect);
+    return drawing.type === 'image' ? { rect, image: drawing.image, frame } : { rect, frame };
+  }
+
+  /**
+   * 第 `page` 页上的一块在屏幕上的矩形，和瓦片落在同一套像素格上（页面左上角取整到设备像素，见
+   * {@link tileDeviceRect}）：预览和放下以后画出来的对得齐。
+   */
+  private screenOnPage(view: ViewState, page: number, rect: Rect): Rect {
+    const dpr = this.dpr;
+    const scale = cssPxPerPt(view.zoom) * dpr;
+    const paper = this.layout.pageRect(page);
+    const x = Math.round((paper.x - view.x) * scale) + (rect.x - paper.x) * scale;
+    const y = Math.round((paper.y - view.y) * scale) + (rect.y - paper.y) * scale;
+    const size = docRectToScreen(view, rect);
+    return { x: x / dpr, y: y / dpr, width: size.width, height: size.height };
+  }
+
+  /** 叠加层上要画的：放下还没画出来的、等着选图的、指针底下拿着的，和吸住时的对齐线。 */
+  private carriedScene(view: ViewState): {
+    readonly marks: readonly CarriedMark[];
+    readonly snap: SnapFeedback;
+  } {
+    const marks = this.heldDrops.map((held) =>
+      this.carriedMark(view, held.page, held.drawing, 'none'),
+    );
+    const offer = this.pickOffer;
+    if (offer) {
+      const rect = translateRect(offer.box, ...this.pageOrigin(offer.target.page));
+      marks.push(this.carriedMark(view, offer.target.page, { type: 'box', rect }, 'dashed'));
+    }
+    const now = this.carriedNow();
+    if (!now) return { marks, snap: NO_FEEDBACK };
+    const frame = now.drawing.type === 'box' ? 'dashed' : 'accent';
+    marks.push(this.carriedMark(view, now.page, now.drawing, frame));
+    return { marks, snap: now.targets ? moveFeedback(now.targets, now.rect) : NO_FEEDBACK };
+  }
+
+  private pageOrigin(page: number): [number, number] {
+    const { x, y } = this.layout.pageRect(page);
+    return [x, y];
+  }
+
+  /** “选择图片…”按钮跟着页面走（滚动、缩放）。 */
+  private positionPickOffer(): void {
+    const offer = this.pickOffer;
+    if (!offer) return;
+    const box = translateRect(offer.box, ...this.pageOrigin(offer.target.page));
+    const rect = docRectToScreen(this.view, box);
+    const offset = this.rulerOffset;
+    offer.button.style.left = `${offset + rect.x + rect.width / 2}px`;
+    offer.button.style.top = `${offset + rect.y + rect.height / 2}px`;
+  }
+
+  private dismissPickOffer(): void {
+    const offer = this.pickOffer;
+    if (!offer) return;
+    this.pickOffer = null;
+    offer.remove();
+    this.invalidate();
   }
 
   private dropSnap(noSnap: boolean): SnapContext | null {
@@ -3515,10 +4072,13 @@ export class CanvasController {
   }
 
   /** 吸住时的对齐线、等距标注（屏幕坐标）。 */
-  private snapMarks(view: ViewState): { lines: ScreenLine[]; gaps: GapMark[] } {
+  private snapMarks(
+    view: ViewState,
+    carried: SnapFeedback,
+  ): { lines: ScreenLine[]; gaps: GapMark[] } {
     const unit = this.store.getState().settings.unit;
-    const feedback = this.overlay?.snap ?? this.transformHint?.snap;
-    if (!feedback) return { lines: [], gaps: [] };
+    // 拿着组件时画的是它吸着的
+    const feedback = this.overlay?.snap ?? this.transformHint?.snap ?? carried;
     const lines = feedback.lines.map(({ axis, at, from, to }) =>
       axis === 'x'
         ? { from: docToScreen(view, { x: at, y: from }), to: docToScreen(view, { x: at, y: to }) }
@@ -4151,7 +4711,13 @@ export class CanvasController {
   }
 
   /** 画一个形状，样子照现在的形状设置。模拟文档画不了。 */
-  private insertShape(page: number, shape: ShapeKind, from: Point, to: Point): void {
+  private insertShape(
+    page: number,
+    shape: ShapeKind,
+    from: Point,
+    to: Point,
+    held: HeldDrop | null = null,
+  ): void {
     const state = this.store.getState();
     if (!this.editor?.insertShape) {
       state.setStatusMessage(t.status.shapeUnavailable);
@@ -4161,7 +4727,7 @@ export class CanvasController {
     // 组件面板上的形状只有线条和矩形，画成了记进“最近使用”（圆角矩形、椭圆不记）
     const placed =
       shape === 'line' || shape === 'rect'
-        ? () => this.store.getState().noteComponentUsed(shape)
+        ? (id: string) => this.placedOne(held, shape, id)
         : undefined;
     this.editor.insertShape(page, request, undefined, placed);
   }
@@ -4252,7 +4818,7 @@ export class CanvasController {
     if (ruler) return guideCursor(ruler);
     if (this.store.getState().placing) {
       const hovered = this.hoverScreen ? this.addBlockedAt(this.hoverScreen) : null;
-      return hovered === null ? 'copy' : 'not-allowed';
+      return hovered === null ? 'crosshair' : 'not-allowed';
     }
     if (this.ordering) {
       return this.hoverScreen && this.fieldAt(this.hoverScreen) ? 'pointer' : 'default';

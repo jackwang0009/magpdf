@@ -274,6 +274,9 @@ export type Placement =
   | PlaceableComponent
   | { readonly documentId: string; readonly file: File; readonly kind: ImageKind };
 
+/** 正从组件面板往页面上拖着的是哪一种（见 `shell/panels/componentCarry`）。 */
+export type CarriedKind = PlaceableComponent | ImageKind | 'line' | 'rect';
+
 function placementFor(placement: Placement | null, documentId: string | null): Placement | null {
   return typeof placement === 'string' || placement?.documentId === documentId ? placement : null;
 }
@@ -338,6 +341,8 @@ export interface EditorState {
   readonly openPanels: readonly PanelId[];
   /** 在组件面板里点了、等着在页面上点一下放下去的组件；没有时为 null */
   readonly placing: Placement | null;
+  /** 正从组件面板往页面上拖着的组件；没在拖时为 null。指针的位置不进 store */
+  readonly carrying: CarriedKind | null;
   /**
    * 状态栏上的一句结果（如“已保存”，《交互设计》第 9 节），过几秒自己消失；没有时为 null。`tone` 不写是平常的结果
    * （绿字），写 `'warning'` 是要注意的结果（如拆分之后查出条码有问题，黄字）。有 `action` 的后面带一个按钮，
@@ -530,6 +535,7 @@ export interface EditorState {
   /** 见 {@link componentParamsRequest} */
   requestComponentParams(): void;
   setPlacing(placement: Placement | null): void;
+  setCarrying(kind: CarriedKind | null): void;
   setStatusMessage(text: string | null, tone?: StatusTone, action?: StatusAction): void;
   setRunningJob(job: RunningJob | null): void;
   /** 记下（或者撤掉）删除时要问用户的事。 */
@@ -700,6 +706,7 @@ export function createEditorStore(): EditorStore {
       collapsedPanels: STARTER_PANELS,
       openPanels: [],
       placing: null,
+      carrying: null,
       statusMessage: null,
       runningJob: null,
       seamDeleteQuestion: null,
@@ -1445,6 +1452,10 @@ export function createEditorStore(): EditorStore {
 
       setPlacing(placing) {
         if (get().placing !== placing) set({ placing });
+      },
+
+      setCarrying(carrying) {
+        if (get().carrying !== carrying) set({ carrying });
       },
 
       setStatusMessage(text, tone, action) {

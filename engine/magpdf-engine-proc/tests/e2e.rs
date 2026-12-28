@@ -2122,6 +2122,233 @@ async fn components_are_placed_listed_updated_and_undone_over_the_pipe() {
     assert_eq!(restored, before);
 }
 
+/// 每一种组件在协议里的 `type`。
+const COMPONENT_TYPES: [&str; 18] = [
+    "text",
+    "date",
+    "checkbox",
+    "code128",
+    "qr",
+    "textstamp",
+    "container",
+    "blno",
+    "awb",
+    "amountwords",
+    "serial",
+    "gs1128",
+    "code39",
+    "ean13",
+    "upca",
+    "itf14",
+    "datamatrix",
+    "pdf417",
+];
+
+/// `comp.preview` 结果里的图解开，查它和给出的那一块对得上：`scale` 倍大小的 RGBA，有画到的地方。
+fn decoded_preview(preview: &Value, scale: f64) -> image::RgbaImage {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let bytes = STANDARD.decode(preview["png"].as_str().unwrap()).unwrap();
+    let decoded = image::load_from_memory(&bytes).unwrap();
+    assert_eq!(decoded.color(), image::ColorType::Rgba8);
+    let image = decoded.to_rgba8();
+    for (side, pixels) in [("width", image.width()), ("height", image.height())] {
+        let size = preview[side].as_f64().unwrap();
+        assert!(
+            (f64::from(pixels) - size * scale).abs() <= 0.5 + 1e-3,
+            "{side} {size} 在 {scale} 倍下是 {pixels} 像素"
+        );
+    }
+    assert!(image.pixels().any(|pixel| pixel[3] > 0), "{preview}");
+    image
+}
+
+/// 组件预览（`comp.preview`）：没开任何文档就能要，给出的那一块和真放下以后 `obj.list` 里的包围盒一样；开着的
+/// 文档版本、历史、未保存标记都不变，也不发 `doc.changed`；类型、参数不对时报的错和 `comp.place` 一样。
+#[tokio::test]
+async fn component_previews_need_no_document_and_change_nothing() {
+    let dir = TempDir::new("preview-e2e");
+    let recovery = dir.join("session.json");
+    let mut engine =
+        Engine::start_with(Some(recovery), &[("MAGPDF_RECOVERY_INTERVAL_MS", "100")]).await;
+    engine.hello().await;
+
+    // 一份文档都没开
+    let preview = engine
+        .call(
+            method::COMP_PREVIEW,
+            json!({ "type": "code128", "params": {}, "scale": 4 }),
+        )
+        .await;
+    let image = decoded_preview(&preview, 4.0);
+    assert!(
+        image.pixels().any(|pixel| pixel[3] == 0),
+        "条和条之间是透明的"
+    );
+
+    // 开一份文档：预览过后它还是没改过的样子，隔一阵也没有自动备份
+    let doc_id = open_blank(&mut engine, &dir, "空白.pdf", (595.0, 842.0), 1).await;
+    for name in COMPONENT_TYPES {
+        let preview = engine
+            .call(
+                method::COMP_PREVIEW,
+                json!({ "type": name, "params": {}, "scale": 2 }),
+            )
+            .await;
+        decoded_preview(&preview, 2.0);
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(engine.recovery_docs(), 1);
+    assert_eq!(
+        engine.recovery_state()["docs"][0]["snapshot"],
+        Value::Null,
+        "预览不算修改"
+    );
+
+    // 放一个真的：和预览占的是同一块
+    let (version, _) = engine
+        .edit(
+            method::COMP_PLACE,
+            json!({
+                "docId": doc_id, "baseVersion": 0, "pageId": 0,
+                "type": "code128", "params": {}, "at": [100, 700],
+            }),
+        )
+        .await;
+    let objects = engine.objects(doc_id).await;
+    let [left, bottom, right, top] = bbox(objects.last().unwrap());
+    for (key, want) in [
+        ("left", left - 100.0),
+        ("top", 700.0 - top),
+        ("width", right - left),
+        ("height", top - bottom),
+    ] {
+        let got = preview[key].as_f64().unwrap();
+        assert!(
+            (got - want).abs() < 0.01,
+            "{key}：预览 {got}，放下是 {want}"
+        );
+    }
+
+    // 改过的文档：预览前后版本、历史、对象都一样，不发 doc.changed
+    let history = engine
+        .call(method::HISTORY_LIST, json!({ "docId": doc_id }))
+        .await;
+    for name in COMPONENT_TYPES {
+        engine
+            .call(
+                method::COMP_PREVIEW,
+                json!({ "type": name, "params": {}, "scale": 1 }),
+            )
+            .await;
+    }
+    let snapshot = engine
+        .call(method::DOC_SNAPSHOT, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(snapshot["version"], version);
+    assert_eq!(
+        engine
+            .call(method::HISTORY_LIST, json!({ "docId": doc_id }))
+            .await,
+        history
+    );
+    assert_eq!(engine.objects(doc_id).await, objects);
+    assert!(
+        engine
+            .events
+            .iter()
+            .all(|(_, name, _)| name != event::DOC_CHANGED),
+        "{:?}",
+        engine.events
+    );
+
+    // 类型、参数不对：和 comp.place 报的一模一样
+    for (kind, params) in [
+        ("seal", json!({})),
+        ("code128", json!({ "content": "提单号" })),
+        ("qr", json!({ "ecLevel": "Z" })),
+        ("text", json!({ "size": 1000 })),
+        ("text", json!({ "extra": { "nope": 1 } })),
+    ] {
+        let placed = engine
+            .call_err(
+                method::COMP_PLACE,
+                json!({
+                    "docId": doc_id, "baseVersion": version, "pageId": 0,
+                    "type": kind, "params": params, "at": [10, 10],
+                }),
+            )
+            .await;
+        let previewed = engine
+            .call_err(
+                method::COMP_PREVIEW,
+                json!({ "type": kind, "params": params, "scale": 4 }),
+            )
+            .await;
+        assert_eq!(previewed, placed, "{kind} {params}");
+    }
+    // 缩放超出范围、少了、多了不认识的字段
+    for params in [
+        json!({ "type": "code128", "params": {}, "scale": 0 }),
+        json!({ "type": "code128", "params": {}, "scale": 0.49 }),
+        json!({ "type": "code128", "params": {}, "scale": 16.5 }),
+        json!({ "type": "code128", "params": {}, "scale": -4 }),
+        json!({ "type": "code128", "params": {} }),
+        json!({ "type": "code128", "params": {}, "scale": 4, "docId": doc_id }),
+    ] {
+        let error = engine.call_err(method::COMP_PREVIEW, params.clone()).await;
+        assert_eq!(
+            error["code"],
+            ErrorCode::InvalidArgument.code(),
+            "{params}：{error}"
+        );
+    }
+    for scale in [0.5, 16.0] {
+        let preview = engine
+            .call(
+                method::COMP_PREVIEW,
+                json!({ "type": "checkbox", "params": {}, "scale": scale }),
+            )
+            .await;
+        decoded_preview(&preview, scale);
+    }
+}
+
+/// 量时间（`cargo test --release -p magpdf-engine-proc --test e2e comp_preview_timing -- --ignored --nocapture`）：
+/// 刚起的引擎里每种组件按默认参数要三次预览（`scale: 4`，界面要的那样），中间夹两种写中文的。打出从发请求到收到
+/// 应答的用时，不断言快慢。
+#[tokio::test]
+#[ignore = "只量时间"]
+async fn comp_preview_timing_over_the_pipe() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let cases = COMPONENT_TYPES
+        .iter()
+        .map(|&kind| (kind, json!({})))
+        .chain([
+            ("text", json!({ "content": "收货人：上海提单号" })),
+            ("textstamp", json!({ "content": "电放" })),
+        ]);
+    for (kind, params) in cases {
+        for round in 1..=3 {
+            let started = Instant::now();
+            let preview = engine
+                .call(
+                    method::COMP_PREVIEW,
+                    json!({ "type": kind, "params": params, "scale": 4 }),
+                )
+                .await;
+            let took = started.elapsed();
+            let image = decoded_preview(&preview, 4.0);
+            println!(
+                "{kind} {params} 第 {round} 次：{took:.2?}，{}×{} 像素，PNG {} 字节",
+                image.width(),
+                image.height(),
+                preview["png"].as_str().unwrap().len() / 4 * 3,
+            );
+        }
+    }
+}
+
 /// 货代编号组件的特有参数在 `extra` 里：置入时给几项，列出时每一项都给出现在的值；改的时候只给要改的，
 /// 其余不动；这种组件没有的键、格式不对的编号报 `E_COMP_INVALID`。
 #[tokio::test]
@@ -12452,7 +12679,7 @@ const OTHER_METHODS: &str = "session.hello session.ping session.shutdown session
     edit.duplicate edit.group edit.ungroup edit.regroup edit.setMeta edit.explodeForm edit.cropImage \
     edit.setClip edit.replaceImage edit.insertShape page.rotate page.deskew page.setCropBox \
     page.delete page.move history.undo history.redo history.list history.jump comp.place \
-    comp.placeImage comp.placeSeamSeal comp.update comp.setField comp.setTabOrder comp.dissolve \
+    comp.preview comp.placeImage comp.placeSeamSeal comp.update comp.setField comp.setTabOrder comp.dissolve \
     barcode.read fidelity.check batch.check split.detect print.preview print.check \
     print.calibration ocr.page ocr.applyLayer ocr.pageKinds ocr.clearCache ocr.applyLayers \
     render.tiles render.cancel render.thumbnail render.region tile.fetch bench.echo \

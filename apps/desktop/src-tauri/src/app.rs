@@ -2182,6 +2182,7 @@ mod tests {
             "barcode.read",
             "comp.dissolve",
             "comp.placeSeamSeal",
+            "comp.preview",
             "font.system",
             "font.document",
             "history.undo",

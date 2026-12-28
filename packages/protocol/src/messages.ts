@@ -29,6 +29,8 @@ export type { CompPlaceSeamSealResult } from './generated/CompPlaceSeamSealResul
 export type { SeamEdge } from './generated/SeamEdge';
 export type { SeamPart } from './generated/SeamPart';
 export type { CompPlaceParams } from './generated/CompPlaceParams';
+export type { CompPreview } from './generated/CompPreview';
+export type { CompPreviewParams } from './generated/CompPreviewParams';
 export type { CompPlaceResult } from './generated/CompPlaceResult';
 export type { CompSetFieldParams } from './generated/CompSetFieldParams';
 export type { CompSetTabOrderParams } from './generated/CompSetTabOrderParams';

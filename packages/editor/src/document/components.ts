@@ -174,9 +174,6 @@ export function componentDefaults(kind: PlaceableComponent): ComponentValues {
   return kind === 'date' ? definedDefaults(kind) : COMPONENT_DEFAULTS[kind];
 }
 
-/** 从组件面板拖到画布上时，`dataTransfer` 里放组件种类用的类型。 */
-export const COMPONENT_DRAG_TYPE = 'application/x-magpdf-component';
-
 export type ComponentProblem = ParamProblem;
 
 /** 参数能不能生成；不能时给出出错的参数和可以直接显示的说明（按参数定义，和引擎一样）。 */

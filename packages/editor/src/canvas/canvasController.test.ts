@@ -2,7 +2,8 @@
 // 控制器要往容器里放 canvas，需要 DOM；编辑器包的其他测试都是纯逻辑，跑在 node 环境里。
 import { metrics } from '@magpdf/ui';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { COMPONENT_DEFAULTS, COMPONENT_DRAG_TYPE } from '../document/components';
+import { COMPONENT_DEFAULTS } from '../document/components';
+import type { PlaceableComponent } from '../document/components';
 import type {
   DocumentEditor,
   PageTransform,
@@ -1840,16 +1841,17 @@ describe('置入组件（P0 原型）', () => {
       overlay.dispatchEvent(
         new MouseEvent('pointerdown', { ...client(x, y), button, bubbles: true }),
       );
-    /** jsdom 没有 DataTransfer：拖放事件上挂一个只有这几样的替身 */
-    const drag = (type: 'dragover' | 'drop', x: number, y: number, kind: string, mime: string) => {
-      const event = new MouseEvent(type, { ...client(x, y), bubbles: true, cancelable: true });
-      Object.defineProperty(event, 'dataTransfer', {
-        value: { types: [mime], getData: (t: string) => (t === mime ? kind : ''), dropEffect: '' },
-      });
-      overlay.dispatchEvent(event);
-      return event;
+    /** 组件面板拿着一个组件在这一点松手（见 `componentCarry`）；预览是 72×36 pt 的框，不吸附 */
+    const drop = (kind: PlaceableComponent, x: number, y: number) => {
+      const graphic = { left: 0, top: 0, width: 72, height: 36, image: null };
+      const { clientX, clientY } = client(x, y);
+      return controller.carryDrop(
+        { type: 'component', kind, graphic, loading: Promise.resolve(graphic) },
+        { x: clientX, y: clientY },
+        true,
+      );
     };
-    return { store, controller, press, drag };
+    return { store, controller, press, drop };
   }
 
   afterEach(() => {
@@ -1913,7 +1915,7 @@ describe('置入组件（P0 原型）', () => {
     }
   });
 
-  it('从组件面板拖到页面上：只接组件，放在松手的地方', () => {
+  it('从组件面板拖到页面上松手：组件以松手的点为中心放下；页面外面松手不放', () => {
     const calls: unknown[][] = [];
     const editor: DocumentEditor = {
       transformObjects: () => undefined,
@@ -1929,14 +1931,13 @@ describe('置入组件（P0 原型）', () => {
       redo: () => undefined,
       jumpHistory: () => undefined,
     };
-    const { controller, drag } = mount(editor);
+    const { controller, drop } = mount(editor);
     try {
-      expect(drag('dragover', 50, 60, 'x', 'text/plain').defaultPrevented).toBe(false);
-      expect(drag('dragover', 50, 60, 'text', COMPONENT_DRAG_TYPE).defaultPrevented).toBe(true);
-      drag('drop', 50, 60, 'seal', COMPONENT_DRAG_TYPE);
+      expect(drop('text', -40, 60)).toBe('outside');
       expect(calls).toEqual([]);
-      drag('drop', 50, 60, 'text', COMPONENT_DRAG_TYPE);
-      expect(calls).toEqual([[0, 'text', near({ x: 50, y: 60 })]]);
+      expect(drop('text', 100, 60)).toBe('placed');
+      // 左上角是松手的点减去框的一半
+      expect(calls).toEqual([[0, 'text', near({ x: 64, y: 42 })]]);
     } finally {
       controller.dispose();
     }
@@ -1968,7 +1969,7 @@ describe('置入组件（P0 原型）', () => {
   });
 
   it('引擎说放成了才记进组件面板的“最近使用”：点着放、拖进去、图片印章签名都算', () => {
-    const placed: (() => void)[] = [];
+    const placed: ((objectId: string) => void)[] = [];
     const editor = {
       transformObjects: () => undefined,
       readText: () => Promise.resolve(null),
@@ -1979,12 +1980,12 @@ describe('置入组件（P0 原型）', () => {
         if (args[4]) placed.push(args[4]);
       },
     } as unknown as DocumentEditor;
-    const { store, controller, press, drag } = mount(editor);
+    const { store, controller, press, drop } = mount(editor);
     const recent = () => store.getState().recentComponents;
     try {
       store.getState().setPlacing('code128');
       press(30, 40);
-      drag('drop', 50, 60, 'qr', COMPONENT_DRAG_TYPE);
+      drop('qr', 100, 60);
       store
         .getState()
         .setPlacing({ documentId: 'doc', file: new File(['png'], '章.png'), kind: 'seal' });
@@ -1992,10 +1993,10 @@ describe('置入组件（P0 原型）', () => {
       expect(placed).toHaveLength(3);
       // 引擎还没回话：什么也没记
       expect(recent()).toEqual([]);
-      placed[0]!();
+      placed[0]!('obj-1');
       expect(recent()).toEqual(['code128']);
       // 第二个没放成（引擎拒绝了）：不记
-      placed[2]!();
+      placed[2]!('obj-3');
       expect(recent()).toEqual(['seal', 'code128']);
     } finally {
       controller.dispose();

@@ -19,6 +19,8 @@ import type {
   CompPlaceResult,
   CompPlaceSeamSealParams,
   CompPlaceSeamSealResult,
+  CompPreview,
+  CompPreviewParams,
   CompSetFieldParams,
   CompSetTabOrderParams,
   CompUpdateParams,
@@ -584,6 +586,9 @@ interface PendingCalibration {
  */
 const PAGE_KIND_BATCH = 16;
 
+/** 要组件预览的像素密度（每 pt 几个像素），见 `comp.preview`。 */
+const PREVIEW_SCALE = 4;
+
 /** 排着队等识别的一页。手动要求的有 `done`，识别完了叫它。 */
 interface OcrJob {
   readonly document: EngineDocument;
@@ -729,6 +734,8 @@ export class EngineSession implements EditorHost {
   private fontList: Promise<readonly SystemFont[]> | null = null;
   /** 装进页面的内置字体；宿主给不了字体文件时没有 */
   private readonly builtinFonts: BuiltinFontLoader | null;
+  /** 问过的组件预览（`comp.preview`），按种类记着；日期组件默认写今天，按当天分开记 */
+  private readonly componentPreviews = new Map<string, Promise<CompPreview>>();
 
   readonly recovery?: RecoveryHost;
   /** 打开有密码的文档时问密码（见 {@link EditorHost.passwords}）。没给主进程命令时没有。 */
@@ -3116,6 +3123,23 @@ export class EngineSession implements EditorHost {
     }
   }
 
+  // ---------- 组件预览 ----------
+
+  /**
+   * 组件按默认参数生成的样子（见 {@link EditorHost.componentPreview}）：同一种同时只问一次，问到的记着，失败的不记。
+   */
+  componentPreview(kind: PlaceableComponent): Promise<CompPreview> {
+    const key = kind === 'date' ? `date@${localDay()}` : kind;
+    let preview = this.componentPreviews.get(key);
+    if (!preview) {
+      const params: CompPreviewParams = { type: kind, params: {}, scale: PREVIEW_SCALE };
+      preview = this.transport.request<CompPreview>(METHOD.COMP_PREVIEW, params);
+      this.componentPreviews.set(key, preview);
+      preview.catch(() => this.componentPreviews.delete(key));
+    }
+    return preview;
+  }
+
   // ---------- 修改 ----------
 
   /** 文档的修改入口。按 id 现找文档：文档关掉之后这些调用什么也不做。 */
@@ -3142,6 +3166,7 @@ export class EngineSession implements EditorHost {
         if (!document) feedback?.failed(t.host.cannotEdit);
         else this.insertShape(document, page, request, feedback, placed);
       },
+      settled: () => this.documents.get(id)?.queue ?? Promise.resolve(),
       placeSeamSeal: (request, feedback) =>
         on((document) => this.placeSeamSeal(document, request, feedback)),
       cropPage: (page, rect) => on((document) => this.cropPage(document, page, rect)),
@@ -3495,7 +3520,7 @@ export class EngineSession implements EditorHost {
     at: Point,
     values?: Partial<ComponentValues>,
     feedback?: EditFeedback,
-    placed?: () => void,
+    placed?: (objectId: string) => void,
   ): void {
     const page = document.pages[index];
     const back = page?.display && invertMatrix(page.display);
@@ -3523,9 +3548,10 @@ export class EngineSession implements EditorHost {
             return params;
           },
         );
-        this.selectPlacedObject(document, document.pages.indexOf(page), result.compId);
+        const now = document.pages.indexOf(page);
+        this.selectPlacedObject(document, now, result.compId);
         feedback?.done?.();
-        placed?.();
+        placed?.(objectId(now, result.compId));
       }),
       feedback,
       [index],
@@ -3538,7 +3564,7 @@ export class EngineSession implements EditorHost {
     file: File,
     at: Point,
     kind: ImageKind,
-    placed?: () => void,
+    placed?: (objectId: string) => void,
   ): void {
     const page = document.pages[index];
     if (!page) return;
@@ -3563,8 +3589,9 @@ export class EngineSession implements EditorHost {
             return params;
           },
         );
-        this.selectPlacedObject(document, document.pages.indexOf(page), result.compId);
-        placed?.();
+        const now = document.pages.indexOf(page);
+        this.selectPlacedObject(document, now, result.compId);
+        placed?.(objectId(now, result.compId));
       }),
       undefined,
       [index],
@@ -3580,7 +3607,7 @@ export class EngineSession implements EditorHost {
     index: number,
     request: ShapeRequest,
     feedback?: EditFeedback,
-    placed?: () => void,
+    placed?: (objectId: string) => void,
   ): void {
     const page = document.pages[index];
     const paint = (hex: string | null, original: OriginalColor | undefined) =>
@@ -3619,9 +3646,10 @@ export class EngineSession implements EditorHost {
             return params;
           },
         );
-        this.selectPlacedObject(document, document.pages.indexOf(page), result.compId);
+        const now = document.pages.indexOf(page);
+        this.selectPlacedObject(document, now, result.compId);
         feedback?.done?.();
-        placed?.();
+        placed?.(objectId(now, result.compId));
       }),
       feedback,
       [index],
@@ -5942,6 +5970,12 @@ function withCheckMessage(error: unknown): unknown {
   const message =
     typeof first === 'object' && first !== null && !Array.isArray(first) ? first.message : null;
   return typeof message === 'string' && message !== '' ? { ...error, message } : error;
+}
+
+/** 本机今天的日期，日期组件的预览按它分开记。 */
+function localDay(): string {
+  const now = new Date();
+  return `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()}`;
 }
 
 /**

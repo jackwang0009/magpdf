@@ -3995,6 +3995,22 @@ fn object_bounds(object: &PageObject<'_>, clips: &mut ClipBoxes) -> Option<Rect>
     set_clip::visible_part(object, full, clips).0
 }
 
+/// 页面上第 `z` 个对象在 `obj.list` 里报的包围盒（PDF 用户空间），和 [`Session::objects`] 走同一个 [`summary`]。
+/// 给不进会话的临时页用（组件预览，[`crate::component_preview`]）。
+pub(crate) fn listed_bounds(page: &Page<'_>, z: usize) -> Option<Rect> {
+    let metas = page_metas(page);
+    let groups = Groups::of(&metas);
+    let labels = Labels {
+        meta: metas.get(z)?,
+        groups: &groups,
+        layers: None,
+    };
+    let object = page.object(z)?;
+    let view = PageView::of(0, page);
+    let mut clips = ClipBoxes::default();
+    summary(ObjectId(0), z, &object, &view, true, &mut clips, labels).bounds
+}
+
 /// 有框文本的框在页面上的包围盒（转过时是四个角的外接矩形）。
 fn box_bounds(marks: BoxMarks, matrix: Matrix) -> Rect {
     let (left, right) = (marks.left, marks.left + marks.width);

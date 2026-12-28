@@ -3,7 +3,9 @@ import { Icon, IconButton } from '@magpdf/ui';
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { canvasRegistry } from '../../canvas/canvasController';
-import { COMPONENT_DRAG_TYPE, isPlaceable } from '../../document/components';
+import type { ImageDropTarget } from '../../canvas/canvasController';
+import { componentPreviewsOf } from '../../canvas/componentPreviews';
+import { isPlaceable } from '../../document/components';
 import type { ComponentCategory, RecentComponentId } from '../../document/componentUse';
 import { IMAGE_FILE_ACCEPT } from '../../document/imageFile';
 import type { ImageKind } from '../../document/types';
@@ -16,6 +18,7 @@ import { useShellCommands } from '../shellContext';
 import { ComponentCell, ComponentHoverProvider } from './ComponentHoverCard';
 import { ComponentPreview } from './ComponentPreview';
 import type { ComponentId } from './ComponentPreview';
+import { pressCard } from './componentCarry';
 import { componentMatches } from './componentSearch';
 import { PanelFrame, PanelSearch } from './PanelFrame';
 import { StampLibraryDialog } from './StampLibraryDialog';
@@ -66,8 +69,8 @@ export function ComponentsPanel() {
   const [query, setQuery] = useState('');
   const groupsOpen = useEditorStore((s) => s.componentGroupsOpen);
   const setGroupOpen = useEditorStore((s) => s.setComponentGroupOpen);
-  /** 正从面板往外拖着一个组件（拖放的开始、结束事件冒泡到这里） */
-  const [dragging, setDragging] = useState(false);
+  /** 正从面板往外拖着一个组件 */
+  const dragging = useEditorStore((s) => s.carrying !== null);
   const holding = useEditorStore((s) => s.placing !== null);
   const recent = useShownRecent(dragging);
   /** 图标条上点了哪个分类：展开以后滚到它那里 */
@@ -135,7 +138,7 @@ export function ComponentsPanel() {
         }
       >
         {mode !== 'expanded' ? <CollapsedHint /> : null}
-        <div ref={list} onDragStart={() => setDragging(true)} onDragEnd={() => setDragging(false)}>
+        <div ref={list}>
           {searching ? (
             found.length === 0 ? (
               <p className="mg-empty">{t.components.noMatch}</p>
@@ -205,11 +208,11 @@ function ShapeButton({ shape }: { readonly shape: 'line' | 'rect' }) {
       {(describedBy) => (
         <button
           type="button"
-          className={`mg-comp-item${active ? ' mg-on' : ''}`}
+          className={`mg-comp-item${enabled ? ' mg-comp-draggable' : ''}${active ? ' mg-on' : ''}`}
           aria-describedby={describedBy}
           disabled={!enabled}
           aria-pressed={active}
-          draggable={enabled}
+          onPointerDown={(event) => pressCard(event, editorStore, { type: 'shape', shape })}
           onClick={() => {
             const pick = () => {
               const state = editorStore.getState();
@@ -219,10 +222,6 @@ function ShapeButton({ shape }: { readonly shape: 'line' | 'rect' }) {
             };
             // 哪一页都画不上的不换到形状工具；不许修改的先要权限密码，输对了接着换
             if (mayAddSomewhere(editorStore, documentId, pick)) pick();
-          }}
-          onDragStart={(event) => {
-            event.dataTransfer.setData(COMPONENT_DRAG_TYPE, shape);
-            event.dataTransfer.effectAllowed = 'copy';
           }}
         >
           <ComponentPreview id={shape} />
@@ -238,8 +237,14 @@ function ComponentButton({ id }: { readonly id: ComponentId }) {
   const documentId = useEditorStore((s) => s.activeDocumentId);
   const placing = useEditorStore((s) => s.placing);
   const setPlacing = useEditorStore((s) => s.setPlacing);
+  const host = useEditorHost();
   const name = t.components.items[id];
   const kind = isPlaceable(id) ? id : null;
+  const previews = componentPreviewsOf(host);
+  // 停上去、焦点到了就去要预览，拖过去、点了再移到页上时一般已经回来了
+  const prefetch = () => {
+    if (kind) void previews.load(kind);
+  };
   const active = kind !== null && placing === kind;
   const hint = format(kind ? t.components.placeHint : t.components.notYet, { name });
   return (
@@ -247,11 +252,17 @@ function ComponentButton({ id }: { readonly id: ComponentId }) {
       {(describedBy) => (
         <button
           type="button"
-          className={`mg-comp-item${active ? ' mg-on' : ''}`}
+          className={`mg-comp-item${kind ? ' mg-comp-draggable' : ''}${active ? ' mg-on' : ''}`}
           aria-describedby={describedBy}
           disabled={!kind}
           aria-pressed={kind ? active : undefined}
-          draggable={kind !== null}
+          onPointerEnter={(event) => {
+            if (event.buttons === 0) prefetch();
+          }}
+          onFocus={prefetch}
+          onPointerDown={(event) => {
+            if (kind) pressCard(event, editorStore, { type: 'component', kind, previews });
+          }}
           onClick={() => {
             if (active) {
               setPlacing(null);
@@ -259,12 +270,6 @@ function ComponentButton({ id }: { readonly id: ComponentId }) {
             }
             const pick = () => setPlacing(kind);
             if (mayAddSomewhere(editorStore, documentId, pick)) pick();
-          }}
-          onDragStart={(event) => {
-            if (kind) {
-              event.dataTransfer.setData(COMPONENT_DRAG_TYPE, kind);
-              event.dataTransfer.effectAllowed = 'copy';
-            }
           }}
         >
           <ComponentPreview id={id} />
@@ -279,10 +284,6 @@ function isImageKind(id: ComponentId): id is ImageKind {
   return id === 'image' || id === 'seal' || id === 'signature';
 }
 
-/**
- * 图片、印章、签名：先挑一张 PNG 或 JPEG，再点页面放下。印章和签名按正片叠底盖上去。
- * 选好的图片只对当前这份文档有效。
- */
 function StampLibraryButton() {
   const host = useEditorHost();
   const library = host?.stampLibrary;
@@ -303,11 +304,17 @@ function StampLibraryButton() {
   );
 }
 
+/**
+ * 图片、印章、签名：先挑一张 PNG 或 JPEG，再点页面放下；或者拖到页面上，松手以后再挑，放在松手的地方。印章和签名按
+ * 正片叠底盖上去。选好的图片只对当前这份文档有效。
+ */
 function ImageButton({ kind }: { readonly kind: ImageKind }) {
   const host = useEditorHost();
   const documentId = useEditorStore((s) => s.activeDocumentId);
   const placing = useEditorStore((s) => s.placing);
   const input = useRef<HTMLInputElement>(null);
+  /** 拖到页上松了手、等着选的这张图放哪；点卡片选图时是 null */
+  const dropped = useRef<ImageDropTarget | null>(null);
   const name = t.components.items[kind];
   const hint = format(t.components.imageHint, { name });
   const enabled = Boolean(documentId && host?.documentEditor(documentId)?.placeImage);
@@ -316,17 +323,27 @@ function ImageButton({ kind }: { readonly kind: ImageKind }) {
     typeof placing !== 'string' &&
     placing.documentId === documentId &&
     placing.kind === kind;
+  const pickForDrop = (target: ImageDropTarget) => {
+    canvasRegistry.get(target.documentId)?.pickImageAt(target, () => {
+      dropped.current = target;
+      input.current?.click();
+    });
+  };
   return (
     <ComponentCell id={kind} hint={enabled ? hint : format(t.components.imageNeedsPdf, { name })}>
       {(describedBy) => (
         <>
           <button
             type="button"
-            className={`mg-comp-item${active ? ' mg-on' : ''}`}
+            className={`mg-comp-item${enabled ? ' mg-comp-draggable' : ''}${active ? ' mg-on' : ''}`}
             aria-describedby={describedBy}
             disabled={!enabled}
             aria-pressed={active}
+            onPointerDown={(event) =>
+              pressCard(event, editorStore, { type: 'image', kind, pick: pickForDrop })
+            }
             onClick={() => {
+              dropped.current = null;
               if (active) {
                 editorStore.getState().setPlacing(null);
                 return;
@@ -347,12 +364,18 @@ function ImageButton({ kind }: { readonly kind: ImageKind }) {
             onChange={(event) => {
               const file = event.currentTarget.files?.[0];
               event.currentTarget.value = '';
+              const target = dropped.current;
+              dropped.current = null;
               const state = editorStore.getState();
               if (!file || !documentId || state.activeDocumentId !== documentId || !enabled) return;
               if (file.size > MAX_IMAGE_FILE_BYTES) {
                 state.setStatusMessage(
                   format(t.components.imageTooLarge, { n: MAX_IMAGE_FILE_BYTES / (1024 * 1024) }),
                 );
+                return;
+              }
+              if (target) {
+                void canvasRegistry.get(target.documentId)?.placeCarriedImage(target, file);
                 return;
               }
               state.setPlacing({ documentId, file, kind });

@@ -22,6 +22,7 @@ use magpdf_engine::batch::{self, BatchError, BatchReport, SerialBatch};
 use magpdf_engine::builtin::{self, BuiltinError};
 use magpdf_engine::calibration::{self, CalibrationError, CalibrationPage};
 use magpdf_engine::component::{CheckboxOptions, ComponentKind, ComponentSpec, OwnedValue};
+use magpdf_engine::component_preview::{ComponentPreview, preview_component};
 use magpdf_engine::edit::{
     Change, Clipboard, Dissolved, EditError, FontRequest, History, HitMode, ImageCropView,
     LineText, ObjectId, ObjectStyle, ObjectSummary, ObjectText, OriginalData, Paint, PathStyle,
@@ -39,12 +40,12 @@ use magpdf_engine::save::{SaveError, write_replacing};
 use magpdf_engine::scan_page::PageKind;
 use magpdf_engine::split::{self, Detected};
 use magpdf_ipc::messages::{
-    BarcodeReadParams, BlendMode, BuiltinTemplate, CheckboxParams, Color, ComponentParamValue,
-    ComponentParams, DocInfo, DocPermissions, ExportFormat, ImageSource, MAX_BLANK_PAGES,
-    MAX_BLANK_SIDE_PT, ObjectColors, OverlayBasePage, PickedColor, PrintAnnotations, PrintCheck,
-    PrintLayoutCalibrationParams, PrintLayoutCheckParams, PrintLayoutPreviewParams, PrintPreview,
-    SaveMode, TemplateInspectParams, TemplatePreview, TextCheckNumbersParams, TransformLabel,
-    UsedColor, WrongNumber,
+    BarcodeReadParams, BlendMode, BuiltinTemplate, CheckboxParams, Color, CompPreview,
+    ComponentParamValue, ComponentParams, DocInfo, DocPermissions, ExportFormat, ImageSource,
+    MAX_BLANK_PAGES, MAX_BLANK_SIDE_PT, ObjectColors, OverlayBasePage, PickedColor,
+    PrintAnnotations, PrintCheck, PrintLayoutCalibrationParams, PrintLayoutCheckParams,
+    PrintLayoutPreviewParams, PrintPreview, SaveMode, TemplateInspectParams, TemplatePreview,
+    TextCheckNumbersParams, TransformLabel, UsedColor, WrongNumber,
 };
 use magpdf_print::barcode::{Capture, CheckError, Inspection, capture, check_page};
 use magpdf_print::layout::{Layout, LayoutError, LayoutInput, layout};
@@ -94,6 +95,21 @@ fn patch_extra(
         current.insert(key, value);
     }
     current
+}
+
+/// 要新生成一个组件（`comp.place`、`comp.preview`）时的参数：没给的用这种组件的默认值。
+fn new_component(kind: ComponentKind, params: ComponentParams) -> ComponentSpec {
+    ComponentSpec {
+        kind,
+        content: params.content.unwrap_or_else(|| kind.default_content()),
+        size: params.size.unwrap_or_else(|| kind.default_size()),
+        ec_level: params.ec_level,
+        color: params.color,
+        border: params.border,
+        date_format: params.date_format,
+        checkbox: patch_checkbox(None, params.checkbox),
+        extra: patch_extra(BTreeMap::new(), params.extra),
+    }
 }
 
 /// PDFium 线程处理的错误。
@@ -543,6 +559,13 @@ pub enum Job {
         source: String,
         cut: BaseCut,
         reply: Reply<()>,
+    },
+    /// 组件放下去是什么样、占多大（`comp.preview`）：只在临时文档里生成、画成图，和打开着的文档没有关系。
+    ComponentPreview {
+        kind: ComponentKind,
+        params: ComponentParams,
+        scale: f32,
+        reply: Reply<ComponentPreview>,
     },
     /// 列出内置模板（做缩略图要现做文档，第一次之后用缓存的）。
     BuiltinTemplates {
@@ -1629,6 +1652,42 @@ impl EngineHandle {
         .await
     }
 
+    /// `comp.preview`：照 `comp.place` 的规矩生成一个组件，画成透明底的图。编 PNG 不占 PDFium 线程。
+    pub async fn component_preview(
+        &self,
+        kind: ComponentKind,
+        params: ComponentParams,
+        scale: f32,
+    ) -> std::result::Result<CompPreview, EngineError> {
+        let preview = self
+            .ask(|reply| Job::ComponentPreview {
+                kind,
+                params,
+                scale,
+                reply,
+            })
+            .await?;
+        let ComponentPreview {
+            left,
+            top,
+            width,
+            height,
+            bitmap,
+        } = preview;
+        let encoded = tokio::task::spawn_blocking(move || encode_png(&bitmap))
+            .await
+            .ok()
+            .flatten();
+        let png = encoded.ok_or_else(|| EngineError::Render("组件预览没有编成 PNG".to_owned()))?;
+        Ok(CompPreview {
+            left,
+            top,
+            width,
+            height,
+            png,
+        })
+    }
+
     /// 全部内置模板，按固定的先后。
     pub async fn builtin_templates(
         &self,
@@ -1954,6 +2013,16 @@ impl PdfiumState {
                 reply,
             } => {
                 let _ = reply.send(self.create_overlay(&path, &source, &cut));
+            }
+            Job::ComponentPreview {
+                kind,
+                params,
+                scale,
+                reply,
+            } => {
+                let spec = new_component(kind, params);
+                let _ = reply
+                    .send(preview_component(self.lib, &spec, scale).map_err(EngineError::from));
             }
             Job::BuiltinTemplates { reply } => {
                 let _ = reply.send(self.builtin_templates());
@@ -2985,17 +3054,7 @@ impl PdfiumState {
                 if !session.has_page(page_id as usize) {
                     return Err(EngineError::NoPage { doc_id, page_id });
                 }
-                let spec = ComponentSpec {
-                    kind,
-                    content: params.content.unwrap_or_else(|| kind.default_content()),
-                    size: params.size.unwrap_or_else(|| kind.default_size()),
-                    ec_level: params.ec_level,
-                    color: params.color,
-                    border: params.border,
-                    date_format: params.date_format,
-                    checkbox: patch_checkbox(None, params.checkbox),
-                    extra: patch_extra(BTreeMap::new(), params.extra),
-                };
+                let spec = new_component(kind, params);
                 session.place_component(page_id as usize, &spec, at)?.1
             }
             EditOp::PlaceImage {

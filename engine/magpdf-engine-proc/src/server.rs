@@ -34,17 +34,18 @@ use magpdf_ipc::frame::{self, Incoming};
 use magpdf_ipc::messages::{
     self, BenchEngineParams, Check, CheckSeverity, Color, ColorDocumentParams, ColorObjectsParams,
     ColorPickParams, ColorShowParams, ColorShown, ColorSpace, CompPlaceParams, CompPlaceResult,
-    CompSetFieldParams, CompSetTabOrderParams, CompUpdateParams, ComponentInfo, ComponentValues,
-    DocChanged, DocCloseParams, DocInfo, DocOpenParams, DocSaveParams, DocSaveResult, DocSaved,
-    DocSnapshot, DocSnapshotParams, EchoParams, EditDeleteParams, EditExplodeFormParams,
-    EditExplodeFormResult, EditInsertShapeParams, EditResult, EditSetStyleParams,
-    EditSetTextParams, EditSetTextResult, EditTransformEachParams, EditTransformParams,
-    EditZOrderParams, ErrorCode, ExtractPurpose, Fidelity, FidelityCheckParams, FidelityResult,
-    HelloParams, HelloResult, HistoryJumpParams, HistoryList, HistoryParams, JsonValue, LayerMode,
-    OBJ_LIST_MAX, ObjDetail, ObjDetailKind, ObjGetParams, ObjHitTestParams, ObjListParams,
-    PageChange, PageColors, PageInfo, PingParams, RenderTilesParams, RenderTilesResult, Request,
-    RequestId, Response, RoundtripParams, RoundtripResult, RpcError, SaveMode, StallParams,
-    StyleDetail, TextDetail, TileCoord, TileFetchParams, TileFetchResult, ZOrderOp, method,
+    CompPreviewParams, CompSetFieldParams, CompSetTabOrderParams, CompUpdateParams, ComponentInfo,
+    ComponentValues, DocChanged, DocCloseParams, DocInfo, DocOpenParams, DocSaveParams,
+    DocSaveResult, DocSaved, DocSnapshot, DocSnapshotParams, EchoParams, EditDeleteParams,
+    EditExplodeFormParams, EditExplodeFormResult, EditInsertShapeParams, EditResult,
+    EditSetStyleParams, EditSetTextParams, EditSetTextResult, EditTransformEachParams,
+    EditTransformParams, EditZOrderParams, ErrorCode, ExtractPurpose, Fidelity,
+    FidelityCheckParams, FidelityResult, HelloParams, HelloResult, HistoryJumpParams, HistoryList,
+    HistoryParams, JsonValue, LayerMode, OBJ_LIST_MAX, ObjDetail, ObjDetailKind, ObjGetParams,
+    ObjHitTestParams, ObjListParams, PageChange, PageColors, PageInfo, PingParams,
+    RenderTilesParams, RenderTilesResult, Request, RequestId, Response, RoundtripParams,
+    RoundtripResult, RpcError, SaveMode, StallParams, StyleDetail, TextDetail, TileCoord,
+    TileFetchParams, TileFetchResult, ZOrderOp, method,
 };
 use magpdf_ipc::shm::{self, Layout, MappedRegion};
 use magpdf_ipc::{PROTOCOL_VERSION, pipe, pump};
@@ -1621,11 +1622,7 @@ async fn handle_request(
         }
         method::COMP_PLACE => {
             let p: CompPlaceParams = decode(params)?;
-            let Some(kind) = ComponentKind::parse(&p.kind) else {
-                return Err(
-                    ErrorCode::InvalidArgument.error_with(format!("不认识组件类型 {}", p.kind))
-                );
-            };
+            let kind = component_kind(&p.kind)?;
             let op = EditOp::PlaceComponent {
                 page_id: p.page_id,
                 kind,
@@ -1634,6 +1631,15 @@ async fn handle_request(
             };
             let change = run_edit(engine, p.doc_id, Some(p.base_version), op, out).await?;
             place_response(id, &change)
+        }
+        method::COMP_PREVIEW => {
+            let p: CompPreviewParams = decode(params)?;
+            let preview = engine
+                .engine
+                .component_preview(component_kind(&p.kind)?, p.params, p.scale)
+                .await
+                .map_err(map_engine_error)?;
+            Ok(Some(frame::response_ok(id, &preview)))
         }
         method::COMP_PLACE_IMAGE => {
             let p: messages::CompPlaceImageParams = decode(params)?;
@@ -2134,6 +2140,12 @@ fn decode<T: serde::de::DeserializeOwned>(
         .map_err(|e| ErrorCode::InvalidArgument.error_with(format!("参数不合法：{e}")))?;
     serde_json::from_value(value)
         .map_err(|e| ErrorCode::InvalidArgument.error_with(format!("参数不合法：{e}")))
+}
+
+/// 请求里的组件类型认成种类（`comp.place`、`comp.preview`）。
+fn component_kind(name: &str) -> std::result::Result<ComponentKind, RpcError> {
+    ComponentKind::parse(name)
+        .ok_or_else(|| ErrorCode::InvalidArgument.error_with(format!("不认识组件类型 {name}")))
 }
 
 /// 图片的 Base64 解成字节，大小限制在这里查（`comp.placeImage` 和 `comp.placeSeamSeal` 一样）。

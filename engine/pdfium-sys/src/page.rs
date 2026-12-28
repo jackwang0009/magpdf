@@ -231,6 +231,15 @@ impl<'doc> Page<'doc> {
         rect
     }
 
+    /// 改页面的 MediaBox（页面字典的 `/MediaBox`）。没有 CropBox 时之后 [`Page::bounding_box`] 就是它，
+    /// [`Page::width`]、[`Page::height`] 跟着变；内容不动。
+    pub fn set_media_box(&self, rect: Rect) {
+        // SAFETY: handle 有效；PDFium 改页面字典的 /MediaBox，并按它更新页面尺寸。
+        unsafe {
+            raw::FPDFPage_SetMediaBox(self.handle, rect.left, rect.bottom, rect.right, rect.top)
+        }
+    }
+
     /// 改页面的 CropBox（页面字典的 `/CropBox`）。之后 [`Page::bounding_box`] 是它和 MediaBox 的交集，
     /// [`Page::width`]、[`Page::height`] 跟着变；内容不动。
     pub fn set_crop_box(&self, rect: Rect) {

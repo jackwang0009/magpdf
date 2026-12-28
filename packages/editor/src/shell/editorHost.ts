@@ -2,6 +2,7 @@ import { createContext, useContext } from 'react';
 import type {
   AboutInfo,
   BatchCheckResult,
+  CompPreview,
   DiagnosticsExportResult,
   DiagnosticsPreview,
   ExportFormat,
@@ -21,6 +22,7 @@ import type {
   SplitMargins,
 } from '@magpdf/protocol';
 import type { TileProvider } from '../canvas/tileProvider';
+import type { PlaceableComponent } from '../document/components';
 import type { DocumentEditor } from '../document/documentEditor';
 import type { OcrLanguage } from '../document/ocr';
 import type { ImageKind } from '../document/types';
@@ -73,6 +75,11 @@ export interface EditorHost {
   tileProvider(documentId: string): TileProvider | undefined;
   /** 某份文档的修改入口。不是宿主打开的文档返回 undefined，修改直接落在 store 的快照上。 */
   documentEditor(documentId: string): DocumentEditor | undefined;
+  /**
+   * 一种组件按默认参数生成的样子（`comp.preview`），拖着往页上放、点了卡片等着放时画出来。和文档没关系；同一种
+   * 同时只问一次，问到的记着（日期按当天分开记），失败的不记。宿主没有这一项时按模拟文档画空框。
+   */
+  componentPreview?(kind: PlaceableComponent): Promise<CompPreview>;
   /** 等待这份文档已提交的修改完成，关闭前用它核对未保存状态。 */
   waitForEdits?(documentId: string): Promise<void>;
   /**

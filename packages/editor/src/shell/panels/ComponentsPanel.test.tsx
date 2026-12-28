@@ -6,7 +6,6 @@ import { MAX_IMAGE_FILE_BYTES } from '@magpdf/protocol';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { canvasRegistry } from '../../canvas/canvasController';
 import type { CanvasController } from '../../canvas/canvasController';
-import { COMPONENT_DRAG_TYPE } from '../../document/components';
 import type { RecentComponentId } from '../../document/componentUse';
 import type { DocumentEditor } from '../../document/documentEditor';
 import { format, t } from '../../i18n';
@@ -31,6 +30,8 @@ beforeAll(() => {
   HTMLDialogElement.prototype.close ??= function (this: HTMLDialogElement) {
     this.open = false;
   };
+  // jsdom 没有按坐标找元素（拖着时找指针底下是什么）
+  document.elementFromPoint ??= () => document.body;
 });
 
 let root: Root | null = null;
@@ -49,6 +50,13 @@ afterEach(() => {
   if (editorStore.getState().documents['comp-doc'])
     editorStore.getState().closeDocument('comp-doc');
 });
+
+/** jsdom 没有 PointerEvent 的坐标：用 MouseEvent 派同名的事件。 */
+function pointer(target: EventTarget, type: string, x: number, y: number): void {
+  const buttons = type === 'pointerup' ? 0 : 1;
+  const init = { clientX: x, clientY: y, button: 0, buttons, bubbles: true, cancelable: true };
+  act(() => void target.dispatchEvent(new MouseEvent(type, init)));
+}
 
 function render(): HTMLDivElement {
   container = document.createElement('div');
@@ -227,17 +235,17 @@ describe('组件面板', () => {
     );
   });
 
-  it('拖出去的时候带上组件种类', () => {
+  it('按住卡片挪过几像素就拖起来，记下拿着的是哪一种；松手就放开（不用浏览器自带的拖放）', () => {
     const view = render();
     const [text] = items(view, t.components.items.text);
-    expect(text!.draggable).toBe(true);
-    const data = new Map<string, string>();
-    const event = new Event('dragstart', { bubbles: true });
-    Object.defineProperty(event, 'dataTransfer', {
-      value: { setData: (k: string, v: string) => data.set(k, v), effectAllowed: '' },
-    });
-    act(() => text!.dispatchEvent(event));
-    expect(data.get(COMPONENT_DRAG_TYPE)).toBe('text');
+    expect(text!.draggable).toBe(false);
+    expect(text!.classList.contains('mg-comp-draggable')).toBe(true);
+    pointer(text!, 'pointerdown', 10, 10);
+    pointer(window, 'pointermove', 40, 10);
+    expect(editorStore.getState().carrying).toBe('text');
+    pointer(window, 'pointerup', 40, 10);
+    expect(editorStore.getState().carrying).toBeNull();
+    expect(editorStore.getState().statusMessage?.text).toBe(t.components.notDropped);
   });
 });
 
@@ -362,18 +370,11 @@ describe('组件面板：最近使用', () => {
     const view = render();
     used('text', 'date');
     const [button] = items(view, names.code128);
-    const data = new Map<string, string>();
-    const drag = (type: 'dragstart' | 'dragend') => {
-      const event = new Event(type, { bubbles: true });
-      Object.defineProperty(event, 'dataTransfer', {
-        value: { setData: (k: string, v: string) => data.set(k, v), effectAllowed: '' },
-      });
-      act(() => button!.dispatchEvent(event));
-    };
-    drag('dragstart');
+    pointer(button!, 'pointerdown', 10, 10);
+    pointer(window, 'pointermove', 40, 10);
     used('code128');
     expect(recent(view)).toEqual([names.date, names.text]);
-    drag('dragend');
+    pointer(window, 'pointerup', 40, 10);
     expect(recent(view)).toEqual([names.code128, names.date, names.text]);
   });
 
@@ -464,7 +465,7 @@ describe('组件面板：骑缝章', () => {
     const [button] = items(stampGroup, name);
     expect(button!.querySelector('svg.mg-comp-preview')).not.toBeNull();
     // 不是拖出去放的组件
-    expect(button!.draggable).toBe(false);
+    expect(button!.classList.contains('mg-comp-draggable')).toBe(false);
   });
 
   it('没有打开 PDF，或者文档不是引擎打开的（修改入口不会盖骑缝章）：不能点，提示里说明原因', () => {

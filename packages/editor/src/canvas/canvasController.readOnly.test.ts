@@ -1,17 +1,14 @@
 // @vitest-environment jsdom
 // 连添加内容都不行的页在画布上：画、放、拖、复制的每个入口都不开始，状态栏说引擎给的原因，光标是禁止的样子。
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import {
-  COMPONENT_DEFAULTS,
-  COMPONENT_DRAG_TYPE,
-  mockComponentObject,
-} from '../document/components';
+import { COMPONENT_DEFAULTS, mockComponentObject } from '../document/components';
 import type { DocumentEditor } from '../document/documentEditor';
 import type { PageObject, PageSnapshot } from '../document/types';
 import { format, t } from '../i18n';
 import { createEditorStore } from '../store/editorStore';
 import { cssPxPerPt } from '../view/viewState';
 import { CanvasController } from './canvasController';
+import type { CarriedThing } from './canvasController';
 import { GlTileRenderer } from './glRenderer';
 
 const REASON = '这一页的内容组借用页面的资源，改了会变样，暂时改不了';
@@ -132,22 +129,38 @@ function mount(objects: readonly PageObject[] = [original, added]) {
     pointer('pointerdown', index, x, y);
     pointer('pointerup', index, x, y);
   };
-  /** 从组件面板拖到这一点：`dragover` 或 `drop`，返回这次的 `dataTransfer` */
-  const carry = (type: 'dragover' | 'drop', kind: string, index: number) => {
-    const event = new MouseEvent(type, {
-      ...client(index, 50, 100),
-      bubbles: true,
-      cancelable: true,
-    });
-    const dataTransfer = { types: [COMPONENT_DRAG_TYPE], getData: () => kind, dropEffect: '' };
-    Object.defineProperty(event, 'dataTransfer', { value: dataTransfer });
-    overlay.dispatchEvent(event);
-    return dataTransfer;
+  /** 组件面板拿着矩形或者文本组件（见 `componentCarry`） */
+  const thing = (kind: 'rect' | 'text'): CarriedThing => {
+    if (kind === 'rect') return { type: 'shape', shape: 'rect' };
+    const graphic = { left: 0, top: 0, width: 40, height: 20, image: null };
+    return { type: 'component', kind, graphic, loading: Promise.resolve(graphic) };
   };
+  const at = (index: number) => {
+    const { clientX, clientY } = client(index, 50, 100);
+    return { x: clientX, y: clientY };
+  };
+  /** 拿着它挪到这一页上 */
+  const move = (kind: 'rect' | 'text', index: number) =>
+    controller.carryMove(thing(kind), at(index), false);
+  /** 在这一页上松手 */
+  const drop = (kind: 'rect' | 'text', index: number) =>
+    controller.carryDrop(thing(kind), at(index), false);
   const status = () => store.getState().statusMessage;
   const clear = () => store.getState().setStatusMessage(null);
   const cursor = () => overlay.style.cursor;
-  return { controller, store, editor, container, pointer, click, carry, status, clear, cursor };
+  return {
+    controller,
+    store,
+    editor,
+    container,
+    pointer,
+    click,
+    move,
+    drop,
+    status,
+    clear,
+    cursor,
+  };
 }
 
 afterEach(() => {
@@ -181,22 +194,22 @@ describe('连添加都不行的页上画、放、拖', () => {
     }
   });
 
-  it('组件面板拖过来：不让放，放下也不加；能加的页照常', () => {
-    const { controller, editor, carry, status, clear } = mount();
+  it('组件面板拖过来：不让放，松手也不加；能加的页照常', () => {
+    const { controller, editor, move, drop, status, clear } = mount();
     try {
-      expect(carry('dragover', 'rect', 0).dropEffect).toBe('none');
+      expect(move('rect', 0)).toBe('blocked');
       expect(status()).toMatchObject({ text: BLOCKED, tone: 'warning' });
-      for (const kind of ['rect', 'text']) {
+      for (const kind of ['rect', 'text'] as const) {
         clear();
-        carry('drop', kind, 0);
+        expect(drop(kind, 0)).toBe('blocked');
         expect(status()?.text).toBe(BLOCKED);
       }
       expect(editor.insertShape).not.toHaveBeenCalled();
       expect(editor.placeComponent).not.toHaveBeenCalled();
 
-      expect(carry('dragover', 'rect', 1).dropEffect).toBe('copy');
-      carry('drop', 'rect', 1);
-      carry('drop', 'text', 1);
+      expect(move('rect', 1)).toBe('preview');
+      expect(drop('rect', 1)).toBe('placed');
+      expect(drop('text', 1)).toBe('placed');
       expect(editor.insertShape).toHaveBeenCalledTimes(1);
       expect(editor.placeComponent).toHaveBeenCalledTimes(1);
     } finally {
@@ -216,7 +229,7 @@ describe('连添加都不行的页上画、放、拖', () => {
         expect(status()).toMatchObject({ text: BLOCKED, tone: 'warning' });
         expect(store.getState().placing).toEqual(placing);
         pointer('pointermove', 1, 50, 100);
-        expect(cursor()).toBe('copy');
+        expect(cursor()).toBe('crosshair');
         click(1, 50, 100);
         expect(store.getState().placing).toBeNull();
       }

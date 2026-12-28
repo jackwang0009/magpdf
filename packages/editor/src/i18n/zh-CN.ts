@@ -305,7 +305,7 @@ export const zhCN = {
     /** 能用的组件的提示 */
     placeHint: '{name}：点一下再点页面放置，或者直接拖到页面上',
     /** 图片、印章、签名的提示 */
-    imageHint: '{name}：选择 PNG 或 JPEG 图片，再点页面放置',
+    imageHint: '{name}：点一下选 PNG 或 JPEG 图片再点页面放置，或者直接拖到页面上',
     imageNeedsPdf: '打开 PDF 后可置入{name}',
     imageTooLarge: '单张图片不能超过 {n} MiB',
     imageReadFailed: '无法读取所选图片',
@@ -323,6 +323,11 @@ export const zhCN = {
     noMatch: '没有对得上的组件',
     /** 正在放置时状态栏的提示 */
     placing: '点页面放置{name}，Esc 取消',
+    /** 从面板拖出来没放到页面上就松手了 */
+    notDropped: '没有放下：要拖到页面上',
+    /** 拖图片类拖得久了，浏览器不让直接弹选图框：松手处的按钮和状态栏的说明 */
+    chooseImage: '选择图片…',
+    chooseImageHint: '点页面上的“选择图片…”把图放在这里，Esc 取消',
   },
   /** 偏好设置（《交互设计》6.8） */
   preferences: {

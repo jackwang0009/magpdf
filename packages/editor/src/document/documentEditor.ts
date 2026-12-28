@@ -283,7 +283,7 @@ export interface DocumentEditor {
   /**
    * 置入组件，左上角放在 `at`（页面坐标，pt）。放好之后选中它。参数用默认值；`values` 里给了的项（文字工具新建
    * 文字时给内容、字号和不是默认值的样式）换掉默认值。给了 `feedback` 时引擎拒绝（比如选的字体不能用）由它说明。
-   * `placed` 只在放成了时调一次（组件面板记“最近使用”用的），不影响出错时谁来说明。
+   * `placed` 只在放成了时调一次，带着新对象的编号（组件面板记“最近使用”、画布收预览用的），不影响出错时谁来说明。
    */
   placeComponent(
     page: number,
@@ -291,12 +291,18 @@ export interface DocumentEditor {
     at: Point,
     values?: Partial<ComponentValues>,
     feedback?: EditFeedback,
-    placed?: () => void,
+    placed?: (objectId: string) => void,
   ): void;
   /**
    * 把用户选中的图片嵌到页面中，左上角放在 `at`。`kind` 不给时是普通图片。放成了调 `placed`。
    */
-  placeImage?(page: number, file: File, at: Point, kind?: ImageKind, placed?: () => void): void;
+  placeImage?(
+    page: number,
+    file: File,
+    at: Point,
+    kind?: ImageKind,
+    placed?: (objectId: string) => void,
+  ): void;
   /**
    * 在页面上画一个形状，画好之后选中它。画出来的是普通路径，不是组件。只能叠加内容的页上也能画。界面上不先改；
    * 引擎拒绝时给了 `feedback` 由它说明，没给由宿主弹框。画成了调 `placed`。
@@ -305,8 +311,10 @@ export interface DocumentEditor {
     page: number,
     request: ShapeRequest,
     feedback?: EditFeedback,
-    placed?: () => void,
+    placed?: (objectId: string) => void,
   ): void;
+  /** 到现在为止排着的修改都有了结果（做成了、没做成）时兑现：放下组件以后等它，没放成就收掉预览。 */
+  settled?(): Promise<void>;
   /**
    * 盖骑缝章：把印章切成 `pages.length` 条，每页盖一条，一条命令、撤销一步。盖好之后选中第一个页上的那一条。
    * 页面不先改，分片随页面的对象列表回来。引擎拒绝（页数太多、图片太小、印章伸出页面等）由 `feedback.failed`

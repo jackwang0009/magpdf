@@ -6,6 +6,7 @@ import './shell.css';
 import { editorStore } from '../store/editorStore';
 import type { EditorStore } from '../store/editorStore';
 import { TileCanvas } from '../canvas/TileCanvas';
+import { componentPreviewsOf } from '../canvas/componentPreviews';
 import { DocumentBanner } from './DocumentBanner';
 import { DocumentTab, DocumentsWatermark } from './DocumentTab';
 import { PanelTab } from './PanelTab';
@@ -55,6 +56,7 @@ function CanvasPanel(props: IDockviewPanelProps<{ documentId: string }>) {
   const documentId = props.params.documentId;
   const provider = host?.tileProvider(documentId);
   const editor = host?.documentEditor(documentId);
+  const previews = componentPreviewsOf(host);
   return (
     <div className="mg-doc-panel">
       <DocumentBanner documentId={documentId} />
@@ -63,6 +65,7 @@ function CanvasPanel(props: IDockviewPanelProps<{ documentId: string }>) {
         store={editorStore}
         {...(provider ? { provider } : {})}
         {...(editor ? { editor } : {})}
+        previews={previews}
       />
     </div>
   );

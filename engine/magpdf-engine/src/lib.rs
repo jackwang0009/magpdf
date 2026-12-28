@@ -10,6 +10,7 @@ pub mod calibration;
 mod checkbox;
 pub mod component;
 mod component_digest;
+pub mod component_preview;
 mod date_component;
 mod deleted_refs;
 pub mod edit;

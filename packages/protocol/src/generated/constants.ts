@@ -69,6 +69,7 @@ export const METHOD = {
   HISTORY_LIST: 'history.list',
   HISTORY_JUMP: 'history.jump',
   COMP_PLACE: 'comp.place',
+  COMP_PREVIEW: 'comp.preview',
   COMP_PLACE_IMAGE: 'comp.placeImage',
   COMP_PLACE_SEAM_SEAL: 'comp.placeSeamSeal',
   COMP_UPDATE: 'comp.update',

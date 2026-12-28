@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
 // 形状工具在画布上：按形状设置画、拖着时按 Shift 立刻生效、组件面板拖过来的按默认尺寸放。
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { COMPONENT_DRAG_TYPE } from '../document/components';
 import type { DocumentEditor, ShapeRequest } from '../document/documentEditor';
 import { mmToPt } from '../geometry';
 import { t } from '../i18n';
@@ -41,9 +40,14 @@ function mount(options: { readonly editable?: boolean } = {}) {
   });
   const shapes: [number, ShapeRequest][] = [];
   /** 每次画收到的“画成了”回调，和 `shapes` 一一对应；不记“最近使用”的形状是 undefined */
-  const placed: ((() => void) | undefined)[] = [];
+  const placed: (((objectId: string) => void) | undefined)[] = [];
   const editor = {
-    insertShape: (page: number, request: ShapeRequest, _feedback?: unknown, done?: () => void) => {
+    insertShape: (
+      page: number,
+      request: ShapeRequest,
+      _feedback?: unknown,
+      done?: (objectId: string) => void,
+    ) => {
       shapes.push([page, request]);
       placed.push(done);
     },
@@ -80,13 +84,10 @@ function mount(options: { readonly editable?: boolean } = {}) {
     pointer('pointermove', ...to);
     pointer('pointerup', ...to);
   };
-  /** 组件面板里拖过来放下 */
-  const drop = (kind: string, x: number, y: number) => {
-    const event = new MouseEvent('drop', { ...client(x, y), bubbles: true, cancelable: true });
-    Object.defineProperty(event, 'dataTransfer', {
-      value: { types: [COMPONENT_DRAG_TYPE], getData: () => kind },
-    });
-    overlay.dispatchEvent(event);
+  /** 组件面板拿着线条、矩形在这一点松手（见 `componentCarry`），不吸附 */
+  const drop = (shape: 'line' | 'rect', x: number, y: number) => {
+    const { clientX, clientY } = client(x, y);
+    controller.carryDrop({ type: 'shape', shape }, { x: clientX, y: clientY }, true);
   };
   return { controller, store, shapes, placed, drag, pointer, drop };
 }
@@ -146,20 +147,25 @@ describe('画布上的形状工具', () => {
     }
   });
 
-  it('组件面板拖过来的线条、矩形按默认尺寸画，和现在选的形状无关', () => {
+  it('组件面板拖过来的线条、矩形按默认尺寸画，中间在松手的点上，和现在选的形状无关', () => {
     const { controller, store, shapes, drop } = mount();
     try {
       store.getState().setShapeSettings({ shape: 'ellipse', lineWidth: 2 });
       drop('line', 100, 100);
       drop('rect', 100, 200);
       expect(shapes.map(([, request]) => request.shape)).toEqual(['line', 'rect']);
-      expectPoint(shapes[0]![1].to, 100 + mmToPt(30), 100);
+      expectPoint(shapes[0]![1].from, 100 - mmToPt(15), 100);
+      expectPoint(shapes[0]![1].to, 100 + mmToPt(15), 100);
       expect(shapes[0]![1]).toMatchObject({ fill: null, stroke: '#000000', lineWidth: 2 });
-      expectPoint(shapes[1]![1].from, 100, 200);
-      expectPoint(shapes[1]![1].to, 100 + mmToPt(30), 200 + mmToPt(20));
+      expectPoint(shapes[1]![1].from, 100 - mmToPt(15), 200 - mmToPt(10));
+      expectPoint(shapes[1]![1].to, 100 + mmToPt(15), 200 + mmToPt(10));
       // 页面外面放下的什么也不做
       drop('rect', -50, -50);
       expect(shapes).toHaveLength(2);
+      // 靠着页边松手：整个推进页内
+      drop('rect', 5, 5);
+      expectPoint(shapes[2]![1].from, 0, 0);
+      expectPoint(shapes[2]![1].to, mmToPt(30), mmToPt(20));
     } finally {
       controller.dispose();
     }
@@ -179,8 +185,8 @@ describe('画布上的形状工具', () => {
       drop('line', 100, 300);
       // 引擎还没说画成：先不记
       expect(store.getState().recentComponents).toEqual([]);
-      placed[2]!();
-      placed[3]!();
+      placed[2]!('obj-3');
+      placed[3]!('obj-4');
       expect(store.getState().recentComponents).toEqual(['line', 'rect']);
     } finally {
       controller.dispose();

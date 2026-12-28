@@ -330,6 +330,9 @@ names! {
         HISTORY_LIST = "history.list";
         HISTORY_JUMP = "history.jump";
         COMP_PLACE = "comp.place";
+        /// 不在《接口协议》第 6 节里：组件放下去是什么样、多大（从组件面板往页面上拖时的预览），参数见
+        /// [`CompPreviewParams`]，返回 [`CompPreview`]。只读，和哪份文档都没关系。
+        COMP_PREVIEW = "comp.preview";
         COMP_PLACE_IMAGE = "comp.placeImage";
         /// 不在《接口协议》第 6 节里：骑缝章（《组件参数定义》4.11）。
         COMP_PLACE_SEAM_SEAL = "comp.placeSeamSeal";
@@ -1678,6 +1681,41 @@ pub struct CompPlaceParams {
     pub params: ComponentParams,
     /// `[x, y]`，PDF 用户空间。
     pub at: [f32; 2],
+}
+
+/// `comp.preview` 的参数：照 `comp.place` 的规矩生成一个组件，只画成图，不放进任何文档。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct CompPreviewParams {
+    /// 组件类型，和 `comp.place` 的一样。
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// 和 `comp.place` 的一样，没给的用默认值。
+    pub params: ComponentParams,
+    /// 每 pt 画几个像素，在 [`COMP_PREVIEW_MIN_SCALE`] 和 [`COMP_PREVIEW_MAX_SCALE`] 之间。图的长边超过
+    /// [`COMP_PREVIEW_MAX_PIXELS`] 时引擎按比例少画一些，`width`、`height` 不受影响。
+    pub scale: f32,
+}
+
+/// `comp.preview` 的 `scale` 最小、最大是多少。
+pub const COMP_PREVIEW_MIN_SCALE: f32 = 0.5;
+pub const COMP_PREVIEW_MAX_SCALE: f32 = 16.0;
+/// `comp.preview` 画的图长边最多多少像素。
+pub const COMP_PREVIEW_MAX_PIXELS: u32 = 2048;
+
+/// `comp.preview` 的结果。坐标是页面显示出来的方向（y 向下、pt）：组件放在 `at` 时，占的是从
+/// `at + (left, top)` 开始、宽 `width`、高 `height` 的一块，和放下以后 `ObjectSummary` 的包围盒是同一块。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CompPreview {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+    /// 正好盖住这一块的图：PNG 的 Base64，没有画到的地方是透明的。
+    pub png: String,
 }
 
 /// `comp.placeImage` 的参数。at 为可见页面左上角坐标（y 向下、pt），data 为 PNG/JPEG 的 Base64。

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { base64Prefix, imageSizeOf, imageSizeOfBase64 } from './imageSize';
+import { base64Prefix, imageHeaderOf, imageSizeOf, imageSizeOfBase64 } from './imageSize';
 
 /** 字节转 Base64（测试用）；分段转字符，几 MiB 的数组也不会撑爆参数个数。 */
 function toBase64(bytes: readonly number[] | Uint8Array): string {
@@ -132,5 +132,78 @@ describe('图片文件头里的尺寸', () => {
     expect(imageSizeOfBase64(`${data}AA`)).toMatchObject({ width: 9, height: 7 });
     expect(base64Prefix('AQID')).toEqual(Uint8Array.from([1, 2, 3]));
     expect(base64Prefix('AQ')).toEqual(new Uint8Array());
+  });
+});
+
+/** PNG 的一个数据块（CRC 不查，填 0）。 */
+function chunk(tag: string, data: readonly number[]): number[] {
+  return [...u32(data.length), ...[...tag].map((c) => c.charCodeAt(0)), ...data, 0, 0, 0, 0];
+}
+
+/** 只有 IHDR、别的数据块和 IDAT 开头的 PNG。 */
+function pngWith(...chunks: number[][]): Uint8Array {
+  return Uint8Array.from([
+    ...PNG_SIGNATURE,
+    ...chunk('IHDR', [...u32(30), ...u32(20), 8, 6, 0, 0, 0]),
+    ...chunks.flat(),
+    ...chunk('IDAT', [0]),
+  ]);
+}
+
+/** EXIF 里只有方向一项的 TIFF 结构。 */
+function exif(orientation: number, little: boolean): number[] {
+  const short = (v: number) => (little ? [v & 255, v >>> 8] : [v >>> 8, v & 255]);
+  const long = (v: number) =>
+    little
+      ? [...short(v & 0xffff), ...short(v >>> 16)]
+      : [...short(v >>> 16), ...short(v & 0xffff)];
+  const mark = little ? [0x49, 0x49] : [0x4d, 0x4d];
+  return [
+    ...mark,
+    ...short(42),
+    ...long(8),
+    ...short(1),
+    ...short(0x0112),
+    ...short(3),
+    ...long(1),
+    ...short(orientation),
+    0,
+    0,
+    ...long(0),
+  ];
+}
+
+/** 带 JFIF 分辨率（单位 `unit`、密度 `density`）和可选 EXIF 的 JPEG。 */
+function jpegWith(unit: number, density: number, exifData?: number[]): Uint8Array {
+  const jfif = [0x4a, 0x46, 0x49, 0x46, 0, 1, 1, unit, ...u16(density), ...u16(density), 0, 0];
+  return Uint8Array.from([
+    0xff,
+    0xd8,
+    ...segment(0xe0, jfif),
+    ...(exifData ? segment(0xe1, [0x45, 0x78, 0x69, 0x66, 0, 0, ...exifData]) : []),
+    ...segment(0xc0, frame(30, 20)),
+    ...segment(0xda, [3, 1, 0, 2, 0x11, 3, 0x11, 0, 63, 0]),
+  ]);
+}
+
+describe('图片文件头里的分辨率和方向（拖到页上、点了再放时按引擎的规矩算放下多大）', () => {
+  it('PNG：pHYs 按米算换成 dpi，eXIf 给方向；都没有时是 null、1', () => {
+    const bare = imageHeaderOf(pngWith());
+    expect(bare).toMatchObject({ width: 30, height: 20, dpi: null, orientation: 1 });
+    const full = imageHeaderOf(
+      pngWith(chunk('pHYs', [...u32(11811), ...u32(11811), 1]), chunk('eXIf', exif(6, false))),
+    );
+    expect(full?.dpi?.x).toBeCloseTo(300, 1);
+    expect(full?.orientation).toBe(6);
+    // 单位 0 只是像素长宽比
+    expect(imageHeaderOf(pngWith(chunk('pHYs', [...u32(1), ...u32(1), 0])))?.dpi).toBeNull();
+  });
+
+  it('JPEG：JFIF 按英寸、按厘米；EXIF 方向两种字节序都认', () => {
+    expect(imageHeaderOf(jpegWith(1, 300))?.dpi).toEqual({ x: 300, y: 300 });
+    expect(imageHeaderOf(jpegWith(2, 118))?.dpi?.x).toBeCloseTo(299.72, 2);
+    expect(imageHeaderOf(jpegWith(0, 1))?.dpi).toBeNull();
+    expect(imageHeaderOf(jpegWith(1, 72, exif(8, true)))?.orientation).toBe(8);
+    expect(imageHeaderOf(jpegWith(1, 72, exif(3, false)))?.orientation).toBe(3);
   });
 });

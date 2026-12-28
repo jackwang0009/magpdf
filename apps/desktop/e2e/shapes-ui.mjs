@@ -298,10 +298,10 @@ try {
   assert.ok(near((await styleOf(page, rect.id)).lineWidth, 8, 0.02), '线宽没被拉变');
   await shot(page, 'wide');
 
-  // 6. 组件面板的“线条”拖到页面上：30 mm 的线，样子照形状工具现在的设置
+  // 6. 组件面板的“线条”拖到页面上：30 mm 的线，中心在松手处，样子照形状工具现在的设置
   const overlay = page.locator('.mg-canvas-overlay');
   const box = await overlay.boundingBox();
-  const dropAt = await pageToScreen(page, 40, 300);
+  const dropAt = await pageToScreen(page, 70, 300);
   await page
     .locator('.mg-comp-item', { has: page.locator('.mg-comp-name', { hasText: /^线条$/ }) })
     // 前面画过线条，“最近使用”里也有一个
@@ -310,7 +310,7 @@ try {
   await editSettled(page, 9, '拖进线条');
   const card = await newObject(page, '拖进来的线被选中', rect.id);
   assert.ok(
-    frames(card.bbox, [40, 300], [40 + 30 * MM, 300]),
+    frames(card.bbox, [70 - 15 * MM, 300], [70 + 15 * MM, 300]),
     `线条的位置：${JSON.stringify(card.bbox)}`,
   );
   assert.ok(near((await styleOf(page, card.id)).lineWidth, 4, 0.02));

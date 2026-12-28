@@ -2,11 +2,7 @@
 // 作者用权限密码限制了的文档在画布上：明确的动作弹密码框（记下要做的那一步），拖动、悬停不弹；只限制了一样时别的照常。
 import type { DocPermissions } from '@magpdf/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import {
-  COMPONENT_DEFAULTS,
-  COMPONENT_DRAG_TYPE,
-  mockComponentObject,
-} from '../document/components';
+import { COMPONENT_DEFAULTS, mockComponentObject } from '../document/components';
 import type { DocumentEditor } from '../document/documentEditor';
 import type { PageObject, PageSnapshot } from '../document/types';
 import { t } from '../i18n';
@@ -125,15 +121,10 @@ function mount(permissions: DocPermissions | undefined) {
     click(index, x, y);
     pointer('dblclick', index, x, y);
   };
-  const drop = (kind: string, index: number) => {
-    const event = new MouseEvent('drop', {
-      ...client(index, 50, 100),
-      bubbles: true,
-      cancelable: true,
-    });
-    const dataTransfer = { types: [COMPONENT_DRAG_TYPE], getData: () => kind, dropEffect: '' };
-    Object.defineProperty(event, 'dataTransfer', { value: dataTransfer });
-    overlay.dispatchEvent(event);
+  /** 组件面板拿着线条、矩形在这一页上松手（见 `componentCarry`） */
+  const drop = (shape: 'line' | 'rect', index: number) => {
+    const { clientX, clientY } = client(index, 50, 100);
+    return controller.carryDrop({ type: 'shape', shape }, { x: clientX, y: clientY }, false);
   };
   const request = () => store.getState().permissionRequest;
   /** 权限密码输对了：限制去掉，问的那一步接着做（和外壳一样） */
@@ -259,13 +250,16 @@ describe('不许修改的文档在画布上', () => {
     }
   });
 
-  it('选好组件点页面：弹密码框，输对了接着放在点的地方；拖过来只说原因', () => {
-    const { controller, store, editor, click, drop, request, unlock, status } = mount(NO_MODIFY);
+  it('选好组件点页面、从面板拖过来松手：都弹密码框，输对了接着放在点的地方', () => {
+    const { controller, store, editor, click, drop, request, unlock } = mount(NO_MODIFY);
     try {
-      drop('rect', 1);
-      expect(status()?.text).toBe(t.permission.modify);
-      expect(request()).toBeNull();
+      expect(drop('rect', 1)).toBe('placed');
+      expect(request()?.need).toBe('modify');
       expect(editor.insertShape).not.toHaveBeenCalled();
+      unlock();
+      expect(editor.insertShape).toHaveBeenCalledTimes(1);
+      expect(editor.insertShape.mock.calls[0]![0]).toBe(1);
+      store.getState().setProtection('doc', { permissions: NO_MODIFY });
 
       store.getState().setPlacing('text');
       click(1, 50, 100);

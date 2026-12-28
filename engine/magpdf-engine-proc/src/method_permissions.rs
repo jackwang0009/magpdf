@@ -30,6 +30,7 @@ pub(crate) fn needs(
         | method::OVERLAY_BASE_PAGE
         | method::PRINT_CALIBRATION
         | method::FONT_SYSTEM
+        | method::COMP_PREVIEW
         | method::OCR_CLEAR_CACHE
         | method::RENDER_CANCEL
         | method::TILE_FETCH

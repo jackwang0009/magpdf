@@ -37,6 +37,8 @@ import type {
   CompPlaceResult,
   CompPlaceSeamSealParams,
   CompPlaceSeamSealResult,
+  CompPreview,
+  CompPreviewParams,
   CompSetFieldParams,
   CompSetTabOrderParams,
   CompUpdateParams,
@@ -813,6 +815,8 @@ export class FakeEngine {
   eventFirst = true;
   /** 测试里设了它，`font.system` 就报这个错（读不到系统字体）；设回 null 恢复正常 */
   fontSystemError: RpcError | null = null;
+  /** 测试里设了它，`comp.preview` 就报这个错；设回 null 恢复正常 */
+  previewError: RpcError | null = null;
   /** `font.system` 返回的字体；要内置字体时换成 {@link FAKE_FONTS_WITH_BUILTIN} */
   fonts: readonly SystemFont[] = FAKE_FONTS;
   private readonly documents = new Map<number, FakeDocument>();
@@ -1019,6 +1023,11 @@ export class FakeEngine {
         return this.save(params as DocSaveParams);
       case METHOD.EDIT_INSERT_SHAPE:
         return this.insertShape(params as EditInsertShapeParams);
+      case METHOD.COMP_PREVIEW: {
+        if (this.previewError) throw this.previewError;
+        const { type } = params as CompPreviewParams;
+        return { left: 0, top: 0, width: 72, height: 36, png: btoa(type) } satisfies CompPreview;
+      }
       case METHOD.COMP_PLACE:
         return this.place(params as CompPlaceParams);
       case METHOD.COMP_PLACE_IMAGE:
