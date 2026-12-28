@@ -201,6 +201,19 @@ const glyphs = {
       <path d="M4 3.5h3v8H4zM9 6.5h3v5H9z" fill="currentColor" opacity=".75" />
     </>
   ),
+  /** 分布：两头两条线，中间一块离两边一样远 */
+  distributeHorizontal: (
+    <>
+      <path d="M2.5 2v12M13.5 2v12" stroke="currentColor" strokeWidth="1.2" />
+      <path d="M6 4.5h4v7H6z" fill="currentColor" opacity=".75" />
+    </>
+  ),
+  distributeVertical: (
+    <>
+      <path d="M2 2.5h12M2 13.5h12" stroke="currentColor" strokeWidth="1.2" />
+      <path d="M4.5 6h7v4h-7z" fill="currentColor" opacity=".75" />
+    </>
+  ),
   workspace: (
     <path d="M2.5 3.5h11v9h-11zM6.5 3.5v9" stroke="currentColor" strokeWidth="1.1" fill="none" />
   ),

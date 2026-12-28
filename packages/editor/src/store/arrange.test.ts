@@ -10,6 +10,7 @@ import { t } from '../i18n';
 import {
   alignReason,
   alignSelection,
+  alignTarget,
   arrangeUnits,
   distributeReason,
   distributeSelection,
@@ -139,14 +140,28 @@ describe('对齐', () => {
     expect(status()).toBe(t.transform.aligned);
   });
 
-  it('对齐到选区要两个、要在同一页；里面有锁定的就做不了', () => {
-    const { store, editor, changes, select, doc, status } = setup();
+  it('设的是对齐到选区、只选中一个：按页面对齐，设置不变；一个整组也只算一个', () => {
+    const { store, editor, changes, select, doc } = setup();
     select('p0-1');
-    expect(alignReason(doc(), 'selection')).toBe(t.transform.needTwo);
-    expect(alignReason(doc(), 'page')).toBeNull();
-    // 一个整组也只算一个
+    expect(alignReason(doc(), 'selection')).toBeNull();
+    expect(alignTarget(doc(), 'selection')).toBe('page');
+    alignSelection(store, 'doc', 'right', editor);
+    expect(offsets(changes[0]!.changes)).toEqual([{ ids: ['p0-1'], x: 370, y: 0 }]);
     select('p0-4', 'p0-5');
-    expect(alignReason(doc(), 'selection')).toBe(t.transform.needTwo);
+    expect(alignTarget(doc(), 'selection')).toBe('page');
+    alignSelection(store, 'doc', 'left', editor);
+    expect(offsets(changes[1]!.changes)).toEqual([{ ids: ['p0-4', 'p0-5'], x: -200, y: 0 }]);
+    // 进到组里面，两个成员各算各的，又是互相对齐
+    store.getState().setGroupScope('doc', { page: 0, ids: ['g'] });
+    select('p0-4', 'p0-5');
+    expect(alignTarget(doc(), 'selection')).toBe('selection');
+    expect(alignTarget(doc(), 'page')).toBe('page');
+    expect(store.getState().alignTo).toBe('selection');
+  });
+
+  it('对齐到选区要在同一页；里面有锁定的就做不了', () => {
+    const { store, editor, changes, select, doc, status } = setup();
+    expect(alignReason(doc(), 'selection')).toBe(t.transform.nothingSelected);
     select('p0-1', 'p1-1');
     expect(alignReason(doc(), 'selection')).toBe(t.transform.alignAcrossPages);
     select('p0-1', 'p0-8');

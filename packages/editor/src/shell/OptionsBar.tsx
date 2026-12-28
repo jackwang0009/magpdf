@@ -1,7 +1,7 @@
 import { Checkbox, Icon, IconButton, VerticalSeparator } from '@magpdf/ui';
 import type { FocusEvent, ReactNode, WheelEvent } from 'react';
 import { format, t } from '../i18n';
-import { alignReason, distributeReason } from '../store/arrange';
+import { alignReason, alignTarget, distributeReason } from '../store/arrange';
 import { activeDocument, useEditorStore } from '../store/editorStore';
 import type { DocumentState } from '../store/editorStore';
 import { documentRestriction } from '../store/pageAccess';
@@ -15,6 +15,7 @@ import { LengthField } from './LengthField';
 import { NewTextFontPicker } from './NewTextFontPicker';
 import { NumberField } from './NumberField';
 import { pageAbilities, selectedPages } from './pageActions';
+import { StyleToggle } from './panels/StyleFields';
 import { RatioLock } from './RatioLock';
 import { ShapeOptions } from './ShapeOptions';
 import { useShellCommands } from './shellContext';
@@ -25,9 +26,10 @@ import type { BoxAxis } from './useSelectionBox';
 
 /**
  * 选项栏：与工具栏同一行（36px，方案 8.2），内容随工具变化。
- * 选择工具显示框选方式、对齐和分布、选区的 X、Y、W、H（按偏好设置的单位，能改）；抓手、缩放显示缩放命令和比例；文字工具显示
- * 新建文字的字体和字号（和字符面板里新建文字的样式是同一份）；形状工具显示下一次画出来的样子；吸管显示吸到的颜色
- * 用到哪一样、上次吸到什么；裁剪工具显示怎么用和“取消裁剪”。自由变换中换成变换的那一套（《交互设计》2.2）。
+ * 选择工具显示框选方式、对齐（和对齐到哪）、分布、选区的 X、Y、W、H（按偏好设置的单位，能改）；抓手、缩放显示缩放
+ * 命令和比例；文字工具显示新建文字的字体和字号（和字符面板里新建文字的样式是同一份）；形状工具显示下一次画出来的样子；
+ * 吸管显示吸到的颜色用到哪一样、上次吸到什么；裁剪工具显示怎么用和“取消裁剪”。自由变换中换成变换的那一套（《交互设计》
+ * 2.2）。
  * 选择工具以外的工具，X、Y、W、H 选中了对象才在行尾出现；操作提示只在没选中时写。窄窗口里怎么放得下见 shell.css。
  */
 export function OptionsBar() {
@@ -208,30 +210,50 @@ const ALIGN_BUTTONS = [
 ] as const;
 
 const DISTRIBUTE_BUTTONS = [
-  ['object.distributeHorizontal', t.transform.distributeHorizontal],
-  ['object.distributeVertical', t.transform.distributeVertical],
+  ['object.distributeHorizontal', 'distributeHorizontal', t.transform.distributeHorizontal],
+  ['object.distributeVertical', 'distributeVertical', t.transform.distributeVertical],
 ] as const;
 
-/** 做不了时灰着、悬停写原因的按钮。 */
+const ALIGN_TARGETS = [
+  [
+    'selection',
+    'object.alignToSelection',
+    t.transform.alignToSelection,
+    t.transform.alignToSelectionShort,
+    t.transform.alignToSelectionHint,
+  ],
+  [
+    'page',
+    'object.alignToPage',
+    t.transform.alignToPage,
+    t.transform.alignToPageShort,
+    t.transform.alignToPageHint,
+  ],
+] as const;
+
+/** 做不了时灰着、悬停写原因的按钮；做得了、要多说一句时写在 `note`。 */
 function ReasonButton({
   className,
   label,
   reason,
+  note,
   onClick,
   children,
 }: {
   readonly className: string;
   readonly label: string;
   readonly reason: string | null;
+  readonly note?: string | null;
   readonly onClick: () => void;
   readonly children: ReactNode;
 }) {
+  const remark = reason ?? note;
   return (
     <button
       type="button"
       className={className}
       aria-label={label}
-      title={reason ? `${label}（${reason}）` : label}
+      title={remark ? `${label}（${remark}）` : label}
       disabled={reason !== null}
       onClick={onClick}
     >
@@ -240,12 +262,17 @@ function ReasonButton({
   );
 }
 
-/** 六个对齐、两个分布（《用户手册》5.2“对齐和分布”）；对齐到选区还是页面在菜单里选。 */
+/**
+ * 六个对齐、对齐到选区还是页面（和菜单里的两项是同一个设置）、两个分布（《用户手册》5.2“对齐和分布”）。
+ * 开关写的是设置，不跟着选中几个变；只选中一个时按页面对齐，写在按钮的悬停说明里。
+ */
 function ArrangeButtons({ doc }: { readonly doc: DocumentState | undefined }) {
   const commands = useShellCommands();
   const alignTo = useEditorStore((s) => s.alignTo);
   const align = alignReason(doc, alignTo);
   const distribute = distributeReason(doc);
+  const single =
+    doc && align === null && alignTarget(doc, alignTo) !== alignTo ? t.transform.alignSingle : null;
   const run = (command: CommandId) => () => commands.run(command);
   return (
     <span className="mg-option-field" role="group" aria-label={t.transform.alignMenu}>
@@ -255,20 +282,41 @@ function ArrangeButtons({ doc }: { readonly doc: DocumentState | undefined }) {
           className="mg-ibtn"
           label={label}
           reason={align}
+          note={single}
           onClick={run(command)}
         >
           <Icon name={icon} />
         </ReasonButton>
       ))}
-      {DISTRIBUTE_BUTTONS.map(([command, label]) => (
+      <span className="mg-option-field mg-align-to" role="group" aria-label={t.transform.alignTo}>
+        <span className="mg-option-label" aria-hidden>
+          {t.transform.alignTo}
+        </span>
+        {ALIGN_TARGETS.map(([target, command, label, short, hint]) => (
+          <StyleToggle
+            key={target}
+            label={label}
+            title={hint}
+            pressed={alignTo === target}
+            className="mg-role-button"
+            onToggle={run(command)}
+          >
+            {short}
+          </StyleToggle>
+        ))}
+      </span>
+      {DISTRIBUTE_BUTTONS.map(([command, icon, label]) => (
         <ReasonButton
           key={command}
-          className="mg-option-button"
+          className="mg-option-button mg-distribute"
           label={label}
           reason={distribute}
           onClick={run(command)}
         >
-          {label}
+          <span className="mg-label-full">{label}</span>
+          <span className="mg-label-short">
+            <Icon name={icon} />
+          </span>
         </ReasonButton>
       ))}
     </span>

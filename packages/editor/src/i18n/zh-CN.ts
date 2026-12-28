@@ -1646,7 +1646,14 @@ export const zhCN = {
     distributeVertical: '垂直分布',
     alignToSelection: '对齐到选区',
     alignToPage: '对齐到页面',
-    needTwo: '对齐到选区要选两个以上（一个编组算一个）',
+    /** 选项栏里的开关：对齐到 [选区] [页面] */
+    alignTo: '对齐到',
+    alignToSelectionShort: '选区',
+    alignToPageShort: '页面',
+    alignToSelectionHint: '对齐到选区：选中的几个对象互相对齐；只选中一个时按页面对齐',
+    alignToPageHint: '对齐到页面：按页面的边和中线对齐',
+    /** 只选中一个时，六个对齐按钮的悬停说明 */
+    alignSingle: '只选中一个，按页面对齐',
     needThree: '分布要选三个以上（一个编组算一个）',
     alignAcrossPages: '选中的对象在不同的页上，只能对齐到页面',
     distributeAcrossPages: '选中的对象在不同的页上，不能分布',

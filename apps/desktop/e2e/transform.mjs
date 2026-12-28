@@ -7,7 +7,7 @@
  *     Ctrl+Z 一步画面还原
  *   → 右键把标题“BILL OF LADING”水平翻转，撤销
  *   → 三个对象左对齐（再点一次说“已经对齐了”）、垂直分布，撤销
- *   → 一个对象对齐到页面（先是灰着、写原因，从菜单换成“对齐到页面”），撤销
+ *   → 只选中一个对象时按页面对齐（设的还是选区），再用选项栏的“页面”“选区”开关换、菜单里跟着变，撤销
  *   → 放一个 Code 128 条码：右键菜单和选项栏里翻转、斜切灰着；转 30° 以后宽高只能一起改
  *   → 选项栏里输入 X、`15+5` 这样的宽，撤销
  *   → 翻转标题，Ctrl+S 保存，关掉重开画面一样
@@ -380,16 +380,34 @@ try {
   // 5. 一个对象对齐到页面
   await click(page, BLOCK);
   await selected(page, 1);
-  assert.ok(await button(page, '左对齐').isDisabled(), '一个对象对齐到选区灰着');
+  const target = () =>
+    page.evaluate(() => {
+      const pressed = (label) =>
+        document.querySelector(`.mg-options [aria-label="${label}"]`).ariaPressed === 'true';
+      return {
+        setting: window.__magpdf.store.getState().alignTo,
+        selection: pressed('对齐到选区'),
+        page: pressed('对齐到页面'),
+      };
+    });
+  assert.deepEqual(await target(), { setting: 'selection', selection: true, page: false });
   assert.equal(
     await button(page, '左对齐').getAttribute('title'),
-    '左对齐（对齐到选区要选两个以上（一个编组算一个））',
+    '左对齐（只选中一个，按页面对齐）',
   );
-  await objectMenu(page, '对齐', '对齐到页面');
   await button(page, '左对齐').click();
+  await settled('只选中一个，左对齐');
+  assert.ok(near((await byId(page, blockId)).bbox.x, 0, 0.5), '只选中一个：靠到页面左边');
+  assert.equal((await target()).setting, 'selection', '设置没有跟着变');
+  await undo('只选中一个，左对齐');
+  await button(page, '对齐到页面').click();
+  assert.deepEqual(await target(), { setting: 'page', selection: false, page: true });
+  assert.equal(await button(page, '左对齐').getAttribute('title'), '左对齐');
+  await button(page, '顶对齐').click();
   await settled('对齐到页面');
-  assert.ok(near((await byId(page, blockId)).bbox.x, 0, 0.5), '靠到页面左边');
+  assert.ok(near((await byId(page, blockId)).bbox.y, 0, 0.5), '靠到页面顶上');
   await objectMenu(page, '对齐', '对齐到选区');
+  assert.deepEqual(await target(), { setting: 'selection', selection: true, page: false });
   await undo('对齐到页面');
 
   // 6. 条码：翻转、斜切灰着

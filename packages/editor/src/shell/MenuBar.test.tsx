@@ -1152,8 +1152,10 @@ describe('菜单栏：对象 → 变换、对齐', () => {
   it('对齐：做不了写原因；下面两项单选，记着现在对齐到哪', () => {
     const run: string[] = [];
     const view = open(engineHost, t.transform.alignMenu, run);
+    expect(state(view, t.options.alignLeft)).toEqual([true, t.transform.nothingSelected]);
+    // 只选中一个也能对齐（按页面），分布要三个
     select('r1');
-    expect(state(view, t.options.alignLeft)).toEqual([true, t.transform.needTwo]);
+    expect(item(view, t.options.alignLeft).disabled).toBe(false);
     select('r1', 'r2');
     expect(item(view, t.options.alignLeft).disabled).toBe(false);
     expect(state(view, t.transform.distributeHorizontal)).toEqual([true, t.transform.needThree]);

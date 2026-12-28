@@ -187,6 +187,39 @@ describe('选项栏：选择工具', () => {
     expect(button(t.options.alignLeft).disabled).toBe(false);
   });
 
+  it('只选中一个：对齐按钮能用，悬停说明写按页面对齐；几个时不写', () => {
+    openBoxes();
+    const { run } = renderShell();
+    select('r1');
+    expect(button(t.options.alignLeft).disabled).toBe(false);
+    expect(button(t.options.alignLeft).title).toBe(
+      `${t.options.alignLeft}（${t.transform.alignSingle}）`,
+    );
+    act(() => button(t.options.alignLeft).click());
+    expect(run).toHaveBeenLastCalledWith('object.alignLeft');
+    select('r1', 'r2');
+    expect(button(t.options.alignLeft).title).toBe(t.options.alignLeft);
+    // 设的就是页面，不用多说
+    act(() => editorStore.getState().setAlignTo('page'));
+    select('r1');
+    expect(button(t.options.alignLeft).title).toBe(t.options.alignLeft);
+  });
+
+  it('“对齐到”开关：写现在的设置、点了走菜单同一条命令；没选中、没开文档时也能换', () => {
+    const { run } = renderShell();
+    const [selection, page] = [t.transform.alignToSelection, t.transform.alignToPage];
+    const pressed = () => [selection, page].map((label) => button(label).ariaPressed);
+    expect(button(selection).textContent).toBe(t.transform.alignToSelectionShort);
+    expect(pressed()).toEqual(['true', 'false']);
+    expect(button(page).disabled).toBe(false);
+    act(() => button(page).click());
+    expect(run).toHaveBeenLastCalledWith('object.alignToPage');
+    act(() => editorStore.getState().setAlignTo('page'));
+    expect(pressed()).toEqual(['false', 'true']);
+    act(() => button(selection).click());
+    expect(run).toHaveBeenLastCalledWith('object.alignToSelection');
+  });
+
   it('选区的 X、Y、W、H 按 mm 显示、能写算式；锁着时宽高一起按比例变', () => {
     openBoxes();
     renderShell();

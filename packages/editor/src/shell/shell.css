@@ -341,7 +341,7 @@ textarea:focus {
   width: var(--mg-row-height);
   height: calc(var(--mg-row-height) - 2px);
 }
-/* 吸管的“用到填充 / 描边”：两个带字的开关 */
+/* 吸管的“用到填充 / 描边”、选择工具的“对齐到选区 / 页面”：两个带字的开关 */
 .mg-options .mg-role-button {
   width: auto;
   padding: 0 8px;
@@ -367,9 +367,13 @@ textarea:focus {
 .mg-paint > .mg-style-field {
   flex: 1;
 }
-/* 有长短两种写法的标签（圆角半径、圆角），平时写长的 */
+/* 有长短两种写法的标签（圆角半径、圆角；水平分布、图标），平时写长的 */
 .mg-label-short {
   display: none;
+}
+/* “对齐到”两个开关贴在一起，两边和对齐、分布按钮隔开一点 */
+.mg-align-to {
+  margin-inline: 4px;
 }
 
 /* 一档：窄于 102em（12 px 字时约 1560 px 以下的窗口）收窄间距、数值框、颜色框。数值框仍放得下“1234.56”和单位 */
@@ -448,14 +452,18 @@ textarea:focus {
     width: calc(var(--mg-row-height) - 4px);
   }
 }
-/* 三档：窄于 83em（12 px 字时约 1330 px 以下的窗口，比如 1280 的屏幕）。形状工具整条用小字号；1366 不用 */
+/* 三档：窄于 83em（12 px 字时约 1330 px 以下的窗口，比如 1280 的屏幕）。形状工具整条用小字号；1366 不用。
+   选择工具的“对齐到”三个字收起来，两个开关照样在（悬停写全） */
 @container (max-width: 83em) {
   .mg-options:has(.mg-shape-select) > * {
     font-size: var(--mg-font-size-small);
   }
+  .mg-options .mg-align-to > .mg-option-label {
+    display: none;
+  }
 }
-/* 四档：窄于 75em。12 px 字时只在 1280 以下的窗口碰得到（那里可以横着滚），主要给大字号用：都不写工具名；“填充”
-   “描边”收起来、描边的色块画成空心框（和工具栏末尾的一样）；形状工具里 X、Y、W 的单位省掉，H 后面照写 */
+/* 四档：窄于 75em。12 px 字时只在 1280 以下的窗口碰得到（那里可以横着滚），主要给大字号用：都不写工具名；两个分布
+   按钮换成图标；“填充”“描边”收起来、描边的色块画成空心框（和工具栏末尾的一样）；形状工具里 X、Y、W 的单位省掉，H 后面照写 */
 @container (max-width: 75em) {
   .mg-options > .mg-current-tool,
   .mg-options > .mg-current-tool + .mg-vsep {
@@ -466,6 +474,12 @@ textarea:focus {
   }
   .mg-options .mg-paint-field > .mg-option-label {
     display: none;
+  }
+  .mg-options .mg-distribute .mg-label-full {
+    display: none;
+  }
+  .mg-options .mg-distribute .mg-label-short {
+    display: block;
   }
   .mg-options .mg-stroke-field .mg-color-swatch {
     width: 8px;
@@ -479,6 +493,12 @@ textarea:focus {
   }
   .mg-options:has(.mg-shape-select) .mg-fields > .mg-option-number:not(:last-child) .mg-field-unit {
     display: none;
+  }
+}
+/* 分布换成图标以后，72em 以上（大字号、1366 的窗口）“对齐到”又放得下了，写回来 */
+@container (min-width: 72em) and (max-width: 75em) {
+  .mg-options .mg-align-to > .mg-option-label {
+    display: inline;
   }
 }
 

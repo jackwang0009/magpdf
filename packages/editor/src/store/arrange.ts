@@ -65,15 +65,20 @@ export function arrangeUnits(doc: DocumentState): readonly ArrangeUnit[] {
 const acrossPages = (units: readonly ArrangeUnit[]) =>
   units.some((unit) => unit.page !== units[0]!.page);
 
-/** 对齐为什么做不了；能做是 null。 */
+/**
+ * 这一次真正对齐到哪：设的是选区、可只选中一个单位时，没有别的可对，按页面。能对齐时才有意义（`alignReason` 是 null）。
+ */
+export function alignTarget(doc: DocumentState, alignTo: AlignTo): AlignTo {
+  return alignTo === 'selection' && arrangeUnits(doc).length >= 2 ? 'selection' : 'page';
+}
+
+/** 对齐为什么做不了；能做是 null。只选中一个也能做（`alignTarget`）。 */
 export function alignReason(doc: DocumentState | undefined, alignTo: AlignTo): string | null {
   if (!doc || doc.selection.length === 0) return t.transform.nothingSelected;
   const locked = moveReason(doc, doc.selection);
   if (locked) return locked;
   if (alignTo === 'page') return null;
-  const units = arrangeUnits(doc);
-  if (acrossPages(units)) return t.transform.alignAcrossPages;
-  return units.length < 2 ? t.transform.needTwo : null;
+  return acrossPages(arrangeUnits(doc)) ? t.transform.alignAcrossPages : null;
 }
 
 /** 分布为什么做不了；能做是 null。 */
@@ -130,7 +135,7 @@ function applyOffsets(
   state.arrangeObjects(documentId, byId, format(label, { n: byId.size }));
 }
 
-/** 六个方向的对齐。对齐到页面时各页按各页显示出来的可见区域。 */
+/** 六个方向的对齐。对齐到页面（只选中一个时总是）时各页按各页显示出来的可见区域。 */
 export function alignSelection(
   store: EditorStore,
   documentId: string,
@@ -148,7 +153,7 @@ export function alignSelection(
   const units = arrangeUnits(doc);
   const rects = units.map((unit) => unit.rect);
   let offsets: Point[];
-  if (state.alignTo === 'page') {
+  if (alignTarget(doc, state.alignTo) === 'page') {
     offsets = units.map((unit) => {
       const page = doc.snapshot.pages[unit.page]!;
       const area = { x: 0, y: 0, width: page.width, height: page.height };
