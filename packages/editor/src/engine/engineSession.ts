@@ -148,9 +148,10 @@ import { matchPdfFont, stripSubsetPrefix } from '../document/fontMatch';
 import { newlyOverflowing, overflowStatus } from '../document/textBox';
 import { substitutedSentence } from '../document/textStyle';
 import { imageFileData } from '../document/imageFile';
-import { imageSizeOfBase64 } from '../document/imageSize';
+import { imageHeaderOfBase64 } from '../document/imageSize';
 import { componentTitle, isPlaceable } from '../document/components';
 import type { ComponentValues, PlaceableComponent } from '../document/components';
+import { centeredImage } from '../document/carryPlacement';
 import { rgbToHex, swatchColor, wireColor } from '../document/colors';
 import type {
   AppColor,
@@ -207,7 +208,7 @@ import type {
   PageObject,
   PageSnapshot,
 } from '../document/types';
-import type { Point, Rect, Size } from '../geometry';
+import type { Point, Rect } from '../geometry';
 import { format, t } from '../i18n';
 import {
   AUTO_CHECK_MAX_PAGES,
@@ -4802,8 +4803,8 @@ export class EngineSession implements EditorHost {
   }
 
   /**
-   * 系统剪贴板里别处来的图片：当图片置入。`comp.placeImage` 要左上角，按引擎算大小的办法估一个宽高（没写分辨率的
-   * 按 150 dpi，比页面大的缩进页里），让图的中心落在 `center`、整张不出页面。
+   * 系统剪贴板里别处来的图片：当图片置入。`comp.placeImage` 要左上角，按引擎算大小的规矩从文件头算出宽高，让图的
+   * 中心落在 `center`、整张不出页面。
    */
   private pasteImage(
     document: EngineDocument,
@@ -4823,7 +4824,9 @@ export class EngineSession implements EditorHost {
       [],
       this.explicitly(document, async () => {
         const data = await imageFileData(file);
-        const at = imageTopLeft(center, data, size);
+        // 读不出文件头时左上角就放在给的那一点
+        const header = imageHeaderOfBase64(data);
+        const at = header ? centeredImage(header, 'image', center, size) : center;
         const result = await this.command<CompPlaceResult>(
           document,
           METHOD.COMP_PLACE_IMAGE,
@@ -5976,24 +5979,6 @@ function withCheckMessage(error: unknown): unknown {
 function localDay(): string {
   const now = new Date();
   return `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()}`;
-}
-
-/**
- * 粘贴图片时 `comp.placeImage` 要的左上角（页面坐标）：按引擎算大小的办法估出宽高（没写分辨率的按 150 dpi，
- * 比页面大的缩进页里），让图的中心落在 `center`、整张不出页面。读不出像素尺寸时左上角就放在 `center`。
- */
-function imageTopLeft(center: Point, data: string, page: Size): Point {
-  const pixels = imageSizeOfBase64(data);
-  if (!pixels) return center;
-  const natural = { width: (pixels.width * 72) / 150, height: (pixels.height * 72) / 150 };
-  const scale = Math.min(1, page.width / natural.width, page.height / natural.height);
-  const width = natural.width * scale;
-  const height = natural.height * scale;
-  const clamp = (value: number, max: number) => Math.min(Math.max(value, 0), Math.max(max, 0));
-  return {
-    x: clamp(center.x - width / 2, page.width - width),
-    y: clamp(center.y - height / 2, page.height - height),
-  };
 }
 
 /** 引擎的对象摘要换成界面的对象：包围盒从 PDF 用户空间换到页面坐标。 */

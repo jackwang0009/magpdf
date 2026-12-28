@@ -178,3 +178,9 @@ export function imageSizeOfBase64(data: string): ImageSize | null {
   const bytes = base64Prefix(data);
   return bytes ? imageSizeOf(bytes) : null;
 }
+
+/** 同 {@link imageHeaderOf}，从图片的 Base64 读。 */
+export function imageHeaderOfBase64(data: string): ImageHeader | null {
+  const bytes = base64Prefix(data);
+  return bytes ? imageHeaderOf(bytes) : null;
+}

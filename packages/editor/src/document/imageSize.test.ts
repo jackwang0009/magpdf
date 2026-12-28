@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { base64Prefix, imageHeaderOf, imageSizeOf, imageSizeOfBase64 } from './imageSize';
+import {
+  base64Prefix,
+  imageHeaderOf,
+  imageHeaderOfBase64,
+  imageSizeOf,
+  imageSizeOfBase64,
+} from './imageSize';
 
 /** 字节转 Base64（测试用）；分段转字符，几 MiB 的数组也不会撑爆参数个数。 */
 function toBase64(bytes: readonly number[] | Uint8Array): string {
@@ -111,6 +117,13 @@ describe('图片文件头里的尺寸', () => {
       format: 'png',
       width: 200,
       height: 100,
+    });
+    expect(imageHeaderOfBase64(toBase64(png(200, 100)))).toEqual({
+      format: 'png',
+      width: 200,
+      height: 100,
+      dpi: null,
+      orientation: 1,
     });
     expect(imageSizeOfBase64(toBase64(jpeg(8, 9)))).toMatchObject({ width: 8, height: 9 });
     expect(imageSizeOfBase64('***')).toBeNull();

@@ -209,4 +209,20 @@ describe('EngineSession：复制、粘贴', () => {
     expect(done).toHaveBeenCalled();
     expect(selection('engine-2')).toEqual(ids('engine-2', 0));
   });
+
+  it('粘贴的图片写了分辨率：按它算大小，中心还在给的地方', async () => {
+    const { engine, editor } = await attached();
+    // 300×150 的 PNG，pHYs 写每米 11811 个像素（300 dpi）：72×36 pt
+    const header = [
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 1,
+      44, 0, 0, 0, 150, 8, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0x70, 0x48, 0x59, 0x73, 0, 0, 0x2e,
+      0x23, 0, 0, 0x2e, 0x23, 1, 0, 0, 0, 0,
+    ];
+    const file = new File([new Uint8Array(header)], '图片.png', { type: 'image/png' });
+    editor('engine-2').pasteImage!(0, file, { x: 150, y: 220 }, { done: vi.fn(), failed: vi.fn() });
+    await flush();
+    const [params] = engine.transport.sent(METHOD.COMP_PLACE_IMAGE) as { at: number[] }[];
+    expect(params!.at[0]).toBeCloseTo(114, 1);
+    expect(params!.at[1]).toBeCloseTo(202, 1);
+  });
 });
