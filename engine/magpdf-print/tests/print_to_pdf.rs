@@ -54,6 +54,11 @@ fn pdf(pages: &[(&str, &str)]) -> Vec<u8> {
             content.len()
         ));
     }
+    assemble(&objects)
+}
+
+/// 把对象（第 1 个是文档目录）排成一份 PDF。
+fn assemble(objects: &[String]) -> Vec<u8> {
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut offsets = Vec::new();
     for (index, body) in objects.iter().enumerate() {
@@ -83,6 +88,30 @@ fn two_page_sample() -> Vec<u8> {
     pdf(&[
         ("[0 0 595.28 841.89]", "1 0 0 rg 100 700 100 50 re f"),
         ("[0 0 841.89 595.28]", "0 0 1 rg 100 400 100 50 re f"),
+    ])
+}
+
+/// 200 pt 见方的一页，带一张模板图（`/ImageMask` 的图像，按当前填充色涂）：模板图涂成黑色，在
+/// (20..40, 20..40)；正中一块红色 (80..120, 80..120)；右下角一块蓝色 (160..190, 160..190)。都从页面左上角量。
+fn stencil_sample() -> Vec<u8> {
+    let content = "1 0 0 rg 80 80 40 40 re f\n0 0 1 rg 160 10 30 30 re f\n\
+                   0 g q 20 0 0 20 20 160 cm /M Do Q";
+    let mask = "0000000000000000>";
+    assemble(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R \
+         /Resources << /XObject << /M 5 0 R >> >> >>"
+            .to_owned(),
+        format!(
+            "<< /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        ),
+        format!(
+            "<< /Type /XObject /Subtype /Image /Width 8 /Height 8 /ImageMask true \
+             /BitsPerComponent 1 /Filter /ASCIIHexDecode /Length {} >>\nstream\n{mask}\nendstream",
+            mask.len()
+        ),
     ])
 }
 
@@ -478,6 +507,54 @@ fn offset_and_fit_scale_follow_the_layout() {
         center_y as u32,
         WHITE,
     );
+}
+
+/// 带模板图的页，PDFium 矢量打印时不直接往设备上画：先把整页画成一张和页面一样大的位图，再送到设备上
+/// （`FPDF_RenderPage` 里 `bNewBitmap` 那条路；带特殊混合模式、蒙版很多的页也走它）。页面的左上角不在设备原点
+/// （小页在大纸上居中、适合纸张时长宽比不一样）时，那张位图贴在设备原点、页面在位图里又往右下挪了一遍，右边、
+/// 下边就打不出来；`PrintDc::render_page` 把设备的原点挪到页面左上角来避开。
+#[test]
+fn page_with_a_stencil_image_is_printed_whole_away_from_the_device_origin() {
+    if !installed() {
+        return;
+    }
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let lib = Library::init().expect("PDFium");
+    let printed = print(&lib, stencil_sample(), &settings(|_| {}));
+    let geometry = {
+        let prepared = prepare(PRINTER, &settings(|_| {})).expect("备好驱动设置");
+        magpdf_print::win::device_geometry(PRINTER, &prepared.devmode).expect("纸张尺寸")
+    };
+    let placed = layout(&LayoutInput {
+        page: [200.0, 200.0],
+        paper: geometry.paper_pt(),
+        printable: geometry.printable_pt(),
+        scale: PrintScale::Actual,
+        offset_mm: [0.0, 0.0],
+    })
+    .expect("排版");
+    let [left, top, ..] = placed.placement;
+    assert!(
+        left > 150.0 && top > 250.0,
+        "200 pt 见方的页在 A4 上居中，离纸的左上角应该很远，实际 {left}、{top}"
+    );
+    assert_eq!(printed.pages.len(), 1);
+    let page = &printed.pages[0];
+    let at = |x: f32, y: f32| ((left + x) as u32, (top + y) as u32);
+    let (x, y) = at(30.0, 30.0);
+    assert_color(page, x, y, [0, 0, 0]);
+    let (x, y) = at(100.0, 100.0);
+    assert_color(page, x, y, RED);
+    let (x, y) = at(175.0, 175.0);
+    assert_color(page, x, y, BLUE);
+    // 色块之间、页面外面都是白的
+    let (x, y) = at(140.0, 140.0);
+    assert_color(page, x, y, WHITE);
+    let (x, y) = at(-30.0, 100.0);
+    assert_color(page, x, y, WHITE);
+    assert_color(page, 30, 30, WHITE);
+    // 这种页确实是整页变成位图送出去的；不是的话，这条测试就没有走到要测的那条路
+    assert!(page.images >= 1, "带模板图的页应该是按位图送的");
 }
 
 #[test]

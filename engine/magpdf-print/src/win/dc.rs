@@ -260,6 +260,12 @@ impl PrintDc {
 
     /// 让 PDFium 用矢量把一页画到设备上（文字和线条由打印机驱动输出，不变成位图）。
     /// `placement` 是页面在设备坐标里的矩形（像素，原点在可打印区域左上角），伸出可打印区域的部分设备会裁掉。
+    ///
+    /// 页面的左上角在设备原点的右边或者下边时（小页在大纸上居中、适合纸张时长宽比不一样、一张纸上排几页），
+    /// 不直接把这个位置交给 PDFium，而是先把设备的原点挪过去、让它从 (0, 0) 画：带模板图（`/ImageMask` 的图像）、
+    /// 特殊混合模式、很多蒙版的页，`FPDF_RenderPage` 不直接往设备上画，先画成一张和页面一样大的位图——页面在
+    /// 位图里按起点往右下挪，位图却贴在设备的 (0, 0)，起点是正数的那一边就被位图的边裁掉，打不全。起点是负数
+    /// 的那一边（物理打印机的可打印区域比纸小，页面从设备原点的左上方开始）它画得对，照原样交给它。
     #[cfg(feature = "pdfium")]
     pub fn render_page(
         &self,
@@ -268,20 +274,49 @@ impl PrintDc {
         rotation: pdfium_sys::Rotation,
         flags: pdfium_sys::RenderFlags,
     ) -> Result<(), PrintError> {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::SetViewportOrgEx;
+
         if self.state != State::InPage {
             return Err(PrintError::Other("打印任务的页面顺序不对".to_owned()));
         }
         // SAFETY: self.hdc 是 CreateDCW 返回的有效设备上下文，在 self 存活期间不会被删除；这里借出的
         // `DeviceContext` 只活到本函数返回，期间只有当前线程用它。
         let dc = unsafe { pdfium_sys::DeviceContext::borrow_raw(self.hdc.0) };
-        let placement = pdfium_sys::Placement {
-            x: placement.left,
-            y: placement.top,
-            width: placement.width(),
-            height: placement.height(),
+        let origin = POINT {
+            x: placement.left.max(0),
+            y: placement.top.max(0),
         };
-        page.render_to_dc(&dc, placement, rotation, flags)
-            .map_err(|_| PrintError::Other("把页面送到打印机失败".to_owned()))
+        let moved = origin.x != 0 || origin.y != 0;
+        let mut before = POINT::default();
+        if moved {
+            // SAFETY: hdc 有效（同上）；`before` 是本函数里的局部变量，调用期间有效。映射模式是默认的
+            // MM_TEXT，视口原点的单位就是设备像素。
+            let set =
+                unsafe { SetViewportOrgEx(self.hdc, origin.x, origin.y, Some(&raw mut before)) };
+            if !set.as_bool() {
+                return Err(PrintError::from_os("摆放页面", last_error()));
+            }
+        }
+        let rendered = page.render_to_dc(
+            &dc,
+            pdfium_sys::Placement {
+                x: placement.left - origin.x,
+                y: placement.top - origin.y,
+                width: placement.width(),
+                height: placement.height(),
+            },
+            rotation,
+            flags,
+        );
+        if moved {
+            // SAFETY: hdc 有效。原点一定要挪回去：后面的页、分条的位图都按设备坐标画。
+            let reset = unsafe { SetViewportOrgEx(self.hdc, before.x, before.y, None) };
+            if !reset.as_bool() {
+                return Err(PrintError::from_os("摆放页面", last_error()));
+            }
+        }
+        rendered.map_err(|_| PrintError::Other("把页面送到打印机失败".to_owned()))
     }
 }
 
