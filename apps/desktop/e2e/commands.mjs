@@ -5,7 +5,8 @@
  *
  * - 对象：四个层级命令、三个旋转、两个翻转（和按像素转出来的画面比）、六个对齐 × 对齐到选区和页面、两个分布、编组、
  *   取消编组、创建副本、剪切路径；
- * - 编辑：删除（Delete、Backspace）、全选、取消选择、剪切、复制、粘贴、原位粘贴、撤销、重做、方向键微移；
+ * - 编辑：删除（Delete、Backspace）、全选、取消选择、剪切、复制、粘贴、原位粘贴、撤销、重做、方向键微移、查找、查找下一处和
+ *   上一处；
  * - 页面：三个旋转、插入空白页、删除页面、取消裁剪；
  * - 视图：放大、缩小、适合页面、实际大小、标尺、网格、参考线的显示、锁定、清除、四个吸附；
  * - 文字、窗口：字符、段落、查找识别出的文字、字体、填写、组件、两个工作区；
@@ -517,6 +518,48 @@ try {
     }
   }
 
+  // ---- 查找（《交互设计》6.17） ----
+
+  const inFindBox = () =>
+    page.evaluate(() => document.activeElement?.classList.contains('mg-find-input') ?? false);
+  const found = (text) =>
+    waitFor(
+      `查找计数是“${text}”`,
+      async () =>
+        (await page.locator('.mg-find-bar:visible .mg-find-count').textContent()) === text,
+      8000,
+    );
+  for (const [way, arg] of [
+    ['menu', ['编辑', '查找…']],
+    ['key', 'Control+f'],
+  ]) {
+    await step(`查找…（${way}）`, async () => {
+      await by[way](arg);
+      await waitFor('光标在查找框里', inFindBox, 4000);
+      await page.keyboard.press('Escape');
+      await waitFor(
+        '查找条收起',
+        async () => (await page.locator('.mg-find-bar').count()) === 0,
+        4000,
+      );
+    });
+  }
+  await step('查找下一处、上一处（菜单和快捷键）', async () => {
+    await page.keyboard.press('Control+f');
+    // 第 1 页的 SHIPPER、SHANGHAI
+    await page.locator('.mg-find-input:visible').fill('sh');
+    await found('1/2');
+    await runMenu(page, '编辑', '查找下一处');
+    await found('2/2');
+    await runMenu(page, '编辑', '查找上一处');
+    await found('1/2');
+    await page.keyboard.press('F3');
+    await found('2/2');
+    await page.keyboard.press('Shift+F3');
+    await found('1/2');
+    await page.locator('.mg-find-input:visible').press('Escape');
+  });
+
   // ---- 页面 ----
 
   const pageAt = async (index) =>
@@ -675,27 +718,23 @@ try {
       await waitFor(`“${title}”面板在前面`, () => showing(title), 4000);
     });
   }
-  for (const [way, arg] of [
-    ['menu', ['文字', '查找识别出的文字…']],
-    ['key', 'Control+f'],
-  ]) {
-    await step(`查找识别出的文字（${way}）`, async () => {
-      await runMenu(page, '窗口', '字体');
-      await by[way](arg);
-      await waitFor(
-        '光标在识别面板的查找框里',
-        () =>
-          page.evaluate(() => {
-            const node = document.activeElement;
-            return (
-              node?.tagName === 'INPUT' &&
-              Boolean(node.closest('.mg-ocr, .mg-recognition, .dv-groupview'))
-            );
-          }),
-        5000,
-      );
-    });
-  }
+  // 默认没有键（Ctrl+F 是上面的整篇查找）
+  await step('查找识别出的文字（菜单）', async () => {
+    await runMenu(page, '窗口', '字体');
+    await runMenu(page, '文字', '查找识别出的文字…');
+    await waitFor(
+      '光标在识别面板的查找框里',
+      () =>
+        page.evaluate(() => {
+          const node = document.activeElement;
+          return (
+            node?.tagName === 'INPUT' &&
+            Boolean(node.closest('.mg-ocr, .mg-recognition, .dv-groupview'))
+          );
+        }),
+      5000,
+    );
+  });
   /** 画面上现在看得见哪几块：组件面板、右边的面板、文档区的宽度。只看状态不算数。 */
   const visible = () =>
     page.evaluate(() => {

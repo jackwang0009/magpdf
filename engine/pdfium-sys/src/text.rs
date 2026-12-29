@@ -253,6 +253,40 @@ impl TextPage<'_> {
         (0..self.char_count()).filter_map(move |i| self.char_info(i))
     }
 
+    /// 从第 `start` 个字起的 `count` 个字画在页面的什么地方（`FPDFText_CountRects`、`FPDFText_GetRect`）：几个框
+    /// （页面坐标，PDF 用户空间，没经过页面旋转），按文字页里的先后。一个框里只有一个文字对象的字（换了对象另起一个框），
+    /// 补出来的空格换行、没有大小的字不算，超出字数的部分不理会。一截里只有补出来的字时 PDFium 给一个全是 0 的框，
+    /// 这样没有面积的框不返回。
+    pub fn rects(&self, start: usize, count: usize) -> Vec<Rect> {
+        let (Ok(start), Ok(count)) = (c_int::try_from(start), c_int::try_from(count)) else {
+            return Vec::new();
+        };
+        // SAFETY: handle 有效；起点越界时返回 -1，个数超出的 PDFium 自己截短。结果记在文字页里，下面的 GetRect 读的就是它。
+        let found = unsafe { raw::FPDFText_CountRects(self.handle, start, count) };
+        (0..found.max(0))
+            .filter_map(|index| {
+                let (mut left, mut top, mut right, mut bottom) = (0f64, 0f64, 0f64, 0f64);
+                // SAFETY: handle 有效，index 在刚数出来的范围里，四个指针指向可写的 f64。
+                let ok = unsafe {
+                    raw::FPDFText_GetRect(
+                        self.handle,
+                        index,
+                        &mut left,
+                        &mut top,
+                        &mut right,
+                        &mut bottom,
+                    )
+                };
+                (ok != 0 && right > left && top > bottom).then_some(Rect {
+                    left: left as f32,
+                    bottom: bottom as f32,
+                    right: right as f32,
+                    top: top as f32,
+                })
+            })
+            .collect()
+    }
+
     /// 用 PDFium 自己的搜索（`FPDFText_FindStart`）在这一页里找 `needle`，返回每处命中的（起始字符序号，字符数）。
     /// 字符序号是 PDFium 文字页里的序号，PDFium 为排版插进去的空格也算一个字符，所以命中的字符数可能比 `needle`
     /// 的字数多。`needle` 为空时没有命中。

@@ -41,6 +41,9 @@ export interface OverlayScene {
   readonly ocrMatches: readonly (readonly Point[])[];
   /** 当前指着的那一处（另外描边）：跨行的一处有几截；没有时是空的 */
   readonly ocrFocus: readonly (readonly Point[])[];
+  /** 查找条命中的各处（看得见的页）和当前那一处，样子同上面两项；两边同时开着时各画各的 */
+  readonly findMatches?: readonly (readonly Point[])[];
+  readonly findFocus?: readonly (readonly Point[])[];
   /** 校验位不对的箱号、空运单号：屏幕坐标的四点框（虚线框）。没有时可以不给 */
   readonly numberMarks?: readonly (readonly Point[])[];
   /** 悬停对象 */
@@ -235,24 +238,8 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, scene: OverlayScene):
   if (scene.guides?.length) strokeLines(ctx, scene.guides, GUIDE_COLOR);
 
   // 识别文字的查找高亮：命中的字半透明填充，当前那一处再描一圈
-  if (scene.ocrMatches.length > 0) {
-    ctx.fillStyle = palette.searchHighlight;
-    ctx.globalAlpha = 0.3;
-    for (const quad of scene.ocrMatches) {
-      tracePolygon(ctx, quad);
-      ctx.fill();
-    }
-    ctx.globalAlpha = 1;
-  }
-  if (scene.ocrFocus.length > 0) {
-    ctx.strokeStyle = palette.searchHighlight;
-    ctx.lineWidth = 2;
-    for (const quad of scene.ocrFocus) {
-      tracePolygon(ctx, quad);
-      ctx.stroke();
-    }
-    ctx.lineWidth = 1;
-  }
+  drawSearchHits(ctx, scene.ocrMatches, scene.ocrFocus);
+  drawSearchHits(ctx, scene.findMatches ?? [], scene.findFocus ?? []);
 
   if (scene.numberMarks?.length) drawNumberMarks(ctx, scene.numberMarks);
 
@@ -700,6 +687,31 @@ function drawGap(ctx: CanvasRenderingContext2D, gap: GapMark, fontSize: number):
   const x = axis === 'x' ? middle.x - width / 2 : middle.x + 6;
   const y = axis === 'x' ? middle.y - tall - 4 : middle.y - tall / 2;
   drawLabel(ctx, fontSize, label, Math.round(x), Math.round(y), SNAP_COLOR);
+}
+
+/** 查找命中：半透明填色（一次填完，几百处也快），当前那一处再描一圈。 */
+function drawSearchHits(
+  ctx: CanvasRenderingContext2D,
+  matches: readonly (readonly Point[])[],
+  focus: readonly (readonly Point[])[],
+): void {
+  if (matches.length > 0) {
+    ctx.fillStyle = palette.searchHighlight;
+    ctx.globalAlpha = 0.3;
+    ctx.beginPath();
+    for (const quad of matches) addPolygon(ctx, quad);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+  if (focus.length > 0) {
+    ctx.strokeStyle = palette.searchHighlight;
+    ctx.lineWidth = 2;
+    for (const quad of focus) {
+      tracePolygon(ctx, quad);
+      ctx.stroke();
+    }
+    ctx.lineWidth = 1;
+  }
 }
 
 /** 角度：整数照写，否则留一位小数 */

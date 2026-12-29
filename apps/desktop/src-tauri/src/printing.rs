@@ -1046,6 +1046,7 @@ mod tests {
             template: None,
             tagged: None,
             form_fields: None,
+            pdfa: None,
         };
         assert_eq!(dpi_cap(&doc), None);
         let only = |print| {

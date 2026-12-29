@@ -216,6 +216,7 @@ mod tests {
             }),
             tagged: None,
             form_fields: None,
+            pdfa: None,
         }
     }
 

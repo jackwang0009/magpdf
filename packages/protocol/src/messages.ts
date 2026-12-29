@@ -260,3 +260,8 @@ export type { WrongNumbers } from './generated/WrongNumbers';
 export type { TextName } from './generated/TextName';
 export type { TextNames } from './generated/TextNames';
 export type { TextNamesParams } from './generated/TextNamesParams';
+export type { PageText } from './generated/PageText';
+export type { TextPageParams } from './generated/TextPageParams';
+export type { TextRange } from './generated/TextRange';
+export type { TextRects } from './generated/TextRects';
+export type { TextRectsParams } from './generated/TextRectsParams';

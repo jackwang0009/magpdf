@@ -18,7 +18,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { cleanUp, isRunning, repo, sleep } from './harness.mjs';
+import { cleanUp, isRunning, repo, runMenu, sleep } from './harness.mjs';
 import { openSample, walkScreens } from './screens.mjs';
 
 const appBin = resolve(
@@ -209,6 +209,7 @@ async function walkThrough(id) {
     await walkScreens(page, {
       view: (name, hover) => look(page, result, id, name, hover),
       problem: (message) => result.problems.push(message),
+      extra: (tools) => findScreen(page, tools),
     });
   } catch (error) {
     result.problems.push(`中断：${error.stack ?? error}`);
@@ -218,6 +219,22 @@ async function walkThrough(id) {
     await cleanUp(scratch);
   }
   failed += result.failures.length + result.problems.length;
+}
+
+/** 比 screens.mjs 多看的一屏：查找条，输入以后有计数。 */
+async function findScreen(page, { visit, state }) {
+  await visit(
+    '查找条',
+    async () => {
+      await runMenu(page, '编辑', '查找…');
+      await page.locator('.mg-find-input:visible').fill('sh');
+    },
+    () =>
+      state(() => {
+        const s = window.__magpdf.store.getState();
+        s.closeFind(s.activeDocumentId);
+      }),
+  );
 }
 
 /** 量现在这一屏；“白”和默认档顺手截图。`hover` 时指针停在原处（移开悬停大图、子菜单就收了）。 */

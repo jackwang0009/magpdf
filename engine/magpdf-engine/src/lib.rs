@@ -27,6 +27,8 @@ pub mod optimize;
 pub mod overlay;
 #[cfg(test)]
 mod overlay_tests;
+mod page_text;
+mod pdfa;
 pub mod permissions;
 pub mod prepare;
 pub mod print_forms;

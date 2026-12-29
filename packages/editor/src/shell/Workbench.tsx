@@ -9,6 +9,7 @@ import { TileCanvas } from '../canvas/TileCanvas';
 import { componentPreviewsOf } from '../canvas/componentPreviews';
 import { DocumentBanner } from './DocumentBanner';
 import { DocumentTab, DocumentsWatermark } from './DocumentTab';
+import { FindBar } from './FindBar';
 import { PanelTab } from './PanelTab';
 import { useEditorHost } from './editorHost';
 import { CharacterPanel } from './panels/CharacterPanel';
@@ -48,8 +49,8 @@ export interface WorkbenchProps {
 }
 
 /**
- * 文档面板：顶上是这份文档的提示条（有要说的才出现），下面是瓦片画布。宿主打开的文档，瓦片找宿主要、
- * 修改交给宿主；其余的（模拟文档）用模拟来源，修改直接落在 store 上。
+ * 文档面板：顶上是这份文档的提示条（有要说的才出现），下面是瓦片画布，画布右上角浮着查找条。宿主打开的文档，瓦片找
+ * 宿主要、修改交给宿主；其余的（模拟文档）用模拟来源，修改直接落在 store 上。
  */
 function CanvasPanel(props: IDockviewPanelProps<{ documentId: string }>) {
   const host = useEditorHost();
@@ -60,13 +61,16 @@ function CanvasPanel(props: IDockviewPanelProps<{ documentId: string }>) {
   return (
     <div className="mg-doc-panel">
       <DocumentBanner documentId={documentId} />
-      <TileCanvas
-        documentId={documentId}
-        store={editorStore}
-        {...(provider ? { provider } : {})}
-        {...(editor ? { editor } : {})}
-        previews={previews}
-      />
+      <div className="mg-canvas-area">
+        <TileCanvas
+          documentId={documentId}
+          store={editorStore}
+          {...(provider ? { provider } : {})}
+          {...(editor ? { editor } : {})}
+          previews={previews}
+        />
+        <FindBar documentId={documentId} />
+      </div>
     </div>
   );
 }

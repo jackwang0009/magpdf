@@ -239,11 +239,12 @@ describe('快捷键页', () => {
 
   it('一条最多 4 个：加满了“添加”灰着，焦点给最后一个“去掉”', () => {
     const { keys, button, click, press } = mount();
-    for (const key of ['F2', 'F3', 'F4']) {
+    // F3 默认给了“查找下一处”，这里挑没人用的键
+    for (const key of ['F2', 'F5', 'F4']) {
       click(button('给“适合页面”添加快捷键'));
       press(key);
     }
-    expect(keys('view.fitPage')).toEqual(['Ctrl+0', 'F2', 'F3', 'F4']);
+    expect(keys('view.fitPage')).toEqual(['Ctrl+0', 'F2', 'F5', 'F4']);
     expect(button('给“适合页面”添加快捷键').disabled).toBe(true);
     expect(button('给“适合页面”添加快捷键').title).toBe('一条命令最多 4 个快捷键');
     expect(document.activeElement).toBe(button('去掉“适合页面”的 F4'));

@@ -94,6 +94,7 @@ import type { ClipboardWriter, PasteMode, PasteTarget } from '../store/clipboard
 import { requestDelete } from '../store/deleteRequest';
 import { findObject, newTextStyle, shownFontSize, shownTheme } from '../store/editorStore';
 import type { DocumentState, EditorState, EditorStore, Placement } from '../store/editorStore';
+import { findRegistry } from '../store/findSession';
 import { explodableSelection, explodeForm } from '../store/formExplode';
 import { dissolveComponents } from '../store/dissolve';
 import { groupSelection, ungroupSelection } from '../store/grouping';
@@ -257,6 +258,8 @@ const WHEEL_ZOOM_SENSITIVITY = 1 / 400;
 const STATS_PUSH_INTERVAL = 500;
 const FRAME_GAP_RESET = 100;
 const SCROLLBAR_THICKNESS = 6;
+/** 查找条当前这一处的描边离字的距离（屏幕像素）：页面文字的框贴着字形，线画在框上会盖住字（开头的“I”整个不见）。 */
+const FIND_OUTLINE_GAP_PX = 2;
 /** 离参考线多远（屏幕 px）能抓住它 */
 const GUIDE_GRAB_PX = 4;
 /** 参考线的光标（标题里不写“宽高只能一起改”这类话） */
@@ -400,6 +403,7 @@ export class CanvasController {
   private readonly editor: DocumentEditor | null;
   private readonly resizeObserver: ResizeObserver | null;
   private readonly unsubscribe: () => void;
+  private readonly unsubscribeFind: () => void;
 
   private layout: PageLayout;
   private snapshot: DocumentSnapshot | undefined;
@@ -560,6 +564,10 @@ export class CanvasController {
     this.unsubscribe = this.store.subscribe((state, previous) =>
       this.onStoreChange(state, previous),
     );
+    // 查找的结果记在查找会话里（不进 store），变了重画
+    this.unsubscribeFind = findRegistry(this.store).subscribe(this.documentId, () =>
+      this.invalidate(),
+    );
 
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => this.measure());
@@ -587,6 +595,7 @@ export class CanvasController {
     this.carry = null;
     this.resizeObserver?.disconnect();
     this.unsubscribe();
+    this.unsubscribeFind();
     this.dragLayers?.dispose();
     this.dragLayers = null;
     this.scheduler.dispose();
@@ -806,14 +815,29 @@ export class CanvasController {
     this.setView(scrollToPageTop(this.layout, index, this.view, this.viewport));
   }
 
-  /** 让某一页上的一块（页面坐标，pt）露在视口里：已经整块看得见就不动，否则按现在的缩放把它挪到视口中央。 */
-  revealPageRect(index: number, rect: Rect): void {
-    if (index < 0 || index >= this.layout.pageCount) return;
+  /**
+   * 让某一页上的一块（页面坐标，pt）露在视口里：已经整块看得见就不动，否则按现在的缩放把它挪到视口中央。`cover` 是
+   * 浮在画布上、会挡住它的东西（查找条，画布容器里的 CSS 像素）：压在下面的也算看不见。
+   */
+  revealPageRect(index: number, rect: Rect, cover?: Rect | null): void {
+    // 没有尺寸（标签切到别的文档）时不动视图：按零大小算会挪到左上角切掉一半。查找还在找时会碰到
+    if (!this.shown || index < 0 || index >= this.layout.pageCount) return;
     const pageRect = this.layout.pageRect(index);
     const target = translateRect(rect, pageRect.x, pageRect.y);
     const viewport = this.viewport;
     const visible = visibleDocRect(this.view, viewport);
+    const s = cssPxPerPt(this.view.zoom);
+    // `cover` 从容器坐标换到视口坐标（去掉标尺），再和目标比
+    const ruler = this.rulerOffset;
+    const onScreen = docRectToScreen(this.view, target);
+    const covered =
+      !!cover &&
+      onScreen.x < cover.x - ruler + cover.width &&
+      onScreen.x + onScreen.width > cover.x - ruler &&
+      onScreen.y < cover.y - ruler + cover.height &&
+      onScreen.y + onScreen.height > cover.y - ruler;
     if (
+      !covered &&
       target.x >= visible.x &&
       target.y >= visible.y &&
       target.x + target.width <= visible.x + visible.width &&
@@ -821,7 +845,6 @@ export class CanvasController {
     ) {
       return;
     }
-    const s = cssPxPerPt(this.view.zoom);
     this.setView({
       zoom: this.view.zoom,
       x: target.x + target.width / 2 - viewport.width / (2 * s),
@@ -1801,6 +1824,7 @@ export class CanvasController {
     const vp = this.viewport;
     const summary = state.showFrameStats ? state.frameStats : null;
     const ocr = this.ocrHighlightQuads(view, placed);
+    const find = this.findQuads(view, placed);
     const marks = this.fieldMarks(view);
     const carried = this.carriedScene(view);
     const snapped = this.snapMarks(view, carried.snap);
@@ -1816,6 +1840,8 @@ export class CanvasController {
       pages: pageRects.map((r) => docRectToScreen(view, r)),
       ocrMatches: ocr.matches,
       ocrFocus: ocr.focus,
+      findMatches: find.matches,
+      findFocus: find.focus,
       numberMarks: this.numberMarkQuads(view, placed),
       hover: hoverRect,
       // 自由变换、斜切时画跟着变的框，平时的选框不画
@@ -2309,6 +2335,31 @@ export class CanvasController {
       focus.push(...outline.map(toScreen));
     }
     return { matches, focus };
+  }
+
+  /** 查找条命中的字，看得见的各页上，屏幕坐标的四点框。 */
+  private findQuads(
+    view: ViewState,
+    placed: readonly PagePlacement[],
+  ): { matches: Point[][]; focus: Point[][] } {
+    const marks = findRegistry(this.store)
+      .get(this.documentId)
+      ?.marks(placed.map(({ page }) => page));
+    if (!marks) return { matches: [], focus: [] };
+    const toScreen = (page: number, quads: readonly (readonly Point[])[]) => {
+      const docRect = placed.find((each) => each.page === page)?.docRect;
+      if (!docRect) return [];
+      return quads.map((quad) =>
+        quad.map((p) => docToScreen(view, { x: docRect.x + p.x, y: docRect.y + p.y })),
+      );
+    };
+    const { fill, focus } = marks;
+    return {
+      matches: fill.flatMap(({ page, quads }) => toScreen(page, quads)),
+      focus: focus
+        ? toScreen(focus.page, focus.quads).map((quad) => outsetQuad(quad, FIND_OUTLINE_GAP_PX))
+        : [],
+    };
   }
 
   private hoverRect(view: ViewState, selection: readonly string[]): Rect | null {
@@ -4870,6 +4921,22 @@ export class CanvasController {
  * 一页上的填写顺序现在能动什么：字段按顺序的编号、改不了的（只能叠加内容的页上原有的组件：不给它们编号）、这些改不了
  * 的里有没有带着编号的（有的话这一页的顺序整个动不了）。
  */
+/** 四点框（左上、右上、右下、左下）的四边各往外推 `by`；识别结果歪着的框也按矩形算。 */
+function outsetQuad(quad: readonly Point[], by: number): Point[] {
+  const [a, b, , d] = quad as readonly [Point, Point, Point, Point];
+  const unit = (from: Point, to: Point) => {
+    const length = Math.hypot(to.x - from.x, to.y - from.y) || 1;
+    return { x: (to.x - from.x) / length, y: (to.y - from.y) / length };
+  };
+  const u = unit(a, b);
+  const v = unit(a, d);
+  return quad.map((p, i) => {
+    const along = i === 1 || i === 2 ? by : -by;
+    const down = i >= 2 ? by : -by;
+    return { x: p.x + u.x * along + v.x * down, y: p.y + u.y * along + v.y * down };
+  });
+}
+
 function orderState(page: PageSnapshot): {
   readonly fields: string[];
   readonly frozen: ReadonlySet<string>;

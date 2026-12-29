@@ -2298,6 +2298,32 @@ describe('EngineSession：无障碍标签和表单域（文档信息里说的）
     expect(store.getState().statusMessage?.text).toBe(format(t.host.saved, { name: '提单.pdf' }));
   });
 
+  it('按 PDF/A 做的文档：改过以后第一次存成了才接一句可能不再符合标准，带标签的也只说这一句，每次打开只说一次', async () => {
+    const context = setup();
+    context.open.push({
+      ...context.engine.open('提单.pdf', fourPages()),
+      pdfa: 'PDF/A-2u',
+      tagged: true,
+    });
+    await context.session.attach();
+    await flush();
+    const { session, store } = context;
+    const editor = session.documentEditor('engine-1')!;
+    const status = () => store.getState().statusMessage?.text;
+    const saved = format(t.host.saved, { name: '提单.pdf' });
+    expect(await session.saveDocument('engine-1', false)).toBe(true);
+    expect(status()).toBe(saved);
+    editor.transformObjects([nudge]);
+    expect(await session.saveDocument('engine-1', false)).toBe(true);
+    expect(status()).toBe(format(t.host.savedPdfa, { saved, level: 'PDF/A-2u' }));
+    expect(status()).toBe(
+      `${saved}。这份文档是按 PDF/A-2u 存档标准做的，改过以后可能不再符合这个标准`,
+    );
+    editor.transformObjects([nudge]);
+    expect(await session.saveDocument('engine-1', false)).toBe(true);
+    expect(status()).toBe(saved);
+  });
+
   it('打开时记下有没有能填的表单域', async () => {
     const context = setup();
     context.open.push(

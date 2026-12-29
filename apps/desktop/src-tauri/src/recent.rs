@@ -536,6 +536,7 @@ mod tests {
             template: None,
             tagged: None,
             form_fields: None,
+            pdfa: None,
         }
     }
 

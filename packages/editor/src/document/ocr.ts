@@ -1,5 +1,11 @@
 import type { OcrLayerLine, OcrPageResult, OcrStampInk, OcrStampShape } from '@magpdf/protocol';
 import type { Point, Rect } from '../geometry';
+import { foldForSearch, normalizeForSearch } from './textSearch';
+import type { FoldedText } from './textSearch';
+
+// 归一查找词的规则和页面里的字的查找是一套（见 `textSearch`）
+export { foldForSearch, normalizeForSearch };
+export type { FoldedText };
 
 /**
  * 识别文字（OCR，方案 6.1、6.2）在界面这边的记录。识别结果只在本次会话里有效，关掉文档就没了；
@@ -260,54 +266,6 @@ export interface OcrHighlight {
   readonly focus: OcrFocus | null;
 }
 
-/** 这些字要和前一个字合起来做 NFKC：组合记号、半角的浊点和半浊点、谚文的中声和终声。 */
-const JOINS_PREVIOUS = /[\p{M}\uFF9E\uFF9F\u1160-\u11FF]/u;
-const SPACE = /\s/;
-
-/** 归一成查找用的样子的文字，每个编码单元记着它原来是第几个字到第几个字（码位，不含 `to`）。 */
-export interface FoldedText {
-  readonly text: string;
-  readonly from: readonly number[];
-  readonly to: readonly number[];
-}
-
-/**
- * 查找时不管大小写、全角半角和空白：NFKC、转小写、去掉空白。NFKC 会把一个字变成几个（“㎏”成“kg”），也会把几个字
- * 合成一个（“ｶﾞ”成“ガ”），所以归一出来的每个单元记下它原来的位置。
- */
-export function foldForSearch(source: string): FoldedText {
-  let text = '';
-  const from: number[] = [];
-  const to: number[] = [];
-  const add = (piece: string, start: number, end: number) => {
-    for (let i = 0; i < piece.length; i++) {
-      const unit = piece.charAt(i);
-      if (SPACE.test(unit)) continue;
-      text += unit;
-      from.push(start);
-      to.push(end);
-    }
-  };
-  const points = Array.from(source);
-  if (source.normalize('NFKC') === source) {
-    // 本来就是归一好的（中文、英文大多如此）：逐字转小写就行
-    points.forEach((point, index) => add(point.toLowerCase(), index, index + 1));
-  } else {
-    for (let start = 0; start < points.length;) {
-      let end = start + 1;
-      while (end < points.length && JOINS_PREVIOUS.test(points[end]!)) end++;
-      add(points.slice(start, end).join('').normalize('NFKC').toLowerCase(), start, end);
-      start = end;
-    }
-  }
-  return { text, from, to };
-}
-
-/** 查找词归一后的样子：“ＮＯ. 123”能用“no.123”找到。 */
-export function normalizeForSearch(text: string): string {
-  return foldForSearch(text).text;
-}
-
 /** 一组行（一段、一格、一个印章）接起来归一后的文字，每个单元记着在哪一行、第几个字。 */
 interface FoldedGroup extends FoldedText {
   readonly line: readonly number[];
@@ -427,8 +385,8 @@ export function charRangeQuad(line: OcrLine, from: number, to: number): OcrQuad 
   return [along(a, b, start[0]), along(a, b, end[1]), along(d, c, end[1]), along(d, c, start[0])];
 }
 
-/** 一处命中在页面上的几截。 */
-function matchQuads(result: OcrPageDone, match: OcrMatch): OcrQuad[] {
+/** 一处命中在页面上的几截（四点框，页面坐标）。 */
+export function ocrMatchQuads(result: OcrPageDone, match: OcrMatch): OcrQuad[] {
   return match.parts.flatMap(({ line, from, to }) => {
     const found = result.lines[line];
     return found ? [charRangeQuad(found, from, to)] : [];
@@ -465,12 +423,12 @@ export function pageHighlight(
 ): { readonly fill: OcrQuad[]; readonly outline: OcrQuad[] } {
   if (state?.status !== 'done') return { fill: [], outline: [] };
   const matches = findPageMatches(page, state, highlight.query);
-  const fill = matches.flatMap((match) => matchQuads(state, match));
+  const fill = matches.flatMap((match) => ocrMatchQuads(state, match));
   const { focus } = highlight;
   if (!focus || focus.page !== page) return { fill, outline: [] };
   if (focus.kind === 'match') {
     const match = matches[focus.nth];
-    return { fill, outline: match ? matchQuads(state, match) : [] };
+    return { fill, outline: match ? ocrMatchQuads(state, match) : [] };
   }
   const region = regionOf(state, focus);
   if (!region) return { fill, outline: [] };

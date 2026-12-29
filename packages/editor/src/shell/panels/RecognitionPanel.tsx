@@ -48,7 +48,7 @@ const LANGUAGES: readonly OcrLanguage[] = ['mixed', 'english'];
 /** 结果列表能用的高度（面板里上下两段中间）不到这么多时，整个面板滚，中间那段不再自己滚。 */
 export const MIN_LIST_HEIGHT = 120;
 
-/** 已经处理过的 Ctrl+F：面板重新挂载（切换工作区）时不再抢焦点 */
+/** 已经处理过的“查找识别出的文字”请求：面板重新挂载（切换工作区）时不再抢焦点 */
 let handledFindRequest = 0;
 
 /** 行上的几个动作：身份一直不变（行才能不跟着整个面板重画），干活时用最新的那一份 */
@@ -99,7 +99,7 @@ export function RecognitionPanel() {
     );
   }, [documentId]);
 
-  // Ctrl+F：光标放进查找框
+  // “查找识别出的文字”：光标放进查找框
   useEffect(() => {
     if (findRequest <= handledFindRequest) return;
     const input = findInput.current?.querySelector('input');

@@ -29,6 +29,9 @@ export type CommandId =
   | 'edit.redo'
   | 'edit.selectAll'
   | 'edit.deselect'
+  | 'edit.find'
+  | 'edit.findNext'
+  | 'edit.findPrevious'
   | 'edit.preferences'
   | 'edit.delete'
   | 'edit.cut'
@@ -163,8 +166,10 @@ export const defaultShortcuts: readonly Shortcut[] = [
   // 剪切路径：和 Illustrator 的建立、释放剪切蒙版一样
   { combo: 'Ctrl+7', command: 'object.clipWithShape' },
   { combo: 'Ctrl+Alt+7', command: 'object.releaseClip' },
-  // 识别面板的查找框（方案 6.2：搜索识别出的文字）
-  { combo: 'Ctrl+F', command: 'text.findRecognized' },
+  // 查找条：整篇文档里找字（《交互设计》6.17）
+  { combo: 'Ctrl+F', command: 'edit.find' },
+  { combo: 'F3', command: 'edit.findNext' },
+  { combo: 'Shift+F3', command: 'edit.findPrevious' },
   { combo: 'Ctrl+N', command: 'file.new' },
   { combo: 'Ctrl+O', command: 'file.open' },
   { combo: 'Ctrl+S', command: 'file.save' },

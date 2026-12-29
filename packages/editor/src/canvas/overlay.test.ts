@@ -122,11 +122,26 @@ describe('叠加层：识别文字的查找高亮', () => {
     { x, y: 30 },
   ];
 
-  it('命中的字各填一次，当前那一处另外描边，跨行的几截各描一次', () => {
+  it('命中的字一次填完，当前那一处另外描边，跨行的几截各描一次', () => {
     const { ctx, count } = recordingContext();
     drawOverlay(ctx, scene({ ocrMatches: [quad(10), quad(100)], ocrFocus: [quad(100)] }));
-    expect(count('fill')).toBe(2);
+    expect(count('fill')).toBe(1);
     expect(count('stroke')).toBe(1);
+  });
+
+  it('查找条的命中和识别面板的各画各的', () => {
+    const { ctx, count } = recordingContext();
+    drawOverlay(
+      ctx,
+      scene({
+        ocrMatches: [quad(10)],
+        ocrFocus: [quad(10)],
+        findMatches: [quad(100), quad(200)],
+        findFocus: [quad(200)],
+      }),
+    );
+    expect(count('fill')).toBe(2);
+    expect(count('stroke')).toBe(2);
   });
 
   it('跨行的当前一处：几截各描一次', () => {

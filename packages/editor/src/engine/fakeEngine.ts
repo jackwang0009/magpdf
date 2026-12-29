@@ -14,6 +14,7 @@ import {
   RENDER_REGION_MAX_PIXELS,
   SEAM_SEAL_MAX_PAGES,
   TAB_ORDER_MAX,
+  TEXT_RECTS_MAX,
   TRANSFORM_ITEMS_MAX,
 } from '@magpdf/protocol';
 import type {
@@ -112,6 +113,7 @@ import type {
   PageInfo,
   PageInsertParams,
   PageMoveParams,
+  PageText,
   PageRotateParams,
   PageSetCropBoxParams,
   PickedColor,
@@ -132,6 +134,9 @@ import type {
   TextLineResult,
   TextNames,
   TextNamesParams,
+  TextPageParams,
+  TextRects,
+  TextRectsParams,
   UsedColor,
   WrongNumber,
   WrongNumbers,
@@ -1042,6 +1047,10 @@ export class FakeEngine {
         return this.barcodeRead(params as BarcodeReadParams);
       case METHOD.TEXT_CHECK_NUMBERS:
         return this.checkNumbers(params as TextCheckNumbersParams);
+      case METHOD.TEXT_PAGE:
+        return this.pageText(params as TextPageParams);
+      case METHOD.TEXT_RECTS:
+        return this.textRects(params as TextRectsParams);
       case METHOD.TEXT_NAMES:
         return this.textNames(params as TextNamesParams);
       case METHOD.COMP_DISSOLVE:
@@ -2240,6 +2249,49 @@ export class FakeEngine {
       return text ? [{ id: object.id, text }] : [];
     });
     return { version: document.version, names };
+  }
+
+  /**
+   * `text.page`：页上文字对象的字（连内容组里面的、识别出的文字层），一个对象一行，内容里的换行照分行。和真引擎一样，
+   * 可见区域以外的字不算。
+   */
+  private pageText({ docId, pageId }: TextPageParams): PageText {
+    const document = this.document(docId);
+    const page = this.page(docId, pageId);
+    const text = textLines(page.objects, page.cropBox)
+      .map((line) => line.chars.join(''))
+      .join('\n');
+    return { version: document.version, text };
+  }
+
+  /**
+   * `text.rects`：假引擎里一行字把对象的包围盒横向均分，多行的从上到下均分；一段跨几行给几个框。段数、范围不对的
+   * 按参数不合法拒绝，和真引擎一样。
+   */
+  private textRects({ docId, pageId, ranges }: TextRectsParams): TextRects {
+    const document = this.document(docId);
+    const page = this.page(docId, pageId);
+    const lines = textLines(page.objects, page.cropBox);
+    const length = lines.reduce((sum, line) => sum + line.chars.length + 1, -1);
+    if (ranges.length > TEXT_RECTS_MAX) throw invalid(`ranges 最多 ${TEXT_RECTS_MAX} 段`);
+    const rects = ranges.map(({ from, to }) => {
+      if (from >= to || to > length) throw invalid(`范围 ${from}–${to} 不合法`);
+      const boxes: UserBox[] = [];
+      let start = 0;
+      for (const line of lines) {
+        const end = start + line.chars.length;
+        const first = Math.max(from, start) - start;
+        const last = Math.min(to, end) - start;
+        if (line.box && first < last) {
+          const [left, bottom, right, top] = line.box;
+          const width = (right - left) / line.chars.length;
+          boxes.push([left + first * width, bottom, left + last * width, top]);
+        }
+        start = end + 1;
+      }
+      return boxes;
+    });
+    return { version: document.version, rects };
   }
 
   /** 旋转页面：显示宽高按转的圈数对调，`rotate` 跟着变；转整圈什么也不做（和真引擎一样）。 */
@@ -3757,6 +3809,47 @@ function tooNew(): RpcError {
 
 function styleInvalid(message: string): RpcError {
   return { code: ERROR_CODE.E_INVALID_ARGUMENT, message };
+}
+
+interface TextLine {
+  readonly chars: readonly string[];
+  readonly box: UserBox | null;
+}
+
+/** 页上读得出来的各行字（按绘制先后，内容组里面的按里面的先后）和各行占的地方；可见区域以外的字不算。 */
+function textLines(objects: readonly FakeChild[], visible: UserBox): TextLine[] {
+  return objects.flatMap((object) => {
+    if (object.form) return textLines(object.form.children, visible);
+    const content = object.text?.content;
+    if (!content) return [];
+    const lines = content.split('\n');
+    return lines.flatMap((line, index): TextLine[] => {
+      const chars = [...line];
+      if (!object.bbox) return [{ chars, box: null }];
+      const [left, bottom, right, top] = object.bbox;
+      const height = (top - bottom) / lines.length;
+      const low = top - (index + 1) * height;
+      const high = top - index * height;
+      if (chars.length === 0) return [{ chars, box: [left, low, right, high] }];
+      // 中心在可见区域里的字才算（一行横着均分，算进来的是连着的一段）
+      const width = (right - left) / chars.length;
+      const [l, b, r, t] = visible;
+      const middle = (low + high) / 2;
+      const inside = chars.flatMap((_, i) => {
+        const x = left + (i + 0.5) * width;
+        return x >= l && x <= r && middle >= b && middle <= t ? [i] : [];
+      });
+      if (inside.length === 0) return [];
+      const first = inside[0]!;
+      const end = inside[inside.length - 1]! + 1;
+      return [
+        {
+          chars: chars.slice(first, end),
+          box: [left + first * width, low, left + end * width, high],
+        },
+      ];
+    });
+  });
 }
 
 function invalid(detail: string): RpcError {

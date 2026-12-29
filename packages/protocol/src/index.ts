@@ -31,6 +31,7 @@ export {
   TRANSFORM_ITEMS_MAX,
   TAB_ORDER_MAX,
   TEXT_NAME_MAX_CHARS,
+  TEXT_RECTS_MAX,
 } from './generated/constants';
 export type * from './messages';
 // 组件参数定义（《组件参数定义》），由 `cargo test -p magpdf-components` 生成

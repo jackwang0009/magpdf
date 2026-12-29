@@ -25,6 +25,7 @@ import {
   parkMouse,
   repo,
   requestWindowClose,
+  runMenu,
   samplePdf,
   tilesSettled,
   viewPageAt,
@@ -358,7 +359,7 @@ try {
   console.log(result.lines.map((line) => line.text).join(' | '));
 
   await viewPageAt(page, 0.8, { x: 297, y: 325 });
-  await page.keyboard.press('Control+F');
+  await runMenu(page, '文字', '查找识别出的文字…');
   const panel = page.locator('.mg-ocr-panel');
   const find = panel.locator('.mg-ocr-find input');
   await waitFor(

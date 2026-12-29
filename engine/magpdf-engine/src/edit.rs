@@ -25,7 +25,7 @@ use magpdf_content::pdf::object::{PdfObject, PdfStreamRef};
 use magpdf_content::pdf::ocg::reveal_view_layers;
 use magpdf_content::pdf::overlay::{OverlayLayerError, register};
 use magpdf_content::pdf::pages::{PageInfo, walk_pages};
-use magpdf_ipc::messages::{BlendMode, GroupInfo, LineDash, TransformLabel};
+use magpdf_ipc::messages::{BlendMode, GroupInfo, LineDash, TextRange, TransformLabel};
 use pdfium_sys::{
     Bitmap, ClipBoxes, DetachedObject, Document, FormEnvironment, Library, Matrix, ObjectKind,
     Page, PageGeometry, PageObject, Rect, RenderOptions, Rgba, SaveFlags,
@@ -870,7 +870,7 @@ impl<'lib> Session<'lib> {
     pub fn from_document(lib: &'lib Library, doc: Document<'lib>) -> Self {
         let (doc, mut source) = crate::prepare::prepare(lib, doc);
         if source.catalog.is_none() && doc.is_encrypted() {
-            source.catalog = crate::prepare::decrypted_catalog(&doc);
+            (source.catalog, source.pdfa) = crate::prepare::decrypted_catalog(&doc);
         }
         let file_pages = doc.page_count();
         Self {
@@ -917,6 +917,11 @@ impl<'lib> Session<'lib> {
         self.source
             .catalog
             .is_some_and(|catalog| catalog.form_fields)
+    }
+
+    /// 打开的文件声明自己符合的 PDF/A 级别（见 [`crate::pdfa`]，《接口协议》的 `pdfa`）。
+    pub fn pdfa(&self) -> Option<&str> {
+        self.source.pdfa.as_deref()
     }
 
     /// 底下的文档，查询页面尺寸、另开页面句柄做分层渲染时用。修改要走本类型的命令，否则撤销记录和编号表会
@@ -998,6 +1003,16 @@ impl<'lib> Session<'lib> {
             .into_iter()
             .filter_map(|(z, name)| ids.get(z).map(|&id| (id, name)))
             .collect())
+    }
+
+    /// 一页上读得出来的字（`text.page`，见 [`crate::page_text`]）。
+    pub fn page_text(&self, page: usize) -> Result<String> {
+        crate::page_text::page_text(&self.doc, page)
+    }
+
+    /// [`Self::page_text`] 里的几段字画在页面的什么地方（`text.rects`）：每段几个框（PDF 用户空间）。
+    pub fn text_rects(&self, page: usize, ranges: &[TextRange]) -> Result<Vec<Vec<Rect>>> {
+        crate::page_text::text_rects(&self.doc, page, ranges)
     }
 
     /// 一页上的全部对象，按层级从下到上。

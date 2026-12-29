@@ -271,6 +271,11 @@ names! {
         TEXT_CHECK_NUMBERS = "text.checkNumbers";
         /// 一页上每个文字对象开头的字（图层面板拿它当名字），参数见 [`TextNamesParams`]，返回 [`TextNames`]。只读。
         TEXT_NAMES = "text.names";
+        /// 不在《接口协议》第 6 节里：一页上读得出来的字（查找用），参数见 [`TextPageParams`]，返回 [`PageText`]。只读。
+        TEXT_PAGE = "text.page";
+        /// 不在《接口协议》第 6 节里：[`PageText::text`] 里的几段字画在页面的什么地方（查找的标黄用），参数见
+        /// [`TextRectsParams`]，返回 [`TextRects`]。只读。
+        TEXT_RECTS = "text.rects";
         EDIT_TRANSFORM = "edit.transform";
         /// 几组对象各乘各的矩阵，可以在不同的页上，算一步撤销，参数见 [`EditTransformEachParams`]，返回 [`EditResult`]。
         EDIT_TRANSFORM_EACH = "edit.transformEach";
@@ -534,6 +539,11 @@ pub struct DocInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub form_fields: Option<bool>,
+    /// 文件声明自己符合 PDF/A 存档标准（元数据里的 `pdfaid:part`、`pdfaid:conformance`）：写成“PDF/A-1b”“PDF/A-2u”
+    /// “PDF/A-4”这样，改过以后存盘时界面说一声“可能不再符合”（方案 9.1）。没有声明、读不出来时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pdfa: Option<String>,
 }
 
 /// 开着的这份文档是哪个模板（[`DocInfo::template`]）：存盘就是改模板。
@@ -4247,6 +4257,65 @@ pub struct TextNames {
     pub names: Vec<TextName>,
 }
 
+// ---- 查找（《交互设计》6.17）----
+
+/// `text.page` 的参数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct TextPageParams {
+    pub doc_id: u32,
+    pub page_id: u32,
+}
+
+/// `text.page` 的返回值：一页上读得出来的字，连内容组里面的、看不见的（识别出的文字层）一起，按 PDFium 读的先后。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PageText {
+    /// 读的时候文档的版本。
+    pub version: u32,
+    /// 整页的字。行和行之间是一个 `\n`，PDFium 认为词和词之间该有空格的地方是一个空格；行尾断词的连字符写成软连字符
+    /// U+00AD（原文里本来就是软连字符的写成 `-`，页面上画的是连字符）。读不出字的（没有 Unicode 映射、只有私用区
+    /// 字符）、控制符、零宽字符不在里面。没有字的页是空串。
+    pub text: String,
+}
+
+/// `text.rects` 一次最多问几段。
+pub const TEXT_RECTS_MAX: u32 = 1000;
+
+/// [`PageText::text`] 里的一段：第 `from` 个字到第 `to` 个字（Unicode 码位的序号，从 0 起，不含 `to`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct TextRange {
+    pub from: u32,
+    pub to: u32,
+}
+
+/// `text.rects` 的参数。`ranges` 是同一版 [`PageText::text`] 里的几段，最多 [`TEXT_RECTS_MAX`] 段；`from` 不小于 `to`、
+/// 超出文字长度的按参数不合法拒绝。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct TextRectsParams {
+    pub doc_id: u32,
+    pub page_id: u32,
+    pub ranges: Vec<TextRange>,
+}
+
+/// `text.rects` 的返回值。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct TextRects {
+    /// 读的时候文档的版本：和拿 [`PageText`] 时的不一样，说明页面可能改过，界面重新要一遍文字。
+    pub version: u32,
+    /// 和 `ranges` 一一对应。每一段是几个框 `[left, bottom, right, top]`（PDF 用户空间），一行（或者一截）一个，按读的
+    /// 先后；这一段里没有画出来的字（只有换行、空格）时是空的。
+    pub rects: Vec<Vec<[f32; 4]>>,
+}
+
 // ---- 诊断与关于（方案 13.4，《接口协议》12 节的主进程命令）----
 
 /// “关于 MagPDF”要显示的内容（主进程命令 `about_info`）。
@@ -4507,6 +4576,11 @@ mod tests {
         writeln!(
             out,
             "export const TRANSFORM_ITEMS_MAX = {TRANSFORM_ITEMS_MAX} as const;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "export const TEXT_RECTS_MAX = {TEXT_RECTS_MAX} as const;"
         )
         .unwrap();
         writeln!(

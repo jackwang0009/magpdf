@@ -866,6 +866,40 @@ async fn handle_request(
             };
             Ok(Some(frame::response_ok(id, &result)))
         }
+        method::TEXT_PAGE => {
+            let p: messages::TextPageParams = decode(params)?;
+            let (version, text) = engine
+                .engine
+                .page_text(p.doc_id, p.page_id)
+                .await
+                .map_err(map_engine_error)?;
+            let result = messages::PageText {
+                version: wire_version(version),
+                text,
+            };
+            Ok(Some(frame::response_ok(id, &result)))
+        }
+        method::TEXT_RECTS => {
+            let p: messages::TextRectsParams = decode(params)?;
+            let (version, rects) = engine
+                .engine
+                .text_rects(p.doc_id, p.page_id, p.ranges)
+                .await
+                .map_err(map_engine_error)?;
+            let result = messages::TextRects {
+                version: wire_version(version),
+                rects: rects
+                    .into_iter()
+                    .map(|boxes| {
+                        boxes
+                            .into_iter()
+                            .map(|r| [r.left, r.bottom, r.right, r.top])
+                            .collect()
+                    })
+                    .collect(),
+            };
+            Ok(Some(frame::response_ok(id, &result)))
+        }
         method::OBJ_HIT_TEST => {
             let p: ObjHitTestParams = decode(params)?;
             let mode = match p.mode {

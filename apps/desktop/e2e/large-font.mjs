@@ -427,6 +427,19 @@ async function moreScreens(page, { visit, state }) {
     await page.locator('.mg-print-advanced-toggle').click();
     await sleep(1000);
   });
+  // 查找条：输入以后有计数
+  await visit(
+    '查找条',
+    async () => {
+      await runMenu(page, '编辑', '查找…');
+      await page.locator('.mg-find-input:visible').fill('sh');
+    },
+    () =>
+      state(() => {
+        const s = window.__magpdf.store.getState();
+        s.closeFind(s.activeDocumentId);
+      }),
+  );
 }
 
 const results = [];

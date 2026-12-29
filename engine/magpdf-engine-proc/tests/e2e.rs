@@ -2846,6 +2846,239 @@ async fn text_objects_are_named_by_their_first_line() {
     );
 }
 
+/// 查找用的文字（《接口协议》`text.page`、`text.rects`）：提单样本上内容组里的字也在；框在页面里，和段一一对应；改字
+/// 以后重新读是新的，版本号是读的时候的。页号、文档号、段不对时的错误码。作者不许复制的加密文档也能查。
+#[tokio::test]
+async fn page_text_and_rects_cross_the_pipe() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let doc_id = engine.open("freight-bl-composite.pdf").await;
+    let params = json!({ "docId": doc_id, "pageId": 0 });
+    let result = engine.call(method::TEXT_PAGE, params.clone()).await;
+    assert_eq!(result["version"], 0, "{result}");
+    let text = result["text"].as_str().unwrap().to_owned();
+    for expected in [
+        "BILL OF LADING",
+        "SHIPPER",
+        "样本货物 测试用途",
+        "page footer",
+    ] {
+        assert!(text.contains(expected), "{expected}：{text}");
+    }
+    // 一个词的码位范围
+    let range = |text: &str, word: &str| {
+        let at = text.find(word).unwrap();
+        let from = text[..at].chars().count();
+        json!({ "from": from, "to": from + word.chars().count() })
+    };
+    let rects = engine
+        .call(
+            method::TEXT_RECTS,
+            json!({ "docId": doc_id, "pageId": 0, "ranges": [
+                range(&text, "SHIPPER"), range(&text, "page footer"), range(&text, "\n"),
+            ] }),
+        )
+        .await;
+    assert_eq!(rects["version"], 0, "{rects}");
+    let found = rects["rects"].as_array().unwrap();
+    assert_eq!(found.len(), 3, "{rects}");
+    for boxes in &found[..2] {
+        let boxes = boxes.as_array().unwrap();
+        assert_eq!(boxes.len(), 1, "{rects}");
+        let b: Vec<f64> = boxes[0]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n.as_f64().unwrap())
+            .collect();
+        assert_eq!(b.len(), 4, "{rects}");
+        assert!(
+            0.0 <= b[0]
+                && b[0] < b[2]
+                && b[2] <= 600.0
+                && 0.0 <= b[1]
+                && b[1] < b[3]
+                && b[3] <= 850.0,
+            "{rects}"
+        );
+    }
+    assert_eq!(found[2], json!([]), "只有换行的段没有框");
+
+    // 改字以后重新读是新的
+    let names = engine.call(method::TEXT_NAMES, params.clone()).await;
+    let target = names["names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["text"] == "SHIPPER")
+        .and_then(|n| n["id"].as_u64())
+        .unwrap();
+    engine
+        .edit(
+            method::EDIT_SET_TEXT,
+            json!({ "docId": doc_id, "baseVersion": 0, "id": target, "text": "CONSIGNOR" }),
+        )
+        .await;
+    let result = engine.call(method::TEXT_PAGE, params.clone()).await;
+    assert_eq!(result["version"], 1, "{result}");
+    let changed = result["text"].as_str().unwrap();
+    assert!(
+        changed.contains("CONSIGNOR") && !changed.contains("SHIPPER"),
+        "{changed}"
+    );
+
+    let refused = |range: Value| json!({ "docId": doc_id, "pageId": 0, "ranges": [range] });
+    let too_many = vec![json!({ "from": 0, "to": 1 }); 1001];
+    for (name, params) in [
+        (method::TEXT_PAGE, json!({ "docId": doc_id, "pageId": 5 })),
+        (method::TEXT_PAGE, json!({ "docId": 999, "pageId": 0 })),
+        (
+            method::TEXT_RECTS,
+            json!({ "docId": doc_id, "pageId": 5, "ranges": [] }),
+        ),
+        (
+            method::TEXT_RECTS,
+            json!({ "docId": 999, "pageId": 0, "ranges": [] }),
+        ),
+        (method::TEXT_RECTS, refused(json!({ "from": 3, "to": 3 }))),
+        (method::TEXT_RECTS, refused(json!({ "from": 4, "to": 3 }))),
+        (
+            method::TEXT_RECTS,
+            refused(json!({ "from": 0, "to": 100_000 })),
+        ),
+        (
+            method::TEXT_RECTS,
+            json!({ "docId": doc_id, "pageId": 0, "ranges": too_many }),
+        ),
+    ] {
+        let error = engine.call_err(name, params.clone()).await;
+        assert_eq!(
+            error["code"],
+            ErrorCode::InvalidArgument.code(),
+            "{name} {params}: {error}"
+        );
+    }
+
+    // 作者不许复制：查找照样能读
+    let dir = permission_dir("find");
+    let file = dir.join("no-copy.pdf");
+    write_encrypted(&file, Encrypted::new(Handler::Aes128, "", "权限", NO_COPY));
+    let doc = engine.open_encrypted(&file, None).await;
+    assert_eq!(doc["permissions"]["copy"], false, "{doc}");
+    let locked = doc["docId"].as_u64().unwrap();
+    let result = engine
+        .call(method::TEXT_PAGE, json!({ "docId": locked, "pageId": 0 }))
+        .await;
+    assert_eq!(result["text"], "Locked", "{result}");
+    let rects = engine
+        .call(
+            method::TEXT_RECTS,
+            json!({ "docId": locked, "pageId": 0, "ranges": [{ "from": 0, "to": 6 }] }),
+        )
+        .await;
+    assert_eq!(rects["rects"][0].as_array().unwrap().len(), 1, "{rects}");
+    drop(engine);
+}
+
+/// 一页空白、元数据声明 PDF/A-2b 的文件。
+fn pdfa_pdf() -> Vec<u8> {
+    let xmp = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\
+        <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+        <rdf:Description rdf:about=\"\" xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\">\
+        <pdfaid:part>2</pdfaid:part><pdfaid:conformance>B</pdfaid:conformance>\
+        </rdf:Description></rdf:RDF></x:xmpmeta>";
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /Metadata 4 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>".to_owned(),
+        format!(
+            "<< /Type /Metadata /Subtype /XML /Length {} >>\nstream\n{xmp}\nendstream",
+            xmp.len()
+        ),
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, object) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend(format!("{} 0 obj\n{object}\nendobj\n", index + 1).into_bytes());
+    }
+    let xref = out.len();
+    out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).into_bytes());
+    for offset in offsets {
+        out.extend(format!("{offset:010} 00000 n \n").into_bytes());
+    }
+    out.extend(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .into_bytes(),
+    );
+    out
+}
+
+/// `DocInfo.pdfa`：打开时照文件的声明，改过、存过盘以后还是它（界面存盘时说一声）；没声明的、从模板新建的、新建的
+/// 空白文档没有。
+#[tokio::test]
+async fn the_pdfa_declaration_is_reported_while_the_document_is_open() {
+    let dir = TempDir::new("pdfa-e2e");
+    let archive = dir.join("archive.pdf");
+    let from_template = dir.join("from-template.pdf");
+    std::fs::write(&archive, pdfa_pdf()).unwrap();
+    std::fs::write(&from_template, pdfa_pdf()).unwrap();
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+
+    let doc = engine
+        .call(method::DOC_OPEN, json!({ "path": archive }))
+        .await;
+    assert_eq!(doc["pdfa"], "PDF/A-2b", "{doc}");
+    let doc_id = doc["docId"].as_u64().unwrap();
+    engine
+        .edit(method::EDIT_INSERT_SHAPE, draw(doc_id, 0))
+        .await;
+    engine
+        .call(method::DOC_SAVE, json!({ "docId": doc_id }))
+        .await;
+    engine.event(event::DOC_SAVED).await;
+    // 没有限制的文档解锁直接返回现在的 DocInfo
+    let now = engine.unlock(doc_id, "x").await.unwrap();
+    assert_eq!(now["pdfa"], "PDF/A-2b", "{now}");
+    engine.close(doc_id).await;
+    let again = engine
+        .call(method::DOC_OPEN, json!({ "path": archive }))
+        .await;
+    assert_eq!(again["pdfa"], "PDF/A-2b", "{again}");
+    engine.close(again["docId"].as_u64().unwrap()).await;
+
+    let copy = engine
+        .call(
+            method::DOC_OPEN,
+            json!({ "path": from_template, "draft": true }),
+        )
+        .await;
+    assert!(copy.get("pdfa").is_none(), "{copy}");
+    let blank = dir.join("blank.pdf");
+    engine
+        .call(
+            method::DOC_CREATE_BLANK,
+            json!({ "path": blank, "width": 200, "height": 200 }),
+        )
+        .await;
+    let blank = engine
+        .call(method::DOC_OPEN, json!({ "path": blank, "draft": true }))
+        .await;
+    assert!(blank.get("pdfa").is_none(), "{blank}");
+    let plain = engine
+        .call(
+            method::DOC_OPEN,
+            json!({ "path": sample("freight-bl-composite.pdf") }),
+        )
+        .await;
+    assert!(plain.get("pdfa").is_none(), "{plain}");
+    drop(engine);
+}
+
 /// 版本比软件新的组件（`comp.tooNew`、5002）、改字前问一声（`text.checkText`）、图层面板拖进拖出编组
 /// （`edit.regroup`）：参数、返回值、错误码经管道走一遍。
 #[tokio::test]
@@ -10677,10 +10910,18 @@ async fn print_preview_and_check_leave_out_hidden_objects() {
     let (shown_box, hidden_box) = (bbox(&objects[3]), bbox(&objects[4]));
     let other_page = ids_of_page(&mut engine, doc_id, 1).await[0];
 
-    // 屏幕上先画出来，记下样子和保真结论
+    // 屏幕上先画出来，记下样子和保真结论。页面显示以后引擎趁空闲校验，等它有了结论再记：不然后面比的时候可能正好
+    // 校验完，“pending”成了“ok”（机器忙的时候碰到过）
     let region = shm::open(&engine.session).unwrap();
     let tile = page_tile(&mut engine, &region, doc_id).await;
-    let fidelity = engine.fidelity_of_first_page(doc_id).await;
+    let waiting = Instant::now();
+    let fidelity = loop {
+        let now = engine.fidelity_of_first_page(doc_id).await;
+        if now != "pending" || waiting.elapsed() > Duration::from_secs(20) {
+            break now;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
 
     let checked = engine.call(method::PRINT_CHECK, check_params(doc_id)).await;
     assert_eq!(barcode_texts(&checked), ["SHOWN-1", "HIDDEN-1"]);
@@ -12671,8 +12912,8 @@ const WRITING_METHODS: [&str; 6] = [
 const OTHER_METHODS: &str = "session.hello session.ping session.shutdown session.configure doc.open \
     doc.createBlank doc.createBuiltin template.builtins template.inspect overlay.basePage \
     doc.createOverlay doc.close doc.unlock doc.snapshot obj.list obj.hitTest obj.get obj.imageCrop \
-    obj.imageSource obj.exportImage text.line text.checkText text.checkNumbers text.names \
-    edit.transform \
+    obj.imageSource obj.exportImage text.line text.checkText text.checkNumbers text.names text.page \
+    text.rects edit.transform \
     edit.transformEach \
     edit.setText edit.setTextFont edit.setStyle font.system font.document color.document \
     color.objects color.pick color.show edit.zOrder edit.delete clipboard.copy edit.paste \

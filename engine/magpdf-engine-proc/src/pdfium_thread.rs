@@ -45,7 +45,7 @@ use magpdf_ipc::messages::{
     MAX_BLANK_PAGES, MAX_BLANK_SIDE_PT, ObjectColors, OverlayBasePage, PickedColor,
     PrintAnnotations, PrintCheck, PrintLayoutCalibrationParams, PrintLayoutCheckParams,
     PrintLayoutPreviewParams, PrintPreview, SaveMode, TemplateInspectParams, TemplatePreview,
-    TextCheckNumbersParams, TransformLabel, UsedColor, WrongNumber,
+    TextCheckNumbersParams, TextRange, TransformLabel, UsedColor, WrongNumber,
 };
 use magpdf_print::barcode::{Capture, CheckError, Inspection, capture, check_page};
 use magpdf_print::layout::{Layout, LayoutError, LayoutInput, layout};
@@ -664,6 +664,19 @@ pub enum Job {
         page_id: u32,
         reply: Reply<(u64, Vec<(ObjectId, String)>)>,
     },
+    /// 一页上读得出来的字（`text.page`），连同读的时候的版本号。只读。
+    PageText {
+        doc_id: u32,
+        page_id: u32,
+        reply: Reply<(u64, String)>,
+    },
+    /// 一页上几段字画在哪（`text.rects`，段按 `text.page` 的字数），连同版本号。只读。
+    TextRects {
+        doc_id: u32,
+        page_id: u32,
+        ranges: Vec<TextRange>,
+        reply: Reply<(u64, Vec<Vec<pdfium_sys::Rect>>)>,
+    },
     HitTest {
         doc_id: u32,
         page_id: u32,
@@ -1169,6 +1182,36 @@ impl EngineHandle {
         self.ask(|reply| Job::TextNames {
             doc_id,
             page_id,
+            reply,
+        })
+        .await
+    }
+
+    /// 一页上读得出来的字：`(版本号, 字)`。
+    pub async fn page_text(
+        &self,
+        doc_id: u32,
+        page_id: u32,
+    ) -> std::result::Result<(u64, String), EngineError> {
+        self.ask(|reply| Job::PageText {
+            doc_id,
+            page_id,
+            reply,
+        })
+        .await
+    }
+
+    /// 一页上几段字画在哪：`(版本号, 每段的框)`。
+    pub async fn text_rects(
+        &self,
+        doc_id: u32,
+        page_id: u32,
+        ranges: Vec<TextRange>,
+    ) -> std::result::Result<(u64, Vec<Vec<pdfium_sys::Rect>>), EngineError> {
+        self.ask(|reply| Job::TextRects {
+            doc_id,
+            page_id,
+            ranges,
             reply,
         })
         .await
@@ -2157,6 +2200,27 @@ impl PdfiumState {
                     Ok((d.session.version(), names))
                 }));
             }
+            Job::PageText {
+                doc_id,
+                page_id,
+                reply,
+            } => {
+                let _ = reply.send(self.page_of(doc_id, page_id).and_then(|(d, page)| {
+                    let text = d.session.page_text(page)?;
+                    Ok((d.session.version(), text))
+                }));
+            }
+            Job::TextRects {
+                doc_id,
+                page_id,
+                ranges,
+                reply,
+            } => {
+                let _ = reply.send(self.page_of(doc_id, page_id).and_then(|(d, page)| {
+                    let rects = d.session.text_rects(page, &ranges)?;
+                    Ok((d.session.version(), rects))
+                }));
+            }
             Job::HitTest {
                 doc_id,
                 page_id,
@@ -2606,11 +2670,18 @@ impl PdfiumState {
         // 用权限密码打开的，这里就什么都许可了
         let permissions = permissions::of(session.document());
         let from_snapshot = snapshot.is_some();
+        // 从模板新建、新建空白的文档（没保存过的草稿）不算 PDF/A；从自动备份恢复的照备份里写的
+        let pdfa = if draft && !from_snapshot {
+            None
+        } else {
+            session.pdfa().map(str::to_owned)
+        };
         let entry = OpenDoc {
             doc_id,
             path,
             title,
             draft,
+            pdfa,
             // 从自动备份打开的：和磁盘上的文件不一样，算没保存；备份里就是现在这一版，不用马上再备份
             saved_version: (!from_snapshot && !draft).then_some(session.version()),
             dirty_since: (from_snapshot || draft).then(Instant::now),
@@ -3539,6 +3610,8 @@ struct OpenDoc {
     fonts: FontCache,
     /// 现在许可做什么：打开时照 PDFium 说的，`doc.unlock` 解开后什么都许可。
     permissions: DocPermissions,
+    /// 打开时文件声明的 PDF/A 级别（`DocInfo.pdfa`）：打开期间不变，存盘以后也一样。
+    pdfa: Option<String>,
 }
 
 impl OpenDoc {
@@ -3967,6 +4040,7 @@ fn info(d: &OpenDoc) -> DocInfo {
         template: None,
         tagged: d.session.tagged().then_some(true),
         form_fields: d.session.has_form_fields().then_some(true),
+        pdfa: d.pdfa.clone(),
     }
 }
 

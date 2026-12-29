@@ -77,6 +77,14 @@ import { carryNumbers } from './numberCheck';
 import type { NumberPageEntry } from './numberCheck';
 import { STARTER_PANELS } from '../workspace/workspaceTypes';
 
+/** 一份文档的查找条（《交互设计》6.17）。结果记在查找会话里（`store/findSession`）。 */
+export interface FindState {
+  readonly open: boolean;
+  readonly query: string;
+  /** 每要一次“把光标放进查找框、全选”加 1 */
+  readonly focus: number;
+}
+
 /**
  * 编辑器状态（Zustand）：文档快照、每个文档的视图/选区、工具、工作区开关。
  * 画布控制器在 React 之外订阅它；面板用 `useEditorStore(selector)`。
@@ -141,6 +149,8 @@ export interface DocumentState {
   readonly ocr?: Readonly<Record<number, OcrPageState>>;
   /** 识别面板里的查找高亮；没有在查找时没有这一项 */
   readonly ocrHighlight?: OcrHighlight;
+  /** 查找条；这份文档没开过查找时没有这一项 */
+  readonly find?: FindState;
   /** 后台自动识别扫描页（方案 6.2 第 5 步）。开始问引擎哪些页是扫描页之前没有这一项 */
   readonly ocrAuto?: OcrAutoState;
   /** 保真校验有了结论的页（按页面编号 `PageSnapshot.key`）。没有 `key` 的页（模拟文档）都当查过 */
@@ -387,7 +397,7 @@ export interface EditorState {
   readonly fontSizePreview: FontSizeName | null;
   /** 现在用的快捷键：默认表加 `settings.shortcuts` 里用户改的。按键、菜单和提示都看它 */
   readonly shortcutMap: ShortcutMap;
-  /** 每要一次“把光标放进识别面板的查找框”（Ctrl+F）加 1，面板看到它变了就聚焦查找框 */
+  /** 每要一次“把光标放进识别面板的查找框”（“查找识别出的文字”）加 1，面板看到它变了就聚焦查找框 */
   readonly ocrFindRequest: number;
   /** 每要一次“页面属性”（画布右键）加 1，信息面板看到它变了就滚到“页面”那一节 */
   readonly pageInfoRequest: number;
@@ -498,6 +508,11 @@ export interface EditorState {
   markOcrStale(id: string, pages: readonly number[]): void;
   /** 识别面板里的查找高亮；null 清掉。 */
   setOcrHighlight(id: string, highlight: OcrHighlight | null): void;
+  /** 打开查找条、让查找框拿到焦点并全选（开着时再按 Ctrl+F 也是这个）。查找词照原来的。 */
+  openFind(id: string): void;
+  setFindQuery(id: string, query: string): void;
+  /** 收起查找条：查找词留着，下次打开接着用。 */
+  closeFind(id: string): void;
   /** 引擎认出的扫描页（要自动识别的）；`checked` 为真表示全部页都问过了。暂停与否不变。 */
   setOcrScanPages(id: string, scanPages: readonly number[], checked: boolean): void;
   /** 暂停、继续后台自动识别。 */
@@ -1276,6 +1291,25 @@ export function createEditorStore(): EditorStore {
           }
           return { ...doc, ocrHighlight: highlight };
         });
+      },
+
+      openFind(id) {
+        updateDocument(id, (doc) => ({
+          ...doc,
+          find: { open: true, query: doc.find?.query ?? '', focus: (doc.find?.focus ?? 0) + 1 },
+        }));
+      },
+
+      setFindQuery(id, query) {
+        updateDocument(id, (doc) =>
+          !doc.find || doc.find.query === query ? doc : { ...doc, find: { ...doc.find, query } },
+        );
+      },
+
+      closeFind(id) {
+        updateDocument(id, (doc) =>
+          !doc.find?.open ? doc : { ...doc, find: { ...doc.find, open: false } },
+        );
       },
 
       setOcrScanPages(id, scanPages, checked) {

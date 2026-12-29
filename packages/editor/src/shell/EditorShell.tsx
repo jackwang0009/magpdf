@@ -11,6 +11,7 @@ import { createMockDocument } from '../document/mockDocument';
 import { hasBackdrop } from '../document/fieldOrder';
 import { overflowingNames } from '../document/fillFields';
 import { nextShape } from '../document/shapes';
+import { pageNeedle } from '../document/textSearch';
 import { describeError } from '../engine/transport';
 import { format, t } from '../i18n';
 import { watchSelectedBarcode } from '../store/barcodeReads';
@@ -26,6 +27,7 @@ import {
 } from '../store/editorStore';
 import type { EditorStore, ImageCropTarget } from '../store/editorStore';
 import { exportableSelection, openExportImages } from '../store/exportSelection';
+import { findRegistry } from '../store/findSession';
 import { hiddenPerPage } from '../store/hiddenObjects';
 import { noPrintOnPage } from '../store/noPrint';
 import {
@@ -996,6 +998,23 @@ export function EditorShell({
           showRecognitionPanel();
           store.getState().requestOcrFind();
           return true;
+        case 'edit.find':
+        case 'edit.findNext':
+        case 'edit.findPrevious': {
+          // 没有打开的文档时也算处理了：别让浏览器弹出自带的查找条
+          const id = store.getState().activeDocumentId;
+          if (!id) return true;
+          const find = store.getState().documents[id]?.find;
+          // 上一处、下一处：查找条关着、还没输入字时等于“查找…”
+          if (command !== 'edit.find' && find?.open && pageNeedle(find.query) !== '') {
+            findRegistry(store)
+              .get(id)
+              ?.step(command === 'edit.findNext' ? 1 : -1);
+          } else {
+            store.getState().openFind(id);
+          }
+          return true;
+        }
         case 'text.character':
         case 'text.paragraph':
           openPanel(command === 'text.character' ? 'character' : 'paragraph');

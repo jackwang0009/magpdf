@@ -37,4 +37,9 @@ tagged?: boolean,
 /**
  * 文件里有能填的表单域（打印对话框的“仅表单域内容”照它亮）。没有时省略。
  */
-formFields?: boolean, };
+formFields?: boolean, 
+/**
+ * 文件声明自己符合 PDF/A 存档标准（元数据里的 `pdfaid:part`、`pdfaid:conformance`）：写成“PDF/A-1b”“PDF/A-2u”
+ * “PDF/A-4”这样，改过以后存盘时界面说一声“可能不再符合”（方案 9.1）。没有声明、读不出来时省略。
+ */
+pdfa?: string, };

@@ -46,6 +46,8 @@ pub(crate) struct Source {
     pub(crate) catalog: Option<CatalogFacts>,
     /// 有图像、内容组自己带着 `/OC`（取对象的图层名要解内容流，见 [`crate::edit`] 的 `layers`）。
     pub(crate) layered_xobjects: bool,
+    /// 文件声明的 PDF/A 级别（[`crate::pdfa`]）。加了密的同 `catalog`，打开编辑时另看。
+    pub(crate) pdfa: Option<String>,
 }
 
 /// 打开磁盘上要编辑的文件：同 [`Document::load_file`]，加了密又缺 `/ID` 的先在内存里补上（磁盘上的文件不动）。
@@ -136,6 +138,7 @@ pub(crate) fn prepare<'lib>(lib: &'lib Library, doc: Document<'lib>) -> (Documen
         borrowing,
         catalog,
         layered_xobjects,
+        pdfa,
     }) = scanned
     else {
         source.check_each = true;
@@ -144,6 +147,7 @@ pub(crate) fn prepare<'lib>(lib: &'lib Library, doc: Document<'lib>) -> (Documen
     };
     source.catalog = catalog.filter(|_| !encrypted);
     source.layered_xobjects = layered_xobjects;
+    source.pdfa = pdfa.filter(|_| !encrypted);
     if encrypted {
         source.check_each = borrowing;
         source.read_only = broken;
@@ -188,6 +192,7 @@ struct Scanned {
     borrowing: bool,
     catalog: Option<CatalogFacts>,
     layered_xobjects: bool,
+    pdfa: Option<String>,
 }
 
 /// 读写层看一遍。读不了的是 `None`。
@@ -198,13 +203,20 @@ fn scan(bytes: &Arc<Vec<u8>>) -> Option<Scanned> {
         borrowing: repair::may_borrow(&pdf),
         catalog: facts::catalog_facts(&pdf),
         layered_xobjects: facts::has_layered_xobjects(&pdf),
+        pdfa: crate::pdfa::level(&pdf),
     })
 }
 
-/// 加了密的读写层解不开：让 PDFium 去掉加密存一份（只在内存里）再看目录。
-pub(crate) fn decrypted_catalog(doc: &Document<'_>) -> Option<CatalogFacts> {
-    let bytes = doc.save_to_vec(SaveFlags::REMOVE_SECURITY).ok()?;
-    facts::catalog_facts(&PdfDocument::load(bytes).ok()?)
+/// 加了密的读写层解不开：让 PDFium 去掉加密存一份（只在内存里）再看目录和 PDF/A 的声明。
+pub(crate) fn decrypted_catalog(doc: &Document<'_>) -> (Option<CatalogFacts>, Option<String>) {
+    let Some(pdf) = doc
+        .save_to_vec(SaveFlags::REMOVE_SECURITY)
+        .ok()
+        .and_then(|bytes| PdfDocument::load(bytes).ok())
+    else {
+        return (None, None);
+    };
+    (facts::catalog_facts(&pdf), crate::pdfa::level(&pdf))
 }
 
 fn still_mistyped(patched: &Document<'_>) -> bool {

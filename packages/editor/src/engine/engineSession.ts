@@ -118,6 +118,7 @@ import type {
   PrinterCapabilitiesParams,
   PrinterInfo,
   PrinterOffsetParams,
+  PageText,
   PrinterPropertiesParams,
   RenderRegionParams,
   RenderRegionResult,
@@ -136,6 +137,10 @@ import type {
   TextLineResult,
   TextNames,
   TextNamesParams,
+  TextPageParams,
+  TextRange,
+  TextRects,
+  TextRectsParams,
   TransformItem,
   TransformLabel,
   WrongNumbers,
@@ -173,6 +178,7 @@ import type {
   PageEditability,
   PageFontList,
   PageObjectMarks,
+  PageTextRects,
   PageTransform,
   PathStylePatch,
   ShapeRequest,
@@ -633,8 +639,10 @@ interface EngineDocument {
   draft: boolean;
   /** 文件带着无障碍标签（`DocInfo.tagged`） */
   tagged: boolean;
-  /** 存盘时“标签可能不完整”说过了（每次打开只说一次） */
-  taggedNoted: boolean;
+  /** 文件声明自己符合的 PDF/A 标准（`DocInfo.pdfa`）；没有声明时是 undefined */
+  pdfa: string | undefined;
+  /** 存盘时的那句提醒（标签可能不完整、可能不再符合 PDF/A）说过了（每次打开只说一次） */
+  saveNoted: boolean;
   /** 引擎里的文档编号；引擎重启期间是 null */
   docId: number | null;
   /** 引擎里这份文档的版本号（界面知道的最新值），修改命令的 `baseVersion` 用它 */
@@ -1187,7 +1195,7 @@ export class EngineSession implements EditorHost {
           const { setStatusMessage } = this.store.getState();
           const text =
             skipped === null ? done : format(t.host.savedLayersSkipped, { saved: done, skipped });
-          const message = this.withTaggedNote(document, text, unsaved || document.version > 0);
+          const message = this.withSaveNote(document, text, unsaved || document.version > 0);
           if (skipped === null) setStatusMessage(message);
           else setStatusMessage(message, 'warning');
         } catch (error) {
@@ -1204,12 +1212,15 @@ export class EngineSession implements EditorHost {
   }
 
   /**
-   * 带无障碍标签的文档改过对象或页面以后第一次存成了：状态栏那句后面接“标签可能不完整”（每次打开只说一次）。
+   * 改过对象或页面以后第一次存成了：按 PDF/A 做的文档，状态栏那句后面接“可能不再符合这个标准”；带无障碍标签的接
+   * “标签可能不完整”。两样都有时只说 PDF/A 那一句；每次打开只说一次。
    */
-  private withTaggedNote(document: EngineDocument, message: string, changed: boolean): string {
-    if (!document.tagged || document.taggedNoted || !changed) return message;
-    document.taggedNoted = true;
-    return format(t.host.savedTagged, { saved: message });
+  private withSaveNote(document: EngineDocument, message: string, changed: boolean): string {
+    if (!changed || document.saveNoted || (!document.pdfa && !document.tagged)) return message;
+    document.saveNoted = true;
+    return document.pdfa
+      ? format(t.host.savedPdfa, { saved: message, level: document.pdfa })
+      : format(t.host.savedTagged, { saved: message });
   }
 
   /**
@@ -2430,7 +2441,7 @@ export class EngineSession implements EditorHost {
     if (fallback) text += t.optimize.fallback;
     if (skipped !== null) text = format(t.host.savedLayersSkipped, { saved: text, skipped });
     const document = this.documents.get(documentId);
-    if (document) text = this.withTaggedNote(document, text, changed);
+    if (document) text = this.withSaveNote(document, text, changed);
     const warning = fallback || skipped !== null;
     this.store.getState().setStatusMessage(text, warning ? 'warning' : undefined);
   }
@@ -2776,7 +2787,8 @@ export class EngineSession implements EditorHost {
       title: info.title,
       draft: info.draft === true,
       tagged: info.tagged === true,
-      taggedNoted: false,
+      pdfa: info.pdfa,
+      saveNoted: false,
       docId: info.docId,
       version: snapshot.version,
       pages: pagesOf(snapshot),
@@ -3242,6 +3254,8 @@ export class EngineSession implements EditorHost {
       readBarcode: (objectId) => this.readBarcode(id, objectId),
       checkNumbers: (page) => this.checkNumbers(id, page),
       textNames: (page) => this.textNames(id, page),
+      pageText: (page) => this.pageText(id, page),
+      textRects: (page, ranges) => this.textRects(id, page, ranges),
       setClip: (objectIds, shape, feedback) => {
         const document = this.documents.get(id);
         if (!document) feedback?.failed(t.host.cannotEdit);
@@ -4055,6 +4069,56 @@ export class EngineSession implements EditorHost {
     // 问的时候页面可能挪过位置
     const now = document.pages.indexOf(page);
     return new Map(result.names.map(({ id, text }) => [objectId(now, id), text]));
+  }
+
+  // ---------- 查找文档里的字（只读） ----------
+
+  /** 一页读得出来的字（`text.page`）。页序号的换法同 {@link checkNumbers}。 */
+  private async pageText(documentId: string, index: number): Promise<PageText | null> {
+    const asked = await this.askPage(documentId, index, METHOD.TEXT_PAGE);
+    if (!asked) return null;
+    const params: TextPageParams = { docId: asked.docId, pageId: asked.page.pageId };
+    return this.askOptional<PageText>(METHOD.TEXT_PAGE, params);
+  }
+
+  /** 页面文字里几段字的框（`text.rects`），换成页面坐标。 */
+  private async textRects(
+    documentId: string,
+    index: number,
+    ranges: readonly TextRange[],
+  ): Promise<PageTextRects | null> {
+    const asked = await this.askPage(documentId, index, METHOD.TEXT_RECTS);
+    if (!asked) return null;
+    const { document, docId, page } = asked;
+    // 先取显示矩阵再问框：问框之前页面转过的话，框的版本就和文字的对不上，会重新读
+    const display = page.display ?? (await this.displayOf(document, page));
+    if (!display) throw new Error(t.fonts.pagesGone);
+    const params: TextRectsParams = { docId, pageId: page.pageId, ranges: [...ranges] };
+    const result = await this.askOptional<TextRects>(METHOD.TEXT_RECTS, params);
+    if (!result) return null;
+    return {
+      version: result.version,
+      rects: result.rects.map((boxes) => boxes.map((box) => userBoxToPageRect(display, box))),
+    };
+  }
+
+  /**
+   * 查一页之前：页序号换成页本身（排队等着时页挪了位置不会查错页），等这份文档排着的修改都有了结果。引擎没有
+   * 这个方法时给 null。
+   */
+  private async askPage(
+    documentId: string,
+    index: number,
+    method: string,
+  ): Promise<{ document: EngineDocument; docId: number; page: EnginePage } | null> {
+    const document = this.documents.get(documentId);
+    if (!document) throw new Error(t.fonts.documentGone);
+    if (this.missingMethods.has(method)) return null;
+    const page = document.pages[index];
+    if (!page) throw new Error(t.fonts.pagesGone);
+    const docId = await this.idleDocId(documentId, document);
+    if (!document.pages.includes(page)) throw new Error(t.fonts.pagesGone);
+    return { document, docId, page };
   }
 
   // ---------- 颜色（颜色面板、吸管） ----------
@@ -5819,8 +5883,9 @@ export class EngineSession implements EditorHost {
         this.store.getState().setProtection(document.id, match);
         this.store.getState().setTemplate(document.id, match.template);
         this.store.getState().setFormFields(document.id, match.formFields === true);
-        // 还是同一次打开：说过的“标签可能不完整”不再说
+        // 还是同一次打开：存盘时说过的提醒不再说
         document.tagged = match.tagged === true;
+        document.pdfa = match.pdfa;
         // 新引擎的页面编号重新来过，结论也重新记
         this.store.getState().notePagesChecked(document.id, null);
         this.noteChecked(document, snapshot.pages);

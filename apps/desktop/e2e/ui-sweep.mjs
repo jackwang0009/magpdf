@@ -479,6 +479,8 @@ try {
         );
       }
       if (id) s.clearHiddenAndLocked(id);
+      // 查找条开着的话收起：不然下一项“查找下一处”只是挪了焦点
+      if (id) s.closeFind(id);
       if (id) {
         s.setSelection(id, []);
         s.setView(id, baseline.view);
@@ -842,6 +844,26 @@ try {
       await sweep(`选项栏 ${tool}`, '.mg-options', pick);
     }
     await sweep('状态栏', '.mg-status');
+    // 查找条（画布右上角）：没输入字时上一处、下一处灰着；输入以后三个按钮各点一遍
+    if (STATES[stateName] !== null) {
+      const openFind = async () => {
+        await runMenu(page, '编辑', '查找…');
+        await page.locator('.mg-find-input:visible').waitFor({ timeout: 2000 });
+      };
+      await openFind();
+      await sweep('查找条（没输入字）', '.mg-find-bar', openFind);
+      const searching = async () => {
+        await openFind();
+        await page.locator('.mg-find-input:visible').fill('a');
+        await sleep(400);
+      };
+      await searching();
+      await sweep('查找条', '.mg-find-bar', searching);
+      await page.evaluate(() => {
+        const s = window.__magpdf.store.getState();
+        s.closeFind(s.activeDocumentId);
+      });
+    }
     await eachPanel((name, mark) => sweep(`面板 ${name}`, '[data-sweep]', mark));
   }
 
@@ -995,6 +1017,15 @@ try {
       await sweep(`选项栏 ${tool}`, '.mg-options', pick);
     }
     await sweep('状态栏', '.mg-status');
+    if (STATES[stateName] !== null) {
+      const openFind = async () => {
+        await runMenu(page, '编辑', '查找…');
+        await page.locator('.mg-find-input:visible').waitFor({ timeout: 2000 });
+      };
+      await openFind();
+      await sweep('查找条', '.mg-find-bar', openFind);
+      await reset();
+    }
     await eachPanel((name, mark) => sweep(`面板 ${name}`, '[data-sweep]', mark));
   }
 

@@ -8,6 +8,7 @@
  *   - 左边“组件”标签的文字和下面的搜索框对齐；组件名不截断（默认宽、拖到最窄）
  *   - 属性面板没选中对象时写当前页的情况
  *   - 识别面板只有一条滚动条（样张一页四十行字，结果列表放不下），上下两段的控件不跑出面板，查找框的提示字放得下
+ *   - 查找条整个在画布里（让出标尺），提示字、计数放得下，三个按钮都看得见
  * 不对的地方逐条打印（哪种窗口、哪个工具、超出多少），最后有不对的就失败。
  *
  * 先构建发布版（步骤见 smoke.mjs 开头），再运行：
@@ -148,6 +149,7 @@ async function measureAll({ fontSize, px, label, shotName }) {
         check,
       );
       await page.screenshot({ path: join(shots, `${shotName}-${name}.png`) });
+      await checkFind(page, `${shotName}-${name}`, check);
       // 下一种窗口从“图层”在前面量起
       await page.locator('.dv-tab', { hasText: /^图层$/ }).click();
     }
@@ -528,6 +530,45 @@ async function checkRecognition(page, shot, check) {
   });
   checkTabs(lower, check);
   return { 面板高: measured.height, 中间高: measured.middle, 整个滚: measured.whole };
+}
+
+/** 查找条：浮在画布右上角，整个在画布里（不盖标尺），提示字、计数、按钮都放得下。 */
+async function checkFind(page, shot, check) {
+  await runMenu(page, '编辑', '查找…');
+  const input = page.locator('.mg-find-input:visible');
+  await input.fill('item');
+  const count = page.locator('.mg-find-bar:visible .mg-find-count');
+  // 四十行，每行一处
+  await waitFor('找完', async () => /\/40$/.test(await count.textContent()), 10_000, 100);
+  await frames(page);
+  const measured = await page.evaluate(() => {
+    const bar = [...document.querySelectorAll('.mg-find-bar')].find((n) => n.checkVisibility());
+    const box = bar.getBoundingClientRect();
+    const area = bar.closest('.mg-canvas-area').getBoundingClientRect();
+    const ruler = Number.parseFloat(getComputedStyle(bar).getPropertyValue('--mg-ruler-size'));
+    const field = bar.querySelector('input');
+    const typed = field.value;
+    field.value = field.placeholder;
+    const hintOver = field.scrollWidth - field.clientWidth;
+    field.value = typed;
+    const counter = bar.querySelector('.mg-find-count');
+    const hidden = [...bar.querySelectorAll('button')].filter((button) => {
+      const rect = button.getBoundingClientRect();
+      return rect.width < 8 || rect.right > box.right + 0.5;
+    });
+    return {
+      outside: Math.max(area.left + ruler - box.left, box.right - area.right, area.top - box.top),
+      hintOver,
+      countOver: counter.scrollWidth - counter.clientWidth,
+      hidden: hidden.length,
+    };
+  });
+  check(measured.outside <= 0.5, `查找条超出画布 ${measured.outside} px`);
+  check(measured.hintOver <= 0, `查找框的提示字放不下，差 ${measured.hintOver} px`);
+  check(measured.countOver <= 0, `查找条的计数放不下，差 ${measured.countOver} px`);
+  check(measured.hidden === 0, `查找条有 ${measured.hidden} 个按钮看不全`);
+  await page.screenshot({ path: join(shots, `${shot}-find.png`) });
+  await input.press('Escape');
 }
 
 /** 一页 A4 装箱单：两个色块（给“选中”用），四十行字（识别出来列表放不下）。 */

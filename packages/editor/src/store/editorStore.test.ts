@@ -204,7 +204,7 @@ describe('编辑器状态：识别文字', () => {
     expect(store.getState().documents['doc']!.ocrHighlight).toBeUndefined();
   });
 
-  it('识别语言和 Ctrl+F 的请求', () => {
+  it('识别语言和查找识别出的文字的请求', () => {
     const { store } = setup();
     expect(store.getState().ocrLanguage).toBe('mixed');
     store.getState().setOcrLanguage('english');

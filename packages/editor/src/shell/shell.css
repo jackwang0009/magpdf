@@ -2224,10 +2224,50 @@ button.mg-history-step:not(:disabled):hover {
   width: 100%;
   height: 100%;
 }
-.mg-doc-panel > .mg-canvas {
+/* 画布和浮在它右上角的查找条 */
+.mg-canvas-area {
+  position: relative;
   flex: 1;
   min-height: 0;
-  height: auto;
+}
+.mg-find-bar {
+  position: absolute;
+  z-index: 2;
+  top: 6px;
+  right: 14px;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  /* 窄窗口里输入框缩短，不撑出画布 */
+  max-width: calc(100% - var(--mg-ruler-size) - 20px);
+  padding: 4px;
+  background: var(--mg-panel);
+  border: 1px solid var(--mg-line);
+  border-radius: 3px;
+  box-shadow: 0 4px 12px var(--mg-page-outline);
+}
+.mg-find-bar.mg-below-ruler {
+  top: calc(var(--mg-ruler-size) + 6px);
+}
+.mg-find-input {
+  flex: 0 1 calc(200px * var(--mg-font-scale));
+  width: calc(200px * var(--mg-font-scale));
+  min-width: 48px;
+}
+.mg-find-count {
+  flex: none;
+  min-width: calc(48px * var(--mg-font-scale));
+  padding: 0 4px;
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
+  text-align: right;
+  white-space: nowrap;
+}
+.mg-find-previous svg {
+  transform: rotate(-90deg);
+}
+.mg-find-next svg {
+  transform: rotate(90deg);
 }
 .mg-doc-banner {
   flex: none;

@@ -5,9 +5,11 @@ import type {
   FontChoice,
   ImageCropInfo,
   LineDash,
+  PageText,
   SeamEdge,
   ShapeKind,
   SystemFont,
+  TextRange,
   TransformLabel,
   WrongNumbers,
 } from '@magpdf/protocol';
@@ -251,6 +253,12 @@ export interface DissolveResult {
   readonly keptWhole: number;
 }
 
+/** `text.rects` 的结果换成页面坐标之后：和问的几段一一对应，每段几个框（pt）。 */
+export interface PageTextRects {
+  readonly version: number;
+  readonly rects: readonly (readonly Rect[])[];
+}
+
 /**
  * 调用的人想自己说明结果时给的回调（字符面板把原因写进状态栏、让控件退回原来的值）。给了它：做成了调 `done`，
  * 做不成调 `failed`（`message` 是引擎写给用户看的原因，可以直接显示），宿主不再弹框；没给的话做不成时由
@@ -484,6 +492,16 @@ export interface DocumentEditor {
    * 读不出字的）不在里面。只读，规矩同 {@link readBarcode}。
    */
   textNames?(page: number): Promise<ReadonlyMap<string, string> | null>;
+  /**
+   * 第 `page` 页读得出来的字（`text.page`，连内容组里面的、看不见的文字层），查找用。只读，规矩同 {@link readBarcode}：
+   * 引擎没有这个方法时给 null。
+   */
+  pageText?(page: number): Promise<PageText | null>;
+  /**
+   * {@link pageText} 那份字里的几段画在页面的什么地方（`text.rects`），换成了页面坐标。一次最多 `TEXT_RECTS_MAX` 段。
+   * 只读，规矩同 {@link pageText}。
+   */
+  textRects?(page: number, ranges: readonly TextRange[]): Promise<PageTextRects | null>;
   /**
    * 剪切路径（`edit.setClip`）。`shape` 是和 `ids` 同一页上的一个形状：用它剪切 `ids`，它本身从页面上拿走，`ids`
    * 只露出它里面的部分；null 是去掉 `ids` 的剪切（没有剪切的跳过，裁剪过的图恢复整张）。一条命令、撤销一步。

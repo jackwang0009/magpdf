@@ -27,6 +27,9 @@ const commandHints: Partial<Record<CommandId, string>> = {
   'file.newFromTemplate': '照已有模板新建一份，模板本身不变',
   'file.batch': '按件数生成一批，每张的序号自动往下排',
   'edit.pasteInPlace': '粘到和复制时一样的位置上',
+  'edit.find': '在整篇文档里查找字，页面上标黄',
+  'edit.findNext': '翻到下一处；没在查找时打开查找条',
+  'edit.findPrevious': '翻到上一处；没在查找时打开查找条',
   'object.dissolve': '变成普通文字和图形单独改，之后不能改参数',
   'object.togglePrint': '不打印的对象屏幕上看得见，打印时不出来',
   'object.freeTransform': '一次调好位置、大小、角度，边调边看',
@@ -97,6 +100,9 @@ export const zhCN = {
     /** 画布空白处右键（打开信息面板的“页面”那一节） */
     pageProperties: '页面属性',
     deselect: '取消选择',
+    find: '查找…',
+    findNext: '查找下一处',
+    findPrevious: '查找上一处',
     preferences: '偏好设置…',
     freeTransform: '自由变换',
     duplicate: '创建副本',
@@ -1062,6 +1068,23 @@ export const zhCN = {
     noFolders: '还没有添加共享文件夹。',
   },
   /** 识别文字（OCR，方案 6.2） */
+  /** 画布右上角的查找条（《交互设计》6.17） */
+  find: {
+    label: '查找',
+    placeholder: '查找文档里的字',
+    count: '{at}/{total}',
+    /** 还没找完时的计数 */
+    unfinished: '{count}…',
+    noMatches: '没有找到',
+    /** 没找完时停在计数上说的 */
+    progress: '已找 {searched}/{pages} 页',
+    /** 上一处、下一处灰着的原因 */
+    typeFirst: '先输入要查找的字',
+    stillSearching: '正在查找',
+    previous: '上一处（Shift+Enter）',
+    next: '下一处（Enter）',
+    close: '关闭（Esc）',
+  },
   ocr: {
     language: '识别语言',
     languages: { mixed: '中英文', english: '英文' },
@@ -2383,6 +2406,8 @@ export const zhCN = {
     savedWithLayers: '已保存“{name}”，{n} 页扫描页写入了识别文字层',
     /** 带无障碍标签的文档改过以后第一次存成了，`{saved}` 是上面几句之一（优化保存是它的那一句） */
     savedTagged: '{saved}。这份文档带无障碍标签，改动过的地方标签可能不完整',
+    /** 按 PDF/A 做的文档改过以后第一次存成了；也带标签时只说这一句。`{level}` 如 PDF/A-2u */
+    savedPdfa: '{saved}。这份文档是按 {level} 存档标准做的，改过以后可能不再符合这个标准',
     /** 保存时有扫描页连添加都不行、文字层没写进去：`saved` 是上面两句之一，`skipped` 是下面识别那组里的一句 */
     savedLayersSkipped: '{saved}。{skipped}',
     saveFailed: '无法保存“{name}”：{reason}',

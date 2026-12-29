@@ -2179,6 +2179,8 @@ mod tests {
             "text.line",
             "text.checkNumbers",
             "text.names",
+            "text.page",
+            "text.rects",
             "barcode.read",
             "comp.dissolve",
             "comp.placeSeamSeal",

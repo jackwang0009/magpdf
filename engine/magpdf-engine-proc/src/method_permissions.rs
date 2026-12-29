@@ -48,6 +48,8 @@ pub(crate) fn needs(
         | method::TEXT_CHECK_TEXT
         | method::TEXT_CHECK_NUMBERS
         | method::TEXT_NAMES
+        | method::TEXT_PAGE
+        | method::TEXT_RECTS
         | method::BARCODE_READ
         | method::FONT_DOCUMENT
         | method::COLOR_DOCUMENT
