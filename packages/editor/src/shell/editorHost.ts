@@ -2,6 +2,8 @@ import { createContext, useContext } from 'react';
 import type {
   AboutInfo,
   BatchCheckResult,
+  BatchTableOptions,
+  BatchTableResult,
   CompPreview,
   DiagnosticsExportResult,
   DiagnosticsPreview,
@@ -330,6 +332,33 @@ export interface BatchHost {
    * `runningJob`，取消用 {@link EditorHost.cancelJob}，做完了新文档自动打开，失败时提示用户。
    */
   start(documentId: string, params: BatchParams): Promise<void>;
+  /**
+   * 给 `documentId` 这份模板选一份表格（主进程弹“选择表格”对话框，从这份文档所在的目录开始，路径记在主进程里）；
+   * 用户取消是 null。`table` 是主进程给的编号，只在这次运行里有效。对话框弹不出来时拒绝，原因可以直接显示。
+   *
+   * 下面三个有一个没有，对话框里就没有“按表格”。
+   */
+  pickTable?(documentId: string): Promise<PickedTable | null>;
+  /**
+   * 按表格检查和预览（`batch.checkTable`）。表格读不了、文件没了、选项不通、编号失效、不是宿主打开的文档时
+   * 拒绝，原因可以直接显示。
+   */
+  checkTable?(
+    documentId: string,
+    table: number,
+    options: BatchTableOptions,
+  ): Promise<BatchTableResult>;
+  /**
+   * 开始按表格生成（主进程再查一遍，有问题时拒绝，原因可以直接显示）；开始了就完成，进度、取消、做完和
+   * {@link start} 一样。
+   */
+  startTable?(documentId: string, table: number, options: BatchTableOptions): Promise<void>;
+}
+
+/** 选好的表格：主进程给的编号和文件名（不带文件夹）。 */
+export interface PickedTable {
+  readonly table: number;
+  readonly name: string;
 }
 
 /** 怎么拆（《货代业务规则》2.5）：列数、行数，页边距和输出的标签宽高都是 pt；`labelSize` 为 null 时每页和格子一样大。 */

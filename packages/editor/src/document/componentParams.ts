@@ -28,7 +28,14 @@ import {
   parseBl,
   parseContainerNo,
 } from './freight';
-import { checkTemplate, fillTemplate, usesSerial } from './template';
+import {
+  checkTemplate,
+  fillTemplate,
+  hasColumns,
+  literalText,
+  templateColumns,
+  usesSerial,
+} from './template';
 
 export type ParamValue = string | number | boolean;
 
@@ -145,6 +152,11 @@ function fill(template: string, param: ParamDef, args: Record<string, string> = 
   return format(template, { label: param.label, ...args });
 }
 
+/** 这个参数能写占位符，而且里面写了列名（`{列名}`，按表格批量生成时换掉）。 */
+function hasColumnNames(param: ParamDef, text: string): boolean {
+  return param.template === true && hasColumns(text);
+}
+
 /**
  * 检查一种组件的参数，和引擎的 `params::check` 一致。`given` 是给了的可选键（这种组件没有的报错），
  * `get(key)` 给出参数现在的值，`undefined` 表示按默认值。数值按 f32 精度比较。
@@ -199,7 +211,13 @@ export function checkParams(
           }
           if (mistake) return problem(PARAM_MESSAGES.brace);
         }
-        if (param.format && text.trim() !== '') {
+        // 写了列名占位符的，换上什么要到批量生成时才知道：条码的格式、校验位这时不查（序号的格式要有 {n} 是
+        // 写法，照样查）
+        if (
+          param.format &&
+          text.trim() !== '' &&
+          !(param.format !== 'serialFormat' && hasColumnNames(param, text))
+        ) {
           // 可以写占位符的，条码的格式按 n = 1、N = 1 填好再查（批量生成时每张另外查）
           const subject = (param.template && fillTemplate(text, '1', '1')) || text;
           const found =
@@ -381,9 +399,18 @@ export function paramAdvice(
         }
       }
     }
-    if (!param.format) continue;
     const text =
       typeof value === 'string' ? value : typeof param.default === 'string' ? param.default : '';
+    // 写了列名占位符的：说一句到时换成什么，校验位一类的提示不给
+    if (hasColumnNames(param, text)) {
+      const names = templateColumns(text)
+        .map((name) => `{${name}}`)
+        .join('、');
+      const sample = def.kind !== 'text' && def.kind !== 'serial';
+      add('note', sample ? PARAM_MESSAGES.fromTableSample : PARAM_MESSAGES.fromTable, { names });
+      continue;
+    }
+    if (!param.format) continue;
     switch (param.format) {
       case 'containerNo': {
         const number = parseContainerNo(text);
@@ -471,8 +498,10 @@ function checkText(
     return { template: PARAM_MESSAGES.controlChars };
   }
   if (controls === 'anyButNul' && text.includes('\0')) return { template: PARAM_MESSAGES.nul };
-  if (param.charset === 'ascii' && !/^[\x20-\x7e]*$/.test(text)) {
-    return { template: PARAM_MESSAGES.ascii };
+  if (param.charset === 'ascii') {
+    // 写了列名占位符时只看拿掉占位符以后剩下的字
+    const checked = (hasColumnNames(param, text) ? literalText(text) : null) ?? text;
+    if (!/^[\x20-\x7e]*$/.test(checked)) return { template: PARAM_MESSAGES.ascii };
   }
   if (param.maxChars !== undefined && [...text].length > param.maxChars) {
     return { template: PARAM_MESSAGES.maxChars, args: { n: String(param.maxChars) } };

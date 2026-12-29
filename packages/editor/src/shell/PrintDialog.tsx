@@ -406,7 +406,7 @@ export function PrintDialog({
     setConfirming(false);
   }
 
-  /** 清单里点了一行：预览翻到打印顺序里第一个是这一页的位置，把这个条码框出来 */
+  /** 清单里点了一行：预览翻到打印顺序里第一个是这一页的位置；点的是条码那一行就把它框得重一些 */
   function selectIssue(issue: BarcodeIssue) {
     const at = pages?.indexOf(issue.page) ?? -1;
     if (at < 0 || checkKey === null) return;

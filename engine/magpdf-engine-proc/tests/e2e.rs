@@ -4,6 +4,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod encrypted_pdf;
+/// 造 xlsx（magpdf-table 测试里的那一份）。
+#[path = "../../magpdf-table/tests/common/mod.rs"]
+mod table_files;
 
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -128,6 +131,11 @@ impl Engine {
 
     /// 同上，另给引擎进程设几个环境变量。
     async fn start_with(recovery: Option<PathBuf>, envs: &[(&str, &str)]) -> Self {
+        Self::start_io(recovery, envs, Stdio::inherit()).await
+    }
+
+    /// 同上，标准错误接到 `stderr`（要看日志的测试接管道，自己读）。
+    async fn start_io(recovery: Option<PathBuf>, envs: &[(&str, &str)], stderr: Stdio) -> Self {
         let token = pipe::random_token(8).unwrap();
         let pipe_name = pipe::pipe_name(std::process::id(), &token);
         let session = format!("e2e-{}-{token}", std::process::id());
@@ -140,7 +148,7 @@ impl Engine {
             .envs(envs.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
+            .stderr(stderr)
             .spawn()
             .expect("启动 magpdf-engine");
         let started = Instant::now();
@@ -6490,6 +6498,400 @@ async fn serial_batch_is_checked_prepared_and_generated_by_a_job_process() {
     );
 }
 
+/// 按表格批量生成（《接口协议》6.12）：`batch.checkTable` 给出列、预览和问题；`batch.prepareTable` 重新读表格再
+/// 查一遍，写出模板和要生成的行；任务进程照它们生成。csv 和 xlsx 各走一遍；表格改了重查读到新内容。
+#[tokio::test]
+async fn table_batches_are_checked_prepared_and_generated_by_a_job_process() {
+    use table_files::{Book, Sheet, Value as Cell};
+
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let dir = TempDir::new("table-batch");
+    let template = dir.join("标签.pdf");
+    engine
+        .call(
+            method::DOC_CREATE_BLANK,
+            json!({ "path": template, "width": 283.0, "height": 425.0 }),
+        )
+        .await;
+    let doc_id = open_path(&mut engine, &template.to_string_lossy()).await;
+    for (version, (kind, params, at)) in [
+        (
+            "serial",
+            json!({ "content": "C/NO. {n}/{N}", "extra": { "pad": 2 } }),
+            [20, 400],
+        ),
+        ("text", json!({ "content": "PO: {po号}" }), [20, 350]),
+        ("code128", json!({ "content": "{箱号}" }), [20, 300]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        engine
+            .edit(
+                method::COMP_PLACE,
+                json!({
+                    "docId": doc_id, "baseVersion": version, "pageId": 0, "type": kind,
+                    "params": params, "at": at,
+                }),
+            )
+            .await;
+    }
+
+    // 按序号生成不了
+    let checked = engine
+        .call(method::BATCH_CHECK, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(checked["placeholders"], json!(["po号", "箱号"]));
+    assert_eq!(
+        checked["problems"][0]["message"],
+        "模板里写了 {po号}，要按表格生成"
+    );
+    let serial_source = dir.join("按序号.pdf");
+    let refused = engine
+        .call_err(
+            method::BATCH_PREPARE,
+            json!({ "docId": doc_id, "path": serial_source, "total": 1, "start": 1, "step": 1 }),
+        )
+        .await;
+    assert_eq!(refused["code"], ErrorCode::InvalidArgument.code());
+    assert_eq!(
+        refused["message"],
+        "模板里写了 {po号}、{箱号}，要按表格生成"
+    );
+    assert!(!serial_source.exists());
+
+    let csv = "PO 号,箱号,件数\nP-1,CT001,2\nP-2,CT002,1\n"
+        .as_bytes()
+        .to_vec();
+    let row = |at, texts: [&str; 3]| Sheet::new("装箱单").row(at, &texts);
+    let xlsx = Book::new([row("A3", ["PO 号", "箱号", "件数"])
+        .cell("A1", Cell::Text("装箱清单".to_owned()))
+        .merge("A1:C1")
+        .cell("A4", Cell::Text("P-1".to_owned()))
+        .cell("B4", Cell::Text("CT001".to_owned()))
+        .cell("C4", Cell::Number(2.0))
+        .cell("A5", Cell::Text("P-2".to_owned()))
+        .cell("B5", Cell::Text("CT002".to_owned()))
+        .cell("C5", Cell::Number(1.0))])
+    .build();
+    for (name, bytes, format, header_row) in [
+        ("装箱单.csv", csv, "text", 1),
+        ("装箱单.xlsx", xlsx, "xlsx", 3),
+    ] {
+        let path = dir.join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        let request = json!({ "docId": doc_id, "table": path, "options": { "quantity": "C" } });
+        let result = engine
+            .call(method::BATCH_CHECK_TABLE, request.clone())
+            .await;
+        assert_eq!(result["ready"], true, "{result}");
+        assert_eq!(result["table"]["format"], format, "{result}");
+        assert_eq!(result["table"]["headerRow"], header_row, "{result}");
+        assert_eq!(result["table"]["columns"][0]["name"], "PO 号", "{result}");
+        assert_eq!(
+            result["placeholders"],
+            json!([{ "name": "po号", "column": "A" }, { "name": "箱号", "column": "B" }])
+        );
+        assert_eq!(result["columns"], json!(["序号", "文本", "Code 128"]));
+        assert_eq!((&result["labels"], &result["rows"]), (&json!(3), &json!(2)));
+        assert_eq!(
+            result["preview"][2],
+            json!({ "row": header_row + 2, "n": 3,
+                    "values": ["C/NO. 03/3", "PO: P-2", "CT002"] })
+        );
+
+        let source = dir.join(format!("{format}-模板.pdf"));
+        let data = dir.join(format!("{format}-行.json"));
+        let prepared = engine
+            .call(
+                method::BATCH_PREPARE_TABLE,
+                json!({ "docId": doc_id, "table": path, "options": { "quantity": "C" },
+                        "path": source, "data": data }),
+            )
+            .await;
+        assert_eq!(prepared, json!({ "pages": 1, "labels": 3 }));
+        let output = dir.join(format!("{format}-结果.pdf"));
+        let (lines, success) = finish_job(start_job(&json!({
+            "kind": "batchTable", "source": source, "data": data, "output": output,
+        })));
+        assert!(success, "{lines:?}");
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert_eq!(lines[0], json!({ "progress": { "done": 1, "total": 3 } }));
+        assert_eq!(lines[3], json!({ "done": { "pages": 3 } }));
+
+        let opened = engine
+            .call(method::DOC_OPEN, json!({ "path": output }))
+            .await;
+        assert_eq!(opened["pageCount"], 3);
+        let result_id = opened["docId"].as_u64().unwrap();
+        for (page, (number, po, carton)) in [
+            ("01/3", "P-1", "CT001"),
+            ("02/3", "P-1", "CT001"),
+            ("03/3", "P-2", "CT002"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let text = engine
+                .call(
+                    method::TEXT_PAGE,
+                    json!({ "docId": result_id, "pageId": page }),
+                )
+                .await["text"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(text.contains(&format!("C/NO. {number}")), "{text}");
+            assert!(text.contains(&format!("PO: {po}")), "{text}");
+            let listed = engine
+                .call(
+                    method::OBJ_LIST,
+                    json!({ "docId": result_id, "pageId": page }),
+                )
+                .await;
+            let code = listed
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|object| object["comp"]["type"] == "code128")
+                .unwrap();
+            let read = engine
+                .call(
+                    method::BARCODE_READ,
+                    json!({ "docId": result_id, "id": code["id"] }),
+                )
+                .await;
+            assert_eq!(read["barcodes"][0]["text"], carton, "{read}");
+            assert_eq!(read["checks"], json!([]), "{read}");
+        }
+        engine.close(result_id).await;
+    }
+
+    // 表格改了：同样的选项重查，读到新内容
+    let csv = dir.join("装箱单.csv");
+    std::fs::write(&csv, "PO 号,箱号,件数\nP-3,CT003,5\n").unwrap();
+    let request = json!({ "docId": doc_id, "table": csv, "options": { "quantity": "C" } });
+    let changed = engine
+        .call(method::BATCH_CHECK_TABLE, request.clone())
+        .await;
+    assert_eq!(changed["labels"], 5, "{changed}");
+    assert_eq!(changed["preview"][0]["values"][1], "PO: P-3");
+
+    // 有问题的行：没勾跳过不能生成，准备时拒绝，什么也不写
+    std::fs::write(&csv, "PO 号,箱号,件数\nP-3,中文,1\nP-4,CT004,一\n").unwrap();
+    let result = engine
+        .call(method::BATCH_CHECK_TABLE, request.clone())
+        .await;
+    assert_eq!(result["ready"], false, "{result}");
+    assert_eq!(result["problemCount"], 2, "{result}");
+    let source = dir.join("不该有.pdf");
+    let data = dir.join("不该有.json");
+    let refused = engine
+        .call_err(
+            method::BATCH_PREPARE_TABLE,
+            json!({ "docId": doc_id, "table": csv, "options": { "quantity": "C" },
+                    "path": source, "data": data }),
+        )
+        .await;
+    assert_eq!(refused["code"], ErrorCode::CompInvalid.code(), "{refused}");
+    assert_eq!(
+        refused["message"],
+        "第 2 行 · Code 128：内容只能是英文字母、数字和常见符号（ASCII 32–126）（填进去是“中文”）"
+    );
+    assert!(!source.exists() && !data.exists());
+
+    // 选项不通、读不了、打不开、文件没了
+    for (options, message) in [
+        (json!({ "quantity": "K" }), "表格里没有 K 列"),
+        (json!({ "firstRow": 1 }), "起始行要在表头（第 1 行）下面"),
+        (json!({ "sheet": "别的" }), "没有叫“别的”的工作表"),
+    ] {
+        let error = engine
+            .call_err(
+                method::BATCH_CHECK_TABLE,
+                json!({ "docId": doc_id, "table": csv, "options": options }),
+            )
+            .await;
+        assert_eq!(error["message"], message, "{error}");
+    }
+    let broken = dir.join("坏的.xlsx");
+    std::fs::write(&broken, b"PK\x03\x04 not a workbook").unwrap();
+    for (table, code) in [
+        (broken, ErrorCode::TableUnreadable),
+        (dir.join("没有.csv"), ErrorCode::FileNotFound),
+    ] {
+        let error = engine
+            .call_err(
+                method::BATCH_CHECK_TABLE,
+                json!({ "docId": doc_id, "table": table }),
+            )
+            .await;
+        assert_eq!(error["code"], code.code(), "{error}");
+    }
+
+    // 任务进程读到的数据不对：失败，说明写在最后一行
+    let data = dir.join("坏数据.json");
+    std::fs::write(&data, "{\"step\":1,\"rows\":\"x\"}").unwrap();
+    let (lines, success) = finish_job(start_job(&json!({
+        "kind": "batchTable", "source": dir.join("text-模板.pdf"), "data": data,
+        "output": dir.join("不该有的结果.pdf"),
+    })));
+    assert!(!success);
+    assert_eq!(
+        lines.last().unwrap(),
+        &json!({ "failed": { "message": "要生成的数据读不懂" } })
+    );
+    assert!(!dir.join("不该有的结果.pdf").exists());
+}
+
+/// 表头上面有和表格一样宽的信息行时，照模板里写的列名找表头；模板里的列名换了，重查时按新的找（记着的那一份不
+/// 算数）。
+#[tokio::test]
+async fn the_header_row_follows_the_column_names_in_the_template() {
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let dir = TempDir::new("table-header");
+    let template = dir.join("标签.pdf");
+    engine
+        .call(
+            method::DOC_CREATE_BLANK,
+            json!({ "path": template, "width": 283.0, "height": 425.0 }),
+        )
+        .await;
+    let doc_id = open_path(&mut engine, &template.to_string_lossy()).await;
+    for (version, (kind, content, at)) in [
+        ("text", "PO: {PO号}", [20, 350]),
+        ("code128", "{箱号}", [20, 300]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        engine
+            .edit(
+                method::COMP_PLACE,
+                json!({
+                    "docId": doc_id, "baseVersion": version, "pageId": 0, "type": kind,
+                    "params": { "content": content }, "at": at,
+                }),
+            )
+            .await;
+    }
+
+    let table = dir.join("装箱单.csv");
+    let csv = "Shipper:,ABC,Invoice No.:,INV-1\nPO号,箱号,件数,备注\nP-1,CT001,2,x\n";
+    std::fs::write(&table, csv).unwrap();
+    let request = json!({ "docId": doc_id, "table": table });
+    let result = engine
+        .call(method::BATCH_CHECK_TABLE, request.clone())
+        .await;
+    assert_eq!(result["table"]["headerRow"], 2, "{result}");
+    assert_eq!(
+        result["placeholders"],
+        json!([{ "name": "PO号", "column": "A" }, { "name": "箱号", "column": "B" }])
+    );
+    assert_eq!(result["ready"], true, "{result}");
+    // 生成前重新读一遍，找到的是同一行
+    let source = dir.join("模板.pdf");
+    let data = dir.join("行.json");
+    let prepared = engine
+        .call(
+            method::BATCH_PREPARE_TABLE,
+            json!({ "docId": doc_id, "table": table, "options": {},
+                    "path": source, "data": data }),
+        )
+        .await;
+    assert_eq!(prepared, json!({ "pages": 1, "labels": 1 }));
+    let output = dir.join("结果.pdf");
+    let (lines, success) = finish_job(start_job(&json!({
+        "kind": "batchTable", "source": source, "data": data, "output": output,
+    })));
+    assert!(success, "{lines:?}");
+    let opened = engine
+        .call(method::DOC_OPEN, json!({ "path": output }))
+        .await;
+    let text = engine
+        .call(
+            method::TEXT_PAGE,
+            json!({ "docId": opened["docId"], "pageId": 0 }),
+        )
+        .await;
+    assert!(text["text"].as_str().unwrap().contains("PO: P-1"), "{text}");
+
+    // 列名换成第一行里的字
+    let objects = engine.objects(doc_id).await;
+    for (version, (kind, content)) in [("text", "{Shipper:}"), ("code128", "{Invoice No.:}")]
+        .into_iter()
+        .enumerate()
+    {
+        let component = objects
+            .iter()
+            .find(|object| object["comp"]["type"] == kind)
+            .unwrap();
+        engine
+            .edit(
+                method::COMP_UPDATE,
+                json!({
+                    "docId": doc_id, "baseVersion": version + 2, "compId": component["id"],
+                    "params": { "content": content },
+                }),
+            )
+            .await;
+    }
+    let result = engine.call(method::BATCH_CHECK_TABLE, request).await;
+    assert_eq!(result["table"]["headerRow"], 1, "{result}");
+    assert_eq!(
+        result["placeholders"],
+        json!([
+            { "name": "Shipper:", "column": "A" },
+            { "name": "Invoice No.:", "column": "C" }
+        ])
+    );
+}
+
+/// 日志开到 debug，读表格的库的调试日志（带着表格里的名称、公式）也不进日志。
+#[tokio::test]
+async fn reading_a_table_leaves_nothing_of_it_in_the_log() {
+    use std::io::Read;
+
+    let mut engine = Engine::start_io(None, &[("MAGPDF_LOG", "debug")], Stdio::piped()).await;
+    let stderr = engine.child.stderr.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut log = Vec::new();
+        let _ = std::io::BufReader::new(stderr).read_to_end(&mut log);
+        String::from_utf8_lossy(&log).into_owned()
+    });
+    engine.hello().await;
+    let dir = TempDir::new("table-log");
+    let blank = dir.join("标签.pdf");
+    engine
+        .call(
+            method::DOC_CREATE_BLANK,
+            json!({ "path": blank, "width": 200.0, "height": 200.0 }),
+        )
+        .await;
+    let doc_id = open_path(&mut engine, &blank.to_string_lossy()).await;
+    let table = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../magpdf-table/tests/data/basic.xls"
+    );
+    let result = engine
+        .call(
+            method::BATCH_CHECK_TABLE,
+            json!({ "docId": doc_id, "table": table }),
+        )
+        .await;
+    assert_eq!(result["table"]["format"], "xls", "{result}");
+    assert_eq!(engine.call(method::SESSION_SHUTDOWN, json!({})).await, true);
+    // 等它自己退出，日志写完了再看
+    engine.child.wait().unwrap();
+    drop(engine);
+    let log = reader.join().unwrap();
+    assert!(log.contains("读了一份表格"), "debug 日志没有打开：{log}");
+    assert!(!log.contains("defined_names"), "{log}");
+    assert!(!log.contains("basic.xls"), "{log}");
+}
+
 /// 内容已知的单页 PDF（可以带一个有外观流的批注），写到 `dir` 下，返回路径。打印预览的测试靠它知道每个像素该是什么色。
 fn write_plain_pdf(
     dir: &std::path::Path,
@@ -7366,6 +7768,60 @@ async fn print_check_flags_small_modules_and_codes_that_no_longer_read() {
         let barcode = barcode_with(&result, text);
         assert!(has_problem(barcode, "unreadable"), "{text}：{barcode}");
     }
+}
+
+/// 模板里写了列名占位符的页：`print.check` 说是哪几列（归一以后一样的只说一次）；藏起来的、设为不打印的组件
+/// 不算，只打表单域时什么也不说；没有列名的页不带这个键。
+#[tokio::test]
+async fn print_check_names_the_columns_a_template_page_prints() {
+    let dir = TempDir::new("check-columns-e2e");
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let doc_id = blank_with_components(
+        &mut engine,
+        &dir,
+        "template.pdf",
+        [288.0, 432.0],
+        &[
+            ("text", json!({ "content": "PO: {PO号}" }), [20.0, 420.0]),
+            ("code128", json!({ "content": "{箱号}" }), [20.0, 340.0]),
+            ("text", json!({ "content": "{po 号}" }), [20.0, 260.0]),
+        ],
+    )
+    .await;
+    let result = engine.call(method::PRINT_CHECK, check_params(doc_id)).await;
+    assert_eq!(result["placeholders"], json!(["PO号", "箱号"]), "{result}");
+
+    let code = engine.objects(doc_id).await[1]["id"].clone();
+    let mut params = check_params(doc_id);
+    params["hidden"] = json!([code]);
+    let result = engine.call(method::PRINT_CHECK, params).await;
+    assert_eq!(result["placeholders"], json!(["PO号"]), "{result}");
+
+    let mut params = check_params(doc_id);
+    params["annotations"] = json!("formsOnly");
+    let result = engine.call(method::PRINT_CHECK, params).await;
+    assert_eq!(result.get("placeholders"), None, "{result}");
+
+    engine
+        .edit(
+            method::EDIT_SET_META,
+            json!({ "docId": doc_id, "baseVersion": 3, "ids": [code], "noPrint": true }),
+        )
+        .await;
+    let result = engine.call(method::PRINT_CHECK, check_params(doc_id)).await;
+    assert_eq!(result["placeholders"], json!(["PO号"]), "{result}");
+
+    let plain = blank_with_components(
+        &mut engine,
+        &dir,
+        "plain.pdf",
+        [288.0, 432.0],
+        &[("text", json!({ "content": "PO: {n}" }), [20.0, 420.0])],
+    )
+    .await;
+    let result = engine.call(method::PRINT_CHECK, check_params(plain)).await;
+    assert_eq!(result.get("placeholders"), None, "{result}");
 }
 
 /// 偏移把条码推到纸外面或者可打印区域外面一半：`cut`；`cut` 的条码打印这一遍读不出来也不再算 `unreadable`。
@@ -12268,6 +12724,8 @@ async fn every_method_that_needs_a_permission_is_refused_at_the_door() {
         method::ANNOT_DELETE,
         // 批量生成要改也要复制，先说缺修改
         method::BATCH_PREPARE,
+        method::BATCH_CHECK_TABLE,
+        method::BATCH_PREPARE_TABLE,
     ];
     let assemble = [
         method::PAGE_ROTATE,
@@ -12901,13 +13359,14 @@ async fn form_fields_are_shown_on_the_canvas_thumbnails_and_in_extracted_pages()
 // ---- 设为不打印（方案 10.6）：每一条写文件的路 ----
 
 /// 会把打开着的文档写进文件的方法，下面一条不落地走一遍。
-const WRITING_METHODS: [&str; 6] = [
+const WRITING_METHODS: [&str; 7] = [
     method::DOC_SAVE,
     method::DOC_WRITE_COPY,
     method::DOC_EXPORT_TEMPLATE,
     method::PAGE_EXTRACT,
     method::PAGE_INSERT,
     method::BATCH_PREPARE,
+    method::BATCH_PREPARE_TABLE,
 ];
 
 /// 别的方法：不写文档内容；或者写的是和打开着的文档无关的新文件（新建、套打底图、校准页）、画面和原图。
@@ -12923,7 +13382,7 @@ const OTHER_METHODS: &str = "session.hello session.ping session.shutdown session
     edit.setClip edit.replaceImage edit.insertShape page.rotate page.deskew page.setCropBox \
     page.delete page.move history.undo history.redo history.list history.jump comp.place \
     comp.preview comp.placeImage comp.placeSeamSeal comp.update comp.setField comp.setTabOrder comp.dissolve \
-    barcode.read fidelity.check batch.check split.detect print.preview print.check \
+    barcode.read fidelity.check batch.check batch.checkTable split.detect print.preview print.check \
     print.calibration ocr.page ocr.applyLayer ocr.pageKinds ocr.clearCache ocr.applyLayers \
     render.tiles render.cancel render.thumbnail render.region tile.fetch bench.echo \
     bench.roundtrip bench.engine bench.stall";
@@ -12932,6 +13391,7 @@ const OTHER_METHODS: &str = "session.hello session.ping session.shutdown session
 fn job_kind(spec: &Value) -> &'static str {
     match serde_json::from_value::<JobSpec>(spec.clone()).unwrap() {
         JobSpec::BatchSerial { .. } => "batchSerial",
+        JobSpec::BatchTable { .. } => "batchTable",
         JobSpec::SplitGrid { .. } => "splitGrid",
         JobSpec::Print { .. } => "print",
         JobSpec::ExportImages { .. } => "exportImages",
@@ -13282,6 +13742,36 @@ async fn objects_set_not_to_print_are_left_off_paper_by_every_path_that_writes_a
     assert_pages(&generated, &[FIRST, SECOND, FIRST, SECOND], "批量生成");
     assert_layer_registered(&generated, "批量生成");
 
+    // 按表格批量生成
+    let table = dir.join("两行.csv");
+    std::fs::write(&table, "PO号\nA\nB\n").unwrap();
+    let table_source = dir.join("按表格源.pdf");
+    let table_data = dir.join("按表格.json");
+    let prepared = engine
+        .call(
+            method::BATCH_PREPARE_TABLE,
+            json!({ "docId": doc_id, "table": table, "path": table_source, "data": table_data }),
+        )
+        .await;
+    assert_eq!(prepared, json!({ "pages": 2, "labels": 2 }), "{prepared}");
+    assert_pages(&table_source, &[FIRST, SECOND], "batch.prepareTable");
+    assert_layer_registered(&table_source, "batch.prepareTable");
+    verified.insert(method::BATCH_PREPARE_TABLE);
+    let table_generated = dir.join("按表格.pdf");
+    let spec = json!({
+        "kind": "batchTable", "source": table_source, "data": table_data,
+        "output": table_generated,
+    });
+    jobs.insert(job_kind(&spec));
+    let (lines, success) = finish_job(start_job(&spec));
+    assert!(success, "{lines:?}");
+    assert_pages(
+        &table_generated,
+        &[FIRST, SECOND, FIRST, SECOND],
+        "按表格批量生成",
+    );
+    assert_layer_registered(&table_generated, "按表格批量生成");
+
     // 拆分
     let split = dir.join("拆分.pdf");
     let spec = json!({
@@ -13389,6 +13879,7 @@ async fn objects_set_not_to_print_are_left_off_paper_by_every_path_that_writes_a
         jobs,
         std::collections::BTreeSet::from([
             "batchSerial",
+            "batchTable",
             "splitGrid",
             "print",
             "exportImages",

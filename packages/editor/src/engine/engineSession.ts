@@ -8,6 +8,8 @@ import type {
   BarcodeRead,
   BarcodeReadParams,
   BatchCheckResult,
+  BatchTableOptions,
+  BatchTableResult,
   ClipboardCopyParams,
   ClipboardInfo,
   Color,
@@ -235,6 +237,7 @@ import type {
   BarcodeIssueReport,
   BatchHost,
   BatchParams,
+  PickedTable,
   CalibrationOptions,
   CalibrationRun,
   DiagnosticsHost,
@@ -456,6 +459,23 @@ export interface EngineSessionOptions {
     total: number,
     start: number,
     step: number,
+  ) => Promise<number>;
+  /**
+   * 按表格批量生成（方案 11.7）的三个主进程命令，和 `startBatch` 一起都给了对话框里才有“按表格”。
+   * `pickTable`（`batch_table_pick`）：主进程弹“选择表格”对话框，从 `docId` 这份文档所在的目录开始（不带也行），
+   * 取消返回 null；`checkTable`（`batch_table_check`）：按表格检查和预览；`startTable`（`batch_table`）：起任务
+   * 进程，返回任务编号。表格的路径只在主进程里，界面只拿主进程给的编号。出错时以可以直接显示的原因拒绝。
+   */
+  readonly pickTable?: (docId?: number) => Promise<PickedTable | null>;
+  readonly checkTable?: (
+    docId: number,
+    table: number,
+    options: BatchTableOptions,
+  ) => Promise<BatchTableResult>;
+  readonly startTable?: (
+    docId: number,
+    table: number,
+    options: BatchTableOptions,
   ) => Promise<number>;
   /**
    * 按网格拆分：主进程让引擎把这几页写成快照，起任务进程，返回任务编号；进度和结果走 `job.*` 事件（方案 11.7）。
@@ -812,6 +832,8 @@ export class EngineSession implements EditorHost {
   private readonly calibrations = new Map<number, PendingCalibration>();
   /** 起了、还没做完的优化保存，按任务编号。 */
   private readonly optimizations = new Map<number, Optimization>();
+  /** 按表格批量生成最后一次检查要生成几张（开始时状态栏先写它），按文档。 */
+  private readonly tableLabels = new Map<string, number>();
   /** 引擎回过“未知方法”的只读方法（还没实现的新功能） */
   private readonly missingMethods = new Set<string>();
 
@@ -898,9 +920,20 @@ export class EngineSession implements EditorHost {
       this.optimizeSave = (documentId) => this.startOptimize(documentId, optimizeSave);
     }
     if (startBatch && cancelJob) {
+      const { pickTable, checkTable, startTable } = options;
       this.batch = {
         check: (documentId, params) => this.checkBatch(documentId, params),
         start: (documentId, params) => this.startBatch(documentId, params, startBatch),
+        ...(pickTable && checkTable && startTable
+          ? {
+              pickTable: (documentId: string) =>
+                pickTable(this.documents.get(documentId)?.docId ?? undefined),
+              checkTable: (documentId: string, table: number, tableOptions: BatchTableOptions) =>
+                this.checkTableBatch(documentId, table, tableOptions, checkTable),
+              startTable: (documentId: string, table: number, tableOptions: BatchTableOptions) =>
+                this.startTableBatch(documentId, table, tableOptions, startTable),
+            }
+          : {}),
       };
     }
     if (startSplit && cancelJob) {
@@ -2096,6 +2129,30 @@ export class EngineSession implements EditorHost {
       start(docId, params.total, params.start, params.step),
     ).catch((error: unknown) => this.rethrowRefused(documentId, error));
     this.track(jobId, 'batchSerial', params.total);
+  }
+
+  private async checkTableBatch(
+    documentId: string,
+    table: number,
+    options: BatchTableOptions,
+    check: NonNullable<EngineSessionOptions['checkTable']>,
+  ): Promise<BatchTableResult> {
+    const result = await this.afterEdits(documentId, (docId) => check(docId, table, options));
+    this.tableLabels.set(documentId, result.labels);
+    return result;
+  }
+
+  private async startTableBatch(
+    documentId: string,
+    table: number,
+    options: BatchTableOptions,
+    start: NonNullable<EngineSessionOptions['startTable']>,
+  ): Promise<void> {
+    const jobId = await this.afterEdits(documentId, (docId) => start(docId, table, options)).catch(
+      (error: unknown) => this.rethrowRefused(documentId, error),
+    );
+    // 要生成几张以最后一次检查的结果为准；主进程回来之前进度事件会带着准确的数
+    this.track(jobId, 'batchTable', this.tableLabels.get(documentId) ?? 0);
   }
 
   /**

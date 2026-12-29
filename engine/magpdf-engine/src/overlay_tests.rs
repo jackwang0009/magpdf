@@ -9,6 +9,7 @@ use image::{ExtendedColorType, ImageEncoder};
 use magpdf_content::pdf::overlay::{has_backdrop, register};
 use magpdf_content::pdf::pages::walk_pages;
 use magpdf_content::pdf::{PdfDict, PdfDocument, PdfObject};
+use magpdf_ipc::messages::{BatchTableData, BatchTableDataRow};
 use pdfium_sys::{
     Bitmap, Document, Library, Matrix, ObjectKind, PageObject, Rect, RenderFlags, Rgba, SaveFlags,
 };
@@ -960,6 +961,41 @@ fn batches_keep_a_locked_backdrop_under_every_label() {
                 count(&render(doc, page, PRINT, 2.0), is_ink) > 500,
                 "固定内容和序号打印得出来"
             );
+        }
+    });
+}
+
+/// 按表格批量生成走同一套：每一张最下面照样是锁定的底图，打印不出来。
+#[test]
+fn table_batches_keep_the_backdrop_too() {
+    with_lib(|lib| {
+        let mut session = open(lib, &overlay_of(lib, plain_form()));
+        let text = ComponentSpec {
+            kind: ComponentKind::Text,
+            content: "BOX {箱号}".to_owned(),
+            size: 24.0,
+            ..barcode()
+        };
+        session.place_component(0, &text, (40.0, 100.0)).unwrap();
+        let template = session.save_full().unwrap().bytes.to_vec();
+        let row = |number: u32, value: &str| BatchTableDataRow {
+            row: number,
+            first: u64::from(number),
+            copies: 1,
+            total: 2,
+            values: [("箱号".to_owned(), value.to_owned())].into(),
+        };
+        let data = BatchTableData {
+            start: 1,
+            step: 1,
+            rows: vec![row(2, "CT001"), row(3, "CT002")],
+        };
+        let generated = batch::generate_table(lib, template, &data, |_, _| true).unwrap();
+        assert_eq!(generated.pages, 2);
+        assert_backdrop_hidden_in_print(lib, &generated.bytes);
+        let mut result = open(lib, &generated.bytes);
+        for page in 0..2 {
+            assert_backdrop_at_bottom(&mut result, page);
         }
     });
 }

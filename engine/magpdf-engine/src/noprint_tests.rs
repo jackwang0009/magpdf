@@ -10,7 +10,7 @@ use magpdf_content::PdfDocument;
 use magpdf_content::content::Content;
 use magpdf_content::pdf::object::PdfObject;
 use magpdf_content::pdf::pages::walk_pages;
-use magpdf_ipc::messages::{LineDash, ShapeKind};
+use magpdf_ipc::messages::{BatchTableData, BatchTableDataRow, LineDash, ShapeKind};
 use pdfium_sys::{Bitmap, Document, Library, Matrix, RenderFlags, RenderOptions};
 
 use crate::batch::{self, SerialBatch};
@@ -611,6 +611,26 @@ fn batch_and_split_output_keeps_the_marked_content_off_the_paper() {
             );
         }
         assert_eq!(groups(&generated.bytes), 1);
+        // 按表格的走同一套：同样不上纸
+        let data = BatchTableData {
+            start: 1,
+            step: 1,
+            rows: vec![BatchTableDataRow {
+                row: 2,
+                first: 1,
+                copies: 2,
+                total: 2,
+                values: Default::default(),
+            }],
+        };
+        let table = batch::generate_table(lib, source.clone(), &data, |_, _| true).unwrap();
+        for page in 0..2 {
+            assert_eq!(
+                printed(lib, &table.bytes, page),
+                [Ink::Blue],
+                "按表格第 {page} 张"
+            );
+        }
         let mut result = open(lib, generated.bytes.clone());
         let listed = objects(&mut result, 1);
         assert!(listed.iter().all(|o| !o.modified), "{listed:?}");

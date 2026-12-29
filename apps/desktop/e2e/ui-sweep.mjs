@@ -44,6 +44,7 @@ import {
   waitFor,
 } from './harness.mjs';
 import { buildPdf, streamObject } from './pdf-builder.mjs';
+import { xlsx } from './xlsx-builder.mjs';
 
 const appBin = resolve(
   process.env.MAGPDF_DESKTOP_BIN ?? join(repo, 'target/release/magpdf-desktop.exe'),
@@ -75,6 +76,8 @@ const [mode, stateName = 'none'] = part.split(':');
 const out = join(repo, 'target/sweep', fontSize);
 mkdirSync(out, { recursive: true });
 const work = mkdtempSync(join(tmpdir(), 'magpdf-e2e-sweep-'));
+/** 批量生成“按表格”选的表格（由 MAGPDF_TABLE_FILE 指定，不弹系统对话框），在 work 里现造。 */
+const tableFile = join(work, '装箱单.xlsx');
 
 /** 每一部分起一个自己，同时跑 `width` 个；都过了返回 true。 */
 async function runSuite(parts, width) {
@@ -101,7 +104,7 @@ async function runSuite(parts, width) {
  * 套打选底图用的也是样本。
  */
 async function launchAfterCrash() {
-  const env = { MAGPDF_OVERLAY_BASE: file };
+  const env = { MAGPDF_OVERLAY_BASE: file, MAGPDF_TABLE_FILE: tableFile };
   const first = await launchApp(appBin, [file], { env, ...preparedData() });
   const session = join(first.scratch, 'data', 'local', 'recovery', `session-${first.app.pid}.json`);
   await waitFor(
@@ -173,12 +176,15 @@ const STATES = {
   number: 'container',
   group: 'group',
 };
-/** 菜单里能打开的对话框：[菜单栏, 菜单项, 打开以后再点的那一页]。 */
+/** 菜单里能打开的对话框：[菜单栏, 菜单项, 打开以后再点的那一页, 再做的事]。 */
 const DIALOGS = [
   ['文件', '新建…'],
   ['文件', '存储为模板…'],
   ['文件', '管理模板…'],
   ['文件', '批量生成…'],
+  ['文件', '批量生成…', '按表格'],
+  // 选好表格和件数列：重新读取、两种编号的单选框、“跳过有问题的行”都出来
+  ['文件', '批量生成…', '按表格', pickTable],
   ['文件', '导出为图片…'],
   ['文件', '打印…'],
   ['页面', '按网格拆分…'],
@@ -192,12 +198,35 @@ const PREFERENCES = ['常规', '编辑', '识别', '模板', '打印', '快捷�
 ]);
 if (!(stateName in STATES)) throw new Error(`没有“${stateName}”这种状态`);
 
+/** 批量生成“按表格”那一页选了表格以后的样子：件数列里有一个写错的，问题和“跳过”才出来。 */
+async function pickTable() {
+  const dialog = page.locator('dialog[open]');
+  // 这份文档选过的话对话框记着，不用再选
+  if ((await dialog.locator('.mg-batch-file-name').count()) === 0) {
+    await dialog.getByRole('button', { name: '选择表格…' }).click();
+  }
+  await dialog.locator('.mg-batch-total').waitFor({ timeout: 10_000 });
+  await dialog.locator('label', { hasText: '件数' }).locator('select').selectOption('B');
+  await dialog.locator('.mg-batch-skip').waitFor({ timeout: 10_000 });
+}
+
 const file = join(work, '提单.pdf');
 writeFileSync(file, stateName === 'annot' ? annotSample() : samplePdf());
+writeFileSync(
+  tableFile,
+  xlsx('装箱单', [
+    ['PO号', '件数'],
+    ['PO-1', '2'],
+    ['PO-2', '两箱'],
+  ]),
+);
 const running =
   mode === 'styles'
     ? await launchAfterCrash()
-    : await launchApp(appBin, STATES[stateName] === null ? [] : [file], preparedData());
+    : await launchApp(appBin, STATES[stateName] === null ? [] : [file], {
+        ...preparedData(),
+        env: { MAGPDF_TABLE_FILE: tableFile },
+      });
 const { browser, page } = await connect(running.port);
 const size = /^(\d+)x(\d+)$/.exec(process.env.MAGPDF_SWEEP_SIZE ?? '');
 if (size) await page.setViewportSize({ width: Number(size[1]), height: Number(size[2]) });
@@ -215,12 +244,15 @@ try {
   await waitFor('界面起来了', () => page.evaluate(() => Boolean(window.__magpdf?.store)), 30_000);
   if (mode === 'styles') await checkRecoveryDialog();
   if (STATES[stateName] !== null) await tilesSettled(page, 1);
-  // 新建套打模板要过选底图这一步（文件由 MAGPDF_OVERLAY_BASE 指定，不弹系统对话框）
+  // 新建套打模板要过选底图这一步、按表格批量生成要选表格（文件由 MAGPDF_OVERLAY_BASE、MAGPDF_TABLE_FILE 指定，
+  // 不弹系统对话框）
+  const inside = {
+    styles: ['overlay_pick_base', 'batch_table_pick'],
+    dialogs: ['batch_table_pick'],
+  }[mode];
   await interceptCommands(
     page,
-    mode === 'styles'
-      ? OUTSIDE_COMMANDS.filter((name) => name !== 'overlay_pick_base')
-      : OUTSIDE_COMMANDS,
+    OUTSIDE_COMMANDS.filter((name) => !inside?.includes(name)),
   );
   await fakeClipboard(page);
   await page.evaluate(() => {
@@ -1156,7 +1188,7 @@ try {
     };
     const openers = [
       ['打不开的提示', failToOpen],
-      ...DIALOGS.map(([bar, label]) => [label, () => runMenu(page, bar, label)]),
+      ...DIALOGS.map((entry) => [dialogName(entry), () => openFromMenu(entry)]),
       ...PREFERENCES.map(([bar, label, tab]) => [
         `偏好设置 ${tab}`,
         async () => {
@@ -1390,15 +1422,23 @@ try {
     return wrong;
   }
 
-  /** 每个对话框里的每个按钮、勾选框。openers 里第三项是打开以后再点的那一页。 */
+  function dialogName([, label, tab, then]) {
+    return [label, tab, then && '选了表格'].filter(Boolean).join(' ');
+  }
+
+  /** 从菜单打开对话框，点到第三项那一页，再做第四项的事。 */
+  async function openFromMenu([menu, label, tab, then]) {
+    await runMenu(page, menu, label);
+    await sleep(500);
+    if (tab) await page.locator('dialog[open]').getByRole('tab', { name: tab }).click();
+    await then?.();
+  }
+
+  /** 每个对话框里的每个按钮、勾选框。openers 的各项见 {@link DIALOGS}。 */
   async function sweepDialogs(openers) {
-    for (const [menu, label, tab] of openers) {
-      const where = `对话框 ${label}${tab ? ` ${tab}` : ''}`;
-      const open = async () => {
-        await runMenu(page, menu, label);
-        await sleep(500);
-        if (tab) await page.locator('dialog[open]').getByRole('tab', { name: tab }).click();
-      };
+    for (const entry of openers) {
+      const where = `对话框 ${dialogName(entry)}`;
+      const open = () => openFromMenu(entry);
       try {
         await open();
       } catch (error) {

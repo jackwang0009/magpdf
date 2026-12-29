@@ -69,6 +69,11 @@ pub const TARGETS: &[Target] = &[
         run: targets::ipc_message,
         seeds: seeds::ipc_messages,
     },
+    Target {
+        name: "table_read",
+        run: targets::table_read,
+        seeds: seeds::table_files,
+    },
 ];
 
 pub fn target(name: &str) -> Option<&'static Target> {

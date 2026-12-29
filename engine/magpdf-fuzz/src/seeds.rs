@@ -1,11 +1,14 @@
 //! 种子：自制样本库（`tests/corpus/synthetic/`）里的小文件、从里面取出的内容流和对象，加上几份手写的。
 //! `tests/fuzz/<目标>/` 里放修好的问题的输入，[`all`] 把它们排在最前面。
 
+use std::io::{Cursor, Write};
 use std::path::Path;
 
 use magpdf_content::content::Content;
 use magpdf_content::pdf::pages::walk_pages;
 use magpdf_content::pdf::{PdfDocument, encode_flate, write_object};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
 
 use crate::{MAX_INPUT, Target, repo_root};
 
@@ -203,4 +206,76 @@ pub fn ipc_messages() -> Vec<Vec<u8>> {
     .iter()
     .map(|s| s.to_vec())
     .collect()
+}
+
+/// 读表格目标的种子：几种分隔符文本、一个小 xlsx 和它的工作表内容、`magpdf-table` 测试里的 xls 和有密码的
+/// xlsx。
+pub fn table_files() -> Vec<Vec<u8>> {
+    let utf16: Vec<u8> = [0xFF, 0xFE]
+        .into_iter()
+        .chain(
+            "品名;数量\r\n甲;1\r\n"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes),
+        )
+        .collect();
+    let mut seeds: Vec<Vec<u8>> = [
+        "PO 号,箱号,件数\r\nP-1,CT001,2\r\nP-2,\"a,\"\"b\"\"\",1\r\n".as_bytes(),
+        "装箱单\n\n品名;数量;备注\n\"甲\n乙\";1,200;=\"001\"\n\n".as_bytes(),
+        // 中文 Windows 的 Excel 存的 csv：GBK 的“品名\t数量\n甲\t1\n”
+        b"\xc6\xb7\xc3\xfb\t\xca\xfd\xc1\xbf\n\xbc\xd7\t1\n",
+        include_bytes!("../../magpdf-table/tests/data/basic.xls"),
+        include_bytes!("../../magpdf-table/tests/data/date1904.xls"),
+        include_bytes!("../../magpdf-table/tests/data/corners.xls"),
+        include_bytes!("../../magpdf-table/tests/data/encrypted.xlsx"),
+    ]
+    .iter()
+    .map(|seed| seed.to_vec())
+    .collect();
+    seeds.push(utf16);
+    seeds.push(xlsx_with_sheet(SHEET));
+    seeds.push(SHEET.to_vec());
+    seeds
+}
+
+/// 工作表的内容：合并的格子、共享字符串、行内字符串、公式（结果、错误）、日期、逻辑值、很长的整数。
+const SHEET: &[u8] = br##"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:D5"/><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row><row r="2"><c r="A2" t="s"><v>1</v></c><c r="B2" t="s"><v>2</v></c><c r="C2" t="inlineStr"><is><t>date</t></is></c></row><row r="3"><c r="A3" t="s"><v>3</v></c><c r="B3"><v>12</v></c><c r="C3" s="1"><v>46385.5</v></c><c r="D3"><f>1+1</f><v>2</v></c></row><row r="4"><c r="B4" t="str"><f>A1</f><v>text</v></c><c r="C4" t="e"><f>1/0</f><v>#DIV/0!</v></c><c r="D4" t="b"><v>1</v></c></row><row r="5"><c r="B5"><v>1234567890123456789</v></c><c r="C5" t="e"><v>#N/A</v></c></row></sheetData><mergeCells count="2"><mergeCell ref="A1:D1"/><mergeCell ref="A3:A5"/></mergeCells></worksheet>"##;
+
+/// 把 `sheet` 当作唯一一个工作表的内容装进一个最小的 xlsx。不压缩：改一个字节就改到解析器看的内容。
+pub fn xlsx_with_sheet(sheet: &[u8]) -> Vec<u8> {
+    let parts: [(&str, &[u8]); 7] = [
+        (
+            "[Content_Types].xml",
+            br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/></Types>"#,
+        ),
+        (
+            "_rels/.rels",
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+        ),
+        (
+            "xl/workbook.xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><workbookPr/><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+        ),
+        (
+            "xl/styles.xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="yyyy-mm-dd hh:mm"/></numFmts><cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="164" applyNumberFormat="1"/></cellXfs></styleSheet>"#,
+        ),
+        (
+            "xl/sharedStrings.xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="4" uniqueCount="4"><si><t>list</t></si><si><t xml:space="preserve">PO </t></si><si><r><t>QT</t></r><r><t>Y</t></r></si><si><t>a&amp;b</t></si></sst>"#,
+        ),
+        ("xl/worksheets/sheet1.xml", sheet),
+    ];
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    for (name, data) in parts {
+        if zip.start_file(name, stored).is_err() || zip.write_all(data).is_err() {
+            return Vec::new();
+        }
+    }
+    zip.finish().map(Cursor::into_inner).unwrap_or_default()
 }

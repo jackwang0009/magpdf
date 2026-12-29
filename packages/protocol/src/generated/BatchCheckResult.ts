@@ -25,4 +25,9 @@ preview: Array<BatchPreviewRow>,
 /**
  * 检查不通过的，按序号，最多 100 条；`problemCount` 是总条数。
  */
-problems: Array<BatchProblem>, problemCount: number, };
+problems: Array<BatchProblem>, problemCount: number, 
+/**
+ * 模板里写的列名占位符（`{PO号}`，照模板里的写法，不带花括号，各说一次）。不是空的时按序号生成不了，要
+ * 按表格生成。
+ */
+placeholders: Array<string>, };

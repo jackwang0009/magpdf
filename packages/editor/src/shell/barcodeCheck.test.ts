@@ -65,7 +65,12 @@ function summaryOf(...results: PageCheck[]): CheckSummary {
 }
 
 function ok(page: number, ...barcodes: CheckedBarcode[]): PageCheck {
-  return { ok: true, page, barcodes };
+  return { ok: true, page, barcodes, placeholders: [] };
+}
+
+/** 一页还没换内容的模板：组件里写着这几个列名。 */
+function templatePage(page: number, names: string[], ...barcodes: CheckedBarcode[]): PageCheck {
+  return { ok: true, page, barcodes, placeholders: names };
 }
 
 function failed(page: number, reason: string): PageCheck {
@@ -133,9 +138,18 @@ describe('条码检查：一页一页地查', () => {
       (value) => progress.push(value),
     );
     await run.settled;
-    expect(progress).toEqual([
-      { total: 1, done: 1, results: [{ ok: true, page: 0, barcodes: [plain, bad] }] },
-    ]);
+    expect(progress).toEqual([{ total: 1, done: 1, results: [ok(0, plain, bad)] }]);
+  });
+
+  it('这一页是模板时列名跟着进结果；没有 placeholders 这一项的按没有', async () => {
+    const progress: CheckProgress[] = [];
+    const run = startBarcodeCheck(
+      [0, 1],
+      (page) => Promise.resolve(page === 0 ? { ...found(), placeholders: ['箱号'] } : found()),
+      (value) => progress.push(value),
+    );
+    await run.settled;
+    expect(progress.at(-1)?.results).toEqual([templatePage(0, ['箱号']), ok(1)]);
   });
 
   it('中途停：不再发新的一页，在路上的那一页回来了也不报进度', async () => {
@@ -319,14 +333,30 @@ describe('条码检查：问题清单', () => {
     expect(new Set(keys).size).toBe(keys.length);
   });
 
+  it('模板页进清单：一页一条，排在这一页的条码问题前面，数出几页是模板', () => {
+    const bad = barcode({ problems: [UNREADABLE] });
+    const summary = summaryOf(
+      templatePage(0, ['箱号', 'PO号'], barcode(), bad),
+      ok(1, bad),
+      templatePage(2, ['箱号']),
+    );
+    expect(summary).toMatchObject({ barcodes: 3, problems: 2, failedPages: 0, templatePages: 2 });
+    expect(summary.issues.map((issue) => [issue.kind, issue.page])).toEqual([
+      ['template', 0],
+      ['barcode', 0],
+      ['barcode', 1],
+      ['template', 2],
+    ]);
+    expect(summary.issues[0]).toMatchObject({ names: ['箱号', 'PO号'], withBarcodes: true });
+    expect(summary.issues[3]).toMatchObject({ names: ['箱号'], withBarcodes: false });
+    const keys = summary.issues.map((issue) => issue.key);
+    expect(new Set(keys).size).toBe(keys.length);
+  });
+
   it('什么都没查到：清单是空的，数都是 0', () => {
-    expect(summaryOf()).toEqual({ issues: [], barcodes: 0, problems: 0, failedPages: 0 });
-    expect(summaryOf(ok(0), ok(1))).toEqual({
-      issues: [],
-      barcodes: 0,
-      problems: 0,
-      failedPages: 0,
-    });
+    const nothing = { issues: [], barcodes: 0, problems: 0, failedPages: 0, templatePages: 0 };
+    expect(summaryOf()).toEqual(nothing);
+    expect(summaryOf(ok(0), ok(1))).toEqual(nothing);
   });
 });
 
@@ -415,6 +445,7 @@ describe('条码检查：说明文字', () => {
       {
         ok: true,
         page: 1,
+        placeholders: [],
         barcodes: [
           barcode({
             symbology: 'ean13',
@@ -438,6 +469,7 @@ describe('条码检查：说明文字', () => {
       {
         ok: true,
         page: 0,
+        placeholders: [],
         barcodes: [
           barcode({ text: '1234567890123456789012345', problems: [{ kind: 'unreadable' }] }),
           barcode({ text: '', problems: [{ kind: 'unreadable' }] }),
@@ -463,6 +495,46 @@ describe('条码检查：说明文字', () => {
       '有 2 个条码可能扫不出，另有 2 页没有检查成',
     );
     expect(describeIssues(summaryOf(ok(0, barcode())))).toBe('');
+  });
+
+  it('模板页的说明：列名、怎样打成品；没有条码时不提示例；列名超过 5 个写前 5 个加总数', () => {
+    const [withCode] = summaryOf(templatePage(2, ['箱号', 'PO号'], barcode())).issues;
+    expect(issueLabel(withCode!)).toBe(
+      '第 3 页是还没换内容的模板：{箱号}、{PO号} 还没换成表格里的内容，写了列名的条码画的是示例。' +
+        '要打印成品，先用“文件 > 批量生成…”',
+    );
+    const [many] = summaryOf(templatePage(0, ['a', 'b', 'c', 'd', 'e', 'f', 'g'])).issues;
+    expect(issueLabel(many!)).toBe(
+      '第 1 页是还没换内容的模板：{a}、{b}、{c}、{d}、{e} 等 7 个还没换成表格里的内容。' +
+        '要打印成品，先用“文件 > 批量生成…”',
+    );
+    const [five] = summaryOf(templatePage(0, ['a', 'b', 'c', 'd', 'e'])).issues;
+    expect(issueLabel(five!)).toContain('{e} 还没换成');
+  });
+
+  it('模板页放在一句里：排在最前面，第一类写“有”，后面的写“另有”', () => {
+    const bad = barcode({ problems: [UNREADABLE] });
+    const template = templatePage(0, ['箱号']);
+    expect(describeIssues(summaryOf(template))).toBe('有 1 页是还没换内容的模板');
+    expect(describeIssues(summaryOf(template, templatePage(1, ['箱号'])))).toBe(
+      '有 2 页是还没换内容的模板',
+    );
+    expect(describeIssues(summaryOf(templatePage(0, ['箱号'], bad), ok(1, bad)))).toBe(
+      '有 1 页是还没换内容的模板，另有 2 个条码可能扫不出',
+    );
+    expect(describeIssues(summaryOf(template, failed(1, 'x')))).toBe(
+      '有 1 页是还没换内容的模板，另有 1 页没有检查成',
+    );
+    expect(describeIssues(summaryOf(templatePage(0, ['箱号'], bad), failed(1, 'x')))).toBe(
+      '有 1 页是还没换内容的模板，另有 1 个条码可能扫不出，另有 1 页没有检查成',
+    );
+    expect(checkHeadline(1, 1, summaryOf(template))).toBe('有 1 页是还没换内容的模板：');
+    expect(confirmMessage(1, 1, summaryOf(template))).toBe(
+      '有 1 页是还没换内容的模板。仍然打印吗？',
+    );
+    expect(confirmMessage(1, 3, summaryOf(template))).toBe(
+      '有 1 页是还没换内容的模板，另外条码检查还没有做完（已检查 1/3 页）。仍然打印吗？',
+    );
   });
 
   it('预览下面的第一行：在查、没有条码、通过、有问题', () => {

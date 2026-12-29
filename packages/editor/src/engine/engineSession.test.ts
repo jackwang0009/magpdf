@@ -44,6 +44,7 @@ import {
   FAKE_SUBSTITUTE_FAMILY,
   FAKE_THUMBNAIL,
   FakeEngine,
+  FakeTableCommands,
 } from './fakeEngine';
 import type { FakeObject, FakePage } from './fakeEngine';
 
@@ -2515,6 +2516,7 @@ describe('EngineSession：批量生成', () => {
     ],
     problems: [],
     problemCount: 0,
+    placeholders: [],
   };
 
   it('检查排在修改后面问引擎；开始后状态栏记进度，做完了打开新文档，取消和失败分别告诉用户', async () => {
@@ -2629,6 +2631,70 @@ describe('EngineSession：批量生成', () => {
       session.batch!.start('engine-1', { total: 2, start: 1, step: 1 }),
     ).rejects.toMatchObject({ message: '序号 3 的文本：内容最多 48 个字' });
     expect(store.getState().runningJob).toBeNull();
+  });
+
+  it('按表格：检查和开始交给主进程的命令，状态栏记进度，做完了打开新文档', async () => {
+    const tables = new FakeTableCommands();
+    const { engine, store, session } = await attached({
+      startBatch: () => Promise.resolve(1),
+      cancelJob: () => Promise.resolve(),
+      pickTable: tables.pickTable,
+      checkTable: tables.checkTable,
+      startTable: tables.startTable,
+    });
+    const batch = session.batch!;
+    const { table } = (await batch.pickTable!('engine-1'))!;
+    const options = { numbering: 'continuous', quantity: 'C', skip: true } as const;
+    // 第 4 行的箱号有中文，跳过；件数 2 + 3
+    expect((await batch.checkTable!('engine-1', table, options)).labels).toBe(5);
+    await expect(batch.checkTable!('engine-9', table, options)).rejects.toThrow(
+      t.batch.unavailable,
+    );
+    await batch.startTable!('engine-1', table, options);
+    expect(tables.calls).toEqual([
+      ['batch_table_pick', 1],
+      ['batch_table_check', 1, table, options],
+      ['batch_table', 1, table, options],
+    ]);
+    expect(store.getState().runningJob).toEqual({
+      jobId: 101,
+      kind: 'batchTable',
+      done: 0,
+      total: 5,
+    });
+    const result = engine.open('未命名-1.pdf', [plainPage(40)], true);
+    engine.transport.emit(EVENT.JOB_DONE, {
+      jobId: 101,
+      kind: 'batchTable',
+      document: result,
+      pages: 5,
+    });
+    await flush();
+    expect(store.getState().runningJob).toBeNull();
+    expect(store.getState().activeDocumentId).toBe('engine-2');
+    expect(store.getState().statusMessage?.text).toBe(format(t.batch.done, { n: 1 }));
+
+    // 主进程拒绝时原因交给对话框
+    await expect(
+      batch.startTable!('engine-1', table, { ...options, skip: false }),
+    ).rejects.toMatchObject({
+      message:
+        '第 4 行 · Code 128：内容只能是英文字母、数字和常见符号（ASCII 32–126）（填进去是“箱三”）',
+    });
+    expect(store.getState().runningJob).toBeNull();
+  });
+
+  it('按表格的三个命令少一个，批量生成里就没有按表格', async () => {
+    const tables = new FakeTableCommands();
+    const { session } = await attached({
+      startBatch: () => Promise.resolve(1),
+      cancelJob: () => Promise.resolve(),
+      pickTable: tables.pickTable,
+      checkTable: tables.checkTable,
+    });
+    expect(session.batch?.pickTable).toBeUndefined();
+    expect(session.batch?.checkTable).toBeUndefined();
+    expect(session.batch?.startTable).toBeUndefined();
   });
 
   it('宿主不能起任务进程时没有批量生成', async () => {
@@ -3999,6 +4065,34 @@ describe('EngineSession：打印前条码检查', () => {
     expect(
       report.summary.issues.map((issue) => issue.kind === 'barcode' && issue.barcode.text),
     ).toEqual(['B', 'C']);
+  });
+
+  it('拆出来的页还是没换内容的模板：状态栏和对话框里都说', async () => {
+    const check = controlled();
+    const context = await attached({ printCheck: check.printCheck });
+    const reports = reportsOf(context.session);
+    const params = { ...componentDefaults('code128'), content: '{箱号}' };
+    const code: FakeObject = {
+      id: 1,
+      kind: 'form',
+      bbox: [0, 0, 50, 20],
+      comp: { type: 'code128', params },
+    };
+    const pages = [plainPage(50), plainPage(51, [code])];
+    const document = context.engine.open('未命名-2.pdf', pages, true);
+    const done = { jobId: 12, kind: 'splitGrid', document, pages: pages.length };
+    context.engine.transport.emit(EVENT.JOB_DONE, done);
+    await flush();
+    await check.answer(0, resultOf());
+    const placeholders = context.engine.placeholdersOnPage(document.docId, 51);
+    await check.answer(1, { ...resultOf(barcodeOf()), placeholders });
+    expect(status(context.store)).toBe('拆分完成，共 2 页，有 1 页是还没换内容的模板');
+    expect(toneOf(context.store)).toBe('warning');
+    expect(reports).toHaveLength(1);
+    expect(reports[0]!.summary).toMatchObject({ barcodes: 1, problems: 0, templatePages: 1 });
+    expect(reports[0]!.summary.issues).toMatchObject([
+      { kind: 'template', page: 1, names: ['箱号'], withBarcodes: true },
+    ]);
   });
 
   it('有的页没检查成：状态栏和对话框里都算问题，原因照引擎给的', async () => {

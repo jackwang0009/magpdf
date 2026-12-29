@@ -25,6 +25,8 @@ use magpdf_ipc::frame::Incoming;
 use magpdf_ipc::messages as m;
 use serde_json::Value as Json;
 
+use crate::seeds;
+
 /// 一份文件里最多看多少个对象、多少页（输入很小，主要防止退化成很慢的输入）。
 const MAX_OBJECTS: usize = 2_000;
 const MAX_PAGES: usize = 16;
@@ -493,5 +495,59 @@ pub fn ipc_message(data: &[u8]) {
         m::HistoryJumpParams,
         m::RenderTilesParams,
         m::TileFetchParams,
+        m::BatchTableCheckParams,
+        m::BatchTablePrepareParams,
+        m::BatchTableData,
+    );
+}
+
+/// 读表格（方案 11.7）：按内容认格式。任何输入都不能 panic（第三方解析器的 panic 由 `read` 接住），读出来的
+/// 守得住说好的上限，照它认出来的工作表、表头行再读一次还是同一份（引擎按这个复用读过的表格）；照列名找表头的
+/// `read_for` 也一样（这里随便拿名字长度是奇数的当要用的列名）。输入另外当作 xlsx 里工作表的内容装进去读一遍：
+/// 直接改 zip 里的字节大多过不了校验，到不了解析 XML 的地方。
+pub fn table_read(data: &[u8]) {
+    read_table(data);
+    read_table(&seeds::xlsx_with_sheet(data));
+}
+
+fn read_table(bytes: &[u8]) {
+    let odd = |name: &str| name.chars().count() % 2 == 1;
+    for table in [
+        magpdf_table::read(bytes, None, None),
+        magpdf_table::read_for(bytes, None, &odd),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        check_table(bytes, table);
+    }
+}
+
+fn check_table(bytes: &[u8], table: magpdf_table::Table) {
+    assert!(table.columns.len() <= magpdf_table::COLUMNS_MAX, "列太多");
+    assert!(table.rows.len() <= magpdf_table::ROWS_MAX, "行太多");
+    let mut last = table.header_row;
+    for row in &table.rows {
+        assert!(row.number > last, "行号不是越来越大：{}", row.number);
+        last = row.number;
+        assert_eq!(row.cells.len(), table.columns.len(), "格子数对不上");
+        assert!(
+            row.cells
+                .iter()
+                .all(|cell| cell.chars().count() <= magpdf_table::CELL_MAX_CHARS),
+            "格子里的字太多"
+        );
+        assert!(
+            row.flags
+                .iter()
+                .all(|(column, _)| *column < row.cells.len()),
+            "说明指着没有的列"
+        );
+    }
+    let again = magpdf_table::read(bytes, Some(&table.sheet), Some(table.header_row));
+    assert_eq!(
+        again.as_ref(),
+        Ok(&table),
+        "指定读出来的工作表、表头行，读的不一样了"
     );
 }

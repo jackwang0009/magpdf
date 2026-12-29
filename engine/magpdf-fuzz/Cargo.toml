@@ -1,6 +1,6 @@
 [package]
 name = "magpdf-fuzz"
-description = "模糊测试目标（方案 13.2 第 6 项）：PDF 读取、内容流重写、对象写出、保存、过滤器、组件参数、协议消息"
+description = "模糊测试目标（方案 13.2 第 6 项）：PDF 读取、内容流重写、对象写出、保存、过滤器、组件参数、协议消息、读表格"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,7 +11,10 @@ repository.workspace = true
 magpdf-content.workspace = true
 magpdf-components.workspace = true
 magpdf-ipc.workspace = true
+magpdf-table.workspace = true
 serde_json.workspace = true
+# 造 xlsx 种子、把输入装进 xlsx（和 magpdf-table 用的是同一版）
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 [lints]
 workspace = true

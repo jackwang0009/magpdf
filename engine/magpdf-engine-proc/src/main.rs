@@ -35,6 +35,7 @@ mod recovery;
 mod region;
 mod server;
 mod slots;
+mod table_cache;
 
 use anyhow::{Context, Result};
 
@@ -44,15 +45,23 @@ use crate::server::EngineConfig;
 /// info 日志除外），可用 `MAGPDF_LOG` 覆盖。主进程收着我们的标准错误时（它启动我们时设了 `MAGPDF_LOG_DIR`）再加一路“只进日志”：控制台
 /// 不要的 info 以上事件也送出去，行首加标记，主进程只写日志文件、不回显。这样日志文件里固定有 info 以上，
 /// 和 `MAGPDF_LOG` 无关，控制台上看到的又和以前一样。
+///
+/// 读表格的库 calamine（经 `log` 转过来的记录）一律不要：它的调试日志里有表格里的名称和公式，日志里不许出现表格
+/// 的内容（《工程规范》第 4 节）。
 fn init_tracing() {
     use tracing_subscriber::Layer;
-    use tracing_subscriber::filter::{EnvFilter, LevelFilter};
+    use tracing_subscriber::filter::{EnvFilter, LevelFilter, Targets};
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
 
     // 默认 info 以上，但 ONNX Runtime 自己的 info 日志（内存池分配之类，一次识别几百行）不要
     let console_filter = || {
-        EnvFilter::try_from_env("MAGPDF_LOG").unwrap_or_else(|_| EnvFilter::new("info,ort=warn"))
+        let filter = EnvFilter::try_from_env("MAGPDF_LOG")
+            .unwrap_or_else(|_| EnvFilter::new("info,ort=warn"));
+        match "calamine=off".parse() {
+            Ok(directive) => filter.add_directive(directive),
+            Err(_) => filter,
+        }
     };
     let console = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
@@ -61,8 +70,11 @@ fn init_tracing() {
     let relayed = std::env::var_os(magpdf_diag::LOG_DIR_ENV)
         .is_some_and(|dir| !dir.is_empty())
         .then(|| {
-            magpdf_diag::layer::ChildFileOnlyLayer::new(console_filter())
-                .with_filter(LevelFilter::INFO)
+            magpdf_diag::layer::ChildFileOnlyLayer::new(console_filter()).with_filter(
+                Targets::new()
+                    .with_default(LevelFilter::INFO)
+                    .with_target("calamine", LevelFilter::OFF),
+            )
         });
     tracing_subscriber::registry()
         .with(console)

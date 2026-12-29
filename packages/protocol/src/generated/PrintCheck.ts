@@ -12,4 +12,9 @@ paper: [number, number],
 /**
  * 页面落在纸上的位置（和 [`PrintPreview::placement`] 一样）。
  */
-placement: [number, number, number, number], };
+placement: [number, number, number, number], 
+/**
+ * 这一页要打出来的组件里写着的列名占位符（`{箱号}`；照写法，不带花括号，归一以后一样的只说一次）。不是空的
+ * 说明这一页是按表格批量生成的模板：条码画的是示例，直接打印出来不是表格里的内容。没有时省略。
+ */
+placeholders?: Array<string>, };

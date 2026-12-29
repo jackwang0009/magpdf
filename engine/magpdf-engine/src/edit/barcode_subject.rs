@@ -320,10 +320,12 @@ fn expected(page: &Page<'_>, spec: &ComponentSpec) -> Option<Expected> {
         }
         _ => drawn.clone(),
     };
-    let template = spec.uses_placeholders().then(|| {
+    // 写了列名的画的是示例，和序号没有关系
+    let template = (spec.uses_placeholders() && !spec.uses_columns()).then(|| {
         let marker = Vars {
             n: "\u{0}".to_owned(),
             total: "\u{0}".to_owned(),
+            columns: None,
         };
         let mut literals: Vec<String> = template::fill(&spec.content, &marker)
             .unwrap_or_default()

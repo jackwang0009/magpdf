@@ -18,7 +18,9 @@ use std::time::{Duration, Instant};
 use crate::ocr::OcrBitmap;
 use crate::region;
 use anyhow::{Context, Result};
-use magpdf_engine::batch::{self, BatchError, BatchReport, SerialBatch};
+use magpdf_engine::batch::{
+    self, BatchError, BatchReport, SerialBatch, TableCheck, TemplateColumns,
+};
 use magpdf_engine::builtin::{self, BuiltinError};
 use magpdf_engine::calibration::{self, CalibrationError, CalibrationPage};
 use magpdf_engine::component::{CheckboxOptions, ComponentKind, ComponentSpec, OwnedValue};
@@ -40,16 +42,18 @@ use magpdf_engine::save::{SaveError, write_replacing};
 use magpdf_engine::scan_page::PageKind;
 use magpdf_engine::split::{self, Detected};
 use magpdf_ipc::messages::{
-    AnnotSummary, BarcodeReadParams, BlendMode, BuiltinTemplate, CheckboxParams, Color,
-    CompPreview, ComponentParamValue, ComponentParams, DocInfo, DocPermissions, ExportFormat,
-    ImageSource, MAX_BLANK_PAGES, MAX_BLANK_SIDE_PT, ObjectColors, OverlayBasePage, PickedColor,
-    PrintAnnotations, PrintCheck, PrintLayoutCalibrationParams, PrintLayoutCheckParams,
-    PrintLayoutPreviewParams, PrintPreview, SaveMode, TemplateInspectParams, TemplatePreview,
-    TextCheckNumbersParams, TextRange, TransformLabel, UsedColor, WrongNumber,
+    AnnotSummary, BarcodeReadParams, BatchTableOptions, BlendMode, BuiltinTemplate, CheckboxParams,
+    Color, CompPreview, ComponentParamValue, ComponentParams, DocInfo, DocPermissions,
+    ExportFormat, ImageSource, MAX_BLANK_PAGES, MAX_BLANK_SIDE_PT, ObjectColors, OverlayBasePage,
+    PickedColor, PrintAnnotations, PrintCheck, PrintLayoutCalibrationParams,
+    PrintLayoutCheckParams, PrintLayoutPreviewParams, PrintPreview, SaveMode,
+    TemplateInspectParams, TemplatePreview, TextCheckNumbersParams, TextRange, TransformLabel,
+    UsedColor, WrongNumber,
 };
 use magpdf_print::barcode::{Capture, CheckError, Inspection, capture, check_page};
 use magpdf_print::layout::{Layout, LayoutError, LayoutInput, layout};
 use magpdf_print::render::{PreviewPlan, RenderStyle, content_outside_printable, render_preview};
+use magpdf_table::Table;
 use pdfium_sys::{
     Annotation, Bitmap, Document, HiddenObjects, LayerFilter, Library, Matrix, Page, PageGeometry,
     PageSurface, PixelRect, RenderFlags, draw_over, render_rect, render_rect_filtered,
@@ -143,6 +147,9 @@ pub enum EngineError {
     Save(#[from] SaveError),
     #[error(transparent)]
     Batch(#[from] BatchError),
+    /// `batch.prepareTable` 时现在生成不了，里面是第一处问题。
+    #[error("{0}")]
+    NotReady(String),
     #[error(transparent)]
     Builtin(#[from] BuiltinError),
     #[error(transparent)]
@@ -836,6 +843,28 @@ pub enum Job {
         path: String,
         batch: SerialBatch,
         reply: Reply<u32>,
+    },
+    /// 模板里写的列名（按表格批量生成读表格时照它找表头）。
+    BatchTableColumns {
+        doc_id: u32,
+        reply: Reply<TemplateColumns>,
+    },
+    /// 按表格批量生成前的检查（`batch.checkTable`）：表格已经在别的线程读好。
+    BatchCheckTable {
+        doc_id: u32,
+        table: Arc<Table>,
+        options: BatchTableOptions,
+        reply: Reply<TableCheck>,
+    },
+    /// 再检查一遍，通过了就把文档现在的样子写到 `path`、要生成的行写到 `data`（`batch.prepareTable`），回模板的
+    /// 页数和张数。
+    BatchPrepareTable {
+        doc_id: u32,
+        table: Arc<Table>,
+        options: BatchTableOptions,
+        path: String,
+        data: String,
+        reply: Reply<(u32, u32)>,
     },
     /// 按页面上的空白带推断拆分的网格（`split.detect`）。
     SplitDetect {
@@ -1545,6 +1574,48 @@ impl EngineHandle {
             doc_id,
             path,
             batch,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn batch_table_columns(
+        &self,
+        doc_id: u32,
+    ) -> std::result::Result<TemplateColumns, EngineError> {
+        self.ask(|reply| Job::BatchTableColumns { doc_id, reply })
+            .await
+    }
+
+    pub async fn batch_check_table(
+        &self,
+        doc_id: u32,
+        table: Arc<Table>,
+        options: BatchTableOptions,
+    ) -> std::result::Result<TableCheck, EngineError> {
+        self.ask(|reply| Job::BatchCheckTable {
+            doc_id,
+            table,
+            options,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn batch_prepare_table(
+        &self,
+        doc_id: u32,
+        table: Arc<Table>,
+        options: BatchTableOptions,
+        path: String,
+        data: String,
+    ) -> std::result::Result<(u32, u32), EngineError> {
+        self.ask(|reply| Job::BatchPrepareTable {
+            doc_id,
+            table,
+            options,
+            path,
+            data,
             reply,
         })
         .await
@@ -2364,6 +2435,28 @@ impl PdfiumState {
                 reply,
             } => {
                 let _ = reply.send(self.batch_prepare(doc_id, &path, batch));
+            }
+            Job::BatchTableColumns { doc_id, reply } => {
+                let _ = reply.send(self.batch_table_columns(doc_id));
+            }
+            Job::BatchCheckTable {
+                doc_id,
+                table,
+                options,
+                reply,
+            } => {
+                let _ = reply.send(self.batch_check_table(doc_id, &table, &options));
+            }
+            Job::BatchPrepareTable {
+                doc_id,
+                table,
+                options,
+                path,
+                data,
+                reply,
+            } => {
+                let _ =
+                    reply.send(self.batch_prepare_table(doc_id, &table, &options, &path, &data));
             }
             Job::SplitDetect {
                 doc_id,
@@ -3702,6 +3795,24 @@ fn layout_error(error: LayoutError) -> EngineError {
     })
 }
 
+/// 这一页上看的时候当它们不在的对象现在的层级：`hidden`（对象编号，别的页的、对不上的不算）里的，`for_print`
+/// 时还有设为不打印的。
+fn skipped_objects(
+    document: &OpenDoc,
+    index: usize,
+    hidden: &[u64],
+    for_print: bool,
+) -> std::result::Result<Vec<usize>, EngineError> {
+    let hidden: BTreeSet<ObjectId> = hidden.iter().copied().map(ObjectId).collect();
+    let mut skip = document.session.present_z_indices(index, &hidden);
+    if for_print {
+        skip.extend(document.session.no_print_z_indices(index)?);
+        skip.sort_unstable();
+        skip.dedup();
+    }
+    Ok(skip)
+}
+
 impl PdfiumState {
     /// 打印预览、条码检查看的那一页：界面上隐藏着的对象（`hidden`，别的页的、对不上的编号不算）当它们不在；
     /// `for_print` 时设为不打印的也当不在。这一页上没有要跳过的就用一直开着的那一份页面；有的话和分层渲染一样另开
@@ -3718,13 +3829,7 @@ impl PdfiumState {
     ) -> std::result::Result<T, EngineError> {
         let lib = self.lib;
         let (document, index) = self.page_of(doc_id, page_id)?;
-        let hidden: BTreeSet<ObjectId> = hidden.iter().copied().map(ObjectId).collect();
-        let mut skip = document.session.present_z_indices(index, &hidden);
-        if for_print {
-            skip.extend(document.session.no_print_z_indices(index)?);
-            skip.sort_unstable();
-            skip.dedup();
-        }
+        let skip = skipped_objects(document, index, hidden, for_print)?;
         let failed = |error: pdfium_sys::Error| EngineError::Render(error.to_string());
         let live = document
             .session
@@ -3855,7 +3960,9 @@ impl PdfiumState {
     /// 模块宽度），按打印设置排在纸上之后有没有问题：读不出来（`unreadable`）、被可打印区域切掉（`cut`）、
     /// 模块太窄（`smallModule`）。`sheet` 是 `None` 时没有打印设置，纸张就是页面本身。
     /// 排版用 `magpdf-print` 里和预览、任务进程同一个函数，所以这里看到的位置就是打出来的位置。
-    /// `params.hidden` 里的对象当它们不在：藏起来的条码不出现在结果里。不是修改，文档、撤销记录都不变。
+    /// `params.hidden` 里的对象当它们不在：藏起来的条码不出现在结果里。另给出这一页要打出来的组件里写着的列名
+    /// 占位符（[`batch::page_placeholders`]）：有的话这是按表格批量生成的模板，条码画的是示例。不是修改，文档、撤销
+    /// 记录都不变。
     fn print_check(
         &mut self,
         params: &PrintLayoutCheckParams,
@@ -3880,11 +3987,31 @@ impl PdfiumState {
             params.annotations,
             |page| check_page(page, params).map_err(check_error),
         )?;
-        // 只打表单域时页面上的条码不打，没有可查的
+        // 只打表单域时页面内容不打：没有可查的条码，也说不上模板
         if params.annotations == PrintAnnotations::FormsOnly {
             check.barcodes.clear();
+        } else {
+            check.placeholders =
+                self.printed_placeholders(params.doc_id, params.page_id, &params.hidden)?;
         }
         Ok(check)
+    }
+
+    /// 这一页要打出来的组件里写着的列名占位符（`PrintCheck::placeholders`）：和打印看的一样，`hidden` 里的、设为
+    /// 不打印的对象不算。
+    fn printed_placeholders(
+        &mut self,
+        doc_id: u32,
+        page_id: u32,
+        hidden: &[u64],
+    ) -> std::result::Result<Vec<String>, EngineError> {
+        let (document, index) = self.page_of(doc_id, page_id)?;
+        let skip = skipped_objects(document, index, hidden, true)?;
+        let page = document
+            .session
+            .page(index)
+            .map_err(|error| EngineError::Render(error.to_string()))?;
+        Ok(batch::page_placeholders(&page, &skip))
     }
 
     /// `barcode.read`（《接口协议》）：照页面现在的样子画下要读的对象，连盖在上面的东西一起；`hidden` 里的
@@ -4033,6 +4160,18 @@ impl PdfiumState {
     ) -> std::result::Result<u32, EngineError> {
         let d = self.find(doc_id)?;
         let report = batch::check(d.session.document(), d.session.pages(), Some(batch))?;
+        if !report.placeholders.is_empty() {
+            let names: Vec<String> = report
+                .placeholders
+                .iter()
+                .map(|name| format!("{{{name}}}"))
+                .collect();
+            return Err(BatchError::Invalid(format!(
+                "模板里写了 {}，要按表格生成",
+                names.join("、")
+            ))
+            .into());
+        }
         if let Some(problem) = report.problems.first() {
             return Err(BatchError::Invalid(format!(
                 "序号 {} 的{}：{}",
@@ -4043,6 +4182,65 @@ impl PdfiumState {
         let bytes = d.session.extract_pages(d.session.pages())?;
         write_replacing(std::path::Path::new(path), &bytes).map_err(SaveError::Io)?;
         Ok(u32::try_from(report.pages).unwrap_or(u32::MAX))
+    }
+
+    fn batch_table_columns(
+        &self,
+        doc_id: u32,
+    ) -> std::result::Result<TemplateColumns, EngineError> {
+        let d = self.find(doc_id)?;
+        Ok(batch::template_columns(
+            d.session.document(),
+            d.session.pages(),
+        )?)
+    }
+
+    fn batch_check_table(
+        &self,
+        doc_id: u32,
+        table: &Table,
+        options: &BatchTableOptions,
+    ) -> std::result::Result<TableCheck, EngineError> {
+        let d = self.find(doc_id)?;
+        Ok(batch::check_table(
+            d.session.document(),
+            d.session.pages(),
+            table,
+            options,
+        )?)
+    }
+
+    fn batch_prepare_table(
+        &self,
+        doc_id: u32,
+        table: &Table,
+        options: &BatchTableOptions,
+        path: &str,
+        data: &str,
+    ) -> std::result::Result<(u32, u32), EngineError> {
+        let TableCheck { result, data: rows } = self.batch_check_table(doc_id, table, options)?;
+        if !result.ready {
+            return Err(EngineError::NotReady(result.problems.first().map_or_else(
+                || "现在生成不了".to_owned(),
+                // 和对话框里问题清单的一行一个写法
+                |problem| match (problem.row, problem.component.as_str()) {
+                    (Some(row), "") => format!("第 {row} 行：{}", problem.message),
+                    (Some(row), component) => {
+                        format!("第 {row} 行 · {component}：{}", problem.message)
+                    }
+                    (None, "") => problem.message.clone(),
+                    (None, component) => format!("{component}：{}", problem.message),
+                },
+            )));
+        }
+        let d = self.find(doc_id)?;
+        let bytes = d.session.extract_pages(d.session.pages())?;
+        write_replacing(std::path::Path::new(path), &bytes).map_err(SaveError::Io)?;
+        // 要生成的行里是客户表格的内容：任务做完，主进程删掉这个文件
+        let rows = serde_json::to_vec(&rows)
+            .map_err(|error| BatchError::Build(format!("要生成的数据写不成：{error}")))?;
+        write_replacing(std::path::Path::new(data), &rows).map_err(SaveError::Io)?;
+        Ok((result.pages, result.labels))
     }
 }
 

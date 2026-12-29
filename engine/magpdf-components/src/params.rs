@@ -213,7 +213,8 @@ pub struct ParamDef {
     pub controls: Option<Controls>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub charset: Option<Charset>,
-    /// 可以写占位符 `{n}`、`{N}`（[`crate::template`]，《组件参数定义》2.3），界面上输入框旁边有插入按钮。
+    /// 可以写占位符 `{n}`、`{N}`、`{列名}`（[`crate::template`]，《组件参数定义》2.3），界面上输入框旁边有插入
+    /// 按钮。
     #[serde(skip_serializing_if = "is_false")]
     pub template: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1477,7 +1478,7 @@ pub const SERIAL: ComponentDef = ComponentDef {
     ],
 };
 
-/// 按序号批量生成一次最多几张。
+/// 批量生成一次最多几张（按序号、按表格一样）。
 pub const MAX_BATCH: u32 = 10_000;
 
 /// 条码的打印机分辨率：模块尺寸按它取整。
@@ -1669,6 +1670,7 @@ pub const EAN13: ComponentDef = ComponentDef {
             default: Some(DefaultValue::Text("6901234567892")),
             required: true,
             max_chars: Some(13),
+            template: true,
             format: Some(NumberFormat::Ean13),
             help: Some("12 位或 13 位数字；少写最后一位校验位时自动补上"),
             ..BASE
@@ -1692,6 +1694,7 @@ pub const UPC_A: ComponentDef = ComponentDef {
             default: Some(DefaultValue::Text("036000291452")),
             required: true,
             max_chars: Some(12),
+            template: true,
             format: Some(NumberFormat::UpcA),
             help: Some("11 位或 12 位数字；少写最后一位校验位时自动补上"),
             ..BASE
@@ -1715,6 +1718,7 @@ pub const ITF14: ComponentDef = ComponentDef {
             default: Some(DefaultValue::Text("15400141288763")),
             required: true,
             max_chars: Some(14),
+            template: true,
             format: Some(NumberFormat::Itf14),
             help: Some("13 位或 14 位数字；少写最后一位校验位时自动补上"),
             ..BASE
@@ -1976,6 +1980,10 @@ pub struct Messages {
     pub placeholder: &'static str,
     pub brace: &'static str,
     pub need_n: &'static str,
+    /// 内容里写了列名占位符：文本、序号。`{names}` 是列名占位符，几个时用顿号隔开。
+    pub from_table: &'static str,
+    /// 同上，条码一类的组件：页面上画的是示例。
+    pub from_table_sample: &'static str,
     pub gs1: &'static str,
     pub code39: &'static str,
     pub ean13: &'static str,
@@ -2017,9 +2025,11 @@ pub const MESSAGES: Messages = Messages {
     no_cents: "日元没有小数位，请写整数",
     singular_unit: "数量是 1，自定义单位请写成单数",
     integer: "{label}要是整数",
-    placeholder: "{label}里的 {text} 不是占位符：只能用 {n}、{N}，花括号本身写成 {{、}}",
+    placeholder: "{label}里的 {text} 写得不对：花括号里写 n、N（序号，两边不加空格）或者表格的列名；花括号本身写成 {{、}}",
     brace: "{label}里有落单的花括号，花括号本身写成 {{、}}",
     need_n: "{label}里要有 {n}",
+    from_table: "批量生成时，{names} 换成表格里这一列的内容",
+    from_table_sample: "批量生成时，{names} 换成表格里这一列的内容；这里画的是示例",
     gs1: "{label}要写成括号里的应用标识符加数据，如 (00)123456789012345675",
     code39: "{label}只能写数字、大写字母和 - . 空格 $ / + %",
     ean13: "{label}要是 12 位或 13 位数字",
@@ -2030,7 +2040,7 @@ pub const MESSAGES: Messages = Messages {
 
 impl Messages {
     /// 生成 TypeScript 用：`(键, 模板)`，键是小驼峰。
-    pub fn entries(&self) -> [(&'static str, &'static str); 41] {
+    pub fn entries(&self) -> [(&'static str, &'static str); 43] {
         [
             ("required", self.required),
             ("singleLine", self.single_line),
@@ -2067,6 +2077,8 @@ impl Messages {
             ("placeholder", self.placeholder),
             ("brace", self.brace),
             ("needN", self.need_n),
+            ("fromTable", self.from_table),
+            ("fromTableSample", self.from_table_sample),
             ("gs1", self.gs1),
             ("code39", self.code39),
             ("ean13", self.ean13),
@@ -2247,15 +2259,19 @@ pub fn check<'a>(
                 })?;
                 if param.template {
                     match template::check(text) {
-                        Ok(()) => {}
+                        // 缺列只在按表格换的时候出现，检查写法时不会有
+                        Ok(()) | Err(TemplateError::Missing(_)) => {}
                         Err(TemplateError::Unknown(bad)) => {
                             return problem(MESSAGES.placeholder, &[("text", &bad)]);
                         }
                         Err(TemplateError::Stray) => return problem(MESSAGES.brace, &[]),
                     }
                 }
+                // 有列名占位符的，换上什么要到批量生成时才知道：条码的格式、校验位这时不查（序号的格式要有
+                // {n} 是写法，照样查）
                 if let Some(format) = param.format
                     && !text.trim().is_empty()
+                    && !(format != NumberFormat::SerialFormat && has_column_names(param, text))
                 {
                     // 可以写占位符的，条码的格式按 n = 1、N = 1 填好再查（批量生成时每张另外查）
                     let filled = if param.template {
@@ -2502,11 +2518,25 @@ pub fn advice<'a>(def: &ComponentDef, get: impl Fn(&str) -> Option<Value<'a>>) -
                 }
             }
         }
-        let Some(format) = param.format else { continue };
         let text = match value {
             Some(Value::Str(text)) => text,
             _ => def.text_default(param.key).unwrap_or(""),
         };
+        // 写了列名占位符的：说一句到时换成什么，校验位一类的提示不给
+        if has_column_names(param, text) {
+            let names: Vec<String> = template::columns(text)
+                .iter()
+                .map(|name| format!("{{{name}}}"))
+                .collect();
+            let message = if matches!(def.kind, "text" | "serial") {
+                MESSAGES.from_table
+            } else {
+                MESSAGES.from_table_sample
+            };
+            add(AdviceLevel::Note, message, &[("names", &names.join("、"))]);
+            continue;
+        }
+        let Some(format) = param.format else { continue };
         match format {
             NumberFormat::ContainerNo => {
                 let Some(number) = ContainerNo::parse(text) else {
@@ -2589,6 +2619,11 @@ enum Template {
     Options,
 }
 
+/// 这个参数能写占位符，而且里面写了列名（`{列名}`）。
+fn has_column_names(param: &ParamDef, text: &str) -> bool {
+    param.template && template::has_columns(text)
+}
+
 fn check_text(param: &ParamDef, text: &str, required: bool) -> Result<(), Template> {
     match param.kind {
         ParamType::Enum => {
@@ -2637,8 +2672,15 @@ fn check_text(param: &ParamDef, text: &str, required: bool) -> Result<(), Templa
         Controls::AnyButNul if text.contains('\0') => return Err(Template::Plain(MESSAGES.nul)),
         _ => {}
     }
-    if param.charset == Some(Charset::Ascii) && !text.chars().all(|c| (' '..='~').contains(&c)) {
-        return Err(Template::Plain(MESSAGES.ascii));
+    if param.charset == Some(Charset::Ascii) {
+        // 有列名占位符时只看拿掉它们以后剩下的字：换上什么要到批量生成时才知道
+        let literal = has_column_names(param, text)
+            .then(|| template::literal_text(text))
+            .flatten();
+        let checked = literal.as_deref().unwrap_or(text);
+        if !checked.chars().all(|c| (' '..='~').contains(&c)) {
+            return Err(Template::Plain(MESSAGES.ascii));
+        }
     }
     if let Some(max) = param.max_chars
         && text.chars().count() > max as usize
@@ -2938,7 +2980,7 @@ export interface ParamDef {
   readonly maxBytes?: number;
   readonly controls?: 'none' | 'lines' | 'anyButNul';
   readonly charset?: 'ascii';
-  /** 可以写占位符 `{n}`、`{N}`（《组件参数定义》2.3）。 */
+  /** 可以写占位符 `{n}`、`{N}`、`{列名}`（《组件参数定义》2.3）。 */
   readonly template?: boolean;
   readonly format?: NumberFormat;
   readonly options?: readonly Choice[];

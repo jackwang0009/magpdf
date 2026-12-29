@@ -55,7 +55,7 @@ export interface ParamDef {
   readonly maxBytes?: number;
   readonly controls?: 'none' | 'lines' | 'anyButNul';
   readonly charset?: 'ascii';
-  /** 可以写占位符 `{n}`、`{N}`（《组件参数定义》2.3）。 */
+  /** 可以写占位符 `{n}`、`{N}`、`{列名}`（《组件参数定义》2.3）。 */
   readonly template?: boolean;
   readonly format?: NumberFormat;
   readonly options?: readonly Choice[];
@@ -1476,6 +1476,7 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
         "default": "6901234567892",
         "required": true,
         "maxChars": 13,
+        "template": true,
         "format": "ean13",
         "help": "12 位或 13 位数字；少写最后一位校验位时自动补上"
       },
@@ -1550,6 +1551,7 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
         "default": "036000291452",
         "required": true,
         "maxChars": 12,
+        "template": true,
         "format": "upcA",
         "help": "11 位或 12 位数字；少写最后一位校验位时自动补上"
       },
@@ -1624,6 +1626,7 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
         "default": "15400141288763",
         "required": true,
         "maxChars": 14,
+        "template": true,
         "format": "itf14",
         "help": "13 位或 14 位数字；少写最后一位校验位时自动补上"
       },
@@ -2181,6 +2184,8 @@ export const PARAM_MESSAGES = {
   "controlChars": "{label}含有无法显示的控制字符",
   "date": "请选择有效的{label}",
   "ean13": "{label}要是 12 位或 13 位数字",
+  "fromTable": "批量生成时，{names} 换成表格里这一列的内容",
+  "fromTableSample": "批量生成时，{names} 换成表格里这一列的内容；这里画的是示例",
   "greater": "{label}要大于 {min}{unit}",
   "gs1": "{label}要写成括号里的应用标识符加数据，如 (00)123456789012345675",
   "integer": "{label}要是整数",
@@ -2192,7 +2197,7 @@ export const PARAM_MESSAGES = {
   "noCents": "日元没有小数位，请写整数",
   "nul": "{label}不能包含空字符（NUL）",
   "number": "{label}要是数字",
-  "placeholder": "{label}里的 {text} 不是占位符：只能用 {n}、{N}，花括号本身写成 {{、}}",
+  "placeholder": "{label}里的 {text} 写得不对：花括号里写 n、N（序号，两边不加空格）或者表格的列名；花括号本身写成 {{、}}",
   "printerDots": "按 {dpi} dpi 的打印机取整，{label}实际是 {value}（{dots} 个点）",
   "quantity": "数量要是正整数，如 20 或 1,200",
   "range": "{label}要在 {min}–{max}{unit} 之间",

@@ -57,7 +57,7 @@ const commandHints: Partial<Record<CommandId, string>> = {
   'file.saveTemplate': '把现在的版式存成模板，以后照它新建',
   'file.newOverlay': '给预印单据做模板，打印时只打填写的内容',
   'file.newFromTemplate': '照已有模板新建一份，模板本身不变',
-  'file.batch': '按件数生成一批，每张的序号自动往下排',
+  'file.batch': '生成一批：按件数编序号，或照 Excel 表格一行行生成',
   'edit.pasteInPlace': '粘到和复制时一样的位置上',
   'edit.find': '在整篇文档里查找字，页面上标黄',
   'edit.findNext': '翻到下一处；没在查找时打开查找条',
@@ -557,7 +557,6 @@ export const zhCN = {
     /** 状态栏上的一句 */
     saved: '诊断包已导出（{size}）',
   },
-  /** 按序号批量生成（《交互设计》6.5） */
   /** 按网格拆分（《交互设计》6.6、《货代业务规则》2.5） */
   split: {
     title: '按网格拆分',
@@ -606,8 +605,13 @@ export const zhCN = {
     cancelled: '已取消拆分',
     failed: '拆分没有完成：{reason}',
   },
+  /** 批量生成（按序号、按表格，《交互设计》6.5） */
   batch: {
     title: '批量生成',
+    /** 对话框上面的两个页签 */
+    modes: '生成方式',
+    serialMode: '按序号',
+    tableMode: '按表格',
     total: '总数',
     start: '起始值',
     step: '步长',
@@ -629,6 +633,54 @@ export const zhCN = {
     done: '批量生成完成，共 {n} 页',
     cancelled: '已取消批量生成',
     failed: '批量生成没有完成：{reason}',
+    /** “生成”灰着时停上去说的 */
+    blocked: {
+      busy: '正在开始生成',
+      checking: '正在检查',
+      integers: '总数、起始值、步长要填整数',
+      problems: '有 {count} 处不能生成：改好再试',
+      useTable: '模板里写了 {names}，请到“按表格”里生成',
+      noTable: '先选择表格',
+      positive: '“{field}”要填大于 0 的整数',
+      whole: '“{field}”要填不小于 0 的整数',
+      tableProblems: '有 {count} 处问题：改好表格后点“重新读取”，或者勾选“跳过有问题的行”',
+      nothing: '没有要生成的张数：看看行号范围和件数列',
+    },
+    /** 按表格批量生成（《交互设计》6.5） */
+    table: {
+      choose: '选择表格…',
+      reload: '重新读取',
+      intro:
+        '在模板里要变的地方写 {列名}（列名就是表头那一格的字），再选表格。支持 Excel（xlsx、xls）和 CSV。',
+      sheet: '工作表',
+      headerRow: '表头在第几行',
+      range: '只生成第几行到第几行',
+      rangeTo: '到',
+      firstRow: '起始行',
+      lastRow: '结束行',
+      columns: '列',
+      columnLetter: '{letter} 列',
+      columnUsed: '模板里用到了',
+      missing: '表格里没有：{names}',
+      quantity: '件数',
+      onePerRow: '每行一张',
+      quantityColumn: '{name}（{letter} 列）',
+      numbering: '序号',
+      continuous: '全票连续编号',
+      perRow: '每行重新编号',
+      total: '共 {rows} 行，生成 {labels} 张',
+      pages: '（每张 {n} 页，共 {count} 页）',
+      skipped: '，跳过 {rows} 行（{labels} 张）',
+      skippedRows: '，跳过 {rows} 行',
+      rowColumn: '行号',
+      numberColumn: '序号',
+      noVariables: '模板里没有随行、随序号变的组件：每一张都一样',
+      problems: '{count} 处问题：',
+      problemsSkipped: '{count} 处问题，有问题的行会跳过：',
+      problemRow: '第 {row} 行',
+      skip: '跳过有问题的行，只生成其余的',
+      garbled: '表格里有认不出来的字，多半是编码不对：把它另存成 xlsx 或者 UTF-8 的 CSV 再试',
+    },
   },
   /** 打印（《交互设计》6.3、方案 9.4） */
   print: {
@@ -861,8 +913,20 @@ export const zhCN = {
     pageFailed: '第 {n} 页没有检查成：{reason}',
     /** 一页没检查成，宿主又没给原因 */
     unknownReason: '原因不明',
-    /** 几类问题放在一句里：先说扫不出的条码，再说没检查成的页 */
+    /**
+     * 组件里写着列名的模板页：清单里分两层，上一层 `templatePageHead`，下一层 `templateDetail`（列名太多时
+     * `templateDetailMore`；`sample` 只在这一页有条码时是 `templateSample`）；读屏软件读合起来的 `templatePage`
+     */
+    templatePageHead: '第 {n} 页是还没换内容的模板',
+    templatePage: '第 {n} 页是还没换内容的模板：{detail}',
+    templateDetail: '{names} 还没换成表格里的内容{sample}。要打印成品，先用“文件 > 批量生成…”',
+    templateDetailMore:
+      '{names} 等 {n} 个还没换成表格里的内容{sample}。要打印成品，先用“文件 > 批量生成…”',
+    templateSample: '，写了列名的条码画的是示例',
+    /** 几类问题放在一句里：先说模板页，再说扫不出的条码，最后说没检查成的页 */
+    someTemplates: '有 {n} 页是还没换内容的模板',
     someProblems: '有 {n} 个条码可能扫不出',
+    alsoProblems: '另有 {n} 个条码可能扫不出',
     someFailed: '有 {n} 页没有检查成',
     alsoFailed: '另有 {n} 页没有检查成',
     comma: '，',
@@ -1526,7 +1590,7 @@ export const zhCN = {
     codeType: '码制',
     content: '内容',
     serialPlaceholder: '{n}',
-    insertSerial: '在光标处插入 {n}（批量生成时换成序号）',
+    insertSerial: '在光标处插入 {n}（批量生成时换成序号）。按表格批量生成时还可以写 {列名}',
     moduleWidth: '模块宽度',
     barHeight: '条高',
     fontSize: '字号',

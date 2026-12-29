@@ -1,6 +1,7 @@
 //! 任务进程（方案 3.3、《接口协议》6.12）：引擎程序带 `--job` 启动时不接管道，从标准输入读一行 [`JobSpec`]，
 //! 做完就退出。批量生成、按网格拆分这类长任务在这里跑，不占编辑进程的 PDFium 线程；读的是编辑进程写出来的
-//! 当前文档（`batch.prepare`、`page.extract`），所以没保存的修改也在结果里。
+//! 当前文档（`batch.prepare`、`batch.prepareTable`、`page.extract`），所以没保存的修改也在结果里。按表格批量生成
+//! 另读一份要生成的行（`batch.prepareTable` 写的 JSON），不再读表格。
 //!
 //! 进度和结果按行写到标准输出（[`JobLine`]），主进程转成 `job.progress`、`job.done`、`job.failed` 事件。取消时
 //! 主进程直接结束这个进程；结果先写在同目录的临时文件里，做完才换成 `output`，半截的不会留在那里。
@@ -13,7 +14,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use magpdf_engine::batch::{self, BatchError, SerialBatch};
 use magpdf_engine::split::{self, Grid, Margins, SplitError};
-use magpdf_ipc::messages::{JobLine, JobSpec, PrintSettings};
+use magpdf_ipc::messages::{BatchTableData, JobLine, JobSpec, PrintSettings};
 use pdfium_sys::Library;
 
 use crate::{export, optimize};
@@ -34,6 +35,11 @@ pub fn run() -> Result<i32> {
             start,
             step,
         } => batch_serial(&source, &output, SerialBatch { total, start, step }).map(done),
+        JobSpec::BatchTable {
+            source,
+            data,
+            output,
+        } => batch_table(&source, &data, &output).map(done),
         JobSpec::SplitGrid {
             source,
             output,
@@ -124,6 +130,25 @@ fn batch_serial(source: &str, output: &str, batch: SerialBatch) -> Result<u32, S
     let bytes = std::fs::read(source).map_err(|error| format!("读不到模板：{error}"))?;
     let lib = Library::init().map_err(|error| format!("PDFium 没能启动：{error}"))?;
     let generated = batch::generate(&lib, bytes, batch, |done, total| {
+        emit(&JobLine::Progress { done, total });
+        true
+    })
+    .map_err(|error| match error {
+        BatchError::Pdfium(error) => format!("生成失败：{error}"),
+        other => other.to_string(),
+    })?;
+    write_result(output, &generated.bytes)?;
+    Ok(u32::try_from(generated.pages).unwrap_or(u32::MAX))
+}
+
+fn batch_table(source: &str, data: &str, output: &str) -> Result<u32, String> {
+    let bytes = std::fs::read(source).map_err(|error| format!("读不到模板：{error}"))?;
+    let data = std::fs::read(data).map_err(|error| format!("读不到要生成的数据：{error}"))?;
+    // 解析出错的原话里可能带着表格的内容，不往外说
+    let data: BatchTableData =
+        serde_json::from_slice(&data).map_err(|_| "要生成的数据读不懂".to_owned())?;
+    let lib = Library::init().map_err(|error| format!("PDFium 没能启动：{error}"))?;
+    let generated = batch::generate_table(&lib, bytes, &data, |done, total| {
         emit(&JobLine::Progress { done, total });
         true
     })

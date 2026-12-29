@@ -2,9 +2,13 @@ import { useEffect, useRef, useState } from 'react';
 import type { BatchCheckResult } from '@magpdf/protocol';
 import { describeError } from '../engine/transport';
 import { format, t } from '../i18n';
+import { BatchTablePage } from './BatchTablePage';
 import type { BatchHost, BatchParams } from './editorHost';
+import { canUseTables, useTableBatch } from './useTableBatch';
 
 type Fields = { readonly total: string; readonly start: string; readonly step: string };
+
+type Mode = 'serial' | 'table';
 
 /** 填的三个数都是非负整数时的参数；范围由引擎查（说法和序号组件的参数一样）。 */
 function parseFields(fields: Fields): BatchParams | null {
@@ -22,8 +26,8 @@ function sameParams(params: BatchParams, result: BatchCheckResult): boolean {
 }
 
 /**
- * 按序号批量生成（《交互设计》6.5）：填总数、起始值、步长（默认取模板里序号组件的参数），预览前 3 张和最后
- * 一张，逐张检查有问题的列出来；没有问题才能生成。生成在任务进程里做，对话框随即关掉，进度在状态栏。
+ * 批量生成（《交互设计》6.5）：按序号、按表格两种。打开时按序号检查一遍，模板里写了 {列名} 的停在“按表格”；
+ * 宿主不能按表格时没有页签。生成在任务进程里做，对话框随即关掉，进度在状态栏。
  */
 export function BatchDialog({
   batch,
@@ -35,17 +39,115 @@ export function BatchDialog({
   readonly onClose: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const [fields, setFields] = useState<Fields | null>(null);
-  const [result, setResult] = useState<BatchCheckResult | null>(null);
-  const [checking, setChecking] = useState(true);
-  const [problem, setProblem] = useState<string | null>(null);
+  const tables = canUseTables(batch);
+  const [mode, setMode] = useState<Mode>('serial');
+  /** 用户自己点过页签：打开时的检查回来晚了也不再换页 */
+  const chosen = useRef(false);
   const [busy, setBusy] = useState(false);
+  const serial = useSerialBatch(batch, documentId, (found) => {
+    if (!tables || found.placeholders.length === 0 || chosen.current) return;
+    // 打开对话框时焦点落在第一个页签上，跟着换过去
+    const focused = document.activeElement?.id === 'mg-batch-tab-serial';
+    setMode('table');
+    if (focused) document.getElementById('mg-batch-tab-table')?.focus();
+  });
+  const table = useTableBatch(batch, documentId, tables && mode === 'table');
 
   useEffect(() => {
     const node = dialog.current;
     node?.showModal();
     return () => node?.close();
   }, []);
+
+  const choose = (next: Mode) => {
+    chosen.current = true;
+    setMode(next);
+  };
+
+  /** 点“生成”：开始了就关掉对话框，没开始成原因留在页面上。 */
+  const generate = async (start: () => Promise<boolean>) => {
+    if (busy) return;
+    setBusy(true);
+    if (await start()) onClose();
+    else setBusy(false);
+  };
+
+  return (
+    <dialog
+      ref={dialog}
+      className={`mg-dialog mg-template-dialog mg-batch-dialog${tables ? ' mg-batch-wide' : ''}`}
+      aria-label={t.batch.title}
+      onKeyDown={(event) => event.stopPropagation()}
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!busy) onClose();
+      }}
+    >
+      <header className="mg-dialog-title">{t.batch.title}</header>
+      {tables ? (
+        <div className="mg-batch-tabs" role="tablist" aria-label={t.batch.modes}>
+          {(['serial', 'table'] as const).map((id) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              id={`mg-batch-tab-${id}`}
+              className="mg-batch-tab"
+              aria-selected={mode === id}
+              aria-controls="mg-batch-panel"
+              tabIndex={mode === id ? 0 : -1}
+              onClick={() => choose(id)}
+              onKeyDown={(event) => {
+                if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+                event.preventDefault();
+                const other = id === 'serial' ? 'table' : 'serial';
+                choose(other);
+                document.getElementById(`mg-batch-tab-${other}`)?.focus();
+              }}
+            >
+              {id === 'serial' ? t.batch.serialMode : t.batch.tableMode}
+            </button>
+          ))}
+        </div>
+      ) : null}
+      <div
+        id="mg-batch-panel"
+        className="mg-batch-panel"
+        {...(tables ? { role: 'tabpanel', 'aria-labelledby': `mg-batch-tab-${mode}` } : {})}
+      >
+        {mode === 'table' ? (
+          <BatchTablePage
+            table={table}
+            busy={busy}
+            onGenerate={() => void generate(table.start)}
+            onClose={onClose}
+          />
+        ) : (
+          <SerialPage
+            serial={serial}
+            tables={tables}
+            busy={busy}
+            onGenerate={() => void generate(serial.start)}
+            onClose={onClose}
+          />
+        )}
+      </div>
+    </dialog>
+  );
+}
+
+/** 按序号那一页的状态：总数、起始值、步长（默认取模板里序号组件的参数），改了停一会儿再查。 */
+function useSerialBatch(
+  batch: BatchHost,
+  documentId: string,
+  onOpened: (found: BatchCheckResult) => void,
+) {
+  const [fields, setFields] = useState<Fields | null>(null);
+  const [result, setResult] = useState<BatchCheckResult | null>(null);
+  const [checking, setChecking] = useState(true);
+  const [problem, setProblem] = useState<string | null>(null);
+  const opened = useRef(onOpened);
+  opened.current = onOpened;
 
   // 打开时按模板里的序号组件取默认值
   useEffect(() => {
@@ -61,6 +163,7 @@ export function BatchDialog({
           step: String(found.step),
         });
         setChecking(false);
+        opened.current(found);
       })
       .catch((error: unknown) => {
         if (cancelled) return;
@@ -102,28 +205,64 @@ export function BatchDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [batch, documentId, params?.total, params?.start, params?.step, stale]);
 
-  const ready =
-    params !== null &&
-    result !== null &&
-    !stale &&
-    !checking &&
-    !busy &&
-    problem === null &&
-    result.problemCount === 0;
+  return {
+    fields,
+    result,
+    checking,
+    problem,
+    params,
+    stale,
+    setField: (key: keyof Fields, value: string) => {
+      setFields((before) => (before ? { ...before, [key]: value } : before));
+      setProblem(null);
+    },
+    /** 开始生成；成了是 true。 */
+    start: async (): Promise<boolean> => {
+      if (!params) return false;
+      setProblem(null);
+      try {
+        await batch.start(documentId, params);
+        return true;
+      } catch (error) {
+        setProblem(describeError(error));
+        return false;
+      }
+    },
+  };
+}
 
-  async function generate() {
-    if (!ready || !params) return;
-    setBusy(true);
-    setProblem(null);
-    try {
-      await batch.start(documentId, params);
-      onClose();
-    } catch (error) {
-      setProblem(describeError(error));
-      setBusy(false);
-    }
+type SerialBatch = ReturnType<typeof useSerialBatch>;
+
+/** “生成”现在为什么点不了；能点是 null。 */
+function serialBlocked(serial: SerialBatch, tables: boolean, busy: boolean): string | null {
+  const { params, fields, result, checking, stale, problem } = serial;
+  if (busy) return t.batch.blocked.busy;
+  if (fields && !params) return t.batch.blocked.integers;
+  if (problem !== null) return problem;
+  if (!result || !params || stale || checking) return t.batch.blocked.checking;
+  if (result.problemCount === 0) return null;
+  if (tables && result.placeholders.length > 0) {
+    const names = result.placeholders.map((name) => `{${name}}`).join('、');
+    return format(t.batch.blocked.useTable, { names });
   }
+  return format(t.batch.blocked.problems, { count: result.problemCount });
+}
 
+function SerialPage({
+  serial,
+  tables,
+  busy,
+  onGenerate,
+  onClose,
+}: {
+  readonly serial: SerialBatch;
+  readonly tables: boolean;
+  readonly busy: boolean;
+  readonly onGenerate: () => void;
+  readonly onClose: () => void;
+}) {
+  const { fields, result, stale, checking, problem, setField } = serial;
+  const reason = serialBlocked(serial, tables, busy);
   const field = (key: keyof Fields, label: string) => (
     <label>
       <span>{label}</span>
@@ -133,34 +272,22 @@ export function BatchDialog({
         step={1}
         value={fields?.[key] ?? ''}
         disabled={busy || fields === null}
-        onChange={(event) => {
-          const value = event.currentTarget.value;
-          setFields((before) => (before ? { ...before, [key]: value } : before));
-          setProblem(null);
-        }}
+        onChange={(event) => setField(key, event.currentTarget.value)}
       />
     </label>
   );
 
   const shown = result && !stale ? result : null;
   return (
-    <dialog
-      ref={dialog}
-      className="mg-dialog mg-template-dialog mg-batch-dialog"
-      aria-label={t.batch.title}
-      onKeyDown={(event) => event.stopPropagation()}
-      onCancel={(event) => {
+    <form
+      className="mg-batch-form"
+      noValidate
+      onSubmit={(event) => {
         event.preventDefault();
-        if (!busy) onClose();
+        if (reason === null) onGenerate();
       }}
     >
-      <header className="mg-dialog-title">{t.batch.title}</header>
-      <form
-        onSubmit={(event) => {
-          event.preventDefault();
-          void generate();
-        }}
-      >
+      <div className="mg-batch-body">
         <div className="mg-template-fields mg-batch-fields">
           {field('total', t.batch.total)}
           {field('start', t.batch.start)}
@@ -227,16 +354,26 @@ export function BatchDialog({
             {problem}
           </p>
         ) : null}
-        <footer className="mg-dialog-actions mg-template-actions">
-          <button type="button" disabled={busy} onClick={onClose}>
-            {t.batch.cancel}
-          </button>
-          <button type="submit" className="mg-primary" disabled={!ready}>
-            {t.batch.generate}
-          </button>
-        </footer>
-      </form>
-    </dialog>
+      </div>
+      <footer className="mg-dialog-actions mg-template-actions">
+        <button
+          type="button"
+          disabled={busy}
+          title={busy ? t.batch.blocked.busy : undefined}
+          onClick={onClose}
+        >
+          {t.batch.cancel}
+        </button>
+        <button
+          type="submit"
+          className="mg-primary"
+          disabled={reason !== null}
+          title={reason ?? undefined}
+        >
+          {t.batch.generate}
+        </button>
+      </footer>
+    </form>
   );
 }
 

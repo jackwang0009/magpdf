@@ -227,7 +227,8 @@ fn check_request(
 
 /// 命令 `print_check`：查这一页上的条码，按打印设置排在纸上之后有没有问题（读不出来、被可打印区域切掉、模块太窄）。
 /// `settings` 有的话向打印机问好这份设置下纸张、可打印区域、分辨率（和 `print_preview` 同一个接口），没有就不问。
-/// 真正的检查在引擎里（`print.check`），结果原样带回。
+/// 真正的检查在引擎里（`print.check`），结果原样带回：另有这一页要打出来的组件里写着的列名占位符
+/// （`placeholders`，有的话这是按表格批量生成的模板，条码画的是示例）。
 pub(crate) async fn print_check(
     shell: &Shell,
     params: PrintCheckParams,
@@ -1023,9 +1024,14 @@ mod tests {
                 "moduleMm": 0.5, "problems": [{ "kind": "cut" }],
             }],
             "paper": [288.0, 432.0], "placement": [0.0, 0.0, 288.0, 432.0],
+            "placeholders": ["箱号"],
         });
-        let parsed: PrintCheck = serde_json::from_value(result).unwrap();
+        let parsed: PrintCheck = serde_json::from_value(result.clone()).unwrap();
         assert_eq!(parsed.barcodes.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap()["placeholders"],
+            result["placeholders"]
+        );
     }
 
     #[test]

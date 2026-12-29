@@ -16,6 +16,8 @@ magpdf-text.workspace = true
 # magpdf-print 用默认特性（纯计算，不带 PDFium 那一部分）
 magpdf-ipc.workspace = true
 magpdf-print.workspace = true
+# 按表格批量生成（batch/table.rs）读出来的表格
+magpdf-table.workspace = true
 image.workspace = true
 thiserror.workspace = true
 time.workspace = true

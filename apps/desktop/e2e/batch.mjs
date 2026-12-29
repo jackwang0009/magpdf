@@ -165,6 +165,8 @@ try {
 
   // 3. 批量生成 5 张：默认值取序号组件，预览前 3 张和最后一张
   let dialog = await openBatchDialog(page);
+  // 模板里没写 {列名}：停在“按序号”
+  assert.equal(await dialog.locator('[role="tab"][aria-selected="true"]').textContent(), '按序号');
   assert.equal(await dialog.locator('input').nth(0).inputValue(), '5');
   assert.deepEqual(await previewRows(dialog), [
     '1 | C/NO. 1/5 | BOX1',

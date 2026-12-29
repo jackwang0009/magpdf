@@ -1325,6 +1325,31 @@ describe('打印对话框：条码检查', () => {
     expect(found.checkHeadline()).toBe('条码检查通过，共 2 个条码。');
   });
 
+  it('还没换内容的模板页：清单里一行说哪些列名没换；点一下预览翻到这一页，不另外画框', async () => {
+    const found = await opened({
+      check: (page) =>
+        Promise.resolve(
+          page === 2
+            ? { ...resultOf(barcodeOf()), placeholders: ['箱号', 'PO号'] }
+            : resultOf(barcodeOf()),
+        ),
+    });
+    expect(found.checkHeadline()).toBe('有 1 页是还没换内容的模板：');
+    const [row] = found.issueRows();
+    expect(found.issueRows()).toHaveLength(1);
+    expect(row!.querySelector('.mg-barcode-issue-head')?.textContent).toBe(
+      '第 3 页是还没换内容的模板',
+    );
+    expect(row!.querySelector('.mg-barcode-issue-reason')?.textContent).toBe(
+      '{箱号}、{PO号} 还没换成表格里的内容，写了列名的条码画的是示例。要打印成品，先用“文件 > 批量生成…”',
+    );
+    act(() => row!.click());
+    expect(row!.getAttribute('aria-current')).toBe('true');
+    await advance(300);
+    expect(found.previews.at(-1)!.page).toBe(2);
+    expect(found.marks()).toEqual([]);
+  });
+
   it('宿主没有条码检查：没有这一块，打印照旧直接打', async () => {
     const found = setup();
     await advance(BARCODE_CHECK_DELAY_MS + 100);
@@ -1667,6 +1692,19 @@ describe('打印对话框：条码有问题或者没查完时点“打印”要�
     // 再点一次还是会问
     act(() => found.button(t.print.start).click());
     expect(found.confirmBar()).not.toBeNull();
+  });
+
+  it('有的页是还没换内容的模板：点“打印”要确认，话里带上这一项', async () => {
+    const found = await opened({
+      check: (page) =>
+        Promise.resolve(page === 0 ? { ...resultOf(), placeholders: ['箱号'] } : resultOf()),
+    });
+    act(() => found.button(t.print.start).click());
+    expect(found.confirmBar()!.textContent).toContain('有 1 页是还没换内容的模板。仍然打印吗？');
+    expect(found.starts).toEqual([]);
+    act(() => found.button('仍然打印').click());
+    await advance(0);
+    expect(found.starts).toHaveLength(1);
   });
 
   it('还没查完：写“条码检查还没有做完（已检查 d/5 页）。现在就打印吗？”，数字跟着进度走', async () => {

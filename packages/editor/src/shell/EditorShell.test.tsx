@@ -422,8 +422,13 @@ describe('外壳：拆分之后的条码检查结果', () => {
   const issueReport = (documentId = 'engine-2'): BarcodeIssueReport => ({
     documentId,
     summary: summarizeChecks([
-      { ok: true, page: 1, barcodes: [barcodeOf('AAA')] },
-      { ok: true, page: 3, barcodes: [barcodeOf('BBB'), barcodeOf('OK', { problems: [] })] },
+      { ok: true, page: 1, barcodes: [barcodeOf('AAA')], placeholders: [] },
+      {
+        ok: true,
+        page: 3,
+        barcodes: [barcodeOf('BBB'), barcodeOf('OK', { problems: [] })],
+        placeholders: [],
+      },
     ]),
   });
 
@@ -464,6 +469,20 @@ describe('外壳：拆分之后的条码检查结果', () => {
       '第 4 页\u3000Code 128\u3000“BBB”\u3000打印后可能扫不出',
     ]);
     expect([...dialog.querySelectorAll('button')].some((b) => b.textContent === '关闭')).toBe(true);
+  });
+
+  it('拆出来的页还是没换内容的模板：对话框里说出来，点那一行翻到那一页', async () => {
+    const { store, report } = await mountTwoDocuments();
+    const summary = summarizeChecks([{ ok: true, page: 3, barcodes: [], placeholders: ['箱号'] }]);
+    await report({ documentId: 'engine-2', summary });
+    expect(barcodeDialog()!.textContent).toContain('有 1 页是还没换内容的模板：');
+    expect(rows().map((row) => row.getAttribute('aria-label'))).toEqual([
+      '第 4 页是还没换内容的模板：{箱号} 还没换成表格里的内容。要打印成品，先用“文件 > 批量生成…”',
+    ]);
+    act(() => rows()[0]!.click());
+    await settle();
+    expect(store.getState().documents['engine-2']!.currentPage).toBe(3);
+    expect(barcodeDialog()).toBeNull();
   });
 
   it('点一行：编辑器切到那份文档、翻到那一页（当前页和画布都跟过去），对话框关掉', async () => {

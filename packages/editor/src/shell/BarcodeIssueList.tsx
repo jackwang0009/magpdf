@@ -1,7 +1,14 @@
 import type { KeyboardEvent, ReactNode } from 'react';
 import type { BarcodeProblem } from '@magpdf/protocol';
 import { format, t } from '../i18n';
-import { issueLabel, pageText, problemText, shortText, symbologyName } from './barcodeCheck';
+import {
+  issueLabel,
+  pageText,
+  problemText,
+  shortText,
+  symbologyName,
+  templateDetail,
+} from './barcodeCheck';
 import type { BarcodeIssue } from './barcodeCheck';
 
 /** 原因里的“数字 + mm”（如“0.24 mm”） */
@@ -48,7 +55,8 @@ export interface BarcodeIssueListProps {
 /**
  * 条码检查的问题清单（《交互设计》6.3、6.6）：每行一个按钮，固定两层——
  * 上一层依次是页码、码制、“内容开头…”，不换行，放不下时内容这一段用省略号截断（完整内容放在 `title` 里）；
- * 下一层是原因，小一号、淡一点的字，放不下时换行。没检查成的页上一层写“第 3 页没有检查成”，下一层写原因。
+ * 下一层是原因，小一号、淡一点的字，放不下时换行。没检查成的页上一层写“第 3 页没有检查成”，下一层写原因；还没换
+ * 内容的模板页上一层写“第 3 页是还没换内容的模板”，下一层写哪些列名没换、怎样打成品。
  * 行按钮的名字（`aria-label`）是合起来的一句话。行多了自己滚动；Tab 能走到每一行，也可以用上下方向键、Home、End
  * 在行之间移动。打印对话框和拆分之后的结果对话框共用。
  */
@@ -96,6 +104,15 @@ export function BarcodeIssueList({ issues, selected = null, onSelect }: BarcodeI
                   ) : null}
                 </span>
                 <Reason problems={issue.barcode.problems} />
+              </>
+            ) : issue.kind === 'template' ? (
+              <>
+                <span className="mg-barcode-issue-head">
+                  <span className="mg-barcode-issue-page">
+                    {format(t.barcodeCheck.templatePageHead, { n: issue.page + 1 })}
+                  </span>
+                </span>
+                <span className="mg-barcode-issue-reason">{templateDetail(issue)}</span>
               </>
             ) : (
               <>

@@ -1,0 +1,21 @@
+[package]
+name = "magpdf-table"
+description = "读表格（方案 11.7）：xlsx、xlsm、xls 和分隔符文本（csv、tsv）读成“表头 + 一行一行的字”，给按表格批量生成用；纯 Rust，不依赖 PDFium"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+calamine.workspace = true
+cfb.workspace = true
+csv.workspace = true
+encoding_rs.workspace = true
+quick-xml.workspace = true
+thiserror.workspace = true
+# 看 xlsx 的部件大小、认别的 zip 格式（和 magpdf-diag 用的是同一版）
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+
+[lints]
+workspace = true

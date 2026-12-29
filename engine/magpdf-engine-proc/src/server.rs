@@ -16,7 +16,7 @@ use crate::ocr_cache::OcrCache;
 use crate::picture_out;
 use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use magpdf_engine::batch::{BatchError, BatchReport, SerialBatch};
+use magpdf_engine::batch::{BatchError, BatchReport, SerialBatch, TemplateColumns};
 use magpdf_engine::builtin::BuiltinError;
 use magpdf_engine::calibration::CalibrationError;
 use magpdf_engine::component::{ComponentKind, ComponentProblem};
@@ -59,6 +59,7 @@ use crate::pdfium_thread::{
 };
 use crate::recovery::{DocRecovery, RecoveryFile};
 use crate::slots::{SlotTable, TileKey};
+use crate::table_cache::TableCache;
 
 /// 引擎配置（命令行参数）。
 #[derive(Debug, Clone)]
@@ -126,6 +127,8 @@ pub struct Engine {
     pub doc_paths: Mutex<HashMap<u32, String>>,
     recognizer: Mutex<Recognizer>,
     ocr_slot: Arc<Semaphore>,
+    /// 按表格批量生成时最近读的一份表格。
+    tables: TableCache,
     /// 识别结果缓存，`session.hello` 给了缓存目录之后才有（`<cacheDir>/ocr-cache`）。
     ocr_cache: Mutex<Option<OcrCache>>,
     /// 引擎启动时从恢复文件读回的文档，在 `session.hello` 的返回值里告诉主进程。
@@ -232,6 +235,7 @@ impl Engine {
             doc_paths: Mutex::new(doc_paths),
             recognizer: Mutex::new(Recognizer::default()),
             ocr_slot: Arc::new(Semaphore::new(1)),
+            tables: TableCache::default(),
             ocr_cache: Mutex::new(None),
             restored: Mutex::new(restored),
             measure: AtomicBool::new(false),
@@ -528,6 +532,36 @@ async fn check_permissions(
         .await
         .map_err(map_engine_error)?;
     permissions.require(needs)
+}
+
+/// 按表格批量生成要用的表格（《接口协议》6.12），`fresh` 时一定重新读。没说表头在第几行时照模板写的列名找
+/// （`magpdf_table::read_for`），所以先到 PDFium 线程取列名（很快），读文件和解析在阻塞线程里做。检查和生成走
+/// 同一条路，找到的是同一行。
+async fn batch_table_of(
+    engine: &Engine,
+    doc_id: u32,
+    path: &str,
+    options: &messages::BatchTableOptions,
+    fresh: bool,
+) -> std::result::Result<Arc<magpdf_table::Table>, RpcError> {
+    let columns = match options.header_row {
+        Some(_) => TemplateColumns::default(),
+        None => engine
+            .engine
+            .batch_table_columns(doc_id)
+            .await
+            .map_err(map_engine_error)?,
+    };
+    engine
+        .tables
+        .read(
+            path,
+            options.sheet.as_deref(),
+            options.header_row,
+            &columns,
+            fresh,
+        )
+        .await
 }
 
 /// 处理一条请求。返回 `Ok(None)` 表示没有要在这一轮直接返回的应答。
@@ -1524,6 +1558,32 @@ async fn handle_request(
             Ok(Some(frame::response_ok(
                 id,
                 &serde_json::json!({ "pages": pages }),
+            )))
+        }
+        method::BATCH_CHECK_TABLE => {
+            let p: messages::BatchTableCheckParams = decode(params)?;
+            let options = p.options;
+            let table = batch_table_of(engine, p.doc_id, &p.table, &options, false).await?;
+            let check = engine
+                .engine
+                .batch_check_table(p.doc_id, table, options)
+                .await
+                .map_err(map_engine_error)?;
+            Ok(Some(frame::response_ok(id, &check.result)))
+        }
+        method::BATCH_PREPARE_TABLE => {
+            let p: messages::BatchTablePrepareParams = decode(params)?;
+            let options = p.options;
+            // 生成前重新读一遍：不用记着的那一份
+            let table = batch_table_of(engine, p.doc_id, &p.table, &options, true).await?;
+            let (pages, labels) = engine
+                .engine
+                .batch_prepare_table(p.doc_id, table, options, p.path, p.data)
+                .await
+                .map_err(map_engine_error)?;
+            Ok(Some(frame::response_ok(
+                id,
+                &serde_json::json!({ "pages": pages, "labels": labels }),
             )))
         }
         method::SPLIT_DETECT => {
@@ -2747,6 +2807,7 @@ fn batch_result(report: BatchReport) -> messages::BatchCheckResult {
             })
             .collect(),
         problem_count: count(report.problem_count),
+        placeholders: report.placeholders,
     }
 }
 
@@ -2786,6 +2847,10 @@ fn map_engine_error(e: EngineError) -> RpcError {
     // 总数不对、有一张检查不通过：说法是写给用户看的
     if let EngineError::Batch(batch @ (BatchError::Invalid(_) | BatchError::Build(_))) = &e {
         return RpcError::new(ErrorCode::InvalidArgument, batch.to_string());
+    }
+    // 按表格生成前查出了问题
+    if let EngineError::NotReady(message) = e {
+        return RpcError::new(ErrorCode::CompInvalid, message);
     }
     if let EngineError::Edit(EditError::Component(problem)) = &e {
         return comp_invalid(problem);
@@ -2850,6 +2915,7 @@ fn map_engine_error(e: EngineError) -> RpcError {
         | EngineError::InvalidArgument(_) => ErrorCode::InvalidArgument,
         EngineError::NotOwner => ErrorCode::PasswordWrong,
         EngineError::Protected(_) => ErrorCode::PermissionDenied,
+        EngineError::NotReady(_) => ErrorCode::CompInvalid,
         EngineError::Open {
             error,
             with_password,

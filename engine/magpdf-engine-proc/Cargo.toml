@@ -13,6 +13,8 @@ path = "src/main.rs"
 
 [dependencies]
 magpdf-engine.workspace = true
+# 按表格批量生成：读表格（table_cache.rs）
+magpdf-table.workspace = true
 magpdf-ipc.workspace = true
 # panic 钩子和崩溃转储（方案 13.4）；unsafe 都在这个库里，这个 crate 仍然 forbid(unsafe_code)
 magpdf-diag.workspace = true
@@ -44,6 +46,9 @@ windows.workspace = true
 aes = { version = "0.9", default-features = false }
 # 端到端测试看写出来的文件的结构（可选内容组登记对没有）
 magpdf-content.workspace = true
+# 端到端测试造按表格批量生成用的 xlsx（tests/e2e.rs 里用 magpdf-table 测试里造 xlsx 的那一份），版本和
+# magpdf-table 用的一样
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 [lints]
 workspace = true

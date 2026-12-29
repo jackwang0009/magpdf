@@ -1,9 +1,10 @@
-//! 按序号批量生成（方案 11.7，《组件参数定义》第 6 节）：模板的每一页按序号重复 N 遍，生成一份新文档。
+//! 批量生成（方案 11.7，《组件参数定义》第 6 节）：模板的每一页重复若干遍，生成一份新文档。按序号的（[`check`]、
+//! [`generate`]）在本模块；按表格的（[`check_table`]、[`generate_table`]，[`table`]）用同一套生成。
 //!
-//! - 随序号变的组件：序号组件，和内容里写了 `{n}`、`{N}` 的组件（[`ComponentSpec::uses_placeholders`]）。
+//! - 按序号时随序号变的组件：序号组件，和内容里写了 `{n}`、`{N}` 的组件（[`ComponentSpec::uses_placeholders`]）。
 //!   第 k 张（k 从 0 起）的序号是 起始值 + k × 步长；`{n}` 按这一页序号组件的补零位数写，页面上没有序号组件时
-//!   不补零。
-//! - 生成前逐张检查（[`check`]）：每一张的每个随序号变的组件都按参数定义检查一遍（[`ComponentSpec::check_drawable`]），
+//!   不补零。内容里写了列名（[`ComponentSpec::uses_columns`]）的要按表格生成，按序号的查不过。
+//! - 按序号生成前逐张检查（[`check`]）：每一张的每个随序号变的组件都按参数定义检查一遍（[`ComponentSpec::check_drawable`]），
 //!   列出序号、第几页哪个组件、哪个参数、原因；顺带给出前几张和最后一张的预览。随序号变的组件里有用更新版本的软件
 //!   做的（[`component::too_new`]），一张都不生成：参数读不准，照这一版的规矩画会悄悄印出不对的标签。
 //! - 生成（[`generate`]）在任务进程里跑（方案 3.3），读的是编辑进程写出来的当前文档（连同没保存的修改），不占
@@ -15,10 +16,12 @@
 //!   的最下面，带底图的标记，还是锁定的底图，打印不出来。
 //! - 结果是一份新文档，模板不动。
 
+mod table;
+
 use std::collections::BTreeMap;
 
 use magpdf_components::params::{self, MAX_BATCH};
-use magpdf_components::template::{self, Vars};
+use magpdf_components::template::{self, TemplateError, Vars};
 use magpdf_content::PdfDocument;
 use magpdf_content::pdf::encode_flate;
 use magpdf_content::pdf::noprint::{self, NoPrintError};
@@ -32,6 +35,8 @@ use crate::component::{self, BuildError, ComponentKind, ComponentSpec, OwnedValu
 use crate::component_digest::{Digester, HASH};
 use crate::edit::LayerCopy;
 use crate::overlay::is_backdrop;
+
+pub use table::{TableCheck, TemplateColumns, check_table, generate_table, template_columns};
 
 /// 总数、起始值和步长。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,7 +79,7 @@ impl SerialBatch {
 
 #[derive(Debug, thiserror::Error)]
 pub enum BatchError {
-    /// 总数、起始值、步长不对，或者有一张检查不通过；说明可以直接给用户看。
+    /// 总数、起始值、步长、表格的选项不对，或者有一张检查不通过；说明可以直接给用户看。
     #[error("{0}")]
     Invalid(String),
     #[error(transparent)]
@@ -109,6 +114,8 @@ pub struct BatchReport {
     /// 检查不通过的，按序号，最多 [`MAX_LISTED`] 条。
     pub problems: Vec<BatchProblem>,
     pub problem_count: usize,
+    /// 模板里写的列名占位符（照写法，各说一次）。不是空的时按序号生成不了。
+    pub placeholders: Vec<String>,
 }
 
 /// 预览的一行：这一张的序号，和每个随序号变的组件写出来的文字。
@@ -156,7 +163,7 @@ fn read_page(page: &Page<'_>, index: usize) -> TemplatePage {
         };
         if spec.kind == ComponentKind::Serial {
             pad = spec.extra_number("pad").unwrap_or(0.0).max(0.0) as u32;
-        } else if !spec.uses_placeholders() {
+        } else if !spec.uses_placeholders() && !spec.uses_columns() {
             continue;
         }
         variables.push(Variable {
@@ -169,33 +176,83 @@ fn read_page(page: &Page<'_>, index: usize) -> TemplatePage {
     TemplatePage { pad, variables }
 }
 
-/// 第 n 张上这个组件的参数和写出来的文字。序号组件记下这一张的序号和总数；别的组件的内容换成这一张的文字。
+/// 一张标签换上去的东西。按序号、按表格两种批量各自给出。
+struct Label {
+    /// `{n}`，序号组件记的预览序号。
+    n: u64,
+    /// `{N}`，序号组件记的总数。
+    total: u64,
+    /// 序号组件记的起始值和步长。
+    start: u64,
+    step: u64,
+    /// 这一行各列的字；按序号时没有。
+    row: Option<template::Row>,
+    /// 表格里的行号（生成不出来时说）；按序号时没有。
+    row_number: Option<u32>,
+}
+
+impl Label {
+    /// 报错时怎么称呼这一张。
+    fn name(&self) -> String {
+        match self.row_number {
+            Some(row) => format!("第 {row} 行（序号 {}）", self.n),
+            None => format!("序号 {}", self.n),
+        }
+    }
+}
+
+/// 按模板写法换出这一张的文字。写法不对的当作空的（检查时已经拦下了），只有缺了列要报出来。
+fn filled(content: &str, vars: &Vars) -> Result<String, TemplateError> {
+    match template::fill(content, vars) {
+        Err(error @ TemplateError::Missing(_)) => Err(error),
+        other => Ok(other.unwrap_or_default()),
+    }
+}
+
+/// 这一张上这个组件的参数和写出来的文字。序号组件记下这一张的序号和总数（写了列名的，列名换成这一行的字）；别的
+/// 组件的内容换成这一张的文字。
 fn label_spec(
     spec: &ComponentSpec,
-    n: u64,
-    batch: &SerialBatch,
+    label: &Label,
     pad: u32,
-) -> (ComponentSpec, String) {
-    let mut label = spec.clone();
+) -> Result<(ComponentSpec, String), TemplateError> {
+    let mut made = spec.clone();
     if spec.kind == ComponentKind::Serial {
         for (key, value) in [
-            ("start", batch.start),
-            ("step", batch.step),
-            ("total", u64::from(batch.total)),
-            ("preview", n),
+            ("start", label.start),
+            ("step", label.step),
+            ("total", label.total),
+            ("preview", label.n),
         ] {
-            label
-                .extra
+            made.extra
                 .insert(key.to_owned(), OwnedValue::Number(value as f64));
         }
-        let vars = label.serial_vars().unwrap_or_default();
-        let text = template::fill(&label.content, &vars).unwrap_or_default();
-        return (label, text);
+        if let Some(row) = &label.row
+            && made.uses_columns()
+        {
+            made.content = template::fill_columns(&made.content, row)?;
+        }
+        let vars = made.serial_vars().unwrap_or_default();
+        let text = filled(&made.content, &vars)?;
+        return Ok((made, text));
     }
-    let vars = Vars::new(n, pad, u64::from(batch.total));
-    let text = template::fill(&spec.content, &vars).unwrap_or_default();
-    label.content = template::escape(&text);
-    (label, text)
+    let vars = Vars {
+        columns: label.row.clone(),
+        ..Vars::new(label.n, pad, label.total)
+    };
+    let text = filled(&spec.content, &vars)?;
+    made.content = template::escape(&text);
+    Ok((made, text))
+}
+
+/// 缺列时的说法（[`label_spec`]）：只有任务进程读到的数据不对时才会出现。
+fn missing_column(error: TemplateError) -> BatchError {
+    match error {
+        TemplateError::Missing(name) => {
+            BatchError::Invalid(format!("生成用的数据里缺了“{name}”这一列"))
+        }
+        _ => BatchError::Invalid("内容里的占位符写错了".to_owned()),
+    }
 }
 
 fn column_name(variable: &Variable, pages: usize) -> String {
@@ -217,41 +274,76 @@ fn too_new_message(spec: &ComponentSpec) -> String {
     format!("内容是“{content}”的这个组件是用更新版本的 MagPDF 做的，更新软件以后才能批量生成")
 }
 
-/// 生成前逐张检查（见本模块开头）。`pages` 是模板的页（PDFium 的页序号，按显示的先后）；`batch` 没给时按模板里
-/// 第一个序号组件的参数。只读。
+/// 模板的每一页（按给的先后）。
+fn read_template(doc: &Document<'_>, pages: &[usize]) -> Result<Vec<TemplatePage>, BatchError> {
+    pages
+        .iter()
+        .enumerate()
+        .map(|(index, &page)| Ok(read_page(&doc.page(page)?, index)))
+        .collect()
+}
+
+/// 模板里第一个序号组件的参数；没有时总数、起始值、步长都是 1。太新的序号组件参数读不准，不照它定。
+fn serial_defaults(template: &[TemplatePage]) -> SerialBatch {
+    template
+        .iter()
+        .flat_map(|page| &page.variables)
+        .find(|variable| variable.spec.kind == ComponentKind::Serial && !variable.too_new)
+        .map_or(
+            SerialBatch {
+                total: 1,
+                start: 1,
+                step: 1,
+            },
+            |serial| {
+                let number =
+                    |key: &str| serial.spec.extra_number(key).unwrap_or(1.0).max(0.0) as u64;
+                SerialBatch {
+                    total: number("total").clamp(1, u64::from(MAX_BATCH)) as u32,
+                    start: number("start"),
+                    step: number("step").max(1),
+                }
+            },
+        )
+}
+
+/// 把一段内容里的列名并进 `names`：归一以后一样的只留第一个。
+fn merge_columns(names: &mut Vec<String>, spec: &ComponentSpec) {
+    for name in template::columns(&spec.content) {
+        let key = template::column_key(&name);
+        if !names.iter().any(|seen| template::column_key(seen) == key) {
+            names.push(name);
+        }
+    }
+}
+
+/// 这一页的组件里写着的列名占位符（照写法，归一以后一样的只留第一个），按组件在页面上的先后，和 [`check`] 的
+/// `placeholders` 一个算法；`skip` 里的层级（不打出来的对象）不算。打印前的条码检查用它认出“这一页是模板”。
+pub fn page_placeholders(page: &Page<'_>, skip: &[usize]) -> Vec<String> {
+    let mut names = Vec::new();
+    for variable in read_page(page, 0).variables {
+        if variable.spec.uses_columns() && !skip.contains(&variable.z) {
+            merge_columns(&mut names, &variable.spec);
+        }
+    }
+    names
+}
+
+/// 内容里写了列名的组件，按序号生成不了时的说法。
+fn needs_table(names: &[String]) -> String {
+    let names: Vec<String> = names.iter().map(|name| format!("{{{name}}}")).collect();
+    format!("模板里写了 {}，要按表格生成", names.join("、"))
+}
+
+/// 按序号生成前逐张检查（见本模块开头）。`pages` 是模板的页（PDFium 的页序号，按显示的先后）；`batch` 没给时按
+/// 模板里第一个序号组件的参数。只读。
 pub fn check(
     doc: &Document<'_>,
     pages: &[usize],
     batch: Option<SerialBatch>,
 ) -> Result<BatchReport, BatchError> {
-    let template: Vec<TemplatePage> = pages
-        .iter()
-        .enumerate()
-        .map(|(index, &page)| Ok(read_page(&doc.page(page)?, index)))
-        .collect::<Result<_, BatchError>>()?;
-    let batch = batch.unwrap_or_else(|| {
-        template
-            .iter()
-            .flat_map(|page| &page.variables)
-            // 太新的序号组件参数读不准，不照它定总数
-            .find(|variable| variable.spec.kind == ComponentKind::Serial && !variable.too_new)
-            .map_or(
-                SerialBatch {
-                    total: 1,
-                    start: 1,
-                    step: 1,
-                },
-                |serial| {
-                    let number =
-                        |key: &str| serial.spec.extra_number(key).unwrap_or(1.0).max(0.0) as u64;
-                    SerialBatch {
-                        total: number("total").clamp(1, u64::from(MAX_BATCH)) as u32,
-                        start: number("start"),
-                        step: number("step").max(1),
-                    }
-                },
-            )
-    });
+    let template = read_template(doc, pages)?;
+    let batch = batch.unwrap_or_else(|| serial_defaults(&template));
     batch.validate()?;
     let columns = template
         .iter()
@@ -264,47 +356,65 @@ pub fn check(
     let mut preview = Vec::new();
     let mut problems = Vec::new();
     let mut problem_count = 0;
-    // 太新的组件每个报一次（不按张数重复），排在最前面
-    for variable in template.iter().flat_map(|page| &page.variables) {
-        if !variable.too_new {
-            continue;
-        }
+    let mut add = |problem: BatchProblem| {
         problem_count += 1;
         if problems.len() < MAX_LISTED {
-            problems.push(BatchProblem {
-                n: batch.number(0),
-                page: variable.page,
-                component: column_name(variable, pages.len()),
-                key: component::VERSION_MARK,
-                message: too_new_message(&variable.spec),
-            });
+            problems.push(problem);
+        }
+    };
+    // 太新的组件、要按表格生成的组件每个报一次（不按张数重复），排在最前面
+    let mut placeholders: Vec<String> = Vec::new();
+    for variable in template.iter().flat_map(|page| &page.variables) {
+        let problem = |key, message| BatchProblem {
+            n: batch.number(0),
+            page: variable.page,
+            component: column_name(variable, pages.len()),
+            key,
+            message,
+        };
+        if variable.too_new {
+            add(problem(
+                component::VERSION_MARK,
+                too_new_message(&variable.spec),
+            ));
+        }
+        if variable.spec.uses_columns() {
+            let names = template::columns(&variable.spec.content);
+            add(problem("content", needs_table(&names)));
+            merge_columns(&mut placeholders, &variable.spec);
         }
     }
     for k in 0..batch.total {
-        let n = batch.number(k);
+        let label = Label {
+            n: batch.number(k),
+            total: u64::from(batch.total),
+            start: batch.start,
+            step: batch.step,
+            row: None,
+            row_number: None,
+        };
         let mut values = Vec::new();
         for page in &template {
             for variable in &page.variables {
-                let (label, text) = label_spec(&variable.spec, n, &batch, page.pad);
+                let (made, text) =
+                    label_spec(&variable.spec, &label, page.pad).map_err(missing_column)?;
                 if !variable.too_new
-                    && let Err(problem) = label.check_drawable()
+                    && !variable.spec.uses_columns()
+                    && let Err(problem) = made.check_drawable()
                 {
-                    problem_count += 1;
-                    if problems.len() < MAX_LISTED {
-                        problems.push(BatchProblem {
-                            n,
-                            page: variable.page,
-                            component: column_name(variable, pages.len()),
-                            key: problem.key,
-                            message: problem.message,
-                        });
-                    }
+                    add(BatchProblem {
+                        n: label.n,
+                        page: variable.page,
+                        component: column_name(variable, pages.len()),
+                        key: problem.key,
+                        message: problem.message,
+                    });
                 }
                 values.push(text);
             }
         }
         if shown.contains(&k) {
-            preview.push(PreviewRow { n, values });
+            preview.push(PreviewRow { n: label.n, values });
         }
     }
     Ok(BatchReport {
@@ -314,6 +424,7 @@ pub fn check(
         preview,
         problems,
         problem_count,
+        placeholders,
     })
 }
 
@@ -356,9 +467,31 @@ pub fn generate(
     lib: &Library,
     source: Vec<u8>,
     batch: SerialBatch,
-    mut progress: impl FnMut(u32, u32) -> bool,
+    progress: impl FnMut(u32, u32) -> bool,
 ) -> Result<Generated, BatchError> {
     batch.validate()?;
+    let labels: Vec<Label> = (0..batch.total)
+        .map(|k| Label {
+            n: batch.number(k),
+            total: u64::from(batch.total),
+            start: batch.start,
+            step: batch.step,
+            row: None,
+            row_number: None,
+        })
+        .collect();
+    generate_labels(lib, source, &labels, progress)
+}
+
+/// 照 `labels` 一张张生成，两种批量共用（见本模块开头）。没有行的字（按序号）而模板里写了列名时不生成。
+fn generate_labels(
+    lib: &Library,
+    source: Vec<u8>,
+    labels: &[Label],
+    mut progress: impl FnMut(u32, u32) -> bool,
+) -> Result<Generated, BatchError> {
+    let total = u32::try_from(labels.len()).unwrap_or(u32::MAX);
+    let from_table = labels.iter().any(|label| label.row.is_some());
     // 内容组借页面资源、坏页要先补好（见 [`crate::prepare`]）；底图那一份用补好的同一份字节
     let src = crate::prepare::load(lib, std::sync::Arc::new(source), None)?;
     let source = src.shared_bytes().unwrap_or_default();
@@ -383,6 +516,15 @@ pub fn generate(
         // 检查时就拦下了（见 [`check`]），这里再守一道：宁可不生成
         if let Some(variable) = template.variables.iter().find(|variable| variable.too_new) {
             return Err(BatchError::Invalid(too_new_message(&variable.spec)));
+        }
+        if !from_table
+            && let Some(variable) = template
+                .variables
+                .iter()
+                .find(|variable| variable.spec.uses_columns())
+        {
+            let names = template::columns(&variable.spec.content);
+            return Err(BatchError::Invalid(needs_table(&names)));
         }
         let mut variables = Vec::new();
         for variable in &template.variables {
@@ -438,12 +580,9 @@ pub fn generate(
         });
     }
     // 每一批的页数不超过 PAGES_PER_CHUNK，但至少装得下一张的全部页
-    let labels_per_chunk = u32::try_from(PAGES_PER_CHUNK / prepared.len().max(1))
-        .unwrap_or(u32::MAX)
-        .max(1);
-    let mut first = 0;
-    while first < batch.total {
-        let last = first.saturating_add(labels_per_chunk).min(batch.total);
+    let labels_per_chunk = (PAGES_PER_CHUNK / prepared.len().max(1)).max(1);
+    let mut done = 0;
+    for chunk_labels in labels.chunks(labels_per_chunk) {
         let chunk = Document::create(lib)?;
         // 这一批的固定内容和底图：每个模板页一个 Form XObject，这一批的每一张都引用它
         let fixed = (0..prepared.len())
@@ -457,10 +596,9 @@ pub fn generate(
                 _ => Ok(None),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        // 随序号重新生成的组件：(这一批里的页序号, 层级序号)。校验值先记占位值，整批做完换成算出来的
+        // 随序号、随行重新生成的组件：(这一批里的页序号, 层级序号)。校验值先记占位值，整批做完换成算出来的
         let mut made = Vec::new();
-        for k in first..last {
-            let n = batch.number(k);
+        for label in chunk_labels {
             for ((template, fixed), beneath) in prepared.iter().zip(&fixed).zip(&beneath) {
                 let index = chunk.page_count();
                 let page = chunk.add_blank_page(index, template.width, template.height)?;
@@ -473,11 +611,12 @@ pub fn generate(
                 let mut form = fixed.new_form()?;
                 page.attach(&mut form, page.object_count())?;
                 for (spec, placement, layers) in &template.variables {
-                    let (label, _) = label_spec(spec, n, &batch, template.pad);
+                    let (spec, _) =
+                        label_spec(spec, label, template.pad).map_err(missing_column)?;
                     let mut object = placement
-                        .rebuild(&page, &label, Some(&Vars::default()))
+                        .rebuild(&page, &spec, Some(&Vars::default()))
                         .map_err(|error| {
-                            BatchError::Build(format!("序号 {n}：{}", build_error(error)))
+                            BatchError::Build(format!("{}：{}", label.name(), build_error(error)))
                         })?;
                     if template.matrix != Matrix::IDENTITY {
                         object.as_object().transform(template.matrix)?;
@@ -495,7 +634,8 @@ pub fn generate(
                 }
                 page.generate_content()?;
             }
-            if !progress(k + 1, batch.total) {
+            done += 1;
+            if !progress(done, total) {
                 return Err(BatchError::Cancelled);
             }
         }
@@ -503,7 +643,6 @@ pub fn generate(
         // 整批一次导入：这一批共用的字体、固定内容只复制一份
         let pages: Vec<usize> = (0..chunk.page_count()).collect();
         out.import_pages(stamped.as_ref().unwrap_or(&chunk), &pages)?;
-        first = last;
     }
     let bytes = out.save_to_vec(SaveFlags::NO_INCREMENTAL)?;
     let pages = out.page_count();
@@ -518,7 +657,7 @@ fn placeholder(slot: usize) -> String {
     format!("?{slot:031}")
 }
 
-/// 给这一批里随序号重新生成的组件记校验值（《私有数据格式》4.5）。`made` 按占位值的序号排：(页序号, 层级序号)。
+/// 给这一批里重新生成的组件记校验值（《私有数据格式》4.5）。`made` 按占位值的序号排：(页序号, 层级序号)。
 ///
 /// 这些组件生成内容流之前记的是占位值。整批存一次，按存出来的内容算，再把内容流里的占位值换成算出来的，返回
 /// 换好以后重新打开的这一批；没有要记的（或者写不进去、已经在原来的文档上去掉了占位值）是 `None`。不在原来的

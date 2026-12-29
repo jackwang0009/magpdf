@@ -89,6 +89,29 @@ describe('导出原图的两个主进程命令', () => {
   });
 });
 
+describe('按表格批量生成的三个主进程命令', () => {
+  it('命令名和参数照接口约定', async () => {
+    const calls: unknown[] = [];
+    bridge.invoke.mockImplementation((command, args) => {
+      calls.push([command, args]);
+      return Promise.resolve(command === 'batch_table' ? 9 : null);
+    });
+    createEngineHost();
+    const { pickTable, checkTable, startTable } = bridge.options!;
+    calls.length = 0;
+
+    const options = { numbering: 'continuous', skip: false, quantity: 'C' } as const;
+    await pickTable!(2);
+    await checkTable!(2, 5, options);
+    expect(await startTable!(2, 5, options)).toBe(9);
+    expect(calls).toEqual([
+      ['batch_table_pick', { docId: 2 }],
+      ['batch_table_check', { docId: 2, table: 5, options }],
+      ['batch_table', { docId: 2, table: 5, options }],
+    ]);
+  });
+});
+
 describe('模板的主进程命令', () => {
   it('命令名和参数照接口约定', async () => {
     const calls: unknown[] = [];

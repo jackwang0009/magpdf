@@ -4396,9 +4396,156 @@ button.mg-history-step:not(:disabled):hover {
   gap: 4px;
   margin-top: 6px;
 }
-/* 批量生成（《交互设计》6.5） */
+/* 批量生成（《交互设计》6.5）：标题、页签、页面、按钮排成一列，内容高了只有中间滚 */
 .mg-batch-dialog {
   width: calc(560px * var(--mg-font-scale));
+  max-width: 94vw;
+}
+/* 能按表格生成时宽一些，两页同宽，换页不跳 */
+.mg-batch-wide {
+  width: calc(660px * var(--mg-font-scale));
+}
+/* 只在打开时排版：直接写 display 会盖掉浏览器对没打开的对话框的隐藏 */
+.mg-batch-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+.mg-batch-dialog > .mg-dialog-title {
+  flex: none;
+}
+.mg-batch-panel,
+.mg-batch-form {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+.mg-batch-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+.mg-batch-form > footer {
+  flex: none;
+}
+.mg-batch-tabs {
+  display: flex;
+  flex: none;
+  padding: 0 10px;
+  border-bottom: 1px solid var(--mg-separator);
+}
+.mg-batch-tab {
+  height: calc(var(--mg-row-height) + 4px);
+  padding: 0 14px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--mg-text-muted);
+  font: inherit;
+}
+.mg-batch-tab[aria-selected='true'] {
+  border-bottom-color: var(--mg-accent);
+  color: var(--mg-text);
+}
+/* “按表格”那一页 */
+.mg-batch-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 10px;
+}
+.mg-batch-file-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.mg-batch-grid {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  margin: 8px 10px;
+}
+.mg-batch-grid label,
+.mg-batch-range,
+.mg-batch-range > span:last-child,
+.mg-batch-numbering,
+.mg-batch-numbering > span:last-child,
+.mg-batch-start-step {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.mg-batch-numbering > span:last-child,
+.mg-batch-start-step {
+  gap: 12px;
+}
+.mg-batch-grid input.mg-batch-number,
+.mg-batch-range input {
+  width: calc(72px * var(--mg-font-scale));
+}
+.mg-batch-grid select {
+  max-width: calc(220px * var(--mg-font-scale));
+}
+.mg-batch-columns {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 4px 8px;
+  margin: 8px 10px;
+}
+.mg-batch-columns > ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.mg-batch-columns li {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 6px;
+  border: 1px solid var(--mg-line);
+  border-radius: 3px;
+  font-size: var(--mg-font-size-small);
+}
+.mg-batch-columns li.mg-batch-used {
+  border-color: var(--mg-accent);
+  color: var(--mg-accent-text);
+}
+.mg-batch-missing {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--mg-danger);
+}
+.mg-batch-total {
+  margin: 8px 10px 4px;
+}
+/* 选项改了、还没查完：上一次的结果淡着留在那里，免得页面跳来跳去 */
+.mg-batch-stale {
+  opacity: 0.5;
+}
+.mg-batch-skip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 10px;
+}
+.mg-batch-notes {
+  margin: 6px 10px;
+  padding-left: 18px;
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
+}
+.mg-batch-status {
+  align-self: center;
+  margin-right: auto;
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
 }
 .mg-batch-fields {
   grid-template-columns: repeat(3, 1fr);

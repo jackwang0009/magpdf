@@ -6,7 +6,7 @@ import type { CheckedBarcode } from '@magpdf/protocol';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { BarcodeIssueList } from './BarcodeIssueList';
 import { summarizeChecks } from './barcodeCheck';
-import type { BarcodeIssue } from './barcodeCheck';
+import type { BarcodeIssue, PageCheck } from './barcodeCheck';
 
 declare global {
   // React 要求测试环境显式声明支持 act()
@@ -36,6 +36,11 @@ function barcode(patch: Partial<CheckedBarcode> = {}): CheckedBarcode {
     problems: [{ kind: 'unreadable' }],
     ...patch,
   };
+}
+
+/** 查成了的一页（不是模板）。 */
+function ok(page: number, ...barcodes: CheckedBarcode[]): PageCheck {
+  return { ok: true, page, barcodes, placeholders: [] };
 }
 
 function render(
@@ -73,9 +78,7 @@ function layers(row: HTMLElement) {
 
 describe('条码问题清单', () => {
   it('有问题的条码一行分两层：上一层页码、码制、“内容”，下一层原因', () => {
-    const { issues } = summarizeChecks([
-      { ok: true, page: 1, barcodes: [barcode({ text: '4006381333931' })] },
-    ]);
+    const { issues } = summarizeChecks([ok(1, barcode({ text: '4006381333931' }))]);
     const { rows } = render(issues);
     expect(rows()).toHaveLength(1);
     expect(layers(rows()[0]!)).toEqual({
@@ -86,9 +89,7 @@ describe('条码问题清单', () => {
   });
 
   it('行按钮的名字是合起来的一句：页码、码制、“内容”、原因，中间隔着全角空格', () => {
-    const { issues } = summarizeChecks([
-      { ok: true, page: 1, barcodes: [barcode({ text: '4006381333931' })] },
-    ]);
+    const { issues } = summarizeChecks([ok(1, barcode({ text: '4006381333931' }))]);
     const { rows } = render(issues);
     expect(rows()[0]!.getAttribute('aria-label')).toBe(
       '第 2 页\u3000Code 128\u3000“4006381333931”\u3000打印后可能扫不出',
@@ -100,6 +101,7 @@ describe('条码问题清单', () => {
       {
         ok: true,
         page: 0,
+        placeholders: [],
         barcodes: [
           barcode({
             symbology: 'ean13',
@@ -132,6 +134,7 @@ describe('条码问题清单', () => {
       {
         ok: true,
         page: 0,
+        placeholders: [],
         barcodes: [
           barcode({ problems: [{ kind: 'smallModule', moduleMm: 0.24, recommendedMm: 0.25 }] }),
         ],
@@ -150,7 +153,7 @@ describe('条码问题清单', () => {
 
   it('内容最多显示 24 个字符，多的截断加省略号，完整的内容放在 title 里', () => {
     const text = '12345678901234567890123456789';
-    const { issues } = summarizeChecks([{ ok: true, page: 0, barcodes: [barcode({ text })] }]);
+    const { issues } = summarizeChecks([ok(0, barcode({ text }))]);
     const { rows } = render(issues);
     const row = rows()[0]!;
     expect(layers(row).head[2]).toBe('“123456789012345678901234…”');
@@ -160,7 +163,7 @@ describe('条码问题清单', () => {
   });
 
   it('条码没有内容（读不出文字）：这一部分不写，也没有 title', () => {
-    const { issues } = summarizeChecks([{ ok: true, page: 3, barcodes: [barcode({ text: '' })] }]);
+    const { issues } = summarizeChecks([ok(3, barcode({ text: '' }))]);
     const { rows } = render(issues);
     expect(layers(rows()[0]!).head).toEqual(['第 4 页', 'Code 128']);
     expect(rows()[0]!.getAttribute('aria-label')).toBe(
@@ -180,9 +183,27 @@ describe('条码问题清单', () => {
     expect(rows()[0]!.getAttribute('aria-label')).toBe('第 3 页没有检查成：引擎正忙');
   });
 
+  it('模板页也是两层：上一层“第 1 页是还没换内容的模板”，下一层说哪些没换、怎样打成品；点一下交给回调', () => {
+    const { issues } = summarizeChecks([
+      { ok: true, page: 0, barcodes: [], placeholders: ['箱号', 'PO号'] },
+    ]);
+    const onSelect = vi.fn();
+    const { rows } = render(issues, { onSelect });
+    const detail = '{箱号}、{PO号} 还没换成表格里的内容。要打印成品，先用“文件 > 批量生成…”';
+    expect(layers(rows()[0]!)).toEqual({
+      head: ['第 1 页是还没换内容的模板'],
+      reason: detail,
+      order: ['mg-barcode-issue-head', 'mg-barcode-issue-reason'],
+    });
+    expect(rows()[0]!.getAttribute('aria-label')).toBe(`第 1 页是还没换内容的模板：${detail}`);
+    expect(rows()[0]!.hasAttribute('title')).toBe(false);
+    act(() => rows()[0]!.click());
+    expect(onSelect).toHaveBeenCalledWith(issues[0]);
+  });
+
   it('清单按给的顺序一条一行', () => {
     const { issues } = summarizeChecks([
-      { ok: true, page: 0, barcodes: [barcode({ text: 'A' }), barcode({ text: 'B' })] },
+      ok(0, barcode({ text: 'A' }), barcode({ text: 'B' })),
       { ok: false, page: 1, reason: '坏了' },
     ]);
     const { rows, list } = render(issues);
@@ -194,8 +215,8 @@ describe('条码问题清单', () => {
 
   it('点一行：把这一条交给回调', () => {
     const { issues } = summarizeChecks([
-      { ok: true, page: 0, barcodes: [barcode({ text: 'A' })] },
-      { ok: true, page: 4, barcodes: [barcode({ text: 'B' })] },
+      ok(0, barcode({ text: 'A' })),
+      ok(4, barcode({ text: 'B' })),
     ]);
     const onSelect = vi.fn();
     const { rows } = render(issues, { onSelect });
@@ -205,9 +226,7 @@ describe('条码问题清单', () => {
   });
 
   it('选中的那一行有 is-selected 和 aria-current，其余没有', () => {
-    const { issues } = summarizeChecks([
-      { ok: true, page: 0, barcodes: [barcode({ text: 'A' }), barcode({ text: 'B' })] },
-    ]);
+    const { issues } = summarizeChecks([ok(0, barcode({ text: 'A' }), barcode({ text: 'B' }))]);
     const { rows } = render(issues, { selected: issues[1]!.key });
     expect(rows().map((row) => row.classList.contains('is-selected'))).toEqual([false, true]);
     expect(rows().map((row) => row.getAttribute('aria-current'))).toEqual([null, 'true']);
@@ -218,6 +237,7 @@ describe('条码问题清单', () => {
       {
         ok: true,
         page: 0,
+        placeholders: [],
         barcodes: [barcode({ text: 'A' }), barcode({ text: 'B' }), barcode({ text: 'C' })],
       },
     ]);

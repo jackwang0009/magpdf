@@ -28,6 +28,10 @@ import type {
   BarcodeReadParams,
   BarcodeReadProblem,
   BarcodeSymbology,
+  BatchTableOptions,
+  BatchTablePreviewRow,
+  BatchTableProblem,
+  BatchTableResult,
   BlendMode,
   ClipboardCopyParams,
   ClipboardInfo,
@@ -159,6 +163,7 @@ import {
   resolveCheckbox,
 } from '../document/components';
 import type { ComponentValues, PlaceableComponent } from '../document/components';
+import { componentDef, readParam } from '../document/componentParams';
 import { isZintBarcode } from '../document/barcodes';
 import { isFieldKind } from '../document/fieldOrder';
 import { firstLineName } from '../document/objectLabel';
@@ -184,8 +189,10 @@ import {
   seamStripIndex,
   seamStripRect,
 } from '../document/seamGeometry';
+import { columnKey, templateColumns } from '../document/template';
 import { arrangeZOrderAbove } from '../document/zOrder';
 import { mmToPt, ptToMm, rectFromPoints } from '../geometry';
+import type { PickedTable } from '../shell/editorHost';
 import { FakeTransport } from './fakeTransport';
 
 /**
@@ -2321,6 +2328,27 @@ export class FakeEngine {
     };
   }
 
+  /**
+   * 这一页要打出来的组件里写着的列名占位符（照写法，归一以后一样的只说一次），和引擎 `print.check` 的
+   * `placeholders` 同一个意思。打印检查是主进程的命令、假引擎不做，测试里拿这个拼检查结果。
+   */
+  placeholdersOnPage(docId: number, pageId: number, hidden: readonly number[] = []): string[] {
+    const page = this.document(docId).pages.find((entry) => entry.pageId === pageId);
+    const found = new Map<string, string>();
+    for (const { id, comp, noPrint } of page?.objects ?? []) {
+      if (!comp || noPrint || hidden.includes(id)) continue;
+      for (const param of componentDef(comp.type)?.params ?? []) {
+        const text = param.template ? readParam(comp.params, param.key) : undefined;
+        if (typeof text !== 'string') continue;
+        for (const name of templateColumns(text)) {
+          const key = columnKey(name);
+          if (!found.has(key)) found.set(key, name);
+        }
+      }
+    }
+    return [...found.values()];
+  }
+
   /** `barcode.read`：和真引擎一样，条码组件给出读到的和检查结果，别的对象只给读到的。只读。 */
   private barcodeRead({ docId, id, hidden }: BarcodeReadParams): BarcodeRead {
     const document = this.document(docId);
@@ -4328,4 +4356,237 @@ function transformBox(matrix: readonly number[], box: UserBox): UserBox {
   const xs = corners.map((p) => p[0]);
   const ys = corners.map((p) => p[1]);
   return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+}
+
+// ---------- 按表格批量生成（方案 11.7） ----------
+
+/** 假表格的各个工作表：第一行是表头，件数列有 2、3、1 张，第 4 行的箱号里有中文（条码编不出来）。 */
+export const FAKE_SHEETS: readonly {
+  readonly name: string;
+  readonly rows: readonly (readonly string[])[];
+}[] = [
+  {
+    name: '装箱单',
+    rows: [
+      ['PO 号', '箱号', '箱数', '目的港'],
+      ['PO-1', 'BOX-1', '2', '汉堡'],
+      ['PO-2', 'BOX-2', '3', '汉堡'],
+      ['PO-3', '箱三', '1', ''],
+    ],
+  },
+  {
+    name: '订舱',
+    rows: [['订舱号'], ['SO-1']],
+  },
+];
+
+export const FAKE_TABLE_FILE = '装箱单.xlsx';
+
+/**
+ * 按表格批量生成的三个主进程命令（`batch_table_pick`、`batch_table_check`、`batch_table`）的替身，测试用。模板里
+ * 写着 {PO号}（一个文本）和 {箱号}（一个 Code 128），照《组件参数定义》的规矩大致检查一遍 {@link FAKE_SHEETS}。
+ */
+export class FakeTableCommands {
+  /** 调用记录：命令名和参数。 */
+  readonly calls: unknown[][] = [];
+  /** 下一次“选择表格”选中的文件名；null 是用户取消。 */
+  next: string | null = FAKE_TABLE_FILE;
+  /** 模板里写的列名占位符。 */
+  placeholders: readonly string[] = ['PO号', '箱号'];
+  /** 设了它，下一次检查以这个错误拒绝。 */
+  checkError: RpcError | null = null;
+  private tables = 0;
+  private jobs = 100;
+
+  readonly pickTable = (docId?: number): Promise<PickedTable | null> => {
+    this.calls.push(['batch_table_pick', docId]);
+    const name = this.next;
+    if (name === null) return Promise.resolve(null);
+    this.tables += 1;
+    return Promise.resolve({ table: this.tables, name });
+  };
+
+  readonly checkTable = (
+    docId: number,
+    table: number,
+    options: BatchTableOptions,
+  ): Promise<BatchTableResult> => {
+    this.calls.push(['batch_table_check', docId, table, options]);
+    const refused = this.checkError;
+    this.checkError = null;
+    if (refused) return Promise.reject(refused);
+    try {
+      return Promise.resolve(this.check(table, options));
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  };
+
+  readonly startTable = (
+    docId: number,
+    table: number,
+    options: BatchTableOptions,
+  ): Promise<number> => {
+    this.calls.push(['batch_table', docId, table, options]);
+    try {
+      const result = this.check(table, options);
+      if (!result.ready) {
+        // 和真引擎一样：第一处问题，写法和对话框里问题清单的一行一样
+        const first = result.problems[0];
+        const where = [
+          ...(first?.row === undefined ? [] : [`第 ${first.row} 行`]),
+          ...(first?.component ? [first.component] : []),
+        ].join(' · ');
+        const message = first ? `${where ? `${where}：` : ''}${first.message}` : '没有要生成的行';
+        throw { code: ERROR_CODE.E_COMP_INVALID, message } satisfies RpcError;
+      }
+      this.jobs += 1;
+      return Promise.resolve(this.jobs);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  };
+
+  private check(table: number, options: BatchTableOptions): BatchTableResult {
+    const invalid = (message: string): RpcError => ({
+      code: ERROR_CODE.E_INVALID_ARGUMENT,
+      message,
+    });
+    const unreadable = (message: string): RpcError => ({
+      code: ERROR_CODE.E_TABLE_UNREADABLE,
+      message,
+    });
+    if (table < 1 || table > this.tables) {
+      const gone: RpcError = { code: ERROR_CODE.E_TABLE_GONE, message: '请重新选择表格' };
+      throw gone;
+    }
+    const name = options.sheet ?? FAKE_SHEETS[0]!.name;
+    const sheet = FAKE_SHEETS.find((entry) => entry.name === name);
+    if (!sheet) throw unreadable(`没有叫“${name}”的工作表`);
+    const headerRow = options.headerRow ?? 1;
+    const header = sheet.rows[headerRow - 1];
+    if (!header || header.every((cell) => cell === '')) {
+      throw unreadable(`第 ${headerRow} 行是空的，不能当表头（或者超出了表格）`);
+    }
+    const columns = header.map((cell, at) => ({
+      name: cell,
+      letter: String.fromCharCode(65 + at),
+    }));
+    const data = sheet.rows.slice(headerRow).map((cells, at) => ({
+      row: headerRow + at + 1,
+      cells,
+    }));
+    const lastRow = data.at(-1)?.row ?? headerRow;
+    const { firstRow, lastRow: upTo } = options;
+    if (firstRow !== undefined && firstRow <= headerRow) {
+      throw invalid(`起始行要在表头（第 ${headerRow} 行）下面`);
+    }
+    if (firstRow !== undefined && upTo !== undefined && upTo < firstRow) {
+      throw invalid('结束行不能小于起始行');
+    }
+    const rows = data.filter(
+      (row) => (firstRow === undefined || row.row >= firstRow) && row.row <= (upTo ?? lastRow),
+    );
+    const columnIndex = (wanted: string) =>
+      columns.findIndex(
+        (column) => column.name !== '' && columnKey(column.name) === columnKey(wanted),
+      );
+    const placeholders = this.placeholders.map((wanted) => {
+      const at = columnIndex(wanted);
+      return { name: wanted, ...(at < 0 ? {} : { column: columns[at]!.letter }) };
+    });
+    let quantity = -1;
+    if (options.quantity !== undefined) {
+      quantity = columns.findIndex((column) => column.letter === options.quantity);
+      if (quantity < 0) throw invalid(`没有 ${options.quantity} 列`);
+    }
+    const value = (cells: readonly string[], wanted: string) =>
+      cells[columnIndex(wanted)] ?? `{${wanted}}`;
+    const fatal: BatchTableProblem[] = placeholders
+      .filter((entry) => entry.column === undefined)
+      .map((entry) => ({
+        component: '',
+        message: `模板里写了 {${entry.name}}，表格里没有这一列`,
+      }));
+    const problems: BatchTableProblem[] = [];
+    const planned = rows.map((row) => {
+      const found: BatchTableProblem[] = [];
+      const text = quantity < 0 ? '1' : (row.cells[quantity] ?? '');
+      const copies = /^\d+$/.test(text) ? Number(text) : 0;
+      if (!/^\d+$/.test(text)) {
+        found.push({ row: row.row, component: '', message: `件数“${text}”不是整数` });
+      }
+      const box = columnIndex('箱号') < 0 ? '' : value(row.cells, '箱号');
+      if (!/^[\x20-\x7e]*$/.test(box)) {
+        found.push({
+          row: row.row,
+          component: 'Code 128',
+          // 和真引擎一样，原因后面带上这一行填进去的字
+          message: `内容只能是英文字母、数字和常见符号（ASCII 32–126）（填进去是“${box}”）`,
+        });
+      }
+      problems.push(...found);
+      return { row, copies, bad: found.length > 0 };
+    });
+    const start = options.start ?? 1;
+    const step = options.step ?? 1;
+    const skip = options.skip;
+    const made: BatchTablePreviewRow[] = [];
+    let k = 0;
+    let skippedRows = 0;
+    let skippedLabels = 0;
+    let used = 0;
+    for (const { row, copies, bad } of planned) {
+      const skipped = skip && bad;
+      if (skipped) {
+        skippedRows += 1;
+        skippedLabels += copies;
+      } else if (copies > 0) {
+        used += 1;
+      }
+      for (let j = 0; j < copies; j += 1, k += 1) {
+        if (skipped) continue;
+        const n = options.numbering === 'perRow' ? start + j * step : start + k * step;
+        made.push({
+          row: row.row,
+          n,
+          values: [`PO: ${value(row.cells, 'PO号')}`, value(row.cells, '箱号')],
+        });
+      }
+    }
+    const preview = made.length > 4 ? [...made.slice(0, 3), made.at(-1)!] : made;
+    const listed = [...fatal, ...problems];
+    const empty = columns.filter(
+      (column, at) =>
+        placeholders.some((entry) => entry.column === column.letter) &&
+        rows.some((row) => (row.cells[at] ?? '') === ''),
+    );
+    return {
+      table: {
+        format: 'xlsx',
+        sheets: FAKE_SHEETS.map((entry) => entry.name),
+        sheet: name,
+        headerRow,
+        columns,
+        rows: data.length,
+        lastRow,
+        truncated: false,
+        garbled: false,
+      },
+      start,
+      step,
+      pages: 1,
+      placeholders,
+      columns: ['文本', 'Code 128'],
+      labels: made.length,
+      rows: used,
+      skippedRows,
+      skippedLabels,
+      preview,
+      problems: listed.slice(0, 100),
+      problemCount: listed.length,
+      ready: fatal.length === 0 && (skip || problems.length === 0) && made.length > 0,
+      notes: empty.map((column) => `“${column.name}”这一列有空的格子`),
+    };
+  }
 }

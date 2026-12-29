@@ -156,6 +156,10 @@ export function createEngineHost(): EngineSession | null {
     // 批量生成、按网格拆分、打印在任务进程里跑，进度和结果走 job.* 事件（主进程转发）
     startBatch: (docId, total, start, step) =>
       invoke<number>('batch_serial', { docId, total, start, step }),
+    // 按表格批量生成：“选择表格”对话框是主进程弹的，表格的路径记在主进程里，界面只拿它给的编号
+    pickTable: (docId) => invoke('batch_table_pick', { docId }),
+    checkTable: (docId, table, options) => invoke('batch_table_check', { docId, table, options }),
+    startTable: (docId, table, options) => invoke<number>('batch_table', { docId, table, options }),
     startSplit: (params) => invoke<number>('split_grid', { params }),
     // 打印：打印机列表、能力、驱动的“属性”对话框、预览都由主进程问引擎；开始打印是任务进程里的任务，
     // 返回 null 是打印到文件时用户取消了选存到哪里。取消用上面的 cancel_job

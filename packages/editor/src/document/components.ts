@@ -17,7 +17,7 @@ import {
 import type { ParamAdvice, ParamProblem, ParamValue } from './componentParams';
 import { formatDate } from './dates';
 import { displayAwbNo, isoSizeType, parseAwbNo, parseBl, parseContainerNo } from './freight';
-import { fillTemplate } from './template';
+import { fillTemplate, hasColumns } from './template';
 import { boxSettings, estimateTextBox } from './textBox';
 import type { PageObject } from './types';
 
@@ -306,6 +306,16 @@ function displayContent(kind: PlaceableComponent, values: ComponentValues): stri
 }
 
 /**
+ * 条码内容里写了列名（`{PO号}`）时页面上画示例：和引擎一样用这种组件默认的内容（GS1 模式的 Data Matrix 要 GS1
+ * 数据，用 GS1-128 的）。别的原样。
+ */
+function sampled(kind: 'code128' | ZintBarcode, values: ComponentValues): ComponentValues {
+  if (!hasColumns(values.content)) return values;
+  const gs1 = kind === 'datamatrix' && extraValue(kind, values, 'gs1') === true;
+  return { ...values, content: COMPONENT_DEFAULTS[gs1 ? 'gs1128' : kind].content };
+}
+
+/**
  * 模拟文档里的组件对象：外观交给模拟渲染画，大小按参数估算。左上角在 `at`（页面坐标）。
  * 条码的模块宽 1 pt，两边各留 10 个模块的静区（模拟渲染就是这么画的）。
  */
@@ -323,7 +333,8 @@ export function mockComponentObject(
     added: true,
   };
   if (kind === 'code128') {
-    const width = code128Bars(values.content).modules;
+    const { content } = sampled(kind, values);
+    const width = code128Bars(content).modules;
     const showText = values.extra?.showText === true;
     return {
       ...base,
@@ -331,7 +342,7 @@ export function mockComponentObject(
       bbox: { x: at.x, y: at.y, width, height: values.size + (showText ? 10 : 0) },
       appearance: {
         kind: 'barcode',
-        content: values.content,
+        content,
         moduleWidth: 1,
         barHeight: values.size,
         showText,
@@ -340,7 +351,7 @@ export function mockComponentObject(
   }
   if (isZintBarcode(kind)) {
     // 浏览器的模拟文档只画占位，桌面版由引擎（Zint）生成
-    const { width, height } = zintMockSize(kind, values);
+    const { width, height } = zintMockSize(kind, sampled(kind, values));
     return {
       ...base,
       bbox: { x: at.x, y: at.y, width, height },

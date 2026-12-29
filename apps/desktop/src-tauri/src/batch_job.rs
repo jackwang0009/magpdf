@@ -1,12 +1,13 @@
-//! 任务进程（方案 3.3、《接口协议》6.12）：按序号批量生成、按网格拆分、打印、导出为图片、优化保存这类长任务交给
-//! 引擎程序带 `--job` 起的另一个进程，不占编辑进程的 PDFium 线程，编辑照常。
+//! 任务进程（方案 3.3、《接口协议》6.12）：按序号和按表格批量生成、按网格拆分、打印、导出为图片、优化保存这类
+//! 长任务交给引擎程序带 `--job` 起的另一个进程，不占编辑进程的 PDFium 线程，编辑照常。
 //!
 //! 一次任务：
 //! 1. 批量生成、拆分：在草稿目录里占一个位置（结果是一份新的草稿文档，和新建的一样，没存过）；打印、导出图片、优化
 //!    保存的结果不是文档，在应用数据目录里占一个临时目录放快照（[`crate::printing`]、[`crate::export`]、
 //!    [`crate::optimize`]）；
-//! 2. 请引擎把文档现在的样子（连同没保存的修改）写到同一个目录的 `source.pdf`：批量生成用 `batch.prepare`
-//!    （再逐张检查一遍，通过了才写），拆分、打印、导出用 `page.extract`（只写要拆、要打、要导出的那几页），优化
+//! 2. 请引擎把文档现在的样子（连同没保存的修改）写到同一个目录的 `source.pdf`：批量生成用 `batch.prepare`、
+//!    `batch.prepareTable`（再逐张检查一遍，通过了才写；按表格的另在旁边写一份要生成的行 `rows.json`，里面是客户
+//!    表格的内容，跟快照一样用完就删），拆分、打印、导出用 `page.extract`（只写要拆、要打、要导出的那几页），优化
 //!    保存用 `doc.writeCopy`（整份文档）；
 //! 3. 起任务进程，从标准输入交给它一行任务；它按行报进度（[`JobLine`]），这里转成 `job.progress` 事件；
 //! 4. 做完了：批量生成、拆分打开结果，发 `job.done`（带 `document`）；打印、导出、优化保存只发 `job.done`
@@ -27,8 +28,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use magpdf_ipc::messages::{
-    BatchPrepareParams, ErrorCode, JobDone, JobFailed, JobKind, JobLine, JobProgress, JobSpec,
-    OptimizeOutcome, PermissionNeed, RpcError, SplitGridParams, event, method,
+    BatchPrepareParams, BatchTableOptions, BatchTablePrepareParams, ErrorCode, JobDone, JobFailed,
+    JobKind, JobLine, JobProgress, JobSpec, OptimizeOutcome, PermissionNeed, RpcError,
+    SplitGridParams, event, method,
 };
 use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager};
@@ -36,7 +38,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::app::{ENGINE_EVENT, Shell};
 use crate::export::name_of;
 use crate::print_output::{Outcome, OutputFile};
-use crate::template_library::{DraftFile, JOB_SOURCE};
+use crate::template_library::{DraftFile, JOB_DATA, JOB_SOURCE};
 
 /// 任务做完之后结果怎么处理。
 pub(crate) enum JobResult {
@@ -270,6 +272,54 @@ pub(crate) async fn start_serial_batch(
     )
 }
 
+/// 开始按表格批量生成（见本模块开头），返回任务编号；进度和结果走事件。`table` 是用户选的表格文件。检查不通过时
+/// 直接报错，不起任务进程。
+pub(crate) async fn start_table_batch(
+    app: AppHandle,
+    engine: PathBuf,
+    doc_id: u32,
+    table: PathBuf,
+    options: BatchTableOptions,
+) -> Result<u32, RpcError> {
+    let shell = app.state::<Shell>();
+    shell.require(doc_id, &[PermissionNeed::Modify, PermissionNeed::Copy])?;
+    let draft = shell.templates.prepare_draft()?;
+    let source = draft.path.with_file_name(JOB_SOURCE);
+    let data = draft.path.with_file_name(JOB_DATA);
+    let prepare = BatchTablePrepareParams {
+        doc_id,
+        table: table.to_string_lossy().into_owned(),
+        options,
+        path: source.to_string_lossy().into_owned(),
+        data: data.to_string_lossy().into_owned(),
+    };
+    let prepared = shell
+        .supervisor
+        .request(
+            method::BATCH_PREPARE_TABLE,
+            serde_json::to_value(prepare).map_err(|_| ErrorCode::Internal.error())?,
+        )
+        .await;
+    if let Err(error) = prepared {
+        let _ = std::fs::remove_file(&source);
+        let _ = std::fs::remove_file(&data);
+        return Err(error);
+    }
+    let spec = JobSpec::BatchTable {
+        source: source.to_string_lossy().into_owned(),
+        data: data.to_string_lossy().into_owned(),
+        output: draft.path.to_string_lossy().into_owned(),
+    };
+    launch(
+        app,
+        &engine,
+        &spec,
+        JobResult::Draft(draft),
+        source,
+        JobKind::BatchTable,
+    )
+}
+
 /// 开始按网格拆分（见本模块开头），返回任务编号；进度和结果走事件。参数不对时任务进程报 `job.failed`。
 pub(crate) async fn start_split_grid(
     app: AppHandle,
@@ -360,11 +410,13 @@ pub(crate) fn launch(
     Ok(job_id)
 }
 
-/// 快照用完了：删掉，打印、导出、优化保存的话连放快照的临时目录一起删（里面只有它）。
+/// 快照用完了：删掉（按表格批量生成的连同要生成的行），打印、导出、优化保存的话连放快照的临时目录一起删（里面
+/// 只有它）。任务做成、失败、取消、没起来都走这里。
 fn discard_source(source: &Path, result: &JobResult) {
     let _ = std::fs::remove_file(source);
     match result {
         JobResult::Draft(draft) => {
+            let _ = std::fs::remove_file(source.with_file_name(JOB_DATA));
             let _ = std::fs::remove_file(draft.path.with_extension("pdf.partial"));
         }
         JobResult::Pages { scratch, .. }
@@ -378,7 +430,7 @@ fn discard_source(source: &Path, result: &JobResult) {
 /// 任务的种类，日志和界面上都这么叫。
 fn kind_name(kind: JobKind) -> &'static str {
     match kind {
-        JobKind::BatchSerial => "批量生成",
+        JobKind::BatchSerial | JobKind::BatchTable => "批量生成",
         JobKind::SplitGrid => "拆分",
         JobKind::Print => "打印",
         JobKind::ExportImages => "导出图片",
@@ -630,6 +682,42 @@ async fn clean_up(output: Option<PathBuf>, partial: Option<(Arc<Vec<PathBuf>>, u
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::template_library::TemplateLibrary;
+
+    #[test]
+    fn the_rows_of_a_table_batch_are_removed_with_the_snapshot() {
+        let root = std::env::temp_dir().join(format!("magpdf-rows-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let library = TemplateLibrary::new(&root.join("roaming"), &root.join("local"));
+        // 做成了：结果留着，快照和要生成的行删掉
+        let done = library.prepare_draft().unwrap();
+        let output = done.path.clone();
+        let source = output.with_file_name(JOB_SOURCE);
+        let rows = output.with_file_name(JOB_DATA);
+        for file in [&output, &source, &rows] {
+            std::fs::write(file, b"x").unwrap();
+        }
+        let result = JobResult::Draft(done);
+        discard_source(&source, &result);
+        assert!(!source.exists() && !rows.exists());
+        assert!(output.exists());
+        if let JobResult::Draft(draft) = result {
+            draft.keep();
+        }
+        // 没做成（失败、取消、没起来）：连草稿的目录一起清掉
+        let failed = library.prepare_draft().unwrap();
+        let dir = failed.path.parent().unwrap().to_path_buf();
+        let source = failed.path.with_file_name(JOB_SOURCE);
+        let rows = failed.path.with_file_name(JOB_DATA);
+        for file in [&source, &rows] {
+            std::fs::write(file, b"x").unwrap();
+        }
+        let result = JobResult::Draft(failed);
+        discard_source(&source, &result);
+        drop(result);
+        assert!(!dir.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn only_the_half_written_files_of_that_job_are_removed() {

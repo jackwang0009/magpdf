@@ -25,6 +25,7 @@ import {
   tilesSettled,
   waitFor,
 } from './harness.mjs';
+import { xlsx } from './xlsx-builder.mjs';
 
 /** 样本第 1 页上的几个对象（页面坐标，pt，左上角为原点）。 */
 const PATH = [120, 112];
@@ -41,17 +42,28 @@ export async function openSample(appBin, scratch, ui) {
   writeFileSync(join(roaming, 'settings.json'), JSON.stringify({ fmt: 1, ui }));
   const file = join(scratch, '提单.pdf');
   writeFileSync(file, samplePdf());
+  // 批量生成“按表格”选的表格：有一个件数写错，问题和“跳过”那几行都能看到
+  const table = join(scratch, '装箱单.xlsx');
+  writeFileSync(
+    table,
+    xlsx('装箱单', [
+      ['PO号', '件数', '目的港'],
+      ['PO-1', '2', '汉堡'],
+      ['PO-2', '两箱', ''],
+    ]),
+  );
   const running = await launchApp(appBin, [file], {
     scratch,
-    env: { MAGPDF_OVERLAY_BASE: file },
+    env: { MAGPDF_OVERLAY_BASE: file, MAGPDF_TABLE_FILE: table },
   });
   try {
     const { browser, page } = await connect(running.port);
     await waitFor('界面起来了', () => page.evaluate(() => Boolean(window.__magpdf?.store)), 30_000);
     await tilesSettled(page, 1);
+    // 这两个命令不弹对话框（文件由上面的环境变量指定），照发
     await interceptCommands(
       page,
-      OUTSIDE_COMMANDS.filter((name) => name !== 'overlay_pick_base'),
+      OUTSIDE_COMMANDS.filter((name) => !['overlay_pick_base', 'batch_table_pick'].includes(name)),
     );
     await fakeClipboard(page);
     return { running, browser, page };
@@ -186,6 +198,15 @@ export async function walkScreens(page, { view, problem, extra }) {
   ]) {
     await visit(label.replace('…', ''), () => runMenu(page, bar, label));
   }
+  await visit('批量生成-按表格', async () => {
+    await runMenu(page, '文件', '批量生成…');
+    const dialog = page.locator('dialog[open]');
+    await dialog.getByRole('tab', { name: '按表格' }).click();
+    await dialog.getByRole('button', { name: '选择表格…' }).click();
+    await dialog.locator('.mg-batch-total').waitFor({ timeout: 10_000 });
+    await dialog.locator('label', { hasText: '件数' }).locator('select').selectOption('B');
+    await dialog.locator('.mg-batch-skip').waitFor({ timeout: 10_000 });
+  });
   await visit('打印预览', async () => {
     await runMenu(page, '文件', '打印…');
     await sleep(2000);

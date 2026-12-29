@@ -54,7 +54,8 @@ fn every_target_has_a_smoke_test() {
             "pdf_save",
             "filters",
             "component_params",
-            "ipc_message"
+            "ipc_message",
+            "table_read"
         ]
     );
 }
@@ -78,4 +79,5 @@ smoke_tests!(
     filters,
     component_params,
     ipc_message,
+    table_read,
 );

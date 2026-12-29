@@ -286,13 +286,45 @@ describe('序号', () => {
     expect(
       checkComponent('code128', { ...COMPONENT_DEFAULTS.code128, content: 'BOX{n}' }),
     ).toBeNull();
+    // 别的名字是表格的列名；两头带空白的 n、N 还是写错
+    expect(checkComponent('text', { ...COMPONENT_DEFAULTS.text, content: 'PO {PO号}' })).toBeNull();
     expect(
-      checkComponent('text', { ...COMPONENT_DEFAULTS.text, content: 'PO {PO号}' }),
+      checkComponent('text', { ...COMPONENT_DEFAULTS.text, content: 'PO { n}' }),
     ).toMatchObject({ key: 'content' });
     // 文字章的内容不是模板，花括号照写
     expect(
       checkComponent('textstamp', { ...COMPONENT_DEFAULTS.textstamp, content: '{n}' }),
     ).toBeNull();
+  });
+});
+
+describe('内容里写了列名（按表格批量生成时换掉）', () => {
+  it('条码画这种组件默认的内容当示例，名字里照样写着列名；文本原样画列名', () => {
+    const at = { x: 0, y: 0 };
+    const code128 = { ...COMPONENT_DEFAULTS.code128, content: '{箱号}' };
+    const placed = mockComponentObject('c', 'code128', code128, at);
+    expect(placed.appearance).toMatchObject({ content: COMPONENT_DEFAULTS.code128.content });
+    expect(placed.name).toContain('{箱号}');
+
+    // EAN-13 这一类交给 Zint 的：大小按示例估
+    const ean = { ...COMPONENT_DEFAULTS.ean13, content: '{货号}' };
+    expect(mockComponentObject('e', 'ean13', ean, at).bbox).toEqual(
+      mockComponentObject('e', 'ean13', COMPONENT_DEFAULTS.ean13, at).bbox,
+    );
+    expect(checkComponent('ean13', ean)).toBeNull();
+    // 打印机取整的提示照给
+    expect(componentAdvice('ean13', ean).map((entry) => entry.message)).toEqual([
+      '批量生成时，{货号} 换成表格里这一列的内容；这里画的是示例',
+      expect.stringContaining('打印机取整'),
+    ]);
+
+    const text = { ...COMPONENT_DEFAULTS.text, content: 'PO: {PO号}' };
+    expect(mockComponentObject('t', 'text', text, at).appearance).toMatchObject({
+      text: 'PO: {PO号}',
+    });
+    expect(componentAdvice('text', text)).toMatchObject([
+      { level: 'note', message: '批量生成时，{PO号} 换成表格里这一列的内容' },
+    ]);
   });
 });
 

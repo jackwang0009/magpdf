@@ -76,3 +76,10 @@ path = "fuzz_targets/ipc_message.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "table_read"
+path = "fuzz_targets/table_read.rs"
+test = false
+doc = false
+bench = false

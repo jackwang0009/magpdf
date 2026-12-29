@@ -1017,6 +1017,7 @@ export const OUTSIDE_COMMANDS = [
   'choose_save_path',
   'choose_optimize_path',
   'overlay_pick_base',
+  'batch_table_pick',
   'template_import',
   'template_export',
   'template_folder_add',

@@ -123,8 +123,10 @@ pub(crate) fn needs(
         | method::PAGE_DELETE
         | method::PAGE_INSERT
         | method::PAGE_MOVE => &[Assemble],
-        // 按序号批量生成：改模板里的内容，再抄出好多份
-        method::BATCH_PREPARE => &[Modify, Copy],
+        // 批量生成（按序号、按表格）：改模板里的内容，再抄出好多份；按表格检查时预览要读出模板里组件的内容
+        method::BATCH_PREPARE | method::BATCH_PREPARE_TABLE | method::BATCH_CHECK_TABLE => {
+            &[Modify, Copy]
+        }
         _ => return None,
     };
     Some(list)
@@ -203,6 +205,8 @@ mod tests {
             "comp.dissolve",
             "page.deskew",
             "batch.prepare",
+            "batch.prepareTable",
+            "batch.checkTable",
             "ocr.applyLayer",
             "ocr.applyLayers",
             "annot.move",
@@ -221,6 +225,8 @@ mod tests {
             "clipboard.copy",
             "page.extract",
             "batch.prepare",
+            "batch.prepareTable",
+            "batch.checkTable",
             "render.region",
         ];
         let sorted = |mut names: Vec<&'static str>| {

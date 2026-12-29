@@ -8,6 +8,7 @@ members = [
   "engine/magpdf-text",
   "engine/magpdf-components",
   "engine/magpdf-scan",
+  "engine/magpdf-table",
   "engine/magpdf-content",
   "engine/magpdf-cli",
   "engine/magpdf-ipc",
@@ -38,6 +39,7 @@ magpdf-content = { path = "engine/magpdf-content" }
 magpdf-ipc = { path = "engine/magpdf-ipc" }
 magpdf-print = { path = "engine/magpdf-print" }
 magpdf-diag = { path = "engine/magpdf-diag" }
+magpdf-table = { path = "engine/magpdf-table" }
 
 # 通用（《工程规范》4：库用 thiserror，应用层用 anyhow，日志用 tracing）
 anyhow = "1"
@@ -63,6 +65,13 @@ argon2 = { version = "0.6", default-features = false, features = ["alloc", "zero
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }
 getrandom = "0.4"
 zeroize = "1"
+# 读表格（方案 11.7）：xlsx、xlsm、xls 用 calamine（不开 dates/chrono，日期自己换算），csv、tsv 用 csv，
+# GB18030、UTF-16 用 encoding_rs。读之前看一遍部件用的 quick-xml、cfb 是 calamine 用的同一版，不多装一份
+calamine = "0.41"
+csv = "1"
+encoding_rs = "0.8"
+quick-xml = "0.42"
+cfb = "0.17"
 # 编译 Zint 条码库（third_party/zint，C 代码）和 ZXing-C++（third_party/zxing-cpp，C++ 代码）
 cc = "1"
 # 桌面原型的组件：QR 码编码（含 UTF-8 ECI）

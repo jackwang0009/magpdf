@@ -119,6 +119,7 @@ use crate::shared_templates;
 use crate::shared_tiles::{self, FillError, SharedTile, SharedTiles};
 use crate::shortcuts_file;
 use crate::stamp_library::{self, StampLibrary};
+use crate::table_files::{self, TableFiles};
 use crate::template_cache::PreviewCache;
 use crate::template_commands;
 use crate::template_docs::{self, Stamp, Stamps, TemplateDoc, path_key};
@@ -183,6 +184,8 @@ pub(crate) struct Shell {
     pub(crate) last_diagnostics: Mutex<Option<PathBuf>>,
     /// 正在跑的任务进程（批量生成、拆分、打印）。
     pub(crate) jobs: Jobs,
+    /// 按表格批量生成时用户选的表格文件（[`crate::table_files`]）。
+    pub(crate) tables: TableFiles,
     /// 打印、导出图片时放页面快照的临时目录（[`crate::printing`]）。
     pub(crate) print_spool: PrintSpool,
     /// 有打开密码的文档：等着输的，开着的记着的密码（[`crate::password`]）。
@@ -737,6 +740,8 @@ fn forwardable(name: &str) -> bool {
         || name == method::TEMPLATE_INSPECT
         || name == method::PAGE_EXTRACT
         || name == method::BATCH_PREPARE
+        || name == method::BATCH_CHECK_TABLE
+        || name == method::BATCH_PREPARE_TABLE
         || name == method::PRINT_PREVIEW
         || name == method::PRINT_CHECK
         || name == method::PRINT_CALIBRATION
@@ -2008,6 +2013,7 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
         log_dir: Some(log_dir),
         last_diagnostics: Mutex::new(None),
         jobs: Jobs::default(),
+        tables: TableFiles::default(),
         print_spool,
         passwords: Passwords::default(),
         held: HeldList::new(&recovery_dir),
@@ -2061,6 +2067,9 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
             overlay_base_page,
             overlay_create,
             batch_serial,
+            table_files::batch_table_pick,
+            table_files::batch_table_check,
+            table_files::batch_table,
             split_grid,
             printers_list,
             printer_capabilities,
@@ -2217,6 +2226,8 @@ mod tests {
             "template.inspect",
             "page.extract",
             "batch.prepare",
+            "batch.checkTable",
+            "batch.prepareTable",
             "print.preview",
             "print.check",
             "print.calibration",
@@ -2458,5 +2469,55 @@ mod tests {
         ] {
             assert_eq!(parse_tile_path(bad), None, "{bad}");
         }
+    }
+
+    /// 一个命令要登记三处，真程序里才调得通：这个文件里的 `generate_handler!`、`build.rs` 的命令清单、
+    /// `capabilities/main-window.json` 的授权。少一处，界面调它时才报“not allowed by ACL”，编译、单元测试、类型检查都
+    /// 看不出来（按表格批量生成的三个命令就这样漏过一次）。三处的名字要一样、先后也一样。
+    #[test]
+    fn every_command_is_listed_in_the_build_script_and_allowed_for_the_main_window() {
+        // 拼出来的：免得搜到这一行自己
+        let opening = concat!("generate_", "handler![");
+        let handlers = include_str!("app.rs")
+            .split_once(opening)
+            .and_then(|(_, rest)| rest.split_once("])"))
+            .map(|(list, _)| list)
+            .expect("app.rs 里有命令清单");
+        let handlers: Vec<&str> = handlers
+            .split(',')
+            .map(|path| path.rsplit("::").next().unwrap_or(path).trim())
+            .filter(|name| !name.is_empty())
+            .collect();
+        assert!(handlers.len() > 70, "{handlers:?}");
+
+        let listed = include_str!("../build.rs")
+            .split_once(".commands(&[")
+            .and_then(|(_, rest)| rest.split_once(']'))
+            .map(|(list, _)| list)
+            .expect("build.rs 里有命令清单");
+        let listed: Vec<&str> = listed
+            .split(',')
+            .map(|name| name.trim().trim_matches('"'))
+            .filter(|name| !name.is_empty())
+            .collect();
+        assert_eq!(
+            listed, handlers,
+            "build.rs 的命令清单和 generate_handler! 对不上"
+        );
+
+        let capability: Value =
+            serde_json::from_str(include_str!("../capabilities/main-window.json")).unwrap();
+        let allowed: Vec<String> = capability["permissions"]
+            .as_array()
+            .expect("permissions 是数组")
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(|permission| permission.strip_prefix("allow-"))
+            .map(|name| name.replace('-', "_"))
+            .collect();
+        assert_eq!(
+            allowed, handlers,
+            "main-window.json 的授权和 generate_handler! 对不上"
+        );
     }
 }

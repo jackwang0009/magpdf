@@ -193,6 +193,11 @@ error_codes! {
     CompTooNew = 5002, "E_COMP_TOO_NEW", "这个组件是用更新版本的 MagPDF 做的，需要更新软件才能修改";
     /// 主进程的印章库命令用：设了密码的印章没给密码，或者密码不对。
     SealPassword = 5003, "E_SEAL_PASSWORD", "印章密码错误";
+    /// 《接口协议》第 8 节里还没有这个码：表格读不了（太大、有密码、不是表格……），`message` 是给用户看的原因。
+    TableUnreadable = 5004, "E_TABLE_UNREADABLE", "这份表格读不了";
+    /// 《接口协议》第 8 节里还没有这个码：主进程的按表格批量生成命令用——不认识界面拿来的表格编号（程序重启过，
+    /// 或者选过的表格太多、早先的已经不记了），界面要回到没选表格的样子。
+    TableGone = 5005, "E_TABLE_GONE", "请重新选择表格";
     // 6xxx 是打印（《接口协议》第 8 节）：主进程的打印命令用，任务进程里的失败走 `job.failed`
     PrinterNotFound = 6001, "E_PRINTER_NOT_FOUND", "打印机不存在或离线";
     PrintFailed = 6002, "E_PRINT_FAILED", "打印失败";
@@ -365,6 +370,12 @@ names! {
         BATCH_CHECK = "batch.check";
         /// 主进程用：再检查一遍，通过了就把文档现在的样子写成任务进程读的模板（《接口协议》6.12）。
         BATCH_PREPARE = "batch.prepare";
+        /// 主进程用：读表格，按它逐行检查、预览（方案 11.7），参数见 [`BatchTableCheckParams`]，返回
+        /// [`BatchTableResult`]。只读。
+        BATCH_CHECK_TABLE = "batch.checkTable";
+        /// 主进程用：再检查一遍，通过了就把模板和要生成的每一行写成任务进程读的文件，参数见
+        /// [`BatchTablePrepareParams`]，返回 `{pages, labels}`。
+        BATCH_PREPARE_TABLE = "batch.prepareTable";
         /// 按页面上的空白带推断拆分的网格（《接口协议》6.12）。只读。
         SPLIT_DETECT = "split.detect";
         /// 主进程用：把一页按打印设置排在纸上渲染出来（《接口协议》6.12），参数见 [`PrintLayoutPreviewParams`]。
@@ -3427,6 +3438,9 @@ pub struct BatchCheckResult {
     /// 检查不通过的，按序号，最多 100 条；`problemCount` 是总条数。
     pub problems: Vec<BatchProblem>,
     pub problem_count: u32,
+    /// 模板里写的列名占位符（`{PO号}`，照模板里的写法，不带花括号，各说一次）。不是空的时按序号生成不了，要
+    /// 按表格生成。
+    pub placeholders: Vec<String>,
 }
 
 /// `batch.prepare` 的参数（只有主进程能调）：`path` 是任务进程要读的模板写到哪里。
@@ -3438,6 +3452,226 @@ pub struct BatchPrepareParams {
     pub total: u32,
     pub start: u64,
     pub step: u64,
+}
+
+// ---- 按表格批量生成（方案 11.7）----
+
+/// 表格是哪种文件。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum TableFormat {
+    Xlsx,
+    Xls,
+    /// 分隔符文本（csv、tsv）。
+    Text,
+}
+
+/// 表格的一列。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct TableColumn {
+    /// 表头那一格的字；空的是没有表头的列（用不了）。
+    pub name: String,
+    /// 列的字母（A、B … AA）。
+    pub letter: String,
+}
+
+/// 读到的表格是什么样。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct TableInfo {
+    pub format: TableFormat,
+    /// 看得见的工作表，按表格里的先后；分隔符文本是一个空名字。
+    pub sheets: Vec<String>,
+    /// 读的是哪一个。
+    pub sheet: String,
+    /// 表头在第几行（表格里的行号，从 1 数）。
+    pub header_row: u32,
+    pub columns: Vec<TableColumn>,
+    /// 数据行有几行（整行空的不算；没算 `firstRow`、`lastRow` 的限制）。
+    pub rows: u32,
+    /// 最后一个数据行的行号；没有数据行时是表头的行号。
+    pub last_row: u32,
+    /// 数据行超过上限，后面的没读（这时不能生成）。
+    pub truncated: bool,
+    /// 分隔符文本里有认不出来的字（多半是编码不对）。
+    pub garbled: bool,
+}
+
+/// 序号怎么编（选了件数列才有区别）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum BatchNumbering {
+    /// 全票连续：一路数下去，`{N}` 是总张数。
+    #[default]
+    Continuous,
+    /// 每行重新编号：每一行从起始值数起，`{N}` 是这一行的张数。
+    PerRow,
+}
+
+/// 按表格批量生成怎么做（对话框里选的）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BatchTableOptions {
+    /// 读哪个工作表；不给时取第一个有内容的。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub sheet: Option<String>,
+    /// 表头在第几行（表格里的行号，从 1 数）；不给时引擎自己找。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub header_row: Option<u32>,
+    /// 只生成行号不小于它的行；不给时从表头下面一行起。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub first_row: Option<u32>,
+    /// 只生成行号不大于它的行（底下的合计、签字栏不要）；不给时到最后一行。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_row: Option<u32>,
+    /// 件数列的字母（[`TableColumn::letter`]）：一行生成这么多张。不给时每行一张。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub quantity: Option<String>,
+    #[serde(default)]
+    pub numbering: BatchNumbering,
+    /// 起始值、步长；不给时按模板里第一个序号组件的参数（没有时都是 1）。范围和序号组件的参数一样。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub start: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub step: Option<u64>,
+    /// 跳过有问题的行，只生成其余的。
+    #[serde(default)]
+    pub skip: bool,
+}
+
+/// 模板里写的一个列名占位符，和它对上了表格的哪一列。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BatchPlaceholder {
+    /// 照模板里的写法，不带花括号。
+    pub name: String,
+    /// 对上的那一列的字母；表格里没有这一列时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub column: Option<String>,
+}
+
+/// 预览的一行：表格里的行号、这一张的序号，和每个随行变的组件写出来的文字（顺序同 `columns`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BatchTablePreviewRow {
+    pub row: u32,
+    pub n: u64,
+    pub values: Vec<String>,
+}
+
+/// 检查不通过的一处。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BatchTableProblem {
+    /// 表格里的行号。省略的是跳不过去的问题（模板里写的列表格里没有、超过张数上限……）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub row: Option<u32>,
+    /// 这一张的序号；整行的问题（件数读不出来）时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub n: Option<u64>,
+    /// 哪个组件（模板不止一页时带着页号）；不是组件的问题时是空的。
+    pub component: String,
+    pub message: String,
+}
+
+/// `batch.checkTable` 的返回值。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BatchTableResult {
+    pub table: TableInfo,
+    /// 用的起始值、步长。
+    pub start: u64,
+    pub step: u64,
+    /// 模板有几页；每一张是这么多页。
+    pub pages: u32,
+    /// 模板里写的列名占位符，各对上了哪一列。
+    pub placeholders: Vec<BatchPlaceholder>,
+    /// 随行、随序号变的组件（预览的列）；空的说明每一张都一样。
+    pub columns: Vec<String>,
+    /// 要生成几张，来自几行。
+    pub labels: u32,
+    pub rows: u32,
+    /// 跳过了几行、少生成几张（没勾跳过时都是 0）。
+    pub skipped_rows: u32,
+    pub skipped_labels: u32,
+    /// 要生成的前 3 张和最后一张。
+    pub preview: Vec<BatchTablePreviewRow>,
+    /// 检查不通过的：跳不过去的在前，其余按行号，最多 100 条；`problemCount` 是总条数。
+    pub problems: Vec<BatchTableProblem>,
+    pub problem_count: u32,
+    /// 现在能不能生成：没有跳不过去的问题，一行的问题要么没有、要么勾了跳过，而且至少有一张。
+    pub ready: bool,
+    /// 只提醒、不挡的话（没算进来的合计行、用到的列里有空的格子、有重名的列、件数列里有合并的格子……），直接
+    /// 给用户看。
+    pub notes: Vec<String>,
+}
+
+/// `batch.checkTable` 的参数（只有主进程能调）：`table` 是用户在主进程的对话框里选的表格文件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchTableCheckParams {
+    pub doc_id: u32,
+    pub table: String,
+    #[serde(default)]
+    pub options: BatchTableOptions,
+}
+
+/// `batch.prepareTable` 的参数（只有主进程能调）：`path` 是任务进程要读的模板写到哪里，`data` 是要生成的每一行
+/// （[`BatchTableData`]，JSON）写到哪里。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchTablePrepareParams {
+    pub doc_id: u32,
+    pub table: String,
+    #[serde(default)]
+    pub options: BatchTableOptions,
+    pub path: String,
+    pub data: String,
+}
+
+/// 任务进程照着生成的东西（`batch.prepareTable` 写的 JSON）：已经按选项算好、跳过了该跳过的行。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchTableData {
+    /// 序号的起始值，序号组件记的是它（开头几行被跳过时，第一张的序号比它大）。
+    pub start: u64,
+    /// 一行里相邻两张的序号差多少。
+    pub step: u64,
+    pub rows: Vec<BatchTableDataRow>,
+}
+
+/// 表格的一行要生成的几张：序号是 `first`、`first + step`……，共 `copies` 张。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchTableDataRow {
+    /// 表格里的行号（报错时说）。
+    pub row: u32,
+    pub first: u64,
+    pub copies: u32,
+    /// 这几张的 `{N}`。
+    pub total: u64,
+    /// 模板用到的各列的字：键是归一过的列名（`magpdf_components::template::column_key`）。
+    pub values: std::collections::BTreeMap<String, String>,
 }
 
 /// 页边距（pt），按页面显示的方向（按网格拆分，《货代业务规则》2.5）。
@@ -3504,6 +3738,14 @@ pub enum JobSpec {
         total: u32,
         start: u64,
         step: u64,
+    },
+    /// 按表格批量生成：读 `source`（模板）和 `data`（[`BatchTableData`]），都是 `batch.prepareTable` 写的，结果写到
+    /// `output`。
+    #[serde(rename_all = "camelCase")]
+    BatchTable {
+        source: String,
+        data: String,
+        output: String,
     },
     /// 按网格拆分：读 `source`（`page.extract` 写的那几页），结果写到 `output`。
     #[serde(rename_all = "camelCase")]
@@ -3581,6 +3823,8 @@ pub enum JobLine {
 #[ts(export)]
 pub enum JobKind {
     BatchSerial,
+    /// 按表格批量生成；进度、结果和按序号的一样。
+    BatchTable,
     SplitGrid,
     Print,
     /// 导出为图片；`job.done` 的 `pages` 是写好了几张图。
@@ -4126,6 +4370,11 @@ pub struct PrintCheck {
     pub paper: [f32; 2],
     /// 页面落在纸上的位置（和 [`PrintPreview::placement`] 一样）。
     pub placement: [f32; 4],
+    /// 这一页要打出来的组件里写着的列名占位符（`{箱号}`；照写法，不带花括号，归一以后一样的只说一次）。不是空的
+    /// 说明这一页是按表格批量生成的模板：条码画的是示例，直接打印出来不是表格里的内容。没有时省略。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<String>>", optional)]
+    pub placeholders: Vec<String>,
 }
 
 // ---- 选中条码的检查结果、原有编号的检查（方案 11.3–11.5）----

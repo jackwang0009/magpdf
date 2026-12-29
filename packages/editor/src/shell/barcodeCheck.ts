@@ -21,13 +21,33 @@ export const AUTO_CHECK_MAX_PAGES = 200;
 /** 问题清单里一行最多显示条码内容的多少个字符；完整的内容放在 `title` 里。 */
 export const SHOWN_TEXT_CHARS = 24;
 
-/** 一页的检查结果：查成了是这一页上找到的全部条码（没问题的也在里面），没查成是原因。 */
+/** 模板页那一行最多写几个列名，多的写成“等 N 个”。 */
+export const SHOWN_NAMES = 5;
+
+/**
+ * 一页的检查结果：查成了是这一页上找到的全部条码（没问题的也在里面）和组件里写着的列名占位符，没查成是原因。
+ */
 export type PageCheck =
-  | { readonly ok: true; readonly page: number; readonly barcodes: readonly CheckedBarcode[] }
+  | {
+      readonly ok: true;
+      readonly page: number;
+      readonly barcodes: readonly CheckedBarcode[];
+      /** 组件里写着的列名（照写法）；不是空的说明这一页是还没换内容的模板 */
+      readonly placeholders: readonly string[];
+    }
   | { readonly ok: false; readonly page: number; readonly reason: string };
 
-/** 问题清单里的一条：一个有问题的条码，或者一页没检查成。`key` 在一次检查的结果里不重复。 */
+/** 问题清单里的一条：一页还没换内容的模板、一个有问题的条码，或者一页没检查成。`key` 在一次检查的结果里不重复。 */
 export type BarcodeIssue =
+  | {
+      readonly kind: 'template';
+      readonly key: string;
+      readonly page: number;
+      /** 列名（照写法，不带花括号） */
+      readonly names: readonly string[];
+      /** 这一页上有没有条码：有的话说一声写了列名的条码画的是示例 */
+      readonly withBarcodes: boolean;
+    }
   | {
       readonly kind: 'barcode';
       readonly key: string;
@@ -42,7 +62,7 @@ export type BarcodeIssue =
     };
 
 export interface CheckSummary {
-  /** 问题清单：按查的先后，一页里按引擎给的先后（从上到下、从左到右） */
+  /** 问题清单：按查的先后，一页里模板那一条在前，条码按引擎给的先后（从上到下、从左到右） */
   readonly issues: readonly BarcodeIssue[];
   /** 一共找到多少个条码（没检查成的页不算） */
   readonly barcodes: number;
@@ -50,6 +70,8 @@ export interface CheckSummary {
   readonly problems: number;
   /** 没检查成的页数 */
   readonly failedPages: number;
+  /** 还没换内容的模板页数 */
+  readonly templatePages: number;
 }
 
 /** 一次检查跑到哪里了。 */
@@ -103,7 +125,8 @@ export function startBarcodeCheck(
       let result: PageCheck;
       try {
         const found = await checkPage(page);
-        result = { ok: true, page, barcodes: found.barcodes };
+        const placeholders = found.placeholders ?? [];
+        result = { ok: true, page, barcodes: found.barcodes, placeholders };
       } catch (error) {
         result = { ok: false, page, reason: describeError(error) || t.barcodeCheck.unknownReason };
       }
@@ -121,12 +144,13 @@ export function startBarcodeCheck(
   };
 }
 
-/** 把各页的结果整理成问题清单，并数出一共找到多少个条码、多少个有问题、几页没检查成。 */
+/** 把各页的结果整理成问题清单，并数出一共找到多少个条码、多少个有问题、几页没检查成、几页是模板。 */
 export function summarizeChecks(results: readonly PageCheck[]): CheckSummary {
   const issues: BarcodeIssue[] = [];
   let barcodes = 0;
   let problems = 0;
   let failedPages = 0;
+  let templatePages = 0;
   for (const result of results) {
     if (!result.ok) {
       failedPages++;
@@ -138,6 +162,16 @@ export function summarizeChecks(results: readonly PageCheck[]): CheckSummary {
       });
       continue;
     }
+    if (result.placeholders.length > 0) {
+      templatePages++;
+      issues.push({
+        kind: 'template',
+        key: `${result.page}:template`,
+        page: result.page,
+        names: result.placeholders,
+        withBarcodes: result.barcodes.length > 0,
+      });
+    }
     result.barcodes.forEach((barcode, index) => {
       barcodes++;
       if (barcode.problems.length === 0) return;
@@ -145,7 +179,7 @@ export function summarizeChecks(results: readonly PageCheck[]): CheckSummary {
       issues.push({ kind: 'barcode', key: `${result.page}:${index}`, page: result.page, barcode });
     });
   }
-  return { issues, barcodes, problems, failedPages };
+  return { issues, barcodes, problems, failedPages, templatePages };
 }
 
 /**
@@ -233,13 +267,33 @@ export function isReadError(problem: BarcodeReadProblem): boolean {
 /** 清单里一行的各部分之间的空隙：全角空格 */
 const GAP = '\u3000';
 
+/** 模板页那一行的说明：哪些列名还没换（多于 {@link SHOWN_NAMES} 个时写前几个加“等 N 个”）、怎样打成品。 */
+export function templateDetail(issue: Extract<BarcodeIssue, { kind: 'template' }>): string {
+  const { names, withBarcodes } = issue;
+  const listed = names
+    .slice(0, SHOWN_NAMES)
+    .map((name) => `{${name}}`)
+    .join('、');
+  const { templateDetail: all, templateDetailMore: more, templateSample } = t.barcodeCheck;
+  return format(names.length > SHOWN_NAMES ? more : all, {
+    names: listed,
+    n: names.length,
+    sample: withBarcodes ? templateSample : '',
+  });
+}
+
 /**
  * 清单里一行完整的一句话：页码、码制、“内容”（最多 24 个字符）、原因，之间隔一个全角空格；没检查成的页是“第 3 页
- * 没有检查成：原因”。清单里一行是分两层画的，读屏软件读的是这一句（行按钮的 `aria-label`）。
+ * 没有检查成：原因”，模板页是“第 3 页是还没换内容的模板：说明”。清单里一行是分两层画的，读屏软件读的是这一句
+ * （行按钮的 `aria-label`）。
  */
 export function issueLabel(issue: BarcodeIssue): string {
   if (issue.kind === 'failed') {
     return format(t.barcodeCheck.pageFailed, { n: issue.page + 1, reason: issue.reason });
+  }
+  if (issue.kind === 'template') {
+    const detail = templateDetail(issue);
+    return format(t.barcodeCheck.templatePage, { n: issue.page + 1, detail });
   }
   const parts = [pageText(issue.page), symbologyName(issue.barcode.symbology)];
   if (issue.barcode.text) {
@@ -250,18 +304,19 @@ export function issueLabel(issue: BarcodeIssue): string {
 }
 
 /**
- * 有几个条码可能扫不出、几页没检查成，写成一句：“有 2 个条码可能扫不出”“有 1 页没有检查成”“有 2 个条码可能扫不出，
- * 另有 1 页没有检查成”。都没有时是空的。
+ * 几页是还没换内容的模板、几个条码可能扫不出、几页没检查成，按这个先后写成一句，第一类写“有 …”，后面的写
+ * “另有 …”：“有 1 页是还没换内容的模板，另有 2 个条码可能扫不出”。都没有时是空的。
  */
 export function describeIssues(summary: CheckSummary): string {
   const parts: string[] = [];
-  if (summary.problems > 0) {
-    parts.push(format(t.barcodeCheck.someProblems, { n: summary.problems }));
+  if (summary.templatePages > 0) {
+    parts.push(format(t.barcodeCheck.someTemplates, { n: summary.templatePages }));
   }
-  if (summary.failedPages > 0) {
-    const template = parts.length > 0 ? t.barcodeCheck.alsoFailed : t.barcodeCheck.someFailed;
-    parts.push(format(template, { n: summary.failedPages }));
-  }
+  const add = (n: number, first: string, also: string) => {
+    if (n > 0) parts.push(format(parts.length > 0 ? also : first, { n }));
+  };
+  add(summary.problems, t.barcodeCheck.someProblems, t.barcodeCheck.alsoProblems);
+  add(summary.failedPages, t.barcodeCheck.someFailed, t.barcodeCheck.alsoFailed);
   return parts.join(t.barcodeCheck.comma);
 }
 

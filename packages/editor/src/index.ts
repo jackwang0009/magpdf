@@ -107,6 +107,7 @@ export type {
   HostNotice,
   PasswordHost,
   PasswordRequest,
+  PickedTable,
   PrinterMemoryHost,
   PrinterRecord,
   RecentDocument,

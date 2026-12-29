@@ -1176,16 +1176,20 @@
       }
     },
     {
-      "name": "序号格式里写了不认识的占位符",
+      "name": "序号格式里可以写列名",
       "kind": "serial",
       "values": {
         "content": "{PO号}-{n}",
         "size": 12
       },
-      "problem": {
-        "key": "content",
-        "message": "格式里的 {PO号} 不是占位符：只能用 {n}、{N}，花括号本身写成 {{、}}"
-      }
+      "problem": null,
+      "advice": [
+        {
+          "key": "content",
+          "level": "note",
+          "message": "批量生成时，{PO号} 换成表格里这一列的内容"
+        }
+      ]
     },
     {
       "name": "序号格式里有落单的花括号",
@@ -1297,15 +1301,15 @@
       "problem": null
     },
     {
-      "name": "Code 128 的内容里写错占位符",
+      "name": "Code 128 的内容里占位符写错",
       "kind": "code128",
       "values": {
-        "content": "BOX{m}",
+        "content": "BOX{ n}",
         "size": 36
       },
       "problem": {
         "key": "content",
-        "message": "内容里的 {m} 不是占位符：只能用 {n}、{N}，花括号本身写成 {{、}}"
+        "message": "内容里的 { n} 写得不对：花括号里写 n、N（序号，两边不加空格）或者表格的列名；花括号本身写成 {{、}}"
       }
     },
     {
@@ -1317,7 +1321,7 @@
       },
       "problem": {
         "key": "content",
-        "message": "内容里的 {\"box\": 1} 不是占位符：只能用 {n}、{N}，花括号本身写成 {{、}}"
+        "message": "内容里的 {\"box\": 1} 写得不对：花括号里写 n、N（序号，两边不加空格）或者表格的列名；花括号本身写成 {{、}}"
       }
     },
     {
@@ -1328,6 +1332,34 @@
         "size": 1.4173
       },
       "problem": null
+    },
+    {
+      "name": "花括号里的引号前面有空白也是 JSON，写错",
+      "kind": "qr",
+      "values": {
+        "content": "{ \"a\": 1 }",
+        "size": 1.4173
+      },
+      "problem": {
+        "key": "content",
+        "message": "内容里的 { \"a\": 1 } 写得不对：花括号里写 n、N（序号，两边不加空格）或者表格的列名；花括号本身写成 {{、}}"
+      }
+    },
+    {
+      "name": "引号不在开头的是列名",
+      "kind": "qr",
+      "values": {
+        "content": "{尺寸\"}",
+        "size": 1.4173
+      },
+      "problem": null,
+      "advice": [
+        {
+          "key": "content",
+          "level": "note",
+          "message": "批量生成时，{尺寸\"} 换成表格里这一列的内容；这里画的是示例"
+        }
+      ]
     },
     {
       "name": "文本里单独一个右花括号",
@@ -1719,6 +1751,406 @@
       "problem": {
         "key": "extra.pdf417Ec",
         "message": "纠错级别只能是 自动、0、1、2、3、4、5、6、7、8"
+      }
+    },
+    {
+      "name": "文本里写列名",
+      "kind": "text",
+      "values": {
+        "content": "PO: {PO号}",
+        "size": 12
+      },
+      "problem": null,
+      "advice": [
+        {
+          "key": "content",
+          "level": "note",
+          "message": "批量生成时，{PO号} 换成表格里这一列的内容"
+        }
+      ]
+    },
+    {
+      "name": "几个列名按出现的先后都列出来，对得上同一列的只说一次",
+      "kind": "text",
+      "values": {
+        "content": "{PO号} / {货号} / {po 号} / {ＰＯ号}",
+        "size": 12
+      },
+      "problem": null,
+      "advice": [
+        {
+          "key": "content",
+          "level": "note",
+          "message": "批量生成时，{PO号}、{货号} 换成表格里这一列的内容"
+        }
+      ]
+    },
+    {
+      "name": "列名两头的空白不算",
+      "kind": "text",
+      "values": {
+        "content": "{ 箱号　}",
+        "size": 12
+      },
+      "problem": null,
+      "advice": [
+        {
+          "key": "content",
+          "level": "note",
+          "message": "批量生成时，{箱号} 换成表格里这一列的内容"
+        }
+      ]
+    },
+    {
+      "name": "列名里可以有空格和标点",
+      "kind": "text",
+      "values": {
+        "content": "{PO 号（外箱）}",
+        "size": 12
+      },
+      "problem": null,
+      "advice": [
+        {
+          "key": "content",
+          "level": "note",
+          "message": "批量生成时，{PO 号（外箱）} 换成表格里这一列的内容"
+        }
+      ]
+    },
+    {
+      "name": "序号和列名写在一起",
+      "kind": "text",
+      "values": {
+        "content": "{n}/{N} {箱号} {{原样}}",
+        "size": 12
+      },
+      "problem": null,
+      "advice": [
+        {
+          "key": "content",
+          "level": "note",
+          "message": "批量生成时，{箱号} 换成表格里这一列的内容"
+        }
+      ]
+    },
+    {
+      "name": "花括号里只有空格是写错",
+      "kind": "text",
+      "values": {
+        "content": "A { } B",
+        "size": 12
+      },
+      "problem": {
+        "key": "content",
+        "message": "内容里的 { } 写得不对：花括号里写 n、N（序号，两边不加空格）或者表格的列名；花括号本身写成 {{、}}"
+      }
+    },
+    {
+      "name": "花括号里只有全角空格也是写错",
+      "kind": "text",
+      "values": {
+        "content": "{　}",
+        "size": 12
+      },
+      "problem": {
+        "key": "content",
+        "message": "内容里的 {　} 写得不对：花括号里写 n、N（序号，两边不加空格）或者表格的列名；花括号本身写成 {{、}}"
+      }
+    },
+    {
+      "name": "空的花括号是写错",
+      "kind": "text",
+      "values": {
+        "content": "{}",
+        "size": 12
+      },
+      "problem": {
+        "key": "content",
+        "message": "内容里的 {} 写得不对：花括号里写 n、N（序号，两边不加空格）或者表格的列名；花括号本身写成 {{、}}"
+      }
+    },
+    {
+      "name": "{N } 两边带空格是写错",
+      "kind": "serial",
+      "values": {
+        "content": "{n}/{N }",
+        "size": 12
+      },
+      "problem": {
+        "key": "content",
+        "message": "格式里的 {N } 写得不对：花括号里写 n、N（序号，两边不加空格）或者表格的列名；花括号本身写成 {{、}}"
+      }
+    },
+    {
+      "name": "列名少写右花括号",
+      "kind": "text",
+      "values": {
+        "content": "{PO号",
+        "size": 12
+      },
+      "problem": {
+        "key": "content",
+        "message": "内容里有落单的花括号，花括号本身写成 {{、}}"
+      }
+    },
+    {
+      "name": "花括号里不能再有花括号",
+      "kind": "text",
+      "values": {
+        "content": "{PO{号}",
+        "size": 12
+      },
+      "problem": {
+        "key": "content",
+        "message": "内容里有落单的花括号，花括号本身写成 {{、}}"
+      }
+    },
+    {
+      "name": "Code 128 里写中文列名不报字符集，提示画的是示例",
+      "kind": "code128",
+      "values": {
+        "content": "{箱号}",
+        "size": 36
+      },
+      "problem": null,
+      "advice": [
+        {
+          "key": "content",
+          "level": "note",
+          "message": "批量生成时，{箱号} 换成表格里这一列的内容；这里画的是示例"
+        }
+      ]
+    },
+    {
+      "name": "Code 128 固定的英文和列名写在一起",
+      "kind": "code128",
+      "values": {
+        "content": "BOX-{箱号}-{n}",
+        "size": 36
+      },
+      "problem": null,
+      "advice": [
+        {
+          "key": "content",
+          "level": "note",
+          "message": "批量生成时，{箱号} 换成表格里这一列的内容；这里画的是示例"
+        }
+      ]
+    },
+    {
+      "name": "Code 128 里固定的中文照样报字符集",
+      "kind": "code128",
+      "values": {
+        "content": "箱{箱号}",
+        "size": 36
+      },
+      "problem": {
+        "key": "content",
+        "message": "内容只能是英文字母、数字和常见符号（ASCII 32–126）"
+      }
+    },
+    {
+      "name": "QR 码里写几个列名",
+      "kind": "qr",
+      "values": {
+        "content": "{箱号}|{PO号}",
+        "size": 1.4173
+      },
+      "problem": null,
+      "advice": [
+        {
+          "key": "content",
+          "level": "note",
+          "message": "批量生成时，{箱号}、{PO号} 换成表格里这一列的内容；这里画的是示例"
+        }
+      ]
+    },
+    {
+      "name": "写两遍的花括号里面套着列名",
+      "kind": "qr",
+      "values": {
+        "content": "{{{箱号}}}",
+        "size": 1.4173
+      },
+      "problem": null,
+      "advice": [
+        {
+          "key": "content",
+          "level": "note",
+          "message": "批量生成时，{箱号} 换成表格里这一列的内容；这里画的是示例"
+        }
+      ]
+    },
+    {
+      "name": "EAN-13 里写列名不查格式",
+      "kind": "ean13",
+      "values": {
+        "content": "{条码}",
+        "size": 64.7716535433071
+      },
+      "problem": null,
+      "advice": [
+        {
+          "key": "content",
+          "level": "note",
+          "message": "批量生成时，{条码} 换成表格里这一列的内容；这里画的是示例"
+        },
+        {
+          "key": "extra.moduleWidth",
+          "level": "note",
+          "message": "按 203 dpi 的打印机取整，模块宽度实际是 0.3754 mm（3 个点）"
+        }
+      ]
+    },
+    {
+      "name": "EAN-13 固定的数字加列名也不查格式和校验位",
+      "kind": "ean13",
+      "values": {
+        "content": "690{货号}",
+        "size": 64.7716535433071,
+        "extra": {
+          "printerDpi": "none"
+        }
+      },
+      "problem": null,
+      "advice": [
+        {
+          "key": "content",
+          "level": "note",
+          "message": "批量生成时，{货号} 换成表格里这一列的内容；这里画的是示例"
+        }
+      ]
+    },
+    {
+      "name": "UPC-A 里写列名",
+      "kind": "upca",
+      "values": {
+        "content": "{UPC}",
+        "size": 64.7716535433071,
+        "extra": {
+          "printerDpi": "none"
+        }
+      },
+      "problem": null,
+      "advice": [
+        {
+          "key": "content",
+          "level": "note",
+          "message": "批量生成时，{UPC} 换成表格里这一列的内容；这里画的是示例"
+        }
+      ]
+    },
+    {
+      "name": "ITF-14 里写列名",
+      "kind": "itf14",
+      "values": {
+        "content": "{箱码}",
+        "size": 90.70866141732284,
+        "extra": {
+          "printerDpi": "none"
+        }
+      },
+      "problem": null,
+      "advice": [
+        {
+          "key": "content",
+          "level": "note",
+          "message": "批量生成时，{箱码} 换成表格里这一列的内容；这里画的是示例"
+        }
+      ]
+    },
+    {
+      "name": "GS1-128 里写列名不查 GS1 格式",
+      "kind": "gs1128",
+      "values": {
+        "content": "(00){SSCC}",
+        "size": 90.70866141732284,
+        "extra": {
+          "printerDpi": "none"
+        }
+      },
+      "problem": null,
+      "advice": [
+        {
+          "key": "content",
+          "level": "note",
+          "message": "批量生成时，{SSCC} 换成表格里这一列的内容；这里画的是示例"
+        }
+      ]
+    },
+    {
+      "name": "Code 39 里写小写字母和列名",
+      "kind": "code39",
+      "values": {
+        "content": "sku {货号}",
+        "size": 34.01574803149607,
+        "extra": {
+          "printerDpi": "none"
+        }
+      },
+      "problem": null,
+      "advice": [
+        {
+          "key": "content",
+          "level": "note",
+          "message": "批量生成时，{货号} 换成表格里这一列的内容；这里画的是示例"
+        }
+      ]
+    },
+    {
+      "name": "Data Matrix 打开 GS1 模式、写列名时不查 GS1 格式",
+      "kind": "datamatrix",
+      "values": {
+        "content": "(01){GTIN}",
+        "size": 1.4173228346456692,
+        "extra": {
+          "gs1": true,
+          "printerDpi": "none"
+        }
+      },
+      "problem": null,
+      "advice": [
+        {
+          "key": "content",
+          "level": "note",
+          "message": "批量生成时，{GTIN} 换成表格里这一列的内容；这里画的是示例"
+        }
+      ]
+    },
+    {
+      "name": "序号格式里只有列名、没有 {n}",
+      "kind": "serial",
+      "values": {
+        "content": "{PO号}",
+        "size": 12
+      },
+      "problem": {
+        "key": "content",
+        "message": "格式里要有 {n}"
+      }
+    },
+    {
+      "name": "列名占位符的字数按模板本身算",
+      "kind": "ean13",
+      "values": {
+        "content": "{Barcode Number}",
+        "size": 64.7716535433071
+      },
+      "problem": {
+        "key": "content",
+        "message": "内容最多 13 个字"
+      }
+    },
+    {
+      "name": "Code 128 里写列名时字数上限照旧",
+      "kind": "code128",
+      "values": {
+        "content": "{AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA}",
+        "size": 36
+      },
+      "problem": {
+        "key": "content",
+        "message": "内容最多 48 个字"
       }
     }
   ]

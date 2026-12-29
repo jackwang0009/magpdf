@@ -11,9 +11,11 @@
 //! 原型的限制：
 //! - 一个组件对应一个对象。日期是文字对象，Code 128 是路径，文本、QR 码、勾选框、文字章、序号、货代编号、
 //!   大写数量与金额和 Zint 编码的条码是矢量 Form。
-//! - 文本、Code 128、QR 码、GS1-128、Code 39、Data Matrix、PDF417 的内容和序号的格式可以写占位符 `{n}`、`{N}`（《组件参数定义》2.3）：标记内容里存的是
-//!   写的样子，画出来的是换过的；编辑时按这一页的序号组件换（[`crate::serial_component::page_vars`]），批量生成时
-//!   按每一张的序号换（[`crate::batch`]）。
+//! - 文本、序号的格式和条码一类（Code 128、QR 码、GS1-128、Code 39、EAN-13、UPC-A、ITF-14、Data Matrix、PDF417）
+//!   的内容可以写占位符（《组件参数定义》2.3）：`{n}`、`{N}`，和表格的列名 `{列名}`。标记内容里存的是写的样子，画
+//!   出来的是换过的。`{n}`、`{N}` 编辑时按这一页的序号组件换（[`crate::serial_component::page_vars`]），批量生成
+//!   时按每一张的序号换（[`crate::batch`]）；`{列名}` 按表格批量生成时换成那一行的字，编辑时文本、序号照样写
+//!   出来（`{PO号}`），条码画这种组件默认内容的示例。
 //! - 后加的组件特有的参数在 `extra` 里（[`ComponentSpec::extra`]），标记内容里每一项存成 `extra.键`。
 //! - 文本加了框（`extra.boxWidth`）时按框换行、缩小字号，标记内容里另记框在 Form 里的位置、实际用的字号这些
 //!   （[`BoxMarks`]）；没有框时框的几项参数不记，生成的东西和有框以前一样。
@@ -465,6 +467,29 @@ impl ComponentSpec {
             && template::has_placeholders(&self.content)
     }
 
+    /// 内容里有没有列名占位符（`{PO号}`）：有的话只能按表格批量生成，每一行不一样。序号组件也算。
+    pub fn uses_columns(&self) -> bool {
+        self.content_is_template() && template::has_columns(&self.content)
+    }
+
+    /// 条码一类写了列名、又没有表格时画的示例：这种组件默认的内容。GS1 模式的 Data Matrix 要 GS1 数据，用
+    /// GS1-128 默认的。
+    fn sample_content(&self) -> &'static str {
+        let def = if self.kind == ComponentKind::DataMatrix && self.extra_bool("gs1") {
+            &params::GS1_128
+        } else {
+            self.kind.def()
+        };
+        def.text_default("content").unwrap_or_default()
+    }
+
+    /// 页面上画示例：条码一类写了列名，而没有表格（换不出内容）。
+    fn draws_sample(&self, vars: Option<&Vars>) -> bool {
+        self.kind.is_barcode()
+            && vars.is_none_or(|vars| vars.columns.is_none())
+            && self.uses_columns()
+    }
+
     fn content_is_template(&self) -> bool {
         self.kind
             .def()
@@ -473,7 +498,7 @@ impl ComponentSpec {
     }
 
     /// 画出来的内容：可以写占位符的，占位符换成 `vars`（`None` 时按页面上的序号组件），`{{`、`}}` 换成单个花括号；
-    /// 别的原样。参数已经通过检查。
+    /// 别的原样。条码一类写了列名、`vars` 里又没有表格时是示例（[`Self::sample_content`]）。参数已经通过检查。
     pub(crate) fn drawn_content(
         &self,
         page: &Page<'_>,
@@ -481,6 +506,9 @@ impl ComponentSpec {
     ) -> Result<Cow<'_, str>, BuildError> {
         if !self.content_is_template() || self.kind == ComponentKind::Serial {
             return Ok(Cow::Borrowed(&self.content));
+        }
+        if self.draws_sample(vars) {
+            return Ok(Cow::Borrowed(self.sample_content()));
         }
         let page_vars;
         let vars = match vars {
@@ -505,8 +533,8 @@ impl ComponentSpec {
     }
 
     /// 能不能画出来：参数通过检查（[`Self::validate`]），QR 码在这个纠错等级下装得下，文本选的字体找得到、有要的
-    /// 粗体斜体、许可允许嵌入。用不着页面，批量生成前逐张检查用；内容里的占位符要先换好。字里有没有缺的字
-    /// 要生成时才知道。
+    /// 粗体斜体、许可允许嵌入。用不着页面，批量生成前逐张检查用；内容里的占位符要先换好（没换的列名占位符，条码
+    /// 一类按示例查）。字里有没有缺的字要生成时才知道。
     pub fn check_drawable(&self) -> Result<(), ComponentProblem> {
         self.validate()?;
         if self.kind == ComponentKind::Text {
@@ -514,17 +542,23 @@ impl ComponentSpec {
         }
         if self.kind == ComponentKind::Qr {
             let level = self.qr_correction()?;
-            let content = template::fill(&self.content, &Vars::default()).unwrap_or_default();
-            qr::encode(&content, level).map_err(|_| ComponentProblem {
+            qr::encode(&self.checked_content(), level).map_err(|_| ComponentProblem {
                 key: "content",
                 message: QR_TOO_LONG.to_owned(),
             })?;
         }
         if let Some(symbology) = self.kind.symbology() {
-            let content = template::fill(&self.content, &Vars::default()).unwrap_or_default();
-            barcode_component::draw(self, symbology, &content)?;
+            barcode_component::draw(self, symbology, &self.checked_content())?;
         }
         Ok(())
+    }
+
+    /// [`Self::check_drawable`] 编条码用的内容：写了列名的用示例，别的按 n = 1、N = 1 换。
+    fn checked_content(&self) -> Cow<'_, str> {
+        if self.draws_sample(None) {
+            return Cow::Borrowed(self.sample_content());
+        }
+        Cow::Owned(template::fill(&self.content, &Vars::default()).unwrap_or_default())
     }
 
     /// 参数现在的值；没给的（`None`）按定义里的默认值。

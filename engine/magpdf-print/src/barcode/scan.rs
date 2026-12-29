@@ -325,6 +325,8 @@ pub fn check_page(
         barcodes: assemble(page_hits, sheet_hits, printable_area(paper, printable)),
         paper,
         placement: placed.placement,
+        // 页面上的组件这里看不到：调用方（引擎进程）知道，由它填
+        placeholders: Vec::new(),
     })
 }
 
