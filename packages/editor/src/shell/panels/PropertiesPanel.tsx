@@ -18,6 +18,7 @@ import { ptToMm } from '../../geometry';
 import { format, t } from '../../i18n';
 import { turnReason, turnSelection } from '../../store/arrange';
 import { planRelease, releaseClip } from '../../store/clipEdit';
+import { selectedAnnots } from '../../store/annots';
 import { canReadBarcode } from '../../store/barcodeReads';
 import { activeDocument, editorStore, useEditorStore } from '../../store/editorStore';
 import type { DocumentState } from '../../store/editorStore';
@@ -46,6 +47,7 @@ import { RatioLock } from '../RatioLock';
 import { useSelectionBox } from '../useSelectionBox';
 import { BarcodeChecks, FoundBarcodes } from './BarcodeSection';
 import { ComponentParamsForm } from './ComponentParamsForm';
+import { AnnotProperties } from './AnnotProperties';
 import { objectTypeIcons } from './objectTypeIcons';
 import { BlendModeSection } from './BlendMode';
 import { CurrentPage } from './CurrentPage';
@@ -70,6 +72,9 @@ export function PropertiesPanel({ api }: { readonly api?: PanelVisibility }) {
   const doc = useEditorStore(activeDocument);
   const host = useEditorHost();
   if (!doc) return <Empty />;
+  // 批注、表单域和对象不混选
+  const annots = selectedAnnots(doc);
+  if (annots) return <AnnotProperties doc={doc} selected={annots} />;
   // 选中一个大编组时有几千个
   const wanted = new Set(doc.selection);
   const objects = doc.snapshot.pages.flatMap((page) =>

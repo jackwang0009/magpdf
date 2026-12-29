@@ -373,6 +373,31 @@ const glyphs = {
       strokeWidth="1"
     />
   ),
+  // 批注（折了角的便签）和表单域（输入框里一条光标）
+  annotation: (
+    <path
+      d="M2.5 3h11v7l-3 3h-8zM13.5 10h-3v3M5 6h6M5 8.5h3.5"
+      stroke="currentColor"
+      strokeWidth="1.2"
+      strokeLinejoin="round"
+      fill="none"
+    />
+  ),
+  formField: (
+    <>
+      <rect
+        x="1.5"
+        y="4.5"
+        width="13"
+        height="7"
+        rx="1"
+        stroke="currentColor"
+        strokeWidth="1.2"
+        fill="none"
+      />
+      <path d="M4.5 6.5v3" stroke="currentColor" strokeWidth="1.2" />
+    </>
+  ),
   properties: (
     <>
       <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" stroke="currentColor" strokeWidth="1.1" />

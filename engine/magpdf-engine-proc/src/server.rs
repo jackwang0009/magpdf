@@ -1203,6 +1203,36 @@ async fn handle_request(
             let change = run_edit(engine, p.doc_id, Some(p.base_version), op, out).await?;
             place_response(id, &change)
         }
+        method::ANNOT_LIST => {
+            let p: messages::AnnotListParams = decode(params)?;
+            let (version, annots) = engine
+                .engine
+                .annot_list(p.doc_id, p.page_id)
+                .await
+                .map_err(map_engine_error)?;
+            let result = messages::AnnotList {
+                version: wire_version(version),
+                annots,
+            };
+            Ok(Some(frame::response_ok(id, &result)))
+        }
+        method::ANNOT_MOVE => {
+            let p: messages::AnnotMoveParams = decode(params)?;
+            let op = EditOp::MoveAnnots {
+                page_id: p.page_id,
+                ids: p.ids,
+                delta: (p.delta[0], p.delta[1]),
+            };
+            apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
+        }
+        method::ANNOT_DELETE => {
+            let p: messages::AnnotDeleteParams = decode(params)?;
+            let op = EditOp::DeleteAnnots {
+                page_id: p.page_id,
+                ids: p.ids,
+            };
+            apply_edit(engine, id, p.doc_id, Some(p.base_version), op, out).await
+        }
         method::EDIT_DELETE => {
             let p: EditDeleteParams = decode(params)?;
             let op = EditOp::Delete {
@@ -2390,6 +2420,7 @@ fn announce(
                 removed: page.removed.iter().map(|id| id.0).collect(),
                 modified: page.modified.iter().map(|id| id.0).collect(),
                 area: page.area.map(|r| [r.left, r.bottom, r.right, r.top]),
+                annots: page.annots.then_some(true),
             })
             .collect(),
         pages_changed: change.pages_changed,
@@ -2797,7 +2828,8 @@ fn map_engine_error(e: EngineError) -> RpcError {
         | EditError::OrderNotWritten { .. }
         | EditError::Locked
         | EditError::UserLocked
-        | EditError::Pages(_)),
+        | EditError::Pages(_)
+        | EditError::AnnotFixed(_)),
     ) = &e
     {
         return RpcError::new(edit_error_code(edit), edit.to_string());
@@ -2845,7 +2877,8 @@ fn map_engine_error(e: EngineError) -> RpcError {
             | SaveError::NotIncremental(_)
             | SaveError::PageTree(_)
             | SaveError::Layers(_)
-            | SaveError::NoPrint(_),
+            | SaveError::NoPrint(_)
+            | SaveError::Annots(_),
         ) => ErrorCode::Internal,
     };
     code.error_with(e.to_string())
@@ -2870,7 +2903,8 @@ fn overlay_error_code(error: &OverlayError) -> ErrorCode {
 /// 编辑失败时用哪个错误码（《接口协议》第 8 节）。
 fn edit_error_code(error: &EditError) -> ErrorCode {
     match error {
-        EditError::NoObject(_) => ErrorCode::ObjectNotFound,
+        EditError::NoObject(_) | EditError::NoAnnot { .. } => ErrorCode::ObjectNotFound,
+        EditError::AnnotFixed(_) => ErrorCode::AnnotFixed,
         EditError::PageNotEditable { .. } => ErrorCode::PageOverlayOnly,
         EditError::Locked | EditError::UserLocked => ErrorCode::ObjectLocked,
         // 协议里没有“没有可撤销的操作”这样的码，按参数不合法报。
@@ -2892,9 +2926,11 @@ fn edit_error_code(error: &EditError) -> ErrorCode {
         EditError::OcrLayer(_) | EditError::Pages(_) => ErrorCode::InvalidArgument,
         EditError::Source(source) => open_error_code(source, false),
         EditError::SourceProtected => ErrorCode::PermissionDenied,
-        EditError::Pdfium(_) | EditError::NoFill | EditError::Layers(_) | EditError::NoPrint(_) => {
-            ErrorCode::Internal
-        }
+        EditError::Pdfium(_)
+        | EditError::NoFill
+        | EditError::Layers(_)
+        | EditError::NoPrint(_)
+        | EditError::Annots(_) => ErrorCode::Internal,
     }
 }
 

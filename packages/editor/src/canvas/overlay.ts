@@ -1,5 +1,5 @@
 import type { ShapeKind } from '@magpdf/protocol';
-import { fontFamily, metrics, palette } from '@magpdf/ui';
+import { fontFamily, metrics, palette, themes } from '@magpdf/ui';
 import type { Palette } from '@magpdf/ui';
 import type { GridLine } from '../document/grid';
 import { inflateRect } from '../geometry';
@@ -12,10 +12,17 @@ import type { DimScene } from './scopeDim';
 
 /**
  * 叠加层（Canvas 2D）：选择框、控制点、框选矩形、拖动预览、标尺、识别文字的查找高亮、编号检查的虚线框、套打
- * 字段的框和填写顺序徽章，网格、参考线、吸住时的对齐线和等距标注、拖动时光标旁的数。全部按屏幕像素绘制，不随
+ * 字段的框和填写顺序徽章，批注和表单域的框，网格、参考线、吸住时的对齐线和等距标注、拖动时光标旁的数。全部按屏幕像素绘制，不随
  * 文档缩放改变线宽和控制点大小。
  * 这里只画，不算：场景由 CanvasController 组装。
  */
+/** 批注和表单域的框，屏幕坐标。 */
+export interface AnnotMarks {
+  readonly hover: Rect | null;
+  readonly selected: readonly Rect[];
+  readonly dragged: readonly Rect[];
+}
+
 export interface OverlayScene {
   /**
    * 界面现在这一档灰度的颜色（不给时按默认）：标尺、帧时间、滚动条用它。画在纸面上的标记（字段框、编组外框、
@@ -48,6 +55,8 @@ export interface OverlayScene {
   readonly numberMarks?: readonly (readonly Point[])[];
   /** 悬停对象 */
   readonly hover: Rect | null;
+  /** 批注和表单域的框（《交互设计》2.8） */
+  readonly annots?: AnnotMarks | null;
   /** 选中对象各自的矩形（多选时画细线） */
   readonly selected: readonly Rect[];
   /** 选区整体包围盒 */
@@ -202,6 +211,8 @@ const GRID_MAJOR = 'rgba(0, 0, 0, 0.2)';
 const GAP_TICK = 4;
 
 const RULER = metrics.rulerSize;
+/** 批注和表单域的框：深绿，和对象的蓝框分得开，白纸上看得清 */
+const ANNOT_COLOR = themes.light.success;
 /** 进到的编组外框离对象多远（px） */
 const SCOPE_MARGIN = 4;
 /** 变换框参考点的圆圈半径（px） */
@@ -279,6 +290,8 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, scene: OverlayScene):
     strokeCrisp(ctx, scene.hover);
     ctx.globalAlpha = 1;
   }
+
+  if (scene.annots) drawAnnotMarks(ctx, scene.annots);
 
   // 多选时每个对象的细框
   if (scene.selected.length > 1) {
@@ -906,6 +919,41 @@ function drawCarried(ctx: CanvasRenderingContext2D, marks: readonly CarriedMark[
       strokeCrisp(ctx, inflateRect(rect, Math.min(rect.width, rect.height) < 4 ? 4 : 2));
     }
     ctx.restore();
+  }
+}
+
+/** 选中的批注外面那一圈：线宽、离开批注多远（屏幕像素）。 */
+const ANNOT_RING = 2;
+const ANNOT_RING_GAP = 1;
+
+/**
+ * 指着的是一条淡一点的细线；选中的是离开批注一个像素、两个像素粗的一圈——没有控制点，贴着批注自己的边画一条细线
+ * 看不出选没选中；拖着的画虚线。
+ */
+function drawAnnotMarks(ctx: CanvasRenderingContext2D, marks: AnnotMarks): void {
+  ctx.strokeStyle = ANNOT_COLOR;
+  ctx.lineWidth = 1;
+  if (marks.hover) {
+    ctx.globalAlpha = 0.6;
+    strokeCrisp(ctx, inflateRect(marks.hover, 1));
+    ctx.globalAlpha = 1;
+  }
+  ctx.lineWidth = ANNOT_RING;
+  for (const rect of marks.selected) {
+    // 两个像素粗的线画在整数坐标上才不发虚
+    const out = ANNOT_RING_GAP + ANNOT_RING / 2;
+    ctx.strokeRect(
+      Math.round(rect.x) - out,
+      Math.round(rect.y) - out,
+      Math.round(rect.width) + out * 2,
+      Math.round(rect.height) + out * 2,
+    );
+  }
+  ctx.lineWidth = 1;
+  if (marks.dragged.length > 0) {
+    ctx.setLineDash([4, 3]);
+    for (const rect of marks.dragged) strokeCrisp(ctx, inflateRect(rect, 1));
+    ctx.setLineDash([]);
   }
 }
 

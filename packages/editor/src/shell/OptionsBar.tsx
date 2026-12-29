@@ -5,7 +5,7 @@ import { alignReason, alignTarget, distributeReason } from '../store/arrange';
 import { activeDocument, useEditorStore } from '../store/editorStore';
 import type { DocumentState } from '../store/editorStore';
 import { documentRestriction } from '../store/pageAccess';
-import { zoomBlocked } from '../store/unavailable';
+import { annotOnlyReason, zoomBlocked } from '../store/unavailable';
 import type { CommandId } from '../tools/shortcuts';
 import { toolLabel } from '../tools/tools';
 import { keyHint } from '../tools/userShortcuts';
@@ -274,8 +274,10 @@ function ReasonButton({
 function ArrangeButtons({ doc }: { readonly doc: DocumentState | undefined }) {
   const commands = useShellCommands();
   const alignTo = useEditorStore((s) => s.alignTo);
-  const align = alignReason(doc, alignTo);
-  const distribute = distributeReason(doc);
+  // 选中的是批注、表单域：对齐、分布做不了
+  const annotOnly = annotOnlyReason(doc);
+  const align = annotOnly ?? alignReason(doc, alignTo);
+  const distribute = annotOnly ?? distributeReason(doc);
   const single =
     doc && align === null && alignTarget(doc, alignTo) !== alignTo ? t.transform.alignSingle : null;
   const run = (command: CommandId) => () => commands.run(command);

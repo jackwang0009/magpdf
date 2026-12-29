@@ -289,6 +289,13 @@ export interface DocumentEditor {
    */
   deleteObjects(ids: readonly string[], options?: DeleteOptions, feedback?: EditFeedback): void;
   /**
+   * 挪一页（页序号）上的几个批注、表单域（`id` 是引擎的另一套编号，见 `document/annots`），`delta` 是页面坐标里的
+   * 距离。一条命令、一步撤销；界面上的框先挪过去，引擎拒绝时回原处、原因交给 `feedback`。模拟文档没有批注。
+   */
+  moveAnnots?(page: number, ids: readonly number[], delta: Point, feedback?: EditFeedback): void;
+  /** 删一页上的几个批注、表单域，批注的回复引擎一起删。一条命令、一步撤销。 */
+  deleteAnnots?(page: number, ids: readonly number[], feedback?: EditFeedback): void;
+  /**
    * 置入组件，左上角放在 `at`（页面坐标，pt）。放好之后选中它。参数用默认值；`values` 里给了的项（文字工具新建
    * 文字时给内容、字号和不是默认值的样式）换掉默认值。给了 `feedback` 时引擎拒绝（比如选的字体不能用）由它说明。
    * `placed` 只在放成了时调一次，带着新对象的编号（组件面板记“最近使用”、画布收预览用的），不影响出错时谁来说明。

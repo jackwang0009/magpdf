@@ -548,7 +548,8 @@ impl Session<'_> {
     }
 
     /// 同 [`Self::pick_color`]，画布上在页面上面还画着 `forms`（表单域层，见 [`Self::screen_forms`]）：这一点上是表单域
-    /// 时给看到的像素。
+    /// 时给看到的像素。画布上画着的批注（[`Self::draws_annotations`]）一样：这一点上有批注时给看到的像素，批注的颜色
+    /// 不是页面对象的，没有“原来的颜色”可给。
     pub fn pick_color_with_forms(
         &mut self,
         page: usize,
@@ -562,6 +563,12 @@ impl Session<'_> {
         }
         self.doc.release_pages(KEPT_PAGES);
         let scan = self.scan(page)?;
+        // 画布上这一页带着批注画的话，看到的像素也要带着
+        let seen_flags = if self.draws_annotations(page)? {
+            RenderFlags::ANNOT
+        } else {
+            RenderFlags::NONE
+        };
         let count = self.doc.keep_page(page)?.object_count();
         let ids = page_ids(&mut self.ids, &mut self.next_id, page, count).to_vec();
         // 分层渲染要暂时藏起对象，会在页面句柄里留下“已修改”的标记：另开一份来画
@@ -569,10 +576,15 @@ impl Session<'_> {
         let view = Loupe::new(page, &fresh, point, scale)?;
         let hidden = self.present_z_indices(page, hidden);
         let shown = (!hidden.is_empty()).then_some(LayerFilter::Without(&hidden));
+        let pixel_only = |[b, g, r, _]: [u8; 4]| PickedColor {
+            swatch: rgb_swatch([r, g, b]),
+            source: PickSource::Pixel,
+            object: None,
+        };
         if let Some(forms) = forms
-            && view.pixel(forms, None, CLEAR)?[3] > 0
+            && view.pixel(forms, None, RenderFlags::NONE, CLEAR)?[3] > 0
         {
-            let mut bitmap = view.bitmap(&fresh, shown, WHITE)?;
+            let mut bitmap = view.bitmap(&fresh, shown, seen_flags, WHITE)?;
             draw_over(
                 &mut bitmap,
                 forms,
@@ -580,14 +592,15 @@ impl Session<'_> {
                 (view.pixel.x, view.pixel.y),
                 RenderFlags::NONE,
             )?;
-            let [b, g, r, _] = bitmap.pixel(0, 0);
-            return Ok(PickedColor {
-                swatch: rgb_swatch([r, g, b]),
-                source: PickSource::Pixel,
-                object: None,
-            });
+            return Ok(pixel_only(bitmap.pixel(0, 0)));
         }
-        let seen = view.pixel(&fresh, shown, WHITE)?;
+        let seen = view.pixel(&fresh, shown, RenderFlags::NONE, WHITE)?;
+        if seen_flags != RenderFlags::NONE {
+            let with_annots = view.pixel(&fresh, shown, seen_flags, WHITE)?;
+            if with_annots != seen {
+                return Ok(pixel_only(with_annots));
+            }
+        }
         let seen_rgb = [seen[2], seen[1], seen[0]];
 
         // 点上的路径、文字，从上往下
@@ -624,7 +637,14 @@ impl Session<'_> {
             if !(fill || stroke) {
                 continue;
             }
-            if view.pixel(&fresh, Some(LayerFilter::Only(&[z])), CLEAR)?[3] > 0 {
+            if view.pixel(
+                &fresh,
+                Some(LayerFilter::Only(&[z])),
+                RenderFlags::NONE,
+                CLEAR,
+            )?[3]
+                > 0
+            {
                 found = Some((
                     z,
                     if fill {
@@ -658,7 +678,8 @@ impl Session<'_> {
                 }
                 let mut without = hidden.clone();
                 without.push(z);
-                if view.pixel(&fresh, Some(LayerFilter::Without(&without)), WHITE)? != seen {
+                let below = Some(LayerFilter::Without(&without));
+                if view.pixel(&fresh, below, RenderFlags::NONE, WHITE)? != seen {
                     let source = if side == 0 {
                         PickSource::Fill
                     } else {
@@ -683,11 +704,7 @@ impl Session<'_> {
                 object: ids.get(z).map(|id| id.0),
             })
         });
-        Ok(picked.unwrap_or_else(|| PickedColor {
-            swatch: rgb_swatch(seen_rgb),
-            source: PickSource::Pixel,
-            object: None,
-        }))
+        Ok(picked.unwrap_or_else(|| pixel_only(seen)))
     }
 }
 
@@ -746,14 +763,15 @@ impl Loupe {
         })
     }
 
-    /// 这个像素的 BGRA。
+    /// 这个像素的 BGRA。`flags`：带不带批注。
     fn pixel(
         &self,
         page: &Page<'_>,
         filter: Option<LayerFilter<'_>>,
+        flags: RenderFlags,
         background: u32,
     ) -> Result<[u8; 4]> {
-        Ok(self.bitmap(page, filter, background)?.pixel(0, 0))
+        Ok(self.bitmap(page, filter, flags, background)?.pixel(0, 0))
     }
 
     /// 只有这一个像素的位图。
@@ -761,24 +779,14 @@ impl Loupe {
         &self,
         page: &Page<'_>,
         filter: Option<LayerFilter<'_>>,
+        flags: RenderFlags,
         background: u32,
     ) -> Result<Bitmap> {
         let bitmap = match filter {
-            None => render_rect(
-                page,
-                self.surface,
-                self.pixel,
-                RenderFlags::NONE,
-                background,
-            )?,
-            Some(filter) => render_rect_filtered(
-                page,
-                self.surface,
-                self.pixel,
-                RenderFlags::NONE,
-                background,
-                filter,
-            )?,
+            None => render_rect(page, self.surface, self.pixel, flags, background)?,
+            Some(filter) => {
+                render_rect_filtered(page, self.surface, self.pixel, flags, background, filter)?
+            }
         };
         Ok(bitmap)
     }

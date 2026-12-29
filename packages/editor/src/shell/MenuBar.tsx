@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { Icon } from '@magpdf/ui';
 import { t } from '../i18n';
+import { annotDeleteBlocked, isObjectCommand, selectedAnnots } from '../store/annots';
 import { alignReason, distributeReason, flipReason, turnReason } from '../store/arrange';
 import { planClip, planRelease } from '../store/clipEdit';
 import { copyBlocked, cutBlocked, duplicateBlocked } from '../store/clipboard';
@@ -24,6 +25,7 @@ import { deskewBlocked } from '../store/tilt';
 import { moveReason } from '../store/transformLimits';
 import {
   clearGuidesBlocked,
+  annotOnlyReason,
   orSelectFirst,
   reorderBlocked,
   tabOrderBlocked,
@@ -236,8 +238,13 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
   // 删除、全选、取消选择：做不了时灰着（删除锁定的、只能查看的照别的命令写原因，要权限密码的不灰）
   const deleteReason = useEditorStore((s) => {
     const doc = activeDocumentId ? s.documents[activeDocumentId] : undefined;
-    return deleteBlocked(doc, doc?.selection ?? []);
+    // 选中的是批注、表单域时照它们的条件（见 `store/annots`）
+    return selectedAnnots(doc) ? annotDeleteBlocked(doc) : deleteBlocked(doc, doc?.selection ?? []);
   });
+  // 选中的是批注、表单域：只对对象有意义的命令都灰着说这一句
+  const annotOnly = useEditorStore((s) =>
+    annotOnlyReason(activeDocumentId ? s.documents[activeDocumentId] : undefined),
+  );
   const selectAllReason = useEditorStore((s) =>
     selectAllBlocked(activeDocumentId ? s.documents[activeDocumentId] : undefined),
   );
@@ -298,7 +305,13 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
     command: CommandId,
     reason: string | null,
     note?: string,
-  ): MenuItem => ({ id, label, command, blocked: needsDocument(reason), note });
+  ): MenuItem => ({
+    id,
+    label,
+    command,
+    blocked: needsDocument(annotOnly !== null && isObjectCommand(command) ? annotOnly : reason),
+    note,
+  });
   const transformItems: MenuItem[] = [
     docItem('freeTransform', t.menuItems.freeTransform, 'object.freeTransform', freeReason),
     { id: 'transformSep', label: '', separator: true },

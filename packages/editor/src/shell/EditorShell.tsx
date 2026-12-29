@@ -14,6 +14,7 @@ import { nextShape } from '../document/shapes';
 import { pageNeedle } from '../document/textSearch';
 import { describeError } from '../engine/transport';
 import { format, t } from '../i18n';
+import { refusedForAnnots } from '../store/annots';
 import { watchSelectedBarcode } from '../store/barcodeReads';
 import { cutNow } from '../store/clipboard';
 import { deleteNow } from '../store/deleteRequest';
@@ -714,6 +715,8 @@ export function EditorShell({
     const run = (command: CommandId): boolean => {
       // 自由变换中，改文档的命令不做（《交互设计》2.2）
       if (transformActive(store.getState()) && !allowedWhileTransforming(command)) return true;
+      // 选中的是批注、表单域：只对对象有意义的命令不做，状态栏说一句
+      if (refusedForAnnots(store, command)) return true;
       // 参考线、网格、吸附的开关
       if (runViewAidCommand(store, command)) return true;
       // “窗口”菜单里的各个面板

@@ -744,7 +744,7 @@ async fn the_part_outside_the_page_is_cut_off_and_the_answer_says_what_was_drawn
 // 批注、白底、不改文档
 // ---------------------------------------------------------------------------------------------
 
-/// 画的是页面显示出来的样子：批注画上（瓦片没画批注，对比一下），白底不透明，每个像素都不透明。
+/// 画的是页面显示出来的样子：批注画上（瓦片上也一样），白底不透明，每个像素都不透明。
 #[tokio::test]
 async fn annotations_are_drawn_on_an_opaque_white_background() {
     let file = TestFile::write(
@@ -774,12 +774,12 @@ async fn annotations_are_drawn_on_an_opaque_white_background() {
         image.pixels().all(|pixel| pixel.0[3] == 255),
         "每个像素都是不透明的"
     );
-    // 同一个位置，瓦片（不画批注）是白的：区别就在批注上
+    // 画布上的瓦片同样画批注：看得见才点得中、挪得动
     let (tile, _) = engine()
         .render_tile(doc, 0, 1.0, (0, 0), None)
         .await
         .expect("画瓦片");
-    assert_eq!(tile.pixel(100, 50), [255, 255, 255, 255], "瓦片不画批注");
+    assert_eq!(tile.pixel(100, 50), [255, 0, 0, 255], "瓦片画批注");
 }
 
 /// 只读：画一块不改文档，版本号、撤销历史、有没有未保存的修改都不变；没保存的修改（移动了一个对象）也画上。

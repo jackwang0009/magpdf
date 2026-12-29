@@ -12264,6 +12264,8 @@ async fn every_method_that_needs_a_permission_is_refused_at_the_door() {
         method::PAGE_DESKEW,
         method::OCR_APPLY_LAYER,
         method::OCR_APPLY_LAYERS,
+        method::ANNOT_MOVE,
+        method::ANNOT_DELETE,
         // 批量生成要改也要复制，先说缺修改
         method::BATCH_PREPARE,
     ];
@@ -12913,7 +12915,7 @@ const OTHER_METHODS: &str = "session.hello session.ping session.shutdown session
     doc.createBlank doc.createBuiltin template.builtins template.inspect overlay.basePage \
     doc.createOverlay doc.close doc.unlock doc.snapshot obj.list obj.hitTest obj.get obj.imageCrop \
     obj.imageSource obj.exportImage text.line text.checkText text.checkNumbers text.names text.page \
-    text.rects edit.transform \
+    text.rects annot.list annot.move annot.delete edit.transform \
     edit.transformEach \
     edit.setText edit.setTextFont edit.setStyle font.system font.document color.document \
     color.objects color.pick color.show edit.zOrder edit.delete clipboard.copy edit.paste \
@@ -13488,5 +13490,437 @@ fn assert_encrypted_page(path: &std::path::Path, hidden: [bool; 3], what: &str) 
             let expected = !(printing && hidden[at]);
             assert_eq!(shows, expected, "{what} 第 {at} 处，打印 {printing}");
         }
+    }
+}
+
+// ---- 批注和表单域（《接口协议》`annot.*`）----
+
+/// 两页 200 × 200。第 1 页上：0 红色方框（`/Contents (first)`）、1 红色方框、2 绿色外观的文本域、3 回复 1 号的红色方框。
+fn write_annotated_pdf(dir: &std::path::Path, name: &str) -> String {
+    let stream = |dict: &str, data: &str| {
+        format!(
+            "<< {dict} /Length {} >>\nstream\n{data}\nendstream",
+            data.len()
+        )
+    };
+    let appearance = "/Type /XObject /Subtype /Form /BBox [0 0 20 20]";
+    let square = |rect: &str, more: &str| {
+        format!("<< /Type /Annot /Subtype /Square /Rect [{rect}] /AP << /N 5 0 R >> {more} >>")
+    };
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [9 0 R] >> >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] \
+         /Annots [7 0 R 8 0 R 9 0 R 10 0 R] >>"
+            .to_owned(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>".to_owned(),
+        stream(appearance, "1 0 0 rg 0 0 20 20 re f"),
+        stream(appearance, "0 1 0 rg 0 0 20 20 re f"),
+        square("20 150 60 190", "/Contents (first)"),
+        square("20 20 60 60", ""),
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [140 140 190 190] \
+         /AP << /N 6 0 R >> >>"
+            .to_owned(),
+        square("140 20 180 60", "/IRT 8 0 R"),
+    ];
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, object) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n{object}\nendobj\n", index + 1).as_bytes());
+    }
+    let xref = pdf.len();
+    let size = objects.len() + 1;
+    pdf.extend_from_slice(format!("xref\n0 {size}\n0000000000 65535 f \n").as_bytes());
+    for offset in offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+    );
+    let path = dir.join(name);
+    std::fs::write(&path, pdf).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+async fn annot_list(engine: &mut Engine, doc_id: u64) -> Value {
+    engine
+        .call(method::ANNOT_LIST, json!({ "docId": doc_id, "pageId": 0 }))
+        .await
+}
+
+fn annot_ids(listed: &Value) -> Vec<u64> {
+    listed["annots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|annot| annot["id"].as_u64().unwrap())
+        .collect()
+}
+
+/// 画布上看得见批注（瓦片画批注，表单域另叠一层），挪了、删了跟着变，撤销放回原处；`doc.changed` 带着 `annots`；
+/// 版本对不上、编号不在列表里、参数不对照样拒绝。
+#[tokio::test]
+async fn annotations_are_listed_moved_and_deleted_over_the_pipe() {
+    const RED: [u8; 4] = [0, 0, 255, 255];
+    const GREEN: [u8; 4] = [0, 255, 0, 255];
+    const PAPER: [u8; 4] = [255, 255, 255, 255];
+    // 1 倍缩放下的像素：第 0 个挪之前、挪之后的中心，第 1、3 个的中心，表单域的中心
+    const BEFORE: (usize, usize) = (40, 30);
+    const AFTER: (usize, usize) = (140, 130);
+    const SECOND: (usize, usize) = (40, 160);
+    const REPLY: (usize, usize) = (160, 160);
+    const FIELD: (usize, usize) = (165, 35);
+    #[track_caller]
+    fn assert_colors(tile: &[u8], colors: [[u8; 4]; 5], what: &str) {
+        for (at, color) in [BEFORE, AFTER, SECOND, REPLY, FIELD]
+            .into_iter()
+            .zip(colors)
+        {
+            assert_pixel(tile, at, color, what);
+        }
+    }
+
+    let dir = TempDir::new("annot-pipe-e2e");
+    let file = write_annotated_pdf(&dir, "批注.pdf");
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let doc_id = open_path(&mut engine, &file).await;
+    let region = shm::open(&engine.session).unwrap();
+
+    let listed = annot_list(&mut engine, doc_id).await;
+    let annots = json!([
+        { "id": 0, "kind": "square", "rect": [20.0, 150.0, 60.0, 190.0], "text": "first" },
+        { "id": 1, "kind": "square", "rect": [20.0, 20.0, 60.0, 60.0] },
+        {
+            "id": 2, "kind": "widget", "rect": [140.0, 140.0, 190.0, 190.0],
+            "text": "name", "field": "text",
+        },
+        { "id": 3, "kind": "square", "rect": [140.0, 20.0, 180.0, 60.0] },
+    ]);
+    assert_eq!(listed, json!({ "version": 0, "annots": annots }));
+    let tile = page_tile(&mut engine, &region, doc_id).await;
+    assert_colors(&tile, [RED, PAPER, RED, RED, GREEN], "打开时");
+
+    // 表单域画在另外的一层上，挪了那一层要重做
+    engine
+        .edit(
+            method::ANNOT_MOVE,
+            json!({
+                "docId": doc_id, "baseVersion": 0, "pageId": 0, "ids": [2], "delta": [0, -60],
+            }),
+        )
+        .await;
+    let tile = page_tile(&mut engine, &region, doc_id).await;
+    assert_colors(&tile, [RED, PAPER, RED, RED, PAPER], "挪了表单域");
+    assert_pixel(&tile, (165, 95), GREEN, "表单域的新位置");
+    engine
+        .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+        .await;
+
+    let (version, changed) = engine
+        .edit(
+            method::ANNOT_MOVE,
+            json!({
+                "docId": doc_id, "baseVersion": 2, "pageId": 0, "ids": [0], "delta": [100, -100],
+            }),
+        )
+        .await;
+    assert_eq!(version, 3);
+    let change = &changed["changes"][0];
+    assert_eq!(change["annots"], true, "{changed}");
+    assert_eq!(
+        change["area"],
+        json!([20.0, 50.0, 160.0, 190.0]),
+        "{changed}"
+    );
+    assert_eq!(
+        annot_list(&mut engine, doc_id).await["annots"][0]["rect"],
+        json!([120.0, 50.0, 160.0, 90.0])
+    );
+    let tile = page_tile(&mut engine, &region, doc_id).await;
+    assert_colors(&tile, [PAPER, RED, RED, RED, GREEN], "挪了第 0 个");
+
+    let refused = |base: u64, ids: Value| json!({ "docId": doc_id, "baseVersion": base, "pageId": 0, "ids": ids });
+    for (params, code) in [
+        (refused(0, json!([1])), ErrorCode::VersionConflict),
+        (refused(3, json!([1, 7])), ErrorCode::ObjectNotFound),
+        (refused(3, json!([])), ErrorCode::InvalidArgument),
+        (refused(3, json!([1, 1])), ErrorCode::InvalidArgument),
+    ] {
+        let error = engine.call_err(method::ANNOT_DELETE, params.clone()).await;
+        assert_eq!(error["code"], code.code(), "{params}: {error}");
+    }
+
+    // 删第 1 个和表单域：回复第 1 个的跟着删
+    let (version, changed) = engine
+        .edit(method::ANNOT_DELETE, refused(3, json!([1, 2])))
+        .await;
+    assert_eq!(version, 4);
+    assert_eq!(changed["changes"][0]["annots"], true, "{changed}");
+    assert_eq!(annot_ids(&annot_list(&mut engine, doc_id).await), [0]);
+    let tile = page_tile(&mut engine, &region, doc_id).await;
+    assert_colors(&tile, [PAPER, RED, PAPER, PAPER, PAPER], "删了");
+    let history = engine
+        .call(method::HISTORY_LIST, json!({ "docId": doc_id }))
+        .await;
+    let labels: Vec<&str> = history["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(labels, ["移动批注", "删除 2 个批注和表单域"]);
+
+    for _ in 0..2 {
+        engine
+            .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+            .await;
+    }
+    let listed = annot_list(&mut engine, doc_id).await;
+    assert_eq!(listed, json!({ "version": 6, "annots": annots }));
+    let tile = page_tile(&mut engine, &region, doc_id).await;
+    assert_colors(&tile, [RED, PAPER, RED, RED, GREEN], "撤销以后");
+}
+
+/// 写出的文件第 1 页上批注的 `/Rect`（PDFium 读的），和按屏幕画出来几个点的颜色。打不开时是 `None`。
+fn written_annots(path: &std::path::Path) -> Option<Vec<[f32; 4]>> {
+    let _guard = PDFIUM
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let lib = Library::init().unwrap();
+    let document = Document::load_file(&lib, path, None).ok()?;
+    let page = document.load_page(0).ok()?;
+    Some(
+        (0..page.annot_count())
+            .map(|index| {
+                let rect = page.annot(index).unwrap().rect().unwrap();
+                [rect.left, rect.bottom, rect.right, rect.top]
+            })
+            .collect(),
+    )
+}
+
+/// 写出的文件里：第 1 页只剩挪过的那一个，在 `rect`；各页批注字典上没有私有键。`whole` 时字节里也没有。
+#[track_caller]
+fn assert_written_annots(path: &std::path::Path, rect: [f32; 4], whole: bool, what: &str) {
+    assert_eq!(written_annots(path), Some(vec![rect]), "{what}");
+    let bytes = std::fs::read(path).unwrap();
+    if whole {
+        assert!(
+            !bytes.windows(8).any(|w| w == b"MagAnnot"),
+            "{what}：字节里还有私有键"
+        );
+    }
+    let pdf = PdfDocument::load(bytes).unwrap();
+    for page in magpdf_content::pdf::pages::walk_pages(&pdf)
+        .into_iter()
+        .flatten()
+    {
+        let Some(PdfObject::Array(items)) = pdf.resolve(page.dict.get(b"Annots")) else {
+            continue;
+        };
+        for item in &items {
+            let annot = pdf.resolve(Some(item));
+            let annot = annot.as_ref().and_then(PdfObject::as_dict);
+            assert!(
+                annot.is_none_or(|annot| annot.get(b"MagAnnot").is_none()),
+                "{what}：还带着私有键"
+            );
+        }
+    }
+}
+
+/// 挪过、删过的批注落实进引擎写出的每一种文件：自动备份、另存一份、存储为模板、提取（复制、打印）、批量生成的
+/// 模板、整份保存、增量保存。打开着的文档照旧记着，撤销以后再存就回到原来的样子。
+#[tokio::test]
+async fn moved_and_deleted_annotations_reach_every_file_the_engine_writes() {
+    const MOVED: [f32; 4] = [120.0, 50.0, 160.0, 90.0];
+    let dir = TempDir::new("annot-written-e2e");
+    let source = write_annotated_pdf(&dir, "原稿.pdf");
+    let recovery = dir.join("session.json");
+    let mut engine = Engine::start_with(
+        Some(recovery.clone()),
+        &[("MAGPDF_RECOVERY_INTERVAL_MS", "200")],
+    )
+    .await;
+    engine.hello().await;
+    let doc_id = open_path(&mut engine, &source).await;
+    // 批量生成要有序号组件
+    let (version, _) = engine
+        .edit(
+            method::COMP_PLACE,
+            json!({
+                "docId": doc_id, "baseVersion": 0, "pageId": 1, "type": "serial",
+                "params": { "content": "{n}" }, "at": [20, 20],
+            }),
+        )
+        .await;
+    let (version, _) = engine
+        .edit(
+            method::ANNOT_MOVE,
+            json!({
+                "docId": doc_id, "baseVersion": version, "pageId": 0, "ids": [0],
+                "delta": [100, -100],
+            }),
+        )
+        .await;
+    let (version, _) = engine
+        .edit(
+            method::ANNOT_DELETE,
+            json!({ "docId": doc_id, "baseVersion": version, "pageId": 0, "ids": [1, 2] }),
+        )
+        .await;
+
+    // 自动备份（恢复文件）
+    let started = Instant::now();
+    loop {
+        let state = engine.recovery_state();
+        if let Some(file) = state["docs"][0]["snapshot"].as_str()
+            && written_annots(std::path::Path::new(file)) == Some(vec![MOVED])
+        {
+            assert_written_annots(std::path::Path::new(file), MOVED, false, "自动备份");
+            break;
+        }
+        assert!(
+            started.elapsed() < STEP_TIMEOUT,
+            "自动备份里没带上：{state}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let copy = dir.join("副本.pdf");
+    engine
+        .call(
+            method::DOC_WRITE_COPY,
+            json!({ "docId": doc_id, "path": copy }),
+        )
+        .await;
+    assert_written_annots(&copy, MOVED, true, "另存一份");
+    let template = dir.join("模板.pdf");
+    engine
+        .call(
+            method::DOC_EXPORT_TEMPLATE,
+            json!({ "docId": doc_id, "path": template }),
+        )
+        .await;
+    assert_written_annots(&template, MOVED, true, "存储为模板");
+    for purpose in ["copy", "print"] {
+        let extracted = dir.join(format!("提取-{purpose}.pdf"));
+        engine
+            .call(
+                method::PAGE_EXTRACT,
+                json!({ "docId": doc_id, "pageIds": [0, 1], "path": extracted, "purpose": purpose }),
+            )
+            .await;
+        assert_written_annots(&extracted, MOVED, true, purpose);
+    }
+    let batch = dir.join("批量源.pdf");
+    engine
+        .call(
+            method::BATCH_PREPARE,
+            json!({ "docId": doc_id, "path": batch, "total": 2, "start": 1, "step": 1 }),
+        )
+        .await;
+    assert_written_annots(&batch, MOVED, true, "批量生成的模板");
+
+    let saved = PathBuf::from(&source);
+    engine
+        .call(method::DOC_SAVE, json!({ "docId": doc_id }))
+        .await;
+    assert_written_annots(&saved, MOVED, true, "整份保存");
+    engine
+        .edit(
+            method::ANNOT_MOVE,
+            json!({
+                "docId": doc_id, "baseVersion": version, "pageId": 0, "ids": [0], "delta": [10, 0],
+            }),
+        )
+        .await;
+    engine
+        .call(
+            method::DOC_SAVE,
+            json!({ "docId": doc_id, "mode": "incremental" }),
+        )
+        .await;
+    assert_written_annots(&saved, [130.0, 50.0, 170.0, 90.0], false, "增量保存");
+
+    // 撤销回打开时的批注，再整份保存
+    for _ in 0..3 {
+        engine
+            .edit(method::HISTORY_UNDO, json!({ "docId": doc_id }))
+            .await;
+    }
+    engine
+        .call(method::DOC_SAVE, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(
+        written_annots(&saved),
+        Some(vec![
+            [20.0, 150.0, 60.0, 190.0],
+            [20.0, 20.0, 60.0, 60.0],
+            [140.0, 140.0, 190.0, 190.0],
+            [140.0, 20.0, 180.0, 60.0],
+        ])
+    );
+    let bytes = std::fs::read(&saved).unwrap();
+    assert!(!bytes.windows(8).any(|w| w == b"MagAnnot"));
+}
+
+/// 加密的文档（各种加密方式，带打开密码）：挪、删、整份保存，重开还是加密的、挪过删过的照样是那样。
+#[tokio::test]
+async fn annotations_in_encrypted_documents_are_moved_and_deleted() {
+    let dir = TempDir::new("annot-encrypted-e2e");
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    for handler in ALL_HANDLERS {
+        let what = format!("{handler:?}");
+        let file = dir.join(format!("{what}.pdf"));
+        let sample = Encrypted {
+            annots: true,
+            ..Encrypted::new(handler, "打开", "权限", ALLOW_ALL)
+        };
+        write_encrypted(&file, sample);
+        let doc_id = engine.open_encrypted(&file, Some("打开")).await["docId"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(
+            annot_ids(&annot_list(&mut engine, doc_id).await),
+            [0, 1],
+            "{what}"
+        );
+        engine
+            .edit(
+                method::ANNOT_MOVE,
+                json!({
+                    "docId": doc_id, "baseVersion": 0, "pageId": 0, "ids": [0], "delta": [10, 10],
+                }),
+            )
+            .await;
+        engine
+            .edit(
+                method::ANNOT_DELETE,
+                json!({ "docId": doc_id, "baseVersion": 1, "pageId": 0, "ids": [1] }),
+            )
+            .await;
+        engine
+            .call(method::DOC_SAVE, json!({ "docId": doc_id }))
+            .await;
+        engine.close(doc_id).await;
+
+        let bytes = std::fs::read(&file).unwrap();
+        assert!(bytes.windows(8).any(|w| w == b"/Encrypt"), "{what}");
+        assert!(!bytes.windows(8).any(|w| w == b"MagAnnot"), "{what}");
+        let doc_id = engine.open_encrypted(&file, Some("打开")).await["docId"]
+            .as_u64()
+            .unwrap();
+        let listed = annot_list(&mut engine, doc_id).await;
+        assert_eq!(annot_ids(&listed), [0], "{what}");
+        assert_eq!(
+            listed["annots"][0]["rect"],
+            json!([40.0, 130.0, 80.0, 170.0]),
+            "{what}"
+        );
+        engine.close(doc_id).await;
     }
 }

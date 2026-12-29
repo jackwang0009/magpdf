@@ -2,6 +2,7 @@
  * 简体中文界面文字（《工程规范》第 4 节：界面文字集中放在资源文件里）。
  * 带 `{name}` 的条目用 `format()` 代入参数。v1.0 只有简体中文，新语言复制本文件并实现同一结构即可。
  */
+import type { AnnotKind, FormFieldKind } from '@magpdf/protocol';
 import type { CommandId } from '../tools/shortcuts';
 import type { ToolId } from '../tools/tools';
 
@@ -14,6 +15,37 @@ const toolHints: Partial<Record<ToolId, string>> = {
   crop: '框出页面要显示、打印的部分',
   hand: '按住拖动页面，看别的地方',
   zoom: '点击放大，按住 Alt 点击缩小',
+};
+
+/** 批注的种类（`annot.list` 的 `kind`）叫什么。 */
+const annotKinds: Record<AnnotKind, string> = {
+  text: '便签',
+  freeText: '文字批注',
+  highlight: '高亮',
+  underline: '下划线',
+  strikeOut: '删除线',
+  squiggly: '波浪线',
+  line: '直线',
+  square: '矩形',
+  circle: '椭圆',
+  polygon: '多边形',
+  polyLine: '折线',
+  ink: '手绘',
+  stamp: '图章',
+  caret: '插入符',
+  fileAttachment: '附件',
+  redact: '涂黑标记',
+  watermark: '水印',
+  widget: '表单域',
+  other: '批注',
+};
+
+/** 表单域的种类叫什么。 */
+const fieldKinds: Record<FormFieldKind, string> = {
+  text: '文本框',
+  button: '按钮或勾选框',
+  choice: '下拉列表',
+  signature: '签名域',
 };
 
 /**
@@ -1698,6 +1730,41 @@ export const zhCN = {
     group: '编组',
     lock: '锁定',
     delete: '删除',
+  },
+  /** 批注和表单域（《交互设计》2.8）：点得中、能移动和删除，别的不能改 */
+  annots: {
+    kinds: annotKinds,
+    fieldKinds,
+    /** 表单域知道种类时 */
+    widgetKind: '表单域（{kind}）',
+    /** 种类后面接内容开头、域的名字 */
+    label: '{kind}：{text}',
+    /** 图层面板那一组、属性面板 */
+    group: '批注和表单域',
+    /** 一类东西几个（状态栏、图层面板、记录） */
+    count: '{n} 个批注和表单域',
+    /** 图层面板组那一行后面的个数 */
+    itemCount: '{n} 个',
+    /** 只对对象有意义的命令灰着的原因 */
+    objectsOnly: '选中的是批注或表单域，只能移动、删除',
+    /** 属性面板、选项栏里说能做什么 */
+    hint: '批注和表单域只能移动、删除；要改内容请用原来的软件',
+    /** Shift+点了另一类的东西 */
+    noMix: '批注和表单域不能和对象一起选',
+    samePage: '批注和表单域一次只能选同一页上的',
+    selectedOne: '已选 1 个{kind}',
+    selectedMany: '已选 {n} 个批注和表单域',
+    /** 移动、删除以后状态栏说的话（读屏也念） */
+    movedTo: '{what}移到了 X {x}、Y {y} {unit}',
+    moved: '已移动{what}',
+    deleted: '已删除{what}',
+    /** 属性面板里名字下面那一行 */
+    meta: '{category} · 第 {n} 页',
+    category: '批注',
+    positionSize: '位置和大小（{unit}）',
+    /** 属性面板里的内容开头、表单域的名字 */
+    content: '内容：{text}',
+    fieldName: '名称：{name}',
   },
   /** 编组、改名、锁定（《交互设计》2.1、5.2）：做不了的原因、结果 */
   /** 设为不打印、恢复打印（见 `store/noPrint`） */

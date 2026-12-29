@@ -46,6 +46,28 @@ export interface ObjectRef {
   readonly docRect: Rect;
 }
 
+/** 批注和表单域里的几个，在同一页上；`page` 是页序号。 */
+export interface AnnotTargets {
+  readonly page: number;
+  readonly ids: readonly number[];
+}
+
+/** 批注和表单域（《交互设计》2.8）：只有选择工具用。页都是页序号。 */
+export interface AnnotContext {
+  /** 这个屏幕点下面最上面的批注；没有是 null */
+  readonly hit: (screen: Point) => { readonly page: number; readonly id: number } | null;
+  /** 现在选中的（只算还在的）；没有是 null */
+  readonly selected: AnnotTargets | null;
+  /** 记着有选中的（删掉了的也算，撤销以后会回来）：点空白、取消选择时一起清掉 */
+  readonly held: boolean;
+  /** 这个批注在文档坐标里的框 */
+  readonly box: (page: number, id: number) => Rect | undefined;
+  /** 这一页上的批注不能挪删：页连添加都不行，或者整份文档不许修改 */
+  readonly frozen: (page: number) => boolean;
+  /** 这几个里有不能挪删的时的原因；都能动是 null */
+  readonly fixed: (page: number, ids: readonly number[]) => string | null;
+}
+
 export interface ToolContext {
   readonly view: ViewState;
   readonly viewport: Size;
@@ -62,6 +84,8 @@ export interface ToolContext {
   readonly shapeKind?: ShapeKind;
   /** 点到的对象换成要一起选中的那些（编组，见 `document/groups`）；不给就照原样 */
   readonly expand?: (ids: readonly string[]) => readonly string[];
+  /** 批注和表单域；不给就当页面上没有 */
+  readonly annots?: AnnotContext;
   /** 进到了编组里面：在哪一页、这一层里的对象、它们的外框（文档坐标） */
   readonly scope?: {
     readonly page: number;
@@ -116,6 +140,8 @@ export interface InteractionOverlay {
   readonly rotation?: number;
   /** 旋转、斜切的预览：这些对象做同一个变换（文档坐标） */
   readonly transform?: { readonly ids: readonly string[]; readonly matrix: Matrix };
+  /** 拖着批注、表单域时跟着走的框（文档坐标） */
+  readonly annots?: readonly Rect[];
   /** 缩放工具的框选矩形 */
   readonly zoomRect?: Rect;
   /** 裁剪工具：在哪一页上画、画出来的框（都是文档坐标）。页面上框外的部分压暗 */
@@ -184,6 +210,17 @@ export type ToolEffect =
       readonly resume?: ToolEffect;
     }
   | { readonly type: 'deleteObjects'; readonly ids: readonly string[] }
+  /** 选中批注、表单域（对象的选择清掉）；null 是取消 */
+  | { readonly type: 'setAnnotSelection'; readonly selection: AnnotTargets | null }
+  | {
+      readonly type: 'moveAnnots';
+      readonly page: number;
+      readonly ids: readonly number[];
+      /** 挪了多少（页面坐标、文档坐标一样，pt） */
+      readonly dx: number;
+      readonly dy: number;
+    }
+  | { readonly type: 'deleteAnnots'; readonly page: number; readonly ids: readonly number[] }
   /** 点到了进到的编组外面：全出来 */
   | { readonly type: 'leaveGroup' }
   | {

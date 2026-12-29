@@ -1,6 +1,10 @@
 import { ERROR_CODE, EVENT, METHOD, OBJ_LIST_MAX, TRANSFORM_ITEMS_MAX } from '@magpdf/protocol';
 import type {
   AboutInfo,
+  AnnotDeleteParams,
+  AnnotList,
+  AnnotListParams,
+  AnnotMoveParams,
   BarcodeRead,
   BarcodeReadParams,
   BatchCheckResult,
@@ -192,6 +196,7 @@ import type {
   TextCheck,
   TextScope,
 } from '../document/documentEditor';
+import { toPageAnnot } from '../document/annots';
 import { isIdentity } from '../document/freeTransform';
 import { metaPatcher, scopeAfterRegroup } from '../document/groups';
 import {
@@ -201,6 +206,7 @@ import {
   invertMatrix,
   pageTransformToUser,
   transformRect,
+  translationMatrix,
   userBoxToPageRect,
 } from '../document/pageSpace';
 import type { Matrix } from '../document/pageSpace';
@@ -214,6 +220,7 @@ import type {
   PageObject,
   PageSnapshot,
 } from '../document/types';
+import { translateRect } from '../geometry';
 import type { Point, Rect } from '../geometry';
 import { format, t } from '../i18n';
 import {
@@ -619,6 +626,10 @@ interface EnginePage {
   pendingEdits: number;
   /** 有修改在途时到过一份对象列表，没有用（用了会把界面上先改的冲掉）；等修改都有了结果再取一次 */
   reloadAfterEdits: boolean;
+  /** 批注清单同样的三样（批注的修改不动对象列表，分开记，免得挪一下批注重取几千个对象） */
+  annotLoading: number;
+  pendingAnnotEdits: number;
+  reloadAnnotsAfterEdits: boolean;
   /**
    * 写 OCR 文字层那一步做完后的版本号。那一步的 `doc.changed` 不把这一页的识别结果标成可能过时：
    * 只是叠了一层看不见的字，行框还对得上。应答和事件谁先到都不要紧。
@@ -3089,6 +3100,8 @@ export class EngineSession implements EditorHost {
         }
         this.noteChecked(document, [info]);
       }
+      // 批注和表单域跟对象列表什么时候要就什么时候要，各走各的
+      void this.loadAnnots(document, page, display);
       const summaries = await this.listObjects(docId, page.pageId);
       if (!current()) return;
       page.loading = 0;
@@ -3122,6 +3135,44 @@ export class EngineSession implements EditorHost {
       if (page.loading === turn) page.loading = 0;
       // 引擎重启时请求会失败；文档恢复之后会重新取
       if (!isEngineRestarted(error)) console.error('取页面对象失败', error);
+    }
+  }
+
+  /**
+   * 取一页的批注和表单域（`annot.list`）放进 store。引擎还没有这个方法时当页面上没有，这一次运行里不再问。
+   * 这一页有批注的修改在途时先不用这一份（会把界面上先挪、先删的冲掉），等修改都有了结果再取。
+   */
+  private async loadAnnots(
+    document: EngineDocument,
+    page: EnginePage,
+    display: Matrix,
+  ): Promise<void> {
+    const docId = document.docId;
+    // 文档已经关了（`release` 之后还有修改的应答回来）：不用再问
+    const open = () => this.documents.get(document.id) === document;
+    if (docId === null || !open() || this.missingMethods.has(METHOD.ANNOT_LIST)) return;
+    const turn = ++this.loadSequence;
+    page.annotLoading = turn;
+    const current = () =>
+      open() &&
+      page.annotLoading === turn &&
+      document.docId === docId &&
+      document.pages.includes(page);
+    try {
+      const params: AnnotListParams = { docId, pageId: page.pageId };
+      const list = await this.askOptional<AnnotList>(METHOD.ANNOT_LIST, params);
+      if (!list || !current()) return;
+      if (page.pendingAnnotEdits > 0) {
+        page.reloadAnnotsAfterEdits = true;
+        return;
+      }
+      this.store.getState().setPageAnnots(document.id, page.pageId, {
+        version: list.version,
+        annots: list.annots.map((annot) => toPageAnnot(annot, display)),
+      });
+    } catch (error) {
+      // 这一份已经用不上了（文档关了、页删了、又发了一次）：它失败不用记
+      if (current() && !isEngineRestarted(error)) console.error('取页面的批注失败', error);
     }
   }
 
@@ -3170,6 +3221,10 @@ export class EngineSession implements EditorHost {
         if (!document) feedback?.failed(t.host.cannotEdit);
         else this.deleteObjects(document, ids, options?.withSeamGroup === true, feedback);
       },
+      moveAnnots: (page, ids, delta, feedback) =>
+        on((document) => this.moveAnnots(document, page, ids, delta, feedback)),
+      deleteAnnots: (page, ids, feedback) =>
+        on((document) => this.deleteAnnots(document, page, ids, feedback)),
       placeComponent: (page, kind, at, values, feedback, placed) =>
         on((document) => this.placeComponent(document, page, kind, at, values, feedback, placed)),
       placeImage: (page, file, at, kind, placed) =>
@@ -3454,6 +3509,111 @@ export class EngineSession implements EditorHost {
         },
       ),
     );
+  }
+
+  /** 挪批注、表单域（`annot.move`）：框先挪过去，引擎的结果到了以它为准。`delta` 是页面坐标里的距离。 */
+  private moveAnnots(
+    document: EngineDocument,
+    index: number,
+    ids: readonly number[],
+    delta: Point,
+    feedback?: EditFeedback,
+  ): void {
+    const page = document.pages[index];
+    const move =
+      page?.display && pageTransformToUser(page.display, translationMatrix(delta.x, delta.y));
+    if (!page || !move) {
+      feedback?.failed(t.host.cannotEdit);
+      return;
+    }
+    // 位移换到 PDF 用户空间（转过的页方向不一样）；加 0 把 -0 变成 0
+    const userDelta: [number, number] = [move[4] + 0, move[5] + 0];
+    const wanted = new Set(ids);
+    this.store
+      .getState()
+      .patchAnnots(document.id, page.pageId, (annots) =>
+        annots.map((annot) =>
+          wanted.has(annot.id)
+            ? { ...annot, bbox: translateRect(annot.bbox, delta.x, delta.y) }
+            : annot,
+        ),
+      );
+    this.enqueueAnnotEdit(
+      document,
+      page,
+      METHOD.ANNOT_MOVE,
+      (docId, baseVersion): AnnotMoveParams => ({
+        docId,
+        baseVersion,
+        pageId: page.pageId,
+        ids: [...ids],
+        delta: userDelta,
+      }),
+      feedback,
+    );
+  }
+
+  /** 删批注、表单域（`annot.delete`，回复引擎一起删）。 */
+  private deleteAnnots(
+    document: EngineDocument,
+    index: number,
+    ids: readonly number[],
+    feedback?: EditFeedback,
+  ): void {
+    const page = document.pages[index];
+    if (!page) {
+      feedback?.failed(t.host.cannotEdit);
+      return;
+    }
+    const gone = new Set(ids);
+    this.store
+      .getState()
+      .patchAnnots(document.id, page.pageId, (annots) =>
+        annots.filter((annot) => !gone.has(annot.id)),
+      );
+    this.enqueueAnnotEdit(
+      document,
+      page,
+      METHOD.ANNOT_DELETE,
+      (docId, baseVersion): AnnotDeleteParams => ({
+        docId,
+        baseVersion,
+        pageId: page.pageId,
+        ids: [...ids],
+      }),
+      feedback,
+    );
+  }
+
+  /**
+   * 把批注的一条修改排进队列：同 {@link enqueue}，只是这几页要重取的是批注清单。引擎拒绝时框回原处，原因交给
+   * `feedback`。
+   */
+  private enqueueAnnotEdit(
+    document: EngineDocument,
+    page: EnginePage,
+    method: string,
+    params: (docId: number, baseVersion: number) => unknown,
+    feedback?: EditFeedback,
+  ): void {
+    page.pendingAnnotEdits++;
+    document.queue = document.queue.then(async () => {
+      try {
+        await this.command(document, method, params);
+        feedback?.done?.();
+      } catch (error) {
+        page.reloadAnnotsAfterEdits = true;
+        this.reportEditFailure(document, [], error, feedback, [page]);
+      } finally {
+        page.pendingAnnotEdits--;
+        if (page.pendingAnnotEdits === 0 && page.reloadAnnotsAfterEdits) {
+          page.reloadAnnotsAfterEdits = false;
+          if (document.pages.includes(page) && page.display) {
+            void this.loadAnnots(document, page, page.display);
+          }
+        }
+      }
+    });
   }
 
   /**
@@ -5654,9 +5814,12 @@ export class EngineSession implements EditorHost {
     const repainted = new Map<number, { revision: number; rect: Rect | null }>();
     /** 已经没了的对象：和版本号一起换上，不等新的对象列表。等的话这段空档里还会去读、去改不在了的对象 */
     const gone = new Set<string>();
-    for (const { pageId, added, removed, area } of change.changes) {
+    /** 只有批注变了的页：对象列表不用重取 */
+    const annotsOnly = new Set<number>();
+    for (const { pageId, added, removed, modified, area, annots } of change.changes) {
       const index = document.pages.findIndex((page) => page.pageId === pageId);
       if (index < 0) continue;
+      if (annots && added.length + removed.length + modified.length === 0) annotsOnly.add(index);
       // 一次跳了几步历史的话，同一个对象可能去掉了又回来：留给新的对象列表说
       for (const id of removed) if (!added.includes(id)) gone.add(objectId(index, id));
       const display = document.pages[index]!.display;
@@ -5697,14 +5860,19 @@ export class EngineSession implements EditorHost {
     }));
     for (const index of repainted.keys()) {
       const page = document.pages[index];
-      if (page && (page.loaded || page.loading !== 0)) void this.loadPage(document, index);
+      if (!page || !(page.loaded || page.loading !== 0)) continue;
+      // 页面转了、裁了时 display 上面作废了，走整页重取
+      if (annotsOnly.has(index) && page.display) void this.loadAnnots(document, page, page.display);
+      else void this.loadPage(document, index);
     }
-    const stale = [...repainted.keys()].filter(
+    // 只挪、删了批注的页，页面内容没变：识别结果不过期，撤销时也不用重认
+    const contentChanged = [...repainted.keys()].filter((index) => !annotsOnly.has(index));
+    const stale = contentChanged.filter(
       (index) => document.pages[index]?.ocrLayerVersion !== change.version,
     );
     this.store.getState().markOcrStale(document.id, stale);
     this.refreshHistory(document);
-    for (const index of repainted.keys()) {
+    for (const index of contentChanged) {
       const page = document.pages[index];
       if (page) document.repaintWatch?.add(page);
     }
@@ -5795,6 +5963,11 @@ export class EngineSession implements EditorHost {
     this.store
       .getState()
       .remapPages(document.id, pages, (index) => moves.get(index) ?? null, renamed);
+    // 删掉的页的批注清单不留着（页找回来时重新取）
+    this.store.getState().dropAnnots(
+      document.id,
+      ordered.map((info) => info.pageId),
+    );
     // 撤销删页：原来选中的顺延到了下一页上，改成选中找回来的那几页
     if (added.length > 0) this.store.getState().setPageSelection(document.id, added);
     this.noteChecked(document, ordered);
@@ -5894,6 +6067,8 @@ export class EngineSession implements EditorHost {
         this.store.getState().setHistory(document.id, [t.history.opened], 0);
         // 对象编号也是新的：隐藏、锁定的记录会对到别的对象上，清掉
         this.store.getState().clearHiddenAndLocked(document.id);
+        // 批注的编号、页面编号同样是新的
+        this.store.getState().dropAnnots(document.id);
         // 专色这些的颜色编号是新引擎重新编的：记着的原色丢掉，颜色面板重新收集
         this.store.getState().dropNamedColors(document.id);
         const currentPage = this.store.getState().documents[document.id]?.currentPage ?? 0;
@@ -5936,6 +6111,9 @@ function emptyPage(pageId: number): EnginePage {
     loading: 0,
     pendingEdits: 0,
     reloadAfterEdits: false,
+    annotLoading: 0,
+    pendingAnnotEdits: 0,
+    reloadAnnotsAfterEdits: false,
   };
 }
 

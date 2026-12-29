@@ -43,6 +43,7 @@ import {
   tilesSettled,
   waitFor,
 } from './harness.mjs';
+import { buildPdf, streamObject } from './pdf-builder.mjs';
 
 const appBin = resolve(
   process.env.MAGPDF_DESKTOP_BIN ?? join(repo, 'target/release/magpdf-desktop.exe'),
@@ -58,6 +59,9 @@ const SUITE = [
   'fields:comp',
   'fields:path',
   'context:comp',
+  'buttons:annot',
+  'menu:annot',
+  'context:annot',
   'menu:empty',
   'styles',
 ];
@@ -125,6 +129,31 @@ function preparedData() {
   return { scratch };
 }
 
+/**
+ * 批注状态打开的文档：第 1 页一个红块、一个图章、一个便签、一个文本框域，第 2 页一行字（里面有三个 a：查找条输入 a
+ * 以后上一处、下一处才有地方去）。
+ */
+function annotSample() {
+  const annot = (subtype, rect, more) =>
+    `<< /Type /Annot /Subtype /${subtype} /Rect [${rect}] /F 4 /P 3 0 R ${more} >>`;
+  return buildPdf([
+    '<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [9 0 R] /DR << /Font << /Helv 6 0 R >> >> ' +
+      '/DA (/Helv 0 Tf 0 g) >> >>',
+    '<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 5 0 R ' +
+      '/Annots [7 0 R 8 0 R 9 0 R] >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 11 0 R ' +
+      '/Resources << /Font << /F1 6 0 R >> >> >>',
+    streamObject('', '0.9 0.3 0.2 rg 60 700 120 60 re f'),
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    annot('Stamp', '300 700 420 740', '/AP << /N 10 0 R >>'),
+    annot('Text', '300 640 320 660', '/Contents (note)'),
+    annot('Widget', '60 600 220 630', '/FT /Tx /T (PONumber) /DA (/Helv 14 Tf 0 g)'),
+    streamObject('/Type /XObject /Subtype /Form /BBox [0 0 120 40]', '0 0 1 rg 0 0 120 40 re f'),
+    streamObject('', 'BT /F1 14 Tf 60 700 Td (SECOND PAGE AGAIN) Tj ET'),
+  ]);
+}
+
 /** 各种状态下选中什么：按页面坐标（左上角为原点，pt）点。null 是没开文档。 */
 const STATES = {
   empty: null,
@@ -137,6 +166,8 @@ const STATES = {
   text: [[120, 198]],
   image: [[140, 342]],
   form: [[380, 392]],
+  // 批注和表单域：另一份样本（见 annotSample），点图章
+  annot: [[360, 122]],
   comp: 'text',
   barcode: 'code128',
   number: 'container',
@@ -162,7 +193,7 @@ const PREFERENCES = ['常规', '编辑', '识别', '模板', '打印', '快捷�
 if (!(stateName in STATES)) throw new Error(`没有“${stateName}”这种状态`);
 
 const file = join(work, '提单.pdf');
-writeFileSync(file, samplePdf());
+writeFileSync(file, stateName === 'annot' ? annotSample() : samplePdf());
 const running =
   mode === 'styles'
     ? await launchAfterCrash()
@@ -249,6 +280,7 @@ try {
           at: doc.historyAt,
           history: doc.history,
           selection: doc.selection,
+          annots: doc.annotSelection ?? null,
           scope: doc.groupScope ?? null,
           view: doc.view,
           page: doc.currentPage,
@@ -322,6 +354,7 @@ try {
     return (
       doc && {
         selection: doc.selection,
+        annots: doc.annotSelection ?? null,
         at: doc.historyAt ?? doc.history.length - 1,
         view: doc.view,
       }
@@ -398,6 +431,18 @@ try {
       await sleep(300);
       return;
     }
+    // 批注清单和对象列表分开取：没取到就点不中
+    if (stateName === 'annot') {
+      await waitFor(
+        '批注清单取到了',
+        () =>
+          page.evaluate(() => {
+            const s = window.__magpdf.store.getState();
+            return Boolean(s.documents[s.activeDocumentId].annotPages?.size);
+          }),
+        10_000,
+      );
+    }
     let first = true;
     for (const [x, y] of wanted) {
       const at = await pageToScreen(page, x, y);
@@ -409,7 +454,8 @@ try {
     }
     const count = await page.evaluate(() => {
       const s = window.__magpdf.store.getState();
-      return s.documents[s.activeDocumentId].selection.length;
+      const doc = s.documents[s.activeDocumentId];
+      return doc.selection.length + (doc.annotSelection?.ids.length ?? 0);
     });
     if (count !== wanted.length) throw new Error(`选中了 ${count} 个，要 ${wanted.length} 个`);
   }
@@ -489,10 +535,16 @@ try {
     }, baseline);
     await sleep(60);
     // 先都不选再选回来：各面板里填了一半的东西也清掉
-    await page.evaluate((selection) => {
-      const s = window.__magpdf.store.getState();
-      if (s.activeDocumentId) s.setSelection(s.activeDocumentId, selection);
-    }, baseline.selection);
+    await page.evaluate(
+      ([selection, annots]) => {
+        const s = window.__magpdf.store.getState();
+        if (!s.activeDocumentId) return;
+        s.setSelection(s.activeDocumentId, selection);
+        // 批注的选择另外恢复（选对象会清掉它）
+        if (annots) s.setAnnotSelection(s.activeDocumentId, annots);
+      },
+      [baseline.selection, baseline.annots],
+    );
     await sleep(60);
   }
 
@@ -585,7 +637,9 @@ try {
       const lost = await page.evaluate((baseline) => {
         const s = window.__magpdf.store.getState();
         const doc = s.documents[s.activeDocumentId];
-        return Boolean(baseline && doc && baseline.selection.length && !doc.selection.length);
+        if (!baseline || !doc) return false;
+        const objects = baseline.selection.length > 0 && !doc.selection.length;
+        return objects || Boolean(baseline.annots && !doc.annotSelection);
       }, baseline);
       if (lost) problems.push(`菜单 ${title}：按 Esc 收菜单，选中的东西也没了`);
       await reset();
@@ -654,7 +708,10 @@ try {
         const s = window.__magpdf.store.getState();
         const doc = s.documents[s.activeDocumentId];
         const found = doc.snapshot.pages[0].objects.find((o) => o.id === doc.selection[0]);
-        const r = found?.bounds ?? found?.rect;
+        const chosen = doc.annotSelection;
+        const annot =
+          chosen && doc.annotPages?.get(chosen.page)?.annots.find((a) => a.id === chosen.ids[0]);
+        const r = annot?.bbox ?? found?.bounds ?? found?.rect;
         return r ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : { x: 500, y: 780 };
       });
       return pageToScreen(page, box.x, box.y);
@@ -691,6 +748,10 @@ try {
             sub: b.getAttribute('aria-haspopup') === 'menu',
             disabled: b.disabled || b.getAttribute('aria-disabled') === 'true',
             title: b.title,
+            // “这里的对象”里已经选中的那一项（开关那一类打着勾的不算：点了要变）
+            on:
+              b.getAttribute('aria-checked') === 'true' &&
+              Boolean(b.closest('.mg-canvas-menu-objects')),
           })),
         selector,
       );
@@ -712,7 +773,11 @@ try {
           continue;
         }
         if (!item.sub) {
-          await probe(where, item.label, () => click(item.i));
+          await probe(where, item.label, async () => {
+            // 本来就选着的那一个：再点一次没变化是对的
+            already = item.on;
+            await click(item.i);
+          });
           await reset();
           continue;
         }

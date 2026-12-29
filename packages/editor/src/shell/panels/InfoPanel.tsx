@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
 import type { ReactNode, Ref } from 'react';
+import { annotKindName } from '../../document/annots';
 import { colorName, hexToRgb } from '../../document/colors';
 import type { AppColor, PickedColorInfo } from '../../document/colors';
 import { componentName } from '../../document/components';
@@ -11,6 +12,7 @@ import { engineIds } from '../../engine/objectIds';
 import { ptToMm } from '../../geometry';
 import type { Rect } from '../../geometry';
 import { format, t } from '../../i18n';
+import { selectedAnnots } from '../../store/annots';
 import { selectionFrame } from '../../store/arrange';
 import { activeDocument, useEditorStore } from '../../store/editorStore';
 import type { DocumentState } from '../../store/editorStore';
@@ -20,6 +22,7 @@ import type { LengthUnit } from '../../units';
 import { cssPxPerPt } from '../../view/viewState';
 import { overlayOnlyDetail } from '../DocumentBanner';
 import { useEditorHost } from '../editorHost';
+import { annotBoxRows } from './AnnotProperties';
 import { NumberSection } from './NumberSection';
 import { pageFacts, pageSizeText } from './pageFacts';
 import { PanelFrame } from './PanelFrame';
@@ -274,6 +277,19 @@ function ObjectSection({
   const unit = useEditorStore((s) => s.settings.unit);
   const objects = selectedObjects(doc.snapshot, doc.selection);
   const [first] = objects;
+  const annots = selectedAnnots(doc);
+  if (annots) {
+    const [only] = annots.annots;
+    const kind =
+      only && annots.annots.length === 1
+        ? annotKindName(only)
+        : format(t.annots.count, { n: annots.annots.length });
+    return (
+      <Section title={t.info.object}>
+        <Rows rows={[[t.info.kind, kind], ...annotBoxRows(annots.annots, unit)]} />
+      </Section>
+    );
+  }
   if (!first) {
     return (
       <Section title={t.info.object}>

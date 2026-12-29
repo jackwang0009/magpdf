@@ -1,10 +1,12 @@
 import { useEffect, useMemo } from 'react';
+import { annotKindName } from '../document/annots';
 import { componentName } from '../document/components';
 import { fillSummary } from '../document/fillFields';
 import { selectedGroup } from '../document/groups';
 import { autoOcrDone } from '../document/ocr';
 import { jobWords } from '../engine/jobWords';
 import { format, t } from '../i18n';
+import { selectedAnnots } from '../store/annots';
 import { activeDocument, useEditorStore } from '../store/editorStore';
 import { fixed, fromPt, lengthNumber } from '../units';
 import { formatMs } from '../canvas/frameStats';
@@ -92,6 +94,15 @@ export function StatusBar({ devTools = false }: { readonly devTools?: boolean })
         })
       : '';
 
+  const annots = selectedAnnots(doc);
+  if (annots) {
+    const [only] = annots.annots;
+    selectionText =
+      only && annots.annots.length === 1
+        ? format(t.annots.selectedOne, { kind: annotKindName(only) })
+        : format(t.annots.selectedMany, { n: annots.annots.length });
+  }
+
   if (placing) {
     selectionText = format(t.components.placing, {
       name: typeof placing === 'string' ? componentName(placing) : t.components.items[placing.kind],
@@ -164,7 +175,10 @@ export function StatusBar({ devTools = false }: { readonly devTools?: boolean })
           ) : null}
         </span>
       ) : null}
-      {selectionText ? <span>{selectionText}</span> : null}
+      {/* 一直在（空着时只给读屏，不占地方）：选中了什么，读屏软件念得到 */}
+      <span className={selectionText ? undefined : 'mg-visually-hidden'} aria-live="polite">
+        {selectionText}
+      </span>
       {pointer ? (
         <span className="mg-status-pointer">
           {format(t.status.pointer, {

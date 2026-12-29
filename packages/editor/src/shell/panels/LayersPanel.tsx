@@ -4,7 +4,15 @@ import type { IconName } from '@magpdf/ui';
 import { memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { DragEvent, KeyboardEvent, MouseEvent, ReactNode } from 'react';
 import { canvasRegistry } from '../../canvas/canvasController';
+import { annotLabel, annotsTopDown } from '../../document/annots';
 import { format, t } from '../../i18n';
+import {
+  annotDeleteBlocked,
+  pageAnnots,
+  pickAnnot,
+  requestAnnotDelete,
+  selectedAnnots,
+} from '../../store/annots';
 import { clipWithShape, planClip, planRelease, releaseClip } from '../../store/clipEdit';
 import { copyBlocked, copyObjects, cutBlocked, cutObjects } from '../../store/clipboard';
 import { activeDocument, editorStore, useEditorStore } from '../../store/editorStore';
@@ -52,6 +60,7 @@ import { useEditorHost } from '../editorHost';
 import { ShellContext } from '../shellContext';
 import { useTextNames } from '../textNames';
 import type { TextNameOf } from '../textNames';
+import { ANNOT_GROUP_KEY, ANNOT_ROW_PREFIX, AnnotRows, annotRowKey } from './AnnotRows';
 import { writeSystemClipboard } from '../systemClipboard';
 import type { CommandId } from '../../tools/shortcuts';
 import { keyHint } from '../../tools/userShortcuts';
@@ -467,7 +476,8 @@ function sameIds(a: readonly string[], b: readonly string[]): boolean {
  * 图层面板：按页列出对象（顶层在上），点选与画布选区同步；编组收成一行，可以展开；不在编组里的对象，同一个 PDF 图层的、
  * 排成一段的文字也各收成一行（见 `layerTree`）。文字行的名字是它的文字内容（见 `shell/textNames`）。按名字、文字
  * 内容、种类、图层名或“不打印”筛选；拖动一行（或选中的几行）放到同一层别的行的上面或下面，调整层级。只能叠加内容的页、筛选的时候不能拖。每一行前面是“显示”“锁定”
- * 两个开关：隐藏只在本次会话有效（方案 4.3），锁定尽量存进文件（见 `store/grouping`）。双击名字改名。
+ * 两个开关：隐藏只在本次会话有效（方案 4.3），锁定尽量存进文件（见 `store/grouping`）。双击名字改名。当前页有批注、
+ * 表单域时最上面多一组“批注和表单域”（见 `AnnotRows`）。
  *
  * 一页的对象可以有几千个，所以做了三件事：每一行是 `memo` 过的 [`ObjectRow`]、[`ContainerRow`]，列表重画时没变的行
  * 不重画；收起的行里面的不生成；样式表里让屏外的行不排版、不绘制（`shell.css` 里的 `.mg-layers > li`）。
@@ -582,6 +592,23 @@ export function LayersPanel({ api }: { readonly api?: PanelVisibility }) {
     page && !page.overlayOnly && !query && documentRestriction(doc, 'modify') === null,
   );
   const selection = new Set(doc?.selection ?? []);
+  // 批注和表单域：当前页的，从上到下；筛选时按行上的名字找
+  const annots = pageNumber === undefined ? undefined : pageAnnots(doc, pageNumber);
+  const annotRows = useMemo(
+    () =>
+      annotsTopDown(annots ?? []).filter(
+        (annot) => !query || annotLabel(annot).toLowerCase().includes(query),
+      ),
+    [annots, query],
+  );
+  const annotsOpen = open.get(openKey(documentId, ANNOT_GROUP_KEY)) ?? true;
+  /** 列表最前面批注那一组占几行 */
+  const annotItems = annotRows.length === 0 ? 0 : 1 + (annotsOpen ? annotRows.length : 0);
+  const picked = selectedAnnots(doc);
+  const chosenHere = picked && picked.page === pageNumber ? picked.annots : null;
+  const chosenIds = new Set((chosenHere ?? []).map((annot) => annot.id));
+  /** 工具栏的删除删的批注：这一页上选中、列出来的 */
+  const annotsToDelete = annotRows.filter((annot) => chosenIds.has(annot.id));
   const spacer = tree.some((node) => node.kind !== 'object');
   const hidden = new Set(doc?.hidden ?? []);
   /** 列表里列出的对象，从上到下（收起的行里的也算） */
@@ -616,13 +643,18 @@ export function LayersPanel({ api }: { readonly api?: PanelVisibility }) {
           doc.groupScope,
         ).filter((id) => selection.has(id))
       : [];
-  /** 和编辑菜单、画布右键菜单的“删除”同一套条件（见 `store/deleteRequest`） */
-  const deleteSelectionReason = doc
-    ? orSelectFirst(deleteBlocked(doc, toDelete))
-    : t.unavailable.noDocument;
+  /** 和编辑菜单、画布右键菜单的“删除”同一套条件（见 `store/deleteRequest`、`store/annots`） */
+  const deleteSelectionReason = !doc
+    ? t.unavailable.noDocument
+    : annotsToDelete.length > 0
+      ? annotDeleteBlocked(doc)
+      : orSelectFirst(deleteBlocked(doc, toDelete));
 
   const menuNode = menu && menu.documentId === documentId ? nodes.get(menu.key) : undefined;
   const shownMenu = menuNode ? menu : null;
+  // 批注行上的右键菜单只有“删除”
+  const annotMenu =
+    menu && menu.documentId === documentId && menu.key.startsWith(ANNOT_ROW_PREFIX) ? menu : null;
   // 右键菜单对着谁（和画布上一样）：点的这行选中着时是选中的全部，否则（选不中的行）只有它自己
   const target = !menuNode
     ? []
@@ -684,6 +716,14 @@ export function LayersPanel({ api }: { readonly api?: PanelVisibility }) {
     latestPage.current = page;
   });
   const selected = doc?.selection;
+  // 画布上选中批注：那一组展开，滚到看得见
+  const revealAnnot = chosenHere?.[0]?.id;
+  useEffect(() => {
+    if (revealAnnot === undefined) return;
+    const group = openKey(documentId, ANNOT_GROUP_KEY);
+    setOpen((now) => (now.get(group) === false ? new Map(now).set(group, true) : now));
+    setReveal({ key: annotRowKey(revealAnnot) });
+  }, [documentId, pageNumber, revealAnnot]);
   useEffect(() => {
     const own = fromPanel.current;
     fromPanel.current = null;
@@ -929,6 +969,31 @@ export function LayersPanel({ api }: { readonly api?: PanelVisibility }) {
     };
   }, [documentId, host, setSelection, setHidden, setGroupScope]);
 
+  /** 删这一页上的这几个批注（和编辑菜单的“删除”同一个入口） */
+  const deleteAnnots = (ids: readonly number[]) => {
+    setMenu(null);
+    if (!documentId || pageNumber === undefined) return;
+    const target = { page: pageNumber, ids };
+    requestAnnotDelete(editorStore, documentId, target, host?.documentEditor(documentId));
+  };
+
+  const openAnnotMenu = (event: MouseEvent<HTMLLIElement>, id: number) => {
+    if (!documentId || pageNumber === undefined) return;
+    event.preventDefault();
+    // 点在没选中的行上改选它
+    if (!chosenIds.has(id)) pickAnnot(editorStore, documentId, pageNumber, id, false);
+    const opener = event.currentTarget.querySelector<HTMLButtonElement>('button.mg-layer');
+    const row = event.currentTarget.getBoundingClientRect();
+    const keyboard = event.clientX === 0 && event.clientY === 0;
+    setMenu({
+      documentId,
+      key: annotRowKey(id),
+      x: keyboard ? row.left : event.clientX,
+      y: keyboard ? row.bottom : event.clientY,
+      opener,
+    });
+  };
+
   const deleteLayers = (ids: readonly string[]) => {
     setMenu(null);
     if (!documentId) return;
@@ -1062,6 +1127,10 @@ export function LayersPanel({ api }: { readonly api?: PanelVisibility }) {
     );
   };
 
+  const toggleAnnots = (expand: boolean) => {
+    setOpen((now) => new Map(now).set(openKey(documentId, ANNOT_GROUP_KEY), expand));
+  };
+
   /**
    * 用键盘走到行上时：上下键在行之间走，左右键收起、展开或回到上一层的行，F2 改名。鼠标点过的行不接方向键，树里没有
    * 事可做的左右键也不接，这两样照旧微移选中的对象。
@@ -1076,18 +1145,22 @@ export function LayersPanel({ api }: { readonly api?: PanelVisibility }) {
     }
     const items = Array.from(event.currentTarget.children);
     const at = items.indexOf(from.closest('li')!);
-    const row = rows[at];
-    if (!row) return;
+    // 最前面是批注那一组（组一行，展开时每个批注一行），后面才是对象的行
+    const annot = at >= 0 && at < annotItems;
+    const row = annot ? undefined : rows[at - annotItems];
+    if (!annot && !row) return;
     if (event.key === 'F2') {
+      if (!row) return;
       event.preventDefault();
       rowActions.startRename(row.node.key);
       return;
     }
     if (event.shiftKey || clicked.current) return;
+    const last = annotItems + rows.length - 1;
     let next = at;
     switch (event.key) {
       case 'ArrowDown':
-        next = Math.min(rows.length - 1, at + 1);
+        next = Math.min(last, at + 1);
         break;
       case 'ArrowUp':
         next = Math.max(0, at - 1);
@@ -1096,22 +1169,34 @@ export function LayersPanel({ api }: { readonly api?: PanelVisibility }) {
         next = 0;
         break;
       case 'End':
-        next = rows.length - 1;
+        next = last;
         break;
       case 'ArrowRight':
+        if (!row) {
+          if (at !== 0) return;
+          if (!annotsOpen) toggleAnnots(true);
+          else next = Math.min(last, at + 1);
+          break;
+        }
         if (row.node.kind === 'object') return;
         if (!row.expanded) rowActions.toggle(row.node.key, true);
-        else next = Math.min(rows.length - 1, at + 1);
+        else next = Math.min(last, at + 1);
         break;
       case 'ArrowLeft':
+        if (!row) {
+          if (at !== 0) next = 0;
+          else if (annotsOpen) toggleAnnots(false);
+          else return;
+          break;
+        }
         if (row.node.kind !== 'object' && row.expanded) {
           rowActions.toggle(row.node.key, false);
           break;
         }
         if (nodeDepth(row.node) === 0) return;
-        for (let i = at - 1; i >= 0; i--) {
+        for (let i = at - annotItems - 1; i >= 0; i--) {
           if (nodeDepth(rows[i]!.node) < nodeDepth(row.node)) {
-            next = i;
+            next = i + annotItems;
             break;
           }
         }
@@ -1145,7 +1230,9 @@ export function LayersPanel({ api }: { readonly api?: PanelVisibility }) {
             disabled={deleteSelectionReason !== null}
             reason={deleteSelectionReason}
             onClick={() => {
-              if (deleteSelectionReason === null) deleteLayers(toDelete);
+              if (deleteSelectionReason !== null) return;
+              if (annotsToDelete.length > 0) deleteAnnots(annotsToDelete.map((annot) => annot.id));
+              else deleteLayers(toDelete);
             }}
           />
         </>
@@ -1173,6 +1260,16 @@ export function LayersPanel({ api }: { readonly api?: PanelVisibility }) {
               if (!event.currentTarget.contains(event.relatedTarget)) clicked.current = false;
             }}
           >
+            {annotRows.length > 0 && documentId && pageNumber !== undefined ? (
+              <AnnotRows
+                annots={annotRows}
+                open={annotsOpen}
+                chosen={chosenIds}
+                onToggle={toggleAnnots}
+                onPick={(id, extend) => pickAnnot(editorStore, documentId, pageNumber, id, extend)}
+                onMenu={openAnnotMenu}
+              />
+            ) : null}
             {rows.map(({ node, expanded }, at) => {
               const fact = facts[at]!;
               const { lock } = fact;
@@ -1199,7 +1296,7 @@ export function LayersPanel({ api }: { readonly api?: PanelVisibility }) {
                     locked={lock.locked}
                     lockBlocked={lock.blocked ?? ''}
                     sessionOnly={lock.sessionOnly}
-                    spacer={spacer}
+                    spacer={spacer || annotItems > 0}
                     noPrint={printsNot(object)}
                     problem={fact.problem}
                     markKind={found?.kind ?? ''}
@@ -1228,11 +1325,32 @@ export function LayersPanel({ api }: { readonly api?: PanelVisibility }) {
               );
             })}
           </ul>
-          {query && rows.length === 0 ? <p className="mg-empty">{t.layers.noMatch}</p> : null}
+          {query && rows.length === 0 && annotRows.length === 0 ? (
+            <p className="mg-empty">{t.layers.noMatch}</p>
+          ) : null}
         </>
       ) : (
         <p className="mg-empty">{t.documents.none}</p>
       )}
+      {annotMenu ? (
+        <ContextMenu
+          x={annotMenu.x}
+          y={annotMenu.y}
+          label={t.annots.group}
+          opener={annotMenu.opener}
+          className="mg-layer-context-menu"
+          onClose={() => setMenu(null)}
+        >
+          <ContextMenuItem
+            icon="trash"
+            label={t.menuItems.delete}
+            shortcut={keyOf('edit.delete')}
+            disabled={annotDeleteBlocked(doc) !== null}
+            title={commandTitle('edit.delete', annotDeleteBlocked(doc))}
+            onSelect={() => deleteAnnots(annotsToDelete.map((annot) => annot.id))}
+          />
+        </ContextMenu>
+      ) : null}
       {shownMenu && menuNode ? (
         <ContextMenu
           x={shownMenu.x}

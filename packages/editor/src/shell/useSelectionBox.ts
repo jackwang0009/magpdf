@@ -6,6 +6,7 @@ import { reframeSelection, selectionFrame } from '../store/arrange';
 import { editorStore, useEditorStore } from '../store/editorStore';
 import type { DocumentState } from '../store/editorStore';
 import { moveReason, uniformReason } from '../store/transformLimits';
+import { annotOnlyReason } from '../store/unavailable';
 import { keyHint } from '../tools/userShortcuts';
 import { useEditorHost } from './editorHost';
 
@@ -69,7 +70,7 @@ export function useSelectionBox(doc: DocumentState | undefined): SelectionBox {
   const reason = inSession
     ? t.transform.inSession
     : !doc || !frame
-      ? t.transform.nothingSelected
+      ? (annotOnlyReason(doc) ?? t.transform.nothingSelected)
       : frame === 'across'
         ? t.transform.acrossPages
         : (moveReason(doc, doc.selection) ?? undefined);

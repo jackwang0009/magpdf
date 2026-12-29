@@ -8,4 +8,8 @@ export type PageChange = { pageId: number, added: Array<number>, removed: Array<
  * 这一页画面可能变了的地方 `[left, bottom, right, top]`（PDF 用户空间）：动过的对象改之前和改之后
  * 包围盒的并集。界面只重画和它相交的瓦片；没有这一项时整页重画。V05 加的，《接口协议》第 7 节还没写。
  */
-area?: [number, number, number, number] | null, };
+area?: [number, number, number, number] | null, 
+/**
+ * 这一页上的批注、表单域变了（挪了、删了，或者撤销、重做了这些）：界面重新要 `annot.list`。没变时省略。
+ */
+annots?: boolean, };

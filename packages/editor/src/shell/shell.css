@@ -1247,6 +1247,14 @@ html.mg-carrying-blocked * {
   color: var(--mg-accent-text);
   cursor: pointer;
 }
+/* 批注的内容开头、表单域的名字 */
+.mg-annot-text {
+  margin: 0 0 8px;
+  overflow-wrap: anywhere;
+  font-size: var(--mg-font-size-small);
+  line-height: 1.5;
+  user-select: text;
+}
 .mg-props-hint {
   margin: 4px 0 0;
   color: var(--mg-text-muted);
@@ -1752,6 +1760,11 @@ html.mg-carrying-blocked * {
 .mg-layer-row .mg-layer {
   flex: 1;
   min-width: 0;
+}
+/* 批注行没有显示、锁定两个开关：空着同样宽的位置，名字对齐 */
+.mg-layer-gap {
+  flex: none;
+  width: 21px;
 }
 .mg-layer-toggle {
   flex: none;

@@ -43,6 +43,7 @@ use magpdf_content::PdfDocument;
 use magpdf_content::content::Content;
 use magpdf_content::content::inline::handle_begin_image;
 use magpdf_content::content::parser::{Element, StreamParser, name_decode};
+use magpdf_content::pdf::annots::{self, AnnotsError};
 use magpdf_content::pdf::noprint::{self, NoPrintError};
 use magpdf_content::pdf::object::{PdfDict, PdfObject};
 use magpdf_content::pdf::overlay::{OverlayLayerError, register};
@@ -112,6 +113,9 @@ pub enum SaveError {
     /// 设为不打印的对象没能包进图层（[`hide_from_print`]）。
     #[error("不打印的设置写不进文件：{0}")]
     NoPrint(#[from] NoPrintError),
+    /// 会话里挪过、删过的批注没能落实进文件（[`annots::apply`]）。
+    #[error("批注的改动写不进文件：{0}")]
+    Annots(#[from] AnnotsError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -313,8 +317,8 @@ pub fn incremental_save(
     })
 }
 
-/// PDFium 完整存一份，补回删掉的默认图形状态；改过页序时按页序重写页树，再补登记套打底图的图层、并起定义的副本、
-/// 给不打印的内容套图层。两种保存都从这里走。
+/// PDFium 完整存一份，补回删掉的默认图形状态；改过页序时按页序重写页树，再落实批注的改动、补登记套打底图的图层、
+/// 并起定义的副本、给不打印的内容套图层。两种保存都从这里走。
 fn written_in_order(
     doc: &Document<'_>,
     edits: PageEdits<'_>,
@@ -329,6 +333,11 @@ fn written_in_order(
     };
     let written = match edits.order {
         Some(order) => apply_page_order(&written, order)?,
+        None => written,
+    };
+    // 删掉的页上的批注不在页面上了，只去掉记号
+    let written = match annots::apply(&written, password.unwrap_or_default())? {
+        Some(applied) => Arc::new(applied),
         None => written,
     };
     // 页序写好之后再登记：删掉的页上的底图不算
@@ -374,6 +383,30 @@ pub(crate) fn hide_from_print(
         return Ok(None);
     }
     noprint::apply(bytes, candidates, password)
+}
+
+/// 提取页面、打印、导出用的新文件（`pages` 页，没有加密）里落实会话里挪过、删过的批注（[`annots::apply`]）。那一遍是
+/// 往后追加的，删掉的批注还躺在前面的字节里：改了东西时只留引用得到的对象再写一遍（照 [`full_save`]，重新打开
+/// 页数对才用）。
+pub(crate) fn settle_annots_in_new(
+    lib: &Library,
+    bytes: Vec<u8>,
+    pages: usize,
+) -> Result<Vec<u8>, AnnotsError> {
+    let bytes = Arc::new(bytes);
+    let Some(applied) = annots::apply(&bytes, "")? else {
+        return Ok(Arc::unwrap_or_clone(bytes));
+    };
+    let applied = Arc::new(applied);
+    if let Ok(parsed) = PdfDocument::load_shared(Arc::clone(&applied)) {
+        let compacted = Arc::new(save_reachable(&parsed).bytes);
+        let opens = Document::load_shared(lib, Arc::clone(&compacted), None)
+            .is_ok_and(|reopened| reopened.page_count() == pages);
+        if opens {
+            return Ok(Arc::unwrap_or_clone(compacted));
+        }
+    }
+    Ok(Arc::unwrap_or_clone(applied))
 }
 
 /// 任务进程拼出来的新文件（批量生成、拆分），`pages` 页：里面带不打印标记的内容和存盘一样套上图层。`used`：原来的

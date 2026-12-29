@@ -36,6 +36,8 @@ import {
   undoPose,
 } from '../document/freeTransform';
 import type { TransformSession } from '../document/freeTransform';
+import { annotsAt, topAnnotAt } from '../document/annots';
+import type { PageAnnot } from '../document/annots';
 import { gridLines, gridSteps } from '../document/grid';
 import { expandToUnits, pageIndex, scopeMembers, unitGroup, unitIds } from '../document/groups';
 import type { GroupScope } from '../document/groups';
@@ -92,8 +94,23 @@ import { clipWithShape, releaseClip } from '../store/clipEdit';
 import { copyObjects, cutObjects, duplicateObjects, pasteClipboard } from '../store/clipboard';
 import type { ClipboardWriter, PasteMode, PasteTarget } from '../store/clipboard';
 import { requestDelete } from '../store/deleteRequest';
+import {
+  fixedReason,
+  pageAnnots,
+  refusedForAnnots,
+  requestAnnotDelete,
+  requestAnnotMove,
+  selectAnnots,
+  selectedAnnots,
+} from '../store/annots';
 import { findObject, newTextStyle, shownFontSize, shownTheme } from '../store/editorStore';
-import type { DocumentState, EditorState, EditorStore, Placement } from '../store/editorStore';
+import type {
+  CanvasMenu,
+  DocumentState,
+  EditorState,
+  EditorStore,
+  Placement,
+} from '../store/editorStore';
 import { findRegistry } from '../store/findSession';
 import { explodableSelection, explodeForm } from '../store/formExplode';
 import { dissolveComponents } from '../store/dissolve';
@@ -110,11 +127,13 @@ import {
   mayAddOnPage,
   mayEditObject,
   permitted,
+  readOnlyReason,
   tooNewReason,
 } from '../store/pageAccess';
 import { applyColor, pickedMessage, pickRefusedMessage } from '../store/paint';
 import { distortReason, moveReason, rotateReason, uniformReason } from '../store/transformLimits';
 import type {
+  AnnotContext,
   InteractionOverlay,
   ObjectRef,
   ToolContext,
@@ -164,6 +183,7 @@ import { GlTileRenderer, parseCssColor } from './glRenderer';
 import { MockTileProvider } from './mockTileProvider';
 import { MARK_SIZE, badgeRect, drawOverlay } from './overlay';
 import type {
+  AnnotMarks,
   CanvasMark,
   CarriedMark,
   FieldBadge,
@@ -1159,6 +1179,8 @@ export class CanvasController {
       this.invalidate();
       return true;
     }
+    // 选中的是批注、表单域：编组、对齐、变换这些做不了
+    if (refusedForAnnots(this.store, command)) return true;
     switch (command) {
       case 'object.freeTransform':
         this.startTransform();
@@ -1589,6 +1611,7 @@ export class CanvasController {
       // 放置状态变了、输过权限密码：光标跟着变
       this.updateCursor();
     }
+    if (doc.annotSelection !== prevDoc?.annotSelection) this.updateCursor();
     if (state.placing !== previous.placing) {
       // 点了组件、选好了图片：先把预览要来，移到页上时就有了
       if (!state.placing) this.placingPreview = null;
@@ -1812,6 +1835,7 @@ export class CanvasController {
     // 右键菜单开着时描的是清单里停在上面的那一项，鼠标最后在画布上的位置不算数
     const menu = state.canvasMenu?.documentId === this.documentId ? state.canvasMenu : null;
     const highlighted = menu?.highlight ? this.objectById(menu.highlight) : undefined;
+    const annots = this.annotMarks(view, menu);
     const hoverRect = menu
       ? highlighted
         ? docRectToScreen(view, highlighted.docRect)
@@ -1844,6 +1868,7 @@ export class CanvasController {
       findFocus: find.focus,
       numberMarks: this.numberMarkQuads(view, placed),
       hover: hoverRect,
+      annots,
       // 自由变换、斜切时画跟着变的框，平时的选框不画
       selected: transform.frame ? [] : outlined,
       selectionBox: transform.frame ? null : selectionBox,
@@ -2362,7 +2387,8 @@ export class CanvasController {
     };
   }
 
-  private hoverRect(view: ViewState, selection: readonly string[]): Rect | null {
+  /** 指针指着、能描外框的地方：拖着、拿着组件、停在标尺和参考线上、用别的工具时没有。 */
+  private hoverPoint(): Point | null {
     if (!this.hoverScreen || this.overlay || this.tools.effective !== 'select' || this.ordering) {
       return null;
     }
@@ -2370,8 +2396,14 @@ export class CanvasController {
     if (this.carry || this.store.getState().placing) return null;
     // 停在标尺、参考线上时抓到的是参考线，不描下面的对象
     if (this.transforming || this.guideDrag || onRuler(this.hoverScreen)) return null;
-    if (this.guideAt(this.hoverScreen)) return null;
-    const id = this.hitAt(this.hoverScreen);
+    return this.guideAt(this.hoverScreen) ? null : this.hoverScreen;
+  }
+
+  private hoverRect(view: ViewState, selection: readonly string[]): Rect | null {
+    const at = this.hoverPoint();
+    // 批注盖在内容上面：指着批注时不描下面的对象
+    if (!at || this.annotAt(at)) return null;
+    const id = this.hitAt(at);
     if (!id || selection.includes(id)) return null;
     // 编组里的对象描整个单位的外框，藏起来的成员不算
     const pages = this.toolPages();
@@ -2382,6 +2414,57 @@ export class CanvasController {
     });
     const box = unionRects(rects);
     return box ? docRectToScreen(view, box) : null;
+  }
+
+  /** 叠加层上批注、表单域的框：指着的（右键菜单开着时是清单里停在上面的那个）、选中的、拖着的。 */
+  private annotMarks(view: ViewState, menu: CanvasMenu | null): AnnotMarks | null {
+    const doc = this.document;
+    if (!doc?.annotPages?.size) return null;
+    const onScreen = (page: number, annot: PageAnnot): Rect[] => {
+      const rect = this.annotRect(page, annot);
+      return rect ? [docRectToScreen(view, rect)] : [];
+    };
+    const chosen = selectedAnnots(doc);
+    const selected = chosen ? chosen.annots.flatMap((annot) => onScreen(chosen.page, annot)) : [];
+    const dragged = this.overlay?.annots?.map((rect) => docRectToScreen(view, rect)) ?? [];
+    let hover: Rect | null = null;
+    if (menu) {
+      const page = menu.at?.page;
+      const id = menu.highlightAnnot;
+      const annot =
+        page === undefined || id === undefined
+          ? undefined
+          : pageAnnots(doc, page).find((each) => each.id === id);
+      if (annot) hover = onScreen(page!, annot)[0] ?? null;
+    } else {
+      const at = this.hoverPoint();
+      const found = at && this.annotAt(at);
+      if (found) {
+        const annot = pageAnnots(doc, found.page).find((each) => each.id === found.id);
+        const already = chosen?.page === found.page && annot && chosen.annots.includes(annot);
+        if (annot && !already) hover = onScreen(found.page, annot)[0] ?? null;
+      }
+    }
+    return hover || selected.length > 0 || dragged.length > 0 ? { hover, selected, dragged } : null;
+  }
+
+  /** 批注在文档（布局）坐标里的框。 */
+  private annotRect(page: number, annot: PageAnnot): Rect | undefined {
+    if (page >= this.layout.pageCount) return undefined;
+    const pageRect = this.layout.pageRect(page);
+    return translateRect(annot.bbox, pageRect.x, pageRect.y);
+  }
+
+  /** 屏幕上这一点下面最上面的批注、表单域。 */
+  private annotAt(screen: Point): { readonly page: number; readonly id: number } | null {
+    const doc = this.document;
+    // 多数文档一个批注也没有：先问有没有清单
+    if (!doc?.annotPages?.size) return null;
+    const hit = this.layout.pageAtPoint(screenToDoc(this.view, screen));
+    if (!hit) return null;
+    const tolerance = 3 / cssPxPerPt(this.view.zoom);
+    const annot = topAnnotAt(pageAnnots(doc, hit.index), hit.local, tolerance);
+    return annot ? { page: hit.index, id: annot.id } : null;
   }
 
   private scrollbars(view: ViewState, vp: Size): OverlayScene['scrollbars'] {
@@ -2588,7 +2671,12 @@ export class CanvasController {
     this.hoverScreen = screen;
     this.pointerDown = true;
     const modified = event.shiftKey || event.altKey || event.ctrlKey || event.metaKey;
-    if (event.button === 0 && !modified && this.tools.effective === 'select') {
+    if (
+      event.button === 0 &&
+      !modified &&
+      this.tools.effective === 'select' &&
+      !this.annotAt(screen)
+    ) {
       this.fieldPress = screen;
     }
     this.applyEffects(
@@ -2691,18 +2779,31 @@ export class CanvasController {
       hit && page
         ? linearHitTester.objectsAtPoint(page, hit.local, 3 / cssPxPerPt(this.view.zoom))
         : [];
-    // 光标下已经有选中的就不动选区（可能是从清单、图层面板里挑的、压在下面的那个）；没有就选最上面能选的
+    const annots = hit
+      ? annotsAt(pageAnnots(doc, hit.index), hit.local, 3 / cssPxPerPt(this.view.zoom))
+      : [];
+    const chosen = selectedAnnots(doc);
+    // 光标下已经有选中的就不动选区（可能是从清单、图层面板里挑的、压在下面的那个）；没有就选最上面能选的，
+    // 批注盖在内容上面
     let blank = !under.some((object) => doc.selection.includes(object.id));
-    const top = blank ? this.hitAt(screen) : null;
-    if (top) {
-      state.setSelection(this.documentId, this.units([top]));
+    if (hit && chosen?.page === hit.index && annots.some((a) => chosen.annots.includes(a))) {
       blank = false;
+    } else if (blank && hit && annots[0]) {
+      selectAnnots(this.store, this.documentId, { page: hit.index, ids: [annots[0].id] });
+      blank = false;
+    } else if (blank) {
+      const top = this.hitAt(screen);
+      if (top) {
+        state.setSelection(this.documentId, this.units([top]));
+        blank = false;
+      }
     }
     state.setCanvasMenu({
       documentId: this.documentId,
       x: event.clientX,
       y: event.clientY,
       objects: under.map((object) => object.id),
+      annots: annots.map((annot) => annot.id),
       blank,
       ...(hit ? { at: { page: hit.index, point: hit.local } } : {}),
     });
@@ -2749,6 +2850,8 @@ export class CanvasController {
       });
       return;
     }
+    // 批注盖在内容上面：双击它不去改下面的字
+    if (this.annotAt(screen)) return;
     const id = this.hitAt(screen);
     const target = id ? this.objectById(id) : undefined;
     // 编组：一层一层进去，到最里面才是改字、拆内容组
@@ -4567,6 +4670,7 @@ export class CanvasController {
       options: this.store.getState().toolOptions,
       shapeKind: this.store.getState().shapeSettings.shape,
       expand: (ids) => this.units(ids),
+      annots: this.annotContext(),
       addBlocked: (page) => addBlockedByPage(this.document, page),
       ...(doc?.permissions ? { permissions: doc.permissions } : {}),
       ...(doc
@@ -4581,6 +4685,28 @@ export class CanvasController {
       ...(scope ? { scope } : {}),
       ...(uiLocked?.size ? { uiLocked } : {}),
       ...(viewAids.snap ? { snap: this.snapFor(viewAids.snapTo) } : {}),
+    };
+  }
+
+  /** 批注和表单域给选择工具的那一份（《交互设计》2.8）。 */
+  private annotContext(): AnnotContext {
+    const doc = this.document;
+    const selected = selectedAnnots(doc);
+    return {
+      hit: (screen) => this.annotAt(screen),
+      selected: selected
+        ? { page: selected.page, ids: selected.annots.map((annot) => annot.id) }
+        : null,
+      held: doc?.annotSelection !== undefined,
+      box: (page, id) => {
+        const annot = pageAnnots(this.document, page).find((each) => each.id === id);
+        return annot && this.annotRect(page, annot);
+      },
+      frozen: (page) =>
+        readOnlyReason(this.document?.snapshot.pages[page]) !== null ||
+        documentRestriction(this.document, 'modify') !== null,
+      fixed: (page, ids) =>
+        fixedReason(pageAnnots(this.document, page).filter((annot) => ids.includes(annot.id))),
     };
   }
 
@@ -4645,6 +4771,21 @@ export class CanvasController {
           break;
         case 'leaveGroup':
           state.setGroupScope(this.documentId, null);
+          break;
+        case 'setAnnotSelection':
+          selectAnnots(this.store, this.documentId, effect.selection);
+          break;
+        case 'moveAnnots':
+          requestAnnotMove(
+            this.store,
+            this.documentId,
+            effect,
+            { x: effect.dx, y: effect.dy },
+            this.editor,
+          );
+          break;
+        case 'deleteAnnots':
+          requestAnnotDelete(this.store, this.documentId, effect, this.editor);
           break;
         case 'moveObjects':
           if (this.editor) {

@@ -9,6 +9,7 @@ import { useCallback, useEffect } from 'react';
 import type { CanvasController } from '../canvas/canvasController';
 import { readClipboardData, writeClipboardData } from '../document/clipboardData';
 import type { ClipboardContent } from '../document/clipboardData';
+import { refusedForAnnots } from '../store/annots';
 import type { ClipboardWriter, PasteMode, PasteTarget } from '../store/clipboard';
 import type { EditorStore } from '../store/editorStore';
 import { isTextInputTarget } from '../tools/shortcuts';
@@ -84,6 +85,8 @@ export function useClipboard(
       const controller = activeController();
       const { activeDocumentId, documents } = store.getState();
       if (!controller || !activeDocumentId) return;
+      // 选中的是批注、表单域：复制、剪切做不了，说一声
+      if (refusedForAnnots(store, event.type === 'cut' ? 'edit.cut' : 'edit.copy')) return;
       if (!documents[activeDocumentId]?.selection.length) return;
       const write = event.isTrusted ? writeSystemClipboard : intoEvent(event.clipboardData);
       if (event.type === 'cut') controller.cutSelection(write);

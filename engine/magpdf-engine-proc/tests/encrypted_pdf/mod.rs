@@ -1,7 +1,8 @@
 //! 测试用的加密 PDF：照 ISO 32000-1 7.6（RC4 40/128 位、AES-128）和 ISO 32000-2 7.6.4（AES-256）的算法生成。
 //! 算得对不对由 PDFium 说了算：内容流解错了，页面上就没有那几个对象。
 //!
-//! 每份一页 200 × 200 pt：一个蓝色矩形、一张 4 × 4 的图片、一行文字。图片和内容流都加密。
+//! 每份一页 200 × 200 pt：一个蓝色矩形、一张 4 × 4 的图片、一行文字。图片和内容流都加密。[`Encrypted::annots`] 时
+//! 页上另有两个带蓝色外观（同样加密）的方框批注，在 [30 120 70 160]、[150 20 190 60]。
 
 use aes::cipher::{BlockCipherEncrypt, KeyInit};
 use aes::{Aes128, Aes256, Block};
@@ -37,6 +38,8 @@ pub struct Encrypted<'a> {
     pub permissions: i32,
     /// trailer 里不写 `/ID`，密钥按空的 ID 算（有的生成器写出过这样的文件）。
     pub no_id: bool,
+    /// 页上加两个方框批注。
+    pub annots: bool,
 }
 
 impl<'a> Encrypted<'a> {
@@ -47,6 +50,7 @@ impl<'a> Encrypted<'a> {
             owner: Some(owner),
             permissions,
             no_id: false,
+            annots: false,
         }
     }
 
@@ -61,7 +65,7 @@ impl<'a> Encrypted<'a> {
         let image: Vec<u8> = (0..16u8)
             .flat_map(|i| [i * 16, 255 - i * 16, 128])
             .collect();
-        let objects: [(String, Option<&[u8]>); 6] = [
+        let mut objects: Vec<(String, Option<&[u8]>)> = vec![
             ("<< /Type /Catalog /Pages 2 0 R >>".to_owned(), None),
             ("<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(), None),
             (
@@ -82,6 +86,21 @@ impl<'a> Encrypted<'a> {
                 None,
             ),
         ];
+        if self.annots {
+            objects[2].0 = objects[2]
+                .0
+                .replace("/Contents 4 0 R", "/Contents 4 0 R /Annots [7 0 R 8 0 R]");
+            for rect in ["30 120 70 160", "150 20 190 60"] {
+                let annot = format!(
+                    "<< /Type /Annot /Subtype /Square /Rect [{rect}] /AP << /N 9 0 R >> >>"
+                );
+                objects.push((annot, None));
+            }
+            objects.push((
+                "/Type /XObject /Subtype /Form /BBox [0 0 40 40]".to_owned(),
+                Some(b"0 0 1 rg 0 0 40 40 re f".as_slice()),
+            ));
+        }
 
         let mut pdf = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
         let mut offsets = Vec::new();

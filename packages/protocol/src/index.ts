@@ -8,6 +8,8 @@
 import { PROTOCOL_VERSION } from './generated/constants';
 
 export {
+  ANNOT_ITEMS_MAX,
+  ANNOT_TEXT_MAX_CHARS,
   CALIBRATION_CROSS_MM,
   CALIBRATION_MIN_PAPER_MM,
   ERROR_CODE,

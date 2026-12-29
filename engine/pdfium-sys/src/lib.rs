@@ -33,7 +33,7 @@ mod placed;
 mod text;
 mod tile;
 
-pub use annot::{Annotation, FormEnvironment};
+pub use annot::{Annot, Annotation, FormEnvironment, generates_appearance};
 pub use bitmap::Bitmap;
 pub use clip::ClipBoxes;
 pub use document::{Document, PageGeometry, PageXObject, SaveFlags, Security};

@@ -14,6 +14,7 @@ import {
   resolveCheckbox,
 } from '../document/components';
 import type { AlignTo } from '../document/align';
+import type { AnnotSelection, PageAnnot, PageAnnots } from '../document/annots';
 import type { AppColor, PaintRole } from '../document/colors';
 import type { Matrix } from '../document/pageSpace';
 import type { ComponentValues, PlaceableComponent } from '../document/components';
@@ -177,6 +178,13 @@ export interface DocumentState {
   readonly numberCheckOff?: boolean;
   /** 引擎还没有读条码这个功能：属性面板里不出检查结果 */
   readonly barcodeReadOff?: boolean;
+  /**
+   * 各页的批注和表单域（按页面编号，见 `store/annots`），和对象列表一起要；没要过、引擎没有这个方法、这一页没有时
+   * 没有这一项
+   */
+  readonly annotPages?: ReadonlyMap<number, PageAnnots>;
+  /** 选中的批注和表单域（一页上的），和 `selection` 不同时有。删掉的还记着，撤销以后回来照样选中 */
+  readonly annotSelection?: AnnotSelection;
 }
 
 /** 这份文档为什么做不了优化保存（已签名、加了密），可以直接显示；做得了是 undefined。 */
@@ -236,6 +244,10 @@ export interface CanvasMenu {
   readonly blank?: boolean;
   /** 鼠标停在菜单里哪一个对象上：画布描出它的外框 */
   readonly highlight?: string;
+  /** 光标下的批注和表单域（`at` 那一页上的编号），从上到下，列在对象前面 */
+  readonly annots?: readonly number[];
+  /** 鼠标停在菜单里哪一个批注上 */
+  readonly highlightAnnot?: number;
 }
 
 /** 这次运行里最近一次复制（引擎剪贴板里的那一份）的样子：粘贴时用它认记号、算位置。 */
@@ -419,7 +431,22 @@ export interface EditorState {
   setView(id: string, view: ViewState): void;
   setViewportSize(id: string, size: Size): void;
   setCurrentPage(id: string, page: number): void;
+  /** 选中对象；批注和表单域的选择一起取消（两类不混选） */
   setSelection(id: string, ids: readonly string[]): void;
+  /** 选中一页上的批注和表单域，对象的选择清掉、退出编组；null 是取消 */
+  setAnnotSelection(id: string, selection: AnnotSelection | null): void;
+  /** 放进一页（页面编号）的批注清单；比手里那一版旧的不要 */
+  setPageAnnots(id: string, page: number, entry: PageAnnots): void;
+  /** 挪、删批注时先按预期改清单，引擎的结果到了以它为准 */
+  patchAnnots(
+    id: string,
+    page: number,
+    update: (annots: readonly PageAnnot[]) => readonly PageAnnot[],
+  ): void;
+  /**
+   * 丢掉批注清单：给了 `keep`（页面编号）只丢别的页的（删掉的页）；不给是全部丢掉、连选择（引擎重启，编号全换了）。
+   */
+  dropAnnots(id: string, keep?: readonly number[]): void;
   /** 进到编组里面（null 是全部出来）。选到范围外面、换页、换文档、组没了时自己出来。 */
   setGroupScope(id: string, scope: GroupScope | null): void;
   /** 模拟文档的编组、取消编组、改名（引擎打开的文档由引擎做，见 `store/grouping`） */
@@ -849,9 +876,64 @@ export function createEditorStore(): EditorStore {
       },
 
       setSelection(id, ids) {
-        updateDocument(id, (doc) =>
-          sameIds(doc.selection, ids) ? doc : settleScope({ ...doc, selection: [...ids] }),
-        );
+        updateDocument(id, (doc) => {
+          // 选了对象、取消选择：批注的选择一起作废
+          const base = withoutAnnotSelection(doc);
+          return sameIds(base.selection, ids)
+            ? base
+            : settleScope({ ...base, selection: [...ids] });
+        });
+      },
+
+      setAnnotSelection(id, selection) {
+        updateDocument(id, (doc) => {
+          if (!selection || selection.ids.length === 0) return withoutAnnotSelection(doc);
+          const now = doc.annotSelection;
+          const same =
+            now?.page === selection.page &&
+            sameIds(now.ids, selection.ids) &&
+            doc.selection.length === 0 &&
+            !doc.groupScope;
+          if (same) return doc;
+          return {
+            ...withoutScope(doc),
+            selection: doc.selection.length === 0 ? doc.selection : [],
+            annotSelection: { page: selection.page, ids: [...selection.ids] },
+          };
+        });
+      },
+
+      setPageAnnots(id, page, entry) {
+        updateDocument(id, (doc) => {
+          const before = doc.annotPages?.get(page);
+          // 旧的不要；本来就没有批注的页不记
+          if (before ? entry.version < before.version : entry.annots.length === 0) return doc;
+          return { ...doc, annotPages: new Map(doc.annotPages).set(page, entry) };
+        });
+      },
+
+      patchAnnots(id, page, update) {
+        updateDocument(id, (doc) => {
+          const entry = doc.annotPages?.get(page);
+          if (!entry) return doc;
+          const annots = update(entry.annots);
+          if (annots === entry.annots) return doc;
+          return { ...doc, annotPages: new Map(doc.annotPages).set(page, { ...entry, annots }) };
+        });
+      },
+
+      dropAnnots(id, keep) {
+        updateDocument(id, (doc) => {
+          if (!keep) {
+            if (!doc.annotPages && !doc.annotSelection) return doc;
+            const { annotPages: _lists, annotSelection: _selected, ...rest } = doc;
+            return rest;
+          }
+          const wanted = new Set(keep);
+          const entries = [...(doc.annotPages ?? [])];
+          const kept = entries.filter(([page]) => wanted.has(page));
+          return kept.length === entries.length ? doc : { ...doc, annotPages: new Map(kept) };
+        });
       },
 
       setGroupScope(id, scope) {
@@ -1036,7 +1118,10 @@ export function createEditorStore(): EditorStore {
 
       setTabOrderMode(id, on) {
         updateDocument(id, (doc) => {
-          if (on) return { ...withoutScope(doc), selection: [], tabOrder: { clicked: [] } };
+          if (on) {
+            const base = withoutScope(withoutAnnotSelection(doc));
+            return { ...base, selection: [], tabOrder: { clicked: [] } };
+          }
           if (!doc.tabOrder) return doc;
           const { tabOrder: _off, ...rest } = doc;
           return rest;
@@ -1798,6 +1883,13 @@ function settleScope(doc: DocumentState): DocumentState {
   return trimmed === scope ? doc : { ...doc, groupScope: trimmed };
 }
 
+/** 取消批注和表单域的选择；本来就没有时返回原来的。 */
+function withoutAnnotSelection(doc: DocumentState): DocumentState {
+  if (!doc.annotSelection) return doc;
+  const { annotSelection: _selected, ...rest } = doc;
+  return rest;
+}
+
 /** 换文档时出进到的编组（原来那份文档的）。没有要改的返回原来的。 */
 function leaveGroups(
   documents: Readonly<Record<string, DocumentState>>,
@@ -1827,7 +1919,7 @@ function toggleIn(
   return { ...doc, [key]: next, selection };
 }
 
-function sameIds(a: readonly string[], b: readonly string[]): boolean {
+function sameIds<T>(a: readonly T[], b: readonly T[]): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
   return true;

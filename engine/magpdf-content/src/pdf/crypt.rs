@@ -1,5 +1,6 @@
 //! 标准安全处理器（ISO 32000-1 7.6、ISO 32000-2 7.6.4），只为写文件时在加密文件上改几条流、加几个对象
-//!（[`super::noprint`]）：从口令推出文件密钥，按对象解开、加上流和字符串。读写层别处仍然不解密。
+//!（[`super::noprint`]），以及解开批注上记的私有键（[`super::annots`]）：从口令推出文件密钥，按对象解开、加上
+//! 流和字符串。读写层别处仍然不解密。
 //!
 //! 认 V1、V2（RC4）、V4（RC4 或 AES-128）、V5（AES-256，修订 5、6）。AES 的初始向量按内容算出来，同样的明文写出
 //! 同样的密文。
@@ -116,7 +117,16 @@ impl Crypt {
 
     /// 解开第 `number` 号对象的流数据。
     pub fn decrypt_stream(&self, number: u32, generation: u16, data: &[u8]) -> Vec<u8> {
-        match self.streams {
+        self.decrypt(self.streams, number, generation, data)
+    }
+
+    /// 解开写在第 `number` 号对象里的字符串。长度不对的密文解出来是空的（或者不完整的），不会崩。
+    pub fn decrypt_string(&self, number: u32, generation: u16, data: &[u8]) -> Vec<u8> {
+        self.decrypt(self.strings, number, generation, data)
+    }
+
+    fn decrypt(&self, method: Method, number: u32, generation: u16, data: &[u8]) -> Vec<u8> {
+        match method {
             Method::Identity => data.to_vec(),
             Method::Rc4 => rc4(&self.object_key(number, generation, false), data),
             Method::Aes => decrypt_aes(&self.object_key(number, generation, true), data),
@@ -495,6 +505,115 @@ fn decrypt_aes(key: &[u8], data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// 测试用：照 ISO 32000-1 算法 2、3、5（修订 3、4）和 ISO 32000-2 算法 2.B（修订 6）造一份 `/Encrypt` 字典，
+/// 口令、密钥都是定的，做法和 `apps/desktop/e2e/pdf-builder.mjs` 一样。
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) enum Handler {
+        /// V2 R3：128 位 RC4。
+        Rc4,
+        /// V4 R4：128 位 AES（`/AESV2`）。
+        Aes128,
+        /// V5 R6：256 位 AES（`/AESV3`）。
+        Aes256,
+    }
+
+    pub(crate) const HANDLERS: [Handler; 3] = [Handler::Rc4, Handler::Aes128, Handler::Aes256];
+
+    /// trailer 里 `/ID` 用的 16 个字节。
+    pub(crate) const ID: &[u8; 16] = b"magpdf-test-id!!";
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02X}")).collect()
+    }
+
+    /// `/Encrypt` 字典的写法，和用同一个文件密钥加解密的 [`Crypt`]。打开口令 `user`，权限口令 `owner`，权限全开。
+    pub(crate) fn encryption(handler: Handler, user: &str, owner: &str) -> (String, Crypt) {
+        let (user, owner) = (user.as_bytes(), owner.as_bytes());
+        match handler {
+            Handler::Rc4 | Handler::Aes128 => {
+                let mut digest = md5(&pad(owner));
+                for _ in 0..50 {
+                    digest = md5(&digest);
+                }
+                let mut o = pad(user).to_vec();
+                for round in 0..20 {
+                    o = rc4(&xor(&digest, round), &o);
+                }
+                let permissions: i32 = -4;
+                let mut input = pad(user).to_vec();
+                input.extend_from_slice(&o);
+                input.extend_from_slice(&permissions.to_le_bytes());
+                input.extend_from_slice(ID);
+                let mut key = md5(&input);
+                for _ in 0..50 {
+                    key = md5(&key);
+                }
+                let mut check = PADDING.to_vec();
+                check.extend_from_slice(ID);
+                let mut u = md5(&check).to_vec();
+                for round in 0..20 {
+                    u = rc4(&xor(&key, round), &u);
+                }
+                u.resize(32, 0);
+                let (version, method) = match handler {
+                    Handler::Rc4 => (2, Method::Rc4),
+                    _ => (4, Method::Aes),
+                };
+                let filters = match handler {
+                    Handler::Rc4 => "/V 2 /R 3 /Length 128",
+                    _ => {
+                        "/V 4 /R 4 /Length 128 /CF << /StdCF << /CFM /AESV2 /Length 16 >> >> \
+                         /StmF /StdCF /StrF /StdCF"
+                    }
+                };
+                let dict = format!(
+                    "<< /Filter /Standard {filters} /P {permissions} /O <{}> /U <{}> >>",
+                    hex(&o),
+                    hex(&u)
+                );
+                let crypt = Crypt {
+                    key: key.to_vec(),
+                    version,
+                    streams: method,
+                    strings: method,
+                };
+                (dict, crypt)
+            }
+            Handler::Aes256 => {
+                let key = [0x5a; 32];
+                let (uv, uk, ov, ok) = ([1; 8], [2; 8], [3; 8], [4; 8]);
+                let mut u = hash_2b(user, &uv, &[]).to_vec();
+                u.extend_from_slice(&uv);
+                u.extend_from_slice(&uk);
+                let ue = cbc_encrypt(&hash_2b(user, &uk, &[]), &[0; 16], &key);
+                let mut o = hash_2b(owner, &ov, &u).to_vec();
+                o.extend_from_slice(&ov);
+                o.extend_from_slice(&ok);
+                let oe = cbc_encrypt(&hash_2b(owner, &ok, &u), &[0; 16], &key);
+                let dict = format!(
+                    "<< /Filter /Standard /V 5 /R 6 /Length 256 /CF << /StdCF << /CFM /AESV3 /Length 32 >> >> \
+                     /StmF /StdCF /StrF /StdCF /P -4 /U <{}> /O <{}> /UE <{}> /OE <{}> >>",
+                    hex(&u),
+                    hex(&o),
+                    hex(&ue),
+                    hex(&oe)
+                );
+                let crypt = Crypt {
+                    key: key.to_vec(),
+                    version: 5,
+                    streams: Method::Aes,
+                    strings: Method::Aes,
+                };
+                (dict, crypt)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -527,6 +646,64 @@ mod tests {
             assert!(sealed.len() > plain.len() + 16 - 1);
             assert_eq!(crypt.decrypt_stream(3, 0, &sealed), plain);
             assert_eq!(crypt.encrypt_stream(3, 0, &plain), sealed, "写出同样的密文");
+        }
+    }
+
+    #[test]
+    fn strings_round_trip_with_every_handler() {
+        for handler in testing::HANDLERS {
+            let (_, crypt) = testing::encryption(handler, "user", "owner");
+            for plain in [&b""[..], b"M 1.5 -2 D 4", &[7; 100]] {
+                let sealed = crypt.encrypt_string(12, 0, plain);
+                if !plain.is_empty() {
+                    assert_ne!(sealed, plain, "{handler:?}");
+                }
+                assert_eq!(crypt.decrypt_string(12, 0, &sealed), plain, "{handler:?}");
+            }
+            // 换一个对象号，AES-256 以外的解出来就不是原文
+            let sealed = crypt.encrypt_string(12, 0, b"D 4");
+            let other = crypt.decrypt_string(13, 0, &sealed);
+            assert_eq!(
+                other == b"D 4",
+                matches!(handler, testing::Handler::Aes256),
+                "{handler:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ciphertext_of_the_wrong_length_does_not_panic() {
+        for handler in testing::HANDLERS {
+            let (_, crypt) = testing::encryption(handler, "user", "owner");
+            for length in [0, 1, 5, 15, 16, 17, 31, 33, 47] {
+                let data = vec![0x11; length];
+                let plain = crypt.decrypt_string(3, 0, &data);
+                assert!(plain.len() <= length, "{handler:?} {length}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_test_encryption_dictionaries_open() {
+        use crate::pdf::reader::PdfDocument;
+        use crate::pdf::reader::tests::{CATALOG, PAGE, PAGES, build};
+
+        let id: String = testing::ID
+            .iter()
+            .map(|byte| format!("{byte:02X}"))
+            .collect();
+        for handler in testing::HANDLERS {
+            let (dict, crypt) = testing::encryption(handler, "user", "owner");
+            let bytes = build(
+                &[(1, CATALOG), (2, PAGES), (3, PAGE), (4, &dict)],
+                &format!("/Encrypt 4 0 R /ID [<{id}> <{id}>]"),
+            );
+            let doc = PdfDocument::load(bytes).unwrap();
+            for password in ["user", "owner"] {
+                let opened = Crypt::open(&doc, password).expect("打得开");
+                assert_eq!(opened.key, crypt.key, "{handler:?} {password}");
+            }
+            assert!(Crypt::open(&doc, "wrong").is_none(), "{handler:?}");
         }
     }
 }

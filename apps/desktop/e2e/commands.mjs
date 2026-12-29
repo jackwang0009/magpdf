@@ -10,7 +10,9 @@
  * - 页面：三个旋转、插入空白页、删除页面、取消裁剪；
  * - 视图：放大、缩小、适合页面、实际大小、标尺、网格、参考线的显示、锁定、清除、四个吸附；
  * - 文字、窗口：字符、段落、查找识别出的文字、字体、填写、组件、两个工作区；
- * - 全部工具的快捷键。
+ * - 全部工具的快捷键；
+ * - 批注和表单域（另开一份文档）：删除（菜单、Delete、Backspace）、撤销、重做、方向键微移、取消选择、全选，对象的命令
+ *   按快捷键时只说一声、不改文档。
  *
  * 做完一条就撤销，看是不是回到原样。菜单里有、别的脚本已经核对过结果的（保存、打印、导出、模板、裁剪和替换图片、
  * 拆开内容组、纠偏、提取和插入页面……）这里不重复。会弹系统对话框的命令在页面里截住，系统剪贴板换成假的。
@@ -41,6 +43,7 @@ import {
   viewPageAt,
   waitFor,
 } from './harness.mjs';
+import { buildPdf, streamObject } from './pdf-builder.mjs';
 
 const appBin = resolve(
   process.env.MAGPDF_DESKTOP_BIN ?? join(repo, 'target/release/magpdf-desktop.exe'),
@@ -930,6 +933,10 @@ try {
     });
   }
 
+  // ---- 批注和表单域 ----
+
+  await annotCommands(step);
+
   assert.deepEqual(errors, [], '页面里没有报错');
   assert.deepEqual(await objects(), original, '全做完以后文档和原来一样');
   console.log(JSON.stringify({ ok: true, commands: done.length }));
@@ -942,4 +949,172 @@ try {
   await sleep(500);
   await cleanUp(running.scratch);
   await cleanUp(work);
+}
+
+/** 批注和表单域用的文档：一页上一个红块、一个图章、一个便签、一个文本框域。 */
+function annotSample() {
+  const annot = (subtype, rect, more) =>
+    `<< /Type /Annot /Subtype /${subtype} /Rect [${rect}] /F 4 /P 3 0 R ${more} >>`;
+  return buildPdf([
+    '<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [8 0 R] /DR << /Font << /Helv 5 0 R >> >> ' +
+      '/DA (/Helv 0 Tf 0 g) >> >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R ' +
+      '/Annots [6 0 R 7 0 R 8 0 R] >>',
+    streamObject('', '0.9 0.3 0.2 rg 60 700 120 60 re f'),
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    annot('Stamp', '300 700 420 740', '/AP << /N 9 0 R >>'),
+    annot('Text', '300 640 320 660', '/Contents (note)'),
+    annot('Widget', '60 600 220 630', '/FT /Tx /T (PONumber) /DA (/Helv 14 Tf 0 g)'),
+    streamObject('/Type /XObject /Subtype /Form /BBox [0 0 120 40]', '0 0 1 rg 0 0 120 40 re f'),
+  ]);
+}
+
+/**
+ * 批注和表单域（《交互设计》2.8）：编辑菜单和快捷键里能用的那几条做一遍，对象的命令按快捷键时说一声、不改文档。
+ * 另起一个程序打开另一份文档；`step` 记下做过的每一条。
+ */
+async function annotCommands(step) {
+  const annotFile = join(work, '批注.pdf');
+  writeFileSync(annotFile, annotSample());
+  const second = await launchApp(appBin, [annotFile]);
+  const { browser: annotBrowser, page: view } = await connect(second.port);
+  view.on('pageerror', (error) => errors.push(error.message));
+  view.on('console', (message) => {
+    if (message.type() === 'error') errors.push(message.text().slice(0, 300));
+  });
+  try {
+    await waitFor('界面起来了', () => view.evaluate(() => Boolean(window.__magpdf?.store)), 30_000);
+    await tilesSettled(view, 1);
+    await interceptCommands(view);
+    await fakeClipboard(view);
+    const doc = await engineDoc(view);
+    const pageId = doc.pageIds[0];
+    const list = async () =>
+      (await engineRequest(view, 'annot.list', { docId: doc.docId, pageId })).annots;
+    const version = async () =>
+      (await engineRequest(view, 'doc.snapshot', { docId: doc.docId })).version;
+    const ui = (read) =>
+      view.evaluate(`(() => {
+        const s = window.__magpdf.store.getState();
+        const doc = s.documents[s.activeDocumentId];
+        return ${read};
+      })()`);
+    await waitFor('批注清单取到了', () => ui('Boolean(doc.annotPages?.size)'), 10_000);
+    const original = await list();
+    const stamp = original.find((annot) => annot.kind === 'stamp');
+    const without = async () => !(await list()).some((annot) => annot.id === stamp.id);
+    const chosen = () => ui('doc.annotSelection?.ids ?? []');
+    /** 选中图章（和在画布上点它一样） */
+    const choose = () =>
+      view.evaluate((id) => {
+        const s = window.__magpdf.store.getState();
+        const doc = s.documents[s.activeDocumentId];
+        document.activeElement?.blur?.();
+        s.setAnnotSelection(s.activeDocumentId, { page: doc.snapshot.pages[0].key, ids: [id] });
+      }, stamp.id);
+    const edit = async (what, act) => {
+      const before = await version();
+      await act();
+      await waitFor(`${what}：文档改了`, async () => (await version()) > before, 8000);
+      const now = await version();
+      await waitFor(
+        `${what}：界面跟上了`,
+        async () => (await ui('doc.snapshot.version')) === now,
+        8000,
+      );
+    };
+    const undo = (what) => edit(`撤销${what}`, () => view.keyboard.press('Control+z'));
+
+    for (const [way, act] of [
+      ['菜单', () => runMenu(view, '编辑', '删除')],
+      ['Delete', () => view.keyboard.press('Delete')],
+      ['Backspace', () => view.keyboard.press('Backspace')],
+    ]) {
+      await step(`删除批注（${way}）`, async () => {
+        await choose();
+        await edit('删除批注', act);
+        assert.ok(await without(), '图章没了');
+        await undo('删除批注');
+        assert.deepEqual(await list(), original);
+        assert.deepEqual(await chosen(), [stamp.id], '撤销以后还选中');
+      });
+    }
+    await step('撤销、重做删除批注（菜单）', async () => {
+      await choose();
+      await edit('删除批注', () => view.keyboard.press('Delete'));
+      await edit('撤销', () => runMenu(view, '编辑', '撤销'));
+      assert.deepEqual(await list(), original);
+      await edit('重做', () => runMenu(view, '编辑', '重做'));
+      assert.ok(await without(), '重做以后又删掉');
+      await undo('删除批注');
+    });
+
+    const nudge = await ui('s.toolOptions.nudgeStep');
+    const near = (a, b) => Math.abs(a - b) <= 0.02;
+    // 引擎里的框是 PDF 用户空间：往上是 y 变大
+    for (const [key, dx, dy] of [
+      ['ArrowLeft', -1, 0],
+      ['ArrowRight', 1, 0],
+      ['ArrowUp', 0, 1],
+      ['ArrowDown', 0, -1],
+    ]) {
+      for (const [combo, times] of [
+        [key, 1],
+        [`Shift+${key}`, 10],
+      ]) {
+        await step(`微移批注（${combo}）`, async () => {
+          await choose();
+          await edit(combo, () => view.keyboard.press(combo));
+          const [left, bottom] = (await list()).find((annot) => annot.id === stamp.id).rect;
+          const moved = [left - stamp.rect[0], bottom - stamp.rect[1]];
+          assert.ok(
+            near(moved[0], dx * nudge * times) && near(moved[1], dy * nudge * times),
+            `挪了 ${moved}，一步 ${nudge}`,
+          );
+          await undo('微移');
+        });
+      }
+    }
+
+    await step('选着批注时：取消选择、全选', async () => {
+      for (const act of [
+        () => view.keyboard.press('Escape'),
+        () => runMenu(view, '编辑', '取消选择'),
+      ]) {
+        await choose();
+        await act();
+        await waitFor('都不选', async () => (await chosen()).length === 0, 3000);
+      }
+      await choose();
+      await view.keyboard.press('Control+a');
+      await waitFor(
+        '全选的是对象，批注不选了',
+        async () => (await ui('doc.selection.length')) === 1 && (await chosen()).length === 0,
+        3000,
+      );
+    });
+
+    await step('选着批注时对象的命令按快捷键：说一声、不改', async () => {
+      await choose();
+      const before = await version();
+      for (const combo of ['Control+g', 'Control+]', 'Control+j']) {
+        await view.evaluate(() => window.__magpdf.store.getState().setStatusMessage(null));
+        await view.keyboard.press(combo);
+        await waitFor(
+          `${combo} 说了原因`,
+          async () =>
+            (await ui('s.statusMessage?.text')) === '选中的是批注或表单域，只能移动、删除',
+          4000,
+        );
+      }
+      assert.equal(await version(), before, '文档没改');
+    });
+    assert.deepEqual(await list(), original, '做完以后批注和原来一样');
+  } finally {
+    await annotBrowser.close().catch(() => undefined);
+    second.app.kill();
+    await sleep(500);
+    await cleanUp(second.scratch);
+  }
 }

@@ -50,6 +50,7 @@ pub(crate) fn needs(
         | method::TEXT_NAMES
         | method::TEXT_PAGE
         | method::TEXT_RECTS
+        | method::ANNOT_LIST
         | method::BARCODE_READ
         | method::FONT_DOCUMENT
         | method::COLOR_DOCUMENT
@@ -113,7 +114,9 @@ pub(crate) fn needs(
         | method::COMP_DISSOLVE
         | method::PAGE_DESKEW
         | method::OCR_APPLY_LAYER
-        | method::OCR_APPLY_LAYERS => &[Modify],
+        | method::OCR_APPLY_LAYERS
+        | method::ANNOT_MOVE
+        | method::ANNOT_DELETE => &[Modify],
         // 动页面
         method::PAGE_ROTATE
         | method::PAGE_SET_CROP_BOX
@@ -202,6 +205,8 @@ mod tests {
             "batch.prepare",
             "ocr.applyLayer",
             "ocr.applyLayers",
+            "annot.move",
+            "annot.delete",
         ];
         let assemble = [
             "page.rotate",

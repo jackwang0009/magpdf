@@ -288,7 +288,10 @@ function statusMessageLayout(page) {
     range.selectNodeContents(message);
     const box = message.getBoundingClientRect();
     const barBox = bar.getBoundingClientRect();
-    const next = message.nextElementSibling?.getBoundingClientRect() ?? null;
+    // 右边第一个占地方的：只给读屏念的那一个（没选中东西时空着）不占地方，不算
+    let sibling = message.nextElementSibling;
+    while (sibling?.classList.contains('mg-visually-hidden')) sibling = sibling.nextElementSibling;
+    const next = sibling?.getBoundingClientRect() ?? null;
     return {
       text: message.textContent,
       chars: [...(message.textContent ?? '')].length,

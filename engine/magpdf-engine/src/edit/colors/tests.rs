@@ -1114,6 +1114,72 @@ fn the_eyedropper_looks_through_objects_hidden_in_the_editor() {
     });
 }
 
+/// 画布上画着批注：点在批注上取到的是看到的颜色（批注盖着对象也一样），别处照旧给对象原来的颜色；藏着的批注不算。
+#[test]
+fn the_eyedropper_sees_the_annotations_drawn_on_the_canvas() {
+    let annot = |rect: &str, flags: u32, appearance: u32| {
+        text(&format!(
+            "<< /Type /Annot /Subtype /Stamp /Rect [{rect}] /F {flags} /AP << /N {appearance} 0 R >> >>"
+        ))
+    };
+    let appearance = |paint: &str| {
+        stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 40 40]",
+            format!("{paint} rg 0 0 40 40 re f").as_bytes(),
+        )
+    };
+    let bytes = one_page(
+        "200 200",
+        "",
+        "/Annots [5 0 R 7 0 R]",
+        "0 0 0 1 k 40 40 30 30 re f",
+        &[
+            annot("50 50 90 90", 4, 6),
+            appearance("1 0 0"),
+            // 带 Hidden：画布上不画
+            annot("120 120 160 160", 6, 8),
+            appearance("0 1 0"),
+        ],
+    );
+    with_session(bytes, |_, session| {
+        let square = ids(session, 0)[0];
+        for scale in [1.0, 3.0] {
+            let mut pick = |x: f32, y: f32| {
+                let got = session.pick_color(0, (x, y), scale, &NONE).unwrap();
+                (got.source, got.object, got.swatch.rgb)
+            };
+            // 批注没盖到的那一角：对象原来的颜色
+            let (source, object, _) = pick(44.0, 44.0);
+            assert_eq!((source, object), (PickSource::Fill, Some(square.0)));
+            // 批注盖着对象、盖着白纸：看到的红
+            assert_eq!(pick(60.0, 60.0), (PickSource::Pixel, None, [255, 0, 0]));
+            assert_eq!(pick(80.0, 80.0), (PickSource::Pixel, None, [255, 0, 0]));
+            // 藏着的批注、什么也没有的地方：白纸
+            assert_eq!(
+                pick(140.0, 140.0),
+                (PickSource::Pixel, None, [255, 255, 255])
+            );
+            assert_eq!(
+                pick(100.0, 20.0),
+                (PickSource::Pixel, None, [255, 255, 255])
+            );
+        }
+        // 对象藏起来以后，批注照样看得见
+        let hidden: BTreeSet<ObjectId> = [square].into_iter().collect();
+        let got = session.pick_color(0, (60.0, 60.0), 2.0, &hidden).unwrap();
+        assert_eq!(
+            (got.source, got.swatch.rgb),
+            (PickSource::Pixel, [255, 0, 0])
+        );
+        let got = session.pick_color(0, (44.0, 44.0), 2.0, &hidden).unwrap();
+        assert_eq!(
+            (got.source, got.swatch.rgb),
+            (PickSource::Pixel, [255, 255, 255])
+        );
+        assert_eq!(session.version(), 0, "只读");
+    });
+}
+
 #[test]
 fn the_eyedropper_follows_page_rotation_and_crop_box() {
     let bytes = one_page(

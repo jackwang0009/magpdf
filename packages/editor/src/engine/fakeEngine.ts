@@ -1,4 +1,5 @@
 import {
+  ANNOT_ITEMS_MAX,
   ERROR_CODE,
   EVENT,
   FIELD_NAME_MAX_CHARS,
@@ -18,6 +19,11 @@ import {
   TRANSFORM_ITEMS_MAX,
 } from '@magpdf/protocol';
 import type {
+  AnnotDeleteParams,
+  AnnotKind,
+  AnnotList,
+  AnnotListParams,
+  AnnotMoveParams,
   BarcodeRead,
   BarcodeReadParams,
   BarcodeReadProblem,
@@ -82,6 +88,7 @@ import type {
   FontDocumentParams,
   FontDocumentResult,
   FontSystemResult,
+  FormFieldKind,
   FontSubstitution,
   GroupInfo,
   HistoryJumpParams,
@@ -186,6 +193,20 @@ import { FakeTransport } from './fakeTransport';
  * 只模拟界面会话用到的那部分行为；几何量和真引擎一样用 PDF 用户空间。不在包的出口里。
  */
 export type UserBox = [number, number, number, number];
+
+/** 一个批注或表单域控件（`annot.list` 的一项，另带回复关系）。 */
+export interface FakeAnnot {
+  /** 在这一页 `/Annots` 里的序号 */
+  readonly id: number;
+  readonly kind: AnnotKind;
+  rect: UserBox;
+  readonly text?: string;
+  readonly field?: FormFieldKind;
+  /** 不能挪、不能删的原因 */
+  readonly fixed?: string;
+  /** 回复的是哪一个：那个删掉时跟着删 */
+  readonly replyTo?: number;
+}
 
 export interface FakeObject {
   readonly id: number;
@@ -671,6 +692,8 @@ export interface FakePage {
   /** 整个页面；没有就是第一次裁剪之前的 `cropBox` */
   mediaBox?: UserBox;
   objects: FakeObject[];
+  /** 页面上的批注和表单域 */
+  annots?: FakeAnnot[];
   /** 为真时这一页通不过保真校验：修改命令被拒绝，校验的结论是“只能叠加内容” */
   overlayOnly?: boolean;
   /**
@@ -754,6 +777,8 @@ const NEEDS = new Map<string, PermissionNeed>([
     METHOD.EDIT_REPLACE_IMAGE,
     METHOD.EDIT_SET_TEXT,
     METHOD.EDIT_SET_TEXT_FONT,
+    METHOD.ANNOT_MOVE,
+    METHOD.ANNOT_DELETE,
   ].map((method) => [method, 'modify'] as const),
   ...[
     METHOD.PAGE_ROTATE,
@@ -810,6 +835,8 @@ interface Step {
   readonly pages: readonly number[];
   /** 页面本身变了（旋转）：`doc.changed` 带 `pagesChanged` */
   readonly pagesChanged?: boolean;
+  /** 批注变了的页（页序号 → 画面变了的地方） */
+  readonly annots?: ReadonlyMap<number, UserBox>;
   readonly forward: () => void;
   readonly backward: () => void;
 }
@@ -822,6 +849,8 @@ export class FakeEngine {
   fontSystemError: RpcError | null = null;
   /** 测试里设了它，`comp.preview` 就报这个错；设回 null 恢复正常 */
   previewError: RpcError | null = null;
+  /** 设为 false 时批注的三个方法回“未知方法”（还没有它们的旧引擎） */
+  annotMethods = true;
   /** `font.system` 返回的字体；要内置字体时换成 {@link FAKE_FONTS_WITH_BUILTIN} */
   fonts: readonly SystemFont[] = FAKE_FONTS;
   private readonly documents = new Map<number, FakeDocument>();
@@ -852,7 +881,11 @@ export class FakeEngine {
       path,
       unsaved,
       version: 0,
-      pages: pages.map((page) => ({ ...page, objects: page.objects.map((o) => ({ ...o })) })),
+      pages: pages.map((page) => ({
+        ...page,
+        objects: page.objects.map((o) => ({ ...o })),
+        ...(page.annots ? { annots: page.annots.map((a) => ({ ...a })) } : {}),
+      })),
       lastPageId: Math.max(-1, ...pages.map((page) => page.pageId)),
       lastObjectId: Math.max(0, ...pages.flatMap((page) => page.objects.map((o) => o.id))),
       told: new Map(pages.map((page) => [page.pageId, page.objects.map((o) => o.id)])),
@@ -977,8 +1010,22 @@ export class FakeEngine {
   }
 
   private handle(method: string, params: unknown): unknown {
+    const annot =
+      method === METHOD.ANNOT_LIST ||
+      method === METHOD.ANNOT_MOVE ||
+      method === METHOD.ANNOT_DELETE;
+    if (annot && !this.annotMethods) {
+      const data = { detail: `未知方法 ${method}` };
+      throw { code: ERROR_CODE.E_PROTOCOL, message: '请求格式不对', data };
+    }
     this.permit(method, params);
     switch (method) {
+      case METHOD.ANNOT_LIST:
+        return this.annotList(params as AnnotListParams);
+      case METHOD.ANNOT_MOVE:
+        return this.annotMove(params as AnnotMoveParams);
+      case METHOD.ANNOT_DELETE:
+        return this.annotDelete(params as AnnotDeleteParams);
       case METHOD.DOC_SNAPSHOT:
         return this.snapshot(params as DocSnapshotParams);
       case METHOD.OBJ_LIST:
@@ -1691,6 +1738,79 @@ export class FakeEngine {
    * 删除。`withSeamGroup` 为真时，`ids` 里是骑缝章分片的，同一组在整份文档里的其他分片（别的页上的，界面不一定
    * 载入过）也一起删，还是一条命令；多出来的分片和 `ids` 里的一样按 `locate` 的规矩查。
    */
+  /** `annot.list`：按编号从小到大。 */
+  private annotList({ docId, pageId }: AnnotListParams): AnnotList {
+    const document = this.document(docId);
+    const annots = [...(this.page(docId, pageId).annots ?? [])]
+      .sort((a, b) => a.id - b.id)
+      .map(({ replyTo: _reply, rect, ...annot }) => ({ ...annot, rect: [...rect] as UserBox }));
+    return { version: document.version, annots };
+  }
+
+  /** 挪、删之前照真引擎整条查一遍：版本、页能不能写、编号、不能动的。 */
+  private annotTargets({ docId, baseVersion, pageId, ids }: AnnotDeleteParams) {
+    const document = this.document(docId);
+    this.checkVersion(document, baseVersion);
+    const page = this.page(docId, pageId);
+    this.writable(document, page);
+    if (ids.length === 0 || ids.length > ANNOT_ITEMS_MAX || new Set(ids).size !== ids.length) {
+      throw invalid('ids 不对');
+    }
+    const found = ids.map((id) => {
+      const annot = page.annots?.find((a) => a.id === id);
+      if (!annot) throw { code: ERROR_CODE.E_OBJECT_NOT_FOUND, message: '批注不存在' };
+      return annot;
+    });
+    const fixed = found.find((annot) => annot.fixed !== undefined);
+    if (fixed) throw { code: ERROR_CODE.E_ANNOT_FIXED, message: fixed.fixed! };
+    return { document, page, index: document.pages.indexOf(page), found };
+  }
+
+  private annotMove(params: AnnotMoveParams): EditResult {
+    const { document, index, found } = this.annotTargets(params);
+    const [dx, dy] = params.delta;
+    if (!Number.isFinite(dx) || !Number.isFinite(dy)) throw invalid('位移不是数');
+    const before = found.map((annot) => annot.rect);
+    const after = before.map(([l, b, r, t]): UserBox => [l + dx, b + dy, r + dx, t + dy]);
+    const set = (rects: readonly UserBox[]) =>
+      found.forEach((annot, i) => {
+        annot.rect = rects[i]!;
+      });
+    return this.commit(document, {
+      label: annotLabel('移动', found),
+      pages: [index],
+      annots: new Map([[index, unionBoxes([...before, ...after])]]),
+      forward: () => set(after),
+      backward: () => set(before),
+    });
+  }
+
+  /** `annot.delete`：回复跟着一起删。 */
+  private annotDelete(params: AnnotDeleteParams): EditResult {
+    const { document, page, index, found } = this.annotTargets(params);
+    const before = page.annots!;
+    const gone = new Set(found.map((annot) => annot.id));
+    for (let size = 0; size !== gone.size;) {
+      size = gone.size;
+      for (const annot of before) {
+        if (annot.replyTo !== undefined && gone.has(annot.replyTo)) gone.add(annot.id);
+      }
+    }
+    return this.commit(document, {
+      label: annotLabel('删除', found),
+      pages: [index],
+      annots: new Map([
+        [index, unionBoxes(before.filter((a) => gone.has(a.id)).map((a) => a.rect))],
+      ]),
+      forward: () => {
+        page.annots = before.filter((annot) => !gone.has(annot.id));
+      },
+      backward: () => {
+        page.annots = before;
+      },
+    });
+  }
+
   private remove(params: EditDeleteParams): EditResult {
     const document = this.document(params.docId);
     const ids = params.withSeamGroup ? this.withSeamGroups(document, params.ids) : params.ids;
@@ -3505,7 +3625,7 @@ export class FakeEngine {
     step.forward();
     document.undo.push({ ...step, time: Date.now() });
     document.redo.length = 0;
-    return this.changed(document, step.pages, step.pagesChanged);
+    return this.changed(document, step.pages, step.pagesChanged, step.annots);
   }
 
   private historyList(params: HistoryParams): HistoryList {
@@ -3524,6 +3644,7 @@ export class FakeEngine {
       throw invalid(`历史记录跳不到第 ${params.index} 步`);
     }
     const pages = new Set<number>();
+    const annots = new Map<number, UserBox>();
     let pagesChanged = false;
     let steps = 0;
     while (document.undo.length !== params.index) {
@@ -3533,12 +3654,16 @@ export class FakeEngine {
       else step.forward();
       (back ? document.redo : document.undo).push(step);
       step.pages.forEach((page) => pages.add(page));
+      for (const [page, area] of step.annots ?? []) {
+        const known = annots.get(page);
+        annots.set(page, known ? unionBoxes([known, area]) : area);
+      }
       pagesChanged ||= step.pagesChanged ?? false;
       steps++;
     }
     if (steps === 0) return { version: document.version };
     document.version += steps - 1;
-    return this.changed(document, [...pages], pagesChanged);
+    return this.changed(document, [...pages], pagesChanged, annots);
   }
 
   private history(params: HistoryParams, direction: 'undo' | 'redo'): EditResult {
@@ -3551,7 +3676,7 @@ export class FakeEngine {
     if (direction === 'undo') step.backward();
     else step.forward();
     to.push(step);
-    return this.changed(document, step.pages, step.pagesChanged);
+    return this.changed(document, step.pages, step.pagesChanged, step.annots);
   }
 
   /** 版本号加 1，发 `doc.changed`，给出应答。 */
@@ -3559,6 +3684,7 @@ export class FakeEngine {
     document: FakeDocument,
     pages: readonly number[],
     pagesChanged = false,
+    annots?: ReadonlyMap<number, UserBox>,
   ): EditResult {
     document.version += 1;
     const event: DocChanged = {
@@ -3576,6 +3702,7 @@ export class FakeEngine {
             added: now.filter((id) => !before.includes(id)),
             removed: before.filter((id) => !now.includes(id)),
             modified: [],
+            ...(annots?.has(index) ? { annots: true, area: annots.get(index)! } : {}),
           },
         ];
       }),
@@ -3663,6 +3790,12 @@ function unionBoxes(boxes: readonly UserBox[]): UserBox {
     Math.max(...boxes.map((box) => box[2])),
     Math.max(...boxes.map((box) => box[3])),
   ];
+}
+
+/** 批注那两条命令在历史记录里的说法（和真引擎一样照个数、种类写）。 */
+function annotLabel(verb: string, annots: readonly FakeAnnot[]): string {
+  if (annots.length > 1) return `${verb} ${annots.length} 个批注和表单域`;
+  return `${verb}${annots[0]!.kind === 'widget' ? '表单域' : '批注'}`;
 }
 
 /** 能改样式的路径：组件画出来的不算。 */

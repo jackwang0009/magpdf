@@ -34,6 +34,9 @@ export const METHOD = {
   TEXT_NAMES: 'text.names',
   TEXT_PAGE: 'text.page',
   TEXT_RECTS: 'text.rects',
+  ANNOT_LIST: 'annot.list',
+  ANNOT_MOVE: 'annot.move',
+  ANNOT_DELETE: 'annot.delete',
   EDIT_TRANSFORM: 'edit.transform',
   EDIT_TRANSFORM_EACH: 'edit.transformEach',
   EDIT_SET_TEXT: 'edit.setText',
@@ -140,6 +143,7 @@ export const ERROR_CODE = {
   E_FONT_NOT_EMBEDDABLE: 4002,
   E_FONT_UNUSABLE: 4003,
   E_FORM_NOT_EXPLODABLE: 4004,
+  E_ANNOT_FIXED: 4005,
   E_COMP_INVALID: 5001,
   E_COMP_TOO_NEW: 5002,
   E_SEAL_PASSWORD: 5003,
@@ -159,6 +163,8 @@ export const OBJECT_NAME_MAX_CHARS = 200 as const;
 export const TEXT_NAME_MAX_CHARS = 40 as const;
 export const TRANSFORM_ITEMS_MAX = 5000 as const;
 export const TEXT_RECTS_MAX = 1000 as const;
+export const ANNOT_ITEMS_MAX = 2000 as const;
+export const ANNOT_TEXT_MAX_CHARS = 40 as const;
 export const IMAGE_CROP_MIN_MM = 1 as const;
 export const LINE_WIDTH_MIN_PT = 0.1 as const;
 export const LINE_WIDTH_MAX_PT = 50 as const;

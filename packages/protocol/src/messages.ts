@@ -5,6 +5,13 @@
  * （`protocol_package_reexports_every_generated_type`）。
  */
 export type { AboutInfo } from './generated/AboutInfo';
+export type { AnnotDeleteParams } from './generated/AnnotDeleteParams';
+export type { AnnotKind } from './generated/AnnotKind';
+export type { AnnotList } from './generated/AnnotList';
+export type { AnnotListParams } from './generated/AnnotListParams';
+export type { AnnotMoveParams } from './generated/AnnotMoveParams';
+export type { AnnotSummary } from './generated/AnnotSummary';
+export type { FormFieldKind } from './generated/FormFieldKind';
 export type { BarcodeProblem } from './generated/BarcodeProblem';
 export type { BarcodeRead } from './generated/BarcodeRead';
 export type { BarcodeReadParams } from './generated/BarcodeReadParams';

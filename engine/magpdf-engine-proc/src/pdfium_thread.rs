@@ -40,9 +40,9 @@ use magpdf_engine::save::{SaveError, write_replacing};
 use magpdf_engine::scan_page::PageKind;
 use magpdf_engine::split::{self, Detected};
 use magpdf_ipc::messages::{
-    BarcodeReadParams, BlendMode, BuiltinTemplate, CheckboxParams, Color, CompPreview,
-    ComponentParamValue, ComponentParams, DocInfo, DocPermissions, ExportFormat, ImageSource,
-    MAX_BLANK_PAGES, MAX_BLANK_SIDE_PT, ObjectColors, OverlayBasePage, PickedColor,
+    AnnotSummary, BarcodeReadParams, BlendMode, BuiltinTemplate, CheckboxParams, Color,
+    CompPreview, ComponentParamValue, ComponentParams, DocInfo, DocPermissions, ExportFormat,
+    ImageSource, MAX_BLANK_PAGES, MAX_BLANK_SIDE_PT, ObjectColors, OverlayBasePage, PickedColor,
     PrintAnnotations, PrintCheck, PrintLayoutCalibrationParams, PrintLayoutCheckParams,
     PrintLayoutPreviewParams, PrintPreview, SaveMode, TemplateInspectParams, TemplatePreview,
     TextCheckNumbersParams, TextRange, TransformLabel, UsedColor, WrongNumber,
@@ -192,6 +192,17 @@ pub enum EditOp {
         ids: Vec<ObjectId>,
         /// `ids` 里有骑缝章分片的，把同一组在整份文档里的其他分片也一起删掉（见 `Session::delete_with_seam_group`）。
         with_seam_group: bool,
+    },
+    /// 挪批注、表单域（见 `Session::move_annots`），`delta` 是 PDF 用户空间的位移。
+    MoveAnnots {
+        page_id: u32,
+        ids: Vec<u32>,
+        delta: (f32, f32),
+    },
+    /// 删批注、表单域（见 `Session::delete_annots`）。
+    DeleteAnnots {
+        page_id: u32,
+        ids: Vec<u32>,
     },
     /// 拆开内容组（Form XObject）：里面的对象变成页面上单独的对象（见 `Session::explode_form`）。
     ExplodeForm {
@@ -669,6 +680,12 @@ pub enum Job {
         doc_id: u32,
         page_id: u32,
         reply: Reply<(u64, String)>,
+    },
+    /// 一页上屏幕上看得见的批注和表单域（`annot.list`），连同读的时候的版本号。
+    AnnotList {
+        doc_id: u32,
+        page_id: u32,
+        reply: Reply<(u64, Vec<AnnotSummary>)>,
     },
     /// 一页上几段字画在哪（`text.rects`，段按 `text.page` 的字数），连同版本号。只读。
     TextRects {
@@ -1194,6 +1211,20 @@ impl EngineHandle {
         page_id: u32,
     ) -> std::result::Result<(u64, String), EngineError> {
         self.ask(|reply| Job::PageText {
+            doc_id,
+            page_id,
+            reply,
+        })
+        .await
+    }
+
+    /// 一页上屏幕上看得见的批注和表单域：`(版本号, 列表)`。
+    pub async fn annot_list(
+        &self,
+        doc_id: u32,
+        page_id: u32,
+    ) -> std::result::Result<(u64, Vec<AnnotSummary>), EngineError> {
+        self.ask(|reply| Job::AnnotList {
             doc_id,
             page_id,
             reply,
@@ -2210,6 +2241,16 @@ impl PdfiumState {
                     Ok((d.session.version(), text))
                 }));
             }
+            Job::AnnotList {
+                doc_id,
+                page_id,
+                reply,
+            } => {
+                let _ = reply.send(self.page_of(doc_id, page_id).and_then(|(d, page)| {
+                    let annots = d.session.annots(page)?;
+                    Ok((d.session.version(), annots))
+                }));
+            }
             Job::TextRects {
                 doc_id,
                 page_id,
@@ -3077,6 +3118,22 @@ impl PdfiumState {
                 }
                 session.insert_shape(page_id as usize, &spec)?.1
             }
+            EditOp::MoveAnnots {
+                page_id,
+                ids,
+                delta,
+            } => {
+                if !session.has_page(page_id as usize) {
+                    return Err(EngineError::NoPage { doc_id, page_id });
+                }
+                session.move_annots(page_id as usize, &ids, delta)?
+            }
+            EditOp::DeleteAnnots { page_id, ids } => {
+                if !session.has_page(page_id as usize) {
+                    return Err(EngineError::NoPage { doc_id, page_id });
+                }
+                session.delete_annots(page_id as usize, &ids)?
+            }
             EditOp::Delete {
                 ids,
                 with_seam_group,
@@ -3279,6 +3336,16 @@ impl PdfiumState {
             Some(Layer::Only(_)) => None,
             _ => self.forms.of_page(self.lib, doc_id, &mut d.session, page),
         };
+        // 别的批注也画在上面，单独画几个对象的层里同样没有
+        let annots = match layer {
+            Some(Layer::Only(_)) => false,
+            _ => d.session.draws_annotations(page)?,
+        };
+        let flags = if annots {
+            RenderFlags::ANNOT
+        } else {
+            RenderFlags::NONE
+        };
         // 层里的对象换成页内序号。对不上的（不在这一页、已经删掉）整块瓦片不画。
         let filter = match layer {
             None => None,
@@ -3300,12 +3367,12 @@ impl PdfiumState {
         let surface = PageSurface::new(&page, scale);
         let rect = PixelRect::tile(x, y);
         let mut bitmap = match &filter {
-            None => render_rect(&page, surface, rect, RenderFlags::NONE, PAPER),
+            None => render_rect(&page, surface, rect, flags, PAPER),
             Some((false, indices)) => render_rect_filtered(
                 &page,
                 surface,
                 rect,
-                RenderFlags::NONE,
+                flags,
                 PAPER,
                 LayerFilter::Without(indices),
             ),
@@ -3313,7 +3380,7 @@ impl PdfiumState {
                 &page,
                 surface,
                 rect,
-                RenderFlags::NONE,
+                flags,
                 CLEAR,
                 LayerFilter::Only(indices),
             ),
@@ -4104,7 +4171,7 @@ fn template_thumbnail(lib: &Library, session: &Session<'_>) -> Option<String> {
     page_png(&page, forms.as_ref().map(|(doc, _)| doc), 192, 192).map(|thumbnail| thumbnail.png)
 }
 
-/// 把页面画进 `max_width` × `max_height` 像素的框里（保持比例），上面叠表单域层 `forms`，编成 PNG。
+/// 把页面画进 `max_width` × `max_height` 像素的框里（保持比例），连同批注，上面叠表单域层 `forms`，编成 PNG。
 fn page_png(
     page: &Page<'_>,
     forms: Option<&Document<'_>>,
@@ -4123,9 +4190,12 @@ fn page_png(
     let scale = (box_width / width).min(box_height / height);
     let width = (width * scale).round().clamp(1.0, box_width) as u32;
     let height = (height * scale).round().clamp(1.0, box_height) as u32;
-    let mut bitmap = page
-        .render_to_size(width, height, RenderFlags::NONE, PAPER)
-        .ok()?;
+    let flags = if page.draws_annotations() {
+        RenderFlags::ANNOT
+    } else {
+        RenderFlags::NONE
+    };
+    let mut bitmap = page.render_to_size(width, height, flags, PAPER).ok()?;
     if let Some(forms) = forms {
         draw_forms(&mut bitmap, forms, PageSurface { width, height }, (0, 0));
     }

@@ -32,6 +32,7 @@ import {
   resizeRectByHandle,
 } from './handles';
 import type { HandleId } from './handles';
+import { t } from '../i18n';
 import { documentRestriction } from '../store/pageAccess';
 import { addBlockedForObjects, isImmovable, transition } from './machine';
 import type {
@@ -58,6 +59,9 @@ import { ROTATE_CURSOR } from './cursors';
  *
  * 开着吸附（`ctx.snap`）时拖动移动、拖控制点缩放会吸过去（见 `document/snapping`）：修正的是指针走了多少，按住
  * Ctrl 暂时不吸。旋转、斜切、方向键微移不吸。
+ *
+ * 批注和表单域（`ctx.annots`，《交互设计》2.8）盖在页面内容上面：指针下面有它们时先点它们。和对象不混选，一次只选
+ * 同一页上的；没有控制点，只能拖动、微移、删除，不吸附。
  */
 export type SelectState =
   | { readonly kind: 'idle' }
@@ -69,6 +73,32 @@ export type SelectState =
       readonly shift: boolean;
       /** 按下时该对象是否已经在选区里（决定抬起时是否取消选中） */
       readonly wasSelected: boolean;
+    }
+  | {
+      /** 按在批注、表单域上：没拖出阈值就松手是点了一下 */
+      readonly kind: 'pressedAnnot';
+      readonly startDoc: Point;
+      readonly startScreen: Point;
+      readonly page: number;
+      /** 按着的那一个 */
+      readonly hit: number;
+      /** 拖的话一起动的 */
+      readonly ids: readonly number[];
+      readonly shift: boolean;
+      readonly wasSelected: boolean;
+    }
+  | {
+      readonly kind: 'movingAnnot';
+      readonly startDoc: Point;
+      readonly currentDoc: Point;
+      readonly page: number;
+      readonly ids: readonly number[];
+      /** 开始拖时各自的框（文档坐标） */
+      readonly rects: readonly Rect[];
+      /** 按着 Shift：只沿水平、竖直、45° 方向 */
+      readonly constrain: boolean;
+      /** 不能挪（不能动的批注、页或整份文档不许改）：什么也不画、不做，光标提示“不行” */
+      readonly blocked: boolean;
     }
   | {
       readonly kind: 'marquee';
@@ -155,6 +185,7 @@ interface MoveSnapping {
 }
 
 type MovingState = Extract<SelectState, { kind: 'moving' }>;
+type MovingAnnotState = Extract<SelectState, { kind: 'movingAnnot' }>;
 type ScalingState = Extract<SelectState, { kind: 'scaling' }>;
 type RotatingState = Extract<SelectState, { kind: 'rotating' }>;
 
@@ -199,6 +230,7 @@ export const selectTool: ToolMachine<SelectState> = {
       });
     }
     if (state.kind === 'rotating') return rotateStep({ ...state, snap: keys.shift });
+    if (state.kind === 'movingAnnot') return annotDragStep({ ...state, constrain: keys.shift });
     return transition(state);
   },
   cursor(state, ctx, hover) {
@@ -216,6 +248,10 @@ export const selectTool: ToolMachine<SelectState> = {
         return handleCursor(state.handle);
       case 'rotating':
         return ROTATE_CURSOR;
+      case 'pressedAnnot':
+        return annotsMovable(ctx, state.page, state.ids) ? 'move' : 'default';
+      case 'movingAnnot':
+        return state.blocked ? 'not-allowed' : 'move';
       case 'pressed':
         return state.hitId && !isImmovable(ctx, dragTargets(ctx, state.hitId)) ? 'move' : 'default';
       case 'idle': {
@@ -226,6 +262,12 @@ export const selectTool: ToolMachine<SelectState> = {
           const handle = hitHandle(bbox, hover);
           if (handle) return handleCursor(handle);
           if (rotateTarget(ctx, bbox, hover)) return ROTATE_CURSOR;
+        }
+        const annot = ctx.annots?.hit(hover);
+        if (annot) {
+          const chosen = ctx.annots!.selected;
+          const inside = chosen?.page === annot.page && chosen.ids.includes(annot.id);
+          return inside && annotsMovable(ctx, chosen.page, chosen.ids) ? 'move' : 'default';
         }
         const hit = hitObjectAtScreen(ctx, hover);
         return hit && ctx.selection.includes(hit) && !frozen ? 'move' : 'default';
@@ -290,12 +332,18 @@ function onPointerDown(
     }
   }
 
+  const annot = ctx.annots?.hit(event.screen);
+  if (annot) return pressAnnot(ctx, event, annot);
   const hitId = hitObjectAtScreen(ctx, event.screen);
   const wasSelected = hitId !== null && ctx.selection.includes(hitId);
   const effects: ToolEffect[] = [];
   const { scope } = ctx;
   // 进到组里时点到组外面：对象不在这一层里
   const leaving = scope !== undefined && hitId !== null && !scope.members.has(hitId);
+  // 选着批注时按着 Shift 点对象：不混选，什么也不换
+  if (hitId && event.shift && ctx.annots?.selected) {
+    return transition(idle, { type: 'status', message: t.annots.noMix });
+  }
   if (hitId) {
     if (!wasSelected) {
       const unit = expand(ctx, [hitId]);
@@ -320,12 +368,104 @@ function onPointerDown(
   );
 }
 
+/** 按在批注、表单域上：没选中的换选它（Shift 是加上），选中着的留着整个选择，拖的时候一起动。 */
+function pressAnnot(
+  ctx: ToolContext,
+  event: ToolPointerEvent,
+  hit: { readonly page: number; readonly id: number },
+): Transition<SelectState> {
+  const chosen = ctx.annots!.selected;
+  const samePage = chosen?.page === hit.page;
+  const wasSelected = samePage && chosen.ids.includes(hit.id);
+  if (event.shift && !wasSelected) {
+    // 两类不混选，批注一次只选同一页上的
+    const refused = ctx.selection.length > 0 ? t.annots.noMix : t.annots.samePage;
+    if (ctx.selection.length > 0 || (chosen && !samePage)) {
+      return transition(idle, { type: 'status', message: refused });
+    }
+  }
+  const ids = wasSelected
+    ? chosen.ids
+    : event.shift && samePage
+      ? [...chosen.ids, hit.id]
+      : [hit.id];
+  const effects: ToolEffect[] = [];
+  if (ctx.scope) effects.push({ type: 'leaveGroup' });
+  if (ctx.selection.length > 0) effects.push({ type: 'setSelection', ids: [] });
+  if (!wasSelected) {
+    effects.push({ type: 'setAnnotSelection', selection: { page: hit.page, ids } });
+  }
+  return transition<SelectState>(
+    {
+      kind: 'pressedAnnot',
+      startDoc: event.doc,
+      startScreen: event.screen,
+      page: hit.page,
+      hit: hit.id,
+      ids,
+      shift: event.shift,
+      wasSelected,
+    },
+    ...effects,
+  );
+}
+
+/** 这几个批注现在拖得动。 */
+function annotsMovable(ctx: ToolContext, page: number, ids: readonly number[]): boolean {
+  const { annots } = ctx;
+  return annots !== undefined && !annots.frozen(page) && annots.fixed(page, ids) === null;
+}
+
+/** 拖批注挪了多少；按着 Shift 时只留水平、竖直、45° 方向。 */
+function annotDelta(state: MovingAnnotState): Point {
+  const dx = state.currentDoc.x - state.startDoc.x;
+  const dy = state.currentDoc.y - state.startDoc.y;
+  return state.constrain ? constrainDelta(dx, dy) : { x: dx, y: dy };
+}
+
+/** 拖批注中的一步：画出跟着走的框、挪了多少；不能挪时什么也不画。 */
+function annotDragStep(next: MovingAnnotState): Transition<SelectState> {
+  if (next.blocked) return transition<SelectState>(next);
+  const { x, y } = annotDelta(next);
+  return transition<SelectState>(next, {
+    type: 'overlay',
+    overlay: {
+      annots: next.rects.map((rect) => translateRect(rect, x, y)),
+      measure: { kind: 'move', dx: x, dy: y },
+    },
+  });
+}
+
 function onPointerMove(
   state: SelectState,
   event: ToolPointerEvent,
   ctx: ToolContext,
 ): Transition<SelectState> {
   switch (state.kind) {
+    case 'pressedAnnot': {
+      if (distance(state.startScreen, event.screen) < ctx.options.dragThreshold) {
+        return transition(state);
+      }
+      const { annots } = ctx;
+      if (!annots) return transition(idle);
+      const fixed = annots.fixed(state.page, state.ids);
+      const step = annotDragStep({
+        kind: 'movingAnnot',
+        startDoc: state.startDoc,
+        currentDoc: event.doc,
+        page: state.page,
+        ids: state.ids,
+        rects: state.ids.flatMap((id) => annots.box(state.page, id) ?? []),
+        constrain: event.shift,
+        blocked: fixed !== null || annots.frozen(state.page),
+      });
+      // 不能动的批注拖的时候说一声原因
+      return fixed === null
+        ? step
+        : transition(step.state, { type: 'status', message: fixed }, ...step.effects);
+    }
+    case 'movingAnnot':
+      return annotDragStep({ ...state, currentDoc: event.doc, constrain: event.shift });
     case 'pressed': {
       if (distance(state.startScreen, event.screen) < ctx.options.dragThreshold) {
         return transition(state);
@@ -445,9 +585,36 @@ function onPointerUp(
       }
       return transition(idle);
     }
+    case 'pressedAnnot':
+      // Shift 点击已选的批注：松手（没拖）时取消它
+      return state.shift && state.wasSelected
+        ? transition(idle, {
+            type: 'setAnnotSelection',
+            selection: { page: state.page, ids: state.ids.filter((id) => id !== state.hit) },
+          })
+        : transition(idle);
+    case 'movingAnnot': {
+      const { x: dx, y: dy } = annotDelta({
+        ...state,
+        currentDoc: event.doc,
+        constrain: event.shift,
+      });
+      const effects: ToolEffect[] = [{ type: 'overlay', overlay: null }];
+      if (!state.blocked && (dx !== 0 || dy !== 0)) {
+        effects.push({ type: 'moveAnnots', page: state.page, ids: state.ids, dx, dy });
+      }
+      return transition(idle, ...effects);
+    }
     case 'marquee': {
       const rect = rectFromPoints(state.startDoc, event.doc);
       const hits = marqueeUnits(ctx, rect);
+      // 选着批注时按 Shift 框对象：不混选
+      if (state.shift && ctx.annots?.selected) {
+        const done: ToolEffect = { type: 'overlay', overlay: null };
+        return hits.length > 0
+          ? transition(idle, done, { type: 'status', message: t.annots.noMix })
+          : transition(idle, done);
+      }
       const ids = state.shift ? unique([...state.baseSelection, ...hits]) : hits;
       return transition(idle, { type: 'overlay', overlay: null }, { type: 'setSelection', ids });
     }
@@ -549,14 +716,20 @@ function onCommand(state: SelectState, command: string, ctx: ToolContext): Trans
     case 'edit.nudgeDownLarge':
       return nudge(ctx, 0, step * 10);
     case 'edit.delete':
+      // 选中的是批注：删除入口自己说做不了的原因、弹密码框（`store/annots`）
+      if (ctx.annots?.selected) {
+        return transition(idle, { type: 'deleteAnnots', ...ctx.annots.selected });
+      }
       // 整份文档不许修改的照样发出去：删除入口弹权限密码框（`store/deleteRequest`）
       return ctx.selection.length && !isImmovable({ ...ctx, permissions: undefined }, ctx.selection)
         ? transition(idle, { type: 'deleteObjects', ids: ctx.selection })
         : transition(idle);
-    case 'edit.deselect':
-      return ctx.selection.length
-        ? transition(idle, { type: 'setSelection', ids: [] })
-        : transition(idle);
+    case 'edit.deselect': {
+      const effects: ToolEffect[] = [];
+      if (ctx.selection.length) effects.push({ type: 'setSelection', ids: [] });
+      if (ctx.annots?.held) effects.push({ type: 'setAnnotSelection', selection: null });
+      return transition(idle, ...effects);
+    }
     case 'edit.selectAll': {
       // 进到组里时只全选这一层
       const { scope } = ctx;
@@ -587,6 +760,9 @@ export function selectionEffects(event: ToolCommandEvent, ctx: ToolContext): rea
 }
 
 function nudge(ctx: ToolContext, dx: number, dy: number): Transition<SelectState> {
+  const annots = ctx.annots?.selected;
+  // 批注挪不了时由修改入口说原因
+  if (annots) return transition(idle, { type: 'moveAnnots', ...annots, dx, dy });
   if (ctx.selection.length === 0 || isImmovable(ctx, ctx.selection)) return transition(idle);
   return transition(idle, { type: 'moveObjects', ids: ctx.selection, dx, dy });
 }
@@ -947,6 +1123,7 @@ function blankClick(ctx: ToolContext, doc: Point): ToolEffect[] {
   const effects: ToolEffect[] = [];
   if (ctx.scope && !rectContainsPoint(ctx.scope.bounds, doc)) effects.push({ type: 'leaveGroup' });
   if (ctx.selection.length > 0) effects.push({ type: 'setSelection', ids: [] });
+  if (ctx.annots?.held) effects.push({ type: 'setAnnotSelection', selection: null });
   return effects;
 }
 

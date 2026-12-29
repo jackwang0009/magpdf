@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use magpdf_content::PdfDocument;
 use magpdf_content::map::map_page;
 use magpdf_content::map::ops::{OpParams, compare_pages};
+use magpdf_content::pdf::annots::AnnotsError;
 use magpdf_content::pdf::noprint::NoPrintError;
 use magpdf_content::pdf::object::{PdfObject, PdfStreamRef};
 use magpdf_content::pdf::ocg::reveal_view_layers;
@@ -44,6 +45,7 @@ use crate::print_forms;
 use crate::serial_component;
 use magpdf_components::template::Vars;
 
+mod annots;
 mod barcode_subject;
 mod blend;
 mod clipboard;
@@ -176,6 +178,8 @@ pub struct PageChange {
     /// 这一页画面可能变了的地方（PDF 用户空间）：动过的对象改之前和改之后包围盒的并集。界面只重画和它
     /// 相交的瓦片。`None` 表示说不准（有对象没有包围盒），整页都要重画。
     pub area: Option<Rect>,
+    /// 这一页的批注、表单域变了（[`annots`]）：界面要重新要列表。
+    pub annots: bool,
 }
 
 /// 一条命令（或一次撤销、重做）之后文档的变化，对应 `doc.changed` 事件（《接口协议》第 7 节）。
@@ -266,6 +270,15 @@ pub enum EditError {
     /// （《接口协议》第 8 节的 `E_FORM_NOT_EXPLODABLE`）。出现时文档什么都没变。
     #[error("{0}")]
     FormNotExplodable(String),
+    /// 这一页的批注列表（[`annots`]）里没有这一项：序号超出、藏着、删掉了、画不出来。
+    #[error("第 {} 页上没有第 {} 个批注", .page + 1, .id + 1)]
+    NoAnnot { page: usize, id: u32 },
+    /// 不能挪、不能删的批注或表单域（签过名的签名域、XFA 表单的域），内容是给用户看的原因。
+    #[error("{0}")]
+    AnnotFixed(String),
+    /// 批注的改动没能落实进提取出的文件（[`magpdf_content::pdf::annots::apply`]），说明是给开发看的。
+    #[error("批注的改动写不进文件：{0}")]
+    Annots(#[from] AnnotsError),
 }
 
 pub use magpdf_text::retext::ObjectText;
@@ -531,6 +544,13 @@ enum Atom {
         before: Vec<usize>,
         after: Vec<usize>,
     },
+    /// 挪、删一个批注或表单域（见 [`annots`]）：页面 `/Annots` 里第 `index` 项从 `before` 改成 `after`。
+    Annot {
+        page: usize,
+        index: usize,
+        before: annots::AnnotState,
+        after: annots::AnnotState,
+    },
     /// 拆开内容组（见 [`form_explode`]）：页面上的 Form 换成它里面的对象，各有自己的编号，放在 Form 原来的层级
     /// 位置。正着做、反着做都是换句柄，Form 和子对象总有一边在 `held` 里。
     Explode {
@@ -625,7 +645,8 @@ impl Atom {
             | Self::Insert { .. }
             | Self::Rotate { .. }
             | Self::Crop { .. }
-            | Self::Order { .. } => &[],
+            | Self::Order { .. }
+            | Self::Annot { .. } => &[],
         }
     }
 }
@@ -693,6 +714,7 @@ impl MergedChange {
                         (Some(a), Some(b)) => Some(union(a, b)),
                         _ => None,
                     };
+                    merged.annots |= page.annots;
                 }
             }
         }
@@ -817,6 +839,10 @@ pub struct Session<'lib> {
     checked: BTreeMap<ObjectId, integrity::Checked>,
     /// 解过内容流的页：图层名、混合模式（见 [`reading`]）。
     readings: std::cell::RefCell<reading::ReadingCache>,
+    /// 各页批注动过几次（见 [`Session::annot_revision`]）。
+    annot_revisions: BTreeMap<usize, u64>,
+    /// 各页画的时候要不要带批注（见 [`Session::draws_annotations`]）：看的时候动过几次、结果。
+    drawn_annots: BTreeMap<usize, (u64, bool)>,
 }
 
 impl std::fmt::Debug for Session<'_> {
@@ -904,6 +930,8 @@ impl<'lib> Session<'lib> {
             garbled: BTreeMap::new(),
             checked: BTreeMap::new(),
             readings: std::cell::RefCell::default(),
+            annot_revisions: BTreeMap::new(),
+            drawn_annots: BTreeMap::new(),
         }
     }
 
@@ -2189,7 +2217,13 @@ impl<'lib> Session<'lib> {
         // 新的一份没有加密
         let used = !self.no_print_pages.is_empty();
         let hidden = crate::save::hide_from_print(&bytes, &marked, used, "")?;
-        Ok(hidden.unwrap_or_else(|| Arc::unwrap_or_clone(bytes)))
+        let bytes = hidden.unwrap_or_else(|| Arc::unwrap_or_clone(bytes));
+        // 挪过、删过的批注也落实进去
+        Ok(crate::save::settle_annots_in_new(
+            self.lib,
+            bytes,
+            pages.len(),
+        )?)
     }
 
     /// 删掉这几页（《接口协议》6.2 `page.delete`）：页面从页序里拿掉，还留在 PDFium 的文档里，撤销时放回原处
@@ -3255,6 +3289,19 @@ impl<'lib> Session<'lib> {
                 log.page(page);
                 log.painted(page, None);
                 log.pages_changed = true;
+            }
+            Atom::Annot {
+                page,
+                index,
+                before,
+                after,
+            } => {
+                let (from, to) = if forward {
+                    (before, after)
+                } else {
+                    (after, before)
+                };
+                self.apply_annot(*page, *index, from, to, log)?;
             }
             Atom::Crop {
                 page,

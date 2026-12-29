@@ -186,6 +186,8 @@ error_codes! {
     FontUnusable = 4003, "E_FONT_UNUSABLE", "这款字体写不了这些字";
     /// 《接口协议》第 8 节里还没有这个码：内容组（Form XObject）不能拆开，`message` 是给用户看的原因。
     FormNotExplodable = 4004, "E_FORM_NOT_EXPLODABLE", "内容组不能拆开";
+    /// 《接口协议》第 8 节里还没有这个码：这个批注（表单域）不能挪、不能删，`message` 是给用户看的原因。
+    AnnotFixed = 4005, "E_ANNOT_FIXED", "这个批注不能这样改";
     CompInvalid = 5001, "E_COMP_INVALID", "组件参数不合法";
     /// 组件是更新版本的 MagPDF 做的（[`ComponentInfo::too_new`]），这一版改不了它的参数。
     CompTooNew = 5002, "E_COMP_TOO_NEW", "这个组件是用更新版本的 MagPDF 做的，需要更新软件才能修改";
@@ -276,6 +278,13 @@ names! {
         /// 不在《接口协议》第 6 节里：[`PageText::text`] 里的几段字画在页面的什么地方（查找的标黄用），参数见
         /// [`TextRectsParams`]，返回 [`TextRects`]。只读。
         TEXT_RECTS = "text.rects";
+        /// 不在《接口协议》第 6 节里：一页上屏幕上看得见的批注和表单域（方案 4.1），参数见 [`AnnotListParams`]，返回
+        /// [`AnnotList`]。只读。
+        ANNOT_LIST = "annot.list";
+        /// 不在《接口协议》第 6 节里：挪批注、表单域，参数见 [`AnnotMoveParams`]，返回 [`EditResult`]。
+        ANNOT_MOVE = "annot.move";
+        /// 不在《接口协议》第 6 节里：删批注、表单域，参数见 [`AnnotDeleteParams`]，返回 [`EditResult`]。
+        ANNOT_DELETE = "annot.delete";
         EDIT_TRANSFORM = "edit.transform";
         /// 几组对象各乘各的矩阵，可以在不同的页上，算一步撤销，参数见 [`EditTransformEachParams`]，返回 [`EditResult`]。
         EDIT_TRANSFORM_EACH = "edit.transformEach";
@@ -3168,6 +3177,10 @@ pub struct PageChange {
     /// 包围盒的并集。界面只重画和它相交的瓦片；没有这一项时整页重画。V05 加的，《接口协议》第 7 节还没写。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub area: Option<[f32; 4]>,
+    /// 这一页上的批注、表单域变了（挪了、删了，或者撤销、重做了这些）：界面重新要 `annot.list`。没变时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub annots: Option<bool>,
 }
 
 /// `doc.changed` 事件的参数（《接口协议》第 7 节）。
@@ -4257,6 +4270,130 @@ pub struct TextNames {
     pub names: Vec<TextName>,
 }
 
+// ---- 批注和表单域（方案 4.1）----
+
+/// `annot.move`、`annot.delete` 一次最多几个。
+pub const ANNOT_ITEMS_MAX: u32 = 2000;
+
+/// [`AnnotSummary::text`] 最多几个字（码位）。
+pub const ANNOT_TEXT_MAX_CHARS: usize = 40;
+
+/// 批注的种类（`/Subtype`）。弹出框（Popup）不列；这里没有的种类归 `Other`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum AnnotKind {
+    /// 便签。
+    Text,
+    FreeText,
+    Line,
+    Square,
+    Circle,
+    Polygon,
+    PolyLine,
+    Highlight,
+    Underline,
+    Squiggly,
+    StrikeOut,
+    Stamp,
+    Caret,
+    Ink,
+    FileAttachment,
+    Redact,
+    Watermark,
+    /// 表单域的控件。
+    Widget,
+    Other,
+}
+
+/// 表单域的种类（`/FT`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum FormFieldKind {
+    /// `Tx`。
+    Text,
+    /// `Btn`：按钮、勾选框、单选按钮。
+    Button,
+    /// `Ch`：下拉列表、列表框。
+    Choice,
+    /// `Sig`。
+    Signature,
+}
+
+/// 页面上的一个批注或表单域。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AnnotSummary {
+    /// 在这一页 `/Annots` 里的序号。这次打开期间不变：删掉的也占着号，撤销以后还是原来的号。和对象的 `id` 不是一套。
+    pub id: u32,
+    pub kind: AnnotKind,
+    /// 屏幕上占的框 `[left, bottom, right, top]`（PDF 用户空间）。带“不随页面旋转”标志、页面又转过的，是转回来
+    /// 以后实际画的地方。
+    pub rect: [f32; 4],
+    /// 批注里写的字（`/Contents`）的开头，表单域是域的名字（`/T`）：去掉首尾空白，中间连着的空白收成一个空格，最多
+    /// [`ANNOT_TEXT_MAX_CHARS`] 个字符。没有时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub text: Option<String>,
+    /// 表单域的种类。不是表单域，或者文件里这个控件自己没写种类（写在上一级的域上）时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub field: Option<FormFieldKind>,
+    /// 不能挪、不能删的原因，写给用户看的一句话（签过名的签名域、XFA 表单的域）。能动时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub fixed: Option<String>,
+}
+
+/// `annot.list` 的参数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct AnnotListParams {
+    pub doc_id: u32,
+    pub page_id: u32,
+}
+
+/// `annot.list` 的返回值。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AnnotList {
+    /// 读的时候文档的版本。
+    pub version: u32,
+    /// 屏幕上看得见的批注和表单域，按 `/Annots` 里的先后（`id` 从小到大）。藏着的、弹出框、没有外观画不出来的
+    /// （一般的链接）、删掉了的不在里面。画的时候表单域盖在别的批注上面，同一类里后面的盖前面的。
+    pub annots: Vec<AnnotSummary>,
+}
+
+/// `annot.move` 的参数：这一页上的这几个批注、表单域一起挪。一条命令，一步撤销。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct AnnotMoveParams {
+    pub doc_id: u32,
+    pub base_version: u32,
+    pub page_id: u32,
+    /// [`AnnotSummary::id`]，至少一个、最多 [`ANNOT_ITEMS_MAX`] 个，不重复，都要在 `annot.list` 里。
+    pub ids: Vec<u32>,
+    /// 位移 `[dx, dy]`（PDF 用户空间，单位点）。
+    pub delta: [f32; 2],
+}
+
+/// `annot.delete` 的参数。批注的回复跟着一起删。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct AnnotDeleteParams {
+    pub doc_id: u32,
+    pub base_version: u32,
+    pub page_id: u32,
+    /// 同 [`AnnotMoveParams::ids`]。
+    pub ids: Vec<u32>,
+}
+
 // ---- 查找（《交互设计》6.17）----
 
 /// `text.page` 的参数。
@@ -4581,6 +4718,16 @@ mod tests {
         writeln!(
             out,
             "export const TEXT_RECTS_MAX = {TEXT_RECTS_MAX} as const;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "export const ANNOT_ITEMS_MAX = {ANNOT_ITEMS_MAX} as const;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "export const ANNOT_TEXT_MAX_CHARS = {ANNOT_TEXT_MAX_CHARS} as const;"
         )
         .unwrap();
         writeln!(

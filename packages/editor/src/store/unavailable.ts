@@ -6,6 +6,7 @@ import { hasBackdrop } from '../document/fieldOrder';
 import { guideKey } from '../document/guides';
 import { t } from '../i18n';
 import { canZoom } from '../view/viewState';
+import { selectedAnnots } from './annots';
 import type { DocumentState } from './editorStore';
 import { hasLockedObject } from './grouping';
 import { documentRestriction, readOnlyReason } from './pageAccess';
@@ -15,6 +16,11 @@ import { documentRestriction, readOnlyReason } from './pageAccess';
  */
 export function orSelectFirst(reason: string | null): string | null {
   return reason === '' ? t.unavailable.selectFirst : reason;
+}
+
+/** 选中的是批注、表单域时，只对对象有意义的命令（编组、对齐、剪切、复制……）为什么做不了；别的时候是 null。 */
+export function annotOnlyReason(doc: DocumentState | undefined): string | null {
+  return selectedAnnots(doc) ? t.annots.objectsOnly : null;
 }
 
 /** 模拟文档、宿主没有这个本事（用户见不到）时的通用一句；做得了是 null。 */

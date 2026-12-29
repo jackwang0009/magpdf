@@ -1,13 +1,15 @@
 /**
- * 画布的右键菜单（《交互设计》7）。最上面是光标下的全部对象（从上到下，点一个就选中它，按着 Shift 加选、减选），
- * 下面是对选中对象能做的事，变换、排列、剪切路径收进下一级；点在空白处是“粘贴”“原位粘贴”“全选”和参考线的两个开关。
- * 有快捷键的项右边写着现在的键。菜单长，窗口矮时自己滚。
+ * 画布的右键菜单（《交互设计》7）。最上面是光标下的全部对象（从上到下，点一个就选中它，按着 Shift 加选、减选；批注和
+ * 表单域盖在上面，排在前面），下面是对选中对象能做的事，变换、排列、剪切路径收进下一级；选中的是批注时只有“删除”；
+ * 点在空白处是“粘贴”“原位粘贴”“全选”和参考线的两个开关。有快捷键的项右边写着现在的键。菜单长，窗口矮时自己滚。
  */
+import { annotLabel } from '../document/annots';
 import { layerLabel } from '../document/objectLabel';
 import type { DocumentEditor } from '../document/documentEditor';
 import { expandToUnits } from '../document/groups';
 import type { PageObject } from '../document/types';
 import { t } from '../i18n';
+import { annotDeleteBlocked, pageAnnots, pickAnnot, selectedAnnots } from '../store/annots';
 import { flipReason, turnReason } from '../store/arrange';
 import { planClip, planRelease } from '../store/clipEdit';
 import { copyBlocked, cutBlocked, duplicateBlocked } from '../store/clipboard';
@@ -48,7 +50,7 @@ import { keyHint } from '../tools/userShortcuts';
 import type { PanelId } from '../workspace/workspaceTypes';
 import { commandTitle } from './commandHint';
 import { ContextMenu, ContextMenuItem, ContextSubmenu } from './panels/ContextMenu';
-import { objectTypeIcons } from './panels/objectTypeIcons';
+import { annotIcon, objectTypeIcons } from './panels/objectTypeIcons';
 import { useTextNames } from './textNames';
 
 export interface CanvasContextMenuProps {
@@ -99,6 +101,15 @@ export function CanvasContextMenu({
     return found ? [found.object] : [];
   });
   const image = menu.blank ? null : selectedImage(doc);
+  const annotPage = menu.at?.page;
+  const annotsUnder =
+    annotPage === undefined
+      ? []
+      : (menu.annots ?? []).flatMap((id) => {
+          const annot = pageAnnots(doc, annotPage).find((each) => each.id === id);
+          return annot ? [annot] : [];
+        });
+  const chosenAnnots = selectedAnnots(doc);
   // 光标下的对象都在同一页上
   const underPage = under.length > 0 ? findObject(doc, under[0]!.id)?.page : undefined;
   const textOf = useTextNames(
@@ -125,11 +136,23 @@ export function CanvasContextMenu({
     const { highlight: _previous, ...rest } = current;
     store.getState().setCanvasMenu(active ? { ...rest, highlight: id } : rest);
   };
+  /** 停在批注的那一项上时，画布上描出它 */
+  const highlightAnnot = (id: number, active: boolean) => {
+    const current = store.getState().canvasMenu;
+    if (!current || (!active && current.highlightAnnot !== id)) return;
+    const { highlightAnnot: _previous, ...rest } = current;
+    store.getState().setCanvasMenu(active ? { ...rest, highlightAnnot: id } : rest);
+  };
   /** 点清单里的一个：选中它所在的单位（编组），按着 Shift 时把整个单位加上或拿掉 */
   const select = (id: string, extend: boolean) => {
     close();
     const current = store.getState().documents[documentId];
     if (!current) return;
+    // 选着批注时按着 Shift 点对象：不混选
+    if (extend && selectedAnnots(current)) {
+      store.getState().setStatusMessage(t.annots.noMix, 'warning');
+      return;
+    }
     const now = current.selection;
     const unit = expandToUnits(current.snapshot.pages, [id], current.groupScope);
     const members = new Set(unit);
@@ -368,6 +391,20 @@ export function CanvasContextMenu({
     );
   };
 
+  /** 选中的是批注、表单域：只有删除（和编辑菜单同一套条件，见 `store/annots`） */
+  const deleteAnnotsItem = () => {
+    const reason = annotDeleteBlocked(doc);
+    return (
+      <ContextMenuItem
+        label={t.menuItems.delete}
+        shortcut={key('edit.delete')}
+        disabled={reason !== null}
+        title={commandTitle('edit.delete', reason)}
+        onSelect={command('edit.delete')}
+      />
+    );
+  };
+
   /** 排列：层级四项（和对象菜单同一份判断，见 `store/unavailable`） */
   const arrangeItems = () => {
     const reason = reorderBlocked(doc, selection);
@@ -476,9 +513,29 @@ export function CanvasContextMenu({
       className="mg-canvas-menu"
       onClose={close}
     >
-      {under.length > 0 ? (
+      {under.length > 0 || annotsUnder.length > 0 ? (
         <>
           <div className="mg-canvas-menu-objects" role="group" aria-label={t.canvas.objectsHere}>
+            {annotsUnder.map((annot) => {
+              const label = annotLabel(annot);
+              return (
+                <ContextMenuItem
+                  key={`annot-${annot.id}`}
+                  icon={annotIcon(annot)}
+                  label={label}
+                  checked={
+                    chosenAnnots?.page === annotPage &&
+                    Boolean(chosenAnnots?.annots.includes(annot))
+                  }
+                  title={annot.fixed === undefined ? label : `${label}（${annot.fixed}）`}
+                  onSelect={(event) => {
+                    close();
+                    pickAnnot(store, documentId, annotPage!, annot.id, event.shiftKey);
+                  }}
+                  onActive={(active) => highlightAnnot(annot.id, active)}
+                />
+              );
+            })}
             {under.map((object) => {
               const label = layerLabel(object, textOf(object));
               return (
@@ -524,6 +581,8 @@ export function CanvasContextMenu({
           <Separator />
           <ContextMenuItem label={t.menuItems.pageProperties} onSelect={act(pageProperties)} />
         </>
+      ) : chosenAnnots ? (
+        deleteAnnotsItem()
       ) : (
         <>
           {clipboardItems()}
