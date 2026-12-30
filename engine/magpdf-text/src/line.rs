@@ -10,7 +10,11 @@
 //!    宽度差（[`Fate::Shift`]），碰到改动部分的重新生成（[`Fate::Regenerate`]，一个字都不剩就删掉 [`Fate::Delete`]）。
 //!    重新生成的字按“样式来源对象 + 写字办法”分成一段一段（[`Segment`]）。
 //!
-//! 这里只有算法，不碰 PDFium：每个字用什么字体写（[`Writers`]）由调用方回答，生成文字对象在 [`crate::line_edit`]。
+//! 一行字靠右、居中时，宽度的变化不全让后面承担：靠右的右端不动、前面的字往左让，居中的两边各让一半
+//! （[`Plan::lead`]、[`Plan::delta`]）。改了数值的栏位照原来的样子对齐。靠哪边按栏位框认（[`align_in`]），没有框时按同一栏
+//! 别的行认（[`align_by_peers`]）。
+//!
+//! 这里只有算法，不碰 PDFium：每个字用什么字体写（[`Writers`]）由调用方回答，生成文字对象、找栏位框在 [`crate::line_edit`]。
 //! 位置都是沿基线方向的投影（页面坐标单位），基线方向是点的那个对象的方向。
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,6 +32,37 @@ const OVERLAP_EM: f32 = 0.25;
 const BACKSTEP_EM: f32 = 0.05;
 /// 沿基线的平移小于这个（点）就当作没有平移；坐标很大时还要放宽到几格浮点误差（见 `plan`）。
 const SHIFT_NOISE: f32 = 1e-3;
+
+// 认对齐用的几个量（[`align_in`]）。依据的样本是 Crystal Reports 导出的报关单：每个栏位一个矩形剪切，框高是一行字
+// （8.2 pt 的字、11 pt 高的框）；靠右的数值右端离框右边 0.3–0.6 pt（0.04–0.07 个字号），靠左的字左端贴着框左边。
+/// 两个栏位框的左右两边各差不超过这么多（点）算同一个框。
+const SAME_BOX: f32 = 0.01;
+/// 栏位框是一行高的框：比这么多个字号高的剪切（整页、整块的）不算栏位框。
+const BOX_HEIGHT_EM: f32 = 3.0;
+/// 字超出框的一边这么多个字号以上时认不出对齐。
+const OVERFLOW_EM: f32 = 0.5;
+/// 字的一端离框边不超过这么多个字号，算贴着这一边。
+const FLUSH_EM: f32 = 0.25;
+/// 靠右时左边空出来的要比右边多这么多个字号以上。
+const END_SLACK_EM: f32 = 0.25;
+/// 居中时两边空出来的都要有这么多个字号以上……
+const CENTER_INSET_EM: f32 = 0.5;
+/// ……而且两边相差不超过这么多个字号。
+const CENTER_SKEW_EM: f32 = 0.1;
+
+// 没有栏位框时按同一栏别的行认（[`align_by_peers`]）用的几个量。依据的样本是报关单下方的合计块：一个 `BT` 里用 `Td` 挪位置，
+// 四个数各是一个 9.65 pt 的对象，右端按进距算都在 579.78–579.79（差 0.013 pt 以内），行距 18–24 pt（约 2–2.5 个字号）。
+/// 两行的左端（右端、中点）差在这么多个字号以内算对齐（9.65 pt 的字约 0.19 pt）。
+const EDGE_AGREE_EM: f32 = 0.02;
+/// 基线上下差超过这么多个字号才算另一排：同一排的别的栏位不当同伴。
+const PEER_GAP_EM: f32 = 0.5;
+/// 同伴最远隔这么多个字号：同一栏的行通常挨得不远。
+const PEER_REACH_EM: f32 = 20.0;
+/// 同伴的字号和点到的对象差在这个比例以内算一样。
+const PEER_SIZE_RATIO: f32 = 0.01;
+/// 按右端认靠右时，这一段和投靠右票的行看得见的字都不超过这么多个字号宽：正文整行的右端天然对齐（两端对齐、汉字等宽），
+/// 首行缩进的段落首行和别的行就是“只有右端一样”，这样的长行不能算。数值远到不了这么宽（`1,234,567,890.00` 约 9 个字号）。
+const PEER_VALUE_EM: f32 = 15.0;
 
 /// 范围里的一个旧字。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,6 +89,26 @@ pub struct LineObject {
     pub font_id: u32,
 }
 
+/// 一行字靠哪边（见 [`align_in`]、[`align_by_peers`]）。改字时宽度的变化照它分给两边（见 [`plan`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Align {
+    /// 靠左（认不出来时也当靠左）：前面的字不动，后面的字平移宽度差。
+    #[default]
+    Start,
+    /// 居中：两边各让一半。
+    Center,
+    /// 靠右：右端不动，前面的字往左让。
+    End,
+}
+
+/// 栏位框：一个对象的剪切露出的范围（页面坐标）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColumnBox {
+    pub left: f32,
+    pub right: f32,
+    pub height: f32,
+}
+
 /// 读出来的一行（或者一个对象）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct LineRead {
@@ -72,6 +127,8 @@ pub struct LineRead {
     /// 点的对象是从右往左写的文字（阿拉伯文、希伯来文等）又只改这一个对象：字的先后和位置要按双向排版算，原型不拆开改，
     /// [`plan`] 把整个对象的字都当作改了，和原来整个对象重写的改字一样。
     pub rewrite_whole: bool,
+    /// 靠哪边。[`read_line`] 读不到页面上的剪切，只填默认值；[`crate::line_edit::read_view`] 读完以后判定。
+    pub align: Align,
 }
 
 impl LineRead {
@@ -106,8 +163,213 @@ impl LineRead {
             blocked: Some(reason.to_owned()),
             donors: Vec::new(),
             rewrite_whole: false,
+            align: Align::Start,
         }
     }
+}
+
+/// 基线是水平的、从左往右。
+pub(crate) fn is_level(dir: (f32, f32)) -> bool {
+    dir.0 > 0.0 && dir.1.abs() < 1e-3
+}
+
+/// 按栏位框认这一行靠哪边：`boxes` 是 `read.objects` 各自的栏位框，没有框的是 `None`。
+///
+/// 认得出靠右、居中要同时满足：基线水平从左往右；每个对象都有栏位框、是同一个框、框是一行高的；字没有超出框太多。
+/// 可见的字（不算空白）左端离框左边 `before`、右端离框右边 `after`（字号按点的那个对象）：
+/// - 右边贴着框、左边没贴着、左边空得更多：靠右；
+/// - 两边都空着，而且空得差不多：居中；
+/// - 其余靠左。左端贴着框左边的字（放不下、右边被剪掉一点的长文字也是这样）一律当靠左。
+pub fn align_in(read: &LineRead, boxes: &[Option<ColumnBox>]) -> Align {
+    if !is_level(read.dir) || read.rewrite_whole || boxes.len() != read.objects.len() {
+        return Align::Start;
+    }
+    let Some(em) = read.objects.get(read.clicked).map(|o| o.size) else {
+        return Align::Start;
+    };
+    let mut column: Option<ColumnBox> = None;
+    for found in boxes {
+        let Some(found) = *found else {
+            return Align::Start;
+        };
+        let same = column.is_none_or(|c| {
+            (c.left - found.left).abs() <= SAME_BOX && (c.right - found.right).abs() <= SAME_BOX
+        });
+        if !same || found.height > BOX_HEIGHT_EM * em {
+            return Align::Start;
+        }
+        column.get_or_insert(found);
+    }
+    let visible = Extent::of(read.chars.iter().map(|c| (c.ch, c.start, c.end)));
+    let (Some(column), Some(visible)) = (column, visible) else {
+        return Align::Start;
+    };
+    let before = visible.left - column.left;
+    let after = column.right - visible.right;
+    if before.min(after) < -OVERFLOW_EM * em {
+        Align::Start
+    } else if after <= FLUSH_EM * em
+        && before > FLUSH_EM * em
+        && before - after >= END_SLACK_EM * em
+    {
+        Align::End
+    } else if before.min(after) >= CENTER_INSET_EM * em
+        && (before - after).abs() <= CENTER_SKEW_EM * em
+    {
+        Align::Center
+    } else {
+        Align::Start
+    }
+}
+
+/// 这一行的对象一个栏位框都没有（读不到，或者只有比一行高的整页、整块剪切）：这时按同一栏别的行认（[`align_by_peers`]）。
+pub fn has_no_column(read: &LineRead, boxes: &[Option<ColumnBox>]) -> bool {
+    let Some(em) = read.objects.get(read.clicked).map(|o| o.size) else {
+        return false;
+    };
+    boxes
+        .iter()
+        .all(|found| found.is_none_or(|b| b.height > BOX_HEIGHT_EM * em))
+}
+
+/// 没有栏位框时按同一栏别的行认这一行靠哪边。
+///
+/// 同伴是排版分析出来的别的行：水平从左往右，字号和点到的对象一样，可见性一样，基线和这一段上下隔开
+/// [`PEER_GAP_EM`] 到 [`PEER_REACH_EM`] 个字号。每个同伴拿看得见的字的左端、右端、中点和这一段比（量法和 [`OldChar`] 一样）：
+///
+/// - 只有右端一样：记一票靠右（同伴比 [`PEER_VALUE_EM`] 个字号宽的不记）；
+/// - 只有左端一样：记一票靠左；
+/// - 两端都一样（一样宽，两端对齐的段落就是这样）：看不出来，不记票；
+/// - 两端都不一样、中点一样：记一票居中。
+///
+/// 靠右的票比靠左的多、这一段不超过 [`PEER_VALUE_EM`] 个字号宽、这一段或投靠右票的行里有数字，算靠右；靠右、靠左一张
+/// 没有，居中至少两张，算居中；其余靠左。
+pub fn align_by_peers(page: &PageText, layout: &Layout, read: &LineRead) -> Align {
+    if !is_level(read.dir) || read.rewrite_whole || read.blocked.is_some() {
+        return Align::Start;
+    }
+    let Some(own) = read.objects.get(read.clicked) else {
+        return Align::Start;
+    };
+    let first = page
+        .glyphs
+        .iter()
+        .find(|g| !g.generated && g.text_object == Some(own.handle));
+    let chars = read.chars.iter().map(|c| (c.ch, c.start, c.end));
+    let (Some(first), Some(visible)) = (first, Extent::of(chars)) else {
+        return Align::Start;
+    };
+    let em = own.size;
+    // 基线的位置：原点投影到基线的垂直方向上
+    let normal = (-read.dir.1, read.dir.0);
+    let baseline = project(first.origin, normal);
+    let mine: BTreeSet<usize> = read.objects.iter().map(|o| o.handle).collect();
+    let close = |a: f32, b: f32| (a - b).abs() <= EDGE_AGREE_EM * em;
+
+    let (mut start_votes, mut end_votes, mut center_votes) = (0, 0, 0);
+    let mut numeric = visible.numeric;
+    for line in &layout.lines {
+        if (line.font_size - em).abs() > PEER_SIZE_RATIO * em {
+            continue;
+        }
+        let Some((peer, origin)) = peer_line(page, &line.glyphs, &mine, first.invisible, read.dir)
+        else {
+            continue;
+        };
+        let apart = (project(origin, normal) - baseline).abs();
+        if apart <= PEER_GAP_EM * em || apart > PEER_REACH_EM * em {
+            continue;
+        }
+        match (
+            close(peer.left, visible.left),
+            close(peer.right, visible.right),
+        ) {
+            (true, false) => start_votes += 1,
+            (false, true) if peer.width() <= PEER_VALUE_EM * em => {
+                end_votes += 1;
+                numeric |= peer.numeric;
+            }
+            (false, false) if close(peer.middle(), visible.middle()) => center_votes += 1,
+            _ => {}
+        }
+    }
+    if end_votes > start_votes && numeric && visible.width() <= PEER_VALUE_EM * em {
+        Align::End
+    } else if end_votes == 0 && start_votes == 0 && center_votes >= 2 {
+        Align::Center
+    } else {
+        Align::Start
+    }
+}
+
+/// 一段看得见的字（不算空白）沿基线的范围。
+#[derive(Debug, Clone, Copy)]
+struct Extent {
+    left: f32,
+    right: f32,
+    /// 里面有数字。
+    numeric: bool,
+}
+
+impl Extent {
+    /// （字，起点，终点）里看得见的字的范围；一个也没有时是 `None`。
+    fn of(chars: impl Iterator<Item = (char, f32, f32)>) -> Option<Self> {
+        chars
+            .filter(|(ch, ..)| !ch.is_whitespace())
+            .map(|(ch, start, end)| Self {
+                left: start,
+                right: end,
+                numeric: ch.is_numeric(),
+            })
+            .reduce(|a, b| Self {
+                left: a.left.min(b.left),
+                right: a.right.max(b.right),
+                numeric: a.numeric || b.numeric,
+            })
+    }
+
+    fn width(self) -> f32 {
+        self.right - self.left
+    }
+
+    fn middle(self) -> f32 {
+        0.5 * (self.left + self.right)
+    }
+}
+
+/// 一个排版行当同伴时看得见的字的范围和第一个字的原点。有 `mine` 里对象的行（这一段自己在的行）、不是水平从左往右的行、
+/// 没有看得见的字（可见性和 `invisible` 一样的）的行不当同伴。
+fn peer_line(
+    page: &PageText,
+    glyphs: &[usize],
+    mine: &BTreeSet<usize>,
+    invisible: bool,
+    dir: (f32, f32),
+) -> Option<(Extent, Point)> {
+    let mut by_object: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &g in glyphs {
+        let glyph = &page.glyphs[g];
+        let Some(object) = glyph.text_object else {
+            continue;
+        };
+        if mine.contains(&object) {
+            return None;
+        }
+        if !glyph.generated && glyph.invisible == invisible {
+            by_object.entry(object).or_default().push(g);
+        }
+    }
+    for of_object in by_object.values_mut() {
+        of_object.sort_unstable();
+    }
+    let first = &page.glyphs[*by_object.values().next()?.first()?];
+    if !is_level(direction(first)) {
+        return None;
+    }
+    let chars = by_object.values().flat_map(|of_object| {
+        spans(page, of_object, dir).map(|span| (span.ch, span.start, span.end))
+    });
+    Some((Extent::of(chars)?, first.origin))
 }
 
 /// 一个字形读成什么字：PDFium 判定的行尾连字符读成 `-`；映射失败又没有字形的控制码读成空格。
@@ -221,38 +483,61 @@ fn probe(
     {
         out.mark(REASON_SPANS_LINES);
     }
-    let starts: Vec<f32> = glyphs
-        .iter()
-        .map(|&g| project(page.glyphs[g].origin, dir))
-        .collect();
-    if starts
+    for span in spans(page, glyphs, dir) {
+        out.chars.push((span.ch, span.start, span.end));
+        out.gaps.push(span.gap);
+    }
+    if out
+        .chars
         .windows(2)
-        .any(|w| w[1] < w[0] - BACKSTEP_EM * first.font_size)
+        .any(|w| w[1].1 < w[0].1 - BACKSTEP_EM * first.font_size)
     {
         // PDFium 把从右往左的字按阅读顺序读出来，位置自然是倒的：说清楚是这个原因
         let rtl = glyphs.iter().any(|&g| is_rtl(glyph_char(&page.glyphs[g])));
         out.mark(if rtl { REASON_RTL } else { REASON_ORDER });
     }
-    for (k, &g) in glyphs.iter().enumerate() {
+    out
+}
+
+/// 一个字沿基线方向的位置。
+struct Span {
+    ch: char,
+    start: f32,
+    end: f32,
+    /// 它和下一个字之间 PDFium 生成了空格。
+    gap: bool,
+}
+
+/// 一个对象的字形（按 PDFium 的字符顺序）各自沿基线的位置。读一行和认对齐时量别的行用的是同一套量法，量出来才比得到一起。
+fn spans<'a>(
+    page: &'a PageText,
+    glyphs: &'a [usize],
+    dir: (f32, f32),
+) -> impl Iterator<Item = Span> + 'a {
+    glyphs.iter().enumerate().map(move |(k, &g)| {
         let glyph = &page.glyphs[g];
+        let next = glyphs.get(k + 1).copied();
         // 两个字形序号之间只夹着 PDFium 生成的字符，其中有空格：这里原来有一段空白，文件里没有空格字符
-        let gap = glyphs.get(k + 1).is_some_and(|&next| {
+        let gap = next.is_some_and(|next| {
             let between = &page.glyphs[g + 1..next];
             !between.is_empty()
                 && between.iter().all(|b| b.generated)
                 && between.iter().any(|b| b.unicode == 0x20)
         });
+        let start = project(glyph.origin, dir);
         // 对象最后一个字、或者后面是 PDFium 生成的空格：终点是起点加字体的进距；
         // 否则终点就是下一个字的起点（字偶距、字距、词距都算进这个字的进距里）
-        let natural = starts[k] + advance_along(glyph, dir);
-        let end = match starts.get(k + 1) {
-            Some(&next) if !gap => next,
-            _ => natural,
+        let end = match next {
+            Some(next) if !gap => project(page.glyphs[next].origin, dir),
+            _ => start + advance_along(glyph, dir),
         };
-        out.chars.push((glyph_char(glyph), starts[k], end));
-        out.gaps.push(gap);
-    }
-    out
+        Span {
+            ch: glyph_char(glyph),
+            start,
+            end,
+            gap,
+        }
+    })
 }
 
 /// 读点到的那个对象所在的一行（`object_only` 为真时只读点到的对象，别的对象只用来选字体；这时对象里 PDFium
@@ -427,6 +712,7 @@ pub fn read_line(
         blocked,
         donors,
         rewrite_whole: object_only && has_rtl(&probes[at]),
+        align: Align::Start,
     }
 }
 
@@ -475,7 +761,7 @@ pub trait Writers {
 /// 一个对象的命运。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fate {
-    /// 全在前面没变的部分里：一个都不动。
+    /// 全在前面没变的部分里：沿基线平移 [`Plan::lead`]（靠左时是 0，一个都不动）。
     Keep,
     /// 全在后面没变的部分里：沿基线平移 [`Plan::delta`]。
     Shift,
@@ -517,7 +803,11 @@ pub enum Placed {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Plan {
     pub fates: Vec<Fate>,
-    /// 改动部分后面的字（和后面的对象）沿基线平移多少。新旧一样宽时是 0（算出来的差小到浮点误差的也记 0）。
+    /// 改动部分前面的字（和前面的对象）沿基线平移多少：靠左时是 0，居中时是宽度差的一半取负，靠右时是宽度差取负。
+    /// 新字从改动处加上它往后排。
+    pub lead: f32,
+    /// 改动部分后面的字（和后面的对象）沿基线平移多少：靠左时是新旧宽度差，居中时是一半，靠右时是 0。新旧一样宽时是 0
+    /// （算出来的差小到浮点误差的也记 0）。
     pub delta: f32,
     /// 从左到右。
     pub segments: Vec<Segment>,
@@ -704,7 +994,14 @@ pub fn plan(read: &LineRead, new: &[char], writers: &mut dyn Writers) -> Result<
     // 坐标在一千多的地方 f32 一格有一万分之一点多，几个数加减下来，新旧一样宽的改字也会剩一两格的差：这不是平移，
     // 当成平移的话后面的对象白白动一下、连带重画它们那一片
     let noise = SHIFT_NOISE.max(4.0 * f32::EPSILON * anchor.abs().max(old_end.abs()));
-    let delta = if raw.abs() <= noise { 0.0 } else { raw };
+    let change = if raw.abs() <= noise { 0.0 } else { raw };
+    // 宽度的变化照对齐方式分给两边
+    let lead = match read.align {
+        Align::Start => 0.0,
+        Align::Center => -0.5 * change,
+        Align::End => -change,
+    };
+    let delta = change + lead;
 
     // 按新串的先后，把要重新生成的字排成一串，隔开的地方（补出来的空格、没动的对象的字）断开
     enum Item {
@@ -718,7 +1015,7 @@ pub fn plan(read: &LineRead, new: &[char], writers: &mut dyn Writers) -> Result<
         Break,
     }
     let mut items: Vec<Item> = Vec::with_capacity(new.len());
-    let mut cursor = anchor;
+    let mut cursor = anchor + lead;
     for (k, &ch) in new.iter().enumerate() {
         match source(k) {
             Src::Old(i) => {
@@ -729,7 +1026,7 @@ pub fn plan(read: &LineRead, new: &[char], writers: &mut dyn Writers) -> Result<
                         writer: writers.writer_of(o, ch),
                         ch,
                         start: if k < p {
-                            old_char.start
+                            old_char.start + lead
                         } else {
                             old_char.start + delta
                         },
@@ -852,7 +1149,7 @@ pub fn plan(read: &LineRead, new: &[char], writers: &mut dyn Writers) -> Result<
     for (o, object) in read.objects.iter().enumerate() {
         let start = read.chars[object.chars.start].start;
         match fates[o] {
-            Fate::Keep => placed.push((start, Placed::Object(o))),
+            Fate::Keep => placed.push((start + lead, Placed::Object(o))),
             Fate::Shift => placed.push((start + delta, Placed::Object(o))),
             Fate::Regenerate | Fate::Delete => {}
         }
@@ -864,6 +1161,7 @@ pub fn plan(read: &LineRead, new: &[char], writers: &mut dyn Writers) -> Result<
 
     Ok(Plan {
         fates,
+        lead,
         delta,
         segments,
         order: placed.into_iter().map(|(_, p)| p).collect(),

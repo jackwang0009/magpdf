@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use pdfium_sys::{Document, Matrix, Page, PageObject};
+use pdfium_sys::{ClipBoxes, Document, Matrix, Page, PageObject, Rect};
 
 use crate::compose::{ComposeError, Run, RunFont, RunPlan, compose_runs};
 use crate::edit::{
@@ -24,8 +24,11 @@ use crate::fontfile::FontFace;
 use crate::fontmap::FontMap;
 use crate::fontmatch::{FLAG_ITALIC, Family, FontLibrary};
 use crate::glyph::PageText;
-use crate::layout::{LayoutParams, analyze};
-use crate::line::{Fate, LineRead, Plan, Segment, WriterId, Writers, plan, read_line};
+use crate::layout::{Layout, LayoutParams, analyze};
+use crate::line::{
+    Align, ColumnBox, Fate, LineRead, Plan, Segment, WriterId, Writers, align_by_peers, align_in,
+    has_no_column, is_level, plan, read_line,
+};
 use crate::retext::{in_winansi, is_standard_font, tier1_with};
 use crate::subset;
 use crate::verify::{ReadBack, read_back, same_text};
@@ -51,11 +54,16 @@ pub struct LineView {
 
 /// 读页面上第 `clicked` 个对象所在的一行。`unusable` 回答某个顶层对象（按层级）不能跟着一起改的原因（组件之类，
 /// 引擎知道的）；Type3、不在页面最上层（Form 里的文字）的对象这里自己判断。`object_only` 为真时只读点到的这一个对象。
+///
+/// 读完认这一行靠哪边：按栏位框（[`align_in`]），一个框都没有时按同一栏别的行（[`align_by_peers`]）。栏位框是对象的剪切
+/// 露出的范围；PDFium 解析时把包得住对象的单个矩形剪切去掉了，这样的对象读不到框，向调用方另要：`columns` 收到它们的
+/// 层级，按同样的先后回答各自的框（没有的回 `None`，回得少了当没有）。
 pub fn read_view(
     page: &Page<'_>,
     clicked: usize,
     object_only: bool,
     unusable: &dyn Fn(usize) -> Option<String>,
+    columns: &dyn Fn(&[usize]) -> Vec<Option<Rect>>,
 ) -> Result<LineView> {
     let object = page
         .object(clicked)
@@ -83,7 +91,7 @@ pub fn read_view(
         }
         unusable(index)
     };
-    let read = read_line(&text, &layout, object.handle_id(), object_only, &judge);
+    let mut read = read_line(&text, &layout, object.handle_id(), object_only, &judge);
     let members = read
         .objects
         .iter()
@@ -95,12 +103,63 @@ pub fn read_view(
         .iter()
         .filter_map(|handle| index_of.get(handle).copied())
         .collect();
+    read.align = align_of(page, &text, &layout, &read, &members, columns);
     Ok(LineView {
         read,
         members,
         donors,
         text,
     })
+}
+
+/// 认这一行靠哪边：对象的栏位框先问 PDFium，读不到的向 `columns` 要；一个框都没有时按同一栏别的行认。
+fn align_of(
+    page: &Page<'_>,
+    text: &PageText,
+    layout: &Layout,
+    read: &LineRead,
+    members: &[usize],
+    columns: &dyn Fn(&[usize]) -> Vec<Option<Rect>>,
+) -> Align {
+    // 改不了的、斜的和竖的用不着认，免得白找栏位框
+    if read.blocked.is_some() || !is_level(read.dir) {
+        return Align::Start;
+    }
+    let mut cache = ClipBoxes::default();
+    let mut boxes: Vec<Option<Rect>> = members
+        .iter()
+        .map(|&z| {
+            page.object(z)
+                .and_then(|object| object.clip_box(&mut cache))
+        })
+        .collect();
+    let missing: Vec<usize> = members
+        .iter()
+        .zip(&boxes)
+        .filter(|(_, found)| found.is_none())
+        .map(|(&z, _)| z)
+        .collect();
+    if !missing.is_empty() {
+        let mut found = columns(&missing).into_iter();
+        for slot in boxes.iter_mut().filter(|slot| slot.is_none()) {
+            *slot = found.next().flatten();
+        }
+    }
+    let boxes: Vec<Option<ColumnBox>> = boxes
+        .into_iter()
+        .map(|found| {
+            found.map(|r| ColumnBox {
+                left: r.left,
+                right: r.right,
+                height: r.top - r.bottom,
+            })
+        })
+        .collect();
+    if has_no_column(read, &boxes) {
+        align_by_peers(text, layout, read)
+    } else {
+        align_in(read, &boxes)
+    }
 }
 
 /// 一款页面上已有的字体。
@@ -775,8 +834,14 @@ pub fn rewrite_line_into(
     let (dx, dy) = view.read.dir;
     let mut shifts = Vec::new();
     for (member, fate) in planned.fates.iter().enumerate() {
-        // 新旧一样宽（换字、同宽的字）时后面的对象不用动：不留空的平移，免得白白重画它们所在的那一片
-        if *fate != Fate::Shift || planned.delta == 0.0 {
+        // 没碰到的对象沿基线平移：改动部分前面的（靠右、居中时往左让）和后面的
+        let by = match fate {
+            Fate::Keep => planned.lead,
+            Fate::Shift => planned.delta,
+            Fate::Regenerate | Fate::Delete => continue,
+        };
+        // 新旧一样宽（换字、同宽的字）时别的对象不用动：不留空的平移，免得白白重画它们所在的那一片
+        if by == 0.0 {
             continue;
         }
         let Some(before) = writers.objs[member].matrix() else {
@@ -786,8 +851,8 @@ pub fn rewrite_line_into(
             return Err(EditError::NoTextPage);
         };
         let mut after = before;
-        after.e += planned.delta * dx;
-        after.f += planned.delta * dy;
+        after.e += by * dx;
+        after.f += by * dy;
         shifts.push(Shifted {
             member,
             before,
@@ -815,10 +880,12 @@ pub fn rewrite_line_into(
     })
 }
 
-/// 重新生成的字之间原来有字偶距（`TJ` 里的数）、字距（`Tc`）、词距（`Tw`）：新对象里的字按字体的进距一个挨一个排，
-/// 没改的字会挪位置。字和字之间的偏差不大（字偶距那种量级）时，用 PDFium 的 `FPDFText_SetPositions` 把每个字钉在原来的位置上；
-/// 偏差大的（字距、词距，PDFium 会在这些地方生成空格，复制出来的字就多了空格）不钉，按字体的进距排：重新生成的这一段里
-/// 没改的字间距会变（只有 `Tz` 折进了文字矩阵不受影响）。
+/// 重新生成的字之间原来有字偶距（`TJ` 里的数）、字距（`Tc`）、词距（`Tw`），或者一串补位的空格（PDFium 读字时并成
+/// 一个）：新对象里的字按字体的进距一个挨一个排，没改的字会挪位置。用 PDFium 的 `FPDFText_SetPositions` 把每个字钉在
+/// 计划好的位置上。字和字之间的空隙分两种：
+/// - 前一个字是空白的：偏差多大都钉（那里本来就有空格字符，读回来还是一个空格）；
+/// - 别的：偏差超过字偶距那种量级（字距等）时整段不钉——PDFium 会在钉出来的大空隙里生成空格，复制出来的字就多了
+///   空格。整段按字体的进距排，没改的字间距会变（`Tz` 折进了文字矩阵，不受影响）。
 fn keep_positions(writers: &LineWriters<'_>, segment: &Segment, object: &PageObject<'_>) {
     let n = segment.text.len();
     if n < 2 {
@@ -832,12 +899,18 @@ fn keep_positions(writers: &LineWriters<'_>, segment: &Segment, object: &PageObj
         return;
     }
     let size = writers.view.read.objects[segment.style].size;
-    let mut worst = 0.0_f32;
+    // 前一个字不是空白、是空白的空隙里各自最大的偏差
+    let (mut tight, mut after_space) = (0.0_f32, 0.0_f32);
     for k in 0..n - 1 {
         let natural = writers.advance(segment.style, segment.writer, segment.text[k]);
-        worst = worst.max(((segment.starts[k + 1] - segment.starts[k]) - natural).abs());
+        let off = ((segment.starts[k + 1] - segment.starts[k]) - natural).abs();
+        if segment.text[k].is_whitespace() {
+            after_space = after_space.max(off);
+        } else {
+            tight = tight.max(off);
+        }
     }
-    if worst <= KEEP_MIN || worst > KEEP_EM * size {
+    if tight > KEEP_EM * size || tight.max(after_space) <= KEEP_MIN {
         return;
     }
     let first = segment.starts[0];

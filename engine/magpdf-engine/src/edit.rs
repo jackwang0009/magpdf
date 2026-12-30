@@ -847,6 +847,9 @@ pub struct Session<'lib> {
     annot_revisions: BTreeMap<usize, u64>,
     /// 各页画的时候要不要带批注（见 [`Session::draws_annotations`]）：看的时候动过几次、结果。
     drawn_annots: BTreeMap<usize, (u64, bool)>,
+    /// 找过栏位框的页（见 [`line_edit`]）：PDFium 的页序号 → 打开时这一页上带剪切的文字对象。打开时的内容不会变，
+    /// 一页只解释一遍。
+    columns: std::cell::RefCell<BTreeMap<usize, Option<Arc<[line_edit::Column]>>>>,
 }
 
 impl std::fmt::Debug for Session<'_> {
@@ -937,6 +940,7 @@ impl<'lib> Session<'lib> {
             readings: std::cell::RefCell::default(),
             annot_revisions: BTreeMap::new(),
             drawn_annots: BTreeMap::new(),
+            columns: std::cell::RefCell::default(),
         }
     }
 

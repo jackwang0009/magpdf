@@ -735,3 +735,386 @@ fn right_to_left_object_is_rewritten_whole_when_it_is_edited_alone() {
     let written: String = plan.segments.iter().flat_map(|s| s.text.iter()).collect();
     assert_eq!(written, "שלום!");
 }
+
+/// 按 `align` 把读出来的一行改成 `new`。
+fn planned(line: &LineRead, align: Align, new: &str) -> Plan {
+    let mut line = line.clone();
+    line.align = align;
+    let mut writers = Fake::new(&vec![0; line.objects.len()]);
+    plan(&line, &chars(new), &mut writers).unwrap()
+}
+
+/// 重新生成的各段的字的起点，从左到右连起来。
+fn all_starts(plan: &Plan) -> Vec<f32> {
+    plan.segments
+        .iter()
+        .flat_map(|s| s.starts.iter().copied())
+        .collect()
+}
+
+#[track_caller]
+fn assert_close(actual: f32, expected: f32, what: &str) {
+    assert!(
+        (actual - expected).abs() < 1e-3,
+        "{what}：{actual} 不是 {expected}"
+    );
+}
+
+/// 三种对齐下的起点、`lead`、`delta`、`order`。靠左时 `lead` 是 0，和原来一样。
+#[test]
+fn width_changes_are_split_by_alignment() {
+    // 一个对象，从 10 到 40，每个字宽 5
+    let page = row(&[("abcdef", 0.0)]);
+    let line = read(&page, 1);
+    assert_eq!(line.align, Align::Start, "read_line 只填默认值");
+    // （新字，靠左时各个字的起点，新旧宽度差）：同宽、变长、纯删除、纯插入、整行换掉
+    let cases: [(&str, &[f32], f32); 5] = [
+        ("abXdef", &[10.0, 15.0, 20.0, 25.0, 30.0, 35.0], 0.0),
+        ("abXYdef", &[10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0], 5.0),
+        ("abef", &[10.0, 15.0, 20.0, 25.0], -10.0),
+        ("abcXdef", &[10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0], 5.0),
+        ("xy", &[10.0, 15.0], -20.0),
+    ];
+    for (new, at_start, change) in cases {
+        for (align, share) in [(Align::Start, 0.0), (Align::Center, 0.5), (Align::End, 1.0)] {
+            let what = format!("{new} {align:?}");
+            let plan = planned(&line, align, new);
+            let lead = -share * change;
+            assert_close(plan.lead, lead, &what);
+            assert_close(plan.delta, change + lead, &what);
+            let starts = all_starts(&plan);
+            assert_eq!(starts.len(), at_start.len(), "{what}：{starts:?}");
+            for (got, want) in starts.iter().zip(at_start) {
+                assert_close(*got, want + lead, &what);
+            }
+            assert_eq!(plan.order, vec![Placed::Segment(0)], "{what}");
+        }
+    }
+    // 靠右时右端不动，居中时中间不动
+    let plan = planned(&line, Align::End, "xy");
+    assert_close(*all_starts(&plan).last().unwrap() + 5.0, 40.0, "右端");
+    let plan = planned(&line, Align::Center, "xy");
+    let starts = all_starts(&plan);
+    assert_close((starts[0] + starts[1] + 5.0) / 2.0, 25.0, "中间");
+}
+
+/// 一行里几个对象：前面没碰到的平移 `lead`，后面的平移 `delta`，顺序按平移后的位置排。
+#[test]
+fn objects_on_both_sides_move_according_to_alignment() {
+    let page = row(&[("ab", 0.0), ("cd", 0.0), ("ef", 0.0)]);
+    let line = read(&page, 2);
+    // 中间的对象里插进 XYZ，宽出 15
+    for (align, lead, delta) in [
+        (Align::Start, 0.0, 15.0),
+        (Align::Center, -7.5, 7.5),
+        (Align::End, -15.0, 0.0),
+    ] {
+        let what = format!("{align:?}");
+        let plan = planned(&line, align, "abcXYZdef");
+        assert_eq!(
+            plan.fates,
+            vec![Fate::Keep, Fate::Regenerate, Fate::Shift],
+            "{what}"
+        );
+        assert_close(plan.lead, lead, &what);
+        assert_close(plan.delta, delta, &what);
+        assert_close(plan.segments[0].starts[0], 20.0 + lead, &what);
+        assert_eq!(
+            plan.order,
+            vec![Placed::Object(0), Placed::Segment(0), Placed::Object(2)],
+            "{what}"
+        );
+    }
+}
+
+/// 栏位框：可见的字（从 `left` 到 `right`）两边各空出 `before`、`after`。
+fn column(left: f32, right: f32, before: f32, after: f32) -> Option<ColumnBox> {
+    Some(ColumnBox {
+        left: left - before,
+        right: right + after,
+        height: 12.0,
+    })
+}
+
+#[test]
+fn alignment_is_judged_by_the_room_left_in_the_column_box() {
+    // 字号 10，前面两个补位的空格宽 5.6，看得见的 “419.42” 从 55.6 到 88.1
+    let page = row(&[("  419.42", 0.0)]);
+    let mut line = read(&page, 1);
+    for c in &mut line.chars {
+        c.start += 40.0;
+        c.end += 40.0;
+    }
+    let (left, right) = (55.6, 88.1);
+    for (before, after, expected) in [
+        (40.0, 0.4, Align::End),
+        // 左边空得不多，可还是比右边多出不少
+        (3.0, 0.4, Align::End),
+        (0.2, 30.0, Align::Start),
+        // 靠左的长文字放不下、右边被剪掉一点
+        (0.2, -3.0, Align::Start),
+        // 超出框太多
+        (20.0, -6.0, Align::Start),
+        (-6.0, 0.4, Align::Start),
+        (20.0, 20.5, Align::Center),
+        (20.0, 22.0, Align::Start),
+        // 两边空得太少
+        (4.0, 4.0, Align::Start),
+        (2.4, 2.4, Align::Start),
+        (30.0, 3.0, Align::Start),
+    ] {
+        let found = align_in(&line, &[column(left, right, before, after)]);
+        assert_eq!(found, expected, "左 {before} 右 {after}");
+    }
+}
+
+#[test]
+fn alignment_needs_one_single_line_box_for_every_object() {
+    let page = row(&[("abc", 0.0), ("def", 0.0)]);
+    let line = read(&page, 1);
+    let shared = column(10.0, 40.0, 30.0, 0.4);
+    assert_eq!(align_in(&line, &[shared, shared]), Align::End);
+    let narrower = column(10.0, 40.0, 30.0, 0.5);
+    assert_eq!(align_in(&line, &[shared, narrower]), Align::Start, "两个框");
+    assert_eq!(align_in(&line, &[shared, None]), Align::Start, "缺框");
+    assert_eq!(align_in(&line, &[shared]), Align::Start, "个数对不上");
+    // 整页、整块的剪切不是栏位框
+    let tall = shared.map(|b| ColumnBox { height: 31.0, ..b });
+    assert_eq!(align_in(&line, &[tall, tall]), Align::Start);
+    // 斜的、竖的、整个重写的不认
+    let mut vertical = line.clone();
+    vertical.dir = (0.0, 1.0);
+    assert_eq!(align_in(&vertical, &[shared, shared]), Align::Start);
+    let mut whole = line.clone();
+    whole.rewrite_whole = true;
+    assert_eq!(align_in(&whole, &[shared, shared]), Align::Start);
+    // 一个看得见的字都没有
+    let mut blank = line.clone();
+    for c in &mut blank.chars {
+        c.ch = ' ';
+    }
+    assert_eq!(align_in(&blank, &[shared, shared]), Align::Start);
+}
+
+// ---- 没有栏位框时按别的行认对齐 ----
+
+/// 一行字怎么放：左端、右端或中点在哪。
+enum At {
+    Left(f32),
+    Right(f32),
+    Center(f32),
+}
+
+/// 按行铺字的页面：（怎么放，基线 y，字号，文字），对象编号照先后从 1 起。
+fn page_of(rows: &[(At, f32, f32, &str)]) -> PageText {
+    let mut ts = Typesetter::new(600.0, 800.0);
+    let font = ts.font("Arial");
+    for (at, y, size, text) in rows {
+        match *at {
+            At::Left(x) => ts.text(x, *y, *size, font, text),
+            At::Right(x) => ts.text_right(x, *y, *size, font, text),
+            At::Center(x) => ts.text_centered(x, *y, *size, font, text),
+        };
+    }
+    ts.finish()
+}
+
+fn peers_say(page: &PageText, handle: usize) -> Align {
+    let layout = analyze(page, &LayoutParams::default());
+    align_by_peers(
+        page,
+        &layout,
+        &read_line(page, &layout, handle, false, &|_| None),
+    )
+}
+
+#[test]
+fn peers_that_share_only_the_right_end_make_a_line_right_aligned() {
+    use At::{Left, Right};
+    // 两行的一栏：右端一样、左端不同
+    let page = page_of(&[
+        (Right(300.0), 700.0, SIZE, "419.42"),
+        (Right(300.0), 682.0, SIZE, "3,264.20"),
+    ]);
+    assert_eq!(peers_say(&page, 1), Align::End);
+    assert_eq!(peers_say(&page, 2), Align::End);
+    // 只有左端一样：靠左
+    let page = page_of(&[
+        (Left(200.0), 700.0, SIZE, "419.42"),
+        (Left(200.0), 682.0, SIZE, "3,264.20"),
+    ]);
+    assert_eq!(peers_say(&page, 1), Align::Start);
+    // 两端都一样（一样宽）：不记票；只剩它一个同伴就认不出来
+    let page = page_of(&[
+        (Right(300.0), 700.0, SIZE, "111.11"),
+        (Right(300.0), 682.0, SIZE, "222.22"),
+    ]);
+    assert_eq!(peers_say(&page, 1), Align::Start);
+    // 一样宽的那一行不抵票
+    let page = page_of(&[
+        (Right(300.0), 700.0, SIZE, "111.11"),
+        (Right(300.0), 682.0, SIZE, "222.22"),
+        (Right(300.0), 664.0, SIZE, "3.00"),
+    ]);
+    assert_eq!(peers_say(&page, 1), Align::End);
+}
+
+#[test]
+fn end_votes_must_outnumber_start_votes() {
+    use At::{Left, Right};
+    // “100.00” 从 267.5 到 300
+    let target = (Right(300.0), 700.0, SIZE, "100.00");
+    let right = (Right(300.0), 682.0, SIZE, "7.00");
+    let left = (Left(267.5), 664.0, SIZE, "1,000,000.00");
+    let page = page_of(&[target, right, left]);
+    assert_eq!(peers_say(&page, 1), Align::Start, "一票对一票");
+    let page = page_of(&[
+        (Right(300.0), 700.0, SIZE, "100.00"),
+        (Right(300.0), 682.0, SIZE, "7.00"),
+        (Left(267.5), 664.0, SIZE, "1,000,000.00"),
+        (Right(300.0), 646.0, SIZE, "12,345.00"),
+    ]);
+    assert_eq!(peers_say(&page, 1), Align::End, "两票对一票");
+    // 左端、右端差 0.15 pt 算一样，差 0.3 pt 不算（10 号字的容差是 0.2 pt）
+    for (off, expected) in [(0.15, Align::End), (0.3, Align::Start)] {
+        let page = page_of(&[
+            (Right(300.0), 700.0, SIZE, "100.00"),
+            (Right(300.0 + off), 682.0, SIZE, "7.00"),
+        ]);
+        assert_eq!(peers_say(&page, 1), expected, "差 {off}");
+    }
+}
+
+#[test]
+fn centered_takes_two_peers_with_the_same_middle_and_nothing_else() {
+    use At::{Center, Left};
+    let page = page_of(&[
+        (Center(300.0), 700.0, SIZE, "12.00"),
+        (Center(300.0), 682.0, SIZE, "1,234.00"),
+        (Center(300.0), 664.0, SIZE, "5.00"),
+    ]);
+    // “12.00” 和另外两行中点一样、两端都不一样
+    assert_eq!(peers_say(&page, 1), Align::Center);
+    let page = page_of(&[
+        (Center(300.0), 700.0, SIZE, "12.00"),
+        (Center(300.0), 682.0, SIZE, "1,234.00"),
+    ]);
+    assert_eq!(peers_say(&page, 1), Align::Start, "只有一票");
+    // “12.00” 从 286.5 开始：有一行左端一样就不认居中
+    let page = page_of(&[
+        (Center(300.0), 700.0, SIZE, "12.00"),
+        (Center(300.0), 682.0, SIZE, "1,234.00"),
+        (Center(300.0), 664.0, SIZE, "5.00"),
+        (Left(286.5), 646.0, SIZE, "abc"),
+    ]);
+    assert_eq!(peers_say(&page, 1), Align::Start);
+}
+
+#[test]
+fn only_level_visible_lines_of_the_same_size_on_other_rows_nearby_count() {
+    use At::Right;
+    let target = |peer_y: f32, peer_size: f32, opts: TextOpts| {
+        let mut ts = Typesetter::new(600.0, 800.0);
+        let font = ts.font("Arial");
+        ts.text_right(300.0, 400.0, SIZE, font, "419.42");
+        let width = text_width("3,264.20", peer_size);
+        ts.text_opts(300.0 - width, peer_y, peer_size, font, "3,264.20", opts);
+        let page = ts.finish();
+        peers_say(&page, 1)
+    };
+    let plain = TextOpts::default();
+    assert_eq!(target(418.0, SIZE, plain), Align::End, "上一行");
+    assert_eq!(target(418.0, 10.05, plain), Align::End, "字号差 0.5%");
+    assert_eq!(target(418.0, 10.2, plain), Align::Start, "字号差 2%");
+    // 同一排（差 0.4 个字号）的不算，差 0.6 个字号算另一排
+    assert_eq!(target(404.0, SIZE, plain), Align::Start, "同一排");
+    assert_eq!(target(406.0, SIZE, plain), Align::End, "另一排");
+    // 同伴最远 20 个字号
+    assert_eq!(target(590.0, SIZE, plain), Align::End, "19 个字号");
+    assert_eq!(target(610.0, SIZE, plain), Align::Start, "21 个字号");
+    // 斜的（半度：排版分析还当水平的一行）、看不见的不算
+    let tilted = TextOpts {
+        angle_deg: 0.5,
+        ..plain
+    };
+    assert_eq!(target(418.0, SIZE, tilted), Align::Start, "斜的");
+    let hidden = TextOpts {
+        invisible: true,
+        ..plain
+    };
+    assert_eq!(target(418.0, SIZE, hidden), Align::Start, "看不见的");
+    // 对照：不带上面任何一样
+    let page = page_of(&[
+        (Right(300.0), 400.0, SIZE, "419.42"),
+        (Right(300.0), 418.0, SIZE, "3,264.20"),
+    ]);
+    assert_eq!(peers_say(&page, 1), Align::End);
+}
+
+/// 两端对齐、首行缩进的段落：别的行右端都顶到栏边，和首行“只有右端一样”。长的行不当靠右的依据。
+#[test]
+fn an_indented_first_line_of_justified_text_stays_left_aligned() {
+    // 每行 20 个两位数：比栏宽短一点，拉开的词距很小
+    let body = ["12"; 20].join(" ");
+    let body = body.as_str();
+    let mut ts = Typesetter::new(600.0, 800.0);
+    let font = ts.font("Arial");
+    ts.text_justified(120.0, 400.0, 700.0, SIZE, font, body);
+    for row in 1..4 {
+        ts.text_justified(100.0, 400.0, 700.0 - 16.0 * row as f32, SIZE, font, body);
+    }
+    let page = ts.finish();
+    for handle in 1..=4 {
+        assert_eq!(peers_say(&page, handle), Align::Start, "第 {handle} 行");
+    }
+    // 只改一行末尾那一小段（属性面板里改一个对象）：整行的同伴太长，一样不认
+    let mut ts = Typesetter::new(600.0, 800.0);
+    let font = ts.font("Arial");
+    ts.text(
+        100.0,
+        700.0,
+        SIZE,
+        font,
+        "abcdefghij abcdefghij abcdefghij ",
+    );
+    let lead = text_width("abcdefghij abcdefghij abcdefghij ", SIZE);
+    ts.text(100.0 + lead, 700.0, SIZE, font, "12345");
+    let end = 100.0 + lead + text_width("12345", SIZE);
+    let shorter = ["12"; 12].join(" ");
+    ts.text_justified(100.0, end, 684.0, SIZE, font, &shorter);
+    let page = ts.finish();
+    let layout = analyze(&page, &LayoutParams::default());
+    let read = read_line(&page, &layout, 2, true, &|_| None);
+    assert_eq!(read.text(), "12345");
+    assert_eq!(align_by_peers(&page, &layout, &read), Align::Start);
+}
+
+/// 靠右只认数值：这一段或者右端对得上的行里要有数字（纯文字的行右端碰巧一样的不算）。
+#[test]
+fn right_alignment_needs_a_number_somewhere() {
+    use At::Right;
+    let page = page_of(&[
+        (Right(300.0), 700.0, SIZE, "甲方代表"),
+        (Right(300.0), 682.0, SIZE, "乙方"),
+    ]);
+    assert_eq!(peers_say(&page, 1), Align::Start);
+    // 表头靠右、下面是数值
+    let page = page_of(&[
+        (Right(300.0), 700.0, SIZE, "金额"),
+        (Right(300.0), 682.0, SIZE, "419.42"),
+    ]);
+    assert_eq!(peers_say(&page, 1), Align::End);
+    assert_eq!(peers_say(&page, 2), Align::End);
+}
+
+#[test]
+fn an_object_with_no_box_at_all_is_left_to_its_peers() {
+    let page = row(&[("abc", 0.0), ("def", 0.0)]);
+    let line = read(&page, 1);
+    let shared = column(10.0, 40.0, 30.0, 0.4);
+    let tall = shared.map(|b| ColumnBox { height: 31.0, ..b });
+    assert!(has_no_column(&line, &[None, None]));
+    assert!(has_no_column(&line, &[tall, None]), "整页的剪切不是栏位框");
+    assert!(!has_no_column(&line, &[shared, None]), "有的有框");
+    assert!(!has_no_column(&line, &[shared, shared]));
+}

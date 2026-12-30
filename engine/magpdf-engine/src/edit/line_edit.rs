@@ -5,15 +5,23 @@
 //! [`magpdf_text::line_edit`]（每个字用什么字体写、生成新的文字对象）。这里只管撤销记录、对象编号和层级：
 //! 一次改字是一步“改字”，里面是几种原子，撤销之后文件里的对象、层级、编号都回到原样。
 //!
-//! 原子的先后：换掉原对象（重新生成的第一段，编号不变）→ 平移后面没碰到的对象 → 插入新对象（层级紧跟在它跟着的
-//! 那个对象上面）→ 删掉一个字都不剩的对象。撤销反着来。
+//! 原子的先后：换掉原对象（重新生成的第一段，编号不变）→ 平移没碰到的对象 → 插入新对象（层级紧跟在它跟着的那个对象
+//! 上面）→ 删掉一个字都不剩的对象。撤销反着来。
+//!
+//! 一行字靠右、居中时，改了字以后照原来对齐。靠哪边按栏位框认（[`magpdf_text::line::align_in`]），没有框时按同一栏别的行认
+//! （[`magpdf_text::line::align_by_peers`]）。栏位框是对象的剪切，PDFium 读不到的从打开时的内容里找（[`Session::column_boxes`]）。
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use magpdf_content::PdfDocument;
+use magpdf_content::map::ops::ClipPath;
+use magpdf_content::map::{ObjKind, map_page};
+use magpdf_content::pdf::pages::walk_pages;
 use magpdf_text::line::{Fate, Placed, Segment, Target};
 use magpdf_text::line_edit::{Embed, LineView, Rewritten, read_view, rewrite_line_into};
 use magpdf_text::subset::strip_subset_prefix;
-use pdfium_sys::{DetachedObject, Page, PageObject, Rect};
+use pdfium_sys::{DetachedObject, Document, Matrix, Page, PageObject, Rect, SaveFlags};
 
 use super::text_clips::{ClipLayouts, EDIT_BREAKS_CLIP, EDIT_CLIPPED};
 use super::{
@@ -70,6 +78,12 @@ pub struct TextCheck {
 
 /// 草稿页的边长（点）：建文字对象要一页，放在哪一页、多大都一样。
 const DRAFT_SIDE: f32 = 100.0;
+
+/// 两个文字矩阵的各项差在这个数以内算一样（`e`、`f` 按点）。
+const SAME_MATRIX: f32 = 0.01;
+
+/// 打开时一个文字对象的文字矩阵和它的栏位框（剪切露出的范围）。
+pub(super) type Column = (Matrix, Rect);
 
 /// 改字动手之前的那一部分（`edit.setText`、`text.checkText` 共用）：查过了、排好版、新对象生成好了还没放进页面
 /// （丢掉时销毁），文档一点没动。
@@ -140,6 +154,72 @@ fn unusable_in<'a>(page: &'a Page<'_>) -> impl Fn(usize) -> Option<String> + 'a 
     }
 }
 
+/// 剪切露出的范围的外接矩形（页面坐标）：各条剪切路径外框的交集，曲线按控制点算。没有剪切、有空的剪切时是 `None`。
+fn clip_area(paths: &[ClipPath]) -> Option<Rect> {
+    // 左、下、右、上
+    let mut area: Option<[f64; 4]> = None;
+    for path in paths {
+        let points = path
+            .ops
+            .iter()
+            .flat_map(|(name, values)| match (*name, values.as_slice()) {
+                ("re", &[x, y, w, h]) => vec![(x, y), (x + w, y + h)],
+                _ => values
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&[x, y]| (x, y))
+                    .collect(),
+            });
+        let outline = points.map(|(x, y)| [x, y, x, y]).reduce(|a, b| {
+            [
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[2].max(b[2]),
+                a[3].max(b[3]),
+            ]
+        })?;
+        area = Some(area.map_or(outline, |a| {
+            [
+                a[0].max(outline[0]),
+                a[1].max(outline[1]),
+                a[2].min(outline[2]),
+                a[3].min(outline[3]),
+            ]
+        }));
+    }
+    area.map(|[left, bottom, right, top]| Rect {
+        left: left as f32,
+        bottom: bottom as f32,
+        right: right as f32,
+        top: top as f32,
+    })
+}
+
+/// 现在的一个对象（文字矩阵 `matrix`、包围盒 `bounds`）在打开时的哪个栏位框里：打开时同一个原点上的对象的框；改过字、
+/// 原点挪了的，在同一条基线（矩阵只差沿基线的平移）的框里，取框住基线、和它横向重叠的最矮的那个，一样高取重叠最多的。
+fn column_of(columns: &[Column], matrix: Matrix, bounds: Rect) -> Option<Rect> {
+    let same = |a: f32, b: f32| (a - b).abs() <= SAME_MATRIX;
+    let row = columns.iter().filter(|(m, _)| {
+        same(m.a, matrix.a)
+            && same(m.b, matrix.b)
+            && same(m.c, matrix.c)
+            && same(m.d, matrix.d)
+            && same(m.f, matrix.f)
+    });
+    if let Some((_, area)) = row.clone().find(|(m, _)| same(m.e, matrix.e)) {
+        return Some(*area);
+    }
+    let overlap = |a: &Rect| a.right.min(bounds.right) - a.left.max(bounds.left);
+    row.map(|(_, area)| *area)
+        .filter(|a| a.bottom <= matrix.f && matrix.f <= a.top && overlap(a) > 0.0)
+        .min_by(|a, b| {
+            (a.top - a.bottom)
+                .total_cmp(&(b.top - b.bottom))
+                .then_with(|| overlap(b).total_cmp(&overlap(a)))
+        })
+}
+
 fn font_name(object: &PageObject<'_>) -> String {
     object
         .font()
@@ -158,8 +238,11 @@ impl Session<'_> {
             if !object.is_text() || ComponentSpec::read(&object).is_some() {
                 return Err(EditError::NotText(id));
             }
-            let view = read_view(&page_obj, z, false, &unusable_in(&page_obj))
-                .map_err(|error| EditError::Text(text_problem(&error)))?;
+            // 只读字，对齐认成什么用不着：不找栏位框
+            let view = read_view(&page_obj, z, false, &unusable_in(&page_obj), &|_| {
+                Vec::new()
+            })
+            .map_err(|error| EditError::Text(text_problem(&error)))?;
             let mut fonts = Vec::with_capacity(view.members.len());
             let mut bounds: Option<Rect> = None;
             for &member in &view.members {
@@ -194,6 +277,78 @@ impl Session<'_> {
         })
     }
 
+    /// 认对齐要的栏位框（[`read_view`] 问的，见 [`magpdf_text::line::align_in`]）：PDFium 解析时把包得住对象的单个矩形
+    /// 剪切去掉了（`CPDF_ContentParser::CheckClip`），对象上读不到；改过字、重写了内容流以后文件里也没有了。打开时的
+    /// 内容里还在，从那里找，按同一条基线对上现在的对象。`objects` 是页内层级，回答和它一一对应。
+    fn column_boxes(
+        &self,
+        page: usize,
+        page_obj: &Page<'_>,
+        objects: &[usize],
+    ) -> Vec<Option<Rect>> {
+        // 打开时的内容不会变：一页只找一遍，免得每次读一行、每次停手检查都把原文件重新解释一遍
+        let columns = self
+            .columns
+            .borrow_mut()
+            .entry(page)
+            .or_insert_with(|| self.opened_columns(page).map(Arc::from))
+            .clone();
+        let Some(columns) = columns else {
+            return vec![None; objects.len()];
+        };
+        objects
+            .iter()
+            .map(|&z| {
+                let object = page_obj.object(z)?;
+                column_of(&columns, object.matrix()?, object.bounds()?)
+            })
+            .collect()
+    }
+
+    /// 打开时（从别的文件插进来的页是插入时）这一页上带剪切的文字对象。不是那些文件里的页（插的空白页）、内容流解释
+    /// 不下来时是 `None`。
+    fn opened_columns(&self, page: usize) -> Option<Vec<Column>> {
+        let (opened, at) = match self.imported.get(&page) {
+            Some(&(from, at)) => {
+                let bytes = self.imports.get(from)?.bytes.clone()?;
+                (Document::load_shared(self.lib, bytes, None).ok()?, at)
+            }
+            None if page < self.original.pages => {
+                let opened = self.doc.reopen(self.lib, self.password.as_deref())?.ok()?;
+                (opened, page)
+            }
+            None => return None,
+        };
+        // 单独导出这一页来解释（加密的文件导出来是解开的）
+        let single = Document::create(self.lib).ok()?;
+        single.import_page(&opened, at).ok()?;
+        let pdf = PdfDocument::load(single.save_to_vec(SaveFlags::NO_INCREMENTAL).ok()?).ok()?;
+        let info = walk_pages(&pdf).into_iter().next().flatten()?;
+        let map = map_page(&pdf, &info);
+        // 一个带剪切的文字对象都没有（多数文档这样）：不用再让 PDFium 把这一页解析一遍
+        let clipped = map
+            .objects
+            .iter()
+            .any(|o| o.kind == ObjKind::Text && !o.params.clip_paths.is_empty());
+        if map.blocked.is_some() || !clipped {
+            return None;
+        }
+        let parsed = opened.page(at).ok()?;
+        if map.objects.len() != parsed.object_count() {
+            return None;
+        }
+        let columns = map
+            .objects
+            .iter()
+            .enumerate()
+            .filter_map(|(z, mapped)| {
+                let object = parsed.object(z).filter(PageObject::is_text)?;
+                Some((object.matrix()?, clip_area(&mapped.params.clip_paths)?))
+            })
+            .collect();
+        Some(columns)
+    }
+
     /// 一行里各对象的编号（和 `view.read.objects` 一一对应）。
     fn member_ids(&self, page: usize, view: &LineView, id: ObjectId) -> Result<Vec<ObjectId>> {
         let on_page = self.ids.get(&page).ok_or(EditError::NoObject(id))?;
@@ -204,7 +359,7 @@ impl Session<'_> {
     }
 
     /// 把文字对象的文字换成 `text`（方案 5.2 三级回退，细到每个字）：`scope` 是 [`TextScope::Line`] 时按整行改，
-    /// 没碰到的对象一个都不动（前面的）或者只沿基线平移（后面的），碰到的对象重新生成，缺字的那几个字换字体。
+    /// 没碰到的对象只沿基线平移（靠左的栏位里前面的一个都不动），碰到的对象重新生成，缺字的那几个字换字体。
     /// 一步“改字”：撤销之后文件里的对象、层级、编号都回到原样。原有的对象要过保真校验（同移动、删除）。
     pub fn set_text_scoped(
         &mut self,
@@ -424,6 +579,7 @@ impl Session<'_> {
                 z,
                 scope == TextScope::Object,
                 &unusable_in(&page_obj),
+                &|objects| self.column_boxes(page, &page_obj, objects),
             )
             .map_err(|error| EditError::Text(text_problem(&error)))?
         };

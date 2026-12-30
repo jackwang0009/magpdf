@@ -81,22 +81,26 @@ fn horizontal_scaling_survives_regeneration() {
     });
 }
 
-/// 字距（`Tc`）、词距（`Tw`）：重新生成的对象没有地方写它们，没改的字之间的距离按字体的进距重排。这是已知的限制
-/// （PDFium 的内容流生成器不写 Tc/Tw），这个测试把现状记下来：文字是对的、能复制能搜索，位置变了。
+/// 字距（`Tc`）、词距（`Tw`）：重新生成的对象没有地方写它们（PDFium 的内容流生成器不写 Tc/Tw）。词距拉开的是空格后面的
+/// 空隙，那里本来就有空格字符，没改的字用 `FPDFText_SetPositions` 钉在原处；字距拉开的是每两个字之间，钉了 PDFium 会在
+/// 里面生成空格，所以不钉，没改的字按字体的进距重排——这是已知的限制，这个测试把现状记下来：文字是对的、能复制能搜索，
+/// 位置变了。
 #[test]
-fn character_and_word_spacing_are_lost_when_the_object_is_regenerated() {
-    for (label, stream, new_text, text_before) in [
+fn character_spacing_is_lost_and_word_spacing_stays_when_the_object_is_regenerated() {
+    for (label, stream, new_text, text_before, moves) in [
         (
             "Tc",
             "BT /F1 10 Tf 2 Tc 1 0 0 1 20 50 Tm (HelloWorld) Tj ET",
             "HelloWorld!",
             "HelloWorld",
+            true,
         ),
         (
             "Tw",
             "BT /F1 10 Tf 10 Tw 1 0 0 1 20 50 Tm (Hello World Foo) Tj ET",
             "Hello World Foo!",
             "Hello World Foo",
+            false,
         ),
     ] {
         with_pdf(one_font_pdf(COURIER, stream), |lib, session| {
@@ -106,11 +110,15 @@ fn character_and_word_spacing_are_lost_when_the_object_is_regenerated() {
             edit_line(session, id, new_text);
             let after = char_lefts(session, id);
             assert_eq!(after.len(), new_text.chars().count(), "{label}");
-            let moved = after
-                .iter()
-                .zip(&before)
-                .any(|(a, b)| (a.1 - b.1).abs() > 0.5);
-            assert!(moved, "{label}：现在字距、词距被丢了，没改的字的位置会变");
+            if moves {
+                let moved = after
+                    .iter()
+                    .zip(&before)
+                    .any(|(a, b)| (a.1 - b.1).abs() > 0.5);
+                assert!(moved, "{label}：现在字距被丢了，没改的字的位置会变");
+            } else {
+                assert_lefts(&after[..before.len()], &before, label);
+            }
             assert_eq!(line(session, id).text, new_text, "{label}");
             assert_saved_line(lib, session, new_text, &[new_text]);
         });
