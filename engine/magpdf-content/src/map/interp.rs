@@ -948,19 +948,19 @@ impl Interp<'_> {
         }
     }
 
-    /// 记一个路径构造操作符（操作数按 `ops_diff.py` 的写法保留 4 位小数）。
+    /// 记一个路径构造操作符。操作数先原样记着，成了剪切再换到页面空间、保留 4 位小数
+    /// （[`super::ops::placed`]）：先取整再乘矩阵的话，矩阵放大多少倍误差就放大多少倍。
     fn record_path_op(&mut self, name: &'static str, values: &[f32]) {
-        let values = values
-            .iter()
-            .map(|v| (f64::from(*v) * 10_000.0).round() / 10_000.0)
-            .collect();
+        let values = values.iter().map(|v| f64::from(*v)).collect();
         self.path_ops.push((name, values));
     }
 
     /// `AddPathObject`：绘制操作符和 `n` 都走这里。
     fn add_path_object(&mut self, fill: FillRule, stroke: bool, op: Range<usize>, operands: usize) {
         self.path_ops.clear();
-        if let Some(clip) = self.pending_clip.take() {
+        if let Some(mut clip) = self.pending_clip.take() {
+            // 和 PDFium 一样，用路径画完这一刻的矩阵
+            clip.ops = super::ops::placed(&clip.ops, &self.state.ctm);
             Arc::make_mut(&mut self.state.params.clip_paths).push(clip);
         }
         let mut points = std::mem::take(&mut self.path.points);

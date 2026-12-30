@@ -9,8 +9,9 @@
 //! - 文字状态：`Tc`、`Tw`、渲染模式、字体（原来的字体找不到时不算），以及字号 × 水平缩放 × `Tm` × CTM 的
 //!   线性部分。`Tz` 折算进 `Tm`、`TL`/`Ts` 折算进位置的不算差异；
 //! - 剪切：生效的路径剪切（规则和路径构造操作符）、文字剪切（每组里的字体、字号、字节、渲染模式）。
-//!   和 `ops_diff.py` 不同的两处：重写之后路径剪切只是按顺序少了几条的不算差异（PDFium 解析时去掉的
-//!   多余矩形剪切，见 [`clip_paths_kept`]）；`h` 前面补上回到起点的那条 `l` 也不算（见 [`closed`]）。
+//!   和 `ops_diff.py` 不同的三处：重写之后路径剪切只是按顺序少了几条的不算差异（PDFium 解析时去掉的
+//!   多余矩形剪切，见 [`clip_paths_kept`]）；`h` 前面补上回到起点的那条 `l` 也不算（见 [`closed`]）；
+//!   路径按页面空间比，不按写在流里的操作数比（PDFium 重写时把剪切挪到 `cm` 前面，见 [`placed`]）。
 //!
 //! 对象按下标一一对应（两边都是 [`super::map_page`] 的结果，下标就是 PDFium 的页面对象索引）。
 
@@ -62,6 +63,7 @@ pub struct OpParams {
 }
 
 /// 一条路径剪切：`W`（非零）或 `W*`（奇偶），和到 `W` 为止的路径构造操作符（操作符名、操作数）。
+/// 操作数已经换到页面空间（[`placed`]）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClipPath {
     pub even_odd: bool,
@@ -195,8 +197,129 @@ fn closed(ops: &[(&'static str, Vec<f64>)]) -> Vec<(&'static str, Vec<f64>)> {
     out
 }
 
+/// 把一条剪切的路径构造操作符换到页面空间：`ctm` 是这条路径画完那一刻的矩阵，操作数保留 4 位小数。
+///
+/// PDFium 把剪切路径乘上当时的矩阵记在对象上，重写时在对象自己的 `cm` 前面按页面空间写出来。原文件要是先
+/// `cm` 再设剪切（Crystal Reports 导出的单据整页都这样：`1 0 0 1 0 792 cm` 之后才是页边的剪切），流里的
+/// 操作数就和重写之后的对不上，围出来的其实是同一块。所以两边都换到页面空间再比。
+///
+/// `re` 在只有平移、缩放的矩阵下还是 `re`（宽高跟着缩放，可以是负的）；有旋转、错切时拆成四条边。
+pub(super) fn placed(
+    ops: &[(&'static str, Vec<f64>)],
+    ctm: &Matrix,
+) -> Vec<(&'static str, Vec<f64>)> {
+    let round = |v: f64| (v * 10_000.0).round() / 10_000.0;
+    let at = |x: f64, y: f64| {
+        [
+            round(ctm.a * x + ctm.c * y + ctm.e),
+            round(ctm.b * x + ctm.d * y + ctm.f),
+        ]
+    };
+    let mut out = Vec::with_capacity(ops.len());
+    for (name, values) in ops {
+        match (*name, values.as_slice()) {
+            ("re", &[x, y, w, h]) if ctm.b == 0.0 && ctm.c == 0.0 => {
+                let [px, py] = at(x, y);
+                out.push(("re", vec![px, py, round(ctm.a * w), round(ctm.d * h)]));
+            }
+            ("re", &[x, y, w, h]) => {
+                out.push(("m", at(x, y).to_vec()));
+                for (cx, cy) in [(x + w, y), (x + w, y + h), (x, y + h)] {
+                    out.push(("l", at(cx, cy).to_vec()));
+                }
+                out.push(("h", Vec::new()));
+            }
+            _ => out.push((
+                *name,
+                values
+                    .chunks(2)
+                    .flat_map(|pair| match *pair {
+                        [x, y] => at(x, y).to_vec(),
+                        _ => pair.to_vec(),
+                    })
+                    .collect(),
+            )),
+        }
+    }
+    out
+}
+
+/// 一条（已经过 [`closed`] 的）路径要是正好围出一个横平竖直的矩形，给出它的 `[左, 下, 右, 上]`。
+///
+/// 同一个矩形有好几种写法：`re` 从哪个角起、宽高的正负，四条边顺着还是逆着画，末尾带不带 `h`。PDFium 重写时
+/// 只要四个角横平竖直就写成 `re`（`CFX_Path::IsRect`），起点和方向跟着变换之后的点走，和原来的写法不一定
+/// 一样。剪切只看围出来的范围，单独一个矩形不分方向，所以矩形和矩形按范围比。
+fn rectangle(ops: &[(&'static str, Vec<f64>)]) -> Option<[f64; 4]> {
+    let same = |a: f64, b: f64| (a - b).abs() <= DASH_TOLERANCE;
+    let corners: Vec<[f64; 2]> = match ops {
+        [("re", v)] => match v.as_slice() {
+            &[x, y, w, h] => vec![[x, y], [x + w, y], [x + w, y + h], [x, y + h]],
+            _ => return None,
+        },
+        _ => {
+            let names: Vec<&str> = ops.iter().map(|(name, _)| *name).collect();
+            let lines = match names.as_slice() {
+                ["m", "l", "l", "l"] => 4,
+                ["m", "l", "l", "l", "l"] | ["m", "l", "l", "l", "l", "h"] => 5,
+                _ => return None,
+            };
+            let mut points = Vec::with_capacity(lines);
+            for (_, values) in &ops[..lines] {
+                match values.as_slice() {
+                    &[x, y] => points.push([x, y]),
+                    _ => return None,
+                }
+            }
+            if lines == 5 {
+                let (first, last) = (points[0], points[4]);
+                if !same(first[0], last[0]) || !same(first[1], last[1]) {
+                    return None;
+                }
+                points.pop();
+            }
+            points
+        }
+    };
+    // 相邻的两个角只差一个坐标，而且横竖交替：先横后竖，或者先竖后横
+    let side = |i: usize| {
+        let (p, q) = (corners[i], corners[(i + 1) % 4]);
+        (same(p[0], q[0]), same(p[1], q[1]))
+    };
+    let sides = [side(0), side(1), side(2), side(3)];
+    let upright = sides.iter().enumerate().all(|(i, s)| {
+        *s == if i % 2 == 0 {
+            (false, true)
+        } else {
+            (true, false)
+        }
+    }) || sides.iter().enumerate().all(|(i, s)| {
+        *s == if i % 2 == 0 {
+            (true, false)
+        } else {
+            (false, true)
+        }
+    });
+    if !upright {
+        return None;
+    }
+    let xs = corners.iter().map(|p| p[0]);
+    let ys = corners.iter().map(|p| p[1]);
+    Some([
+        xs.clone().fold(f64::INFINITY, f64::min),
+        ys.clone().fold(f64::INFINITY, f64::min),
+        xs.fold(f64::NEG_INFINITY, f64::max),
+        ys.fold(f64::NEG_INFINITY, f64::max),
+    ])
+}
+
 fn same_clip_path(x: &ClipPath, y: &ClipPath) -> bool {
     let (a, b) = (closed(&x.ops), closed(&y.ops));
+    if let (Some(p), Some(q)) = (rectangle(&a), rectangle(&b)) {
+        return x.even_odd == y.even_odd
+            && p.iter()
+                .zip(&q)
+                .all(|(m, n)| (m - n).abs() <= DASH_TOLERANCE);
+    }
     x.even_odd == y.even_odd
         && a.len() == b.len()
         && a.iter().zip(&b).all(|((na, va), (nb, vb))| {
@@ -417,6 +540,91 @@ mod tests {
             diff(b"q 0 0 10 10 re W n Q 0 0 1 1 re f", b"0 0 1 1 re f"),
             Some(OpDiff::default()),
             "Q 之后剪切就没了"
+        );
+        assert_eq!(
+            diff(
+                b"1 0 0 1 0 792 cm 18 -18 576 -756 re W n 0 0 1 1 re f",
+                b"q 18 774 576 -756 re W n 1 0 0 1 0 792 cm 0 0 1 1 re f Q"
+            ),
+            Some(OpDiff::default()),
+            "先 cm 再设的剪切，重写之后挪到 cm 前面，按页面空间是同一块"
+        );
+        assert_eq!(
+            diff(
+                b"1 0 0 1 0 792 cm 18 -18 576 -756 re W n 0 0 1 1 re f",
+                b"q 18 -18 576 -756 re W n 1 0 0 1 0 792 cm 0 0 1 1 re f Q"
+            )
+            .map(|d| d.clip),
+            Some(1),
+            "操作数一样、位置不一样的不是同一块"
+        );
+        assert_eq!(
+            diff(
+                b"2 0 0 -3 10 100 cm 1 1 4 5 re W n 0 0 1 1 re f",
+                b"q 12 97 8 -15 re W n 2 0 0 -3 10 100 cm 0 0 1 1 re f Q"
+            ),
+            Some(OpDiff::default()),
+            "缩放、翻转之后还是 re，宽高跟着变"
+        );
+        assert_eq!(
+            diff(
+                b"0 1 -1 0 100 0 cm 10 20 30 40 re W n 0 0 1 1 re f",
+                b"q 80 10 -40 30 re W n 0 1 -1 0 100 0 cm 0 0 1 1 re f Q"
+            ),
+            Some(OpDiff::default()),
+            "转了 90 度：PDFium 仍然写成 re，起点和方向跟原来的不一样，范围一样"
+        );
+        assert_eq!(
+            diff(
+                b"0 1 -1 0 100 0 cm 10 20 30 40 re W n 0 0 1 1 re f",
+                b"q 80 10 -40 31 re W n 0 1 -1 0 100 0 cm 0 0 1 1 re f Q"
+            )
+            .map(|d| d.clip),
+            Some(1),
+            "转了 90 度之后范围不一样"
+        );
+        let tilted = b"0.8 0.6 -0.6 0.8 0 0 cm 0 0 10 5 re W n 0 0 1 1 re f";
+        assert_eq!(
+            diff(
+                tilted,
+                b"q 0 0 m 8 6 l 5 10 l -3 4 l 0 0 l h W n 0.8 0.6 -0.6 0.8 0 0 cm 0 0 1 1 re f Q"
+            ),
+            Some(OpDiff::default()),
+            "斜着的矩形拆成四条边"
+        );
+        assert_eq!(
+            diff(
+                tilted,
+                b"q 0 0 m 8 6 l 5 10 l -3 5 l 0 0 l h W n 0.8 0.6 -0.6 0.8 0 0 cm 0 0 1 1 re f Q"
+            )
+            .map(|d| d.clip),
+            Some(1),
+            "斜着的矩形有一个角不一样"
+        );
+        assert_eq!(
+            diff(
+                b"0 0 m 10 0 l 10 5 l 0 5 l h W n 0 0 1 1 re f",
+                b"0 0 10 5 re W n 0 0 1 1 re f"
+            ),
+            Some(OpDiff::default()),
+            "四条线围出来的横平竖直的矩形，PDFium 写成 re"
+        );
+        assert_eq!(
+            diff(
+                b"0 0 m 10 5 l 10 0 l 0 5 l h W n 0 0 1 1 re f",
+                b"0 0 10 5 re W n 0 0 1 1 re f"
+            )
+            .map(|d| d.clip),
+            Some(1),
+            "四个角一样、连成蝴蝶结的不是矩形"
+        );
+        assert_eq!(
+            diff(
+                b"2 0 0 2 5 5 cm 0 0 m 10 0 l 1 1 2 2 3 3 c h W n 0 0 1 1 re f",
+                b"q 5 5 m 25 5 l 7 7 9 9 11 11 c 5 5 l h W n 2 0 0 2 5 5 cm 0 0 1 1 re f Q"
+            ),
+            Some(OpDiff::default()),
+            "曲线的点也换到页面空间"
         );
         let text_clip = b"BT /F1 10 Tf 7 Tr (ab) Tj ET 0 0 1 1 re f";
         assert_eq!(

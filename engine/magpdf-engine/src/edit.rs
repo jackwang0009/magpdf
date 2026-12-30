@@ -5566,6 +5566,47 @@ mod tests {
         assert_eq!(session.check_fidelity(0).unwrap(), None);
     }
 
+    /// 先 `cm` 再设剪切的页（Crystal Reports 导出的单据整页都这样：把原点挪到左上角之后才是页边的剪切）。生成器
+    /// 重写时把剪切挪到对象自己的 `cm` 前面、按页面空间写，流里的操作数就和原来的不一样，围出来的是同一块。
+    /// 剪切按页面空间比，这一页可以改（2026-12-30 之前按操作数比，整页都被判成只能叠加内容）。
+    #[test]
+    fn clip_set_after_cm_is_compared_in_page_space() {
+        use pdfium_sys::Document;
+
+        let _guard = crate::pdfium_lock::lock();
+        let lib = Library::init().expect("PDFium");
+        // 一条横线贴着剪切的左右两边，一块色块比它自己的剪切宽：这两条剪切 PDFium 解析时都去不掉
+        let pdf = single_page_pdf(
+            b"1 0 0 1 0 100 cm 0 0 0 RG 10 -10 180 -80 re W n 1 w 10 -50 m 190 -50 l S \
+              q 20 -20 60 -12 re W n 1 0 0 rg 20 -32 80 12 re f Q",
+            "<< >>",
+            &[],
+        );
+        let line = rewritten_object(&lib, &pdf, 0).params;
+        assert_eq!(
+            line.clip_paths
+                .iter()
+                .map(|clip| clip.ops.clone())
+                .collect::<Vec<_>>(),
+            [vec![("re", vec![10.0, 90.0, 180.0, -80.0])]],
+            "重写之后页边的剪切按页面空间写在 cm 前面"
+        );
+        // 色块整个在页边的剪切里面，那一条 PDFium 解析时去掉了，剩它自己的
+        let block = rewritten_object(&lib, &pdf, 1).params;
+        assert_eq!(
+            block
+                .clip_paths
+                .iter()
+                .map(|clip| clip.ops.clone())
+                .collect::<Vec<_>>(),
+            [vec![("re", vec![20.0, 80.0, 60.0, -12.0])]],
+            "色块自己的剪切也按页面空间写"
+        );
+        let doc = Document::load_bytes(&lib, pdf, None).unwrap();
+        let mut session = Session::from_document(&lib, doc);
+        assert_eq!(session.check_fidelity(0).unwrap(), None);
+    }
+
     /// 隐藏图层里放一块 CMYK 色块，可见部分是一块普通的黑块。原版 PDFium 的生成器写不出 `k`、`K`（方案 2.1），
     /// 重写之后这块变成黑色：图层不打开时两边屏幕上都只有黑块，对象的个数和位置也不变，校验会误放行；打开之后
     /// 重写前后的画面不一样，必须拒绝修改原有对象（原版上走这一支，靠的是打开图层再比一遍）。默认链接的修补版把

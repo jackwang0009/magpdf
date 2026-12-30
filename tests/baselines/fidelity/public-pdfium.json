@@ -18,7 +18,7 @@
    {"page": 1, "editable": true}
   ]},
   {"path": "about_blank.pdf", "status": "ok", "pages": [
-   {"page": 1, "editable": false, "reason": "重新生成内容流后对象的剪切变了"}
+   {"page": 1, "editable": true}
   ]},
   {"path": "actual_text_rtl.pdf", "status": "ok", "pages": [
    {"page": 1, "editable": true}
@@ -27,7 +27,7 @@
    {"page": 1, "editable": true}
   ]},
   {"path": "annotation_fileattachment.pdf", "status": "ok", "pages": [
-   {"page": 1, "editable": false, "reason": "重新生成内容流后对象的剪切变了"}
+   {"page": 1, "editable": true}
   ]},
   {"path": "annotation_highlight_long_content.pdf", "status": "ok", "pages": [
    {"page": 1, "editable": true}
@@ -646,7 +646,7 @@
    {"page": 1, "editable": true}
   ]},
   {"path": "latin_extended.pdf", "status": "ok", "pages": [
-   {"page": 1, "editable": false, "reason": "重新生成内容流后对象的剪切变了"}
+   {"page": 1, "editable": true}
   ]},
   {"path": "launch_action.pdf", "status": "ok", "pages": [
    {"page": 1, "editable": true}
