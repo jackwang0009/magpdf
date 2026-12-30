@@ -24,6 +24,7 @@ pub mod geometry;
 pub mod label;
 pub mod layout;
 pub mod output;
+pub mod sheet;
 pub mod status;
 
 #[cfg(feature = "pdfium")]

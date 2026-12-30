@@ -112,6 +112,40 @@ describe('按表格批量生成的三个主进程命令', () => {
   });
 });
 
+describe('拼版的主进程命令', () => {
+  it('命令名和参数照接口约定，和按网格拆分一样放在 params 里', async () => {
+    const calls: unknown[] = [];
+    bridge.invoke.mockImplementation((command, args) => {
+      calls.push([command, args]);
+      return Promise.resolve(command === 'impose_pages' ? 4 : null);
+    });
+    createEngineHost();
+    calls.length = 0;
+
+    const params = {
+      docId: 2,
+      pageIds: [21, 23],
+      layout: {
+        sheet: [595.3, 841.9] as [number, number],
+        cols: 2,
+        rows: 4,
+        margins: { top: 0, right: 0, bottom: 0, left: 0 },
+        gaps: [0, 0] as [number, number],
+        scale: 'fit' as const,
+        rotate: true,
+        copies: 1,
+        fill: false,
+        start: 0,
+        order: 'across' as const,
+        borders: false,
+        annotations: true,
+      },
+    };
+    expect(await bridge.options!.startImpose!(params)).toBe(4);
+    expect(calls).toEqual([['impose_pages', { params }]]);
+  });
+});
+
 describe('模板的主进程命令', () => {
   it('命令名和参数照接口约定', async () => {
     const calls: unknown[] = [];

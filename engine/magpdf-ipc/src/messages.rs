@@ -3726,6 +3726,83 @@ pub struct SplitGridParams {
     pub label_size: Option<[f32; 2]>,
 }
 
+// ---- 拼版（方案 11.7）：把很多页按行列排到大纸上，生成一份新文档 ----
+//
+// 版面怎么算见 `magpdf_print::sheet`：纸的左上角是原点，x 向右、y 向下；每格的宽
+// `(纸宽 − 左右页边距 − (列数 − 1) × 列间距) / 列数`，高同理。界面照同一套规矩先算、先查，任务进程再查一遍。
+
+/// 拼版时列数、行数最多各多少。
+pub const IMPOSE_MAX_SIDE: u32 = 20;
+/// 拼版时每页最多重复多少份。
+pub const IMPOSE_MAX_COPIES: u32 = 1000;
+/// 拼版一次最多放多少个（页数 × 份数；每页铺满一张时是页数 × 每张的格数）。
+pub const IMPOSE_MAX_PLACED: u32 = 20_000;
+/// 拼版的纸，宽、高最小、最大多少（mm）。
+pub const IMPOSE_SHEET_MIN_MM: u32 = 20;
+pub const IMPOSE_SHEET_MAX_MM: u32 = 2000;
+/// 拼版的格子，宽、高最小多少（mm）。
+pub const IMPOSE_CELL_MIN_MM: u32 = 5;
+/// 拼版的列间距、行间距最大多少（mm）。
+pub const IMPOSE_GAP_MAX_MM: u32 = 100;
+
+/// 拼版时一页怎么放进格子：实际大小（放不下是错误，不裁），或者放大、缩小到正好放进格子。都在格子里居中。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum ImposeScale {
+    Actual,
+    Fit,
+}
+
+/// 拼版时格子的先后：先横后竖（一行排满再下一行），或者先竖后横（一列排满再下一列）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum ImposeOrder {
+    Across,
+    Down,
+}
+
+/// 拼版的版面，界面、主进程、任务进程原样传。长度都是 pt。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ImposeLayout {
+    /// 纸的宽、高（已经按方向），各在 [`IMPOSE_SHEET_MIN_MM`]–[`IMPOSE_SHEET_MAX_MM`] 之内。
+    pub sheet: [f32; 2],
+    /// 列数、行数，各 1–[`IMPOSE_MAX_SIDE`]。
+    pub cols: u32,
+    pub rows: u32,
+    pub margins: SplitMargins,
+    /// 列和列之间、行和行之间空多少，各不超过 [`IMPOSE_GAP_MAX_MM`]。
+    pub gaps: [f32; 2],
+    pub scale: ImposeScale,
+    /// 页面和格子一横一竖时把页面逆时针转 90°（正方形不转）。
+    pub rotate: bool,
+    /// 每页连着放几份，1–[`IMPOSE_MAX_COPIES`]。
+    pub copies: u32,
+    /// 每页铺满一张纸：这时不看 `copies`、`start`。
+    pub fill: bool,
+    /// 第一张纸从第几格开始（从 0 数，小于列数 × 行数），前面的空着：用过一部分的标签纸接着用。
+    pub start: u32,
+    pub order: ImposeOrder,
+    /// 有内容的格子画出边框（0.25 pt，50% 灰）。
+    pub borders: bool,
+    /// 批注和表单域里填的内容照打印出来的样子画进页面；为假时不带。
+    pub annotations: bool,
+}
+
+/// 主进程命令 `impose_pages` 的参数：`pageIds` 是要拼的页，按先后。主进程用 `page.extract` 把这几页写成快照，交给
+/// 任务进程拼；返回任务编号，进度和结果走 `job.*` 事件（[`JobKind::Impose`]），结果是一份新文档（草稿）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ImposeParams {
+    pub doc_id: u32,
+    pub page_ids: Vec<u32>,
+    pub layout: ImposeLayout,
+}
+
 /// 主进程交给任务进程（引擎程序带 `--job` 启动）的活，从标准输入读一行 JSON（方案 3.3）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
@@ -3756,6 +3833,13 @@ pub enum JobSpec {
         rows: u32,
         margins: SplitMargins,
         label_size: Option<[f32; 2]>,
+    },
+    /// 拼版：读 `source`（`page.extract` 写的那几页，按先后），结果写到 `output`。
+    #[serde(rename_all = "camelCase")]
+    Impose {
+        source: String,
+        output: String,
+        layout: ImposeLayout,
     },
     /// 打印：读 `source`（`page.extract` 写的要打的那几页，按打印的先后），逐页送进打印队列。`output` 是打印到
     /// 文件的打印机要写的文件（主进程问好的），别的打印机没有。
@@ -3827,6 +3911,8 @@ pub enum JobKind {
     BatchTable,
     SplitGrid,
     Print,
+    /// 拼版；`job.progress` 数的是纸，`job.done` 的 `pages` 是几张纸。
+    Impose,
     /// 导出为图片；`job.done` 的 `pages` 是写好了几张图。
     ExportImages,
     /// 优化保存；`job.done` 带着 `optimized`。
@@ -4977,6 +5063,41 @@ mod tests {
         writeln!(
             out,
             "export const ANNOT_TEXT_MAX_CHARS = {ANNOT_TEXT_MAX_CHARS} as const;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "export const IMPOSE_MAX_SIDE = {IMPOSE_MAX_SIDE} as const;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "export const IMPOSE_MAX_COPIES = {IMPOSE_MAX_COPIES} as const;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "export const IMPOSE_MAX_PLACED = {IMPOSE_MAX_PLACED} as const;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "export const IMPOSE_SHEET_MIN_MM = {IMPOSE_SHEET_MIN_MM} as const;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "export const IMPOSE_SHEET_MAX_MM = {IMPOSE_SHEET_MAX_MM} as const;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "export const IMPOSE_CELL_MIN_MM = {IMPOSE_CELL_MIN_MM} as const;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "export const IMPOSE_GAP_MAX_MM = {IMPOSE_GAP_MAX_MM} as const;"
         )
         .unwrap();
         writeln!(

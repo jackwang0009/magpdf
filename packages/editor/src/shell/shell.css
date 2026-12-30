@@ -4687,6 +4687,176 @@ button.mg-history-step:not(:disabled):hover {
 .mg-split-settings .mg-dialog-meta {
   margin: 0;
 }
+/* 拼版（《交互设计》6.18）：左边示意图，右边设置；窗口矮的时候只有设置那一列滚动，结论和按钮一直看得见 */
+.mg-impose-dialog {
+  width: calc(840px * var(--mg-font-scale));
+  max-width: 94vw;
+  /* 设置多：矮窗口里比别的对话框多给一点高度 */
+  max-height: 92vh;
+}
+.mg-impose-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+.mg-impose-dialog > .mg-dialog-title {
+  flex: none;
+}
+.mg-impose-form {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+.mg-impose-body {
+  display: grid;
+  grid-template-columns: 280px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  flex: 1 1 auto;
+  gap: 14px;
+  min-height: 0;
+  padding: 10px 10px 0;
+}
+.mg-impose-preview {
+  display: grid;
+  justify-items: center;
+  align-content: start;
+  gap: 4px;
+  min-height: 0;
+  margin: 0;
+  overflow: hidden;
+}
+/* 矮窗口里示意图跟着这一列缩小，不超出去。缩小时元素框比纸宽（纸居中画在里面），纸的边画在纸上、不套在元素框上 */
+.mg-impose-preview > svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  max-height: calc(100% - 3em);
+}
+.mg-impose-preview > .mg-dialog-meta {
+  margin: 0;
+}
+.mg-impose-paper {
+  fill: #fff;
+  stroke: var(--mg-line);
+  stroke-width: 2;
+  vector-effect: non-scaling-stroke;
+}
+.mg-impose-margin {
+  fill: none;
+  stroke: #777;
+  stroke-dasharray: 4 3;
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+.mg-impose-cell {
+  fill: none;
+  stroke: var(--mg-accent);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+.mg-impose-page {
+  fill: none;
+  stroke: #999;
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+/* 页码描一圈白边，压在缩略图上也看得清 */
+.mg-impose-number {
+  fill: #222;
+  stroke: #fff;
+  stroke-width: 3;
+  paint-order: stroke;
+  vector-effect: non-scaling-stroke;
+  font-weight: 600;
+  text-anchor: middle;
+  dominant-baseline: central;
+}
+.mg-impose-settings {
+  display: grid;
+  align-content: start;
+  gap: 8px;
+  min-width: 0;
+  min-height: 0;
+  padding: 0 4px 6px 0;
+  overflow-y: auto;
+}
+.mg-impose-settings fieldset {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 6px 8px 8px;
+  border: 1px solid var(--mg-line);
+  border-radius: 3px;
+}
+.mg-impose-settings legend {
+  padding: 0 4px;
+  color: var(--mg-text-muted);
+}
+.mg-impose-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+}
+.mg-impose-option,
+.mg-impose-field,
+.mg-impose-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+/* 行列、间距并排，放不下时各占一行 */
+.mg-impose-pair {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(16em, 1fr));
+  gap: 8px;
+}
+.mg-impose-settings input[type='number'] {
+  width: calc(64px * var(--mg-font-scale));
+}
+.mg-impose-row > select {
+  flex: 1 1 14em;
+  min-width: 0;
+}
+/* “页码”和它的框连在一起，框吃掉这一行剩下的地方 */
+.mg-impose-range {
+  display: flex;
+  flex: 1 1 14em;
+  align-items: center;
+  gap: 6px;
+}
+.mg-impose-range > input {
+  flex: 1 1 6em;
+  min-width: 0;
+}
+.mg-impose-cell-size {
+  margin: 0;
+  padding: 0 2px;
+}
+.mg-impose-extras {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  padding: 0 2px;
+}
+.mg-impose-result {
+  flex: none;
+  padding-top: 4px;
+}
+.mg-impose-result > p {
+  margin: 4px 10px;
+}
+.mg-impose-warning {
+  padding: 6px 8px;
+  border: 1px solid var(--mg-warning);
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--mg-warning) 16%, transparent);
+  font-size: var(--mg-font-size-small);
+}
+.mg-impose-form > .mg-dialog-actions {
+  flex: none;
+}
 /* 打印（《交互设计》6.3）：左边设置，右边预览 */
 .mg-print-dialog {
   width: calc(780px * var(--mg-font-scale));

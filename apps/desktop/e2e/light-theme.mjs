@@ -209,7 +209,10 @@ async function walkThrough(id) {
     await walkScreens(page, {
       view: (name, hover) => look(page, result, id, name, hover),
       problem: (message) => result.problems.push(message),
-      extra: (tools) => findScreen(page, tools),
+      extra: async (tools) => {
+        await findScreen(page, tools);
+        await imposeScreen(page, tools);
+      },
     });
   } catch (error) {
     result.problems.push(`中断：${error.stack ?? error}`);
@@ -235,6 +238,15 @@ async function findScreen(page, { visit, state }) {
         s.closeFind(s.activeDocumentId);
       }),
   );
+}
+
+/** 比 screens.mjs 多看的一屏：拼版对话框缩放到格子（示意图里有页面，结论下面有缩小的提醒）。 */
+async function imposeScreen(page, { visit }) {
+  await visit('拼版-缩放', async () => {
+    await runMenu(page, '页面', '拼版…');
+    const fit = page.locator('.mg-impose-dialog label', { hasText: '缩放到正好放进格子' });
+    await fit.locator('input').check();
+  });
 }
 
 /** 量现在这一屏；“白”和默认档顺手截图。`hover` 时指针停在原处（移开悬停大图、子菜单就收了）。 */

@@ -8734,6 +8734,391 @@ async fn print_job_killed_midway_prints_nothing_and_leaves_only_an_empty_file() 
     }
 }
 
+// ---------------------------------------------------------------- 拼版（《接口协议》6.12）
+
+/// 拼版任务的一行：纸是 `sheet`（pt），`cols` × `rows` 格，原样大小，先横后竖，每页一份。
+fn impose_spec(
+    source: &std::path::Path,
+    output: &std::path::Path,
+    sheet: [f64; 2],
+    cols: u32,
+    rows: u32,
+) -> Value {
+    json!({
+        "kind": "impose", "source": source, "output": output,
+        "layout": {
+            "sheet": sheet, "cols": cols, "rows": rows,
+            "margins": { "top": 0.0, "right": 0.0, "bottom": 0.0, "left": 0.0 },
+            "gaps": [0.0, 0.0], "scale": "actual", "rotate": true,
+            "copies": 1, "fill": false, "start": 0, "order": "across",
+            "borders": false, "annotations": true,
+        },
+    })
+}
+
+/// 第 `page` 页按屏幕画（每 pt 一个像素），这几个像素的 BGRA。
+fn page_colors(path: &std::path::Path, page: usize, at: &[(u32, u32)]) -> Vec<[u8; 4]> {
+    page_colors_as(path, page, at, RenderFlags::NONE)
+}
+
+fn page_colors_as(
+    path: &std::path::Path,
+    page: usize,
+    at: &[(u32, u32)],
+    flags: RenderFlags,
+) -> Vec<[u8; 4]> {
+    let _guard = PDFIUM
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let lib = Library::init().unwrap();
+    let document = Document::load_file(&lib, path, None).unwrap();
+    let bitmap = document
+        .load_page(page)
+        .unwrap()
+        .render(RenderOptions {
+            flags,
+            ..RenderOptions::dpi(72.0)
+        })
+        .unwrap();
+    at.iter().map(|&(x, y)| bitmap.pixel(x, y)).collect()
+}
+
+const RED_BGRA: [u8; 4] = [0, 0, 255, 255];
+const BLUE_BGRA: [u8; 4] = [255, 0, 0, 255];
+const WHITE_BGRA: [u8; 4] = [255, 255, 255, 255];
+
+/// 拼版：`page.extract` 写出要拼的页（照给的先后，可以重复），任务进程拼成纸；进度数纸，开始时先报一次 0。
+#[tokio::test]
+async fn impose_job_puts_the_extracted_pages_on_sheets() {
+    let dir = TempDir::new("impose-e2e");
+    let file = write_pages_pdf(
+        &dir,
+        "三页.pdf",
+        &[
+            ("[0 0 200 200]", "1 0 0 rg 50 50 100 100 re f"),
+            ("[0 0 200 200]", "0 1 0 rg 50 50 100 100 re f"),
+            ("[0 0 200 200]", "0 0 1 rg 50 50 100 100 re f"),
+        ],
+        None,
+    );
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let doc_id = open_path(&mut engine, &file).await;
+    let source = dir.join("source.pdf");
+    engine
+        .call(
+            method::PAGE_EXTRACT,
+            json!({ "docId": doc_id, "pageIds": [2, 0, 0], "path": source }),
+        )
+        .await;
+
+    // 一张两格：三页放两张
+    let output = dir.join("imposed.pdf");
+    let spec = impose_spec(&source, &output, [400.0, 200.0], 2, 1);
+    let (lines, success) = finish_job(start_job(&spec));
+    assert!(success, "{lines:?}");
+    assert_eq!(
+        lines[..3],
+        [
+            json!({ "progress": { "done": 0, "total": 2 } }),
+            json!({ "progress": { "done": 1, "total": 2 } }),
+            json!({ "progress": { "done": 2, "total": 2 } }),
+        ]
+    );
+    assert_eq!(
+        (lines.len(), &lines[3]["done"]["pages"]),
+        (4, &json!(2)),
+        "{lines:?}"
+    );
+    let opened = engine
+        .call(method::DOC_OPEN, json!({ "path": output }))
+        .await;
+    assert_eq!(opened["pageCount"], 2, "{opened}");
+    let cells = [(100, 100), (300, 100)];
+    assert_eq!(page_colors(&output, 0, &cells), [BLUE_BGRA, RED_BGRA]);
+    assert_eq!(page_colors(&output, 1, &cells), [RED_BGRA, WHITE_BGRA]);
+}
+
+/// 拼的是现在的样子：打开期间挪过的批注在新位置，删掉的批注结果里没有（经 `page.extract` 写出的快照）。
+#[tokio::test]
+async fn impose_job_draws_annotations_where_they_are_now() {
+    let dir = TempDir::new("impose-annot-e2e");
+    let square = |rect: &str, appearance: u32| {
+        format!(
+            "<< /Type /Annot /Subtype /Square /Rect [{rect}] /F 4 /AP << /N {appearance} 0 R >> >>"
+        )
+    };
+    let form = |color: &str| {
+        let data = format!("{color} rg 0 0 20 20 re f");
+        format!(
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 20 20] /Length {} >>\nstream\n{data}\nendstream",
+            data.len()
+        )
+    };
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R 5 0 R] >>".to_owned(),
+        square("20 150 60 190", 6),
+        square("20 20 60 60", 7),
+        form("1 0 0"),
+        form("0 1 0"),
+    ];
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, object) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n{object}\nendobj\n", index + 1).as_bytes());
+    }
+    let xref = pdf.len();
+    let size = objects.len() + 1;
+    pdf.extend_from_slice(format!("xref\n0 {size}\n0000000000 65535 f \n").as_bytes());
+    for offset in offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+    );
+    let file = dir.join("批注.pdf");
+    std::fs::write(&file, pdf).unwrap();
+
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let doc_id = open_path(&mut engine, &file.to_string_lossy()).await;
+    // 红的挪到右下（新位置的中心在 140, 130），绿的删掉（原来的中心在 40, 160）
+    engine
+        .edit(
+            method::ANNOT_MOVE,
+            json!({
+                "docId": doc_id, "baseVersion": 0, "pageId": 0, "ids": [0], "delta": [100, -100],
+            }),
+        )
+        .await;
+    engine
+        .edit(
+            method::ANNOT_DELETE,
+            json!({ "docId": doc_id, "baseVersion": 1, "pageId": 0, "ids": [1] }),
+        )
+        .await;
+    let source = dir.join("source.pdf");
+    engine
+        .call(
+            method::PAGE_EXTRACT,
+            json!({ "docId": doc_id, "pageIds": [0], "path": source }),
+        )
+        .await;
+    let output = dir.join("imposed.pdf");
+    let (lines, success) = finish_job(start_job(&impose_spec(
+        &source,
+        &output,
+        [200.0, 200.0],
+        1,
+        1,
+    )));
+    assert!(success, "{lines:?}");
+    assert_eq!(
+        page_colors(&output, 0, &[(40, 30), (140, 130), (40, 160)]),
+        [WHITE_BGRA, RED_BGRA, WHITE_BGRA]
+    );
+}
+
+/// 做不成时最后一行是 `failed`，话是中文、能直接给用户看；不留文件。
+#[tokio::test]
+async fn impose_job_failures_are_explained_in_chinese() {
+    let dir = TempDir::new("impose-bad-e2e");
+    let source = dir.join("source.pdf");
+    write_pages_pdf(
+        &dir,
+        "source.pdf",
+        &[("[0 0 200 200]", "1 0 0 rg 50 50 100 100 re f")],
+        None,
+    );
+    let output = dir.join("never.pdf");
+    let cases = [
+        (
+            impose_spec(&source, &output, [400.0, 300.0], 2, 2),
+            "放不下",
+        ),
+        (
+            impose_spec(&source, &output, [400.0, 300.0], 0, 1),
+            "列数、行数要在 1–20 之间",
+        ),
+        (
+            impose_spec(&dir.join("没有.pdf"), &output, [400.0, 200.0], 2, 1),
+            "读不到要拼的页",
+        ),
+    ];
+    for (spec, expected) in cases {
+        let (lines, success) = finish_job(start_job(&spec));
+        assert!(!success, "{lines:?}");
+        let last = lines
+            .last()
+            .unwrap_or_else(|| panic!("{expected}：没有输出"));
+        let message = last["failed"]["message"]
+            .as_str()
+            .unwrap_or_else(|| panic!("最后一行不是 failed：{last}"));
+        assert!(message.contains(expected), "{message}");
+    }
+    assert!(!output.exists(), "失败的任务不留文件");
+}
+
+/// 取消是主进程直接结束任务进程：拼到一半结束，结果还没换上名字，不留半截文件。
+#[tokio::test]
+async fn impose_job_killed_midway_leaves_no_result() {
+    use std::io::{BufRead, BufReader};
+    let dir = TempDir::new("impose-kill-e2e");
+    let pages: Vec<(&str, &str)> = (0..20)
+        .map(|_| ("[0 0 200 200]", "1 0 0 rg 50 50 100 100 re f"))
+        .collect();
+    let source = dir.join("source.pdf");
+    write_pages_pdf(&dir, "source.pdf", &pages, None);
+    let output = dir.join("killed.pdf");
+    // 一页一张、每页 1000 份，两万张：进度一张一行，读出第一行就结束，它还远没拼完（管道也早写满了在等人读）
+    let mut spec = impose_spec(&source, &output, [200.0, 200.0], 1, 1);
+    spec["layout"]["copies"] = json!(1000);
+    let mut job = start_job(&spec);
+    let mut lines = BufReader::new(job.stdout.take().unwrap()).lines();
+    let first: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+    assert_eq!(first, json!({ "progress": { "done": 0, "total": 20000 } }));
+    job.kill().unwrap();
+    job.wait().unwrap();
+    assert!(!output.exists());
+}
+
+// ---------------------------------------------------------------- 别的软件做的图层（《接口协议》12.3）
+
+const GREEN_BGRA: [u8; 4] = [0, 255, 0, 255];
+
+/// 一页 200 × 200，别的软件做的图层：红方块在默认关着的图层里（x 20–60），绿方块在只打印的图层里（x 80–120），
+/// 蓝方块不在图层里（x 140–180），y 都是 20–60。
+fn write_layered_pdf(dir: &TempDir, name: &str) -> String {
+    let content = "/OC /Off BDC 1 0 0 rg 20 20 40 40 re f EMC /OC /Paper BDC 0 1 0 rg 80 20 40 40 re f EMC \
+                   0 0 1 rg 140 20 40 40 re f";
+    let stream = format!(
+        "<< /Length {} >>\nstream\n{content}\nendstream",
+        content.len()
+    );
+    let objects: [&[u8]; 6] = [
+        b"<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R 6 0 R] /D << /OFF [5 0 R 6 0 R] \
+          /AS [<< /Event /Print /OCGs [6 0 R] /Category [/Print] >>] >> >> >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Properties \
+          << /Off 5 0 R /Paper 6 0 R >> >> /Contents 4 0 R >>",
+        stream.as_bytes(),
+        b"<< /Type /OCG /Name (off) >>",
+        b"<< /Type /OCG /Name (paper) /Usage << /Print << /PrintState /ON >> >> >>",
+    ];
+    let path = dir.join(name);
+    std::fs::write(&path, classic_pdf(&objects, "")).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+/// 第 `page` 页上并排着 `copies` 份 [`write_layered_pdf`] 的样子：屏幕上只有蓝的，打印出来蓝的和绿的。
+#[track_caller]
+fn assert_layers_stay(path: &std::path::Path, page: usize, copies: u32, what: &str) {
+    let at: Vec<(u32, u32)> = (0..copies)
+        .flat_map(|copy| [40, 100, 160].map(|x| (x + 200 * copy, 160)))
+        .collect();
+    let expected = |colors: [[u8; 4]; 3]| colors.repeat(copies as usize);
+    assert_eq!(
+        page_colors_as(path, page, &at, RenderFlags::NONE),
+        expected([WHITE_BGRA, WHITE_BGRA, BLUE_BGRA]),
+        "{what}，屏幕上"
+    );
+    assert_eq!(
+        page_colors_as(path, page, &at, RenderFlags::PRINTING),
+        expected([WHITE_BGRA, GREEN_BGRA, BLUE_BGRA]),
+        "{what}，打印时"
+    );
+}
+
+/// 默认关着、只打印的图层经界面走的每条路还是那样：`page.extract` 写出的快照（拼版、拆分、打印用的就是它）、
+/// `batch.prepare` 写出的模板，和照它们做出的结果。
+#[tokio::test]
+async fn layers_of_other_software_stay_as_they_were_in_extracted_pages_and_job_results() {
+    let dir = TempDir::new("layers-e2e");
+    let file = write_layered_pdf(&dir, "图层.pdf");
+    assert_layers_stay(std::path::Path::new(&file), 0, 1, "原文件");
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let doc_id = open_path(&mut engine, &file).await;
+
+    // 拼版
+    let source = dir.join("拼版源.pdf");
+    engine
+        .call(
+            method::PAGE_EXTRACT,
+            json!({ "docId": doc_id, "pageIds": [0, 0], "path": source }),
+        )
+        .await;
+    assert_layers_stay(&source, 0, 1, "拼版的快照");
+    let imposed = dir.join("拼版.pdf");
+    let (lines, success) = finish_job(start_job(&impose_spec(
+        &source,
+        &imposed,
+        [400.0, 200.0],
+        2,
+        1,
+    )));
+    assert!(success, "{lines:?}");
+    assert_layers_stay(&imposed, 0, 2, "拼版结果");
+
+    // 拆分
+    let source = dir.join("拆分源.pdf");
+    engine
+        .call(
+            method::PAGE_EXTRACT,
+            json!({ "docId": doc_id, "pageIds": [0], "path": source }),
+        )
+        .await;
+    let split = dir.join("拆分.pdf");
+    let spec = json!({
+        "kind": "splitGrid", "source": source, "output": split, "cols": 1, "rows": 1,
+        "margins": { "top": 0.0, "right": 0.0, "bottom": 0.0, "left": 0.0 },
+    });
+    let (lines, success) = finish_job(start_job(&spec));
+    assert!(success, "{lines:?}");
+    assert_layers_stay(&split, 0, 1, "拆分结果");
+
+    // 打印
+    let snapshot = dir.join("打印.pdf");
+    engine
+        .call(
+            method::PAGE_EXTRACT,
+            json!({ "docId": doc_id, "pageIds": [0], "path": snapshot, "purpose": "print" }),
+        )
+        .await;
+    assert_layers_stay(&snapshot, 0, 1, "打印的快照");
+
+    // 按序号批量生成：模板里有别人的图层，加一个序号
+    engine
+        .edit(
+            method::COMP_PLACE,
+            json!({
+                "docId": doc_id, "baseVersion": 0, "pageId": 0, "type": "serial",
+                "params": { "content": "NO {n}", "extra": { "total": 2 } }, "at": [20, 180],
+            }),
+        )
+        .await;
+    let template = dir.join("批量模板.pdf");
+    engine
+        .call(
+            method::BATCH_PREPARE,
+            json!({ "docId": doc_id, "path": template, "total": 2, "start": 1, "step": 1 }),
+        )
+        .await;
+    let batch = dir.join("批量.pdf");
+    let spec = json!({
+        "kind": "batchSerial", "source": template, "output": batch,
+        "total": 2, "start": 1, "step": 1,
+    });
+    let (lines, success) = finish_job(start_job(&spec));
+    assert!(success, "{lines:?}");
+    for page in 0..2 {
+        assert_layers_stay(&batch, page, 1, "批量生成的结果");
+    }
+}
+
 // ---------------------------------------------------------------- 内置标签模板（《货代业务规则》第 2 节）
 
 /// 四个内置模板的编号和名字，按列出的先后；页数、页面大小（pt）。
@@ -13393,6 +13778,7 @@ fn job_kind(spec: &Value) -> &'static str {
         JobSpec::BatchSerial { .. } => "batchSerial",
         JobSpec::BatchTable { .. } => "batchTable",
         JobSpec::SplitGrid { .. } => "splitGrid",
+        JobSpec::Impose { .. } => "impose",
         JobSpec::Print { .. } => "print",
         JobSpec::ExportImages { .. } => "exportImages",
         JobSpec::Optimize { .. } => "optimize",
@@ -13784,6 +14170,15 @@ async fn objects_set_not_to_print_are_left_off_paper_by_every_path_that_writes_a
     assert_pages(&split, &[SECOND, FIRST], "拆分");
     assert_layer_registered(&split, "拆分");
 
+    // 拼版：一页一张、纸和页一样大
+    let imposed = dir.join("拼版.pdf");
+    let spec = impose_spec(&extracted, &imposed, [200.0, 200.0], 1, 1);
+    jobs.insert(job_kind(&spec));
+    let (lines, success) = finish_job(start_job(&spec));
+    assert!(success, "{lines:?}");
+    assert_pages(&imposed, &[SECOND, FIRST], "拼版");
+    assert_layer_registered(&imposed, "拼版");
+
     // 打印：打到文件的 Microsoft Print to PDF，打出来的就是纸上的样子
     let printed = dir.join("打印.pdf");
     let spec = json!({
@@ -13881,6 +14276,7 @@ async fn objects_set_not_to_print_are_left_off_paper_by_every_path_that_writes_a
             "batchSerial",
             "batchTable",
             "splitGrid",
+            "impose",
             "print",
             "exportImages",
             "optimize"

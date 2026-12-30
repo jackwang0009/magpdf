@@ -97,6 +97,7 @@ const desktop = {
   diagnostics: {},
   batch: {},
   split: {},
+  impose: {},
   print: {},
 } as unknown as EditorHost;
 
@@ -467,8 +468,11 @@ describe('灰着时菜单上的原话', () => {
       true,
       t.unavailable.noRecent,
     ]);
+    const impose = () => entry(view, t.menu.page, t.menuItems.impose);
+    expect(await impose()).toEqual([true, hinted('page.impose', t.unavailable.noDocument)]);
 
     openDoc();
+    expect(await impose()).toEqual([false, t.commandHints['page.impose']]);
     expect(await edit(t.menuItems.undo)).toEqual([true, t.unavailable.nothingToUndo]);
     expect(await edit(t.menuItems.redo)).toEqual([true, t.unavailable.nothingToRedo]);
     expect(await edit(t.menuItems.cut)).toEqual([true, t.unavailable.selectFirst]);

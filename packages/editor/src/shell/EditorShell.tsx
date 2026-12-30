@@ -113,6 +113,7 @@ import { BatchDialog } from './BatchDialog';
 import { OverlayDialog } from './OverlayDialog';
 import { PrintDialog } from './PrintDialog';
 import { SeamDeleteDialog } from './SeamDeleteDialog';
+import { ImposeDialog } from './ImposeDialog';
 import { SplitDialog } from './SplitDialog';
 import type { PageSize } from './splitGrid';
 import { storedStatus } from './templateCheckRows';
@@ -372,6 +373,13 @@ export function EditorShell({
     readonly pages: readonly number[];
     readonly sizes: readonly PageSize[];
     readonly thumbnail?: (width: number, height: number) => Promise<string | null>;
+  } | null>(null);
+  /** 拼版对话框：哪份文档（打开时页面面板里选中的页、每页的尺寸、取缩略图）；没开时是 null */
+  const [imposeTarget, setImposeTarget] = useState<{
+    readonly id: string;
+    readonly selected: readonly number[];
+    readonly sizes: readonly PageSize[];
+    readonly thumbnail?: (page: number, width: number, height: number) => Promise<string | null>;
   } | null>(null);
   /**
    * 打印对话框：哪份文档（打开时的页数、当前页、页面面板里选中的页、每页的尺寸）；没开时是 null。
@@ -947,6 +955,40 @@ export function EditorShell({
           // 拆分把这几页抄成一份新文档：要复制
           const open = () => setSplitTarget(target);
           if (permitted(store, id, 'copy', open, { pages })) open();
+          return true;
+        }
+        case 'page.impose': {
+          const state = store.getState();
+          const id = state.activeDocumentId;
+          const document = id ? state.documents[id] : undefined;
+          if (!id || !document || !host?.impose || !host.documentEditor(id)) return true;
+          canvasRegistry.get(id)?.commitTextEdit();
+          const fetch = host.pageThumbnail?.bind(host);
+          const openImpose = () => {
+            const current = store.getState().documents[id];
+            if (!current) return;
+            const pages = current.snapshot.pages;
+            // 和打印一样只取页面面板里明确选过的页：选了不止一页时范围默认“选中的页”
+            const selected = (current.pageSelection ?? [])
+              .filter((page) => page < pages.length)
+              .sort((a, b) => a - b);
+            setImposeTarget(
+              (shown) =>
+                shown ?? {
+                  id,
+                  selected,
+                  sizes: pages.map((page) => ({ width: page.width, height: page.height })),
+                  ...(fetch
+                    ? {
+                        thumbnail: (page: number, width: number, height: number) =>
+                          fetch(id, page, width, height),
+                      }
+                    : {}),
+                },
+            );
+          };
+          // 拼版把页抄进一份新文档：要复制
+          if (permitted(store, id, 'copy', openImpose)) openImpose();
           return true;
         }
         case 'text.recognizePage': {
@@ -1593,6 +1635,17 @@ export function EditorShell({
               sizes={splitTarget.sizes}
               {...(splitTarget.thumbnail ? { thumbnail: splitTarget.thumbnail } : {})}
               onClose={() => setSplitTarget(null)}
+            />
+          ) : null}
+          {host?.impose && imposeTarget ? (
+            <ImposeDialog
+              impose={host.impose}
+              documentId={imposeTarget.id}
+              pageSizes={imposeTarget.sizes}
+              selectedPages={imposeTarget.selected}
+              storage={persist}
+              {...(imposeTarget.thumbnail ? { thumbnail: imposeTarget.thumbnail } : {})}
+              onClose={() => setImposeTarget(null)}
             />
           ) : null}
           {host?.print && printTarget ? (

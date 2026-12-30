@@ -37,6 +37,8 @@ export function pageAbilities(host: EditorHost | null, documentId: string | null
     extract: editable && Boolean(host?.extractPages),
     // 拆分也不改这份文档，结果是一份新文档
     split: editable && Boolean(host?.split),
+    // 拼版同样不改这份文档
+    impose: editable && Boolean(host?.impose),
     recognize: editable && Boolean(host?.recognizePage),
     turn: editable && Boolean(host?.turnPages),
     deskew: editable && Boolean(host?.deskewPages),

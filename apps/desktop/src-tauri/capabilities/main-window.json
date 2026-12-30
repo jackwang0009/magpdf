@@ -41,6 +41,7 @@
     "allow-batch-table-check",
     "allow-batch-table",
     "allow-split-grid",
+    "allow-impose-pages",
     "allow-printers-list",
     "allow-printer-capabilities",
     "allow-printer-properties",

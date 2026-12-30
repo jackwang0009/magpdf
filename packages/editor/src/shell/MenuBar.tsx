@@ -679,6 +679,9 @@ export function MenuBar({ workspace, showRulers, showFrameStats, devTools = fals
               ),
             ]
           : []),
+        ...(host?.impose
+          ? [docItem('impose', t.menuItems.impose, 'page.impose', unsupportedUnless(pages.impose))]
+          : []),
       ],
     },
     {

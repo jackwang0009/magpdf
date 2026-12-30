@@ -188,6 +188,7 @@ const DIALOGS = [
   ['文件', '导出为图片…'],
   ['文件', '打印…'],
   ['页面', '按网格拆分…'],
+  ['页面', '拼版…'],
   ['帮助', '导出诊断包…'],
   ['帮助', '关于 MagPDF'],
 ];
@@ -1439,6 +1440,14 @@ try {
     for (const entry of openers) {
       const where = `对话框 ${dialogName(entry)}`;
       const open = () => openFromMenu(entry);
+      // 有的对话框记着上次的设置（拼版等记在 localStorage）：每一项都从同样的设置开始。否则点过的会影响后面的，
+      // 比如拼版选过“每页铺满一张纸”，顺序那两个单选框下次打开就不出了
+      const remembered = await page.evaluate(() => Object.entries(localStorage));
+      const restore = () =>
+        page.evaluate((entries) => {
+          localStorage.clear();
+          for (const [key, value] of entries) localStorage.setItem(key, value);
+        }, remembered);
       try {
         await open();
       } catch (error) {
@@ -1485,6 +1494,7 @@ try {
           });
           continue;
         }
+        await restore();
         await open();
         await probe(where, item.label, async () => {
           const at = await page.evaluate(

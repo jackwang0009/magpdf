@@ -30,6 +30,8 @@ const MAX_ENTRY_BYTES: u64 = 256 * 1024;
 pub(crate) const JOB_SOURCE: &str = "source.pdf";
 /// 按表格批量生成时，要生成的行（客户表格里的内容）放在模板快照旁边的这个文件里。
 pub(crate) const JOB_DATA: &str = "rows.json";
+/// 拼版结果草稿的文件名结尾：前面是原文档名（[`TemplateLibrary::prepare_imposed_draft`]）。
+const IMPOSED_SUFFIX: &str = "-拼版.pdf";
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// 内置模板在模板列表里的编号前缀：`builtin:` 加内置模板自己的编号（`assets/templates/labels/` 下的文件名）。
@@ -466,6 +468,14 @@ impl TemplateLibrary {
         Ok(DraftFile { path, kept: false })
     }
 
+    /// 同 [`Self::prepare_draft`]，拼版的结果用：草稿叫“原名-拼版.pdf”。`stem` 是原文档名（去掉扩展名、收拾过的，见
+    /// [`crate::save_location::document_stem`]）。
+    pub(crate) fn prepare_imposed_draft(&self, stem: &str) -> Result<DraftFile, RpcError> {
+        let (dir, _, _) = reserve_directory(&self.drafts, "").map_err(library_io)?;
+        let path = dir.join(format!("{stem}{IMPOSED_SUFFIX}"));
+        Ok(DraftFile { path, kept: false })
+    }
+
     /// 清掉批量生成、拆分上次没清走的快照和按表格批量生成要生成的行（做到一半程序被结束、断电时留下的；有密码的
     /// 文档，快照里是没加密的内容）。只清放了一天以上的：同时开着的另一个 MagPDF 正在用的不动。同一个目录里的
     /// 草稿不动。启动时调一次。
@@ -508,15 +518,22 @@ impl TemplateLibrary {
             return false;
         };
         let file_name = file.file_name().and_then(|name| name.to_str());
+        let ours = |name: &str| {
+            let untitled = name
+                .strip_prefix("未命名-")
+                .and_then(|name| name.strip_suffix(".pdf"))
+                .is_some_and(|number| number.parse::<u64>().is_ok());
+            let imposed = name
+                .strip_suffix(IMPOSED_SUFFIX)
+                .is_some_and(|stem| !stem.is_empty());
+            untitled || imposed
+        };
         dir.parent() == Some(self.drafts.as_path())
             && dir
                 .file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(valid_id)
-            && file_name
-                .and_then(|name| name.strip_prefix("未命名-"))
-                .and_then(|name| name.strip_suffix(".pdf"))
-                .is_some_and(|number| number.parse::<u64>().is_ok())
+            && file_name.is_some_and(ours)
     }
 
     pub(crate) fn protects(&self, path: &Path) -> bool {
@@ -979,6 +996,32 @@ mod tests {
         assert!(foreign.exists(), "不是自己起的名字不碰");
         assert_eq!(library.list().unwrap().len(), 1);
         assert!(library.entry(kept.id()).is_ok());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn imposed_drafts_are_named_after_their_source_and_count_as_drafts() {
+        let (root, library) = scratch("imposed");
+        let draft = library.prepare_imposed_draft("出货标签.v2").unwrap();
+        assert_eq!(
+            draft.path.file_name().unwrap().to_str(),
+            Some("出货标签.v2-拼版.pdf")
+        );
+        assert!(library.is_draft_path(&draft.path));
+        let dir = draft.path.parent().unwrap().to_owned();
+        for other in ["出货标签.pdf", "-拼版.pdf", "出货标签-拼版.png"] {
+            assert!(!library.is_draft_path(&dir.join(other)), "{other}");
+        }
+        assert!(!library.is_draft_path(&root.join("出货标签-拼版.pdf")));
+        // 没做成的连目录一起删
+        drop(draft);
+        assert!(!dir.exists());
+
+        let mut kept = library.prepare_imposed_draft("出货标签").unwrap();
+        kept.kept = true;
+        fs::write(&kept.path, b"%PDF").unwrap();
+        library.discard_draft(&kept.path);
+        assert!(!kept.path.parent().unwrap().exists());
         let _ = fs::remove_dir_all(&root);
     }
 

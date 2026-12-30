@@ -77,6 +77,8 @@ import type {
   HistoryJumpParams,
   HistoryList,
   HistoryParams,
+  ImposeLayout,
+  ImposeParams,
   JobDone,
   JobFailed,
   JobKind,
@@ -232,6 +234,7 @@ import {
   summarizeChecks,
 } from '../shell/barcodeCheck';
 import type { BarcodeCheckRun, PageCheck } from '../shell/barcodeCheck';
+import { sheetCount } from '../shell/imposeLayout';
 import { formatSize } from '../shell/formatSize';
 import type {
   BarcodeIssueReport,
@@ -260,6 +263,7 @@ import type {
   RegionImage,
   SplitGrid,
   SplitHost,
+  ImposeHost,
   StampLibrary,
   StoredTemplate,
   StoreTemplateOptions,
@@ -482,6 +486,11 @@ export interface EngineSessionOptions {
    * 不给就没有拆分。
    */
   readonly startSplit?: (params: SplitGridParams) => Promise<number>;
+  /**
+   * 拼版：主进程让引擎把要拼的页写成快照，起任务进程，返回任务编号；进度和结果走 `job.*` 事件（《交互设计》6.18）。
+   * 不给就没有拼版。
+   */
+  readonly startImpose?: (params: ImposeParams) => Promise<number>;
   /**
    * 打印（方案 9.4）的五个主进程命令，五个都给了才有打印。`listPrinters`（`printers_list`）：系统里的打印机，默认的
    * 在最前；`printerCapabilities`（`printer_capabilities`）、`printerProperties`（`printer_properties`，弹驱动的
@@ -806,6 +815,8 @@ export class EngineSession implements EditorHost {
   readonly batch?: BatchHost;
   /** 按网格拆分（见 {@link EditorHost.split}）。主进程起不了任务进程时没有。 */
   readonly split?: SplitHost;
+  /** 拼版（见 {@link EditorHost.impose}）。主进程起不了任务进程时没有。 */
+  readonly impose?: ImposeHost;
   /** 打印（见 {@link EditorHost.print}）。五个打印命令没有给全时没有。 */
   readonly print?: PrintHost;
   /** 记着的打印机（见 {@link EditorHost.printerMemory}）。 */
@@ -899,8 +910,9 @@ export class EngineSession implements EditorHost {
         this.insertFromFile(documentId, at, insertPagesFromFile);
     }
     const { startBatch, startSplit, startPrint, cancelJob, exportImages, revealExport } = options;
-    const { optimizeSave } = options;
-    if (cancelJob && (startBatch || startSplit || startPrint || exportImages || optimizeSave)) {
+    const { optimizeSave, startImpose } = options;
+    const jobs = [startBatch, startSplit, startImpose, startPrint, exportImages, optimizeSave];
+    if (cancelJob && jobs.some(Boolean)) {
       this.cancelJob = (jobId) => void cancelJob(jobId).catch(() => undefined);
     }
     if (exportImages && cancelJob) {
@@ -940,6 +952,12 @@ export class EngineSession implements EditorHost {
       this.split = {
         detect: (documentId, page) => this.detectGrid(documentId, page),
         start: (documentId, pages, grid) => this.startSplit(documentId, pages, grid, startSplit),
+      };
+    }
+    if (startImpose && cancelJob) {
+      this.impose = {
+        start: (documentId, pages, layout) =>
+          this.startImpose(documentId, pages, layout, startImpose),
       };
     }
     const { listPrinters, printerCapabilities, printerProperties, printPreview, printCheck } =
@@ -2194,6 +2212,23 @@ export class EngineSession implements EditorHost {
       }),
     ).catch((error: unknown) => this.rethrowRefused(documentId, error));
     this.track(jobId, 'splitGrid', pageIds.length * grid.cols * grid.rows);
+  }
+
+  private async startImpose(
+    documentId: string,
+    pages: readonly number[],
+    layout: ImposeLayout,
+    start: NonNullable<EngineSessionOptions['startImpose']>,
+  ): Promise<void> {
+    const pageIds = this.pageIdsOf(documentId, pages);
+    if (!pageIds) throw new Error(t.impose.unavailable);
+    const jobId = await this.afterEdits(
+      documentId,
+      (docId) => start({ docId, pageIds, layout }),
+      t.impose.unavailable,
+    ).catch((error: unknown) => this.rethrowRefused(documentId, error));
+    // 进度数的是纸
+    this.track(jobId, 'impose', sheetCount(layout, pageIds.length));
   }
 
   /**
@@ -5809,7 +5844,7 @@ export class EngineSession implements EditorHost {
           if (optimization) this.reportOptimized(optimization, done.optimized);
           break;
         }
-        // 页数：有新文档的（批量生成、拆分）以打开的文档为准，打印是送进打印队列的页数，导出是写出的张数
+        // 页数：有新文档的（批量生成、拆分、拼版）以打开的文档为准，打印是送进打印队列的页数，导出是写出的张数
         const message = format(jobWords(done.kind).done, {
           n: done.document?.pageCount ?? done.pages,
         });

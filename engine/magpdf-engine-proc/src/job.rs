@@ -1,5 +1,5 @@
 //! 任务进程（方案 3.3、《接口协议》6.12）：引擎程序带 `--job` 启动时不接管道，从标准输入读一行 [`JobSpec`]，
-//! 做完就退出。批量生成、按网格拆分这类长任务在这里跑，不占编辑进程的 PDFium 线程；读的是编辑进程写出来的
+//! 做完就退出。批量生成、按网格拆分、拼版这类长任务在这里跑，不占编辑进程的 PDFium 线程；读的是编辑进程写出来的
 //! 当前文档（`batch.prepare`、`batch.prepareTable`、`page.extract`），所以没保存的修改也在结果里。按表格批量生成
 //! 另读一份要生成的行（`batch.prepareTable` 写的 JSON），不再读表格。
 //!
@@ -13,8 +13,9 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use magpdf_engine::batch::{self, BatchError, SerialBatch};
+use magpdf_engine::impose::{ImposeError, Layout};
 use magpdf_engine::split::{self, Grid, Margins, SplitError};
-use magpdf_ipc::messages::{BatchTableData, JobLine, JobSpec, PrintSettings};
+use magpdf_ipc::messages::{BatchTableData, ImposeLayout, JobLine, JobSpec, PrintSettings};
 use pdfium_sys::Library;
 
 use crate::{export, optimize};
@@ -63,6 +64,11 @@ pub fn run() -> Result<i32> {
             },
         )
         .map(done),
+        JobSpec::Impose {
+            source,
+            output,
+            layout,
+        } => impose(&source, &output, &layout).map(done),
         JobSpec::Print {
             source,
             settings,
@@ -174,6 +180,26 @@ fn split_grid(source: &str, output: &str, grid: Grid) -> Result<u32, String> {
         SplitError::Pdfium(error) => format!("拆分失败：{error}"),
         other => other.to_string(),
     })?;
+    write_result(output, &result.bytes)?;
+    Ok(u32::try_from(result.pages).unwrap_or(u32::MAX))
+}
+
+/// 拼版：`source` 是主进程用 `page.extract` 写的要拼的那几页（按先后）。进度数的是纸，开始时先报一次“0 张”。
+fn impose(source: &str, output: &str, layout: &ImposeLayout) -> Result<u32, String> {
+    let bytes = std::fs::read(source).map_err(|error| format!("读不到要拼的页：{error}"))?;
+    let lib = Library::init().map_err(|error| format!("PDFium 没能启动：{error}"))?;
+    let result =
+        magpdf_engine::impose::impose(&lib, bytes, &Layout::from(layout), |done, total| {
+            emit(&JobLine::Progress {
+                done: u32::try_from(done).unwrap_or(u32::MAX),
+                total: u32::try_from(total).unwrap_or(u32::MAX),
+            });
+            true
+        })
+        .map_err(|error| match error {
+            ImposeError::Pdfium(error) => format!("拼版失败：{error}"),
+            other => other.to_string(),
+        })?;
     write_result(output, &result.bytes)?;
     Ok(u32::try_from(result.pages).unwrap_or(u32::MAX))
 }

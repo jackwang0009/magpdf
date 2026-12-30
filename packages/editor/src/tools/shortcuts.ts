@@ -92,6 +92,7 @@ export type CommandId =
   | 'page.deskew'
   | 'page.extract'
   | 'page.split'
+  | 'page.impose'
   | 'file.new'
   | 'file.open'
   | 'file.save'

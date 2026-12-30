@@ -7,7 +7,7 @@
  *   取消编组、创建副本、剪切路径；
  * - 编辑：删除（Delete、Backspace）、全选、取消选择、剪切、复制、粘贴、原位粘贴、撤销、重做、方向键微移、查找、查找下一处和
  *   上一处；
- * - 页面：三个旋转、插入空白页、删除页面、取消裁剪；
+ * - 页面：三个旋转、插入空白页、删除页面、取消裁剪、拼版（菜单开出对话框、Esc 关掉、不改文档；拼出来对不对在 impose.mjs）；
  * - 视图：放大、缩小、适合页面、实际大小、标尺、网格、参考线的显示、锁定、清除、四个吸附；
  * - 文字、窗口：字符、段落、查找识别出的文字、字体、填写、组件、两个工作区；
  * - 全部工具的快捷键；
@@ -619,6 +619,15 @@ try {
     assert.ok(near((await pageAt(0)).width, PAGE.width));
     await undo('取消裁剪');
     await undo('裁剪');
+  });
+  await step('拼版（菜单）', async () => {
+    const before = await version();
+    await runMenu(page, '页面', '拼版…');
+    const dialog = page.locator('.mg-impose-dialog');
+    await dialog.waitFor({ timeout: 10_000 });
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'detached', timeout: 10_000 });
+    assert.equal(await version(), before, '只开关对话框，不改文档');
   });
 
   // ---- 视图 ----

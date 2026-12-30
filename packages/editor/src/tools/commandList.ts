@@ -140,6 +140,7 @@ export const commandList: readonly CommandEntry[] = [
     ['page.deskew', items.deskewPages],
     ['page.extract', items.extractPages],
     ['page.split', items.splitPages],
+    ['page.impose', items.impose],
   ]),
   ...group('view', [
     ['view.zoomIn', items.zoomIn],

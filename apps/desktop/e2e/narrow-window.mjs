@@ -9,6 +9,8 @@
  *   - 属性面板没选中对象时写当前页的情况
  *   - 识别面板只有一条滚动条（样张一页四十行字，结果列表放不下），上下两段的控件不跑出面板，查找框的提示字放得下
  *   - 查找条整个在画布里（让出标尺），提示字、计数放得下，三个按钮都看得见
+ *   - 拼版对话框整个在窗口里，按钮和结论看得见（放得下和放不下两种）；设置那一列放不下时竖着滚、不横着滚，能滚到底，
+ *     示意图不超出它那一列。这一条在最小的窗口（960×600）里也量
  * 不对的地方逐条打印（哪种窗口、哪个工具、超出多少），最后有不对的就失败。
  *
  * 先构建发布版（步骤见 smoke.mjs 开头），再运行：
@@ -47,6 +49,8 @@ const CASES = [
   { window: { width: 1366, height: 728 }, share: 1 / 2 },
   { window: { width: 1920, height: 1040 }, share: 5 / 8 },
 ];
+/** 主窗口的最小大小（tauri.conf.json 的 minWidth、minHeight） */
+const SMALLEST = { width: 960, height: 600 };
 /** 选项栏要量的工具；`shape` 是形状工具画哪一种 */
 const TOOLS = [
   { tool: 'select' },
@@ -150,9 +154,15 @@ async function measureAll({ fontSize, px, label, shotName }) {
       );
       await page.screenshot({ path: join(shots, `${shotName}-${name}.png`) });
       await checkFind(page, `${shotName}-${name}`, check);
+      await checkImpose(page, `${shotName}-${name}`, check);
       // 下一种窗口从“图层”在前面量起
       await page.locator('.dv-tab', { hasText: /^图层$/ }).click();
     }
+    // 最小的窗口只量拼版对话框：设置多，这时一定要能滚到底，结论和按钮一直看得见
+    await resize(page, running.app.pid, SMALLEST);
+    await checkImpose(page, `${shotName}-960x600`, (ok, what) => {
+      if (!ok) problems.push(`${label}960x600：${what}`);
+    });
     requestWindowClose(running.app.pid);
     await waitFor('窗口退出', () => !isRunning(running.app.pid), 10_000).catch(() => undefined);
   } finally {
@@ -569,6 +579,89 @@ async function checkFind(page, shot, check) {
   check(measured.hidden === 0, `查找条有 ${measured.hidden} 个按钮看不全`);
   await page.screenshot({ path: join(shots, `${shot}-find.png`) });
   await input.press('Escape');
+}
+
+/**
+ * 拼版对话框。缩放到正好放进格子时示意图里画出页面、结论下面多一行缩小的提醒；实际大小时这张 A4 放不进格子，
+ * 出的是长长的原因。两种都量，设置那一列还要能滚到底。`shot` 是截图名字的开头。
+ */
+async function checkImpose(page, shot, check) {
+  await runMenu(page, '页面', '拼版…');
+  const dialog = page.locator('.mg-impose-dialog');
+  await dialog.waitFor({ timeout: 10_000 });
+  const choose = async (text) => {
+    await dialog.locator('label', { hasText: text }).locator('input').check();
+    await frames(page);
+  };
+  await choose('缩放到正好放进格子');
+  checkImposeFrame(await measureImpose(page), check);
+  await page.screenshot({ path: join(shots, `${shot}-impose.png`) });
+
+  const bottom = await page.evaluate(() => {
+    const settings = document.querySelector('.mg-impose-settings');
+    const scrolls = settings.scrollHeight - settings.clientHeight > 1;
+    settings.scrollTop = settings.scrollHeight;
+    const box = settings.getBoundingClientRect();
+    const last = [...settings.querySelectorAll('input')].at(-1).getBoundingClientRect();
+    return { scrolls, below: last.bottom - box.bottom };
+  });
+  check(bottom.below <= 0.5, `拼版对话框滚到底，最后一项还差 ${bottom.below} px 看不见`);
+  if (bottom.scrolls) {
+    await page.screenshot({ path: join(shots, `${shot}-impose-bottom.png`) });
+  }
+
+  await choose('实际大小');
+  const problem = await measureImpose(page);
+  checkImposeFrame(problem, check);
+  check(problem.reason.includes('放不下'), `实际大小时没说放不下：“${problem.reason}”`);
+  check(problem.submit.disabled, '放不下时“拼版”没有灰掉');
+  check(
+    problem.submit.title === problem.reason,
+    `灰着的“拼版”停上去说的是“${problem.submit.title}”`,
+  );
+  await page.screenshot({ path: join(shots, `${shot}-impose-problem.png`) });
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({ state: 'detached', timeout: 10_000 });
+}
+
+/** 量拼版对话框：超出窗口多少、按钮和结论看不看得全、设置那一列和示意图超出多少。 */
+function measureImpose(page) {
+  return page.evaluate(() => {
+    const frame = document.querySelector('.mg-impose-dialog').getBoundingClientRect();
+    const rect = (selector) =>
+      document.querySelector(`.mg-impose-dialog ${selector}`).getBoundingClientRect();
+    const settings = document.querySelector('.mg-impose-settings');
+    const column = rect('.mg-impose-preview');
+    const drawing = rect('.mg-impose-preview > svg');
+    const result = rect('.mg-impose-result');
+    const buttons = [...document.querySelectorAll('.mg-impose-form > footer button')];
+    const submit = document.querySelector('.mg-impose-form > footer button.mg-primary');
+    return {
+      outside: Math.max(
+        -frame.top,
+        frame.bottom - innerHeight,
+        -frame.left,
+        frame.right - innerWidth,
+      ),
+      hidden: buttons.filter((button) => {
+        const box = button.getBoundingClientRect();
+        return box.height < 8 || box.bottom > frame.bottom + 0.5 || box.right > frame.right + 0.5;
+      }).length,
+      result: Math.max(result.bottom - frame.bottom, result.right - frame.right),
+      wide: settings.scrollWidth - settings.clientWidth,
+      drawing: Math.max(drawing.bottom - column.bottom, drawing.right - column.right),
+      reason: document.querySelector('.mg-impose-result [role="alert"]')?.textContent ?? '',
+      submit: { disabled: submit.disabled, title: submit.title },
+    };
+  });
+}
+
+function checkImposeFrame(measured, check) {
+  check(measured.outside <= 0.5, `拼版对话框超出窗口 ${measured.outside} px`);
+  check(measured.hidden === 0, `拼版对话框有 ${measured.hidden} 个按钮看不全`);
+  check(measured.result <= 0.5, `拼版对话框的结论超出对话框 ${measured.result} px`);
+  check(measured.wide <= 0.5, `拼版对话框设置那一列横着超出 ${measured.wide} px`);
+  check(measured.drawing <= 0.5, `拼版示意图超出它那一列 ${measured.drawing} px`);
 }
 
 /** 一页 A4 装箱单：两个色块（给“选中”用），四十行字（识别出来列表放不下）。 */

@@ -408,7 +408,7 @@ async function checkPagesKeepPlace() {
   }
 }
 
-/** 这里多看两处：字体下拉（虚拟列表的行高跟着字号）、打印对话框展开“高级”和套打校准。 */
+/** 这里多看几处：字体下拉（虚拟列表的行高跟着字号）、打印对话框展开“高级”和套打校准、查找条、拼版对话框。 */
 async function moreScreens(page, { visit, state }) {
   await visit(
     '字体下拉',
@@ -440,6 +440,12 @@ async function moreScreens(page, { visit, state }) {
         s.closeFind(s.activeDocumentId);
       }),
   );
+  // 拼版缩放到格子：示意图里有页面，结论下面有缩小的提醒
+  await visit('拼版-缩放', async () => {
+    await runMenu(page, '页面', '拼版…');
+    const fit = page.locator('.mg-impose-dialog label', { hasText: '缩放到正好放进格子' });
+    await fit.locator('input').check();
+  });
 }
 
 const results = [];

@@ -9,5 +9,6 @@ export function jobWords(kind: JobKind) {
   if (kind === 'print') return t.print;
   if (kind === 'exportImages') return t.exportImages;
   if (kind === 'optimize') return t.optimize;
+  if (kind === 'impose') return t.impose;
   return kind === 'splitGrid' ? t.split : t.batch;
 }

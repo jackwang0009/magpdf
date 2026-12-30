@@ -19,6 +19,7 @@ mod freight_component;
 #[cfg(test)]
 mod hidden_tests;
 pub mod image_component;
+pub mod impose;
 #[cfg(test)]
 mod noprint_tests;
 pub mod number_check;

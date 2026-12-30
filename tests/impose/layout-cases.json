@@ -1,0 +1,1890 @@
+{
+  "说明": {
+    "用处": "拼版版面计算的例子：引擎（Rust）和界面（TypeScript）各自照同一套规矩算，两边都把这个文件整个跑一遍。",
+    "单位": "长度一律是 pt（1 pt = 1/72 英寸，1 mm = 72 / 25.4 pt），输入按 4 位小数写。纸的左上角是原点，x 向右、y 向下；矩形写成 [左, 上, 右, 下]。",
+    "cases[].name": "这一条测的是什么。",
+    "cases[].layout": "版面，写法同协议的 ImposeLayout：sheet 纸的宽、高（已经按方向）；cols、rows 列数、行数；margins 页边距；gaps [列间距, 行间距]；scale 是 actual（实际大小）或 fit（缩放到正好放进格子）；rotate 页面和格子一横一竖时转 90°；copies 每页几份；fill 每页铺满一张纸（这时不看 copies、start）；start 第一张纸从第几格开始，从 0 数；order 是 across（先横后竖）或 down（先竖后横）；borders、annotations 不影响计算。",
+    "cases[].pages": "要拼的各页显示出来的宽、高（按页面自己的旋转转过、裁过之后的），按先后。",
+    "cases[].expect 能拼时": "cell 每格的宽、高；total 一共放几个；sheets 几张纸；placements 前若干个摆放：sheet 第几张纸（从 0 数）、cell 第几格（从 0 数，按 order 的先后）、page 第几页（pages 的下标）、rect 页面落在纸上的矩形（转过的是转过之后的）、rotated 是否逆时针转了 90°、scale 缩放倍数。",
+    "cases[].expect 拼不了时": "problem 哪一种问题：noPages（没有页）、paper（纸的宽高）、grid（列数、行数）、margins（页边距）、gaps（间距）、copies（每页份数）、start（起始格）、cellTooSmall（格子太小）、doesNotFit（实际大小放不下）、tooMany（太多）；message 给用户看的那句话，一字不差。",
+    "问题的先后": "按上面 problem 列出的先后只报第一条；铺满时不查 copies、start。页码范围写得不对是界面自己的事，不在这里。",
+    "规矩": "实际大小时页面（转过之后）比格子宽或高超过 0.5 pt 算放不下。宽高差不超过 0.01 pt 算正方形，正方形的页或格子不转。范围比较时放宽 0.01 pt（mm 换 pt 有舍入）：纸 20–2000 mm、间距 0–100 mm、每格至少 5 mm；页边距不能小于 0。",
+    "话里的尺寸": "pt 换成 mm 保留一位小数、整数不带小数：0.1 mm 的个数 = floor(pt × 25.4 / 72 × 10 + 0.51)（离进位的一半不到 0.001 mm 按进位算），负数当 0；“格子太小”那句里，不够 5 mm 的那一边最多写 4.9。页面尺寸写没转过的宽、高；起始格从 1 数。",
+    "比对时的容差": "长度 0.01 pt，倍数 0.0001。"
+  },
+  "cases": [
+    {
+      "name": "A4 等分 3×8，实际大小",
+      "layout": {
+        "sheet": [595.2756, 841.8898],
+        "cols": 3,
+        "rows": 8,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "actual",
+        "rotate": true,
+        "copies": 1,
+        "fill": false,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [
+        [198.4252, 104.8819],
+        [198.4252, 104.8819],
+        [198.4252, 104.8819],
+        [198.4252, 104.8819],
+        [198.4252, 104.8819]
+      ],
+      "expect": {
+        "cell": [198.4252, 105.2362],
+        "total": 5,
+        "sheets": 1,
+        "placements": [
+          {
+            "sheet": 0,
+            "cell": 0,
+            "page": 0,
+            "rect": [0, 0.1772, 198.4252, 105.0591],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 1,
+            "page": 1,
+            "rect": [198.4252, 0.1772, 396.8504, 105.0591],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 2,
+            "page": 2,
+            "rect": [396.8504, 0.1772, 595.2756, 105.0591],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 3,
+            "page": 3,
+            "rect": [0, 105.4134, 198.4252, 210.2953],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 4,
+            "page": 4,
+            "rect": [198.4252, 105.4134, 396.8504, 210.2953],
+            "rotated": false,
+            "scale": 1
+          }
+        ]
+      }
+    },
+    {
+      "name": "有页边距和间距（四边不一样）",
+      "layout": {
+        "sheet": [595.2756, 841.8898],
+        "cols": 2,
+        "rows": 4,
+        "margins": { "top": 28.3465, "right": 22.6772, "bottom": 34.0157, "left": 17.0079 },
+        "gaps": [8.5039, 5.6693],
+        "scale": "actual",
+        "rotate": true,
+        "copies": 1,
+        "fill": false,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [
+        [255.1181, 170.0787],
+        [255.1181, 170.0787],
+        [255.1181, 170.0787],
+        [255.1181, 170.0787],
+        [255.1181, 170.0787],
+        [255.1181, 170.0787]
+      ],
+      "expect": {
+        "cell": [273.5433, 190.6299],
+        "total": 6,
+        "sheets": 1,
+        "placements": [
+          {
+            "sheet": 0,
+            "cell": 0,
+            "page": 0,
+            "rect": [26.2205, 38.6221, 281.3386, 208.7008],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 1,
+            "page": 1,
+            "rect": [308.2677, 38.6221, 563.3858, 208.7008],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 2,
+            "page": 2,
+            "rect": [26.2205, 234.9213, 281.3386, 405],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 3,
+            "page": 3,
+            "rect": [308.2677, 234.9213, 563.3858, 405],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 4,
+            "page": 4,
+            "rect": [26.2205, 431.2206, 281.3386, 601.2993],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 5,
+            "page": 5,
+            "rect": [308.2677, 431.2206, 563.3858, 601.2993],
+            "rotated": false,
+            "scale": 1
+          }
+        ]
+      }
+    },
+    {
+      "name": "先横后竖",
+      "layout": {
+        "sheet": [595.2756, 841.8898],
+        "cols": 3,
+        "rows": 8,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "actual",
+        "rotate": true,
+        "copies": 1,
+        "fill": false,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [
+        [170.0787, 85.0394],
+        [170.0787, 85.0394],
+        [170.0787, 85.0394],
+        [170.0787, 85.0394],
+        [170.0787, 85.0394],
+        [170.0787, 85.0394],
+        [170.0787, 85.0394],
+        [170.0787, 85.0394],
+        [170.0787, 85.0394],
+        [170.0787, 85.0394]
+      ],
+      "expect": {
+        "cell": [198.4252, 105.2362],
+        "total": 10,
+        "sheets": 1,
+        "placements": [
+          {
+            "sheet": 0,
+            "cell": 0,
+            "page": 0,
+            "rect": [14.1733, 10.0984, 184.252, 95.1378],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 1,
+            "page": 1,
+            "rect": [212.5985, 10.0984, 382.6772, 95.1378],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 2,
+            "page": 2,
+            "rect": [411.0237, 10.0984, 581.1024, 95.1378],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 3,
+            "page": 3,
+            "rect": [14.1733, 115.3346, 184.252, 200.374],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 4,
+            "page": 4,
+            "rect": [212.5985, 115.3346, 382.6772, 200.374],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 5,
+            "page": 5,
+            "rect": [411.0237, 115.3346, 581.1024, 200.374],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 6,
+            "page": 6,
+            "rect": [14.1733, 220.5709, 184.252, 305.6103],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 7,
+            "page": 7,
+            "rect": [212.5985, 220.5709, 382.6772, 305.6103],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 8,
+            "page": 8,
+            "rect": [411.0237, 220.5709, 581.1024, 305.6103],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 9,
+            "page": 9,
+            "rect": [14.1733, 325.8071, 184.252, 410.8465],
+            "rotated": false,
+            "scale": 1
+          }
+        ]
+      }
+    },
+    {
+      "name": "先竖后横",
+      "layout": {
+        "sheet": [595.2756, 841.8898],
+        "cols": 3,
+        "rows": 8,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "actual",
+        "rotate": true,
+        "copies": 1,
+        "fill": false,
+        "start": 0,
+        "order": "down",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [
+        [170.0787, 85.0394],
+        [170.0787, 85.0394],
+        [170.0787, 85.0394],
+        [170.0787, 85.0394],
+        [170.0787, 85.0394],
+        [170.0787, 85.0394],
+        [170.0787, 85.0394],
+        [170.0787, 85.0394],
+        [170.0787, 85.0394],
+        [170.0787, 85.0394]
+      ],
+      "expect": {
+        "cell": [198.4252, 105.2362],
+        "total": 10,
+        "sheets": 1,
+        "placements": [
+          {
+            "sheet": 0,
+            "cell": 0,
+            "page": 0,
+            "rect": [14.1733, 10.0984, 184.252, 95.1378],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 1,
+            "page": 1,
+            "rect": [14.1733, 115.3346, 184.252, 200.374],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 2,
+            "page": 2,
+            "rect": [14.1733, 220.5709, 184.252, 305.6103],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 3,
+            "page": 3,
+            "rect": [14.1733, 325.8071, 184.252, 410.8465],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 4,
+            "page": 4,
+            "rect": [14.1733, 431.0433, 184.252, 516.0827],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 5,
+            "page": 5,
+            "rect": [14.1733, 536.2795, 184.252, 621.3189],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 6,
+            "page": 6,
+            "rect": [14.1733, 641.5158, 184.252, 726.5552],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 7,
+            "page": 7,
+            "rect": [14.1733, 746.752, 184.252, 831.7914],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 8,
+            "page": 8,
+            "rect": [212.5985, 10.0984, 382.6772, 95.1378],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 9,
+            "page": 9,
+            "rect": [212.5985, 115.3346, 382.6772, 200.374],
+            "rotated": false,
+            "scale": 1
+          }
+        ]
+      }
+    },
+    {
+      "name": "起始格不是第一格",
+      "layout": {
+        "sheet": [595.2756, 841.8898],
+        "cols": 2,
+        "rows": 2,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "actual",
+        "rotate": true,
+        "copies": 1,
+        "fill": false,
+        "start": 3,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [
+        [283.4646, 396.8504],
+        [283.4646, 396.8504],
+        [283.4646, 396.8504]
+      ],
+      "expect": {
+        "cell": [297.6378, 420.9449],
+        "total": 3,
+        "sheets": 2,
+        "placements": [
+          {
+            "sheet": 0,
+            "cell": 3,
+            "page": 0,
+            "rect": [304.7244, 432.9922, 588.189, 829.8426],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 1,
+            "cell": 0,
+            "page": 1,
+            "rect": [7.0866, 12.0473, 290.5512, 408.8977],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 1,
+            "cell": 1,
+            "page": 2,
+            "rect": [304.7244, 12.0473, 588.189, 408.8977],
+            "rotated": false,
+            "scale": 1
+          }
+        ]
+      }
+    },
+    {
+      "name": "每页 3 份，跨到下一张纸",
+      "layout": {
+        "sheet": [595.2756, 841.8898],
+        "cols": 2,
+        "rows": 2,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "actual",
+        "rotate": true,
+        "copies": 3,
+        "fill": false,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [
+        [283.4646, 283.4646],
+        [283.4646, 283.4646],
+        [283.4646, 283.4646]
+      ],
+      "expect": {
+        "cell": [297.6378, 420.9449],
+        "total": 9,
+        "sheets": 3,
+        "placements": [
+          {
+            "sheet": 0,
+            "cell": 0,
+            "page": 0,
+            "rect": [7.0866, 68.7402, 290.5512, 352.2048],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 1,
+            "page": 0,
+            "rect": [304.7244, 68.7402, 588.189, 352.2048],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 2,
+            "page": 0,
+            "rect": [7.0866, 489.6851, 290.5512, 773.1497],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 3,
+            "page": 1,
+            "rect": [304.7244, 489.6851, 588.189, 773.1497],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 1,
+            "cell": 0,
+            "page": 1,
+            "rect": [7.0866, 68.7402, 290.5512, 352.2048],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 1,
+            "cell": 1,
+            "page": 1,
+            "rect": [304.7244, 68.7402, 588.189, 352.2048],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 1,
+            "cell": 2,
+            "page": 2,
+            "rect": [7.0866, 489.6851, 290.5512, 773.1497],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 1,
+            "cell": 3,
+            "page": 2,
+            "rect": [304.7244, 489.6851, 588.189, 773.1497],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 2,
+            "cell": 0,
+            "page": 2,
+            "rect": [7.0866, 68.7402, 290.5512, 352.2048],
+            "rotated": false,
+            "scale": 1
+          }
+        ]
+      }
+    },
+    {
+      "name": "每页 3 份，再加从第 3 格开始",
+      "layout": {
+        "sheet": [595.2756, 841.8898],
+        "cols": 2,
+        "rows": 2,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "actual",
+        "rotate": true,
+        "copies": 3,
+        "fill": false,
+        "start": 2,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [
+        [283.4646, 283.4646],
+        [255.1181, 255.1181],
+        [226.7717, 226.7717]
+      ],
+      "expect": {
+        "cell": [297.6378, 420.9449],
+        "total": 9,
+        "sheets": 3,
+        "placements": [
+          {
+            "sheet": 0,
+            "cell": 2,
+            "page": 0,
+            "rect": [7.0866, 489.6851, 290.5512, 773.1497],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 3,
+            "page": 0,
+            "rect": [304.7244, 489.6851, 588.189, 773.1497],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 1,
+            "cell": 0,
+            "page": 0,
+            "rect": [7.0866, 68.7402, 290.5512, 352.2048],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 1,
+            "cell": 1,
+            "page": 1,
+            "rect": [318.8977, 82.9134, 574.0158, 338.0315],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 1,
+            "cell": 2,
+            "page": 1,
+            "rect": [21.2599, 503.8583, 276.378, 758.9764],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 1,
+            "cell": 3,
+            "page": 1,
+            "rect": [318.8977, 503.8583, 574.0158, 758.9764],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 2,
+            "cell": 0,
+            "page": 2,
+            "rect": [35.4331, 97.0866, 262.2048, 323.8583],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 2,
+            "cell": 1,
+            "page": 2,
+            "rect": [333.0709, 97.0866, 559.8426, 323.8583],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 2,
+            "cell": 2,
+            "page": 2,
+            "rect": [35.4331, 518.0315, 262.2048, 744.8032],
+            "rotated": false,
+            "scale": 1
+          }
+        ]
+      }
+    },
+    {
+      "name": "每页铺满一张（份数、起始格不看）",
+      "layout": {
+        "sheet": [595.2756, 841.8898],
+        "cols": 2,
+        "rows": 3,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "actual",
+        "rotate": true,
+        "copies": 7,
+        "fill": true,
+        "start": 4,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [
+        [283.4646, 255.1181],
+        [269.2913, 226.7717],
+        [255.1181, 198.4252]
+      ],
+      "expect": {
+        "cell": [297.6378, 280.6299],
+        "total": 18,
+        "sheets": 3,
+        "placements": [
+          {
+            "sheet": 0,
+            "cell": 0,
+            "page": 0,
+            "rect": [7.0866, 12.7559, 290.5512, 267.874],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 1,
+            "page": 0,
+            "rect": [304.7244, 12.7559, 588.189, 267.874],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 2,
+            "page": 0,
+            "rect": [7.0866, 293.3859, 290.5512, 548.504],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 3,
+            "page": 0,
+            "rect": [304.7244, 293.3859, 588.189, 548.504],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 4,
+            "page": 0,
+            "rect": [7.0866, 574.0158, 290.5512, 829.1339],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 5,
+            "page": 0,
+            "rect": [304.7244, 574.0158, 588.189, 829.1339],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 1,
+            "cell": 0,
+            "page": 1,
+            "rect": [14.1733, 26.9291, 283.4646, 253.7008],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 1,
+            "cell": 1,
+            "page": 1,
+            "rect": [311.8111, 26.9291, 581.1024, 253.7008],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 1,
+            "cell": 2,
+            "page": 1,
+            "rect": [14.1733, 307.559, 283.4646, 534.3308],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 1,
+            "cell": 3,
+            "page": 1,
+            "rect": [311.8111, 307.559, 581.1024, 534.3308],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 1,
+            "cell": 4,
+            "page": 1,
+            "rect": [14.1733, 588.189, 283.4646, 814.9607],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 1,
+            "cell": 5,
+            "page": 1,
+            "rect": [311.8111, 588.189, 581.1024, 814.9607],
+            "rotated": false,
+            "scale": 1
+          }
+        ]
+      }
+    },
+    {
+      "name": "竖页进横格转 90°",
+      "layout": {
+        "sheet": [595.2756, 841.8898],
+        "cols": 2,
+        "rows": 5,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "fit",
+        "rotate": true,
+        "copies": 1,
+        "fill": false,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [[141.7323, 255.1181]],
+      "expect": {
+        "cell": [297.6378, 168.378],
+        "total": 1,
+        "sheets": 1,
+        "placements": [
+          {
+            "sheet": 0,
+            "cell": 0,
+            "page": 0,
+            "rect": [0, 1.5118, 297.6378, 166.8662],
+            "rotated": true,
+            "scale": 1.166667
+          }
+        ]
+      }
+    },
+    {
+      "name": "横页进竖格转 90°",
+      "layout": {
+        "sheet": [595.2756, 841.8898],
+        "cols": 4,
+        "rows": 2,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "fit",
+        "rotate": true,
+        "copies": 1,
+        "fill": false,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [[425.1969, 283.4646]],
+      "expect": {
+        "cell": [148.8189, 420.9449],
+        "total": 1,
+        "sheets": 1,
+        "placements": [
+          {
+            "sheet": 0,
+            "cell": 0,
+            "page": 0,
+            "rect": [0, 98.8583, 148.8189, 322.0866],
+            "rotated": true,
+            "scale": 0.525
+          }
+        ]
+      }
+    },
+    {
+      "name": "正方形的页不转",
+      "layout": {
+        "sheet": [595.2756, 841.8898],
+        "cols": 3,
+        "rows": 8,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "fit",
+        "rotate": true,
+        "copies": 1,
+        "fill": false,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [[283.4646, 283.4646]],
+      "expect": {
+        "cell": [198.4252, 105.2362],
+        "total": 1,
+        "sheets": 1,
+        "placements": [
+          {
+            "sheet": 0,
+            "cell": 0,
+            "page": 0,
+            "rect": [46.5945, 0, 151.8307, 105.2362],
+            "rotated": false,
+            "scale": 0.37125
+          }
+        ]
+      }
+    },
+    {
+      "name": "正方形的格子不转",
+      "layout": {
+        "sheet": [566.9291, 566.9291],
+        "cols": 2,
+        "rows": 2,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "fit",
+        "rotate": true,
+        "copies": 1,
+        "fill": false,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [
+        [170.0787, 255.1181],
+        [255.1181, 170.0787]
+      ],
+      "expect": {
+        "cell": [283.4645, 283.4645],
+        "total": 2,
+        "sheets": 1,
+        "placements": [
+          {
+            "sheet": 0,
+            "cell": 0,
+            "page": 0,
+            "rect": [47.2441, 0, 236.2204, 283.4645],
+            "rotated": false,
+            "scale": 1.111111
+          },
+          {
+            "sheet": 0,
+            "cell": 1,
+            "page": 1,
+            "rect": [283.4645, 47.2441, 566.9291, 236.2204],
+            "rotated": false,
+            "scale": 1.111111
+          }
+        ]
+      }
+    },
+    {
+      "name": "关掉转 90°",
+      "layout": {
+        "sheet": [595.2756, 841.8898],
+        "cols": 2,
+        "rows": 5,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "fit",
+        "rotate": false,
+        "copies": 1,
+        "fill": false,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [[141.7323, 255.1181]],
+      "expect": {
+        "cell": [297.6378, 168.378],
+        "total": 1,
+        "sheets": 1,
+        "placements": [
+          {
+            "sheet": 0,
+            "cell": 0,
+            "page": 0,
+            "rect": [102.0472, 0, 195.5906, 168.378],
+            "rotated": false,
+            "scale": 0.66
+          }
+        ]
+      }
+    },
+    {
+      "name": "缩放会放大",
+      "layout": {
+        "sheet": [595.2756, 841.8898],
+        "cols": 3,
+        "rows": 8,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "fit",
+        "rotate": true,
+        "copies": 1,
+        "fill": false,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [[56.6929, 28.3465]],
+      "expect": {
+        "cell": [198.4252, 105.2362],
+        "total": 1,
+        "sheets": 1,
+        "placements": [
+          {
+            "sheet": 0,
+            "cell": 0,
+            "page": 0,
+            "rect": [0, 3.0117, 198.4252, 102.2245],
+            "rotated": false,
+            "scale": 3.500001
+          }
+        ]
+      }
+    },
+    {
+      "name": "缩放缩小：A4 的页进 3×8 的格子",
+      "layout": {
+        "sheet": [595.2756, 841.8898],
+        "cols": 3,
+        "rows": 8,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "fit",
+        "rotate": true,
+        "copies": 1,
+        "fill": false,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [[595.2756, 841.8898]],
+      "expect": {
+        "cell": [198.4252, 105.2362],
+        "total": 1,
+        "sheets": 1,
+        "placements": [
+          {
+            "sheet": 0,
+            "cell": 0,
+            "page": 0,
+            "rect": [24.7956, 0, 173.6296, 105.2362],
+            "rotated": true,
+            "scale": 0.176786
+          }
+        ]
+      }
+    },
+    {
+      "name": "实际大小比格子多 0.4 pt，放得下",
+      "layout": {
+        "sheet": [595.2756, 841.8898],
+        "cols": 2,
+        "rows": 4,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "actual",
+        "rotate": false,
+        "copies": 1,
+        "fill": false,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [[298.0378, 210.8725]],
+      "expect": {
+        "cell": [297.6378, 210.4725],
+        "total": 1,
+        "sheets": 1,
+        "placements": [
+          {
+            "sheet": 0,
+            "cell": 0,
+            "page": 0,
+            "rect": [-0.2, -0.2, 297.8378, 210.6725],
+            "rotated": false,
+            "scale": 1
+          }
+        ]
+      }
+    },
+    {
+      "name": "实际大小比格子多 0.6 pt，放不下",
+      "layout": {
+        "sheet": [595.2756, 841.8898],
+        "cols": 2,
+        "rows": 4,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "actual",
+        "rotate": false,
+        "copies": 1,
+        "fill": false,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [[298.2378, 100]],
+      "expect": {
+        "problem": "doesNotFit",
+        "message": "第 1 页是 105.2 × 35.3 mm，比格子（105 × 74.3 mm）大，放不下；请选“缩放到正好放进格子”，或者改行列"
+      }
+    },
+    {
+      "name": "高比格子多 0.6 pt，放不下",
+      "layout": {
+        "sheet": [595.2756, 841.8898],
+        "cols": 2,
+        "rows": 4,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "actual",
+        "rotate": false,
+        "copies": 1,
+        "fill": false,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [[100, 211.0725]],
+      "expect": {
+        "problem": "doesNotFit",
+        "message": "第 1 页是 35.3 × 74.5 mm，比格子（105 × 74.3 mm）大，放不下；请选“缩放到正好放进格子”，或者改行列"
+      }
+    },
+    {
+      "name": "实际大小转过来以后放得下",
+      "layout": {
+        "sheet": [595.2756, 841.8898],
+        "cols": 3,
+        "rows": 8,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "actual",
+        "rotate": true,
+        "copies": 1,
+        "fill": false,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [[104.8819, 198.4252]],
+      "expect": {
+        "cell": [198.4252, 105.2362],
+        "total": 1,
+        "sheets": 1,
+        "placements": [
+          {
+            "sheet": 0,
+            "cell": 0,
+            "page": 0,
+            "rect": [0, 0.1772, 198.4252, 105.0591],
+            "rotated": true,
+            "scale": 1
+          }
+        ]
+      }
+    },
+    {
+      "name": "范围里没有页",
+      "layout": {
+        "sheet": [595.2756, 841.8898],
+        "cols": 3,
+        "rows": 8,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "actual",
+        "rotate": true,
+        "copies": 1,
+        "fill": false,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [],
+      "expect": { "problem": "noPages", "message": "没有要拼的页" }
+    },
+    {
+      "name": "纸太小",
+      "layout": {
+        "sheet": [56.4094, 841.8898],
+        "cols": 1,
+        "rows": 1,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "actual",
+        "rotate": true,
+        "copies": 1,
+        "fill": false,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [[28.3465, 28.3465]],
+      "expect": { "problem": "paper", "message": "纸张的宽、高要在 20–2000 mm 之间" }
+    },
+    {
+      "name": "纸太大",
+      "layout": {
+        "sheet": [595.2756, 5669.5748],
+        "cols": 1,
+        "rows": 1,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "actual",
+        "rotate": true,
+        "copies": 1,
+        "fill": false,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [[28.3465, 28.3465]],
+      "expect": { "problem": "paper", "message": "纸张的宽、高要在 20–2000 mm 之间" }
+    },
+    {
+      "name": "纸正好 20 × 2000 mm",
+      "layout": {
+        "sheet": [56.6929, 5669.2913],
+        "cols": 1,
+        "rows": 2,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "actual",
+        "rotate": true,
+        "copies": 1,
+        "fill": false,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [[42.5197, 85.0394]],
+      "expect": {
+        "cell": [56.6929, 2834.6457],
+        "total": 1,
+        "sheets": 1,
+        "placements": [
+          {
+            "sheet": 0,
+            "cell": 0,
+            "page": 0,
+            "rect": [7.0866, 1374.8031, 49.6063, 1459.8425],
+            "rotated": false,
+            "scale": 1
+          }
+        ]
+      }
+    },
+    {
+      "name": "列数超过 20",
+      "layout": {
+        "sheet": [595.2756, 841.8898],
+        "cols": 21,
+        "rows": 8,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "actual",
+        "rotate": true,
+        "copies": 1,
+        "fill": false,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [[28.3465, 28.3465]],
+      "expect": { "problem": "grid", "message": "列数、行数要在 1–20 之间" }
+    },
+    {
+      "name": "行数是 0",
+      "layout": {
+        "sheet": [595.2756, 841.8898],
+        "cols": 3,
+        "rows": 0,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "actual",
+        "rotate": true,
+        "copies": 1,
+        "fill": false,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [[28.3465, 28.3465]],
+      "expect": { "problem": "grid", "message": "列数、行数要在 1–20 之间" }
+    },
+    {
+      "name": "页边距是负数",
+      "layout": {
+        "sheet": [595.2756, 841.8898],
+        "cols": 3,
+        "rows": 8,
+        "margins": { "top": 0, "right": 0, "bottom": -2.8346, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "actual",
+        "rotate": true,
+        "copies": 1,
+        "fill": false,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [[28.3465, 28.3465]],
+      "expect": { "problem": "margins", "message": "页边距不能是负数" }
+    },
+    {
+      "name": "间距超过 100 mm",
+      "layout": {
+        "sheet": [595.2756, 841.8898],
+        "cols": 2,
+        "rows": 2,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [283.748, 0],
+        "scale": "actual",
+        "rotate": true,
+        "copies": 1,
+        "fill": false,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [[28.3465, 28.3465]],
+      "expect": { "problem": "gaps", "message": "间距要在 0–100 mm 之间" }
+    },
+    {
+      "name": "每页份数超过 1000",
+      "layout": {
+        "sheet": [595.2756, 841.8898],
+        "cols": 3,
+        "rows": 8,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "actual",
+        "rotate": true,
+        "copies": 1001,
+        "fill": false,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [[28.3465, 28.3465]],
+      "expect": { "problem": "copies", "message": "每页份数要在 1–1000 之间" }
+    },
+    {
+      "name": "起始格超出（2×2 只有 4 格）",
+      "layout": {
+        "sheet": [595.2756, 841.8898],
+        "cols": 2,
+        "rows": 2,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "actual",
+        "rotate": true,
+        "copies": 1,
+        "fill": false,
+        "start": 4,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [[28.3465, 28.3465]],
+      "expect": { "problem": "start", "message": "起始格要在 1–4 之间" }
+    },
+    {
+      "name": "纸和行列都超出时只说纸",
+      "layout": {
+        "sheet": [28.3465, 841.8898],
+        "cols": 21,
+        "rows": 8,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "actual",
+        "rotate": true,
+        "copies": 1,
+        "fill": false,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [[28.3465, 28.3465]],
+      "expect": { "problem": "paper", "message": "纸张的宽、高要在 20–2000 mm 之间" }
+    },
+    {
+      "name": "超出范围和放不下同时只说范围",
+      "layout": {
+        "sheet": [595.2756, 841.8898],
+        "cols": 21,
+        "rows": 8,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "actual",
+        "rotate": true,
+        "copies": 1,
+        "fill": false,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [[566.9291, 566.9291]],
+      "expect": { "problem": "grid", "message": "列数、行数要在 1–20 之间" }
+    },
+    {
+      "name": "格子太小",
+      "layout": {
+        "sheet": [595.2756, 841.8898],
+        "cols": 20,
+        "rows": 7,
+        "margins": { "top": 24.0945, "right": 206.9291, "bottom": 24.0945, "left": 206.9291 },
+        "gaps": [0, 0],
+        "scale": "actual",
+        "rotate": true,
+        "copies": 1,
+        "fill": false,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [[283.4646, 283.4646]],
+      "expect": {
+        "problem": "cellTooSmall",
+        "message": "去掉页边距和间距后每格只有 3.2 × 40 mm（至少 5 mm），请减少行列或页边距、间距"
+      }
+    },
+    {
+      "name": "格子宽 4.97 mm，话里写 4.9 不写 5",
+      "layout": {
+        "sheet": [595.2756, 841.8898],
+        "cols": 2,
+        "rows": 2,
+        "margins": { "top": 0, "right": 283.5496, "bottom": 0, "left": 283.5496 },
+        "gaps": [0, 0],
+        "scale": "actual",
+        "rotate": true,
+        "copies": 1,
+        "fill": false,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [[8.5039, 8.5039]],
+      "expect": {
+        "problem": "cellTooSmall",
+        "message": "去掉页边距和间距后每格只有 4.9 × 148.5 mm（至少 5 mm），请减少行列或页边距、间距"
+      }
+    },
+    {
+      "name": "页边距比纸还大",
+      "layout": {
+        "sheet": [595.2756, 841.8898],
+        "cols": 2,
+        "rows": 2,
+        "margins": { "top": 0, "right": 595.2756, "bottom": 0, "left": 595.2756 },
+        "gaps": [0, 0],
+        "scale": "actual",
+        "rotate": true,
+        "copies": 1,
+        "fill": false,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [[8.5039, 8.5039]],
+      "expect": {
+        "problem": "cellTooSmall",
+        "message": "去掉页边距和间距后每格只有 0 × 148.5 mm（至少 5 mm），请减少行列或页边距、间距"
+      }
+    },
+    {
+      "name": "每格正好 5 mm 可以",
+      "layout": {
+        "sheet": [283.4646, 283.4646],
+        "cols": 20,
+        "rows": 20,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "actual",
+        "rotate": true,
+        "copies": 1,
+        "fill": false,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732]
+      ],
+      "expect": {
+        "cell": [14.1732, 14.1732],
+        "total": 3,
+        "sheets": 1,
+        "placements": [
+          {
+            "sheet": 0,
+            "cell": 0,
+            "page": 0,
+            "rect": [0, 0, 14.1732, 14.1732],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 1,
+            "page": 1,
+            "rect": [14.1732, 0, 28.3464, 14.1732],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 2,
+            "page": 2,
+            "rect": [28.3465, 0, 42.5197, 14.1732],
+            "rotated": false,
+            "scale": 1
+          }
+        ]
+      }
+    },
+    {
+      "name": "放不下只说第一页，还有几页",
+      "layout": {
+        "sheet": [595.2756, 841.8898],
+        "cols": 3,
+        "rows": 8,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "actual",
+        "rotate": true,
+        "copies": 1,
+        "fill": false,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [
+        [170.0787, 85.0394],
+        [226.7717, 85.0394],
+        [170.0787, 141.7323],
+        [283.4646, 283.4646]
+      ],
+      "expect": {
+        "problem": "doesNotFit",
+        "message": "第 2 页是 80 × 30 mm，比格子（70 × 37.1 mm）大，放不下，还有 2 页也是；请选“缩放到正好放进格子”，或者改行列"
+      }
+    },
+    {
+      "name": "格子 74.25 mm 时话里写 74.3",
+      "layout": {
+        "sheet": [595.2756, 841.8898],
+        "cols": 2,
+        "rows": 4,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "actual",
+        "rotate": true,
+        "copies": 1,
+        "fill": false,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [[311.811, 226.7717]],
+      "expect": {
+        "problem": "doesNotFit",
+        "message": "第 1 页是 110 × 80 mm，比格子（105 × 74.3 mm）大，放不下；请选“缩放到正好放进格子”，或者改行列"
+      }
+    },
+    {
+      "name": "正好放 20000 个",
+      "layout": {
+        "sheet": [595.2756, 841.8898],
+        "cols": 20,
+        "rows": 20,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "actual",
+        "rotate": true,
+        "copies": 1,
+        "fill": true,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732]
+      ],
+      "expect": {
+        "cell": [29.7638, 42.0945],
+        "total": 20000,
+        "sheets": 50,
+        "placements": [
+          {
+            "sheet": 0,
+            "cell": 0,
+            "page": 0,
+            "rect": [7.7953, 13.9606, 21.9685, 28.1338],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 1,
+            "page": 0,
+            "rect": [37.5591, 13.9606, 51.7323, 28.1338],
+            "rotated": false,
+            "scale": 1
+          },
+          {
+            "sheet": 0,
+            "cell": 2,
+            "page": 0,
+            "rect": [67.3229, 13.9606, 81.4961, 28.1338],
+            "rotated": false,
+            "scale": 1
+          }
+        ]
+      }
+    },
+    {
+      "name": "超过 20000 个",
+      "layout": {
+        "sheet": [595.2756, 841.8898],
+        "cols": 20,
+        "rows": 20,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "actual",
+        "rotate": true,
+        "copies": 1,
+        "fill": true,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732]
+      ],
+      "expect": { "problem": "tooMany", "message": "一共要放 24000 个，一次最多 20000 个" }
+    },
+    {
+      "name": "放不下和太多同时只说放不下",
+      "layout": {
+        "sheet": [595.2756, 841.8898],
+        "cols": 20,
+        "rows": 20,
+        "margins": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+        "gaps": [0, 0],
+        "scale": "actual",
+        "rotate": true,
+        "copies": 1,
+        "fill": true,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [14.1732, 14.1732],
+        [56.6929, 56.6929]
+      ],
+      "expect": {
+        "problem": "doesNotFit",
+        "message": "第 60 页是 20 × 20 mm，比格子（10.5 × 14.9 mm）大，放不下；请选“缩放到正好放进格子”，或者改行列"
+      }
+    },
+    {
+      "name": "Letter 横向 4×10，有间距，缩放",
+      "layout": {
+        "sheet": [792, 612],
+        "cols": 4,
+        "rows": 10,
+        "margins": { "top": 36, "right": 13.6063, "bottom": 36, "left": 13.6063 },
+        "gaps": [8.5039, 0],
+        "scale": "fit",
+        "rotate": true,
+        "copies": 1,
+        "fill": false,
+        "start": 0,
+        "order": "across",
+        "borders": false,
+        "annotations": true
+      },
+      "pages": [
+        [288, 432],
+        [432, 288]
+      ],
+      "expect": {
+        "cell": [184.8189, 54],
+        "total": 2,
+        "sheets": 1,
+        "placements": [
+          {
+            "sheet": 0,
+            "cell": 0,
+            "page": 0,
+            "rect": [65.5158, 36, 146.5158, 90],
+            "rotated": true,
+            "scale": 0.1875
+          },
+          {
+            "sheet": 0,
+            "cell": 1,
+            "page": 1,
+            "rect": [258.8386, 36, 339.8386, 90],
+            "rotated": false,
+            "scale": 0.1875
+          }
+        ]
+      }
+    }
+  ]
+}

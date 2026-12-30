@@ -17,6 +17,8 @@ import type {
   PageInsertParams,
   PrintCalibrateParams,
   ObjectSummary,
+  ImposeLayout,
+  ImposeParams,
   PrintCheck,
   PrintCheckParams,
   PrintPreview,
@@ -2806,6 +2808,96 @@ describe('EngineSession：按网格拆分', () => {
     session.cancelJob!(1);
     expect(cancelled).toEqual([1]);
     await expect(session.split!.start('engine-1', [], grid)).rejects.toThrow(t.split.unavailable);
+  });
+});
+
+describe('EngineSession：拼版', () => {
+  const layout: ImposeLayout = {
+    sheet: [595.3, 841.9],
+    cols: 2,
+    rows: 4,
+    margins: { top: 0, right: 0, bottom: 0, left: 0 },
+    gaps: [0, 0],
+    scale: 'fit',
+    rotate: true,
+    copies: 3,
+    fill: false,
+    start: 2,
+    order: 'across',
+    borders: false,
+    annotations: true,
+  };
+
+  it('页序号换成 pageId（照给的先后、可以重复）交给主进程；状态栏按纸记进度，做完、失败、取消按拼版说', async () => {
+    const started: ImposeParams[] = [];
+    const { engine, store, session, notices } = await attached({
+      startImpose: (params) => {
+        started.push(params);
+        return Promise.resolve(20 + started.length);
+      },
+      cancelJob: () => Promise.resolve(),
+    });
+    const impose = session.impose!;
+
+    await impose.start('engine-1', [3, 1, 1], layout);
+    expect(started).toEqual([{ docId: 1, pageIds: [23, 21, 21], layout }]);
+    // 3 页每页 3 份，从第 3 格开始，8 格一张：2 张纸
+    expect(store.getState().runningJob).toEqual({ jobId: 21, kind: 'impose', done: 0, total: 2 });
+    engine.transport.emit(EVENT.JOB_PROGRESS, { jobId: 21, kind: 'impose', done: 1, total: 2 });
+    expect(store.getState().runningJob).toMatchObject({ kind: 'impose', done: 1, total: 2 });
+
+    const result = engine.open('提单-拼版.pdf', [plainPage(50), plainPage(51)], true);
+    engine.transport.emit(EVENT.JOB_DONE, {
+      jobId: 21,
+      kind: 'impose',
+      document: result,
+      pages: 2,
+    });
+    await flush();
+    expect(store.getState().runningJob).toBeNull();
+    expect(store.getState().statusMessage?.text).toBe(format(t.impose.done, { n: 2 }));
+    expect(store.getState().activeDocumentId).toBe(`engine-${result.docId}`);
+
+    await impose.start('engine-1', [0], layout);
+    const before = notices.length;
+    engine.transport.emit(EVENT.JOB_FAILED, {
+      jobId: 22,
+      kind: 'impose',
+      message: '一共要放 24000 个，一次最多 20000 个',
+      cancelled: false,
+    });
+    expect(notices.slice(before)).toEqual([
+      {
+        kind: 'error',
+        message: format(t.impose.failed, { reason: '一共要放 24000 个，一次最多 20000 个' }),
+      },
+    ]);
+    await impose.start('engine-1', [0], layout);
+    engine.transport.emit(EVENT.JOB_FAILED, {
+      jobId: 23,
+      kind: 'impose',
+      message: '已取消',
+      cancelled: true,
+    });
+    expect(store.getState().statusMessage?.text).toBe(t.impose.cancelled);
+  });
+
+  it('只有拼版时也能取消任务；没有要拼的页时拒绝，没有取消的路时没有拼版', async () => {
+    const cancelled: number[] = [];
+    const { session } = await attached({
+      startImpose: () => Promise.resolve(1),
+      cancelJob: (jobId) => {
+        cancelled.push(jobId);
+        return Promise.resolve();
+      },
+    });
+    session.cancelJob!(1);
+    expect(cancelled).toEqual([1]);
+    await expect(session.impose!.start('engine-1', [], layout)).rejects.toThrow(
+      t.impose.unavailable,
+    );
+    const { session: without } = await attached({ startImpose: () => Promise.resolve(1) });
+    expect(without.impose).toBeUndefined();
   });
 });
 

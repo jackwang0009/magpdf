@@ -24,7 +24,7 @@
 //!   `engine_request` 发的 `page.insert` 只能插空白页，带了文件就拒绝。
 //! - 命令 `extract_pages_dialog`：主进程弹“提取页面”对话框，让引擎把选中的页存成用户选的新文件。`page.extract`
 //!   总带着路径，界面不能直接调。
-//! - 命令 `batch_serial`、`split_grid`、`cancel_job`：按序号批量生成、按网格拆分在任务进程里跑
+//! - 命令 `batch_serial`、`split_grid`、`impose_pages`、`cancel_job`：按序号批量生成、按网格拆分、拼版在任务进程里跑
 //!   （[`crate::batch_job`]），结果作为新的草稿文档打开。`batch.prepare`、`page.extract` 要写文件，界面不能直接调；
 //!   检查和预览用的 `batch.check`、`split.detect` 照常转发。
 //! - 命令 `printers_list`、`printer_capabilities`、`printer_properties`、`print_preview`、`print_check`、
@@ -84,11 +84,12 @@ use magpdf_ipc::host::{EngineLaunch, HostError, HostEvent, Supervisor};
 use magpdf_ipc::messages::{
     DocCreateBlankParams, DocCreateBuiltinParams, DocCreateOverlayParams, DocInfo, DocSaveResult,
     DocSaved, EngineFailed, EngineRestored, ErrorCode, ExportImagesParams, ExportImagesStarted,
-    ExportOriginalParams, MAX_BLANK_PAGES, OptimizeStarted, OriginalExported, OverlayBase,
-    OverlayBaseCut, OverlayBasePage, OverlayBasePageParams, PageExtractResult, PermissionNeed,
-    PrintCalibrateParams, PrintCheck, PrintCheckParams, PrintPreview, PrintPreviewParams,
-    PrintStartParams, PrinterCapabilities, PrinterCapabilitiesParams, PrinterInfo,
-    PrinterOffsetParams, PrinterPropertiesParams, RpcError, SplitGridParams, event, method,
+    ExportOriginalParams, ImposeParams, MAX_BLANK_PAGES, OptimizeStarted, OriginalExported,
+    OverlayBase, OverlayBaseCut, OverlayBasePage, OverlayBasePageParams, PageExtractResult,
+    PermissionNeed, PrintCalibrateParams, PrintCheck, PrintCheckParams, PrintPreview,
+    PrintPreviewParams, PrintStartParams, PrinterCapabilities, PrinterCapabilitiesParams,
+    PrinterInfo, PrinterOffsetParams, PrinterPropertiesParams, RpcError, SplitGridParams, event,
+    method,
 };
 use magpdf_ipc::shm::ShmError;
 use serde::Deserialize;
@@ -864,6 +865,14 @@ async fn split_grid(app: AppHandle, params: SplitGridParams) -> Result<u32, RpcE
     let engine =
         engine_bin().map_err(|error| ErrorCode::Internal.error_with(format!("{error:#}")))?;
     batch_job::start_split_grid(app, engine, params).await
+}
+
+/// 拼版：把要拼的页写成快照，起任务进程，返回任务编号，进度和结果走 `job.*` 事件。
+#[tauri::command]
+async fn impose_pages(app: AppHandle, params: ImposeParams) -> Result<u32, RpcError> {
+    let engine =
+        engine_bin().map_err(|error| ErrorCode::Internal.error_with(format!("{error:#}")))?;
+    batch_job::start_impose(app, engine, params).await
 }
 
 /// 取消任务：结束任务进程，随后发 `job.failed`（`cancelled` 为真）。
@@ -2071,6 +2080,7 @@ pub fn run(open_paths: Vec<PathBuf>) -> Result<()> {
             table_files::batch_table_check,
             table_files::batch_table,
             split_grid,
+            impose_pages,
             printers_list,
             printer_capabilities,
             printer_properties,

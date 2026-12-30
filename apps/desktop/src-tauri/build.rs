@@ -43,6 +43,7 @@ fn main() {
             "batch_table_check",
             "batch_table",
             "split_grid",
+            "impose_pages",
             "printers_list",
             "printer_capabilities",
             "printer_properties",

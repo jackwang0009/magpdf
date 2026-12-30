@@ -29,6 +29,7 @@ let scrolledTo: number[] = [];
 
 beforeEach(() => {
   scrolledTo = [];
+  ran = [];
   editorStore.getState().openDocument({
     id: ID,
     name: '提单.pdf',
@@ -185,7 +186,12 @@ function menuItem(label: string): HTMLButtonElement {
   return item;
 }
 
+/** 面板经命令做的事（如拼版对话框由外壳开） */
+let ran: string[] = [];
 const commands = {
+  run: (command) => {
+    ran.push(command);
+  },
   controller: () =>
     ({
       scrollToPage: (index: number) => {
@@ -518,6 +524,22 @@ describe('PagesPanel', () => {
     });
     expect(host.extracted).toEqual([[ID, [1, 3]]]);
     expect(rows()).toHaveLength(4);
+    expect(doc().pageSelection).toEqual([1, 3]);
+  });
+
+  it('宿主能拼版时右键有「拼版…」，选了几页写几页，经 page.impose 命令开对话框', async () => {
+    await render({ ...fakeHost(), impose: { start: () => Promise.resolve() } });
+    openMenuOn(2);
+    expect(menuItem(t.pages.impose).disabled).toBe(false);
+    click(rows()[1]!);
+    click(rows()[3]!, { ctrlKey: true });
+    openMenuOn(3);
+    act(() => {
+      menuItem(format(t.pages.imposeSome, { n: 2 })).dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+    });
+    expect(ran).toEqual(['page.impose']);
     expect(doc().pageSelection).toEqual([1, 3]);
   });
 

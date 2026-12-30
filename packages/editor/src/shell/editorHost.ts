@@ -9,6 +9,7 @@ import type {
   DiagnosticsPreview,
   ExportFormat,
   ExportImagesStarted,
+  ImposeLayout,
   JobKind,
   OriginalExported,
   OverlayBase,
@@ -217,6 +218,8 @@ export interface EditorHost {
   readonly batch?: BatchHost;
   /** 按网格拆分页面（方案 11.7）。宿主没有这一项时页面菜单里没有“按网格拆分…”。 */
   readonly split?: SplitHost;
+  /** 拼版（《交互设计》6.18）。宿主没有这一项时菜单里没有“拼版…”。 */
+  readonly impose?: ImposeHost;
   /** 打印（方案 9.4）。宿主没有这一项时文件菜单里的“打印…”不能用。 */
   readonly print?: PrintHost;
   /** 记着打印偏移、纸张的打印机（偏好设置“打印”页）。宿主没有这一项时偏好设置里没有这一页。 */
@@ -255,7 +258,7 @@ export interface EditorHost {
    */
   optimizeSave?(documentId: string): Promise<boolean>;
   /**
-   * 取消正在进行的任务（批量生成、拆分、打印、导出、优化保存，store 的 `runningJob`）。随后任务按取消结束。
+   * 取消正在进行的任务（批量生成、拆分、拼版、打印、导出、优化保存，store 的 `runningJob`）。随后任务按取消结束。
    */
   cancelJob?(jobId: number): void;
 }
@@ -313,7 +316,7 @@ export interface BatchParams {
   readonly step: number;
 }
 
-/** 正在进行的任务：批量生成、拆分、打印、导出为图片或者优化保存（状态栏上显示进度）。 */
+/** 正在进行的任务：批量生成、拆分、拼版、打印、导出为图片或者优化保存（状态栏上显示进度）。 */
 export interface RunningJob {
   readonly jobId: number;
   readonly kind: JobKind;
@@ -377,6 +380,15 @@ export interface SplitHost {
    * 显示。进度在 store 的 `runningJob`，取消用 {@link EditorHost.cancelJob}，做完了新文档自动打开。
    */
   start(documentId: string, pages: readonly number[], grid: SplitGrid): Promise<void>;
+}
+
+export interface ImposeHost {
+  /**
+   * 把这几页（页序号，按给的先后，可以重复）照 `layout`（长度 pt）拼到一张张大纸上、生成一份新文档：在任务进程里
+   * 做，编辑照常。拼的是改完的样子；开始不了时拒绝，原因可以直接显示。进度在 store 的 `runningJob`（数的是纸），取消用
+   * {@link EditorHost.cancelJob}，做完了新文档自动打开。
+   */
+  start(documentId: string, pages: readonly number[], layout: ImposeLayout): Promise<void>;
 }
 
 /**

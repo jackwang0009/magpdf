@@ -369,6 +369,7 @@ export function PagesPanel() {
     : null;
   const extractReason = unsupportedUnless(can.extract);
   const splitReason = unsupportedUnless(can.split);
+  const imposeReason = unsupportedUnless(can.impose);
   const recognizeReason = unsupportedUnless(can.recognize);
 
   return (
@@ -553,6 +554,22 @@ export function PagesPanel() {
                 // 右键时选中的就是这几页，命令按选中的页打开对话框
                 setMenu(null);
                 commands.run('page.split');
+              }}
+            />
+          ) : null}
+          {host?.impose ? (
+            <ContextMenuItem
+              label={
+                shownMenu.pages.length > 1
+                  ? format(t.pages.imposeSome, { n: shownMenu.pages.length })
+                  : t.pages.impose
+              }
+              disabled={imposeReason !== null}
+              title={commandTitle('page.impose', imposeReason)}
+              onSelect={() => {
+                // 右键时选中的就是这几页：选了不止一页时对话框默认拼这几页
+                setMenu(null);
+                commands.run('page.impose');
               }}
             />
           ) : null}

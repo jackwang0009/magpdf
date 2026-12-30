@@ -1,16 +1,16 @@
-//! 任务进程（方案 3.3、《接口协议》6.12）：按序号和按表格批量生成、按网格拆分、打印、导出为图片、优化保存这类
-//! 长任务交给引擎程序带 `--job` 起的另一个进程，不占编辑进程的 PDFium 线程，编辑照常。
+//! 任务进程（方案 3.3、《接口协议》6.12）：按序号和按表格批量生成、按网格拆分、拼版、打印、导出为图片、优化保存
+//! 这类长任务交给引擎程序带 `--job` 起的另一个进程，不占编辑进程的 PDFium 线程，编辑照常。
 //!
 //! 一次任务：
-//! 1. 批量生成、拆分：在草稿目录里占一个位置（结果是一份新的草稿文档，和新建的一样，没存过）；打印、导出图片、优化
-//!    保存的结果不是文档，在应用数据目录里占一个临时目录放快照（[`crate::printing`]、[`crate::export`]、
-//!    [`crate::optimize`]）；
+//! 1. 批量生成、拆分、拼版：在草稿目录里占一个位置（结果是一份新的草稿文档，和新建的一样，没存过）；打印、
+//!    导出图片、优化保存的结果不是文档，在应用数据目录里占一个临时目录放快照（[`crate::printing`]、
+//!    [`crate::export`]、[`crate::optimize`]）；
 //! 2. 请引擎把文档现在的样子（连同没保存的修改）写到同一个目录的 `source.pdf`：批量生成用 `batch.prepare`、
 //!    `batch.prepareTable`（再逐张检查一遍，通过了才写；按表格的另在旁边写一份要生成的行 `rows.json`，里面是客户
-//!    表格的内容，跟快照一样用完就删），拆分、打印、导出用 `page.extract`（只写要拆、要打、要导出的那几页），优化
-//!    保存用 `doc.writeCopy`（整份文档）；
+//!    表格的内容，跟快照一样用完就删），拆分、拼版、打印、导出用 `page.extract`（只写要拆、要拼、要打、要导出的
+//!    那几页），优化保存用 `doc.writeCopy`（整份文档）；
 //! 3. 起任务进程，从标准输入交给它一行任务；它按行报进度（[`JobLine`]），这里转成 `job.progress` 事件；
-//! 4. 做完了：批量生成、拆分打开结果，发 `job.done`（带 `document`）；打印、导出、优化保存只发 `job.done`
+//! 4. 做完了：批量生成、拆分、拼版打开结果，发 `job.done`（带 `document`）；打印、导出、优化保存只发 `job.done`
 //!    （`document` 是 null，`pages` 是送出去的页数、写出的张数、文档的页数；优化保存另带 `optimized`）。失败或取消发
 //!    `job.failed`。快照随后删掉。打印到文件的，任务进程报做完之后还要看到文件真的写出来了才发 `job.done`（带
 //!    `file`），打印服务把任务丢了的发 `job.failed`（[`crate::print_output`]）。
@@ -28,9 +28,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use magpdf_ipc::messages::{
-    BatchPrepareParams, BatchTableOptions, BatchTablePrepareParams, ErrorCode, JobDone, JobFailed,
-    JobKind, JobLine, JobProgress, JobSpec, OptimizeOutcome, PermissionNeed, RpcError,
-    SplitGridParams, event, method,
+    BatchPrepareParams, BatchTableOptions, BatchTablePrepareParams, ErrorCode, ImposeParams,
+    JobDone, JobFailed, JobKind, JobLine, JobProgress, JobSpec, OptimizeOutcome, PermissionNeed,
+    RpcError, SplitGridParams, event, method,
 };
 use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager};
@@ -38,11 +38,12 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::app::{ENGINE_EVENT, Shell};
 use crate::export::name_of;
 use crate::print_output::{Outcome, OutputFile};
+use crate::save_location::{document_stem, open_document};
 use crate::template_library::{DraftFile, JOB_DATA, JOB_SOURCE};
 
 /// 任务做完之后结果怎么处理。
 pub(crate) enum JobResult {
-    /// 结果是一份新的草稿文档（批量生成、拆分）：做完打开它，没做成就删掉。
+    /// 结果是一份新的草稿文档（批量生成、拆分、拼版）：做完打开它，没做成就删掉。
     Draft(DraftFile),
     /// 没有结果文件，做完只报送了几页（打印）。
     Pages {
@@ -366,6 +367,53 @@ pub(crate) async fn start_split_grid(
     )
 }
 
+/// 开始拼版（见本模块开头），返回任务编号；进度和结果走事件。版面不对时任务进程报 `job.failed`。结果叫
+/// “原名-拼版.pdf”。
+pub(crate) async fn start_impose(
+    app: AppHandle,
+    engine: PathBuf,
+    params: ImposeParams,
+) -> Result<u32, RpcError> {
+    if params.page_ids.is_empty() {
+        return Err(ErrorCode::InvalidArgument.error_with("pageIds 不能是空的"));
+    }
+    let shell = app.state::<Shell>();
+    shell.require(params.doc_id, &[PermissionNeed::Copy])?;
+    let title = open_document(&shell.docs(), params.doc_id)?.title.clone();
+    let draft = shell
+        .templates
+        .prepare_imposed_draft(&document_stem(&title))?;
+    let source = draft.path.with_file_name(JOB_SOURCE);
+    let extracted = shell
+        .supervisor
+        .request(
+            method::PAGE_EXTRACT,
+            json!({
+                "docId": params.doc_id,
+                "pageIds": params.page_ids,
+                "path": source.to_string_lossy(),
+            }),
+        )
+        .await;
+    if let Err(error) = extracted {
+        let _ = std::fs::remove_file(&source);
+        return Err(error);
+    }
+    let spec = JobSpec::Impose {
+        source: source.to_string_lossy().into_owned(),
+        output: draft.path.to_string_lossy().into_owned(),
+        layout: params.layout,
+    };
+    launch(
+        app,
+        &engine,
+        &spec,
+        JobResult::Draft(draft),
+        source,
+        JobKind::Impose,
+    )
+}
+
 /// 起任务进程，记下它，开始跟着它的输出。起不来时快照和打印的临时目录都删掉（草稿由 `result` 的析构删）。
 pub(crate) fn launch(
     app: AppHandle,
@@ -432,6 +480,7 @@ fn kind_name(kind: JobKind) -> &'static str {
     match kind {
         JobKind::BatchSerial | JobKind::BatchTable => "批量生成",
         JobKind::SplitGrid => "拆分",
+        JobKind::Impose => "拼版",
         JobKind::Print => "打印",
         JobKind::ExportImages => "导出图片",
         JobKind::Optimize => "优化保存",
@@ -495,7 +544,7 @@ async fn follow(
     }
 }
 
-/// 任务进程结束了：照它最后说的打开结果（批量生成、拆分），发 `job.done` 或 `job.failed`（打印、导出、优化保存没有
+/// 任务进程结束了：照它最后说的打开结果（批量生成、拆分、拼版），发 `job.done` 或 `job.failed`（打印、导出、优化保存没有
 /// 新文档，只报页数、张数、大小）。打印到文件的，看到文件写出来了才发 `job.done`。`ended` 是任务进程的最后一行和它
 /// 是不是正常退出。
 async fn settle(

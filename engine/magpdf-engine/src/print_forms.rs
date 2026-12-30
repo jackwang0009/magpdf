@@ -47,22 +47,40 @@ pub fn flatten(
     if pages.is_empty() {
         return Ok(None);
     }
-    {
-        let forms = FormEnvironment::new(document)?;
-        for &index in &pages {
-            forms.generate_appearances(&document.load_page(index)?);
-        }
-    }
-    for index in pages {
-        let page = document.load_page(index)?;
-        if annotations == PrintAnnotations::FormsOnly {
-            keep_only_forms(&page)?;
-        } else {
-            add_missing_appearances(&page)?;
-        }
-        page.flatten_for_print()?;
-    }
+    flatten_pages(document, &pages, annotations == PrintAnnotations::FormsOnly)
+        .map_err(|(_, error)| error)?;
     Ok(Some(document.save_to_vec(SaveFlags::NO_INCREMENTAL)?))
+}
+
+/// 把 `document` 里 `pages` 这几页的批注和表单域照打印的样子画进页面内容，页面上的批注随之去掉：没有外观流的表单域
+/// 先按值生成，没有外观流的高亮这些照画布上的样子补一个，再压平。`forms_only` 时先删掉页面原来的内容和表单域以外的
+/// 批注。做不成时返回是哪一页（从 0 数）。打印和拼版（[`crate::impose`]）共用。
+pub(crate) fn flatten_pages(
+    document: &Document<'_>,
+    pages: &[usize],
+    forms_only: bool,
+) -> std::result::Result<(), (usize, pdfium_sys::Error)> {
+    let Some(&first) = pages.first() else {
+        return Ok(());
+    };
+    {
+        let forms = FormEnvironment::new(document).map_err(|error| (first, error))?;
+        for &index in pages {
+            let page = document.load_page(index).map_err(|error| (index, error))?;
+            forms.generate_appearances(&page);
+        }
+    }
+    for &index in pages {
+        let failed = |error| (index, error);
+        let page = document.load_page(index).map_err(failed)?;
+        if forms_only {
+            keep_only_forms(&page).map_err(failed)?;
+        } else {
+            add_missing_appearances(&page).map_err(failed)?;
+        }
+        page.flatten_for_print().map_err(failed)?;
+    }
+    Ok(())
 }
 
 /// 屏幕上画表单域用的一层：`source` 第 `page` 页上要显示的表单域（`/F` 里没有 `Hidden`、`NoView`，不看 `Print`）画进

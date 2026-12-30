@@ -373,10 +373,11 @@ describe('提示条和密码框', () => {
   });
 });
 
-/** 导出、拆分、批量生成的主进程命令：只要对话框开得出来。 */
+/** 导出、拆分、拼版、批量生成的主进程命令：只要对话框开得出来。 */
 const JOBS: Partial<EngineSessionOptions> = {
   exportImages: () => Promise.resolve(null),
   startSplit: () => Promise.resolve(1),
+  startImpose: () => Promise.resolve(1),
   startBatch: () => Promise.resolve(1),
   cancelJob: () => Promise.resolve(),
 };
@@ -399,6 +400,7 @@ describe('要权限的动作：先弹密码框，输对了接着做', () => {
   it.each([
     ['导出为图片', t.menu.file, t.menuItems.exportImages, '.mg-export-dialog'],
     ['按网格拆分', t.menu.page, t.menuItems.splitPages, '.mg-split-dialog'],
+    ['拼版', t.menu.page, t.menuItems.impose, '.mg-impose-dialog'],
     ['批量生成', t.menu.file, t.menuItems.batch, '.mg-batch-dialog'],
   ])('不许复制时%s：菜单里不灰，输对了开对话框', async (_name, menu, item, opened) => {
     await mount(NO_COPY, JOBS);
