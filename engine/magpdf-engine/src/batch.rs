@@ -24,6 +24,7 @@ use magpdf_components::params::{self, MAX_BATCH};
 use magpdf_components::template::{self, TemplateError, Vars};
 use magpdf_content::PdfDocument;
 use magpdf_content::pdf::encode_flate;
+use magpdf_content::pdf::layer_carry::{self, LayerCarryError};
 use magpdf_content::pdf::noprint::{self, NoPrintError};
 use magpdf_content::pdf::object::{PdfObject, PdfStreamRef};
 use magpdf_content::pdf::overlay::{MARK, OverlayLayerError, ROLE, register};
@@ -90,6 +91,9 @@ pub enum BatchError {
     /// 套打底图的图层没能登记进结果（[`register`]），说明是给开发看的。
     #[error("套打图层写不进文件：{0}")]
     Layers(#[from] OverlayLayerError),
+    /// 模板的图层设置没能带进结果（[`layer_carry`]）。
+    #[error("模板的图层设置带不进结果：{0}")]
+    Carry(#[from] LayerCarryError),
     /// 设为不打印的内容没能包进结果的图层（[`noprint`]），说明是给开发看的。
     #[error("不打印的设置写不进文件：{0}")]
     NoPrint(#[from] NoPrintError),
@@ -495,6 +499,16 @@ fn generate_labels(
     // 内容组借页面资源、坏页要先补好（见 [`crate::prepare`]）；底图那一份用补好的同一份字节
     let src = crate::prepare::load(lib, std::sync::Arc::new(source), None)?;
     let source = src.shared_bytes().unwrap_or_default();
+    // 做固定内容的 Form、导入页面只复制页面引用得到的对象，模板图层默认开关这些设置要另外带过去：有图层的给每个
+    // 组记上号再打开
+    let marked = layer_carry::mark(&source)?;
+    let (src, source) = match &marked {
+        Some(marked) => (
+            Document::load_shared(lib, std::sync::Arc::clone(marked), None)?,
+            std::sync::Arc::clone(marked),
+        ),
+        None => (src, source),
+    };
     // 模板里有不打印的内容时，结果照样套上图层
     let hides = noprint::mentioned(&source);
     let out = Document::create(lib)?;
@@ -644,8 +658,11 @@ fn generate_labels(
         let pages: Vec<usize> = (0..chunk.page_count()).collect();
         out.import_pages(stamped.as_ref().unwrap_or(&chunk), &pages)?;
     }
-    let bytes = out.save_to_vec(SaveFlags::NO_INCREMENTAL)?;
+    let mut bytes = out.save_to_vec(SaveFlags::NO_INCREMENTAL)?;
     let pages = out.page_count();
+    if let Some(marked) = &marked {
+        bytes = layer_carry::restore(bytes, marked)?;
+    }
     // 导入页面不带文档目录里的图层登记，套打底图、不打印的内容要补上
     let bytes = register(&bytes)?.unwrap_or(bytes);
     let bytes = crate::save::hide_in_new(bytes, pages, hides)?;
@@ -816,6 +833,63 @@ mod tests {
 
     fn batch(total: u32, start: u64, step: u64) -> SerialBatch {
         SerialBatch { total, start, step }
+    }
+
+    /// 模板里默认关着的图层画一个黑方块，图层外面画一个红方块。
+    fn layered_template() -> Vec<u8> {
+        let content = "/OC /L BDC 0 g 20 20 50 50 re f EMC 1 0 0 rg 100 20 50 50 re f";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R] /D << /OFF [5 0 R] >> \
+             >> >>"
+                .to_owned(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 283 200] /Contents 4 0 R /Resources \
+             << /Properties << /L 5 0 R >> >> >>"
+                .to_owned(),
+            format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            ),
+            "<< /Type /OCG /Name (hidden) >>".to_owned(),
+        ];
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (index, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", index + 1).as_bytes());
+        }
+        let xref = out.len();
+        out.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+        for offset in offsets {
+            out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        );
+        out
+    }
+
+    /// 模板里默认关着的图层，每一张照样关着；分批导入的几份图层并成一个。
+    #[test]
+    fn layers_hidden_in_the_template_stay_hidden_on_every_label() {
+        with_template(|lib, _| {
+            let total = u32::try_from(PAGES_PER_CHUNK).unwrap() + 1;
+            let made = generate(lib, layered_template(), batch(total, 1, 1), |_, _| true).unwrap();
+            let out = Document::load_bytes(lib, made.bytes.clone(), None).unwrap();
+            for index in [0, PAGES_PER_CHUNK] {
+                let page = out.page(index).unwrap();
+                let bitmap = page.render(Default::default()).unwrap();
+                assert_eq!(bitmap.pixel(45, 155), [255, 255, 255, 255], "第 {index} 页");
+                assert_eq!(bitmap.pixel(125, 155), [0, 0, 255, 255], "第 {index} 页");
+            }
+            let pdf = PdfDocument::load(made.bytes).unwrap();
+            let properties = pdf.root().unwrap().get(b"OCProperties").cloned().unwrap();
+            let properties = pdf.resolve(Some(&properties)).unwrap();
+            let groups = pdf
+                .resolve(properties.as_dict().unwrap().get(b"OCGs"))
+                .unwrap();
+            assert_eq!(groups.as_array().map(<[_]>::len), Some(1));
+        });
     }
 
     #[test]

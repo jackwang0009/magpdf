@@ -13,6 +13,7 @@
 //!   空白带（只有一格）时不算数。
 //! - 拆分在任务进程里跑（方案 3.3），读的是编辑进程写出来的这几页（`page.extract`），结果是一份新文档。
 
+use magpdf_content::pdf::layer_carry::{self, LayerCarryError};
 use magpdf_content::pdf::noprint::NoPrintError;
 use magpdf_content::pdf::overlay::{OverlayLayerError, register};
 use pdfium_sys::{Document, Library, Matrix, Page, RenderOptions, SaveFlags};
@@ -67,6 +68,9 @@ pub enum SplitError {
     /// 套打底图的图层没能登记进结果（[`register`]），说明是给开发看的。
     #[error("套打图层写不进文件：{0}")]
     Layers(#[from] OverlayLayerError),
+    /// 原文档的图层设置没能带进结果（[`layer_carry`]）。
+    #[error("原文件的图层设置带不进结果：{0}")]
+    Carry(#[from] LayerCarryError),
     /// 设为不打印的内容没能包进结果的图层（[`magpdf_content::pdf::noprint`]），说明是给开发看的。
     #[error("不打印的设置写不进文件：{0}")]
     NoPrint(#[from] NoPrintError),
@@ -150,7 +154,15 @@ pub fn split(
     mut progress: impl FnMut(usize, usize) -> bool,
 ) -> Result<Split, SplitError> {
     grid.validate()?;
-    let src = crate::prepare::load(lib, std::sync::Arc::new(source), None)?;
+    let mut src = crate::prepare::load(lib, std::sync::Arc::new(source), None)?;
+    // 做小页、拼页只复制页面引用得到的对象，原文档图层默认开关这些设置要另外带过去：有图层的给每个组记上号再打开
+    let marked = match src.shared_bytes() {
+        Some(bytes) => layer_carry::mark(&bytes)?,
+        None => None,
+    };
+    if let Some(marked) = &marked {
+        src = Document::load_shared(lib, std::sync::Arc::clone(marked), None)?;
+    }
     let mut plans = Vec::with_capacity(src.page_count());
     for index in 0..src.page_count() {
         let page = src.page(index)?;
@@ -208,8 +220,11 @@ pub fn split(
             fit_to_labels(lib, &cells_doc, width, height, |done| progress(done, total))?
         }
     };
-    let bytes = out.save_to_vec(SaveFlags::NO_INCREMENTAL)?;
+    let mut bytes = out.save_to_vec(SaveFlags::NO_INCREMENTAL)?;
     let pages = out.page_count();
+    if let Some(marked) = &marked {
+        bytes = layer_carry::restore(bytes, marked)?;
+    }
     // 拼页、导入页面不带文档目录里的图层登记，套打底图、不打印的内容要补上
     let bytes = register(&bytes)?.unwrap_or(bytes);
     let bytes = crate::save::hide_in_new(bytes, pages, false)?;
@@ -618,6 +633,58 @@ mod tests {
                 six < one * 2,
                 "标签 {label:?}：1 张 {one} 字节，6 张 {six} 字节"
             );
+        }
+    }
+
+    /// 一页 200×300：左上格里默认关着的图层画一个黑方块、图层外面画一个红方块。
+    fn layered() -> Vec<u8> {
+        let content = "/OC /L BDC 0 g 20 200 50 50 re f EMC 1 0 0 rg 20 160 30 30 re f";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R] /D << /OFF [5 0 R] >> \
+             >> >>"
+                .to_owned(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Contents 4 0 R /Resources \
+             << /Properties << /L 5 0 R >> >> >>"
+                .to_owned(),
+            format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            ),
+            "<< /Type /OCG /Name (hidden) >>".to_owned(),
+        ];
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (index, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", index + 1).as_bytes());
+        }
+        let xref = out.len();
+        out.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+        for offset in offsets {
+            out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn layers_hidden_in_the_source_stay_hidden_on_the_labels() {
+        let _guard = pdfium_lock::lock();
+        let lib = Library::init().expect("PDFium");
+        // 不选标签尺寸时格子就是页；选了的经过拼页
+        for label in [None, Some((100.0, 150.0))] {
+            let grid = Grid {
+                cols: 2,
+                rows: 2,
+                margins: Margins::default(),
+                label,
+            };
+            let pages = split_pages(&lib, layered(), grid);
+            assert_eq!(pages[0].2.pixel(45, 75), WHITE, "标签 {label:?}");
+            assert_eq!(pages[0].2.pixel(35, 125), RED, "标签 {label:?}");
         }
     }
 

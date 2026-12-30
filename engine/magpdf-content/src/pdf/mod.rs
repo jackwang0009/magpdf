@@ -15,6 +15,7 @@ pub mod closure;
 mod crypt;
 pub mod facts;
 pub(crate) mod filter;
+pub mod layer_carry;
 pub mod lexer;
 pub mod noprint;
 pub mod object;

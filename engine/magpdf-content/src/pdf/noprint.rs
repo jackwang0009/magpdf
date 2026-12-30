@@ -125,7 +125,7 @@ pub fn shown_in_print(bytes: &[u8]) -> Option<Vec<u8>> {
     writer.finish().ok()
 }
 
-fn is_group(pdf: &PdfDocument, dict: &PdfDict) -> bool {
+pub(super) fn is_group(pdf: &PdfDocument, dict: &PdfDict) -> bool {
     dict.get(GROUP.as_bytes()).is_some()
         && pdf
             .resolve(dict.get(b"Type"))

@@ -282,7 +282,7 @@ fn backdrop_groups(doc: &PdfDocument) -> BTreeSet<u32> {
     found
 }
 
-fn is_backdrop_group(doc: &PdfDocument, object: &PdfObject) -> bool {
+pub(super) fn is_backdrop_group(doc: &PdfDocument, object: &PdfObject) -> bool {
     let PdfObject::Dict(dict) = object else {
         return false;
     };

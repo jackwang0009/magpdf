@@ -21,6 +21,7 @@ use magpdf_content::PdfDocument;
 use magpdf_content::map::map_page;
 use magpdf_content::map::ops::{OpParams, compare_pages};
 use magpdf_content::pdf::annots::AnnotsError;
+use magpdf_content::pdf::layer_carry::{self, LayerCarryError};
 use magpdf_content::pdf::noprint::NoPrintError;
 use magpdf_content::pdf::object::{PdfObject, PdfStreamRef};
 use magpdf_content::pdf::ocg::reveal_view_layers;
@@ -215,6 +216,9 @@ pub enum EditError {
     /// 套打底图的图层没能登记进提取出的文件（[`magpdf_content::pdf::overlay::register`]），说明是给开发看的。
     #[error("套打图层写不进文件：{0}")]
     Layers(#[from] OverlayLayerError),
+    /// 别的软件做的图层的开关没能照抄进提取出的文件（[`magpdf_content::pdf::layer_carry`]）。
+    #[error("原文件的图层设置带不进结果：{0}")]
+    Carry(#[from] LayerCarryError),
     /// 设为不打印的内容没能包进提取出的文件里的图层（[`magpdf_content::pdf::noprint`]），说明是给开发看的。
     #[error("不打印的设置写不进文件：{0}")]
     NoPrint(#[from] NoPrintError),
@@ -896,7 +900,8 @@ impl<'lib> Session<'lib> {
     pub fn from_document(lib: &'lib Library, doc: Document<'lib>) -> Self {
         let (doc, mut source) = crate::prepare::prepare(lib, doc);
         if source.catalog.is_none() && doc.is_encrypted() {
-            (source.catalog, source.pdfa) = crate::prepare::decrypted_catalog(&doc);
+            (source.catalog, source.pdfa, source.foreign_layers) =
+                crate::prepare::decrypted_catalog(&doc);
         }
         let file_pages = doc.page_count();
         Self {
@@ -2122,10 +2127,13 @@ impl<'lib> Session<'lib> {
     }
 
     /// 把这几页（PDFium 的页序号，按给的先后）另存成一份新的 PDF（《接口协议》6.2 `page.extract`），返回它的字节。
-    /// 不是修改：文档、撤销记录都不变。页面是现在的样子（改过的内容流随改随生成），连同继承来的属性一起复制。
-    /// 页要都在文档里（调用方查过）。
+    /// 不是修改：文档、撤销记录都不变。页面是现在的样子（改过的内容流随改随生成），连同继承来的属性一起复制，
+    /// 别的软件做的图层照原来的开关带过去（见 `layered_copy`）。页要都在文档里（调用方查过）。
     pub fn extract_pages(&self, pages: &[usize]) -> Result<Vec<u8>> {
-        self.pages_from(&self.doc, pages)
+        match self.layered_copy()? {
+            Some((copy, marked)) => self.pages_from(&copy, Some(&marked), pages),
+            None => self.pages_from(&self.doc, None, pages),
+        }
     }
 
     /// 同 [`Self::extract_pages`]，给打印用（打印副本里的表单域由 [`crate::print_forms`] 画进页面）。页面上有没有
@@ -2145,8 +2153,13 @@ impl<'lib> Session<'lib> {
         if !wanted {
             return self.extract_pages(pages);
         }
-        let copy = self.with_appearances(pages)?;
-        self.pages_from(&copy, pages)
+        // 只存一遍整份：要带图层时就在记了号的那一份上按值生成
+        let (copy, marked) = match self.layered_copy()? {
+            Some((copy, marked)) => (copy, Some(marked)),
+            None => (self.full_copy()?, None),
+        };
+        generate_appearances(&copy, pages)?;
+        self.pages_from(&copy, marked.as_ref(), pages)
     }
 
     /// 屏幕上画表单域用的一层：第 `page` 页（PDFium 的页序号）上要显示的表单域画进一份只有这一页的文件里，页面尺寸、
@@ -2184,24 +2197,50 @@ impl<'lib> Session<'lib> {
 
     /// 整份文档的一份副本，这几页上没有外观流的表单域按域的值生成好了（要求重画时全部重画）。打开着的文档不动。
     fn with_appearances(&self, pages: &[usize]) -> Result<Document<'lib>> {
-        let bytes = self.doc.save_to_vec(SaveFlags::REMOVE_SECURITY)?;
-        let copy = Document::load_bytes(self.lib, bytes, None).map_err(EditError::Source)?;
-        {
-            let forms = FormEnvironment::new(&copy)?;
-            for &page in pages {
-                forms.generate_appearances(&copy.load_page(page)?);
-            }
-        }
+        let copy = self.full_copy()?;
+        generate_appearances(&copy, pages)?;
         Ok(copy)
     }
 
-    /// 把 `source`（这份文档，或者它的一份副本）的这几页另存成新的一份。
-    fn pages_from(&self, source: &Document<'_>, pages: &[usize]) -> Result<Vec<u8>> {
+    /// 整份文档的一份副本（去掉加密）。
+    fn full_copy(&self) -> Result<Document<'lib>> {
+        let bytes = self.doc.save_to_vec(SaveFlags::REMOVE_SECURITY)?;
+        Document::load_bytes(self.lib, bytes, None).map_err(EditError::Source)
+    }
+
+    /// 导页面只复制页面引用得到的对象，文档目录里记着的图层开关（默认关着、只在屏幕上显示、只打印）带不过去。
+    /// 有别的软件做的图层时，从整份文档的一份记了号的副本里取页（见 [`layer_carry`]），返回副本和记了号的字节；
+    /// 没有时是 `None`，直接从打开着的文档取。
+    fn layered_copy(&self) -> Result<Option<(Document<'lib>, Arc<Vec<u8>>)>> {
+        if !self.source.foreign_layers {
+            return Ok(None);
+        }
+        let bytes = Arc::new(self.doc.save_to_vec(SaveFlags::REMOVE_SECURITY)?);
+        let Some(marked) = layer_carry::mark(&bytes)? else {
+            return Ok(None);
+        };
+        let copy = Document::load_shared(self.lib, Arc::clone(&marked), None)?;
+        Ok(Some((copy, marked)))
+    }
+
+    /// 把 `source`（这份文档，或者它的一份副本）的这几页另存成新的一份。`marked`：`source` 是照这些字节打开的记了号
+    /// 的副本时，把图层设置照抄进新的一份。
+    fn pages_from(
+        &self,
+        source: &Document<'_>,
+        marked: Option<&Arc<Vec<u8>>>,
+        pages: &[usize],
+    ) -> Result<Vec<u8>> {
         let out = Document::create(self.lib)?;
         for &page in pages {
             out.import_page(source, page)?;
         }
-        let bytes = Arc::new(out.save_to_vec(SaveFlags::NO_INCREMENTAL)?);
+        let mut bytes = out.save_to_vec(SaveFlags::NO_INCREMENTAL)?;
+        // 要在登记我们自己的图层之前照抄：下面认得照抄过来的组，不会重复登记
+        if let Some(marked) = marked {
+            bytes = layer_carry::restore(bytes, marked)?;
+        }
+        let bytes = Arc::new(bytes);
         // 和存盘一样：改过内容的页里，生成器删掉的图形状态名字补回去
         let touched = self.touched_pages();
         let changed = (0..pages.len())
@@ -4154,8 +4193,20 @@ fn skipped_when_picking(
     false
 }
 
+/// 这几页上没有外观流的表单域按域的值生成好（文档要求重画时全部重画）。
+fn generate_appearances(doc: &Document<'_>, pages: &[usize]) -> Result<()> {
+    let forms = FormEnvironment::new(doc)?;
+    for &page in pages {
+        forms.generate_appearances(&doc.load_page(page)?);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod clip_tests;
+
+#[cfg(test)]
+mod layer_tests;
 
 #[cfg(test)]
 mod tests {

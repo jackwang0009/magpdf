@@ -2928,7 +2928,10 @@ fn map_engine_error(e: EngineError) -> RpcError {
             ErrorCode::InvalidArgument
         }
         EngineError::Batch(
-            BatchError::Pdfium(_) | BatchError::Layers(_) | BatchError::NoPrint(_),
+            BatchError::Pdfium(_)
+            | BatchError::Layers(_)
+            | BatchError::Carry(_)
+            | BatchError::NoPrint(_),
         ) => ErrorCode::Internal,
         EngineError::Overlay(overlay) => overlay_error_code(overlay),
         EngineError::VersionConflict { .. } => ErrorCode::VersionConflict,
@@ -2995,6 +2998,7 @@ fn edit_error_code(error: &EditError) -> ErrorCode {
         EditError::Pdfium(_)
         | EditError::NoFill
         | EditError::Layers(_)
+        | EditError::Carry(_)
         | EditError::NoPrint(_)
         | EditError::Annots(_) => ErrorCode::Internal,
     }

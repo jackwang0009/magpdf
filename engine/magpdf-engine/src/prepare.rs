@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use magpdf_content::PdfDocument;
 use magpdf_content::pdf::facts::{self, CatalogFacts};
+use magpdf_content::pdf::layer_carry;
 use magpdf_content::pdf::pages::{PageInfo, mistyped_pages, walk_pages};
 use magpdf_content::pdf::repair::{self, Record};
 use magpdf_content::pdf::{IncrementalWriter, PdfObject};
@@ -46,6 +47,9 @@ pub(crate) struct Source {
     pub(crate) catalog: Option<CatalogFacts>,
     /// 有图像、内容组自己带着 `/OC`（取对象的图层名要解内容流，见 [`crate::edit`] 的 `layers`）。
     pub(crate) layered_xobjects: bool,
+    /// 目录里登记着别的软件做的图层：取页时它们的开关要跟过去（[`layer_carry`]）。看不出来时（读写层读不了）当作
+    /// 有，取页时再看。
+    pub(crate) foreign_layers: bool,
     /// 文件声明的 PDF/A 级别（[`crate::pdfa`]）。加了密的同 `catalog`，打开编辑时另看。
     pub(crate) pdfa: Option<String>,
 }
@@ -138,15 +142,19 @@ pub(crate) fn prepare<'lib>(lib: &'lib Library, doc: Document<'lib>) -> (Documen
         borrowing,
         catalog,
         layered_xobjects,
+        foreign_layers,
         pdfa,
     }) = scanned
     else {
         source.check_each = true;
         source.read_only = broken;
+        source.foreign_layers = true;
         return (doc, source);
     };
     source.catalog = catalog.filter(|_| !encrypted);
     source.layered_xobjects = layered_xobjects;
+    // 加了密的字符串是密文，认不出套打底图的图层：打开编辑时另看
+    source.foreign_layers = foreign_layers || encrypted;
     source.pdfa = pdfa.filter(|_| !encrypted);
     if encrypted {
         source.check_each = borrowing;
@@ -192,6 +200,7 @@ struct Scanned {
     borrowing: bool,
     catalog: Option<CatalogFacts>,
     layered_xobjects: bool,
+    foreign_layers: bool,
     pdfa: Option<String>,
 }
 
@@ -203,20 +212,28 @@ fn scan(bytes: &Arc<Vec<u8>>) -> Option<Scanned> {
         borrowing: repair::may_borrow(&pdf),
         catalog: facts::catalog_facts(&pdf),
         layered_xobjects: facts::has_layered_xobjects(&pdf),
+        foreign_layers: layer_carry::has_foreign_layers(&pdf),
         pdfa: crate::pdfa::level(&pdf),
     })
 }
 
-/// 加了密的读写层解不开：让 PDFium 去掉加密存一份（只在内存里）再看目录和 PDF/A 的声明。
-pub(crate) fn decrypted_catalog(doc: &Document<'_>) -> (Option<CatalogFacts>, Option<String>) {
+/// 加了密的读写层解不开：让 PDFium 去掉加密存一份（只在内存里）再看目录、PDF/A 的声明和有没有别人的图层
+///（看不了时当作有）。
+pub(crate) fn decrypted_catalog(
+    doc: &Document<'_>,
+) -> (Option<CatalogFacts>, Option<String>, bool) {
     let Some(pdf) = doc
         .save_to_vec(SaveFlags::REMOVE_SECURITY)
         .ok()
         .and_then(|bytes| PdfDocument::load(bytes).ok())
     else {
-        return (None, None);
+        return (None, None, true);
     };
-    (facts::catalog_facts(&pdf), crate::pdfa::level(&pdf))
+    (
+        facts::catalog_facts(&pdf),
+        crate::pdfa::level(&pdf),
+        layer_carry::has_foreign_layers(&pdf),
+    )
 }
 
 fn still_mistyped(patched: &Document<'_>) -> bool {
