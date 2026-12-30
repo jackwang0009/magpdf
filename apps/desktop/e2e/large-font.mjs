@@ -408,7 +408,10 @@ async function checkPagesKeepPlace() {
   }
 }
 
-/** 这里多看几处：字体下拉（虚拟列表的行高跟着字号）、打印对话框展开“高级”和套打校准、查找条、拼版对话框。 */
+/**
+ * 这里多看几处：字体下拉（虚拟列表的行高跟着字号）、打印对话框展开“高级”和套打校准、每张纸打多页时的打印对话框、
+ * 查找条、拼版对话框。
+ */
 async function moreScreens(page, { visit, state }) {
   await visit(
     '字体下拉',
@@ -425,6 +428,14 @@ async function moreScreens(page, { visit, state }) {
   await visit('打印-高级', async () => {
     await runMenu(page, '文件', '打印…');
     await page.locator('.mg-print-advanced-toggle').click();
+    await sleep(1000);
+  });
+  // 选了每张纸 4 页：缩放那一行换成“顺序”和边框。默认打印机是标签打印机的话没有“每张纸”，换成打到 PDF 的
+  await visit('打印-多页', async () => {
+    await runMenu(page, '文件', '打印…');
+    const dialog = page.locator('.mg-print-dialog');
+    await dialog.locator('select').first().selectOption('Microsoft Print to PDF');
+    await dialog.getByLabel('每张纸', { exact: true }).selectOption('4');
     await sleep(1000);
   });
   // 查找条：输入以后有计数

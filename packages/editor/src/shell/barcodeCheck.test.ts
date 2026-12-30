@@ -10,16 +10,21 @@ import { format, t } from '../i18n';
 import {
   AUTO_CHECK_MAX_PAGES,
   SHOWN_TEXT_CHARS,
+  barcodeIds,
   checkHeadline,
   checkSignature,
+  checkUnits,
   confirmMessage,
   describeIssues,
   issueLabel,
   pageText,
+  positionOfIssue,
   problemText,
   problemsText,
+  sheetMarks,
   shortText,
   startBarcodeCheck,
+  startUnitCheck,
   summarizeChecks,
   symbologyName,
   uniquePages,
@@ -631,5 +636,191 @@ describe('条码检查：什么时候要重新查', () => {
 
   it('要打的页里重复的页不影响指纹（只查一次）', () => {
     expect(checkSignature(settings, [0, 1, 1, 0, 2])).toBe(checkSignature(settings, [0, 1, 2]));
+  });
+
+  const four: PrintSettings = {
+    ...settings,
+    scale: { mode: 'fit' },
+    perSheet: { pages: 4, order: 'across', borders: false },
+  };
+
+  it('每张几页、顺序变了指纹就变；边框不算（不改页面放在哪里）', () => {
+    const pages = [0, 1, 2, 3, 4];
+    const base = checkSignature(four, pages);
+    const perSheet = four.perSheet!;
+    expect(checkSignature({ ...four, perSheet: { ...perSheet, pages: 2 } }, pages)).not.toBe(base);
+    expect(checkSignature({ ...four, perSheet: { ...perSheet, order: 'down' } }, pages)).not.toBe(
+      base,
+    );
+    expect(checkSignature(settings, pages)).not.toBe(base);
+    expect(checkSignature({ ...four, perSheet: { ...perSheet, borders: true } }, pages)).toBe(base);
+  });
+
+  it('多页时第几格跟着打印顺序：同样的页换了位置、换了第一页，指纹就变', () => {
+    const base = checkSignature(four, [0, 1, 2, 3]);
+    expect(checkSignature(four, [1, 0, 2, 3])).not.toBe(base);
+    expect(checkSignature(four, [0, 1, 2])).not.toBe(base);
+    // 一页多放一次：多了一个（页，第几格）
+    expect(checkSignature(four, [0, 1, 2, 3, 0, 1])).toBe(base);
+    expect(checkSignature(four, [0, 1, 2, 3, 1, 0])).not.toBe(base);
+  });
+});
+
+describe('条码检查：每张纸打印多页', () => {
+  const four = (page: number) => ({ page, slot: 0 });
+
+  it('要查的单位是（页，第几格）：第 i 个放第 i mod 每张几页 格，同一页同一格只查一次', () => {
+    expect(checkUnits([0, 1, 1, 0], 1)).toEqual([four(0), four(1)]);
+    expect(checkUnits([0, 1, 2, 3, 4, 5], 4)).toEqual([
+      { page: 0, slot: 0 },
+      { page: 1, slot: 1 },
+      { page: 2, slot: 2 },
+      { page: 3, slot: 3 },
+      { page: 4, slot: 0 },
+      { page: 5, slot: 1 },
+    ]);
+    // 一页打四次：四格各查一次；第五次又回到第 1 格，不用再查
+    expect(checkUnits([7, 7, 7, 7, 7], 4)).toEqual([
+      { page: 7, slot: 0 },
+      { page: 7, slot: 1 },
+      { page: 7, slot: 2 },
+      { page: 7, slot: 3 },
+    ]);
+  });
+
+  it('一个单位一个单位地查；进度按页数，一页的格子都查完才算查完', async () => {
+    const asked: string[] = [];
+    const progress: CheckProgress[] = [];
+    const run = startUnitCheck(
+      checkUnits([3, 3, 5], 2),
+      ({ page, slot }) => {
+        asked.push(`${page}/${slot}`);
+        return Promise.resolve(found(barcode()));
+      },
+      (value) => progress.push(value),
+    );
+    expect(run.total).toBe(2);
+    await run.settled;
+    expect(asked).toEqual(['3/0', '3/1', '5/0']);
+    expect(progress.map((value) => [value.done, value.total])).toEqual([
+      [0, 2],
+      [1, 2],
+      [2, 2],
+    ]);
+    // 第几格是 0 时不写
+    expect(progress.at(-1)!.results.map((result) => result.slot)).toEqual([
+      undefined,
+      1,
+      undefined,
+    ]);
+  });
+
+  it('暂停之后接着查：查过的单位不重来，别的单位的结果丢掉', async () => {
+    const asked: string[] = [];
+    const progress: CheckProgress[] = [];
+    const run = startUnitCheck(
+      checkUnits([1, 1, 2], 4),
+      ({ page, slot }) => {
+        asked.push(`${page}/${slot}`);
+        return Promise.resolve(found());
+      },
+      (value) => progress.push(value),
+      [
+        { ok: true, page: 1, slot: 1, barcodes: [], placeholders: [] },
+        { ok: true, page: 9, barcodes: [], placeholders: [] },
+      ],
+    );
+    await run.settled;
+    expect(asked).toEqual(['1/0', '2/2']);
+    const last = progress.at(-1)!;
+    expect(last.done).toBe(2);
+    expect(last.results.map((result) => `${result.page}/${result.slot ?? 0}`)).toEqual([
+      '1/1',
+      '1/0',
+      '2/2',
+    ]);
+  });
+
+  it('同一页放在几格里：清单里同一个条码只列一条，问题合起来，数也只数一次', () => {
+    const first = barcode({ text: 'A', rect: [0, 0, 10, 10] });
+    const second = barcode({ text: 'A', rect: [100, 0, 110, 10], problems: [CUT] });
+    const third = barcode({ text: 'A', rect: [200, 0, 210, 10], problems: [UNREADABLE] });
+    const summary = summaryOf(
+      ok(0, first, barcode({ text: 'B' })),
+      { ...ok(0, second, barcode({ text: 'B' })), slot: 1 },
+      { ...ok(0, third, barcode({ text: 'B' })), slot: 2 },
+    );
+    expect(summary).toMatchObject({ barcodes: 2, problems: 1 });
+    expect(summary.issues).toHaveLength(1);
+    const [issue] = summary.issues;
+    expect(issue!.kind === 'barcode' && issue!.barcode.problems).toEqual([UNREADABLE, CUT]);
+    // 位置取第一个有问题的那一格
+    expect(issue!.kind === 'barcode' && issue!.barcode.rect).toEqual(second.rect);
+  });
+
+  it('一页上两个一样的条码认得出是两个', () => {
+    const twice = [barcode({ text: 'A' }), barcode({ text: 'A' }), barcode({ text: 'B' })];
+    const ids = barcodeIds(twice);
+    expect(new Set(ids).size).toBe(3);
+    const summary = summaryOf(
+      ok(0, barcode({ text: 'A', problems: [CUT] }), barcode({ text: 'A' })),
+      { ...ok(0, barcode({ text: 'A' }), barcode({ text: 'A', problems: [SMALL] })), slot: 1 },
+    );
+    expect(summary).toMatchObject({ barcodes: 2, problems: 2 });
+    expect(
+      summary.issues.map((issue) => issue.kind === 'barcode' && issue.barcode.problems),
+    ).toEqual([[CUT], [SMALL]]);
+  });
+
+  it('模板页、没检查成的页按页算，各格的结果不重复列', () => {
+    const summary = summaryOf(
+      templatePage(0, ['箱号']),
+      { ...templatePage(0, ['箱号']), slot: 1 },
+      failed(1, '引擎忙'),
+      { ...failed(1, '引擎忙'), slot: 2 },
+    );
+    expect(summary).toMatchObject({ templatePages: 1, failedPages: 1 });
+    expect(summary.issues.map((issue) => [issue.kind, issue.page])).toEqual([
+      ['template', 0],
+      ['failed', 1],
+    ]);
+  });
+
+  it('点清单翻到哪里：这一页确实有这个问题的第一个位置；找不到时是它第一次出现的位置', () => {
+    const bad = barcode({ text: 'A', problems: [CUT] });
+    const good = barcode({ text: 'A' });
+    const results: PageCheck[] = [ok(4, good), { ...ok(4, bad), slot: 1 }, ok(2)];
+    const [issue] = summaryOf(...results).issues;
+    // 打印顺序 2、4、4：第 4 页放在第 1 格（打印顺序里第 2 个）时被切
+    expect(positionOfIssue(issue!, [2, 4, 4], 2, results)).toBe(1);
+    // 一页一张：就是它第一次出现的地方
+    expect(positionOfIssue(issue!, [2, 4, 4], 1, [ok(4, bad)])).toBe(1);
+    expect(positionOfIssue(issue!, [2, 4], 2, [])).toBe(1);
+    expect(positionOfIssue(issue!, [2], 2, results)).toBe(-1);
+    const failure = summaryOf({ ...failed(2, 'x'), slot: 1 }).issues[0]!;
+    expect(positionOfIssue(failure, [2, 2], 2, [ok(2), { ...failed(2, 'x'), slot: 1 }])).toBe(1);
+  });
+
+  it('框跟着格子走：第 j 格上的页用它放在第 j 格时查到的位置；点中的那一条出现几次就加重几个', () => {
+    const at = (x: number, problems = [CUT]) =>
+      barcode({ text: 'A', rect: [x, 0, x + 10, 10], problems });
+    const results: PageCheck[] = [
+      ok(0, at(1), barcode({ text: 'B' })),
+      { ...ok(0, at(2)), slot: 1 },
+      { ...ok(1, barcode({ text: 'C', problems: [UNREADABLE] })), slot: 2 },
+      { ...ok(0, at(4, [])), slot: 3 },
+    ];
+    const [issue] = summaryOf(...results).issues;
+    // 这一张上是第 0、0、1、0 页：第 3 格的那一个条码没问题，不框
+    const marks = sheetMarks(results, [0, 0, 1, 0], issue!);
+    expect(marks.map((mark) => [mark.rect[0], mark.selected])).toEqual([
+      [1, true],
+      [2, true],
+      [10, false],
+    ]);
+    expect(new Set(marks.map((mark) => mark.key)).size).toBe(3);
+    expect(sheetMarks(results, [0], null).map((mark) => mark.selected)).toEqual([false]);
+    // 没查过的格子没有框
+    expect(sheetMarks(results, [1], null)).toEqual([]);
   });
 });

@@ -816,12 +816,27 @@ export const zhCN = {
     rangePlaceholder: '如 1-3, 6',
     rangeCount: '共打印 {n} 页',
     rangeCountCopies: '共打印 {n} 页，{copies} 份',
+    /** 每张纸打多页时范围下面那一行：排成几张纸；双面时写几面、几张纸（面数除以 2 向上取整） */
+    rangeSheets: '共打印 {n} 页，排成 {m} 张纸',
+    rangeSides: '共打印 {n} 页，排成 {m} 面，{sheets} 张纸',
+    /** 上面两句打两份以上时接在后面 */
+    andCopies: '，{copies} 份',
     copies: '份数',
     collate: '逐份打印',
     collateNeedsCopies: '打两份以上才用得着逐份',
     noCollate: '这台打印机不支持逐份打印',
     noDuplex: '这台打印机不支持双面打印',
     noColor: '这台打印机只能打黑白',
+    /** 缩放上面一行：一张纸上打几页 */
+    perSheet: '每张纸',
+    perSheetOption: '{n} 页',
+    /** 每张纸打多页时下拉旁边写的：预览这一张第一页缩放到的倍数 */
+    perSheetScale: '每页约 {percent}%',
+    /** 每张纸打多页时才有的两项，叫法和拼版一样 */
+    order: '顺序',
+    across: '先横后竖',
+    down: '先竖后横',
+    pageBorders: '画出每页的边框',
     scale: '缩放',
     scaleModes: {
       actual: '实际大小',
@@ -883,6 +898,19 @@ export const zhCN = {
     previous: '上一页',
     next: '下一页',
     pager: '第 {i} / {n} 页',
+    /** 每张纸打多页时预览一次画一张、按张翻（双面按面） */
+    sheetPager: {
+      previous: '上一张',
+      next: '下一张',
+      pager: '第 {i} / {n} 张',
+      alt: '第 {n} 张的打印预览',
+    },
+    sidePager: {
+      previous: '上一面',
+      next: '下一面',
+      pager: '第 {i} / {n} 面',
+      alt: '第 {n} 面的打印预览',
+    },
     clippedNote: '红色斜线的部分超出了打印机的可打印区域，会被裁掉。',
     /** 被裁掉的内容全在纸张外面，预览上没有地方画斜线 */
     clippedOutsideNote: '有内容超出了纸张，会被裁掉。',

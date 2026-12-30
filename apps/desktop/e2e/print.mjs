@@ -6,6 +6,8 @@
  *   对话框关掉，任务进程做完、文件写出来了，状态栏“已打印到“打出来的.pdf”，共 3 页” → 再开一个实例打开打出来的
  *   PDF：三页 A4，顺序是蓝、红、绿 → 这台打印机的纸张记进了 settings.json。条码有问题时的确认条、清单、预览上的框见
  *   barcode-check.mjs。
+ *   同一份三页再打一次，每张纸选“4 页”：缩放那一行不出，预览是一张纸、四格依次是红、绿、蓝、空白，打出来的也是一张、
+ *   四格一样。
  *
  * 打印到文件的打印机本来要弹“另存为”，这里用 MAGPDF_PRINT_OUTPUT 直接指定输出文件。机器上没有
  * Microsoft Print to PDF 时跳过（退出码 0，打印一行说明）。
@@ -108,6 +110,83 @@ const pixelAt = (page, png, fx, fy) =>
     [png, fx, fy],
   );
 const near = (a, b, t = 12) => a.every((v, i) => Math.abs(v - b[i]) <= t);
+// A4 上 2 × 2、中间空 3 mm 时四格的中心（占整张纸宽、高的比例）：左上、右上、左下、右下
+const CELLS = [
+  [0, 0],
+  [1, 0],
+  [0, 1],
+  [1, 1],
+].map(([col, row]) => [
+  ((col + 0.5) * ((210 - 3) / 2) + col * 3) / 210,
+  ((row + 0.5) * ((297 - 3) / 2) + row * 3) / 297,
+]);
+const FOUR_UP = [...COLORS.map(([, color]) => color), [255, 255, 255]];
+/** 图里四格中心的颜色和三页色块排成一张时一样就返回它们，不一样返回 null。 */
+const fourUpColors = async (page, png) => {
+  const found = [];
+  for (const [fx, fy] of CELLS) found.push(await pixelAt(page, png, fx, fy));
+  return found.every((rgb, i) => near(rgb, FOUR_UP[i])) ? found : null;
+};
+
+/** 文件 > 打印… */
+async function openPrint(page) {
+  await page.locator('.mg-menubar .mg-menu', { hasText: '文件' }).click();
+  await page
+    .locator('.mg-menubar .mg-menu-item', {
+      has: page.locator('.mg-menu-label', { hasText: '打印…' }),
+    })
+    .click();
+}
+
+/** 打印对话框里选 Microsoft Print to PDF（列表里要有它），等它的设置读出来。 */
+async function choosePrintToPdf(dialog) {
+  await dialog.locator('select').first().selectOption(PRINTER);
+  await waitFor(
+    '打印机的设置读出来了',
+    async () =>
+      (await dialog.locator('.mg-print-note').allTextContents()).join('').includes('存成文件'),
+    10_000,
+  );
+}
+
+/** 等预览下面的条码检查查完：三页色块上没有条码。 */
+const noBarcodesFound = (dialog) =>
+  waitFor(
+    '条码检查查完，没有找到条码',
+    async () =>
+      (await dialog.locator('.mg-print-check-headline').allTextContents()).join('') ===
+      '没有找到条码。',
+    60_000,
+    100,
+  );
+
+/** 等状态栏说打到了哪个文件、几页。 */
+const printedStatus = (page, text) =>
+  waitFor(
+    `状态栏写“${text}”`,
+    async () =>
+      (await page.evaluate(() => window.__magpdf.store.getState().statusMessage?.text)) === text,
+    30_000,
+    100,
+  );
+
+/** 等打印的输出文件写完：大小不再变。 */
+async function fileWritten(path) {
+  let last = -1;
+  await waitFor(
+    '输出文件写完',
+    async () => {
+      if (!existsSync(path)) return null;
+      const size = statSync(path).size;
+      if (size > 0 && size === last) return size;
+      last = size;
+      await sleep(400);
+      return null;
+    },
+    30_000,
+    200,
+  );
+}
 
 const scratch = mkdtempSync(join(tmpdir(), 'magpdf-e2e-'));
 const out = join(scratch, 'out');
@@ -115,11 +194,14 @@ mkdirSync(out);
 const pdf = join(scratch, '三页.pdf');
 writeFileSync(pdf, colorPdf(), 'latin1');
 const printed = join(out, '打出来的.pdf');
+const fourUp = join(out, '四页合一.pdf');
 let scratch2;
+let scratch3;
+let scratch4;
 let skipped = false;
 const summary = {};
 
-async function printFromDialog() {
+async function printColorPages() {
   const { app, port } = await launchApp(appBin, [pdf], {
     scratch,
     env: { MAGPDF_PRINT_OUTPUT: printed },
@@ -131,13 +213,7 @@ async function printFromDialog() {
     await tilesSettled(page, 1);
     await parkMouse(page);
 
-    // 文件 > 打印…
-    await page.locator('.mg-menubar .mg-menu', { hasText: '文件' }).click();
-    await page
-      .locator('.mg-menubar .mg-menu-item', {
-        has: page.locator('.mg-menu-label', { hasText: '打印…' }),
-      })
-      .click();
+    await openPrint(page);
     const dialog = page.locator('.mg-print-dialog');
     await dialog.waitFor({ timeout: 10_000 });
 
@@ -154,13 +230,7 @@ async function printFromDialog() {
       console.log(`跳过：这台机器上没有 ${PRINTER}（有的是：${summary.printers.join('、')}）`);
       return;
     }
-    await printerSelect.selectOption(PRINTER);
-    await waitFor(
-      '打印机的设置读出来了',
-      async () =>
-        (await dialog.locator('.mg-print-note').allTextContents()).join('').includes('存成文件'),
-      10_000,
-    );
+    await choosePrintToPdf(dialog);
 
     // 2. 预览出来：A4 打 A4，内容在中间，不出提示条，也没有被裁掉的标记
     const preview = dialog.locator('.mg-print-sheet img');
@@ -210,40 +280,13 @@ async function printFromDialog() {
     // 还没查完时点“打印”会出确认条、对话框不关，所以一定要等到结论再点；这时不出确认条，对话框关掉，
     // 任务进程做完，状态栏说发出去了
     const checkStart = Date.now();
-    await waitFor(
-      '条码检查查完，没有找到条码',
-      async () =>
-        (await dialog.locator('.mg-print-check-headline').allTextContents()).join('') ===
-        '没有找到条码。',
-      60_000,
-      100,
-    );
+    await noBarcodesFound(dialog);
     summary.checkWaitSeconds = Number(((Date.now() - checkStart) / 1000).toFixed(1));
     await dialog.locator('button[type="submit"]').click();
     assert.equal(await dialog.locator('.mg-print-confirm').count(), 0, '没有条码问题，不出确认条');
     await dialog.waitFor({ state: 'detached', timeout: 10_000 });
-    await waitFor(
-      '状态栏说发出去了',
-      async () =>
-        (await page.evaluate(() => window.__magpdf.store.getState().statusMessage?.text)) ===
-        '已打印到“打出来的.pdf”，共 3 页',
-      30_000,
-      100,
-    );
-    let last = -1;
-    await waitFor(
-      '输出文件写完',
-      async () => {
-        if (!existsSync(printed)) return null;
-        const size = statSync(printed).size;
-        if (size > 0 && size === last) return size;
-        last = size;
-        await sleep(400);
-        return null;
-      },
-      30_000,
-      200,
-    );
+    await printedStatus(page, '已打印到“打出来的.pdf”，共 3 页');
+    await fileWritten(printed);
     await page.screenshot({ path: join(shots, 'print-after.png') });
 
     // 6. 这台打印机这次用的纸张记下来了（下次打开对话框先选它）
@@ -302,10 +345,96 @@ async function checkPrinted() {
   }
 }
 
-await printFromDialog();
+/** 8. 每张纸打印多页（《交互设计》6.3）：同一份三页每张纸选“4 页”，看预览，打到文件。 */
+async function printFourUp() {
+  scratch3 = mkdtempSync(join(tmpdir(), 'magpdf-e2e-'));
+  const { app, port } = await launchApp(appBin, [pdf], {
+    scratch: scratch3,
+    env: { MAGPDF_PRINT_OUTPUT: fourUp },
+  });
+  let browser;
+  try {
+    let page;
+    ({ browser, page } = await connect(port));
+    await tilesSettled(page, 1);
+    await parkMouse(page);
+    await openPrint(page);
+    const dialog = page.locator('.mg-print-dialog');
+    await dialog.waitFor({ timeout: 10_000 });
+    await choosePrintToPdf(dialog);
+    await dialog.getByLabel('每张纸', { exact: true }).selectOption('4');
+    assert.equal(await dialog.getByLabel('缩放', { exact: true }).count(), 0, '缩放那一行不出');
+    assert.equal(await dialog.locator('.mg-print-count').textContent(), '共打印 3 页，排成 1 张纸');
+    const preview = dialog.locator('.mg-print-sheet img');
+    summary.fourUpPreview = await waitFor(
+      '预览是一张纸，四格依次是红、绿、蓝、空白',
+      async () => {
+        if ((await dialog.locator('.mg-print-stale').count()) > 0) return null;
+        const src = (await preview.count()) > 0 ? await preview.getAttribute('src') : null;
+        if (!src?.startsWith('data:image/png;base64,')) return null;
+        return fourUpColors(page, src.slice('data:image/png;base64,'.length));
+      },
+      15_000,
+      100,
+    );
+    assert.equal(await dialog.locator('.mg-print-pager span').textContent(), '第 1 / 1 张');
+    assert.equal(await dialog.locator('.mg-print-per-scale').textContent(), '每页约 49%');
+    assert.equal(await dialog.locator('.mg-print-warning').count(), 0, '没有提示条');
+    await page.screenshot({ path: join(shots, 'print-four-up.png') });
+    await noBarcodesFound(dialog);
+    await dialog.locator('button[type="submit"]').click();
+    await dialog.waitFor({ state: 'detached', timeout: 10_000 });
+    // 页数照样是三页，不是纸的张数
+    await printedStatus(page, '已打印到“四页合一.pdf”，共 3 页');
+    await fileWritten(fourUp);
+  } finally {
+    await browser?.close().catch(() => undefined);
+    app.kill();
+    await sleep(500);
+  }
+}
+
+/** 9. 打出来的那一份：一张 A4，四格依次是红、绿、蓝、空白。 */
+async function checkFourUp() {
+  scratch4 = mkdtempSync(join(tmpdir(), 'magpdf-e2e-'));
+  const { app, port } = await launchApp(appBin, [fourUp], { scratch: scratch4 });
+  let browser;
+  try {
+    let page;
+    ({ browser, page } = await connect(port));
+    await tilesSettled(page, 1);
+    const [doc] = await must(call(page, 'open_documents'), 'open_documents');
+    const snapshot = await must(
+      call(page, 'engine_request', { method: 'doc.snapshot', params: { docId: doc.docId } }),
+      'doc.snapshot',
+    );
+    assert.equal(snapshot.pages.length, 1, '三页排成一张');
+    const [info] = snapshot.pages;
+    assert.ok(
+      Math.abs(info.width - 210 * MM) < 1 && Math.abs(info.height - 297 * MM) < 1,
+      `打出来的纸是 A4：${info.width}×${info.height}`,
+    );
+    const thumb = await must(
+      call(page, 'engine_request', {
+        method: 'render.thumbnail',
+        params: { docId: doc.docId, pageId: info.pageId, width: 200, height: 283 },
+      }),
+      'render.thumbnail',
+    );
+    summary.fourUpPrinted = await fourUpColors(page, thumb.png);
+    assert.ok(summary.fourUpPrinted, '打出来的四格依次是红、绿、蓝、空白');
+  } finally {
+    await browser?.close().catch(() => undefined);
+    app.kill();
+    await sleep(500);
+  }
+}
+
+await printColorPages();
 if (!skipped) {
   await checkPrinted();
+  await printFourUp();
+  await checkFourUp();
   console.log(JSON.stringify(summary));
 }
-await cleanUp(scratch);
-if (scratch2) await cleanUp(scratch2);
+for (const dir of [scratch, scratch2, scratch3, scratch4]) if (dir) await cleanUp(dir);

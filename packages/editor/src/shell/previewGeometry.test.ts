@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { barcodeBox, clippedPath, overlap, sheetSize } from './previewGeometry';
+import { barcodeBox, clippedPath, overlap, previewClipPath, sheetSize } from './previewGeometry';
 
 /** A4 纸（pt），可打印区域四边各缩进 10。 */
 const PAPER: [number, number] = [595, 842];
@@ -93,6 +93,54 @@ describe('超出可打印区域的部分', () => {
         clipped: true,
       }),
     ).toBeNull();
+  });
+});
+
+describe('每张纸打多页时的斜线', () => {
+  const page = (placement: [number, number, number, number], clipped: boolean) => ({
+    placement,
+    rotated: false,
+    scale: 0.5,
+    clipped,
+  });
+
+  it('逐页算：只标被切到的页，几条拼在一起', () => {
+    const preview = {
+      paper: PAPER,
+      printable: PRINTABLE,
+      placement: [0, 0, 100, 100] as [number, number, number, number],
+      clipped: true,
+      pages: [
+        page([0, 0, 100, 100], true),
+        page([200, 20, 300, 100], false),
+        page([500, 700, 595, 842], true),
+      ],
+    };
+    expect(previewClipPath(preview)).toBe(
+      'M0 0H100V100H0ZM10 10H100V100H10Z' + 'M500 700H595V842H500ZM500 700H585V832H500Z',
+    );
+  });
+
+  it('被切的全在纸外面、没有页被切：没有路径', () => {
+    const preview = {
+      paper: PAPER,
+      printable: [0, 0, 595, 842] as [number, number, number, number],
+      placement: [20, 20, 100, 100] as [number, number, number, number],
+      clipped: true,
+      pages: [page([700, 0, 900, 100], true), page([20, 20, 100, 100], false)],
+    };
+    expect(previewClipPath(preview)).toBeNull();
+  });
+
+  it('没有 pages（一页一张）：和 clippedPath 一样', () => {
+    const preview = {
+      paper: PAPER,
+      printable: PRINTABLE,
+      placement: [0, 0, 595, 842] as [number, number, number, number],
+      clipped: true,
+    };
+    expect(previewClipPath(preview)).toBe(clippedPath(preview));
+    expect(previewClipPath(preview)).not.toBeNull();
   });
 });
 

@@ -133,6 +133,8 @@ import type {
   RenderThumbnailParams,
   RenderThumbnailResult,
   RpcError,
+  SheetPages,
+  SheetSlot,
   SplitDetectParams,
   SplitDetectResult,
   SplitGridParams,
@@ -235,6 +237,7 @@ import {
 } from '../shell/barcodeCheck';
 import type { BarcodeCheckRun, PageCheck } from '../shell/barcodeCheck';
 import { sheetCount } from '../shell/imposeLayout';
+import { sheetsFor } from '../shell/printSettings';
 import { formatSize } from '../shell/formatSize';
 import type {
   BarcodeIssueReport,
@@ -242,6 +245,7 @@ import type {
   BatchParams,
   PickedTable,
   CalibrationOptions,
+  CheckSlot,
   CalibrationRun,
   DiagnosticsHost,
   DroppedFileFailure,
@@ -254,6 +258,7 @@ import type {
   PasswordHost,
   PasswordRequest,
   PrintHost,
+  PreviewSheet,
   PrinterMemoryHost,
   PrinterRecord,
   RecentDocument,
@@ -969,8 +974,8 @@ export class EngineSession implements EditorHost {
         capabilities: (printer, devmode) =>
           printerCapabilities({ printer, devmode: devmode ?? null }),
         properties: (printer, devmode) => printerProperties({ printer, devmode: devmode ?? null }),
-        preview: (documentId, page, settings, width) =>
-          this.previewPrint(documentId, page, settings, width, printPreview),
+        preview: (documentId, page, settings, width, sheet) =>
+          this.previewPrint(documentId, page, settings, width, printPreview, sheet),
         start: (documentId, pages, settings) =>
           this.startPrint(documentId, pages, settings, startPrint),
       };
@@ -978,8 +983,12 @@ export class EngineSession implements EditorHost {
         ...print,
         ...(printCheck
           ? {
-              check: (documentId: string, page: number, settings: PrintSettings | null) =>
-                this.checkPrintPage(documentId, page, settings, printCheck),
+              check: (
+                documentId: string,
+                page: number,
+                settings: PrintSettings | null,
+                slot?: CheckSlot,
+              ) => this.checkPrintPage(documentId, page, settings, printCheck, slot),
             }
           : {}),
         ...(calibratePrint && rememberPrinterOffset
@@ -2242,8 +2251,8 @@ export class EngineSession implements EditorHost {
   }
 
   /**
-   * 第 `page` 页（从 0 数）按 `settings` 排在纸上的预览。页序号马上换成 pageId，问的时候排在这份文档已经提交的
-   * 修改后面。预览不是修改，不动版本号。
+   * 第 `page` 页（从 0 数）按 `settings` 排在纸上的预览；每张纸打印多页时 `sheet` 是这一张上的页。页序号马上换成
+   * pageId，问的时候排在这份文档已经提交的修改后面。预览不是修改，不动版本号。
    */
   private previewPrint(
     documentId: string,
@@ -2251,16 +2260,36 @@ export class EngineSession implements EditorHost {
     settings: PrintSettings,
     width: number,
     preview: NonNullable<EngineSessionOptions['printPreview']>,
+    sheet?: PreviewSheet,
   ): Promise<PrintPreview> {
     return this.askAgainAfterRestart(documentId, () => {
       const [pageId] = this.pageIdsOf(documentId, [page]) ?? [];
-      if (pageId === undefined) return Promise.reject(new Error(t.print.unavailable));
+      const onSheet = sheet && this.sheetPagesOf(documentId, sheet);
+      if (pageId === undefined || onSheet === null) {
+        return Promise.reject(new Error(t.print.unavailable));
+      }
       return this.afterEdits(
         documentId,
-        (docId) => preview({ docId, pageId, settings, width, ...this.hiddenParam(documentId) }),
+        (docId) =>
+          preview({
+            docId,
+            pageId,
+            settings,
+            width,
+            ...(onSheet ? { sheetPages: onSheet } : {}),
+            ...this.hiddenParam(documentId),
+          }),
         t.print.unavailable,
       );
     });
+  }
+
+  /** 这一张上的页换成 pageId（{@link pageIdsOf}）；有一页没有时是 null。 */
+  private sheetPagesOf(documentId: string, sheet: PreviewSheet): SheetPages | null {
+    const ids = this.pageIdsOf(documentId, [sheet.firstPage, ...sheet.pages]);
+    if (!ids) return null;
+    const [firstPageId, ...pageIds] = ids;
+    return { firstPageId: firstPageId!, pageIds };
   }
 
   /**
@@ -2282,19 +2311,25 @@ export class EngineSession implements EditorHost {
   }
 
   /**
-   * 第 `page` 页（从 0 数）按 `settings` 打出来之后条码扫不扫得出（`settings` 是 null 时按“还没选打印机”查）。
-   * 页序号马上换成 pageId，问的时候排在这份文档已经提交的修改后面。检查不是修改，不动版本号。
+   * 第 `page` 页（从 0 数）按 `settings` 打出来之后条码扫不扫得出（`settings` 是 null 时按“还没选打印机”查）；每张
+   * 纸打印多页时 `slot` 是它放在第几格。页序号马上换成 pageId，问的时候排在这份文档已经提交的修改后面。检查不是
+   * 修改，不动版本号。
    */
   private checkPrintPage(
     documentId: string,
     page: number,
     settings: PrintSettings | null,
     check: NonNullable<EngineSessionOptions['printCheck']>,
+    slot?: CheckSlot,
   ): Promise<PrintCheck> {
     return this.askAgainAfterRestart(documentId, () => {
       const [pageId] = this.pageIdsOf(documentId, [page]) ?? [];
-      if (pageId === undefined) return Promise.reject(new Error(t.print.unavailable));
-      return this.askCheck(documentId, pageId, settings, check);
+      const [firstPageId] = slot ? (this.pageIdsOf(documentId, [slot.firstPage]) ?? []) : [];
+      if (pageId === undefined || (slot !== undefined && firstPageId === undefined)) {
+        return Promise.reject(new Error(t.print.unavailable));
+      }
+      const at = slot && firstPageId !== undefined ? { firstPageId, slot: slot.slot } : undefined;
+      return this.askCheck(documentId, pageId, settings, check, at);
     });
   }
 
@@ -2303,10 +2338,18 @@ export class EngineSession implements EditorHost {
     pageId: number,
     settings: PrintSettings | null,
     check: NonNullable<EngineSessionOptions['printCheck']>,
+    slot?: SheetSlot,
   ): Promise<PrintCheck> {
     return this.afterEdits(
       documentId,
-      (docId) => check({ docId, pageId, settings, ...this.hiddenParam(documentId) }),
+      (docId) =>
+        check({
+          docId,
+          pageId,
+          settings,
+          ...(slot ? { slot } : {}),
+          ...this.hiddenParam(documentId),
+        }),
       t.print.unavailable,
     );
   }
@@ -2386,8 +2429,8 @@ export class EngineSession implements EditorHost {
 
   /**
    * 打印这几页（页序号从 0 数，按打印的先后，可以重复）：页序号马上换成 pageId，排在已经提交的修改后面让主进程
-   * 写快照、起任务进程（打印的是改完的样子，打印期间编辑照常）。开始了状态栏显示进度（总数先按页数记，引擎
-   * 报了份数之后换成它报的）；打印到文件的打印机用户取消了存到哪里时得到 false。
+   * 写快照、起任务进程（打印的是改完的样子，打印期间编辑照常）。开始了状态栏显示进度（总数先按页数记，每张纸打印
+   * 多页时按张数记，引擎报了份数之后换成它报的）；打印到文件的打印机用户取消了存到哪里时得到 false。
    */
   private async startPrint(
     documentId: string,
@@ -2403,7 +2446,8 @@ export class EngineSession implements EditorHost {
       t.print.unavailable,
     ).catch((error: unknown) => this.rethrowRefused(documentId, error));
     if (jobId === null) return false;
-    this.track(jobId, 'print', pageIds.length);
+    // 进度数的是送到打印机的纸（面）
+    this.track(jobId, 'print', sheetsFor(pageIds.length, settings.perSheet?.pages ?? 1));
     return true;
   }
 

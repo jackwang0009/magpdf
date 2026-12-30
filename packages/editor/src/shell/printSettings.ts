@@ -1,4 +1,6 @@
+import { PER_SHEET_CHOICES } from '@magpdf/protocol';
 import type {
+  PerSheetOrder,
   PrintAnnotations,
   PrintColor,
   PrintDuplex,
@@ -23,6 +25,10 @@ export const MAX_OFFSET_MM = 100;
 export type ScaleChoice = 'actual' | 'fit' | 'shrink' | 'custom';
 export const SCALE_CHOICES: readonly ScaleChoice[] = ['actual', 'fit', 'shrink', 'custom'];
 
+/** 一张纸上打几页：1 是一页一张，别的照协议（{@link PER_SHEET_CHOICES}）。 */
+export type PerSheetChoice = 1 | (typeof PER_SHEET_CHOICES)[number];
+export const PER_SHEET_OPTIONS: readonly PerSheetChoice[] = [1, ...PER_SHEET_CHOICES];
+
 /** 对话框里填的。数是文字：填错了也得留着让用户改。 */
 export interface PrintFields {
   /** 纸张编号；null 是按驱动设置里的纸张（驱动设的是自定义尺寸，不在纸张列表里） */
@@ -35,6 +41,12 @@ export interface PrintFields {
   readonly scale: ScaleChoice;
   /** 缩放选“自定义比例”时写的（%） */
   readonly percent: string;
+  /** 每张纸打几页。标签模式下不起作用（那一行不出，见 {@link pagesPerSheet}） */
+  readonly perSheet: PerSheetChoice;
+  /** 每张纸打多页时页的先后 */
+  readonly order: PerSheetOrder;
+  /** 每张纸打多页时画出每页的边框 */
+  readonly borders: boolean;
   readonly duplex: PrintDuplex;
   readonly color: PrintColor;
   readonly annotations: PrintAnnotations;
@@ -56,6 +68,9 @@ export function defaultFields(range: RangeChoice): PrintFields {
     collate: false,
     scale: 'actual',
     percent: '100',
+    perSheet: 1,
+    order: 'across',
+    borders: false,
     duplex: 'none',
     color: 'color',
     annotations: 'docAndAnnots',
@@ -166,6 +181,45 @@ export function scaleOf(fields: PrintFields): PrintScale | null {
   return percent === null ? null : { mode: 'custom', percent };
 }
 
+/** 这套填写一张纸上打几页：标签要 1:1，标签模式下一定是 1。 */
+export function pagesPerSheet(fields: PrintFields): PerSheetChoice {
+  return fields.label ? 1 : fields.perSheet;
+}
+
+/** 排成几张（面）：每张 `perSheet` 页，最后一张可以排不满。 */
+export function sheetsFor(pages: number, perSheet: number): number {
+  return Math.ceil(pages / perSheet);
+}
+
+/**
+ * 范围下面写的那一句：打几页、几份；每张纸打多页时还写排成几张纸（双面时一张纸两面，写几面、几张纸）。
+ */
+export function countText(
+  pages: number,
+  copies: number | null,
+  perSheet: number,
+  duplex: boolean,
+): string {
+  if (perSheet === 1) {
+    return copies !== null && copies > 1
+      ? format(t.print.rangeCountCopies, { n: pages, copies })
+      : format(t.print.rangeCount, { n: pages });
+  }
+  const m = sheetsFor(pages, perSheet);
+  const summary = duplex
+    ? format(t.print.rangeSides, { n: pages, m, sheets: sheetsFor(m, 2) })
+    : format(t.print.rangeSheets, { n: pages, m });
+  return copies !== null && copies > 1 ? summary + format(t.print.andCopies, { copies }) : summary;
+}
+
+/**
+ * 交给宿主的缩放。每张纸打多页时每页缩放到格子里，固定送“适合纸张”：缩放那一行不出，框里写的东西也不校验
+ * （藏起来的框不能挡住打印）。
+ */
+function sentScale(fields: PrintFields): PrintScale | null {
+  return pagesPerSheet(fields) > 1 ? { mode: 'fit' } : scaleOf(fields);
+}
+
 function assemble(
   printer: string,
   caps: PrinterCapabilities,
@@ -174,6 +228,7 @@ function assemble(
   scale: PrintScale,
   offsetMm: [number, number],
 ): PrintSettings {
+  const perSheet = pagesPerSheet(fields);
   return {
     printer,
     devmode: caps.devmode,
@@ -187,19 +242,22 @@ function assemble(
     offsetMm,
     asImage: fields.asImage,
     label: fields.label,
+    ...(perSheet > 1
+      ? { perSheet: { pages: perSheet, order: fields.order, borders: fields.borders } }
+      : {}),
   };
 }
 
 /**
- * 预览用的设置：版面只看纸张、缩放、颜色、偏移这些，份数、逐份和范围填错了不影响预览（份数按 1 份算，这样
- * 改份数不会重画预览）。缩放比例、偏移没填对时是 null。
+ * 预览用的设置：版面只看纸张、缩放、每张几页、颜色、偏移这些，份数、逐份和范围填错了不影响预览（份数按 1 份
+ * 算，这样改份数不会重画预览）。缩放比例、偏移没填对时是 null。
  */
 export function previewSettings(
   printer: string,
   caps: PrinterCapabilities,
   fields: PrintFields,
 ): PrintSettings | null {
-  const scale = scaleOf(fields);
+  const scale = sentScale(fields);
   const offset = offsetOf(fields);
   return scale && offset ? assemble(printer, caps, fields, 1, scale, offset) : null;
 }
@@ -222,7 +280,7 @@ export function checkPrint(
   if (range.pages.length === 0) return { ok: false, problem: t.print.problems.rangeEmpty };
   const copies = copiesOf(fields.copies);
   if (copies === null) return { ok: false, problem: t.print.problems.copies };
-  const scale = scaleOf(fields);
+  const scale = sentScale(fields);
   if (!scale) return { ok: false, problem: t.print.problems.percent };
   const offset = offsetOf(fields);
   if (!offset) return { ok: false, problem: t.print.problems.offset };

@@ -4173,6 +4173,37 @@ pub enum PrintAnnotations {
     FormsOnly,
 }
 
+// ---- 每张纸打印多页（方案 9.4）：只影响打印，不改文档 ----
+//
+// 版面怎么算见 `magpdf_print::nup`：页边距取四边不可打印宽度里最大的，格子之间空 [`PER_SHEET_GAP_MM`]；纸竖着读
+// 还是横着读照整个任务的第一页定（哪种排法第一页放得大用哪种）；每页缩放到格子里居中。
+
+/// 每张纸可以打几页。
+pub const PER_SHEET_CHOICES: [u32; 5] = [2, 4, 6, 9, 16];
+/// 每张纸打印多页时格子之间空多少（mm）。
+pub const PER_SHEET_GAP_MM: u32 = 3;
+
+/// 每张纸打印多页时页的先后：先横后竖（一行排满再下一行），或者先竖后横。说的是把纸摆成读的方向以后。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum PerSheetOrder {
+    Across,
+    Down,
+}
+
+/// 每张纸打印多页（[`PrintSettings::per_sheet`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PerSheet {
+    /// 每张几页：[`PER_SHEET_CHOICES`] 里的一个。
+    pub pages: u32,
+    pub order: PerSheetOrder,
+    /// 给每一页画出边框（0.25 pt，50% 灰，画在页面落在纸上的矩形上）。
+    pub borders: bool,
+}
+
 /// 打印设置（打印对话框里选的）。预览和打印用同一份，两边排出来的版一样。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -4197,6 +4228,10 @@ pub struct PrintSettings {
     pub as_image: bool,
     /// 标签模式（方案 11.7）：按打印机的分辨率渲染成位图，不做边缘平滑，条和打印点对齐。
     pub label: bool,
+    /// 每张纸打印多页；没有就是一页一张。有它时 `scale` 不起作用（每页缩放到格子里），不能和 `label` 同时用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub per_sheet: Option<PerSheet>,
 }
 
 /// 主进程命令 `printer_properties` 的参数：弹驱动自己的设置对话框。返回改过的驱动设置（Base64），用户取消时
@@ -4209,6 +4244,43 @@ pub struct PrinterPropertiesParams {
     pub devmode: Option<String>,
 }
 
+/// 每张纸打印多页时，一张纸上有哪些页（预览用）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SheetPages {
+    /// 整个打印任务的第一页：纸竖着读还是横着读照它定，每一张都一样。
+    pub first_page_id: u32,
+    /// 这一张上的页，按打印的先后，可以重复；不超过每张的页数。
+    pub page_ids: Vec<u32>,
+}
+
+/// 每张纸打印多页时，要查的这一页放在纸上第几格（条码检查用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SheetSlot {
+    /// 同 [`SheetPages::first_page_id`]。
+    pub first_page_id: u32,
+    /// 第几格，按打印的先后从 0 数。
+    pub slot: u32,
+}
+
+/// 每张纸打印多页时，一页落在纸上哪里（[`PrintPreview::pages`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PlacedPage {
+    /// 页面落在纸上的矩形：左、上、右、下（可以超出纸张）。
+    pub placement: [f32; 4],
+    /// 页面转了 90°（整张纸横着读）。
+    pub rotated: bool,
+    /// 缩放倍数。
+    pub scale: f32,
+    /// 这一页有内容落在可打印区域外面。
+    pub clipped: bool,
+}
+
 /// 主进程命令 `print_preview` 的参数：`width` 是预览图（整张纸）的像素宽度。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -4218,6 +4290,10 @@ pub struct PrintPreviewParams {
     pub page_id: u32,
     pub settings: PrintSettings,
     pub width: u32,
+    /// 每张纸打印多页时这一张上的页；没给就当这一张只有 `page_id`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub sheet_pages: Option<SheetPages>,
     /// 界面上隐藏着的对象（会话内编号，哪一页的都可以给）：预览、条码检查、打印都当它们不在。对不上的编号当没有。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<Vec<u64>>", optional)]
@@ -4243,6 +4319,14 @@ pub struct PrintLayoutPreviewParams {
     pub offset_mm: [f32; 2],
     pub label: bool,
     pub width: u32,
+    /// 见 [`PrintSettings::per_sheet`]。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub per_sheet: Option<PerSheet>,
+    /// 见 [`PrintPreviewParams::sheet_pages`]。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub sheet_pages: Option<SheetPages>,
     /// 见 [`PrintPreviewParams::hidden`]。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<Vec<u64>>", optional)]
@@ -4273,6 +4357,12 @@ pub struct PrintPreview {
     pub size_mismatch: bool,
     /// 整页都打出来最大能用的缩放倍数（提示“需要缩小到 98%”用）。
     pub fit_scale: f32,
+    /// 每张纸打印多页时这一张上每一页落在哪里（按打印的先后）；一页一张时是空的、不带。这时上面的
+    /// `placement`、`rotated`、`scale` 是第一页的，`clipped` 是有没有哪一页被切，`size_mismatch` 是假，
+    /// `fit_scale` 等于 `scale`。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<PlacedPage>>", optional)]
+    pub pages: Vec<PlacedPage>,
 }
 
 /// 主进程命令 `print_start` 的参数：`pageIds` 是要打的页，按打印的先后（范围由界面换算好）。返回任务编号；
@@ -4407,6 +4497,10 @@ pub struct PrintCheckParams {
     pub doc_id: u32,
     pub page_id: u32,
     pub settings: Option<PrintSettings>,
+    /// 每张纸打印多页时这一页放在第几格；没给就按一页一张查。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub slot: Option<SheetSlot>,
     /// 见 [`PrintPreviewParams::hidden`]。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<Vec<u64>>", optional)]
@@ -4424,6 +4518,10 @@ pub struct PrintSheet {
     pub printable: [f32; 4],
     pub scale: PrintScale,
     pub offset_mm: [f32; 2],
+    /// 见 [`PrintSettings::per_sheet`]。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub per_sheet: Option<PerSheet>,
 }
 
 /// 引擎方法 `print.check` 的参数（只有主进程能调）。
@@ -4435,6 +4533,10 @@ pub struct PrintLayoutCheckParams {
     pub page_id: u32,
     /// 纸张和排版；null 时纸张就是页面本身，实际大小，没有偏移，整张都能打。
     pub sheet: Option<PrintSheet>,
+    /// 见 [`PrintCheckParams::slot`]；`sheet` 里有 `per_sheet` 时才看。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub slot: Option<SheetSlot>,
     /// 打印机横向、纵向每英寸的点数。
     pub dpi: [u32; 2],
     pub annotations: PrintAnnotations,
@@ -5098,6 +5200,16 @@ mod tests {
         writeln!(
             out,
             "export const IMPOSE_GAP_MAX_MM = {IMPOSE_GAP_MAX_MM} as const;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "export const PER_SHEET_CHOICES = {PER_SHEET_CHOICES:?} as const;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "export const PER_SHEET_GAP_MM = {PER_SHEET_GAP_MM} as const;"
         )
         .unwrap();
         writeln!(

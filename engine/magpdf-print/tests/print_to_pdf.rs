@@ -1,6 +1,7 @@
 #![cfg(all(windows, feature = "pdfium"))]
 //! 真的往 `Microsoft Print to PDF` 打印，再用 PDFium 打开结果检查：页数、纸张尺寸、内容的位置和颜色、
-//! 矢量还是位图。机器上没有这台打印机就跳过（打印一行说明）。
+//! 矢量还是位图；每张纸打印多页时各页在哪一格，重复份数又打双面时送页的先后。机器上没有这台打印机就跳过
+//! （打印一行说明）。
 //!
 //! 这是 Windows 自带的虚拟打印机，端口是 `PORTPROMPT:`：开始打印时本来要弹“另存为”，这里在 `StartDoc`
 //! 里直接指定输出文件，不弹窗。后台处理程序在 `EndDoc` 之后才写文件，所以要等文件写完整。
@@ -11,8 +12,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use magpdf_ipc::messages::{PrintAnnotations, PrintColor, PrintDuplex, PrintScale, PrintSettings};
+use magpdf_ipc::messages::{
+    PerSheet, PerSheetOrder, PrintAnnotations, PrintColor, PrintDuplex, PrintScale, PrintSettings,
+};
 use magpdf_print::layout::{LayoutInput, layout};
+use magpdf_print::nup::{nup_place, nup_sheet};
 use magpdf_print::render::{PrintRun, RenderStyle, print_document};
 use magpdf_print::win::{prepare, printer_info};
 use pdfium_sys::{Bitmap, Document, Library, ObjectKind, RenderOptions};
@@ -130,6 +134,7 @@ fn settings(edit: impl FnOnce(&mut PrintSettings)) -> PrintSettings {
         offset_mm: [0.0, 0.0],
         as_image: false,
         label: false,
+        per_sheet: None,
     };
     edit(&mut settings);
     settings
@@ -167,6 +172,8 @@ struct Printed {
     pages: Vec<PrintedPage>,
     progress: Vec<(u32, u32)>,
     sent: u32,
+    /// 打印结果的 PDF。
+    pdf: Vec<u8>,
 }
 
 struct PrintedPage {
@@ -191,6 +198,19 @@ fn print_capped(
     settings: &PrintSettings,
     max_dpi: Option<u32>,
 ) -> Printed {
+    print_run(lib, source, settings, max_dpi, false, &[])
+}
+
+/// 同上，`duplex` 时按打在纸的两面送页（[`PrintRun::duplex`]：Print to PDF 不支持双面，驱动设置仍是单面，只看
+/// 程序自己送页的先后），`hidden` 是每一页不打的对象（[`PrintRun::hidden`]）。
+fn print_run(
+    lib: &Library,
+    source: Vec<u8>,
+    settings: &PrintSettings,
+    max_dpi: Option<u32>,
+    duplex: bool,
+    hidden: &[Vec<u32>],
+) -> Printed {
     let out = temp_output();
     let doc = Document::load_bytes(lib, source, None).expect("打开样张");
     let prepared = prepare(&settings.printer, settings).expect("备好驱动设置");
@@ -201,12 +221,14 @@ fn print_capped(
         output: Some(&out),
         scale: settings.scale,
         offset_mm: settings.offset_mm,
+        per_sheet: settings.per_sheet,
         style: RenderStyle::new(settings.color, settings.annotations, settings.label),
         as_image: settings.as_image,
         max_dpi,
         copies: prepared.software_copies,
         collate: settings.collate,
-        hidden: &[],
+        duplex,
+        hidden,
     };
     let mut progress = Vec::new();
     let sent = print_document(&doc, doc.page_count(), &run, |done, total| {
@@ -217,7 +239,7 @@ fn print_capped(
     assert!(sent.spool_job > 0, "打印队列给了任务编号");
 
     let bytes = wait_for_pdf(&out);
-    let result = Document::load_bytes(lib, bytes, None).expect("打开打印结果");
+    let result = Document::load_bytes(lib, bytes.clone(), None).expect("打开打印结果");
     let pages = (0..result.page_count())
         .map(|index| {
             let page = result.page(index).expect("取页");
@@ -246,6 +268,7 @@ fn print_capped(
         pages,
         progress,
         sent: sent.pages,
+        pdf: bytes,
     }
 }
 
@@ -557,6 +580,48 @@ fn page_with_a_stencil_image_is_printed_whole_away_from_the_device_origin() {
     assert!(page.images >= 1, "带模板图的页应该是按位图送的");
 }
 
+/// 带混合模式的页和带模板图的一样整页按位图送：单页居中时也要画全。
+#[test]
+fn page_with_a_blend_mode_is_printed_whole_away_from_the_device_origin() {
+    if !installed() {
+        return;
+    }
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let lib = Library::init().expect("PDFium");
+    // 200 pt 见方：蓝底，右下角用 `Screen` 画红块（叠成品红）
+    let content = "0 0 1 rg 0 0 200 200 re f\n/G gs\n1 0 0 rg 150 0 50 50 re f";
+    let source = assemble(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R \
+         /Resources << /ExtGState << /G << /BM /Screen >> >> >> >>"
+            .to_owned(),
+        format!(
+            "<< /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        ),
+    ]);
+    let printed = print(&lib, source, &settings(|_| {}));
+    assert_eq!(printed.pages.len(), 1);
+    let page = &printed.pages[0];
+    // 200 pt 见方的页居中放在 A4 上
+    let (left, top) = ((page.width - 200.0) / 2.0, (page.height - 200.0) / 2.0);
+    let at = |x: f32, y: f32| ((left + x) as u32, (top + y) as u32);
+    for (x, y, color) in [
+        (10.0, 10.0, BLUE),
+        (190.0, 10.0, BLUE),
+        (100.0, 100.0, BLUE),
+        (175.0, 175.0, [255, 0, 255]),
+        (195.0, 195.0, [255, 0, 255]),
+        (-10.0, 100.0, WHITE),
+        (210.0, 100.0, WHITE),
+    ] {
+        let (x, y) = at(x, y);
+        assert_color(page, x, y, color);
+    }
+    assert!(page.images >= 1, "带混合模式的页应该是按位图送的");
+}
+
 #[test]
 fn printing_to_a_missing_folder_fails_without_leaving_a_job() {
     if !installed() {
@@ -577,11 +642,13 @@ fn printing_to_a_missing_folder_fails_without_leaving_a_job() {
         output: Some(&missing),
         scale: PrintScale::Actual,
         offset_mm: [0.0, 0.0],
+        per_sheet: None,
         style: RenderStyle::new(PrintColor::Color, PrintAnnotations::DocAndAnnots, false),
         as_image: false,
         max_dpi: None,
         copies: 1,
         collate: false,
+        duplex: false,
         hidden: &[],
     };
     let result = print_document(&doc, doc.page_count(), &run, |_, _| {});
@@ -627,3 +694,386 @@ fn driver_facts_match_what_the_printing_code_assumes() {
     // 份数要么交给驱动（驱动设置里是 3 份，自己重复 1 份），要么自己重复（驱动设置里是 1 份）
     assert_eq!(prepared.devmode.copies() * prepared.software_copies, 3);
 }
+
+// ---- 每张纸打印多页 ----
+
+const GREEN: [u8; 3] = [0, 255, 0];
+const YELLOW: [u8; 3] = [255, 255, 0];
+const A4_BOX: &str = "[0 0 595.28 841.89]";
+
+/// 整页涂成 `color`（`r g b`）的 A4 页的内容。
+fn filled(color: &str) -> String {
+    format!("{color} rg 0 0 595.28 841.89 re f")
+}
+
+/// 整页涂色的 A4 页拼成的文档。
+fn colored(colors: &[&str]) -> Vec<u8> {
+    let contents: Vec<String> = colors.iter().map(|color| filled(color)).collect();
+    let pages: Vec<(&str, &str)> = contents
+        .iter()
+        .map(|content| (A4_BOX, content.as_str()))
+        .collect();
+    pdf(&pages)
+}
+
+fn per_sheet(pages: u32, order: PerSheetOrder) -> PerSheet {
+    PerSheet {
+        pages,
+        order,
+        borders: false,
+    }
+}
+
+/// 一张纸打几页时第 `slot` 格里的 A4 页落在纸上哪里（左、上、右、下，pt），和打印用的是同一对函数。
+fn a4_cell(per_sheet: PerSheet, slot: u32, offset_mm: [f32; 2]) -> [f32; 4] {
+    let prepared = prepare(PRINTER, &settings(|_| {})).expect("备好驱动设置");
+    let geometry =
+        magpdf_print::win::device_geometry(PRINTER, &prepared.devmode).expect("纸张尺寸");
+    let a4 = [595.28, 841.89];
+    let sheet =
+        nup_sheet(geometry.paper_pt(), geometry.printable_pt(), per_sheet, a4).expect("分格");
+    nup_place(&sheet, slot, a4, geometry.printable_pt(), offset_mm)
+        .expect("排版")
+        .placement
+}
+
+/// A4 页上从左上角量的点 `(x, y)` 打到纸上哪个点：页落在 `cell` 里，`turned` 时逆时针转了 90°。
+fn on_paper(cell: [f32; 4], turned: bool, x: f32, y: f32) -> (u32, u32) {
+    let [left, top, right, _] = cell;
+    let (paper_x, paper_y) = if turned {
+        let scale = (right - left) / 841.89;
+        (left + y * scale, top + (595.28 - x) * scale)
+    } else {
+        let scale = (right - left) / 595.28;
+        (left + x * scale, top + y * scale)
+    };
+    (paper_x as u32, paper_y as u32)
+}
+
+#[track_caller]
+fn assert_at(page: &PrintedPage, (x, y): (u32, u32), expected: [u8; 3]) {
+    assert_color(page, x, y, expected);
+}
+
+#[test]
+fn four_up_pages_land_in_their_cells_in_either_order() {
+    if !installed() {
+        return;
+    }
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let lib = Library::init().expect("PDFium");
+    // 纸分成四块，各块中心：左上、右上、左下、右下
+    let centers = [(150, 210), (445, 210), (150, 630), (445, 630)];
+    for (order, expected) in [
+        (PerSheetOrder::Across, [RED, GREEN, BLUE, YELLOW]),
+        (PerSheetOrder::Down, [RED, BLUE, GREEN, YELLOW]),
+    ] {
+        let source = colored(&["1 0 0", "0 1 0", "0 0 1", "1 1 0"]);
+        let printed = print(
+            &lib,
+            source,
+            &settings(|s| s.per_sheet = Some(per_sheet(4, order))),
+        );
+        assert_eq!(printed.sent, 4);
+        assert_eq!(printed.progress, vec![(1, 1)]);
+        assert_eq!(printed.pages.len(), 1);
+        let page = &printed.pages[0];
+        for (center, color) in centers.into_iter().zip(expected) {
+            assert_at(page, center, color);
+        }
+        // 两列、两行之间空着
+        assert_at(page, (297, 210), WHITE);
+        assert_at(page, (150, 421), WHITE);
+        // 矢量页还是矢量
+        assert_eq!(page.images, 0, "整页涂色的页不该变成位图");
+    }
+}
+
+#[test]
+fn two_up_turns_the_sheet_so_the_first_page_is_at_the_bottom() {
+    if !installed() {
+        return;
+    }
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let lib = Library::init().expect("PDFium");
+    // 第 1 页：显示出来的左上角红、右下角绿；第 2 页整页蓝
+    let corners = "1 0 0 rg 0 741.89 100 100 re f\n0 1 0 rg 495.28 0 100 100 re f";
+    let blue = filled("0 0 1");
+    let source = pdf(&[(A4_BOX, corners), (A4_BOX, &blue)]);
+    let printed = print(
+        &lib,
+        source,
+        &settings(|s| s.per_sheet = Some(per_sheet(2, PerSheetOrder::Across))),
+    );
+    assert_eq!(printed.pages.len(), 1);
+    let page = &printed.pages[0];
+    // 纸是竖的；第 1 页在下半张、逆时针转过：它的左上角到了左下角、右下角到了右上角（各大约 70 pt 见方）
+    assert!(page.height > page.width);
+    assert_at(page, (38, 805), RED);
+    assert_at(page, (557, 460), GREEN);
+    assert_at(page, (38, 460), WHITE);
+    assert_at(page, (557, 805), WHITE);
+    // 第 2 页在上半张
+    assert_at(page, (297, 200), BLUE);
+    assert_at(page, (38, 38), BLUE);
+    assert_at(page, (557, 380), BLUE);
+}
+
+/// 模板图（`/ImageMask`）和混合模式（`/BM /Screen`）的两页放在第 2、第 4 格：这两种页 PDFium 整页画成位图送出去
+/// （见 [`page_with_a_stencil_image_is_printed_whole_away_from_the_device_origin`]），要落在自己的格子里、不缺边。
+#[test]
+fn bitmap_pages_are_whole_in_the_second_and_fourth_cells() {
+    if !installed() {
+        return;
+    }
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let lib = Library::init().expect("PDFium");
+    let printed = print(
+        &lib,
+        bitmap_pages_sample(),
+        &settings(|s| s.per_sheet = Some(per_sheet(4, PerSheetOrder::Across))),
+    );
+    assert_eq!(printed.pages.len(), 1);
+    let page = &printed.pages[0];
+    let cells =
+        [0, 1, 2, 3].map(|slot| a4_cell(per_sheet(4, PerSheetOrder::Across), slot, [0.0, 0.0]));
+    // 第 1、3 页是整页涂色
+    assert_at(page, on_paper(cells[0], false, 297.0, 420.0), YELLOW);
+    assert_at(page, on_paper(cells[2], false, 297.0, 420.0), GREEN);
+    // 第 2 页：左上角的模板图（黑）、正中的红块、右下角的蓝块
+    assert_at(page, on_paper(cells[1], false, 80.0, 80.0), [0, 0, 0]);
+    assert_at(page, on_paper(cells[1], false, 297.0, 420.0), RED);
+    assert_at(page, on_paper(cells[1], false, 520.0, 767.0), BLUE);
+    assert_at(page, on_paper(cells[1], false, 297.0, 150.0), WHITE);
+    // 第 4 页：蓝底，正中红色方块叠成品红，右下角绿色方块叠成青色
+    assert_at(page, on_paper(cells[3], false, 40.0, 40.0), BLUE);
+    assert_at(page, on_paper(cells[3], false, 297.0, 441.0), [255, 0, 255]);
+    assert_at(page, on_paper(cells[3], false, 520.0, 767.0), [0, 255, 255]);
+    assert_at(page, on_paper(cells[3], false, 560.0, 810.0), [0, 255, 255]);
+    // 两页确实是按位图送的
+    assert!(page.images >= 2, "位图 {} 张", page.images);
+}
+
+/// 整页按位图送的页，位图和页面一样大。偏移让页面的上边伸出纸外时，设备原点只能挪到纸边，位图超出页面下边的那
+/// 一条空白会落到下面那一格上：下面那一格要是先画好了，就被它盖掉一条。所以一面上的页按格子在真纸上从上到下、
+/// 从左到右画（`NupSheet::draw_order`），空白只落在还没画的地方。
+#[test]
+fn a_bitmap_page_pushed_past_the_paper_edge_does_not_paint_over_its_neighbour() {
+    if !installed() {
+        return;
+    }
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let lib = Library::init().expect("PDFium");
+    // 2 页一张、纸横着读：第 1 页（整页红）在下半张，第 2 页（带模板图）在上半张。整张往上挪 20 mm
+    let red = filled("1 0 0");
+    let source = stencil_pages(&red);
+    let offset = [0.0, -20.0];
+    let printed = print(
+        &lib,
+        source,
+        &settings(|s| {
+            s.per_sheet = Some(per_sheet(2, PerSheetOrder::Across));
+            s.offset_mm = offset;
+        }),
+    );
+    assert_eq!(printed.pages.len(), 1);
+    let page = &printed.pages[0];
+    let [below, above] =
+        [0, 1].map(|slot| a4_cell(per_sheet(2, PerSheetOrder::Across), slot, offset));
+    assert!(
+        above[1] < -40.0 && below[1] > above[3],
+        "{above:?} {below:?}"
+    );
+    assert_at(page, on_paper(above, true, 80.0, 80.0), [0, 0, 0]);
+    // 下面那一格最靠近上面那一格的一条：上面那张位图要是没挡住，这里是白的
+    let [left, top, right, _] = below;
+    for x in [left + 10.0, (left + right) / 2.0, right - 10.0] {
+        assert_at(page, (x as u32, (top + 4.0) as u32), RED);
+        assert_at(page, (x as u32, (top + 40.0) as u32), RED);
+    }
+    assert!(page.images >= 1, "带模板图的页应该是按位图送的");
+}
+
+/// 每张纸打印多页时的边框：页面矩形里面一圈灰线。
+#[test]
+fn borders_are_printed_just_inside_each_page() {
+    if !installed() {
+        return;
+    }
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let lib = Library::init().expect("PDFium");
+    let blank = pdf(&[(A4_BOX, ""); 4]);
+    let mut four = per_sheet(4, PerSheetOrder::Across);
+    four.borders = true;
+    let printed = print(&lib, blank, &settings(|s| s.per_sheet = Some(four)));
+    assert_eq!(printed.pages.len(), 1);
+    // 线只有 0.24 pt 宽，72 dpi 下看不出来，按 288 dpi 画
+    let result = Document::load_bytes(&lib, printed.pdf, None).expect("打开打印结果");
+    let bitmap = result
+        .page(0)
+        .expect("取页")
+        .render(RenderOptions::dpi(288.0))
+        .expect("渲染");
+    // 在 `(x, y)`（pt）处沿 `(dx, dy)` 方向前后 1 pt 里最暗的灰度（右边、下边贴着纸边时不超出位图）
+    let darkest = |x: f32, y: f32, dx: f32, dy: f32| {
+        (-8..=8)
+            .map(|step| {
+                let at = |v: f32, d: f32, size: u32| {
+                    ((v * 4.0 + d * step as f32 / 2.0) as u32).min(size - 1)
+                };
+                bitmap.pixel(at(x, dx, bitmap.width()), at(y, dy, bitmap.height()))[0]
+            })
+            .min()
+            .expect("有像素")
+    };
+    for slot in 0..4 {
+        let [left, top, right, bottom] = a4_cell(four, slot, [0.0, 0.0]);
+        let (middle_x, middle_y) = ((left + right) / 2.0, (top + bottom) / 2.0);
+        for (x, y, dx, dy) in [
+            (left, middle_y, 1.0, 0.0),
+            (right, middle_y, 1.0, 0.0),
+            (middle_x, top, 0.0, 1.0),
+            (middle_x, bottom, 0.0, 1.0),
+        ] {
+            let value = darkest(x, y, dx, dy);
+            assert!(
+                (60..200).contains(&value),
+                "第 {slot} 格 ({x}, {y})：{value}"
+            );
+        }
+        assert_eq!(darkest(middle_x, middle_y, 1.0, 0.0), 255);
+    }
+}
+
+/// 每张纸打印多页时作为图像、灰度、藏起来的对象照样逐页起作用。
+#[test]
+fn image_gray_and_hidden_objects_apply_to_each_page_on_the_sheet() {
+    if !installed() {
+        return;
+    }
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let lib = Library::init().expect("PDFium");
+    let chosen = settings(|s| {
+        s.per_sheet = Some(per_sheet(4, PerSheetOrder::Across));
+        s.as_image = true;
+        s.color = PrintColor::Gray;
+    });
+    // 第 2 页的色块藏起来
+    let hidden = [Vec::new(), vec![0], Vec::new(), Vec::new()];
+    let source = colored(&["1 0 0", "0 1 0", "0 0 1", "1 1 0"]);
+    let printed = print_run(&lib, source, &chosen, None, false, &hidden);
+    assert_eq!(printed.pages.len(), 1);
+    let page = &printed.pages[0];
+    // 按亮度换成灰：红 76、蓝 29、黄 226
+    assert_at(page, (150, 210), [76, 76, 76]);
+    assert_at(page, (445, 210), WHITE);
+    assert_at(page, (150, 630), [29, 29, 29]);
+    assert_at(page, (445, 630), [226, 226, 226]);
+    assert!(page.images >= 3, "位图 {} 张", page.images);
+    assert_eq!(page.paths, 0, "作为图像打印不该有路径");
+}
+
+/// 重复份数又打双面（Print to PDF 不支持双面，这里只看程序送页的先后）：逐份时每份从新的一张纸开始，面数是单数
+/// 的后面补一张空白面；不逐份时按一张纸的正反面重复。
+#[test]
+fn duplex_copies_keep_front_and_back_together() {
+    if !installed() {
+        return;
+    }
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let lib = Library::init().expect("PDFium");
+    for (collate, expected) in [
+        (true, [RED, GREEN, BLUE, WHITE, RED, GREEN, BLUE]),
+        (false, [RED, GREEN, RED, GREEN, BLUE, WHITE, BLUE]),
+    ] {
+        let source = colored(&["1 0 0", "0 1 0", "0 0 1"]);
+        let chosen = settings(|s| {
+            s.copies = 2;
+            s.collate = collate;
+        });
+        let printed = print_run(&lib, source, &chosen, None, true, &[]);
+        assert_eq!(printed.sent, 3);
+        let total = expected.len() as u32;
+        assert_eq!(
+            printed.progress,
+            (1..=total).map(|done| (done, total)).collect::<Vec<_>>()
+        );
+        assert_eq!(printed.pages.len(), expected.len(), "逐份 {collate}");
+        for (index, (page, color)) in printed.pages.iter().zip(expected).enumerate() {
+            let actual = rgb(page, 297, 420);
+            assert!(
+                is_close(actual, color, 12),
+                "逐份 {collate} 第 {} 面应该是 {color:?}，实际 {actual:?}",
+                index + 1
+            );
+        }
+    }
+}
+
+/// 四页 A4：整页黄、带模板图、整页绿、带混合模式。第 2 页左上角一块模板图（黑）、正中红块、右下角蓝块；第 4 页
+/// 蓝底上用 `Screen` 画正中的红块和右下角的绿块。
+fn bitmap_pages_sample() -> Vec<u8> {
+    let yellow = filled("1 1 0");
+    let green = filled("0 1 0");
+    let blend = "0 0 1 rg 0 0 595.28 841.89 re f\n/G gs\n1 0 0 rg 150 300 300 200 re f\n\
+                 0 1 0 rg 450 0 145.28 120 re f";
+    let mask = "0000000000000000>";
+    let stream = |content: &str| {
+        format!(
+            "<< /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        )
+    };
+    let page = |contents: u32, resources: &str| {
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox {A4_BOX} /Contents {contents} 0 R \
+             /Resources << {resources} >> >>"
+        )
+    };
+    assemble(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R 5 0 R 7 0 R 9 0 R] /Count 4 >>".to_owned(),
+        page(4, ""),
+        stream(&yellow),
+        page(6, "/XObject << /M 11 0 R >>"),
+        stream(STENCIL_PAGE),
+        page(8, ""),
+        stream(&green),
+        page(10, "/ExtGState << /G << /BM /Screen >> >>"),
+        stream(blend),
+        format!(
+            "<< /Type /XObject /Subtype /Image /Width 8 /Height 8 /ImageMask true \
+             /BitsPerComponent 1 /Filter /ASCIIHexDecode /Length {} >>\nstream\n{mask}\nendstream",
+            mask.len()
+        ),
+    ])
+}
+
+/// 两页 A4：`first` 画的一页和带模板图的一页（[`STENCIL_PAGE`]）。
+fn stencil_pages(first: &str) -> Vec<u8> {
+    let mask = "0000000000000000>";
+    assemble(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>".to_owned(),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox {A4_BOX} /Contents 4 0 R >>"),
+        format!("<< /Length {} >>\nstream\n{first}\nendstream", first.len()),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox {A4_BOX} /Contents 6 0 R \
+             /Resources << /XObject << /M 7 0 R >> >> >>"
+        ),
+        format!(
+            "<< /Length {} >>\nstream\n{STENCIL_PAGE}\nendstream",
+            STENCIL_PAGE.len()
+        ),
+        format!(
+            "<< /Type /XObject /Subtype /Image /Width 8 /Height 8 /ImageMask true \
+             /BitsPerComponent 1 /Filter /ASCIIHexDecode /Length {} >>\nstream\n{mask}\nendstream",
+            mask.len()
+        ),
+    ])
+}
+
+/// 带模板图的 A4 页的内容（`/M` 是那张模板图）：模板图涂成黑色，在左上角 (30..130, 30..130)；正中红块
+/// (247..347, 371..471)；右下角蓝块 (475..565, 722..812)。都从页面左上角量。
+const STENCIL_PAGE: &str = "1 0 0 rg 247.64 370.94 100 100 re f\n0 0 1 rg 475 30 90 90 re f\n\
+                            0 g q 100 0 0 100 30 711.89 cm /M Do Q";

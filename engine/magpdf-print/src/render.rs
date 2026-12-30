@@ -1,6 +1,7 @@
 //! 用 PDFium 把一页画出来：预览位图、分条画到打印机上（要开 `pdfium` 特性）。
 //!
-//! 预览和打印走同一条路：[`crate::layout::layout`] 排好版，[`crate::geometry`] 换成像素，这里按像素画。
+//! 预览和打印走同一条路：[`crate::layout::layout`]（每张纸打印多页时是 [`crate::nup`]）排好版，[`crate::geometry`]
+//! 换成像素，这里按像素画。
 //! 位图方式（预览、作为图像打印、标签模式）都只渲染页面落在可见范围里的那一块，而且一次最多渲染
 //! [`crate::geometry::MAX_STRIP_BYTES`] 那么大的一条，所以页面再大、打印机分辨率再高，内存也不会跟着涨。
 
@@ -8,8 +9,11 @@ use magpdf_ipc::messages::{PrintAnnotations, PrintColor};
 use pdfium_sys::{Bitmap, Page, Placement, RenderFlags, Rotation, render_placed};
 
 use crate::error::PrintError;
-use crate::geometry::{DeviceGeometry, PixelBox, split_strips, strip_rows};
+use crate::geometry::{
+    DeviceGeometry, FRAME_GRAY, PixelBox, frame_edges, line_px, split_strips, strip_rows,
+};
 use crate::layout::Layout;
+use crate::sheet::BORDER_WIDTH_PT;
 
 /// 不透明的白色（`0xAARRGGBB`）：纸张的底色。
 const WHITE: u32 = 0xFFFF_FFFF;
@@ -247,6 +251,112 @@ pub fn render_preview(page: &Page<'_>, plan: &PreviewPlan) -> Result<Bitmap, Pri
     Ok(bitmap)
 }
 
+/// 每张纸打印多页时的预览底图：一张白纸，像素尺寸和单页预览一样（[`preview_size`]）。页面用
+/// [`draw_on_preview`] 一页一页画上去，边框最后用 [`frame_preview`] 画。
+pub fn blank_preview(paper_pt: [f32; 2], width: u32) -> Bitmap {
+    let (width, height) = preview_size(paper_pt, width);
+    Bitmap::filled(width, height, [255, 255, 255, 255])
+}
+
+/// 纸上的一个矩形（pt）在预览图 `sheet` 上占的像素：四舍五入，和 [`render_preview`] 一样；宽、高至少一个像素。
+fn preview_box(sheet: &Bitmap, paper_pt: [f32; 2], rect: [f32; 4]) -> PixelBox {
+    let scale_x = f64::from(sheet.width()) / f64::from(paper_pt[0]);
+    let scale_y = f64::from(sheet.height()) / f64::from(paper_pt[1]);
+    let to_px =
+        |value: f32, scale: f64| (f64::from(value) * scale).round().clamp(-1.0e9, 1.0e9) as i32;
+    let [left, top, right, bottom] = rect;
+    let (x0, y0) = (to_px(left, scale_x), to_px(top, scale_y));
+    let (x1, y1) = (to_px(right, scale_x), to_px(bottom, scale_y));
+    PixelBox::new(x0, y0, x1.max(x0 + 1), y1.max(y0 + 1))
+}
+
+/// 整张位图的像素范围。
+fn whole_of(bitmap: &Bitmap) -> PixelBox {
+    let side = |value: u32| i32::try_from(value).unwrap_or(i32::MAX);
+    PixelBox::new(0, 0, side(bitmap.width()), side(bitmap.height()))
+}
+
+/// 把一页照排版画到预览图上（每张纸打印多页时）：只改页面矩形落在纸上的那一块，别处（别的格子）不动。先画进这么
+/// 大的一张小位图再拷进来——`render_placed` 每次都先铺白，直接往整张上画会把已经画好的页盖掉。
+pub fn draw_on_preview(
+    page: &Page<'_>,
+    sheet: &mut Bitmap,
+    paper_pt: [f32; 2],
+    layout: &Layout,
+    style: RenderStyle,
+) -> Result<(), PrintError> {
+    let placed = preview_box(sheet, paper_pt, layout.placement);
+    let Some(visible) = placed.intersect(&whole_of(sheet)) else {
+        return Ok(());
+    };
+    let width = u32::try_from(visible.width()).map_err(|_| render_error())?;
+    let height = u32::try_from(visible.height()).map_err(|_| render_error())?;
+    let placement = Placement {
+        x: placed.left - visible.left,
+        y: placed.top - visible.top,
+        width: placed.width(),
+        height: placed.height(),
+    };
+    let mut bitmap = render_placed(
+        page,
+        width,
+        height,
+        placement,
+        rotation_of(layout),
+        style.flags(),
+        WHITE,
+    )
+    .map_err(|_| render_error())?;
+    if style.gray {
+        to_gray(&mut bitmap);
+    }
+    paste(sheet, &bitmap, visible.left, visible.top);
+    Ok(())
+}
+
+/// 把 `source` 整块拷进 `target` 从 `(left, top)` 起的地方；`source` 要整个落在 `target` 里面。
+fn paste(target: &mut Bitmap, source: &Bitmap, left: i32, top: i32) {
+    let stride = target.stride();
+    let left = usize::try_from(left).unwrap_or(0) * 4;
+    let top = usize::try_from(top).unwrap_or(0);
+    let row_bytes = source.width() as usize * 4;
+    for y in 0..source.height() {
+        let start = (top + y as usize) * stride + left;
+        if let Some(row) = target.bgra_mut().get_mut(start..start + row_bytes) {
+            row.copy_from_slice(source.row(y));
+        }
+    }
+}
+
+/// 给预览图上的一页画边框，和打印一样：0.25 pt、50% 灰、至少一个像素，画在页面落在纸上的矩形内侧。
+pub fn frame_preview(sheet: &mut Bitmap, paper_pt: [f32; 2], placement: [f32; 4]) {
+    let placed = preview_box(sheet, paper_pt, placement);
+    let thickness = [
+        line_px(
+            BORDER_WIDTH_PT,
+            f64::from(sheet.width()) / f64::from(paper_pt[0]),
+        ),
+        line_px(
+            BORDER_WIDTH_PT,
+            f64::from(sheet.height()) / f64::from(paper_pt[1]),
+        ),
+    ];
+    let whole = whole_of(sheet);
+    for edge in frame_edges(placed, thickness) {
+        let Some(edge) = edge.intersect(&whole) else {
+            continue;
+        };
+        for y in edge.top..edge.bottom {
+            for x in edge.left..edge.right {
+                let (Ok(x), Ok(y)) = (u32::try_from(x), u32::try_from(y)) else {
+                    continue;
+                };
+                sheet.put_pixel(x, y, [FRAME_GRAY, FRAME_GRAY, FRAME_GRAY, 255]);
+            }
+        }
+    }
+}
+
 /// 检查内容时最多渲染多少个像素：只要看有没有东西，大致画出来就行。
 const MAX_CHECK_PIXELS: u64 = 6_000_000;
 
@@ -408,14 +518,16 @@ pub use job::{PrintRun, Sent, print_document};
 mod job {
     use std::path::Path;
 
-    use magpdf_ipc::messages::PrintScale;
+    use magpdf_ipc::messages::{PerSheet, PrintScale};
     use pdfium_sys::{Document, HiddenObjects, LayerFilter};
 
     use super::{PixelBox, StripPlan, render_strips, rotation_of};
     use crate::error::PrintError;
-    use crate::geometry::{IMAGE_DPI_CAP, render_divisor};
+    use crate::geometry::{DeviceGeometry, IMAGE_DPI_CAP, render_divisor};
     use crate::layout::{LayoutInput, layout};
+    use crate::nup::{NupSheet, nup_place, nup_sheet};
     use crate::render::RenderStyle;
+    use crate::sides::side_order;
     use crate::win::{DevMode, PrintDc};
 
     /// 一次打印要的全部东西。
@@ -428,8 +540,11 @@ mod job {
         pub title: &'a str,
         /// 打印到文件的打印机要写的文件；别的打印机必须是 `None`（给了会把输出改到文件里）。
         pub output: Option<&'a Path>,
+        /// 一页一张时的缩放；每张纸打印多页时不看它（每页缩放到格子里）。
         pub scale: PrintScale,
         pub offset_mm: [f32; 2],
+        /// 每张纸打印多页（见 [`crate::nup`]）；`None` 是一页一张。
+        pub per_sheet: Option<PerSheet>,
         pub style: RenderStyle,
         /// 作为图像打印：先渲染成位图再送。标签模式（`style.label`）也走位图。
         pub as_image: bool,
@@ -437,8 +552,11 @@ mod job {
         pub max_dpi: Option<u32>,
         /// 这里自己重复送几份（驱动负责的份数不算在里面），至少 1。
         pub copies: u32,
-        /// 自己重复送份数时：逐份是整份整份重复，不逐份是每页连着重复。
+        /// 自己重复送份数时：逐份是整份整份重复，不逐份是每一面连着重复。
         pub collate: bool,
+        /// 打在纸的两面（驱动设置里开了双面）：自己重复送份数时，逐份的每一份从新的一张纸开始，不逐份按一张纸的
+        /// 正反两面成对重复（见 [`crate::sides`]）。
+        pub duplex: bool,
         /// 每一页不打的对象（界面上隐藏着的，页内层级序号，见 `page.extract` 的返回值），和要打的页一一对应；
         /// 空的就是都打。
         pub hidden: &'a [Vec<u32>],
@@ -488,8 +606,85 @@ mod job {
         Ok(())
     }
 
+    /// 一次打印里每一面都一样的东西。
+    struct Press {
+        geometry: DeviceGeometry,
+        /// 纸张的宽、高和可打印区域（pt）。
+        paper: [f32; 2],
+        printable: [f32; 4],
+        /// 作为图像打印：渲染成位图再送。
+        bitmap_mode: bool,
+        /// 位图按设备分辨率的几分之一渲染。
+        divisor: u32,
+        /// 每张纸打印多页时纸怎么分；一页一张是 `None`。
+        nup: Option<NupSheet>,
+    }
+
+    /// 把第 `index` 页画到当前这一面上（每张纸打印多页时放在第 `slot` 格），返回页面在设备上占的矩形（画边框用）。
+    fn draw_page(
+        dc: &PrintDc,
+        doc: &Document<'_>,
+        run: &PrintRun<'_>,
+        press: &Press,
+        index: usize,
+        slot: u32,
+    ) -> Result<PixelBox, PrintError> {
+        // 每次另开一份页面句柄：让隐藏对象不参与渲染会在句柄里的对象上留下“已修改”的标记，画完这页就关掉
+        let page = doc.load_page(index).map_err(|_| read_failed(index))?;
+        let skip: Vec<usize> = run
+            .hidden
+            .get(index)
+            .into_iter()
+            .flatten()
+            .map(|&z| z as usize)
+            .collect();
+        // 矢量、作为图像、标签模式画的都是这一份页面
+        let _hidden = HiddenObjects::apply(&page, LayerFilter::Without(&skip))
+            .map_err(|_| PrintError::Other(format!("第 {} 页的隐藏对象没能跳过", index + 1)))?;
+        let size = [page.width(), page.height()];
+        let placed = match &press.nup {
+            Some(nup) => nup_place(nup, slot, size, press.printable, run.offset_mm),
+            None => layout(&LayoutInput {
+                page: size,
+                paper: press.paper,
+                printable: press.printable,
+                scale: run.scale,
+                offset_mm: run.offset_mm,
+            }),
+        }
+        .map_err(|error| PrintError::Other(format!("第 {} 页没法排版：{error}", index + 1)))?;
+        let placement = press.geometry.device_box(placed.placement);
+        let rotation = rotation_of(&placed);
+
+        if press.bitmap_mode {
+            // 只画页面和可打印区域重叠的那一块，页面以外是白纸，不用送
+            if let Some(clip) = placement.intersect(&press.geometry.device_clip()) {
+                let strips = StripPlan {
+                    placement,
+                    clip,
+                    divisor: press.divisor,
+                    rotation,
+                    style: run.style,
+                };
+                render_strips(&page, &strips, |bitmap, dest: PixelBox| {
+                    dc.blit_bgra(
+                        bitmap.bgra(),
+                        bitmap.width(),
+                        bitmap.height(),
+                        bitmap.stride(),
+                        dest,
+                    )
+                })?;
+            }
+        } else {
+            dc.render_page(&page, placement, rotation, run.style.flags())?;
+        }
+        Ok(placement)
+    }
+
     /// 把 `doc` 的前 `page_count` 页按顺序送进打印队列，返回送了几页（不算重复的份数）和队列里的任务编号。
-    /// `progress(done, total)` 每送完一页调一次，`total` 是要送的总页数（含自己重复的）。
+    /// 每张纸打印多页时按打印的先后每几页排在一面上（见 [`crate::nup`]），纸怎么分照第一页定。`progress(done, total)`
+    /// 每送完一面调一次，`total` 是要送的总面数（含自己重复的份数和双面时补的空白面）。
     ///
     /// 任何一步出错都会丢掉整个任务（设备上下文析构时 `AbortDoc`），不会留下打了一半的任务。
     pub fn print_document(
@@ -507,69 +702,68 @@ mod job {
         let geometry = dc.geometry();
         let paper = geometry.paper_pt();
         let printable = geometry.printable_pt();
-        let bitmap_mode = run.as_image || run.style.label || run.max_dpi.is_some();
-        let divisor = match run.max_dpi {
-            Some(cap) => render_divisor(geometry.dpi, cap.min(IMAGE_DPI_CAP)),
-            None if run.style.label => 1,
-            None => render_divisor(geometry.dpi, IMAGE_DPI_CAP),
+        // 纸太小这类问题在开始任务之前就说
+        let nup = match run.per_sheet {
+            Some(per_sheet) => {
+                let first = doc.load_page(0).map_err(|_| read_failed(0))?;
+                let size = [first.width(), first.height()];
+                let sheet = nup_sheet(paper, printable, per_sheet, size)
+                    .map_err(|error| PrintError::Other(format!("没法排版：{error}")))?;
+                Some(sheet)
+            }
+            None => None,
         };
+        let per_side = nup.as_ref().map_or(1, |sheet| sheet.cells.len().max(1));
+        let press = Press {
+            geometry,
+            paper,
+            printable,
+            bitmap_mode: run.as_image || run.style.label || run.max_dpi.is_some(),
+            divisor: match run.max_dpi {
+                Some(cap) => render_divisor(geometry.dpi, cap.min(IMAGE_DPI_CAP)),
+                None if run.style.label => 1,
+                None => render_divisor(geometry.dpi, IMAGE_DPI_CAP),
+            },
+            nup,
+        };
+        let borders = run.per_sheet.is_some_and(|per_sheet| per_sheet.borders);
 
         let spool_job = dc.start_doc(run.title, run.output)?;
-        let sequence: Vec<usize> = if run.collate {
-            (0..copies).flat_map(|_| 0..page_count).collect()
-        } else {
-            (0..page_count)
-                .flat_map(|index| std::iter::repeat_n(index, copies))
-                .collect()
-        };
-        let total = u32::try_from(sequence.len()).unwrap_or(u32::MAX);
-        for (sent, &index) in sequence.iter().enumerate() {
-            // 每次另开一份页面句柄：让隐藏对象不参与渲染会在句柄里的对象上留下“已修改”的标记，打完这页就关掉
-            let page = doc.load_page(index).map_err(|_| read_failed(index))?;
-            let skip: Vec<usize> = run
-                .hidden
-                .get(index)
-                .into_iter()
-                .flatten()
-                .map(|&z| z as usize)
-                .collect();
-            // 矢量、作为图像、标签模式画的都是这一份页面
-            let _hidden = HiddenObjects::apply(&page, LayerFilter::Without(&skip))
-                .map_err(|_| PrintError::Other(format!("第 {} 页的隐藏对象没能跳过", index + 1)))?;
-            let placed = layout(&LayoutInput {
-                page: [page.width(), page.height()],
-                paper,
-                printable,
-                scale: run.scale,
-                offset_mm: run.offset_mm,
-            })
-            .map_err(|error| PrintError::Other(format!("第 {} 页没法排版：{error}", index + 1)))?;
-            let placement = geometry.device_box(placed.placement);
-            let rotation = rotation_of(&placed);
-
+        let order = side_order(
+            page_count.div_ceil(per_side),
+            copies,
+            run.collate,
+            run.duplex,
+        );
+        let total = u32::try_from(order.len()).unwrap_or(u32::MAX);
+        for (sent, side) in order.into_iter().enumerate() {
             dc.start_page()?;
-            if bitmap_mode {
-                // 只画页面和可打印区域重叠的那一块，页面以外是白纸，不用送
-                if let Some(clip) = placement.intersect(&geometry.device_clip()) {
-                    let strips = StripPlan {
-                        placement,
-                        clip,
-                        divisor,
-                        rotation,
-                        style: run.style,
-                    };
-                    render_strips(&page, &strips, |bitmap, dest: PixelBox| {
-                        dc.blit_bgra(
-                            bitmap.bgra(),
-                            bitmap.width(),
-                            bitmap.height(),
-                            bitmap.stride(),
-                            dest,
-                        )
-                    })?;
+            // `None` 是双面时为了让下一份从新的一张纸开始补的空白面
+            if let Some(side) = side {
+                let first = side * per_side;
+                let count = page_count.min(first + per_side) - first;
+                // 一面上的页按格子从上到下、从左到右画（见 `NupSheet::draw_order`），单页就是第 0 格
+                let slots = press
+                    .nup
+                    .as_ref()
+                    .map_or_else(|| vec![0], |nup| nup.draw_order(count));
+                let mut drawn = Vec::with_capacity(count);
+                for slot in slots {
+                    drawn.push(draw_page(
+                        &dc,
+                        doc,
+                        run,
+                        &press,
+                        first + slot as usize,
+                        slot,
+                    )?);
                 }
-            } else {
-                dc.render_page(&page, placement, rotation, run.style.flags())?;
+                // 边框等这一面的页都画完了再画：分条送的位图是不透明的白底，先画的框会被盖掉
+                if borders {
+                    for rect in drawn {
+                        dc.frame(rect)?;
+                    }
+                }
             }
             dc.end_page()?;
             progress(u32::try_from(sent + 1).unwrap_or(u32::MAX), total);

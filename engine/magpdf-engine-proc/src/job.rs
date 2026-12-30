@@ -205,9 +205,9 @@ fn impose(source: &str, output: &str, layout: &ImposeLayout) -> Result<u32, Stri
 }
 
 /// 打印：`source` 是主进程用 `page.extract` 写的要打的那几页（已经是打印的先后，重复的页取了几份就打几次），
-/// 一页一页送进打印机，每送完一页写一行进度；`output` 只有打印到文件的打印机（Microsoft Print to PDF 之类）才用，
-/// 别的打印机给了也不理（给了会把输出改到文件里，纸就打不出来了）。做成了报一遍送了几页（份数不算）和打印队列里
-/// 的任务编号。
+/// 一面一面送进打印机（一页一张时一面是一页，每张纸打印多页时一面排几页），每送完一面写一行进度；`output` 只有
+/// 打印到文件的打印机（Microsoft Print to PDF 之类）才用，别的打印机给了也不理（给了会把输出改到文件里，纸就打不
+/// 出来了）。做成了报一遍送了几页（份数不算）和打印队列里的任务编号。
 ///
 /// 取消是主进程直接结束这个进程：打印任务没有 `EndDoc` 就中断的话，系统的后台处理程序会丢掉它，不会留下
 /// 打了一半还继续出纸的任务。测试里拿 Print to PDF 验证了：被结束之后不会写出任何内容，但任务进程没了之后过
@@ -226,7 +226,7 @@ fn print(
     max_dpi: Option<u32>,
 ) -> Result<JobLine, String> {
     use magpdf_engine::print_forms;
-    use magpdf_ipc::messages::{PrintAnnotations, PrinterStatus};
+    use magpdf_ipc::messages::{PrintAnnotations, PrintDuplex, PrinterStatus};
     use magpdf_print::PrintError;
     use magpdf_print::check::check_settings;
     use magpdf_print::render::{PrintRun, RenderStyle, print_document};
@@ -273,11 +273,13 @@ fn print(
         output: target,
         scale: settings.scale,
         offset_mm: settings.offset_mm,
+        per_sheet: settings.per_sheet,
         style: RenderStyle::new(settings.color, settings.annotations, settings.label),
         as_image: settings.as_image,
         max_dpi,
         copies: prepared.software_copies,
         collate: settings.collate,
+        duplex: prepared.devmode.duplex() != PrintDuplex::None,
         hidden,
     };
     print_document(&doc, page_count, &run, |done, total| {

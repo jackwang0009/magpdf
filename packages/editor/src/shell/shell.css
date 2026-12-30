@@ -4994,6 +4994,12 @@ button.mg-history-step:not(:disabled):hover {
 .mg-print-unit {
   color: var(--mg-text-muted);
 }
+/* 每张纸打多页时下拉旁边的“每页约 35%” */
+.mg-print-per-scale {
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
+  white-space: nowrap;
+}
 .mg-print-advanced {
   padding-top: 6px;
   border-top: 1px solid var(--mg-line);

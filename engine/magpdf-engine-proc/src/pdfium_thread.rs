@@ -45,14 +45,18 @@ use magpdf_ipc::messages::{
     AnnotSummary, BarcodeReadParams, BatchTableOptions, BlendMode, BuiltinTemplate, CheckboxParams,
     Color, CompPreview, ComponentParamValue, ComponentParams, DocInfo, DocPermissions,
     ExportFormat, ImageSource, MAX_BLANK_PAGES, MAX_BLANK_SIDE_PT, ObjectColors, OverlayBasePage,
-    PickedColor, PrintAnnotations, PrintCheck, PrintLayoutCalibrationParams,
+    PerSheet, PickedColor, PlacedPage, PrintAnnotations, PrintCheck, PrintLayoutCalibrationParams,
     PrintLayoutCheckParams, PrintLayoutPreviewParams, PrintPreview, SaveMode,
     TemplateInspectParams, TemplatePreview, TextCheckNumbersParams, TextRange, TransformLabel,
     UsedColor, WrongNumber,
 };
 use magpdf_print::barcode::{Capture, CheckError, Inspection, capture, check_page};
 use magpdf_print::layout::{Layout, LayoutError, LayoutInput, layout};
-use magpdf_print::render::{PreviewPlan, RenderStyle, content_outside_printable, render_preview};
+use magpdf_print::nup::{nup_place, nup_sheet};
+use magpdf_print::render::{
+    PreviewPlan, RenderStyle, blank_preview, content_outside_printable, draw_on_preview,
+    frame_preview, render_preview,
+};
 use magpdf_table::Table;
 use pdfium_sys::{
     Annotation, Bitmap, Document, HiddenObjects, LayerFilter, Library, Matrix, Page, PageGeometry,
@@ -3792,6 +3796,9 @@ fn layout_error(error: LayoutError) -> EngineError {
         LayoutError::Printable => "可打印区域不合法",
         LayoutError::Scale => "自定义缩放比例不合法",
         LayoutError::Offset => "打印偏移不合法",
+        LayoutError::PagesPerSheet => "每张纸打印的页数只能是 2、4、6、9、16",
+        LayoutError::Slot => "要放的页超出了这一张纸的格数",
+        LayoutError::PaperTooSmall => "纸太小，一张排不下这么多页",
     })
 }
 
@@ -3874,7 +3881,7 @@ impl PdfiumState {
     /// 2000）、高按纸张的比例；页面伸出纸张的部分不画，灰度、批注、标签模式的不平滑都和真正打印一样。
     /// 排版用 `magpdf-print` 里和任务进程同一个函数，所以这里看到的位置就是打出来的位置。
     /// `clipped` 看渲染出来的像素：有内容落在可打印区域外面才算。`params.hidden` 里的对象当它们不在。
-    /// 不是修改，文档、撤销记录都不变。
+    /// 每张纸打印多页时（`params.per_sheet`）见 [`Self::print_preview_sheet`]。不是修改，文档、撤销记录都不变。
     fn print_preview(
         &mut self,
         params: &PrintLayoutPreviewParams,
@@ -3884,6 +3891,9 @@ impl PdfiumState {
         }
         if params.paper.iter().any(|side| *side > MAX_PAPER_PT) {
             return Err(EngineError::InvalidArgument("纸张尺寸不合法"));
+        }
+        if let Some(per_sheet) = params.per_sheet {
+            return self.print_preview_sheet(params, per_sheet);
         }
         let style = RenderStyle::new(params.color, params.annotations, params.label);
         let render_error = |error: magpdf_print::PrintError| EngineError::Render(error.to_string());
@@ -3930,6 +3940,102 @@ impl PdfiumState {
             clipped,
             size_mismatch: placed.size_mismatch,
             fit_scale: placed.fit_scale,
+            pages: Vec::new(),
+        })
+    }
+
+    /// 每张纸打印多页时的预览：这一张上的页（`params.sheet_pages`，没给就只有 `page_id`）按先后排进格子，一页一页
+    /// 画到同一张白纸上，最后画边框。纸怎么分照整个任务的第一页定，和打印任务、条码检查用的是同一对函数
+    /// （[`nup_sheet`]、[`nup_place`]）。返回值里原有的 `placement`、`rotated`、`scale` 是这一张第一页的，
+    /// `clipped` 是有没有哪一页被切，`pages` 是每一页落在哪里。
+    fn print_preview_sheet(
+        &mut self,
+        params: &PrintLayoutPreviewParams,
+        per_sheet: PerSheet,
+    ) -> std::result::Result<PrintPreview, EngineError> {
+        if params.label {
+            return Err(EngineError::InvalidArgument("标签模式下不能一张纸打多页"));
+        }
+        let (first_page_id, page_ids) = match &params.sheet_pages {
+            Some(sheet) => (sheet.first_page_id, sheet.page_ids.clone()),
+            None => (params.page_id, vec![params.page_id]),
+        };
+        if page_ids.is_empty() || page_ids.len() > per_sheet.pages as usize {
+            return Err(EngineError::InvalidArgument("这一张上的页数不对"));
+        }
+        let style = RenderStyle::new(params.color, params.annotations, params.label);
+        let render_error = |error: magpdf_print::PrintError| EngineError::Render(error.to_string());
+        let first_page = self.printed_page_size(
+            params.doc_id,
+            first_page_id,
+            &params.hidden,
+            params.annotations,
+        )?;
+        let sheet = nup_sheet(params.paper, params.printable, per_sheet, first_page)
+            .map_err(layout_error)?;
+        let mut bitmap = blank_preview(params.paper, params.width);
+        let mut pages = Vec::with_capacity(page_ids.len());
+        for (slot, &page_id) in (0..).zip(&page_ids) {
+            let placed = self.with_printed_page(
+                params.doc_id,
+                page_id,
+                &params.hidden,
+                true,
+                params.annotations,
+                |page| {
+                    let size = [page.width(), page.height()];
+                    let placed = nup_place(&sheet, slot, size, params.printable, params.offset_mm)
+                        .map_err(layout_error)?;
+                    draw_on_preview(page, &mut bitmap, params.paper, &placed, style)
+                        .map_err(render_error)?;
+                    let clipped = content_outside_printable(page, &placed, params.printable, style)
+                        .map_err(render_error)?;
+                    Ok(PlacedPage {
+                        placement: placed.placement,
+                        rotated: placed.rotated,
+                        scale: placed.scale,
+                        clipped,
+                    })
+                },
+            )?;
+            pages.push(placed);
+        }
+        if per_sheet.borders {
+            for page in &pages {
+                frame_preview(&mut bitmap, params.paper, page.placement);
+            }
+        }
+        let png =
+            encode_png(&bitmap).ok_or_else(|| EngineError::Render("预览图编码失败".to_owned()))?;
+        // 上面查过了：至少有一页
+        let first = pages
+            .first()
+            .copied()
+            .ok_or(EngineError::InvalidArgument("这一张上的页数不对"))?;
+        Ok(PrintPreview {
+            png,
+            paper: params.paper,
+            printable: params.printable,
+            placement: first.placement,
+            rotated: sheet.turned,
+            scale: first.scale,
+            clipped: pages.iter().any(|page| page.clipped),
+            size_mismatch: false,
+            fit_scale: first.scale,
+            pages,
+        })
+    }
+
+    /// 打印时这一页显示出来的宽、高（pt），看的是和预览、打印同一份页面（见 [`Self::with_printed_page`]）。
+    fn printed_page_size(
+        &mut self,
+        doc_id: u32,
+        page_id: u32,
+        hidden: &[u64],
+        annotations: PrintAnnotations,
+    ) -> std::result::Result<[f32; 2], EngineError> {
+        self.with_printed_page(doc_id, page_id, hidden, true, annotations, |page| {
+            Ok([page.width(), page.height()])
         })
     }
 
@@ -3958,7 +4064,8 @@ const MAX_CHECK_DPI: u32 = 2400;
 impl PdfiumState {
     /// 打印前的条码检查（《接口协议》12.3 `print.check`）：这一页上有哪些条码（码制、内容、在纸上的位置、
     /// 模块宽度），按打印设置排在纸上之后有没有问题：读不出来（`unreadable`）、被可打印区域切掉（`cut`）、
-    /// 模块太窄（`smallModule`）。`sheet` 是 `None` 时没有打印设置，纸张就是页面本身。
+    /// 模块太窄（`smallModule`）。`sheet` 是 `None` 时没有打印设置，纸张就是页面本身。每张纸打印多页时
+    /// （`sheet.per_sheet` 和 `slot` 都有）按这一页放在那一格里的样子查。
     /// 排版用 `magpdf-print` 里和预览、任务进程同一个函数，所以这里看到的位置就是打出来的位置。
     /// `params.hidden` 里的对象当它们不在：藏起来的条码不出现在结果里。另给出这一页要打出来的组件里写着的列名
     /// 占位符（[`batch::page_placeholders`]）：有的话这是按表格批量生成的模板，条码画的是示例。不是修改，文档、撤销
@@ -3979,13 +4086,27 @@ impl PdfiumState {
         {
             return Err(EngineError::InvalidArgument("纸张尺寸不合法"));
         }
+        let per_sheet = params.sheet.and_then(|sheet| sheet.per_sheet);
+        if per_sheet.is_some() && params.label {
+            return Err(EngineError::InvalidArgument("标签模式下不能一张纸打多页"));
+        }
+        // 每张纸打印多页时纸怎么分照整个任务的第一页定
+        let first_page = match per_sheet.and(params.slot) {
+            Some(slot) => Some(self.printed_page_size(
+                params.doc_id,
+                slot.first_page_id,
+                &params.hidden,
+                params.annotations,
+            )?),
+            None => None,
+        };
         let mut check = self.with_printed_page(
             params.doc_id,
             params.page_id,
             &params.hidden,
             true,
             params.annotations,
-            |page| check_page(page, params).map_err(check_error),
+            |page| check_page(page, params, first_page).map_err(check_error),
         )?;
         // 只打表单域时页面内容不打：没有可查的条码，也说不上模板
         if params.annotations == PrintAnnotations::FormsOnly {

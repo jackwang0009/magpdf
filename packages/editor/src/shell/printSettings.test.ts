@@ -6,6 +6,7 @@ import { resolveRange } from './printRange';
 import {
   checkPrint,
   copiesOf,
+  countText,
   defaultFields,
   dpiText,
   fieldsAfterDriver,
@@ -13,10 +14,12 @@ import {
   hasOffset,
   mmText,
   offsetOf,
+  pagesPerSheet,
   paperLabel,
   percentOf,
   previewSettings,
   scaleOf,
+  sheetsFor,
   shrinkPercent,
 } from './printSettings';
 import type { PrintFields } from './printSettings';
@@ -47,6 +50,12 @@ function fields(patch: Partial<PrintFields> = {}): PrintFields {
 
 const ALL_PAGES = resolveRange('all', '', { pageCount: 3, currentPage: 0, selected: [] });
 
+/** 点“打印”时交给宿主的设置（填的东西都对时）。 */
+function checkedSettings(picked: PrintFields) {
+  const check = checkPrint('P1', caps(), picked, ALL_PAGES);
+  return check.ok ? check.settings : null;
+}
+
 describe('打印对话框的默认值', () => {
   it('没问到打印机时：全部、1 份、实际大小、文档和批注、彩色、单面', () => {
     expect(defaultFields('all')).toEqual({
@@ -57,6 +66,9 @@ describe('打印对话框的默认值', () => {
       collate: false,
       scale: 'actual',
       percent: '100',
+      perSheet: 1,
+      order: 'across',
+      borders: false,
       duplex: 'none',
       color: 'color',
       annotations: 'docAndAnnots',
@@ -356,6 +368,73 @@ describe('能不能打印', () => {
       ok: false,
       problem: t.print.problems.offset,
     });
+  });
+});
+
+describe('每张纸打多页', () => {
+  const multi = { perSheet: 4, order: 'down', borders: true } as const;
+
+  it('带上每张几页、顺序、边框；缩放固定送“适合纸张”，不管缩放那一项选的、填的是什么', () => {
+    const picked = fields({ ...multi, scale: 'custom', percent: '37' });
+    for (const settings of [previewSettings('P1', caps(), picked), checkedSettings(picked)]) {
+      expect(settings).toMatchObject({
+        perSheet: { pages: 4, order: 'down', borders: true },
+        scale: { mode: 'fit' },
+      });
+    }
+  });
+
+  it('一页一张时不带 perSheet，缩放照选的', () => {
+    const settings = previewSettings('P1', caps(), fields({ scale: 'custom', percent: '37' }));
+    expect(settings).not.toHaveProperty('perSheet');
+    expect(settings!.scale).toEqual({ mode: 'custom', percent: 37 });
+  });
+
+  it('藏起来的百分比框里写错了，也不挡预览和打印', () => {
+    const bad = fields({ ...multi, scale: 'custom', percent: 'x' });
+    expect(previewSettings('P1', caps(), bad)).not.toBeNull();
+    expect(checkPrint('P1', caps(), bad, ALL_PAGES).ok).toBe(true);
+    // 改回一页一张（缩放那一行又出来了），照样要填对
+    expect(previewSettings('P1', caps(), { ...bad, perSheet: 1 })).toBeNull();
+    expect(checkPrint('P1', caps(), { ...bad, perSheet: 1 }, ALL_PAGES)).toEqual({
+      ok: false,
+      problem: t.print.problems.percent,
+    });
+  });
+
+  it('标签模式下一页一张：标签要 1:1，选过的几页留着但不带过去，缩放照选的', () => {
+    const labelled = fields({ ...multi, label: true, scale: 'actual' });
+    expect(pagesPerSheet(labelled)).toBe(1);
+    expect(labelled.perSheet).toBe(4);
+    const settings = previewSettings('P1', caps(), labelled);
+    expect(settings).not.toHaveProperty('perSheet');
+    expect(settings!.scale).toEqual({ mode: 'actual' });
+    expect(pagesPerSheet({ ...labelled, label: false })).toBe(4);
+  });
+
+  it('换打印机、在驱动属性里改过之后：选的每张几页、顺序、边框都留着', () => {
+    const before = fields(multi);
+    expect(fieldsForPrinter(before, caps())).toMatchObject(multi);
+    expect(fieldsAfterDriver(before, caps(), caps())).toMatchObject(multi);
+  });
+
+  it('排成几张：最后一张排不满也算一张', () => {
+    expect([1, 4, 5, 8, 9].map((pages) => sheetsFor(pages, 4))).toEqual([1, 1, 2, 2, 3]);
+    expect(sheetsFor(0, 4)).toBe(0);
+    expect(sheetsFor(3, 1)).toBe(3);
+  });
+
+  it('范围下面写的：单面写几张纸；双面写几面、几张纸（一张纸两面）；多于 1 份时带上份数', () => {
+    expect(countText(5, 1, 1, false)).toBe('共打印 5 页');
+    expect(countText(5, 3, 1, true)).toBe('共打印 5 页，3 份');
+    expect(countText(5, 1, 4, false)).toBe('共打印 5 页，排成 2 张纸');
+    expect(countText(8, 1, 4, false)).toBe('共打印 8 页，排成 2 张纸');
+    expect(countText(9, 1, 4, true)).toBe('共打印 9 页，排成 3 面，2 张纸');
+    expect(countText(16, 1, 4, true)).toBe('共打印 16 页，排成 4 面，2 张纸');
+    expect(countText(3, 1, 4, true)).toBe('共打印 3 页，排成 1 面，1 张纸');
+    expect(countText(5, 2, 2, false)).toBe('共打印 5 页，排成 3 张纸，2 份');
+    // 份数填错了（null）不写份数
+    expect(countText(5, null, 2, false)).toBe('共打印 5 页，排成 3 张纸');
   });
 });
 

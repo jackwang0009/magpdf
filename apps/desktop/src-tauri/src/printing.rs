@@ -36,7 +36,7 @@ use magpdf_ipc::messages::{
     PrintDuplex, PrintLayoutCalibrationParams, PrintLayoutCheckParams, PrintLayoutPreviewParams,
     PrintPermission, PrintPreview, PrintPreviewParams, PrintScale, PrintSettings, PrintSheet,
     PrintStartParams, PrinterCapabilities, PrinterCapabilitiesParams, PrinterInfo,
-    PrinterOffsetParams, PrinterPropertiesParams, RpcError, method,
+    PrinterOffsetParams, PrinterPropertiesParams, RpcError, SheetSlot, method,
 };
 use magpdf_print::PrintError;
 use magpdf_print::check::{
@@ -170,6 +170,8 @@ pub(crate) async fn print_preview(
         offset_mm: settings.offset_mm,
         label: settings.label,
         width: params.width,
+        per_sheet: settings.per_sheet,
+        sheet_pages: params.sheet_pages,
         hidden: params.hidden,
     };
     shell.still(&pin)?;
@@ -190,11 +192,13 @@ const UNSELECTED_DPI: u32 = 203;
 
 /// 请引擎 `print.check` 的参数。有打印设置时（`printer` 是设置和向打印机问好的纸张、可打印区域、分辨率）：排版、
 /// 批注、标签模式按设置；没有时纸张就是页面本身、实际大小，按 [`UNSELECTED_DPI`] 的标签打印机算（标签模式，连批注
-/// 一起画）。`hidden`（界面上隐藏着的对象）原样带过去。分辨率按打出来实际的算（`dpi_cap` 见 [`dpi_cap`]）。
+/// 一起画）。每张纸打印多页时（`settings.per_sheet`）`slot` 说这一页放在第几格，没有打印设置时用不着，不带。
+/// `hidden`（界面上隐藏着的对象）原样带过去。分辨率按打出来实际的算（`dpi_cap` 见 [`dpi_cap`]）。
 fn check_request(
     doc_id: u32,
     page_id: u32,
     printer: Option<(&PrintSettings, &DeviceGeometry)>,
+    slot: Option<SheetSlot>,
     hidden: Vec<u64>,
     dpi_cap: Option<u32>,
 ) -> PrintLayoutCheckParams {
@@ -207,7 +211,9 @@ fn check_request(
                 printable: geometry.printable_pt(),
                 scale: settings.scale,
                 offset_mm: settings.offset_mm,
+                per_sheet: settings.per_sheet,
             }),
+            slot,
             dpi: printed_dpi(geometry.dpi, dpi_cap),
             annotations: settings.annotations,
             label: settings.label,
@@ -217,6 +223,7 @@ fn check_request(
             doc_id,
             page_id,
             sheet: None,
+            slot: None,
             dpi: printed_dpi([UNSELECTED_DPI; 2], dpi_cap),
             annotations: PrintAnnotations::DocAndAnnots,
             label: true,
@@ -247,6 +254,7 @@ pub(crate) async fn print_check(
         params.doc_id,
         params.page_id,
         params.settings.as_ref().zip(geometry.as_ref()),
+        params.slot,
         params.hidden,
         dpi_cap(&doc),
     );
@@ -407,6 +415,7 @@ fn calibration_settings(settings: &PrintSettings) -> PrintSettings {
         duplex: PrintDuplex::None,
         annotations: PrintAnnotations::DocOnly,
         as_image: false,
+        per_sheet: None,
         ..settings.clone()
     }
 }
@@ -786,7 +795,9 @@ mod tests {
 
     use std::ffi::OsString;
 
-    use magpdf_ipc::messages::{DocPermissions, PrintColor, PrinterStatus};
+    use magpdf_ipc::messages::{
+        DocPermissions, PerSheet, PerSheetOrder, PrintColor, PrinterStatus,
+    };
     use serde_json::json;
 
     use super::*;
@@ -813,6 +824,7 @@ mod tests {
             offset_mm: [0.0, 0.0],
             as_image: false,
             label: false,
+            per_sheet: None,
         }
     }
 
@@ -883,6 +895,7 @@ mod tests {
             offset_mm: [1.5, -2.0],
             as_image: true,
             label: true,
+            per_sheet: Some(several(4)),
             ..settings("标签机")
         };
         let used = calibration_settings(&chosen);
@@ -890,6 +903,7 @@ mod tests {
             (used.copies, used.collate, used.as_image),
             (1, false, false)
         );
+        assert_eq!(used.per_sheet, None, "校准页一页一张");
         assert_eq!(used.scale, PrintScale::Actual);
         assert_eq!(used.duplex, PrintDuplex::None);
         assert_eq!(used.annotations, PrintAnnotations::DocOnly);
@@ -960,7 +974,7 @@ mod tests {
         chosen.annotations = PrintAnnotations::DocOnly;
         chosen.label = true;
         let geometry = label_geometry();
-        let request = check_request(7, 3, Some((&chosen, &geometry)), vec![12, 4], None);
+        let request = check_request(7, 3, Some((&chosen, &geometry)), None, vec![12, 4], None);
         assert_eq!((request.doc_id, request.page_id), (7, 3));
         assert_eq!(request.hidden, [12, 4]);
         assert_eq!(request.dpi, [203, 203]);
@@ -982,14 +996,52 @@ mod tests {
         // 不是标签模式、带批注：照设置
         chosen.label = false;
         chosen.annotations = PrintAnnotations::DocAndAnnots;
-        let request = check_request(7, 3, Some((&chosen, &geometry)), Vec::new(), None);
+        let request = check_request(7, 3, Some((&chosen, &geometry)), None, Vec::new(), None);
         assert!(!request.label);
         assert_eq!(request.annotations, PrintAnnotations::DocAndAnnots);
     }
 
+    fn several(pages: u32) -> PerSheet {
+        PerSheet {
+            pages,
+            order: PerSheetOrder::Across,
+            borders: true,
+        }
+    }
+
+    #[test]
+    fn a_check_for_several_pages_per_sheet_carries_the_layout_and_the_slot() {
+        let mut chosen = settings("P");
+        chosen.per_sheet = Some(several(4));
+        let geometry = label_geometry();
+        let slot = SheetSlot {
+            first_page_id: 2,
+            slot: 3,
+        };
+        let request = check_request(
+            7,
+            3,
+            Some((&chosen, &geometry)),
+            Some(slot),
+            Vec::new(),
+            None,
+        );
+        assert_eq!(request.sheet.unwrap().per_sheet, Some(several(4)));
+        assert_eq!(request.slot, Some(slot));
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            json["sheet"]["perSheet"],
+            json!({ "pages": 4, "order": "across", "borders": true })
+        );
+        assert_eq!(json["slot"], json!({ "firstPageId": 2, "slot": 3 }));
+        // 没有打印设置时格子用不着
+        let request = check_request(7, 3, None, Some(slot), Vec::new(), None);
+        assert_eq!((request.sheet, request.slot), (None, None));
+    }
+
     #[test]
     fn a_check_without_settings_takes_the_page_as_it_is_on_a_203_dpi_label_printer() {
-        let request = check_request(7, 3, None, vec![5], None);
+        let request = check_request(7, 3, None, None, vec![5], None);
         assert_eq!(request.hidden, [5]);
         assert_eq!(request.sheet, None);
         assert_eq!(request.dpi, [203, 203]);
@@ -1000,7 +1052,7 @@ mod tests {
 
     #[test]
     fn the_check_request_has_the_shape_the_engine_expects() {
-        let json = serde_json::to_value(check_request(1, 2, None, Vec::new(), None)).unwrap();
+        let json = serde_json::to_value(check_request(1, 2, None, None, Vec::new(), None)).unwrap();
         assert_eq!(
             json,
             json!({
@@ -1008,10 +1060,17 @@ mod tests {
                 "annotations": "docAndAnnots", "label": true,
             })
         );
-        let json = serde_json::to_value(check_request(1, 2, None, vec![3, 9], None)).unwrap();
+        let json = serde_json::to_value(check_request(1, 2, None, None, vec![3, 9], None)).unwrap();
         assert_eq!(json["hidden"], json!([3, 9]), "隐藏的对象带给引擎");
         let geometry = label_geometry();
-        let request = check_request(1, 2, Some((&settings("P"), &geometry)), Vec::new(), None);
+        let request = check_request(
+            1,
+            2,
+            Some((&settings("P"), &geometry)),
+            None,
+            Vec::new(),
+            None,
+        );
         let json = serde_json::to_value(request).unwrap();
         assert_eq!(json["sheet"]["scale"], json!({ "mode": "actual" }));
         assert_eq!(json["sheet"]["offsetMm"], json!([0.0, 0.0]));
@@ -1084,9 +1143,19 @@ mod tests {
             assert_eq!(printed_dpi([device; 2], None), [device; 2]);
         }
         let geometry = label_geometry();
-        let chosen = check_request(1, 2, Some((&settings("P"), &geometry)), Vec::new(), cap);
+        let chosen = check_request(
+            1,
+            2,
+            Some((&settings("P"), &geometry)),
+            None,
+            Vec::new(),
+            cap,
+        );
         assert_eq!(chosen.dpi, [101, 101]);
-        assert_eq!(check_request(1, 2, None, Vec::new(), cap).dpi, [101, 101]);
+        assert_eq!(
+            check_request(1, 2, None, None, Vec::new(), cap).dpi,
+            [101, 101]
+        );
     }
 
     #[test]

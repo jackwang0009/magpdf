@@ -1,14 +1,16 @@
 #![cfg(feature = "pdfium")]
-//! 预览位图和“内容打不出来”的判断（`render_preview`、`content_outside_printable`）。
-//! 用 PDFium 渲染，所以要开 `pdfium` 特性；不碰打印机。
+//! 预览位图和“内容打不出来”的判断（`render_preview`、每张纸打印多页时的 `blank_preview`、`draw_on_preview`、
+//! `frame_preview`，还有 `content_outside_printable`）。用 PDFium 渲染，所以要开 `pdfium` 特性；不碰打印机。
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Mutex;
 
-use magpdf_ipc::messages::{PrintAnnotations, PrintColor, PrintScale};
+use magpdf_ipc::messages::{PerSheet, PerSheetOrder, PrintAnnotations, PrintColor, PrintScale};
 use magpdf_print::layout::{Layout, LayoutInput, layout};
+use magpdf_print::nup::{nup_place, nup_sheet};
 use magpdf_print::render::{
-    PreviewPlan, RenderStyle, content_outside_printable, preview_size, render_preview,
+    PreviewPlan, RenderStyle, blank_preview, content_outside_printable, draw_on_preview,
+    frame_preview, preview_size, render_preview,
 };
 use pdfium_sys::{Bitmap, Document, Library};
 
@@ -20,17 +22,32 @@ const A4: [f32; 2] = [595.28, 841.89];
 const A4_PRINTABLE: [f32; 4] = [14.17, 14.17, 581.11, 827.72];
 
 fn pdf(media_box: &str, content: &str) -> Vec<u8> {
-    let objects = [
+    pdf_pages(&[(media_box, content)])
+}
+
+/// 多页 PDF：每页给出 `/MediaBox` 的数组和内容流。
+fn pdf_pages(pages: &[(&str, &str)]) -> Vec<u8> {
+    let kids: Vec<String> = (0..pages.len())
+        .map(|i| format!("{} 0 R", 3 + 2 * i))
+        .collect();
+    let mut objects = vec![
         "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
-        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
         format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox {media_box} /Contents 4 0 R /Resources << >> >>"
-        ),
-        format!(
-            "<< /Length {} >>\nstream\n{content}\nendstream",
-            content.len()
+            "<< /Type /Pages /Kids [{}] /Count {} >>",
+            kids.join(" "),
+            pages.len()
         ),
     ];
+    for (i, (media_box, content)) in pages.iter().enumerate() {
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox {media_box} /Contents {} 0 R /Resources << >> >>",
+            4 + 2 * i
+        ));
+        objects.push(format!(
+            "<< /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        ));
+    }
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut offsets = Vec::new();
     for (index, body) in objects.iter().enumerate() {
@@ -38,12 +55,18 @@ fn pdf(media_box: &str, content: &str) -> Vec<u8> {
         out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", index + 1).as_bytes());
     }
     let xref = out.len();
-    out.extend_from_slice(b"xref\n0 5\n0000000000 65535 f \n");
+    out.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
     for offset in offsets {
         out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
     }
     out.extend_from_slice(
-        format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
     );
     out
 }
@@ -349,4 +372,201 @@ fn faint_antialiasing_near_the_border_is_not_content() {
         "0 0 0 rg 14.17 14.17 566.94 813.55 re f",
         PrintScale::Actual
     ));
+}
+
+// ---- 每张纸打印多页 ----
+
+/// 每张纸打印多页时的整张预览：`doc` 的页依次放进格子，和引擎进程画的一样。返回预览图、纸是不是横着读、各页的
+/// 排版。
+fn sheet_preview(
+    doc: &Document<'_>,
+    per_sheet: PerSheet,
+    printable: [f32; 4],
+    width: u32,
+) -> (Bitmap, bool, Vec<Layout>) {
+    let first = doc.page(0).expect("第一页");
+    let sheet = nup_sheet(A4, printable, per_sheet, [first.width(), first.height()]).expect("分格");
+    let mut bitmap = blank_preview(A4, width);
+    let layouts: Vec<Layout> = (0..doc.page_count())
+        .map(|index| {
+            let page = doc.page(index).expect("取页");
+            let slot = u32::try_from(index).expect("页数");
+            let placed = nup_place(
+                &sheet,
+                slot,
+                [page.width(), page.height()],
+                printable,
+                [0.0, 0.0],
+            )
+            .expect("排版");
+            draw_on_preview(
+                &page,
+                &mut bitmap,
+                A4,
+                &placed,
+                style(PrintColor::Color, false),
+            )
+            .expect("画上");
+            placed
+        })
+        .collect();
+    if per_sheet.borders {
+        for placed in &layouts {
+            frame_preview(&mut bitmap, A4, placed.placement);
+        }
+    }
+    (bitmap, sheet.turned, layouts)
+}
+
+/// 页面矩形在 A4 预览图上占的像素（左、上、右、下），横、纵各按自己的比例四舍五入，和画的时候一样。
+fn pixels_of(bitmap: &Bitmap, rect: [f32; 4]) -> [u32; 4] {
+    let x = |value: f32| (f64::from(value) * f64::from(bitmap.width()) / f64::from(A4[0])).round();
+    let y = |value: f32| (f64::from(value) * f64::from(bitmap.height()) / f64::from(A4[1])).round();
+    [x(rect[0]), y(rect[1]), x(rect[2]), y(rect[3])].map(|value| value as u32)
+}
+
+fn per_sheet(pages: u32, borders: bool) -> PerSheet {
+    PerSheet {
+        pages,
+        order: PerSheetOrder::Across,
+        borders,
+    }
+}
+
+/// 整页涂成 `color`（`r g b`）的 A4 页。
+fn filled(color: &str) -> String {
+    format!("{color} rg 0 0 595.28 841.89 re f")
+}
+
+const YELLOW: [u8; 3] = [255, 255, 0];
+
+#[test]
+fn four_pages_are_drawn_into_their_own_cells() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let lib = Library::init().expect("PDFium");
+    let contents = [
+        filled("1 0 0"),
+        filled("0 1 0"),
+        filled("0 0 1"),
+        filled("1 1 0"),
+    ];
+    let pages: Vec<(&str, &str)> = contents
+        .iter()
+        .map(|content| ("[0 0 595.28 841.89]", content.as_str()))
+        .collect();
+    let doc = Document::load_bytes(&lib, pdf_pages(&pages), None).expect("打开");
+    let (bitmap, turned, layouts) = sheet_preview(&doc, per_sheet(4, false), A4_PRINTABLE, 595);
+    assert!(!turned);
+    assert_eq!((bitmap.width(), bitmap.height()), preview_size(A4, 595));
+    // 边距 14.17、间距 8.50：格子 279.2 × 402.5，页缩小到 0.469 倍
+    for (layout, color) in layouts.iter().zip([RED, GREEN, BLUE, YELLOW]) {
+        assert!((layout.scale - 0.4691).abs() < 0.001, "{}", layout.scale);
+        let [left, top, right, bottom] = layout.placement;
+        assert_rgb(
+            &bitmap,
+            595,
+            ((left + right) / 2.0, (top + bottom) / 2.0),
+            color,
+        );
+        assert_rgb(&bitmap, 595, (left + 3.0, top + 3.0), color);
+        assert_rgb(&bitmap, 595, (right - 3.0, bottom - 3.0), color);
+    }
+    // 间距里、页边上是白的
+    assert_rgb(&bitmap, 595, (297.6, 200.0), WHITE);
+    assert_rgb(&bitmap, 595, (150.0, 421.0), WHITE);
+    assert_rgb(&bitmap, 595, (7.0, 200.0), WHITE);
+}
+
+#[test]
+fn a_two_up_page_reads_sideways_with_the_first_page_at_the_bottom() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let lib = Library::init().expect("PDFium");
+    // 第 1 页：显示出来的左上角红、右下角绿；第 2 页整页蓝
+    let corners = "1 0 0 rg 0 741.89 100 100 re f\n0 1 0 rg 495.28 0 100 100 re f";
+    let blue = filled("0 0 1");
+    let doc = Document::load_bytes(
+        &lib,
+        pdf_pages(&[
+            ("[0 0 595.28 841.89]", corners),
+            ("[0 0 595.28 841.89]", &blue),
+        ]),
+        None,
+    )
+    .expect("打开");
+    let printable = [0.0, 0.0, A4[0], A4[1]];
+    let (bitmap, turned, layouts) = sheet_preview(&doc, per_sheet(2, false), printable, 595);
+    assert!(turned);
+    assert!(layouts.iter().all(|layout| layout.rotated));
+    // 第 1 页在纸的下半部分，逆时针转过：它的左上角到了左下角，右下角到了右上角
+    let [left, top, right, bottom] = layouts[0].placement;
+    assert!(
+        (top - 425.2).abs() < 0.1 && (bottom - A4[1]).abs() < 0.1,
+        "{top} {bottom}"
+    );
+    assert_rgb(&bitmap, 595, (left + 35.0, bottom - 35.0), RED);
+    assert_rgb(&bitmap, 595, (right - 35.0, top + 35.0), GREEN);
+    assert_rgb(&bitmap, 595, (left + 35.0, top + 35.0), WHITE);
+    assert_rgb(&bitmap, 595, (right - 35.0, bottom - 35.0), WHITE);
+    // 第 2 页在上半部分
+    assert_rgb(&bitmap, 595, (300.0, 200.0), BLUE);
+    assert!((layouts[1].placement[1]).abs() < 0.1);
+}
+
+#[test]
+fn borders_are_gray_lines_just_inside_each_page_and_empty_cells_stay_white() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let lib = Library::init().expect("PDFium");
+    // 三张 200 pt 见方的白页：4 合 1 时页放大到格子那么宽，上下居中，第 4 格空着
+    let blank = [("[0 0 200 200]", ""); 3];
+    let doc = Document::load_bytes(&lib, pdf_pages(&blank), None).expect("打开");
+    let printable = [0.0, 0.0, A4[0], A4[1]];
+    let (bitmap, turned, layouts) = sheet_preview(&doc, per_sheet(4, true), printable, 595);
+    assert!(!turned);
+    let gray = [128, 128, 128, 255];
+    let white = [255, 255, 255, 255];
+    for layout in &layouts {
+        let [left, top, right, bottom] = pixels_of(&bitmap, layout.placement);
+        let (middle_x, middle_y) = ((left + right) / 2, (top + bottom) / 2);
+        // 页面矩形最外一圈是灰的，往里一个像素是白的，往外一个像素也是白的
+        assert_eq!(bitmap.pixel(left, middle_y), gray);
+        assert_eq!(bitmap.pixel(left + 1, middle_y), white);
+        assert_eq!(bitmap.pixel(right - 1, middle_y), gray);
+        assert_eq!(bitmap.pixel(middle_x, top), gray);
+        assert_eq!(bitmap.pixel(middle_x, top + 1), white);
+        assert_eq!(bitmap.pixel(middle_x, top - 1), white);
+        assert_eq!(bitmap.pixel(middle_x, bottom - 1), gray);
+    }
+    // 框画在页面上，不画在格子上：格子上沿（页面上面的空白）没有线
+    assert_eq!(bitmap.pixel(100, 0), white);
+    // 第 4 格什么都没有：右下角那一块整个是白的
+    for y in (bitmap.height() / 2 + 4)..bitmap.height() {
+        for x in (bitmap.width() / 2 + 4)..bitmap.width() {
+            assert_eq!(bitmap.pixel(x, y), white, "({x}, {y})");
+        }
+    }
+}
+
+#[test]
+fn a_page_never_paints_outside_its_own_rectangle() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let lib = Library::init().expect("PDFium");
+    // 内容画到页面外面去很远：只有页面里面的看得见
+    let spill = "1 0 0 rg -500 -500 2000 2000 re f";
+    let doc = Document::load_bytes(&lib, pdf_pages(&[("[0 0 595.28 841.89]", spill); 3]), None)
+        .expect("打开");
+    let printable = [0.0, 0.0, A4[0], A4[1]];
+    let (bitmap, _, layouts) = sheet_preview(&doc, per_sheet(4, false), printable, 595);
+    let inside = |x: u32, y: u32| {
+        layouts.iter().any(|layout| {
+            let [left, top, right, bottom] = pixels_of(&bitmap, layout.placement);
+            (left..right).contains(&x) && (top..bottom).contains(&y)
+        })
+    };
+    for y in 0..bitmap.height() {
+        for x in 0..bitmap.width() {
+            let [b, g, r, _] = bitmap.pixel(x, y);
+            let expected = if inside(x, y) { RED } else { WHITE };
+            assert_eq!([r, g, b], expected, "({x}, {y})");
+        }
+    }
 }

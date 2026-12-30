@@ -1,8 +1,9 @@
 //! 打印（方案 9.4、11.7，《交互设计》6.3）。
 //!
 //! 五块内容：
-//! - [`layout`]：一页按打印设置落在纸上的排版。预览（引擎进程的 `print.preview`）和真正打印（任务进程）调
-//!   同一个函数，两边排出来的版一样；[`geometry`] 是纸张坐标和设备坐标的换算、分条渲染的网格计算；
+//! - [`layout`]：一页按打印设置落在纸上的排版；每张纸打印多页时用 [`nup`]（格子是拼版的 [`sheet`]）。预览（引擎
+//!   进程的 `print.preview`）和真正打印（任务进程）调同一个函数，两边排出来的版一样；[`sides`] 是份数、双面时一面
+//!   一面的先后；[`geometry`] 是纸张坐标和设备坐标的换算、分条渲染的网格计算；
 //!   [`label`]、[`status`] 是标签打印机、打印机状态的判断；[`check`] 是打印设置里数值范围的检查；
 //!   [`output`] 是打印到文件没做成之后清理输出文件。这几块都是纯计算（或只碰文件系统），哪个平台都能编译、
 //!   能测；
@@ -23,8 +24,10 @@ pub mod error;
 pub mod geometry;
 pub mod label;
 pub mod layout;
+pub mod nup;
 pub mod output;
 pub mod sheet;
+pub mod sides;
 pub mod status;
 
 #[cfg(feature = "pdfium")]

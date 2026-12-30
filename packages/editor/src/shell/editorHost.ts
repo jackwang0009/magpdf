@@ -391,6 +391,22 @@ export interface ImposeHost {
   start(documentId: string, pages: readonly number[], layout: ImposeLayout): Promise<void>;
 }
 
+/** 每张纸打印多页时，一张纸上有哪些页（页序号从 0 数）。纸竖着读还是横着读照整个任务的第一页定。 */
+export interface PreviewSheet {
+  /** 整个打印任务的第一页 */
+  readonly firstPage: number;
+  /** 这一张上的页，按打印的先后，可以重复；不超过每张的页数 */
+  readonly pages: readonly number[];
+}
+
+/** 每张纸打印多页时，要查的这一页放在纸上第几格。 */
+export interface CheckSlot {
+  /** 整个打印任务的第一页（页序号从 0 数） */
+  readonly firstPage: number;
+  /** 第几格，按打印的先后从 0 数 */
+  readonly slot: number;
+}
+
 /**
  * 打印（《交互设计》6.3、方案 9.4）：打印机的事（列表、纸张、驱动设置）由主进程问 Windows，预览由引擎按设置把页面
  * 排在纸上画出来，打印在任务进程里做。页都是页序号（从 0 数）：宿主在这一刻就换成 pageId，排在这份文档已经提交的
@@ -408,13 +424,15 @@ export interface PrintHost {
   properties(printer: string, devmode?: string | null): Promise<string | null>;
   /**
    * 第 `page` 页按 `settings` 排在纸上的样子：整张纸的 PNG，加上页面落在纸上的位置、哪里打不出来。`width` 是
-   * 预览图的像素宽度。
+   * 预览图的像素宽度。每张纸打印多页时 `sheet` 给这一张上的页（`page` 是其中第一个），返回值的 `pages` 是每一页
+   * 落在哪里。
    */
   preview(
     documentId: string,
     page: number,
     settings: PrintSettings,
     width: number,
+    sheet?: PreviewSheet,
   ): Promise<PrintPreview>;
   /**
    * 开始打印这几页（按打印的先后，可以重复、倒序）：在任务进程里做，编辑照常。进度在 store 的 `runningJob`，
@@ -425,10 +443,16 @@ export interface PrintHost {
   /**
    * 打印前条码检查（方案 11.5、《交互设计》6.3）：第 `page` 页按 `settings` 打出来之后，上面的条码扫不扫得出；
    * 返回这一页上找到的全部条码（没问题的也在里面）。`settings` 是 null 表示还没选打印机：纸张就是页面本身、
-   * 实际大小，按 203 dpi 的标签打印机算。和 {@link preview} 一样排在这份文档已经提交的修改后面。一次只问一页
-   * （引擎同一时间只做一件事，A4 的一页要零点几秒）。宿主没有这一项时打印对话框里没有条码检查，打印照旧。
+   * 实际大小，按 203 dpi 的标签打印机算。每张纸打印多页时 `slot` 给这一页放在第几格，按缩放、挪到那一格以后查。
+   * 和 {@link preview} 一样排在这份文档已经提交的修改后面。一次只问一页（引擎同一时间只做一件事，A4 的一页要零点
+   * 几秒）。宿主没有这一项时打印对话框里没有条码检查，打印照旧。
    */
-  check?(documentId: string, page: number, settings: PrintSettings | null): Promise<PrintCheck>;
+  check?(
+    documentId: string,
+    page: number,
+    settings: PrintSettings | null,
+    slot?: CheckSlot,
+  ): Promise<PrintCheck>;
   /**
    * 打一张打印校准页（《交互设计》6.4）：用 `settings` 里的打印机、驱动设置、纸张、颜色、标签模式和偏移（别的
    * 设置主进程不管），和打印一样在任务进程里做，进度在 store 的 `runningJob`。打到文件的打印机用户在“存到哪里”

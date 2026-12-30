@@ -1,7 +1,9 @@
 //! 打印设置的范围检查：主进程收到界面的请求时查一遍，任务进程收到任务时再查一遍（界面限制了的范围，
 //! 这里不能当成已经限制了）。打印校准页的纸张、打印偏移也在这里查，主进程和引擎用同一份。纯函数，哪个平台都能测。
 
-use magpdf_ipc::messages::{CALIBRATION_MIN_PAPER_MM, PrintScale, PrintSettings};
+use magpdf_ipc::messages::{
+    CALIBRATION_MIN_PAPER_MM, PER_SHEET_CHOICES, PrintScale, PrintSettings,
+};
 
 use crate::error::PrintError;
 use crate::layout::PT_PER_MM;
@@ -55,7 +57,8 @@ pub fn check_calibration_paper(paper: [f32; 2]) -> Result<(), PrintError> {
 }
 
 /// 检查打印设置里的数值：打印机名不空、份数 1–999、自定义比例 1%–1000%、偏移在 ±100 mm 之内（不是
-/// 有限的数一律不合法）。报错文字可以直接给用户看。驱动设置（`devmode`）和纸张编号不在这里查，那要问驱动。
+/// 有限的数一律不合法），每张纸打印多页的页数是可选的几种、不和标签模式一起用。报错文字可以直接给用户看。
+/// 驱动设置（`devmode`）和纸张编号不在这里查，那要问驱动。
 pub fn check_settings(settings: &PrintSettings) -> Result<(), PrintError> {
     check_printer_name(&settings.printer)?;
     if !(1..=MAX_COPIES).contains(&settings.copies) {
@@ -70,12 +73,26 @@ pub fn check_settings(settings: &PrintSettings) -> Result<(), PrintError> {
             "自定义缩放比例要在 {MIN_PERCENT}% 到 {MAX_PERCENT}% 之间"
         )));
     }
+    if let Some(per_sheet) = settings.per_sheet {
+        if !PER_SHEET_CHOICES.contains(&per_sheet.pages) {
+            let choices = PER_SHEET_CHOICES.map(|pages| pages.to_string()).join("、");
+            return Err(PrintError::Other(format!(
+                "每张纸打印的页数只能是 {choices}"
+            )));
+        }
+        // 标签要按 1:1 打，缩进格子里条码容易扫不出；一张标签纸上排几个用拼版
+        if settings.label {
+            return Err(PrintError::Other("标签模式下不能一张纸打多页".to_owned()));
+        }
+    }
     check_offset(settings.offset_mm)
 }
 
 #[cfg(test)]
 mod tests {
-    use magpdf_ipc::messages::{PrintAnnotations, PrintColor, PrintDuplex};
+    use magpdf_ipc::messages::{
+        PerSheet, PerSheetOrder, PrintAnnotations, PrintColor, PrintDuplex,
+    };
 
     use super::*;
 
@@ -93,6 +110,7 @@ mod tests {
             offset_mm: [0.0, 0.0],
             as_image: false,
             label: false,
+            per_sheet: None,
         }
     }
 
@@ -135,6 +153,33 @@ mod tests {
             bad.scale = PrintScale::Custom { percent };
             assert!(message(&bad).contains("缩放比例"), "{percent}");
         }
+    }
+
+    #[test]
+    fn several_pages_per_sheet_takes_only_the_offered_numbers_and_not_in_label_mode() {
+        let per_sheet = |pages| PerSheet {
+            pages,
+            order: PerSheetOrder::Across,
+            borders: true,
+        };
+        let mut chosen = settings();
+        for pages in PER_SHEET_CHOICES {
+            chosen.per_sheet = Some(per_sheet(pages));
+            assert!(check_settings(&chosen).is_ok(), "{pages}");
+        }
+        for pages in [0, 1, 3, 8, 32] {
+            chosen.per_sheet = Some(per_sheet(pages));
+            assert_eq!(
+                message(&chosen),
+                "每张纸打印的页数只能是 2、4、6、9、16",
+                "{pages}"
+            );
+        }
+        chosen.per_sheet = Some(per_sheet(4));
+        chosen.label = true;
+        assert_eq!(message(&chosen), "标签模式下不能一张纸打多页");
+        chosen.per_sheet = None;
+        assert!(check_settings(&chosen).is_ok(), "标签模式本身没有问题");
     }
 
     #[test]

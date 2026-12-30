@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
 import type {
   CheckedBarcode,
+  PlacedPage,
   PrintCheck,
   PrintPreview,
   PrintSettings,
@@ -15,7 +16,13 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { mmToPt } from '../geometry';
 import { format, t } from '../i18n';
 import { BARCODE_CHECK_DELAY_MS, PrintDialog } from './PrintDialog';
-import type { CalibrationOptions, CalibrationRun, PrintHost } from './editorHost';
+import type {
+  CalibrationOptions,
+  CalibrationRun,
+  CheckSlot,
+  PreviewSheet,
+  PrintHost,
+} from './editorHost';
 
 declare global {
   // React 要求测试环境显式声明支持 act()
@@ -115,6 +122,34 @@ function previewOf(patch: Partial<PrintPreview> = {}): PrintPreview {
   };
 }
 
+/** 假的多页版面：这一张上的页照 2 × 2 排在 A4 上，够画面和斜线用（位置由引擎算，界面不算）。 */
+function placedPages(count: number, patch: Partial<PlacedPage> = {}): PlacedPage[] {
+  const [width, height] = [mmToPt(210), mmToPt(297)];
+  return Array.from({ length: count }, (_, index) => {
+    const x = (index % 2) * (width / 2);
+    const y = Math.floor(index / 2) * (height / 2);
+    return {
+      placement: [x + 10, y + 10, x + width / 2 - 10, y + height / 2 - 10],
+      rotated: false,
+      scale: 0.49,
+      clipped: false,
+      ...patch,
+    };
+  });
+}
+
+/** 这一张上几页的预览（每张纸打多页时）。 */
+function sheetOf(sheet: PreviewSheet, patch: Partial<PrintPreview> = {}): PrintPreview {
+  const pages = placedPages(sheet.pages.length);
+  return previewOf({
+    placement: pages[0]!.placement,
+    scale: 0.49,
+    fitScale: 0.49,
+    pages,
+    ...patch,
+  });
+}
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (reason: unknown) => void;
@@ -134,9 +169,17 @@ interface Setup {
   readonly capsAfter?: Readonly<Record<string, Partial<PrinterCapabilities>>>;
   readonly start?: boolean | Error | Promise<boolean>;
   /** 条码检查怎么回答；不给就是宿主没有条码检查 */
-  readonly check?: (page: number, settings: PrintSettings | null) => Promise<PrintCheck>;
+  readonly check?: (
+    page: number,
+    settings: PrintSettings | null,
+    slot?: CheckSlot,
+  ) => Promise<PrintCheck>;
   /** 预览怎么回答；不给就是马上回一张 */
-  readonly preview?: (settings: PrintSettings, page: number) => Promise<PrintPreview>;
+  readonly preview?: (
+    settings: PrintSettings,
+    page: number,
+    sheet?: PreviewSheet,
+  ) => Promise<PrintPreview>;
   readonly pageCount?: number;
   readonly currentPage?: number;
   readonly selected?: readonly number[];
@@ -174,10 +217,20 @@ function setup(options: Setup = {}) {
   } = options;
   const capabilityCalls: [string, string | null][] = [];
   const propertyCalls: [string, string | null][] = [];
-  const previews: { documentId: string; page: number; settings: PrintSettings; width: number }[] =
-    [];
+  const previews: {
+    documentId: string;
+    page: number;
+    settings: PrintSettings;
+    width: number;
+    sheet?: PreviewSheet | undefined;
+  }[] = [];
   const starts: { documentId: string; pages: readonly number[]; settings: PrintSettings }[] = [];
-  const checks: { documentId: string; page: number; settings: PrintSettings | null }[] = [];
+  const checks: {
+    documentId: string;
+    page: number;
+    settings: PrintSettings | null;
+    slot?: CheckSlot | undefined;
+  }[] = [];
   const used: string[] = [];
   const calibrations: { settings: PrintSettings; options: CalibrationOptions }[] = [];
   const offsetsRemembered: [string, [number, number]][] = [];
@@ -198,9 +251,10 @@ function setup(options: Setup = {}) {
       propertyCalls.push([printer, devmode ?? null]);
       return properties instanceof Error ? Promise.reject(properties) : Promise.resolve(properties);
     },
-    preview: (documentId, page, settings, width) => {
-      previews.push({ documentId, page, settings, width });
-      return options.preview ? options.preview(settings, page) : Promise.resolve(previewOf());
+    preview: (documentId, page, settings, width, sheet) => {
+      previews.push({ documentId, page, settings, width, sheet });
+      if (options.preview) return options.preview(settings, page, sheet);
+      return Promise.resolve(sheet ? sheetOf(sheet) : previewOf());
     },
     start: (documentId, pages, settings) => {
       starts.push({ documentId, pages, settings });
@@ -208,9 +262,14 @@ function setup(options: Setup = {}) {
     },
     ...(options.check
       ? {
-          check: (documentId: string, page: number, settings: PrintSettings | null) => {
-            checks.push({ documentId, page, settings });
-            return options.check!(page, settings);
+          check: (
+            documentId: string,
+            page: number,
+            settings: PrintSettings | null,
+            slot?: CheckSlot,
+          ) => {
+            checks.push({ documentId, page, settings, slot });
+            return options.check!(page, settings, slot);
           },
         }
       : {}),
@@ -1596,6 +1655,103 @@ describe('打印对话框：条码检查', () => {
     await advance(BARCODE_CHECK_DELAY_MS);
     expect(found.checks).toEqual([]);
   });
+
+  /** 第 `slot` 格上那个扫不出的条码：位置跟着格子走。 */
+  const slotBarcode = (slot = 0) =>
+    resultOf(unreadable({ text: 'A', rect: [40 + 120 * slot, 100, 120 + 120 * slot, 160] }));
+  const markLefts = (found: ReturnType<typeof setup>) =>
+    found.marks().map((mark) => Math.round(Number(mark.getAttribute('x')) / 10) * 10);
+
+  it('每张纸打多页时按每页放在第几格查，带着任务的第一页；重复的页同一格只查一次', async () => {
+    const found = await opened({ check: () => Promise.resolve(resultOf()) });
+    expect(found.checks.map((call) => call.slot)).toEqual(Array(5).fill(undefined));
+    choose(found.select(t.print.perSheet), '4');
+    await advance(BARCODE_CHECK_DELAY_MS);
+    expect(found.checks.slice(5).map((call) => [call.page, call.slot])).toEqual([
+      [0, { firstPage: 0, slot: 0 }],
+      [1, { firstPage: 0, slot: 1 }],
+      [2, { firstPage: 0, slot: 2 }],
+      [3, { firstPage: 0, slot: 3 }],
+      [4, { firstPage: 0, slot: 0 }],
+    ]);
+    expect(found.checks.at(-1)!.settings?.perSheet).toEqual({
+      pages: 4,
+      order: 'across',
+      borders: false,
+    });
+    type(found.rangeInput(), '3, 3, 3');
+    await advance(BARCODE_CHECK_DELAY_MS);
+    expect(found.checks.slice(10).map((call) => [call.page, call.slot?.slot])).toEqual([
+      [2, 0],
+      [2, 1],
+      [2, 2],
+    ]);
+    expect(found.checks.at(-1)!.slot?.firstPage).toBe(2);
+    expect(found.checkHeadline()).toBe(t.barcodeCheck.noBarcodes);
+  });
+
+  it('换每张几页、顺序要重查；画边框不用', async () => {
+    const found = await opened({ check: () => Promise.resolve(resultOf()) });
+    choose(found.select(t.print.perSheet), '4');
+    await advance(BARCODE_CHECK_DELAY_MS);
+    expect(found.checks).toHaveLength(10);
+    act(() => found.check(t.print.pageBorders).click());
+    await advance(BARCODE_CHECK_DELAY_MS + 300);
+    expect(found.checks).toHaveLength(10);
+    expect(found.previews.at(-1)!.settings.perSheet?.borders).toBe(true);
+    choose(found.select(t.print.order), 'down');
+    await advance(BARCODE_CHECK_DELAY_MS);
+    expect(found.checks).toHaveLength(15);
+    choose(found.select(t.print.perSheet), '2');
+    await advance(BARCODE_CHECK_DELAY_MS);
+    expect(found.checks).toHaveLength(20);
+    // 改回一页一张：又按页查，不带第几格
+    choose(found.select(t.print.perSheet), '1');
+    await advance(BARCODE_CHECK_DELAY_MS);
+    expect(found.checks.slice(20).map((call) => call.slot)).toEqual(Array(5).fill(undefined));
+  });
+
+  it('同一页放在几格里：清单只列一条；预览这一张上每一格的框在它自己的位置，点中的都加重', async () => {
+    const found = setup({
+      check: (page, _settings, slot) =>
+        Promise.resolve(page === 0 ? slotBarcode(slot?.slot) : resultOf()),
+    });
+    await advance(0);
+    choose(found.select(t.print.perSheet), '4');
+    type(found.rangeInput(), '2, 1, 1, 1, 1, 1');
+    await advance(BARCODE_CHECK_DELAY_MS + 300);
+    expect(found.checkHeadline()).toBe('有 1 个条码可能扫不出：');
+    expect(found.issueRows()).toHaveLength(1);
+    expect(found.issueRows()[0]!.textContent).toContain(format(t.barcodeCheck.page, { n: 1 }));
+    // 第 1 张：第 2 页（没问题）和放在第 2–4 格的第 1 页
+    expect(markLefts(found)).toEqual([160, 280, 400]);
+    act(() => found.issueRows()[0]!.click());
+    expect(found.marks().every((mark) => mark.classList.contains('is-selected'))).toBe(true);
+    // 翻到第 2 张（第 1、1 页放在第 1、2 格）：框在那两格上，选中还在（这一张上有第 1 页）
+    act(() => found.turn(t.print.sheetPager.next).click());
+    await advance(300);
+    expect(markLefts(found)).toEqual([40, 160]);
+    expect(found.marks().every((mark) => mark.classList.contains('is-selected'))).toBe(true);
+  });
+
+  it('点清单里的一行翻到这一页第一次出现的那一张；翻到没有这一页的那一张，选中取消', async () => {
+    const found = setup({
+      check: (page) => Promise.resolve(page === 4 ? resultOf(unreadable()) : resultOf()),
+    });
+    await advance(0);
+    choose(found.select(t.print.perSheet), '2');
+    await advance(BARCODE_CHECK_DELAY_MS + 300);
+    act(() => found.issueRows()[0]!.click());
+    await advance(300);
+    expect(found.pagerText()).toBe(format(t.print.sheetPager.pager, { i: 3, n: 3 }));
+    expect(found.previews.at(-1)!.sheet).toEqual({ firstPage: 0, pages: [4] });
+    expect(found.marks()).toHaveLength(1);
+    expect(found.issueRows()[0]!.classList.contains('is-selected')).toBe(true);
+    act(() => found.turn(t.print.sheetPager.previous).click());
+    await advance(300);
+    expect(found.marks()).toEqual([]);
+    expect(found.issueRows()[0]!.classList.contains('is-selected')).toBe(false);
+  });
 });
 
 describe('打印对话框：条码有问题或者没查完时点“打印”要再确认', () => {
@@ -2220,5 +2376,202 @@ describe('打印对话框：打印校准页', () => {
     await settle();
     expect(advanced().getAttribute('aria-expanded')).toBe('true');
     expect(found.text()).toContain(CAL.suggest);
+  });
+});
+
+describe('打印对话框：每张纸打多页', () => {
+  const perSheetSelect = (found: ReturnType<typeof setup>) =>
+    [...found.view.querySelectorAll('label')].find(
+      (label) => label.textContent === t.print.perSheet,
+    );
+  const scaleLabel = (found: ReturnType<typeof setup>) =>
+    [...found.view.querySelectorAll('label')].find((label) => label.textContent === t.print.scale);
+  const perScale = (found: ReturnType<typeof setup>) =>
+    found.view.querySelector('.mg-print-per-scale')?.textContent ?? null;
+  const countLine = (found: ReturnType<typeof setup>) =>
+    found.view.querySelector('.mg-print-count')?.textContent ?? null;
+
+  it('默认 1 页；选 4 页：缩放那一行换成“顺序”和“画出每页的边框”，下拉旁写每页约多少', async () => {
+    const found = setup();
+    await settle();
+    const select = found.select(t.print.perSheet);
+    expect(select.value).toBe('1');
+    expect(found.options(select)).toEqual(['1 页', '2 页', '4 页', '6 页', '9 页', '16 页']);
+    expect(found.view.querySelector('.mg-print-pager span')?.textContent).toBe('第 1 / 5 页');
+    expect(perScale(found)).toBeNull();
+    choose(select, '4');
+    await settle(300);
+    expect(scaleLabel(found)).toBeUndefined();
+    expect(found.select(t.print.order).value).toBe('across');
+    expect(found.options(found.select(t.print.order))).toEqual(['先横后竖', '先竖后横']);
+    expect(found.check(t.print.pageBorders).checked).toBe(false);
+    expect(perScale(found)).toBe('每页约 49%');
+    // 选回 1 页：缩放行回来，顺序和边框不出
+    choose(found.select(t.print.perSheet), '1');
+    expect(scaleLabel(found)).toBeDefined();
+    expect(found.text()).not.toContain(t.print.pageBorders);
+    expect(perScale(found)).toBeNull();
+  });
+
+  it('单页文档也有这一项；范围写 1,1,1,1 就是一张纸四个一样的', async () => {
+    const found = setup({ pageCount: 1, currentPage: 0 });
+    await settle();
+    choose(found.select(t.print.perSheet), '4');
+    type(found.rangeInput(), '1,1,1,1');
+    await settle(300);
+    expect(countLine(found)).toBe('共打印 4 页，排成 1 张纸');
+    expect(found.previews.at(-1)!.sheet).toEqual({ firstPage: 0, pages: [0, 0, 0, 0] });
+    expect(found.pagerText()).toBe(format(t.print.sheetPager.pager, { i: 1, n: 1 }));
+  });
+
+  it('标签模式下不出这一行（标签要 1:1）：标签打印机默认就是标签模式，取消勾选才有', async () => {
+    const found = setup({ initialPrinter: 'Label' });
+    await settle();
+    expect(perSheetSelect(found)).toBeUndefined();
+    act(() => found.check(format(t.print.labelMode, { dpi: '203' })).click());
+    expect(perSheetSelect(found)).toBeDefined();
+    choose(found.select(t.print.perSheet), '4');
+    await settle(300);
+    expect(found.previews.at(-1)!.settings.perSheet?.pages).toBe(4);
+    // 再勾上：这一行收起来，预览、打印都是一页一张
+    act(() => found.check(format(t.print.labelMode, { dpi: '203' })).click());
+    await settle(300);
+    expect(perSheetSelect(found)).toBeUndefined();
+    expect(found.previews.at(-1)!.settings).not.toHaveProperty('perSheet');
+    expect(found.previews.at(-1)!.sheet).toBeUndefined();
+    act(() => found.button(t.print.start).click());
+    await settle();
+    expect(found.starts[0]!.settings).not.toHaveProperty('perSheet');
+  });
+
+  it('换到标签打印机时选过的几页不带过去，换回来还在', async () => {
+    const found = setup();
+    await settle();
+    choose(found.select(t.print.perSheet), '6');
+    choose(found.select(t.print.printer), 'Label');
+    await settle(300);
+    expect(perSheetSelect(found)).toBeUndefined();
+    expect(found.previews.at(-1)!.settings).not.toHaveProperty('perSheet');
+    choose(found.select(t.print.printer), 'Office');
+    await settle(300);
+    expect(found.select(t.print.perSheet).value).toBe('6');
+  });
+
+  it('预览一次画一张纸，带上这一张上的页和任务的第一页；翻页按张', async () => {
+    const found = setup();
+    await settle();
+    expect(found.previews.at(-1)!.sheet).toBeUndefined();
+    choose(found.select(t.print.perSheet), '4');
+    await settle(300);
+    expect(found.previews.at(-1)).toMatchObject({
+      page: 0,
+      sheet: { firstPage: 0, pages: [0, 1, 2, 3] },
+    });
+    expect(found.pagerText()).toBe('第 1 / 2 张');
+    expect(found.view.querySelector('.mg-print-sheet img')?.getAttribute('alt')).toBe(
+      '第 1 张的打印预览',
+    );
+    expect(found.turn(t.print.sheetPager.previous).disabled).toBe(true);
+    act(() => found.turn(t.print.sheetPager.next).click());
+    await settle(300);
+    expect(found.previews.at(-1)).toMatchObject({
+      page: 4,
+      sheet: { firstPage: 0, pages: [4] },
+    });
+    expect(found.pagerText()).toBe('第 2 / 2 张');
+    expect(found.turn(t.print.sheetPager.next).disabled).toBe(true);
+  });
+
+  it('双面时一张纸两面：翻页按面，范围下面写几面、几张纸', async () => {
+    const found = setup({ pageCount: 9 });
+    await settle();
+    choose(found.select(t.print.perSheet), '2');
+    await settle(300);
+    expect(countLine(found)).toBe('共打印 9 页，排成 5 张纸');
+    choose(found.select(t.print.duplex), 'long');
+    expect(countLine(found)).toBe('共打印 9 页，排成 5 面，3 张纸');
+    expect(found.pagerText()).toBe('第 1 / 5 面');
+    expect(found.turn(t.print.sidePager.next).title).toBe('下一面');
+    type(found.input(t.print.copies), '2');
+    expect(countLine(found)).toBe('共打印 9 页，排成 5 面，3 张纸，2 份');
+  });
+
+  it('改每张几页：预览停在原来看着的那一页所在的那一张', async () => {
+    const found = setup({ pageCount: 9 });
+    await settle();
+    for (let i = 0; i < 6; i++) act(() => found.turn(t.print.next).click());
+    await settle(300);
+    expect(found.previews.at(-1)!.page).toBe(6);
+    choose(found.select(t.print.perSheet), '4');
+    await settle(300);
+    expect(found.pagerText()).toBe('第 2 / 3 张');
+    expect(found.previews.at(-1)!.sheet).toEqual({ firstPage: 0, pages: [4, 5, 6, 7] });
+    // 没翻过就改回一页一张：还是原来那一页
+    choose(found.select(t.print.perSheet), '1');
+    await settle(300);
+    expect(found.previews.at(-1)!.page).toBe(6);
+    // 按张翻过以后改回来：这一张的第一页
+    choose(found.select(t.print.perSheet), '4');
+    act(() => found.turn(t.print.sheetPager.next).click());
+    choose(found.select(t.print.perSheet), '1');
+    await settle(300);
+    expect(found.previews.at(-1)!.page).toBe(8);
+    // 范围一改从头看起
+    type(found.rangeInput(), '3-9');
+    await settle(300);
+    expect(found.previews.at(-1)!.page).toBe(2);
+  });
+
+  it('多页时每页自动缩放到格子里：不提示尺寸不一致、需要缩小；被切的页逐页画斜线', async () => {
+    const found = setup({
+      preview: (_settings, _page, sheet) =>
+        Promise.resolve(
+          sheet
+            ? sheetOf(sheet, {
+                sizeMismatch: true,
+                clipped: true,
+                fitScale: 0.5,
+                pages: placedPages(sheet.pages.length, {
+                  clipped: true,
+                  placement: [0, 0, 100, 100],
+                }),
+              })
+            : previewOf({ sizeMismatch: true, clipped: true, fitScale: 0.5 }),
+        ),
+    });
+    await settle();
+    expect(found.warning()).not.toBeNull();
+    choose(found.select(t.print.perSheet), '2');
+    await settle(300);
+    expect(found.warning()).toBeNull();
+    expect(
+      found.view.querySelector('.mg-print-clipped')?.getAttribute('d')?.match(/M/g),
+    ).toHaveLength(4);
+    expect(found.text()).toContain(t.print.clippedNote);
+  });
+
+  it('点打印：设置里带每张几页、顺序、边框，缩放固定适合纸张；缩放框里填错了也照样能打', async () => {
+    const found = setup();
+    await settle();
+    choose(found.select(t.print.scale), 'custom');
+    type(
+      found.view.querySelector<HTMLInputElement>(`input[aria-label="${t.print.percent}"]`)!,
+      '0',
+    );
+    expect(found.alert()).toBe(t.print.problems.percent);
+    expect(found.button(t.print.start).disabled).toBe(true);
+    choose(found.select(t.print.perSheet), '9');
+    expect(found.alert()).toBeNull();
+    choose(found.select(t.print.order), 'down');
+    act(() => found.check(t.print.pageBorders).click());
+    await settle(300);
+    act(() => found.button(t.print.start).click());
+    await settle();
+    expect(found.starts[0]!.pages).toEqual([0, 1, 2, 3, 4]);
+    expect(found.starts[0]!.settings).toEqual({
+      ...OFFICE_SETTINGS,
+      scale: { mode: 'fit' },
+      perSheet: { pages: 9, order: 'down', borders: true },
+    });
   });
 });

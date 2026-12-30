@@ -4,16 +4,19 @@
 //! 一页的内容可以用两种办法送过去：
 //! - 位图：[`PrintDc::blit_bgra`] 用 `StretchDIBits` 把一块 BGRA 位图画到设备矩形上；
 //! - 矢量：[`PrintDc::render_page`]（要开 `pdfium` 特性）让 PDFium 直接用 `FPDF_RenderPage` 往设备上画。
+//!
+//! 每张纸打印多页时页面的边框由 [`PrintDc::frame`] 画。
 
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
+use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, COLORONCOLOR, CreateDCW, DIB_RGB_COLORS, DeleteDC,
-    GDI_ERROR, GetDeviceCaps, HDC, HORZRES, LOGPIXELSX, LOGPIXELSY, PHYSICALHEIGHT,
-    PHYSICALOFFSETX, PHYSICALOFFSETY, PHYSICALWIDTH, SRCCOPY, SetStretchBltMode, StretchDIBits,
-    VERTRES,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, COLORONCOLOR, CreateDCW, CreateSolidBrush,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, FillRect, GDI_ERROR, GetDeviceCaps, HDC, HORZRES,
+    LOGPIXELSX, LOGPIXELSY, PHYSICALHEIGHT, PHYSICALOFFSETX, PHYSICALOFFSETY, PHYSICALWIDTH,
+    SRCCOPY, SetStretchBltMode, StretchDIBits, VERTRES,
 };
 use windows::Win32::Storage::Xps::{AbortDoc, DOCINFOW, EndDoc, EndPage, StartDocW, StartPage};
 use windows::core::{PCWSTR, w};
@@ -22,7 +25,8 @@ use super::devmode::DevMode;
 use super::os::last_error;
 use super::wide::to_wide;
 use crate::error::PrintError;
-use crate::geometry::{DeviceGeometry, PixelBox};
+use crate::geometry::{DeviceGeometry, FRAME_GRAY, PixelBox, frame_edges, line_px};
+use crate::sheet::BORDER_WIDTH_PT;
 
 /// 任务走到哪一步了。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -317,6 +321,45 @@ impl PrintDc {
             }
         }
         rendered.map_err(|_| PrintError::Other("把页面送到打印机失败".to_owned()))
+    }
+
+    /// 给页面画边框（每张纸打印多页时）：0.25 pt、50% 灰，设备上至少一个点宽，画在 `rect`（设备坐标）内侧。
+    /// 预览里画的是同样的框（`crate::render::frame_preview`）。
+    pub fn frame(&self, rect: PixelBox) -> Result<(), PrintError> {
+        if self.state != State::InPage {
+            return Err(PrintError::Other("打印任务的页面顺序不对".to_owned()));
+        }
+        if rect.is_empty() {
+            return Ok(());
+        }
+        let thickness = self
+            .geometry
+            .dpi
+            .map(|dpi| line_px(BORDER_WIDTH_PT, f64::from(dpi) / 72.0));
+        let gray = u32::from(FRAME_GRAY);
+        // SAFETY: 只按颜色建一个画刷。
+        let brush = unsafe { CreateSolidBrush(COLORREF(gray | gray << 8 | gray << 16)) };
+        if brush.is_invalid() {
+            return Err(PrintError::from_os("画边框", last_error()));
+        }
+        let mut filled = true;
+        for edge in frame_edges(rect, thickness) {
+            let edge = RECT {
+                left: edge.left,
+                top: edge.top,
+                right: edge.right,
+                bottom: edge.bottom,
+            };
+            // SAFETY: hdc、brush 有效；edge 是本地变量，调用期间有效。
+            filled &= unsafe { FillRect(self.hdc, &raw const edge, brush) } != 0;
+        }
+        // SAFETY: brush 是上面建的，没有选进设备上下文，用完删掉。
+        let _ = unsafe { DeleteObject(brush.into()) };
+        if filled {
+            Ok(())
+        } else {
+            Err(PrintError::from_os("画边框", last_error()))
+        }
     }
 }
 

@@ -16,6 +16,7 @@ use super::measure::{Luma, Quad, Shape, measure};
 use super::pairing::{PageHit, SheetHit, assemble, printable_area};
 use crate::geometry::PixelBox;
 use crate::layout::{Layout, LayoutInput, layout};
+use crate::nup::{nup_place, nup_sheet};
 use crate::render::{RenderStyle, StripPlan, render_strips, rotation_of};
 
 /// ZXing 的码制换成协议里的 [`BarcodeSymbology`]。认得、这里没列的归 `other`；GS1-128 是 `code128`（内容
@@ -275,6 +276,8 @@ fn read(image: &[u8], width: u32, height: u32) -> Result<Vec<Barcode>, CheckErro
 /// 查一页（《接口协议》12.3 `print.check`）：这一页上有哪些条码，按打印设置排在纸上之后有没有问题。
 ///
 /// 1. 排版用 [`layout`]，和预览、打印同一个。`sheet` 是 `None` 时纸张就是页面本身、整张都能打、实际大小、没有偏移；
+///    每张纸打印多页（`sheet.per_sheet` 和 `slot` 都有）时用 [`nup_place`]，倍数、位置照这一页在纸上的样子，
+///    `first_page` 是整个任务第一页显示出来的宽、高（纸怎么分照它定），这时必须给；
 /// 2. 原页面那一遍：只渲染页面本身（分辨率按页面大小定，A4 是 600 dpi，小页面最高 2400 dpi，见 [`super::grid::page_dpi`]；
 ///    平滑），读出“页面上有哪些条码”，换成纸张坐标，量模块宽度；
 /// 3. 打印那一遍：整张纸按打印机的点阵渲染（标签模式不平滑、不缩网格），读一遍，和第 2 步配对；
@@ -285,6 +288,7 @@ fn read(image: &[u8], width: u32, height: u32) -> Result<Vec<Barcode>, CheckErro
 pub fn check_page(
     page: &Page<'_>,
     params: &PrintLayoutCheckParams,
+    first_page: Option<[f32; 2]>,
 ) -> Result<PrintCheck, CheckError> {
     let page_pt = [page.width(), page.height()];
     let (paper, printable, scale, offset_mm) = match params.sheet {
@@ -296,13 +300,22 @@ pub fn check_page(
             [0.0, 0.0],
         ),
     };
-    let placed = layout(&LayoutInput {
-        page: page_pt,
-        paper,
-        printable,
-        scale,
-        offset_mm,
-    })?;
+    let per_sheet = params.sheet.and_then(|sheet| sheet.per_sheet);
+    let placed = match per_sheet.zip(params.slot) {
+        Some((per_sheet, slot)) => {
+            let first_page =
+                first_page.ok_or_else(|| CheckError::Failed("没给第一页的尺寸".to_owned()))?;
+            let sheet = nup_sheet(paper, printable, per_sheet, first_page)?;
+            nup_place(&sheet, slot.slot, page_pt, printable, offset_mm)?
+        }
+        None => layout(&LayoutInput {
+            page: page_pt,
+            paper,
+            printable,
+            scale,
+            offset_mm,
+        })?,
+    };
     let annotations = params.annotations == PrintAnnotations::DocAndAnnots;
     let sheet_plan =
         plan_sheet(paper, printable, params.dpi, params.label).ok_or(CheckError::Device)?;

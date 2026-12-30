@@ -37,6 +37,21 @@ export function clippedPath(
 }
 
 /**
+ * 预览上要画斜线的地方：一页一张时就是 {@link clippedPath}；每张纸打多页时逐页算（每一页落在哪里、有没有被切看
+ * `pages`），拼成一条路径。页和页不重叠，奇偶填充各算各的。
+ */
+export function previewClipPath(
+  preview: Pick<PrintPreview, 'paper' | 'printable' | 'placement' | 'clipped' | 'pages'>,
+): string | null {
+  const { paper, printable, pages = [] } = preview;
+  if (pages.length === 0) return clippedPath(preview);
+  const parts = pages.flatMap(
+    ({ placement, clipped }) => clippedPath({ paper, printable, placement, clipped }) ?? [],
+  );
+  return parts.length > 0 ? parts.join('') : null;
+}
+
+/**
  * 条码在预览图上的框：条码的外接矩形（`rect`，纸张坐标，pt）向四周放宽 `pad`（框线不压在条上），再裁到纸张里。
  * 预览上的 SVG 层和整张纸用同一个坐标系（`viewBox` 就是纸张的宽高），所以结果可以直接画在上面。条码可以有一部分在
  * 纸外面（被裁掉的），那一部分不画。左右、上下写反了的矩形先摆正；矩形有一边不是数、整个落在纸外面时是 null。

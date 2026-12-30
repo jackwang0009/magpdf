@@ -92,6 +92,13 @@ pub enum LayoutError {
     Scale,
     #[error("打印偏移不合法")]
     Offset,
+    /// 每张纸打印多页（[`crate::nup`]）。
+    #[error("每张纸打印的页数只能是 2、4、6、9、16")]
+    PagesPerSheet,
+    #[error("要放的页超出了这一张纸的格数")]
+    Slot,
+    #[error("纸太小，一张排不下这么多页")]
+    PaperTooSmall,
 }
 
 /// 页面或纸张是横的、竖的还是正方形。
@@ -120,11 +127,37 @@ pub fn needs_rotation(page: [f32; 2], paper: [f32; 2]) -> bool {
     }
 }
 
-fn positive_size([width, height]: [f32; 2]) -> bool {
+/// 页面、纸张的宽高要是有限的正数。
+pub(crate) fn positive_size([width, height]: [f32; 2]) -> bool {
     width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0
 }
 
-/// 把一页排到纸上。预览和打印都用它。
+/// 可打印区域要是有限的数、宽高是正的。
+pub(crate) fn check_printable([left, top, right, bottom]: [f32; 4]) -> Result<(), LayoutError> {
+    if ![left, top, right, bottom].iter().all(|v| v.is_finite()) || right <= left || bottom <= top {
+        return Err(LayoutError::Printable);
+    }
+    Ok(())
+}
+
+/// 打印偏移要是有限的数。
+pub(crate) fn check_offset(offset_mm: [f32; 2]) -> Result<(), LayoutError> {
+    if !offset_mm.iter().all(|v| v.is_finite()) {
+        return Err(LayoutError::Offset);
+    }
+    Ok(())
+}
+
+/// 页面的矩形（加了偏移的）有一部分落在可打印区域外面，留 [`TOLERANCE_PT`] 的容差（[`Layout::page_outside`]）。
+pub(crate) fn outside_printable(placement: [f32; 4], printable: [f32; 4]) -> bool {
+    let [left, top, right, bottom] = printable;
+    placement[0] < left - TOLERANCE_PT
+        || placement[1] < top - TOLERANCE_PT
+        || placement[2] > right + TOLERANCE_PT
+        || placement[3] > bottom + TOLERANCE_PT
+}
+
+/// 把一页排到纸上。预览和打印都用它；每张纸打印多页时用 [`crate::nup`]。
 pub fn layout(input: &LayoutInput) -> Result<Layout, LayoutError> {
     if !positive_size(input.page) {
         return Err(LayoutError::Page);
@@ -132,13 +165,9 @@ pub fn layout(input: &LayoutInput) -> Result<Layout, LayoutError> {
     if !positive_size(input.paper) {
         return Err(LayoutError::Paper);
     }
+    check_printable(input.printable)?;
+    check_offset(input.offset_mm)?;
     let [left, top, right, bottom] = input.printable;
-    if ![left, top, right, bottom].iter().all(|v| v.is_finite()) || right <= left || bottom <= top {
-        return Err(LayoutError::Printable);
-    }
-    if !input.offset_mm.iter().all(|v| v.is_finite()) {
-        return Err(LayoutError::Offset);
-    }
     let custom = match input.scale {
         PrintScale::Custom { percent } => {
             if !percent.is_finite() || percent <= 0.0 {
@@ -186,10 +215,7 @@ pub fn layout(input: &LayoutInput) -> Result<Layout, LayoutError> {
         center_y + placed_height / 2.0 + dy,
     ];
 
-    let page_outside = placement[0] < left - TOLERANCE_PT
-        || placement[1] < top - TOLERANCE_PT
-        || placement[2] > right + TOLERANCE_PT
-        || placement[3] > bottom + TOLERANCE_PT;
+    let page_outside = outside_printable(placement, input.printable);
     let size_mismatch = (width - input.paper[0]).abs() >= SIZE_MISMATCH_PT
         || (height - input.paper[1]).abs() >= SIZE_MISMATCH_PT;
 

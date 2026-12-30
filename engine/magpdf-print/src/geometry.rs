@@ -1,8 +1,14 @@
-//! 纸张坐标和打印设备坐标的换算，以及分条渲染要的像素网格计算。纯计算，哪个平台都能编译、能测。
+//! 纸张坐标和打印设备坐标的换算、分条渲染要的像素网格计算，以及页面边框在像素网格上的几何。纯计算，哪个平台
+//! 都能编译、能测。
 //!
 //! 打印机的设备上下文（`HDC`）的坐标原点是**可打印区域**的左上角，不是纸的左上角；而排版（[`crate::layout`]）
 //! 用的是纸张坐标（原点在纸的左上角）。所以画到设备上之前，要把纸张坐标换成像素，再减掉驱动报的
 //! `PHYSICALOFFSETX/Y`。预览和打印都走这里，两边的换算是同一份。
+
+use crate::sheet::BORDER_GRAY;
+
+/// 页面边框的灰度（0 黑 255 白）。
+pub const FRAME_GRAY: u8 = (BORDER_GRAY * 255.0 + 0.5) as u8;
 
 /// 像素网格上的一个矩形：左、上、右（不含）、下（不含）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,6 +232,30 @@ pub fn render_divisor(device_dpi: [u32; 2], cap: u32) -> u32 {
     highest.div_ceil(cap).max(1)
 }
 
+/// 宽 `width_pt` 的线在每 pt `px_per_pt` 个像素的网格上画几个像素：四舍五入，至少一个。
+pub fn line_px(width_pt: f32, px_per_pt: f64) -> i32 {
+    (f64::from(width_pt) * px_per_pt).round().clamp(1.0, 1.0e6) as i32
+}
+
+/// 矩形里面贴着上、下、左、右四条边的四个长条（给页面画边框，画在矩形内侧）：横的高 `thickness[1]`，竖的宽
+/// `thickness[0]`。矩形比线还窄时长条就是整个矩形那么宽。矩形要非空。
+pub fn frame_edges(rect: PixelBox, thickness: [i32; 2]) -> [PixelBox; 4] {
+    let PixelBox {
+        left,
+        top,
+        right,
+        bottom,
+    } = rect;
+    let wide = thickness[0].clamp(1, rect.width().max(1));
+    let high = thickness[1].clamp(1, rect.height().max(1));
+    [
+        PixelBox::new(left, top, right, top + high),
+        PixelBox::new(left, bottom - high, right, bottom),
+        PixelBox::new(left, top, left + wide, bottom),
+        PixelBox::new(right - wide, top, right, bottom),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,6 +367,32 @@ mod tests {
         assert!(rows > 1000);
         // 宽得离谱也至少一行。
         assert_eq!(strip_rows(i32::MAX), 1);
+    }
+
+    #[test]
+    fn a_line_is_at_least_one_pixel_and_a_frame_stays_inside_its_rectangle() {
+        // 0.25 pt：600 dpi 是 2 个点，203 dpi 不到一个点也画一个
+        assert_eq!(line_px(0.25, 600.0 / 72.0), 2);
+        assert_eq!(line_px(0.25, 203.0 / 72.0), 1);
+        assert_eq!(line_px(0.25, 1200.0 / 72.0), 4);
+        assert_eq!(line_px(0.25, 0.5), 1);
+        let rect = PixelBox::new(10, 20, 110, 220);
+        let edges = frame_edges(rect, [2, 3]);
+        assert_eq!(
+            edges,
+            [
+                PixelBox::new(10, 20, 110, 23),
+                PixelBox::new(10, 217, 110, 220),
+                PixelBox::new(10, 20, 12, 220),
+                PixelBox::new(108, 20, 110, 220),
+            ]
+        );
+        for edge in edges {
+            assert_eq!(edge.intersect(&rect), Some(edge), "不出矩形");
+        }
+        for edge in frame_edges(PixelBox::new(0, 0, 1, 1), [5, 5]) {
+            assert_eq!(edge, PixelBox::new(0, 0, 1, 1));
+        }
     }
 
     #[test]

@@ -7489,6 +7489,212 @@ async fn print_preview_refuses_bad_arguments_and_caps_the_width() {
     assert_eq!(snapshot["version"], 0);
 }
 
+/// 每张纸打印多页时打在一张纸上的几页：红、绿、蓝、黄整页涂满的 A4 竖页，第 5 页是横着的 A4（整页涂紫）。
+fn colored_pages_pdf(dir: &std::path::Path) -> String {
+    let fill = |color: &str| format!("{color} rg 0 0 595.28 841.89 re f");
+    let [red, green, blue, yellow] = ["1 0 0", "0 1 0", "0 0 1", "1 1 0"].map(fill);
+    write_pages_pdf(
+        dir,
+        "colors.pdf",
+        &[
+            ("[0 0 595.28 841.89]", &red),
+            ("[0 0 595.28 841.89]", &green),
+            ("[0 0 595.28 841.89]", &blue),
+            ("[0 0 595.28 841.89]", &yellow),
+            ("[0 0 841.89 595.28]", "1 0 1 rg 0 0 841.89 595.28 re f"),
+        ],
+        None,
+    )
+}
+
+/// 预览参数加上每张纸打印多页：`preview_params` 的纸（可打印区域四边各缩进 14.17），这一张上是 `page_ids`。
+fn sheet_params(doc_id: u64, pages: u32, first_page: u64, page_ids: &[u64]) -> Value {
+    let mut params = preview_params(doc_id);
+    params["perSheet"] = json!({ "pages": pages, "order": "across", "borders": false });
+    params["sheetPages"] = json!({ "firstPageId": first_page, "pageIds": page_ids });
+    params
+}
+
+/// 打印预览一张纸打几页：格子、顺序、整张横着读都照排版；第一页决定纸怎么摆；被切的页逐页说；不带 `perSheet`
+/// 时和原来一样。
+#[tokio::test]
+async fn print_preview_puts_several_pages_on_one_sheet() {
+    const WHITE: [u8; 3] = [255, 255, 255];
+    const RED: [u8; 3] = [255, 0, 0];
+    const GREEN: [u8; 3] = [0, 255, 0];
+    const BLUE: [u8; 3] = [0, 0, 255];
+    const YELLOW: [u8; 3] = [255, 255, 0];
+    let dir = TempDir::new("preview-sheet-e2e");
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let doc_id = open_path(&mut engine, &colored_pages_pdf(&dir)).await;
+    // 边距 14.17、间距 3 mm
+    let gap = 3.0 * 72.0 / 25.4;
+    let margin = 14.17;
+    let (paper_width, paper_height) = (595.28, 841.89);
+    let rects = |result: &Value| -> Vec<[f64; 4]> {
+        result["pages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|page| {
+                let rect = page["placement"].as_array().unwrap();
+                [0, 1, 2, 3].map(|i| rect[i].as_f64().unwrap())
+            })
+            .collect()
+    };
+    let center =
+        |[left, top, right, bottom]: [f64; 4]| ((left + right) / 2.0, (top + bottom) / 2.0);
+    let color_at =
+        |image: &image::RgbaImage, (x, y): (f64, f64)| preview_rgb(image, paper_width, x, y);
+
+    // 4 合 1：纸竖着读，页缩小到格子里居中
+    let result = engine
+        .call(
+            method::PRINT_PREVIEW,
+            sheet_params(doc_id, 4, 0, &[0, 1, 2, 3]),
+        )
+        .await;
+    let cell_width = (paper_width - 2.0 * margin - gap) / 2.0;
+    let cell_height = (paper_height - 2.0 * margin - gap) / 2.0;
+    let scale = cell_width / paper_width;
+    let height = paper_height * scale;
+    for (slot, rect) in rects(&result).into_iter().enumerate() {
+        let (column, row) = (slot % 2, slot / 2);
+        let left = margin + column as f64 * (cell_width + gap);
+        let top = margin + row as f64 * (cell_height + gap) + (cell_height - height) / 2.0;
+        for (value, expected) in rect
+            .into_iter()
+            .zip([left, top, left + cell_width, top + height])
+        {
+            assert!((value - expected).abs() < 0.05, "第 {slot} 格：{rect:?}");
+        }
+        assert_eq!(result["pages"][slot]["rotated"], false);
+        assert_close(&result["pages"][slot]["scale"], scale, "倍数");
+        assert_eq!(result["pages"][slot]["clipped"], false);
+    }
+    // 原有的字段填第一页的
+    assert_eq!(result["placement"], result["pages"][0]["placement"]);
+    assert_eq!(result["rotated"], false);
+    assert_close(&result["scale"], scale, "倍数");
+    assert_close(&result["fitScale"], scale, "fitScale 就是倍数");
+    assert_eq!(result["sizeMismatch"], false);
+    assert_eq!(result["clipped"], false);
+    let image = preview_image(&result);
+    assert_eq!((image.width(), image.height()), (595, 841));
+    for (rect, color) in rects(&result).into_iter().zip([RED, GREEN, BLUE, YELLOW]) {
+        assert_rgb_near(color_at(&image, center(rect)), color, "格子中心");
+    }
+    assert_rgb_near(color_at(&image, (297.6, 200.0)), WHITE, "两列之间");
+
+    // 2 合 1：纸横着读，第 1 页在下半部分、第 2 页在上半部分，都转过
+    let result = engine
+        .call(method::PRINT_PREVIEW, sheet_params(doc_id, 2, 0, &[0, 1]))
+        .await;
+    assert_eq!(result["rotated"], true);
+    let turned = rects(&result);
+    assert!(turned[0][1] > paper_height / 2.0, "{turned:?}");
+    assert!(turned[1][3] < paper_height / 2.0, "{turned:?}");
+    assert!(
+        result["pages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|page| page["rotated"] == true),
+        "{result}"
+    );
+    let image = preview_image(&result);
+    assert_rgb_near(
+        color_at(&image, center(turned[0])),
+        RED,
+        "下半部分是第 1 页",
+    );
+    assert_rgb_near(
+        color_at(&image, center(turned[1])),
+        GREEN,
+        "上半部分是第 2 页",
+    );
+
+    // 纸怎么摆照整个任务的第一页：第一页是横页时 4 合 1 横着读，这一张上的竖页跟着缩小
+    let result = engine
+        .call(method::PRINT_PREVIEW, sheet_params(doc_id, 4, 4, &[0, 1]))
+        .await;
+    assert_eq!(result["rotated"], true);
+    assert_eq!(result["pages"].as_array().unwrap().len(), 2);
+
+    // 没给这一张上的页：只有 `pageId` 那一页，放在第一格
+    let mut params = sheet_params(doc_id, 4, 0, &[0]);
+    params.as_object_mut().unwrap().remove("sheetPages");
+    params["pageId"] = json!(2);
+    let result = engine.call(method::PRINT_PREVIEW, params).await;
+    assert_eq!(result["pages"].as_array().unwrap().len(), 1);
+    let image = preview_image(&result);
+    assert_rgb_near(
+        color_at(&image, center(rects(&result)[0])),
+        BLUE,
+        "第 3 页在第一格",
+    );
+
+    // 偏移把右边一列推出可打印区域：只有那两页被切
+    let mut params = sheet_params(doc_id, 4, 0, &[0, 1, 2, 3]);
+    params["offsetMm"] = json!([3, 0]);
+    let result = engine.call(method::PRINT_PREVIEW, params).await;
+    let clipped: Vec<bool> = result["pages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|page| page["clipped"].as_bool().unwrap())
+        .collect();
+    assert_eq!(clipped, [false, true, false, true]);
+    assert_eq!(result["clipped"], true);
+
+    // 边框：页面矩形最外一圈是灰的
+    let mut params = sheet_params(doc_id, 4, 0, &[0]);
+    params["perSheet"]["borders"] = json!(true);
+    let result = engine.call(method::PRINT_PREVIEW, params).await;
+    let image = preview_image(&result);
+    let [left, top, _, bottom] = rects(&result)[0];
+    let scale_x = f64::from(image.width()) / paper_width;
+    let scale_y = f64::from(image.height()) / paper_height;
+    let pixel = image
+        .get_pixel(
+            (left * scale_x).round() as u32,
+            (((top + bottom) / 2.0) * scale_y) as u32,
+        )
+        .0;
+    assert_eq!([pixel[0], pixel[1], pixel[2]], [128, 128, 128], "边框");
+
+    // 一页一张时不带 `pages`
+    let result = engine
+        .call(method::PRINT_PREVIEW, preview_params(doc_id))
+        .await;
+    assert!(result.get("pages").is_none(), "{result}");
+
+    // 参数不对
+    let mut cases: Vec<(&str, Value)> = vec![
+        ("一张上没有页", sheet_params(doc_id, 4, 0, &[])),
+        ("一张上的页太多", sheet_params(doc_id, 2, 0, &[0, 1, 2])),
+        ("页数不是可选的几种", sheet_params(doc_id, 3, 0, &[0])),
+        ("第一页不在了", sheet_params(doc_id, 2, 99, &[0])),
+        ("这一张上的页不在了", sheet_params(doc_id, 2, 0, &[99])),
+    ];
+    let mut params = sheet_params(doc_id, 2, 0, &[0]);
+    params["label"] = json!(true);
+    cases.push(("标签模式", params));
+    for (what, params) in cases {
+        let refused = engine.call_err(method::PRINT_PREVIEW, params).await;
+        assert_eq!(
+            refused["code"],
+            ErrorCode::InvalidArgument.code(),
+            "{what}：{refused}"
+        );
+    }
+    let snapshot = engine
+        .call(method::DOC_SNAPSHOT, json!({ "docId": doc_id }))
+        .await;
+    assert_eq!(snapshot["version"], 0, "预览不是修改");
+}
+
 // ---- 打印前的条码检查（`print.check`）----
 
 /// 条码检查的参数：没有打印设置（`sheet` 是 null）时纸张就是页面本身，按 203 dpi 的标签打印机算。
@@ -7984,6 +8190,151 @@ async fn print_check_rects_follow_the_page_rotation_and_the_layout_turn() {
         0.01,
         "placement",
     );
+}
+
+/// 每张纸打印多页时的条码检查：按这一页放在那一格里的样子查（缩小以后模块太窄），换一格整个跟着平移；
+/// 纸怎么摆照整个任务的第一页；不带 `slot` 时和一页一张一样。
+#[tokio::test]
+async fn print_check_follows_the_cell_a_page_is_printed_in() {
+    let dir = TempDir::new("check-sheet-e2e");
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+    let doc_id = blank_with_components(
+        &mut engine,
+        &dir,
+        "labels.pdf",
+        [288.0, 432.0],
+        &label_components(),
+    )
+    .await;
+    let boxes = [
+        component_bbox(&mut engine, doc_id, 0).await,
+        component_bbox(&mut engine, doc_id, 1).await,
+        component_bbox(&mut engine, doc_id, 2).await,
+    ];
+    let texts = ["BOX-0001", "MAG-QR-0001", "MAG-DM-0001"];
+    // A4 整张能打、一张 16 页：格子宽 (595.28 − 3 × 间距) / 4，高 (841.89 − 3 × 间距) / 4，间距 3 mm
+    let params = |slot: u64, first_page: u64| {
+        let mut params = check_params_on(doc_id, [595.28, 841.89], [0.0, 0.0, 595.28, 841.89]);
+        params["label"] = json!(false);
+        params["dpi"] = json!([600, 600]);
+        params["sheet"]["perSheet"] = json!({ "pages": 16, "order": "across", "borders": false });
+        params["slot"] = json!({ "firstPageId": first_page, "slot": slot });
+        params
+    };
+    let gap = 3.0 * 72.0 / 25.4;
+    let cell = [(595.28 - 3.0 * gap) / 4.0, (841.89 - 3.0 * gap) / 4.0];
+    // 标签页是竖的，高先顶到格子
+    let scale = cell[1] / 432.0;
+    let left = (cell[0] - 288.0 * scale) / 2.0;
+
+    let first = engine.call(method::PRINT_CHECK, params(0, 0)).await;
+    assert_rect_near(
+        &first["placement"],
+        [left, 0.0, left + 288.0 * scale, cell[1]],
+        0.05,
+        "第 1 格",
+    );
+    assert_eq!(first["barcodes"].as_array().unwrap().len(), 3, "{first}");
+    // 模块缩到约 0.47 倍：三个都太窄，别的没有问题
+    for (text, module_mm) in texts.into_iter().zip([MM_PER_PT, 0.5, 0.5]) {
+        let barcode = barcode_with(&first, text);
+        let problems = barcode["problems"].as_array().unwrap();
+        assert_eq!(problems.len(), 1, "{text}：{barcode}");
+        assert_eq!(problems[0]["kind"], "smallModule", "{text}");
+        let measured = problems[0]["moduleMm"].as_f64().unwrap();
+        assert!(
+            (measured - module_mm * scale).abs() <= 0.01,
+            "{text}：应该是 {:.4} mm，量出 {measured:.4} mm",
+            module_mm * scale
+        );
+    }
+
+    // 第 6 格（第 2 行第 2 列）：纸上的位置平移一个格距
+    let sixth = engine.call(method::PRINT_CHECK, params(5, 0)).await;
+    let [dx, dy] = [cell[0] + gap, cell[1] + gap];
+    assert_rect_near(
+        &sixth["placement"],
+        [dx + left, dy, dx + left + 288.0 * scale, dy + cell[1]],
+        0.05,
+        "第 6 格",
+    );
+    for text in texts {
+        let rect: Vec<f64> = barcode_with(&first, text)["rect"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+        assert_rect_near(
+            &barcode_with(&sixth, text)["rect"],
+            [rect[0] + dx, rect[1] + dy, rect[2] + dx, rect[3] + dy],
+            1.0,
+            text,
+        );
+    }
+
+    // 不带 slot：和一页一张一样，实际大小居中
+    let mut whole = params(0, 0);
+    whole.as_object_mut().unwrap().remove("slot");
+    let result = engine.call(method::PRINT_CHECK, whole).await;
+    assert_rect_near(
+        &result["placement"],
+        [153.64, 204.95, 441.64, 636.95],
+        0.05,
+        "一页一张",
+    );
+    for barcode in result["barcodes"].as_array().unwrap() {
+        assert_eq!(barcode["problems"], json!([]), "{barcode}");
+    }
+
+    // 整个任务第一页是横的：纸横着读，页面逆时针转 90°，第 1 格在纸的左下角
+    engine
+        .edit(
+            method::PAGE_INSERT,
+            json!({ "docId": doc_id, "baseVersion": 3, "at": 1,
+                    "source": { "blank": { "width": 432, "height": 288 } } }),
+        )
+        .await;
+    let turned = engine.call(method::PRINT_CHECK, params(0, 1)).await;
+    // 放进同样大小的真纸格子里的是转过的 432 × 288，宽先顶到格子
+    let scale = cell[0] / 432.0;
+    let top = 841.89 - cell[1] + (cell[1] - 288.0 * scale) / 2.0;
+    assert_rect_near(
+        &turned["placement"],
+        [0.0, top, cell[0], top + 288.0 * scale],
+        0.05,
+        "横着读的第 1 格",
+    );
+    // 页面上的 (x, y)（y 向下）转到纸上的 (y, 288 − x)
+    for (text, [left, bottom, right, top_of_box]) in texts.into_iter().zip(boxes) {
+        let [u0, v0, u1, v1] = upright([left, bottom, right, top_of_box], 432.0);
+        let expected = [
+            v0 * scale,
+            top + (288.0 - u1) * scale,
+            v1 * scale,
+            top + (288.0 - u0) * scale,
+        ];
+        let barcode = barcode_with(&turned, text);
+        assert_rect_near(&barcode["rect"], expected, 1.0, &format!("转过的 {text}"));
+        assert!(has_problem(barcode, "smallModule"), "{text}：{barcode}");
+    }
+
+    // 参数不对
+    let mut label = params(0, 0);
+    label["label"] = json!(true);
+    for (what, params) in [
+        ("标签模式", label),
+        ("没有这一格", params(16, 0)),
+        ("第一页不在了", params(0, 99)),
+    ] {
+        let refused = engine.call_err(method::PRINT_CHECK, params).await;
+        assert_eq!(
+            refused["code"],
+            ErrorCode::InvalidArgument.code(),
+            "{what}：{refused}"
+        );
+    }
 }
 
 /// 没有条码的页（空白页、只有文字和图形的页）：`barcodes` 是空的。
@@ -8617,6 +8968,42 @@ async fn print_job_sends_every_page_and_reports_progress() {
     assert_eq!(lines[3], json!({ "progress": { "done": 4, "total": 4 } }));
     assert_eq!(printed_pages(&lines[4]), 2, "{lines:?}");
     wait_for_printed_pdf(&mut engine, &double, 4).await;
+}
+
+/// 每张纸打印多页：进度按面数，`done.pages` 还是页数；5 页一张打 4 页是两面。
+#[tokio::test]
+async fn print_job_puts_several_pages_on_each_side() {
+    let Some(_printing) = print_to_pdf().await else {
+        return;
+    };
+    let dir = TempDir::new("printjob-sheet-e2e");
+    let fill = |color: &str| format!("{color} rg 0 0 595.28 841.89 re f");
+    let contents = ["1 0 0", "0 1 0", "0 0 1", "1 1 0", "1 0 1"].map(fill);
+    let pages: Vec<(&str, &str)> = contents
+        .iter()
+        .map(|content| ("[0 0 595.28 841.89]", content.as_str()))
+        .collect();
+    let source = write_pages_pdf(&dir, "source.pdf", &pages, None);
+    let mut engine = Engine::start(None).await;
+    engine.hello().await;
+
+    let mut settings = print_settings(PRINT_TO_PDF);
+    settings["perSheet"] = json!({ "pages": 4, "order": "across", "borders": false });
+    let output = dir.join("sheets.pdf");
+    let spec = json!({
+        "kind": "print", "source": source, "settings": settings, "output": output,
+    });
+    let (lines, success) = finish_job(start_job(&spec));
+    assert!(success, "{lines:?}");
+    assert_eq!(
+        lines[..2],
+        [
+            json!({ "progress": { "done": 1, "total": 2 } }),
+            json!({ "progress": { "done": 2, "total": 2 } }),
+        ]
+    );
+    assert_eq!((lines.len(), printed_pages(&lines[2])), (3, 5), "{lines:?}");
+    wait_for_printed_pdf(&mut engine, &output, 2).await;
 }
 
 /// 任务进程做不成时，最后一行是 `failed`，说明是中文、能直接给用户看，退出码不是 0。

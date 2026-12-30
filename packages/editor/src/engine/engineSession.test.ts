@@ -3015,6 +3015,56 @@ describe('EngineSession：打印', () => {
     expect(calls.preview).toHaveLength(1);
   });
 
+  it('每张纸打印多页：预览带上这一张上的页和任务的第一页，检查带上放在第几格，页序号都换成 pageId', async () => {
+    const checks: PrintCheckParams[] = [];
+    const { calls, options } = printOptions();
+    const { session } = await attached({
+      ...options,
+      printCheck: (params) => {
+        checks.push(params);
+        return Promise.resolve({ barcodes: [], paper: [300, 440], placement: [0, 0, 300, 440] });
+      },
+    });
+    const print = session.print!;
+    await print.preview('engine-1', 2, settings, 340, { firstPage: 3, pages: [2, 0, 2] });
+    await print.check!('engine-1', 0, settings, { firstPage: 3, slot: 1 });
+    // 一页一张：不带这两个字段
+    await print.preview('engine-1', 2, settings, 340);
+    await print.check!('engine-1', 0, settings);
+    expect(calls.preview[0]).toEqual({
+      docId: 1,
+      pageId: 22,
+      settings,
+      width: 340,
+      sheetPages: { firstPageId: 23, pageIds: [22, 20, 22] },
+    });
+    expect(calls.preview[1]).not.toHaveProperty('sheetPages');
+    expect(checks[0]).toEqual({
+      docId: 1,
+      pageId: 20,
+      settings,
+      slot: { firstPageId: 23, slot: 1 },
+    });
+    expect(checks[1]).not.toHaveProperty('slot');
+    // 这一张上有一页不在了、任务的第一页不在了：拒绝，不发请求
+    await expect(
+      print.preview('engine-1', 0, settings, 340, { firstPage: 0, pages: [0, 9] }),
+    ).rejects.toThrow(t.print.unavailable);
+    await expect(print.check!('engine-1', 0, settings, { firstPage: 9, slot: 0 })).rejects.toThrow(
+      t.print.unavailable,
+    );
+    expect(calls.preview).toHaveLength(2);
+    expect(checks).toHaveLength(2);
+  });
+
+  it('每张纸打印多页时状态栏先按张数记进度', async () => {
+    const { options } = printOptions(31);
+    const { store, session } = await attached(options);
+    const perSheet = { pages: 2, order: 'across', borders: false } as const;
+    await session.print!.start('engine-1', [0, 1, 2], { ...settings, perSheet });
+    expect(store.getState().runningJob).toEqual({ jobId: 31, kind: 'print', done: 0, total: 2 });
+  });
+
   it('预览、条码检查碰上引擎重启：等文档重新载入了用新的编号再问一次；载不回来照常报错', async () => {
     const lost = { code: ERROR_CODE.E_ENGINE_RESTARTED, message: '处理过程中引擎重启' };
     const asked: number[] = [];

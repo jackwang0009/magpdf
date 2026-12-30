@@ -1,7 +1,7 @@
 import { useId } from 'react';
 import type { PrintPreview } from '@magpdf/protocol';
 import { format, t } from '../i18n';
-import { barcodeBox, clippedPath, sheetSize } from './previewGeometry';
+import { barcodeBox, previewClipPath, sheetSize } from './previewGeometry';
 import type { Box } from './previewGeometry';
 
 /** 预览框（CSS 像素）：整张纸按比例放进这个框。 */
@@ -24,15 +24,28 @@ export interface BarcodeMark {
   readonly selected: boolean;
 }
 
+/** 翻页按什么说：一页一张时是页，每张纸打多页时是张（双面时是面）。 */
+export type PreviewUnit = 'page' | 'sheet' | 'side';
+
+/** 翻页那一行和预览图的说明。 */
+function pagerLabels(unit: PreviewUnit) {
+  if (unit === 'sheet') return t.print.sheetPager;
+  if (unit === 'side') return t.print.sidePager;
+  const { previous, next, pager, previewAlt: alt } = t.print;
+  return { previous, next, pager, alt };
+}
+
 /**
  * 打印预览：整张纸的位图，上面叠一层 SVG——可打印区域的虚线框，和页面落在可打印区域外面（打不出来）的部分用
- * 红色斜线标出来，再加上条码检查找出的有问题的条码（`marks`）的框。下面是在要打印的页之间翻页的“第 i / n 页”。
+ * 红色斜线标出来（每张纸打多页时逐页标），再加上条码检查找出的有问题的条码（`marks`）的框。下面是翻页的
+ * “第 i / n 页”（每张纸打多页时按张翻，`turnBy`）。
  */
 export function PrintPreviewPane({
   preview,
   loading,
   problem,
   waiting,
+  turnBy,
   page,
   index,
   count,
@@ -46,9 +59,10 @@ export function PrintPreviewPane({
   readonly problem: string | null;
   /** 设置还没填对，没有预览可看 */
   readonly waiting: boolean;
-  /** 预览的是文档的第几页（从 0 数）；没有时是 null */
+  readonly turnBy: PreviewUnit;
+  /** 预览的是文档的第几页（从 0 数）；没有时是 null。每张纸打多页时是这一张的第一页 */
   readonly page: number | null;
-  /** 在要打印的页里翻到第几个（从 0 数）、一共几个 */
+  /** 在要打印的页（张、面）里翻到第几个（从 0 数）、一共几个 */
   readonly index: number;
   readonly count: number;
   /** 这一页上有问题的条码，画成框叠在预览上；预览和它对不上（设置刚改）时给空的 */
@@ -65,7 +79,8 @@ export function PrintPreviewPane({
       : loading
         ? t.print.previewLoading
         : null;
-  const path = image ? clippedPath(image) : null;
+  const path = image ? previewClipPath(image) : null;
+  const labels = pagerLabels(turnBy);
   // 斜线的间距按屏幕上的像素算，换成纸张的单位（pt）
   const unit = image ? image.paper[0] / sheet.width : 1;
   return (
@@ -79,7 +94,11 @@ export function PrintPreviewPane({
             <>
               <img
                 src={`data:image/png;base64,${image.png}`}
-                alt={page === null ? '' : format(t.print.previewAlt, { n: page + 1 })}
+                alt={
+                  page === null
+                    ? ''
+                    : format(labels.alt, { n: (turnBy === 'page' ? page : index) + 1 })
+                }
                 draggable={false}
               />
               <svg
@@ -149,18 +168,18 @@ export function PrintPreviewPane({
         <div className="mg-print-pager">
           <button
             type="button"
-            aria-label={t.print.previous}
-            title={t.print.previous}
+            aria-label={labels.previous}
+            title={labels.previous}
             disabled={index <= 0}
             onClick={() => onTurn(-1)}
           >
             ‹
           </button>
-          <span>{format(t.print.pager, { i: index + 1, n: count })}</span>
+          <span>{format(labels.pager, { i: index + 1, n: count })}</span>
           <button
             type="button"
-            aria-label={t.print.next}
-            title={t.print.next}
+            aria-label={labels.next}
+            title={labels.next}
             disabled={index >= count - 1}
             onClick={() => onTurn(1)}
           >

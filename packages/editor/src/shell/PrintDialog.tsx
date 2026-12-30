@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { Icon } from '@magpdf/ui';
 import type {
+  PerSheetOrder,
   PrintCheck as BarcodePageCheck,
   PrintPreview,
   PrinterCapabilities,
@@ -9,30 +10,41 @@ import type {
 import { describeError } from '../engine/transport';
 import { format, t } from '../i18n';
 import { BarcodeIssueList } from './BarcodeIssueList';
-import { checkHeadline, checkSignature, confirmMessage } from './barcodeCheck';
+import {
+  checkHeadline,
+  checkSignature,
+  checkUnits,
+  confirmMessage,
+  positionOfIssue,
+  sheetMarks,
+} from './barcodeCheck';
 import { holdsBrowserShortcut } from './browserShortcuts';
-import type { BarcodeIssue } from './barcodeCheck';
-import type { PrintHost } from './editorHost';
+import type { BarcodeIssue, CheckUnit } from './barcodeCheck';
+import type { PreviewSheet, PrintHost } from './editorHost';
 import { PrintCalibration } from './PrintCalibration';
 import { PREVIEW_BOX_WIDTH, PrintPreviewPane } from './PrintPreviewPane';
-import type { BarcodeMark } from './PrintPreviewPane';
+import type { BarcodeMark, PreviewUnit } from './PrintPreviewPane';
 import { resolveRange } from './printRange';
 import type { RangeChoice } from './printRange';
 import {
+  PER_SHEET_OPTIONS,
   SCALE_CHOICES,
   checkPrint,
   copiesOf,
+  countText,
   defaultFields,
   dpiText,
   fieldsAfterDriver,
   fieldsForPrinter,
   hasOffset,
   mmText,
+  pagesPerSheet,
   paperLabel,
   previewSettings,
+  sheetsFor,
   shrinkPercent,
 } from './printSettings';
-import type { PrintFields, ScaleChoice } from './printSettings';
+import type { PerSheetChoice, PrintFields, ScaleChoice } from './printSettings';
 import type { PageSize } from './splitGrid';
 import { useBarcodeCheck } from './useBarcodeCheck';
 
@@ -97,12 +109,13 @@ function overflowMessage(names: readonly string[]): string {
 }
 
 /**
- * 打印（《交互设计》6.3、方案 9.4）：左边是设置——打印机（带状态和驱动的“属性…”）、纸张、范围、份数、缩放、
- * 双面、颜色、内容，折叠的“高级”里是作为图像打印和打印偏移，偏移旁边的“打印校准页…”展开校准那一小节（6.4，
- * {@link PrintCalibration}）；右边是预览，按所选纸张和缩放把页面排在整张纸上，可以在要打的页之间翻页，页面超出
- * 打印机可打印区域的部分用红色斜线标出，页面和纸张不一样大时上面有黄色提示条。
- * 预览下面是打印前条码检查：把要打的每一页按这套设置检查一遍，有问题的条码列出来，点一行预览翻到那一页、框出
- * 这个条码；有问题或者还没查完时点“打印”要再确认一次。
+ * 打印（《交互设计》6.3、方案 9.4）：左边是设置——打印机（带状态和驱动的“属性…”）、纸张、范围、份数、每张纸
+ * 几页、缩放、双面、颜色、内容，折叠的“高级”里是作为图像打印和打印偏移，偏移旁边的“打印校准页…”展开校准那一
+ * 小节（6.4，{@link PrintCalibration}）；右边是预览，按所选纸张和缩放把页面排在整张纸上，可以在要打的页之间翻页，
+ * 页面超出打印机可打印区域的部分用红色斜线标出，页面和纸张不一样大时上面有黄色提示条。
+ * 每张纸打多页时（标签模式下没有这一项），缩放换成顺序和边框，每页自动缩放到格子里；预览一次画一张纸，按张翻。
+ * 预览下面是打印前条码检查：把要打的每一页按这套设置、按它在纸上的位置检查一遍，有问题的条码列出来，点一行预览
+ * 翻到那一页、框出这个条码；有问题或者还没查完时点“打印”要再确认一次。
  * 点“打印”后对话框关掉，打印在任务进程里做，进度在状态栏。
  */
 export function PrintDialog({
@@ -138,14 +151,15 @@ export function PrintDialog({
   );
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [calibrationOpen, setCalibrationOpen] = useState(false);
-  const [previewIndex, setPreviewIndex] = useState(0);
+  /** 预览翻到哪里：打印顺序里的第几个（从 0 数）；每张纸打多页时预览它所在的那一张 */
+  const [previewAt, setPreviewAt] = useState(0);
   const [drawn, setDrawn] = useState<DrawnPreview | null>(null);
   const [previewProblem, setPreviewProblem] = useState<string | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [propertiesBusy, setPropertiesBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
-  /** 清单里点中的一条：点的时候是哪一页、哪一套检查结果（翻页、设置变了就不算选中了） */
+  /** 清单里点中的一条：点的时候是哪一页、哪一套检查结果（翻到没有这一页的地方、设置变了就不算选中了） */
   const [selection, setSelection] = useState<{
     readonly issue: string;
     readonly page: number;
@@ -261,6 +275,7 @@ export function PrintDialog({
   });
   const pages = range.ok ? range.pages : null;
   const count = pages?.length ?? 0;
+  const firstPage = pages?.[0];
   // 范围里写了两次的页只算一次
   const distinct = [...new Set(pages ?? [])];
   const hiddenCount = distinct.reduce((sum, page) => sum + (hiddenPerPage[page] ?? 0), 0);
@@ -284,8 +299,13 @@ export function PrintDialog({
       stopped = true;
     };
   }, [rangeKey]);
-  const shown = count > 0 ? Math.min(previewIndex, count - 1) : 0;
-  const previewPage = pages?.[shown] ?? null;
+  // 每张纸打几页（标签模式下是 1）：多页时预览、翻页按张（双面按面）
+  const perSheet = pagesPerSheet(fields);
+  const multi = perSheet > 1;
+  const sheetCount = sheetsFor(count, perSheet);
+  const shown = count > 0 ? Math.floor(Math.min(previewAt, count - 1) / perSheet) : 0;
+  const sheetPages = pages?.slice(shown * perSheet, (shown + 1) * perSheet) ?? [];
+  const previewPage = sheetPages[0] ?? null;
   // 只许低质量打印：一律按图像打；条码检查、预览照打出来的样子算（分辨率主进程限到 150 dpi）
   const effective = lowQuality ? { ...fields, asImage: true } : fields;
   const check =
@@ -297,9 +317,13 @@ export function PrintDialog({
     printer !== null && caps !== null ? previewSettings(printer, caps, effective) : null;
   // 解开限制后分辨率不同：预览、条码检查都要重来
   const quality = lowQuality ? 'low|' : '';
+  // 预览画的是哪一张：多页时是这一张上的几页，纸竖着读还是横着读照整个任务的第一页定
+  const sheet: PreviewSheet | undefined =
+    multi && firstPage !== undefined ? { firstPage, pages: sheetPages } : undefined;
+  const sheetKey = sheet ? `${sheet.firstPage}>${sheet.pages.join(',')}` : String(previewPage);
   const previewKey =
     settings !== null && previewPage !== null
-      ? `${quality}${previewPage}|${JSON.stringify(settings)}`
+      ? `${quality}${sheetKey}|${JSON.stringify(settings)}`
       : null;
   useEffect(() => {
     if (previewKey === null || settings === null || previewPage === null) return undefined;
@@ -309,7 +333,7 @@ export function PrintDialog({
     const timer = setTimeout(
       () => {
         requested.current = true;
-        print.preview(documentId, previewPage, settings, previewWidth).then(
+        print.preview(documentId, previewPage, settings, previewWidth, sheet).then(
           (value) => {
             if (cancelled) return;
             setDrawn({ printer: settings.printer, key: previewKey, value });
@@ -341,40 +365,41 @@ export function PrintDialog({
   // 和现在的设置、页对得上的预览（设置刚改、新的预览还没回来时是 null）
   const current = drawn !== null && drawn.key === previewKey ? drawn.value : null;
 
-  // 条码检查：能力问到了、设置和范围都填对了才查；只有改变“打出来什么样”的设置才重查（份数、逐份、双面、颜色不算）
+  // 条码检查：能力问到了、设置和范围都填对了才查；只有改变“打出来什么样”的设置才重查（份数、逐份、双面、颜色、
+  // 边框不算）。多页时一页按它放在第几格查：倍数、位置跟着格子走
   const checkKey =
     print.check !== undefined && settings !== null && pages !== null && count > 0
       ? quality + checkSignature(settings, pages)
       : null;
-  const checkPage =
+  const checkUnit =
     print.check !== undefined && settings !== null
-      ? (page: number): Promise<BarcodePageCheck> => print.check!(documentId, page, settings)
+      ? ({ page, slot }: CheckUnit): Promise<BarcodePageCheck> =>
+          multi && firstPage !== undefined
+            ? print.check!(documentId, page, settings, { firstPage, slot })
+            : print.check!(documentId, page, settings)
       : null;
   const barcodes = useBarcodeCheck({
     key: checkKey,
-    pages: pages ?? [],
-    checkPage,
+    units: checkUnits(pages ?? [], perSheet),
+    checkUnit,
     delayMs: BARCODE_CHECK_DELAY_MS,
     // 开始打印之后不再往下查；打印到文件时用户取消了、对话框还开着，再接着查
     paused: busy,
   });
   const issues = barcodes?.summary.issues ?? [];
   const selectedIssue =
-    selection !== null && selection.page === previewPage && selection.key === checkKey
-      ? selection.issue
+    selection !== null && selection.key === checkKey && sheetPages.includes(selection.page)
+      ? (issues.find((issue) => issue.key === selection.issue) ?? null)
       : null;
-  // 翻到别的页、设置变了，选中就取消（不是翻回来又选上）
+  const selectedKey = selectedIssue?.key ?? null;
+  // 翻到没有这一页的地方、设置变了，选中就取消（不是翻回来又选上）
   useEffect(() => {
-    if (selection !== null && selectedIssue === null) setSelection(null);
-  }, [selection, selectedIssue]);
-  // 预览这一页上有问题的条码都框出来，点中的加重；预览和现在的设置对不上时不画（框的位置是按现在的设置查的）
+    if (selection !== null && selectedKey === null) setSelection(null);
+  }, [selection, selectedKey]);
+  // 预览这一张上有问题的条码都框出来，点中的加重；预览和现在的设置对不上时不画（框的位置是按现在的设置查的）
   const marks: BarcodeMark[] =
-    current !== null && previewPage !== null
-      ? issues.flatMap((issue) =>
-          issue.kind === 'barcode' && issue.page === previewPage
-            ? [{ key: issue.key, rect: issue.barcode.rect, selected: issue.key === selectedIssue }]
-            : [],
-        )
+    current !== null && barcodes !== null
+      ? sheetMarks(barcodes.results, sheetPages, selectedIssue)
       : [];
   // 有问题、或者还没查完，点“打印”前要再确认一次
   const needsConfirm =
@@ -406,11 +431,12 @@ export function PrintDialog({
     setConfirming(false);
   }
 
-  /** 清单里点了一行：预览翻到打印顺序里第一个是这一页的位置；点的是条码那一行就把它框得重一些 */
+  /** 清单里点了一行：预览翻到它第一次出现的那一页（那一张）；点的是条码那一行就把它框得重一些 */
   function selectIssue(issue: BarcodeIssue) {
-    const at = pages?.indexOf(issue.page) ?? -1;
-    if (at < 0 || checkKey === null) return;
-    setPreviewIndex(at);
+    if (pages === null || barcodes === null || checkKey === null) return;
+    const at = positionOfIssue(issue, pages, perSheet, barcodes.results);
+    if (at < 0) return;
+    setPreviewAt(at);
     setSelection({ issue: issue.key, page: issue.page, key: checkKey });
   }
 
@@ -474,6 +500,8 @@ export function PrintDialog({
   }
 
   const locked = busy || caps === null;
+  const duplex = caps?.duplex === true && fields.duplex !== 'none';
+  const turnBy: PreviewUnit = multi ? (duplex ? 'side' : 'sheet') : 'page';
   const canPrint = !busy && check?.ok === true;
   const shownProblem = problem ?? (check && !check.ok ? check.problem : null);
   const advancedId = `${ids}-advanced`;
@@ -502,10 +530,12 @@ export function PrintDialog({
     return t.print.rangeCustom;
   };
 
-  // 提示条（只看和现在的设置对得上的预览）：页面和纸张不一样大；按实际大小或自定义比例会被裁掉、缩小之后才放得下
+  // 提示条（只看和现在的设置对得上的预览）：页面和纸张不一样大；按实际大小或自定义比例会被裁掉、缩小之后才放得下。
+  // 每张纸打多页时每页自动缩放到格子里，这两条都不说
   const pageSize = previewPage === null ? undefined : pageSizes[previewPage];
-  const mismatch = current !== null && current.sizeMismatch && pageSize !== undefined;
+  const mismatch = !multi && current !== null && current.sizeMismatch && pageSize !== undefined;
   const needShrink =
+    !multi &&
     current !== null &&
     (fields.scale === 'actual' || fields.scale === 'custom') &&
     current.clipped &&
@@ -663,7 +693,7 @@ export function PrintDialog({
                           }
                           onChange={() => {
                             change({ range: choice });
-                            setPreviewIndex(0);
+                            setPreviewAt(0);
                             if (choice === 'custom') rangeInput.current?.focus();
                           }}
                         />
@@ -680,7 +710,7 @@ export function PrintDialog({
                           onClick={() => change({ range: 'custom' })}
                           onChange={(event) => {
                             change({ rangeText: event.currentTarget.value, range: 'custom' });
-                            setPreviewIndex(0);
+                            setPreviewAt(0);
                           }}
                         />
                       ) : null}
@@ -688,11 +718,7 @@ export function PrintDialog({
                   ))}
                 </div>
                 {pages ? (
-                  <p className="mg-print-count">
-                    {copies !== null && copies > 1
-                      ? format(t.print.rangeCountCopies, { n: count, copies })
-                      : format(t.print.rangeCount, { n: count })}
-                  </p>
+                  <p className="mg-print-count">{countText(count, copies, perSheet, duplex)}</p>
                 ) : null}
               </div>
             </div>
@@ -728,39 +754,96 @@ export function PrintDialog({
                 </label>
               </div>
             </div>
-            <div className="mg-print-row">
-              <label htmlFor={`${ids}-scale`}>{t.print.scale}</label>
-              <div className="mg-print-control">
-                <select
-                  id={`${ids}-scale`}
-                  value={fields.scale}
-                  disabled={locked}
-                  onChange={(event) => change({ scale: event.currentTarget.value as ScaleChoice })}
-                >
-                  {SCALE_CHOICES.map((choice) => (
-                    <option key={choice} value={choice}>
-                      {scaleName(choice)}
-                    </option>
-                  ))}
-                </select>
-                {fields.scale === 'custom' ? (
-                  <>
-                    <input
-                      type="number"
-                      className="mg-print-number"
-                      aria-label={t.print.percent}
-                      min={1}
-                      max={1000}
-                      step={1}
-                      value={fields.percent}
-                      disabled={locked}
-                      onChange={(event) => change({ percent: event.currentTarget.value })}
-                    />
-                    <span className="mg-print-unit">%</span>
-                  </>
-                ) : null}
+            {/* 标签要 1:1（缩小条码容易扫不出；一张标签纸上排几个用拼版），标签模式下这一行不出 */}
+            {fields.label ? null : (
+              <div className="mg-print-row">
+                <label htmlFor={`${ids}-per-sheet`}>{t.print.perSheet}</label>
+                <div className="mg-print-control">
+                  <select
+                    id={`${ids}-per-sheet`}
+                    value={String(fields.perSheet)}
+                    disabled={locked}
+                    onChange={(event) =>
+                      change({ perSheet: Number(event.currentTarget.value) as PerSheetChoice })
+                    }
+                  >
+                    {PER_SHEET_OPTIONS.map((n) => (
+                      <option key={n} value={String(n)}>
+                        {format(t.print.perSheetOption, { n })}
+                      </option>
+                    ))}
+                  </select>
+                  {multi && current ? (
+                    <span className="mg-print-per-scale">
+                      {format(t.print.perSheetScale, { percent: Math.round(current.scale * 100) })}
+                    </span>
+                  ) : null}
+                </div>
               </div>
-            </div>
+            )}
+            {multi ? (
+              <div className="mg-print-row">
+                <label htmlFor={`${ids}-order`}>{t.print.order}</label>
+                <div className="mg-print-control">
+                  <select
+                    id={`${ids}-order`}
+                    value={fields.order}
+                    disabled={locked}
+                    onChange={(event) =>
+                      change({ order: event.currentTarget.value as PerSheetOrder })
+                    }
+                  >
+                    <option value="across">{t.print.across}</option>
+                    <option value="down">{t.print.down}</option>
+                  </select>
+                  <label className="mg-print-option">
+                    <input
+                      type="checkbox"
+                      checked={fields.borders}
+                      disabled={locked}
+                      onChange={(event) => change({ borders: event.currentTarget.checked })}
+                    />
+                    <span>{t.print.pageBorders}</span>
+                  </label>
+                </div>
+              </div>
+            ) : (
+              <div className="mg-print-row">
+                <label htmlFor={`${ids}-scale`}>{t.print.scale}</label>
+                <div className="mg-print-control">
+                  <select
+                    id={`${ids}-scale`}
+                    value={fields.scale}
+                    disabled={locked}
+                    onChange={(event) =>
+                      change({ scale: event.currentTarget.value as ScaleChoice })
+                    }
+                  >
+                    {SCALE_CHOICES.map((choice) => (
+                      <option key={choice} value={choice}>
+                        {scaleName(choice)}
+                      </option>
+                    ))}
+                  </select>
+                  {fields.scale === 'custom' ? (
+                    <>
+                      <input
+                        type="number"
+                        className="mg-print-number"
+                        aria-label={t.print.percent}
+                        min={1}
+                        max={1000}
+                        step={1}
+                        value={fields.percent}
+                        disabled={locked}
+                        onChange={(event) => change({ percent: event.currentTarget.value })}
+                      />
+                      <span className="mg-print-unit">%</span>
+                    </>
+                  ) : null}
+                </div>
+              </div>
+            )}
             <div className="mg-print-row">
               <label htmlFor={`${ids}-duplex`}>{t.print.duplex}</label>
               <div className="mg-print-control">
@@ -947,11 +1030,14 @@ export function PrintDialog({
               loading={capsPending || (!waiting && previewLoading)}
               problem={waiting ? null : previewProblem}
               waiting={waiting}
+              turnBy={turnBy}
               page={previewPage}
               index={shown}
-              count={count}
+              count={sheetCount}
               marks={marks}
-              onTurn={(delta) => setPreviewIndex(Math.max(0, Math.min(count - 1, shown + delta)))}
+              onTurn={(delta) =>
+                setPreviewAt(Math.max(0, Math.min(sheetCount - 1, shown + delta)) * perSheet)
+              }
             />
             {hiddenCount > 0 ? (
               <p className="mg-print-hidden">{format(t.print.hiddenObjects, { n: hiddenCount })}</p>
@@ -972,11 +1058,7 @@ export function PrintDialog({
                   {checkHeadline(barcodes.done, barcodes.total, barcodes.summary)}
                 </p>
                 {issues.length > 0 ? (
-                  <BarcodeIssueList
-                    issues={issues}
-                    selected={selectedIssue}
-                    onSelect={selectIssue}
-                  />
+                  <BarcodeIssueList issues={issues} selected={selectedKey} onSelect={selectIssue} />
                 ) : null}
               </div>
             ) : null}
