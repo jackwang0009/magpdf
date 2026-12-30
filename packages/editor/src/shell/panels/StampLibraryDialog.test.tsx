@@ -354,6 +354,17 @@ describe('印章库里设了密码的条目', () => {
     const { card, action, password, library, view } = await openLibrary();
     act(() => card(LOCKED.name).click());
     act(() => action(t.stampLibrary.remove).click());
+    // 问“移除吗”的时候上面的页签和印章灰着，停上去说先回答
+    const greyed = [
+      ...view.querySelectorAll<HTMLButtonElement>(
+        '.mg-stamp-library-tabs button, .mg-stamp-library-item',
+      ),
+    ];
+    expect(greyed.length).toBeGreaterThan(2);
+    for (const button of greyed) {
+      expect(button.disabled).toBe(true);
+      expect(button.title).toBe(t.stampLibrary.answerFirst);
+    }
     await click(action(t.stampLibrary.confirmRemove));
     expect(library.remove.mock.calls).toEqual([['seal', 's2']]);
     expect(password()).toBeNull();

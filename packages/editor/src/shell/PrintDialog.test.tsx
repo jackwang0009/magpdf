@@ -959,17 +959,21 @@ describe('打印对话框：设为不打印的对象', () => {
 });
 
 describe('打印对话框：预览', () => {
-  it('在要打的页之间翻页，翻一页重画一次；两头的按钮灰着', async () => {
+  it('在要打的页之间翻页，翻一页重画一次；两头的按钮灰着，停上去说已经到头', async () => {
     const found = setup();
     await settle();
     expect(found.text()).toContain(format(t.print.pager, { i: 1, n: 5 }));
     expect(found.turn(t.print.previous).disabled).toBe(true);
+    expect(found.turn(t.print.previous).title).toBe(t.print.atFirst);
+    expect(found.turn(t.print.next).title).toBe(t.print.next);
     act(() => found.turn(t.print.next).click());
     await settle(300);
     expect(found.text()).toContain(format(t.print.pager, { i: 2, n: 5 }));
     expect(found.previews.map((call) => call.page)).toEqual([0, 1]);
     for (let i = 0; i < 5; i++) act(() => found.turn(t.print.next).click());
     expect(found.turn(t.print.next).disabled).toBe(true);
+    expect(found.turn(t.print.next).title).toBe(t.print.atLast);
+    expect(found.turn(t.print.previous).title).toBe(t.print.previous);
     await settle(300);
     expect(found.previews.at(-1)?.page).toBe(4);
     act(() => found.turn(t.print.previous).click());
@@ -2480,6 +2484,20 @@ describe('打印对话框：每张纸打多页', () => {
     });
     expect(found.pagerText()).toBe('第 2 / 2 张');
     expect(found.turn(t.print.sheetPager.next).disabled).toBe(true);
+    expect(found.turn(t.print.sheetPager.next).title).toBe('已经是最后一张');
+    expect(found.turn(t.print.sheetPager.previous).title).toBe('上一张');
+  });
+
+  it('只排成一张时不出翻页的箭头，只写第 1 / 1 张', async () => {
+    const found = setup();
+    await settle();
+    choose(found.select(t.print.perSheet), '9');
+    await settle(300);
+    expect(found.pagerText()).toBe('第 1 / 1 张');
+    expect(found.view.querySelectorAll('.mg-print-pager button').length).toBe(0);
+    choose(found.select(t.print.perSheet), '4');
+    await settle(300);
+    expect(found.view.querySelectorAll('.mg-print-pager button').length).toBe(2);
   });
 
   it('双面时一张纸两面：翻页按面，范围下面写几面、几张纸', async () => {

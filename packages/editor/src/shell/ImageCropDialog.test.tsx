@@ -144,10 +144,13 @@ describe('裁剪图片对话框', () => {
     expect(view.textContent).toContain(t.imageCrop.loading);
     expect(reads.map((read) => read.id)).toEqual(['p0-2']);
     expect(submit().disabled).toBe(true);
+    expect(submit().title).toBe(t.imageCrop.loading);
     await ready([0.1, 0, 1, 0.8]);
     expect(values()).toEqual(['10.0', '0.0', '0.0', '10.0']);
     expect(size()).toBe(result('90.0', '40.0'));
     expect(submit().disabled).toBe(true);
+    // 灰着的时候停上去说为什么
+    expect(submit().title).toBe(t.imageCrop.unchanged);
     expect(box().style.left).toBe('10%');
     expect(document.activeElement).toBe(input('left'));
     expect(view.textContent).toContain(t.imageCrop.note);
@@ -160,6 +163,7 @@ describe('裁剪图片对话框', () => {
     expect(size()).toBe(result('80.0', '50.0'));
     expect(box().style.width).toBe('80%');
     expect(submit().disabled).toBe(false);
+    expect(submit().title).toBe('');
     act(() => submit().click());
     expect(crops).toHaveLength(1);
     expect(crops[0]!.id).toBe('p0-2');

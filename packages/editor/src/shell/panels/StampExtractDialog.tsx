@@ -599,6 +599,8 @@ export function StampExtractDialog({
                 labels={{
                   previous: t.stampExtract.previousPage,
                   next: t.stampExtract.nextPage,
+                  atFirst: t.stampExtract.atFirstPage,
+                  atLast: t.stampExtract.atLastPage,
                   page: t.stampExtract.page,
                   total: t.stampExtract.pageCount,
                 }}

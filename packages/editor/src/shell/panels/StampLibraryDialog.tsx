@@ -243,6 +243,7 @@ export function StampLibraryDialog({
             key={key}
             aria-pressed={key === kind}
             disabled={busy || confirmRemoval}
+            title={confirmRemoval ? t.stampLibrary.answerFirst : undefined}
             onClick={() => {
               setKind(key);
               setSelectedId(null);
@@ -265,7 +266,7 @@ export function StampLibraryDialog({
                 type="button"
                 className="mg-stamp-library-item"
                 aria-pressed={selectedId === item.id}
-                title={stampLabel(item)}
+                title={confirmRemoval ? t.stampLibrary.answerFirst : stampLabel(item)}
                 aria-label={item.protected ? stampLabel(item) : undefined}
                 disabled={pending || confirmRemoval}
                 onClick={() => {

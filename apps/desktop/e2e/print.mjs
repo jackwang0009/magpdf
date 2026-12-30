@@ -378,6 +378,11 @@ async function printFourUp() {
       100,
     );
     assert.equal(await dialog.locator('.mg-print-pager span').textContent(), '第 1 / 1 张');
+    assert.equal(
+      await dialog.locator('.mg-print-pager button').count(),
+      0,
+      '只有一张，不出翻页箭头',
+    );
     assert.equal(await dialog.locator('.mg-print-per-scale').textContent(), '每页约 49%');
     assert.equal(await dialog.locator('.mg-print-warning').count(), 0, '没有提示条');
     await page.screenshot({ path: join(shots, 'print-four-up.png') });

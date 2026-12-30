@@ -763,6 +763,17 @@ describe('提取印章对话框：取图', () => {
     expect(hint()?.textContent).toBe('');
   });
 
+  it('页面来源只有一页：不出上一页、下一页两个箭头，页码框和“共 1 页”还在', async () => {
+    fakes.decodeBlob.mockResolvedValue(fakeImage(RED_SEAL));
+    const { view, pageInput, stage } = setup({ pages: 1 });
+    await until(() => expect(stage()).not.toBeNull());
+    expect(pageInput().value).toBe('1');
+    expect(view.querySelector('.mg-extract-pager .mg-extract-note')?.textContent).toBe(
+      format(t.stampExtract.pageCount, { n: 1 }),
+    );
+    expect(view.querySelectorAll('.mg-extract-pager button').length).toBe(0);
+  });
+
   it('页面来源：页码框、上一页、下一页；换页重新取缩略图；页码框里按回车不存印章', async () => {
     fakes.decodeBlob.mockResolvedValue(fakeImage(RED_SEAL));
     const { host, view, pageInput, button, stage, saveButton, imports } = setup({ pages: 3 });
@@ -771,7 +782,9 @@ describe('提取印章对话框：取图', () => {
     expect(view.querySelector('.mg-extract-pager .mg-extract-note')?.textContent).toBe(
       format(t.stampExtract.pageCount, { n: 3 }),
     );
-    expect(button(t.stampExtract.previousPage.length ? '‹' : '‹').disabled).toBe(true);
+    expect(button('‹').disabled).toBe(true);
+    expect(button('‹').title).toBe(t.stampExtract.atFirstPage);
+    expect(button('›').title).toBe(t.stampExtract.nextPage);
     await act(async () => {
       button('›').click();
     });
@@ -784,6 +797,8 @@ describe('提取印章对话框：取图', () => {
       expect(host.pageThumbnail).toHaveBeenLastCalledWith('extract-doc', 2, 1024, 1024),
     );
     expect(button('›').disabled).toBe(true);
+    expect(button('›').title).toBe(t.stampExtract.atLastPage);
+    expect(button('‹').title).toBe(t.stampExtract.previousPage);
     // 填了超出范围的页码：不换页，离开输入框时改回当前页
     type(pageInput(), '9');
     expect(pageInput().value).toBe('9');

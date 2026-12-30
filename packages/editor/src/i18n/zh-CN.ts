@@ -897,17 +897,24 @@ export const zhCN = {
     previewWaiting: '设置填好后显示预览',
     previous: '上一页',
     next: '下一页',
+    /** 翻到头的那个箭头灰着，停上去说原因；只有一页（张、面）时不出箭头 */
+    atFirst: '已经是第一页',
+    atLast: '已经是最后一页',
     pager: '第 {i} / {n} 页',
     /** 每张纸打多页时预览一次画一张、按张翻（双面按面） */
     sheetPager: {
       previous: '上一张',
       next: '下一张',
+      atFirst: '已经是第一张',
+      atLast: '已经是最后一张',
       pager: '第 {i} / {n} 张',
       alt: '第 {n} 张的打印预览',
     },
     sidePager: {
       previous: '上一面',
       next: '下一面',
+      atFirst: '已经是第一面',
+      atLast: '已经是最后一面',
       pager: '第 {i} / {n} 面',
       alt: '第 {n} 面的打印预览',
     },
@@ -1426,6 +1433,8 @@ export const zhCN = {
     selectPdf: '打开 PDF 后可从库中置入。',
     /** 库里下面几个按钮灰着的原因 */
     selectFirst: '先选中一枚',
+    /** 正在问“移除吗”时，上面的页签和印章灰着的原因 */
+    answerFirst: '先在下面点“移除”或“取消”',
     password: '密码…',
     /** 设了密码的一枚：悬停、读屏说的话 */
     protectedName: '{name}（设了密码）',
@@ -1511,6 +1520,8 @@ export const zhCN = {
     pageCount: '共 {n} 页',
     previousPage: '上一页',
     nextPage: '下一页',
+    atFirstPage: '已经是第一页',
+    atLastPage: '已经是最后一页',
     loadingPage: '正在读取这一页…',
     stage: '来源图像',
     hint: '拖动框出印章，框比印章大一点',
@@ -2271,6 +2282,8 @@ export const zhCN = {
     cancel: '取消',
     crop: '裁剪',
     cropping: '正在裁剪…',
+    /** “裁剪”灰着的原因：框和原来一样 */
+    unchanged: '框还和原来一样：先拖一下框，或者填要裁掉多少',
   },
   /** “新建套打模板”对话框 */
   overlayDialog: {
@@ -2285,6 +2298,8 @@ export const zhCN = {
     pageCount: '共 {n} 页',
     previousPage: '上一页',
     nextPage: '下一页',
+    atFirstPage: '已经是第一页',
+    atLastPage: '已经是最后一页',
     loadingPage: '正在读取这一页…',
     pageFailed: '读不出这一页：{reason}',
     stage: '底图',

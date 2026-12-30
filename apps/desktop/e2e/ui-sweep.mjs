@@ -9,7 +9,8 @@
  * 加一个字、下拉框换一项，再按回车。点了没反应（本来就选着的除外）、报错、中心点被别的东西盖住的都算毛病；menu、
  * context、buttons 里灰着的没说为什么做不了也算。
  * styles 把开得出来的对话框（启动时问恢复、打不开的提示、菜单里的、偏好设置、印章库、骑缝章、套打、密码框……）
- * 挨个打开看：按钮是约定的描边小按钮、每个对话框恰好一个主按钮、按 Tab 走到的控件框是强调色（《交互设计》6、10）。
+ * 挨个打开看：按钮是约定的描边小按钮、每个对话框恰好一个主按钮、灰着的按钮停上去说了为什么点不了、按 Tab 走到的
+ * 控件框是强调色（《交互设计》6、10）。
  *
  * 会弹系统对话框、会真的打印、会打开别的程序的命令在页面里截住，当作用户点了取消，只记下“发过这条命令”。系统剪贴板
  * 也换成页面里的一个假的。
@@ -1363,6 +1364,14 @@ try {
         if (!compact && width < 80) off.push(`width=${width}`);
         const name = button.textContent.trim() || button.getAttribute('aria-label');
         if (off.length) wrong.push(`${name}：${off.join(' ')}`);
+      }
+      // 灰着的按钮停上去要说为什么点不了（《交互设计》10“灰着的命令”）
+      for (const button of dialog.querySelectorAll('button:disabled')) {
+        if (!shown(button)) continue;
+        const label = button.getAttribute('aria-label');
+        const name = button.textContent.trim() || label || button.className;
+        const title = button.title.trim();
+        if (!title || title === name || title === label) wrong.push(`${name}：灰着没写原因`);
       }
       const primaries = [...dialog.querySelectorAll('.mg-primary')]
         .filter(shown)

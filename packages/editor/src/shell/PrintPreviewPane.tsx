@@ -31,8 +31,8 @@ export type PreviewUnit = 'page' | 'sheet' | 'side';
 function pagerLabels(unit: PreviewUnit) {
   if (unit === 'sheet') return t.print.sheetPager;
   if (unit === 'side') return t.print.sidePager;
-  const { previous, next, pager, previewAlt: alt } = t.print;
-  return { previous, next, pager, alt };
+  const { previous, next, atFirst, atLast, pager, previewAlt: alt } = t.print;
+  return { previous, next, atFirst, atLast, pager, alt };
 }
 
 /**
@@ -166,25 +166,30 @@ export function PrintPreviewPane({
       </figure>
       {count > 0 ? (
         <div className="mg-print-pager">
-          <button
-            type="button"
-            aria-label={labels.previous}
-            title={labels.previous}
-            disabled={index <= 0}
-            onClick={() => onTurn(-1)}
-          >
-            ‹
-          </button>
+          {/* 只有一张时不出箭头（灰着的按钮看着像坏了）；翻到头的那个停上去说原因 */}
+          {count > 1 ? (
+            <button
+              type="button"
+              aria-label={labels.previous}
+              title={index <= 0 ? labels.atFirst : labels.previous}
+              disabled={index <= 0}
+              onClick={() => onTurn(-1)}
+            >
+              ‹
+            </button>
+          ) : null}
           <span>{format(labels.pager, { i: index + 1, n: count })}</span>
-          <button
-            type="button"
-            aria-label={labels.next}
-            title={labels.next}
-            disabled={index >= count - 1}
-            onClick={() => onTurn(1)}
-          >
-            ›
-          </button>
+          {count > 1 ? (
+            <button
+              type="button"
+              aria-label={labels.next}
+              title={index >= count - 1 ? labels.atLast : labels.next}
+              disabled={index >= count - 1}
+              onClick={() => onTurn(1)}
+            >
+              ›
+            </button>
+          ) : null}
         </div>
       ) : null}
       {image?.clipped ? (

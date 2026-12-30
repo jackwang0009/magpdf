@@ -274,6 +274,8 @@ export function OverlayDialog({
                 labels={{
                   previous: t.overlayDialog.previousPage,
                   next: t.overlayDialog.nextPage,
+                  atFirst: t.overlayDialog.atFirstPage,
+                  atLast: t.overlayDialog.atLastPage,
                   page: t.overlayDialog.page,
                   total: t.overlayDialog.pageCount,
                 }}

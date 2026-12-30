@@ -122,6 +122,18 @@ export function ImageCropDialog({
   const rect = ready && !problem ? fractionsOf(loaded.start, crop.insets, loaded.size) : null;
   const changed = ready && rect !== null && !sameCrop(rect, loaded.start.rect);
   const canCrop = changed && !busy;
+  /** “裁剪”灰着时停上去说的原因；正在裁的时候按钮上自己写着 */
+  const whyNot = busy
+    ? undefined
+    : loaded.state === 'loading'
+      ? t.imageCrop.loading
+      : loaded.state === 'failed'
+        ? loaded.reason
+        : problem
+          ? problem.text
+          : changed
+            ? undefined
+            : t.imageCrop.unchanged;
 
   /** 框变了：上一次没裁成的原因不再适用。 */
   function change(next: (now: CropState) => CropState) {
@@ -286,7 +298,7 @@ export function ImageCropDialog({
           <button type="button" disabled={busy} onClick={onClose}>
             {t.imageCrop.cancel}
           </button>
-          <button type="submit" className="mg-primary" disabled={!canCrop}>
+          <button type="submit" className="mg-primary" disabled={!canCrop} title={whyNot}>
             {busy ? t.imageCrop.cropping : t.imageCrop.crop}
           </button>
         </footer>
