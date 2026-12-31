@@ -41,6 +41,7 @@ import { useScrub } from '../useScrub';
 import { RatioLock } from '../RatioLock';
 import { useSelectionBox } from '../useSelectionBox';
 import { useTextContent } from './useTextContent';
+import { FillSum } from './FillSum';
 import { BarcodeChecks, FoundBarcodes } from './BarcodeSection';
 import { ComponentParamsForm } from './ComponentParamsForm';
 import { AnnotProperties } from './AnnotProperties';
@@ -693,7 +694,7 @@ function TextFields({
   }, [editor, object.id]);
   const loaded = typeof info === 'object' ? info : null;
   const locked = readOnly || !loaded?.editable;
-  const { input, empty } = useTextContent({
+  const { input, empty, replace } = useTextContent({
     documentId,
     objectId: object.id,
     editor,
@@ -715,6 +716,13 @@ function TextFields({
       <div className="mg-props-form">
         <label htmlFor="mg-text-content">{t.properties.content}</label>
         <input id="mg-text-content" className={`mg-input${empty ? ' mg-bad' : ''}`} {...input} />
+        <FillSum
+          documentId={documentId}
+          objectId={object.id}
+          current={info.content}
+          locked={locked}
+          onFill={replace}
+        />
         <label>{t.properties.font}</label>
         <span className="mg-props-note">{info.font || '—'}</span>
         <label>{t.properties.fontSize}</label>

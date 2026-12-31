@@ -25,6 +25,7 @@ import { format, t } from '../../i18n';
 import { editorStore } from '../../store/editorStore';
 import { EditorHostContext } from '../editorHost';
 import type { EditorHost } from '../editorHost';
+import { TEXT_NAMES_DELAY_MS } from '../textNames';
 import { PropertiesPanel } from './PropertiesPanel';
 
 declare global {
@@ -892,6 +893,236 @@ describe('属性面板：改原有文字', () => {
       });
     });
     expect(textInput(view).disabled).toBe(true);
+  });
+});
+
+describe('属性面板：填入合计', () => {
+  afterEach(() => vi.useRealTimers());
+
+  const textObject = (id: string, value?: string): PageObject => ({
+    id,
+    type: 'text',
+    name: '文字',
+    bbox: { x: 72, y: 72, width: 144, height: 12 },
+    ...(value === undefined
+      ? {}
+      : { appearance: { kind: 'text', text: value, fontSize: 9, color: '#000' } }),
+  });
+  const snapshot = () => editorStore.getState().documents['props-doc']!.snapshot;
+  /** 换掉第 1 页上的对象。 */
+  function setObjects(objects: readonly PageObject[]) {
+    act(() => {
+      const [page] = snapshot().pages;
+      editorStore
+        .getState()
+        .updateSnapshot('props-doc', { ...snapshot(), pages: [{ ...page!, objects }] });
+    });
+  }
+  /** 状态栏记下了这几个对象。 */
+  const remember = (ids: readonly string[], page = 0) =>
+    act(() => editorStore.getState().setLastSum('props-doc', { page, ids }));
+  const select = (id: string) => act(() => editorStore.getState().setSelection('props-doc', [id]));
+  const amounts = ['8,650.96', '0.00', '53.40'];
+  /**
+   * 第 1 页上放要填的文字 `t1`（给了 `value` 时是模拟文档的字）和几个加数 `a0`、`a1`……，状态栏记下了这几个
+   * 加数；选中 `t1`。
+   */
+  function setup(numbers: readonly string[], value?: string) {
+    setObjects([textObject('t1', value), ...numbers.map((each, i) => textObject(`a${i}`, each))]);
+    if (numbers.length > 0) remember(numbers.map((_, i) => `a${i}`));
+    select('t1');
+  }
+  const info = (content: string, editable = true): TextInfo => ({
+    content,
+    font: 'Helvetica',
+    size: 10,
+    editable,
+  });
+  const textInput = (view: HTMLElement) =>
+    view.querySelector<HTMLInputElement>('#mg-text-content')!;
+  const fillButton = (view: HTMLElement) =>
+    view.querySelector<HTMLButtonElement>('button.mg-fill-sum');
+  const match = (view: HTMLElement) => view.querySelector('p.mg-fill-sum')?.textContent ?? null;
+  const shown = (view: HTMLElement) => [fillButton(view)?.textContent ?? null, match(view)];
+
+  /** 引擎的文档：对象上没有字，要从 `textNames` 读。`answer` 回答问过来的一次，记下问的是第几页。 */
+  function engineSum(content: string) {
+    const { host, calls } = withEditor(info(content));
+    const asked: number[] = [];
+    const pending: ((names: ReadonlyMap<string, string>) => void)[] = [];
+    host.documentEditor('props-doc')!.textNames = (index) => {
+      asked.push(index);
+      return new Promise((resolve) => pending.push(resolve));
+    };
+    const answer = (names: Record<string, string>) =>
+      act(async () => pending.shift()!(new Map(Object.entries(names))));
+    return { host, calls, asked, pending, answer };
+  }
+  /** 等版本停住、重新问名字的那一下过去。 */
+  const settle = () => act(async () => void vi.advanceTimersByTime(TEXT_NAMES_DELAY_MS));
+
+  it('「内容」下面出按钮，按钮上照这个数的写法；点了交给引擎，带着原来的首尾空格', async () => {
+    setup(amounts);
+    const { host, calls } = withEditor(info(' 999.00'));
+    const view = await renderWith(host);
+    expect(fillButton(view)!.textContent).toBe('填入合计 8,704.36');
+    expect(fillButton(view)!.title).toBe('把刚才选中的 3 个数的合计填到这里');
+    // 按钮在“内容”下面，排在控件那一列
+    expect(fillButton(view)!.previousElementSibling?.previousElementSibling).toBe(textInput(view));
+
+    act(() => fillButton(view)!.click());
+    expect(calls).toEqual([['t1', ' 8,704.36']]);
+    expect(textInput(view).value).toBe(' 8,704.36');
+    act(() => textInput(view).dispatchEvent(new FocusEvent('focusout', { bubbles: true })));
+    expect(calls).toHaveLength(1);
+  });
+
+  it('值一样：不出按钮，写一行“和刚才 3 个数的合计一致”', async () => {
+    setup(amounts);
+    const view = await renderWith(withEditor(info(' 8,704.36')).host);
+    expect(shown(view)).toEqual([null, '和刚才 3 个数的合计一致']);
+  });
+
+  it('没有记下、目标不是数、单位不一样、文字不能改：什么也不出', async () => {
+    const cases: [readonly string[], TextInfo][] = [
+      [[], info('1.00')],
+      [amounts, info('7706.02.63')],
+      [['1 KG', '2 KG'], info('9.9%')],
+      [amounts, info('1.00', false)],
+    ];
+    for (const [numbers, read] of cases) {
+      act(() => {
+        editorStore.getState().closeDocument('props-doc');
+        editorStore.getState().openDocument({
+          id: 'props-doc',
+          name: '测试.pdf',
+          dirty: false,
+          version: 0,
+          pages: [{ index: 0, width: 600, height: 800, objects: [] }],
+        });
+      });
+      setup(numbers);
+      const view = await renderWith(withEditor(read).host);
+      expect(shown(view), read.content).toEqual([null, null]);
+      act(() => root?.unmount());
+      container?.remove();
+    }
+  });
+
+  it('模拟文档直接改仓库；只能叠加内容的页上没有按钮', () => {
+    setup(amounts, '0.00');
+    const view = render();
+    act(() => fillButton(view)!.click());
+    const appearance = placed().appearance;
+    expect(appearance?.kind === 'text' && appearance.text).toBe('8,704.36');
+    expect(match(view)).toBe('和刚才 3 个数的合计一致');
+
+    act(() => {
+      const [page] = snapshot().pages;
+      editorStore.getState().updateSnapshot('props-doc', {
+        ...snapshot(),
+        pages: [{ ...page!, overlayOnly: { reason: '测试' } }],
+      });
+    });
+    expect(shown(view)).toEqual([null, null]);
+  });
+
+  it('改了一个加数，合计跟着变：原来写“一致”的出按钮；不是数、单位变了、删掉一个就不出', () => {
+    setup(amounts, '8,704.36');
+    const view = render();
+    expect(shown(view)).toEqual([null, '和刚才 3 个数的合计一致']);
+    const change = (id: string, value: string) =>
+      act(() => editorStore.getState().setText('props-doc', id, value));
+    change('a0', '1,000.00');
+    expect(shown(view)).toEqual(['填入合计 1,053.40', null]);
+    act(() => fillButton(view)!.click());
+    expect(shown(view)).toEqual([null, '和刚才 3 个数的合计一致']);
+
+    for (const value of ['TBA', '53.40 KG']) {
+      change('a2', value);
+      expect(shown(view), value).toEqual([null, null]);
+    }
+    // 改回来又出
+    change('a2', '46.60');
+    expect(shown(view)).toEqual(['填入合计 1,046.60', null]);
+    // 删掉一个：不拿剩下的两个凑一个合计
+    setObjects(snapshot().pages[0]!.objects.filter((object) => object.id !== 'a1'));
+    expect(shown(view)).toEqual([null, null]);
+  });
+
+  it('选中的就是记下的加数之一：什么也不出', () => {
+    setup(amounts);
+    select('a2');
+    const view = render();
+    expect(textInput(view).value).toBe('53.40');
+    expect(shown(view)).toEqual([null, null]);
+  });
+
+  it('引擎的文档：字读回来之前不出；改了一个加数，读回来以后总数上是新的合计', async () => {
+    vi.useFakeTimers();
+    setObjects(['p0-1', 'p0-11', 'p0-12', 'p0-13'].map((id) => textObject(id)));
+    remember(['p0-11', 'p0-12', 'p0-13']);
+    select('p0-1');
+    const { host, calls, answer } = engineSum(' 8,704.36');
+    const view = await renderWith(host);
+    expect(shown(view)).toEqual([null, null]);
+    const names = { 'p0-11': '8,650.96', 'p0-12': '0.00', 'p0-13': '53.40' };
+    await answer(names);
+    expect(shown(view)).toEqual([null, '和刚才 3 个数的合计一致']);
+
+    // 改了第一个加数：版本往前走，新的字读回来之前不拿旧的算
+    await act(async () =>
+      editorStore.getState().updateSnapshot('props-doc', { ...snapshot(), version: 1 }),
+    );
+    expect(textInput(view).value).toBe(' 8,704.36');
+    expect(shown(view)).toEqual([null, null]);
+    await settle();
+    await answer({ ...names, 'p0-11': '1,000.00' });
+    expect(shown(view)).toEqual(['填入合计 1,053.40', null]);
+    act(() => fillButton(view)!.click());
+    expect(calls).toEqual([['p0-1', ' 1,053.40']]);
+  });
+
+  it('到别的页去填：读的是加数那一页的字；那一页挪了位置也认得', async () => {
+    vi.useFakeTimers();
+    const page = (index: number, key: number, ids: readonly string[]) => ({
+      index,
+      key,
+      width: 600,
+      height: 800,
+      objects: ids.map((id) => textObject(id)),
+    });
+    act(() =>
+      editorStore.getState().updateSnapshot('props-doc', {
+        ...snapshot(),
+        pages: [page(0, 41, ['p0-11', 'p0-12']), page(1, 42, ['p1-1'])],
+      }),
+    );
+    remember(['p0-11', 'p0-12'], 41);
+    select('p1-1');
+    const { host, asked, pending, answer } = engineSum('0.00');
+    const view = await renderWith(host);
+    /** 把问过来的都答了：按问的是第几页给字。 */
+    const answerAll = async (byPage: Record<number, Record<string, string>>) => {
+      while (pending.length > 0) await answer(byPage[asked[asked.length - pending.length]!] ?? {});
+    };
+    // 两页都问：面板标题问当前页，合计问记下的那一页
+    await answerAll({ 0: { 'p0-11': '1.50', 'p0-12': '2.25' } });
+    expect(asked).toContain(0);
+    expect(shown(view)).toEqual(['填入合计 3.75', null]);
+
+    // 加数那一页挪到后面：界面里的对象 id 换了页号，页面标识和对象编号没变
+    await act(async () =>
+      editorStore.getState().updateSnapshot('props-doc', {
+        ...snapshot(),
+        version: 1,
+        pages: [page(0, 42, ['p0-1']), page(1, 41, ['p1-11', 'p1-12'])],
+      }),
+    );
+    await act(async () => editorStore.getState().setSelection('props-doc', ['p0-1']));
+    await settle();
+    await answerAll({ 1: { 'p1-11': '1.50', 'p1-12': '2.25' } });
+    expect(shown(view)).toEqual(['填入合计 3.75', null]);
   });
 });
 

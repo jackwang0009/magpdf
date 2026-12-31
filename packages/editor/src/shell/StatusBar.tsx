@@ -1,17 +1,23 @@
 import { useEffect, useMemo } from 'react';
+import { parseAmount, sumAmounts, writeSum } from '../document/amounts';
+import type { AmountTotal } from '../document/amounts';
 import { annotKindName } from '../document/annots';
 import { componentName } from '../document/components';
 import { fillSummary } from '../document/fillFields';
 import { selectedGroup } from '../document/groups';
 import { autoOcrDone } from '../document/ocr';
+import type { PageSnapshot } from '../document/types';
 import { jobWords } from '../engine/jobWords';
 import { format, t } from '../i18n';
 import { selectedAnnots } from '../store/annots';
 import { activeDocument, useEditorStore } from '../store/editorStore';
+import type { DocumentState } from '../store/editorStore';
 import { fixed, fromPt, lengthNumber } from '../units';
 import { formatMs } from '../canvas/frameStats';
+import { copyDocumentText } from './copyText';
 import { useEditorHost } from './editorHost';
 import { useShellCommands } from './shellContext';
+import { pageKey, useTextNames, useTextNamesCurrent } from './textNames';
 
 /** 状态栏上的结果提示至少留多久（ms）。 */
 const STATUS_MESSAGE_MS = 4000;
@@ -29,8 +35,104 @@ export function statusMessageMs(text: string, withAction = false): number {
   return Math.min(STATUS_MESSAGE_MAX_MS, Math.max(STATUS_MESSAGE_MS, byLength));
 }
 
+/** 单位不一样时最多列几个 */
+const MAX_LISTED_UNITS = 3;
+
 /**
- * 状态栏 22px：页码、页面尺寸、光标坐标（按偏好设置的单位）、选区数量。开发版（`devTools`）另有帧时间开关和性能基准两个按钮。
+ * “已选 n 个对象”后面的合计：当前页上选中两个以上写着数的文字对象时，写合计（点一下复制）、个数和平均；单位不
+ * 一样时只说有哪几种单位。认出合计时把是哪几个数记进仓库，两个面板的“填入合计”用。不是数的对象（标题、编码、
+ * 图片）不算。
+ * `off`：选中的是编组、批注，或者正在放组件。
+ */
+function SelectionSum({
+  doc,
+  page,
+  off,
+}: {
+  readonly doc: DocumentState;
+  readonly page: PageSnapshot;
+  readonly off: boolean;
+}) {
+  const host = useEditorHost();
+  const documentId = doc.snapshot.id;
+  const editor = host?.documentEditor(documentId);
+  const texts = useMemo(() => {
+    const wanted = new Set(doc.selection);
+    return page.objects.filter((object) => object.type === 'text' && wanted.has(object.id));
+  }, [page, doc.selection]);
+  // 只选了一个文字对象的时候不问引擎
+  const active = !off && texts.length >= 2;
+  const textOf = useTextNames(doc, page, editor, active);
+  // 版本变了、名字还没读回来的时候手上是旧的字：合计先不露出来，也不记
+  const current = useTextNamesCurrent(doc, page, editor, active);
+  const found = useMemo(() => {
+    if (!active) return [];
+    return texts.flatMap((object) => {
+      const amount = parseAmount(textOf(object) ?? '');
+      return amount ? [{ id: object.id, amount }] : [];
+    });
+  }, [active, texts, textOf]);
+  const sum = useMemo(() => sumAmounts(found.map(({ amount }) => amount)), [found]);
+  const setLastSum = useEditorStore((s) => s.setLastSum);
+  // 记下认出来的是哪几个数（不记合计的值）：面板的“填入合计”要用时按它们那时的字现算
+  useEffect(() => {
+    if (current && sum?.kind === 'total') {
+      setLastSum(documentId, { page: pageKey(page), ids: found.map(({ id }) => id) });
+    }
+  }, [current, sum, found, page, documentId, setLastSum]);
+
+  if (!sum) return null;
+  const hidden = current ? '' : ' mg-status-stale';
+  let content;
+  if (sum.kind === 'mixedUnits') {
+    const listed = sum.units
+      .slice(0, MAX_LISTED_UNITS)
+      .map((unit) => unit || t.status.noUnit)
+      .join('、');
+    const units =
+      sum.units.length > MAX_LISTED_UNITS ? format(t.status.moreUnits, { units: listed }) : listed;
+    const text = format(t.status.sumMixedUnits, { units });
+    content = <span title={text}>{text}</span>;
+  } else {
+    const copy = (total: AmountTotal) => {
+      const text = writeSum(total, total.total);
+      copyDocumentText(
+        documentId,
+        text,
+        { objects: found.map(({ id }) => id) },
+        { done: format(t.status.sumCopied, { sum: text }), failed: t.status.sumCopyFailed },
+      );
+    };
+    const rest = [
+      format(t.status.sumCount, { n: sum.count }),
+      format(t.status.sumAverage, { avg: writeSum(sum, sum.average) }),
+    ].join(' · ');
+    content = (
+      <>
+        <button
+          type="button"
+          className="mg-status-btn mg-status-total"
+          title={t.status.sumCopyHint}
+          onClick={() => copy(sum)}
+        >
+          {format(t.status.sum, { sum: writeSum(sum, sum.total) })}
+        </button>
+        {/* 只为念出来、复制出去时两段之间有空格：弹性布局里只有空白的文字不占地方，间距不变 */}{' '}
+        <span title={rest}>{`· ${rest}`}</span>
+      </>
+    );
+  }
+  return (
+    <>
+      <span className={`mg-status-sep${hidden}`} />
+      <span className={`mg-status-sum${hidden}`}>{content}</span>
+    </>
+  );
+}
+
+/**
+ * 状态栏 22px：页码、页面尺寸、光标坐标（按偏好设置的单位）、选区数量（选中几个数时接着写合计）。开发版（`devTools`）
+ * 另有帧时间开关和性能基准两个按钮。
  */
 export function StatusBar({ devTools = false }: { readonly devTools?: boolean }) {
   const commands = useShellCommands();
@@ -179,6 +281,13 @@ export function StatusBar({ devTools = false }: { readonly devTools?: boolean })
       <span className={selectionText ? undefined : 'mg-visually-hidden'} aria-live="polite">
         {selectionText}
       </span>
+      {doc && page ? (
+        <SelectionSum
+          doc={doc}
+          page={page}
+          off={placing !== null || annots !== null || group?.page === pageIndex}
+        />
+      ) : null}
       {pointer ? (
         <span className="mg-status-pointer">
           {format(t.status.pointer, {

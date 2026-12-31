@@ -14,6 +14,8 @@ import {
   resolveCheckbox,
 } from '../document/components';
 import type { AlignTo } from '../document/align';
+import { sameSource } from '../document/amounts';
+import type { SumSource } from '../document/amounts';
 import type { AnnotSelection, PageAnnot, PageAnnots } from '../document/annots';
 import type { AppColor, PaintRole } from '../document/colors';
 import type { Matrix } from '../document/pageSpace';
@@ -185,6 +187,11 @@ export interface DocumentState {
   readonly annotPages?: ReadonlyMap<number, PageAnnots>;
   /** 选中的批注和表单域（一页上的），和 `selection` 不同时有。删掉的还记着，撤销以后回来照样选中 */
   readonly annotSelection?: AnnotSelection;
+  /**
+   * 状态栏最近一次认出合计时是哪几个数（选中几个数的时候记下，选别的不清掉），两个面板里的“填入合计”按它们
+   * 现在的字现算。不进撤销记录、不存盘、不算修改，关掉文档就没了
+   */
+  readonly lastSum?: SumSource;
 }
 
 /** 这份文档为什么做不了优化保存（已签名、加了密），可以直接显示；做得了是 undefined。 */
@@ -488,6 +495,8 @@ export interface EditorState {
   setFillFocus(id: string, objectId: string | null): void;
   /** 模拟文档：改文字对象（外观是一段文字的）的文字。 */
   setText(id: string, objectId: string, text: string): void;
+  /** 记下状态栏认出合计的是哪几个数（见 `DocumentState.lastSum`）；和记着的一样时什么也不变。 */
+  setLastSum(id: string, source: SumSource): void;
   /** 模拟文档：改文字对象（外观是一段文字的）的字体、字号。 */
   setTextObjectFont(id: string, objectId: string, change: TextFontChange): void;
   /** 隐藏（`hidden` 为真）或显示这些对象。隐藏的从选区里去掉。 */
@@ -1542,6 +1551,12 @@ export function createEditorStore(): EditorStore {
 
       requestPageInfo() {
         set({ pageInfoRequest: get().pageInfoRequest + 1 });
+      },
+
+      setLastSum(id, source) {
+        const last = get().documents[id]?.lastSum;
+        if (last && sameSource(last, source)) return;
+        updateDocument(id, (doc) => ({ ...doc, lastSum: source }));
       },
 
       setText(id, objectId, text) {

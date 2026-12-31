@@ -30,7 +30,7 @@ export interface TextContentInput {
 /**
  * 改一个文字对象的文字（方案 5.2）用的输入框：属性面板和字符面板各放一个，写法一样。回车或离开输入框时
  * 文字变了才交出去；清空了不交，`empty` 是真的（旁边写“文字不能是空的”）；按 Esc 放回原来的文字。
- * 原来的文字换了（改好了、撤销了）输入框跟着换。
+ * 原来的文字换了（改好了、撤销了）输入框跟着换。`replace` 把整段换掉（“填入合计”用），和写好回车是同一条路。
  */
 export function useTextContent({
   documentId,
@@ -38,7 +38,11 @@ export function useTextContent({
   editor,
   original,
   locked,
-}: TextContentArgs): { readonly input: TextContentInput; readonly empty: boolean } {
+}: TextContentArgs): {
+  readonly input: TextContentInput;
+  readonly empty: boolean;
+  readonly replace: (text: string) => void;
+} {
   const [content, setContent] = useState(original);
   const [empty, setEmpty] = useState(false);
   /** 已经交出去的文字：回车之后再离开输入框不再发一遍 */
@@ -50,19 +54,28 @@ export function useTextContent({
     setEmpty(false);
     setSent(null);
   }
+  const send = (text: string) => {
+    setEmpty(false);
+    setSent(text);
+    if (editor) editor.setText(objectId, text);
+    else editorStore.getState().setText(documentId, objectId, text);
+  };
   const commit = () => {
     if (locked || content === original || content === sent) return;
     if (content.length === 0) {
       setEmpty(true);
       return;
     }
-    setEmpty(false);
-    setSent(content);
-    if (editor) editor.setText(objectId, content);
-    else editorStore.getState().setText(documentId, objectId, content);
+    send(content);
+  };
+  const replace = (text: string) => {
+    if (locked || text === original || text === sent) return;
+    setContent(text);
+    send(text);
   };
   return {
     empty,
+    replace,
     input: {
       value: content,
       disabled: locked,

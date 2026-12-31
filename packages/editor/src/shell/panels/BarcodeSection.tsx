@@ -1,14 +1,14 @@
 import type { BarcodeReadProblem, ReadBarcode } from '@magpdf/protocol';
 import { Icon } from '@magpdf/ui';
 import { useLayoutEffect, useRef, useState } from 'react';
-import { describeError } from '../../engine/transport';
 import { format, t } from '../../i18n';
 import { currentRead } from '../../store/barcodeReads';
 import type { BarcodeReadEntry } from '../../store/barcodeReads';
 import { editorStore } from '../../store/editorStore';
 import type { DocumentState } from '../../store/editorStore';
-import { guardNativeCopy, permitted } from '../../store/pageAccess';
+import { guardNativeCopy } from '../../store/pageAccess';
 import { isReadError, readProblemText, symbologyName } from '../barcodeCheck';
+import { copyDocumentText } from '../copyText';
 import { PropertySection } from './PropertySection';
 
 /**
@@ -102,22 +102,14 @@ function FoundBarcode({
   readonly objectId: string;
   readonly barcode: ReadBarcode;
 }) {
-  const copy = () => {
-    // 条码里的内容也是这份文档的内容：不许复制的先要权限密码，输对了接着复制
-    if (!permitted(editorStore, documentId, 'copy', copy, { objects: [objectId] })) return;
-    const store = editorStore.getState();
-    const failed = (reason: string) =>
-      store.setStatusMessage(format(t.barcodeRead.copyFailed, { reason }), 'warning');
-    const clipboard = typeof navigator === 'undefined' ? undefined : navigator.clipboard;
-    if (!clipboard) {
-      failed(t.ocr.noClipboard);
-      return;
-    }
-    clipboard
-      .writeText(barcode.text)
-      .then(() => store.setStatusMessage(t.barcodeRead.copied))
-      .catch((error: unknown) => failed(describeError(error)));
-  };
+  // 条码里的内容也是这份文档的内容：不许复制的先要权限密码，输对了接着复制
+  const copy = () =>
+    copyDocumentText(
+      documentId,
+      barcode.text,
+      { objects: [objectId] },
+      { done: t.barcodeRead.copied, failed: t.barcodeRead.copyFailed },
+    );
   return (
     <div className="mg-barcode-read">
       <div className="mg-barcode-fields">

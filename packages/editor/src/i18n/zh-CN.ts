@@ -1764,6 +1764,10 @@ export const zhCN = {
     textLoading: '正在读取文字…',
     textUnreadable: '读不出这段文字',
     textEmpty: '文字不能是空的',
+    /** 「内容」下面：把刚才选中的那几个数现在的合计照这个数原来的写法填进来（`shell/panels/FillSum`） */
+    fillSum: '填入合计 {sum}',
+    fillSumHint: '把刚才选中的 {n} 个数的合计填到这里',
+    sumMatches: '和刚才 {n} 个数的合计一致',
     /** 原型的限制，显示在文字下面 */
     textEditNote: '只改一行字。原字体写不出时换成系统字体，状态栏会提示',
     /** 状态栏：改字换了字体（引擎没说是哪几个字时用这句） */
@@ -2628,6 +2632,19 @@ export const zhCN = {
     fillCount: '已填 {filled} 项，共 {total} 项',
     /** 接在上面那句后面 */
     fillOverflow: '，{n} 项超出格子',
+    /**
+     * 当前页上选中两个以上的数：“已选 n 个对象”后面接合计、个数、平均，合计点一下复制。单位不一样时换成一句话，
+     * 单位最多列 3 个
+     */
+    sum: '合计 {sum}',
+    sumCount: '{n} 个数',
+    sumAverage: '平均 {avg}',
+    sumCopyHint: '点一下复制合计',
+    sumCopied: '已复制合计 {sum}',
+    sumCopyFailed: '没能复制合计：{reason}',
+    sumMixedUnits: '选中的数单位不一样（{units}），没有合计',
+    noUnit: '无单位',
+    moreUnits: '{units}等',
   },
   /** 常用纸张的名字（信息面板写页面尺寸时用） */
   paperNames: {

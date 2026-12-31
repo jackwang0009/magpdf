@@ -570,12 +570,29 @@ textarea:focus {
 .mg-status-message.is-warning {
   color: var(--mg-warning);
 }
-/* 提示后面的按钮（“打开文件夹”）：像链接，不被挤窄 */
-.mg-status-action {
+/* 提示后面的按钮（“打开文件夹”）、选中几个数时的合计按钮：像链接，不被挤窄 */
+.mg-status-action,
+.mg-status-total {
   flex: none;
   color: var(--mg-text);
   text-decoration: underline;
   white-space: nowrap;
+}
+/* 选中几个数时的合计：窗口窄时先缩它后面的个数、平均（截成省略号，完整的在 title 里），不把状态栏挤成两行 */
+.mg-status-sum {
+  display: flex;
+  flex-shrink: 100;
+  align-items: center;
+  white-space: nowrap;
+}
+.mg-status-sum > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* 版本变了、字还没读回来：旧的合计不露出来，也不挪别的东西 */
+.mg-status-stale {
+  visibility: hidden;
 }
 .mg-status-ocr {
   color: var(--mg-text-muted);

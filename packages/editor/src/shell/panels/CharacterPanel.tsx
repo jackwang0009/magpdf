@@ -19,6 +19,7 @@ import { keepsTextEditProps } from '../keepsTextEdit';
 import { ShellContext } from '../shellContext';
 import { useSystemFonts } from '../useSystemFonts';
 import type { SystemFonts } from '../useSystemFonts';
+import { FillSum } from './FillSum';
 import { FrozenLine } from './FrozenLine';
 import { PanelFrame } from './PanelFrame';
 import { ColorInput, StyleNumberField, StyleToggle } from './StyleFields';
@@ -528,7 +529,13 @@ function ContentRow({
   readonly locked: boolean;
   readonly reason: string | null | undefined;
 }) {
-  const { input, empty } = useTextContent({ documentId, objectId, editor, original, locked });
+  const { input, empty, replace } = useTextContent({
+    documentId,
+    objectId,
+    editor,
+    original,
+    locked,
+  });
   return (
     <>
       <label className="mg-props-label" htmlFor="mg-character-content">
@@ -548,6 +555,13 @@ function ContentRow({
           </p>
         </>
       ) : null}
+      <FillSum
+        documentId={documentId}
+        objectId={objectId}
+        current={original}
+        locked={locked}
+        onFill={replace}
+      />
     </>
   );
 }

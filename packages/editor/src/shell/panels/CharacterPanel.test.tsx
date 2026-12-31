@@ -19,6 +19,7 @@ import { format, t } from '../../i18n';
 import { editorStore } from '../../store/editorStore';
 import { EditorHostContext } from '../editorHost';
 import type { EditorHost } from '../editorHost';
+import { TEXT_NAMES_DELAY_MS } from '../textNames';
 import { CharacterPanel } from './CharacterPanel';
 
 declare global {
@@ -1009,6 +1010,145 @@ describe('字符面板：原有文字的“内容”一栏', () => {
     put([textComponent()]);
     await render();
     expect(content()).toBeNull();
+  });
+});
+
+describe('字符面板：填入合计', () => {
+  afterEach(() => vi.useRealTimers());
+
+  const info = (content: string, extra: Partial<TextInfo> = {}): TextInfo => ({
+    content,
+    font: 'ArialMT',
+    size: 10,
+    editable: true,
+    ...extra,
+  });
+  /** 要填的文字 `t1`（模拟文档的字是 `value`）和几个加数 `a0`、`a1`……放在第 1 页上，记下加数；选中 `t1`。 */
+  function setup(numbers: readonly string[], value = 'BL NO. 0042') {
+    put([
+      textObject({ text: value }),
+      ...numbers.map((each, i) => ({ ...textObject({ text: each }), id: `a${i}` })),
+    ]);
+    if (numbers.length > 0) remember(numbers.map((_, i) => `a${i}`));
+  }
+  /** 状态栏记下了这几个对象。 */
+  const remember = (ids: readonly string[]) =>
+    act(() => editorStore.getState().setLastSum(DOC, { page: 0, ids }));
+  const content = () => container!.querySelector<HTMLInputElement>('#mg-character-content')!;
+  const fillButton = () => container!.querySelector<HTMLButtonElement>('button.mg-fill-sum');
+  const match = () => container!.querySelector('p.mg-fill-sum')?.textContent ?? null;
+  const shown = () => [fillButton()?.textContent ?? null, match()];
+
+  it('记下了几个数、选中另一个数：「内容」下面出按钮；点了交给引擎，带着原来的首尾空格', async () => {
+    const { host, texts } = engine({ text: info('  1,000.00') });
+    setup(['8,650.96', '0.00', '53.40']);
+    await render(host);
+    expect(fillButton()!.textContent).toBe('填入合计 8,704.36');
+    expect(fillButton()!.title).toBe('把刚才选中的 3 个数的合计填到这里');
+    // 按钮在“内容”和字体之间，排在控件那一列
+    expect(fillButton()!.previousElementSibling?.textContent).toBe('');
+    expect(fillButton()!.previousElementSibling?.previousElementSibling).toBe(content());
+
+    act(() => fillButton()!.click());
+    expect(texts).toEqual([['t1', '  8,704.36']]);
+    expect(content().value).toBe('  8,704.36');
+    act(() => content().dispatchEvent(new FocusEvent('focusout', { bubbles: true })));
+    expect(texts).toHaveLength(1);
+  });
+
+  it('框里写了一半的字不先交出去，直接换成合计', async () => {
+    const { host, texts } = engine({ text: info('1.00') });
+    setup(['2.00', '3.00']);
+    await render(host);
+    type(content(), '99');
+    const down = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+    act(() => void fillButton()!.dispatchEvent(down));
+    expect(down.defaultPrevented).toBe(true);
+    act(() => fillButton()!.click());
+    expect(texts).toEqual([['t1', '5.00']]);
+  });
+
+  it('已经一样：不出按钮，写一行“一致”', async () => {
+    setup(['2.00', '3.00']);
+    await render(engine({ text: info('5.00') }).host);
+    expect(shown()).toEqual([null, '和刚才 2 个数的合计一致']);
+  });
+
+  it('没有记下、不是数、单位不一样、文字不能改：什么也不出', async () => {
+    put([textObject()]);
+    await render(engine({ text: info('1.00') }).host);
+    expect(shown()).toEqual([null, null]);
+
+    const cases: [TextInfo, string[]][] = [
+      [info('BL NO. 0042'), ['2', '3']],
+      [info('1.0%'), ['2 KG', '3 KG']],
+      [info('1.00', { editable: false, reason: '不能改' }), ['2', '3']],
+    ];
+    for (const [read, numbers] of cases) {
+      act(() => root?.unmount());
+      container?.remove();
+      setup(numbers);
+      await render(engine({ text: read }).host);
+      expect(shown(), read.content).toEqual([null, null]);
+    }
+  });
+
+  it('模拟文档：直接改仓库里的字；改了一个加数，合计跟着变，删掉一个就不出', async () => {
+    setup(['2.00', '3.00'], '0.00');
+    await render();
+    act(() => fillButton()!.click());
+    const [target] = editorStore.getState().documents[DOC]!.snapshot.pages[0]!.objects;
+    expect(target!.appearance).toMatchObject({ text: '5.00' });
+    expect(content().value).toBe('5.00');
+    expect(shown()).toEqual([null, '和刚才 2 个数的合计一致']);
+
+    act(() => editorStore.getState().setText(DOC, 'a1', '30.00'));
+    expect(shown()).toEqual(['填入合计 32.00', null]);
+    act(() => editorStore.getState().setText(DOC, 'a1', 'n/a'));
+    expect(shown()).toEqual([null, null]);
+    act(() => editorStore.getState().setText(DOC, 'a1', '3.00'));
+    expect(match()).toBe('和刚才 2 个数的合计一致');
+    const { snapshot } = editorStore.getState().documents[DOC]!;
+    put(snapshot.pages[0]!.objects.filter((object) => object.id !== 'a0'));
+    expect(shown()).toEqual([null, null]);
+  });
+
+  it('选中的就是记下的加数之一：什么也不出', async () => {
+    setup(['2.00', '3.00'], '5.00');
+    act(() => editorStore.getState().setSelection(DOC, ['a0']));
+    await render();
+    expect(content().value).toBe('2.00');
+    expect(shown()).toEqual([null, null]);
+  });
+
+  it('引擎的文档：字读回来之前不出；改了一个加数，读回来以后按钮上是新的合计', async () => {
+    vi.useFakeTimers();
+    const { host } = engine({ text: info(' 3.00') });
+    const pending: ((names: ReadonlyMap<string, string>) => void)[] = [];
+    host.documentEditor(DOC)!.textNames = () => new Promise((resolve) => pending.push(resolve));
+    const answer = (names: Record<string, string>) =>
+      act(async () => pending.shift()!(new Map(Object.entries(names))));
+    const object = (id: string): PageObject => ({
+      id,
+      type: 'text',
+      name: '文字',
+      bbox: { x: 100, y: 300, width: 60, height: 14 },
+    });
+    put(['p0-1', 'p0-11', 'p0-12'].map(object));
+    remember(['p0-11', 'p0-12']);
+    await render(host);
+    expect(shown()).toEqual([null, null]);
+    await answer({ 'p0-11': '1.00', 'p0-12': '2.00' });
+    expect(shown()).toEqual([null, '和刚才 2 个数的合计一致']);
+
+    const { snapshot } = editorStore.getState().documents[DOC]!;
+    await act(async () =>
+      editorStore.getState().updateSnapshot(DOC, { ...snapshot, version: snapshot.version + 1 }),
+    );
+    expect(shown()).toEqual([null, null]);
+    await act(async () => void vi.advanceTimersByTime(TEXT_NAMES_DELAY_MS));
+    await answer({ 'p0-11': '10.00', 'p0-12': '2.00' });
+    expect(shown()).toEqual(['填入合计 12.00', null]);
   });
 });
 

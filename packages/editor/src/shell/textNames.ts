@@ -39,12 +39,12 @@ const caches = new WeakMap<DocumentEditor, Map<number, Entry>>();
 const NONE: ReadonlyMap<string, string> = new Map();
 
 /** 一页的标识：引擎的页面编号（页面挪了位置不变）。 */
-function pageKey(page: PageSnapshot): number {
+export function pageKey(page: PageSnapshot): number {
   return page.key ?? page.index;
 }
 
 /** 名字按引擎的对象编号记：页面挪了位置，界面里的对象 id 会换页号。 */
-function nameKey(id: string): string {
+export function nameKey(id: string): string {
   const [engine] = engineIds([id]);
   return engine === undefined ? id : String(engine);
 }
@@ -89,7 +89,10 @@ async function ask(entry: Entry): Promise<void> {
   try {
     const found = await entry.request();
     entry.loaded = stamp;
+    const before = entry.names;
     if (found) entry.apply?.(found);
+    // 名字变了时上面已经通知过；没变也要说一声：手上的已经是这个版本的了（`useTextNamesCurrent`）
+    if (entry.names === before) for (const listener of entry.listeners) listener();
   } catch (error) {
     console.warn('读文字对象的名字失败', error);
     entry.failed = stamp;
@@ -112,6 +115,37 @@ function currentPage(documentId: string, key: number) {
   const pages = editorStore.getState().documents[documentId]?.snapshot.pages ?? [];
   const index = pages.findIndex((page) => pageKey(page) === key);
   return { index, page: pages[index] };
+}
+
+/** 名字按哪个版本读：文档版本加这一页的修订。 */
+function stampOf(doc: DocumentState | undefined, page: PageSnapshot | undefined) {
+  return doc && page ? `${doc.snapshot.version}/${page.revision ?? 0}` : undefined;
+}
+
+/**
+ * 手上的名字是不是按 `doc` 现在的版本读的：版本变了、新的还没回来时是假（这时 {@link useTextNames} 给的还是原来的
+ * 名字）。拿名字算数的地方（状态栏的合计）用它，旧名字算出来的数不能用。模拟文档的字在对象上，总是真。
+ */
+export function useTextNamesCurrent(
+  doc: DocumentState | undefined,
+  page: PageSnapshot | undefined,
+  editor: DocumentEditor | null | undefined,
+  active: boolean,
+): boolean {
+  const key = page === undefined ? undefined : pageKey(page);
+  const entry = editor?.textNames && key !== undefined ? entryOf(editor, key) : undefined;
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      if (!entry || !active) return () => undefined;
+      entry.listeners.add(listener);
+      return () => {
+        entry.listeners.delete(listener);
+      };
+    },
+    [entry, active],
+  );
+  const stamp = stampOf(doc, page);
+  return useSyncExternalStore(subscribe, () => !entry || entry.loaded === stamp);
 }
 
 /**
@@ -140,7 +174,7 @@ export function useTextNames(
     [entry, active],
   );
   const names = useSyncExternalStore(subscribe, () => entry?.names ?? NONE);
-  const stamp = doc && page ? `${doc.snapshot.version}/${page.revision ?? 0}` : undefined;
+  const stamp = stampOf(doc, page);
   const reading = active && (page?.objects.some((object) => object.type === 'text') ?? false);
   useEffect(() => {
     if (!reading || !entry || !editor || documentId === undefined) return;
