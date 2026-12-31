@@ -53,6 +53,7 @@ import { ShellContext } from '../shellContext';
 import { isSeamPart } from '../../document/objectLabel';
 import { PanelFrame } from './PanelFrame';
 import { PropertySection } from './PropertySection';
+import { SelectionSumCard } from './SelectionSumCard';
 import { usePanelVisible } from './usePanelVisible';
 import type { PanelVisibility } from './usePanelVisible';
 
@@ -63,7 +64,7 @@ const transformFields = [
   ['height', t.options.h],
 ] as const;
 
-/** 属性面板：单个对象显示变换与组件参数；多选显示数量；空选显示提示。 */
+/** 属性面板：单个对象显示变换与组件参数；多选显示数量和几个数的合计；空选显示提示。 */
 export function PropertiesPanel({ api }: { readonly api?: PanelVisibility }) {
   const visible = usePanelVisible(api);
   const doc = useEditorStore(activeDocument);
@@ -154,6 +155,7 @@ export function PropertiesPanel({ api }: { readonly api?: PanelVisibility }) {
         <p className="mg-empty">
           {t.properties.multiSelection.replace('{n}', String(objects.length))}
         </p>
+        <SelectionSumCard />
         {transform}
         {clip}
         {appearance}

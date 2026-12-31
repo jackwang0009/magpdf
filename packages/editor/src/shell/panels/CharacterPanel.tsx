@@ -22,6 +22,7 @@ import type { SystemFonts } from '../useSystemFonts';
 import { FillSum } from './FillSum';
 import { FrozenLine } from './FrozenLine';
 import { PanelFrame } from './PanelFrame';
+import { SelectionSumCard } from './SelectionSumCard';
 import { ColorInput, StyleNumberField, StyleToggle } from './StyleFields';
 import { useTextTarget } from './textTarget';
 import type { TextTarget } from './textTarget';
@@ -34,6 +35,7 @@ type TextObjectTarget = Extract<TextTarget, { kind: 'text' }>;
 /**
  * 字符面板（方案 8.5）：选中一个“文本”组件或一个原有文字时，改它的字体、粗体斜体、字号、颜色；
  * 原有文字最上面还有一栏“内容”，和属性面板里的那一栏一样（属性面板关着也能改值）。
+ * 选了几个对象时写几个、几个数的合计，最后说一句要改请只选一个。
  * 文字工具开着、什么也没选时，改的是新建文字用的样式。字距只有文本组件和新建文字能改，原有文字的灰着。
  * 每改一样发一次命令（一步撤销）；引擎不收时控件退回原来的值，原因写在状态栏上。
  */
@@ -51,7 +53,7 @@ export function CharacterPanel() {
     case 'newText':
       return <NewTextCharacter />;
     case 'multiple':
-      return <Hint>{t.character.multiple}</Hint>;
+      return <MultipleCharacter count={target.count} />;
     case 'none':
       return <Hint>{t.character.hint}</Hint>;
   }
@@ -61,6 +63,17 @@ function Hint({ children }: { readonly children: ReactNode }) {
   return (
     <PanelFrame className="mg-character-panel">
       <p className="mg-empty">{children}</p>
+    </PanelFrame>
+  );
+}
+
+/** 选了几个对象：几个、里面几个数的合计（认得出时），最后说要改请只选一个。 */
+function MultipleCharacter({ count }: { readonly count: number }) {
+  return (
+    <PanelFrame className="mg-character-panel">
+      <p className="mg-empty">{format(t.properties.multiSelection, { n: count })}</p>
+      <SelectionSumCard />
+      <p className="mg-props-hint mg-multi-note">{t.character.multiple}</p>
     </PanelFrame>
   );
 }

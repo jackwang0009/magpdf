@@ -27,8 +27,8 @@ interface Located {
 /** 字符面板、段落面板现在对着什么：选中的一个文本组件、选中的一个原有文字，或者新建文字的样式。 */
 export type TextTarget =
   | { readonly kind: 'none' }
-  /** 选了不止一个对象 */
-  | { readonly kind: 'multiple' }
+  /** 选了不止一个对象，`count` 是几个 */
+  | { readonly kind: 'multiple'; readonly count: number }
   | (Located & {
       readonly kind: 'component';
       readonly component: NonNullable<PageObject['component']>;
@@ -47,7 +47,7 @@ export function resolveTextTarget(doc: DocumentState | undefined, tool: ToolId):
   const selected = doc.snapshot.pages.flatMap((page) =>
     page.objects.filter((object) => wanted.has(object.id)).map((object) => ({ page, object })),
   );
-  if (selected.length > 1) return { kind: 'multiple' };
+  if (selected.length > 1) return { kind: 'multiple', count: selected.length };
   const entry = selected[0];
   if (!entry) return tool === 'text' ? { kind: 'newText' } : { kind: 'none' };
   const { page, object } = entry;

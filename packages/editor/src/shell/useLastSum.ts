@@ -9,10 +9,11 @@ import type { TextNameOf } from './textNames';
 
 /**
  * 状态栏记下的那几个数（`DocumentState.lastSum`）现在的合计：按它们现在的字现算，改了哪个、撤销了，合计跟着变。
- * 记的那一页不在了、字还没读回来（版本变了的那一小会儿）、少了一个对象、有一个不是数了、单位变得不一样了，都是
- * 没有：不拿剩下的几个凑一个合计。`target`（要填的那个对象）自己就在这几个数里时也是没有。
+ * 记的那一页不在了、少了一个对象、有一个不是数了、单位变得不一样了，都是没有（null）：不拿剩下的几个凑一个合计。
+ * `target`（要填的那个对象）自己就在这几个数里时也是没有。记着加数、那一页的字还没读回来（版本变了的那一小会儿）
+ * 时是 undefined：也不出合计，但还说不准有没有。
  */
-export function useLastSum(documentId: string, target: string): AmountTotal | null {
+export function useLastSum(documentId: string, target: string): AmountTotal | null | undefined {
   const doc = useEditorStore((state) => state.documents[documentId]);
   const source = doc?.lastSum;
   // 没记着时哪一页也对不上
@@ -20,10 +21,12 @@ export function useLastSum(documentId: string, target: string): AmountTotal | nu
   const editor = useEditorHost()?.documentEditor(documentId);
   const textOf = useTextNames(doc, page, editor, true);
   const current = useTextNamesCurrent(doc, page, editor, true);
-  return useMemo(
-    () => (source && page && current ? totalOf(source, page, textOf, target) : null),
-    [source, page, current, textOf, target],
-  );
+  return useMemo(() => {
+    if (!source || !page) return null;
+    if (current) return totalOf(source, page, textOf, target);
+    // 一个文字对象也没有的页不会去读字，别让它一直算“还没读回来”
+    return page.objects.some((object) => object.type === 'text') ? undefined : null;
+  }, [source, page, current, textOf, target]);
 }
 
 /** `source` 那几个对象现在的字加起来；加不出、或者 `target` 是其中一个时是 null。 */

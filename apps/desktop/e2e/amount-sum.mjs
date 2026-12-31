@@ -3,9 +3,11 @@
  *
  * 在 Node 里现拼一页（Helvetica），数是编的：金额一栏三行和下面的合计，重量一栏带单位 `KG`，每个数在一个矩形剪切的
  * 栏位里靠右、带着补位的空格；另有一段编码 `7706.02.63` 和行号 `003`。走一遍：
- *   1. 点第一个金额、按住 Shift 点后两个 → 状态栏写「合计 1,262.15 · 3 个数 · 平均 420.72」；再加上编码，合计不变；
- *      状态栏那一条截图
- *   2. 点「合计」→ 提示「已复制合计 1,262.15」，假的剪贴板收到这几个字（进页面就换掉了，不碰系统剪贴板）
+ *   0. 字符面板在前面，只点一个金额 → 「内容」下面写「按住 Shift 再点别的数，可以求和」；点编码没有这一句
+ *   1. 点第一个金额、按住 Shift 点后两个 → 状态栏写「合计 1,262.15 · 3 个数 · 平均 420.72」，属性面板里是同样的数；
+ *      再加上编码，合计不变；状态栏那一条截图
+ *   2. 点「合计」→ 提示「已复制合计 1,262.15」，假的剪贴板收到这几个字（进页面就换掉了，不碰系统剪贴板）；
+ *      切到字符面板 → 那里也写着合计，最上面是「已选 3 个对象」，截图；点「复制合计」，剪贴板里也是合计
  *   3. 点金额的合计 → 属性面板「内容」下面出「填入合计 1,262.15」，点它 → 引擎读回来是新的数（补位空格、千分位
  *      照旧），右端没动；面板里换成「和刚才 3 个数的合计一致」；整个窗口截图
  *   4. 不重新选那三个数，直接把第三个金额在「内容」里改成 100.00、回车，再点金额的合计：不再写「一致」，按钮上
@@ -172,6 +174,26 @@ const barText = (page) => page.locator('footer.mg-status').textContent();
 const statusMessage = (page) =>
   page.evaluate(() => document.querySelector('.mg-status-message')?.textContent ?? null);
 
+/** `panel` 里合计那一块的合计、个数和平均，写成状态栏上的样子；没有、或者还是旧的时是 null。 */
+const panelSum = (page, panel) =>
+  page.evaluate((selector) => {
+    const card = document.querySelector(`${selector} .mg-sum-card:not(.mg-sum-stale)`);
+    if (!card) return null;
+    const lines = card.querySelectorAll('.mg-sum-total, .mg-sum-rest');
+    return [...lines].map((line) => line.textContent).join(' · ');
+  }, panel);
+
+async function waitPanelSum(page, panel, expected) {
+  let seen = null;
+  await waitFor(
+    '面板里的合计',
+    async () => (seen = await panelSum(page, panel)) === expected,
+    5_000,
+  ).catch((error) => {
+    throw new Error(`面板里应当写“${expected}”，现在是“${seen}”`, { cause: error });
+  });
+}
+
 /** 假剪贴板里的纯文字。 */
 const clipboardText = (page) =>
   page.evaluate(async () => {
@@ -245,6 +267,22 @@ try {
     const weightTotal = found(' 0.00 KG');
     const code = found('7706.02.63');
 
+    // 0. 只选中一个数（字符面板在前面）：「内容」下面写怎么求和；编码不是数，不写
+    await showTab(page, '字符');
+    const tip = page.locator('.mg-character-panel p.mg-sum-tip');
+    await click(page, money[0]);
+    await waitSelected(page, [money[0]], '点中第一个金额');
+    await tip.waitFor({ timeout: 5_000 });
+    assert.equal(await tip.textContent(), '按住 Shift 再点别的数，可以求和');
+    await deselect(page);
+    await click(page, code);
+    await waitSelected(page, [code], '点中编码');
+    const codeInput = page.locator('#mg-character-content');
+    await waitFor('框里是编码', async () => (await codeInput.inputValue()) === '7706.02.63', 3_000);
+    assert.equal(await tip.count(), 0, '编码不是数，不写怎么求和');
+    await deselect(page);
+    await showTab(page, '属性');
+
     // 1. 三个金额：第一个点一下，后两个按住 Shift 点
     await click(page, money[0]);
     await click(page, money[1], true);
@@ -253,6 +291,7 @@ try {
     const sum = '合计 1,262.15 · 3 个数 · 平均 420.72';
     await waitSum(page, sum);
     assert.ok((await barText(page)).includes('已选 3 个对象'));
+    await waitPanelSum(page, '.mg-properties-panel', sum);
     // 编码不是数：多选一个，合计不变
     await click(page, code, true);
     await waitSelected(page, [...money, code], '加选编码');
@@ -275,6 +314,28 @@ try {
     );
     assert.equal(await clipboardText(page), '1,262.15');
 
+    // 字符面板里也写着合计：切过去，剪贴板里先放别的字、状态栏的提示收掉，再点“复制合计”
+    await showTab(page, '字符');
+    const characters = page.locator('.mg-character-panel');
+    await waitPanelSum(page, '.mg-character-panel', sum);
+    const lines = await characters.locator('.mg-panel-body > *').allTextContents();
+    assert.equal(lines[0], '已选 3 个对象');
+    assert.equal(lines.at(-1), '要改字体、字号或某个数的值，请只选中一个');
+    await page.evaluate(async () => {
+      window.__magpdf.store.getState().setStatusMessage(null);
+      await navigator.clipboard.writeText('别的字');
+    });
+    await parkMouse(page);
+    await characters.screenshot({ path: join(shots, 'amount-sum-panel.png') });
+    await characters.getByRole('button', { name: '复制合计' }).click();
+    await waitFor(
+      '面板里点了也提示已复制',
+      async () => (await statusMessage(page)) === '已复制合计 1,262.15',
+      3_000,
+    );
+    assert.equal(await clipboardText(page), '1,262.15');
+    await showTab(page, '属性');
+
     // 3. 点金额的合计，在属性面板里填进去
     await click(page, moneyTotal);
     await waitSelected(page, [moneyTotal], '点中金额的合计');
@@ -282,6 +343,7 @@ try {
     assert.equal(await engineLine(page, doc, moneyTotal.id), ' 1,262.15');
     const moneyKept = await rightEndKept(page, moneyTotal, '金额合计');
     await matched(page, '.mg-properties-panel', 3);
+    assert.equal(await page.locator('.mg-properties-panel p.mg-sum-tip').count(), 0);
     assert.equal(await page.locator('#mg-text-content').inputValue(), ' 1,262.15');
     // 面板标题上的名字等版本停住了才重读
     await waitFor(
@@ -325,7 +387,12 @@ try {
     await click(page, money[0]);
     await click(page, weights[0], true);
     await waitSelected(page, [money[0], weights[0]], '金额和重量');
-    await waitSum(page, '选中的数单位不一样（无单位、KG），没有合计');
+    const mixed = '选中的数单位不一样（无单位、KG），没有合计';
+    await waitSum(page, mixed);
+    // 面板里写的是同一句
+    const mixedCard = page.locator('.mg-properties-panel .mg-sum-card:not(.mg-sum-stale)');
+    await mixedCard.waitFor({ timeout: 3_000 });
+    assert.equal(await mixedCard.textContent(), mixed);
 
     // 6. 字符面板里填重量的合计
     await showTab(page, '字符');

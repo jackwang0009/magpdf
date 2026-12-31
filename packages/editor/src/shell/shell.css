@@ -1294,6 +1294,33 @@ html.mg-carrying-blocked * {
 .mg-props-action:disabled {
   opacity: 0.5;
 }
+/* 选了几个对象时面板里的合计（`panels/SelectionSumCard`）：要一眼看得见，字比面板正文大 */
+.mg-sum-card {
+  margin-bottom: 8px;
+}
+.mg-sum-total {
+  margin: 0;
+  color: var(--mg-text);
+  font-size: calc(var(--mg-font-size) * 1.6);
+  font-weight: 600;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.mg-sum-rest {
+  margin: 0 0 6px;
+  color: var(--mg-text-muted);
+  font-size: var(--mg-font-size-small);
+  overflow-wrap: anywhere;
+}
+/* 版本变了、字还没读回来：旧的合计不露出来，地方照样占着 */
+.mg-sum-stale {
+  visibility: hidden;
+}
+/* 字符面板选了几个对象时最下面那句，和上面的合计分开一点 */
+.mg-multi-note {
+  margin-top: 12px;
+}
 /* 组件被别的软件改过：一行说明和“重新生成”按钮，放在组件参数上面 */
 .mg-comp-modified {
   display: flex;

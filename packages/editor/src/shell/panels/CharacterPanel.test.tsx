@@ -1038,6 +1038,7 @@ describe('字符面板：填入合计', () => {
   const fillButton = () => container!.querySelector<HTMLButtonElement>('button.mg-fill-sum');
   const match = () => container!.querySelector('p.mg-fill-sum')?.textContent ?? null;
   const shown = () => [fillButton()?.textContent ?? null, match()];
+  const tip = () => container!.querySelector('p.mg-sum-tip')?.textContent ?? null;
 
   it('记下了几个数、选中另一个数：「内容」下面出按钮；点了交给引擎，带着原来的首尾空格', async () => {
     const { host, texts } = engine({ text: info('  1,000.00') });
@@ -1074,23 +1075,57 @@ describe('字符面板：填入合计', () => {
     expect(shown()).toEqual([null, '和刚才 2 个数的合计一致']);
   });
 
-  it('没有记下、不是数、单位不一样、文字不能改：什么也不出', async () => {
+  it('没有记下、不是数、单位不一样、文字不能改：不出按钮也不写“一致”；是数的写怎么求和', async () => {
     put([textObject()]);
     await render(engine({ text: info('1.00') }).host);
     expect(shown()).toEqual([null, null]);
+    expect(tip()).toBe(t.properties.sumTip);
 
-    const cases: [TextInfo, string[]][] = [
-      [info('BL NO. 0042'), ['2', '3']],
-      [info('1.0%'), ['2 KG', '3 KG']],
-      [info('1.00', { editable: false, reason: '不能改' }), ['2', '3']],
+    const cases: [TextInfo, string[], string | null][] = [
+      [info('BL NO. 0042'), ['2', '3'], null],
+      [info('1.0%'), ['2 KG', '3 KG'], t.properties.sumTip],
+      [info('1.00', { editable: false, reason: '不能改' }), ['2', '3'], t.properties.sumTip],
     ];
-    for (const [read, numbers] of cases) {
+    for (const [read, numbers, line] of cases) {
       act(() => root?.unmount());
       container?.remove();
       setup(numbers);
       await render(engine({ text: read }).host);
       expect(shown(), read.content).toEqual([null, null]);
+      expect(tip(), read.content).toBe(line);
     }
+  });
+
+  it('单选一个数、没记着合计：「内容」下面写一句怎么求和，和按钮排在同一列', async () => {
+    put([textObject()]);
+    await render(engine({ text: info('  1,000.00') }).host);
+    expect(tip()).toBe('按住 Shift 再点别的数，可以求和');
+    const line = container!.querySelector('p.mg-sum-tip')!;
+    expect(line.previousElementSibling?.textContent).toBe('');
+    expect(line.previousElementSibling?.previousElementSibling).toBe(content());
+  });
+
+  it('单选的不是数（品名、编码、日期、行号）：不写；文本组件也不写', async () => {
+    put([textObject()]);
+    await render();
+    for (const value of ['BL NO. 0042', '7706.02.63', '2026-12-31', '003']) {
+      put([textObject({ text: value })]);
+      expect(tip(), value).toBeNull();
+    }
+    put([textObject({ text: '53.40' })]);
+    expect(tip()).toBe(t.properties.sumTip);
+    put([textComponent({ content: '53.40' })]);
+    expect(tip()).toBeNull();
+  });
+
+  it('有“填入合计”按钮或“一致”那一行时不写怎么求和', async () => {
+    setup(['2.00', '3.00'], '1.00');
+    await render();
+    expect(shown()).toEqual(['填入合计 5.00', null]);
+    expect(tip()).toBeNull();
+    act(() => fillButton()!.click());
+    expect(shown()).toEqual([null, '和刚才 2 个数的合计一致']);
+    expect(tip()).toBeNull();
   });
 
   it('模拟文档：直接改仓库里的字；改了一个加数，合计跟着变，删掉一个就不出', async () => {
@@ -1113,12 +1148,13 @@ describe('字符面板：填入合计', () => {
     expect(shown()).toEqual([null, null]);
   });
 
-  it('选中的就是记下的加数之一：什么也不出', async () => {
+  it('选中的就是记下的加数之一：不出按钮也不写“一致”，只写怎么求和', async () => {
     setup(['2.00', '3.00'], '5.00');
     act(() => editorStore.getState().setSelection(DOC, ['a0']));
     await render();
     expect(content().value).toBe('2.00');
     expect(shown()).toEqual([null, null]);
+    expect(tip()).toBe(t.properties.sumTip);
   });
 
   it('引擎的文档：字读回来之前不出；改了一个加数，读回来以后按钮上是新的合计', async () => {
@@ -1138,6 +1174,8 @@ describe('字符面板：填入合计', () => {
     remember(['p0-11', 'p0-12']);
     await render(host);
     expect(shown()).toEqual([null, null]);
+    // 记着加数、字还没读回来：怎么求和也先不写，免得闪一下又换掉
+    expect(tip()).toBeNull();
     await answer({ 'p0-11': '1.00', 'p0-12': '2.00' });
     expect(shown()).toEqual([null, '和刚才 2 个数的合计一致']);
 
@@ -1146,9 +1184,36 @@ describe('字符面板：填入合计', () => {
       editorStore.getState().updateSnapshot(DOC, { ...snapshot, version: snapshot.version + 1 }),
     );
     expect(shown()).toEqual([null, null]);
+    expect(tip()).toBeNull();
     await act(async () => void vi.advanceTimersByTime(TEXT_NAMES_DELAY_MS));
     await answer({ 'p0-11': '10.00', 'p0-12': '2.00' });
     expect(shown()).toEqual(['填入合计 12.00', null]);
+  });
+});
+
+describe('字符面板：选了几个对象', () => {
+  /** 几个写着这些字的原有文字，编号 `a0`、`a1`……。 */
+  const texts = (values: readonly string[]) =>
+    values.map((value, i) => ({ ...textObject({ text: value }), id: `a${i}` }));
+  const body = () => container!.querySelector('.mg-character-panel .mg-panel-body')!;
+
+  it('三个数：最上面写几个，下面是合计那一块，最下面说要改请只选一个', async () => {
+    put(texts(['8,650.96', '0.00', '53.40']), { selected: ['a0', 'a1', 'a2'] });
+    await render();
+    expect(body().firstElementChild?.textContent).toBe('已选 3 个对象');
+    expect(container!.querySelector('.mg-sum-total')?.textContent).toBe('合计 8,704.36');
+    expect(container!.querySelector('.mg-sum-rest')?.textContent).toBe('3 个数 · 平均 2,901.45');
+    expect(body().lastElementChild?.textContent).toBe('要改字体、字号或某个数的值，请只选中一个');
+    expect(container!.querySelector('input')).toBeNull();
+  });
+
+  it('选的不是数：没有合计那一块，但也不是只有一句话', async () => {
+    put([textComponent(), textObject()], { selected: ['c1', 't1'] });
+    await render();
+    expect(container!.querySelector('.mg-sum-card')).toBeNull();
+    expect(body().firstElementChild?.textContent).toBe('已选 2 个对象');
+    expect(body().lastElementChild?.textContent).toBe(t.character.multiple);
+    expect(body().children).toHaveLength(2);
   });
 });
 

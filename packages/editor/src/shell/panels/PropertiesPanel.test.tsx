@@ -944,6 +944,7 @@ describe('属性面板：填入合计', () => {
     view.querySelector<HTMLButtonElement>('button.mg-fill-sum');
   const match = (view: HTMLElement) => view.querySelector('p.mg-fill-sum')?.textContent ?? null;
   const shown = (view: HTMLElement) => [fillButton(view)?.textContent ?? null, match(view)];
+  const tip = (view: HTMLElement) => view.querySelector('p.mg-sum-tip')?.textContent ?? null;
 
   /** 引擎的文档：对象上没有字，要从 `textNames` 读。`answer` 回答问过来的一次，记下问的是第几页。 */
   function engineSum(content: string) {
@@ -983,14 +984,14 @@ describe('属性面板：填入合计', () => {
     expect(shown(view)).toEqual([null, '和刚才 3 个数的合计一致']);
   });
 
-  it('没有记下、目标不是数、单位不一样、文字不能改：什么也不出', async () => {
-    const cases: [readonly string[], TextInfo][] = [
-      [[], info('1.00')],
-      [amounts, info('7706.02.63')],
-      [['1 KG', '2 KG'], info('9.9%')],
-      [amounts, info('1.00', false)],
+  it('没有记下、目标不是数、单位不一样、文字不能改：不出按钮也不写“一致”；是数的写怎么求和', async () => {
+    const cases: [readonly string[], TextInfo, string | null][] = [
+      [[], info('1.00'), t.properties.sumTip],
+      [amounts, info('7706.02.63'), null],
+      [['1 KG', '2 KG'], info('9.9%'), t.properties.sumTip],
+      [amounts, info('1.00', false), t.properties.sumTip],
     ];
-    for (const [numbers, read] of cases) {
+    for (const [numbers, read, line] of cases) {
       act(() => {
         editorStore.getState().closeDocument('props-doc');
         editorStore.getState().openDocument({
@@ -1004,9 +1005,42 @@ describe('属性面板：填入合计', () => {
       setup(numbers);
       const view = await renderWith(withEditor(read).host);
       expect(shown(view), read.content).toEqual([null, null]);
+      expect(tip(view), read.content).toBe(line);
       act(() => root?.unmount());
       container?.remove();
     }
+  });
+
+  it('单选一个数、没记着合计：「内容」下面写怎么求和；换成“填入合计”或“一致”时不写', async () => {
+    setup([], '1.00');
+    const view = render();
+    expect(tip(view)).toBe('按住 Shift 再点别的数，可以求和');
+    const line = view.querySelector('p.mg-sum-tip')!;
+    expect(line.previousElementSibling?.previousElementSibling).toBe(textInput(view));
+
+    remember(['a0', 'a1']);
+    // 记下的两个加数现在不在页上：还是只写怎么求和
+    expect(shown(view)).toEqual([null, null]);
+    expect(tip(view)).toBe(t.properties.sumTip);
+    setObjects([textObject('t1', '1.00'), textObject('a0', '2.00'), textObject('a1', '3.00')]);
+    expect(shown(view)).toEqual(['填入合计 5.00', null]);
+    expect(tip(view)).toBeNull();
+    act(() => fillButton(view)!.click());
+    expect(shown(view)).toEqual([null, '和刚才 2 个数的合计一致']);
+    expect(tip(view)).toBeNull();
+  });
+
+  it('选了几个数：“已选 n 个对象”和变换之间是合计那一块', () => {
+    setObjects(amounts.map((each, i) => textObject(`a${i}`, each)));
+    act(() => editorStore.getState().setSelection('props-doc', ['a0', 'a1', 'a2']));
+    const view = render();
+    const card = view.querySelector('.mg-sum-card')!;
+    expect(card.querySelector('.mg-sum-total')?.textContent).toBe('合计 8,704.36');
+    expect(card.querySelector('.mg-sum-rest')?.textContent).toBe('3 个数 · 平均 2,901.45');
+    expect(card.querySelector('button')?.textContent).toBe(t.properties.sumCopy);
+    expect(card.previousElementSibling?.textContent).toBe('已选 3 个对象');
+    expect(card.nextElementSibling?.querySelector('h3')?.textContent).toBe('变换（mm）');
+    expect(tip(view)).toBeNull();
   });
 
   it('模拟文档直接改仓库；只能叠加内容的页上没有按钮', () => {
@@ -1066,6 +1100,8 @@ describe('属性面板：填入合计', () => {
     const { host, calls, answer } = engineSum(' 8,704.36');
     const view = await renderWith(host);
     expect(shown(view)).toEqual([null, null]);
+    // 记着加数、字还没读回来：怎么求和也先不写，免得闪一下又换掉
+    expect(tip(view)).toBeNull();
     const names = { 'p0-11': '8,650.96', 'p0-12': '0.00', 'p0-13': '53.40' };
     await answer(names);
     expect(shown(view)).toEqual([null, '和刚才 3 个数的合计一致']);
@@ -1076,6 +1112,7 @@ describe('属性面板：填入合计', () => {
     );
     expect(textInput(view).value).toBe(' 8,704.36');
     expect(shown(view)).toEqual([null, null]);
+    expect(tip(view)).toBeNull();
     await settle();
     await answer({ ...names, 'p0-11': '1,000.00' });
     expect(shown(view)).toEqual(['填入合计 1,053.40', null]);
