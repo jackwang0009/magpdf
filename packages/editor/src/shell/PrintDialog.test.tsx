@@ -423,6 +423,15 @@ async function settle(ms = 0) {
   });
 }
 
+/**
+ * 等到 `ready()` 成立。预览是设置变了停一会儿才画的；换打印机还要先问到它的纸张，机器忙的时候固定等 300 ms
+ * 不一定够（CI 上出过一次还没画就去比的）。
+ */
+async function until(ready: () => boolean, what: string) {
+  for (let round = 0; round < 150 && !ready(); round++) await settle(20);
+  if (!ready()) throw new Error(`没等到：${what}`);
+}
+
 const OFFICE_SETTINGS: PrintSettings = {
   printer: 'Office',
   devmode: 'T2ZmaWNl',
@@ -2453,11 +2462,12 @@ describe('打印对话框：每张纸打多页', () => {
     await settle();
     choose(found.select(t.print.perSheet), '6');
     choose(found.select(t.print.printer), 'Label');
-    await settle(300);
+    // 比的是换到标签打印机以后画的那一张，不是换之前留下的
+    await until(() => found.previews.at(-1)?.settings.printer === 'Label', '标签打印机的预览');
     expect(perSheetSelect(found)).toBeUndefined();
     expect(found.previews.at(-1)!.settings).not.toHaveProperty('perSheet');
     choose(found.select(t.print.printer), 'Office');
-    await settle(300);
+    await until(() => perSheetSelect(found) !== undefined, '换回来以后的“每张纸打印”');
     expect(found.select(t.print.perSheet).value).toBe('6');
   });
 
