@@ -30,12 +30,7 @@ import {
   originalsAvailable,
 } from '../../store/exportOriginal';
 import { editImageBlocked, isImageObject } from '../../store/imageEdit';
-import {
-  guardNativeCopy,
-  isFrozenObject,
-  tooNewReason,
-  unmodifiableReason,
-} from '../../store/pageAccess';
+import { isFrozenObject, tooNewReason, unmodifiableReason } from '../../store/pageAccess';
 import { regenerateComponent } from '../../store/regenerate';
 import { commandTitle } from '../commandHint';
 import { overlayOnlyDetail } from '../DocumentBanner';
@@ -45,6 +40,7 @@ import { LengthField } from '../LengthField';
 import { useScrub } from '../useScrub';
 import { RatioLock } from '../RatioLock';
 import { useSelectionBox } from '../useSelectionBox';
+import { useTextContent } from './useTextContent';
 import { BarcodeChecks, FoundBarcodes } from './BarcodeSection';
 import { ComponentParamsForm } from './ComponentParamsForm';
 import { AnnotProperties } from './AnnotProperties';
@@ -679,18 +675,12 @@ function TextFields({
         ? { content: mock.text, font: '', size: mock.fontSize, editable: true }
         : null,
   );
-  const [content, setContent] = useState(typeof info === 'object' ? (info?.content ?? '') : '');
-  const [empty, setEmpty] = useState(false);
-  /** 已经交出去的文字：回车之后再离开输入框不再发一遍 */
-  const [sent, setSent] = useState<string | null>(null);
   useEffect(() => {
     if (!editor) return;
     let current = true;
     editor.readText(object.id).then(
       (read) => {
-        if (!current) return;
-        setInfo(read);
-        setContent(read?.content ?? '');
+        if (current) setInfo(read);
       },
       (error: unknown) => {
         console.error('读文字失败', error);
@@ -701,6 +691,15 @@ function TextFields({
       current = false;
     };
   }, [editor, object.id]);
+  const loaded = typeof info === 'object' ? info : null;
+  const locked = readOnly || !loaded?.editable;
+  const { input, empty } = useTextContent({
+    documentId,
+    objectId: object.id,
+    editor,
+    original: loaded?.content ?? '',
+    locked,
+  });
   if (info === null) return null;
   if (info === 'loading' || info === 'failed') {
     return (
@@ -711,44 +710,11 @@ function TextFields({
       </PropertySection>
     );
   }
-  const locked = readOnly || !info.editable;
-  const commit = () => {
-    if (locked || content === info.content || content === sent) return;
-    if (content.length === 0) {
-      setEmpty(true);
-      return;
-    }
-    setEmpty(false);
-    setSent(content);
-    if (editor) editor.setText(object.id, content);
-    else editorStore.getState().setText(documentId, object.id, content);
-  };
-  const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-    // 输入法选字时的回车、Esc 是输入法的：不提交，也不放弃
-    if (event.nativeEvent.isComposing) return;
-    if (event.key === 'Enter') commit();
-    if (event.key === 'Escape') {
-      setContent(info.content);
-      setEmpty(false);
-    }
-  };
   return (
     <PropertySection title={t.properties.text}>
       <div className="mg-props-form">
         <label htmlFor="mg-text-content">{t.properties.content}</label>
-        <input
-          id="mg-text-content"
-          className={`mg-input${empty ? ' mg-bad' : ''}`}
-          value={content}
-          disabled={locked}
-          spellCheck={false}
-          onChange={(event) => setContent(event.target.value)}
-          onBlur={commit}
-          onKeyDown={onKeyDown}
-          // 不许复制的文档：输入框里原有的文字也不让复制、剪切
-          onCopy={(event) => guardNativeCopy(editorStore, documentId, event)}
-          onCut={(event) => guardNativeCopy(editorStore, documentId, event)}
-        />
+        <input id="mg-text-content" className={`mg-input${empty ? ' mg-bad' : ''}`} {...input} />
         <label>{t.properties.font}</label>
         <span className="mg-props-note">{info.font || '—'}</span>
         <label>{t.properties.fontSize}</label>

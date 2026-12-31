@@ -4,7 +4,8 @@
  *
  * 在 Node 里现拼一页（Helvetica）：金额一栏四行，各带几个补位空格，右端对齐；税率一栏靠右、不带空格；下方是合计块，
  * 一个 `BT` 里用 `Td` 挪位置的四个数右端对齐，没有栏位剪切（按同一栏别的行认）。走一遍：
- *   属性面板把 `419.42` 改成 `33419.42`（多两位）、把 `3264.20` 改成 `99.50`（少两位）
+ *   属性面板把 `419.42` 改成 `33419.42`（多两位）；切到字符面板（属性面板不在前面），在它最上面的「内容」里把
+ *   `3264.20` 改成 `99.50`（少两位）
  *   → 画布上双击税率 `38.2%` 改成 `338.2%`
  *   → 三个对象的包围盒右端都没动，截图看一眼对得齐
  *   → 撤销回到原样
@@ -181,8 +182,14 @@ async function rightEndKept(page, object, what) {
   return found;
 }
 
-/** 点中 `object`，在属性面板里改成 `typed`：右端没动，左端挪了。`version` 是改完以后文档的版本号。 */
-async function retype(page, doc, object, typed, version) {
+/** 右边的面板切到 `name` 这一页。 */
+const showTab = (page, name) => page.locator('.dv-tab', { hasText: name }).first().click();
+
+/**
+ * 点中 `object`，在面板的「内容」里改成 `typed`：右端没动，左端挪了。`version` 是改完以后文档的版本号；
+ * `input` 是哪个面板里的输入框（缺省是属性面板的）。
+ */
+async function retype(page, doc, object, typed, version, input = '#mg-text-content') {
   const at = await center(page, object.bbox);
   await page.mouse.click(at.x, at.y);
   await waitFor(
@@ -190,8 +197,9 @@ async function retype(page, doc, object, typed, version) {
     async () => (await documentState(page)).selection.join() === object.id,
     3_000,
   );
-  const panelInput = page.locator('#mg-text-content');
+  const panelInput = page.locator(input);
   await panelInput.waitFor({ timeout: 5_000 });
+  assert.equal(await panelInput.inputValue(), (await engineLine(page, doc, object.id)).text);
   await panelInput.fill(typed);
   await panelInput.press('Enter');
   await editSettled(page, version, `改成 ${typed}`);
@@ -212,9 +220,16 @@ try {
     let version = 0;
     const changed = {};
 
-    // 属性面板里改金额：位数变多、变少
+    // 属性面板里改金额：位数变多
     changed['33419.42'] = await retype(page, doc, amount, '33419.42', ++version);
-    changed['99.50'] = await retype(page, doc, larger, '99.50', ++version);
+    // 属性面板不在前面时，字符面板最上面的「内容」一样能改：位数变少
+    await showTab(page, '字符');
+    changed['99.50'] = await retype(page, doc, larger, '99.50', ++version, '#mg-character-content');
+    assert.equal(await page.locator('#mg-text-content').count(), 0, '这时属性面板不在前面');
+    await page.locator('.mg-character-panel').screenshot({
+      path: join(shots, 'text-align-character-panel.png'),
+    });
+    await showTab(page, '属性');
 
     // 画布上双击改税率（不带补位空格的靠右栏位）
     const at = await center(page, rate.bbox);

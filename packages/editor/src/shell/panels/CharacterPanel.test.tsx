@@ -138,6 +138,7 @@ function engine(
     feedback?: EditFeedback<TextFontResult>;
   }[] = [];
   const fills: (readonly [readonly string[], string])[] = [];
+  const texts: (readonly [string, string])[] = [];
   const answer = options.text ?? null;
   const editor: DocumentEditor = {
     transformObjects: () => undefined,
@@ -151,7 +152,7 @@ function engine(
         : answer === 'failed'
           ? Promise.reject(new Error('读不到'))
           : Promise.resolve(answer),
-    setText: () => undefined,
+    setText: (id, content) => texts.push([id, content]),
     readStyle: () => Promise.resolve({ fill: options.fill ?? null, stroke: null }),
     setFill: (ids, color) => fills.push([ids, color]),
     reorder: () => undefined,
@@ -175,7 +176,7 @@ function engine(
     documentEditor: () => editor,
     onNotice: () => () => undefined,
   };
-  return { host, updates, fontChanges, fills };
+  return { host, updates, fontChanges, fills, texts };
 }
 
 async function render(host: EditorHost | null = null): Promise<HTMLDivElement> {
@@ -879,6 +880,135 @@ describe('字符面板：选中原有文字', () => {
     await act(async () => undefined);
     expect(fontButton().textContent).toContain('Times New Roman');
     expect(pressed(t.character.bold)).toBe('false');
+  });
+});
+
+describe('字符面板：原有文字的“内容”一栏', () => {
+  const info = (extra: Partial<TextInfo> = {}): TextInfo => ({
+    content: 'BL NO. 0042',
+    font: 'ABCDEF+Arial-BoldMT',
+    size: 12,
+    editable: true,
+    ...extra,
+  });
+  const content = () => container!.querySelector<HTMLInputElement>('#mg-character-content');
+  const leave = () =>
+    act(() => content()!.dispatchEvent(new FocusEvent('focusout', { bubbles: true })));
+
+  it('排在字体前面，写着现在的文字；改了回车交给引擎，再离开输入框不再发一遍', async () => {
+    const { host, texts } = engine({ text: info() });
+    put([textObject()]);
+    await render(host);
+    expect(content()!.value).toBe('BL NO. 0042');
+    expect(content()!.disabled).toBe(false);
+    expect(content()!.title).toBe(t.properties.applyHint);
+    const order = content()!.compareDocumentPosition(fontButton());
+    expect(order & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    enter(content()!, 'BL NO. 0043');
+    expect(texts).toEqual([['t1', 'BL NO. 0043']]);
+    leave();
+    expect(texts).toHaveLength(1);
+  });
+
+  it('离开输入框也生效；没改不发；清空了不发，标红写原因；Esc 放回原来的文字', async () => {
+    const { host, texts } = engine({ text: info() });
+    put([textObject()]);
+    await render(host);
+    leave();
+    expect(texts).toEqual([]);
+
+    type(content()!, '');
+    leave();
+    expect(texts).toEqual([]);
+    expect(content()!.className).toContain('mg-bad');
+    expect(alerts()).toContain(t.properties.textEmpty);
+
+    press(content()!, 'Escape');
+    expect(content()!.value).toBe('BL NO. 0042');
+    expect(alerts()).toEqual([]);
+
+    type(content()!, 'BL NO. 0050');
+    leave();
+    expect(texts).toEqual([['t1', 'BL NO. 0050']]);
+  });
+
+  it('输入法选字时的回车不提交', async () => {
+    const { host, texts } = engine({ text: info() });
+    put([textObject()]);
+    await render(host);
+    type(content()!, '提单');
+    act(() =>
+      content()!.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true }),
+      ),
+    );
+    expect(texts).toEqual([]);
+    press(content()!, 'Enter');
+    expect(texts).toEqual([['t1', '提单']]);
+  });
+
+  it('模拟文档：直接改 store 里的文字', async () => {
+    put([textObject()]);
+    await render();
+    expect(content()!.value).toBe('BL NO. 0042');
+    enter(content()!, 'BL NO. 0050');
+    expect(
+      editorStore.getState().documents[DOC]!.snapshot.pages[0]!.objects[0]!.appearance,
+    ).toMatchObject({ text: 'BL NO. 0050' });
+  });
+
+  it('文档版本变了（改好了、撤销了）：输入框换成新读到的文字，之后还能再改', async () => {
+    const { host, texts } = engine({ text: info() });
+    put([textObject()]);
+    await render(host);
+    enter(content()!, 'BL NO. 0043');
+    const editor = host.documentEditor(DOC)!;
+    vi.spyOn(editor, 'readText').mockResolvedValue(info({ content: 'BL NO. 0043' }));
+    put([textObject()], { version: 1 });
+    await act(async () => undefined);
+    expect(content()!.value).toBe('BL NO. 0043');
+    // 撤销回去：读到原来的文字
+    vi.spyOn(editor, 'readText').mockResolvedValue(info());
+    put([textObject()], { version: 2 });
+    await act(async () => undefined);
+    expect(content()!.value).toBe('BL NO. 0042');
+    enter(content()!, 'BL NO. 0043');
+    expect(texts).toEqual([
+      ['t1', 'BL NO. 0043'],
+      ['t1', 'BL NO. 0043'],
+    ]);
+  });
+
+  it('引擎说这段文字不能编辑、这一页只能添加内容：灰着，鼠标停上去说原因', async () => {
+    const reason = '这段文字用的是 Type 3 字体';
+    put([textObject()]);
+    await render(engine({ text: info({ editable: false, reason }) }).host);
+    expect(content()!.disabled).toBe(true);
+    expect(content()!.title).toBe(reason);
+
+    act(() => root?.unmount());
+    container?.remove();
+    put([textObject()], { page: { overlayOnly: { reason: '测试' } } });
+    await render(engine({ text: info() }).host);
+    expect(content()!.disabled).toBe(true);
+    expect(content()!.title).toBe(t.overlayOnly.properties);
+  });
+
+  it('宿主的修改入口不会改字体（没有 setTextFont）：字体灰着，文字照样能改', async () => {
+    const { host, texts } = engine({ text: info(), setTextFont: false });
+    put([textObject()]);
+    await render(host);
+    expect(fontButton().disabled).toBe(true);
+    expect(content()!.disabled).toBe(false);
+    enter(content()!, 'BL NO. 0043');
+    expect(texts).toEqual([['t1', 'BL NO. 0043']]);
+  });
+
+  it('文本组件没有这一栏', async () => {
+    put([textComponent()]);
+    await render();
+    expect(content()).toBeNull();
   });
 });
 

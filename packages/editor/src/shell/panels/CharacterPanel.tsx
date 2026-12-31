@@ -1,7 +1,8 @@
+import { Icon } from '@magpdf/ui';
 import { useContext, useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import { TEXT_SIZE_MAX, TEXT_SIZE_MIN, checkComponent } from '../../document/components';
-import type { TextFontChange, TextInfo } from '../../document/documentEditor';
+import type { DocumentEditor, TextFontChange, TextInfo } from '../../document/documentEditor';
 import {
   findSystemFont,
   matchPdfFont,
@@ -25,11 +26,13 @@ import { useTextTarget } from './textTarget';
 import type { TextTarget } from './textTarget';
 import { substitutedText, useComponentStyle } from './useComponentStyle';
 import type { ComponentTarget } from './useComponentStyle';
+import { useTextContent } from './useTextContent';
 
 type TextObjectTarget = Extract<TextTarget, { kind: 'text' }>;
 
 /**
  * 字符面板（方案 8.5）：选中一个“文本”组件或一个原有文字时，改它的字体、粗体斜体、字号、颜色；
+ * 原有文字最上面还有一栏“内容”，和属性面板里的那一栏一样（属性面板关着也能改值）。
  * 文字工具开着、什么也没选时，改的是新建文字用的样式。字距只有文本组件和新建文字能改，原有文字的灰着。
  * 每改一样发一次命令（一步撤销）；引擎不收时控件退回原来的值，原因写在状态栏上。
  */
@@ -95,6 +98,8 @@ interface CharacterFormProps {
   readonly onFinish?: (() => void) | undefined;
   /** 字体下面的一行说明 */
   readonly fontNote?: ReactNode;
+  /** 排在字体前面的几行（原有文字的“内容”） */
+  readonly lead?: ReactNode;
   readonly onFont: (family: string) => void;
   readonly onBold: () => void;
   readonly onItalic: () => void;
@@ -116,6 +121,7 @@ function CharacterForm(props: CharacterFormProps) {
   const italic = styleButton(props.italic, props.canItalic, t.character.noItalic);
   return (
     <div className="mg-props-form mg-character-form" {...keep}>
+      {props.lead}
       <span className="mg-props-label">{t.character.font}</span>
       <div className="mg-style-field">
         <FontPicker
@@ -402,6 +408,9 @@ function TextObjectCharacter({ target }: { readonly target: TextObjectTarget }) 
       ? t.grouping.lockedProperties
       : info.reason;
 
+  /** 文字改不改得了：和换字体不是一回事，引擎不会换字体时文字照样能改 */
+  const contentLocked = frozen || target.locked || !info.editable;
+
   const changeFont = (change: TextFontChange) => {
     if (locked) return;
     if (!editor) {
@@ -478,6 +487,16 @@ function TextObjectCharacter({ target }: { readonly target: TextObjectTarget }) 
         disabled={locked}
         disabledReason={reason}
         forNewText={false}
+        lead={
+          <ContentRow
+            documentId={documentId}
+            objectId={object.id}
+            editor={editor}
+            original={info.content}
+            locked={contentLocked}
+            reason={reason}
+          />
+        }
         onFont={chooseFont}
         onBold={() => toggle('bold')}
         onItalic={() => toggle('italic')}
@@ -487,6 +506,49 @@ function TextObjectCharacter({ target }: { readonly target: TextObjectTarget }) 
       />
       {reason && locked && !frozen ? <p className="mg-props-hint">{reason}</p> : null}
     </PanelFrame>
+  );
+}
+
+/**
+ * 原有文字的“内容”一栏：回车或离开输入框时生效，和属性面板里的那一栏是同一套。灰着时鼠标停上去说原因
+ * （整块灰着的原因写在面板里，这里再说一遍）。
+ */
+function ContentRow({
+  documentId,
+  objectId,
+  editor,
+  original,
+  locked,
+  reason,
+}: {
+  readonly documentId: string;
+  readonly objectId: string;
+  readonly editor: DocumentEditor | null;
+  readonly original: string;
+  readonly locked: boolean;
+  readonly reason: string | null | undefined;
+}) {
+  const { input, empty } = useTextContent({ documentId, objectId, editor, original, locked });
+  return (
+    <>
+      <label className="mg-props-label" htmlFor="mg-character-content">
+        {t.properties.content}
+      </label>
+      <input
+        id="mg-character-content"
+        className={`mg-input${empty ? ' mg-bad' : ''}`}
+        title={locked ? (reason ?? undefined) : t.properties.applyHint}
+        {...input}
+      />
+      {empty ? (
+        <>
+          <span />
+          <p className="mg-check-line mg-bad" role="alert">
+            <Icon name="close" size={12} /> {t.properties.textEmpty}
+          </p>
+        </>
+      ) : null}
+    </>
   );
 }
 
